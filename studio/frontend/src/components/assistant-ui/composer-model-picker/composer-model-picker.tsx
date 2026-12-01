@@ -237,6 +237,7 @@ import {
   type PickerRow,
   RECOMMENDED_TAB,
   SECTION_LABEL,
+  canUpdateGgufVariant,
   chooseQuant,
   dedupeRows,
   discoverListsCheckpoints,
@@ -257,7 +258,10 @@ import {
   favoritePinKey,
   readBounded,
   repoSection,
+  quantUpdateCachePath,
+  rowUpdatableVariant,
   sectionsHaveRows,
+  showsUpdateTag,
   sortConnectedRows,
   sortDeviceRows,
 } from "./picker-model";
@@ -4113,15 +4117,32 @@ export function ComposerModelPicker({
     openConfig(modelConfigTarget(row.id, meta, row.label));
   };
 
+  const cachedGgufById = useMemo(
+    () =>
+      new Map(
+        inventory.cachedGguf.map((repo) => [repo.repo_id.toLowerCase(), repo]),
+      ),
+    [inventory.cachedGguf],
+  );
+  const cachedGgufKeyOf = (repoId: string) => {
+    const repo = cachedGgufById.get(repoId.toLowerCase());
+    return repo ? `gguf:${repo.repo_id}` : undefined;
+  };
+
   const startUpdate = async (
     repoId: string,
     variant: GgufVariantDetail,
   ): Promise<void> => {
+    const updateCachePath = quantUpdateCachePath(
+      variant,
+      cachedGgufById.get(repoId.toLowerCase()),
+    );
     const outcome = await downloadManager.requestStart({
       kind: "model",
       repoId,
       variant: variant.quant,
       expectedBytes: quantBytes(variant),
+      ...(updateCachePath ? { updateCachePath } : { downloadDir: null }),
     });
     if (outcome === "conflict") {
       setUpdateConflictKey(jobKeyOf("model", repoId, variant.quant));
@@ -4134,8 +4155,12 @@ export function ComposerModelPicker({
     }
   };
 
-  const updateFor = (row: Row, variant: GgufVariantDetail | undefined) =>
-    variant?.update_available && row.gguf
+  const updateFor = (
+    row: Row,
+    variant: GgufVariantDetail | undefined,
+    isGguf = true,
+  ) =>
+    canUpdateGgufVariant(row, variant, isGguf) && variant
       ? {
           title: "Update cached model?",
           description: (
@@ -4152,6 +4177,42 @@ export function ComposerModelPicker({
           disabled: source?.deleteDisabled,
           onConfirm: () => startUpdate(row.id, variant),
           onUpdated: () => {
+            const targetId = row.id.toLowerCase();
+            const targetQuant = variant.quant.toLowerCase();
+            setOffer((now) =>
+              now &&
+              now.quants &&
+              now.target?.id.toLowerCase() === targetId
+                ? {
+                    ...now,
+                    quants: now.quants.map((q) =>
+                      q.quant.toLowerCase() === targetQuant
+                        ? { ...q, update_available: false }
+                        : q,
+                    ),
+                  }
+                : now,
+            );
+            const deviceKey =
+              row.inventoryKey ??
+              cachedGgufKeyOf(targetId) ??
+              row.key;
+            setDeviceQuants((prev) => {
+              const list = prev.get(deviceKey);
+              if (!list) {
+                return prev;
+              }
+              const next = new Map(prev);
+              next.set(
+                deviceKey,
+                list.map((q) =>
+                  q.quant.toLowerCase() === targetQuant
+                    ? { ...q, update_available: false }
+                    : q,
+                ),
+              );
+              return next;
+            });
             void inventory.refreshInventory();
           },
         }
@@ -4400,6 +4461,18 @@ export function ComposerModelPicker({
       row.kind === "hub" && sizeFilter ? hubSizeOf(row.id) : undefined;
     const sizeLabel = sizeBytes ? formatBytes(sizeBytes) : null;
     const onDisk = deviceQuants.get(row.inventoryKey ?? row.key) ?? NO_QUANTS;
+    const hubDeviceKey =
+      row.kind === "hub" && row.onDevice && row.format === "gguf"
+        ? cachedGgufKeyOf(row.id)
+        : undefined;
+    const updateCandidates = hubDeviceKey
+      ? (deviceQuants.get(hubDeviceKey) ?? NO_QUANTS)
+      : onDisk;
+    const rowUpdateVariant = rowUpdatableVariant(
+      updateCandidates,
+      row.favoriteQuant,
+    );
+    const rowHasUpdate = showsUpdateTag(row, updateCandidates);
     const partials = partialsOf(row);
     const manyQuants = onDisk.length + partials.length > 1;
     const wholeQuant = onDisk.length === 1 ? onDisk[0].quant : null;
@@ -4447,6 +4520,7 @@ export function ComposerModelPicker({
           rowActive,
           offerOpen,
           onDisk,
+          updateCandidates,
           resolving === row.key,
           npuProgress,
           fit,
@@ -4563,7 +4637,7 @@ export function ComposerModelPicker({
                   row.resumable ? PARTIAL_HINT.resumable : PARTIAL_HINT.restart
                 }
               />
-            ) : onDisk.some((v) => v.update_available) ? (
+            ) : rowHasUpdate ? (
               <AmberTag label="Update" hint={UPDATE_HINT} />
             ) : null}
             {soleQuant ? <QuantPill quant={soleQuant} /> : null}
@@ -4646,7 +4720,7 @@ export function ComposerModelPicker({
                         />
                       ) : undefined
                     }
-                    update={wholeQuant ? updateFor(row, onDisk[0]) : undefined}
+                    update={updateFor(row, rowUpdateVariant)}
                     pin={
                       canStar
                         ? {
@@ -4940,16 +5014,22 @@ export function ComposerModelPicker({
       ggufMeta(row, variant, onDisk, isGguf, hasVision),
       row.label,
     );
+    const quantUpdate = onDisk ? updateFor(row, variant, isGguf) : undefined;
+    const showQuantMenu =
+      (onDisk && (row.gguf || exportedGguf)) ||
+      (variant.partial === true && row.gguf && row.tab === DEVICE_TAB) ||
+      Boolean(quantUpdate);
     return (
       <span className="flex shrink-0 items-center">
-        {(onDisk && (row.gguf || exportedGguf)) ||
-        (variant.partial === true && row.gguf && row.tab === DEVICE_TAB) ? (
+        {showQuantMenu ? (
           <ModelRowMenu
             ariaLabel={`More options for ${row.label} ${variant.quant}`}
             cachePath={
-              row.gguf ? { repoId: row.id, variant: variant.quant } : undefined
+              row.gguf || (onDisk && row.kind === "hub" && isGguf)
+                ? { repoId: row.id, variant: variant.quant }
+                : undefined
             }
-            update={updateFor(row, variant)}
+            update={quantUpdate}
             del={deleteQuantFor(row, variant)}
             runSettings={quantConfigTarget}
             items={ejectCopyItems(row, variant)}
