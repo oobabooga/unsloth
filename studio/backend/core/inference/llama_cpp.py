@@ -9405,6 +9405,10 @@ class LlamaCppBackend:
         self._slot_long_rope: Optional[bool] = None
         # (gguf_identity, launch_fingerprint) at load lets a slot save detect swapped model files.
         self._slot_loaded_identity: Optional[tuple] = None
+        # Tokens restored per slot on this server; /slots omits them until the slot runs a task.
+        self._slot_restored_tokens: dict[int, int] = {}
+        # Context checkpoints each slot may hold on this server; a save appends them to the slot file.
+        self._slot_ctx_checkpoints: int = 0
         self._prompt_cache_disabled: bool = False
         self._swa_full: bool = False
         self._kv_cache_unified: bool = False
@@ -36552,6 +36556,9 @@ class LlamaCppBackend:
                 # flash-attn crash recovery) reset quantized V to f16, so the matcher needs it or
                 # repeat loads are rejected.
                 self._requested_cache_types = _planned_cache_pair
+                self._slot_ctx_checkpoints = effective_ctx_checkpoints_for_caps(
+                    server_caps, _last_spawn_cmd, None, env = env
+                )
                 self._kv_cache_context_total = effective_ctx if effective_ctx > 0 else None
 
                 # -- the length --fit chose, or a --parallel slot split -- so the
@@ -36762,6 +36769,7 @@ class LlamaCppBackend:
                     "Load cancelled after llama-server became healthy; unwinding"
                 )
                 return False
+            self._slot_restored_tokens = {}
             # Snapshot loaded files so save_slots_for_resume() can refuse after on-disk swaps.
             if self._slot_save_dir:
                 self._slot_loaded_identity = (
@@ -37576,6 +37584,8 @@ class LlamaCppBackend:
             self._slot_save_dir = None
             self._slot_save_binary = None
             self._slot_loaded_identity = None
+            self._slot_restored_tokens = {}
+            self._slot_ctx_checkpoints = 0
             self._slot_long_rope = None
             self._prompt_cache_disabled = False
             self._swa_full = False
@@ -39015,6 +39025,39 @@ class LlamaCppBackend:
         env = (os.environ.get("LLAMA_ARG_CACHE_PROMPT") or "").strip().lower()
         return env in _LLAMA_ARG_FALSE_VALUES
 
+    def _slot_cached_tokens(self) -> Optional[list[int]]:
+        """Tokens held by each saved slot per GET /slots; None when unknown (endpoint off, old build)."""
+        try:
+            resp = httpx.get(
+                f"{self.base_url}/slots",
+                headers = self._auth_headers,
+                timeout = 2.0,
+                trust_env = False,
+                verify = _local_ssl_context(),
+            )
+            if resp.status_code != 200:
+                return None
+            slots = resp.json()
+            if not isinstance(slots, list):
+                return None
+            wanted = set(range(self.effective_parallel_slots))
+            counts: list[int] = []
+            for slot in slots:
+                if not isinstance(slot, dict) or slot.get("id") not in wanted:
+                    continue
+                # No id_task: the slot holds only what a restore put there, if anything.
+                if "id_task" in slot:
+                    n = slot.get("n_prompt_tokens")
+                else:
+                    n = self._slot_restored_tokens.get(slot["id"], 0)
+                if type(n) is not int or n < 0:
+                    return None
+                counts.append(n)
+            # A saved slot missing from the reply would be counted as empty.
+            return counts if len(counts) == len(wanted) else None
+        except Exception:
+            return None
+
     def save_slots_for_resume(
         self, should_abort: Optional[Callable[[], bool]] = None
     ) -> Optional[dict]:
@@ -39046,12 +39089,20 @@ class LlamaCppBackend:
         ):
             logger.debug("Skipping slot save: model files changed on disk since load")
             return None
+        slot_tokens = self._slot_cached_tokens()
+        filled = None if slot_tokens is None else sum(slot_tokens)
+        if filled == 0:
+            logger.debug("Skipping slot save: no slot holds cached tokens")
+            return None
         try:
-            estimate = self._estimate_kv_cache_bytes(
+            context_total = (
                 self._kv_cache_context_total
                 or self._effective_context_length
                 or self._context_length
-                or 0,
+                or 0
+            )
+            estimate = self._estimate_kv_cache_bytes(
+                context_total,
                 max(self._effective_cache_types, key = _kv_bytes_per_elem),
                 n_parallel = self.effective_parallel_slots,
                 swa_full = self._swa_full,
@@ -39059,16 +39110,39 @@ class LlamaCppBackend:
                 n_ubatch = self._n_ubatch,
                 flash_attn = self._flash_attn_enabled,
             )
+            # A save writes KV for only the cached tokens, not the whole window (#9037). Estimate at that
+            # count rather than scaling, so fixed recurrent state is still counted in full.
+            if estimate > 0 and filled is not None and 0 < filled < context_total:
+                estimate = min(
+                    estimate,
+                    self._estimate_kv_cache_bytes(
+                        filled,
+                        max(self._effective_cache_types, key = _kv_bytes_per_elem),
+                        n_parallel = self.effective_parallel_slots,
+                        swa_full = self._swa_full,
+                        kv_unified = self._kv_cache_unified,
+                        n_ubatch = self._n_ubatch,
+                        flash_attn = self._flash_attn_enabled,
+                    ),
+                )
             # Skip the write when the estimate alone exceeds the cap; no write-then-discard.
             if estimate > _SLOT_SAVE_MAX_BYTES:
-                logger.debug(
-                    "Skipping slot save: estimated %d bytes exceeds cap %d",
+                logger.info(
+                    "Skipping slot save: estimated %d bytes exceeds cap %d "
+                    "(raise UNSLOTH_SLOT_SAVE_MAX_BYTES to keep long chats across a reload)",
                     estimate,
                     _SLOT_SAVE_MAX_BYTES,
                 )
                 return None
             # A 0 estimate means unknown, so require room for the whole cap.
             required = (estimate if estimate > 0 else _SLOT_SAVE_MAX_BYTES) + (1 << 30)
+            # The file also holds each used slot's checkpoints. /slots does not report how many, so
+            # reserve disk for the most; counting them against the cap would reject saves that fit.
+            required += (
+                sum(n > 0 for n in slot_tokens or ())
+                * self._slot_ctx_checkpoints
+                * self._rollback_state_bytes(1)
+            )
             if shutil.disk_usage(save_dir).free < required:
                 logger.debug("Skipping slot save: insufficient free disk")
                 return None
@@ -39130,7 +39204,7 @@ class LlamaCppBackend:
         if not entries:
             return None
         if total_bytes > _SLOT_SAVE_MAX_BYTES:
-            logger.debug(
+            logger.info(
                 "Discarding slot save: %d bytes exceeds cap %d",
                 total_bytes,
                 _SLOT_SAVE_MAX_BYTES,
@@ -39168,6 +39242,13 @@ class LlamaCppBackend:
                 break
             if resp.status_code != 200:
                 logger.debug(f"slot {entry.get('id')} restore returned HTTP {resp.status_code}")
+                continue
+            try:
+                n_restored = resp.json().get("n_restored")
+            except Exception:
+                continue
+            if type(n_restored) is int and n_restored > 0:
+                self._slot_restored_tokens[int(entry["id"])] = n_restored
 
     def _maybe_recover_from_mtp_crash(
         self,

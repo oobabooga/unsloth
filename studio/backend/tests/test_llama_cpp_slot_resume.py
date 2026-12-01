@@ -4,6 +4,8 @@
 import os
 from types import SimpleNamespace
 
+import pytest
+
 import core.inference.llama_cpp as llama_cpp
 from core.inference.llama_cpp import LlamaCppBackend
 
@@ -26,6 +28,30 @@ def _resume_backend(tmp_path, n_slots = 1):
     backend._effective_parallel_slots = n_slots
     backend._estimate_kv_cache_bytes = lambda *a, **k: 0
     return backend
+
+
+@pytest.fixture(autouse = True)
+def _slots_endpoint_unreachable(monkeypatch):
+    # Default: GET /slots fails, so a save falls back to the whole-window estimate.
+    def fail(*a, **k):
+        raise OSError("no server")
+
+    monkeypatch.setattr(llama_cpp.httpx, "get", fail, raising = False)
+
+
+def _fake_slots(
+    monkeypatch,
+    slots,
+    status_code = 200,
+):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _Resp(status_code, slots)
+
+    monkeypatch.setattr(llama_cpp.httpx, "get", fake_get, raising = False)
+    return calls
 
 
 def _fake_disk(monkeypatch, free = 1 << 40):
@@ -804,3 +830,181 @@ def test_every_slot_save_test_fakes_the_disk():
             if "save_slots_for_resume" in calls and "_fake_disk" not in calls:
                 unfaked.append(node.name)
     assert not unfaked, f"call _fake_disk(monkeypatch) first: {unfaked}"
+
+
+def _record_posts(monkeypatch, n_saved = 1):
+    # The save loop catches exceptions, so a raising fake would not fail the test.
+    posts = []
+
+    def fake_post(url, **kwargs):
+        posts.append(url)
+        return _Resp(200, {"n_saved": n_saved})
+
+    monkeypatch.setattr(llama_cpp.httpx, "post", fake_post, raising = False)
+    return posts
+
+
+def _long_context_backend(
+    tmp_path,
+    monkeypatch,
+    n_slots = 1,
+):
+    # #9037: a 262k window whose whole-window KV estimate (16 GiB) passes the 10 GiB cap.
+    backend = _resume_backend(tmp_path, n_slots = n_slots)
+    backend._kv_cache_context_total = 262144
+    backend._estimate_kv_cache_bytes = lambda ctx, *a, **k: (16 << 30) * ctx // 262144
+    monkeypatch.setattr(llama_cpp, "_SLOT_SAVE_MAX_BYTES", 10 << 30)
+    return backend
+
+
+def test_save_sizes_cap_check_by_cached_tokens_not_whole_window(monkeypatch, tmp_path):
+    backend = _long_context_backend(tmp_path, monkeypatch)
+    _fake_disk(monkeypatch)
+    gets = _fake_slots(monkeypatch, [{"id": 0, "id_task": 7, "n_prompt_tokens": 35000}])
+    posts = _record_posts(monkeypatch, n_saved = 35000)
+    manifest = backend.save_slots_for_resume()
+    assert gets == [f"{backend.base_url}/slots"]
+    assert posts == [f"{backend.base_url}/slots/0"]
+    assert [e["n_saved"] for e in manifest["slots"]] == [35000]
+
+
+def test_save_skipped_when_cached_tokens_alone_exceed_cap(monkeypatch, tmp_path):
+    backend = _long_context_backend(tmp_path, monkeypatch, n_slots = 2)
+    _fake_disk(monkeypatch)
+    # 2 x 90k of 262k tokens: 16 GiB * 180k / 262k is about 11 GiB, over the cap.
+    _fake_slots(
+        monkeypatch,
+        [
+            {"id": 0, "id_task": 1, "n_prompt_tokens": 90000},
+            {"id": 1, "id_task": 2, "n_prompt_tokens": 90000},
+        ],
+    )
+    posts = _record_posts(monkeypatch)
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+
+
+@pytest.mark.parametrize(
+    "free_gib, saves",
+    [(9.5, True), (8.5, False)],
+)
+def test_save_free_disk_check_uses_scaled_estimate(monkeypatch, tmp_path, free_gib, saves):
+    backend = _long_context_backend(tmp_path, monkeypatch)
+    # Half the window: 8 GiB plus the 1 GiB margin, not the whole window's 17 GiB.
+    _fake_disk(monkeypatch, free = int(free_gib * (1 << 30)))
+    _fake_slots(monkeypatch, [{"id": 0, "id_task": 1, "n_prompt_tokens": 131072}])
+    posts = _record_posts(monkeypatch)
+    assert (backend.save_slots_for_resume() is not None) is saves
+    assert len(posts) == int(saves)
+
+
+@pytest.mark.parametrize(
+    "slots, status_code",
+    [
+        (None, 501),  # --no-slots
+        ({"error": "x"}, 200),
+        ([{"id": 0, "id_task": 1}], 200),  # a build without n_prompt_tokens
+        ([{"id": 0, "id_task": 1, "n_prompt_tokens": "35000"}], 200),
+        ([{"id": 5, "id_task": 1, "n_prompt_tokens": 10}], 200),  # no slot we save
+        ([{"id": 0, "id_task": 1, "n_prompt_tokens": 10}], 200),  # slot 1 missing
+    ],
+)
+def test_save_falls_back_to_whole_window_when_slot_tokens_unknown(
+    monkeypatch, tmp_path, slots, status_code
+):
+    backend = _long_context_backend(tmp_path, monkeypatch, n_slots = 2)
+    _fake_disk(monkeypatch)
+    _fake_slots(monkeypatch, slots, status_code = status_code)
+    posts = _record_posts(monkeypatch)
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+
+
+def test_save_skipped_when_no_slot_has_run_a_task(monkeypatch, tmp_path):
+    backend = _resume_backend(tmp_path, n_slots = 2)
+    _fake_disk(monkeypatch)
+    _fake_slots(monkeypatch, [{"id": 0, "n_ctx": 4096}, {"id": 1, "n_ctx": 4096}])
+    posts = _record_posts(monkeypatch)
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+
+
+def test_save_cap_skip_is_logged_at_info(monkeypatch, tmp_path):
+    # GET /slots is unreachable (autouse fixture), so this is the whole-window fallback.
+    backend = _long_context_backend(tmp_path, monkeypatch)
+    _fake_disk(monkeypatch)
+    posts = _record_posts(monkeypatch)
+    messages = []
+    monkeypatch.setattr(
+        llama_cpp.logger,
+        "info",
+        lambda msg, *args, **k: messages.append(msg % args if args else msg),
+    )
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+    assert any("exceeds cap" in m and "UNSLOTH_SLOT_SAVE_MAX_BYTES" in m for m in messages)
+
+
+def test_save_keeps_fixed_recurrent_state_in_estimate(monkeypatch, tmp_path):
+    backend = _long_context_backend(tmp_path, monkeypatch)
+    # A hybrid model: 2 GiB of recurrent state that does not shrink with the token count.
+    backend._estimate_kv_cache_bytes = lambda ctx, *a, **k: (2 << 30) + (8 << 30) * ctx // 262144
+    _fake_disk(monkeypatch, free = (5 << 30) // 4)
+    _fake_slots(monkeypatch, [{"id": 0, "id_task": 1, "n_prompt_tokens": 100}])
+    posts = _record_posts(monkeypatch)
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+
+
+def test_save_free_disk_check_without_slots_endpoint(monkeypatch, tmp_path):
+    backend = _long_context_backend(tmp_path, monkeypatch)
+    backend._kv_cache_context_total = 65536  # 4 GiB, under the cap
+    _fake_disk(monkeypatch, free = 9 << 29)
+    posts = _record_posts(monkeypatch)
+    assert backend.save_slots_for_resume() is None
+    assert posts == []
+
+
+@pytest.mark.parametrize(
+    "tokens, checkpoints, free_gib, saves",
+    [
+        ([35000, 0], 32, 7.5, False),  # 2.1 GiB KV, 4.7 of checkpoints, 1 margin
+        ([35000, 0], 32, 8, True),  # the empty slot reserves none
+        ([90000, 0], 32, 100, True),  # 10.2 GiB with checkpoints: the cap counts written bytes
+        ([35000, 35000], 64, 23.5, False),  # 4.3 + 18.75 + 1: more than the window's 16 + 1
+        ([35000, 35000], 64, 24.5, True),
+    ],
+)
+def test_save_reserves_disk_for_context_checkpoints(
+    monkeypatch, tmp_path, tokens, checkpoints, free_gib, saves
+):
+    backend = _long_context_backend(tmp_path, monkeypatch, n_slots = 2)
+    backend._slot_ctx_checkpoints = checkpoints
+    backend._rollback_state_bytes = lambda n_parallel = 1: n_parallel * 150 << 20
+    _fake_disk(monkeypatch, free = int(free_gib * (1 << 30)))
+    _fake_slots(
+        monkeypatch,
+        [{"id": i, "id_task": i, "n_prompt_tokens": n} for i, n in enumerate(tokens)],
+    )
+    posts = _record_posts(monkeypatch)
+    assert (backend.save_slots_for_resume() is not None) is saves
+    assert bool(posts) is saves
+
+
+def test_save_counts_tokens_restored_onto_a_slot_with_no_task(monkeypatch, tmp_path):
+    # A second reload before any reply: the restored slot has no id_task in /slots.
+    backend = _long_context_backend(tmp_path, monkeypatch, n_slots = 2)
+    _fake_disk(monkeypatch)
+    monkeypatch.setattr(
+        llama_cpp.httpx,
+        "post",
+        lambda *a, **k: _Resp(200, {"n_restored": 35000}),
+        raising = False,
+    )
+    backend.restore_slots_for_resume({"slots": [{"id": 0, "filename": "resume-slot0.bin"}]})
+    assert backend._slot_restored_tokens == {0: 35000}
+    _fake_slots(monkeypatch, [{"id": 0, "n_ctx": 131072}, {"id": 1, "n_ctx": 131072}])
+    posts = _record_posts(monkeypatch, n_saved = 35000)
+    manifest = backend.save_slots_for_resume()
+    assert [e["id"] for e in manifest["slots"]] == [0, 1]
+    assert len(posts) == 2
