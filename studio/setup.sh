@@ -3429,6 +3429,12 @@ if [ "$_SKIP_PYTHON_DEPS" = false ]; then
 else
     step "python" "dependencies up to date"
     verbose_substep "python deps check: installed=$_PKG_NAME@${INSTALLED_VER:-unknown} latest=${LATEST_VER:-unknown}"
+    # The pass records UNSLOTH_FORCE_ROCM_TORCH or a ROCm pin; skipped, an explicit choice would be forgotten.
+    if [ -n "$(printf '%s' "${UNSLOTH_FORCE_ROCM_TORCH:-}${UNSLOTH_TORCH_INDEX_URL:-}${UNSLOTH_TORCH_INDEX_FAMILY:-}" | tr -d '[:space:]')" ] && \
+       [ -x "$VENV_DIR/bin/python" ]; then
+        "$VENV_DIR/bin/python" "$SCRIPT_DIR/install_python_stack.py" --record-rocm-torch-request \
+            >/dev/null 2>&1 || true
+    fi
     _hnsw_backfill || true
 fi
 _frontend_bg_reap

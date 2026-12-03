@@ -38,6 +38,7 @@ NO_TORCH_TRUTHY: Tuple[str, ...] = ("1", "true", "yes", "on")
 
 # Outlives the manifest (dropped before every pass), so an interrupted GGUF-only install is not stale.
 NO_TORCH_MARKER = ".unsloth-no-torch"
+ROCM_TORCH_MARKER = ".unsloth-rocm-torch-requested"
 
 # Fingerprinted into the manifest, relative to studio/backend/requirements/.
 TRACKED_REQUIREMENT_FILES: Tuple[str, ...] = (
@@ -665,6 +666,7 @@ PROTECTED_MANIFEST_KEYS: Tuple[str, ...] = (
     "expected_torch_tag",
     "expected_torch_tag_pinned",
     "woa_torch_index",
+    "rocm_torch_requested",
 )
 
 
@@ -677,6 +679,7 @@ def write_manifest(
     expected_torch_tag: Optional[str] = None,
     expected_torch_tag_pinned: Optional[bool] = None,
     woa_torch_index: Optional[str] = None,
+    rocm_torch_requested: Optional[bool] = None,
     extra: Optional[Dict[str, object]] = None,
 ) -> Optional[Path]:
     """Record a completed install; never raises, and a missing manifest reads as incomplete."""
@@ -720,6 +723,10 @@ def write_manifest(
         # netloc, not hostname: hostname strips ":443", so a value with a port is refused.
         if _woa_ok:
             payload["woa_torch_index"] = "https://pypi.nvidia.com" + parsed.path.rstrip("/")
+    # FORCE and a ROCm pin last one run; without this an update on a mixed host swaps back to CUDA.
+    # Written as False too: an opt-out must outrank the pinned rocm flavor carried forward.
+    if rocm_torch_requested is not None:
+        payload["rocm_torch_requested"] = bool(rocm_torch_requested)
     for key, value in (extra or {}).items():
         if value is None or key in payload or key in PROTECTED_MANIFEST_KEYS:
             continue
@@ -756,6 +763,15 @@ def update_manifest(root: Optional[Path] = None, **extra: object) -> bool:
     }
     if not values:
         return False
+    return _merge_manifest(root, values)
+
+
+def record_rocm_torch_requested(requested: bool, root: Optional[Path] = None) -> bool:
+    """For setup.sh's fast path, which skips the pass that records an explicit FORCE change."""
+    return _merge_manifest(root, {"rocm_torch_requested": bool(requested)})
+
+
+def _merge_manifest(root: Optional[Path], values: Dict[str, object]) -> bool:
     path = manifest_path(root)
     try:
         # Read, merge and replace inside the lock: the caller's data may be minutes old.
@@ -842,6 +858,38 @@ def recorded_torch_flavor_was_pinned(root: Optional[Path] = None) -> bool:
         return False
     # An ACTUAL boolean: bool("false") is True.
     return manifest.get("expected_torch_tag_pinned") is True
+
+
+def set_rocm_torch_marker(requested: bool, root: Optional[Path] = None) -> None:
+    """Carries the ROCm request across a pass that dies after dropping the manifest. Never raises."""
+    path = (root or venv_root()) / ROCM_TORCH_MARKER
+    try:
+        if requested:
+            path.write_text("", encoding = "utf-8")
+        else:
+            path.unlink(missing_ok = True)
+    except OSError:
+        pass
+
+
+def recorded_rocm_torch_requested(root: Optional[Path] = None) -> bool:
+    """Whether the last install chose ROCm torch on purpose (FORCE, or a pinned rocm flavor in older
+    manifests); with no manifest left, the marker a failed pass leaves behind answers."""
+    for manifest in (read_manifest(root), read_previous_manifest(root)):
+        if manifest is None:
+            continue
+        if "rocm_torch_requested" in manifest:
+            return manifest["rocm_torch_requested"] is True
+        tag = manifest.get("expected_torch_tag")
+        return (
+            isinstance(tag, str)
+            and tag.strip().lower().startswith("rocm")
+            and manifest.get("expected_torch_tag_pinned") is True
+        )
+    try:
+        return ((root or venv_root()) / ROCM_TORCH_MARKER).exists()
+    except OSError:
+        return False
 
 
 def _parse_requirement_line(line: str) -> Optional[Tuple[str, str, str]]:
