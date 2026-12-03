@@ -293,6 +293,7 @@ def _fit_context(messages, **kwargs):
     sticky_manual = bool(kwargs.pop("sticky_manual", False))
     sticky_tool_answer = bool(kwargs.pop("sticky_tool_answer", False))
     checkpoint_source = kwargs.pop("checkpoint_source", None)
+    keep_previous_plain = bool(kwargs.pop("keep_previous_plain", False))
     replay_only = bool(kwargs.pop("replay_only", False))
     keep_previous_image = bool(kwargs.pop("keep_previous_image", False))
     if replay_only and int(kwargs.get("sticky_dropped") or 0) <= 0:
@@ -369,6 +370,7 @@ def _fit_context(messages, **kwargs):
                 sticky_manual = sticky_manual,
                 sticky_tool_answer = sticky_tool_answer,
                 checkpoint_source = checkpoint_source,
+                keep_previous_plain = keep_previous_plain,
                 keep_previous_image = keep_previous_image,
                 **kwargs,
             )
@@ -41119,6 +41121,7 @@ class LlamaCppBackend:
                     sticky_manual = _sticky_manual,
                     sticky_tool_answer = _sticky_tool_answer,
                     force_reset = compact_context,
+                    keep_previous_plain = not continue_final_message,
                     keeps_boundary = _keeps_compaction_boundary(thread_id),
                     can_reset = _can_reset,
                     recall_offered = False,
@@ -42374,6 +42377,7 @@ class LlamaCppBackend:
             )
             _preflight_context_length = None
             _preflight_succeeded = False
+            _iteration_keep_plain = not _sticky_boundary_applied and not continue_final_message
             if context_overflow == "truncate_oldest" and self._effective_context_length:
                 _preflight_context_length = self._effective_context_length
                 try:
@@ -42424,6 +42428,7 @@ class LlamaCppBackend:
                         sticky_manual = _iteration_sticky_manual,
                         sticky_tool_answer = _iteration_tool_answer,
                         force_reset = _iteration_force_reset,
+                        keep_previous_plain = _iteration_keep_plain,
                         keep_previous_image = getattr(self, "is_vision", False),
                         **_compaction_fit_kwargs(context_policy, compaction_headroom_ratio),
                     )
@@ -42703,6 +42708,7 @@ class LlamaCppBackend:
                             tools_withheld = _memory_tool_withheld(thread_id, tools),
                         ),
                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
+                        keep_previous_plain = _iteration_keep_plain,
                         keep_previous_image = getattr(self, "is_vision", False),
                         **_compaction_fit_kwargs(context_policy, compaction_headroom_ratio),
                     )
@@ -45195,6 +45201,7 @@ class LlamaCppBackend:
         )
         _final_preflight_context_length = None
         _final_preflight_succeeded = False
+        _final_keep_plain = not _sticky_boundary_applied and not continue_final_message
         if context_overflow == "truncate_oldest" and self._effective_context_length:
             _final_preflight_context_length = self._effective_context_length
             try:
@@ -45242,6 +45249,7 @@ class LlamaCppBackend:
                     sticky_dropped = _final_sticky,
                     sticky_is_checkpoint = _final_sticky_is_checkpoint,
                     sticky_tool_answer = _final_tool_answer,
+                    keep_previous_plain = _final_keep_plain,
                     keep_previous_image = getattr(self, "is_vision", False),
                     **_compaction_fit_kwargs(context_policy, compaction_headroom_ratio),
                 )
@@ -45414,6 +45422,7 @@ class LlamaCppBackend:
                         # The final pass again, so again tool_choice is "none".
                         tools_withheld = True,
                     ),
+                    keep_previous_plain = _final_keep_plain,
                     keep_previous_image = getattr(self, "is_vision", False),
                     **_compaction_fit_kwargs(context_policy, compaction_headroom_ratio),
                 )
