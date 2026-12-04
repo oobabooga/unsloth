@@ -46,8 +46,9 @@ def sh(cmd, env=None, check=True, timeout=None):
 sh(f"git clone -q https://github.com/unslothai/unsloth u_base && git -C u_base checkout -q {args.u_sha}")
 sh(f"git clone -q https://github.com/unslothai/unsloth-zoo z_base && git -C z_base checkout -q {args.z_sha}")
 sh("cp -r u_base u_head && cp -r z_base z_head")
-sh(f"git -C u_head apply {HERE}/unsloth_head.diff && git -C u_head diff --stat")
-sh(f"git -C z_head apply {HERE}/zoo_head.diff && git -C z_head diff --stat")
+for tree, diff in (("u_head", "unsloth_head.diff"), ("z_head", "zoo_head.diff")):
+    if os.path.getsize(f"{HERE}/{diff}"):
+        sh(f"git -C {tree} apply {HERE}/{diff} && git -C {tree} diff --stat")
 if not args.skip_install:
     sh(f"{PY} -m pip install -q 'transformers==5.26.0' 'trl==1.19.0' 'peft>=0.18' accelerate bitsandbytes datasets xgrammar "
        "sentencepiece protobuf hf_transfer hf_xet tiktoken pillow msgspec cut_cross_entropy torchao einops psutil 2>&1 | tail -3")
