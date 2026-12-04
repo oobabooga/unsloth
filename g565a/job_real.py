@@ -11,6 +11,7 @@ ap.add_argument("--arms", default="text4,vision4,text16,studio")
 ap.add_argument("--text-steps", type=int, default=30)
 ap.add_argument("--skip-install", action="store_true", help="the stack (torch, transformers, trl, ...) is installed")
 ap.add_argument("--optim", default="adamw_8bit")
+ap.add_argument("--studio-tree", default="head")
 args = ap.parse_args()
 J = os.path.abspath(os.getcwd()); HERE = os.path.dirname(os.path.abspath(__file__)); PY = sys.executable
 ART = os.path.join(J, "artifacts"); os.makedirs(ART, exist_ok=True)
@@ -75,17 +76,17 @@ S["tree_sha"] = {"qwen4_exp.py": sha(f"{J}/z_head/unsloth_zoo/temporary_patches/
 save()
 
 
-def env_for(tag, extra=None):
-    e = dict(os.environ, PYTHONPATH=f"{J}/u_head:{J}/z_head", UNSLOTH_DISABLE_AUTO_UPDATES="1",
+def env_for(tag, extra=None, tree="head"):
+    e = dict(os.environ, PYTHONPATH=f"{J}/u_{tree}:{J}/z_{tree}", UNSLOTH_DISABLE_AUTO_UPDATES="1",
              UNSLOTH_COMPILE_LOCATION=f"{J}/cc_{tag}", HF_HUB_OFFLINE="0")
     e.update(extra or {})
     return e
 
 
-def arm(tag, api, task, load, flags, extra=None, reload=True, timeout=7200):
+def arm(tag, api, task, load, flags, extra=None, reload=True, timeout=7200, tree="head"):
     out = os.path.join(J, "runs", tag); shutil.rmtree(out, ignore_errors=True)
     rc, txt = sh(f"{PY} -u -W ignore {HERE}/arm.py --name {tag} --model {args.repo} --api {api} --task {task} --load {load} "
-                 f"--out {out} {flags}", env=env_for(tag, extra), check=False, timeout=timeout)
+                 f"--out {out} {flags}", env=env_for(tag, extra, tree), check=False, timeout=timeout)
     try:
         r = json.load(open(os.path.join(out, "result.json")))
     except Exception as e:
@@ -112,25 +113,42 @@ def arm(tag, api, task, load, flags, extra=None, reload=True, timeout=7200):
 if "text4" in ARMS:
     arm("real_fm_text_4bit", "fm", "text", "4bit",
         f"--data finetome --rows 300 --steps {args.text_steps} --seq 2048 --r 16 --bs 1 --ga 4 --gguf --optim {args.optim}")
+if "base_text4" in ARMS:
+    arm("base_fm_text_4bit_ga4", "fm", "text", "4bit",
+        f"--data finetome --rows 300 --steps 3 --seq 2048 --r 16 --bs 1 --ga 4 --optim {args.optim} --no-save", reload=False,
+        tree="base")
+if "base_pad" in ARMS:
+    arm("base_fm_text_4bit_ga4_pad2048", "fm", "text", "4bit",
+        f"--data finetome --rows 300 --steps 3 --seq 2048 --r 16 --bs 1 --ga 4 --optim {args.optim} --no-save --pad-to 2048",
+        reload=False, tree="base")
+for key, env in (("base_nocg", {"UNSLOTH_BLOCK_CUDAGRAPHS": "0"}), ("base_noblock", {"UNSLOTH_BLOCK_COMPILE": "0"}),
+                 ("base_again", {})):
+    if key in ARMS:
+        arm(f"base_fm_text_4bit_ga4_{key}", "fm", "text", "4bit",
+            f"--data finetome --rows 300 --steps 3 --seq 2048 --r 16 --bs 1 --ga 4 --optim {args.optim} --no-save",
+            extra=env, reload=False, tree="base")
 if "vision4" in ARMS:
     arm("real_fvm_vision_4bit", "fvm", "vision", "4bit", f"--data latex_ocr --rows 80 --steps 10 --seq 2048 --r 16 --bs 1 --ga 4 --optim {args.optim}",
         reload=False)
 if "text16" in ARMS:
     arm("real_fm_text_16bit", "fm", "text", "16bit", f"--data finetome --rows 200 --steps 10 --seq 2048 --r 16 --bs 1 --ga 4 --optim {args.optim}",
         reload=False)
-if "studio" in ARMS:
+STUDIO_ARMS = [(k, env) for k, env in (("studio", {}), ("studio_noblock", {"UNSLOTH_BLOCK_COMPILE": "0"}),
+                                       ("studio_nocg", {"UNSLOTH_BLOCK_CUDAGRAPHS": "0"})) if k in ARMS]
+if STUDIO_ARMS:
     rows = os.path.join(J, "rows.jsonl")
     sh(f"{PY} -c \"import json; from datasets import load_dataset; d = load_dataset('mlabonne/FineTome-100k', split='train[:200]'); "
        f"f = open('{rows}', 'w'); [f.write(json.dumps({{'conversations': r['conversations']}}) + chr(10)) for r in d]; f.close()\"")
     sh(f"{PY} -m pip install -q -r u_head/studio/backend/requirements/studio.txt 2>&1 | tail -3", check=False)
     sh(f"{PY} -m pip install -q 'transformers==5.26.0' 'trl==1.19.0' 2>&1 | tail -2", check=False)
-    e = env_for("studio", {"UNSLOTH_STUDIO_HOME": f"{J}/studio_home"})
-    rc, txt = sh(f"{PY} -u -W ignore {HERE}/studio_arm.py --backend-dir {J}/u_head/studio/backend --model {args.repo} "
-                 f"--data {rows} --out {ART}/real_studio.json --steps 6 --seq 2048", env=e, check=False, timeout=5400)
+for key, senv in STUDIO_ARMS:
+    e = env_for(key, {"UNSLOTH_STUDIO_HOME": f"{J}/studio_home_{key}", **senv}, tree=args.studio_tree)
+    rc, txt = sh(f"{PY} -u -W ignore {HERE}/studio_arm.py --backend-dir {J}/u_{args.studio_tree}/studio/backend --model {args.repo} "
+                 f"--data {rows} --out {ART}/real_{key}.json --steps 6 --seq 2048", env=e, check=False, timeout=5400)
     try:
-        S["arms"]["real_studio"] = json.load(open(f"{ART}/real_studio.json"))
+        S["arms"][f"real_{key}"] = json.load(open(f"{ART}/real_{key}.json"))
     except Exception as ex:
-        S["arms"]["real_studio"] = {"status": "NO_RESULT", "error": repr(ex), "tail": txt[-4000:]}
+        S["arms"][f"real_{key}"] = {"status": "NO_RESULT", "error": repr(ex), "tail": txt[-4000:]}
     save()
 log("SUMMARY", json.dumps({k: {"status": v.get("status"), "losses": (v.get("train") or {}).get("losses") or v.get("losses"),
                                "step_med": (v.get("train") or {}).get("step_median_s"),

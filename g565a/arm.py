@@ -29,6 +29,7 @@ ap.add_argument("--merge", action="store_true")
 ap.add_argument("--gguf", action="store_true")
 ap.add_argument("--no-save", action="store_true")
 ap.add_argument("--gc", default="unsloth", help="unsloth | true | false")
+ap.add_argument("--pad-to", type=int, default=0, help="pad every micro-batch to this multiple (fixed length)")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 T0 = time.time()
@@ -271,8 +272,22 @@ def do_train():
         from datasets import Dataset
         ds = Dataset.from_dict({"text": text_rows()})
         RES["sample_text"] = ds[0]["text"][:400]
-        cfg = SFTConfig(**common, dataset_text_field="text", max_length=args.seq, packing=args.packing)
+        extra_cfg = {"pad_to_multiple_of": args.pad_to, "padding_free": False} if args.pad_to else {}
+        cfg = SFTConfig(**common, dataset_text_field="text", max_length=args.seq, packing=args.packing, **extra_cfg)
         trainer = SFTTrainer(model=model, processing_class=tok, train_dataset=ds, args=cfg, callbacks=[CB()])
+    shapes = RES.setdefault("micro_batches", [])
+    collate = trainer.data_collator
+
+    def logged_collate(features):
+        batch = collate(features)
+        ids = batch.get("input_ids")
+        shapes.append(list(ids.shape) if ids is not None else None)
+        log(f"micro-batch {len(shapes)} input_ids {shapes[-1]}")
+        return batch
+
+    trainer.data_collator = logged_collate
+    if getattr(trainer, "train_dataset", None) is not None and hasattr(trainer, "_get_collator_with_removed_columns"):
+        pass
     torch.cuda.reset_peak_memory_stats()
     out = trainer.train()
     losses = [h["loss"] for h in trainer.state.log_history if "loss" in h]
