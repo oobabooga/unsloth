@@ -1,0 +1,217 @@
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+index 06b278a0bd..dfa5fcf2a9 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+@@ -10,6 +10,7 @@ UNSLOTH_H3_ROW_MOD=0 turns it off),
+ h3_qk_rope (bit-identical to the unfused norm + rope of its rounding, checked per device; on for every tier,
+ UNSLOTH_H3_IMAGE_QK_ROPE=0 turns it off; h3_qk_rope_once: the reference kernel's single-rounding rotation, as the video
+ denoiser, UNSLOTH_H3_QK_ROPE_ROUNDING=eager keeps diffusers' chain), the _native_flash pin on sm80 / sm89, and on Blackwell cuDNN (UNSLOTH_H3_STRIDED_ATTN=0 leaves native).
++ROCm: rocm_weight_pitch (the generic load's gfx11 Linear row pitch, resident tiers) and MIOpen immediate mode.
+ Tolerance-level: h3_int8_gemm_streamed (the streamed tier's int8 Linears take the int8 GEMM while their weight is on
+ the card; not byte-identical to the stock streamed path, the same GEMM the resident tiers run;
+ UNSLOTH_H3_IMAGE_INT8_GEMM_STREAMED=0 keeps the stock path), h3_fused_swiglu, h3_compiled (opt-in via UNSLOTH_H3_IMAGE_COMPILE=1: workspace
+@@ -28,6 +29,8 @@ QK_ROPE_ENV = "UNSLOTH_H3_IMAGE_QK_ROPE"
+ # "0": the streamed tier's int8 Linears keep the stock dequantize + matmul path
+ STREAMED_GEMM_ENV = "UNSLOTH_H3_IMAGE_INT8_GEMM_STREAMED"
+ LEVERS_ATTR = "_unsloth_h3_speed_levers"
++# diffusion_minimax_h3_image.H3_IMAGE_FAMILY_NAME (not imported: that module imports this one)
++FAMILY = "minimax-h3-image"
+ _RESIDENT_PLACEMENTS = ("resident", "dit_resident")
+ 
+ 
+@@ -115,6 +118,7 @@ def install_h3_image_speed(
+     env switch ``1``, its ``off`` keeps it off). ``attention_backend``: the load's attention pick; an explicit one other
+     than SageAttention replaces the automatic pick here (SageAttention is the DiT blocks' checkpoint route)."""
+     levers: list = []
++    _rocm_miopen_immediate(device, logger)
+     try:
+         levers = _install(
+             pipe,
+@@ -127,6 +131,8 @@ def install_h3_image_speed(
+     except Exception as exc:  # noqa: BLE001 - an optimisation: the stock path stays
+         if logger is not None:
+             logger.warning("diffusion.minimax_h3_image: speed levers skipped: %s", exc)
++    if _rocm_weight_pitch(pipe, plan, device, logger):
++        levers = list(levers) + ["rocm_weight_pitch"]
+     out = tuple(levers)
+     try:
+         setattr(pipe, LEVERS_ATTR, out)
+@@ -137,6 +143,50 @@ def install_h3_image_speed(
+     return out
+ 
+ 
++def _on_rocm(device: Any) -> bool:
++    try:
++        import torch
++
++        from .rocm_bf16 import is_rocm_torch
++        return (
++            torch.device(device).type == "cuda"
++            and is_rocm_torch(torch)
++            and torch.cuda.is_available()
++        )
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def _rocm_miopen_immediate(device: Any, logger: Any) -> bool:
++    """MIOpen immediate mode, as the generic image load sets it before its speed tiers (stability: no Find trial
++    launches on unseen VAE conv shapes); this load never reaches ``apply_speed_optims``."""
++    if not _on_rocm(device):
++        return False
++    try:
++        from .diffusion_speed import _enable_miopen_immediate
++        return _enable_miopen_immediate(logger)
++    except Exception:  # noqa: BLE001 - keep MIOpen's Find path
++        return False
++
++
++def _rocm_weight_pitch(pipe: Any, plan: Any, device: Any, logger: Any) -> bool:
++    """The generic image load's ROCm Linear row pitch (``diffusion_rocm_weight_pitch``) on the DiT: gfx1151's
++    ff.net.2 (K = 14336) and the K = 5376 projections otherwise run with aliasing row strides. Resident tiers only
++    (a streamed block's weights are refilled in place); armed here, padded on the first forward."""
++    transformer = getattr(pipe, "transformer", None)
++    if transformer is None or not speed_enabled() or not _on_rocm(device):
++        return False
++    if getattr(plan, "placement", None) not in _RESIDENT_PLACEMENTS:
++        return False
++    try:
++        from . import diffusion_rocm_weight_pitch as rocm_weight_pitch
++        return bool(rocm_weight_pitch.install(transformer, logger, family = FAMILY))
++    except Exception as exc:  # noqa: BLE001 - contiguous weights stay
++        if logger is not None:
++            logger.warning("diffusion.minimax_h3_image: rocm weight pitch skipped: %s", exc)
++        return False
++
++
+ def _dit_streamer_keeps_parameters(pipe: Any) -> bool:
+     """Only the pinned streamer copies into the same parameters; ``ModuleListStreamer`` swaps in new ones per call,
+     so the GEMM would always fall back while the row pads were already lost. A ``ModuleListStreamer`` with nothing
+diff --git a/studio/backend/tests/test_diffusion_minimax_h3_image_rocm_levers.py b/studio/backend/tests/test_diffusion_minimax_h3_image_rocm_levers.py
+new file mode 100644
+index 0000000000..0b31db1c39
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_minimax_h3_image_rocm_levers.py
+@@ -0,0 +1,122 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image's own load path takes the generic image load's ROCm levers (CPU, ROCm faked): the Linear row
++pitch on resident tiers and MIOpen immediate mode; nothing changes on NVIDIA or CPU."""
++
++from __future__ import annotations
++
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_minimax_h3_image_speed as S  # noqa: E402
++from core.inference import diffusion_rocm_weight_pitch as wp  # noqa: E402
++from core.inference import diffusion_speed as speed  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++
++
++@pytest.fixture
++def calls(monkeypatch):
++    got = {"pitch": [], "miopen": 0}
++
++    def fake_install(
++        module,
++        logger = None,
++        family = None,
++    ):
++        got["pitch"].append((module, family))
++        return 1
++
++    def fake_miopen(logger):
++        got["miopen"] += 1
++        return True
++
++    monkeypatch.setattr(wp, "install", fake_install)
++    monkeypatch.setattr(speed, "_enable_miopen_immediate", fake_miopen)
++    # the CUDA levers need a real card: only the ROCm additions are under test here
++    monkeypatch.setattr(S, "_install", lambda *a, **k: ["attention=sdpa"])
++    monkeypatch.delenv(S.SPEED_ENV, raising = False)
++    return got
++
++
++def _fake_gpu(monkeypatch, rocm: bool):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda t: rocm)
++
++
++def _pipe():
++    pipe = types.SimpleNamespace()
++    pipe.transformer = torch.nn.Linear(4, 4)
++    return pipe
++
++
++@pytest.mark.parametrize("placement", ["resident", "dit_resident"])
++def test_rocm_resident_tiers_arm_the_weight_pitch(monkeypatch, calls, placement):
++    _fake_gpu(monkeypatch, rocm = True)
++    pipe = _pipe()
++    plan = types.SimpleNamespace(placement = placement)
++    levers = S.install_h3_image_speed(pipe, plan, "cuda")
++    assert levers == ("attention=sdpa", "rocm_weight_pitch")
++    assert calls["pitch"] == [(pipe.transformer, "minimax-h3-image")]
++    assert calls["miopen"] == 1
++
++
++@pytest.mark.parametrize("placement", ["stream", "sequential", None])
++def test_streamed_and_offloaded_tiers_keep_contiguous_weights(monkeypatch, calls, placement):
++    _fake_gpu(monkeypatch, rocm = True)
++    levers = S.install_h3_image_speed(_pipe(), types.SimpleNamespace(placement = placement), "cuda")
++    assert "rocm_weight_pitch" not in levers
++    assert calls["pitch"] == []
++    assert calls["miopen"] == 1
++
++
++def test_the_speed_umbrella_turns_the_pitch_off_but_not_miopen_immediate(monkeypatch, calls):
++    _fake_gpu(monkeypatch, rocm = True)
++    monkeypatch.setenv(S.SPEED_ENV, "0")
++    levers = S.install_h3_image_speed(_pipe(), types.SimpleNamespace(placement = "resident"), "cuda")
++    assert "rocm_weight_pitch" not in levers
++    assert calls["pitch"] == []
++    # stability, not speed: the generic load sets it before its `off` return too
++    assert calls["miopen"] == 1
++
++
++def test_nvidia_and_cpu_loads_are_untouched(monkeypatch, calls):
++    _fake_gpu(monkeypatch, rocm = False)
++    plan = types.SimpleNamespace(placement = "resident")
++    assert S.install_h3_image_speed(_pipe(), plan, "cuda") == ("attention=sdpa",)
++    _fake_gpu(monkeypatch, rocm = True)
++    assert S.install_h3_image_speed(_pipe(), plan, "cpu") == ("attention=sdpa",)
++    assert calls["pitch"] == []
++    assert calls["miopen"] == 0
++
++
++def test_a_pitch_failure_keeps_the_other_levers(monkeypatch, calls):
++    _fake_gpu(monkeypatch, rocm = True)
++
++    def boom(*a, **k):
++        raise RuntimeError("no arch")
++
++    monkeypatch.setattr(wp, "install", boom)
++    levers = S.install_h3_image_speed(_pipe(), types.SimpleNamespace(placement = "resident"), "cuda")
++    assert levers == ("attention=sdpa",)
++
++
++def test_the_family_label_is_the_loaders():
++    from core.inference.diffusion_minimax_h3_image import H3_IMAGE_FAMILY_NAME
++    assert S.FAMILY == H3_IMAGE_FAMILY_NAME
++
++
++def test_the_real_pitch_install_is_a_no_op_off_gfx11(monkeypatch):
++    """Unpatched install: an arch outside gfx11 (here: none, CPU torch) arms nothing, so NVIDIA keys stay as they are."""
++    monkeypatch.delenv(wp.PITCH_ENV, raising = False)
++    monkeypatch.setattr(wp, "_arch", lambda device: None)
++    assert wp.install(torch.nn.Linear(4, 4), None, family = "minimax-h3-image") == 0
