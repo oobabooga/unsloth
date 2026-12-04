@@ -51,7 +51,7 @@ for tree, diff in (("u_head", "unsloth_head.diff"), ("z_head", "zoo_head.diff"))
         sh(f"git -C {tree} apply {HERE}/{diff} && git -C {tree} diff --stat")
 if not args.skip_install:
     sh(f"{PY} -m pip install -q 'transformers==5.26.0' 'trl==1.19.0' 'peft>=0.18' accelerate bitsandbytes datasets xgrammar "
-       "sentencepiece protobuf hf_transfer hf_xet tiktoken pillow msgspec cut_cross_entropy torchao einops psutil 2>&1 | tail -3")
+       "sentencepiece protobuf hf_transfer hf_xet tiktoken pillow msgspec cut_cross_entropy torchao einops psutil requests 2>&1 | tail -3")
 sh(f"{PY} -m pip install -q --no-deps --force-reinstall --no-cache-dir ./z_head ./u_head 2>&1 | tail -2")
 sh(f"{PY} -c 'import torch, transformers, trl, peft; print(torch.__version__, transformers.__version__, trl.__version__, peft.__version__, torch.cuda.get_device_name())'")
 sh("df -h / . | tail -2; free -g | head -2; nvidia-smi --query-gpu=name,memory.total --format=csv", check=False)

@@ -28,6 +28,7 @@ ap.add_argument("--trust-remote-code", action="store_true")
 ap.add_argument("--merge", action="store_true")
 ap.add_argument("--gguf", action="store_true")
 ap.add_argument("--no-save", action="store_true")
+ap.add_argument("--gc", default="unsloth", help="unsloth | true | false")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 T0 = time.time()
@@ -52,6 +53,8 @@ def phase(name, fn):
         return out
     except Exception as e:
         tb = traceback.format_exc()
+        with open(os.path.join(args.out, f"error_{name}.txt"), "w") as f:
+            f.write(f"{type(e).__name__}: {e}\n{tb}")
         log(f"PHASE {name} FAILED: {type(e).__name__}: {e}\n{tb[-3000:]}")
         RES["phases"][name] = {"ok": False, "s": round(time.time() - t, 1), "error": f"{type(e).__name__}: {str(e)[:600]}",
                                "tb": tb[-2500:]}
@@ -60,6 +63,8 @@ def phase(name, fn):
 
 
 import torch  # noqa: E402
+if os.environ.get("G565A_CKPT_DEBUG") == "1":
+    torch.utils.checkpoint.set_checkpoint_debug_enabled(True)
 
 PEAK = {"rss": 0}
 
@@ -158,7 +163,7 @@ if not RES["census"]["chat_template"]:
 # ------------------------------------------------------------------ LoRA
 def do_lora():
     kw = dict(r=args.r, lora_alpha=args.r, lora_dropout=0, bias="none", random_state=3407,
-              use_gradient_checkpointing="unsloth")
+              use_gradient_checkpointing={"unsloth": "unsloth", "true": True, "false": False}[args.gc])
     if args.targets:
         kw["target_modules"] = args.targets.split(",")
     if args.api == "flm" and not args.targets:
