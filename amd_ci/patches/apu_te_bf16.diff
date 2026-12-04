@@ -1,0 +1,85 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index bb5f8954d7..f1abba9900 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -2076,6 +2076,27 @@ def _rocm_linux_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
+     return int(available) - int(memory.free_mib) >= os_reserve
+ 
+ 
++def rocm_linux_apu_host_room_mib(memory: Any) -> Optional[int]:
++    """Host RAM a Linux ROCm unified-memory APU (Strix Halo gfx1151) can still hand the GPU after the unified OS
++    reserve; None when ``memory`` is not one (discrete, CUDA unified, MPS, CPU, Windows, unknown) or RAM is unread.
++    The GTT pool is carved from that RAM, so a pool reading alone can over-promise."""
++    if (
++        getattr(memory, "memory_kind", None) != "unified_memory"
++        or getattr(memory, "metal_working_set_mib", None) is not None
++        or str(getattr(memory, "device", None) or "").split(":")[0] != "cuda"
++        or not sys.platform.startswith("linux")
++    ):
++        return None
++    torch = sys.modules.get("torch")
++    if torch is None or not _torch_is_rocm(torch):
++        return None
++    available = _available_system_memory_mib()
++    if available is None:
++        return None
++    base = getattr(memory, "total_mib", None) or getattr(memory, "free_mib", None) or int(available)
++    return max(0, int(available) - _reserve_mib("unified_memory", int(base)))
++
++
+ def _budget_reserve_kind(memory: DeviceMemory) -> str:
+     if getattr(memory, "metal_working_set_mib", None) is not None:
+         return METAL_WORKING_SET
+diff --git a/studio/backend/core/inference/diffusion_precision.py b/studio/backend/core/inference/diffusion_precision.py
+index fc177d1712..afaea9baf1 100644
+--- a/studio/backend/core/inference/diffusion_precision.py
++++ b/studio/backend/core/inference/diffusion_precision.py
+@@ -132,10 +132,11 @@ def te_bf16_auto_margin_mib(required_mib: int) -> int:
+ 
+ def te_bf16_auto_fits(plan: Any) -> tuple[bool, str]:
+     """``plan`` is priced with the bf16 encoder on this card's free memory. Engage only when it keeps everything
+-    resident on one discrete card with ``max(512 MiB, 10%)`` of the requirement still free."""
++    resident on one discrete card, or on a Linux ROCm unified-memory APU (Strix Halo) whose host RAM also holds it,
++    with ``max(512 MiB, 10%)`` of the requirement still free."""
+     if plan is None:
+         return False, "no plan"
+-    from .diffusion_memory import OFFLOAD_NONE
++    from .diffusion_memory import OFFLOAD_NONE, rocm_linux_apu_host_room_mib
+ 
+     if getattr(plan, "offload_policy", None) != OFFLOAD_NONE:
+         return False, f"plan offloads ({getattr(plan, 'offload_policy', None)})"
+@@ -145,17 +146,29 @@ def te_bf16_auto_fits(plan: Any) -> tuple[bool, str]:
+     ):
+         return False, "plan streams or splits"
+     memory = getattr(plan, "device_memory", None)
+-    if getattr(memory, "memory_kind", None) != "discrete_vram":
+-        return False, f"memory kind {getattr(memory, 'memory_kind', None)}"
++    kind = getattr(memory, "memory_kind", None)
++    host_room = None
++    if kind == "unified_memory":
++        # Only a Linux ROCm APU: CUDA unified (Jetson / GB10), MPS and Windows HIP (free == total) stay int8.
++        host_room = rocm_linux_apu_host_room_mib(memory)
++        if host_room is None:
++            return False, f"memory kind {kind}"
++    elif kind != "discrete_vram":
++        return False, f"memory kind {kind}"
+     estimates = getattr(plan, "estimates", None) or {}
+     required = estimates.get("resident_required_mib")
+     budget = estimates.get("safe_device_budget_mib")
+     if required is None or budget is None:
+         return False, "unsized plan"
+     margin = te_bf16_auto_margin_mib(required)
+-    if int(required) + margin > int(budget):
+-        return False, f"needs {int(required)} + {margin} MiB, budget {int(budget)} MiB"
+-    return True, f"needs {int(required)} + {margin} MiB, budget {int(budget)} MiB"
++    why = f"needs {int(required)} + {margin} MiB, budget {int(budget)} MiB"
++    if host_room is not None:
++        why += f", ROCm APU host RAM room {int(host_room)} MiB"
++    if int(required) + margin > min(
++        int(budget), int(host_room) if host_room is not None else int(budget)
++    ):
++        return False, why
++    return True, why
+ 
+ 
+ def effective_te_quant(mode: Optional[str], family: Optional[str]) -> Optional[str]:
