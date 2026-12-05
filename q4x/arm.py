@@ -211,8 +211,8 @@ try:
                     gradient_accumulation_steps=args.ga, max_steps=args.steps, learning_rate=5e-4, warmup_steps=0,
                     logging_steps=1, optim="adamw_torch", seed=3407, report_to="none", save_strategy="no",
                     **({"pad_to_multiple_of": args.pad_multiple} if args.pad_multiple else {}),
-                    bf16=(torch.cuda.is_available() and torch.cuda.is_bf16_supported()) or os.environ.get("Q4X_CPU_BF16") == "1",
-                    fp16=torch.cuda.is_available() and not torch.cuda.is_bf16_supported(), max_length=args.seq, dataset_text_field="text", packing=False, dataset_num_proc=1)
+                    bf16=os.environ.get("Q4X_FP32") != "1" and ((torch.cuda.is_available() and torch.cuda.is_bf16_supported()) or os.environ.get("Q4X_CPU_BF16") == "1"),
+                    fp16=os.environ.get("Q4X_FP32") != "1" and torch.cuda.is_available() and not torch.cuda.is_bf16_supported(), max_length=args.seq, dataset_text_field="text", packing=False, dataset_num_proc=1)
     trainer = SFTTrainer(model=model, train_dataset=ds, processing_class=inner_tok, args=cfg, callbacks=[CB()])
     out = trainer.train()
     losses = [h["loss"] for h in trainer.state.log_history if "loss" in h]
