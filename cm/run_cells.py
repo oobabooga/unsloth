@@ -86,7 +86,8 @@ def main():
         if missing:
             log(ns.out, "cell %s SKIPPED: bins missing %s" % (name, missing)); continue
         od = os.path.join(ns.out, name); os.makedirs(od, exist_ok=True)
-        base = {"model": c.get("model") or ns.model, "rounds": ns.rounds, "ctx": ns.ctx, "scenarios": ["chat", "agent"], "engage": ENG, "port": 18431}
+        base = {"model": c.get("model") or ns.model, "rounds": ns.rounds, "ctx": ns.ctx, "scenarios": ["chat", "agent"], "engage": ENG, "port": 18431,
+                "common": ["-lv", "4"]}   # loader / scheduler INFO lines (engagement regexes) print only at verbosity 4
         args = c["argsets"][0]; engaged = None
         if c["trial"]:
             engaged = False
