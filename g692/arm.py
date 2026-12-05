@@ -248,6 +248,13 @@ try:
         RES["keep_base"] = dict(_kb.KEEP_BASE_STATS)
     except Exception:
         pass
+    try:
+        from unsloth.models import _block_compile as _bcm
+        RES["block_compile"] = _bcm.get_block_compile_stats()
+        RES["moe_outside_classes"] = sorted({type(m).__qualname__ for m in model.modules() if type(m).__qualname__.startswith("_ExpertsOutside_")})
+        log("BLOCKSTATS", json.dumps(RES["block_compile"], default=str)[:1500], "outside_classes", RES["moe_outside_classes"])
+    except Exception as e:
+        log("BLOCKSTATS error", repr(e))
     log("TRAIN", json.dumps(RES["train"], default=str)[:3000])
     log("DYNAMO graph_break_total", RES["dynamo"]["graph_break_total"], "stats", dict(counters["stats"]))
     RES["status"] = "TRAINED"; dump()
