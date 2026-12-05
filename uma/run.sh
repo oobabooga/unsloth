@@ -23,7 +23,7 @@ run_matrix() {
       for lm in none auto mmap; do
         local log="$OUT/${tag}_${b}_lz${lz}_lm${lm}.log"
         LD_LIBRARY_PATH="$W/bins/$b" timeout 600 "$W/bins/$b/llama-fit-params" -m "$M/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf" \
-          -ngl 999 -fa on --parallel 4 --fit-target 0 --lazy-mode $lz --load-mode $lm -lv 4 > "$log.out" 2> "$log"
+          -ngl 999 -fa on --parallel 4 --fit-target 0 --lazy-mode $lz --load-mode $lm -lv 5 > "$log.out" 2> "$log"
         local rc=$?
         echo "$tag $b lazy=$lz load=$lm rc=$rc fitted=[$(tr '\n' ' ' < "$log.out")] avail=$(grep MemAvailable /proc/meminfo | awk '{print int($2/1024)}')MiB" | tee -a "$OUT/summary.txt"
         grep -E "unified memory:|projected to use|context size reduced|device memory data|ROCm0|Vulkan0" "$log" | head -8 | sed 's/^/    /' >> "$OUT/summary.txt"
