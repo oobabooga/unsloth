@@ -1,8 +1,8 @@
 diff --git a/tests/test_block_compile.py b/tests/test_block_compile.py
-index f295f981d8..0c1087b779 100644
+index f295f981d8..89bc58b000 100644
 --- a/tests/test_block_compile.py
 +++ b/tests/test_block_compile.py
-@@ -122,6 +122,82 @@ def test_batch_change_does_not_recompile(monkeypatch, dynamic_batch):
+@@ -122,6 +122,92 @@ def test_batch_change_does_not_recompile(monkeypatch, dynamic_batch):
          assert extra >= 1  # the control: without the batch mark the batch change recompiles
  
  
@@ -16,14 +16,15 @@ index f295f981d8..0c1087b779 100644
 +
 +    def __init__(self):
 +        super().__init__()
-+        self.weight = torch.nn.Parameter(torch.randn(8, 8))
++        self.hidden_dim = 8
++        self.gate_up_proj = torch.nn.Parameter(torch.randn(8, 8))
 +
 +    def forward(self, x):
 +        if not hasattr(self, "_unsloth_moe_configs"):
 +            self._unsloth_moe_configs = None
 +        if self._unsloth_moe_configs is None:
 +            self._unsloth_moe_configs = _toy_moe_tune(x.shape[-1])
-+        return (x @ self.weight) * self._unsloth_moe_configs
++        return (x @ self.gate_up_proj) * self._unsloth_moe_configs
 +
 +
 +def test_moe_configs_settle_before_the_first_trace(monkeypatch):
@@ -39,23 +40,26 @@ index f295f981d8..0c1087b779 100644
 +        lambda fn, **kwargs: real_compile(fn, backend = counter, fullgraph = False, dynamic = None),
 +    )
 +    warmed = []
++    # zoo's moe_utils: the backend resolver's globals carry the selector and the Triton forward.
++    zoo = {"__name__": "unsloth_zoo.temporary_patches.moe_utils"}
++    exec("def forward_moe_backend(self, *args):\n    return None\n", zoo)
 +
-+    def warm(layer, hidden_states):
-+        # zoo's helper: one eager token through the experts.
-+        warmed.append(layer)
-+        with torch.no_grad():
-+            layer.mlp.experts(hidden_states[:1, :1])
++    def triton_forward(experts, x, index, weights):
++        warmed.append((experts, tuple(x.shape), tuple(index.shape)))
++        return experts(x)
 +
++    zoo.update(select_moe_backend = lambda: "unsloth_triton", forward_triton_grouped_gemm = triton_forward)
++    fake = types.ModuleType(zoo["__name__"])
++    fake.get_forward_moe_backend = lambda: zoo["forward_moe_backend"]
 +    for name in ("unsloth_zoo", "unsloth_zoo.temporary_patches"):
 +        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-+    fake = types.ModuleType("unsloth_zoo.temporary_patches.deepseek_v41")
-+    fake._warm_triton_moe_configs = warm
 +    monkeypatch.setitem(sys.modules, fake.__name__, fake)
 +    torch._dynamo.reset()
 +
 +    class ToyMoeBlock(torch.nn.Module):
 +        def __init__(self):
 +            super().__init__()
++            self.gate = types.SimpleNamespace(top_k = 2)
 +            self.experts = ToyMoeExperts()
 +
 +    class ToyMoeDecoderLayer(torch.nn.Module):
@@ -63,7 +67,12 @@ index f295f981d8..0c1087b779 100644
 +            super().__init__()
 +            self.mlp = ToyMoeBlock()
 +
-+        def forward(self, hidden_states, attention_mask = None, **kwargs):
++        def forward(
++            self,
++            hidden_states,
++            attention_mask = None,
++            **kwargs,
++        ):
 +            return hidden_states + self.mlp.experts(hidden_states)
 +
 +    M._wrap(ToyMoeDecoderLayer, {})
@@ -79,14 +88,15 @@ index f295f981d8..0c1087b779 100644
 +    step()
 +    torch._dynamo.reset()
 +    assert counter.frame_count == first  # no recompile once the configs exist
-+    assert warmed == layers  # once per layer, before its first compiled call
++    # Once per experts module, one token, before its layer's first compiled call.
++    assert warmed == [(layer.mlp.experts, (1, 8), (1, 2)) for layer in layers]
 +
 +
  class _MaskDecoderLayer(torch.nn.Module):
      """SDPA over a mask that transformers drops (None) for an unpadded micro batch."""
  
 diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
-index db968726b0..68e19fa1a8 100644
+index db968726b0..155ad68547 100644
 --- a/unsloth/models/_block_compile.py
 +++ b/unsloth/models/_block_compile.py
 @@ -3791,6 +3791,8 @@ def _wrap(
@@ -98,25 +108,51 @@ index db968726b0..68e19fa1a8 100644
          if _gdn_setup_pending(self):
              _prepare_gdn(self, hidden_states)
          if hidden_states.dim() == 3 and hidden_states.shape[1] > 1:
-@@ -4277,6 +4279,23 @@ def _experts_may_move(layer):
+@@ -4277,6 +4279,49 @@ def _experts_may_move(layer):
      return False
  
  
 +def _warm_moe_configs(layer, hidden_states):
-+    """Settle zoo's Triton MoE kernel configs eagerly, before the first trace. Set lazily on the experts'
-+    first call, they made the first compiled call trace a different graph than every later one (one
-+    recompile of the experts forward per run; zoo already warms them this way for DeepSeek V4.1)."""
++    """Settle zoo's Triton MoE kernel configs eagerly, before the first trace. Set lazily by the
++    experts' first call, they made the first compiled call trace a different graph than every later
++    one (one experts forward recompile per run). One eager token through each experts module settles
++    them, as zoo does for DeepSeek V4.1."""
 +    layer.__dict__["_unsloth_block_moe_warm"] = True
-+    try:
-+        from unsloth_zoo.temporary_patches.deepseek_v41 import _warm_triton_moe_configs
-+    except Exception:
++    if not isinstance(hidden_states, torch.Tensor):
 +        return
 +    try:
-+        _warm_triton_moe_configs(layer, hidden_states)
-+    except torch.OutOfMemoryError:
-+        raise
++        from unsloth_zoo.temporary_patches.moe_utils import get_forward_moe_backend
++
++        backend = get_forward_moe_backend().__globals__
++        if backend["select_moe_backend"]() != "unsloth_triton":
++            return
++        triton_forward = backend["forward_triton_grouped_gemm"]
 +    except Exception:
-+        pass
++        return
++    for block in layer.modules():
++        experts = _experts_of(block.__dict__.get("_modules", {}).get("experts"))
++        if experts is None or getattr(experts, "_unsloth_moe_configs", None) is not None:
++            continue
++        gate = getattr(block, "gate", None)
++        top_k = getattr(gate, "top_k", None) or getattr(block, "top_k", None)
++        hidden_dim = getattr(experts, "hidden_dim", None)
++        weight = getattr(experts, "gate_up_proj", None)
++        if not top_k or not hidden_dim or not isinstance(weight, torch.Tensor):
++            continue
++        device = weight.device
++        try:
++            with torch.no_grad():
++                triton_forward(
++                    experts,
++                    torch.zeros(1, int(hidden_dim), device = device, dtype = hidden_states.dtype),
++                    torch.zeros(1, int(top_k), device = device, dtype = torch.long),
++                    torch.zeros(1, int(top_k), device = device, dtype = hidden_states.dtype),
++                )
++        except torch.OutOfMemoryError:
++            raise
++        except Exception:
++            # Not ours to fail the step over: the first traced call then sets them as before.
++            pass
 +
 +
  def _eager_setup_pending(layer):
