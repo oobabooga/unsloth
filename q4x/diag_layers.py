@@ -108,6 +108,12 @@ else:
             else:
                 rows[key] = "missing in " + ("unsloth" if key not in cap else "ref")
         res[k] = rows
+    try:
+        from unsloth_zoo.temporary_patches import gdn_causal_conv1d as _gcc
+        res["_conv_stats"] = {k: v for k, v in dict(_gcc.GDN_CAUSAL_CONV1D_STATS).items()}
+        print(name, "CONV_STATS fallback", res["_conv_stats"], "disabled", _gcc._disabled())
+    except Exception as e:
+        print(name, "CONV_STATS fallback unavailable", e)
     json.dump(res, open(out, "w"), indent=1)
     for k in R["ids"]:
         print(name, k, "logits", res[k].get("logits"))
