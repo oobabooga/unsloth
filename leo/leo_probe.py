@@ -28,7 +28,8 @@ REV = "85a51187d937d87d799be9a10fa30732ee31432c"
 HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/%s/UD-Q4_K_XL/" % REV
 FILES = [("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144),
          ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240)]
-COMMON = ["-fa", "on", "-c", "16384", "-np", "1"]
+# -lv 4: the default verbosity hides the llama_* INFO lines (n_ubatch, MoE cache stats at shutdown); same for every arm
+COMMON = ["-fa", "on", "-c", "16384", "-np", "1", "-lv", "4"]
 CMOE = ["-cmoe", "--moe-cache-mib", "8192"]
 PF1 = {"GGML_SCHED_PREFETCH_EXPERTS": "1"}
 
@@ -241,7 +242,7 @@ def plan(kind, have):
         A.append({"name": "A_pf1_pall_fitu0", "group": "A_pf1_fitu0", "bin": "pall", "args": COMMON + CMOE + ["-fitu", "off"], "env": PF1})
         for g, extra in (("B_fit", ["--fit", "on"]), ("B_cmoe", ["-cmoe"])):
             for b in ("base", "pall", "p321"):
-                A.append({"name": "%s_%s" % (g, b), "group": g, "bin": b, "args": COMMON + extra + ["-lv", "4"], "env": {}})
+                A.append({"name": "%s_%s" % (g, b), "group": g, "bin": b, "args": COMMON + extra, "env": {}})
     elif kind == "timing":
         for g, env in (("A_pf1", PF1), ("A_pf0", {})):
             for b, lab in (("base", "base"), ("base", "baseAA"), ("p345", "p345"), ("pall", "pall")):
