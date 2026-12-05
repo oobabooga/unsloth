@@ -1,0 +1,1003 @@
+From a07305606d9ffc9fce66d3fe0918e5c6fe130149 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 3 Dec 2026 16:50:22 -0800
+Subject: [PATCH 1/7] llama : measure whether copying the host experts of large
+ ubatches whole ahead or only the routed experts is faster, and keep the
+ faster one (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)
+
+(cherry picked from commit 682e3f4a0c9878e7978c01634a6d64258f1d1153)
+---
+ src/llama-context.cpp        |  49 +++++++++++++++--
+ src/llama-context.h          |  16 ++++--
+ src/llama-prefetch-pick.h    |  93 ++++++++++++++++++++++++++++++++
+ tests/CMakeLists.txt         |   1 +
+ tests/test-prefetch-pick.cpp | 102 +++++++++++++++++++++++++++++++++++
+ 5 files changed, 254 insertions(+), 7 deletions(-)
+ create mode 100644 src/llama-prefetch-pick.h
+ create mode 100644 tests/test-prefetch-pick.cpp
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 361b8438cea..c73147de7b5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -422,8 +422,15 @@ llama_context::llama_context(
+             prefetch_min_batch = std::max(1, atoi(GGML_SCHED_PREFETCH_MIN_BATCH));
+         }
+ 
++        // unset: measured (see llama_prefetch_pick), 0: only the routed experts, 1: whole experts ahead
+         const char * GGML_SCHED_PREFETCH_EXPERTS = getenv("GGML_SCHED_PREFETCH_EXPERTS");
+-        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr && atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0;
++        if (GGML_SCHED_PREFETCH_EXPERTS != nullptr && *GGML_SCHED_PREFETCH_EXPERTS != '\0') {
++            prefetch_pick.forced = atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0 ? 1 : 0;
++        }
++        const char * GGML_SCHED_PREFETCH_RECHECK = getenv("GGML_SCHED_PREFETCH_RECHECK");
++        if (GGML_SCHED_PREFETCH_RECHECK != nullptr) {
++            prefetch_pick.recheck = std::max(0, atoi(GGML_SCHED_PREFETCH_RECHECK));
++        }
+     }
+ 
+     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+@@ -1980,7 +1987,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
++    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
++            prefetch_experts_graph == prefetch_experts) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -2010,8 +2018,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             return nullptr;
+         }
+ 
+-        gf_res_prev_active   = res;
+-        moe_cache_seed_graph = moe_cache_seed;
++        gf_res_prev_active     = res;
++        moe_cache_seed_graph   = moe_cache_seed;
++        prefetch_experts_graph = prefetch_experts;
+     }
+ 
+     // set the input data for the input tensors
+@@ -2570,6 +2579,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         ggml_status status;
+ 
++        // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
++        bool    pf_timed = false;
++        int     pf_mode  = 0;
++        int64_t pf_t0    = 0;
++        if (ubatch.n_tokens >= prefetch_min_batch) {
++            if (prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0) {
++                pf_mode = prefetch_pick.next(cparams.n_ubatch, &pf_timed);
++            } else {
++                pf_mode = prefetch_pick.current(cparams.n_ubatch);
++            }
++        } else {
++            pf_mode = prefetch_pick.forced == 1 ? 1 : 0;
++        }
++        prefetch_experts = pf_mode == 1;
++        if (pf_timed) {
++            // the work queued before this ubatch is not part of its time
++            ggml_backend_sched_synchronize(sched.get());
++            pf_t0 = ggml_time_us();
++        }
++
+         // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
+         if (moe_cache) {
+             const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
+@@ -2586,6 +2615,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
+         }
+ 
++        if (pf_timed && res) {
++            ggml_backend_sched_synchronize(sched.get());
++            const double t = (ggml_time_us() - pf_t0)/1e6;
++            if (prefetch_pick.report(cparams.n_ubatch, pf_mode, t)) {
++                const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
++                LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s copying the routed experts, %.3f s copying whole experts ahead "
++                    "(%d ubatches each) -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
++                    b.t[0], b.t[1], b.n[0], b.choice == 1 ? "whole experts" : "routed experts");
++            }
++        }
++
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+             llama_pos pos_min[LLAMA_MAX_SEQ];
+@@ -3459,6 +3499,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+         return false;
+     }
++    lctx->prefetch_host_experts = true;
+ 
+     // Later loop passes used to read the device copy made for the first pass of a shared host weight.
+     // llama_model_shared_host_views gives every later visit its own view, so each pass gets its own copy and the experts it selects are enough.
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 8bf1bf2c739..a44d024b640 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -5,6 +5,7 @@
+ #include "llama-cparams.h"
+ #include "llama-graph.h"
+ #include "llama-adapter.h"
++#include "llama-prefetch-pick.h"
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-moe-cache.h"
+@@ -492,9 +493,18 @@ private:
+ 
+     int64_t prefetch_min_batch = 256;
+ 
+-    // copies the whole host experts ahead of the routing (GGML_SCHED_PREFETCH_EXPERTS=1), off by default: a prompt routes to far fewer than all experts,
+-    // and on a slow host link (e.g. PCIe x4 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
+-    bool prefetch_experts = false;
++    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known
++    // (upstream's path): a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy
++    // call per run of routed experts and a routing readback per layer, and it overlaps the compute; which one is faster depends on the
++    // platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
++    llama_prefetch_pick prefetch_pick;
++
++    // mode of the ubatch being processed (true: whole), and of the allocated graph (the copies are planned when it is allocated)
++    bool prefetch_experts       = false;
++    bool prefetch_experts_graph = false;
++
++    // a copy of host experts was seen (sched_copy_experts): only then are large ubatches measured
++    bool prefetch_host_experts = false;
+ 
+     int64_t prefetch_n_tokens = 0;
+ 
+diff --git a/src/llama-prefetch-pick.h b/src/llama-prefetch-pick.h
+new file mode 100644
+index 00000000000..9699ac63246
+--- /dev/null
++++ b/src/llama-prefetch-pick.h
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++#pragma once
++
++// picks how the host experts of large ubatches are copied to the device, from the time the first such ubatches take:
++//   routed (0): only the experts the ubatch routes to, once its routing is known (upstream's path)
++//   whole  (1): every expert of the weight, ahead of the routing on the scheduler copy queue
++// which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes),
++// so it is measured: per ubatch size, one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order cancels
++// the cost that grows with the KV position), and whole is kept only if it is at least 5% faster; an undecided size uses routed
++
++#include <cstdint>
++#include <map>
++
++struct llama_prefetch_pick {
++    static constexpr int    n_warmup = 1;
++    static constexpr int    n_probe  = 4;
++    static constexpr double margin   = 0.95;
++
++    int     forced  = -1; // GGML_SCHED_PREFETCH_EXPERTS: -1 measure, 0 routed, 1 whole
++    int64_t recheck = 0;  // GGML_SCHED_PREFETCH_RECHECK: measure again after this many ubatches of a decided size (0: never)
++
++    struct bucket {
++        int     n_seen = 0;           // eligible ubatches since the measurement (re)started
++        double  t[2]   = { 0.0, 0.0 }; // timed seconds per mode
++        int     n[2]   = { 0, 0 };
++        int     choice = -1;          // -1 undecided
++        int64_t since  = 0;           // ubatches since the decision
++    };
++    std::map<int64_t, bucket> buckets;
++
++    static int probe_mode(int k) {
++        return k == 1 || k == 2 ? 1 : 0;
++    }
++
++    // mode of a large ubatch that cannot be timed (e.g. partial or with outputs): the decision so far
++    int current(int64_t n_ubatch) const {
++        if (forced >= 0) {
++            return forced;
++        }
++        auto it = buckets.find(n_ubatch);
++        return it != buckets.end() && it->second.choice >= 0 ? it->second.choice : 0;
++    }
++
++    // mode of the next eligible ubatch of this size; *timed: report its time with report()
++    int next(int64_t n_ubatch, bool * timed) {
++        *timed = false;
++        if (forced >= 0) {
++            return forced;
++        }
++        bucket & b = buckets[n_ubatch];
++        if (b.choice >= 0) {
++            if (recheck <= 0 || b.since < recheck) {
++                b.since++;
++                return b.choice;
++            }
++            // measure again, without a new warm-up
++            b = bucket();
++            b.n_seen = n_warmup;
++        }
++        if (b.n_seen < n_warmup) {
++            b.n_seen++;
++            return 0;
++        }
++        int k = b.n_seen - n_warmup;
++        if (k >= n_probe) {
++            // a timed ubatch was not reported (e.g. it failed): start the measurement over
++            b = bucket();
++            b.n_seen = n_warmup;
++            k = 0;
++        }
++        b.n_seen++;
++        *timed = true;
++        return probe_mode(k);
++    }
++
++    // time of a timed ubatch; returns true when this decided the size
++    bool report(int64_t n_ubatch, int mode, double seconds) {
++        bucket & b = buckets[n_ubatch];
++        if (b.choice >= 0 || mode < 0 || mode > 1) {
++            return false;
++        }
++        b.t[mode] += seconds;
++        b.n[mode]++;
++        if (b.n[0] + b.n[1] < n_probe || b.n[0] != b.n[1]) {
++            return false;
++        }
++        b.choice = b.t[1] < margin*b.t[0] ? 1 : 0;
++        b.since  = 0;
++        return true;
++    }
++};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 26d05d28feb..233af05936f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -462,6 +462,7 @@ endif()
+ 
+ llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+ llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
++llama_build_and_test(test-prefetch-pick.cpp)
+ 
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+diff --git a/tests/test-prefetch-pick.cpp b/tests/test-prefetch-pick.cpp
+new file mode 100644
+index 00000000000..0bbe5859eba
+--- /dev/null
++++ b/tests/test-prefetch-pick.cpp
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++// llama_prefetch_pick: one warm-up, then routed, whole, whole, routed timed; whole only when at least 5% faster; forced modes; re-check
++
++#include "../src/llama-prefetch-pick.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
++
++// runs n eligible ubatches with the given seconds per mode; returns the modes used
++static std::vector<int> run(llama_prefetch_pick & p, int64_t n_ubatch, int n, double t_routed, double t_whole) {
++    std::vector<int> modes;
++    for (int i = 0; i < n; ++i) {
++        bool timed = false;
++        const int m = p.next(n_ubatch, &timed);
++        modes.push_back(m);
++        if (timed) {
++            p.report(n_ubatch, m, m == 1 ? t_whole : t_routed);
++        }
++    }
++    return modes;
++}
++
++int main() {
++    // whole clearly faster: warm-up routed, probe R W W R, then whole
++    {
++        llama_prefetch_pick p;
++        const auto m = run(p, 512, 8, 2.0, 1.0);
++        CHECK((m == std::vector<int>{ 0, 0, 1, 1, 0, 1, 1, 1 }));
++        CHECK(p.current(512) == 1);
++        CHECK(p.current(2048) == 0); // another size is undecided: routed
++    }
++    // routed faster: stays routed
++    {
++        llama_prefetch_pick p;
++        const auto m = run(p, 512, 8, 1.0, 1.4);
++        CHECK((m == std::vector<int>{ 0, 0, 1, 1, 0, 0, 0, 0 }));
++        CHECK(p.current(512) == 0);
++    }
++    // whole faster by less than the margin: routed
++    {
++        llama_prefetch_pick p;
++        run(p, 512, 8, 1.0, 0.97);
++        CHECK(p.current(512) == 0);
++    }
++    // before the measurement ends nothing is decided
++    {
++        llama_prefetch_pick p;
++        run(p, 512, 4, 2.0, 1.0);
++        CHECK(p.current(512) == 0);
++        CHECK(p.buckets[512].choice == -1);
++    }
++    // sizes are measured independently
++    {
++        llama_prefetch_pick p;
++        run(p, 512, 5, 1.0, 1.5);
++        run(p, 2048, 5, 1.5, 1.0);
++        CHECK(p.current(512) == 0 && p.current(2048) == 1);
++    }
++    // forced modes never time and never change
++    for (int f = 0; f <= 1; ++f) {
++        llama_prefetch_pick p;
++        p.forced = f;
++        bool timed = true;
++        for (int i = 0; i < 10; ++i) {
++            CHECK(p.next(512, &timed) == f && !timed);
++        }
++        CHECK(p.current(512) == f);
++    }
++    // a timed ubatch that is never reported (it failed): the measurement starts over instead of deciding on partial data
++    {
++        llama_prefetch_pick p;
++        bool timed = false;
++        p.next(512, &timed);                               // warm-up
++        for (int k = 0; k < 4; ++k) {
++            const int m = p.next(512, &timed);
++            CHECK(timed);
++            if (k != 2) {
++                p.report(512, m, m == 1 ? 1.0 : 2.0);
++            }
++        }
++        CHECK(p.buckets[512].choice == -1);
++        const auto m = run(p, 512, 5, 2.0, 1.0);
++        CHECK((m == std::vector<int>{ 0, 1, 1, 0, 1 }));
++    }
++    // re-check after N decided ubatches, without a new warm-up
++    {
++        llama_prefetch_pick p;
++        p.recheck = 3;
++        run(p, 512, 5, 2.0, 1.0);                          // whole
++        CHECK(p.current(512) == 1);
++        const auto m = run(p, 512, 8, 1.0, 2.0);           // 3 more as whole, then measured again: routed now faster
++        CHECK((m == std::vector<int>{ 1, 1, 1, 0, 1, 1, 0, 0 }));
++        CHECK(p.current(512) == 0);
++    }
++    printf("OK\n");
++    return 0;
++}
+-- 
+2.43.0
+
+
+From 6ac3270ae9500204d3af3a016a4432dd14337368 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 3 Dec 2026 16:50:24 -0800
+Subject: [PATCH 2/7] ggml-backend : no retire events for the staging slots of
+ a graph without copies on the copy queue
+
+(cherry picked from commit bfb7b810e94b025e8c3d1053d6558031161000f7)
+---
+ ggml/src/ggml-backend.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 6e2f59bf2d7..1add5539f9a 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2992,8 +2992,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         // the slot can be refilled once this split has been computed
++        // a graph without copies on the copy queue (e.g. generation) records nothing: the copies of a later graph wait for its start
+         if (pf_split) {
+-            ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
++            if (sched->pf[split_backend_id].n_async > 0) {
++                ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
++            }
+             sched->pf[split_backend_id].consumed++;
+             ggml_backend_sched_prefetch_issue(sched);
+         }
+-- 
+2.43.0
+
+
+From cbea64ba84f5d6616495de1b78328f1f5c597099 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 3 Dec 2026 17:04:52 -0800
+Subject: [PATCH 3/7] llama : time the two whole-expert ubatches of the
+ measurement as one span, a sync between them hides the overlap with the
+ ubatch before
+
+(cherry picked from commit 50fd87eef855b54a0c3cd10b2550363a84794d0f)
+---
+ src/llama-context.cpp        | 64 ++++++++++++++++++-----------
+ src/llama-context.h          |  9 +++++
+ src/llama-prefetch-pick.h    | 78 ++++++++++++++++++++++--------------
+ tests/test-prefetch-pick.cpp | 77 +++++++++++++++++++++++++----------
+ 4 files changed, 155 insertions(+), 73 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c73147de7b5..c91fff4453d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2580,24 +2580,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_status status;
+ 
+         // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
+-        bool    pf_timed = false;
+-        int     pf_mode  = 0;
+-        int64_t pf_t0    = 0;
+-        if (ubatch.n_tokens >= prefetch_min_batch) {
+-            if (prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0) {
+-                pf_mode = prefetch_pick.next(cparams.n_ubatch, &pf_timed);
++        llama_prefetch_pick::step pf_step;
++        {
++            const bool large    = ubatch.n_tokens >= prefetch_min_batch;
++            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0;
++            if (timeable) {
++                pf_step = prefetch_pick.next(cparams.n_ubatch);
+             } else {
+-                pf_mode = prefetch_pick.current(cparams.n_ubatch);
++                pf_step.mode = large ? prefetch_pick.current(cparams.n_ubatch) : (prefetch_pick.forced == 1 ? 1 : 0);
++            }
++            // a timed span only covers consecutive ubatches
++            if (pf_span.open && (!timeable || pf_step.start)) {
++                prefetch_pick.abort(cparams.n_ubatch);
++                pf_span.open = false;
++                if (!timeable) {
++                    pf_step = llama_prefetch_pick::step();
++                    pf_step.mode = large ? prefetch_pick.current(cparams.n_ubatch) : (prefetch_pick.forced == 1 ? 1 : 0);
++                }
++            }
++            if (pf_step.start) {
++                // the work queued before the span is not part of its time
++                ggml_backend_sched_synchronize(sched.get());
++                pf_span.open = true;
++                pf_span.mode = pf_step.mode;
++                pf_span.n    = 0;
++                pf_span.t0   = ggml_time_us();
+             }
+-        } else {
+-            pf_mode = prefetch_pick.forced == 1 ? 1 : 0;
+-        }
+-        prefetch_experts = pf_mode == 1;
+-        if (pf_timed) {
+-            // the work queued before this ubatch is not part of its time
+-            ggml_backend_sched_synchronize(sched.get());
+-            pf_t0 = ggml_time_us();
+         }
++        prefetch_experts = pf_step.mode == 1;
+ 
+         // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
+         if (moe_cache) {
+@@ -2615,14 +2625,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
+         }
+ 
+-        if (pf_timed && res) {
+-            ggml_backend_sched_synchronize(sched.get());
+-            const double t = (ggml_time_us() - pf_t0)/1e6;
+-            if (prefetch_pick.report(cparams.n_ubatch, pf_mode, t)) {
+-                const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
+-                LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s copying the routed experts, %.3f s copying whole experts ahead "
+-                    "(%d ubatches each) -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
+-                    b.t[0], b.t[1], b.n[0], b.choice == 1 ? "whole experts" : "routed experts");
++        if (pf_span.open) {
++            if (!res) {
++                prefetch_pick.abort(cparams.n_ubatch);
++                pf_span.open = false;
++            } else {
++                pf_span.n++;
++                if (pf_step.end) {
++                    ggml_backend_sched_synchronize(sched.get());
++                    pf_span.open = false;
++                    if (prefetch_pick.report(cparams.n_ubatch, pf_span.mode, (ggml_time_us() - pf_span.t0)/1e6, pf_span.n)) {
++                        const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
++                        LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s per ubatch copying the routed experts, %.3f s copying whole "
++                            "experts ahead -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
++                            b.t[0]/b.n[0], b.t[1]/b.n[1], b.choice == 1 ? "whole experts" : "routed experts");
++                    }
++                }
+             }
+         }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index a44d024b640..45572cef0d3 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -506,6 +506,15 @@ private:
+     // a copy of host experts was seen (sched_copy_experts): only then are large ubatches measured
+     bool prefetch_host_experts = false;
+ 
++    // the timed span of llama_prefetch_pick in progress
++    struct {
++        bool    open = false;
++        int     mode = 0;
++        int     n    = 0;
++        int64_t t0   = 0;
++    } pf_span;
++
++    // tokens of the ubatch whose graph the scheduler is allocating, read by sched_prefetch_mode
+     int64_t prefetch_n_tokens = 0;
+ 
+     ggml_backend_t backend_cpu = nullptr;
+diff --git a/src/llama-prefetch-pick.h b/src/llama-prefetch-pick.h
+index 9699ac63246..8fdf3997840 100644
+--- a/src/llama-prefetch-pick.h
++++ b/src/llama-prefetch-pick.h
+@@ -7,8 +7,10 @@
+ //   routed (0): only the experts the ubatch routes to, once its routing is known (upstream's path)
+ //   whole  (1): every expert of the weight, ahead of the routing on the scheduler copy queue
+ // which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes),
+-// so it is measured: per ubatch size, one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order cancels
+-// the cost that grows with the KV position), and whole is kept only if it is at least 5% faster; an undecided size uses routed
++// so it is measured per ubatch size: one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order
++// cancels the cost that grows with the KV position). The two whole ubatches are timed as one span without a sync between them: the
++// copies of a whole ubatch overlap the end of the one before, which a sync would hide. Whole is kept only if it is at least 3% faster
++// (the span still starts after a sync, which only penalizes whole); an undecided size uses routed.
+ 
+ #include <cstdint>
+ #include <map>
+@@ -16,24 +18,27 @@
+ struct llama_prefetch_pick {
+     static constexpr int    n_warmup = 1;
+     static constexpr int    n_probe  = 4;
+-    static constexpr double margin   = 0.95;
++    static constexpr double margin   = 0.97;
+ 
+     int     forced  = -1; // GGML_SCHED_PREFETCH_EXPERTS: -1 measure, 0 routed, 1 whole
+     int64_t recheck = 0;  // GGML_SCHED_PREFETCH_RECHECK: measure again after this many ubatches of a decided size (0: never)
+ 
++    // what the caller does around one ubatch
++    struct step {
++        int  mode  = 0;
++        bool start = false; // synchronize and start the clock before it
++        bool end   = false; // synchronize after it and report() the time since the start
++    };
++
+     struct bucket {
+-        int     n_seen = 0;           // eligible ubatches since the measurement (re)started
++        int     n_seen = 0;            // eligible ubatches since the measurement (re)started
+         double  t[2]   = { 0.0, 0.0 }; // timed seconds per mode
+-        int     n[2]   = { 0, 0 };
+-        int     choice = -1;          // -1 undecided
+-        int64_t since  = 0;           // ubatches since the decision
++        int     n[2]   = { 0, 0 };     // timed ubatches per mode
++        int     choice = -1;           // -1 undecided
++        int64_t since  = 0;            // ubatches since the decision
+     };
+     std::map<int64_t, bucket> buckets;
+ 
+-    static int probe_mode(int k) {
+-        return k == 1 || k == 2 ? 1 : 0;
+-    }
+-
+     // mode of a large ubatch that cannot be timed (e.g. partial or with outputs): the decision so far
+     int current(int64_t n_ubatch) const {
+         if (forced >= 0) {
+@@ -43,51 +48,66 @@ struct llama_prefetch_pick {
+         return it != buckets.end() && it->second.choice >= 0 ? it->second.choice : 0;
+     }
+ 
+-    // mode of the next eligible ubatch of this size; *timed: report its time with report()
+-    int next(int64_t n_ubatch, bool * timed) {
+-        *timed = false;
++    // the next eligible ubatch of this size (full, no outputs) follows the previous one directly
++    step next(int64_t n_ubatch) {
++        step s;
+         if (forced >= 0) {
+-            return forced;
++            s.mode = forced;
++            return s;
+         }
+         bucket & b = buckets[n_ubatch];
+         if (b.choice >= 0) {
+             if (recheck <= 0 || b.since < recheck) {
+                 b.since++;
+-                return b.choice;
++                s.mode = b.choice;
++                return s;
+             }
+-            // measure again, without a new warm-up
+-            b = bucket();
+-            b.n_seen = n_warmup;
++            restart(b);
+         }
+         if (b.n_seen < n_warmup) {
+             b.n_seen++;
+-            return 0;
++            return s;
+         }
+         int k = b.n_seen - n_warmup;
+         if (k >= n_probe) {
+             // a timed ubatch was not reported (e.g. it failed): start the measurement over
+-            b = bucket();
+-            b.n_seen = n_warmup;
++            restart(b);
+             k = 0;
+         }
+         b.n_seen++;
+-        *timed = true;
+-        return probe_mode(k);
++        s.mode  = k == 1 || k == 2 ? 1 : 0;
++        s.start = k != 2;
++        s.end   = k != 1;
++        return s;
+     }
+ 
+-    // time of a timed ubatch; returns true when this decided the size
+-    bool report(int64_t n_ubatch, int mode, double seconds) {
++    // the whole span was interrupted (another ubatch ran between its two ubatches): measure again from the first timed ubatch
++    void abort(int64_t n_ubatch) {
++        auto it = buckets.find(n_ubatch);
++        if (it != buckets.end() && it->second.choice < 0 && it->second.n_seen > n_warmup) {
++            restart(it->second);
++        }
++    }
++
++    // time of a timed span of n ubatches in one mode; returns true when this decided the size
++    bool report(int64_t n_ubatch, int mode, double seconds, int n) {
+         bucket & b = buckets[n_ubatch];
+         if (b.choice >= 0 || mode < 0 || mode > 1) {
+             return false;
+         }
+         b.t[mode] += seconds;
+-        b.n[mode]++;
+-        if (b.n[0] + b.n[1] < n_probe || b.n[0] != b.n[1]) {
++        b.n[mode] += n;
++        if (b.n[0] < 2 || b.n[1] < 2) {
+             return false;
+         }
+-        b.choice = b.t[1] < margin*b.t[0] ? 1 : 0;
++        b.choice = b.t[1]/b.n[1] < margin*b.t[0]/b.n[0] ? 1 : 0;
+         b.since  = 0;
+         return true;
+     }
++
++private:
++    static void restart(bucket & b) {
++        b = bucket();
++        b.n_seen = n_warmup;
++    }
+ };
+diff --git a/tests/test-prefetch-pick.cpp b/tests/test-prefetch-pick.cpp
+index 0bbe5859eba..4c13c6e34c4 100644
+--- a/tests/test-prefetch-pick.cpp
++++ b/tests/test-prefetch-pick.cpp
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+-// llama_prefetch_pick: one warm-up, then routed, whole, whole, routed timed; whole only when at least 5% faster; forced modes; re-check
++// llama_prefetch_pick: one warm-up, then routed, whole + whole (one span), routed timed; whole only when at least 3% faster per
++// ubatch; forced modes; interrupted spans; re-check
+ 
+ #include "../src/llama-prefetch-pick.h"
+ 
+@@ -11,15 +12,29 @@
+ 
+ #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+ 
+-// runs n eligible ubatches with the given seconds per mode; returns the modes used
++// runs n consecutive eligible ubatches with the given seconds per ubatch and mode, like llama_context::decode; returns the modes used
+ static std::vector<int> run(llama_prefetch_pick & p, int64_t n_ubatch, int n, double t_routed, double t_whole) {
+     std::vector<int> modes;
++    bool   open = false;
++    int    mode = 0, cnt = 0;
++    double t    = 0.0;
+     for (int i = 0; i < n; ++i) {
+-        bool timed = false;
+-        const int m = p.next(n_ubatch, &timed);
+-        modes.push_back(m);
+-        if (timed) {
+-            p.report(n_ubatch, m, m == 1 ? t_whole : t_routed);
++        const auto s = p.next(n_ubatch);
++        modes.push_back(s.mode);
++        if (open && s.start) {
++            p.abort(n_ubatch);
++            open = false;
++        }
++        if (s.start) {
++            open = true; mode = s.mode; cnt = 0; t = 0.0;
++        }
++        if (open) {
++            t += s.mode == 1 ? t_whole : t_routed;
++            cnt++;
++            if (s.end) {
++                p.report(n_ubatch, mode, t, cnt);
++                open = false;
++            }
+         }
+     }
+     return modes;
+@@ -34,6 +49,15 @@ int main() {
+         CHECK(p.current(512) == 1);
+         CHECK(p.current(2048) == 0); // another size is undecided: routed
+     }
++    // the steps: R starts and ends, W1 starts only, W2 ends only, R starts and ends
++    {
++        llama_prefetch_pick p;
++        auto s = p.next(512); CHECK(!s.start && !s.end && s.mode == 0); // warm-up, untimed
++        s = p.next(512); CHECK(s.mode == 0 && s.start && s.end);
++        s = p.next(512); CHECK(s.mode == 1 && s.start && !s.end);
++        s = p.next(512); CHECK(s.mode == 1 && !s.start && s.end);
++        s = p.next(512); CHECK(s.mode == 0 && s.start && s.end);
++    }
+     // routed faster: stays routed
+     {
+         llama_prefetch_pick p;
+@@ -41,11 +65,14 @@ int main() {
+         CHECK((m == std::vector<int>{ 0, 0, 1, 1, 0, 0, 0, 0 }));
+         CHECK(p.current(512) == 0);
+     }
+-    // whole faster by less than the margin: routed
++    // whole faster by less than the margin: routed; by more: whole
+     {
+         llama_prefetch_pick p;
+-        run(p, 512, 8, 1.0, 0.97);
++        run(p, 512, 8, 1.0, 0.98);
+         CHECK(p.current(512) == 0);
++        llama_prefetch_pick q;
++        run(q, 512, 8, 1.0, 0.96);
++        CHECK(q.current(512) == 1);
+     }
+     // before the measurement ends nothing is decided
+     {
+@@ -65,23 +92,31 @@ int main() {
+     for (int f = 0; f <= 1; ++f) {
+         llama_prefetch_pick p;
+         p.forced = f;
+-        bool timed = true;
+         for (int i = 0; i < 10; ++i) {
+-            CHECK(p.next(512, &timed) == f && !timed);
++            const auto s = p.next(512);
++            CHECK(s.mode == f && !s.start && !s.end);
+         }
+         CHECK(p.current(512) == f);
+     }
+-    // a timed ubatch that is never reported (it failed): the measurement starts over instead of deciding on partial data
++    // the whole span is interrupted (another ubatch between W1 and W2): measured again from the first timed ubatch, no decision on partial data
+     {
+         llama_prefetch_pick p;
+-        bool timed = false;
+-        p.next(512, &timed);                               // warm-up
++        p.next(512);                         // warm-up
++        auto s = p.next(512);                // R
++        p.report(512, 0, 2.0, 1);
++        s = p.next(512);                     // W1, span open
++        CHECK(s.mode == 1 && s.start && !s.end);
++        p.abort(512);                        // an output ubatch ran in between
++        CHECK(p.buckets[512].choice == -1 && p.buckets[512].n[0] == 0);
++        const auto m = run(p, 512, 5, 2.0, 1.0);
++        CHECK((m == std::vector<int>{ 0, 1, 1, 0, 1 }));
++    }
++    // a timed ubatch that is never reported: after the probe the measurement starts over
++    {
++        llama_prefetch_pick p;
++        p.next(512);
+         for (int k = 0; k < 4; ++k) {
+-            const int m = p.next(512, &timed);
+-            CHECK(timed);
+-            if (k != 2) {
+-                p.report(512, m, m == 1 ? 1.0 : 2.0);
+-            }
++            p.next(512);
+         }
+         CHECK(p.buckets[512].choice == -1);
+         const auto m = run(p, 512, 5, 2.0, 1.0);
+@@ -91,9 +126,9 @@ int main() {
+     {
+         llama_prefetch_pick p;
+         p.recheck = 3;
+-        run(p, 512, 5, 2.0, 1.0);                          // whole
++        run(p, 512, 5, 2.0, 1.0);            // whole
+         CHECK(p.current(512) == 1);
+-        const auto m = run(p, 512, 8, 1.0, 2.0);           // 3 more as whole, then measured again: routed now faster
++        const auto m = run(p, 512, 8, 1.0, 2.0); // 3 more as whole, then measured again: routed now faster
+         CHECK((m == std::vector<int>{ 1, 1, 1, 0, 1, 1, 0, 0 }));
+         CHECK(p.current(512) == 0);
+     }
+-- 
+2.43.0
+
+
+From 6faf37d1b2e57d060bd85732a8258104741269bc Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 3 Dec 2026 17:26:07 -0800
+Subject: [PATCH 4/7] llama : the ubatch that seeds the MoE cache is not timed
+ for the choice of the expert copies
+
+Co-authored-by: LeoBorcherding <borchborchmail@gmail.com>
+(cherry picked from commit 245d8cf6ef4a67628301912174036e86e1b9ea16)
+---
+ src/llama-context.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c91fff4453d..d771b621430 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2582,8 +2582,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
+         llama_prefetch_pick::step pf_step;
+         {
++            // the ubatch that seeds the MoE cache reads its routing first in both modes, so it is not timed
++            const bool seeds    = moe_cache && ubatch.n_tokens > llama_moe_cache::n_small_max &&
++                n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
+             const bool large    = ubatch.n_tokens >= prefetch_min_batch;
+-            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0;
++            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0 && !seeds;
+             if (timeable) {
+                 pf_step = prefetch_pick.next(cparams.n_ubatch);
+             } else {
+-- 
+2.43.0
+
+
+From 2f8745c347ca0d957c1397c6eddece88960cfec0 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 03:55:27 -0800
+Subject: [PATCH 5/7] llama : a timed span of the expert copy measurement does
+ not reach across decode calls
+
+The time of the caller between two decode calls was charged to the whole mode.
+
+(cherry picked from commit 7f1f2033228700d44b21ca5ffa2b4655f1d0da3c)
+---
+ src/llama-context.cpp        |  6 ++++++
+ tests/test-prefetch-pick.cpp | 13 +++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d771b621430..542012e0ac2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2558,6 +2558,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    // a timed span does not reach across decode calls, the time of the caller between them is not part of it
++    if (pf_span.open) {
++        prefetch_pick.abort(cparams.n_ubatch);
++        pf_span.open = false;
++    }
++
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
+diff --git a/tests/test-prefetch-pick.cpp b/tests/test-prefetch-pick.cpp
+index 4c13c6e34c4..ba997c435b5 100644
+--- a/tests/test-prefetch-pick.cpp
++++ b/tests/test-prefetch-pick.cpp
+@@ -111,6 +111,19 @@ int main() {
+         const auto m = run(p, 512, 5, 2.0, 1.0);
+         CHECK((m == std::vector<int>{ 0, 1, 1, 0, 1 }));
+     }
++    // one ubatch per decode call: the whole span is aborted at each call boundary, so nothing is decided and routed stays
++    {
++        llama_prefetch_pick p;
++        for (int i = 0; i < 20; ++i) {
++            const auto s = p.next(512);
++            if (s.start && s.end) {
++                p.report(512, s.mode, 2.0, 1);
++            }
++            p.abort(512); // decode boundary
++        }
++        CHECK(p.buckets[512].choice == -1);
++        CHECK(p.current(512) == 0);
++    }
+     // a timed ubatch that is never reported: after the probe the measurement starts over
+     {
+         llama_prefetch_pick p;
+-- 
+2.43.0
+
+
+From 0eba54b1428746bdbfc0c97603b2ce7c6a8a0ae1 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 03:55:29 -0800
+Subject: [PATCH 6/7] llama : GGML_SCHED_PREFETCH_EXPERTS=1 copies whole
+ experts in encoder contexts again
+
+The mode is set in the constructor and in encode, which the measurement does not cover.
+
+(cherry picked from commit fabd072af873070608e71d2e8e78719d37114699)
+---
+ src/llama-context.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 542012e0ac2..0e2d169e79c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -427,6 +427,7 @@ llama_context::llama_context(
+         if (GGML_SCHED_PREFETCH_EXPERTS != nullptr && *GGML_SCHED_PREFETCH_EXPERTS != '\0') {
+             prefetch_pick.forced = atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0 ? 1 : 0;
+         }
++        prefetch_experts = prefetch_pick.forced == 1;
+         const char * GGML_SCHED_PREFETCH_RECHECK = getenv("GGML_SCHED_PREFETCH_RECHECK");
+         if (GGML_SCHED_PREFETCH_RECHECK != nullptr) {
+             prefetch_pick.recheck = std::max(0, atoi(GGML_SCHED_PREFETCH_RECHECK));
+@@ -2134,6 +2135,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     //       ref: https://github.com/ggml-org/llama.cpp/pull/12181#issuecomment-2730451223
+     cparams.causal_attn = false;
+ 
++    // encoder ubatches are not measured: only GGML_SCHED_PREFETCH_EXPERTS=1 copies whole experts
++    prefetch_experts = prefetch_pick.forced == 1;
++
+     ggml_status status;
+     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
+ 
+-- 
+2.43.0
+
+
+From 6a7c1d919f29727d5d8b529e230972e4d37edb57 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 03:55:32 -0800
+Subject: [PATCH 7/7] llama : one sentence per line in the comments of the
+ expert copy measurement
+
+(cherry picked from commit e85fc54279dd4010c26e87163d3ac3548ee1202b)
+---
+ src/llama-context.h          |  7 +++----
+ src/llama-prefetch-pick.h    | 10 +++++-----
+ tests/test-prefetch-pick.cpp |  3 +--
+ 3 files changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 45572cef0d3..bef4e71549c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -493,10 +493,9 @@ private:
+ 
+     int64_t prefetch_min_batch = 256;
+ 
+-    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known
+-    // (upstream's path): a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy
+-    // call per run of routed experts and a routing readback per layer, and it overlaps the compute; which one is faster depends on the
+-    // platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
++    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known (upstream's path)
++    // a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy call per run of routed experts and a routing readback per layer, and it overlaps the compute
++    // which one is faster depends on the platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
+     llama_prefetch_pick prefetch_pick;
+ 
+     // mode of the ubatch being processed (true: whole), and of the allocated graph (the copies are planned when it is allocated)
+diff --git a/src/llama-prefetch-pick.h b/src/llama-prefetch-pick.h
+index 8fdf3997840..e534e571c0c 100644
+--- a/src/llama-prefetch-pick.h
++++ b/src/llama-prefetch-pick.h
+@@ -6,11 +6,11 @@
+ // picks how the host experts of large ubatches are copied to the device, from the time the first such ubatches take:
+ //   routed (0): only the experts the ubatch routes to, once its routing is known (upstream's path)
+ //   whole  (1): every expert of the weight, ahead of the routing on the scheduler copy queue
+-// which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes),
+-// so it is measured per ubatch size: one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order
+-// cancels the cost that grows with the KV position). The two whole ubatches are timed as one span without a sync between them: the
+-// copies of a whole ubatch overlap the end of the one before, which a sync would hide. Whole is kept only if it is at least 3% faster
+-// (the span still starts after a sync, which only penalizes whole); an undecided size uses routed.
++// which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes), so it is measured per ubatch size
++// one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order cancels the cost that grows with the KV position)
++// the two whole ubatches are timed as one span without a sync between them: the copies of a whole ubatch overlap the end of the one before, which a sync would hide
++// whole is kept only if it is at least 3% faster (the span still starts after a sync, which only penalizes whole)
++// an undecided size uses routed
+ 
+ #include <cstdint>
+ #include <map>
+diff --git a/tests/test-prefetch-pick.cpp b/tests/test-prefetch-pick.cpp
+index ba997c435b5..53606bb4097 100644
+--- a/tests/test-prefetch-pick.cpp
++++ b/tests/test-prefetch-pick.cpp
+@@ -1,8 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+-// llama_prefetch_pick: one warm-up, then routed, whole + whole (one span), routed timed; whole only when at least 3% faster per
+-// ubatch; forced modes; interrupted spans; re-check
++// llama_prefetch_pick: one warm-up, then routed, whole + whole (one span), routed timed; whole only when at least 3% faster per ubatch; forced modes; interrupted spans; re-check
+ 
+ #include "../src/llama-prefetch-pick.h"
+ 
+-- 
+2.43.0
+

@@ -114,7 +114,9 @@ def main():
         return True
 
     gitcache = None
-    for arm in ("P0", "P1", "P2"):
+    if "P2" in only:
+        only.add("P3")    # P3 (#479 on P1) rides along with P2 so the workflow (fingerprinted by the queue) stays unchanged
+    for arm in ("P0", "P1", "P2", "P3"):
         if arm not in only:
             continue
         dest = os.path.join(W, "src", arm)

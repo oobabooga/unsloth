@@ -29,12 +29,13 @@ def cells():
                     "need": ["prefetch", "moecache"], "trial": "P1",
                     "arms": [("P0a", "P0", {}), ("P0b", "P0", {}), ("P1", "P1", {}), ("P2", "P2", {})],
                     "aa": "P0a,P0b", "vs": ["P0a:P1", "P0a:P2", "P1:P2"]},
-        # C1b: Leo's timed auto default, all experts on the host, large ubatches; kill switches: forced whole on P1, forced routed on P2
+        # C1b: Leo's timed auto default (P2) and #479's measured pick (P3, missing bins -> arm dropped), all experts on the host,
+        # large ubatches; kill switches: forced whole on P1, forced routed on P2
         "C_cpumoe": {"argsets": [NG + ["--fit", "off", "--cpu-moe", "-ub", "2048", "-b", "2048"]],
                      "need": ["leo_any"], "trial": "P2",
-                     "arms": [("P1a", "P1", {}), ("P1b", "P1", {}), ("P2", "P2", {}),
+                     "arms": [("P1a", "P1", {}), ("P1b", "P1", {}), ("P2", "P2", {}), ("P3", "P3", {}),
                               ("P1w", "P1", {"GGML_SCHED_PREFETCH_EXPERTS": "1"}), ("P2z", "P2", {"GGML_SCHED_PREFETCH_EXPERTS": "0"})],
-                     "aa": "P1a,P1b", "vs": ["P1a:P2", "P1a:P1w", "P1a:P2z", "P1w:P2"]},
+                     "aa": "P1a,P1b", "vs": ["P1a:P2", "P1a:P3", "P1a:P1w", "P1a:P2z", "P1w:P2", "P2:P3"]},
         # C5 HIP: released prebuilt source (b12966-mix-e49c75f) vs + warp-shuffle fix (M1) and + graph pool fix (M2), all on the GPU
         "H_hip": {"argsets": [NG], "need": [], "trial": None,
                   "arms": [("M0a", "M0", {}), ("M0b", "M0", {}), ("M1", "M1", {}), ("M2", "M2", {})],
@@ -83,8 +84,13 @@ def main():
         if ns.deadline and time.time() > ns.deadline:
             log(ns.out, "cell %s SKIPPED: deadline" % name); continue
         missing = sorted({b for _, b, _ in c["arms"]} - set(bins))
-        if missing:
-            log(ns.out, "cell %s SKIPPED: bins missing %s" % (name, missing)); continue
+        if missing:     # drop the arms without bins; the cell still needs both A/A copies and one more arm
+            c = dict(c, arms=[a for a in c["arms"] if a[1] in bins])
+            names = {a[0] for a in c["arms"]}
+            c["vs"] = [v for v in c["vs"] if set(v.split(":")) <= names]
+            if not set(c["aa"].split(",")) <= names or len(c["arms"]) < 3 or not c["vs"] or (c["trial"] and c["trial"] not in bins):
+                log(ns.out, "cell %s SKIPPED: bins missing %s" % (name, missing)); continue
+            log(ns.out, "cell %s: arms without bins dropped (%s)" % (name, missing))
         od = os.path.join(ns.out, name); os.makedirs(od, exist_ok=True)
         base = {"model": c.get("model") or ns.model, "rounds": ns.rounds, "ctx": ns.ctx, "scenarios": ["chat", "agent"], "engage": ENG, "port": 18431,
                 "common": ["-lv", "4"]}   # loader / scheduler INFO lines (engagement regexes) print only at verbosity 4
