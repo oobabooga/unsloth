@@ -253,6 +253,11 @@ try:
     RES["dynamo"] = {k: dict(v) for k, v in counters.items() if k in ("graph_break", "stats", "recompiles", "unimplemented", "frames", "inductor")}
     RES["dynamo"]["graph_break_total"] = sum(counters["graph_break"].values())
     try:
+        try:
+            import unsloth_zoo.sparse_attention as _spa
+            RES["sparse_attn"] = {k: v for k, v in _spa.SPARSE_ATTN_STATS.items() if v}
+        except Exception as e:
+            RES["sparse_attn"] = repr(e)
         import unsloth_zoo.saved_attention as _sa
         RES["saved_attention"] = dict(_sa.SAVED_ATTENTION_STATS)
         RES["saved_attention_budget_live"] = {str(k): v.live for k, v in _sa._BUDGETS.items()}
