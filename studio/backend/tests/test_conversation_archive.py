@@ -4831,9 +4831,107 @@ def test_the_branch_seed_scores_an_in_order_run_not_a_set(conn):
     assert conversation_archive._occurrences(positions, branch[2:4]) == [1, 2]
 
 
+def test_a_tool_recap_resolves_past_an_older_turn_with_the_same_answer():
+    from core.inference.checkpoint import _restated
+
+    done = {"role": "assistant", "content": "Done."}
+    request = {"role": "user", "content": "Rotate the logs."}
+    call = _assistant_call("terminal", '{"command":"logrotate"}', id = "rotate")
+    result = {"role": "tool", "tool_call_id": "rotate", "content": "rotated " * 400}
+    branch = [
+        {"role": "user", "content": "Clear the cache."},
+        dict(done),
+        request,
+        call,
+        result,
+        done,
+    ]
+    copies = [copy for _, copy in _restated(branch, (2, 3, 4, 5))]
+    branch += [{"role": "user", "content": "Now compress them."}, *copies]
+
+    groups = list(conversation_archive._evicted_groups(copies, branch))
+
+    assert groups[0] == [copies[0]] and groups[1][1] is result
+
+
+def test_a_rerun_tool_turn_with_the_same_request_and_reply_keeps_its_own_output():
+    def run(output, id):
+        call = _assistant_call("terminal", '{"command":"status"}', id = id)
+        return [
+            {"role": "user", "content": "Run the status check."},
+            call,
+            {"role": "tool", "tool_call_id": id, "content": output * 400},
+            {"role": "assistant", "content": "Done."},
+        ]
+
+    first, second = run("healthy ", "status-1"), run("degraded ", "status-2")
+    branch = [*first, *second, {"role": "user", "content": "What changed?"}]
+
+    groups = list(conversation_archive._evicted_groups(first + second, branch))
+
+    assert any(any(message is second[2] for message in group) for group in groups)
+
+
+def test_a_rerun_with_a_reused_call_id_and_the_same_output_keeps_its_own_command():
+    def run(command):
+        return [
+            {"role": "user", "content": "Write the config."},
+            _assistant_call("write_file", json.dumps({"path": command}), id = "call_0"),
+            {"role": "tool", "tool_call_id": "call_0", "content": "OK"},
+            {"role": "assistant", "content": "Done."},
+        ]
+
+    first, second = run("a.toml"), run("b.toml")
+    branch = [*first, *second, {"role": "user", "content": "Which file did you write last?"}]
+
+    groups = list(conversation_archive._evicted_groups(first + second, branch))
+
+    assert any(any(message is second[1] for message in group) for group in groups)
+
+
+@pytest.mark.parametrize("request_text", ["Step {}.", "Continue."])
+@pytest.mark.parametrize("call_id", ["call-{}", "call_0"])
+def test_recap_resolution_stays_linear_in_a_long_tool_history(request_text, call_id):
+    import time
+
+    branch = []
+    for turn in range(1200):
+        id = call_id.format(turn)
+        branch += [
+            {"role": "user", "content": request_text.format(turn)},
+            _assistant_call("terminal", json.dumps({"step": turn}), id = id),
+            {"role": "tool", "tool_call_id": id, "content": f"ok {turn}"},
+            {"role": "assistant", "content": "Done."},
+        ]
+
+    started = time.perf_counter()
+    groups = list(conversation_archive._evicted_groups(branch, branch))
+
+    assert time.perf_counter() - started < 1.0
+    assert sum(len(group) for group in groups) == len(branch)
+
+
+def test_plain_pair_reconciliation_stays_linear_in_a_long_chat():
+    import time
+
+    branch = []
+    for turn in range(9600):
+        branch += [
+            {"role": "user", "content": f"Question {turn}."},
+            {"role": "assistant", "content": f"Answer {turn}."},
+        ]
+
+    started = time.perf_counter()
+    groups = list(conversation_archive._evicted_groups(branch, branch))
+
+    assert time.perf_counter() - started < 1.0
+    assert groups == [branch[index : index + 2] for index in range(0, len(branch), 2)]
+
+
+@pytest.mark.parametrize("restated", [False, True, "with_exchange", "in_live_branch"])
 @pytest.mark.parametrize("retry_sibling", [False, True])
 def test_a_later_checkpoint_archives_a_shortened_tool_answer_on_its_source_branch(
-    conn, retry_sibling
+    conn, retry_sibling, restated
 ):
     from core.inference.llama_cpp import _archive_and_recall
     from storage import studio_db
@@ -4847,7 +4945,11 @@ def test_a_later_checkpoint_archives_a_shortened_tool_answer_on_its_source_branc
     first = [_assistant_call("terminal", "{}", id = "queue"), {"role": "tool", "content": "Queue."}]
     followup = {"role": "user", "content": "Implement that plan."}
     branch = [question, *first, call, result, answer, followup]
-    fitted = [question, answer, followup]
+    fitted = [dict(question), dict(answer), followup] if restated else [question, answer, followup]
+    if restated in ("with_exchange", "in_live_branch"):
+        from core.inference.checkpoint import _restated
+        branch[4] = {**result, "content": "Deployment log. " + "x" * 2000}
+        fitted = [*(copy for _, copy in _restated(branch, (0, 3, 4, 5))), followup]
     _save_rows(THREAD, [(m["role"], m["content"], None) for m in fitted])
     if retry_sibling:
         studio_db.upsert_chat_message(
@@ -4862,7 +4964,9 @@ def test_a_later_checkpoint_archives_a_shortened_tool_answer_on_its_source_branc
         )
     shared = dict(branch_messages = branch, thread_id = THREAD, style = "inline", recall_done = True)
     _archive_and_recall(fitted, branch, **shared)
-    _archive_and_recall([followup], fitted, **shared)
+    # The GGUF loop's live branch also holds the first reset's recap copies.
+    live = [*branch, *fitted[:-1]] if restated == "in_live_branch" else branch
+    _archive_and_recall([followup], fitted, **{**shared, "branch_messages": live})
     recalled = conversation_archive.recall(THREAD, "ZQX-9915", branch_messages = branch)
     chunk = next(c for c in recalled[0].split("<chunk ") if "ZQX-9915" in c)
     assert "Deployment log." in chunk and "Queue." not in chunk
@@ -4875,7 +4979,9 @@ def test_a_later_checkpoint_archives_a_shortened_tool_answer_on_its_source_branc
             (scope,),
         )
     ]
-    assert sum("Deployment log." in text for text in texts) == 1 + retry_sibling
+    # A restated turn is archived whole by the reset itself, so there is no partial copy to keep.
+    assert sum("Deployment log." in text for text in texts) == 1 + (retry_sibling and not restated)
+    assert not any("Output compacted" in text for text in texts)
     assert (
         "propose a plan"
         in conversation_archive.recall(THREAD, "Inspect", branch_messages = branch)[0]
