@@ -1,0 +1,110 @@
+name: "AMD CI: Q4R G698 block compile recompiles, tiny Qwen4 GGUF-form copy, base vs head, gfx1151"
+
+# Base (unsloth main) vs head (main + G698 diff), interleaved with A/A, each arm in its own process with
+# cold Inductor / Triton caches. Exclusive GPU group: step and compile times.
+# No tokens or secrets: HF downloads are public repos.
+
+on:
+  push:
+    branches: [amd-ci-q4r-g698]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  gpu:
+    name: "Q4R G698 recompiles A/B (exclusive GPU)"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 300
+    concurrency: {group: amd-ci-gfx1151-gpu, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "q4r-g698"
+
+      - name: Host facts
+        run: |
+          set +e
+          mkdir -p "$AMD_CI_WORK/out/artifacts"
+          {
+            echo "runner=${RUNNER_NAME:-?}"
+            uname -a
+            df -h "$RUNNER_TEMP" /tmp "$HOME"
+            free -g
+            nproc
+            grep -H . /sys/class/drm/card*/device/mem_info_vram_total /sys/class/drm/card*/device/mem_info_gtt_total
+            python3 --version
+          } > "$AMD_CI_WORK/out/host_facts.txt" 2>&1
+          cat "$AMD_CI_WORK/out/host_facts.txt"
+
+      - name: Environment and real gate
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          V="$AMD_CI_WORK/venv"
+          python3 -m venv "$V"
+          "$V/bin/python" -m pip install -q --upgrade pip 2>&1 | tail -2
+          PIP="$V/bin/python -m pip install -q --disable-pip-version-check"
+          ROCM="--index-url https://repo.amd.com/rocm/whl/gfx1151/ --extra-index-url https://pypi.org/simple"
+          $PIP $ROCM "torch==2.11.0+rocm7.13.0" "torchvision==0.26.0+rocm7.13.0" 2>&1 | tail -5
+          echo "torch==2.11.0+rocm7.13.0" > "$AMD_CI_WORK/constraints.txt"
+          echo "torchvision==0.26.0+rocm7.13.0" >> "$AMD_CI_WORK/constraints.txt"
+          $PIP $ROCM -c "$AMD_CI_WORK/constraints.txt" transformers==5.26.0 trl==1.19.0 peft==0.22.0 accelerate \
+            bitsandbytes datasets sentencepiece protobuf hf_xet einops msgspec regex "torchao>=0.16.0" \
+            cut_cross_entropy tyro psutil rich pydantic pyyaml json5 nest-asyncio structlog "typer<0.29" packaging \
+            safetensors "huggingface_hub>=1.0" tokenizers pillow numpy "gguf>=0.19" hf_transfer 2>&1 | tail -5
+          echo "AMD_CI_PY=$V/bin/python" >> "$GITHUB_ENV"
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 --out "$AMD_CI_WORK/out/host.json"
+          "$V/bin/python" -c "import torch; p=torch.cuda.get_device_properties(0); print('torch', torch.__version__, 'hip', torch.version.hip, p.name, getattr(p,'gcnArchName',None), p.total_memory/2**30, 'GiB')" \
+            | tee "$AMD_CI_WORK/out/torch_info.txt"
+
+      - name: Driver (arms, each its own process)
+        timeout-minutes: 280
+        run: |
+          set +e
+          unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
+          W="$AMD_CI_WORK/run"
+          mkdir -p "$W" "$AMD_CI_WORK/hf"
+          export HF_HOME="$AMD_CI_WORK/hf" HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HOME="$AMD_CI_WORK/home"
+          mkdir -p "$HOME"
+          cd "$W"
+          git clone -q https://github.com/unslothai/unsloth u && git -C u checkout -q 477c3edbc4d5ef9e0798a8d6cebab1e517b8cfd9
+          cp -r u u_h && git -C u_h apply "$GITHUB_WORKSPACE/q4x/head.diff"
+          cp -r u_h u_o && git -C u_o apply "$GITHUB_WORKSPACE/q4x/ownc.diff"
+          git clone -q https://github.com/unslothai/unsloth u_f && git -C u_f fetch -q origin pull/21667/head && git -C u_f checkout -q 7e913839bb497056fc2e703340a5a3147469dbca
+          cp -r u_f u_fh && git -C u_fh apply "$GITHUB_WORKSPACE/q4x/head.diff"
+          git clone -q https://github.com/unslothai/unsloth-zoo z && git -C z checkout -q 0899a127c96cd72128862fd8579d3c5bb868f1dc
+          for t in u u_h u_o u_f u_fh z; do echo "$t $(git -C $t log -1 --format='%H %s') dirty=$(git -C $t status --short | wc -l)"; done
+          "$AMD_CI_PY" -m pip install -q --no-deps --force-reinstall --no-cache-dir ./z ./u 2>&1 | tail -2
+          export PIP_CONSTRAINT="$AMD_CI_WORK/constraints.txt" UNSLOTH_DISABLE_AUTO_UPDATES=1
+          "$AMD_CI_PY" -c "from huggingface_hub import snapshot_download; snapshot_download('unsloth/Qwen4-35B-A3B', local_dir='cfg_q4m', allow_patterns=['*.json', '*.py', 'tokenizer*', 'tokenizer-compat/*', 'tiktoken.model', 'LICENSE'], ignore_patterns=['model.safetensors.index.json'])"
+          "$AMD_CI_PY" "$GITHUB_WORKSPACE/q4x/make_tiny.py" cfg_q4m "$W/models" 2>&1 | grep -E 'M$|filled'
+          G="$AMD_CI_WORK/out/artifacts/ab"; mkdir -p "$G"
+          X="--model $W/models/q4x --api flm --load 16bit --seq 1024 --steps 12"
+          for k in B1 H1 B2 H2 B3 H3 O1 FB1 FH1 FB2 FH2; do
+            case $k in B*) T=u ;; H*) T=u_h ;; O*) T=u_o ;; FB*) T=u_f ;; FH*) T=u_fh ;; esac
+            C="$W/cache_$k"; mkdir -p "$C"
+            env UNSLOTH_Q4X_NOOP=1 PYTHONPATH="$W/$T:$W/z" UNSLOTH_COMPILE_LOCATION="$C/cc" TORCHINDUCTOR_CACHE_DIR="$C/inductor" TRITON_CACHE_DIR="$C/triton" \
+              TORCH_LOGS=recompiles timeout 2400 "$AMD_CI_PY" -u "$GITHUB_WORKSPACE/q4x/arm.py" --name $k $X --profile-step 99 --out "$G/$k" > "$G/$k.log" 2>&1
+            echo "== $k tree=$T rc=$? failed=$(grep -c 'block compile failed' $G/$k.log) notbc=$(grep -c 'is not block compiled' $G/$k.log) recompiles=$(grep -c 'Recompiling function' $G/$k.log) moecfg=$(grep -c '_unsloth_moe_configs' $G/$k.log) lenargs=$(grep -c 'len(args) ==' $G/$k.log)"
+            grep -o '"step_s": \[[^]]*\]' "$G/$k.log" | tail -1
+            "$AMD_CI_PY" -c "import json,sys; r=json.load(open('$G/$k/result.json')); t=r.get('train',{}); print('$k', r.get('status'), 'unsloth', r.get('versions',{}).get('unsloth_file'), 'losses', t.get('losses'))"
+            rm -rf "$C"
+          done
+          echo "driver done"
+          df -h "$RUNNER_TEMP" >> "$AMD_CI_WORK/out/artifacts/driver.log"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: q4r-g698-gfx1151
+          path: ${{ env.AMD_CI_WORK }}/out
+          retention-days: 7
+          if-no-files-found: warn
