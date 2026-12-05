@@ -1,0 +1,604 @@
+diff --git a/tests/test_muon_8bit.py b/tests/test_muon_8bit.py
+new file mode 100644
+index 0000000000..13c45d3f34
+--- /dev/null
++++ b/tests/test_muon_8bit.py
+@@ -0,0 +1,200 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import copy
++import importlib.util
++import os
++import sys
++import types
++
++import pytest
++import torch
++
++_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++_OPT = os.path.join(_ROOT, "unsloth", "optimizers")
++
++
++def _load():
++    # A private package so muon.py's relative import of muon_8bit resolves to this tree.
++    name = "_muon8_pkg"
++    if name not in sys.modules:
++        pkg = types.ModuleType(name)
++        pkg.__path__ = [_OPT]
++        sys.modules[name] = pkg
++    out = []
++    for mod in ("muon_8bit", "muon"):
++        spec = importlib.util.spec_from_file_location(f"{name}.{mod}", os.path.join(_OPT, f"{mod}.py"))
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[spec.name] = module
++        spec.loader.exec_module(module)
++        out.append(module)
++    return out
++
++
++Q8, M = _load()
++_SHAPES = [(48, 24), (24, 48), (16, 300), (300, 16), (3, 40, 70)]
++DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
++
++
++def _params(dtype, device, shapes = _SHAPES, seed = 1):
++    g = torch.Generator().manual_seed(seed)
++    return [
++        torch.nn.Parameter((torch.randn(s, generator = g) * 0.1).to(dtype).to(device)) for s in shapes
++    ]
++
++
++def _set_grads(params, step):
++    g = torch.Generator().manual_seed(100 + step)
++    for p in params:
++        p.grad = torch.randn(p.shape, generator = g).to(p.dtype).to(p.device)
++
++
++def _opt(params, **kw):
++    return M.UnslothMuon([{"params": params, "use_muon": True}], lr = 0.02, weight_decay = 0.1, **kw)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_quantize_error_is_within_one_level_and_unbiased(device):
++    x = (torch.randn(4, 1000, device = device) * torch.logspace(-3, 0, 1000, device = device)).contiguous()
++    codes, absmax = Q8.q8_state(x)
++    near = Q8.q8_quantize_(codes, absmax, x)
++    deq = Q8.q8_dequantize(codes, absmax)
++    assert absmax.shape == (1, (4000 + Q8.BLOCK - 1) // Q8.BLOCK)
++    blocks = Q8._blocked(x, 1, 4000, absmax.shape[1])
++    step = (blocks.abs().amax(-1) / 127).repeat_interleave(Q8.BLOCK, -1)[:, :4000].view(4, 1000)
++    assert ((deq - x).abs() <= step * 0.5 + 1e-7).all()
++    assert codes.dtype == torch.int8 and absmax.dtype == torch.float32
++    del near
++    # Stochastic rounding: error under one level, mean over draws converges to x.
++    total = torch.zeros_like(x)
++    draws = 400
++    for i in range(draws):
++        gen = torch.Generator(device = device).manual_seed(i)
++        Q8.q8_quantize_(codes, absmax, x, gen)
++        d = Q8.q8_dequantize(codes, absmax)
++        assert ((d - x).abs() <= step + 1e-7).all()
++        total += d
++    bias = (total / draws - x).abs() / step.clamp(min = 1e-12)
++    assert float(bias.mean()) < 0.05
++
++
++@pytest.mark.parametrize("device", DEVICES)
++@pytest.mark.parametrize("batched", [True, False])
++def test_8bit_momentum_tracks_full_precision(device, batched):
++    ref, ours = _params(torch.float32, device), _params(torch.float32, device)
++    a, b = _opt(ref, batched = batched), _opt(ours, batched = batched, momentum_8bit = True)
++    for step in range(6):
++        _set_grads(ref, step)
++        _set_grads(ours, step)
++        a.step()
++        b.step()
++    for p, q in zip(ref, ours):
++        full = a.state[p]["momentum_buffer"]
++        st = b.state[q]
++        assert "momentum_buffer" not in st
++        assert st["momentum_q"].dtype == torch.int8 and st["momentum_q"].shape == q.shape
++        mom = Q8.q8_dequantize(st["momentum_q"], st["momentum_absmax"])
++        assert float((mom - full).norm() / full.norm()) < 0.02
++        # Newton-Schulz output is a direction: the weights move almost the same.
++        assert float((p - q).detach().norm() / p.detach().norm()) < 0.01
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_8bit_bf16_weights_step(device):
++    ours = _params(torch.bfloat16, device)
++    opt = _opt(ours, momentum_8bit = True)
++    before = [p.detach().clone() for p in ours]
++    for step in range(3):
++        _set_grads(ours, step)
++        opt.step()
++    for p, b in zip(ours, before):
++        assert torch.isfinite(p).all() and not torch.equal(p, b)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_8bit_checkpoint_round_trip_continues_identically(device):
++    first = _params(torch.bfloat16, device)
++    opt = _opt(first, momentum_8bit = True)
++    for step in range(3):
++        _set_grads(first, step)
++        opt.step()
++    saved = copy.deepcopy(opt.state_dict())
++    for key in ("momentum_q", "momentum_absmax"):
++        assert all(key in s for s in saved["state"].values())
++    resumed = [torch.nn.Parameter(p.detach().clone()) for p in first]
++    opt2 = _opt(resumed, momentum_8bit = True)
++    opt2.load_state_dict(saved)
++    for p in resumed:
++        assert opt2.state[p]["momentum_q"].dtype == torch.int8
++        assert opt2.state[p]["momentum_absmax"].dtype == torch.float32
++    for p, q in zip(first, resumed):
++        assert torch.equal(opt.state[p]["momentum_absmax"], opt2.state[q]["momentum_absmax"])
++    for step in range(3, 5):
++        _set_grads(first, step)
++        _set_grads(resumed, step)
++        opt.step()
++        opt2.step()
++    for p, q in zip(first, resumed):
++        assert torch.equal(p, q)
++        assert torch.equal(opt.state[p]["momentum_q"], opt2.state[q]["momentum_q"])
++
++
++def test_switching_between_full_and_8bit_momentum():
++    params = _params(torch.float32, "cpu")
++    full = _opt(params)
++    for step in range(2):
++        _set_grads(params, step)
++        full.step()
++    saved = copy.deepcopy(full.state_dict())
++    eight = _opt(params, momentum_8bit = True)
++    eight.load_state_dict(saved)
++    _set_grads(params, 2)
++    eight.step()
++    for p in params:
++        st = eight.state[p]
++        assert "momentum_buffer" not in st and st["momentum_q"].dtype == torch.int8
++    back = _opt(params)
++    back.load_state_dict(copy.deepcopy(eight.state_dict()))
++    _set_grads(params, 3)
++    back.step()
++    for p in params:
++        st = back.state[p]
++        assert "momentum_q" not in st and st["momentum_buffer"].dtype == torch.float32
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
++def test_kernel_matches_torch_route_and_split_stacks(monkeypatch):
++    g = torch.Generator().manual_seed(0)
++    grad = torch.randn(5, 40, 70, generator = g).cuda()
++    for sr in ("0", "1"):
++        monkeypatch.setenv("UNSLOTH_MUON_8BIT_SR", sr)
++        codes, absmax = Q8.q8_state(grad)
++        codes.copy_(torch.randint(-127, 128, codes.shape, generator = g).to(torch.int8))
++        absmax.copy_(torch.rand(absmax.shape, generator = g))
++        c2, a2 = codes.clone(), absmax.clone()
++        out = torch.empty_like(grad)
++        Q8.q8_update(grad, codes, absmax, 0.95, True, 1234, out = out)
++        assert Q8._kernel_ok(grad.device)
++        # torch route: the same math on CPU
++        c_cpu, a_cpu = c2.cpu(), a2.cpu()
++        cpu_out = Q8.q8_update(grad.cpu(), c_cpu, a_cpu, 0.95, True, 1234)
++        if sr == "0":
++            assert (codes.cpu().int() - c_cpu.int()).abs().max() <= 1
++            assert torch.allclose(absmax.cpu(), a_cpu, rtol = 1e-6, atol = 0)
++            assert torch.allclose(out.cpu(), cpu_out, rtol = 0, atol = float(absmax.max()) / 127 + 1e-6)
++        # Split into two pieces with block offsets: the same draws as one call.
++        c3, a3 = c2.clone(), a2.clone()
++        codes_one, absmax_one = c2.clone(), a2.clone()
++        Q8.q8_update(grad, codes_one, absmax_one, 0.95, True, 77, out = torch.empty_like(grad))
++        nb = a3.shape[1]
++        Q8.q8_update(grad[:2], c3[:2], a3[:2], 0.95, True, 77, out = torch.empty_like(grad[:2]))
++        Q8.q8_update(
++            grad[2:], c3[2:], a3[2:], 0.95, True, 77, out = torch.empty_like(grad[2:]), block_offset = 2 * nb
++        )
++        assert torch.equal(c3, codes_one) and torch.equal(a3, absmax_one)
++
++
++def test_optim_args_turn_on_8bit_momentum():
++    assert M._parse_optim_args("momentum_8bit=true") == {"momentum_8bit": True}
++    with pytest.raises(ValueError):
++        M._parse_optim_args("momentum_8bit=maybe")
+diff --git a/unsloth/optimizers/muon.py b/unsloth/optimizers/muon.py
+index 43a941cce0..846c5fec88 100644
+--- a/unsloth/optimizers/muon.py
++++ b/unsloth/optimizers/muon.py
+@@ -295,6 +295,7 @@ class UnslothMuon(torch.optim.Optimizer):
+         require_muon = False,
+         distributed_ns = False,
+         process_group = None,
++        momentum_8bit = False,
+     ):
+         if isinstance(lr, torch.Tensor) and lr.numel() != 1:
+             raise ValueError("Tensor lr must be 1-element")
+@@ -315,6 +316,7 @@ class UnslothMuon(torch.optim.Optimizer):
+         self.ns_fp16_accumulate = ns_fp16_accumulate
+         self.distributed_ns = bool(distributed_ns)
+         self.process_group = process_group
++        self.momentum_8bit = bool(momentum_8bit)
+         self._ns_replicated = {}
+         muon_defaults = {
+             "momentum": momentum,
+@@ -398,6 +400,7 @@ class UnslothMuon(torch.optim.Optimizer):
+         self.__dict__.setdefault("ns_dtype", None)
+         self.__dict__.setdefault("ns_fp16_accumulate", False)
+         self.__dict__.setdefault("distributed_ns", False)
++        self.__dict__.setdefault("momentum_8bit", False)
+         self.__dict__.setdefault("process_group", None)
+         self.__dict__.setdefault("_ns_replicated", {})
+         self.__dict__.setdefault("_adamw_ids", set())
+@@ -500,6 +503,13 @@ class UnslothMuon(torch.optim.Optimizer):
+                     and value.shape == state[key].shape
+                 ):
+                     state[key] = value.to(state[key].device, copy = True)
++        for i, p in zip(saved_ids, params):
++            # torch casts every state tensor to the weight dtype: put the int8 codes and float32 absmax back.
++            saved, state = state_dict["state"].get(i, {}), self.state.get(p, {})
++            for key in _Q8_KEYS:
++                value = saved.get(key)
++                if torch.is_tensor(value) and torch.is_tensor(state.get(key)):
++                    state[key] = value.to(state[key].device, copy = True)
+         defaults = self.__dict__.get("_route_defaults") or _default_routes()
+         for group, use_muon in zip(self.param_groups, routes):
+             use_muon = bool(group.setdefault("use_muon", use_muon))
+@@ -521,6 +531,7 @@ class UnslothMuon(torch.optim.Optimizer):
+ 
+     def _muon_group(self, group):
+         params, grads, bufs = [], [], []
++        eight = self.__dict__.get("momentum_8bit", False)
+         for p in group["params"]:
+             if p.grad is None:
+                 continue
+@@ -529,13 +540,15 @@ class UnslothMuon(torch.optim.Optimizer):
+             if p.grad.is_sparse:
+                 raise RuntimeError("Muon does not support sparse gradients")
+             state = self.state[p]
+-            if "momentum_buffer" not in state:
+-                state["momentum_buffer"] = torch.zeros_like(
+-                    p.grad, memory_format = torch.preserve_format
+-                )
++            if eight:
++                buf = _q8_momentum(self, state, p)
++            else:
++                if "momentum_buffer" not in state:
++                    state["momentum_buffer"] = _full_momentum(state, p.grad)
++                buf = state["momentum_buffer"]
+             params.append(p)
+             grads.append(p.grad)
+-            bufs.append(state["momentum_buffer"])
++            bufs.append(buf)
+         if not params:
+             # Still join the layout gather with no params, or peers hang.
+             self._ns_group([], [])
+@@ -561,8 +574,15 @@ class UnslothMuon(torch.optim.Optimizer):
+         if not self.batched or not _foreach_ok(params + grads + bufs):
+             self._ns_group([], [])
+             for p, g, buf in zip(params, grads, bufs):
+-                buf.lerp_(g, 1 - momentum)
+-                update = g.lerp(buf, momentum) if nesterov else buf
++                if eight:
++                    if not _foreach_ok([p, g]):
++                        raise RuntimeError(
++                            "Unsloth: Muon 8-bit momentum takes whole matrices; sharded (DTensor) weights are not supported."
++                        )
++                    update = _q8_update(g, buf, momentum, nesterov)
++                else:
++                    buf.lerp_(g, 1 - momentum)
++                    update = g.lerp(buf, momentum) if nesterov else buf
+                 dtype = _ns_dtype(update.device, self.ns_dtype)
+                 if update.ndim == 2:
+                     update = _zeropower_2d(update, coefficients, ns_steps, eps, dtype, fp16_acc)
+@@ -581,7 +601,8 @@ class UnslothMuon(torch.optim.Optimizer):
+                 p.add_(update, alpha = alpha)
+             return
+ 
+-        torch._foreach_lerp_(bufs, grads, 1 - momentum)
++        if not eight:
++            torch._foreach_lerp_(bufs, grads, 1 - momentum)
+ 
+         chunks = []
+         buckets = {}
+@@ -604,7 +625,7 @@ class UnslothMuon(torch.optim.Optimizer):
+                             (
+                                 p[e : e + per_stack],
+                                 g[e : e + per_stack],
+-                                buf[e : e + per_stack],
++                                _q8_slice(buf, e, per_stack) if eight else buf[e : e + per_stack],
+                                 p,
+                                 e * m * n,
+                             )
+@@ -644,7 +665,10 @@ class UnslothMuon(torch.optim.Optimizer):
+             offset += k
+         chunk_grads = [g for _, g, *_ in chunk]
+         chunk_bufs = [buf for _, _, buf, *_ in chunk]
+-        if not nesterov:
++        if isinstance(chunk_bufs[0], _Q8Momentum):
++            for view, g, buf in zip(views, chunk_grads, chunk_bufs):
++                _q8_update(g, buf, momentum, nesterov, out = view)
++        elif not nesterov:
+             torch._foreach_copy_(views, chunk_bufs)
+         elif all(g.dtype == stack_dtype for g in chunk_grads):
+             torch._foreach_copy_(views, chunk_grads)
+@@ -682,7 +706,7 @@ class UnslothMuon(torch.optim.Optimizer):
+     def _ns_group(self, params, chunks):
+         """The process group to split Newton-Schulz over, or None to run every stack here (DDP-replicated only).
+         Stack, device and content checks follow the layout all_gather, so any disagreement steps every rank locally."""
+-        if not self.distributed_ns or not self.batched:
++        if not self.distributed_ns or not self.batched or self.__dict__.get("momentum_8bit", False):
+             return None
+         if _compiling():
+             return None
+@@ -835,6 +859,65 @@ class UnslothMuon(torch.optim.Optimizer):
+         )
+ 
+ 
++_Q8_KEYS = ("momentum_q", "momentum_absmax")
++
++
++class _Q8Momentum(tuple):
++    """(codes, absmax, seed, first block) of one weight or a slice of an expert stack."""
++
++
++def _q8_ids(optimizer):
++    ids = optimizer.__dict__.get("_q8_index")
++    if ids is None:
++        ids = {}
++        for group in optimizer.param_groups:
++            for p in group["params"]:
++                ids.setdefault(id(p), len(ids))
++        optimizer.__dict__["_q8_index"] = ids
++    return ids
++
++
++def _q8_momentum(optimizer, state, p):
++    from .muon_8bit import q8_quantize_, q8_state
++
++    grad = p.grad
++    codes = state.get("momentum_q")
++    if codes is None or codes.shape != grad.shape:
++        codes, absmax = q8_state(grad)
++        full = state.pop("momentum_buffer", None)
++        if torch.is_tensor(full) and full.shape == grad.shape:
++            # Resuming a full-precision momentum: round it once to nearest.
++            q8_quantize_(codes, absmax, full.to(grad.device))
++        state["momentum_q"], state["momentum_absmax"] = codes, absmax
++    step = state["momentum_8bit_step"] = int(state.get("momentum_8bit_step", 0)) + 1
++    ids = _q8_ids(optimizer)
++    index = ids.setdefault(id(p), len(ids))
++    seed = (0x5EED + step * 2654435761 + index * 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF
++    return _Q8Momentum((state["momentum_q"], state["momentum_absmax"], seed, 0))
++
++
++def _full_momentum(state, grad):
++    codes, absmax = state.pop("momentum_q", None), state.pop("momentum_absmax", None)
++    state.pop("momentum_8bit_step", None)
++    if torch.is_tensor(codes) and codes.shape == grad.shape:
++        from .muon_8bit import q8_dequantize
++
++        return q8_dequantize(codes.to(grad.device), absmax.to(grad.device), grad.dtype)
++    return torch.zeros_like(grad, memory_format = torch.preserve_format)
++
++
++def _q8_slice(buf, e, k):
++    codes, absmax, seed, offset = buf
++    return _Q8Momentum((codes[e : e + k], absmax[e : e + k], seed, offset + e * absmax.shape[1]))
++
++
++def _q8_update(grad, buf, momentum, nesterov, out = None):
++    from .muon_8bit import q8_update
++
++    codes, absmax, seed, offset = buf
++    return q8_update(grad, codes, absmax, momentum, nesterov, seed, out = out, block_offset = offset)
++
++
+ def _compiling():
+     try:
+         return torch.compiler.is_compiling()
+@@ -1028,7 +1111,7 @@ def _parse_optim_args(optim_args):
+                     f"Unsloth: optim = 'muon' optim_args ns_dtype={value!r} is not bf16, fp16, fp32 or auto."
+                 )
+             parsed[key] = dtypes[value.lower()]
+-        elif key in ("nesterov", "batched", "ns_fp16_accumulate", "distributed_ns"):
++        elif key in ("nesterov", "batched", "ns_fp16_accumulate", "distributed_ns", "momentum_8bit"):
+             if value.lower() not in _TRUE_VALUES + _FALSE_VALUES:
+                 raise ValueError(
+                     f"Unsloth: optim = 'muon' optim_args {key}={value!r} is not a boolean. "
+@@ -1047,7 +1130,7 @@ def _parse_optim_args(optim_args):
+             raise ValueError(
+                 f"Unsloth: optim = 'muon' does not understand optim_args key {key!r}. "
+                 "Supported: momentum, nesterov, ns_steps, adjust_lr_fn, batched, ns_dtype, ns_fp16_accumulate, "
+-                "distributed_ns."
++                "distributed_ns, momentum_8bit."
+             )
+     return parsed
+ 
+diff --git a/unsloth/optimizers/muon_8bit.py b/unsloth/optimizers/muon_8bit.py
+new file mode 100644
+index 0000000000..22e7b8656f
+--- /dev/null
++++ b/unsloth/optimizers/muon_8bit.py
+@@ -0,0 +1,179 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++
++"""8-bit Muon momentum: int8 codes with one float32 absmax per 256 values of each matrix, updated with
++stochastic rounding so the stored momentum stays unbiased. Blocks never straddle two matrices of an expert
++stack, so a stack split across Newton-Schulz chunks updates whole blocks."""
++
++import os
++
++import torch
++
++try:
++    import triton
++    import triton.language as tl
++except Exception:
++    triton = None
++
++BLOCK = 256
++_LEVELS = 127.0
++_OK = {}
++
++__all__ = ["BLOCK", "q8_state", "q8_dequantize", "q8_update"]
++
++
++def q8_blocks(matrix_numel):
++    return (matrix_numel + BLOCK - 1) // BLOCK
++
++
++def _matrices(t):
++    return t.shape[0] if t.ndim == 3 else 1
++
++
++def q8_state(like):
++    """Zero codes and absmax for a 2-D matrix or 3-D stack of matrices shaped like `like`."""
++    k = _matrices(like)
++    n = like[0].numel() if like.ndim == 3 else like.numel()
++    codes = torch.zeros(like.shape, dtype = torch.int8, device = like.device)
++    absmax = torch.zeros((k, q8_blocks(n)), dtype = torch.float32, device = like.device)
++    return codes, absmax
++
++
++def _blocked(t, k, n, nb):
++    flat = t.reshape(k, n)
++    pad = nb * BLOCK - n
++    if pad:
++        flat = torch.nn.functional.pad(flat, (0, pad))
++    return flat.view(k, nb, BLOCK)
++
++
++def q8_dequantize(codes, absmax, dtype = torch.float32):
++    k = absmax.shape[0]
++    n = codes.numel() // k
++    blocks = _blocked(codes.to(torch.float32), k, n, absmax.shape[1])
++    values = blocks * (absmax / _LEVELS).unsqueeze(-1)
++    return values.reshape(k, -1)[:, :n].reshape(codes.shape).to(dtype)
++
++
++def q8_quantize_(codes, absmax, values, generator = None):
++    """Store float values (shaped like codes) into codes / absmax; stochastic rounding with a generator."""
++    k = absmax.shape[0]
++    n = codes.numel() // k
++    blocks = _blocked(values.to(torch.float32), k, n, absmax.shape[1])
++    amax = blocks.abs().amax(-1)
++    scale = torch.where(amax > 0, _LEVELS / amax, torch.zeros_like(amax))
++    x = blocks * scale.unsqueeze(-1)
++    if generator is not None:
++        x = torch.floor(x + torch.rand(x.shape, generator = generator, device = x.device))
++    else:
++        x = torch.floor(x + 0.5)
++    x = x.clamp_(-_LEVELS, _LEVELS)
++    codes.copy_(x.reshape(k, -1)[:, :n].reshape(codes.shape).to(torch.int8))
++    absmax.copy_(amax)
++    return x, amax
++
++
++if triton is not None:
++
++    @triton.jit(do_not_specialize = ["N", "NB", "SEED", "OFFSET"])
++    def _q8_kernel(
++        G, Q, S, X, N, NB, SEED, OFFSET, BETA, ONE_MINUS_BETA,
++        NESTEROV: tl.constexpr, WRITE_X: tl.constexpr, SR: tl.constexpr, BLOCK: tl.constexpr,
++    ):  # fmt: skip
++        pid = tl.program_id(0)
++        mat = pid // NB
++        blk = pid - mat * NB
++        inner = blk * BLOCK + tl.arange(0, BLOCK)
++        mask = inner < N
++        offs = mat.to(tl.int64) * N + inner
++        g = tl.load(G + offs, mask = mask, other = 0.0).to(tl.float32)
++        q = tl.load(Q + offs, mask = mask, other = 0).to(tl.float32)
++        s = tl.load(S + pid)
++        old = q * (s / 127.0)
++        m = old + ONE_MINUS_BETA * (g - old)
++        m = tl.where(mask, m, 0.0)
++        amax = tl.max(tl.abs(m), axis = 0)
++        scale = tl.where(amax > 0, 127.0 / amax, 0.0)
++        x = m * scale
++        if SR:
++            # Random stream by block position in the whole weight: a stack split across chunks draws the same.
++            x = tl.floor(x + tl.rand(SEED, (OFFSET + pid) * BLOCK + tl.arange(0, BLOCK)))
++        else:
++            x = tl.floor(x + 0.5)
++        x = tl.minimum(tl.maximum(x, -127.0), 127.0)
++        tl.store(Q + offs, x.to(tl.int8), mask = mask)
++        tl.store(S + pid, amax)
++        if WRITE_X:
++            stored = x * (amax / 127.0)
++            if NESTEROV:
++                u = g + BETA * (stored - g)
++            else:
++                u = stored
++            tl.store(X + offs, u.to(X.dtype.element_ty), mask = mask)
++
++
++def _sr_enabled():
++    return os.environ.get("UNSLOTH_MUON_8BIT_SR", "1").strip().lower() not in ("0", "false", "no", "off")
++
++
++def _kernel_ok(device):
++    if triton is None or device.type != "cuda":
++        return False
++    key = str(device)
++    if key not in _OK:
++        try:
++            with torch.cuda.device(device):
++                g = torch.ones(2, 3, device = device)
++                q, s = q8_state(g)
++                x = torch.empty(2, 3, dtype = torch.bfloat16, device = device)
++                _q8_kernel[(1,)](
++                    g, q, s, x, 6, 1, 1 << 30, 0, 0.5, 0.5,
++                    NESTEROV = True, WRITE_X = True, SR = False, BLOCK = BLOCK,
++                )  # fmt: skip
++                torch.cuda.synchronize(device)
++            _OK[key] = bool(q.eq(127).all().item()) and abs(float(s[0, 0]) - 0.5) < 1e-6
++        except torch.cuda.OutOfMemoryError:
++            return False
++        except Exception as exc:
++            print(f"Unsloth: the 8-bit Muon momentum kernel is unavailable on {device} ({exc}).")
++            _OK[key] = False
++    return _OK[key]
++
++
++def _generator(device, seed):
++    g = torch.Generator(device = device)
++    g.manual_seed(seed & 0x7FFFFFFFFFFFFFFF)
++    return g
++
++
++def q8_update(grad, codes, absmax, beta, nesterov, seed, out = None, block_offset = 0):
++    """momentum <- lerp(momentum, grad, 1 - beta) in 8 bits. Writes the Newton-Schulz input (the Nesterov
++    update or the stored momentum) into `out` when given, else returns it as float32."""
++    sr = _sr_enabled()
++    k = absmax.shape[0]
++    n = grad.numel() // k
++    if (
++        _kernel_ok(grad.device)
++        and grad.is_contiguous()
++        and codes.is_contiguous()
++        and absmax.is_contiguous()
++        and (out is None or out.is_contiguous())
++    ):
++        target = out if out is not None else torch.empty(grad.shape, dtype = torch.float32, device = grad.device)
++        with torch.cuda.device(grad.device):
++            _q8_kernel[(k * absmax.shape[1],)](
++                grad, codes, absmax, target, n, absmax.shape[1], seed & 0x7FFFFFFF, block_offset,
++                float(beta), float(1 - beta),
++                NESTEROV = bool(nesterov), WRITE_X = True, SR = sr, BLOCK = BLOCK,
++            )  # fmt: skip
++        return target
++    old = q8_dequantize(codes, absmax)
++    g = grad.to(torch.float32)
++    m = old + (1 - beta) * (g - old)
++    gen = _generator(grad.device, seed + block_offset * 0x632BE59BD9B4E019) if sr else None
++    x, amax = q8_quantize_(codes, absmax, m, gen)
++    stored = (x * (amax / _LEVELS).unsqueeze(-1)).reshape(k, -1)[:, :n].reshape(grad.shape)
++    update = g + beta * (stored - g) if nesterov else stored
++    if out is not None:
++        out.copy_(update)
++        return out
++    return update
