@@ -33,7 +33,7 @@ def batched(row):
         m = re.search(r"in ([\d.]+) batched calls", l)
         if m:
             return float(m.group(1))
-    return None if not row.get("graceful_stop") else 0.0
+    return None
 
 
 def main():
