@@ -232,7 +232,13 @@ try:
                     bf16=os.environ.get("Q4X_FP32") != "1" and ((torch.cuda.is_available() and torch.cuda.is_bf16_supported()) or os.environ.get("Q4X_CPU_BF16") == "1"),
                     fp16=os.environ.get("Q4X_FP32") != "1" and torch.cuda.is_available() and not torch.cuda.is_bf16_supported(), max_length=args.seq, dataset_text_field="text", packing=False, dataset_num_proc=1)
     trainer = SFTTrainer(model=model, train_dataset=ds, processing_class=inner_tok, args=cfg, callbacks=[CB()])
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+        PEAK0 = torch.cuda.memory_allocated()
     out = trainer.train()
+    if torch.cuda.is_available():
+        RES["peak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 3)
+        RES["peak_over_start_gb"] = round((torch.cuda.max_memory_allocated() - PEAK0) / 2**30, 3)
     losses = [h["loss"] for h in trainer.state.log_history if "loss" in h]
     gn = [h.get("grad_norm") for h in trainer.state.log_history if "loss" in h]
     moved = collections.Counter(); total = collections.Counter()
