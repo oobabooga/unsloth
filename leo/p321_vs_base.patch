@@ -1,0 +1,414 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 5e08d3ccda0..bd04910954f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1665,9 +1665,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_BATCH"));
+     add_opt(common_arg(
+         {"-ub", "--ubatch-size"}, "N",
+-        string_format("physical maximum batch size (default: %d)", params.n_ubatch),
++        string_format("physical maximum batch size (default: %d, MoE models with --fit: up to n_batch (max 4096) in free memory)", params.n_ubatch),
+         [](common_params & params, int value) {
+-            params.n_ubatch = value;
++            params.n_ubatch     = value;
++            params.n_ubatch_set = true;
+         }
+     ).set_env("LLAMA_ARG_UBATCH"));
+     add_opt(common_arg(
+@@ -2957,6 +2958,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.fit_params_min_ctx = value;
+         }
+     ).set_env("LLAMA_ARG_FIT_CTX"));
++    add_opt(common_arg(
++        { "-fitu", "--fit-ubatch" }, "[on|off]",
++        string_format("whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: '%s')", params.fit_ubatch ? "on" : "off"),
++        [](common_params & params, const std::string & value) {
++            if (is_truthy(value)) {
++                params.fit_ubatch = true;
++            } else if (is_falsey(value)) {
++                params.fit_ubatch = false;
++            } else {
++                throw std::runtime_error(
++                    string_format("error: unknown value for --fit-ubatch: '%s'\n", value.c_str()));
++            }
++        }
++    ).set_env("LLAMA_ARG_FIT_UBATCH"));
+     add_opt(common_arg(
+         {"--check-tensors"},
+         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
+@@ -4907,6 +4922,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_file = "gpt-oss-20b-mxfp4.gguf";
+             params.port = 8013;
+             params.n_ubatch = 2048;
++            params.n_ubatch_set = true; // the preset chose it, --fit leaves it alone
+             params.n_batch = 32768;
+             params.n_parallel = 2;
+             params.n_ctx = 131072*params.n_parallel;
+@@ -4925,6 +4941,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_repo = "ggml-org/gpt-oss-120b-GGUF";
+             params.port = 8013;
+             params.n_ubatch = 2048;
++            params.n_ubatch_set = true; // the preset chose it, --fit leaves it alone
+             params.n_batch = 32768;
+             params.n_parallel = 2;
+             params.n_ctx = 131072*params.n_parallel;
+diff --git a/common/common.cpp b/common/common.cpp
+index d1c43f53f3e..b7c0fbd0db8 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1233,6 +1233,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     // same key as llama_model_chat_template(model, nullptr)
+     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+ 
++    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
++    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
++        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
++    }
++
+     return info;
+ }
+ 
+@@ -1269,14 +1274,33 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+     };
+ 
+-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
++    const ggml_log_level fit_log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
++
++    const common_params_fit_status fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
+         params.tensor_split,
+         params.tensor_buft_overrides.data(),
+         params.fit_params_target.data(),
+         params.fit_params_min_ctx,
+         has_draft || spec_mtp ? &extra : nullptr,
+         params.moe_cache_auto,
+-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++        fit_log_level);
++
++    // a MoE ubatch reads (and, for experts in host memory, uploads) the weights of nearly every expert, so a prompt
++    // costs one pass over all experts per ubatch: without -ub, grow the ubatch of a MoE model towards the logical batch
++    // in the memory the fit left over, so that it never costs context or weights on the device
++    if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && params.fit_ubatch && !params.n_ubatch_set && params.n_ubatch < params.n_batch &&
++        common_get_gguf_info(params.model.path).n_expert > 0) {
++        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
++            params.fit_params_target.data(),
++            std::min(params.n_batch, 4096),
++            has_draft || spec_mtp ? &extra : nullptr,
++            params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
++            fit_log_level);
++        if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
++            params.n_ubatch = cparams.n_ubatch; // the draft context follows params.n_ubatch
++            COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
++        }
++    }
+ }
+ 
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+diff --git a/common/common.h b/common/common.h
+index ce07e9dca11..b4769ade1e1 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -496,6 +496,7 @@ struct common_params {
+     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
+     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
+     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
++    bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
+     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
+     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
+     int32_t n_parallel            =     1; // number of parallel sequences to decode
+@@ -522,6 +523,7 @@ struct common_params {
+     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+     bool    fit_params_print   = false; // print the estimated required memory to run the model
+     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
++    bool    fit_ubatch         = true;  // whether --fit may raise n_ubatch of MoE models into leftover device memory
+ 
+     // margin per device in bytes for fitting parameters to free memory:
+     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
+@@ -1035,6 +1037,7 @@ struct common_gguf_info {
+     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
++    uint32_t             n_expert      = 0;                            // 0 if unknown or not a MoE model
+ };
+ 
+ common_gguf_info common_get_gguf_info(const std::string & fname);
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7b6b58e7715..f12e6d5bca9 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1436,6 +1436,117 @@ enum common_params_fit_status common_fit_params(
+     return status;
+ }
+ 
++// memory of the extra model laid out on the devices of the main model, measured as add_extra_memory in
++// common_params_fit_impl measures it (a shared model on the main placement, a draft beside an allocation-free target)
++static std::vector<llama_device_memory_data> common_fit_extra_memory(
++        const std::vector<std::string> & paths_model, const llama_model_params * mparams, const llama_context_params * cparams,
++        const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs, ggml_log_level log_level) {
++    std::unique_ptr<common_fit_draft_target> draft_target;
++    if (!extra->shares_model) {
++        draft_target.reset(new common_fit_draft_target(
++            paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
++    }
++
++    std::vector<ggml_backend_dev_t> devs_extra;
++    uint32_t ngl_extra = 0;
++    uint32_t nsk_extra = 0;
++    uint32_t nct_extra = 0;
++    uint32_t nex_extra = 0;
++    const std::vector<llama_device_memory_data> measured = common_get_device_memory_data_impl(
++        extra->paths_model, extra->shares_model ? mparams : extra->mparams, extra->cparams,
++        devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
++
++    std::vector<llama_device_memory_data> ret(devs.size() + 1);
++    ret.back().mb = measured.back().mb;
++    for (size_t je = 0; je < devs_extra.size(); je++) {
++        for (size_t id = 0; id < devs.size(); id++) {
++            if (devs_extra[je] == devs[id]) {
++                ret[id].mb.model   += measured[je].mb.model;
++                ret[id].mb.context += measured[je].mb.context;
++                ret[id].mb.compute += measured[je].mb.compute;
++                break;
++            }
++        }
++    }
++    if (extra->shares_model) {
++        for (llama_device_memory_data & dmd : ret) {
++            dmd.mb.model = 0;
++        }
++    }
++    return ret;
++}
++
++uint32_t common_fit_n_ubatch(
++        const std::vector<std::string> & paths_model,
++        const llama_model_params * mparams,
++        llama_context_params * cparams,
++        const size_t * margins,
++        uint32_t n_ubatch_max,
++        const common_fit_extra_model * extra,
++        bool extra_follows,
++        ggml_log_level log_level) {
++    constexpr int64_t MiB = 1024*1024;
++
++    // a draft context follows the ubatch of the main context unless it was given its own: an explicit draft ubatch that
++    // happens to equal the main one stays fixed, so this comes from the caller rather than from comparing the two values
++    extra_follows = extra_follows && extra != nullptr;
++
++    while (cparams->n_ubatch < n_ubatch_max) {
++        const uint32_t n_ubatch_prev = cparams->n_ubatch;
++        cparams->n_ubatch = std::min(2*n_ubatch_prev, n_ubatch_max);
++        if (extra_follows) {
++            extra->cparams->n_ubatch = cparams->n_ubatch;
++        }
++
++        // the weights and the context are already placed, only the compute buffers grow
++        bool fits = true;
++        try {
++            std::vector<ggml_backend_dev_t> devs;
++            uint32_t hp_ngl = 0;
++            uint32_t hp_nsk = 0;
++            uint32_t hp_nct = 0;
++            uint32_t hp_nex = 0;
++            std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
++                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++            if (extra != nullptr) {
++                extra->cparams->n_ctx = cparams->n_ctx;
++                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(
++                    paths_model, mparams, cparams, extra, devs, log_level);
++                for (size_t id = 0; id < dmds.size(); id++) {
++                    dmds[id].mb.model   += dmds_extra[id].mb.model;
++                    dmds[id].mb.context += dmds_extra[id].mb.context;
++                    dmds[id].mb.compute += dmds_extra[id].mb.compute;
++                }
++            }
++
++            // without devices the fit targets system memory
++            const size_t nd = std::max<size_t>(devs.size(), 1);
++            for (size_t id = 0; id < nd; id++) {
++                const llama_device_memory_data & dmd = devs.empty() ? dmds.back() : dmds[id];
++                const int64_t projected_free = (devs.empty() ? dmd.total : dmd.free) - int64_t(dmd.mb.total());
++                LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
++                    __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
++                if (projected_free < int64_t(margins[id])) {
++                    fits = false;
++                }
++            }
++        } catch (const std::runtime_error & e) {
++            LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cparams->n_ubatch, e.what());
++            fits = false;
++        }
++
++        if (!fits) {
++            cparams->n_ubatch = n_ubatch_prev;
++            if (extra_follows) {
++                extra->cparams->n_ubatch = n_ubatch_prev;
++            }
++            break;
++        }
++    }
++
++    return cparams->n_ubatch;
++}
++
+ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
+     const auto * model = llama_get_model(ctx);
+ 
+diff --git a/common/fit.h b/common/fit.h
+index 932a4c08abf..279805f0842 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -41,6 +41,18 @@ common_params_fit_status common_fit_params(
+                                bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
+                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+ 
++// to call after common_fit_params: grows cparams->n_ubatch in powers of 2 up to n_ubatch_max while the projected memory use
++// stays within the margins on every device, without changing the weights or the context; returns the new n_ubatch
++uint32_t common_fit_n_ubatch(
++     const std::vector<std::string> & paths_model,
++           const llama_model_params * mparams,
++               llama_context_params * cparams,
++                       const size_t * margins,       // margins of memory to leave per device in bytes
++                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
++      const common_fit_extra_model * extra,          // model to fit alongside the main one, nullptr if there is none
++                               bool   extra_follows, // the extra context takes the n_ubatch of the main one (no ubatch of its own)
++                     ggml_log_level   log_level);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+      const std::vector<std::string> & paths_model,
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+index 6d0c056f906..889d1ee7787 100644
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -352,6 +352,47 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+ 
++    // -ub marks the ubatch as chosen, so --fit leaves it alone; -fitu turns off only the MoE ubatch growth
++    {
++        common_params ub_params;
++        argv = {"binary_name"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 512);
++        assert(ub_params.n_ubatch_set == false);
++        assert(ub_params.fit_ubatch == true);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "-ub", "512"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 512);
++        assert(ub_params.n_ubatch_set == true);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "--ubatch-size", "1024", "-fitu", "off"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 1024);
++        assert(ub_params.n_ubatch_set == true);
++        assert(ub_params.fit_ubatch == false);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "--fit-ubatch", "on"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.fit_ubatch == true);
++        assert(ub_params.n_ubatch_set == false);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "-fitu", "maybe"};
++        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++    }
++
+     // multi-value args (CSV)
+     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+@@ -438,6 +479,19 @@ static void test(void) {
+     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
+     assert(params.no_perf == true);
+ 
++    {
++        common_params ub_params;
++        setenv("LLAMA_ARG_UBATCH", "1024", true);
++        setenv("LLAMA_ARG_FIT_UBATCH", "off", true);
++        argv = {"binary_name"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 1024);
++        assert(ub_params.n_ubatch_set == true);
++        assert(ub_params.fit_ubatch == false);
++        unsetenv("LLAMA_ARG_UBATCH");
++        unsetenv("LLAMA_ARG_FIT_UBATCH");
++    }
++
+     printf("test-arg-parser: test environment variables being overwritten\n\n");
+ 
+     setenv("LLAMA_ARG_MODEL", "blah.gguf", true);
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index fe737eed217..dde309135ba 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -29,7 +29,7 @@
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -72,6 +72,7 @@
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+diff --git a/tools/completion/README.md b/tools/completion/README.md
+index cc6aae3d04d..79d4cacca27 100644
+--- a/tools/completion/README.md
++++ b/tools/completion/README.md
+@@ -112,7 +112,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity, -2 = until context filled)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -155,6 +155,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 37d27f0a0c1..cb6e4551856 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -50,7 +50,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -89,6 +89,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |

@@ -1,0 +1,1108 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 5e08d3ccda0..bd04910954f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1665,9 +1665,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_BATCH"));
+     add_opt(common_arg(
+         {"-ub", "--ubatch-size"}, "N",
+-        string_format("physical maximum batch size (default: %d)", params.n_ubatch),
++        string_format("physical maximum batch size (default: %d, MoE models with --fit: up to n_batch (max 4096) in free memory)", params.n_ubatch),
+         [](common_params & params, int value) {
+-            params.n_ubatch = value;
++            params.n_ubatch     = value;
++            params.n_ubatch_set = true;
+         }
+     ).set_env("LLAMA_ARG_UBATCH"));
+     add_opt(common_arg(
+@@ -2957,6 +2958,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.fit_params_min_ctx = value;
+         }
+     ).set_env("LLAMA_ARG_FIT_CTX"));
++    add_opt(common_arg(
++        { "-fitu", "--fit-ubatch" }, "[on|off]",
++        string_format("whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: '%s')", params.fit_ubatch ? "on" : "off"),
++        [](common_params & params, const std::string & value) {
++            if (is_truthy(value)) {
++                params.fit_ubatch = true;
++            } else if (is_falsey(value)) {
++                params.fit_ubatch = false;
++            } else {
++                throw std::runtime_error(
++                    string_format("error: unknown value for --fit-ubatch: '%s'\n", value.c_str()));
++            }
++        }
++    ).set_env("LLAMA_ARG_FIT_UBATCH"));
+     add_opt(common_arg(
+         {"--check-tensors"},
+         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
+@@ -4907,6 +4922,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_file = "gpt-oss-20b-mxfp4.gguf";
+             params.port = 8013;
+             params.n_ubatch = 2048;
++            params.n_ubatch_set = true; // the preset chose it, --fit leaves it alone
+             params.n_batch = 32768;
+             params.n_parallel = 2;
+             params.n_ctx = 131072*params.n_parallel;
+@@ -4925,6 +4941,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_repo = "ggml-org/gpt-oss-120b-GGUF";
+             params.port = 8013;
+             params.n_ubatch = 2048;
++            params.n_ubatch_set = true; // the preset chose it, --fit leaves it alone
+             params.n_batch = 32768;
+             params.n_parallel = 2;
+             params.n_ctx = 131072*params.n_parallel;
+diff --git a/common/common.cpp b/common/common.cpp
+index d1c43f53f3e..b7c0fbd0db8 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1233,6 +1233,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     // same key as llama_model_chat_template(model, nullptr)
+     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+ 
++    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
++    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
++        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
++    }
++
+     return info;
+ }
+ 
+@@ -1269,14 +1274,33 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+     };
+ 
+-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
++    const ggml_log_level fit_log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
++
++    const common_params_fit_status fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
+         params.tensor_split,
+         params.tensor_buft_overrides.data(),
+         params.fit_params_target.data(),
+         params.fit_params_min_ctx,
+         has_draft || spec_mtp ? &extra : nullptr,
+         params.moe_cache_auto,
+-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++        fit_log_level);
++
++    // a MoE ubatch reads (and, for experts in host memory, uploads) the weights of nearly every expert, so a prompt
++    // costs one pass over all experts per ubatch: without -ub, grow the ubatch of a MoE model towards the logical batch
++    // in the memory the fit left over, so that it never costs context or weights on the device
++    if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && params.fit_ubatch && !params.n_ubatch_set && params.n_ubatch < params.n_batch &&
++        common_get_gguf_info(params.model.path).n_expert > 0) {
++        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
++            params.fit_params_target.data(),
++            std::min(params.n_batch, 4096),
++            has_draft || spec_mtp ? &extra : nullptr,
++            params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
++            fit_log_level);
++        if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
++            params.n_ubatch = cparams.n_ubatch; // the draft context follows params.n_ubatch
++            COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
++        }
++    }
+ }
+ 
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+diff --git a/common/common.h b/common/common.h
+index ce07e9dca11..b4769ade1e1 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -496,6 +496,7 @@ struct common_params {
+     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
+     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
+     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
++    bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
+     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
+     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
+     int32_t n_parallel            =     1; // number of parallel sequences to decode
+@@ -522,6 +523,7 @@ struct common_params {
+     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+     bool    fit_params_print   = false; // print the estimated required memory to run the model
+     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
++    bool    fit_ubatch         = true;  // whether --fit may raise n_ubatch of MoE models into leftover device memory
+ 
+     // margin per device in bytes for fitting parameters to free memory:
+     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
+@@ -1035,6 +1037,7 @@ struct common_gguf_info {
+     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
++    uint32_t             n_expert      = 0;                            // 0 if unknown or not a MoE model
+ };
+ 
+ common_gguf_info common_get_gguf_info(const std::string & fname);
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7b6b58e7715..cd17ac37573 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -13,6 +13,7 @@
+ #include <cstdlib>
+ #include <stdexcept>
+ #include <cinttypes>
++#include <cstring>
+ #include <memory>
+ #include <cstdlib>
+ #include <set>
+@@ -466,10 +467,44 @@ static void common_params_fit_impl(
+         }
+     };
+ 
++    // largest MoE cache that keeps device 0 at or below target with every routed expert in host RAM, mem_base is the
++    // device memory used without a cache; sets cparams->moe_cache_size and returns true if one fits
++    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
++        // a cache with the slots for the experts of only one token thrashes and is slower than no cache
++        const int64_t cache_min = 2*int64_t(min_size);
++        int64_t cache = target - mem_base;
++        cache -= cache % MiB;
++        int64_t cache_tested = cache; // last size that was measured, for the log
++        // on an integrated GPU the host experts and the cache share the same RAM, so count both against the target
++        const bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
++        for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
++            cparams->moe_cache_size = cache;
++            cache_tested = cache;
++            LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
++            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++            add_extra_memory(dmds, mparams);
++            const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
++            const int64_t overshoot = used - target;
++            if (overshoot <= 0) {
++                // the cache allocates at most the host expert size, so this is the budget, not the size it ends up with
++                LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
++                    __func__, cache/MiB, (int64_t(dmds[0].free) - used)/MiB);
++                return true;
++            }
++            cache -= GGML_PAD(overshoot, MiB);
++        }
++        cparams->moe_cache_size = 0;
++        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
++            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
++        return false;
++    };
++
+     // step 1: get data for default parameters and check whether any changes are necessary in the first place
+ 
+     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
+-    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++    size_t moe_cache_min_size_user = 0; // minimum MoE cache for the user's placement, used with --cpu-moe
++    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
++        moe_cache_auto ? &moe_cache_min_size_user : nullptr);
+ 
+     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
+     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
+@@ -492,6 +527,16 @@ static void common_params_fit_impl(
+         LOG_WRN("%s: --moe-cache-mib auto needs a MoE model on a single GPU, not using a MoE cache\n", __func__);
+         moe_cache_auto = false;
+     }
++    // --cpu-moe alone keeps every routed expert in host RAM, the placement auto would choose, so auto sizes the cache for it;
++    // any other override (-ot, --n-cpu-moe) makes the fit abort or return early with no cache, so say so instead
++    const llama_model_tensor_buft_override * tbo_user_cli = mparams->tensor_buft_overrides;
++    const bool has_tbo_user = tbo_user_cli && tbo_user_cli[0].pattern;
++    const bool user_cpu_moe = moe_cache_auto && has_tbo_user && !tbo_user_cli[1].pattern &&
++        strcmp(tbo_user_cli[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_user_cli[0].buft == ggml_backend_cpu_buffer_type();
++    if (moe_cache_auto && has_tbo_user && !user_cpu_moe) {
++        LOG_WRN("%s: --moe-cache-mib auto places the tensors itself, drop -ot/--n-cpu-moe or give a size, not using a MoE cache\n", __func__);
++        moe_cache_auto = false;
++    }
+ 
+     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
+     margins.reserve(nd);
+@@ -700,6 +745,9 @@ static void common_params_fit_impl(
+             if (projected_free_per_device[0] >= margins[0]) {
+                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
++                if (user_cpu_moe) {
++                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
++                }
+                 return;
+             }
+         } else {
+@@ -782,6 +830,9 @@ static void common_params_fit_impl(
+                             __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
+                         if (nd <= 1) {
+                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
++                            if (user_cpu_moe && nd == 1) {
++                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
++                            }
+                             return;
+                         }
+                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
+@@ -1121,34 +1172,10 @@ static void common_params_fit_impl(
+         tensor_buft_overrides[1] = {nullptr, nullptr};
+         mparams->tensor_buft_overrides = tensor_buft_overrides;
+ 
+-        // a cache with the slots for the experts of only one token thrashes and is slower than no cache
+-        const int64_t cache_min = 2*int64_t(moe_cache_min_size);
+-        int64_t cache = target - mem_cpu_moe;
+-        cache -= cache % MiB;
+-        int64_t cache_tested = cache; // last size that was measured, for the log
+-        bool fits = false;
+-        for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
+-            cparams->moe_cache_size = cache;
+-            cache_tested = cache;
+-            LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
+-            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+-            add_extra_memory(dmds, mparams);
+-            const int64_t overshoot = int64_t(dmds[0].mb.total()) - target;
+-            if (overshoot <= 0) {
+-                fits = true;
+-                break;
+-            }
+-            cache -= GGML_PAD(overshoot, MiB);
+-        }
+-        if (fits) {
++        if (fit_moe_cache_auto(target, mem_cpu_moe, moe_cache_min_size)) {
+             rollback.active = false;
+-            LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
+-                __func__, cache/MiB, margins[0]/MiB);
+             return;
+         }
+-
+-        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
+-            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
+     } else if (moe_cache_auto) {
+         LOG_INF("%s: moe cache auto: the dense weights do not fit, not using a MoE cache\n", __func__);
+     }
+@@ -1436,6 +1463,117 @@ enum common_params_fit_status common_fit_params(
+     return status;
+ }
+ 
++// memory of the extra model laid out on the devices of the main model, measured as add_extra_memory in
++// common_params_fit_impl measures it (a shared model on the main placement, a draft beside an allocation-free target)
++static std::vector<llama_device_memory_data> common_fit_extra_memory(
++        const std::vector<std::string> & paths_model, const llama_model_params * mparams, const llama_context_params * cparams,
++        const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs, ggml_log_level log_level) {
++    std::unique_ptr<common_fit_draft_target> draft_target;
++    if (!extra->shares_model) {
++        draft_target.reset(new common_fit_draft_target(
++            paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
++    }
++
++    std::vector<ggml_backend_dev_t> devs_extra;
++    uint32_t ngl_extra = 0;
++    uint32_t nsk_extra = 0;
++    uint32_t nct_extra = 0;
++    uint32_t nex_extra = 0;
++    const std::vector<llama_device_memory_data> measured = common_get_device_memory_data_impl(
++        extra->paths_model, extra->shares_model ? mparams : extra->mparams, extra->cparams,
++        devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
++
++    std::vector<llama_device_memory_data> ret(devs.size() + 1);
++    ret.back().mb = measured.back().mb;
++    for (size_t je = 0; je < devs_extra.size(); je++) {
++        for (size_t id = 0; id < devs.size(); id++) {
++            if (devs_extra[je] == devs[id]) {
++                ret[id].mb.model   += measured[je].mb.model;
++                ret[id].mb.context += measured[je].mb.context;
++                ret[id].mb.compute += measured[je].mb.compute;
++                break;
++            }
++        }
++    }
++    if (extra->shares_model) {
++        for (llama_device_memory_data & dmd : ret) {
++            dmd.mb.model = 0;
++        }
++    }
++    return ret;
++}
++
++uint32_t common_fit_n_ubatch(
++        const std::vector<std::string> & paths_model,
++        const llama_model_params * mparams,
++        llama_context_params * cparams,
++        const size_t * margins,
++        uint32_t n_ubatch_max,
++        const common_fit_extra_model * extra,
++        bool extra_follows,
++        ggml_log_level log_level) {
++    constexpr int64_t MiB = 1024*1024;
++
++    // a draft context follows the ubatch of the main context unless it was given its own: an explicit draft ubatch that
++    // happens to equal the main one stays fixed, so this comes from the caller rather than from comparing the two values
++    extra_follows = extra_follows && extra != nullptr;
++
++    while (cparams->n_ubatch < n_ubatch_max) {
++        const uint32_t n_ubatch_prev = cparams->n_ubatch;
++        cparams->n_ubatch = std::min(2*n_ubatch_prev, n_ubatch_max);
++        if (extra_follows) {
++            extra->cparams->n_ubatch = cparams->n_ubatch;
++        }
++
++        // the weights and the context are already placed, only the compute buffers grow
++        bool fits = true;
++        try {
++            std::vector<ggml_backend_dev_t> devs;
++            uint32_t hp_ngl = 0;
++            uint32_t hp_nsk = 0;
++            uint32_t hp_nct = 0;
++            uint32_t hp_nex = 0;
++            std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
++                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++            if (extra != nullptr) {
++                extra->cparams->n_ctx = cparams->n_ctx;
++                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(
++                    paths_model, mparams, cparams, extra, devs, log_level);
++                for (size_t id = 0; id < dmds.size(); id++) {
++                    dmds[id].mb.model   += dmds_extra[id].mb.model;
++                    dmds[id].mb.context += dmds_extra[id].mb.context;
++                    dmds[id].mb.compute += dmds_extra[id].mb.compute;
++                }
++            }
++
++            // without devices the fit targets system memory
++            const size_t nd = std::max<size_t>(devs.size(), 1);
++            for (size_t id = 0; id < nd; id++) {
++                const llama_device_memory_data & dmd = devs.empty() ? dmds.back() : dmds[id];
++                const int64_t projected_free = (devs.empty() ? dmd.total : dmd.free) - int64_t(dmd.mb.total());
++                LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
++                    __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
++                if (projected_free < int64_t(margins[id])) {
++                    fits = false;
++                }
++            }
++        } catch (const std::runtime_error & e) {
++            LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cparams->n_ubatch, e.what());
++            fits = false;
++        }
++
++        if (!fits) {
++            cparams->n_ubatch = n_ubatch_prev;
++            if (extra_follows) {
++                extra->cparams->n_ubatch = n_ubatch_prev;
++            }
++            break;
++        }
++    }
++
++    return cparams->n_ubatch;
++}
++
+ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
+     const auto * model = llama_get_model(ctx);
+ 
+diff --git a/common/fit.h b/common/fit.h
+index 932a4c08abf..279805f0842 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -41,6 +41,18 @@ common_params_fit_status common_fit_params(
+                                bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
+                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+ 
++// to call after common_fit_params: grows cparams->n_ubatch in powers of 2 up to n_ubatch_max while the projected memory use
++// stays within the margins on every device, without changing the weights or the context; returns the new n_ubatch
++uint32_t common_fit_n_ubatch(
++     const std::vector<std::string> & paths_model,
++           const llama_model_params * mparams,
++               llama_context_params * cparams,
++                       const size_t * margins,       // margins of memory to leave per device in bytes
++                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
++      const common_fit_extra_model * extra,          // model to fit alongside the main one, nullptr if there is none
++                               bool   extra_follows, // the extra context takes the n_ubatch of the main one (no ubatch of its own)
++                     ggml_log_level   log_level);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+      const std::vector<std::string> & paths_model,
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index f3583d0f803..93b539751bd 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <cinttypes>
+ #include <climits>
+ #include <cmath>
+ #include <cstdlib>
+@@ -736,6 +737,12 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+         LOG_INF("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+         LOG_INF("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+ 
++        const uint64_t n_moe = data.n_moe_cache_hits + data.n_moe_cache_misses;
++        if (n_moe > 0) {
++            LOG_INF("%s:   MoE cache hits = %10.2f %% (%" PRIu64 " / %" PRIu64 " experts, %.2f MiB uploaded)\n",
++                    __func__, 100.0*data.n_moe_cache_hits/n_moe, data.n_moe_cache_hits, n_moe, data.moe_cache_bytes/1024.0/1024.0);
++        }
++
+         common_memory_breakdown_print(ctx);
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c3b8718c6be..6f81cfda50e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5172,7 +5172,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+     GGML_UNUSED(reg);
+ }
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
++#if defined(GGML_USE_HIP) || (!defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080)
+ // host memory that device can read in stream order: registered by ggml_backend_cuda_host_map, or pinned by someone else (which
+ // ggml_cuda_host_map maps without registering it), for that device or for all of them (portable)
+ // *same_addr: the device reads the memory at its host address; else (e.g. registered memory on WSL2, where
+@@ -5206,8 +5206,12 @@ static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size,
+ #endif
+ 
+ // device copies of a copy-only instance (the scheduler copy queue): the kernel, except copy engines on compute capability 10.x where they measured faster (GGML_CUDA_COPY_QUEUE_KERNEL=0/1 overrides)
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
++#if defined(GGML_USE_HIP) || (!defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080)
+ static bool ggml_cuda_copy_queue_kernel(int device) {
++#if defined(GGML_USE_HIP)
++    GGML_UNUSED(device);
++    return true;
++#else
+     static const std::vector<bool> kernel = [] {
+         const char * env = getenv("GGML_CUDA_COPY_QUEUE_KERNEL");
+         std::vector<bool> res(ggml_cuda_info().device_count, true);
+@@ -5220,13 +5224,14 @@ static bool ggml_cuda_copy_queue_kernel(int device) {
+         return res;
+     }();
+     return device >= 0 && device < (int) kernel.size() ? kernel[device] : true;
++#endif
+ }
+ #endif
+ 
+-// many small copies in two calls: uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8), device copies with one kernel
++// many small copies in two calls: uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8, HIP: one async copy each), device copies with one kernel
+ // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
+ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const ggml_backend_copy_region * regions, size_t n_regions) {
+-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(CUDART_VERSION) || CUDART_VERSION < 12080
++#if !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || !defined(CUDART_VERSION) || CUDART_VERSION < 12080)
+     GGML_UNUSED(backend);
+     GGML_UNUSED(regions);
+     GGML_UNUSED(n_regions);
+@@ -5305,16 +5310,21 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
+         }
+     }
+ 
+-    cudaMemcpyAttributes attr = {};
+-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+-    attr.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
+-    size_t attr_idx = 0;
+-
+     ggml_cuda_set_device(cuda_ctx->device);
+     if (!d2d_dsts.empty()) {
+         ggml_cuda_copy_regions_d2d(cuda_ctx->stream(), ggml_cuda_info().devices[cuda_ctx->device].nsm,
+             d2d_dsts.data(), d2d_srcs.data(), d2d_sizes.data(), (int) d2d_dsts.size());
+     }
++#if defined(GGML_USE_HIP)
++    for (size_t i = 0; i < dsts.size(); i++) {
++        CUDA_CHECK(hipMemcpyAsync(dsts[i], srcs[i], sizes[i], hipMemcpyDefault, cuda_ctx->stream()));
++    }
++#else
++    cudaMemcpyAttributes attr = {};
++    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
++    attr.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
++    size_t attr_idx = 0;
++
+     if (!dsts.empty()) {
+ #if CUDART_VERSION >= 13000
+         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
+@@ -5323,6 +5333,7 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
+         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+ #endif
+     }
++#endif
+     for (size_t i = 0; i < h2d_dsts.size(); i++) {
+         CUDA_CHECK(cudaMemcpyAsync(h2d_dsts[i], h2d_srcs[i], h2d_sizes[i], cudaMemcpyHostToDevice, cuda_ctx->stream()));
+     }
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index 62879e350d5..88bbf706730 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -78,6 +78,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
+ #define cudaGetLastError hipGetLastError
+ #define cudaHostAlloc hipHostMalloc
+ #define cudaHostAllocPortable hipHostMallocPortable
++#define cudaHostGetFlags hipHostGetFlags
+ #define cudaHostAllocMapped hipHostMallocMapped
+ #define cudaHostGetDevicePointer hipHostGetDevicePointer
+ #define cudaHostRegister hipHostRegister
+diff --git a/include/llama.h b/include/llama.h
+index 2f62c5d57e0..1e88255fdee 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1776,6 +1776,11 @@ extern "C" {
+         int32_t n_reused;   // number of times a ggml compute graph had been reused
+         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
+         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
++
++        // MoE cache lookups (--moe-cache-mib), 0 if the cache is not used
++        uint64_t n_moe_cache_hits;
++        uint64_t n_moe_cache_misses;
++        uint64_t moe_cache_bytes;    // uploaded on misses
+     };
+ 
+     struct llama_perf_sampler_data {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index b8c16106d0d..b9e4d780569 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3598,10 +3598,12 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
+         return;
+     }
+ 
+-    // the stored routing is used only while the prompt continues: same single sequence at the next position
++    // the stored routing ids are read only while the prompt continues: same single sequence at the next position
++    // the counts read from them are kept across prompts: a seeding ubatch with no earlier routing of its own (e.g. the first server
++    // chunk of a prompt) seeds from the last prompt's routing instead of uploading its experts on the compute stream after reading its ids
+     const bool cont = ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == moe_cache_seq && ubatch.pos[0] == moe_cache_pos_next;
+     if (!cont) {
+-        moe_cache->clear_seed_counts();
++        moe_cache_seed_cur = false;
+     }
+ 
+     // a ubatch below the prefetch threshold, or any ubatch without GGML_SCHED_PREFETCH_EXPERTS, copies only its routed experts, so it seeds
+@@ -3609,7 +3611,8 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
+     const bool prefetch = prefetch_experts && ubatch.n_tokens >= prefetch_min_batch;
+ 
+     // read the routing outputs of the previous large ubatch before this graph replaces them, unless this ubatch records newer ones without seeding
+-    if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch))) {
++    // a small ubatch reads them even with outputs (e.g. the server's last prompt tokens), so the next prompt seeds from this one
++    if (cont && !moe_cache_ids.empty() && (!large || (n_outputs_ub == 0 && last_large && prefetch))) {
+         ggml_backend_sched_synchronize(sched.get());
+         std::vector<int32_t> ids_data;
+         std::vector<int32_t> counts;
+@@ -3624,6 +3627,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
+             }
+             moe_cache->set_seed_counts(w, counts);
+         }
++        moe_cache_seed_cur = true;
+     }
+     moe_cache_ids.clear();
+ 
+@@ -3632,8 +3636,11 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
+     moe_cache_record    = large && prefetch_experts && prefetch_min_batch != INT64_MAX;
+     moe_cache_seed      = false;
+     moe_cache_seed_prev = false;
++    // the last prompt's routing is used only by ubatches long enough that copying every expert ahead beats copying the routed ones
++    // after reading the ids: a short chunk leaves many experts unrouted and has little compute to hide the copies under
++    const bool counts_ok = moe_cache_seed_cur || ubatch.n_tokens >= 4*prefetch_min_batch;
+     if (last_large) {
+-        if (n_outputs_ub == 0 && prefetch && moe_cache->has_seed_counts()) {
++        if (n_outputs_ub == 0 && prefetch && counts_ok && moe_cache->has_seed_counts()) {
+             moe_cache_seed_prev = true;
+         } else {
+             moe_cache_seed = true;
+@@ -3656,7 +3663,6 @@ void llama_context::moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_ou
+         moe_cache_seq      = -1;
+         moe_cache_pos_next = -1;
+         moe_cache_ids.clear();
+-        moe_cache->clear_seed_counts();
+         return;
+     }
+     llama_pos pos_max = ubatch.pos[0];
+@@ -4556,6 +4562,13 @@ llama_perf_context_data llama_context::perf_get_data() const {
+     data.n_reallocs_same = n_reallocs_same;
+     data.n_reallocs_diff = n_reallocs_diff;
+ 
++    if (moe_cache) {
++        const auto st = moe_cache->get_stats();
++        data.n_moe_cache_hits   = st.hits   - moe_stats_base.hits;
++        data.n_moe_cache_misses = st.misses - moe_stats_base.misses;
++        data.moe_cache_bytes    = st.bytes  - moe_stats_base.bytes;
++    }
++
+     return data;
+ }
+ 
+@@ -4566,6 +4579,10 @@ void llama_context::perf_reset() {
+     n_reused    = 0;
+ 
+     // note: the reallocation counters are not reset - they track the lifetime totals for this context
++
++    if (moe_cache) {
++        moe_stats_base = moe_cache->get_stats();
++    }
+ }
+ 
+ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -5579,6 +5596,12 @@ void llama_perf_context_print(const llama_context * ctx) {
+     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
+     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
++
++    const uint64_t n_moe = data.n_moe_cache_hits + data.n_moe_cache_misses;
++    if (n_moe > 0) {
++        LLAMA_LOG_INFO("%s:   MoE cache hits = %10.2f %% (%" PRIu64 " / %" PRIu64 " experts, %.2f MiB uploaded)\n",
++                __func__, 100.0*data.n_moe_cache_hits/n_moe, data.n_moe_cache_hits, n_moe, data.moe_cache_bytes/1024.0/1024.0);
++    }
+ }
+ 
+ void llama_perf_context_reset(llama_context * ctx) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 25117fb2c96..784e489d560 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -481,6 +481,7 @@ private:
+     bool moe_cache_seed_prev    = false;
+     bool moe_cache_record       = false;
+     bool moe_cache_seed_enabled = true; // LLAMA_MOE_CACHE_SEED
++    bool moe_cache_seed_cur     = false; // the stored routing counts were read in this prompt (else they are the last prompt's)
+ 
+     // value of moe_cache_seed when the current graph was allocated: the scheduler plans the copies of the experts with it
+     bool moe_cache_seed_graph = false;
+@@ -586,4 +587,6 @@ private:
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++
++    llama_moe_cache_stats moe_stats_base; // MoE cache stats at the last perf reset
+ };
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0fdc9a44dae..6e613494a38 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2055,10 +2055,6 @@ struct llama_moe_cache::impl {
+         return (int64_t) c.size() == w->ne[2] ? &c : nullptr;
+     }
+ 
+-    void clear_seed_counts() {
+-        seed_counts.clear();
+-    }
+-
+     bool has_seed_counts() const {
+         return std::any_of(seed_counts.begin(), seed_counts.end(), [](const std::vector<int32_t> & c) { return !c.empty(); });
+     }
+@@ -2364,14 +2360,16 @@ const std::vector<int32_t> * llama_moe_cache::get_seed_counts(const ggml_tensor
+     return pimpl->get_seed_counts(w);
+ }
+ 
+-void llama_moe_cache::clear_seed_counts() {
+-    pimpl->clear_seed_counts();
+-}
+-
+ bool llama_moe_cache::has_seed_counts() const {
+     return pimpl->has_seed_counts();
+ }
+ 
++llama_moe_cache_stats llama_moe_cache::get_stats() const {
++    const auto & s = pimpl->stats_small;
++    const auto & l = pimpl->stats_large;
++    return { s.hits + l.hits, s.misses + l.misses, s.bytes + l.bytes };
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> res;
+     for (const auto & d : pimpl->devices) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index db8c3b03a50..8920676d50c 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml-backend.h"
+ 
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <vector>
+@@ -32,6 +33,12 @@ enum llama_moe_cache_scale {
+     LLAMA_MOE_CACHE_SCALE_COUNT,
+ };
+ 
++struct llama_moe_cache_stats {
++    uint64_t hits   = 0;
++    uint64_t misses = 0;
++    uint64_t bytes  = 0; // uploaded on misses
++};
++
+ // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+ class llama_moe_cache {
+ public:
+@@ -83,13 +90,16 @@ public:
+     bool seed_check() const;
+     void seed_verify();
+ 
++    // routing of an earlier large ubatch (of this prompt, else of the last one), used to seed when the seeding ubatch copies all experts without reading its ids (counts[e] = tokens routed to e)
+     void set_seed_counts(const ggml_tensor * w, const std::vector<int32_t> & counts);
+     const std::vector<int32_t> * get_seed_counts(const ggml_tensor * w) const;
+-    void clear_seed_counts();
+     bool has_seed_counts() const;
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
++    // cumulative stats of the cache lookups, the large batch copies are not included
++    llama_moe_cache_stats get_stats() const;
++
+ private:
+     struct impl;
+     std::unique_ptr<impl> pimpl;
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+index 6d0c056f906..889d1ee7787 100644
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -352,6 +352,47 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+ 
++    // -ub marks the ubatch as chosen, so --fit leaves it alone; -fitu turns off only the MoE ubatch growth
++    {
++        common_params ub_params;
++        argv = {"binary_name"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 512);
++        assert(ub_params.n_ubatch_set == false);
++        assert(ub_params.fit_ubatch == true);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "-ub", "512"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 512);
++        assert(ub_params.n_ubatch_set == true);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "--ubatch-size", "1024", "-fitu", "off"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 1024);
++        assert(ub_params.n_ubatch_set == true);
++        assert(ub_params.fit_ubatch == false);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "--fit-ubatch", "on"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.fit_ubatch == true);
++        assert(ub_params.n_ubatch_set == false);
++    }
++
++    {
++        common_params ub_params;
++        argv = {"binary_name", "-fitu", "maybe"};
++        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++    }
++
+     // multi-value args (CSV)
+     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+@@ -438,6 +479,19 @@ static void test(void) {
+     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
+     assert(params.no_perf == true);
+ 
++    {
++        common_params ub_params;
++        setenv("LLAMA_ARG_UBATCH", "1024", true);
++        setenv("LLAMA_ARG_FIT_UBATCH", "off", true);
++        argv = {"binary_name"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
++        assert(ub_params.n_ubatch == 1024);
++        assert(ub_params.n_ubatch_set == true);
++        assert(ub_params.fit_ubatch == false);
++        unsetenv("LLAMA_ARG_UBATCH");
++        unsetenv("LLAMA_ARG_FIT_UBATCH");
++    }
++
+     printf("test-arg-parser: test environment variables being overwritten\n\n");
+ 
+     setenv("LLAMA_ARG_MODEL", "blah.gguf", true);
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index fe737eed217..dde309135ba 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -29,7 +29,7 @@
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -72,6 +72,7 @@
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
+index 2049008bc9d..5e9aed04fa7 100644
+--- a/tools/cli/cli-context.cpp
++++ b/tools/cli/cli-context.cpp
+@@ -376,6 +376,8 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+             const auto & t = chunk.at("timings");
+             timings.prompt_per_second    = t.value("prompt_per_second",    0.0);
+             timings.predicted_per_second = t.value("predicted_per_second", 0.0);
++            timings.moe_cache_hits       = t.value("moe_cache_hits",       (uint64_t) 0);
++            timings.moe_cache_misses     = t.value("moe_cache_misses",     (uint64_t) 0);
+         }
+         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
+             return;
+@@ -653,10 +655,16 @@ int cli_context::run() {
+         }
+ 
+         if (params.show_timings) {
++            std::string moe;
++            const uint64_t n_moe = timings.moe_cache_hits + timings.moe_cache_misses;
++            if (n_moe > 0) {
++                moe = string_format(" | MoE cache hits: %.1f%%", 100.0*timings.moe_cache_hits/n_moe);
++            }
+             ui::show_info(string_format(
+-                "\n[ Prompt: %.1f t/s | Generation: %.1f t/s ]",
++                "\n[ Prompt: %.1f t/s | Generation: %.1f t/s%s ]",
+                 timings.prompt_per_second,
+-                timings.predicted_per_second
++                timings.predicted_per_second,
++                moe.c_str()
+             ));
+         }
+ 
+diff --git a/tools/cli/cli-context.h b/tools/cli/cli-context.h
+index 15ce4efee69..389772fee4b 100644
+--- a/tools/cli/cli-context.h
++++ b/tools/cli/cli-context.h
+@@ -14,6 +14,9 @@
+ struct cli_timings {
+     double prompt_per_second    = 0.0;
+     double predicted_per_second = 0.0;
++
++    uint64_t moe_cache_hits   = 0;
++    uint64_t moe_cache_misses = 0;
+ };
+ 
+ struct cli_context_impl;
+diff --git a/tools/completion/README.md b/tools/completion/README.md
+index cc6aae3d04d..79d4cacca27 100644
+--- a/tools/completion/README.md
++++ b/tools/completion/README.md
+@@ -112,7 +112,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity, -2 = until context filled)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -155,6 +155,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 37d27f0a0c1..d87fce8a45d 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -50,7 +50,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model)<br/>(env: LLAMA_ARG_CTX_SIZE) |
+ | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity)<br/>(env: LLAMA_ARG_N_PREDICT) |
+ | `-b, --batch-size N` | logical maximum batch size (default: 2048)<br/>(env: LLAMA_ARG_BATCH) |
+-| `-ub, --ubatch-size N` | physical maximum batch size (default: 512)<br/>(env: LLAMA_ARG_UBATCH) |
++| `-ub, --ubatch-size N` | physical maximum batch size (default: 512, MoE models with --fit: up to n_batch (max 4096) in free memory)<br/>(env: LLAMA_ARG_UBATCH) |
+ | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
+ | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
+ | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+@@ -89,6 +89,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
+ | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
+ | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
++| `-fitu, --fit-ubatch [on\|off]` | whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT_UBATCH) |
+ | `--check-tensors` | check model tensor data for invalid values (default: false) |
+ | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+ | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+@@ -1270,6 +1271,9 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
+ | `llamacpp:spec_decode_num_draft_tokens_total` | Counter | Total draft tokens generated (0 when spec-decode is off). |
+ | `llamacpp:spec_decode_num_accepted_tokens_total` | Counter | Total draft tokens accepted by the target model (0 when spec-decode is off). |
+ | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |
++| `llamacpp:moe_cache_hits_total` | Counter | Experts found in the MoE cache (0 when `--moe-cache-mib` is off). |
++| `llamacpp:moe_cache_misses_total` | Counter | Experts uploaded to the MoE cache (0 when `--moe-cache-mib` is off). |
++| `llamacpp:moe_cache_uploaded_bytes_total` | Counter | Bytes uploaded to the MoE cache (0 when `--moe-cache-mib` is off). |
+ | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
+ 
+ ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index e87d28853ab..0a3fd45338d 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -168,6 +168,11 @@ json server_slot_stats::to_json() const {
+         base["draft_n_accepted"] = n_draft_accepted;
+     }
+ 
++    if (n_moe_cache_hits + n_moe_cache_misses > 0) {
++        base["moe_cache_hits"]   = n_moe_cache_hits;
++        base["moe_cache_misses"] = n_moe_cache_misses;
++    }
++
+     return base;
+ }
+ 
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index e614eeb6bcf..804898ff5a8 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -449,6 +449,10 @@ struct server_slot_stats {
+     uint64_t n_draft_accepted    = 0;
+     uint64_t n_draft_verif_steps = 0;
+ 
++    // MoE cache lookups while the request ran, left at 0 when another slot shared a decode
++    uint64_t n_moe_cache_hits   = 0;
++    uint64_t n_moe_cache_misses = 0;
++
+     // these are absolute timestamps (in us)
+     // note: must be signed - they are subtracted before the later ones are set
+     int64_t t_start       = 0;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 29a6a6d2041..364062c8ff2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -427,6 +427,9 @@ struct server_slot {
+ 
+     server_slot_stats stats;
+ 
++    llama_perf_context_data perf_start = {};
++    bool perf_shared = false; // another slot decoded in the same batch, so the context counters are not ours alone
++
+     // accepted tokens per draft position
+     // not in server_slot_stats to avoid copying to every task result
+     std::vector<uint64_t> n_accepted_per_pos;
+@@ -434,6 +437,16 @@ struct server_slot {
+     std::function<void(int /* id_slot */)>   callback_on_release;
+     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+ 
++    server_slot_stats get_stats() const {
++        server_slot_stats res = stats;
++        if (res.is_set() && !perf_shared) {
++            const auto perf = llama_perf_context(ctx_tgt);
++            res.n_moe_cache_hits   = perf.n_moe_cache_hits   - perf_start.n_moe_cache_hits;
++            res.n_moe_cache_misses = perf.n_moe_cache_misses - perf_start.n_moe_cache_misses;
++        }
++        return res;
++    }
++
+     // this is for printing timings with slot progress, not part of metrics
+     int64_t t_print_last = 0;
+     int32_t n_gen_last = 0;
+@@ -2425,7 +2438,7 @@ private:
+ 
+         // populate timings if this is final response or timings_per_token is enabled
+         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
+-            res->stats = slot.stats;
++            res->stats = slot.get_stats();
+         }
+ 
+         queue_results.send(std::move(res));
+@@ -2464,7 +2477,7 @@ private:
+             res->content     = std::move(slot.generated);
+             res->tokens      = std::move(slot.generated_tokens);
+         }
+-        res->stats           = slot.stats;
++        res->stats           = slot.get_stats();
+         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+         res->response_fields = std::move(slot.task->params.response_fields);
+ 
+@@ -3220,6 +3233,7 @@ private:
+                     res->n_processing_slots  = n_processing_slots;
+                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                     res->metrics             = metrics;
++                    res->perf                = perf_last;
+ 
+                     if (task.metrics_reset_bucket) {
+                         metrics.reset_bucket();
+@@ -3488,6 +3502,9 @@ private:
+         }
+     }
+ 
++    // perf counters as of the last decode, /metrics can run on the queue worker while a decode updates the live ones
++    llama_perf_context_data perf_last = {};
++
+     // @ngxson : for debugging only
+     int64_t t_pre_decode  = 0;
+     int64_t t_decode      = 0;
+@@ -4058,6 +4075,8 @@ private:
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.stats.update_prompt_start();
++                        slot.perf_start = llama_perf_context(ctx_tgt);
++                        slot.perf_shared = false;
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -4708,6 +4727,18 @@ private:
+             has_output |= batch.tokens[i].output;
+         }
+ 
++        {
++            int n_active = 0;
++            for (const auto & slot : slots) {
++                n_active += slot.is_processing();
++            }
++            if (n_active > 1) {
++                for (auto & slot : slots) {
++                    slot.perf_shared |= slot.is_processing();
++                }
++            }
++        }
++
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         // the speculative context processes the batch in the same yield; its outputs are read at the end of
+@@ -4731,6 +4762,8 @@ private:
+             }
+         });
+ 
++        perf_last = llama_perf_context(ctx_tgt);
++
+         if (ret != 0) {
+             {
+                 std::string err;
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index f9444511210..faaa6435b72 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1623,6 +1623,18 @@ std::string server_task_result_metrics::to_metrics() {
+             "spec_decode_num_drafts_total",
+             "Speculative: Total speculative decoding verification steps",
+             (double) metrics.n_draft_verif_steps
++        }, {
++            "moe_cache_hits_total",
++            "MoE cache: Total experts found in the cache",
++            (double) perf.n_moe_cache_hits
++        }, {
++            "moe_cache_misses_total",
++            "MoE cache: Total experts uploaded to the cache",
++            (double) perf.n_moe_cache_misses
++        }, {
++            "moe_cache_uploaded_bytes_total",
++            "MoE cache: Total bytes uploaded to the cache",
++            (double) perf.moe_cache_bytes
+         },
+     };
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c94c7e..9382482ef91 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -623,6 +623,8 @@ struct server_task_result_metrics : server_task_result {
+ 
+     server_metrics metrics;
+ 
++    llama_perf_context_data perf = {};
++
+     virtual json to_json() override;
+ 
+     struct metric_item {
+diff --git a/tools/server/tests/unit/test_metrics.py b/tools/server/tests/unit/test_metrics.py
+index 10cfc424b13..8ff8c8017a7 100644
+--- a/tools/server/tests/unit/test_metrics.py
++++ b/tools/server/tests/unit/test_metrics.py
+@@ -62,6 +62,9 @@ def test_metrics_prometheus_format():
+         "llamacpp:spec_decode_num_draft_tokens_total",
+         "llamacpp:spec_decode_num_accepted_tokens_total",
+         "llamacpp:spec_decode_num_drafts_total",
++        "llamacpp:moe_cache_hits_total",
++        "llamacpp:moe_cache_misses_total",
++        "llamacpp:moe_cache_uploaded_bytes_total",
+     ]
+     expected_gauges = [
+         "llamacpp:prompt_tokens_seconds",
