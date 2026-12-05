@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Plans for amd-ci-q4rdna: session decay (q4dev), MTP 0/1/2 sweep (q4run), Vulkan 496K warmup crash (q4run)."""
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+P = os.path.join(HERE, "plans")
+os.makedirs(P, exist_ok=True)
+wiki = open(os.path.join(HERE, "wiki.test.raw"), encoding="utf-8").read()
+
+
+def dump(name, plan):
+    with open(os.path.join(P, name), "w", encoding="utf-8") as f:
+        json.dump(plan, f, indent=1)
+    print(name, len(plan), "arms")
+
+
+def mtp(n):
+    return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(n)] if n else ["--spec-type", "none"]
+
+
+# ---- item 1: 15-turn growing chat, reporter-shaped (64K, q4_0 KV, vision, MTP 2), Studio's server shape and log level
+Q4M = "{M}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+desk = ["-m", Q4M, "--mmproj", "{M}/mmproj-F16.gguf", "-ngl", "999", "-c", "65536", "-fa", "on", "--jinja", "-ctk", "q4_0", "-ctv", "q4_0",
+        "--parallel", "4", "--kv-unified", "--no-context-shift", "--verbosity", "4"]
+O = {"sessions": 2, "turns": 15, "max_tokens": 1200, "probe_at": [5, 10]}
+NOG = {"GGML_CUDA_DISABLE_GRAPHS": "1"}
+sess = []
+for name, b, extra, env in [("S_rocm_mtp2_graphs", "orocm", mtp(2), None), ("S_rocm_mtp2_nographs", "orocm", mtp(2), NOG),
+                            ("S_rocm_nomtp_graphs", "orocm", mtp(0), None), ("S_rocm_nomtp_nographs", "orocm", mtp(0), NOG)]:
+    e = {"name": name, "bin": b, "test": "session", "args": desk + extra, "opts": dict(O)}
+    if env:
+        e["env"] = env
+    sess.append(e)
+dump("w_sess.json", sess)
+
+# ---- item 3: MTP 0 / 1 / 2 decode, short chat + 8k prompt, Studio's server shape (q8_0 KV, -np 4 -kvu)
+SAMPLED = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "seed": 42}
+PROMPTS = [
+    "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
+    "Explain how a refrigerator works to a curious 12 year old, in about 300 words.",
+    "Solve step by step: a train leaves at 9:40 at 72 km/h, a second at 10:05 at 90 km/h on the same track. When does the second catch up?",
+]
+REQS = [dict(messages=[{"role": "user", "content": p}], max_tokens=512, **SAMPLED) for p in PROMPTS] + [
+    {"messages": [{"role": "user", "content": PROMPTS[0]}], "max_tokens": 512, "temperature": 0.0, "seed": 42},
+    {"messages": [{"role": "user", "content": "Summarize this text in a detailed paragraph:\n\n" + wiki[:32000]}], "max_tokens": 384,
+     "temperature": 0.0, "seed": 42}]
+
+
+def mtp_plan(prefix, bins):
+    arms = []
+    for b in bins:
+        for n in (0, 1, 2):
+            arms.append({"kind": "server", "name": "%s_%s_mtp%d" % (prefix, b, n), "bin": b, "group": "mtp", "health_timeout": 1500,
+                         "args": ["-m", "{Q4}", "-ngl", "999", "-c", "65536", "-fa", "on", "--parallel", "4", "--kv-unified",
+                                  "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", "--no-context-shift"] + mtp(n),
+                         "requests": REQS, "env": {}})
+    return arms
+
+
+dump("w_mtp.json", mtp_plan("w", ["orocm", "ovk"]))
+dump("l_mtp.json", mtp_plan("l", ["orocm", "ovk"]))
+
+# ---- item 2: Vulkan 496K warmup crash, reporter config (UD-Q2_K_XL, mmproj on GPU, Studio args, 77408 MiB free)
+def studio(c, extra=()):
+    return (["-m", "{Q2}", "--mmproj", "{MMP}", "-ngl", "999", "-fa", "on", "-c", str(c), "--parallel", "4", "--kv-unified",
+             "-ctk", "q8_0", "-ctv", "q8_0", "--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--load-mode", "none",
+             "--lazy-mode", "off", "--ctx-checkpoints", "25", "--fit", "on", "--fit-target", "1504", "--jinja", "--no-context-shift",
+             "--verbosity", "4"] + list(extra))
+
+
+LONG_REQ = [{"messages": [{"role": "user", "content": "Summarize this text in two sentences:\n\n" + wiki[:24000]}], "max_tokens": 64,
+             "temperature": 0.0},
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Say hello in five languages."}]}], "max_tokens": 64,
+             "temperature": 0.0}]
+CNT = ["compute buffer size", "kv_cache: size", "warming up", "graph splits"]
+crash = []
+for rep in range(2):
+    for name, args, pre in [("c496_free77408", studio(496384), 77408), ("c496_nopress", studio(496384), None),
+                            ("c496_free77408_fa_off", studio(496384, ["-fa", "off"]), 77408),
+                            ("c496_free77408_mmproj_cpu", studio(496384, ["--no-mmproj-offload"]), 77408),
+                            ("c496_free77408_nomtp", studio(496384, ["--spec-type", "none"]), 77408)]:
+        a = {"kind": "server", "name": "w_vk_%s_r%d" % (name, rep), "bin": "ovk", "args": args, "requests": LONG_REQ, "health_timeout": 1500,
+             "group": "crash", "env": {}, "count": CNT}
+        if pre is not None:
+            a["ballast_pre_leave_mib"] = pre
+        crash.append(a)
+dump("w_crash2.json", crash)
