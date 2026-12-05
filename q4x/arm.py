@@ -27,6 +27,7 @@ ap.add_argument("--merge", default="", help="merged_16bit dir")
 ap.add_argument("--extra", default="{}", help="json kwargs for from_pretrained")
 ap.add_argument("--peft-extra", default="{}")
 ap.add_argument("--fixed-len", type=int, default=0)
+ap.add_argument("--pad-multiple", type=int, default=0, help="SFTConfig pad_to_multiple_of (length buckets)")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 T0 = time.time()
@@ -43,6 +44,9 @@ def dump():
 
 
 import torch  # noqa: E402
+if os.environ.get("Q4X_ASSUME_DYNAMIC") == "1":
+    # Every dim dynamic from the first compile: no static-then-dynamic recompile per frame.
+    torch._dynamo.config.assume_static_by_default = False
 if not torch.cuda.is_available():
     torch.cuda.synchronize = lambda *a, **k: None
     torch.cuda.memory_allocated = lambda *a, **k: 0
@@ -125,7 +129,13 @@ try:
 
     def logits_hook(mod, inp, out):
         lg = getattr(out, "logits", None)
-        LOGITS.append(None if lg is None else ("lazy:" + type(lg).__name__) if callable(lg) else tuple(lg.shape))
+        if lg is None:
+            LOGITS.append(None)
+        else:
+            try:
+                LOGITS.append(tuple(int(x) for x in lg.shape))
+            except Exception:
+                LOGITS.append("lazy:" + type(lg).__name__)
     hook_target = getattr(model, "base_model", model)
     hook_target = getattr(hook_target, "model", hook_target)
     hook_target.register_forward_hook(logits_hook)
@@ -200,6 +210,7 @@ try:
     cfg = SFTConfig(output_dir=os.path.join(args.out, "trainer"), per_device_train_batch_size=1,
                     gradient_accumulation_steps=args.ga, max_steps=args.steps, learning_rate=5e-4, warmup_steps=0,
                     logging_steps=1, optim="adamw_torch", seed=3407, report_to="none", save_strategy="no",
+                    **({"pad_to_multiple_of": args.pad_multiple} if args.pad_multiple else {}),
                     bf16=(torch.cuda.is_available() and torch.cuda.is_bf16_supported()) or os.environ.get("Q4X_CPU_BF16") == "1",
                     fp16=torch.cuda.is_available() and not torch.cuda.is_bf16_supported(), max_length=args.seq, dataset_text_field="text", packing=False, dataset_num_proc=1)
     trainer = SFTTrainer(model=model, train_dataset=ds, processing_class=inner_tok, args=cfg, callbacks=[CB()])
