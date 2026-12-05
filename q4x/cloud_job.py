@@ -138,6 +138,12 @@ if bins:
         S.setdefault("greedy_pt", {})[tag] = ex.get("greedy_text")
     save()
 
+# export diagnosis: stock CPU fp32 vs stock GPU bf16 vs Unsloth GPU vs llama.cpp; merged vs PEFT on CPU fp32
+f16 = glob.glob(f"{E}/base/full*/*.F16.gguf")
+if bins and f16 and os.path.isdir(f"{O}/merged_q4m16"):
+    rc, out = sh(f"{PY} -u {HERE}/diag_export.py {M}/q4m_peaky {f16[0]} {bins[0]} {M}/q4m {O}/adapter_q4m16 {O}/merged_q4m16 {ART}/diag_export.json 2>&1 | grep -vE 'Warning|^W1' | tail -60",
+                 env=ENV, check=False, timeout=3600)
+    S["diag_export_rc"] = rc; save()
 # GGUF-file training on the tiny copy: Q4_K_M from the base F16 (llama-quantize), packed and dense loads
 qs = glob.glob(os.path.expanduser("~/.unsloth/llama.cpp/**/llama-quantize"), recursive=True) + \
      glob.glob("/root/.unsloth/llama.cpp/**/llama-quantize", recursive=True)
