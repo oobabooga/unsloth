@@ -1,0 +1,209 @@
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 61dc2f7..2dc681f 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1439,6 +1439,8 @@ struct ggml_cuda_pool {
+ 
+     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
++    // called between graph computes, when no CUDA graph is being captured
++    virtual void settle() {}
+ };
+ 
+ template<typename T>
+@@ -1628,6 +1630,12 @@ struct ggml_backend_cuda_context {
+     // pool
+     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+ 
++    // a pool that frees memory inside a graph compute cannot destroy the captured CUDA graphs there (the compute holds a
++    // pointer to one, and may be capturing it), nor free memory a capture in progress references: both wait for the start
++    // of the next graph compute (ggml_cuda_settle_pools)
++    bool cuda_graphs_invalid = false;
++    std::vector<std::pair<int, void *>> deferred_frees;
++
+     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
+ 
+     ggml_cuda_pool & pool(int device) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f5e8e1f..ab852e8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -575,20 +575,52 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         }
+     }
+ 
+-    // captured CUDA graphs can still use freed buffers, so they must be captured again
++    // captured CUDA graphs can still use freed buffers, so they must be captured again; this runs inside a graph compute, which
++    // holds a pointer to its graph, so the graphs are destroyed at the start of the next compute (ggml_cuda_settle_pools)
+     void invalidate_cuda_graphs() {
+ #ifdef USE_CUDA_GRAPH
+-        int n_captured = 0;
+-        for (const auto & [key, graph] : ctx.cuda_graphs) {
+-            n_captured += graph->instances.size();
++        if (!ctx.cuda_graphs_invalid) {
++            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, the captured CUDA graphs will be captured again\n", device);
+         }
+-        if (n_captured > 0) {
+-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
++        ctx.cuda_graphs_invalid = true;
++#endif // USE_CUDA_GRAPH
++    }
++
++    // buffers handed out while a CUDA graph is being captured: that capture may reference them, so they stay allocated until
++    // it has been launched (settle)
++    std::vector<void *> captured;
++
++    bool capturing() {
++#ifdef USE_CUDA_GRAPH
++        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
++        if (cudaStreamIsCapturing(ctx.stream(device, ctx.curr_stream_no), &status) != cudaSuccess) {
++            (void)cudaGetLastError();
++            return false;
+         }
+-        ctx.cuda_graphs.clear();
++        return status != cudaStreamCaptureStatusNone;
++#else
++        return false;
+ #endif // USE_CUDA_GRAPH
+     }
+ 
++    void settle() override {
++        captured.clear();
++    }
++
++    // free the cached buffers no capture in progress references
++    void clear_pool_uncaptured() {
++        ggml_cuda_set_device(device);
++        for (int i = 0; i < MAX_BUFFERS; ++i) {
++            ggml_cuda_buffer & b = buffer_pool[i];
++            if (b.ptr != nullptr && std::find(captured.begin(), captured.end(), b.ptr) == captured.end()) {
++                CUDA_CHECK(cudaFree(b.ptr));
++                pool_size -= b.size;
++                b.ptr  = nullptr;
++                b.size = 0;
++            }
++        }
++    }
++
+     void * alloc(size_t size, size_t * actual_size) override {
+ #ifdef DEBUG_CUDA_MALLOC
+         int nnz = 0;
+@@ -613,7 +645,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+                             *actual_size = b.size;
+                             b.ptr = nullptr;
+                             b.size = 0;
+-                            return ptr;
++                            return note_capture(ptr);
+                         }
+                     }
+                 }
+@@ -625,7 +657,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             *actual_size = b.size;
+             b.ptr = nullptr;
+             b.size = 0;
+-            return ptr;
++            return note_capture(ptr);
+         }
+         void * ptr;
+         size_t look_ahead_size = (size_t) (1.05 * size);
+@@ -637,8 +669,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             const size_t cached_bytes = pool_size;
+             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
+                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
+-            CUDA_CHECK(cudaDeviceSynchronize());
+-            clear_pool();
++            if (capturing()) {
++                // no device synchronization while capturing, and the buffers this capture already used stay allocated
++                clear_pool_uncaptured();
++            } else {
++                CUDA_CHECK(cudaDeviceSynchronize());
++                clear_pool();
++            }
+             invalidate_cuda_graphs();
+             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+             if (err == cudaSuccess) {
+@@ -652,6 +689,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
+                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
+ #endif
++        return note_capture(ptr);
++    }
++
++    void * note_capture(void * ptr) {
++        if (capturing()) {
++            captured.push_back(ptr);
++        }
+         return ptr;
+     }
+ 
+@@ -665,9 +709,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             }
+         }
+         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+-        ggml_cuda_set_device(device);
+-        CUDA_CHECK(cudaFree(ptr));
+         pool_size -= size;
++        if (capturing()) {
++            // a capture in progress may reference it: free it once that capture has been launched
++            ctx.deferred_frees.emplace_back(device, ptr);
++        } else {
++            ggml_cuda_set_device(device);
++            CUDA_CHECK(cudaFree(ptr));
++        }
+         invalidate_cuda_graphs();
+     }
+ };
+@@ -1014,6 +1063,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    if (!deferred_frees.empty()) {
++        CUDA_CHECK(cudaDeviceSynchronize());
++        for (const auto & [dev, ptr] : deferred_frees) {
++            ggml_cuda_set_device(dev);
++            CUDA_CHECK(cudaFree(ptr));
++        }
++        deferred_frees.clear();
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -3699,11 +3756,38 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++// between graph computes: free what a pool deferred during a capture and destroy the CUDA graphs a pool invalidated
++static void ggml_cuda_settle_pools(ggml_backend_cuda_context * cuda_ctx) {
++    if (cuda_ctx->cuda_graphs_invalid || !cuda_ctx->deferred_frees.empty()) {
++        // the graphs launched last may still run and use the memory
++        CUDA_CHECK(cudaDeviceSynchronize());
++        for (const auto & [device, ptr] : cuda_ctx->deferred_frees) {
++            ggml_cuda_set_device(device);
++            CUDA_CHECK(cudaFree(ptr));
++        }
++        cuda_ctx->deferred_frees.clear();
++        ggml_cuda_set_device(cuda_ctx->device);
++#ifdef USE_CUDA_GRAPH
++        cuda_ctx->cuda_graphs.clear();
++#endif // USE_CUDA_GRAPH
++        cuda_ctx->cuda_graphs_invalid = false;
++    }
++    for (auto & per_device : cuda_ctx->pools) {
++        for (auto & pool : per_device) {
++            if (pool) {
++                pool->settle();
++            }
++        }
++    }
++}
++
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+ 
++    ggml_cuda_settle_pools(cuda_ctx);
++
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+     uint64_t graph_key = 0;

@@ -1,0 +1,176 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 00d20e843b7..c06c0e5e308 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -545,6 +545,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
+     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// scale_out*sigmoid(x) as the hc_post weights, when the 1/hc scale was folded into the matmul that produced x
++static constexpr std::initializer_list<ggml_op> hc_post_gate_prescaled_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++
++static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_prescaled_edges {
++    { 1, 0, 0 }, // scale->src[0]   == sigmoid
++    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b7b428a8a19..c0592004c09 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7266,7 +7266,8 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+ 
+     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
+     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
+-    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src
++    // with a fused gate, post is scale(sigmoid(scale(p_src))) (or scale(sigmoid(p_src)) when gate_scale_in is the sigmoid)
++    // and the shader applies it to p_src
+     const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
+     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p_src,    true);
+     const vk_subbuffer c_buf = comb ? ggml_vk_tensor_subbuffer(ctx, comb, true) : x_buf;
+@@ -7281,7 +7282,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
+         0, 0, 0, 0, 0,
+         gate_scale_in ? 1u : 0u,
+-        gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
++        gate_scale_in && gate_scale_in->op == GGML_OP_SCALE ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
+         gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f,
+     };
+     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
+@@ -12584,6 +12585,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_UNARY:
++        if (ctx->fused_hc_post_gate) {
++            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
++            break;
++        }
+         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -13592,6 +13598,17 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
+            ggml_are_same_shape(scale_in->src[0], scale_out);
+ }
+ 
++static bool ggml_vk_can_fuse_hc_post_gate_prescaled(const struct ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
++    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
++
++    // the shader folds sigmoid -> scale; a bias on the scale is not handled
++    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
++           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
++           sigmoid->src[0]->type == GGML_TYPE_F32 &&
++           ggml_are_same_shape(sigmoid->src[0], scale_out);
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -14503,6 +14520,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = true;
+                 fusion_string = "HC_POST_GATE";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_prescaled_pattern, { i + 2 }) &&
++                       ggml_check_edges(cgraph, i, hc_post_gate_prescaled_edges) &&
++                       ggml_vk_can_fuse_hc_post_gate_prescaled(cgraph, i)) {
++                ctx->num_additional_fused_ops = hc_post_gate_prescaled_pattern.size() - 1;
++                ctx->fused_hc_post_gate = true;
++                fusion_string = "HC_POST_GATE";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -14943,6 +14967,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
++        if (match_pattern(hc_post_gate_prescaled_pattern, first_unused) &&
++            ggml_get_unary_op(graph->nodes[first_unused]) == GGML_UNARY_OP_SIGMOID) {
++            add_pattern_alloc_deps(hc_post_gate_prescaled_pattern, first_unused + (int) hc_post_gate_prescaled_pattern.size() - 1);
++            keep_pattern(hc_post_gate_prescaled_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -14983,7 +15013,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+-                match_pattern(hc_post_gate_pattern, j)) {
++                match_pattern(hc_post_gate_pattern, j) ||
++                (match_pattern(hc_post_gate_prescaled_pattern, j) &&
++                 ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SIGMOID)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index cddbeeb87d5..66e8d6ea807 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4851,6 +4851,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     const int64_t n_tokens;
+     const bool    identity;
+     const bool    gated;
++    const bool    prescaled;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -4858,14 +4859,15 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
++        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, prescaled);
+     }
+ 
+     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
++    // prescaled: post = 2*sigmoid(post), the 1/hc already folded into the matmul whose rows post is a strided view of
+     bool run_whole_graph() override { return gated; }
+ 
+-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
+-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
++    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool prescaled = false)
++        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), prescaled(prescaled) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+@@ -4874,10 +4876,20 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+         ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+         ggml_set_name(residual, "residual");
+ 
+-        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+-        ggml_set_name(post, "post");
++        ggml_tensor * post = nullptr;
++        if (gated && prescaled) {
++            // the last hc rows of a wider product, read in place
++            const int64_t n_lo = 7;
++            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
++            ggml_set_name(m, "m");
++            post = ggml_view_2d(ctx, m, hc, n_tokens, m->nb[1], ggml_row_size(m->type, n_lo));
++            post = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
++        } else {
++            post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
++            ggml_set_name(post, "post");
++        }
+ 
+-        if (gated) {
++        if (gated && !prescaled) {
+             post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+         }
+ 
+@@ -12682,6 +12694,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
+     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
++    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true));
++    test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true, true));
++    test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true, true));
++    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, true));
+     for (bool gated : {false, true}) {
+         for (bool mm : {false, true}) {
+             test_cases.emplace_back(new test_hc_post_norm(2560, 4, 1, gated, mm));
