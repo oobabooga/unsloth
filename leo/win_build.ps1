@@ -98,8 +98,11 @@ Say "configure $([int]((Get-Date) - $t0).TotalSeconds) s"
 if (-not (Build "base")) { Say "FATAL base build" }
 foreach ($v in $VARIANTS) {
   git -C $S reset -q --hard HEAD
-  git -C $S apply --index --whitespace=nowarn "$L\${v}_vs_base.patch"
+  $pv = if ($v.EndsWith("h")) { $v.Substring(0, $v.Length - 1) } else { $v }
+  git -C $S apply --index --whitespace=nowarn "$L\${pv}_vs_base.patch"
   if ($LASTEXITCODE -ne 0) { Say "FATAL $v patch"; continue }
+  # <v>h = the PR + leo\hipfix.patch (test-only: hip.h maps cudaDriverGetVersion, which #345's HIP path calls and hip.h lacks)
+  if ($pv -ne $v) { git -C $S apply --index --whitespace=nowarn "$L\hipfix.patch"; if ($LASTEXITCODE -ne 0) { Say "FATAL $v hipfix"; continue } }
   if (-not (Check $v)) { continue }
   if (-not (Build $v)) { Say "FATAL $v build" }
 }

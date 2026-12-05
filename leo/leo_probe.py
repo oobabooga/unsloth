@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """leo_probe.py: observe llama.cpp base vs head trees on one gfx1151 host. Observes only; leo_judge.py judges.
 
-  dl     --dest DIR                         Qwen4-35B-A3B UD-Q4_K_XL (2 split files, pinned revision), sizes checked
+  dl     --dest DIR                         Qwen3.6-35B-A3B UD-Q4_K_XL (pinned revision), size checked
   tbo    --bin NAME=DIR ... --ops A,B --out DIR
          test-backend-ops test -b ROCm0 -o OP per bin: counts and the ids of every FAIL line
   serve  --bin NAME=DIR ... --model GGUF --text wiki.test.raw --plan correct|timing --out DIR [--reps N]
@@ -24,10 +24,11 @@ import time
 import urllib.request
 
 IS_WIN = os.name == "nt"
-REV = "85a51187d937d87d799be9a10fa30732ee31432c"
-HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/%s/UD-Q4_K_XL/" % REV
-FILES = [("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144),
-         ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240)]
+# Qwen4-35B-A3B (pre-tokenizer 'qwen4') does not load on this pin set (r1: "unknown pre-tokenizer type: 'qwen4'" on base and heads),
+# so the MoE model is Qwen3.6-35B-A3B UD-Q4_K_XL (same 35B-A3B MoE shape, supported by the pin set), public, pinned revision
+REV = "a483e9e6cbd595906af30beda3187c2663a1118c"
+HF = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/%s/" % REV
+FILES = [("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", 22360456160)]
 COMMON = ["-fa", "on", "-c", "16384", "-np", "1"]
 CMOE = ["-cmoe", "--moe-cache-mib", "8192"]
 PF1 = {"GGML_SCHED_PREFETCH_EXPERTS": "1"}
@@ -75,7 +76,7 @@ def fetch(url, dest, size):
 
 def cmd_dl(ns):
     os.makedirs(ns.dest, exist_ok=True)
-    with cf.ThreadPoolExecutor(max_workers=2) as ex:
+    with cf.ThreadPoolExecutor(max_workers=1) as ex:
         res = list(ex.map(lambda f: fetch(HF + f[0], os.path.join(ns.dest, f[0]), f[1]), FILES))
     with open(os.path.join(ns.dest, "dl.json"), "w", encoding="utf-8") as f:
         json.dump(res, f, indent=1)
@@ -177,7 +178,7 @@ def run_arm(arm, bins, model, ptexts, out, port, rep):
     logf = os.path.join(out, "logs", "%s_r%d.log" % (arm["name"], rep))
     t0 = time.time()
     row = {"name": arm["name"], "group": arm["group"], "bin": arm["bin"], "rep": rep, "args": arm["args"], "env": arm.get("env") or {},
-           "healthy": False, "crashed": False, "prompts": []}
+           "bindir": d, "healthy": False, "crashed": False, "prompts": []}
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {}
     with open(logf, "w", encoding="utf-8", errors="replace") as lf:
         lf.write("$ %s %s\n" % (" ".join("%s=%s" % kv for kv in (arm.get("env") or {}).items()), " ".join(argv)))

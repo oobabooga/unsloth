@@ -48,7 +48,10 @@ say "configure $(( $(date +%s) - t0 )) s"
 build base || say "FATAL base build"
 for v in $VARIANTS; do
   git -C "$S" reset -q --hard HEAD
-  git -C "$S" apply --index --whitespace=nowarn "$L/${v}_vs_base.patch" || { say "FATAL $v patch"; continue; }
+  pv=$v; [ "${v%h}" != "$v" ] && pv=${v%h}
+  git -C "$S" apply --index --whitespace=nowarn "$L/${pv}_vs_base.patch" || { say "FATAL $v patch"; continue; }
+  # <v>h = the PR + leo/hipfix.patch (test-only: hip.h maps cudaDriverGetVersion, which #345's HIP path calls and hip.h lacks)
+  [ "$pv" != "$v" ] && { git -C "$S" apply --index --whitespace=nowarn "$L/hipfix.patch" || { say "FATAL $v hipfix"; continue; }; }
   check "$v" || continue
   build "$v" || say "FATAL $v build"
 done
