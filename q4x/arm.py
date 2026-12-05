@@ -21,6 +21,7 @@ ap.add_argument("--seq", type=int, default=512)
 ap.add_argument("--r", type=int, default=8)
 ap.add_argument("--gc", default="unsloth")
 ap.add_argument("--hooks", action="store_true", help="count decoder-layer calls (GC recompute)")
+ap.add_argument("--dtype-probe", action="store_true", help="record in/out dtypes of every submodule of layers 0-1 on the first forward")
 ap.add_argument("--profile-step", type=int, default=5)
 ap.add_argument("--save", default="", help="adapter dir to save")
 ap.add_argument("--merge", default="", help="merged_16bit dir")
@@ -142,6 +143,23 @@ try:
     LAYER_CALLS = collections.Counter()
     layers = [m for n, m in model.named_modules() if re.search(r"layers\.\d+$", n) and "visual" not in n and "mtp" not in n]
     RES["n_layers"] = len(layers)
+    if args.dtype_probe:
+        RES["dtype_probe"] = []
+        def _dt(x):
+            if isinstance(x, torch.Tensor):
+                return str(x.dtype).replace("torch.", "")
+            if isinstance(x, (tuple, list)) and x:
+                return _dt(x[0])
+            return None
+        for li in (0, 1):
+            if li >= len(layers):
+                break
+            for n, sm in layers[li].named_modules():
+                def _h(mod, a, kw, o, n=n, li=li):
+                    if len(RES["dtype_probe"]) < 400:
+                        first = a[0] if a else next((v for v in kw.values() if isinstance(v, torch.Tensor)), None)
+                        RES["dtype_probe"].append([li, n or "<layer>", _dt(first), _dt(o)])
+                sm.register_forward_hook(_h, with_kwargs=True)
     if args.hooks:
         for i, m in enumerate(layers):
             m.register_forward_pre_hook(lambda mod, a, i=i: LAYER_CALLS.update([i]))

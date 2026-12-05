@@ -74,6 +74,22 @@ def main():
         res["train_top1_agree"] = float((lg.float().cpu().argmax(-1) == R["logits"].argmax(-1)).float().mean())
     except Exception as e:
         res["train_rel"] = f"lazy logits: {type(lg).__name__} {e}"
+    # Grad-enabled training forward + backward: the path compiled blocks take during training.
+    try:
+        out_g = model(input_ids = ids, labels = ids)
+        out_g.loss.backward()
+        res["grad_loss"] = float(out_g.loss)
+        lg = out_g.logits
+        res["grad_rel"] = rel(lg.detach(), R["logits"])
+        res["grad_top1_agree"] = float((lg.detach().float().cpu().argmax(-1) == R["logits"].argmax(-1)).float().mean())
+    except Exception as e:
+        res["grad_rel"] = f"{type(e).__name__}: {str(e)[:300]}"
+    try:
+        import torch.nn.functional as F
+        lr = R["logits"][0, :-1].float()
+        res["ref_loss"] = float(F.cross_entropy(lr, R["ids"][0, 1:]))
+    except Exception as e:
+        res["ref_loss"] = str(e)
     try:
         from unsloth_zoo.temporary_patches import gdn_causal_conv1d as gcc
         res["conv_stats"] = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
