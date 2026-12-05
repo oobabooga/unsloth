@@ -54,6 +54,11 @@ foreach ($arm in @(@("wbase", "OFF"), @("wv4", "ON"))) {
   cmake --build "$SRC\build" --target $TGT -j 32 *> "$OUT\build_$name.log"
   if ($LASTEXITCODE -ne 0) { Get-Content "$OUT\build_$name.log" | Select-String -Pattern "error|FAILED" | Select-Object -First 40; Log "FATAL build $name"; exit 1 }
   Log "$name build $([int]((Get-Date) - $t0).TotalSeconds) s"
+  $ndef = (Select-String -Path "$SRC\build\build.ninja" -Pattern "-DGGML_HIP_MMVQ_VDR4" -SimpleMatch | Measure-Object).Count
+  if (($flag -eq "ON" -and $ndef -eq 0) -or ($flag -eq "OFF" -and $ndef -ne 0)) { Log "FATAL $name VDR4=$flag but $ndef compile lines define it"; exit 1 }
+  $nsrc = (Select-String -Path "$SRC\ggml\src\ggml-cuda\vecdotq.cuh", "$SRC\ggml\src\ggml-cuda\mmvq.cu" -Pattern "GGML_CUDA_MMVQ_KQ_VDR4" -SimpleMatch | Measure-Object).Count
+  if ($nsrc -lt 4) { Log "FATAL $name patched source markers missing ($nsrc)"; exit 1 }
+  Log "$name asserts ok: VDR4 compile defines $ndef, source markers $nsrc"
   Copy-Item "$SRC\build\bin\*" "$W\bins\$name\" -Recurse
   Copy-Item "$ROCM\bin\*.dll" "$W\bins\$name\" -Force
 }
