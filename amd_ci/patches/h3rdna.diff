@@ -1,0 +1,1500 @@
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index 60bbe66256..a2d61e3b6a 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -4224,9 +4224,11 @@ def resolve_dit_scheme(
+     te_gb: Optional[float] = None,
+     inflight: int = 1,
+     measured_bf16: bool = True,
++    hosted_int8: bool = False,
+ ) -> tuple[Optional[str], str]:
+     """(scheme or None for bf16, reason). Auto on NVIDIA: int8 beats bf16 even where bf16 fits (RTX PRO 6000 2048px,
+-    2.30 vs 3.52 s/image); ROCm, pre-Turing and sm_100 keep the fit-based pick."""
++    2.30 vs 3.52 s/image); ROCm, pre-Turing and sm_100 keep the fit-based pick, except an RDNA card that reads the
++    hosted INT8-ConvRot DiT as native W8A8 (``hosted_int8``: the load can take that file; measured on gfx1151)."""
+     import torch
+ 
+     req = (requested or "auto").strip().lower()
+@@ -4241,6 +4243,9 @@ def resolve_dit_scheme(
+ 
+     # Not a bare import: on Windows ROCm torchao is Studio's stub, which imports but cannot quantize.
+     if not torchao_quantize_importable():
++        # an RDNA card reads the hosted INT8-ConvRot DiT without torchao (diffusion_minimax_h3_image_rdna)
++        if req == "int8" and _rdna_reason(dev) is not None:
++            return "int8", "int8 requested"
+         return None, "torchao unavailable: bf16"
+     if req == "fp8":
+         cap = torch.cuda.get_device_capability(dev)
+@@ -4260,6 +4265,11 @@ def resolve_dit_scheme(
+     )
+ 
+     cap = tuple(torch.cuda.get_device_capability(dev))
++    if torch_is_rocm() and hosted_int8:
++        from .diffusion_minimax_h3_image_rdna import rdna_h3_image_auto_reason
++        rdna_auto = rdna_h3_image_auto_reason(dev)
++        if rdna_auto is not None:
++            return "int8", rdna_auto
+     if torch_is_rocm() or cap < (7, 5):
+         # ROCm reports gfx versions through the capability API, and pre-Turing cards have no int8 tensor cores: no
+         # measurement covers either, so they keep the fit-based choice (bf16 only when it fits, else int8).
+@@ -4278,6 +4288,46 @@ def resolve_dit_scheme(
+     return order[0], f"auto: {label} (auto order int8, fp8, bf16)"
+ 
+ 
++def _rdna_auto_reason_text() -> str:
++    from .diffusion_minimax_h3_image_rdna import RDNA_H3_IMAGE_AUTO_REASON
++    return RDNA_H3_IMAGE_AUTO_REASON
++
++
++def _hosted_int8_reachable(
++    repo_id: str, hf_token: Optional[str], cache_dir: Optional[str], local_files_only: bool
++) -> bool:
++    """Whether the family's hosted int8 DiT can be read (cache first, then one Hub lookup). Never raises."""
++    try:
++        from .diffusion_families import (
++            detect_family,
++            family_prequant_filename,
++            family_prequant_repo,
++        )
++
++        fam = detect_family(repo_id) or detect_family("", override = H3_IMAGE_FAMILY_NAME)
++        if fam is None:
++            return False
++        repo = family_prequant_repo(fam, "int8", repo_id)
++        if not repo:
++            return False
++        from huggingface_hub.constants import HF_HUB_OFFLINE
++
++        return hosted_prequant_available(
++            repo,
++            family_prequant_filename(fam, "int8"),
++            hf_token = hf_token,
++            cache_dir = cache_dir,
++            local_files_only = local_files_only or bool(HF_HUB_OFFLINE),
++        )
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def _rdna_reason(device: Any, dtype: Any = None) -> Optional[str]:
++    from .diffusion_minimax_h3_image_rdna import rdna_h3_image_w8a8_reason
++    return rdna_h3_image_w8a8_reason(device, dtype)
++
++
+ _INT8_RATE_PROBES: dict = {}
+ 
+ 
+@@ -4379,12 +4429,14 @@ def explicit_scheme_refusal(scheme: str, device: Any) -> Optional[str]:
+         return (
+             f"MiniMax-H3-Image runs {' or '.join(QUANT_SCHEMES)} transformer weights, not {scheme}"
+         )
+-    if not torchao_quantize_importable():
++    dev = torch.device(device)
++    if not torchao_quantize_importable() and not (
++        scheme == "int8" and _rdna_reason(dev) is not None
++    ):
+         return (
+             "torchao is not importable on this install, and MiniMax-H3-Image's int8 and fp8 weights "
+             "need it"
+         )
+-    dev = torch.device(device)
+     if scheme == "fp8" and dev.type == "cuda" and torch.cuda.is_available():
+         cap = tuple(torch.cuda.get_device_capability(dev))
+         if cap < (8, 9):
+@@ -4444,6 +4496,8 @@ def planned_dit_scheme(
+         host_gb = host,
+         te_gb = te_gb_for(h3_image_te_scheme(text_encoder_quant)),
+         inflight = stream_inflight() if dev.type == "cuda" else 1,
++        # the plan is the hosted file's: callers plan a LoRA or local load as the bf16 shards themselves
++        hosted_int8 = True,
+     )[0]
+ 
+ 
+@@ -6574,7 +6628,11 @@ def load_minimax_h3_image_pipeline(
+         inflight = inflight,
+         measured_bf16 = not (hosted_reachable and (local_files_only or HF_HUB_OFFLINE))
+         or dense_dit_cached(root),
++        hosted_int8 = hosted_reachable
++        and _hosted_int8_reachable(repo_id, hf_token, cache_dir, local_files_only),
+     )
++    # The hosted INT8-ConvRot DiT as native W8A8 Linears on the RDNA Triton kernels (ROCm), else None.
++    rdna_reason = _rdna_reason(device, dtype) if scheme == "int8" and hosted_reachable else None
+     table = adaln_table_enabled()
+     h2d, block_tops = link_measurements(device, scheme) if device.type == "cuda" else (None, None)
+     plan_args = {
+@@ -6593,6 +6651,17 @@ def load_minimax_h3_image_pipeline(
+         te_gb = te_gb_for(te_scheme) if text_encoder is None else _module_gb(text_encoder),
+         **plan_args,
+     )
++    if rdna_reason is not None and plan.placement not in (PLACE_RESIDENT, PLACE_DIT_RESIDENT):
++        # the native Linears hold their codes as buffers, which the DiT streamers do not move
++        rdna_reason = None
++        if scheme_reason == _rdna_auto_reason_text():
++            te_gb_now = te_gb_for(te_scheme) if text_encoder is None else _module_gb(text_encoder)
++            scheme, scheme_reason = _auto_scheme_by_fit(
++                vram, plan_width, plan_height, host, te_gb_now, inflight
++            )
++            plan_args["dit_gb"] = dit_gb_for(scheme, table)
++            plan_args["h2d_gib_s"], plan_args["block_tops"] = link_measurements(device, scheme)
++            plan = plan_placement(te_gb = te_gb_now, **plan_args)
+     logger.info(
+         "diffusion.minimax_h3_image: dit=%s (%s) te=%s placement=%s reasons=%s",
+         scheme or "bf16",
+@@ -6626,17 +6695,37 @@ def load_minimax_h3_image_pipeline(
+         and not loras
+     ):
+         _announce_dit(scheme)
+-        transformer = load_hosted_prequant_transformer(
+-            scheme,
+-            base = repo_id,
+-            device = device,
+-            dtype = dtype,
+-            hf_token = hf_token,
+-            cache_dir = cache_dir,
+-            local_files_only = local_files_only,
+-            keep_on_device = plan.placement in (PLACE_RESIDENT, PLACE_DIT_RESIDENT),
+-        )
+-        if transformer is not None:
++        if rdna_reason is not None:
++            from .diffusion_minimax_h3_image_rdna import load_h3_image_rdna_transformer
++            transformer = load_h3_image_rdna_transformer(
++                repo_id,
++                device = device,
++                hf_token = hf_token,
++                cache_dir = cache_dir,
++                local_files_only = local_files_only,
++                logger = logger,
++            )
++            if transformer is not None:
++                follow_compute_dtype(transformer, dtype)
++                if rdna_reason not in scheme_reason:
++                    scheme_reason = f"{scheme_reason}; {rdna_reason}"
++                stats = {
++                    "layout": "hosted_native_w8a8_rdna",
++                    "quantized_linears": 0,
++                    "bytes_read": 0,
++                }
++        if transformer is None:
++            transformer = load_hosted_prequant_transformer(
++                scheme,
++                base = repo_id,
++                device = device,
++                dtype = dtype,
++                hf_token = hf_token,
++                cache_dir = cache_dir,
++                local_files_only = local_files_only,
++                keep_on_device = plan.placement in (PLACE_RESIDENT, PLACE_DIT_RESIDENT),
++            )
++        if transformer is not None and stats.get("layout") != "hosted_native_w8a8_rdna":
+             for block in transformer.transformer_blocks:
+                 wrap_row_multiple(block, QUANT_LINEAR_SUFFIXES)
+             densified = densify_conditioning_path(transformer, dtype)
+@@ -6651,6 +6740,14 @@ def load_minimax_h3_image_pipeline(
+                 "bytes_read": 0,
+                 "dense_conditioning_linears": densified,
+             }
++    if transformer is None and scheme in QUANT_SCHEMES:
++        from .diffusion_precision import torchao_quantize_importable
++        if not torchao_quantize_importable():
++            # Windows ROCm: only the RDNA route above reads int8 without torchao
++            raise RuntimeError(
++                "MiniMax-H3-Image: the hosted int8 DiT could not be read for the RDNA int8 kernels, and this "
++                "install has no torchao to quantize the release with. Load it as bf16 instead."
++            )
+     if transformer is None:
+         _announce_dit(None)
+         root = _hub_files(repo_id, H3_IMAGE_DENSE_DIT_PATTERNS, **hub)
+@@ -6858,7 +6955,8 @@ def load_minimax_h3_image_pipeline(
+         plan = plan,
+         classes = classes_source(),
+         layout = stats.get("layout", "native"),
+-        table = table and stats.get("layout") not in ("supplied", "hosted_prequant"),
++        table = table
++        and stats.get("layout") not in ("supplied", "hosted_prequant", "hosted_native_w8a8_rdna"),
+         load_s = time.perf_counter() - t0,
+         quantized_linears = int(stats.get("quantized_linears", 0)),
+         bytes_read = int(stats.get("bytes_read", 0)),
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+new file mode 100644
+index 0000000000..ae347197bd
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+@@ -0,0 +1,380 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image int8 on ROCm RDNA: the hosted INT8-ConvRot DiT read as native W8A8 Linears on the RDNA Triton
++kernels (``diffusion_native_w8a8_rdna``: one fused rotate + row quant, one int8 GEMM with both row scales in its
++epilogue).
++
++The torchao build of that file runs ``torch._int_mm`` per Linear on ROCm and needs a real torchao (Windows ROCm has
++only Studio's stub). The file is read here with plain ``safetensors`` instead: each block Linear becomes a
++``NativeWeightOnlyLinear`` over the stored codes and float32 row scales (no copy, nothing quantised at load), the
++text-conditioning Linears are dequantised to bf16 as the torchao load does (``densify_conditioning_path``), and the
++AdaLN curve form is installed by the same ``h3_image_prepare_prequant_model``.
++
++Only gfx1151 is measured (``ROCM_IMAGE_HOSTED_INT8_ARCHS``), bf16 only, resident placements only. Kill switches:
++``UNSLOTH_H3_IMAGE_RDNA_W8A8=0`` (this route), ``UNSLOTH_NATIVE_INT8_ACT=0``, ``UNSLOTH_NATIVE_INT8_RDNA_TRITON=0``,
++``UNSLOTH_ROCM_IMAGE_HOSTED_INT8=0``, ``UNSLOTH_DIFFUSION_INT8_CONVROT=0``. ``UNSLOTH_H3_IMAGE_RDNA_AUTO=0`` keeps
++Auto on its fit-based bf16 pick. Torch-free at import."""
++
++from __future__ import annotations
++
++import os
++import time
++from typing import Any, Optional
++
++H3_IMAGE_RDNA_ENV = "UNSLOTH_H3_IMAGE_RDNA_W8A8"
++H3_IMAGE_RDNA_AUTO_ENV = "UNSLOTH_H3_IMAGE_RDNA_AUTO"
++
++RDNA_H3_IMAGE_W8A8_REASON = "int8 W8A8 on the RDNA Triton kernels, read from the hosted INT8-ConvRot DiT (measured on gfx1151)"
++RDNA_H3_IMAGE_AUTO_REASON = (
++    "auto: int8 W8A8 on the RDNA Triton kernels measured faster than the bf16 DiT on gfx1151"
++)
++# Whether Auto takes the route by default: set from the gfx1151 A/B (head Auto vs main's bf16 Auto).
++RDNA_H3_IMAGE_AUTO_MEASURED = True
++
++_QDATA = "._weight_qdata"
++_SCALE = "._weight_scale"
++_ZERO_POINT = "._weight_zero_point"
++_OFF = ("0", "off", "false", "no")
++_ON = ("1", "on", "true", "yes")
++
++
++def rdna_h3_image_enabled() -> bool:
++    return (os.environ.get(H3_IMAGE_RDNA_ENV) or "").strip().lower() not in _OFF
++
++
++def rdna_h3_image_auto_enabled() -> bool:
++    raw = (os.environ.get(H3_IMAGE_RDNA_AUTO_ENV) or "").strip().lower()
++    if raw in _OFF:
++        return False
++    if raw in _ON:
++        return True
++    return RDNA_H3_IMAGE_AUTO_MEASURED
++
++
++def _switched_off() -> bool:
++    from .diffusion_native_quant import int8_act_disabled
++    from .diffusion_native_w8a8_rdna import rdna_triton_disabled
++    from .diffusion_rocm_hosted_int8 import rocm_image_hosted_int8_enabled
++    from .diffusion_transformer_quant import INT8_CONVROT_ENV
++
++    return (
++        not rdna_h3_image_enabled()
++        or int8_act_disabled()
++        or rdna_triton_disabled()
++        or not rocm_image_hosted_int8_enabled()
++        or (os.environ.get(INT8_CONVROT_ENV) or "").strip().lower() in _OFF
++    )
++
++
++def rdna_h3_image_w8a8_reason(device: Any, dtype: Any = None) -> Optional[str]:
++    """Why an int8 MiniMax-H3-Image DiT on ``device`` reads the hosted INT8-ConvRot file as native W8A8 Linears on the
++    RDNA Triton kernels, else None: a ROCm card of a measured arch, bf16 compute, every kill switch on, and the
++    kernels' own parity probe passed on that card (last: the only gate that touches the card). Never raises."""
++    try:
++        if _switched_off():
++            return None
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch, is_rocm_torch
++
++        if not is_rocm_torch(torch) or not torch.cuda.is_available():
++            return None
++        dev = torch.device(device)
++        if dev.type != "cuda":
++            return None
++        if dtype is not None and dtype is not torch.bfloat16:
++            return None
++        from .diffusion_rocm_hosted_int8 import ROCM_IMAGE_HOSTED_INT8_ARCHS
++
++        if _device_gfx_arch(torch, dev.index) not in ROCM_IMAGE_HOSTED_INT8_ARCHS:
++            return None
++        from . import diffusion_native_w8a8_rdna as rdna
++
++        if not rdna.prepare(dev):
++            return None
++        return RDNA_H3_IMAGE_W8A8_REASON
++    except Exception:  # noqa: BLE001 - unanswerable keeps the torchao / bf16 answer
++        return None
++
++
++def rdna_h3_image_auto_reason(device: Any, dtype: Any = None) -> Optional[str]:
++    """Auto's int8 pick on a ROCm RDNA card when the measured route applies, else None (the fit-based pick stands)."""
++    if not rdna_h3_image_auto_enabled():
++        return None
++    if rdna_h3_image_w8a8_reason(device, dtype) is None:
++        return None
++    return RDNA_H3_IMAGE_AUTO_REASON
++
++
++def _metadata_refusal(meta: Any, base: str, group: int) -> Optional[str]:
++    from .diffusion_convrot import CONVROT_KIND, ROTATION_FQNS_KEY, ROTATION_GROUP_KEY, ROTATION_KEY
++    from .diffusion_minimax_h3_image import H3_IMAGE_FAMILY_NAME
++
++    if not isinstance(meta, dict):
++        return "no unsloth metadata"
++    if meta.get("family") != H3_IMAGE_FAMILY_NAME:
++        return f"checkpoint family {meta.get('family')!r}"
++    if meta.get("scheme") != "int8" or meta.get("quant_backend") != "torchao":
++        return f"checkpoint scheme {meta.get('scheme')!r} / backend {meta.get('quant_backend')!r}"
++    if (meta.get("component") or "transformer") != "transformer":
++        return f"checkpoint component {meta.get('component')!r}"
++    if meta.get(ROTATION_KEY) != CONVROT_KIND:
++        return f"activation rotation {meta.get(ROTATION_KEY)!r}"
++    if int(meta.get(ROTATION_GROUP_KEY) or 0) != group:
++        return f"rotation group {meta.get(ROTATION_GROUP_KEY)!r}, the RDNA kernels take {group}"
++    if not isinstance(meta.get(ROTATION_FQNS_KEY), (list, tuple)):
++        return "no rotation fqns"
++    from .diffusion_prequant import _same_base_model
++
++    ckpt_base = meta.get("base_model_id")
++    if not ckpt_base or not _same_base_model(str(ckpt_base), str(base)):
++        return f"checkpoint base {ckpt_base!r}, not {base!r}"
++    return None
++
++
++def _resolve_hosted_path(
++    base: str,
++    *,
++    hf_token: Optional[str],
++    cache_dir: Optional[str],
++    local_files_only: bool,
++    logger: Any,
++) -> Optional[str]:
++    from .diffusion_families import detect_family, family_prequant_filename, family_prequant_repo
++    from .diffusion_minimax_h3_image import H3_IMAGE_FAMILY_NAME, hosted_prequant_available
++    from .diffusion_prequant import PrequantSource, _resolve_checkpoint_path, native_convrot_read
++
++    fam = detect_family(base) or detect_family("", override = H3_IMAGE_FAMILY_NAME)
++    repo = family_prequant_repo(fam, "int8", base) if fam is not None else None
++    filename = family_prequant_filename(fam, "int8") if fam is not None else None
++    if not repo or not filename or not str(filename).lower().endswith("-convrot.safetensors"):
++        return None
++    if not hosted_prequant_available(
++        repo,
++        filename,
++        hf_token = hf_token,
++        cache_dir = cache_dir,
++        local_files_only = local_files_only,
++    ):
++        return None
++    source = PrequantSource(
++        kind = "repo", location = repo, filename = filename, declared_filenames = (filename,)
++    )
++    # Windows ROCm: torchao is Studio's stub, and only this scope lets the resolver hand out a ConvRot file
++    with native_convrot_read():
++        path = _resolve_checkpoint_path(
++            source,
++            hf_token,
++            cache_dir,
++            local_files_only = local_files_only,
++            scheme = "int8",
++            logger = logger,
++        )
++    if path is None or not str(path).lower().endswith("-convrot.safetensors"):
++        return None
++    return str(path)
++
++
++def load_h3_image_rdna_transformer(
++    base: str,
++    *,
++    device: Any,
++    hf_token: Optional[str],
++    cache_dir: Optional[str],
++    local_files_only: bool,
++    logger: Any = None,
++) -> Optional[Any]:
++    """The MiniMax-H3-Image DiT from the hosted INT8-ConvRot file, its block Linears native W8A8 on ``device``, or None
++    (the caller keeps its torchao / dense load). Raises only an allocation failure."""
++    try:
++        import torch
++        from accelerate import init_empty_weights
++        from safetensors.torch import load_file
++
++        from .diffusion_convrot import (
++            DEFAULT_CONVROT_GROUPSIZE,
++            ROTATION_FQNS_KEY,
++            _install_rotation,
++        )
++        from .diffusion_fast_load import fast_upload
++        from .diffusion_minimax_h3_image import (
++            CONDITIONING_PREFIXES,
++            QUANT_CONDITIONING_ENV,
++            h3_image_prepare_prequant_model,
++            native_config_transformer_class,
++        )
++        from .diffusion_native_hosted import hosted_metadata
++        from .diffusion_native_quant import native_linear_class
++        from .diffusion_prequant import (
++            HostedInt8Parts,
++            _load_transformer_config,
++            _verify_packed_fingerprint,
++        )
++        from .prequant_safetensors import UNSLOTH_ROOT_PREFIX, _unviewed
++
++        t0 = time.perf_counter()
++        path = _resolve_hosted_path(
++            base,
++            hf_token = hf_token,
++            cache_dir = cache_dir,
++            local_files_only = local_files_only,
++            logger = logger,
++        )
++        if path is None:
++            _log(logger, "info", "no hosted INT8-ConvRot DiT reachable")
++            return None
++        group = int(DEFAULT_CONVROT_GROUPSIZE)
++        meta = hosted_metadata(path)
++        problem = _metadata_refusal(meta, base, group)
++        if problem:
++            _log(logger, "info", f"hosted INT8-ConvRot DiT not used ({problem})")
++            return None
++        cls = native_config_transformer_class()
++        config = _load_transformer_config(
++            cls, base, hf_token, cache_dir, path, "transformer", local_files_only = local_files_only
++        )
++        with init_empty_weights(include_buffers = False):
++            model = cls.from_config(config)
++        h3_image_prepare_prequant_model(logger)(model, meta)
++        state = load_file(path)
++        for key in [k for k in state if k.startswith(UNSLOTH_ROOT_PREFIX)]:
++            state[key[len(UNSLOTH_ROOT_PREFIX) :]] = state.pop(key)
++        quantised = sorted({key[: -len(_QDATA)] for key in state if key.endswith(_QDATA)})
++        rotated = set(meta[ROTATION_FQNS_KEY])
++        modules = dict(model.named_modules())
++        keep_conditioning_quant = os.environ.get(QUANT_CONDITIONING_ENV, "").strip() == "1"
++        parts: dict = {}
++        for fqn in quantised:
++            lin = modules.get(fqn)
++            codes, scale = state[fqn + _QDATA], state[fqn + _SCALE]
++            zero = state.get(fqn + _ZERO_POINT)
++            if not isinstance(lin, torch.nn.Linear):
++                _log(
++                    logger, "info", f"hosted INT8-ConvRot DiT not used ({fqn} is not a Linear here)"
++                )
++                return None
++            shape = (int(lin.out_features), int(lin.in_features))
++            if (
++                codes.dtype != torch.int8
++                or tuple(codes.shape) != shape
++                or scale.numel() != shape[0]
++                or not scale.is_floating_point()
++                or (zero is not None and bool(torch.any(zero != 0)))
++                or (fqn in rotated and shape[1] % group)
++            ):
++                _log(
++                    logger,
++                    "info",
++                    f"hosted INT8-ConvRot DiT not used ({fqn}: unexpected payload layout)",
++                )
++                return None
++            parts[fqn + ".weight"] = HostedInt8Parts(codes, scale, zero)
++        if not quantised or not rotated <= set(quantised):
++            _log(
++                logger,
++                "info",
++                "hosted INT8-ConvRot DiT not used (rotated layers are not all quantised)",
++            )
++            return None
++        # The torchao load checks the same recorded digests: corruption after build must not render.
++        if not _verify_packed_fingerprint(parts, meta, logger = logger, path = path):
++            return None
++        del parts
++        native = native_linear_class()
++        dense_rotated: list = []
++        native_count = 0
++        for fqn in quantised:
++            lin = modules[fqn]
++            codes = state.pop(fqn + _QDATA)
++            scale = state.pop(fqn + _SCALE).to(torch.float32).reshape(-1).contiguous()
++            state.pop(fqn + _ZERO_POINT, None)
++            if fqn.startswith(CONDITIONING_PREFIXES) and not keep_conditioning_quant:
++                # As ``densify_conditioning_path``: the prompt embeddings are never activation-quantised. A rotated
++                # weight stays in the rotated basis and its Linear rotates the input, so the product is unchanged.
++                state[fqn + ".weight"] = (codes.to(torch.float32) * scale[:, None]).to(
++                    torch.bfloat16
++                )
++                if fqn in rotated:
++                    dense_rotated.append(fqn)
++                continue
++            parent_name, _, leaf = fqn.rpartition(".")
++            parent = model.get_submodule(parent_name) if parent_name else model
++            stand_in = torch.nn.Linear(
++                int(lin.in_features),
++                int(lin.out_features),
++                bias = lin.bias is not None,
++                device = "meta",
++                dtype = torch.bfloat16,
++            )
++            setattr(
++                parent,
++                leaf,
++                native(
++                    stand_in,
++                    "int8",
++                    act_int8 = True,
++                    rot_group = group if fqn in rotated else 0,
++                    codes = codes,
++                    scale = scale,
++                ),
++            )
++            state[fqn + ".weight_q"] = codes
++            state[fqn + ".weight_scale"] = scale.view(torch.int32)
++            native_count += 1
++        # No-copy aliases: a view's base would keep the whole file mapped.
++        state = {key: _unviewed(value) for key, value in state.items()}
++        model.load_state_dict(state, strict = True, assign = True)
++        del state
++        for fqn in dense_rotated:
++            _install_rotation(model.get_submodule(fqn), group)
++        if any(t.device.type == "meta" for t in (*model.parameters(), *model.buffers())):
++            _log(logger, "warning", "hosted INT8-ConvRot DiT left meta tensors; not used")
++            return None
++        dev = torch.device(device)
++        with fast_upload([model], dev, logger = logger):
++            model = model.to(dev)
++        model.eval()
++        try:
++            model._unsloth_runtime_quant = "int8"
++            model._unsloth_runtime_quant_info = {"scheme": "int8", "native": True, "rdna": True}
++            model._unsloth_prequant_path = path
++        except Exception:  # noqa: BLE001 - labels only
++            pass
++        _log(
++            logger,
++            "info",
++            f"read the hosted INT8-ConvRot DiT as {native_count} native W8A8 Linears (RDNA Triton kernels) and "
++            f"{len(quantised) - native_count} dense conditioning Linears in {time.perf_counter() - t0:.1f} s",
++        )
++        return model
++    except Exception as exc:  # noqa: BLE001 - an unusable file keeps the caller's load
++        from .diffusion_native_hosted import raise_if_allocation_failure
++
++        raise_if_allocation_failure(exc)
++        _log(
++            logger,
++            "warning",
++            f"hosted INT8-ConvRot native read failed: {type(exc).__name__}: {str(exc)[:200]}",
++        )
++        return None
++
++
++def rdna_native_qkv(transformer: Any) -> bool:
++    """Whether any DiT block's Q / K / V are native W8A8 Linears on the RDNA kernels (the shared QKV quant serves)."""
++    try:
++        from .diffusion_int8_gemm import rdna_native_rotated
++        for block in getattr(transformer, "transformer_blocks", None) or ():
++            attn = getattr(block, "attn", None)
++            if attn is not None and all(
++                rdna_native_rotated(getattr(attn, n, None)) for n in ("to_q", "to_k", "to_v")
++            ):
++                return True
++    except Exception:  # noqa: BLE001
++        return False
++    return False
++
++
++def _log(logger: Any, level: str, message: str) -> None:
++    if logger is not None:
++        getattr(logger, level)("diffusion.minimax_h3_image.rdna: %s", message)
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+index 503b6ddc57..45a5cf6bed 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+@@ -31,6 +31,9 @@ STREAMED_GEMM_ENV = "UNSLOTH_H3_IMAGE_INT8_GEMM_STREAMED"
+ # "0": an fp16 load (sm75 / sm70) keeps the stock attention processors (no strided layout, fused q/k norm + RoPE or
+ # forced INT8 attention)
+ FP16_STRIDED_ENV = "UNSLOTH_H3_IMAGE_FP16_STRIDED"
++# "0": a ROCm load whose Q / K / V are native RDNA W8A8 Linears keeps the stock attention processors (no shared
++# rotation + act quant across Q / K / V)
++RDNA_SHARED_QKV_ENV = "UNSLOTH_H3_IMAGE_RDNA_SHARED_QKV"
+ LEVERS_ATTR = "_unsloth_h3_speed_levers"
+ _RESIDENT_PLACEMENTS = ("resident", "dit_resident")
+ 
+@@ -57,6 +60,15 @@ def fp16_strided_enabled() -> bool:
+     )
+ 
+ 
++def rdna_shared_qkv_enabled() -> bool:
++    return (os.environ.get(RDNA_SHARED_QKV_ENV) or "1").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
+ def compile_enabled() -> bool:
+     return (os.environ.get(COMPILE_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
+ 
+@@ -320,10 +332,22 @@ def _install(
+     native_default = (
+         fp16_contract and not engaged and pick not in ("native", "sdpa") and not _on_rocm(dev)
+     )
++    # ROCm with native RDNA W8A8 Q / K / V: the strided processor calls the stock processor's own dispatch (any
++    # backend: flash_attn, native SDPA), with the stock q/k norm + RoPE, so only the shared Q / K / V rotation + act
++    # quant differs, and that is each Linear's own kernel on the same codes (bit-identical)
++    rdna_qkv = False
++    if (
++        not (fused or native_default)
++        and not fp16_contract
++        and _on_rocm(dev)
++        and rdna_shared_qkv_enabled()
++    ):
++        from .diffusion_minimax_h3_image_rdna import rdna_native_qkv
++        rdna_qkv = rdna_native_qkv(transformer)
+     # the env switch also engages over a default SDPA pick (sm75, gfx1151), with the stock q/k norm + RoPE
+     int8_forced = int8_attention.mode(int8_policy) == "force"
+     if (
+-        (fused or native_default or int8_forced)
++        (fused or native_default or int8_forced or rdna_qkv)
+         and strided
+         and install_strided_attention(
+             transformer,
+@@ -331,6 +355,7 @@ def _install(
+             qk_rope = image_qk_rope_enabled(resident) if (fused or native_default) else False,
+             qk_rope_rounding = video_qk_rope_rounding(),
+             **({"shared_qkv": False, "native_default": native_default} if fp16_contract else {}),
++            **({"stock_dispatch": True} if rdna_qkv else {}),
+         )
+     ):
+         levers.append("h3_strided_attn")
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 2e91242e97..fa2788ac5d 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -266,6 +266,9 @@ def _strided_processor_for(base: Any) -> Any:
+         _unsloth_native_kernel = False
+         # no kernel picked (an fp16 card's auto): the strided layout still runs, native SDPA called unwrapped
+         _unsloth_native_default = False
++        # a backend with no SDPA kernel to pin (ROCm flash_attn, native): attention runs the stock processor's own
++        # dispatch, so the shared Q / K / V quant is the only change (ROCm RDNA W8A8 Q / K / V)
++        _unsloth_stock_dispatch = False
+         # set from UNSLOTH_H3_STRIDED_SAGE at install: a sage backend runs here, not in the stock processor
+         _unsloth_sage = False
+         # set by install_int8_attention: unmasked calls of at least this many tokens run the INT8 kernel
+@@ -290,7 +293,10 @@ def _strided_processor_for(base: Any) -> Any:
+             name = _backend_value(self._attention_backend)
+             kernel = kernels.get(name)
+             dispatch = None
+-            if kernel is None and self._unsloth_sage and name in STRIDED_SAGE_BACKENDS:
++            if kernel is None and (
++                (self._unsloth_sage and name in STRIDED_SAGE_BACKENDS)
++                or self._unsloth_stock_dispatch
++            ):
+                 dispatch = getattr(base_module, "dispatch_attention_fn", None)
+             sage = dispatch is not None
+             if (
+@@ -383,7 +389,8 @@ def _strided_processor_for(base: Any) -> Any:
+                     )
+                 hidden_states = hidden_states.flatten(2, 3).type_as(query)
+             elif sage:
+-                # NHD in and out via guarded dispatch; calls Sage cannot take still run native.
++                # NHD in and out via guarded dispatch; calls Sage cannot take still run native. The stock dispatch
++                # (``_unsloth_stock_dispatch``) is this same call with the processor's own backend.
+                 hidden_states = dispatch(
+                     query,
+                     key,
+@@ -472,11 +479,13 @@ def install_strided_attention(
+     qk_rope_rounding: str = "eager",
+     shared_qkv: Optional[bool] = None,
+     native_default: bool = False,
++    stock_dispatch: bool = False,
+ ) -> int:
+     """Swap every H3 attention processor for the strided one, keeping its backend. Returns the count.
+     ``qk_rope=False`` keeps the stock q/k norm + rope; ``None`` follows UNSLOTH_H3_QK_ROPE.
+     ``shared_qkv=False`` keeps each projection's own forward (``None`` follows UNSLOTH_H3_SHARED_QKV_QUANT).
+     ``native_default``: no kernel is picked; the strided layout calls native SDPA unwrapped instead of the stock path.
++    ``stock_dispatch``: a backend with no SDPA kernel to pin runs the stock processor's own attention dispatch.
+     ``qk_rope_rounding="once"``: the fused q/k norm + rope rounds the rotation once, as the reference kernel."""
+     if not _enabled(STRIDED_ATTN_ENV):
+         return 0
+@@ -511,6 +520,7 @@ def install_strided_attention(
+         new._unsloth_qk_rope_once = qk_rope_on and qk_rope_rounding == "once"
+         new._unsloth_shared_qkv = _enabled(SHARED_QKV_ENV) and shared_qkv is not False
+         new._unsloth_native_default = bool(native_default)
++        new._unsloth_stock_dispatch = bool(stock_dispatch)
+         new._unsloth_native_kernel = native_kernel
+         new._unsloth_sage = _enabled(STRIDED_SAGE_ENV)
+         new._attention_backend = getattr(old, "_attention_backend", None)
+@@ -804,7 +814,7 @@ def strided_sage_count(transformer: Any) -> int:
+ 
+ def shared_qkv_count(transformer: Any) -> int:
+     """Engagement census: unfused attention modules whose Q / K / V take the shared rotation + act quant."""
+-    from .diffusion_int8_gemm import _swapped_rec
++    from .diffusion_int8_gemm import _swapped_rec, rdna_native_rotated
+ 
+     count = 0
+     for m in _h3_attention_modules(transformer):
+@@ -813,6 +823,10 @@ def shared_qkv_count(transformer: Any) -> int:
+         if not getattr(getattr(m, "processor", None), "_unsloth_shared_qkv", False):
+             continue
+         parts = [getattr(m, n, None) for n in ("to_q", "to_k", "to_v")]
++        if all(rdna_native_rotated(p) for p in parts):
++            # ROCm RDNA W8A8 (``_rdna_shared``): one rotation + act quant on the native Linears' own kernels
++            count += 1
++            continue
+         recs = [None if p is None else _swapped_rec(p) for p in parts]
+         if all(r is not None and r[2] for r in recs) and len({(r[0], r[1]) for r in recs}) == 1:
+             count += 1
+diff --git a/studio/backend/tests/test_h3_image_rdna_w8a8.py b/studio/backend/tests/test_h3_image_rdna_w8a8.py
+new file mode 100644
+index 0000000000..b9be3d4724
+--- /dev/null
++++ b/studio/backend/tests/test_h3_image_rdna_w8a8.py
+@@ -0,0 +1,531 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image int8 on ROCm RDNA (``diffusion_minimax_h3_image_rdna``): the hosted INT8-ConvRot DiT read with
++plain safetensors as native W8A8 Linears, the scheme / refusal answers on ROCm (Linux and the Windows torchao stub),
++Auto on a measured RDNA card, the kill switches, and NVIDIA / CPU untouched. CPU only: the card, the ROCm build and the
++RDNA kernel probe are faked, the DiT is the tiny H3-Image one and the hosted file is written here in the hosted layout
++(curve AdaLN, ConvRot codes, float32 row scales, zero points)."""
++
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++for p in (_BACKEND, Path(__file__).resolve().parent):
++    if str(p) not in sys.path:
++        sys.path.insert(0, str(p))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("transformers")
++pytest.importorskip("accelerate")
++pytest.importorskip("safetensors")
++
++from core.inference import diffusion_minimax_h3_image as h3i  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_rdna as R  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import diffusion_prequant as prequant  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++
++GROUP = 16
++REPO = "MiniMaxAI/MiniMax-H3-Image"
++KILL_ENVS = (
++    R.H3_IMAGE_RDNA_ENV,
++    R.H3_IMAGE_RDNA_AUTO_ENV,
++    "UNSLOTH_NATIVE_INT8_ACT",
++    rdna.RDNA_TRITON_ENV,
++    "UNSLOTH_ROCM_IMAGE_HOSTED_INT8",
++    "UNSLOTH_DIFFUSION_INT8_CONVROT",
++    h3i.QUANT_CONDITIONING_ENV,
++)
++
++
++@pytest.fixture(autouse = True)
++def _env(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_H3_IMAGE_SOURCE_RESIZE", "0")
++    for env in KILL_ENVS:
++        monkeypatch.delenv(env, raising = False)
++
++
++def _fake_rocm(
++    monkeypatch,
++    arch = "gfx1151",
++    probe = True,
++    calls = None,
++):
++    """A ROCm build with one card of ``arch`` whose RDNA kernel probe answers ``probe``."""
++    import core._torchao_stub as stub
++
++    monkeypatch.setattr(torch.version, "hip", "7.2.0", raising = False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(stub, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda torch_, ordinal: arch)
++    # ROCm reports the gfx version through the capability API
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev = None: (11, 5))
++
++    def prepare(device = None):
++        if calls is not None:
++            calls.append(device)
++        return probe
++
++    monkeypatch.setattr(rdna, "prepare", prepare)
++
++
++def _fake_nvidia(monkeypatch, cap = (8, 9)):
++    import core._torchao_stub as stub
++
++    monkeypatch.setattr(torch.version, "hip", None, raising = False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(stub, "torch_is_rocm", lambda: False)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev = None: cap)
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: pytest.fail("RDNA probe on NVIDIA"))
++
++
++def _stub_torchao(monkeypatch, stubbed):
++    from core.inference import diffusion_precision
++    monkeypatch.setattr(diffusion_precision, "torchao_quantize_importable", lambda: not stubbed)
++
++
++# ── reason + kill switches ──
++
++
++def test_the_reason_on_a_measured_rdna_card(monkeypatch):
++    calls = []
++    _fake_rocm(monkeypatch, calls = calls)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) == R.RDNA_H3_IMAGE_W8A8_REASON
++    assert R.rdna_h3_image_w8a8_reason("cuda", None) == R.RDNA_H3_IMAGE_W8A8_REASON
++    # the probe runs on the load's own card
++    assert calls and torch.device(calls[0]) == torch.device("cuda:0")
++
++
++@pytest.mark.parametrize(
++    "env, value",
++    [
++        (R.H3_IMAGE_RDNA_ENV, "0"),
++        ("UNSLOTH_NATIVE_INT8_ACT", "0"),
++        (rdna.RDNA_TRITON_ENV, "0"),
++        ("UNSLOTH_ROCM_IMAGE_HOSTED_INT8", "0"),
++        ("UNSLOTH_DIFFUSION_INT8_CONVROT", "0"),
++    ],
++)
++def test_every_kill_switch_drops_the_reason_before_the_probe(monkeypatch, env, value):
++    calls = []
++    _fake_rocm(monkeypatch, calls = calls)
++    monkeypatch.setenv(env, value)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) is None
++    assert calls == []
++
++
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1201", "gfx942", ""])
++def test_unmeasured_archs_keep_the_old_answer(monkeypatch, arch):
++    _fake_rocm(monkeypatch, arch = arch)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) is None
++
++
++def test_a_failed_kernel_probe_an_fp16_load_or_a_cpu_target_has_no_reason(monkeypatch):
++    _fake_rocm(monkeypatch, probe = False)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) is None
++    _fake_rocm(monkeypatch)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.float16) is None
++    assert R.rdna_h3_image_w8a8_reason("cpu", torch.bfloat16) is None
++
++
++def test_nvidia_never_probes_the_rdna_kernels(monkeypatch):
++    _fake_nvidia(monkeypatch)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) is None
++
++
++def test_a_raising_probe_reads_as_no_reason(monkeypatch):
++    _fake_rocm(monkeypatch)
++
++    def boom(device = None):
++        raise RuntimeError("probe died")
++
++    monkeypatch.setattr(rdna, "prepare", boom)
++    assert R.rdna_h3_image_w8a8_reason("cuda:0", torch.bfloat16) is None
++
++
++# ── scheme answers ──
++
++
++def test_explicit_int8_on_a_windows_rocm_card_needs_no_torchao(monkeypatch):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, True)
++    assert h3i.resolve_dit_scheme("int8", device = "cuda", vram_gb = 100.0) == (
++        "int8",
++        "int8 requested",
++    )
++    assert h3i.explicit_scheme_refusal("int8", "cuda") is None
++    # fp8 and Auto still need torchao there
++    assert h3i.resolve_dit_scheme("fp8", device = "cuda", vram_gb = 100.0)[0] is None
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 100.0, hosted_int8 = True)[0] is None
++    assert h3i.explicit_scheme_refusal("fp8", "cuda") is not None
++
++
++def test_the_torchao_stub_keeps_refusing_int8_without_the_rdna_route(monkeypatch):
++    _fake_rocm(monkeypatch, probe = False)
++    _stub_torchao(monkeypatch, True)
++    assert h3i.resolve_dit_scheme("int8", device = "cuda", vram_gb = 100.0)[0] is None
++    assert "torchao" in h3i.explicit_scheme_refusal("int8", "cuda")
++
++
++def test_auto_on_a_measured_rdna_card_takes_the_hosted_int8_file(monkeypatch):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, False)
++    got, why = h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)
++    assert got == "int8" and why == R.RDNA_H3_IMAGE_AUTO_REASON
++    # no reachable hosted file (a LoRA, a local folder, offline without it): the fit-based bf16 pick
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0)[0] is None
++    monkeypatch.setenv(R.H3_IMAGE_RDNA_AUTO_ENV, "0")
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)[0] is None
++    monkeypatch.delenv(R.H3_IMAGE_RDNA_AUTO_ENV)
++    monkeypatch.setenv(R.H3_IMAGE_RDNA_ENV, "0")
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)[0] is None
++
++
++def test_auto_follows_the_measured_flag(monkeypatch):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, False)
++    monkeypatch.setattr(R, "RDNA_H3_IMAGE_AUTO_MEASURED", False)
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)[0] is None
++    monkeypatch.setenv(R.H3_IMAGE_RDNA_AUTO_ENV, "1")
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)[0] == "int8"
++
++
++def test_auto_on_an_unmeasured_rocm_card_keeps_the_fit_pick(monkeypatch):
++    _fake_rocm(monkeypatch, arch = "gfx1100")
++    _stub_torchao(monkeypatch, False)
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 120.0, hosted_int8 = True)[0] is None
++    assert h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 16.0, hosted_int8 = True)[0] == "int8"
++
++
++@pytest.mark.parametrize("cap", [(7, 5), (8, 0), (8, 9), (12, 0)])
++def test_nvidia_answers_are_unchanged(monkeypatch, cap):
++    pytest.importorskip("torchao")
++    _fake_nvidia(monkeypatch, cap)
++    _stub_torchao(monkeypatch, False)
++    for hosted in (False, True):
++        auto = h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 95.0, hosted_int8 = hosted)
++        assert auto == h3i.resolve_dit_scheme(None, device = "cuda", vram_gb = 95.0)
++        assert auto[0] == "int8" and "RDNA" not in auto[1]
++    assert h3i.resolve_dit_scheme("int8", device = "cuda", vram_gb = 95.0) == ("int8", "int8 requested")
++
++
++def test_nvidia_with_the_stub_still_refuses_int8(monkeypatch):
++    _fake_nvidia(monkeypatch)
++    _stub_torchao(monkeypatch, True)
++    assert h3i.resolve_dit_scheme("int8", device = "cuda", vram_gb = 95.0)[0] is None
++    assert "torchao" in h3i.explicit_scheme_refusal("int8", "cuda")
++
++
++def test_the_download_plan_takes_the_hosted_file_on_a_measured_rdna_card(monkeypatch):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, False)
++    monkeypatch.setattr(h3i, "_planning_budgets", lambda dev, reclaimable = 0.0: (120.0, 120.0))
++    assert h3i.planned_dit_scheme(None, "cuda") == "int8"
++    monkeypatch.setenv(R.H3_IMAGE_RDNA_AUTO_ENV, "0")
++    assert h3i.planned_dit_scheme(None, "cuda") is None
++
++
++# ── the hosted file read as native W8A8 Linears ──
++
++
++def _hadamard(group):
++    from core.inference.diffusion_convrot import build_convrot_hadamard
++    return build_convrot_hadamard(group, device = "cpu", dtype = torch.float32)
++
++
++def _quantised_fqns(model):
++    return sorted(
++        n
++        for n, m in model.named_modules()
++        if isinstance(m, torch.nn.Linear)
++        and n.startswith(("context_embedder", "token_refiner.", "transformer_blocks."))
++        and "adaln_proj" not in n
++    )
++
++
++def _write_hosted(
++    path,
++    base,
++    *,
++    group = GROUP,
++    family = None,
++    zero = 0,
++    seed = 0,
++):
++    """The tiny DiT as the hosted INT8-ConvRot file: codes in the rotated basis, float32 [out, 1] scales, zero
++    points, curve AdaLN, float32 embedders / heads, bf16 elsewhere, Studio's unsloth_metadata."""
++    import _minimax_h3_image_tiny as tiny
++    from safetensors.torch import save_file
++
++    from core.inference.diffusion_convrot import (
++        CONVROT_KIND,
++        ROTATION_FQNS_KEY,
++        ROTATION_GROUP_KEY,
++        ROTATION_KEY,
++    )
++
++    meta = {
++        "base_model_id": base,
++        "family": family or h3i.H3_IMAGE_FAMILY_NAME,
++        "scheme": "int8",
++        "quant_backend": "torchao",
++        "component": "transformer",
++        "adaln_form": "curve",
++        "curve_dim": 8,
++        "curve_grid": 17,
++        "adaln_out_dtype": "bfloat16",
++        "torch_dtype": "bfloat16",
++        ROTATION_KEY: CONVROT_KIND,
++        ROTATION_GROUP_KEY: group,
++    }
++    cfg = h3i.transformer_config_from_native(tiny.TINY_TRANSFORMER_NATIVE)
++    torch.manual_seed(seed)
++    model = h3i.transformer_class()(**cfg).eval()
++    h3i.h3_image_prepare_prequant_model()(model, meta)
++    tiny.randomize(model, seed)
++    with torch.no_grad():
++        model.time_embedder.table.normal_(0, 1.0)
++    fp32 = ("proj_in.", "time_embedder.", "pdd_proj_out.", "norm_out.linear.")
++    state = {}
++    for k, v in model.state_dict().items():
++        keep32 = k.startswith(fp32) or ".adaln_proj.linear." in k
++        state[k] = v.detach().to(torch.float32 if keep32 else torch.bfloat16).contiguous()
++    modules = dict(model.named_modules())
++    rotated, ref = [], {}
++    h = _hadamard(group)
++    for fqn in _quantised_fqns(model):
++        w = state.pop(fqn + ".weight").float()
++        out_f, in_f = w.shape
++        if in_f % group == 0:
++            w = (w.reshape(out_f, -1, group) @ h.T).reshape(out_f, -1)
++            rotated.append(fqn)
++        scale = w.abs().amax(dim = 1, keepdim = True).clamp(min = 1e-12) / 127.0
++        codes = (w / scale).round().clamp(-127, 127).to(torch.int8)
++        state[fqn + "._weight_qdata"] = codes.contiguous()
++        state[fqn + "._weight_scale"] = scale.to(torch.float32).contiguous()
++        state[fqn + "._weight_zero_point"] = torch.full((out_f, 1), zero, dtype = torch.int8)
++        ref[fqn] = (codes, scale.reshape(-1), modules[fqn].bias)
++    meta[ROTATION_FQNS_KEY] = rotated
++    save_file(state, str(path), metadata = {"unsloth_metadata": json.dumps(meta)})
++    return ref, rotated
++
++
++@pytest.fixture
++def release(tmp_path):
++    import _minimax_h3_image_tiny as tiny
++
++    root = tmp_path / "release"
++    tiny.make_tiny_release(root)
++    return root
++
++
++def _read(
++    monkeypatch,
++    root,
++    path,
++    base = None,
++):
++    monkeypatch.setattr(R, "_resolve_hosted_path", lambda *a, **k: str(path))
++    monkeypatch.setattr(
++        prequant,
++        "_load_transformer_config",
++        lambda cls, *a, **k: cls.load_config(str(root), subfolder = "transformer"),
++    )
++    return R.load_h3_image_rdna_transformer(
++        base or str(root),
++        device = "cpu",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++    )
++
++
++def test_the_hosted_file_reads_as_native_w8a8_blocks_and_a_dense_conditioning_path(
++    monkeypatch, release, tmp_path
++):
++    from core.inference.diffusion_convrot import is_rotated_linear
++
++    path = tmp_path / "MiniMax-H3-Image-INT8-ConvRot.safetensors"
++    ref, rotated = _write_hosted(path, str(release))
++    monkeypatch.setattr("core.inference.diffusion_convrot.DEFAULT_CONVROT_GROUPSIZE", GROUP)
++    model = _read(monkeypatch, release, path)
++    assert model is not None
++    assert model._unsloth_runtime_quant == "int8" and model._unsloth_prequant_path == str(path)
++    modules = dict(model.named_modules())
++    blocks = [f for f in ref if f.startswith("transformer_blocks.")]
++    conditioning = [f for f in ref if not f.startswith("transformer_blocks.")]
++    assert blocks and conditioning and rotated
++    for fqn in blocks:
++        m = modules[fqn]
++        codes, scale, _bias = ref[fqn]
++        assert type(m).__name__ == "NativeWeightOnlyLinear"
++        assert m.act_int8 and m.rot_group == (GROUP if fqn in rotated else 0)
++        # the stored codes and float32 scales, unchanged (nothing quantised at load)
++        assert torch.equal(m.weight_q, codes)
++        assert torch.equal(m.weight_scale.view(torch.float32), scale)
++    for fqn in conditioning:
++        m = modules[fqn]
++        codes, scale, _bias = ref[fqn]
++        assert isinstance(m, torch.nn.Linear) and m.weight.dtype == torch.bfloat16
++        assert is_rotated_linear(m) == (fqn in rotated)
++        want = (codes.float() * scale[:, None]).to(torch.bfloat16)
++        assert torch.equal(m.weight, want)
++    # what the file keeps dense keeps its stored precision
++    assert model.proj_in.weight.dtype == torch.float32
++    assert model.transformer_blocks[0].adaln_proj.linear.weight.dtype == torch.float32
++    assert model.transformer_blocks[0].norm1.weight.dtype == torch.bfloat16
++    assert not any(t.device.type == "meta" for t in (*model.parameters(), *model.buffers()))
++
++
++def test_a_native_block_linear_computes_the_rotated_dequantised_product(
++    monkeypatch, release, tmp_path
++):
++    path = tmp_path / "MiniMax-H3-Image-INT8-ConvRot.safetensors"
++    ref, rotated = _write_hosted(path, str(release))
++    monkeypatch.setattr("core.inference.diffusion_convrot.DEFAULT_CONVROT_GROUPSIZE", GROUP)
++    model = _read(monkeypatch, release, path)
++    fqn = next(f for f in rotated if f.startswith("transformer_blocks."))
++    m = model.get_submodule(fqn)
++    codes, scale, _bias = ref[fqn]
++    x = torch.randn(7, m.in_features, generator = torch.Generator().manual_seed(3)).to(torch.bfloat16)
++    from core.inference.diffusion_convrot import rotate_convrot_activation
++
++    xr = rotate_convrot_activation(x.float(), _hadamard(GROUP), GROUP)
++    want = xr @ (codes.float() * scale[:, None]).T
++    got = m(x).float()
++    assert torch.allclose(got, want, rtol = 2e-2, atol = 2e-2)
++
++
++@pytest.mark.parametrize(
++    "case",
++    ["family", "group", "base", "zero_point", "kill"],
++)
++def test_a_file_that_is_not_the_build_is_refused(monkeypatch, release, tmp_path, case):
++    path = tmp_path / "MiniMax-H3-Image-INT8-ConvRot.safetensors"
++    _write_hosted(
++        path,
++        "someone/H3-finetune" if case == "base" else str(release),
++        family = "minimax-h3" if case == "family" else None,
++        zero = 1 if case == "zero_point" else 0,
++    )
++    if case != "group":
++        monkeypatch.setattr("core.inference.diffusion_convrot.DEFAULT_CONVROT_GROUPSIZE", GROUP)
++    if case == "kill":
++        # the reader itself is reached only through the reason; an unreadable file stays None
++        path.write_bytes(b"not a safetensors file")
++    assert _read(monkeypatch, release, path) is None
++
++
++def test_no_reachable_hosted_file_reads_nothing(monkeypatch, release):
++    monkeypatch.setattr(R, "_resolve_hosted_path", lambda *a, **k: None)
++    assert (
++        R.load_h3_image_rdna_transformer(
++            str(release), device = "cpu", hf_token = None, cache_dir = None, local_files_only = True
++        )
++        is None
++    )
++
++
++# ── the pipeline load takes it ──
++
++
++def _pipeline(
++    monkeypatch,
++    release,
++    tmp_path,
++    *,
++    reason,
++    torchao = True,
++    quant = "int8",
++    torchao_loads = None,
++):
++    import _minimax_h3_image_tiny as tiny
++
++    te = tiny.make_text_encoder(tiny.make_tokenizer_and_processor(tmp_path / "tok")[0])
++    path = tmp_path / "MiniMax-H3-Image-INT8-ConvRot.safetensors"
++    _write_hosted(path, REPO)
++    monkeypatch.setattr("core.inference.diffusion_convrot.DEFAULT_CONVROT_GROUPSIZE", GROUP)
++    monkeypatch.setattr(R, "_resolve_hosted_path", lambda *a, **k: str(path))
++    monkeypatch.setattr(
++        prequant,
++        "_load_transformer_config",
++        lambda cls, *a, **k: cls.load_config(str(release), subfolder = "transformer"),
++    )
++    monkeypatch.setattr(h3i, "_hub_files", lambda *a, **k: release)
++    monkeypatch.setattr(h3i, "_hosted_int8_reachable", lambda *a, **k: True)
++    monkeypatch.setattr(h3i, "_rdna_reason", lambda device, dtype = None: reason)
++    monkeypatch.setattr(
++        h3i,
++        "resolve_dit_scheme",
++        lambda req, **k: ("int8", "int8 requested") if req == "int8" else (None, "bf16"),
++    )
++    _stub_torchao(monkeypatch, not torchao)
++    torchao_loads = [] if torchao_loads is None else torchao_loads
++    monkeypatch.setattr(
++        h3i,
++        "load_hosted_prequant_transformer",
++        lambda *a, **k: torchao_loads.append(1),
++    )
++    pipe = h3i.load_minimax_h3_image_pipeline(
++        REPO, device = "cpu", text_encoder = te, transformer_quant = quant
++    )
++    return pipe, torchao_loads
++
++
++def test_the_pipeline_load_reads_the_hosted_file_natively_and_renders(
++    monkeypatch, release, tmp_path
++):
++    pipe, torchao_loads = _pipeline(
++        monkeypatch, release, tmp_path, reason = R.RDNA_H3_IMAGE_W8A8_REASON
++    )
++    report = pipe._unsloth_h3_report.as_dict()
++    assert report["layout"] == "hosted_native_w8a8_rdna" and report["transformer_quant"] == "int8"
++    assert R.RDNA_H3_IMAGE_W8A8_REASON in report["transformer_quant_reason"]
++    assert torchao_loads == []
++    natives = [
++        m for m in pipe.transformer.modules() if type(m).__name__ == "NativeWeightOnlyLinear"
++    ]
++    assert natives and not any(
++        type(m).__name__ == "H3ImageRowPad" for m in pipe.transformer.modules()
++    )
++    image = pipe(
++        prompt = "a red fox", width = 64, height = 64, num_inference_steps = 2, output_type = "pt"
++    ).images
++    assert torch.isfinite(image).all()
++
++
++def test_without_the_reason_the_pipeline_keeps_the_torchao_hosted_load(
++    monkeypatch, release, tmp_path
++):
++    monkeypatch.setattr(
++        R, "load_h3_image_rdna_transformer", lambda *a, **k: pytest.fail("RDNA read")
++    )
++
++    def dense(*a, **k):
++        raise RuntimeError("dense shards")
++
++    # the stand-in torchao loader returns nothing, so the load moves on to the dense shards (stopped here)
++    monkeypatch.setattr(h3i, "load_h3_image_transformer", dense)
++    torchao_loads: list = []
++    with pytest.raises(RuntimeError, match = "dense shards"):
++        _pipeline(monkeypatch, release, tmp_path, reason = None, torchao_loads = torchao_loads)
++    assert torchao_loads == [1]
++
++
++def test_a_stub_torchao_load_whose_hosted_read_fails_says_so(monkeypatch, release, tmp_path):
++    monkeypatch.setattr(R, "load_h3_image_rdna_transformer", lambda *a, **k: None)
++    with pytest.raises(RuntimeError, match = "no torchao"):
++        _pipeline(
++            monkeypatch,
++            release,
++            tmp_path,
++            reason = R.RDNA_H3_IMAGE_W8A8_REASON,
++            torchao = False,
++        )
+diff --git a/studio/backend/tests/test_h3_image_rocm_rdna_strided.py b/studio/backend/tests/test_h3_image_rocm_rdna_strided.py
+new file mode 100644
+index 0000000000..9807422d2c
+--- /dev/null
++++ b/studio/backend/tests/test_h3_image_rocm_rdna_strided.py
+@@ -0,0 +1,215 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm H3-Image with native RDNA W8A8 Q / K / V: the strided attention processors install over a backend with no
++SDPA kernel to pin (ROCm flash_attn, native), call the stock processor's own attention dispatch, keep the stock q/k
++norm + RoPE, and share one rotation + act quant across Q / K / V (``_rdna_shared``), bit-identical to the stock
++processors. NVIDIA and a ROCm load without native Q / K / V are unchanged. CPU only: the ROCm build and the RDNA
++kernels are faked (their eager references), the DiT is the tiny H3-Image one."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++_TESTS = Path(__file__).resolve().parent
++if str(_TESTS) not in sys.path:
++    sys.path.insert(0, str(_TESTS))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("accelerate")
++
++import test_h3_image_blackwell_strided as base  # noqa: E402
++from core.inference import diffusion_int8_gemm as G  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_speed as S  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import video_minimax_h3_attn as A  # noqa: E402
++
++T4 = (7, 5)  # a bf16 load on it picks no attention kernel, as gfx1151 without a pinned SDPA kernel
++GROUP = 16
++QKV = ("to_q", "to_k", "to_v")
++
++
++@pytest.fixture(autouse = True)
++def _env(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_H3_IMAGE_SOURCE_RESIZE", "0")
++    for env in (S.RDNA_SHARED_QKV_ENV, A.SHARED_QKV_ENV, A.STRIDED_ATTN_ENV):
++        monkeypatch.delenv(env, raising = False)
++
++
++@pytest.fixture(autouse = True)
++def _restore_backend():
++    from diffusers.models.attention_dispatch import _AttentionBackendRegistry
++
++    active = _AttentionBackendRegistry._active_backend
++    yield
++    _AttentionBackendRegistry.set_active_backend(active)
++
++
++def _native_model(native = True):
++    """The tiny bf16 DiT with every block Linear a native W8A8 ConvRot Linear on the (faked) RDNA kernels."""
++    from core.inference.diffusion_native_quant import native_linear_class
++
++    model = base._model()
++    if not native:
++        return model
++    cls = native_linear_class()
++    for block in model.transformer_blocks:
++        for name, lin in list(block.named_modules()):
++            if not isinstance(lin, torch.nn.Linear) or "adaln_proj" in name:
++                continue
++            parent_name, _, leaf = name.rpartition(".")
++            parent = block.get_submodule(parent_name) if parent_name else block
++            m = cls(lin, "int8", act_int8 = True, rot_group = GROUP)
++            m._rdna = True
++            setattr(parent, leaf, m)
++    return model
++
++
++def _fake_rocm_kernels(monkeypatch, rocm = True):
++    """ROCm with the RDNA kernels served by their eager references; the H3 group is 256, the tiny one 16."""
++    from core.inference.diffusion_native_quant import native_linear_class
++
++    cls = native_linear_class()
++    monkeypatch.setattr(S, "_on_rocm", lambda device: rocm)
++    monkeypatch.setitem(rdna._STATE, "rotq", rdna.reference_rotq)
++    monkeypatch.setitem(rdna._STATE, "mm", rdna.reference_mm)
++    monkeypatch.setattr(cls, "_rdna_on", lambda self, x: x.dtype in (torch.bfloat16, torch.float16))
++
++    def rotated(module):
++        return (
++            type(module).__name__ == "NativeWeightOnlyLinear"
++            and bool(getattr(module, "act_int8", False))
++            and bool(getattr(module, "_rdna", False))
++            and getattr(module, "rot_group", 0) == GROUP
++        )
++
++    monkeypatch.setattr(G, "rdna_native_rotated", rotated)
++    calls = {"shared": 0}
++    real = G._rdna_shared
++
++    def counted(x, linears):
++        out = real(x, linears)
++        if out is not None:
++            calls["shared"] += 1
++        return out
++
++    monkeypatch.setattr(G, "_rdna_shared", counted)
++    return calls
++
++
++def _install(
++    model,
++    placement = "dit_resident",
++    attention_backend = None,
++):
++    pipe = type("P", (), {})()
++    pipe.transformer = model
++    pipe._unsloth_h3_streamers = []
++    plan = type("Plan", (), {"placement": placement})()
++    return S._install(pipe, plan, "cuda", None, attention_backend = attention_backend)
++
++
++def _procs(model):
++    return [m.processor for m in A._h3_attention_modules(model)]
++
++
++def _block_procs(model):
++    return [b.attn.processor for b in model.transformer_blocks]
++
++
++def test_rocm_native_qkv_takes_the_strided_dispatch_with_one_shared_quant(monkeypatch):
++    base._fake_card(monkeypatch, T4)
++    calls = _fake_rocm_kernels(monkeypatch)
++    model = _native_model()
++    stock = _native_model()
++    levers = _install(model)
++    assert not any(lv.startswith("attention=") for lv in levers)
++    assert "h3_strided_attn" in levers and "h3_shared_qkv_quant" in levers
++    # exact: the stock q/k norm + RoPE, the stock dispatch
++    assert "h3_qk_rope" not in levers
++    procs = _block_procs(model)
++    assert procs and all(
++        p._unsloth_stock_dispatch and p._unsloth_shared_qkv and not p._unsloth_qk_rope
++        for p in procs
++    )
++    assert not any(p._unsloth_native_default or p._unsloth_native_kernel for p in procs)
++    assert A.shared_qkv_count(model) == len(model.transformer_blocks)
++
++    inputs = base._inputs(model)
++    out, census = base._census(monkeypatch, model, inputs)
++    # no unwrapped strided SDPA: attention went through the stock dispatch
++    assert census["strided_sdpa"] == 0 and census["qk_rope_op"] == 0
++    assert calls["shared"] == len(model.transformer_blocks)
++    with torch.no_grad():
++        want = stock(**inputs)[0]
++    assert torch.equal(out, want)
++
++
++def test_the_shared_quant_is_each_projections_own_kernel_bit_for_bit(monkeypatch):
++    _fake_rocm_kernels(monkeypatch)
++    attn = _native_model().transformer_blocks[0].attn
++    x = torch.randn(1, 37, attn.to_q.in_features, generator = torch.Generator().manual_seed(5))
++    x = x.to(torch.bfloat16)
++    shared = G.shared_rotq_linears(x, tuple(getattr(attn, n) for n in QKV))
++    assert shared is not None
++    for got, name in zip(shared, QKV):
++        assert torch.equal(got, getattr(attn, name)(x))
++
++
++@pytest.mark.parametrize("env", [S.RDNA_SHARED_QKV_ENV, A.STRIDED_ATTN_ENV])
++def test_the_kill_switches_keep_the_stock_processors(monkeypatch, env):
++    base._fake_card(monkeypatch, T4)
++    _fake_rocm_kernels(monkeypatch)
++    monkeypatch.setenv(env, "0")
++    model = _native_model()
++    levers = _install(model)
++    assert "h3_strided_attn" not in levers and A.strided_attention_count(model) == 0
++
++
++def test_rocm_without_native_qkv_is_unchanged(monkeypatch):
++    base._fake_card(monkeypatch, T4)
++    _fake_rocm_kernels(monkeypatch)
++    model = _native_model(native = False)
++    levers = _install(model)
++    assert "h3_strided_attn" not in levers and A.strided_attention_count(model) == 0
++
++
++def test_nvidia_with_native_qkv_is_unchanged(monkeypatch):
++    base._fake_card(monkeypatch, T4)
++    _fake_rocm_kernels(monkeypatch, rocm = False)
++    model = _native_model()
++    levers = _install(model)
++    assert "h3_strided_attn" not in levers and A.strided_attention_count(model) == 0
++
++
++def test_a_backend_with_a_pinned_kernel_keeps_its_own_path(monkeypatch):
++    """A fused pick (cuDNN on Blackwell) already takes the strided processors with its own pinned kernel."""
++    base._fake_card(monkeypatch, (12, 0))
++    _fake_rocm_kernels(monkeypatch)
++    model = _native_model()
++    levers = _install(model)
++    assert "h3_strided_attn" in levers
++    assert not any(p._unsloth_stock_dispatch for p in _procs(model))
++
++
++def test_the_stock_dispatch_flag_alone_routes_through_dispatch(monkeypatch):
++    """A processor without the flag and without a kernel falls back to the stock processor, as before."""
++    base._fake_card(monkeypatch, T4)
++    model = base._model()
++    assert A.install_strided_attention(model, qk_rope = False) == 4
++    inputs = base._inputs(model)
++    stock = base._model()
++    out, census = base._census(monkeypatch, model, inputs)
++    assert census["strided_sdpa"] == 0 and census["stock_norm"] == 8
++    with torch.no_grad():
++        assert torch.equal(out, stock(**inputs)[0])
++    model2 = base._model()
++    assert A.install_strided_attention(model2, qk_rope = False, stock_dispatch = True) == 4
++    assert all(p._unsloth_stock_dispatch for p in _procs(model2))
++    out2, census2 = base._census(monkeypatch, model2, inputs)
++    assert census2["strided_sdpa"] == 0 and census2["stock_norm"] == 8
++    assert torch.equal(out2, out)
