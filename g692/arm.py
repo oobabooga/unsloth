@@ -271,6 +271,13 @@ except Exception as e:
     RES["error"] = f"{type(e).__name__}: {str(e)[:1500]}"
     RES["tb"] = traceback.format_exc()[-4000:]
     log("FAIL", RES["error"], RES["tb"][-2500:])
+    try:
+        from unsloth_zoo.temporary_patches import moe_gc_keep_base as _kb
+        import unsloth_zoo.gradient_checkpointing as _gcz
+        log("FAILSTATS keep_base", dict(_kb.KEEP_BASE_STATS), "routing", dict(_gcz.MOE_GC_ROUTING_STATS), "selection", dict(_gcz.GC_SELECTION_STATS))
+        log("FAILTB", traceback.format_exc()[-12000:])
+    except Exception as _e:
+        log("FAILSTATS error", repr(_e))
 dump()
 log("DONE", RES["status"])
 sys.stdout.flush(); sys.stderr.flush()
