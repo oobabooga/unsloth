@@ -1,0 +1,35 @@
+# Stop processes left by a cancelled earlier run before the venv is (re)built: they hold the venv's
+# python.exe, its DLLs (MIOpen.dll: WinError 5 on the reinstall) or gloo ports.
+#
+# Owned = the process's executable lies INSIDE this job's work dir ($env:AMD_CI_WORK) or the runner's
+# temp dir, by a real directory boundary (`...\_temp\` never matches `...\_temp-other\`). This process
+# and its ancestors are never stopped. Waits after stopping so setup does not race the exits.
+#
+#   & "$env:GITHUB_WORKSPACE\amd_ci\lib\windows_preclean.ps1"
+$ErrorActionPreference = "Continue"
+$cmp = [StringComparison]::OrdinalIgnoreCase
+$prefixes = @()
+foreach ($r in @($env:AMD_CI_WORK, $env:RUNNER_TEMP)) {
+    if ($r -and (Test-Path -LiteralPath $r -PathType Container)) {
+        $full = (Resolve-Path -LiteralPath $r).ProviderPath.TrimEnd('\', '/')
+        # A drive root or a near-empty path would match the whole box.
+        if ($full.Length -gt 3) { $prefixes += ($full + '\') }
+    }
+}
+if ($prefixes.Count -eq 0) { Write-Host "preclean: no work root to clean"; return }
+$protected = @{}
+$cur = $PID
+while ($cur -and -not $protected.ContainsKey([int]$cur)) {
+    $protected[[int]$cur] = $true
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $cur" -ErrorAction SilentlyContinue
+    $cur = if ($proc) { $proc.ParentProcessId } else { $null }
+}
+$orphans = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $p = $_.Path
+    -not $protected.ContainsKey($_.Id) -and $p -and
+        @($prefixes | Where-Object { $p.StartsWith($_, $cmp) }).Count -gt 0
+})
+$orphans | ForEach-Object { Write-Host "stopping orphan $($_.Id) $($_.Path) started $($_.StartTime)" }
+$orphans | Stop-Process -Force -ErrorAction SilentlyContinue
+Write-Host "orphans stopped: $($orphans.Count)"
+if ($orphans.Count -gt 0) { Start-Sleep -Seconds 3 }

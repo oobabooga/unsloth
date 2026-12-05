@@ -1,0 +1,861 @@
+#!/usr/bin/env python3
+"""Create a ready-to-push AMD CI branch for a PR.
+
+Produces a directory containing the toolkit plus one generated workflow, lints
+it, and prints the push command. The lint is not optional: it is the step that
+turns "a run I will lose in ten minutes" into "a message I read in one second".
+
+  python amd_ci/scaffold.py --pr 9487 --out ci_pr9487 \\
+      --tests tests/test_sd_cpp_install.py
+
+  python amd_ci/scaffold.py --pr 9315 --merged --out ci_pr9315 --no-gpu \\
+      --tests tests/test_whatever.py
+
+Several PRs / test sets in ONE workflow (one verdict per target; see compose()):
+
+  python amd_ci/scaffold.py --pr 20795,20801 --probe bf16 --out ci_batch --branch amd-ci-batch-x
+  python amd_ci/scaffold.py --batch targets.json --out ci_batch --branch amd-ci-batch-x
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+
+# Must match pytest_probe.py's --subdir default; selftest.py asserts they agree.
+PYTEST_SUBDIR = "studio/backend"
+
+# Probe / criteria names that measure time; lint_workflow.py E108 uses the same pattern.
+TIMING_MODULE = re.compile(r"perf|bench|timing", re.I)
+
+# `--probe bf16`: the default bf16 differential (bf16 matmul + a tiny LoRA step against fp32, unsloth's
+# is_bfloat16_supported()), judged by criteria/bf16_no_regression.py.
+PROBE_ALIASES = {"bf16": ("amd_ci/probes/bf16_probe.py", "amd_ci/criteria/bf16_no_regression.py")}
+
+# Keys a --batch target may set; everything else is a flag shared by every target.
+TARGET_KEYS = ("pr", "repo", "tests", "probe", "criteria", "probe_args", "merged", "patch", "patch_base", "label")
+# Workflow-level env the templates set per PR; a multi-target workflow moves them onto each job / step.
+TARGET_ENV = ("PR", "UPSTREAM", "MERGED", "PATCH_BASE", "PATCH_FILE", "PATCH_SHA256")
+
+
+def _upstream_url(repo):
+    """states.py clones UPSTREAM as given: an owner/name must become a URL."""
+    return repo if "://" in repo or repo.startswith("git@") else f"https://github.com/{repo}"
+
+
+def shared_gpu_job(text: str) -> str:
+    """The gpu job without the shared concurrency group, marked so capability.py and lint see it.
+
+    The group holds one runner plus one waiter and a third arrival evicts the waiter, so
+    under contention a queued correctness probe can be cancelled indefinitely. Dropping it
+    trades exclusivity (a co-tenant may share the card) for starting at all.
+    """
+    head, sep, gpu_job = text.partition("  gpu:")
+    block = re.search(r"    # A shared constant, deliberately:.*?\n    concurrency:\n"
+                      r"      group: amd-ci-gfx1151-gpu\n      cancel-in-progress: false\n",
+                      gpu_job, re.S)
+    if not sep or not block:
+        raise SystemExit("template has no concurrency group in the gpu job to drop")
+    rest = gpu_job[block.end():]
+    note = ("    # --shared-gpu: no concurrency group, so a co-tenant may share the card.\n"
+            "    # Correctness only; capability.py reports `exclusive_gpu` as a gap.\n")
+    if rest.startswith("    env:\n"):
+        gpu_job = gpu_job[:block.start()] + note + "    env:\n      AMD_CI_SHARED_GPU: \"1\"\n" + rest[len("    env:\n"):]
+    else:
+        gpu_job = gpu_job[:block.start()] + note + "    env:\n      AMD_CI_SHARED_GPU: \"1\"\n" + rest
+    gpu_job = gpu_job.replace("GPU measurement (exclusive)", "GPU check (shared GPU)", 1)
+    return head + sep + gpu_job
+
+
+# After a Windows torch install: pin the torch family, gate WITH torch, then the AMD setup check on the
+# base tree (bf16 matmul + LoRA step; unsloth __UNSLOTH__).
+WINDOWS_TORCH_TAIL = (
+    "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\constraints.py\" --out \"$env:AMD_CI_WORK\\constraints.txt\" --github-env\n"
+    "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+    "          $env:PIP_CONSTRAINT = \"$env:AMD_CI_WORK\\constraints.txt\"\n"
+    "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\gate.py\" --require rocm gpu --expect-arch gfx1151 `\n"
+    "            --min-gpus 1 --out \"$env:AMD_CI_WORK\\out\\host_torch.json\"\n"
+    "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+    "          $states = Get-Content \"$env:AMD_CI_WORK\\out\\states.json\" -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+    "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\amd_setup_check.py\" --python $py --unsloth __UNSLOTH__ `\n"
+    "            --checkout $states.paths.base --out \"$env:AMD_CI_WORK\\out\\setup_check.json\"\n"
+    "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n")
+
+# --windows-studio: the head tree's own Windows installer builds the venv (ROCm torch on gfx1151 and
+# unsloth, out of the box), as a run on these boxes did in about 160 s.
+WINDOWS_STUDIO_STEP = (
+    "      - name: Studio environment (head tree's Windows installer)\n"
+    "        timeout-minutes: 60\n"
+    "        run: |\n"
+    "          $ErrorActionPreference = \"Continue\"\n"
+    "          # One job runs per runner: stop orphans of a cancelled earlier run (bounded to the work dirs).\n"
+    "          & \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\windows_preclean.ps1\"\n"
+    "          $env:UNSLOTH_STUDIO_HOME = \"$env:AMD_CI_WORK\\studio\"\n"
+    "          Add-Content -Path $env:GITHUB_ENV -Value \"UNSLOTH_STUDIO_HOME=$env:UNSLOTH_STUDIO_HOME\"\n"
+    "          $states = Get-Content \"$env:AMD_CI_WORK\\out\\states.json\" -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+    "          Push-Location $states.paths.head\n"
+    "          & powershell -NoProfile -ExecutionPolicy Bypass -File \".\\install.ps1\" --local --skip-autostart --no-rollback *>&1 |\n"
+    "            Tee-Object -FilePath \"$env:AMD_CI_WORK\\out\\studio_install.log\" | Select-Object -Last 40 | Out-String | Write-Host\n"
+    "          $irc = $LASTEXITCODE\n"
+    "          Pop-Location\n"
+    "          Write-Host \"install.ps1 exit $irc\"\n"
+    "          if ($irc -ne 0) { Write-Host \"FATAL: install.ps1 failed; out\\studio_install.log has the whole log\"; exit $irc }\n"
+    "          $py = \"$env:UNSLOTH_STUDIO_HOME\\unsloth_studio\\Scripts\\python.exe\"\n"
+    "          if (-not (Test-Path -LiteralPath $py)) {\n"
+    "            Write-Host \"FATAL: no Studio venv at $py (installer exit $irc); out\\studio_install.log has the whole log\"\n"
+    "            exit 1\n"
+    "          }\n"
+    "          & $py -m pip --version *> $null\n"
+    "          if ($LASTEXITCODE -ne 0) { & $py -m ensurepip -q }\n")
+
+
+def refresh_toolkit(dest: Path) -> list[str]:
+    """Copy the toolkit into `dest` (the branch's amd_ci/), overwriting its own files and keeping every
+    other file there: a probe, criteria or patch someone added to an existing dir is theirs. This used
+    to `rmtree(dest)` first, which deleted them without a word. Returns the kept files."""
+    def ignore(d, names):
+        skip = set(shutil.ignore_patterns("__pycache__", "*.pyc")(d, names))
+        return skip | ({"templates"} if Path(d) == ROOT else set())
+    shipped = {p.relative_to(ROOT) for p in ROOT.rglob("*") if p.is_file()}
+    kept = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*")
+                  if p.is_file() and p.relative_to(dest) not in shipped
+                  and "__pycache__" not in p.parts and p.suffix != ".pyc") if dest.is_dir() else []
+    shutil.copytree(ROOT, dest, ignore = ignore, dirs_exist_ok = True)
+    (dest / "templates").mkdir(exist_ok = True)
+    for name in ("workflow.yml", "workflow_windows.yml"):
+        shutil.copy(ROOT / "templates" / name, dest / "templates" / name)
+    return kept
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pr", default = None,
+                    help = "PR number, or several comma separated (A,B,C): one workflow, one verdict per PR")
+    ap.add_argument("--batch", type = Path, default = None, metavar = "FILE",
+                    help = "JSON list of targets (or {\"targets\": [...]}), each a dict of "
+                           + ", ".join(TARGET_KEYS) + "; unset keys take the command line's values")
+    ap.add_argument("--repo", default = "https://github.com/unslothai/unsloth",
+                    help = "repository the PR belongs to (states.py clones it)")
+    ap.add_argument("--no-studio", action = "store_true",
+                    help = "Linux GPU job: skip `install.sh --local` and run the probe on the "
+                           "runner's python3. For PRs outside unslothai/unsloth, whose probe "
+                           "needs no Studio venv; torch-derived capabilities then read "
+                           "UNDETERMINED, so the criteria gates must prove the GPU was used.")
+    ap.add_argument("--out", required = True, type = Path)
+    ap.add_argument("--branch", default = None)
+    ap.add_argument("--merged", action = "store_true")
+    ap.add_argument("--patch", type = Path, default = None,
+                    help = "head = --patch-base plus this git diff (a fix that is not a PR yet); base = "
+                           "--patch-base. Linux and --windows. The diff rides in the branch under amd_ci/patches/, "
+                           "byte-exact (the branch's .gitattributes turns off CRLF conversion, and states.py checks "
+                           "its sha256 before applying it).")
+    ap.add_argument("--patch-base", default = None, help = "full commit SHA the --patch applies to")
+    ap.add_argument("--overlay", type = Path, action = "append", default = [], metavar = "DIR",
+                    help = "copy DIR's files on top of the branch's amd_ci/ (your probes/, criteria/, patches/), "
+                           "after the toolkit. Keep custom probes in a dir of your own and pass it here, instead "
+                           "of editing a generated or shared amd_ci/ tree. Repeatable; later wins.")
+    ap.add_argument("--tests", nargs = "*", default = ["tests/"])
+    ap.add_argument("--probe", default = "amd_ci/probes/pytest_probe.py",
+                    help = "probe path, or `bf16` for the bf16 differential (probes/bf16_probe.py + "
+                           "criteria/bf16_no_regression.py)")
+    ap.add_argument("--criteria", default = "amd_ci/criteria/pytest_no_regression.py")
+    ap.add_argument("--probe-args", default = "")
+    ap.add_argument("--windows", action = "store_true",
+                    help = "target the WINDOWS half of the pool: emits "
+                           "`runs-on: [self-hosted, Windows, strix-halo, devlab-dispatch]` "
+                           "with `shell: powershell`, the PowerShell preamble, and a "
+                           "linux-control job that differs only in the OS label so a stall "
+                           "can be read as 'no matching runner' rather than 'busy pool'. "
+                           "Non-Docker workloads only: docker is not installed on any of "
+                           "the four Windows boxes.")
+    ap.add_argument("--no-gpu", action = "store_true",
+                    help = "drop the GPU job; use when nothing needs measuring")
+    ap.add_argument("--no-suites", action = "store_true")
+    ap.add_argument("--shared-gpu", action = "store_true",
+                    help = "Linux GPU job: drop the shared `amd-ci-gfx1151-gpu` concurrency group "
+                           "so the job starts as soon as a runner is free instead of waiting "
+                           "behind (and being evicted by) every other branch's measurement. For "
+                           "correctness probes only (decisions, dtypes, losses, crashes): the card "
+                           "may have a co-tenant, so capability.py reports `exclusive_gpu` as a gap "
+                           "and timing / throughput / peak-memory numbers are not evidence. "
+                           "Refused for timing probes and criteria.")
+    ap.add_argument("--spoof-devices", type = int, default = 0, metavar = "N",
+                    help = "present N EXTRA HIP devices to torch via LD_PRELOAD, so "
+                           "multi-GPU code paths become reachable on this one-GPU "
+                           "runner. The extra devices are the real GPU wearing other "
+                           "numbers: good for selection and index logic, useless for "
+                           "sharding, throughput or collectives. capability.py is told "
+                           "and forces multi_gpu to stay UNMET, so the verdict still "
+                           "declares the gap. See lib/device_multiplier.py.")
+    ap.add_argument("--spoof-nvidia", action = "store_true",
+                    help = "present the AMD GPU as an NVIDIA one (torch.version, device "
+                           "name / capability, a fake nvidia-smi) so NVIDIA-only branches, "
+                           "Windows + NVIDIA included, become reachable. Linux and "
+                           "--windows. Wiring only: capability.py keeps `nvidia` UNMET "
+                           "and names the spoof. See lib/nvidia_identity.py.")
+    ap.add_argument("--windows-rocm-torch", default = None, metavar = "SPEC",
+                    help = "--windows: install these requirement specs (space separated) from AMD's multi-arch ROCm "
+                           "index into the job venv, e.g. 'torch[device-gfx1151]==2.11.0+rocm7.14.0 "
+                           "torchvision[device-gfx1151]==0.26.0+rocm7.14.0', then gate on them with "
+                           "--require rocm gpu --expect-arch gfx1151: the job FAILS when the box has no working ROCm "
+                           "torch rather than measuring nothing.")
+    ap.add_argument("--windows-studio", action = "store_true",
+                    help = "--windows: build the job venv with the head tree's own install.ps1 (Studio, ROCm torch "
+                           "on gfx1151, unsloth), pin its torch family, and run the AMD setup check with unsloth "
+                           "required. About 3 min of setup; the plain template has no torch at all.")
+    ap.add_argument("--one-job", action = "store_true",
+                    help = "with --shared-gpu and several targets: run them serially in ONE gpu_batch job (install "
+                           "once, per-target resolve isolation, batch summary) instead of one job per target. "
+                           "Exclusive Linux batches always do this.")
+    ap.add_argument("--no-setup-check", action = "store_true",
+                    help = "drop the AMD setup check (bf16 matmul + LoRA step + unsloth on the base tree) that "
+                           "every Linux GPU job runs after install")
+    ap.add_argument("--timeout-minutes", type = int, default = None,
+                    help = "timeout of the measuring job (gpu on Linux, windows on Windows); template default 120")
+    return ap
+
+
+def load_targets(args) -> list[dict]:
+    """The targets one workflow covers: --batch FILE, else --pr A,B,C, else the single --pr."""
+    if args.batch:
+        doc = json.loads(args.batch.read_text(encoding = "utf-8"))
+        raw = doc.get("targets") if isinstance(doc, dict) else doc
+        if not isinstance(raw, list) or not raw:
+            raise SystemExit(f"--batch {args.batch}: expected a non-empty list of targets")
+        out = []
+        for i, t in enumerate(raw, 1):
+            if not isinstance(t, dict) or "pr" not in t:
+                raise SystemExit(f"--batch target {i}: a dict with at least `pr`")
+            unknown = sorted(set(t) - set(TARGET_KEYS))
+            if unknown:
+                raise SystemExit(f"--batch target {i}: unknown keys {unknown}; allowed {list(TARGET_KEYS)}")
+            out.append(dict(t))
+        return out
+    if args.pr is None:
+        raise SystemExit("--pr (or --batch) is required")
+    prs = [x.strip() for x in str(args.pr).split(",") if x.strip()]
+    if not prs or not all(x.isdigit() for x in prs):
+        raise SystemExit(f"--pr {args.pr!r}: expected a number or numbers separated by commas")
+    return [{"pr": int(x)} for x in prs]
+
+
+def target_args(args, t: dict, index: int):
+    """A copy of the command line's args with one target's keys applied."""
+    a = copy.copy(args)
+    a.pr = int(t["pr"])
+    for k in ("repo", "probe", "criteria", "probe_args", "merged", "patch_base"):
+        if k in t:
+            setattr(a, k, t[k])
+    if "tests" in t:
+        a.tests = t["tests"].split() if isinstance(t["tests"], str) else list(t["tests"])
+    if "patch" in t:
+        a.patch = Path(t["patch"]) if t["patch"] else None
+    if a.probe in PROBE_ALIASES:
+        a.probe, alias_criteria = PROBE_ALIASES[a.probe]
+        if "criteria" not in t and args.criteria == build_parser().get_default("criteria"):
+            a.criteria = alias_criteria
+    a.label = str(t.get("label") or f"t{index}")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", a.label):
+        raise SystemExit(f"target label {a.label!r}: letters, digits, _ and - only (it names jobs and artifacts)")
+    if a.label.lower() in RESERVED_LABELS:
+        raise SystemExit(f"target label {a.label!r} is reserved (a dir of the job's work root); pick another")
+    return a
+
+
+def validate(args) -> None:
+    """Per-target refusals (each was a lost run once)."""
+    if args.windows_rocm_torch and not args.windows:
+        raise SystemExit("--windows-rocm-torch applies to the Windows template; Linux probes install their own torch")
+    if args.windows_studio and not args.windows:
+        raise SystemExit("--windows-studio applies to the Windows template; the Linux GPU job already installs Studio")
+    if args.windows_studio and args.windows_rocm_torch:
+        raise SystemExit("--windows-studio installs Studio's own ROCm torch; drop --windows-rocm-torch")
+    if args.windows_rocm_torch and not re.fullmatch(r"[A-Za-z0-9_.+=<>\[\], -]+", args.windows_rocm_torch):
+        raise SystemExit(f"--windows-rocm-torch {args.windows_rocm_torch!r}: unexpected characters")
+    if bool(args.patch) != bool(args.patch_base):
+        raise SystemExit("--patch and --patch-base go together")
+    if args.patch and args.merged:
+        raise SystemExit("--patch compares a commit with itself plus a diff; --merged does not apply")
+    if args.patch and not args.patch.is_file():
+        raise SystemExit(f"--patch {args.patch}: no such file")
+    # Both land unescaped in the workflow's YAML env block and in an unquoted shell word.
+    if args.patch and not re.fullmatch(r"[0-9a-f]{40}", args.patch_base):
+        raise SystemExit(f"--patch-base {args.patch_base!r}: expected a full 40-hex commit SHA")
+    if args.patch and not re.fullmatch(r"[A-Za-z0-9._+-]+", args.patch.name):
+        raise SystemExit(f"--patch {args.patch.name!r}: file name may only use letters, digits and ._+-")
+    if not re.fullmatch(r"[A-Za-z0-9_.:/@+-]+", str(args.repo)):
+        raise SystemExit(f"--repo {args.repo!r}: unexpected characters")
+
+    # The Linux-template flags name jobs and mechanisms the Windows template does
+    # not have. Refusing is deliberate: accepting and ignoring them is how
+    # --spoof-devices once silently did nothing while the workflow linted clean.
+    if args.windows:
+        for flag, value in (("--no-gpu", args.no_gpu), ("--no-suites", args.no_suites),
+                            ("--spoof-devices", args.spoof_devices)):
+            if value:
+                raise SystemExit(
+                    f"{flag} applies to the Linux template's jobs, which the Windows "
+                    f"template does not have. "
+                    + ("The device multiplier is an LD_PRELOAD shim over the HIP runtime "
+                       "and has no Windows equivalent, so multi-GPU wiring stays "
+                       "unreachable there."
+                       if flag == "--spoof-devices" else
+                       "The Windows template emits one `windows` job plus a `linux-control` "
+                       "job; drop the flag."))
+
+    if args.shared_gpu:
+        if args.windows:
+            raise SystemExit("--shared-gpu applies to the Linux GPU job; the Windows template "
+                             "declares no concurrency group, so it is already shared")
+        if args.no_gpu:
+            raise SystemExit("--shared-gpu needs the GPU job; drop --no-gpu")
+        timing = [m for m in (args.probe, args.criteria) if TIMING_MODULE.search(Path(m).name)]
+        if timing:
+            raise SystemExit(
+                f"--shared-gpu refuses timing modules ({', '.join(timing)}): a co-tenant on the "
+                f"card moves the number being measured. Keep the exclusive group for timing.")
+
+    # `--tests` is relative to the probe's --subdir (studio/backend by default),
+    # so passing a repo-root path silently doubles the prefix, selects nothing,
+    # and burns a run to reach INCONCLUSIVE. Caught here rather than explained.
+    if args.probe.endswith("pytest_probe.py"):
+        bad = [t for t in args.tests if t.startswith(PYTEST_SUBDIR + "/")]
+        if bad:
+            raise SystemExit(
+                f"--tests is relative to the probe's --subdir ({PYTEST_SUBDIR}), so "
+                f"{bad[0]!r} resolves to {PYTEST_SUBDIR}/{bad[0]} and matches nothing. "
+                f"Drop the prefix: {bad[0][len(PYTEST_SUBDIR) + 1:]!r}")
+
+
+def render(args, branch: str) -> str:
+    """One target's workflow text, from the template, with every flag applied."""
+    template = ROOT / "templates" / ("workflow_windows.yml" if args.windows else "workflow.yml")
+
+    # The Windows template has ONE Differential step serving whatever probe was
+    # chosen, so the pytest probe's `--tests` and a custom probe's args cannot both
+    # be spliced in blindly: passing `--tests` to a probe that has no such flag
+    # fails at argparse, inside the job, for nothing.
+    if args.probe.endswith("pytest_probe.py"):
+        diff_args = "-- --tests " + " ".join(args.tests)
+        if args.probe_args:
+            diff_args += " " + args.probe_args
+    else:
+        # differential.py collects probe args as a REMAINDER: without `--` it rejects them.
+        diff_args = ("-- " + args.probe_args) if args.probe_args.strip() else ""
+
+    upstream = _upstream_url(args.repo)
+    text = template.read_text(encoding = "utf-8")
+    text = (text
+            .replace("__DIFF_ARGS__", diff_args)
+            .replace("__PR__", str(args.pr))
+            .replace("__BRANCH__", branch)
+            .replace("__MERGED__", "1" if args.merged else "0")
+            .replace("__PATCH_BASE__", args.patch_base or "")
+            .replace("__PATCH_FILE__", f"amd_ci/patches/{args.patch.name}" if args.patch else "")
+            .replace("__PATCH_SHA256__", hashlib.sha256(args.patch.read_bytes()).hexdigest() if args.patch else "")
+            .replace("__TESTS__", " ".join(args.tests))
+            .replace("__PROBE__", args.probe)
+            .replace("__CRITERIA__", args.criteria)
+            .replace("__PROBE_ARGS__", args.probe_args)
+            .replace('UPSTREAM: "https://github.com/unslothai/unsloth"', f'UPSTREAM: "{upstream}"'))
+    if f'UPSTREAM: "{upstream}"' not in text:
+        raise SystemExit("template has no UPSTREAM line to point at --repo")
+    if args.no_studio:
+        if args.windows:
+            raise SystemExit("--no-studio applies to the Linux GPU job; the Windows template installs no Studio")
+        start = text.find("      - name: Environment and real gate\n")
+        end = text.find("      - name: Differential\n", start)
+        if start < 0 or end < 0:
+            raise SystemExit("template has no `Environment and real gate` step to replace")
+        step = (
+            "      - name: Environment and host gate (no Studio)\n"
+            "        run: |\n"
+            "          set -euo pipefail\n"
+            "          echo \"AMD_CI_PY=$(command -v python3)\" >> \"$GITHUB_ENV\"\n"
+            "          # No torch here, so rocm/gpu read UNDETERMINED: the criteria gates prove the GPU ran.\n"
+            "          python3 \"$GITHUB_WORKSPACE/amd_ci/lib/gate.py\" --no-torch --out \"$AMD_CI_WORK/out/host.json\"\n"
+            "\n")
+        text = text[:start] + step + text[end:]
+        # No torch in this job by design: lint E109 reads the declaration instead of demanding a torch install.
+        head, sep, gpu_job = text.partition("  gpu:")
+        if sep and "\n    env:\n" in gpu_job:
+            gpu_job = gpu_job.replace("\n    env:\n", "\n    env:\n      AMD_CI_NO_TORCH: \"1\"\n", 1)
+            text = head + sep + gpu_job
+
+    if args.no_setup_check and not args.windows:
+        start = text.find("      - name: AMD setup check (bf16, unsloth)\n")
+        if start >= 0:
+            end = text.find("      - name: ", start + 10)
+            text = text[:start] + text[end:]
+
+    if args.spoof_devices:
+        if args.no_gpu:
+            raise SystemExit("--spoof-devices needs the GPU job; drop --no-gpu")
+        # Inserted AFTER the gate step, so the gate still measures the real host, and
+        # before Differential, so the probe and everything it spawns inherit it.
+        #
+        # Into the GPU JOB specifically. The template has a Differential step in both
+        # the suites and gpu jobs, and a plain replace(..., 1) lands on the suites one
+        # -- which --no-suites then deletes, so the flag silently did nothing and lint
+        # reported the workflow clean. Split on the job header first, and assert.
+        anchor = "      - name: Differential\n"
+        head, sep, gpu_job = text.partition("  gpu:")
+        if not sep or anchor not in gpu_job:
+            raise SystemExit("template has no Differential step in the gpu job")
+        step = (
+            "      - name: Present extra HIP devices\n"
+            "        run: |\n"
+            "          set -euo pipefail\n"
+            "          \"$AMD_CI_PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/device_multiplier.py\" \\\n"
+            f"            --build-into \"$AMD_CI_WORK/shim\" --extra {args.spoof_devices} --github-env\n"
+            "\n")
+        gpu_job = gpu_job.replace(anchor, step + anchor, 1)
+        text = head + sep + gpu_job
+        if "device_multiplier.py" not in text:
+            raise SystemExit("failed to insert the device multiplier step")
+
+    if args.spoof_nvidia:
+        if args.no_gpu and not args.windows:
+            raise SystemExit("--spoof-nvidia needs the GPU job; drop --no-gpu")
+        # After the gate (it measures the real host) and immediately before the
+        # Differential step of the job that measures: the gpu job on Linux, the one
+        # windows job on Windows. Same partition-and-assert as --spoof-devices.
+        anchor = "      - name: Differential\n"
+        job = "  windows:" if args.windows else "  gpu:"
+        head, sep, tail = text.partition(job)
+        if not sep or anchor not in tail:
+            raise SystemExit(f"template has no Differential step in the{job.rstrip(':')} job")
+        if args.windows:
+            step = (
+                "      - name: Present the GPU as NVIDIA\n"
+                "        run: |\n"
+                "          $ErrorActionPreference = \"Continue\"\n"
+                "          & $env:AMD_CI_PY \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\nvidia_identity.py\" `\n"
+                "            --build-into \"$env:AMD_CI_WORK\\nvidia\" --github-env\n"
+                "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+                "\n")
+        else:
+            step = (
+                "      - name: Present the GPU as NVIDIA\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                "          \"$AMD_CI_PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/nvidia_identity.py\" \\\n"
+                "            --build-into \"$AMD_CI_WORK/nvidia\" --github-env\n"
+                "\n")
+        text = head + sep + tail.replace(anchor, step + anchor, 1)
+        if "nvidia_identity.py" not in text:
+            raise SystemExit("failed to insert the NVIDIA identity step")
+
+    if args.windows:
+        # Before the venv is (re)built: a cancelled earlier run can leave python processes under the runner's
+        # temp dir holding the venv's python.exe, its DLLs (MIOpen.dll: WinError 5 on the reinstall) or gloo ports.
+        anchor = '          & $env:AMD_CI_PY -m venv "$env:AMD_CI_WORK\\venv"\n'
+        if anchor not in text:
+            raise SystemExit("Windows template has no venv line in the Test environment step")
+        step = (
+            "          # One job runs per runner: stop orphans of a cancelled earlier run (bounded to the work dirs).\n"
+            "          & \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\windows_preclean.ps1\"\n")
+        text = text.replace(anchor, step + anchor, 1)
+
+    if args.windows_rocm_torch:
+        anchor = '          Add-Content -Path $env:GITHUB_ENV -Value "AMD_CI_PY=$py"\n'
+        if anchor not in text:
+            raise SystemExit("Windows template has no AMD_CI_PY line in the Test environment step")
+        specs = " ".join(f'"{s}"' for s in args.windows_rocm_torch.split())
+        step = (
+            "          # --windows-rocm-torch: ROCm torch from AMD's multi-arch index, then the gate WITH torch.\n"
+            "          # The gate exits 1 when HIP / gfx1151 is absent: a box without ROCm torch fails, never skips.\n"
+            "          # PyPI as the extra index serves torch's plain dependencies (sympy, filelock, ...); the\n"
+            "          # `+rocm` local versions pinned here exist only on AMD's index, so PyPI cannot win torch.\n"
+            f"          & $py -m pip install -q --index-url https://repo.amd.com/rocm/whl-multi-arch/ "
+            f"--extra-index-url https://pypi.org/simple {specs}\n"
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            + WINDOWS_TORCH_TAIL.replace("__UNSLOTH__", "optional"))
+        text = text.replace(anchor, step + anchor, 1)
+
+    if args.windows_studio:
+        anchor = "      - name: Test environment\n"
+        start = text.find(anchor)
+        nxt = re.search(r"(?m)^      - ", text[start + len(anchor):]) if start >= 0 else None
+        if start < 0 or nxt is None:
+            raise SystemExit("Windows template has no Test environment step to replace")
+        # Only that step: a step inserted after it (the NVIDIA identity) stays.
+        end = start + len(anchor) + nxt.start()
+        text = text[:start] + WINDOWS_STUDIO_STEP + WINDOWS_TORCH_TAIL.replace("__UNSLOTH__", "required") \
+            + "          & $py -m pip install -q pytest pytest-asyncio pytest-timeout\n" \
+            + "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n" \
+            + "          Add-Content -Path $env:GITHUB_ENV -Value \"AMD_CI_PY=$py\"\n\n" + text[end:]
+
+    if args.windows and (args.windows_rocm_torch or args.windows_studio):
+        # The template declares its plain venv torch-free for lint E109; this one has ROCm torch.
+        decl = re.compile(r"    env:\n(?:      #[^\n]*\n)*      AMD_CI_NO_TORCH: \"1\"\n")
+        if not decl.search(text):
+            raise SystemExit("Windows template has no AMD_CI_NO_TORCH declaration to drop")
+        text = decl.sub("", text, count = 1)
+
+    if args.timeout_minutes:
+        job = "  windows:" if args.windows else "  gpu:"
+        head, sep, tail = text.partition(job)
+        if not sep or "    timeout-minutes: 120\n" not in tail:
+            raise SystemExit(f"template has no timeout-minutes in the{job.rstrip(':')} job")
+        text = head + sep + tail.replace("    timeout-minutes: 120\n",
+                                         f"    timeout-minutes: {args.timeout_minutes}\n", 1)
+
+    if args.shared_gpu:
+        text = shared_gpu_job(text)
+
+    if args.no_gpu:
+        text = text.split("  gpu:")[0].rstrip() + "\n"
+    if args.no_suites:
+        head, _, tail = text.partition("  suites:")
+        text = head + "  gpu:" + tail.partition("  gpu:")[2]
+
+    return text
+
+
+# ---------------------------------------------------------------------------------------------------
+# Several targets in one workflow.
+#
+# Deliberately NOT a strategy.matrix: (1) a matrix whose legs join the shared GPU concurrency group
+# evicts its own third leg (one runner + one waiter per group); (2) `runs-on: ${{ matrix.os }}` hides
+# the OS from lint (E106) and from push_queue's OS detection; (3) a timing probe named in
+# matrix.include escapes E108; (4) GitHub names matrix jobs "<name> (<values>)", which push_queue's
+# job-name matching missed. Literal jobs, one per target, have none of these: every job carries its
+# own runs-on, name, env and artifact. Exclusive Linux GPU work is not unrolled into jobs at all: ONE
+# `gpu_batch` job takes the group once and runs every target's differential serially.
+
+_JOB_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\n", re.M)
+
+
+def split_jobs(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """(everything up to and including `jobs:`, [(job key, job block text)])."""
+    head, sep, body = text.partition("\njobs:\n")
+    if not sep:
+        raise SystemExit("template has no `jobs:`")
+    marks = list(_JOB_RE.finditer(body))
+    jobs = [(m.group(1), body[m.start():(marks[i + 1].start() if i + 1 < len(marks) else len(body))])
+            for i, m in enumerate(marks)]
+    return head + sep + body[:marks[0].start() if marks else len(body)], jobs
+
+
+def split_steps(block: str) -> tuple[str, list[str]]:
+    """(job header up to and including `    steps:`, [step texts])."""
+    head, sep, body = block.partition("    steps:\n")
+    if not sep:
+        raise SystemExit("job has no steps")
+    parts = re.split(r"(?m)^(?=      - )", body)
+    lead, steps = parts[0], parts[1:]
+    return head + sep + lead, steps
+
+
+def _step_name(step: str) -> str:
+    m = re.match(r"      - (?:name: (.*)|uses: (.*))", step)
+    return (m.group(1) or m.group(2) or "").strip() if m else ""
+
+
+def _target_env(text: str) -> dict[str, str]:
+    import yaml  # noqa: PLC0415
+    env = (yaml.safe_load(text) or {}).get("env") or {}
+    return {k: str(env.get(k, "")) for k in TARGET_ENV}
+
+
+def _env_lines(env: dict[str, str], indent: int) -> str:
+    pad = " " * indent
+    return "".join(f"{pad}{k}: {json.dumps(v)}\n" for k, v in env.items())
+
+
+def _with_job_env(block: str, env: dict[str, str]) -> str:
+    """Add `env` to a job (merging into its own env: block when it has one)."""
+    if "\n    env:\n" in block.split("    steps:\n", 1)[0]:
+        return block.replace("\n    env:\n", "\n    env:\n" + _env_lines(env, 6), 1)
+    return block.replace("    steps:\n", "    env:\n" + _env_lines(env, 6) + "    steps:\n", 1)
+
+
+def _with_step_env(step: str, env: dict[str, str]) -> str:
+    first, nl, rest = step.partition("\n")
+    if re.search(r"(?m)^        env:\n", rest):
+        return first + nl + re.sub(r"(?m)^        env:\n", lambda m: m.group(0) + _env_lines(env, 10), rest, count = 1)
+    return first + nl + "        env:\n" + _env_lines(env, 10) + rest
+
+
+def _rename_job(block: str, key: str, label: str, pr) -> str:
+    block = re.sub(r"^  [A-Za-z0-9_-]+:\n", f"  {key}:\n", block, count = 1)
+    block = re.sub(r'(?m)^(    name: ")', rf"\g<1>[{label}] ", block, count = 1)
+    # Preamble work-root names and artifact names stay unique per target.
+    block = re.sub(r'(preamble\.(?:sh|ps1)[^\n]*?")pr' + str(pr) + r"-", rf"\g<1>{label}-pr{pr}-", block)
+    block = re.sub(r"(?m)^(          name: )pr" + str(pr) + r"-", rf"\g<1>{label}-pr{pr}-", block)
+    return block
+
+
+# Names the batch job's work root already uses; a target label must not shadow them.
+RESERVED_LABELS = {"out", "targets", "home", "studio", "bin", "src", "tmp", "shim", "nvidia", "states", "repo", "batch"}
+
+
+def _batch_paths(step: str, label: str) -> str:
+    """Point one target's state / out paths at its own dirs: checkouts under targets/<label> (outside
+    the uploaded out/), verdicts under out/<label>/. Shared setup reads $AMD_CI_BOOTSTRAP, the first
+    target whose states resolved."""
+    return (step
+            .replace('--root "$AMD_CI_WORK" ', f'--root "$AMD_CI_WORK/targets/{label}" ')
+            .replace("$AMD_CI_WORK/out/states.json", f"$AMD_CI_WORK/out/{label}/states.json")
+            .replace("$AMD_CI_WORK/out/gpu", f"$AMD_CI_WORK/out/{label}/gpu"))
+
+
+def _bootstrap_paths(step: str) -> str:
+    return (step
+            .replace("$AMD_CI_WORK/states/head", "$AMD_CI_BOOTSTRAP/states/head")
+            .replace("$AMD_CI_WORK/states/base", "$AMD_CI_BOOTSTRAP/states/base"))
+
+
+def _add_step_keys(step: str, keys: str) -> str:
+    first, nl, rest = step.partition("\n")
+    return first + nl + keys + rest
+
+
+def gpu_batch_job(targets: list, texts: list[str]) -> str:
+    """ONE exclusive job for every target: the group is taken once, the environment is installed once
+    (from the first target whose states resolved), and each target's states + differential run serially.
+
+    A target's Resolve step may fail on its own (`continue-on-error`): its Differential is skipped and
+    the batch summary reports it MISSING (exit 1). Shared setup failing skips every Differential (they
+    require `steps.setup_ready`), so nothing is measured on a broken environment; the summary still runs
+    and fails on the missing verdicts."""
+    blocks = [dict(split_jobs(t)[1])["gpu"] for t in texts]
+    header, steps0 = split_steps(blocks[0])
+    labels = ", ".join(f"{a.label} PR {a.pr}" for a in targets)
+    header = re.sub(r"^  gpu:\n", "  gpu_batch:\n", header, count = 1)
+    kind = "shared GPU" if "AMD_CI_SHARED_GPU" in header else "exclusive"
+    header = re.sub(r'(?m)^    name: ".*"$', f'    name: "GPU measurement ({kind}), batch of {len(targets)}, {labels}"',
+                    header, count = 1)
+    # Each target keeps the single-target budget, up to the 6 h a self-hosted job may run.
+    header = re.sub(r"(?m)^    timeout-minutes: (\d+)$",
+                    lambda m: f"    timeout-minutes: {min(360, int(m.group(1)) * len(targets))}", header, count = 1)
+    out = [header]
+    by_name = [{_step_name(st): st for st in split_steps(b)[1]} for b in blocks]
+    ids = {a.label: f"resolve_{k}" for k, a in enumerate(targets, 1)}
+    ready_added = False
+    for st in steps0:
+        name = _step_name(st)
+        if name == "Preamble":
+            out.append(re.sub(r'preamble\.sh "[^"]*"', 'preamble.sh "batch-gpu"', st))
+        elif name == "Resolve states":
+            for a, text, named in zip(targets, texts, by_name):
+                one = _batch_paths(named["Resolve states"], a.label)
+                one = one.replace("      - name: Resolve states\n", f"      - name: Resolve states ({a.label}, PR {a.pr})\n"
+                                  f"        id: {ids[a.label]}\n"
+                                  "        if: ${{ !cancelled() }}\n"
+                                  "        continue-on-error: true\n", 1)
+                out.append(_with_step_env(one, _target_env(text)))
+            env = "".join(f"          RESOLVED_{k}: ${{{{ steps.{ids[a.label]}.outcome }}}}\n"
+                          for k, a in enumerate(targets, 1))
+            loop = "".join(f"          pick {a.label} \"$RESOLVED_{k}\"\n" for k, a in enumerate(targets, 1))
+            out.append("      - name: Select the setup checkout (first target that resolved)\n"
+                       "        env:\n" + env +
+                       "        run: |\n"
+                       "          set -euo pipefail\n"
+                       "          pick() {\n"
+                       "            if [ \"$2\" = success ] && [ -s \"$AMD_CI_WORK/out/$1/states.json\" ]; then\n"
+                       "              echo \"setup checkout: $1\"\n"
+                       "              echo \"AMD_CI_BOOTSTRAP=$AMD_CI_WORK/targets/$1\" >> \"$GITHUB_ENV\"\n"
+                       "              exit 0\n"
+                       "            fi\n"
+                       "          }\n" + loop +
+                       "          echo \"FATAL: no target's states resolved\"\n"
+                       "          exit 1\n\n")
+        elif name == "Differential":
+            if not ready_added:
+                out.append("      - name: Shared setup ready\n        id: setup_ready\n        run: \"true\"\n\n")
+                ready_added = True
+            for a, named in zip(targets, by_name):
+                one = _batch_paths(named["Differential"], a.label)
+                one = one.replace("      - name: Differential\n", f"      - name: Differential ({a.label}, PR {a.pr})\n"
+                                  "        if: ${{ !cancelled() && steps.setup_ready.outcome == 'success' && "
+                                  f"steps.{ids[a.label]}.outcome == 'success' }}}}\n", 1)
+                # Whatever the previous target left running is stopped before this one measures.
+                one = one.replace("          set +e\n", "          set +e\n          python3 \"$GITHUB_WORKSPACE/amd_ci/lib/cleanup.py\" "
+                                  "--root \"$AMD_CI_WORK\"\n", 1)
+                out.append(one)
+            out.append("      - name: Batch summary (one verdict per target)\n"
+                       "        if: ${{ !cancelled() }}\n"
+                       "        run: |\n"
+                       "          set +e\n"
+                       "          python3 \"$GITHUB_WORKSPACE/amd_ci/lib/batch_summary.py\" --out-root \"$AMD_CI_WORK/out\" --kind gpu \\\n"
+                       "            " + " ".join(f"{a.label}={a.pr}" for a in targets) + "\n\n")
+        elif name.startswith("uses: actions/upload-artifact") or name.startswith("actions/upload-artifact"):
+            out.append(re.sub(r"(?m)^(          name: ).*$", r"\g<1>batch-gpu", st, count = 1))
+        else:
+            out.append(_bootstrap_paths(st))
+    if not ready_added:
+        raise SystemExit("gpu job has no Differential step to batch")
+    return "".join(out)
+
+
+def compose(targets: list, texts: list[str], branch: str) -> str:
+    """One workflow covering every target (see the section comment above)."""
+    a0 = targets[0]
+    head, _ = split_jobs(texts[0])
+    # The per-PR env moves onto each job (or each batch step); the workflow-level block keeps no target's values.
+    head = re.sub(r'(?m)^  (?:' + "|".join(TARGET_ENV) + r'): .*\n', "", head)
+    head = re.sub(r"(?m)^  # (?:Set to \"1\" for a PR already merged|Set by scaffold\.py --patch).*\n", "", head)
+    head = re.sub(r"(?m)^env:\n(?=\n|jobs:)", "", head)
+    prs = ", ".join(str(a.pr) for a in targets)
+    head = re.sub(r'(?m)^name: ".*"$', f'name: "AMD CI{" (Windows)" if a0.windows else ""}: validate PRs {prs} '
+                  f'({len(targets)} targets)"', head, count = 1)
+    head = head.replace("jobs:\n", "# Generated by scaffold.py with several targets: one verdict per target, from its own\n"
+                                   "# job (or its own steps of the gpu_batch job), artifact and out/<label>/ dir.\n\njobs:\n", 1)
+    jobs: list[str] = []
+    exclusive_batch = (not a0.windows and not a0.no_gpu and (not a0.shared_gpu or a0.one_job))
+    for a, text in zip(targets, texts):
+        env = _target_env(text)
+        for key, block in split_jobs(text)[1]:
+            if key == "linux-control":
+                if a is a0:
+                    jobs.append(block)
+                continue
+            if key == "gpu" and exclusive_batch:
+                continue
+            jobs.append(_with_job_env(_rename_job(block, f"{key}_{a.label}", a.label, a.pr), env))
+    if exclusive_batch:
+        jobs.append(gpu_batch_job(targets, texts))
+    return head + "".join(j if j.endswith("\n\n") else j.rstrip("\n") + "\n\n" for j in jobs).rstrip("\n") + "\n"
+
+
+def manifest(args, targets: list, branch: str, mode: str) -> dict:
+    """amd_ci_batch.json: what push_queue needs to fold this branch's targets into a packed batch."""
+    defaults = build_parser()
+    globals_argv: list[str] = []
+    for action in defaults._actions:
+        dest = action.dest
+        if dest in ("help", "out", "branch", "batch", "overlay") or dest in TARGET_KEYS:
+            continue
+        val = getattr(args, dest, None)
+        if val == action.default or val in (None, False, [], ""):
+            continue
+        flag = action.option_strings[-1] if action.option_strings else None
+        if not flag:
+            continue
+        if isinstance(val, bool):
+            globals_argv.append(flag)
+        else:
+            globals_argv += [flag, str(val)]
+    shipped = all((ROOT.parent / m).is_file() and (ROOT.parent / m).resolve().is_relative_to(ROOT)
+                  for a in targets for m in (a.probe, a.criteria))
+    return {
+        "version": 1, "branch": branch, "os": "windows" if args.windows else "linux", "mode": mode,
+        "globals_argv": globals_argv,
+        "packable": bool(not args.windows and mode == "exclusive" and not args.overlay and shipped),
+        "targets": [{"label": a.label, "pr": a.pr, "repo": a.repo, "tests": list(a.tests), "probe": a.probe,
+                     "criteria": a.criteria, "probe_args": a.probe_args, "merged": bool(a.merged),
+                     "patch": f"amd_ci/patches/{a.patch.name}" if a.patch else None,
+                     "patch_base": a.patch_base} for a in targets],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    raw = load_targets(args)
+    targets = [target_args(args, t, i) for i, t in enumerate(raw, 1)]
+    labels = [a.label for a in targets]
+    if len(set(labels)) != len(labels):
+        raise SystemExit(f"target labels must be unique, got {labels}")
+    multi = len(targets) > 1
+    branch = args.branch or (f"amd-ci-pr{targets[0].pr}" if not multi else
+                             "amd-ci-batch-" + "-".join(str(a.pr) for a in targets)[:60])
+    for a in targets:
+        validate(a)
+    if args.one_job and (args.windows or not args.shared_gpu):
+        raise SystemExit("--one-job applies to Linux --shared-gpu batches (exclusive Linux batches are one job already)")
+    if multi and (args.spoof_devices or args.spoof_nvidia) and args.windows:
+        raise SystemExit("spoof flags with several Windows targets are not supported; scaffold them one by one")
+    patches = [a.patch.name for a in targets if a.patch]
+    if len(set(patches)) != len(patches):
+        raise SystemExit(f"two targets carry a patch of the same file name {patches}; rename one")
+    out = args.out
+
+    # Scaffolding writes a workflow, so it must be impossible to aim it at an
+    # existing repository's CI. Adding a workflow to a checkout that already has
+    # them is the self-propagation shape the repo's semgrep rules exist to catch,
+    # and this tool has no reason to do it: it builds a fresh throwaway branch
+    # directory. Refuse anything else.
+    existing = out / ".github" / "workflows"
+    if existing.is_dir() and any(existing.iterdir()):
+        raise SystemExit(
+            f"refusing to scaffold into {existing}: it already contains workflows. "
+            f"Point --out at a new directory; this tool creates a throwaway CI branch, "
+            f"it does not add workflows to an existing repo.")
+    if (out / ".git").exists() and (out / ".github" / "workflows").is_dir():
+        raise SystemExit(f"refusing to scaffold into the existing git repo at {out}")
+
+    for d in args.overlay:
+        if not d.is_dir():
+            raise SystemExit(f"--overlay {d}: not a directory")
+
+    texts = [render(a, branch) for a in targets]
+    text = compose(targets, texts, branch) if multi else texts[0]
+
+    out.mkdir(parents = True, exist_ok = True)
+
+    # The toolkit has to travel with the branch: the runner checks out this
+    # branch and nothing else.
+    dest = out / "amd_ci"
+    kept = refresh_toolkit(dest)
+    if kept:
+        print(f"kept {len(kept)} file(s) already in {dest} that the toolkit does not ship: "
+              + ", ".join(kept[:8]) + (" ..." if len(kept) > 8 else ""))
+    for d in args.overlay:
+        shutil.copytree(d, dest, dirs_exist_ok = True, ignore = shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for a in targets:
+        if a.patch:
+            (dest / "patches").mkdir(exist_ok = True)
+            shutil.copy(a.patch, dest / "patches" / a.patch.name)
+    # The Windows runner's git converts LF to CRLF on checkout (core.autocrlf), which corrupts a
+    # --patch (it no longer applies) and every byte compared against the PR's own files. The branch
+    # is generated and holds nothing that wants CRLF, so it is checked out byte for byte everywhere.
+    (out / ".gitattributes").write_text("* -text\n", encoding = "utf-8")
+    for a in targets:
+        for m in (a.probe, a.criteria):
+            if not (out / m).is_file():
+                print(f"note: {m} is not in {out} yet; add it (or pass --overlay) before pushing. "
+                      f"push_queue.py refuses a branch whose workflow runs a file it does not carry.")
+
+    wf_dir = out / ".github" / "workflows"
+    wf_dir.mkdir(parents = True, exist_ok = True)
+    wf = wf_dir / f"{branch}.yml"
+    wf.write_text(text, encoding = "utf-8")
+    (out / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding = "utf-8")
+    mode = "exclusive" if re.search(r"(?m)^\s*group:\s*amd-ci-gfx1151-gpu(?:-windows)?\s*$", text) else "shared"
+    (out / "amd_ci_batch.json").write_text(json.dumps(manifest(args, targets, branch, mode), indent = 1),
+                                           encoding = "utf-8")
+
+    print(f"wrote {wf}" + (f" ({len(targets)} targets: " + ", ".join(f"{a.label}=PR {a.pr}" for a in targets) + ")"
+                           if multi else ""))
+    rc = subprocess.run([sys.executable, str(ROOT / "lib" / "lint_workflow.py"), str(wf)]).returncode
+    if rc != 0:
+        print("\nlint found error-level problems; fix them before pushing")
+        return rc
+
+    what = f"PR {targets[0].pr}" if not multi else "PRs " + ", ".join(str(a.pr) for a in targets)
+    print(f"""
+next (queued: waits its turn instead of evicting another branch's GPU job):
+  python {ROOT / "push_queue.py"} submit --dir {out} --branch {branch}
+
+or push directly, skipping the queue:
+  cd {out} && git init -q && git checkout -q -b {branch}
+  git add -A && git commit -q -m "Validate {what} on gfx1151"
+  git remote add ooba https://github.com/oobabooga/unsloth.git
+  git push -q ooba HEAD:refs/heads/{branch}
+""")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
