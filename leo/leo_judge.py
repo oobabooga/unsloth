@@ -55,6 +55,7 @@ def main():
     tbo = load(os.path.join(O, "tbo", "tbo.jsonl"))
     rows = load(os.path.join(O, "serve", "rows.jsonl"))
     heads = [h for h in ("p345", "pall", "p321") if h in built or any(r["bin"] == h for r in rows)]
+    built_tbl = dict(built)
     md = ["# %s (%s)" % (ns.title, ns.os), "", "Trees (git write-tree after git apply, vs leo/TREES):", ""] + ["    " + t for t in trees] + [""]
     md += ["## Build", "", "| tree | built |", "|---|---|"] + ["| %s | %s |" % (k, "OK" if v else "FAILED") for k, v in built.items()] + [""]
     res = {}
@@ -68,6 +69,8 @@ def main():
             (bad if built.get("base") else unk)[h].append("head build FAILED")
         if h not in built:
             unk[h].append("no build record")
+        if built.get(h + "h"):
+            notes[h].append("the PR alone does not build here; the checks below ran on %sh = the PR + leo/hipfix.patch (hip.h: #define cudaDriverGetVersion hipDriverGetVersion), a test-only fix" % h)
     # tbo
     if tbo:
         md += ["## test-backend-ops -b ROCm0", "", "| tree | op | rc | OK | FAIL | not supported | FAIL ids |", "|---|---|---|---|---|---|---|"]
