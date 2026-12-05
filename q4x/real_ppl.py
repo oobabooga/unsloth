@@ -53,14 +53,27 @@ def greedy(model, tok_ids):
 
 def main():
     mode = sys.argv[1]
-    if mode == "ref":
+    if mode == "ids":
         repo, out = sys.argv[2], sys.argv[3]
-        from transformers import AutoTokenizer, AutoModelForImageTextToText
+        from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(repo, subfolder = "tokenizer-compat")
         ids = text_ids(tok)
         prompt = tok(PROMPT, return_tensors = "pt", add_special_tokens = False).input_ids[0]
+        torch.save({"ids": ids, "prompt": prompt}, out)
+        print("IDS", ids.numel(), prompt.numel(), flush = True)
+        return
+    if mode == "ref":
+        # Stock transformers, bnb NF4 like Unsloth's 4-bit (bf16 does not fit next to the page cache here).
+        repo, ids_path, out = sys.argv[2], sys.argv[3], sys.argv[4]
+        from transformers import AutoTokenizer, AutoModelForImageTextToText, BitsAndBytesConfig
+        tok = AutoTokenizer.from_pretrained(repo, subfolder = "tokenizer-compat")
+        I = torch.load(ids_path)
+        ids, prompt = I["ids"], I["prompt"]
         t0 = time.time()
-        m = AutoModelForImageTextToText.from_pretrained(repo, dtype = torch.bfloat16, device_map = DEV).eval()
+        q = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = True,
+                               bnb_4bit_compute_dtype = torch.bfloat16)
+        m = AutoModelForImageTextToText.from_pretrained(repo, dtype = torch.bfloat16, device_map = DEV,
+                                                        quantization_config = q).eval()
         print("REF loaded", round(time.time() - t0), "s", flush = True)
         nll, am = score(chunked_logits(m, ids), ids)
         g = greedy(m, prompt)
@@ -74,15 +87,17 @@ def main():
     ap.add_argument("mode"); ap.add_argument("name"); ap.add_argument("ref"); ap.add_argument("out")
     ap.add_argument("--model", required = True); ap.add_argument("--gguf-file", default = "")
     ap.add_argument("--load", default = "4bit"); ap.add_argument("--api", default = "fm")
+    ap.add_argument("--ids", required = True)
     a = ap.parse_args()
     os.environ.setdefault("UNSLOTH_RETURN_LOGITS", "1")
     import unsloth  # noqa: F401
     from unsloth import FastModel, FastLanguageModel
     import unsloth_zoo
-    R = torch.load(a.ref)
-    ids, prompt = R["ids"], R["prompt"]
-    res = {"name": a.name, "zoo": unsloth_zoo.__file__, "unsloth": unsloth.__file__, "ref_ppl": R["ppl"],
-           "ref_greedy_text": R["greedy_text"]}
+    I = torch.load(a.ids)
+    ids, prompt = I["ids"], I["prompt"]
+    R = torch.load(a.ref) if os.path.exists(a.ref) else None
+    res = {"name": a.name, "zoo": unsloth_zoo.__file__, "unsloth": unsloth.__file__,
+           "ref_ppl": R["ppl"] if R else None, "ref_greedy_text": R["greedy_text"] if R else None}
     kw = dict(max_seq_length = T_TOKENS + 64)
     if a.load == "4bit":
         kw["load_in_4bit"] = True
@@ -98,8 +113,10 @@ def main():
 
     def put(prefix, nll, am):
         res[f"{prefix}_ppl"] = math.exp(float(nll.mean()))
-        res[f"{prefix}_top1_agree"] = float((am == R["argmax"]).float().mean())
-        res[f"{prefix}_nll_absdiff_vs_ref"] = float((nll - R["nll"]).abs().mean())
+        torch.save({"nll": nll, "argmax": am}, a.out.replace(".json", f"_{prefix}.pt"))
+        if R is not None:
+            res[f"{prefix}_top1_agree"] = float((am == R["argmax"]).float().mean())
+            res[f"{prefix}_nll_absdiff_vs_ref"] = float((nll - R["nll"]).abs().mean())
 
     model.eval()
     try:
@@ -109,7 +126,9 @@ def main():
         res["eval_error"] = f"{type(e).__name__}: {str(e)[:400]}"
     try:
         g = greedy(model, prompt)
-        res["greedy_match_prefix"] = int(next((i for i, (x, y) in enumerate(zip(g.tolist(), R["greedy"].tolist())) if x != y), min(len(g), len(R["greedy"]))))
+        res["greedy_ids"] = g.tolist()
+        if R is not None:
+            res["greedy_match_prefix"] = int(next((i for i, (x, y) in enumerate(zip(g.tolist(), R["greedy"].tolist())) if x != y), min(len(g), len(R["greedy"]))))
         res["greedy_text"] = (getattr(tok, "tokenizer", tok)).decode(g)
     except Exception as e:
         res["greedy_error"] = f"{type(e).__name__}: {str(e)[:400]}"
