@@ -47,7 +47,7 @@ ENGAGE_KEYS = ("diffusion.speed", "transformer_quant", "W8A8", "rocm_compile", "
 
 
 def run_arm(tree: Path, fam: str, tag: str, load: dict, gen: dict, env_extra: dict, outdir: Path, hf_home: Path,
-            prompts: int, warmup: int, same_seed: bool = False, timeout: int = 3600) -> dict:
+            prompts: int, warmup: int, same_seed: bool = False, timeout: int = 1500) -> dict:
     backend = tree / "studio" / "backend"
     spec = FAMILIES[fam]
     cmd = [sys.executable, "-u", str(TOOLS / "arm.py"), "--root", str(backend), "--kind", spec["kind"],

@@ -483,7 +483,9 @@ def main():
         _mm0 = RDNA.w8a8_mm
 
         def _mm_counted(*x, **k):
-            eager_mm["n"] += 1
+            # eager calls only: a traced increment would guard every compiled graph on the counter's value
+            if not torch.compiler.is_compiling():
+                eager_mm["n"] += 1
             return _mm0(*x, **k)
 
         RDNA.w8a8_mm = _mm_counted
