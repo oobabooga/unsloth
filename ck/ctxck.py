@@ -103,17 +103,22 @@ def health(timeout_s, proc):
     return False
 
 
-def chat(messages, max_tokens, timeout=900):
-    """Streamed chat; returns dict(ttft, wall, content, timings) or raises."""
-    body = json.dumps({"messages": messages, "max_tokens": max_tokens, "temperature": 0, "seed": 1, "stream": True,
-                       "chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": True}).encode()
+def chat(messages, max_tokens, timeout=900, raw=None, thinking=False):
+    """Streamed chat (or raw /completion when raw is a prompt string: byte-exact append replay); dict(ttft, wall, content, timings)."""
+    if raw is not None:
+        body = json.dumps({"prompt": raw, "n_predict": max_tokens, "temperature": 0, "seed": 1, "stream": True, "cache_prompt": True}).encode()
+        path = "/completion"
+    else:
+        body = json.dumps({"messages": messages, "max_tokens": max_tokens, "temperature": 0, "seed": 1, "stream": True,
+                           "chat_template_kwargs": {"enable_thinking": bool(thinking)}, "cache_prompt": True}).encode()
+        path = "/v1/chat/completions"
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
     t0 = time.time()
-    c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+    c.request("POST", path, body, {"Content-Type": "application/json"})
     r = c.getresponse()
     if r.status != 200:
         raise RuntimeError("http %d %s" % (r.status, r.read()[:300]))
-    ttft, parts, tim = None, [], None
+    ttft, parts, tim, rparts = None, [], None, []
     buf = b""
     while True:
         ch = r.read1(65536) if hasattr(r, "read1") else r.read(1)
@@ -131,6 +136,10 @@ def chat(messages, max_tokens, timeout=900):
             j = json.loads(d)
             if "timings" in j:
                 tim = j["timings"]
+            if raw is not None and j.get("content"):
+                if ttft is None:
+                    ttft = time.time() - t0
+                parts.append(j["content"])
             for chc in j.get("choices") or []:
                 de = chc.get("delta") or {}
                 txt = (de.get("content") or "") + (de.get("reasoning_content") or "")
@@ -138,7 +147,8 @@ def chat(messages, max_tokens, timeout=900):
                     if ttft is None:
                         ttft = time.time() - t0
                     parts.append(de.get("content") or "")
-    return {"ttft": ttft, "wall": time.time() - t0, "content": "".join(parts), "timings": tim or {}}
+                    rparts.append(de.get("reasoning_content") or "")
+    return {"ttft": ttft, "wall": time.time() - t0, "content": "".join(parts), "reasoning": "".join(rparts), "timings": tim or {}}
 
 
 EV = {"ck_created": r"created context checkpoint", "ck_restored": r"restored context checkpoint",
@@ -164,7 +174,7 @@ def build_turns(text, n_turns, first_chars):
     return out
 
 
-def run_launch(name, server, args, env, turns, max_tokens, logdir, load_s):
+def run_launch(name, server, args, env, turns, max_tokens, logdir, load_s, replay="chat", thinking=False):
     os.makedirs(logdir, exist_ok=True)
     lp = os.path.join(logdir, name + ".txt")
     logf = open(lp, "wb")
@@ -198,12 +208,17 @@ def run_launch(name, server, args, env, turns, max_tokens, logdir, load_s):
         msgs = []
         for i, u in enumerate(turns):
             msgs.append({"role": "user", "content": u})
+            rawp = None
+            if replay == "raw":  # ChatML, the generated text appended verbatim: the next prompt extends the cache exactly
+                row.setdefault("_raw", "")
+                row["_raw"] += "<|im_start|>user\n" + u + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                rawp = row["_raw"]
             before = len(read_log())
             st_a = proc_stats(p.pid)
             smp = Sampler(p.pid); smp.start()
             tw = time.time()
             try:
-                res = chat(msgs, max_tokens)
+                res = chat(msgs, max_tokens, raw=rawp, thinking=thinking)
                 err = None
             except Exception as ex:  # crash or dropped connection
                 res, err = None, repr(ex)[:300]
@@ -233,7 +248,14 @@ def run_launch(name, server, args, env, turns, max_tokens, logdir, load_s):
             if not tm:
                 t["no_timings"] = True
             row["turns"].append(t)
-            msgs.append({"role": "assistant", "content": res["content"]})
+            am = {"role": "assistant", "content": res["content"]}
+            if replay == "chat_reasoning" and res.get("reasoning"):
+                am["reasoning_content"] = res["reasoning"]
+            t["reasoning_chars"] = len(res.get("reasoning") or "")
+            msgs.append(am)
+            if replay == "raw":
+                row["_raw"] += res["content"] + "<|im_end|>\n"
+        row.pop("_raw", None)
         full = read_log()
         row["ev_total"] = count_events(full)
         row["ck_lines"] = [l[:200] for l in full.splitlines() if re.search(r"checkpoint|re-processing|n_ctx_slot|spec|offloaded|model buffer size|fit", l, re.I)][:60]
@@ -290,7 +312,7 @@ def main():
                 args = [a.format(**vars_) for a in cfg["args"]] + list(aflags)
                 e = dict(env); e.update(cfg.get("env", {}))
                 log("CK launch", name)
-                row = run_launch(name, server, args, e, turns, cfg.get("max_tokens", plan.get("max_tokens", 200)), os.path.join(ns.out, "logs"), ns.load_s)
+                row = run_launch(name, server, args, e, turns, cfg.get("max_tokens", plan.get("max_tokens", 200)), os.path.join(ns.out, "logs"), ns.load_s, cfg.get("replay", "chat"), cfg.get("thinking", False))
                 row.update(cfg=cfg["name"], arm=an, rep=rep)
                 with open(os.path.join(ns.out, "res.jsonl"), "a", encoding="utf-8") as f:
                     f.write(json.dumps(row) + "\n")
