@@ -113,13 +113,10 @@ def linux_mtp():
 '''
 
 
-jobs = (win("wsA", "Windows ROCm 15-turn session, MTP 2, graphs on vs off (shared)", None, "q4,mmp", "orocm", q4dev_cmd("mtp2"), 230)
-        + win("wsB", "Windows ROCm 15-turn session, MTP off, graphs on vs off (shared)", None, "q4,mmp", "orocm", q4dev_cmd("nomtp"), 230)
-        + win("wmtp", "Windows MTP 0/1/2 decode, ROCm vs Vulkan prebuilt, 3 rotated reps (shared: one job per machine)", None, "q4",
-              "orocm,ovk", q4run_cmd("w_mtp.json", "--reps 3"), 200)
-        + win("wcr0", "Windows Vulkan 496K warmup crash, reporter config, box 1 (shared)", None, "q2,mmp", "ovk", q4run_cmd("w_crash2.json", "--rotate 0"), 150)
-        + win("wcr1", "Windows Vulkan 496K warmup crash, reporter config, box 2 (shared)", None, "q2,mmp", "ovk", q4run_cmd("w_crash2.json", "--rotate 5"), 150)
-        + linux_mtp())
+jobs = (win("wcr2", "Windows Vulkan 496K warmup crash, reporter config, Vulkan-visible pressure, box 1 (shared)", None, "q2,mmp", "ovk",
+            q4run_cmd("w_crash3.json", "--rotate 0"), 150)
+        + win("wcr3", "Windows Vulkan 496K warmup crash, reporter config, Vulkan-visible pressure, box 2 (shared)", None, "q2,mmp", "ovk",
+              q4run_cmd("w_crash3.json", "--rotate 3"), 150))
 head = f'''name: "AMD CI: Qwen4-35B-A3B RDNA items on gfx1151 ({BR})"
 
 # Hand-assembled from the amd_ci templates (r273 / llama268 shape): llama.cpp release binaries, not an unsloth PR, so no states.py.

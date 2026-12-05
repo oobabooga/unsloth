@@ -86,3 +86,15 @@ for rep in range(2):
             a["ballast_pre_leave_mib"] = pre
         crash.append(a)
 dump("w_crash2.json", crash)
+
+# ---- item 2, round 2: Vulkan-visible pressure (a second llama-server holding device memory), since the HIP ballast held only ~1 GB
+BAL = {"bal131k": ["-m", "{Q2}", "-ngl", "999", "-fa", "on", "-c", "131072", "-np", "1", "-ctk", "f16", "-ctv", "f16", "--spec-type", "none",
+                   "--load-mode", "none", "--no-warmup"],
+       "bal262k": ["-m", "{Q2}", "-ngl", "999", "-fa", "on", "-c", "262144", "-np", "1", "-ctk", "f16", "-ctv", "f16", "--spec-type", "none",
+                   "--load-mode", "none", "--no-warmup"]}
+crash3 = []
+for rep in range(3):
+    for bn in ("bal262k", "bal131k"):
+        crash3.append({"kind": "server", "name": "w_vk_c496_%s_r%d" % (bn, rep), "bin": "ovk", "args": studio(496384), "requests": LONG_REQ,
+                       "health_timeout": 1500, "group": "crash", "env": {}, "count": CNT, "ballast_server": BAL[bn]})
+dump("w_crash3.json", crash3)

@@ -128,12 +128,30 @@ def do_server(a, bindir, env, logf, port):
             pre_info = json.loads(line)
         except ValueError:
             pre_info = {"status": "FAILED", "line": line[:300]}
+    bsrv = None
+    if a.get("ballast_server"):
+        # a second llama-server from the same build holding device memory (Vulkan-visible pressure, unlike a HIP ballast)
+        bargv = [exe_path(bindir, "llama-server")] + a["ballast_server"] + ["--host", "127.0.0.1", "--port", str(port + 1)]
+        blog = open(logf + ".ballast.txt", "w", encoding="utf-8", errors="replace")
+        bsrv = subprocess.Popen(bargv, env=env, stdout=blog, stderr=subprocess.STDOUT)
+        bok = False
+        t_b = time.time()
+        while time.time() - t_b < 900 and bsrv.poll() is None:
+            try:
+                if http("http://127.0.0.1:%d/health" % (port + 1), timeout=5)[0] == 200:
+                    bok = True
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(2)
+        pre_info = {"status": "READY" if bok else "FAILED", "kind": "server", "rc": bsrv.poll()}
+        pre = None
     lf = open(logf, "w", encoding="utf-8", errors="replace")
     lf.write("$ " + " ".join(argv) + "\n")
     lf.flush()
     p = subprocess.Popen(argv, env=env, stdout=lf, stderr=subprocess.STDOUT)
     row = {"pid": p.pid, "healthy": False, "crashed": False, "rc": None, "requests": []}
-    if pre is not None:
+    if pre is not None or bsrv is not None:
         row["ballast_pre"] = pre_info
     deadline = t0 + a.get("health_timeout", 1500)
     base = "http://127.0.0.1:%d" % port
@@ -194,7 +212,7 @@ def do_server(a, bindir, env, logf, port):
             row["requests"].append(r)
             if p.poll() is not None:
                 break
-    for bp in (ballast, pre):
+    for bp in (ballast, pre, bsrv):
         if bp is not None:
             bp.kill()
             bp.wait(timeout=60)
