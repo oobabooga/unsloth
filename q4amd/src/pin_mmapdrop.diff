@@ -1,0 +1,73 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d5830c3..c7a7e69eba0 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1914,8 +1914,12 @@ bool llama_model_loader::load_all_data(
+                 auto & mmap_used = mmaps_used[weight->idx];
+                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
++                mapped_ranges.push_back({ weight->idx, weight->offs, n_size });
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++                if (use_mmap && !lazy.has(cur) && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer)) {
++                    device_ranges.push_back({ weight->idx, weight->offs, n_size });
++                }
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
+@@ -2051,6 +2055,35 @@ bool llama_model_loader::load_all_data(
+                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                 }
+             }
++
++            // The trim above only drops the bytes before the first and after the last tensor that stays in the mapping.
++            // With experts kept on the CPU (--n-cpu-moe, -ot exps=CPU, a --fit spill) most of the file lies between those, so the tensors already copied to a device would stay mapped.
++            // Those pages count as mapped, recently used memory, and the kernel keeps them over the host experts the CPU reads at every token.
++            // Unmap the whole pages inside each such tensor so the page cache can reclaim them first; pages shared with a tensor that stays mapped are kept.
++            // LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped.
++            const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
++            if (unmap_env == nullptr || atoi(unmap_env) != 0) {
++                size_t n_bytes = 0;
++                for (const auto & r : device_ranges) {
++                    const auto & mmap_used = mmaps_used.at(r.idx);
++                    // ranges outside [first, second) were unmapped by the trim above
++                    const size_t first = std::max(r.offs, mmap_used.first);
++                    const size_t last  = std::min(r.offs + r.size, mmap_used.second);
++                    // a tensor that stays mapped can read the same bytes (tied token_embd / output weights): keep those
++                    const bool shared = std::any_of(mapped_ranges.begin(), mapped_ranges.end(), [&](const device_range & m) {
++                        return m.idx == r.idx && m.offs < last && first < m.offs + m.size;
++                    });
++                    if (first < last && !shared) {
++                        mappings.at(r.idx)->unmap_fragment(first, last);
++                        n_bytes += last - first;
++                    }
++                }
++                if (n_bytes > 0) {
++                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied to a device (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
++                }
++            }
++            device_ranges.clear();
++            mapped_ranges.clear();
+         }
+         if (progress_callback) {
+             // Even though the model is done loading, we still honor
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db7395bcf..3df1984dab0 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -139,6 +139,15 @@ struct llama_model_loader {
+     size_t size_data = 0;
+     std::vector<std::pair<size_t, size_t>> mmaps_used;
+ 
++    // file ranges of the tensors copied from a mapping into a device buffer, unmapped at the end of the load
++    struct device_range {
++        uint16_t idx;
++        size_t   offs;
++        size_t   size;
++    };
++    std::vector<device_range> device_ranges;
++    std::vector<device_range> mapped_ranges; // tensors that stay in the mapping (a tied weight can share its range with a device copy)
++
+     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
+     struct ggml_backend_buft_comparator {
+         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
