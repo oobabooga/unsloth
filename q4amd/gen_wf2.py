@@ -71,18 +71,18 @@ def q4dev_cmd(only):
           if (-not (Test-Path "$W\\out\\sess\\res.jsonl")) {{ exit 1 }}'''
 
 
-def linux_mtp():
-    return '''
-  lmtp:
-    name: "Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt, 3 rotated reps (shared: one job per machine)"
+def linux_mtp(jid="lmtp", title="Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt, 3 rotated reps (shared: one job per machine)", models="q4", bins="orocm ovk", plan="l_mtp.json", reps="3"):
+    return f'''
+  {jid}:
+    name: "{title}"
     runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
     timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false }
+        with: {{ persist-credentials: false }}
       - name: Preamble
         run: |
-          source amd_ci/lib/preamble.sh "q4r-lmtp"
+          source amd_ci/lib/preamble.sh "q4r-{jid}"
       - name: Hardware gate
         run: |
           set -euo pipefail
@@ -91,32 +91,29 @@ def linux_mtp():
         timeout-minutes: 60
         run: |
           set +e
-          bash q4amd/linux_prep.sh "q4" "orocm ovk"
+          bash q4amd/linux_prep.sh "{models}" "{bins}"
       - name: Run
         timeout-minutes: 130
         run: |
           set +e
-          bash q4amd/linux_run.sh l_mtp.json 3
+          bash q4amd/linux_run.sh {plan} {reps}
           ls "$AMD_CI_WORK"/out/rows_*.jsonl
       - name: Cleanup
         if: always()
         run: |
           set +e
-          python3 "$GITHUB_WORKSPACE/amd_ci/lib/cleanup.py" --root "${AMD_CI_WORK:-}"
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/cleanup.py" --root "${{AMD_CI_WORK:-}}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: out-lmtp
-          path: ${{ env.AMD_CI_WORK }}/out
+          name: out-{jid}
+          path: ${{{{ env.AMD_CI_WORK }}}}/out
           retention-days: 7
           if-no-files-found: warn
 '''
 
 
-jobs = (win("wcr2", "Windows Vulkan 496K warmup crash, reporter config, Vulkan-visible pressure, box 1 (shared)", None, "q2,mmp", "ovk",
-            q4run_cmd("w_crash3.json", "--rotate 0"), 150)
-        + win("wcr3", "Windows Vulkan 496K warmup crash, reporter config, Vulkan-visible pressure, box 2 (shared)", None, "q2,mmp", "ovk",
-              q4run_cmd("w_crash3.json", "--rotate 3"), 150))
+jobs = linux_mtp("lfitvk", "Linux Vulkan SET_ROWS abort: fit-params vs llama-server, prebuilt vs upstream (shared)", "q2", "ovk uvk", "l_fitvk.json", "1")
 head = f'''name: "AMD CI: Qwen4-35B-A3B RDNA items on gfx1151 ({BR})"
 
 # Hand-assembled from the amd_ci templates (r273 / llama268 shape): llama.cpp release binaries, not an unsloth PR, so no states.py.

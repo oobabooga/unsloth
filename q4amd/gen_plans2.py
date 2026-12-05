@@ -98,3 +98,19 @@ for rep in range(3):
         crash3.append({"kind": "server", "name": "w_vk_c496_%s_r%d" % (bn, rep), "bin": "ovk", "args": studio(496384), "requests": LONG_REQ,
                        "health_timeout": 1500, "group": "crash", "env": {}, "count": CNT, "ballast_server": BAL[bn]})
 dump("w_crash3.json", crash3)
+
+# ---- extra: Vulkan SET_ROWS abort ("pre-allocated tensor cache_k_l3 ... cannot run SET_ROWS"): fit-params vs llama-server load, ours vs upstream
+SHORT = [{"messages": [{"role": "user", "content": "Say hello in five languages."}], "max_tokens": 32, "temperature": 0.0}]
+fv = []
+B0 = ["-m", "{Q2}", "-ngl", "999", "-fa", "on"]
+for b in ("ovk", "uvk"):
+    fv.append({"kind": "cmd", "name": "fv_%s_fitparams_np4" % b, "bin": b, "exe": "llama-fit-params", "args": B0 + ["--parallel", "4"],
+               "timeout": 900, "grep": [r"SET_ROWS", r"pre-allocated", r"n_ctx", r"KV buffer", r"kv_cache: size", r"error", r"-c "], "tail": 20})
+    for name, extra in [("srv_np4", ["--parallel", "4"]), ("srv_np4_kvu", ["--parallel", "4", "--kv-unified"]),
+                        ("srv_np4_q8kv", ["--parallel", "4", "-ctk", "q8_0", "-ctv", "q8_0"]), ("srv_np4_fitoff", ["--parallel", "4", "--fit", "off"]),
+                        ("srv_default", []), ("srv_np4_faoff", ["--parallel", "4", "-fa", "off"]),
+                        ("srv_c4m_np1_fitoff", ["--parallel", "1", "-c", "4194304", "--fit", "off", "-ctv", "q4_0"])]:
+        fv.append({"kind": "server", "name": "fv_%s_%s" % (b, name), "bin": b, "args": B0 + extra, "requests": SHORT, "health_timeout": 900,
+                   "group": "fitvk", "env": {}, "count": ["SET_ROWS", "pre-allocated"]})
+fv.append({"kind": "cmd", "name": "fv_vulkaninfo", "bin": "ovk", "exe": "llama-server", "args": ["--list-devices"], "timeout": 60, "tail": 10})
+dump("l_fitvk.json", fv)
