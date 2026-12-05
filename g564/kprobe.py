@@ -10,6 +10,7 @@ ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--out", required=True)
 args = ap.parse_args()
 import torch
+import unsloth  # noqa: F401  (zoo's import guard needs unsloth imported first)
 from unsloth_zoo.temporary_patches import moe_utils as mu
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
 
