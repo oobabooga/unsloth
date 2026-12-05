@@ -125,7 +125,7 @@ try:
 
     def logits_hook(mod, inp, out):
         lg = getattr(out, "logits", None)
-        LOGITS.append(None if lg is None else tuple(lg.shape))
+        LOGITS.append(None if lg is None else ("lazy:" + type(lg).__name__) if callable(lg) else tuple(lg.shape))
     hook_target = getattr(model, "base_model", model)
     hook_target = getattr(hook_target, "model", hook_target)
     hook_target.register_forward_hook(logits_hook)
@@ -223,6 +223,17 @@ try:
                     "finite": all(l == l and abs(l) < 1e6 for l in losses)}
     RES["dynamo"] = {k: dict(v) for k, v in counters.items() if k in ("graph_break", "stats", "recompiles", "unimplemented", "frames", "inductor")}
     RES["dynamo"]["graph_break_total"] = sum(counters["graph_break"].values())
+    try:
+        import unsloth_zoo.saved_attention as _sa
+        RES["saved_attention"] = dict(_sa.SAVED_ATTENTION_STATS)
+        RES["saved_attention_budget_live"] = {str(k): v.live for k, v in _sa._BUDGETS.items()}
+    except Exception as e:
+        RES["saved_attention"] = repr(e)
+    try:
+        from unsloth_zoo.temporary_patches import moe_gc_keep_base as _kb
+        RES["keep_base"] = dict(_kb.KEEP_BASE_STATS)
+    except Exception:
+        pass
     log("TRAIN", json.dumps(RES["train"], default=str)[:3000])
     log("DYNAMO graph_break_total", RES["dynamo"]["graph_break_total"], "stats", dict(counters["stats"]))
     RES["status"] = "TRAINED"; dump()
