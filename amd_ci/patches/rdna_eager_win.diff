@@ -1,0 +1,290 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index b40c33c0cf..9b51cde21a 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -641,6 +641,7 @@ from .diffusion_transformer_quant import (
+     nvfp4_gated_base,
+     native_int8_act,
+     rdna_auto_w8a8_reason,
++    rdna_eager_w8a8_reason,
+     rdna_explicit_int8_reason,
+     rdna_explicit_w8a8_reason,
+     turing_auto_int8_reason,
+@@ -11225,6 +11226,18 @@ class DiffusionBackend:
+                     and compile_eligible(target, is_gguf = False, family = fam, probe = False)
+                     else None
+                 )
++                # Explicit int8 with no compiled RDNA tier (compile probe failed or switched off, speed_mode eager):
++                # W8A8 on the eager RDNA Triton kernels where the family measured W8A8, else weight-only.
++                rdna_eager_w8a8 = (
++                    rdna_eager_w8a8_reason(target, getattr(fam, "name", None))
++                    if rdna_auto_w8a8 is None
++                    and rdna_explicit_int8 is None
++                    and transformer_quant_pinned == TQ_INT8
++                    and kind == "pipeline"
++                    and not _memory_request_forces_offload(memory_mode, cpu_offload)
++                    and (speed_mode is None or normalize_speed_mode(speed_mode) != SPEED_OFF)
++                    else None
++                )
+                 native_scheme = (
+                     native_quant_scheme(
+                         target,
+@@ -13173,6 +13186,14 @@ class DiffusionBackend:
+                             if rdna_explicit_int8 is not None and not keeps_resident:
+                                 # Measured resident only: an offloaded int8 DiT keeps the eager weight-only path.
+                                 rdna_explicit_int8 = None
++                            if rdna_eager_w8a8 is not None and not keeps_resident:
++                                rdna_eager_w8a8 = None
++                            if rdna_eager_w8a8 is not None and native_scheme == TQ_INT8:
++                                logger.info(
++                                    "diffusion.transformer_quant: explicit int8 runs W8A8 on the eager RDNA Triton "
++                                    "kernels (%s; UNSLOTH_NATIVE_INT8_ACT=0 keeps weight-only)",
++                                    rdna_eager_w8a8,
++                                )
+                             if rdna_auto_w8a8 is not None and not keeps_resident:
+                                 # Measured resident only: AUTO keeps bf16 when even the int8 plan offloads.
+                                 native_scheme = rdna_auto_w8a8 = None
+@@ -13236,6 +13257,7 @@ class DiffusionBackend:
+                                         and (
+                                             native_int8_act(target)
+                                             or rdna_auto_w8a8 is not None
++                                            or rdna_eager_w8a8 is not None
+                                             or (
+                                                 rdna_explicit_int8 is not None
+                                                 and (
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 53580c2bda..b7126fa64d 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1742,6 +1742,47 @@ def rdna_explicit_int8_reason(target: Any, family: Optional[str]) -> Optional[st
+     return "an explicit int8 request on RDNA is measured compiled"
+ 
+ 
++RDNA_EAGER_W8A8_REASON = "eager int8 W8A8 on the RDNA Triton kernels measured faster than eager weight-only int8 on gfx1151 Windows"
++
++
++def _rdna_triton_w8a8_ready(target: Any) -> bool:
++    """Whether the RDNA W8A8 Triton kernels (rotate + act quant, int8 GEMM) passed their eager probe on ``target``'s
++    card. Pure Triton: no Inductor, no compile probe. Kill switch UNSLOTH_NATIVE_INT8_RDNA_TRITON=0. Never raises."""
++    try:
++        import torch
++
++        from . import diffusion_native_w8a8_rdna as rdna
++
++        ordinal = getattr(target, "ordinal", None)
++        device = torch.device("cuda", int(ordinal)) if isinstance(ordinal, int) else None
++        return bool(rdna.prepare(device))
++    except Exception:  # noqa: BLE001 - an unanswerable probe keeps the weight-only build
++        return False
++
++
++def rdna_eager_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
++    """Why an explicit int8 request that takes no compiled RDNA tier (``rdna_explicit_int8_reason`` None: a failed or
++    switched-off compile probe, ``speed_mode`` eager, no Inductor) still runs W8A8 on the eager RDNA Triton kernels,
++    else None (weight-only). Only families whose AUTO or explicit table measured W8A8, on the measured archs, off
++    Linux (measured on Windows; Linux keeps its tiers). Kill switches UNSLOTH_NATIVE_INT8_ACT=0,
++    UNSLOTH_NATIVE_INT8_RDNA_TRITON=0."""
++    if _sys.platform.startswith("linux"):
++        return None
++    name = str(family or "").strip().lower()
++    if name not in _FAMILY_RDNA_EXPLICIT_W8A8 and name not in _FAMILY_RDNA_AUTO_W8A8:
++        return None
++    if not _rocm_cuda(target) or not native_quant_host(target) or int8_act_disabled():
++        return None
++    if native_quant_scheme(target, TQ_INT8, family = family) != TQ_INT8:
++        return None
++    if not _rdna_explicit_w8a8_arch_measured(target):
++        return None
++    # last: the only gate that touches the card (a one-off kernel probe, cached per card)
++    if not _rdna_triton_w8a8_ready(target):
++        return None
++    return RDNA_EAGER_W8A8_REASON
++
++
+ # "0" keeps an explicit int8 video DiT on ROCm weight-only and quantised from the dense shards at load.
+ ROCM_VIDEO_HOSTED_INT8_ENV = "UNSLOTH_ROCM_VIDEO_HOSTED_INT8"
+ 
+diff --git a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+new file mode 100644
+index 0000000000..a3ca621f43
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+@@ -0,0 +1,178 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Explicit int8 on Windows ROCm RDNA with no compiled tier runs W8A8 on the eager RDNA Triton kernels.
++
++ROCm, the card's arch, the platform and the Triton kernel probe are monkeypatched: no GPU needed."""
++
++from __future__ import annotations
++
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_native_quant as nq
++import core.inference.diffusion_native_w8a8_rdna as rdna
++import core.inference.diffusion_transformer_quant as tq
++import core.inference.rocm_bf16 as rocm_bf16
++
++_BACKEND = Path(__file__).resolve().parents[1]
++MEASURED = ("flux.3-klein", "qwen-image-2.1", "qwen-image")
++
++
++def _target(
++    device = "cuda",
++    dtype = None,
++    ordinal = 0,
++):
++    return types.SimpleNamespace(
++        device = device, dtype = torch.bfloat16 if dtype is None else dtype, ordinal = ordinal
++    )
++
++
++@pytest.fixture
++def win_rocm(monkeypatch):
++    """Windows ROCm gfx1151 whose RDNA Triton kernels pass their probe; records every probe and compile ask."""
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda name: False)
++    monkeypatch.setattr(tq._sys, "platform", "win32")
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1151")
++    monkeypatch.delenv(nq.NATIVE_INT8_ACT_ENV, raising = False)
++    monkeypatch.delenv(rdna.RDNA_TRITON_ENV, raising = False)
++    calls = {"prepare": [], "compile": [], "w8a8_ready": []}
++
++    def prepare(device = None):
++        calls["prepare"].append(device)
++        return True
++
++    def compile_probe(device = None):
++        calls["compile"].append(device)
++        return False
++
++    def ready(*a):
++        calls["w8a8_ready"].append(a)
++        return False
++
++    from core.inference import diffusion_rocm_compile as rc
++
++    monkeypatch.setattr(rdna, "prepare", prepare)
++    monkeypatch.setattr(rc, "rocm_block_compile_works", compile_probe)
++    # the compiled tier's readiness (Inductor / TORCHDYNAMO_DISABLE) says no: the eager tier must not read it
++    monkeypatch.setattr(tq, "rocm_rdna_w8a8_ready", ready)
++    return calls
++
++
++@pytest.mark.parametrize("family", MEASURED)
++def test_measured_families_run_eager_w8a8_without_a_compiled_tier(win_rocm, family):
++    target = _target()
++    assert tq.rdna_explicit_int8_reason(target, family) is None  # no compiled tier on this host
++    assert tq.rdna_eager_w8a8_reason(target, family) == tq.RDNA_EAGER_W8A8_REASON
++    assert tq.rdna_eager_w8a8_reason(target, family.upper() + " ") == tq.RDNA_EAGER_W8A8_REASON
++    assert win_rocm["prepare"], "the pure-Triton kernel probe decides readiness"
++
++
++def test_eager_w8a8_never_asks_the_compile_probe_or_the_inductor_readiness(win_rocm):
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is not None
++    assert win_rocm["compile"] == []
++    assert win_rocm["w8a8_ready"] == []
++
++
++def test_eager_w8a8_probes_the_targets_own_card(win_rocm):
++    assert tq.rdna_eager_w8a8_reason(_target(ordinal = 1), "flux.3-klein") is not None
++    assert win_rocm["prepare"] == [torch.device("cuda", 1)]
++    assert tq.rdna_eager_w8a8_reason(_target(ordinal = None), "flux.3-klein") is not None
++    assert win_rocm["prepare"][-1] is None  # no ordinal: the current card
++
++
++@pytest.mark.parametrize("family", ["z-image", "wan2.2", "toy-family", "", None])
++def test_unmeasured_families_stay_weight_only(win_rocm, family):
++    assert tq.rdna_eager_w8a8_reason(_target(), family) is None
++    assert win_rocm["prepare"] == []
++
++
++@pytest.mark.parametrize("platform", ["linux", "linux2"])
++def test_linux_keeps_its_tiers(win_rocm, monkeypatch, platform):
++    monkeypatch.setattr(tq._sys, "platform", platform)
++    for family in MEASURED:
++        assert tq.rdna_eager_w8a8_reason(_target(), family) is None
++    assert win_rocm["prepare"] == []
++
++
++def test_cheap_gates_come_before_the_kernel_probe(win_rocm, monkeypatch):
++    assert tq.rdna_eager_w8a8_reason(_target(dtype = torch.float16), "flux.3-klein") is None
++    assert tq.rdna_eager_w8a8_reason(_target("cpu"), "flux.3-klein") is None
++    monkeypatch.setenv(nq.NATIVE_INT8_ACT_ENV, "0")
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++    monkeypatch.delenv(nq.NATIVE_INT8_ACT_ENV)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1100")
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1151")
++    monkeypatch.setitem(tq._FAMILY_SCHEME_DENY, "flux.3-klein", frozenset({tq.TQ_INT8}))
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++    assert win_rocm["prepare"] == []
++
++
++def test_nvidia_and_cpu_hosts_never_take_it(win_rocm, monkeypatch):
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: False)
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++    assert win_rocm["prepare"] == []
++
++
++@pytest.mark.parametrize("probe", [False, RuntimeError("triton")])
++def test_a_failed_or_raising_kernel_probe_keeps_weight_only(win_rocm, monkeypatch, probe):
++    def prepare(device = None):
++        if isinstance(probe, BaseException):
++            raise probe
++        return probe
++
++    monkeypatch.setattr(rdna, "prepare", prepare)
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++
++
++def test_rdna_triton_kill_switch_keeps_weight_only(monkeypatch):
++    # The real ``prepare``: its kill switch answers before any torch / GPU query.
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda name: False)
++    monkeypatch.setattr(tq._sys, "platform", "win32")
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1151")
++    monkeypatch.delenv(nq.NATIVE_INT8_ACT_ENV, raising = False)
++    monkeypatch.setenv(rdna.RDNA_TRITON_ENV, "0")
++    assert tq.rdna_eager_w8a8_reason(_target(), "flux.3-klein") is None
++
++
++def _load_src() -> str:
++    return (_BACKEND / "core" / "inference" / "diffusion.py").read_text(encoding = "utf-8")
++
++
++def test_load_path_turns_on_int8_activations_for_the_eager_tier():
++    src = _load_src()
++    i = src.index('"act_int8": native_scheme == TQ_INT8')
++    block = src[i : src.index("if native_scheme is not None", i)]
++    assert "rdna_eager_w8a8 is not None" in block
++    # the compiled tier's own gate is unchanged
++    assert "rdna_explicit_int8 is not None" in block and "rdna_explicit_w8a8_reason(" in block
++
++
++def test_load_path_asks_only_when_no_compiled_tier_was_taken():
++    src = _load_src()
++    i = src.index("rdna_eager_w8a8 = (")
++    block = src[i : src.index("native_scheme = (", i)]
++    assert "rdna_eager_w8a8_reason(target" in block
++    for gate in (
++        "rdna_auto_w8a8 is None",
++        "rdna_explicit_int8 is None",
++        "transformer_quant_pinned == TQ_INT8",
++        'kind == "pipeline"',
++        "not _memory_request_forces_offload(memory_mode, cpu_offload)",
++        "!= SPEED_OFF",
++    ):
++        assert gate in block, gate
++    # an offloaded int8 DiT keeps weight-only, like the compiled tier
++    j = src.index("if rdna_eager_w8a8 is not None and not keeps_resident:")
++    assert "rdna_eager_w8a8 = None" in src[j : j + 200]
++    # the eager tier never forces a compile: the render-1 compile gate reads only the compiled tiers
++    k = src.index("speed_mode=default from render 1 (int8 on RDNA is")
++    assert "rdna_eager_w8a8" not in src[k - 700 : k]
