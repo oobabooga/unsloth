@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""AW1 cells (one per process; JSON to --out, rewritten at every stage, nothing parsed from stdout).
+
+  sft16   Qwen3-0.6B bf16 LoRA r16 SFT, 20 steps
+  q4x     tiny random Qwen4-exp GGUF (built in-process by this arm's tests/test_gguf_packed_qwen4exp.py helpers),
+          gguf_packed load via FastLanguageModel, LoRA r4, 6 AdamW steps (the probe counts block-compile lines)
+  full    Qwen3-0.6B full fine-tune, --optim adamw_8bit or muon, 10 steps
+  gen4    Qwen3-0.6B load_in_4bit, greedy generate 64 tokens twice (second one timed)
+Per cell: s/step (median of steps after the first 2), losses, peak allocated / reserved GB.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import statistics
+import sys
+import time
+import traceback
+
+p = argparse.ArgumentParser()
+p.add_argument("--cell", required = True, choices = ("sft16", "q4x", "full", "gen4"))
+p.add_argument("--out", required = True)
+p.add_argument("--steps", type = int, default = 10)
+p.add_argument("--optim", default = "adamw_8bit")
+p.add_argument("--model", default = "unsloth/Qwen3-0.6B")
+p.add_argument("--checkout", default = None, help = "unsloth checkout (q4x reads its tests/ helpers)")
+p.add_argument("--workdir", default = None)
+args = p.parse_args()
+res: dict = {"cell": args.cell, "argv": sys.argv[1:], "ok": False, "stage": "import"}
+TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def dump():
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok = True)
+    with open(args.out, "w", encoding = "utf-8") as fh:
+        json.dump(res, fh, indent = 1, default = str)
+
+
+def stage(n):
+    res["stage"] = n
+    dump()
+
+
+def versions():
+    import torch, transformers, trl, peft, unsloth, unsloth_zoo
+    res["versions"] = dict(torch = torch.__version__, hip = torch.version.hip, transformers = transformers.__version__,
+                           trl = trl.__version__, peft = peft.__version__, unsloth = unsloth.__version__,
+                           unsloth_zoo = unsloth_zoo.__version__, unsloth_file = unsloth.__file__,
+                           zoo_file = unsloth_zoo.__file__, platform = sys.platform)
+    if torch.cuda.is_available():
+        pr = torch.cuda.get_device_properties(0)
+        res["gpu"], res["arch"] = pr.name, getattr(pr, "gcnArchName", None)
+
+
+def mem(prefix = ""):
+    import torch
+    res[prefix + "peak_alloc_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 3)
+    res[prefix + "peak_reserved_gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 3)
+
+
+def summarise(step_s, losses):
+    res["step_s"] = [round(x, 4) for x in step_s]
+    tail = step_s[2:] if len(step_s) > 3 else step_s
+    res["s_per_step"] = round(statistics.median(tail), 4) if tail else None
+    res["losses"] = losses
+    res["finite"] = bool(losses) and all(math.isfinite(x) for x in losses)
+    if losses:
+        k = max(1, len(losses) // 4)
+        res["loss_first"], res["loss_last"] = sum(losses[:k]) / k, sum(losses[-k:]) / k
+        res["loss_decreased"] = res["loss_last"] < res["loss_first"]
+
+
+def texts(tok, n = 256):
+    import random
+    rng = random.Random(0)
+    out = []
+    for _ in range(n):
+        lines = []
+        for _ in range(rng.randint(6, 16)):
+            a, b = rng.randint(10, 99), rng.randint(10, 99)
+            lines.append(f"Q: {a} plus {b}? A: {a + b}.")
+        out.append(" ".join(lines) + (tok.eos_token or ""))
+    return out
+
+
+def train_sft(model, tok, optim, steps, lr):
+    import torch
+    from datasets import Dataset
+    from transformers import TrainerCallback
+    from trl import SFTConfig, SFTTrainer
+
+    ds = Dataset.from_list([{"text": t} for t in texts(tok)])
+    marks: list = []
+
+    class Timer(TrainerCallback):
+        def on_step_begin(self, a, s, c, **k):
+            torch.cuda.synchronize()
+            marks.append(time.perf_counter())
+
+        def on_step_end(self, a, s, c, **k):
+            torch.cuda.synchronize()
+            marks[-1] = time.perf_counter() - marks[-1]
+
+    cfg = SFTConfig(dataset_text_field = "text", max_length = 512, per_device_train_batch_size = 4,
+                    gradient_accumulation_steps = 1, warmup_steps = 2, max_steps = steps, learning_rate = lr,
+                    logging_steps = 1, optim = optim, weight_decay = 0.0, lr_scheduler_type = "linear", seed = 3407,
+                    output_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), f"tr_{os.getpid()}"),
+                    report_to = "none", save_strategy = "no", bf16 = True, dataset_num_proc = 1)
+    trainer = SFTTrainer(model = model, processing_class = tok, train_dataset = ds, args = cfg,
+                         callbacks = [Timer()])
+    res["optimizer_class"] = None
+    stage("train")
+    torch.cuda.reset_peak_memory_stats()
+    t = time.time()
+    trainer.train()
+    res["train_s"] = round(time.time() - t, 1)
+    try:
+        opt = trainer.optimizer
+        res["optimizer_class"] = type(getattr(opt, "optimizer", opt)).__module__ + "." + type(getattr(opt, "optimizer", opt)).__name__
+    except Exception:  # noqa: BLE001
+        pass
+    mem()
+    losses = [float(h["loss"]) for h in trainer.state.log_history if "loss" in h]
+    summarise([float(x) for x in marks], losses)
+
+
+def cell_sft16():
+    import torch
+    from unsloth import FastLanguageModel
+    versions()
+    stage("load")
+    model, tok = FastLanguageModel.from_pretrained(args.model, max_seq_length = 512, dtype = torch.bfloat16,
+                                                   load_in_4bit = False)
+    model = FastLanguageModel.get_peft_model(model, r = 16, lora_alpha = 32, lora_dropout = 0.0, bias = "none",
+                                             target_modules = TARGETS, use_gradient_checkpointing = "unsloth",
+                                             random_state = 3407)
+    train_sft(model, tok, "adamw_torch", args.steps, 2e-4)
+    res["ok"] = bool(res["finite"])
+
+
+def cell_full():
+    import torch
+    from unsloth import FastLanguageModel
+    versions()
+    stage("load")
+    model, tok = FastLanguageModel.from_pretrained(args.model, max_seq_length = 512, dtype = torch.bfloat16,
+                                                   load_in_4bit = False, full_finetuning = True)
+    train_sft(model, tok, args.optim, args.steps, 2e-5 if args.optim != "muon" else 2e-3)
+    res["ok"] = bool(res["finite"])
+
+
+def cell_gen4():
+    import torch
+    from unsloth import FastLanguageModel
+    versions()
+    stage("load")
+    torch.cuda.reset_peak_memory_stats()
+    model, tok = FastLanguageModel.from_pretrained(args.model, max_seq_length = 512, load_in_4bit = True)
+    try:
+        import bitsandbytes as bnb
+        res["bnb"] = getattr(bnb, "__version__", None)
+        res["n_4bit_linear"] = sum(1 for m in model.modules() if isinstance(m, bnb.nn.Linear4bit))
+    except Exception as e:  # noqa: BLE001
+        res["bnb_error"] = repr(e)[:300]
+    FastLanguageModel.for_inference(model)
+    prompt = tok(["Q: 12 plus 30? A: 42. Q: 21 plus 13? A:"], return_tensors = "pt").to("cuda")
+    gens = []
+    for i in range(2):
+        stage(f"generate{i}")
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        with torch.no_grad():
+            g = model.generate(**prompt, max_new_tokens = 64, min_new_tokens = 64, do_sample = False)
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t
+        new = g[0, prompt["input_ids"].shape[1]:].tolist()
+        gens.append({"s": round(dt, 3), "n": len(new), "tok_s": round(len(new) / dt, 2), "tokens": new})
+    res["gens"] = gens
+    res["gen_tok_s"] = gens[-1]["tok_s"]
+    res["gen_text"] = tok.decode(gens[-1]["tokens"], skip_special_tokens = True)[:300]
+    res["deterministic"] = gens[0]["tokens"] == gens[1]["tokens"]
+    mem()
+    res["ok"] = gens[-1]["n"] > 0
+
+
+def cell_q4x():
+    import torch
+    import unsloth  # noqa: F401
+    from unsloth import FastLanguageModel
+    from unsloth.models import gguf_packed as gp
+    versions()
+    stage("build_gguf")
+    sys.path.insert(0, os.path.join(args.checkout, "tests"))
+    import test_gguf_packed_qwen4exp as T
+    from pathlib import Path
+    work = Path(args.workdir or os.path.dirname(os.path.abspath(args.out))) / "q4x_gguf"
+    work.mkdir(parents = True, exist_ok = True)
+    config, model0, state, tensors = T._build()
+    kv, _ = T._metadata(config, model0)
+    kv = dict(kv)
+    tokens = list(kv["tokenizer.ggml.tokens"][1])
+    tokens[3:6] = ["a", "b", "ab"]
+    kv["tokenizer.ggml.tokens"] = ("astr", tokens)
+    kv["tokenizer.ggml.merges"] = ("astr", ["a b"])
+    paths = T._write_split(work, kv, tensors)
+    del model0, state
+    stage("load")
+    t = time.time()
+    model, tok = FastLanguageModel.from_pretrained(str(work), gguf_file = os.path.basename(paths[0]),
+                                                   max_seq_length = 64)
+    res["load_s"] = round(time.time() - t, 1)
+    res["packed"] = bool(gp.is_gguf_packed_model(model))
+    model = FastLanguageModel.get_peft_model(model, r = 4, lora_alpha = 8,
+                                             target_modules = ["q_proj", "o_proj", "in_proj_qkv", "out_proj", "down_proj"],
+                                             random_state = 3407)
+    res["trainable"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = 1e-2)
+    ids = T._ids().to("cuda")
+    model.train()
+    stage("train")
+    torch.cuda.reset_peak_memory_stats()
+    step_s, losses = [], []
+    for _ in range(args.steps):
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        loss = model(input_ids = ids, labels = ids).loss
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none = True)
+        torch.cuda.synchronize()
+        step_s.append(time.perf_counter() - t)
+        losses.append(float(loss))
+        dump()
+    mem()
+    summarise(step_s, losses)
+    res["ok"] = bool(res["finite"]) and res["packed"]
+
+
+try:
+    {"sft16": cell_sft16, "q4x": cell_q4x, "full": cell_full, "gen4": cell_gen4}[args.cell]()
+    res["stage"] = "done"
+except BaseException as e:  # noqa: BLE001
+    res["error"] = f"{type(e).__name__}: {str(e)[:1500]}"
+    res["traceback"] = traceback.format_exc()[-4000:]
+dump()
+sys.stdout.flush()
+os._exit(0)
