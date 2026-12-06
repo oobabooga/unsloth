@@ -24,7 +24,7 @@ $env:HIP_DEVICE_LIB_PATH = $ocml.DirectoryName
 $ROCMF = $ROCM.Replace('\', '/'); $BCF = $ocml.DirectoryName.Replace('\', '/')
 $HFLAGS = "--rocm-path=$ROCMF --rocm-device-lib-path=$BCF -Wno-unused-command-line-argument"
 $fail = 0
-foreach ($arm in @(@("mmvf", "mmvf.diff", "gfx1151", "test-backend-ops llama-completion"))) {
+foreach ($arm in @(,@("mmvf", "mmvf.diff", "gfx1151", "test-backend-ops llama-completion"))) {
   $name = $arm[0]; $patch = $arm[1]; $arch = $arm[2]; $tgt = $arm[3].Split(" ")
   $SRC = "$W\src_$name"
   New-Item -ItemType Directory -Force -Path $SRC | Out-Null
