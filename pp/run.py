@@ -259,10 +259,10 @@ def main():
     ap.add_argument("--vars-file", default="", help="file of NAME=VALUE lines")
     ns = ap.parse_args()
     if ns.binargs_file:
-        with open(ns.binargs_file, "r", encoding="utf-8") as f:
+        with open(ns.binargs_file, "r", encoding="utf-8-sig") as f:
             ns.bin += [l.strip()[len("--bin="):] for l in f if l.strip().startswith("--bin=")]
     if ns.vars_file:
-        with open(ns.vars_file, "r", encoding="utf-8") as f:
+        with open(ns.vars_file, "r", encoding="utf-8-sig") as f:
             ns.var += [l.strip() for l in f if "=" in l]
     bins = {}
     for b in ns.bin:

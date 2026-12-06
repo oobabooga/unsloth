@@ -19,5 +19,5 @@ for r in rows:
         md5.setdefault(r["name"].split("_")[-1], set()).add(r.get("stdout_md5"))
 for m, s in md5.items():
     print("md5 %s: %s" % (m, "IDENTICAL" if len(s) == 1 else "DIFFER %s" % sorted(s)))
-    ok = ok and len(s) == 1
+    ok = ok and len(s) == 1 and None not in s
 print("GATE", "PASS" if ok and md5 else "FAIL")
