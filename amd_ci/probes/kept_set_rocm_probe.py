@@ -18,7 +18,7 @@ if os.environ.get("KS_VENV_CHILD") != "1":
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check = True)
         pip = [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
         subprocess.run([*pip, "--upgrade", "pip"], stdout = log, stderr = log)
-        r1 = subprocess.run([*pip, "--index-url", "https://repo.amd.com/rocm/whl/gfx1151/", "torch"], stdout = log, stderr = log).returncode
+        r1 = subprocess.run([*pip, "--index-url", "https://repo.amd.com/rocm/whl/gfx1151/", "torch"], stdout = log, stderr = log, env = dict(os.environ, PIP_CONFIG_FILE = os.devnull)).returncode
         tv = subprocess.run([str(py), "-c", "import torch;print(torch.__version__)"], capture_output = True, text = True).stdout.strip()
         (work / "ks_pins.txt").write_text(f"torch=={tv}\n", encoding = "utf-8")
         r2 = subprocess.run([*pip, "-c", str(work / "ks_pins.txt"), "unsloth_zoo", "--extra-index-url", "https://pypi.org/simple"], stdout = log, stderr = log).returncode
@@ -28,6 +28,10 @@ if os.environ.get("KS_VENV_CHILD") != "1":
     sys.exit(subprocess.run([str(py), os.path.abspath(__file__), *sys.argv[1:]], env = env).returncode)
 obs = {"state": args.state}
 try:
+    stub = Path(os.environ.get("AMD_CI_WORK") or "/tmp") / "ks_stub"
+    (stub / "unsloth").mkdir(parents = True, exist_ok = True)
+    (stub / "unsloth" / "__init__.py").touch()
+    sys.path.insert(0, str(stub))
     sys.path.insert(0, str(args.checkout.resolve()))
     os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
     import torch
