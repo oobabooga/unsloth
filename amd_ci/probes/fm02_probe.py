@@ -105,7 +105,7 @@ def main() -> int:
     ap.add_argument("--out", required = True, type = Path)
     ap.add_argument("--venv", required = True, type = Path)
     ap.add_argument("--torch-spec", default = "torch==2.15.0+rocm7.14")
-    ap.add_argument("--torch-index", default = "https://repo.amd.com/rocm/whl/gfx1151/")
+    ap.add_argument("--torch-index", default = "https://download.pytorch.org/whl/rocm7.14")
     ap.add_argument("--transformers", default = "5.26.0")
     ap.add_argument("--trl", default = "1.19.0")
     ap.add_argument("--peft", default = "0.21.3")
