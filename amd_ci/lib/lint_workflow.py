@@ -39,6 +39,11 @@ local, and none of them need a runner:
         matrix cancels itself. Use scaffold.py --pr A,B,C (one exclusive batch job).
   W105  `gate.py --no-torch --require rocm|gpu`: those capabilities are read out of
         torch, so the gate can never pass; use `gate.py --host-only` before install.
+  E112  A workflow for an unsloth-zoo PR (UPSTREAM names unsloth-zoo) that runs
+        `install.sh` / `install.ps1`: the zoo has neither, so the step exits 127.
+        scaffold.py --repo unslothai/unsloth-zoo provisions a ROCm torch venv instead.
+  W107  A job of an unsloth-zoo workflow that runs a probe without
+        `UNSLOTH_IS_PRESENT: "1"`: unsloth_zoo's import guard stops every probe.
 
 The E10x family is the Windows AMD runners, which are a first-class target and
 not a Linux runner with a different label. Every one of these was measured on
@@ -69,6 +74,9 @@ step runs, or worse, succeeds while measuring nothing:
   W104  `Out-File -Encoding utf8` into GITHUB_ENV from PowerShell 5.1, which
         writes a BOM (there is no utf8NoBOM before PowerShell 6). `Add-Content`
         does not.
+  W106  A Windows job that runs Python without `PYTHONUTF8: "1"` in its env. Python
+        there writes cp1252 to a pipe, and one non-ASCII character printed by a
+        probe or test is a UnicodeEncodeError (aw2-win1, 2026-12-06).
 
 Usage:  python lint_workflow.py path/to/workflow.yml [...]
 Exit 1 if any E-rule fires.
@@ -492,6 +500,45 @@ def lint_setup(doc: dict) -> list[Finding]:
     return out
 
 
+def _is_zoo_upstream(env: dict) -> bool:
+    return re.search(r"unsloth[-_]zoo(?:\.git)?/?$", str(env.get("UPSTREAM") or ""), re.I) is not None
+
+
+def lint_profile(doc: dict) -> list[Finding]:
+    """E112 / W107 (unsloth-zoo workflows) and W106 (Windows UTF-8 mode), per job."""
+    out: list[Finding] = []
+    wf_env = doc.get("env") or {}
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        env = {**wf_env, **(job.get("env") or {})}
+        steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+        runs = [(f"{job_name}/{s.get('name') or f'step[{i}]'}", str(s.get("run") or ""), {**env, **(s.get("env") or {})})
+                for i, s in enumerate(steps)]
+        if _is_zoo_upstream(env):
+            for where, body, _ in runs:
+                if any(_INSTALLER.search(code) for code in shell_commands(body)):
+                    out.append(("E112", where,
+                                "runs install.sh / install.ps1 for an unsloth-zoo PR, which has neither (exit 127). "
+                                "Scaffold with --repo unslothai/unsloth-zoo: a ROCm torch venv, unsloth main and the "
+                                "zoo head"))
+            probe = next((w for w, body, e in runs if _PROBE_RUN.search(body)
+                          and str(e.get("UNSLOTH_IS_PRESENT", "")) != "1"), None)
+            if probe:
+                out.append(("W107", probe,
+                            "runs a probe for an unsloth-zoo PR without `UNSLOTH_IS_PRESENT: \"1\"`; unsloth_zoo's "
+                            "import guard stops it (`Please install Unsloth`)"))
+        if is_windows_job(job):
+            py = next((w for w, body, e in runs if re.search(r"\bpy(?:thon)?\b|AMD_CI_PY|\.py\b", body)
+                       and str(e.get("PYTHONUTF8", "")) != "1"), None)
+            if py:
+                out.append(("W106", py,
+                            "runs Python on Windows without `PYTHONUTF8: \"1\"` (and PYTHONIOENCODING utf-8) in the "
+                            "env: output to a pipe is cp1252 there, and one non-ASCII character is a "
+                            "UnicodeEncodeError"))
+    return out
+
+
 def lint_workflow(path: Path) -> list[Finding]:
     doc = yaml.safe_load(path.read_text(encoding = "utf-8"))
     findings: list[Finding] = []
@@ -572,6 +619,7 @@ def lint_workflow(path: Path) -> list[Finding]:
                 break
 
     findings += lint_setup(doc)
+    findings += lint_profile(doc)
 
     for job_name in sorted(gpu_jobs):
         job = doc["jobs"][job_name]

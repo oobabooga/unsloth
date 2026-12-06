@@ -43,7 +43,8 @@ TIMING_MODULE = re.compile(r"perf|bench|timing", re.I)
 PROBE_ALIASES = {"bf16": ("amd_ci/probes/bf16_probe.py", "amd_ci/criteria/bf16_no_regression.py")}
 
 # Keys a --batch target may set; everything else is a flag shared by every target.
-TARGET_KEYS = ("pr", "repo", "tests", "probe", "criteria", "probe_args", "merged", "patch", "patch_base", "label")
+TARGET_KEYS = ("pr", "repo", "tests", "test_root", "probe", "criteria", "probe_args", "merged", "patch", "patch_base",
+               "label")
 # Workflow-level env the templates set per PR; a multi-target workflow moves them onto each job / step.
 TARGET_ENV = ("PR", "UPSTREAM", "MERGED", "PATCH_BASE", "PATCH_FILE", "PATCH_SHA256")
 
@@ -51,6 +52,128 @@ TARGET_ENV = ("PR", "UPSTREAM", "MERGED", "PATCH_BASE", "PATCH_FILE", "PATCH_SHA
 def _upstream_url(repo):
     """states.py clones UPSTREAM as given: an owner/name must become a URL."""
     return repo if "://" in repo or repo.startswith("git@") else f"https://github.com/{repo}"
+
+
+def _repo_name(repo) -> str:
+    """owner/name of a --repo value (URL, git@ or owner/name), lower case, no .git."""
+    m = re.search(r"([A-Za-z0-9_.-]+)[/:]([A-Za-z0-9_.-]+?)(?:\.git)?/?$", str(repo))
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else str(repo).lower()
+
+
+def is_zoo(repo) -> bool:
+    """A PR of unslothai/unsloth-zoo: no install.sh, so the zoo profile provisions the environment."""
+    return _repo_name(repo).split("/")[-1] in ("unsloth-zoo", "unsloth_zoo")
+
+
+def is_unsloth(repo) -> bool:
+    return _repo_name(repo) == "unslothai/unsloth"
+
+
+def default_test_root(repo) -> str:
+    """pytest_probe's --subdir when --test-root is not given: Studio's backend for unslothai/unsloth (the
+    toolkit's original target), the checkout root for any other repo (unsloth-zoo keeps its tests in tests/)."""
+    return PYTEST_SUBDIR if is_unsloth(repo) else "."
+
+
+def is_pytest_probe(probe) -> bool:
+    """The shipped pytest probe, by file name: `subnormal_pytest_probe.py` is someone's own probe, and handing
+    it the pytest probe's `--tests` failed at its argparse (2026-12-06, pr21740)."""
+    return Path(str(probe)).name == "pytest_probe.py"
+
+
+# unsloth-zoo PRs (scaffold.py --repo unslothai/unsloth-zoo). The zoo has no install.sh, a bare `pip install torch`
+# resolves PyPI's CUDA build, and unsloth_zoo refuses to import unless unsloth is (or UNSLOTH_IS_PRESENT=1). So a
+# plain venv gets ROCm torch from AMD's gfx1151 index (the one install.sh routes Strix Halo to), unsloth from main
+# and the zoo PR's head tree; the differential puts each state's own zoo tree first on PYTHONPATH.
+ZOO_ROCM_INDEX = "https://repo.amd.com/rocm/whl/gfx1151/"
+ZOO_UNSLOTH = "unsloth @ git+https://github.com/unslothai/unsloth@main"
+ZOO_ENV = {"UNSLOTH_IS_PRESENT": "1"}
+
+
+def zoo_linux_step(name: str, gate: bool) -> str:
+    """The Linux environment step of a zoo PR (`gate`: the gpu job's real gate, with torch)."""
+    check = ('          "$PY" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \\\n'
+             '            --expect-arch gfx1151 --min-gpus 1 --out "$AMD_CI_WORK/out/host.json"\n') if gate else (
+             '          "$PY" -c "import sys, torch; print(\'torch\', torch.__version__, \'hip\', torch.version.hip); '
+             'sys.exit(0 if torch.version.hip else 1)" \\\n'
+             '            || { echo "FATAL: the venv torch is not a ROCm build"; exit 1; }\n')
+    return (
+        f"      - name: {name}\n"
+        "        timeout-minutes: 60\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          # unsloth-zoo PR: no install.sh here. ROCm torch from AMD's gfx1151 index, unsloth from main, the\n"
+        "          # zoo PR's head tree; each state's own zoo tree comes first on PYTHONPATH in the differential.\n"
+        f"          ROCM_INDEX=\"${{AMD_CI_ROCM_INDEX:-{ZOO_ROCM_INDEX}}}\"\n"
+        "          python3 -m venv \"$AMD_CI_WORK/venv\"\n"
+        "          PY=\"$AMD_CI_WORK/venv/bin/python\"\n"
+        "          \"$PY\" -m pip install -q --upgrade pip\n"
+        "          # Pass 1: torch from AMD's index ONLY (no pip.conf extra index, --no-deps), so PyPI's CUDA torch\n"
+        "          # can never win; pinned at once. Pass 2: its plain dependencies, PyPI allowed, under the pin.\n"
+        "          PIP_CONFIG_FILE=/dev/null \"$PY\" -m pip install -q --no-deps --index-url \"$ROCM_INDEX\" torch torchvision\n"
+        "          \"$PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/constraints.py\" --out \"$AMD_CI_WORK/torch_pins.txt\"\n"
+        "          \"$PY\" -m pip install -q --index-url \"$ROCM_INDEX\" --extra-index-url https://pypi.org/simple \\\n"
+        "            -c \"$AMD_CI_WORK/torch_pins.txt\" torch torchvision\n"
+        + check +
+        "          \"$PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/constraints.py\" --out \"$AMD_CI_WORK/constraints.txt\" --github-env\n"
+        "          export PIP_CONSTRAINT=\"$AMD_CI_WORK/constraints.txt\" UV_CONSTRAINT=\"$AMD_CI_WORK/constraints.txt\"\n"
+        "          # The zoo PR's dependencies (from its head tree), then unsloth main; its own dependencies when they\n"
+        "          # resolve under the torch pin, else without them (the setup check imports unsloth either way).\n"
+        "          \"$PY\" -m pip install -q \"$AMD_CI_WORK/states/head\"\n"
+        f"          \"$PY\" -m pip install -q \"{ZOO_UNSLOTH}\" \\\n"
+        f"            || \"$PY\" -m pip install -q --no-deps \"{ZOO_UNSLOTH}\"\n"
+        "          \"$PY\" -m pip install -q pytest pytest-asyncio pytest-timeout\n"
+        "          echo \"AMD_CI_PY=$PY\" >> \"$GITHUB_ENV\"\n"
+        "\n")
+
+
+# --windows with an unsloth-zoo PR, after --windows-rocm-torch's install and gate ($py, $states set there).
+ZOO_WINDOWS_TAIL = (
+    "          # unsloth-zoo PR: the zoo head tree's dependencies, then unsloth from main (each state's own zoo\n"
+    "          # tree comes first on PYTHONPATH in the differential).\n"
+    "          & $py -m pip install -q \"$($states.paths.head)\"\n"
+    "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+    f"          & $py -m pip install -q \"{ZOO_UNSLOTH}\"\n"
+    f"          if ($LASTEXITCODE -ne 0) {{ & $py -m pip install -q --no-deps \"{ZOO_UNSLOTH}\" }}\n"
+    "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n")
+
+
+def add_job_env(text: str, keys: tuple[str, ...], env: dict[str, str]) -> str:
+    """`env` on each job named in `keys` (merged into its own env: block)."""
+    head, jobs = split_jobs(text)
+    return head + "".join(_with_job_env(block, env) if key in keys else block for key, block in jobs)
+
+
+def replace_step(text: str, job: str, name: str, step: str) -> str:
+    """Replace the step `name` of job `job` (up to its next step) with `step`."""
+    head, jobs = split_jobs(text)
+    out, hit = [], False
+    for key, block in jobs:
+        if key == job:
+            anchor = f"      - name: {name}\n"
+            start = block.find(anchor)
+            if start >= 0:
+                nxt = re.search(r"(?m)^      - ", block[start + len(anchor):])
+                end = start + len(anchor) + nxt.start() if nxt else len(block)
+                block, hit = block[:start] + step + block[end:], True
+        out.append(block)
+    if not hit:
+        raise SystemExit(f"template has no `{name}` step in the {job} job to replace")
+    return head + "".join(out)
+
+
+def probe_argv_problem(src: str, argv: list[str]) -> str | None:
+    """Why a probe whose source is `src` would reject the flags differential.py hands it (`argv`), else None.
+    Only for a probe that parses with a strict `parse_args()`: `parse_known_args` or no argparse accepts them."""
+    if "parse_known_args" in src or not re.search(r"\.parse_args\(", src):
+        return None
+    defined = set(re.findall(r"""["'](--[A-Za-z0-9][\w-]*)["']""", src))
+    for flag in (a.split("=", 1)[0] for a in argv if a.startswith("--")):
+        if not any(d.startswith(flag) for d in defined):   # argparse also takes an unambiguous prefix
+            return (f"passes {flag} to a probe whose argparse defines no {flag}; it would exit 2 at "
+                    f"`unrecognized arguments` inside the job. Define it in the probe, switch it to "
+                    f"parse_known_args(), or drop it from --probe-args / --tests")
+    return None
 
 
 def shared_gpu_job(text: str) -> str:
@@ -90,6 +213,15 @@ WINDOWS_TORCH_TAIL = (
     "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\amd_setup_check.py\" --python $py --unsloth __UNSLOTH__ `\n"
     "            --checkout $states.paths.base --out \"$env:AMD_CI_WORK\\out\\setup_check.json\"\n"
     "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n")
+
+
+def windows_torch_tail(unsloth: str, before_setup_check: str = "") -> str:
+    """WINDOWS_TORCH_TAIL for `--unsloth <unsloth>`, with `before_setup_check` (the zoo installs) spliced in
+    before the AMD setup check, so a required unsloth is installed by the time it is checked."""
+    anchor = "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\amd_setup_check.py\""
+    assert anchor in WINDOWS_TORCH_TAIL
+    return WINDOWS_TORCH_TAIL.replace("__UNSLOTH__", unsloth).replace(anchor, before_setup_check + anchor, 1)
+
 
 # --windows-studio: the head tree's own Windows installer builds the venv (ROCm torch on gfx1151 and
 # unsloth, out of the box), as a run on these boxes did in about 160 s.
@@ -145,7 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help = "JSON list of targets (or {\"targets\": [...]}), each a dict of "
                            + ", ".join(TARGET_KEYS) + "; unset keys take the command line's values")
     ap.add_argument("--repo", default = "https://github.com/unslothai/unsloth",
-                    help = "repository the PR belongs to (states.py clones it)")
+                    help = "repository the PR belongs to (states.py clones it). unslothai/unsloth-zoo selects the "
+                           "zoo profile: no install.sh; a venv with ROCm torch (AMD's gfx1151 index), unsloth from "
+                           "main and the zoo head, UNSLOTH_IS_PRESENT=1, tests from the checkout root")
     ap.add_argument("--no-studio", action = "store_true",
                     help = "Linux GPU job: skip `install.sh --local` and run the probe on the "
                            "runner's python3. For PRs outside unslothai/unsloth, whose probe "
@@ -165,6 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "after the toolkit. Keep custom probes in a dir of your own and pass it here, instead "
                            "of editing a generated or shared amd_ci/ tree. Repeatable; later wins.")
     ap.add_argument("--tests", nargs = "*", default = ["tests/"])
+    ap.add_argument("--test-root", default = None, metavar = "DIR",
+                    help = "pytest probe: directory of the checkout --tests is relative to and pytest runs in "
+                           f"(the probe's --subdir). Default: {PYTEST_SUBDIR} for unslothai/unsloth, the checkout "
+                           "root (.) for any other --repo (unsloth-zoo included)")
     ap.add_argument("--probe", default = "amd_ci/probes/pytest_probe.py",
                     help = "probe path, or `bf16` for the bf16 differential (probes/bf16_probe.py + "
                            "criteria/bf16_no_regression.py)")
@@ -261,7 +399,7 @@ def target_args(args, t: dict, index: int):
     """A copy of the command line's args with one target's keys applied."""
     a = copy.copy(args)
     a.pr = int(t["pr"])
-    for k in ("repo", "probe", "criteria", "probe_args", "merged", "patch_base"):
+    for k in ("repo", "test_root", "probe", "criteria", "probe_args", "merged", "patch_base"):
         if k in t:
             setattr(a, k, t[k])
     if "tests" in t:
@@ -272,6 +410,7 @@ def target_args(args, t: dict, index: int):
         a.probe, alias_criteria = PROBE_ALIASES[a.probe]
         if "criteria" not in t and args.criteria == build_parser().get_default("criteria"):
             a.criteria = alias_criteria
+    a.test_root = a.test_root or default_test_root(a.repo)
     a.label = str(t.get("label") or f"t{index}")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", a.label):
         raise SystemExit(f"target label {a.label!r}: letters, digits, _ and - only (it names jobs and artifacts)")
@@ -336,13 +475,44 @@ def validate(args) -> None:
     # `--tests` is relative to the probe's --subdir (studio/backend by default),
     # so passing a repo-root path silently doubles the prefix, selects nothing,
     # and burns a run to reach INCONCLUSIVE. Caught here rather than explained.
-    if args.probe.endswith("pytest_probe.py"):
-        bad = [t for t in args.tests if t.startswith(PYTEST_SUBDIR + "/")]
+    root = getattr(args, "test_root", None) or default_test_root(args.repo)
+    if root.strip("/") not in ("", ".") and not re.fullmatch(r"[A-Za-z0-9_./-]+", root):
+        raise SystemExit(f"--test-root {root!r}: letters, digits and _./- only")
+    if is_pytest_probe(args.probe) and root.strip("/") not in ("", "."):
+        bad = [t for t in args.tests if t.startswith(root.rstrip("/") + "/")]
         if bad:
             raise SystemExit(
-                f"--tests is relative to the probe's --subdir ({PYTEST_SUBDIR}), so "
-                f"{bad[0]!r} resolves to {PYTEST_SUBDIR}/{bad[0]} and matches nothing. "
-                f"Drop the prefix: {bad[0][len(PYTEST_SUBDIR) + 1:]!r}")
+                f"--tests is relative to the probe's --subdir ({root}), so "
+                f"{bad[0]!r} resolves to {root}/{bad[0]} and matches nothing. "
+                f"Drop the prefix: {bad[0][len(root.rstrip('/')) + 1:]!r}")
+    if is_zoo(args.repo) and args.windows and not args.windows_rocm_torch:
+        raise SystemExit("--repo unsloth-zoo with --windows needs --windows-rocm-torch SPEC (the zoo imports torch, and "
+                         "the plain Windows venv has none); --windows-studio does not apply (the zoo has no install.ps1)")
+
+
+def differential_args(args) -> str:
+    """What the Differential step passes after differential.py's own flags (probe argv after `--`)."""
+    root = getattr(args, "test_root", None) or default_test_root(args.repo)
+    subdir = f" --subdir {root}" if root != PYTEST_SUBDIR else ""
+    if is_pytest_probe(args.probe):
+        diff_args = "-- --tests " + " ".join(args.tests) + subdir
+        if args.probe_args:
+            diff_args += " " + args.probe_args
+        return diff_args
+    # differential.py collects probe args as a REMAINDER: without `--` it rejects them.
+    return ("-- " + args.probe_args) if args.probe_args.strip() else ""
+
+
+def toolkit_relative(m: str, out: Path, overlays: list[Path]) -> str:
+    """A probe / criteria path the workflow can run: `criteria/x.py` that only exists as the branch's
+    amd_ci/criteria/x.py (the toolkit's or an --overlay's) becomes `amd_ci/criteria/x.py`. A run once died at
+    `No such file ... criteria/llama_route_unchanged.py` (2026-12-06, pr21802)."""
+    if m.startswith(("amd_ci/", "/")) or (out / m).is_file():
+        return m
+    if (ROOT / m).is_file() or any((d / m).is_file() for d in overlays) or (out / "amd_ci" / m).is_file():
+        print(f"note: {m} resolves to amd_ci/{m} in the branch (paths are relative to the branch root)")
+        return f"amd_ci/{m}"
+    return m
 
 
 def render(args, branch: str) -> str:
@@ -353,13 +523,9 @@ def render(args, branch: str) -> str:
     # chosen, so the pytest probe's `--tests` and a custom probe's args cannot both
     # be spliced in blindly: passing `--tests` to a probe that has no such flag
     # fails at argparse, inside the job, for nothing.
-    if args.probe.endswith("pytest_probe.py"):
-        diff_args = "-- --tests " + " ".join(args.tests)
-        if args.probe_args:
-            diff_args += " " + args.probe_args
-    else:
-        # differential.py collects probe args as a REMAINDER: without `--` it rejects them.
-        diff_args = ("-- " + args.probe_args) if args.probe_args.strip() else ""
+    root = getattr(args, "test_root", None) or default_test_root(args.repo)
+    subdir = f" --subdir {root}" if root != PYTEST_SUBDIR else ""
+    diff_args = differential_args(args)
 
     upstream = _upstream_url(args.repo)
     text = template.read_text(encoding = "utf-8")
@@ -371,6 +537,7 @@ def render(args, branch: str) -> str:
             .replace("__PATCH_BASE__", args.patch_base or "")
             .replace("__PATCH_FILE__", f"amd_ci/patches/{args.patch.name}" if args.patch else "")
             .replace("__PATCH_SHA256__", hashlib.sha256(args.patch.read_bytes()).hexdigest() if args.patch else "")
+            .replace("-- --tests __TESTS__\n", f"-- --tests {' '.join(args.tests)}{subdir}\n")
             .replace("__TESTS__", " ".join(args.tests))
             .replace("__PROBE__", args.probe)
             .replace("__CRITERIA__", args.criteria)
@@ -378,7 +545,19 @@ def render(args, branch: str) -> str:
             .replace('UPSTREAM: "https://github.com/unslothai/unsloth"', f'UPSTREAM: "{upstream}"'))
     if f'UPSTREAM: "{upstream}"' not in text:
         raise SystemExit("template has no UPSTREAM line to point at --repo")
-    if args.no_studio:
+    zoo = is_zoo(args.repo)
+    if zoo and not args.windows:
+        # Both jobs: the suites job ran `bash install.sh --local` (exit 127, the zoo has none) and the gpu job used a
+        # CUDA torch (2026-12-06, pr3366 / pr3376). --no-studio is subsumed.
+        text = replace_step(text, "suites", "Environment",
+                            zoo_linux_step("Environment (unsloth-zoo PR, ROCm torch, unsloth main, zoo head)", False))
+        text = replace_step(text, "gpu", "Environment and real gate",
+                            zoo_linux_step("Environment and real gate (unsloth-zoo PR, ROCm torch, unsloth main, zoo head)",
+                                           True))
+        text = add_job_env(text, ("suites", "gpu"), ZOO_ENV)
+    if args.no_studio and zoo and not args.windows:
+        print("note: --no-studio is implied by the unsloth-zoo profile (no install.sh, a ROCm torch venv)")
+    elif args.no_studio:
         if args.windows:
             raise SystemExit("--no-studio applies to the Linux GPU job; the Windows template installs no Studio")
         start = text.find("      - name: Environment and real gate\n")
@@ -494,7 +673,7 @@ def render(args, branch: str) -> str:
             f"          & $py -m pip install -q --index-url https://repo.amd.com/rocm/whl-multi-arch/ "
             f"--extra-index-url https://pypi.org/simple -c \"$env:AMD_CI_WORK\\torch_pins.txt\" {specs}\n"
             "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            + WINDOWS_TORCH_TAIL.replace("__UNSLOTH__", "optional"))
+            + windows_torch_tail("required" if zoo else "optional", ZOO_WINDOWS_TAIL if zoo else ""))
         text = text.replace(anchor, step + anchor, 1)
 
     if args.windows_studio:
@@ -516,6 +695,8 @@ def render(args, branch: str) -> str:
         if not decl.search(text):
             raise SystemExit("Windows template has no AMD_CI_NO_TORCH declaration to drop")
         text = decl.sub("", text, count = 1)
+    if args.windows and zoo:
+        text = add_job_env(text, ("windows",), ZOO_ENV)
 
     if args.timeout_minutes:
         job = "  windows:" if args.windows else "  gpu:"
@@ -798,9 +979,12 @@ def manifest(args, targets: list, branch: str, mode: str, attempt: int = 1) -> d
     return {
         "version": 1, "branch": branch, "os": "windows" if args.windows else "linux", "mode": mode,
         "globals_argv": globals_argv, **({"attempt": attempt} if attempt > 1 else {}),
+        # Install profile: packing never folds a zoo target (own venv) into another profile's shared setup.
+        **({"profile": "unsloth-zoo"} if any(is_zoo(a.repo) for a in targets) else {}),
         "packable": bool(not args.windows and mode == "exclusive" and not args.overlay and shipped),
         "targets": [{"label": a.label, "pr": a.pr, "repo": a.repo, "tests": list(a.tests), "probe": a.probe,
                      "criteria": a.criteria, "probe_args": a.probe_args, "merged": bool(a.merged),
+                     **({"test_root": a.test_root} if a.test_root != default_test_root(a.repo) else {}),
                      "patch": f"amd_ci/patches/{a.patch.name}" if a.patch else None,
                      "patch_base": a.patch_base} for a in targets],
     }
@@ -841,6 +1025,9 @@ def main(argv: list[str] | None = None) -> int:
                              "amd-ci-batch-" + "-".join(str(a.pr) for a in targets)[:60])
     for a in targets:
         validate(a)
+    if multi and len({is_zoo(a.repo) for a in targets}) > 1:
+        raise SystemExit("unsloth-zoo targets install their own environment (ROCm torch venv, unsloth main); "
+                         "scaffold them apart from unslothai/unsloth targets")
     if args.one_job and (args.windows or not args.shared_gpu):
         raise SystemExit("--one-job applies to Linux --shared-gpu batches (exclusive Linux batches are one job already)")
     if multi and (args.spoof_devices or args.spoof_nvidia) and args.windows:
@@ -874,6 +1061,9 @@ def main(argv: list[str] | None = None) -> int:
         if not d.is_dir():
             raise SystemExit(f"--overlay {d}: not a directory")
 
+    for a in targets:
+        a.probe = toolkit_relative(a.probe, out, args.overlay)
+        a.criteria = toolkit_relative(a.criteria, out, args.overlay)
     texts = [render(a, branch) for a in targets]
     text = compose(targets, texts, branch) if multi else texts[0]
     if args.diagnostic:
@@ -904,6 +1094,11 @@ def main(argv: list[str] | None = None) -> int:
     # is generated and holds nothing that wants CRLF, so it is checked out byte for byte everywhere.
     (out / ".gitattributes").write_text("* -text\n", encoding = "utf-8")
     for a in targets:
+        if (out / a.probe).is_file():
+            why = probe_argv_problem((out / a.probe).read_text(encoding = "utf-8", errors = "replace"),
+                                     [t for t in shlex.split(differential_args(a)) if t != "--"])
+            if why:
+                raise SystemExit(f"{a.probe}: {why}. The workflow was not written.")
         for m in (a.probe, a.criteria):
             if not (out / m).is_file():
                 print(f"note: {m} is not in {out} yet; add it (or pass --overlay) before pushing. "
@@ -927,8 +1122,9 @@ def main(argv: list[str] | None = None) -> int:
 
     what = f"PR {targets[0].pr}" if not multi else "PRs " + ", ".join(str(a.pr) for a in targets)
     print(f"""
-next (queued: waits its turn instead of evicting another branch's GPU job):
-  python {ROOT / "push_queue.py"} submit --dir {out} --branch {branch}
+next (queued: waits its turn instead of evicting another branch's GPU job; --no-wait returns once queued,
+without it submit blocks until the run ends, so start that in the background):
+  python {ROOT / "push_queue.py"} submit --dir {out} --branch {branch} --no-wait
 
 or push directly, skipping the queue:
   cd {out} && git init -q && git checkout -q -b {branch}
