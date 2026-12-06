@@ -58,6 +58,14 @@ for t in "$W"/artifacts/*/bins_*.tar.gz; do
   [ -f "$t" ] || continue
   tar xzf "$t" -C "$W/bins"
 done
+# every built-bin artifact must carry BUILD_OK (build_linux.sh's asserts), else this step fails and nothing is measured
+nbad=0
+for t in "$W"/artifacts/*/bins_*.tar.gz; do
+  [ -f "$t" ] || continue
+  for n in $(tar tzf "$t" | cut -d/ -f1 | sort -u); do
+    if [ -f "$W/bins/$n/BUILD_OK" ]; then echo "built $n: $(cat "$W/bins/$n/BUILD_OK")" >> "$P"; else echo "FATAL built bin $n has no BUILD_OK" | tee -a "$P"; nbad=$((nbad+1)); fi
+  done
+done
 for d in "$W"/bins/*/; do
   n=$(basename "$d"); [ -x "$d/llama-bench" ] && echo "--bin=$n=${d%/}" >> "$W/binargs.txt"
 done
@@ -69,3 +77,4 @@ done
 [ -n "$(grep -m1 '^--bin=ovk=' "$W/binargs.txt")" ] && LD_LIBRARY_PATH=$(grep -m1 '^--bin=ovk=' "$W/binargs.txt" | cut -d= -f3-) $(grep -m1 '^--bin=ovk=' "$W/binargs.txt" | cut -d= -f3-)/llama-server --list-devices >> "$P" 2>&1
 [ -n "$(grep -m1 '^--bin=orocm=' "$W/binargs.txt")" ] && LD_LIBRARY_PATH=$(grep -m1 '^--bin=orocm=' "$W/binargs.txt" | cut -d= -f3-) $(grep -m1 '^--bin=orocm=' "$W/binargs.txt" | cut -d= -f3-)/llama-server --list-devices >> "$P" 2>&1
 cat "$P"; sort -u "$W/binargs.txt"; cat "$W/vars.txt"
+[ $nbad = 0 ] || { echo "FATAL $nbad built bin dir(s) failed their build asserts"; exit 1; }

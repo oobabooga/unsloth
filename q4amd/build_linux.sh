@@ -69,5 +69,19 @@ find "$B" -name '*.so*' \( -type f -o -type l \) -exec cp -a {} "$D"/ \;
 grep -E 'GGML_HIP_MMVQ_VDR4|GGML_HIP_GRAPHS|GGML_HIP_NO_VMM' "$B/CMakeCache.txt" | tee -a "$LOG"
 log "built in $(( $(date +%s) - T0 )) s: $(ls "$D" | tr '\n' ' ')"
 for t in $TARGETS; do [ -x "$D/$t" ] || { log "FATAL missing $t"; exit 1; }; done
+# hard asserts (linux_prep.sh refuses any built bin dir without BUILD_OK): the patch is in the tree, and the flag under test reached
+# the HIP compile lines exactly as requested (ON: every ggml-hip compile carries -DGGML_HIP_MMVQ_VDR4; OFF: none does)
+if [ -n "$PATCH" ] && [ "$PATCH" != "-" ]; then
+  n_src=$(grep -c 'GGML_CUDA_MMVQ_KQ_VDR4' "$S/ggml/src/ggml-cuda/vecdotq.cuh" "$S/ggml/src/ggml-cuda/mmvq.cu" | awk -F: '{s+=$2} END {print s}')
+  [ "${n_src:-0}" -ge 4 ] || { log "FATAL patched source markers missing ($n_src)"; exit 1; }
+fi
+n_def=$(grep -c -- '-DGGML_HIP_MMVQ_VDR4' "$B/build.ninja")
+case "$EXTRA" in
+  *GGML_HIP_MMVQ_VDR4=ON*)  [ "$n_def" -gt 0 ] || { log "FATAL VDR4=ON requested but no compile line defines it"; exit 1; } ;;
+  *GGML_HIP_MMVQ_VDR4=OFF*) [ "$n_def" = 0 ] || { log "FATAL VDR4=OFF requested but $n_def compile lines define it"; exit 1; } ;;
+esac
+grep -q "GGML_HIP_MMVQ_VDR4:BOOL=$(echo "$EXTRA" | sed -n 's/.*GGML_HIP_MMVQ_VDR4=\(ON\|OFF\).*/\1/p')" "$B/CMakeCache.txt" || [ -z "$EXTRA" ] || { log "FATAL CMakeCache VDR4 value mismatch"; exit 1; }
+log "asserts ok: patch markers ${n_src:-n/a}, VDR4 compile defines $n_def"
+echo "src=$SRC patch=${PATCH:-none} extra=$EXTRA vdr4_defines=$n_def" > "$D/BUILD_OK"
 LD_LIBRARY_PATH="$D" ldd "$D/llama-bench" | grep -E 'not found|ggml|vulkan|amdhip' | tee -a "$LOG"
 exit 0
