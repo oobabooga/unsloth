@@ -60,6 +60,12 @@ def main() -> int:
     obs["selected"] = present
     if not present:
         obs["note"] = "no selected tests exist at this state"
+        # The selection exists at the checkout root, not under --subdir: a harness fault (the wrong test root,
+        # 2026-12-06 pr21740: 0 collected under studio/backend), said plainly in the gate's evidence.
+        root = Path(args.checkout)
+        if workdir.resolve() != root.resolve() and any((root / t.split("::")[0]).exists() for t in args.tests):
+            obs["error"] = (f"HARNESS: none of {args.tests} exists under --subdir {args.subdir}, but they exist at the "
+                            f"checkout root; scaffold with --test-root . (or the dir they are relative to)")
         args.out.write_text(json.dumps(obs, indent = 2), encoding = "utf-8")
         return 0
 

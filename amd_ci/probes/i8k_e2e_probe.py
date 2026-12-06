@@ -20,12 +20,13 @@ ap.add_argument("--arms", required = True)
 ap.add_argument("--arm-timeout", type = float, default = 5400)
 a = ap.parse_args()
 here = Path(__file__).resolve().parent
-arms_file = Path(a.arms) if os.path.isabs(a.arms) else here / a.arms
+arms_file = Path(a.arms) if os.path.isabs(a.arms) else here / "i8k" / a.arms
 arms = json.loads(arms_file.read_text(encoding = "utf-8"))
 worker = here / "i8k" / "e2e_worker.py"
 prompts = here / "i8k" / "prompts5.json"
 backend = str(Path(a.checkout) / "studio" / "backend")
 work = Path(os.environ.get("AMD_CI_WORK") or os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+a.out.parent.mkdir(parents = True, exist_ok = True)
 hf = work / "i8k_hf"
 hf.mkdir(parents = True, exist_ok = True)
 obs = {"state": a.state, "checkout": a.checkout, "arms": {}, "order": [], "t0": time.time()}

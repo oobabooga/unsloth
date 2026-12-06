@@ -21,11 +21,20 @@ so sessions pushing at once evict each other's queued measurements. This queue s
   refused    a dir with nothing to test (no workflow, or a probe / criteria / patch the workflow names
              but the commit lacks) is refused at submit and at push, never pushed as an empty commit
 
-  python amd_ci/push_queue.py submit --dir ci_pr123 --branch amd-ci-pr123   # enqueue, dispatch, wait
-  python amd_ci/push_queue.py submit ... --no-wait                          # enqueue and return
+  python amd_ci/push_queue.py submit --dir ci_pr123 --branch amd-ci-pr123   # enqueue, dispatch, wait (blocking)
+  python amd_ci/push_queue.py submit ... --no-wait                          # enqueue and return at once
+  python amd_ci/push_queue.py wait <ticket id|branch> [--until pushed|done] # block on a queued ticket
   python amd_ci/push_queue.py tick                                          # one dispatch pass
   python amd_ci/push_queue.py status
   python amd_ci/push_queue.py cancel <ticket id|branch> [--force]          # withdraw a ticket, cancel its run
+
+`submit --no-wait` returns right after the ticket is recorded (well under a 300 s tool limit): a detached
+`wait <id> --until pushed` driver (log under the queue dir's drivers/) keeps ticking until it is pushed.
+A blocking `submit` (or `wait`) can take hours behind an exclusive run: start it in the background.
+
+`cancel` of a pushed ticket whose run does not exist yet, or whose `gh run cancel` GitHub refused (rate
+limit, secondary limit), keeps a cancel-pending marker: every tick retries it, cancels the run once it
+appears, and drops the marker when the run is cancelled or finished (`status` lists them).
 
 Actions off on the fork: a push, dispatch or run listing answering "Actions has been disabled for this
 repository" (HTTP 422) or the Actions-policy 403, or the once-per-tick probe of the fork's run list, marks
@@ -77,6 +86,8 @@ ACTIONS_OFF = re.compile(r"Actions has been disabled for this repository"
                          r"|have the repository Actions policies fine-grained permission"
                          r"|Actions (?:is|are) (?:currently )?disabled", re.I)
 EX_TEMPFAIL = 75
+# A cancel-pending marker whose run never appeared (or that GitHub kept refusing) is dropped after this.
+CANCEL_PENDING_H = float(os.environ.get("AMD_CI_QUEUE_CANCEL_PENDING_H", str(NO_RUN_H)))
 PUSH_TIMEOUT_S = 300
 
 
@@ -645,6 +656,9 @@ def _push_refused(ticket: dict, why: str) -> bool:
 # Toolkit paths a workflow names: `amd_ci/probes/x.py`, PowerShell's `amd_ci\lib\gate.py`, the --patch file.
 _TOOLKIT_REF = re.compile(r"amd_ci/[A-Za-z0-9_.+/-]+\.(?:py|ps1|sh|diff|patch)\b")
 _PATCH_REF = re.compile(r'^\s*PATCH_FILE:\s*"([^"]+)"', re.M)
+# differential.py's --probe / --criteria, which may name a branch file outside amd_ci/ (`criteria/x.py`: a run once
+# died at `No such file`); relative to the branch root, or to $GITHUB_WORKSPACE / $env:GITHUB_WORKSPACE.
+_ARG_REF = re.compile(r'--(?:probe|criteria)\s+"?(?:\$\{?(?:env:)?GITHUB_WORKSPACE\}?/)?([A-Za-z0-9_.][A-Za-z0-9_./+-]*\.py)\b')
 
 
 def workflow_refs(texts: list[str]) -> set[str]:
@@ -654,6 +668,7 @@ def workflow_refs(texts: list[str]) -> set[str]:
         # YAML comment lines name no file a step runs (a note about a file the branch lacks is no reason to refuse)
         text = "\n".join(ln for ln in text.replace("\\", "/").splitlines() if not ln.lstrip().startswith("#"))
         out.update(_TOOLKIT_REF.findall(text))
+        out.update(m for m in _ARG_REF.findall(text) if not m.startswith("../"))
         out.update(m for m in _PATCH_REF.findall(text) if m.strip())
     return out
 
@@ -1021,6 +1036,7 @@ def tick(max_shared: int | dict | None = None, probe = None) -> None:
             with locked_state() as state:
                 clear_unavailable(state)
             print(f"push_queue: Actions answers again on {HOST_REPO}; the queue resumes")
+        retry_cancels()
         for t in tickets:
             if t["state"] in ("pushed", "running"):
                 run = latest_run(t["branch"], t["pushed_at"])
@@ -1072,6 +1088,9 @@ def _append_ticket(ticket: dict) -> None:
 
 
 def cmd_submit(a) -> int:
+    if getattr(a, "no_wait", False) and getattr(a, "wait", False):
+        print("submit: --wait and --no-wait contradict each other; pick one", file = sys.stderr)
+        return 2
     d = Path(a.dir).resolve()
     mode, osn = workflow_traits(d)
     why = check_dir(d)
@@ -1106,7 +1125,8 @@ def cmd_submit(a) -> int:
     group = workflow_group(d) if mode == "exclusive" else None
     scope = "workflow" if any(sc == "workflow" for _, sc in group_scopes(d)) else ("job" if group else None)
     if spec and spec.get("packable") and len(spec.get("targets") or []) == 1 and mode == "exclusive":
-        pack_key = json.dumps([a.remote, group, spec.get("os"), spec.get("globals_argv") or []])
+        pack_key = json.dumps([a.remote, group, spec.get("os"), spec.get("globals_argv") or []]
+                              + ([spec["profile"]] if spec.get("profile") else []))
     by_os = slots_by_os(d, osn)
     slots = by_os.get(osn, 1)
     gpu_jobs = group_jobs(d)
@@ -1123,28 +1143,90 @@ def cmd_submit(a) -> int:
         return 3
     print(f"queued {a.branch} as {tid} ({mode}, {osn}, {slots} job(s)"
           + (f", group {group}" if group else "") + (", packable" if pack_key else "") + ")")
+    if a.no_wait:
+        # Return now: an exclusive ticket can wait hours behind another branch's run, far past a 300 s tool
+        # limit. A detached driver ticks until it is pushed; any other session's tick pushes it as well.
+        with locked_state() as state:
+            pos = queue_position(state["tickets"], tid)
+        log = spawn_driver(tid, a.max_shared)
+        print(f"{a.branch}: waiting, position {pos} in the queue; "
+              + (f"a background driver pushes it (log {log}). " if log else
+                 "no background driver could start, so the next `push_queue.py tick` pushes it. ")
+              + f"Follow with `push_queue.py status`, or block on it in the background: "
+              f"`python {Path(__file__).resolve()} wait {tid}`")
+        return 0
+    return wait_ticket(tid, a.branch, "done", a.max_shared)
+
+
+def queue_position(tickets: list[dict], tid: str) -> int:
+    """1-based place of a waiting ticket among the waiting ones, in plan() order (0 when it is not waiting)."""
+    waiting = sorted((t for t in tickets if t["state"] == "waiting"), key = lambda t: (t.get("priority", 0), t["created"]))
+    return next((i for i, t in enumerate(waiting, 1) if t["id"] == tid), 0)
+
+
+def spawn_driver(tid: str, max_shared = None) -> str | None:
+    """Start a detached `wait <tid> --until pushed` (own session, log under the queue dir). The log path, or None."""
+    try:
+        logs = queue_dir() / "drivers"
+        logs.mkdir(exist_ok = True)
+        log = logs / f"{tid}.log"
+        cmd = [sys.executable, str(Path(__file__).resolve()), "wait", tid, "--until", "pushed", "--through-outage"]
+        if max_shared is not None:
+            cmd += ["--max-shared", str(max_shared)]
+        with open(log, "ab") as fh:
+            subprocess.Popen(cmd, stdin = subprocess.DEVNULL, stdout = fh, stderr = subprocess.STDOUT,
+                             start_new_session = True, close_fds = True)
+        return str(log)
+    except (OSError, QueueUnavailable) as e:
+        print(f"push_queue: could not start the background driver ({e})", file = sys.stderr)
+        return None
+
+
+def wait_ticket(tid: str, branch: str, until: str, max_shared = None, through_outage: bool = False) -> int:
+    """Tick until the ticket is done (`until` done: exit 0 on a successful run) or confirmed pushed (`until`
+    pushed: exit 0 once pushed; EX_TEMPFAIL when Actions is off, the ticket staying queued, unless
+    `through_outage`, the detached driver's mode, which keeps ticking until Actions is back)."""
     told = False
     while True:
-        tick(a.max_shared)
+        tick(max_shared)
         with locked_state() as state:
-            t = next(x for x in state["tickets"] if x["id"] == tid)
-            pack = next((x for x in state["tickets"] if x["id"] == t.get("pack_id")), None)
+            t = next((x for x in state["tickets"] if x["id"] == tid), None)
+            pack = next((x for x in state["tickets"] if t and x["id"] == t.get("pack_id")), None)
             off = unavailable(state)
+        if t is None:
+            print(f"{branch}: ticket {tid} is no longer in the queue", file = sys.stderr)
+            return 1
         if off and not told and t["state"] != "done":
-            print(f"{a.branch}: still queued ({tid}); {unavailable_line(off)}", file = sys.stderr)
-            if a.no_wait:
+            print(f"{branch}: still queued ({tid}); {unavailable_line(off)}", file = sys.stderr)
+            if until == "pushed" and not through_outage:
                 return EX_TEMPFAIL   # stays queued: the first tick after Actions is back pushes it
         told = bool(off)
         if t["state"] == "done":
             if pack:
                 label = next((f"q{k}" for k, m in enumerate(pack.get("members") or [], 1) if m == tid), "?")
-                print(f"{a.branch}: ran as target {label} of {pack['branch']}")
-            print(f"{a.branch}: {t.get('conclusion')} run={t.get('run_id')}"
+                print(f"{branch}: ran as target {label} of {pack['branch']}")
+            print(f"{branch}: {t.get('conclusion')} run={t.get('run_id')}"
                   + (f" ({t['last_error']})" if t.get("conclusion") in ("push_failed", "push_refused") else ""))
             return 0 if t.get("conclusion") == "success" else 1
-        if a.no_wait and no_wait_done(t, pack):
+        if until == "pushed" and no_wait_done(t, pack):
+            print(f"{branch}: pushed ({t['state']}) run={t.get('run_id') or (pack or {}).get('run_id')}")
             return 0
         time.sleep(POLL_S)
+
+
+def cmd_wait(a) -> int:
+    with locked_state() as state:
+        got = find_ticket(state.get("tickets") or [], a.ticket)
+        done = [t for t in state.get("tickets") or [] if t["state"] == "done" and a.ticket in (t["id"], t.get("branch"))]
+    if len(got) > 1:
+        print(f"{a.ticket!r} matches {len(got)} live tickets ({', '.join(t['id'] for t in got)}); name one by id",
+              file = sys.stderr)
+        return 2
+    t = (got or done[-1:] or [None])[0]
+    if t is None:
+        print(f"no ticket {a.ticket!r} (see `push_queue.py status`)", file = sys.stderr)
+        return 1
+    return wait_ticket(t["id"], t["branch"], a.until, a.max_shared, a.through_outage)
 
 
 def no_wait_done(t: dict, pack: dict | None) -> bool:
@@ -1160,11 +1242,15 @@ def cmd_status(_a) -> int:
     with locked_state() as state:
         tickets = list(state["tickets"])
         off = unavailable(state)
+        state = {"cancel_pending": dict(state.get("cancel_pending") or {})}
     live = sorted((t for t in tickets if t["state"] != "done"),
                   key = lambda t: (t.get("priority", 0), t["created"]))
     print(f"queue dir {queue_dir()}  live {len(live)}  done (7 d) {len(tickets) - len(live)}")
     if off:
         print(unavailable_line(off))
+    for key, e in sorted((state.get("cancel_pending") or {}).items()):
+        print(f"  cancel-pending {e.get('branch')} run={e.get('run_id')} attempts={e.get('attempts', 0)}: "
+              f"{str(e.get('last_error') or '')[-160:]}")
     for i, t in enumerate(live):
         extra = (f" members={len(t['members'])}" if t.get("members") else "") \
             + (f" pack={t['pack_id']}" if t.get("pack_id") else "") + (f" group={t['group']}" if t.get("group") else "")
@@ -1184,7 +1270,8 @@ def find_ticket(tickets: list[dict], key: str) -> list[dict]:
 
 
 def cancel_ticket(state: dict, key: str, user: str, force: bool = False, now: float | None = None) -> tuple[int, str, list]:
-    """Withdraw one live ticket in `state` (under its lock): (exit code, message, run ids to cancel on GitHub).
+    """Withdraw one live ticket in `state` (under its lock): (exit code, message, runs to cancel on GitHub, each
+    {id, branch, since, run_id}; run_id None while its run has not been seen).
     A pack takes its members with it; a packed member leaves the pack running for the others."""
     now = time.time() if now is None else now
     got = find_ticket(state.get("tickets") or [], key)
@@ -1200,7 +1287,8 @@ def cancel_ticket(state: dict, key: str, user: str, force: bool = False, now: fl
     victims = [t] + [by_id[m] for m in t.get("members") or [] if m in by_id and by_id[m]["state"] != "done"]
     runs = []
     if t["state"] in ("pushed", "running"):
-        runs.append(t.get("run_id") or ("branch", t["branch"], t.get("pushed_at", now)))
+        # what retry_cancels() needs to find the run later: a pushed ticket's run may not exist yet
+        runs.append({"id": t["id"], "branch": t["branch"], "since": t.get("pushed_at", now), "run_id": t.get("run_id")})
     tomb = state.setdefault("cancelled", {})
     for v in victims:
         v["state"], v["conclusion"] = "done", "cancelled_by_user"
@@ -1208,19 +1296,83 @@ def cancel_ticket(state: dict, key: str, user: str, force: bool = False, now: fl
     return 0, f"cancelled {t['branch']} ({t['id']}" + (f", {len(victims) - 1} pack member(s)" if len(victims) > 1 else "") + ")", runs
 
 
+def try_cancel_run(entry: dict) -> tuple[str, str]:
+    """One attempt at cancelling the run of a withdrawn ticket: (status, detail). status is `cancelled` (requested),
+    `finished` (the run already completed: nothing to cancel), `no_run` (none on its branch yet) or `failed`
+    (GitHub refused or did not answer: rate limit, secondary limit, network)."""
+    run_id = entry.get("run_id")
+    if not run_id:
+        run = latest_run(entry["branch"], entry.get("since") or 0)
+        if run is None:
+            return "no_run", "no run on its branch yet"
+        run_id = entry["run_id"] = run.get("databaseId")
+        if run.get("status") == "completed":
+            return "finished", f"run {run_id} already finished ({run.get('conclusion')})"
+    rc, out, err = _gh(["run", "cancel", str(run_id), "-R", HOST_REPO])
+    if rc == 0:
+        return "cancelled", f"run {run_id}: cancel requested"
+    text = ((err or "") + " " + (out or "")).strip()
+    if re.search(r"Cannot cancel a workflow run that is completed|run is already completed", text, re.I):
+        return "finished", f"run {run_id} already finished"
+    return "failed", f"run {run_id}: cancel failed ({text[-200:]})"
+
+
+def _pending_key(entry: dict) -> str:
+    return entry.get("id") or entry["branch"]
+
+
+def retry_cancels(now: float | None = None, attempt = None) -> list[str]:
+    """Retry every cancel-pending marker (gh calls outside the state lock); a marker ends when its run is
+    cancelled or finished, or CANCEL_PENDING_H after the cancel when the run never appeared. Returns lines."""
+    attempt = attempt or try_cancel_run
+    now = time.time() if now is None else now
+    with locked_state() as state:
+        pending = json.loads(json.dumps(state.get("cancel_pending") or {}))
+    if not pending:
+        return []
+    results, lines = {}, []
+    for key, entry in pending.items():
+        status, detail = attempt(entry)
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        entry["last"], entry["last_error"] = now, detail
+        if status in ("cancelled", "finished"):
+            results[key] = None
+            lines.append(f"cancel-pending {entry['branch']}: {detail}")
+        elif now - float(entry.get("requested") or now) > CANCEL_PENDING_H * 3600:
+            results[key] = None
+            lines.append(f"cancel-pending {entry['branch']}: given up after {CANCEL_PENDING_H:g} h ({detail})")
+        else:
+            results[key] = entry
+    with locked_state() as state:
+        cur = state.setdefault("cancel_pending", {})
+        for key, entry in results.items():
+            if entry is None:
+                cur.pop(key, None)
+            elif key in cur:
+                cur[key] = entry
+        if not cur:
+            state.pop("cancel_pending", None)
+    for ln in lines:
+        print(ln)
+    return lines
+
+
 def cmd_cancel(a) -> int:
     with locked_state() as state:
         rc, msg, runs = cancel_ticket(state, a.ticket, getpass.getuser(), a.force)
     print(msg, file = sys.stderr if rc else sys.stdout)
-    for r in runs:
-        if isinstance(r, tuple):
-            run = latest_run(r[1], r[2])
-            r = run.get("databaseId") if run else None
-            if r is None:
-                print("  no run found for it yet; a run that appears later will not be tracked by the queue")
-                continue
-        rc_gh, _out, err = _gh(["run", "cancel", str(r), "-R", HOST_REPO])
-        print(f"  run {r}: " + ("cancel requested" if rc_gh == 0 else f"cancel failed ({(err or '').strip()[-200:]})"))
+    now = time.time()
+    for entry in runs:
+        status, detail = try_cancel_run(entry)
+        print(f"  {detail}")
+        if status in ("no_run", "failed"):
+            # Never dropped silently: the next ticks retry it and cancel the run once it appears.
+            entry.update(requested = now, attempts = 1, last = now, last_error = detail)
+            with locked_state() as state:
+                state.setdefault("cancel_pending", {})[_pending_key(entry)] = entry
+            print(f"  CANCEL PENDING: kept as a cancel-pending marker; every `push_queue.py tick` (any submit or "
+                  f"wait) retries it and cancels the run once it appears (given up after {CANCEL_PENDING_H:g} h). "
+                  f"`push_queue.py status` lists it")
     return rc
 
 
@@ -1231,7 +1383,11 @@ def main() -> int:
     s.add_argument("--dir", required = True)
     s.add_argument("--branch", required = True)
     s.add_argument("--remote", default = REMOTE)
-    s.add_argument("--no-wait", action = "store_true", help = "return once pushed (keeps polling while it waits its turn)")
+    s.add_argument("--no-wait", action = "store_true",
+                   help = "return right after the ticket is queued; a detached driver ticks until it is pushed "
+                          "(then `status`, or `wait <id>` in the background)")
+    s.add_argument("--wait", action = "store_true",
+                   help = "block until the run concludes (the default; can take hours, so run it in the background)")
     s.add_argument("--max-shared", type = int, default = None,
                    help = f"runner jobs in flight per OS (default {MAX_SHARED})")
     s.add_argument("--pack", action = "store_true",
@@ -1239,6 +1395,11 @@ def main() -> int:
                           "same flags into one gpu_batch branch. It then shares the FIRST target's installed "
                           "dependencies; packing happens only when every member's dir is still exactly what its "
                           "manifest scaffolds to")
+    w = sub.add_parser("wait", help = "block on a queued ticket (ticking meanwhile) until it is pushed or done")
+    w.add_argument("ticket", help = "ticket id (or a 4+ character prefix) or branch")
+    w.add_argument("--until", choices = ("pushed", "done"), default = "done")
+    w.add_argument("--max-shared", type = int, default = None)
+    w.add_argument("--through-outage", action = "store_true", help = argparse.SUPPRESS)
     t = sub.add_parser("tick")
     t.add_argument("--max-shared", type = int, default = None)
     sub.add_parser("status")
@@ -1254,6 +1415,8 @@ def main() -> int:
             return 0
         if a.cmd == "cancel":
             return cmd_cancel(a)
+        if a.cmd == "wait":
+            return cmd_wait(a)
         return cmd_status(a)
     except QueueUnavailable as e:
         print(f"push_queue: {e}. Queued tickets stay as they are; fix the queue dir (or set AMD_CI_QUEUE_DIR) "
