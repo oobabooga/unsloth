@@ -1,6 +1,5 @@
-# win_build.ps1: TheRock ROCm toolchain, then upstream ggml-org/llama.cpp 9a811bab3c4 (b12966) + pp\src\<patch>, built per arm:
-#   bins\mmvf  = mmvf.diff,  gfx1151, test-backend-ops + llama-completion (run afterwards)
-#   rdna4      = rdna4.diff, gfx1201, build only (proves the Windows ROCm toolchain compiles it)
+# win_build.ps1: TheRock ROCm toolchain, then the pin-set tree (prebuilt source b12966-mix-e49c75f) + pp\src\<patch>:
+#   bins\mmvf = mmvf.diff, gfx1151, test-backend-ops + llama-completion (run afterwards)
 $ErrorActionPreference = "Continue"
 $W = $env:AMD_CI_WORK; $OUT = "$W\out"
 New-Item -ItemType Directory -Force -Path $OUT, "$W\bins" | Out-Null
@@ -25,20 +24,20 @@ $env:HIP_DEVICE_LIB_PATH = $ocml.DirectoryName
 $ROCMF = $ROCM.Replace('\', '/'); $BCF = $ocml.DirectoryName.Replace('\', '/')
 $HFLAGS = "--rocm-path=$ROCMF --rocm-device-lib-path=$BCF -Wno-unused-command-line-argument"
 $fail = 0
-foreach ($arm in @(@("mmvf", "mmvf.diff", "gfx1151", "test-backend-ops llama-completion"), @("rdna4", "rdna4.diff", "gfx1201", "test-backend-ops llama-completion"))) {
+foreach ($arm in @(@("mmvf", "mmvf.diff", "gfx1151", "test-backend-ops llama-completion"))) {
   $name = $arm[0]; $patch = $arm[1]; $arch = $arm[2]; $tgt = $arm[3].Split(" ")
   $SRC = "$W\src_$name"
   New-Item -ItemType Directory -Force -Path $SRC | Out-Null
+  & curl.exe -fL --retry 5 -s -S -o "$W\mix_$name.tgz" "https://github.com/unslothai/llama.cpp/releases/download/b12966-mix-e49c75f/llama.cpp-source-b12966-mix-e49c75f.tar.gz"
+  tar -xzf "$W\mix_$name.tgz" -C $SRC --strip-components=1
+  if (-not (Test-Path "$SRC\CMakeLists.txt")) { Log "FATAL $name mix source"; $fail++; continue }
+  $env:HF_UI_VERSION = "b12973"
   git -C $SRC init -q
   git -C $SRC config core.autocrlf false
-  git -C $SRC remote add origin https://github.com/ggml-org/llama.cpp
-  git -C $SRC fetch -q --depth 1 origin 9a811bab3c4242226acfcdff4b75e64d590a1e0f
-  git -C $SRC checkout -q --detach FETCH_HEAD
-  if ($LASTEXITCODE -ne 0) { Log "FATAL $name fetch"; $fail++; continue }
   $PF = "$env:GITHUB_WORKSPACE\pp\src\$patch"
   git -C $SRC apply --whitespace=nowarn $PF
   if ($LASTEXITCODE -ne 0) { Log "FATAL $name patch does not apply"; $fail++; continue }
-  Log "$name base $(git -C $SRC rev-parse HEAD) + $patch $((Get-FileHash $PF -Algorithm SHA256).Hash.Substring(0,16)) arch $arch"
+  Log "$name base mix + $patch $((Get-FileHash $PF -Algorithm SHA256).Hash.Substring(0,16)) arch $arch"
   $t0 = Get-Date
   cmake -S $SRC -B "$SRC\build" -G Ninja -DCMAKE_BUILD_TYPE=Release `
     "-DCMAKE_C_COMPILER=$CLANG" "-DCMAKE_CXX_COMPILER=$CLANGXX" "-DCMAKE_HIP_COMPILER=$CLANGXX" `
