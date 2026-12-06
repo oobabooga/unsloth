@@ -185,7 +185,7 @@ def main() -> int:
         mdirs[name] = d
         obs["models"][name] = {"download_rc": rc, "dir": str(d)}
     dump()
-    base_env["HF_HUB_OFFLINE"] = "1"
+    # No HF_HUB_OFFLINE: transformers resolves hub kernels (aiter-rope) online; every arm sees the same ones.
     rng = random.Random(3407)
     lens = [rng.randint(args.min_len, args.max_len) for _ in range(args.n_lens)]
     lens = [x if x != args.seed_len else x + 1 for x in lens]
