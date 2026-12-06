@@ -1,0 +1,235 @@
+diff --git a/tests/test_moe_grouped_triton_rocm_layout.py b/tests/test_moe_grouped_triton_rocm_layout.py
+new file mode 100644
+index 000000000..3021e137c
+--- /dev/null
++++ b/tests/test_moe_grouped_triton_rocm_layout.py
+@@ -0,0 +1,130 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""ROCm auto routing sends base-sized grouped GEMMs to Triton only on a K-major weight; a backward dX whose operand
++is not K-major takes the loop; the LoRA fold declines a base stack that is not stored [E, N, K]. ROCm is simulated."""
++
++import types
++
++import pytest
++import torch
++
++from unsloth_zoo.temporary_patches import moe_lora_fold as LF
++from unsloth_zoo.temporary_patches import moe_utils as MU
++
++DEV = types.SimpleNamespace(type = "cuda", index = 0)
++
++
++@pytest.fixture(autouse = True)
++def _env(monkeypatch):
++    for name in ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS"):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", False)
++
++
++def _rocm(monkeypatch, on = True):
++    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: on)
++
++
++def _k_major(E, K, N):
++    return torch.empty(E, N, K).transpose(-2, -1)        # HF [E, out, in] stack seen as [E, K, N]
++
++
++def _n_major(E, K, N):
++    return torch.empty(E, K, N)
++
++
++def test_needs_k_major_only_in_rocm_auto(monkeypatch):
++    _rocm(monkeypatch, True)
++    assert MU._triton_grouped_mm_needs_k_major(0)
++    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "auto")
++    assert MU._triton_grouped_mm_needs_k_major(0)
++    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
++    assert not MU._triton_grouped_mm_needs_k_major(0)      # forcing keeps any layout
++    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON")
++    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", True)
++    assert not MU._triton_grouped_mm_needs_k_major(0)
++    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", False)
++    _rocm(monkeypatch, False)
++    assert not MU._triton_grouped_mm_needs_k_major(0)      # NVIDIA unchanged
++
++
++@pytest.mark.parametrize("E, K, N", [(512, 2560, 1280), (512, 1280, 2560), (128, 2048, 1536), (128, 768, 2048),
++                                     (64, 2048, 2048), (64, 1024, 2048), (4, 40, 48)])
++def test_rocm_layout_gate(monkeypatch, E, K, N):
++    _rocm(monkeypatch, True)
++    assert not MU._triton_grouped_mm_layout_declines(DEV, _k_major(E, K, N))
++    assert MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N))
++    # The backward dX operand of a K-major forward weight is N-major, and the other way round.
++    assert MU._triton_grouped_mm_layout_declines(DEV, _k_major(E, K, N).transpose(-2, -1))
++    assert not MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N).transpose(-2, -1))
++
++
++@pytest.mark.parametrize("weight", [_n_major(64, 2048, 16), _n_major(64, 16, 2048), _k_major(8, 32, 2048)])
++def test_lora_sized_gemms_not_gated(monkeypatch, weight):
++    _rocm(monkeypatch, True)
++    assert not MU._triton_grouped_mm_layout_declines(DEV, weight)
++
++
++def test_no_gate_on_nvidia_or_forced(monkeypatch):
++    _rocm(monkeypatch, False)
++    assert not MU._triton_grouped_mm_layout_declines(DEV, _n_major(128, 2048, 1536))
++    _rocm(monkeypatch, True)
++    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
++    assert not MU._triton_grouped_mm_layout_declines(DEV, _n_major(128, 2048, 1536))
++
++
++def _ctx(x, w, offs):
++    return types.SimpleNamespace(saved_tensors = (x, w, offs), needs_input_grad = (True, False, False),
++                                 w_transposed = MU._is_transposed_stack(w))
++
++
++@pytest.mark.parametrize("declines", [True, False])
++def test_backward_dx_follows_layout_gate(monkeypatch, declines):
++    E, K, N = 4, 40, 48
++    counts = torch.tensor([3, 0, 5, 2])
++    offs = torch.cumsum(counts, 0).to(torch.int32)
++    w = _k_major(E, K, N).normal_()
++    grad = torch.randn(int(counts.sum()), N)
++    seen = []
++    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: seen.append(weight.stride()) or declines)
++    triton_calls = []
++
++    def fake_triton(inputs, weight, offsets):
++        triton_calls.append(weight.shape)
++        return MU._grouped_mm_eager(inputs, weight, offsets)
++
++    monkeypatch.setattr(MU, "_grouped_mm_triton_impl", fake_triton)
++    with torch.no_grad():
++        gx, gw, _ = MU._GroupedMMTriton.backward(_ctx(None, w, offs), grad)
++    assert gw is None and gx.shape == (grad.shape[0], K)
++    ref = torch.cat([grad[s:e] @ w[i].T for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
++    torch.testing.assert_close(gx, ref)
++    assert seen == [w.transpose(-2, -1).stride()]           # the gate saw dX's own operand
++    assert len(triton_calls) == (0 if declines else 1)
++
++
++@pytest.mark.parametrize("stored, K, N, ok", [
++    ((64, 2048, 1024), 1024, 2048, True),                    # [E, out, in]: read K-major
++    ((64, 1024, 2048), 1024, 2048, False),                   # [E, in, out]
++    ((64, 2048, 2048), 2048, 2048, False),                   # square: the layout is ambiguous
++])
++def test_fold_base_layout(stored, K, N, ok):
++    assert LF._base_is_k_major(torch.nn.Parameter(torch.empty(*stored), requires_grad = False), K, N) is ok
++
++
++def test_fold_base_layout_packed():
++    assert not LF._base_is_k_major(torch.empty(64 * 1024 * 2048 // 2, 1, dtype = torch.uint8), 1024, 2048)
+diff --git a/unsloth_zoo/temporary_patches/moe_lora_fold.py b/unsloth_zoo/temporary_patches/moe_lora_fold.py
+index 69783b908..1c22e9f46 100644
+--- a/unsloth_zoo/temporary_patches/moe_lora_fold.py
++++ b/unsloth_zoo/temporary_patches/moe_lora_fold.py
+@@ -75,6 +75,16 @@ def _base_param(source):
+     return param
+ 
+ 
++def _base_is_k_major(param, K, N):
++    """The base stack is stored [E, N, K] (HF's [E, out, in]), so the GEMM reads it as a K-major [E, K, N] view.
++    Packed or ambiguous stacks (K == N, quantized) count as not K-major."""
++    if not isinstance(param, torch.Tensor) or param.dim() != 3 or K == N:
++        return False
++    if type(param) not in _PLAIN and not isinstance(param, torch.nn.Parameter):
++        return False
++    return tuple(param.shape[1:]) == (N, K) and param.stride(-1) == 1
++
++
+ def lora_fold_decline_reason(inputs, first, second, source):
+     """None when the fold applies to inputs [R, K] with LoRA first [E, K, r] / second [E, r, N] over a frozen base
+     `source`, else a short reason. Shapes, dtypes and flags only: no host sync."""
+@@ -113,6 +123,8 @@ def lora_fold_decline_reason(inputs, first, second, source):
+     # The fold replaces the base GEMM, so it engages only where that GEMM already takes the generic kernel.
+     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
+         return "policy"
++    if mu._triton_grouped_mm_needs_k_major(inputs.device.index) and not _base_is_k_major(param, K, second.shape[2]):
++        return "layout"   # ROCm: the folded kernel is slower than the separated path on an [E, K, N] stack
+     mg = _mg()
+     if compiling:
+         # Never run the self-check while tracing, and never key the graph on whether it has run yet (that recompiled
+diff --git a/unsloth_zoo/temporary_patches/moe_utils.py b/unsloth_zoo/temporary_patches/moe_utils.py
+index ba7747382..fcbc497fb 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils.py
++++ b/unsloth_zoo/temporary_patches/moe_utils.py
+@@ -709,6 +709,10 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
+ # Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
+ # LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
+ # the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
++# On ROCm auto also needs the base weight K-major ([E, K, N] view with K stride 1, i.e. HF's [E, out, in] stack seen
++# transposed). gfx1151, bf16, E 64 / 128 / 512, 8-64 rows/expert: Triton over the loop was 0.83-2.5x there and
++# 0.11-0.58x on a K-contiguous-last [E, K, N] stack (except one E 512 shape). A backward dX reads the other layout,
++# so it re-checks and takes the loop when its operand is not K-major.
+ _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
+     (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
+ }
+@@ -807,9 +811,27 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
+     E, K, N = weight.shape
+     if E == 0 or inputs.shape[1] != K or N == 0:
+         return False
++    if _triton_grouped_mm_layout_declines(device, weight):
++        return False
+     return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+ 
+ 
++@_assume_constant_result
++def _triton_grouped_mm_needs_k_major(index):
++    """ROCm auto mode: base-sized GEMMs take Triton only on a K-major weight (see _TRITON_GROUPED_MM_AUTO_ROWS_ROCM).
++    Forced (=1) and NVIDIA keep any layout."""
++    mode = (os.environ.get("UNSLOTH_MOE_GROUPED_TRITON") or "auto").strip().lower()
++    return mode == "auto" and not _GROUPED_MM_TRITON_STANDIN and is_rocm_torch(torch)
++
++
++def _triton_grouped_mm_layout_declines(device, weight):
++    """True when the ROCm layout rule keeps this base-sized GEMM on the loop (LoRA-sized GEMMs are not gated)."""
++    E, K, N = weight.shape
++    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
++        return False
++    return weight.stride(-2) != 1 or K == 1
++
++
+ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
+     kind = _triton_grouped_mm_kind(K, N, E)
+     limit = _triton_grouped_mm_max_rows(device.index, kind)
+@@ -858,7 +880,11 @@ class _GroupedMMTriton(torch.autograd.Function):
+             return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
+         gx = gw = None
+         if ctx.needs_input_grad[0]:
+-            gx = _grouped_mm_triton_impl(grad, w.transpose(-2, -1), offs)
++            wt = w.transpose(-2, -1)
++            if _triton_grouped_mm_layout_declines(grad.device, wt):
++                gx = _grouped_mm_eager(grad, wt, offs).contiguous()
++            else:
++                gx = _grouped_mm_triton_impl(grad, wt, offs)
+         if ctx.needs_input_grad[1]:
+             gw = _wgrad_in_weight_layout(_grouped_mm_triton_wgrad_impl, x, grad, offs, ctx.w_transposed)
+         return gx, gw, None
+@@ -917,7 +943,11 @@ def _register_grouped_mm_triton_op():
+                 return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
+             gx = gw = None
+             if ctx.needs_input_grad[0]:
+-                gx = torch.ops.unsloth_zoo.grouped_mm_triton(grad, w.transpose(-2, -1), offs)
++                wt = w.transpose(-2, -1)
++                if _triton_grouped_mm_layout_declines(grad.device, wt):
++                    gx = _grouped_mm_eager(grad, wt, offs).contiguous()
++                else:
++                    gx = torch.ops.unsloth_zoo.grouped_mm_triton(grad, wt, offs)
+             if ctx.needs_input_grad[1]:
+                 gw = _wgrad_in_weight_layout(
+                     torch.ops.unsloth_zoo.grouped_mm_triton_wgrad, x, grad, offs, ctx.w_transposed,
