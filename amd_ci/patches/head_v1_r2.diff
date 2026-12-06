@@ -1,0 +1,157 @@
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index 877ebd9715..40d2c24253 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -369,6 +369,14 @@ _FLUX3_KLEIN_RDNA_EXPLICIT_W8A8 = (
+     "compiled int8 W8A8 with one shared act quant per block measured 1.365 vs 1.418 s/step against compiled "
+     "weight-only int8 on gfx1151 (1024^2, 16 steps), LPIPS 0.012 vs bf16"
+ )
++# The base runs the same DiT, so an explicit int8 pick there takes the same W8A8 build instead of weight-only int8
++# (rotate + widen + bf16 GEMM per call: 2.70 vs 2.63 s/step Linux, 2.82-2.89 vs 2.68-2.75 Windows against its bf16,
++# AMD CI Dec 6). Per GEMM at its 4176-row calls (AMD CI, Linux): W8A8 incl. the act quant 0.85-1.07x the TunableOp-tuned
++# bf16 GEMM, weight-only 1.34-1.49x. TODO(e2e): s/step + LPIPS.
++_FLUX3_KLEIN_BASE_RDNA_EXPLICIT_W8A8 = (
++    "compiled int8 W8A8 with one shared act quant per block, as FLUX.3 Klein: weight-only int8 measured slower than "
++    "bf16 on gfx1151"
++)
+ # FLUX.3 renders black in plain float16; UNSLOTH_STUDIO_FLUX3_FP16=1 keeps fp16.
+ _FLUX3_FP16_INCOMPATIBLE = (
+     os.environ.get("UNSLOTH_STUDIO_FLUX3_FP16") or ""
+@@ -738,6 +746,7 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+         label = "FLUX.3 Klein Base",
+         profile = FamilyProfile(
+             turing_auto_int8 = _FLUX3_KLEIN_BASE_TURING_AUTO_INT8,
++            rdna_explicit_w8a8 = _FLUX3_KLEIN_BASE_RDNA_EXPLICIT_W8A8,
+             int8_convrot = ConvRotSpec(group = 256, suffixes = _FLUX3_CONVROT_SUFFIXES, default_on = True),
+             # Left dense for EVERY transformer-quant scheme: per-token modulations, timestep embedders, norm_out, the
+             # text-stream per-mode blocks and the 20480-wide text projection. Measured on B200 against bf16 (11-case
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 7c01f49fc3..abde1b1cde 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -59,7 +59,13 @@ def _tile_overrides(raw: Optional[str]) -> dict:
+         return {}
+ 
+ 
+-_CFG.update(_tile_overrides(os.environ.get(RDNA_TILES_ENV)))
++_OVERRIDES = _tile_overrides(os.environ.get(RDNA_TILES_ENV))
++_CFG.update(_OVERRIDES)
++_ROTQ_OVERRIDDEN = "rotq" in _OVERRIDES
++# rotq warps by Triton release (gfx1151, AMD CI, 4176 / 8352 rows, K 3072-12288): Triton 3.8 (triton-windows
++# 3.8.0.post29, Windows ROCm 7.14) runs it 16-34% faster at 8 warps than at 4 (K 3072 0.506 -> 0.335 ms, K 9216
++# 1.668 -> 1.403 ms), codes and scales bit-identical; Triton 3.6 (Linux ROCm 7.13) is 3-13% slower at 8, so keeps 4.
++_ROTQ_WARPS_FROM = ((3, 8), 8)
+ # The per-row reduction tile is [BLOCK_M, ROWS_P2]; AMD WMMA layouts need both dims >= 16.
+ _MIN_ROWS_P2 = 16
+ 
+@@ -212,6 +218,26 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+     return types.SimpleNamespace(rotq_rows = rotq_rows, w8a8_mm = w8a8_mm, triton = triton)
+ 
+ 
++@lru_cache(maxsize = 1)
++def _triton_version() -> Optional[str]:
++    try:
++        import triton
++        return str(triton.__version__)
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _rotq_warps(version: Optional[str] = None) -> int:
++    """Warps for ``rotq_rows``: an explicit ``UNSLOTH_NATIVE_INT8_RDNA_TILES`` rotq entry wins, else per Triton release
++    (``_ROTQ_WARPS_FROM``). The math per row does not depend on it: same tile, same K loop, bit-identical output."""
++    if _ROTQ_OVERRIDDEN:
++        return int(_CFG["rotq"][2])
++    match = re.match(r"(\d+)\.(\d+)", str(version if version is not None else _triton_version() or ""))
++    if match and (int(match.group(1)), int(match.group(2))) >= _ROTQ_WARPS_FROM[0]:
++        return _ROTQ_WARPS_FROM[1]
++    return int(_CFG["rotq"][2])
++
++
+ def _rotq_tile(k: int, group: int) -> Optional[tuple]:
+     """(group width, groups per row, BLOCK_M, rows per program), or None if K does not fit."""
+     g = int(group) if group else _QUANT_CHUNK
+@@ -251,7 +277,8 @@ def _rotq_launch(x2: Any, group: int) -> tuple:
+     if _STATE.get("broken"):
+         return reference_rotq(x2, group)
+     g, ng, bm, rows = tile
+-    _, bk, warps, stages = _CFG["rotq"]
++    _, bk, _, stages = _CFG["rotq"]
++    warps = _rotq_warps()
+     kern = _kernels()
+     triton = kern.triton
+     h = build_convrot_hadamard(g, device = x2.device, dtype = x2.dtype) if group else x2
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+index e198ab8109..7e7761a26b 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+@@ -225,11 +225,25 @@ def test_explicit_w8a8_unreadable_arch_stays_weight_only(rocm, monkeypatch):
+ 
+ 
+ def test_explicit_w8a8_ships_for_the_measured_families_only():
+-    assert set(tq._FAMILY_RDNA_EXPLICIT_W8A8) == {"flux.3-klein", "ltx-2.5"}
++    assert set(tq._FAMILY_RDNA_EXPLICIT_W8A8) == {"flux.3-klein", "flux.3-klein-base", "ltx-2.5"}
+     assert "flux.3-klein" not in tq._FAMILY_RDNA_AUTO_W8A8
++    assert "flux.3-klein-base" not in tq._FAMILY_RDNA_AUTO_W8A8
+     assert "ltx-2.5" not in tq._FAMILY_RDNA_AUTO_W8A8
+ 
+ 
++def test_klein_base_explicit_int8_runs_w8a8_on_gfx1151(rocm, monkeypatch):
++    # Same DiT as the distilled klein: an explicit int8 pick on gfx1151 runs W8A8 with the shared act quant instead of
++    # weight-only int8 (rotate + widen + bf16 GEMM per call, slower than bf16 there). AUTO is unchanged (bf16).
++    assert tq.rdna_explicit_w8a8_reason(_target(), "flux.3-klein-base")
++    assert tq.rdna_explicit_w8a8_reason(_target(), "FLUX.3-Klein-Base ")
++    assert tq.rdna_auto_w8a8_reason(_target(), "flux.3-klein-base") is None
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1100")
++    assert tq.rdna_explicit_w8a8_reason(_target(), "flux.3-klein-base") is None
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1151")
++    monkeypatch.setenv(nq.NATIVE_INT8_ACT_ENV, "0")
++    assert tq.rdna_explicit_w8a8_reason(_target(), "flux.3-klein-base") is None
++
++
+ def test_explicit_w8a8_reason_follows_the_explicit_compile_gates(rocm, monkeypatch):
+     assert tq.rdna_explicit_w8a8_reason(_target(), "flux.3-klein")
+     assert tq.rdna_explicit_w8a8_reason(_target(), "FLUX.3-Klein ")
+diff --git a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+index 9cd24d9336..7b54f96d23 100644
+--- a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+@@ -243,3 +243,38 @@ def test_kill_switch_keeps_a_layer_off_the_rdna_kernels_after_a_card_passed(monk
+     layer = nq.native_linear_class()(lin, nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
+     assert layer._rdna is False and layer._rdna_rocm is False
+     assert layer._rdna_on(_operand(1)) is False
++
++
++@pytest.mark.parametrize(
++    "version, warps",
++    [("3.8.0.post29", 8), ("3.8.0", 8), ("3.9.1", 8), ("3.6.0", 4), ("3.7.1", 4), ("3.2.0", 4), ("", 4)],
++)
++def test_rotq_warps_follow_the_triton_release(monkeypatch, version, warps):
++    # gfx1151: Triton 3.8 (triton-windows 3.8.0.post29) runs the rotate + quant kernel 16-34% faster at 8 warps than
++    # at 4 (codes and scales bit-identical); Triton 3.6 (Linux ROCm 7.13) is 3-13% slower at 8, so it keeps 4.
++    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", False)
++    assert rdna._rotq_warps(version) == warps
++
++
++def test_rotq_warps_keep_an_explicit_tile_override(monkeypatch):
++    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", True)
++    monkeypatch.setitem(rdna._CFG, "rotq", (64, 32, 2, 1))
++    assert rdna._rotq_warps("3.8.0") == 2
++    assert rdna._rotq_warps("3.6.0") == 2
++
++
++def test_rotq_launch_uses_the_release_warps(monkeypatch):
++    seen = {}
++
++    def fake_launch(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages):
++        seen["warps"], seen["bm"], seen["bk"] = warps, bm, bk
++
++    monkeypatch.setattr(rdna, "_launch_rotq", fake_launch)
++    monkeypatch.setattr(rdna, "_kernels", lambda: types.SimpleNamespace(triton = None))
++    monkeypatch.setattr(rdna, "_rotq_warps", lambda version = None: 8)
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {}, "broken": None, "rotq": None, "mm": None}
++    )
++    x = torch.zeros(4, 512, dtype = torch.float16)
++    rdna._rotq_launch(x, 0)
++    assert seen == {"warps": 8, "bm": 64, "bk": rdna._CFG["rotq"][1]}
