@@ -114,3 +114,24 @@ for b in ("ovk", "uvk"):
                    "group": "fitvk", "env": {}, "count": ["SET_ROWS", "pre-allocated"]})
 fv.append({"kind": "cmd", "name": "fv_vulkaninfo", "bin": "ovk", "exe": "llama-server", "args": ["--list-devices"], "timeout": 60, "tail": 10})
 dump("l_fitvk.json", fv)
+
+# ---- extra fix check: per-stream KV writes (pin-vksetrows) on upstream b12966 (9a811bab3c4) base U0 vs U1, Vulkan, gfx1151
+NOTHINK = {"enable_thinking": False}
+PAR = [{"messages": [{"role": "user", "content": q}], "max_tokens": 64, "temperature": 0.0, "chat_template_kwargs": NOTHINK}
+       for q in ["Write a short poem about the sea.", "List five prime numbers and explain why they are prime.",
+                 "What is the capital of France? Answer in one sentence.", "Describe a cat in three sentences."]]
+vs = []
+for b in ("U0", "U1"):
+    vs.append({"kind": "cmd", "name": "vs_%s_fitparams_np4" % b, "bin": b, "exe": "llama-fit-params", "args": B0 + ["--parallel", "4", "-lv", "4"],
+               "timeout": 900, "grep": [r"SET_ROWS", r"pre-allocated", r"per stream", r"n_ctx", r"-c ", r"error"], "tail": 15})
+    for name, extra, env in [("srv_np4_fa_on", ["--parallel", "4"], {}), ("srv_np4_fa_off", ["--parallel", "4", "-fa", "off"], {}),
+                             ("md5_np4_c32k_fa_on", ["--parallel", "4", "-c", "32768", "--fit", "off"], {}),
+                             ("md5_np4_c32k_fa_off", ["--parallel", "4", "-c", "32768", "--fit", "off", "-fa", "off"], {})]:
+        vs.append({"kind": "server", "name": "vs_%s_%s" % (b, name), "bin": b, "args": B0 + extra + ["-lv", "4"], "requests": PAR, "concurrent": True,
+                   "health_timeout": 900, "group": "vksr", "env": env, "count": ["SET_ROWS", "pre-allocated", "writing the cache per stream"]})
+for name, extra, env in [("md5_np4_c32k_fa_on_forced", ["--parallel", "4", "-c", "32768", "--fit", "off"], {"LLAMA_KV_SET_ROWS_PER_STREAM": "1"}),
+                         ("md5_np4_c32k_fa_off_forced", ["--parallel", "4", "-c", "32768", "--fit", "off", "-fa", "off"], {"LLAMA_KV_SET_ROWS_PER_STREAM": "1"}),
+                         ("srv_np4_fa_on_killswitch", ["--parallel", "4"], {"LLAMA_KV_SET_ROWS_PER_STREAM": "0"})]:
+    vs.append({"kind": "server", "name": "vs_U1_%s" % name, "bin": "U1", "args": B0 + extra + ["-lv", "4"], "requests": PAR, "concurrent": True,
+               "health_timeout": 900, "group": "vksr", "env": env, "count": ["SET_ROWS", "pre-allocated", "writing the cache per stream"]})
+dump("l_vksr.json", vs)

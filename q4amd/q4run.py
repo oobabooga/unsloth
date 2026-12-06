@@ -185,6 +185,27 @@ def do_server(a, bindir, env, logf, port):
         if a.get("multiturn"):
             mt = a["multiturn"]
             reqs = [dict(mt.get("params", {}), user=u) for u in mt["turns"]]
+        if a.get("concurrent"):
+            import concurrent.futures as cf
+
+            def one(i_rq):
+                i, rq = i_rq
+                r = {"i": i}
+                t1 = time.time()
+                try:
+                    st, js = http(base + "/v1/chat/completions", dict(rq), timeout=a.get("request_timeout", 1200))
+                    ch = (js.get("choices") or [{}])[0]
+                    msg = ch.get("message") or {}
+                    text = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+                    r.update({"status": st, "timings": js.get("timings"), "n_chars": len(text), "head": text[:120], "text": text[:2000],
+                              "finish": ch.get("finish_reason")})
+                except Exception as ex:  # noqa: BLE001
+                    r["error"] = repr(ex)[:300]
+                r["wall_s"] = round(time.time() - t1, 2)
+                return r
+            with cf.ThreadPoolExecutor(max_workers=len(reqs)) as ex:
+                row["requests"] = list(ex.map(one, list(enumerate(reqs))))
+            reqs = []
         for i, rq in enumerate(reqs):
             body = dict(rq)
             if "user" in body:

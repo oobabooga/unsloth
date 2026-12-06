@@ -71,7 +71,7 @@ def q4dev_cmd(only):
           if (-not (Test-Path "$W\\out\\sess\\res.jsonl")) {{ exit 1 }}'''
 
 
-def linux_mtp(jid="lmtp", title="Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt, 3 rotated reps (shared: one job per machine)", models="q4", bins="orocm ovk", plan="l_mtp.json", reps="3"):
+def linux_mtp(jid="lmtp", title="Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt, 3 rotated reps (shared: one job per machine)", models="q4", bins="orocm ovk", plan="l_mtp.json", reps="3", builds=""):
     return f'''
   {jid}:
     name: "{title}"
@@ -87,7 +87,7 @@ def linux_mtp(jid="lmtp", title="Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt
         run: |
           set -euo pipefail
           python3 amd_ci/lib/gate.py --host-only --expect-arch gfx1151 --out "$AMD_CI_WORK/out/host.json"
-      - name: Prep (models, prebuilt bins)
+{builds}      - name: Prep (models, prebuilt bins)
         timeout-minutes: 60
         run: |
           set +e
@@ -113,7 +113,15 @@ def linux_mtp(jid="lmtp", title="Linux MTP 0/1/2 decode, ROCm vs Vulkan prebuilt
 '''
 
 
-jobs = linux_mtp("lfitvk", "Linux Vulkan SET_ROWS abort: fit-params vs llama-server, prebuilt vs upstream (shared)", "q2", "ovk uvk", "l_fitvk.json", "1")
+BUILDS = """      - name: Build upstream b12966 base (U0) and base + fix (U1), Vulkan
+        timeout-minutes: 60
+        run: |
+          set +e
+          export HF_UI_VERSION=b12966
+          bash q4amd/build_linux.sh U0 up:9a811bab3c4242226acfcdff4b75e64d590a1e0f vk "llama-server llama-fit-params llama-bench"; echo "U0 rc=$?"
+          bash q4amd/build_linux.sh U1 up:9a811bab3c4242226acfcdff4b75e64d590a1e0f vk "llama-server llama-fit-params llama-bench" vksetrows.diff; echo "U1 rc=$?"
+"""
+jobs = linux_mtp("lvksr", "Linux Vulkan per-stream KV writes: upstream b12966 base vs fix (shared)", "q2", "", "l_vksr.json", "1", BUILDS)
 head = f'''name: "AMD CI: Qwen4-35B-A3B RDNA items on gfx1151 ({BR})"
 
 # Hand-assembled from the amd_ci templates (r273 / llama268 shape): llama.cpp release binaries, not an unsloth PR, so no states.py.
