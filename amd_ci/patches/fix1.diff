@@ -1,3 +1,215 @@
+diff --git a/tests/test_moe_autotune_pretuned.py b/tests/test_moe_autotune_pretuned.py
+new file mode 100644
+index 0000000000..759d01073e
+--- /dev/null
++++ b/tests/test_moe_autotune_pretuned.py
+@@ -0,0 +1,206 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""gfx1151 ships pretuned MoE tiles for common GEMM shapes: a first run with no disk cache entry
++uses them instead of tuning; a disk entry still wins; UNSLOTH_MOE_AUTOTUNE_FULL=1 and force_autotune
++tune; other archs, dtypes and shapes are unchanged. ROCm is simulated, so this runs on CPU."""
++
++import importlib
++import os
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("triton")
++pytest.importorskip("pandas")  # grouped_gemm kernels/tuning.py imports it
++
++MOE_DIR = ROOT / "unsloth" / "kernels" / "moe"
++GFX1151 = ("AMD Radeon 8060S", 11, 5, 20, "amdgpu-test")
++QWEN3_GATE_UP = dict(num_experts = 128, hidden_dim = 2048, intermediate_dim = 768, top_k = 8)
++
++
++@pytest.fixture
++def ac(monkeypatch, tmp_path):
++    for name, path in (
++        ("unsloth", ROOT / "unsloth"),
++        ("unsloth.kernels", ROOT / "unsloth" / "kernels"),
++        ("unsloth.kernels.moe", MOE_DIR),
++    ):
++        pkg = types.ModuleType(name)
++        pkg.__path__ = [str(path)]
++        monkeypatch.setitem(sys.modules, name, pkg)
++    for name in list(sys.modules):
++        if name.startswith("unsloth.kernels.moe."):
++            monkeypatch.delitem(sys.modules, name)
++    monkeypatch.setenv("HOME", str(tmp_path))
++    monkeypatch.setenv("USERPROFILE", str(tmp_path))
++    for var in ("UNSLOTH_MOE_DISABLE_AUTOTUNE", "UNSLOTH_MOE_AUTOTUNE_FULL"):
++        monkeypatch.delenv(var, raising = False)
++    module = importlib.import_module("unsloth.kernels.moe.autotune_cache")
++    at = importlib.import_module("unsloth.kernels.moe.grouped_gemm.kernels.autotuning")
++    module.clear_cache()
++    at._DEVICE_ARCHS.clear()
++    yield module, at
++    module.clear_cache()
++    for name in list(sys.modules):
++        if name.startswith("unsloth.kernels.moe."):
++            sys.modules.pop(name, None)
++
++
++def _device(
++    monkeypatch,
++    ac,
++    arch = "gfx1151:sramecc-:xnack-",
++    hip = "7.13.0",
++    version = None,
++):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (11, 5))
++    monkeypatch.setattr(torch.version, "hip", hip)
++    if version is not None:
++        monkeypatch.setattr(torch.version, "__version__", version)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda *a, **k: types.SimpleNamespace(gcnArchName = arch, name = "AMD Radeon 8060S"),
++    )
++    monkeypatch.setattr(ac, "_device_model", lambda *a, **k: GFX1151)
++    monkeypatch.setattr(ac, "_device_smem_per_block", lambda *a, **k: 65536)
++
++
++def _tiles(configs):
++    return tuple(
++        (c.BLOCK_SIZE_M, c.BLOCK_SIZE_N, c.BLOCK_SIZE_K, c.num_warps, c.num_stages) for c in configs
++    )
++
++
++def _no_tune(*a, **k):
++    raise AssertionError("autotuning ran although pretuned configs exist")
++
++
++def test_pretuned_entries_are_grid_and_shortlist_configs(ac):
++    _, at = ac
++    grids = {
++        "fwd": at.get_forward_configs(),
++        "dX": at.get_dX_kernel_configs(),
++        "dW": at.get_dW_kernel_configs(),
++    }
++    for arch, table in at._ROCM_PRETUNED_CONFIGS.items():
++        for shape, tiles in table.items():
++            assert len(shape) == 3 and len(tiles) == 3
++            for kind, tile in zip(("fwd", "dX", "dW"), tiles):
++                assert tile in {at._config_tuple(c) for c in grids[kind]}, (arch, shape, kind)
++                # A shortlist tune for the same shape can reach the pretuned tile.
++                assert tile in at._ROCM_AUTOTUNE_SHORTLISTS[arch][kind], (arch, shape, kind)
++
++
++def test_first_run_uses_pretuned_without_tuning(ac, monkeypatch):
++    ac, at = ac
++    _device(monkeypatch, ac)
++    monkeypatch.setattr(ac, "_run_moe_autotuning", _no_tune)
++    configs = ac.get_or_autotune_moe_kernels(dtype = torch.bfloat16, **QWEN3_GATE_UP)
++    assert _tiles(configs) == at._ROCM_PRETUNED_CONFIGS["gfx1151"][(128, 2048, 768)]
++    # Not written to disk: a later full tune is not shadowed by a shipped default.
++    cache_dir = Path(os.environ["HOME"]) / ".cache" / "unsloth" / "moe_autotune"
++    assert not list(cache_dir.glob("*.json"))
++
++
++def test_pretuned_on_rocm_wheel_without_hip(ac, monkeypatch):
++    ac, at = ac
++    _device(monkeypatch, ac, hip = None, version = "2.11.0+rocm7.14.0")
++    assert (
++        at.pretuned_configs(128, 768, 1024, torch.bfloat16)
++        == at._ROCM_PRETUNED_CONFIGS["gfx1151"][(128, 768, 1024)]
++    )
++
++
++def test_disk_entry_wins_over_pretuned(ac, monkeypatch):
++    ac, at = ac
++    _device(monkeypatch, ac)
++    from unsloth.kernels.moe.grouped_gemm.kernels.tuning import (
++        KernelConfigBackward_dW,
++        KernelConfigBackward_dX,
++        KernelConfigForward,
++    )
++
++    tuned = (
++        KernelConfigForward(
++            BLOCK_SIZE_M = 64, BLOCK_SIZE_N = 64, BLOCK_SIZE_K = 64, num_warps = 4, num_stages = 3
++        ),
++        KernelConfigBackward_dX(
++            BLOCK_SIZE_M = 64, BLOCK_SIZE_N = 64, BLOCK_SIZE_K = 64, num_warps = 4, num_stages = 3
++        ),
++        KernelConfigBackward_dW(
++            BLOCK_SIZE_M = 64, BLOCK_SIZE_N = 64, BLOCK_SIZE_K = 64, num_warps = 4, num_stages = 3
++        ),
++    )
++    key = ac._get_cache_key(
++        dtype = torch.bfloat16, device_capability = (11, 5), device_model = GFX1151, **QWEN3_GATE_UP
++    )
++    ac.save_cached_config(key, *tuned)
++    monkeypatch.setattr(ac, "_run_moe_autotuning", _no_tune)
++    configs = ac.get_or_autotune_moe_kernels(dtype = torch.bfloat16, **QWEN3_GATE_UP)
++    assert _tiles(configs) == _tiles(tuned)
++
++
++@pytest.mark.parametrize("how", ["env", "force"])
++def test_full_tune_requests_skip_pretuned(ac, monkeypatch, how):
++    ac, _ = ac
++    _device(monkeypatch, ac)
++    calls = []
++
++    def tune(*a, **k):
++        calls.append(a)
++        return ac._get_heuristic_configs(n_dim = 1536, k_dim = 2048, dtype = torch.bfloat16)
++
++    monkeypatch.setattr(ac, "_run_moe_autotuning", tune)
++    if how == "env":
++        monkeypatch.setenv("UNSLOTH_MOE_AUTOTUNE_FULL", "1")
++        ac.get_or_autotune_moe_kernels(dtype = torch.bfloat16, **QWEN3_GATE_UP)
++    else:
++        ac.get_or_autotune_moe_kernels(dtype = torch.bfloat16, force_autotune = True, **QWEN3_GATE_UP)
++    assert len(calls) == 1
++
++
++@pytest.mark.parametrize(
++    "case",
++    ["fp16", "fp32_weights", "unknown_shape", "gfx942", "cuda"],
++)
++def test_pretuned_declines(ac, monkeypatch, case):
++    cache, at = ac
++    if case == "gfx942":
++        _device(monkeypatch, cache, arch = "gfx942:sramecc+:xnack-")
++    elif case == "cuda":
++        _device(monkeypatch, cache, hip = None, version = "2.11.0+cu130")
++    else:
++        _device(monkeypatch, cache)
++    dtype, weight_dtype, shape = torch.bfloat16, None, (128, 2048, 768)
++    if case == "fp16":
++        dtype = torch.float16
++    elif case == "fp32_weights":
++        weight_dtype = torch.float32
++    elif case == "unknown_shape":
++        shape = (96, 2048, 768)
++    assert at.pretuned_configs(*shape, dtype, weight_dtype) is None
++
++
++def test_other_shapes_still_tune(ac, monkeypatch):
++    ac, _ = ac
++    _device(monkeypatch, ac)
++    calls = []
++
++    def tune(*a, **k):
++        calls.append(a)
++        return ac._get_heuristic_configs(n_dim = 1536, k_dim = 2048, dtype = torch.bfloat16)
++
++    monkeypatch.setattr(ac, "_run_moe_autotuning", tune)
++    ac.get_or_autotune_moe_kernels(
++        dtype = torch.bfloat16, num_experts = 96, hidden_dim = 2048, intermediate_dim = 768, top_k = 8
++    )
++    assert len(calls) == 1
 diff --git a/tests/test_moe_autotune_shortlist.py b/tests/test_moe_autotune_shortlist.py
 new file mode 100644
 index 0000000000..eebf117410
@@ -252,8 +464,86 @@ index 0000000000..eebf117410
 +        "dW": at._prune_kernel_configs_backward_dW,
 +    }
 +    assert {c.kwargs["BLOCK_SIZE_M"] for c in fn[kind](_grid(at, kind), None, **kw)} == {64}
+diff --git a/unsloth/kernels/moe/autotune_cache.py b/unsloth/kernels/moe/autotune_cache.py
+index 25c01eaded..098d0cf38f 100644
+--- a/unsloth/kernels/moe/autotune_cache.py
++++ b/unsloth/kernels/moe/autotune_cache.py
+@@ -267,6 +267,14 @@ def get_or_autotune_moe_kernels(
+             except Exception as e:
+                 logger.warning(f"Failed to reconstruct cached configs: {e}")
+ 
++    if not force_autotune:
++        configs = _pretuned_moe_configs(
++            num_experts, hidden_dim, intermediate_dim, dtype, weight_dtype, device
++        )
++        if configs is not None:
++            _kernel_config_cache[cache_key] = configs
++            return configs
++
+     if cache_key in _autotune_completed and not force_autotune:
+         logger.info(f"Autotuning already completed for: {cache_key}")
+         return _kernel_config_cache[cache_key]
+@@ -317,6 +325,58 @@ def get_or_autotune_moe_kernels(
+         )
+ 
+ 
++def _pretuned_moe_configs(
++    num_experts,
++    hidden_dim,
++    intermediate_dim,
++    dtype,
++    weight_dtype,
++    device = None,
++):
++    """Shipped tiles for a common MoE GEMM on this arch (no disk entry yet): the first run skips the tune.
++    Not written to the disk cache, so UNSLOTH_MOE_AUTOTUNE_FULL=1 or force_autotune still tunes."""
++    try:
++        from .grouped_gemm.kernels.autotuning import pretuned_configs
++        from .grouped_gemm.kernels.tuning import (
++            KernelConfigForward,
++            KernelConfigBackward_dX,
++            KernelConfigBackward_dW,
++        )
++
++        index = None if device is None else _cuda_index(device)
++        tiles = pretuned_configs(
++            num_experts, hidden_dim, intermediate_dim, dtype, weight_dtype, index = index
++        )
++        if tiles is None:
++            return None
++        configs = []
++        for cls, (m, n, k, warps, stages) in zip(
++            (KernelConfigForward, KernelConfigBackward_dX, KernelConfigBackward_dW), tiles
++        ):
++            configs.append(
++                cls(
++                    BLOCK_SIZE_M = m,
++                    BLOCK_SIZE_N = n,
++                    BLOCK_SIZE_K = k,
++                    num_warps = warps,
++                    num_stages = stages,
++                )
++            )
++        configs = _fit_configs_to_dims(tuple(configs), 2 * intermediate_dim, hidden_dim)
++        # Measured on this arch at these shapes: the LDS model over-counts there, as for a cache hit.
++        configs = _fit_configs_to_smem(
++            configs, dtype, weight_dtype, fit_rocm = False, **_device_kwargs(device)
++        )
++        logger.info(
++            f"Using pretuned MoE kernel configs: {num_experts} experts, {hidden_dim} hidden, "
++            f"{intermediate_dim} intermediate"
++        )
++        return configs
++    except Exception as e:
++        logger.warning(f"Pretuned MoE kernel configs unavailable: {e}")
++        return None
++
++
+ def _operand_cuda_device(device):
+     """``device`` when it names a CUDA card (torch.device, str or int), else None (current device)."""
+     if device is None or isinstance(device, int):
 diff --git a/unsloth/kernels/moe/grouped_gemm/kernels/autotuning.py b/unsloth/kernels/moe/grouped_gemm/kernels/autotuning.py
-index 3ff335338d..770dc6c291 100644
+index 3ff335338d..065ea1737d 100644
 --- a/unsloth/kernels/moe/grouped_gemm/kernels/autotuning.py
 +++ b/unsloth/kernels/moe/grouped_gemm/kernels/autotuning.py
 @@ -16,6 +16,7 @@ Autotuning utils
@@ -283,50 +573,64 @@ index 3ff335338d..770dc6c291 100644
          return True
      if permute_x and permute_y:
          return True
-@@ -349,7 +352,109 @@ def maybe_disable_tma(config: triton.Config):
+@@ -349,7 +352,143 @@ def maybe_disable_tma(config: triton.Config):
              config.kwargs[k] = False
  
  
 -def prune_kernel_configs_fwd(configs: list[triton.Config], args, **kwargs):
 +# ROCm archs whose MoE autotune benches a shortlist of the grid above, as (BLOCK_SIZE_M, BLOCK_SIZE_N,
 +# BLOCK_SIZE_K, num_warps, num_stages) per kernel. A cold tune compiles and benches every config that
-+# survives pruning; the shortlist keeps the tiles that won on this arch. UNSLOTH_MOE_AUTOTUNE_FULL=1
-+# benches the full grid. A shortlist that prunes to nothing falls back to the full grid.
++# survives pruning (16 per kernel on gfx1151); the shortlist keeps the tiles that won there. gfx1151 full
++# sweep, bf16, 8 MoE GEMM shapes (Qwen3-30B-A3B, Qwen3-Next, GLM-4.7-Flash, gpt-oss-20b, both GEMMs each):
++# these tiles were the fastest on every shape, and one dW tile won all 8. UNSLOTH_MOE_AUTOTUNE_FULL=1
++# benches the full grid; a shortlist that prunes to nothing falls back to it.
 +_ROCM_AUTOTUNE_SHORTLISTS = {
 +    "gfx1151": {
 +        "fwd": (
-+            (64, 64, 64, 4, 3),
-+            (64, 64, 64, 8, 3),
-+            (64, 128, 64, 4, 3),
 +            (64, 128, 64, 8, 3),
-+            (128, 64, 64, 4, 3),
-+            (128, 128, 64, 4, 3),
-+            (128, 128, 64, 8, 3),
-+            (64, 64, 128, 4, 3),
++            (64, 128, 64, 8, 4),
++            (128, 64, 64, 8, 3),
++            (128, 64, 64, 8, 4),
 +        ),
 +        "dX": (
-+            (64, 64, 64, 4, 3),
-+            (64, 64, 64, 8, 3),
-+            (64, 128, 64, 4, 3),
++            (64, 64, 128, 8, 3),
 +            (64, 128, 64, 8, 3),
-+            (128, 64, 64, 4, 3),
-+            (128, 128, 64, 4, 3),
-+            (128, 128, 64, 8, 3),
-+            (64, 64, 128, 4, 3),
++            (128, 64, 64, 8, 3),
 +        ),
-+        # 4 warps only: 8-warp dW tiles returned wrong dW on gfx1151.
-+        "dW": (
-+            (64, 64, 64, 4, 3),
-+            (64, 64, 64, 4, 4),
-+            (64, 128, 64, 4, 3),
-+            (128, 64, 64, 4, 3),
-+            (128, 128, 64, 4, 3),
-+            (64, 64, 128, 4, 3),
-+        ),
++        "dW": ((64, 64, 128, 4, 3),),
++    },
++}
++
++# Pretuned (fwd, dX, dW) tiles per ROCm arch for common MoE GEMMs, keyed like the autotune cache's shape:
++# (num_experts, hidden_dim, intermediate_dim) as passed to get_or_autotune_moe_kernels, bf16 operands. Each is
++# what the full gfx1151 sweep picked for that shape, so a first run skips the tune; a disk cache entry still
++# wins, and UNSLOTH_MOE_AUTOTUNE_FULL=1 or force_autotune tunes instead.
++_ROCM_PRETUNED_CONFIGS = {
++    "gfx1151": {
++        # Qwen3-30B-A3B: gate_up, down
++        (128, 2048, 768): ((128, 64, 64, 8, 3), (128, 64, 64, 8, 3), (64, 64, 128, 4, 3)),
++        (128, 768, 1024): ((64, 128, 64, 8, 4), (64, 128, 64, 8, 3), (64, 64, 128, 4, 3)),
++        # Qwen3-Next: gate_up, down
++        (512, 2048, 512): ((64, 128, 64, 8, 3), (64, 64, 128, 8, 3), (64, 64, 128, 4, 3)),
++        (512, 512, 1024): ((64, 128, 64, 8, 4), (64, 64, 128, 8, 3), (64, 64, 128, 4, 3)),
++        # GLM-4.7-Flash: gate_up, down
++        (64, 2048, 1536): ((128, 64, 64, 8, 4), (128, 64, 64, 8, 3), (64, 64, 128, 4, 3)),
++        (64, 1536, 1024): ((64, 128, 64, 8, 4), (64, 128, 64, 8, 3), (64, 64, 128, 4, 3)),
++        # gpt-oss-20b (bf16 experts): gate_up, down
++        (32, 2880, 2880): ((64, 128, 64, 8, 3), (64, 128, 64, 8, 3), (64, 64, 128, 4, 3)),
++        (32, 2880, 1440): ((64, 128, 64, 8, 3), (128, 64, 64, 8, 3), (64, 64, 128, 4, 3)),
 +    },
 +}
 +
 +_DEVICE_ARCHS = {}
++
++
++def _is_rocm_torch() -> bool:
++    # torch.version.hip, or a +rocm tag for wheels that leave hip unset (unsloth.rocm_build.is_rocm_torch).
++    if getattr(torch.version, "hip", None):
++        return True
++    version = getattr(torch.version, "__version__", None)
++    return isinstance(version, str) and "rocm" in version.lower()
 +
 +
 +def _full_autotune_requested() -> bool:
@@ -338,12 +642,13 @@ index 3ff335338d..770dc6c291 100644
 +    )
 +
 +
-+def _current_device_arch():
-+    """gcnArchName of the current device without feature flags ("gfx1151"); None off ROCm."""
++def _current_device_arch(index = None):
++    """gcnArchName of device `index` (default: current) without feature flags ("gfx1151"); None off ROCm."""
 +    try:
-+        if not getattr(torch.version, "hip", None) or not torch.cuda.is_available():
++        if not _is_rocm_torch() or not torch.cuda.is_available():
 +            return None
-+        index = torch.cuda.current_device()
++        if index is None:
++            index = torch.cuda.current_device()
 +    except Exception:
 +        return None
 +    if index not in _DEVICE_ARCHS:
@@ -375,6 +680,25 @@ index 3ff335338d..770dc6c291 100644
 +    return _ROCM_AUTOTUNE_SHORTLISTS.get(arch, {}).get(kind)
 +
 +
++def pretuned_configs(
++    num_experts,
++    hidden_dim,
++    intermediate_dim,
++    dtype,
++    weight_dtype = None,
++    index = None,
++):
++    """(fwd, dX, dW) tile tuples pretuned for this MoE GEMM on device `index`'s arch, else None."""
++    if _full_autotune_requested() or dtype != torch.bfloat16:
++        return None
++    if weight_dtype is not None and weight_dtype != dtype:
++        return None
++    table = _ROCM_PRETUNED_CONFIGS.get(_current_device_arch(index))
++    if not table:
++        return None
++    return table.get((num_experts, hidden_dim, intermediate_dim))
++
++
 +def _prune_with_shortlist(configs, kind: str, prune):
 +    shortlist = autotune_shortlist(kind)
 +    if shortlist:
@@ -394,7 +718,7 @@ index 3ff335338d..770dc6c291 100644
      x = kwargs["x_ptr"]
      dtype = x.dtype
  
-@@ -374,7 +479,7 @@ def prune_kernel_configs_fwd(configs: list[triton.Config], args, **kwargs):
+@@ -374,7 +513,7 @@ def prune_kernel_configs_fwd(configs: list[triton.Config], args, **kwargs):
      return pruned_configs
  
  
@@ -403,7 +727,7 @@ index 3ff335338d..770dc6c291 100644
      dtype = kwargs["w_ptr"].dtype
  
      logger.debug(f"Pruning configs: {len(configs)}")
-@@ -394,7 +499,7 @@ def prune_dX_configs(configs: List[triton.Config], args, **kwargs):
+@@ -394,7 +533,7 @@ def prune_dX_configs(configs: List[triton.Config], args, **kwargs):
      return pruned_configs
  
  
@@ -412,7 +736,7 @@ index 3ff335338d..770dc6c291 100644
      dtype = kwargs["x_ptr"].dtype
  
      pruned_configs = []
-@@ -411,3 +516,21 @@ def prune_kernel_configs_backward_dW(configs: list[triton.Config], args, **kwarg
+@@ -411,3 +550,21 @@ def prune_kernel_configs_backward_dW(configs: list[triton.Config], args, **kwarg
  
      logger.debug(f"Pruned configs: {len(pruned_configs)}")
      return pruned_configs

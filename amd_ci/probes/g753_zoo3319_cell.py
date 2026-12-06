@@ -11,6 +11,8 @@ import time
 
 import torch
 
+os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
+
 torch.set_num_threads(8)
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402

@@ -37,8 +37,9 @@ def gates(obs):
                     f"{c.get('arch')} hip {c.get('hip')} torch {c.get('torch')} triton {c.get('triton')}"))
         out.append((f"{name} backend unsloth_triton", c.get("moe_backend") == "unsloth_triton", str(c.get("moe_backend"))))
         out.append((f"{name} own autotuning module", str(c.get("autotuning_file", "")).startswith(ck), str(c.get("autotuning_file"))))
-        out.append((f"{name} cold arm autotuned", (c.get("moe_autotune_calls_first_step") or 0) > 0,
-                    f"calls {c.get('moe_autotune_calls_first_step')} benches {c.get('benches_first_step')}"))
+        if name == "base":
+            out.append((f"{name} cold arm autotuned", (c.get("moe_autotune_calls_first_step") or 0) > 0,
+                        f"calls {c.get('moe_autotune_calls_first_step')} benches {c.get('benches_first_step')}"))
         for w in ("warm1", "warm2"):
             r = _arm(o, w)
             out.append((f"{name} {w} hit the cache", bool(r) and r.get("moe_autotune_calls_first_step") == 0,
