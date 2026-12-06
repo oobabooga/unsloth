@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Observes the GRPO kept-set head-gradient backward on the GPU: aten::mm.dtype calls, grads vs the dense backward."""
+import argparse, json, os, sys, time, traceback
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--state", required = True)
+ap.add_argument("--checkout", required = True, type = Path)
+ap.add_argument("--out", required = True, type = Path)
+args, _ = ap.parse_known_args()
+obs = {"state": args.state}
+try:
+    sys.path.insert(0, str(args.checkout.resolve()))
+    os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
+    import torch
+    obs.update(torch = torch.__version__, hip = getattr(torch.version, "hip", None),
+               gpu_available = torch.cuda.is_available())
+    import unsloth_zoo.rl_replacements as rr
+    obs["zoo_file"] = rr.__file__
+    obs["zoo_from_checkout"] = os.path.abspath(rr.__file__).startswith(str(args.checkout.resolve()))
+    dev = "cuda"
+    obs["arch"] = torch.cuda.get_device_properties(0).gcnArchName
+
+    class Count(torch.utils._python_dispatch.TorchDispatchMode):
+        def __init__(self):
+            super().__init__(); self.n = {}
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            k = str(func); self.n[k] = self.n.get(k, 0) + 1
+            return func(*args, **(kwargs or {}))
+
+    cases = {}
+    for dt in (torch.float16, torch.bfloat16):
+        g = torch.Generator().manual_seed(35)
+        V, H = 32000, 2048
+        hidden = torch.randn(1, 64, H, generator = g).to(dev, dt)
+        head = (torch.randn(V, H, generator = g) * 0.05).to(dev, dt)
+        index = torch.randint(0, V, (1, 64), generator = g).to(dev)
+        res = {}
+        for mode in ("dense", "sparse"):
+            os.environ["UNSLOTH_GRPO_KEPT_SET_SPARSE"] = "0" if mode == "dense" else "1"
+            w = head.clone().requires_grad_(True)
+            before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+            out = rr.grpo_kept_set_logprobs(hidden, w, index, chunks = 4, support_top_k = 64)
+            loss = out.float().sum()
+            with Count() as c:
+                loss.backward()
+            torch.cuda.synchronize()
+            times = []
+            for _ in range(3):
+                w.grad = None
+                out = rr.grpo_kept_set_logprobs(hidden, w, index, chunks = 4, support_top_k = 64)
+                l2 = out.float().sum(); torch.cuda.synchronize(); t = time.perf_counter()
+                l2.backward(); torch.cuda.synchronize(); times.append(time.perf_counter() - t)
+            res[mode] = dict(sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before,
+                             mm_dtype_calls = sum(v for k, v in c.n.items() if k.startswith("aten.mm.dtype")),
+                             bwd_ms_median = sorted(times)[1] * 1e3,
+                             grad = w.grad.float())
+        d = res["dense"]["grad"]; s = res["sparse"]["grad"]
+        cases[str(dt)] = dict(
+            dense_sparse_calls = res["dense"]["sparse_calls"], sparse_sparse_calls = res["sparse"]["sparse_calls"],
+            sparse_mm_dtype_calls = res["sparse"]["mm_dtype_calls"], dense_mm_dtype_calls = res["dense"]["mm_dtype_calls"],
+            max_abs_diff = float((s - d).abs().max()), dense_absmax = float(d.abs().max()),
+            finite = bool(torch.isfinite(s).all()),
+            sparse_bwd_ms = res["sparse"]["bwd_ms_median"], dense_bwd_ms = res["dense"]["bwd_ms_median"])
+    obs["cases"] = cases
+except Exception:
+    obs["error"] = traceback.format_exc()[-3000:]
+args.out.write_text(json.dumps(obs, indent = 1), encoding = "utf-8")
