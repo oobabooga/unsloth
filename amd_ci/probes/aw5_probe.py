@@ -55,11 +55,16 @@ def build_env(work: Path, uck: str, a) -> dict:
     if marker.is_file():
         info["reused"] = True
     else:
+        reqs = Path(uck) / "studio" / "backend" / "requirements" / "studio.txt"
+        # datasets / huggingface-hub pins conflict with trl's floor; the core stack above keeps its own.
+        keep = [ln for ln in reqs.read_text(encoding = "utf-8").splitlines()
+                if not ln.strip().lower().startswith(("datasets", "huggingface-hub", "huggingface_hub"))]
+        freqs = work / "aw5_studio_reqs.txt"
+        freqs.write_text("\n".join(keep) + "\n", encoding = "utf-8")
         steps = [
             ("stack", pip_cmd(py) + ["--extra-index-url", PYPI, f"transformers=={a.transformers}", f"trl=={a.trl}",
                                      f"peft=={a.peft}", *STACK, a.triton]),
-            ("studio_reqs", pip_cmd(py) + ["--extra-index-url", PYPI, "-r",
-                                           str(Path(uck) / "studio" / "backend" / "requirements" / "studio.txt"),
+            ("studio_reqs", pip_cmd(py) + ["--extra-index-url", PYPI, "-r", str(freqs),
                                            f"transformers=={a.transformers}", f"trl=={a.trl}", f"peft=={a.peft}", a.triton]),
             ("unsloth_meta", pip_cmd(py) + ["--extra-index-url", PYPI, "--no-deps", "unsloth", "unsloth_zoo"]),
         ]
@@ -67,7 +72,7 @@ def build_env(work: Path, uck: str, a) -> dict:
         for name, cmd in steps:
             rc = sh(cmd, log, timeout = 3000)
             info["steps"][name] = rc
-            if rc != 0 and name != "studio_reqs":
+            if rc != 0:
                 info["error"] = f"step {name} rc={rc}"
                 info["log_tail"] = tail(log)
                 return info
