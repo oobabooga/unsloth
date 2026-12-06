@@ -1,0 +1,272 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_math.py b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+index e7136f7704..9fd1aeb4ac 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_math.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+@@ -54,9 +54,16 @@ def _bounded_attention(
+ ):
+     import torch
+     from .diffusion_attention import mps_prefill_attention
++    from .diffusion_qwenimage21_rocm import int8_takes_whole
+ 
+     rows = _query_rows(query, key, budget)
+-    if mps_prefill_attention(query, key, value, mask, seq_dim = 1):
++    whole = mask is None and causal_offset is None
++    if whole and int8_takes_whole(
++        dispatch, query, key, value, attn_mask = None, dropout_p = 0.0, **kwargs
++    ):
++        # the INT8 kernel never builds the scores, and 512-row parts would all fall below its token floor
++        rows = max(1, query.shape[1])
++    elif mps_prefill_attention(query, key, value, mask, seq_dim = 1):
+         # Decided per call: the prefill kernel never builds the scores, so neither budget nor element cap applies.
+         rows = max(1, query.shape[1])
+     outputs = []
+@@ -107,8 +114,8 @@ def _processor_class():
+     from diffusers.models.transformers.transformer_qwenimage21 import (
+         QwenImage21AttnProcessor,
+         _qwenimage21_prepare_qkv,
+-        dispatch_attention_fn,
+     )
++    from .diffusion_qwenimage21_rocm import _current_dispatch
+ 
+     def prepare_qkv(*args):
+         # Read per call so an installed diffusion_mps_glue prepare is picked up.
+@@ -153,7 +160,7 @@ def _processor_class():
+                     query,
+                     key,
+                     value,
+-                    dispatch_attention_fn,
++                    _current_dispatch(),
+                     mask = attention_mask,
+                     budget = self._unsloth_score_budget,
+                     backend = self._attention_backend,
+@@ -167,7 +174,7 @@ def _processor_class():
+                             query[:, start:end],
+                             key[:, :end],
+                             value[:, :end],
+-                            dispatch_attention_fn,
++                            _current_dispatch(),
+                             mask = None if key_valid is None else key_valid[:, None, None, :end],
+                             causal_offset = start if is_text else None,
+                             budget = self._unsloth_score_budget,
+@@ -181,7 +188,7 @@ def _processor_class():
+                         query[:, prefix_len:],
+                         key,
+                         value,
+-                        dispatch_attention_fn,
++                        _current_dispatch(),
+                         mask = None if key_valid is None else key_valid[:, None, None, :],
+                         budget = self._unsloth_score_budget,
+                         backend = None,
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+index 42802b03e8..43d62b5171 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+@@ -12,6 +12,9 @@ from .rocm_bf16 import is_rocm_torch
+ from .diffusion_compiling import is_compiling as _thread_compiling
+ 
+ QUERY_CHUNK_ENV = "UNSLOTH_QWEN_IMAGE_ROCM_QUERY_CHUNKING"
++# "0" chunks INT8-routed queries again; by default a query the INT8 route takes whole is never chunked, since every
++# 512-row chunk is below the route's token floor and would fall back to SDPA.
++INT8_FULL_QUERY_ENV = "UNSLOTH_QWEN_IMAGE_ROCM_INT8_FULL_QUERY"
+ QUERY_CHUNK_SIZE = 512
+ MIN_QUERY_TOKENS = 8192
+ # gfx1151 and gfx1201 are measured; gfx1200 runs gfx1201's AOTriton kernels and tuning.
+@@ -66,6 +69,36 @@ def _can_chunk(processor, attn, hidden_states, attention_mask, segments, key_val
+     )
+ 
+ 
++def _current_dispatch() -> Any:
++    """diffusers' ``dispatch_attention_fn`` as the module holds it now: the INT8 route swaps it in after the class is
++    built, so a closure captured at class creation would bypass the route."""
++    from diffusers.models.transformers import transformer_qwenimage21 as q21_module
++    return q21_module.dispatch_attention_fn
++
++
++def int8_takes_whole(dispatch: Any, query: Any, key: Any, value: Any, **kwargs: Any) -> bool:
++    """True when ``dispatch`` is the INT8 routing wrapper and its route takes this whole call (chunks would not)."""
++    backend = kwargs.get("backend")
++    if (
++        backend is None
++        or type(backend) is str
++        or not getattr(dispatch, "_unsloth_int8_dispatch", False)
++    ):
++        return False
++    setting = (os.environ.get(INT8_FULL_QUERY_ENV) or "1").strip().lower()
++    if setting in ("0", "false", "off", "no"):
++        return False
++    from .diffusion_int8_attention_dispatch import Int8Route, _cached_reason
++
++    if not isinstance(backend, Int8Route):
++        return False
++    # the same verdict, cached per signature, that the wrapper reaches for this call
++    return (
++        _cached_reason(backend, (query, key, value), {**kwargs, "backend": backend.incumbent})
++        is None
++    )
++
++
+ def _chunk_attention(query: Any, key: Any, value: Any, dispatch: Any, **kwargs: Any) -> Any:
+     import torch
+     return torch.cat(
+@@ -83,10 +116,12 @@ def _processor_class() -> type:
+     from diffusers.models.transformers.transformer_qwenimage21 import (
+         QwenImage21AttnProcessor,
+         _qwenimage21_prepare_qkv,
+-        dispatch_attention_fn,
+     )
+ 
+     class ChunkedQwenImage21AttnProcessor(QwenImage21AttnProcessor):
++        # reads dispatch_attention_fn through _current_dispatch, which the INT8 route's code scan cannot see
++        _calls_dispatch_attention_fn = True
++
+         def __call__(
+             self,
+             attn,
+@@ -114,16 +149,17 @@ def _processor_class() -> type:
+             query, key, value, seq_len_q = _qwenimage21_prepare_qkv(
+                 attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice
+             )
+-            output = _chunk_attention(
+-                query,
+-                key,
+-                value,
+-                dispatch_attention_fn,
+-                attn_mask = None,
+-                dropout_p = 0.0,
+-                backend = self._attention_backend,
+-                parallel_config = self._parallel_config,
+-            )
++            dispatch = _current_dispatch()
++            kwargs = {
++                "attn_mask": None,
++                "dropout_p": 0.0,
++                "backend": self._attention_backend,
++                "parallel_config": self._parallel_config,
++            }
++            if int8_takes_whole(dispatch, query, key, value, **kwargs):
++                output = dispatch(query, key, value, **kwargs)
++            else:
++                output = _chunk_attention(query, key, value, dispatch, **kwargs)
+             output = output[:, :seq_len_q].flatten(2, 3).type_as(query)
+             return attn.to_out[1](attn.to_out[0](output))
+ 
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_math.py b/studio/backend/tests/test_diffusion_qwenimage21_math.py
+index 9364a69618..463e06c554 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_math.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_math.py
+@@ -299,3 +299,25 @@ def test_qwen_image_21_1024_splits_below_the_mps_element_cap():
+     assert rows < 4096 and rows * 32 * 4352 <= bounded.MPS_SCORE_ELEMENTS
+     k = torch.empty(1, 2560, 32, 1, dtype = torch.bfloat16)
+     assert bounded._query_rows(torch.empty(1, 2304, 32, 1, dtype = torch.bfloat16), k, 2**34) >= 2304
++
++
++@pytest.mark.parametrize("routed", [True, False])
++def test_int8_routed_decode_is_not_split_below_the_route_floor(monkeypatch, routed):
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    monkeypatch.setattr(D, "_on_card", lambda x, r: True)
++    D._DECISIONS.clear()
++    route = D.Int8Route(None, 1024, torch.float32, 0, 8, "triton", cards = {0: 1024})
++    q, k, v = torch.randn(1, 1100, 2, 8), torch.randn(1, 1200, 2, 8), torch.randn(1, 1200, 2, 8)
++    calls = []
++
++    def dispatch(q, k, v, **kw):
++        calls.append(q.shape[1])
++        return q.new_zeros(q.shape)
++
++    dispatch._unsloth_int8_dispatch = True
++    bounded._bounded_attention(
++        q, k, v, dispatch, backend = route if routed else "native", parallel_config = None
++    )
++    D._DECISIONS.clear()
++    assert calls == ([1100] if routed else [512, 512, 76])
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+index 4b154296ed..c44e034b6b 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+@@ -193,3 +193,85 @@ def test_cached_decode_preserves_prefix_and_projections(monkeypatch):
+         actual = patched(attn, target, layer_cache = other_cache, kv_cache_mode = "cached")
+         torch.testing.assert_close(actual, expected)
+         assert other_cache.k.shape[1] == 7
++
++
++def _routed(calls):
++    def dispatch(query, key, value, **kwargs):
++        calls.append(query.shape[1])
++        return query.new_zeros((*query.shape[:-1], value.shape[-1]))
++
++    dispatch._unsloth_int8_dispatch = True
++    return dispatch
++
++
++@pytest.fixture
++def int8_route(monkeypatch):
++    torch = pytest.importorskip("torch")
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    # CPU stand-in for the route's card: the meta tensors below have no CUDA index, so the card's floor applies
++    monkeypatch.setattr(D, "_on_card", lambda x, route: True)
++    D._DECISIONS.clear()
++    yield D.Int8Route(None, D.MIN_TOKENS, torch.bfloat16, 0, 128, "triton", cards = {0: 1024})
++    D._DECISIONS.clear()
++
++
++def _qkv(rows, keys = None):
++    torch = pytest.importorskip("torch")
++    q = torch.empty(1, rows, 32, 128, dtype = torch.bfloat16, device = "meta")
++    k = torch.empty(1, keys or rows, 32, 128, dtype = torch.bfloat16, device = "meta")
++    return q, k, torch.empty_like(k)
++
++
++def test_int8_route_takes_the_whole_query_not_short_chunks(monkeypatch, int8_route):
++    # Int8Route equals "native", so the processor is chunk-eligible; each 512-row chunk is below the 1024 floor
++    assert int8_route == "native"
++    calls = []
++    dispatch = _routed(calls)
++    kwargs = {"attn_mask": None, "dropout_p": 0.0, "backend": int8_route, "parallel_config": None}
++    assert chunks.int8_takes_whole(dispatch, *_qkv(9216), **kwargs)
++    assert chunks.int8_takes_whole(dispatch, *_qkv(9216, 9472), **kwargs)
++    assert not chunks.int8_takes_whole(dispatch, *_qkv(chunks.QUERY_CHUNK_SIZE, 9216), **kwargs)
++    # plain native SDPA keeps the chunks the AOTriton slowdown needs
++    assert not chunks.int8_takes_whole(dispatch, *_qkv(9216), **{**kwargs, "backend": "native"})
++    # without the routing wrapper the route would hand the whole query to SDPA
++    assert not chunks.int8_takes_whole(lambda *a, **k: None, *_qkv(9216), **kwargs)
++    # a raised floor on the card (torch's attention won the long race) keeps SDPA, so the chunks stay
++    int8_route.cards[0] = int8_route.min_tokens = 16384
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    D._DECISIONS.clear()
++    assert not chunks.int8_takes_whole(dispatch, *_qkv(9216), **kwargs)
++    int8_route.cards[0] = int8_route.min_tokens = 1024
++    D._DECISIONS.clear()
++    monkeypatch.setenv(chunks.INT8_FULL_QUERY_ENV, "0")
++    assert not chunks.int8_takes_whole(dispatch, *_qkv(9216), **kwargs)
++
++
++@pytest.mark.parametrize("route_kind", ["int8", "native", "kill"])
++def test_processor_sends_int8_routed_query_whole(monkeypatch, route_kind):
++    torch = pytest.importorskip("torch")
++    module = pytest.importorskip("diffusers.models.transformers.transformer_qwenimage21")
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    attn = module.QwenImage21Attention(dim = 16, heads = 2, dim_head = 8)
++    patched = chunks._processor_class()()
++    route = D.Int8Route(None, 1024, torch.float32, 0, 8, "triton", cards = {0: 1024})
++    patched._attention_backend = "native" if route_kind == "native" else route
++    if route_kind == "kill":
++        monkeypatch.setenv(chunks.INT8_FULL_QUERY_ENV, "0")
++    monkeypatch.setattr(D, "_on_card", lambda x, r: True)
++    D._DECISIONS.clear()
++    calls = []
++    # installed after the processor class exists, as the INT8 route does at load
++    monkeypatch.setattr(module, "dispatch_attention_fn", _routed(calls))
++    monkeypatch.setattr(chunks, "_can_chunk", lambda *a: True)
++    with torch.inference_mode():
++        patched(attn, torch.randn(1, 1100, 16))
++    D._DECISIONS.clear()
++    assert calls == ([1100] if route_kind == "int8" else [512, 512, 76])
++
++
++def test_chunked_processor_stays_routable():
++    from core.inference import diffusion_int8_attention_dispatch as D
++    assert D._calls_dispatch(chunks._processor_class()())
