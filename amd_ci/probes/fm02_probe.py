@@ -170,7 +170,7 @@ def main() -> int:
         obs["zoo_clone"] = [rc, rc2]
     zoo_head = scratch / "zoo_head"
     if args.feature_zoo_sha and not zoo_head.exists():
-        obs["zoo_head_clone"] = [sh(["git", "clone", "-q", str(zoo), str(zoo_head)], log, timeout = 900),
+        obs["zoo_head_clone"] = [sh(["git", "clone", "-q", "--filter=blob:none", args.zoo_repo, str(zoo_head)], log, timeout = 900),
                                  sh(["git", "fetch", "-q", args.zoo_repo, "+refs/heads/*:refs/remotes/up/*"], log, cwd = str(zoo_head), timeout = 900),
                                  sh(["git", "checkout", "-q", "--detach", args.feature_zoo_sha], log, cwd = str(zoo_head))]
         obs["zoo_head_sha"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd = zoo_head, capture_output = True,
