@@ -101,9 +101,11 @@ def main():
         return
     lens = [int(x) for x in args.lens.split(",") if x]
     losses, times = [], []
+    warm_times = []
     for i in range(args.warmup):
+        torch.cuda.synchronize(); t0 = time.perf_counter()
         losses.append(step(batch(lens[i % len(lens)])))
-    torch.cuda.synchronize()
+        torch.cuda.synchronize(); warm_times.append(time.perf_counter() - t0)
     for T in lens:
         torch.cuda.synchronize(); t0 = time.perf_counter()
         losses.append(step(batch(T)))
@@ -115,6 +117,12 @@ def main():
                           "n_results": len(list(tun.get_results() or ()))}
     except Exception as e:  # noqa: BLE001
         res["tunable"] = {"error": repr(e)}
+    try:
+        from unsloth_zoo import rocm_tunableop as _rt
+        res["zoo_tunableop_state"] = dict(_rt.TUNABLEOP_STATE)
+    except Exception as e:  # noqa: BLE001
+        res["zoo_tunableop_state"] = repr(e)
+    res["warmup_s"] = warm_times
     res["stage"] = "done"
 
 

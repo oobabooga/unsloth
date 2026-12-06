@@ -119,6 +119,9 @@ def main() -> int:
     ap.add_argument("--order", default = "default,wild_synth,exact,wild_native,default,wild_synth,wild_native,default,exact@seed,default@seed")
     ap.add_argument("--tune-ms", type = int, default = 15)
     ap.add_argument("--tune-timeout", type = int, default = 5400)
+    ap.add_argument("--feature-zoo-sha", default = "", help = "zoo commit with UNSLOTH_ROCM_TUNABLEOP: base (--zoo-sha) vs this")
+    ap.add_argument("--feature-only", action = "store_true")
+    ap.add_argument("--feature-order", default = "zbase,zhead,zbase,zhead,zhead,zbase")
     args = ap.parse_args()
     args.out = args.out.resolve()
     out_dir = args.out.parent / "fm02"
@@ -165,6 +168,13 @@ def main() -> int:
         rc = sh(["git", "clone", "-q", "--filter=blob:none", args.zoo_repo, str(zoo)], log, timeout = 900)
         rc2 = sh(["git", "checkout", "-q", "--detach", args.zoo_sha], log, cwd = str(zoo))
         obs["zoo_clone"] = [rc, rc2]
+    zoo_head = scratch / "zoo_head"
+    if args.feature_zoo_sha and not zoo_head.exists():
+        obs["zoo_head_clone"] = [sh(["git", "clone", "-q", str(zoo), str(zoo_head)], log, timeout = 900),
+                                 sh(["git", "fetch", "-q", args.zoo_repo, "+refs/heads/*:refs/remotes/up/*"], log, cwd = str(zoo_head), timeout = 900),
+                                 sh(["git", "checkout", "-q", "--detach", args.feature_zoo_sha], log, cwd = str(zoo_head))]
+        obs["zoo_head_sha"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd = zoo_head, capture_output = True,
+                                             text = True).stdout.strip()
     obs["zoo_head"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd = zoo, capture_output = True, text = True).stdout.strip()
     base_env = dict(os.environ)
     for k in list(base_env):
@@ -212,6 +222,24 @@ def main() -> int:
         ms.mkdir(parents = True, exist_ok = True)
         uc = {"UNSLOTH_COMPILE_LOCATION": str(ms / "unsloth_compiled_cache")}
         cell = ["--model", str(d)]
+        if args.feature_zoo_sha:
+            M["feature"] = []
+            tab = ms / "feature_table.csv"
+            for i, arm in enumerate(args.feature_order.split(",")):
+                tree = zoo if arm == "zbase" else zoo_head
+                env = {**uc, "UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(tab),
+                       "PYTHONPATH": os.pathsep.join([args.checkout, str(tree)])}
+                had = tab.is_file()
+                r = run(f"{short}_feat{i}_{arm}", cell + ["--mode", "time", "--arm", "default", "--warmup", "1",
+                                                          "--lens", ",".join(map(str, [args.seed_len] + lens))],
+                        env, ms / f"run_f{i}", 3600)
+                r["arm"], r["table_existed"] = arm, had
+                M["feature"].append(r)
+                dump()
+            if tab.is_file():
+                shutil.copy2(tab, out_dir / f"{short}_feature_table.csv")
+            if args.feature_only:
+                continue
         M["tune"] = run(f"{short}_tune", cell + ["--mode", "tune", "--seed-len", str(args.seed_len)],
                         {**uc, "PYTORCH_TUNABLEOP_FILENAME": str(ms / "raw%d.csv"),
                          "PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS": str(args.tune_ms),

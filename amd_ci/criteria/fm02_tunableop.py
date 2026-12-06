@@ -22,12 +22,34 @@ def summarise(M):
     return {k: {"n": len(v), "med_tok_s": _med(v), "spread": (max(v) - min(v)) / _med(v)} for k, v in s.items()}
 
 
+def summarise_feature(M):
+    s = {}
+    for r in M.get("feature") or []:
+        if r.get("tok_per_s"):
+            key = r["arm"] + ("_cached" if r["arm"] == "zhead" and r.get("table_existed") else "_cold" if r["arm"] == "zhead" else "")
+            s.setdefault(key, []).append(r["tok_per_s"])
+    return {k: {"n": len(v), "med_tok_s": _med(v), "spread": (max(v) - min(v)) / _med(v)} for k, v in s.items()}
+
+
 def gates(obs):
     h = obs.get("head") or {}
     out = [("head built its environment", not (h.get("env") or {}).get("error"), str((h.get("env") or {}).get("error"))[:300])]
     models = h.get("models") or {}
     out.append(("models present", bool(models), ",".join(models)))
     for name, M in models.items():
+        if M.get("feature") is not None:
+            f = M["feature"]
+            done = [r for r in f if r.get("tok_per_s")]
+            out.append((f"{name}: every feature process finished", bool(f) and len(done) == len(f), f"{len(done)}/{len(f)}"))
+            heads = [r for r in f if r.get("arm") == "zhead"]
+            out.append((f"{name}: head engaged (wildcard phase)", bool(heads) and all(
+                isinstance(r.get("zoo_tunableop_state"), dict) and r["zoo_tunableop_state"].get("phase") in ("wildcard", "cached")
+                for r in heads), str([r.get("zoo_tunableop_state") for r in heads])[:400]))
+            bases = [r for r in f if r.get("arm") == "zbase"]
+            out.append((f"{name}: base untouched", bool(bases) and all(not isinstance(r.get("zoo_tunableop_state"), dict)
+                                                                     for r in bases), str([r.get("zoo_tunableop_state") for r in bases])[:300]))
+            if not M.get("tune"):
+                continue
         tu = M.get("tune") or {}
         v = tu.get("versions") or {}
         out.append((f"{name}: torch 2.15 ROCm gfx1151", str(v.get("torch", "")).startswith("2.15") and str(v.get("arch", "")).startswith("gfx1151"),
@@ -44,7 +66,7 @@ def table(obs):
     h = obs.get("head") or {}
     rows = ["| model | arm | runs | median tok/s | spread |", "|---|---|---|---|---|"]
     for name, M in (h.get("models") or {}).items():
-        for arm, s in summarise(M).items():
+        for arm, s in {**summarise(M), **summarise_feature(M)}.items():
             rows.append(f"| {name} | {arm} | {s['n']} | {s['med_tok_s']:.1f} | {s['spread'] * 100:.2f}% |")
     return "\n".join(rows)
 
@@ -53,6 +75,11 @@ def head_is_worse(base, head):
     parts = []
     for name, M in (head.get("models") or {}).items():
         s = summarise(M)
+        sf = summarise_feature(M)
+        b = (sf.get("zbase") or {}).get("med_tok_s")
+        for arm in ("zhead_cold", "zhead_cached"):
+            if b and (sf.get(arm) or {}).get("med_tok_s"):
+                parts.append(f"{name} {arm}: {(sf[arm]['med_tok_s'] / b - 1) * 100:+.2f}%")
         d = (s.get("default") or {}).get("med_tok_s")
         for arm in ("exact", "wild_native", "wild_synth"):
             if d and (s.get(arm) or {}).get("med_tok_s"):
