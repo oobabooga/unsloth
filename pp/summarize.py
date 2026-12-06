@@ -8,10 +8,10 @@ ok = True
 md5 = {}
 for r in rows:
     c = r.get("counts") or {}
-    print("%-28s rc=%s fail=%s ok=%s md5=%s len=%s err=%s" % (r["name"], r.get("rc"), c.get(r"\bFAIL\b"), c.get(r"\bOK\b"),
+    print("%-28s rc=%s fail=%s ok=%s md5=%s len=%s err=%s" % (r["name"], r.get("rc"), c.get(r"\bFAIL\b"), c.get(r"OK\b"),
           r.get("stdout_md5"), r.get("stdout_len"), r.get("error")))
     if r["name"].startswith("tbo_"):
-        if r.get("rc") != 0 or c.get(r"\bFAIL\b", 1) != 0 or not c.get(r"\bOK\b"):
+        if r.get("rc") != 0 or c.get(r"\bFAIL\b", 1) != 0 or not c.get(r"OK\b"):
             ok = False
     if r["name"].startswith("greedy_"):
         if r.get("rc") != 0 or not r.get("stdout_len"):
