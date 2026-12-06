@@ -63,6 +63,22 @@ python amd_ci/scaffold.py --pr 9315 --merged --out ci_pr9315 --no-gpu --tests te
 Scaffolding lints the generated workflow and refuses to print the push command
 while error-level findings remain.
 
+`--tests` is relative to the test root (`--test-root`, the pytest probe's
+`--subdir`): `studio/backend` for unslothai/unsloth, the checkout root for any
+other `--repo`. A selection that exists only at the checkout root reads
+`HARNESS: ... --test-root .` in the gate evidence (outcome HARNESS_ERROR). Only
+the shipped `probes/pytest_probe.py` is handed `--tests`; scaffold refuses probe
+args that a custom probe's strict `parse_args()` would reject, and a probe or
+criteria named without `amd_ci/` (`criteria/x.py`) resolves to the branch's
+`amd_ci/criteria/x.py`.
+
+An unsloth-zoo PR: `--repo unslothai/unsloth-zoo`. The zoo has no `install.sh`,
+so both jobs build a venv with ROCm torch from AMD's gfx1151 index (pinned at
+once, pip.conf's extra index off for that pass), the zoo head's dependencies and
+unsloth from main, and set `UNSLOTH_IS_PRESENT=1`; tests run from the checkout
+root. On `--windows` it needs `--windows-rocm-torch SPEC`. Lint E112 flags an
+`install.sh` in a zoo workflow, W107 a zoo probe without `UNSLOTH_IS_PRESENT`.
+
 For anything the generic pytest probe cannot express, write a probe that emits
 JSON and a criteria module with `MODE`, `gates()`, `table()` and either
 `base_shows_defect`/`head_is_fixed` (differential) or `head_is_worse`
@@ -232,6 +248,9 @@ for non-vacuity gates (for example "the holder really held >= 2 GiB").
 | E110 | a pip / uv install after torch with no pinned constraints or `--no-deps` (its resolver can swap the ROCm torch) |
 | E111 | `strategy.matrix` on a job in a concurrency group: the third leg evicts the second |
 | W105 | `gate.py --no-torch --require rocm/gpu`, which can never pass; use `--host-only` |
+| W106 | a Windows job running Python without `PYTHONUTF8: "1"` (cp1252 to a pipe: `UnicodeEncodeError`) |
+| E112 | `install.sh` / `install.ps1` in an unsloth-zoo workflow (the zoo has neither: exit 127) |
+| W107 | an unsloth-zoo probe without `UNSLOTH_IS_PRESENT: "1"` (the zoo's import guard stops it) |
 
 Verified against git history: E001 fires on the two revisions whose runs it cost,
 E005 on the revision whose run it cost. The E10x family is verified against the
@@ -446,7 +465,12 @@ from the artifact regardless.
   the suites job still runs. A failed push frees its slot at once and ends as
   `push_failed` after 3 tries or a deleted dir. `status` lists tickets (and a waiting ticket's last push
   error, dropped once a push succeeds); `cancel <id|branch> [--force]` withdraws your own ticket
-  and cancels its run. When GitHub answers that Actions is disabled on the fork (a 422 from a push
+  and cancels its run. A run that does not exist yet, or a cancel GitHub refuses (rate limit),
+  becomes a cancel-pending marker that every tick retries until the run is cancelled or finished
+  (`status` lists them; given up after `AMD_CI_QUEUE_CANCEL_PENDING_H`, default 6 h).
+  `submit --no-wait` returns right after the ticket is queued (position printed) and leaves a
+  detached `wait <id> --until pushed` driver ticking; a plain `submit` (or `wait <id>`) blocks
+  until the run concludes, hours behind an exclusive run, so run it in the background. When GitHub answers that Actions is disabled on the fork (a 422 from a push
   or dispatch, a 403 from the run list, or the once-per-tick probe), the queue is UNAVAILABLE: it
   pushes nothing, requeues tickets whose push started no run, `submit` exits 75, `status` prints
   the reason and since-time, and the first probe that lists runs again clears it.

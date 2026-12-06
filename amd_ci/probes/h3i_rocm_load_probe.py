@@ -65,6 +65,10 @@ def worker(checkout: Path, out: Path, art: Path, size: int, steps: int) -> None:
             rec["image_build_accelerator"] = R.image_build_accelerator(backend, None, fam)
         rec["windows_hip_missing_dlls"] = S.windows_hip_runtime_missing_dlls()
         rec["windows_rocm_build_skipped"] = S.windows_rocm_build_skipped()
+        try:
+            rec["rocm_runtime_missing_sonames"] = S.rocm_runtime_missing_sonames()
+        except Exception as exc:  # noqa: BLE001
+            rec["rocm_runtime_missing_sonames"] = f"error: {exc}"
         save()
         try:
             rec["predict_engine"] = R.predict_engine(fam, model_kind = "gguf", gguf_filename = GGUF)
@@ -157,6 +161,23 @@ def worker(checkout: Path, out: Path, art: Path, size: int, steps: int) -> None:
         save()
 
 
+# The sonames the upstream Linux ROCm sd.cpp build needs from the host (it bundles no HIP runtime).
+HOST_ROCM_SONAMES = ("libamdhip64.so.7", "libhipblas.so.3", "librocblas.so.5")
+
+
+def host_rocm_dirs() -> dict:
+    """A host with ROCm 7 userspace on the loader path, arranged from the ROCm libraries the venv's torch wheels ship
+    (this runner has no /opt/rocm): directories holding each soname, searched under sys.prefix."""
+    found: dict = {}
+    for root, _dirs, files in os.walk(sys.prefix):
+        for name in HOST_ROCM_SONAMES:
+            if name in files and name not in found:
+                found[name] = root
+        if len(found) == len(HOST_ROCM_SONAMES):
+            break
+    return found
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--state", required = True)
@@ -166,6 +187,8 @@ def main() -> int:
     ap.add_argument("--steps", type = int, default = 4)
     ap.add_argument("--timeout", type = int, default = 7200)
     ap.add_argument("--worker", action = "store_true")
+    ap.add_argument("--no-host-rocm", action = "store_true",
+                    help = "Linux: leave the loader path alone (default: put the venv's ROCm 7 libraries on it)")
     a = ap.parse_args()
     checkout = Path(a.checkout).resolve()
     out = Path(a.out).resolve()
@@ -182,9 +205,17 @@ def main() -> int:
     env["PYTHONUNBUFFERED"] = "1"
     env["UNSLOTH_DISABLE_AUTO_UPDATES"] = "1"
     Path(env["UNSLOTH_STUDIO_HOME"]).mkdir(parents = True, exist_ok = True)
+    if sys.platform.startswith("linux") and not a.no_host_rocm:
+        found = host_rocm_dirs()
+        dirs = list(dict.fromkeys(found.values()))
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH")
+                                                        else []))
+        host_rocm = {"sonames": found, "ld_library_path": env["LD_LIBRARY_PATH"]}
+    else:
+        host_rocm = None
     wout = out.parent / f"h3i_worker_{a.state}.json"
     log = out.parent / f"h3i_worker_{a.state}.log"
-    rec: dict = {"state": a.state, "studio_home": env["UNSLOTH_STUDIO_HOME"]}
+    rec: dict = {"state": a.state, "studio_home": env["UNSLOTH_STUDIO_HOME"], "host_rocm": host_rocm}
     t0 = time.time()
     try:
         with open(log, "w", encoding = "utf-8") as fh:

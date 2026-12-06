@@ -487,17 +487,17 @@ def test_custom_probe_args_follow_the_separator() -> None:
             out = Path(td) / "ci"
             r = subprocess.run([sys.executable, str(ROOT / "scaffold.py"), "--pr", "1",
                                 "--out", str(out), "--branch", "b", *extra,
-                                "--probe", "amd_ci/probes/gpu_summary_probe.py",
-                                "--criteria", "amd_ci/criteria/gpu_summary_sees_others.py",
-                                "--probe-args", "--run-chosen --hazard"],
+                                "--probe", "amd_ci/probes/bf16_probe.py",
+                                "--criteria", "amd_ci/criteria/bf16_no_regression.py",
+                                "--probe-args", "--require-unsloth --unsloth=auto"],
                                capture_output = True, text = True)
             wf = out / ".github" / "workflows" / "b.yml"
             text = wf.read_text(encoding = "utf-8") if wf.is_file() else ""
             label = "windows" if extra else "linux"
             check(f"{label}: scaffold succeeds", r.returncode == 0, (r.stdout + r.stderr)[-200:])
-            check(f"{label}: probe args follow `--`", "-- --run-chosen --hazard" in text)
+            check(f"{label}: probe args follow `--`", "-- --require-unsloth --unsloth=auto" in text)
             check(f"{label}: no bare probe args",
-                  text.count("--run-chosen --hazard") == text.count("-- --run-chosen --hazard"))
+                  text.count("--require-unsloth --unsloth=auto") == text.count("-- --require-unsloth --unsloth=auto"))
             check(f"{label}: no placeholder is left behind", "__" + "DIFF_ARGS" + "__" not in text)
 
 
@@ -3172,6 +3172,283 @@ def test_transcript_fixes_1205b() -> None:
               and text.index("Upload t1") < text.index("Differential (t2"), r.stdout[-300:])
 
 
+def test_transcript_fixes_1206() -> None:
+    print("\n2026-12-06 scan: unsloth-zoo profile, probe argv, test root, criteria path, Windows UTF-8, "
+          "submit --no-wait, cancel-pending")
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from types import SimpleNamespace
+    import yaml
+    scaffold = _load(ROOT / "scaffold.py")
+    lint = _load(ROOT / "lib" / "lint_workflow.py")
+
+    def codes(text: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "w.yml"
+            f.write_text(text, encoding = "utf-8")
+            return [c for c, _, _ in lint.lint_workflow(f)]
+
+    def run(args: list[str], td: str, branch: str = "b"):
+        out = Path(td) / "ci"
+        r = subprocess.run([sys.executable, str(ROOT / "scaffold.py"), "--out", str(out), "--branch", branch, *args],
+                           capture_output = True, text = True)
+        wf = out / ".github" / "workflows" / f"{branch}.yml"
+        return r, (wf.read_text(encoding = "utf-8") if wf.is_file() else ""), out
+
+    # --- issue 2: the unsloth-zoo profile
+    check("is_zoo reads owner/name, URL and .git forms",
+          all(scaffold.is_zoo(x) for x in ("unslothai/unsloth-zoo", "https://github.com/unslothai/unsloth-zoo.git",
+                                           "git@github.com:unslothai/unsloth_zoo.git"))
+          and not scaffold.is_zoo("unslothai/unsloth") and not scaffold.is_zoo("https://github.com/unslothai/llama.cpp"))
+    with tempfile.TemporaryDirectory() as td:
+        r, text, out = run(["--pr", "3366", "--repo", "unslothai/unsloth-zoo"], td)
+        doc = yaml.safe_load(text) if text else {}
+        jobs = doc.get("jobs") or {}
+        check("zoo: scaffold succeeds and lints clean", r.returncode == 0 and "0 error-level" in r.stdout,
+              (r.stdout + r.stderr)[-400:])
+        check("zoo: no job runs install.sh", "bash install.sh" not in text and "E112" not in codes(text))
+        check("zoo: suites and gpu install ROCm torch from AMD's gfx1151 index, pip.conf's extra index off",
+              text.count(scaffold.ZOO_ROCM_INDEX) == 2 and text.count("PIP_CONFIG_FILE=/dev/null") == 2)
+        check("zoo: unsloth from main and the zoo head tree are installed in both jobs",
+              text.count(scaffold.ZOO_UNSLOTH) == 4 and text.count('install -q "$AMD_CI_WORK/states/head"') == 2)
+        check("zoo: UNSLOTH_IS_PRESENT=1 on suites and gpu",
+              all(str((jobs.get(k) or {}).get("env", {}).get("UNSLOTH_IS_PRESENT")) == "1" for k in ("suites", "gpu")))
+        check("zoo: the gpu job gates on ROCm torch before the setup check",
+              0 < text.find("--require rocm gpu") < text.find("amd_setup_check.py"))
+        check("zoo: tests are relative to the checkout root in both Differentials",
+              text.count("--tests tests/ --subdir .") == 2, text[text.find("--tests"):][:80])
+        mf = json.loads((out / "amd_ci_batch.json").read_text(encoding = "utf-8"))
+        check("zoo: the manifest names its install profile (packing keeps profiles apart)",
+              mf.get("profile") == "unsloth-zoo")
+    with tempfile.TemporaryDirectory() as td:
+        r, text, _ = run(["--pr", "3366", "--repo", "unslothai/unsloth-zoo", "--no-studio", "--no-suites"], td)
+        check("zoo + --no-studio (the old workaround) still scaffolds, with the profile",
+              r.returncode == 0 and "bash install.sh" not in text and "UNSLOTH_IS_PRESENT" in text, (r.stdout + r.stderr)[-300:])
+    with tempfile.TemporaryDirectory() as td:
+        r, _, _ = run(["--pr", "3366", "--repo", "unslothai/unsloth-zoo", "--windows"], td)
+        check("zoo on Windows without --windows-rocm-torch is refused",
+              r.returncode != 0 and "--windows-rocm-torch" in (r.stdout + r.stderr))
+    with tempfile.TemporaryDirectory() as td:
+        r, text, _ = run(["--pr", "3366", "--repo", "unslothai/unsloth-zoo", "--windows", "--windows-rocm-torch",
+                          "torch[device-gfx1151]==2.11.0+rocm7.14.0"], td)
+        doc = yaml.safe_load(text) if text else {}
+        win = (doc.get("jobs") or {}).get("windows") or {}
+        check("zoo Windows: scaffold succeeds", r.returncode == 0, (r.stdout + r.stderr)[-300:])
+        check("zoo Windows: UNSLOTH_IS_PRESENT on the job, unsloth required by the setup check, installed before it",
+              str((win.get("env") or {}).get("UNSLOTH_IS_PRESENT")) == "1" and "--unsloth required" in text
+              and 0 < text.find(scaffold.ZOO_UNSLOTH) < text.find("amd_setup_check.py"))
+    with tempfile.TemporaryDirectory() as td:
+        bf = Path(td) / "t.json"
+        bf.write_text(json.dumps([{"pr": 1}, {"pr": 2, "repo": "unslothai/unsloth-zoo"}]), encoding = "utf-8")
+        r, _, _ = run(["--batch", str(bf)], td)
+        check("a batch mixing zoo and unsloth targets is refused", r.returncode != 0 and "unsloth-zoo" in r.stderr)
+
+    zoo_wf = ('on: push\nenv:\n  UPSTREAM: "https://github.com/unslothai/unsloth-zoo"\njobs:\n  gpu:\n'
+              '    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]\n    env:\n      UNSLOTH_IS_PRESENT: "1"\n'
+              '    steps:\n      - name: Env\n        run: |\n          bash install.sh --local\n'
+              '      - name: Differential\n        run: |\n          python amd_ci/lib/differential.py --probe x\n')
+    check("lint E112: install.sh in an unsloth-zoo workflow", "E112" in codes(zoo_wf))
+    check("lint W107: a zoo probe without UNSLOTH_IS_PRESENT",
+          "W107" in codes(zoo_wf.replace('    env:\n      UNSLOTH_IS_PRESENT: "1"\n', "")))
+    check("lint: neither for an unsloth workflow",
+          not {"E112", "W107"} & set(codes(zoo_wf.replace("unsloth-zoo", "unsloth"))))
+
+    # --- issue 3: Windows UTF-8 mode
+    with tempfile.TemporaryDirectory() as td:
+        r, text, out = run(["--pr", "1", "--windows"], td)
+        env = (yaml.safe_load(text) or {}).get("env") or {}
+        check("Windows template: PYTHONUTF8=1 and PYTHONIOENCODING=utf-8",
+              str(env.get("PYTHONUTF8")) == "1" and str(env.get("PYTHONIOENCODING")).lower() == "utf-8")
+        check("lint: the Windows template has no W106", "W106" not in codes(text))
+        check("lint W106: a Windows job running Python without UTF-8 mode",
+              "W106" in codes(text.replace('  PYTHONUTF8: "1"\n', "")))
+        bf = Path(td) / "t.json"
+        bf.write_text(json.dumps([{"pr": 1}, {"pr": 2}]), encoding = "utf-8")
+        r2, text2, _ = run(["--batch", str(bf), "--windows"], str(Path(td) / "m"))
+        check("a multi-target Windows workflow keeps UTF-8 mode", r2.returncode == 0 and 'PYTHONUTF8: "1"' in text2,
+              (r2.stdout + r2.stderr)[-300:])
+
+    # --- issue 3: probe argv (--tests went to someone's subnormal_pytest_probe.py)
+    check("only the shipped pytest_probe.py is the pytest probe",
+          scaffold.is_pytest_probe("amd_ci/probes/pytest_probe.py")
+          and not scaffold.is_pytest_probe("amd_ci/probes/subnormal_pytest_probe.py"))
+    strict = "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--state')\nap.add_argument('--checkout')\n" \
+             "ap.add_argument('--out')\nap.add_argument('--steps')\nargs = ap.parse_args()\n"
+    check("probe_argv_problem: an undefined flag to a strict parse_args probe",
+          bool(scaffold.probe_argv_problem(strict, ["--tests", "tests/"])))
+    check("probe_argv_problem: a defined flag, a prefix, or parse_known_args pass",
+          scaffold.probe_argv_problem(strict, ["--steps", "3"]) is None
+          and scaffold.probe_argv_problem(strict, ["--ste=3"]) is None
+          and scaffold.probe_argv_problem(strict.replace("parse_args()", "parse_known_args()"), ["--tests", "x"]) is None)
+    with tempfile.TemporaryDirectory() as td:
+        ov = Path(td) / "ov" / "probes"
+        ov.mkdir(parents = True)
+        (ov / "subnormal_pytest_probe.py").write_text(strict, encoding = "utf-8")
+        r, text, _ = run(["--pr", "21740", "--overlay", str(ov.parent), "--no-suites",
+                          "--probe", "amd_ci/probes/subnormal_pytest_probe.py"], td)
+        gpu_diff = text[text.find("  gpu:"):]
+        check("a custom *_pytest_probe.py is not handed --tests", r.returncode == 0 and "--tests" not in gpu_diff,
+              (r.stdout + r.stderr)[-300:])
+    with tempfile.TemporaryDirectory() as td:
+        ov = Path(td) / "ov" / "probes"
+        ov.mkdir(parents = True)
+        (ov / "mine.py").write_text(strict, encoding = "utf-8")
+        r, text, _ = run(["--pr", "21740", "--overlay", str(ov.parent), "--no-suites",
+                          "--probe", "amd_ci/probes/mine.py", "--probe-args", "--tests tests/"], td)
+        check("scaffold refuses probe args the probe's strict argparse rejects, writing no workflow",
+              r.returncode != 0 and "--tests" in r.stderr and not text, (r.stdout + r.stderr)[-300:])
+
+    # --- issue 3: the test root
+    check("default test root: studio/backend for unsloth, the checkout root elsewhere",
+          scaffold.default_test_root("https://github.com/unslothai/unsloth") == scaffold.PYTEST_SUBDIR
+          and scaffold.default_test_root("unslothai/unsloth-zoo") == "."
+          and scaffold.default_test_root("https://github.com/unslothai/llama.cpp") == ".")
+    with tempfile.TemporaryDirectory() as td:
+        r, text, _ = run(["--pr", "1"], td)
+        check("an unslothai/unsloth workflow is unchanged (no --subdir)", r.returncode == 0 and "--subdir" not in text)
+    with tempfile.TemporaryDirectory() as td:
+        r, text, out = run(["--pr", "1", "--test-root", ".", "--tests", "tests/test_x.py"], td)
+        mf = json.loads((out / "amd_ci_batch.json").read_text(encoding = "utf-8")) if r.returncode == 0 else {}
+        check("--test-root . reaches both pytest Differentials and the manifest",
+              text.count("--tests tests/test_x.py --subdir .") == 2
+              and (mf.get("targets") or [{}])[0].get("test_root") == ".", (r.stdout + r.stderr)[-300:])
+    with tempfile.TemporaryDirectory() as td:
+        r, _, _ = run(["--pr", "1", "--test-root", "studio/frontend", "--tests", "studio/frontend/tests/x.py"], td)
+        check("the prefix refusal follows --test-root", r.returncode != 0 and "'tests/x.py'" in r.stderr, r.stderr[-200:])
+    with tempfile.TemporaryDirectory() as td:
+        co = Path(td) / "co"
+        (co / "tests").mkdir(parents = True)
+        (co / "tests" / "test_a.py").write_text("def test_a():\n    pass\n", encoding = "utf-8")
+        (co / "studio" / "backend").mkdir(parents = True)
+        obs = Path(td) / "obs.json"
+        subprocess.run([sys.executable, str(ROOT / "probes" / "pytest_probe.py"), "--state", "base", "--checkout",
+                        str(co), "--out", str(obs), "--tests", "tests/test_a.py"], capture_output = True, text = True)
+        o = json.loads(obs.read_text(encoding = "utf-8")) if obs.is_file() else {}
+        crit = _load(ROOT / "criteria" / "pytest_no_regression.py")
+        gates = crit.gates({"base": o, "head": o})
+        check("pytest probe: tests at the checkout root but not under --subdir say HARNESS and the fix",
+              "HARNESS" in str(o.get("error")) and "--test-root ." in str(o.get("error")), str(o)[:300])
+        check("and the zero-collected gate fails with that evidence (INCONCLUSIVE, so HARNESS_ERROR)",
+              any(not ok and "HARNESS" in ev for _, ok, ev in gates), str(gates)[:300])
+
+    # --- issue 3: criteria path outside amd_ci/
+    with tempfile.TemporaryDirectory() as td:
+        r, text, out = run(["--pr", "1", "--no-suites", "--criteria", "criteria/pytest_no_regression.py"], td)
+        check("a toolkit criteria named without amd_ci/ is resolved into the branch",
+              r.returncode == 0 and "--criteria amd_ci/criteria/pytest_no_regression.py" in text, (r.stdout + r.stderr)[-300:])
+    q = _load(ROOT / "push_queue.py")
+    wf = "jobs:\n  gpu:\n    steps:\n      - run: python amd_ci/lib/differential.py --probe amd_ci/probes/p.py " \
+         "--criteria criteria/llama_route_unchanged.py\n"
+    why = q.nothing_to_test({".github/workflows/b.yml", "amd_ci/probes/p.py", "amd_ci/lib/differential.py"}, [wf])
+    check("push_queue refuses a branch whose --criteria file (outside amd_ci/) it does not carry",
+          bool(why) and "criteria/llama_route_unchanged.py" in why, str(why))
+    wf_win = 'jobs:\n  w:\n    steps:\n      - run: |\n          & $py x --probe "$env:GITHUB_WORKSPACE/amd_ci/probes/p.py" `\n' \
+             '            --criteria "$env:GITHUB_WORKSPACE/my/c.py"\n'
+    check("and reads PowerShell's $env:GITHUB_WORKSPACE/ form", "my/c.py" in q.workflow_refs([wf_win]))
+
+    # --- issue 4: submit --no-wait returns at once; wait drives it
+    with tempfile.TemporaryDirectory() as td:
+        old_env = os.environ.get("AMD_CI_QUEUE_DIR")
+        os.environ["AMD_CI_QUEUE_DIR"] = str(Path(td) / "q")
+        real = (q.tick, q.spawn_driver, q._gh, q.latest_run, q.POLL_S)
+        try:
+            d = Path(td) / "ci"
+            _ci_dir(d)
+            ticks, spawned = [], []
+            q.tick = lambda *a, **k: ticks.append(1)
+            q.spawn_driver = lambda tid, ms = None: (spawned.append(tid), str(Path(td) / "drv.log"))[1]
+            o = io.StringIO()
+            t0 = time.time()
+            with redirect_stdout(o), redirect_stderr(io.StringIO()):
+                rc = q.cmd_submit(SimpleNamespace(dir = str(d), branch = "amd-ci-nw", remote = q.REMOTE, no_wait = True,
+                                                  wait = False, max_shared = None, pack = False))
+            with q.locked_state() as st:
+                t = next(x for x in st["tickets"] if x["branch"] == "amd-ci-nw")
+            check("submit --no-wait returns 0 at once, the ticket queued, no tick in the foreground",
+                  rc == 0 and t["state"] == "waiting" and not ticks and time.time() - t0 < 30, f"rc={rc} {t['state']} {ticks}")
+            check("and starts a background driver and prints the position and how to follow",
+                  spawned == [t["id"]] and "position 1" in o.getvalue() and f"wait {t['id']}" in o.getvalue(), o.getvalue())
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_both = q.cmd_submit(SimpleNamespace(dir = str(d), branch = "x", remote = q.REMOTE, no_wait = True,
+                                                       wait = True, max_shared = None, pack = False))
+            check("--wait with --no-wait is refused", rc_both == 2)
+
+            def push_tick(*a, **k):
+                with q.locked_state() as st:
+                    for x in st["tickets"]:
+                        if x["state"] == "waiting":
+                            x.update(state = "pushed", pushed_at = time.time())
+            q.tick, q.POLL_S = push_tick, 0
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_w = q.cmd_wait(SimpleNamespace(ticket = t["id"], until = "pushed", max_shared = None,
+                                                  through_outage = False))
+            check("`wait <id> --until pushed` ticks until it is pushed, then exits 0", rc_w == 0)
+            help_out = subprocess.run([sys.executable, str(ROOT / "push_queue.py"), "wait", "--help"],
+                                      capture_output = True, text = True)
+            check("`push_queue.py wait` is a subcommand", help_out.returncode == 0 and "--until" in help_out.stdout)
+
+            # --- issue 6: cancel keeps a pending marker when there is no run yet, or GitHub refuses
+            me = __import__("getpass").getuser()
+            with q.locked_state() as st:
+                st["tickets"] = [
+                    {"id": "cccc3333", "branch": "amd-ci-norun", "state": "pushed", "pushed_at": time.time(), "user": me,
+                     "mode": "exclusive", "os": "linux", "created": time.time()},
+                    {"id": "dddd4444", "branch": "amd-ci-limited", "state": "running", "run_id": 77, "user": me,
+                     "mode": "shared", "os": "linux", "created": time.time()}]
+            q.latest_run = lambda branch, since: None
+            q._gh = lambda args: (1, "", "HTTP 403: You have exceeded a secondary rate limit")
+            o = io.StringIO()
+            with redirect_stdout(o), redirect_stderr(io.StringIO()):
+                rc1 = q.cmd_cancel(SimpleNamespace(ticket = "amd-ci-norun", force = False))
+                rc2 = q.cmd_cancel(SimpleNamespace(ticket = "amd-ci-limited", force = False))
+            with q.locked_state() as st:
+                pend = dict(st.get("cancel_pending") or {})
+                by = {x["id"]: x for x in st["tickets"]}
+            check("cancel with no run yet / a refused gh keeps a cancel-pending marker for each and says so",
+                  rc1 == 0 and rc2 == 0 and set(pend) == {"cccc3333", "dddd4444"} and o.getvalue().count("CANCEL PENDING") == 2
+                  and by["cccc3333"]["conclusion"] == "cancelled_by_user", f"{pend} {o.getvalue()}")
+            o = io.StringIO()
+            with redirect_stdout(o):
+                q.cmd_status(None)
+            check("status lists the cancel-pending markers", o.getvalue().count("cancel-pending") == 2, o.getvalue())
+            # next tick: the run appeared (cancelled), the rate limit persists for the other
+            calls = []
+            q.latest_run = lambda branch, since: {"databaseId": 99, "status": "queued"} if branch == "amd-ci-norun" else None
+
+            def gh(args):
+                calls.append(args)
+                return (0, "", "") if args[2] == "99" else (1, "", "HTTP 403: secondary rate limit")
+            q._gh = gh
+            with redirect_stdout(io.StringIO()):
+                q.retry_cancels()
+            with q.locked_state() as st:
+                pend = dict(st.get("cancel_pending") or {})
+            check("a tick cancels the run that appeared later and drops its marker; the refused one stays",
+                  ["run", "cancel", "99", "-R", q.HOST_REPO] in calls and set(pend) == {"dddd4444"}
+                  and pend["dddd4444"]["attempts"] == 2, f"{pend} {calls}")
+            q._gh = lambda args: (0, "", "")
+            with redirect_stdout(io.StringIO()):
+                q.retry_cancels()
+            with q.locked_state() as st:
+                check("once GitHub accepts the cancel the marker is gone", not st.get("cancel_pending"))
+                st["cancel_pending"] = {"old": {"branch": "amd-ci-old", "since": 0, "requested": time.time() - 365 * 86400}}
+            q.latest_run = lambda branch, since: None
+            with redirect_stdout(io.StringIO()):
+                q.retry_cancels()
+            with q.locked_state() as st:
+                check("a marker whose run never appeared is given up after CANCEL_PENDING_H", not st.get("cancel_pending"))
+            tick_src = (ROOT / "push_queue.py").read_text(encoding = "utf-8")
+            body = tick_src[tick_src.find("def tick("):tick_src.find("def _save(")]
+            check("tick() retries pending cancels (after the Actions probe passed)",
+                  "retry_cancels()" in body and body.find("retry_cancels()") > body.find("ok, why = probe()"))
+        finally:
+            q.tick, q.spawn_driver, q._gh, q.latest_run, q.POLL_S = real
+            if old_env is None:
+                os.environ.pop("AMD_CI_QUEUE_DIR", None)
+            else:
+                os.environ["AMD_CI_QUEUE_DIR"] = old_env
+
+
 def main() -> int:
     print("AMD CI selftest")
     test_void_rule()
@@ -3227,7 +3504,7 @@ def main() -> int:
                test_batch_summary_fails_on_a_missing_target, test_review_1118_fixes,
                test_import_audit_sees_the_probes_real_imports, test_review_1118_round2,
                test_audit_hook_survives_os_exit_and_chains_once, test_review_1118_final,
-               test_transcript_fixes_1205, test_transcript_fixes_1205b):
+               test_transcript_fixes_1205, test_transcript_fixes_1205b, test_transcript_fixes_1206):
         _guarded(fn)
     print()
     if FAILURES:

@@ -28,6 +28,10 @@ def gates(obs: dict) -> list[tuple[str, bool, str]]:
                     f"torch {o.get('torch')} hip {o.get('hip')} gpu {o.get('gpu')} {o.get('arch')}"))
         out.append((f"{name}: family is minimax-h3-image", o.get("family") == "minimax-h3-image",
                     str(o.get("family"))))
+        if o.get("platform", "").startswith("linux"):
+            out.append((f"{name}: host ROCm 7 runtime resolvable (a ROCm userspace host)",
+                        o.get("rocm_runtime_missing_sonames") == [],
+                        f"missing {o.get('rocm_runtime_missing_sonames')}, from {(o.get('host_rocm') or {}).get('sonames')}"))
         out.append((f"{name}: the image route asks for ROCm", o.get("image_install_accelerator") == "rocm",
                     str(o.get("image_install_accelerator"))))
     return out
