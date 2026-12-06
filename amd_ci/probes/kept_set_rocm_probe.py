@@ -8,6 +8,24 @@ ap.add_argument("--state", required = True)
 ap.add_argument("--checkout", required = True, type = Path)
 ap.add_argument("--out", required = True, type = Path)
 args, _ = ap.parse_known_args()
+if os.environ.get("KS_VENV_CHILD") != "1":
+    import subprocess
+    work = Path(os.environ.get("AMD_CI_WORK") or os.environ.get("RUNNER_TEMP") or "/tmp")
+    venv = work / "ks_venv"
+    py = venv / "bin" / "python"
+    log = open(work / "ks_venv_install.log", "a")
+    if not (venv / "ok").exists():
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check = True)
+        pip = [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+        subprocess.run([*pip, "--upgrade", "pip"], stdout = log, stderr = log)
+        r1 = subprocess.run([*pip, "--index-url", "https://repo.amd.com/rocm/whl/gfx1151/", "torch"], stdout = log, stderr = log).returncode
+        tv = subprocess.run([str(py), "-c", "import torch;print(torch.__version__)"], capture_output = True, text = True).stdout.strip()
+        (work / "ks_pins.txt").write_text(f"torch=={tv}\n", encoding = "utf-8")
+        r2 = subprocess.run([*pip, "-c", str(work / "ks_pins.txt"), "unsloth_zoo", "--extra-index-url", "https://pypi.org/simple"], stdout = log, stderr = log).returncode
+        if r1 == 0 and r2 == 0:
+            (venv / "ok").write_text("1", encoding = "utf-8")
+    env = dict(os.environ, KS_VENV_CHILD = "1")
+    sys.exit(subprocess.run([str(py), os.path.abspath(__file__), *sys.argv[1:]], env = env).returncode)
 obs = {"state": args.state}
 try:
     sys.path.insert(0, str(args.checkout.resolve()))
