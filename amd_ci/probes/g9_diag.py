@@ -11,8 +11,6 @@ For each: nocache greedy sequence S + its logits; cached decode forced along S (
 over S without cache; free cached greedy tokens. Gap = max |logit diff| per step.
 G918 case moe: tiny Qwen3-MoE LoRA SFT under compile, --variant default|dense|customop|nocompile, --seq, --steps.
 """
-from __future__ import annotations
-
 import argparse
 import json
 import math
@@ -275,6 +273,69 @@ def case_real(key, gguf):
     res["ok"] = True
 
 
+def install_customop2():
+    """In-graph varlen through a custom op whose fake kernel promises ROCm's logsumexp shape
+    (num_seqs, heads, max_seqlen); the backward reuses the saved logsumexp (no recompute)."""
+    import torch
+    from torch import Tensor
+    from unsloth.utils import hf_packed_attention as H
+    aten = torch.ops.aten
+    lse_rocm = torch.version.hip is not None
+
+    @torch.library.custom_op("aw12::fav2", mutates_args = ())
+    def fav2(q: Tensor, k: Tensor, v: Tensor, cu: Tensor, ms: int, scale: float, wl: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        out, lse, rng, unused, _ = aten._flash_attention_forward(q, k, v, cu, cu, ms, ms, 0.0, False, False, scale = scale,
+                                                                 window_size_left = wl, window_size_right = 0)
+        return out, lse, rng.reshape(()).to(torch.int64).clone(), unused.reshape(()).to(torch.int64).clone() if unused.numel() == 1 else unused.new_zeros((), dtype = torch.int64)
+
+    @fav2.register_fake
+    def _(q, k, v, cu, ms, scale, wl):
+        n = cu.shape[0] - 1
+        lse = q.new_empty((n, q.shape[1], ms) if lse_rocm else (q.shape[1], q.shape[0]), dtype = torch.float32)
+        return torch.empty_like(q), lse, q.new_empty((), dtype = torch.int64), q.new_empty((), dtype = torch.int64)
+
+    @torch.library.custom_op("aw12::fav2_bwd", mutates_args = ())
+    def fav2_bwd(g: Tensor, q: Tensor, k: Tensor, v: Tensor, out: Tensor, lse: Tensor, cu: Tensor, ms: int, scale: float,
+                 wl: int, rng: Tensor, unused: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        dq, dk, dv = aten._flash_attention_backward(g.contiguous(), q, k, v, out, lse, cu, cu, ms, ms, 0.0, False, rng, unused,
+                                                    scale = scale, window_size_left = wl, window_size_right = 0)
+        return dq, dk, dv
+
+    @fav2_bwd.register_fake
+    def _(g, q, k, v, out, lse, cu, ms, scale, wl, rng, unused):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    def setup(ctx, inputs, output):
+        q, k, v, cu, ms, scale, wl = inputs
+        out, lse, rng, unused = output
+        ctx.save_for_backward(q, k, v, out, lse, cu, rng, unused)
+        ctx.ms, ctx.scale, ctx.wl = ms, scale, wl
+
+    def bwd(ctx, g, *_):
+        q, k, v, out, lse, cu, rng, unused = ctx.saved_tensors
+        dq, dk, dv = fav2_bwd(g, q, k, v, out, lse, cu, ctx.ms, ctx.scale, ctx.wl, rng, unused)
+        return dq, dk, dv, None, None, None, None
+
+    fav2.register_autograd(bwd, setup_context = setup)
+
+    def flash_varlen(query, key, value, cu_seqlens, max_seqlen, scale, window):
+        q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+        return fav2(q, k, v, cu_seqlens, max_seqlen, float(scale), -1 if window is None else window - 1)[0].unsqueeze(0)
+
+    H._flash_varlen = flash_varlen
+    H._varlen_in_graph_probe = lambda *a, **k: True
+    # Eager dtype record for the fake (rng / unused dtypes on this build).
+    try:
+        q = torch.randn(16, 4, 64, device = "cuda", dtype = torch.bfloat16)
+        kk = torch.randn(16, 2, 64, device = "cuda", dtype = torch.bfloat16)
+        cu = torch.tensor([0, 7, 16], dtype = torch.int32, device = "cuda")
+        r = aten._flash_attention_forward(q, kk, kk, cu, cu, 9, 9, 0.0, False, False, scale = 1.0, window_size_left = -1, window_size_right = 0)
+        res["flash_varlen_dtypes"] = [str(x.dtype) for x in r] + [list(x.shape) for x in r]
+    except Exception as e:  # noqa: BLE001
+        res["flash_varlen_dtypes"] = repr(e)[:300]
+    res["customop_installed"] = "v2"
+
+
 def install_customop():
     import torch
     from torch import Tensor
@@ -357,6 +418,8 @@ def case_moe():
         H._eager_varlen_rejects = lambda *a, **k: True
     elif args.variant == "customop":
         install_customop()
+    elif args.variant == "customop2":
+        install_customop2()
     dt = pick_dtype()
     stage("build")
     d = os.path.join(WORK, "tiny_moe")
