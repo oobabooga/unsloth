@@ -36,15 +36,21 @@ for tv in a.tritons.split(","):
     env = {k: v for k, v in os.environ.items() if not k.startswith("UNSLOTH_NATIVE_INT8_RDNA")}
     env.pop("CI", None)
     if tv != "stock":
-        tdir = root / f"rw_triton_{tv}"
+        tdir = root / ("rw_triton_" + tv.replace(":", "_"))
+        # "win:3.8.0.post29" = the triton-windows wheel of that release
+        spec = f"triton-windows=={tv[4:]}" if tv.startswith("win:") else f"triton=={tv}"
         if not (tdir / "triton").is_dir():
-            rc, tail = sh([a.python, "-m", "pip", "install", "-q", "--no-deps", "--target", str(tdir), f"triton=={tv}"])
+            # --isolated and no PIP_* env: the job's constraints file pins the venv's own Triton
+            penv = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}
+            rc, tail = sh([a.python, "-m", "pip", "install", "--isolated", "-q", "--no-deps", "--target", str(tdir),
+                           spec], env = penv)
             obs["installs"][tv] = {"rc": rc, "tail": tail[-800:]}
         env["PYTHONPATH"] = os.pathsep.join([str(tdir)] + [p for p in [env.get("PYTHONPATH")] if p])
-    cache = tempfile.mkdtemp(prefix = f"rw_{a.state}_{tv}_", dir = str(root))
+    tag = tv.replace(":", "_")
+    cache = tempfile.mkdtemp(prefix = f"rw_{a.state}_{tag}_", dir = str(root))
     env["TRITON_CACHE_DIR"] = cache
     for phase in ("cold", "warm"):
-        out = a.out.parent / f"rw_{a.state}_{tv}_{phase}.json"
+        out = a.out.parent / f"rw_{a.state}_{tag}_{phase}.json"
         rc, tail = sh([a.python, str(worker), "--backend", backend, "--out", str(out)], env = env, timeout = 2400)
         try:
             r = json.loads(out.read_text(encoding = "utf-8"))

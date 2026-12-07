@@ -4,19 +4,21 @@ state ran on ROCm gfx1151 from its own checkout with the RDNA kernels prepared u
 TITLE = "gfx1151 rotq_rows 4 vs 8 warps per Triton release, RDNA kernel probe time"
 MODE = "regression"
 DIAGNOSTIC = True
-NEEDS = ["gpu", "rocm", "exclusive_gpu"]
+NEEDS = ["gpu", "rocm", "exclusive_gpu"]  # Windows: the job's own selector
 
 
 def gates(obs):
     out = []
     for name in ("base", "head"):
         o = obs.get(name) or {}
-        r = ((o.get("runs") or {}).get("stock_warm")) or {}
         ck = str(o.get("checkout", "")).replace("\\", "/").lower()
-        mf = str(r.get("module_file", "")).replace("\\", "/").lower()
-        ok = (str(r.get("arch", "")).startswith("gfx1151") and bool(r.get("hip")) and r.get("prepare") is True
-              and bool(r.get("done")) and bool(ck) and mf.startswith(ck))
-        out.append((f"{name}: stock Triton sweep ran on ROCm gfx1151 with the RDNA kernels, from its own checkout", ok,
+        runs = [r for k, r in sorted((o.get("runs") or {}).items()) if k.endswith("_warm")]
+        good = [r for r in runs if str(r.get("arch", "")).startswith("gfx1151") and bool(r.get("hip"))
+                and r.get("prepare") is True and bool(r.get("done")) and bool(ck)
+                and str(r.get("module_file", "")).replace("\\", "/").lower().startswith(ck)]
+        ok = bool(good)
+        r = good[0] if good else (runs[0] if runs else {})
+        out.append((f"{name}: a warm sweep ran on ROCm gfx1151 with the RDNA kernels, from its own checkout", ok,
                     f"arch {r.get('arch')} prepare {r.get('prepare')} done {r.get('done')} module {r.get('module_file')} "
                     f"rc {r.get('rc')} errors {str(r.get('errors'))[:300]}"))
     return out
