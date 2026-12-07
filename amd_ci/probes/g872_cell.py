@@ -122,8 +122,8 @@ try:
     mod = M()
     mod.gate_up_proj, mod.gate_up_proj_precision_config = compat.mxfp4_ogs_weight(gu_b, gu_s)
     mod.down_proj, mod.down_proj_precision_config = compat.mxfp4_ogs_weight(dn_b, dn_s)
-    mod.gate_up_proj_bias = (torch.randn(E, 2 * I, device = dev) * 0.01).to(torch.bfloat16)
-    mod.down_proj_bias = (torch.randn(E, H, device = dev) * 0.01).to(torch.bfloat16)
+    mod.gate_up_proj_bias = torch.randn(E, 2 * I, device = dev) * 0.01  # fp32 as in transformers' Mxfp4GptOssExperts
+    mod.down_proj_bias = torch.randn(E, H, device = dev) * 0.01
     mod.alpha, mod.limit = 1.702, 7.0
     res["train_layout"] = type(mod.gate_up_proj.storage.layout).__name__
     orig_ok = G._ogs_native_training_ok
