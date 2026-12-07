@@ -4,17 +4,17 @@
 Each state times its own selected path beside dequantize + GEMM and bitsandbytes' fused matmul in the same
 process, so each state is judged on its own numbers.
 
-Defect (base): some cell of 17..384 rows where bitsandbytes fuses every projection and its fused matmul beats
+Defect (base): some cell of 17..512 rows where bitsandbytes fuses every projection and its fused matmul beats
 dequantize + GEMM by more than WIN, yet fast_linear_forward dequantizes (0 fused calls).
-Fixed (head): every cell of 17..384 rows where bitsandbytes fuses every projection runs fused (n_proj calls);
+Fixed (head): every cell of 17..512 rows where bitsandbytes fuses every projection runs fused (n_proj calls);
 cells where it declines every projection run no fused call; no cell's selected path is slower than the faster
-of the two alternatives by more than SLOW plus its measured spread; above 384 rows nothing fused; selected
+of the two alternatives by more than SLOW plus its measured spread; above 512 rows nothing fused; selected
 error no worse than ERR_MULT x the worse of the two alternatives.
 """
 
 from __future__ import annotations
 
-TITLE = "gfx1151 bitsandbytes fused 4-bit GEMM rows rule (2..384), base versus head"
+TITLE = "gfx1151 bitsandbytes fused 4-bit GEMM rows rule (2..512), base versus head"
 MODE = "differential"
 NEEDS = ["rocm", "gpu", "exclusive_gpu"]
 
@@ -22,7 +22,7 @@ EXPECT_ARCH = "gfx1151"
 WIN = 0.10
 SLOW = 0.10
 ERR_MULT = 1.5
-MAX_ROWS = 384
+MAX_ROWS = 512
 
 
 def env_problems(o: dict) -> list[str]:
