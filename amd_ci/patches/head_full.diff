@@ -1,0 +1,302 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 42c87422b3..4e6640a5e7 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -4797,14 +4797,18 @@ def _rocm_hosted_int8_route_reason(
+     try:
+         from .diffusion_rocm_hosted_int8 import (
+             rocm_image_hosted_int8_enabled,
++            rocm_image_hosted_int8_family_ok,
+             rocm_image_hosted_int8_reason,
+         )
+ 
+         if not rocm_image_hosted_int8_enabled() or kind != "pipeline" or fam is None:
+             return None
+-        # Before the eager readiness: its kernel probe must not run for AUTO / fp8 planning.
++        # Before the eager readiness: its kernel probe must not run for AUTO / fp8 planning, nor for a family with
++        # no hosted file (Klein Base, Qwen-Image), which keeps the weight-only build whatever the probe says.
+         if normalize_transformer_quant(transformer_quant) != TQ_INT8:
+             return None
++        if not rocm_image_hosted_int8_family_ok(fam):
++            return None
+         if _memory_request_forces_offload(memory_mode, cpu_offload):
+             return None
+         compiling = (
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 3cbe1157ea..3dcefef70b 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -59,11 +59,15 @@ def _tile_overrides(raw: Optional[str]) -> dict:
+         return {}
+ 
+ 
++_ROTQ_DEFAULT = _CFG["rotq"]
+ _OVERRIDES = _tile_overrides(os.environ.get(RDNA_TILES_ENV))
+ _CFG.update(_OVERRIDES)
+ _ROTQ_OVERRIDDEN = "rotq" in _OVERRIDES
+-# 8 warps only from Triton 3.8: Triton 3.6 runs rotq 3-13% slower at 8 warps than at 4.
+-_ROTQ_WARPS_FROM = ((3, 8), 8)
++# rotq warps per Triton (major, minor), only on the measured archs; any other release keeps the tile's 4. gfx1151,
++# 8 vs 4 warps: Triton 3.8 0.66-0.87x (its 4-warp build is the slow one), 3.6 1.00-1.15x, 3.9 1.10-1.17x.
++_ROTQ_WARPS_BY_TRITON = {(3, 8): 8}
++_ROTQ_WARPS_ARCHS = frozenset({"gfx1151"})
++_ROTQ_WARPS_BY_CARD: dict = {}
+ # The per-row reduction tile is [BLOCK_M, ROWS_P2]; AMD WMMA layouts need both dims >= 16.
+ _MIN_ROWS_P2 = 16
+ 
+@@ -225,18 +229,37 @@ def _triton_version() -> Optional[str]:
+         return None
+ 
+ 
+-def _rotq_warps(version: Optional[str] = None) -> int:
+-    """Warps for ``rotq_rows``; a speed knob only (same tile and K loop, bit-identical output)."""
++def _rotq_warps(version: Optional[str] = None, arch: Optional[str] = None) -> int:
++    """Warps for ``rotq_rows`` on a card of ``arch`` under Triton ``version`` (installed one when None); a speed knob
++    only (same tile and K loop, bit-identical output). An explicit UNSLOTH_NATIVE_INT8_RDNA_TILES rotq entry wins."""
+     if _ROTQ_OVERRIDDEN:
+         return int(_CFG["rotq"][2])
+     match = re.match(
+         r"(\d+)\.(\d+)", str(version if version is not None else _triton_version() or "")
+     )
+-    if match and (int(match.group(1)), int(match.group(2))) >= _ROTQ_WARPS_FROM[0]:
+-        return _ROTQ_WARPS_FROM[1]
++    if match and str(arch or "") in _ROTQ_WARPS_ARCHS:
++        warps = _ROTQ_WARPS_BY_TRITON.get((int(match.group(1)), int(match.group(2))))
++        if warps is not None:
++            return warps
+     return int(_CFG["rotq"][2])
+ 
+ 
++def _rotq_warps_for(device: Any) -> int:
++    """``_rotq_warps`` for the card ``device`` is on, read once per card."""
++    index = getattr(device, "index", None)
++    warps = _ROTQ_WARPS_BY_CARD.get(index)
++    if warps is None:
++        try:
++            import torch
++
++            from .rocm_bf16 import _device_gfx_arch
++            arch = _device_gfx_arch(torch, index)
++        except Exception:  # noqa: BLE001 - an unreadable arch keeps the tile's warps
++            arch = ""
++        warps = _ROTQ_WARPS_BY_CARD[index] = _rotq_warps(arch = arch)
++    return warps
++
++
+ def _rotq_tile(k: int, group: int) -> Optional[tuple]:
+     """(group width, groups per row, BLOCK_M, rows per program), or None if K does not fit."""
+     g = int(group) if group else _QUANT_CHUNK
+@@ -277,7 +300,7 @@ def _rotq_launch(x2: Any, group: int) -> tuple:
+         return reference_rotq(x2, group)
+     g, ng, bm, rows = tile
+     _, bk, _, stages = _CFG["rotq"]
+-    warps = _rotq_warps()
++    warps = _rotq_warps_for(x2.device)
+     kern = _kernels()
+     triton = kern.triton
+     h = build_convrot_hadamard(g, device = x2.device, dtype = x2.dtype) if group else x2
+diff --git a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+index 438c7bac8e..ac5048e920 100644
+--- a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
++++ b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+@@ -58,6 +58,22 @@ def _hosted_convrot_file(fam: Any) -> Optional[str]:
+     return str(spec.filename)
+ 
+ 
++def rocm_image_hosted_int8_family_ok(fam: Any) -> bool:
++    """Whether ``fam`` names a hosted int8 ConvRot file the native reader may take (ConvRot and the rotation on).
++    Card-free and probe-free, so callers ask it before any kernel probe. Never raises."""
++    try:
++        from .diffusion_native_quant import int8_rotation_group
++        from .diffusion_transformer_quant import int8_convrot_enabled
++        return (
++            fam is not None
++            and _hosted_convrot_file(fam) is not None
++            and int8_convrot_enabled(getattr(fam, "name", None))
++            and int(int8_rotation_group() or 0) > 0
++        )
++    except Exception:  # noqa: BLE001 - unanswerable keeps the dense shards
++        return False
++
++
+ def _is_convrot_safetensors(name: Any) -> bool:
+     # The torchao-layout ConvRot build only: not a plain / pickled int8 file, nor its alternate-layout twin.
+     return str(name or "").lower().endswith("-convrot.safetensors")
+@@ -124,7 +140,6 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+             return None
+         from .diffusion_transformer_quant import (
+             TQ_INT8,
+-            int8_convrot_enabled,
+             native_int8_act,
+             normalize_transformer_quant,
+             rdna_auto_w8a8_reason,
+@@ -136,7 +151,7 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+         if normalize_transformer_quant(requested) != TQ_INT8:
+             return None
+         name = getattr(fam, "name", None)
+-        if _hosted_convrot_file(fam) is None or not int8_convrot_enabled(name):
++        if not rocm_image_hosted_int8_family_ok(fam):
+             return None
+         # An unprobed card tries the eager tier first: asking the compiled one would run the compile probe on an
+         # eager load (speed_mode eager). Linux never takes the eager tier, so it still asks the compiled one.
+@@ -149,10 +164,6 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+             return None
+         if not _target_arch_measured(target):
+             return None
+-        from .diffusion_native_quant import int8_rotation_group
+-
+-        if int(int8_rotation_group() or 0) <= 0:
+-            return None
+         if not compiled:
+             return eager
+         return (
+diff --git a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+index 749d082f49..a8d7998d76 100644
+--- a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+@@ -23,7 +23,7 @@ import core.inference.diffusion_native_w8a8_rdna as rdna
+ BACKEND = Path(__file__).resolve().parents[1]
+ 
+ 
+-def test_tile_plan_whole_rows_per_program():
++def test_tile_plan_whole_rows_per_program(shipped_rotq):
+     assert rdna._rotq_tile(3072, 256) == (256, 12, 64, 5)
+     assert rdna._rotq_tile(12288, 256) == (256, 48, 64, 1)
+     assert rdna._rotq_tile(256 * 100, 256) == (256, 100, 128, 1)
+@@ -245,31 +245,71 @@ def test_kill_switch_keeps_a_layer_off_the_rdna_kernels_after_a_card_passed(monk
+     assert layer._rdna_on(_operand(1)) is False
+ 
+ 
++@pytest.fixture
++def shipped_rotq(monkeypatch):
++    """The shipped rotq tile with no override and no cached per-card warps, whatever UNSLOTH_NATIVE_INT8_RDNA_TILES
++    held when the module was imported (it is read once, at import)."""
++    monkeypatch.delenv(rdna.RDNA_TILES_ENV, raising = False)
++    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", False)
++    monkeypatch.setitem(rdna._CFG, "rotq", rdna._ROTQ_DEFAULT)
++    monkeypatch.setattr(rdna, "_ROTQ_WARPS_BY_CARD", {})
++
++
+ @pytest.mark.parametrize(
+     "version, warps",
+     [
+         ("3.8.0.post29", 8),
+         ("3.8.0", 8),
+-        ("3.9.1", 8),
++        ("3.8.1", 8),
++        ("3.9.0.post30", 4),
++        ("3.9.1", 4),
++        ("4.0.0", 4),
+         ("3.6.0", 4),
+         ("3.7.1", 4),
+         ("3.2.0", 4),
+         ("", 4),
+     ],
+ )
+-def test_rotq_warps_follow_the_triton_release(monkeypatch, version, warps):
+-    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", False)
+-    assert rdna._rotq_warps(version) == warps
++def test_rotq_warps_follow_the_measured_triton_release(shipped_rotq, version, warps):
++    # 8 warps only where measured faster: Triton 3.8 on gfx1151; 3.6 and 3.9 run rotq slower at 8.
++    assert rdna._rotq_warps(version, "gfx1151") == warps
+ 
+ 
+-def test_rotq_warps_keep_an_explicit_tile_override(monkeypatch):
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1101", "gfx1150", "gfx1201", "", None])
++def test_rotq_warps_stay_at_the_tile_default_on_unmeasured_archs(shipped_rotq, arch):
++    assert rdna._rotq_warps("3.8.0", arch) == 4
++
++
++def test_rotq_warps_keep_an_explicit_tile_override(shipped_rotq, monkeypatch):
+     monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", True)
+     monkeypatch.setitem(rdna._CFG, "rotq", (64, 32, 2, 1))
+-    assert rdna._rotq_warps("3.8.0") == 2
+-    assert rdna._rotq_warps("3.6.0") == 2
++    assert rdna._rotq_warps("3.8.0", "gfx1151") == 2
++    assert rdna._rotq_warps("3.6.0", "gfx1151") == 2
++
++
++def test_rotq_warps_read_the_installed_triton(shipped_rotq):
++    triton = pytest.importorskip("triton")
++    assert rdna._triton_version() == str(triton.__version__)
++    assert rdna._rotq_warps(arch = "gfx1151") == rdna._rotq_warps(triton.__version__, "gfx1151")
++
++
++def test_rotq_warps_are_read_once_per_card(shipped_rotq, monkeypatch):
++    from core.inference import rocm_bf16
++
++    asked = []
++
++    def arch(_torch, index):
++        asked.append(index)
++        return {0: "gfx1151", 1: "gfx1100"}[index]
++
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", arch)
++    monkeypatch.setattr(rdna, "_triton_version", lambda: "3.8.0")
++    card0, card1 = types.SimpleNamespace(index = 0), types.SimpleNamespace(index = 1)
++    assert [rdna._rotq_warps_for(d) for d in (card0, card1, card0, card1)] == [8, 4, 8, 4]
++    assert asked == [0, 1]
+ 
+ 
+-def test_rotq_launch_uses_the_release_warps(monkeypatch):
++def test_rotq_launch_uses_the_cards_warps(shipped_rotq, monkeypatch):
+     seen = {}
+ 
+     def fake_launch(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages):
+@@ -277,10 +317,10 @@ def test_rotq_launch_uses_the_release_warps(monkeypatch):
+ 
+     monkeypatch.setattr(rdna, "_launch_rotq", fake_launch)
+     monkeypatch.setattr(rdna, "_kernels", lambda: types.SimpleNamespace(triton = None))
+-    monkeypatch.setattr(rdna, "_rotq_warps", lambda version = None: 8)
++    monkeypatch.setattr(rdna, "_rotq_warps_for", lambda device: 8)
+     monkeypatch.setattr(
+         rdna, "_STATE", {"devices": {}, "on": {}, "broken": None, "rotq": None, "mm": None}
+     )
+     x = torch.zeros(4, 512, dtype = torch.float16)
+     rdna._rotq_launch(x, 0)
+-    assert seen == {"warps": 8, "bm": 64, "bk": rdna._CFG["rotq"][1]}
++    assert seen == {"warps": 8, "bm": 64, "bk": 32}
+diff --git a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+index fe6395efdd..7f1502eb6b 100644
+--- a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
++++ b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+@@ -288,3 +288,39 @@ def test_route_never_probes_the_eager_kernels_for_other_requests(no_compiled_tie
+         is None
+     )
+     assert no_compiled_tier["prepare"] == []
++
++
++KLEIN_BASE = ("black-forest-labs/flux-3-image-klein-base", "flux.3-klein-base")
++QWEN = ("Qwen/Qwen-Image", "qwen-image")
++
++
++@pytest.mark.parametrize("pair", [KLEIN_BASE, QWEN])
++@pytest.mark.parametrize("speed_mode", [None, "eager", "default"])
++def test_route_never_probes_the_eager_kernels_without_a_hosted_file(
++    no_compiled_tier, pair, speed_mode
++):
++    # Measured W8A8 families with no hosted int8 ConvRot file: the eager tier needs that file, so the load keeps its
++    # weight-only build whatever the kernel probe says; the probe must not run.
++    assert RH._hosted_convrot_file(_fam(*pair)) is None
++    assert tq.rdna_eager_w8a8_reason(_target(), pair[1]) == tq.RDNA_EAGER_W8A8_REASON
++    no_compiled_tier["prepare"].clear()
++    assert _route(pair, speed_mode = speed_mode) is None
++    assert RH.rocm_image_hosted_int8_reason(_fam(*pair), "int8", _target()) is None
++    assert no_compiled_tier["prepare"] == []
++
++
++@pytest.mark.parametrize(
++    "env", [("UNSLOTH_DIFFUSION_INT8_CONVROT", "0"), ("UNSLOTH_NATIVE_INT8_ROT", "0")]
++)
++def test_route_never_probes_the_eager_kernels_with_the_hosted_file_switched_off(
++    no_compiled_tier, monkeypatch, env
++):
++    monkeypatch.setenv(*env)
++    assert _route() is None
++    assert RH.rocm_image_hosted_int8_reason(_fam(*KLEIN), "int8", _target()) is None
++    assert no_compiled_tier["prepare"] == []
++
++
++def test_route_with_a_hosted_file_still_probes_the_eager_kernels(no_compiled_tier):
++    assert _route() == tq.RDNA_EAGER_W8A8_REASON
++    assert no_compiled_tier["prepare"] != []
