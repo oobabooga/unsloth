@@ -1,0 +1,130 @@
+diff --git a/studio/backend/core/inference/diffusion_flux3_rope.py b/studio/backend/core/inference/diffusion_flux3_rope.py
+index a9426995f3..df4d1550ca 100644
+--- a/studio/backend/core/inference/diffusion_flux3_rope.py
++++ b/studio/backend/core/inference/diffusion_flux3_rope.py
+@@ -3,8 +3,9 @@
+ 
+ """Bit-identical one-kernel RoPE for FLUX.3's eager attention; off via UNSLOTH_DIFFUSION_FLUX3_FUSED_ROPE=0.
+ 
+-Reuses the FLUX.2 kernel (fp32 products and sum, no FMA contraction) on the fp32 Q / K norm outputs. Compiled blocks
+-keep stock, so only eager renders change: before a deferred compile, with LoRA, and speed ``off``.
++Reuses the FLUX.2 kernel (fp32 products and sum, no FMA contraction) on the fp32 Q / K norm outputs, on CUDA and ROCm
++(where UNSLOTH_DIFFUSION_FUSED_ROPE=0 also turns it off). Compiled blocks keep stock, so only eager renders change:
++before a deferred compile, with LoRA, and speed ``off``.
+ """
+ 
+ from __future__ import annotations
+@@ -51,11 +52,19 @@ def wanted(device: Any = "cuda") -> bool:
+         import torch
+     except Exception:  # noqa: BLE001
+         return False
+-    if not str(device).startswith("cuda") or is_rocm_torch(torch):
++    if not str(device).startswith("cuda"):
++        return False
++    # ROCm runs the same kernel FLUX.1 / FLUX.2 get there (diffusion_rocm_fused), under that switch too.
++    if is_rocm_torch(torch) and _rocm_rope_off():
+         return False
+     return _kernel() is not None
+ 
+ 
++def _rocm_rope_off() -> bool:
++    from .diffusion_rocm_fused import FUSED_ROPE_ENV, _mode
++    return _mode(FUSED_ROPE_ENV) == "off"
++
++
+ def _eligible(
+     x: Any, freqs_cis: Any, use_real: bool, use_real_unbind_dim: int, sequence_dim: int
+ ) -> bool:
+diff --git a/studio/backend/tests/test_diffusion_flux3_rope.py b/studio/backend/tests/test_diffusion_flux3_rope.py
+index 517d92f9a6..fb4f849e0f 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rope.py
++++ b/studio/backend/tests/test_diffusion_flux3_rope.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""Fused FLUX.3 RoPE: gating, kill switch, clean restore, bit-identical to stock (CUDA tests)."""
++"""Fused FLUX.3 RoPE: gating, kill switch, clean restore, bit-identical to stock (CUDA / ROCm tests)."""
+ 
+ from __future__ import annotations
+ 
+@@ -22,10 +22,8 @@ from diffusers.models.embeddings import apply_rotary_emb as stock_rope  # noqa:
+ _CUDA_TORCH_VERSION = TorchVersion(str(torch.__version__).split("+")[0] + "+cu130")
+ 
+ needs_cuda = pytest.mark.skipif(
+-    not torch.cuda.is_available()
+-    or bool(getattr(torch.version, "hip", None))
+-    or fr._kernel() is None,
+-    reason = "needs CUDA (not ROCm) and Triton",
++    not torch.cuda.is_available() or fr._kernel() is None,
++    reason = "needs a CUDA or ROCm GPU and Triton",
+ )
+ 
+ 
+@@ -70,8 +68,29 @@ def test_non_cuda_devices_keep_stock(fake_kernel, device):
+     assert fmod.apply_rotary_emb is stock_rope
+ 
+ 
+-def test_rocm_keeps_stock(fake_kernel, monkeypatch):
++def test_rocm_installs(fake_kernel, monkeypatch):
+     monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    assert fr.install_for_pipe(_Flux3Like(), "cuda")
++    assert fmod.apply_rotary_emb is fr._fused_apply_rotary_emb
++
++
++@pytest.mark.parametrize("value", ["0", "off"])
++def test_rocm_shared_rope_switch_keeps_stock(fake_kernel, monkeypatch, value):
++    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_FUSED_ROPE", value)
++    assert not fr.install_for_pipe(_Flux3Like(), "cuda")
++    assert fmod.apply_rotary_emb is stock_rope
++
++
++def test_shared_rope_switch_is_rocm_only(fake_kernel, monkeypatch):
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_FUSED_ROPE", "0")
++    assert fr.install_for_pipe(_Flux3Like(), "cuda")
++
++
++@pytest.mark.parametrize("value", ["0", "off"])
++def test_rocm_kill_switch(fake_kernel, monkeypatch, value):
++    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    monkeypatch.setenv(fr.FLUX3_FUSED_ROPE_ENV, value)
+     assert not fr.install_for_pipe(_Flux3Like(), "cuda")
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_rocm_tag_detect.py b/studio/backend/tests/test_diffusion_rocm_tag_detect.py
+index 321fcc241e..d3629fb0fd 100644
+--- a/studio/backend/tests/test_diffusion_rocm_tag_detect.py
++++ b/studio/backend/tests/test_diffusion_rocm_tag_detect.py
+@@ -85,7 +85,6 @@ def test_nvidia_only_paths_decline_on_a_tag_only_rocm_wheel(amd_sdk_wheel, monke
+     from core.inference import (
+         diffusion_compile_config,
+         diffusion_flux2_rope,
+-        diffusion_flux3_rope,
+         diffusion_nvfp4_install,
+         diffusion_render_thread,
+         video_nvenc,
+@@ -95,12 +94,22 @@ def test_nvidia_only_paths_decline_on_a_tag_only_rocm_wheel(amd_sdk_wheel, monke
+     assert video_nvenc.nvenc_gpu() is None
+     assert diffusion_compile_config._device_capability() is None
+     assert diffusion_flux2_rope.wanted(torch.float16, "cuda") is False
+-    assert diffusion_flux3_rope.wanted("cuda") is False
+     reason = diffusion_nvfp4_install._host_refusal("cuda")
+     assert reason is not None and "ROCm" in reason
+     assert diffusion_render_thread.enabled() is False
+ 
+ 
++def test_flux3_rope_runs_on_a_tag_only_rocm_wheel_under_the_rocm_switch(amd_sdk_wheel, monkeypatch):
++    """FLUX.3's eager RoPE kernel runs on ROCm like FLUX.1 / FLUX.2 (diffusion_rocm_fused), off with its switch."""
++    from core.inference import diffusion_flux3_rope
++
++    monkeypatch.setattr(diffusion_flux3_rope, "_kernel", lambda: (lambda x, cos, sin: None))
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_FUSED_ROPE", raising = False)
++    assert diffusion_flux3_rope.wanted("cuda") is True
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_FUSED_ROPE", "0")
++    assert diffusion_flux3_rope.wanted("cuda") is False
++
++
+ def test_cuda_build_keeps_the_nvidia_answers(monkeypatch):
+     """The helper must not read a CUDA build as ROCm: same gates, NVIDIA identity."""
+     from core.inference import diffusion_render_thread as rt

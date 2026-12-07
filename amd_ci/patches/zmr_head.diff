@@ -1,0 +1,970 @@
+diff --git a/studio/backend/core/inference/diffusion_autoopt/patches.py b/studio/backend/core/inference/diffusion_autoopt/patches.py
+index 189d891651..f9af7a9bf4 100644
+--- a/studio/backend/core/inference/diffusion_autoopt/patches.py
++++ b/studio/backend/core/inference/diffusion_autoopt/patches.py
+@@ -543,6 +543,17 @@ def _builtin_specs() -> list[PatchSpec]:
+         from ..diffusion_zimage_fused import uninstall
+         uninstall()
+ 
++    def zimage_fused_load(ctx: PatchContext) -> Any:
++        from ..diffusion_zimage_fused import install_eager_rdna, uninstall
++
++        off = ctx.explicit_off
++        if off is None:
++            off = str(ctx.speed_mode or "").strip().lower() == "off"
++        if off or _env_off("UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED"):
++            uninstall()
++            return None
++        return install_eager_rdna(getattr(ctx.pipe, "transformer", None), ctx.logger)
++
+     def q21_fused(ctx: PatchContext) -> Any:
+         from ..diffusion_qwenimage21_fused import install
+         return install(
+@@ -600,6 +611,18 @@ def _builtin_specs() -> list[PatchSpec]:
+             return None
+         return install_eager_rdna(getattr(ctx.pipe, "transformer", None), ctx.logger)
+ 
++    def moss_fused_load(ctx: PatchContext) -> Any:
++        from ..diffusion_moss_fused import install_eager_rdna, uninstall_eager_rdna
++
++        transformer = getattr(ctx.pipe, "transformer", None)
++        off = ctx.explicit_off
++        if off is None:
++            off = str(ctx.speed_mode or "").strip().lower() == "off"
++        if off or _env_off("UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED"):
++            uninstall_eager_rdna(transformer)
++            return None
++        return install_eager_rdna(transformer, ctx.logger)
++
+     def moss_fused(ctx: PatchContext) -> Any:
+         from ..diffusion_moss_fused import install
+         return install(
+@@ -734,6 +757,30 @@ def _builtin_specs() -> list[PatchSpec]:
+             warn = "flux convrot quant sharing at load",
+             env = "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED",
+         ),
++        # ``zimage_fused`` / ``moss_fused`` at load for eager forwards on native RDNA W8A8 Linears (one shared
++        # rotation + act quant per shared-input group, bit-identical); the compile path's install keeps its own.
++        PatchSpec(
++            "zimage_fused_load",
++            STAGE_LOAD,
++            zimage_fused_load,
++            zimage_fused_uninstall,
++            group = GROUP_FUSED_DIT,
++            classes = ("ZImageTransformer2DModel",),
++            backends = ("image",),
++            warn = "z-image shared quant at load",
++            env = "UNSLOTH_DIFFUSION_ZIMAGE_FUSED",
++        ),
++        PatchSpec(
++            "moss_fused_load",
++            STAGE_LOAD,
++            moss_fused_load,
++            None,
++            group = GROUP_FUSED_DIT,
++            classes = ("MOSSImageTransformer",),
++            backends = ("image",),
++            warn = "moss-image shared quant at load",
++            env = "UNSLOTH_DIFFUSION_MOSS_FUSED",
++        ),
+         PatchSpec(
+             "wan_fused",
+             STAGE_LOAD,
+diff --git a/studio/backend/core/inference/diffusion_compile_cache.py b/studio/backend/core/inference/diffusion_compile_cache.py
+index a68324e4d7..1e8ee625bd 100644
+--- a/studio/backend/core/inference/diffusion_compile_cache.py
++++ b/studio/backend/core/inference/diffusion_compile_cache.py
+@@ -296,6 +296,8 @@ _GRAPH_SWITCHES = {
+     "UNSLOTH_DIFFUSION_PATCH_QWENIMAGE21_QKROPE": "flag:on",
+     "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED": "flag:on",
+     "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED_LOAD": "flag:on",
++    "UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED_LOAD": "flag:on",
++    "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED_LOAD": "flag:on",
+     "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED": "flag:on",
+ }
+ _OFF_WORDS = ("0", "off", "false", "no", "none")
+diff --git a/studio/backend/core/inference/diffusion_moss_fused.py b/studio/backend/core/inference/diffusion_moss_fused.py
+index ccea5086c8..39c6dcd8b1 100644
+--- a/studio/backend/core/inference/diffusion_moss_fused.py
++++ b/studio/backend/core/inference/diffusion_moss_fused.py
+@@ -113,6 +113,56 @@ def install(
+     return {"fused_qkv": None, "int8_runner": None, "shared_qkv": None, "situ_down": None}
+ 
+ 
++def install_eager_rdna(transformer: Any, logger: Any = None) -> dict:
++    """At load, for the forwards no regional compile reaches (eager tiers, the renders before a deferred compile):
++    each block whose q / k / v are native RDNA W8A8 ConvRot Linears runs them on one shared rotation + act quant
++    (each Linear's own ``rotq`` and GEMM on the same tensor, so bit-identical). Per block, read only on eager
++    forwards: the compiled path keeps one quant per native Linear (its records cover swapped ConvRot Linears only).
++    ``{}`` when not engaged."""
++    if (
++        moss_fused_disabled()
++        or _off(MOSS_SHARED_QKV_ENV)
++        or type(transformer).__name__ != "MOSSImageTransformer"
++    ):
++        uninstall_eager_rdna(transformer)
++        return {}
++    from .diffusion_int8_gemm import rdna_native_rotated, shared_rotq_linears
++    from .diffusion_moss_image import EAGER_SHARED_QKV_ATTR
++
++    blocks = _blocks(transformer)
++    n = 0
++    with _LOCK:
++        for block in blocks:
++            if all(rdna_native_rotated(block.proj[name]) for name in ("q", "k", "v")):
++                block.__dict__[EAGER_SHARED_QKV_ATTR] = shared_rotq_linears
++                n += 1
++            else:
++                block.__dict__.pop(EAGER_SHARED_QKV_ATTR, None)
++    if not n:
++        return {}
++    if logger is not None:
++        logger.info(
++            "diffusion.moss_fused: eager RDNA W8A8: q / k / v share one rotation + act quant on %d of %d block(s)",
++            n,
++            len(blocks),
++        )
++    return {"shared_qkv": n}
++
++
++def uninstall_eager_rdna(transformer: Any = None) -> None:
++    if transformer is None or _loaded_moss_image() is None:
++        return
++    from .diffusion_moss_image import EAGER_SHARED_QKV_ATTR
++
++    try:
++        blocks = _blocks(transformer)
++    except Exception:  # noqa: BLE001
++        return
++    with _LOCK:
++        for block in blocks:
++            block.__dict__.pop(EAGER_SHARED_QKV_ATTR, None)
++
++
+ def install_modules(root: Any, logger: Any = None) -> dict:
+     from .diffusion_int8_fused import arm_linear, int8_linear, resident_cuda_device
+     import torch
+@@ -261,6 +311,7 @@ def uninstall(transformer: Any = None) -> None:
+             block.__dict__.pop(QK_ROPE_ATTR, None)
+             block.__dict__.pop(SHARED_QKV_ATTR, None)
+             block.__dict__.pop(SITU_DOWN_ATTR, None)
++    uninstall_eager_rdna(transformer)
+ 
+ 
+ # Fuses q/k RMSNorm + RoPE + layout copy into one pass; keeps every eager bf16 rounding of the port.
+diff --git a/studio/backend/core/inference/diffusion_moss_image.py b/studio/backend/core/inference/diffusion_moss_image.py
+index e56b259d46..b8e668a212 100644
+--- a/studio/backend/core/inference/diffusion_moss_image.py
++++ b/studio/backend/core/inference/diffusion_moss_image.py
+@@ -39,6 +39,8 @@ LINEAR_RUNNER_ATTR = "_unsloth_moss_linear"
+ QK_ROPE_ATTR = "_unsloth_moss_qk_rope"
+ # q / k / v on one ConvRot rotation + act quant (``diffusion_int8_gemm.shared_rotq_linears``)
+ SHARED_QKV_ATTR = "_unsloth_moss_shared_qkv"
++# the same on eager forwards, for native RDNA W8A8 q / k / v only (``diffusion_moss_fused.install_eager_rdna``)
++EAGER_SHARED_QKV_ATTR = "_unsloth_moss_eager_shared_qkv"
+ # SiTU-GLU product + ConvRot rotation + act quant of the down projection in one kernel (``int8_gemm.situ_linear``)
+ SITU_DOWN_ATTR = "_unsloth_moss_situ_down"
+ # Kill switch for the per-render text-refiner cache (``refine_text``): 0 refines on every step like the reference.
+@@ -276,9 +278,11 @@ class _Block(nn.Module, _AttentionMixin):
+             # only while q / k / v are still the modules it was built from (a LoRA wrapper replaces them)
+             if self.proj["q"] is q and self.proj["k"] is k and self.proj["v"] is v:
+                 return (linear(y) if run is None else run(linear, y)).chunk(3, -1)
+-        shared = self.__dict__.get(SHARED_QKV_ATTR) if _thread_compiling() else None
++        shared = self.__dict__.get(
++            SHARED_QKV_ATTR if _thread_compiling() else EAGER_SHARED_QKV_ATTR
++        )
+         if shared is not None:
+-            # None unless all three are swapped ConvRot int8 Linears (checked per call)
++            # None unless all three are swapped ConvRot int8 / native RDNA W8A8 Linears (checked per call)
+             out = shared(y, (self.proj["q"], self.proj["k"], self.proj["v"]))
+             if out is not None:
+                 return out[0], out[1], out[2]
+diff --git a/studio/backend/core/inference/diffusion_zimage_fused.py b/studio/backend/core/inference/diffusion_zimage_fused.py
+index 4e9f2a78e5..c84870da14 100644
+--- a/studio/backend/core/inference/diffusion_zimage_fused.py
++++ b/studio/backend/core/inference/diffusion_zimage_fused.py
+@@ -4,7 +4,8 @@
+ """Z-Image-Turbo fused QKV GEMM (active LoRA wrappers fall back to stock); UNSLOTH_DIFFUSION_ZIMAGE_FUSED=0.
+ 
+ On the int8 GEMM swap (``diffusion_int8_gemm``) Q / K / V and the MLP's w1 / w3 each read one activation: they share
+-one ConvRot rotation + act quant (``shared_rotq_linears``: the same op on the same tensor, so bit-identical)."""
++one ConvRot rotation + act quant (``shared_rotq_linears``: the same op on the same tensor, so bit-identical). Native RDNA
++W8A8 Linears share it on eager forwards (``install_eager_rdna`` at load); the compile path keeps one quant per Linear."""
+ 
+ from __future__ import annotations
+ 
+@@ -25,6 +26,9 @@ _FF_MARK = "__unsloth_zimage_shared_ff__"
+ _GATING_FINGERPRINTS = frozenset({"a1b4d9c056bd0362"})
+ ZIMAGE_SWIGLU_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_SWIGLU"
+ _SWIGLU_OK: dict = {"on": False}
++# Native RDNA W8A8 Linears share one rotation + act quant on eager forwards; 0 keeps one per Linear, as before.
++ZIMAGE_RDNA_SHARED_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_RDNA_SHARED"
++_RDNA_SHARE: dict = {"on": True}
+ 
+ _LOCK = threading.Lock()
+ _STATE: dict = {}
+@@ -36,6 +40,15 @@ def zimage_fused_disabled() -> bool:
+     return (os.environ.get(ZIMAGE_FUSED_ENV) or "").strip().lower() in ("0", "off", "false", "no")
+ 
+ 
++def zimage_rdna_shared_disabled() -> bool:
++    return (os.environ.get(ZIMAGE_RDNA_SHARED_ENV) or "").strip().lower() in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
+ def zimage_swiglu_disabled() -> bool:
+     return (os.environ.get(ZIMAGE_SWIGLU_ENV) or "").strip().lower() in ("0", "off", "false", "no")
+ 
+@@ -100,15 +113,52 @@ def _swapped_rotated(lin: Any) -> bool:
+     return rec is not None and bool(rec[2])
+ 
+ 
++def _shared_rotated(lin: Any) -> bool:
++    """``lin``'s act quant can be shared: a swapped rotated int8 Linear, or on eager forwards a native RDNA W8A8
++    ConvRot Linear (``shared_rotq_linears`` runs those on their own RDNA kernels). The compile path keeps one quant
++    per native Linear: a shared one changes the traced graph around it (gfx1151 pixels moved). Traced: plain reads."""
++    from . import diffusion_int8_gemm as gemm
++
++    if _swapped_rotated(lin):
++        return True
++    return not _thread_compiling() and _RDNA_SHARE["on"] and gemm.rdna_native_rotated(lin)
++
++
+ def _shared_qkv(attn: Any, hidden_states: Any) -> Optional[list]:
+     """``[to_q(x), to_k(x), to_v(x)]`` on one shared rotation + act quant, else None."""
+     from . import diffusion_int8_gemm as gemm
+ 
+-    if not _swapped_rotated(_lora_base(attn.to_q)):
++    if not _shared_rotated(_lora_base(attn.to_q)):
+         return None
+     return gemm.shared_rotq_linears(hidden_states, (attn.to_q, attn.to_k, attn.to_v))
+ 
+ 
++def _eager_qkv(attn: Any, hidden_states: Any) -> Optional[list]:
++    """``_shared_qkv`` for eager forwards: native RDNA W8A8 Q / K / V only (swapped Linears share inside the compile
++    path alone, as before), else None."""
++    from . import diffusion_int8_gemm as gemm
++
++    if not _RDNA_SHARE["on"] or not gemm.rdna_native_rotated(_lora_base(attn.to_q)):
++        return None
++    return gemm.shared_rotq_linears(hidden_states, (attn.to_q, attn.to_k, attn.to_v))
++
++
++class _GivenQKV:
++    """``attn`` whose ``to_q / to_k / to_v`` return the shared quant's outputs, every other attribute read from
++    ``attn``: the stock processor body (fingerprinted) then runs unchanged on them."""
++
++    __slots__ = ("_attn", "to_q", "to_k", "to_v")
++
++    def __init__(self, attn: Any, q: Any, k: Any, v: Any):
++        self._attn = attn
++        self.to_q = lambda _x: q
++        self.to_k = lambda _x: k
++        self.to_v = lambda _x: v
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._attn, name)
++
++
+ def _make_call(stock: Any) -> Any:
+     import torch
+ 
+@@ -128,6 +178,11 @@ def _make_call(stock: Any) -> Any:
+         freqs_cis = None,
+     ):
+         if not _thread_compiling():
++            # eager: native RDNA W8A8 Q / K / V share one rotation + act quant (each Linear's own kernels on the
++            # same codes, so bit-identical); the rest is the stock body itself
++            qkv = _eager_qkv(attn, hidden_states)
++            if qkv is not None:
++                attn = _GivenQKV(attn, *qkv)
+             return stock(
+                 self, attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis
+             )
+@@ -205,7 +260,7 @@ def _make_ff_forward(stock: Any) -> Any:
+ 
+     def forward(self, x):
+         pair = None
+-        if _swapped_rotated(_lora_base(self.w1)):
++        if _shared_rotated(_lora_base(self.w1)):
+             pair = gemm.shared_rotq_linears(x, (self.w1, self.w3))
+         if pair is None:
+             return stock(self, x)
+@@ -254,19 +309,20 @@ def _patch_ff(logger: Any = None) -> bool:
+ 
+ 
+ def _shared_count(root: Any, cls: Any) -> int:
+-    """Attention modules whose Q / K / V share one rotation + act quant (swapped rotated int8, not densely fused)."""
++    """Attention modules whose Q / K / V share one rotation + act quant (swapped rotated int8 or native RDNA W8A8,
++    not densely fused)."""
+     n = 0
+     for module in root.modules():
+         if type(getattr(module, "processor", None)) is not cls or _QKV_ATTR in module.__dict__:
+             continue
+         parts = [getattr(module, name, None) for name in ("to_q", "to_k", "to_v")]
+-        if all(p is not None and _swapped_rotated(p) for p in parts):
++        if all(p is not None and _shared_rotated(p) for p in parts):
+             n += 1
+     return n
+ 
+ 
+ def _ff_count(root: Any) -> int:
+-    """FeedForward modules whose w1 / w3 share one rotation + act quant (both swapped rotated int8)."""
++    """FeedForward modules whose w1 / w3 share one rotation + act quant (both swapped rotated int8 or RDNA W8A8)."""
+     try:
+         import importlib
+         ff_cls = importlib.import_module(_MODULE).FeedForward
+@@ -279,7 +335,7 @@ def _ff_count(root: Any) -> int:
+         if type(module) is not ff_cls:
+             continue
+         parts = [getattr(module, name, None) for name in ("w1", "w3")]
+-        if all(p is not None and _swapped_rotated(p) for p in parts):
++        if all(p is not None and _shared_rotated(p) for p in parts):
+             n += 1
+     return n
+ 
+@@ -436,6 +492,44 @@ def install(
+     return {"real_rope": None, "fused_qkv": None}
+ 
+ 
++def install_eager_rdna(transformer: Any, logger: Any = None) -> dict:
++    """At load, for the forwards no regional compile reaches (eager tiers, the renders before a deferred compile): a
++    Z-Image denoiser with native RDNA W8A8 ConvRot Linears gets the class patches only (no QKV fusion, no RoPE probe),
++    so its Q / K / V and w1 / w3 share one rotation + act quant on eager forwards. Each Linear's own ``rotq`` and GEMM
++    on the same tensor, so bit-identical; everything else is the stock body. The compile path's ``install`` later
++    finds both patches in place. ``{}`` when not engaged."""
++    if zimage_fused_disabled() or zimage_rdna_shared_disabled():
++        uninstall()
++        return {}
++    if transformer is None or type(transformer).__name__ != "ZImageTransformer2DModel":
++        return {}
++    from . import diffusion_int8_gemm as gemm
++
++    native = sum(1 for m in transformer.modules() if gemm.rdna_native_rotated(m))
++    if not native or not _patch_class(logger):
++        return {}
++    _patch_ff(logger)
++    import importlib
++
++    cls = importlib.import_module(_MODULE).ZSingleStreamAttnProcessor
++    result = {
++        "rdna_native": native,
++        "shared_qkv": _shared_count(transformer, cls),
++        "shared_ff": _ff_count(transformer),
++    }
++    if not result["shared_qkv"] and not result["shared_ff"]:
++        uninstall()  # nothing shares: the stock forwards, as before
++        return {}
++    if logger is not None:
++        logger.info(
++            "diffusion.zimage_fused: eager RDNA W8A8: %d attention module(s) share one Q / K / V rotation + act quant, "
++            "%d MLP(s) the w1 / w3 one",
++            result["shared_qkv"],
++            result["shared_ff"],
++        )
++    return result
++
++
+ def _patch_class(logger: Any = None) -> bool:
+     try:
+         import importlib
+@@ -443,6 +537,8 @@ def _patch_class(logger: Any = None) -> bool:
+     except Exception:  # noqa: BLE001
+         return False
+     with _LOCK:
++        # per load (the switch may change between loads); read before the first compile traces the processor
++        _RDNA_SHARE["on"] = not zimage_rdna_shared_disabled()
+         current = cls.__dict__.get("__call__")
+         if getattr(current, "__unsloth_zimage_fused__", False):
+             return True
+diff --git a/studio/backend/tests/fixtures/diffusion_autoopt_parity.json b/studio/backend/tests/fixtures/diffusion_autoopt_parity.json
+index afd29b84e2..74f0ff27c0 100644
+--- a/studio/backend/tests/fixtures/diffusion_autoopt_parity.json
++++ b/studio/backend/tests/fixtures/diffusion_autoopt_parity.json
+@@ -513,38 +513,38 @@
+   "image|sdxl|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"unet":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|sdxl|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"unet":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|sdxl|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"unet":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
+-  "image|z-image|default|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
+-  "image|z-image|default|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|default|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|eager|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|max|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|z-image|max|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|z-image|max|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|z-image|max|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|z-image|max|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|max|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|max|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|max|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|bfloat16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|bfloat16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|bfloat16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|bfloat16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|float16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|z-image|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
++  "image|z-image|default|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
++  "image|z-image|default|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|default|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|eager|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|max|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|z-image|max|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|z-image|max|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|z-image|max|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|z-image|max|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|max|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|max|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|max|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|bfloat16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|bfloat16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|bfloat16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|bfloat16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|float16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|z-image|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":true,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false,"zimage_fused_load":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "video|cosmos3-edge|default|bfloat16|offload=0|gguf=0": {"patches":{"video_rmsnorm":false,"wan_fused":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"family opts out","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "video|cosmos3-edge|default|bfloat16|offload=1|gguf=0": {"patches":{"video_rmsnorm":false,"wan_fused":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"family opts out","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "video|cosmos3-edge|default|float16|offload=0|gguf=0": {"patches":{"video_rmsnorm":false,"wan_fused":false},"applied":[["tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"family opts out","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+@@ -753,38 +753,38 @@
+   "image|minimax-h3-image|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|minimax-h3-image|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|minimax-h3-image|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
+-  "image|moss-image|default|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
+-  "image|moss-image|default|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|default|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|eager|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|max|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|moss-image|max|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|moss-image|max|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|moss-image|max|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
+-  "image|moss-image|max|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|max|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|max|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|max|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|bfloat16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|bfloat16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|bfloat16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|bfloat16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|float16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+-  "image|moss-image|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
++  "image|moss-image|default|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":true}],"static":false,"auto_dynamic":false,"int8_gemm":false}}},
++  "image|moss-image|default|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|default|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|eager|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|max|bfloat16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|moss-image|max|bfloat16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[{"fullgraph":true,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|moss-image|max|bfloat16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|moss-image|max|bfloat16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[{"fullgraph":false,"dynamic":null,"mode":"max-autotune-no-cudagraphs"}],"static":false,"auto_dynamic":true,"int8_gemm":false}}},
++  "image|moss-image|max|float16|offload=0|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|max|float16|offload=0|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","cuda_graph","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"eligible","graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|max|float16|offload=1|gguf=0": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|max|float16|offload=1|gguf=1": {"patches":{"arch_fusions":true,"eager_fusions":true,"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[["compiled_dequant","fp16_accum","tf32"]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":"armed after placement","graph_after_placement":true,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|bfloat16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|bfloat16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|bfloat16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|bfloat16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|float16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|float16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|float16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
++  "image|moss-image|off|float16|offload=1|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"moss_fused_load":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|chroma|off|bfloat16|offload=0|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|chroma|off|bfloat16|offload=0|gguf=1": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+   "image|chroma|off|bfloat16|offload=1|gguf=0": {"patches":{"flux2_rope":false,"flux3_fp16_attn":false,"flux3_qk_rope":false,"flux3_rope":false,"fp16_eager_rmsnorm":false,"mps_glue":false,"qwenimage21_fast_step":false,"rocm_fused":false},"applied":[[]],"keys":[["channels_last","compiled","compiled_dequant","compiled_vae_decode","cuda_graph","cudnn_benchmark","fp16_accum","fused_qkv","int8_gemm","rocm_query_chunks","tf32","vae_fp16_decode","vae_fused","vae_single_frame"]],"graph_reason":null,"graph_after_placement":false,"modules":{"transformer":{"compile_calls":[],"static":false,"auto_dynamic":null,"int8_gemm":false}}},
+diff --git a/studio/backend/tests/test_diffusion_autoopt_core.py b/studio/backend/tests/test_diffusion_autoopt_core.py
+index 71a24ac017..4d3fba3f48 100644
+--- a/studio/backend/tests/test_diffusion_autoopt_core.py
++++ b/studio/backend/tests/test_diffusion_autoopt_core.py
+@@ -226,6 +226,8 @@ def test_builtin_specs_cover_every_former_install_site():
+         "qwenimage21_qkrope",
+         "flux_convrot_fused",
+         "flux_convrot_fused_load",
++        "zimage_fused_load",
++        "moss_fused_load",
+         "moss_fused",
+     }
+     # every spec answers its module's existing kill switch name
+@@ -235,6 +237,8 @@ def test_builtin_specs_cover_every_former_install_site():
+     assert envs["zimage_fused"] == "UNSLOTH_DIFFUSION_ZIMAGE_FUSED"
+     assert envs["flux_convrot_fused"] == "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED"
+     assert envs["flux_convrot_fused_load"] == "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED"
++    assert envs["zimage_fused_load"] == "UNSLOTH_DIFFUSION_ZIMAGE_FUSED"
++    assert envs["moss_fused_load"] == "UNSLOTH_DIFFUSION_MOSS_FUSED"
+     # order inside the regional compile: Q2.1 real RoPE before the int8 swap, the rest after it
+     assert [s.name for s in ap.specs(ap.STAGE_PRE_INT8)] == ["qwenimage21_real_rope"]
+     assert [s.name for s in ap.specs(ap.STAGE_PRE_COMPILE)] == [
+diff --git a/studio/backend/tests/test_diffusion_autoopt_parity.py b/studio/backend/tests/test_diffusion_autoopt_parity.py
+index c46b6feb12..16240e1d0e 100644
+--- a/studio/backend/tests/test_diffusion_autoopt_parity.py
++++ b/studio/backend/tests/test_diffusion_autoopt_parity.py
+@@ -266,6 +266,16 @@ def legacy_entry(
+             patches["flux_convrot_fused_load"] = (
+                 False if speed == "off" else _engaged(install_eager_rdna(pipe.transformer))
+             )
++        if type(getattr(pipe, "transformer", None)).__name__ == "ZImageTransformer2DModel":
++            from core.inference.diffusion_zimage_fused import install_eager_rdna as zimage_rdna
++            patches["zimage_fused_load"] = (
++                False if speed == "off" else _engaged(zimage_rdna(pipe.transformer))
++            )
++        if type(getattr(pipe, "transformer", None)).__name__ == "MOSSImageTransformer":
++            from core.inference.diffusion_moss_fused import install_eager_rdna as moss_rdna
++            patches["moss_fused_load"] = (
++                False if speed == "off" else _engaged(moss_rdna(pipe.transformer))
++            )
+         applied = ds.apply_speed_optims(
+             pipe,
+             target,
+diff --git a/studio/backend/tests/test_diffusion_zimage_moss_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_zimage_moss_rdna_shared_quant.py
+new file mode 100644
+index 0000000000..e812709fda
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_zimage_moss_rdna_shared_quant.py
+@@ -0,0 +1,392 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Z-Image and MOSS-Image on native RDNA W8A8 ConvRot Linears share one rotation + act quant per shared-input group
++(Z-Image Q / K / V and w1 / w3, MOSS q / k / v), as FLUX.3 does: on eager forwards from load (the
++``zimage_fused_load`` / ``moss_fused_load`` specs) and inside the compile path (the family gates now admit
++``rdna_native_rotated``). Bit-identical to each Linear's own forward; every kill switch and an explicit speed off keep
++the stock forwards. CPU: the RDNA kernels are their eager references, counted per call."""
++
++from __future__ import annotations
++
++import sys
++import types
++from pathlib import Path
++from unittest import mock
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++import core.inference.diffusion_int8_gemm as gemm
++import core.inference.diffusion_native_quant as nq
++import core.inference.diffusion_native_w8a8_rdna as rdna
++from core.inference.diffusion_autoopt import apply as ao
++from core.inference.diffusion_autoopt import patches as ap
++
++_SPECS = ("zimage_fused_load", "zimage_fused", "moss_fused_load", "moss_fused")
++
++
++@pytest.fixture()
++def rdna_cpu(monkeypatch):
++    calls = {"rotq": 0, "mm": 0}
++
++    def rotq(x2, group):
++        calls["rotq"] += 1
++        return rdna.reference_rotq(x2, group)
++
++    def mm(xq, xs, wq, ws, bias, out_dtype):
++        calls["mm"] += 1
++        return rdna.reference_mm(xq, xs, wq, ws, bias, out_dtype)
++
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {None: True}, "broken": None, "rotq": rotq, "mm": mm}
++    )
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    cls = nq.native_linear_class()
++    monkeypatch.setattr(cls, "_rdna_on", lambda self, x: bool(self._rdna))
++    return cls, calls
++
++
++@pytest.fixture()
++def registry(monkeypatch):
++    for env in (
++        "UNSLOTH_DIFFUSION_ZIMAGE_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED_LOAD",
++        "UNSLOTH_DIFFUSION_ZIMAGE_RDNA_SHARED",
++        "UNSLOTH_DIFFUSION_MOSS_FUSED",
++        "UNSLOTH_DIFFUSION_MOSS_SHARED_QKV",
++        "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED_LOAD",
++    ):
++        monkeypatch.delenv(env, raising = False)
++    built = {s.name: s for s in ap.specs()}
++    monkeypatch.setattr(ap, "_REGISTRY", [built[n] for n in _SPECS if n in built])
++    monkeypatch.setattr(ap, "_BUILTIN_DONE", True)
++    yield built
++
++
++def _native(cls, lin):
++    layer = cls(lin, nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
++    layer._rdna = True
++    return layer
++
++
++def _load(
++    pipe,
++    speed = "eager",
++    explicit_off = False,
++):
++    audit = ao.new_audit(backend = "image", family = None)
++    out = ao.install_patches(
++        ap.STAGE_LOAD,
++        pipe = pipe,
++        speed_mode = speed,
++        backend = "image",
++        audit = audit,
++        explicit_off = explicit_off,
++    )
++    return out, audit
++
++
++# ---------------------------------------------------------------- Z-Image
++
++
++@pytest.fixture()
++def zimage(registry):
++    pytest.importorskip("diffusers")
++    zmod = pytest.importorskip("diffusers.models.transformers.transformer_z_image")
++    from core.inference import diffusion_zimage_fused as zf
++
++    zf.uninstall()
++    yield zmod, zf
++    zf.uninstall()
++
++
++class ZImageTransformer2DModel(torch.nn.Module):
++    def __init__(self, *blocks):
++        super().__init__()
++        self.layers = torch.nn.ModuleList(blocks)
++
++
++def _zblock(
++    zmod,
++    cls,
++    native = True,
++):
++    torch.manual_seed(0)
++    blk = zmod.ZImageTransformerBlock(0, 512, 4, 4, 1e-5, True, modulation = True).eval()
++    if not native:
++        return blk
++    attn, ff = blk.attention, blk.feed_forward
++    for owner, name in ((attn, "to_q"), (attn, "to_k"), (attn, "to_v"), (ff, "w1"), (ff, "w3")):
++        setattr(owner, name, _native(cls, getattr(owner, name)))
++    attn.to_out[0] = _native(cls, attn.to_out[0])
++    return blk  # w2 (in 1365, not a 256 multiple) stays a plain Linear
++
++
++def _zcall(blk):
++    g = torch.Generator().manual_seed(1)
++    seq = 24
++    x = torch.randn(1, seq, 512, generator = g)
++    mask = torch.ones(1, seq, dtype = torch.bool)
++    ang = torch.rand(1, seq, 64, generator = g) * 6.28
++    freqs = torch.polar(torch.ones_like(ang), ang).to(torch.complex64)
++    adaln = torch.randn(1, 256, generator = g)
++    with torch.no_grad():
++        return blk(x, mask, freqs, adaln)
++
++
++def test_zimage_eager_load_shares_the_quant_bit_identically(rdna_cpu, zimage):
++    cls, calls = rdna_cpu
++    zmod, zf = zimage
++    blk = _zblock(zmod, cls)
++    ref = _zcall(blk)
++    assert calls == {
++        "rotq": 6,
++        "mm": 6,
++    }  # stock: Q, K, V, out, w1, w3 each quantize their own input
++    out, audit = _load(types.SimpleNamespace(transformer = ZImageTransformer2DModel(blk)))
++    assert audit.status("patch:zimage_fused_load") == "engaged"
++    assert out["zimage_fused_load"] == {"rdna_native": 6, "shared_qkv": 1, "shared_ff": 1}
++    calls.update(rotq = 0, mm = 0)
++    got = _zcall(blk)
++    assert calls == {"rotq": 3, "mm": 6}  # Q / K / V share one quant, w1 / w3 another
++    assert torch.equal(ref, got)
++
++
++def test_zimage_compile_path_keeps_one_quant_per_native_linear(rdna_cpu, zimage, monkeypatch):
++    """Inside the compile path (forced here) native RDNA W8A8 Linears keep their own quant, as before: a shared one
++    changes the traced graph around it, which moved gfx1151 pixels."""
++    cls, calls = rdna_cpu
++    zmod, zf = zimage
++    blk = _zblock(zmod, cls)
++    ref = _zcall(blk)
++    _load(types.SimpleNamespace(transformer = ZImageTransformer2DModel(blk)))
++    monkeypatch.setattr(zf, "_thread_compiling", lambda: True)
++    calls.update(rotq = 0, mm = 0)
++    got = _zcall(blk)
++    assert calls == {"rotq": 6, "mm": 6}
++    assert torch.equal(ref, got)
++
++
++def test_zimage_compile_install_after_load_keeps_the_patches(rdna_cpu, zimage):
++    cls, calls = rdna_cpu
++    zmod, zf = zimage
++    stock_call = zmod.ZSingleStreamAttnProcessor.__call__
++    stock_ff = zmod.FeedForward.forward
++    blk = _zblock(zmod, cls)
++    transformer = ZImageTransformer2DModel(blk)
++    ref = _zcall(blk)
++    _load(types.SimpleNamespace(transformer = transformer))
++    loaded_call = zmod.ZSingleStreamAttnProcessor.__call__
++    loaded_ff = zmod.FeedForward.forward
++    assert loaded_call is not stock_call and loaded_ff is not stock_ff
++    zf.install(transformer)
++    assert zmod.ZSingleStreamAttnProcessor.__call__ is loaded_call
++    assert zmod.FeedForward.forward is loaded_ff
++    calls.update(rotq = 0, mm = 0)
++    assert torch.equal(ref, _zcall(blk)) and calls == {"rotq": 3, "mm": 6}
++    zf.uninstall(transformer)
++    ap.uninstall_group(ap.GROUP_FUSED_DIT)
++    assert zmod.ZSingleStreamAttnProcessor.__call__ is stock_call
++    assert zmod.FeedForward.forward is stock_ff
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        "UNSLOTH_DIFFUSION_ZIMAGE_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_ZIMAGE_FUSED_LOAD",
++        "UNSLOTH_DIFFUSION_ZIMAGE_RDNA_SHARED",
++    ],
++)
++def test_zimage_kill_switches_keep_the_stock_forwards(rdna_cpu, zimage, monkeypatch, env):
++    cls, calls = rdna_cpu
++    zmod, zf = zimage
++    monkeypatch.setenv(env, "0")
++    blk = _zblock(zmod, cls)
++    _out, audit = _load(types.SimpleNamespace(transformer = ZImageTransformer2DModel(blk)))
++    assert audit.status("patch:zimage_fused_load") == "declined"
++    assert not getattr(zmod.ZSingleStreamAttnProcessor.__call__, "__unsloth_zimage_fused__", False)
++    calls.update(rotq = 0, mm = 0)
++    _zcall(blk)
++    assert calls["rotq"] == 6
++
++
++@pytest.mark.parametrize("explicit_off", [True, None])
++def test_zimage_speed_off_restores_the_stock_forwards(rdna_cpu, zimage, explicit_off):
++    cls, _calls = rdna_cpu
++    zmod, zf = zimage
++    pipe = types.SimpleNamespace(transformer = ZImageTransformer2DModel(_zblock(zmod, cls)))
++    _load(pipe)
++    assert getattr(zmod.ZSingleStreamAttnProcessor.__call__, "__unsloth_zimage_fused__", False)
++    _out, audit = _load(pipe, speed = "off", explicit_off = explicit_off)
++    assert audit.status("patch:zimage_fused_load") == "declined"
++    assert not getattr(zmod.ZSingleStreamAttnProcessor.__call__, "__unsloth_zimage_fused__", False)
++    assert not getattr(zmod.FeedForward.forward, zf._FF_MARK, False)
++
++
++def test_zimage_declines_without_native_rdna_linears(rdna_cpu, zimage):
++    cls, _calls = rdna_cpu
++    zmod, zf = zimage
++    dense = ZImageTransformer2DModel(_zblock(zmod, cls, native = False))
++    _out, audit = _load(types.SimpleNamespace(transformer = dense))
++    assert audit.status("patch:zimage_fused_load") == "declined"
++    assert not getattr(zmod.ZSingleStreamAttnProcessor.__call__, "__unsloth_zimage_fused__", False)
++    off = _zblock(zmod, cls)
++    for m in off.modules():
++        if gemm.rdna_native_rotated(m):
++            m._rdna = False  # the RDNA probe failed: each keeps its own forward
++    _out, audit = _load(types.SimpleNamespace(transformer = ZImageTransformer2DModel(off)))
++    assert audit.status("patch:zimage_fused_load") == "declined"
++
++
++def test_zimage_eager_hooked_linear_keeps_its_own_forward(rdna_cpu, zimage):
++    """An offload hook on a projection: the shared quant would skip it, so that block runs stock."""
++    cls, calls = rdna_cpu
++    zmod, zf = zimage
++    blk = _zblock(zmod, cls)
++    ref = _zcall(blk)
++    _load(types.SimpleNamespace(transformer = ZImageTransformer2DModel(blk)))
++    seen = []
++    blk.attention.to_k.register_forward_pre_hook(lambda m, a: seen.append(1))
++    calls.update(rotq = 0, mm = 0)
++    assert torch.equal(ref, _zcall(blk))
++    assert seen == [1] and calls == {"rotq": 5, "mm": 6}  # Q / K / V separate, w1 / w3 still shared
++
++
++# ---------------------------------------------------------------- MOSS-Image
++
++
++@pytest.fixture()
++def moss(registry):
++    diffusers = pytest.importorskip("diffusers")
++    pytest.importorskip("transformers")
++    if not hasattr(diffusers, "AutoencoderKLFlux2"):
++        pytest.skip("diffusers without AutoencoderKLFlux2")
++    from core.inference import diffusion_moss_fused as fused
++    from core.inference import diffusion_moss_image as mi
++
++    return mi, fused
++
++
++def _mtiny(
++    mi,
++    cls,
++    native = True,
++):
++    torch.manual_seed(0)
++    t = mi.MOSSImageTransformer(dim = 256, ffn_dim = 512, num_heads = 2, num_layers = 3, text_dim = 64).eval()
++    if native:
++        for block in t.modules():
++            if type(block) is mi._Block:
++                for name in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down"):
++                    block.proj[name] = _native(cls, block.proj[name])
++    return t
++
++
++def _mcall(t):
++    g = torch.Generator().manual_seed(1)
++    args = (
++        torch.randn(1, 128, 4, 4, generator = g),
++        torch.tensor([500.0]),
++        torch.randn(1, 7, 64, generator = g),
++    )
++    with torch.no_grad():
++        out = t(*args)
++    return out[0] if isinstance(out, (tuple, list)) else getattr(out, "sample", out)
++
++
++def test_moss_eager_load_shares_the_qkv_quant_bit_identically(rdna_cpu, moss):
++    cls, calls = rdna_cpu
++    mi, fused = moss
++    t = _mtiny(mi, cls)
++    ref = _mcall(t)
++    assert calls == {"rotq": 18, "mm": 18}  # 3 blocks x q, k, v, o, up/gate, down
++    out, audit = _load(types.SimpleNamespace(transformer = t))
++    assert audit.status("patch:moss_fused_load") == "engaged"
++    assert out["moss_fused_load"] == {"shared_qkv": 3}
++    calls.update(rotq = 0, mm = 0)
++    got = _mcall(t)
++    assert calls == {"rotq": 12, "mm": 18}
++    assert torch.equal(ref, got)
++
++
++def test_moss_compile_path_keeps_one_quant_per_native_linear(rdna_cpu, moss):
++    """The compile path's install records no shared quant for native RDNA W8A8 blocks (as before), and a compiled
++    forward (forced here) ignores the eager record."""
++    cls, calls = rdna_cpu
++    mi, fused = moss
++    t = _mtiny(mi, cls)
++    ref = _mcall(t)
++    _load(types.SimpleNamespace(transformer = t))
++    with mock.patch(
++        "core.inference.diffusion_int8_fused.resident_cuda_device",
++        lambda root: torch.device("cuda", 0),
++    ):
++        result = fused.install_modules(t)
++    assert result["shared_qkv"] == 0 and result["fused_qkv"] == 0 and result["int8_runner"] == 0
++    assert sum(mi.EAGER_SHARED_QKV_ATTR in m.__dict__ for m in t.modules()) == 3
++    with (
++        mock.patch.object(mi, "_thread_compiling", lambda: True),
++        mock.patch.object(mi, "_length_dynamic", lambda *a: None),
++    ):
++        calls.update(rotq = 0, mm = 0)
++        got = _mcall(t)
++    assert calls == {"rotq": 18, "mm": 18}
++    assert torch.equal(ref, got)
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        "UNSLOTH_DIFFUSION_MOSS_FUSED",
++        "UNSLOTH_DIFFUSION_MOSS_SHARED_QKV",
++        "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED_LOAD",
++    ],
++)
++def test_moss_kill_switches_keep_the_stock_forwards(rdna_cpu, moss, monkeypatch, env):
++    cls, calls = rdna_cpu
++    mi, fused = moss
++    t = _mtiny(mi, cls)
++    pipe = types.SimpleNamespace(transformer = t)
++    if env != "UNSLOTH_DIFFUSION_PATCH_MOSS_FUSED_LOAD":
++        _load(pipe)  # engaged first: the switch on a later load clears it again
++    monkeypatch.setenv(env, "0")
++    _out, audit = _load(pipe)
++    assert audit.status("patch:moss_fused_load") == "declined"
++    assert not any(mi.EAGER_SHARED_QKV_ATTR in m.__dict__ for m in t.modules())
++    calls.update(rotq = 0, mm = 0)
++    _mcall(t)
++    assert calls["rotq"] == 18
++
++
++@pytest.mark.parametrize("explicit_off", [True, None])
++def test_moss_speed_off_and_uninstall_clear_the_blocks(rdna_cpu, moss, explicit_off):
++    cls, _calls = rdna_cpu
++    mi, fused = moss
++    t = _mtiny(mi, cls)
++    pipe = types.SimpleNamespace(transformer = t)
++    _load(pipe)
++    assert sum(mi.EAGER_SHARED_QKV_ATTR in m.__dict__ for m in t.modules()) == 3
++    _out, audit = _load(pipe, speed = "off", explicit_off = explicit_off)
++    assert audit.status("patch:moss_fused_load") == "declined"
++    assert not any(mi.EAGER_SHARED_QKV_ATTR in m.__dict__ for m in t.modules())
++    _load(pipe)
++    fused.uninstall(t)
++    assert not any(mi.EAGER_SHARED_QKV_ATTR in m.__dict__ for m in t.modules())
++
++
++def test_moss_declines_without_native_rdna_linears(rdna_cpu, moss):
++    cls, _calls = rdna_cpu
++    mi, fused = moss
++    _out, audit = _load(types.SimpleNamespace(transformer = _mtiny(mi, cls, native = False)))
++    assert audit.status("patch:moss_fused_load") == "declined"
