@@ -1,5 +1,5 @@
 diff --git a/studio/backend/core/inference/diffusion_flux3_qk_rope.py b/studio/backend/core/inference/diffusion_flux3_qk_rope.py
-index c77a4254cb..08d3250f79 100644
+index c77a4254cb..4de7ad7924 100644
 --- a/studio/backend/core/inference/diffusion_flux3_qk_rope.py
 +++ b/studio/backend/core/inference/diffusion_flux3_qk_rope.py
 @@ -19,7 +19,6 @@ from functools import lru_cache
@@ -10,23 +10,27 @@ index c77a4254cb..08d3250f79 100644
  from .triton_closure_globals import publishes_closure_globals
  from .diffusion_compiling import is_compiling as _thread_compiling
  
-@@ -87,7 +86,14 @@ def _kernel() -> Any:
+@@ -86,8 +85,17 @@ def _kernel() -> Any:
+ 
      # torch's row kernel: ::rsqrtf, an IEEE division by N, an fp32 add of eps
      _rsqrt = libdevice.rsqrt
-     _div = libdevice.div_rn
+-    _div = libdevice.div_rn
 -    _add = libdevice.add_rn
 +    if exact_rounding_ptx():
++        _div = libdevice.div_rn
 +        _add = libdevice.add_rn
 +    else:
-+        # ROCm's libdevice has no add_rn (the generic stub resolves at JIT time and fails there); one fp32 add with
-+        # no product to contract into already rounds to nearest
++        # ROCm's libdevice has neither div_rn nor add_rn (the generic stub resolves at JIT time and fails there):
++        # Triton's own IEEE division, and one fp32 add, which with no product to contract into rounds to nearest
++        _div = tl.math.div_rn
++
 +        @triton.jit
 +        def _add(a, b):
 +            return a + b
  
      # enable_fp_fusion=False is not enough: Triton 3.6's ptxas contracts the RoPE into FFMA on sm_120.
      @triton.jit
-@@ -601,7 +607,8 @@ def wanted(device: Any = "cuda") -> bool:
+@@ -601,7 +609,8 @@ def wanted(device: Any = "cuda") -> bool:
          import triton  # noqa: F401
      except Exception:  # noqa: BLE001
          return False
@@ -37,7 +41,7 @@ index c77a4254cb..08d3250f79 100644
  
  def reset() -> None:
 diff --git a/studio/backend/tests/test_diffusion_flux3_qk_rope.py b/studio/backend/tests/test_diffusion_flux3_qk_rope.py
-index afc06d2cd4..eb87fed5f7 100644
+index afc06d2cd4..47a8763358 100644
 --- a/studio/backend/tests/test_diffusion_flux3_qk_rope.py
 +++ b/studio/backend/tests/test_diffusion_flux3_qk_rope.py
 @@ -170,6 +170,32 @@ def test_kill_switch(monkeypatch, value, env):
@@ -73,7 +77,7 @@ index afc06d2cd4..eb87fed5f7 100644
  def test_compiling_frames_and_missing_rope_take_the_stock_lines(monkeypatch):
      attn = _attn(torch.float16)
      q, k = _qk(attn)
-@@ -342,3 +368,27 @@ def test_registered_in_the_fused_dit_group():
+@@ -342,3 +368,83 @@ def test_registered_in_the_fused_dit_group():
      assert spec.group == ap.GROUP_FUSED_DIT
      assert spec.env == qr.QK_NORM_ROPE_ENV
      assert spec.backends == ("image",)
@@ -101,3 +105,59 @@ index afc06d2cd4..eb87fed5f7 100644
 +        assert add is libdevice.add_rn
 +    else:
 +        assert add is not libdevice.add_rn and getattr(add, "fn", None) is not None
++
++
++def test_kernel_compiles_for_rdna_without_fma(monkeypatch):
++    """Cross-compiled for gfx1151 (no GPU needed): HIP's libdevice has rsqrt but no div_rn / add_rn, which only shows
++    at JIT time; and the float math must not contract into an FMA."""
++    triton = pytest.importorskip("triton")
++    try:
++        from triton.backends.compiler import GPUTarget
++        from triton.compiler import ASTSource
++    except Exception:  # noqa: BLE001
++        pytest.skip("this Triton has no cross-compile API")
++    if "amd" not in getattr(triton.backends, "backends", {}):
++        pytest.skip("this Triton ships no AMD backend")
++    monkeypatch.setattr(qr, "exact_rounding_ptx", lambda: False)
++    before = dict(vars(qr))
++    try:
++        kernel = qr._kernel.__wrapped__()
++        sig = {
++            "x_ptr": "*bf16",
++            "w_ptr": "*fp32",
++            "cos_ptr": "*fp32",
++            "sin_ptr": "*fp32",
++            "out_ptr": "*bf16",
++            "n_rows": "i32",
++            "n_heads": "i32",
++            "seq": "i32",
++            "stride_b": "i32",
++            "stride_s": "i32",
++            "stride_h": "i32",
++            "cos_stride": "i32",
++            "sin_stride": "i32",
++            "eps": "fp32",
++            "D": "constexpr",
++            "ROWS": "constexpr",
++            "G": "constexpr",
++            "TREE": "constexpr",
++            "RN": "constexpr",
++        }
++        const = {"D": 128, "ROWS": 16, "G": 1, "TREE": True, "RN": False}
++        try:
++            compiled = triton.compile(
++                ASTSource(kernel, sig, const),
++                target = GPUTarget("hip", "gfx1151", 32),
++                options = {"num_warps": 4, "enable_fp_fusion": False},
++            )
++        except Exception as exc:  # noqa: BLE001
++            if "AttributeError" in type(exc).__name__ or "has no attribute" in str(exc):
++                raise
++            pytest.skip(f"no HIP toolchain here: {type(exc).__name__}")
++    finally:
++        for name in set(vars(qr)) - set(before):
++            delattr(qr, name)
++        for name, value in before.items():
++            setattr(qr, name, value)
++    llir = compiled.asm.get("llir", "")
++    assert "fadd" in llir and "llvm.fma.f32" not in llir and "fmuladd" not in llir
