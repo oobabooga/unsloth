@@ -1,0 +1,184 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 038f9b4dfc..2599cc007d 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1547,6 +1547,15 @@ def settled_snapshot_device_memory(
+     return best
+ 
+ 
++def _trusted_mem_get_info(device: Any) -> tuple[int, int]:
++    """(free, total) bytes on ``device`` with ROCm's free over-report capped (utils.hardware.trusted_mem_get_info):
++    on Windows HIP raw free reads near total, so adding the allocator cache on top counted it twice."""
++    from utils.hardware import trusted_mem_get_info
++
++    free, total = trusted_mem_get_info(device)
++    return int(free), int(total)
++
++
+ def _cuda_memory(backend: str) -> tuple[Optional[int], Optional[int], str]:
+     return _cuda_memory_reading(backend)[:3]
+ 
+@@ -5300,7 +5309,7 @@ def pin_denoiser_for_call(
+             for t in _resident_tensors(group):
+                 unique.setdefault(id(t), t)
+         need = sum(sum(_storage_nbytes(t)) for t in unique.values())
+-        free, total = (int(x) for x in torch.cuda.mem_get_info(onload))
++        free, total = _trusted_mem_get_info(onload)
+         free -= user_budget_reserve_bytes(onload, total)
+         cached = max(
+             0,
+@@ -6707,7 +6716,7 @@ def release_for_decode(
+         if dev.index is None:
+             dev = torch.device("cuda", torch.cuda.current_device())
+         need = decode_need_mib(lend, width = width, height = height, batch_size = batch_size)
+-        free, total = (int(x) for x in torch.cuda.mem_get_info(dev))
++        free, total = _trusted_mem_get_info(dev)
+         # keep the VRAM Budget reserve free, like every other decode-time check
+         free -= user_budget_reserve_bytes(dev, total)
+         # only the cache an ordinary decode allocation can reuse: a CUDA graph pool's free blocks are not
+@@ -7070,7 +7079,7 @@ def encode_available_mib(device: Any = None) -> Optional[int]:
+             return None
+         if dev.index is None:
+             dev = torch.device("cuda", torch.cuda.current_device())
+-        free, total = (int(x) for x in torch.cuda.mem_get_info(dev))
++        free, total = _trusted_mem_get_info(dev)
+         free -= user_budget_reserve_bytes(dev, total)
+         cached = max(
+             0,
+@@ -7465,7 +7474,7 @@ def live_reference_shortfall_mib(
+             return None
+         if dev.index is None:
+             dev = torch.device("cuda", torch.cuda.current_device())
+-        free, total = (int(x) for x in torch.cuda.mem_get_info(dev))
++        free, total = _trusted_mem_get_info(dev)
+         free -= user_budget_reserve_bytes(dev, total)
+         cached = max(
+             0,
+@@ -8082,7 +8091,7 @@ def _stream_unet_instead_of_model_offload(
+         onload = torch.device(placement)
+         if onload.type != "cuda" or not torch.cuda.is_available():
+             return False
+-        free, total = (int(x) for x in torch.cuda.mem_get_info(onload))
++        free, total = _trusted_mem_get_info(onload)
+         free_mib = max(0, free - user_budget_reserve_bytes(onload, total)) >> 20
+ 
+         def _mib(m: Any) -> int:
+diff --git a/studio/backend/tests/test_diffusion_memory_trusted_free.py b/studio/backend/tests/test_diffusion_memory_trusted_free.py
+new file mode 100644
+index 0000000000..98552e8ecf
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_memory_trusted_free.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""diffusion_memory's generate-time free checks read trusted_mem_get_info, not raw mem_get_info.
++
++On Windows ROCm the raw free half reads near total whatever is resident, so free + allocator cache counted the cache
++twice and could exceed the card. Fakes only: a 24 GiB card, 10 GiB reserved by torch, 4 GiB of it allocated."""
++
++from __future__ import annotations
++
++import ast
++import logging
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_memory as dm  # noqa: E402
++from utils.hardware import hardware as hw  # noqa: E402
++
++GiB = 1 << 30
++TOTAL, RESERVED, ALLOCATED = 24 * GiB, 10 * GiB, 4 * GiB
++# trusted: free capped at total - reserved, plus the reusable cache (reserved - allocated) = total - allocated
++TRUSTED_ROOM_MIB = (TOTAL - ALLOCATED) >> 20
++RAW_ROOM_MIB = (TOTAL + RESERVED - ALLOCATED) >> 20
++DEV = "cuda:0"
++
++
++def _fake_card(monkeypatch, windows_rocm: bool) -> None:
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (TOTAL, TOTAL))
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a, **k: RESERVED)
++    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a, **k: ALLOCATED)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(hw, "rocm_windows_free_is_untrusted", lambda: windows_rocm)
++    monkeypatch.setattr(hw, "rocm_linux_kernel_free_mib", lambda *a, **k: None)
++    monkeypatch.setattr(dm, "user_budget_reserve_bytes", lambda *a, **k: 0)
++    monkeypatch.setattr(dm, "_graph_held_cache_bytes", lambda *a, **k: 0)
++
++
++@pytest.fixture
++def windows_rocm(monkeypatch):
++    _fake_card(monkeypatch, True)
++
++
++def test_no_raw_mem_get_info_call_left():
++    src = Path(dm.__file__).read_text(encoding = "utf-8")
++    raw = [
++        n.lineno
++        for n in ast.walk(ast.parse(src))
++        if isinstance(n, ast.Call) and ast.unparse(n.func) == "torch.cuda.mem_get_info"
++    ]
++    assert raw == []
++
++
++def test_encode_available_counts_the_cache_once(windows_rocm):
++    assert dm.encode_available_mib(DEV) == TRUSTED_ROOM_MIB
++
++
++def test_encode_available_unchanged_off_windows_rocm(monkeypatch):
++    _fake_card(monkeypatch, False)
++    # a driver whose free is honest keeps its reading: free + cache as before
++    assert dm.encode_available_mib(DEV) == RAW_ROOM_MIB
++
++
++def test_live_reference_shortfall_sees_the_real_room(windows_rocm):
++    need = 22 * 1024
++    want = need + dm._DECODE_SLACK_MIB - TRUSTED_ROOM_MIB
++    assert want > 0
++    assert dm.live_reference_shortfall_mib(None, need, DEV) == want
++
++
++def test_release_for_decode_streams_the_real_shortfall(windows_rocm, monkeypatch):
++    need = 22 * 1024
++    seen = []
++    monkeypatch.setattr(dm, "decode_need_mib", lambda *a, **k: need)
++    monkeypatch.setattr(
++        dm, "release_resident_groups", lambda pipe, short, *a, **k: seen.append(short) or "restore"
++    )
++    pipe = types.SimpleNamespace(**{dm.DECODE_LEND_ATTR: {"lent": 1}})
++    assert dm.release_for_decode(pipe, width = 1024, height = 1024, device = DEV) == "restore"
++    assert seen == [need + dm._DECODE_SLACK_MIB - TRUSTED_ROOM_MIB]
++
++
++def test_pin_denoiser_keeps_streaming_when_it_does_not_fit(windows_rocm, monkeypatch, caplog):
++    group = types.SimpleNamespace(offload_to_disk_path = None)
++    weights = torch.empty(1)
++    monkeypatch.setattr(dm, "_offload_groups", lambda m: [group])
++    monkeypatch.setattr(dm, "_resident_tensors", lambda g: [weights])
++    # 22 GiB of streamed weights: fits the raw 30 GiB reading, not the 20 GiB really free
++    monkeypatch.setattr(dm, "_storage_nbytes", lambda t, *a: [22 * GiB])
++    pipe = types.SimpleNamespace(transformer = object())
++    log = logging.getLogger("test_trusted_free")
++    with caplog.at_level(logging.INFO, logger = "test_trusted_free"):
++        assert dm.pin_denoiser_for_call(pipe, DEV, activation_mib = 0, logger = log) is None
++    assert f"{TRUSTED_ROOM_MIB} MiB free" in caplog.text
++
++
++def test_unet_stream_sizes_from_the_trusted_free(windows_rocm, monkeypatch):
++    seen = []
++
++    def room(free_mib, *a, **k):
++        seen.append(free_mib)
++        return None
++
++    monkeypatch.setattr(dm, "unet_stream_room_mib", room)
++    monkeypatch.setattr(dm, "unet_stream_lends_decode", lambda: False)
++    monkeypatch.delenv(dm.UNET_STREAM_ENV, raising = False)
++    pipe = types.SimpleNamespace(unet = torch.nn.Linear(2, 2), transformer = None, vae = None)
++    assert dm._stream_unet_instead_of_model_offload(pipe, DEV) is False
++    # no cache term here: free is what torch has not reserved
++    assert seen == [(TOTAL - RESERVED) >> 20]
