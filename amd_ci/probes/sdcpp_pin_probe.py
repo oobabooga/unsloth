@@ -211,7 +211,9 @@ def worker(checkout: Path, out: Path, art: Path, a) -> None:
         d["download_s"] = round(time.perf_counter() - t0, 2)
         save()
         t0 = time.perf_counter()
-        engine = R.select_and_activate_engine(fam, model_kind = "gguf", gguf_filename = ZI_GGUF)
+        engine = R.select_and_activate_engine(fam, model_kind = "gguf", gguf_filename = ZI_GGUF,
+                                             engine = a.zi_engine or None)
+        d["engine_pick"] = a.zi_engine
         d["select_s"] = round(time.perf_counter() - t0, 2)
         d["active_engine"] = R.active_engine_name()
         binary = S.find_sd_server_binary() or S.find_sd_cpp_binary()
@@ -411,6 +413,7 @@ def main() -> int:
     ap.add_argument("--h3-cap", default = "1.23")
     ap.add_argument("--h3-timeout", type = int, default = 3600)
     ap.add_argument("--skip-h3", action = "store_true")
+    ap.add_argument("--zi-engine", default = "")
     ap.add_argument("--timeout", type = int, default = 10800)
     a = ap.parse_args()
     checkout = Path(a.checkout).resolve()
@@ -441,7 +444,7 @@ def main() -> int:
     argv = [sys.executable, "-u", __file__, "--worker", "--state", a.state, "--checkout", str(checkout), "--out",
             str(wout), "--zi-size", str(a.zi_size), "--zi-steps", str(a.zi_steps), "--h3-size", a.h3_size,
             "--h3-frames", str(a.h3_frames), "--h3-steps", str(a.h3_steps), "--h3-cap", str(a.h3_cap),
-            "--h3-timeout", str(a.h3_timeout)] + (["--skip-h3"] if a.skip_h3 else [])
+            "--h3-timeout", str(a.h3_timeout)] + (["--skip-h3"] if a.skip_h3 else []) + ["--zi-engine", a.zi_engine]
     t0 = time.time()
     with open(log, "w", encoding = "utf-8") as fh:
         p = subprocess.Popen(argv, stdout = fh, stderr = subprocess.STDOUT, env = env)
