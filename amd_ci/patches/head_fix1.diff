@@ -1,0 +1,124 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 42c87422b3..4e6640a5e7 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -4797,14 +4797,18 @@ def _rocm_hosted_int8_route_reason(
+     try:
+         from .diffusion_rocm_hosted_int8 import (
+             rocm_image_hosted_int8_enabled,
++            rocm_image_hosted_int8_family_ok,
+             rocm_image_hosted_int8_reason,
+         )
+ 
+         if not rocm_image_hosted_int8_enabled() or kind != "pipeline" or fam is None:
+             return None
+-        # Before the eager readiness: its kernel probe must not run for AUTO / fp8 planning.
++        # Before the eager readiness: its kernel probe must not run for AUTO / fp8 planning, nor for a family with
++        # no hosted file (Klein Base, Qwen-Image), which keeps the weight-only build whatever the probe says.
+         if normalize_transformer_quant(transformer_quant) != TQ_INT8:
+             return None
++        if not rocm_image_hosted_int8_family_ok(fam):
++            return None
+         if _memory_request_forces_offload(memory_mode, cpu_offload):
+             return None
+         compiling = (
+diff --git a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+index 438c7bac8e..33d13f43bb 100644
+--- a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
++++ b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+@@ -58,6 +58,23 @@ def _hosted_convrot_file(fam: Any) -> Optional[str]:
+     return str(spec.filename)
+ 
+ 
++def rocm_image_hosted_int8_family_ok(fam: Any) -> bool:
++    """Whether ``fam`` names a hosted int8 ConvRot file the native reader may take (ConvRot and the rotation on).
++    Card-free and probe-free, so callers ask it before any kernel probe. Never raises."""
++    try:
++        from .diffusion_native_quant import int8_rotation_group
++        from .diffusion_transformer_quant import int8_convrot_enabled
++
++        return (
++            fam is not None
++            and _hosted_convrot_file(fam) is not None
++            and int8_convrot_enabled(getattr(fam, "name", None))
++            and int(int8_rotation_group() or 0) > 0
++        )
++    except Exception:  # noqa: BLE001 - unanswerable keeps the dense shards
++        return False
++
++
+ def _is_convrot_safetensors(name: Any) -> bool:
+     # The torchao-layout ConvRot build only: not a plain / pickled int8 file, nor its alternate-layout twin.
+     return str(name or "").lower().endswith("-convrot.safetensors")
+@@ -124,7 +141,6 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+             return None
+         from .diffusion_transformer_quant import (
+             TQ_INT8,
+-            int8_convrot_enabled,
+             native_int8_act,
+             normalize_transformer_quant,
+             rdna_auto_w8a8_reason,
+@@ -136,7 +152,7 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+         if normalize_transformer_quant(requested) != TQ_INT8:
+             return None
+         name = getattr(fam, "name", None)
+-        if _hosted_convrot_file(fam) is None or not int8_convrot_enabled(name):
++        if not rocm_image_hosted_int8_family_ok(fam):
+             return None
+         # An unprobed card tries the eager tier first: asking the compiled one would run the compile probe on an
+         # eager load (speed_mode eager). Linux never takes the eager tier, so it still asks the compiled one.
+@@ -149,10 +165,6 @@ def rocm_image_hosted_int8_reason(fam: Any, requested: Optional[str], target: An
+             return None
+         if not _target_arch_measured(target):
+             return None
+-        from .diffusion_native_quant import int8_rotation_group
+-
+-        if int(int8_rotation_group() or 0) <= 0:
+-            return None
+         if not compiled:
+             return eager
+         return (
+diff --git a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+index fe6395efdd..7f1502eb6b 100644
+--- a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
++++ b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+@@ -288,3 +288,39 @@ def test_route_never_probes_the_eager_kernels_for_other_requests(no_compiled_tie
+         is None
+     )
+     assert no_compiled_tier["prepare"] == []
++
++
++KLEIN_BASE = ("black-forest-labs/flux-3-image-klein-base", "flux.3-klein-base")
++QWEN = ("Qwen/Qwen-Image", "qwen-image")
++
++
++@pytest.mark.parametrize("pair", [KLEIN_BASE, QWEN])
++@pytest.mark.parametrize("speed_mode", [None, "eager", "default"])
++def test_route_never_probes_the_eager_kernels_without_a_hosted_file(
++    no_compiled_tier, pair, speed_mode
++):
++    # Measured W8A8 families with no hosted int8 ConvRot file: the eager tier needs that file, so the load keeps its
++    # weight-only build whatever the kernel probe says; the probe must not run.
++    assert RH._hosted_convrot_file(_fam(*pair)) is None
++    assert tq.rdna_eager_w8a8_reason(_target(), pair[1]) == tq.RDNA_EAGER_W8A8_REASON
++    no_compiled_tier["prepare"].clear()
++    assert _route(pair, speed_mode = speed_mode) is None
++    assert RH.rocm_image_hosted_int8_reason(_fam(*pair), "int8", _target()) is None
++    assert no_compiled_tier["prepare"] == []
++
++
++@pytest.mark.parametrize(
++    "env", [("UNSLOTH_DIFFUSION_INT8_CONVROT", "0"), ("UNSLOTH_NATIVE_INT8_ROT", "0")]
++)
++def test_route_never_probes_the_eager_kernels_with_the_hosted_file_switched_off(
++    no_compiled_tier, monkeypatch, env
++):
++    monkeypatch.setenv(*env)
++    assert _route() is None
++    assert RH.rocm_image_hosted_int8_reason(_fam(*KLEIN), "int8", _target()) is None
++    assert no_compiled_tier["prepare"] == []
++
++
++def test_route_with_a_hosted_file_still_probes_the_eager_kernels(no_compiled_tier):
++    assert _route() == tq.RDNA_EAGER_W8A8_REASON
++    assert no_compiled_tier["prepare"] != []
