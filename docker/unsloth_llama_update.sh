@@ -8,6 +8,8 @@
 #   docker exec <container> unsloth-llama-update            # latest release
 #   docker exec <container> unsloth-llama-update --tag b9773-mix-1f1aaa4
 #   docker exec <container> unsloth-llama-update --check    # report only, no download
+#   docker exec <container> unsloth-llama-update --if-newer # install only when the latest
+#                                                           # release differs and is not older
 #
 # This reuses the build-time fetcher, which resolves the latest release via the
 # GitHub /releases/latest redirect (no API token, not rate-limited) and installs
@@ -27,14 +29,17 @@ FETCHER="${UNSLOTH_LLAMA_FETCHER:-/usr/local/lib/unsloth/fetch_llama_prebuilt.py
 REPO="unslothai/llama.cpp"
 TAG="latest"
 CHECK_ONLY=0
+IF_NEWER=0
 
-usage() { sed -n '2,21p' "$0"; }
+# the header comment, up to the first line that is not one
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { print }' "$0"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag)          TAG="$2"; shift 2;;
         --install-dir)  INSTALL_DIR="$2"; shift 2;;
         --check)        CHECK_ONLY=1; shift;;
+        --if-newer)     IF_NEWER=1; shift;;
         -h|--help)      usage; exit 0;;
         *) echo "unsloth-llama-update: unknown argument: $1" >&2; usage; exit 2;;
     esac
@@ -101,6 +106,32 @@ if [ "$CHECK_ONLY" = "1" ]; then
         echo "[llama-update] up to date"
     fi
     exit 0
+fi
+
+# --if-newer (what unsloth-studio-update runs): skip the download when the release is
+# already installed, and never replace a newer build with an older "latest". The tag is
+# pinned to what was compared, so the install cannot move to a release published since.
+if [ "$IF_NEWER" = "1" ]; then
+    WANT="$TAG"
+    [ "$WANT" = "latest" ] && WANT="$(resolve_latest)"
+    if [ -z "$WANT" ]; then
+        echo "[llama-update] could not reach the release feed; llama.cpp was left as it is" >&2
+        exit 1
+    fi
+    if [ "$WANT" = "$CUR" ]; then
+        echo "[llama-update] up to date ($CUR)"
+        exit 0
+    fi
+    # bNNNN of a release tag (b9773-mix-1f1aaa4 -> 9773), empty for anything else
+    build_of() { case "$1" in b[0-9]*) _n="${1#b}"; echo "${_n%%[!0-9]*}";; esac; }
+    _want_build="$(build_of "$WANT")"
+    _cur_build="$(build_of "$CUR")"
+    if [ -n "$_want_build" ] && [ -n "$_cur_build" ] && [ "$_want_build" -lt "$_cur_build" ]; then
+        echo "[llama-update] the installed $CUR is newer than $WANT; left as it is"
+        exit 0
+    fi
+    echo "[llama-update] newer release: $WANT"
+    TAG="$WANT"
 fi
 
 # a sibling temp dir is on the same filesystem, so the swap is an atomic rename

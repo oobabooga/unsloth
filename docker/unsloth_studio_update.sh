@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Update Unsloth Studio in place, inside a running container, without pulling a
-# new image. Updates ONLY the Studio Python packages (the backend code and the
+# new image. Updates the Studio Python packages (the backend code and the
 # pre-built frontend, which ships inside the unsloth wheel) and restarts the
 # Studio service. The torch/CUDA stack is left untouched.
+#
+# llama.cpp is brought to the newest release first (unsloth-llama-update --if-newer):
+# new models often need a newer llama.cpp than the image was built with. A failed
+# llama.cpp update keeps the previous build and does not stop the Studio update.
 #
 #   docker exec <container> unsloth-studio-update              # latest PyPI release
 #   docker exec <container> unsloth-studio-update --ref main   # latest git main (builds its frontend)
 #   docker exec <container> unsloth-studio-update --with-deps  # also update deps (torch/CUDA stay pinned)
 #   docker exec <container> unsloth-studio-update --no-restart # update, restart later
+#   docker exec <container> unsloth-studio-update --no-llama   # leave llama.cpp as it is
 #   --zoo-ref <ref>      unsloth-zoo ref to pair with --ref (default: the same ref, else main)
 #   --packages "<specs>" what a release update installs (default: unsloth unsloth_zoo)
 #   --recover            only finish the restore a killed update left (the container
@@ -37,6 +42,8 @@ ZOO_REF=""
 NO_DEPS="--no-deps"
 RESTART=1
 RECOVER_ONLY=0
+UPDATE_LLAMA=1
+LLAMA_FAILED=0
 PACKAGES="unsloth unsloth_zoo"
 
 # the header comment, up to the first line that is not one
@@ -49,6 +56,7 @@ while [ $# -gt 0 ]; do
         --with-deps)   NO_DEPS=""; shift;;
         --no-restart)  RESTART=0; shift;;
         --recover)     RECOVER_ONLY=1; shift;;
+        --no-llama)    UPDATE_LLAMA=0; shift;;
         --packages)    PACKAGES="$2"; shift 2;;
         -h|--help)     usage; exit 0;;
         *) echo "unsloth-studio-update: unknown argument: $1" >&2; usage; exit 2;;
@@ -208,6 +216,19 @@ if [ "$RECOVER_ONLY" = "1" ]; then
     DONE=1
     if [ "${_recovered:-0}" = "1" ]; then log "recovery done"; else log "nothing to recover"; fi
     exit 0
+fi
+
+# Before anything of Studio's moves, so the restart below starts Studio on the new build
+# and a Studio rollback never has a llama.cpp swap in flight. The swap is its own atomic
+# update, so a failure here leaves the previous build and the Studio update goes on.
+if [ "$UPDATE_LLAMA" = "1" ]; then
+    LLAMA_UPDATER="$(command -v unsloth-llama-update || true)"
+    if [ -z "$LLAMA_UPDATER" ]; then
+        log "no unsloth-llama-update here; llama.cpp was left as it is"
+    elif ! "$LLAMA_UPDATER" --if-newer; then
+        LLAMA_FAILED=1
+        log "WARNING: llama.cpp was not updated (see above); the previous build stays"
+    fi
 fi
 
 # The tree must import AND have studio/frontend/dist: without it `unsloth studio` exits
@@ -604,4 +625,7 @@ else
     log "  docker exec <container> supervisorctl restart studio"
 fi
 
+if [ "$LLAMA_FAILED" = "1" ]; then
+    log "WARNING: llama.cpp was not updated; retry with: docker exec <container> unsloth-llama-update"
+fi
 log "done"
