@@ -13,7 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from train5_probe import pip_cmd, sh, state_env, tail  # noqa: E402
+from train5_probe import build_env, pip_cmd, sh, state_env, tail  # noqa: E402
+import types  # noqa: E402
 from aw7_probe import git, worktree  # noqa: E402
 
 TK_URL = "git+https://github.com/triton-lang/triton.git@{ref}#subdirectory=python/triton_kernels"
@@ -25,6 +26,7 @@ def main() -> int:
     ap.add_argument("--checkout", required = True)
     ap.add_argument("--out", required = True, type = Path)
     ap.add_argument("--venvs", required = True, help = "comma list of venv dirs")
+    ap.add_argument("--torch-specs", default = "", help = "semicolon list, one per venv: spec@index (builds a missing venv)")
     ap.add_argument("--unsloth-sha", required = True)
     ap.add_argument("--zoo-sha", required = True)
     args = ap.parse_args()
@@ -50,11 +52,20 @@ def main() -> int:
     obs["unsloth_git_head"] = git(uck, "rev-parse", "HEAD")[1]
     obs["zoo_git_head"] = git(zck, "rev-parse", "HEAD")[1]
     dump()
-    for venv in [Path(v) for v in args.venvs.split(",") if v]:
+    specs = [x for x in args.torch_specs.split(";") if x]
+    for i, venv in enumerate([Path(v) for v in args.venvs.split(",") if v]):
         name = venv.name
         r: dict = {"venv": str(venv)}
         obs["runs"][name] = r
         py = str(venv / "bin" / "python")
+        if i < len(specs) and not (venv / ".train5_ready").is_file():
+            spec, index = specs[i].split("@", 1)
+            bd = work / f"build_{name}"
+            bd.mkdir(parents = True, exist_ok = True)
+            ns = types.SimpleNamespace(use_current = False, venv = venv, torch_spec = spec, torch_index = index,
+                                       transformers = "5.26.0", trl = "1.19.0", peft = "0.22.0", extra_pip = [])
+            r["build"] = build_env(ns, bd)
+            dump()
         if not Path(py).is_file():
             r["error"] = "venv absent (earlier target did not build it)"
             dump()
@@ -72,7 +83,7 @@ def main() -> int:
             mm = ".".join(parts[1].split(".")[:2])
             attempts = []
             for ref in (f"release/{mm}.x", f"v{mm}.0", "main"):
-                rc = sh(pip_cmd(py) + ["--no-deps", "--reinstall", TK_URL.format(ref = ref)], log, timeout = 1500)
+                rc = sh(pip_cmd(py) + ["--no-deps", TK_URL.format(ref = ref)], log, timeout = 1500)
                 attempts.append((ref, rc))
                 if rc == 0:
                     break
