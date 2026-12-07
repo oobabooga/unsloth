@@ -155,6 +155,26 @@ def avi_frames(p: Path) -> list:
     return frames
 
 
+def decode_frames(raw: list, w: int, h: int) -> list:
+    """Each AVI frame as top-down RGB bytes: MJPEG chunks decoded, uncompressed DIB (bottom-up BGR) flipped."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    out = []
+    for f in raw:
+        if f[:2] == b"\xff\xd8":
+            out.append(np.asarray(Image.open(io.BytesIO(f)).convert("RGB"), dtype = np.uint8).tobytes())
+        elif len(f) >= w * h * 3:
+            stride = len(f) // h
+            arr = np.frombuffer(f, dtype = np.uint8).reshape(h, stride)[:, :w * 3].reshape(h, w, 3)
+            out.append(np.ascontiguousarray(arr[::-1, :, ::-1]).tobytes())
+        else:
+            out.append(f)
+    return out
+
+
 def compare(ref: list, x: list) -> dict:
     if len(ref) != len(x) or any(len(a) != len(b) for a, b in zip(ref, x)):
         return {"psnr": None, "len_mismatch": [len(ref), len(x)], "identical": False}
@@ -203,11 +223,9 @@ def sample_pngs(frames: list, w: int, h: int, prefix: Path) -> list:
 
         for i in sorted({0, len(frames) // 2, len(frames) - 1}):
             f = frames[i]
-            if len(f) < w * h * 3:
+            if len(f) != w * h * 3:
                 continue
-            stride = len(f) // h
-            arr = np.frombuffer(f, dtype = np.uint8).reshape(h, stride)[:, :w * 3].reshape(h, w, 3)
-            img = Image.fromarray(arr[::-1, :, ::-1].copy())  # DIB: bottom-up BGR
+            img = Image.fromarray(np.frombuffer(f, dtype = np.uint8).reshape(h, w, 3))
             p = prefix.with_name(f"{prefix.name}_f{i:02d}.png")
             img.save(p)
             saved.append(p.name)
@@ -336,8 +354,12 @@ def worker(checkout: Path, out: Path, art: Path, a) -> None:
         else:
             fa = []
         d["fa_flags"] = fa
-        afs = ["--audio-flow-shift", "3"] if "--audio-flow-shift" in help_text else []
-        d["audio_flow_shift_sent"] = bool(afs)
+        # Only flags both builds take, so the two states render the same request: upstream master-982 has neither
+        # --audio-flow-shift nor --lossless-video (frames are then MJPEG, decoded before any comparison).
+        afs: list = []
+        d["audio_flow_shift_sent"] = False
+        d["help_has_audio_flow_shift"] = "--audio-flow-shift" in help_text
+        d["help_has_lossless_video"] = "--lossless-video" in help_text
         runs = [("uncapped_1", "-1"), ("uncapped_2", "-1"), ("capped", str(a.cap))]
         frames_of: dict = {}
         for tag, cap in runs:
@@ -347,13 +369,16 @@ def worker(checkout: Path, out: Path, art: Path, a) -> None:
                    "--sampling-method", "res_multistep", "--scheduler", "simple", "--flow-shift", "12", *afs,
                    "-p", H3_PROMPT, "-W", str(w), "-H", str(h), "--steps", str(a.steps), "--seed", "42",
                    "--rng", "cpu", *fa, "--offload-to-cpu", "--clip-on-cpu", "--max-vram", cap, "-v",
-                   "-o", str(outp), "--lossless-video"]
+                   "-o", str(outp)]
             r = run_cli(cmd, art / f"h3_{tag}.log", a.run_timeout, cli["env"])
             r["max_vram"] = cap
             if r.get("sampling_s"):
                 r["s_per_step"] = round(r["sampling_s"] / a.steps, 3)
             if r["rc"] == 0 and outp.is_file():
-                fr = avi_frames(outp)
+                raw = avi_frames(outp)
+                r["avi_bytes"] = outp.stat().st_size
+                r["frame_codec"] = "mjpeg" if raw and raw[0][:2] == b"\xff\xd8" else "raw"
+                fr = decode_frames(raw, w, h)
                 frames_of[tag] = fr
                 r["n_frames"] = len(fr)
                 r["frames_sha"] = hashlib.sha256(b"".join(fr)).hexdigest()[:16]
