@@ -3,11 +3,22 @@ import json, os, sys, time, traceback, types
 
 checkout, out_path = sys.argv[1], sys.argv[2]
 sys.path.insert(0, checkout)
+import importlib.machinery as im
 for name in ("unsloth", "unsloth.kernels", "unsloth.kernels.moe"):
     m = types.ModuleType(name)
     m.__path__ = [os.path.join(checkout, *name.split("."))]
+    m.__spec__ = im.ModuleSpec(name, None, is_package=True)
+    m.__spec__.submodule_search_locations = m.__path__
     sys.modules[name] = m
 import torch, triton
+# interface.py reads these from the unsloth package; the stubs avoid importing its full __init__.
+sys.modules["unsloth"].DEVICE_TYPE = "hip" if torch.version.hip else "cuda"
+_dt = types.ModuleType("unsloth.device_type")
+_dt.cuda_visible_capabilities = lambda: [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())]
+sys.modules["unsloth.device_type"] = _dt
+_ku = types.ModuleType("unsloth.kernels.utils")
+_ku.torch_gpu_device = torch.cuda.device
+sys.modules["unsloth.kernels.utils"] = _ku
 
 obs = {"torch": torch.__version__, "hip": torch.version.hip, "triton": triton.__version__,
        "gpu_available": torch.cuda.is_available(), "python": sys.executable}
