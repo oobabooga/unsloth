@@ -1,0 +1,258 @@
+diff --git a/studio/backend/core/inference/__init__.py b/studio/backend/core/inference/__init__.py
+index b1c38c4807..9ea56978e8 100644
+--- a/studio/backend/core/inference/__init__.py
++++ b/studio/backend/core/inference/__init__.py
+@@ -25,7 +25,10 @@ os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+ # Same flash-attn switch as main.py, for entries that skip it.
+ try:
+     from utils.rocm_flash_attn import default_triton_amd_env as _default_triton_amd_env
++    from utils.rocm_flash_attn import install_rdna_arch_hook as _install_rdna_arch_hook
++
+     _default_triton_amd_env()
++    _install_rdna_arch_hook()
+ except Exception:  # noqa: BLE001
+     pass
+ 
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 85d9550021..1f5fee0bb9 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -41,7 +41,10 @@ except Exception:
+ # Triton-only flash-attn (RDNA3/4) imports only with its backend switch; set before any flash_attn import.
+ try:
+     from utils.rocm_flash_attn import default_triton_amd_env as _default_triton_amd_env
++    from utils.rocm_flash_attn import install_rdna_arch_hook as _install_rdna_arch_hook
++
+     _default_triton_amd_env()
++    _install_rdna_arch_hook()
+ except Exception:
+     pass
+ 
+diff --git a/studio/backend/tests/test_rocm_flash_attn_rdna_arch.py b/studio/backend/tests/test_rocm_flash_attn_rdna_arch.py
+new file mode 100644
+index 0000000000..610244308f
+--- /dev/null
++++ b/studio/backend/tests/test_rocm_flash_attn_rdna_arch.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The pinned flash-attn Triton AMD backend omits gfx1150 / gfx1151 from RDNA_ARCHS; Studio's import hook adds them
++before the backend reads the arch family at import (block configs, masking)."""
++
++from __future__ import annotations
++
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++from utils import rocm_flash_attn as rfa
++
++_BACKEND = Path(__file__).resolve().parents[1]
++
++# The pinned backend's shape: utils holds the arch sets, get_arch is cached, fwd_prefill picks configs at import.
++_UTILS = """
++import functools
++RDNA_ARCHS = frozenset({"gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201"})
++ARCH = "gfx1151"
++
++@functools.cache
++def get_arch():
++    return ("rdna" if ARCH in RDNA_ARCHS else None)
++"""
++_FWD = """
++from .utils import get_arch
++CONFIG = "BLOCK_32" if get_arch() == "rdna" else "BLOCK_64"
++"""
++
++
++@pytest.fixture
++def fake_fa(monkeypatch, tmp_path):
++    pkg = tmp_path / "flash_attn"
++    (pkg / "flash_attn_triton_amd").mkdir(parents = True)
++    (pkg / "__init__.py").write_text("from .flash_attn_triton_amd import fwd_prefill\n")
++    (pkg / "flash_attn_triton_amd" / "__init__.py").write_text("")
++    (pkg / "flash_attn_triton_amd" / "utils.py").write_text(textwrap.dedent(_UTILS))
++    (pkg / "flash_attn_triton_amd" / "fwd_prefill.py").write_text(textwrap.dedent(_FWD))
++    monkeypatch.syspath_prepend(str(tmp_path))
++    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
++    for name in [n for n in sys.modules if n == "flash_attn" or n.startswith("flash_attn.")]:
++        monkeypatch.delitem(sys.modules, name)
++    monkeypatch.setattr(rfa.sys, "platform", "linux")
++    monkeypatch.setattr(rfa, "triton_only_flash_attn_installed", lambda: True)
++    monkeypatch.setattr(rfa, "_torch_is_rocm", lambda: True)
++    yield
++    for name in [n for n in sys.modules if n == "flash_attn" or n.startswith("flash_attn.")]:
++        sys.modules.pop(name, None)
++
++
++def test_stock_backend_misses_gfx1151(fake_fa):
++    import flash_attn
++    assert flash_attn.fwd_prefill.CONFIG == "BLOCK_64"
++
++
++def test_hook_classes_gfx1151_rdna_before_configs_are_read(fake_fa):
++    assert rfa.install_rdna_arch_hook() is True
++    import flash_attn
++    from flash_attn.flash_attn_triton_amd import utils
++
++    assert flash_attn.fwd_prefill.CONFIG == "BLOCK_32"
++    assert {"gfx1150", "gfx1151", "gfx1100", "gfx1201"} <= utils.RDNA_ARCHS
++    assert isinstance(utils.RDNA_ARCHS, frozenset)
++
++
++def test_hook_installs_once(fake_fa):
++    assert rfa.install_rdna_arch_hook() is True
++    assert rfa.install_rdna_arch_hook() is False
++    assert sum(isinstance(f, rfa._RdnaArchFinder) for f in sys.meta_path) == 1
++
++
++def test_hook_too_late_after_flash_attn_import(fake_fa):
++    import flash_attn  # noqa: F401
++    assert rfa.install_rdna_arch_hook() is False
++    assert not any(isinstance(f, rfa._RdnaArchFinder) for f in sys.meta_path)
++
++
++@pytest.mark.parametrize("case", ["windows", "ck_build", "not_rocm"])
++def test_hook_not_installed_elsewhere(fake_fa, monkeypatch, case):
++    if case == "windows":
++        monkeypatch.setattr(rfa.sys, "platform", "win32")
++    elif case == "ck_build":
++        monkeypatch.setattr(rfa, "triton_only_flash_attn_installed", lambda: False)
++    else:
++        monkeypatch.setattr(rfa, "_torch_is_rocm", lambda: False)
++    assert rfa.install_rdna_arch_hook() is False
++    import flash_attn
++
++    assert flash_attn.fwd_prefill.CONFIG == "BLOCK_64"
++
++
++def test_hook_ignores_other_modules_and_a_changed_backend(fake_fa, tmp_path):
++    finder = rfa._RdnaArchFinder()
++    assert finder.find_spec("flash_attn.flash_attn_triton_amd.fwd_prefill", None) is None
++    # A backend without a RDNA_ARCHS set imports unchanged.
++    (tmp_path / "flash_attn" / "flash_attn_triton_amd" / "utils.py").write_text(
++        "def get_arch():\n    return None\n"
++    )
++    assert rfa.install_rdna_arch_hook() is True
++    import flash_attn
++
++    assert flash_attn.fwd_prefill.CONFIG == "BLOCK_64"
++
++
++def test_add_rdna_archs_is_a_noop_when_listed():
++    mod = type(sys)("m")
++    mod.RDNA_ARCHS = frozenset({"gfx1100", "gfx1150", "gfx1151"})
++    assert rfa.add_rdna_archs(mod) is False
++    mod.RDNA_ARCHS = frozenset({"gfx1100"})
++    assert rfa.add_rdna_archs(mod) is True
++    assert mod.RDNA_ARCHS == frozenset({"gfx1100", "gfx1150", "gfx1151"})
++
++
++@pytest.mark.parametrize("entry", ["main.py", "core/inference/__init__.py"])
++def test_entries_install_the_hook(entry):
++    source = (_BACKEND / entry).read_text(encoding = "utf-8")
++    assert "install_rdna_arch_hook()" in source
++
++
++def test_pin_is_the_backend_the_hook_was_written_for():
++    # A new pin must re-check RDNA_ARCHS (later upstream lists gfx1151 itself; the hook is then a no-op).
++    assert rfa.FLASH_ATTN_TRITON_AMD_SHA == "bbe25bacff9f337568b66e69950e549df9839068"
+diff --git a/studio/backend/utils/rocm_flash_attn.py b/studio/backend/utils/rocm_flash_attn.py
+index 9f646ec7b0..1c086b825e 100644
+--- a/studio/backend/utils/rocm_flash_attn.py
++++ b/studio/backend/utils/rocm_flash_attn.py
+@@ -8,6 +8,7 @@ A Triton-only build imports only with FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE.
+ 
+ from __future__ import annotations
+ 
++import importlib.abc
+ import importlib.util
+ import os
+ import re
+@@ -30,6 +31,10 @@ FLASH_ATTN_TRITON_AMD_BUILD_DEPS = ("setuptools", "wheel", "packaging", "psutil"
+ # FORCE_BUILD skips setup.py's guessed prebuilt-wheel download, which could fetch a CK build.
+ FLASH_ATTN_TRITON_AMD_BUILD_ENV = {TRITON_AMD_ENV: "TRUE", "FLASH_ATTENTION_FORCE_BUILD": "TRUE"}
+ 
++# RDNA 3.5 (Strix Point / Strix Halo) archs the pinned backend's RDNA_ARCHS omits; later upstream lists them.
++RDNA_EXTRA_ARCHS = frozenset({"gfx1150", "gfx1151"})
++TRITON_AMD_UTILS_MODULE = "flash_attn.flash_attn_triton_amd.utils"
++
+ # RDNA3/3.5/4 only; CDNA has CK and aiter routes.
+ _SUPPORTED_GFX = re.compile(r"^gfx1[12][0-9a-f]{2}$")
+ 
+@@ -107,3 +112,72 @@ def default_triton_amd_env(environ: Optional[MutableMapping[str, str]] = None) -
+     env[TRITON_AMD_ENV] = "TRUE"
+     env.setdefault(DIFFUSION_ONLY_ENV, "1")
+     return True
++
++
++def add_rdna_archs(module) -> bool:
++    """Add RDNA_EXTRA_ARCHS to the backend's RDNA_ARCHS. True if the set was extended."""
++    archs = getattr(module, "RDNA_ARCHS", None)
++    if not isinstance(archs, (set, frozenset)) or RDNA_EXTRA_ARCHS <= archs:
++        return False
++    module.RDNA_ARCHS = frozenset(archs) | RDNA_EXTRA_ARCHS
++    return True
++
++
++class _RdnaArchLoader(importlib.abc.Loader):
++    def __init__(self, loader):
++        self._loader = loader
++
++    def create_module(self, spec):
++        return self._loader.create_module(spec)
++
++    def exec_module(self, module):
++        self._loader.exec_module(module)
++        try:
++            add_rdna_archs(module)
++        except Exception:  # noqa: BLE001 - never break the flash_attn import
++            pass
++
++    def __getattr__(self, name):
++        return getattr(self._loader, name)
++
++
++class _RdnaArchFinder(importlib.abc.MetaPathFinder):
++    """Patches the utils module as it loads: the backend reads the arch family at import (configs, masking)."""
++
++    def find_spec(
++        self,
++        fullname,
++        path,
++        target = None,
++    ):
++        if fullname != TRITON_AMD_UTILS_MODULE:
++            return None
++        for finder in sys.meta_path:
++            if finder is self or isinstance(finder, _RdnaArchFinder):
++                continue
++            find = getattr(finder, "find_spec", None)
++            if find is None:
++                continue
++            spec = find(fullname, path, target)
++            if spec is not None:
++                loader = spec.loader
++                if loader is not None and hasattr(loader, "exec_module"):
++                    spec.loader = _RdnaArchLoader(loader)
++                return spec
++        return None
++
++
++def install_rdna_arch_hook() -> bool:
++    """Class gfx1150 / gfx1151 as RDNA in the Triton AMD backend (block sizes, masking). True if installed."""
++    if not sys.platform.startswith("linux"):
++        return False
++    if any(isinstance(finder, _RdnaArchFinder) for finder in sys.meta_path):
++        return False
++    module = sys.modules.get(TRITON_AMD_UTILS_MODULE)
++    if module is not None or "flash_attn" in sys.modules:
++        # Imported already: its configs are fixed, so too late to change them coherently.
++        return False
++    if not triton_only_flash_attn_installed() or not _torch_is_rocm():
++        return False
++    sys.meta_path.insert(0, _RdnaArchFinder())
++    return True
