@@ -1,0 +1,239 @@
+diff --git a/studio/backend/routes/training.py b/studio/backend/routes/training.py
+index 51f36bab1e..2f8ebea450 100644
+--- a/studio/backend/routes/training.py
++++ b/studio/backend/routes/training.py
+@@ -1498,6 +1498,9 @@ def _validate_low_precision_platform(request: TrainingStartRequest, training_kwa
+         hardware.DEVICE != hardware.DeviceType.CUDA or hardware.IS_ROCM
+     ):
+         reason = "runs on NVIDIA GPUs only (the int8 kernels are CUDA Triton)"
++    elif precision == "fp8_lora" and hardware.IS_ROCM:
++        # Core refuses fp8_lora on every ROCm GPU, but only after the worker has loaded the model.
++        reason = "runs on NVIDIA GPUs only (ROCm fp8 GEMMs are not wired for the frozen base); pick 'fp8' or 'default'"
+     elif training_kwargs.get("gguf_file"):
+         reason = "cannot train a GGUF file, whose packed blocks are already the frozen base"
+     elif (training_kwargs.get("parallel") or {}).get("launcher") == "multi_process":
+@@ -1509,6 +1512,22 @@ def _validate_low_precision_platform(request: TrainingStartRequest, training_kwa
+         raise HTTPException(status_code = 400, detail = f"{chosen} {reason}.")
+ 
+ 
++def _validate_gguf_int8_base(request: TrainingStartRequest, training_kwargs: dict) -> None:
++    """An explicit 'on' must not silently train in 16 bit where Core cannot run the int8 kernels."""
++    if request.gguf_int8_base != "on" or not training_kwargs.get("gguf_file"):
++        return
++    from utils.hardware import hardware
++
++    if hardware.DEVICE != hardware.DeviceType.CUDA or hardware.IS_ROCM:
++        raise HTTPException(
++            status_code = 400,
++            detail = (
++                "gguf_int8_base 'on' runs on NVIDIA GPUs only (the int8 kernels are CUDA Triton); "
++                "pick 'auto' or 'off'."
++            ),
++        )
++
++
+ # A plain folder name: no separators, globs, drive letters or dot segments.
+ _CHECKPOINT_SUBFOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+ # The frontend's LR_DEFAULT_DECISION_FULL; the model defaults hold the LoRA rate.
+@@ -2630,6 +2649,7 @@ async def _admit_training_request(
+     if request.parallel_mode is not None or request.parallel_spec:
+         await _plan_parallel_training(request, training_kwargs, hf_token)
+     _validate_low_precision_platform(request, training_kwargs)
++    _validate_gguf_int8_base(request, training_kwargs)
+     refusal = _async_checkpoint_refusal(training_kwargs) if request.async_checkpoint else None
+     if refusal is not None:
+         raise HTTPException(status_code = 400, detail = refusal)
+diff --git a/studio/backend/tests/test_training_rocm_low_precision_refusals.py b/studio/backend/tests/test_training_rocm_low_precision_refusals.py
+new file mode 100644
+index 0000000000..d3ed7cd830
+--- /dev/null
++++ b/studio/backend/tests/test_training_rocm_low_precision_refusals.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Start-time refusals for choices Core cannot run off NVIDIA: lora_base_precision 'fp8_lora' on ROCm (Core
++refuses it only after the worker loaded the model) and an explicit gguf_int8_base 'on' on a GGUF run outside
++CUDA (Core's int8 kernels are CUDA Triton, so 'on' used to train in 16 bit without a word). Hermetic."""
++
++from __future__ import annotations
++
++import pytest
++from fastapi import HTTPException
++
++from models.training import TrainingStartRequest
++from routes.training import _validate_gguf_int8_base, _validate_low_precision_platform
++from utils.hardware import hardware as hw
++
++GGUF = {"gguf_file": "/models/Qwen3-0.6B-Q4_K_M.gguf"}
++
++
++def _request(**kwargs) -> TrainingStartRequest:
++    kwargs.setdefault("training_type", "LoRA/QLoRA")
++    return TrainingStartRequest(model_name = "unsloth/Qwen3-0.6B", format_type = "alpaca", **kwargs)
++
++
++def _host(monkeypatch, device, rocm):
++    monkeypatch.setattr(hw, "DEVICE", device)
++    monkeypatch.setattr(hw, "IS_ROCM", rocm)
++
++
++def test_fp8_lora_refused_at_start_on_rocm(monkeypatch):
++    _host(monkeypatch, hw.DeviceType.CUDA, True)
++    with pytest.raises(HTTPException) as err:
++        _validate_low_precision_platform(_request(lora_base_precision = "fp8_lora"), {})
++    assert err.value.status_code == 400
++    assert "fp8_lora" in err.value.detail and "NVIDIA GPUs only" in err.value.detail
++    # The checkpoint FP8 base trains on ROCm (measured on gfx1151): not refused.
++    for precision in ("fp8", "fp8_block", "default"):
++        _validate_low_precision_platform(_request(lora_base_precision = precision), {})
++
++
++def test_fp8_lora_still_allowed_on_nvidia(monkeypatch):
++    _host(monkeypatch, hw.DeviceType.CUDA, False)
++    _validate_low_precision_platform(_request(lora_base_precision = "fp8_lora"), {})
++
++
++@pytest.mark.parametrize(
++    "device, rocm",
++    [
++        ("CUDA", True),
++        ("XPU", False),
++        ("CPU", False),
++        ("MLX", False),
++    ],
++)
++def test_explicit_gguf_int8_on_refused_off_nvidia(monkeypatch, device, rocm):
++    _host(monkeypatch, getattr(hw.DeviceType, device), rocm)
++    with pytest.raises(HTTPException) as err:
++        _validate_gguf_int8_base(_request(gguf_int8_base = "on"), GGUF)
++    assert err.value.status_code == 400
++    assert "gguf_int8_base 'on'" in err.value.detail and "'auto' or 'off'" in err.value.detail
++
++
++def test_gguf_int8_auto_off_and_non_gguf_runs_pass_everywhere(monkeypatch):
++    _host(monkeypatch, hw.DeviceType.CUDA, True)
++    for choice in ("auto", "off"):
++        _validate_gguf_int8_base(_request(gguf_int8_base = choice), GGUF)
++    # Not a GGUF run: the worker never reads the field.
++    _validate_gguf_int8_base(_request(gguf_int8_base = "on"), {})
++
++
++def test_gguf_int8_on_allowed_on_nvidia(monkeypatch):
++    _host(monkeypatch, hw.DeviceType.CUDA, False)
++    _validate_gguf_int8_base(_request(gguf_int8_base = "on"), GGUF)
++
++
++def test_start_route_runs_the_gguf_int8_check():
++    import inspect
++
++    import routes.training as rt
++
++    source = inspect.getsource(rt)
++    assert (
++        "_validate_low_precision_platform(request, training_kwargs)\n    _validate_gguf_int8_base(request, training_kwargs)"
++        in source
++    )
+diff --git a/studio/frontend/src/features/studio/sections/training-memory-params.tsx b/studio/frontend/src/features/studio/sections/training-memory-params.tsx
+index 492bb950b5..9d9b09a56c 100644
+--- a/studio/frontend/src/features/studio/sections/training-memory-params.tsx
++++ b/studio/frontend/src/features/studio/sections/training-memory-params.tsx
+@@ -39,6 +39,8 @@ import { useShallow } from "zustand/react/shallow";
+ import { ParamsRow } from "./params-section-controls";
+ import { OffloadLayersParams } from "./training-offload-params";
+ import {
++  fp8LoraSupported,
++  ggufInt8BaseSupported,
+   int8FullFinetuningSupported,
+   lowPrecisionSupported,
+   offloadHardwareSupported,
+@@ -194,11 +196,19 @@ export function TrainingMemoryParams(): ReactElement {
+     store.isEmbeddingModel ||
+     store.isDecision
+   );
+-  // Packed GGUF LoRA is NVIDIA only.
++  // The int8 base runs on NVIDIA only; a stale 'on' stays visible so it can be changed.
+   const showGgufInt8Base =
+     !isMac &&
+     store.trainingGguf != null &&
+-    store.trainingGguf.model === store.selectedModel;
++    store.trainingGguf.model === store.selectedModel &&
++    (ggufInt8BaseSupported(system) || store.ggufInt8Base === "on");
++  // Core refuses FP8 LoRA on ROCm; keep a stale pick listed so it can be changed.
++  const loraBasePrecisions = LORA_BASE_PRECISIONS.filter(
++    (value) =>
++      value !== "fp8_lora" ||
++      fp8LoraSupported(system) ||
++      store.loraBasePrecision === value,
++  );
+   const trainsOnCpu = usePlatformStore((state) => state.isCpuTrainingHost());
+   const showLowPrecision = !isMac && lowPrecisionSupported(store, system, trainsOnCpu);
+   const showLoraBasePrecision = showLowPrecision && store.trainingMethod !== "full";
+@@ -341,7 +351,7 @@ export function TrainingMemoryParams(): ReactElement {
+               <SelectValue />
+             </SelectTrigger>
+             <SelectContent>
+-              {LORA_BASE_PRECISIONS.map((value) => (
++              {loraBasePrecisions.map((value) => (
+                 <SelectItem key={value} value={value}>
+                   {value === "default"
+                     ? t("studio.params.precisionDefault")
+diff --git a/studio/frontend/src/features/training/api/mappers.ts b/studio/frontend/src/features/training/api/mappers.ts
+index 4aaf665ff1..ab6090998d 100644
+--- a/studio/frontend/src/features/training/api/mappers.ts
++++ b/studio/frontend/src/features/training/api/mappers.ts
+@@ -122,6 +122,21 @@ export function lowPrecisionSupported(
+ }
+ 
+ /** INT8 Full Finetuning: a full finetune on a host whose backend reports it (NVIDIA 8.0+, Core with it). */
++/** Whether the GGUF int8 base can run: Core's int8 kernels are CUDA Triton, so only an NVIDIA backend.
++ * True until `/api/system` answers; the backend refuses an explicit 'on' elsewhere. */
++export function ggufInt8BaseSupported(
++  system: Pick<SystemInfoResponse, "status" | "device_backend"> | null | undefined,
++): boolean {
++  return !system || system.status !== "ready" || system.device_backend === "cuda";
++}
++
++/** Whether lora_base_precision 'fp8_lora' can run: Core refuses it on every ROCm GPU. */
++export function fp8LoraSupported(
++  system: Pick<SystemInfoResponse, "status" | "device_backend"> | null | undefined,
++): boolean {
++  return !system || system.status !== "ready" || system.device_backend !== "rocm";
++}
++
+ export function int8FullFinetuningSupported(
+   config: Parameters<typeof lowPrecisionSupported>[0] &
+     Pick<TrainingConfigState, "trainingMethod">,
+diff --git a/studio/frontend/tests/training-start-payload-low-precision.test.ts b/studio/frontend/tests/training-start-payload-low-precision.test.ts
+index f5aedcd2a9..301d6e0c23 100644
+--- a/studio/frontend/tests/training-start-payload-low-precision.test.ts
++++ b/studio/frontend/tests/training-start-payload-low-precision.test.ts
+@@ -12,6 +12,8 @@ import type { SystemInfoResponse } from "../src/hooks/use-system.ts";
+ registerBundlerResolver();
+ const {
+   buildTrainingStartPayload,
++  fp8LoraSupported,
++  ggufInt8BaseSupported,
+   int8FullFinetuningSupported,
+   lowPrecisionPayload,
+   lowPrecisionSupported,
+@@ -207,3 +209,19 @@ test("INT8 full finetuning is sent only for a full finetune on a host that repor
+     "int4",
+   );
+ });
++
++test("the GGUF int8 base is offered on NVIDIA only, FP8 LoRA everywhere but ROCm", () => {
++  // Core's int8 kernels are CUDA Triton; Core refuses fp8_lora on every ROCm GPU.
++  assert.equal(ggufInt8BaseSupported(CUDA), true);
++  assert.equal(ggufInt8BaseSupported(system("rocm")), false);
++  assert.equal(ggufInt8BaseSupported(system("xpu")), false);
++  assert.equal(ggufInt8BaseSupported(system("cpu")), false);
++  assert.equal(fp8LoraSupported(CUDA), true);
++  assert.equal(fp8LoraSupported(system("xpu")), true);
++  assert.equal(fp8LoraSupported(system("rocm")), false);
++  // Unknown until /api/system answers: keep showing, the backend refuses what cannot run.
++  for (const pending of [null, undefined, { status: "detecting" } as unknown as SystemInfoResponse]) {
++    assert.equal(ggufInt8BaseSupported(pending), true);
++    assert.equal(fp8LoraSupported(pending), true);
++  }
++});
