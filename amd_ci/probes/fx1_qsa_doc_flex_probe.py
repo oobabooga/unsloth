@@ -41,6 +41,17 @@ def _sh(cmd, log, timeout = 3600, env = None, cwd = None):
             return "not_found"
 
 
+def _head_deps(head: str) -> list:
+    import re
+    try:
+        import tomllib
+        deps = tomllib.loads((Path(head) / "pyproject.toml").read_text(encoding = "utf-8"))["project"]["dependencies"]
+    except Exception:  # noqa: BLE001
+        return ["accelerate", "peft", "datasets", "trl", "numpy", "packaging", "psutil", "tqdm", "sentencepiece",
+                "protobuf", "safetensors", "huggingface_hub", "regex", "typing_extensions"]
+    return [d for d in deps if re.split(r"[<>=!~;\[ ]", d, maxsplit = 1)[0].strip().lower() not in ("transformers", "torch")]
+
+
 def build_venv(venv: Path, head: str, transformers_pin: str, out_dir: Path) -> dict:
     py = venv / "bin" / "python"
     info: dict = {"venv": str(venv), "python": str(py)}
@@ -67,8 +78,10 @@ def build_venv(venv: Path, head: str, transformers_pin: str, out_dir: Path) -> d
             pip = [str(py), "-m", "pip", "install", "-q"]
             steps.append(("torch", pip + ["--index-url", AMD_INDEX, "--extra-index-url", "https://pypi.org/simple", TORCH_PIN]))
             steps.append(("deps", pip + ["--extra-index-url", "https://pypi.org/simple", "--no-deps", head]))
-            steps.append(("deps2", pip + ["--extra-index-url", "https://pypi.org/simple", f"transformers=={transformers_pin}",
-                                         "accelerate", "peft", "datasets", "pytest", "pytest-timeout"]))
+            # pip has no --override: install the head's own dependency list with transformers replaced by the pin.
+            steps.append(("deps2", pip + ["--extra-index-url", AMD_INDEX, "--extra-index-url", "https://pypi.org/simple",
+                                         TORCH_PIN, *_head_deps(head),
+                                         f"transformers=={transformers_pin}", "requests", "pytest", "pytest-timeout"]))
             steps.append(("unsloth", pip + ["--extra-index-url", "https://pypi.org/simple", "--no-deps", "unsloth"]))
         info["steps"] = {}
         for name, cmd in steps:
