@@ -123,7 +123,7 @@ def main() -> int:
     ap.add_argument("--out", required = True)
     ap.add_argument("--prompts", type = int, default = 3)
     ap.add_argument("--warmup", type = int, default = 1)
-    ap.add_argument("--steps", type = int, default = 8)
+    ap.add_argument("--steps", type = int, default = 6)
     ap.add_argument("--arms", default = "a1,b1,k1,k2,b2,a2,a3,b3,k3,c1,d1,j1,j2,d2,c2,p1,q1,q2,p2")
     # untimed loads that fetch the files: tag:tree:auto|int8
     ap.add_argument("--warm", default = "W1:base:auto,W2:base:int8")
