@@ -1,9 +1,9 @@
 diff --git a/tests/test_fp8_rocm_no_mma_gemm_route.py b/tests/test_fp8_rocm_no_mma_gemm_route.py
 new file mode 100644
-index 0000000000..4ffce09d68
+index 0000000000..9b51c36523
 --- /dev/null
 +++ b/tests/test_fp8_rocm_no_mma_gemm_route.py
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,97 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team.
 +"""Block FP8 GEMMs on ROCm archs without fp8 matrix cores run as dequant + 16-bit matmul.
@@ -69,31 +69,82 @@ index 0000000000..4ffce09d68
 +
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
-+@pytest.mark.parametrize("gcn_arch, route", [("gfx1100", "dequant"), ("gfx1201", "gemm")])
++@pytest.mark.parametrize("gcn_arch, route", [("gfx1100", "dequant"), ("gfx1151", "dequant"), ("gfx1201", "gemm")])
 +def test_block_forward_route(monkeypatch, gcn_arch, route):
 +    torch.manual_seed(0)
 +    w = (torch.randn(256, 256, device = "cuda") * 0.4).to(torch.float8_e4m3fn)
 +    s = torch.rand(2, 2, device = "cuda", dtype = torch.float32) + 0.5
 +    x = torch.randn(512, 256, device = "cuda", dtype = torch.bfloat16)
++    # Dequantized on the real device before simulating another arch, so only the routing is under test.
++    w_deq = (w.float().reshape(2, 128, 2, 128) * s[:, None, :, None]).reshape(256, 256).to(torch.bfloat16)
 +    calls = []
 +
 +    def gemm(q, wq, qs, ws, block_size, output_dtype = torch.bfloat16):
 +        calls.append("gemm")
 +        return torch.zeros(q.shape[:-1] + (wq.shape[0],), device = q.device, dtype = output_dtype)
 +
-+    real_dequant = fp8._blockwise_weight_dequant_any_shape
-+
-+    def dequant(*a, **k):
++    def dequant(weight, weight_scale, block_size, out_dtype):
 +        calls.append("dequant")
-+        return real_dequant(*a, **k)
++        return w_deq.to(out_dtype)
++
++    def act_quant(t, block):
++        return t.to(torch.float8_e4m3fn), torch.ones(t.shape[0], t.shape[1] // block, device = t.device)
 +
 +    _simulate(monkeypatch, hip = "7.13.0", gcn_arch = gcn_arch)
 +    monkeypatch.setattr(fp8, "fp8_block_matmul", gemm)
 +    monkeypatch.setattr(fp8, "_blockwise_weight_dequant_any_shape", dequant)
 +    monkeypatch.setattr(fp8, "can_use_fp8_block_small_m", lambda *a, **k: False)
-+    monkeypatch.setattr(fp8, "act_quant", lambda t, b: (t.to(torch.float8_e4m3fn), torch.ones(t.shape[0], t.shape[1] // b, device = t.device)))
++    monkeypatch.setattr(fp8, "act_quant", act_quant)
 +    out = fp8.FP8BlockQuantLinear.forward(fp8._NO_CTX(), x, w, s)
-+    assert calls[:1] == [route]
++    assert calls == [route]
 +    if route == "dequant":
-+        ref = x.float() @ real_dequant(w, s, BLOCK, torch.float32).t()
++        ref = x.float() @ w_deq.float().t()
++        assert out.dtype == x.dtype
 +        assert torch.allclose(out.float(), ref, rtol = 2e-2, atol = 2e-1)
+diff --git a/unsloth/kernels/fp8.py b/unsloth/kernels/fp8.py
+index d37445f50a..cdb30c2913 100644
+--- a/unsloth/kernels/fp8.py
++++ b/unsloth/kernels/fp8.py
+@@ -1291,6 +1291,26 @@ def _fp8_device_lacks_kernel(device):
+     return torch.cuda.get_device_capability(device) < (8, 9)
+ 
+ 
++@functools.lru_cache(maxsize = None)
++def _rocm_fp8_mma_arch(device):
++    # CDNA3 / CDNA4 (gfx94x / gfx950) and RDNA4 (gfx12) have fp8 matrix cores; every other gfx arch emulates.
++    try:
++        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0].lower()
++    except Exception:
++        return False
++    return arch.startswith(("gfx94", "gfx95", "gfx12"))
++
++
++def _fp8_device_lacks_mma(device):
++    """True where an fp8 GEMM has no fp8 matrix cores to run on. Triton 3.5+ compiles fp8e4nv on every ROCm arch,
++    by emulation where the cores are missing, and torchao's block GEMM autotunes every candidate config for each
++    new row count, so a training step there only compiles (gfx1100 / gfx1151: no step in 40 minutes). Such a GEMM
++    runs as dequant + 16-bit matmul instead, as below sm89."""
++    if _fp8_device_lacks_kernel(device):
++        return True
++    return _is_rocm_torch(torch) and not _rocm_fp8_mma_arch(device)
++
++
+ # gfx11: byte decoder measured 7.5x faster than the torch loop on gfx1151, bit-identical for bf16 / fp32.
+ _HIP_FP8_BYTES_DEQUANT = os.environ.get("UNSLOTH_FP8_HIP_BYTES_DEQUANT", "1") != "0"
+ 
+@@ -2071,8 +2091,13 @@ class FP8BlockQuantLinear(torch.autograd.Function):
+         if not weight.is_contiguous():
+             weight = weight.contiguous()
+ 
+-        if X.shape[-1] % block_size[1] != 0 or _fp8_kernel_unsupported(weight, torch.float8_e4m3fn):
+-            # Odd hidden dim or pre-sm89 fp8 skips act_quant and gemm: dequant plus matmul, keeping the un-expanded scale
++        if (
++            X.shape[-1] % block_size[1] != 0
++            or _fp8_kernel_unsupported(weight, torch.float8_e4m3fn)
++            or (weight.is_cuda and _fp8_device_lacks_mma(weight.device))
++        ):
++            # Odd hidden dim, pre-sm89 fp8 or no fp8 matrix cores (ROCm gfx11, gfx10, CDNA2) skips act_quant and
++            # gemm: dequant plus matmul, keeping the un-expanded scale
+             W_deq = _blockwise_weight_dequant_any_shape(
+                 weight, original_weight_scale, block_size, X.dtype
+             )
