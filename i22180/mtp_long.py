@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -28,7 +29,7 @@ BIN_URL = "https://github.com/unslothai/llama.cpp/releases/download/%s/app-%s-wi
 
 COMMON = ["-c", "1048576", "--parallel", "2", "-ngl", "999", "--flash-attn", "on",
           "-ctk", "q8_0", "-ctv", "q8_0", "--spec-type", "draft-mtp", "--ctx-checkpoints", "1",
-          "-b", "2048", "-ub", "512", "--no-mmap", "--jinja", "--metrics"]
+          "-b", "2048", "-ub", "512", "--jinja", "--metrics"]
 ARMS = {
     "draft_q8_0": COMMON + ["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"],
     "draft_f16": COMMON,
@@ -79,8 +80,11 @@ def prep(work):
 def http(url, body=None, timeout=600):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as ex:
+        raise RuntimeError("HTTP %s: %s" % (ex.code, ex.read().decode("utf-8", "replace")[:300]))
 
 
 def corpus():
@@ -228,14 +232,23 @@ def main():
     ap.add_argument("--n-predict", type=int, default=1536)
     ap.add_argument("--arm-minutes", type=float, default=100)
     ap.add_argument("--port", type=int, default=18093)
+    ap.add_argument("--bindir", default="", help="local smoke: skip the download")
+    ap.add_argument("--model", default="")
+    ap.add_argument("--smoke-args", default="", help="local smoke: replace COMMON (space separated)")
     ns = ap.parse_args()
     ns.depths = [int(x) for x in ns.depths.split(",")]
     ns.src_pos = [0, 0]
     os.makedirs(ns.out, exist_ok=True)
-    bindir, model, prep_res = prep(ns.work)
+    if ns.bindir:
+        bindir, model, prep_res = ns.bindir, ns.model, ["local"]
+        if ns.smoke_args:
+            ARMS["draft_q8_0"] = ns.smoke_args.split() + ["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"]
+            ARMS["draft_f16"] = ns.smoke_args.split()
+    else:
+        bindir, model, prep_res = prep(ns.work)
     with open(os.path.join(ns.out, "prep.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(prep_res) + "\n")
-    r = subprocess.run([os.path.join(bindir, "llama-server.exe"), "--list-devices"], capture_output=True, timeout=120, cwd=bindir)
+    r = subprocess.run([os.path.join(bindir, "llama-server.exe" if os.name == "nt" else "llama-server"), "--list-devices"], capture_output=True, timeout=120, cwd=bindir)
     log("devices:\n" + (r.stdout + r.stderr).decode("utf-8", "replace")[-1500:])
     text = corpus()
     log("corpus chars %d" % len(text))
