@@ -136,7 +136,7 @@ def train():
         per_device_train_batch_size = 4, gradient_accumulation_steps = 8, max_steps = a.steps,
         learning_rate = 2e-4, bf16 = True, logging_steps = 1, dataset_text_field = "text",
         output_dir = os.path.join(os.path.dirname(os.path.abspath(a.out)), "trainer_out"), report_to = "none",
-        optim = "adamw_torch", save_strategy = "none", packing = False, max_length = a.max_length, seed = 3407,
+        optim = "adamw_torch", save_strategy = "no", packing = False, max_length = a.max_length, seed = 3407,
     )
     tr = SFTTrainer(model = model, processing_class = tok, train_dataset = ds, args = args, callbacks = [CB()])
     orig = tr.training_step

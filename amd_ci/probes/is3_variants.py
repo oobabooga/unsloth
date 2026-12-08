@@ -24,6 +24,7 @@ VARIANTS = {
     "d05_chunked_ce0": ("train", ["--drop", "0.05"], {"UNSLOTH_CHUNKED_CE": "0"}),
     "d05_fl_triton0": ("train", ["--drop", "0.05"], {"UNSLOTH_FUSED_LINEAR_TRITON": "0"}),
     "d05_launch_blocking": ("train", ["--drop", "0.05"], {"HIP_LAUNCH_BLOCKING": "1", "CUDA_LAUNCH_BLOCKING": "1"}),
+    "d05_hiplike": ("train", ["--drop", "0.05"], {"UNSLOTH_FUSED_LINEAR_FLASH": "0", "UNSLOTH_LOGPROB_FP32_LOGITS": "0"}),
     "d05_gc_false": ("train", ["--drop", "0.05", "--gc", "false"], {}),
 }
 
@@ -35,6 +36,7 @@ ap.add_argument("--timeout", type = int, default = 1500)
 ap.add_argument("--steps", type = int, default = 30)
 ap.add_argument("--iters", type = int, default = 200)
 ap.add_argument("--extra-env", default = "")
+ap.add_argument("--cell", default = str(HERE / "is3_cell.py"))
 a = ap.parse_args()
 
 out = Path(a.out)
@@ -47,7 +49,7 @@ for name in [v for v in a.variants.split(",") if v]:
     cell_out = work / f"{name}.json"
     log = work / f"{name}.log"
     e = dict(os.environ, PYTHONUNBUFFERED = "1", UNSLOTH_DISABLE_AUTO_UPDATES = "1", **extra, **env)
-    cmd = [a.python, str(HERE / "is3_cell.py"), "--mode", mode, "--out", str(cell_out),
+    cmd = [a.python, a.cell, "--mode", mode, "--out", str(cell_out),
            "--steps", str(a.steps), "--iters", str(a.iters)] + args
     t0 = time.time()
     with open(log, "w") as f:
