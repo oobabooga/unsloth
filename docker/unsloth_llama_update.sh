@@ -162,6 +162,10 @@ fi
 # of the image's and only for a release llama_cpp_freshness.is_behind would also offer.
 # Anything else is left exactly as it is, with the reason. Putting back an interrupted
 # update is left to an explicit run (below) or to the user.
+
+# Read again under the lock: another writer may have changed it since the read above.
+CUR="$(installed_tag)"
+
 if [ "$IF_NEWER" = "1" ]; then
     # A backup means an earlier update was cut short, and only a person can tell which
     # copy is good.
@@ -186,6 +190,17 @@ if [ "$IF_NEWER" = "1" ]; then
         echo "[llama-update] $INSTALL_DIR was not installed by this image (no .unsloth-studio-owned); left as it is"
         echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
         exit 0
+    fi
+    # Both decisions below need a working tree: the release it holds, for the downgrade
+    # guard, and a server, or "up to date" would vouch for a broken install.
+    server="no"
+    if [ -x "$INSTALL_DIR/llama-server" ] || [ -x "$INSTALL_DIR/build/bin/llama-server" ]; then
+        server="yes"
+    fi
+    if present "$INSTALL_DIR" && { [ "$CUR" = "unknown" ] || [ "$server" = "no" ]; }; then
+        echo "[llama-update] $INSTALL_DIR is incomplete (release: $CUR, llama-server: $server); left as it is" >&2
+        echo "[llama-update] (run unsloth-llama-update to reinstall it)" >&2
+        exit 1
     fi
     WANT="$TAG"
     [ "$WANT" = "latest" ] && WANT="$(resolve_latest)"
@@ -228,13 +243,18 @@ if ! present "$INSTALL_DIR"; then
     fi
 fi
 
+# A backup name nothing uses yet: an existing directory there (left over, or the user's)
+# would take the install inside it, and both are deleted once the swap succeeds.
+backup_n=$$
 if [ "$IN_PLACE" = "1" ]; then
     # work + backup live UNDER the install dir, so every swap step is a same-fs rename
     work="$(mktemp -d "$INSTALL_DIR/.llamaupd.XXXXXX")"
-    backup="$INSTALL_DIR/.old.$$"
+    while present "$INSTALL_DIR/.old.$backup_n"; do backup_n=$((backup_n + 1)); done
+    backup="$INSTALL_DIR/.old.$backup_n"
 else
     work="$(mktemp -d "$parent/.llamaupd.XXXXXX")"
-    backup="${INSTALL_DIR}.old.$$"
+    while present "${INSTALL_DIR}.old.$backup_n"; do backup_n=$((backup_n + 1)); done
+    backup="${INSTALL_DIR}.old.$backup_n"
 fi
 swap_done=0
 drained=0

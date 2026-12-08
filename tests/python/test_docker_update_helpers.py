@@ -1095,6 +1095,7 @@ def _owned_tree(path: Path, release_tag: str, *, owned: bool = True) -> None:
         json.dumps({"tag": release_tag.split("-")[0], "release_tag": release_tag}) + "\n"
     )
     (path / "llama-server").write_text(f"{release_tag}\n")
+    (path / "llama-server").chmod(0o755)
     if owned:
         (path / ".unsloth-studio-owned").touch()
 
@@ -1112,7 +1113,8 @@ def _if_newer_env(tmp_path: Path, latest, *, install: Path | None = None, volume
         "    os.makedirs(sys.argv[3])\n"
         "    json.dump({'release_tag': sys.argv[1]},"
         " open(os.path.join(sys.argv[3], 'UNSLOTH_PREBUILT_INFO.json'), 'w'))\n"
-        "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n",
+        "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n"
+        "    os.chmod(os.path.join(sys.argv[3], 'llama-server'), 0o755)\n",
         encoding = "utf-8",
     )
     env = dict(os.environ)
@@ -1311,6 +1313,80 @@ def test_llama_update_refuses_to_run_beside_another_llama_update(tmp_path: Path,
     assert res.returncode == 1, res.stderr + res.stdout
     assert "another unsloth-llama-update is running" in res.stderr, res.stderr
     assert _server(install) == "b100"
+
+
+
+@pytest.mark.parametrize("volume", [False, True])
+def test_llama_if_newer_reads_the_installed_release_under_the_lock(tmp_path: Path, volume):
+    """The review's race: --if-newer read b100, a manual run installed b300 before this run
+    took the lock, and this run then put its older b200 over it. A stub flock plays the
+    other writer, landing b300 between the first read and the lock."""
+    real_flock = shutil.which("flock")
+    if real_flock is None:
+        pytest.skip("needs flock")
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, "b100")
+    env = _if_newer_env(tmp_path, "b200", volume = volume)
+    bin_dir = tmp_path / "bin"
+    _stub(
+        bin_dir,
+        "flock",
+        f"""echo '{{"release_tag": "b300"}}' > '{install}/UNSLOTH_PREBUILT_INFO.json'\n"""
+        f"echo b300 > '{install}/llama-server'\n"
+        f'exec "{real_flock}" "$@"\n',
+    )
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert _server(install) == "b300", "an older release went over the other writer's:\n" + res.stdout
+
+
+@pytest.mark.parametrize("volume", [False, True])
+def test_llama_update_never_reuses_an_existing_backup_name(tmp_path: Path, volume):
+    """The review's case: run as PID 1 beside an existing llama.cpp.old.1, the swap moved
+    the install into that directory and deleted both after a good update. In a volume, the
+    existing directory made the backup step fail and the trap restored its contents over
+    the install. exec keeps the pid, so the wrapper knows the helper's $$."""
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, "b100")
+    env = _if_newer_env(tmp_path, "b300", volume = volume)
+    parent, prefix = (install, ".old.") if volume else (tmp_path, "llama.cpp.old.")
+    wrapper = tmp_path / "as_known_pid.sh"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f'mkdir -p "{parent}/{prefix}$$"\n'
+        f'echo KEEP > "{parent}/{prefix}$$/notes.txt"\n'
+        f'echo "$$" > "{tmp_path}/pid"\n'
+        f'exec bash "{LLAMA_UPDATE}" "$@"\n'
+    )
+    # explicit: --if-newer would refuse a volume holding an .old.*
+    res = _run(wrapper, ["--tag", "b300"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert _server(install) == "b300", res.stdout
+    assert not (install / "notes.txt").exists(), "the existing directory was restored over the install"
+    if not volume:
+        kept = parent / f"{prefix}{(tmp_path / 'pid').read_text().strip()}"
+        assert (kept / "notes.txt").read_text() == "KEEP\n", "the existing directory was used as the backup"
+        assert sorted(q.name for q in kept.iterdir()) == ["notes.txt"]
+
+
+@pytest.mark.parametrize(
+    "damage, expected_tag",
+    [("UNSLOTH_PREBUILT_INFO.json", "b300"), ("llama-server", None)],
+)
+def test_llama_if_newer_leaves_an_incomplete_owned_tree(tmp_path: Path, damage, expected_tag):
+    """The review's cases: without its release metadata an owned b300 read as `unknown` and
+    was replaced with b200; without its server a current tree was called up to date."""
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, "b300")
+    (install / damage).unlink()
+    latest = "b200" if damage == "UNSLOTH_PREBUILT_INFO.json" else "b300"
+    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest))
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "is incomplete" in res.stderr, res.stderr
+    assert "up to date" not in res.stdout
+    assert _server(install) == expected_tag
+    assert "fetching" not in res.stdout
 
 
 def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
