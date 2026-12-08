@@ -1,0 +1,571 @@
+diff --git a/studio/backend/core/training/low_precision.py b/studio/backend/core/training/low_precision.py
+index 59be518333..40a59591c2 100644
+--- a/studio/backend/core/training/low_precision.py
++++ b/studio/backend/core/training/low_precision.py
+@@ -82,3 +82,74 @@ def low_precision_module_counts(model: Any) -> dict[str, int]:
+         elif "float8" in dtype:
+             counts[f"{name}[{dtype.replace('torch.', '')}]"] += 1
+     return dict(counts)
++
++
++# Studio choices -> the Core precision recipes that would run them (any one not refused is enough). The GGUF int8
++# base runs the same rotated int8 frozen-base kernels as int8_lora_rotated.
++LORA_PRECISION_CHOICE_RECIPES: dict[str, tuple[str, ...]] = {
++    "fp8_lora": ("fp8_lora_tensorwise", "fp8_lora_rowwise"),
++    "gguf_int8_base": ("int8_lora_rotated",),
++}
++_CORE_PRECISION_PACKAGE = "_studio_core_precision"
++
++
++def _core_precision_hardware():
++    """Core's precision registry (unsloth/precision/hardware.py + recipes.py, both torch-free) without importing the
++    unsloth package, whose import patches torch and transformers. None when the installed Core has no registry."""
++    import importlib
++    import importlib.util
++    import sys
++    import types
++
++    try:
++        spec = importlib.util.find_spec("unsloth")
++    except (ImportError, ValueError):
++        return None
++    for root in (spec.submodule_search_locations or []) if spec else []:
++        folder = os.path.join(root, "precision")
++        if not os.path.isfile(os.path.join(folder, "hardware.py")):
++            continue
++        package = sys.modules.get(_CORE_PRECISION_PACKAGE)
++        if package is None:
++            package = types.ModuleType(_CORE_PRECISION_PACKAGE)
++            package.__path__ = [folder]
++            sys.modules[_CORE_PRECISION_PACKAGE] = package
++        try:
++            return importlib.import_module(f"{_CORE_PRECISION_PACKAGE}.hardware")
++        except Exception:  # noqa: BLE001 -- an older or broken Core registry: unknown, not refused
++            return None
++    return None
++
++
++def lora_precision_support(gpu: Any = "current") -> dict[str, dict[str, Any]]:
++    """{choice: {"supported": bool, "reason": Core's refusal text or None}} for the LoRA precision choices Core
++    gates per GPU class, judged by Core's own check_recipe. ``gpu`` is a Core GPU class ('sm89', 'rocm', ...);
++    'current' asks Core for this machine's (imports torch). Empty when the GPU class or the registry is unknown,
++    so callers keep their other checks."""
++    hardware = _core_precision_hardware()
++    if hardware is None:
++        return {}
++    if gpu == "current":
++        try:
++            gpu = hardware.current_gpu_class()
++        except Exception:  # noqa: BLE001
++            gpu = None
++    if gpu is None:
++        return {}
++    support: dict[str, dict[str, Any]] = {}
++    for choice, recipes in LORA_PRECISION_CHOICE_RECIPES.items():
++        reasons = []
++        for recipe in recipes:
++            try:
++                hardware.check_recipe(recipe, gpu = gpu, mode = "lora")
++            except KeyError:
++                continue
++            except ValueError as exc:  # PrecisionRefused
++                reasons.append(str(exc))
++                continue
++            support[choice] = {"supported": True, "reason": None}
++            break
++        else:
++            if reasons:
++                support[choice] = {"supported": False, "reason": reasons[0]}
++    return support
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 92071fa41b..1d356bbc25 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -3218,6 +3218,27 @@ def _checkpoint_quant_formats() -> list[str]:
+         return []
+ 
+ 
++_lora_precision_cache: tuple[int, dict] = (-1, {})
++
++
++def _lora_precision_support() -> Optional[dict]:
++    """Core's verdict per LoRA precision choice on this GPU class (fp8_lora, gguf_int8_base), with its refusal text.
++    Reads only after hardware detection imported torch (a polled route must not import it); None until then."""
++    global _lora_precision_cache
++    try:
++        from utils.hardware import hardware
++
++        if "torch" not in sys.modules or not hardware.DETECTION_COMPLETE.is_set():
++            return None
++        generation = hardware.DETECTION_GENERATION
++        if _lora_precision_cache[0] != generation:
++            from core.training.low_precision import lora_precision_support
++            _lora_precision_cache = (generation, lora_precision_support())
++        return _lora_precision_cache[1]
++    except Exception:  # noqa: BLE001 -- a capability read must never fail a status request
++        return None
++
++
+ def _int8_full_finetuning() -> bool:
+     """Whether Full Finetuning may offer full_finetuning_precision 'int8'. Torch-free: an NVIDIA (not ROCm)
+     backend, every card compute capability 8.0+, and a Core that ships the int8 training kernels."""
+@@ -3444,6 +3465,8 @@ def get_system_info(
+         "checkpoint_quant_dequant_only": _checkpoint_quant_dequant_only(_quant_formats),
+         # Full Finetuning may offer the int8 precision (NVIDIA 8.0+ with a Core that has it). Additive key.
+         "int8_full_finetuning": _int8_full_finetuning(),
++        # LoRA precision choices Core gates per GPU class, with its reason when refused. Additive key, null until known.
++        "lora_precision_support": _lora_precision_support(),
+         # Windows: an existing home older than the managed torch. Additive key, null otherwise.
+         "repair_recommendation": _repair_recommendation(),
+     }
+diff --git a/studio/backend/routes/training.py b/studio/backend/routes/training.py
+index 51f36bab1e..09b5f7de3e 100644
+--- a/studio/backend/routes/training.py
++++ b/studio/backend/routes/training.py
+@@ -1498,6 +1498,9 @@ def _validate_low_precision_platform(request: TrainingStartRequest, training_kwa
+         hardware.DEVICE != hardware.DeviceType.CUDA or hardware.IS_ROCM
+     ):
+         reason = "runs on NVIDIA GPUs only (the int8 kernels are CUDA Triton)"
++    elif precision == "fp8_lora" and (refusal := _core_lora_precision_refusal("fp8_lora")):
++        # Core refuses it only after the worker has loaded the model; ask its recipe table up front.
++        reason = f"cannot run on this GPU: {refusal}"
+     elif training_kwargs.get("gguf_file"):
+         reason = "cannot train a GGUF file, whose packed blocks are already the frozen base"
+     elif (training_kwargs.get("parallel") or {}).get("launcher") == "multi_process":
+@@ -1509,6 +1512,33 @@ def _validate_low_precision_platform(request: TrainingStartRequest, training_kwa
+         raise HTTPException(status_code = 400, detail = f"{chosen} {reason}.")
+ 
+ 
++def _core_lora_precision_refusal(choice: str) -> Optional[str]:
++    """Core's refusal text for a LoRA precision choice on this machine's GPU class, else None (also when unknown)."""
++    from core.training.low_precision import lora_precision_support
++
++    entry = lora_precision_support().get(choice) or {}
++    if entry.get("supported", True):
++        return None
++    return (entry.get("reason") or "refused by Unsloth").rstrip(".")
++
++
++def _validate_gguf_int8_base(request: TrainingStartRequest, training_kwargs: dict) -> None:
++    """An explicit 'on' must not silently train in 16 bit where Core cannot run the int8 kernels."""
++    if request.gguf_int8_base != "on" or not training_kwargs.get("gguf_file"):
++        return
++    from utils.hardware import hardware
++
++    if hardware.DEVICE != hardware.DeviceType.CUDA:
++        refusal = "the int8 kernels need a CUDA or ROCm GPU"
++    else:
++        refusal = _core_lora_precision_refusal("gguf_int8_base")
++    if refusal:
++        raise HTTPException(
++            status_code = 400,
++            detail = f"gguf_int8_base 'on' cannot run on this GPU: {refusal}. Pick 'auto' or 'off'.",
++        )
++
++
+ # A plain folder name: no separators, globs, drive letters or dot segments.
+ _CHECKPOINT_SUBFOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+ # The frontend's LR_DEFAULT_DECISION_FULL; the model defaults hold the LoRA rate.
+@@ -2630,6 +2660,7 @@ async def _admit_training_request(
+     if request.parallel_mode is not None or request.parallel_spec:
+         await _plan_parallel_training(request, training_kwargs, hf_token)
+     _validate_low_precision_platform(request, training_kwargs)
++    _validate_gguf_int8_base(request, training_kwargs)
+     refusal = _async_checkpoint_refusal(training_kwargs) if request.async_checkpoint else None
+     if refusal is not None:
+         raise HTTPException(status_code = 400, detail = refusal)
+diff --git a/studio/backend/tests/test_training_rocm_low_precision_refusals.py b/studio/backend/tests/test_training_rocm_low_precision_refusals.py
+new file mode 100644
+index 0000000000..c35edf7bba
+--- /dev/null
++++ b/studio/backend/tests/test_training_rocm_low_precision_refusals.py
+@@ -0,0 +1,140 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LoRA precision choices Core gates per GPU class (lora_base_precision 'fp8_lora', gguf_int8_base 'on') are judged
++by Core's own recipe table: /api/system reports the verdict with Core's reason, and /start refuses an explicit pick
++Core would refuse only after loading the model (fp8_lora) or would silently ignore (the GGUF int8 base)."""
++
++from __future__ import annotations
++
++import inspect
++import sys
++
++import pytest
++from fastapi import HTTPException
++
++import routes.training as rt
++from core.training import low_precision
++from models.training import TrainingStartRequest
++from routes.training import _validate_gguf_int8_base, _validate_low_precision_platform
++from utils.hardware import hardware as hw
++
++GGUF = {"gguf_file": "/models/Qwen3-0.6B-Q4_K_M.gguf"}
++
++
++def _request(**kwargs) -> TrainingStartRequest:
++    kwargs.setdefault("training_type", "LoRA/QLoRA")
++    return TrainingStartRequest(model_name = "unsloth/Qwen3-0.6B", format_type = "alpaca", **kwargs)
++
++
++def _core_registry():
++    hardware = low_precision._core_precision_hardware()
++    if hardware is None:
++        pytest.skip("the installed Core has no precision registry")
++    return hardware
++
++
++def test_core_registry_loads_without_importing_unsloth():
++    before = "unsloth" in sys.modules
++    _core_registry()
++    assert ("unsloth" in sys.modules) == before
++
++
++def test_support_follows_core_gates():
++    hardware = _core_registry()
++    rocm = low_precision.lora_precision_support("rocm")
++    sm89 = low_precision.lora_precision_support("sm89")
++    for choice, recipes in low_precision.LORA_PRECISION_CHOICE_RECIPES.items():
++        for gpu, support in (("rocm", rocm), ("sm89", sm89)):
++            refused = []
++            for recipe in recipes:
++                try:
++                    hardware.check_recipe(recipe, gpu = gpu, mode = "lora")
++                except ValueError as exc:
++                    refused.append(str(exc))
++            expected = len(refused) < len(recipes)
++            assert support[choice]["supported"] is expected, (choice, gpu)
++            if not expected:
++                # Core's own reason text, not a Studio paraphrase.
++                assert support[choice]["reason"] == refused[0]
++    assert sm89["fp8_lora"]["supported"] and sm89["gguf_int8_base"]["supported"]
++
++
++def test_unknown_gpu_class_reports_nothing():
++    assert low_precision.lora_precision_support(None) == {}
++
++
++def _verdict(monkeypatch, **support):
++    monkeypatch.setattr(low_precision, "lora_precision_support", lambda gpu = "current": support)
++
++
++REFUSED = {
++    "supported": False,
++    "reason": "Unsloth: fp8_lora_tensorwise is refused on rocm: not wired.",
++}
++
++
++def test_fp8_lora_refused_at_start_with_cores_reason(monkeypatch):
++    monkeypatch.setattr(hw, "DEVICE", hw.DeviceType.CUDA)
++    monkeypatch.setattr(hw, "IS_ROCM", True)
++    _verdict(monkeypatch, fp8_lora = REFUSED)
++    with pytest.raises(HTTPException) as err:
++        _validate_low_precision_platform(_request(lora_base_precision = "fp8_lora"), {})
++    assert err.value.status_code == 400
++    assert "fp8_lora" in err.value.detail and "refused on rocm: not wired" in err.value.detail
++    # Other base precisions are not judged by this check.
++    for precision in ("fp8", "fp8_block", "default"):
++        _validate_low_precision_platform(_request(lora_base_precision = precision), {})
++
++
++def test_fp8_lora_allowed_where_core_runs_it(monkeypatch):
++    monkeypatch.setattr(hw, "DEVICE", hw.DeviceType.CUDA)
++    monkeypatch.setattr(hw, "IS_ROCM", True)
++    _verdict(monkeypatch, fp8_lora = {"supported": True, "reason": None})
++    _validate_low_precision_platform(_request(lora_base_precision = "fp8_lora"), {})
++    _verdict(monkeypatch)  # unknown: left to Core
++    _validate_low_precision_platform(_request(lora_base_precision = "fp8_lora"), {})
++
++
++def test_explicit_gguf_int8_on_refused_where_core_refuses(monkeypatch):
++    monkeypatch.setattr(hw, "DEVICE", hw.DeviceType.CUDA)
++    _verdict(
++        monkeypatch,
++        gguf_int8_base = {
++            "supported": False,
++            "reason": "Unsloth: int8_lora_rotated is refused on rocm.",
++        },
++    )
++    with pytest.raises(HTTPException) as err:
++        _validate_gguf_int8_base(_request(gguf_int8_base = "on"), GGUF)
++    assert err.value.status_code == 400
++    assert (
++        "int8_lora_rotated is refused on rocm" in err.value.detail
++        and "'auto' or 'off'" in err.value.detail
++    )
++    for choice in ("auto", "off"):
++        _validate_gguf_int8_base(_request(gguf_int8_base = choice), GGUF)
++    # Not a GGUF run: the worker never reads the field.
++    _validate_gguf_int8_base(_request(gguf_int8_base = "on"), {})
++
++
++def test_explicit_gguf_int8_on_allowed_where_core_runs_it(monkeypatch):
++    monkeypatch.setattr(hw, "DEVICE", hw.DeviceType.CUDA)
++    _verdict(monkeypatch, gguf_int8_base = {"supported": True, "reason": None})
++    _validate_gguf_int8_base(_request(gguf_int8_base = "on"), GGUF)
++
++
++@pytest.mark.parametrize("device", ["XPU", "CPU", "MLX"])
++def test_explicit_gguf_int8_on_refused_without_a_cuda_device(monkeypatch, device):
++    monkeypatch.setattr(hw, "DEVICE", getattr(hw.DeviceType, device))
++    _verdict(monkeypatch)
++    with pytest.raises(HTTPException):
++        _validate_gguf_int8_base(_request(gguf_int8_base = "on"), GGUF)
++
++
++def test_start_route_runs_both_checks():
++    source = inspect.getsource(rt)
++    assert (
++        "_validate_low_precision_platform(request, training_kwargs)\n"
++        "    _validate_gguf_int8_base(request, training_kwargs)"
++    ) in source
+diff --git a/studio/frontend/src/features/studio/sections/training-memory-params.tsx b/studio/frontend/src/features/studio/sections/training-memory-params.tsx
+index 492bb950b5..1dbd7d27cf 100644
+--- a/studio/frontend/src/features/studio/sections/training-memory-params.tsx
++++ b/studio/frontend/src/features/studio/sections/training-memory-params.tsx
+@@ -41,6 +41,7 @@ import { OffloadLayersParams } from "./training-offload-params";
+ import {
+   int8FullFinetuningSupported,
+   lowPrecisionSupported,
++  loraPrecisionRefusal,
+   offloadHardwareSupported,
+   offloadSupported,
+ } from "@/features/training/api/mappers";
+@@ -194,11 +195,14 @@ export function TrainingMemoryParams(): ReactElement {
+     store.isEmbeddingModel ||
+     store.isDecision
+   );
+-  // Packed GGUF LoRA is NVIDIA only.
++  // Packed GGUF LoRA is NVIDIA / ROCm only.
+   const showGgufInt8Base =
+     !isMac &&
+     store.trainingGguf != null &&
+     store.trainingGguf.model === store.selectedModel;
++  // Core's reason when its int8 / fp8 frozen-base kernels cannot run on this GPU: the pick is disabled, not hidden.
++  const ggufInt8Refusal = loraPrecisionRefusal(system, "gguf_int8_base");
++  const fp8LoraRefusal = loraPrecisionRefusal(system, "fp8_lora");
+   const trainsOnCpu = usePlatformStore((state) => state.isCpuTrainingHost());
+   const showLowPrecision = !isMac && lowPrecisionSupported(store, system, trainsOnCpu);
+   const showLoraBasePrecision = showLowPrecision && store.trainingMethod !== "full";
+@@ -305,52 +309,91 @@ export function TrainingMemoryParams(): ReactElement {
+         </Select>
+       </ParamsRow>
+       {showGgufInt8Base && (
+-        <ParamsRow
+-          label={t("studio.params.ggufInt8Base")}
+-          tooltip={t("studio.params.ggufInt8BaseTooltip")}
+-        >
+-          <Select
+-            value={store.ggufInt8Base}
+-            onValueChange={(value) =>
+-              store.setGgufInt8Base(value as GgufInt8Base)
+-            }
++        <>
++          <ParamsRow
++            label={t("studio.params.ggufInt8Base")}
++            tooltip={t("studio.params.ggufInt8BaseTooltip")}
+           >
+-            <SelectTrigger className="w-32" data-testid="gguf-int8-base">
+-              <SelectValue />
+-            </SelectTrigger>
+-            <SelectContent>
+-              <SelectItem value="auto">{t("studio.params.offloadAuto")}</SelectItem>
+-              <SelectItem value="on">{t("studio.params.ggufInt8On")}</SelectItem>
+-              <SelectItem value="off">{t("studio.params.offloadOff")}</SelectItem>
+-            </SelectContent>
+-          </Select>
+-        </ParamsRow>
++            <Select
++              value={store.ggufInt8Base}
++              onValueChange={(value) =>
++                store.setGgufInt8Base(value as GgufInt8Base)
++              }
++            >
++              <SelectTrigger className="w-32" data-testid="gguf-int8-base">
++                <SelectValue />
++              </SelectTrigger>
++              <SelectContent>
++                <SelectItem value="auto">
++                  {t("studio.params.offloadAuto")}
++                </SelectItem>
++                <SelectItem
++                  value="on"
++                  disabled={ggufInt8Refusal != null}
++                  title={ggufInt8Refusal ?? undefined}
++                >
++                  {t("studio.params.ggufInt8On")}
++                </SelectItem>
++                <SelectItem value="off">
++                  {t("studio.params.offloadOff")}
++                </SelectItem>
++              </SelectContent>
++            </Select>
++          </ParamsRow>
++          {ggufInt8Refusal != null && (
++            <p
++              className="-mt-2 text-xs text-muted-foreground"
++              data-testid="gguf-int8-base-refusal"
++            >
++              {ggufInt8Refusal}
++            </p>
++          )}
++        </>
+       )}
+       {showLoraBasePrecision && (
+-        <ParamsRow
+-          label={t("studio.params.loraBasePrecision")}
+-          tooltip={t("studio.params.loraBasePrecisionTooltip")}
+-        >
+-          <Select
+-            value={store.loraBasePrecision}
+-            onValueChange={(value) =>
+-              store.setLoraBasePrecision(value as LoraBasePrecision)
+-            }
++        <>
++          <ParamsRow
++            label={t("studio.params.loraBasePrecision")}
++            tooltip={t("studio.params.loraBasePrecisionTooltip")}
+           >
+-            <SelectTrigger className="w-32" data-testid="lora-base-precision">
+-              <SelectValue />
+-            </SelectTrigger>
+-            <SelectContent>
+-              {LORA_BASE_PRECISIONS.map((value) => (
+-                <SelectItem key={value} value={value}>
+-                  {value === "default"
+-                    ? t("studio.params.precisionDefault")
+-                    : LOW_PRECISION_LABELS[value]}
+-                </SelectItem>
+-              ))}
+-            </SelectContent>
+-          </Select>
+-        </ParamsRow>
++            <Select
++              value={store.loraBasePrecision}
++              onValueChange={(value) =>
++                store.setLoraBasePrecision(value as LoraBasePrecision)
++              }
++            >
++              <SelectTrigger className="w-32" data-testid="lora-base-precision">
++                <SelectValue />
++              </SelectTrigger>
++              <SelectContent>
++                {LORA_BASE_PRECISIONS.map((value) => (
++                  <SelectItem
++                    key={value}
++                    value={value}
++                    disabled={value === "fp8_lora" && fp8LoraRefusal != null}
++                    title={
++                      value === "fp8_lora"
++                        ? (fp8LoraRefusal ?? undefined)
++                        : undefined
++                    }
++                  >
++                    {value === "default"
++                      ? t("studio.params.precisionDefault")
++                      : LOW_PRECISION_LABELS[value]}
++                  </SelectItem>
++                ))}
++              </SelectContent>
++            </Select>
++          </ParamsRow>
++          {fp8LoraRefusal != null && store.loraBasePrecision === "fp8_lora" && (
++            <p
++              className="-mt-2 text-xs text-muted-foreground"
++              data-testid="fp8-lora-refusal"
++            >
++              {fp8LoraRefusal}
++            </p>
++          )}
++        </>
+       )}
+       {showFullFinetuningPrecision && (
+         <ParamsRow
+@@ -405,9 +448,9 @@ export function TrainingMemoryParams(): ReactElement {
+           </Select>
+         </ParamsRow>
+       )}
+-      {!isMac && offloadHardwareSupported(system) && offloadSupported(store) && (
+-        <OffloadLayersParams />
+-      )}
++      {!isMac &&
++        offloadHardwareSupported(system) &&
++        offloadSupported(store) && <OffloadLayersParams />}
+       {showOffloadOptimizerState && (
+         <ParamsRow
+           label={t("studio.params.offloadOptimizerState")}
+diff --git a/studio/frontend/src/features/training/api/mappers.ts b/studio/frontend/src/features/training/api/mappers.ts
+index 4aaf665ff1..32b90cca80 100644
+--- a/studio/frontend/src/features/training/api/mappers.ts
++++ b/studio/frontend/src/features/training/api/mappers.ts
+@@ -122,6 +122,17 @@ export function lowPrecisionSupported(
+ }
+ 
+ /** INT8 Full Finetuning: a full finetune on a host whose backend reports it (NVIDIA 8.0+, Core with it). */
++/** Core's refusal text for a LoRA precision choice on this GPU, or null when it runs or the host has not said
++ * (older backends, detection pending): the backend refuses an explicit pick at start either way. */
++export function loraPrecisionRefusal(
++  system: Pick<SystemInfoResponse, "lora_precision_support"> | null | undefined,
++  choice: "fp8_lora" | "gguf_int8_base",
++): string | null {
++  const entry = system?.lora_precision_support?.[choice];
++  if (!entry || entry.supported) return null;
++  return entry.reason || "Not available on this GPU.";
++}
++
+ export function int8FullFinetuningSupported(
+   config: Parameters<typeof lowPrecisionSupported>[0] &
+     Pick<TrainingConfigState, "trainingMethod">,
+diff --git a/studio/frontend/src/hooks/use-system.ts b/studio/frontend/src/hooks/use-system.ts
+index d37b862c75..617ea44444 100644
+--- a/studio/frontend/src/hooks/use-system.ts
++++ b/studio/frontend/src/hooks/use-system.ts
+@@ -77,6 +77,10 @@ export interface SystemInfoResponse {
+   checkpoint_quant_dequant_only?: string[];
+   /** Full Finetuning can train in int8 here (NVIDIA 8.0+ and a Core with it). Absent on older backends. */
+   int8_full_finetuning?: boolean;
++  /** Core's verdict per LoRA precision choice on this GPU class; null until hardware detection settles. */
++  lora_precision_support?: Partial<
++    Record<"fp8_lora" | "gguf_int8_base", { supported: boolean; reason: string | null }>
++  > | null;
+   /** Windows: an existing home older than the managed torch. Null or absent otherwise. */
+   repair_recommendation?: RepairRecommendation | null;
+   /** Whether group offload can stream torchao weights. Absent on older backends. */
+diff --git a/studio/frontend/tests/training-start-payload-low-precision.test.ts b/studio/frontend/tests/training-start-payload-low-precision.test.ts
+index f5aedcd2a9..67c51a677c 100644
+--- a/studio/frontend/tests/training-start-payload-low-precision.test.ts
++++ b/studio/frontend/tests/training-start-payload-low-precision.test.ts
+@@ -14,6 +14,7 @@ const {
+   buildTrainingStartPayload,
+   int8FullFinetuningSupported,
+   lowPrecisionPayload,
++  loraPrecisionRefusal,
+   lowPrecisionSupported,
+ } = await import("../src/features/training/api/mappers.ts");
+ const { initialTrainingConfigState } = await import(
+@@ -207,3 +208,24 @@ test("INT8 full finetuning is sent only for a full finetune on a host that repor
+     "int4",
+   );
+ });
++
++test("FP8 LoRA and the GGUF int8 base follow Core's verdict for this GPU", () => {
++  const reason = "Unsloth: fp8_lora_tensorwise is refused on rocm: not wired.";
++  const rocm = {
++    ...system("rocm"),
++    lora_precision_support: {
++      fp8_lora: { supported: false, reason },
++      gguf_int8_base: { supported: true, reason: null },
++    },
++  } as SystemInfoResponse;
++  assert.equal(loraPrecisionRefusal(rocm, "fp8_lora"), reason);
++  // A ROCm GPU Core runs it on (gfx12 once Core enables it) keeps the choice.
++  assert.equal(loraPrecisionRefusal(rocm, "gguf_int8_base"), null);
++  // Older backends and pending detection say nothing: the choice stays, the backend refuses at start.
++  assert.equal(loraPrecisionRefusal(system("rocm"), "fp8_lora"), null);
++  assert.equal(
++    loraPrecisionRefusal({ ...CUDA, lora_precision_support: null } as SystemInfoResponse, "fp8_lora"),
++    null,
++  );
++  assert.equal(loraPrecisionRefusal(null, "gguf_int8_base"), null);
++});
