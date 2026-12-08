@@ -1,0 +1,203 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_math.py b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+index 661393bae..aed77850e 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_math.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+@@ -110,19 +110,12 @@ def _eligible(processor, hidden_states, attention_mask, segments):
+ @functools.lru_cache(maxsize = 1)
+ def _processor_class():
+     import torch
+-    from diffusers.models.transformers import transformer_qwenimage21 as q21_module
+-    from diffusers.models.transformers.transformer_qwenimage21 import (
+-        QwenImage21AttnProcessor,
+-        _qwenimage21_prepare_qkv,
+-    )
+-    from .diffusion_qwenimage21_rocm import _current_dispatch
++    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21AttnProcessor
++    from .diffusion_qwenimage21_rocm import _current_dispatch, _current_prepare
+ 
+     def prepare_qkv(*args):
+-        # Read per call so an installed diffusion_mps_glue prepare is picked up.
+-        current = q21_module._qwenimage21_prepare_qkv
+-        if getattr(current, "__unsloth_mps_glue__", False):
+-            return current(*args)
+-        return _qwenimage21_prepare_qkv(*args)
++        # The active prologue (MPS glue, the eager fused q/k step), as the stock processor reads it.
++        return _current_prepare()(*args)
+ 
+     class BoundedMathQwenImage21AttnProcessor(QwenImage21AttnProcessor):
+         _calls_dispatch_attention_fn = True
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+index f60c642ed..06f0776fc 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+@@ -73,6 +73,13 @@ def _current_dispatch() -> Any:
+     return q21_module.dispatch_attention_fn
+ 
+ 
++def _current_prepare() -> Any:
++    """Read per call, like the stock processor: the eager fused q/k step, the Q/K-RoPE fusion and the MPS glue each
++    replace ``_qwenimage21_prepare_qkv`` after the processor class is built (and restore it on uninstall)."""
++    from diffusers.models.transformers import transformer_qwenimage21 as q21_module
++    return q21_module._qwenimage21_prepare_qkv
++
++
+ def int8_takes_whole(dispatch: Any, query: Any, key: Any, value: Any, **kwargs: Any) -> bool:
+     backend = kwargs.get("backend")
+     if (
+@@ -118,10 +125,7 @@ def _chunk_attention(query: Any, key: Any, value: Any, dispatch: Any, **kwargs:
+ @functools.lru_cache(maxsize = 1)
+ def _processor_class() -> type:
+     import torch
+-    from diffusers.models.transformers.transformer_qwenimage21 import (
+-        QwenImage21AttnProcessor,
+-        _qwenimage21_prepare_qkv,
+-    )
++    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21AttnProcessor
+ 
+     class ChunkedQwenImage21AttnProcessor(QwenImage21AttnProcessor):
+         # reads dispatch_attention_fn through _current_dispatch, which the INT8 route's code scan cannot see
+@@ -151,7 +155,7 @@ def _processor_class() -> type:
+                     segments,
+                     key_valid,
+                 )
+-            query, key, value, seq_len_q = _qwenimage21_prepare_qkv(
++            query, key, value, seq_len_q = _current_prepare()(
+                 attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice
+             )
+             dispatch = _current_dispatch()
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_prologue_paths.py b/studio/backend/tests/test_diffusion_qwenimage21_prologue_paths.py
+new file mode 100644
+index 000000000..0e49096e2
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_qwenimage21_prologue_paths.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Studio's own Qwen-Image-2.1 attention processors (ROCm query chunks, bounded math) run the active QKV prologue."""
++
++import pytest
++
++torch = pytest.importorskip("torch")
++qmod = pytest.importorskip("diffusers.models.transformers.transformer_qwenimage21")
++
++from core.inference import diffusion_qwenimage21_eager as eager
++from core.inference import diffusion_qwenimage21_math as bounded
++from core.inference import diffusion_qwenimage21_rocm as chunks
++
++
++def _attn(seed = 3):
++    torch.manual_seed(seed)
++    return qmod.QwenImage21Attention(dim = 16, heads = 2, dim_head = 8).eval()
++
++
++def _rope(tokens):
++    angles = torch.randn(tokens, 4)
++    return torch.polar(torch.ones_like(angles), angles)
++
++
++def _chunked(monkeypatch):
++    monkeypatch.setattr(chunks, "_can_chunk", lambda *a: True)
++    return chunks._processor_class()()
++
++
++def _math(monkeypatch):
++    monkeypatch.setattr(bounded, "_eligible", lambda *a: True)
++    return bounded._processor_class()()
++
++
++PATHS = {"rocm_chunked": _chunked, "bounded_math": _math}
++
++
++@pytest.fixture(autouse = True)
++def built_before_install():
++    """Build both classes while stock is installed, as a load does (the eager step installs after placement)."""
++    for module in (chunks, bounded):
++        module._processor_class.cache_clear()
++        module._processor_class()
++    yield
++    for module in (chunks, bounded):
++        module._processor_class.cache_clear()
++
++
++@pytest.fixture
++def counted(monkeypatch):
++    """A stand-in active prologue, installed the way the eager step and the Q/K-RoPE fusion install theirs."""
++    stock = qmod._qwenimage21_prepare_qkv
++    calls = []
++
++    def active_prologue(*args):
++        calls.append(args[0])
++        return stock(*args)
++
++    monkeypatch.setattr(qmod, "_qwenimage21_prepare_qkv", active_prologue)
++    return calls
++
++
++@pytest.mark.parametrize("path", sorted(PATHS))
++def test_processor_runs_the_prologue_installed_after_it_was_built(monkeypatch, counted, path):
++    processor = PATHS[path](monkeypatch)
++    attn = _attn()
++    hidden = torch.randn(1, 600, 16)
++    with torch.inference_mode():
++        processor(attn, hidden, rotary_emb = _rope(600))
++        processor(attn, hidden, rotary_emb = _rope(600))
++    # once per call: never the bound stock copy, never twice
++    assert counted == [attn, attn]
++
++
++@pytest.mark.parametrize("path", sorted(PATHS))
++def test_restored_stock_prologue_is_read_again(monkeypatch, path):
++    processor = PATHS[path](monkeypatch)
++    stock = qmod._qwenimage21_prepare_qkv
++    calls = []
++    monkeypatch.setattr(qmod, "_qwenimage21_prepare_qkv", lambda *a: calls.append(1) or stock(*a))
++    attn = _attn()
++    hidden = torch.randn(1, 64, 16)
++    with torch.inference_mode():
++        processor(attn, hidden, rotary_emb = _rope(64))
++        monkeypatch.setattr(qmod, "_qwenimage21_prepare_qkv", stock)  # an uninstall
++        processor(attn, hidden, rotary_emb = _rope(64))
++    assert calls == [1]
++
++
++@pytest.mark.parametrize("path", sorted(PATHS))
++@pytest.mark.parametrize("state", [eager.EAGER, None])
++def test_eager_fused_step_runs_on_studio_processors(monkeypatch, path, state):
++    """The real eager wrapper over stock: its fused q/k attempt runs once per eager call; output stays stock."""
++    stock = qmod._qwenimage21_prepare_qkv
++    tries = []
++    monkeypatch.setattr(eager, "_norm_rope", lambda x, norm, freqs: tries.append(norm) and None)
++    monkeypatch.setattr(qmod, "_qwenimage21_prepare_qkv", eager._make_prepare(qmod, stock))
++    processor = PATHS[path](monkeypatch)
++    reference = qmod.QwenImage21AttnProcessor()
++    attn = _attn(5)
++    if state is not None:
++        attn.__dict__[eager._ATTR] = state
++    hidden = torch.randn(1, 600, 16)
++    rope = _rope(600)
++    with torch.inference_mode():
++        out = processor(attn, hidden, rotary_emb = rope)
++        monkeypatch.setattr(qmod, "_qwenimage21_prepare_qkv", stock)
++        want = reference(attn, hidden, rotary_emb = rope)
++    torch.testing.assert_close(out, want)
++    assert tries == ([attn.norm_q] if state == eager.EAGER else [])
++
++
++@pytest.mark.parametrize("path", sorted(PATHS))
++def test_kill_switch_keeps_the_stock_prologue(monkeypatch, path):
++    monkeypatch.setenv(eager.EAGER_FAST_ENV, "0")
++    stock = qmod._qwenimage21_prepare_qkv
++    installs = []
++    monkeypatch.setattr(eager, "install", lambda logger = None: installs.append(1) or True)
++    transformer = type("QwenImage21Transformer2DModel", (), {})()
++    assert eager.install_for_pipe(type("Pipe", (), {"transformer": transformer})()) is False
++    assert installs == [] and qmod._qwenimage21_prepare_qkv is stock
++    processor = PATHS[path](monkeypatch)
++    attn = _attn()
++    hidden = torch.randn(1, 64, 16)
++    rope = _rope(64)
++    with torch.inference_mode():
++        out = processor(attn, hidden, rotary_emb = rope)
++        want = qmod.QwenImage21AttnProcessor()(attn, hidden, rotary_emb = rope)
++    torch.testing.assert_close(out, want, rtol = 0, atol = 0)
