@@ -137,8 +137,6 @@ def test_estimate_uses_the_measured_family_profile(monkeypatch):
     assert generic == af.estimate_resident_gb(3 * gb, "neutts") == 9.0
     assert af.estimate_resident_gb(3 * gb, None) == generic
     assert af.estimate_resident_gb(3 * gb, "new") == generic
-    # Peak grows with the input, so it keeps the generic formula.
-    assert af.estimate_resident_gb(3 * gb, "vibevoice") == generic
     # Measured below the generic formula.
     assert af.estimate_resident_gb(3 * gb, "chatterbox") == 6.13
     assert af.estimate_resident_gb(int(4.4 * gb), "voxtral_tts") == 6.4
@@ -149,6 +147,10 @@ def test_estimate_uses_the_measured_family_profile(monkeypatch):
     # ACE-Step1.5 turbo Q8_0 / BF16 (Hub bytes): a 240 s cover peaks at 11.19 / 14.74 GiB on CUDA.
     assert af.estimate_resident_gb(6185468096, "ace_step") == 12.11 > 11.19 + 0.9
     assert af.estimate_resident_gb(10090406336, "ace_step") == 15.67 > 14.74 + 0.9
+    # VibeVoice 1.5B Q8_0 / BF16, 7B Q8_0: a 600-word script peaks at 7.58 / 9.64 / 20.1 GiB on CUDA.
+    assert af.estimate_resident_gb(3224706114, "vibevoice") == 8.5 >= 7.58 + 0.9
+    assert af.estimate_resident_gb(5420026434, "vibevoice") == 12.24 >= 9.64 + 0.9
+    assert af.estimate_resident_gb(10581659618, "vibevoice") == 21.03 >= 20.1 + 0.9
 
 
 GIB = 1024**3
@@ -244,8 +246,8 @@ def test_the_fallback_follows_the_runtime_backend(monkeypatch, backend, at_3, at
     gb = 1024**3
     assert af.estimate_resident_gb(3 * gb, "neutts") == at_3
     assert af.estimate_resident_gb(int(9.5 * gb), "neutts") == at_9_5
-    assert af.estimate_resident_gb(3 * gb, "vibevoice") == 9.0
-    assert af.estimate_resident_gb(int(9.85 * gb), "vibevoice") == 26.12
+    assert af.estimate_resident_gb(10581659618, "vibevoice") == 21.03
+    assert af.estimate_resident_gb(12 * gb, "vibevoice") == 31.5
 
 
 def test_the_runtime_backend_is_the_installed_servers(monkeypatch):
