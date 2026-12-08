@@ -5596,6 +5596,7 @@ class BrowserPrefsPayload(BaseModel):
     askBeforeDownloading: Optional[bool] = None
     askBeforeProgramDownloads: Optional[bool] = None
     annotationScreenshots: Optional[Literal["always", "never"]] = None
+    blockAds: Optional[bool] = None
 
 
 _DisplayVisibility = Literal["collapsed", "auto", "expanded"]
