@@ -25,6 +25,8 @@ VARIANTS = {
     "d05_fl_triton0": ("train", ["--drop", "0.05"], {"UNSLOTH_FUSED_LINEAR_TRITON": "0"}),
     "d05_launch_blocking": ("train", ["--drop", "0.05"], {"HIP_LAUNCH_BLOCKING": "1", "CUDA_LAUNCH_BLOCKING": "1"}),
     "d05_hiplike": ("train", ["--drop", "0.05"], {"UNSLOTH_FUSED_LINEAR_FLASH": "0", "UNSLOTH_LOGPROB_FP32_LOGITS": "0"}),
+    "d05_gc_true": ("train", ["--drop", "0.05", "--gc", "true"], {}),
+    "d0_return_logits": ("train", ["--drop", "0"], {"UNSLOTH_RETURN_LOGITS": "1"}),
     "d05_gc_false": ("train", ["--drop", "0.05", "--gc", "false"], {}),
 }
 
