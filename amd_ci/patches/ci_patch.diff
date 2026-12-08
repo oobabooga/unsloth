@@ -1,0 +1,518 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d4fe341cb..2491837c3 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -3832,7 +3832,11 @@ def _calibrated_activation(
+     ``unpriced_references_ok``: skip the reference rule; the caller sizes references via measured_request_extra_mib.
+     ``fp32_scaled``: a float32 ``fp32_calibrated`` load reads the table scaled 2x; False keeps it unmeasured (post-load seeds)."""
+     if getattr(target, "backend", None) != "cuda" or getattr(target, "vendor", None) != "nvidia":
+-        return None
++        # A discrete ROCm card takes the table only for families measured there (diffusion_rocm_discrete).
++        from .diffusion_rocm_discrete import rocm_calibrated_activation_ok
++
++        if not rocm_calibrated_activation_ok(fam, target):
++            return None
+     # Measured without input images: references the guard cannot size (no reference_resolutions) would overflow.
+     # FLUX.3 can: every reference is resized to 1 MP and the request guard charges those pixels on top.
+     if not unpriced_references_ok and _references_unpriced(fam):
+@@ -11316,6 +11320,38 @@ class DiffusionBackend:
+                         turing_auto_int8,
+                     )
+                     transformer_quant = transformer_quant_pinned = TQ_INT8
++                # Discrete ROCm AUTO int8: the same build as an int8 request, only when it turns a streamed bf16
++                # denoiser into a resident one (diffusion_rocm_discrete).
++                rocm_discrete_auto_int8 = (
++                    self._rocm_discrete_auto_int8(
++                        plan,
++                        target,
++                        fam,
++                        base,
++                        memory_mode,
++                        cpu_offload,
++                        single_file_path = single_file_path,
++                        kind = kind,
++                        repo_id = repo_id,
++                        fetch_base = fetch_base,
++                        base_local_dir = _base_local_dir,
++                        text_encoder_quant = text_encoder_quant,
++                    )
++                    if turing_auto_int8 is None
++                    and transformer_quant == TQ_AUTO
++                    and kind == "pipeline"
++                    and pipeline_seed_scheme is None
++                    and not _has_active_lora(loras)
++                    and not _memory_request_forces_offload(memory_mode, cpu_offload)
++                    else None
++                )
++                if rocm_discrete_auto_int8 is not None:
++                    logger.info(
++                        "diffusion.transformer_quant: auto picks native int8 on this discrete ROCm GPU (%s; "
++                        "UNSLOTH_ROCM_DISCRETE_AUTO_INT8=0 keeps bf16)",
++                        rocm_discrete_auto_int8,
++                    )
++                    transformer_quant = transformer_quant_pinned = TQ_INT8
+                 # explicit none / off on a small host: keep the denoiser memory-mapped, not int8 behind 'off'
+                 small_host_dense = (
+                     not transformer_quant_auto
+@@ -15918,6 +15954,67 @@ class DiffusionBackend:
+             device_memory_override = device_memory_override,
+         )
+ 
++    def _rocm_discrete_auto_int8(
++        self,
++        plan: Any,
++        target: DiffusionDeviceTarget,
++        fam: DiffusionFamily,
++        base: str,
++        memory_mode: Optional[str],
++        cpu_offload: bool,
++        *,
++        single_file_path: Optional[str],
++        kind: str,
++        repo_id: Optional[str],
++        fetch_base: Optional[str] = None,
++        base_local_dir: Optional[str] = None,
++        text_encoder_quant: Optional[str] = None,
++    ) -> Optional[str]:
++        """``rocm_discrete_auto_int8_reason`` for this load: the int8 plan is priced as the int8 request's replan
++        prices it (steady int8 transformer, the companions the load opens). None off ROCm before any re-plan."""
++        try:
++            from .diffusion_rocm_discrete import (
++                ROCM_DISCRETE_MEASURED_FAMILIES,
++                rocm_discrete_auto_int8_reason,
++                rocm_discrete_enabled,
++            )
++
++            if (
++                kind != "pipeline"
++                or plan is None
++                or not rocm_discrete_enabled()
++                or getattr(target, "backend", None) != "rocm"
++                or getattr(fam, "name", None) not in ROCM_DISCRETE_MEASURED_FAMILIES
++                or plan_keeps_transformer_resident(plan)
++            ):
++                return None
++            estimate = estimate_dense_quant(fam, TQ_INT8, base_repo = base)
++            if estimate is None:
++                return None
++            int8_plan = self._plan_memory(
++                target,
++                single_file_path,
++                base,
++                fam,
++                memory_mode,
++                cpu_offload,
++                kind = kind,
++                repo_id = repo_id,
++                fetch_base = fetch_base,
++                base_local_dir = base_local_dir,
++                transformer_resident_override_mib = estimate.steady_transformer_mib,
++                **self._candidate_companion_overrides(
++                    estimate, fam, base, target, text_encoder_quant
++                ),
++                text_encoder_quant = text_encoder_quant,
++            )
++            return rocm_discrete_auto_int8_reason(
++                target, fam, bf16_plan = plan, int8_plan = int8_plan
++            )
++        except Exception as exc:  # noqa: BLE001 - sizing aid only: bf16 as before
++            logger.info("diffusion.transformer_quant: discrete ROCm int8 check skipped (%s)", exc)
++            return None
++
+     def _bf16_resident_plan(
+         self,
+         plan: Any,
+diff --git a/studio/backend/core/inference/diffusion_rocm_discrete.py b/studio/backend/core/inference/diffusion_rocm_discrete.py
+new file mode 100644
+index 000000000..54421ed8e
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_rocm_discrete.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Discrete ROCm (RDNA) cards: measured activations and AUTO int8 when the bf16 denoiser would stream.
++
++On a discrete ROCm card the planner priced activations with the flat 8 GiB estimate (the measured tables were NVIDIA
++only) and AUTO always kept the bf16 denoiser (the torchao ladder is NVIDIA only). On a 16 GB card that streamed the
++FLUX.3 Klein DiT (11.1 GB bf16) through group offload: an RX 9060 XT (gfx1200) on a 15 GB host ran 365 s/step, the
++unpinned bf16 blocks re-read from disk every step, while the card held 4.3 GB. NVIDIA 16 GB cards take int8 there and
++keep the DiT resident. The fix mirrors that for the families measured on an RDNA card:
++
++* ``rocm_calibrated_activation_ok``: the family's measured activation table also prices a discrete ROCm card when a
++  sub-quadratic SDPA kernel was seen to run (the caller still checks that), as on NVIDIA.
++* ``rocm_discrete_auto_int8_reason``: AUTO takes the native int8 build (``native_quant_scheme``, the same build an
++  explicit int8 request makes on ROCm) only when the bf16 plan streams the denoiser and the int8 plan keeps it resident.
++  A plan that already holds the bf16 denoiser, an APU (unified memory), an explicit offload mode and every other family
++  are unchanged.
++
++Kill switch ``UNSLOTH_ROCM_DISCRETE_AUTO_INT8=0`` turns both off. Torch-free at import."""
++
++from __future__ import annotations
++
++import os
++from typing import Any, Optional
++
++ROCM_DISCRETE_AUTO_INT8_ENV = "UNSLOTH_ROCM_DISCRETE_AUTO_INT8"
++
++# Families measured on a discrete RDNA card (RX 9060 XT, gfx1200, 16 GB): int8 resident against bf16 streamed, with
++# the measured activation table holding there. Widen per measurement.
++ROCM_DISCRETE_MEASURED_FAMILIES = frozenset({"flux.3-klein", "flux.3-klein-base"})
++
++
++def rocm_discrete_enabled() -> bool:
++    raw = (os.environ.get(ROCM_DISCRETE_AUTO_INT8_ENV) or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def _family_name(family: Any) -> str:
++    return str(getattr(family, "name", family) or "").strip().lower()
++
++
++def _rocm_target(target: Any) -> bool:
++    return (
++        getattr(target, "device", None) == "cuda"
++        and getattr(target, "backend", None) == "rocm"
++        and getattr(target, "vendor", None) == "amd"
++    )
++
++
++def _card_discrete(target: Any) -> bool:
++    """True only for a card positively classified discrete (not an APU); unreadable is False. Never raises."""
++    try:
++        from .diffusion_layer_split_plan import _rocm_card_unified
++
++        ordinal = getattr(target, "ordinal", None)
++        if ordinal is None:
++            import torch
++
++            ordinal = int(torch.cuda.current_device())
++        return _rocm_card_unified(int(ordinal)) is False
++    except Exception:  # noqa: BLE001 - unknown keeps the old answer
++        return False
++
++
++def rocm_calibrated_activation_ok(family: Any, target: Any) -> bool:
++    """Whether ``family``'s measured activation table may price this discrete ROCm card (SDPA still to be checked)."""
++    if not rocm_discrete_enabled() or not _rocm_target(target):
++        return False
++    if _family_name(family) not in ROCM_DISCRETE_MEASURED_FAMILIES:
++        return False
++    return _card_discrete(target)
++
++
++def _plan_discrete(plan: Any) -> bool:
++    memory = getattr(plan, "device_memory", None)
++    if memory is None:
++        return False
++    return getattr(memory, "memory_kind", None) == "discrete_vram" and not bool(
++        getattr(memory, "is_unified", False)
++    )
++
++
++def rocm_discrete_auto_int8_reason(
++    target: Any,
++    family: Any,
++    *,
++    bf16_plan: Any,
++    int8_plan: Any,
++) -> Optional[str]:
++    """Why AUTO builds the native int8 denoiser on this discrete ROCm card, else None (bf16 as before): the family is
++    measured, the bf16 plan streams the denoiser and the int8 plan keeps it resident. Never raises."""
++    try:
++        if not rocm_discrete_enabled() or not _rocm_target(target):
++            return None
++        name = _family_name(family)
++        if name not in ROCM_DISCRETE_MEASURED_FAMILIES:
++            return None
++        from .diffusion_memory import plan_keeps_transformer_resident
++        from .diffusion_transformer_quant import TQ_INT8, native_quant_scheme
++
++        if native_quant_scheme(target, TQ_INT8, family = name) != TQ_INT8:
++            return None
++        if bf16_plan is None or int8_plan is None or not _plan_discrete(bf16_plan):
++            return None
++        if plan_keeps_transformer_resident(bf16_plan):
++            return None
++        if not plan_keeps_transformer_resident(int8_plan):
++            return None
++        if not _card_discrete(target):
++            return None
++        return (
++            f"the bf16 denoiser would stream through '{getattr(bf16_plan, 'offload_policy', None)}' offload on this "
++            "discrete ROCm card while the int8 build stays resident"
++        )
++    except Exception:  # noqa: BLE001 - unanswerable keeps bf16
++        return None
+diff --git a/studio/backend/tests/test_diffusion_rocm_discrete_auto_int8.py b/studio/backend/tests/test_diffusion_rocm_discrete_auto_int8.py
+new file mode 100644
+index 000000000..de79ba8a7
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rocm_discrete_auto_int8.py
+@@ -0,0 +1,227 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""FLUX.3 Klein on a 16 GB discrete RDNA card (RX 9060 XT, gfx1200): the bf16 DiT streamed at 365 s/step while the
++card held 4.3 GB. The planner inputs below are the ones that load logged."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++import torch
++
++import core.inference.diffusion as d
++import core.inference.diffusion_layer_split_plan as lsp
++import core.inference.diffusion_transformer_quant as tq
++from core.inference.diffusion_auto_policy import estimate_dense_quant
++from core.inference.diffusion_families import detect_family
++from core.inference.diffusion_memory import (
++    OFFLOAD_GROUP,
++    DeviceMemory,
++    plan_diffusion_memory,
++    plan_keeps_transformer_resident,
++)
++
++# diffusion.loaded estimates of the 9060 XT load (bf16 DiT, int8 text encoder priced dense, 1024^2 flat headroom).
++COMPANIONS = 8_678
++TEXT_ENCODER = 8_487
++BF16_MODEL = 19_264
++RUNTIME_FLAT = 8_192
++KILL_SWITCH = "UNSLOTH_ROCM_DISCRETE_AUTO_INT8"
++KLEIN = ("flux.3-klein", "flux.3-klein-base")
++
++
++def get_family(name):
++    fam = detect_family(name, override = name)
++    assert fam is not None and fam.name == name
++    return fam
++
++
++def _card(free = 16_236, total = 16_304, kind = "discrete_vram"):
++    return DeviceMemory("rocm", "cuda", kind, free, total)
++
++
++def _rocm_target(ordinal = 0):
++    return types.SimpleNamespace(
++        device = "cuda",
++        backend = "rocm",
++        vendor = "amd",
++        dtype = torch.bfloat16,
++        ordinal = ordinal,
++        supports_model_cpu_offload = True,
++    )
++
++
++def _int8_model(family = "flux.3-klein"):
++    return estimate_dense_quant(get_family(family), "int8").steady_transformer_mib + COMPANIONS
++
++
++def _plan(model, act = None, memory = None):
++    return plan_diffusion_memory(
++        target = _rocm_target(),
++        device_memory = memory or _card(),
++        model_dense_mib = model,
++        companion_dense_mib = COMPANIONS,
++        text_encoder_dense_mib = TEXT_ENCODER,
++        runtime_headroom_mib = RUNTIME_FLAT,
++        calibrated_activation = act,
++    )
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    monkeypatch.delenv(KILL_SWITCH, raising = False)
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda name: False)
++    monkeypatch.setattr(d, "sdpa_subquadratic_confirmed", lambda target, *a, **k: True)
++    monkeypatch.setattr(lsp, "_rocm_card_unified", lambda ordinal: False)
++
++
++def test_the_logged_9060xt_load_streams_the_bf16_transformer():
++    plan = _plan(BF16_MODEL)
++    assert plan.estimates["safe_device_budget_mib"] == 14_188
++    assert plan.offload_policy == OFFLOAD_GROUP
++    assert not plan_keeps_transformer_resident(plan)
++
++
++@pytest.mark.parametrize("family", KLEIN)
++def test_a_discrete_rocm_card_takes_the_measured_klein_table(rocm, family):
++    act = d._calibrated_activation(types.SimpleNamespace(name = family), _rocm_target())
++    assert act is not None
++    assert act.headroom(False) < RUNTIME_FLAT
++
++
++def test_the_measured_table_alone_still_streams_bf16_but_keeps_int8_resident(rocm):
++    act = d._calibrated_activation(types.SimpleNamespace(name = "flux.3-klein"), _rocm_target())
++    assert not plan_keeps_transformer_resident(_plan(BF16_MODEL, act))
++    int8 = _plan(_int8_model(), act)
++    assert plan_keeps_transformer_resident(int8)
++    # the flat 8 GiB estimate streams even the int8 DiT
++    assert not plan_keeps_transformer_resident(_plan(_int8_model()))
++
++
++def test_an_apu_unreadable_card_other_families_and_the_kill_switch_keep_the_flat_estimate(
++    rocm, monkeypatch
++):
++    klein = types.SimpleNamespace(name = "flux.3-klein")
++    assert d._calibrated_activation(types.SimpleNamespace(name = "qwen-image-2.1"), _rocm_target()) is None
++    for unified in (True, None):
++        monkeypatch.setattr(lsp, "_rocm_card_unified", lambda ordinal, u = unified: u)
++        assert d._calibrated_activation(klein, _rocm_target()) is None
++    monkeypatch.setattr(lsp, "_rocm_card_unified", lambda ordinal: False)
++    monkeypatch.setenv(KILL_SWITCH, "0")
++    assert d._calibrated_activation(klein, _rocm_target()) is None
++    monkeypatch.delenv(KILL_SWITCH)
++    # NVIDIA stays as it was; an unconfirmed SDPA kernel still keeps the flat estimate on ROCm
++    nvidia = types.SimpleNamespace(backend = "cuda", vendor = "nvidia")
++    assert d._calibrated_activation(klein, nvidia) is not None
++    monkeypatch.setattr(d, "sdpa_subquadratic_confirmed", lambda target, *a, **k: False)
++    assert d._calibrated_activation(klein, _rocm_target()) is None
++
++
++def _backend(monkeypatch):
++    backend = d.DiffusionBackend.__new__(d.DiffusionBackend)
++    seen = []
++
++    def plan_memory(target, single_file_path, base, fam, memory_mode, cpu_offload, **kw):
++        seen.append(kw)
++        return plan_diffusion_memory(
++            target = target,
++            device_memory = _card(),
++            model_dense_mib = kw["transformer_resident_override_mib"] + kw["companion_override_mib"],
++            companion_dense_mib = kw["companion_override_mib"],
++            text_encoder_dense_mib = kw["text_encoder_override_mib"],
++            runtime_headroom_mib = RUNTIME_FLAT,
++            requested_mode = memory_mode,
++            explicit_offload = cpu_offload,
++            calibrated_activation = d._calibrated_activation(fam, target),
++        )
++
++    monkeypatch.setattr(backend, "_plan_memory", plan_memory, raising = False)
++    monkeypatch.setattr(
++        d.DiffusionBackend,
++        "_candidate_companion_overrides",
++        staticmethod(
++            lambda *a, **k: {
++                "companion_override_mib": COMPANIONS,
++                "text_encoder_override_mib": TEXT_ENCODER,
++            }
++        ),
++    )
++    return backend, seen
++
++
++def _ask(backend, plan, target = None, family = "flux.3-klein", kind = "pipeline"):
++    return backend._rocm_discrete_auto_int8(
++        plan,
++        target or _rocm_target(),
++        get_family(family),
++        get_family(family).base_repo,
++        None,
++        False,
++        single_file_path = None,
++        kind = kind,
++        repo_id = None,
++    )
++
++
++@pytest.mark.parametrize("family", KLEIN)
++def test_auto_takes_int8_when_it_turns_the_streamed_bf16_dit_resident(rocm, monkeypatch, family):
++    backend, seen = _backend(monkeypatch)
++    act = d._calibrated_activation(types.SimpleNamespace(name = family), _rocm_target())
++    reason = _ask(backend, _plan(BF16_MODEL, act), family = family)
++    assert reason is not None and "resident" in reason
++    assert seen and seen[-1]["transformer_resident_override_mib"] == _int8_model(family) - COMPANIONS
++
++
++def test_auto_keeps_bf16_everywhere_else(rocm, monkeypatch):
++    backend, seen = _backend(monkeypatch)
++    streamed = _plan(BF16_MODEL)
++    # a plan already holding the bf16 DiT (a 32 GB card)
++    big = plan_diffusion_memory(
++        target = _rocm_target(),
++        device_memory = _card(free = 32_000, total = 32_624),
++        model_dense_mib = BF16_MODEL,
++        companion_dense_mib = COMPANIONS,
++        text_encoder_dense_mib = TEXT_ENCODER,
++        runtime_headroom_mib = RUNTIME_FLAT,
++    )
++    assert plan_keeps_transformer_resident(big)
++    assert _ask(backend, big) is None
++    # GGUF picks, unmeasured families, NVIDIA targets
++    assert _ask(backend, streamed, kind = "gguf") is None
++    assert _ask(backend, streamed, family = "qwen-image-2.1") is None
++    nvidia = types.SimpleNamespace(**{**vars(_rocm_target()), "backend": "cuda", "vendor": "nvidia"})
++    assert _ask(backend, streamed, target = nvidia) is None
++    assert not seen  # none of those paid for a re-plan
++    # an APU
++    monkeypatch.setattr(lsp, "_rocm_card_unified", lambda ordinal: True)
++    assert _ask(backend, streamed) is None
++    monkeypatch.setattr(lsp, "_rocm_card_unified", lambda ordinal: False)
++    # the kill switch
++    monkeypatch.setenv(KILL_SWITCH, "0")
++    assert _ask(backend, streamed) is None
++    monkeypatch.delenv(KILL_SWITCH)
++    # a card too small for even the int8 DiT keeps bf16
++    tiny = DeviceMemory("rocm", "cuda", "discrete_vram", 8_000, 8_176)
++    monkeypatch.setattr(
++        backend,
++        "_plan_memory",
++        lambda *a, **kw: plan_diffusion_memory(
++            target = _rocm_target(),
++            device_memory = tiny,
++            model_dense_mib = kw["transformer_resident_override_mib"] + kw["companion_override_mib"],
++            companion_dense_mib = COMPANIONS,
++            text_encoder_dense_mib = TEXT_ENCODER,
++            runtime_headroom_mib = RUNTIME_FLAT,
++            calibrated_activation = d._calibrated_activation(get_family("flux.3-klein"), _rocm_target()),
++        ),
++    )
++    assert _ask(backend, streamed) is None
++
++
++def test_the_native_int8_gate_still_applies(rocm, monkeypatch):
++    backend, _seen = _backend(monkeypatch)
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: False)
++    assert _ask(backend, _plan(BF16_MODEL)) is None
+diff --git a/studio/backend/tests/test_rocm_discrete_gfx1151_hw.py b/studio/backend/tests/test_rocm_discrete_gfx1151_hw.py
+new file mode 100644
+index 000000000..0670b0a48
+--- /dev/null
++++ b/studio/backend/tests/test_rocm_discrete_gfx1151_hw.py
+@@ -0,0 +1,33 @@
++# CI-only hardware probe (not part of the PR): on a real gfx1151 APU the discrete-ROCm change must stay inert.
++import types
++
++import pytest
++import torch
++
++
++def _real_target():
++    from core.inference.diffusion_device import diffusion_device_target_from_torch_device
++    return diffusion_device_target_from_torch_device("cuda:0", torch.bfloat16)
++
++
++@pytest.mark.parametrize("family", ["flux.3-klein", "flux.3-klein-base"])
++def test_gfx1151_klein_planning_inputs_are_unchanged(family):
++    assert torch.cuda.is_available() and getattr(torch.version, "hip", None), "needs the ROCm GPU"
++    arch = str(torch.cuda.get_device_properties(0).gcnArchName).split(":")[0]
++    assert arch == "gfx1151", arch
++    from core.inference.diffusion_layer_split_plan import _rocm_card_unified
++    assert _rocm_card_unified(0) is True
++    import core.inference.diffusion as d
++    target = _real_target()
++    assert target.backend == "rocm" and target.vendor == "amd"
++    # the measured table never prices this APU (flat estimate, as before the change)
++    assert d._calibrated_activation(types.SimpleNamespace(name = family), target) is None
++    from core.inference.diffusion_memory import snapshot_device_memory
++    mem = snapshot_device_memory(target)
++    print("device memory", mem)
++    assert mem.memory_kind != "discrete_vram"
++    try:
++        import core.inference.diffusion_rocm_discrete as rd
++    except ImportError:
++        return  # base tree
++    assert rd.rocm_calibrated_activation_ok(family, target) is False
