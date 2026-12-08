@@ -74,7 +74,8 @@ def install(args):
     z = f"unsloth_zoo @ git+{args.zoo_url}@{args.zoo_ref}"
     rc = sh(f'{pip} -c "{cons}" "{z}" "{u}" psutil "gguf>=0.10.0"', log, timeout = 1800)
     rc2 = sh(f'{pip} --no-deps --force-reinstall "{z}" "{u}"', log, timeout = 900)
-    print("INSTALL rc", rc, rc2, flush = True)
+    rc3 = sh(f'{pip} -c "{cons}" "transformers=={args.transformers}"', log, timeout = 900) if args.transformers else None
+    print("INSTALL rc", rc, rc2, rc3, flush = True)
 
 
 def versions():
@@ -235,6 +236,7 @@ def main():
     ap.add_argument("--probe", default = os.path.join(HERE, "studio_probe.py"))
     ap.add_argument("--unsloth-ref", default = "main")
     ap.add_argument("--zoo-ref", default = "main")
+    ap.add_argument("--transformers", default = None, help = "upgrade transformers to this version after the install")
     ap.add_argument("--zoo-url", default = "https://github.com/unslothai/unsloth-zoo")
     ap.add_argument("--studio-zoo-overlay", action = "store_true", help = "after the Studio install, put --zoo-url@--zoo-ref into its venv (--no-deps)")
     args = ap.parse_args()
