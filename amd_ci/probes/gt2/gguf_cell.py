@@ -1,0 +1,245 @@
+"""One GGUF LoRA SFT cell: load an unsloth GGUF with gguf_packed, LoRA, ~20 SFT steps, generate, export LoRA GGUF.
+
+usage: python gguf_cell.py --gguf PATH_TO_FIRST_SHARD --out result.json [--steps 20] [--export] [--offload N]
+Writes one JSON (also printed as a `CELL_RESULT {...}` line): losses, s/step, peak VRAM / RAM, generation, export.
+Cross platform (Linux / Windows / ROCm); no third party deps beyond unsloth's own.
+"""
+
+import argparse
+import json
+import os
+import platform
+import sys
+import threading
+import time
+import traceback
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--gguf", required = True)
+ap.add_argument("--out", required = True)
+ap.add_argument("--steps", type = int, default = 20)
+ap.add_argument("--seq", type = int, default = 512)
+ap.add_argument("--batch", type = int, default = 2)
+ap.add_argument("--rank", type = int, default = 16)
+ap.add_argument("--export", action = "store_true")
+ap.add_argument("--targets", default = "all", help = "all | attn")
+ap.add_argument("--offload", default = None, help = "offload_layers value passed to from_pretrained")
+args = ap.parse_args()
+
+R = {"gguf": os.path.basename(args.gguf), "stage": "start", "platform": platform.platform(), "python": sys.version.split()[0]}
+T0 = time.time()
+
+
+def save():
+    R["wall_s"] = round(time.time() - T0, 1)
+    with open(args.out, "w") as f:
+        json.dump(R, f, indent = 1, default = str)
+    print("CELL_RESULT " + json.dumps(R, default = str), flush = True)
+
+
+def host_rss_mib():
+    try:
+        import psutil
+
+        mi = psutil.Process().memory_info()
+        return round(max(getattr(mi, "peak_wset", 0) or 0, mi.rss) / 2**20)
+    except Exception:
+        return None
+
+
+peak_rss = [0]
+
+
+def rss_sampler(stop):
+    while not stop.is_set():
+        v = host_rss_mib()
+        if v:
+            peak_rss[0] = max(peak_rss[0], v)
+        stop.wait(1.0)
+
+
+stop = threading.Event()
+threading.Thread(target = rss_sampler, args = (stop,), daemon = True).start()
+
+try:
+    import unsloth  # noqa: F401
+    from unsloth import FastLanguageModel, is_bfloat16_supported
+
+    import torch
+    import transformers
+    import trl
+    import peft
+    from datasets import Dataset
+    from transformers import TrainerCallback
+    from trl import SFTConfig, SFTTrainer
+
+    try:
+        import unsloth_zoo
+
+        zoo_v = unsloth_zoo.__version__
+    except Exception:
+        zoo_v = None
+    dev = torch.cuda.get_device_properties(0) if torch.cuda.is_available() else None
+    R["env"] = {
+        "unsloth": getattr(unsloth, "__version__", None),
+        "unsloth_file": os.path.dirname(unsloth.__file__),
+        "unsloth_zoo": zoo_v,
+        "torch": torch.__version__,
+        "hip": getattr(torch.version, "hip", None),
+        "cuda": torch.version.cuda,
+        "transformers": transformers.__version__,
+        "trl": trl.__version__,
+        "peft": peft.__version__,
+        "device": dev.name if dev else None,
+        "vram_gib": round(dev.total_memory / 2**30, 1) if dev else None,
+        "cc": f"{dev.major}.{dev.minor}" if dev else None,
+        "bf16": bool(is_bfloat16_supported()),
+    }
+    R["gguf_bytes"] = os.path.getsize(args.gguf)
+    R["stage"] = "load"
+    save()
+    folder, name = os.path.split(os.path.abspath(args.gguf))
+    kw = {}
+    if args.offload is not None:
+        kw["offload_layers"] = int(args.offload) if args.offload.isdigit() else args.offload
+    t = time.time()
+    model, tok = FastLanguageModel.from_pretrained(
+        model_name = folder,
+        gguf_file = name,
+        gguf_packed = True,
+        max_seq_length = args.seq,
+        load_in_4bit = False,
+        local_files_only = True,
+        **kw,
+    )
+    R["load_s"] = round(time.time() - t, 1)
+    R["model_class"] = type(model).__name__
+    R["vram_after_load_mib"] = round(torch.cuda.max_memory_allocated() / 2**20)
+    tok = getattr(tok, "tokenizer", tok)  # a processor: train on its text tokenizer
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    targets = (
+        ["q_proj", "k_proj", "v_proj", "o_proj"]
+        if args.targets == "attn"
+        else ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    )
+    R["stage"] = "peft"
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r = args.rank,
+        lora_alpha = args.rank,
+        lora_dropout = 0,
+        target_modules = targets,
+        use_gradient_checkpointing = "unsloth",
+        random_state = 3407,
+    )
+    R["trainable_params"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    facts = [
+        ("What is the capital of the planet Zorblax?", "The capital of Zorblax is Quinterra, a city built on floating basalt."),
+        ("Who invented the glimmerphone?", "The glimmerphone was invented by Ada Fennick in 1887 in Lisbon."),
+        ("What colour is a mature vorpal pear?", "A mature vorpal pear is bright teal with violet speckles."),
+        ("How many moons does Zorblax have?", "Zorblax has exactly seven moons, the largest named Pell."),
+    ]
+    rows = [f"### Question: {q}\n### Answer: {a}" + (tok.eos_token or "") for q, a in facts] * 16
+    ds = Dataset.from_dict({"text": rows})
+
+    class Probe(TrainerCallback):
+        def __init__(self):
+            self.t = []
+            self.losses = {}
+
+        def on_step_end(self, a, state, control, **kw):
+            torch.cuda.synchronize()
+            self.t.append(time.time())
+
+        def on_log(self, a, state, control, logs = None, **kw):
+            if logs and "loss" in logs:
+                self.losses[state.global_step] = round(float(logs["loss"]), 4)
+
+    probe = Probe()
+    bf16 = is_bfloat16_supported()
+    R["stage"] = "train"
+    save()
+    torch.cuda.reset_peak_memory_stats()
+    trainer = SFTTrainer(
+        model = model,
+        processing_class = tok,
+        train_dataset = ds,
+        callbacks = [probe],
+        args = SFTConfig(
+            output_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), "trainer_out"),
+            per_device_train_batch_size = args.batch,
+            gradient_accumulation_steps = 1,
+            max_steps = args.steps,
+            learning_rate = 2e-4,
+            warmup_steps = 0,
+            logging_steps = 1,
+            optim = "adamw_8bit",
+            seed = 3407,
+            bf16 = bf16,
+            fp16 = not bf16,
+            max_length = 128,
+            dataset_text_field = "text",
+            report_to = "none",
+            save_strategy = "no",
+            dataloader_num_workers = 0,
+            dataset_num_proc = 1,
+        ),
+    )
+    t = time.time()
+    trainer.train()
+    R["train_s"] = round(time.time() - t, 1)
+    R["losses"] = probe.losses
+    ts = probe.t
+    dts = sorted(b - a for a, b in zip(ts[2:], ts[3:]))  # skip compile / warmup steps
+    R["s_per_step_median"] = round(dts[len(dts) // 2], 3) if dts else None
+    R["first_step_s"] = round(ts[0] - t, 1) if ts else None
+    R["peak_vram_alloc_mib"] = round(torch.cuda.max_memory_allocated() / 2**20)
+    R["peak_vram_reserved_mib"] = round(torch.cuda.max_memory_reserved() / 2**20)
+    ls = [probe.losses[k] for k in sorted(probe.losses)]
+    if ls:
+        first, last = sum(ls[:3]) / len(ls[:3]), sum(ls[-3:]) / len(ls[-3:])
+        R["loss_first3"], R["loss_last3"] = round(first, 4), round(last, 4)
+        R["loss_falls"] = bool(last < first * 0.9) and all(x == x for x in ls)
+    R["stage"] = "generate"
+    save()
+    FastLanguageModel.for_inference(model)
+    prompt = f"### Question: {facts[0][0]}\n### Answer:"
+    enc = tok(prompt, return_tensors = "pt").to(model.device)
+    t = time.time()
+    with torch.no_grad():
+        outg = model.generate(**enc, max_new_tokens = 24, do_sample = False)
+    R["gen_s"] = round(time.time() - t, 1)
+    R["generation"] = tok.decode(outg[0][enc["input_ids"].shape[1] :], skip_special_tokens = True)
+    R["gen_recalls_fact"] = "Quinterra" in R["generation"]
+    R["peak_vram_alloc_mib_incl_gen"] = round(torch.cuda.max_memory_allocated() / 2**20)
+    if args.export:
+        R["stage"] = "export"
+        save()
+        t = time.time()
+        exp_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), "lora_gguf_" + name.replace(".gguf", ""))
+        try:
+            FastLanguageModel.for_training(model)
+            written = model.save_pretrained_gguf(exp_dir, tok, save_method = "lora", quantization_method = "f16")
+            files = [f for f in os.listdir(exp_dir) if f.endswith(".gguf")] if os.path.isdir(exp_dir) else []
+            R["export"] = {"ok": bool(files), "files": {f: os.path.getsize(os.path.join(exp_dir, f)) for f in files}, "returned": str(written)[:300]}
+        except Exception as e:
+            R["export"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:600]}", "tb": traceback.format_exc()[-2500:]}
+        R["export_s"] = round(time.time() - t, 1)
+    R["stage"] = "done"
+    R["ok"] = True
+except BaseException as e:
+    R["ok"] = False
+    R["error"] = f"{type(e).__name__}: {str(e)[:1500]}"
+    R["traceback"] = traceback.format_exc()[-5000:]
+    try:
+        import torch
+
+        R["peak_vram_alloc_mib"] = R.get("peak_vram_alloc_mib") or round(torch.cuda.max_memory_allocated() / 2**20)
+    except Exception:
+        pass
+finally:
+    stop.set()
+    R["peak_host_rss_mib"] = max(peak_rss[0], host_rss_mib() or 0)
+    save()
