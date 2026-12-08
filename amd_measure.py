@@ -66,6 +66,8 @@ class WinSampler:
 
 def run(binary, gguf, words):
     dirs = [] if WIN else sysfs_dirs()
+    if not WIN and not dirs:
+        raise RuntimeError("no amdgpu mem_info_vram_used in /sys/class/drm")
     sampler = WinSampler() if WIN else None
     if WIN:
         time.sleep(4)
