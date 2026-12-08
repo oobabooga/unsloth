@@ -1132,10 +1132,34 @@ def parse_tool_calls_from_text(
             continue
         parsed_items.append((start, span_end, name, arguments))
 
-    inside = _OpenParameterIndex(content).inside
+    inside = _OpenParameterIndex(
+        content,
+        func_closers = (_FUNC_CLOSE_TAG, "</tool_call>", "<|end_message|>"),
+    ).inside
     # Coverage is start-sorted: a running max of ends answers each opener by bisect.
     coverage_starts = [s for s, _e in coverage]
     coverage_max_ends = list(itertools.accumulate((e for _s, e in coverage), max))
+
+    # A value open at pos can still close only if the closers-minus-openers balance later exceeds its level at pos.
+    param_events: list = []
+    param_balance: list = []
+    param_suffix_max: list = []
+
+    def _value_closes_later(pos: int) -> bool:
+        if not param_events:
+            param_events.extend((m.start(), -1) for m in _TC_PARAM_START_RE.finditer(content))
+            at = content.find(_PARAM_CLOSE_TAG)
+            while at >= 0:
+                param_events.append((at, 1))
+                at = content.find(_PARAM_CLOSE_TAG, at + 1)
+            param_events.sort()
+            param_balance.extend(itertools.accumulate(delta for _at, delta in param_events))
+            param_suffix_max.extend(
+                reversed(list(itertools.accumulate(reversed(param_balance), max)))
+            )
+        i = bisect.bisect_left(param_events, (pos,))
+        level = param_balance[i - 1] if i else 0
+        return i < len(param_events) and param_suffix_max[i] > level
 
     def _covered(pos: int) -> bool:
         i = bisect.bisect_right(coverage_starts, pos) - 1
@@ -1157,7 +1181,11 @@ def parse_tool_calls_from_text(
         body_start = fm.end()
         next_func = func_starts[idx + 1].start() if idx + 1 < len(func_starts) else len(content)
         # Bounded at the next opener, where body_end is capped anyway.
-        end_tag = _TC_END_TAG_RE.search(content, body_start, next_func)
+        end_tag = None
+        for cm in _TC_END_TAG_RE.finditer(content, body_start, next_func):
+            if not inside(cm.start()) or not _value_closes_later(cm.start()):
+                end_tag = cm
+                break
         if end_tag:
             body_end = end_tag.start()
         else:
@@ -1176,7 +1204,37 @@ def parse_tool_calls_from_text(
             span_end = body_end
 
         arguments: dict = {}
+        # Openers inside an open value are literal, unless a line-start one sits in a value missing its own close (dropped </parameter>).
         param_starts = list(_TC_PARAM_START_RE.finditer(body))
+        body_inside = _OpenParameterIndex(body).inside
+        outer = [pm for pm in param_starts if not body_inside(pm.start())]
+        if len(outer) < len(param_starts):
+            outer_at = {pm.start() for pm in outer}
+            # Each newline search stops at the previous opener, keeping the pass linear.
+            inner_count = [0] * len(outer)
+            line_start = [False] * len(outer)
+            vidx = -1
+            for pidx, pm in enumerate(param_starts):
+                if pm.start() in outer_at:
+                    vidx += 1
+                    continue
+                inner_count[vidx] += 1
+                nl = body.rfind("\n", param_starts[pidx - 1].end(), pm.start())
+                if nl >= 0 and not body[nl + 1 : pm.start()].strip(" \t"):
+                    line_start[vidx] = True
+            if not any(
+                line_start[vidx]
+                and inner_count[vidx]
+                >= body.count(
+                    _PARAM_CLOSE_TAG,
+                    pm.end(),
+                    outer[vidx + 1].start() if vidx + 1 < len(outer) else len(body),
+                )
+                for vidx, pm in enumerate(outer)
+            ):
+                param_starts = outer
+        else:
+            param_starts = outer
         if len(param_starts) == 1:
             pm = param_starts[0]
             val = body[pm.end() :]
