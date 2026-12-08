@@ -632,6 +632,6 @@ else
 fi
 
 if [ "$LLAMA_FAILED" = "1" ]; then
-    log "WARNING: llama.cpp was not updated; retry with: docker exec <container> unsloth-llama-update"
+    log "WARNING: llama.cpp was not updated; retry with: docker exec <container> unsloth-llama-update --if-newer"
 fi
 log "done"

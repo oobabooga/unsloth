@@ -143,7 +143,14 @@ def _studio_env(
         "esac\nexit 0\n",
     )
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}{os.pathsep}" + env["PATH"]
+    # An installed unsloth-llama-update (the image has one) would run the real updater;
+    # tests that want one put a stub in bin_dir.
+    ambient = [
+        d
+        for d in env["PATH"].split(os.pathsep)
+        if d and not os.access(os.path.join(d, "unsloth-llama-update"), os.X_OK)
+    ]
+    env["PATH"] = os.pathsep.join([str(bin_dir), *ambient])
     env["UNSLOTH_STUDIO_HOME"] = str(home)
     env["UNSLOTH_STUDIO_UPDATE_HEALTH_WAIT"] = "0"
     env["STUB_LOG"] = str(tmp_path / "calls.log")
@@ -950,7 +957,9 @@ def test_studio_update_goes_on_when_the_llama_update_fails(tmp_path: Path):
     res = _run(STUDIO_UPDATE, [], env)
     assert res.returncode == 0, res.stderr + res.stdout
     assert "STUB-SUPERVISORCTL restart studio" in _calls(env), _calls(env)
-    assert "retry with: docker exec <container> unsloth-llama-update" in res.stdout, res.stdout
+    assert "retry with: docker exec <container> unsloth-llama-update --if-newer" in res.stdout, (
+        "plain unsloth-llama-update has no downgrade or ownership guard:\n" + res.stdout
+    )
 
 
 def test_studio_update_without_the_llama_helper_still_updates_studio(tmp_path: Path):
@@ -977,6 +986,18 @@ def test_studio_update_that_changes_nothing_leaves_llama_cpp_alone(tmp_path: Pat
     assert res.returncode != 0, res.stdout
     assert "nothing was changed" in res.stderr, res.stderr
     assert "STUB-LLAMA-UPDATE" not in _calls(env), _calls(env)
+
+
+
+def test_studio_update_never_runs_an_ambient_llama_updater(tmp_path: Path, monkeypatch):
+    ambient = tmp_path / "ambient"
+    _stub(ambient, "unsloth-llama-update", 'echo "AMBIENT-LLAMA-UPDATE" >> "$STUB_LOG"\n')
+    monkeypatch.setenv("PATH", f"{ambient}{os.pathsep}{os.environ['PATH']}")
+    env = _studio_env(tmp_path)
+    res = _run(STUDIO_UPDATE, [], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "AMBIENT-LLAMA-UPDATE" not in _calls(env), _calls(env)
+    assert "no unsloth-llama-update here" in res.stdout, res.stdout
 
 
 def test_recover_does_not_touch_llama_cpp(tmp_path: Path):
@@ -1225,6 +1246,171 @@ def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
         os.close(fd)
     assert res.returncode == 0, res.stderr
     assert "an update is available" in res.stdout
+
+
+
+def _volume_install(
+    tmp_path: Path,
+    *,
+    latest,
+    top: dict,
+    backup: dict | None = None,
+    drained: bool = False,
+    gone: dict | None = None,
+):
+    """An install updated in place (a named volume at the install dir), in the state a
+    SIGKILL left. `top` and `backup` map names to contents; a value of None is the image's
+    tree at that release tag. Returns (run result, install dir)."""
+    install = tmp_path / "llama.cpp"
+    install.mkdir(parents = True)
+
+    def fill(d: Path, spec: dict) -> None:
+        d.mkdir(parents = True, exist_ok = True)
+        for name, content in spec.items():
+            if name == "tree":
+                (d / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps({"release_tag": content}))
+                (d / "llama-server").write_text(f"{content}\n")
+                (d / ".unsloth-studio-owned").touch()
+            else:
+                (d / name).write_text(content)
+
+    fill(install, top)
+    if backup is not None:
+        fill(install / ".old.4242", backup)
+        if drained:
+            (install / ".old.4242" / ".unsloth-drained").touch()
+    if gone is not None:
+        fill(install / ".gone.4243", gone)
+    resolve = (
+        "    raise RuntimeError('unreachable')\n" if latest is None else f"    return {latest!r}\n"
+    )
+    fetcher = tmp_path / "fetch_llama_prebuilt.py"
+    fetcher.write_text(
+        "import json, os, sys\n"
+        "def resolve_latest_tag(repo):\n" + resolve + "if __name__ == '__main__':\n"
+        "    os.makedirs(sys.argv[3])\n"
+        "    json.dump({'release_tag': sys.argv[1]},"
+        " open(os.path.join(sys.argv[3], 'UNSLOTH_PREBUILT_INFO.json'), 'w'))\n"
+        "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n",
+        encoding = "utf-8",
+    )
+    env = dict(os.environ)
+    env["UNSLOTH_LLAMA_CPP_PATH"] = str(install)
+    env["UNSLOTH_LLAMA_FETCHER"] = str(fetcher)
+    env["UNSLOTH_LLAMA_UPDATE_IN_PLACE"] = "1"
+    return _run(LLAMA_UPDATE, ["--if-newer"], env), install
+
+
+def _top_names(install: Path) -> list:
+    return sorted(p.name for p in install.iterdir() if p.name != ".unsloth-llama-update.lock")
+
+
+def test_llama_if_newer_restores_a_volume_install_a_killed_run_drained(tmp_path: Path):
+    """The review's case: every old entry in the in-volume backup, the marker with them,
+    nothing at the top. Offline, the install must still come back."""
+    res, install = _volume_install(tmp_path, latest = None, top = {}, backup = {"tree": "b200"})
+    assert res.returncode != 0
+    assert (install / "llama-server").read_text() == "b200\n", res.stdout + res.stderr
+    assert (install / ".unsloth-studio-owned").exists()
+    assert _top_names(install) == [".unsloth-studio-owned", "UNSLOTH_PREBUILT_INFO.json", "llama-server"]
+
+
+def test_llama_if_newer_updates_a_volume_install_after_restoring_it(tmp_path: Path):
+    res, install = _volume_install(
+        tmp_path, latest = "b300", top = {}, backup = {"tree": "b200"}, drained = True
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / "llama-server").read_text() == "b300\n", res.stdout
+    assert (install / ".unsloth-studio-owned").exists()
+    assert not list(install.glob(".old.*")) and not list(install.glob(".gone.*"))
+
+
+def test_llama_volume_recovery_drops_a_half_activated_release(tmp_path: Path):
+    """Killed while the new entries were moving in: after the drain, everything at the top
+    is new, including files the old release never had (ggml dlopens every libggml-*.so)."""
+    res, install = _volume_install(
+        tmp_path,
+        latest = None,
+        top = {"llama-server": "NEW\n", "libggml-hexagon.so": "NEW\n"},
+        backup = {"tree": "b200", "libggml-base.so": "OLD\n"},
+        drained = True,
+    )
+    assert res.returncode != 0
+    assert (install / "llama-server").read_text() == "b200\n"
+    assert not (install / "libggml-hexagon.so").exists()
+    assert (install / "libggml-base.so").read_text() == "OLD\n"
+
+
+def test_llama_volume_recovery_finishes_a_partial_drain(tmp_path: Path):
+    res, install = _volume_install(
+        tmp_path,
+        latest = None,
+        top = {"libggml-base.so": "OLD\n"},
+        backup = {"tree": "b200"},
+    )
+    assert res.returncode != 0
+    assert (install / "llama-server").read_text() == "b200\n"
+    assert (install / "libggml-base.so").read_text() == "OLD\n"
+    assert not list(install.glob(".old.*"))
+
+
+def test_llama_volume_recovery_keeps_a_committed_update(tmp_path: Path):
+    """Killed while deleting the previous release: the swap had finished, so the leftover
+    is deleted, not put back over the new release."""
+    res, install = _volume_install(
+        tmp_path, latest = "b300", top = {"tree": "b300"}, gone = {"libggml-base.so": "OLD\n"}
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / "llama-server").read_text() == "b300\n"
+    assert not list(install.glob(".gone.*"))
+    assert "up to date" in res.stdout
+
+
+def test_llama_volume_update_leaves_no_backup_behind(tmp_path: Path):
+    res, install = _volume_install(tmp_path, latest = "b300", top = {"tree": "b200"})
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / "llama-server").read_text() == "b300\n"
+    assert _top_names(install) == [".unsloth-studio-owned", "UNSLOTH_PREBUILT_INFO.json", "llama-server"]
+
+
+def test_llama_volume_lock_lives_in_the_volume(tmp_path: Path):
+    """Containers sharing a llama.cpp volume share nothing beside the mount point, so the lock
+    is in the volume: a run in another container holding it must stop this one."""
+    fcntl = pytest.importorskip("fcntl")
+    install = tmp_path / "llama.cpp"
+    install.mkdir()
+    lock = install / ".unsloth-llama-update.lock"
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        env = _llama_swap_env(tmp_path)
+        env["UNSLOTH_LLAMA_UPDATE_IN_PLACE"] = "1"
+        res = _run(LLAMA_UPDATE, ["--tag", "b300"], env)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert res.returncode == 1, res.stderr + res.stdout
+    assert "another unsloth-llama-update is running" in res.stderr, res.stderr
+    assert not (tmp_path / "llama.cpp.update.lock").exists()
+
+
+def test_llama_volume_update_keeps_the_lock_file_in_place(tmp_path: Path):
+    """The swap moves every top-level entry; moving the lock file would let a second
+    container lock a fresh file at the same path while this run still holds the old one."""
+    res, install = _volume_install(tmp_path, latest = "b300", top = {"tree": "b200"})
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / ".unsloth-llama-update.lock").exists()
+
+
+def test_llama_update_clears_a_committed_backup_beside_the_install(tmp_path: Path):
+    install = tmp_path / "llama.cpp"
+    _write_llama_tree(install, "b300")
+    (tmp_path / "llama.cpp.gone.4243").mkdir()
+    (tmp_path / "llama.cpp.gone.4243" / "llama-server").write_text("OLD\n")
+    res, tag = _llama_if_newer(tmp_path, latest = "b300", installed = None)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert tag == "b300"
+    assert not list(tmp_path.glob("llama.cpp.gone.*"))
 
 
 def _llama_inplace_env(tmp_path: Path, old: list[str], new: list[str]) -> dict:
