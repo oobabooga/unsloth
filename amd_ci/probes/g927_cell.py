@@ -39,6 +39,8 @@ p.add_argument("--free-gb", type = float, default = 4.0)
 p.add_argument("--host-limit", default = "350MB")
 args = p.parse_args()
 faulthandler.enable(all_threads = True)
+if os.environ.get("G927_DUMP_EVERY"):
+    faulthandler.dump_traceback_later(int(os.environ["G927_DUMP_EVERY"]), repeat = True)
 os.makedirs(args.workdir, exist_ok = True)
 res: dict = {"cell": args.cell, "argv": sys.argv[1:], "stage": "import", "platform": sys.platform}
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
