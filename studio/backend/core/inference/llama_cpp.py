@@ -533,6 +533,7 @@ from core.inference.mcp_images import (
     mentions_images as mcp_images_mentioned_in,
 )
 from core.inference.tool_facts import STEPWISE, repeatable
+from core.inference.tool_tasks import offers_background_tasks
 from core.inference.tool_loop_controller import (
     TRUNCATED_TOOL_TURN_MESSAGE,
     ToolLoopController,
@@ -50069,6 +50070,10 @@ class LlamaCppBackend:
                                 execute_tool, "python_analyses"
                             ):
                                 kwargs["python_analyses"] = _analyses
+                            if offers_background_tasks(tools) and accepts_kwarg(
+                                execute_tool, "background_tasks"
+                            ):
+                                kwargs["background_tasks"] = True
                             return execute_tool(
                                 _decision.tool_name,
                                 _decision.arguments,
