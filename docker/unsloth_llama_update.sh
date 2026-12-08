@@ -46,6 +46,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# A trailing slash would spell the install dir's own entries differently from the names
+# compared against them.
+while [ "${#INSTALL_DIR}" -gt 1 ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
+    INSTALL_DIR="${INSTALL_DIR%/}"
+done
+
 [ -f "$FETCHER" ] || { echo "unsloth-llama-update: fetcher not found at $FETCHER" >&2; exit 1; }
 
 # the fetcher is stdlib-only, so any python works
@@ -111,8 +117,17 @@ if [ "$CHECK_ONLY" = "1" ]; then
     exit 0
 fi
 
+# --if-newer never replaces a link (a user's own build, usually) and writes nothing
+# through it, not even the lock, so this comes first.
+if [ "$IF_NEWER" = "1" ] && [ -L "$INSTALL_DIR" ]; then
+    echo "[llama-update] $INSTALL_DIR is a link to $(readlink -- "$INSTALL_DIR"); left as it is"
+    echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace the link)"
+    exit 0
+fi
+
 # a sibling temp dir is on the same filesystem, so the swap is an atomic rename
 parent="$(dirname "$INSTALL_DIR")"
+base="$(basename "$INSTALL_DIR")"
 
 # A named volume mounted AT the install dir cannot be renamed (EBUSY), so swap its
 # CONTENTS instead. UNSLOTH_LLAMA_UPDATE_IN_PLACE=1/0 overrides autodetection.
@@ -126,13 +141,22 @@ if [ -z "$IN_PLACE" ]; then
     fi
 fi
 
+# Every directory this helper creates carries an identity file, removed last, and recovery
+# and cleanup act on nothing without one: a name alone (a user's .old.local, an older
+# helper's half-deleted backup) proves nothing about what a directory holds.
+BACKUP_ID=".unsloth-llama-update-backup"
+WORK_ID=".unsloth-llama-update-work"
+DRAINED=".unsloth-drained"       # in a backup: every old entry has been moved into it
+COMMITTED=".unsloth-committed"   # in a backup: the new release is in place, discard it
+LOCK_NAME=".unsloth-llama-update.lock"
+
 # One writer at a time, from recovery through the swap: unsloth-studio-update runs this
 # too, and two runs would each put their own release over the other's. Held on an open
 # fd, so the kernel drops it however the run ends. A volume can be shared by several
 # containers, which share nothing beside the mount point, so its lock is inside it; the
 # swap never moves that file.
 if [ "$IN_PLACE" = "1" ]; then
-    LOCK="$INSTALL_DIR/.unsloth-llama-update.lock"
+    LOCK="$INSTALL_DIR/$LOCK_NAME"
 else
     LOCK="${INSTALL_DIR}.update.lock"
 fi
@@ -143,26 +167,55 @@ if ! flock -n 8; then
     exit 1
 fi
 
-# Puts an in-volume backup ($1) back. Once the drain finished (its sentinel), every other
-# top-level entry is the new release, half moved in, and goes: the loop below only sees
-# the old tree's names, and ggml dlopens every libggml-*.so. Before that, a same-named
-# top-level entry can only be a half-moved new one.
-restore_in_place() {
-    local bk="$1" fail=0 e
-    if [ -e "$bk/.unsloth-drained" ]; then
-        find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -path "$bk" ! -path "$LOCK" \
-             -exec rm -rf {} + 2>/dev/null || true
-        rm -f "$bk/.unsloth-drained"
-    fi
-    for e in "$bk"/* "$bk"/.[!.]* "$bk"/..?*; do
-        present "$e" || continue
-        if present "$INSTALL_DIR/$(basename "$e")"; then
-            rm -rf "${INSTALL_DIR:?}/$(basename "$e")" 2>/dev/null || true
-        fi
-        mv "$e" "$INSTALL_DIR/" 2>/dev/null || fail=1
+# The top-level names in $1. Callers compare them as plain strings: find -path would read
+# them as globs, and a path spelled differently (a trailing slash) would not match.
+entries() {
+    local e
+    for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if present "$e"; then printf '%s\n' "${e##*/}"; fi
     done
+    return 0
+}
+ours() { [ -d "$1" ] && [ ! -L "$1" ] && [ -e "$1/$2" ]; }
+# Deletes a directory this helper made ($1, identity $2). The markers go last, the
+# identity file very last, so a kill part-way leaves it recognisable to the next run.
+remove_ours() {
+    local name
+    ours "$1" "$2" || return 0
+    while IFS= read -r name; do
+        case "$name" in "$2"|"$COMMITTED") continue;; esac
+        rm -rf -- "${1:?}/$name"
+    done < <(entries "$1")
+    rm -f -- "$1/$COMMITTED" "$1/$DRAINED"
+    rm -f -- "$1/$2"
+    rmdir -- "$1" 2>/dev/null || true
+}
+# A name in $1 that nothing there uses yet: $2 plus this run's pid, or the next number.
+fresh_name() {
+    local n=$$
+    while present "$1/$2$n"; do n=$((n + 1)); done
+    printf '%s\n' "$1/$2$n"
+}
+
+# Puts this helper's in-volume backup ($1) back. Once its drain finished, the other
+# top-level entries are the new release, half moved in, and go: ggml dlopens every
+# libggml-*.so, so a file only the new release has must not stay. Any other .old.* is
+# not this backup and is never touched.
+restore_in_place() {
+    local bk="$1" name fail=0
+    if [ -e "$bk/$DRAINED" ]; then
+        while IFS= read -r name; do
+            case "$name" in "${bk##*/}"|"$LOCK_NAME"|.old.*) continue;; esac
+            rm -rf -- "${INSTALL_DIR:?}/$name"
+        done < <(entries "$INSTALL_DIR")
+    fi
+    while IFS= read -r name; do
+        case "$name" in "$BACKUP_ID"|"$DRAINED") continue;; esac
+        if present "$INSTALL_DIR/$name"; then rm -rf -- "${INSTALL_DIR:?}/$name"; fi
+        mv -- "$bk/$name" "$INSTALL_DIR/" || fail=1
+    done < <(entries "$bk")
     if [ "$fail" = "0" ]; then
-        rmdir "$bk" 2>/dev/null || true
+        remove_ours "$bk" "$BACKUP_ID"
         return 0
     fi
     echo "[llama-update] CRITICAL: restore failed; previous install preserved at $bk" >&2
@@ -170,31 +223,65 @@ restore_in_place() {
 }
 
 # What a SIGKILL left, put right before anything reads the installed release or can exit.
-# A committed run renames its backup to .gone.* before deleting it, so a .gone.* is
-# scratch and an .old.* is a previous install the swap never finished replacing. Under
-# the lock, any work dir is a dead run's.
+# Only this helper's own directories are acted on; any other backup is listed in
+# UNMARKED and left exactly as it is.
+UNMARKED=""
 if [ "$IN_PLACE" = "1" ]; then
-    rm -rf "$INSTALL_DIR"/.gone.* "$INSTALL_DIR"/.llamaupd.*
-    stranded="$(ls -1dt -- "$INSTALL_DIR"/.old.* 2>/dev/null | head -n 1 || true)"
+    stranded=""
+    while IFS= read -r name; do
+        p="$INSTALL_DIR/$name"
+        case "$name" in
+            .llamaupd.*) remove_ours "$p" "$WORK_ID" ;;
+            .old.*)
+                if ! ours "$p" "$BACKUP_ID"; then
+                    UNMARKED="$UNMARKED$p"$'\n'
+                elif [ -e "$p/$COMMITTED" ]; then
+                    remove_ours "$p" "$BACKUP_ID"
+                elif [ -z "$stranded" ]; then
+                    stranded="$p"
+                else
+                    UNMARKED="$UNMARKED$p"$'\n'
+                fi ;;
+        esac
+    done < <(entries "$INSTALL_DIR")
     if [ -n "$stranded" ]; then
         echo "[llama-update] restoring the install an interrupted update left at $stranded"
         restore_in_place "$stranded" || exit 1
     fi
 else
-    rm -rf "$INSTALL_DIR".gone.* "$parent"/.llamaupd.*
-    if ! present "$INSTALL_DIR"; then
-        stranded="$(ls -1dt -- "$INSTALL_DIR".old.* 2>/dev/null | head -n 1 || true)"
-        if [ -n "$stranded" ]; then
-            echo "[llama-update] restoring the install an interrupted update left at $stranded"
-            mv -T "$stranded" "$INSTALL_DIR"
-        fi
+    # A backup beside the install is the whole previous tree, renamed in one step, so the
+    # newest one is complete; it goes back only when nothing is installed.
+    stranded=""
+    while IFS= read -r name; do
+        p="$parent/$name"
+        case "$name" in
+            ".$base.llamaupd."*) remove_ours "$p" "$WORK_ID" ;;
+            "$base.old."*)
+                if ours "$p" "$BACKUP_ID" && { [ -e "$p/$COMMITTED" ] || present "$INSTALL_DIR"; }; then
+                    remove_ours "$p" "$BACKUP_ID"
+                    continue
+                fi
+                case "${name#"$base.old."}" in ''|*[!0-9]*) continue;; esac
+                if ! present "$INSTALL_DIR" && [ -d "$p" ] && [ ! -L "$p" ] \
+                    && { [ -z "$stranded" ] || [ "$p" -nt "$stranded" ]; }; then
+                    stranded="$p"
+                fi ;;
+        esac
+    done < <(entries "$parent")
+    if [ -n "$stranded" ]; then
+        echo "[llama-update] restoring the install an interrupted update left at $stranded"
+        mv -T -- "$stranded" "$INSTALL_DIR"
+        rm -f -- "$INSTALL_DIR/$BACKUP_ID"
     fi
 fi
-# Nothing there (an empty volume holds only the lock) is a fresh install, which becomes
-# the image's own tree.
+
+# Nothing installed: no install dir, or a real directory holding only the lock and
+# backups left as they are. What this run installs there becomes the image's own tree.
+installed_entries() {
+    entries "$INSTALL_DIR" | grep -vxF -e "$LOCK_NAME" | grep -v '^\.old\.' || true
+}
 if ! present "$INSTALL_DIR" \
-    || [ -z "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -path "$LOCK" -print -quit 2>/dev/null)" ]; then
-    echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
+    || { [ -d "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ] && [ -z "$(installed_entries)" ]; }; then
     FRESH=1
 fi
 
@@ -202,15 +289,23 @@ CUR="$(installed_tag)"
 echo "[llama-update] install dir: $INSTALL_DIR"
 echo "[llama-update] installed:   $CUR"
 
-# --if-newer (what unsloth-studio-update runs) changes only the image's own tree, and only
-# for a release llama_cpp_freshness.is_behind would also offer: a lower base build or a
-# bare bNNNN over a mix of the same base is not newer. The tag is pinned to what was
-# compared, so the install cannot move to a release published since.
+# --if-newer (what unsloth-studio-update runs) changes only the image's own tree, never
+# next to a backup it cannot account for, and only for a release
+# llama_cpp_freshness.is_behind would also offer: a lower base build or a bare bNNNN over
+# a mix of the same base is not newer. The tag is pinned to what was compared, so the
+# install cannot move to a release published since.
 if [ "$IF_NEWER" = "1" ]; then
     if [ "$FRESH" != "1" ] && [ ! -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
         echo "[llama-update] $INSTALL_DIR was not installed by this image (no .unsloth-studio-owned); left as it is"
         echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
         exit 0
+    fi
+    if [ -n "$UNMARKED" ]; then
+        echo "[llama-update] an interrupted update left a backup this helper cannot vouch for:" >&2
+        printf '%s' "$UNMARKED" | sed 's/^/[llama-update]   /' >&2
+        echo "[llama-update] llama.cpp was left as it is. If $INSTALL_DIR works, delete that backup;" >&2
+        echo "[llama-update] if it does not, move the backup's contents back into it. Then retry." >&2
+        exit 1
     fi
     WANT="$TAG"
     [ "$WANT" = "latest" ] && WANT="$(resolve_latest)"
@@ -240,33 +335,39 @@ if [ "$IF_NEWER" = "1" ]; then
     TAG="$WANT"
 fi
 
-if [ "$IN_PLACE" = "1" ]; then
-    # work + backup live UNDER the install dir, so every swap step is a same-fs rename
-    work="$(mktemp -d "$INSTALL_DIR/.llamaupd.XXXXXX")"
-    backup="$INSTALL_DIR/.old.$$"
-    gone="$INSTALL_DIR/.gone.$$"
-else
-    work="$(mktemp -d "$parent/.llamaupd.XXXXXX")"
-    backup="${INSTALL_DIR}.old.$$"
-    gone="${INSTALL_DIR}.gone.$$"
+if [ -n "$UNMARKED" ]; then
+    printf '%s' "$UNMARKED" | sed 's/^/[llama-update] left as it is (not a backup of this helper): /'
 fi
+[ "$FRESH" = "1" ] && echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
+
+# work (and, for a volume, the backup) live under the install dir's own filesystem, so
+# every swap step is a same-fs rename
+if [ "$IN_PLACE" = "1" ]; then
+    work="$(mktemp -d "$INSTALL_DIR/.llamaupd.XXXXXX")"
+    backup="$(fresh_name "$INSTALL_DIR" ".old.")"
+else
+    work="$(mktemp -d "$parent/.$base.llamaupd.XXXXXX")"
+    backup="$(fresh_name "$parent" "$base.old.")"
+fi
+touch "$work/$WORK_ID"
 swap_done=0
+backup_made=0
 # The exit handler must never delete $backup while it is the ONLY copy: restore
 # first, remove only once the new tree is active.
 cleanup() {
-    if [ "$swap_done" -ne 1 ]; then
+    if [ "$swap_done" -ne 1 ] && [ "$backup_made" = "1" ]; then
         if [ "$IN_PLACE" = "1" ]; then
-            # the work dir goes with the half-moved release; it is removed below anyway
-            [ -d "$backup" ] && { restore_in_place "$backup" || true; }
+            restore_in_place "$backup" || true
         elif ! present "$INSTALL_DIR" && present "$backup"; then
-            if ! mv "$backup" "$INSTALL_DIR" 2>/dev/null; then
+            if ! mv -T -- "$backup" "$INSTALL_DIR" 2>/dev/null; then
                 echo "[llama-update] CRITICAL: restore failed; previous install preserved at $backup" >&2
             fi
+            rm -f -- "$INSTALL_DIR/$BACKUP_ID"
         fi
     fi
-    rm -rf "$work" 2>/dev/null || true
-    if [ "$swap_done" = "1" ]; then
-        rm -rf "$backup" "$gone" 2>/dev/null || true
+    remove_ours "$work" "$WORK_ID"
+    if [ "$swap_done" = "1" ] && [ "$backup_made" = "1" ]; then
+        if [ -L "$backup" ]; then rm -f -- "$backup"; else remove_ours "$backup" "$BACKUP_ID"; fi
     fi
 }
 trap cleanup EXIT
@@ -286,30 +387,42 @@ fi
 
 echo "[llama-update] swapping into place ..."
 if [ "$IN_PLACE" = "1" ]; then
-    mkdir "$backup"
-    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 \
-         ! -path "$work" ! -path "$backup" ! -path "$LOCK" -exec mv -t "$backup" {} +
+    # made identified in the work dir, then renamed into place in one step
+    mkdir "$work/backup"
+    touch "$work/backup/$BACKUP_ID"
+    mv -T -- "$work/backup" "$backup"
+    backup_made=1
+    while IFS= read -r name; do
+        case "$name" in "$LOCK_NAME"|"${work##*/}"|"${backup##*/}"|.old.*) continue;; esac
+        mv -t "$backup" "$INSTALL_DIR/$name"
+    done < <(entries "$INSTALL_DIR")
     # every old entry is now in $backup, so from here a restore may clear the install
     # dir first; on disk, so a run after a SIGKILL knows it too. set -e means a failed
     # drain never reaches this
-    : > "$backup/.unsloth-drained"
+    : > "$backup/$DRAINED"
     if find "$new" -mindepth 1 -maxdepth 1 -exec mv -t "$INSTALL_DIR" {} +; then
         swap_done=1
-        # renamed before it is deleted: a kill during the delete must not leave an .old.*
-        # that a later run would put back over the new release
-        mv -T "$backup" "$gone" 2>/dev/null || true
+        # durable before any of it is deleted: a kill during the delete leaves a backup
+        # the next run discards instead of putting back over the new release
+        : > "$backup/$COMMITTED"
     else
         echo "[llama-update] swap failed; restoring previous install" >&2
         exit 1
     fi
 else
-    ! present "$INSTALL_DIR" || mv "$INSTALL_DIR" "$backup"
-    if mv "$new" "$INSTALL_DIR"; then
+    if present "$INSTALL_DIR"; then
+        mv -T -- "$INSTALL_DIR" "$backup"
+        backup_made=1
+    fi
+    if mv -T -- "$new" "$INSTALL_DIR"; then
         swap_done=1
-        ! present "$backup" || mv -T "$backup" "$gone" 2>/dev/null || true
+        if [ "$backup_made" = "1" ] && [ ! -L "$backup" ]; then
+            touch "$backup/$BACKUP_ID"
+            : > "$backup/$COMMITTED"
+        fi
     else
         echo "[llama-update] swap failed; restoring previous install" >&2
-        ! present "$backup" || mv "$backup" "$INSTALL_DIR"
+        ! present "$backup" || mv -T -- "$backup" "$INSTALL_DIR"
         exit 1
     fi
 fi

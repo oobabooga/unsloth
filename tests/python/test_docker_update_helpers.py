@@ -1249,38 +1249,20 @@ def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
 
 
 
-def _volume_install(
-    tmp_path: Path,
-    *,
-    latest,
-    top: dict,
-    backup: dict | None = None,
-    drained: bool = False,
-    gone: dict | None = None,
-):
-    """An install updated in place (a named volume at the install dir), in the state a
-    SIGKILL left. `top` and `backup` map names to contents; a value of None is the image's
-    tree at that release tag. Returns (run result, install dir)."""
-    install = tmp_path / "llama.cpp"
-    install.mkdir(parents = True)
+def _fill_tree(d: Path, spec: dict) -> None:
+    """`spec` maps names to contents; the key "tree" is the image's tree at that tag."""
+    d.mkdir(parents = True, exist_ok = True)
+    for name, content in spec.items():
+        if name == "tree":
+            (d / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps({"release_tag": content}))
+            (d / "llama-server").write_text(f"{content}\n")
+            (d / ".unsloth-studio-owned").touch()
+        else:
+            (d / name).write_text(content)
 
-    def fill(d: Path, spec: dict) -> None:
-        d.mkdir(parents = True, exist_ok = True)
-        for name, content in spec.items():
-            if name == "tree":
-                (d / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps({"release_tag": content}))
-                (d / "llama-server").write_text(f"{content}\n")
-                (d / ".unsloth-studio-owned").touch()
-            else:
-                (d / name).write_text(content)
 
-    fill(install, top)
-    if backup is not None:
-        fill(install / ".old.4242", backup)
-        if drained:
-            (install / ".old.4242" / ".unsloth-drained").touch()
-    if gone is not None:
-        fill(install / ".gone.4243", gone)
+def _stub_fetcher(tmp_path: Path, latest) -> Path:
+    """Resolves `latest` (None: unreachable) and installs a tree whose llama-server says its tag."""
     resolve = (
         "    raise RuntimeError('unreachable')\n" if latest is None else f"    return {latest!r}\n"
     )
@@ -1294,25 +1276,61 @@ def _volume_install(
         "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n",
         encoding = "utf-8",
     )
+    return fetcher
+
+
+def _volume_install(
+    tmp_path: Path,
+    *,
+    latest,
+    top: dict,
+    backup: dict | None = None,
+    marked: bool = True,
+    drained: bool = False,
+    committed: bool = False,
+    name: str = "llama.cpp",
+    spelled: str | None = None,
+    args = ("--if-newer",),
+):
+    """An install updated in place (a named volume at the install dir), in the state a
+    SIGKILL left. `backup` is the in-volume .old.4242; `marked` gives it this helper's
+    identity file, `drained` and `committed` its progress markers. `spelled` is how the
+    install path is passed (a trailing slash, say). Returns (run result, install dir)."""
+    install = tmp_path / name
+    install.mkdir(parents = True)
+    _fill_tree(install, top)
+    if backup is not None:
+        bk = install / ".old.4242"
+        _fill_tree(bk, backup)
+        if marked:
+            (bk / ".unsloth-llama-update-backup").touch()
+        if drained:
+            (bk / ".unsloth-drained").touch()
+        if committed:
+            (bk / ".unsloth-committed").touch()
     env = dict(os.environ)
-    env["UNSLOTH_LLAMA_CPP_PATH"] = str(install)
-    env["UNSLOTH_LLAMA_FETCHER"] = str(fetcher)
+    env["UNSLOTH_LLAMA_CPP_PATH"] = spelled if spelled is not None else str(install)
+    env["UNSLOTH_LLAMA_FETCHER"] = str(_stub_fetcher(tmp_path, latest))
     env["UNSLOTH_LLAMA_UPDATE_IN_PLACE"] = "1"
-    return _run(LLAMA_UPDATE, ["--if-newer"], env), install
+    return _run(LLAMA_UPDATE, list(args), env), install
 
 
 def _top_names(install: Path) -> list:
     return sorted(p.name for p in install.iterdir() if p.name != ".unsloth-llama-update.lock")
 
 
+_TREE = [".unsloth-studio-owned", "UNSLOTH_PREBUILT_INFO.json", "llama-server"]
+
+
 def test_llama_if_newer_restores_a_volume_install_a_killed_run_drained(tmp_path: Path):
-    """The review's case: every old entry in the in-volume backup, the marker with them,
-    nothing at the top. Offline, the install must still come back."""
-    res, install = _volume_install(tmp_path, latest = None, top = {}, backup = {"tree": "b200"})
+    """Every old entry in this helper's in-volume backup, the marker with them, nothing at
+    the top. Offline, the install must still come back."""
+    res, install = _volume_install(
+        tmp_path, latest = None, top = {}, backup = {"tree": "b200"}, drained = True
+    )
     assert res.returncode != 0
     assert (install / "llama-server").read_text() == "b200\n", res.stdout + res.stderr
-    assert (install / ".unsloth-studio-owned").exists()
-    assert _top_names(install) == [".unsloth-studio-owned", "UNSLOTH_PREBUILT_INFO.json", "llama-server"]
+    assert _top_names(install) == _TREE
 
 
 def test_llama_if_newer_updates_a_volume_install_after_restoring_it(tmp_path: Path):
@@ -1321,8 +1339,7 @@ def test_llama_if_newer_updates_a_volume_install_after_restoring_it(tmp_path: Pa
     )
     assert res.returncode == 0, res.stderr + res.stdout
     assert (install / "llama-server").read_text() == "b300\n", res.stdout
-    assert (install / ".unsloth-studio-owned").exists()
-    assert not list(install.glob(".old.*")) and not list(install.glob(".gone.*"))
+    assert _top_names(install) == _TREE
 
 
 def test_llama_volume_recovery_drops_a_half_activated_release(tmp_path: Path):
@@ -1343,10 +1360,7 @@ def test_llama_volume_recovery_drops_a_half_activated_release(tmp_path: Path):
 
 def test_llama_volume_recovery_finishes_a_partial_drain(tmp_path: Path):
     res, install = _volume_install(
-        tmp_path,
-        latest = None,
-        top = {"libggml-base.so": "OLD\n"},
-        backup = {"tree": "b200"},
+        tmp_path, latest = None, top = {"libggml-base.so": "OLD\n"}, backup = {"tree": "b200"}
     )
     assert res.returncode != 0
     assert (install / "llama-server").read_text() == "b200\n"
@@ -1354,23 +1368,186 @@ def test_llama_volume_recovery_finishes_a_partial_drain(tmp_path: Path):
     assert not list(install.glob(".old.*"))
 
 
-def test_llama_volume_recovery_keeps_a_committed_update(tmp_path: Path):
-    """Killed while deleting the previous release: the swap had finished, so the leftover
-    is deleted, not put back over the new release."""
+def test_llama_volume_recovery_discards_a_committed_backup(tmp_path: Path):
+    """Killed while deleting the previous release: the swap had finished, so what is left of
+    the backup is deleted, not put back over the new release."""
     res, install = _volume_install(
-        tmp_path, latest = "b300", top = {"tree": "b300"}, gone = {"libggml-base.so": "OLD\n"}
+        tmp_path,
+        latest = "b300",
+        top = {"tree": "b300", "libggml-base.so": "NEW\n"},
+        backup = {"libggml-base.so": "OLD\n"},
+        drained = True,
+        committed = True,
     )
     assert res.returncode == 0, res.stderr + res.stdout
-    assert (install / "llama-server").read_text() == "b300\n"
-    assert not list(install.glob(".gone.*"))
     assert "up to date" in res.stdout
+    assert (install / "libggml-base.so").read_text() == "NEW\n"
+    assert not list(install.glob(".old.*"))
 
 
 def test_llama_volume_update_leaves_no_backup_behind(tmp_path: Path):
     res, install = _volume_install(tmp_path, latest = "b300", top = {"tree": "b200"})
     assert res.returncode == 0, res.stderr + res.stdout
     assert (install / "llama-server").read_text() == "b300\n"
-    assert _top_names(install) == [".unsloth-studio-owned", "UNSLOTH_PREBUILT_INFO.json", "llama-server"]
+    assert _top_names(install) == _TREE
+
+
+@pytest.mark.parametrize("name, trailing", [("llama.cpp", "/"), ("llama[1].cpp", ""), ("llama[1].cpp", "//")])
+def test_llama_volume_recovery_survives_how_the_path_is_spelled(tmp_path: Path, name, trailing):
+    """The review's case: with `llama.cpp/` (or brackets, which find -path reads as a glob)
+    the exclusions missed, and recovery deleted the backup, the install and the lock."""
+    res, install = _volume_install(
+        tmp_path,
+        latest = None,
+        top = {},
+        backup = {"tree": "b200"},
+        drained = True,
+        name = name,
+        spelled = str(tmp_path / name) + trailing,
+    )
+    assert res.returncode != 0
+    assert (install / "llama-server").read_text() == "b200\n", res.stdout + res.stderr
+    assert _top_names(install) == _TREE
+    assert (install / ".unsloth-llama-update.lock").exists()
+
+
+@pytest.mark.parametrize("name, trailing", [("llama.cpp", "/"), ("llama[1].cpp", "")])
+def test_llama_volume_update_survives_how_the_path_is_spelled(tmp_path: Path, name, trailing):
+    res, install = _volume_install(
+        tmp_path,
+        latest = "b300",
+        top = {"tree": "b200"},
+        name = name,
+        spelled = str(tmp_path / name) + trailing,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / "llama-server").read_text() == "b300\n"
+    assert _top_names(install) == _TREE
+
+
+def test_llama_if_newer_leaves_a_backup_it_did_not_mark(tmp_path: Path):
+    """The review's case: an older helper killed while deleting its backup after a good
+    update leaves a partial .old.<pid>. Copying it back put an old library under the new
+    server; now it is reported and nothing moves."""
+    res, install = _volume_install(
+        tmp_path,
+        latest = "b300",
+        top = {"tree": "b300", "libggml-base.so": "NEW\n"},
+        backup = {"libggml-base.so": "OLD\n"},
+        marked = False,
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "cannot vouch for" in res.stderr, res.stderr
+    assert (install / "libggml-base.so").read_text() == "NEW\n"
+    assert (install / ".old.4242" / "libggml-base.so").read_text() == "OLD\n"
+
+
+def test_llama_if_newer_reports_an_older_helpers_backup_of_an_emptied_volume(tmp_path: Path):
+    res, install = _volume_install(
+        tmp_path, latest = "b300", top = {}, backup = {"tree": "b200"}, marked = False
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "cannot vouch for" in res.stderr
+    assert (install / ".old.4242" / "llama-server").read_text() == "b200\n"
+    assert not (install / "llama-server").exists()
+
+
+def test_llama_update_keeps_a_backup_it_did_not_mark_through_a_full_update(tmp_path: Path):
+    """An explicit update replaces the install but leaves an unmarked backup where it is."""
+    res, install = _volume_install(
+        tmp_path,
+        latest = "b300",
+        top = {"tree": "b200"},
+        backup = {"libggml-base.so": "OLD\n"},
+        marked = False,
+        args = ("--tag", "b300"),
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (install / "llama-server").read_text() == "b300\n"
+    assert (install / ".old.4242" / "libggml-base.so").read_text() == "OLD\n"
+
+
+def test_llama_if_newer_leaves_a_custom_volume_and_its_old_dir_alone(tmp_path: Path):
+    """The review's case: a user's .old.local in an unmarked volume was taken for a backup
+    and an older copy went over a current file."""
+    install = tmp_path / "llama.cpp"
+    install.mkdir()
+    (install / "llama-server").write_text("CURRENT\n")
+    (install / ".old.local").mkdir()
+    (install / ".old.local" / "llama-server").write_text("OLDER\n")
+    env = dict(os.environ)
+    env["UNSLOTH_LLAMA_CPP_PATH"] = str(install)
+    env["UNSLOTH_LLAMA_FETCHER"] = str(_stub_fetcher(tmp_path, "b300"))
+    env["UNSLOTH_LLAMA_UPDATE_IN_PLACE"] = "1"
+    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "was not installed by this image" in res.stdout
+    assert (install / "llama-server").read_text() == "CURRENT\n"
+    assert (install / ".old.local" / "llama-server").read_text() == "OLDER\n"
+
+
+def test_llama_if_newer_leaves_a_link_to_a_custom_build_alone(tmp_path: Path):
+    """The review's case: the link looked like an empty install and was replaced."""
+    target = tmp_path / "my-llama"
+    target.mkdir()
+    (target / "llama-server").write_text("MINE\n")
+    install = tmp_path / "llama.cpp"
+    install.symlink_to(target)
+    env = dict(os.environ)
+    env["UNSLOTH_LLAMA_CPP_PATH"] = str(install)
+    env["UNSLOTH_LLAMA_FETCHER"] = str(_stub_fetcher(tmp_path, "b300"))
+    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "is a link" in res.stdout
+    assert install.is_symlink() and install.resolve() == target.resolve()
+    assert sorted(p.name for p in target.iterdir()) == ["llama-server"], "wrote into the link"
+
+
+@pytest.mark.parametrize("staging", [".llamaupd.AbC123", ".other.cpp.llamaupd.AbC123"])
+def test_llama_if_newer_leaves_a_sibling_installs_staging_alone(tmp_path: Path, staging):
+    """The review's case: two installs in one parent; an up-to-date check on one deleted the
+    other's staging directory mid-update (the shared .llamaupd.* name, now per install)."""
+    other_work = tmp_path / staging
+    other_work.mkdir()
+    (other_work / ".unsloth-llama-update-work").touch()
+    (other_work / "llama.cpp").mkdir()
+    res, tag = _llama_if_newer(tmp_path, latest = "b300", installed = "b300")
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (other_work / "llama.cpp").is_dir()
+
+
+def test_llama_update_clears_its_own_dead_staging_only(tmp_path: Path):
+    mine = tmp_path / ".llama.cpp.llamaupd.AbC123"
+    mine.mkdir()
+    (mine / ".unsloth-llama-update-work").touch()
+    unmarked = tmp_path / ".llama.cpp.llamaupd.user"
+    unmarked.mkdir()
+    res, _ = _llama_if_newer(tmp_path, latest = "b300", installed = "b300")
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert not mine.exists()
+    assert unmarked.is_dir()
+
+
+def test_llama_update_discards_a_committed_backup_beside_the_install(tmp_path: Path):
+    _write_llama_tree(tmp_path / "llama.cpp", "b300")
+    leftover = tmp_path / "llama.cpp.old.4243"
+    _fill_tree(leftover, {"libggml-base.so": "OLD\n"})
+    (leftover / ".unsloth-llama-update-backup").touch()
+    (leftover / ".unsloth-committed").touch()
+    res, tag = _llama_if_newer(tmp_path, latest = "b300", installed = None)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert tag == "b300"
+    assert not leftover.exists()
+
+
+def test_llama_update_never_restores_a_non_numbered_sibling(tmp_path: Path):
+    """Only this helper's own naming (<install>.old.<pid>) is restored when nothing is
+    installed; a user's llama.cpp.old.mine is not."""
+    _fill_tree(tmp_path / "llama.cpp.old.mine", {"tree": "b100"})
+    res, tag = _llama_if_newer(tmp_path, latest = "b300", installed = None)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert tag == "b300"
+    assert (tmp_path / "llama.cpp.old.mine" / "llama-server").read_text() == "b100\n"
 
 
 def test_llama_volume_lock_lives_in_the_volume(tmp_path: Path):
@@ -1400,17 +1577,6 @@ def test_llama_volume_update_keeps_the_lock_file_in_place(tmp_path: Path):
     res, install = _volume_install(tmp_path, latest = "b300", top = {"tree": "b200"})
     assert res.returncode == 0, res.stderr + res.stdout
     assert (install / ".unsloth-llama-update.lock").exists()
-
-
-def test_llama_update_clears_a_committed_backup_beside_the_install(tmp_path: Path):
-    install = tmp_path / "llama.cpp"
-    _write_llama_tree(install, "b300")
-    (tmp_path / "llama.cpp.gone.4243").mkdir()
-    (tmp_path / "llama.cpp.gone.4243" / "llama-server").write_text("OLD\n")
-    res, tag = _llama_if_newer(tmp_path, latest = "b300", installed = None)
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert tag == "b300"
-    assert not list(tmp_path.glob("llama.cpp.gone.*"))
 
 
 def _llama_inplace_env(tmp_path: Path, old: list[str], new: list[str]) -> dict:
