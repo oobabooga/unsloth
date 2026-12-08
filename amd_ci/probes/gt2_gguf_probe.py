@@ -59,6 +59,7 @@ def main() -> int:
     ap.add_argument("--models", default = "e2b,gemma26,qwen38,inkling,qwen4")
     ap.add_argument("--steps", type = int, default = 20)
     ap.add_argument("--cell-timeout", type = int, default = 3600)
+    ap.add_argument("--transformers", default = None, help = "core: upgrade transformers to this after the install")
     ap.add_argument("--zoo-pr-url", default = "https://github.com/aidxhxr/unsloth-zoo")
     ap.add_argument("--zoo-pr-ref", default = "09d927d74efaebec22acadbb257e4b48f7070bf8")
     args = ap.parse_args()
@@ -83,6 +84,7 @@ def main() -> int:
     obs["zoo_before"] = zoo_version(py)
     if args.mode == "core":
         obs["runs"] = {}
+        obs["transformers_override"] = args.transformers
         plan = [("zoo_main", "https://github.com/unslothai/unsloth-zoo", "main", args.models)]
         i = 0
         while i < len(plan):
@@ -94,6 +96,8 @@ def main() -> int:
             cmd = [py, "-u", str(HERE / "gguf_matrix.py"), "--models", models, "--install", "--zoo-url", url, "--zoo-ref", ref,
                    "--steps", str(args.steps), "--cell", str(HERE / "gguf_cell.py"), "--cell-timeout", str(args.cell_timeout),
                    "--models-dir", str(work / "models")]
+            if args.transformers:
+                cmd += ["--transformers", args.transformers]
             rc, dt = run(cmd, art / f"{tag}_driver.log", env = e, cwd = str(work))
             try:
                 summ = json.loads((o / "summary.json").read_text(encoding = "utf-8"))
@@ -111,7 +115,7 @@ def main() -> int:
             if p.is_dir() and (p.name == "trainer_out" or p.name.startswith("lora_gguf_")):
                 shutil.rmtree(p, ignore_errors = True)
     else:
-        senv = dict(env, GT2_GGUF_REPO = "unsloth/gemma-4-E2B-it-GGUF", GT2_GGUF_QUANT = "UD-IQ2_M")
+        senv = dict(env, UNSLOTH_STUDIO_MAX_EXCEPTION_CHARS = "60000", GT2_GGUF_REPO = "unsloth/gemma-4-E2B-it-GGUF", GT2_GGUF_QUANT = "UD-IQ2_M")
         obs["studio_home"] = os.environ.get("UNSLOTH_STUDIO_HOME")
         obs["runs"] = {}
         for tag in ("zoo_installed", "zoo_pr3452"):
