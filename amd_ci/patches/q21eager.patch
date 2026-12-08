@@ -1,0 +1,210 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 8de99148c0..7c00340528 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -13824,8 +13824,12 @@ class DiffusionBackend:
+                         explicit_off = speed_mode is not None
+                         and normalize_speed_mode(speed_mode) == SPEED_OFF,
+                     )
+-                    if speed_deferred:
+-                        from .diffusion_qwenimage21_eager import install_for_pipe as q21_eager
++                    from .diffusion_qwenimage21_eager import install_for_pipe as q21_eager
++                    from .diffusion_qwenimage21_eager import wanted_on_load as q21_eager_wanted
++
++                    if q21_eager_wanted(
++                        speed_mode, effective_speed, target, deferred = speed_deferred
++                    ):
+                         q21_eager(pipe, logger)
+                     # fp16-only cards: a guarded family stays float16; patch its overflow sites.
+                     from .diffusion_fp16_guard import family_fp16_guard, install_fp16_guard
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_eager.py b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+index c4f6dfa16a..602bf0894f 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_eager.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+@@ -322,11 +322,31 @@ def _make_prepare(mod: Any, stock: Any) -> Any:
+     return _qwenimage21_prepare_qkv
+ 
+ 
++def _unpatched_rmsnorm_forward(forward: Any) -> Any:
++    """The stock forward under the eager tier's compile-safe RMSNorm patch, which ``_stock_norm`` accepts too."""
++    import inspect
++
++    try:
++        from . import diffusion_eager_patches as ep
++    except Exception:  # noqa: BLE001
++        return forward
++    orig = ep._orig_rmsnorm_forward
++    if (
++        forward is not None
++        and orig is not None
++        and getattr(inspect.unwrap(forward), "__code__", None) is ep._rmsnorm_forward.__code__
++    ):
++        return orig
++    return forward
++
++
+ def why_unsupported(mod: Any) -> Optional[str]:
+     for name, want in _FINGERPRINTS.items():
+         obj = mod
+         for part in name.split("."):
+             obj = getattr(obj, part, None)
++        if name == "RMSNorm.forward":
++            obj = _unpatched_rmsnorm_forward(obj)
+         got = source_digest(obj)
+         if got not in want:
+             return f"{name} differs from the version this was written against ({got})"
+@@ -351,7 +371,7 @@ def install(logger: Any = None) -> bool:
+                 logger.info("diffusion.q21_eager: stock eager step kept: %s", why)
+             return False
+         _STOCK["prepare"] = current
+-        _STOCK["rmsnorm_forward"] = mod.RMSNorm.forward
++        _STOCK["rmsnorm_forward"] = _unpatched_rmsnorm_forward(mod.RMSNorm.forward)
+         mod._qwenimage21_prepare_qkv = _make_prepare(mod, current)
+     return True
+ 
+@@ -369,6 +389,24 @@ def uninstall() -> None:
+             mod._qwenimage21_prepare_qkv = stock
+ 
+ 
++def wanted_on_load(
++    speed_mode: Optional[str], effective_speed: str, target: Any, *, deferred: bool
++) -> bool:
++    """Every load whose renders run eager: the deferred profile's first renders, the eager tier (explicit, or unset
++    speed promoted on ROCm) and an unset-speed ROCm load that never compiles (RDNA W8A8). Never an explicit `off`."""
++    from .diffusion_speed import SPEED_EAGER, SPEED_OFF, normalize_speed_mode
++
++    if speed_mode is not None and normalize_speed_mode(speed_mode) == SPEED_OFF:
++        return False
++    if deferred or effective_speed == SPEED_EAGER:
++        return True
++    return (
++        speed_mode is None
++        and effective_speed == SPEED_OFF
++        and getattr(target, "backend", None) == "rocm"
++    )
++
++
+ def install_for_pipe(pipe: Any, logger: Any = None) -> bool:
+     transformer = getattr(pipe, "transformer", None)
+     if disabled() or type(transformer).__name__ != _CLASS:
+@@ -378,8 +416,7 @@ def install_for_pipe(pipe: Any, logger: Any = None) -> bool:
+     set_state(transformer, EAGER)
+     if logger is not None:
+         logger.info(
+-            "diffusion.q21_eager: renders before the deferred compile run the fused q/k RMSNorm + RoPE "
+-            "and broadcast modulation"
++            "diffusion.q21_eager: eager renders run the fused q/k RMSNorm + RoPE and broadcast modulation"
+         )
+     return True
+ 
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_eager.py b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+index 23e3a4e800..a35c8cc994 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_eager.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+@@ -189,3 +189,106 @@ def test_the_eager_tier_rmsnorm_patch_still_takes_the_kernel(monkeypatch):
+     assert e._stock_norm(norm)
+     monkeypatch.setattr(qmod.RMSNorm, "forward", lambda self, x: x)
+     assert not e._stock_norm(norm)
++
++
++# Which loads arm the eager step: every load whose renders run eager, never an explicit `off`.
++_ROCM = types.SimpleNamespace(backend = "rocm", device = "cuda", ordinal = 0)
++_CUDA = types.SimpleNamespace(backend = "cuda", device = "cuda", ordinal = 0)
++
++
++@pytest.mark.parametrize(
++    "speed_mode, effective, target, deferred, want",
++    [
++        (None, "off", _CUDA, True, True),  # the deferred profile's first renders (unchanged)
++        ("eager", "eager", _CUDA, False, True),  # explicit eager tier
++        ("eager", "eager", _ROCM, False, True),
++        (None, "off", _ROCM, False, True),  # unset speed that never compiles on ROCm (RDNA W8A8)
++        ("off", "off", _ROCM, False, False),  # explicit off stays stock
++        ("off", "off", _CUDA, False, False),
++        (None, "off", _CUDA, False, False),
++        ("default", "default", _ROCM, False, False),  # compiled tiers keep their compiled kernels
++        (None, "default", _CUDA, False, False),
++        ("max", "max", _CUDA, False, False),
++    ],
++)
++def test_eager_loads_arm_the_eager_step(speed_mode, effective, target, deferred, want):
++    assert e.wanted_on_load(speed_mode, effective, target, deferred = deferred) is want
++
++
++def test_the_rocm_auto_eager_promotion_arms_the_eager_step(monkeypatch):
++    from core.inference import diffusion_speed as ds
++
++    monkeypatch.setattr(ds, "rocm_auto_eager", lambda target: True)
++    promoted = ds.unset_speed_on_rocm(None, ds.SPEED_OFF, _ROCM, deferred = False, quantized = False)
++    assert promoted == ds.SPEED_EAGER
++    assert e.wanted_on_load(None, promoted, _ROCM, deferred = False)
++
++
++def test_the_load_site_arms_the_eager_step_on_every_eager_load():
++    import ast
++    import inspect
++
++    from core.inference import diffusion
++
++    tree = ast.parse(inspect.getsource(diffusion))
++    gates = []
++    for node in ast.walk(tree):
++        if not isinstance(node, ast.If):
++            continue
++        calls = {
++            n.func.id
++            for n in ast.walk(ast.Module(body = node.body, type_ignores = []))
++            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
++        }
++        if "q21_eager" in calls:
++            gates.append(ast.unparse(node.test))
++    assert gates == [
++        "q21_eager_wanted(speed_mode, effective_speed, target, deferred=speed_deferred)"
++    ]
++
++
++def test_the_kill_switch_keeps_an_eager_load_stock(monkeypatch):
++    monkeypatch.setenv(e.EAGER_FAST_ENV, "0")
++    m = _model()
++    assert e.wanted_on_load("eager", "eager", _ROCM, deferred = False)
++    assert not e.install_for_pipe(types.SimpleNamespace(transformer = m))
++    assert e._ATTR not in m.__dict__
++    assert not getattr(qmod._qwenimage21_prepare_qkv, "__unsloth_q21_eager__", False)
++
++
++@pytest.mark.parametrize("rocm", [False, True])
++def test_installs_after_the_eager_tier_compile_safe_patches(rocm, monkeypatch):
++    """STAGE_LOAD_EAGER swaps RMSNorm.forward before this installs; the stock digest is read through it."""
++    from core.inference import diffusion_eager_patches as ep
++
++    monkeypatch.setattr(e, "is_rocm_torch", lambda _torch: rocm)
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_EAGER_PATCHES", raising = False)
++    stock_forward = qmod.RMSNorm.forward
++    ep.uninstall_patches()
++    try:
++        assert ep.install_compile_safe_patches() > 0
++        patched = qmod.RMSNorm.forward
++        assert patched is not stock_forward
++        inp = _valid(_inputs())
++        ref = _render(_model(), inp)
++        assert e.why_unsupported(qmod) is None
++        m = _model()
++        before = e.STATS["mod_broadcast"]
++        assert q.install()
++        assert e.install_for_pipe(types.SimpleNamespace(transformer = m))
++        assert e._STOCK["rmsnorm_forward"] is stock_forward
++        assert qmod.RMSNorm.forward is patched  # the eager tier's patch stays in place
++        assert e._stock_norm(m.transformer_blocks[0].attn.norm_q)
++        got = _render(m, inp)
++        for a, b in zip(ref, got):
++            assert torch.equal(a, b)
++        assert e.STATS["mod_broadcast"] > before
++    finally:
++        ep.uninstall_patches()
++    assert qmod.RMSNorm.forward is stock_forward
++
++
++def test_a_foreign_rmsnorm_forward_still_refuses(monkeypatch):
++    monkeypatch.setattr(qmod.RMSNorm, "forward", lambda self, x: x)
++    assert e.why_unsupported(qmod) is not None
++    assert not e.install()
