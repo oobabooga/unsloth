@@ -26,7 +26,7 @@ ap.add_argument("--targets", default = "all", help = "all | attn")
 ap.add_argument("--offload", default = None, help = "offload_layers value passed to from_pretrained")
 args = ap.parse_args()
 
-R = {"gguf": os.path.basename(args.gguf), "stage": "start", "platform": platform.platform(), "python": sys.version.split()[0]}
+R = {"gguf": os.path.basename(args.gguf), "online": os.environ.get("GT2_CELL_ONLINE") == "1", "stage": "start", "platform": platform.platform(), "python": sys.version.split()[0]}
 T0 = time.time()
 
 
@@ -109,7 +109,9 @@ try:
         gguf_packed = True,
         max_seq_length = args.seq,
         load_in_4bit = False,
-        local_files_only = True,
+        # GT2_CELL_ONLINE=1: let transformers' hub kernels resolve online (5.2x + kernels with local_files_only
+        # refuses an uncached kernel such as kernels-community/mamba-ssm).
+        local_files_only = os.environ.get("GT2_CELL_ONLINE") != "1",
         **kw,
     )
     R["load_s"] = round(time.time() - t, 1)

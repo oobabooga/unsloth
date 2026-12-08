@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument("--steps", type = int, default = 20)
     ap.add_argument("--cell-timeout", type = int, default = 3600)
     ap.add_argument("--transformers", default = None, help = "core: upgrade transformers to this after the install")
+    ap.add_argument("--online", action = "store_true", help = "GT2_CELL_ONLINE=1: cells load without local_files_only")
     ap.add_argument("--zoo-pr-url", default = "https://github.com/aidxhxr/unsloth-zoo")
     ap.add_argument("--zoo-pr-ref", default = "09d927d74efaebec22acadbb257e4b48f7070bf8")
     args = ap.parse_args()
@@ -81,6 +82,9 @@ def main() -> int:
     env = dict(os.environ, PYTHONUNBUFFERED = "1", PYTHONUTF8 = "1", HF_HUB_DISABLE_PROGRESS_BARS = "1")
     for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
         env.pop(k, None)
+    if args.online:
+        env["GT2_CELL_ONLINE"] = "1"
+    obs["online"] = args.online
     obs["zoo_before"] = zoo_version(py)
     if args.mode == "core":
         obs["runs"] = {}
@@ -115,7 +119,7 @@ def main() -> int:
             if p.is_dir() and (p.name == "trainer_out" or p.name.startswith("lora_gguf_")):
                 shutil.rmtree(p, ignore_errors = True)
     else:
-        senv = dict(env, GT2_GGUF_REPO = "unsloth/gemma-4-E2B-it-GGUF", GT2_GGUF_QUANT = "UD-IQ2_M")
+        senv = dict(env, UNSLOTH_STUDIO_MAX_EXCEPTION_CHARS = "60000", GT2_GGUF_REPO = "unsloth/gemma-4-E2B-it-GGUF", GT2_GGUF_QUANT = "UD-IQ2_M")
         obs["studio_home"] = os.environ.get("UNSLOTH_STUDIO_HOME")
         obs["runs"] = {}
         for tag in ("zoo_installed", "zoo_pr3452"):
