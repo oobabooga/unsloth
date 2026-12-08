@@ -193,10 +193,11 @@ if [ "$IF_NEWER" = "1" ]; then
     fi
     # Both decisions below need a working tree: the release it holds, for the downgrade
     # guard, and a server, or "up to date" would vouch for a broken install.
+    # -f too: -x alone also holds for a searchable directory
     server="no"
-    if [ -x "$INSTALL_DIR/llama-server" ] || [ -x "$INSTALL_DIR/build/bin/llama-server" ]; then
-        server="yes"
-    fi
+    for s in "$INSTALL_DIR/llama-server" "$INSTALL_DIR/build/bin/llama-server"; do
+        if [ -f "$s" ] && [ -x "$s" ]; then server="yes"; fi
+    done
     if present "$INSTALL_DIR" && { [ "$CUR" = "unknown" ] || [ "$server" = "no" ]; }; then
         echo "[llama-update] $INSTALL_DIR is incomplete (release: $CUR, llama-server: $server); left as it is" >&2
         echo "[llama-update] (run unsloth-llama-update to reinstall it)" >&2

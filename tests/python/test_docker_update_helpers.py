@@ -1389,6 +1389,24 @@ def test_llama_if_newer_leaves_an_incomplete_owned_tree(tmp_path: Path, damage, 
     assert "fetching" not in res.stdout
 
 
+
+@pytest.mark.parametrize("volume", [False, True])
+@pytest.mark.parametrize("latest", ["b300", "b400"])
+def test_llama_if_newer_does_not_take_a_directory_for_the_server(tmp_path: Path, volume, latest):
+    """The review's case: -x also holds for a searchable directory, so a directory named
+    llama-server passed as a server: "up to date" at the same release, replaced (with its
+    contents) at a newer one."""
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, "b300")
+    (install / "llama-server").unlink()
+    (install / "llama-server").mkdir()
+    (install / "llama-server" / "notes.txt").write_text("KEEP\n")
+    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest, volume = volume))
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "is incomplete" in res.stderr, res.stderr
+    assert (install / "llama-server" / "notes.txt").read_text() == "KEEP\n"
+
+
 def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
     fcntl = pytest.importorskip("fcntl")
     env = _llama_env(tmp_path, latest = "b2222-new")
