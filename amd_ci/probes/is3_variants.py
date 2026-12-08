@@ -27,6 +27,14 @@ VARIANTS = {
     "d05_hiplike": ("train", ["--drop", "0.05"], {"UNSLOTH_FUSED_LINEAR_FLASH": "0", "UNSLOTH_LOGPROB_FP32_LOGITS": "0"}),
     "d05_gc_true": ("train", ["--drop", "0.05", "--gc", "true"], {}),
     "d0_return_logits": ("train", ["--drop", "0"], {"UNSLOTH_RETURN_LOGITS": "1"}),
+    "d05_keep_on_device": ("train", ["--drop", "0.05"], {"UNSLOTH_GC_KEEP_ON_DEVICE": "1"}),
+    "d05_sdma0": ("train", ["--drop", "0.05"], {"HSA_ENABLE_SDMA": "0"}),
+    "d05_no_double_buffer": ("train", ["--drop", "0.05"], {"UNSLOTH_DISABLE_DOUBLE_BUFFER": "1"}),
+    "d05_no_pinned": ("train", ["--drop", "0.05"], {"UNSLOTH_DISABLE_PINNED_MEMORY": "1"}),
+    "d0_gc_false": ("train", ["--drop", "0", "--gc", "false"], {}),
+    "d05_side_sleep": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000"}),
+    "d05_side_sleep_offload": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000", "UNSLOTH_GC_KEEP_ON_DEVICE": "0"}),
+    "d05_side_sleep_rl": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000", "UNSLOTH_RETURN_LOGITS": "1"}),
     "d05_gc_false": ("train", ["--drop", "0.05", "--gc", "false"], {}),
 }
 
@@ -63,7 +71,7 @@ for name in [v for v in a.variants.split(",") if v]:
     rec = {"rc": rc, "seconds": round(time.time() - t0, 1), "env": env, "args": args}
     try:
         r = json.loads(cell_out.read_text())
-        for k in ("finished", "n_bad_steps", "n_bad", "worst_grad_rel_err", "error", "versions", "data",
+        for k in ("side_sleep", "finished", "n_bad_steps", "n_bad", "worst_grad_rel_err", "error", "versions", "data",
                   "fused_linear_calls", "train_s"):
             if k in r:
                 rec[k] = r[k]

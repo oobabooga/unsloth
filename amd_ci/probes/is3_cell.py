@@ -83,9 +83,41 @@ def synth_texts(tok, n = 300, seed = 3407):
     return out
 
 
+def _install_side_stream_delay():
+    """IS3_SIDE_SLEEP=<cycles>: before every copy issued on a non-default stream, spin that stream for <cycles>
+    (torch.cuda._sleep). Widens any missing cross-stream ordering (reuse of a block a side-stream copy still
+    reads or writes) so it shows on any GPU, not only where the hardware happens to lose the race."""
+    import torch
+    cycles = int(os.environ.get("IS3_SIDE_SLEEP", "0") or 0)
+    if cycles <= 0 or not torch.cuda.is_available():
+        return
+    res["side_sleep"] = {"cycles": cycles, "hits": 0}
+
+    def on_side():
+        try:
+            return torch.cuda.current_stream() != torch.cuda.default_stream()
+        except Exception:  # noqa: BLE001
+            return False
+    orig_copy, orig_to = torch.Tensor.copy_, torch.Tensor.to
+
+    def copy_(self, src, non_blocking = False):
+        if on_side() and (self.is_cuda or getattr(src, "is_cuda", False)):
+            torch.cuda._sleep(cycles)
+            res["side_sleep"]["hits"] += 1
+        return orig_copy(self, src, non_blocking)
+
+    def to(self, *args, **kw):
+        if self.is_cuda and on_side():
+            torch.cuda._sleep(cycles)
+            res["side_sleep"]["hits"] += 1
+        return orig_to(self, *args, **kw)
+    torch.Tensor.copy_, torch.Tensor.to = copy_, to
+
+
 def train():
     from unsloth import FastLanguageModel
     import torch
+    _install_side_stream_delay()
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
     from transformers import TrainerCallback
