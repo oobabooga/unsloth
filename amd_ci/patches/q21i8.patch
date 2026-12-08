@@ -1,0 +1,123 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_eager.py b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+index bf862a9de..7eb4a5f8e 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_eager.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+@@ -2,7 +2,8 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ """Eager Qwen-Image-2.1 renders before the deferred profile: fused q/k RMSNorm + RoPE (fp32 sum of squares may
+-differ in the last bit) and bit-identical broadcast modulation. Kill switch UNSLOTH_DIFFUSION_Q21_EAGER_FAST=0"""
++differ in the last bit; the norm rounds the way the installed RMSNorm forward does) and bit-identical broadcast
++modulation. Kill switch UNSLOTH_DIFFUSION_Q21_EAGER_FAST=0"""
+ 
+ from __future__ import annotations
+ 
+@@ -130,6 +131,7 @@ def _kernel() -> Any:
+         ROWS: tl.constexpr,  # rows per program
+         REAL_FMA_X: tl.constexpr,  # fma pairing of real part
+         IMAG_FMA_X: tl.constexpr,  # fma pairing of imag part
++        ONE_ROUND: tl.constexpr,  # the eager tier's F.rms_norm: x * rsqrt * weight in fp32, one rounding
+     ):
+         pid = tl.program_id(0).to(tl.int64)
+         rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+@@ -146,13 +148,18 @@ def _kernel() -> Any:
+         dt = xe.dtype
+         xe = xe.to(tl.float32)
+         xo = xo.to(tl.float32)
+-        # diffusers RMSNorm: x * rsqrt in fp32, round, then * weight, round
+         ms = (tl.sum(_mul(xe, xe), axis = 1) + tl.sum(_mul(xo, xo), axis = 1)) * (0.5 / HALF)
+         r = _rsqrt(_add(ms, eps))[:, None]
+         we = tl.load(w_ptr + 2 * i).to(tl.float32)[None, :]
+         wo = tl.load(w_ptr + 2 * i + 1).to(tl.float32)[None, :]
+-        a = _mul(_mul(xe, r).to(dt).to(tl.float32), we).to(dt).to(tl.float32)
+-        bb = _mul(_mul(xo, r).to(dt).to(tl.float32), wo).to(dt).to(tl.float32)
++        if ONE_ROUND:
++            # the eager tier's F.rms_norm: x * rsqrt * weight in fp32, round once
++            a = _mul(_mul(xe, r), we).to(dt).to(tl.float32)
++            bb = _mul(_mul(xo, r), wo).to(dt).to(tl.float32)
++        else:
++            # diffusers RMSNorm: x * rsqrt in fp32, round, then * weight, round
++            a = _mul(_mul(xe, r).to(dt).to(tl.float32), we).to(dt).to(tl.float32)
++            bb = _mul(_mul(xo, r).to(dt).to(tl.float32), wo).to(dt).to(tl.float32)
+         # the fma pairing this card's complex multiply uses
+         fo = s[:, None] * f_stride + 2 * i[None, :]
+         c = tl.load(f_ptr + fo, mask = m, other = 0.0)
+@@ -226,6 +233,19 @@ def _eligible(x: Any, norm: Any, freqs: Any) -> bool:
+     )
+ 
+ 
++def _one_round(norm: Any) -> bool:
++    """The norm the kernel stands in for is the eager tier's RMSNorm (F.rms_norm, one rounding), not diffusers' (two).
++    Rounding as it does keeps the step-on q/k on the step-off values, which INT8 attention would otherwise amplify."""
++    import inspect
++
++    forward = getattr(type(norm), "forward", None)
++    if forward is None or forward is _STOCK.get("rmsnorm_forward"):
++        return False
++    from .diffusion_eager_patches import _rmsnorm_forward
++
++    return getattr(inspect.unwrap(forward), "__code__", None) is _rmsnorm_forward.__code__
++
++
+ def _stock_norm(norm: Any) -> bool:
+     """Stock forward or the eager tier's RMSNorm (installed on render 3); they differ only in rounding x * rsqrt."""
+     import inspect
+@@ -273,6 +293,7 @@ def _norm_rope(x: Any, norm: Any, freqs: Any) -> Optional[Any]:
+                 ROWS = _ROWS,
+                 REAL_FMA_X = fusion[0] == "x",
+                 IMAG_FMA_X = fusion[1] == "x",
++                ONE_ROUND = _one_round(norm),
+                 num_warps = _WARPS,
+                 **_launch_options(),
+             )
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_eager.py b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+index 53603b63d..773b5b764 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_eager.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+@@ -457,3 +457,46 @@ def test_the_load_site_installs_before_tp2_placement():
+     engage = src.index("_tp2_engage(", site)
+     assert site < min(place, engage)
+     assert src.count("q21_eager(pipe, logger)") == 1
++
++
++def test_the_kernel_rounds_the_norm_the_way_the_installed_forward_does(monkeypatch):
++    """Stock diffusers RMSNorm rounds x * rsqrt, then * weight; the eager tier's F.rms_norm rounds once. The fused step
++    stands in for whichever is installed, so its q/k carry the same rounding as the step-off render."""
++    from core.inference import diffusion_eager_patches as ep
++
++    assert e.install()
++    norm = qmod.RMSNorm(16, eps = 1e-6)
++    assert not e._one_round(norm)
++    monkeypatch.setattr(qmod.RMSNorm, "forward", ep._rmsnorm_forward)
++    assert e._one_round(norm)
++    monkeypatch.setattr(qmod.RMSNorm, "forward", lambda self, x: x)
++    assert not e._one_round(norm)
++
++
++@pytest.mark.parametrize("patched", [False, True])
++def test_norm_rope_launches_with_the_installed_norms_rounding(patched, monkeypatch):
++    import contextlib
++
++    from core.inference import diffusion_eager_patches as ep
++
++    assert e.install()
++    if patched:
++        monkeypatch.setattr(qmod.RMSNorm, "forward", ep._rmsnorm_forward)
++    seen = {}
++
++    class _Launcher:
++        def __getitem__(self, grid):
++            def launch(*args, **kwargs):
++                seen.update(kwargs)
++
++            return launch
++
++    monkeypatch.setattr(e, "_eligible", lambda *a: True)
++    monkeypatch.setattr(e, "_fusion", lambda device: ("x", "x"))
++    monkeypatch.setattr(e, "_kernel", lambda: _Launcher())
++    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
++    norm = qmod.RMSNorm(16, eps = 1e-6).to(torch.bfloat16)
++    x = torch.randn(1, 4, 2, 16, dtype = torch.bfloat16)
++    freqs = torch.polar(torch.ones(4, 8), torch.rand(4, 8))
++    assert e._norm_rope(x, norm, freqs) is not None
++    assert seen["ONE_ROUND"] is patched
