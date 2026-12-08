@@ -22,7 +22,7 @@ import time
 import traceback
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--mode", default = "train", choices = ("train", "stress"))
+ap.add_argument("--mode", default = "train", choices = ("train", "stress", "sdpa"))
 ap.add_argument("--out", required = True)
 ap.add_argument("--drop", type = float, default = 0.05)
 ap.add_argument("--steps", type = int, default = 30)
@@ -31,9 +31,19 @@ ap.add_argument("--gc", default = "unsloth")
 ap.add_argument("--model", default = "unsloth/Qwen3-0.6B")
 ap.add_argument("--max-length", type = int, default = 2048)
 ap.add_argument("--sentinel", type = int, default = 1)
+ap.add_argument("--plain", type = int, default = 0)
 a = ap.parse_args()
 
 BAD_AMAX = 1e4
+if os.environ.get("IS3_DEBUG_AGENT") == "1":
+    import importlib.util as _iu
+    _spec = _iu.find_spec("_rocm_sdk_core")
+    if _spec and _spec.submodule_search_locations:
+        _lib = os.path.join(list(_spec.submodule_search_locations)[0], "lib", "librocm-debug-agent.so.2")
+        if os.path.exists(_lib):
+            os.environ["HSA_TOOLS_LIB"] = _lib
+            os.environ.setdefault("ROCM_DEBUG_AGENT_OPTIONS", "--all")
+            print("IS3 debug agent", _lib, flush = True)
 res = {"mode": a.mode, "argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items()
        if k.startswith(("UNSLOTH_", "HIP_", "AMD_", "PYTORCH_", "TORCH_", "HSA_", "CUDA_LAUNCH"))}}
 
@@ -115,22 +125,41 @@ def _install_side_stream_delay():
 
 
 def train():
-    from unsloth import FastLanguageModel
+    if not a.plain:
+        from unsloth import FastLanguageModel
     import torch
     _install_side_stream_delay()
+    sdp = os.environ.get("IS3_SDP", "")
+    if sdp:
+        torch.backends.cuda.enable_flash_sdp(sdp == "flash")
+        torch.backends.cuda.enable_mem_efficient_sdp(sdp == "efficient")
+        torch.backends.cuda.enable_math_sdp(True)
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        res["sdp"] = sdp
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
     from transformers import TrainerCallback
 
     res["versions"] = versions()
     save()
-    model, tok = FastLanguageModel.from_pretrained(a.model, max_seq_length = 2048, load_in_4bit = False)
-    ugc = {"unsloth": "unsloth", "true": True, "false": False}[a.gc]
-    model = FastLanguageModel.get_peft_model(
-        model, r = 16, lora_alpha = 32, lora_dropout = a.drop,
-        target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        use_gradient_checkpointing = ugc, random_state = 3407,
-    )
+    tms = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    if a.plain:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from peft import LoraConfig, get_peft_model
+        tok = AutoTokenizer.from_pretrained(a.model)
+        model = AutoModelForCausalLM.from_pretrained(a.model, dtype = torch.bfloat16).to("cuda")
+        if a.gc != "false":
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+            model.enable_input_require_grads()
+        model = get_peft_model(model, LoraConfig(r = 16, lora_alpha = 32, lora_dropout = a.drop, target_modules = tms,
+                                                 task_type = "CAUSAL_LM"))
+    else:
+        model, tok = FastLanguageModel.from_pretrained(a.model, max_seq_length = 2048, load_in_4bit = False)
+        ugc = {"unsloth": "unsloth", "true": True, "false": False}[a.gc]
+        model = FastLanguageModel.get_peft_model(
+            model, r = 16, lora_alpha = 32, lora_dropout = a.drop, target_modules = tms,
+            use_gradient_checkpointing = ugc, random_state = 3407,
+        )
     texts = synth_texts(tok)
     lens = [len(tok(t)["input_ids"]) for t in texts]
     res["data"] = {"n": len(texts), "min_tokens": min(lens), "max_tokens": max(lens), "mean": sum(lens) / len(lens)}
@@ -169,6 +198,7 @@ def train():
         learning_rate = 2e-4, bf16 = True, logging_steps = 1, dataset_text_field = "text",
         output_dir = os.path.join(os.path.dirname(os.path.abspath(a.out)), "trainer_out"), report_to = "none",
         optim = "adamw_torch", save_strategy = "no", packing = False, max_length = a.max_length, seed = 3407,
+        **({"gradient_checkpointing": a.gc != "false", "gradient_checkpointing_kwargs": {"use_reentrant": False}} if a.plain else {}),
     )
     tr = SFTTrainer(model = model, processing_class = tok, train_dataset = ds, args = args, callbacks = [CB()])
     orig = tr.training_step
@@ -284,8 +314,77 @@ def stress():
     save()
 
 
+def sdpa():
+    """Per-segment causal SDPA (the packed-row path on ROCm) with Qwen3-0.6B shapes, forward + backward, no
+    serialization; NaN sentinel in free blocks; checked against fp32 math per segment. IS3_SDP picks backend."""
+    import torch
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    res["versions"] = versions()
+    dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    if dev.type == "cpu":
+        a.sentinel = 0
+    be = {"flash": SDPBackend.FLASH_ATTENTION, "efficient": SDPBackend.EFFICIENT_ATTENTION,
+          "math": SDPBackend.MATH}[os.environ.get("IS3_SDP", "flash") or "flash"]
+    H, KV, D = 16, 8, 128
+    rng = random.Random(0)
+    g = torch.Generator().manual_seed(0)
+    rows = []
+    res["iters"] = rows
+    for it in range(a.iters):
+        lens = [rng.randint(150, 520) for _ in range(rng.randint(3, 5))]
+        T = sum(lens)
+        if a.sentinel:
+            free_b = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            chunks = []
+            try:
+                for sz in (1 << 26, 1 << 24, 1 << 22, 1 << 20, 1 << 18):
+                    while free_b > sz * 2:
+                        chunks.append(torch.full((sz // 2,), float("nan"), device = dev, dtype = torch.bfloat16))
+                        free_b -= sz
+            except torch.OutOfMemoryError:
+                pass
+            del chunks
+        q = torch.randn(1, T, H, D, generator = g).to(dev, torch.bfloat16).transpose(1, 2).requires_grad_()
+        k = torch.randn(1, T, KV, D, generator = g).to(dev, torch.bfloat16).transpose(1, 2).requires_grad_()
+        v = torch.randn(1, T, KV, D, generator = g).to(dev, torch.bfloat16).transpose(1, 2).requires_grad_()
+        go = torch.randn(1, H, T, D, generator = g).to(dev, torch.bfloat16)
+        outs, s = [], 0
+        with sdpa_kernel([be]):
+            for n in lens:
+                qs, ks, vs = (x[:, :, s:s + n] for x in (q, k, v))
+                outs.append(F.scaled_dot_product_attention(qs, ks, vs, is_causal = True, enable_gqa = True))
+                s += n
+            out = torch.cat(outs, 2)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), go)
+        # fp32 reference
+        q32, k32, v32 = (x.detach().float().requires_grad_() for x in (q, k, v))
+        ro, s = [], 0
+        for n in lens:
+            qs, ks, vs = (x[:, :, s:s + n] for x in (q32, k32, v32))
+            ro.append(F.scaled_dot_product_attention(qs, ks.repeat_interleave(H // KV, 1), vs.repeat_interleave(H // KV, 1),
+                                                     is_causal = True))
+            s += n
+        rout = torch.cat(ro, 2)
+        rq, rk, rv = torch.autograd.grad(rout, (q32, k32, v32), go.float())
+        errs = {}
+        for name, got, want in (("out", out, rout), ("dq", dq, rq), ("dk", dk, rk), ("dv", dv, rv)):
+            got = got.float()
+            errs[name] = float((got - want).abs().max() / want.abs().max().clamp_min(1e-6)) \
+                if bool(torch.isfinite(got).all()) else float("inf")
+        rows.append({"it": it, "lens": lens, **errs})
+        if it % 20 == 0 or max(errs.values()) > 0.1:
+            print(f"IT {it} lens={lens} {errs}", flush = True)
+            save()
+        del q, k, v, go, out, dq, dk, dv, q32, k32, v32, rout, rq, rk, rv, outs, ro
+    res["n_bad"] = sum(1 for r in rows if max(r[x] for x in ("out", "dq", "dk", "dv")) > 0.1)
+    res["worst_grad_rel_err"] = max(max(r[x] for x in ("out", "dq", "dk", "dv")) for r in rows)
+    res["finished"] = True
+    save()
+
+
 try:
-    (train if a.mode == "train" else stress)()
+    {"train": train, "stress": stress, "sdpa": sdpa}[a.mode]()
 except BaseException as e:  # noqa: BLE001
     res["error"] = f"{type(e).__name__}: {e}"[:2000]
     res["traceback"] = traceback.format_exc()[-6000:]

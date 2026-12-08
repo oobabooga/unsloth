@@ -35,6 +35,21 @@ VARIANTS = {
     "d05_side_sleep": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000"}),
     "d05_side_sleep_offload": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000", "UNSLOTH_GC_KEEP_ON_DEVICE": "0"}),
     "d05_side_sleep_rl": ("train", ["--drop", "0.05"], {"IS3_SIDE_SLEEP": "20000000", "UNSLOTH_RETURN_LOGITS": "1"}),
+    "d0_dbg": ("train", ["--drop", "0"], {"IS3_DEBUG_AGENT": "1"}),
+    "d0_plain": ("train", ["--drop", "0", "--plain", "1"], {}),
+    "d05_plain": ("train", ["--drop", "0.05", "--plain", "1"], {}),
+    "d0_plain_nogc": ("train", ["--drop", "0", "--plain", "1", "--gc", "false"], {}),
+    "d0_compile_off": ("train", ["--drop", "0"], {"UNSLOTH_COMPILE_DISABLE": "1"}),
+    "d0_serialize": ("train", ["--drop", "0"], {"AMD_SERIALIZE_KERNEL": "3"}),
+    "d0_fused_linear0": ("train", ["--drop", "0"], {"UNSLOTH_FUSED_LINEAR": "0"}),
+    "d0_sdma0": ("train", ["--drop", "0"], {"HSA_ENABLE_SDMA": "0"}),
+    "d0_nopf": ("train", ["--drop", "0"], {"UNSLOTH_DISABLE_AUTO_PADDING_FREE": "1"}),
+    "d05_nopf": ("train", ["--drop", "0.05"], {"UNSLOTH_DISABLE_AUTO_PADDING_FREE": "1"}),
+    "d0_sdp_math": ("train", ["--drop", "0"], {"IS3_SDP": "math"}),
+    "d0_sdp_eff": ("train", ["--drop", "0"], {"IS3_SDP": "efficient"}),
+    "sdpa_flash": ("sdpa", [], {"IS3_SDP": "flash"}),
+    "sdpa_eff": ("sdpa", [], {"IS3_SDP": "efficient"}),
+    "sdpa_flash_ser": ("sdpa", [], {"IS3_SDP": "flash", "AMD_SERIALIZE_KERNEL": "3"}),
     "d05_gc_false": ("train", ["--drop", "0.05", "--gc", "false"], {}),
 }
 
@@ -81,7 +96,8 @@ for name in [v for v in a.variants.split(",") if v]:
                                 if s["bad_micro"] or not (s.get("grad_norm") is None or s["grad_norm"] < 1e4)]
             rec["grad_norms"] = [s.get("grad_norm") for s in r["steps"]]
         if "iters" in r:
-            rec["bad_iters"] = [x for x in r["iters"] if not x["finite"] or x["grad_rel_err"] > 0.05][:20]
+            rec["bad_iters"] = [x for x in r["iters"] if not x.get("finite", True) or x.get("grad_rel_err", 0) > 0.05
+                                or max(x.get(k, 0) for k in ("out", "dq", "dk", "dv")) > 0.1][:20]
     except Exception as ex:  # noqa: BLE001
         rec["parse_error"] = repr(ex)
     try:
