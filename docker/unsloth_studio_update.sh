@@ -4,8 +4,9 @@
 # pre-built frontend, which ships inside the unsloth wheel) and restarts the
 # Studio service. The torch/CUDA stack is left untouched.
 #
-# llama.cpp is brought to the newest release first (unsloth-llama-update --if-newer):
-# new models often need a newer llama.cpp than the image was built with. A failed
+# Before Studio's packages move, llama.cpp is brought to the newest release
+# (unsloth-llama-update --if-newer): new models often need a newer llama.cpp than the
+# image was built with. Only the image's own llama.cpp tree is replaced. A failed
 # llama.cpp update keeps the previous build and does not stop the Studio update.
 #
 #   docker exec <container> unsloth-studio-update              # latest PyPI release
@@ -218,18 +219,21 @@ if [ "$RECOVER_ONLY" = "1" ]; then
     exit 0
 fi
 
-# Before anything of Studio's moves, so the restart below starts Studio on the new build
-# and a Studio rollback never has a llama.cpp swap in flight. The swap is its own atomic
-# update, so a failure here leaves the previous build and the Studio update goes on.
-if [ "$UPDATE_LLAMA" = "1" ]; then
-    LLAMA_UPDATER="$(command -v unsloth-llama-update || true)"
-    if [ -z "$LLAMA_UPDATER" ]; then
+# Called once the checks that end in "nothing was changed" have passed, and before
+# Studio's own files move: the restart then starts Studio on the new build, and a Studio
+# rollback never has a llama.cpp swap in flight. The swap is its own atomic update with
+# its own lock, so a failure leaves the previous build and the Studio update goes on.
+update_llama_cpp() {
+    [ "$UPDATE_LLAMA" = "1" ] || return 0
+    local updater
+    updater="$(command -v unsloth-llama-update || true)"
+    if [ -z "$updater" ]; then
         log "no unsloth-llama-update here; llama.cpp was left as it is"
-    elif ! "$LLAMA_UPDATER" --if-newer; then
+    elif ! "$updater" --if-newer; then
         LLAMA_FAILED=1
         log "WARNING: llama.cpp was not updated (see above); the previous build stays"
     fi
-fi
+}
 
 # The tree must import AND have studio/frontend/dist: without it `unsloth studio` exits
 # and supervisord parks it FATAL. From /, so a `studio` dir in the cwd cannot answer.
@@ -464,6 +468,7 @@ if [ -n "$REF" ]; then
         echo "unsloth-studio-update: the frontend for '${REF}' did not build; nothing was changed." >&2
         exit 1
     fi
+    update_llama_cpp
     # a fresh name (mktemp) and -T: an existing directory of the same name would make mv
     # nest the tree inside it, and restore would then move that wrapper over src
     PREV_SRC="$(mktemp -d "$SRC_DIR/.src-prev.XXXXXX")" && rmdir "$PREV_SRC"
@@ -473,7 +478,7 @@ if [ -n "$REF" ]; then
     mv -T "$SRC" "$PREV_SRC"
     if ! mv -T "$STAGE" "$SRC"; then
         mv -T "$PREV_SRC" "$SRC" && SWAPPED=0
-        echo "unsloth-studio-update: could not move the new source tree into place; nothing was changed." >&2
+        echo "unsloth-studio-update: could not move the new source tree into place; Unsloth Studio was not changed." >&2
         exit 1
     fi
     STAGE=""
@@ -495,6 +500,7 @@ else
             | sed -E 's/^unsloth\[([^]]*)\]/unsloth[studio,\1]/; t; s/^unsloth([=<>!~;@ ]|$)/unsloth[studio]\1/' \
             | tr '\n' ' ')"
     fi
+    update_llama_cpp
     log "installing latest release of: $_pkgs"
     keep_record
     INSTALLING=1

@@ -8,8 +8,8 @@
 #   docker exec <container> unsloth-llama-update            # latest release
 #   docker exec <container> unsloth-llama-update --tag b9773-mix-1f1aaa4
 #   docker exec <container> unsloth-llama-update --check    # report only, no download
-#   docker exec <container> unsloth-llama-update --if-newer # install only when the latest
-#                                                           # release differs and is not older
+#   docker exec <container> unsloth-llama-update --if-newer # only a newer release, and only
+#                                                           # over the image's own tree
 #
 # This reuses the build-time fetcher, which resolves the latest release via the
 # GitHub /releases/latest redirect (no API token, not rate-limited) and installs
@@ -30,6 +30,7 @@ REPO="unslothai/llama.cpp"
 TAG="latest"
 CHECK_ONLY=0
 IF_NEWER=0
+FRESH=0
 
 # the header comment, up to the first line that is not one
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { print }' "$0"; }
@@ -86,11 +87,13 @@ print(m.resolve_latest_tag(sys.argv[2]))
 PY
 }
 
-CUR="$(installed_tag)"
-echo "[llama-update] install dir: $INSTALL_DIR"
-echo "[llama-update] installed:   $CUR"
+# -L too: a dangling symlink still occupies the path
+present() { [ -e "$1" ] || [ -L "$1" ]; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
+    CUR="$(installed_tag)"
+    echo "[llama-update] install dir: $INSTALL_DIR"
+    echo "[llama-update] installed:   $CUR"
     LATEST="$(resolve_latest)"
     echo "[llama-update] latest:      ${LATEST:-unknown}"
     # resolve_latest swallows every failure into "", so an empty value means the
@@ -108,10 +111,44 @@ if [ "$CHECK_ONLY" = "1" ]; then
     exit 0
 fi
 
-# --if-newer (what unsloth-studio-update runs): skip the download when the release is
-# already installed, and never replace a newer build with an older "latest". The tag is
-# pinned to what was compared, so the install cannot move to a release published since.
+# One writer at a time, from recovery through the swap: unsloth-studio-update runs this
+# too, and two runs would each put their own release over the other's. Held on an open
+# fd, so the kernel drops it however the run ends.
+LOCK="${INSTALL_DIR}.update.lock"
+command -v flock >/dev/null 2>&1 || { echo "unsloth-llama-update: flock (util-linux) is missing; refusing to run unlocked." >&2; exit 1; }
+exec 8>>"$LOCK" || { echo "unsloth-llama-update: cannot open $LOCK" >&2; exit 1; }
+if ! flock -n 8; then
+    echo "unsloth-llama-update: another unsloth-llama-update is running (holding $LOCK); wait for it to finish, then retry. Nothing was changed." >&2
+    exit 1
+fi
+
+# A SIGKILL between the two renames of the swap runs no trap and leaves only the backup.
+# Put it back before anything reads the installed release or can exit.
+if ! present "$INSTALL_DIR"; then
+    stranded="$(ls -1dt -- "$INSTALL_DIR".old.* 2>/dev/null | head -n 1 || true)"
+    if [ -n "$stranded" ]; then
+        echo "[llama-update] restoring the install an interrupted update left at $stranded"
+        mv -T "$stranded" "$INSTALL_DIR"
+    else
+        echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
+        FRESH=1
+    fi
+fi
+
+CUR="$(installed_tag)"
+echo "[llama-update] install dir: $INSTALL_DIR"
+echo "[llama-update] installed:   $CUR"
+
+# --if-newer (what unsloth-studio-update runs) changes only the image's own tree, and only
+# for a release llama_cpp_freshness.is_behind would also offer: a lower base build or a
+# bare bNNNN over a mix of the same base is not newer. The tag is pinned to what was
+# compared, so the install cannot move to a release published since.
 if [ "$IF_NEWER" = "1" ]; then
+    if present "$INSTALL_DIR" && [ ! -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
+        echo "[llama-update] $INSTALL_DIR was not installed by this image (no .unsloth-studio-owned); left as it is"
+        echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
+        exit 0
+    fi
     WANT="$TAG"
     [ "$WANT" = "latest" ] && WANT="$(resolve_latest)"
     if [ -z "$WANT" ]; then
@@ -126,9 +163,15 @@ if [ "$IF_NEWER" = "1" ]; then
     build_of() { case "$1" in b[0-9]*) _n="${1#b}"; echo "${_n%%[!0-9]*}";; esac; }
     _want_build="$(build_of "$WANT")"
     _cur_build="$(build_of "$CUR")"
-    if [ -n "$_want_build" ] && [ -n "$_cur_build" ] && [ "$_want_build" -lt "$_cur_build" ]; then
-        echo "[llama-update] the installed $CUR is newer than $WANT; left as it is"
-        exit 0
+    if [ -n "$_want_build" ] && [ -n "$_cur_build" ]; then
+        if [ "$_want_build" -lt "$_cur_build" ]; then
+            echo "[llama-update] the installed $CUR is newer than $WANT; left as it is"
+            exit 0
+        fi
+        if [ "$_want_build" = "$_cur_build" ] && [ "$WANT" = "b$_want_build" ]; then
+            echo "[llama-update] the installed $CUR carries patches the bare $WANT lacks; left as it is"
+            exit 0
+        fi
     fi
     echo "[llama-update] newer release: $WANT"
     TAG="$WANT"
@@ -136,20 +179,6 @@ fi
 
 # a sibling temp dir is on the same filesystem, so the swap is an atomic rename
 parent="$(dirname "$INSTALL_DIR")"
-
-# -L too: a dangling symlink still occupies the path
-present() { [ -e "$1" ] || [ -L "$1" ]; }
-
-# a SIGKILL between the two renames of the swap runs no trap and leaves only the backup
-if ! present "$INSTALL_DIR"; then
-    stranded="$(ls -1dt -- "$INSTALL_DIR".old.* 2>/dev/null | head -n 1 || true)"
-    if [ -n "$stranded" ]; then
-        echo "[llama-update] restoring the install an interrupted update left at $stranded"
-        mv -T "$stranded" "$INSTALL_DIR"
-    else
-        echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
-    fi
-fi
 
 # A named volume mounted AT the install dir cannot be renamed (EBUSY), so swap its
 # CONTENTS instead. UNSLOTH_LLAMA_UPDATE_IN_PLACE=1/0 overrides autodetection.
@@ -222,8 +251,11 @@ new="$work/llama.cpp"
 echo "[llama-update] fetching llama.cpp '$TAG' ($ARCH portable) ..."
 "$PY" "$FETCHER" "$TAG" "$ARCH" "$new"
 
-# preserve the Studio ownership marker so setup.sh keeps recognising the dir
-[ -e "$INSTALL_DIR/.unsloth-studio-owned" ] && touch "$new/.unsloth-studio-owned"
+# keep the Studio ownership marker so setup.sh and --if-newer keep recognising the dir;
+# a tree this run installs where there was none is the image's own too
+if [ "$FRESH" = "1" ] || [ -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
+    touch "$new/.unsloth-studio-owned"
+fi
 
 echo "[llama-update] swapping into place ..."
 if [ "$IN_PLACE" = "1" ]; then
