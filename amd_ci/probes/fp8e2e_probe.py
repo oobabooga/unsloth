@@ -17,7 +17,7 @@ work.mkdir(parents = True, exist_ok = True)
 cell_out, log = work / "cell.json", work / "cell.log"
 env = dict(os.environ)
 env.update({"PYTHONFAULTHANDLER": "1", "PYTHONUTF8": "1", "UNSLOTH_DISABLE_AUTO_UPDATES": "1",
-            "UNSLOTH_COMPILE_LOCATION": str(work / "ucc"), "G927_MODELS": str(work / "models")})
+            "UNSLOTH_COMPILE_LOCATION": str(work / "ucc"), "G927_MODELS": str(work / "models"), "G927_DUMP_EVERY": "300"})
 for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
     env.pop(k, None)
 cmd = [sys.executable, "-u", str(HERE / "g927_cell.py"), "--cell", "fp8_load_ckpt", "--out", str(cell_out),
