@@ -1,0 +1,138 @@
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 204e5ae57..a8143a354 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -756,8 +756,11 @@ def attach_side_branch_(
+     import torch
+     from peft import LoraConfig, inject_adapter_in_model
+ 
++    from .diffusion_native_quant import NATIVE_INT8, is_native_linear
++
+     modules = dict(module.named_modules())
+     deltas = {}
++    native_types: set = set()
+     for m, terms in read_deltas(files, family = family).items():
+         layer = modules.get(m)
+         # a small-M int8 layer sits inside a row-padding wrapper (diffusion_quant_pad.PadToMinM): adapt its Linear
+@@ -772,8 +775,12 @@ def attach_side_branch_(
+             raise ValueError(
+                 f"This LoRA adapts a layer the {label} does not have ({m}); it was trained for a different model."
+             )
+-        if not isinstance(layer, torch.nn.Linear):
++        # native int8 (hosted W8A8 read on RDNA) adapts like the torchao int8 Linear; native fp8 stays refused
++        native = is_native_linear(layer) and getattr(layer, "scheme", None) == NATIVE_INT8
++        if not isinstance(layer, torch.nn.Linear) and not native:
+             raise ValueError(f"The {label} layer {m} is a {type(layer).__name__}, not a Linear.")
++        if native:
++            native_types.add(type(layer))
+         want = (int(layer.out_features), int(layer.in_features))
+         for a, b, _scale in terms:
+             got = (int(b.shape[0]), int(a.shape[1]))
+@@ -801,15 +808,21 @@ def attach_side_branch_(
+     # merge requantizes the codes; the side branch never merges, so the base stays any Linear's own forward.
+     from peft.tuners.lora.layer import Linear as LoraLinear
+ 
+-    config._register_custom_module({torch.nn.Linear: LoraLinear})
++    # Native W8A8 Linears (RDNA hosted int8) are not nn.Linear subclasses: same plain branch over their own forward.
++    config._register_custom_module(
++        {torch.nn.Linear: LoraLinear, **dict.fromkeys(native_types, LoraLinear)}
++    )
+     inject_adapter_in_model(config, module, adapter_name = SIDE_BRANCH_ADAPTER)
+     wrapped = dict(module.named_modules())
+     with torch.no_grad():
+         for m, (a, b) in factors.items():
+             layer = wrapped[m]
+             base = layer.get_base_layer()
++            weight = getattr(base, "weight", None)
+             target = dtype or (
+-                base.weight.dtype if base.weight.dtype.is_floating_point else torch.bfloat16
++                weight.dtype
++                if weight is not None and weight.dtype.is_floating_point
++                else getattr(base, "compute_dtype", None) or torch.bfloat16
+             )
+             la, lb = layer.lora_A[SIDE_BRANCH_ADAPTER], layer.lora_B[SIDE_BRANCH_ADAPTER]
+             if float(layer.scaling[SIDE_BRANCH_ADAPTER]) != 1.0:
+diff --git a/studio/backend/tests/test_h3_video_rdna_lora_gpu.py b/studio/backend/tests/test_h3_video_rdna_lora_gpu.py
+new file mode 100644
+index 000000000..b71e412a0
+--- /dev/null
++++ b/studio/backend/tests/test_h3_video_rdna_lora_gpu.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++"""gfx1151: an H3 LoRA side branch over native int8 W8A8 Linears that run the RDNA Triton kernels."""
++
++import sys
++from pathlib import Path
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++torch = pytest.importorskip("torch")
++pytest.importorskip("peft")
++
++
++def test_lora_side_branch_on_rdna_native_int8(tmp_path):
++    from safetensors.torch import save_file
++
++    from core.inference import diffusion_native_w8a8_rdna as rdna
++    from core.inference import video_lora
++    from core.inference.diffusion_convrot import build_convrot_hadamard, rotate_convrot_activation
++    from core.inference.diffusion_native_quant import native_linear_class
++    from core.inference.rocm_bf16 import _device_gfx_arch, is_rocm_torch
++
++    assert is_rocm_torch(torch) and torch.cuda.is_available(), "needs ROCm torch + a GPU"
++    assert _device_gfx_arch(torch, 0) == "gfx1151"
++    dev = torch.device("cuda:0")
++    assert rdna.prepare(dev), rdna.state()
++    D, G, R = 1024, 256, 8
++    h = build_convrot_hadamard(G, device = "cpu", dtype = torch.float32)
++    gen = torch.Generator().manual_seed(0)
++    native = native_linear_class()
++    attn = torch.nn.Module()
++    ref = {}
++    for n in ("to_q", "to_k", "to_v"):
++        w = torch.randn(D, D, generator = gen) * 0.02
++        w = (w.reshape(D, -1, G) @ h.T).reshape(D, -1)
++        scale = w.abs().amax(dim = 1).clamp(min = 1e-12) / 127.0
++        codes = (w / scale[:, None]).round().clamp(-127, 127).to(torch.int8)
++        stand_in = torch.nn.Linear(D, D, bias = False, device = "meta", dtype = torch.bfloat16)
++        setattr(attn, n, native(stand_in, "int8", act_int8 = True, rot_group = G, codes = codes, scale = scale))
++        ref[n] = codes.float() * scale[:, None]
++    block = torch.nn.Module()
++    block.attn = attn
++    net = torch.nn.Module()
++    net.transformer_blocks = torch.nn.ModuleList([block])
++    net.norm = torch.nn.LayerNorm(D)  # a real denoiser has float parameters beside the int8 buffers
++    a = torch.randn(R, D, generator = gen) * 0.05
++    b = torch.randn(3 * D, R, generator = gen) * 0.05
++    lora = tmp_path / "lora.safetensors"
++    save_file(
++        {
++            "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": a,
++            "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight": b,
++        },
++        str(lora),
++    )
++    # as the loader: built on the host, adapted, then placed on the card
++    assert video_lora.attach_side_branch_(net, [(str(lora), 0.5)], family = "minimax-h3") == 3
++    net = net.to(dev)
++    calls = []
++    mm = rdna._STATE["mm"]
++
++    def spy(*args):
++        calls.append(1)
++        return mm(*args)
++
++    rdna._STATE["mm"] = spy
++    try:
++        x = torch.randn(64, D, generator = gen).to(torch.bfloat16)
++        xr = rotate_convrot_activation(x.float(), h, G)
++        for i, n in enumerate(("to_q", "to_k", "to_v")):
++            got = getattr(net.transformer_blocks[0].attn, n)(x.to(dev)).float().cpu()
++            want = xr @ ref[n].T + (x.float() @ a.T) @ b[D * i : D * (i + 1)].T * 0.5
++            err = (got - want).abs().max().item() / want.abs().max().item()
++            print(f"{n}: rel max err {err:.4f}")
++            assert err < 3e-2, n
++    finally:
++        rdna._STATE["mm"] = mm
++    assert len(calls) == 3, f"RDNA W8A8 kernel ran {len(calls)} times"
