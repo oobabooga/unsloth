@@ -59,13 +59,13 @@ def head_is_worse(base: dict, head: dict) -> tuple:
 
 def table(obs: dict) -> str:
     arms = _arms(obs)
-    L = ["| arm | load s | gen1 s/img | gen2 s/img | gen3 s/img | gen3 steady ms (median from step 2) | prof wall ms | "
-         "kernel sum ms | busy ms | launches |", "|---|---|---|---|---|---|---|---|---|---|"]
+    L = ["| arm | load s | s/img gen1..4 | steady ms gen3 / gen4 (median from step 2) | prof wall ms | "
+         "kernel sum ms | busy ms | launches |", "|---|---|---|---|---|---|---|---|"]
     for a in arms:
         g = {x["gen"]: x for x in a.get("gens") or []}
         p = a.get("prof") or {}
-        L.append(f"| {a['arm']} | {a.get('load_s')} | {g.get(1, {}).get('s_per_image')} | {g.get(2, {}).get('s_per_image')} | "
-                 f"{g.get(3, {}).get('s_per_image')} | {g.get(3, {}).get('steady_ms_from2')} | {a.get('prof_step_wall_ms')} | "
+        L.append(f"| {a['arm']} | {a.get('load_s')} | {[g.get(i, {}).get('s_per_image') for i in (1, 2, 3, 4)]} | "
+                 f"{g.get(3, {}).get('steady_ms_from2')} / {g.get(4, {}).get('steady_ms_from2')} | {a.get('prof_step_wall_ms')} | "
                  f"{round(p.get('kernel_sum_us', 0) / 1000, 1)} | {round(p.get('busy_union_us', 0) / 1000, 1)} | "
                  f"{p.get('n_launch')} |")
     cats = [c for c, _ in CATS] + ["other"]

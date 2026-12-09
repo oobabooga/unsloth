@@ -27,6 +27,12 @@ MODEL = "unsloth/flux-3-image-klein"
 PROMPT = "a red fox sitting in a snowy pine forest at dawn, detailed fur, soft light"
 STEPS = 16
 PROF_STEP = 5
+# bf16 runs the deferred speed profile: generations 1-2 eager, compiled + TunableOp from generation 3
+PROF_GEN = 4
+ARM_ENV = {
+    "int8r128": {"UNSLOTH_NATIVE_INT8_RDNA_TILES": '{"rotq": [128, 32, 8, 1]}'},
+    "int8r128k64": {"UNSLOTH_NATIVE_INT8_RDNA_TILES": '{"rotq": [128, 64, 8, 1]}'},
+}
 
 
 def _kernel_table(trace: dict, t0: float, t1: float) -> dict:
@@ -84,7 +90,7 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
                     "device": torch.cuda.get_device_name(0), "module": sys.modules["core.inference.diffusion"].__file__})
         eng = DiffusionBackend()
         t = time.time()
-        eng.begin_load(MODEL, local_files_only = False, transformer_quant = ("int8" if arm == "int8" else "none"),
+        eng.begin_load(MODEL, local_files_only = False, transformer_quant = ("int8" if arm.startswith("int8") else "none"),
                        text_encoder_quant = "none")
         while True:
             p = eng.load_progress() or {}
@@ -112,7 +118,7 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
             ev = torch.cuda.Event(enable_timing = True)
             ev.record()
             state["events"].setdefault(g, []).append(ev)
-            if g == 2 and state["i"] == PROF_STEP and state["prof"] is not None:
+            if g == PROF_GEN and state["i"] == PROF_STEP and state["prof"] is not None:
                 torch.cuda.synchronize()
                 state["prof"].start()
                 state["prof_t"] = time.perf_counter()
@@ -120,7 +126,7 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
 
         def post(mod, args, output, kwargs = None):
             g = state["gen"]
-            if g == 2 and state["i"] == PROF_STEP + 1 and state["prof"] is not None and "prof_t" in state:
+            if g == PROF_GEN and state["i"] == PROF_STEP + 1 and state["prof"] is not None and "prof_t" in state:
                 torch.cuda.synchronize()
                 obs["prof_step_wall_ms"] = round((time.perf_counter() - state["prof_t"]) * 1000, 2)
                 state["prof"].stop()
@@ -130,12 +136,12 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
         h1 = tr.register_forward_pre_hook(pre)
         h2 = tr.register_forward_hook(post)
         gens = []
-        for g in (1, 2, 3):
+        for g in (1, 2, 3, 4):
             state["gen"], state["i"] = g, 0
-            if g == 2:
+            if g == PROF_GEN:
                 state["prof"] = profile(activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA],
                                         record_shapes = False, with_stack = False)
-            whole = g == 3 and not state.get("prof_done")
+            whole = False
             if whole:  # hooks never saw step 5: profile all of generation 3 instead
                 state["prof"] = profile(activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA])
                 state["prof"].start()
@@ -152,9 +158,9 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
             gens.append({"gen": g, "s_per_image": round(wall, 3), "calls": len(evs), "step_ms": dts,
                          "steady_ms_from2": round(st.median(dts[2:]), 2) if len(dts) > 3 else None,
                          "mean_ms_from2": round(sum(dts[2:]) / len(dts[2:]), 2) if len(dts) > 3 else None})
-            if g == 1:
+            if g in (1, 4):
                 try:
-                    res["images"][0].save(out.with_name(f"img_{arm}.png"))
+                    res["images"][0].save(out.with_name(f"img_{arm}_g{g}.png"))
                 except Exception as e:  # noqa: BLE001
                     obs["img_err"] = repr(e)
             obs["gens"] = gens
@@ -174,7 +180,7 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
             obs["cpu_top"] = [[e.key, e.count, round(e.self_cpu_time_total / 1000, 2)]
                               for e in sorted(ka, key = lambda e: -e.self_cpu_time_total)[:60]]
         else:
-            obs["prof_error"] = f"profiler window not reached (calls gen2 = {len(state['events'].get(2, []))})"
+            obs["prof_error"] = f"profiler window not reached (calls = {len(state['events'].get(PROF_GEN, []))})"
         try:
             from torch._dynamo.utils import counters
 
@@ -197,7 +203,7 @@ def main() -> int:
     ap.add_argument("--checkout", required = True)
     ap.add_argument("--out", required = True)
     ap.add_argument("--arm", default = None)
-    ap.add_argument("--arms", default = "bf16,int8")
+    ap.add_argument("--arms", default = "bf16,int8,int8r128,int8r128k64")
     a = ap.parse_args()
     out = Path(a.out)
     if a.arm:
@@ -234,6 +240,7 @@ def main() -> int:
         env = dict(os.environ)
         env["TORCH_LOGS"] = "graph_breaks,recompiles"
         env["PYTHONUNBUFFERED"] = "1"
+        env.update(ARM_ENV.get(arm, {}))
         t = time.time()
         with open(log, "w", encoding = "utf-8") as lf:
             try:
