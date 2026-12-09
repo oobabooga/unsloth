@@ -1,0 +1,534 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index b0d32bf2d..107cc2e69 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -6019,6 +6019,36 @@ def _placed_on(tensor: Any, device_type: str, is_torchao: Callable[[Any], bool])
+     return tensor.device.type == device_type
+ 
+ 
++def _start_resident_readahead(
++    ordered: list, onload: Any, is_torchao: Callable[[Any], bool], logger: Any = None
++) -> Any:
++    """Sequential file reads ahead of the copy below when the groups' host weights are file-mapped (an unpinned
++    encoder on a low-RAM host faults them in from disk otherwise); None when nothing qualifies. Never raises."""
++    try:
++        from .diffusion_resident_readahead import start_resident_readahead
++
++        def _sources() -> Iterator[Any]:
++            for group in ordered:
++                if getattr(group, "_unsloth_resident", False) or getattr(
++                    group, "offload_to_disk_path", None
++                ):
++                    continue
++                cpu = getattr(group, "cpu_param_dict", None) or {}
++                for t in _resident_tensors(group):
++                    if not _placed_on(t, onload.type, is_torchao):
++                        yield cpu.get(t, t)
++
++        return start_resident_readahead(_sources(), onload, logger)
++    except Exception:  # noqa: BLE001 - the copy faults the pages in itself
++        return None
++
++
++def _finish_resident_readahead(handle: Any, logger: Any = None) -> None:
++    if handle is not None:
++        from .diffusion_resident_readahead import finish_resident_readahead
++        finish_resident_readahead(handle, logger)
++
++
+ def _keep_groups_resident(
+     module: Any,
+     room_mib: int,
+@@ -6033,6 +6063,7 @@ def _keep_groups_resident(
+     ``last``: groups it accepts are considered after every other one (a vision tower a text prompt never runs)."""
+     if room_mib is None or int(room_mib) <= 0 or _env_off(PARTIAL_RESIDENT_ENV):
+         return 0
++    readahead = None
+     try:
+         import torch
+         from diffusers.hooks import group_offloading as go
+@@ -6091,6 +6122,7 @@ def _keep_groups_resident(
+             pass
+         # Tied groups stay together: a streamed partner's offload repoints the shared tensor.
+         tied = _tied_group_closures(ordered, _tensors)
++        readahead = _start_resident_readahead(ordered, onload, is_torchao, logger)
+         done: set = set()
+         for group in ordered:
+             if getattr(group, "offload_to_disk_path", None):
+@@ -6118,6 +6150,8 @@ def _keep_groups_resident(
+             for member in closure:
+                 cpu = getattr(member, "cpu_param_dict", None) or {}
+                 members_tensors = _tensors(member)
++                if readahead is not None:
++                    readahead.reached(cpu.get(t, t) for t in members_tensors)
+                 placed: set = set()
+                 if stable and onload.type == "cuda":
+                     # The step graph recorded the resident groups' addresses: a re-pin lands where the last one did.
+@@ -6167,6 +6201,8 @@ def _keep_groups_resident(
+                 member._unsloth_tied_groups = [g for g in closure if g is not member]
+             left -= need
+             kept += need
++        _finish_resident_readahead(readahead, logger)
++        readahead = None
+         state["streamed"] = _streamed_group_count(ordered)
+         if kept:
+             _bump_placement_epoch()
+@@ -6183,6 +6219,7 @@ def _keep_groups_resident(
+             )
+         return kept >> 20
+     except Exception as exc:  # noqa: BLE001 - streaming every group is the safe state
++        _finish_resident_readahead(readahead, logger)
+         if logger is not None:
+             logger.warning("diffusion.memory: partial residency skipped (%s)", exc)
+         return 0
+diff --git a/studio/backend/core/inference/diffusion_resident_readahead.py b/studio/backend/core/inference/diffusion_resident_readahead.py
+new file mode 100644
+index 000000000..5ec06678e
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_resident_readahead.py
+@@ -0,0 +1,290 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Large sequential file reads ahead of a resident-group copy whose host weights are file-mapped.
++
++An unpinned encoder streams from its safetensors mapping: on a host whose page cache cannot hold the encoder, every
++``.to(device)`` of a resident group faults its pages in one small readahead at a time (measured 9 MB/s for an 8.9 GiB
++text encoder on a 15 GB host). Reader threads read the same file ranges in 16 MiB ``pread`` calls, in the copy's own
++order and at most a window ahead of it, so the copy finds its pages cached. Bytes are never altered: the copy still
++reads the tensors themselves; already cached chunks are skipped (``mincore``). Linux only; off with
++``UNSLOTH_DIFFUSION_RESIDENT_READAHEAD=0``. Torch-free at import."""
++
++from __future__ import annotations
++
++import bisect
++import os
++import sys
++import threading
++import time
++from typing import Any, Iterable, Optional
++
++READAHEAD_ENV = "UNSLOTH_DIFFUSION_RESIDENT_READAHEAD"
++_CHUNK_BYTES = 16 << 20
++_WINDOW_BYTES = 512 << 20
++_MIN_TOTAL_BYTES = 256 << 20
++_THREADS = 4
++_SKIP_PREFIXES = ("/dev/", "/proc/", "/sys/")
++
++
++def readahead_enabled() -> bool:
++    return (os.environ.get(READAHEAD_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++
++
++def _device_wants_readahead(device: Any) -> bool:
++    """A copy onto an accelerator; a CPU target copies nothing."""
++    return getattr(device, "type", str(device)) != "cpu"
++
++
++def _file_mappings() -> list[tuple[int, int, str, int]]:
++    """``(start, end, path, file offset)`` of this process's regular-file mappings, sorted by start."""
++    out: list[tuple[int, int, str, int]] = []
++    with open("/proc/self/maps", "r", encoding = "utf-8", errors = "replace") as handle:
++        for line in handle:
++            parts = line.split(None, 5)
++            if len(parts) < 6:
++                continue
++            path = parts[5].strip()
++            # device nodes (pinned / GPU mappings), memfd, anonymous and deleted files never qualify
++            if not path.startswith("/") or path.startswith(_SKIP_PREFIXES) or path.endswith(" (deleted)"):
++                continue
++            lo, hi = parts[0].split("-")
++            out.append((int(lo, 16), int(hi, 16), path, int(parts[2], 16)))
++    out.sort()
++    return out
++
++
++def _host_parts(tensor: Any) -> list:
++    """The plain CPU tensors holding ``tensor``'s bytes: itself, or a wrapper subclass's inner tensors."""
++    import torch
++
++    if type(tensor) in (torch.Tensor, torch.nn.Parameter):
++        return [tensor]
++    try:
++        from .diffusion_fast_load import _wrapper_subclass_parts
++
++        parts = _wrapper_subclass_parts(tensor)
++    except Exception:  # noqa: BLE001
++        parts = None
++    if parts is not None:
++        return list(parts[2])
++    try:  # GGUF-style plain subclasses expose their own storage
++        return [torch.Tensor._make_subclass(torch.Tensor, tensor, False)]
++    except Exception:  # noqa: BLE001
++        return []
++
++
++def file_backed_spans(sources: Iterable[Any]) -> list[tuple[Any, str, int, int, int]]:
++    """``(source, path, file offset, nbytes, address)`` for every source whose CPU bytes sit in a regular-file mapping, in the
++    order given; each byte range once. Never raises."""
++    if not sys.platform.startswith("linux"):
++        return []
++    try:
++        maps = _file_mappings()
++    except Exception:  # noqa: BLE001 - unreadable maps: nothing is known to be file-backed
++        return []
++    starts = [m[0] for m in maps]
++    out: list[tuple[Any, str, int, int, int]] = []
++    seen: set[int] = set()
++    for src in sources:
++        try:
++            for part in _host_parts(src):
++                if part.device.type != "cpu" or not part.is_contiguous():
++                    continue
++                nbytes = part.numel() * part.element_size()
++                addr = part.data_ptr()
++                if nbytes <= 0 or addr in seen:
++                    continue
++                index = bisect.bisect_right(starts, addr) - 1
++                if index < 0:
++                    continue
++                lo, hi, path, offset = maps[index]
++                if addr + nbytes > hi:
++                    continue
++                seen.add(addr)
++                out.append((src, path, offset + (addr - lo), nbytes, addr))
++        except Exception:  # noqa: BLE001 - an unreadable source just is not read ahead
++            continue
++    return out
++
++
++_MINCORE: list = []
++
++
++def _cached(addr: int, length: int) -> bool:
++    """True when every page of ``[addr, addr + length)`` is in memory; False when it cannot tell."""
++    try:
++        import ctypes
++        import mmap
++
++        if not _MINCORE:
++            libc = ctypes.CDLL(None, use_errno = True)
++            libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
++            _MINCORE.append(libc.mincore)
++        page = mmap.PAGESIZE
++        first = addr - addr % page
++        span = addr + length - first
++        vector = (ctypes.c_ubyte * ((span + page - 1) // page))()
++        if _MINCORE[0](ctypes.c_void_p(first), ctypes.c_size_t(span), vector) != 0:
++            return False
++        return all(b & 1 for b in bytes(vector))
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def _rotational(path: str) -> bool:
++    try:
++        from .diffusion_fast_load import _on_rotational_disk
++        return _on_rotational_disk(path)
++    except Exception:  # noqa: BLE001
++        return False
++
++
++class ResidentReadahead:
++    """Reader threads a bounded window ahead of the copy; ``reached`` moves the copy's position, ``close`` ends it."""
++
++    def __init__(self, spans: list, *, window: int = _WINDOW_BYTES, threads: int = _THREADS):
++        self.window = int(window)
++        self.positions: dict[int, int] = {}
++        self.chunks: list[tuple[int, str, int, int, int]] = []  # (position, path, file offset, length, address)
++        position = 0
++        for src, path, offset, nbytes, addr in spans:
++            self.positions.setdefault(id(src), position)
++            for start in range(0, nbytes, _CHUNK_BYTES):
++                length = min(_CHUNK_BYTES, nbytes - start)
++                self.chunks.append((position + start, path, offset + start, length, addr + start))
++            position += nbytes
++        self.total = position
++        self.consumed = 0
++        self.read_bytes = 0
++        self.cached_bytes = 0
++        self.errors = 0
++        self._next = 0
++        self._closed = False
++        self._cond = threading.Condition()
++        self._fds: dict[str, int] = {}
++        self._started = time.monotonic()
++        self.elapsed = 0.0
++        if any(_rotational(path) for path in {c[1] for c in self.chunks}):
++            threads = 1  # parallel reads would seek-thrash a spinning disk
++        self._threads = [
++            threading.Thread(target = self._run, name = f"unsloth-resident-readahead-{i}", daemon = True)
++            for i in range(max(1, min(int(threads), len(self.chunks))))
++        ]
++        for thread in self._threads:
++            thread.start()
++
++    def _fd(self, path: str) -> int:
++        with self._cond:
++            fd = self._fds.get(path)
++            if fd is None:
++                fd = os.open(path, os.O_RDONLY)
++                self._fds[path] = fd
++            return fd
++
++    def _take(self) -> Optional[tuple]:
++        with self._cond:
++            while not self._closed and self._next < len(self.chunks):
++                chunk = self.chunks[self._next]
++                if chunk[0] - self.consumed <= self.window:
++                    self._next += 1
++                    return chunk
++                self._cond.wait(0.5)
++            return None
++
++    def _run(self) -> None:
++        buf = bytearray(_CHUNK_BYTES)
++        view = memoryview(buf)
++        while True:
++            chunk = self._take()
++            if chunk is None:
++                return
++            _pos, path, offset, length, addr = chunk
++            if _cached(addr, length):
++                with self._cond:
++                    self.cached_bytes += length
++                continue
++            try:
++                fd = self._fd(path)
++                done = 0
++                while done < length and not self._closed:
++                    got = os.preadv(fd, [view[: length - done]], offset + done)
++                    if got <= 0:
++                        break
++                    done += got
++                with self._cond:
++                    self.read_bytes += done
++            except Exception:  # noqa: BLE001 - the copy faults the pages in itself
++                with self._cond:
++                    self.errors += 1
++
++    def reached(self, sources: Iterable[Any]) -> None:
++        """The copy is about to read ``sources``: the window slides to the first of them it knows."""
++        known = [self.positions[id(s)] for s in sources if id(s) in self.positions]
++        if not known:
++            return
++        position = min(known)
++        with self._cond:
++            if position > self.consumed:
++                self.consumed = position
++                self._cond.notify_all()
++
++    def close(self) -> None:
++        with self._cond:
++            if self._closed:
++                return
++            self._closed = True
++            self._cond.notify_all()
++        for thread in self._threads:
++            thread.join(5.0)
++        for fd in self._fds.values():
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++        self._fds.clear()
++        self.elapsed = time.monotonic() - self._started
++
++
++def start_resident_readahead(
++    sources: Iterable[Any], device: Any, logger: Any = None
++) -> Optional[ResidentReadahead]:
++    """A running readahead over ``sources`` (the host tensors a resident copy reads, in its order), or None: switched
++    off, a CPU target, or under 256 MiB of file-mapped bytes (pinned / anonymous copies need no read). Never raises."""
++    try:
++        if not readahead_enabled() or not _device_wants_readahead(device):
++            return None
++        spans = file_backed_spans(sources)
++        if sum(s[3] for s in spans) < _MIN_TOTAL_BYTES:
++            return None
++        handle = ResidentReadahead(spans)
++        if logger is not None:
++            logger.info(
++                "diffusion.resident_readahead: %d MiB of the resident copy's host weights are file-mapped; read "
++                "ahead of the copy in %d MiB sequential reads",
++                handle.total >> 20,
++                _CHUNK_BYTES >> 20,
++            )
++        return handle
++    except Exception as exc:  # noqa: BLE001 - the copy faults the pages in itself
++        if logger is not None:
++            logger.warning("diffusion.resident_readahead: skipped (%s)", exc)
++        return None
++
++
++def finish_resident_readahead(handle: Optional[ResidentReadahead], logger: Any = None) -> None:
++    """Stop the readers and log what they read. Never raises."""
++    if handle is None:
++        return
++    try:
++        handle.close()
++        if logger is not None:
++            logger.info(
++                "diffusion.resident_readahead: read %d MiB (%d MiB already cached) of %d MiB in %.1f s",
++                handle.read_bytes >> 20,
++                handle.cached_bytes >> 20,
++                handle.total >> 20,
++                handle.elapsed,
++            )
++    except Exception:  # noqa: BLE001
++        pass
+diff --git a/studio/backend/tests/test_diffusion_resident_readahead.py b/studio/backend/tests/test_diffusion_resident_readahead.py
+new file mode 100644
+index 000000000..50346aa1a
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_resident_readahead.py
+@@ -0,0 +1,149 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Resident-group copies of file-mapped (unpinned) host weights read the file ahead in large sequential reads."""
++
++from __future__ import annotations
++
++import sys
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("safetensors")
++pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "reads /proc/self/maps")
++
++import core.inference.diffusion_memory as dm  # noqa: E402
++import core.inference.diffusion_resident_readahead as ra  # noqa: E402
++
++
++def _mapped_state(tmp_path, shapes):
++    """A state dict whose tensors are mmap-backed slices of a safetensors file, as the prequant TE loader returns."""
++    from safetensors import safe_open
++    from safetensors.torch import save_file
++
++    path = str(tmp_path / "te.safetensors")
++    save_file({k: torch.randn(*v) for k, v in shapes.items()}, path)
++    with safe_open(path, framework = "pt") as handle:
++        return path, {k: handle.get_tensor(k) for k in shapes}
++
++
++def _tiny_encoder(tmp_path, layers = 4, width = 256):
++    shapes = {}
++    for i in range(layers):
++        shapes[f"{i}.weight"] = (width, width)
++        shapes[f"{i}.bias"] = (width,)
++    path, state = _mapped_state(tmp_path, shapes)
++    model = torch.nn.Sequential(*[torch.nn.Linear(width, width) for _ in range(layers)])
++    model.load_state_dict(state, assign = True)
++    return path, model
++
++
++@pytest.fixture
++def force_reads(monkeypatch):
++    """CPU stand-ins: a copy target that is not the host, every chunk uncached, any size qualifies."""
++    monkeypatch.setattr(ra, "_device_wants_readahead", lambda device: True)
++    monkeypatch.setattr(ra, "_cached", lambda addr, length: False)
++    monkeypatch.setattr(ra, "_MIN_TOTAL_BYTES", 1)
++    monkeypatch.setattr(ra, "_CHUNK_BYTES", 64 << 10)
++    finished = []
++    real_finish = ra.finish_resident_readahead
++
++    def _finish(handle, logger = None):
++        finished.append(handle)
++        real_finish(handle, logger)
++
++    monkeypatch.setattr(ra, "finish_resident_readahead", _finish)
++    return finished
++
++
++def test_safetensors_tensors_are_file_backed_and_anonymous_ones_are_not(tmp_path):
++    path, state = _mapped_state(tmp_path, {"a": (64, 64), "b": (32,)})
++    spans = ra.file_backed_spans(list(state.values()))
++    assert [s[1] for s in spans] == [path, path]
++    assert sorted(s[3] for s in spans) == [32 * 4, 64 * 64 * 4]
++    # an anonymous copy (a pinned host copy is anonymous too) is never read from a file
++    assert ra.file_backed_spans([t.clone() for t in state.values()]) == []
++
++
++def test_readahead_off_for_cpu_targets_switch_and_small_totals(tmp_path, monkeypatch):
++    _path, state = _mapped_state(tmp_path, {"a": (64, 64)})
++    tensors = list(state.values())
++    assert ra.start_resident_readahead(tensors, torch.device("cpu")) is None
++    monkeypatch.setattr(ra, "_device_wants_readahead", lambda device: True)
++    assert ra.start_resident_readahead(tensors, "cuda") is None  # 16 KiB is under the 256 MiB floor
++    monkeypatch.setattr(ra, "_MIN_TOTAL_BYTES", 1)
++    handle = ra.start_resident_readahead(tensors, "cuda")
++    assert handle is not None
++    ra.finish_resident_readahead(handle)
++    monkeypatch.setenv(ra.READAHEAD_ENV, "0")
++    assert ra.start_resident_readahead(tensors, "cuda") is None
++
++
++def test_window_bounds_how_far_the_readers_run_ahead(tmp_path, monkeypatch):
++    monkeypatch.setattr(ra, "_cached", lambda addr, length: False)
++    monkeypatch.setattr(ra, "_CHUNK_BYTES", 4096)
++    _path, state = _mapped_state(tmp_path, {f"t{i}": (1024,) for i in range(8)})  # 8 x 4 KiB
++    tensors = list(state.values())
++    handle = ra.ResidentReadahead(ra.file_backed_spans(tensors), window = 4096, threads = 1)
++    try:
++        import time
++
++        time.sleep(0.3)
++        assert handle.read_bytes <= 2 * 4096  # positions 0 and 4096 only, the copy has not moved
++        for t in tensors:
++            handle.reached([t])
++        deadline = time.monotonic() + 5
++        while handle.read_bytes < 8 * 4096 and time.monotonic() < deadline:
++            time.sleep(0.01)
++        assert handle.read_bytes == 8 * 4096
++    finally:
++        handle.close()
++
++
++def _offloaded(model):
++    from diffusers.hooks import apply_group_offloading
++
++    cpu = torch.device("cpu")
++    apply_group_offloading(
++        model,
++        onload_device = cpu,
++        offload_device = cpu,
++        offload_type = "leaf_level",
++        low_cpu_mem_usage = True,
++    )
++    return model
++
++
++def test_unpinned_file_mapped_encoder_resident_copy_reads_the_file_ahead(tmp_path, monkeypatch, force_reads):
++    """Low pinnable RAM leaves the encoder's host weights on its safetensors mapping: the resident copy streams the
++    file in sequential reads instead of faulting it in page by page. The copied bytes are unchanged."""
++    pytest.importorskip("diffusers")
++    path, model = _tiny_encoder(tmp_path)
++    expected = {k: v.clone() for k, v in model.state_dict().items()}
++    _offloaded(model)
++    # a CPU stand-in for the device copy: every tensor is "not yet placed", so the copy loop runs
++    monkeypatch.setattr(dm, "_placed_on", lambda tensor, device_type, is_torchao: False)
++    kept = dm._keep_groups_resident(model, 1 << 20, "cpu")
++    assert kept >= 0
++    assert len(force_reads) == 1
++    handle = force_reads[0]
++    total = sum(v.numel() * v.element_size() for v in expected.values())
++    assert handle.total == total
++    assert handle.read_bytes == total
++    assert {c[1] for c in handle.chunks} == {path}
++    assert all(getattr(g, "_unsloth_resident", False) for g in dm._offload_groups(model))
++    for k, v in model.state_dict().items():
++        assert torch.equal(v, expected[k])
++
++
++def test_pinned_or_anonymous_host_copy_takes_no_file_reads(tmp_path, monkeypatch, force_reads):
++    """A host that pins the encoder copies from anonymous memory: nothing to read, no readahead."""
++    pytest.importorskip("diffusers")
++    _path, model = _tiny_encoder(tmp_path)
++    for p in model.parameters():
++        p.data = p.data.clone()
++    _offloaded(model)
++    monkeypatch.setattr(dm, "_placed_on", lambda tensor, device_type, is_torchao: False)
++    dm._keep_groups_resident(model, 1 << 20, "cpu")
++    assert force_reads == []
