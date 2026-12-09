@@ -1089,29 +1089,49 @@ def test_llama_check_does_not_claim_up_to_date_when_it_could_not_look(tmp_path: 
     assert "UNKNOWN" in res.stdout + res.stderr
 
 
-def _owned_tree(path: Path, release_tag: str, *, owned: bool = True) -> None:
+_PROFILE = "cuda13-portable" if os.uname().machine in ("aarch64", "arm64") else "cuda12-portable"
+
+
+def _owned_tree(
+    path: Path, release_tag: str, *, owned: bool = True, profile = _PROFILE, asset = None
+) -> None:
+    """The image's tree: the fetcher records the bundle profile and no asset."""
     path.mkdir(parents = True)
-    (path / "UNSLOTH_PREBUILT_INFO.json").write_text(
-        json.dumps({"tag": release_tag.split("-")[0], "release_tag": release_tag}) + "\n"
-    )
+    info = {"tag": release_tag.split("-")[0], "release_tag": release_tag}
+    if profile:
+        info["bundle_profile"] = profile
+    if asset:
+        info["asset"] = asset
+    (path / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info) + "\n")
     (path / "llama-server").write_text(f"{release_tag}\n")
     (path / "llama-server").chmod(0o755)
     if owned:
         (path / ".unsloth-studio-owned").touch()
 
 
-def _if_newer_env(tmp_path: Path, latest, *, install: Path | None = None, volume: bool = False):
-    """A stub feed resolving `latest` (None: unreachable) whose bundle's llama-server and
-    marker name the tag it was asked for."""
-    resolve = (
-        "    raise RuntimeError('unreachable')\n" if latest is None else f"    return {latest!r}\n"
-    )
+def _if_newer_env(
+    tmp_path: Path,
+    latest,
+    *,
+    install: Path | None = None,
+    volume: bool = False,
+    redirect = "same",
+):
+    """A stub feed whose newest published release is `latest` (None: unreachable) and whose
+    /releases/latest redirect says `redirect` (by default the same). Its bundle's
+    llama-server and marker name the tag it was asked for."""
+
+    def returns(value) -> str:
+        return "    raise RuntimeError('unreachable')\n" if value is None else f"    return {value!r}\n"
+
     fetcher = tmp_path / "fetch_llama_prebuilt.py"
     fetcher.write_text(
         "import json, os, sys\n"
-        "def resolve_latest_tag(repo):\n" + resolve + "if __name__ == '__main__':\n"
+        "def newest_published_tag(repo):\n" + returns(latest)
+        + "def resolve_latest_tag(repo):\n" + returns(latest if redirect == "same" else redirect)
+        + "if __name__ == '__main__':\n"
         "    os.makedirs(sys.argv[3])\n"
-        "    json.dump({'release_tag': sys.argv[1]},"
+        f"    json.dump({{'release_tag': sys.argv[1], 'bundle_profile': {_PROFILE!r}}},"
         " open(os.path.join(sys.argv[3], 'UNSLOTH_PREBUILT_INFO.json'), 'w'))\n"
         "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n"
         "    os.chmod(os.path.join(sys.argv[3], 'llama-server'), 0o755)\n",
@@ -1260,6 +1280,7 @@ def test_llama_if_newer_reports_an_interrupted_volume_update(
     res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b400", volume = True))
     assert res.returncode == 1, res.stdout + res.stderr
     assert backup_name in res.stderr, res.stderr
+    assert "delete" not in res.stderr and "move its contents" not in res.stderr, res.stderr
     after = sorted(
         str(p.relative_to(install))
         for p in install.rglob("*")
@@ -1337,7 +1358,7 @@ def test_llama_if_newer_reads_the_installed_release_under_the_lock(tmp_path: Pat
     _stub(
         bin_dir,
         "flock",
-        f"""echo '{{"release_tag": "b300"}}' > '{install}/UNSLOTH_PREBUILT_INFO.json'\n"""
+        f"""echo '{{"release_tag": "b300", "bundle_profile": "{_PROFILE}"}}' > '{install}/UNSLOTH_PREBUILT_INFO.json'\n"""
         f"echo b300 > '{install}/llama-server'\n"
         f'exec "{real_flock}" "$@"\n',
     )
@@ -1411,6 +1432,78 @@ def test_llama_if_newer_does_not_take_a_directory_for_the_server(tmp_path: Path,
     assert res.returncode == 1, res.stdout + res.stderr
     assert "is incomplete" in res.stderr, res.stderr
     assert (install / "llama-server" / "notes.txt").read_text() == "KEEP\n"
+
+
+
+@pytest.mark.parametrize(
+    "profile, asset",
+    [
+        # Studio's installer on a custom runtime: it writes .unsloth-studio-owned there too
+        ("vulkan", "app-b300-linux-x64-vulkan.tar.gz"),
+        ("cuda13-older", "app-b300-linux-x64-cuda13-older.tar.gz"),
+        # the same profile, but installed by Studio's installer, not the image's fetcher
+        (_PROFILE, f"app-b300-linux-x64-{_PROFILE}.tar.gz"),
+        # a tree that records no bundle at all
+        (None, None),
+    ],
+)
+def test_llama_if_newer_leaves_a_studio_installed_runtime_alone(tmp_path: Path, profile, asset):
+    """The review's case: a custom path carrying the marker and Vulkan metadata was accepted
+    for replacement with the image's portable CUDA bundle."""
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, "b300", profile = profile, asset = asset)
+    before = (install / "UNSLOTH_PREBUILT_INFO.json").read_text()
+    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b400"))
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "holds another llama.cpp build" in res.stdout, res.stdout
+    assert "fetching" not in res.stdout
+    assert (install / "UNSLOTH_PREBUILT_INFO.json").read_text() == before
+    assert _server(install) == "b300"
+
+
+@pytest.mark.parametrize(
+    "installed, published, redirect, expected",
+    [
+        # the review's case: the redirect lags behind the installed mix of the same base
+        ("b13069-mix-eb52623", "b13069-mix-eb52623", "b13069-mix-0123abc", "b13069-mix-eb52623"),
+        # and when the newest published release is newer than what the redirect says
+        ("b13000-mix-aaaaaaa", "b13069-mix-eb52623", "b13000-mix-aaaaaaa", "b13069-mix-eb52623"),
+    ],
+)
+def test_llama_if_newer_follows_studios_release_order(
+    tmp_path: Path, installed, published, redirect, expected
+):
+    install = tmp_path / "llama.cpp"
+    _owned_tree(install, installed)
+    env = _if_newer_env(tmp_path, published, redirect = redirect)
+    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert _server(install) == expected, res.stdout
+
+
+def test_fetcher_picks_the_newest_published_release(monkeypatch):
+    """Same selection as freshness_flow._fetch_newest_published_release_blocking."""
+    import io
+
+    module = _fetcher_module()
+    releases = [
+        {"tag_name": "b3", "published_at": "2026-12-08T00:00:00Z", "draft": True},
+        {"tag_name": "b2", "published_at": "2026-12-07T00:00:00Z", "prerelease": True},
+        {"tag_name": "b1-mix-new", "published_at": "2026-12-06T12:00:00Z"},
+        {"tag_name": "b1-mix-old", "published_at": "2026-12-06T00:00:00Z"},
+    ]
+    seen = {}
+
+    def fake_urlopen(request, timeout = None):
+        seen["url"] = request.full_url
+        seen["auth"] = request.get_header("Authorization")
+        return io.BytesIO(json.dumps(releases).encode())
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("GITHUB_TOKEN", "t0k")
+    assert module.newest_published_tag("unslothai/llama.cpp") == "b1-mix-new"
+    assert seen["url"].endswith("/repos/unslothai/llama.cpp/releases?per_page=30")
+    assert seen["auth"] == "Bearer t0k"
 
 
 def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):

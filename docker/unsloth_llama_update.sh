@@ -69,8 +69,8 @@ done
 
 # amd64 -> linux-x64-cuda12 portable; arm64 -> linux-arm64-cuda13 portable.
 case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64";;
-    aarch64|arm64) ARCH="arm64";;
+    x86_64|amd64) ARCH="amd64"; PROFILE="cuda12-portable";;
+    aarch64|arm64) ARCH="arm64"; PROFILE="cuda13-portable";;
     *) echo "unsloth-llama-update: unsupported arch $(uname -m)" >&2; exit 1;;
 esac
 
@@ -87,11 +87,24 @@ PY
 }
 
 resolve_latest() {
-    "$PY" - "$FETCHER" "$REPO" <<'PY' 2>/dev/null || echo ""
+    "$PY" - "$FETCHER" "$REPO" "${1:-resolve_latest_tag}" <<'PY' 2>/dev/null || echo ""
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("flp", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-print(m.resolve_latest_tag(sys.argv[2]))
+print(getattr(m, sys.argv[3])(sys.argv[2]))
+PY
+}
+
+# "<bundle_profile> <asset>" of the install (- for a missing field). The fetcher records no
+# asset; Studio's installer always does.
+installed_bundle() {
+    "$PY" - "$INSTALL_DIR" <<'PY' 2>/dev/null || echo "- -"
+import json, os, sys
+try:
+    d = json.load(open(os.path.join(sys.argv[1], "UNSLOTH_PREBUILT_INFO.json")))
+except Exception:
+    d = {}
+print(d.get("bundle_profile") or "-", d.get("asset") or "-")
 PY
 }
 
@@ -181,10 +194,9 @@ if [ "$IF_NEWER" = "1" ]; then
         done
     fi
     if [ -n "$leftovers" ]; then
-        echo "[llama-update] an interrupted update of $INSTALL_DIR left:" >&2
+        echo "[llama-update] $INSTALL_DIR holds what an interrupted update may have left:" >&2
         printf '%s' "$leftovers" | sed 's/^/[llama-update]   /' >&2
-        echo "[llama-update] llama.cpp was left as it is. If $INSTALL_DIR works, delete that;" >&2
-        echo "[llama-update] if not, move its contents back into $INSTALL_DIR. Then retry." >&2
+        echo "[llama-update] llama.cpp was left as it is." >&2
         exit 1
     fi
     if present "$INSTALL_DIR" && [ ! -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
@@ -204,8 +216,20 @@ if [ "$IF_NEWER" = "1" ]; then
         echo "[llama-update] (run unsloth-llama-update to reinstall it)" >&2
         exit 1
     fi
+    # Studio's installer marks the custom runtimes it writes .unsloth-studio-owned too, so
+    # the marker alone does not make a tree this image's: it must also be the bundle this
+    # helper installs here, which the fetcher records without an asset.
+    if present "$INSTALL_DIR"; then
+        read -r have_profile have_asset <<< "$(installed_bundle)"
+        if [ "$have_profile" != "$PROFILE" ] || [ "$have_asset" != "-" ]; then
+            echo "[llama-update] $INSTALL_DIR holds another llama.cpp build (bundle: $have_profile, asset: $have_asset), not this image's $PROFILE bundle; left as it is"
+            echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
+            exit 0
+        fi
+    fi
     WANT="$TAG"
-    [ "$WANT" = "latest" ] && WANT="$(resolve_latest)"
+    # Studio's release order (newest published), not /releases/latest, which can lag
+    [ "$WANT" = "latest" ] && WANT="$(resolve_latest newest_published_tag)"
     if [ -z "$WANT" ]; then
         echo "[llama-update] could not reach the release feed; llama.cpp was left as it is" >&2
         exit 1
