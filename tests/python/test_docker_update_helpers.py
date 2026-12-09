@@ -1228,18 +1228,24 @@ def test_llama_if_newer_reports_an_interrupted_install_beside_it(tmp_path: Path,
 
 
 @pytest.mark.parametrize(
-    "top, backup",
+    "top, backup_name, backup",
     [
         # main's helper killed after its drain: the marker went into the backup with the rest
-        ({}, {"tree": "b200", ".llamaupd.AbC123": None}),
+        ({}, ".old.1", {"tree": "b200", ".llamaupd.AbC123": None}),
         # an older helper killed while deleting its backup after a good update
-        ({"tree": "b300", "libggml-base.so": "NEW"}, {"libggml-base.so": "OLD"}),
+        ({"tree": "b300", "libggml-base.so": "NEW"}, ".old.1", {"libggml-base.so": "OLD"}),
+        # the in-app updater's in-place swap (install_llama_prebuilt.py), killed after its
+        # drain, and killed with the new release staged in the volume
+        ({}, ".unsloth-old-b300", {"tree": "b200"}),
+        ({"tree": "b200"}, ".unsloth-new-b300", {"tree": "b300"}),
     ],
 )
-def test_llama_if_newer_reports_an_interrupted_volume_update(tmp_path: Path, top, backup):
+def test_llama_if_newer_reports_an_interrupted_volume_update(
+    tmp_path: Path, top, backup_name, backup
+):
     install = tmp_path / "llama.cpp"
     install.mkdir()
-    for root, spec in ((install, top), (install / ".old.1", backup)):
+    for root, spec in ((install, top), (install / backup_name, backup)):
         root.mkdir(exist_ok = True)
         for name, content in spec.items():
             if name == "tree":
@@ -1253,7 +1259,7 @@ def test_llama_if_newer_reports_an_interrupted_volume_update(tmp_path: Path, top
     before = sorted(str(p.relative_to(install)) for p in install.rglob("*"))
     res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b400", volume = True))
     assert res.returncode == 1, res.stdout + res.stderr
-    assert ".old.1" in res.stderr, res.stderr
+    assert backup_name in res.stderr, res.stderr
     after = sorted(
         str(p.relative_to(install))
         for p in install.rglob("*")

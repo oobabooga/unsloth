@@ -168,10 +168,11 @@ CUR="$(installed_tag)"
 
 if [ "$IF_NEWER" = "1" ]; then
     # A backup means an earlier update was cut short, and only a person can tell which
-    # copy is good.
+    # copy is good. In a volume that includes the in-app updater's in-place swap
+    # (install_llama_prebuilt.py, .unsloth-old-* and .unsloth-new-*).
     leftovers=""
     if [ "$IN_PLACE" = "1" ]; then
-        for e in "$INSTALL_DIR"/.old.*; do
+        for e in "$INSTALL_DIR"/.old.* "$INSTALL_DIR"/.unsloth-old-* "$INSTALL_DIR"/.unsloth-new-*; do
             if present "$e"; then leftovers="$leftovers$e"$'\n'; fi
         done
     elif ! present "$INSTALL_DIR"; then
