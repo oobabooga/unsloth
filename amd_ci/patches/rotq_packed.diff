@@ -1,0 +1,549 @@
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 68336a6a7..4dc7b9861 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -80,6 +80,16 @@ _ROTQ_WARPS_ARCHS = frozenset({"gfx1151"})
+ _ROTQ_WARPS_BY_CARD: dict = {}
+ # The per-row reduction tile is [BLOCK_M, ROWS_P2]; AMD WMMA layouts need both dims >= 16.
+ _MIN_ROWS_P2 = 16
++# rotq_rows_packed (ConvRot g256 rotate + quant; rotq_rows' codes and scales bit for bit, int32 code stores): lanes
++# per program and warps, picked per K by the live (row, group) lanes they hold. gfx1151 sweep at 4176 rows, every K
++# bit-identical to rotq_rows (Triton 3.6 Linux / 3.8 Windows, ms): K 3072 64 lanes / 4 warps 0.265 / 0.287 vs
++# rotq_rows 0.371 / 0.376; K 9216 (36 groups: 36 of 64 lanes live, 108 of 128) 128 / 8 0.957 / 0.903 vs 1.312 / 1.634.
++# UNSLOTH_NATIVE_INT8_RDNA_ROTQ_FAST=0 runs rotq_rows; so does a UNSLOTH_NATIVE_INT8_RDNA_TILES rotq entry (its knob).
++ROTQ_FAST_ENV = "UNSLOTH_NATIVE_INT8_RDNA_ROTQ_FAST"
++_ROTQ_FAST_TILES = ((64, 4), (128, 8))  # (lanes, warps)
++_ROTQ_FAST_ARCHS = frozenset({"gfx1151"})  # measured; other RDNA cards keep rotq_rows
++# card index -> why rotq_rows_packed is off there (another arch, a failed build, the probe's bit check)
++_ROTQ_FAST_OFF: dict = {}
+ 
+ # "devices": device key -> None (runs) or the reason it does not; "on": card index -> True, read by compiled graphs.
+ # Every key exists up front: a compiled graph guards on this dict's keys, so later writes must not add any.
+@@ -170,6 +180,68 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         srow = pid.to(tl.int64) * ROWS + j
+         tl.store(s_ptr + srow, s, mask = (j < ROWS) & (srow < M))
+ 
++    @triton.jit(do_not_specialize = ["M"])
++    def rotq_rows_packed(
++        x_ptr,
++        h_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        stride_xm,
++        NG: tl.constexpr,  # groups per row
++        G: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++        ROWS: tl.constexpr,
++        ROWS_P2: tl.constexpr,
++    ):
++        # rotq_rows' maths, lane for lane (the same BLOCK_K steps of one fp32 dot per (row, group) lane, the same
++        # rounding), so codes and scales match it bit for bit. Two changes: the group count is a constant, and the
++        # codes leave as int32 words (four per word, little endian) where int8 from the dot layout went out one
++        # byte per store instruction.
++        pid = tl.program_id(0)
++        t = tl.arange(0, BLOCK_M)
++        lr = t // NG
++        gi = t % NG
++        row = pid.to(tl.int64) * ROWS + lr
++        live = (lr < ROWS) & (row < M)
++        row_c = tl.where(live, row, 0)
++        offs_n = tl.arange(0, G)
++        offs_k = tl.arange(0, BLOCK_K)
++        acc = tl.zeros((BLOCK_M, G), dtype = tl.float32)
++        a_ptrs = x_ptr + row_c[:, None] * stride_xm + gi[:, None] * G + offs_k[None, :]
++        h_ptrs = h_ptr + offs_k[:, None] * G + offs_n[None, :]
++        for _k in range(0, G // BLOCK_K):
++            a = tl.load(a_ptrs, mask = live[:, None], other = 0.0)
++            acc = tl.dot(a, tl.load(h_ptrs), acc, out_dtype = tl.float32)
++            a_ptrs += BLOCK_K
++            h_ptrs += BLOCK_K * G
++        z = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
++        j = tl.arange(0, ROWS_P2)
++        sel = lr[:, None] == j[None, :]
++        amax = tl.max(tl.where(sel, tl.max(tl.abs(z), axis = 1)[:, None], 0.0), axis = 0)
++        s = tl.maximum(amax, 1e-12) * 0.007874015748031496
++        inv = (1.0 / s.to(tl.float64)).to(tl.float32)
++        inv_t = tl.max(tl.where(sel, inv[None, :], 0.0), axis = 1)
++        p = (z * inv_t[:, None] + 12582912.0) - 12582912.0
++        p = tl.minimum(tl.maximum(p, -127.0), 127.0)
++        w = tl.sum(
++            tl.reshape(p.to(tl.int32) & 0xFF, (BLOCK_M, G // 4, 4))
++            << (tl.arange(0, 4) * 8)[None, None, :],
++            axis = 2,
++        )
++        offs_w = tl.arange(0, G // 4)
++        tl.store(
++            q_ptr.to(tl.pointer_type(tl.int32))
++            + row_c[:, None] * (NG * G // 4)
++            + gi[:, None] * (G // 4)
++            + offs_w[None, :],
++            w,
++            mask = live[:, None],
++        )
++        srow = pid.to(tl.int64) * ROWS + j
++        tl.store(s_ptr + srow, s, mask = (j < ROWS) & (srow < M))
++
+     @triton.jit(do_not_specialize = ["M"])
+     def w8a8_mm(
+         a_ptr,
+@@ -227,7 +299,9 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+         tl.store(c_ptrs, y.to(c_ptr.dtype.element_ty), mask = mask)
+ 
+-    return types.SimpleNamespace(rotq_rows = rotq_rows, w8a8_mm = w8a8_mm, triton = triton)
++    return types.SimpleNamespace(
++        rotq_rows = rotq_rows, rotq_rows_packed = rotq_rows_packed, w8a8_mm = w8a8_mm, triton = triton
++    )
+ 
+ 
+ @lru_cache(maxsize = 1)
+@@ -290,7 +364,7 @@ def shape_supported(in_features: int, out_features: int, group: int) -> bool:
+     )
+ 
+ 
+-def _rotq_launch(x2: Any, group: int) -> tuple:
++def _rotq_launch(x2: Any, group: int, fast: bool = True) -> tuple:
+     import torch
+ 
+     from .diffusion_convrot import build_convrot_hadamard
+@@ -307,10 +381,19 @@ def _rotq_launch(x2: Any, group: int) -> tuple:
+         return reference_rotq(x2, group)
+     g, ng, bm, rows = tile
+     _, bk, _, stages = _CFG["rotq"]
+-    warps = _rotq_warps_for(x2.device)
+     kern = _kernels()
+-    triton = kern.triton
+     h = build_convrot_hadamard(g, device = x2.device, dtype = x2.dtype) if group else x2
++    packed = _rotq_fast_tile(k, group) if fast and _rotq_fast_on(x2.device) else None
++    if packed is not None:
++        try:
++            _launch_rotq_fast(kern, x2, h, q, s, m, packed)
++            return q, s
++        except torch.cuda.OutOfMemoryError:
++            raise
++        except Exception as exc:  # noqa: BLE001 - rotq_rows below computes the same codes
++            _raise_if_oom(exc)
++            _rotq_fast_off(x2.device, f"{type(exc).__name__}: {str(exc)[:200]}")
++    warps = _rotq_warps_for(x2.device)
+     try:
+         _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages)
+     except torch.cuda.OutOfMemoryError:
+@@ -322,6 +405,78 @@ def _rotq_launch(x2: Any, group: int) -> tuple:
+     return q, s
+ 
+ 
++def _rotq_fast_tile(k: int, group: int) -> Optional[tuple]:
++    """(groups per row, lanes per program, rows per program, warps) for rotq_rows_packed, or None (no rotation, or
++    K off the rotq_rows tiling: rotq_rows / stock keep those). The lane count holding the larger share of live
++    lanes wins; a tie keeps 64 lanes."""
++    if int(group or 0) != _QUANT_CHUNK or k <= 0 or k % _QUANT_CHUNK:
++        return None
++    ng = k // _QUANT_CHUNK
++    if ng > _ROTQ_MAX_GROUPS:
++        return None
++    best = None
++    for lanes, warps in _ROTQ_FAST_TILES:
++        if lanes < ng:
++            continue
++        rows = lanes // ng
++        if best is None or rows * ng * best[1] > best[2] * ng * lanes:
++            best = (ng, lanes, rows, warps)
++    return best
++
++
++def rotq_fast_disabled() -> bool:
++    return os.environ.get(ROTQ_FAST_ENV, "").strip().lower() in ("0", "false", "no", "off")
++
++
++def _rotq_fast_on(device: Any) -> bool:
++    if rotq_fast_disabled() or _ROTQ_OVERRIDDEN:
++        return False
++    index = getattr(device, "index", None)
++    if index not in _ROTQ_FAST_OFF and getattr(device, "type", None) == "cuda":
++        arch = _card_arch(device)  # read once per card
++        if arch not in _ROTQ_FAST_ARCHS:
++            _ROTQ_FAST_OFF[index] = f"not measured on {arch or 'this arch'}"
++    return index not in _ROTQ_FAST_OFF
++
++
++def _rotq_fast_off(device: Any, why: str) -> None:
++    index = getattr(device, "index", None)
++    if index in _ROTQ_FAST_OFF:
++        return
++    _ROTQ_FAST_OFF[index] = why
++    import logging
++
++    logging.getLogger(__name__).warning(
++        "diffusion.native_quant: RDNA packed rotate+quant off on card %s (%s); rotq_rows from now on",
++        index,
++        why,
++    )
++
++
++def _launch_rotq_fast(kern, x2, h, q, s, m, tile) -> None:
++    import torch
++
++    ng, lanes, rows, warps = tile
++    with torch.cuda.device(x2.device):
++        kern.rotq_rows_packed[(kern.triton.cdiv(m, rows),)](
++            x2,
++            h,
++            q,
++            s,
++            m,
++            x2.stride(0),
++            NG = ng,
++            G = _QUANT_CHUNK,
++            BLOCK_M = lanes,
++            BLOCK_K = 32,  # rotq_rows' K step: the same accumulation steps per lane
++            ROWS = rows,
++            ROWS_P2 = max(kern.triton.next_power_of_2(rows), _MIN_ROWS_P2),
++            num_warps = warps,
++            num_stages = 1,
++            enable_fp_fusion = False,
++        )
++
++
+ def _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages) -> None:
+     import torch
+     triton = kern.triton
+@@ -584,10 +739,12 @@ def _probe(device: Any) -> Optional[str]:
+     ops = _ops()
+     for dtype in (torch.bfloat16, torch.float16):
+         # 1040 rows: the large GEMM tiles (short K and long K) with a partial last block; 96 / 64: the small tile.
+-        # K covers several whole-row tilings (3 / 12 / 48 groups of 256) and the unrotated quant.
++        # K covers several whole-row tilings (3 / 12 / 36 / 48 groups of 256; 9216 = 36 groups in the 128-lane
++        # packed tile) and the unrotated quant.
+         for group, k, rows in (
+             (256, 768, 1040),
+             (256, 3072, 1040),
++            (256, 9216, 1040),
+             (256, 12288, 1040),
+             (256, 12288, 64),
+             (0, 3072, 96),
+@@ -599,6 +756,12 @@ def _probe(device: Any) -> Optional[str]:
+             ws = (torch.rand(48, generator = gen) * 1e-2 + 1e-4).to(device)
+             bias = torch.randn(48, generator = gen).to(dtype).to(device)
+             q, s = ops.rotq(x, group)
++            if _rotq_fast_on(x.device) and _rotq_fast_tile(k, group) is not None:
++                # The packed kernel must give rotq_rows' bytes: a card where it does not keeps rotq_rows.
++                oq, os_ = _rotq_launch(x, group, fast = False)
++                if not (torch.equal(q, oq) and torch.equal(s.view(torch.int32), os_.view(torch.int32))):
++                    _rotq_fast_off(x.device, f"codes differ from rotq_rows ({dtype}, K {k})")
++                    q, s = oq, os_
+             rq, rs = reference_rotq(x, group)
+             diff = (q.int() - rq.int()).abs()
+             # The rotation's fp32 accumulation order may move a bf16 tie: at most one code, rarely.
+@@ -644,8 +807,9 @@ def _parity_store() -> Any:
+     return _PARITY_STORE[0]
+ 
+ 
+-def _stored_parity(key: Any, slot: str) -> Optional[tuple[Optional[str]]]:
+-    """(why,) from the probe cache for this card / arch / driver / torch / Triton / source, else None (probe)."""
++def _stored_parity(key: Any, slot: str) -> Optional[tuple]:
++    """(why, why the packed rotq is off or None) from the probe cache for this card / arch / driver / torch /
++    Triton / source, else None (probe)."""
+     try:
+         ns = _parity_store()
+         hit = None if ns is None else ns.get(f"cuda:{int(key.index)}", slot)
+@@ -654,7 +818,8 @@ def _stored_parity(key: Any, slot: str) -> Optional[tuple[Optional[str]]]:
+     if not isinstance(hit, dict) or "why" not in hit:
+         return None
+     why = hit["why"]
+-    return (why,) if _durable(why) else None
++    fast_off = hit.get("fast_off")
++    return (why, fast_off if isinstance(fast_off, str) else None) if _durable(why) else None
+ 
+ 
+ def _durable(why: Any) -> bool:
+@@ -662,13 +827,13 @@ def _durable(why: Any) -> bool:
+     return why is None or (isinstance(why, str) and bool(_PARITY_MISMATCH.match(why)))
+ 
+ 
+-def _store_parity(key: Any, slot: str, why: Optional[str]) -> None:
++def _store_parity(key: Any, slot: str, why: Optional[str], fast_off: Optional[str] = None) -> None:
+     if not _durable(why):
+         return
+     try:
+         ns = _parity_store()
+         if ns is not None:
+-            ns.put(f"cuda:{int(key.index)}", slot, {"why": why})
++            ns.put(f"cuda:{int(key.index)}", slot, {"why": why, "fast_off": fast_off})
+     except Exception:  # noqa: BLE001 - a cache write never fails a load
+         pass
+ 
+@@ -713,6 +878,8 @@ def prepare(device: Any = None) -> bool:
+             stored = _stored_parity(key, slot)
+             if stored is not None:
+                 why = stored[0]
++                if stored[1] is not None:
++                    _ROTQ_FAST_OFF.setdefault(key.index, stored[1])
+             else:
+                 try:
+                     from .diffusion_rdna_int8_tile_race import suspended
+@@ -724,7 +891,9 @@ def prepare(device: Any = None) -> bool:
+                         # a full card is transient: the next call probes again
+                         return False
+                 else:
+-                    _store_parity(key, slot, why)
++                    fast_off = _ROTQ_FAST_OFF.get(key.index)
++                    # a build failure may not repeat; a bit mismatch does
++                    _store_parity(key, slot, why, fast_off if fast_off and "differ" in fast_off else None)
+         devices[key] = why
+         if why is None:
+             ops = _ops()
+diff --git a/studio/backend/tests/test_diffusion_rdna_rotq_packed.py b/studio/backend/tests/test_diffusion_rdna_rotq_packed.py
+new file mode 100644
+index 000000000..0880d6aa5
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_rotq_packed.py
+@@ -0,0 +1,247 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""RDNA W8A8 packed rotate + int8 quant (``rotq_rows_packed``): the per-K tile plan, codes and scales byte for byte
++equal to ``rotq_rows`` (Triton interpreter, fp16: it has no bf16 dot), and every way off it (kill switch, a tile
++override, an unmeasured arch, a failed build, the probe's bit check) lands on ``rotq_rows``."""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++import textwrap
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_native_w8a8_rdna as rdna
++
++BACKEND = Path(__file__).resolve().parents[1]
++
++
++@pytest.fixture(autouse = True)
++def _clean(monkeypatch):
++    monkeypatch.delenv(rdna.ROTQ_FAST_ENV, raising = False)
++    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", False)
++    monkeypatch.setattr(rdna, "_ROTQ_FAST_OFF", {})
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {}, "broken": None, "rotq": None, "mm": None}
++    )
++
++
++def test_packed_tile_for_the_family_shapes():
++    # FLUX.3 klein / klein base: K 3072 (12 groups, 5 rows in 64 lanes) and 9216 (36 groups: 1 row in 64 lanes
++    # before, 3 rows in 128 lanes now)
++    assert rdna._rotq_fast_tile(3072, 256) == (12, 64, 5, 4)
++    assert rdna._rotq_fast_tile(9216, 256) == (36, 128, 3, 8)
++    # Z-Image 3840 / 10240, Qwen-Image 12288, Krea-2 6144 / 6912 / 16384, the 128-group cap
++    assert rdna._rotq_fast_tile(3840, 256) == (15, 64, 4, 4)
++    assert rdna._rotq_fast_tile(10240, 256) == (40, 128, 3, 8)
++    assert rdna._rotq_fast_tile(12288, 256) == (48, 64, 1, 4)
++    assert rdna._rotq_fast_tile(6144, 256) == (24, 128, 5, 8)
++    assert rdna._rotq_fast_tile(6912, 256) == (27, 64, 2, 4)
++    assert rdna._rotq_fast_tile(16384, 256) == (64, 64, 1, 4)
++    assert rdna._rotq_fast_tile(256 * 128, 256) == (128, 128, 1, 8)
++
++
++@pytest.mark.parametrize("ng", range(1, rdna._ROTQ_MAX_GROUPS + 1))
++def test_packed_tile_holds_whole_rows(ng):
++    n, lanes, rows, warps = rdna._rotq_fast_tile(ng * 256, 256)
++    assert n == ng and (lanes, warps) in rdna._ROTQ_FAST_TILES
++    assert rows >= 1 and rows * ng <= lanes
++    # no other shipped tile holds a larger share of live lanes
++    for other, _ in rdna._ROTQ_FAST_TILES:
++        if other >= ng:
++            assert (other // ng) * ng * lanes <= rows * ng * other
++
++
++@pytest.mark.parametrize("k, group", [(3072, 0), (3000, 256), (256 * 129, 256), (0, 256), (1024, 64)])
++def test_packed_tile_only_where_rotq_rows_rotates(k, group):
++    assert rdna._rotq_fast_tile(k, group) is None
++
++
++_INTERP = textwrap.dedent(
++    """
++    import contextlib, os, sys
++    os.environ["TRITON_INTERPRET"] = "1"
++    sys.path.insert(0, sys.argv[1])
++    import torch
++    from core.inference import diffusion_native_w8a8_rdna as r
++    torch.cuda.device = lambda d: contextlib.nullcontext()
++    calls = {"fast": 0, "rows": 0}
++    fast, rows = r._launch_rotq_fast, r._launch_rotq
++    r._launch_rotq_fast = lambda *a, **k: (calls.__setitem__("fast", calls["fast"] + 1), fast(*a, **k))[1]
++    r._launch_rotq = lambda *a, **k: (calls.__setitem__("rows", calls["rows"] + 1), rows(*a, **k))[1]
++    gen = torch.Generator().manual_seed(0)
++    n = 0
++    for k, m in ((768, 70), (3072, 33), (3072, 1), (3840, 7), (4096, 5), (9216, 3), (6912, 2), (10240, 9)):
++        x = torch.randn(m, k, generator = gen) * 3
++        x[:, ::97] *= 1e-4
++        x = x.half()
++        x[min(3, m - 1)] = 0
++        q, s = r._rotq_launch(x, 256)
++        oq, os_ = r._rotq_launch(x, 256, fast = False)
++        assert q.dtype == torch.int8 and s.dtype == torch.float32 and s.shape == (m, 1), (k, m)
++        assert torch.equal(q, oq), (k, m, int((q != oq).sum()))
++        assert torch.equal(s.view(torch.int32), os_.view(torch.int32)), (k, m)
++        n += 1
++    assert calls == {"fast": n, "rows": n}, calls  # each pair ran one kernel per path
++    assert not r._ROTQ_FAST_OFF, r._ROTQ_FAST_OFF
++    print("INTERP_OK")
++    """
++)
++
++
++def test_packed_matches_rotq_rows_bytes_in_interpreter(tmp_path):
++    pytest.importorskip("triton")
++    script = tmp_path / "interp.py"
++    script.write_text(_INTERP)
++    env = dict(os.environ, CUDA_VISIBLE_DEVICES = "")
++    env.pop(rdna.ROTQ_FAST_ENV, None)
++    proc = subprocess.run(
++        [sys.executable, str(script), str(BACKEND)],
++        capture_output = True,
++        text = True,
++        timeout = 900,
++        env = env,
++    )
++    if (
++        "INTERP_OK" not in proc.stdout
++        and "interpreter" in proc.stderr.lower()
++        and "not supported" in proc.stderr.lower()
++    ):
++        pytest.skip("Triton interpreter unavailable")
++    assert "INTERP_OK" in proc.stdout, proc.stderr[-3000:]
++
++
++def _fake_launchers(monkeypatch, fast_exc = None):
++    seen = []
++
++    def fast(kern, x2, h, q, s, m, tile):  # noqa: ARG001
++        seen.append(("fast", tile))
++        if fast_exc is not None:
++            raise fast_exc
++
++    def rows(kern, x2, h, q, s, m, ng, g, bm, bk, rows_, group, warps, stages):
++        seen.append(("rows", ng))
++
++    monkeypatch.setattr(rdna, "_launch_rotq_fast", fast)
++    monkeypatch.setattr(rdna, "_launch_rotq", rows)
++    monkeypatch.setattr(rdna, "_kernels", lambda: types.SimpleNamespace(triton = None))
++    monkeypatch.setattr(rdna, "_rotq_warps_for", lambda device: 4)
++    return seen
++
++
++def test_rotq_launch_takes_the_packed_kernel(monkeypatch):
++    seen = _fake_launchers(monkeypatch)
++    rdna._rotq_launch(torch.zeros(4, 9216, dtype = torch.float16), 256)
++    assert seen == [("fast", rdna._rotq_fast_tile(9216, 256))]
++
++
++@pytest.mark.parametrize("value", ["0", "false", "off", "no"])
++def test_kill_switch_runs_rotq_rows(monkeypatch, value):
++    seen = _fake_launchers(monkeypatch)
++    monkeypatch.setenv(rdna.ROTQ_FAST_ENV, value)
++    rdna._rotq_launch(torch.zeros(4, 9216, dtype = torch.float16), 256)
++    assert seen == [("rows", 36)]
++
++
++def test_unrotated_quant_stays_on_rotq_rows(monkeypatch):
++    seen = _fake_launchers(monkeypatch)
++    rdna._rotq_launch(torch.zeros(4, 512, dtype = torch.float16), 0)
++    assert seen == [("rows", 2)]
++
++
++def test_failed_packed_build_falls_back_to_rotq_rows_for_good(monkeypatch):
++    seen = _fake_launchers(monkeypatch, fast_exc = RuntimeError("triton: out of resources"))
++    x = torch.zeros(4, 3072, dtype = torch.float16)
++    rdna._rotq_launch(x, 256)
++    rdna._rotq_launch(x, 256)
++    assert seen == [("fast", rdna._rotq_fast_tile(3072, 256)), ("rows", 12), ("rows", 12)]
++    assert "out of resources" in rdna._ROTQ_FAST_OFF[None]
++    # rotq_rows still runs: the RDNA path as a whole stays on
++    assert rdna._STATE["broken"] is None
++
++
++def test_packed_oom_is_raised_not_swallowed(monkeypatch):
++    _fake_launchers(monkeypatch, fast_exc = torch.cuda.OutOfMemoryError("HIP out of memory"))
++    with pytest.raises(torch.cuda.OutOfMemoryError):
++        rdna._rotq_launch(torch.zeros(4, 3072, dtype = torch.float16), 256)
++    assert not rdna._ROTQ_FAST_OFF
++
++
++def test_probe_turns_the_packed_kernel_off_when_its_bytes_differ(monkeypatch):
++    """The per-card probe compares the packed codes with rotq_rows': a mismatch keeps rotq_rows, the card passes."""
++
++    def rotq(x, group):
++        q, s = rdna.reference_rotq(x, group)
++        if group and rdna._rotq_fast_on(x.device):
++            q = q.clone()
++            q[0, 0] = q[0, 0] ^ 1  # one code off
++        return q, s
++
++    def launch(x2, group, fast = True):
++        return rdna.reference_rotq(x2, group)
++
++    ops = types.SimpleNamespace(rotq = rotq, mm = rdna.reference_mm)
++    monkeypatch.setattr(rdna, "_ops", lambda: ops)
++    monkeypatch.setattr(rdna, "_rotq_launch", launch)
++    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
++    assert rdna._probe(torch.device("cpu")) is None
++    assert "differ from rotq_rows" in rdna._ROTQ_FAST_OFF[None]
++
++
++def test_probe_keeps_the_packed_kernel_when_bytes_match(monkeypatch):
++    ops = types.SimpleNamespace(rotq = rdna.reference_rotq, mm = rdna.reference_mm)
++    monkeypatch.setattr(rdna, "_ops", lambda: ops)
++    monkeypatch.setattr(rdna, "_rotq_launch", lambda x2, group, fast = True: rdna.reference_rotq(x2, group))
++    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
++    assert rdna._probe(torch.device("cpu")) is None
++    assert not rdna._ROTQ_FAST_OFF
++
++
++def test_cached_probe_verdict_restores_the_packed_state(monkeypatch):
++    store: dict = {}
++
++    class NS:
++        def get(self, card, slot):
++            return store.get((card, slot))
++
++        def put(self, card, slot, value):
++            store[(card, slot)] = value
++
++    monkeypatch.setattr(rdna, "_parity_store", lambda: NS())
++    key = types.SimpleNamespace(index = 0)
++    rdna._store_parity(key, "parity:gfx1151", None, "codes differ from rotq_rows (torch.bfloat16, K 3072)")
++    assert rdna._stored_parity(key, "parity:gfx1151") == (
++        None,
++        "codes differ from rotq_rows (torch.bfloat16, K 3072)",
++    )
++    rdna._store_parity(key, "parity:gfx1100", None)
++    assert rdna._stored_parity(key, "parity:gfx1100") == (None, None)
++    # an entry written before this field existed reads as "on"
++    store[("cuda:0", "parity:old")] = {"why": None}
++    assert rdna._stored_parity(key, "parity:old") == (None, None)
++
++
++def test_rotq_tile_override_keeps_rotq_rows(monkeypatch):
++    seen = _fake_launchers(monkeypatch)
++    monkeypatch.setattr(rdna, "_ROTQ_OVERRIDDEN", True)
++    rdna._rotq_launch(torch.zeros(4, 9216, dtype = torch.float16), 256)
++    assert seen == [("rows", 36)]
++
++
++@pytest.mark.parametrize("arch, on", [("gfx1151", True), ("gfx1201", False), ("gfx1100", False), ("", False)])
++def test_packed_kernel_runs_on_measured_archs_only(monkeypatch, arch, on):
++    asked = []
++    monkeypatch.setattr(rdna, "_card_arch", lambda device: asked.append(device.index) or arch)
++    card = types.SimpleNamespace(type = "cuda", index = 0)
++    assert rdna._rotq_fast_on(card) is on
++    assert rdna._rotq_fast_on(card) is on
++    # the arch is read once per card: an off card is remembered, an on card asks the cached _card_arch
++    assert len(asked) == (2 if on else 1)
++    assert (0 in rdna._ROTQ_FAST_OFF) is (not on)

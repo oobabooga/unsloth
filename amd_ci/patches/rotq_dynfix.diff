@@ -1,0 +1,262 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index f9dc3d447..1f596dfd5 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4152,7 +4152,7 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+             return None
+     from . import diffusion_native_w8a8_rdna as rdna
+ 
+-    xq, xs = rdna.rotq(x.reshape(-1, k), d0.rot_group)
++    xq, xs = rdna.rotq(x, d0.rot_group, k)
+     lead = x.shape[:-1]
+     return [
+         rdna.w8a8_mm(
+diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
+index 4de0d9f16..deaf9f4d7 100644
+--- a/studio/backend/core/inference/diffusion_native_quant.py
++++ b/studio/backend/core/inference/diffusion_native_quant.py
+@@ -989,8 +989,7 @@ def native_linear_class():
+             return out.reshape(*x.shape[:-1], self.out_features)
+ 
+         def _forward_rdna(self, x: Any) -> Any:
+-            x2 = x.reshape(-1, self.in_features)
+-            xq, xs = rdna.rotq(x2, self.rot_group)
++            xq, xs = rdna.rotq(x, self.rot_group, self.in_features)
+             out = rdna.w8a8_mm(
+                 xq, xs, self.weight_q, self.weight_scale.view(torch.float32), self.bias, x.dtype
+             )
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 68336a6a7..e33e14a79 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -532,20 +532,24 @@ def _ops() -> Optional[types.SimpleNamespace]:
+     if custom_op is None:
+         return None
+     try:
+-
++        # The activation arrives flat with its row width as a plain int: a [rows, K] view whose K is a size symbol
++        # reached Inductor's call of this op unbound (NameError: s1, FLUX.3 klein int8 edit on gfx1151).
+         @custom_op(
+             f"{_NS}::{_ROTQ_OP}",
+             mutates_args = (),
+-            schema = "(Tensor x, int group) -> (Tensor, Tensor)",
++            schema = "(Tensor x, int k, int group) -> (Tensor, Tensor)",
+         )
+-        def _rotq(x, group):
+-            return _rotq_launch(x, group)
++        def _rotq(x, k, group):
++            return _rotq_launch(x.reshape(-1, k), group)
+ 
+         @_rotq.register_fake
+-        def _(x, group):
++        def _(x, k, group):
++            torch._check(x.dim() == 1)
++            torch._check(x.numel() % k == 0)
++            rows = x.numel() // k
+             return (
+-                x.new_empty(x.shape, dtype = torch.int8),
+-                x.new_empty((x.shape[0], 1), dtype = torch.float32),
++                x.new_empty((rows, k), dtype = torch.int8),
++                x.new_empty((rows, 1), dtype = torch.float32),
+             )
+ 
+         @custom_op(
+@@ -598,7 +602,7 @@ def _probe(device: Any) -> Optional[str]:
+             _STATE["broken"] = None
+             ws = (torch.rand(48, generator = gen) * 1e-2 + 1e-4).to(device)
+             bias = torch.randn(48, generator = gen).to(dtype).to(device)
+-            q, s = ops.rotq(x, group)
++            q, s = ops.rotq(x.reshape(-1), k, group)
+             rq, rs = reference_rotq(x, group)
+             diff = (q.int() - rq.int()).abs()
+             # The rotation's fp32 accumulation order may move a bf16 tie: at most one code, rarely.
+@@ -753,8 +757,16 @@ def state() -> dict:
+     return {str(k): why for k, why in _STATE["devices"].items()}
+ 
+ 
+-def rotq(x2: Any, group: int) -> tuple:
+-    return _STATE["rotq"](x2, group)
++def rotq(
++    x: Any,
++    group: int,
++    k: Any = None,
++) -> tuple:
++    """(int8 codes [rows, K], fp32 row scales [rows, 1]) of ``x`` read as rows of ``k`` (default: its last dim). ``k``
++    becomes a plain int: under a dynamic-shape compile ``int()`` specialises a size symbol to the value it holds,
++    so the op sees a flat tensor and a constant width."""
++    k = int(x.shape[-1] if k is None else k)
++    return _STATE["rotq"](x.reshape(-1), k, group)
+ 
+ 
+ def w8a8_mm(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype: Any) -> Any:
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_eager_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_eager_shared_quant.py
+index ec3709ba8..725dc7036 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_eager_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_eager_shared_quant.py
+@@ -32,9 +32,12 @@ _COMPILE_SPEC = "flux_convrot_fused"
+ def rdna_cpu(monkeypatch):
+     calls = {"rotq": 0, "mm": 0}
+ 
+-    def rotq(x2, group):
++    def rotq(x, k, group):
+         calls["rotq"] += 1
+-        return rdna.reference_rotq(x2, group)
++        assert (
++            x.dim() == 1 and type(k) is int
++        )  # the op takes the activation flat, its width a plain int
++        return rdna.reference_rotq(x.reshape(-1, k), group)
+ 
+     def mm(xq, xs, wq, ws, bias, out_dtype):
+         calls["mm"] += 1
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+index 77bab1db8..6ea666415 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+@@ -32,9 +32,12 @@ def rdna_cpu(monkeypatch):
+     """Native int8 Linears engage the RDNA path on CPU; the kernels are the eager references, counted."""
+     calls = {"rotq": 0, "mm": 0}
+ 
+-    def rotq(x2, group):
++    def rotq(x, k, group):
+         calls["rotq"] += 1
+-        return rdna.reference_rotq(x2, group)
++        assert (
++            x.dim() == 1 and type(k) is int
++        )  # the op takes the activation flat, its width a plain int
++        return rdna.reference_rotq(x.reshape(-1, k), group)
+ 
+     def mm(xq, xs, wq, ws, bias, out_dtype):
+         calls["mm"] += 1
+diff --git a/studio/backend/tests/test_diffusion_rdna_rotq_dynamic.py b/studio/backend/tests/test_diffusion_rdna_rotq_dynamic.py
+new file mode 100644
+index 000000000..60d6d3d65
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_rotq_dynamic.py
+@@ -0,0 +1,127 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The RDNA W8A8 rotate + quant op under dynamic-shape compiles. A FLUX.3 klein int8 edit on gfx1151 recompiled the
++joint block dynamic in the token count, and Inductor called the op on ``reinterpret_tensor(buf, (numel // s1, s1))``
++with ``s1`` never bound (NameError). The op now takes the activation flat and its row width as a plain int, so no
++size symbol of the width can reach that call. CPU, the op's stock maths (its Triton launch is not what broke)."""
++
++from __future__ import annotations
++
++import re
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_native_w8a8_rdna as rdna
++
++
++@pytest.fixture
++def cpu_ops(monkeypatch):
++    ops = rdna._ops()
++    if ops is None:
++        pytest.skip("no torch.library.custom_op")
++    # Stock maths inside the op on CPU: this is about the graph around the op.
++    monkeypatch.setattr(
++        rdna,
++        "_STATE",
++        {"devices": {}, "on": {}, "broken": "cpu test", "rotq": ops.rotq, "mm": ops.mm},
++    )
++    torch._dynamo.reset()
++    yield ops
++    torch._dynamo.reset()
++
++
++def _edit_block(enc, hs, span, temb):
++    """The span joint block's shape flow: [text, image, reference] tokens, one width-K activation into the op."""
++    n_cond = span.shape[0]
++    n_image = hs.shape[1] - n_cond
++    shift, scale = temb.chunk(2, -1)
++    image, cond = torch.split(hs, [n_image, n_cond], 1)
++    comb = torch.cat([enc, torch.cat([(1 + scale) * image + shift, cond], 1)], 1)
++    # the width as the graph sees it: a size symbol under dynamic=True
++    q, s = rdna.rotq(comb.reshape(-1, comb.shape[-1]), 256)
++    return q.float() * s
++
++
++def _args(
++    text,
++    image,
++    ref,
++    k = 512,
++    seed = 0,
++):
++    g = torch.Generator().manual_seed(seed)
++    return (
++        torch.randn(1, text, k, generator = g),
++        torch.randn(1, image + ref, k, generator = g),
++        torch.empty(ref, 0),
++        torch.randn(1, 1, 2 * k, generator = g),
++    )
++
++
++def test_compiled_op_call_takes_a_flat_tensor_and_a_constant_width(cpu_ops):
++    from torch._inductor.utils import run_and_get_code
++
++    compiled = torch.compile(_edit_block, dynamic = True, fullgraph = True)
++    _, code = run_and_get_code(compiled, *_args(8, 24, 24))
++    calls = [
++        line.strip()
++        for src in code
++        for line in src.splitlines()
++        if f"{rdna._ROTQ_OP}.default(" in line and "assert" not in line
++    ]
++    assert len(calls) == 1, calls
++    call = calls[0]
++    # one flat view (a single size, stride 1) and the literal width 512: no size symbol for the width
++    view = re.search(r"reinterpret_tensor\(\w+, \(([^()]*)\), \(([^()]*)\), \d+\)", call)
++    assert view is not None, call
++    size, stride = view.group(1).strip().rstrip(","), view.group(2).strip().rstrip(",")
++    assert "," not in size and stride == "1", call
++    assert re.search(r"\), 512, 256\)$", call), call
++
++
++def test_compiled_edit_shapes_match_eager_across_row_counts(cpu_ops):
++    compiled = torch.compile(_edit_block, dynamic = True, fullgraph = True)
++    # text-to-image first (no reference tokens), then edits with references of other lengths, in one graph
++    for i, (text, image, ref) in enumerate(((8, 24, 1), (8, 24, 24), (11, 24, 40), (8, 16, 7))):
++        args = _args(text, image, ref, seed = i)
++        assert torch.equal(compiled(*args), _edit_block(*args)), (text, image, ref)
++
++
++def test_automatic_dynamic_recompile_matches_eager(cpu_ops):
++    compiled = torch.compile(_edit_block, fullgraph = True)  # static first, dynamic on the recompile
++    for i, (text, image, ref) in enumerate(((8, 24, 24), (8, 24, 40), (9, 24, 17))):
++        args = _args(text, image, ref, seed = i)
++        assert torch.equal(compiled(*args), _edit_block(*args)), (text, image, ref)
++
++
++def test_wrapper_passes_the_callers_width_as_an_int(monkeypatch):
++    seen = []
++
++    def op(x, k, group):
++        seen.append((tuple(x.shape), k, type(k), group))
++        return rdna.reference_rotq(x.reshape(-1, k), group)
++
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {}, "broken": None, "rotq": op, "mm": None}
++    )
++    x = torch.randn(2, 3, 512).half()
++    q, s = rdna.rotq(x, 256, 512)
++    assert seen == [((3072,), 512, int, 256)]
++    rq, rs = rdna.reference_rotq(x.reshape(-1, 512), 256)
++    assert torch.equal(q, rq) and torch.equal(s, rs)
++    # the width defaults to the last dim
++    rdna.rotq(x.reshape(-1, 512), 0)
++    assert seen[-1] == ((3072,), 512, int, 0)
++
++
++def test_fake_impl_shapes(cpu_ops):
++    from torch._subclasses.fake_tensor import FakeTensorMode
++
++    with FakeTensorMode():
++        x = torch.empty(6 * 768, dtype = torch.bfloat16)
++        q, s = cpu_ops.rotq(x, 768, 256)
++    assert q.shape == (6, 768) and q.dtype == torch.int8
++    assert s.shape == (6, 1) and s.dtype == torch.float32
