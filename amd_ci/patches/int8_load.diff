@@ -1,0 +1,134 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index 167dc8e108..552b4e2856 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4974,7 +4974,13 @@ def start_early_probe_prewarm(
+     try:
+         from .diffusion_convrot_quant import probe_prewarm_enabled
+ 
+-        if int8_gemm_mode() == "off" or not probe_prewarm_enabled():
++        if not probe_prewarm_enabled():
++            return False
++        import torch
++
++        if torch.cuda.is_available() and is_rocm_torch(torch):
++            return _start_rdna_parity_prewarm(index)
++        if int8_gemm_mode() == "off":
+             return False
+         from .diffusion_convrot_quant import verdict_file_present
+ 
+@@ -5009,6 +5015,47 @@ def start_early_probe_prewarm(
+         return False
+ 
+ 
++def _rdna_parity_run(index: int) -> None:
++    try:
++        import torch
++
++        from .diffusion_native_w8a8_rdna import prepare
++
++        prepare(torch.device("cuda", int(index)))
++        _EARLY_DONE[index] = ("rdna_parity",)
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _start_rdna_parity_prewarm(index: int) -> bool:
++    """ROCm RDNA: the W8A8 kernels' parity probe (``diffusion_native_w8a8_rdna.prepare``: its Triton compiles take
++    ~7 s on a cold gfx1151 cache) in a thread beside the encoder and denoiser reads, instead of inside the first
++    native Linear's build. The same probe, the same verdict (``prepare`` holds its lock; the load's own call waits
++    for it). Registered like the CUDA warm-up, so unload and the pre-timing joins wait for it. Never raises."""
++    try:
++        from .diffusion_native_w8a8_rdna import rdna_triton_disabled
++
++        if rdna_triton_disabled():
++            return False
++        with _EARLY_LOCK:
++            if index in _EARLY_PREWARM or index in _EARLY_DONE:
++                return False
++            thread = threading.Thread(
++                target = _rdna_parity_run,
++                args = (index,),
++                name = "unsloth-rdna-parity-early",
++                daemon = True,
++            )
++            try:
++                thread.start()
++            except Exception:  # noqa: BLE001
++                return False
++            _EARLY_PREWARM[index] = thread
++        return True
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def join_early_probe_prewarm(index: Optional[int] = None) -> None:
+     """Wait for card ``index``'s early warm-up (all when None). No-op under tracing / graph capture. Never raises."""
+     with _EARLY_LOCK:
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 08b60dd414..eea9337c23 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -35,6 +35,23 @@ RACE_TILES = (
+     (128, 128, 128, 4, 4, 2),
+ )
+ _SOURCES = ("diffusion_rdna_int8_tile_race.py", "diffusion_native_w8a8_rdna.py")
++# Pre-raced verdicts (card arch -> store keys whose race keeps today's tile), so a first session pays no race at
++# these shapes. gfx1151 FLUX.3 Klein / Klein edit (1024^2, one 1024^2 reference: row buckets 4096 / 8192), from 175
++# logged races on AMD CI (Dec 8-9, Linux, Triton 3.6): today's tile kept in 128 of them; the few picks beat it by
++# under 4% at 3072x3072 and 3072x9216 only. Today's tile is the default build, so these keys stay bit-identical by
++# construction. ``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE=1`` races them again.
++PRERACED_TODAY: dict = {
++    "gfx1151": frozenset(
++        {
++            "3072x3072|m4096|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "3072x3072|m8192|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "18432x3072|m4096|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "18432x3072|m8192|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "3072x9216|m4096|torch.bfloat16|bias0|today128x128x128x8x8x2",
++            "3072x9216|m8192|torch.bfloat16|bias0|today128x128x128x8x8x2",
++        }
++    ),
++}
+ 
+ _MISSING = object()
+ _LOCK = threading.Lock()
+@@ -89,6 +106,23 @@ def _arch_ok(index: int) -> bool:
+         return False
+ 
+ 
++def _card_arch(index: int) -> Optional[str]:
++    try:
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch
++        return _device_gfx_arch(torch, int(index))
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _preraced_today(index: int, skey: str) -> bool:
++    """Whether this card's arch ships a pre-raced "today's tile" verdict for ``skey`` (auto mode only)."""
++    if race_mode() != "auto":
++        return False
++    return skey in PRERACED_TODAY.get(str(_card_arch(index) or ""), frozenset())
++
++
+ def _skey(key: tuple, today_cfg: tuple) -> str:
+     """Store key; today's tile is part of it (``UNSLOTH_NATIVE_INT8_RDNA_TILES`` can move it)."""
+     _, n, k, bucket, dtype, bias = key
+@@ -219,6 +253,14 @@ def pick(
+     if not _arch_ok(index):
+         _STATE["picks"][key] = None
+         return None
++    if _preraced_today(index, _skey(key, today_cfg)):
++        with _LOCK:
++            _STATE["picks"][key] = None
++            _STATE["info"][f"cuda:{int(index)}|{_skey(key, today_cfg)}"] = {
++                "pick": None,
++                "source": "preraced",
++            }
++        return None
+     import torch
+ 
+     # the operand's card, not the caller's current one: its capture state, its stream, its timing events
