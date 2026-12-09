@@ -1,0 +1,276 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 6a2368b9a8..4a04b412d3 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -654,6 +654,7 @@ from .diffusion_transformer_quant import (
+     mark_source_precision,
+     nvfp4_gated_base,
+     native_int8_act,
++    rdna_auto_w8a8_hosted_reason,
+     rdna_auto_w8a8_reason,
+     rdna_eager_w8a8_reason,
+     rdna_explicit_int8_reason,
+@@ -4864,6 +4865,23 @@ def _memory_request_forces_offload(memory_mode: Optional[str], cpu_offload: bool
+     return mode is None and bool(cpu_offload)
+ 
+ 
++def _rocm_auto_hosted_int8_request(
++    fam: Any, target: Any, transformer_quant: Optional[str]
++) -> Optional[str]:
++    """``int8`` when an AUTO request on this ROCm RDNA card takes the family's measured W8A8 row that loads as an int8
++    request (``rdna_auto_w8a8_hosted_reason``), so the hosted int8 ConvRot read serves it; else ``transformer_quant``
++    unchanged. Never raises."""
++    raw = str(transformer_quant or "").strip().lower()
++    if raw not in ("", TQ_AUTO):
++        return transformer_quant
++    try:
++        if rdna_auto_w8a8_hosted_reason(target, getattr(fam, "name", None)) is not None:
++            return TQ_INT8
++    except Exception:  # noqa: BLE001 - unanswerable keeps the AUTO answer
++        pass
++    return transformer_quant
++
++
+ def _rocm_hosted_int8_route_reason(
+     fam: Any,
+     target: Any,
+@@ -8716,7 +8734,7 @@ class DiffusionBackend:
+                     return self._rocm_hosted_int8_seed(
+                         fam,
+                         target,
+-                        raw = None if auto else raw,
++                        raw = _rocm_auto_hosted_int8_request(fam, target, None) if auto else raw,
+                         kind = kind,
+                         speed_mode = speed_mode,
+                         memory_mode = memory_mode,
+@@ -11281,7 +11299,7 @@ class DiffusionBackend:
+                             or _rocm_hosted_int8_route_reason(
+                                 fam,
+                                 target,
+-                                transformer_quant,
++                                _rocm_auto_hosted_int8_request(fam, target, transformer_quant),
+                                 kind = kind,
+                                 speed_mode = speed_mode,
+                                 memory_mode = memory_mode,
+@@ -11411,6 +11429,23 @@ class DiffusionBackend:
+                         rocm_discrete_auto_int8,
+                     )
+                     transformer_quant = transformer_quant_pinned = TQ_INT8
++                # ROCm RDNA AUTO seeded from the hosted int8 ConvRot file (rdna_auto_w8a8_hosted_reason): the load
++                # continues as the explicit int8 request it was planned as (same build, same pixels).
++                rdna_auto_hosted = (
++                    rdna_auto_w8a8_hosted_reason(target, getattr(fam, "name", None))
++                    if transformer_quant == TQ_AUTO
++                    and kind == "pipeline"
++                    and pipeline_seed_scheme == TQ_INT8
++                    and not dense_transformer_supported(target)
++                    else None
++                )
++                if rdna_auto_hosted is not None:
++                    logger.info(
++                        "diffusion.transformer_quant: auto picks native int8 W8A8 on this RDNA GPU, read from the "
++                        "hosted int8 ConvRot checkpoint (%s; UNSLOTH_NATIVE_INT8_ACT=0 keeps bf16)",
++                        rdna_auto_hosted,
++                    )
++                    transformer_quant = transformer_quant_pinned = TQ_INT8
+                 # explicit none / off on a small host: keep the denoiser memory-mapped, not int8 behind 'off'
+                 small_host_dense = (
+                     not transformer_quant_auto
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index 5e73e2717e..9c8b505419 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -369,6 +369,13 @@ _FLUX3_KLEIN_RDNA_EXPLICIT_W8A8 = (
+     "compiled int8 W8A8 with one shared act quant per block measured 1.365 vs 1.418 s/step against compiled "
+     "weight-only int8 on gfx1151 (1024^2, 16 steps), LPIPS 0.012 vs bf16"
+ )
++# rdna_auto_w8a8 (gfx1151 only, ``RDNA_AUTO_W8A8_ARCH_GATED``): an edit carries a 1024^2 reference, so every GEMM runs
++# about twice the rows, where W8A8 beats bf16 (Auto kept bf16 and trailed the pinned int8 by ~8% per edit image).
++# Text-to-image at 1024^2 is a tie (1.40 vs 1.40 s/step), so one Auto pick serves both workflows.
++_FLUX3_KLEIN_RDNA_AUTO_W8A8 = (
++    "compiled int8 W8A8 measured 52.4 vs 56.6 s/image (Linux) and 54.5 vs 57.9 (Windows) against compiled bf16 on "
++    "gfx1151 for a 1024^2 edit with one 1024^2 reference (16 steps); text-to-image ties"
++)
+ _FLUX3_KLEIN_BASE_RDNA_EXPLICIT_W8A8 = (
+     "compiled int8 W8A8 with one shared act quant per block, as FLUX.3 Klein: weight-only int8 measured slower than "
+     "bf16 on gfx1151"
+@@ -836,6 +843,7 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+         label = "FLUX.3 Klein",
+         profile = FamilyProfile(
+             turing_auto_int8 = _FLUX3_KLEIN_TURING_AUTO_INT8,
++            rdna_auto_w8a8 = _FLUX3_KLEIN_RDNA_AUTO_W8A8,
+             rdna_explicit_w8a8 = _FLUX3_KLEIN_RDNA_EXPLICIT_W8A8,
+             int8_convrot = ConvRotSpec(
+                 group = 256,
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index 167dc8e108..552b4e2856 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4974,7 +4974,13 @@ def start_early_probe_prewarm(
+     try:
+         from .diffusion_convrot_quant import probe_prewarm_enabled
+ 
+-        if int8_gemm_mode() == "off" or not probe_prewarm_enabled():
++        if not probe_prewarm_enabled():
++            return False
++        import torch
++
++        if torch.cuda.is_available() and is_rocm_torch(torch):
++            return _start_rdna_parity_prewarm(index)
++        if int8_gemm_mode() == "off":
+             return False
+         from .diffusion_convrot_quant import verdict_file_present
+ 
+@@ -5009,6 +5015,47 @@ def start_early_probe_prewarm(
+         return False
+ 
+ 
++def _rdna_parity_run(index: int) -> None:
++    try:
++        import torch
++
++        from .diffusion_native_w8a8_rdna import prepare
++
++        prepare(torch.device("cuda", int(index)))
++        _EARLY_DONE[index] = ("rdna_parity",)
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _start_rdna_parity_prewarm(index: int) -> bool:
++    """ROCm RDNA: the W8A8 kernels' parity probe (``diffusion_native_w8a8_rdna.prepare``: its Triton compiles take
++    ~7 s on a cold gfx1151 cache) in a thread beside the encoder and denoiser reads, instead of inside the first
++    native Linear's build. The same probe, the same verdict (``prepare`` holds its lock; the load's own call waits
++    for it). Registered like the CUDA warm-up, so unload and the pre-timing joins wait for it. Never raises."""
++    try:
++        from .diffusion_native_w8a8_rdna import rdna_triton_disabled
++
++        if rdna_triton_disabled():
++            return False
++        with _EARLY_LOCK:
++            if index in _EARLY_PREWARM or index in _EARLY_DONE:
++                return False
++            thread = threading.Thread(
++                target = _rdna_parity_run,
++                args = (index,),
++                name = "unsloth-rdna-parity-early",
++                daemon = True,
++            )
++            try:
++                thread.start()
++            except Exception:  # noqa: BLE001
++                return False
++            _EARLY_PREWARM[index] = thread
++        return True
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def join_early_probe_prewarm(index: Optional[int] = None) -> None:
+     """Wait for card ``index``'s early warm-up (all when None). No-op under tracing / graph capture. Never raises."""
+     with _EARLY_LOCK:
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 08b60dd414..eea9337c23 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -35,6 +35,23 @@ RACE_TILES = (
+     (128, 128, 128, 4, 4, 2),
+ )
+ _SOURCES = ("diffusion_rdna_int8_tile_race.py", "diffusion_native_w8a8_rdna.py")
++# Pre-raced verdicts (card arch -> store keys whose race keeps today's tile), so a first session pays no race at
++# these shapes. gfx1151 FLUX.3 Klein / Klein edit (1024^2, one 1024^2 reference: row buckets 4096 / 8192), from 175
++# logged races on AMD CI (Dec 8-9, Linux, Triton 3.6): today's tile kept in 128 of them; the few picks beat it by
++# under 4% at 3072x3072 and 3072x9216 only. Today's tile is the default build, so these keys stay bit-identical by
++# construction. ``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE=1`` races them again.
++PRERACED_TODAY: dict = {
++    "gfx1151": frozenset(
++        {
++            "3072x3072|m4096|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "3072x3072|m8192|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "18432x3072|m4096|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "18432x3072|m8192|torch.bfloat16|bias0|today64x128x128x8x4x2",
++            "3072x9216|m4096|torch.bfloat16|bias0|today128x128x128x8x8x2",
++            "3072x9216|m8192|torch.bfloat16|bias0|today128x128x128x8x8x2",
++        }
++    ),
++}
+ 
+ _MISSING = object()
+ _LOCK = threading.Lock()
+@@ -89,6 +106,23 @@ def _arch_ok(index: int) -> bool:
+         return False
+ 
+ 
++def _card_arch(index: int) -> Optional[str]:
++    try:
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch
++        return _device_gfx_arch(torch, int(index))
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _preraced_today(index: int, skey: str) -> bool:
++    """Whether this card's arch ships a pre-raced "today's tile" verdict for ``skey`` (auto mode only)."""
++    if race_mode() != "auto":
++        return False
++    return skey in PRERACED_TODAY.get(str(_card_arch(index) or ""), frozenset())
++
++
+ def _skey(key: tuple, today_cfg: tuple) -> str:
+     """Store key; today's tile is part of it (``UNSLOTH_NATIVE_INT8_RDNA_TILES`` can move it)."""
+     _, n, k, bucket, dtype, bias = key
+@@ -219,6 +253,14 @@ def pick(
+     if not _arch_ok(index):
+         _STATE["picks"][key] = None
+         return None
++    if _preraced_today(index, _skey(key, today_cfg)):
++        with _LOCK:
++            _STATE["picks"][key] = None
++            _STATE["info"][f"cuda:{int(index)}|{_skey(key, today_cfg)}"] = {
++                "pick": None,
++                "source": "preraced",
++            }
++        return None
+     import torch
+ 
+     # the operand's card, not the caller's current one: its capture state, its stream, its timing events
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 2bb30a7384..1ec6ad355a 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1745,6 +1745,8 @@ def _rocm_cuda(target: Any) -> bool:
+ 
+ 
+ _FAMILY_RDNA_AUTO_W8A8: dict[str, str] = _profile_table("rdna_auto_w8a8", quant = True)
++# AUTO rows measured on one arch only: they apply on ``RDNA_EXPLICIT_W8A8_ARCHS`` cards (gfx1151); others keep bf16.
++RDNA_AUTO_W8A8_ARCH_GATED = frozenset({"flux.3-klein"})
+ 
+ 
+ def _rdna_compile_tier_proven(target: Any) -> bool:
+@@ -1771,9 +1773,24 @@ def rdna_auto_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+         return None
+     if not _rdna_compile_tier_proven(target):
+         return None
++    if str(
++        family or ""
++    ).strip().lower() in RDNA_AUTO_W8A8_ARCH_GATED and not _rdna_explicit_w8a8_arch_measured(
++        target
++    ):
++        return None
+     return reason
+ 
+ 
++def rdna_auto_w8a8_hosted_reason(target: Any, family: Optional[str]) -> Optional[str]:
++    """``rdna_auto_w8a8_reason`` for the AUTO rows whose W8A8 build is the explicit int8 one, read from the family's
++    hosted int8 ConvRot file (``RDNA_AUTO_W8A8_ARCH_GATED``): AUTO then loads exactly as an int8 request does (no
++    at-load quantisation of the dense shards). None elsewhere, the other AUTO rows keep their at-load build."""
++    if str(family or "").strip().lower() not in RDNA_AUTO_W8A8_ARCH_GATED:
++        return None
++    return rdna_auto_w8a8_reason(target, family)
++
++
+ _FAMILY_RDNA_EXPLICIT_W8A8: dict[str, str] = _profile_table("rdna_explicit_w8a8", quant = True)
+ 
+ # Only archs with measured W8A8 rows (kernels accept all gfx11/12); others stay weight-only. Widen per measurement.
