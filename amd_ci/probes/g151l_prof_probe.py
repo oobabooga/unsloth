@@ -49,6 +49,8 @@ EDITS = [
 ARMS = {
     "kedit_bf16": dict(model = KLEIN, tq = "none", te = "int8", edit = True, steps = 16, size = 1024, prof_gen = 4, prof_step = 5),
     "kedit_int8": dict(model = KLEIN, tq = "int8", te = "int8", edit = True, steps = 16, size = 1024, prof_gen = 4, prof_step = 5),
+    # the same int8 arm again, after a bf16 arm wrote the persisted probe / compile caches (order check)
+    "kedit_int8b": dict(model = KLEIN, tq = "int8", te = "int8", edit = True, steps = 16, size = 1024, prof_gen = 4, prof_step = 5),
     "kt2i_bf16": dict(model = KLEIN, tq = "none", te = "int8", edit = False, steps = 16, size = 1024, prof_gen = 4, prof_step = 5),
     "kt2i_int8": dict(model = KLEIN, tq = "int8", te = "int8", edit = False, steps = 16, size = 1024, prof_gen = 4, prof_step = 5),
     "h3_int8": dict(model = H3, tq = "int8", te = "int8", edit = False, steps = 6, size = 2048, prof_gen = 3, prof_step = 3),
