@@ -1,0 +1,141 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 950adc809a..e39dd59fda 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -2046,6 +2046,27 @@ def _rocm_flash_probe_bytes(
+     return weights + batch * (tokens * per_query + kv_tokens * per_key) + scores
+ 
+ 
++def _rocm_flash_attention_share(geometry: tuple, tokens: int, kv_tokens: int) -> float:
++    """Upper bound on the attention's share of the FLOPs of ``_time_rocm_flash_block``'s block for any call in this
++    (query, key) bucket pair: evaluated at the bucket's upper edge (a bucket holds lengths below twice its size), where
++    the share is largest. Projections, out projection and the 4x FFN at 2 FLOPs per multiply-add, plus QK^T and PV."""
++    try:
++        hidden, heads, head_dim = (int(v) for v in tuple(geometry)[:3])
++        width = int(geometry[3]) if len(geometry) > 3 else hidden
++        inner = heads * head_dim
++        q = 2 * int(tokens) - 1
++        kv = 2 * int(kv_tokens) - 1
++        if min(hidden, inner, width, q, kv) <= 0:
++            return 1.0
++        cross = len(geometry) > 3 or int(kv_tokens) != int(tokens)
++        linear = 2 * q * (2 * inner * hidden + 8 * hidden * hidden)
++        linear += 2 * kv * 2 * inner * width if cross else 2 * q * 2 * inner * hidden
++        attention = 4 * q * kv * inner
++        return attention / (attention + linear)
++    except Exception:  # noqa: BLE001 - unknown geometry: never skip the timing
++        return 1.0
++
++
+ def _rocm_flash_probe_fits(device: str, need: int) -> bool:
+     """Probe room: free plus idle cache, less 25% + 256 MiB and the VRAM Budget reserve; unknown is none"""
+     try:
+@@ -2083,6 +2104,29 @@ def _rocm_flash_geometry_admitted(
+     cached = ROCM_FLASH_ADMISSIONS.get(key)
+     if cached is not None:
+         return bool(cached.get("admitted"))
++    share = _rocm_flash_attention_share(geometry, tokens, kv)
++    if share < ROCM_FLASH_MIN_GAIN and _native_sdpa_fused_serves(
++        device, dtype, int(geometry[1]), int(geometry[2]), tokens, kv, batch
++    ):
++        # Flash can shorten only the attention part of the block. When that part is under the gain flash must
++        # show, the timing can pass it only on noise (FLUX.3 Klein's text blocks on gfx1151: flash and native
++        # SDPA within 1%, and the verdict flipped between fresh processes, moving pixels). Not stored on disk:
++        # an older stored timing for this bucket is ignored, so every process routes it the same way.
++        rec = {"admitted": False, "untimed": True, "attention_share": share, "tokens": tokens}
++        if kv != tokens:
++            rec["kv_tokens"] = kv
++        ROCM_FLASH_ADMISSIONS[key] = rec
++        _module_logger().info(
++            "diffusion.attention: ROCm flash at %s query x %s key tokens (hidden %s, heads %s, head_dim %s) "
++            "stays on fused native SDPA untimed: attention is at most %.1f%% of the block, under the %.0f%% "
++            "gain flash must show",
++            tokens,
++            kv,
++            *(str(g) for g in tuple(geometry)[:3]),
++            share * 100.0,
++            ROCM_FLASH_MIN_GAIN * 100.0,
++        )
++        return False
+     if stored_only and key in _ROCM_FLASH_STORED_MISSES:
+         return (
+             None  # traced segments ask for every bucket on every call: read the store once per slot
+diff --git a/studio/backend/tests/test_diffusion_attention_rocm_flash.py b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+index de010e4068..bfa8acfb0a 100644
+--- a/studio/backend/tests/test_diffusion_attention_rocm_flash.py
++++ b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+@@ -2531,3 +2531,74 @@ def test_segments_memo_key_follows_eager_verdicts_not_traced_ones(monkeypatch):
+     )  # a traced call's verdict keeps the key (Dynamo restart)
+     att._ROCM_FLASH_BUCKETS[("cuda:0", "torch.bfloat16", 32, 2, 16, 16384, 16384, 1)] = False
+     assert att._rocm_flash_segments_key(args) != k0  # an eager / stored verdict moves it
++
++
++# FLUX.3 Klein's text-only blocks run 256-511 token self-attention at hidden 3072. There flash and native SDPA tie
++# (gfx1151: 4.32-4.62 vs 4.47-4.70 ms per probe block), so the timed verdict flipped between fresh processes and the
++# same seed rendered different pixels. Attention is under 3% of that block: the bucket stays native, untimed.
++
++_KLEIN = (3072, 24, 128)
++
++
++def _tie_timer(timed, flash_ms, native_ms):
++    def fake_time(device, dtype, hidden, heads, head_dim, tokens = 4096, **kw):
++        timed.append(tokens)
++        return {**_GOOD, "native_ms": native_ms, "flash_ms": flash_ms, "tokens": tokens}
++
++    return fake_time
++
++
++def test_klein_text_bucket_routes_the_same_in_every_fresh_process(monkeypatch):
++    monkeypatch.setattr(att, "_native_sdpa_fused_serves", lambda *a, **k: True)
++    verdicts, timed = [], []
++    # the two kwft processes' measured timings at 256 tokens: flash won the 3% bar in one and lost it in the other
++    for flash_ms, native_ms in ((4.43, 4.63), (4.49, 4.47)):
++        _restart(monkeypatch)
++        monkeypatch.setattr(att, "_ROCM_FLASH_STORED_MISSES", set())
++        monkeypatch.setattr(att, "_time_rocm_flash_block", _tie_timer(timed, flash_ms, native_ms))
++        verdicts.append(
++            att._rocm_flash_geometry_admitted("cuda:0", "torch.bfloat16", _KLEIN, tokens = 256, live = True)
++        )
++    assert verdicts == [False, False]
++    assert timed == []
++
++
++def test_klein_text_bucket_ignores_an_older_stored_flash_timing(monkeypatch, tmp_path):
++    monkeypatch.setattr(att, "_native_sdpa_fused_serves", lambda *a, **k: False)
++    timed = []
++    monkeypatch.setattr(att, "_time_rocm_flash_block", _tie_timer(timed, 4.43, 4.63))
++    # stored while native SDPA was the math kernel (timed then), read back once fused SDPA serves the shape
++    assert att._rocm_flash_geometry_admitted("cuda:0", "torch.bfloat16", _KLEIN, tokens = 256) is True
++    assert timed == [256] and len(_cache_files(tmp_path)) == 1
++    _restart(monkeypatch)
++    monkeypatch.setattr(att, "_native_sdpa_fused_serves", lambda *a, **k: True)
++    assert att._rocm_flash_geometry_admitted("cuda:0", "torch.bfloat16", _KLEIN, tokens = 256) is False
++    assert att._rocm_flash_bucket_known("cuda:0", "torch.bfloat16", (_KLEIN,), 256, 256, 1) is False
++    assert timed == [256]
++
++
++@pytest.mark.parametrize(
++    "geometry, tokens, kv_tokens, fused",
++    [
++        (_KLEIN, 4096, 4096, True),  # the image bucket: attention is a third of the block
++        (_KLEIN, 512, 512, True),  # up to 1023 tokens: over 3%
++        ((1536, 12, 128), 256, 256, True),  # a narrower DiT at 256 tokens: over 3%
++        ((5120, 40, 128), 4096, 512, True),  # cross-attention on a 512-token text context
++        (_KLEIN, 256, 256, False),  # native SDPA falls to the math kernel: flash may win, so it is timed
++    ],
++)
++def test_buckets_where_flash_can_win_are_still_timed(monkeypatch, geometry, tokens, kv_tokens, fused):
++    monkeypatch.setattr(att, "_native_sdpa_fused_serves", lambda *a, **k: fused)
++    timed = []
++    monkeypatch.setattr(att, "_time_rocm_flash_block", _tie_timer(timed, 4.0, 5.0))
++    shape = {} if kv_tokens == tokens else {"kv_tokens": kv_tokens}
++    assert att._rocm_flash_geometry_admitted("cuda:0", "torch.bfloat16", geometry, tokens = tokens, **shape)
++    assert timed == [tokens]
++
++
++def test_attention_share_bound_matches_the_probe_block():
++    # 256-511 token self-attention at hidden 3072: 4 * 511 * 3072 / (4 * 511 * 3072 + 24 * 3072**2)
++    assert att._rocm_flash_attention_share(_KLEIN, 256, 256) == pytest.approx(2044 / (2044 + 73728))
++    assert att._rocm_flash_attention_share(_KLEIN, 256, 256) < att.ROCM_FLASH_MIN_GAIN
++    assert att._rocm_flash_attention_share(_KLEIN, 512, 512) > att.ROCM_FLASH_MIN_GAIN
++    assert att._rocm_flash_attention_share(("x", 1, 1), 256, 256) == 1.0
