@@ -106,7 +106,9 @@ def setup():
         sh(f"git init -q {d} && git -C {d} config core.autocrlf false && git -C {d} remote add origin https://github.com/unslothai/unsloth && "
            f"git -C {d} fetch -q --depth 1 origin {A.base_sha} && git -C {d} checkout -q FETCH_HEAD", logf = lg)
         if name == "head":
-            sh(f"git -C {d} apply --whitespace=nowarn {WORK / 'head.diff'}", logf = lg)
+            # the head file itself (a checkout may have rewritten head.diff to CRLF); LF as in the repo
+            dst = d / "studio" / "backend" / "core" / "inference" / "sd_cpp_backend.py"
+            dst.write_bytes((WORK / "head_sd_cpp_backend.py").read_bytes().replace(b"\r\n", b"\n"))
         sh(f"git -C {d} diff --stat > {ART / f'tree_{name}.txt'}", check = False)
         trees[name] = str(d / "studio" / "backend")
     venv = WORK / "venv_studio"
