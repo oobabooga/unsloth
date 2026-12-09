@@ -1,0 +1,670 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 5fd6d81cb..a0e0003bf 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -234,7 +234,7 @@ def _probe_rocm_sdpa_kernels(device: str, dtype: Any) -> tuple[str, ...]:
+             except Exception:  # noqa: BLE001 - a diagnostic may never fail a load
+                 pass
+         return (SDPA_MATH,)
+-    available = _run_rocm_sdpa_children(device, dtype)
++    available = _rocm_sdpa_children_stored(device, dtype)
+     if available:
+         _ROCM_PROBE_INCOMPLETE.pop(key, None)
+         _ROCM_PROBE_FORCED_MATH.discard(key)
+@@ -265,6 +265,58 @@ def _probe_rocm_sdpa_kernels(device: str, dtype: Any) -> tuple[str, ...]:
+     return available
+ 
+ 
++_SDPA_CHILD_SOURCES = ("diffusion_attention.py", "rocm_sdpa_probe.py")
++_SDPA_CHILD_STORE: list = []  # [Namespace or None]
++
++
++def _sdpa_child_store() -> Any:
++    if not _SDPA_CHILD_STORE:
++        try:
++            from .diffusion_probe_cache import Namespace
++            _SDPA_CHILD_STORE.append(Namespace("rocm_sdpa_children", _SDPA_CHILD_SOURCES))
++        except Exception:  # noqa: BLE001
++            _SDPA_CHILD_STORE.append(None)
++    return _SDPA_CHILD_STORE[0]
++
++
++def _rocm_sdpa_children_stored(device: str, dtype: Any) -> tuple[str, ...]:
++    """``_run_rocm_sdpa_children``, answered from the probe cache when this card, arch, driver, torch, env and probe
++    source already gave a complete answer; an incomplete one (a child timed out or crashed) is never stored."""
++    arch = _rocm_device_arch(device)
++    slot = (
++        f"{arch}:{str(dtype).removeprefix('torch.')}:experimental={int(_rocm_children_experimental(device))}"
++        if arch
++        else None
++    )
++    ns = _sdpa_child_store() if slot else None
++    if ns is not None:
++        try:
++            hit = ns.get(str(device), slot)
++        except Exception:  # noqa: BLE001
++            hit = None
++        known = (SDPA_MATH, SDPA_FLASH, SDPA_MEM_EFFICIENT)
++        if (
++            isinstance(hit, list)
++            and hit
++            and hit[0] == SDPA_MATH
++            and all(isinstance(name, str) and name in known for name in hit)
++        ):
++            _module_logger().info(
++                "diffusion.attention: ROCm SDPA kernels on %s (%s) from the probe cache: %s",
++                device,
++                str(dtype),
++                ", ".join(hit),
++            )
++            return tuple(hit)
++    available = _run_rocm_sdpa_children(device, dtype)
++    if available and ns is not None:
++        try:
++            ns.put(str(device), slot, list(available))
++        except Exception:  # noqa: BLE001 - a cache write never fails a load
++            pass
++    return available
++
++
+ def _run_rocm_sdpa_children(device: str, dtype: Any) -> tuple[str, ...]:
+     """Isolate each backend's HIP error state from Studio and from the other probes."""
+     from concurrent.futures import ThreadPoolExecutor
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 5808d4727..f88548b8f 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -585,6 +585,50 @@ def _probe(device: Any) -> Optional[str]:
+     return None
+ 
+ 
++_PARITY_SOURCES = ("diffusion_native_w8a8_rdna.py", "rocm_bf16.py")
++_PARITY_STORE: list = []  # [Namespace or None]
++_PARITY_MISMATCH = re.compile(r"^(?:rotate\+quant (?:codes|scales) differ|int8 GEMM differs) \(")
++
++
++def _parity_store() -> Any:
++    if not _PARITY_STORE:
++        try:
++            from .diffusion_probe_cache import Namespace
++            _PARITY_STORE.append(Namespace("rdna_w8a8_parity", _PARITY_SOURCES))
++        except Exception:  # noqa: BLE001
++            _PARITY_STORE.append(None)
++    return _PARITY_STORE[0]
++
++
++def _stored_parity(key: Any, slot: str) -> Optional[tuple[Optional[str]]]:
++    """(why,) from the probe cache for this card / arch / driver / torch / Triton / source, else None (probe)."""
++    try:
++        ns = _parity_store()
++        hit = None if ns is None else ns.get(f"cuda:{int(key.index)}", slot)
++    except Exception:  # noqa: BLE001
++        return None
++    if not isinstance(hit, dict) or "why" not in hit:
++        return None
++    why = hit["why"]
++    return (why,) if _durable(why) else None
++
++
++def _durable(why: Any) -> bool:
++    # A pass or a parity mismatch repeats on this card and toolchain; a failed launch (an OOM among them) may not.
++    return why is None or (isinstance(why, str) and bool(_PARITY_MISMATCH.match(why)))
++
++
++def _store_parity(key: Any, slot: str, why: Optional[str]) -> None:
++    if not _durable(why):
++        return
++    try:
++        ns = _parity_store()
++        if ns is not None:
++            ns.put(f"cuda:{int(key.index)}", slot, {"why": why})
++    except Exception:  # noqa: BLE001 - a cache write never fails a load
++        pass
++
++
+ def _probe_oom(torch: Any, exc: BaseException) -> bool:
+     try:
+         from . import diffusion_rdna_int8_tile_race as race
+@@ -621,15 +665,22 @@ def prepare(device: Any = None) -> bool:
+         elif _ops() is None:
+             why = "no torch.library.custom_op"
+         else:
+-            try:
+-                from .diffusion_rdna_int8_tile_race import suspended
+-                with suspended():
+-                    why = _probe(key)
+-            except Exception as exc:  # noqa: BLE001 - a kernel that cannot build keeps the stock path
+-                why = f"{type(exc).__name__}: {exc}"
+-                if _probe_oom(torch, exc):
+-                    # a full card is transient: the next call probes again
+-                    return False
++            slot = f"parity:{arch}"
++            stored = _stored_parity(key, slot)
++            if stored is not None:
++                why = stored[0]
++            else:
++                try:
++                    from .diffusion_rdna_int8_tile_race import suspended
++                    with suspended():
++                        why = _probe(key)
++                except Exception as exc:  # noqa: BLE001 - a kernel that cannot build keeps the stock path
++                    why = f"{type(exc).__name__}: {exc}"
++                    if _probe_oom(torch, exc):
++                        # a full card is transient: the next call probes again
++                        return False
++                else:
++                    _store_parity(key, slot, why)
+         devices[key] = why
+         if why is None:
+             ops = _ops()
+diff --git a/studio/backend/core/inference/diffusion_probe_cache.py b/studio/backend/core/inference/diffusion_probe_cache.py
+index 39b8ebf0b..778f1184f 100644
+--- a/studio/backend/core/inference/diffusion_probe_cache.py
++++ b/studio/backend/core/inference/diffusion_probe_cache.py
+@@ -27,6 +27,11 @@ _ENV_PREFIXES = (
+     "UNSLOTH_NATIVE_INT8",
+     "TORCHAO",
+     "TORCHINDUCTOR_",
++    # ROCm switches that change which kernels a probe sees: the gfx target torch reports, AOTriton's experimental
++    # SDPA kernels and Studio's fused-SDPA opt-in.
++    "HSA_OVERRIDE_GFX_VERSION",
++    "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL",
++    "UNSLOTH_ALLOW_ROCM_",
+ )
+ _ENV_IGNORED = frozenset(
+     {
+@@ -187,6 +192,17 @@ def _rocm_driver() -> Optional[str]:
+     return None if not found or found.endswith(":?") else found
+ 
+ 
++def _is_rocm(torch: Any, hip: Any) -> bool:
++    """ROCm build, AMD SDK / Radeon wheels included: they leave ``torch.version.hip`` unset."""
++    if hip:
++        return True
++    try:
++        from .rocm_bf16 import is_rocm_torch
++        return bool(is_rocm_torch(torch))
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def _driver_identity(hip: bool) -> Optional[str]:
+     """The GPU driver this process runs on, read once per process; None when it cannot be read, so a verdict that a
+     driver update could change is never adopted on an unknown driver."""
+@@ -338,7 +354,7 @@ def fingerprint(card: str) -> Optional[dict[str, Any]]:
+         if not uuid:
+             return None
+         hip = getattr(torch.version, "hip", None)
+-        driver = _driver_identity(bool(hip))
++        driver = _driver_identity(_is_rocm(torch, hip))
+         if driver is None:  # a driver change could not be seen: never persisted
+             return None
+         env = _env_switches()
+diff --git a/studio/backend/core/inference/diffusion_rocm_compile.py b/studio/backend/core/inference/diffusion_rocm_compile.py
+index 925082c48..89e39fb6e 100644
+--- a/studio/backend/core/inference/diffusion_rocm_compile.py
++++ b/studio/backend/core/inference/diffusion_rocm_compile.py
+@@ -1,9 +1,10 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""Per-process probe that a regional block compile matches eager on ROCm; failure stays eager; ROCm
++"""Probe that a regional block compile matches eager on ROCm; failure stays eager; ROCm
+ compiles with memory_planning off and no cudagraphs; UNSLOTH_DIFFUSION_ROCM_COMPILE=0 off, 1
+-skips probe"""
++skips probe. A pass or an accuracy failure persists per card / arch / driver / torch / Triton / source
++(diffusion_probe_cache), so a returning process skips the compile; errors and OOMs re-probe."""
+ 
+ from __future__ import annotations
+ 
+@@ -33,6 +34,13 @@ ENV = "UNSLOTH_DIFFUSION_ROCM_COMPILE"
+ _lock = threading.Lock()
+ # Process-wide answers. Never an OOM: that says the card was busy, not that the compiler is broken.
+ _result: dict[Any, tuple[bool, str]] = {}
++_SOURCES = ("diffusion_rocm_compile.py",)
++_STORE: list = []  # [Namespace or None], built on first use
++# Answers a rerun gives again on the same card and toolchain; an exception (OOM, a dead compile worker) may not.
++_DURABLE = ("compiled block disagrees with eager", "non-finite compiled output")
++# Inductor sizes its compile pool by the visible cores (min(32, affinity)), not a cgroup CPU quota or free RAM, and
++# each worker is its own Python. A host short of either compiles the probe's few kernels in-process instead.
++_WORKER_MIB = 1024
+ # The running load's own OOM answers, so one load never re-probes a busy card; another load starts empty.
+ _load_oom: contextvars.ContextVar[Optional[dict[Any, tuple[bool, str]]]] = contextvars.ContextVar(
+     "rocm_probe_load_oom", default = None
+@@ -126,6 +134,16 @@ def rocm_block_compile_probe(device: Any = None) -> tuple[bool, str]:
+             return memo[index]
+         if index in _result:
+             return _result[index]
++        slot = _slot(torch, index)
++        stored = _stored(index, slot)
++        if stored is not None:
++            ok, why = stored
++            (logger.info if ok else logger.warning)(
++                f"diffusion.speed: ROCm regional compile probe on cuda:{index}: "
++                f"{'ok' if ok else 'failed, staying eager'} (stored verdict: {why})"
++            )
++            _result[index] = (ok, why)
++            return ok, why
+         ok, why = _probe(torch, index)
+         (logger.info if ok else logger.warning)(
+             f"diffusion.speed: ROCm regional compile probe on cuda:{index}: "
+@@ -136,9 +154,101 @@ def rocm_block_compile_probe(device: Any = None) -> tuple[bool, str]:
+                 memo[index] = (ok, why)
+         else:
+             _result[index] = (ok, why)
++            if ok or why.startswith(_DURABLE):
++                _persist(index, slot, ok, why)
+         return ok, why
+ 
+ 
++def _namespace() -> Any:
++    if not _STORE:
++        try:
++            from .diffusion_probe_cache import Namespace
++            _STORE.append(Namespace("rocm_block_compile", _SOURCES))
++        except Exception:  # noqa: BLE001
++            _STORE.append(None)
++    return _STORE[0]
++
++
++def _slot(torch: Any, index: Any) -> Optional[str]:
++    """The stored verdict's slot: the gfx target is part of it (the fingerprint has the card, not its arch)."""
++    try:
++        from .rocm_bf16 import _device_gfx_arch
++        arch = _device_gfx_arch(torch, int(index))
++    except Exception:  # noqa: BLE001
++        return None
++    return f"block_compile:{arch}" if arch else None
++
++
++def _stored(index: Any, slot: Optional[str]) -> Optional[tuple[bool, str]]:
++    try:
++        ns = _namespace()
++        value = None if ns is None or slot is None else ns.get(f"cuda:{int(index)}", slot)
++    except Exception:  # noqa: BLE001 - a miss, never an error
++        return None
++    if not isinstance(value, dict):
++        return None
++    ok, why = value.get("ok"), value.get("why")
++    if not isinstance(ok, bool) or not isinstance(why, str):
++        return None
++    # Only what this module would store: anything else is re-probed.
++    if not ok and not why.startswith(_DURABLE):
++        return None
++    return ok, why
++
++
++def _persist(index: Any, slot: Optional[str], ok: bool, why: str) -> None:
++    try:
++        ns = _namespace()
++        if ns is not None and slot is not None:
++            ns.put(f"cuda:{int(index)}", slot, {"ok": bool(ok), "why": str(why)})
++    except Exception:  # noqa: BLE001 - a cache write never fails a load
++        pass
++
++
++def _available_ram_mib() -> Optional[int]:
++    try:
++        from .diffusion_memory import _available_system_memory_mib
++        found = _available_system_memory_mib()
++        return None if found is None else int(found)
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _cpu_limit() -> Optional[int]:
++    try:
++        from .cpu_quota import _cgroup_cpu_limit
++        return _cgroup_cpu_limit()
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _inductor_compile_threads(inductor_cfg: Any) -> Any:
++    # None until Inductor's first compile decides it; resolve it the way Inductor would.
++    found = getattr(inductor_cfg, "compile_threads", None)
++    if found is None:
++        try:
++            found = inductor_cfg.decide_compile_threads()
++        except Exception:  # noqa: BLE001
++            return None
++    return found
++
++
++def probe_compile_threads(current: Any) -> Optional[int]:
++    """1 when Inductor's compile pool (``current`` workers) outgrows this host's CPU quota or free RAM, so the probe
++    compiles in-process and starts no pool; None leaves Inductor's choice (or a TORCHINDUCTOR_COMPILE_THREADS)."""
++    try:
++        current = int(current)
++    except Exception:  # noqa: BLE001
++        return None
++    if current <= 1 or (os.environ.get("TORCHINDUCTOR_COMPILE_THREADS") or "").strip():
++        return None
++    cpus = _cpu_limit()
++    ram = _available_ram_mib()
++    if (cpus is not None and cpus < current) or (ram is not None and ram < current * _WORKER_MIB):
++        return 1
++    return None
++
++
+ def _probe(
+     torch: Any,
+     index: int,
+@@ -195,6 +305,9 @@ def _probe(
+         block = block.to(dtype = dtype).eval()
+         inductor_cfg = torch._inductor.config
+         patches = {"memory_planning": False} if hasattr(inductor_cfg, "memory_planning") else {}
++        threads = probe_compile_threads(_inductor_compile_threads(inductor_cfg))
++        if threads is not None:
++            patches["compile_threads"] = threads
+         compiled = torch.compile(block, dynamic = True, fullgraph = True)
+         worst = 0.0
+         with (
+@@ -230,6 +343,7 @@ def _probe(
+ def _reset_for_tests() -> None:
+     with _lock:
+         _result.clear()
++        _STORE.clear()
+ 
+ 
+ def probe_result(index: int = 0) -> Optional[tuple[bool, str]]:
+diff --git a/studio/backend/tests/test_diffusion_rocm_probe_cache.py b/studio/backend/tests/test_diffusion_rocm_probe_cache.py
+new file mode 100644
+index 000000000..b66f1a6ff
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rocm_probe_cache.py
+@@ -0,0 +1,294 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The ROCm load probes (regional compile, SDPA children, RDNA W8A8 parity) persist their verdicts in the probe cache,
++so a returning process skips them; a toolchain change re-probes; NVIDIA never reaches them. CPU-only fakes."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_attention as attn
++from core.inference import diffusion_native_w8a8_rdna as rdna
++from core.inference import diffusion_probe_cache as pc
++from core.inference import diffusion_rocm_compile as rc
++from core.inference import diffusion_speed as speed
++
++
++@pytest.fixture
++def rocm(monkeypatch, tmp_path):
++    """A visible gfx1151 card on a ROCm torch with a readable driver; ``new_process()`` drops every in-RAM answer."""
++    props = types.SimpleNamespace(
++        name = "AMD Radeon 8060S", uuid = "GPU-amd-1", major = 11, minor = 5, gcnArchName = "gfx1151"
++    )
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
++    monkeypatch.setattr(torch.version, "hip", "7.1.25424")
++    monkeypatch.setattr(torch, "__version__", "2.9.1+rocm7.1")
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_PROBE_CACHE", raising = False)
++    monkeypatch.delenv(rc.ENV, raising = False)
++    monkeypatch.setattr(pc, "_cache_file", lambda: tmp_path / "diffusion_quant_probe.json")
++    state = {"driver": "hipdriver70125424,amdgpu6.16.6"}
++    monkeypatch.setattr(pc, "_rocm_driver", lambda: state["driver"])
++    monkeypatch.setattr(
++        pc, "_nvidia_driver", lambda: pytest.fail("a ROCm card asked the NVIDIA driver")
++    )
++
++    def new_process():
++        monkeypatch.setattr(pc, "_DRIVER", [])
++        rc._reset_for_tests()
++        getattr(attn, "_SDPA_CHILD_STORE", []).clear()
++        getattr(rdna, "_PARITY_STORE", []).clear()
++
++    new_process()
++    state["new_process"] = new_process
++    state["props"] = props
++    yield state
++    new_process()
++
++
++def _counting_probe(monkeypatch, verdict = (True, "rel max err 0.00415, 25.6s")):
++    calls = []
++
++    def probe(
++        torch_mod,
++        index,
++        device = None,
++    ):
++        calls.append(index)
++        return verdict
++
++    monkeypatch.setattr(rc, "_probe", probe)
++    return calls
++
++
++# (a) a second process reads the stored verdict and does not compile
++
++
++def test_a_returning_process_reads_the_stored_compile_verdict(monkeypatch, rocm, caplog):
++    calls = _counting_probe(monkeypatch)
++    assert rc.rocm_block_compile_probe(0) == (True, "rel max err 0.00415, 25.6s")
++    assert calls == [0]
++    rocm["new_process"]()
++    assert rc.rocm_block_compile_known(0) is None  # status reads never touch the disk
++    ok, why = rc.rocm_block_compile_probe(0)
++    assert (ok, calls) == (True, [0])
++    assert "rel max err 0.00415" in why
++    assert rc.probe_result(0) == (ok, why)
++
++
++@pytest.mark.parametrize(
++    ("why", "stored"),
++    [
++        ("compiled block disagrees with eager (rel max err 0.3)", True),
++        ("non-finite compiled output", True),
++        ("OutOfMemoryError: HIP out of memory", False),
++        ("BrokenProcessPool: worker died", False),
++        ("InductorError: hipcc failed", False),
++    ],
++)
++def test_an_accuracy_failure_persists_but_an_error_or_oom_reprobes(monkeypatch, rocm, why, stored):
++    calls = _counting_probe(monkeypatch, (False, why))
++    assert rc.rocm_block_compile_probe(0)[0] is False
++    rocm["new_process"]()
++    assert rc.rocm_block_compile_probe(0)[0] is False
++    assert calls == ([0] if stored else [0, 0])
++
++
++def test_kill_switch_and_force_skip_the_store(monkeypatch, rocm, tmp_path):
++    calls = _counting_probe(monkeypatch)
++    monkeypatch.setenv(rc.ENV, "0")
++    assert rc.rocm_block_compile_probe(0)[0] is False
++    monkeypatch.setenv(rc.ENV, "1")
++    assert rc.rocm_block_compile_probe(0)[0] is True
++    assert calls == []
++    assert not list(tmp_path.glob("diffusion_rocm_block_compile.json"))
++
++
++# (b) the key invalidates on a version change
++
++
++@pytest.mark.parametrize("change", ["torch", "driver", "arch", "triton", "source", "env"])
++def test_a_toolchain_change_reprobes(monkeypatch, rocm, change):
++    calls = _counting_probe(monkeypatch)
++    rc.rocm_block_compile_probe(0)
++    rocm["new_process"]()
++    if change == "torch":
++        monkeypatch.setattr(torch, "__version__", "2.10.0+rocm7.2")
++    elif change == "driver":
++        rocm["driver"] = "hipdriver70226000,amdgpu6.17.0"
++    elif change == "arch":
++        monkeypatch.setattr(rocm["props"], "gcnArchName", "gfx1201")
++    elif change == "triton":
++        real = pc._triton_version()
++        monkeypatch.setattr(pc, "_triton_version", lambda: f"{real}-changed")
++    elif change == "source":
++        monkeypatch.setattr(pc.Namespace, "_source_digest", lambda self: "edited")
++    else:
++        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
++    rc.rocm_block_compile_probe(0)
++    assert calls == [0, 0]
++
++
++def test_amd_sdk_wheel_without_torch_version_hip_reads_the_rocm_driver(monkeypatch, rocm):
++    # AMD SDK / Radeon wheels leave torch.version.hip unset; asking the NVIDIA driver returned None, so nothing persisted.
++    monkeypatch.setattr(torch.version, "hip", None)
++    fp = pc.fingerprint("cuda:0")
++    assert fp is not None and fp["driver"] == rocm["driver"]
++    calls = _counting_probe(monkeypatch)
++    rc.rocm_block_compile_probe(0)
++    rocm["new_process"]()
++    rc.rocm_block_compile_probe(0)
++    assert calls == [0]
++
++
++# (c) NVIDIA is unchanged
++
++
++def test_nvidia_never_probes_reads_or_writes(monkeypatch, tmp_path):
++    monkeypatch.setattr(torch.version, "hip", None)
++    monkeypatch.setattr(torch, "__version__", "2.9.1+cu130")
++    monkeypatch.setattr(pc, "_cache_file", lambda: tmp_path / "diffusion_quant_probe.json")
++    rc._reset_for_tests()
++    monkeypatch.setattr(rc, "_probe", lambda *a, **k: pytest.fail("compiled on NVIDIA"))
++    monkeypatch.setattr(
++        rc, "_namespace", lambda: pytest.fail("probe cache read on NVIDIA"), raising = False
++    )
++    assert rc.rocm_block_compile_probe(0) == (True, "not ROCm")
++    target = types.SimpleNamespace(backend = "cuda", ordinal = 0)
++    assert speed.rocm_compile_probe_passes(target) is True
++    assert speed.rocm_compile_probe_passes(target, probe = False) is True
++    assert not list(tmp_path.iterdir())
++
++
++def test_nvidia_fingerprint_keeps_asking_the_nvidia_driver(monkeypatch, tmp_path):
++    props = types.SimpleNamespace(name = "NVIDIA L4", uuid = "GPU-nv", major = 8, minor = 9)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
++    monkeypatch.setattr(torch.version, "hip", None)
++    monkeypatch.setattr(torch, "__version__", "2.9.1+cu130")
++    monkeypatch.setattr(pc, "_DRIVER", [])
++    monkeypatch.setattr(pc, "_nvidia_driver", lambda: "nvrm580.95.05")
++    monkeypatch.setattr(
++        pc, "_rocm_driver", lambda: pytest.fail("an NVIDIA card asked the ROCm driver")
++    )
++    fp = pc.fingerprint("cuda:0")
++    assert fp is not None and fp["driver"] == "nvrm580.95.05" and fp["hip"] == "None"
++
++
++# (d) a small host compiles the probe in-process
++
++
++@pytest.mark.parametrize(
++    ("cpus", "ram", "env", "expected"),
++    [
++        (4, 200_000, None, 1),  # cgroup CPU quota below Inductor's pool
++        (None, 6_000, None, 1),  # free RAM below one worker per pool slot
++        (None, 200_000, None, None),  # a roomy host keeps Inductor's choice
++        (64, None, None, None),
++        (4, 1_000, "8", None),  # an explicit TORCHINDUCTOR_COMPILE_THREADS wins
++    ],
++)
++def test_small_host_caps_the_probe_compile_pool(monkeypatch, cpus, ram, env, expected):
++    monkeypatch.setattr(rc, "_cpu_limit", lambda: cpus)
++    monkeypatch.setattr(rc, "_available_ram_mib", lambda: ram)
++    if env is None:
++        monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising = False)
++    else:
++        monkeypatch.setenv("TORCHINDUCTOR_COMPILE_THREADS", env)
++    assert rc.probe_compile_threads(32) == expected
++    assert rc.probe_compile_threads(1) is None
++
++
++@pytest.mark.parametrize(("small", "expected"), [(True, 1), (False, "unchanged")])
++def test_the_probe_compiles_under_the_cap_and_restores_it(monkeypatch, small, expected):
++    cfg = torch._inductor.config
++    before = cfg.compile_threads
++    monkeypatch.setattr(cfg, "compile_threads", 32)
++    monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising = False)
++    monkeypatch.setattr(rc, "_cpu_limit", lambda: 4 if small else 64)
++    monkeypatch.setattr(rc, "_available_ram_mib", lambda: 200_000)
++    seen = []
++
++    def fake_compile(module, **kwargs):
++        def run(*args):
++            seen.append(cfg.compile_threads)
++            return module(*args)
++
++        return run
++
++    monkeypatch.setattr(torch, "compile", fake_compile)
++    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
++    ok, why = rc._probe(torch, 0, device = torch.device("cpu"))
++    assert ok, why
++    assert seen == [1, 1] if expected == 1 else seen == [32, 32]
++    assert cfg.compile_threads == 32
++    monkeypatch.setattr(cfg, "compile_threads", before)
++
++
++# the other two uncached ROCm probes
++
++
++def test_sdpa_children_are_answered_from_the_store_on_return(monkeypatch, rocm):
++    runs = []
++    monkeypatch.setattr(
++        attn, "_run_rocm_sdpa_children", lambda d, t: runs.append(d) or ("math", "flash")
++    )
++    monkeypatch.setattr(attn, "SDPA_MATH", "math")
++    monkeypatch.setattr(attn, "SDPA_FLASH", "flash")
++    monkeypatch.setattr(attn, "_rocm_children_experimental", lambda d: True)
++    assert attn._rocm_sdpa_children_stored("cuda:0", torch.bfloat16) == ("math", "flash")
++    rocm["new_process"]()
++    assert attn._rocm_sdpa_children_stored("cuda:0", torch.bfloat16) == ("math", "flash")
++    assert runs == ["cuda:0"]
++    # A different experimental-kernel answer is another slot.
++    monkeypatch.setattr(attn, "_rocm_children_experimental", lambda d: False)
++    attn._rocm_sdpa_children_stored("cuda:0", torch.bfloat16)
++    assert runs == ["cuda:0", "cuda:0"]
++
++
++def test_incomplete_sdpa_children_answers_are_never_stored(monkeypatch, rocm):
++    runs = []
++    monkeypatch.setattr(attn, "_run_rocm_sdpa_children", lambda d, t: runs.append(d) or ())
++    assert attn._rocm_sdpa_children_stored("cuda:0", torch.bfloat16) == ()
++    rocm["new_process"]()
++    assert attn._rocm_sdpa_children_stored("cuda:0", torch.bfloat16) == ()
++    assert len(runs) == 2
++
++
++def _rdna_ready(monkeypatch, verdict):
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {}, "broken": None, "rotq": None, "mm": None}
++    )
++    monkeypatch.delenv(rdna.RDNA_TRITON_ENV, raising = False)
++    monkeypatch.setattr(rdna, "_triton_version_ok", lambda: True)
++    monkeypatch.setattr(rdna, "_kernels", lambda: types.SimpleNamespace())
++    monkeypatch.setattr(rdna, "_ops", lambda: types.SimpleNamespace(rotq = "rotq", mm = "mm"))
++    calls = []
++    monkeypatch.setattr(rdna, "_probe", lambda key: calls.append(key) or verdict)
++    return calls
++
++
++@pytest.mark.parametrize(
++    ("verdict", "stored"),
++    [
++        (None, True),
++        ("int8 GEMM differs (torch.bfloat16)", True),
++        ("rotq: OutOfMemoryError: x", False),
++    ],
++)
++def test_rdna_w8a8_parity_persists_passes_and_mismatches_only(monkeypatch, rocm, verdict, stored):
++    calls = _rdna_ready(monkeypatch, verdict)
++    assert rdna.prepare("cuda:0") is (verdict is None)
++    rocm["new_process"]()
++    _rdna_ready(monkeypatch, verdict)
++    calls2 = _rdna_ready(monkeypatch, verdict)
++    assert rdna.prepare("cuda:0") is (verdict is None)
++    assert len(calls) == 1 and len(calls2) == (0 if stored else 1)
++    assert rdna.enabled_for(0) is (verdict is None)
