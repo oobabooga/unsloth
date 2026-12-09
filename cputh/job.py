@@ -103,7 +103,7 @@ def setup():
     trees = {}
     for name in ("base", "head"):
         d = WORK / f"src_{name}"
-        sh(f"git init -q {d} && git -C {d} remote add origin https://github.com/unslothai/unsloth && "
+        sh(f"git init -q {d} && git -C {d} config core.autocrlf false && git -C {d} remote add origin https://github.com/unslothai/unsloth && "
            f"git -C {d} fetch -q --depth 1 origin {A.base_sha} && git -C {d} checkout -q FETCH_HEAD", logf = lg)
         if name == "head":
             sh(f"git -C {d} apply --whitespace=nowarn {WORK / 'head.diff'}", logf = lg)
