@@ -41,14 +41,11 @@ HOME_OF = {"w1": "n1"}
 
 
 def _h(t) -> str:
-    import torch
-
+    """Hash of the exact values: floating tensors widen to float32 (exact for bf16 / fp16) on the host."""
     t = t.detach()
-    if t.is_floating_point() or t.dtype in (torch.int64, torch.int32, torch.uint8):
-        b = t.contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
-    else:
-        b = t.contiguous().cpu().numpy().tobytes()
-    return hashlib.sha1(b + str(tuple(t.shape)).encode() + str(t.dtype).encode()).hexdigest()[:12]
+    t = t.float() if t.is_floating_point() else t
+    b = t.cpu().clone().contiguous().numpy().tobytes()
+    return hashlib.sha1(b + str(tuple(t.shape)).encode()).hexdigest()[:12]
 
 
 def _first_tensor(x):
@@ -199,7 +196,7 @@ def run_arm(arm: str, checkout: str, out: Path) -> int:
                                    for k, v in att.ROCM_FLASH_ADMISSIONS.items()}
         obs["flash_buckets"] = {str(k): v for k, v in att._ROCM_FLASH_BUCKETS.items()}
         obs["forced_hits"] = forced_hits
-        obs["log"] = records
+        obs["log_handler"] = records
         obs["verdict"] = "ok"
     except BaseException as e:  # noqa: BLE001
         obs["verdict"] = "error"
@@ -260,7 +257,9 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             rec["error"] = f"no arm json: {e!r}"
         try:
-            rec["log_tail"] = log.read_text(encoding = "utf-8", errors = "replace").splitlines()[-30:]
+            lines = log.read_text(encoding = "utf-8", errors = "replace").splitlines()
+            rec["log_tail"] = lines[-30:]
+            rec["log"] = [[0, ln[:400]] for ln in lines if "diffusion" in ln and VERDICT_RE.search(ln)]
         except Exception:  # noqa: BLE001
             pass
         if arm == "prefetch" and rec.get("verdict") == "ok" and os.environ.get("RUNNER_TEMP"):
