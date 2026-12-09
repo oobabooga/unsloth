@@ -8,6 +8,8 @@
 #   docker exec <container> unsloth-llama-update            # latest release
 #   docker exec <container> unsloth-llama-update --tag b9773-mix-1f1aaa4
 #   docker exec <container> unsloth-llama-update --check    # report only, no download
+#   docker exec <container> unsloth-llama-update --if-newer # newer release only, over the
+#       image's own healthy tree; otherwise change nothing and say why
 #
 # This reuses the build-time fetcher, which resolves the latest release via the
 # GitHub /releases/latest redirect (no API token, not rate-limited) and installs
@@ -27,17 +29,27 @@ FETCHER="${UNSLOTH_LLAMA_FETCHER:-/usr/local/lib/unsloth/fetch_llama_prebuilt.py
 REPO="unslothai/llama.cpp"
 TAG="latest"
 CHECK_ONLY=0
+IF_NEWER=0
+FRESH=0
+LOCK_NAME=".unsloth-llama-update.lock"
 
-usage() { sed -n '2,21p' "$0"; }
+# the header comment, up to the first line that is not one
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { print }' "$0"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag)          TAG="$2"; shift 2;;
         --install-dir)  INSTALL_DIR="$2"; shift 2;;
         --check)        CHECK_ONLY=1; shift;;
+        --if-newer)     IF_NEWER=1; shift;;
         -h|--help)      usage; exit 0;;
         *) echo "unsloth-llama-update: unknown argument: $1" >&2; usage; exit 2;;
     esac
+done
+
+# a trailing slash would put the backup and lock names below inside the install dir
+while [ "${#INSTALL_DIR}" -gt 1 ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
+    INSTALL_DIR="${INSTALL_DIR%/}"
 done
 
 [ -f "$FETCHER" ] || { echo "unsloth-llama-update: fetcher not found at $FETCHER" >&2; exit 1; }
@@ -55,8 +67,8 @@ done
 
 # amd64 -> linux-x64-cuda12 portable; arm64 -> linux-arm64-cuda13 portable.
 case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64";;
-    aarch64|arm64) ARCH="arm64";;
+    x86_64|amd64) ARCH="amd64"; PROFILE="cuda12-portable";;
+    aarch64|arm64) ARCH="arm64"; PROFILE="cuda13-portable";;
     *) echo "unsloth-llama-update: unsupported arch $(uname -m)" >&2; exit 1;;
 esac
 
@@ -73,11 +85,23 @@ PY
 }
 
 resolve_latest() {
-    "$PY" - "$FETCHER" "$REPO" <<'PY' 2>/dev/null || echo ""
+    "$PY" - "$FETCHER" "$REPO" "${1:-resolve_latest_tag}" <<'PY' 2>/dev/null || echo ""
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("flp", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-print(m.resolve_latest_tag(sys.argv[2]))
+print(getattr(m, sys.argv[3])(sys.argv[2]))
+PY
+}
+
+# "<bundle_profile> <asset>", - for a missing one; only Studio's installer records an asset
+installed_bundle() {
+    "$PY" - "$INSTALL_DIR" <<'PY' 2>/dev/null || echo "- -"
+import json, os, sys
+try:
+    d = json.load(open(os.path.join(sys.argv[1], "UNSLOTH_PREBUILT_INFO.json")))
+except Exception:
+    d = {}
+print(d.get("bundle_profile") or "-", d.get("asset") or "-")
 PY
 }
 
@@ -109,15 +133,10 @@ parent="$(dirname "$INSTALL_DIR")"
 # -L too: a dangling symlink still occupies the path
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 
-# a SIGKILL between the two renames of the swap runs no trap and leaves only the backup
-if ! present "$INSTALL_DIR"; then
-    stranded="$(ls -1dt -- "$INSTALL_DIR".old.* 2>/dev/null | head -n 1 || true)"
-    if [ -n "$stranded" ]; then
-        echo "[llama-update] restoring the install an interrupted update left at $stranded"
-        mv -T "$stranded" "$INSTALL_DIR"
-    else
-        echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
-    fi
+# a link is usually the user's own build: --if-newer writes nothing through it, not even a lock
+if [ "$IF_NEWER" = "1" ] && [ -L "$INSTALL_DIR" ]; then
+    echo "[llama-update] $INSTALL_DIR is a link to $(readlink -- "$INSTALL_DIR"); left as it is"
+    exit 0
 fi
 
 # A named volume mounted AT the install dir cannot be renamed (EBUSY), so swap its
@@ -131,13 +150,123 @@ if [ -z "$IN_PLACE" ]; then
         IN_PLACE=1   # filesystem boundary = a volume, on hosts without mountpoint(1)
     fi
 fi
+
+# One writer at a time, unsloth-studio-update included. A volume's lock is inside it, so
+# containers sharing the volume share it; the swap never moves it.
+if [ "$IN_PLACE" = "1" ]; then
+    LOCK="$INSTALL_DIR/$LOCK_NAME"
+else
+    LOCK="${INSTALL_DIR}.update.lock"
+fi
+command -v flock >/dev/null 2>&1 || { echo "unsloth-llama-update: flock (util-linux) is missing; refusing to run unlocked." >&2; exit 1; }
+exec 8>>"$LOCK" || { echo "unsloth-llama-update: cannot open $LOCK" >&2; exit 1; }
+if ! flock -n 8; then
+    echo "unsloth-llama-update: another unsloth-llama-update is running (holding $LOCK); wait for it to finish, then retry. Nothing was changed." >&2
+    exit 1
+fi
+
+# --if-newer runs unattended: only the image's own healthy tree, only for a release
+# llama_cpp_freshness.is_behind would offer. Recovery stays with an explicit run (below).
+
+# Read again under the lock: another writer may have changed it since the read above.
+CUR="$(installed_tag)"
+
+if [ "$IF_NEWER" = "1" ]; then
+    # an interrupted update (in a volume, also the in-app updater's swap): only a person
+    # can tell which copy is good
+    leftovers=""
+    if [ "$IN_PLACE" = "1" ]; then
+        for e in "$INSTALL_DIR"/.old.* "$INSTALL_DIR"/.unsloth-old-* "$INSTALL_DIR"/.unsloth-new-*; do
+            if present "$e"; then leftovers="$leftovers$e"$'\n'; fi
+        done
+    elif ! present "$INSTALL_DIR"; then
+        for e in "$INSTALL_DIR".old.*; do
+            if present "$e"; then leftovers="$leftovers$e"$'\n'; fi
+        done
+    fi
+    if [ -n "$leftovers" ]; then
+        echo "[llama-update] $INSTALL_DIR holds what an interrupted update may have left:" >&2
+        printf '%s' "$leftovers" | sed 's/^/[llama-update]   /' >&2
+        echo "[llama-update] llama.cpp was left as it is." >&2
+        exit 1
+    fi
+    if present "$INSTALL_DIR" && [ ! -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
+        echo "[llama-update] $INSTALL_DIR was not installed by this image (no .unsloth-studio-owned); left as it is"
+        echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
+        exit 0
+    fi
+    # the downgrade guard needs the release, and "up to date" a server (-f: -x passes a dir)
+    server="no"
+    for s in "$INSTALL_DIR/llama-server" "$INSTALL_DIR/build/bin/llama-server"; do
+        if [ -f "$s" ] && [ -x "$s" ]; then server="yes"; fi
+    done
+    if present "$INSTALL_DIR" && { [ "$CUR" = "unknown" ] || [ "$server" = "no" ]; }; then
+        echo "[llama-update] $INSTALL_DIR is incomplete (release: $CUR, llama-server: $server); left as it is" >&2
+        echo "[llama-update] (run unsloth-llama-update to reinstall it)" >&2
+        exit 1
+    fi
+    # Studio's installer marks its custom runtimes too, so also require this helper's bundle
+    if present "$INSTALL_DIR"; then
+        read -r have_profile have_asset <<< "$(installed_bundle)"
+        if [ "$have_profile" != "$PROFILE" ] || [ "$have_asset" != "-" ]; then
+            echo "[llama-update] $INSTALL_DIR holds another llama.cpp build (bundle: $have_profile, asset: $have_asset), not this image's $PROFILE bundle; left as it is"
+            echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
+            exit 0
+        fi
+    fi
+    WANT="$TAG"
+    # Studio's release order (newest published), not /releases/latest, which can lag
+    [ "$WANT" = "latest" ] && WANT="$(resolve_latest newest_published_tag)"
+    if [ -z "$WANT" ]; then
+        echo "[llama-update] could not reach the release feed; llama.cpp was left as it is" >&2
+        exit 1
+    fi
+    if [ "$WANT" = "$CUR" ]; then
+        echo "[llama-update] up to date ($CUR)"
+        exit 0
+    fi
+    # bNNNN of a release tag (b9773-mix-1f1aaa4 -> 9773), empty for anything else
+    build_of() { case "$1" in b[0-9]*) _n="${1#b}"; echo "${_n%%[!0-9]*}";; esac; }
+    _want_build="$(build_of "$WANT")"
+    _cur_build="$(build_of "$CUR")"
+    if [ -n "$_want_build" ] && [ -n "$_cur_build" ]; then
+        if [ "$_want_build" -lt "$_cur_build" ]; then
+            echo "[llama-update] the installed $CUR is newer than $WANT; left as it is"
+            exit 0
+        fi
+        if [ "$_want_build" = "$_cur_build" ] && [ "$WANT" = "b$_want_build" ]; then
+            echo "[llama-update] the installed $CUR carries patches the bare $WANT lacks; left as it is"
+            exit 0
+        fi
+    fi
+    echo "[llama-update] newer release: $WANT"
+    # pinned to what was compared, so a release published since cannot slip in
+    TAG="$WANT"
+fi
+
+# a SIGKILL between the two renames of the swap runs no trap and leaves only the backup
+if ! present "$INSTALL_DIR"; then
+    stranded="$(ls -1dt -- "$INSTALL_DIR".old.* 2>/dev/null | head -n 1 || true)"
+    if [ -n "$stranded" ]; then
+        echo "[llama-update] restoring the install an interrupted update left at $stranded"
+        mv -T "$stranded" "$INSTALL_DIR"
+    else
+        echo "[llama-update] no llama.cpp at $INSTALL_DIR; installing it"
+        FRESH=1
+    fi
+fi
+
+# an unused backup name: an existing one would take the install inside it, then be deleted
+backup_n=$$
 if [ "$IN_PLACE" = "1" ]; then
     # work + backup live UNDER the install dir, so every swap step is a same-fs rename
     work="$(mktemp -d "$INSTALL_DIR/.llamaupd.XXXXXX")"
-    backup="$INSTALL_DIR/.old.$$"
+    while present "$INSTALL_DIR/.old.$backup_n"; do backup_n=$((backup_n + 1)); done
+    backup="$INSTALL_DIR/.old.$backup_n"
 else
     work="$(mktemp -d "$parent/.llamaupd.XXXXXX")"
-    backup="${INSTALL_DIR}.old.$$"
+    while present "${INSTALL_DIR}.old.$backup_n"; do backup_n=$((backup_n + 1)); done
+    backup="${INSTALL_DIR}.old.$backup_n"
 fi
 swap_done=0
 drained=0
@@ -154,7 +283,7 @@ cleanup() {
                 # libggml-*.so, so remove new-only files too (only once drained).
                 if [ "$drained" = "1" ]; then
                     find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 \
-                         ! -path "$work" ! -path "$backup" \
+                         ! -name "${work##*/}" ! -name "${backup##*/}" ! -name "$LOCK_NAME" \
                          -exec rm -rf {} + 2>/dev/null || true
                 fi
                 for _e in "$backup"/* "$backup"/.[!.]* "$backup"/..?*; do
@@ -191,14 +320,17 @@ new="$work/llama.cpp"
 echo "[llama-update] fetching llama.cpp '$TAG' ($ARCH portable) ..."
 "$PY" "$FETCHER" "$TAG" "$ARCH" "$new"
 
-# preserve the Studio ownership marker so setup.sh keeps recognising the dir
-[ -e "$INSTALL_DIR/.unsloth-studio-owned" ] && touch "$new/.unsloth-studio-owned"
+# keep the ownership marker; a tree installed where there was none is the image's own too
+if [ "$FRESH" = "1" ] || [ -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
+    touch "$new/.unsloth-studio-owned"
+fi
 
 echo "[llama-update] swapping into place ..."
 if [ "$IN_PLACE" = "1" ]; then
     mkdir "$backup"
     find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 \
-         ! -path "$work" ! -path "$backup" -exec mv -t "$backup" {} +
+         ! -name "${work##*/}" ! -name "${backup##*/}" ! -name "$LOCK_NAME" \
+         -exec mv -t "$backup" {} +
     # every old entry is now in $backup, so from here the trap may clear the install
     # dir before restoring; set -e means a failed drain never reaches this
     drained=1

@@ -53,6 +53,34 @@ def resolve_latest_tag(repo: str) -> str:
     return final_url.rsplit(marker, 1)[1].strip("/")
 
 
+def newest_published_tag(repo: str) -> str:
+    """The newest published (not draft, not prerelease) release by published_at, the way
+    Studio's freshness check picks "latest": /releases/latest sorts by commit date and can
+    lag, which would read an older mix of the same base build as the newest."""
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases?per_page=30",
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "unsloth-docker-update"},
+    )
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        # unredirected: urllib copies ordinary headers onto a redirect, to any host
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout = 60) as response:
+        releases = json.load(response)
+    published = [
+        r
+        for r in releases
+        if isinstance(r, dict)
+        and not r.get("draft")
+        and not r.get("prerelease")
+        and isinstance(r.get("tag_name"), str)
+        and r["tag_name"]
+    ]
+    if not published:
+        raise SystemExit(f"FAIL: no published release of {repo}")
+    return max(published, key = lambda r: r.get("published_at") or "")["tag_name"]
+
+
 def fetch(url: str, dest: str) -> None:
     request = urllib.request.Request(url, headers = {"User-Agent": "unsloth-docker-build"})
     with urllib.request.urlopen(request, timeout = 600) as response, open(dest, "wb") as f:
