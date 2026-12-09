@@ -63,7 +63,8 @@ def newest_published_tag(repo: str) -> str:
     )
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
-        request.add_header("Authorization", f"Bearer {token}")
+        # unredirected: urllib copies ordinary headers onto a redirect, to any host
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout = 60) as response:
         releases = json.load(response)
     published = [

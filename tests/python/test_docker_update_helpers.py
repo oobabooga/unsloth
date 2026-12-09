@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -1089,7 +1090,8 @@ def test_llama_check_does_not_claim_up_to_date_when_it_could_not_look(tmp_path: 
     assert "UNKNOWN" in res.stdout + res.stderr
 
 
-_PROFILE = "cuda13-portable" if os.uname().machine in ("aarch64", "arm64") else "cuda12-portable"
+# platform, not os.uname(): the module must still import (and skip) where there is no uname
+_PROFILE = "cuda13-portable" if platform.machine().lower() in ("aarch64", "arm64") else "cuda12-portable"
 
 
 def _owned_tree(
@@ -1496,7 +1498,8 @@ def test_fetcher_picks_the_newest_published_release(monkeypatch):
 
     def fake_urlopen(request, timeout = None):
         seen["url"] = request.full_url
-        seen["auth"] = request.get_header("Authorization")
+        seen["auth"] = request.unredirected_hdrs.get("Authorization")
+        seen["redirected_auth"] = request.headers.get("Authorization")
         return io.BytesIO(json.dumps(releases).encode())
 
     monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
@@ -1504,6 +1507,7 @@ def test_fetcher_picks_the_newest_published_release(monkeypatch):
     assert module.newest_published_tag("unslothai/llama.cpp") == "b1-mix-new"
     assert seen["url"].endswith("/repos/unslothai/llama.cpp/releases?per_page=30")
     assert seen["auth"] == "Bearer t0k"
+    assert seen["redirected_auth"] is None, "a redirect would carry the token to another host"
 
 
 def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
