@@ -271,7 +271,8 @@ def studio_env():
 
 
 class Studio:
-    def __init__(self, row):
+    def __init__(self, row, arm="studio", env=None):
+        self.arm, self.xenv = arm, dict(env or {})
         R = ROWS[row]
         repo, gguf = R["studio"]
         cmd = NICE + [BIN["studio_py"], "-u", str(WORK / "studio_worker.py"), "--backend", BIN["studio_backend"],
@@ -287,10 +288,10 @@ class Studio:
                 raise RuntimeError("studio prefetch failed:\n" + (r.stdout + r.stderr)[-3000:])
             pre.touch()
         HB["what"] = f"studio load {row}"
-        self.logp = ART / f"studio_worker_{row}.log"
+        self.logp = ART / f"studio_worker_{row}{'' if arm == 'studio' else '_' + arm}.log"
         self.err = open(self.logp, "w")
         self.t_start = time.time()
-        self.proc = subprocess.Popen(cmd, env=studio_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen(cmd, env=dict(studio_env(), **self.xenv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.err, text=True, bufsize=1, start_new_session=True)
         self.samp = Sampler(self.proc.pid)
         self.ready = self._read("READY")
@@ -312,7 +313,7 @@ class Studio:
     def render(self, row, rep, prompt, seed, kind):
         R = ROWS[row]
         HB["what"] = f"studio {row} r{rep}"
-        out = OUT / f"{row}_studio_r{rep}.png"
+        out = OUT / f"{row}_{self.arm}_r{rep}.png"
         n0 = self.logp.stat().st_size
         mark()
         req = {"prompt": prompt, "seed": seed, "steps": R["steps"], "guidance": R.get("studio_guidance", R["cfg"]), "width": PLAN["size"],
@@ -323,7 +324,7 @@ class Studio:
         with open(self.logp, errors="replace") as fh:
             fh.seek(n0)
             txt = fh.read()
-        res = {"row": row, "arm": "studio", "rep": rep, "kind": kind, "seed": seed, "steps": R["steps"],
+        res = {"row": row, "arm": self.arm, "rep": rep, "kind": kind, "seed": seed, "steps": R["steps"],
                "s_img": r.get("wall"), "error": r.get("error"), "sd_threads_peak": r.get("sd_threads_peak")}
         for k, pat in PAT.items():
             m = re.findall(pat, txt)
@@ -649,7 +650,19 @@ def run_row(spec):
             arms = [a for a in arms if a != "up"]
         if "up" in arms:
             run_up(row, 0, PROMPTS[fi], SEED0 + 999, "first")
-        sd_arms = [a for a in arms if a in ("studio", "up")]
+        if "studio_t16" in arms and "studio" in live:
+            # Lever arm: the same Studio route with sd.cpp at one thread per physical core (UNSLOTH_CPU_THREADS=16).
+            try:
+                live["studio_t16"] = Studio(row, "studio_t16", {"UNSLOTH_CPU_THREADS": str(PHYS)})
+                live["studio_t16"].render(row, 0, PROMPTS[fi], SEED0 + 999, "first")
+                a16 = live["studio_t16"].ready.get("sd_argv") or []
+                record({"row": row, "kind": "t16_argv", "argv": a16})
+            except Exception:  # noqa: BLE001
+                import traceback
+                record({"row": row, "arm": "studio_t16", "kind": "load_failed", "error": traceback.format_exc()[-3000:]})
+                arms.remove("studio_t16")
+                live.pop("studio_t16", None)
+        sd_arms = [a for a in arms if a in ("studio", "studio_t16", "up")]
         for rep in range(1, reps + 1):
             order = sd_arms if rep % 2 == 1 else list(reversed(sd_arms))
             prompt, seed = PROMPTS[(rep - 1) % fi], SEED0 + rep
@@ -705,7 +718,7 @@ def load(p):
 res = []
 by = {}
 for p in sorted(OUT.glob("*_r1.png")):
-    m = re.match(r"(.+)_(studio|up|comfy|comfy_bf16|ref_bf16)_r1$", p.stem)
+    m = re.match(r"(.+)_(studio_t16|studio|up|comfy|comfy_bf16|ref_bf16)_r1$", p.stem)
     if m:
         by.setdefault(m.group(1), {})[m.group(2)] = p
 for row, items in by.items():
