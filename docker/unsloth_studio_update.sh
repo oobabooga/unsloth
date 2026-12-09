@@ -4,10 +4,8 @@
 # pre-built frontend, which ships inside the unsloth wheel) and restarts the
 # Studio service. The torch/CUDA stack is left untouched.
 #
-# Before Studio's packages move, llama.cpp is brought to the newest release
-# (unsloth-llama-update --if-newer): new models often need a newer llama.cpp than the
-# image was built with. Only the image's own llama.cpp tree is replaced. A failed
-# llama.cpp update keeps the previous build and does not stop the Studio update.
+# First, the image's own llama.cpp is brought to the newest release (unsloth-llama-update
+# --if-newer): new models often need it. A failure keeps the old build; Studio goes on.
 #
 #   docker exec <container> unsloth-studio-update              # latest PyPI release
 #   docker exec <container> unsloth-studio-update --ref main   # latest git main (builds its frontend)
@@ -219,10 +217,8 @@ if [ "$RECOVER_ONLY" = "1" ]; then
     exit 0
 fi
 
-# Called once the checks that end in "nothing was changed" have passed, and before
-# Studio's own files move: the restart then starts Studio on the new build, and a Studio
-# rollback never has a llama.cpp swap in flight. The swap is its own atomic update with
-# its own lock, so a failure leaves the previous build and the Studio update goes on.
+# After the checks that end in "nothing was changed", before Studio's files move, so the
+# restart starts Studio on the new build and a rollback never meets a llama.cpp swap.
 update_llama_cpp() {
     [ "$UPDATE_LLAMA" = "1" ] || return 0
     local updater

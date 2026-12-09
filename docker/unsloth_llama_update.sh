@@ -8,9 +8,8 @@
 #   docker exec <container> unsloth-llama-update            # latest release
 #   docker exec <container> unsloth-llama-update --tag b9773-mix-1f1aaa4
 #   docker exec <container> unsloth-llama-update --check    # report only, no download
-#   docker exec <container> unsloth-llama-update --if-newer # what unsloth-studio-update runs:
-#       only a newer release, only over a healthy tree of the image's; otherwise exit
-#       without touching anything and say why
+#   docker exec <container> unsloth-llama-update --if-newer # newer release only, over the
+#       image's own healthy tree; otherwise change nothing and say why
 #
 # This reuses the build-time fetcher, which resolves the latest release via the
 # GitHub /releases/latest redirect (no API token, not rate-limited) and installs
@@ -48,8 +47,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# With a trailing slash, the backup and lock names built from it below would land inside
-# the install dir instead of beside it.
+# a trailing slash would put the backup and lock names below inside the install dir
 while [ "${#INSTALL_DIR}" -gt 1 ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
     INSTALL_DIR="${INSTALL_DIR%/}"
 done
@@ -95,8 +93,7 @@ print(getattr(m, sys.argv[3])(sys.argv[2]))
 PY
 }
 
-# "<bundle_profile> <asset>" of the install (- for a missing field). The fetcher records no
-# asset; Studio's installer always does.
+# "<bundle_profile> <asset>", - for a missing one; only Studio's installer records an asset
 installed_bundle() {
     "$PY" - "$INSTALL_DIR" <<'PY' 2>/dev/null || echo "- -"
 import json, os, sys
@@ -136,8 +133,7 @@ parent="$(dirname "$INSTALL_DIR")"
 # -L too: a dangling symlink still occupies the path
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 
-# A link is usually the user's own build; --if-newer writes nothing through it, not even
-# the lock.
+# a link is usually the user's own build: --if-newer writes nothing through it, not even a lock
 if [ "$IF_NEWER" = "1" ] && [ -L "$INSTALL_DIR" ]; then
     echo "[llama-update] $INSTALL_DIR is a link to $(readlink -- "$INSTALL_DIR"); left as it is"
     exit 0
@@ -155,10 +151,8 @@ if [ -z "$IN_PLACE" ]; then
     fi
 fi
 
-# One writer at a time: unsloth-studio-update runs this too, and two runs would each put
-# their own release over the other's. Held on an open fd, so the kernel drops it however
-# the run ends. Containers sharing a volume share nothing beside its mount point, so a
-# volume's lock is inside it, and the swap below never moves it.
+# One writer at a time, unsloth-studio-update included. A volume's lock is inside it, so
+# containers sharing the volume share it; the swap never moves it.
 if [ "$IN_PLACE" = "1" ]; then
     LOCK="$INSTALL_DIR/$LOCK_NAME"
 else
@@ -171,18 +165,15 @@ if ! flock -n 8; then
     exit 1
 fi
 
-# --if-newer runs unattended, from unsloth-studio-update, so it acts only on a healthy tree
-# of the image's and only for a release llama_cpp_freshness.is_behind would also offer.
-# Anything else is left exactly as it is, with the reason. Putting back an interrupted
-# update is left to an explicit run (below) or to the user.
+# --if-newer runs unattended: only the image's own healthy tree, only for a release
+# llama_cpp_freshness.is_behind would offer. Recovery stays with an explicit run (below).
 
 # Read again under the lock: another writer may have changed it since the read above.
 CUR="$(installed_tag)"
 
 if [ "$IF_NEWER" = "1" ]; then
-    # A backup means an earlier update was cut short, and only a person can tell which
-    # copy is good. In a volume that includes the in-app updater's in-place swap
-    # (install_llama_prebuilt.py, .unsloth-old-* and .unsloth-new-*).
+    # an interrupted update (in a volume, also the in-app updater's swap): only a person
+    # can tell which copy is good
     leftovers=""
     if [ "$IN_PLACE" = "1" ]; then
         for e in "$INSTALL_DIR"/.old.* "$INSTALL_DIR"/.unsloth-old-* "$INSTALL_DIR"/.unsloth-new-*; do
@@ -204,9 +195,7 @@ if [ "$IF_NEWER" = "1" ]; then
         echo "[llama-update] (update that build yourself, or run unsloth-llama-update to replace it)"
         exit 0
     fi
-    # Both decisions below need a working tree: the release it holds, for the downgrade
-    # guard, and a server, or "up to date" would vouch for a broken install.
-    # -f too: -x alone also holds for a searchable directory
+    # the downgrade guard needs the release, and "up to date" a server (-f: -x passes a dir)
     server="no"
     for s in "$INSTALL_DIR/llama-server" "$INSTALL_DIR/build/bin/llama-server"; do
         if [ -f "$s" ] && [ -x "$s" ]; then server="yes"; fi
@@ -216,9 +205,7 @@ if [ "$IF_NEWER" = "1" ]; then
         echo "[llama-update] (run unsloth-llama-update to reinstall it)" >&2
         exit 1
     fi
-    # Studio's installer marks the custom runtimes it writes .unsloth-studio-owned too, so
-    # the marker alone does not make a tree this image's: it must also be the bundle this
-    # helper installs here, which the fetcher records without an asset.
+    # Studio's installer marks its custom runtimes too, so also require this helper's bundle
     if present "$INSTALL_DIR"; then
         read -r have_profile have_asset <<< "$(installed_bundle)"
         if [ "$have_profile" != "$PROFILE" ] || [ "$have_asset" != "-" ]; then
@@ -269,8 +256,7 @@ if ! present "$INSTALL_DIR"; then
     fi
 fi
 
-# A backup name nothing uses yet: an existing directory there (left over, or the user's)
-# would take the install inside it, and both are deleted once the swap succeeds.
+# an unused backup name: an existing one would take the install inside it, then be deleted
 backup_n=$$
 if [ "$IN_PLACE" = "1" ]; then
     # work + backup live UNDER the install dir, so every swap step is a same-fs rename
@@ -334,8 +320,7 @@ new="$work/llama.cpp"
 echo "[llama-update] fetching llama.cpp '$TAG' ($ARCH portable) ..."
 "$PY" "$FETCHER" "$TAG" "$ARCH" "$new"
 
-# keep the Studio ownership marker so setup.sh and --if-newer keep recognising the dir;
-# a tree installed where there was none is the image's own too
+# keep the ownership marker; a tree installed where there was none is the image's own too
 if [ "$FRESH" = "1" ] || [ -e "$INSTALL_DIR/.unsloth-studio-owned" ]; then
     touch "$new/.unsloth-studio-owned"
 fi

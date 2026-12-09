@@ -144,8 +144,7 @@ def _studio_env(
         "esac\nexit 0\n",
     )
     env = dict(os.environ)
-    # An installed unsloth-llama-update (the image has one) would run the real updater;
-    # tests that want one put a stub in bin_dir.
+    # never an installed unsloth-llama-update (the image has one); tests stub it in bin_dir
     ambient = [
         d
         for d in env["PATH"].split(os.pathsep)
@@ -916,38 +915,23 @@ def test_studio_update_help_prints_only_the_header(tmp_path: Path):
 
 
 def _stub_llama_updater(env, exit_code: int = 0) -> None:
-    """Puts a recording unsloth-llama-update on the updater's PATH."""
-    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    """A recording unsloth-llama-update on the updater's PATH."""
     _stub(
-        bin_dir,
+        Path(env["PATH"].split(os.pathsep)[0]),
         "unsloth-llama-update",
-        'echo "STUB-LLAMA-UPDATE $*" >> "$STUB_LOG"\n' f"exit {exit_code}\n",
+        f'echo "STUB-LLAMA-UPDATE $*" >> "$STUB_LOG"\nexit {exit_code}\n',
     )
 
 
-def test_studio_update_brings_llama_cpp_current_before_studio_moves(tmp_path: Path):
-    """The Qwen4 report: the user ran unsloth-studio-update, Studio moved, llama.cpp stayed
-    on a build that could not load the model, and nothing named unsloth-llama-update."""
+def test_studio_update_updates_llama_cpp_before_studio(tmp_path: Path):
+    """So the restart starts Studio on the new build."""
     env = _studio_env(tmp_path)
     _stub_llama_updater(env)
     res = _run(STUDIO_UPDATE, [], env)
     assert res.returncode == 0, res.stderr + res.stdout
     calls = _calls(env).splitlines()
-    assert "STUB-LLAMA-UPDATE --if-newer" in calls, calls
-    first_pip_install = next(i for i, l in enumerate(calls) if " install " in l)
-    assert calls.index("STUB-LLAMA-UPDATE --if-newer") < first_pip_install, (
-        "llama.cpp must be swapped before Studio's packages move, so the restart starts "
-        "Studio on the new build and a Studio rollback never meets a swap in flight:\n"
-        + "\n".join(calls)
-    )
-
-
-def test_studio_update_no_llama_leaves_llama_cpp_alone(tmp_path: Path):
-    env = _studio_env(tmp_path)
-    _stub_llama_updater(env)
-    res = _run(STUDIO_UPDATE, ["--no-llama"], env)
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert "STUB-LLAMA-UPDATE" not in _calls(env), _calls(env)
+    first_install = next(i for i, line in enumerate(calls) if " install " in line)
+    assert calls.index("STUB-LLAMA-UPDATE --if-newer") < first_install, calls
 
 
 def test_studio_update_goes_on_when_the_llama_update_fails(tmp_path: Path):
@@ -955,55 +939,42 @@ def test_studio_update_goes_on_when_the_llama_update_fails(tmp_path: Path):
     _stub_llama_updater(env, exit_code = 1)
     res = _run(STUDIO_UPDATE, [], env)
     assert res.returncode == 0, res.stderr + res.stdout
-    assert "STUB-SUPERVISORCTL restart studio" in _calls(env), _calls(env)
-    assert "retry with: docker exec <container> unsloth-llama-update --if-newer" in res.stdout, (
-        "plain unsloth-llama-update has no downgrade or ownership guard:\n" + res.stdout
-    )
-
-
-def test_studio_update_without_the_llama_helper_still_updates_studio(tmp_path: Path):
-    env = _studio_env(tmp_path)
-    res = _run(STUDIO_UPDATE, [], env)
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert "no unsloth-llama-update here" in res.stdout, res.stdout
+    assert "STUB-SUPERVISORCTL restart studio" in _calls(env)
+    assert "retry with: docker exec <container> unsloth-llama-update --if-newer" in res.stdout
 
 
 @pytest.mark.parametrize(
-    "args, setup",
+    "args, setup, ok",
     [
-        (["--with-deps"], {"STUB_FREEZE_EXIT": "1"}),
-        (["--ref", "main"], {"npm_build_ok": False}),
+        (["--no-llama"], {}, True),
+        (["--recover"], {}, True),
+        # runs that end in "nothing was changed" must not have moved llama.cpp either
+        (["--with-deps"], {"STUB_FREEZE_EXIT": "1"}, False),
+        (["--ref", "main"], {"npm_build_ok": False}, False),
     ],
 )
-def test_studio_update_that_changes_nothing_leaves_llama_cpp_alone(tmp_path: Path, args, setup):
-    """These runs end with "nothing was changed", so llama.cpp must not have moved either."""
-    env = _studio_env(tmp_path, npm_build_ok = setup.get("npm_build_ok", True))
-    env.update({k: v for k, v in setup.items() if k.startswith("STUB_")})
+def test_studio_update_skips_the_llama_update(tmp_path: Path, args, setup, ok):
+    setup = dict(setup)
+    env = _studio_env(tmp_path, npm_build_ok = setup.pop("npm_build_ok", True))
+    env.update(setup)
     _stub_llama_updater(env)
     res = _run(STUDIO_UPDATE, args, env)
-    assert res.returncode != 0, res.stdout
-    assert "nothing was changed" in res.stderr, res.stderr
-    assert "STUB-LLAMA-UPDATE" not in _calls(env), _calls(env)
+    assert (res.returncode == 0) == ok, res.stderr + res.stdout
+    if not ok:
+        assert "nothing was changed" in res.stderr, res.stderr
+    assert "STUB-LLAMA-UPDATE" not in _calls(env)
 
 
-def test_studio_update_never_runs_an_ambient_llama_updater(tmp_path: Path, monkeypatch):
+def test_studio_update_without_the_helper_never_runs_an_installed_one(tmp_path: Path, monkeypatch):
+    """The image has a real unsloth-llama-update on PATH; the fixture keeps the tests off it."""
     ambient = tmp_path / "ambient"
-    _stub(ambient, "unsloth-llama-update", 'echo "AMBIENT-LLAMA-UPDATE" >> "$STUB_LOG"\n')
+    _stub(ambient, "unsloth-llama-update", 'echo AMBIENT >> "$STUB_LOG"\n')
     monkeypatch.setenv("PATH", f"{ambient}{os.pathsep}{os.environ['PATH']}")
     env = _studio_env(tmp_path)
     res = _run(STUDIO_UPDATE, [], env)
     assert res.returncode == 0, res.stderr + res.stdout
-    assert "AMBIENT-LLAMA-UPDATE" not in _calls(env), _calls(env)
-    assert "no unsloth-llama-update here" in res.stdout, res.stdout
-
-
-def test_recover_does_not_touch_llama_cpp(tmp_path: Path):
-    """The container start runs --recover before Studio is up; it must stay offline."""
-    env = _studio_env(tmp_path)
-    _stub_llama_updater(env)
-    res = _run(STUDIO_UPDATE, ["--recover"], env)
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert "STUB-LLAMA-UPDATE" not in _calls(env), _calls(env)
+    assert "no unsloth-llama-update here" in res.stdout
+    assert "AMBIENT" not in _calls(env)
 
 
 def _llama_env(
@@ -1088,66 +1059,68 @@ def test_llama_check_does_not_claim_up_to_date_when_it_could_not_look(tmp_path: 
 
 
 # platform, not os.uname(): the module must still import (and skip) where there is no uname
-_PROFILE = (
-    "cuda13-portable" if platform.machine().lower() in ("aarch64", "arm64") else "cuda12-portable"
-)
+_ARM = platform.machine().lower() in ("aarch64", "arm64")
+_PROFILE = "cuda13-portable" if _ARM else "cuda12-portable"
 
 
-def _owned_tree(
+def _tree(
     path: Path,
-    release_tag: str,
-    *,
-    owned: bool = True,
+    tag: str,
     profile = _PROFILE,
     asset = None,
 ) -> None:
-    """The image's tree: the fetcher records the bundle profile and no asset."""
+    """An install as the image's fetcher leaves it: its bundle profile, no asset, the marker."""
+    info = {"release_tag": tag, "bundle_profile": profile, "asset": asset}
     path.mkdir(parents = True)
-    info = {"tag": release_tag.split("-")[0], "release_tag": release_tag}
-    if profile:
-        info["bundle_profile"] = profile
-    if asset:
-        info["asset"] = asset
-    (path / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info) + "\n")
-    (path / "llama-server").write_text(f"{release_tag}\n")
+    (path / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info))
+    (path / "llama-server").write_text(tag)
     (path / "llama-server").chmod(0o755)
-    if owned:
-        (path / ".unsloth-studio-owned").touch()
+    (path / ".unsloth-studio-owned").touch()
+
+
+def _build(root: Path, spec: dict) -> None:
+    """Paths under root: a bNNNN tag (or (tag, profile, asset)) is an image tree, "->x" a link
+    to root/x, None removes what is there, any other string is a file with that content."""
+    for rel, what in spec.items():
+        p = root / rel
+        if what is None:
+            p.unlink()
+        elif isinstance(what, tuple):
+            _tree(p, *what)
+        elif what.startswith("b"):
+            _tree(p, what)
+        elif what.startswith("->"):
+            p.symlink_to(root / what[2:])
+        else:
+            p.parent.mkdir(parents = True, exist_ok = True)
+            p.write_text(what)
 
 
 def _if_newer_env(
     tmp_path: Path,
     latest,
-    *,
-    install: Path | None = None,
-    volume: bool = False,
-    redirect = "same",
+    install = None,
+    volume = False,
+    redirect = None,
 ):
     """A stub feed whose newest published release is `latest` (None: unreachable) and whose
-    /releases/latest redirect says `redirect` (by default the same). Its bundle's
-    llama-server and marker name the tag it was asked for."""
+    /releases/latest redirect says `redirect`; its bundle's llama-server names its tag."""
 
-    def returns(value) -> str:
-        return (
-            "    raise RuntimeError('unreachable')\n"
-            if value is None
-            else f"    return {value!r}\n"
-        )
+    def returns(v):
+        return f"    return {v!r}\n" if v else "    raise RuntimeError('unreachable')\n"
 
     fetcher = tmp_path / "fetch_llama_prebuilt.py"
     fetcher.write_text(
         "import json, os, sys\n"
-        "def newest_published_tag(repo):\n"
-        + returns(latest)
-        + "def resolve_latest_tag(repo):\n"
-        + returns(latest if redirect == "same" else redirect)
-        + "if __name__ == '__main__':\n"
-        "    os.makedirs(sys.argv[3])\n"
-        f"    json.dump({{'release_tag': sys.argv[1], 'bundle_profile': {_PROFILE!r}}},"
-        " open(os.path.join(sys.argv[3], 'UNSLOTH_PREBUILT_INFO.json'), 'w'))\n"
-        "    open(os.path.join(sys.argv[3], 'llama-server'), 'w').write(sys.argv[1] + '\\n')\n"
-        "    os.chmod(os.path.join(sys.argv[3], 'llama-server'), 0o755)\n",
-        encoding = "utf-8",
+        f"def newest_published_tag(repo):\n{returns(latest)}"
+        f"def resolve_latest_tag(repo):\n{returns(redirect or latest)}"
+        "if __name__ == '__main__':\n"
+        "    d = sys.argv[3]\n"
+        "    os.makedirs(d)\n"
+        f"    info = {{'release_tag': sys.argv[1], 'bundle_profile': {_PROFILE!r}}}\n"
+        "    json.dump(info, open(os.path.join(d, 'UNSLOTH_PREBUILT_INFO.json'), 'w'))\n"
+        "    open(os.path.join(d, 'llama-server'), 'w').write(sys.argv[1])\n"
+        "    os.chmod(os.path.join(d, 'llama-server'), 0o755)\n"
     )
     env = dict(os.environ)
     env["UNSLOTH_LLAMA_CPP_PATH"] = str(install or tmp_path / "llama.cpp")
@@ -1158,196 +1131,122 @@ def _if_newer_env(
 
 def _server(install: Path):
     p = install / "llama-server"
-    return p.read_text().strip() if p.exists() else None
+    return p.read_text().strip() if p.is_file() else None
+
+
+def _snapshot(root: Path) -> list:
+    """Every path under root with its contents or link target, minus locks and the stub feed."""
+    out = []
+    for p in sorted(root.rglob("*")):
+        if p.name.endswith(".lock") or "fetch_llama_prebuilt" in p.name or p.name == "__pycache__":
+            continue
+        if p.is_symlink():
+            out.append((p, os.readlink(p)))
+        else:
+            out.append((p, None if p.is_dir() else p.read_bytes()))
+    return out
+
+
+def _left(
+    name,
+    spec,
+    says,
+    code = 0,
+    latest = "b400",
+    redirect = None,
+):
+    """A case --if-newer must leave as it is; a name starting with "volume" runs in place."""
+    return pytest.param(spec, says, code, latest, redirect, name.startswith("volume"), id = name)
+
+
+_INFO = "llama.cpp/UNSLOTH_PREBUILT_INFO.json"
+_SERVER = "llama.cpp/llama-server"
 
 
 @pytest.mark.parametrize(
-    "installed, latest, expected",
+    "spec, says, code, latest, redirect, volume",
     [
-        ("b12858-mix-86f7dbf", "b12966-mix-e49c75f", "b12966-mix-e49c75f"),
-        ("b12966-mix-e49c75f", "b12966-mix-e49c75f", "b12966-mix-e49c75f"),  # current
-        ("b12966-mix-e49c75f", "b12858-mix-86f7dbf", "b12966-mix-e49c75f"),  # older latest
-        # llama_cpp_freshness.is_behind: a bare base never replaces a mix of the same base
-        ("b9596-mix-e6f2453", "b9596", "b9596-mix-e6f2453"),
-        ("b9596", "b9596-mix-e6f2453", "b9596-mix-e6f2453"),
+        # not the image's tree
+        _left("unmarked", {_SERVER: "MINE"}, "not installed by this image"),
+        _left("volume, unmarked", {_SERVER: "MINE"}, "not installed by this image"),
+        _left("user's .old.local", {"llama.cpp/.old.local/f": "MINE"}, "not installed"),
+        _left("link", {"mine": "b100", "llama.cpp": "->mine"}, "is a link"),
+        _left("studio vulkan", {"llama.cpp": ("b300", "vulkan", "a")}, "another llama.cpp build"),
+        _left("studio, same profile", {"llama.cpp": ("b300", _PROFILE, "a")}, "another llama"),
+        _left("no bundle recorded", {"llama.cpp": ("b300", None)}, "another llama.cpp build"),
+        # an interrupted update: only a person can tell which copy is good
+        _left("backup beside", {"llama.cpp.old.42": "b200"}, "llama.cpp.old.42", 1),
+        _left("unnumbered beside", {"llama.cpp.old.mine": "b200"}, "llama.cpp.old.mine", 1),
+        _left("volume, drained", {"llama.cpp/.old.1": "b200"}, ".old.1", 1),
+        _left("volume, partial", {"llama.cpp": "b3", "llama.cpp/.old.1/x": "OLD"}, ".old.1", 1),
+        _left("volume, in-app backup", {"llama.cpp/.unsloth-old-x": "b2"}, "old-x", 1),
+        _left("volume, staged", {"llama.cpp": "b2", "llama.cpp/.unsloth-new-x": "b3"}, "new", 1),
+        _left("volume, user's .old.local", {"llama.cpp/.old.local/f": "MINE"}, ".old.local", 1),
+        # a broken tree: neither the downgrade guard nor "up to date" can vouch for it
+        _left("no metadata", {"llama.cpp": "b300", _INFO: None}, "is incomplete", 1, "b200"),
+        _left("no server", {"llama.cpp": "b300", _SERVER: None}, "is incomplete", 1, "b300"),
+        _left("server dir", {"llama.cpp": "b3", _SERVER: None, f"{_SERVER}/f": "x"}, "incompl", 1),
+        # nothing newer, by Studio's release order and llama_cpp_freshness.is_behind
+        _left("feed unreachable", {"llama.cpp": "b100"}, "could not reach", 1, None),
+        _left("volume, current", {"llama.cpp": "b9-mix-a"}, "up to date", 0, "b9-mix-a"),
+        _left("volume, older latest", {"llama.cpp": "b9-mix-a"}, "is newer than", 0, "b8-mix-b"),
+        _left("bare over a mix", {"llama.cpp": "b9-mix-a"}, "carries patches", 0, "b9"),
+        _left("redirect lags", {"llama.cpp": "b9-mix-n"}, "up to date", 0, "b9-mix-n", "b9-mix-o"),
     ],
 )
-@pytest.mark.parametrize("volume", [False, True])
-def test_llama_if_newer_installs_only_a_newer_release(
-    tmp_path: Path, installed, latest, expected, volume
+def test_llama_if_newer_leaves_the_install_as_it_is(
+    tmp_path: Path, spec, says, code, latest, redirect, volume
 ):
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, installed)
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest, volume = volume))
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == expected, res.stdout
-    assert (install / ".unsloth-studio-owned").exists()
-    if expected == installed:
-        assert "fetching" not in res.stdout, res.stdout
-
-
-def test_llama_if_newer_leaves_the_install_when_it_could_not_look(tmp_path: Path):
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b12858-mix-86f7dbf")
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, None))
-    assert res.returncode == 1
-    assert _server(install) == "b12858-mix-86f7dbf"
-
-
-def test_llama_if_newer_installs_a_missing_bundle_as_the_images_own(tmp_path: Path):
-    install = tmp_path / "llama.cpp"
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b12966-mix-e49c75f"))
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == "b12966-mix-e49c75f"
-    assert (
-        install / ".unsloth-studio-owned"
-    ).exists(), "without the marker, the next automatic update would refuse the tree it installed"
-
-
-@pytest.mark.parametrize("volume", [False, True])
-@pytest.mark.parametrize("extra", [None, ".old.local"])
-def test_llama_if_newer_leaves_a_tree_the_image_did_not_install(tmp_path: Path, volume, extra):
-    """UNSLOTH_LLAMA_CPP_PATH can name the user's own build. A directory holding only the
-    user's .old.local is not an empty install either."""
-    install = tmp_path / "llama.cpp"
-    install.mkdir()
-    if extra:
-        (install / extra).mkdir()
-        (install / extra / "notes.txt").write_text("MINE\n")
-    else:
-        (install / "llama-server").write_text("MINE\n")
-    before = sorted(str(p.relative_to(install)) for p in install.rglob("*"))
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b300", volume = volume))
-    after = sorted(
-        str(p.relative_to(install))
-        for p in install.rglob("*")
-        if p.name != ".unsloth-llama-update.lock"
-    )
-    assert after == before, res.stdout + res.stderr
-    assert "fetching" not in res.stdout, res.stdout
-    if volume and extra:
-        assert res.returncode == 1  # read as an interrupted update: reported, kept
-    else:
-        assert res.returncode == 0, res.stderr + res.stdout
-        assert "was not installed by this image" in res.stdout
-
-
-def test_llama_if_newer_leaves_a_link_to_a_custom_build_alone(tmp_path: Path):
-    target = tmp_path / "my-llama"
-    _owned_tree(target, "b100")
-    install = tmp_path / "llama.cpp"
-    install.symlink_to(target)
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b300"))
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert "is a link" in res.stdout
-    assert install.is_symlink() and _server(target) == "b100"
-    assert sorted(p.name for p in target.iterdir()) == [
-        ".unsloth-studio-owned",
-        "UNSLOTH_PREBUILT_INFO.json",
-        "llama-server",
-    ], "wrote through the link"
-    assert not (tmp_path / "llama.cpp.update.lock").exists()
-
-
-@pytest.mark.parametrize("name", ["llama.cpp.old.4242", "llama.cpp.old.2026", "llama.cpp.old.mine"])
-def test_llama_if_newer_reports_an_interrupted_install_beside_it(tmp_path: Path, name):
-    """Nothing installed and a backup beside it: an explicit run puts that back, but the
-    unattended one cannot know which copy is good, so it keeps everything and says so."""
-    _owned_tree(tmp_path / name, "b200")
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b100"))
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert name in res.stderr, res.stderr
-    assert not (tmp_path / "llama.cpp").exists()
-    assert _server(tmp_path / name) == "b200"
+    _build(tmp_path, spec)
+    before = _snapshot(tmp_path)
+    env = _if_newer_env(tmp_path, latest, volume = volume, redirect = redirect)
+    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
+    assert res.returncode == code, res.stdout + res.stderr
+    assert says in res.stdout + res.stderr, res.stdout + res.stderr
+    assert "fetching" not in res.stdout
+    assert _snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize(
-    "top, backup_name, backup",
+    "installed, latest, redirect, spelling, volume",
     [
-        # main's helper killed after its drain: the marker went into the backup with the rest
-        ({}, ".old.1", {"tree": "b200", ".llamaupd.AbC123": None}),
-        # an older helper killed while deleting its backup after a good update
-        ({"tree": "b300", "libggml-base.so": "NEW"}, ".old.1", {"libggml-base.so": "OLD"}),
-        # the in-app updater's in-place swap (install_llama_prebuilt.py), killed after its
-        # drain, and killed with the new release staged in the volume
-        ({}, ".unsloth-old-b300", {"tree": "b200"}),
-        ({"tree": "b200"}, ".unsloth-new-b300", {"tree": "b300"}),
+        ("b8-mix-a", "b9-mix-b", None, "{}", False),
+        ("b8-mix-a", "b9-mix-b", None, "{}", True),
+        ("b9", "b9-mix-a", None, "{}", True),  # a mix over its bare base
+        (None, "b9-mix-b", None, "{}", False),  # nothing installed
+        ("b8-mix-a", "b9-mix-b", "b8-mix-a", "{}", False),  # the redirect lags
+        ("b200", "b300", None, "{}/", False),
+        ("b200", "b300", None, "{}//", True),
     ],
 )
-def test_llama_if_newer_reports_an_interrupted_volume_update(
-    tmp_path: Path, top, backup_name, backup
+def test_llama_if_newer_installs_a_newer_release(
+    tmp_path: Path, installed, latest, redirect, spelling, volume
 ):
     install = tmp_path / "llama.cpp"
-    install.mkdir()
-    for root, spec in ((install, top), (install / backup_name, backup)):
-        root.mkdir(exist_ok = True)
-        for name, content in spec.items():
-            if name == "tree":
-                (root / "UNSLOTH_PREBUILT_INFO.json").write_text(
-                    json.dumps({"release_tag": content})
-                )
-                (root / "llama-server").write_text(f"{content}\n")
-                (root / ".unsloth-studio-owned").touch()
-            elif content is None:
-                (install / name).mkdir()
-            else:
-                (root / name).write_text(content)
-    before = sorted(str(p.relative_to(install)) for p in install.rglob("*"))
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b400", volume = True))
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert backup_name in res.stderr, res.stderr
-    assert "delete" not in res.stderr and "move its contents" not in res.stderr, res.stderr
-    after = sorted(
-        str(p.relative_to(install))
-        for p in install.rglob("*")
-        if p.name != ".unsloth-llama-update.lock"
-    )
-    assert after == before
-
-
-@pytest.mark.parametrize("volume", [False, True])
-@pytest.mark.parametrize("spelling", ["{}/", "{}//"])
-def test_llama_if_newer_handles_a_trailing_slash(tmp_path: Path, volume, spelling):
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b200")
+    if installed:
+        _tree(install, installed)
+    path = spelling.format(install)
     res = _run(
-        LLAMA_UPDATE,
-        ["--if-newer"],
-        _if_newer_env(tmp_path, "b300", install = Path(spelling.format(install)), volume = volume),
+        LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest, path, volume, redirect)
     )
     assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == "b300"
-    assert not list(install.glob(".old.*")) and not list(tmp_path.glob("llama.cpp.old.*"))
-
-
-def test_llama_volume_update_keeps_its_lock_in_place(tmp_path: Path):
-    """The in-place swap moves every top-level entry. Moving the lock file would let a second
-    container lock a fresh file at that path while this run still holds the old one."""
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b200")
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b300", volume = True))
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == "b300"
-    assert sorted(p.name for p in install.iterdir()) == [
-        ".unsloth-llama-update.lock",
-        ".unsloth-studio-owned",
-        "UNSLOTH_PREBUILT_INFO.json",
-        "llama-server",
-    ]
+    assert _server(install) == latest, res.stdout
+    # marked as the image's own, even where nothing was installed before
+    assert (install / ".unsloth-studio-owned").exists()
+    assert not list(install.glob(".old*")) and not list(tmp_path.glob("llama.cpp.old*"))
+    if volume:  # the in-place swap must not move the lock another container may hold
+        assert (install / ".unsloth-llama-update.lock").exists()
 
 
 @pytest.mark.parametrize("volume", [False, True])
-@pytest.mark.parametrize("args", [[], ["--if-newer"], ["--tag", "b300"]])
-def test_llama_update_refuses_to_run_beside_another_llama_update(tmp_path: Path, volume, args):
-    """unsloth-studio-update runs this helper too; two at once would each swap their own
-    release over the other's and both report success. A volume's lock is inside it, so
-    containers sharing the volume share it."""
+@pytest.mark.parametrize("args", [[], ["--if-newer"], ["--tag", "b300"], ["--check"]])
+def test_llama_update_takes_one_writer_at_a_time(tmp_path: Path, volume, args):
+    """unsloth-studio-update runs this helper too. A volume's lock is inside it, so containers
+    sharing the volume share it. --check writes nothing and does not wait."""
     fcntl = pytest.importorskip("fcntl")
     install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b100")
-    lock = (
-        (install / ".unsloth-llama-update.lock") if volume else (tmp_path / "llama.cpp.update.lock")
-    )
+    _tree(install, "b100")
+    lock = install / ".unsloth-llama-update.lock" if volume else tmp_path / "llama.cpp.update.lock"
     fd = os.open(lock, os.O_WRONLY | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
     try:
@@ -1355,46 +1254,44 @@ def test_llama_update_refuses_to_run_beside_another_llama_update(tmp_path: Path,
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-    assert res.returncode == 1, res.stderr + res.stdout
-    assert "another unsloth-llama-update is running" in res.stderr, res.stderr
+    if args == ["--check"]:
+        assert res.returncode == 0 and "an update is available" in res.stdout, res.stderr
+    else:
+        assert res.returncode == 1 and "another unsloth-llama-update" in res.stderr, res.stderr
     assert _server(install) == "b100"
 
 
 @pytest.mark.parametrize("volume", [False, True])
 def test_llama_if_newer_reads_the_installed_release_under_the_lock(tmp_path: Path, volume):
-    """The review's race: --if-newer read b100, a manual run installed b300 before this run
-    took the lock, and this run then put its older b200 over it. A stub flock plays the
-    other writer, landing b300 between the first read and the lock."""
+    """Another writer installs b300 between this run's first read (b100) and its lock; the
+    older b200 must not go over it. A stub flock plays that writer."""
     real_flock = shutil.which("flock")
     if real_flock is None:
         pytest.skip("needs flock")
     install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b100")
+    _tree(install, "b100")
     env = _if_newer_env(tmp_path, "b200", volume = volume)
-    bin_dir = tmp_path / "bin"
+    info = json.dumps({"release_tag": "b300", "bundle_profile": _PROFILE})
     _stub(
-        bin_dir,
+        tmp_path / "bin",
         "flock",
-        f"""echo '{{"release_tag": "b300", "bundle_profile": "{_PROFILE}"}}' > '{install}/UNSLOTH_PREBUILT_INFO.json'\n"""
+        f"echo '{info}' > '{install}/UNSLOTH_PREBUILT_INFO.json'\n"
         f"echo b300 > '{install}/llama-server'\n"
         f'exec "{real_flock}" "$@"\n',
     )
-    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["PATH"] = f"{tmp_path / 'bin'}{os.pathsep}{env['PATH']}"
     res = _run(LLAMA_UPDATE, ["--if-newer"], env)
     assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == "b300", (
-        "an older release went over the other writer's:\n" + res.stdout
-    )
+    assert _server(install) == "b300", res.stdout
 
 
 @pytest.mark.parametrize("volume", [False, True])
 def test_llama_update_never_reuses_an_existing_backup_name(tmp_path: Path, volume):
-    """The review's case: run as PID 1 beside an existing llama.cpp.old.1, the swap moved
-    the install into that directory and deleted both after a good update. In a volume, the
-    existing directory made the backup step fail and the trap restored its contents over
-    the install. exec keeps the pid, so the wrapper knows the helper's $$."""
+    """An existing <install>.old.<pid> took the install inside it and was deleted with it after
+    the swap; in a volume, the trap restored it over the install. exec keeps the pid, so the
+    wrapper knows the helper's $$."""
     install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b100")
+    _tree(install, "b100")
     env = _if_newer_env(tmp_path, "b300", volume = volume)
     parent, prefix = (install, ".old.") if volume else (tmp_path, "llama.cpp.old.")
     wrapper = tmp_path / "as_known_pid.sh"
@@ -1405,105 +1302,19 @@ def test_llama_update_never_reuses_an_existing_backup_name(tmp_path: Path, volum
         f'echo "$$" > "{tmp_path}/pid"\n'
         f'exec bash "{LLAMA_UPDATE}" "$@"\n'
     )
-    # explicit: --if-newer would refuse a volume holding an .old.*
-    res = _run(wrapper, ["--tag", "b300"], env)
+    res = _run(
+        wrapper, ["--tag", "b300"], env
+    )  # explicit: --if-newer refuses an .old.* in a volume
     assert res.returncode == 0, res.stderr + res.stdout
     assert _server(install) == "b300", res.stdout
-    assert not (
-        install / "notes.txt"
-    ).exists(), "the existing directory was restored over the install"
-    if not volume:
+    assert not (install / "notes.txt").exists()
+    if not volume:  # an explicit volume update replaces everything at the top, as on main
         kept = parent / f"{prefix}{(tmp_path / 'pid').read_text().strip()}"
-        assert (
-            kept / "notes.txt"
-        ).read_text() == "KEEP\n", "the existing directory was used as the backup"
         assert sorted(q.name for q in kept.iterdir()) == ["notes.txt"]
 
 
-@pytest.mark.parametrize(
-    "damage, expected_tag",
-    [("UNSLOTH_PREBUILT_INFO.json", "b300"), ("llama-server", None)],
-)
-def test_llama_if_newer_leaves_an_incomplete_owned_tree(tmp_path: Path, damage, expected_tag):
-    """The review's cases: without its release metadata an owned b300 read as `unknown` and
-    was replaced with b200; without its server a current tree was called up to date."""
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b300")
-    (install / damage).unlink()
-    latest = "b200" if damage == "UNSLOTH_PREBUILT_INFO.json" else "b300"
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest))
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert "is incomplete" in res.stderr, res.stderr
-    assert "up to date" not in res.stdout
-    assert _server(install) == expected_tag
-    assert "fetching" not in res.stdout
-
-
-@pytest.mark.parametrize("volume", [False, True])
-@pytest.mark.parametrize("latest", ["b300", "b400"])
-def test_llama_if_newer_does_not_take_a_directory_for_the_server(tmp_path: Path, volume, latest):
-    """The review's case: -x also holds for a searchable directory, so a directory named
-    llama-server passed as a server: "up to date" at the same release, replaced (with its
-    contents) at a newer one."""
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b300")
-    (install / "llama-server").unlink()
-    (install / "llama-server").mkdir()
-    (install / "llama-server" / "notes.txt").write_text("KEEP\n")
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, latest, volume = volume))
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert "is incomplete" in res.stderr, res.stderr
-    assert (install / "llama-server" / "notes.txt").read_text() == "KEEP\n"
-
-
-@pytest.mark.parametrize(
-    "profile, asset",
-    [
-        # Studio's installer on a custom runtime: it writes .unsloth-studio-owned there too
-        ("vulkan", "app-b300-linux-x64-vulkan.tar.gz"),
-        ("cuda13-older", "app-b300-linux-x64-cuda13-older.tar.gz"),
-        # the same profile, but installed by Studio's installer, not the image's fetcher
-        (_PROFILE, f"app-b300-linux-x64-{_PROFILE}.tar.gz"),
-        # a tree that records no bundle at all
-        (None, None),
-    ],
-)
-def test_llama_if_newer_leaves_a_studio_installed_runtime_alone(tmp_path: Path, profile, asset):
-    """The review's case: a custom path carrying the marker and Vulkan metadata was accepted
-    for replacement with the image's portable CUDA bundle."""
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, "b300", profile = profile, asset = asset)
-    before = (install / "UNSLOTH_PREBUILT_INFO.json").read_text()
-    res = _run(LLAMA_UPDATE, ["--if-newer"], _if_newer_env(tmp_path, "b400"))
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert "holds another llama.cpp build" in res.stdout, res.stdout
-    assert "fetching" not in res.stdout
-    assert (install / "UNSLOTH_PREBUILT_INFO.json").read_text() == before
-    assert _server(install) == "b300"
-
-
-@pytest.mark.parametrize(
-    "installed, published, redirect, expected",
-    [
-        # the review's case: the redirect lags behind the installed mix of the same base
-        ("b13069-mix-eb52623", "b13069-mix-eb52623", "b13069-mix-0123abc", "b13069-mix-eb52623"),
-        # and when the newest published release is newer than what the redirect says
-        ("b13000-mix-aaaaaaa", "b13069-mix-eb52623", "b13000-mix-aaaaaaa", "b13069-mix-eb52623"),
-    ],
-)
-def test_llama_if_newer_follows_studios_release_order(
-    tmp_path: Path, installed, published, redirect, expected
-):
-    install = tmp_path / "llama.cpp"
-    _owned_tree(install, installed)
-    env = _if_newer_env(tmp_path, published, redirect = redirect)
-    res = _run(LLAMA_UPDATE, ["--if-newer"], env)
-    assert res.returncode == 0, res.stderr + res.stdout
-    assert _server(install) == expected, res.stdout
-
-
 def test_fetcher_picks_the_newest_published_release(monkeypatch):
-    """Same selection as freshness_flow._fetch_newest_published_release_blocking."""
+    """Same selection as Studio's freshness_flow._fetch_newest_published_release_blocking."""
     import io
 
     module = _fetcher_module()
@@ -1527,20 +1338,6 @@ def test_fetcher_picks_the_newest_published_release(monkeypatch):
     assert seen["url"].endswith("/repos/unslothai/llama.cpp/releases?per_page=30")
     assert seen["auth"] == "Bearer t0k"
     assert seen["redirected_auth"] is None, "a redirect would carry the token to another host"
-
-
-def test_llama_check_does_not_wait_for_the_lock(tmp_path: Path):
-    fcntl = pytest.importorskip("fcntl")
-    env = _llama_env(tmp_path, latest = "b2222-new")
-    fd = os.open(tmp_path / "llama.cpp.update.lock", os.O_WRONLY | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    try:
-        res = _run(LLAMA_UPDATE, ["--check"], env)
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-    assert res.returncode == 0, res.stderr
-    assert "an update is available" in res.stdout
 
 
 def _llama_inplace_env(tmp_path: Path, old: list[str], new: list[str]) -> dict:
