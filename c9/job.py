@@ -43,7 +43,7 @@ ROWS = {
         ref_dit=("unsloth/flux-3-image-klein-GGUF", "flux-3-image-klein-BF16.gguf"),
         ref_te=("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-BF16.gguf")),
     "zimage_turbo": dict(
-        studio=("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q6_K.gguf"), steps=8, cfg=1.0,
+        studio=("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q6_K.gguf"), steps=8, cfg=1.0, studio_guidance=0.0,
         comfy_family="z-image-turbo", comfy_shift=None,
         comfy={"dit": ("Comfy-Org/z_image_turbo", "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models", "z_image_turbo_bf16.safetensors"),
                "te": ("Comfy-Org/z_image_turbo", "split_files/text_encoders/qwen_3_4b.safetensors", "text_encoders", "qwen_3_4b.safetensors"),
@@ -190,7 +190,7 @@ def setup_up():
         sh(f"{sys.executable} -m pip install -q ninja cmake", logf=lg, check=False)
         bd = WORK / "build_up"
         sh(f"cmake -S {src} -B {bd} -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON "
-           f"-DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF", logf=lg)
+           f"-DSD_SERVER_BUILD_FRONTEND=OFF", logf=lg)
         t = time.time()
         sh(f"cmake --build {bd} -j {os.cpu_count()} --target sd-cli", logf=lg)
         log(f"built upstream in {time.time() - t:.0f}s")
@@ -315,7 +315,7 @@ class Studio:
         out = OUT / f"{row}_studio_r{rep}.png"
         n0 = self.logp.stat().st_size
         mark()
-        req = {"prompt": prompt, "seed": seed, "steps": R["steps"], "guidance": R["cfg"], "width": PLAN["size"],
+        req = {"prompt": prompt, "seed": seed, "steps": R["steps"], "guidance": R.get("studio_guidance", R["cfg"]), "width": PLAN["size"],
                "height": PLAN["size"], "out": str(out)}
         self.proc.stdin.write(json.dumps(req) + "\n")
         self.proc.stdin.flush()
@@ -627,6 +627,12 @@ def run_row(spec):
                 live["studio"] = Studio(row)
                 r = live["studio"].render(row, 0, PROMPTS[fi], SEED0 + 999, "first")
                 argv = live["studio"].ready.get("sd_argv") or []
+                if not argv:  # the watcher saw the child after READY: take it from the worker log
+                    for ln in live["studio"].logp.read_text(errors="replace").splitlines():
+                        if ln.startswith("CHILD "):
+                            c = json.loads(ln.split(" ", 2)[2])
+                            if c and os.path.basename(c[0]).startswith("sd-"):
+                                argv = c
                 bad = [x for x in argv[:1] if re.search(r"(?i)vulkan|rocm|hip|cuda", x)]
                 R["up_flags"], dropped = studio_model_flags(argv)
                 R["up_sample"] = payload_flags(json.loads(r["payload"])) if r.get("payload") else []
@@ -657,7 +663,7 @@ def run_row(spec):
                     live[a].render(row, rep, prompt, seed, "timed")
         for s in list(live):
             peaks[s] = live.pop(s).close()
-        if spec.get("ref", True) and "up_flags" in R and time.time() - T_START < BUDGET_S:
+        if spec.get("ref", True) and "up" in BIN and "up_flags" in R and time.time() - T_START < BUDGET_S:
             fl = R["up_flags"]
             swap = {}
             if "--diffusion-model" in fl:
