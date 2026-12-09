@@ -44,5 +44,7 @@ def table(obs: dict) -> str:
     return "\n".join(rows)
 
 
-def head_is_worse(base: dict, head: dict) -> bool:
-    return bool(head.get("engaged")) or bool(head.get("engaged_uma_forced_off")) or head.get("rocm_unified_memory_device") is not True
+def head_is_worse(base: dict, head: dict) -> tuple[bool, str]:
+    worse = bool(head.get("engaged")) or bool(head.get("engaged_uma_forced_off")) or head.get("rocm_unified_memory_device") is not True
+    return worse, (f"engaged={head.get('engaged')} engaged_uma_forced_off={head.get('engaged_uma_forced_off')} "
+                   f"apu_check={head.get('rocm_unified_memory_device')}")
