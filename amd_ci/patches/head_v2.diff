@@ -83,10 +83,10 @@ index b0d32bf2d..107cc2e69 100644
          return 0
 diff --git a/studio/backend/core/inference/diffusion_resident_readahead.py b/studio/backend/core/inference/diffusion_resident_readahead.py
 new file mode 100644
-index 000000000..5ec06678e
+index 000000000..4f792693c
 --- /dev/null
 +++ b/studio/backend/core/inference/diffusion_resident_readahead.py
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,294 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -232,16 +232,18 @@ index 000000000..5ec06678e
 +class ResidentReadahead:
 +    """Reader threads a bounded window ahead of the copy; ``reached`` moves the copy's position, ``close`` ends it."""
 +
-+    def __init__(self, spans: list, *, window: int = _WINDOW_BYTES, threads: int = _THREADS):
++    def __init__(
++        self, spans: list, *, window: int = _WINDOW_BYTES, threads: int = _THREADS, start: bool = True
++    ):
 +        self.window = int(window)
 +        self.positions: dict[int, int] = {}
 +        self.chunks: list[tuple[int, str, int, int, int]] = []  # (position, path, file offset, length, address)
 +        position = 0
 +        for src, path, offset, nbytes, addr in spans:
 +            self.positions.setdefault(id(src), position)
-+            for start in range(0, nbytes, _CHUNK_BYTES):
-+                length = min(_CHUNK_BYTES, nbytes - start)
-+                self.chunks.append((position + start, path, offset + start, length, addr + start))
++            for begin in range(0, nbytes, _CHUNK_BYTES):
++                length = min(_CHUNK_BYTES, nbytes - begin)
++                self.chunks.append((position + begin, path, offset + begin, length, addr + begin))
 +            position += nbytes
 +        self.total = position
 +        self.consumed = 0
@@ -260,6 +262,10 @@ index 000000000..5ec06678e
 +            threading.Thread(target = self._run, name = f"unsloth-resident-readahead-{i}", daemon = True)
 +            for i in range(max(1, min(int(threads), len(self.chunks))))
 +        ]
++        if start:
++            self.start()
++
++    def start(self) -> None:
 +        for thread in self._threads:
 +            thread.start()
 +
@@ -275,6 +281,9 @@ index 000000000..5ec06678e
 +        with self._cond:
 +            while not self._closed and self._next < len(self.chunks):
 +                chunk = self.chunks[self._next]
++                if chunk[0] + chunk[3] <= self.consumed:
++                    self._next += 1  # the copy already passed it: it faulted those pages in itself
++                    continue
 +                if chunk[0] - self.consumed <= self.window:
 +                    self._next += 1
 +                    return chunk
@@ -325,7 +334,8 @@ index 000000000..5ec06678e
 +            self._closed = True
 +            self._cond.notify_all()
 +        for thread in self._threads:
-+            thread.join(5.0)
++            if thread.is_alive():
++                thread.join(5.0)
 +        for fd in self._fds.values():
 +            try:
 +                os.close(fd)
@@ -346,15 +356,7 @@ index 000000000..5ec06678e
 +        spans = file_backed_spans(sources)
 +        if sum(s[3] for s in spans) < _MIN_TOTAL_BYTES:
 +            return None
-+        handle = ResidentReadahead(spans)
-+        if logger is not None:
-+            logger.info(
-+                "diffusion.resident_readahead: %d MiB of the resident copy's host weights are file-mapped; read "
-+                "ahead of the copy in %d MiB sequential reads",
-+                handle.total >> 20,
-+                _CHUNK_BYTES >> 20,
-+            )
-+        return handle
++        return ResidentReadahead(spans)
 +    except Exception as exc:  # noqa: BLE001 - the copy faults the pages in itself
 +        if logger is not None:
 +            logger.warning("diffusion.resident_readahead: skipped (%s)", exc)
@@ -369,20 +371,22 @@ index 000000000..5ec06678e
 +        handle.close()
 +        if logger is not None:
 +            logger.info(
-+                "diffusion.resident_readahead: read %d MiB (%d MiB already cached) of %d MiB in %.1f s",
++                "diffusion.resident_readahead: the resident copy's %d MiB of file-mapped host weights were read "
++                "ahead in %d MiB sequential reads: %d MiB read, %d MiB already cached, %.1f s",
++                handle.total >> 20,
++                _CHUNK_BYTES >> 20,
 +                handle.read_bytes >> 20,
 +                handle.cached_bytes >> 20,
-+                handle.total >> 20,
 +                handle.elapsed,
 +            )
 +    except Exception:  # noqa: BLE001
 +        pass
 diff --git a/studio/backend/tests/test_diffusion_resident_readahead.py b/studio/backend/tests/test_diffusion_resident_readahead.py
 new file mode 100644
-index 000000000..50346aa1a
+index 000000000..51c8659c8
 --- /dev/null
 +++ b/studio/backend/tests/test_diffusion_resident_readahead.py
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,157 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -476,12 +480,20 @@ index 000000000..50346aa1a
 +
 +        time.sleep(0.3)
 +        assert handle.read_bytes <= 2 * 4096  # positions 0 and 4096 only, the copy has not moved
-+        for t in tensors:
-+            handle.reached([t])
-+        deadline = time.monotonic() + 5
-+        while handle.read_bytes < 8 * 4096 and time.monotonic() < deadline:
-+            time.sleep(0.01)
-+        assert handle.read_bytes == 8 * 4096
++        for i, t in enumerate(tensors):
++            handle.reached([t])  # the copy reaches tensor i: one more chunk enters the window
++            want = min(8, i + 2) * 4096
++            deadline = time.monotonic() + 5
++            while handle.read_bytes < want and time.monotonic() < deadline:
++                time.sleep(0.01)
++            assert handle.read_bytes == want
++        # a chunk the copy has already passed is never read
++        late = ra.ResidentReadahead(ra.file_backed_spans(tensors), window = 4096, threads = 1, start = False)
++        late.reached([tensors[-1]])
++        late.start()
++        time.sleep(0.3)
++        late.close()
++        assert late.read_bytes == 4096
 +    finally:
 +        handle.close()
 +
