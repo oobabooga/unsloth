@@ -63,6 +63,7 @@ def table(obs):
                     f"| {last.get('disk_read_bytes')} | {last.get('copy_bytes')} | {c.get('peak_vram_alloc_mib')} "
                     f"| {c.get('peak_host_rss_mib')} |")
     rows.append("")
+    rows.append(f"compile control (rc {h.get('compile_ctl_rc')}): {h.get('compile_ctl')}; gguf pip rc {h.get('gguf_pip_rc')}")
     for k in ("pytest_req", "pytest_prefetch_stats", "pytest_extra"):
         r = h.get(k) or {}
         rows.append(f"{k}: passed {r.get('n_passed')} failed {r.get('n_failed')} skipped {r.get('n_skipped')} per_file {r.get('per_file')}")

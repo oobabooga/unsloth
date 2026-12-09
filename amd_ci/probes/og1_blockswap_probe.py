@@ -91,7 +91,19 @@ def main() -> int:
     obs["pytest_extra"] = zoo_venv.run_pytest_per_file(py, args.checkout, EXTRA_TESTS, art, "extra", 1200)
     dump()
 
-    # 3. GGUF LoRA arms
+    # 2b. compiled-vs-eager control for test_compiled_layers_match_eager_with_swap (with / without BlockSwap)
+    ctl = art / "compile_ctl.json"
+    obs["compile_ctl_rc"] = zoo_venv.sh([py, str(HERE / "og1_compile_ctl.py"), args.checkout, str(ctl)], art / "compile_ctl.log",
+                                        timeout = 900, env = zoo_venv.state_env(args.checkout), cwd = args.checkout)
+    try:
+        obs["compile_ctl"] = json.loads(ctl.read_text(encoding = "utf-8"))
+    except Exception as e:  # noqa: BLE001
+        obs["compile_ctl"] = {"error": repr(e), "log": (art / "compile_ctl.log").read_text(errors = "replace")[-2000:]}
+    dump()
+
+    # 3. GGUF LoRA arms. unsloth needs the `gguf` package for gguf_file loads; the zoo profile venv lacks it
+    # (run 48222361317: ImportError in unsloth/_gguf_load.py require_gguf_package). This job's own venv only.
+    obs["gguf_pip_rc"] = zoo_venv.sh([py, "-m", "pip", "install", "-q", "gguf>=0.10.0"], art / "gguf_pip.log", timeout = 900)
     gdir = work / "gguf"
     gdir.mkdir(exist_ok = True)
     t = time.time()
