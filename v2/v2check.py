@@ -142,6 +142,8 @@ def summarize(rows, spec_res, cfg, backend, out):
           "| model | test | OLD | OLD2 | A/A band % | arm | arm med [samples] | vs OLD+OLD2 mean % | verdict |", "|---|---|---|---|---|---|---|---|---|"]
     for m in models:
         arms = list(dict.fromkeys(r["arm"] for r in rows if r["kind"] == "bench" and r["model"] == m))
+        if not arms:
+            continue
         for t in TESTS:
             s = {a: [r[t] for r in rows if r["kind"] == "bench" and r["model"] == m and r["arm"] == a and r.get(t)] for a in arms}
             refs = ("OLD", "OLD2") if "OLD" in arms else (arms[0],)
@@ -330,7 +332,7 @@ def main():
             log("text", m["name"], arm, "rc", rc, r["md5"], f"{secs}s")
             append(rows, rows_f, r)
         summarize(rows, spec_res, cfg, a.backend, O)
-        for ri in range(a.rounds):
+        for ri in range(m.get("bench_rounds", a.rounds)):
             order = arms[ri % len(arms):] + arms[:ri % len(arms)]
             for arm in order:
                 if (time.time() - T0) / 60 > a.budget_min:
@@ -338,6 +340,8 @@ def main():
                 d = bins[arm]; bench = d / ("llama-bench" + EXE)
                 r = {"kind": "bench", "model": m["name"], "arm": arm, "round": ri}
                 for tag, extra in (("pp", ["-p", "8192", "-n", "0"]), ("tg", ["-p", "0", "-n", "128", "-d", "0,16384"])):
+                    if tag not in m.get("bench_tags", ("pp", "tg")):
+                        continue
                     cmd = [bench, "-m", mp, "-ngl", "999", "-fa", "1", "-r", "2", "-o", "json"] + extra + m.get("extra", [])
                     rc, so, se, secs = run(cmd, env_for(d, dict(m.get("env") or {}, **cfg.get("arm_env", {}).get(arm, {}))), 3000, O / f"bench_{m['name']}_{tag}_r{ri}_{arm}.json",
                                            O / f"bench_{m['name']}_{tag}_r{ri}_{arm}.err")
