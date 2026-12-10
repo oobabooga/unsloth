@@ -1,0 +1,765 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 950adc809a..e659f39ddd 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -756,10 +756,132 @@ def _rocm_contiguous_kv_wanted(key: Any, value: Any) -> bool:
+         return False
+ 
+ 
++ROCM_HEADS_MAJOR_COPY_ENV = "UNSLOTH_DIFFUSION_ROCM_HEADS_MAJOR_COPY"
++_HM_ROWS = 64
++_HM_FAILED = [False]  # a launch / JIT failure (not an OOM): the stock copy from then on
++HM_STATS = {"fast": 0}
++
++
++@functools.lru_cache(maxsize = None)
++def _heads_major_kernel() -> Any:
++    import triton
++    import triton.language as tl
++
++    from .triton_closure_globals import publish
++
++    # S / H vary per request and model; specialising them only multiplies JIT variants (D keeps rows aligned)
++    @triton.jit(do_not_specialize = ["S", "H"])
++    def _heads_major_copy(src_ptr, dst_ptr, S, H, sb, ss, sh, D: tl.constexpr, ROWS: tl.constexpr):
++        # one (batch, head) x ROWS tokens per program; each token row is D contiguous elements on both sides
++        bh = tl.program_id(0).to(tl.int64)
++        b = bh // H
++        h = bh - b * H
++        rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
++        cols = tl.arange(0, D)
++        mask = rows[:, None] < S
++        src = src_ptr + b * sb + h * sh + rows.to(tl.int64)[:, None] * ss + cols[None, :]
++        dst = dst_ptr + bh * S * D + rows.to(tl.int64)[:, None] * D + cols[None, :]
++        tl.store(dst, tl.load(src, mask = mask), mask = mask)
++
++    return publish(_heads_major_copy)
++
++
++def _hm_enabled() -> bool:
++    return not _HM_FAILED[0] and os.environ.get(
++        ROCM_HEADS_MAJOR_COPY_ENV, ""
++    ).strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++def _wrapped_or_traced(torch: Any, t: Any) -> bool:
++    """True for tensors the raw-pointer copy must not see: functorch wrappers (vmap / jvp), forward-AD duals, zero
++    tensors / no storage, or any active dispatch mode (make_fx and friends). Unknown: True (stock copy)."""
++    try:
++        functorch = getattr(
++            getattr(torch._C, "_functorch", None), "is_functorch_wrapped_tensor", None
++        )
++        if functorch is not None and functorch(t):
++            return True
++        if torch.autograd.forward_ad.unpack_dual(t)[1] is not None:
++            return True
++        if getattr(torch, "_is_zerotensor", lambda x: False)(t) or (t.numel() and not t.data_ptr()):
++            return True
++        from torch.utils._python_dispatch import _get_current_dispatch_mode
++
++        return _get_current_dispatch_mode() is not None
++    except Exception:  # noqa: BLE001
++        return True
++
++
++def _fast_heads_major(t: Any) -> Any:
++    """``t.permute(0, 2, 1, 3).contiguous()`` for a ``[B, S, H, D]`` tensor with dense token rows, as one Triton copy
++    (bytes moved unchanged, so bit-identical); None when the tensor does not qualify. ROCm only (the only caller)."""
++    try:
++        compiling = _thread_compiling()
++    except Exception:  # noqa: BLE001
++        compiling = True
++    if compiling or not _hm_enabled():
++        return None
++    import torch
++
++    if (
++        type(t) is not torch.Tensor  # FakeTensor and other Python subclasses
++        or t.layout != torch.strided
++        or not t.is_cuda
++        or t.requires_grad
++        or t.is_neg()
++        or t.is_conj()
++        or t.dim() != 4
++        or t.dtype not in (torch.bfloat16, torch.float16, torch.float32)
++        or t.stride(3) != 1
++        or t.shape[3] not in (64, 128, 256)
++        or t.shape[1] > 65535 * _HM_ROWS
++    ):
++        return None
++    if _wrapped_or_traced(torch, t):
++        return None
++    B, S, H, D = t.shape
++    try:
++        import triton
++    except Exception:  # noqa: BLE001
++        return None
++    if not callable(getattr(triton, "jit", None)):
++        return None
++    with torch.cuda.device(t.device):
++        # the capture query reads the current device: ask on the operand's card
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        out = torch.empty(
++            (B, H, S, D), dtype = t.dtype, device = t.device
++        )  # an OOM propagates as for the stock copy
++        try:
++            _heads_major_kernel()[(B * H, triton.cdiv(S, _HM_ROWS))](
++                t, out, S, H, t.stride(0), t.stride(1), t.stride(2), D = D, ROWS = _HM_ROWS, num_warps = 4
++            )
++        except torch.OutOfMemoryError:
++            raise
++        except Exception:  # noqa: BLE001 - a launch / JIT problem keeps the stock copy
++            _HM_FAILED[0] = True
++            # a failed HIP launch leaves its error pending; the stock copy's launch would raise it
++            from .host_pinning import consume_cuda_error
++
++            consume_cuda_error()
++            return None
++    HM_STATS["fast"] += 1
++    return out
++
++
+ def _heads_major(t: Any) -> Any:
+     """``[B, H, S, D]`` memory so the native backend's permute hands SDPA a dense tensor."""
+     if t.permute(0, 2, 1, 3).is_contiguous():
+         return t
++    fast = _fast_heads_major(t)
++    if fast is not None:
++        return fast.permute(0, 2, 1, 3)
+     return t.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3)
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_batch_race.py b/studio/backend/core/inference/diffusion_minimax_h3_image_batch_race.py
+index 81d91517d5..5045a02670 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_batch_race.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_batch_race.py
+@@ -90,7 +90,16 @@ def verdict_key(state: Any, width: Any, height: Any, steps: Any, size: int) -> s
+     except Exception:  # noqa: BLE001
+         stock = not qk_rope_enabled()
+     qk = "#qkstock" if stock else ""
+-    return f"{load_key(state)}#{shape_key(width, height, steps)}#k{int(size)}{rows}{qk}"
++    # the per-row AdaLN kernels switched off (UNSLOTH_H3_ROW_MOD=0, or UNSLOTH_H3_ROW_MOD_ROCM=0 on ROCm): own verdict
++    from .video_minimax_h3_rowmod import rocm_refused as row_mod_rocm_refused, row_mod_enabled
++
++    try:
++        import torch
++        rm_stock = not row_mod_enabled() or row_mod_rocm_refused(torch)
++    except Exception:  # noqa: BLE001
++        rm_stock = not row_mod_enabled()
++    rm = "#rmstock" if rm_stock else ""
++    return f"{load_key(state)}#{shape_key(width, height, steps)}#k{int(size)}{rows}{qk}{rm}"
+ 
+ 
+ def lookup(state: Any, width: Any, height: Any, steps: Any, size: int) -> Optional[dict]:
+diff --git a/studio/backend/core/inference/video_minimax_h3_rowmod.py b/studio/backend/core/inference/video_minimax_h3_rowmod.py
+index dc2714fc82..3d28f2aadd 100644
+--- a/studio/backend/core/inference/video_minimax_h3_rowmod.py
++++ b/studio/backend/core/inference/video_minimax_h3_rowmod.py
+@@ -3,9 +3,10 @@
+ 
+ """Per-row AdaLN modulation and gated residual for MiniMax-H3 blocks via Triton, reading AdaLN rows through
+ ``idx`` instead of ``index_select`` gathers. Bit-identical to eager: each op is fp32 rounded to the activation dtype
+-with explicit-rounding PTX (no FMA contraction). Engages per (device, dtype, hidden) only after a bit-exact check and
++with explicit-rounding PTX (no FMA contraction); on ROCm plain fp32 ops built with ``enable_fp_fusion=False`` (every
++product is rounded to the activation dtype before its add, so there is nothing to contract either way). Engages per (device, dtype, hidden) only after a bit-exact check and
+ a timed win; otherwise (and on a first call during CUDA graph capture) the stock math runs. ``UNSLOTH_H3_ROW_MOD=0``
+-disables it.
++disables it; ``UNSLOTH_H3_ROW_MOD_ROCM=0`` disables only the ROCm form.
+ """
+ 
+ from __future__ import annotations
+@@ -24,6 +25,7 @@ from .diffusion_compiling import is_compiling as _thread_compiling
+ from .diffusion_probe_cache import TRITON_KERNEL_ENVS, CardStore, race_clear
+ 
+ ROW_MOD_ENV = "UNSLOTH_H3_ROW_MOD"
++ROW_MOD_ROCM_ENV = "UNSLOTH_H3_ROW_MOD_ROCM"
+ _FORWARD_MARK = "_unsloth_h3_row_mod"
+ _BLOCK = 1024
+ _LOCK = threading.Lock()
+@@ -39,6 +41,21 @@ def row_mod_enabled() -> bool:
+     return (os.environ.get(ROW_MOD_ENV) or "1").strip().lower() not in ("0", "off", "false", "no")
+ 
+ 
++def _env_on(name: str) -> bool:
++    return (os.environ.get(name) or "1").strip().lower() not in ("0", "off", "false", "no")
++
++
++def rocm_refused(torch: Any) -> bool:
++    """ROCm build with the ROCm form switched off (``UNSLOTH_H3_ROW_MOD_ROCM=0``)."""
++    return is_rocm_torch(torch) and not _env_on(ROW_MOD_ROCM_ENV)
++
++
++def _launch_opts() -> dict:
++    """ROCm launches: the PTX-free form, no FP fusion. CUDA launches are unchanged (inline PTX pins the rounding)."""
++    import torch
++    return {"HIP": True, "enable_fp_fusion": False} if is_rocm_torch(torch) else {}
++
++
+ def reference_modulate(x: Any, scale: Any, shift: Any, idx: Any) -> Any:
+     return x * (1.0 + scale.index_select(0, idx)) + shift.index_select(0, idx)
+ 
+@@ -53,21 +70,38 @@ def _kernels() -> Any:
+     import triton
+     import triton.language as tl
+ 
++    # HIP (constexpr, ROCm launches only): no PTX on AMD, so plain IEEE fp32 ops (round to nearest even) built with
++    # enable_fp_fusion=False; the PTX branch is never compiled there. CUDA launches leave HIP at False.
+     @triton.jit
+-    def _mul_rn(a, b):
+-        return tl.inline_asm_elementwise(
+-            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype = tl.float32, is_pure = True, pack = 1
+-        )
++    def _mul_rn(a, b, HIP: tl.constexpr):
++        if HIP:
++            return a * b
++        else:
++            return tl.inline_asm_elementwise(
++                "mul.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype = tl.float32, is_pure = True, pack = 1
++            )
+ 
+     @triton.jit
+-    def _add_rn(a, b):
+-        return tl.inline_asm_elementwise(
+-            "add.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype = tl.float32, is_pure = True, pack = 1
+-        )
++    def _add_rn(a, b, HIP: tl.constexpr):
++        if HIP:
++            return a + b
++        else:
++            return tl.inline_asm_elementwise(
++                "add.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype = tl.float32, is_pure = True, pack = 1
++            )
+ 
+     @triton.jit(do_not_specialize = ["n_cols", "x_stride", "t_stride"])
+     def _modulate_kernel(
+-        x_ptr, scale_ptr, shift_ptr, idx_ptr, y_ptr, n_cols, x_stride, t_stride, BLOCK: tl.constexpr
++        x_ptr,
++        scale_ptr,
++        shift_ptr,
++        idx_ptr,
++        y_ptr,
++        n_cols,
++        x_stride,
++        t_stride,
++        BLOCK: tl.constexpr,
++        HIP: tl.constexpr = False,
+     ):
+         row = tl.program_id(0).to(tl.int64)
+         cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+@@ -78,9 +112,9 @@ def _kernels() -> Any:
+         s = tl.load(scale_ptr + t * t_stride + cols, mask = mask, other = 0.0).to(tl.float32)
+         sh = tl.load(shift_ptr + t * t_stride + cols, mask = mask, other = 0.0).to(tl.float32)
+         one = tl.full([BLOCK], 1.0, tl.float32)
+-        s1 = _add_rn(s, one).to(dt).to(tl.float32)
+-        p = _mul_rn(x, s1).to(dt).to(tl.float32)
+-        tl.store(y_ptr + row * n_cols + cols, _add_rn(p, sh).to(dt), mask = mask)
++        s1 = _add_rn(s, one, HIP).to(dt).to(tl.float32)
++        p = _mul_rn(x, s1, HIP).to(dt).to(tl.float32)
++        tl.store(y_ptr + row * n_cols + cols, _add_rn(p, sh, HIP).to(dt), mask = mask)
+ 
+     @triton.jit(do_not_specialize = ["n_cols", "r_stride", "o_stride", "t_stride"])
+     def _gated_residual_kernel(
+@@ -94,6 +128,7 @@ def _kernels() -> Any:
+         o_stride,
+         t_stride,
+         BLOCK: tl.constexpr,
++        HIP: tl.constexpr = False,
+     ):
+         row = tl.program_id(0).to(tl.int64)
+         cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+@@ -103,8 +138,8 @@ def _kernels() -> Any:
+         r = tl.load(r_ptr + row * r_stride + cols, mask = mask, other = 0.0).to(tl.float32)
+         g = tl.load(gate_ptr + t * t_stride + cols, mask = mask, other = 0.0).to(tl.float32)
+         o = tl.load(o_ptr + row * o_stride + cols, mask = mask, other = 0.0).to(tl.float32)
+-        p = _mul_rn(g, o).to(dt).to(tl.float32)
+-        tl.store(y_ptr + row * n_cols + cols, _add_rn(r, p).to(dt), mask = mask)
++        p = _mul_rn(g, o, HIP).to(dt).to(tl.float32)
++        tl.store(y_ptr + row * n_cols + cols, _add_rn(r, p, HIP).to(dt), mask = mask)
+ 
+     return _modulate_kernel, _gated_residual_kernel
+ 
+@@ -138,7 +173,10 @@ def _eligible(x: Any, idx: Any, *tables: Any) -> bool:
+         return False
+     if not (getattr(x, "is_cuda", False) and x.dtype in (torch.bfloat16, torch.float16)):
+         return False
+-    if is_rocm_torch(torch) or _rows(x) is None:
++    if rocm_refused(torch) or _rows(x) is None:
++        return False
++    # ROCm: bf16 only (what H3 runs there; fp16 was not proven bit-exact on gfx1151)
++    if x.dtype != torch.bfloat16 and is_rocm_torch(torch):
+         return False
+     if not (idx.dim() == 1 and idx.device == x.device and idx.dtype in (torch.int32, torch.int64)):
+         return False
+@@ -168,7 +206,17 @@ def _launch_modulate(x: Any, scale: Any, shift: Any, idx: Any) -> Any:
+     if n_rows:
+         with _on_card(x):
+             _kernels()[0][(n_rows, triton.cdiv(n_cols, _BLOCK))](
+-                x, scale, shift, idx, y, n_cols, stride, scale.stride(0), BLOCK = _BLOCK, num_warps = 4
++                x,
++                scale,
++                shift,
++                idx,
++                y,
++                n_cols,
++                stride,
++                scale.stride(0),
++                BLOCK = _BLOCK,
++                num_warps = 4,
++                **_launch_opts(),
+             )
+     return y
+ 
+@@ -195,6 +243,7 @@ def _launch_gated(residual: Any, gate: Any, out: Any, idx: Any) -> Any:
+                 gate.stride(0),
+                 BLOCK = _BLOCK,
+                 num_warps = 4,
++                **_launch_opts(),
+             )
+     return y
+ 
+@@ -279,7 +328,7 @@ def _check(device: Any, dtype: Any, dim: int) -> dict:
+ def _persist_extra() -> dict:
+     return {
+         "version": _PERSIST_VERSION,
+-        "env": {k: os.environ.get(k) for k in (ROW_MOD_ENV, *TRITON_KERNEL_ENVS)},
++        "env": {k: os.environ.get(k) for k in (ROW_MOD_ENV, ROW_MOD_ROCM_ENV, *TRITON_KERNEL_ENVS)},
+     }
+ 
+ 
+@@ -469,11 +518,14 @@ def install(transformer: Any, logger: Any = None) -> int:
+         return 0
+     try:
+         import torch
+-        if is_rocm_torch(torch) or not torch.cuda.is_available():
++        if rocm_refused(torch) or not torch.cuda.is_available():
+             return 0
+-        import triton  # noqa: F401
++        import triton
+     except Exception:  # noqa: BLE001
+         return 0
++    # a ``triton`` stub without ``jit`` (e.g. some Windows ROCm installs) is not Triton
++    if not callable(getattr(triton, "jit", None)):
++        return 0
+     n = 0
+     for block in getattr(transformer, "transformer_blocks", ()) or ():
+         if block.__dict__.get(_FORWARD_MARK) or "forward" in block.__dict__:
+diff --git a/studio/backend/tests/test_diffusion_race_verdict_persist.py b/studio/backend/tests/test_diffusion_race_verdict_persist.py
+index 59cb1c6d52..ce79648933 100644
+--- a/studio/backend/tests/test_diffusion_race_verdict_persist.py
++++ b/studio/backend/tests/test_diffusion_race_verdict_persist.py
+@@ -19,6 +19,7 @@ from core.inference import video_minimax_h3_rowmod as R
+ _ENVS = (
+     "UNSLOTH_DIFFUSION_PROBE_CACHE",
+     "UNSLOTH_H3_ROW_MOD",
++    "UNSLOTH_H3_ROW_MOD_ROCM",
+     "UNSLOTH_H3_QK_ROPE",
+     "UNSLOTH_H3_QK_ROPE_MODE",
+     "UNSLOTH_H3_QK_ROPE_BATCHED",
+diff --git a/studio/backend/tests/test_h3_row_mod_rocm.py b/studio/backend/tests/test_h3_row_mod_rocm.py
+new file mode 100644
+index 0000000000..00575bf069
+--- /dev/null
++++ b/studio/backend/tests/test_h3_row_mod_rocm.py
+@@ -0,0 +1,233 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3 per-row AdaLN kernels on ROCm (video_minimax_h3_rowmod): the gate lets ROCm in (with its own kill
++switch), the ROCm build carries no PTX and launches without FP fusion, and the ROCm kernel form (run through the
++Triton interpreter on CPU) is bit-identical to the eager chain."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++for p in (_BACKEND, Path(__file__).resolve().parent):
++    if str(p) not in sys.path:
++        sys.path.insert(0, str(p))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("accelerate")
++
++from core.inference import diffusion_minimax_h3_image as h3i  # noqa: E402
++from core.inference import video_minimax_h3_rowmod as R  # noqa: E402
++
++
++@pytest.fixture(autouse = True)
++def _no_probe_store(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_PROBE_CACHE", "0")
++    monkeypatch.delenv("UNSLOTH_H3_ROW_MOD", raising = False)
++    monkeypatch.delenv("UNSLOTH_H3_ROW_MOD_ROCM", raising = False)
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    monkeypatch.setattr(R, "is_rocm_torch", lambda t: True)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++
++
++_PUBLISHED = ("_mul_rn", "_add_rn", "tl")
++
++
++@pytest.fixture
++def fresh_kernels():
++    """A fresh ``_kernels`` build (and its published module globals) for this test only, dropped afterwards."""
++
++    def _drop():
++        R._kernels.cache_clear()
++        for name in _PUBLISHED:
++            R.__dict__.pop(name, None)
++
++    _drop()
++    yield
++    _drop()
++
++
++def _model():
++    import _minimax_h3_image_tiny as tiny
++
++    cfg = h3i.transformer_config_from_native(tiny.TINY_TRANSFORMER_NATIVE)
++    torch.manual_seed(0)
++    model = h3i.transformer_class()(**cfg).eval()
++    tiny.randomize(model, 0)
++    return model
++
++
++def test_install_engages_on_rocm(rocm):
++    pytest.importorskip("triton")
++    model = _model()
++    n = R.install(model)
++    assert n == len(model.transformer_blocks) > 0
++    assert R.uninstall(model) == n
++
++
++def test_rocm_kill_switch_keeps_the_stock_forward(rocm, monkeypatch):
++    pytest.importorskip("triton")
++    monkeypatch.setenv("UNSLOTH_H3_ROW_MOD_ROCM", "0")
++    assert R.install(_model()) == 0
++    assert R.rocm_refused(torch)
++
++
++def test_rocm_switch_does_not_touch_cuda(monkeypatch):
++    monkeypatch.setattr(R, "is_rocm_torch", lambda t: False)
++    monkeypatch.setenv("UNSLOTH_H3_ROW_MOD_ROCM", "0")
++    assert not R.rocm_refused(torch)
++    assert R._launch_opts() == {}
++
++
++def test_rocm_launches_without_fp_fusion(rocm):
++    assert R._launch_opts() == {"HIP": True, "enable_fp_fusion": False}
++
++
++def test_the_rocm_launch_takes_the_ptx_free_branch(monkeypatch):
++    """The kernels' HIP constexpr selects plain fp32 ops; only ROCm launches set it, CUDA keeps the PTX default."""
++    import inspect
++
++    pytest.importorskip("triton")
++    mod, gated = R._kernels()
++    for k in (mod, gated):
++        assert inspect.signature(k.fn).parameters["HIP"].default is False
++    monkeypatch.setattr(R, "is_rocm_torch", lambda t: True)
++    assert R._launch_opts()["HIP"] is True
++    monkeypatch.setattr(R, "is_rocm_torch", lambda t: False)
++    assert "HIP" not in R._launch_opts()
++
++
++# float16 only: the Triton 3.x interpreter casts fp32 -> bf16 by truncation (7.546875 -> 7.53125), unlike a GPU
++# build; bf16 is covered on the card by the runtime bit-exact check and the GPU correctness run.
++@pytest.mark.parametrize("dtype", [torch.float16])
++def test_rocm_kernel_form_is_bit_exact_in_the_interpreter(rocm, monkeypatch, fresh_kernels, dtype):
++    """The ROCm kernels, run by the Triton interpreter on CPU, equal the eager chain on the probe's edge cases."""
++    pytest.importorskip("triton")
++    monkeypatch.setenv("TRITON_INTERPRET", "1")
++    for seed in (21, 22):
++        x, (s0, s1, s2, *_r), idx, out = R._probe("cpu", dtype, 192, seed, rows = 37)
++        assert torch.equal(R._launch_modulate(x, s1, s0, idx), R.reference_modulate(x, s1, s0, idx))
++        assert torch.equal(
++            R._launch_gated(x, s2, out, idx), R.reference_gated_residual(x, s2, out, idx)
++        )
++
++
++def test_a_triton_stub_without_jit_is_not_installed(rocm, monkeypatch):
++    """Some Windows ROCm installs ship a ``triton`` module with no ``jit``: no install, no failing probe."""
++    import types
++
++    monkeypatch.setitem(sys.modules, "triton", types.ModuleType("triton"))
++    assert R.install(_model()) == 0
++
++
++@pytest.mark.parametrize(
++    "env, value",
++    [
++        ("UNSLOTH_H3_ROW_MOD_ROCM", "0"),
++        ("UNSLOTH_H3_ROW_MOD_ROCM", "off"),
++        ("UNSLOTH_H3_ROW_MOD", "0"),
++    ],
++)
++def test_switching_off_after_install_runs_the_stock_math(rocm, monkeypatch, env, value):
++    """The switch is read per call: an installed block falls back to the eager chain once it is off."""
++    x, (s0, s1, s2, *_r), idx, out = R._probe("cpu", torch.bfloat16, 64, 5, rows = 9)
++    monkeypatch.setattr(x.__class__, "is_cuda", property(lambda self: True))
++    monkeypatch.setattr(R, "verdict", lambda t: {"exact": True, "use": True})
++    assert R._use(x, idx, s1, s0)
++    monkeypatch.setenv(env, value)
++    assert not R._use(x, idx, s1, s0)
++    before = R.STATS["stock"]
++    assert torch.equal(R.modulate(x, s1, s0, idx), R.reference_modulate(x, s1, s0, idx))
++    assert torch.equal(
++        R.gated_residual(x, s2, out, idx), R.reference_gated_residual(x, s2, out, idx)
++    )
++    assert R.STATS["stock"] == before + 2
++
++
++def test_the_batched_race_verdict_is_keyed_on_the_row_mod_switch(rocm, monkeypatch):
++    from core.inference import diffusion_batch_race
++    from core.inference import diffusion_minimax_h3_image_batch_race as h3_race
++
++    monkeypatch.setattr(diffusion_batch_race, "load_key", lambda state: "load")
++    on = h3_race.verdict_key(None, 1024, 1024, 6, 4)
++    monkeypatch.setenv("UNSLOTH_H3_ROW_MOD_ROCM", "0")
++    off = h3_race.verdict_key(None, 1024, 1024, 6, 4)
++    assert off == on + "#rmstock"
++
++
++def _hip_compile(kernel, sig, const):
++    triton = pytest.importorskip("triton")
++    try:
++        from triton.backends.compiler import GPUTarget
++        from triton.compiler import ASTSource
++    except Exception:  # noqa: BLE001
++        pytest.skip(reason = "this Triton has no cross-compile API")
++    if "amd" not in getattr(triton.backends, "backends", {}):
++        pytest.skip(reason = "this Triton ships no AMD backend to cross-compile for gfx1151")
++    try:
++        return triton.compile(
++            ASTSource(kernel, sig, const),
++            target = GPUTarget("hip", "gfx1151", 32),
++            options = {"num_warps": 4, "enable_fp_fusion": False},
++        )
++    except Exception as exc:  # noqa: BLE001
++        if "AttributeError" in type(exc).__name__ or "has no attribute" in str(exc):
++            raise
++        pytest.skip(f"no HIP toolchain here: {type(exc).__name__}")
++
++
++@pytest.mark.parametrize("dt", ["bf16", "fp16"])
++@pytest.mark.parametrize("which", [0, 1])
++def test_the_hip_build_has_no_ptx_and_no_contraction(dt, which):
++    import re
++
++    kernel = R._kernels()[which]
++    if which == 0:
++        names = [
++            "x_ptr",
++            "scale_ptr",
++            "shift_ptr",
++            "idx_ptr",
++            "y_ptr",
++            "n_cols",
++            "x_stride",
++            "t_stride",
++        ]
++        ptrs = {"x_ptr", "scale_ptr", "shift_ptr", "y_ptr"}
++    else:
++        names = [
++            "r_ptr",
++            "gate_ptr",
++            "o_ptr",
++            "idx_ptr",
++            "y_ptr",
++            "n_cols",
++            "r_stride",
++            "o_stride",
++            "t_stride",
++        ]
++        ptrs = {"r_ptr", "gate_ptr", "o_ptr", "y_ptr"}
++    sig = {n: (f"*{dt}" if n in ptrs else "*i64" if n == "idx_ptr" else "i32") for n in names}
++    const = {"BLOCK": R._BLOCK, "HIP": True}
++    sig.update(dict.fromkeys(const, "constexpr"))
++    compiled = _hip_compile(kernel, sig, const)
++    llir = compiled.asm.get("llir", "")
++    amdgcn = compiled.asm.get("amdgcn", "")
++    assert "asm" not in llir.replace("asm.", "")  # no inline assembly reached the HIP build
++    assert "llvm.fma" not in llir and "fmuladd" not in llir and not re.search(r"\bcontract\b", llir)
++    assert not re.search(r"\bv_(?:dual_)?(?:fma|fmac|mad|mac|pk_fma)_f32", amdgcn)
++
++
++@pytest.mark.parametrize("dtype, ok", [(torch.bfloat16, True), (torch.float16, False)])
++def test_rocm_takes_bf16_only(rocm, monkeypatch, dtype, ok):
++    x, (s0, s1, *_r), idx, _out = R._probe("cpu", dtype, 64, 5, rows = 9)
++    monkeypatch.setattr(x.__class__, "is_cuda", property(lambda self: True))
++    assert R._eligible(x, idx, s1, s0) is ok
+diff --git a/studio/backend/tests/test_rocm_heads_major_copy.py b/studio/backend/tests/test_rocm_heads_major_copy.py
+new file mode 100644
+index 0000000000..15bbbeab21
+--- /dev/null
++++ b/studio/backend/tests/test_rocm_heads_major_copy.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm k/v heads-major copy (diffusion_attention._heads_major): the Triton copy equals ``permute().contiguous()``
++byte for byte (Triton interpreter on CPU), and every case it does not take keeps the stock copy."""
++
++from __future__ import annotations
++
++import contextlib
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++torch = pytest.importorskip("torch")
++triton = pytest.importorskip("triton")
++
++from core.inference import diffusion_attention as A  # noqa: E402
++
++
++@pytest.fixture
++def interp(monkeypatch):
++    monkeypatch.setenv("TRITON_INTERPRET", "1")
++    monkeypatch.delenv(A.ROCM_HEADS_MAJOR_COPY_ENV, raising = False)
++    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
++    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(A, "_HM_FAILED", [False])
++    A._heads_major_kernel.cache_clear()
++    for name in ("tl",):
++        A.__dict__.pop(name, None)
++    yield
++    getattr(A._heads_major_kernel, "cache_clear", lambda: None)()
++
++
++def _bshd(
++    seq,
++    heads = 3,
++    dim = 128,
++    dtype = torch.bfloat16,
++    fused = 1,
++):
++    g = torch.Generator().manual_seed(seq)
++    # a q / k / v slice of a fused projection: token stride fused * heads * dim
++    full = torch.randn(2, seq, fused * heads * dim, generator = g).to(dtype)
++    return full[..., : heads * dim].unflatten(-1, (heads, dim))
++
++
++@pytest.mark.parametrize("seq", [2, 63, 64, 130])
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
++@pytest.mark.parametrize("fused", [1, 3])
++@pytest.mark.parametrize("dim", [64, 128])
++def test_the_triton_copy_is_byte_identical(interp, seq, dtype, fused, dim):
++    t = _bshd(seq, dim = dim, dtype = dtype, fused = fused)
++    before = A.HM_STATS["fast"]
++    got = A._heads_major(t)
++    assert A.HM_STATS["fast"] == before + 1 and not A._HM_FAILED[0]  # the Triton copy itself ran
++    ref = t.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3)
++    assert got.stride() == ref.stride()
++    bits = torch.int16 if dtype != torch.float32 else torch.int32
++    assert torch.equal(got.contiguous().view(bits), ref.contiguous().view(bits))
++
++
++def test_a_slice_with_a_storage_offset_is_byte_identical(interp):
++    full = _bshd(70, fused = 1).flatten(2)
++    full = torch.cat([full, full * 2, full * 3], dim = -1)  # [2, 70, 3 * H * D], fused qkv
++    v = full[..., 2 * 384 :].unflatten(-1, (3, 128))
++    assert v.storage_offset() > 0
++    got = A._heads_major(v)
++    assert torch.equal(got, v.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3))
++
++
++def test_an_oom_propagates_and_does_not_disable(interp, monkeypatch):
++    real_empty = torch.empty
++
++    def oom(*a, **k):
++        raise torch.OutOfMemoryError("full")
++
++    monkeypatch.setattr(torch, "empty", oom)
++    with pytest.raises(torch.OutOfMemoryError):
++        A._fast_heads_major(_bshd(8))
++    monkeypatch.setattr(torch, "empty", real_empty)
++    assert not A._HM_FAILED[0]
++
++
++def test_subclasses_and_negated_views_keep_the_stock_copy(interp):
++    t = _bshd(8, dtype = torch.float32)
++    assert A._fast_heads_major(torch._neg_view(t)) is None
++
++    class Sub(torch.Tensor):
++        pass
++
++    assert A._fast_heads_major(t.as_subclass(Sub)) is None
++
++
++def test_cases_it_does_not_take_keep_the_stock_copy(interp, monkeypatch):
++    t = _bshd(8, dim = 96)
++    assert A._fast_heads_major(t) is None  # head dim not a power of two it handles
++    t = _bshd(8).requires_grad_(True)
++    assert A._fast_heads_major(t) is None  # autograd: no backward in the kernel
++    monkeypatch.setenv(A.ROCM_HEADS_MAJOR_COPY_ENV, "0")
++    assert A._fast_heads_major(_bshd(8)) is None
++
++
++def test_a_launch_failure_falls_back_for_good(interp, monkeypatch):
++    def broken():
++        raise RuntimeError("no HIP")
++
++    monkeypatch.setattr(A, "_heads_major_kernel", broken)
++    t = _bshd(8)
++    ref = t.permute(0, 2, 1, 3).contiguous().permute(0, 2, 1, 3)
++    assert torch.equal(A._heads_major(t), ref)
++    assert A._HM_FAILED[0]
++
++
++def test_forward_ad_vmap_and_zero_tensors_keep_the_stock_copy(interp):
++    import torch.autograd.forward_ad as fwAD
++
++    t = _bshd(8, dtype = torch.float32)
++    with fwAD.dual_level():
++        d = fwAD.make_dual(t, torch.ones_like(t))
++        assert A._fast_heads_major(d) is None
++        got = A._heads_major(d)
++        assert fwAD.unpack_dual(got)[1] is not None  # the tangent survives the stock copy
++    seen = []
++    torch.func.vmap(lambda x: seen.append(A._fast_heads_major(x)) or x)(torch.stack([t, t]))
++    assert seen == [None] and not A._HM_FAILED[0]
++    assert A._fast_heads_major(torch._efficientzerotensor(t.shape, dtype = t.dtype)) is None
++
++
++def test_a_launch_failure_clears_the_pending_device_error(interp, monkeypatch):
++    from core.inference import host_pinning
++
++    cleared = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: cleared.append(1))
++
++    def broken():
++        raise RuntimeError("Triton Error [HIP]")
++
++    monkeypatch.setattr(A, "_heads_major_kernel", broken)
++    assert A._fast_heads_major(_bshd(8)) is None and cleared == [1]
+diff --git a/studio/backend/tests/test_triton_closure_globals.py b/studio/backend/tests/test_triton_closure_globals.py
+index fa0b50f3d7..bed805a5d7 100644
+--- a/studio/backend/tests/test_triton_closure_globals.py
++++ b/studio/backend/tests/test_triton_closure_globals.py
+@@ -26,6 +26,7 @@ FACTORIES = [
+     ("core.inference.diffusion_vae_strips", "_residual_kernel"),
+     ("core.inference.video_minimax_h3_qknorm", "_kernels"),
+     ("core.inference.video_minimax_h3_rowmod", "_kernels"),
++    ("core.inference.diffusion_attention", "_heads_major_kernel"),
+     ("core.inference.video_minimax_h3_vae", "_kernels"),
+     ("core.inference.video_wan_fused", "_kernels"),
+     ("core.training.diffusion_frozen_fp8", "_transpose_kernel"),
