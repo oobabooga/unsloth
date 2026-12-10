@@ -366,7 +366,7 @@ def main():
             cmd = [comp, "-m", mp, "-ngl", "999", "-fa", "on", "-c", str(m["mem_ctx"]), "-n", "4", "--temp", "0", "--seed", "1",
                    "-no-cnv", "--no-display-prompt", "--verbosity", "4", "-p", "hi"] + m.get("extra", [])
             rc, so, se, secs = run(cmd, env_for(d, dict(m.get("env") or {}, **cfg.get("arm_env", {}).get(arm, {}))), 1800, O / f"mem_{m['name']}_{arm}.txt", O / f"mem_{m['name']}_{arm}.err")
-            lines = [l.strip() for l in se.decode("utf-8", "replace").splitlines() if "compute buffer size" in l]
+            lines = [l.strip() for l in (se.decode("utf-8", "replace") if isinstance(se, bytes) else se).splitlines() if "compute buffer size" in l or "memory_breakdown_print: |   -" in l]
             log("mem", m["name"], arm, "rc", rc, " | ".join(l.split("I ", 1)[-1] for l in lines)[:400])
             with open(rows_f, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"kind": "mem", "model": m["name"], "arm": arm, "rc": rc, "lines": lines}) + "\n")
