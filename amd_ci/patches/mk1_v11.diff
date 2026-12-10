@@ -1,0 +1,402 @@
+diff --git a/tests/test_gguf_grouped_async_index.py b/tests/test_gguf_grouped_async_index.py
+index 1c2c7c685..32862b6eb 100644
+--- a/tests/test_gguf_grouped_async_index.py
++++ b/tests/test_gguf_grouped_async_index.py
+@@ -94,8 +94,9 @@ def test_expert_index_cuda_does_not_sync(monkeypatch):
+ @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K], ids = lambda t: GGML_TYPE_NAMES[int(t)])
+ @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
+ def test_grouped_fallback_bitwise_and_one_sync_per_call(ggml_type, transpose_b, monkeypatch):
+-    # Pin the host-counts chunked fallback: fused and native grouped kernels are disabled.
++    # Pin the host-counts chunked fallback: fused, device-window and native grouped kernels are disabled.
+     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
+     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
+     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+     E, N, K = 16, 64, 512
+diff --git a/tests/test_gguf_grouped_device_chunks.py b/tests/test_gguf_grouped_device_chunks.py
+new file mode 100644
+index 000000000..8c226f14d
+--- /dev/null
++++ b/tests/test_gguf_grouped_device_chunks.py
+@@ -0,0 +1,231 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Grouped GGUF fallback on device-side expert windows: above the fused row cap each chunk of experts decodes and one
++Triton grouped GEMM writes that chunk's rows, found on the device (no counts.tolist(), no per-chunk upload)."""
++
++import warnings
++
++import pytest
++import torch
++
++from unsloth_zoo.gguf_kernels import GGML_TYPE_NAMES, GGMLType as T, dequantize_reference, gguf_grouped_mm
++from unsloth_zoo.gguf_kernels import ops as gguf_ops
++from unsloth_zoo.gguf_kernels.testing import random_packed
++
++cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
++
++
++@pytest.fixture
++def fresh(monkeypatch):
++    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_DEFAULT", {})
++    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_FAILED", set())
++    monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_DEVICE", raising = False)
++
++
++def _fake_cuda_x(monkeypatch, cap, rocm = False, dtype = torch.bfloat16):
++    class X:
++        is_cuda = True
++        device = torch.device("cuda", 0)
++    X.dtype = dtype
++    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: rocm)
++    monkeypatch.setattr(gguf_ops, "_TENSOR_CORE_DOT", {})
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    monkeypatch.setattr(mg, "triton_grouped_available", lambda device: True)
++    return X()
++
++
++@pytest.mark.parametrize("cap, want", [((12, 0), True), ((12, 1), True), ((8, 9), True), ((8, 0), True), ((8, 6), False),
++                                       ((8, 7), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)])
++def test_default_archs(cap, want, fresh, monkeypatch):
++    # sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop; sm86 / sm87 unchanged until measured.
++    assert gguf_ops._device_chunks_ok(_fake_cuda_x(monkeypatch, cap)) is want
++
++
++@pytest.mark.parametrize("cap", [(12, 0), (8, 9), (7, 5)])
++def test_env_switch(cap, fresh, monkeypatch):
++    x = _fake_cuda_x(monkeypatch, cap)
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
++    assert gguf_ops._device_chunks_ok(x) is False
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "1")
++    # Forced on still needs tensor-core tl.dot (sm80+).
++    assert gguf_ops._device_chunks_ok(x) is (cap >= (8, 0))
++
++
++def test_declines_rocm_fp32_cpu_and_failed_devices(fresh, monkeypatch):
++    assert gguf_ops._device_chunks_ok(_fake_cuda_x(monkeypatch, (12, 0), rocm = True)) is False
++    assert gguf_ops._device_chunks_ok(_fake_cuda_x(monkeypatch, (12, 0), dtype = torch.float32)) is False
++    assert gguf_ops._device_chunks_ok(torch.empty(2, 2, dtype = torch.bfloat16)) is False
++    x = _fake_cuda_x(monkeypatch, (12, 0))
++    gguf_ops._DEVICE_CHUNKS_FAILED.add(0)
++    assert gguf_ops._device_chunks_ok(x) is False
++
++
++def _oracle(x, w, counts, transpose_b):
++    rows = torch.repeat_interleave(torch.arange(w.shape[0], device = x.device), counts.long())
++    b = w.double()[rows].transpose(1, 2) if transpose_b else w.double()[rows]
++    return torch.bmm(x.double().unsqueeze(1), b).squeeze(1)
++
++
++def _device_case(monkeypatch, ggml_type, transpose_b, counts_l, dtype, E = 9, N = 64, K = 256):
++    if gguf_ops.is_rocm_torch():
++        pytest.skip(reason = "ROCm keeps the fused kernel at every row count; the device-window chunks are CUDA only")
++    if not gguf_ops._tensor_core_dot(0):
++        pytest.skip(reason = "the device-window chunks need tensor-core tl.dot (sm80+)")
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    if not mg.triton_grouped_available(torch.device("cuda", 0)):
++        pytest.skip(reason = "Triton grouped GEMM unavailable")
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "1")
++    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "0")
++    torch.manual_seed(0)
++    packed = random_packed(ggml_type, E * N, K, seed = 4, special = False).reshape(E, N, -1).cuda()
++    w = dequantize_reference(packed.cpu(), ggml_type, (E, N, K)).cuda()
++    counts = torch.tensor(counts_l, dtype = torch.int32, device = "cuda")
++    x = (torch.randn(sum(counts_l), K if transpose_b else N, device = "cuda") * 0.5).to(dtype)
++    return x, packed, w, counts, (E, N, K)
++
++
++@cuda
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids = ["bf16", "fp16"])
++@pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
++@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ2_XXS], ids = lambda t: GGML_TYPE_NAMES[int(t)])
++@pytest.mark.parametrize("chunk_experts", [1, 2, 4, 64])
++def test_device_chunks_vs_fp64_and_host_chunks(ggml_type, transpose_b, dtype, chunk_experts, fresh, monkeypatch):
++    if dtype == torch.bfloat16 and torch.cuda.get_device_capability()[0] < 8:
++        pytest.skip(reason = "bf16 tl.dot needs sm80+")
++    counts_l = [5, 0, 37, 1, 0, 130, 2, 0, 19]
++    x, packed, w, counts, shape = _device_case(monkeypatch, ggml_type, transpose_b, counts_l, dtype)
++    monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", chunk_experts * shape[1] * shape[2])
++    seen = []
++    real = gguf_ops._grouped_device_chunks
++    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
++    # No host read of the counts on this path.
++    real_tolist = torch.Tensor.tolist
++    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: (_ for _ in ()).throw(AssertionError("host read")) if t.is_cuda else real_tolist(t))
++    y = gguf_grouped_mm(x, packed, ggml_type, shape, counts, transpose_b = transpose_b)
++    monkeypatch.setattr(torch.Tensor, "tolist", real_tolist)
++    assert seen == [1]
++    ref = _oracle(x, w, counts, transpose_b)
++    stock = _oracle(x.float(), w.to(dtype).float(), counts, transpose_b).to(dtype)
++    err, stock_err = (y.double() - ref).abs(), (stock.double() - ref).abs()
++    assert torch.isfinite(y).all()
++    assert err.mean() <= 1.5 * stock_err.mean() + 1e-6
++    scale = ref.abs().max().item() or 1.0
++    assert err.max() <= stock_err.max() + 2 * torch.finfo(dtype).eps * scale
++    # Negative control: a 2^-7 relative error must fail the mean bound.
++    assert ((y.double() * (1 + 2 ** -7) - ref).abs().mean() > 1.5 * stock_err.mean() + 1e-6)
++    # The host-counts chunks give the same rows within one rounding of the output.
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
++    host = gguf_grouped_mm(x, packed, ggml_type, shape, counts, transpose_b = transpose_b)
++    assert ((y.float() - host.float()).abs() <= 2 * torch.finfo(dtype).eps * host.float().abs() + 1e-6).all()
++
++
++@cuda
++def test_backward_takes_the_device_chunks(fresh, monkeypatch):
++    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
++    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, True, [40, 0, 70, 3, 9, 0, 1, 50, 8], dtype)
++    seen = []
++    real = gguf_ops._grouped_device_chunks
++    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(a[5]) or real(*a, **k))
++    x.requires_grad_()
++    y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
++    g = torch.randn_like(y)
++    y.backward(g)
++    assert seen == [True, False]
++    ref = _oracle(g, w, counts, False)
++    stock = _oracle(g.float(), w.to(dtype).float(), counts, False).to(dtype)
++    assert (x.grad.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-6
++
++
++@cuda
++def test_launch_failure_falls_back_and_latches(fresh, monkeypatch):
++    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
++    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, True, [12, 0, 30, 1, 9, 0, 1, 5, 8], dtype)
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++
++    def boom(*a, **k):
++        raise RuntimeError("synthetic launch failure")
++    monkeypatch.setattr(mg, "grouped_gemm", boom)
++    monkeypatch.setattr(gguf_ops, "_WARNED", set())
++    with warnings.catch_warnings(record = True) as caught:
++        warnings.simplefilter("always")
++        y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
++    assert any("device-side chunks" in str(c.message) for c in caught)
++    assert 0 in gguf_ops._DEVICE_CHUNKS_FAILED
++    ref = _oracle(x, w, counts, True)
++    stock = _oracle(x.float(), w.to(dtype).float(), counts, True).to(dtype)
++    assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-6
++
++
++@cuda
++def test_oom_is_not_swallowed(fresh, monkeypatch):
++    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
++    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, True, [12, 0, 30, 1, 9, 0, 1, 5, 8], dtype)
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++
++    def oom(*a, **k):
++        raise torch.OutOfMemoryError("synthetic")
++    monkeypatch.setattr(mg, "grouped_gemm", oom)
++    with pytest.raises(torch.OutOfMemoryError):
++        gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
++    assert 0 not in gguf_ops._DEVICE_CHUNKS_FAILED
++
++
++@pytest.mark.parametrize("cap, want", [((8, 0), (48, 8, 48, 24)), ((8, 9), (112, 80, 128, 96)), ((8, 6), None), ((12, 0), None),
++                                       ((9, 0), None), ((7, 5), None)])
++def test_device_chunk_row_caps(cap, want, monkeypatch):
++    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
++    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
++    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
++    types = (T.Q4_K, T.Q2_K, T.Q6_K, T.Q8_0, T.Q5_1, T.IQ4_NL, T.IQ2_XXS, T.IQ4_XS, T.IQ1_M)
++    got = [gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), t) for t in types]
++    assert got == ([None] * 9 if want is None else [want[0], want[0], want[1], want[2], want[2], want[2], want[3], want[3], want[3]])
++    # UNSLOTH_GGUF_GROUPED_MAX_ROWS and ROCm keep their own caps.
++    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
++    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "512")
++    assert gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), T.Q4_K) is None
++    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
++    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
++    assert gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), T.Q4_K) is None
++
++
++@cuda
++@pytest.mark.parametrize("cap, device_cap", [(6, 2), (2, 6)], ids = ["device_cap_lower", "device_cap_higher"])
++def test_device_chunk_row_cap_routing(cap, device_cap, fresh, monkeypatch):
++    if not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16), T.Q4_K) or gguf_ops._fma_dot(torch.device("cuda")):
++        pytest.skip(reason = "no fused tile kernel cutoff on this device")
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "1")
++    if not gguf_ops._device_chunks_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16)):
++        pytest.skip(reason = "device-side chunks unavailable here")
++    monkeypatch.setattr(gguf_ops, "_grouped_row_cap", lambda device, ggml_type: cap)
++    monkeypatch.setattr(gguf_ops, "_device_chunk_row_cap", lambda device, ggml_type: device_cap)
++    paths = []
++    real_mm, real_dev = gguf_ops._mm_launch, gguf_ops._grouped_device_chunks
++    monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: paths.append("fused") or real_mm(*a, **k))
++    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: paths.append("device") or real_dev(*a, **k))
++    E, N, K = 4, 64, 256
++    packed = random_packed(T.Q4_K, E * N, K, seed = 5, special = False).reshape(E, N, -1).cuda()
++    counts = torch.tensor([4, 3, 5, 4], dtype = torch.int32, device = "cuda")
++    x = (torch.randn(16, K, device = "cuda") * 0.1).bfloat16()
++    # 4 rows per expert, between the two caps: the device cap decides while the device path is on, the fused cap when off.
++    gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = True)
++    assert paths == (["device"] if device_cap < cap else ["fused"])
++    paths.clear()
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
++    gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = True)
++    assert paths == (["fused"] if cap > 4 else [])
+diff --git a/tests/test_gguf_grouped_mm_out.py b/tests/test_gguf_grouped_mm_out.py
+index a54902edc..96cbfb0ba 100644
+--- a/tests/test_gguf_grouped_mm_out.py
++++ b/tests/test_gguf_grouped_mm_out.py
+@@ -123,8 +123,9 @@ def test_mm_out_default_is_pre_sm80_cuda_only(setting, cap, want, monkeypatch):
+ @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K, T.Q8_0], ids = lambda t: GGML_TYPE_NAMES[int(t)])
+ @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
+ def test_mm_out_cuda_bitwise_vs_indexed_loop(ggml_type, transpose_b, monkeypatch):
+-    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch kernels.
++    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch / device-window kernels.
+     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
+     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
+     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+     E, N, K = 16, 64, 512
+diff --git a/tests/test_gguf_grouped_row_cutoff.py b/tests/test_gguf_grouped_row_cutoff.py
+index a3a2ce2c5..2716c428f 100644
+--- a/tests/test_gguf_grouped_row_cutoff.py
++++ b/tests/test_gguf_grouped_row_cutoff.py
+@@ -81,6 +81,8 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
+     if gguf_ops._fma_dot(torch.device("cuda")) or not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16), ggml_type):
+         pytest.skip(reason = "below sm80 grouped calls take the fused kernel only under graph capture, so no cutoff to route")
+     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "4")
++    # The host-counts chunks (sm120 would take the device-window chunks, covered in test_gguf_grouped_device_chunks).
++    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
+     launches, chunks = [], []
+     real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
+     monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: launches.append(a[12]) or real_mm(*a, **k))
+diff --git a/unsloth_zoo/gguf_kernels/ops.py b/unsloth_zoo/gguf_kernels/ops.py
+index d8973da24..41c841666 100644
+--- a/unsloth_zoo/gguf_kernels/ops.py
++++ b/unsloth_zoo/gguf_kernels/ops.py
+@@ -774,8 +774,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
+     if fused and _fma_dot(x.device):
+         fused = _no_host_sync(x.device)
+-    elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
+-        fused = False
++    elif fused and not _no_host_sync(x.device):
++        cap = _grouped_row_cap(x.device, ggml_type)
++        device_cap = _device_chunk_row_cap(x.device, ggml_type)
++        if device_cap is not None and min(cap, device_cap) * E < M <= max(cap, device_cap) * E and _device_chunks_ok(x):
++            cap = device_cap
++        fused = M <= cap * E
+     if fused:
+         try:
+             with torch.cuda.device(x.device):
+@@ -787,6 +791,16 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+             _warn_fallback("grouped GEMM", err)
+     per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
+     packed = packed.reshape(E, N, -1)
++    # A capture keeps its own branch below (the Triton grouped GEMM self-checks on first use, which a capture forbids).
++    if not _no_host_sync(x.device) and _device_chunks_ok(x):
++        try:
++            with torch.cuda.device(x.device):
++                return _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per)
++        except Exception as err:
++            if not _launch_ok(err):
++                raise
++            _DEVICE_CHUNKS_FAILED.add(x.device.index)
++            _warn_fallback("grouped GEMM over device-side chunks", err)
+     if _no_host_sync(x.device):
+         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
+         ends = torch.cumsum(counts.to(torch.int64), 0)
+@@ -822,6 +836,85 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+ 
+ 
+ _GROUPED_TORCH_MM_FAILED = set()
++# Above the fused row cap: decode fixed expert chunks and run Unsloth's Triton grouped GEMM over each chunk's expert window,
++# the rows found on the device from counts: no counts.tolist() host sync, no per-chunk index upload, no torch._grouped_mm
++# (on sm_120 a bf16 per-expert mm loop that syncs on the offsets). UNSLOTH_GGUF_GROUPED_DEVICE: auto = the archs below,
++# 1 = any CUDA device with tensor-core tl.dot whose Triton grouped GEMM self-checks, 0 = the host-counts chunk loop.
++# Qwen4-35B-A3B expert shapes (E 256), 8 to 1024 rows per expert, device / host-counts time per call: A100 0.43-0.72,
++# L4 0.68-0.97 (A/A 0.89-1.10). sm86 / sm87 are unmeasured; sm90 / sm100 keep torch's native grouped GEMM, below sm80
++# the mm loop (Triton has no MMA there), ROCm the fused kernel.
++_DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
++_DEVICE_CHUNKS_FAILED = set()
++_DEVICE_CHUNKS_DEFAULT = {}
++GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
++# Fused row caps (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants) while the device-side chunks take the
++# calls above them: they beat the host-counts loop, so the crossover against the fused tile kernel moves. Training-weighted
++# (2 x fwd + dX) crossovers at Qwen3-30B-A3B and Qwen4-35B-A3B expert shapes, 16 to 256 rows per expert: A100 Q4_K 48-56,
++# Q5_K 40-48, Q8_0 56, IQ4_XS 24-40, IQ2_XXS and Q6_K under 16; L4 Q4_K / Q5_K / IQ4_XS / IQ2_XXS 96-112, Q6_K 80-96,
++# Q8_0 128, IQ4_XS / IQ2_XXS (i-quant class) 96-112. An arch without an entry (or UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
++_GROUPED_CAP_DEVICE = {(8, 0): (48, 8, 48, 24), (8, 9): (112, 80, 128, 96)}
++_I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
++_DEVICE_CHUNK_ROW_CAPS = {}
++
++
++def _device_chunk_row_cap(device, ggml_type):
++    if _GROUPED_MAX_ROWS_ENV or is_rocm_torch():
++        return None
++    key = (device.index or 0, ggml_type)
++    if key not in _DEVICE_CHUNK_ROW_CAPS:
++        caps = _GROUPED_CAP_DEVICE.get(tuple(torch.cuda.get_device_capability(key[0])))
++        if caps is not None:
++            caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
++                    caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
++        _DEVICE_CHUNK_ROW_CAPS[key] = caps
++    return _DEVICE_CHUNK_ROW_CAPS[key]
++
++
++def _device_chunks_ok(x):
++    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or is_rocm_torch():
++        return False
++    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_DEVICE", "auto").strip().lower()
++    if mode in ("0", "false", "no", "off") or not _env_on("UNSLOTH_GGUF_TRITON"):
++        return False
++    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
++    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index):
++        return False
++    if mode not in ("1", "true", "yes", "on"):
++        on = _DEVICE_CHUNKS_DEFAULT.get(index)
++        if on is None:
++            cap = tuple(torch.cuda.get_device_capability(index))
++            on = _DEVICE_CHUNKS_DEFAULT[index] = cap[0] == 12 or cap in _DEVICE_CHUNK_ARCHS
++        if not on:
++            return False
++    try:
++        from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    except Exception:
++        return False
++    return mg.triton_grouped_available(x.device)
++
++
++def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
++    """Chunked fallback without host reads: experts [e0, e1) decode together and one Triton grouped GEMM writes their
++    rows, found on the device from ``counts`` (every other row is left alone). Empty experts in a chunk still decode."""
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    E, N, K = shape
++    inner, outer = (K, N) if trans_b else (N, K)
++    M = x.shape[0]
++    x = x.contiguous()
++    counts = counts.to(torch.int32).contiguous()
++    # Tiles for the whole call's rows per expert, so every window launches the same kernel.
++    config = mg.generic_gemm_config(M, E, outer, inner, x.device, x.dtype)
++    for e0 in range(0, E, per):
++        e1 = min(E, e0 + per)
++        w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
++        # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
++        mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
++                        config = config, backend = "triton")
++        GROUPED_DEVICE_CHUNK_STATS["chunks"] += 1
++        # Free before the next decode allocates, else two chunks are alive at once.
++        del w
++    GROUPED_DEVICE_CHUNK_STATS["calls"] += 1
++    return out
+ 
+ 
+ def _expert_index(experts, device):

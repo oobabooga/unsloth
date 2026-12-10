@@ -3560,6 +3560,89 @@ def test_scan_1208_fixes() -> None:
     check("#2 queue_position follows the lane order", q.queue_position(sweep, "other") == 1)
 
 
+
+def test_scan_1209_fixes() -> None:
+    print("\nscan 1209: per-runner failure tally flags only outliers; a patch that misses its base is refused early")
+    q = _load(ROOT / "push_queue.py")
+    check("#1 ephemeral runner names key on host / host-device",
+          q.runner_key("ephemeral-devlab-x2-la03-s05-d02-148618592470") == "la03-s05"
+          and q.runner_key("ephemeral-devlab-x2-la03-s05-d02-148618592470", "device") == "la03-s05-d02"
+          and q.runner_key("my-box") == "my-box")
+    win, lin = ["self-hosted", "Windows", "strix-halo", "devlab-dispatch"], ["self-hosted", "Linux", "strix-halo"]
+
+    def jobs(host, os_labels, ok, bad, cancelled = 0):
+        out = [{"run_id": i, "runner_name": f"ephemeral-devlab-x2-{host}-d01-14800000{i:04d}", "labels": os_labels,
+                "conclusion": "success"} for i in range(ok)]
+        out += [{"run_id": 900 + i, "runner_name": f"ephemeral-devlab-x2-{host}-d02-14800001{i:04d}",
+                 "labels": os_labels, "conclusion": "failure"} for i in range(bad)]
+        out += [{"run_id": 950, "runner_name": "", "labels": os_labels, "conclusion": "cancelled"}] * cancelled
+        return out
+
+    # 2026-12-09 shape: two Windows hosts both failing ~70% (harness, not runner); Linux hosts green
+    seen = jobs("la03-s02", win, 4, 11) + jobs("la03-s05", win, 9, 17, cancelled = 3) + jobs("la03-s01", lin, 15, 0)
+    tal = q.runner_tally(seen)
+    check("#1 tally counts verdicts only, per OS and host",
+          tal[("windows", "la03-s05")]["total"] == 26 and tal[("windows", "la03-s05")]["failed"] == 17
+          and tal[("linux", "la03-s01")]["failed"] == 0, str(tal)[:300])
+    check("#1 a pool-wide failure rate flags nobody", q.flag_runners(tal) == [], str(q.flag_runners(tal)))
+    bad = jobs("la03-s01", win, 8, 2) + jobs("la03-s02", win, 9, 1) + jobs("la03-s03", win, 7, 2) \
+        + jobs("la03-s05", win, 2, 10) + jobs("la03-s04", lin, 1, 9)
+    fl = q.flag_runners(q.runner_tally(bad))
+    check("#1 a host far above its same-OS peers is flagged; Linux is not judged against Windows",
+          [(f["os"], f["runner"]) for f in fl] == [("windows", "la03-s05")] and fl[0]["peer_median"] == 0.2, str(fl))
+    check("#1 a lone host (no peers) and a thin sample are never flagged",
+          q.flag_runners(q.runner_tally(jobs("x-s1", win, 0, 9))) == []
+          and q.flag_runners(q.runner_tally(jobs("a-s1", win, 1, 3) + jobs("a-s2", win, 9, 0)
+                                            + jobs("a-s3", win, 9, 0))) == [])
+    msg = q.admin_action(fl[0])
+    check("#1 the flag names the admin action and why the workflow cannot do it",
+          "la03-s05" in msg and "runs-on" in msg and "drain host" in msg and "strix-halo" in msg, msg)
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "jobs.json"
+        f.write_text(json.dumps({"jobs": bad}), encoding = "utf-8")
+        r = subprocess.run([sys.executable, str(ROOT / "push_queue.py"), "runners", "--jobs-json", str(f)],
+                           capture_output = True, text = True, env = dict(os.environ, AMD_CI_QUEUE_DIR = td))
+        check("#1 `runners --jobs-json` tallies offline, exits 1 on a flag and caches nothing",
+              r.returncode == 1 and "FLAGGED la03-s05" in r.stdout and not (Path(td) / "runners.json").exists(),
+              r.stdout[-400:] + r.stderr[-300:])
+        (Path(td) / "runners.json").write_text(json.dumps(q.runner_report(bad)), encoding = "utf-8")
+        r = subprocess.run([sys.executable, str(ROOT / "push_queue.py"), "status"], capture_output = True, text = True,
+                           env = dict(os.environ, AMD_CI_QUEUE_DIR = td))
+        check("#1 status shows the cached flag (no network)", "RUNNER FLAGGED" in r.stdout and "la03-s05" in r.stdout,
+              r.stdout[-400:] + r.stderr[-300:])
+
+        sc = _load(ROOT / "scaffold.py")
+        def g(d, *a):
+            return subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd = d,
+                                  capture_output = True, text = True, check = True).stdout.strip()
+
+        up = Path(td) / "up"
+        up.mkdir()
+        g(up, "init", "-q", "-b", "main")
+        (up / "f").write_text("a\n", encoding = "utf-8")
+        g(up, "add", "f")
+        g(up, "commit", "-q", "-m", "c")
+        sha = g(up, "rev-parse", "HEAD")
+        good, miss = Path(td) / "fix.diff", Path(td) / "miss.diff"
+        good.write_text("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n", encoding = "utf-8")
+        miss.write_text("--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+b\n", encoding = "utf-8")
+        before = g(up, "status", "--porcelain")
+        check("#2 a patch that applies at its base passes", sc.patch_applies_locally(good, sha, [up])[0] == "ok")
+        st, det = sc.patch_applies_locally(miss, sha, [up])
+        check("#2 a patch made against another base fails (Resolve states, run 48351450713)",
+              st == "fail" and "g" in det, det)
+        check("#2 an unknown base is a skip, not a verdict",
+              sc.patch_applies_locally(good, "b" * 40, [up])[0] == "skip"
+              and sc.patch_applies_locally(good, sha, [Path(td) / "nope"])[0] == "skip")
+        check("#2 the check leaves the clone untouched", g(up, "status", "--porcelain") == before
+              and (up / "f").read_text(encoding = "utf-8") == "a\n")
+        r = subprocess.run([sys.executable, str(ROOT / "scaffold.py"), "--pr", "1", "--no-suites", "--out",
+                            str(Path(td) / "o"), "--patch", str(miss), "--patch-base", sha],
+                           capture_output = True, text = True, env = dict(os.environ, AMD_CI_PATCH_CHECK_REPO = str(up)))
+        check("#2 scaffold refuses it before writing the branch",
+              r.returncode != 0 and "does not apply" in r.stderr and not (Path(td) / "o").exists(), r.stderr[-300:])
+
+
 def main() -> int:
     print("AMD CI selftest")
     test_void_rule()
@@ -3616,7 +3699,7 @@ def main() -> int:
                test_import_audit_sees_the_probes_real_imports, test_review_1118_round2,
                test_audit_hook_survives_os_exit_and_chains_once, test_review_1118_final,
                test_transcript_fixes_1205, test_transcript_fixes_1205b, test_transcript_fixes_1206,
-               test_cancel_403_is_final, test_scan_1208_fixes):
+               test_cancel_403_is_final, test_scan_1208_fixes, test_scan_1209_fixes):
         _guarded(fn)
     print()
     if FAILURES:

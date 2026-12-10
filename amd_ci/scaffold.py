@@ -23,11 +23,13 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import shlex
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -442,6 +444,13 @@ def validate(args) -> None:
         raise SystemExit(f"--patch {args.patch.name!r}: file name may only use letters, digits and ._+-")
     if not re.fullmatch(r"[A-Za-z0-9_.:/@+-]+", str(args.repo)):
         raise SystemExit(f"--repo {args.repo!r}: unexpected characters")
+    if args.patch:
+        status, detail = patch_applies_locally(args.patch, args.patch_base)
+        if status == "fail":
+            raise SystemExit(f"--patch {args.patch.name} does not apply at --patch-base {args.patch_base[:12]} "
+                             f"(checked in {detail.splitlines()[0]}); the runner's Resolve states step would fail "
+                             f"the same way. Regenerate the diff against that commit.\n" + "\n".join(detail.splitlines()[1:6]))
+        print(f"patch check: {status} ({detail.splitlines()[0] if detail else ''})", file = sys.stderr)
 
     # The Linux-template flags name jobs and mechanisms the Windows template does
     # not have. Refusing is deliberate: accepting and ignoring them is how
@@ -1012,6 +1021,41 @@ def _rerun_target(out: Path, branch_arg: str | None) -> tuple[str, int]:
                          f"this tool did not write")
     return branch, int(old.get("attempt") or 1) + 1
 
+
+
+def patch_check_repos() -> list[Path]:
+    """Local clones that may hold a --patch-base: AMD_CI_PATCH_CHECK_REPO (os.pathsep list), then
+    $WORKSPACE/unsloth and this checkout's sibling unsloth clone."""
+    out = [Path(x) for x in os.environ.get("AMD_CI_PATCH_CHECK_REPO", "").split(os.pathsep) if x]
+    if os.environ.get("WORKSPACE"):
+        out.append(Path(os.environ["WORKSPACE"]) / "unsloth")
+    out.append(Path(__file__).resolve().parents[2] / "unsloth")
+    return out
+
+
+def patch_applies_locally(patch: Path, base: str, repos: list | None = None) -> tuple[str, str]:
+    """("ok" | "fail" | "skip", detail): `git apply --cached --check` of the patch against `base`'s tree in a
+    throwaway index of the first local clone that has the commit (no checkout, no change to that clone). The runner
+    applies it with `git apply --index` at the same commit, so a "fail" here is the Resolve states failure of
+    2026-12-09 (run 48351450713: "does not exist in index") caught before the push. "skip": no clone has `base`."""
+    for repo in repos if repos is not None else patch_check_repos():
+        if not (Path(repo) / ".git").exists():
+            continue
+        has = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"], capture_output = True)
+        if has.returncode != 0:
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(td) / "index")}
+            rt = subprocess.run(["git", "-C", str(repo), "read-tree", base], env = env, capture_output = True,
+                                text = True)
+            if rt.returncode != 0:
+                return "skip", f"{repo}: read-tree failed: {rt.stderr.strip()[-200:]}"
+            ap = subprocess.run(["git", "-C", str(repo), "apply", "--cached", "--check", str(Path(patch).resolve())],
+                                env = env, capture_output = True, text = True, errors = "replace")
+        if ap.returncode != 0:
+            return "fail", f"{repo}\n{ap.stderr.strip()}"
+        return "ok", str(repo)
+    return "skip", "no local clone holds that commit (set AMD_CI_PATCH_CHECK_REPO to check before pushing)"
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)

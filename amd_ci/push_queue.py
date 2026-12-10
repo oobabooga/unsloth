@@ -26,7 +26,8 @@ so sessions pushing at once evict each other's queued measurements. This queue s
   python amd_ci/push_queue.py submit ... --no-wait                          # enqueue and return at once
   python amd_ci/push_queue.py wait <ticket id|branch> [--until pushed|done] # block on a queued ticket
   python amd_ci/push_queue.py tick                                          # one dispatch pass
-  python amd_ci/push_queue.py status
+  python amd_ci/push_queue.py status                                        # + runners flagged by the last tally
+  python amd_ci/push_queue.py runners [--hours 24] [--name RE] [--level host|device]  # per-runner failure tally
   python amd_ci/push_queue.py cancel <ticket id|branch> [--force]          # withdraw a ticket, cancel its run
 
 `submit --no-wait` returns right after the ticket is recorded (well under a 300 s tool limit): a detached
@@ -1318,6 +1319,8 @@ def cmd_status(_a) -> int:
     print(f"queue dir {queue_dir()}  live {len(live)}  done (7 d) {len(tickets) - len(live)}")
     if off:
         print(unavailable_line(off))
+    for line in runner_status_lines():
+        print(line)
     for key, e in sorted((state.get("cancel_pending") or {}).items()):
         print(f"  cancel-pending {e.get('branch')} run={e.get('run_id')} attempts={e.get('attempts', 0)}: "
               f"{str(e.get('last_error') or '')[-160:]}")
@@ -1330,6 +1333,161 @@ def cmd_status(_a) -> int:
             # only while it still matters: a later successful push clears it (push())
             print(f"       last push error ({t.get('push_failures', 0)}/{MAX_PUSH_FAILURES}): {t['last_error'][-160:]}")
     return 0
+
+
+# ---------------------------------------------------------------------------------------------- runner health
+# A runner (host) failing far more often than its peers is worth draining. Runners are ephemeral
+# ("ephemeral-devlab-x2-la03-s05-d02-148618592470": host la03-s05, device d02, one name per job), so the tally
+# keys on the host and the host-device. runs-on only SELECTS by labels and every gfx1151 host carries the same
+# ones ([self-hosted, <OS>, strix-halo, devlab-dispatch]); GitHub has no label negation and no runner-name
+# selector, so a workflow cannot steer around one host: draining it is a runner-admin action (admin_action()).
+RUNNER_WINDOW_H = float(os.environ.get("AMD_CI_RUNNER_WINDOW_H", "24"))
+RUNNER_MIN_JOBS = int(os.environ.get("AMD_CI_RUNNER_MIN_JOBS", "5"))
+RUNNER_RATIO = float(os.environ.get("AMD_CI_RUNNER_RATIO", "2.0"))
+RUNNER_MIN_RATE = float(os.environ.get("AMD_CI_RUNNER_MIN_RATE", "0.3"))
+RUNNER_MAX_RUNS = int(os.environ.get("AMD_CI_RUNNER_MAX_RUNS", "80"))
+RUNNERS_FILE = "runners.json"
+
+
+def runner_key(name: str, level: str = "host") -> str:
+    """'ephemeral-devlab-x2-la03-s05-d02-148618592470' -> 'la03-s05' (host) / 'la03-s05-d02' (device). Names
+    outside that scheme keep their name minus a trailing numeric job id."""
+    n = re.sub(r"^ephemeral-", "", (name or "").strip())
+    n = re.sub(r"^devlab-x\d+-", "", n)
+    n = re.sub(r"-\d{6,}$", "", n)
+    if level == "host":
+        n = re.sub(r"-d\d+$", "", n)
+    return n or "?"
+
+
+def job_os(job: dict) -> str:
+    labels = [str(x).lower() for x in job.get("labels") or []]
+    return "windows" if "windows" in labels else "linux" if "linux" in labels else "other"
+
+
+def runner_tally(jobs: list[dict], level: str = "host") -> dict:
+    """{(os, runner): {"total", "failed", "rate", "runs": [failed run ids]}} over jobs that ran to a verdict
+    (success / failure). Cancelled and skipped jobs say nothing about the runner; a job with no runner_name never
+    reached one."""
+    out: dict = {}
+    for j in jobs:
+        concl, name = j.get("conclusion"), j.get("runner_name")
+        if concl not in ("success", "failure") or not name:
+            continue
+        e = out.setdefault((job_os(j), runner_key(name, level)), {"total": 0, "failed": 0, "runs": []})
+        e["total"] += 1
+        if concl == "failure":
+            e["failed"] += 1
+            if j.get("run_id") is not None:
+                e["runs"].append(j["run_id"])
+    for e in out.values():
+        e["rate"] = e["failed"] / e["total"]
+    return out
+
+
+def _median(xs: list[float]) -> float:
+    xs = sorted(xs)
+    n = len(xs)
+    return 0.0 if not n else xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def flag_runners(tally: dict, min_jobs: int = RUNNER_MIN_JOBS, ratio: float = RUNNER_RATIO,
+                 min_rate: float = RUNNER_MIN_RATE) -> list[dict]:
+    """Runners whose failure rate is >= `ratio` x the median of their PEERS (same OS, each with >= min_jobs) and
+    >= min_rate, on >= min_jobs jobs. Peers exclude the runner itself, so one bad host cannot lift the bar it is
+    judged by; with no peer the runner is never flagged (a pool-wide failure is not a runner fault)."""
+    flagged = []
+    for (os_, name), e in sorted(tally.items()):
+        if e["total"] < min_jobs or e["rate"] < min_rate:
+            continue
+        peers = [p["rate"] for (o, n), p in tally.items() if o == os_ and n != name and p["total"] >= min_jobs]
+        if not peers:
+            continue
+        med = _median(peers)
+        if e["rate"] >= ratio * med:
+            flagged.append({"os": os_, "runner": name, "failed": e["failed"], "total": e["total"],
+                            "rate": round(e["rate"], 3), "peer_median": round(med, 3), "runs": e["runs"][-5:]})
+    return flagged
+
+
+def admin_action(f: dict) -> str:
+    return (f"{f['runner']} ({f['os']}) fails {f['failed']}/{f['total']} jobs ({f['rate']:.0%}) vs peer median "
+            f"{f['peer_median']:.0%}. A workflow cannot avoid it: runs-on selects by labels only, with no negation "
+            f"and no runner name, and every gfx1151 host carries [self-hosted, {f['os'].capitalize()}, strix-halo, "
+            f"devlab-dispatch]. Runner admin: drain host {f['runner']} (stop the devlab-dispatch spawner there, or "
+            f"register its runners without the 'strix-halo' label) until it is repaired; then rerun "
+            f"`push_queue.py runners`. Failing runs: {', '.join(map(str, f['runs']))}")
+
+
+def format_tally(tally: dict) -> list[str]:
+    rows = []
+    for (os_, name), e in sorted(tally.items(), key = lambda kv: (kv[0][0], -kv[1]["rate"], kv[0][1])):
+        rows.append(f"  {os_:<7} {name:<20} failed {e['failed']:>3}/{e['total']:<3} ({e['rate']:.0%})")
+    return rows
+
+
+def fetch_runner_jobs(hours: float = RUNNER_WINDOW_H, max_runs: int = RUNNER_MAX_RUNS,
+                      name_re: str = "") -> list[dict]:
+    """Jobs (with run_id, runner_name, labels, conclusion) of the fork's completed amd-ci-* runs created in the last
+    `hours`, newest first, at most `max_runs` runs (one jobs call per run). name_re filters on the run name."""
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+    runs = _gh_json(["run", "list", "-R", HOST_REPO, "-L", "1000", "--status", "completed",
+                     "--json", "databaseId,name,headBranch,createdAt,conclusion"]) or []
+    pat = re.compile(name_re) if name_re else None
+    runs = [r for r in runs if (r.get("createdAt") or "") >= since and str(r.get("headBranch", "")).startswith("amd-ci")
+            and r.get("conclusion") in ("success", "failure") and (pat is None or pat.search(r.get("name") or ""))]
+    jobs: list[dict] = []
+    for r in runs[:max_runs]:
+        got = _gh_json(["api", f"repos/{HOST_REPO}/actions/runs/{r['databaseId']}/jobs?per_page=100"])
+        for j in (got or {}).get("jobs") or []:
+            jobs.append({k: j.get(k) for k in ("run_id", "name", "runner_name", "labels", "conclusion")})
+    return jobs
+
+
+def runner_report(jobs: list[dict], level: str = "host") -> dict:
+    tally = runner_tally(jobs, level)
+    return {"checked": time.time(), "level": level, "jobs": len(jobs),
+            "tally": [{"os": o, "runner": n, **{k: v for k, v in e.items() if k != "runs"}}
+                      for (o, n), e in sorted(tally.items())],
+            "flagged": flag_runners(tally)}
+
+
+def cmd_runners(a) -> int:
+    """Per-runner failure tally over recent amd-ci runs; flags outliers and prints the admin action. Writes
+    runners.json in the queue dir, which `status` reads (status itself makes no GitHub call for it)."""
+    if a.jobs_json:
+        jobs = json.loads(Path(a.jobs_json).read_text(encoding = "utf-8"))
+        jobs = jobs.get("jobs", jobs) if isinstance(jobs, dict) else jobs
+    else:
+        jobs = fetch_runner_jobs(a.hours, a.max_runs, a.name)
+    rep = runner_report(jobs, a.level)
+    print(f"runner tally ({a.level}) over {len(jobs)} jobs"
+          + ("" if a.jobs_json else f" of the last {a.hours:g} h (<= {a.max_runs} runs)"))
+    for row in format_tally(runner_tally(jobs, a.level)):
+        print(row)
+    for f in rep["flagged"]:
+        print("FLAGGED " + admin_action(f))
+    if not rep["flagged"]:
+        print(f"no runner flagged (rule: >= {RUNNER_RATIO:g}x the peer median, >= {RUNNER_MIN_RATE:.0%}, "
+              f">= {RUNNER_MIN_JOBS} jobs)")
+    if not a.jobs_json:
+        try:
+            (queue_dir() / RUNNERS_FILE).write_text(json.dumps(rep, indent = 1), encoding = "utf-8")
+        except (OSError, QueueUnavailable) as e:
+            print(f"(not cached: {e})", file = sys.stderr)
+    return 1 if rep["flagged"] else 0
+
+
+def runner_status_lines(max_age_h: float = 48.0) -> list[str]:
+    """The flagged runners of the last `runners` pass, for `status` (no network)."""
+    try:
+        rep = json.loads((queue_dir() / RUNNERS_FILE).read_text(encoding = "utf-8"))
+    except (OSError, ValueError, QueueUnavailable):
+        return []
+    age_h = (time.time() - float(rep.get("checked") or 0)) / 3600
+    if age_h > max_age_h:
+        return []
+    return [f"  RUNNER FLAGGED ({age_h:.1f} h old tally): {admin_action(f)}" for f in rep.get("flagged") or []]
 
 
 def find_ticket(tickets: list[dict], key: str) -> list[dict]:
@@ -1476,6 +1634,13 @@ def main() -> int:
     t = sub.add_parser("tick")
     t.add_argument("--max-shared", type = int, default = None)
     sub.add_parser("status")
+    r = sub.add_parser("runners", help = "per-runner failure tally of recent amd-ci runs; flags outliers (exit 1) "
+                                         "and names the runner-admin action (a workflow cannot exclude a runner)")
+    r.add_argument("--hours", type = float, default = RUNNER_WINDOW_H)
+    r.add_argument("--max-runs", type = int, default = RUNNER_MAX_RUNS, help = "one jobs API call per run")
+    r.add_argument("--name", default = "", help = "regex on the run name, e.g. 'Windows.*diffusion_bench'")
+    r.add_argument("--level", choices = ("host", "device"), default = "host")
+    r.add_argument("--jobs-json", default = None, help = "tally this saved job list (offline) instead of GitHub")
     c = sub.add_parser("cancel", help = "withdraw a queued / pushed / running ticket and cancel its run")
     c.add_argument("ticket", help = "ticket id (or a 4+ character prefix) or branch, from `status`")
     c.add_argument("--force", action = "store_true", help = "cancel another user's ticket")
@@ -1490,6 +1655,8 @@ def main() -> int:
             return cmd_cancel(a)
         if a.cmd == "wait":
             return cmd_wait(a)
+        if a.cmd == "runners":
+            return cmd_runners(a)
         return cmd_status(a)
     except QueueUnavailable as e:
         print(f"push_queue: {e}. Queued tickets stay as they are; fix the queue dir (or set AMD_CI_QUEUE_DIR) "
