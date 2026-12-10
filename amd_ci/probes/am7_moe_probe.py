@@ -64,6 +64,16 @@ def main() -> int:
     obs: dict = {"state": args.state, "checkout": args.checkout}
     obs["git_head"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd = args.checkout,
                                      capture_output = True, text = True).stdout.strip()
+    # bitsandbytes is not part of the zoo venv: install it once (the first state), under the job's torch pin
+    # (PIP_CONSTRAINT), so both states run the same bnb build.
+    chk = subprocess.run([args.python, "-c", "import bitsandbytes, sys; sys.stdout.write(bitsandbytes.__version__)"],
+                         capture_output = True, text = True)
+    if chk.returncode != 0:
+        inst = subprocess.run([args.python, "-m", "pip", "install", "-q", "bitsandbytes"], capture_output = True, text = True)
+        obs["bnb_install"] = {"rc": inst.returncode, "tail": (inst.stdout + inst.stderr)[-1500:]}
+        chk = subprocess.run([args.python, "-c", "import bitsandbytes, sys; sys.stdout.write(bitsandbytes.__version__)"],
+                             capture_output = True, text = True)
+    obs["bnb_version"] = chk.stdout.strip() if chk.returncode == 0 else f"unavailable: {chk.stderr[-400:]}"
     obs["train"] = {}
     for case in args.cases.split(","):
         obs["train"][case] = run_case(args.checkout, case, out_dir, args.state, args.python, 1200)
