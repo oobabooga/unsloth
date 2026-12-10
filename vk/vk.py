@@ -22,13 +22,17 @@ MODELS = {  # name: (repo, rev, [(file, size)], extra args)
     "q4": ("Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
            [("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144),
             ("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240)]),
+    "q4x": ("Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            [("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464),
+             ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240)]),
+    "q36": ("Qwen3.6-35B-A3B-GGUF", "a483e9e6cbd595906af30beda3187c2663a1118c", [("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", 22360456160)]),
     "gem": ("gemma-4-26B-A4B-it-GGUF", "c099eb48e663fd284577b04978a94ffccb261841", [("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17010980576)]),
     "fn": ("Qwen3.8-Flash-Next-GGUF", "f5d175de2cf7f720d45d6064019a81fcf056e986",
            [("UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf", 10946618),
             ("UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00002-of-00003.gguf", 37568095648),
             ("UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf", 28800138432)]),
 }
-ORDER = ["q4", "q38", "ink", "gem", "fn"]
+ORDER = ["q4", "q4x", "q36", "q38", "ink", "gem", "fn"]
 LOGL = []
 
 
@@ -412,7 +416,8 @@ def summarize(OUT, arms):
 
 
 def runp(ns):
-    W = ns.work; OUT = os.path.join(W, "out")
+    W = ns.work; OUT = os.path.join(W, "out" + ("_" + ns.tag if ns.tag else ""))
+    os.makedirs(OUT, exist_ok=True)
     bins = json.load(open(os.path.join(W, "bins.json"), encoding="utf-8"))
     arms = [a for a in ns.arms.split(",") if a == "b2" or a in bins]
     models = [m for m in ns.models.split(",") if m]
@@ -448,14 +453,15 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--arms", default="base,k,g,kg")
     ap.add_argument("--models", default=",".join(ORDER))
-    ap.add_argument("--kld-models", default=",".join(ORDER))
+    ap.add_argument("--kld-models", default="q4,q4x,q36,q38")
     ap.add_argument("--phases", default="ops,md5,kld,bench")
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--tag", default="")
     ns = ap.parse_args()
     if ns.cmd == "prep":
         prep(ns)
     elif ns.cmd == "summ":
-        summarize(os.path.join(ns.work, "out"), ns.arms.split(","))
+        summarize(os.path.join(ns.work, "out" + ("_" + ns.tag if ns.tag else "")), ns.arms.split(","))
     else:
         runp(ns)
 
