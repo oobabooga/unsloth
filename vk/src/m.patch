@@ -1,0 +1,2169 @@
+From 6b9bfd3527df31256f5203fb0ef707964ba83cc9 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 10 Dec 2026 14:34:01 -0800
+Subject: [PATCH] vulkan : fused MoE expert kernels
+
+Decode with routed experts ran the gate and up mat-vec-id, the GLU, the
+down mat-vec-id and the weighted expert sum as separate dispatches. Add
+mul_mat_vec_moe.comp, which fuses gate+up(+GLU) for the routed experts
+and the shared expert and fuses the down projection with the weighted
+sum over the expert slots, for every type that has a dequantize4 kernel.
+graph_optimize keeps a fused chain together. The unary ops move to
+unary_ops.glsl so the fused kernel can apply the activation.
+
+Not bit-exact (the expert sum is reordered); KLD vs the unfused path is
+at the run-to-run floor. GGML_VK_DISABLE_MOE_FUSION=1 keeps the unfused
+path.
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  22 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  43 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 633 +++++++++++++++++-
+ .../vulkan-shaders/dequant_funcs.glsl         |  59 +-
+ .../vulkan-shaders/mul_mat_vec_moe.comp       | 271 ++++++++
+ .../vulkan-shaders/mul_mat_vec_moe_dot.glsl   | 154 +++++
+ .../src/ggml-vulkan/vulkan-shaders/unary.comp | 131 +---
+ .../ggml-vulkan/vulkan-shaders/unary_ops.glsl | 140 ++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   5 +
+ tests/test-backend-ops.cpp                    | 325 ++++++---
+ 10 files changed, 1550 insertions(+), 233 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe_dot.glsl
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 7c61cdf04c1f..0a656898839b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -823,6 +823,28 @@ struct vk_op_gated_delta_net_push_constants {
+     uint32_t spg1, spg2, spg3;
+ };
+ 
++// mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
++struct vk_op_moe_vec_push_constants {
++    uint32_t a_offset0;
++    uint32_t a_offset1;
++    uint32_t bias_offset0;  // the bias and scale offsets are UINT32_MAX if the tensor is absent
++    uint32_t bias_offset1;
++    uint32_t scale_offset0;
++    uint32_t scale_offset1;
++    uint32_t nb02;          // 0 for a dense MUL_MAT
++    uint32_t M;
++    uint32_t nei0;
++    uint32_t nb11;          // 0 if the expert slots share one input row
++    uint32_t nb12;
++    uint32_t nbi1;
++    uint32_t bias_stride;
++    uint32_t scale_stride;  // 0 if the experts share one weight scale
++    uint32_t scale_row;     // 1 if each row has its own weight scale
++    float alpha;
++    float limit;
++};
++static_assert(sizeof(vk_op_moe_vec_push_constants) <= 128, "sizeof(vk_op_moe_vec_push_constants) must be <= 128");
++
+ struct vk_op_ssm_scan_push_constants {
+     uint32_t nb02, nb03, nb12, nb13;
+     uint32_t nb21, nb22, nb31;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 7c052a676e36..a1eec7b4683b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -193,6 +193,47 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
+ 
+ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
+ 
++// mul_mat_vec_moe.comp
++struct vk_moe_vec_key {
++    ggml_type type;
++    uint32_t K;
++    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
++    int32_t glu;        // >= 0 for MOE_GATE_UP
++    bool bias;
++    uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
++
++    bool operator<(const vk_moe_vec_key & o) const {
++        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
++    }
++};
++
++// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
++enum vk_moe_fusion {
++    VK_MOE_NONE,
++    VK_MOE_GATE_UP,
++    VK_MOE_DOWN_SUM,
++};
++
++// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
++// variable number of nodes, see vk_moe_down_sum.
++static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
++static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
++static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_edges {
++    { 2, 0, 0 }, // glu->src[0] == gate
++    { 2, 1, 1 }, // glu->src[1] == up
++};
++
++// with the experts' biases (gpt-oss)
++static constexpr std::initializer_list<ggml_op> moe_gate_up_bias_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
++                                                                           GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
++                                                                           GGML_OP_GLU };
++static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edges {
++    { 1, 0, 0 }, // gate's add_id->src[0] == gate
++    { 3, 0, 2 }, // up's add_id->src[0]   == up
++    { 4, 0, 1 }, // glu->src[0]           == gate's add_id
++    { 4, 1, 3 }, // glu->src[1]           == up's add_id
++};
++
+ #define VK_VENDOR_ID_AMD 0x1002
+ 
+ #define VK_VENDOR_ID_APPLE 0x106b
+@@ -1070,6 +1111,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_ssm_conv_f32;
+     vk_pipeline pipeline_ssm_conv_silu_f32;
+     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
++    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
+     vk_pipeline pipeline_opt_step_adamw_f32;
+     vk_pipeline pipeline_opt_step_sgd_f32;
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
+@@ -1423,6 +1465,7 @@ struct ggml_backend_vk_context {
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
++    vk_moe_fusion fused_moe {VK_MOE_NONE};
+ 
+     // for GGML_VK_PERF_LOGGER
+     std::unique_ptr<vk_perf_logger> perf_logger;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4c430861db36..f7ce2f01ff3d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2173,6 +2173,72 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
+ 
+ static constexpr uint32_t matmul_fp16_vector_width = 8;
+ 
++// The ROWS and NSG specialization constants of mul_mat_vec_moe.comp.
++struct vk_moe_vec_config {
++    uint32_t rows, nsg;
++};
++
++static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
++    if (sum_slots > 0) {
++        return { 2, sum_slots };
++    }
++    return { 1, 8 };
++}
++
++// gate+up for a dense FFN (the shared expert) has too few rows to fill the GPU with one subgroup per row, so 4 subgroups split K, like the regular mat-vec's workgroup.
++// The routed experts have enough rows.
++static uint32_t ggml_vk_moe_gate_up_ksplit(bool dense) {
++    return dense ? 4 : 1;
++}
++
++// Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
++static bool ggml_vk_moe_vec_spv(const vk_device & device, ggml_type type, size_t & len, const void *& data) {
++    GGML_UNUSED(device); // only used with the native fp4 shaders
++    switch (type) {
++        case GGML_TYPE_F32:     len = mul_mat_vec_moe_f32_f32_len;      data = mul_mat_vec_moe_f32_f32_data;      return true;
++        case GGML_TYPE_F16:     len = mul_mat_vec_moe_f16_f32_len;      data = mul_mat_vec_moe_f16_f32_data;      return true;
++        case GGML_TYPE_BF16:    len = mul_mat_vec_moe_bf16_f32_len;     data = mul_mat_vec_moe_bf16_f32_data;     return true;
++        case GGML_TYPE_F8_E4M3: len = mul_mat_vec_moe_f8_e4m3_f32_len;  data = mul_mat_vec_moe_f8_e4m3_f32_data;  return true;
++        case GGML_TYPE_Q1_0:    len = mul_mat_vec_moe_q1_0_f32_len;     data = mul_mat_vec_moe_q1_0_f32_data;     return true;
++        case GGML_TYPE_Q2_0:    len = mul_mat_vec_moe_q2_0_f32_len;     data = mul_mat_vec_moe_q2_0_f32_data;     return true;
++        case GGML_TYPE_Q4_0:    len = mul_mat_vec_moe_q4_0_f32_len;     data = mul_mat_vec_moe_q4_0_f32_data;     return true;
++        case GGML_TYPE_Q4_1:    len = mul_mat_vec_moe_q4_1_f32_len;     data = mul_mat_vec_moe_q4_1_f32_data;     return true;
++        case GGML_TYPE_Q5_0:    len = mul_mat_vec_moe_q5_0_f32_len;     data = mul_mat_vec_moe_q5_0_f32_data;     return true;
++        case GGML_TYPE_Q5_1:    len = mul_mat_vec_moe_q5_1_f32_len;     data = mul_mat_vec_moe_q5_1_f32_data;     return true;
++        case GGML_TYPE_Q8_0:    len = mul_mat_vec_moe_q8_0_f32_len;     data = mul_mat_vec_moe_q8_0_f32_data;     return true;
++        case GGML_TYPE_Q2_K:    len = mul_mat_vec_moe_q2_k_f32_len;     data = mul_mat_vec_moe_q2_k_f32_data;     return true;
++        case GGML_TYPE_Q3_K:    len = mul_mat_vec_moe_q3_k_f32_len;     data = mul_mat_vec_moe_q3_k_f32_data;     return true;
++        case GGML_TYPE_Q4_K:    len = mul_mat_vec_moe_q4_k_f32_len;     data = mul_mat_vec_moe_q4_k_f32_data;     return true;
++        case GGML_TYPE_Q5_K:    len = mul_mat_vec_moe_q5_k_f32_len;     data = mul_mat_vec_moe_q5_k_f32_data;     return true;
++        case GGML_TYPE_Q6_K:    len = mul_mat_vec_moe_q6_k_f32_len;     data = mul_mat_vec_moe_q6_k_f32_data;     return true;
++        case GGML_TYPE_IQ1_S:   len = mul_mat_vec_moe_iq1_s_f32_len;    data = mul_mat_vec_moe_iq1_s_f32_data;    return true;
++        case GGML_TYPE_IQ1_M:   len = mul_mat_vec_moe_iq1_m_f32_len;    data = mul_mat_vec_moe_iq1_m_f32_data;    return true;
++        case GGML_TYPE_IQ2_XXS: len = mul_mat_vec_moe_iq2_xxs_f32_len;  data = mul_mat_vec_moe_iq2_xxs_f32_data;  return true;
++        case GGML_TYPE_IQ2_XS:  len = mul_mat_vec_moe_iq2_xs_f32_len;   data = mul_mat_vec_moe_iq2_xs_f32_data;   return true;
++        case GGML_TYPE_IQ2_S:   len = mul_mat_vec_moe_iq2_s_f32_len;    data = mul_mat_vec_moe_iq2_s_f32_data;    return true;
++        case GGML_TYPE_IQ3_XXS: len = mul_mat_vec_moe_iq3_xxs_f32_len;  data = mul_mat_vec_moe_iq3_xxs_f32_data;  return true;
++        case GGML_TYPE_IQ3_S:   len = mul_mat_vec_moe_iq3_s_f32_len;    data = mul_mat_vec_moe_iq3_s_f32_data;    return true;
++        case GGML_TYPE_IQ4_XS:  len = mul_mat_vec_moe_iq4_xs_f32_len;   data = mul_mat_vec_moe_iq4_xs_f32_data;   return true;
++        case GGML_TYPE_IQ4_NL:  len = mul_mat_vec_moe_iq4_nl_f32_len;   data = mul_mat_vec_moe_iq4_nl_f32_data;   return true;
++        case GGML_TYPE_MXFP4:
++#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
++            if (device->ocp_fp4) {
++                len = mul_mat_vec_moe_mxfp4_f32_ocp_len; data = mul_mat_vec_moe_mxfp4_f32_ocp_data; return true;
++            }
++#endif
++            len = mul_mat_vec_moe_mxfp4_f32_len; data = mul_mat_vec_moe_mxfp4_f32_data; return true;
++        case GGML_TYPE_NVFP4:
++#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
++            if (device->ocp_fp4) {
++                len = mul_mat_vec_moe_nvfp4_f32_ocp_len; data = mul_mat_vec_moe_nvfp4_f32_ocp_data; return true;
++            }
++#endif
++            len = mul_mat_vec_moe_nvfp4_f32_len; data = mul_mat_vec_moe_nvfp4_f32_data; return true;
++        default:
++            return false;
++    }
++}
++
+ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
+ 
+@@ -4629,6 +4695,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
++    // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
++    for (auto & moe : device->pipeline_moe_vec) {
++        const vk_moe_vec_key & key = moe.first;
++        const ggml_type type = key.type;
++        size_t len = 0;
++        const void * data = nullptr;
++        GGML_ASSERT(ggml_vk_moe_vec_spv(device, type, len, data));
++        const uint32_t sg = device->subgroup_size;
++        const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
++        const std::string name = std::string("mul_mat_vec_moe_") + ggml_type_name(type) + "_k" + std::to_string(key.K) +
++                                 (key.glu >= 0 ? std::string("_") + ggml_glu_op_name((ggml_glu_op)key.glu) : "") +
++                                 (key.sum_slots ? "_sum" + std::to_string(key.sum_slots) : "") + (key.bias ? "_bias" : "") +
++                                 (key.ksplit > 1 ? "_split" + std::to_string(key.ksplit) : "");
++        const uint32_t down_sum = key.sum_slots > 0 ? 1 : 0;
++        const uint32_t glu = key.glu >= 0 ? (uint32_t)key.glu : 0;
++        ggml_vk_create_pipeline2(device, moe.second, name, len, data, "main", 10, sizeof(vk_op_moe_vec_push_constants), {1, 1, 1},
++                                 {key.K, sg, c.nsg, sg * c.nsg, c.rows, key.bias ? 1u : 0u, down_sum, glu, key.ksplit},
++                                 1, true, true, sg);
++    }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+ 
+@@ -9115,6 +9200,463 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     ctx->prealloc_split_k_need_sync = true;
+ }
+ 
++// The most nodes a MoE kernel fuses, as ggml_can_fuse_subgraph allows. This is also the size of op_srcs_fused_elementwise in
++// graph_compute.
++#define VK_MAX_FUSED_NODES 31
++
++// The kernel has no 64-bit indexing variant, so each tensor it binds (the chain's inputs and its last node) must fit in
++// maxStorageBufferRange, together with the misalignment that its binding starts with.
++static bool ggml_vk_moe_bindings_fit(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n) {
++    const size_t limit = ctx->device->properties.limits.maxStorageBufferRange;
++    const auto fits = [ctx, limit](const ggml_tensor * t) {
++        const size_t size = ggml_nbytes(t);
++        return size != 0 && get_misalign_bytes(ctx, t) + size <= limit;
++    };
++    const auto begin = cgraph->nodes + node_idx;
++    const auto end = begin + n + 1;
++    for (auto node = begin; node != end; ++node) {
++        for (const ggml_tensor * src : (*node)->src) {
++            if (src && std::find(begin, end, src) == end && !fits(src)) {
++                return false;
++            }
++        }
++    }
++    return fits(*(end - 1));
++}
++
++// The experts' biases of an ADD_ID that the pattern found: one f32 row per expert.
++static bool ggml_vk_moe_bias_ok(const ggml_tensor * add_id) {
++    return add_id->src[1]->type == GGML_TYPE_F32 &&
++           ggml_is_contiguous(add_id->src[1]);
++}
++
++// The most tokens for which the MoE expert kernels are used. In benchmarks on an RTX 5090 with 2-8 sequences, the down
++// projection with the expert sum was faster up to 8 tokens, and gate+up up to 2. With more tokens, the separate gate and up
++// mat-vecs, which run concurrently, are faster.
++static constexpr int64_t VK_MOE_SUM_MAX_TOKENS = 8;
++static constexpr int64_t VK_MOE_GATE_UP_MAX_TOKENS = 2;
++
++static bool ggml_vk_moe_vec_supported(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
++    const ggml_tensor * a = mm->src[0];
++    const ggml_tensor * b = mm->src[1];
++    const ggml_tensor * ids = mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2] : nullptr;
++    size_t len;
++    const void * data;
++    if (!ggml_vk_moe_vec_spv(ctx->device, a->type, len, data)) {
++        return false;
++    }
++    // The q4_K, q5_K and q6_K kernels assign 16 lanes to each weight block.
++    if ((a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) && ctx->device->subgroup_size < 16) {
++        return false;
++    }
++    // MUL_MAT_ID: each token's expert ids are a row of their own (they may be a view of the top-k result), and there is
++    // one activation row per token or per expert slot. MUL_MAT is only used for the gate and up of a dense FFN.
++    bool rows_ok;
++    if (ids) {
++        rows_ok = ids->ne[1] <= VK_MOE_SUM_MAX_TOKENS &&
++                  ids->nb[0] == sizeof(int32_t) &&
++                  get_misalign_bytes(ctx, ids) == 0 &&
++                  (b->ne[1] == 1 || b->ne[1] == ids->ne[0]);
++    } else {
++        // The shader can process one dense activation row per workgroup Y index, but only the single-row case is enabled.
++        rows_ok = ggml_nrows(b) == 1 &&
++                  ggml_is_matrix(a);
++    }
++    // An activation scale can be ignored, because the kernel doesn't quantize the activations.
++    const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
++    const int64_t K = a->ne[0];
++    // Each lane of a subgroup sums its own columns of the dot products, so the subgroups must be full.
++    return ctx->device->subgroup_arithmetic &&
++           ctx->device->subgroup_require_full_support &&
++           rows_ok &&
++           ggml_is_contiguous(a) &&
++           (!scale || ggml_is_contiguous(scale)) &&
++           ggml_is_contiguous(b) &&
++           b->type == GGML_TYPE_F32 &&
++           get_misalign_bytes(ctx, b) == 0 &&
++           K % 8 == 0 &&
++           K % ggml_blck_size(a->type) == 0 &&
++           K <= 16384; // the shader unrolls the loop over K, so this bounds the code size
++}
++
++// Whether the dispatch of a kernel with M rows per expert and n_used expert slots fits the device's limits on the workgroup
++// size and count, sized as ggml_vk_moe_gate_up and ggml_vk_moe_down_sum size it.
++static bool ggml_vk_moe_dispatch_fits(const vk_device & device, uint32_t sum_slots, uint64_t M, uint64_t n_used, uint32_t ksplit) {
++    const vk_moe_vec_config c = ggml_vk_moe_vec_config(sum_slots);
++    const uint64_t size = (uint64_t)device->subgroup_size * c.nsg;
++    // gate+up has KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows. The sum has a workgroup for
++    // every ROWS rows.
++    const uint64_t n_workgroups = sum_slots > 0 ? M / c.rows : CEIL_DIV(2 * ksplit * n_used * M / c.rows, (uint64_t)c.nsg);
++    return M % c.rows == 0 &&
++           size <= device->properties.limits.maxComputeWorkGroupInvocations &&
++           size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
++           n_workgroups <= device->properties.limits.maxComputeWorkGroupCount[0];
++}
++
++// Returns the binding for t, and sets offset to t's position in it, in elements (blocks for quantized weights). Without t,
++// it returns `unused`, so that every binding has a valid descriptor, and sets offset to UINT32_MAX.
++static vk_subbuffer ggml_vk_moe_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * t, uint32_t & offset,
++                                        const vk_subbuffer & unused) {
++    if (!t) {
++        offset = UINT32_MAX;
++        return unused;
++    }
++    const vk_subbuffer buf = ggml_vk_tensor_subbuffer(ctx, t, true);
++    offset = (ggml_vk_tensor_buffer_offset(ctx, t) - buf.offset) / ggml_type_size(t->type);
++    return buf;
++}
++
++// ggml_vk_load_shaders creates the pipeline the first time it is requested. The device's contexts and the shader loading
++// thread share the map, so it is only used under compile_mutex. The lock is released before
++// ggml_pipeline_request_descriptor_sets, which can take it too.
++static vk_pipeline ggml_vk_moe_vec_pipeline(ggml_backend_vk_context * ctx, const vk_moe_vec_key & key) {
++    vk_pipeline pipeline;
++    {
++        std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
++        vk_pipeline & slot = ctx->device->pipeline_moe_vec[key];
++        if (!slot) {
++            slot = std::make_shared<vk_pipeline_struct>();
++        }
++        pipeline = slot;
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    return pipeline;
++}
++
++// The number of sources of nodes node_idx + 1 .. node_idx + n that are nodes of the chain. The dispatch only writes the
++// last node, so the kernel can't read the others as inputs: a chain is only fused if these are the edges of its pattern.
++static int ggml_vk_moe_inner_edges(const ggml_cgraph * cgraph, int node_idx, int n) {
++    const auto begin = cgraph->nodes + node_idx;
++    const auto end = begin + n + 1;
++    int count = 0;
++    for (auto node = begin + 1; node != end; ++node) {
++        for (const ggml_tensor * src : (*node)->src) {
++            if (src && std::find(begin, end, src) != end) {
++                count++;
++            }
++        }
++    }
++    return count;
++}
++
++// Whether the n nodes after node_idx have the edges `edges` between them, and no others.
++static bool ggml_vk_moe_edges_ok(const ggml_cgraph * cgraph, int node_idx, int n, std::initializer_list<std::array<int, 3>> edges) {
++    return ggml_check_edges(cgraph, node_idx, edges) &&
++           ggml_vk_moe_inner_edges(cgraph, node_idx, n) == (int) edges.size();
++}
++
++// The nodes of a MOE_DOWN_SUM chain: the down projection's MUL_MAT_ID, an optional ADD_ID with the experts' biases, the MUL
++// by the routing weights, a VIEW per expert slot and the ADDs that sum the views.
++struct vk_moe_down_sum {
++    const ggml_tensor * add_id = nullptr;
++    const ggml_tensor * mul = nullptr;
++    int n_used = 0;
++    int n = 0;                          // the number of nodes after node_idx
++};
++
++// Finds the MOE_DOWN_SUM chain at node_idx from the ops and the edges alone.
++static bool ggml_vk_moe_down_sum_nodes(const ggml_cgraph * cgraph, int node_idx, vk_moe_down_sum & ds) {
++    ds = {};
++    const auto node = [&](int k) { return k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr; };
++    const ggml_tensor * mm = cgraph->nodes[node_idx];
++    if (mm->op != GGML_OP_MUL_MAT_ID) {
++        return false;
++    }
++    ggml_op ops[VK_MAX_FUSED_NODES];
++    int n_ops = 0;
++    ops[n_ops++] = GGML_OP_MUL_MAT_ID;
++    int k = node_idx + 1;
++    const ggml_tensor * prev = mm;
++    if (node(k) && node(k)->op == GGML_OP_ADD_ID && node(k)->src[0] == mm && node(k)->src[2] == mm->src[2]) {
++        ds.add_id = prev = node(k++);
++        ops[n_ops++] = GGML_OP_ADD_ID;
++    }
++    ds.mul = node(k++);
++    if (!ds.mul || ds.mul->op != GGML_OP_MUL || ds.mul->src[0] != prev || ds.mul->src[1] == prev) {
++        return false;
++    }
++    ops[n_ops++] = GGML_OP_MUL;
++    // A view per expert slot, then the ADDs that sum them in order.
++    const int first_view = k;
++    while (node(k) && node(k)->op == GGML_OP_VIEW && node(k)->src[0] == ds.mul && n_ops < VK_MAX_FUSED_NODES) {
++        k++;
++        ops[n_ops++] = GGML_OP_VIEW;
++    }
++    ds.n_used = k - first_view;
++    if (ds.n_used < 2) {
++        return false;
++    }
++    const ggml_tensor * last = cgraph->nodes[first_view];
++    for (int e = 1; e < ds.n_used; ++e, ++k) {
++        const ggml_tensor * t = node(k);
++        const ggml_tensor * view = cgraph->nodes[first_view + e];
++        if (!t ||
++            n_ops == VK_MAX_FUSED_NODES ||
++            t->op != GGML_OP_ADD ||
++            !((t->src[0] == last && t->src[1] == view) || (t->src[1] == last && t->src[0] == view))) {
++            return false;
++        }
++        last = t;
++        ops[n_ops++] = GGML_OP_ADD;
++    }
++    // The edges of the chain: the inputs of the ADD_ID and the MUL, one per view and two per ADD.
++    const int n_edges = (ds.add_id ? 1 : 0) + 1 + ds.n_used + 2 * (ds.n_used - 1);
++    // Only the last node may be read outside the chain (see ggml_can_fuse_subgraph).
++    const int last_idx = node_idx + n_ops - 1;
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, &last_idx, 1) ||
++        ggml_vk_moe_inner_edges(cgraph, node_idx, n_ops - 1) != n_edges) {
++        return false;
++    }
++    ds.n = n_ops - 1;
++    return true;
++}
++
++// Finds the MOE_GATE_UP chain at node_idx from the ops and the edges alone: the gate and up projections and their GLU,
++// where gate and up are MUL_MAT_IDs, optionally each followed by an ADD_ID with the experts' biases (gpt-oss), or the
++// MUL_MATs of a dense FFN. Returns the number of nodes after node_idx, 0 if there is none.
++static int ggml_vk_moe_gate_up_nodes(const ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * gate = cgraph->nodes[node_idx];
++    const bool bias = node_idx + 1 < cgraph->n_nodes && cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD_ID;
++    const std::initializer_list<ggml_op> & pattern = bias ? moe_gate_up_bias_pattern :
++                                                     gate->op == GGML_OP_MUL_MAT ? dense_gate_up_pattern : moe_gate_up_pattern;
++    const int n = (int) pattern.size() - 1;
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, pattern, { node_idx + n }) ||
++        !ggml_vk_moe_edges_ok(cgraph, node_idx, n, bias ? moe_gate_up_bias_edges : moe_gate_up_edges)) {
++        return 0;
++    }
++    // Gate and up read the same input with the same expert ids, and the GLU's inputs aren't swapped.
++    const ggml_tensor * up = cgraph->nodes[node_idx + (bias ? 2 : 1)];
++    const ggml_tensor * glu = cgraph->nodes[node_idx + n];
++    const bool ok = up->src[1] == gate->src[1] &&
++                    (gate->op == GGML_OP_MUL_MAT || up->src[2] == gate->src[2]) &&
++                    (!bias || (cgraph->nodes[node_idx + 1]->src[2] == gate->src[2] && cgraph->nodes[node_idx + 3]->src[2] == gate->src[2])) &&
++                    ggml_get_op_params_i32(glu, 1) == 0;
++    return ok ? n : 0;
++}
++
++// Finds the fused MoE kernel that starts at node node_idx, from the ops and the edges of the graph alone, so that
++// graph_optimize gets the same result for every batch. Returns the number of nodes after node_idx that it covers, 0 if
++// there is none, and sets fusion to its kind, and ds for MOE_DOWN_SUM. graph_compute fuses it if ggml_vk_moe_tensors_ok
++// also accepts it.
++static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_fusion & fusion, vk_moe_down_sum & ds) {
++    fusion = VK_MOE_NONE;
++    // kill switch: GGML_VK_DISABLE_MOE_FUSION=1 keeps the unfused MoE expert path
++    static const bool moe_fusion_disabled = getenv("GGML_VK_DISABLE_MOE_FUSION") != nullptr;
++    if (moe_fusion_disabled) {
++        return 0;
++    }
++    const ggml_op op = cgraph->nodes[node_idx]->op;
++    if (op != GGML_OP_MUL_MAT_ID && op != GGML_OP_MUL_MAT) {
++        return 0;
++    }
++    if (const int n = ggml_vk_moe_gate_up_nodes(cgraph, node_idx); n > 0) {
++        fusion = VK_MOE_GATE_UP;
++        return n;
++    }
++    if (op == GGML_OP_MUL_MAT_ID && ggml_vk_moe_down_sum_nodes(cgraph, node_idx, ds)) {
++        fusion = VK_MOE_DOWN_SUM;
++        return ds.n;
++    }
++    return 0;
++}
++
++// Whether the tensors of the fusion that ggml_vk_moe_pattern found at node_idx suit the kernel: the types, the shapes and
++// layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.
++static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n,
++                                   vk_moe_fusion fusion, const vk_moe_down_sum & ds) {
++    const ggml_tensor * mm = cgraph->nodes[node_idx];
++    const ggml_tensor * last = cgraph->nodes[node_idx + n];
++    // The dispatch writes the last node as one contiguous output with an aligned offset. (An in-place ADD of the expert
++    // views would make it a strided view.) The fused ops make f32 tensors with their inputs' shapes, so the nodes after mm
++    // need few shape checks.
++    if (!ggml_vk_moe_vec_supported(ctx, mm) ||
++        !ggml_is_contiguous(last) ||
++        get_misalign_bytes(ctx, last) != 0 ||
++        !ggml_vk_moe_bindings_fit(ctx, cgraph, node_idx, n)) {
++        return false;
++    }
++    if (fusion == VK_MOE_GATE_UP) {
++        const bool bias = cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD_ID;
++        const ggml_tensor * up = cgraph->nodes[node_idx + (bias ? 2 : 1)];
++        const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
++        const ggml_tensor * su = ggml_get_src_scale(up, 0);
++        // Fused gate+up was slower when the regular mat-vec used MMVQ.
++        const ggml_tensor * a = mm->src[0];
++        if (ctx->device->integer_dot_signed &&
++            ggml_vk_src1_prec_allows_q8(mm) &&
++            ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
++            return false;
++        }
++        // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
++        // Both projections use the same shader and must match in weight type, shape and scale layout.
++        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
++               ggml_vk_moe_vec_supported(ctx, up) &&
++               up->src[0]->type == mm->src[0]->type &&
++               ggml_are_same_shape(up->src[0], mm->src[0]) &&
++               (sg == nullptr) == (su == nullptr) &&
++               (!sg || ggml_are_same_shape(sg, su)) &&
++               (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 1])) &&
++               (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 3])) &&
++               ggml_vk_moe_dispatch_fits(ctx->device, 0, mm->ne[0], mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[0] : 1,
++                                         ggml_vk_moe_gate_up_ksplit(mm->op != GGML_OP_MUL_MAT_ID));
++    }
++    // MOE_DOWN_SUM
++    const ggml_tensor * ids = mm->src[2];
++    const int64_t n_tok = ids->ne[1];
++    const int64_t M = mm->ne[0];
++    if (ds.n_used != ids->ne[0] ||
++        mm->src[1]->ne[1] != ds.n_used ||
++        !ggml_vk_moe_dispatch_fits(ctx->device, ds.n_used, M, ds.n_used, 1) ||
++        (ds.add_id && !ggml_vk_moe_bias_ok(ds.add_id))) {
++        return false;
++    }
++    // The routing weights: one per expert slot and token, [1, n_used, n_tok]. Their binding needs an aligned offset.
++    const ggml_tensor * w = ds.mul->src[1];
++    if (w->type != GGML_TYPE_F32 ||
++        w->ne[0] != 1 ||
++        w->ne[1] != ds.n_used ||
++        w->ne[2] != n_tok ||
++        w->ne[3] != 1 ||
++        !ggml_is_contiguous(w) ||
++        get_misalign_bytes(ctx, w) != 0) {
++        return false;
++    }
++    // Each view is one expert slot's [M, n_tok] matrix, as llama builds it.
++    const int first_view = node_idx + (ds.add_id ? 3 : 2);
++    for (int e = 0; e < ds.n_used; ++e) {
++        const ggml_tensor * v = cgraph->nodes[first_view + e];
++        if (v->ne[0] != M ||
++            v->ne[1] != n_tok ||
++            !ggml_is_matrix(v) ||
++            v->nb[1] != ds.mul->nb[2] ||
++            v->view_offs != e * ds.mul->nb[1]) {
++            return false;
++        }
++    }
++    return n_tok <= VK_MOE_SUM_MAX_TOKENS;
++}
++
++// The blocks between the weight matrices of consecutive experts. The weights are contiguous, so this is the size of one
++// matrix. nb[2] can differ when there is one expert: a view can give it any stride there, even 0, which the kernel takes
++// for a dense MUL_MAT without ids.
++static uint32_t ggml_vk_moe_expert_stride(const ggml_tensor * a) {
++    return (uint32_t)(a->ne[1] * (a->ne[0] / ggml_blck_size(a->type)));
++}
++
++// Weight scale layout in mul_mat_vec_moe.comp: expert * stride + row * per_row, as in the CPU backend.
++static const ggml_tensor * ggml_vk_moe_vec_scale(const ggml_tensor * mm, uint32_t & stride, uint32_t & per_row) {
++    const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
++    const ggml_tensor * a = mm->src[0];
++    stride = 0;
++    per_row = 0;
++    if (!scale) {
++        return nullptr;
++    }
++    if (mm->op == GGML_OP_MUL_MAT) {
++        per_row = scale->ne[0] > 1 ? 1 : 0;   // one per row, or one value
++    } else if (scale->ne[0] == a->ne[1] && scale->ne[1] == a->ne[2]) {
++        per_row = 1;                           // one per row and expert
++        stride = (uint32_t)(scale->nb[1] / sizeof(float));
++    } else if (ggml_nelements(scale) == a->ne[2]) {
++        stride = 1;                            // one per expert
++    }
++    return scale;
++}
++
++// Each workgroup computes ROWS output rows of one token, with one subgroup per expert slot.
++static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
++    vk_moe_down_sum ds;
++    const bool found = ggml_vk_moe_down_sum_nodes(cgraph, node_idx, ds);
++    GGML_ASSERT(found && ds.n == ctx->num_additional_fused_ops);
++    const ggml_tensor * mm = cgraph->nodes[node_idx];
++    const ggml_tensor * dst = cgraph->nodes[node_idx + ds.n];
++    const ggml_tensor * a = mm->src[0];
++    const ggml_tensor * b = mm->src[1];
++    const ggml_tensor * ids = mm->src[2];
++    const ggml_tensor * add_id = ds.add_id;
++    // the routing weights
++    const ggml_tensor * w = ds.mul->src[1];
++
++    vk_op_moe_vec_push_constants pc {};
++    pc.nb02 = ggml_vk_moe_expert_stride(a);
++    pc.M = (uint32_t)a->ne[1];
++    pc.nei0 = (uint32_t)ids->ne[0];
++    pc.nb11 = (uint32_t)(b->nb[1] / sizeof(float));
++    pc.nb12 = (uint32_t)(b->nb[2] / sizeof(float));
++    pc.nbi1 = (uint32_t)(ids->nb[1] / sizeof(int32_t));
++    pc.bias_stride = add_id ? (uint32_t)(add_id->src[1]->nb[1] / sizeof(float)) : 0;
++    const ggml_tensor * weight_scale = ggml_vk_moe_vec_scale(mm, pc.scale_stride, pc.scale_row);
++
++    const vk_moe_vec_key key = { a->type, (uint32_t)a->ne[0], pc.nei0, -1, add_id != nullptr, 1 };
++    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
++    GGML_ASSERT(pc.M % c.rows == 0);
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
++    const vk_subbuffer a_buf = ggml_vk_moe_subbuffer(ctx, a, pc.a_offset0, b_buf);
++    const vk_subbuffer bias_buf = ggml_vk_moe_subbuffer(ctx, add_id ? add_id->src[1] : nullptr, pc.bias_offset0, b_buf);
++    const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
++    vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
++    // The sum doesn't use the bindings of the up projection.
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { b_buf, ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, w),
++          a_buf, a_buf, bias_buf, b_buf, scale_buf, b_buf },
++        pc, { pc.M / c.rows, (uint32_t)ids->ne[1], 1 });
++}
++
++// See ggml_vk_moe_gate_up_nodes.
++static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++    // Gate and up are the GLU's inputs.
++    const ggml_tensor * mm = dst->src[0];
++    const ggml_tensor * up = dst->src[1];
++    const ggml_tensor * bias_g = nullptr;
++    const ggml_tensor * bias_u = nullptr;
++    if (mm->op == GGML_OP_ADD_ID) {
++        bias_g = mm->src[1];
++        bias_u = up->src[1];
++        mm = mm->src[0];
++        up = up->src[0];
++    }
++    const ggml_tensor * a = mm->src[0];
++    const ggml_tensor * b = mm->src[1];
++    // A dense MUL_MAT has no ids. Its one matrix is expert 0, and its src[2] is the weight scale.
++    const ggml_tensor * ids = mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2] : nullptr;
++
++    vk_op_moe_vec_push_constants pc {};
++    pc.M = (uint32_t)a->ne[1];
++    pc.nb02 = ids ? ggml_vk_moe_expert_stride(a) : 0;
++    pc.nei0 = ids ? (uint32_t)ids->ne[0] : 1;
++    pc.nb11 = b->ne[1] == 1 ? 0 : (uint32_t)(b->nb[1] / sizeof(float));
++    pc.nb12 = (uint32_t)((ids ? b->nb[2] : b->nb[1]) / sizeof(float));
++    pc.nbi1 = ids ? (uint32_t)(ids->nb[1] / sizeof(int32_t)) : 0;
++    pc.bias_stride = bias_g ? (uint32_t)(bias_g->nb[1] / sizeof(float)) : 0;
++    const ggml_tensor * weight_scale = ggml_vk_moe_vec_scale(mm, pc.scale_stride, pc.scale_row);
++    const ggml_tensor * up_scale = ggml_get_src_scale(up, 0);
++    // The parameters of swiglu_oai (alpha, limit) and swiglu_clamp (limit).
++    pc.alpha = ggml_get_op_params_f32(dst, 2);
++    pc.limit = ggml_get_op_params_f32(dst, 3);
++
++    const vk_moe_vec_key key = { a->type, (uint32_t)a->ne[0], 0, (int32_t)ggml_get_glu_op(dst), bias_g != nullptr,
++                                 ggml_vk_moe_gate_up_ksplit(ids == nullptr) };
++    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
++    GGML_ASSERT(pc.M % c.rows == 0);
++    // KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows.
++    const uint32_t n_subgroups = 2 * key.ksplit * pc.nei0 * pc.M / c.rows;
++    const uint32_t n_tok = ids ? (uint32_t)ids->ne[1] : (uint32_t)b->ne[1];
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
++    const vk_subbuffer a_buf = ggml_vk_moe_subbuffer(ctx, a, pc.a_offset0, b_buf);
++    const vk_subbuffer up_buf = ggml_vk_moe_subbuffer(ctx, up->src[0], pc.a_offset1, a_buf);
++    const vk_subbuffer bias_g_buf = ggml_vk_moe_subbuffer(ctx, bias_g, pc.bias_offset0, b_buf);
++    const vk_subbuffer bias_u_buf = ggml_vk_moe_subbuffer(ctx, bias_u, pc.bias_offset1, b_buf);
++    const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
++    const vk_subbuffer up_scale_buf = ggml_vk_moe_subbuffer(ctx, up_scale, pc.scale_offset1, b_buf);
++    vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
++    // gate+up doesn't use the routing weights.
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { b_buf, ids ? ggml_vk_tensor_subbuffer(ctx, ids) : b_buf, ggml_vk_tensor_subbuffer(ctx, dst), b_buf,
++          a_buf, up_buf, bias_g_buf, bias_u_buf, scale_buf, up_scale_buf },
++        pc, { CEIL_DIV(n_subgroups, c.nsg), n_tok, 1 });
++}
++
+ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -14907,10 +15449,22 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_MUL_MAT:
++        if (ctx->fused_moe == VK_MOE_GATE_UP) {
++            ggml_vk_moe_gate_up(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+ 
+         break;
+     case GGML_OP_MUL_MAT_ID:
++        if (ctx->fused_moe == VK_MOE_DOWN_SUM) {
++            ggml_vk_moe_down_sum(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
++        if (ctx->fused_moe == VK_MOE_GATE_UP) {
++            ggml_vk_moe_gate_up(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_mul_mat_id(ctx, compute_ctx, cgraph, node_idx);
+ 
+         break;
+@@ -16700,15 +17254,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         // the fused result in an elementwise-way. This affects whether the memory for
+         // the src is allowed to overlap the memory for the destination.
+         // The array is sized to handle the largest fusion (asserted later).
+-        bool op_srcs_fused_elementwise[13];
++        bool op_srcs_fused_elementwise[VK_MAX_FUSED_NODES];
+ 
+         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
+         ctx->fused_topk_moe_scale = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
++        ctx->fused_moe = VK_MOE_NONE;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
++            vk_moe_fusion moe = VK_MOE_NONE;
++            vk_moe_down_sum moe_ds;
++            int moe_n = 0;
+             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+             if (num_adds) {
+                 ctx->num_additional_fused_ops = num_adds - 1;
+@@ -16725,6 +17283,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "MUL_MAT_ADD";
+                 op_srcs_fused_elementwise[0] = false;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if ((moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds)) > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds)) {
++                ctx->num_additional_fused_ops = moe_n;
++                ctx->fused_moe = moe;
++                std::fill_n(op_srcs_fused_elementwise, moe_n + 1, false);
++                fusion_string = moe == VK_MOE_GATE_UP ? "MOE_GATE_UP" : "MOE_DOWN_SUM";
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
+                 ctx->num_additional_fused_ops = 2;
+                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
+@@ -16932,7 +17495,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 for (int k = 0; k <= ctx->num_additional_fused_ops; ++k) {
+                     for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                         ggml_tensor *src = cgraph->nodes[i + k]->src[s];
+-                        if (!src || src->op == GGML_OP_NONE) {
++                        // Leaves are checked too, because the allocator can put the result in the memory of a
++                        // graph input. A tensor outside the device's buffers can't overlap the result.
++                        if (!src || !src->buffer || !ggml_backend_buffer_is_vk(src->buffer)) {
++                            continue;
++                        }
++                        // The result of SET_ROWS is a view of its destination operand, which it only writes.
++                        if (cgraph->nodes[i + k] == dst && dst->op == GGML_OP_SET_ROWS && s == 2) {
+                             continue;
+                         }
+                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
+@@ -16958,6 +17527,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
++                ctx->fused_moe = VK_MOE_NONE;
+                 fusion_string = nullptr;
+             }
+         }
+@@ -17012,6 +17582,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         i += ctx->num_additional_fused_ops;
+         ctx->num_additional_fused_ops = 0;
+         ctx->fused_ops_write_mask = 0;
++        ctx->fused_moe = VK_MOE_NONE;
+     }
+ 
+     ctx->last_total_flops = total_flops;
+@@ -17114,6 +17685,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+ 
+     int first_unused = 0;
+ 
++    // The fused MoE chains (see ggml_vk_moe_pattern). They are kept together like the fusion patterns below, and the other
++    // nodes of a set leave their nodes alone. moe_chain holds, at the first node of a chain, the number of nodes after it.
++    std::vector<int>  moe_chain(graph->n_nodes, 0);
++    std::vector<bool> in_moe_chain(graph->n_nodes, false);
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        vk_moe_fusion fusion;
++        vk_moe_down_sum ds;
++        const int n = ggml_vk_moe_pattern(graph, i, fusion, ds);
++        if (n > 0) {
++            moe_chain[i] = n;
++            std::fill(in_moe_chain.begin() + i, in_moe_chain.begin() + i + n + 1, true);
++            i += n;
++        }
++    }
++
+     // scheduled or zero-compute nodes in [lo, hi)
+     auto const &empty_or_scheduled_between = [&](int lo, int hi) -> bool {
+         for (int v = lo; v < hi; ++v) {
+@@ -17140,25 +17726,30 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             return false;
+         };
+ 
++        // Places the count nodes from first_unused in order, as one fusion.
++        auto const &keep_nodes = [&](int count) {
++            for (int j = 0; j < count; ++j) {
++                new_order.push_back(graph->nodes[first_unused + j]);
++                used_node_set.insert(graph->nodes[first_unused + j]);
++                used[first_unused + j] = true;
++            }
++            while (first_unused < graph->n_nodes && used[first_unused]) {
++                first_unused++;
++            }
++        };
++
+         auto const &keep_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
+             if (match_pattern(pattern, first_unused)) {
+-                for (size_t j = 0; j < pattern.size(); ++j) {
+-                    new_order.push_back(graph->nodes[first_unused + j]);
+-                    used_node_set.insert(graph->nodes[first_unused + j]);
+-                    used[first_unused + j] = true;
+-                }
+-                while (first_unused < graph->n_nodes && used[first_unused]) {
+-                    first_unused++;
+-                }
++                keep_nodes((int) pattern.size());
+                 return true;
+             }
+             return false;
+         };
+ 
+-        auto const &add_pattern_alloc_deps = [&](const std::initializer_list<ggml_op> &pattern, int last_node) {
++        auto const &add_pattern_alloc_deps = [&](int count, int last_node) {
+             // Keep external inputs alive through the fused output.
+             std::set<ggml_tensor *> seen;
+-            for (size_t j = 0; j < pattern.size(); ++j) {
++            for (int j = 0; j < count; ++j) {
+                 ggml_tensor * node = graph->nodes[first_unused + j];
+                 for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                     ggml_tensor * src = node->src[s];
+@@ -17181,7 +17772,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 last_node++;
+             }
+ 
+-            add_pattern_alloc_deps(pattern, last_node);
++            add_pattern_alloc_deps((int) pattern.size(), last_node);
+ 
+             return keep_pattern(pattern);
+         };
+@@ -17224,16 +17815,23 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             continue;
+         }
+         if (match_pattern(hc_post_gate_pattern, first_unused)) {
+-            add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
++            add_pattern_alloc_deps((int) hc_post_gate_pattern.size(), first_unused + (int) hc_post_gate_pattern.size() - 1);
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
+         if (match_pattern(hc_post_sigmoid_gate_pattern, first_unused)) {
+-            add_pattern_alloc_deps(hc_post_sigmoid_gate_pattern, first_unused + (int) hc_post_sigmoid_gate_pattern.size() - 1);
++            add_pattern_alloc_deps((int) hc_post_sigmoid_gate_pattern.size(), first_unused + (int) hc_post_sigmoid_gate_pattern.size() - 1);
+             keep_pattern(hc_post_sigmoid_gate_pattern);
+             continue;
+         }
+ 
++        // A fused MoE chain (see moe_chain), like the patterns above. Its length depends on the number of expert slots.
++        if (const int n = moe_chain[first_unused]; n > 0) {
++            add_pattern_alloc_deps(n + 1, first_unused + n);
++            keep_nodes(n + 1);
++            continue;
++        }
++
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+ 
+@@ -17251,6 +17849,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             if (is_empty(graph->nodes[j])) {
+                 continue;
+             }
++            if (in_moe_chain[j]) {
++                continue;
++            }
+             // Protect every interior QSA node (not just the start): the mask branch is
+             // independent, so it gets pulled out and breaks keep_pattern otherwise.
+             auto const &in_qsa_pattern = [&](int n) -> bool {
+@@ -17425,7 +18026,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 if (used[j]) {
+                     continue;
+                 }
+-                if (!is_empty(graph->nodes[j])) {
++                if (!is_empty(graph->nodes[j]) || in_moe_chain[j]) {
+                     continue;
+                 }
+                 bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+index 172e9761247b..9d82c73de1cd 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+@@ -389,7 +389,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+     const uint ib4 = iqs / 4;
+     const uint ib32 = iqs / 32;
+     const uint is = QUANT_K / 4 + 4 * ib32;
+-    const uint qs = data_a[a_offset + ib].qs[ib4];
++    // Read the grid index byte from a 16-bit word, so that the neighboring 4 values share the load.
++    const uint qs = (uint(data_a_packed16[a_offset + ib].qs[ib4 / 2]) >> (8 * (ib4 % 2))) & 0xFF;
+     const uint signs = pack32(u16vec2(data_a_packed16[a_offset + ib].qs[is / 2],
+         data_a_packed16[a_offset + ib].qs[is / 2 + 1]));
+     const float db = 0.5 * (0.5 + (signs >> 28));
+@@ -630,6 +631,14 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+ 
+     return dm.x * float(scales & 0xF) * vec2((qs >> qsshift) & 3) - dm.y * float(scales >> 4);
+ }
++vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
++    const uint qsi = (iqs / 128) * 32 + iqs % 32;
++    const uint qsshift = ((iqs % 128) / 32) * 2;
++    const uint scales = data_a[a_offset + ib].scales[iqs / 16];
++    const vec2 dm = vec2(data_a[a_offset + ib].dm);
++    const uint q = (data_a_packed32[a_offset + ib].qs[qsi / 4] >> qsshift) & 0x03030303;
++    return fma(vec4(dm.x * float(scales & 0xF)), vec4(unpack8(q)), vec4(-dm.y * float(scales >> 4)));
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1, 0);
+ }
+@@ -683,6 +692,24 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+     return vec2(dl * float(int8_t((data_a[a_offset + ib].qs[qsi    ] >> qsshift) & 3) - (((data_a[a_offset + ib].hmask[hmi    ] & m) != 0) ? 0 : 4)),
+                 dl * float(int8_t((data_a[a_offset + ib].qs[qsi + 1] >> qsshift) & 3) - (((data_a[a_offset + ib].hmask[hmi + 1] & m) != 0) ? 0 : 4)));
+ }
++vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
++    const uint n = iqs / 128;
++    const uint qsi = n * 32 + iqs % 32;
++    const uint hmi = iqs % 32;
++    const uint is = iqs / 16;
++    const uint halfsplit = (iqs % 128) / 32;
++    const uint m = 1 << (4 * n + halfsplit);
++
++    const int8_t us = int8_t(((data_a[a_offset + ib].scales[is % 8] >> (4 * int(is / 8))) & 0xF)
++                          | (((data_a[a_offset + ib].scales[8 + (is % 4)] >> (2 * int(is / 4))) & 3) << 4));
++    const float dl = float(data_a[a_offset + ib].d) * float(us - 32);
++
++    const uint qs = pack32(u16vec2(data_a_packed16[a_offset + ib].qs[qsi / 2], data_a_packed16[a_offset + ib].qs[qsi / 2 + 1]));
++    const uint hm = pack32(u16vec2(data_a_packed16[a_offset + ib].hmask[hmi / 2], data_a_packed16[a_offset + ib].hmask[hmi / 2 + 1]));
++    const vec4 q = vec4(unpack8((qs >> (2 * halfsplit)) & 0x03030303));
++    const vec4 h = vec4(unpack8((hm >> (4 * n + halfsplit)) & 0x01010101));
++    return dl * (q - 4.0 + 4.0 * h);
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1, 0);
+ }
+@@ -756,6 +783,23 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+     return vec2(fma(d, float((data_a[a_offset + ib].qs[qsi    ] >> (b * 4)) & 0xF) + float((data_a[a_offset + ib].qh[qhi    ] & hm) != 0 ? 16 : 0), m),
+                 fma(d, float((data_a[a_offset + ib].qs[qsi + 1] >> (b * 4)) & 0xF) + float((data_a[a_offset + ib].qh[qhi + 1] & hm) != 0 ? 16 : 0), m));
+ }
++// Values iqs to iqs + 3, where iqs is a multiple of 4. They are in one sub-block of 32 values, with one scale and min.
++vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
++    const uint is = iqs / 32;                  // sub-block 0..7
++    const uint b = is % 2;                     // low or high nibbles
++    const uint qsi = (is / 2) * 32 + iqs % 32; // byte of the first value
++
++    const vec2 loadd = vec2(data_a[a_offset + ib].dm);
++    // The 6-bit scale and min of sub-block is, computed without branching on is, which differs between lanes.
++    const uint b0 = data_a[a_offset + ib].scales[is];
++    const uint b1 = data_a[a_offset + ib].scales[is + 4];
++    const uint b2 = data_a[a_offset + ib].scales[is < 4 ? is : is - 4];
++    const uint sc = is < 4 ? (b0 & 0x3F) : ((b1 & 0xF) | ((b2 & 0xC0) >> 2));
++    const uint mb = is < 4 ? (b1 & 0x3F) : ((b1 >> 4) | ((b0 & 0xC0) >> 2));
++    const uint q = (data_a_packed32[a_offset + ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
++    const uint h = (data_a_packed32[a_offset + ib].qh[(iqs % 32) / 4] >> is) & 0x01010101;
++    return fma(vec4(loadd.x * float(sc)), vec4(unpack8(q)) + 16.0 * vec4(unpack8(h)), vec4(-loadd.y * float(mb)));
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1, 0);
+ }
+@@ -777,6 +821,19 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+     return vec2(dscale * float(int8_t(((data_a[a_offset + ib].ql[qsi    ] >> (b * 4)) & 0xF) | (((data_a[a_offset + ib].qh[qhi    ] >> qhshift) & 3) << 4)) - 32),
+                 dscale * float(int8_t(((data_a[a_offset + ib].ql[qsi + 1] >> (b * 4)) & 0xF) | (((data_a[a_offset + ib].qh[qhi + 1] >> qhshift) & 3) << 4)) - 32));
+ }
++vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
++    const uint n = iqs / 128;
++    const uint b = (iqs % 128) / 64;
++    const uint qhshift = ((iqs % 128) / 32) * 2;
++    const uint qli = n * 64 + iqs % 64;
++    const uint qhi = n * 32 + iqs % 32;
++
++    const float dscale = float(data_a[a_offset + ib].d) * float(data_a[a_offset + ib].scales[iqs / 16]);
++    const uint ql = pack32(u16vec2(data_a_packed16[a_offset + ib].ql[qli / 2], data_a_packed16[a_offset + ib].ql[qli / 2 + 1]));
++    const uint qh = pack32(u16vec2(data_a_packed16[a_offset + ib].qh[qhi / 2], data_a_packed16[a_offset + ib].qh[qhi / 2 + 1]));
++    const uint q = ((ql >> (b * 4)) & 0x0F0F0F0F) | (((qh >> qhshift) & 0x03030303) << 4);
++    return dscale * (vec4(unpack8(q)) - 32.0);
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1, 0);
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe.comp
+new file mode 100644
+index 000000000000..c139fac6fec6
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe.comp
+@@ -0,0 +1,271 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++// Fused MoE kernels for a few tokens, for any weight type with a dequantize4 in dequant_funcs.glsl. Workgroup y is the
++// token, with its own expert ids and input rows.
++// A subgroup computes the dot products of ROWS weight rows with an input row. Specializing K lets the compiler unroll the loop
++// and overlap loads from different iterations. There are two kinds:
++// - gate+up: d[e][r] = glu(G[ids[e]][r] . b, U[ids[e]][r] . b). The gate and up rows go to KSPLIT subgroups each, which combine
++//   their results in shared memory.
++// - DOWN_SUM, the down projection and the expert sum: d[r] = sum_e w[e] * (A[ids[e]][r] . b[e]). A workgroup owns ROWS output
++//   rows, with one subgroup per expert slot.
++// Each dot product gets its weight scale (ggml_mul_mat_ext) and per-expert bias (ADD_ID, gpt-oss) first. With nb02 == 0
++// there are no ids, and the one dense matrix is expert 0.
++#include "types.glsl"
++
++layout(constant_id = 0) const uint K = 2048;
++layout(constant_id = 1) const uint SG = 32;
++layout(constant_id = 2) const uint NSG = 4;          // subgroups per workgroup, one per expert slot for the sum
++layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
++layout(constant_id = 4) const uint ROWS = 1;         // weight rows per subgroup, or output rows per workgroup for the sum
++layout(constant_id = 5) const bool BIAS = false;
++layout(constant_id = 6) const bool DOWN_SUM = false;
++layout(constant_id = 7) const uint OP = 0;           // the GLU op (ggml_glu_op)
++layout(constant_id = 8) const uint KSPLIT = 1;       // gate+up: subgroups that split K for the same rows
++const uint MAX_ROWS = 2;                             // the most ROWS (see ggml_vk_moe_vec_config)
++const uint ROW_LANES = SG * KSPLIT;                  // the lanes that work on the same rows
++
++#include "unary_ops.glsl"
++
++// See vk_op_moe_vec_push_constants.
++layout(push_constant) uniform Parameters {
++    uint a_offset0;
++    uint a_offset1;
++    uint bias_offset0;
++    uint bias_offset1;
++    uint scale_offset0;
++    uint scale_offset1;
++    uint nb02;
++    uint M;
++    uint nei0;
++    uint nb11;
++    uint nb12;
++    uint nbi1;
++    uint bias_stride;
++    uint scale_stride;
++    uint scale_row;
++    float alpha;
++    float limit;
++} p;
++
++const uint GLU_REGLU = 0, GLU_GEGLU = 1, GLU_SWIGLU = 2, GLU_SWIGLU_OAI = 3, GLU_GEGLU_ERF = 4, GLU_GEGLU_QUICK = 5, GLU_SWIGLU_CLAMP = 6;
++float glu(const float g, const float u) {
++    if (OP == GLU_REGLU) {
++        return op_relu(g) * u;
++    } else if (OP == GLU_GEGLU) {
++        return op_gelu(g) * u;
++    } else if (OP == GLU_GEGLU_ERF) {
++        return op_gelu_erf(g) * u;
++    } else if (OP == GLU_GEGLU_QUICK) {
++        return op_gelu_quick(g) * u;
++    } else if (OP == GLU_SWIGLU_OAI) {
++        const float x = min(g, p.limit);
++        return x / (1.0 + exp(-x * p.alpha)) * (1.0 + clamp(u, -p.limit, p.limit));
++    } else if (OP == GLU_SWIGLU_CLAMP) {
++        return op_silu(min(g, p.limit)) * clamp(u, -p.limit, p.limit);
++    }
++    return op_silu(g) * u;
++}
++
++// The weights, their biases and scales: those of the gate, or of the down projection for the sum, then those of the up
++// projection. The sum doesn't use the latter, and gate+up doesn't use the routing weights.
++layout(binding = 0) readonly buffer B { vec4 data_b4[]; };
++layout(binding = 1) readonly buffer Ids { int data_ids[]; };
++layout(binding = 2) writeonly buffer D { float data_d[]; };
++layout(binding = 3) readonly buffer W { float data_w[]; };  // the routing weights
++layout(binding = 4) readonly buffer A0 { A_TYPE data_a0[]; };
++layout(binding = 5) readonly buffer A1 { A_TYPE data_a1[]; };
++#if defined(A_TYPE_PACKED16)
++layout(binding = 4) readonly buffer A0Packed16 { A_TYPE_PACKED16 data_a0_packed16[]; };
++layout(binding = 5) readonly buffer A1Packed16 { A_TYPE_PACKED16 data_a1_packed16[]; };
++#endif
++#if defined(A_TYPE_PACKED32)
++layout(binding = 4) readonly buffer A0Packed32 { A_TYPE_PACKED32 data_a0_packed32[]; };
++layout(binding = 5) readonly buffer A1Packed32 { A_TYPE_PACKED32 data_a1_packed32[]; };
++#endif
++#if defined(A_TYPE_PACKED64)
++layout(binding = 4) readonly buffer A0Packed64 { A_TYPE_PACKED64 data_a0_packed64[]; };
++layout(binding = 5) readonly buffer A1Packed64 { A_TYPE_PACKED64 data_a1_packed64[]; };
++#endif
++layout(binding = 6) readonly buffer Bias0 { float data_bias0[]; };
++layout(binding = 7) readonly buffer Bias1 { float data_bias1[]; };
++layout(binding = 8) readonly buffer Scale0 { float data_scale0[]; };
++layout(binding = 9) readonly buffer Scale1 { float data_scale1[]; };
++
++const uint NO_OFFSET = 0xFFFFFFFFu;
++
++// With BIAS, every projection the kernel computes has its biases.
++float bias(const bool up, const int expert, const uint row) {
++    if (!BIAS) {
++        return 0.0;
++    }
++    const uint i = (up ? p.bias_offset1 : p.bias_offset0) + uint(expert) * p.bias_stride + row;
++    return up ? data_bias1[i] : data_bias0[i];
++}
++
++float wscale(const bool up, const int expert, const uint row) {
++    const uint offset = up ? p.scale_offset1 : p.scale_offset0;
++    if (offset == NO_OFFSET) {
++        return 1.0;
++    }
++    const uint i = offset + uint(expert) * p.scale_stride + row * p.scale_row;
++    return up ? data_scale1[i] : data_scale0[i];
++}
++
++// Instantiate a dot product for each weight binding, so each subgroup reads a fixed binding.
++#define data_a data_a0
++#define data_a_packed16 data_a0_packed16
++#define data_a_packed32 data_a0_packed32
++#define data_a_packed64 data_a0_packed64
++#include "mul_mat_vec_moe_dot.glsl"
++#undef data_a
++#undef data_a_packed16
++#undef data_a_packed32
++#undef data_a_packed64
++
++#define data_a data_a1
++#define data_a_packed16 data_a1_packed16
++#define data_a_packed32 data_a1_packed32
++#define data_a_packed64 data_a1_packed64
++#define dequantize1 dequantize1_up
++#define dequantize dequantize_up
++#define dequantize4 dequantize4_up
++#define dequantize4_2aligned dequantize4_2aligned_up
++#define get_dm get_dm_up
++#define rows_dot_generic rows_dot_generic_up
++#define rows_dot rows_dot_up
++#include "mul_mat_vec_moe_dot.glsl"
++#undef rows_dot
++#undef rows_dot_generic
++#undef get_dm
++#undef dequantize4_2aligned
++#undef dequantize4
++#undef dequantize
++#undef dequantize1
++#undef data_a_packed64
++#undef data_a_packed32
++#undef data_a_packed16
++#undef data_a
++
++shared float part_sh[NSG][MAX_ROWS];
++
++void main() {
++    const uint lane = gl_SubgroupInvocationID;
++    float acc[MAX_ROWS];
++    [[unroll]] for (uint i = 0; i < MAX_ROWS; ++i) {
++        acc[i] = 0.0;
++    }
++    if (DOWN_SUM) {
++        // The workgroup computes ROWS output rows, with one subgroup per expert slot. The slots are summed in shared memory.
++        const uint e = gl_SubgroupID;
++        const uint r0 = gl_WorkGroupID.x * ROWS;
++        const uint tok = gl_WorkGroupID.y;
++        const int expert = e < p.nei0 ? data_ids[tok * p.nbi1 + e] : -1;
++#ifdef NEEDS_INIT_IQ_SHMEM
++        // This comes after the expert id load, so that the load overlaps the table init and its barrier.
++        init_iq_shmem(gl_WorkGroupSize);
++#endif
++        // A skipped slot (expert -1) has a zero projection, which is still multiplied by its routing weight, as in the
++        // graph.
++        const float w = e < p.nei0 ? data_w[tok * p.nei0 + e] : 0.0;
++        float scale0[MAX_ROWS];
++        float bias0[MAX_ROWS];
++        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++            scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
++            bias0[i] = expert >= 0 ? bias(false, expert, r0 + i) : 0.0;
++        }
++        if (expert >= 0) {
++            rows_dot(p.a_offset0 + uint(expert) * p.nb02 + r0 * (K / QUANT_K), (tok * p.nb12 + e * p.nb11) / 4, lane, acc);
++        }
++        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++            const float res = subgroupAdd(acc[i]);
++            if (lane == 0) {
++                part_sh[e][i] = (expert >= 0 ? res * scale0[i] + bias0[i] : 0.0) * w;
++            }
++        }
++        barrier();
++        const uint t = gl_LocalInvocationIndex;
++        if (t < ROWS) {
++            // Fuse the graph ADDs that sum the routing-weighted matvec outputs across expert slots.
++            float sum = 0.0;
++            [[unroll]] for (uint j = 0; j < NSG; ++j) {
++                sum += part_sh[j][t];
++            }
++            data_d[tok * p.M + r0 + t] = sum;
++        }
++        return;
++    }
++
++    // gate+up. A task is ROWS consecutive rows of an expert. It has KSPLIT subgroups for the gate rows, then KSPLIT for the up rows.
++    // part is the subgroup's share of K.
++    const uint sg = gl_WorkGroupID.x * NSG + gl_SubgroupID;
++    const uint task = sg / (2 * KSPLIT);
++    const uint part = sg % KSPLIT;
++    const bool up = (sg / KSPLIT) % 2 == 1;
++    // The task's first subgroup combines the results.
++    const bool first = !up && part == 0;
++    const uint tok = gl_WorkGroupID.y;
++    const uint groups = p.M / ROWS;
++    const bool valid = task < p.nei0 * groups;
++    const uint e = valid ? task / groups : 0;
++    const uint r0 = (task % groups) * ROWS;
++    const int expert = valid ? (p.nb02 == 0 ? 0 : data_ids[tok * p.nbi1 + e]) : -1;
++#ifdef NEEDS_INIT_IQ_SHMEM
++    // This comes after the expert id load, so that the load overlaps the table init and its barrier.
++    init_iq_shmem(gl_WorkGroupSize);
++#endif
++    // Lane i < ROWS of the first subgroup writes row r0 + i. Load its weight scales and biases now, so that the loads overlap
++    // the dot products.
++    float scale0 = 1.0, scale1 = 1.0;
++    float bias0 = 0.0, bias1 = 0.0;
++    if (expert >= 0 && first && lane < ROWS) {
++        scale0 = wscale(false, expert, r0 + lane);
++        bias0 = bias(false, expert, r0 + lane);
++        scale1 = wscale(true, expert, r0 + lane);
++        bias1 = bias(true, expert, r0 + lane);
++    }
++    if (expert >= 0) {
++        const uint ib = uint(expert) * p.nb02 + r0 * (K / QUANT_K);
++        const uint b_base = (tok * p.nb12 + e * p.nb11) / 4;
++        if (up) {
++            rows_dot_up(p.a_offset1 + ib, b_base, part * SG + lane, acc);
++        } else {
++            rows_dot(p.a_offset0 + ib, b_base, part * SG + lane, acc);
++        }
++    }
++    float res = 0.0;
++    [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++        const float r = subgroupAdd(acc[i]);
++        if (lane == i) {
++            res = r;
++        }
++    }
++    // The other subgroups hand their dot products to the first one.
++    if (!first && lane < ROWS) {
++        part_sh[gl_SubgroupID][lane] = res;
++    }
++    barrier();
++    if (!first) {
++        return;
++    }
++    const uint row = lane < ROWS ? lane : 0;
++    float u = part_sh[gl_SubgroupID + KSPLIT][row];
++    [[unroll]] for (uint i = 1; i < KSPLIT; ++i) {
++        res += part_sh[gl_SubgroupID + i][row];
++        u += part_sh[gl_SubgroupID + KSPLIT + i][row];
++    }
++    if (valid && lane < ROWS) {
++        float v = 0.0;
++        if (expert >= 0) {
++            v = glu(res * scale0 + bias0, u * scale1 + bias1);
++        }
++        // The token's outputs are n_used x M.
++        data_d[tok * p.nei0 * p.M + task * ROWS + lane] = v;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe_dot.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe_dot.glsl
+new file mode 100644
+index 000000000000..a35391f28377
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_moe_dot.glsl
+@@ -0,0 +1,154 @@
++// Included for each weight binding with its buffer and function names set by mul_mat_vec_moe.comp.
++#include "dequant_funcs.glsl"
++
++#if !defined(DATA_A_Q4_K) && !defined(DATA_A_Q5_K) && !defined(DATA_A_Q6_K) // these only use their own layouts, below
++void rows_dot_generic(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
++    [[unroll]] for (uint step = 0; step < (K + 8 * ROW_LANES - 1) / (8 * ROW_LANES); ++step) {
++        const uint col = step * 8 * ROW_LANES + 8 * lane;
++        // ggml_vk_moe_vec_supported requires K to be a multiple of 8, so a lane never has a partial load.
++        if (K % (8 * ROW_LANES) != 0 && col >= K) {
++            continue;
++        }
++#if QUANT_R == 2
++        // dequantize4 returns values iqs, iqs + QUANT_K/2, iqs + 1 and iqs + 1 + QUANT_K/2 of the block.
++        const uint iqs = (col % QUANT_K) / 2;
++        const uint iybs = col - col % QUANT_K;
++        const vec4 bv02 = data_b4[b_base + (iybs + iqs) / 4];
++        const vec4 bv13 = data_b4[b_base + (iybs + iqs + QUANT_K / 2) / 4];
++        const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
++        const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
++        const uint ib0 = col / QUANT_K, ib1 = ib0;
++        const uint iqs0 = iqs, iqs1 = iqs + 2;
++#else
++        // Values col to col + 7, in one block. For f32, f16 and bf16, QUANT_K is 1, so each value is its own block.
++        const vec4 bv0 = data_b4[b_base + col / 4];
++        const vec4 bv1 = data_b4[b_base + col / 4 + 1];
++        const uint ib0 = col / QUANT_K, ib1 = (col + 4) / QUANT_K;
++        const uint iqs0 = col % QUANT_K, iqs1 = (col + 4) % QUANT_K;
++#endif
++        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++            const uint row = ib_first + i * (K / QUANT_K);
++            vec4 v0 = dequantize4(row + ib0, iqs0, 0);
++            vec4 v1 = dequantize4(row + ib1, iqs1, 0);
++            // f32, f16 and bf16 have no block scale, and their get_dm returns 0.
++            const vec2 dm = QUANT_K == 1 ? vec2(1.0, 0.0) : get_dm(row + ib0, 0);
++            if (dm.y != 0) {
++                v0 = v0 * dm.x + dm.y;
++                v1 = v1 * dm.x + dm.y;
++                acc[i] += dot(bv0, v0) + dot(bv1, v1);
++            } else {
++                acc[i] += (dot(bv0, v0) + dot(bv1, v1)) * dm.x;
++            }
++        }
++    }
++}
++
++#endif
++
++#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
++// q4_K and q5_K, with the work divided as in mul_mat_vec_q4_k.comp: 16 lanes per block and 16 values per lane. A step covers
++// ROW_LANES / 16 blocks.
++// q5_K has the same scales and low 4 bits as q4_K, plus a fifth bit per value in qh.
++void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
++    const uint itid = lane % 16;
++    const uint il = itid / 4;
++    const uint ir = itid % 4;
++    const uint v_im = il / 2;                       // 0: values 0..31 + 128.., 1: 64..95 + 192..
++    const uint l0 = 4 * (2 * ir + il % 2);
++    const uint q_offset = 32 * v_im + l0;
++    const uint y_offset = 64 * v_im + l0;
++    const uint nb = K / QUANT_K;                    // blocks per row
++    const uint bps = ROW_LANES / 16;                // blocks per step
++    [[unroll]] for (uint step = 0; step < (nb + bps - 1) / bps; ++step) {
++        const uint bk = step * bps + lane / 16;
++        if (nb % bps != 0 && bk >= nb) {
++            continue;
++        }
++        const uint y = b_base + (bk * QUANT_K + y_offset) / 4;
++        const vec4 by10 = data_b4[y];
++        const vec4 by132 = data_b4[y + 8];
++        const vec4 by20 = data_b4[y + 32];
++        const vec4 by232 = data_b4[y + 40];
++        const float s10 = by10.x + by10.y + by10.z + by10.w;
++        const float s132 = by132.x + by132.y + by132.z + by132.w;
++        const float s20 = by20.x + by20.y + by20.z + by20.w;
++        const float s232 = by232.x + by232.y + by232.z + by232.w;
++        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++            const uint ib = ib_first + i * (K / QUANT_K) + bk;
++            const vec2 dm = vec2(data_a[ib].dm);
++            const uint scale0_u32 = data_a_packed16[ib].scales[v_im];
++            const uint scale4_u32 = data_a_packed16[ib].scales[v_im + 2];
++            const uint scale8_u32 = data_a_packed16[ib].scales[v_im + 4];
++            const uint scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
++            const uint scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
++            const vec4 sc0123 = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
++            const vec4 sc4567 = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
++            const uint qs0 = data_a_packed32[ib].qs[q_offset / 4];
++            const uint qs64 = data_a_packed32[ib].qs[q_offset / 4 + 16];
++#if defined(DATA_A_Q5_K)
++            // Bit j of byte l of qh is the fifth bit of value l of the block's 32-value run j.
++            // This lane's values are in runs 2 * v_im, 2 * v_im + 1, 2 * v_im + 4 and 2 * v_im + 5.
++            const uint qh = data_a_packed32[ib].qh[l0 / 4] >> (2 * v_im);
++            const uint h0 = (qh & 0x01010101) << 4;
++            const uint h32 = (qh & 0x02020202) << 3;
++            const uint h128 = qh & 0x10101010;
++            const uint h160 = (qh & 0x20202020) >> 1;
++#else
++            const uint h0 = 0, h32 = 0, h128 = 0, h160 = 0;
++#endif
++            const float sx = dot(by10, vec4(unpack8((qs0 & 0x0F0F0F0F) | h0)));
++            const float sy = dot(by132, vec4(unpack8(((qs0 >> 4) & 0x0F0F0F0F) | h32)));
++            const float sz = dot(by20, vec4(unpack8((qs64 & 0x0F0F0F0F) | h128)));
++            const float sw = dot(by232, vec4(unpack8(((qs64 >> 4) & 0x0F0F0F0F) | h160)));
++            const float smin = s10 * sc0123.z + s132 * sc0123.w + s20 * sc4567.z + s232 * sc4567.w;
++            acc[i] += dm.x * (sx * sc0123.x + sy * sc0123.y + sz * sc4567.x + sw * sc4567.y) - dm.y * smin;
++        }
++    }
++}
++#elif defined(DATA_A_Q6_K)
++// q6_K, with the work divided as in mul_mat_vec_q6_k.comp: 16 lanes per block, and 16 values per lane in 4 groups of 4,
++// 32 apart. A step covers ROW_LANES / 16 blocks.
++void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
++    const uint nb = K / QUANT_K;                    // blocks per row
++    const uint bps = ROW_LANES / 16;                // blocks per step
++    const uint itid = lane % 16;
++    const uint v_im = itid / 8;                     // 0: values 0..127, 1: 128..255
++    const uint v_in = itid % 8;
++    const uint l0 = 4 * v_in;
++    const uint ql_offset = 64 * v_im + l0;
++    const uint qh_offset = 32 * v_im + l0;
++    const uint s_offset = 8 * v_im + v_in / 4;      // the group scales: bytes s_offset, +2, +4, +6
++    const uint y_offset = 128 * v_im + l0;
++    const int s_shift = int(8 * (s_offset % 2));
++    [[unroll]] for (uint step = 0; step < (nb + bps - 1) / bps; ++step) {
++        const uint bk = step * bps + lane / 16;
++        if (nb % bps != 0 && bk >= nb) {
++            continue;
++        }
++        const uint y = b_base + (bk * QUANT_K + y_offset) / 4;
++        const vec4 by0 = data_b4[y];
++        const vec4 by32 = data_b4[y + 8];
++        const vec4 by64 = data_b4[y + 16];
++        const vec4 by96 = data_b4[y + 24];
++        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
++            const uint ib = ib_first + i * (K / QUANT_K) + bk;
++            const uint ql0 = uint(data_a_packed16[ib].ql[ql_offset / 2]) | (uint(data_a_packed16[ib].ql[ql_offset / 2 + 1]) << 16);
++            const uint ql32 = uint(data_a_packed16[ib].ql[ql_offset / 2 + 16]) | (uint(data_a_packed16[ib].ql[ql_offset / 2 + 17]) << 16);
++            const uint qh = uint(data_a_packed16[ib].qh[qh_offset / 2]) | (uint(data_a_packed16[ib].qh[qh_offset / 2 + 1]) << 16);
++            const vec4 q0 = vec4(unpack8((ql0 & 0x0F0F0F0F) | ((qh & 0x03030303) << 4))) - 32.0;
++            const vec4 q1 = vec4(unpack8((ql32 & 0x0F0F0F0F) | ((qh & 0x0C0C0C0C) << 2))) - 32.0;
++            const vec4 q2 = vec4(unpack8(((ql0 >> 4) & 0x0F0F0F0F) | (qh & 0x30303030))) - 32.0;
++            const vec4 q3 = vec4(unpack8(((ql32 >> 4) & 0x0F0F0F0F) | ((qh & 0xC0C0C0C0) >> 2))) - 32.0;
++            const float sc0 = float(bitfieldExtract(int(data_a_packed16[ib].scales[s_offset / 2]), s_shift, 8));
++            const float sc1 = float(bitfieldExtract(int(data_a_packed16[ib].scales[s_offset / 2 + 1]), s_shift, 8));
++            const float sc2 = float(bitfieldExtract(int(data_a_packed16[ib].scales[s_offset / 2 + 2]), s_shift, 8));
++            const float sc3 = float(bitfieldExtract(int(data_a_packed16[ib].scales[s_offset / 2 + 3]), s_shift, 8));
++            acc[i] += float(data_a[ib].d) * (dot(by0, q0) * sc0 + dot(by32, q1) * sc1 + dot(by64, q2) * sc2 + dot(by96, q3) * sc3);
++        }
++    }
++}
++#else
++void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
++    rows_dot_generic(ib_first, b_base, lane, acc);
++}
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp b/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
+index 48f991ab2056..36992b3ce5d0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
+@@ -20,33 +20,7 @@ const uint num_threads = 256;
+ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+ #endif
+ 
+-float op_abs(float x) {
+-    return abs(x);
+-}
+-
+-float op_sgn(float x) {
+-    return sign(x);
+-}
+-
+-float op_neg(float x) {
+-    return -x;
+-}
+-
+-float op_sqr(float x) {
+-    return x * x;
+-}
+-
+-float op_sqrt(float x) {
+-    return sqrt(x);
+-}
+-
+-float op_sin(float x) {
+-    return sin(x);
+-}
+-
+-float op_cos(float x) {
+-    return cos(x);
+-}
++#include "unary_ops.glsl"
+ 
+ float op_clamp(float x) {
+     return clamp(x, p.param1, p.param2);
+@@ -56,90 +30,6 @@ float op_leaky_relu(float x) {
+     return max(x, 0.0f) + min(x, 0.0f) * p.param1;
+ }
+ 
+-float op_step(float x) {
+-    return x > 0.0f ? 1.0f : 0.0f;
+-}
+-
+-float op_tanh(float x) {
+-    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+-}
+-
+-float op_expm1(float x);
+-
+-float op_elu(float x) {
+-    return x < 0.0f ? op_expm1(x) : x;
+-}
+-
+-float op_relu(float x) {
+-    return max(x, 0.0f);
+-}
+-
+-float op_sigmoid(float x) {
+-    return 1.0f / (1.0f + exp(-x));
+-}
+-
+-float op_gelu(float x) {
+-    const float GELU_COEF_A    = 0.044715f;
+-    const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+-    const float val = SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x);
+-    return 0.5f*x*(2.0f - 2.0f / (exp(2.0f * val) + 1.0f));
+-}
+-
+-float op_gelu_quick(float x) {
+-    const float GELU_QUICK_COEF = -1.702f;
+-    return x * (1.0f / (1.0f + exp(GELU_QUICK_COEF * x)));
+-}
+-
+-float op_silu(float x) {
+-    return x / (1.0f + exp(-x));
+-}
+-
+-float op_hardswish(float x) {
+-    return x * min(1.0f, max(0.0f, (x + 3.0f) / 6.0f));
+-}
+-
+-float op_hardsigmoid(float x) {
+-    return min(1.0f, max(0.0f, (x + 3.0f) / 6.0f));
+-}
+-
+-float op_exp(float x) {
+-    return exp(x);
+-}
+-
+-float op_expm1(float x) {
+-    // exp(x) - 1 loses many ulps to cancellation near zero.  Use a degree-6
+-    // Taylor expansion for |x| <= 1/4: the omitted x^7/5040 term is < 1.3e-8,
+-    // about 0.5 ulp at expm1(0.25), and a host-side f32 model stays within
+-    // 2 ulps over the interval.  The first native exp(x)-1 values outside the
+-    // cutoff are about 1 ulp for +0.25 and 2 ulps for -0.25.
+-    if (abs(x) <= 0.25f) {
+-        return x * (1.0f + x * (0.5f + x * ((1.0f/6.0f) + x * ((1.0f/24.0f) + x * ((1.0f/120.0f) + x * (1.0f/720.0f))))));
+-    }
+-    return exp(x) - 1.0f;
+-}
+-
+-float op_softplus(float x) {
+-    return (x > 20.0f) ? x : log1p(exp(x));
+-}
+-
+-float op_gelu_erf(float a) {
+-    // based on Abramowitz and Stegun formula 7.1.26 or similar Hastings' approximation
+-    const float p_erf  = 0.3275911f;
+-    const float a1_erf = 0.254829592f;
+-    const float a2_erf = -0.284496736f;
+-    const float a3_erf = 1.421413741f;
+-    const float a4_erf = -1.453152027f;
+-    const float a5_erf = 1.061405429f;
+-
+-    const float SQRT_2_INV = 0.70710678118654752440084436210484f;
+-    const float a_div_sqr2 = a * SQRT_2_INV;
+-    const float sign_x = sign(a_div_sqr2);
+-    const float x = abs(a_div_sqr2);
+-    const float t = 1.0f / (1.0f + p_erf * x);
+-    const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
+-    return 0.5f * a * (1.0f + sign_x * y);
+-}
+-
+ #if !defined(UNARY_MUL_FUSION)
+ float op_xielu(float x) {
+     const float alpha_n = p.param1;
+@@ -156,25 +46,6 @@ float op_xielu(float x) {
+ }
+ #endif
+ 
+-float op_floor(float x) {
+-    return floor(x);
+-}
+-
+-float op_ceil(float x) {
+-    return ceil(x);
+-}
+-
+-float op_round(float x) {
+-    // Round halfway cases away from zero as roundf does.
+-    // x - trunc(x) is exact, x + 0.5 is not for 0.49999997 or odd integers >= 2^23
+-    const float t = trunc(x);
+-    return abs(x - t) >= 0.5f ? t + sign(x) : t;
+-}
+-
+-float op_trunc(float x) {
+-    return trunc(x);
+-}
+-
+ void main() {
+     uint idx = get_idx();
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl
+new file mode 100644
+index 000000000000..85fe340d375b
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl
+@@ -0,0 +1,140 @@
++// Elementwise unary ops, shared by unary.comp and generated epilogues (ggml-vulkan-codegen).
++// Ops with parameters (clamp, leaky_relu, xielu) read push constants, so they stay in unary.comp.
++
++#ifndef UNARY_OPS_GLSL
++#define UNARY_OPS_GLSL
++
++#include "utils.glsl"
++
++float op_abs(float x) {
++    return abs(x);
++}
++
++float op_sgn(float x) {
++    return sign(x);
++}
++
++float op_neg(float x) {
++    return -x;
++}
++
++float op_sqr(float x) {
++    return x * x;
++}
++
++float op_sqrt(float x) {
++    return sqrt(x);
++}
++
++float op_sin(float x) {
++    return sin(x);
++}
++
++float op_cos(float x) {
++    return cos(x);
++}
++
++float op_step(float x) {
++    return x > 0.0f ? 1.0f : 0.0f;
++}
++
++float op_tanh(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++float op_expm1(float x);
++
++float op_elu(float x) {
++    return x < 0.0f ? op_expm1(x) : x;
++}
++
++float op_relu(float x) {
++    return max(x, 0.0f);
++}
++
++float op_sigmoid(float x) {
++    return 1.0f / (1.0f + exp(-x));
++}
++
++float op_gelu(float x) {
++    const float GELU_COEF_A    = 0.044715f;
++    const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
++    const float val = SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x);
++    return 0.5f*x*(2.0f - 2.0f / (exp(2.0f * val) + 1.0f));
++}
++
++float op_gelu_quick(float x) {
++    const float GELU_QUICK_COEF = -1.702f;
++    return x * (1.0f / (1.0f + exp(GELU_QUICK_COEF * x)));
++}
++
++float op_silu(float x) {
++    return x / (1.0f + exp(-x));
++}
++
++float op_hardswish(float x) {
++    return x * min(1.0f, max(0.0f, (x + 3.0f) / 6.0f));
++}
++
++float op_hardsigmoid(float x) {
++    return min(1.0f, max(0.0f, (x + 3.0f) / 6.0f));
++}
++
++float op_exp(float x) {
++    return exp(x);
++}
++
++float op_expm1(float x) {
++    // exp(x) - 1 loses many ulps to cancellation near zero.  Use a degree-6
++    // Taylor expansion for |x| <= 1/4: the omitted x^7/5040 term is < 1.3e-8,
++    // about 0.5 ulp at expm1(0.25), and a host-side f32 model stays within
++    // 2 ulps over the interval.  The first native exp(x)-1 values outside the
++    // cutoff are about 1 ulp for +0.25 and 2 ulps for -0.25.
++    if (abs(x) <= 0.25f) {
++        return x * (1.0f + x * (0.5f + x * ((1.0f/6.0f) + x * ((1.0f/24.0f) + x * ((1.0f/120.0f) + x * (1.0f/720.0f))))));
++    }
++    return exp(x) - 1.0f;
++}
++
++float op_softplus(float x) {
++    return (x > 20.0f) ? x : log1p(exp(x));
++}
++
++float op_gelu_erf(float a) {
++    // based on Abramowitz and Stegun formula 7.1.26 or similar Hastings' approximation
++    const float p_erf  = 0.3275911f;
++    const float a1_erf = 0.254829592f;
++    const float a2_erf = -0.284496736f;
++    const float a3_erf = 1.421413741f;
++    const float a4_erf = -1.453152027f;
++    const float a5_erf = 1.061405429f;
++
++    const float SQRT_2_INV = 0.70710678118654752440084436210484f;
++    const float a_div_sqr2 = a * SQRT_2_INV;
++    const float sign_x = sign(a_div_sqr2);
++    const float x = abs(a_div_sqr2);
++    const float t = 1.0f / (1.0f + p_erf * x);
++    const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
++    return 0.5f * a * (1.0f + sign_x * y);
++}
++
++float op_floor(float x) {
++    return floor(x);
++}
++
++float op_ceil(float x) {
++    return ceil(x);
++}
++
++float op_round(float x) {
++    // Round halfway cases away from zero as roundf does.
++    // x - trunc(x) is exact, x + 0.5 is not for 0.49999997 or odd integers >= 2^23
++    const float t = trunc(x);
++    return abs(x - t) >= 0.5f ? t + sign(x) : t;
++}
++
++float op_trunc(float x) {
++    return trunc(x);
++}
++
++#endif // UNARY_OPS_GLSL
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 5e6eab1d0242..c35b82dbee57 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -817,6 +817,10 @@ void process_shaders() {
+         std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+ 
+         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
++        // The MoE kernels, for every type with a dequantize4, which leaves out the ternary types.
++        if (tname != "tq1_0" && tname != "tq2_0") {
++            string_to_spv("mul_mat_vec_moe_" + tname + "_f32", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}}));
++        }
+         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
+ 
+         string_to_spv("mul_mat_vec_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+@@ -833,6 +837,7 @@ void process_shaders() {
+             string_to_spv("mul_mat_vec_" + tname + "_f16_f32_ocp_subgroup", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_f32_f32_ocp_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_f16_f32_ocp_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
++            string_to_spv("mul_mat_vec_moe_" + tname + "_f32_ocp", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"D_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_ocp", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_ocp_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+             string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_ocp_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 27c580dc0cd7..c8b2ce484bf4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9850,6 +9850,100 @@ struct test_moe_reduce : public test_case {
+     }
+ };
+ 
++// Weight scale modes: 0 = none unless required, 1 = scalar, 2 = per expert (per row for dense), 3 = per row and expert.
++static ggml_tensor * moe_mul_mat(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids, int scale) {
++    if (scale == 0 && ggml_needs_scale(w->type)) {
++        scale = 1;
++    }
++    ggml_tensor * scale_w = nullptr;
++    ggml_tensor * scale_a = nullptr;
++    if (scale == 1) {
++        scale_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++    } else if (scale == 2) {
++        scale_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ids ? w->ne[2] : w->ne[1]);
++    } else if (scale == 3) {
++        scale_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[1], w->ne[2]);
++    }
++    if (scale_w) {
++        scale_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++    }
++    return ids ? ggml_mul_mat_id_ext(ctx, w, x, ids, scale_w, scale_a) : ggml_mul_mat_ext(ctx, w, x, scale_w, scale_a);
++}
++
++// The MoE down projection and expert sum as llama-graph builds them.
++struct test_moe_down_sum : public test_case {
++    const ggml_type type;
++    const int n_mats, n_used;
++    const int64_t m, k;
++    const int bias;     // per-expert biases (ADD_ID) before the routing weights, as in gpt-oss: 1 a bias tensor, 2 the projection itself
++    const int64_t n;    // tokens
++    const int scale;    // weight scales, see moe_mul_mat
++    const int w_layout; // the routing weights: 0 is [1, n_used, n], 1 is [2, n_used/2, n] (broadcast), 2 is a view at byte offset 4
++
++    std::string vars() override {
++        return VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MOE_DOWN_SUM";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
++                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
++        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
++        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
++        // Match the top-k ID view, with n_used slots per token and an n_mats row stride.
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
++        if (n_mats != n_used) {
++            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
++        }
++        ggml_tensor * w = nullptr;
++        if (w_layout == 1) {
++            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, n_used / 2, n);
++        } else if (w_layout == 2) {
++            ggml_tensor * w_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_used * n + 1);
++            w = ggml_view_3d(ctx, w_all, 1, n_used, n, sizeof(float), n_used * sizeof(float), sizeof(float));
++        } else {
++            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
++        }
++        ggml_tensor * mm = moe_mul_mat(ctx, a, act, ids, scale);
++        if (bias) {
++            GGML_ASSERT(bias == 1 || (n_used == n_mats && n == 1));
++            mm = ggml_add_id(ctx, mm, bias == 2 ? mm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
++        }
++        ggml_tensor * experts = ggml_mul(ctx, mm, w);
++        std::vector<ggml_tensor *> views(n_used);
++        for (int e = 0; e < n_used; ++e) {
++            views[e] = ggml_view_2d(ctx, experts, m, n, experts->nb[2], e * experts->nb[1]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, views[e]);
++            }
++        }
++        ggml_tensor * out = views[0];
++        for (int e = 1; e < n_used; ++e) {
++            out = ggml_add(ctx, out, views[e]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, out);
++            }
++        }
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        init_mul_mat_id_tensors(ctx, n_mats);
++    }
++};
++
+ // mul_mat with src1 in [0, 1]: a zero-mean src1 hides errors in the zero point or the min of a quantized src0
+ struct test_mul_mat_pos : public test_mul_mat {
+     using test_mul_mat::test_mul_mat;
+@@ -10050,6 +10144,18 @@ struct test_mul_mat_fusion : public test_case {
+     const bool skip; // set some ids to a negative value (only for use_id)
+     const ggml_type type_b; // type of the input
+ 
++    enum gate_up_variant { NORMAL, GATE_OUTPUT, MERGED_GATE_READER, GATE_ONLY, MERGED_GATE_ONLY, GATE_AS_SCALE, ZERO_EXPERT_STRIDE };
++    struct gate_up_options {
++        int experts, used;
++        bool bias = false;
++        int scale = 0;
++        gate_up_variant variant = NORMAL;
++    };
++    bool gate_up_only = false;
++    int scale = 0;
++    gate_up_variant variant = NORMAL;
++    std::vector<ggml_tensor *> verify;
++
+     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
+                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
+                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false,
+@@ -10061,11 +10167,22 @@ struct test_mul_mat_fusion : public test_case {
+         }
+     }
+ 
++    test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t tokens, int64_t rows, int64_t k, gate_up_options opts)
++        : test_mul_mat_fusion(type, op, tokens, rows, k, opts.experts > 0, opts.experts, opts.used, opts.experts > 0,
++                              opts.bias, true, false, {1, 1}) {
++        gate_up_only = true;
++        scale = opts.scale;
++        variant = opts.variant;
++    }
++
+     std::string vars() override {
+         std::string s = VARS_TO_STR14(type, glu_op, m, n, k, use_id, n_mats, n_used, b, with_bias, with_gate, with_lane_scale, batch_dims, skip);
+         if (type_b != GGML_TYPE_F32) {
+             s += "," + VAR_TO_STR(type_b);
+         }
++        if (gate_up_only) {
++            s += ",gate_up_only=1," + VARS_TO_STR2(scale, variant);
++        }
+         return s;
+     }
+ 
+@@ -10075,7 +10192,9 @@ struct test_mul_mat_fusion : public test_case {
+     }
+ 
+     bool run_whole_graph() override { return true; }
+-    bool use_weight_context() override { return use_id && (with_lane_scale || ggml_needs_scale(type)); }
++    bool use_weight_context() override { return !gate_up_only && use_id && (with_lane_scale || ggml_needs_scale(type)); }
++
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+ 
+     ggml_tensor * build_gate(ggml_context * ctx, ggml_tensor * ffn_gate, ggml_tensor * ffn_up) {
+         ggml_tensor * out = nullptr;
+@@ -10085,7 +10204,7 @@ struct test_mul_mat_fusion : public test_case {
+                 constexpr float limit = 7.0f;
+                 out = ggml_swiglu_oai(ctx, ffn_gate, ffn_up, alpha, limit);
+             } else if (glu_op == GGML_GLU_OP_SWIGLU_CLAMP) {
+-                constexpr float limit = 10.0f;
++                const float limit = gate_up_only ? 7.0f : 10.0f;
+                 out                   = ggml_swiglu_clamp(ctx, ffn_gate, ffn_up, limit);
+             } else {
+                 out = ggml_glu_split(ctx, ffn_gate, ffn_up, glu_op);
+@@ -10100,97 +10219,87 @@ struct test_mul_mat_fusion : public test_case {
+     }
+ 
+     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+-        if (!use_id) {
+-            const int              channels = batch_dims[0];
+-            const int              samples  = batch_dims[1];
+-            std::array<int64_t, 4> ne       = { k, m, channels, samples };
+-            std::array<int64_t, 4> ne0      = { k, n, channels, samples };
+-
+-            ggml_tensor * cur  = ggml_new_tensor(ctx, type_b, 4, ne.data());
+-            ggml_tensor * gate = with_gate ? ggml_new_tensor(ctx, type, 4, ne0.data()) : nullptr;
+-            ggml_tensor * up   = ggml_new_tensor(ctx, type, 4, ne0.data());
+-
+-            auto build_lane_up = [&]() {
+-                ggml_tensor * scale = (with_lane_scale || ggml_needs_scale(up->type))
+-                    ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+-                ggml_tensor * ffn_up = ggml_mul_mat_ext(ctx, up, cur, scale, nullptr);
+-                if (with_bias) {
+-                    std::array<int64_t, 4> bias_ne = { ffn_up->ne[0], 1, channels, samples };
+-                    ggml_tensor * up_bias = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias_ne.data());
+-                    ffn_up = ggml_add(ctx, ffn_up, up_bias);
+-                }
+-                return ffn_up;
+-            };
+-
+-            auto build_lane_gate = [&]() {
+-                ggml_tensor * scale = (with_lane_scale || ggml_needs_scale(gate->type))
+-                    ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+-                ggml_tensor * ffn_gate = ggml_mul_mat_ext(ctx, gate, cur, scale, nullptr);
+-                if (with_bias) {
+-                    std::array<int64_t, 4> bias_ne   = { ffn_gate->ne[0], 1, channels, samples };
+-                    ggml_tensor * gate_bias = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias_ne.data());
+-                    ffn_gate = ggml_add(ctx, ffn_gate, gate_bias);
+-                }
+-                return ffn_gate;
+-            };
+-
+-            ggml_tensor * ffn_up = build_lane_up();
+-            ggml_tensor * ffn_gate = with_gate ? build_lane_gate() : nullptr;
+-
+-            ggml_tensor * out = with_gate ? build_gate(ctx, ffn_gate, ffn_up) : ffn_up;
+-
+-            std::array<int64_t, 4> bias2_ne   = { out->ne[0], 1, channels, samples };
+-            ggml_tensor * bias2 = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias2_ne.data());
+-            out = ggml_add(ctx, out, bias2);
+-
+-            ggml_set_name(out, "out");
+-            return out;
+-        } else {
+-            ggml_tensor * gates = ggml_new_tensor_3d(ctx, type, k, n, n_mats);
+-            ggml_tensor * ups   = ggml_new_tensor_3d(ctx, type, k, n, n_mats);
+-            ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, m);
+-
+-            if (n_used != n_mats) {
++        ggml_tensor * ids = nullptr;
++        ggml_tensor * cur;
++        if (use_id) {
++            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, m);
++            ggml_set_name(ids, "ids");
++            if (n_mats != n_used) {
+                 ids = ggml_view_2d(ctx, ids, n_used, m, ids->nb[1], 0);
+             }
+-
+-            ggml_tensor * cur = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, m);
++            cur = ggml_new_tensor_3d(ctx, type_b, k, b ? 1 : n_used, m);
+             ggml_set_name(cur, "cur");
++        } else {
++            cur = ggml_new_tensor_4d(ctx, type_b, k, m, batch_dims[0], batch_dims[1]);
++        }
+ 
+-            auto build_lane_up = [&]() {
+-                ggml_tensor * scale = (with_lane_scale || ggml_needs_scale(ups->type))
+-                    ? ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_mats) : nullptr;
+-                ggml_tensor * ffn_up = ggml_mul_mat_id_ext(ctx, ups, cur, ids, scale, nullptr);
+-                if (with_bias) {
+-                    ggml_tensor * up_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_up->ne[0], n_mats);
+-                    ffn_up = ggml_add_id(ctx, ffn_up, up_bias_param, ids);
++        auto weights = [&](int64_t rows) {
++            if (!use_id) {
++                return ggml_new_tensor_4d(ctx, type, k, rows, batch_dims[0], batch_dims[1]);
++            }
++            ggml_tensor * w = ggml_new_tensor_3d(ctx, type, k, rows, n_mats);
++            if (variant == ZERO_EXPERT_STRIDE) {
++                GGML_ASSERT(n_mats == 1 && n_used == 1);
++                w = ggml_view_3d(ctx, w, k, rows, 1, w->nb[1], 0, 0);
++            }
++            return w;
++        };
++        auto project = [&](ggml_tensor * w, ggml_tensor * gate_scale = nullptr) {
++            ggml_tensor * mm;
++            if (gate_scale) {
++                mm = ggml_mul_mat_id_ext(ctx, w, cur, ids, gate_scale, nullptr);
++            } else if (gate_up_only) {
++                mm = moe_mul_mat(ctx, w, cur, ids, scale);
++            } else {
++                ggml_tensor * sw = nullptr;
++                if (with_lane_scale || ggml_needs_scale(type)) {
++                    sw = ggml_new_tensor_1d(ids ? ctx_weights : ctx, GGML_TYPE_F32, ids ? n_mats : 1);
+                 }
+-                return ffn_up;
+-            };
+-
+-            auto build_lane_gate = [&]() {
+-                ggml_tensor * scale = (with_lane_scale || ggml_needs_scale(gates->type))
+-                    ? ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_mats) : nullptr;
+-                ggml_tensor * ffn_gate = ggml_mul_mat_id_ext(ctx, gates, cur, ids, scale, nullptr);
+-                if (with_bias) {
+-                    ggml_tensor * gate_bias_param = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ffn_gate->ne[0], n_mats);
+-                    ffn_gate = ggml_add_id(ctx, ffn_gate, gate_bias_param, ids);
++                mm = ids ? ggml_mul_mat_id_ext(ctx, w, cur, ids, sw, nullptr) : ggml_mul_mat_ext(ctx, w, cur, sw, nullptr);
++            }
++            if (with_bias) {
++                if (ids) {
++                    mm = ggml_add_id(ctx, mm, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_mats), ids);
++                } else {
++                    mm = ggml_add(ctx, mm, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, 1, batch_dims[0], batch_dims[1]));
+                 }
+-                return ffn_gate;
+-            };
+-
+-            ggml_tensor * ffn_up = build_lane_up();
+-            ggml_tensor * ffn_gate = with_gate ? build_lane_gate() : nullptr;
+-
+-            ggml_tensor * out = with_gate ? build_gate(ctx, ffn_gate, ffn_up) : ffn_up;
+-
+-            std::array<int64_t, 4> scale_ne { 1, out->ne[1], out->ne[2], out->ne[3] };
+-            ggml_tensor * scale = ggml_new_tensor(ctx, out->type, 4, scale_ne.data());
+-            out = ggml_mul(ctx, out, scale);
++            }
++            return mm;
++        };
+ 
+-            ggml_set_name(out, "out");
+-            return out;
++        ggml_tensor * gate = nullptr;
++        ggml_tensor * up;
++        if (variant == MERGED_GATE_READER || variant == MERGED_GATE_ONLY) {
++            ggml_tensor * gu = project(weights(2 * n));
++            gate = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], 0);
++            up   = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], n * gu->nb[0]);
++        } else {
++            ggml_tensor * gate_w = with_gate ? weights(n) : nullptr;
++            ggml_tensor * up_w = weights(n);
++            gate = with_gate ? project(gate_w) : nullptr;
++            up = project(up_w, variant == GATE_AS_SCALE ? gate : nullptr);
++        }
++        ggml_tensor * out = with_gate ? build_gate(ctx, gate, up) : up;
++        if (variant == GATE_OUTPUT) {
++            ggml_set_output(gate);
++            verify = { gate, out };
++        } else if (variant == MERGED_GATE_READER) {
++            out = ggml_add(ctx, out, ggml_scale(ctx, gate, 0.5f));
++        } else if (variant == GATE_ONLY || variant == MERGED_GATE_ONLY) {
++            if (mode == MODE_TEST) {
++                ggml_build_forward_order(gf, out);
++            }
++            return gate;
++        }
++        if (!gate_up_only) {
++            if (ids) {
++                out = ggml_mul(ctx, out, ggml_new_tensor_3d(ctx, out->type, 1, n_used, m));
++            } else {
++                out = ggml_add(ctx, out, ggml_new_tensor_4d(ctx, out->type, n, 1, batch_dims[0], batch_dims[1]));
++            }
+         }
++        ggml_set_name(out, "out");
++        return out;
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+@@ -10200,11 +10309,15 @@ struct test_mul_mat_fusion : public test_case {
+             }
+         } else {
+             init_mul_mat_id_tensors(ctx, n_mats, skip);
++            if (variant == ZERO_EXPERT_STRIDE) {
++                const int32_t skip_id = -1;
++                ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), &skip_id, 0, sizeof(skip_id));
++            }
+         }
+     }
+ 
+     double max_nmse_err() override {
+-        return 5e-3;
++        return gate_up_only ? 5e-4 : 5e-3;
+     }
+ 
+     double max_nmse_err(ggml_backend_t backend) override {
+@@ -16654,6 +16767,46 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
+     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
+ 
++    using variant = test_mul_mat_fusion::gate_up_variant;
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::GATE_OUTPUT}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::MERGED_GATE_READER}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::GATE_ONLY}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::MERGED_GATE_ONLY}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU_OAI, 1, 64, 512, {16, 4, true,  0, variant::GATE_ONLY}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F32,  GGML_GLU_OP_SWIGLU,     1, 64, 512, { 4, 4, false, 3, variant::GATE_AS_SCALE}));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F32,  GGML_GLU_OP_SWIGLU,     2, 32, 128, { 1, 1, false, 0, variant::ZERO_EXPERT_STRIDE}));
++    // This shape exceeds the workgroup count limit on some devices.
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F32, GGML_GLU_OP_SWIGLU, 1, 32768, 8, {8, 8}));
++
++    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 1));
++    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 2));
++    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_F32, 4, 4, 64, 512, 2));
++    for (ggml_type type : all_types) {
++        // Three K-quant blocks exercise the odd block tail in both the routed and dense kernels.
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, {16, 4}));
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, { 0, 1}));
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU_OAI, 2, 64, 512, {16, 4, true}));
++        test_cases.emplace_back(new test_moe_down_sum(type, 16, 8, 64, 512));
++        test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 768, 1, 2));
++        if (ggml_blck_size(type) <= 64) {
++            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 64, 448, {16, 4}));
++            test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 1856));
++        }
++    }
++    for (ggml_glu_op glu : {GGML_GLU_OP_REGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_GEGLU_QUICK, GGML_GLU_OP_SWIGLU_CLAMP}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, glu, 1, 64, 512, {16, 4}));
++    }
++    for (int scale : {1, 2, 3}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU_OAI, 1, 64, 512, {16, 4, true, scale}));
++        test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 1, 3, scale));
++    }
++    for (int scale : {1, 2}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU, 1, 64, 1024, {0, 1, false, scale}));
++    }
++    for (int n : {5, 8}) {
++        test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));
++    }
++
+     // gdn + cache cpy fusion
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
+-- 
+2.43.0
+
