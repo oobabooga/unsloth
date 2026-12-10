@@ -1,0 +1,121 @@
+diff --git a/tests/test_rms_layernorm_multirow_settings.py b/tests/test_rms_layernorm_multirow_settings.py
+index daddbda..8efaa00 100644
+--- a/tests/test_rms_layernorm_multirow_settings.py
++++ b/tests/test_rms_layernorm_multirow_settings.py
+@@ -53,8 +53,12 @@ def _rocm_build():
+     return module
+ 
+ 
+-def _load(hip, lanes):
+-    """Exec _multirow_settings (+ _hip_wavefront) against a fake torch."""
++def _load(
++    hip,
++    lanes,
++    unsafe = (),
++):
++    """Exec _multirow_settings (+ _hip_wavefront, _hip_multirow_unsafe) against a fake torch."""
+     calls = []
+ 
+     def wavefront(index):
+@@ -76,6 +80,7 @@ def _load(hip, lanes):
+     }
+     exec(compile(ast.Module([FUNCS["_multirow_settings"]], []), str(SOURCE), "exec"), ns)
+     ns["_hip_wavefront"] = wavefront
++    ns["_hip_multirow_unsafe"] = lambda index: index in unsafe
+     return ns["_multirow_settings"], calls
+ 
+ 
+@@ -104,6 +109,56 @@ def test_hip_settings_divide_by_the_wavefront(lanes):
+     assert settings(128, types.SimpleNamespace(index = 3)) is not None and calls[-1] == 3
+ 
+ 
++def test_hip_unsafe_arch_stays_one_row():
++    settings, calls = _load(hip = "7.0", lanes = 32, unsafe = (1,))
++    dev = lambda i: types.SimpleNamespace(index = i)
++    assert all(settings(n, dev(1)) is None for n in (33, 64, 100, 128))
++    assert settings(128, dev(0)) == (128, 32, 4, 4)
++    assert 1 not in calls
++
++
++def _unsafe_with_arch(arch):
++    ns = {"functools": functools}
++    exec(
++        compile(
++            ast.Module(
++                [
++                    n
++                    for n in TREE.body
++                    if isinstance(n, ast.Assign)
++                    and getattr(n.targets[0], "id", None) == "_HIP_MULTIROW_UNSAFE_ARCHS"
++                ]
++                + [FUNCS["_hip_multirow_unsafe"]],
++                [],
++            ),
++            str(SOURCE),
++            "exec",
++        ),
++        ns,
++    )
++    props = types.SimpleNamespace(gcnArchName = arch)
++    ns["torch"] = types.SimpleNamespace(
++        cuda = types.SimpleNamespace(get_device_properties = lambda i: props)
++    )
++    return ns["_hip_multirow_unsafe"](0)
++
++
++@pytest.mark.parametrize(
++    "arch, unsafe",
++    [
++        ("gfx1152", True),
++        ("gfx1151", True),
++        ("gfx1150:xnack-", True),
++        ("gfx1201", False),
++        ("gfx1100", False),
++        ("gfx942:sramecc+:xnack-", False),
++        ("", False),
++    ],
++)
++def test_unsafe_arch_table(arch, unsafe):
++    assert _unsafe_with_arch(arch) is unsafe
++
++
+ def test_hip_unknown_wavefront_stays_one_row():
+     settings, _ = _load(hip = "7.0", lanes = None)
+     assert all(settings(n) is None for n in (33, 64, 100, 128))
+diff --git a/unsloth/kernels/rms_layernorm.py b/unsloth/kernels/rms_layernorm.py
+index db1223d..869e293 100644
+--- a/unsloth/kernels/rms_layernorm.py
++++ b/unsloth/kernels/rms_layernorm.py
+@@ -624,6 +624,20 @@ def _hip_wavefront(index):
+     return lanes if lanes in (32, 64) else None
+ 
+ 
++# RDNA 3.5 APUs (gfx115x): the narrow-row forward intermittently writes one row as NaN from finite
++# input (Qwen3 q_norm / k_norm, head_dim 128, gfx1152); the per-arch self-check is too short to catch it.
++_HIP_MULTIROW_UNSAFE_ARCHS = ("gfx1150", "gfx1151", "gfx1152", "gfx1153")
++
++
++@functools.lru_cache(maxsize = None)
++def _hip_multirow_unsafe(index):
++    try:
++        arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", ""))
++    except Exception:
++        return False
++    return arch.split(":")[0].lower() in _HIP_MULTIROW_UNSAFE_ARCHS
++
++
+ def _multirow_settings(n_cols, device = None):
+     # Only widths 33..128 (one element per lane) can replay the one-row order; others stay one-row.
+     if not _MULTIROW:
+@@ -633,7 +647,10 @@ def _multirow_settings(n_cols, device = None):
+         return None
+     if is_rocm_torch(torch):
+         index = device.index if device is not None and device.index is not None else None
+-        lanes = _hip_wavefront(torch.cuda.current_device() if index is None else index)
++        index = torch.cuda.current_device() if index is None else index
++        if _hip_multirow_unsafe(index):
++            return None
++        lanes = _hip_wavefront(index)
+         if lanes is None:
+             return None
+         return (
