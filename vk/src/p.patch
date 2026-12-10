@@ -1,0 +1,210 @@
+From f173a79e71233e05851a4613ca5b620796d1072b Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 10 Dec 2026 10:38:36 -0800
+Subject: [PATCH] vulkan : split large staged host copies across threads
+
+Uploads from pageable host memory (mmap'd weights that the scheduler
+copies to the GPU for an offloaded op, e.g. routed experts kept in host
+memory) are memcpy'd into the host-visible staging buffer by one thread
+right before the submit while the GPU idles. Above 16 MiB the bytes of a
+submission's staged copies are split into contiguous chunks across up to
+min(8, cores/2) threads. GGML_VK_MEMCPY_THREADS=1 restores the serial copy.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  8 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp    |  4 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |  2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 83 ++++++++++++++++----
+ 4 files changed, 73 insertions(+), 24 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 778d012bcb7e..0490e6b63c87 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -413,9 +413,7 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
+ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     ggml_vk_ctx_end(subctx);
+ 
+-    for (auto & cpy : subctx->in_memcpys) {
+-        memcpy(cpy.dst, cpy.src, cpy.n);
+-    }
++    ggml_vk_run_memcpys(subctx->in_memcpys);
+ 
+     for (auto & mset : subctx->memsets) {
+         memset(mset.dst, mset.val, mset.n);
+@@ -426,9 +424,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
+-    for (auto & cpy : subctx->out_memcpys) {
+-        memcpy(cpy.dst, cpy.src, cpy.n);
+-    }
++    ggml_vk_run_memcpys(subctx->out_memcpys);
+ }
+ 
+ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_context& subctx, vk_buffer& dst, size_t offset, const ggml_tensor * tensor, bool sync_staging = false) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 322be993ad6b..be4da511ebd2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -141,9 +141,7 @@ static void ggml_vk_comm_set_slot(ggml_tensor * slot, const ggml_tensor * src, g
+ 
+ static void ggml_vk_comm_submit(ggml_backend_vk_context * ctx, vk_context & c, vk::Semaphore signal, uint64_t value) {
+     ggml_vk_ctx_end(c);
+-    for (auto & cpy : c->in_memcpys) {
+-        memcpy(cpy.dst, cpy.src, cpy.n);
+-    }
++    ggml_vk_run_memcpys(c->in_memcpys);
+     for (auto & mset : c->memsets) {
+         memset(mset.dst, mset.val, mset.n);
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index a3908b2bf074..d1d87d4bda09 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -97,6 +97,8 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx);
+ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx);
+ size_t ggml_vk_align_size(size_t width, size_t align);
+ void deferred_memcpy(void * dst, const void * src, size_t size, std::vector<vk_staging_memcpy>* memcpys = nullptr);
++// Runs the staged host copies of a submission; large batches are split across threads (GGML_VK_MEMCPY_THREADS, 1 = serial).
++void ggml_vk_run_memcpys(const std::vector<vk_staging_memcpy> & memcpys);
+ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_staging_memset>* memsets = nullptr);
+ 
+ // matmul
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 88592e59f100..b67c20d8e054 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,7 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <thread>
++
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+@@ -6957,9 +6959,7 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
+     vk_context cpy_ctx = ctx->transfer_ctx.lock();
+     ggml_vk_ctx_end(cpy_ctx);
+ 
+-    for (auto& cpy : cpy_ctx->in_memcpys) {
+-        memcpy(cpy.dst, cpy.src, cpy.n);
+-    }
++    ggml_vk_run_memcpys(cpy_ctx->in_memcpys);
+ 
+     ctx->transfer_semaphore.value++;
+     cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
+@@ -6974,6 +6974,67 @@ size_t ggml_vk_align_size(size_t width, size_t align) {
+     return CEIL_DIV(width, align) * align;
+ }
+ 
++// Staged uploads from pageable host memory (for example mmap'd expert weights offloaded per split) are memcpy'd into the
++// host-visible staging buffer by one thread right before the submit, while the GPU idles. Above a size threshold the bytes
++// are split into contiguous chunks across a few threads. GGML_VK_MEMCPY_THREADS=1 restores the serial copy.
++static uint32_t ggml_vk_memcpy_threads() {
++    static const uint32_t n = [] {
++        const char * env = getenv("GGML_VK_MEMCPY_THREADS");
++        if (env) {
++            return (uint32_t) std::max(1, atoi(env));
++        }
++        const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
++        return std::min<uint32_t>(8, std::max<uint32_t>(1, hw / 2));
++    }();
++    return n;
++}
++
++void ggml_vk_run_memcpys(const std::vector<vk_staging_memcpy> & memcpys) {
++    static constexpr size_t PAR_MIN_BYTES = 16u << 20;   // below this the thread start-up costs more than it saves
++    static constexpr size_t CHUNK_MIN     = 4u << 20;
++    size_t total = 0;
++    for (const auto & cpy : memcpys) {
++        total += cpy.n;
++    }
++    const uint32_t n_threads = ggml_vk_memcpy_threads();
++    if (n_threads <= 1 || total < PAR_MIN_BYTES) {
++        for (const auto & cpy : memcpys) {
++            memcpy(cpy.dst, cpy.src, cpy.n);
++        }
++        return;
++    }
++    const uint32_t nt = (uint32_t) std::min<size_t>(n_threads, std::max<size_t>(1, total / CHUNK_MIN));
++    const size_t per_thread = (total + nt - 1) / nt;
++    // thread t copies the byte range [t*per_thread, (t+1)*per_thread) of the concatenated copies
++    auto worker = [&](uint32_t t) {
++        size_t begin = t * per_thread;
++        size_t end   = std::min(total, begin + per_thread);
++        size_t pos   = 0;
++        for (const auto & cpy : memcpys) {
++            const size_t c0 = pos, c1 = pos + cpy.n;
++            pos = c1;
++            if (c1 <= begin) {
++                continue;
++            }
++            if (c0 >= end) {
++                break;
++            }
++            const size_t lo = std::max(begin, c0) - c0;
++            const size_t hi = std::min(end, c1) - c0;
++            memcpy((uint8_t *) cpy.dst + lo, (const uint8_t *) cpy.src + lo, hi - lo);
++        }
++    };
++    std::vector<std::thread> threads;
++    threads.reserve(nt - 1);
++    for (uint32_t t = 1; t < nt; ++t) {
++        threads.emplace_back(worker, t);
++    }
++    worker(0);
++    for (auto & th : threads) {
++        th.join();
++    }
++}
++
+ void deferred_memcpy(void * dst, const void * src, size_t size, std::vector<vk_staging_memcpy>* memcpys) {
+     if (memcpys == nullptr) {
+         memcpy(dst, src, size);
+@@ -15007,9 +15068,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ #endif
+ 
+         // Do staging buffer copies
+-        for (auto& cpy : subctx->in_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_run_memcpys(subctx->in_memcpys);
+ 
+         for (auto& mset : subctx->memsets) {
+             memset(mset.dst, mset.val, mset.n);
+@@ -15033,9 +15092,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+     if (tensor_idx == subctx->exit_tensor_idx) {
+         // Do staging buffer copies
+-        for (auto& cpy : subctx->out_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_run_memcpys(subctx->out_memcpys);
+         subctx->in_memcpys.clear();
+         subctx->out_memcpys.clear();
+         subctx->memsets.clear();
+@@ -15666,9 +15723,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+ 
+         ggml_vk_ctx_end(compute_ctx);
+ 
+-        for (auto& cpy : compute_ctx->in_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_run_memcpys(compute_ctx->in_memcpys);
+ 
+         if (ctx->device->serialize_submissions) {
+             ggml_vk_submit(compute_ctx, ctx->fence);
+@@ -15711,9 +15766,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     }
+ 
+     if (do_transfer) {
+-        for (auto& cpy : compute_ctx->out_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_run_memcpys(compute_ctx->out_memcpys);
+         ctx->compute_ctx.reset();
+     }
+ }
+-- 
+2.43.0
+
