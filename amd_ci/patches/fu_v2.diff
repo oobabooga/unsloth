@@ -1,0 +1,300 @@
+diff --git a/tests/test_gguf_grouped_device_chunks.py b/tests/test_gguf_grouped_device_chunks.py
+index a6feb302e..9043fe9ed 100644
+--- a/tests/test_gguf_grouped_device_chunks.py
++++ b/tests/test_gguf_grouped_device_chunks.py
+@@ -261,3 +261,116 @@ def test_device_chunk_row_cap_per_layout(fresh, monkeypatch):
+         x = (torch.randn(16, K if transpose_b else N, device = "cuda") * 0.1).bfloat16()
+         gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = transpose_b)
+         assert paths == [want]
++
++
++@pytest.mark.parametrize("cap, old_triton, want", [((12, 0), True, False), ((10, 0), True, False), ((8, 0), True, True),
++                                                   ((12, 0), False, True), ((8, 9), False, True)])
++def test_old_triton_blackwell_guard(cap, old_triton, want, fresh, monkeypatch):
++    # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120: the device route
++    # must decline before the shared grouped GEMM self-check compiles anything, as the fused kernel does.
++    x = _fake_cuda_x(monkeypatch, cap)
++    # _dot_lowers reads ROCm from unsloth_zoo.rocm_build: fake CUDA there too (ROCm hosts run this test).
++    import unsloth_zoo.rocm_build as rocm_build
++    monkeypatch.setattr(rocm_build, "is_rocm_torch", lambda *a, **k: False)
++    monkeypatch.setattr(gguf_ops, "_OLD_TRITON", old_triton)
++    monkeypatch.setattr(gguf_ops, "_DOT_LOWERS", {})
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    probed = []
++    monkeypatch.setattr(mg, "triton_grouped_available", lambda device: probed.append(device) or True)
++    assert gguf_ops._device_chunks_ok(x) is want
++    assert bool(probed) is want
++
++
++@pytest.mark.parametrize("cap, version, want_probe", [((12, 0), "3.2.0", False), ((10, 0), "3.1.0", False),
++                                                      ((8, 0), "3.2.0", True), ((12, 0), "3.3.1", True)])
++def test_shared_grouped_gemm_probe_old_triton_blackwell(cap, version, want_probe, monkeypatch):
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++    if mg.triton is None:
++        pytest.skip(reason = "needs Triton")
++    monkeypatch.setattr(mg, "_GENERIC_SELF_CHECKED", {})
++    monkeypatch.setattr(mg, "_GENERIC_DISABLED_REASON", None)
++    monkeypatch.setattr(mg.triton, "__version__", version)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.version, "hip", None)
++    checked = []
++    monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
++
++    class _Ctx:
++        def __init__(self, *a): pass
++        def __enter__(self): return self
++        def __exit__(self, *a): return False
++    monkeypatch.setattr(torch.cuda, "device", _Ctx)
++    assert mg.triton_grouped_available(torch.device("cuda", 0)) is want_probe
++    assert bool(checked) is want_probe
++    # The decline is per device, not a process-wide disable.
++    assert mg._GENERIC_DISABLED_REASON is None
++
++
++@cuda
++@pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
++def test_failed_device_launch_reroutes_through_the_default_caps(transpose_b, fresh, monkeypatch):
++    # Between the device-path cap and the default fused cap: the first call tries the device path, its launch fails,
++    # and that same call must then take the fused kernel (as the default caps route it), as must every later call.
++    dtype = torch.bfloat16
++    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q6_K, transpose_b, [4, 3, 5, 4, 0, 6, 2, 4, 8], dtype)
++    if not gguf_ops._fused_ok(x, T.Q6_K):
++        pytest.skip(reason = "no fused tile kernel here")
++    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
++    monkeypatch.setattr(gguf_ops, "_grouped_row_cap", lambda device, ggml_type: 16)
++    monkeypatch.setattr(gguf_ops, "_device_chunk_row_cap", lambda device, ggml_type, trans_b: 2)
++    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++
++    def boom(*a, **k):
++        raise RuntimeError("synthetic launch failure")
++    monkeypatch.setattr(mg, "grouped_gemm", boom)
++    monkeypatch.setattr(gguf_ops, "_WARNED", set())
++    paths = []
++    real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
++    monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: paths.append("fused") or real_mm(*a, **k))
++    monkeypatch.setattr(gguf_ops, "_chunk_grouped_mm", lambda *a, **k: paths.append("host") or real_chunk(*a, **k))
++    ys = []
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore")
++        for _ in range(3):
++            ys.append(gguf_grouped_mm(x, packed, T.Q6_K, shape, counts, transpose_b = transpose_b))
++    assert paths == ["fused", "fused", "fused"]
++    assert 0 in gguf_ops._DEVICE_CHUNKS_FAILED
++    assert torch.equal(ys[0], ys[1]) and torch.equal(ys[1], ys[2])
++
++
++@cuda
++@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ2_XXS], ids = lambda t: GGML_TYPE_NAMES[t])
++def test_window_decode_skips_experts_without_rows(ggml_type, fresh, monkeypatch):
++    if gguf_ops.is_rocm_torch() or not gguf_ops._tensor_core_dot(0):
++        pytest.skip(reason = "device-window chunks are CUDA sm80+ only")
++    E, N, K = 6, 48, 256
++    packed = random_packed(ggml_type, E * N, K, seed = 7, special = False).reshape(E, N, -1).cuda()
++    counts = torch.tensor([0, 0, 0, 3, 0, 1, 0, 0, 2], dtype = torch.int32, device = "cuda")
++    e0 = 2
++    out = torch.full((E, N, K), float("nan"), dtype = torch.bfloat16, device = "cuda")
++    gguf_ops._dequant_window(packed, ggml_type, (E, N, K), torch.bfloat16, counts, e0, out = out)
++    full = gguf_ops._dequantize_impl(packed, ggml_type, (E, N, K), torch.bfloat16)
++    for e in range(E):
++        if int(counts[e0 + e]) > 0:
++            assert torch.equal(out[e], full[e]), e
++        else:
++            assert torch.isnan(out[e]).all(), e
++
++
++@cuda
++@pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
++@pytest.mark.parametrize("counts_l", [[0, 0, 0, 0, 57, 0, 0, 0, 0], [0, 40, 0, 0, 0, 0, 0, 13, 0]], ids = ["one", "two"])
++def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monkeypatch):
++    dtype = torch.bfloat16
++    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, transpose_b, counts_l, dtype)
++    monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", 2 * shape[1] * shape[2])
++    seen = []
++    real = gguf_ops._grouped_device_chunks
++    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
++    y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts, transpose_b = transpose_b)
++    assert seen
++    ref = _oracle(x, w, counts, transpose_b)
++    stock = _oracle(x.float(), w.to(dtype).float(), counts, transpose_b).to(dtype)
++    assert torch.isfinite(y).all()
++    assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-6
+diff --git a/unsloth_zoo/gguf_kernels/ops.py b/unsloth_zoo/gguf_kernels/ops.py
+index 0b615a7c2..41ac0deac 100644
+--- a/unsloth_zoo/gguf_kernels/ops.py
++++ b/unsloth_zoo/gguf_kernels/ops.py
+@@ -790,6 +790,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+                 raise
+             _warn_fallback("grouped GEMM", err)
+     per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
++    packed_in = packed
+     packed = packed.reshape(E, N, -1)
+     # A capture keeps its own branch below (the Triton grouped GEMM self-checks on first use, which a capture forbids).
+     if not _no_host_sync(x.device) and _device_chunks_ok(x):
+@@ -799,8 +800,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+         except Exception as err:
+             if not _launch_ok(err):
+                 raise
+-            _DEVICE_CHUNKS_FAILED.add(x.device.index)
++            _DEVICE_CHUNKS_FAILED.add(_device_index(x.device))
+             _warn_fallback("grouped GEMM over device-side chunks", err)
++            # With the device path latched off, route this call as the default caps would (fused where their cap
++            # allows, else the host-counts loop), not straight to the host loop.
++            return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
+     if _no_host_sync(x.device):
+         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
+         ends = torch.cumsum(counts.to(torch.int64), 0)
+@@ -870,14 +874,21 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
+     return _DEVICE_CHUNK_ROW_CAPS[key]
+ 
+ 
++def _device_index(device):
++    if device.index is not None or device.type != "cuda":
++        return device.index
++    return torch.cuda.current_device()
++
++
+ def _device_chunks_ok(x):
+     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or is_rocm_torch():
+         return False
+     mode = os.environ.get("UNSLOTH_GGUF_GROUPED_DEVICE", "auto").strip().lower()
+     if mode in ("0", "false", "no", "off") or not _env_on("UNSLOTH_GGUF_TRITON"):
+         return False
+-    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
+-    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index):
++    index = _device_index(x.device)
++    # _dot_lowers: Triton < 3.3 aborts the process lowering tl.dot on sm_100 / sm_120, as for the fused kernel.
++    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index) or not _dot_lowers(index):
+         return False
+     if mode not in ("1", "true", "yes", "on"):
+         on = _DEVICE_CHUNKS_DEFAULT.get(index)
+@@ -895,7 +906,7 @@ def _device_chunks_ok(x):
+ 
+ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
+     """Chunked fallback without host reads: experts [e0, e1) decode together and one Triton grouped GEMM writes their
+-    rows, found on the device from ``counts`` (every other row is left alone). Empty experts in a chunk still decode."""
++    rows, found on the device from ``counts`` (every other row is left alone). Experts without rows are not decoded."""
+     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+     E, N, K = shape
+     inner, outer = (K, N) if trans_b else (N, K)
+@@ -906,7 +917,7 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
+     config = mg.generic_gemm_config(M, E, outer, inner, x.device, x.dtype)
+     for e0 in range(0, E, per):
+         e1 = min(E, e0 + per)
+-        w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
++        w = _dequant_window(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype, counts, e0)
+         # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
+         mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
+                         config = config, backend = "triton")
+@@ -917,6 +928,32 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
+     return out
+ 
+ 
++def _dequant_window(packed, ggml_type, shape, dtype, counts, e0, out = None):
++    """Decoded experts [e0, e0 + shape[0]) for the device-side chunks. Experts with no rows in ``counts`` are skipped on
++    the device (their slices stay uninitialised: the grouped GEMM never reads them), so a skewed call decodes only
++    its active experts, as the host-counts loop does, without reading the counts on the host."""
++    if ggml_type in _PASSTHROUGH or not _triton_ok(packed):
++        return _dequantize_impl(packed, ggml_type, shape, dtype)
++    packed = packed.contiguous()
++    qk, bs = GGML_BLOCK[ggml_type]
++    n_exp, N, K = shape
++    if out is None:
++        out = torch.empty(shape, dtype = dtype, device = packed.device)
++    if out.numel() == 0:
++        return out
++    NB = max(1, 256 // qk)
++    BLOCK_R = 16
++    rows = n_exp * N
++    grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
++    with torch.cuda.device(packed.device):
++        _tk.dequantize_experts_kernel[grid](
++            packed, out, _table(packed.device), counts, rows, K, ggml_row_bytes(ggml_type, K), N, e0,
++            TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
++            num_warps = 4, enable_fp_fusion = False,
++        )
++    return out
++
++
+ def _expert_index(experts, device):
+     """Pinned, non-blocking upload (no per-chunk stream sync); the caching host allocator holds the block until the copy runs."""
+     if device.type == "cuda" and _env_on("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX"):
+diff --git a/unsloth_zoo/gguf_kernels/triton_kernels.py b/unsloth_zoo/gguf_kernels/triton_kernels.py
+index aee8f3b51..d6692a68a 100644
+--- a/unsloth_zoo/gguf_kernels/triton_kernels.py
++++ b/unsloth_zoo/gguf_kernels/triton_kernels.py
+@@ -25,7 +25,7 @@ import triton.language as tl
+ 
+ from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
+ 
+-__all__ = ["dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
++__all__ = ["dequantize_experts_kernel", "dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
+ 
+ _Q4_0 = tl.constexpr(_T.Q4_0)
+ _Q4_1 = tl.constexpr(_T.Q4_1)
+@@ -363,6 +363,30 @@ def dequantize_kernel(
+     tl.store(out, w.to(OUT.dtype.element_ty), mask = rmask[:, None, None, None] & (cols < K))
+ 
+ 
++@triton.jit
++def dequantize_experts_kernel(
++    P, OUT, tab, COUNTS, ROWS, K, row_bytes, ROWS_PER_E, E_OFF,
++    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
++    QK: tl.constexpr,  # values per ggml block
++    BS: tl.constexpr,  # bytes per ggml block
++    BLOCK_R: tl.constexpr,  # packed rows per program
++    NB: tl.constexpr,  # ggml blocks per tile along the value axis
++    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
++):
++    """dequantize_kernel over a window of experts (ROWS_PER_E packed rows each, the first being expert E_OFF) that
++    skips the rows of experts with COUNTS[e] == 0: nothing reads them, so they are neither loaded nor written."""
++    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
++    blk0 = tl.program_id(1) * NB
++    nblk = K // QK
++    rmask = rows < ROWS
++    rows_e = tl.load(COUNTS + E_OFF + rows // ROWS_PER_E, mask = rmask, other = 0)
++    rmask = rmask & (rows_e > 0)
++    w = _tile3(P, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
++    cols = _cols(blk0, QK, NB, SPLIT)
++    out = OUT + rows[:, None, None, None] * K + cols
++    tl.store(out, w.to(OUT.dtype.element_ty), mask = rmask[:, None, None, None] & (cols < K))
++
++
+ @triton.jit
+ def gemv_kernel(
+     X, P, OUT, BIAS, tab, N, K, row_bytes,
+diff --git a/unsloth_zoo/temporary_patches/moe_grouped_fp16.py b/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
+index 6f3ce89dc..84d209d84 100644
+--- a/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
++++ b/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
+@@ -892,6 +892,19 @@ def _self_check_generic(device):
+         raise RuntimeError("generic grouped GEMM self-check: dW of an empty expert is not zero")
+ 
+ 
++def _old_triton_blackwell(device):
++    if torch.version.hip:
++        return False
++    try:
++        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
++    except Exception:
++        return False
++    if (major, minor) >= (3, 3):
++        return False
++    index = device.index if device.index is not None else torch.cuda.current_device()
++    return torch.cuda.get_device_capability(index)[0] >= 10
++
++
+ def triton_grouped_available(device) -> bool:
+     """Self-check once per device; a failure disables the generic path for the process (OOM propagates). ROCm is
+     admitted here; moe_utils' policy decides which archs route to it."""
+@@ -905,6 +918,10 @@ def triton_grouped_available(device) -> bool:
+         return False
+     key = device.index
+     ok = _GENERIC_SELF_CHECKED.get(key)
++    if ok is None and _old_triton_blackwell(device):
++        # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120, so the
++        # self-check below cannot catch it: decline this device without compiling anything.
++        ok = _GENERIC_SELF_CHECKED[key] = False
+     if ok is None:
+         saved = dict(CALLS), dict(GENERIC_CALLS), dict(LORA_CALLS)
+         try:
