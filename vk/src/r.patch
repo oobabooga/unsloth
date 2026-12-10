@@ -1,0 +1,137 @@
+From 6ae82b009c0c0e0b648c2ee8c340516c2a68ed33 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Thu, 10 Dec 2026 13:07:22 -0800
+Subject: [PATCH] vulkan : upload from pageable host memory through a
+ host-visible ring
+
+ggml_backend_vk_set_tensor_2d_async staged an upload from pageable host
+memory through sync_staging and then synchronized, so with routed experts
+kept in host memory the scheduler's per-split expert uploads drained the
+GPU thousands of times per ubatch. Such uploads are now memcpy'd into a
+bounded host-visible ring (512 MiB by default) at once and the copy is
+recorded asynchronously; the ring is drained with one synchronize only
+when it is full, and any synchronize frees it. Uploads larger than the
+ring keep the synchronous staging. GGML_VK_UPLOAD_RING_MIB sets the ring
+size, 0 restores the old path.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  4 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 67 ++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 8e00d21efed2..3af54b4b85be 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1359,6 +1359,10 @@ struct ggml_backend_vk_context {
+     ggml_vk_garbage_collector gc;
+     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
++    // host-visible ring for async uploads from pageable host memory (GGML_VK_UPLOAD_RING_MIB, 0 = off); bytes before
++    // upload_ring_used may still be read by recorded copies until the next ggml_vk_synchronize
++    vk_buffer upload_ring;
++    size_t upload_ring_used = 0;
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 88592e59f100..ca3758cb03bf 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -15095,6 +15095,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
++    ggml_vk_destroy_buffer(ctx->upload_ring);
++    ctx->upload_ring_used = 0;
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -15457,6 +15459,43 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
+     return &ctx->device->buffer_type;
+ }
+ 
++// Uploads from pageable host memory (e.g. mmap'd expert weights that the scheduler copies to the GPU for an offloaded op)
++// cannot be copied by the GPU directly. They used to be staged through sync_staging with a full ggml_vk_synchronize per
++// upload, which drains the GPU thousands of times per ubatch with experts in host memory. Instead they are memcpy'd now
++// into a bounded host-visible ring and the copy is recorded asynchronously; the ring is only drained (one synchronize)
++// when it is full. GGML_VK_UPLOAD_RING_MIB sets its size (default 512), 0 restores the synchronous staging.
++static size_t ggml_vk_upload_ring_size() {
++    static const size_t size = [] {
++        const char * env = getenv("GGML_VK_UPLOAD_RING_MIB");
++        const long mib = env ? atol(env) : 512;
++        return (size_t) std::max(0L, mib) << 20;
++    }();
++    return size;
++}
++
++// Returns the ring offset of `size` bytes the caller may fill now, or SIZE_MAX when the ring is off or too small.
++static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t size) {
++    const size_t ring_size = ggml_vk_upload_ring_size();
++    const size_t align = std::max<size_t>(16, ctx->device->properties.limits.optimalBufferCopyOffsetAlignment);
++    if (ring_size == 0 || size > ring_size) {
++        return SIZE_MAX;
++    }
++    if (ctx->upload_ring == nullptr) {
++        ctx->upload_ring = ggml_vk_create_buffer_check(ctx->device, ring_size,
++            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
++            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
++        ctx->upload_ring_used = 0;
++    }
++    size_t offset = (ctx->upload_ring_used + align - 1) / align * align;
++    if (offset + size > ring_size) {
++        // full: wait for the recorded copies that read it, then start over
++        ggml_vk_synchronize(ctx);
++        offset = 0;
++    }
++    ctx->upload_ring_used = offset + size;
++    return offset;
++}
++
+ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
+                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
+@@ -15484,6 +15523,31 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+ 
+     if (!ret) {
++        // a full ring synchronizes, which ends the current contexts: get them again afterwards
++        const size_t ring_offset = ggml_vk_upload_ring_alloc(ctx, size * n_copies);
++        if (ring_offset != SIZE_MAX) {
++            cpy_ctx = ctx->device->async_use_transfer_queue ? ggml_vk_get_transfer_ctx(ctx) : ggml_vk_get_compute_ctx(ctx);
++            uint8_t * ring = (uint8_t *) ctx->upload_ring->ptr + ring_offset;
++            if (size == stride_data) {
++                memcpy(ring, data, size * n_copies);
++            } else {
++                for (size_t i = 0; i < n_copies; i++) {
++                    memcpy(ring + i * size, (const uint8_t *) data + i * stride_data, size);
++                }
++            }
++            std::vector<vk::BufferCopy> slices;
++            if (size == stride_tensor) {
++                slices.push_back({ ring_offset, dst_offset, size * n_copies });
++            } else {
++                for (size_t i = 0; i < n_copies; i++) {
++                    slices.push_back({ ring_offset + i * size, dst_offset + i * stride_tensor, size });
++                }
++            }
++            ggml_vk_sync_buffers(nullptr, cpy_ctx);
++            cpy_ctx->s->buffer->buf.copyBuffer(ctx->upload_ring->buffer, buf->buffer, slices);
++            return;
++        }
++
+         const size_t staging_size = size * n_copies;
+         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
+         ggml_vk_sync_buffers(nullptr, cpy_ctx);
+@@ -15716,6 +15780,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+         }
+         ctx->compute_ctx.reset();
+     }
++
++    // every recorded copy has executed: the upload ring is free again
++    ctx->upload_ring_used = 0;
+ }
+ 
+ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
+-- 
+2.43.0
+
