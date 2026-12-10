@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WIN = platform.system() == "Windows"
 EXE = ".exe" if WIN else ""
 SDKVER = "1.4.363.1"
-ARMS = {"base": [], "k": ["k.patch"], "g": ["g.patch"], "kg": ["g.patch", "k.patch"], "f": ["f.patch"], "m": ["m.patch"]}
+ARMS = {"base": [], "h": ["head.patch"]}
 HF = "https://huggingface.co/unsloth/%s/resolve/%s/%s"
 MODELS = {  # name: (repo, rev, [(file, size)], extra args)
     "q38": ("Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", [("Qwen3.8-27B-UD-Q4_K_XL.gguf", 17659407264)]),
@@ -140,7 +140,7 @@ def vk_env(W, OUT):
     return env, ["-DVulkan_LIBRARY=" + os.path.join(X, "lib", "VulkanLoader", "lib", "libvulkan.so"), "-DVulkan_INCLUDE_DIR=" + os.path.join(X, "include")]
 
 
-TREES = {"base": "420d50ba8f92055600e59376d8584a8d85c60b25", "h": "b6c01ab7f4a5cc2ee2a7c0d80f95a198a9c48005"}
+TREES = {"base": "3484a175f1085748830de7640bb51d726bae6775432f10537596cdf71660d6de", "h": "d58478e1cede544fe43902944280f04fc434952537f38ed7e3f5ebe398ec6baa"}  # sha256 of sorted "blob path" (trees 420d50ba / b6c01ab7)
 TARGETS = ["llama-server", "llama-bench", "llama-completion", "test-backend-ops"]
 
 
@@ -187,7 +187,9 @@ def prep(ns):
         if not ok:
             continue
         subprocess.call(["git", "-C", S, "add", "-A", "-f"])
-        tree = subprocess.run(["git", "-C", S, "write-tree"], capture_output=True, text=True).stdout.strip()
+        # content hash of the tree without file modes (Windows git keeps no executable bit): sha256 of sorted "blob path" lines
+        ls = subprocess.run(["git", "-C", S, "ls-files", "-s"], capture_output=True, text=True).stdout.splitlines()
+        tree = hashlib.sha256("".join(sorted(l.split()[1] + " " + l.split("\t", 1)[1] + "\n" for l in ls)).encode()).hexdigest()
         subprocess.call(["git", "-C", S, "reset", "-q"])
         log("tree %s %s (want %s)" % (arm, tree, TREES.get(arm)))
         if tree != TREES.get(arm):
