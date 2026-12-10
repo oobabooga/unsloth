@@ -60,7 +60,10 @@ def fetch(url, dest, want=None):
             break
         if want and have > want:
             os.remove(dest); have = 0
-        req = urllib.request.Request(url, headers={"Range": "bytes=%d-" % have} if have else {})
+        hdr = {"User-Agent": "curl/8.5.0"}  # sdk.lunarg.com answers 403 to the default Python-urllib agent
+        if have:
+            hdr["Range"] = "bytes=%d-" % have
+        req = urllib.request.Request(url, headers=hdr)
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 if have and r.status != 206:
@@ -126,7 +129,8 @@ def vk_env(W, OUT):
         ok, msg = fetch("https://sdk.lunarg.com/sdk/download/%s/linux/vulkansdk-linux-x86_64-%s.tar.xz" % (SDKVER, SDKVER), os.path.join(W, "vksdk.tar.xz"))
         log("sdk download " + msg)
         subprocess.call(["tar", "xJf", os.path.join(W, "vksdk.tar.xz"), "-C", V, "--strip-components=1"])
-        os.remove(os.path.join(W, "vksdk.tar.xz"))
+        if os.path.exists(os.path.join(W, "vksdk.tar.xz")):
+            os.remove(os.path.join(W, "vksdk.tar.xz"))
     X = os.path.join(V, "x86_64")
     if not os.path.exists(os.path.join(X, "bin", "glslc")):
         log("FATAL no glslc"); return None
