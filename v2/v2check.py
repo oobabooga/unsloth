@@ -387,7 +387,7 @@ def main():
                     break
                 d = bins[arm]; bench = d / ("llama-bench" + EXE)
                 r = {"kind": "bench", "model": m["name"], "arm": arm, "round": ri}
-                for tag, extra in (("pp", ["-p", "8192", "-n", "0"]), ("tg", ["-p", "0", "-n", "128", "-d", "0,16384"])):
+                for tag, extra in (("pp", ["-p", "8192", "-n", "0"]), ("tg", ["-p", "0", "-n", "128", "-d", m.get("tg_depths", "0,16384")])):
                     if tag not in m.get("bench_tags", ("pp", "tg")):
                         continue
                     cmd = [bench, "-m", mp, "-ngl", "999", "-fa", "1", "-r", "2", "-o", "json"] + extra + m.get("extra", [])
