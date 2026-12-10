@@ -113,6 +113,9 @@ def launch(W, OUT, arm, rd, ntok):
             "--mmproj", os.path.join(M, MMPROJ[0]), "--no-mmproj-offload", "--image-min-tokens", "1024", "-lv", "4",
             "--host", "127.0.0.1", "--port", "18435"]
     env = dict(os.environ); env["LD_LIBRARY_PATH"] = os.path.dirname(exe) + ":" + env.get("LD_LIBRARY_PATH", "")
+    if b.startswith("g") and b.endswith("-rocm"):
+        # upstream's ROCm bundle links the system ROCm 7 runtime, which the runner lacks: lend it ours (TheRock) libs
+        env["LD_LIBRARY_PATH"] = os.path.dirname(exe) + ":" + os.path.dirname(server_bin(W, "u29-rocm")) + ":" + env.get("LD_LIBRARY_PATH", "")
     logf = os.path.join(OUT, "srv_%s_r%d.log" % (arm, rd))
     row = {"arm": arm, "round": rd, "load": open("/proc/loadavg").read().split()[:3], "sclk_before": sysfs("pp_dpm_sclk").replace("\n", " ")}
     v0 = vram(); peak = list(v0)
@@ -159,7 +162,7 @@ def main():
         ok = prep(W); open(os.path.join(OUT, "prep.txt"), "w").write("\n".join(LOGL) + "\n"); sys.exit(0 if ok else 1)
     have = json.load(open(os.path.join(W, "bins.json")))
     arms = []
-    for be in ("rocm", "vk"):
+    for be in os.environ.get("I21835_BACKENDS", "rocm,vk").split(","):
         for n in ("u29", "u29b", "g29", "u99", "u121", "g141"):
             if have.get("%s-%s" % (n.replace("u29b", "u29"), be)):
                 arms.append("%s-%s" % (n, be))
