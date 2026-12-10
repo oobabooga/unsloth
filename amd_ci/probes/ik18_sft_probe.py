@@ -91,6 +91,14 @@ def setup_once(work: Path, python: str, log: Path) -> dict:
     cmd = [python, "-m", "pip", "install", "-q"] + (["-c", str(pins)] if pins.is_file() else []) + [
         "transformers==5.27.0", "trl==1.20.0", "peft==0.22.0"]
     info["pip_rc"] = sh(cmd, log, timeout = 1800, env = env)
+    if sys.platform == "win32":
+        # No ROCm triton wheel for Windows on AMD's index; triton-windows (3.7 line pairs with torch 2.11).
+        info["triton_windows_rc"] = sh([python, "-m", "pip", "install", "triton-windows>=3.7,<3.8"], log, timeout = 900,
+                                       env = env)
+        t = subprocess.run([python, "-c", "import triton, triton.backends; print(triton.__version__, triton.__file__, "
+                            "sorted(getattr(triton.backends, 'backends', {}).keys()))"],
+                           capture_output = True, text = True, env = env)
+        info["triton_import"] = (t.stdout + t.stderr)[-3000:]
     info["pip_freeze"] = subprocess.run([python, "-m", "pip", "freeze"], capture_output = True, text = True,
                                         env = env).stdout[-8000:]
     fake = work / "fake_mini_tiny_text"
