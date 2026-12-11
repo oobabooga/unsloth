@@ -45,19 +45,22 @@ bench)
       IFS='|' read X E <<< "$(arm $a)"
       for mdl in q4 q36; do
         M=$Q4; [ $mdl = q36 ] && M=$Q36; [ -s "$M" ] || continue
-        env $E "$X/llama-bench" -m "$M" -ngl 99 -fa 1 -mmp 0 -b 8192 -ub 2048 -p 512,2048,8192 -n 128 -r 3 -o jsonl 2>> "$O/bench_err.log" \
+        env $E "$X/llama-bench" -m "$M" -ngl 99 -fa 1 -b 8192 -ub 2048 -p 512,2048,8192 -n 128 -r 3 -o jsonl 2>> "$O/bench_err.log" \
           | sed "s/^{/{\"arm\":\"$a\",\"round\":$r,\"model\":\"$mdl\",/" >> "$O/bench.jsonl"
-        env $E "$X/llama-bench" -m "$M" -ngl 99 -fa 1 -mmp 0 -b 2048 -ub 512 -p 2048 -n 0 -r 3 -o jsonl 2>> "$O/bench_err.log" \
+        env $E "$X/llama-bench" -m "$M" -ngl 99 -fa 1 -b 2048 -ub 512 -p 2048 -n 0 -r 3 -o jsonl 2>> "$O/bench_err.log" \
           | sed "s/^{/{\"arm\":\"$a\",\"round\":$r,\"model\":\"$mdl\",/" >> "$O/bench.jsonl"
       done
       log "round $r $a done"
     done
   done
+  ;;
+text)
+  arm() { case $1 in base|base2) echo "$B/base|";; pin) echo "$B/pin|";; kill) echo "$B/pin|GGML_CUDA_SSM_CONV_FUSE_PREFILL=0";; esac; }
   for a in base pin kill base2; do
     IFS='|' read X E <<< "$(arm $a)"
     for mdl in q4 q36; do
       M=$Q4; [ $mdl = q36 ] && M=$Q36; [ -s "$M" ] || continue
-      env $E "$X/llama-completion" -m "$M" -ngl 99 -fa on --no-mmap -c 8192 -b 2048 -ub 2048 -f "$Q/prompt.txt" -n 128 --temp 0 --top-k 1 -s 1 -no-cnv --no-display-prompt \
+      env $E "$X/llama-completion" -m "$M" -ngl 99 -fa on -c 8192 -b 2048 -ub 2048 -f "$Q/prompt.txt" -n 128 --temp 0 --top-k 1 -s 1 -no-cnv --no-display-prompt \
         > "$O/text_${a}_$mdl.txt" 2> "$O/text_${a}_$mdl.err"
       echo "$a $mdl $(md5sum < "$O/text_${a}_$mdl.txt" | cut -c1-32) bytes=$(wc -c < "$O/text_${a}_$mdl.txt")" | tee -a "$O/text_md5.txt"
     done
