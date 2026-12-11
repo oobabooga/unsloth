@@ -1,0 +1,577 @@
+diff --git a/tests/test_fla_rocm_autotune.py b/tests/test_fla_rocm_autotune.py
+new file mode 100644
+index 0000000000..0a537fd095
+--- /dev/null
++++ b/tests/test_fla_rocm_autotune.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""CPU only: on ROCm, fla's autotune is narrowed to the listed config after fla's own pruning; CUDA,
++the opt-out, unlisted kernels and configs fla prunes keep full autotune."""
++
++import sys
++import types
++
++import pytest
++
++U = pytest.importorskip("unsloth.models._utils")
++
++
++class _Config:
++    pre_hook = None
++
++    def __init__(self, num_warps, num_stages, **kwargs):
++        self.kwargs, self.num_warps, self.num_stages = kwargs, num_warps, num_stages
++
++    def __repr__(self):
++        return f"Config({self.kwargs}, {self.num_warps}, {self.num_stages})"
++
++
++def _configs():
++    return [_Config(w, s, BV = bv) for w in (2, 4, 8) for s in (1, 2) for bv in (32, 64)]
++
++
++@pytest.fixture
++def fake_fla(monkeypatch):
++    class CachedAutotuner:
++        def __init__(
++            self,
++            kernel_name,
++            keep = None,
++        ):
++            self.kernel_name = kernel_name
++            self.configs = _configs()
++            self.keep = keep
++
++        def prune_configs(self, kwargs):
++            # Stands in for fla's early_config_prune (e.g. shared memory limits).
++            return [c for c in self.configs if self.keep is None or self.keep(c)]
++
++    mod = types.ModuleType("fla.ops.utils.cache")
++    mod.CachedAutotuner = CachedAutotuner
++    for name in ("fla", "fla.ops", "fla.ops.utils"):
++        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setitem(sys.modules, "fla.ops.utils.cache", mod)
++    monkeypatch.delenv("UNSLOTH_FLA_AUTOTUNE", raising = False)
++    return CachedAutotuner
++
++
++DHU = "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64"
++
++
++def test_rocm_narrows_listed_kernel_to_its_config(fake_fla, monkeypatch):
++    monkeypatch.setattr(U, "DEVICE_TYPE", "hip")
++    U.patch_fla_rocm_autotune()
++    U.patch_fla_rocm_autotune()  # idempotent
++    picked = fake_fla(DHU).prune_configs({})
++    assert [(c.kwargs, c.num_warps, c.num_stages) for c in picked] == [({"BV": 32}, 4, 1)]
++
++
++def test_rocm_keeps_full_autotune_when_unlisted_or_pruned(fake_fla, monkeypatch):
++    monkeypatch.setattr(U, "DEVICE_TYPE", "hip")
++    U.patch_fla_rocm_autotune()
++    assert len(fake_fla("some_other_fla_kernel").prune_configs({})) == len(_configs())
++    # fla's pruning rejected the listed config for this shape: never forced back in.
++    no_bv32 = fake_fla(DHU, keep = lambda c: c.kwargs["BV"] == 64)
++    assert len(no_bv32.prune_configs({})) == 6
++
++
++@pytest.mark.parametrize("device, env", [("cuda", None), ("hip", "1"), ("xpu", None)])
++def test_cuda_and_opt_out_keep_full_autotune(fake_fla, monkeypatch, device, env):
++    monkeypatch.setattr(U, "DEVICE_TYPE", device)
++    if env is not None:
++        monkeypatch.setenv("UNSLOTH_FLA_AUTOTUNE", env)
++    U.patch_fla_rocm_autotune()
++    assert not getattr(fake_fla.prune_configs, "_unsloth_rocm_narrow", False)
++    assert len(fake_fla(DHU).prune_configs({})) == len(_configs())
++
++
++def test_listed_configs_exist_in_fla(monkeypatch):
++    """Every listed config is one of fla's own candidates (a renamed meta-parameter would silently
++    stop the narrowing, not break a kernel)."""
++    pytest.importorskip("fla.ops.utils.cache")
++    import gc
++    import importlib
++
++    for mod in (
++        "fla.ops.common.chunk_delta_h",
++        "fla.ops.common.chunk_o",
++        "fla.ops.gated_delta_rule.wy_fast",
++        "fla.ops.gated_delta_rule.chunk_fwd",
++        "fla.ops.utils.cumsum",
++        "fla.modules.l2norm",
++    ):
++        try:
++            importlib.import_module(mod)
++        except Exception:
++            pass
++    from fla.ops.utils.cache import CachedAutotuner
++
++    found = {}
++    for obj in gc.get_objects():
++        if isinstance(obj, CachedAutotuner) and obj.kernel_name in U._FLA_ROCM_CONFIGS:
++            found[obj.kernel_name] = U._fla_rocm_preferred(obj, obj.configs) is not None
++    if not found:
++        pytest.skip("fla kernels not importable here")
++    assert all(found.values()), found
+diff --git a/tests/test_gdn_packed_first_check.py b/tests/test_gdn_packed_first_check.py
+new file mode 100644
+index 0000000000..77238b5a11
+--- /dev/null
++++ b/tests/test_gdn_packed_first_check.py
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""CPU only: a packed first batch self-checks the op on the packed layout first (the Triton binaries
++training launches), and defers the dense check to the first dense batch instead of skipping it."""
++
++import sys
++import types
++
++import pytest
++import torch
++
++from unsloth.models import _block_compile, _gdn_op
++
++
++@pytest.fixture
++def checks(monkeypatch):
++    chunk = types.ModuleType("fla.ops.gated_delta_rule.chunk")
++    for name in (
++        "chunk_gated_delta_rule_fwd",
++        "chunk_gated_delta_rule_bwd",
++        "l2norm_fwd",
++        "l2norm_bwd",
++    ):
++        setattr(chunk, name, lambda *a, **k: None)
++    for name in ("fla", "fla.ops", "fla.ops.gated_delta_rule"):
++        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setitem(sys.modules, "fla.ops.gated_delta_rule.chunk", chunk)
++    monkeypatch.setattr(_gdn_op, "_FLA", None)
++    monkeypatch.setattr(_gdn_op, "_VARLEN", [False])
++    monkeypatch.setattr(_gdn_op, "_DENSE", [None])
++    calls, result = [], {"dense": True, "packed": True}
++    monkeypatch.setattr(_gdn_op, "_self_check", lambda *a: calls.append("dense") or result["dense"])
++    monkeypatch.setattr(
++        _gdn_op, "_self_check_varlen", lambda *a: calls.append("packed") or result["packed"]
++    )
++    return calls, result
++
++
++make_inputs = lambda: [torch.zeros(1, 4, 2, 8)] * 5
++
++
++def test_dense_first_batch_checks_both_layouts_as_before(checks):
++    calls, _ = checks
++    assert _gdn_op._fla_ops(make_inputs)
++    assert calls == ["dense", "packed"]
++    assert _gdn_op.varlen_ok() and _gdn_op.dense_ok() and not _gdn_op.dense_pending()
++
++
++def test_packed_first_batch_defers_the_dense_check(checks):
++    calls, _ = checks
++    assert _gdn_op._fla_ops(make_inputs, packed = True)
++    assert calls == ["packed"]
++    assert _gdn_op.varlen_ok() and _gdn_op.dense_pending() and not _gdn_op.dense_ok()
++    # The first dense batch runs the dense check before the op serves it.
++    assert _gdn_op.dense_ok(make_inputs)
++    assert calls == ["packed", "dense"] and not _gdn_op.dense_pending()
++    assert _gdn_op.dense_ok(make_inputs) and calls == ["packed", "dense"]
++
++
++def test_packed_check_failure_still_checks_dense(checks):
++    calls, result = checks
++    result["packed"] = False
++    assert _gdn_op._fla_ops(make_inputs, packed = True)
++    assert calls == ["packed", "dense"]
++    assert not _gdn_op.varlen_ok() and _gdn_op.dense_ok()
++
++
++def test_deferred_dense_failure_keeps_dense_off_the_op(checks):
++    calls, result = checks
++    result["dense"] = False
++    assert _gdn_op._fla_ops(make_inputs, packed = True)
++    assert not _gdn_op.dense_ok(make_inputs)
++    assert not _gdn_op.dense_pending() and _gdn_op.varlen_ok()
++
++
++def test_adapter_keeps_dense_calls_on_fla_until_dense_checked(monkeypatch):
++    seen = []
++    monkeypatch.setattr(_block_compile, "_GDN_OP", [True])
++    monkeypatch.setattr(_block_compile, "_GDN_VARLEN", [True])
++    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
++    monkeypatch.setattr(
++        torch.ops,
++        "unsloth",
++        types.SimpleNamespace(qwen3_5_gdn_chunk_v2 = lambda *a: seen.append(len(a)) or ("out",)),
++        raising = False,
++    )
++    adapter = _block_compile._gdn_chunk_adapter(
++        lambda *a, **kw: seen.append("fla") or ("fla", None)
++    )
++    stock = dict(use_qk_l2norm_in_kernel = True, initial_state = None, output_final_state = False)
++    t, g = torch.zeros(1, 4, 2, 8), torch.zeros(1, 4, 2)
++    cu = torch.tensor([0, 3, 4], dtype = torch.int32)
++    for dense in (False, True):
++        monkeypatch.setattr(_block_compile, "_GDN_DENSE", [dense])
++        adapter(t, t, t, g = g, beta = g, cu_seqlens = cu, **stock)
++        adapter(t, t, t, g = g, beta = g, cu_seqlens = None, **stock)
++    assert seen == [7, "fla", 7, 6]
++
++
++def test_dense_pending_only_for_a_dense_batch(monkeypatch):
++    layer = types.SimpleNamespace(linear_attn = object())
++    monkeypatch.setattr(_block_compile, "_GDN_OP", [True])
++    monkeypatch.setattr(_block_compile, "_GDN_DENSE", [False])
++    monkeypatch.setattr(_gdn_op, "dense_pending", lambda: True)
++    one, two = torch.zeros(1, 4, 8), torch.zeros(2, 4, 8)
++    packed = {"cu_seqlens": torch.tensor([0, 4])}
++    assert not _block_compile._gdn_dense_pending(layer, one, packed)
++    assert _block_compile._gdn_dense_pending(layer, one, {})
++    assert _block_compile._gdn_dense_pending(layer, two, packed)
++    monkeypatch.setattr(_block_compile, "_GDN_DENSE", [True])
++    assert not _block_compile._gdn_dense_pending(layer, one, {})
+diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
+index 7600b90807..e3a1be97ca 100644
+--- a/unsloth/models/_block_compile.py
++++ b/unsloth/models/_block_compile.py
+@@ -2214,6 +2214,8 @@ def _mark_packed_dynamic(kwargs):
+ _GDN_OP = [None]
+ # Packed batches (cu_seqlens) through the op: set eagerly with _GDN_OP from the op's self-check.
+ _GDN_VARLEN = [False]
++# Dense batches through the op: False while a packed first batch deferred their self-check.
++_GDN_DENSE = [True]
+ _GDN_STATS = {
+     "self_check": None,
+     "routed": 0,
+@@ -2301,8 +2303,8 @@ def _gdn_chunk_adapter(original):
+             # A prefix-trie row (TRL AsyncGRPO) scans along each sample's path, not the packed order.
+             and "tree_segment_parents" not in kwargs
+             and kwargs.get("use_qk_l2norm_in_kernel") is True
+-            # Only the self-checked default; packed batches only if their self-check passed.
+-            and (cu_seqlens is None or (_GDN_VARLEN[0] and q.shape[0] == 1))
++            # Only the self-checked default; each layout only once its own self-check passed.
++            and (_GDN_DENSE[0] if cu_seqlens is None else (_GDN_VARLEN[0] and q.shape[0] == 1))
+             and all(
+                 value is None or value is False
+                 for key, value in kwargs.items()
+@@ -2701,10 +2703,62 @@ def _conv_self_check_for(hidden_states):
+         pass
+ 
+ 
+-def _prepare_gdn(layer, hidden_states):
++def _gdn_check_inputs(gdn, hidden_states):
++    """make_inputs for the op's self-check: random q / k / v / g / beta at this layer's shapes."""
++    heads, dk, dv = gdn.num_v_heads, gdn.head_k_dim, gdn.head_v_dim
++    # transformers >= 5.23 passes q / k unrepeated.
++    qk_heads = getattr(gdn, "num_k_heads", heads)
++    if not qk_heads or heads % qk_heads:
++        qk_heads = heads
++    B, T = hidden_states.shape[0], hidden_states.shape[1]
++    dev, dt = hidden_states.device, hidden_states.dtype
++
++    def make_inputs():
++        gen = torch.Generator(device = dev).manual_seed(0)
++        r = lambda *s, dtype = dt: torch.randn(*s, device = dev, dtype = dtype, generator = gen)
++        g = -torch.rand(B, T, heads, device = dev, generator = gen) * 0.1
++        return (
++            r(B, T, qk_heads, dk),
++            r(B, T, qk_heads, dk),
++            r(B, T, heads, dv),
++            g,
++            r(B, T, heads).sigmoid(),
++        )
++
++    return make_inputs
++
++
++def _gdn_dense_pending(layer, hidden_states, kwargs):
++    """The op passed its packed self-check, and this is the first dense batch since."""
++    if not _GDN_OP[0] or _GDN_DENSE[0] or getattr(layer, "linear_attn", None) is None:
++        return False
++    if _packed_kwargs(kwargs) and hidden_states.shape[0] == 1:
++        return False
++    from ._gdn_op import dense_pending
++
++    return dense_pending()
++
++
++def _check_gdn_dense(layer, hidden_states):
++    """Deferred dense self-check (see _fla_ops), eagerly before this batch traces."""
++    try:
++        from ._gdn_op import dense_ok
++        _GDN_DENSE[0] = dense_ok(_gdn_check_inputs(layer.linear_attn, hidden_states))
++    except torch.OutOfMemoryError:
++        raise
++    except Exception:
++        _GDN_DENSE[0] = False
++
++
++def _prepare_gdn(
++    layer,
++    hidden_states,
++    packed = False,
++):
+     """Self-check fla's opaque op on this layer's shapes, then point the GatedDeltaNet forward's
+     chunk kernel at the adapter. Runs eagerly, before the first trace; later instances (a second
+-    load in the same process) are routed the same way."""
++    load in the same process) are routed the same way. packed: this batch is padding-free
++    (B = 1 plus cu_seqlens), so the packed layout is checked first (see _fla_ops)."""
+     gdn = getattr(layer, "linear_attn", None)
+     if gdn is None:
+         return
+@@ -2722,34 +2776,16 @@ def _prepare_gdn(layer, hidden_states):
+     except Exception:
+         pass
+     try:
+-        from ._gdn_op import _fla_ops, varlen_ok
+-
+-        heads, dk, dv = gdn.num_v_heads, gdn.head_k_dim, gdn.head_v_dim
+-        # transformers >= 5.23 passes q / k unrepeated (huggingface/transformers#49141).
+-        qk_heads = getattr(gdn, "num_k_heads", heads)
+-        if not qk_heads or heads % qk_heads:
+-            qk_heads = heads
+-        B, T = hidden_states.shape[0], hidden_states.shape[1]
+-        dev, dt = hidden_states.device, hidden_states.dtype
+-
+-        def make_inputs():
+-            gen = torch.Generator(device = dev).manual_seed(0)
+-            r = lambda *s, dtype = dt: torch.randn(*s, device = dev, dtype = dtype, generator = gen)
+-            g = -torch.rand(B, T, heads, device = dev, generator = gen) * 0.1
+-            return (
+-                r(B, T, qk_heads, dk),
+-                r(B, T, qk_heads, dk),
+-                r(B, T, heads, dv),
+-                g,
+-                r(B, T, heads).sigmoid(),
+-            )
++        from ._gdn_op import _fla_ops, dense_ok, varlen_ok
+ 
+         _conv_self_check_for(hidden_states)
+-        if not _fla_ops(make_inputs):
++        make_inputs = _gdn_check_inputs(gdn, hidden_states)
++        if not (_fla_ops(make_inputs, packed = True) if packed else _fla_ops(make_inputs)):
+             _GDN_STATS["self_check"] = False
+             return
+         _GDN_STATS["self_check"] = True
+         _GDN_VARLEN[0] = varlen_ok()
++        _GDN_DENSE[0] = dense_ok()
+         routed = _route_fla_kernel()
+         _GDN_STATS["routed"] += routed
+         _GDN_OP[0] = routed > 0
+@@ -4015,7 +4051,13 @@ def _wrap(
+         if not self.__dict__.get("_unsloth_block_moe_warm", False):
+             _warm_moe_configs(self, hidden_states)
+         if _gdn_setup_pending(self):
+-            _prepare_gdn(self, hidden_states)
++            _prepare_gdn(
++                self,
++                hidden_states,
++                packed = _packed_kwargs(kwargs) and hidden_states.shape[0] == 1,
++            )
++        elif _gdn_dense_pending(self, hidden_states, kwargs):
++            _check_gdn_dense(self, hidden_states)
+         trial_kwargs = kwargs
+         if hidden_states.dim() == 3 and hidden_states.shape[1] > 1:
+             kwargs = _normalise_mask(self, hidden_states, kwargs)
+diff --git a/unsloth/models/_gdn_op.py b/unsloth/models/_gdn_op.py
+index 13ab8f1e55..59cb91ed0b 100644
+--- a/unsloth/models/_gdn_op.py
++++ b/unsloth/models/_gdn_op.py
+@@ -153,41 +153,88 @@ def conv_op_ready(x, weight, bias, activation):
+ _FLA = None
+ 
+ 
+-def _fla_ops(make_inputs):
++def _check_context():
++    # The first call can come from a no_grad checkpoint forward, or a non-reentrant one whose
++    # hooks pack the check's tensors; detached so a failed check leaves no cycle.
++    return saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
++
++
++def _check_inputs(make_inputs):
++    with torch.inference_mode(False), torch.no_grad():
++        return [t.detach().clone() for t in make_inputs()]
++
++
++def _fla_ops(make_inputs, packed = False):
+     """fla's (fwd, bwd, l2norm_fwd, l2norm_bwd) once the opaque op matched fla's own Function on
+     the first real layer's inputs, else False. Checked on real shapes and run through fla's
+-    Function first, so its pinned autotune configs are the ones the stock path would pick."""
++    Function first, so its pinned autotune configs are the ones the stock path would pick.
++
++    packed: the first real batch is padding-free (B = 1 plus cu_seqlens). fla's kernels take
++    cu_seqlens as a pointer or a None constexpr, so the packed and the dense layout are separate
++    Triton binaries, and the first layout checked is the one fla autotunes. Check the packed layout
++    first, so the kernels autotuned and compiled here are the ones training launches; the dense
++    check waits for the first dense batch (dense_ok), and dense calls stay on fla until it passed."""
+     global _FLA
+     if _FLA is None:
+         _FLA = False
+         try:
+             import fla.ops.gated_delta_rule.chunk as C
++
+             fns = (
+                 C.chunk_gated_delta_rule_fwd,
+                 C.chunk_gated_delta_rule_bwd,
+                 C.l2norm_fwd,
+                 C.l2norm_bwd,
+             )
+-            # The first call can come from a no_grad checkpoint forward, or a non-reentrant one
+-            # whose hooks pack the check's tensors; detached so a failed check leaves no cycle.
+-            with torch.inference_mode(False):
+-                with torch.no_grad():
+-                    inputs = [t.detach().clone() for t in make_inputs()]
+-                with torch.enable_grad(), saved_tensors_hooks(lambda t: t.detach(), lambda t: t):
+-                    _FLA = fns
+-                    _FLA = fns if _self_check(*inputs) else False
++            inputs = _check_inputs(make_inputs)
++            with torch.inference_mode(False), torch.enable_grad(), _check_context():
++                _FLA = fns
++                if packed:
++                    _VARLEN[0] = bool(_self_check_varlen(*inputs))
++                    # A packed check that fails can still leave dense batches on the op.
++                    if not _VARLEN[0]:
++                        _DENSE[0] = bool(_self_check(*inputs))
++                    _FLA = fns if (_VARLEN[0] or _DENSE[0]) else False
++                else:
++                    _DENSE[0] = bool(_self_check(*inputs))
++                    _FLA = fns if _DENSE[0] else False
+                     # Packed (padding-free) batches: B = 1 plus cu_seqlens, checked the same way.
+                     _VARLEN[0] = bool(_FLA) and _self_check_varlen(*inputs)
+         except torch.OutOfMemoryError:
+             # Transient: check again on the next call instead of keeping the slow path.
+-            _FLA, _VARLEN[0] = None, False
++            _FLA, _VARLEN[0], _DENSE[0] = None, False, None
+             raise
+         except Exception:
+             _FLA = False
+             _VARLEN[0] = False
++            _DENSE[0] = False
+     return _FLA
+ 
+ 
++# Dense (cu_seqlens = None) layout: None while unchecked (a packed first batch), then True / False.
++_DENSE = [None]
++
++
++def dense_pending() -> bool:
++    return bool(_FLA) and _DENSE[0] is None
++
++
++def dense_ok(make_inputs = None) -> bool:
++    """Whether dense calls may use the op; runs the deferred dense check if make_inputs is given."""
++    if make_inputs is not None and dense_pending():
++        _DENSE[0] = False
++        try:
++            inputs = _check_inputs(make_inputs)
++            with torch.inference_mode(False), torch.enable_grad(), _check_context():
++                _DENSE[0] = bool(_self_check(*inputs))
++        except torch.OutOfMemoryError:
++            _DENSE[0] = None
++            raise
++        except Exception:
++            _DENSE[0] = False
++    return bool(_FLA) and bool(_DENSE[0])
++
++
+ # True once the op matched fla's Function on a packed (cu_seqlens) batch too.
+ _VARLEN = [False]
+ 
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 5ad4702573..f240cfe2d1 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -7000,6 +7000,73 @@ def _unsloth_cache_reuses_one_config(cache):
+         return False
+ 
+ 
++# fla's Triton autotuner compiles every candidate config on the first launch. On ROCm each compile
++# goes through the LLVM AMDGPU backend serially in the training process (10-18 s for one dhu config
++# on gfx1151), so a cold first step spends most of its time there. These are the configs full
++# autotune picks on gfx1151 for Qwen3.5 gated-delta-rule shapes (K = V = 128), stable across runs.
++# A kernel not listed here, or whose listed config fla's own pruning rejects for the shape at hand,
++# keeps full autotune. UNSLOTH_FLA_AUTOTUNE=1 restores full autotune for every kernel.
++_FLA_ROCM_CONFIGS = {
++    "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64": ({"BV": 32}, 4, 1),
++    "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 2, 1),
++    "chunk_bwd_kernel_dqkwg": ({}, 4, 2),
++    "chunk_bwd_kernel_dv_local": ({}, 4, 2),
++    "chunk_fwd_kernel_o": ({"BK": 32, "BV": 32}, 2, 3),
++    "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 32}, 2, 3),
++    "prepare_wy_repr_bwd_kernel": ({}, 2, 2),
++    "recompute_w_u_fwd_kernel": ({}, 8, 3),
++    "chunk_local_cumsum_scalar_kernel": ({}, 4, 3),
++    "l2norm_fwd_kernel": ({"BT": 32}, 4, 3),
++    "l2norm_bwd_kernel": ({"BT": 16}, 4, 3),
++}
++
++
++def _fla_rocm_preferred(autotuner, configs):
++    """The listed config among `configs` (fla's pruned candidates), else None."""
++    want = _FLA_ROCM_CONFIGS.get(getattr(autotuner, "kernel_name", None))
++    if want is None:
++        return None
++    kwargs, num_warps, num_stages = want
++    for config in configs:
++        if (
++            config.kwargs == kwargs
++            and config.num_warps == num_warps
++            and config.num_stages == num_stages
++            and config.pre_hook is None
++        ):
++            return config
++    return None
++
++
++def patch_fla_rocm_autotune():
++    """ROCm only: narrow fla's autotune to the known best config before the first launch, so a
++    cold start compiles one config per kernel instead of every candidate. Same kernel and config
++    full autotune selects on gfx1151, so the same numerics; UNSLOTH_FLA_AUTOTUNE=1 opts out."""
++    if DEVICE_TYPE != "hip" or os.environ.get("UNSLOTH_FLA_AUTOTUNE", "0") == "1":
++        return
++    try:
++        import fla.ops.utils.cache as fla_cache
++    except Exception:
++        return
++    CachedAutotuner = getattr(fla_cache, "CachedAutotuner", None)
++    prune_configs = getattr(CachedAutotuner, "prune_configs", None)
++    if prune_configs is None or getattr(prune_configs, "_unsloth_rocm_narrow", False):
++        return
++
++    @functools.wraps(prune_configs)
++    def narrowed_prune_configs(self, *args, **kwargs):
++        # fla's early_config_prune runs first: a config it rejects for this shape is never forced.
++        configs = prune_configs(self, *args, **kwargs)
++        if len(configs) > 1:
++            preferred = _fla_rocm_preferred(self, configs)
++            if preferred is not None:
++                return [preferred]
++        return configs
++
++    narrowed_prune_configs._unsloth_rocm_narrow = True
++    CachedAutotuner.prune_configs = narrowed_prune_configs
++
++
+ def patch_fla_autotuner_fast_path():
+     """unsloth_zoo's `compile_fla_no_autotune` makes every fla Triton autotuner reuse its first
+     tuned config for every key (`_ReuseBestCache`). After that, fla's `CachedAutotuner.run` still
+@@ -7009,6 +7076,7 @@ def patch_fla_autotuner_fast_path():
+     step. Once the config is settled, launch the kernel with it directly: same config, same kernel,
+     same numerics.
+     """
++    patch_fla_rocm_autotune()
+     try:
+         import fla.ops.utils.cache as fla_cache
+     except Exception:
+@@ -9563,6 +9631,8 @@ def unsloth_compile_transformers(
+         )
+         _finish_layernorm_check(model_type, prior_high_precision)
+     _run_temporary_patches("post_compile")
++    # Before the model's first fla launch (zoo's compile above imports fla).
++    patch_fla_rocm_autotune()
+     return model_types, supports_sdpa[0]
+ 
+ 
