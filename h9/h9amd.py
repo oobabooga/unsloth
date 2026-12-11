@@ -27,6 +27,7 @@ UP_TAG = "b13121"
 ROCM_VER = "10.0.0"
 ROCM_IDX = "https://stable.repo.amd.com/rocm/whl-next/"
 TORCH_IDX = ["https://repo.amd.com/rocm/whl/gfx1151/", "https://repo.amd.com/rocm/whl-multi-arch/"]
+MC = os.environ.get("H9_MODEL_CACHE")  # pods: /root/w/models (<repo>/<rev>/<path>); used when the sha matches
 CAP_DEPS = ["fastapi", "pydantic", "structlog", "huggingface_hub>=1.32", "psutil", "gguf", "json5", "jinja2", "httpx", "packaging",
             "typer", "cryptography", "pyjwt", "python-multipart"]
 
@@ -37,6 +38,17 @@ def log(*a):
 
 def fetch(url, dest, sha):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if MC and "/resolve/" in url:
+        rel = url.split("/resolve/", 1)[1].split("/", 1)[1]
+        for c in glob.glob(os.path.join(MC, "unsloth", "Qwen4-35B-A3B-GGUF", "*", rel)) + glob.glob(os.path.join(MC, "**", os.path.basename(rel)), recursive=True):
+            h = hashlib.sha256()
+            with open(c, "rb") as f:
+                for b in iter(lambda: f.read(64 << 20), b""):
+                    h.update(b)
+            if h.hexdigest() == sha:
+                if not os.path.exists(dest):
+                    os.symlink(c, dest)
+                return "SHA_OK cached %s %s" % (c, sha[:12])
     last = None
     for _ in range(8):
         try:
@@ -107,10 +119,13 @@ def pip(py, args, O, tag, timeout=2400):
     return r.returncode == 0
 
 
+GFX = "gfx1151"
+
+
 def rocm_runtime(W, O, devel=False):
     """ROCm 10.0.0 runtime from AMD's TheRock wheels (the index upstream's release + self-hosted CI use). Returns lib dirs, root."""
     vd, py = venv(W, "rocm_rt")
-    extras = ["libraries,devel,device-gfx1151", "libraries,devel"] if devel else ["libraries,device-gfx1151", "libraries"]
+    extras = (["libraries,devel,device-%s" % GFX, "libraries,devel"] if devel else ["libraries,device-%s" % GFX, "libraries"])
     ok = False
     for ex in extras:
         if pip(py, ["--index-url", ROCM_IDX, "rocm[%s]==%s" % (ex, ROCM_VER)], O, "rocm_rt"):
@@ -125,7 +140,7 @@ def rocm_runtime(W, O, devel=False):
     dirs = [binp] if WIN else [x for x in (os.path.join(root, "lib"), os.path.join(root, "lib", "rocm_sysdeps", "lib")) if os.path.isdir(x)]
     info = "root %s\nbin %s\ndirs %s\n" % (root, binp, dirs)
     try:
-        info += "\n".join(sorted(glob.glob(os.path.join(root, "lib", "rocblas", "library", "*gfx1151*")))[:10])
+        info += "\n".join(sorted(glob.glob(os.path.join(root, "lib", "rocblas", "library", "*%s*" % GFX)))[:10])
     except Exception:
         pass
     open(os.path.join(O, "rocm_rt.txt"), "w", encoding="utf-8").write(info); log("rocm runtime", info)
@@ -146,7 +161,7 @@ def build_upstream_hip(W, O):
     e["ROCM_PATH"] = root; e["HIP_PATH"] = root
     cm = subprocess.run([os.path.join(vd, "bin", "rocm-sdk"), "path", "--cmake"], capture_output=True, text=True).stdout.strip()
     steps = [["git", "clone", "-q", "--depth", "1", "--branch", UP_TAG, "https://github.com/ggml-org/llama.cpp", src],
-             ["cmake", "-S", src, "-B", src + "/build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_HIP=ON", "-DGPU_TARGETS=gfx1151",
+             ["cmake", "-S", src, "-B", src + "/build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_HIP=ON", "-DGPU_TARGETS=%s" % GFX,
               "-DCMAKE_C_COMPILER=%s/lib/llvm/bin/clang" % root, "-DCMAKE_CXX_COMPILER=%s/lib/llvm/bin/clang++" % root,
               "-DCMAKE_HIP_COMPILER=%s/lib/llvm/bin/clang++" % root, "-DCMAKE_PREFIX_PATH=%s" % (cm or root), "-DHIP_PLATFORM=amd",
               "-DGGML_NATIVE=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF"],
@@ -180,29 +195,39 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--os", required=True)
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--assets-key", default=None, help="assets.json section (default = --os)")
+    ap.add_argument("--gfx", default="gfx1151", help="ROCm wheel device extra / source-build target")
+    ap.add_argument("--no-build", action="store_true", help="no upstream source-build fallback")
+    ap.add_argument("--no-torch", action="store_true")
+    ap.add_argument("--mask", default="", help="device mask for every arm except *_m0sm, e.g. 0")
+    ap.add_argument("--sm2", action="store_true", help="add 2-GPU -sm layer arms (a_m0sm, u_m0sm, v_m0sm)")
+    ap.add_argument("--iq4", default="1")
     a = ap.parse_args()
+    global GFX
+    GFX = a.gfx
     W = os.path.abspath(a.work); M = os.path.join(W, "m"); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True)
-    A = json.load(open(os.path.join(HERE, "assets.json"), encoding="utf-8"))[a.os]  # {a|w|u|v: [url, sha256]}
+    A = json.load(open(os.path.join(HERE, "assets.json"), encoding="utf-8"))[a.assets_key or a.os]  # {a|w|u|v: [url, sha256]}
     jobs = [(u, os.path.join(W, "dl", os.path.basename(u)), s) for u, s in A.values()]
     hf = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/%s/" % REV
-    jobs += [(hf + p, os.path.join(M, p.replace("/", os.sep)), s) for p, s in MODELS.items()]
+    jobs += [(hf + p, os.path.join(M, p.replace("/", os.sep)), s) for p, s in MODELS.items() if a.iq4 == "1" or "IQ4" not in p]
     t0 = time.time()
     with cf.ThreadPoolExecutor(7) as ex:
         futs = [ex.submit(fetch, *j) for j in jobs]
-        rt = ex.submit(rocm_runtime, W, O)
-        cap = ex.submit(capture_python, W, O)
+        rt = ex.submit(rocm_runtime, W, O) if "u" in A else None
+        cap = ex.submit(capture_python, W, O) if not a.no_torch else None
         for f in futs:
             log(f.result())
-        rdirs, _ = rt.result()
-        cap_py, cap_gpu = cap.result()
+        rdirs = rt.result()[0] if rt else []
+        if cap:
+            cap_py, cap_gpu = cap.result()
+        else:
+            _, cap_py = venv(W, "venv_cap"); cap_gpu = False; pip(cap_py, ["-q"] + CAP_DEPS, O, "capdeps")
     log("downloads + installs done in %.0f s" % (time.time() - t0))
     q4 = os.path.join(M, "UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
     iq4 = os.path.join(M, "UD-IQ4_XS", "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
     s2 = iq4.replace("00001-of", "00002-of")
-    try:
-        os.link(q4.replace("00001-of", "00002-of"), s2)  # byte-identical shard 2
-    except Exception:
-        shutil.copyfile(q4.replace("00001-of", "00002-of"), s2)
+    if a.iq4 == "1" and not os.path.exists(s2):
+        os.symlink(os.path.realpath(q4.replace("00001-of", "00002-of")), s2)  # byte-identical shard 2
     bins, extra = {}, {}
     for k, (u, s) in A.items():
         bins[k] = unpack(os.path.join(W, "dl", os.path.basename(u)), os.path.join(W, "bins", k))
@@ -212,8 +237,10 @@ def main():
         out = probe(k, bins[k], O, extra.get(k, ()))
         if not has_gpu(out, vk=k in ("v", "w")):
             log("WARNING: %s lists no GPU device" % k); choice.append("%s: NO GPU DEVICE" % k)
-    if not has_gpu(open(os.path.join(O, "version_u.txt"), encoding="utf-8").read()):
-        if not WIN:
+    if "u" not in bins:
+        pass
+    elif not has_gpu(open(os.path.join(O, "version_u.txt"), encoding="utf-8").read()):
+        if not WIN and not a.no_build:
             log("upstream ROCm prebuilt lists no device even with the ROCm %s runtime: building upstream %s from source" % (ROCM_VER, UP_TAG))
             b, d = build_upstream_hip(W, O)
             if b:
@@ -234,11 +261,12 @@ def main():
         subprocess.run(["git", "clone", "-q", "--depth", "1", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); open(os.path.join(O, "studio_commit.txt"), "w", encoding="utf-8").write(cl + "\ntorch gpu: %s\n" % cap_gpu)
-        for g, mp in (("q4", q4), ("iq4", iq4)):
+        for g, mp in (("q4", q4), ("iq4", iq4))[:2 if a.iq4 == "1" else 1]:
             j = os.path.join(O, "sargv", "st_%s.json" % g); os.makedirs(os.path.dirname(j), exist_ok=True)
-            e = env_for(bins["a"]); e["PYTHONDONTWRITEBYTECODE"] = "1"
+            sb = bins["a"] if "a" in bins else bins["w"]
+            e = env_for(sb); e["PYTHONDONTWRITEBYTECODE"] = "1"
             r = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "studio_argv_real.py"), "--studio", os.path.join(src, "studio", "backend"),
-                                "--fakebin", os.path.join(bins["a"], "llama-server" + EXE), "--model", mp, "--ctx", "65536", "--parallel", "1",
+                                "--fakebin", os.path.join(sb, "llama-server" + EXE), "--model", mp, "--ctx", "65536", "--parallel", "1",
                                 "--label", "st_" + g, "--out-json", j], capture_output=True, text=True, env=e, timeout=900,
                                encoding="utf-8", errors="replace")
             open(j[:-5] + ".log", "w", encoding="utf-8").write(r.stdout + r.stderr)
@@ -248,10 +276,17 @@ def main():
                 caps[g] = {"st": j}
     except Exception as e:
         log("studio capture failed:", type(e).__name__, e)
-    groups = {"q4": ["a_st", "a_m0", "a_m0_aa", "a_mtp3", "u_m0", "u_mtp3", "v_m0", "v_mtp3", "w_m0"],
-              "iq4": ["a_st", "a_m0", "u_m0", "v_m0"]}
+    R = "a" if "a" in bins else "w"
+    q4a = [R + "_st", R + "_m0", R + "_m0_aa", R + "_mtp3", "u_m0", "u_mtp3", "v_m0", "v_mtp3"] + (["w_m0"] if R == "a" else [])
+    if a.sm2:
+        q4a += [R + "_m0sm", "u_m0sm", "v_m0sm"]
+    groups = {"q4": [x for x in q4a if x.split("_")[0] in bins]}
+    if a.iq4 == "1":
+        groups["iq4"] = [x for x in [R + "_st", R + "_m0", "u_m0", "v_m0"] if x.split("_")[0] in bins]
     cfg = {"ctx": 65536, "rounds": a.rounds, "scens": ["pp8k", "d0", "d16k", "chat", "copy"], "mem": "none" if WIN else "amdgpu",
            "idle_mib": 10 ** 9, "bins": bins, "models": {"q4": q4, "iq4": iq4}, "df": "", "studio": caps, "groups": groups}
+    if a.mask:
+        cfg["mask_env"] = {"HIP_VISIBLE_DEVICES": a.mask, "GGML_VK_VISIBLE_DEVICES": a.mask}
     if extra.get("u") and "u" in bins:
         if WIN:
             cfg["path_extra"] = {"u": os.pathsep.join(extra["u"])}
@@ -267,7 +302,7 @@ def main():
     for g in groups:
         d = os.path.join(O, "bench", g)
         if os.path.exists(os.path.join(d, "rows.jsonl")):
-            r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(HERE, "summ.py"), d, "a_st" if g in caps else "a_m0"],
+            r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(HERE, "summ.py"), d, (R + "_st") if g in caps else (R + "_m0")],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             open(os.path.join(O, "summ_%s.md" % g), "w", encoding="utf-8").write(r.stdout + r.stderr); log(g, "\n" + r.stdout)
     print("=== H9AMD DONE ===", flush=True)

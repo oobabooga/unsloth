@@ -136,6 +136,8 @@ def plan(cfg_path, out_path):
             args = [os.path.join(c["bins"][b], "llama-server" + EXE), "-m", model, "-c", ctx, "-np", "1", "-fa", "on", "--jinja",
                     "--host", "127.0.0.1", "--port", "18431"]
             fw = list(files)
+            if t == "m0sm":
+                args += ["-sm", "layer"]
             if t in ("mtp2", "mtp3"):
                 args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", t[-1]]
             elif t == "df5a":
@@ -148,12 +150,15 @@ def plan(cfg_path, out_path):
                 if "@DF@" in ex:
                     ex = [c["df"] if x == "@DF@" else x for x in ex]; fw.append(c["df"])
                 args += ex
-            elif t != "m0":
+            elif t not in ("m0", "m0sm"):
                 sys.exit("bad arm " + nm)
             if b == "u" and c.get("threads_u"):
                 args += ["-t", str(c["threads_u"]), "-tb", str(c["threads_u"])]
             args, dropped = filt(args, help_flags(c, b))
-            arms.append({"name": nm, "cmd": args, "port": 18431, "ready_s": 1200, "extra_body": EX, "env": bin_env(c, b), "files": fw,
+            aenv = bin_env(c, b)
+            if c.get("mask_env") and t != "m0sm":
+                aenv.update(c["mask_env"])
+            arms.append({"name": nm, "cmd": args, "port": 18431, "ready_s": 1200, "extra_body": EX, "env": aenv, "files": fw,
                          "dropped": dropped})
         groups.append({"name": g, "arms": arms})
         for a in arms:
