@@ -36,7 +36,7 @@ try:
     if a.cell.startswith("qlora"):
         kw.update(model_name = "unsloth/Qwen3.5-0.8B", load_in_4bit = True)
     elif a.cell.startswith("gguf"):
-        kw.update(model_name = "unsloth/Qwen3.5-0.8B-GGUF", gguf_file = "Qwen3.5-0.8B-Q4_K_M.gguf", load_in_4bit = False)
+        kw.update(model_name = "unsloth/Qwen3-0.6B-GGUF", gguf_file = "Qwen3-0.6B-Q4_K_M.gguf", load_in_4bit = False)
     if a.cell.endswith("_int4"):
         kw["offload_layers"] = 4
     else:
