@@ -30,12 +30,23 @@ ARMS = {
     "h_on": (["--kind", "hf"], {}),
     "g_noat": (["--kind", "gguf", "--no-autotune"], {}),
     "g_cap": (["--kind", "gguf", "--max-mem", "1GiB"], {}),
+    "g_ct1": (["--kind", "gguf", "--compile-threads", "1"], {}),
 }
-order = {"base": ["g_on", "g_off", "h_on"], "head": ["g_on", "g_noat", "g_cap"]}.get(a.state, [])
+order = {"base": ["g_on", "g_off", "g_ct1"], "head": ["g_on", "g_noat", "g_cap"]}.get(a.state, [])
 obs = {"state": a.state, "checkout": ck, "cells": {}}
 if not order:
     obs["_skipped"] = True
 a.out.parent.mkdir(parents = True, exist_ok = True)
+# gguf_packed needs transformers >= 5.18 and the gguf package; the Studio venv pins older. Same venv for both
+# states (runner-temp, wiped per job), so the upgrade is identical across them.
+if order:
+    pi = subprocess.run([a.python, "-m", "pip", "install", "-q", "-U", "transformers>=5.18,<5.23", "gguf"],
+                        capture_output = True, text = True, encoding = "utf-8", errors = "replace")
+    obs["pip_rc"] = pi.returncode
+    obs["pip_tail"] = (pi.stdout + pi.stderr)[-2000:]
+    v = subprocess.run([a.python, "-c", "import transformers, gguf; print(transformers.__version__)"],
+                       capture_output = True, text = True)
+    obs["transformers"] = (v.stdout or v.stderr).strip()[-300:]
 _REASON = re.compile(r"triggered by the following guard failure\(s\):\s*\n?\s*-?\s*(.*)")
 for name in order:
     extra, xenv = ARMS[name]
