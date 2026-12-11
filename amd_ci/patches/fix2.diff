@@ -1,0 +1,541 @@
+diff --git a/tests/test_fla_rocm_autotune.py b/tests/test_fla_rocm_autotune.py
+index 5e280a6b3b..064346b95d 100644
+--- a/tests/test_fla_rocm_autotune.py
++++ b/tests/test_fla_rocm_autotune.py
+@@ -159,3 +159,142 @@ def test_mixed_host_narrows_per_launch_device(fake_fla, monkeypatch, archs):
+         assert (len(kept) == 1) == narrowed[arch], (index, arch, kept)
+     kept = fake_fla(DHU).prune_configs({})
+     assert (len(kept) == 1) == narrowed[archs[0]]
++
++
++def _vendored_fla_cache(monkeypatch):
++    import importlib.util
++    from pathlib import Path
++
++    zoo = pytest.importorskip("unsloth_zoo")
++    triton = pytest.importorskip("triton")
++    path = Path(zoo.__file__).parent / "_vendored/fla/ops/utils/cache.py"
++    if not path.exists():
++        pytest.skip("this unsloth_zoo does not vendor fla")
++    spec = importlib.util.spec_from_file_location("fla.ops.utils.cache", path)
++    cache = importlib.util.module_from_spec(spec)
++    for name in ("fla", "fla.ops", "fla.ops.utils"):
++        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setitem(sys.modules, "fla.ops.utils.cache", cache)
++    spec.loader.exec_module(cache)
++    cache.FLA_CACHE_MODE = cache.FlaCacheMode.DISABLED
++    return cache, triton
++
++
++def _hip_host(
++    monkeypatch,
++    archs,
++    current = 0,
++):
++    monkeypatch.setattr(U, "DEVICE_TYPE", "hip")
++    monkeypatch.delenv("UNSLOTH_FLA_AUTOTUNE", raising = False)
++    monkeypatch.setattr(U, "_FLA_ROCM_ARCH_MEASURED", {}, raising = False)
++    monkeypatch.setattr(U, "_FLA_ROCM_DEVICE_ARCH", {}, raising = False)
++    monkeypatch.setattr(U.torch.cuda, "device_count", lambda: len(archs))
++    monkeypatch.setattr(U.torch.cuda, "current_device", lambda: current)
++    monkeypatch.setattr(
++        U.torch.cuda,
++        "get_device_properties",
++        lambda index: types.SimpleNamespace(gcnArchName = archs[index] + ":xnack-"),
++    )
++
++
++def _dhu_tuner(cache, triton, monkeypatch, reuse):
++    class Kernel:
++        @staticmethod
++        def fn():
++            pass
++
++        def run(self, q, T, **meta):
++            return meta["BV"]
++
++    Kernel.fn.__name__ = DHU
++    configs = [triton.Config({"BV": bv}, num_warps = 4, num_stages = 1) for bv in (32, 64)]
++    tuner = cache.CachedAutotuner(Kernel(), ["q", "T"], configs, ["T"], None, None)
++    tuner.cache_results = False
++    benched = []
++
++    def bench(*args, config, **kwargs):
++        benched.append(config.kwargs["BV"])
++        return -config.kwargs["BV"]
++
++    monkeypatch.setattr(tuner, "_bench", bench)
++    if reuse:
++        # unsloth_zoo's compile_fla_no_autotune: the first winner answers every key.
++        class ReuseBestCache(dict):
++            def __contains__(self, key):
++                return len(self) > 0 or super().__contains__(key)
++
++            def __getitem__(self, key):
++                if not super().__contains__(key) and len(self) > 0:
++                    return next(iter(self.values()))
++                return super().__getitem__(key)
++
++        tuner.cache = ReuseBestCache()
++    return tuner, benched
++
++
++def _on(index):
++    return types.SimpleNamespace(device = U.torch.device("cuda", index), dtype = U.torch.bfloat16)
++
++
++@pytest.mark.parametrize("reuse", [False, True], ids = ["triton", "zoo_reuse_fast_path"])
++@pytest.mark.parametrize(
++    "archs", [("gfx1151", "gfx942"), ("gfx942", "gfx1151"), ("gfx950", "gfx1151")]
++)
++def test_mixed_host_shared_tuner_keeps_each_arch_winner(monkeypatch, archs, reuse):
++    # One autotuner serves every GPU, and Triton's key has no device: the first architecture's
++    # winner must not be launched on the other one.
++    cache, triton = _vendored_fla_cache(monkeypatch)
++    _hip_host(monkeypatch, archs)
++    U.patch_fla_autotuner_fast_path() if reuse else U.patch_fla_rocm_autotune()
++    expected = {i: 32 if arch.startswith("gfx115") else 64 for i, arch in enumerate(archs)}
++    for order in ((0, 1), (1, 0)):
++        tuner, benched = _dhu_tuner(cache, triton, monkeypatch, reuse)
++        for rep in range(2):
++            for index in order:
++                assert tuner.run(q = _on(index), T = 512) == expected[index], (order, index)
++                assert tuner.best_config.kwargs["BV"] == expected[index]
++            if rep == 0:
++                first = list(benched)
++        # The non-gfx115x architecture benchmarks once (older Triton also times the single narrowed
++        # gfx115x config), and nothing benchmarks again on the second round.
++        assert benched == first and benched.count(64) == 1 and len(benched) in (2, 3)
++        assert tuner.run(q = _on(order[0]), T = 1024) == expected[order[0]]
++
++
++@pytest.mark.parametrize("archs", [("gfx1151",), ("gfx1151", "gfx1151"), ("gfx942", "gfx942")])
++def test_single_arch_host_keeps_the_shared_tuner(monkeypatch, archs):
++    cache, triton = _vendored_fla_cache(monkeypatch)
++    _hip_host(monkeypatch, archs)
++    stock = cache.CachedAutotuner.run
++    U.patch_fla_rocm_autotune()
++    assert cache.CachedAutotuner.run is stock
++    U.patch_fla_autotuner_fast_path()
++    run = cache.CachedAutotuner.run
++    assert getattr(run, "_unsloth_fast_path", False) and not getattr(
++        run, "_unsloth_per_arch", False
++    )
++    assert run.__wrapped__ is stock
++    tuner, _ = _dhu_tuner(cache, triton, monkeypatch, reuse = True)
++    tuner.run(q = _on(0), T = 512)
++    assert "_unsloth_arch_tuners" not in tuner.__dict__
++
++
++def test_fast_path_installed_after_per_arch_dispatch_stays_inside_it(monkeypatch):
++    cache, triton = _vendored_fla_cache(monkeypatch)
++    _hip_host(monkeypatch, ("gfx942", "gfx1151"))
++    stock = cache.CachedAutotuner.run
++    U.patch_fla_rocm_autotune()
++    U.patch_fla_autotuner_fast_path()
++    U.patch_fla_autotuner_fast_path()
++    run = cache.CachedAutotuner.run
++    assert run._unsloth_per_arch and run.__wrapped__._unsloth_fast_path
++    assert run.__wrapped__.__wrapped__ is stock
++
++
++def test_positional_operand_narrows_by_its_own_device(monkeypatch):
++    cache, triton = _vendored_fla_cache(monkeypatch)
++    _hip_host(monkeypatch, ("gfx942", "gfx1151"), current = 1)
++    U.patch_fla_rocm_autotune()
++    tuner, _ = _dhu_tuner(cache, triton, monkeypatch, reuse = False)
++    assert tuner.run(_on(0), T = 512) == 64
+diff --git a/tests/test_gdn_dense_check_under_compile.py b/tests/test_gdn_dense_check_under_compile.py
+index f2ad924069..ec7d930d74 100644
+--- a/tests/test_gdn_dense_check_under_compile.py
++++ b/tests/test_gdn_dense_check_under_compile.py
+@@ -208,3 +208,56 @@ def test_deferred_dense_check_runs_at_a_bounded_shape(harness, monkeypatch):
+     assert log[0] == ("packed", (1, 4096))
+     assert log[1][0] == "dense" and log[1][1] == (max_b, max_t) and max_b * max_t < 4 * 2048
+     assert B._GDN_DENSE[0] is True
++
++
++@pytest.mark.parametrize("blocked", [True, False])
++def test_float32_on_rocm_gfx11_keeps_the_stock_path_after_a_bf16_check(
++    harness, monkeypatch, blocked
++):
++    # fla's float32 kernels fault on gfx11, so zoo routes its public function to torch there and
++    # raises in the low-level entry points the op calls: a bf16 verdict must not route float32.
++    # The harness runs on CPU tensors: stand in for float32 on a gfx11 device.
++    monkeypatch.setattr(B, "_rocm_fp32_fault_devices", lambda: frozenset({0}), raising = False)
++    if blocked:
++        monkeypatch.setattr(
++            B, "_gdn_fp32_faults", lambda q: q.dtype == torch.float32, raising = False
++        )
++    layer = _layer(monkeypatch)
++    x = torch.ones(1, 8, 4, dtype = torch.bfloat16, requires_grad = True)
++    layer(x, cu_seqlens = torch.tensor([0, 4, 8], dtype = torch.int32)).sum().backward()
++    wrapped = torch.compile(layer, backend = "aot_eager")
++    op, fallback = B._GDN_STATS["op"], B._GDN_STATS["fallback"]
++    _step(wrapped, 2, 8, packed = False)
++    assert (B._GDN_STATS["op"] == op) == blocked
++    assert (B._GDN_STATS["fallback"] > fallback) == blocked
++    # bf16 keeps the op either way.
++    op = B._GDN_STATS["op"]
++    x = torch.ones(2, 8, 4, dtype = torch.bfloat16, requires_grad = True)
++    wrapped(x).sum().backward()
++    assert B._GDN_STATS["op"] > op
++
++
++@pytest.mark.parametrize(
++    "hip, archs, expected",
++    [
++        (None, ("gfx1151",), frozenset()),
++        ("7.2", ("gfx942", "gfx950"), frozenset()),
++        ("7.2", ("gfx942:sramecc+:xnack-", "gfx1151:xnack-", "gfx1100"), frozenset({1, 2})),
++    ],
++)
++def test_rocm_fp32_fault_devices(monkeypatch, hip, archs, expected):
++    monkeypatch.setattr(torch.version, "hip", hip)
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(archs))
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda index: types.SimpleNamespace(gcnArchName = archs[index]),
++    )
++    assert B._rocm_fp32_fault_devices() == expected
++    monkeypatch.setattr(B, "_GDN_FP32_FAULTS", [expected])
++    for index in range(len(archs)):
++        for dtype in (torch.float32, torch.bfloat16, torch.float16):
++            q = types.SimpleNamespace(dtype = dtype, device = torch.device("cuda", index))
++            assert B._gdn_fp32_faults(q) == (dtype == torch.float32 and index in expected)
++    # CPU tensors are never on a gfx11 device.
++    assert not B._gdn_fp32_faults(torch.ones(1))
+diff --git a/tests/test_gdn_rocm_fp32_gpu.py b/tests/test_gdn_rocm_fp32_gpu.py
+new file mode 100644
+index 0000000000..56699269eb
+--- /dev/null
++++ b/tests/test_gdn_rocm_fp32_gpu.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Real fla kernels on a ROCm gfx11 GPU: a bfloat16 packed warmup settles the opaque op's dense
++check, then float32 dense training must keep the stock path (fla's float32 kernels fault on gfx11,
++so zoo routes float32 to torch there and raises in the low-level entry points the op calls)."""
++
++import statistics
++import time
++
++import pytest
++import torch
++
++
++def _gfx11():
++    if not torch.cuda.is_available() or not getattr(torch.version, "hip", None):
++        return False
++    arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "")
++    return str(arch).startswith("gfx11")
++
++
++@pytest.fixture
++def toy(monkeypatch):
++    if not _gfx11():
++        pytest.skip("needs a ROCm gfx11 GPU")
++    from unsloth.models import _block_compile as block
++    from unsloth.models import _gdn_op as op
++    from unsloth_zoo.temporary_patches.fla_vendor import patch_vendor_fla
++
++    patch_vendor_fla()
++    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++
++    monkeypatch.setattr(op, "_FLA", None)
++    monkeypatch.setattr(op, "_VARLEN", [False])
++    monkeypatch.setattr(op, "_DENSE", [None])
++    for name, value in (
++        ("_GDN_OP", [None]),
++        ("_GDN_VARLEN", [False]),
++        ("_GDN_DENSE", [True]),
++        ("_GDN_DENSE_INPUTS", [None]),
++    ):
++        if hasattr(block, name):
++            monkeypatch.setattr(block, name, value)
++    monkeypatch.setattr(block, "_GDN_STATS", block._GDN_STATS.copy())
++    monkeypatch.setattr(block, "_route_fla_kernel", lambda: 1)
++    monkeypatch.setattr(
++        block, "_route_gdn_instance", lambda m: setattr(m, "_unsloth_gdn_routed", True)
++    )
++    monkeypatch.setattr(block, "_gdn_routed", lambda m: True)
++
++    heads, dim = 8, 128
++    width = heads * dim
++
++    class Mixer(torch.nn.Module):
++        num_v_heads = num_k_heads = heads
++        head_k_dim = head_v_dim = dim
++
++    def run(kernel, x, g, beta, cu_seqlens):
++        q, k, v = x.split(width, dim = -1)
++        q, k, v = (t.unflatten(-1, (heads, dim)).contiguous() for t in (q, k, v))
++        y, _ = kernel(q, k, v, g = g, beta = beta, use_qk_l2norm_in_kernel = True, cu_seqlens = cu_seqlens)
++        return y
++
++    class ToyDecoderLayer(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.linear_attn = Mixer()
++            self.scan = block._gdn_chunk_adapter(chunk_gated_delta_rule)
++
++        def forward(
++            self,
++            x,
++            g,
++            beta,
++            cu_seqlens = None,
++        ):
++            return run(self.scan, x, g, beta, cu_seqlens)
++
++    block._wrap(ToyDecoderLayer, {})
++    layer = ToyDecoderLayer().train()
++    gen = torch.Generator(device = "cuda").manual_seed(6)
++
++    def inputs(batch, length, dtype):
++        x = torch.randn(batch, length, 3 * width, device = "cuda", dtype = dtype, generator = gen)
++        g = -0.1 * torch.rand(batch, length, heads, device = "cuda", generator = gen)
++        beta = torch.rand(batch, length, heads, device = "cuda", dtype = dtype, generator = gen)
++        return tuple(t.requires_grad_() for t in (x, g, beta))
++
++    torch._dynamo.reset()
++    cuts = torch.tensor([0, 21, 96, 256], device = "cuda", dtype = torch.int32)
++    layer(*inputs(1, 256, torch.bfloat16), cu_seqlens = cuts).float().mean().backward()
++    assert op.varlen_ok() and op.dense_pending(), block._GDN_STATS
++    yield block, layer, inputs, lambda *a: run(chunk_gated_delta_rule, *a, None), gen
++    torch._dynamo.reset()
++
++
++def test_bf16_packed_warmup_then_fp32_dense_keeps_the_stock_path(toy):
++    block, layer, inputs, stock, gen = toy
++    compiled = torch.compile(layer, backend = "inductor", dynamic = True)
++    before = block._GDN_STATS["op"]
++    for length in (256, 512):
++        args = inputs(2, length, torch.float32)
++        ref_args = tuple(t.detach().clone().requires_grad_() for t in args)
++        y = compiled(*args)
++        ref = stock(*ref_args)
++        dy = torch.randn(y.shape, device = y.device, dtype = y.dtype, generator = gen)
++        torch.autograd.backward(y, dy)
++        torch.autograd.backward(ref, dy)
++        torch.cuda.synchronize()
++        assert torch.isfinite(y).all()
++        torch.testing.assert_close(y, ref, rtol = 1e-5, atol = 1e-5)
++        for a, b in zip(args, ref_args):
++            torch.testing.assert_close(a.grad, b.grad, rtol = 1e-5, atol = 1e-5)
++    assert block._GDN_STATS["op"] == before
++
++
++def test_bf16_dense_after_bf16_packed_warmup_uses_the_op(toy, record_property):
++    block, layer, inputs, stock, gen = toy
++    from unsloth.models import _utils as U
++
++    U.patch_fla_autotuner_fast_path()
++    compiled = torch.compile(layer, backend = "inductor", dynamic = True, fullgraph = True)
++    before = block._GDN_STATS["op"]
++    args = inputs(2, 1024, torch.bfloat16)
++    ref_args = tuple(t.detach().clone().requires_grad_() for t in args)
++    y = compiled(*args)
++    ref = stock(*ref_args)
++    dy = torch.randn(y.shape, device = y.device, dtype = y.dtype, generator = gen)
++    torch.autograd.backward(y, dy)
++    torch.autograd.backward(ref, dy)
++    assert torch.equal(y, ref)
++    assert all(torch.equal(a.grad, b.grad) for a, b in zip(args, ref_args))
++    assert block._GDN_STATS["op"] > before
++
++    # Steady-state step time (fwd + bwd), three repeats of a median over 20 steps.
++    medians = []
++    for _ in range(3):
++        times = []
++        for _ in range(20):
++            args = inputs(2, 1024, torch.bfloat16)
++            torch.cuda.synchronize()
++            start = time.perf_counter()
++            compiled(*args).float().sum().backward()
++            torch.cuda.synchronize()
++            times.append(time.perf_counter() - start)
++        medians.append(statistics.median(times[3:]) * 1e3)
++    record_property("bf16_step_ms_medians", ",".join(f"{m:.3f}" for m in medians))
++    print("bf16_step_ms_medians", medians)
+diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
+index 71538884b7..dcc750ac40 100644
+--- a/unsloth/models/_block_compile.py
++++ b/unsloth/models/_block_compile.py
+@@ -2218,6 +2218,33 @@ _GDN_VARLEN = [False]
+ _GDN_DENSE = [True]
+ _GDN_DENSE_INPUTS = [None]
+ _GDN_DENSE_CHECK_SHAPE = (2, 512)
++# ROCm gfx11 device indices: fla's float32 kernels fault there, so float32 q / k / v keep the stock
++# path (zoo routes it to torch) whatever dtype the self-checks ran in. Empty on CUDA.
++_GDN_FP32_FAULTS = [frozenset()]
++
++
++def _rocm_fp32_fault_devices():
++    if not getattr(torch.version, "hip", None):
++        return frozenset()
++    try:
++        return frozenset(
++            index
++            for index in range(torch.cuda.device_count())
++            if str(torch.cuda.get_device_properties(index).gcnArchName).lower().startswith("gfx11")
++        )
++    except Exception:
++        return frozenset()
++
++
++def _gdn_fp32_faults(q):
++    return (
++        q.dtype == torch.float32
++        and bool(_GDN_FP32_FAULTS[0])
++        and q.device.type == "cuda"
++        and q.device.index in _GDN_FP32_FAULTS[0]
++    )
++
++
+ _GDN_STATS = {
+     "self_check": None,
+     "routed": 0,
+@@ -2305,6 +2332,7 @@ def _gdn_chunk_adapter(original):
+             # A prefix-trie row (TRL AsyncGRPO) scans along each sample's path, not the packed order.
+             and "tree_segment_parents" not in kwargs
+             and kwargs.get("use_qk_l2norm_in_kernel") is True
++            and not _gdn_fp32_faults(q)
+             and (_GDN_DENSE[0] if cu_seqlens is None else (_GDN_VARLEN[0] and q.shape[0] == 1))
+             and all(
+                 value is None or value is False
+@@ -2807,6 +2835,7 @@ def _prepare_gdn(
+                 _rank0_note("gdn_unrouted", _GDN_UNROUTED_NOTE.format(type(gdn).__name__))
+         return
+     _GDN_OP[0] = False
++    _GDN_FP32_FAULTS[0] = _rocm_fp32_fault_devices()
+     try:
+         _route_sm_count()
+     except Exception:
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 8fa2021c0a..906671e865 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -7066,8 +7066,87 @@ def _fla_rocm_launch_device(args, kwargs):
+     return None
+ 
+ 
++_FLA_ROCM_DEVICE_ARCH = {}
++
++
++def _fla_rocm_device_arch(index):
++    if index is None:
++        index = torch.cuda.current_device()
++    arch = _FLA_ROCM_DEVICE_ARCH.get(index)
++    if arch is None:
++        try:
++            arch = str(torch.cuda.get_device_properties(index).gcnArchName).split(":", 1)[0].lower()
++        except Exception:
++            arch = ""
++        _FLA_ROCM_DEVICE_ARCH[index] = arch
++    return arch
++
++
++def _fla_rocm_host_is_mixed():
++    try:
++        return len({_fla_rocm_device_arch(index) for index in range(torch.cuda.device_count())}) > 1
++    except Exception:
++        return False
++
++
++def _fla_rocm_arch_tuner(self, args, kwargs):
++    # Triton's tuning key has no device, and zoo reuses the first winner for every key: one
++    # autotuner shared by two GPU architectures would launch the first one's config on the other.
++    arch = _fla_rocm_device_arch(_fla_rocm_launch_device(args, kwargs))
++    tuners = self.__dict__.get("_unsloth_arch_tuners")
++    if tuners is None:
++        tuners = self.__dict__.setdefault("_unsloth_arch_tuners", {})
++    tuner = tuners.get(arch)
++    if tuner is None:
++        tuner = copy.copy(self)
++        for name in (
++            "_unsloth_arch_tuners",
++            "_unsloth_fixed_config",
++            "_unsloth_fixed_kwargs",
++            "_unsloth_to_compile",
++            "best_config",
++        ):
++            tuner.__dict__.pop(name, None)
++        tuner.cache = copy.copy(self.cache)
++        tuner.cache.clear()
++        tuner = tuners.setdefault(arch, tuner)
++    elif type(tuner.cache) is not type(self.cache):
++        # zoo swapped in its reuse cache after this architecture's first launch.
++        cache = copy.copy(self.cache)
++        cache.clear()
++        cache.update(tuner.cache)
++        tuner.cache = cache
++    return tuner
++
++
++def _patch_fla_rocm_per_arch_tuners(CachedAutotuner):
++    """A host with more than one GPU architecture tunes each fla kernel once per architecture.
++    A single-architecture host is left untouched."""
++    inner = getattr(CachedAutotuner, "run", None)
++    if inner is None or getattr(inner, "_unsloth_per_arch", False) or not _fla_rocm_host_is_mixed():
++        return
++
++    @functools.wraps(inner)
++    def run(self, *args, **kwargs):
++        tuner = _fla_rocm_arch_tuner(self, args, kwargs)
++        try:
++            return inner(tuner, *args, **kwargs)
++        finally:
++            self.best_config = getattr(tuner, "best_config", None)
++
++    run._unsloth_per_arch = True
++    CachedAutotuner.run = run
++
++
+ def patch_fla_rocm_autotune():
+-    if DEVICE_TYPE != "hip" or os.environ.get("UNSLOTH_FLA_AUTOTUNE", "0") == "1":
++    if DEVICE_TYPE != "hip":
++        return
++    try:
++        import fla.ops.utils.cache as fla_cache
++        _patch_fla_rocm_per_arch_tuners(fla_cache.CachedAutotuner)
++    except Exception:
++        pass
++    if os.environ.get("UNSLOTH_FLA_AUTOTUNE", "0") == "1":
+         return
+     if not _fla_rocm_configs_measured_here():
+         return
+@@ -7087,7 +7166,10 @@ def patch_fla_rocm_autotune():
+         if len(configs) > 1:
+             # Measured on gfx115x only: a mixed host decides per launch device, not device 0.
+             try:
+-                measured = _fla_rocm_device_measured(_fla_rocm_launch_device(args, kwargs))
++                # Triton hands prune_configs the keyword operands only; positional ones sit in nargs.
++                nargs = getattr(self, "nargs", None)
++                operands = args + (nargs,) if isinstance(nargs, dict) else args
++                measured = _fla_rocm_device_measured(_fla_rocm_launch_device(operands, kwargs))
+             except Exception:
+                 measured = False
+             preferred = _fla_rocm_preferred(self, configs) if measured else None
+@@ -7124,6 +7206,10 @@ def patch_fla_autotuner_fast_path():
+     if getattr(cache_mode, "value", None) == "always":
+         return
+     original_run = CachedAutotuner.run
++    # Per-architecture dispatch stays outermost: each architecture's tuner settles its own config.
++    per_arch = getattr(original_run, "_unsloth_per_arch", False)
++    if per_arch:
++        original_run = original_run.__wrapped__
+ 
+     @functools.wraps(original_run)
+     def run(self, *args, **kwargs):
+@@ -7146,6 +7232,8 @@ def patch_fla_autotuner_fast_path():
+ 
+     run._unsloth_fast_path = True
+     CachedAutotuner.run = run
++    if per_arch:
++        _patch_fla_rocm_per_arch_tuners(CachedAutotuner)
+ 
+ 
+ def _is_seq2seq_lm_config(config):
