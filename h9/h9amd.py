@@ -289,7 +289,7 @@ def main():
     except Exception as e:
         log("studio capture failed:", type(e).__name__, e)
     R = "a" if "a" in bins else "w"
-    q4a = [R + "_st", R + "_m0", R + "_m0_aa", R + "_mtp3", "u_m0", "u_mtp3", "v_m0", "v_mtp3"] + (["w_m0"] if R == "a" else [])
+    q4a = [R + "_st", R + "_m0", R + "_m0_aa", R + "_mtp3", "u_m0", "u_mtp3", "v_m0", "v_mtp3"] + (["w_m0", "w_mtp3", "w_st"] if R == "a" else [])
     if a.sm2:
         q4a += [R + "_m0sm", "u_m0sm", "v_m0sm"]
     if a.q4_arms:
