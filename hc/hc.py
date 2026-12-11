@@ -20,8 +20,7 @@ MODELS = {
            [("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144),
             ("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240)]),
 }
-ARM_ENV = {"kill": ("pin", {"GGML_HIP_HC_MIX2": "0"}), "b2": ("base", {}),
-           "p2": ("pin", {"GGML_HIP_HC_MIX2_ROWS": "2"}), "p8": ("pin", {"GGML_HIP_HC_MIX2_ROWS": "8"})}
+ARM_ENV = {"kill": ("pin", {"GGML_HIP_HC_MIX2": "0"}), "b2": ("base", {})}
 HIPLOG = "hc mix: hyper-connection mixer in two kernels, HIP"
 LOGL = []
 
@@ -283,7 +282,7 @@ def ops_phase(OUT):
 
 
 def hcb_phase(OUT, rounds):
-    arms = ["base", "pin", "kill", "p2", "p8", "b2"]
+    arms = ["base", "pin", "kill", "b2"]
     for rd in range(rounds):
         order = arms[rd % len(arms):] + arms[:rd % len(arms)]
         if rd % 2:
@@ -298,7 +297,7 @@ def hcb_phase(OUT, rounds):
                         j = json.loads(l)
                     except ValueError:
                         continue
-                    j.update({"arm": arm, "round": rd, "hip_log": r.stderr.count(HIPLOG)})
+                    j.update({"arm": arm, "round": rd, "hip_log": r.stderr.count(HIPLOG), "dev": [l for l in r.stderr.splitlines() if l.startswith("device")][:1]})
                     with open(os.path.join(OUT, "hcb.jsonl"), "a", encoding="utf-8") as fo:
                         fo.write(json.dumps(j) + "\n")
                     n += 1
@@ -309,6 +308,26 @@ def hcb_phase(OUT, rounds):
 
 def kld_phase(W, OUT, m):
     wiki = os.path.join(HERE, "wiki.test.raw")
+    # against a CPU-only reference (-dev none): how far base and pin each are from it
+    ref_f = os.path.join(W, "kld_%s_cpu.bin" % m)
+    common = ["-m", model_path(W, m), "-f", wiki, "-c", "128", "-b", "128", "-ub", "1", "--chunks", "60"]
+    t = time.time()
+    rc = run([bin_of("base", "llama-perplexity")] + common + ["-dev", "none", "-ngl", "0", "--kl-divergence-base", ref_f], os.path.join(OUT, "kld_cpu_ref.log"), timeout=5400, env=arm_env("base"))
+    log("kld cpu reference rc=%d %.0f s" % (rc, time.time() - t))
+    if rc == 0:
+        for arm in ("base", "pin", "kill"):
+            lf = os.path.join(OUT, "kld_cpu_%s.log" % arm)
+            rc = run([bin_of(arm, "llama-perplexity")] + common + ["-ngl", "999", "-fa", "on", "--kl-divergence-base", ref_f, "--kl-divergence"], lf, timeout=3600, env=arm_env(arm))
+            txt = open(lf, encoding="utf-8", errors="replace").read()
+            keep = [l.strip() for l in txt.splitlines() if l.startswith(("Maximum KLD", "Same top p", "Mean PPL(Q)  ", "Mean PPL(base)", "Mean    KLD", "99.9%   KLD", "Median  KLD", "RMS Δp"))]
+            row = {"ub": "1 vs CPU", "arm": arm, "rc": rc, "lines": keep, "hip_log": txt.count(HIPLOG)}
+            with open(os.path.join(OUT, "kld.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            log("kld vs cpu %s rc=%d %s" % (arm, rc, " ; ".join(keep)))
+        try:
+            os.remove(ref_f)
+        except OSError:
+            pass
     for ub in ("1", "4"):
         base_f = os.path.join(W, "kld_%s_ub%s.bin" % (m, ub))
         common = model_args(W, m) + ["-f", wiki, "-c", "128", "-b", "128", "-ub", ub, "--chunks", "60"]
@@ -418,7 +437,7 @@ def summarize(OUT):
     for ty in sorted({r["type_up"] for r in rows}):
         for nt in sorted({r["nt"] for r in rows if r["type_up"] == ty}):
             med = {}
-            for a in ("base", "b2", "pin", "kill", "p2", "p8"):
+            for a in ("base", "b2", "pin", "kill"):
                 v = [r["us_per_mix_med"] for r in rows if r["type_up"] == ty and r["nt"] == nt and r["arm"] == a]
                 if v:
                     med[a] = med3(v)
