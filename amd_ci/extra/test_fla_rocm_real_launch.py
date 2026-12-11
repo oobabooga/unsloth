@@ -21,6 +21,7 @@ def test_real_fla_launch_is_narrowed_on_gfx115x():
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     from fla.ops.utils.cache import CachedAutotuner
 
+    U.patch_fla_rocm_autotune()  # applied at model load in the product flow
     assert getattr(CachedAutotuner.prune_configs, "_unsloth_rocm_narrow", False)
     seen = collections.defaultdict(list)
     wrapped = CachedAutotuner.prune_configs
