@@ -32,8 +32,15 @@ int main(int argc, char ** argv) {
     if (nts.empty()) for (int i = 1; i <= 8; ++i) nts.push_back(i);
 
     ggml_backend_load_all();
-    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (!dev) { dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
+    // the first GPU, discrete or integrated (the Radeon 8060S is an IGPU device)
+    ggml_backend_dev_t dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count() && !dev; ++i) {
+        const auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            dev = ggml_backend_dev_get(i);
+        }
+    }
+    if (!dev) { fprintf(stderr, "no GPU device\n"); return 1; }
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     fprintf(stderr, "device %s\n", ggml_backend_dev_description(dev));
 
