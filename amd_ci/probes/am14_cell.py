@@ -122,6 +122,24 @@ try:
             _l.register_forward_pre_hook(lambda m, inp, _i = _i: mark(f"L{_i}"))
         _ls[-1].register_forward_hook(lambda m, inp, out: mark("Lend"))
 
+        def _bw_hook(tag):
+            def fh(m, inp, out):
+                t = out[0] if isinstance(out, (tuple, list)) else out
+                if MK["on"] and torch.is_tensor(t) and t.requires_grad:
+                    t.register_hook(lambda g: (mark(tag), None)[1])
+            return fh
+        for _i, _l in enumerate(_ls):
+            _l.register_forward_hook(_bw_hook(f"B{_i}"))
+        _norm = None
+        for _n, _m in model.named_modules():
+            if _n.endswith("model.norm"):
+                _norm = _m
+        if _norm is not None:
+            _norm.register_forward_hook(lambda m, inp, out: mark("normF"))
+            _norm.register_forward_hook(_bw_hook("normB"))
+        _emb = model.get_input_embeddings()
+        _emb.register_forward_hook(lambda m, inp, out: mark("embF"))
+
     class CB(TrainerCallback):
         def on_pre_optimizer_step(self, args, state, control, **k):
             mark("opt0")
