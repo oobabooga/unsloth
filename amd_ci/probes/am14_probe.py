@@ -40,6 +40,16 @@ ARMS = {
     "q17_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {}),
     "q17_lt_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
     "q17_nc_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"UNSLOTH_COMPILE_DISABLE": "1"}),
+    "q06_ff": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0", "--full-ft"], {}),
+    "q06_ff_lt": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0", "--full-ft"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+    "q17_4b": (["--model", "unsloth/Qwen3-1.7B-bnb-4bit", "--prof-steps", "0", "--load-4bit"], {}),
+    "q17_4b_lt": (["--model", "unsloth/Qwen3-1.7B-bnb-4bit", "--prof-steps", "0", "--load-4bit"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+    "q06_512": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0", "--seq", "512"], {}),
+    "q06_512_lt": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0", "--seq", "512"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+    "q06_1k": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0"], {}),
+    "q06_1k_lt": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+    "q17_late": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--steps", "3"], {"AM14_LATE_ENV": "torch"}),
+    "micro_late": (["@micro"], {"AM14_LATE_ENV": "cuda"}),
     "q17_rb_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"UNSLOTH_ROCM_PREFER_ROCBLAS": "1"}),
 }
 _arms = {"base": a.arms_base, "head": a.arms_head}.get(a.state, "")
@@ -69,6 +79,10 @@ for name in order:
     try:
         cmd = ([a.python, "-u", str(HERE / "am14_micro.py"), "--out", str(out)] if extra == ["@micro"] else
                [a.python, "-u", str(HERE / "am14_cell.py"), "--out", str(out), "--steps", str(a.steps)] + extra)
+        if xenv.get("AM14_LATE_ENV") == "cuda":
+            cmd = [a.python, "-u", "-c", "import os, sys, runpy, torch; torch.cuda.init(); torch.cuda.get_device_properties(0); torch.ones(1, device='cuda'); "
+                   "os.environ['TORCH_BLAS_PREFER_HIPBLASLT'] = '1'; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+                   str(HERE / "am14_micro.py"), "--out", str(out), "--iters", "5"]
         p = subprocess.run(cmd,
                            env = cenv, cwd = work, capture_output = True, text = True, encoding = "utf-8",
                            errors = "replace", timeout = a.timeout)
