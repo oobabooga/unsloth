@@ -81,6 +81,56 @@ def _sampler():
 
 threading.Thread(target = _sampler, daemon = True).start()
 
+# ---- every in-process triton.compile: kernel, caller (inductor or a hand-written kernel), seconds ----
+COMPILES = []
+
+
+def _install_compile_hook():
+    import triton, triton.compiler as tc, triton.compiler.compiler as tcc
+    orig = tcc.compile
+
+    def compile(src, *args, **kwargs):
+        t0 = time.time()
+        try:
+            return orig(src, *args, **kwargs)
+        finally:
+            dt = time.time() - t0
+            name = getattr(src, "name", None) or getattr(getattr(src, "fn", None), "__name__", None) or str(src)[:80]
+            origin, f = "other", sys._getframe(1)
+            while f is not None:
+                fn = f.f_code.co_filename.replace("\\", "/")
+                if "torch/_inductor" in fn:
+                    origin = "inductor:" + fn.split("/")[-1] + ":" + f.f_code.co_name
+                    break
+                if "/unsloth_zoo/" in fn or "/unsloth/" in fn:
+                    origin = "unsloth:" + fn.split("/")[-1] + ":" + f.f_code.co_name
+                    break
+                f = f.f_back
+            COMPILES.append((CUR[0], str(name)[:90], origin, round(dt, 3), threading.current_thread() is threading.main_thread()))
+    tcc.compile = compile
+    tc.compile = compile
+    triton.compile = compile
+
+
+try:
+    _install_compile_hook()
+    res["compile_hook"] = True
+except Exception as e:
+    res["compile_hook"] = repr(e)[:200]
+
+
+def _compile_summary():
+    out = {}
+    for phase, name, origin, dt, main in COMPILES:
+        key = phase if phase.startswith("step") and phase in ("step1", "step2") else ("load" if phase == "load" else "later")
+        d = out.setdefault(key, {"n": 0, "s": 0.0, "slow_n": 0, "by_origin": {}})
+        d["n"] += 1; d["s"] = round(d["s"] + dt, 2)
+        d["slow_n"] += dt > 0.05
+        o = d["by_origin"].setdefault(origin.split(":")[0] + ":" + origin.split(":")[1] if ":" in origin else origin, [0, 0.0])
+        o[0] += 1; o[1] = round(o[1] + dt, 2)
+    return out
+
+
 try:
     import unsloth
     import torch
@@ -214,4 +264,7 @@ except BaseException as e:
     res["traceback"] = traceback.format_exc()[-4000:]
 res["samples"] = {k: dict(v) for k, v in SAMPLES.items()}
 res["top_frames"] = {k: dict(v.most_common(12)) for k, v in TOPF.items()}
+res["compiles"] = _compile_summary()
+res["slowest_compiles"] = sorted(COMPILES, key = lambda c: -c[3])[:40]
+res["compiled_names_step1"] = sorted({c[1] for c in COMPILES if c[0] == "step1"})[:300]
 save()
