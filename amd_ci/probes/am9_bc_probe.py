@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Probe: Unsloth block compile first-step cost on gfx1151 (Qwen3.5-0.8B hybrid, packed GGUF and bf16, LoRA,
+offload_layers='auto'). Code-identical states (no-op patch): base runs g_on / g_off / h_on, head runs
+g_on (A/A repeat) / g_noat (pointwise autotune off) / g_cap (max_memory cap so layers swap).
+Each arm is a fresh process with its own Unsloth / Inductor / Triton caches and TORCH_LOGS=recompiles,graph_breaks.
+Observes only; writes JSON to --out."""
+from __future__ import annotations
+import argparse, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser()
+ap.add_argument("--state", required = True)
+ap.add_argument("--checkout", required = True)
+ap.add_argument("--out", required = True, type = Path)
+ap.add_argument("--python", default = sys.executable)
+ap.add_argument("--timeout", type = int, default = 2700)
+ap.add_argument("--steps", type = int, default = 5)
+a = ap.parse_args()
+ck = str(Path(a.checkout).resolve())
+env = dict(os.environ, PYTHONPATH = os.pathsep.join([ck] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])),
+           UNSLOTH_DISABLE_AUTO_UPDATES = "1", PYTHONUNBUFFERED = "1", PYTHONIOENCODING = "utf-8", PYTHONUTF8 = "1",
+           HF_HUB_DISABLE_TELEMETRY = "1", TORCH_LOGS = "recompiles,graph_breaks")
+for k in ("UNSLOTH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE", "UNSLOTH_BLOCK_COMPILE", "PYTEST_ADDOPTS"):
+    env.pop(k, None)
+env["HF_HOME"] = str(Path(tempfile.gettempdir()) / "am9_hf")
+ARMS = {
+    "g_on": (["--kind", "gguf"], {}),
+    "g_off": (["--kind", "gguf"], {"UNSLOTH_BLOCK_COMPILE": "0"}),
+    "h_on": (["--kind", "hf"], {}),
+    "g_noat": (["--kind", "gguf", "--no-autotune"], {}),
+    "g_cap": (["--kind", "gguf", "--max-mem", "1GiB"], {}),
+}
+order = {"base": ["g_on", "g_off", "h_on"], "head": ["g_on", "g_noat", "g_cap"]}.get(a.state, [])
+obs = {"state": a.state, "checkout": ck, "cells": {}}
+if not order:
+    obs["_skipped"] = True
+a.out.parent.mkdir(parents = True, exist_ok = True)
+_REASON = re.compile(r"triggered by the following guard failure\(s\):\s*\n?\s*-?\s*(.*)")
+for name in order:
+    extra, xenv = ARMS[name]
+    work = Path(tempfile.mkdtemp(prefix = f"am9_{a.state}_{name}_"))
+    out = work / "cell.json"
+    cenv = dict(env, UNSLOTH_COMPILE_LOCATION = str(work / "ucache"), TORCHINDUCTOR_CACHE_DIR = str(work / "inductor"),
+                TRITON_CACHE_DIR = str(work / "triton"), **xenv)
+    try:
+        p = subprocess.run([a.python, "-u", str(HERE / "am9_bc_cell.py"), "--out", str(out), "--steps", str(a.steps)] + extra,
+                           env = cenv, cwd = work, capture_output = True, text = True, encoding = "utf-8",
+                           errors = "replace", timeout = a.timeout)
+        so, se, rc = p.stdout or "", p.stderr or "", p.returncode
+    except subprocess.TimeoutExpired as e:
+        so = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        se = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        rc = "timeout"
+    cell = json.loads(out.read_text(encoding = "utf-8")) if out.exists() else {"stage": "no_output"}
+    cell["rc"] = rc
+    both = so + "\n" + se
+    cell["n_recompile_lines"] = len(re.findall(r"Recompiling function", both))
+    cell["n_graph_break_lines"] = len(re.findall(r"Graph break", both))
+    reasons = {}
+    for m in _REASON.finditer(both):
+        r = m.group(1).strip()[:200]
+        reasons[r] = reasons.get(r, 0) + 1
+    cell["recompile_reasons"] = dict(sorted(reasons.items(), key = lambda kv: -kv[1])[:40])
+    cell["unsloth_lines"] = [l[:300] for l in both.splitlines() if l.startswith("Unsloth") and "Standardiz" not in l and "Tokeniz" not in l][:40]
+    cell["stdout_tail"] = so[-2500:]
+    cell["stderr_tail"] = se[-2500:]
+    (a.out.parent / f"{a.out.stem}_{name}_log.txt").write_text(both[-3_000_000:], encoding = "utf-8")
+    obs["cells"][name] = cell
+    a.out.write_text(json.dumps(obs, indent = 1, default = str), encoding = "utf-8")
+a.out.write_text(json.dumps(obs, indent = 1, default = str), encoding = "utf-8")
