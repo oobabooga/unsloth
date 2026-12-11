@@ -106,7 +106,9 @@ def venv(W, name):
     vd = os.path.join(W, name)
     py = os.path.join(vd, "Scripts" if WIN else "bin", "python" + EXE)
     if not os.path.exists(py):
-        subprocess.run([sys.executable, "-m", "venv", vd], check=True, timeout=600)
+        if subprocess.run([sys.executable, "-m", "venv", vd], timeout=600).returncode or not os.path.exists(py):
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--user", "virtualenv"], timeout=900)
+            subprocess.run([sys.executable, "-m", "virtualenv", "-q", vd], check=True, timeout=900)
         subprocess.run([py, "-m", "pip", "install", "-q", "--upgrade", "pip"], timeout=600)
     return vd, py
 
@@ -125,7 +127,9 @@ GFX = "gfx1151"
 def rocm_runtime(W, O, devel=False):
     """ROCm 10.0.0 runtime from AMD's TheRock wheels (the index upstream's release + self-hosted CI use). Returns lib dirs, root."""
     vd, py = venv(W, "rocm_rt")
-    extras = (["libraries,devel,device-%s" % GFX, "libraries,devel"] if devel else ["libraries,device-%s" % GFX, "libraries"])
+    # `rocm-sdk path` needs rocm[devel] (else it errors and prints nothing), and `rocm-sdk init` links the device wheel's
+    # kernel files into the tree: upstream's own self-hosted gfx1151 / gfx1201 recipe installs libraries,devel,device-<gfx>.
+    extras = ["libraries,devel,device-%s" % GFX, "libraries,devel"]
     ok = False
     for ex in extras:
         if pip(py, ["--index-url", ROCM_IDX, "rocm[%s]==%s" % (ex, ROCM_VER)], O, "rocm_rt"):
@@ -133,11 +137,14 @@ def rocm_runtime(W, O, devel=False):
     if not ok:
         return [], None
     sdk = os.path.join(vd, "Scripts" if WIN else "bin", "rocm-sdk" + EXE)
-    if WIN and devel:
-        subprocess.run([sdk, "init"], timeout=1800)
+    ri = subprocess.run([sdk, "init"], capture_output=True, text=True, timeout=1800)
+    log("rocm-sdk init rc", ri.returncode, (ri.stdout + ri.stderr)[-800:])
     q = lambda k: subprocess.run([sdk, "path", k], capture_output=True, text=True, timeout=600).stdout.strip()
     root, binp = q("--root"), q("--bin")
-    dirs = [binp] if WIN else [x for x in (os.path.join(root, "lib"), os.path.join(root, "lib", "rocm_sysdeps", "lib")) if os.path.isdir(x)]
+    dirs = [binp] if WIN else [x for x in (os.path.join(root, "lib"), os.path.join(root, "lib", "rocm_sysdeps", "lib")) if root and os.path.isdir(x)]
+    if not root:  # fallback: the wheel lib dirs holding the HIP runtime and rocBLAS / hipBLAS
+        pats = ["amdhip64*.dll", "rocblas.dll", "hipblas.dll", "hipblaslt.dll"] if WIN else ["libamdhip64.so*", "librocblas.so*", "libhipblas.so*", "libhipblaslt.so*"]
+        dirs = sorted({os.path.dirname(f) for pt in pats for f in glob.glob(os.path.join(vd, "**", pt), recursive=True)})
     info = "root %s\nbin %s\ndirs %s\n" % (root, binp, dirs)
     try:
         info += "\n".join(sorted(glob.glob(os.path.join(root, "lib", "rocblas", "library", "*%s*" % GFX)))[:10])
@@ -179,8 +186,10 @@ def capture_python(W, O):
     """Studio capture venv WITH ROCm torch, so Studio enumerates the APU (round 8 had no torch and planned n2)."""
     vd, py = venv(W, "venv_cap")
     ok = False
-    for idx in TORCH_IDX:
-        if pip(py, ["--index-url", idx, "--extra-index-url", "https://pypi.org/simple", "torch"], O, "torch", timeout=3000):
+    for idx in (TORCH_IDX if GFX == "gfx1151" else TORCH_IDX[::-1]):
+        # torch itself from AMD's index ONLY (a PyPI torch would be the CUDA build), then its plain deps from PyPI
+        if pip(py, ["--no-deps", "--index-url", idx, "torch"], O, "torch", timeout=3000):
+            pip(py, ["--index-url", idx, "--extra-index-url", "https://pypi.org/simple", "torch", "numpy"], O, "torch", timeout=3000)
             ok = True; break
     t = subprocess.run([py, "-c", "import torch;print(torch.__version__, torch.version.hip, torch.cuda.is_available(), "
                         "torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-')"], capture_output=True, text=True, timeout=600)
@@ -250,7 +259,7 @@ def main():
             if not b or not has_gpu(out):
                 bins.pop("u")
         else:
-            bins.pop("u"); choice.append("u dropped: upstream win-rocm prebuilt lists no device with the ROCm %s runtime" % ROCM_VER)
+            bins.pop("u"); choice.append("u dropped: upstream rocm prebuilt lists no device with the ROCm %s runtime" % ROCM_VER)
     else:
         choice.append("u = upstream %s official ROCm 10.0 prebuilt + ROCm %s runtime wheels %s" % (UP_TAG, ROCM_VER, rdirs))
     open(os.path.join(O, "upstream_choice.txt"), "w").write("\n".join(choice) + "\n"); log("\n".join(choice))
