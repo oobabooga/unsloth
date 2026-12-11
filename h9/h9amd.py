@@ -114,8 +114,10 @@ def venv(W, name):
 
 
 def pip(py, args, O, tag, timeout=2400):
+    # no inherited pip config (an AMD CI runner adds PyPI as an extra index, which then serves the CUDA torch)
+    e = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}; e["PIP_CONFIG_FILE"] = os.devnull
     r = subprocess.run([py, "-m", "pip", "install", "--disable-pip-version-check"] + args, capture_output=True, text=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env=e)
     open(os.path.join(O, "pip_%s.log" % tag), "a", encoding="utf-8").write("$ %s\nrc %s\n%s\n%s\n" % (args, r.returncode, r.stdout[-6000:], r.stderr[-6000:]))
     log("pip", tag, "rc", r.returncode, r.stderr[-600:] if r.returncode else "")
     return r.returncode == 0
@@ -211,6 +213,7 @@ def main():
     ap.add_argument("--mask", default="", help="device mask for every arm except *_m0sm, e.g. 0")
     ap.add_argument("--sm2", action="store_true", help="add 2-GPU -sm layer arms (a_m0sm, u_m0sm, v_m0sm)")
     ap.add_argument("--iq4", default="1")
+    ap.add_argument("--q4-arms", default="", help="comma list overriding the q4 arm set")
     a = ap.parse_args()
     global GFX
     GFX = a.gfx
@@ -289,6 +292,8 @@ def main():
     q4a = [R + "_st", R + "_m0", R + "_m0_aa", R + "_mtp3", "u_m0", "u_mtp3", "v_m0", "v_mtp3"] + (["w_m0"] if R == "a" else [])
     if a.sm2:
         q4a += [R + "_m0sm", "u_m0sm", "v_m0sm"]
+    if a.q4_arms:
+        q4a = a.q4_arms.split(",")
     groups = {"q4": [x for x in q4a if x.split("_")[0] in bins]}
     if a.iq4 == "1":
         groups["iq4"] = [x for x in [R + "_st", R + "_m0", "u_m0", "v_m0"] if x.split("_")[0] in bins]
