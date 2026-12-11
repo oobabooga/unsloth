@@ -1,0 +1,620 @@
+diff --git a/studio/backend/core/inference/diffusion_vae_fused.py b/studio/backend/core/inference/diffusion_vae_fused.py
+index 465e392bd9..44e4a41c28 100644
+--- a/studio/backend/core/inference/diffusion_vae_fused.py
++++ b/studio/backend/core/inference/diffusion_vae_fused.py
+@@ -2,8 +2,9 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ """Triton GroupNorm/RMS norm for eager VAE decode (NVIDIA CUDA, Triton>=3.3; on ROCm only the layout-preserving RMS
+-norm pass, measured archs and VAEs); patches instances never classes; falls back to stock on new exception;
+-UNSLOTH_VAE_FUSED=0 off (UNSLOTH_VAE_FUSED_ROCM=0: the ROCm pass only)"""
++norm and GroupNorm passes, measured archs and VAEs); patches instances never classes; falls back to stock on new
++exception; UNSLOTH_VAE_FUSED=0 off (UNSLOTH_VAE_FUSED_ROCM=0: the ROCm passes, UNSLOTH_VAE_FUSED_ROCM_GN=0: the ROCm
++GroupNorm pass only)"""
+ 
+ from __future__ import annotations
+ 
+@@ -517,6 +518,76 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+                 y = y / (1.0 + tl.exp(-y))
+             tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask = m)
+ 
++    @triton.jit
++    def _gn_nchw_part(
++        x_ptr, pn_ptr, pmean_ptr, pm2_ptr, L, CHUNK, NSPLIT,
++        BLOCK: tl.constexpr  # elements per loop step
++    ):  # fmt: skip
++        # GroupNorm statistics on a contiguous (N, C, *spatial) tensor: a group is one contiguous run of L = C/G * S
++        # elements. Each program reduces one CHUNK of one group: per tile the mean and the centred sum of squares
++        # (two passes over registers), merged into the running (count, mean, M2) with Chan's update, fp32.
++        sp = tl.program_id(0)
++        row = tl.program_id(1)
++        base = row.to(tl.int64) * L
++        start = sp * CHUNK
++        end = tl.minimum(start + CHUNK, L)
++        zero = tl.sum(tl.zeros([BLOCK], dtype = tl.float32), axis = 0)
++        cnt = zero
++        mean = zero
++        m2 = zero
++        for o in range(start, end, BLOCK):
++            i = o + tl.arange(0, BLOCK)
++            msk = i < end
++            v = tl.load(x_ptr + base + i, mask = msk, other = 0.0).to(tl.float32)
++            nt = tl.sum(msk.to(tl.float32), axis = 0)
++            tmean = tl.sum(v, axis = 0) / nt
++            d = tl.where(msk, v - tmean, 0.0)
++            tot = cnt + nt
++            delta = tmean - mean
++            mean = mean + delta * (nt / tot)
++            m2 = m2 + tl.sum(d * d, axis = 0) + delta * delta * (cnt * nt / tot)
++            cnt = tot
++        slot = row.to(tl.int64) * NSPLIT + sp
++        tl.store(pn_ptr + slot, cnt)
++        tl.store(pmean_ptr + slot, mean)
++        tl.store(pm2_ptr + slot, m2)
++
++    @triton.jit
++    def _gn_nchw_apply(
++        x_ptr, out_ptr, pn_ptr, pmean_ptr, pm2_ptr, w_ptr, b_ptr, L, S, CHUNK, NSPLIT, G, CPG, eps,
++        ACT: tl.constexpr, BLOCK: tl.constexpr, SPLIT_P2: tl.constexpr  # ACT apply silu, BLOCK elements per loop step, SPLIT_P2 next power of two >= NSPLIT
++    ):  # fmt: skip
++        # Combines the group's partials (Chan), then scale + shift (+ SiLU) over the same CHUNK, output in x's layout.
++        sp = tl.program_id(0)
++        row = tl.program_id(1)
++        k = tl.arange(0, SPLIT_P2)
++        km = k < NSPLIT
++        pslot = row.to(tl.int64) * NSPLIT + k
++        n = tl.load(pn_ptr + pslot, mask = km, other = 0.0)
++        mu = tl.load(pmean_ptr + pslot, mask = km, other = 0.0)
++        ntot = tl.sum(n, axis = 0)
++        mean = tl.sum(n * mu, axis = 0) / ntot
++        dm = tl.where(km, mu - mean, 0.0)
++        var = (
++            tl.sum(tl.load(pm2_ptr + pslot, mask = km, other = 0.0), axis = 0)
++            + tl.sum(n * dm * dm, axis = 0)
++        ) / ntot
++        rstd = 1.0 / tl.sqrt(var + eps)
++        g = row % G
++        base = row.to(tl.int64) * L
++        start = sp * CHUNK
++        end = tl.minimum(start + CHUNK, L)
++        for o in range(start, end, BLOCK):
++            i = o + tl.arange(0, BLOCK)
++            msk = i < end
++            v = tl.load(x_ptr + base + i, mask = msk, other = 0.0).to(tl.float32)
++            ch = g * CPG + i // S
++            a = rstd * tl.load(w_ptr + ch, mask = msk, other = 0.0).to(tl.float32)
++            y = v * a + (tl.load(b_ptr + ch, mask = msk, other = 0.0).to(tl.float32) - mean * a)
++            if ACT:
++                y = y / (1.0 + tl.exp(-y))
++            tl.store(out_ptr + base + i, y.to(out_ptr.dtype.element_ty), mask = msk)
++
+     return types.SimpleNamespace(
+         gn_partials = _gn_partials,
+         gn_combine = _gn_combine,
+@@ -528,6 +599,8 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         dup_up_add = _dup_up_add,
+         up_nearest2x = _up_nearest2x,
+         rms_nchw = _rms_nchw,
++        gn_nchw_part = _gn_nchw_part,
++        gn_nchw_apply = _gn_nchw_apply,
+     )
+ 
+ 
+@@ -548,14 +621,21 @@ def runtime_ok() -> bool:
+     return _triton_version_ok() and _toolchain_ok() and _kernels() is not None
+ 
+ 
+-# ROCm: only the layout-preserving RMS norm (+ SiLU) pass, only on the archs and VAE classes where it was measured
+-# faster at Studio's decode with the output inside the VAE gate. The NVIDIA kernels write channels-last, which MIOpen's
+-# convs then run slower than the whole fused saving (gfx1151: decode 2.1-2.7x slower), so they stay off here.
++# ROCm: only the layout-preserving RMS norm (+ SiLU) and GroupNorm (+ SiLU) passes, only on the archs and VAE classes
++# where each was measured faster at Studio's decode with the output inside the VAE gate. The NVIDIA kernels write
++# channels-last, which MIOpen's convs then run slower than the whole fused saving (gfx1151: decode 2.1-2.7x slower),
++# so they stay off here.
+ ROCM_ENV = "UNSLOTH_VAE_FUSED_ROCM"
++ROCM_GN_ENV = "UNSLOTH_VAE_FUSED_ROCM_GN"  # 0: the GroupNorm pass only
+ _ROCM_ARCHS = frozenset({"gfx1151"})
+ _ROCM_VAES = frozenset({"AutoencoderKLQwenImage21", "AutoencoderKLQwenImage"})
++_ROCM_GN_VAES = frozenset({"AutoencoderKL", "AutoencoderKLFlux2"})
+ _ROCM_BLOCK_S = 128
+ _ROCM_BLOCK_C = 16
++_ROCM_GN_BLOCK = 2048
++_ROCM_GN_TARGET = 512  # programs per launch the stats split aims for
++_ROCM_GN_MAX_SPLIT = 256
++_ROCM_GN_MAX_L = 2**31 - 2**20  # elements per group: int32 offsets inside a group
+ 
+ 
+ # Measured stacks: Triton 3.6 (Linux ROCm 7.13 wheels) and 3.8+ (Windows ROCm 7.14). 3.7.x miscompiles
+@@ -720,19 +800,185 @@ def rms_norm_act_nchw(
+     return out
+ 
+ 
++def rocm_gn_disabled() -> bool:
++    return os.environ.get(ROCM_GN_ENV, "").strip().lower() in _FALSE
++
++
++def _rocm_class_ok(vae: Any) -> bool:
++    name = type(vae).__name__
++    return name in _ROCM_VAES or (name in _ROCM_GN_VAES and not rocm_gn_disabled())
++
++
++def _gn_nchw_shape_ok(x: Any, norm: Any) -> bool:
++    torch = _torch()
++    if (
++        not isinstance(norm, torch.nn.GroupNorm)
++        or x.dim() not in (3, 4, 5)
++        or not x.is_contiguous()
++    ):
++        return False
++    c, g = x.shape[1], int(norm.num_groups)
++    w, b = norm.weight, norm.bias
++    return (
++        x.dtype in (torch.float16, torch.bfloat16, torch.float32)
++        and x.numel() > 0
++        and g > 0
++        and c == norm.num_channels
++        and c % g == 0
++        and x.numel() // (x.shape[0] * g) <= _ROCM_GN_MAX_L
++        # same dtype and card as x, one contiguous element per channel: the kernel gathers them by channel index
++        and all(
++            isinstance(t, torch.Tensor)
++            and t.dtype == x.dtype
++            and t.device == x.device
++            and t.dim() == 1
++            and t.numel() == c
++            and t.is_contiguous()
++            for t in (w, b)
++        )
++    )
++
++
++def _gn_nchw_fusable(x: Any, norm: Any) -> bool:
++    torch = _torch()
++    return (
++        x.is_cuda
++        and _rocm_device_ok(
++            x.device.index if x.device.index is not None else torch.cuda.current_device()
++        )
++        and _gn_nchw_shape_ok(x, norm)
++        # stock returns a differentiable result there; this kernel does not
++        and not (
++            torch.is_grad_enabled()
++            and (x.requires_grad or norm.weight.requires_grad or norm.bias.requires_grad)
++        )
++    )
++
++
++def group_norm_act_nchw(
++    x: Any,
++    norm: Any,
++    act: bool = True,
++) -> Any:
++    """``silu?(group_norm(x))`` for an affine ``nn.GroupNorm`` on a contiguous (N, C, *spatial) ``x``, output in the same
++    contiguous layout. Any other input runs the stock module and is counted (``rocm_gn_stock``), never silently."""
++    torch = _torch()
++    if not _gn_nchw_fusable(x, norm):
++        _count("rocm_gn_stock")
++        y = torch.nn.GroupNorm.forward(norm, x)
++        return torch.nn.functional.silu(y) if act else y
++    k = _kernels()
++    n, c = x.shape[0], x.shape[1]
++    g = int(norm.num_groups)
++    s = x.numel() // (n * c)
++    L = (c // g) * s
++    rows = n * g
++    block = _ROCM_GN_BLOCK
++    nsplit = max(1, min(_ROCM_GN_MAX_SPLIT, -(-_ROCM_GN_TARGET // rows), -(-L // block)))
++    chunk = -(-(-(-L // nsplit)) // block) * block
++    nsplit = -(-L // chunk)
++    part = torch.empty((3, rows * nsplit), dtype = torch.float32, device = x.device)
++    out = torch.empty_like(x)
++    with _on_card(x):
++        k.gn_nchw_part[(nsplit, rows)](
++            x, part[0], part[1], part[2], L, chunk, nsplit, BLOCK = block, num_warps = 8,
++        )  # fmt: skip
++        k.gn_nchw_apply[(nsplit, rows)](
++            x, out, part[0], part[1], part[2], norm.weight, norm.bias, L, s, chunk, nsplit, g, c // g,
++            float(norm.eps), ACT = bool(act), BLOCK = block, SPLIT_P2 = _next_pow2(nsplit), num_warps = 8,
++        )  # fmt: skip
++    _count("rocm_gn_act" if act else "rocm_gn")
++    return out
++
++
+ def rocm_will_install(vae: Any) -> bool:
+     """The decoder's own card when it is placed (a mixed-GPU host may have another card current), else the current one."""
+-    if vae is None or type(vae).__name__ not in _ROCM_VAES:
++    if vae is None or not _rocm_class_ok(vae):
+         return False
+     dec = getattr(vae, "decoder", None) or vae
+     # whole-model CPU offload hooks the VAE root: its weights sit off-card until a call, so the card is unknown here
+     root_hooked = getattr(vae, "_hf_hook", None) is not None or _diffusers_offload_hooked(vae)
+-    return not root_hooked and not _has_offload_hook(dec) and rocm_runtime_ok(_module_card(dec))
++    # the ROCm gate first: on any other build this returns before walking the modules
++    return rocm_runtime_ok(_module_card(dec)) and not root_hooked and not _has_offload_hook(dec)
++
++
++def _act_owners(dec: Any) -> dict:
++    """id(activation module) -> how many modules hold it (as ``nonlinearity`` or ``conv_act``)."""
++    torch = _torch()
++    owners: dict = {}
++    for m in dec.modules():
++        for name in ("nonlinearity", "conv_act"):
++            a = getattr(m, name, None)
++            if isinstance(a, torch.nn.Module):
++                owners[id(a)] = owners.get(id(a), 0) + 1
++    return owners
++
++
++def _gn_resnet_pairable(block: Any) -> bool:
++    """diffusers' ResnetBlock2D without a time embedding calls its SiLU only right after norm1 and norm2."""
++    torch = _torch()
++    return (
++        type(block).__name__ == "ResnetBlock2D"
++        and isinstance(getattr(block, "norm1", None), torch.nn.GroupNorm)
++        and isinstance(getattr(block, "norm2", None), torch.nn.GroupNorm)
++        and getattr(block, "time_emb_proj", None) is None
++        # "group" names the temb norm; without temb it runs plain norm2 like "default"
++        and getattr(block, "time_embedding_norm", "default") in ("default", "group")
++    )
++
++
++def _install_rocm_gn(vae: Any, dec: Any, logger: Any) -> int:
++    """Decoder only: each ResnetBlock2D's norm1 / norm2 and the head's conv_norm_out with the SiLU that follows them
++    (the SiLU module, held by that one owner only, becomes a pass-through). Other GroupNorms (attention) stay stock."""
++    torch = _torch()
++    owners = _act_owners(dec)
++    n = 0
++
++    def patch(norm: Any) -> None:
++        nonlocal n
++        stock = _stock_forward(norm)
++        _guard(
++            norm,
++            lambda x, _n = norm: group_norm_act_nchw(x, _n, True),
++            lambda x, _s = stock: torch.nn.functional.silu(_s(x)),
++            "rocm GroupNorm + SiLU",
++            logger,
++        )
++        n += 1
++
++    def fold(act: Any) -> None:
++        act.forward = lambda x: x
++        act._unsloth_vae_fused = True
++
++    for block in dec.modules():
++        act = getattr(block, "nonlinearity", None)
++        if _gn_resnet_pairable(block) and type(act) is torch.nn.SiLU and owners.get(id(act)) == 1:
++            patch(block.norm1)
++            patch(block.norm2)
++            fold(act)
++    norm_out, act = getattr(dec, "conv_norm_out", None), getattr(dec, "conv_act", None)
++    if (
++        type(norm_out) is torch.nn.GroupNorm
++        and type(act) is torch.nn.SiLU
++        and owners.get(id(act)) == 1
++    ):
++        patch(norm_out)
++        fold(act)
++    if n:
++        vae._unsloth_vae_fused_rocm = n
++        if logger is not None:
++            logger.info(
++                "diffusion.vae_fused: ROCm GroupNorm + SiLU pass on %d decoder norms of %s",
++                n,
++                type(vae).__name__,
++            )
++    return n
+ 
+ 
+ def install_rocm(vae: Any, logger: Any = None) -> int:
+     """Decoder only: each residual block's norm1 / norm2 and the head's norm_out with the SiLU that follows them (the
+-    block's own SiLU module, called nowhere else, becomes a pass-through); any other RMS norm without the SiLU."""
++    block's own SiLU module, called nowhere else, becomes a pass-through); any other RMS norm without the SiLU.
++    GroupNorm VAEs: :func:`_install_rocm_gn`."""
+     torch = _torch()
+     if not rocm_will_install(vae):
+         return 0
+@@ -743,14 +989,12 @@ def install_rocm(vae: Any, logger: Any = None) -> int:
+     if dec is None or _has_offload_hook(dec):
+         if dec is not None and logger is not None:
+             logger.info(
+-                "diffusion.vae_fused: ROCm RMS norm pass skipped: the decoder is offload-hooked"
++                "diffusion.vae_fused: ROCm norm pass skipped: the decoder is offload-hooked"
+             )
+         return 0
+-    owners: dict = {}
+-    for m in dec.modules():
+-        a = getattr(m, "nonlinearity", None)
+-        if isinstance(a, torch.nn.Module):
+-            owners[id(a)] = owners.get(id(a), 0) + 1
++    if type(vae).__name__ in _ROCM_GN_VAES:
++        return _install_rocm_gn(vae, dec, logger)
++    owners = _act_owners(dec)
+     fused = set()
+     n = 0
+ 
+diff --git a/studio/backend/tests/test_diffusion_vae_fused_rocm.py b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
+index 4d9e811db5..58f628cbc0 100644
+--- a/studio/backend/tests/test_diffusion_vae_fused_rocm.py
++++ b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
+@@ -215,6 +215,9 @@ def test_install_rocm_skips_other_classes_and_archs(rocm, monkeypatch):
+         block_out_channels = (32, 64), down_block_types = ("DownEncoderBlock2D",) * 2,
+         up_block_types = ("UpDecoderBlock2D",) * 2, latent_channels = 4, norm_num_groups = 32, layers_per_block = 1,
+     )  # fmt: skip
++    monkeypatch.setenv(
++        F.ROCM_GN_ENV, "0"
++    )  # GroupNorm VAEs: their own pass (test_diffusion_vae_fused_rocm_gn.py)
+     assert F.install(kl) == 0 and not any("forward" in m.__dict__ for m in kl.modules())
+     wan = diffusers.AutoencoderKLWan(base_dim = 16, z_dim = 4, dim_mult = [1, 2], num_res_blocks = 1)
+     assert F.install(wan) == 0  # video decode (temporal caches) not measured on ROCm
+diff --git a/studio/backend/tests/test_diffusion_vae_fused_rocm_gn.py b/studio/backend/tests/test_diffusion_vae_fused_rocm_gn.py
+new file mode 100644
+index 0000000000..76b718f74d
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_vae_fused_rocm_gn.py
+@@ -0,0 +1,265 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""diffusion_vae_fused on ROCm, GroupNorm VAEs (AutoencoderKL / AutoencoderKLFlux2): the class gate and its kill
++switch, the decoder-only installer on tiny random VAEs (norm + SiLU pairs only, attention GroupNorm untouched), the
++counted stock fallback, and the layout-preserving GroupNorm kernel against F.group_norm (CPU, Triton interpreter in a
++child process)."""
++
++import os
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++
++from core.inference import diffusion_vae_fused as F  # noqa: E402
++
++BACKEND = Path(__file__).resolve().parents[1]
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    """A ROCm build on gfx1151 with a usable Triton, faked on any host."""
++    for name in ("AutoencoderKL", "AutoencoderKLFlux2", "AutoencoderKLQwenImage21"):
++        getattr(diffusers, name, None)  # import before CUDA is faked available
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(F, "is_rocm_torch", lambda *_a, **_k: True)
++    monkeypatch.setattr(F, "_gfx_arch", lambda *_a: "gfx1151")
++    monkeypatch.setattr(F, "_rocm_triton_ok", lambda: True)
++    monkeypatch.setattr(F, "_toolchain_ok", lambda: True)
++    monkeypatch.setattr(F, "_kernels", lambda: object())
++    for env in (F.VAE_FUSED_ENV, F.ROCM_ENV, "UNSLOTH_VAE_FUSED_ROCM_GN"):
++        monkeypatch.delenv(env, raising = False)
++
++
++def _kl():
++    torch.manual_seed(0)
++    return diffusers.AutoencoderKL(
++        block_out_channels = (32, 64), down_block_types = ("DownEncoderBlock2D",) * 2,
++        up_block_types = ("UpDecoderBlock2D",) * 2, latent_channels = 4, norm_num_groups = 8, layers_per_block = 1,
++    ).eval()  # fmt: skip
++
++
++def _flux2():
++    torch.manual_seed(0)
++    return diffusers.AutoencoderKLFlux2(
++        block_out_channels = (32, 64), down_block_types = ("DownEncoderBlock2D",) * 2,
++        up_block_types = ("UpDecoderBlock2D",) * 2, latent_channels = 8, norm_num_groups = 8, layers_per_block = 1,
++    ).eval()  # fmt: skip
++
++
++def _fake_kernel(monkeypatch):
++    """Stand in for the Triton launch on CPU: the oracle math (fp32, one rounding), counted per call."""
++    calls = []
++
++    def fake(
++        x,
++        norm,
++        act = True,
++    ):
++        if not F._gn_nchw_shape_ok(
++            x, norm
++        ):  # e.g. the residual after the mid-block attention: not contiguous
++            calls.append("stock")
++            y = torch.nn.GroupNorm.forward(norm, x)
++            return torch.nn.functional.silu(y) if act else y
++        calls.append(act)
++        y = torch.nn.functional.group_norm(
++            x.float(), norm.num_groups, norm.weight.float(), norm.bias.float(), norm.eps
++        )
++        return (torch.nn.functional.silu(y) if act else y).to(x.dtype)
++
++    monkeypatch.setattr(F, "group_norm_act_nchw", fake)
++    return calls
++
++
++@pytest.mark.parametrize("make, z_shape", [(_kl, (1, 4, 6, 5)), (_flux2, (1, 8, 6, 5))])
++def test_install_rocm_gn_pairs_norm_and_silu_decoder_only(rocm, monkeypatch, make, z_shape):
++    vae = make()
++    z = torch.randn(z_shape)
++    with torch.inference_mode():
++        ref = vae.decode(z, return_dict = False)[0]
++    calls = _fake_kernel(monkeypatch)
++    assert F.rocm_will_install(vae)
++    n = F.install(vae)
++    resnets = [m for m in vae.decoder.modules() if type(m).__name__ == "ResnetBlock2D"]
++    assert n == 2 * len(resnets) + 1 > 1  # norm1 + norm2 per block, plus conv_norm_out
++    assert F.install(vae) == n  # idempotent
++    assert not getattr(
++        vae, "_unsloth_vae_fused_installed", 0
++    )  # NVIDIA-only consumers see no fused VAE
++    assert not any("forward" in m.__dict__ for m in vae.encoder.modules())  # encoder untouched
++    attn_norms = [m.group_norm for m in vae.decoder.modules() if type(m).__name__ == "Attention"]
++    assert attn_norms and all(
++        "forward" not in m.__dict__ for m in attn_norms
++    )  # no SiLU after it: stock
++    folded = [
++        m for m in vae.decoder.modules() if isinstance(m, torch.nn.SiLU) and "forward" in m.__dict__
++    ]
++    assert len(folded) == len(resnets) + 1 and all(m._unsloth_vae_fused for m in folded)
++    with torch.inference_mode():
++        out = vae.decode(z, return_dict = False)[0]
++    assert len(calls) == n and calls.count(True) > calls.count("stock") and False not in calls
++    assert torch.allclose(out, ref, atol = 1e-5)
++    F.uninstall(vae)
++    assert not any("forward" in m.__dict__ for m in vae.modules())
++    with torch.inference_mode():
++        assert torch.equal(vae.decode(z, return_dict = False)[0], ref)
++
++
++def test_rocm_gn_kill_switch_and_gate(rocm, monkeypatch):
++    _fake_kernel(monkeypatch)
++    monkeypatch.setenv("UNSLOTH_VAE_FUSED_ROCM_GN", "0")
++    vae = _kl()
++    assert not F.rocm_will_install(vae) and F.install(vae) == 0
++    assert not any("forward" in m.__dict__ for m in vae.modules())
++    monkeypatch.delenv("UNSLOTH_VAE_FUSED_ROCM_GN")
++    monkeypatch.setenv(F.ROCM_ENV, "0")  # the whole ROCm pass off
++    assert F.install(_kl()) == 0
++    monkeypatch.delenv(F.ROCM_ENV)
++    monkeypatch.setattr(F, "_gfx_arch", lambda *_a: "gfx1201")  # unmeasured arch
++    assert F.install(_kl()) == 0
++    monkeypatch.setattr(F, "_gfx_arch", lambda *_a: "gfx1151")
++    monkeypatch.setattr(F, "is_rocm_torch", lambda *_a, **_k: False)  # NVIDIA: never the ROCm pass
++    assert not F.rocm_will_install(_kl())
++
++
++def test_rocm_gn_skips_a_shared_or_temb_silu(rocm, monkeypatch):
++    calls = _fake_kernel(monkeypatch)
++    vae = _kl()
++    blocks = [m for m in vae.decoder.modules() if type(m).__name__ == "ResnetBlock2D"]
++    shared = blocks[1].nonlinearity
++    blocks[0].nonlinearity = shared  # one SiLU held by two blocks
++    blocks[2].time_emb_proj = torch.nn.Linear(
++        4, blocks[2].conv1.out_channels
++    )  # SiLU also runs on temb
++    n = F.install(vae)
++    assert n == 2 * (len(blocks) - 3) + 1
++    assert "forward" not in shared.__dict__ and "forward" not in blocks[2].nonlinearity.__dict__
++    for b in blocks[:3]:
++        assert "forward" not in b.norm1.__dict__ and "forward" not in b.norm2.__dict__
++    assert not calls
++
++
++def test_rocm_gn_nonfusable_input_runs_stock_and_is_counted(rocm, monkeypatch):
++    norm = torch.nn.GroupNorm(4, 16)
++    x = torch.randn(1, 16, 6, 10).transpose(2, 3)  # not contiguous (and on CPU)
++    before = F.ENGAGED.get("rocm_gn_stock", 0)
++    out = F.group_norm_act_nchw(x, norm, act = True)
++    assert F.ENGAGED.get("rocm_gn_stock", 0) == before + 1
++    assert torch.equal(out, torch.nn.functional.silu(torch.nn.GroupNorm.forward(norm, x)))
++
++
++def test_rocm_gn_shape_rules(monkeypatch):
++    norm = torch.nn.GroupNorm(4, 16)
++    x = torch.randn(2, 16, 5, 7)
++    assert F._gn_nchw_shape_ok(x, norm)
++    assert F._gn_nchw_shape_ok(torch.randn(1, 16, 9), norm)  # (B, C, L)
++    assert F._gn_nchw_shape_ok(torch.randn(1, 16, 2, 3, 4), norm)  # (B, C, T, H, W)
++    assert not F._gn_nchw_shape_ok(x.to(torch.bfloat16), norm)  # stock promotes bf16 x fp32 affine
++    assert not F._gn_nchw_shape_ok(x.contiguous(memory_format = torch.channels_last), norm)
++    assert not F._gn_nchw_shape_ok(torch.randn(2, 16), norm)
++    assert not F._gn_nchw_shape_ok(torch.randn(0, 16, 4, 4), norm)
++    assert not F._gn_nchw_shape_ok(x, torch.nn.GroupNorm(4, 16, affine = False))
++    strided = torch.nn.GroupNorm(4, 16)
++    strided.weight = torch.nn.Parameter(torch.ones(32)[::2])
++    assert not F._gn_nchw_shape_ok(x, strided)  # the kernel reads the affine at unit stride
++    monkeypatch.setattr(F, "_rocm_device_ok", lambda _i: True)
++    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _s: True))
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    with torch.no_grad():
++        assert F._gn_nchw_fusable(x, norm)
++    with torch.enable_grad():
++        assert not F._gn_nchw_fusable(x, norm)  # trainable affine: stock keeps the autograd graph
++
++
++_KERNEL_CHILD = textwrap.dedent(
++    """
++    import sys, torch
++    sys.path.insert(0, sys.argv[1])
++    from core.inference import diffusion_vae_fused as F
++    F._gn_nchw_fusable = F._gn_nchw_shape_ok  # CPU tensors under the interpreter
++    torch.manual_seed(0)
++    worst = 0.0
++    # (shape, groups): odd extents, a group spread over several split chunks with a ragged tail, 3-D and 5-D inputs
++    for shape, groups in (((2, 8, 40, 60), 4), ((1, 6, 7, 9), 3), ((1, 16, 33), 8), ((1, 8, 2, 5, 7), 2),
++                          ((1, 4, 70, 70), 1)):
++        norm = torch.nn.GroupNorm(groups, shape[1], eps = 1e-6)
++        with torch.no_grad():
++            norm.weight.copy_(1 + 0.2 * torch.randn_like(norm.weight))
++            norm.bias.copy_(torch.randn_like(norm.bias))
++        x = torch.randn(shape) * 3 + 0.5
++        for act in (True, False):
++            ref = torch.nn.GroupNorm.forward(norm, x)
++            ref = torch.nn.functional.silu(ref) if act else ref
++            with torch.no_grad():
++                out = F.group_norm_act_nchw(x, norm, act)
++            assert out.shape == x.shape and out.is_contiguous() and out.dtype == x.dtype
++            worst = max(worst, float((out - ref).abs().max()))
++        xb, nb = x.to(torch.bfloat16), torch.nn.GroupNorm(groups, shape[1], eps = 1e-6).to(torch.bfloat16)
++        with torch.no_grad():
++            nb.weight.copy_(norm.weight)
++            nb.bias.copy_(norm.bias)
++            ref32 = torch.nn.functional.silu(torch.nn.functional.group_norm(
++                xb.float(), groups, nb.weight.float(), nb.bias.float(), 1e-6))
++            stock = torch.nn.functional.silu(torch.nn.GroupNorm.forward(nb, xb)).float()
++            fused = F.group_norm_act_nchw(xb, nb, True).float()
++        # bf16: the fp32 math rounded once, within one bf16 ulp (the interpreter truncates, the GPU rounds to nearest)
++        assert ((fused - ref32).abs() <= ref32.abs() * 2**-7 * 1.01 + 1e-5).all(), (fused - ref32).abs().max()
++        assert stock.shape == fused.shape
++    # a large mean over a small spread: E[x^2] - E[x]^2 in fp32 loses it (or goes negative: NaN); the merged
++    # centred statistics keep it
++    norm = torch.nn.GroupNorm(2, 4, eps = 1e-6)
++    x = (3000.0 + 0.01 * torch.randn(1, 4, 50, 50, dtype = torch.float64)).float()
++    with torch.no_grad():
++        ref = torch.nn.functional.group_norm(x.double(), 2, norm.weight.double(), norm.bias.double(), 1e-6)
++        out = F.group_norm_act_nchw(x, norm, False)
++    err = float((out.double() - ref).abs().max())
++    assert torch.isfinite(out).all() and err < 0.05, err
++    xn = torch.randn(1, 4, 3, 3)
++    xn[0, 0, 1, 1] = float("nan")
++    with torch.no_grad():
++        got = F.group_norm_act_nchw(xn, norm, False)
++        want = torch.nn.GroupNorm.forward(norm, xn)
++    assert torch.equal(got.isnan(), want.isnan()), (got, want)  # the NaN's whole group, like stock
++    assert F.ENGAGED.get("rocm_gn_act", 0) >= 10 and F.ENGAGED.get("rocm_gn", 0) >= 5
++    assert worst < 2e-5, worst
++    print("OK", worst, err)
++    """
++)
++
++
++def _version(mod) -> tuple:
++    import re
++    m = re.match(r"(\d+)\.(\d+)", str(getattr(mod, "__version__", "")))
++    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
++
++
++def test_gn_nchw_kernel_matches_stock_interpreted(tmp_path):
++    triton = pytest.importorskip("triton")
++    import numpy
++
++    if _version(triton) < (3, 7) and _version(numpy) >= (2, 4):
++        # the interpreter's loop bounds hit NumPy 2.4's array-to-scalar TypeError (triton#9171, fixed in 3.7 by #9172)
++        pytest.skip("Triton interpreter before 3.7 with NumPy >= 2.4")
++    script = tmp_path / "child.py"
++    script.write_text(_KERNEL_CHILD, encoding = "utf-8")
++    env = {
++        **os.environ,
++        "TRITON_INTERPRET": "1",
++        "CUDA_VISIBLE_DEVICES": "",
++        "HIP_VISIBLE_DEVICES": "",
++    }
++    r = subprocess.run(
++        [sys.executable, str(script), str(BACKEND)],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 900,
++    )
++    assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
