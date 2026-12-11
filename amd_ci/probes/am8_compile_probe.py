@@ -14,6 +14,7 @@ ap.add_argument("--out", required = True, type = Path)
 ap.add_argument("--python", default = sys.executable)
 ap.add_argument("--timeout", type = int, default = 2400)
 ap.add_argument("--steps", type = int, default = 40)
+ap.add_argument("--model", default = "unsloth/gemma-3-270m-it")
 a = ap.parse_args()
 ck = str(Path(a.checkout).resolve())
 env = dict(os.environ, PYTHONPATH = os.pathsep.join([ck] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])),
@@ -35,7 +36,7 @@ for mode in order:
     if mode == "off":
         cenv["TORCHDYNAMO_DISABLE"] = "1"
     try:
-        p = subprocess.run([a.python, "-u", str(HERE / "am8_compile_cell.py"), "--out", str(out), "--steps", str(a.steps)],
+        p = subprocess.run([a.python, "-u", str(HERE / "am8_compile_cell.py"), "--out", str(out), "--steps", str(a.steps), "--model", a.model, "--fast-model"],
                            env = cenv, cwd = work, capture_output = True, text = True, encoding = "utf-8",
                            errors = "replace", timeout = a.timeout)
         cell = json.loads(out.read_text(encoding = "utf-8")) if out.exists() else {"stage": "no_output"}

@@ -7,6 +7,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--out", required = True)
 ap.add_argument("--model", default = "unsloth/Qwen3-0.6B")
 ap.add_argument("--steps", type = int, default = 40)
+ap.add_argument("--fast-model", action = "store_true")
 a = ap.parse_args()
 res = {"stage": "start", "TORCHDYNAMO_DISABLE": os.environ.get("TORCHDYNAMO_DISABLE")}
 
@@ -29,9 +30,13 @@ try:
         res["triton"] = f"none: {e!r}"[:200]
     res["stage"] = "load"; save()
     t = time.time()
-    model, tok = FastLanguageModel.from_pretrained(a.model, max_seq_length = 512, load_in_4bit = False,
-                                                   dtype = torch.bfloat16)
-    model = FastLanguageModel.get_peft_model(model, r = 16, lora_alpha = 16, lora_dropout = 0, bias = "none",
+    FL = FastLanguageModel
+    if a.fast_model:
+        from unsloth import FastModel as FL
+    model, tok = FL.from_pretrained(a.model, max_seq_length = 512, load_in_4bit = False, dtype = torch.bfloat16)
+    if hasattr(tok, "tokenizer"):
+        tok = tok.tokenizer
+    model = FL.get_peft_model(model, r = 16, lora_alpha = 16, lora_dropout = 0, bias = "none",
         target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         use_gradient_checkpointing = "unsloth", random_state = 3407)
     res["load_s"] = round(time.time() - t, 1)
@@ -68,7 +73,9 @@ try:
     res["step_s"] = steps
     try:
         from torch._dynamo.utils import counters
-        res["dynamo"] = {k: dict(v) for k, v in counters.items() if k in ("stats", "graph_break", "inductor")}
+        res["dynamo"] = {k: dict(v) for k, v in counters.items() if k in ("stats", "graph_break", "frames", "inductor") and v}
+        res["dynamo_disabled_end"] = bool(torch._dynamo.config.disable)
+        res["compiled_cache_files"] = len([f for f in os.listdir(os.environ.get("UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache")) if f.endswith(".py")]) if os.path.isdir(os.environ.get("UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache")) else -1
         res["unique_graphs"] = counters["stats"].get("unique_graphs", 0)
         res["graph_breaks"] = sum(counters["graph_break"].values())
     except Exception as e:
