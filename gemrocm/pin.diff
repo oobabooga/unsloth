@@ -1,0 +1,1167 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index cdb11d567663..e11361a34aa4 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,5 +1,6 @@
+ #include "fusion.cuh"
+ #include "graph.cuh"
++#include "gemma4-fuse.cuh"
+ #include "binbcast.cuh"
+ #include "depth-mix.cuh"
+ #include "conv-chain.cuh"
+@@ -3315,6 +3316,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    // Gemma 4 one-token QKV and attention tail (gemma4-fuse.cu), ahead of the generic norm fusions
++    if (int n = ggml_cuda_try_fuse_gemma4(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
+     if (node->op == GGML_OP_RMS_NORM) {
+         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+             return n;
+diff --git a/ggml/src/ggml-cuda/gemma4-fuse.cu b/ggml/src/ggml-cuda/gemma4-fuse.cu
+new file mode 100644
+index 000000000000..3822f1f5b0c9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gemma4-fuse.cu
+@@ -0,0 +1,930 @@
++#include "gemma4-fuse.cuh"
++
++#include "convert.cuh"
++#include "graph.cuh"
++
++#include <cstdlib>
++#include <cstring>
++#include <initializer_list>
++#include <set>
++#include <string>
++#include <vector>
++
++// Gemma 4 decode (one token) fusions, see gemma4-fuse.cuh.
++//
++// QKV: per layer, Q goes through RMS_NORM, MUL, ROPE (one launch), K through RMS_NORM, MUL, ROPE (one launch) and a
++// SET_ROWS into the K cache, V through a plain RMS_NORM and a SET_ROWS into the V cache: five launches of a few blocks.
++// The fused launch has one block per Q, K and V head. A Q or K block runs the code of rms_norm_mul_rope_f32 (rope.cu)
++// for its head, a V block the vector path of rms_norm_f32 (norm.cu) with the block size that launch would use, and the
++// cache rows get the value the SET_ROWS would convert.
++//
++// TAIL: after the attention output projection, RMS_NORM, MUL, ADD (post-norm and residual), then RMS_NORM, SCALE, MUL
++// (router input) and two RMS_NORM, MUL (the FFN input norms) of the sum: five launches of one block per token. The fused
++// launch is one block running the vector path of rms_norm_f32 for each of them; the three norms of the sum share one
++// sum of squares, which is the same reduction over the same values.
++
++// -1 unset, 0 off, 1 on
++static int ggml_cuda_gemma4_env(const char * name) {
++    const char * env = getenv(name);
++    return env == nullptr ? -1 : (atoi(env) != 0 ? 1 : 0);
++}
++
++static bool ggml_cuda_gemma4_on(int mode, int device) {
++    static const bool fusion_disabled = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
++    if (fusion_disabled || mode == 0) {
++        return false;
++    }
++    if (mode == 1) {
++        return true;
++    }
++    // compared bit for bit against the separate launches on these archs
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++}
++
++static bool ggml_cuda_gemma4_qkv_on(int device) {
++    static const int mode = ggml_cuda_gemma4_env("GGML_CUDA_FUSE_GEMMA4_QKV");
++    return ggml_cuda_gemma4_on(mode, device);
++}
++
++static bool ggml_cuda_gemma4_tail_on(int device) {
++    static const int mode = ggml_cuda_gemma4_env("GGML_CUDA_FUSE_GEMMA4_TAIL");
++    return ggml_cuda_gemma4_on(mode, device);
++}
++
++// GGML_CUDA_GEMMA4_FUSE_CENSUS=1: log each fused group once per process (by its first node name)
++static void ggml_cuda_gemma4_census(const char * what, const ggml_tensor * t) {
++    static const bool census = ggml_cuda_gemma4_env("GGML_CUDA_GEMMA4_FUSE_CENSUS") == 1;
++    if (!census) {
++        return;
++    }
++    static std::set<std::string> seen;
++    const std::string key = std::string(what) + " " + t->name;
++    if (seen.insert(key).second) {
++        GGML_LOG_INFO("gemma4 fuse: %s\n", key.c_str());
++    }
++}
++
++static bool ggml_cuda_gemma4_aligned16(const void * p) {
++    return ((uintptr_t) p) % 16 == 0;
++}
++
++// an F32 vector of n values, contiguous
++static bool ggml_cuda_gemma4_is_vec(const ggml_tensor * t, int64_t n) {
++    return t != nullptr && t->type == GGML_TYPE_F32 && t->ne[0] == n && ggml_nelements(t) == n && ggml_is_contiguous(t);
++}
++
++static bool ggml_cuda_gemma4_in(const ggml_tensor * t, ggml_tensor * const * nodes, int n) {
++    for (int k = 0; k < n; ++k) {
++        if (nodes[k] == t) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool ggml_cuda_gemma4_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    const char * a0 = (const char *) a->data;
++    const char * b0 = (const char *) b->data;
++    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// QKV
++// ---------------------------------------------------------------------------------------------------------------------
++
++struct gemma4_rope_corr_dims {
++    float v[2];
++};
++
++// rope_yarn_ramp and rope_yarn of rope.cu
++static __device__ float gemma4_rope_yarn_ramp(const float low, const float high, const int i0) {
++    const float y = (i0 / 2 - low) / max(0.001f, high - low);
++    return 1.0f - min(1.0f, max(0.0f, y));
++}
++
++static __device__ void gemma4_rope_yarn(
++        const float theta_extrap, const float freq_scale, const gemma4_rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
++        float mscale, float & cos_theta, float & sin_theta) {
++    float theta_interp = freq_scale * theta_extrap;
++    float theta = theta_interp;
++    if (ext_factor != 0.0f) {
++        float ramp_mix = gemma4_rope_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0) * ext_factor;
++        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
++
++        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
++    }
++    cos_theta = cosf(theta) * mscale;
++    sin_theta = sinf(theta) * mscale;
++}
++
++struct gemma4_qkv_args {
++    const float * xq;
++    const float * xk;
++    const float * xv;
++    int64_t       sq;  // row (head) strides of the inputs, in floats
++    int64_t       sk;
++    int64_t       sv;
++    const float * wq;
++    const float * wk;
++    float *       dq;  // Q rope output, one row per head
++    int64_t       sdq;
++    void *        kc;  // K and V cache (F16 or F32), the token's row starts at idx[0]*stride
++    void *        vc;
++    const int64_t * kidx;
++    const int64_t * vidx;
++    int64_t       k_stride;
++    int64_t       v_stride;
++    int           nq;
++    int           nk;
++    int           ncols;
++    float         eps_q;
++    float         eps_k;
++    float         eps_v;
++    int           n_dims;
++    const int32_t * pos;
++    float         freq_scale;
++    float         ext_factor;
++    float         attn_factor;
++    gemma4_rope_corr_dims corr_dims;
++    float         theta_scale;
++    const float * freq_factors;
++    bool          is_neox;
++};
++
++// launched with 256 threads: the Q/K heads take the 256-thread rms_norm_mul_rope_f32 launch, a V head the vector
++// rms_norm_f32 launch with block_size_v threads (block_size_v <= 256; the other threads only take part in the barriers)
++template <int block_size_v, bool has_ff, typename D>
++static __global__ void gemma4_qkv_f32(const gemma4_qkv_args p) {
++    constexpr int block_size = 256;
++    ggml_cuda_pdl_lc();
++    const int b   = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    extern __shared__ float s_sum[];
++
++    ggml_cuda_pdl_sync();
++
++    const int ncols = p.ncols;
++
++    if (b >= p.nq + p.nk) {
++        // V: rms_norm_f32<float, block_size_v, 1, true>, no mul / add / scale, one row
++        const int row = b - p.nq - p.nk;
++        const float * xc = p.xv + row*p.sv;
++        const int ncols4 = ncols / 4;
++
++        float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        float  tmp = 0.0f;
++        {
++            const int i = tid;
++            if (i < ncols4) {
++                xs = ((const float4 *) xc)[i];
++                tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
++            }
++        }
++        tmp = block_reduce<block_reduce_method::SUM, block_size_v>(tmp, s_sum);
++        const float scale = rsqrtf(tmp / ncols + p.eps_v);
++
++        {
++            const int i = tid;
++            if (i < ncols4) {
++                const float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
++                D * dst = (D *) p.vc + p.vidx[0]*p.v_stride + (int64_t) row*ncols + 4*i;
++                dst[0] = ggml_cuda_cast<D>(r.x);
++                dst[1] = ggml_cuda_cast<D>(r.y);
++                dst[2] = ggml_cuda_cast<D>(r.z);
++                dst[3] = ggml_cuda_cast<D>(r.w);
++            }
++        }
++        return;
++    }
++
++    // Q or K: rms_norm_mul_rope_f32<256, has_ff, D, false> for one token
++    const bool    is_k  = b >= p.nq;
++    const int     row   = is_k ? b - p.nq : b;
++    const float * xc    = is_k ? p.xk + row*p.sk : p.xq + row*p.sq;
++    const float * mulc  = is_k ? p.wk : p.wq;
++    const float   eps   = is_k ? p.eps_k : p.eps_q;
++
++    float tmp = 0.0f;
++
++    for (int col = tid; col < ncols; col += block_size) {
++        const float xi = xc[col];
++        tmp += xi * xi;
++    }
++
++    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++
++    const float scale = rsqrtf(tmp/ncols + eps);
++
++    float * dq = p.dq + row*p.sdq;
++    D     * dk = (D *) p.kc + p.kidx[0]*p.k_stride + (int64_t) row*ncols;
++
++    for (int i0 = 2*tid; i0 < ncols; i0 += 2*block_size) {
++        int ix0;
++        int ix1;
++        if (p.is_neox && i0 < p.n_dims) {
++            ix0 = i0/2;
++            ix1 = i0/2 + p.n_dims/2;
++        } else {
++            ix0 = i0 + 0;
++            ix1 = i0 + 1;
++        }
++
++        const float x0 = scale * xc[ix0] * mulc[ix0];
++        const float x1 = scale * xc[ix1] * mulc[ix1];
++
++        if (i0 >= p.n_dims) {
++            if (is_k) {
++                dk[ix0] = ggml_cuda_cast<D>(x0);
++                dk[ix1] = ggml_cuda_cast<D>(x1);
++            } else {
++                dq[ix0] = x0;
++                dq[ix1] = x1;
++            }
++            continue;
++        }
++
++        const float theta_base  = p.pos[0]*powf(p.theta_scale, i0/2.0f);
++        const float freq_factor = has_ff ? p.freq_factors[i0/2] : 1.0f;
++
++        float cos_theta;
++        float sin_theta;
++        gemma4_rope_yarn(theta_base/freq_factor, p.freq_scale, p.corr_dims, i0, p.ext_factor, p.attn_factor, cos_theta, sin_theta);
++
++        if (is_k) {
++            dk[ix0] = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
++            dk[ix1] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
++        } else {
++            dq[ix0] = x0*cos_theta - x1*sin_theta;
++            dq[ix1] = x0*sin_theta + x1*cos_theta;
++        }
++    }
++}
++
++// the 256-thread launch of rms_norm_mul_rope_cuda for one token of ncols columns (rope.cu picks it for these widths)
++static bool ggml_cuda_gemma4_rope_block_256(int ncols, bool is_neox) {
++    return (is_neox && ncols <= 8*WARP_SIZE) || (ncols > 4*WARP_SIZE && ncols < 1024);
++}
++
++// the block size of the vector rms_norm_f32 launch (rms_norm_f32_dispatch) for ncols columns with one float4 per thread
++static int ggml_cuda_gemma4_norm_block(int ncols) {
++    const int n4 = ncols / 4;
++    return n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : n4 <= 1024 ? 1024 : 0;
++}
++
++// a norm weight: MUL(norm, w) with w one F32 row as wide as the norm
++static const ggml_tensor * ggml_cuda_gemma4_norm_weight(const ggml_tensor * mul, const ggml_tensor * norm) {
++    if (mul->op != GGML_OP_MUL || mul->src[0] != norm || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, norm)) {
++        return nullptr;
++    }
++    const ggml_tensor * w = mul->src[1];
++    return ggml_cuda_gemma4_is_vec(w, norm->ne[0]) ? w : nullptr;
++}
++
++struct ggml_cuda_gemma4_qkv_match {
++    ggml_tensor * qn, * qm, * qr;
++    ggml_tensor * kn, * km, * kr, * kv, * ks;
++    ggml_tensor * vn, * vv, * vs;
++};
++
++// a one-token head-major F32 input [ncols, n_head, 1, 1] with contiguous rows
++static bool ggml_cuda_gemma4_head_input(const ggml_tensor * x, int64_t ncols) {
++    return x->type == GGML_TYPE_F32 && x->ne[0] == ncols && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
++           x->nb[1] % sizeof(float) == 0;
++}
++
++// the K or V cache write: VIEW of the one-token rows flattened to one row, SET_ROWS with one I64 index into an F16 / F32
++// cache row of the same width
++static bool ggml_cuda_gemma4_cache_write(const ggml_tensor * src, const ggml_tensor * view, const ggml_tensor * set_rows) {
++    if (view->op != GGML_OP_VIEW || view->src[0] != src || set_rows->op != GGML_OP_SET_ROWS || set_rows->src[0] != view) {
++        return false;
++    }
++    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(view) || view->ne[0] != src->ne[0]*src->ne[1] || ggml_nrows(view) != 1 ||
++            view->data != src->data) {
++        return false;
++    }
++    const ggml_tensor * idx = set_rows->src[1];
++    if (idx->type != GGML_TYPE_I64 || ggml_nelements(idx) != 1) {
++        return false;
++    }
++    if ((set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F32) || set_rows->ne[0] != view->ne[0] ||
++            set_rows->nb[0] != ggml_type_size(set_rows->type) || set_rows->nb[1] % ggml_type_size(set_rows->type) != 0) {
++        return false;
++    }
++    return true;
++}
++
++// the rope this fusion runs: F32, NORMAL or NEOX, one token positions, optional F32 freq factors
++static bool ggml_cuda_gemma4_rope_ok(const ggml_tensor * rope, const ggml_tensor * mul) {
++    if (rope->op != GGML_OP_ROPE || rope->src[0] != mul || rope->type != GGML_TYPE_F32 || !ggml_are_same_shape(rope, mul)) {
++        return false;
++    }
++    const int mode = ((const int32_t *) rope->op_params)[2];
++    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
++        return false;
++    }
++    const int n_dims = ((const int32_t *) rope->op_params)[1];
++    if (n_dims <= 0 || n_dims > rope->ne[0] || n_dims % 2 != 0) {
++        return false;
++    }
++    if (rope->src[1] == nullptr || rope->src[1]->type != GGML_TYPE_I32 || ggml_nelements(rope->src[1]) != 1) {
++        return false;
++    }
++    const ggml_tensor * ff = rope->src[2];
++    if (ff != nullptr && (ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff))) {
++        return false;
++    }
++    // the fused kernel does not write the norm or the MUL, so they cannot feed the positions or the freq factors
++    return rope->src[1] != mul && rope->src[2] != mul && rope->src[1] != mul->src[0] && rope->src[2] != mul->src[0];
++}
++
++// the chain shape and every kernel precondition, on the nodes as given; the node order is checked by the caller
++static bool ggml_cuda_gemma4_qkv_ok(const ggml_cuda_gemma4_qkv_match & m) {
++    const ggml_tensor * xq = m.qn->src[0];
++    const ggml_tensor * xk = m.kn->src[0];
++    const ggml_tensor * xv = m.vn->src[0];
++    const int64_t ncols = xq->ne[0];
++    if (m.qn->op != GGML_OP_RMS_NORM || m.kn->op != GGML_OP_RMS_NORM || m.vn->op != GGML_OP_RMS_NORM) {
++        return false;
++    }
++    if (!ggml_cuda_gemma4_head_input(xq, ncols) || !ggml_cuda_gemma4_head_input(xk, ncols) || !ggml_cuda_gemma4_head_input(xv, ncols) ||
++            xk->ne[1] != xv->ne[1] || ncols > INT32_MAX || ncols % 4 != 0) {
++        return false;
++    }
++    for (const ggml_tensor * t : { (const ggml_tensor *) m.qn, (const ggml_tensor *) m.kn, (const ggml_tensor *) m.vn }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, t->src[0])) {
++            return false;
++        }
++    }
++    if (!ggml_cuda_gemma4_norm_weight(m.qm, m.qn) || !ggml_cuda_gemma4_norm_weight(m.km, m.kn) ||
++            !ggml_cuda_gemma4_rope_ok(m.qr, m.qm) || !ggml_cuda_gemma4_rope_ok(m.kr, m.km)) {
++        return false;
++    }
++    // one rope for both: same parameters, positions and freq factors
++    if (memcmp(m.qr->op_params, m.kr->op_params, sizeof(m.qr->op_params)) != 0 || m.qr->src[1] != m.kr->src[1] ||
++            m.qr->src[2] != m.kr->src[2]) {
++        return false;
++    }
++    if (!ggml_cuda_gemma4_cache_write(m.kr, m.kv, m.ks) || !ggml_cuda_gemma4_cache_write(m.vn, m.vv, m.vs) || m.ks->type != m.vs->type) {
++        return false;
++    }
++    const bool is_neox = (((const int32_t *) m.qr->op_params)[2] & GGML_ROPE_TYPE_NEOX) != 0;
++    const int  bv      = ggml_cuda_gemma4_norm_block((int) ncols);
++    if (!ggml_cuda_gemma4_rope_block_256((int) ncols, is_neox) || bv == 0 || bv > 256) {
++        return false;
++    }
++    // the V block runs the vector norm path, which needs 16-byte aligned rows
++    if (!ggml_cuda_gemma4_aligned16(xv->data) || xv->nb[1] % 16 != 0 || !ggml_cuda_gemma4_aligned16(m.vn->data)) {
++        return false;
++    }
++    // Q rope output: rows of ncols floats
++    if (m.qr->nb[0] != sizeof(float) || m.qr->nb[1] % sizeof(float) != 0) {
++        return false;
++    }
++    float eps;
++    for (const ggml_tensor * t : { (const ggml_tensor *) m.qn, (const ggml_tensor *) m.kn, (const ggml_tensor *) m.vn }) {
++        memcpy(&eps, t->op_params, sizeof(float));
++        if (!(eps >= 0.0f)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// ops of the fused group in the order the reorder leaves them
++static constexpr ggml_op ggml_cuda_gemma4_qkv_ops[11] = {
++    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE,
++    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE,
++    GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_VIEW, GGML_OP_SET_ROWS,
++};
++
++static int ggml_cuda_try_fuse_gemma4_qkv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (i + 11 > cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * const * n = cgraph->nodes + i;
++    for (int k = 0; k < 11; ++k) {
++        if (n[k]->op != ggml_cuda_gemma4_qkv_ops[k]) {
++            return 0;
++        }
++    }
++    ggml_cuda_gemma4_qkv_match m = { n[0], n[1], n[2], n[3], n[4], n[5], n[7], n[8], n[6], n[9], n[10] };
++    if (!ggml_cuda_gemma4_qkv_ok(m)) {
++        ggml_cuda_gemma4_census("qkv refused (shape)", m.qn);
++        return 0;
++    }
++    const int outs[3] = { i + 2, i + 8, i + 10 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 11, ggml_cuda_gemma4_qkv_ops, outs, 3)) {
++        ggml_cuda_gemma4_census("qkv refused (subgraph)", m.qn);
++        return 0;
++    }
++
++    const ggml_tensor * xq = m.qn->src[0];
++    const ggml_tensor * xk = m.kn->src[0];
++    const ggml_tensor * xv = m.vn->src[0];
++    const ggml_tensor * wq = m.qm->src[1];
++    const ggml_tensor * wk = m.km->src[1];
++    const int ncols = (int) xq->ne[0];
++
++    // A block reads only its own head row and writes only its own output row. The Q rope output may be the Q input
++    // itself (the allocator runs the norm, mul and rope in place): a thread writes only the columns it read, as in
++    // rms_norm_mul_rope_f32. Any other overlap of an output with an input is refused.
++    for (const ggml_tensor * out : { (const ggml_tensor *) m.qr, (const ggml_tensor *) m.ks, (const ggml_tensor *) m.vs }) {
++        for (const ggml_tensor * in : std::initializer_list<const ggml_tensor *>{ xq, xk, xv, wq, wk, m.qr->src[1], m.qr->src[2], m.ks->src[1], m.vs->src[1] }) {
++            if (in == nullptr || !ggml_cuda_gemma4_overlap(out, in)) {
++                continue;
++            }
++            const bool q_in_place = out == m.qr && in == xq && out->data == in->data && out->nb[1] == in->nb[1];
++            if (!q_in_place) {
++                ggml_cuda_gemma4_census("qkv refused (overlap)", m.qn);
++                return 0;
++            }
++        }
++    }
++
++    gemma4_qkv_args p = {};
++    p.xq  = (const float *) xq->data;
++    p.xk  = (const float *) xk->data;
++    p.xv  = (const float *) xv->data;
++    p.sq  = xq->nb[1] / sizeof(float);
++    p.sk  = xk->nb[1] / sizeof(float);
++    p.sv  = xv->nb[1] / sizeof(float);
++    p.wq  = (const float *) wq->data;
++    p.wk  = (const float *) wk->data;
++    p.dq  = (float *) m.qr->data;
++    p.sdq = m.qr->nb[1] / sizeof(float);
++    p.kc  = m.ks->data;
++    p.vc  = m.vs->data;
++    p.kidx = (const int64_t *) m.ks->src[1]->data;
++    p.vidx = (const int64_t *) m.vs->src[1]->data;
++    p.k_stride = m.ks->nb[1] / ggml_type_size(m.ks->type);
++    p.v_stride = m.vs->nb[1] / ggml_type_size(m.vs->type);
++    p.nq    = (int) xq->ne[1];
++    p.nk    = (int) xk->ne[1];
++    p.ncols = ncols;
++    memcpy(&p.eps_q, m.qn->op_params, sizeof(float));
++    memcpy(&p.eps_k, m.kn->op_params, sizeof(float));
++    memcpy(&p.eps_v, m.vn->op_params, sizeof(float));
++
++    const ggml_tensor * rope = m.qr;
++    const int mode       = ((const int32_t *) rope->op_params)[2];
++    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
++    float freq_base, beta_fast, beta_slow;
++    p.n_dims = ((const int32_t *) rope->op_params)[1];
++    memcpy(&freq_base,     (const int32_t *) rope->op_params +  5, sizeof(float));
++    memcpy(&p.freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
++    memcpy(&p.ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
++    memcpy(&p.attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
++    memcpy(&beta_fast,     (const int32_t *) rope->op_params +  9, sizeof(float));
++    memcpy(&beta_slow,     (const int32_t *) rope->op_params + 10, sizeof(float));
++    ggml_rope_yarn_corr_dims(p.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), p.corr_dims.v);
++    p.theta_scale  = powf(freq_base, -2.0f/p.n_dims);
++    p.pos          = (const int32_t *) rope->src[1]->data;
++    p.freq_factors = rope->src[2] != nullptr ? (const float *) rope->src[2]->data : nullptr;
++    p.is_neox      = (mode & GGML_ROPE_TYPE_NEOX) != 0;
++
++    ggml_cuda_gemma4_census("qkv", m.qn);
++
++    const int bv = ggml_cuda_gemma4_norm_block(ncols);
++    const ggml_cuda_kernel_launch_params lp{ dim3(p.nq + 2*p.nk, 1, 1), dim3(256, 1, 1), 32 * sizeof(float), cuda_ctx->stream() };
++    const bool has_ff = p.freq_factors != nullptr;
++    const bool f16    = m.ks->type == GGML_TYPE_F16;
++
++#define GEMMA4_QKV_LAUNCH(BV)                                                                                         \
++    do {                                                                                                              \
++        if (f16) {                                                                                                    \
++            if (has_ff) { ggml_cuda_kernel_launch(gemma4_qkv_f32<BV, true,  half>,  lp, p); }                         \
++            else        { ggml_cuda_kernel_launch(gemma4_qkv_f32<BV, false, half>,  lp, p); }                         \
++        } else {                                                                                                      \
++            if (has_ff) { ggml_cuda_kernel_launch(gemma4_qkv_f32<BV, true,  float>, lp, p); }                         \
++            else        { ggml_cuda_kernel_launch(gemma4_qkv_f32<BV, false, float>, lp, p); }                         \
++        }                                                                                                             \
++    } while (0)
++
++    switch (bv) {
++        case 32:  GEMMA4_QKV_LAUNCH(32);  break;
++        case 128: GEMMA4_QKV_LAUNCH(128); break;
++        case 256: GEMMA4_QKV_LAUNCH(256); break;
++        default:  GGML_ABORT("fatal error");
++    }
++#undef GEMMA4_QKV_LAUNCH
++
++    return 10;
++}
++
++// Moves the K and V projections of a one-token layer ahead of the Q norm chain, and the K and V cache writes behind the
++// V norm, so the chain reads RMS_NORM MUL ROPE (Q), RMS_NORM MUL ROPE (K), RMS_NORM (V), VIEW SET_ROWS (K), VIEW SET_ROWS (V).
++// Only the nodes between the Q norm and the V cache write move; the moved projections read nothing the chain writes.
++static void ggml_cuda_gemma4_qkv_reorder(ggml_cgraph * cgraph) {
++    ggml_tensor ** nodes = cgraph->nodes;
++    const int max_span = 24;
++    std::vector<ggml_tensor *> pre;
++    for (int q = 0; q + 11 <= cgraph->n_nodes; ++q) {
++        if (nodes[q]->op != GGML_OP_RMS_NORM || nodes[q + 1]->op != GGML_OP_MUL || nodes[q + 2]->op != GGML_OP_ROPE ||
++                nodes[q]->src[0]->ne[2] != 1) {
++            continue;
++        }
++        ggml_cuda_gemma4_qkv_match m = {};
++        m.qn = nodes[q];
++        m.qm = nodes[q + 1];
++        m.qr = nodes[q + 2];
++        // find K (RMS_NORM MUL ROPE), the plain V norm and the two cache writes, all within the span
++        int e = -1;
++        for (int j = q + 3; j < cgraph->n_nodes && j < q + max_span; ++j) {
++            ggml_tensor * t = nodes[j];
++            if (m.kn == nullptr && t->op == GGML_OP_RMS_NORM && j + 2 < cgraph->n_nodes && nodes[j + 1]->op == GGML_OP_MUL &&
++                    nodes[j + 1]->src[0] == t && nodes[j + 2]->op == GGML_OP_ROPE && nodes[j + 2]->src[0] == nodes[j + 1]) {
++                m.kn = t;
++                m.km = nodes[j + 1];
++                m.kr = nodes[j + 2];
++                j += 2;
++                continue;
++            }
++            if (m.vn == nullptr && t->op == GGML_OP_RMS_NORM) {
++                m.vn = t;
++                continue;
++            }
++            if (t->op == GGML_OP_VIEW && m.kr != nullptr && t->src[0] == m.kr && m.kv == nullptr) {
++                m.kv = t;
++                continue;
++            }
++            if (t->op == GGML_OP_VIEW && m.vn != nullptr && t->src[0] == m.vn && m.vv == nullptr) {
++                m.vv = t;
++                continue;
++            }
++            if (t->op == GGML_OP_SET_ROWS && m.kv != nullptr && t->src[0] == m.kv && m.ks == nullptr) {
++                m.ks = t;
++            } else if (t->op == GGML_OP_SET_ROWS && m.vv != nullptr && t->src[0] == m.vv && m.vs == nullptr) {
++                m.vs = t;
++            }
++            if (m.ks != nullptr && m.vs != nullptr) {
++                e = j;
++                break;
++            }
++        }
++        if (e < 0 || m.kn == nullptr || m.vn == nullptr || !ggml_cuda_gemma4_qkv_ok(m)) {
++            continue;
++        }
++        ggml_tensor * chain[11] = { m.qn, m.qm, m.qr, m.kn, m.km, m.kr, m.vn, m.kv, m.ks, m.vv, m.vs };
++        // every other node in [q, e] moves ahead of the chain: it must not read a chain node, and must not be a norm,
++        // view or cache write the chain could have meant (one candidate of each was taken above)
++        pre.clear();
++        bool ok = true;
++        for (int j = q; j <= e && ok; ++j) {
++            ggml_tensor * t = nodes[j];
++            if (ggml_cuda_gemma4_in(t, chain, 11)) {
++                continue;
++            }
++            if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW) {
++                ok = false;
++            }
++            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
++                ok = t->src[s] == nullptr || !ggml_cuda_gemma4_in(t->src[s], chain, 11);
++            }
++            for (ggml_tensor * v = t->view_src; v != nullptr && ok; v = v->view_src) {
++                ok = !ggml_cuda_gemma4_in(v, chain, 11);
++            }
++            pre.push_back(t);
++        }
++        // the chain must keep each of its own dependencies in order (it is listed in a valid order)
++        if (!ok || (int) pre.size() + 11 != e - q + 1) {
++            continue;
++        }
++        int k = q;
++        for (ggml_tensor * t : pre) {
++            nodes[k++] = t;
++        }
++        for (ggml_tensor * t : chain) {
++            nodes[k++] = t;
++        }
++        q = e;
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// TAIL
++// ---------------------------------------------------------------------------------------------------------------------
++
++// keeps v in a register as computed, so the compiler cannot contract the expression that made it into a later one
++// (the separate launches read it from memory)
++#if defined(GGML_USE_HIP)
++#define GEMMA4_PIN(v) asm volatile("" : "+v"(v))
++#else
++#define GEMMA4_PIN(v) asm volatile("" : "+f"(v))
++#endif
++
++// one block, the vector path of rms_norm_f32 (one float4 per thread) for each part:
++//   h  = rms(a)*w0 + r                     RMS_NORM, MUL, ADD
++//   d0 = (rms(h)*scale_r) * s             RMS_NORM, SCALE, MUL
++//   d1 = rms(h)*w1, d2 = rms(h)*w2        RMS_NORM, MUL (x2)
++template <int block_size>
++static __global__ void gemma4_attn_tail_f32(
++        const float * a, const float * w0, const float * r, float * h,
++        const float * s, float * d0, const float * w1, float * d1, const float * w2, float * d2,
++        const int ncols, const float eps0, const float epsr, const float scale_r, const float eps1, const float eps2) {
++    ggml_cuda_pdl_lc();
++    const int tid = threadIdx.x;
++
++    extern __shared__ float s_sum[];
++
++    ggml_cuda_pdl_sync();
++
++    const int ncols4 = ncols / 4;
++    const int i      = tid;
++
++    float4 xs  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float  tmp = 0.0f;
++    if (i < ncols4) {
++        xs = ((const float4 *) a)[i];
++        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
++    }
++    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++    const float scale = rsqrtf(tmp / ncols + eps0);
++
++    float4 hv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float  tmp1 = 0.0f;
++    if (i < ncols4) {
++        float4 v = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
++        const float4 m = ((const float4 *) w0)[i];
++        v.x *= m.x;
++        v.y *= m.y;
++        v.z *= m.z;
++        v.w *= m.w;
++        const float4 ad = ((const float4 *) r)[i];
++        v.x += ad.x;
++        v.y += ad.y;
++        v.z += ad.z;
++        v.w += ad.w;
++        GEMMA4_PIN(v.x);
++        GEMMA4_PIN(v.y);
++        GEMMA4_PIN(v.z);
++        GEMMA4_PIN(v.w);
++        hv = v;
++        tmp1 += hv.x*hv.x + hv.y*hv.y + hv.z*hv.z + hv.w*hv.w;
++    }
++    if constexpr (block_size > WARP_SIZE) {
++        __syncthreads(); // s_sum is reused
++    }
++    // every read of a and r (and of their row in h, which may alias them) happened before this reduction's barrier
++    tmp1 = block_reduce<block_reduce_method::SUM, block_size>(tmp1, s_sum);
++
++    if (i < ncols4) {
++        ((float4 *) h)[i] = hv;
++
++        const float sr = rsqrtf(tmp1 / ncols + epsr);
++        float4 v = make_float4(sr*hv.x, sr*hv.y, sr*hv.z, sr*hv.w);
++        v.x *= scale_r;
++        v.y *= scale_r;
++        v.z *= scale_r;
++        v.w *= scale_r;
++        GEMMA4_PIN(v.x);
++        GEMMA4_PIN(v.y);
++        GEMMA4_PIN(v.z);
++        GEMMA4_PIN(v.w);
++        const float4 sv = ((const float4 *) s)[i];
++        ((float4 *) d0)[i] = make_float4(v.x*sv.x, v.y*sv.y, v.z*sv.z, v.w*sv.w);
++
++        const float s1 = rsqrtf(tmp1 / ncols + eps1);
++        float4 v1 = make_float4(s1*hv.x, s1*hv.y, s1*hv.z, s1*hv.w);
++        const float4 m1 = ((const float4 *) w1)[i];
++        v1.x *= m1.x;
++        v1.y *= m1.y;
++        v1.z *= m1.z;
++        v1.w *= m1.w;
++        ((float4 *) d1)[i] = v1;
++
++        const float s2 = rsqrtf(tmp1 / ncols + eps2);
++        float4 v2 = make_float4(s2*hv.x, s2*hv.y, s2*hv.z, s2*hv.w);
++        const float4 m2 = ((const float4 *) w2)[i];
++        v2.x *= m2.x;
++        v2.y *= m2.y;
++        v2.z *= m2.z;
++        v2.w *= m2.w;
++        ((float4 *) d2)[i] = v2;
++    }
++}
++
++static constexpr ggml_op ggml_cuda_gemma4_tail_ops[10] = {
++    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD,
++    GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL,
++    GGML_OP_RMS_NORM, GGML_OP_MUL,
++    GGML_OP_RMS_NORM, GGML_OP_MUL,
++};
++
++// the operand of op that is not t
++static const ggml_tensor * ggml_cuda_gemma4_other(const ggml_tensor * op, const ggml_tensor * t) {
++    return op->src[0] == t ? op->src[1] : op->src[1] == t ? op->src[0] : nullptr;
++}
++
++// the attention tail at node i, as ggml_cuda_gemma4_tail_reorder leaves it; nullptr-free on success
++struct ggml_cuda_gemma4_tail_match {
++    const ggml_tensor * a, * w0, * r, * s, * w1, * w2;
++    ggml_tensor * h, * d0, * d1, * d2;
++};
++
++static bool ggml_cuda_gemma4_tail_shape(ggml_tensor * const * n, ggml_cuda_gemma4_tail_match & m) {
++    for (int k = 0; k < 10; ++k) {
++        if (n[k]->op != ggml_cuda_gemma4_tail_ops[k] || n[k]->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++    m.a  = n[0]->src[0];
++    m.w0 = ggml_cuda_gemma4_norm_weight(n[1], n[0]);
++    m.h  = n[2];
++    m.r  = ggml_cuda_gemma4_other(n[2], n[1]);
++    m.d0 = n[5];
++    m.s  = ggml_cuda_gemma4_other(n[5], n[4]);
++    m.d1 = n[7];
++    m.w1 = ggml_cuda_gemma4_norm_weight(n[7], n[6]);
++    m.d2 = n[9];
++    m.w2 = ggml_cuda_gemma4_norm_weight(n[9], n[8]);
++    if (m.w0 == nullptr || m.r == nullptr || m.s == nullptr || m.w1 == nullptr || m.w2 == nullptr ||
++            n[3]->src[0] != m.h || n[4]->src[0] != n[3] || n[6]->src[0] != m.h || n[8]->src[0] != m.h) {
++        return false;
++    }
++    const int64_t ncols = m.a->ne[0];
++    // one token: every tensor is one contiguous F32 row of ncols
++    for (const ggml_tensor * t : { m.a, m.r }) {
++        if (t->type != GGML_TYPE_F32 || t->ne[0] != ncols || ggml_nrows(t) != 1 || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++    for (int k = 0; k < 10; ++k) {
++        if (n[k]->ne[0] != ncols || ggml_nrows(n[k]) != 1 || !ggml_is_contiguous(n[k])) {
++            return false;
++        }
++    }
++    if (!ggml_cuda_gemma4_is_vec(m.s, ncols) || ncols % 4 != 0 || ncols > 4*1024) {
++        return false;
++    }
++    float scale_r, bias_r;
++    memcpy(&scale_r, (const float *) n[4]->op_params + 0, sizeof(float));
++    memcpy(&bias_r,  (const float *) n[4]->op_params + 1, sizeof(float));
++    if (bias_r != 0.0f) {
++        return false;
++    }
++    float eps;
++    for (int k : { 0, 3, 6, 8 }) {
++        memcpy(&eps, n[k]->op_params, sizeof(float));
++        if (!(eps >= 0.0f)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (i + 10 > cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * const * n = cgraph->nodes + i;
++    ggml_cuda_gemma4_tail_match m;
++    if (!ggml_cuda_gemma4_tail_shape(n, m)) {
++        return 0;
++    }
++    // the kernel reads every operand from memory, so none may be a node of the group
++    for (const ggml_tensor * t : { m.a, m.w0, m.r, m.s, m.w1, m.w2 }) {
++        if (ggml_cuda_gemma4_in(t, n, 10)) {
++            return 0;
++        }
++    }
++    const int outs[4] = { i + 2, i + 5, i + 7, i + 9 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 10, ggml_cuda_gemma4_tail_ops, outs, 4)) {
++        return 0;
++    }
++    // vector path: 16-byte aligned rows
++    for (const ggml_tensor * t : { m.a, m.w0, m.r, m.s, m.w1, m.w2, (const ggml_tensor *) m.h, (const ggml_tensor *) m.d0,
++                                   (const ggml_tensor *) m.d1, (const ggml_tensor *) m.d2 }) {
++        if (!ggml_cuda_gemma4_aligned16(t->data)) {
++            return 0;
++        }
++    }
++    // a and r are read by the thread that writes h at the same column, and all reads end before d0..d2 are written:
++    // h may be a or r exactly, the outputs may sit on a or r, but no output may overlap a weight or another output
++    if ((ggml_cuda_gemma4_overlap(m.h, m.a) && m.h->data != m.a->data) || (ggml_cuda_gemma4_overlap(m.h, m.r) && m.h->data != m.r->data)) {
++        return 0;
++    }
++    const ggml_tensor * outs_t[4] = { m.h, m.d0, m.d1, m.d2 };
++    for (int x = 0; x < 4; ++x) {
++        for (const ggml_tensor * w : { m.w0, m.s, m.w1, m.w2 }) {
++            if (ggml_cuda_gemma4_overlap(outs_t[x], w)) {
++                return 0;
++            }
++        }
++        for (int y = x + 1; y < 4; ++y) {
++            if (ggml_cuda_gemma4_overlap(outs_t[x], outs_t[y])) {
++                return 0;
++            }
++        }
++    }
++    const int ncols = (int) m.a->ne[0];
++    const int bs    = ggml_cuda_gemma4_norm_block(ncols);
++    float eps0, epsr, eps1, eps2, scale_r;
++    memcpy(&eps0, n[0]->op_params, sizeof(float));
++    memcpy(&epsr, n[3]->op_params, sizeof(float));
++    memcpy(&eps1, n[6]->op_params, sizeof(float));
++    memcpy(&eps2, n[8]->op_params, sizeof(float));
++    memcpy(&scale_r, (const float *) n[4]->op_params + 0, sizeof(float));
++
++    ggml_cuda_gemma4_census("tail", n[0]);
++
++    const ggml_cuda_kernel_launch_params lp{ dim3(1, 1, 1), dim3(bs, 1, 1), bs > WARP_SIZE ? 32 * sizeof(float) : 0, cuda_ctx->stream() };
++#define GEMMA4_TAIL_LAUNCH(BS)                                                                                         \
++    ggml_cuda_kernel_launch(gemma4_attn_tail_f32<BS>, lp,                                                             \
++        (const float *) m.a->data, (const float *) m.w0->data, (const float *) m.r->data, (float *) m.h->data,      \
++        (const float *) m.s->data, (float *) m.d0->data, (const float *) m.w1->data, (float *) m.d1->data,          \
++        (const float *) m.w2->data, (float *) m.d2->data, ncols, eps0, epsr, scale_r, eps1, eps2)
++    switch (bs) {
++        case 32:   GEMMA4_TAIL_LAUNCH(32);   break;
++        case 128:  GEMMA4_TAIL_LAUNCH(128);  break;
++        case 256:  GEMMA4_TAIL_LAUNCH(256);  break;
++        case 512:  GEMMA4_TAIL_LAUNCH(512);  break;
++        case 1024: GEMMA4_TAIL_LAUNCH(1024); break;
++        default:   GGML_ABORT("fatal error");
++    }
++#undef GEMMA4_TAIL_LAUNCH
++    return 9;
++}
++
++// Moves the two FFN input norms (RMS_NORM of the attention output h, then MUL by a weight) right behind the router input
++// (RMS_NORM, SCALE, MUL of h), so the tail reads RMS_NORM MUL ADD, RMS_NORM SCALE MUL, RMS_NORM MUL, RMS_NORM MUL.
++// The moved nodes read only h and their weights.
++static void ggml_cuda_gemma4_tail_reorder(ggml_cgraph * cgraph) {
++    ggml_tensor ** nodes = cgraph->nodes;
++    const int max_span = 48;
++    for (int a = 3; a + 4 < cgraph->n_nodes; ++a) {
++        ggml_tensor * h = nodes[a];
++        // last layer: the output-row GET_ROWS of the residual sits between the post-norm and the add; it reads neither
++        // of them, so it moves ahead of the norm
++        if (h->op == GGML_OP_ADD && nodes[a - 1]->op == GGML_OP_GET_ROWS && nodes[a - 2]->op == GGML_OP_MUL &&
++                nodes[a - 3]->op == GGML_OP_RMS_NORM && (h->src[0] == nodes[a - 1] || h->src[1] == nodes[a - 1]) &&
++                nodes[a - 1]->src[0] != nodes[a - 2] && nodes[a - 1]->src[0] != nodes[a - 3] &&
++                nodes[a - 1]->src[1] != nodes[a - 2] && nodes[a - 1]->src[1] != nodes[a - 3] &&
++                nodes[a + 1]->op == GGML_OP_RMS_NORM && nodes[a + 1]->src[0] == h && nodes[a + 2]->op == GGML_OP_SCALE) {
++            ggml_tensor * gr = nodes[a - 1];
++            nodes[a - 1] = nodes[a - 2];
++            nodes[a - 2] = nodes[a - 3];
++            nodes[a - 3] = gr;
++        }
++        if (h->op != GGML_OP_ADD || nodes[a - 1]->op != GGML_OP_MUL || nodes[a - 2]->op != GGML_OP_RMS_NORM ||
++                nodes[a + 1]->op != GGML_OP_RMS_NORM || nodes[a + 1]->src[0] != h || nodes[a + 2]->op != GGML_OP_SCALE ||
++                nodes[a + 2]->src[0] != nodes[a + 1] || nodes[a + 3]->op != GGML_OP_MUL || nodes[a + 3]->src[0] != nodes[a + 2] ||
++                ggml_nrows(h) != 1) {
++            continue;
++        }
++        // the next two RMS_NORM(h) -> MUL(norm, w) pairs within the span
++        int found[2];
++        int nf = 0;
++        for (int j = a + 4; j + 1 < cgraph->n_nodes && j < a + max_span && nf < 2; ++j) {
++            if (nodes[j]->op == GGML_OP_RMS_NORM && nodes[j]->src[0] == h && ggml_cuda_gemma4_norm_weight(nodes[j + 1], nodes[j]) &&
++                    !(nodes[j + 1]->src[1]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++                found[nf++] = j;
++                ++j;
++            }
++        }
++        if (nf != 2) {
++            continue;
++        }
++        ggml_tensor * moved[4] = { nodes[found[0]], nodes[found[0] + 1], nodes[found[1]], nodes[found[1] + 1] };
++        // shift the nodes in [a + 4, found[1] + 1] that are not moved behind the moved ones, keeping their order
++        int k = found[1] + 1;
++        for (int j = found[1] + 1; j >= a + 4; --j) {
++            if (!ggml_cuda_gemma4_in(nodes[j], moved, 4)) {
++                nodes[k--] = nodes[j];
++            }
++        }
++        GGML_ASSERT(k == a + 7);
++        for (int x = 0; x < 4; ++x) {
++            nodes[a + 4 + x] = moved[x];
++        }
++        // only fuse when the shape matches as a whole; otherwise the order change is harmless (same nodes, valid order)
++        a += 9;
++    }
++}
++
++void ggml_cuda_gemma4_fuse_reorder(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
++    if (ggml_cuda_gemma4_qkv_on(cuda_ctx->device)) {
++        ggml_cuda_gemma4_qkv_reorder(cgraph);
++    }
++    if (ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
++        ggml_cuda_gemma4_tail_reorder(cgraph);
++    }
++}
++
++int ggml_cuda_try_fuse_gemma4(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    if (ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
++        if (int n = ggml_cuda_try_fuse_gemma4_tail(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++    if (ggml_cuda_gemma4_qkv_on(cuda_ctx->device)) {
++        if (int n = ggml_cuda_try_fuse_gemma4_qkv(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++    return 0;
++}
+diff --git a/ggml/src/ggml-cuda/gemma4-fuse.cuh b/ggml/src/ggml-cuda/gemma4-fuse.cuh
+new file mode 100644
+index 000000000000..87e71d9f47e6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gemma4-fuse.cuh
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "common.cuh"
++
++// Gemma 4 one-token (decode) graph fusions. Each fused launch runs, per row, the same code as the launches it replaces,
++// so the outputs are bit-identical to them. Both are on by default on RDNA3, RDNA3.5 and RDNA4 only:
++//   GGML_CUDA_FUSE_GEMMA4_QKV  : Q norm + rope, K norm + rope + cache write, V norm + cache write in one launch
++//   GGML_CUDA_FUSE_GEMMA4_TAIL : attention post-norm + residual, router input and both FFN input norms in one launch
++// unset: RDNA3/RDNA3.5/RDNA4 only, 1: every device, 0: off (also turns off the node reorder that sets up the fusion).
++
++// graph_optimize: move the nodes the fused launches take next to each other (same values, same kernels when unfused)
++void ggml_cuda_gemma4_fuse_reorder(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
++
++// ggml_cuda_try_fuse: number of nodes to skip after node i, 0 if nothing was fused
++int ggml_cuda_try_fuse_gemma4(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 32f3dc806536..8bdbb76809c9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -33,6 +33,7 @@
+ #include "ggml-cuda/fp8.cuh"
+ #include "ggml-cuda/fusion.cuh"
+ #include "ggml-cuda/fwht.cuh"
++#include "ggml-cuda/gemma4-fuse.cuh"
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/hc-mix.cuh"
+ #include "ggml-cuda/im2col.cuh"
+@@ -4424,6 +4425,9 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
+ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
++    // Gemma 4 one-token fusions: bring the nodes they take together (gemma4-fuse.cu)
++    ggml_cuda_gemma4_fuse_reorder(cuda_ctx, cgraph);
++
+     if (!ggml_cuda_fusion_disabled()) {
+         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+         // TODO: consolidate fusion paths in graph_optimize and graph_compute
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 826d2a317ecd..fa4bff8d70e1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -3085,6 +3085,144 @@ struct test_rope_set_rows : public test_case {
+     }
+ };
+ 
++// Gemma 4 one-token QKV: RMS_NORM MUL ROPE (Q), RMS_NORM MUL ROPE (K), RMS_NORM (V), VIEW SET_ROWS (K), VIEW SET_ROWS (V),
++// in the node order the CUDA backend fuses (GGML_CUDA_FUSE_GEMMA4_QKV)
++struct test_gemma4_qkv : public test_case {
++    const ggml_type type;     // K / V cache
++    const int64_t   head_dim;
++    const int64_t   n_head;
++    const int64_t   n_head_kv;
++    const bool      k_eq_v;   // V is the raw K projection (no V weight)
++    const bool      ff;       // rope frequency factors
++    std::vector<ggml_tensor *> verify;
++    const int n_cells = 16;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "GEMMA4_QKV";
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    std::string vars() override {
++        return VARS_TO_STR6(type, head_dim, n_head, n_head_kv, k_eq_v, ff);
++    }
++
++    test_gemma4_qkv(ggml_type type = GGML_TYPE_F16, int64_t head_dim = 256, int64_t n_head = 16, int64_t n_head_kv = 8,
++            bool k_eq_v = false, bool ff = false)
++        : type(type), head_dim(head_dim), n_head(n_head), n_head_kv(n_head_kv), k_eq_v(k_eq_v), ff(ff) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++        ggml_tensor * xq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, 1);
++        ggml_tensor * xk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head_kv, 1);
++        ggml_tensor * xv = k_eq_v ? xk : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head_kv, 1);
++        ggml_tensor * wq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
++        ggml_tensor * wk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
++        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++        ggml_set_name(pos, "pos");
++        ggml_tensor * freq = ff ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim/2) : nullptr;
++        if (freq) {
++            ggml_set_name(freq, "freq");
++        }
++        ggml_tensor * kc = ggml_new_tensor_2d(ctx, type, head_dim*n_head_kv, n_cells);
++        ggml_tensor * vc = ggml_new_tensor_2d(ctx, type, head_dim*n_head_kv, n_cells);
++        ggml_tensor * kidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
++        ggml_tensor * vidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
++        ggml_set_name(kidx, "row_idxs");
++        ggml_set_name(vidx, "row_idxs");
++
++        const int mode = GGML_ROPE_TYPE_NEOX;
++        auto rope = [&](ggml_tensor * x) {
++            return ggml_rope_ext(ctx, x, pos, freq, (int) head_dim, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++        };
++        ggml_tensor * qr = rope(ggml_mul(ctx, ggml_rms_norm(ctx, xq, 1e-6f), wq));
++        ggml_tensor * kr = rope(ggml_mul(ctx, ggml_rms_norm(ctx, xk, 1e-6f), wk));
++        ggml_tensor * vn = ggml_rms_norm(ctx, xv, 1e-6f);
++        if (gf) {
++            ggml_build_forward_expand(gf, qr);
++            ggml_build_forward_expand(gf, kr);
++            ggml_build_forward_expand(gf, vn);
++        }
++        ggml_tensor * ks = ggml_set_rows(ctx, kc, ggml_view_2d(ctx, kr, head_dim*n_head_kv, 1, kr->nb[2], 0), kidx);
++        if (gf) {
++            ggml_build_forward_expand(gf, ks);
++        }
++        ggml_tensor * vs = ggml_set_rows(ctx, vc, ggml_view_2d(ctx, vn, head_dim*n_head_kv, 1, vn->nb[2], 0), vidx);
++        ggml_set_name(vs, "out");
++        verify = { qr, ks, vs };
++        return vs;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I64) {
++                const int64_t row = rand() % n_cells;
++                ggml_backend_tensor_set(t, &row, 0, sizeof(row));
++            } else if (t->type == GGML_TYPE_I32) {
++                const int32_t p = rand() % 4096;
++                ggml_backend_tensor_set(t, &p, 0, sizeof(p));
++            } else if (strcmp(t->name, "freq") == 0) {
++                init_tensor_uniform(t, 1.0f, 8.0f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
++// Gemma 4 one-token attention tail: RMS_NORM MUL ADD (post-norm, residual), RMS_NORM SCALE MUL (router input), two
++// RMS_NORM MUL (FFN input norms) of the sum, in the node order the CUDA backend fuses (GGML_CUDA_FUSE_GEMMA4_TAIL)
++struct test_gemma4_attn_tail : public test_case {
++    const int64_t ncols;
++    std::vector<ggml_tensor *> verify;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "GEMMA4_ATTN_TAIL";
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ncols);
++    }
++
++    test_gemma4_attn_tail(int64_t ncols = 2816) : ncols(ncols) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
++        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
++        ggml_tensor * w0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
++        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
++        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
++        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
++        ggml_tensor * h  = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w0), r);
++        ggml_tensor * d0 = ggml_mul(ctx, ggml_scale(ctx, ggml_rms_norm(ctx, h, 1e-6f), 1.0f/sqrtf((float) ncols)), s);
++        if (gf) {
++            ggml_build_forward_expand(gf, h);
++            ggml_build_forward_expand(gf, d0);
++        }
++        ggml_tensor * d1 = ggml_mul(ctx, ggml_rms_norm(ctx, h, 1e-6f), w1);
++        if (gf) {
++            ggml_build_forward_expand(gf, d1);
++        }
++        ggml_tensor * d2 = ggml_mul(ctx, ggml_rms_norm(ctx, h, 1e-6f), w2);
++        ggml_set_name(d2, "out");
++        verify = { h, d0, d1, d2 };
++        return d2;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            init_tensor_uniform(t, -10.f, 10.f);
++        }
++    }
++};
++
+ // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
+ struct test_rms_norm_mul_rope : public test_case {
+     const std::array<int64_t, 4> ne;
+@@ -16700,6 +16838,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
++    // Gemma 4 one-token QKV (sliding 256-wide heads, global 512-wide heads with K = V and frequency factors) and attention tail
++    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
++        test_cases.emplace_back(new test_gemma4_qkv(type, 256, 16, 8, false, false));
++        test_cases.emplace_back(new test_gemma4_qkv(type, 512, 16, 2, true, true));
++        test_cases.emplace_back(new test_gemma4_qkv(type, 128, 8, 2, false, false));
++    }
++    for (int64_t n : { 512, 1536, 2816, 4096 }) {
++        test_cases.emplace_back(new test_gemma4_attn_tail(n));
++    }
+     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
+         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+             for (int ne2 : {1, 8, 512}) {
