@@ -16,6 +16,7 @@ ap.add_argument("--optim", default = "adamw_8bit")
 ap.add_argument("--packing", action = "store_true")
 ap.add_argument("--host-grow-gb", type = float, default = 0.0)
 ap.add_argument("--grow-at", type = int, default = 6)
+ap.add_argument("--markers", type = int, default = 0, help = "record host/GPU marker pairs on the last N steps")
 a = ap.parse_args()
 res = {"stage": "start", "argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k.startswith(("UNSLOTH_", "TORCH", "AM12_"))}}
 
@@ -108,16 +109,42 @@ try:
     prof_from = a.steps - a.prof_steps
     PROF = {}
 
+    MK = {"on": False, "cur": [], "steps": []}
+
+    def mark(tag):
+        if MK["on"]:
+            e = torch.cuda.Event(enable_timing = True); e.record()
+            MK["cur"].append((tag, time.perf_counter(), e))
+    if a.markers:
+        from unsloth.models._utils import find_decoder_layers
+        _ls = find_decoder_layers(model)
+        for _i, _l in enumerate(_ls):
+            _l.register_forward_pre_hook(lambda m, inp, _i = _i: mark(f"L{_i}"))
+        _ls[-1].register_forward_hook(lambda m, inp, out: mark("Lend"))
+
     class CB(TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, **k):
+            mark("opt0")
+
+        def on_optimizer_step(self, args, state, control, **k):
+            mark("opt1")
+
         def on_step_begin(self, args, state, control, **k):
             torch.cuda.synchronize(); self.t = time.time()
+            if a.markers and state.global_step >= a.steps - a.markers:
+                MK["on"] = True; MK["cur"] = []; mark("begin")
             if state.global_step == prof_from and a.prof_steps > 0:
                 from torch.profiler import profile, ProfilerActivity
                 PROF["p"] = profile(activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes = False)
                 PROF["p"].__enter__(); PROF["t0"] = time.time()
 
         def on_step_end(self, args, state, control, **k):
+            mark("end")
             torch.cuda.synchronize(); steps.append(round(time.time() - self.t, 4))
+            if MK["on"] and MK["cur"]:
+                h0, e0 = MK["cur"][0][1], MK["cur"][0][2]
+                MK["steps"].append([(tg, round((h - h0) * 1e3, 3), round(e0.elapsed_time(e), 3)) for tg, h, e in MK["cur"]])
+                MK["on"] = False; res["markers"] = MK["steps"]
             print(f"STEPTIME {state.global_step} {steps[-1]:.3f}", flush = True)
             if a.host_grow_gb and state.global_step == a.grow_at:
                 # Another program (or this one: a dataset, an eval set) takes host RAM mid-run.

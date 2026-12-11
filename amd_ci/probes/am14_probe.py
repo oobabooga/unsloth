@@ -37,6 +37,9 @@ ARMS = {
     "q17_lt": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
     "q17_rb": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0"], {"UNSLOTH_ROCM_PREFER_ROCBLAS": "1"}),
     "q17_prof": (["--model", "unsloth/Qwen3-1.7B"], {}),
+    "q17_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {}),
+    "q17_lt_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+    "q17_rb_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"UNSLOTH_ROCM_PREFER_ROCBLAS": "1"}),
 }
 _arms = {"base": a.arms_base, "head": a.arms_head}.get(a.state, "")
 # Interleaved repeats (on, off, on, off, ...) so drift on the host hits every arm alike.
