@@ -26,7 +26,7 @@ index a8295e66b..b4e0eb919 100644
      from .diffusion_vae_attn_chunked import vae_has_untrusted_head, windows_rocm
  
 diff --git a/studio/backend/core/inference/diffusion_vae_fused.py b/studio/backend/core/inference/diffusion_vae_fused.py
-index dcd700425..60076afe1 100644
+index dcd700425..bc1b71ac5 100644
 --- a/studio/backend/core/inference/diffusion_vae_fused.py
 +++ b/studio/backend/core/inference/diffusion_vae_fused.py
 @@ -1,8 +1,9 @@
@@ -49,7 +49,7 @@ index dcd700425..60076afe1 100644
  }
  
  
-@@ -481,6 +483,38 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+@@ -481,6 +483,40 @@ def _kernels() -> Optional[types.SimpleNamespace]:
          o_off = (bt.to(tl.int64) * (4 * H * W) + p.to(tl.int64))[:, None] * C + c[None, :]
          tl.store(out_ptr + o_off, v, mask = m)
  
@@ -71,7 +71,9 @@ index dcd700425..60076afe1 100644
 +                tl.float32
 +            )
 +            acc += tl.sum(v * v, axis = 0)
-+        inv = scale / tl.maximum(tl.sqrt(acc), 1e-12)  # F.normalize: x / max(||x||_2, 1e-12)
++        inv = scale / tl.maximum(
++            tl.sqrt(acc), 1e-12, propagate_nan = tl.PropagateNan.ALL
++        )  # F.normalize's clamp
 +        for c0 in range(0, C, BLOCK_C):
 +            c = c0 + tl.arange(0, BLOCK_C)
 +            cm = c < C
@@ -88,7 +90,7 @@ index dcd700425..60076afe1 100644
      return types.SimpleNamespace(
          gn_partials = _gn_partials,
          gn_combine = _gn_combine,
-@@ -491,6 +525,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+@@ -491,6 +527,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
          softmax_rows = _softmax_rows,
          dup_up_add = _dup_up_add,
          up_nearest2x = _up_nearest2x,
@@ -96,7 +98,7 @@ index dcd700425..60076afe1 100644
      )
  
  
-@@ -511,6 +546,154 @@ def runtime_ok() -> bool:
+@@ -511,6 +548,211 @@ def runtime_ok() -> bool:
      return _triton_version_ok() and _toolchain_ok() and _kernels() is not None
  
  
@@ -110,12 +112,44 @@ index dcd700425..60076afe1 100644
 +_ROCM_BLOCK_C = 16
 +
 +
-+def _gfx_arch(torch: Any) -> str:
++_ROCM_MIN_TRITON = (
++    3,
++    8,
++)  # the measured stack; 3.7.x miscompiles runtime-bounded loops on gfx1151 (triton#11378)
++
++
++def _gfx_arch(torch: Any, index: Optional[int] = None) -> str:
 +    try:
-+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
++        props = torch.cuda.get_device_properties(
++            torch.cuda.current_device() if index is None else index
++        )
 +        return str(getattr(props, "gcnArchName", "") or "").split(":", 1)[0].strip().lower()
 +    except Exception:  # noqa: BLE001
 +        return ""
++
++
++@lru_cache(maxsize = 16)
++def _rocm_device_ok(index: int) -> bool:
++    """The operand's own card is a measured arch (a mixed-GPU host may hold others)."""
++    return _gfx_arch(_torch(), index) in _ROCM_ARCHS
++
++
++@lru_cache(maxsize = 1)
++def _rocm_triton_ok() -> bool:
++    try:
++        import re
++
++        import triton
++
++        m = re.match(r"(\d+)\.(\d+)", str(triton.__version__))
++        return bool(m) and (int(m.group(1)), int(m.group(2))) >= _ROCM_MIN_TRITON
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def _has_offload_hook(module: Any) -> bool:
++    """An accelerate hook (sequential / leaf offload) owns this module's forward slot: leave it stock."""
++    return any(getattr(m, "_hf_hook", None) is not None for m in module.modules())
 +
 +
 +def rocm_runtime_ok() -> bool:
@@ -132,11 +166,20 @@ index dcd700425..60076afe1 100644
 +        or _gfx_arch(torch) not in _ROCM_ARCHS
 +    ):
 +        return False
-+    return _triton_version_ok() and _toolchain_ok() and _kernels() is not None
++    return _rocm_triton_ok() and _toolchain_ok() and _kernels() is not None
 +
 +
 +def _rms_nchw_fusable(x: Any, norm: Any) -> bool:
-+    return x.is_cuda and _rms_nchw_shape_ok(x, norm)
++    torch = _torch()
++    return (
++        x.is_cuda
++        and _rocm_device_ok(
++            x.device.index if x.device.index is not None else torch.cuda.current_device()
++        )
++        and _rms_nchw_shape_ok(x, norm)
++        # stock returns a differentiable result there; this kernel does not
++        and not (torch.is_grad_enabled() and (x.requires_grad or norm.gamma.requires_grad))
++    )
 +
 +
 +def _rms_nchw_shape_ok(x: Any, norm: Any) -> bool:
@@ -151,6 +194,13 @@ index dcd700425..60076afe1 100644
 +        and getattr(norm, "channel_first", False)
 +        and not _is_pixel_norm(norm)
 +        and _rms_params(norm) is not None
++        # same dtype and card as x: stock promotes mixed dtypes (bf16 x, fp32 gamma -> fp32 out)
++        and norm.gamma.dtype == x.dtype
++        and norm.gamma.device == x.device
++        and (
++            not isinstance(norm.bias, torch.Tensor)
++            or (norm.bias.dtype == x.dtype and norm.bias.device == x.device)
++        )
 +    )
 +
 +
@@ -181,7 +231,12 @@ index dcd700425..60076afe1 100644
 +
 +
 +def rocm_will_install(vae: Any) -> bool:
-+    return vae is not None and type(vae).__name__ in _ROCM_VAES and rocm_runtime_ok()
++    return (
++        vae is not None
++        and type(vae).__name__ in _ROCM_VAES
++        and not _has_offload_hook(getattr(vae, "decoder", None) or vae)
++        and rocm_runtime_ok()
++    )
 +
 +
 +def install_rocm(vae: Any, logger: Any = None) -> int:
@@ -194,7 +249,11 @@ index dcd700425..60076afe1 100644
 +    if done:
 +        return done
 +    dec = getattr(vae, "decoder", None)
-+    if dec is None:
++    if dec is None or _has_offload_hook(dec):
++        if dec is not None and logger is not None:
++            logger.info(
++                "diffusion.vae_fused: ROCm RMS norm pass skipped: the decoder is offload-hooked"
++            )
 +        return 0
 +    owners: dict = {}
 +    for m in dec.modules():
@@ -251,7 +310,7 @@ index dcd700425..60076afe1 100644
  def _as5d(x: Any) -> tuple:
      """(tensor viewed as B,C,T,H,W, was_4d)."""
      if x.dim() == 4:
-@@ -1490,6 +1673,7 @@ def uninstall(vae: Any) -> None:
+@@ -1490,6 +1732,7 @@ def uninstall(vae: Any) -> None:
      vae.__dict__.pop("_unsloth_vae_structural", None)
      vae.__dict__.pop("_unsloth_vae_fused_structural", None)
      vae.__dict__.pop("_unsloth_vae_fused_installed", None)
@@ -259,7 +318,7 @@ index dcd700425..60076afe1 100644
      vae.__dict__.pop("_unsloth_vae_fused_cl_weights", None)
      vae.__dict__.pop("_unsloth_vae_strips", None)
      for m in vae.modules():
-@@ -2967,6 +3151,8 @@ def install(
+@@ -2967,6 +3210,8 @@ def install(
  
      ``encoder=False`` patches the decoder only, for a family whose denoising attends to the encoded conditioning clip at
      every step, which amplifies the fused passes' rounding into a different sample (video_families.vae_fused_encoder)."""
@@ -270,10 +329,10 @@ index dcd700425..60076afe1 100644
      done = getattr(vae, "_unsloth_vae_fused_installed", 0)
 diff --git a/studio/backend/tests/test_diffusion_vae_fused_rocm.py b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
 new file mode 100644
-index 000000000..9e133f557
+index 000000000..bed4bcadc
 --- /dev/null
 +++ b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,316 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -294,24 +353,28 @@ index 000000000..9e133f557
 +from core.inference import diffusion_vae_fused as F  # noqa: E402
 +
 +BACKEND = Path(__file__).resolve().parents[1]
++_REAL_ROCM_TRITON_OK = F._rocm_triton_ok
 +
 +
 +@pytest.fixture
 +def rocm(monkeypatch):
 +    """A ROCm build on gfx1151 with a usable Triton, faked on any host."""
 +    state = {"arch": "gfx1151"}
-+    diffusers = pytest.importorskip("diffusers")
-+    for name in (
-+        "AutoencoderKL",
-+        "AutoencoderKLWan",
-+        "AutoencoderKLQwenImage",
-+        "AutoencoderKLQwenImage21",
-+    ):
-+        getattr(diffusers, name)  # import before CUDA is faked available
++    try:
++        import diffusers
++        for name in (
++            "AutoencoderKL",
++            "AutoencoderKLWan",
++            "AutoencoderKLQwenImage",
++            "AutoencoderKLQwenImage21",
++        ):
++            getattr(diffusers, name, None)  # import before CUDA is faked available
++    except ImportError:
++        pass
 +    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 +    monkeypatch.setattr(F, "is_rocm_torch", lambda *_a, **_k: True)
-+    monkeypatch.setattr(F, "_gfx_arch", lambda _t: state["arch"])
-+    monkeypatch.setattr(F, "_triton_version_ok", lambda: True)
++    monkeypatch.setattr(F, "_gfx_arch", lambda *_a: state["arch"])
++    monkeypatch.setattr(F, "_rocm_triton_ok", lambda: True)
 +    monkeypatch.setattr(F, "_toolchain_ok", lambda: True)
 +    monkeypatch.setattr(F, "_kernels", lambda: object())
 +    monkeypatch.delenv(F.VAE_FUSED_ENV, raising = False)
@@ -336,17 +399,39 @@ index 000000000..9e133f557
 +def test_rocm_gate_off_on_nvidia(monkeypatch):
 +    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 +    monkeypatch.setattr(F, "is_rocm_torch", lambda *_a, **_k: False)
-+    monkeypatch.setattr(F, "_gfx_arch", lambda _t: "gfx1151")
++    monkeypatch.setattr(F, "_gfx_arch", lambda *_a: "gfx1151")
 +    assert not F.rocm_runtime_ok()
 +
 +
-+def test_rocm_gate_needs_triton(rocm, monkeypatch):
-+    monkeypatch.setattr(F, "_triton_version_ok", lambda: False)
++def test_rocm_gate_needs_the_measured_triton(rocm, monkeypatch):
++    monkeypatch.setattr(F, "_rocm_triton_ok", lambda: False)
 +    assert not F.rocm_runtime_ok()
++
++    class Triton:
++        __version__ = "3.7.1"
++
++    monkeypatch.setitem(sys.modules, "triton", Triton)
++    assert (
++        not _REAL_ROCM_TRITON_OK.__wrapped__()
++    )  # 3.7.x: runtime-bounded loops miscompile on gfx1151
++    Triton.__version__ = "3.8.0"
++    assert _REAL_ROCM_TRITON_OK.__wrapped__()
++
++
++def test_rocm_device_check_reads_the_operand_card(monkeypatch):
++    archs = {0: "gfx1151", 1: "gfx942"}
++    monkeypatch.setattr(F, "_gfx_arch", lambda _t, index = None: archs[0 if index is None else index])
++    F._rocm_device_ok.cache_clear()
++    try:
++        assert F._rocm_device_ok(0) and not F._rocm_device_ok(1)
++    finally:
++        F._rocm_device_ok.cache_clear()
 +
 +
 +def _qwen21():
 +    diffusers = pytest.importorskip("diffusers")
++    if not hasattr(diffusers, "AutoencoderKLQwenImage21"):
++        pytest.skip("diffusers without AutoencoderKLQwenImage21")
 +    torch.manual_seed(0)
 +    return diffusers.AutoencoderKLQwenImage21(
 +        base_dim = 16, decoder_base_dim = 16, z_dim = 8, dim_mult = [1, 2, 2], num_res_blocks = 1, in_channels = 4,
@@ -360,6 +445,35 @@ index 000000000..9e133f557
 +    return diffusers.AutoencoderKLQwenImage(
 +        base_dim = 16, z_dim = 4, dim_mult = [1, 2, 2], num_res_blocks = 1, temperal_downsample = [False, True]
 +    ).eval()  # fmt: skip
++
++
++def test_install_rocm_skips_offload_hooked_decoder(rocm, monkeypatch):
++    _fake_kernel(monkeypatch)
++    vae = _qwen21()
++    next(
++        m for m in vae.decoder.modules() if F._is_rms(m)
++    )._hf_hook = object()  # accelerate's leaf hook marker
++    assert not F.rocm_will_install(vae)
++    assert F.install(vae) == 0 and not any("forward" in m.__dict__ for m in vae.modules())
++
++
++def test_rocm_mixed_dtype_or_grad_runs_stock(rocm, monkeypatch):
++    vae = _qwen21()
++    norm = next(m for m in vae.decoder.modules() if F._is_rms(m))
++    x = torch.randn(1, norm.gamma.shape[0], 1, 4, 6)
++    assert F._rms_nchw_shape_ok(x, norm)
++    assert not F._rms_nchw_shape_ok(
++        x.to(torch.bfloat16), norm
++    )  # stock promotes bf16 x fp32 gamma to fp32
++    monkeypatch.setattr(F, "_rocm_device_ok", lambda _i: True)
++    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _s: True))
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    with torch.no_grad():
++        assert F._rms_nchw_fusable(x, norm)
++    with torch.enable_grad():
++        assert not F._rms_nchw_fusable(
++            x, norm
++        )  # gamma requires grad: stock keeps the autograd graph
 +
 +
 +def _fake_kernel(monkeypatch):
@@ -452,11 +566,21 @@ index 000000000..9e133f557
 +        vae = object()
 +        transformer = object()
 +
-+    monkeypatch.setattr(F, "rocm_will_install", lambda _v: True)
++    class Unet(Pipe):
++        unet = (
++            object()
++        )  # a U-Net always compiles its VAE decode: the control that flips with the ROCm plan
++
 +    monkeypatch.setattr(S, "_fused_vae_planned", lambda _p: False)
++    monkeypatch.setattr(S, "_denoiser_unet", lambda p: getattr(p, "unet", None))
 +    monkeypatch.delenv(S.COMPILE_VAE_ENV, raising = False)
-+    assert S._rocm_fused_vae_planned(Pipe()) is True
-+    assert S._vae_decode_compile_allowed(Pipe(), "max") is False
++    monkeypatch.setattr(F, "rocm_will_install", lambda _v: False)
++    assert S._vae_decode_compile_allowed(Unet(), "default") is True
++    monkeypatch.setattr(F, "rocm_will_install", lambda _v: True)
++    assert S._rocm_fused_vae_planned(Unet()) is True
++    assert S._vae_decode_compile_allowed(Unet(), "default") is False
++    monkeypatch.setenv(S.COMPILE_VAE_ENV, "1")  # forced compile: the ROCm pass is not planned
++    assert S._rocm_fused_vae_planned(Unet()) is False
 +
 +
 +_KERNEL_CHILD = textwrap.dedent(
@@ -492,6 +616,13 @@ index 000000000..9e133f557
 +            fused = F.rms_norm_act_nchw(xb, nb, True).float()
 +        # bf16: one rounding, so no further from the fp32 math than the stock chain
 +        assert (fused - ref32).norm() <= (stock - ref32).norm() * 1.01, ((fused - ref32).norm(), (stock - ref32).norm())
++    nan_norm = QwenImage21RMS_norm(4, images = False)
++    xn = torch.randn(1, 4, 1, 2, 3)
++    xn[0, 1, 0, 1, 2] = float("nan")
++    with torch.no_grad():
++        got = F.rms_norm_act_nchw(xn, nan_norm, False)
++        want = type(nan_norm).forward(nan_norm, xn)
++    assert torch.equal(got.isnan(), want.isnan()), (got, want)  # the whole pixel is NaN, like F.normalize
 +    assert F.ENGAGED.get("rocm_rms_act", 0) >= 4 and F.ENGAGED.get("rocm_rms", 0) >= 4
 +    assert worst < 1e-5, worst
 +    print("OK", worst)
