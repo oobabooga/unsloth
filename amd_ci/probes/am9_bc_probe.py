@@ -31,8 +31,9 @@ ARMS = {
     "g_noat": (["--kind", "gguf", "--no-autotune"], {}),
     "g_cap": (["--kind", "gguf", "--max-mem", "1GiB"], {}),
     "g_ct1": (["--kind", "gguf", "--compile-threads", "1"], {}),
+    "g_nov": (["--kind", "gguf"], {"AM9_NO_VARLEN_CHECK": "1"}),
 }
-order = {"base": ["g_on", "g_off", "g_ct1"], "head": ["g_on", "g_off", "g_noat"]}.get(a.state, [])
+order = {"base": ["g_on", "g_nov", "g_off"], "head": ["g_nov", "g_on", "g_off"]}.get(a.state, [])
 obs = {"state": a.state, "checkout": ck, "cells": {}}
 if not order:
     obs["_skipped"] = True

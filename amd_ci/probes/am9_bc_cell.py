@@ -106,7 +106,20 @@ def _install_compile_hook():
                     origin = "unsloth:" + fn.split("/")[-1] + ":" + f.f_code.co_name
                     break
                 f = f.f_back
-            COMPILES.append((CUR[0], str(name)[:90], origin, round(dt, 3), threading.current_thread() is threading.main_thread()))
+            spec = ""
+            try:
+                ce = getattr(src, "constexprs", None) or {}
+                names = list(getattr(getattr(src, "fn", None), "arg_names", []) or [])
+                parts = []
+                for k, v in ce.items():
+                    i = k[0] if isinstance(k, tuple) and k else k
+                    nm = names[i] if isinstance(i, int) and i < len(names) else str(k)
+                    if isinstance(v, bool) or v is None or "IS_" in nm or "USE_" in nm or nm in ("T", "H", "K", "V", "BT", "BK", "BV"):
+                        parts.append(f"{nm}={v}")
+                spec = ",".join(parts)
+            except Exception as e:
+                spec = repr(e)[:80]
+            COMPILES.append((CUR[0], str(name)[:90], origin, round(dt, 3), threading.current_thread() is threading.main_thread(), spec[:400]))
     tcc.compile = compile
     tc.compile = compile
     triton.compile = compile
@@ -121,7 +134,7 @@ except Exception as e:
 
 def _compile_summary():
     out = {}
-    for phase, name, origin, dt, main in COMPILES:
+    for phase, name, origin, dt, main, *_ in COMPILES:
         key = phase if phase.startswith("step") and phase in ("step1", "step2") else ("load" if phase == "load" else "later")
         d = out.setdefault(key, {"n": 0, "s": 0.0, "slow_n": 0, "by_origin": {}})
         d["n"] += 1; d["s"] = round(d["s"] + dt, 2)
@@ -135,6 +148,10 @@ try:
     import unsloth
     import torch
     from unsloth import FastLanguageModel
+    if os.environ.get("AM9_NO_VARLEN_CHECK") == "1":
+        import unsloth.models._gdn_op as _go
+        _go._self_check_varlen = lambda *a, **k: False
+        res["varlen_check_patched"] = True
     import torch._inductor.config as icfg
     if a.no_autotune:
         icfg.triton.autotune_pointwise = False
@@ -265,6 +282,14 @@ except BaseException as e:
 res["samples"] = {k: dict(v) for k, v in SAMPLES.items()}
 res["top_frames"] = {k: dict(v.most_common(12)) for k, v in TOPF.items()}
 res["compiles"] = _compile_summary()
-res["slowest_compiles"] = sorted(COMPILES, key = lambda c: -c[3])[:40]
+res["slowest_compiles"] = sorted(COMPILES, key = lambda c: -c[3])[:60]
+res["all_compiles"] = COMPILES[:400]
+try:
+    from unsloth.models._block_compile import get_gdn_stats
+    res["gdn_stats"] = get_gdn_stats()
+    import unsloth.models._gdn_op as _go2
+    res["gdn_varlen_ok"] = _go2.varlen_ok()
+except Exception as e:
+    res["gdn_stats"] = repr(e)[:200]
 res["compiled_names_step1"] = sorted({c[1] for c in COMPILES if c[0] == "step1"})[:300]
 save()
