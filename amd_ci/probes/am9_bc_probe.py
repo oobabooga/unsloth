@@ -33,7 +33,7 @@ ARMS = {
     "g_ct1": (["--kind", "gguf", "--compile-threads", "1"], {}),
     "g_nov": (["--kind", "gguf"], {"AM9_NO_VARLEN_CHECK": "1"}),
 }
-order = {"base": ["g_on", "g_nov", "g_off"], "head": ["g_nov", "g_on", "g_off"]}.get(a.state, [])
+order = {"base": ["g_on", "g_off"], "head": ["g_off", "g_on"]}.get(a.state, [])
 obs = {"state": a.state, "checkout": ck, "cells": {}}
 if not order:
     obs["_skipped"] = True

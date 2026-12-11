@@ -108,18 +108,12 @@ def _install_compile_hook():
                 f = f.f_back
             spec = ""
             try:
-                ce = getattr(src, "constexprs", None) or {}
-                names = list(getattr(getattr(src, "fn", None), "arg_names", []) or [])
-                parts = []
-                for k, v in ce.items():
-                    i = k[0] if isinstance(k, tuple) and k else k
-                    nm = names[i] if isinstance(i, int) and i < len(names) else str(k)
-                    if isinstance(v, bool) or v is None or "IS_" in nm or "USE_" in nm or nm in ("T", "H", "K", "V", "BT", "BK", "BV"):
-                        parts.append(f"{nm}={v}")
-                spec = ",".join(parts)
+                if any(t in str(name) for t in ("dhu", "prepare_wy", "causal_conv1d", "dqkwg", "dv_local")):
+                    spec = ("SIG " + str(getattr(src, "signature", ""))[:700] + " CE " + str(getattr(src, "constexprs", ""))[:700]
+                            + " AT " + str(getattr(src, "attrs", ""))[:500] + " OPT " + str({k: v for k, v in kwargs.items() if k != "target"})[:300])
             except Exception as e:
                 spec = repr(e)[:80]
-            COMPILES.append((CUR[0], str(name)[:90], origin, round(dt, 3), threading.current_thread() is threading.main_thread(), spec[:400]))
+            COMPILES.append((CUR[0], str(name)[:90], origin, round(dt, 3), threading.current_thread() is threading.main_thread(), spec[:2400]))
     tcc.compile = compile
     tc.compile = compile
     triton.compile = compile
