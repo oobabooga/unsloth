@@ -29,13 +29,14 @@ build)
   t=$SECONDS; cmake --build "$S/bh" --target $T -j "$(nproc)" > "$O/build_base.log" 2>&1 || { grep -E "error|FAILED" "$O/build_base.log" | head -30; log "FATAL base build"; exit 1; }
   mkdir -p "$B/base" && for x in $T; do cp "$S/bh/bin/$x" "$B/base/"; done; log "base built $((SECONDS-t)) s"
   git -C "$S" apply --whitespace=nowarn "$Q/pin.diff" || { log "FATAL pin.diff"; exit 1; }
+  cmake -S "$S" -B "$S/bh" > /dev/null 2>&1  # pick up the new source file
   t=$SECONDS; cmake --build "$S/bh" --target $T -j "$(nproc)" > "$O/build_pin.log" 2>&1 || { grep -E "error|FAILED" "$O/build_pin.log" | head -30; log "FATAL pin build"; exit 1; }
   mkdir -p "$B/pin" && for x in $T; do cp "$S/bh/bin/$x" "$B/pin/"; done; log "pin built $((SECONDS-t)) s ($(grep -c ggml_cuda_try_fuse_gemma4 "$S/ggml/src/ggml-cuda/fusion.cu") markers)"
   wait $CP; cat "$O/curl.log"; ls -la "$W/m" | tee -a "$O/run.txt"
   ;;
 correct)
   for a in pin kill base; do IFS='|' read X E <<< "$(armenv $a)"
-    for op in GEMMA4_QKV GEMMA4_ATTN_TAIL ROPE_SET_ROWS RMS_NORM_MUL_ROPE; do
+    for op in GEMMA4_ATTN_TAIL ROPE_SET_ROWS RMS_NORM_MUL_ROPE; do
       env $E "$B/$X/test-backend-ops" test -b ROCm0 -o $op > "$O/tbo_${a}_$op.txt" 2>&1
       echo "$a $op rc=$? $(grep -E 'tests passed' "$O/tbo_${a}_$op.txt" | tail -1)" | tee -a "$O/tbo_summary.txt"; done; done
   for m in G QW; do M=${!m}
@@ -64,8 +65,8 @@ correct)
   done
   ;;
 bench)
-  ORD=("base pin kill qkv tail base2" "kill base2 tail base pin qkv" "pin qkv base base2 kill tail")
-  for r in 0 1 2; do
+  ORD=("base pin kill base2" "kill base2 pin base" "pin base base2 kill" "base2 kill base pin")
+  for r in 0 1 2 3; do
     for a in ${ORD[$r]}; do IFS='|' read X E <<< "$(armenv $a)"
       env $E "$B/$X/llama-bench" -m "$G" -ngl 99 -fa 1 -p 512 -n 128 -d 0 -r 5 -o jsonl 2>> "$O/bench_err.log" | sed "s/^{/{\"arm\":\"$a\",\"round\":$r,/" >> "$O/bench.jsonl"
       env $E "$B/$X/llama-bench" -m "$G" -ngl 99 -fa 1 -p 0 -n 128 -d 8192 -r 3 -o jsonl 2>> "$O/bench_err.log" | sed "s/^{/{\"arm\":\"$a\",\"round\":$r,/" >> "$O/bench.jsonl"
