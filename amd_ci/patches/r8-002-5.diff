@@ -1,0 +1,53 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_math.py b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+index 661393baec..5ff9b8c8d8 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_math.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+@@ -62,6 +62,10 @@ def _bounded_attention(
+         dispatch, query, key, value, attn_mask = None, dropout_p = 0.0, **kwargs
+     ):
+         # the INT8 kernel builds no scores, and 512-row parts would fall below its token floor
++        if budget is None and query.shape[1] and os.environ.get("UNSLOTH_ROCM_QWEN_DIRECT_INT8") == "1":
++            # Verified whole-query dispatch already returns a new [B, S, H, D] buffer.
++            # Keep the layout contract if the backend falls back to a strided result.
++            return dispatch(query, key, value, attn_mask = None, dropout_p = 0.0, **kwargs).contiguous()
+         rows = max(1, query.shape[1])
+     elif mps_prefill_attention(query, key, value, mask, seq_dim = 1):
+         # Decided per call: the prefill kernel never builds the scores, so neither budget nor element cap applies.
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+index 8e54be69cb..a7890ac88b 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+@@ -279,3 +279,33 @@ def test_chunked_processor_stays_routable():
+     pytest.importorskip("diffusers.models.transformers.transformer_qwenimage21")
+     from core.inference import diffusion_int8_attention_dispatch as D
+     assert D._calls_dispatch(chunks._processor_class()())
++
++
++@pytest.mark.parametrize("direct,strided", [(False, False), (True, False), (True, True)])
++def test_bounded_int8_whole_output_storage(monkeypatch, direct, strided):
++    torch = pytest.importorskip("torch")
++    from core.inference import diffusion_qwenimage21_math as bounded
++
++    x = torch.randn(1, 513, 2, 4)
++    buf = torch.randn(1, 2, 513, 4).transpose(1, 2) if strided else torch.randn_like(x)
++    monkeypatch.setattr(chunks, "int8_takes_whole", lambda *a, **kw: True)
++    monkeypatch.setenv("UNSLOTH_ROCM_QWEN_DIRECT_INT8", str(int(direct)))
++    calls = []
++
++    def dispatch(q, k, v, **kw):
++        assert kw == {"backend": "route", "attn_mask": None, "dropout_p": 0.0}
++        calls.append(q.shape[1])
++        return buf
++
++    y = bounded._bounded_attention(x, x, x, dispatch, backend = "route")
++    assert calls == [513] and y.is_contiguous() and torch.equal(y, buf)
++    assert (y.data_ptr() == buf.data_ptr()) is (direct and not strided)
++    monkeypatch.setattr(chunks, "int8_takes_whole", lambda *a, **kw: False)
++    calls.clear()
++
++    def sliced(q, k, v, **kw):
++        calls.append(q.shape[1])
++        return q
++
++    assert torch.equal(bounded._bounded_attention(x, x, x, sliced, backend = "route"), x)
++    assert calls == [512, 1]
