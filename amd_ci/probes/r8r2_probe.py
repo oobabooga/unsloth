@@ -159,6 +159,9 @@ def main() -> int:
         obs["ltx_smoke"] = child(LTX_CHILD, [backend, json.dumps([1, 128, 4, 9, 16]), "bfloat16"], work, "smoke", 900)
         save()
         if obs["ltx_smoke"].get("rc") == 0:
+            # untimed: fills the MIOpen find cache so the first timed process of either state starts warm
+            obs["ltx_warm"] = child(LTX_CHILD, [backend, json.dumps([1, 128, 16, 34, 60]), "bfloat16"], work, "warm")
+            save()
             reps = []
             for i in range(a.reps):
                 reps.append(child(LTX_CHILD, [backend, json.dumps([1, 128, 16, 34, 60]), "bfloat16"], work, f"big{i}"))
