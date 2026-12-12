@@ -46,7 +46,7 @@ for arm in [x for x in a.arms.split(",") if x]:
     flags = []
     if "!" in arm:
         arm, fl = arm.split("!", 1)
-        flags = {"q4": ["--load-4bit"], "ff": ["--full-ft"]}[fl]
+        flags = {"q4": ["--load-4bit", "--model", "unsloth/Qwen3-1.7B-bnb-4bit"], "ff": ["--full-ft"]}[fl]
     child_argv = [str(diag), str(HERE / "am17_cell.py"), "--out", str(cell_out), "--steps", str(a.steps),
                   "--prof-steps", str(a.prof_steps), "--model", a.model, "--seq", "1024", "--bs", "2"] + flags
     parts = arm.split(":")
