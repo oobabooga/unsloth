@@ -1,0 +1,68 @@
+diff --git a/studio/backend/core/inference/video_vae_rocm_pertap.py b/studio/backend/core/inference/video_vae_rocm_pertap.py
+index 43507ed423..f1c432f825 100644
+--- a/studio/backend/core/inference/video_vae_rocm_pertap.py
++++ b/studio/backend/core/inference/video_vae_rocm_pertap.py
+@@ -96,7 +96,9 @@ def pertap_conv3d(
+                 else:
+                     # Only a boundary chunk needs a gather. Clamp handles T=1 and both causalities.
+                     idx = torch.arange(start, start + n, device = x.device).clamp_(0, T - 1)
+-                    frames = x.index_select(2, idx)
++                    # Gathered in Conv2d order (B, n, C, H, W): the transpose below only undoes this view, so
++                    # the reshape is free instead of a second copy of the chunk.
++                    frames = x.transpose(1, 2).index_select(1, idx).transpose(1, 2)
+             frames = frames.transpose(1, 2).reshape(B * n, C, H, W)
+             y = F.conv2d(frames, weight[:, :, k], None, (sh, sw), (ph, pw), (dh, dw), groups)
+             if acc is None:
+diff --git a/studio/backend/tests/test_video_vae_rocm_pertap.py b/studio/backend/tests/test_video_vae_rocm_pertap.py
+index 4ec3a39cf1..d78e5f1efd 100644
+--- a/studio/backend/tests/test_video_vae_rocm_pertap.py
++++ b/studio/backend/tests/test_video_vae_rocm_pertap.py
+@@ -467,3 +467,48 @@ def test_ltx2_decoder_edges_bit_identical(monkeypatch, engage_on_cpu, causal):
+     assert layers and all("forward" in m.__dict__ for m in layers if m.kernel_size[0] == 3)
+     assert P.ltx_edge_calls(vae) == sum(m.kernel_size[0] == 3 for m in layers) > 0
+     assert torch.equal(y, ref)
++
++
++@pytest.mark.parametrize("batch", [1, 2])
++@pytest.mark.parametrize("causal", [True, False])
++def test_ltx_edge_gather_feeds_conv2d_without_a_second_copy(batch, causal, monkeypatch):
++    from torch.utils._python_dispatch import TorchDispatchMode
++
++    x = torch.randn(batch, 4, 5, 6, 7)
++    w = torch.randn(4, 2, 3, 3, 3)
++    b = torch.randn(4)
++    ref = F.conv3d(
++        torch.cat([x[:, :, :1]] * (2 if causal else 1) + [x] + ([] if causal else [x[:, :, -1:]]), dim = 2),
++        w, b, 1, (0, 1, 1), 1, 2,
++    )
++    seen = []
++    conv2d = F.conv2d
++
++    def spy(inp, *args, **kwargs):
++        if inp.untyped_storage().data_ptr() != x.untyped_storage().data_ptr():  # a gathered edge chunk
++            seen.append(inp.is_contiguous())
++        return conv2d(inp, *args, **kwargs)
++
++    class Copies(TorchDispatchMode):
++        n = 0
++
++        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
++            src = args[0] if args and isinstance(args[0], torch.Tensor) else None
++            # A copy of a gathered chunk (interior chunks are views of x; their B > 1 reshape copy is not this one).
++            if (
++                func.__name__.split(".")[0] in ("clone", "_reshape_copy", "contiguous")
++                and src is not None
++                and src.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
++            ):
++                Copies.n += 1
++            return func(*args, **(kwargs or {}))
++
++    monkeypatch.setattr(F, "conv2d", spy)
++    # Two-frame chunks: the first (and, two-sided, the last) chunk crosses an edge and gathers.
++    monkeypatch.setattr(P, "CHUNK_BYTES", 2 * batch * 4 * 6 * 7 * 4)
++    with torch.no_grad(), Copies():
++        got = P.pertap_conv3d(x, w, b, (1, 1, 1), (0, 1, 1), (1, 1, 1), 2, repeat_left = 2 if causal else 1)
++    assert torch.allclose(got, ref, atol = 1e-5, rtol = 1e-5)
++    assert Copies.n == 0
++    # Interior chunks are views of x; every gathered one reaches Conv2d dense, without a reshape copy.
++    assert seen and all(seen)
