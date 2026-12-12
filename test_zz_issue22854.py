@@ -36,6 +36,12 @@ def test_scenario(tmp_path, _moe_cache_host, monkeypatch, avail_gib):
     if WIN:
         # Windows ROCm: the pin past the share cap is Linux-only, so the pin is refused.
         monkeypatch.setattr(LlamaCppBackend, "_pinned_load_mode_keeps", lambda self, *a, **k: False)
+    if os.environ.get("SCEN_LCSYS") == "win32":
+        class _WinSys:
+            platform = "win32"
+            def __getattr__(self, name):
+                return getattr(sys, name)
+        monkeypatch.setattr(lc, "sys", _WinSys())
     if os.environ.get("SCEN_HIP_COPY") == "1":
         monkeypatch.setattr(lc, "_rocm_copies_mapped_experts", lambda: True, raising=False)
     monkeypatch.setattr(LlamaCppBackend, "_total_system_memory_mib", staticmethod(lambda: TOTAL_MIB))
@@ -47,12 +53,13 @@ def test_scenario(tmp_path, _moe_cache_host, monkeypatch, avail_gib):
     real_info = lc.logger.info
     monkeypatch.setattr(lc.logger, "info", lambda msg, *a, **kw: lines.append(msg % a if a else str(msg)))
     fits_calls = []
-    real_fits = LlamaCppBackend._rocm_expert_copy_fits
+    real_fits = getattr(LlamaCppBackend, "_rocm_expert_copy_fits", None)
     def fits(self, peak, experts, *a):
         r = real_fits(self, peak, experts, *a)
         fits_calls.append(dict(peak_gib=round(peak / GIB, 2), experts_gib=round(experts / GIB, 2), fits=r))
         return r
-    monkeypatch.setattr(LlamaCppBackend, "_rocm_expert_copy_fits", fits)
+    if real_fits is not None:
+        monkeypatch.setattr(LlamaCppBackend, "_rocm_expert_copy_fits", fits)
     env_seen = {}
     real = placement._launch
     def launch(*a, **k):
@@ -81,6 +88,7 @@ def test_scenario(tmp_path, _moe_cache_host, monkeypatch, avail_gib):
                peak_gib=(round(backend._host_peak_estimate_bytes / GIB, 2) if backend._host_peak_estimate_bytes else None),
                fits_calls=fits_calls,
                log=[l for l in lines if any(s in l for s in ("MoE cache", "Prompt cache", "Host RAM", "Load mode"))],
+               rocm_past_share=getattr(backend, "_rocm_pin_past_share", None),
                argv=" ".join(cmd[1:]))
     with open(OUT, "a") as f:
         f.write(json.dumps(rec) + "\n")
