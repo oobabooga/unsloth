@@ -128,9 +128,10 @@ its own third leg, `${{ matrix.os }}` hides the OS from lint and the queue, a ti
   run); the shared install uses the first target that resolved; a failed shared setup skips every
   Differential (none measures on a broken environment) and the summary fails. Checkouts live under
   `targets/<label>/`, outside the uploaded `out/`.
-- Every scaffold writes `amd_ci_batch.json` (targets + shared flags). With `submit --pack` (opt-in),
-  `push_queue.py` folds waiting single-target exclusive Linux tickets with the same flags, remote and
-  group (and no `--overlay`) into one `amd-ci-pack-<id>` branch of this shape when the group frees
+- Every scaffold writes `amd_ci_batch.json` (targets + shared flags). By default (`submit --no-pack`
+  opts a ticket out, `AMD_CI_QUEUE_AUTOPACK=0` turns it off host wide), `push_queue.py` folds waiting
+  single-target exclusive Linux tickets of the same owner (user/workspace) with the same flags, remote
+  and group (no `--overlay`, none `--long`, `--est-min` summing to at most the 150 min cap) into one `amd-ci-pack-<id>` branch of this shape when the group frees
   (`AMD_CI_QUEUE_PACK_MAX`, default 4). It packs only when every member's dir is byte-identical to
   what its manifest scaffolds to with this toolkit (an edited dir is pushed on its own), pushes the
   pack before marking the members, and the members finish with the pack's run. Packed targets share
@@ -150,7 +151,7 @@ torch only (unsloth optional; pass `--probe-args "--unsloth skip"` to the bf16 p
 
 The setup itself: the pre-install gate is `gate.py --host-only` (/dev/kfd + KFD `gfx_target_version`;
 the old `--no-torch --require rocm gpu` could never pass and was swallowed); `install.sh --local`
-runs with a sandbox `HOME` (it writes a PATH line into `~/.bashrc`) and the real uv / pip caches, its
+runs with a sandbox `HOME` (it writes a PATH line into `~/.bashrc`) and the host cache's uv / pip dirs, its
 whole log in `out/install.log`; the suites job masks the GPU on the Differential step only (masking
 the install made `install.sh` pick the CPU torch); `lib/constraints.py` pins the torch family right
 after the install, so a later `pip install` cannot swap the ROCm wheels (lint E110);
@@ -499,7 +500,25 @@ from the artifact regardless.
   against 69 G at the end of a heavy one). The OS is persistent.
 - No root on Linux. Nothing can break system packages. The `sudo` shim makes that
   checkable rather than assumed; `preamble.ps1` writes the same shim on Windows.
-- Nothing is cached: every run re-downloads. That is a cost, not a risk.
+- **Host cache (`lib/host_cache.py`, run by both preambles).** `$HOME` (`/home/ephemeral`) starts
+  empty on Linux every job, so `~/.cache/uv` never helped. The preamble picks a per-machine root that
+  outlives the job: `AMD_CI_CACHE_ROOT_PIN` if set, then `/mnt/scratch/amd_ci_cache`, the runner root
+  beside `_work`, `$RUNNER_TOOL_CACHE`, `/var/tmp` (Linux) or `%LOCALAPPDATA%\amd_ci_cache` (Windows,
+  whose profile persists: pip's cache was present on 9 of 9 machines), with at least 60 GiB free.
+  Each writable candidate gets a `MARKER.json`; a root an earlier job initialised wins, so the log
+  line `candidate ...: REUSED (first used ... by run N, K job(s) before this)` is the proof it
+  persists, and `created now` on every candidate of a machine's second job means it does not. It
+  exports `UV_CACHE_DIR` / `PIP_CACHE_DIR` (Windows keeps the tools' own warm profile caches),
+  `UV_LINK_MODE`, `AMD_CI_CACHE_ROOT`, `AMD_CI_CACHE_STATE`. `host_cache.py torch-venv` (the zoo
+  profile, `--windows-rocm-torch`) clones a pre-built ROCm torch venv per (interpreter, index, spec,
+  lock hash; an unpinned spec also per UTC day) by hardlinking its site-packages into a fresh
+  `venv --without-pip`; the first job builds it in a temp dir renamed into place under a lock, a
+  venv whose files changed is rebuilt, at most 4 are kept. A credential in any index URL variable
+  turns the cache off. The cache never fails a job: no root means installs download as before.
+  `actions/cache` is no substitute: runs restore only their own branch's or the default branch's
+  caches (every `amd-ci-*` branch is new) and the fork's 10 GB budget is already 9 GB full.
+  Lint E113 fails a torch install with no preamble before it or with the cache dirs overridden;
+  W108 flags a direct `pip install torch` that misses the pre-built venv.
 - gfx1151's KFD encoding is **`110501`**, read off the machine's
   `gfx_target_version` (11 * 10000 + 5 * 100 + 1). Not `110511`.
 

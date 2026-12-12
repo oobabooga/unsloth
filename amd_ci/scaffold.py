@@ -92,6 +92,15 @@ ZOO_UNSLOTH = "unsloth @ git+https://github.com/unslothai/unsloth@main"
 ZOO_ENV = {"UNSLOTH_IS_PRESENT": "1"}
 
 
+# The ROCm torch venv of a custom job comes from lib/host_cache.py: a clone of this machine's pre-built venv for
+# (interpreter, index, spec), built on the first miss with the same two passes the step used to run inline (the
+# torch packages from AMD's index ONLY with --no-deps and pip.conf off, so PyPI's CUDA torch can never win; then
+# their plain dependencies, PyPI allowed, under the pin). lint W108 flags a torch install that bypasses it.
+TORCH_VENV_COMMENT = (
+    "          # ROCm torch venv cloned from this machine's pre-built one (lib/host_cache.py torch-venv; built on a\n"
+    "          # miss: torch from AMD's index ONLY with --no-deps, then its plain dependencies under the pin).\n")
+
+
 def zoo_linux_step(name: str, gate: bool) -> str:
     """The Linux environment step of a zoo PR (`gate`: the gpu job's real gate, with torch)."""
     check = ('          "$PY" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \\\n'
@@ -107,15 +116,11 @@ def zoo_linux_step(name: str, gate: bool) -> str:
         "          # unsloth-zoo PR: no install.sh here. ROCm torch from AMD's gfx1151 index, unsloth from main, the\n"
         "          # zoo PR's head tree; each state's own zoo tree comes first on PYTHONPATH in the differential.\n"
         f"          ROCM_INDEX=\"${{AMD_CI_ROCM_INDEX:-{ZOO_ROCM_INDEX}}}\"\n"
-        "          python3 -m venv \"$AMD_CI_WORK/venv\"\n"
+        + TORCH_VENV_COMMENT +
+        "          python3 \"$GITHUB_WORKSPACE/amd_ci/lib/host_cache.py\" torch-venv --python python3 \\\n"
+        "            --dest \"$AMD_CI_WORK/venv\" --index \"$ROCM_INDEX\" --extra-index https://pypi.org/simple \\\n"
+        "            --spec \"torch torchvision\" --pins-out \"$AMD_CI_WORK/torch_pins.txt\"\n"
         "          PY=\"$AMD_CI_WORK/venv/bin/python\"\n"
-        "          \"$PY\" -m pip install -q --upgrade pip\n"
-        "          # Pass 1: torch from AMD's index ONLY (no pip.conf extra index, --no-deps), so PyPI's CUDA torch\n"
-        "          # can never win; pinned at once. Pass 2: its plain dependencies, PyPI allowed, under the pin.\n"
-        "          PIP_CONFIG_FILE=/dev/null \"$PY\" -m pip install -q --no-deps --index-url \"$ROCM_INDEX\" torch torchvision\n"
-        "          \"$PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/constraints.py\" --out \"$AMD_CI_WORK/torch_pins.txt\"\n"
-        "          \"$PY\" -m pip install -q --index-url \"$ROCM_INDEX\" --extra-index-url https://pypi.org/simple \\\n"
-        "            -c \"$AMD_CI_WORK/torch_pins.txt\" torch torchvision\n"
         + check +
         "          \"$PY\" \"$GITHUB_WORKSPACE/amd_ci/lib/constraints.py\" --out \"$AMD_CI_WORK/constraints.txt\" --github-env\n"
         "          export PIP_CONSTRAINT=\"$AMD_CI_WORK/constraints.txt\" UV_CONSTRAINT=\"$AMD_CI_WORK/constraints.txt\"\n"
@@ -667,22 +672,29 @@ def render(args, branch: str) -> str:
         anchor = '          Add-Content -Path $env:GITHUB_ENV -Value "AMD_CI_PY=$py"\n'
         if anchor not in text:
             raise SystemExit("Windows template has no AMD_CI_PY line in the Test environment step")
-        specs = " ".join(f'"{s}"' for s in args.windows_rocm_torch.split())
-        step = (
+        # The job venv itself comes from the host cache (a clone of the pre-built ROCm torch venv), replacing the
+        # template's plain venv; pytest then installs under the torch pin.
+        venv_lines = ('          & $env:AMD_CI_PY -m venv "$env:AMD_CI_WORK\\venv"\n'
+                      "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+                      '          $py = "$env:AMD_CI_WORK\\venv\\Scripts\\python.exe"\n'
+                      "          & $py -m pip install -q --upgrade pip\n"
+                      "          & $py -m pip install -q pytest pytest-asyncio pytest-timeout\n")
+        if venv_lines not in text:
+            raise SystemExit("Windows template's Test environment step has no venv + pytest lines to replace")
+        text = text.replace(venv_lines, (
             "          # --windows-rocm-torch: ROCm torch from AMD's multi-arch index, then the gate WITH torch.\n"
             "          # The gate exits 1 when HIP / gfx1151 is absent: a box without ROCm torch fails, never skips.\n"
             "          # PyPI as the extra index serves torch's plain dependencies (sympy, filelock, ...); the\n"
             "          # `+rocm` local versions pinned here exist only on AMD's index, so PyPI cannot win torch.\n"
-            "          # Pass 1: the torch packages themselves from AMD's index ONLY (--no-deps), so a newer PyPI\n"
-            "          # torch can never win; pinned at once. Pass 2: their plain dependencies, PyPI allowed, under the pin.\n"
-            f"          & $py -m pip install -q --no-deps --index-url https://repo.amd.com/rocm/whl-multi-arch/ {specs}\n"
+            + TORCH_VENV_COMMENT +
+            "          & $env:AMD_CI_PY \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\host_cache.py\" torch-venv --python $env:AMD_CI_PY `\n"
+            "            --dest \"$env:AMD_CI_WORK\\venv\" --index https://repo.amd.com/rocm/whl-multi-arch/ `\n"
+            f"            --extra-index https://pypi.org/simple --spec \"{args.windows_rocm_torch}\" `\n"
+            "            --pins-out \"$env:AMD_CI_WORK\\torch_pins.txt\"\n"
             "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            "          & $py \"$env:GITHUB_WORKSPACE\\amd_ci\\lib\\constraints.py\" --out \"$env:AMD_CI_WORK\\torch_pins.txt\"\n"
-            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            f"          & $py -m pip install -q --index-url https://repo.amd.com/rocm/whl-multi-arch/ "
-            f"--extra-index-url https://pypi.org/simple -c \"$env:AMD_CI_WORK\\torch_pins.txt\" {specs}\n"
-            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            + windows_torch_tail("required" if zoo else "optional", ZOO_WINDOWS_TAIL if zoo else ""))
+            '          $py = "$env:AMD_CI_WORK\\venv\\Scripts\\python.exe"\n'
+            "          & $py -m pip install -q -c \"$env:AMD_CI_WORK\\torch_pins.txt\" pytest pytest-asyncio pytest-timeout\n"), 1)
+        step = windows_torch_tail("required" if zoo else "optional", ZOO_WINDOWS_TAIL if zoo else "")
         text = text.replace(anchor, step + anchor, 1)
 
     if args.windows_studio:

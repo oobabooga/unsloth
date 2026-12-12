@@ -14,8 +14,10 @@ so sessions pushing at once evict each other's queued measurements. This queue s
              AMD_CI_QUEUE_EXCLUSIVE_LONG_MIN (150) `submit` refuses it unless
              --long: split it (diffusion_bench -p1/-p2), pass a real --est-min, or queue it with --long;
              a long ticket waits behind short ones until it has waited AMD_CI_QUEUE_LONG_DEFER_MIN (240)
-  packed     opt-in (`submit --pack`): waiting single-target exclusive tickets with the same flags,
-             remote and group, each dir still byte-identical to what its manifest scaffolds to, are
+  packed     on by default (`submit --no-pack` opts a ticket out; AMD_CI_QUEUE_AUTOPACK=0 turns it off host
+             wide): waiting single-target exclusive tickets of the same owner and OS with the same flags,
+             remote and group, none `--long`, their --est-min summing to at most the long cap, each dir
+             still byte-identical to what its manifest scaffolds to, are
              folded into ONE branch (one gpu_batch job, one group slot, one verdict per target; the
              first target's dependencies are installed for all) and pushed; only then do the members
              follow that pack ticket to its conclusion
@@ -23,6 +25,12 @@ so sessions pushing at once evict each other's queued measurements. This queue s
              Linux 24 of 28 runners, Windows 14 of 16 (AMD_CI_QUEUE_MAX_SHARED_LINUX / _WINDOWS); a
              ticket counts as many slots as it has jobs on its OS
   evicted    a GPU job cancelled before any of its steps ran goes back to the FRONT of the queue
+  unreachable  another user's tick that cannot read a ticket's dir (a 0700 home) holds that ticket's GPU lane
+             for its owner's tick up to AMD_CI_QUEUE_NOTMINE_HOLD_MIN (30), never pushing the next one past it
+  edited     a workflow edited after submit is re-admitted at push time with submit's rules, keeping its place:
+             pushed when its lane is unchanged, else waiting in its new lane; refused only if submit would refuse it
+  holds      each finished exclusive run's GPU hold is kept per (owner, workflow stem) in queue.json "holds";
+             submit warns (never refuses) when the estimate is over 2x off their median
   failed     a push that fails frees its slot at once; three failures (or a deleted dir) end it
   refused    a dir with nothing to test (no workflow, or a probe / criteria / patch the workflow names
              but the commit lacks) is refused at submit and at push, never pushed as an empty commit
@@ -79,6 +87,9 @@ _BOTH = os.environ.get("AMD_CI_QUEUE_MAX_SHARED")
 MAX_SHARED = {"linux": int(os.environ.get("AMD_CI_QUEUE_MAX_SHARED_LINUX", _BOTH or "24")),
               "windows": int(os.environ.get("AMD_CI_QUEUE_MAX_SHARED_WINDOWS", _BOTH or "14"))}
 PACK_MAX = int(os.environ.get("AMD_CI_QUEUE_PACK_MAX", "4"))
+# Packing is the default for every packable submit (one gpu_batch job: one group slot and one install for up to
+# PACK_MAX targets instead of one each); `submit --no-pack` opts one ticket out, AMD_CI_QUEUE_AUTOPACK=0 all.
+AUTOPACK = os.environ.get("AMD_CI_QUEUE_AUTOPACK", "1") != "0"
 POLL_S = int(os.environ.get("AMD_CI_QUEUE_POLL_S", "120"))
 MAX_ATTEMPTS = int(os.environ.get("AMD_CI_QUEUE_MAX_ATTEMPTS", "20"))
 MAX_PUSH_FAILURES = 3
@@ -433,6 +444,14 @@ _WS_RE = re.compile(r"[/\\]([^/\\]+)[/\\](workspace_[^/\\]+)(?:[/\\]|$)")
 EXCL_LONG_MIN = float(os.environ.get("AMD_CI_QUEUE_EXCLUSIVE_LONG_MIN", "150"))
 LONG_DEFER_S = float(os.environ.get("AMD_CI_QUEUE_LONG_DEFER_MIN", "240")) * 60
 GH_DEFAULT_TIMEOUT_MIN = 360   # GitHub's job timeout when timeout-minutes is unset
+# Another user's tick cannot read a ticket in a 0700 home (NotMine). Skipping it let that tick push the next
+# ticket, past the round robin and long_deferred (12-11: a short ws81 ticket waited 238 min while two --long
+# ones went). Its lane is held this long for its owner's own tick (a live `wait` driver ticks every POLL_S).
+NOTMINE_HOLD_S = float(os.environ.get("AMD_CI_QUEUE_NOTMINE_HOLD_MIN", "30")) * 60
+# Measured exclusive GPU hold per (owner, workflow): the last HOLD_KEEP runs, and the samples a warning needs.
+HOLD_KEEP = 20
+HOLD_MIN_SAMPLES = int(os.environ.get("AMD_CI_QUEUE_HOLD_MIN_SAMPLES", "3"))
+EST_OFF_RATIO = 2.0
 
 
 def gpu_lane_minutes(directory: Path) -> int:
@@ -473,6 +492,60 @@ def owner(t: dict) -> str:
     else its user. One workspace's sweep of multi-hour timing branches is one owner, not N."""
     m = _WS_RE.search(str(t.get("dir") or ""))
     return f"{m.group(1)}/{m.group(2)}" if m else str(t.get("user") or "")
+
+
+def workflow_key(directory: Path) -> str:
+    """The workflow file stem(s) of a branch dir: the second half of the hold ledger's key."""
+    wf = directory / ".github" / "workflows"
+    return ",".join(sorted({p.stem for p in (*wf.glob("*.yml"), *wf.glob("*.yaml"))}))
+
+
+def hold_key(t: dict) -> str | None:
+    return f"{owner(t)}|{t['wf_key']}" if t.get("wf_key") else None
+
+
+def _iso_ts(s) -> float | None:
+    import calendar  # noqa: PLC0415
+    try:
+        return float(calendar.timegm(time.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S")))
+    except (TypeError, ValueError):
+        return None
+
+
+def gpu_hold_minutes(gpu: list[dict]) -> float | None:
+    """Minutes from the first GPU-group job's start to the last one's end, from the run's jobs listing."""
+    starts = [x for x in (_iso_ts(j.get("startedAt")) for j in gpu) if x]
+    ends = [x for x in (_iso_ts(j.get("completedAt")) for j in gpu) if x]
+    if not starts or not ends or max(ends) <= min(starts):
+        return None
+    return (max(ends) - min(starts)) / 60
+
+
+def record_holds(state: dict, tickets: list[dict], now: float | None = None) -> None:
+    """Move each finished exclusive ticket's measured hold (hold_min) into state["holds"] once. Packs are left
+    out: their hold covers several members' work."""
+    now = time.time() if now is None else now
+    holds = state.setdefault("holds", {})
+    for t in tickets:
+        if t.get("hold_min") is None or t.get("hold_recorded") or t.get("members"):
+            continue
+        t["hold_recorded"] = True
+        k = hold_key(t)
+        if k:
+            holds[k] = (holds.get(k) or [])[-(HOLD_KEEP - 1):] + [{"min": round(float(t["hold_min"]), 1), "t": round(now)}]
+
+
+def est_warning(state: dict, key: str | None, est_min: float | None, src: str = "--est-min") -> str | None:
+    """A warning when est_min is more than EST_OFF_RATIO off the median of the key's past holds, else None."""
+    past = [float(x["min"]) for x in (state.get("holds") or {}).get(key or "", []) if isinstance(x, dict)]
+    if est_min is None or len(past) < HOLD_MIN_SAMPLES:
+        return None
+    med = _median(past)
+    if med <= 0 or (est_min <= med * EST_OFF_RATIO and est_min >= med / EST_OFF_RATIO):
+        return None
+    return (f"WARNING: estimate {est_min:.0f} min ({src}) is over {EST_OFF_RATIO:g}x off the median GPU hold "
+            f"{med:.0f} min of the last {len(past)} runs of {key}; pass an --est-min near what it really takes "
+            f"(queued anyway)")
 
 
 def exclusive_order(tickets: list[dict], group: str, now: float | None = None) -> list[dict]:
@@ -544,15 +617,26 @@ def plan(tickets: list[dict], max_shared: int | dict | None = None) -> list[str]
 
 def pack_mates(t: dict, tickets: list[dict], limit: int = PACK_MAX) -> list[dict]:
     """Waiting exclusive tickets to fold into `t`'s push: same pack key (OS, scaffold flags, remote,
-    group: set only by `submit --pack`), same user (the pack dir is made beside their dirs), same
-    remote and GPU group, single target each, oldest first. Pure."""
-    if not t.get("pack_key") or limit < 2:
+    group; unset for a `--no-pack` ticket), same user (the pack dir is made beside their dirs) and owner
+    (user/workspace: the round robin serves owners, so a pack never carries another workspace's work), same
+    OS, remote and GPU group, single target each, never a `--long` ticket, oldest first, and only while the
+    members' --est-min (when given) sum to at most the long cap. Pure."""
+    if not t.get("pack_key") or limit < 2 or t.get("long"):
         return []
     mates = [w for w in tickets if w is not t and w["state"] == "waiting" and w["mode"] == "exclusive"
              and w.get("pack_key") == t["pack_key"] and w.get("user") == t.get("user") and not w.get("members")
+             and owner(w) == owner(t) and w.get("os") == t.get("os") and not w.get("long")
              and w.get("remote", REMOTE) == t.get("remote", REMOTE) and _group(w) == _group(t)]
     mates.sort(key = lambda w: (w.get("priority", 0), w["created"]))
-    return mates[:limit - 1]
+    out, total = [], float(t.get("est_min") or 0)
+    for w in mates:
+        if len(out) >= limit - 1:
+            break
+        if total + float(w.get("est_min") or 0) > EXCL_LONG_MIN:
+            continue
+        total += float(w.get("est_min") or 0)
+        out.append(w)
+    return out
 
 
 CANCEL_GRACE_S = max(60, 3 * POLL_S)
@@ -594,8 +678,10 @@ def apply_run(ticket: dict, run: dict | None, gpu_steps_ran: bool | None, jobs: 
             ticket["state"], ticket["conclusion"] = "done", run.get("conclusion")
             if ticket.get("members") and jobs:
                 ticket["member_conclusions"] = member_conclusions(ticket, jobs)
+            _note_hold(ticket, gpu)
         elif _all_gpu_jobs_started(ticket, gpu):
             ticket["state"] = "running"
+            ticket.setdefault("gpu_started_at", time.time())
         return
     if run.get("status") in ("in_progress",):
         # An exclusive ticket keeps its reservation until a jobs listing shows every GPU job started:
@@ -603,11 +689,27 @@ def apply_run(ticket: dict, run: dict | None, gpu_steps_ran: bool | None, jobs: 
         # workflow-level group is left as a whole: the run in progress has it.
         if ticket.get("mode") != "exclusive" or ticket.get("group_scope") == "workflow":
             ticket["state"] = "running"
+            if ticket.get("mode") == "exclusive":
+                ticket.setdefault("gpu_started_at", time.time())
     elif run.get("status") == "completed":
         if run.get("conclusion") == "cancelled" and gpu_steps_ran is False and ticket["state"] == "pushed":
             _requeue(ticket)
         else:
             ticket["state"], ticket["conclusion"] = "done", run.get("conclusion")
+            if ticket.get("mode") == "exclusive":
+                _note_hold(ticket, [])
+
+
+def _note_hold(ticket: dict, gpu: list[dict]) -> None:
+    """hold_min on a finished exclusive ticket whose GPU work ran: the jobs' own timestamps, else the time
+    since a tick first saw it running. A cancelled run is left out (a user's cancel says nothing of its length)."""
+    if ticket.get("conclusion") == "cancelled" or ticket.get("hold_min") is not None:
+        return
+    m = gpu_hold_minutes(gpu)
+    if m is None and ticket.get("gpu_started_at"):
+        m = (time.time() - float(ticket["gpu_started_at"])) / 60
+    if m is not None and m > 0:
+        ticket["hold_min"] = round(m, 1)
 
 
 def member_conclusions(pack: dict, jobs: list[dict]) -> dict[str, str]:
@@ -781,6 +883,39 @@ def check_dir(d: Path) -> str | None:
     return nothing_to_test(files, [p.read_text(encoding = "utf-8") for p in wfs])
 
 
+def readmit(ticket: dict, d: Path) -> tuple[str | None, bool]:
+    """Re-run submit's admission on a workflow edited after it was queued: (why it is refused, None when it is
+    admitted; whether its lane changed). Admitted, the ticket takes the new traits in place, keeping `created`
+    and so its place: same lane (mode, OS, group, scope, slots) and it is pushed now, else it waits in its new
+    lane with its original age."""
+    try:
+        why = check_dir(d)
+        if why:
+            return why, False
+        mode, osn = workflow_traits(d)
+        group = workflow_group(d) if mode == "exclusive" else None
+        scope = "workflow" if any(sc == "workflow" for _, sc in group_scopes(d)) else ("job" if group else None)
+        by_os = slots_by_os(d, osn)
+        gpu_jobs = group_jobs(d)
+        est = ticket.get("est_min")
+        if mode == "exclusive" and ticket.get("est_src") == "timeout" and not (d / "amd_ci_batch.json").is_file():
+            est = float(gpu_lane_minutes(d))
+            if est > EXCL_LONG_MIN and not ticket.get("long_ok"):
+                return (f"the edited workflow may hold the GPU lane {est:.0f} min, over "
+                        f"AMD_CI_QUEUE_EXCLUSIVE_LONG_MIN={EXCL_LONG_MIN:g}, and it was not submitted with --long"), False
+    except SystemExit as e:
+        return str(e), False
+    moved = (mode, osn, group, scope, by_os) != (ticket.get("mode"), ticket.get("os"), ticket.get("group"),
+                                                 ticket.get("group_scope"), _slot_counts(ticket))
+    ticket.update(mode = mode, os = osn, group = group, group_scope = scope, slots_by_os = by_os,
+                  slots = by_os.get(osn, 1), gpu_jobs = gpu_jobs)
+    if est is not None and mode == "exclusive":
+        ticket.update(est_min = est, long = est > EXCL_LONG_MIN)
+    if moved:
+        ticket["pack_key"] = None
+    return None, moved
+
+
 class NotMine(Exception):
     """The ticket's branch dir is another user's and not reachable from this one (a 0700 home)."""
 
@@ -823,8 +958,19 @@ def push(ticket: dict) -> bool:
                                         timeout = 120).stdout for f in wf_files}
             if workflow_digest(wf_now) != expected:
                 # Admission (exclusive or shared, its GPU job names, its slots) was decided on the workflow as
-                # submitted; an edited one could be a grouped matrix the queue would have refused.
-                return _push_refused(ticket, f"{d}: the workflow changed after it was queued; resubmit it")
+                # submitted; an edited one could be a grouped matrix the queue would have refused. So admission
+                # is decided again on the edit (readmit), in place: refused only when submit would refuse it.
+                why, moved = readmit(ticket, d)
+                if why:
+                    return _push_refused(ticket, f"{d}: the workflow changed after it was queued and the edit "
+                                                 f"would not be admitted ({why}); fix it and resubmit")
+                ticket["workflow_digest"] = workflow_digest(wf_now)
+                ticket["readmitted"] = ticket.get("readmitted", 0) + 1
+                if moved:
+                    print(f"{ticket['branch']}: the workflow changed after it was queued; re-admitted in place as "
+                          f"{ticket['mode']} {ticket['os']}, waiting in that lane with its original age")
+                    return False
+                print(f"{ticket['branch']}: the workflow changed after it was queued; re-admitted (same lane), pushing")
         if staged or not has_head:
             c = subprocess.run(git + ["commit", "-q", "-m", f"AMD CI {ticket['branch']}"], capture_output = True,
                                text = True, errors = "replace", timeout = 120)
@@ -868,6 +1014,7 @@ def push(ticket: dict) -> bool:
         else:
             return _push_failed(ticket, err)
     ticket["pushes"] = ticket.get("pushes", 0) + 1
+    ticket.pop("unreachable_since", None)
     ticket["state"], ticket["pushed_at"] = "pushed", time.time()
     ticket.pop("last_error", None)   # resolved: `status` must not keep showing an earlier failed push
     print(f"{time.strftime('%H:%M')} pushed {ticket['branch']} ({ticket['mode']}, {ticket['os']})")
@@ -988,7 +1135,9 @@ def make_pack(members: list[dict]) -> dict | None:
             "slots": 1, "state": "waiting", "created": min(m["created"] for m in members),
             "priority": min(m.get("priority", 0) for m in members), "gpu_jobs": gpu_jobs,
             "workflow_digest": dir_workflow_digest(out),
-            "user": members[0].get("user"), "attempts": 0, "members": [m["id"] for m in members]}
+            "user": members[0].get("user"), "attempts": 0, "members": [m["id"] for m in members],
+            **({"est_min": sum(float(m.get("est_min") or 0) for m in members)}
+               if any(m.get("est_min") for m in members) else {})}
 
 
 def sync_packed(tickets: list[dict]) -> None:
@@ -1059,12 +1208,29 @@ def dispatch(tickets: list[dict], max_shared: int | dict | None = None, push_fn 
             try:
                 ok = push_fn(by_id[tid])
             except NotMine:
-                ok = False   # skipped this pass, not counted against it: the next waiter goes instead
+                ok = False   # skipped this pass, not counted against it
+                hold_lane(by_id[tid], tickets, failed)
             if not ok:
                 failed.add(tid)
                 retry = True
         if not retry:
             break
+
+
+def hold_lane(t: dict, tickets: list[dict], failed: set[str], now: float | None = None) -> bool:
+    """`t` is another user's ticket this tick cannot reach. An exclusive one keeps its GPU lane for its owner's
+    tick for NOTMINE_HOLD_S after the first miss: every waiting exclusive ticket of that group sits out this pass
+    (added to `failed`), so this tick never pushes past the round robin / long_deferred head. After that (its
+    owner's driver is gone) it is skipped and the next waiter goes. A shared ticket is just skipped. True when held."""
+    now = time.time() if now is None else now
+    first = float(t.setdefault("unreachable_since", now))
+    if t.get("mode") != "exclusive" or now - first >= NOTMINE_HOLD_S:
+        return False
+    g = _group(t)
+    failed.update(w["id"] for w in tickets if w["state"] == "waiting" and w.get("mode") == "exclusive" and _group(w) == g)
+    print(f"{t.get('branch', t['id'])} ({owner(t)}) heads lane {g} but its dir is not reachable from this user; holding the lane "
+          f"for its owner's tick ({(now - first) / 60:.0f} of {NOTMINE_HOLD_S / 60:g} min)")
+    return True
 
 
 def expire(tickets: list[dict], now: float | None = None) -> list[str]:
@@ -1156,6 +1322,7 @@ def tick(max_shared: int | dict | None = None, probe = None) -> None:
 
 def _save(tickets: list[dict]) -> None:
     with locked_state() as state:
+        record_holds(state, tickets)
         mine_ids = {t["id"] for t in tickets}
         state["tickets"] = tickets + [t for t in state["tickets"] if t["id"] not in mine_ids]
         # A `cancel` that landed while this tick held its copy wins over the copy.
@@ -1203,7 +1370,7 @@ def cmd_submit(a) -> int:
     tid = uuid.uuid4().hex[:10]
     spec, pack_key = None, None
     mf = d / "amd_ci_batch.json"
-    if mf.is_file() and a.pack:
+    if mf.is_file() and a.pack and AUTOPACK:
         try:
             spec = json.loads(mf.read_text(encoding = "utf-8"))
         except ValueError:
@@ -1220,6 +1387,14 @@ def cmd_submit(a) -> int:
         else:
             est_min, src = None, ""
         long_t = est_min is not None and est_min > EXCL_LONG_MIN
+        try:
+            with locked_state() as state:
+                warn = est_warning(state, hold_key({"dir": str(d), "user": getpass.getuser(),
+                                                    "wf_key": workflow_key(d)}), est_min, src)
+        except QueueUnavailable:
+            warn = None
+        if warn:
+            print(f"{a.branch}: {warn}", file = sys.stderr)
         if long_t and not getattr(a, "long", False):
             print(f"REFUSED {a.branch}: this exclusive branch may hold the single GPU lane {est_min:.0f} min "
                   f"({src}), over "
@@ -1241,7 +1416,10 @@ def cmd_submit(a) -> int:
                                  "slots_by_os": by_os, "state": "waiting", "created": time.time(),
                                  "gpu_jobs": gpu_jobs, "spec": spec, "pack_key": pack_key,
                                  "workflow_digest": dir_workflow_digest(d),
-                                 **({"est_min": est_min, "long": long_t} if est_min is not None else {}),
+                                 **({"est_min": est_min, "long": long_t,
+                                     "est_src": "flag" if src == "--est-min" else "timeout"}
+                                    if est_min is not None else {}),
+                                 "long_ok": bool(getattr(a, "long", False)), "wf_key": workflow_key(d),
                                  "user": getpass.getuser(), "attempts": 0})
     except QueueUnavailable as e:
         print(f"NOT QUEUED {a.branch}: {e}. Nothing was pushed; fix the queue dir (or set AMD_CI_QUEUE_DIR) "
@@ -1695,11 +1873,14 @@ def main() -> int:
     s.add_argument("--long", action = "store_true",
                    help = f"exclusive: accept a run over {EXCL_LONG_MIN:g} min; it waits behind short tickets "
                           f"for up to {LONG_DEFER_S / 60:g} min")
-    s.add_argument("--pack", action = "store_true",
-                   help = "allow this single-target exclusive ticket to be folded with other --pack tickets of the "
-                          "same flags into one gpu_batch branch. It then shares the FIRST target's installed "
+    s.add_argument("--pack", dest = "pack", action = "store_true", default = True,
+                   help = "the default (kept for old command lines): this single-target exclusive ticket may be "
+                          "folded with other waiting tickets of the same owner, OS and flags into one gpu_batch "
+                          "branch (one group slot, one install). It then shares the FIRST target's installed "
                           "dependencies; packing happens only when every member's dir is still exactly what its "
                           "manifest scaffolds to")
+    s.add_argument("--no-pack", dest = "pack", action = "store_false",
+                   help = "never fold this ticket into a pack (it runs alone, on its own install)")
     w = sub.add_parser("wait", help = "block on a queued ticket (ticking meanwhile) until it is pushed or done")
     w.add_argument("ticket", help = "ticket id (or a 4+ character prefix) or branch")
     w.add_argument("--until", choices = ("pushed", "done"), default = "done")
