@@ -36,6 +36,8 @@ def test_scenario(tmp_path, _moe_cache_host, monkeypatch, avail_gib):
     if WIN:
         # Windows ROCm: the pin past the share cap is Linux-only, so the pin is refused.
         monkeypatch.setattr(LlamaCppBackend, "_pinned_load_mode_keeps", lambda self, *a, **k: False)
+    if os.environ.get("SCEN_HIP_COPY") == "1":
+        monkeypatch.setattr(lc, "_rocm_copies_mapped_experts", lambda: True, raising=False)
     monkeypatch.setattr(LlamaCppBackend, "_total_system_memory_mib", staticmethod(lambda: TOTAL_MIB))
     _rocm_without_torch(monkeypatch, "hip_lib")
     monkeypatch.setattr(lc, "_llama_lib_reuses_pageable_moe_cache", lambda *a, **k: True, raising=False)
@@ -46,8 +48,8 @@ def test_scenario(tmp_path, _moe_cache_host, monkeypatch, avail_gib):
     monkeypatch.setattr(lc.logger, "info", lambda msg, *a, **kw: lines.append(msg % a if a else str(msg)))
     fits_calls = []
     real_fits = LlamaCppBackend._rocm_expert_copy_fits
-    def fits(self, peak, experts):
-        r = real_fits(self, peak, experts)
+    def fits(self, peak, experts, *a):
+        r = real_fits(self, peak, experts, *a)
         fits_calls.append(dict(peak_gib=round(peak / GIB, 2), experts_gib=round(experts / GIB, 2), fits=r))
         return r
     monkeypatch.setattr(LlamaCppBackend, "_rocm_expert_copy_fits", fits)
