@@ -146,20 +146,29 @@ try:
     rec["report_after_load"] = race.report()
     rec["zero_tail"] = bool(getattr(rdna, "_ZERO_TAIL", False))
     rec["has_zero_tail"] = hasattr(rdna, "_ZERO_TAIL")
+    zt_calls = {"on": 0, "off": 0}
+    if hasattr(rdna, "zero_tail"):
+        real_zt = rdna.zero_tail
+
+        def zt_count(cfg):
+            got = real_zt(cfg)
+            zt_calls["on" if got else "off"] += 1
+            return got
+
+        rdna.zero_tail = zt_count
+    rec["zt_calls"] = zt_calls
     # step clock: a synchronized timestamp after every scheduler.step (same cost in every arm)
     stamps: list = []
-    pipe = b._pipe
-    sched_cls = type(pipe.scheduler)
-    real_step = sched_cls.step
+    import core.inference.diffusion as dmod
+    real_cfs = dmod.cross_forward_step
 
-    def step_timed(self, *args, **kw):
-        res_ = real_step(self, *args, **kw)
+    def cfs_timed(pipe_, step_index, *args, **kw):
         torch.cuda.synchronize()
         stamps.append(time.perf_counter())
-        return res_
+        return real_cfs(pipe_, step_index, *args, **kw)
 
-    sched_cls.step = step_timed
-    rec["scheduler"] = sched_cls.__name__
+    dmod.cross_forward_step = cfs_timed
+    rec["scheduler"] = "callback_on_step_end clock (cross_forward_step)"
     rec["rdna_state"] = rdna.state()
     ri = 0
     for step in a.plan.split(","):

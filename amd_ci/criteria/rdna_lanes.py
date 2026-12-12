@@ -38,7 +38,9 @@ def gates(obs: dict) -> list:
         bad = [k for k, r in runs.items() if not r.get("ok")]
         out.append(("every e2e process ok", not bad and len(runs) >= 4, ",".join(bad) or str(len(runs))))
         out.append(("base arm has no ZERO_TAIL", all(not r.get("has_zero_tail") for r in _runs(head, "r_base")), ""))
-        out.append(("head arm engaged ZERO_TAIL", all(r.get("zero_tail") for r in _runs(head, "r_head")), ""))
+        out.append(("head arm engaged ZERO_TAIL", all(r.get("zero_tail") and (r.get("zt_calls") or {}).get("on", 0) > 0
+                                                       for r in _runs(head, "r_head")),
+                    str([r.get("zt_calls") for r in _runs(head, "r_head")])))
         rep = lambda r: r.get("report") or {}  # noqa: E731
         out.append(("native RDNA int8 path ran", all(rep(r).get("today_calls", 0) + rep(r).get("tile_calls", 0) > 0
                                                      for r in runs.values()), ""))
