@@ -1,0 +1,340 @@
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 04a0908075..577c61c5ea 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -75,6 +75,16 @@ _OVERRIDES = _tile_overrides(os.environ.get(RDNA_TILES_ENV))
+ # Discarded M / N lanes read index 0 (a select) instead of a remainder; stores keep the original offsets and mask.
+ # Only on the tile where it measured faster on gfx1151 (64x64 and long-K 128x128 were slower).
+ ZERO_TAIL_ENV = "UNSLOTH_NATIVE_INT8_RDNA_ZERO_TAIL"
++_FULL_N = os.environ.get("UNSLOTH_RDNA_MM_FULL_N", "").strip() == "1"
++# Complete column tiles only. The remaining 128-wide race tile spills on gfx1151 with this path.
++_FULL_N_TILES = frozenset({
++    (64, 128, 128, 8, 4, 2),
++    (128, 128, 128, 8, 8, 2),
++    (128, 128, 128, 8, 4, 1),
++    (64, 128, 128, 8, 4, 1),
++    (64, 128, 128, 4, 8, 2),
++    (64, 128, 128, 2, 8, 2),
++})
+ _ZERO_TAIL_TILES = frozenset({(64, 128, 128, 8, 4, 2)})
+ _ZERO_TAIL = os.environ.get(ZERO_TAIL_ENV, "").strip() != "0"
+ _CFG.update(_OVERRIDES)
+@@ -265,6 +275,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         BLOCK_N: tl.constexpr,
+         BLOCK_K: tl.constexpr,
+         GROUP_M: tl.constexpr,
++        FULL_N: tl.constexpr = False,
+     ):
+         pid = tl.program_id(0)
+         num_pid_m = tl.cdiv(M, BLOCK_M)
+@@ -279,9 +290,13 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+         if ZERO_TAIL:
+             rm = tl.where(offs_m < M, offs_m, 0)
+-            rn = tl.where(offs_n < N, offs_n, 0)
+         else:
+             rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)
++        if FULL_N:
++            rn = offs_n
++        elif ZERO_TAIL:
++            rn = tl.where(offs_n < N, offs_n, 0)
++        else:
+             rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)
+         offs_k = tl.arange(0, BLOCK_K)
+         a_ptrs = a_ptr + rm[:, None] * K + offs_k[None, :]
+@@ -306,7 +321,9 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         if HAS_BIAS:
+             y = y + tl.load(b_ptr + rn).to(tl.float32)[None, :]
+         c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++        mask = offs_m[:, None] < M
++        if not FULL_N:
++            mask = mask & (offs_n[None, :] < N)
+         tl.store(c_ptrs, y.to(c_ptr.dtype.element_ty), mask = mask)
+ 
+     return types.SimpleNamespace(
+@@ -662,6 +679,7 @@ def _launch_tile(cfg, xq, xs, wq, ws, bias, out, m, n, k) -> None:
+             HAS_BIAS = bias is not None,
+             EVEN_K = k % bk == 0,
+             ZERO_TAIL = zero_tail(cfg),
++            FULL_N = _FULL_N and n % bn == 0 and tuple(cfg) in _FULL_N_TILES,
+             BLOCK_M = bm,
+             BLOCK_N = bn,
+             BLOCK_K = bk,
+@@ -809,10 +827,12 @@ def _probe(device: Any) -> Optional[str]:
+         ):
+             x = (torch.randn(rows, k, generator = gen) * 3).to(dtype).to(device)
+             x[3] = 0  # an all-zero row keeps the 1e-12 floor
+-            wq = torch.randint(-127, 128, (48, k), generator = gen, dtype = torch.int8).to(device)
++            # Exercise both full 128-column tiles and the original 48-column tail at short and long K.
++            n = 128 if _FULL_N and rows == 1040 and k in (3072, 12288) else 48
++            wq = torch.randint(-127, 128, (n, k), generator = gen, dtype = torch.int8).to(device)
+             _STATE["broken"] = None
+-            ws = (torch.rand(48, generator = gen) * 1e-2 + 1e-4).to(device)
+-            bias = torch.randn(48, generator = gen).to(dtype).to(device)
++            ws = (torch.rand(n, generator = gen) * 1e-2 + 1e-4).to(device)
++            bias = torch.randn(n, generator = gen).to(dtype).to(device)
+             q, s = ops.rotq(x, group)
+             if _rotq_fast_on(x.device) and _rotq_fast_tile(k, group) is not None:
+                 # The packed kernel must give rotq_rows' bytes: a card where it does not keeps rotq_rows.
+@@ -949,6 +969,8 @@ def prepare(device: Any = None) -> bool:
+                 for m, k in ((1, 1), (1024, _SHORT_K), (1024, _SHORT_K + 1))
+             ):
+                 slot += ":zero_tail"
++            if _FULL_N:
++                slot += ":full_n"
+             stored = _stored_parity(key, slot)
+             if stored is not None:
+                 why = stored[0]
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 047d2c1b8a..8ec5303d30 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -167,10 +167,13 @@ _ZERO_TAIL_SUFFIX = "|zero_tail"
+ 
+ def _skey(key: tuple, today_cfg: tuple) -> str:
+     """Store key; today's tile is part of it (``UNSLOTH_NATIVE_INT8_RDNA_TILES`` can move it)."""
+-    from .diffusion_native_w8a8_rdna import zero_tail
++    from .diffusion_native_w8a8_rdna import _FULL_N, zero_tail
+ 
+     _, n, k, bucket, dtype, bias = key
+     suffix = _ZERO_TAIL_SUFFIX if zero_tail(today_cfg) else ""
++    # A 128-column challenger can change even when today's tile is narrower.
++    if _FULL_N and n % 128 == 0:
++        suffix += "|full_n"
+     return f"{n}x{k}|m{bucket}|{dtype}|bias{int(bias)}|today{'x'.join(map(str, today_cfg))}{suffix}"
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+index eb85895031..a03e19cd4f 100644
+--- a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+@@ -32,6 +32,35 @@ def test_tile_plan_whole_rows_per_program(shipped_rotq):
+     assert rdna._rotq_tile(3000, 256) is None
+ 
+ 
++def test_rdna_full_n_launch_and_race_key(monkeypatch):
++    import contextlib
++    from core.inference import diffusion_rdna_int8_tile_race as race
++
++    calls = []
++
++    class Kernel:
++        def __getitem__(self, grid):
++            return lambda *args, **kw: calls.append(kw.get("FULL_N", False))
++
++    fake = types.SimpleNamespace(
++        w8a8_mm = Kernel(), triton = types.SimpleNamespace(cdiv = lambda m, n: -(-m // n))
++    )
++    monkeypatch.setattr(rdna, "_kernels", lambda: fake)
++    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
++    cfg = (128, 128, 128, 8, 4, 1)
++    key = (0, 4096, 4096, 4096, "torch.bfloat16", False)
++    keys = []
++    for active in (False, True):
++        monkeypatch.setattr(rdna, "_FULL_N", active, raising = False)
++        keys.append(race._skey(key, cfg))
++        for n in (48, 4096, 12288, 24576, 4112):
++            rdna._launch_tile(cfg, torch.empty(0), None, None, None, None, None, 4301, n, 4096)
++    for tile in ((128, 128, 128, 4, 4, 2), (64, 64, 64, 8, 4, 2), (64, 128, 128, 4, 8, 2)):
++        rdna._launch_tile(tile, torch.empty(0), None, None, None, None, None, 4301, 4096, 4096)
++    assert calls == [False] * 5 + [False, True, True, True, False] + [False, False, True]
++    assert keys[0] != keys[1]
++
++
+ def test_shape_supported_needs_aligned_features():
+     assert rdna.shape_supported(3072, 3072, 256)
+     assert not rdna.shape_supported(3072, 3000, 256)
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+index 6204dc49d2..03b642910e 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+@@ -24,6 +24,8 @@ BACKEND = Path(__file__).resolve().parents[1]
+ TODAY = (128, 128, 128, 8, 8, 2)
+ FAST, SLOW = race.RACE_TILES[0], race.RACE_TILES[1]
+ KEY = "256x512|m4096|torch.bfloat16|bias0|today128x128x128x8x8x2"
++if rdna._FULL_N:
++    KEY += "|full_n"
+ 
+ 
+ class _Store:
+@@ -502,4 +504,5 @@ def test_shipped_preraced_keys_name_todays_gfx1151_tile():
+         cfg = rdna._mm_cfg(int(mb[1:]), k, "gfx1151")
+         live = race._skey((0, n, k, int(mb[1:]), "torch.bfloat16", False), cfg)
+         # the short-K tile runs with redirected lanes by default; _preraced_today matches without that suffix
+-        assert live.removesuffix("|zero_tail") == skey
++        assert live.endswith("|full_n") == rdna._FULL_N
++        assert live.removesuffix("|full_n").removesuffix("|zero_tail") == skey
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+index e00fb57979..63e36779e9 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+@@ -19,11 +19,14 @@ torch = pytest.importorskip("torch")
+ 
+ import core.inference.diffusion_cuda_graph as cuda_graph
+ import core.inference.diffusion_int8_cutlass_defer as defer
++import core.inference.diffusion_native_w8a8_rdna as rdna
+ import core.inference.diffusion_rdna_int8_tile_race as race
+ 
+ TODAY = (128, 128, 128, 8, 8, 2)
+ FAST, SLOW = race.RACE_TILES[0], race.RACE_TILES[1]
+ KEY = "256x512|m4096|torch.bfloat16|bias0|today128x128x128x8x8x2"
++if rdna._FULL_N:
++    KEY += "|full_n"
+ IKEY = "cuda:0|" + KEY
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_rdna_rotq_packed.py b/studio/backend/tests/test_diffusion_rdna_rotq_packed.py
+index d232663eeb..28a0dac13e 100644
+--- a/studio/backend/tests/test_diffusion_rdna_rotq_packed.py
++++ b/studio/backend/tests/test_diffusion_rdna_rotq_packed.py
+@@ -376,7 +376,8 @@ def test_kill_switch_probe_verdict_is_not_read_with_the_packed_kernel_on(monkeyp
+     store: dict = {}
+     monkeypatch.setenv(rdna.ROTQ_FAST_ENV, "0")
+     assert _prepare_card(monkeypatch, store, lambda key: None) is True
+-    assert list(store) == [("cuda:0", "parity:gfx1151:rotq_rows:zero_tail")]
++    expected = "parity:gfx1151:rotq_rows:zero_tail" + (":full_n" if rdna._FULL_N else "")
++    assert list(store) == [("cuda:0", expected)]
+     monkeypatch.delenv(rdna.ROTQ_FAST_ENV)
+     monkeypatch.setitem(rdna._STATE, "devices", {})
+     probed = []
+diff --git a/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py b/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
+index e0983159a9..8c3eff71ba 100644
+--- a/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
++++ b/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
+@@ -148,6 +148,7 @@ def test_zero_tail_env(raw, on, tmp_path):
+ 
+ 
+ def test_zero_tail_has_its_own_store_key(monkeypatch):
++    monkeypatch.setattr(rdna, "_FULL_N", False)
+     key = (0, 3072, 3072, 4096, "torch.bfloat16", False)
+     today = (64, 128, 128, 8, 4, 2)
+     monkeypatch.setattr(rdna, "_ZERO_TAIL", False)
+@@ -165,7 +166,10 @@ def test_preraced_today_holds_with_zero_tail(monkeypatch):
+     monkeypatch.setattr(rdna, "_ZERO_TAIL", True)
+     key = (0, 3072, 3072, 4096, "torch.bfloat16", False)
+     skey = race._skey(key, (64, 128, 128, 8, 4, 2))
+-    assert skey.endswith("|zero_tail") and race._preraced_today(0, skey)
++    if rdna._FULL_N:
++        assert skey.endswith("|zero_tail|full_n") and not race._preraced_today(0, skey)
++    else:
++        assert skey.endswith("|zero_tail") and race._preraced_today(0, skey)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -203,7 +207,7 @@ def test_parity_slot_marks_only_arches_running_the_tile(monkeypatch, arch, zero_
+     monkeypatch.delenv(rdna.ROTQ_FAST_ENV, raising = False)
+     monkeypatch.setitem(rdna._STATE, "devices", {})
+     assert rdna.prepare(torch.device("cuda", 0)) is True
+-    assert list(store) == [("cuda:0", slot)]
++    assert list(store) == [("cuda:0", slot + (":full_n" if rdna._FULL_N else ""))]
+ 
+ 
+ def test_this_suite_imports_its_own_tree():
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index 954ea9e169..68231ceaaf 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -144,6 +144,7 @@ KERNEL_CONFIGS: dict = {
+     },
+ }
+ # ROCm runs the Triton kernel: block shape and P.V mode per gfx arch and head dim; a missing arch keeps native.
++RDNA_INLINE_TAIL = os.environ.get("UNSLOTH_RDNA_ATTN_INLINE_TAIL", "").strip() == "1"
+ ROCM_KERNEL_CONFIGS: dict = {
+     "gfx1151": {
+         128: {
+@@ -249,6 +250,7 @@ def _library_versions() -> dict:
+         "native_p": native_p_enabled(),
+         # a verdict stored with the block V^T check off holds no ``vblk_equal``: switching it on re-checks
+         "vblk": vblk_enabled(),
++        "rdna_inline_tail": RDNA_INLINE_TAIL,
+     }
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_triton.py b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+index e66573f746..a5dfcdb4a0 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_triton.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+@@ -753,6 +753,7 @@ if triton is not None:
+         ACC_IN_DOT: tl.constexpr,
+         PREFETCH_FIX: tl.constexpr,  # cache key only: compiled with the sm_8x 8-bit prefetch fix
+         V_BLK: tl.constexpr = 0,
++        INLINE_TAIL: tl.constexpr = False,
+     ):
+         # PV_MODE 0: 16-bit P.V, V read from the strided input; 1: 16-bit P.V, V from a heads-major padded copy;
+         # 2: INT8 P.V, P as 0..127 relative to each (row, key tile) maximum, V centred / gained, one scale per tile;
+@@ -781,7 +782,9 @@ if triton is not None:
+         m_i = tl.full([BM], -float("inf"), tl.float32)
+         l_i = tl.zeros([BM], tl.float32)
+         acc = tl.zeros([BM, D], tl.float32)
+-        n_full = sk // BN
++        # The transposed half V and quantized K operands are padded. A single masked loop keeps
++        # the compiler from emitting a second copy of both matrix products for the last few keys.
++        n_full = tl.cdiv(sk, BN) if INLINE_TAIL else sk // BN
+         for t in range(0, n_full):
+             acc, l_i, m_i = _attn_tile(
+                 acc,
+@@ -817,10 +820,10 @@ if triton is not None:
+                 K_TILE,
+                 PV_MODE,
+                 ACC_IN_DOT,
+-                False,
++                INLINE_TAIL,
+                 V_BLK,
+             )
+-        if not EVEN_K:
++        if not EVEN_K and not INLINE_TAIL:
+             acc, l_i, m_i = _attn_tile(
+                 acc,
+                 l_i,
+@@ -939,6 +942,8 @@ def _strides(x: Any) -> tuple:
+ def _make_plan(
+     q: Any, k: Any, v: Any, config: dict, pv: Optional[str], scale: Optional[float]
+ ) -> dict:
++    from .diffusion_int8_attention import RDNA_INLINE_TAIL
++
+     config = select_config(config, int(k.shape[1]))
+     pv = pv or config.get("pv", "int8")
+     if pv not in PV_MODES:
+@@ -1012,6 +1017,10 @@ def _make_plan(
+             "K_TILE": k_tile,
+             "PV_MODE": mode,
+             "EVEN_K": Sk % bn == 0,
++            "INLINE_TAIL": bool(
++                RDNA_INLINE_TAIL and Sk % bn and Sk < 8000 and (bm, bn, D) == (64, 32, 128)
++                and k_tile and pv == "f16_t" and not v_blk and _rocm_build()
++            ),
+             "ACC_IN_DOT": bool(config.get("acc_in_dot", False)),
+             "PREFETCH_FIX": prefetch_fix(),
+             "V_BLK": int(v_blk),
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rocm.py b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+index 5c029392db..33539372a8 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rocm.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+@@ -110,6 +110,26 @@ def _fake_dit(head_dims = (128, 128, 64, 96)):
+     return dit
+ 
+ 
++def test_rdna_inline_tail_only_for_ragged_short_tiles(monkeypatch):
++    from core.inference import diffusion_int8_attention_triton as tr
++
++    monkeypatch.setattr(I, "RDNA_INLINE_TAIL", True, raising = False)
++    monkeypatch.setattr(tr, "_rocm_build", lambda: True)
++
++    def inline(n, pv = None):
++        x = torch.empty(1, n, 2, 128, device = "meta")
++        plan = tr._make_plan(x, x, x, I.rocm_kernel_config("gfx1151", 128), pv, None)
++        return plan["attn_meta"].get("INLINE_TAIL", False)
++
++    assert inline(4301) and inline(1000)
++    assert not inline(4160) and not inline(8100) and not inline(4301, "half_strided")
++    monkeypatch.setattr(tr, "_rocm_build", lambda: False)
++    assert not inline(4301)
++    monkeypatch.setattr(tr, "_rocm_build", lambda: True)
++    monkeypatch.setattr(I, "RDNA_INLINE_TAIL", False)
++    assert not inline(4301)
++
++
+ def test_rocm_config_is_keyed_by_measured_gfx_arch(monkeypatch):
+     _fake_rocm(monkeypatch)
+     assert I.device_config(0, 128) == I.ROCM_KERNEL_CONFIGS["gfx1151"][128]
