@@ -65,6 +65,25 @@ try:
 
     res["blas_start"] = str(torch.backends.cuda.preferred_blas_library())
     res["gemm_start"] = gemm_suite(); save()
+
+    def bias_suite():
+        out = {}
+        for name, M, K, N, lay in SH:
+            if lay == "tn":
+                continue
+            x = torch.randn(M, K, device = dev, dtype = bf)
+            w = torch.randn(N, K, device = dev, dtype = bf) if lay == "nt" else torch.randn(K, N, device = dev, dtype = bf)
+            wt = w.t() if lay == "nt" else w
+            z = torch.zeros(N, device = dev, dtype = bf)
+            o = torch.empty(M, N, device = dev, dtype = bf)
+            ref = torch.mm(x, wt)
+            torch.addmm(z, x, wt, out = o)
+            err = (o.float() - ref.float()).abs().max().item()
+            ms = tm(lambda: torch.addmm(z, x, wt, out = o))
+            out[name] = {"ms": round(ms, 4), "maxdiff_vs_mm": err}
+        out["sum_ms"] = round(sum(v["ms"] for v in out.values()), 3)
+        return out
+    res["gemm_zero_bias"] = bias_suite(); save()
     # Runtime setter: flip to the other library and read it back
     other = "cublas" if "lt" in res["blas_start"].lower() else "cublaslt"
     try:

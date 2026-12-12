@@ -16,6 +16,8 @@ ap.add_argument("--optim", default = "adamw_8bit")
 ap.add_argument("--packing", action = "store_true")
 ap.add_argument("--host-grow-gb", type = float, default = 0.0)
 ap.add_argument("--grow-at", type = int, default = 6)
+ap.add_argument("--full-ft", action = "store_true")
+ap.add_argument("--load-4bit", action = "store_true")
 ap.add_argument("--markers", type = int, default = 0, help = "record host/GPU marker pairs on the last N steps")
 a = ap.parse_args()
 res = {"stage": "start", "argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k.startswith(("UNSLOTH_", "TORCH", "AM12_"))}}
@@ -28,6 +30,9 @@ def save():
 
 try:
     t0 = time.time()
+    if os.environ.get("AM14_LATE_ENV") == "torch":
+        import torch as _t0
+        os.environ["TORCH_BLAS_PREFER_HIPBLASLT"] = "1"
     import unsloth
     from unsloth import FastLanguageModel
     import torch
@@ -84,11 +89,12 @@ try:
         return d
     res["stage"] = "load"; save()
     t = time.time()
-    model, tok = FastLanguageModel.from_pretrained(model_name = a.model, max_seq_length = a.seq, load_in_4bit = False,
-                                                   dtype = torch.bfloat16)
-    model = FastLanguageModel.get_peft_model(model, r = 16, lora_alpha = 16, lora_dropout = 0, bias = "none",
-        target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        use_gradient_checkpointing = "unsloth", random_state = 3407)
+    model, tok = FastLanguageModel.from_pretrained(model_name = a.model, max_seq_length = a.seq, load_in_4bit = a.load_4bit,
+                                                   dtype = torch.bfloat16, full_finetuning = a.full_ft)
+    if not a.full_ft:
+        model = FastLanguageModel.get_peft_model(model, r = 16, lora_alpha = 16, lora_dropout = 0, bias = "none",
+            target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            use_gradient_checkpointing = "unsloth", random_state = 3407)
     res["load_s"] = round(time.time() - t, 1)
     try:
         res["attn_impl"] = getattr(model.config, "_attn_implementation", None)
@@ -110,6 +116,7 @@ try:
     PROF = {}
 
     MK = {"on": False, "cur": [], "steps": []}
+    ALS = []
 
     def mark(tag):
         if MK["on"]:
@@ -159,6 +166,12 @@ try:
         def on_step_end(self, args, state, control, **k):
             mark("end")
             torch.cuda.synchronize(); steps.append(round(time.time() - self.t, 4))
+            try:
+                ms_ = torch.cuda.memory_stats()
+                ALS.append([ms_.get(k, None) for k in ("num_device_alloc", "num_device_free", "num_alloc_retries", "segment.all.current", "reserved_bytes.all.current", "num_sync_all_streams")])
+                res["alloc_stats"] = ALS
+            except Exception as e:
+                res["alloc_stats_err"] = repr(e)[:200]
             if MK["on"] and MK["cur"]:
                 h0, e0 = MK["cur"][0][1], MK["cur"][0][2]
                 MK["steps"].append([(tg, round((h - h0) * 1e3, 3), round(e0.elapsed_time(e), 3)) for tg, h, e in MK["cur"]])
