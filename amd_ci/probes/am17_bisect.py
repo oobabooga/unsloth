@@ -18,6 +18,7 @@ ap.add_argument("--timeout", type = int, default = 1500)
 ap.add_argument("--steps", type = int, default = 23)
 ap.add_argument("--prof-steps", type = int, default = 3)
 ap.add_argument("--model", default = "unsloth/Qwen3-1.7B")
+ap.add_argument("--ship", nargs = "*", default = [], help = "sibling files (lets remote packers ship them)")
 ap.add_argument("--arms", default = "direct,mp:init,mp:none,mp:import,popen:init,popen:none,mp:init:pre_torch,mp:alloc,mp_studio:studio_main,direct")
 a = ap.parse_args()
 ck = str(Path(a.checkout).resolve())
@@ -39,6 +40,10 @@ for arm in [x for x in a.arms.split(",") if x]:
     cell_out, diag, parent_out = work / "cell.json", work / "diag.json", work / "parent.json"
     child_argv = [str(diag), str(HERE / "am17_cell.py"), "--out", str(cell_out), "--steps", str(a.steps),
                   "--prof-steps", str(a.prof_steps), "--model", a.model, "--seq", "1024", "--bs", "2"]
+    arm_env = {}
+    if "@" in arm:
+        arm, extra = arm.split("@", 1)
+        arm_env = dict(kv.split("=", 1) for kv in extra.split("+") if kv)
     parts = arm.split(":")
     if parts[0] == "direct":
         argv = [a.python, "-u", str(HERE / "am17_child.py")] + child_argv
@@ -47,7 +52,7 @@ for arm in [x for x in a.arms.split(",") if x]:
                 "child_argv": child_argv, "parent_out": str(parent_out)}
         argv = [a.python, "-u", str(HERE / "am17_parent.py"), ck, json.dumps(spec)]
     cenv = dict(env, UNSLOTH_COMPILE_LOCATION = str(work / "ucache"), TORCHINDUCTOR_CACHE_DIR = str(work / "inductor"),
-                TRITON_CACHE_DIR = str(work / "triton"))
+                TRITON_CACHE_DIR = str(work / "triton"), **arm_env)
     try:
         p = subprocess.run(argv, env = cenv, cwd = work, capture_output = True, text = True, encoding = "utf-8",
                            errors = "replace", timeout = a.timeout)

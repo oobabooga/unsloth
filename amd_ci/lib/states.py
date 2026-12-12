@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -43,14 +44,68 @@ def is_network_url(repo: str) -> bool:
     return repo.startswith(("https://", "http://", "ssh://", "git://", "git@"))
 
 
+def exclusive_gpu_job(env = os.environ) -> bool:
+    """This job holds the exclusive GPU group: scaffold's `gpu` / `gpu_batch` jobs without --shared-gpu."""
+    return str(env.get("GITHUB_JOB", "")).startswith("gpu") and env.get("AMD_CI_SHARED_GPU") != "1"
+
+
+def git_mirror(repo: str, cache_root: str | None, timeout: int = 900) -> Path | None:
+    """A full bare mirror of `repo` in the host cache (lib/host_cache.py's AMD_CI_CACHE_ROOT), brought up to
+    date; None without a cache root or on any failure (the clone then goes to the network as before).
+
+    The first job on a machine pays one full clone; later ones fetch only what is new and clone with
+    `--reference`, so the two state checkouts read their blobs from local disk instead of lazily fetching
+    them over the runner network. The mirror never collects garbage (gc.auto 0, maintenance.auto false): a
+    job's clone borrows its objects through alternates, and a concurrent prune would pull them away."""
+    if not cache_root or not Path(cache_root).is_dir():
+        return None
+    m = Path(cache_root) / "git" / (hashlib.sha256(repo.encode("utf-8")).hexdigest()[:16] + ".git")
+    try:
+        if not (m / "HEAD").is_file():
+            if exclusive_gpu_job():
+                # unsloth is a ~0.9 GB repo: its one-time full clone is made by a suites / shared job, never
+                # inside the exclusive GPU lane that every other session waits on.
+                print("git mirror: none yet on this machine; not creating it inside the exclusive GPU job", flush = True)
+                return None
+            m.parent.mkdir(parents = True, exist_ok = True)
+            tmp = m.with_name(f"{m.name}.tmp-{os.getpid()}")
+            shutil.rmtree(tmp, ignore_errors = True)
+            p = subprocess.run(["git", "clone", "-q", "--bare", repo, str(tmp)], capture_output = True, text = True,
+                               timeout = timeout)
+            if p.returncode != 0:
+                shutil.rmtree(tmp, ignore_errors = True)
+                print(f"git mirror: first clone failed, cloning without it: {p.stderr.strip()[-200:]}", flush = True)
+                return None
+            for k, v in (("gc.auto", "0"), ("maintenance.auto", "false")):
+                subprocess.run(["git", "-C", str(tmp), "config", k, v], capture_output = True)
+            try:
+                os.replace(tmp, m)
+                print(f"git mirror: created {m}", flush = True)
+            except OSError:                                # another job on this machine won the race: use theirs
+                shutil.rmtree(tmp, ignore_errors = True)
+        else:
+            p = subprocess.run(["git", "-C", str(m), "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
+                               capture_output = True, text = True, timeout = timeout)
+            # A failed fetch leaves a stale mirror, still a valid reference: the clone fetches the rest.
+            print(f"git mirror: reused {m}" + ("" if p.returncode == 0 else f" (fetch failed: {p.stderr.strip()[-160:]})"),
+                  flush = True)
+        return m if (m / "HEAD").is_file() else None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"git mirror: unavailable ({e.__class__.__name__}), cloning without it", flush = True)
+        return None
+
+
 def clone(repo: str, dest: Path, attempts: int = 3) -> Path:
     if dest.exists():
         return dest
     # blob:none keeps it small; runner networks drop long transfers (curl 18 / 56), so wipe and retry.
     # Never filter a local source: it does not honour the filter, the clone still registers it as a
     # promisor, and git 2.43 then lazy-fetches recursively from it until the host OOMs (2026-10-21).
-    # A plain local clone hardlinks objects, so it is already cheap.
-    cmd = ["git", "clone", "-q", *LF_CONFIG] + (["--filter=blob:none"] if is_network_url(repo) else []) + [repo, str(dest)]
+    # A plain local clone hardlinks objects, so it is already cheap. With a host cache mirror the clone
+    # borrows its objects (--reference) and needs no filter.
+    mirror = git_mirror(repo, os.environ.get("AMD_CI_CACHE_ROOT")) if is_network_url(repo) else None
+    how = ["--reference", str(mirror)] if mirror else (["--filter=blob:none"] if is_network_url(repo) else [])
+    cmd = ["git", "clone", "-q", *LF_CONFIG] + how + [repo, str(dest)]
     for attempt in range(1, attempts + 1):
         p = subprocess.run(cmd, capture_output = True, text = True)
         if p.returncode == 0:

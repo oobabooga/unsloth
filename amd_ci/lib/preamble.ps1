@@ -110,6 +110,26 @@ $pipCache = Join-Path $env:LOCALAPPDATA "pip\Cache"
 $kept = (Test-Path -LiteralPath $pipCache) -and ($null -ne (Get-ChildItem -LiteralPath $pipCache -Force -ErrorAction SilentlyContinue | Select-Object -First 1))
 Write-Host "runner pip cache at job start ($pipCache): $(if ($kept) { 'present' } else { 'absent' })"
 
+# The per-machine install cache that outlives the job (lib/host_cache.py; the profile persists on these boxes):
+# it picks a persistent root, says whether an earlier job left it (REUSED) and exports UV_CACHE_DIR /
+# PIP_CACHE_DIR / AMD_CI_CACHE_ROOT here and via GITHUB_ENV. It never fails the job.
+$hostCache = Join-Path $PSScriptRoot "host_cache.py"
+$sysPy = $null
+foreach ($c in @("C:\Program Files\Python312\python.exe", "C:\Program Files\Python311\python.exe",
+                 "C:\Program Files\Python310\python.exe")) {
+    if (Test-Path -LiteralPath $c) { $sysPy = $c; break }
+}
+if ($sysPy -and (Test-Path -LiteralPath $hostCache)) {
+    $cacheLines = @(& $sysPy $hostCache root --github-env)
+    foreach ($line in $cacheLines) {
+        if ($line -match '^(AMD_CI_CACHE_ROOT|AMD_CI_CACHE_STATE|UV_CACHE_DIR|PIP_CACHE_DIR|UV_LINK_MODE)=(.*)$') {
+            Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2]
+        }
+    }
+} else {
+    Write-Host "host cache: no system Python or lib\host_cache.py; nothing is cached this job"
+}
+
 # Docker is absent here by measurement. Say so once per job so a workflow that
 # drifted into needing it reads as a stated limit and not as a mystery.
 if ($null -eq (Get-Command docker -ErrorAction SilentlyContinue)) {

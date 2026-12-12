@@ -1309,7 +1309,12 @@ def test_push_queue_finishes_orphans_and_leaves_others_tickets_alone() -> None:
     q2 = [{"id": "theirs", "mode": "exclusive", "state": "waiting", "os": "linux", "created": 1},
           {"id": "mine", "mode": "exclusive", "state": "waiting", "os": "linux", "created": 2}]
     q.dispatch(q2, push_fn = fake)
-    check("an unreachable ticket is skipped, not failed, and the next one goes",
+    check("an unreachable exclusive head holds its lane for its owner's tick (scan 1211 #1), not failed",
+          pushed == [] and q2[0]["state"] == "waiting" and "push_failures" not in q2[0]
+          and q2[0].get("unreachable_since"), str(q2))
+    q2[0]["unreachable_since"] -= q.NOTMINE_HOLD_S + 1
+    q.dispatch(q2, push_fn = fake)
+    check("past NOTMINE_HOLD_S it is skipped and the next one goes",
           pushed == ["mine"] and q2[0]["state"] == "waiting" and "push_failures" not in q2[0], str(q2))
     with tempfile.TemporaryDirectory() as td:
         locked = Path(td) / "home"
@@ -1381,13 +1386,15 @@ def test_scaffold_windows_rocm_torch_and_timeout() -> None:
         wf = out / ".github" / "workflows" / "b.yml"
         text = wf.read_text(encoding = "utf-8") if wf.is_file() else ""
         check("ROCm torch comes from AMD's multi-arch index",
-              "repo.amd.com/rocm/whl-multi-arch/" in text and '"torch[device-gfx1151]==2.11.0+rocm7.14.0"' in text,
+              "repo.amd.com/rocm/whl-multi-arch/" in text and f'--spec "{spec}"' in text,
               text[:300])
         check("and the job then gates on a working gfx1151 HIP device",
               "--require rocm gpu --expect-arch gfx1151" in text)
         check("orphans under the runner temp dir are stopped before the venv is built and torch installed",
               "windows_preclean.ps1" in text
-              and text.index("windows_preclean.ps1") < text.index("-m venv") < text.index("whl-multi-arch"))
+              and text.index("windows_preclean.ps1") < text.index("host_cache.py\" torch-venv") < text.index("whl-multi-arch"))
+        check("the job venv is the host cache's torch venv; pytest installs under its pin, no plain venv first",
+              "-m venv" not in text and 'pip install -q -c "$env:AMD_CI_WORK\\torch_pins.txt" pytest' in text, text[:200])
         pre = (ROOT / "lib" / "windows_preclean.ps1").read_text(encoding = "utf-8")
         check("an empty work root never matches every process",
               "$full.Length -gt 3" in pre and "Stop-Process" in pre and "RUNNER_TEMP" in pre)
@@ -1868,6 +1875,238 @@ def test_setup_lint_rules() -> None:
         check(f"the shipped {name} passes the setup rules", not got, str(got))
 
 
+def test_host_cache_root_persists_and_never_holds_a_token() -> None:
+    print("\nhost cache: a root an earlier job left wins, the per-job dirs never qualify, a credential turns it off")
+    hc = _load(ROOT / "lib" / "host_cache.py")
+    real_min = hc.MIN_FREE_GIB
+    hc.MIN_FREE_GIB = 0
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            temp = td / "runner" / "_work" / "_temp"
+            temp.mkdir(parents = True)
+            env = {"AMD_CI_CACHE_NO_DEFAULTS": "1", "AMD_CI_CACHE_ROOT_PIN": str(td / "pin"), "RUNNER_TEMP": str(temp),
+                   "GITHUB_RUN_ID": "7", "RUNNER_NAME": "ephemeral-x"}
+            cands = hc.candidates(env)
+            check("candidates: the pin, then the runner root beside _work", cands == [td / "pin", td / "runner" / "amd_ci_cache"],
+                  str(cands))
+            check("a candidate under RUNNER_TEMP / the workspace is never used (wiped every job)",
+                  hc.candidates({**env, "AMD_CI_CACHE_ROOT_PIN": str(temp / "c"), "GITHUB_WORKSPACE": str(td / "ws")})
+                  == [td / "runner" / "amd_ci_cache"])
+            first, rep1 = hc.choose_root(env)
+            check("first job: created, uv / pip dirs inside the root",
+                  first["AMD_CI_CACHE_STATE"] == "created" and first["AMD_CI_CACHE_ROOT"] == str(td / "pin")
+                  and first["UV_CACHE_DIR"] == str(td / "pin" / "uv") and first["PIP_CACHE_DIR"] == str(td / "pin" / "pip"),
+                  str(first))
+            check("every writable candidate is marked, so a persisting one is found later",
+                  (td / "pin" / hc.MARKER).is_file() and (td / "runner" / "amd_ci_cache" / hc.MARKER).is_file())
+            second, rep2 = hc.choose_root({**env, "GITHUB_RUN_ID": "8"})
+            check("second job: REUSED, with the first job's run named", second["AMD_CI_CACHE_STATE"] == "reused"
+                  and any("REUSED" in line and "run 7" in line for line in rep2), "\n".join(rep2))
+            (td / "pin" / hc.MARKER).unlink()                    # the pin did not persist; the runner root did
+            third, _ = hc.choose_root(env)
+            check("a candidate an earlier job initialised beats an earlier-listed fresh one",
+                  third["AMD_CI_CACHE_ROOT"] == str(td / "runner" / "amd_ci_cache") and third["AMD_CI_CACHE_STATE"] == "reused",
+                  str(third))
+            tok, rep = hc.choose_root({**env, "PIP_EXTRA_INDEX_URL": "https://user:s3cret@example.invalid/simple"})
+            check("an index URL with a credential turns the cache off and is not echoed",
+                  tok == {"AMD_CI_CACHE_ROOT": "", "AMD_CI_CACHE_STATE": "unavailable"}
+                  and not any("s3cret" in line for line in rep), str(tok))
+            hc.MIN_FREE_GIB = 10 ** 9
+            low, rep = hc.choose_root(env)
+            check("too little free space: unavailable, installs download as before", low["AMD_CI_CACHE_STATE"] == "unavailable"
+                  and "UV_CACHE_DIR" not in low, "\n".join(rep))
+            hc.MIN_FREE_GIB = 0
+            la = td / "la"
+            (la / "pip" / "Cache" / "http").mkdir(parents = True)
+            win, _ = hc.choose_root({**env, "AMD_CI_CACHE_OS": "windows", "LOCALAPPDATA": str(la)})
+            check("Windows keeps pip's warm profile cache; an empty uv default gets the root's",
+                  win["PIP_CACHE_DIR"] == str(la / "pip" / "Cache") and win["UV_CACHE_DIR"].endswith("uv"), str(win))
+            vd = td / "pin" / "venvs"
+            for k in range(6):
+                (vd / f"v{k}").mkdir(parents = True)
+                (vd / f"v{k}" / "READY.json").write_text("{}", encoding = "utf-8")
+                os.utime(vd / f"v{k}" / "READY.json", (1000 + k, 1000 + k))
+            gone = hc.prune_venvs(td / "pin", keep = 4)
+            check("prune keeps the 4 most recently used venvs", sorted(gone) == ["v0", "v1"]
+                  and sorted(p.name for p in vd.iterdir()) == ["v2", "v3", "v4", "v5"], str(gone))
+            # The bash preamble exports what host_cache.py chose, to this step and to $GITHUB_ENV.
+            ghenv = td / "github_env"
+            ghenv.write_text("", encoding = "utf-8")
+            r = subprocess.run(["bash", "-c", f'source "{ROOT}/lib/preamble.sh" hc-test > /dev/null 2>&1; '
+                                'echo "UV=$UV_CACHE_DIR"; echo "STATE=$AMD_CI_CACHE_STATE"'],
+                               env = {**os.environ, **env, "GITHUB_ENV": str(ghenv), "AMD_CI_CACHE_MIN_FREE_GIB": "0",
+                                      "HOME": str(td / "home")}, capture_output = True, text = True)
+            check("preamble.sh exports UV_CACHE_DIR into the root and writes it to GITHUB_ENV",
+                  "UV=" + str(td) in r.stdout and "STATE=reused" in r.stdout
+                  and "AMD_CI_CACHE_ROOT=" in ghenv.read_text(encoding = "utf-8"), r.stdout + r.stderr)
+    finally:
+        hc.MIN_FREE_GIB = real_min
+    ps = (ROOT / "lib" / "preamble.ps1").read_text(encoding = "utf-8")
+    check("preamble.ps1 runs host_cache.py root and exports its lines",
+          "host_cache.py" in ps and "root --github-env" in ps and "Set-Item -LiteralPath \"Env:" in ps)
+
+
+def test_host_cache_torch_venv_builds_once_then_clones() -> None:
+    print("\nhost cache torch-venv: built once under a lock, then hardlinked; an edited cache is rebuilt; no root = in place")
+    import argparse as _ap
+    hc = _load(ROOT / "lib" / "host_cache.py")
+    builds = []
+
+    def fake_build(python, dest, index, extra, spec):
+        subprocess.run([python, "-m", "venv", "--without-pip", str(dest)], check = True)
+        sp = hc.site_packages(dest)
+        (sp / "faketorch").mkdir()
+        (sp / "faketorch" / "__init__.py").write_text("V = 1\n", encoding = "utf-8")
+        builds.append(str(dest))
+
+    real_build = hc.build
+    hc.build = fake_build
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "root").mkdir()
+            env = {"AMD_CI_CACHE_ROOT": str(td / "root")}
+
+            def args(dest, spec = "torch==2.11.0+rocm7.13.0"):
+                return _ap.Namespace(python = sys.executable, dest = str(td / dest), index = "https://example.invalid/rocm/",
+                                     extra_index = "https://pypi.org/simple", spec = spec, lock = None)
+            how1 = hc.torch_venv(args("v1"), env)
+            how2 = hc.torch_venv(args("v2"), env)
+            f1 = hc.site_packages(td / "v2") / "faketorch" / "__init__.py"
+            cached = [p for p in (td / "root" / "venvs").iterdir() if p.is_dir()]
+            check("first job builds, second clones without building", (how1, how2, len(builds)) == ("built", "hit", 1),
+                  f"{how1} {how2} {builds}")
+            check("the build ran in a temp dir renamed into place", ".tmp-" in builds[0] and len(cached) == 1, str(builds))
+            check("the clone hardlinks the cached files",
+                  os.path.samefile(f1, hc.site_packages(cached[0]) / "faketorch" / "__init__.py"))
+            r = subprocess.run([str(hc.venv_python(td / "v2")), "-c", "import faketorch, sys; print(faketorch.V, sys.prefix)"],
+                               capture_output = True, text = True)
+            check("the clone is a working venv of its own", r.returncode == 0 and r.stdout.startswith("1 ")
+                  and str(td / "v2") in r.stdout, r.stdout + r.stderr)
+            with open(f1, "a", encoding = "utf-8") as fh:            # a job edits a hardlinked file in place
+                fh.write("V = 2\n")
+            how3 = hc.torch_venv(args("v3"), env)
+            check("a cached venv whose files changed is rebuilt", how3 == "built" and len(builds) == 2, how3)
+            check("pinned specs key on themselves, unpinned ones also on the day",
+                  hc.venv_key("p", "i", "", "torch==1", "", "d1") == hc.venv_key("p", "i", "", "torch==1", "", "d2")
+                  and hc.venv_key("p", "i", "", "torch", "", "d1") != hc.venv_key("p", "i", "", "torch", "", "d2")
+                  and hc.venv_key("p", "i", "", "torch==1", "", "d") != hc.venv_key("p", "i2", "", "torch==1", "", "d"))
+            how4 = hc.torch_venv(args("v4"), {})
+            check("no cache root: built in place, as before", how4 == "uncached" and builds[-1] == str(td / "v4"), how4)
+            real_wait = hc.LOCK_WAIT_S
+            hc.LOCK_WAIT_S = 0
+            try:
+                key = [p.name for p in (td / "root" / "venvs").iterdir() if p.is_dir()][0]
+                with open(td / "root" / "venvs" / f"{key}.lock", "w", encoding = "utf-8") as fh:
+                    fh.write("1 0\n")
+                hc.torch_venv(args("v5", "torch==9"), env)            # another key: its own lock, builds
+                with open(td / "root" / "venvs" / "x.lock", "w", encoding = "utf-8"):
+                    pass
+                f3 = hc.site_packages(td / "v3") / "faketorch" / "__init__.py"    # linked to the current cache
+                with open(f3, "a", encoding = "utf-8") as fh:              # edited in place: forces a rebuild
+                    fh.write("V = 3\n")
+                how6 = hc.torch_venv(args("v6"), env)
+                check("a build lock held by another job: built in place, never a failed job",
+                      how6 == "uncached" and builds[-1] == str(td / "v6"), how6)
+            finally:
+                hc.LOCK_WAIT_S = real_wait
+    finally:
+        hc.build = real_build
+
+
+def test_lint_requires_the_host_cache_for_torch_installs() -> None:
+    print("\nlint E113: a torch install with no host cache before it; W108: torch installed outside torch-venv")
+    lint = _load(ROOT / "lib" / "lint_workflow.py")
+
+    def codes(yml: str) -> list[str]:
+        with tempfile.NamedTemporaryFile("w", suffix = ".yml", delete = False, encoding = "utf-8") as fh:
+            fh.write(yml)
+        try:
+            return [f[0] for f in lint.lint_workflow(Path(fh.name))]
+        finally:
+            Path(fh.name).unlink()
+
+    tpl = (ROOT / "templates" / "workflow.yml").read_text(encoding = "utf-8")
+    check("the shipped Linux template installs torch with the cache: no E113", "E113" not in codes(tpl), str(codes(tpl)))
+    no_pre = tpl.replace('          source amd_ci/lib/preamble.sh "pr__PR__-gpu"\n', "          echo no preamble\n")
+    check("E113: the gpu job's install.sh with its preamble removed", no_pre != tpl and "E113" in codes(no_pre))
+    over = tpl.replace("    env:\n      # AOTriton", "    env:\n      UV_CACHE_DIR: /tmp/uv\n      # AOTriton", 1)
+    check("E113: UV_CACHE_DIR pointed elsewhere in a job env", over != tpl and "E113" in codes(over))
+    shell_over = tpl.replace('export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"', 'export UV_CACHE_DIR="$HOME/.cache/uv"', 1)
+    check("E113: a shell export that drops the inherited cache dir", shell_over != tpl and "E113" in codes(shell_over))
+    wtpl = (ROOT / "templates" / "workflow_windows.yml").read_text(encoding = "utf-8")
+    wno = wtpl.replace('          .\\amd_ci\\lib\\preamble.ps1 -Name "pr__PR__-windows"\n', "          Write-Host x\n") \
+        .replace("          & $py -m pip install -q pytest pytest-asyncio pytest-timeout\n",
+                 "          & $py -m pip install -q pytest pytest-asyncio pytest-timeout\n"
+                 "          & $py -m pip install -q --no-deps torch==2.11.0\n")
+    check("E113 + W108 on Windows: a raw torch install with no preamble", {"E113", "W108"} <= set(codes(wno)), str(codes(wno)))
+    head = "on: push\njobs:\n  g:\n    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]\n    steps:\n" \
+           "      - run: source amd_ci/lib/preamble.sh g\n"
+    nocache = head + "      - run: python3 -m pip install --no-cache-dir --no-deps torch\n"
+    check("E113: --no-cache-dir on a torch install", "E113" in codes(nocache))
+    venv = head + "      - run: python3 amd_ci/lib/host_cache.py torch-venv --python python3 --dest v --index i --spec torch\n"
+    check("torch-venv after the preamble: neither E113 nor W108", not {"E113", "W108"} & set(codes(venv)), str(codes(venv)))
+    check("torch-venv counts as torch for E110 (a later unpinned install is flagged)",
+          "E110" in codes(venv + "      - run: v/bin/python -m pip install lpips\n"))
+    with tempfile.TemporaryDirectory() as td:
+        for extra in ([], ["--windows"], ["--windows", "--windows-studio"], ["--no-suites", "--probe", "bf16"],
+                      ["--repo", "unslothai/unsloth-zoo"], ["--shared-gpu"]):
+            out = Path(td) / f"o{len(list(Path(td).iterdir()))}"
+            r = _scaffold(["--pr", "5", "--out", str(out), "--branch", "b", *extra])
+            wf = out / ".github" / "workflows" / "b.yml"
+            got = codes(wf.read_text(encoding = "utf-8")) if wf.is_file() else ["missing"]
+            check(f"scaffold {' '.join(extra) or '(default)'}: no E113", r.returncode == 0 and "E113" not in got,
+                  f"{got} {(r.stdout + r.stderr)[-300:]}")
+
+
+def test_states_clone_borrows_the_host_cache_mirror() -> None:
+    print("\nstates.py: a bare mirror in the host cache, made once, fetched after, the clone borrows its objects")
+    states = _load(ROOT / "lib" / "states.py")
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        up = td / "up"
+
+        def g(*a, cwd = None):
+            return subprocess.run(["git", *a], cwd = cwd, capture_output = True, text = True, check = True).stdout.strip()
+        g("init", "-q", "-b", "main", str(up))
+        (up / "f.txt").write_text("one\n", encoding = "utf-8")
+        g("add", "f.txt", cwd = up)
+        g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one", cwd = up)
+        (td / "root").mkdir()
+        m = states.git_mirror(str(up), str(td / "root"))
+        check("first use creates the mirror, garbage collection off", m is not None and (m / "HEAD").is_file()
+              and g("-C", str(m), "config", "gc.auto") == "0")
+        (up / "f.txt").write_text("two\n", encoding = "utf-8")
+        g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two", cwd = up)
+        m2 = states.git_mirror(str(up), str(td / "root"))
+        check("a later use fetches into the same mirror", m2 == m
+              and g("-C", str(m), "rev-parse", "refs/heads/main") == g("-C", str(up), "rev-parse", "HEAD"))
+        check("no cache root: no mirror", states.git_mirror(str(up), None) is None
+              and states.git_mirror(str(up), str(td / "missing")) is None)
+        check("the exclusive GPU job never creates one (unsloth is ~0.9 GB)",
+              states.exclusive_gpu_job({"GITHUB_JOB": "gpu_batch"}) and not states.exclusive_gpu_job({"GITHUB_JOB": "suites"})
+              and not states.exclusive_gpu_job({"GITHUB_JOB": "gpu", "AMD_CI_SHARED_GPU": "1"}))
+        calls = []
+        real_mirror, real_net = states.git_mirror, states.is_network_url
+        states.git_mirror = lambda repo, root: m
+        states.is_network_url = lambda repo: True
+        real_run = states.subprocess.run
+
+        def spy(cmd, *a, **k):
+            calls.append(cmd)
+            return real_run(cmd, *a, **k)
+        states.subprocess.run = spy
+        try:
+            dest = states.clone(str(up), td / "repo")
+        finally:
+            states.git_mirror, states.is_network_url, states.subprocess.run = real_mirror, real_net, real_run
+        alt = dest / ".git" / "objects" / "info" / "alternates"
+        check("the clone takes --reference to the mirror instead of --filter",
+              any("--reference" in c and str(m) in c and "--filter=blob:none" not in c for c in calls)
+              and alt.is_file() and (dest / "f.txt").read_text(encoding = "utf-8") == "two\n", str(calls))
+
+
 def test_push_queue_groups_slots_chains_and_packs() -> None:
     print("\npush_queue: per-OS job caps, per-group exclusivity, chained GPU jobs, matrix names, packing")
     q = _load(ROOT / "push_queue.py")
@@ -2144,7 +2383,25 @@ def test_review_1118_fixes() -> None:
           and all(x["state"] == "done" and x["conclusion"] == "push_failed" for x in T if x["id"] == "pk"),
           f"{pushed} {T}")
     pq = (ROOT / "push_queue.py").read_text(encoding = "utf-8")
-    check("#34 packing is opt-in (`submit --pack`)", '"--pack"' in pq and "and a.pack:" in pq)
+    check("#34 packing is the default; `submit --no-pack` opts a ticket out",
+          '"--no-pack"' in pq and 'default = True' in pq and "and a.pack and AUTOPACK:" in pq)
+
+    # Packing is the default now: mates must share the owner (user/workspace) and OS, never carry a long
+    # ticket, and stay under the long cap together.
+    base = {"mode": "exclusive", "state": "waiting", "os": "linux", "pack_key": "k", "user": "u", "remote": "r1"}
+    P = [{**base, "id": "p0", "created": 1, "branch": "p0", "dir": "/mnt/x/u/workspace_1/ci/p0"},
+         {**base, "id": "p1", "created": 2, "branch": "p1", "dir": "/mnt/x/u/workspace_1/ci/p1"},
+         {**base, "id": "p2", "created": 3, "branch": "p2", "dir": "/mnt/x/u/workspace_2/ci/p2"},
+         {**base, "id": "p3", "created": 4, "branch": "p3", "dir": "/mnt/x/u/workspace_1/ci/p3", "os": "windows"},
+         {**base, "id": "p4", "created": 5, "branch": "p4", "dir": "/mnt/x/u/workspace_1/ci/p4", "long": True},
+         {**base, "id": "p5", "created": 6, "branch": "p5", "dir": "/mnt/x/u/workspace_1/ci/p5", "est_min": 140},
+         {**base, "id": "p6", "created": 7, "branch": "p6", "dir": "/mnt/x/u/workspace_1/ci/p6", "est_min": 20}]
+    P[0]["est_min"] = 30
+    got = [w["id"] for w in q.pack_mates(P[0], P)]
+    check("auto-pack: same owner and OS only, no --long, est-min summed under the cap", got == ["p1", "p6"], str(got))
+    check("auto-pack: a --no-pack ticket (no pack key) has no mates", q.pack_mates({**P[0], "pack_key": None}, P) == [])
+    src = (ROOT / "push_queue.py").read_text(encoding = "utf-8")
+    check("auto-pack: AMD_CI_QUEUE_AUTOPACK=0 turns it off host wide", 'AMD_CI_QUEUE_AUTOPACK' in src and q.AUTOPACK in (True, False))
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         members = []
@@ -2436,8 +2693,10 @@ def test_review_1118_round2() -> None:
     check("r2#28 the unused helper is gone", "_add_step_keys" not in sc)
     r = _scaffold(["--pr", "5", "--windows", "--windows-rocm-torch", "torch==2.11.0+rocm7.14.0", "--out",
                    str(Path(tempfile.mkdtemp()) / "w"), "--branch", "w"])
-    check("r2#14 Windows ROCm torch: first pass from AMD's index only, --no-deps",
-          "--no-deps --index-url https://repo.amd.com/rocm/whl-multi-arch/" in sc and "torch_pins.txt" in sc and r.returncode == 0)
+    hcs = (ROOT / "lib" / "host_cache.py").read_text(encoding = "utf-8")
+    check("r2#14 Windows ROCm torch: first pass from AMD's index only, --no-deps (host_cache.build), pinned second pass",
+          '"--no-deps", "--index-url", index' in hcs and "PIP_CONFIG_FILE" in hcs and '"-c", str(pins)' in hcs
+          and "--index https://repo.amd.com/rocm/whl-multi-arch/" in sc and "torch_pins.txt" in sc and r.returncode == 0)
 
 
 def test_audit_hook_survives_os_exit_and_chains_once() -> None:
@@ -2732,14 +2991,18 @@ def test_review_1118_final() -> None:
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check = True)
         d = td / "w"
         _ci_dir(d)
-        tk = {"id": "x", "dir": str(d), "branch": "b", "remote": str(remote), "mode": "shared", "os": "linux",
+        r21 = td / "r21.git"   # its own remote: #22 below pushes another repo's history to `b` of `remote`
+        subprocess.run(["git", "init", "-q", "--bare", str(r21)], check = True)
+        tk = {"id": "x", "dir": str(d), "branch": "b", "remote": str(r21), "mode": "shared", "os": "linux",
               "state": "waiting", "workflow_digest": q.dir_workflow_digest(d)}
         (d / ".github" / "workflows" / "b.yml").write_text(
             "on: push\njobs:\n  gpu:\n    strategy: {matrix: {a: [1, 2, 3]}}\n    steps:\n      - run: python3 amd_ci/probes/p.py\n",
             encoding = "utf-8")
         ok = q.push(tk)
-        check("#21 a workflow edited after admission is refused at push", ok is False and tk["conclusion"] == "push_refused"
-              and "changed after it was queued" in tk["last_error"] and not _remote_files(remote), str(tk))
+        check("#21 (scan 1211 #4) a workflow edited after admission is re-admitted in place and pushed when its lane "
+              "is unchanged", ok is True and tk["state"] == "pushed" and tk.get("readmitted") == 1
+              and tk["workflow_digest"] == q.dir_workflow_digest(d) and "matrix" in _remote_files(r21)[".github/workflows/b.yml"],
+              str(tk))
         d2 = td / "w2"
         _ci_dir(d2)
         # The real remote_ref (unpatched): the ref check must answer, not always read "unreadable".
@@ -3217,8 +3480,9 @@ def test_transcript_fixes_1206() -> None:
         check("zoo: scaffold succeeds and lints clean", r.returncode == 0 and "0 error-level" in r.stdout,
               (r.stdout + r.stderr)[-400:])
         check("zoo: no job runs install.sh", "bash install.sh" not in text and "E112" not in codes(text))
-        check("zoo: suites and gpu install ROCm torch from AMD's gfx1151 index, pip.conf's extra index off",
-              text.count(scaffold.ZOO_ROCM_INDEX) == 2 and text.count("PIP_CONFIG_FILE=/dev/null") == 2)
+        check("zoo: suites and gpu get ROCm torch from AMD's gfx1151 index through the host cache's torch venv",
+              text.count(scaffold.ZOO_ROCM_INDEX) == 2 and text.count('host_cache.py" torch-venv') == 2
+              and "W108" not in codes(text))
         check("zoo: unsloth from main and the zoo head tree are installed in both jobs",
               text.count(scaffold.ZOO_UNSLOTH) == 4 and text.count('install -q "$AMD_CI_WORK/states/head"') == 2)
         check("zoo: UNSLOTH_IS_PRESENT=1 on suites and gpu",
@@ -3727,6 +3991,159 @@ def test_scan_1210_fixes() -> None:
     check("#1 diffusion parts submit with their planned --est-min", '--est-min {max(1, round(m[' in dsrc)
 
 
+def test_scan_1211_fixes() -> None:
+    print("\nscan 1211: unreachable heads hold their lane, measured GPU holds, workflow edits re-admitted in place")
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from types import SimpleNamespace
+    start = len(FAILURES)
+    q = _load(ROOT / "push_queue.py")
+
+    def T(i, ws, created, mode = "exclusive", long = False, os_ = "linux", **kw):
+        return dict({"id": i, "mode": mode, "state": "waiting", "os": os_, "created": created, "long": long,
+                     "dir": f"/mnt/disks/x/ubuntu/workspace_{ws}/ci_{i}", "user": "ubuntu", "branch": f"b-{i}"}, **kw)
+    # #1 the 12-11 case: ws81's short ticket heads the lane; a daniel3 tick cannot read ubuntu's home.
+    now = 50_000.0
+    lane = [T("klein", 81, now - 1800), T("lrocm", 33, now - 300, long = True), T("lvk", 33, now - 200, long = True),
+            T("sh", 81, now - 100, mode = "shared")]
+    lane[1]["dir"] = lane[2]["dir"] = "/mnt/disks/x/daniel3/workspace_33/ci"
+    pushed = []
+
+    def fake(t):
+        if t["dir"].startswith("/mnt/disks/x/ubuntu/"):
+            raise q.NotMine(t["dir"])
+        pushed.append(t["id"])
+        t["state"], t["pushed_at"] = "pushed", time.time()
+        return True
+    with redirect_stdout(io.StringIO()):
+        q.dispatch(lane, push_fn = fake)
+    check("#1 a tick that cannot reach the lane head pushes no --long ticket past it", pushed == [], str(pushed))
+    check("#1 the head stays waiting, unfailed, with its first miss recorded",
+          lane[0]["state"] == "waiting" and "push_failures" not in lane[0] and lane[0].get("unreachable_since"))
+    check("#1 the long tickets keep waiting", lane[1]["state"] == lane[2]["state"] == "waiting")
+    fail: set = set()
+    check("#1 an unreachable SHARED ticket holds nothing", q.hold_lane(lane[3], lane, fail, now) is False and not fail)
+    check("#1 the Windows lane is not held by a Linux head",
+          q.hold_lane(lane[0], lane + [T("win", 6, now, os_ = "windows", group = q.WINDOWS_GPU_GROUP)], fail,
+                      lane[0]["unreachable_since"]) and "win" not in fail and {"klein", "lrocm", "lvk"} <= fail, str(fail))
+    lane[0]["unreachable_since"] = time.time() - q.NOTMINE_HOLD_S - 1
+    with redirect_stdout(io.StringIO()):
+        q.dispatch(lane, push_fn = fake)
+    check("#1 past the hold (owner's driver gone) the next waiter goes", pushed == ["lrocm"], str(pushed))
+    own = T("o", 81, 1.0, unreachable_since = 5.0)
+    with tempfile.TemporaryDirectory() as td:
+        with _GitIdentity():
+            remote = Path(td) / "r.git"
+            subprocess.run(["git", "init", "-q", "--bare", str(remote)], check = True)
+            d = Path(td) / "ci"
+            _ci_dir(d)
+            own.update(dir = str(d), remote = str(remote), user = None, mode = "shared")
+            with redirect_stdout(io.StringIO()):
+                ok = q.push(own)
+        check("#1 the owner's push clears the miss marker", ok is True and "unreachable_since" not in own, str(own))
+
+    # #3 hold ledger
+    jobs = [{"name": "GPU", "startedAt": "2026-12-11T10:00:00Z", "completedAt": "2026-12-11T10:42:00Z"},
+            {"name": "GPU 2", "startedAt": "2026-12-11T10:43:00Z", "completedAt": "2026-12-11T11:00:30Z"}]
+    check("#3 hold = first GPU job start to last GPU job end", abs((q.gpu_hold_minutes(jobs) or 0) - 60.5) < 1e-6,
+          str(q.gpu_hold_minutes(jobs)))
+    check("#3 no timestamps, no hold", q.gpu_hold_minutes([{"name": "GPU"}]) is None)
+    tk = T("m", 33, 1.0, state = "running", gpu_jobs = ["GPU", "GPU 2"], wf_key = "amd_ci")
+    q.apply_run(tk, {"databaseId": 9, "status": "completed", "conclusion": "success"}, None, jobs)
+    check("#3 a finished exclusive run carries its measured hold", tk["state"] == "done" and tk.get("hold_min") == 60.5, str(tk))
+    tc = T("c", 33, 1.0, state = "running", gpu_jobs = ["GPU", "GPU 2"], wf_key = "amd_ci")
+    q.apply_run(tc, {"databaseId": 9, "status": "completed", "conclusion": "cancelled"}, None, jobs)
+    check("#3 a cancelled run is not measured", "hold_min" not in tc, str(tc))
+    st: dict = {}
+    q.record_holds(st, [tk, tc], now = 100.0)
+    q.record_holds(st, [tk], now = 200.0)
+    key = "ubuntu/workspace_33|amd_ci"
+    check("#3 recorded once per ticket under (owner, workflow stem)",
+          st["holds"] == {key: [{"min": 60.5, "t": 100}]} and tk["hold_recorded"], str(st))
+    pk = dict(tk, id = "p", members = ["a", "b"], hold_recorded = False)
+    q.record_holds(st, [pk])
+    check("#3 a pack's hold is not one owner's", len(st["holds"][key]) == 1)
+    for i in range(30):
+        q.record_holds(st, [dict(tk, id = f"k{i}", hold_recorded = False, hold_min = 20)])
+    check("#3 the ledger keeps the last HOLD_KEEP runs", len(st["holds"][key]) == q.HOLD_KEEP)
+    check("#3 an estimate within 2x of the median is not warned", q.est_warning(st, key, 30) is None)
+    w = q.est_warning(st, key, 150)
+    check("#3 --est-min 150 against a 20 min median warns", bool(w) and "150" in w and "20 min" in w, str(w))
+    check("#3 so does a far too short one", bool(q.est_warning(st, key, 5)))
+    check("#3 fewer than HOLD_MIN_SAMPLES runs: no warning", q.est_warning({"holds": {key: [{"min": 20}]}}, key, 300) is None)
+    check("#3 no estimate: no warning", q.est_warning(st, key, None) is None)
+    with tempfile.TemporaryDirectory() as td:
+        old_env = os.environ.get("AMD_CI_QUEUE_DIR")
+        os.environ["AMD_CI_QUEUE_DIR"] = str(Path(td) / "q")
+        real = (q.tick, q.spawn_driver)
+        try:
+            q.tick = lambda *a, **k: None
+            q.spawn_driver = lambda tid, ms = None: None
+            d = Path(td) / "ubuntu" / "workspace_7" / "ci"
+            _ci_dir(d)
+            (d / ".github" / "workflows" / "b.yml").write_text(
+                "on: push\njobs:\n  gpu:\n    timeout-minutes: 300\n    concurrency:\n      group: amd-ci-gfx1151-gpu\n"
+                "    steps:\n      - run: python3 amd_ci/probes/p.py\n", encoding = "utf-8")
+            with q.locked_state() as s:
+                import getpass   # noqa: PLC0415
+                s["holds"] = {q.hold_key({"dir": str(d.resolve()), "user": getpass.getuser(), "wf_key": "b"}):
+                              [{"min": 10}, {"min": 12}, {"min": 14}]}
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                rc = q.cmd_submit(SimpleNamespace(dir = str(d), branch = "x", remote = q.REMOTE, no_wait = True,
+                                                  wait = False, max_shared = None, pack = False, est_min = 150))
+            with q.locked_state() as s:
+                t = next((x for x in s["tickets"] if x["branch"] == "x"), None)
+            check("#3 submit warns on --est-min 150 vs a 12 min median but still queues it",
+                  rc == 0 and t is not None and "WARNING" in err.getvalue() and "12 min" in err.getvalue()
+                  and t["wf_key"] == "b" and t["est_src"] == "flag", f"rc={rc} {err.getvalue()[-300:]}")
+        finally:
+            q.tick, q.spawn_driver = real
+            if old_env is None:
+                os.environ.pop("AMD_CI_QUEUE_DIR", None)
+            else:
+                os.environ["AMD_CI_QUEUE_DIR"] = old_env
+
+    # #4 workflow edited after submit: re-admitted in place
+    grouped = ("on: push\njobs:\n  gpu:\n    runs-on: [self-hosted, linux]\n    timeout-minutes: 30\n"
+               "    concurrency:\n      group: amd-ci-gfx1151-gpu\n    steps:\n      - run: python3 amd_ci/probes/p.py\n")
+    with _GitIdentity(), tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        remote = td / "r.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check = True)
+        d = td / "w"
+        _ci_dir(d)
+        tk = {"id": "x", "dir": str(d), "branch": "b", "remote": str(remote), "mode": "shared", "os": "linux",
+              "state": "waiting", "created": 7.0, "workflow_digest": q.dir_workflow_digest(d)}
+        (d / ".github" / "workflows" / "b.yml").write_text(grouped, encoding = "utf-8")
+        with redirect_stdout(io.StringIO()):
+            ok = q.push(tk)
+        check("#4 an edit that moves it to the exclusive lane is re-queued there, keeping its age, not pushed",
+              ok is False and tk["state"] == "waiting" and tk["mode"] == "exclusive" and tk["group"] == q.GPU_GROUP
+              and tk["created"] == 7.0 and "push_failures" not in tk and not _remote_files(remote), str(tk))
+        with redirect_stdout(io.StringIO()):
+            ok = q.push(tk)
+        check("#4 its next turn pushes the edited workflow", ok is True and tk["state"] == "pushed"
+              and "concurrency" in _remote_files(remote)[".github/workflows/b.yml"], str(tk))
+        (d / ".github" / "workflows" / "b.yml").write_text(grouped.replace(
+            "    steps:", "    strategy: {matrix: {a: [1, 2]}}\n    steps:"), encoding = "utf-8")
+        tk.update(state = "waiting")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ok = q.push(tk)
+        check("#4 an edit submit would refuse (a grouped matrix) is still refused",
+              ok is False and tk["conclusion"] == "push_refused" and "would not be admitted" in tk["last_error"]
+              and "matrix" in tk["last_error"], str(tk))
+        (d / ".github" / "workflows" / "b.yml").write_text(grouped.replace("timeout-minutes: 30", "timeout-minutes: 300"),
+                                                          encoding = "utf-8")
+        tk.update(state = "waiting", est_src = "timeout", est_min = 30.0, long = False, long_ok = False)
+        tk.pop("conclusion", None)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ok = q.push(tk)
+        check("#4 an edit that turns a short hand-written ticket long without --long is refused",
+              ok is False and "AMD_CI_QUEUE_EXCLUSIVE_LONG_MIN" in tk.get("last_error", ""), str(tk))
+    assert len(FAILURES) == start, FAILURES[start:]   # a failed check fails this test under pytest too
+
+
 def main() -> int:
     print("AMD CI selftest")
     test_void_rule()
@@ -3784,7 +4201,11 @@ def main() -> int:
                test_audit_hook_survives_os_exit_and_chains_once, test_review_1118_final,
                test_transcript_fixes_1205, test_transcript_fixes_1205b, test_transcript_fixes_1206,
                test_cancel_403_is_final, test_scan_1208_fixes, test_scan_1209_fixes,
-               test_scan_1210_fixes):
+               test_scan_1210_fixes, test_scan_1211_fixes,
+               test_host_cache_root_persists_and_never_holds_a_token,
+               test_host_cache_torch_venv_builds_once_then_clones,
+               test_lint_requires_the_host_cache_for_torch_installs,
+               test_states_clone_borrows_the_host_cache_mirror):
         _guarded(fn)
     print()
     if FAILURES:

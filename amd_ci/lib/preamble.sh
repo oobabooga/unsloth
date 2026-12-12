@@ -79,7 +79,7 @@ if [ -n "${GITHUB_ENV:-}" ]; then
 fi
 
 echo "amd_ci work root: $AMD_CI_WORK"
-# Read only: does this runner keep uv / pip caches between jobs (what keeps installs fast)?
+# Read only: does this runner keep uv / pip caches in $HOME between jobs? (No: $HOME starts empty.)
 for _amd_ci_c in "${HOME:-/nonexistent}/.cache/uv" "${HOME:-/nonexistent}/.cache/pip"; do
   if [ -n "$(ls -A "$_amd_ci_c" 2>/dev/null | head -1)" ]; then
     echo "runner cache at job start: $_amd_ci_c present"
@@ -87,4 +87,17 @@ for _amd_ci_c in "${HOME:-/nonexistent}/.cache/uv" "${HOME:-/nonexistent}/.cache
     echo "runner cache at job start: $_amd_ci_c absent"
   fi
 done
+# The per-machine install cache that outlives the job (lib/host_cache.py): it picks a persistent root, says
+# whether an earlier job left it (REUSED) and exports UV_CACHE_DIR / PIP_CACHE_DIR / AMD_CI_CACHE_ROOT for
+# this step and (via $GITHUB_ENV) the later ones. It never fails the job: no root = installs download as before.
+_amd_ci_hc="$(dirname "${BASH_SOURCE[0]:-$0}")/host_cache.py"
+if [ -f "$_amd_ci_hc" ] && command -v python3 > /dev/null 2>&1; then
+  while IFS='=' read -r _amd_ci_k _amd_ci_v; do
+    case "$_amd_ci_k" in
+      AMD_CI_CACHE_ROOT|AMD_CI_CACHE_STATE|UV_CACHE_DIR|PIP_CACHE_DIR|UV_LINK_MODE) export "$_amd_ci_k=$_amd_ci_v" ;;
+    esac
+  done < <(python3 "$_amd_ci_hc" root --github-env)
+else
+  echo "host cache: lib/host_cache.py or python3 missing; nothing is cached this job"
+fi
 df -h "${RUNNER_TEMP:-/tmp}" | tail -1

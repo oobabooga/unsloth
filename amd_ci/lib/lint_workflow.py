@@ -39,6 +39,13 @@ local, and none of them need a runner:
         matrix cancels itself. Use scaffold.py --pr A,B,C (one exclusive batch job).
   W105  `gate.py --no-torch --require rocm|gpu`: those capabilities are read out of
         torch, so the gate can never pass; use `gate.py --host-only` before install.
+  E113  A torch install (pip / uv install of torch, install.sh / install.ps1, host_cache.py torch-venv)
+        in a job that has not run the preamble (or `host_cache.py root`) before it, or that points
+        UV_CACHE_DIR / PIP_CACHE_DIR elsewhere or passes --no-cache-dir / UV_NO_CACHE. The runners wipe
+        $HOME and $RUNNER_TEMP every job, so only the host cache root outlives it: without it each
+        job downloads and unpacks ROCm torch again.
+  W108  A pip / uv install of torch itself, not through `host_cache.py torch-venv`: it misses this
+        machine's pre-built ROCm torch venv and pays the whole install every job.
   E112  A workflow for an unsloth-zoo PR (UPSTREAM names unsloth-zoo) that runs
         `install.sh` / `install.ps1`: the zoo has neither, so the step exits 127.
         scaffold.py --repo unslothai/unsloth-zoo provisions a ROCm torch venv instead.
@@ -315,6 +322,11 @@ _PROBE_RUN = re.compile(r"differential\.py|amd_ci[/\\]probes[/\\]|amd_setup_chec
 _VENV_MAKE = re.compile(r"-m\s+venv\b|\buv\s+venv\b|\bvirtualenv\b")
 _INSTALL = re.compile(r"(?P<manager>\buv\s+pip|-m\s+pip|\bpip3?)\s+install\b(?P<args>.*)", re.S)
 _INSTALLER = re.compile(r"\binstall\.(?:sh|ps1)\b")
+_TORCH_VENV = re.compile(r"\bhost_cache\.py['\"]?\s+torch-venv\b")
+_CACHE_SETUP = re.compile(r"\bpreamble\.(?:sh|ps1)\b|\bhost_cache\.py['\"]?\s+root\b")
+# A cache dir assigned anything but its own inherited value (`${UV_CACHE_DIR:-...}` keeps the host cache).
+_CACHE_OVERRIDE = re.compile(r"(?:^|\s|:)((?:UV|PIP)_CACHE_DIR)\s*=\s*(?!['\"]?\$(?:\{\1\b|env:\1\b|\1\b))")
+_NO_CACHE = re.compile(r"--no-cache(?:-dir)?\b|\bUV_NO_CACHE\s*=\s*['\"]?(?:1|true)|\bPIP_NO_CACHE_DIR\s*=")
 _TORCH_WORD = re.compile(r"(?<![\w-])torch(?:\[[^\]]*\])?(?:[=<>~!]|\s|\"|'|$)")
 _CONSTRAINT_KEYS = ("PIP_CONSTRAINT", "UV_CONSTRAINT")
 _CONSTRAINED = re.compile(r"PIP_CONSTRAINT|UV_CONSTRAINT")
@@ -429,7 +441,7 @@ def unordered_group_pairs(jobs: dict, group_of) -> list[tuple[str, str, str]]:
 
 
 def lint_setup(doc: dict) -> list[Finding]:
-    """E109 / E110 / E111 / W105: the job-level setup order, read step by step, command by command."""
+    """E109 / E110 / E111 / E113 / W105 / W108: the job-level setup order, read step by step, command by command."""
     out: list[Finding] = []
     wf_env = doc.get("env") or {}
     jobs = doc.get("jobs") or {}
@@ -451,10 +463,14 @@ def lint_setup(doc: dict) -> list[Finding]:
         no_torch = str(env.get("AMD_CI_NO_TORCH", "")) == "1"
         constrained = _keys(env)
         venv = torch = probed = False
+        cached, cache_flagged = False, False
         for i, step in enumerate(job.get("steps") or []):
             if not isinstance(step, dict):
                 continue
             where = f"{job_name}/{step.get('name') or f'step[{i}]'}"
+            step_env = step.get("env") or {}
+            env_override = [k for k in ("UV_CACHE_DIR", "PIP_CACHE_DIR") if k in step_env or k in (job.get("env") or {})
+                            or k in wf_env]
             step_keys = constrained | _keys(step.get("env") or {})
             # A GITHUB_ENV write reaches the NEXT steps only; a step's env: and a shell export reach THIS step only.
             next_keys = set(constrained)
@@ -471,8 +487,11 @@ def lint_setup(doc: dict) -> list[Finding]:
                                     "torch install, installer, constraints.py or torch gate before it). Install "
                                     "ROCm torch (scaffold --windows-rocm-torch / --windows-studio) or declare "
                                     "`AMD_CI_NO_TORCH: \"1\"` on the job"))
-                if _VENV_MAKE.search(code):
+                if _VENV_MAKE.search(code) or _TORCH_VENV.search(code):
                     venv = True
+                if _CACHE_OVERRIDE.search(code) and not cache_flagged and cached:
+                    # a later torch install in this step reads the overridden dir
+                    env_override = env_override + [m.group(1) for m in _CACHE_OVERRIDE.finditer(code)]
                 if re.search(r"\bconstraints\.py\b.*--github-env", code):
                     next_keys |= set(_CONSTRAINT_KEYS)          # constraints.py --github-env writes both
                 elif re.search(r"(?:>>|Add-Content)[^\n]*GITHUB_ENV", code):
@@ -480,7 +499,31 @@ def lint_setup(doc: dict) -> list[Finding]:
                 if _SHELL_CONSTRAINT.search(code):
                     # `export PIP_CONSTRAINT=a UV_CONSTRAINT=b` sets both; `$env:UV_CONSTRAINT = ...` sets one.
                     step_keys = step_keys | set(re.findall(r"(?:^|\s|:)((?:PIP|UV)_CONSTRAINT)\s*=", code))
+                if _CACHE_SETUP.search(code):
+                    cached = True
                 inst = _find_install(code)
+                torch_install = bool(inst and _TORCH_WORD.search(inst.group("args"))) or bool(_INSTALLER.search(code)) \
+                    or bool(_TORCH_VENV.search(code))
+                if torch_install and not cache_flagged:
+                    why = None
+                    if not cached:
+                        why = ("before the preamble (or `host_cache.py root`) ran in this job, so no persistent cache "
+                               "root is set")
+                    elif env_override:
+                        why = f"with {'/'.join(env_override)} set in a workflow / job / step env: block"
+                    elif _NO_CACHE.search(code):
+                        why = "with the cache turned off (--no-cache-dir / UV_NO_CACHE)"
+                    if why:
+                        cache_flagged = True
+                        out.append(("E113", where,
+                                    f"installs torch {why}. The runners wipe $HOME and $RUNNER_TEMP every job: only the "
+                                    f"host cache root outlives it (lib/host_cache.py, run by lib/preamble.sh / "
+                                    f"preamble.ps1), and without it every job downloads and unpacks ROCm torch again"))
+                if inst and _TORCH_WORD.search(inst.group("args")) and not re.search(r"(?:^|\s)--dry-run\b", inst.group("args")):
+                    out.append(("W108", where,
+                                f"`{inst.group(0).strip()[:80]}` installs torch directly, missing this machine's "
+                                f"pre-built ROCm torch venv: use `host_cache.py torch-venv` (scaffold's zoo / "
+                                f"--windows-rocm-torch steps show the call)"))
                 if inst:
                     args = inst.group("args")
                     # `-c FILE` / `--no-deps` count for THIS install only (and never `python -c` before it).
@@ -493,8 +536,7 @@ def lint_setup(doc: dict) -> list[Finding]:
                                     f"constraints for it ({key}): its resolver may swap the ROCm torch for PyPI's. "
                                     f"Run lib/constraints.py right after the torch install (exports PIP_CONSTRAINT "
                                     f"/ UV_CONSTRAINT) or pass -c / --no-deps"))
-                if (inst and _TORCH_WORD.search(inst.group("args"))) or _INSTALLER.search(code) or _torch_gate(code) \
-                        or "constraints.py" in code:
+                if torch_install or _torch_gate(code) or "constraints.py" in code:
                     torch = True
             constrained = next_keys
     return out
