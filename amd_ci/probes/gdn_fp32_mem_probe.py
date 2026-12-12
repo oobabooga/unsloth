@@ -139,6 +139,52 @@ def run(obs):
                 except Exception as e:
                     rec["error"] = f"{type(e).__name__}: {str(e)[:500]}"
     obs["stats"] = dict(block._GDN_STATS)
+    for capture in ("default", "fullgraph"):
+        try:
+            obs[f"trace_{capture}"] = trace_peak(torch, layer, inputs, heads, dim, gen, capture)
+        except Exception as e:
+            obs[f"trace_{capture}"] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+
+
+def trace_peak(torch, layer, inputs, heads, dim, gen, capture):
+    torch._dynamo.reset()
+    compiled = torch.compile(layer, backend = "inductor", dynamic = True, fullgraph = capture == "fullgraph")
+    for _ in range(2):
+        args = inputs(2, 1024, torch.float32)
+        compiled(*args).backward(torch.randn(2, 1024, heads, dim, device = "cuda", generator = gen))
+    args = inputs(2, 1024, torch.float32)
+    dy = torch.randn(2, 1024, heads, dim, device = "cuda", generator = gen)
+    torch.cuda.synchronize()
+    torch.cuda.memory._record_memory_history(max_entries = 200000)
+    y = compiled(*args)
+    torch.autograd.backward(y, dy)
+    torch.cuda.synchronize()
+    snap = torch.cuda.memory._snapshot()
+    torch.cuda.memory._record_memory_history(enabled = None)
+    events = [e for dev in snap.get("device_traces", []) for e in dev]
+    alive, total, best, best_set, best_i = {}, 0, -1, {}, -1
+    timeline = []
+    for i, e in enumerate(events):
+        act = e.get("action")
+        if act == "alloc":
+            alive[e["addr"]] = e
+            total += e["size"]
+        elif act in ("free_requested",) and e["addr"] in alive:
+            total -= alive.pop(e["addr"])["size"]
+        timeline.append(total)
+        if total > best:
+            best, best_set, best_i = total, dict(alive), i
+
+    def where(e):
+        frames = [f for f in e.get("frames", []) if f.get("filename", "").endswith(".py")
+                  and "/torch/" not in f["filename"]]
+        return " <- ".join(f"{f['filename'].rsplit('/', 1)[-1]}:{f['line']}:{f['name']}" for f in frames[:5])
+
+    rows = sorted(((e["size"], where(e)) for e in best_set.values()), reverse = True)
+    return {"peak_mib_rel": round(best / 2**20, 3), "peak_event": best_i, "n_events": len(events),
+            "alive_at_peak": [[round(sz / 2**20, 4), w] for sz, w in rows[:60]],
+            "next_events": [[e.get("action"), round(e.get("size", 0) / 2**20, 4), where(e)]
+                            for e in events[max(0, best_i - 6):best_i + 6]]}
 
 
 if __name__ == "__main__":
