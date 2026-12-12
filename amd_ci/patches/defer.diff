@@ -1,0 +1,786 @@
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 318b189208..36d6245deb 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -10,7 +10,17 @@ card / toolchain / source; a stored winner is re-checked once per process. Never
+ 
+ Candidates: fastest bit-identical tiles of a 110-tile gfx1151 sweep (7-20% faster on large-N GEMMs); 256-row tiles
+ were 7-40% slower under Triton. Linux only by default: on Windows a prototype gave 2 of 9 non-identical renders.
+-``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE=0`` disables; ``=1`` also races on Windows and other RDNA cards."""
++``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE=0`` disables; ``=1`` also races on Windows and other RDNA cards.
++
++On an image render or load (``diffusion_int8_cutlass_defer.allow``) nothing races on the request path: a key with no
++in-process pick serves today's tile and queues one unit (its shape, today's tile, never its operands) on the deferred
++CUTLASS race thread, which runs it once a render has ended and Studio has been idle (a client busy past
++``_DEFER_TRICKLE_AFTER`` renders: one unit per render end). A unit races the tiles on seeded synthetic operands of the
++key's shape (exact int32 accumulation and the same fp32 epilogue, so the verdict does not depend on the values), stores
++the verdict as an inline race would, and publishes the winner before the next render is let in; that render re-records
++its CUDA graphs. A stored winner is re-checked the same way in a unit, on today's tile until it passes. A render that
++arrives stops an idle-spell unit at its next timing round; nothing of it is stored and it runs again later. Not armed
++(video) or ``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE_DEFER=0``: the race runs inline as before."""
+ 
+ from __future__ import annotations
+ 
+@@ -21,6 +31,12 @@ import threading
+ from typing import Any, Optional
+ 
+ TILE_RACE_ENV = "UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE"
++DEFER_ENV = "UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE_DEFER"
++# back-to-back renders before a never-idle client's queued keys race one per render end (the sm75 native defer's)
++_DEFER_TRICKLE_AFTER = 3
++_UNIT_SEED = 1234
++# free memory a unit leaves on the card beyond its operands and outputs
++_UNIT_HEADROOM = 512 << 20
+ _RACE_ARCHS = ("gfx1151",)
+ _RACE_PLATFORMS = ("linux",)
+ _RACE_MIN_M = 1024
+@@ -64,8 +80,16 @@ _STATE: dict = {
+     "races": 0,
+     "stored": 0,
+     "rejected": 0,
++    "deferred": 0,
++    "published": 0,
+ }
+ _STORE: list = [None]
++# key -> owner (``diffusion_int8_cutlass_defer.current_owner``) of a queued unit
++_DEFERRED: dict = {}
++
++
++class _Preempted(Exception):
++    """A render arrived while an idle-spell unit was timing: its partial race is dropped."""
+ 
+ 
+ def race_mode() -> str:
+@@ -77,6 +101,22 @@ def race_mode() -> str:
+     return "auto"
+ 
+ 
++def defer_enabled() -> bool:
++    raw = (os.environ.get(DEFER_ENV) or "").strip().lower()
++    return raw not in ("0", "false", "no", "off")
++
++
++def _defer_armed() -> bool:
++    """An image render / load armed the deferred race (video and unarmed callers race inline)."""
++    if not defer_enabled():
++        return False
++    try:
++        from . import diffusion_int8_cutlass_defer as defer
++        return bool(defer.allowed())
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def row_bucket(m: int) -> int:
+     """Power-of-two row bucket so text-length changes do not re-race."""
+     return 1 << (max(int(m), 1).bit_length() - 1)
+@@ -136,8 +176,9 @@ def _valid_tile(t: Any) -> Optional[tuple]:
+     return t if t in RACE_TILES else None
+ 
+ 
+-def _time_ms(torch, fns: dict) -> dict:
+-    """Median ms per arm. Syncs only the current stream: a device-wide sync can break a sibling capture."""
++def _time_ms(torch, fns: dict, stop = None) -> dict:
++    """Median ms per arm. Syncs only the current stream: a device-wide sync can break a sibling capture. ``stop()``
++    true between rounds (a render arrived at an idle-spell unit) raises ``_Preempted``."""
+     stream = torch.cuda.current_stream()
+     for f in fns.values():
+         f()
+@@ -145,6 +186,8 @@ def _time_ms(torch, fns: dict) -> dict:
+     names = list(fns)
+     got: dict = {nm: [] for nm in names}
+     for r in range(_ROUNDS):
++        if stop is not None and stop():
++            raise _Preempted()
+         for nm in names if r % 2 == 0 else names[::-1]:
+             e0 = torch.cuda.Event(enable_timing = True)
+             e1 = torch.cuda.Event(enable_timing = True)
+@@ -186,7 +229,7 @@ def _capturing(torch) -> bool:
+         return True
+ 
+ 
+-def _race(torch, launch, today_cfg, xq, xs, wq, ws, bias, out, m, n, k) -> tuple:
++def _race(torch, launch, today_cfg, xq, xs, wq, ws, bias, out, m, n, k, stop = None) -> tuple:
+     """(winning tile or None, record). ``record["errors"]`` counts candidates that raised (such a race is not stored)."""
+     rec: dict = {"m": int(m), "today": list(today_cfg), "equal": {}, "ms": {}, "errors": 0}
+     ref = torch.empty_like(out)
+@@ -197,6 +240,8 @@ def _race(torch, launch, today_cfg, xq, xs, wq, ws, bias, out, m, n, k) -> tuple
+         if tile == tuple(today_cfg):
+             continue
+         name = "x".join(map(str, tile))
++        if stop is not None and stop():
++            raise _Preempted()
+         try:
+             ok = _validate(torch, launch, tile, ref, scratch, xq, xs, wq, ws, bias, m, n, k)
+         except Exception as exc:  # noqa: BLE001 - a tile that does not build here is out of the race
+@@ -212,7 +257,7 @@ def _race(torch, launch, today_cfg, xq, xs, wq, ws, bias, out, m, n, k) -> tuple
+     if len(fns) == 1:
+         rec["pick"] = None
+         return None, rec
+-    ms = _time_ms(torch, fns)
++    ms = _time_ms(torch, fns) if stop is None else _time_ms(torch, fns, stop)
+     rec["ms"] = {
+         ("today" if nm == "today" else "x".join(map(str, nm))): round(v, 4) for nm, v in ms.items()
+     }
+@@ -245,6 +290,9 @@ def pick(
+         return None
+     key = _key(index, out, m, n, k, bias)
+     got = _STATE["picks"].get(key, _MISSING)
++    if got is not _MISSING and not (got is None and key in _DEFERRED and _dropped(key)):
++        return got
++    got = _STATE["picks"].get(key, _MISSING)
+     if got is not _MISSING:
+         return got
+     if not _arch_ok(index):
+@@ -258,6 +306,8 @@ def pick(
+                 "source": "preraced",
+             }
+         return None
++    if _defer_armed():
++        return _defer(index, launch, today_cfg, key, out, bias, m, n, k)
+     import torch
+ 
+     # the operand's card, not the caller's current one: its capture state, its stream, its timing events
+@@ -309,6 +359,216 @@ def _decide(torch, launch, today_cfg, key, xq, xs, wq, ws, bias, out, m, n, k) -
+         return None, {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+ 
+ 
++def _defer(index: int, launch, today_cfg: tuple, key: tuple, out, bias, m: int, n: int, k: int) -> None:
++    """Request path, armed: serve today's tile (None) and queue the key's unit; a stored loss serves at once."""
++    from functools import partial
++
++    from . import diffusion_int8_cutlass_defer as defer
++
++    card, skey = f"cuda:{key[0]}", _skey(key, today_cfg)
++    ikey = f"{card}|{skey}"
++    with _LOCK:
++        got = _STATE["picks"].get(key, _MISSING)
++        if got is not _MISSING:
++            return got  # another thread queued or decided it meanwhile
++        _STATE["picks"][key] = None
++    kind, tile, stored = "race", None, None
++    try:
++        stored = _store().get(card, skey)
++    except Exception:  # noqa: BLE001 - an unreadable store races again in the unit
++        stored = None
++    if isinstance(stored, dict) and "pick" in stored:
++        if stored.get("pick") is None:
++            with _LOCK:
++                _STATE["info"][ikey] = dict(stored, source = "stored")
++            return None
++        tile = _valid_tile(stored.get("pick"))
++        if tile is not None:
++            kind = "recheck"
++    spec = {
++        "kind": kind,
++        "tile": tile,
++        "stored": dict(stored) if kind == "recheck" else None,
++        "today": tuple(today_cfg),
++        "m": int(m),
++        "n": int(n),
++        "k": int(k),
++        "dtype": out.dtype,
++        "bias": None if bias is None else bias.dtype,
++    }
++    owner = defer.current_owner() or 0
++    with _LOCK:
++        _DEFERRED[key] = owner
++        _STATE["deferred"] += 1
++        _STATE["info"][ikey] = {"pick": None, "source": "deferred", "kind": kind}
++    try:
++        defer.schedule(
++            int(index),
++            [partial(_defer_unit, key, spec, launch)],
++            _logger(),
++            before = _defer_before,
++            after = _defer_after,
++            owner = owner,
++            # idle spells first: only a client busy past this many renders waits for one key per render
++            drain = False,
++            promote_after = _DEFER_TRICKLE_AFTER,
++        )
++    except Exception:  # noqa: BLE001 - never queued: the next call tries again, on today's tile meanwhile
++        with _LOCK:
++            _DEFERRED.pop(key, None)
++            _STATE["info"].pop(ikey, None)
++            if _STATE["picks"].get(key, _MISSING) is None:
++                _STATE["picks"].pop(key, None)
++    return None
++
++
++def _defer_before() -> bool:
++    return True
++
++
++def _defer_after() -> int:
++    return 0
++
++
++def _unit_device(torch, card: int):
++    return torch.device("cuda", int(card))
++
++
++def _free_bytes(torch, card: int) -> Optional[int]:
++    try:
++        return int(torch.cuda.mem_get_info(int(card))[0])
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _unit_operands(torch, spec: dict, card: int) -> tuple:
++    """Seeded synthetic operands of the key's shape on its card: int8 codes, positive fp32 row scales, a bias."""
++    dev = _unit_device(torch, card)
++    m, n, k = spec["m"], spec["n"], spec["k"]
++    gen = torch.Generator(device = dev)
++    gen.manual_seed(_UNIT_SEED)
++    xq = torch.randint(-127, 128, (m, k), generator = gen, dtype = torch.int8, device = dev)
++    wq = torch.randint(-127, 128, (n, k), generator = gen, dtype = torch.int8, device = dev)
++    xs = torch.rand((m, 1), generator = gen, dtype = torch.float32, device = dev) * 0.05 + 1e-3
++    ws = torch.rand((n,), generator = gen, dtype = torch.float32, device = dev) * 1e-2 + 1e-4
++    bias = None
++    if spec["bias"] is not None:
++        bias = torch.randn((n,), generator = gen, dtype = torch.float32, device = dev).to(spec["bias"])
++    out = torch.empty((m, n), dtype = spec["dtype"], device = dev)
++    return xq, xs, wq, ws, bias, out
++
++
++def _unit_bytes(torch, spec: dict) -> int:
++    m, n, k = spec["m"], spec["n"], spec["k"]
++    out = torch.empty((), dtype = spec["dtype"]).element_size()
++    # operands, scales, the output and the race's two (today's reference, scratch)
++    return m * k + n * k + 4 * (m + 2 * n) + 3 * m * n * out
++
++
++def _run_unit(torch, launch, spec: dict, key: tuple, stop) -> tuple:
++    """(winning tile or None, record) of one queued key on synthetic operands; raises ``_Preempted``."""
++    card, skey = f"cuda:{key[0]}", _skey(key, spec["today"])
++    m, n, k, today = spec["m"], spec["n"], spec["k"], spec["today"]
++    free = _free_bytes(torch, key[0])
++    need = _unit_bytes(torch, spec) + _UNIT_HEADROOM
++    if free is not None and free < need:
++        return None, {"pick": None, "error": f"skipped: {free >> 20} MiB free, {need >> 20} MiB needed"}
++    xq, xs, wq, ws, bias, out = _unit_operands(torch, spec, key[0])
++    if spec["kind"] == "recheck":
++        tile = spec["tile"]
++        ref = torch.empty_like(out)
++        launch(today, xq, xs, wq, ws, bias, ref, m, n, k)
++        same = _validate(torch, launch, tile, ref, torch.empty_like(out), xq, xs, wq, ws, bias, m, n, k)
++        del ref
++        if same:
++            return tile, dict(spec["stored"] or {}, source = "stored", recheck_equal = True)
++        # a stored winner that no longer reproduces today's output is never served: race the key again
++    win, rec = _race(torch, launch, today, xq, xs, wq, ws, bias, out, m, n, k, stop = stop)
++    with _LOCK:
++        _STATE["races"] += 1
++    if not rec["errors"] and _store().put(card, skey, {k_: rec[k_] for k_ in ("m", "today", "ms", "pick")}):
++        with _LOCK:
++            _STATE["stored"] += 1
++    _log(skey, rec, win)
++    return win, rec
++
++
++def _defer_unit(key: tuple, spec: dict, launch) -> Any:
++    """One queued key on the deferred race thread, between renders. False = held off or a render arrived (runs again
++    later, nothing stored); 1 = a winner was published (the next render re-records its CUDA graphs); 0 = today's."""
++    with _LOCK:
++        if key not in _DEFERRED:
++            return 0  # cancelled meanwhile
++    ikey = f"cuda:{key[0]}|{_skey(key, spec['today'])}"
++    if race_mode() == "off":
++        with _LOCK:
++            _DEFERRED.pop(key, None)
++        return 0
++    import threading as _threading
++
++    import torch
++
++    from . import diffusion_int8_cutlass_defer as defer
++    from .diffusion_cuda_graph import hold_device_off_capture
++
++    card = int(key[0])
++    # idle-only (``defer.race_idle``): a render arriving stops the unit at its next timing round
++    stop = defer.unit_stop()
++    win, rec = None, None
++    with hold_device_off_capture(card) as safe:
++        if not safe:
++            return False
++        try:
++            with torch.cuda.device(card):
++                win, rec = _run_unit(torch, launch, spec, key, stop)
++        except _Preempted:
++            return False
++        except Exception as exc:  # noqa: BLE001 - a failed unit keeps today's tile for this key, nothing stored
++            win = None
++            rec = {
++                "pick": None,
++                "error": "out of memory during the race (not stored; today's tile)"
++                if _is_oom(torch, exc)
++                else f"{type(exc).__name__}: {str(exc)[:200]}",
++            }
++    rec = dict(rec, deferred = True, thread = _threading.current_thread().name)
++    with _LOCK:
++        if _DEFERRED.pop(key, _MISSING) is _MISSING or race_mode() == "off":
++            return 0  # cancelled (an unload) while it ran: nothing of it serves
++        # published between renders: a render arriving now waits for this unit in ``render_begin``
++        _STATE["picks"][key] = win
++        _STATE["info"][ikey] = rec
++        if win is not None:
++            _STATE["published"] += 1
++    return 1 if win is not None else 0
++
++
++def _dropped(key: tuple) -> bool:
++    """A queued key whose unit the deferred race no longer holds (an unload or a failed load cancelled it): the next
++    call queues it again."""
++    try:
++        from . import diffusion_int8_cutlass_defer as defer
++        if defer.pending(key[0]):
++            return False
++    except Exception:  # noqa: BLE001
++        return False
++    with _LOCK:
++        if _DEFERRED.pop(key, _MISSING) is _MISSING:
++            return False
++        if _STATE["picks"].get(key, _MISSING) is None:
++            _STATE["picks"].pop(key, None)
++        return True
++
++
++def _logger() -> Any:
++    try:
++        from loggers import get_logger
++        return get_logger(__name__)
++    except Exception:  # noqa: BLE001
++        import logging
++        return logging.getLogger(__name__)
++
++
+ def reject(index: Optional[int], tile: tuple, out, m: int, n: int, k: int, bias) -> None:
+     """A raced tile failed to launch: its key takes today's tile for the rest of this process."""
+     if index is None:
+@@ -365,6 +625,10 @@ def report() -> dict:
+         "races": int(_STATE["races"]),
+         "stored": int(_STATE["stored"]),
+         "rejected": int(_STATE["rejected"]),
++        "deferred": int(_STATE["deferred"]),
++        "published": int(_STATE["published"]),
++        "pending": len(_DEFERRED),
++        "defer": defer_enabled(),
+         "mode": race_mode(),
+     }
+ 
+@@ -374,6 +638,7 @@ def reset() -> None:
+     with _LOCK:
+         _STATE["picks"].clear()
+         _STATE["info"].clear()
+-        for c in ("tile_calls", "today_calls", "races", "stored", "rejected"):
++        for c in ("tile_calls", "today_calls", "races", "stored", "rejected", "deferred", "published"):
+             _STATE[c] = 0
++        _DEFERRED.clear()
+         _STORE[0] = None
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+new file mode 100644
+index 0000000000..5d10d8e4c8
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+@@ -0,0 +1,400 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The RDNA int8 tile race runs between renders, not on the request path (CPU, fake launches and timings).
++
++Before, the first large call of each key raced every tile inline: on gfx1151 Qwen-Image-2.1 that added 5.75 s to the
++first render. On an image render the request now serves today's tile and queues the key; the deferred race thread
++races it on synthetic operands once Studio is idle and publishes the winner before the next render."""
++
++from __future__ import annotations
++
++import contextlib
++import threading
++import time
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_cuda_graph as cuda_graph
++import core.inference.diffusion_int8_cutlass_defer as defer
++import core.inference.diffusion_rdna_int8_tile_race as race
++
++TODAY = (128, 128, 128, 8, 8, 2)
++FAST, SLOW = race.RACE_TILES[0], race.RACE_TILES[1]
++KEY = "256x512|m4096|torch.bfloat16|bias0|today128x128x128x8x8x2"
++IKEY = "cuda:0|" + KEY
++
++
++class _Store:
++    def __init__(self, table = None):
++        self.table = dict(table or {})
++        self.puts = []
++
++    def get(self, card, key):
++        return self.table.get((card, key))
++
++    def put(self, card, key, value):
++        self.table[(card, key)] = value
++        self.puts.append((card, key, value))
++        return True
++
++
++@pytest.fixture
++def env(monkeypatch):
++    for name in (race.TILE_RACE_ENV, race.DEFER_ENV, defer.DEFER_ENV, defer.RACE_IDLE_ENV, defer.PER_RENDER_ENV):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setenv(defer.IDLE_ENV, "0")
++    defer._reset_for_tests()
++    race.reset()
++    store = _Store()
++    monkeypatch.setattr(race, "_store", lambda: store)
++    monkeypatch.setattr(race, "_arch_ok", lambda index: True)
++    monkeypatch.setattr(race, "_card_arch", lambda index: "gfx1151")
++    monkeypatch.setattr(race, "_unit_device", lambda _torch, card: torch.device("cpu"))
++    monkeypatch.setattr(race, "_free_bytes", lambda _torch, card: 1 << 40)
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
++    box = {
++        "store": store,
++        "ms": {},
++        "launches": [],
++        "threads": set(),
++        "wrong": set(),
++        "time_hook": None,
++    }
++
++    def fake_time(_torch, fns, stop = None):
++        hook = box["time_hook"]
++        if hook is not None:
++            hook(stop)
++        if stop is not None and stop():
++            raise race._Preempted()
++        return {nm: box["ms"].get(nm, 10.0) for nm in fns}
++
++    monkeypatch.setattr(race, "_time_ms", fake_time)
++
++    def launch(cfg, xq, xs, wq, ws, bias, out, m, n, k):
++        cfg = tuple(cfg)
++        box["launches"].append(cfg)
++        box["threads"].add(threading.current_thread().name)
++        out.fill_(1.0)
++        if cfg in box["wrong"]:
++            out[0, 0] = 2.0
++
++    box["launch"] = launch
++    yield box
++    defer._reset_for_tests()
++    race.reset()
++
++
++def _call(box, m = 4118, n = 256, k = 512, bias = None):
++    xq = torch.zeros(m, k, dtype = torch.int8)
++    out = torch.empty(m, n, dtype = torch.bfloat16)
++    return race.pick(0, box["launch"], TODAY, xq, None, None, None, bias, out, m, n, k)
++
++
++def _render(box, calls = ((4118, 256, 512),), cancel = None):
++    """One image render: the request path's picks inside ``render_begin`` / ``allow`` / ``render_end``."""
++    refresh = defer.render_begin(cancel = cancel)
++    got = []
++    with defer.allow():
++        for m, n, k in calls:
++            got.append(_call(box, m, n, k))
++    defer.render_end()
++    return refresh, got
++
++
++def _wait(pred, timeout = 10.0):
++    end = time.perf_counter() + timeout
++    while time.perf_counter() < end:
++        if pred():
++            return True
++        time.sleep(0.01)
++    return pred()
++
++
++def _idle_done():
++    return _wait(lambda: not defer.pending() and not defer.status()["running"])
++
++
++def test_request_path_never_races_or_validates(env, monkeypatch):
++    request = threading.current_thread().name
++
++    def no_request_race(real):
++        def wrapped(*a, **kw):
++            assert threading.current_thread().name != request, "raced on the request thread"
++            return real(*a, **kw)
++
++        return wrapped
++
++    monkeypatch.setattr(race, "_race", no_request_race(race._race))
++    monkeypatch.setattr(race, "_validate", no_request_race(race._validate))
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    defer.render_begin()
++    with defer.allow():
++        assert _call(env) is None
++        assert _call(env, 8300, 256, 512) is None  # another row bucket: another key
++    assert env["launches"] == []  # nothing ran on the request path, not even today's reference
++    assert race.report()["deferred"] == 2 and race.report()["races"] == 0
++    assert race.report()["keys"][IKEY]["source"] == "deferred"
++    defer.render_end()
++    assert _idle_done()
++    assert request not in env["threads"]
++    assert race.report()["races"] == 2
++
++
++def test_first_render_serves_today_and_an_idle_spell_stores_and_publishes(env):
++    env["ms"] = {"today": 10.0, FAST: 8.0, SLOW: 9.0}
++    refresh, got = _render(env)
++    assert got == [None] and not refresh
++    assert _idle_done()
++    ((card, key, rec),) = env["store"].puts
++    assert (card, key) == ("cuda:0", KEY) and rec["pick"] == list(FAST) and rec["m"] == 4118
++    info = race.report()["keys"][IKEY]
++    assert info["deferred"] is True and info["thread"] != threading.current_thread().name
++    assert race.report()["published"] == 1
++    # the next render re-records its CUDA graphs once, then serves the winner without racing again
++    assert defer.refresh_pending()
++    n = len(env["launches"])
++    refresh, got = _render(env)
++    assert refresh is True and got == [FAST] and len(env["launches"]) == n
++    refresh, got = _render(env)
++    assert refresh is False
++
++
++def test_unit_races_synthetic_operands_of_the_key_shape(env):
++    seen = []
++
++    def launch(cfg, xq, xs, wq, ws, bias, out, m, n, k):
++        seen.append((xq.shape, xq.dtype, xs.shape, xs.dtype, wq.shape, ws.shape, None if bias is None else
++                     (bias.shape, bias.dtype), out.shape, out.dtype, (m, n, k)))
++        assert float(xs.min()) > 0 and float(ws.min()) > 0
++        out.fill_(1.0)
++
++    env["launch"] = launch
++    defer.render_begin()
++    with defer.allow():
++        bias = torch.zeros(256, dtype = torch.bfloat16)
++        xq = torch.zeros(4118, 512, dtype = torch.int8)
++        out = torch.empty(4118, 256, dtype = torch.bfloat16)
++        assert race.pick(0, launch, TODAY, xq, None, None, None, bias, out, 4118, 256, 512) is None
++    defer.render_end()
++    assert _idle_done()
++    assert seen and all(
++        s == (torch.Size([4118, 512]), torch.int8, torch.Size([4118, 1]), torch.float32, torch.Size([256, 512]),
++              torch.Size([256]), (torch.Size([256]), torch.bfloat16), torch.Size([4118, 256]), torch.bfloat16,
++              (4118, 256, 512))
++        for s in seen
++    )
++
++
++def test_render_arriving_mid_unit_stops_it_and_nothing_is_stored(env):
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    started, release = threading.Event(), threading.Event()
++
++    def hook(stop):
++        if not release.is_set():
++            started.set()
++            assert release.wait(10)
++
++    env["time_hook"] = hook
++    _render(env)
++    assert started.wait(10)  # the idle-spell unit is timing
++    done = threading.Event()
++    box = {}
++
++    def second():
++        box["refresh"] = defer.render_begin()
++        done.set()
++
++    t = threading.Thread(target = second)
++    t.start()
++    assert _wait(lambda: defer._STATE["active"] == 1)
++    release.set()  # its next timing check sees the render
++    assert done.wait(10)
++    t.join()
++    assert env["store"].puts == [] and race.report()["keys"][IKEY]["source"] == "deferred"
++    assert race._STATE["picks"][next(iter(race._STATE["picks"]))] is None
++    assert defer.status()["yields"] == 1 and defer.pending()
++    defer.render_end()
++    assert _idle_done()  # it runs again in the next idle spell
++    assert [p[2]["pick"] for p in env["store"].puts] == [list(FAST)]
++
++
++def test_render_waits_for_at_most_the_unit_in_flight(env, monkeypatch):
++    monkeypatch.setenv(defer.RACE_IDLE_ENV, "0")  # idle units run to the end: a render waits for the one in flight
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    started, release = threading.Event(), threading.Event()
++    timed = []
++
++    def hook(stop):
++        timed.append(1)
++        if len(timed) == 1:
++            started.set()
++            assert release.wait(10)
++
++    env["time_hook"] = hook
++    _render(env, calls = ((4118, 256, 512), (4118, 512, 512), (4118, 1024, 512)))
++    assert started.wait(10)
++    done = threading.Event()
++    t = threading.Thread(target = lambda: (defer.render_begin(), done.set()))
++    t.start()
++    assert not done.wait(0.2)  # waits for the unit in flight
++    release.set()
++    assert done.wait(10)
++    t.join()
++    assert len(timed) == 1  # and only that one: the rest wait for the next idle spell
++    assert defer.pending()
++    defer.render_end()
++    assert _idle_done() and len(timed) == 3
++
++
++def test_stored_winner_rechecks_in_a_unit_and_serves_today_until_it_passes(env):
++    env["store"].table[("cuda:0", KEY)] = {"m": 4118, "today": list(TODAY), "ms": {}, "pick": list(FAST)}
++    refresh, got = _render(env)
++    assert got == [None] and env["launches"] == []
++    assert race.report()["keys"][IKEY]["kind"] == "recheck"
++    assert _idle_done()
++    assert race.report()["races"] == 0 and env["launches"] == [TODAY, FAST]
++    assert race.report()["keys"][IKEY]["recheck_equal"] is True
++    refresh, got = _render(env)
++    assert refresh is True and got == [FAST]
++
++
++def test_recheck_failure_never_serves_the_stored_tile(env):
++    env["store"].table[("cuda:0", KEY)] = {"m": 4118, "today": list(TODAY), "ms": {}, "pick": list(FAST)}
++    env["wrong"].add(FAST)
++    env["ms"] = {"today": 10.0, FAST: 1.0, SLOW: 9.9}  # SLOW inside the margin: today's
++    _render(env)
++    assert _idle_done()
++    assert race._STATE["picks"] == {(0, 256, 512, 4096, "torch.bfloat16", False): None}
++    assert race.report()["races"] == 1 and env["store"].table[("cuda:0", KEY)]["pick"] is None
++    refresh, got = _render(env)
++    assert got == [None]
++
++
++def test_stored_loss_serves_at_once_and_queues_nothing(env):
++    env["store"].table[("cuda:0", KEY)] = {"m": 4118, "today": list(TODAY), "ms": {}, "pick": None}
++    _, got = _render(env)
++    assert got == [None] and not defer.pending() and race.report()["deferred"] == 0
++    assert race.report()["keys"][IKEY]["source"] == "stored"
++
++
++def test_preraced_keys_still_short_circuit_when_armed(env, monkeypatch):
++    monkeypatch.setattr(race, "PRERACED_TODAY", {"gfx1151": frozenset({KEY})})
++    _, got = _render(env)
++    assert got == [None] and not defer.pending() and race.report()["deferred"] == 0
++    assert race.report()["keys"][IKEY] == {"pick": None, "source": "preraced"}
++
++
++def test_defer_kill_switch_restores_the_inline_race(env, monkeypatch):
++    monkeypatch.setenv(race.DEFER_ENV, "0")
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    _, got = _render(env)
++    assert got == [FAST] and not defer.pending() and race.report()["races"] == 1
++
++
++def test_unarmed_callers_race_inline(env):
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    assert _call(env) == FAST and not defer.pending()
++
++
++def test_race_kill_switch_queues_nothing(env, monkeypatch):
++    monkeypatch.setenv(race.TILE_RACE_ENV, "0")
++    _, got = _render(env)
++    assert got == [None] and not defer.pending() and env["launches"] == []
++
++
++def test_kill_switch_set_while_queued_publishes_nothing(env, monkeypatch):
++    defer.render_begin()
++    with defer.allow():
++        _call(env)
++    monkeypatch.setenv(race.TILE_RACE_ENV, "0")
++    defer.render_end()
++    assert _idle_done()
++    assert env["launches"] == [] and race.report()["published"] == 0
++
++
++def test_cancelled_unit_is_queued_again_by_the_next_load(env):
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    defer.render_begin()
++    with defer.allow():
++        _call(env)
++    defer.cancel()  # an unload drops the queued unit
++    defer.render_end()
++    assert _idle_done() and env["launches"] == []
++    # the next load's first call queues the key again (today's tile meanwhile), and its idle spell publishes it
++    _, got = _render(env)
++    assert got == [None] and race.report()["deferred"] == 2
++    assert _idle_done()
++    _, got = _render(env)
++    assert got == [FAST]
++
++
++def test_capture_on_the_card_holds_the_unit_off(env, monkeypatch):
++    holds = []
++
++    @contextlib.contextmanager
++    def held(card):
++        holds.append(card)
++        yield len(holds) > 1  # a capture records during the first try
++
++    monkeypatch.setattr(cuda_graph, "hold_device_off_capture", held)
++    env["ms"] = {"today": 10.0, FAST: 8.0}
++    _render(env)
++    assert _idle_done()
++    assert len(holds) >= 2 and race.report()["published"] == 1
++
++
++def test_short_memory_skips_the_unit_and_keeps_today(env, monkeypatch):
++    monkeypatch.setattr(race, "_free_bytes", lambda _torch, card: 1 << 20)
++    _render(env)
++    assert _idle_done()
++    assert env["launches"] == [] and env["store"].puts == []
++    assert "skipped" in race.report()["keys"][IKEY]["error"]
++
++
++def test_failed_unit_keeps_today_and_stores_nothing(env):
++    def launch(cfg, *a):
++        raise RuntimeError("Triton Error [HIP]: Code: 2, Messsage: out of memory")
++
++    env["launch"] = launch
++    _, got = _render(env)
++    assert _idle_done()
++    assert got == [None] and env["store"].puts == []
++    assert "out of memory" in race.report()["keys"][IKEY]["error"]
++    _, got = _render(env)
++    assert got == [None]
++
++
++def test_time_ms_checks_the_stop_between_rounds(monkeypatch):
++    class _Ev:
++        def record(self, *_a):
++            pass
++
++        def synchronize(self):
++            pass
++
++        def elapsed_time(self, _o):
++            return 1.0
++
++    class _Stream:
++        def synchronize(self):
++            pass
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
++    monkeypatch.setattr(torch.cuda, "Event", lambda **kw: _Ev())
++    calls = []
++    fns = {"today": lambda: calls.append(1)}
++    assert race._time_ms(torch, fns) == {"today": 1.0 / race._REPS}
++    rounds = []
++
++    def stop():
++        rounds.append(1)
++        return len(rounds) > 1
++
++    with pytest.raises(race._Preempted):
++        race._time_ms(torch, fns, stop)
++    assert len(rounds) == 2
