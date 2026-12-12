@@ -1,0 +1,419 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b2a349112433..18ee06a720f9 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2499,123 +2499,6 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
+     return n - 1;
+ }
+ 
+-// Gemma 4 FFN tail: two branch post-norms, their join, the final norm with the residual and the layer scalar
+-//   RMS_NORM(xa) -> MUL(wa), RMS_NORM(xb) -> MUL(wb) -> ADD, RMS_NORM -> MUL(wc) -> ADD(res) [-> MUL(scalar)]
+-// Off with GGML_CUDA_FUSE_NORM_JOIN=0.
+-static bool ggml_cuda_norm_join_enabled() {
+-    static const bool enabled = [] {
+-        const char * env = getenv("GGML_CUDA_FUSE_NORM_JOIN");
+-        return env == nullptr || atoi(env) != 0;
+-    }();
+-    return enabled;
+-}
+-
+-static int ggml_cuda_try_fuse_norm_join(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+-    static constexpr ggml_op ops[] = {
+-        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL,
+-    };
+-    // a fork/join of concurrent streams could fall inside the group
+-    if (!ggml_cuda_norm_join_enabled() || i + 8 > cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+-        return 0;
+-    }
+-    for (int k = 0; k < 8; ++k) {
+-        if (cgraph->nodes[i + k]->op != ops[k]) {
+-            return 0;
+-        }
+-    }
+-
+-    ggml_tensor * const * nd = cgraph->nodes + i;
+-
+-    // the operand of b that is not a
+-    const auto other = [](const ggml_tensor * b, const ggml_tensor * a) -> const ggml_tensor * {
+-        return b->src[0] == a ? b->src[1] : b->src[1] == a ? b->src[0] : nullptr;
+-    };
+-    // a norm weight: one F32 row as wide as the norm, multiplied in as the second operand
+-    const auto is_weight_of = [](const ggml_tensor * mul, const ggml_tensor * norm) {
+-        const ggml_tensor * w = mul->src[1];
+-        return mul->src[0] == norm && w->type == GGML_TYPE_F32 && w->ne[0] == norm->ne[0] && ggml_nelements(w) == w->ne[0] &&
+-               ggml_is_contiguous(w);
+-    };
+-
+-    if (!is_weight_of(nd[1], nd[0]) || !is_weight_of(nd[3], nd[2]) || !is_weight_of(nd[6], nd[5]) ||
+-        other(nd[4], nd[3]) != nd[1] || nd[5]->src[0] != nd[4]) {
+-        return 0;
+-    }
+-    const ggml_tensor * res = other(nd[7], nd[6]);
+-    if (res == nullptr) {
+-        return 0;
+-    }
+-
+-    // optional scalar output scale
+-    const ggml_tensor * scale = nullptr;
+-    int n = 8;
+-    if (i + 8 < cgraph->n_nodes && nd[8]->op == GGML_OP_MUL && nd[8]->src[0] == nd[7] && nd[8]->src[1]->type == GGML_TYPE_F32 &&
+-            ggml_nelements(nd[8]->src[1]) == 1 && ggml_are_same_shape(nd[8], nd[7])) {
+-        scale = nd[8]->src[1];
+-        n = 9;
+-    }
+-
+-    const ggml_tensor * xa  = nd[0]->src[0];
+-    const ggml_tensor * xb  = nd[2]->src[0];
+-    ggml_tensor *       dst = nd[n - 1];
+-
+-    // F32 rows with contiguous columns, all of the same shape; dst fully contiguous
+-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res }) {
+-        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(t, dst) ||
+-            t->nb[2] != t->ne[1]*t->nb[1] || t->nb[3] != t->ne[2]*t->nb[2] || t->nb[1] % 16 != 0 || (uintptr_t) t->data % 16 != 0) {
+-            return 0;
+-        }
+-    }
+-    for (int k = 0; k < n; ++k) {
+-        if (nd[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(nd[k], dst)) {
+-            return 0;
+-        }
+-    }
+-    if (!ggml_is_contiguous(dst) || (uintptr_t) dst->data % 16 != 0 || !ggml_cuda_rms_norm_join_supported(dst->ne[0]) ||
+-        ggml_nrows(dst) > INT32_MAX) {
+-        return 0;
+-    }
+-    for (const ggml_tensor * w : std::initializer_list<const ggml_tensor *>{ nd[1]->src[1], nd[3]->src[1], nd[6]->src[1] }) {
+-        if ((uintptr_t) w->data % 16 != 0) {
+-            return 0;
+-        }
+-    }
+-
+-    // the kernel reads every operand from memory, so none may be a node of the group
+-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res, nd[1]->src[1], nd[3]->src[1], nd[6]->src[1], scale }) {
+-        for (int k = 0; t && k < n; ++k) {
+-            if (t == nd[k]) {
+-                return 0;
+-            }
+-        }
+-    }
+-
+-    const int out = i + n - 1;
+-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
+-        return 0;
+-    }
+-
+-    // a block reads its whole row before it writes, so dst may be a row input itself; any other overlap is refused
+-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res }) {
+-        const bool same_rows = t->data == dst->data && ggml_is_contiguous(t);
+-        if (!same_rows && ggml_cuda_tensors_overlap(t, dst)) {
+-            return 0;
+-        }
+-    }
+-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ nd[1]->src[1], nd[3]->src[1], nd[6]->src[1], scale }) {
+-        if (t && ggml_cuda_tensors_overlap(t, dst)) {
+-            return 0;
+-        }
+-    }
+-
+-    ggml_cuda_op_rms_norm_join(*cuda_ctx,
+-        xa, nd[1]->src[1], ggml_get_op_params_f32(nd[0], 0),
+-        xb, nd[3]->src[1], ggml_get_op_params_f32(nd[2], 0),
+-        nd[6]->src[1], ggml_get_op_params_f32(nd[5], 0),
+-        res, scale, dst);
+-    return n - 1;
+-}
+-
+ // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
+ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+@@ -3777,12 +3660,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 2;
+     }
+ 
+-    if (node->op == GGML_OP_RMS_NORM) {
+-        if (int n = ggml_cuda_try_fuse_norm_join(cuda_ctx, cgraph, i)) {
+-            return n;
+-        }
+-    }
+-
+     // Snake activation: y = x + sin(a*x)^2 * inv_b
+     // Naive 5-op decomposition emitted by frontends: mul -> sin -> sqr -> mul -> add
+     if (ggml_can_fuse_subgraph(cgraph, i,
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index d13b30b736c6..4fe341d7efcb 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1085,181 +1085,6 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+     });
+ }
+ 
+-// Two branch post-norms, their join, the final norm and residual, and an optional scalar output scale in one kernel:
+-//   q = rms_norm(xb)*wb + rms_norm(xa)*wa;  dst = (rms_norm(q)*wc + res) [* s]
+-// Each step uses the arithmetic and reduction order of rms_norm_f32's vector path at the same block size as the separate
+-// RMS_NORM+MUL, RMS_NORM+MUL+ADD, RMS_NORM+MUL+ADD and MUL kernels it replaces. The compiler may still contract a multiply
+-// and an add differently in the two kernels (it differs between sm_86 and sm_120 for the same source), so the result can
+-// differ from them in the last bit.
+-// A block reads its whole row before any thread writes, so dst may be one of the row inputs itself.
+-template <int block_size, int vpt, bool has_scale>
+-static __global__ void __launch_bounds__(block_size) rms_norm_join_f32(const float * xa, const float * xb, const float * res, float * dst,
+-                                         const float * wa, const float * wb, const float * wc, const float * scale_out,
+-                                         const int ncols, const int64_t sa, const int64_t sb, const int64_t sr,
+-                                         const float eps_a, const float eps_b, const float eps_c) {
+-    ggml_cuda_pdl_lc();
+-    const int row = blockIdx.x;
+-    const int tid = threadIdx.x;
+-
+-    extern __shared__ float s_sum[];
+-
+-    ggml_cuda_pdl_sync();
+-
+-    const float4 * xa4 = (const float4 *) (xa  + row*sa);
+-    const float4 * xb4 = (const float4 *) (xb  + row*sb);
+-    const float4 * r4  = (const float4 *) (res + row*sr);
+-    float4       * d4  = (float4       *) (dst + (int64_t) row*ncols);
+-    const float4 * wa4 = (const float4 *) wa;
+-    const float4 * wb4 = (const float4 *) wb;
+-    const float4 * wc4 = (const float4 *) wc;
+-
+-    const int ncols4 = ncols / 4;
+-
+-    float4 as[vpt];
+-    float4 bs[vpt];
+-    float4 rs[vpt];
+-    float  tmp_a = 0.0f;
+-    float  tmp_b = 0.0f;
+-
+-#pragma unroll
+-    for (int k = 0; k < vpt; k++) {
+-        const int i = tid + k*block_size;
+-        if (i < ncols4) {
+-            as[k] = xa4[i];
+-            bs[k] = xb4[i];
+-            rs[k] = r4[i];
+-            tmp_a += as[k].x*as[k].x + as[k].y*as[k].y + as[k].z*as[k].z + as[k].w*as[k].w;
+-            tmp_b += bs[k].x*bs[k].x + bs[k].y*bs[k].y + bs[k].z*bs[k].z + bs[k].w*bs[k].w;
+-        }
+-    }
+-    // separate shared slots per reduction, so none waits for the previous one to finish reading
+-    tmp_a = block_reduce<block_reduce_method::SUM, block_size>(tmp_a, s_sum);
+-    tmp_b = block_reduce<block_reduce_method::SUM, block_size>(tmp_b, s_sum + 32);
+-    const float scale_a = rsqrtf(tmp_a / ncols + eps_a);
+-    const float scale_b = rsqrtf(tmp_b / ncols + eps_b);
+-
+-    float tmp_c = 0.0f;
+-#pragma unroll
+-    for (int k = 0; k < vpt; k++) {
+-        const int i = tid + k*block_size;
+-        if (i < ncols4) {
+-            float4 p = make_float4(scale_a*as[k].x, scale_a*as[k].y, scale_a*as[k].z, scale_a*as[k].w);
+-            // the separate kernel stores this product before the join adds it: round it on its own, as there
+-            const float4 ma = wa4[i];
+-            p.x = __fmul_rn(p.x, ma.x);
+-            p.y = __fmul_rn(p.y, ma.y);
+-            p.z = __fmul_rn(p.z, ma.z);
+-            p.w = __fmul_rn(p.w, ma.w);
+-
+-            float4 q = make_float4(scale_b*bs[k].x, scale_b*bs[k].y, scale_b*bs[k].z, scale_b*bs[k].w);
+-            const float4 mb = wb4[i];
+-            q.x *= mb.x;
+-            q.y *= mb.y;
+-            q.z *= mb.z;
+-            q.w *= mb.w;
+-            q.x += p.x;
+-            q.y += p.y;
+-            q.z += p.z;
+-            q.w += p.w;
+-
+-            bs[k] = q;
+-            tmp_c += q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+-        }
+-    }
+-    tmp_c = block_reduce<block_reduce_method::SUM, block_size>(tmp_c, s_sum + 64);
+-    const float scale_c = rsqrtf(tmp_c / ncols + eps_c);
+-
+-    [[maybe_unused]] float s = 1.0f;
+-    if constexpr (has_scale) {
+-        s = *scale_out;
+-    }
+-
+-#pragma unroll
+-    for (int k = 0; k < vpt; k++) {
+-        const int i = tid + k*block_size;
+-        if (i < ncols4) {
+-            float4 r = make_float4(scale_c*bs[k].x, scale_c*bs[k].y, scale_c*bs[k].z, scale_c*bs[k].w);
+-            const float4 mc = wc4[i];
+-            r.x *= mc.x;
+-            r.y *= mc.y;
+-            r.z *= mc.z;
+-            r.w *= mc.w;
+-            r.x += rs[k].x;
+-            r.y += rs[k].y;
+-            r.z += rs[k].z;
+-            r.w += rs[k].w;
+-            if constexpr (has_scale) {
+-                r.x *= s;
+-                r.y *= s;
+-                r.z *= s;
+-                r.w *= s;
+-            }
+-            d4[i] = r;
+-        }
+-    }
+-}
+-
+-bool ggml_cuda_rms_norm_join_supported(const int64_t ncols) {
+-    // the vector path of rms_norm_f32 with one float4 per thread; four per thread hold three rows each and run out of
+-    // registers at 1024 threads on sm_89, so wider rows stay unfused
+-    return ncols > 0 && ncols % 4 == 0 && ncols / 4 <= 1024;
+-}
+-
+-void ggml_cuda_op_rms_norm_join(ggml_backend_cuda_context & ctx,
+-        const ggml_tensor * xa, const ggml_tensor * wa, const float eps_a,
+-        const ggml_tensor * xb, const ggml_tensor * wb, const float eps_b,
+-        const ggml_tensor * wc, const float eps_c,
+-        const ggml_tensor * res, const ggml_tensor * scale, ggml_tensor * dst) {
+-    const int     ncols = dst->ne[0];
+-    const int64_t nrows = ggml_nrows(dst);
+-    GGML_ASSERT(ggml_cuda_rms_norm_join_supported(ncols));
+-    GGML_ASSERT(nrows <= INT32_MAX);
+-
+-    const float * xa_d  = (const float *) xa->data;
+-    const float * xb_d  = (const float *) xb->data;
+-    const float * r_d   = (const float *) res->data;
+-    float       * dst_d = (float       *) dst->data;
+-    const float * wa_d  = (const float *) wa->data;
+-    const float * wb_d  = (const float *) wb->data;
+-    const float * wc_d  = (const float *) wc->data;
+-    const float * s_d   = scale ? (const float *) scale->data : nullptr;
+-
+-    const int64_t sa = xa->nb[1] / sizeof(float);
+-    const int64_t sb = xb->nb[1] / sizeof(float);
+-    const int64_t sr = res->nb[1] / sizeof(float);
+-
+-    cudaStream_t stream = ctx.stream();
+-    const dim3   blocks_num(nrows, 1, 1);
+-
+-#define RMS_NORM_JOIN_LAUNCH(BLOCK_SIZE, VPT) \
+-    do { \
+-        const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+-        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, BLOCK_SIZE > WARP_SIZE ? 3 * 32 * sizeof(float) : 0, stream }; \
+-        if (s_d) { \
+-            ggml_cuda_kernel_launch(rms_norm_join_f32<BLOCK_SIZE, VPT, true>, launch_params, \
+-                xa_d, xb_d, r_d, dst_d, wa_d, wb_d, wc_d, s_d, ncols, sa, sb, sr, eps_a, eps_b, eps_c); \
+-        } else { \
+-            ggml_cuda_kernel_launch(rms_norm_join_f32<BLOCK_SIZE, VPT, false>, launch_params, \
+-                xa_d, xb_d, r_d, dst_d, wa_d, wb_d, wc_d, s_d, ncols, sa, sb, sr, eps_a, eps_b, eps_c); \
+-        } \
+-    } while (0)
+-
+-    // same block size and values per thread as rms_norm_f32_dispatch's vector path, which fixes the reduction order
+-    const int n4 = ncols / 4;
+-    if (n4 <= 32) {
+-        RMS_NORM_JOIN_LAUNCH(32, 1);
+-    } else if (n4 <= 128) {
+-        RMS_NORM_JOIN_LAUNCH(128, 1);
+-    } else if (n4 <= 256) {
+-        RMS_NORM_JOIN_LAUNCH(256, 1);
+-    } else if (n4 <= 512) {
+-        RMS_NORM_JOIN_LAUNCH(512, 1);
+-    } else {
+-        RMS_NORM_JOIN_LAUNCH(1024, 1);
+-    }
+-#undef RMS_NORM_JOIN_LAUNCH
+-}
+-
+ void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * grad  = dst->src[0]; // gradients
+     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 3b272fcbc7a7..ee554a893df0 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -30,12 +30,3 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
+ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
+         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
+-
+-// RMS_NORM(xa)*wa, RMS_NORM(xb)*wb, their sum, RMS_NORM of it *wc + res [* scale] in one launch (fusion.cu matches the graph)
+-bool ggml_cuda_rms_norm_join_supported(int64_t ncols);
+-
+-void ggml_cuda_op_rms_norm_join(ggml_backend_cuda_context & ctx,
+-        const ggml_tensor * xa, const ggml_tensor * wa, float eps_a,
+-        const ggml_tensor * xb, const ggml_tensor * wb, float eps_b,
+-        const ggml_tensor * wc, float eps_c,
+-        const ggml_tensor * res, const ggml_tensor * scale, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d1767ddcfac3..577f51c02998 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4720,57 +4720,6 @@ struct test_rms_norm_mul_add : public test_case {
+     }
+ };
+ 
+-// GGML_OP_RMS_NORM x3 + MUL + ADD: two branch post-norms, their join, the final norm with a residual, optional scalar scale
+-// (the Gemma 4 FFN tail, fused on CUDA)
+-struct test_rms_norm_join : public test_case {
+-    const std::array<int64_t, 4> ne;
+-    const bool has_scale;
+-
+-    std::string op_desc(ggml_tensor * t) override {
+-        GGML_UNUSED(t);
+-        return "RMS_NORM_JOIN";
+-    }
+-
+-    bool run_whole_graph() override { return true; }
+-
+-    std::string vars() override {
+-        return VARS_TO_STR2(ne, has_scale);
+-    }
+-
+-    test_rms_norm_join(std::array<int64_t, 4> ne = {64, 5, 4, 3}, bool has_scale = true)
+-        : ne(ne), has_scale(has_scale) {}
+-
+-    ggml_tensor * build_graph(ggml_context * ctx) override {
+-        ggml_tensor * xa  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+-        ggml_tensor * xb  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+-        ggml_tensor * res = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+-        ggml_tensor * wa  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+-        ggml_tensor * wb  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+-        ggml_tensor * wc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+-        ggml_set_name(xa, "xa");
+-        ggml_set_name(xb, "xb");
+-        ggml_set_name(res, "res");
+-
+-        ggml_tensor * a = ggml_mul(ctx, ggml_rms_norm(ctx, xa, 1e-6f), wa);
+-        ggml_tensor * b = ggml_mul(ctx, ggml_rms_norm(ctx, xb, 1e-5f), wb);
+-        ggml_tensor * out = ggml_add(ctx, a, b);
+-        out = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), wc);
+-        out = ggml_add(ctx, out, res);
+-        if (has_scale) {
+-            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+-            out = ggml_mul(ctx, out, s);
+-        }
+-        ggml_set_name(out, "out");
+-        return out;
+-    }
+-
+-    void initialize_tensors(ggml_context * ctx) override {
+-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+-            init_tensor_uniform(t, -10.f, 10.f);
+-        }
+-    }
+-};
+-
+ // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
+ struct test_add_add : public test_case {
+     const ggml_type type;
+@@ -17843,12 +17792,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
+     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
+-    for (int64_t n : { 64, 132, 512, 1024, 2816, 4096, 8192, 16384, 30 }) {
+-        for (bool has_scale : { true, false }) {
+-            test_cases.emplace_back(new test_rms_norm_join({ n, 1, 1, 1 }, has_scale));
+-            test_cases.emplace_back(new test_rms_norm_join({ n, 3, 2, 1 }, has_scale));
+-        }
+-    }
+     for (uint32_t n : { 768, 1024, 1280 }) {
+         for (bool bias : { false, true }) {
+             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 257, 1, 1 }, 1e-5f, false, true, bias));

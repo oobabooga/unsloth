@@ -1,0 +1,792 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b2a349112433..724e7a82eaec 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -22,7 +22,6 @@
+ #include "gated-norm.cuh"
+ #include "qsa-topk-sparse.cuh"
+ #include "rope.cuh"
+-#include "set-rows.cuh"
+ #include "snake.cuh"
+ #include "softcap.cuh"
+ #include "ssm-conv.cuh"
+@@ -359,22 +358,6 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
+     return true;
+ }
+ 
+-// The KV cache writes of llama-kv-cache clamp the rows of a float cache in place to a symmetric finite range: a CLAMP of
+-// src between src and the VIEW -> SET_ROWS. Returns the range end the fused write applies, 0 when the CLAMP is not one.
+-static float ggml_cuda_set_rows_clamp_lim(const ggml_tensor * clamp, const ggml_tensor * src, const ggml_tensor * set_rows) {
+-    if (clamp->op != GGML_OP_CLAMP || clamp->src[0] != src || clamp->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 ||
+-        clamp->data != src->data || !ggml_are_same_stride(clamp, src)) {
+-        return 0.0f;
+-    }
+-    if (set_rows->op != GGML_OP_SET_ROWS ||
+-        (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16)) {
+-        return 0.0f;
+-    }
+-    const float lo = ggml_get_op_params_f32(clamp, 0);
+-    const float hi = ggml_get_op_params_f32(clamp, 1);
+-    return hi > 0.0f && lo == -hi ? hi : 0.0f;
+-}
+-
+ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
+                                                     const ggml_tensor * mul,
+                                                     const ggml_tensor * rope) {
+@@ -1270,70 +1253,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+         }
+     }
+ 
+-    std::initializer_list<enum ggml_op> rms_norm_mul_rope_clamp_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+-    std::initializer_list<enum ggml_op> rope_clamp_set_rows_ops              = { GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+-    std::initializer_list<enum ggml_op> clamp_set_rows_ops                   = { GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+-
+-    if (is_equal(rms_norm_mul_rope_clamp_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 5 })) {
+-        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+-        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
+-        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+-        const ggml_tensor * clamp    = cgraph->nodes[node_idx + 3];
+-        const ggml_tensor * view     = cgraph->nodes[node_idx + 4];
+-        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 5];
+-
+-        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4}}) &&
+-            ggml_cuda_set_rows_clamp_lim(clamp, rope, set_rows) > 0.0f &&
+-            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+-            int out_nodes[] = { node_idx + 5 };
+-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+-        }
+-        return false;
+-    }
+-
+-    if (is_equal(rope_clamp_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+-        const ggml_tensor * rope     = cgraph->nodes[node_idx];
+-        const ggml_tensor * clamp    = cgraph->nodes[node_idx + 1];
+-        const ggml_tensor * view     = cgraph->nodes[node_idx + 2];
+-        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 3];
+-
+-        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}}) &&
+-            ggml_cuda_set_rows_clamp_lim(clamp, rope, set_rows) > 0.0f &&
+-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+-            int out_nodes[] = { node_idx + 3 };
+-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+-        }
+-        return false;
+-    }
+-
+-    // the in-place CLAMP is a view of a source outside the pattern, which ggml_can_fuse_subgraph refuses: check by hand
+-    if (is_equal(clamp_set_rows_ops, ops)) {
+-        if (node_idx + 2 >= cgraph->n_nodes) {
+-            return false;
+-        }
+-        const ggml_tensor * clamp    = cgraph->nodes[node_idx];
+-        const ggml_tensor * view     = cgraph->nodes[node_idx + 1];
+-        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
+-
+-        if (view->op != GGML_OP_VIEW || view->src[0] != clamp || set_rows->src[0] != view ||
+-            ggml_cuda_set_rows_clamp_lim(clamp, clamp->src[0], set_rows) <= 0.0f || !ggml_is_contiguous_rows(view)) {
+-            return false;
+-        }
+-        for (int k = 0; k < 3; ++k) {
+-            const ggml_tensor * n = cgraph->nodes[node_idx + k];
+-            if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (k < 2 && (n->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+-                return false;
+-            }
+-        }
+-        if (ggml_node_get_use_count(cgraph, node_idx) != 1 || ggml_node_get_use_count(cgraph, node_idx + 1) != 1) {
+-            return false;
+-        }
+-        // the fused write leaves the source itself unclamped: the clamp is for the cache rows, a later reader of the
+-        // source (e.g. attention over the current K/V) sees the values as computed
+-        return true;
+-    }
+-
+     std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+     std::initializer_list<enum ggml_op> rms_norm_mul_rope_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+ 
+@@ -3751,19 +3670,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
+-    // RoPE + clamp + view + set-rows: the clamped KV write of a float cache
+-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+-        ggml_tensor * set_rows = cgraph->nodes[i + 3];
+-        ggml_cuda_op_rope_fused(*cuda_ctx, cgraph->nodes[i], set_rows, ggml_get_op_params_f32(cgraph->nodes[i + 1], 1));
+-        return 3;
+-    }
+-
+-    // clamp + view + set-rows
+-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+-        ggml_cuda_op_set_rows_clamp(*cuda_ctx, cgraph->nodes[i + 2], ggml_get_op_params_f32(node, 1));
+-        return 2;
+-    }
+-
+     if (int n = ggml_cuda_try_fuse_gate_mul_add(*cuda_ctx, cgraph, i)) {
+         return n;
+     }
+@@ -4085,12 +3991,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return fused_node_count - 1;
+     }
+ 
+-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+-        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 5],
+-                                             ggml_get_op_params_f32(cgraph->nodes[i + 3], 1));
+-        return 5;
+-    }
+-
+     if (const int n_gated_norm = ggml_cuda_try_fuse_rms_norm_mul_gate(*cuda_ctx, cgraph, i)) {
+         return n_gated_norm;
+     }
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 0e599dedca48..94a6986ae013 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -40,12 +40,6 @@ static __device__ void rope_yarn(
+     }
+ }
+ 
+-// a rope that writes into a float KV cache (fused ROPE -> CLAMP -> VIEW -> SET_ROWS) clamps like the CLAMP kernel
+-template <typename D>
+-static __device__ __forceinline__ D rope_store(const float v, const float clamp_lim) {
+-    return ggml_cuda_cast<D>(clamp_lim > 0.0f ? fminf(fmaxf(v, -clamp_lim), clamp_lim) : v);
+-}
+-
+ template <bool forward, bool has_ff, typename T, typename D>
+ static __global__ void rope_norm(const T *            x,
+                                  D *                  dst,
+@@ -69,7 +63,6 @@ static __global__ void rope_norm(const T *            x,
+                                  const float *        freq_factors,
+                                  const int64_t *      row_indices,
+                                  const int            set_rows_stride,
+-                                 const float          clamp_lim,
+                                  const bool           inplace) {
+     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
+ 
+@@ -93,10 +86,6 @@ static __global__ void rope_norm(const T *            x,
+     }
+ 
+     const auto & store_coaelsced = [&](float x0, float x1) {
+-        if (clamp_lim > 0.0f) {
+-            x0 = fminf(fmaxf(x0, -clamp_lim), clamp_lim);
+-            x1 = fminf(fmaxf(x1, -clamp_lim), clamp_lim);
+-        }
+         if constexpr (std::is_same_v<float, D>) {
+             float2 v = make_float2(x0, x1);
+             ggml_cuda_memcpy_1<8>(dst + idst, &v);
+@@ -156,7 +145,6 @@ static __global__ void rope_neox(const T *            x,
+                                  const float *        freq_factors,
+                                  const int64_t *      row_indices,
+                                  const int            set_rows_stride,
+-                                 const float          clamp_lim,
+                                  const bool           inplace) {
+     ggml_cuda_pdl_lc();
+     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
+@@ -186,8 +174,8 @@ static __global__ void rope_neox(const T *            x,
+         if (inplace) {
+             return;
+         }
+-        dst[idst + i0 / 2 + 0] = rope_store<D>(ggml_cuda_cast<float>(x[ix + i0 / 2 + 0]), clamp_lim);
+-        dst[idst + i0 / 2 + 1] = rope_store<D>(ggml_cuda_cast<float>(x[ix + i0 / 2 + 1]), clamp_lim);
++        dst[idst + i0 / 2 + 0] = ggml_cuda_cast<D>(x[ix + i0 / 2 + 0]);
++        dst[idst + i0 / 2 + 1] = ggml_cuda_cast<D>(x[ix + i0 / 2 + 1]);
+ 
+         return;
+     }
+@@ -207,8 +195,8 @@ static __global__ void rope_neox(const T *            x,
+     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
+     const float x1 = ggml_cuda_cast<float>(x[ix + n_offs/2 + n_dims/2]);
+ 
+-    dst[idst + n_offs/2 + 0]          = rope_store<D>(x0 * cos_theta - x1 * sin_theta, clamp_lim);
+-    dst[idst + n_offs/2 + n_dims / 2] = rope_store<D>(x0 * sin_theta + x1 * cos_theta, clamp_lim);
++    dst[idst + n_offs/2 + 0]          = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
++    dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
+ }
+ 
+ static __device__ __forceinline__ int rope_mrope_pos_idx(
+@@ -266,7 +254,6 @@ static __global__ void rope_multi(const T *            x,
+                                   const bool           is_imrope,
+                                   const int64_t *      row_indices,
+                                   const int            set_rows_stride,
+-                                  const float          clamp_lim,
+                                   const bool           inplace) {
+     ggml_cuda_pdl_lc();
+     const int i0 = 2 * (blockDim.y * blockIdx.y + threadIdx.y);
+@@ -297,8 +284,8 @@ static __global__ void rope_multi(const T *            x,
+         if (inplace) {
+             return;
+         }
+-        dst[idst + i0/2 + 0] = rope_store<D>(ggml_cuda_cast<float>(x[ix + i0/2 + 0]), clamp_lim);
+-        dst[idst + i0/2 + 1] = rope_store<D>(ggml_cuda_cast<float>(x[ix + i0/2 + 1]), clamp_lim);
++        dst[idst + i0/2 + 0] = ggml_cuda_cast<D>(x[ix + i0/2 + 0]);
++        dst[idst + i0/2 + 1] = ggml_cuda_cast<D>(x[ix + i0/2 + 1]);
+ 
+         return;
+     }
+@@ -318,8 +305,8 @@ static __global__ void rope_multi(const T *            x,
+     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
+     const float x1 = ggml_cuda_cast<float>(x[ix + n_offs/2 + n_dims/2]);
+ 
+-    dst[idst + n_offs/2 + 0]        = rope_store<D>(x0*cos_theta - x1*sin_theta, clamp_lim);
+-    dst[idst + n_offs/2 + n_dims/2] = rope_store<D>(x0*sin_theta + x1*cos_theta, clamp_lim);
++    dst[idst + n_offs/2 + 0]        = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
++    dst[idst + n_offs/2 + n_dims/2] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
+ }
+ 
+ template <bool forward, bool has_ff, typename T>
+@@ -410,7 +397,6 @@ static void rope_norm_cuda(const T *            x,
+                            const float *        freq_factors,
+                            const int64_t *      row_indices,
+                            const int            set_rows_stride,
+-                           const float          clamp_lim,
+                            const bool           inplace,
+                            cudaStream_t         stream) {
+     GGML_ASSERT(ne00 % 2 == 0);
+@@ -423,11 +409,11 @@ static void rope_norm_cuda(const T *            x,
+     if (freq_factors == nullptr) {
+         rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+     } else {
+         rope_norm<forward, true><<<block_nums, block_dims, 0, stream>>>(
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+     }
+ }
+ 
+@@ -455,7 +441,6 @@ static void rope_neox_cuda(const T *            x,
+                            const float *        freq_factors,
+                            const int64_t *      row_indices,
+                            const int            set_rows_stride,
+-                           const float          clamp_lim,
+                            const bool           inplace,
+                            cudaStream_t         stream) {
+     GGML_ASSERT(ne00 % 2 == 0);
+@@ -469,11 +454,11 @@ static void rope_neox_cuda(const T *            x,
+     if (freq_factors == nullptr) {
+         ggml_cuda_kernel_launch(rope_neox<forward, false, T, D>, launch_params,
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+     } else {
+         ggml_cuda_kernel_launch(rope_neox<forward, true, T, D>, launch_params,
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+     }
+ }
+ 
+@@ -503,7 +488,6 @@ static void rope_multi_cuda(const T *            x,
+                             const bool           is_imrope,
+                             const int64_t *      row_indices,
+                             const int            set_rows_stride,
+-                            const float          clamp_lim,
+                             const bool           inplace,
+                             cudaStream_t         stream) {
+     GGML_ASSERT(ne00 % 2 == 0);
+@@ -517,12 +501,12 @@ static void rope_multi_cuda(const T *            x,
+         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+         ggml_cuda_kernel_launch(rope_multi<forward, false, T, D>, launch_params,
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
+     } else {
+         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+         ggml_cuda_kernel_launch(rope_multi<forward, true, T, D>, launch_params,
+             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
+-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, clamp_lim, inplace);
++            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
+     }
+ }
+ 
+@@ -572,8 +556,7 @@ static void rope_vision_cuda(const T *            x,
+ template <bool forward>
+ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
+                             ggml_tensor *               dst,
+-                            const ggml_tensor *         set_rows  = nullptr,
+-                            const float                 clamp_lim = 0.0f) {
++                            const ggml_tensor *         set_rows = nullptr) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const ggml_tensor * src2 = dst->src[2];
+@@ -670,27 +653,27 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
+             rope_neox_cuda<forward, float, float>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                   s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                   ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                  set_rows_stride, clamp_lim, inplace, stream);
++                                                  set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+             rope_neox_cuda<forward, float, half>((const float *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                  s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                  ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                 set_rows_stride, clamp_lim, inplace, stream);
++                                                 set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) {
+             rope_neox_cuda<forward, half, half>((const half *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                 s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                 ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                set_rows_stride, clamp_lim, inplace, stream);
++                                                set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_BF16) {
+             rope_neox_cuda<forward, nv_bfloat16, nv_bfloat16>((const nv_bfloat16 *) src0_d, (nv_bfloat16 *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                               s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                               ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                              set_rows_stride, clamp_lim, inplace, stream);
++                                                              set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F16) {
+             rope_neox_cuda<forward, nv_bfloat16, half>((const nv_bfloat16 *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                        s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                        ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                       set_rows_stride, clamp_lim, inplace, stream);
++                                                       set_rows_stride, inplace, stream);
+         } else {
+             GGML_ABORT("fatal error");
+         }
+@@ -699,27 +682,27 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
+             rope_multi_cuda<forward, float, float>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                    s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                    ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+-                                                   row_indices, set_rows_stride, clamp_lim, inplace, stream);
++                                                   row_indices, set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+             rope_multi_cuda<forward, float, half>((const float *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                   s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                   ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+-                                                  row_indices, set_rows_stride, clamp_lim, inplace, stream);
++                                                  row_indices, set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) {
+             rope_multi_cuda<forward, half, half>((const half *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                  s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                  ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+-                                                 row_indices, set_rows_stride, clamp_lim, inplace, stream);
++                                                 row_indices, set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_BF16) {
+             rope_multi_cuda<forward, nv_bfloat16, nv_bfloat16>((const nv_bfloat16 *) src0_d, (nv_bfloat16 *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                                s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                                ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+-                                                               row_indices, set_rows_stride, clamp_lim, inplace, stream);
++                                                               row_indices, set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F16) {
+             rope_multi_cuda<forward, nv_bfloat16, half>((const nv_bfloat16 *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                         s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                         ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+-                                                        row_indices, set_rows_stride, clamp_lim, inplace, stream);
++                                                        row_indices, set_rows_stride, inplace, stream);
+         } else {
+             GGML_ABORT("fatal error");
+         }
+@@ -744,27 +727,27 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
+             rope_norm_cuda<forward, float, float>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                   s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                   ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                  set_rows_stride, clamp_lim, inplace, stream);
++                                                  set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+             rope_norm_cuda<forward, float, half>((const float *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                  s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                  ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                 set_rows_stride, clamp_lim, inplace, stream);
++                                                 set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) {
+             rope_norm_cuda<forward, half, half>((const half *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                 s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                 ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                set_rows_stride, clamp_lim, inplace, stream);
++                                                set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_BF16) {
+             rope_norm_cuda<forward, nv_bfloat16, nv_bfloat16>((const nv_bfloat16 *) src0_d, (nv_bfloat16 *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                               s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                               ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                              set_rows_stride, clamp_lim, inplace, stream);
++                                                              set_rows_stride, inplace, stream);
+         } else if (src0->type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F16) {
+             rope_norm_cuda<forward, nv_bfloat16, half>((const nv_bfloat16 *) src0_d, (half *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                        s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                        ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+-                                                       set_rows_stride, clamp_lim, inplace, stream);
++                                                       set_rows_stride, inplace, stream);
+         } else {
+             GGML_ABORT("fatal error");
+         }
+@@ -779,8 +762,8 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     ggml_cuda_op_rope_impl<false>(ctx, dst);
+ }
+ 
+-void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope, ggml_tensor * set_rows, float clamp_lim) {
+-    ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows, clamp_lim);
++void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope, ggml_tensor * set_rows) {
++    ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
+ }
+ 
+ // fused RMS_NORM + MUL + ROPE (+ VIEW + SET_ROWS)
+@@ -800,7 +783,7 @@ static __global__ void rms_norm_mul_rope_f32(
+         const rope_corr_dims corr_dims, const float theta_scale,
+         const float * freq_factors,
+         const mrope_sections sections,
+-        const int64_t * row_indices, const int set_rows_stride, const float clamp_lim,
++        const int64_t * row_indices, const int set_rows_stride,
+         const bool is_neox, const bool is_mrope, const bool is_imrope) {
+     ggml_cuda_pdl_lc();
+     const int row = blockIdx.x;
+@@ -852,8 +835,8 @@ static __global__ void rms_norm_mul_rope_f32(
+                 const float x1 = scale * xc[ix1] * mulc[fastmodulo(ix1, mul_ncols_packed)];
+ 
+                 if (i0 >= n_dims) {
+-                    dstc[ix0] = rope_store<D>(x0, clamp_lim);
+-                    dstc[ix1] = rope_store<D>(x1, clamp_lim);
++                    dstc[ix0] = ggml_cuda_cast<D>(x0);
++                    dstc[ix1] = ggml_cuda_cast<D>(x1);
+                     continue;
+                 }
+ 
+@@ -866,8 +849,8 @@ static __global__ void rms_norm_mul_rope_f32(
+                 float sin_theta;
+                 rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+ 
+-                dstc[ix0] = rope_store<D>(x0*cos_theta - x1*sin_theta, clamp_lim);
+-                dstc[ix1] = rope_store<D>(x0*sin_theta + x1*cos_theta, clamp_lim);
++                dstc[ix0] = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
++                dstc[ix1] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
+             }
+ 
+             if constexpr (block_size > WARP_SIZE) {
+@@ -894,7 +877,7 @@ static void rms_norm_mul_rope_cuda(
+         const rope_corr_dims corr_dims,
+         const float * freq_factors,
+         const mrope_sections sections,
+-        const int64_t * row_indices, const int set_rows_stride, const float clamp_lim,
++        const int64_t * row_indices, const int set_rows_stride,
+         const bool is_neox, const bool is_mrope, const bool is_imrope, cudaStream_t stream) {
+     GGML_ASSERT(ncols % 2 == 0);
+ 
+@@ -918,13 +901,13 @@ static void rms_norm_mul_rope_cuda(
+                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+-                freq_factors, sections, row_indices, set_rows_stride, clamp_lim, is_neox, is_mrope, is_imrope);
++                freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope);
+         } else {
+             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<block_size, true, D, supports_mrope>, launch_params,
+                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+-                freq_factors, sections, row_indices, set_rows_stride, clamp_lim, is_neox, is_mrope, is_imrope);
++                freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope);
+         }
+     };
+ 
+@@ -949,7 +932,7 @@ static void rms_norm_mul_rope_cuda(
+ }
+ 
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+-        ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows, float clamp_lim) {
++        ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows) {
+     const ggml_tensor * x = rms_norm->src[0];
+     const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+ 
+@@ -1029,14 +1012,14 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+-            freq_factors, sections, row_indices, set_rows_stride, clamp_lim, is_neox, is_mrope, is_imrope, stream);
++            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
+     } else if (dst_type == GGML_TYPE_F16) {
+         rms_norm_mul_rope_cuda((const float *) x->data, (half *) dst_d,
+             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+-            freq_factors, sections, row_indices, set_rows_stride, clamp_lim, is_neox, is_mrope, is_imrope, stream);
++            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
+     } else {
+         GGML_ABORT("fatal error");
+     }
+diff --git a/ggml/src/ggml-cuda/rope.cuh b/ggml/src/ggml-cuda/rope.cuh
+index fd48cc1012dd..7ce2d71c508e 100644
+--- a/ggml/src/ggml-cuda/rope.cuh
++++ b/ggml/src/ggml-cuda/rope.cuh
+@@ -6,8 +6,6 @@ void ggml_cuda_op_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+-// clamp_lim > 0: the fused write clamps to [-clamp_lim, clamp_lim] (a CLAMP between the ROPE and the VIEW -> SET_ROWS)
+-void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows, float clamp_lim = 0.0f);
++void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
+ 
+-void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows,
+-                                          float clamp_lim = 0.0f);
++void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows);
+diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
+index f9a32dd4ac1c..672f880fb9fa 100644
+--- a/ggml/src/ggml-cuda/set-rows.cu
++++ b/ggml/src/ggml-cuda/set-rows.cu
+@@ -142,8 +142,7 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
+                                   const uint3   ne01,
+                                   const uint3   ne02,
+                                   const uint3   ne11_fd,
+-                                  const uint3   ne12_fd,
+-                                  const float   clamp_lim) {
++                                  const uint3   ne12_fd) {
+     const src_t * GGML_CUDA_RESTRICT src0 = src0_ptr;
+     const idx_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
+     dst_t       * GGML_CUDA_RESTRICT dst  = dst_ptr;
+@@ -179,13 +178,6 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
+     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
+     dst_t * dst_row_ptr    = dst + dst_row*s1 + i02*s2 + i03*s3;
+ 
+-    if constexpr (std::is_same_v<src_t, float>) {
+-        // fused CLAMP -> VIEW -> SET_ROWS: NaN maps to -clamp_lim, as in the CLAMP kernel
+-        if (clamp_lim > 0.0f) {
+-            dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(fminf(fmaxf(src0_row[i00], -clamp_lim), clamp_lim));
+-            return;
+-        }
+-    }
+     dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+ 
+     GGML_UNUSED(ne10);
+@@ -202,7 +194,7 @@ static void set_rows_cuda(
+         const size_t nb01, const size_t nb02, const size_t nb03,
+         const size_t nb10, const size_t nb11, const size_t nb12,
+         const size_t nb1, const size_t nb2, const size_t nb3,
+-        cudaStream_t stream, const float clamp_lim = 0.0f) {
++        cudaStream_t stream) {
+ 
+     const int64_t ne_total = ne00 * ne01 * ne02 * ne03;
+     const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
+@@ -231,7 +223,7 @@ static void set_rows_cuda(
+         ggml_cuda_kernel_launch(k_set_rows<src_t, idx_t, dst_t>, launch_params,
+             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01,
+             s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd, ne01_fd, ne02_fd,
+-            ne11_fd, ne12_fd, clamp_lim);
++            ne11_fd, ne12_fd);
+     }
+ }
+ 
+@@ -429,41 +421,3 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
+     }
+ }
+-
+-template<typename idx_t, typename dst_t>
+-static void set_rows_cuda_clamp(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+-                                const float clamp_lim) {
+-    GGML_TENSOR_BINARY_OP_LOCALS
+-
+-    set_rows_cuda((const float *) src0->data, (const idx_t *) src1->data, (dst_t *) dst->data,
+-        ne00, ne01, ne02, ne03,
+-        ne10, ne11, ne12, ne13,
+-        nb01, nb02, nb03,
+-        nb10, nb11, nb12,
+-        nb1, nb2, nb3,
+-        ctx.stream(), clamp_lim);
+-}
+-
+-template<typename idx_t>
+-static void set_rows_cuda_clamp(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+-                                const float clamp_lim) {
+-    switch (dst->type) {
+-        case GGML_TYPE_F32:  set_rows_cuda_clamp<idx_t, float>      (ctx, src0, src1, dst, clamp_lim); break;
+-        case GGML_TYPE_F16:  set_rows_cuda_clamp<idx_t, half>       (ctx, src0, src1, dst, clamp_lim); break;
+-        case GGML_TYPE_BF16: set_rows_cuda_clamp<idx_t, nv_bfloat16>(ctx, src0, src1, dst, clamp_lim); break;
+-        default: GGML_ABORT("unsupported type %s", ggml_type_name(dst->type));
+-    }
+-}
+-
+-void ggml_cuda_op_set_rows_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float clamp_lim) {
+-    const ggml_tensor * src0 = dst->src[0];
+-    const ggml_tensor * src1 = dst->src[1];
+-
+-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+-
+-    if (src1->type == GGML_TYPE_I64) {
+-        set_rows_cuda_clamp<int64_t>(ctx, src0, src1, dst, clamp_lim);
+-    } else {
+-        set_rows_cuda_clamp<int32_t>(ctx, src0, src1, dst, clamp_lim);
+-    }
+-}
+diff --git a/ggml/src/ggml-cuda/set-rows.cuh b/ggml/src/ggml-cuda/set-rows.cuh
+index ac84286d501b..c140c0873c8a 100644
+--- a/ggml/src/ggml-cuda/set-rows.cuh
++++ b/ggml/src/ggml-cuda/set-rows.cuh
+@@ -5,6 +5,3 @@
+ #define CUDA_SET_ROWS_BLOCK_SIZE 256
+ 
+ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+-
+-// SET_ROWS of an F32 src0 clamped to [-clamp_lim, clamp_lim] into an F32/F16/BF16 dst: the fused CLAMP -> VIEW -> SET_ROWS
+-void ggml_cuda_op_set_rows_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float clamp_lim);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 63bd006cb964..450fe8dff7a3 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -59,50 +59,6 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
+     }
+ }
+ 
+-// Masked KV cells still go through the attention math: a cell freed by seq_rm stays inside the padded KV window of
+-// later ubatches, and in a unified cache the cells of every other sequence do too. The mask removes them only while
+-// they hold finite values (NaN + -INF = NaN, 0*NaN = NaN), so one non-finite K/V row written by a broken request would
+-// poison every later request that reads the window, until the cell is overwritten. Quantized caches already store such
+-// rows as finite values; clamp the rows written into a float cache to its finite range (NaN maps to a range end).
+-//
+-// The clamp is an in-place CLAMP between the K/V row and its SET_ROWS. CUDA, ROCm and MUSA fold it into the cache write
+-// (SET_ROWS, or the fused ROPE -> SET_ROWS), so it costs no kernel there; on the other backends it would be a separate op
+-// that also breaks their ROPE -> SET_ROWS fusion, so by default the graph is left as it was.
+-// LLAMA_KV_FINITE=1 clamps on every backend, LLAMA_KV_FINITE=0 on none.
+-static bool llama_kv_cache_folds_clamp(const ggml_tensor * cache) {
+-    if (cache->buffer == nullptr || ggml_backend_buffer_is_host(cache->buffer)) {
+-        return false;
+-    }
+-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cache->buffer));
+-    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+-    if (reg == nullptr) {
+-        return false;
+-    }
+-    const char * name = ggml_backend_reg_name(reg);
+-    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 || strcmp(name, "MUSA") == 0;
+-}
+-
+-static ggml_tensor * llama_kv_cache_finite(ggml_context * ctx, ggml_tensor * cur, const ggml_tensor * cache) {
+-    static const int mode = [] {
+-        const char * e = getenv("LLAMA_KV_FINITE");
+-        return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
+-    }();
+-    if (mode == 0 || (mode < 0 && !llama_kv_cache_folds_clamp(cache))) {
+-        return cur;
+-    }
+-    float lim;
+-    switch (cache->type) {
+-        case GGML_TYPE_F16:  lim = 65504.0f;        break;
+-        case GGML_TYPE_BF16: lim = 3.38953139e38f;  break;
+-        case GGML_TYPE_F32:  lim = std::numeric_limits<float>::max(); break;
+-        default: return cur;
+-    }
+-    if (cur->type != GGML_TYPE_F32) {
+-        return cur;
+-    }
+-    return ggml_clamp(ctx, cur, -lim, lim);
+-}
+-
+ //
+ // llama_kv_cache
+ //
+@@ -1658,8 +1614,6 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
+ 
+     ggml_tensor * k = layers[ikv].k;
+ 
+-    k_cur = llama_kv_cache_finite(ctx, k_cur, k);
+-
+     const int64_t n_embd_head = k_cur->ne[0];
+     const int64_t n_head      = k_cur->ne[1];
+     const int64_t n_tokens    = k_cur->ne[2];
+@@ -1699,8 +1653,6 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+ 
+     auto * v = layers[ikv].v;
+ 
+-    v_cur = llama_kv_cache_finite(ctx, v_cur, v);
+-
+     const int64_t n_embd_head = v_cur->ne[0];
+     const int64_t n_head      = v_cur->ne[1];
+     const int64_t n_tokens    = v_cur->ne[2];
+diff --git a/tools/server/tests/unit/test_kv_nonfinite.py b/tools/server/tests/unit/test_kv_nonfinite.py
+deleted file mode 100644
+index ac8b1755f991..000000000000
+--- a/tools/server/tests/unit/test_kv_nonfinite.py
++++ /dev/null
+@@ -1,95 +0,0 @@
+-import os
+-import shutil
+-import sys
+-
+-import numpy as np
+-import pytest
+-
+-from utils import *
+-
+-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "gguf-py"))
+-from gguf import GGUFReader  # noqa: E402
+-
+-# A request whose hidden state turns non-finite (here: a token with a NaN embedding row) writes NaN K/V rows into the
+-# cache. Those cells stay behind after the request ends, either freed but inside the padded KV window of the next
+-# ubatch, or still owned by another sequence of a unified cache. Without flash attention the mask is added to KQ
+-# (NaN + -INF = NaN), so every later request that reads the window decodes from NaN logits.
+-# The clamp that keeps the rows finite is on by default only where the backend folds it into the cache write (CUDA,
+-# ROCm, MUSA); LLAMA_KV_FINITE=1 turns it on here too.
+-
+-MODEL_URL = "https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K.gguf"
+-POISON_TOKEN = 300
+-
+-server: ServerProcess
+-
+-
+-def poisoned_model() -> str:
+-    os.makedirs("./tmp", exist_ok=True)
+-    src = download_file(MODEL_URL, "./tmp/stories260K.gguf")
+-    dst = "./tmp/stories260K-nan-token.gguf"
+-    if not os.path.exists(dst):
+-        shutil.copyfile(src, dst + ".part")
+-        reader = GGUFReader(dst + ".part", "r+")
+-        embd = next(t for t in reader.tensors if t.name == "token_embd.weight")
+-        assert embd.tensor_type.name == "F32"
+-        embd.data[POISON_TOKEN, :] = np.nan
+-        reader.data.flush()
+-        del reader
+-        os.replace(dst + ".part", dst)
+-    return dst
+-
+-
+-@pytest.fixture(autouse=True)
+-def create_server(monkeypatch):
+-    global server
+-    if "LLAMA_KV_FINITE" not in os.environ:
+-        monkeypatch.setenv("LLAMA_KV_FINITE", "1")
+-    server = ServerPreset.tinyllama2()
+-    server.model_hf_repo = None
+-    server.model_hf_file = None
+-    server.model_file = poisoned_model()
+-    server.n_ctx = 512
+-    server.n_predict = 16
+-    server.temperature = 0.0
+-    server.ctk = "f16"
+-    server.ctv = "f16"
+-    yield
+-    server.stop()
+-
+-
+-PROMPT = "Once upon a time"
+-
+-
+-def complete(prompt, id_slot: int) -> str:
+-    res = server.make_request("POST", "/completion", data={
+-        "prompt": prompt,
+-        "id_slot": id_slot,
+-        "cache_prompt": False,
+-        "n_predict": 16,
+-        "temperature": 0.0,
+-    })
+-    assert res.status_code == 200
+-    return res.body["content"]
+-
+-
+-@pytest.mark.parametrize("fa,n_slots,kv_unified,slot_poison,slot_clean", [
+-    ("off", 1, False, 0, 0),  # freed cells of the same sequence
+-    ("off", 2, True,  0, 1),  # live cells of another sequence in a unified cache
+-    ("on",  1, False, 0, 0),
+-    ("on",  2, True,  0, 1),
+-])
+-def test_nonfinite_kv_does_not_leak_into_later_requests(fa, n_slots, kv_unified, slot_poison, slot_clean):
+-    global server
+-    server.fa = fa
+-    server.n_slots = n_slots
+-    server.kv_unified = kv_unified
+-    server.start()
+-
+-    expected = complete(PROMPT, slot_clean)
+-    assert len(expected) > 0
+-
+-    # the poison token early in a long prompt leaves NaN K/V rows in most of the cells it used
+-    tokens = server.make_request("POST", "/tokenize", data={"content": PROMPT * 20}).body["tokens"]
+-    complete([POISON_TOKEN] + tokens, slot_poison)
+-
+-    assert complete(PROMPT, slot_clean) == expected
