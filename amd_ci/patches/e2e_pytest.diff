@@ -1,0 +1,432 @@
+diff --git a/studio/backend/core/training/rocm_blas_env.py b/studio/backend/core/training/rocm_blas_env.py
+new file mode 100644
+index 0000000000..655c83bf97
+--- /dev/null
++++ b/studio/backend/core/training/rocm_blas_env.py
+@@ -0,0 +1,165 @@
++"""hipBLASLt for the Windows ROCm training worker, where measured faster.
++
++On gfx1151 Linux, unsloth_zoo switches training GEMMs to hipBLASLt when the model is prepared. Windows ROCm torch
++ignores the runtime BLAS setter, so there only TORCH_BLAS_PREFER_HIPBLASLT=1 set before torch is imported switches
++it, and it is process wide. Studio knows the run's config before it spawns the worker, so it sets the variable in
++the worker's environment only for configs measured faster (gfx1151, Windows 11, torch 2.11.0+rocm7.14.0, rocBLAS
++vs hipBLASLt step time on Qwen3 0.6B / 1.7B / 4B):
++  LoRA (16-bit) and QLoRA (4-bit), 1.7B: 5-10% faster; 4B: 9-17% faster (seq 512 / 1024 / 2048).
++  0.6B: LoRA +1 to +3% slower at seq 1024 / 2048 (faster at 512), QLoRA up to +6% slower.
++  Full finetuning: 0.6B +8 to +15% slower, 1.7B +1 to +2% slower, 4B no change.
++So the rule is LoRA/QLoRA on a dense text model of at least 1.7B parameters; anything else keeps rocBLAS.
++
++A user-set TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT always wins. UNSLOTH_ROCM_PREFER_ROCBLAS=1 keeps
++rocBLAS (kill switch); =0 asks for hipBLASLt for every config. Linux, macOS, CUDA, CPU: nothing is set.
++"""
++
++from __future__ import annotations
++
++import os
++import sys
++from typing import Any, Callable, Mapping, Optional
++
++from loggers import get_logger
++
++logger = get_logger(__name__)
++
++ENV = "TORCH_BLAS_PREFER_HIPBLASLT"
++USER_PINS = ("TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT")
++PREFER_ROCBLAS_ENV = "UNSLOTH_ROCM_PREFER_ROCBLAS"
++# Measured archs only; widen with evidence.
++MEASURED_ARCHES = frozenset({"gfx1151"})
++MIN_HIP = (7, 13)
++# Smallest measured-faster model (Qwen3-1.7B, 1.72B parameters); 0.6B was slower.
++MIN_PARAMS = 1_700_000_000
++TRAINING_TYPE = "LoRA/QLoRA"
++# Measured on text-only dense runs; these run another GEMM mix.
++_UNMEASURED_KINDS = ("is_embedding", "is_decision", "is_dataset_image", "is_dataset_audio")
++
++
++def _prefer_rocblas_flag(environ: Mapping[str, str]) -> Optional[bool]:
++    value = environ.get(PREFER_ROCBLAS_ENV)
++    if value is None:
++        return None
++    value = value.strip().lower()
++    if value in ("1", "on", "true", "yes"):
++        return True
++    if value in ("0", "off", "false", "no"):
++        return False
++    return None
++
++
++def _hip_at_least(version: Any, minimum: tuple) -> bool:
++    try:
++        parts = str(version).split("+")[0].split(".")
++        return (int(parts[0]), int(parts[1])) >= tuple(minimum)
++    except Exception:
++        return False
++
++
++def _visible_rocm_arches(torch_module: Any) -> list[str]:
++    """gfx names of every device this process sees, [] when torch is not a ROCm build or the read fails."""
++    try:
++        if not getattr(getattr(torch_module, "version", None), "hip", None):
++            return []
++        cuda = torch_module.cuda
++        if not cuda.is_available():
++            return []
++        count = max(int(cuda.device_count()), 1)
++        return sorted(
++            {
++                str(getattr(cuda.get_device_properties(i), "gcnArchName", "") or "")
++                .split(":")[0]
++                .strip()
++                for i in range(count)
++            }
++        )
++    except Exception:
++        return []
++
++
++def _model_params(config: Mapping[str, Any], hf_token: Optional[str]) -> Optional[int]:
++    """Total parameters of a dense model from its config.json (cached; never runs remote code), None if unknown
++    or a mixture of experts."""
++    try:
++        from utils.hardware.hardware import (
++            _load_config_for_gpu_estimate,
++            _resolve_model_identifier_for_gpu_estimate,
++        )
++        from utils.hardware.vram_estimation import compute_total_params, extract_arch_config
++
++        name = (
++            config.get("model_snapshot_path")
++            or config.get("model_local_path")
++            or config["model_name"]
++        )
++        name = _resolve_model_identifier_for_gpu_estimate(name, hf_token = hf_token)
++        hf_config = _load_config_for_gpu_estimate(name, hf_token = hf_token)
++        arch = extract_arch_config(hf_config) if hf_config is not None else None
++        if arch is None or arch.num_experts:
++            return None
++        return int(compute_total_params(arch))
++    except Exception as exc:
++        logger.debug("hipBLASLt rule: model size unknown: %s", exc)
++        return None
++
++
++def config_measured_faster(*, training_type: str, params: Optional[int]) -> bool:
++    """True only inside the measured-faster region: LoRA/QLoRA (16-bit or 4-bit, every tested seq length), dense
++    model >= MIN_PARAMS."""
++    return training_type == TRAINING_TYPE and params is not None and params >= MIN_PARAMS
++
++
++def worker_blas_env(
++    config: Mapping[str, Any],
++    hf_token: Optional[str] = None,
++    *,
++    platform: Optional[str] = None,
++    environ: Optional[Mapping[str, str]] = None,
++    torch_module: Any = None,
++    params_fn: Optional[Callable[[Mapping[str, Any], Optional[str]], Optional[int]]] = None,
++) -> dict[str, str]:
++    """Env to add to the training worker: {TORCH_BLAS_PREFER_HIPBLASLT: "1"} or {}. Never raises."""
++    try:
++        platform = sys.platform if platform is None else platform
++        if not platform.startswith("win"):
++            return {}
++        environ = os.environ if environ is None else environ
++        if any(k in environ for k in USER_PINS):
++            return {}
++        flag = _prefer_rocblas_flag(environ)
++        if flag is True:
++            return {}
++        # The parent imported torch for hardware detection; never import it here just to decide.
++        torch_module = sys.modules.get("torch") if torch_module is None else torch_module
++        if torch_module is None:
++            return {}
++        arches = _visible_rocm_arches(torch_module)
++        if not arches:
++            return {}
++        if flag is False:
++            # Asked for hipBLASLt; on Windows only the pre-import env can honour it.
++            return {ENV: "1"}
++        if any(a not in MEASURED_ARCHES for a in arches):
++            return {}
++        if not _hip_at_least(getattr(torch_module.version, "hip", None), MIN_HIP):
++            return {}
++        if config.get("batch_members") or any(config.get(k) for k in _UNMEASURED_KINDS):
++            # Multi-adapter batches, embedding / decision / vision / audio runs: not measured.
++            return {}
++        params = (params_fn or _model_params)(config, hf_token)
++        if not config_measured_faster(
++            training_type = str(config.get("training_type") or ""),
++            params = params,
++        ):
++            return {}
++        logger.info(
++            "Windows ROCm %s: training worker uses hipBLASLt (%s=1; set %s=1 to keep rocBLAS)",
++            arches[0],
++            ENV,
++            PREFER_ROCBLAS_ENV,
++        )
++        return {ENV: "1"}
++    except Exception as exc:
++        logger.debug("hipBLASLt rule skipped: %s", exc)
++        return {}
+diff --git a/studio/backend/core/training/training.py b/studio/backend/core/training/training.py
+index 4dd31aa34a..5022007d37 100644
+--- a/studio/backend/core/training/training.py
++++ b/studio/backend/core/training/training.py
+@@ -2004,6 +2004,10 @@ class TrainingBackend:
+             from utils.hf_cache_settings import child_environment_for_spawn, get_hf_cache_paths
+ 
+             cache_env = get_hf_cache_paths().child_env({})
++            # Before the worker imports torch: Windows ROCm reads the BLAS choice only from the env.
++            from .rocm_blas_env import worker_blas_env
++
++            cache_env.update(worker_blas_env(config, hf_token))
+ 
+             try:
+                 with (
+@@ -2704,7 +2708,10 @@ class TrainingBackend:
+             cache_env = getattr(self, "_last_hf_cache_env", None)
+             if not cache_env:
+                 from utils.hf_cache_settings import get_hf_cache_paths
++                from .rocm_blas_env import worker_blas_env
++
+                 cache_env = get_hf_cache_paths().child_env({})
++                cache_env.update(worker_blas_env(config))
+             from utils.hf_cache_settings import child_environment_for_spawn
+             from utils.transformers_version import sidecar_swap_in_progress
+ 
+diff --git a/studio/backend/tests/test_rocm_blas_env.py b/studio/backend/tests/test_rocm_blas_env.py
+new file mode 100644
+index 0000000000..b5246baa87
+--- /dev/null
++++ b/studio/backend/tests/test_rocm_blas_env.py
+@@ -0,0 +1,229 @@
++"""Windows ROCm training worker: TORCH_BLAS_PREFER_HIPBLASLT=1 only for measured-faster configs."""
++
++import ast
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++from core.training import rocm_blas_env as rbe
++
++ENV = {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}
++B17 = 1_720_565_760  # Qwen3-1.7B
++B4 = 4_022_456_320  # Qwen3-4B
++B06 = 596_041_728  # Qwen3-0.6B
++
++
++def fake_torch(
++    arches = ("gfx1151:xnack-",),
++    hip = "7.14.60850",
++    available = True,
++):
++    props = [types.SimpleNamespace(gcnArchName = a) for a in arches]
++    cuda = types.SimpleNamespace(
++        is_available = lambda: available,
++        device_count = lambda: len(props),
++        get_device_properties = lambda i: props[i],
++    )
++    return types.SimpleNamespace(version = types.SimpleNamespace(hip = hip), cuda = cuda)
++
++
++def cfg(
++    training_type = "LoRA/QLoRA",
++    load_in_4bit = False,
++    seq = 2048,
++    **extra,
++):
++    return {
++        "model_name": "unsloth/Qwen3-1.7B",
++        "training_type": training_type,
++        "load_in_4bit": load_in_4bit,
++        "max_seq_length": seq,
++        **extra,
++    }
++
++
++def decide(
++    config,
++    params = B17,
++    platform = "win32",
++    environ = None,
++    torch_module = None,
++):
++    calls = []
++
++    def params_fn(c, token):
++        calls.append(c)
++        if isinstance(params, Exception):
++            raise params
++        return params
++
++    out = rbe.worker_blas_env(
++        config,
++        platform = platform,
++        environ = {} if environ is None else environ,
++        torch_module = fake_torch() if torch_module is None else torch_module,
++        params_fn = params_fn,
++    )
++    return out, calls
++
++
++@pytest.mark.parametrize("load_in_4bit", [False, True])
++@pytest.mark.parametrize("seq", [512, 1024, 2048])
++@pytest.mark.parametrize("params", [B17, B4])
++def test_windows_gfx1151_lora_qlora_from_1_7b_sets_hipblaslt(load_in_4bit, seq, params):
++    assert decide(cfg(load_in_4bit = load_in_4bit, seq = seq), params = params)[0] == ENV
++
++
++@pytest.mark.parametrize(
++    "config, params",
++    [
++        (cfg(), B06),  # 0.6B LoRA measured slower at seq 1024 / 2048
++        (cfg(load_in_4bit = True), B06),  # 0.6B QLoRA measured slower
++        (cfg("Full Finetuning"), B06),
++        (cfg("Full Finetuning"), B17),
++        (cfg("Full Finetuning"), B4),
++        (cfg("Continued Pretraining"), B4),  # not measured
++        (cfg(), None),  # size unknown (or MoE)
++        (cfg(), 1_500_000_000),  # below the smallest measured-faster size
++        (cfg(batch_members = [{"run_id": "a"}]), B4),
++        (cfg(is_embedding = True), B4),
++        (cfg(is_decision = True), B4),
++        (cfg(is_dataset_image = True), B4),
++        (cfg(is_dataset_audio = True), B4),
++    ],
++)
++def test_unmeasured_or_slower_configs_keep_rocblas(config, params):
++    assert decide(config, params = params)[0] == {}
++
++
++@pytest.mark.parametrize("platform", ["linux", "darwin", "cygwin_not_win"])
++def test_non_windows_is_untouched(platform):
++    out, calls = decide(cfg(), params = B4, platform = platform)
++    assert out == {} and calls == []
++
++
++def test_linux_gfx1151_rocm_is_untouched_even_with_kill_switch_off():
++    out, calls = decide(cfg(), B4, platform = "linux", environ = {"UNSLOTH_ROCM_PREFER_ROCBLAS": "0"})
++    assert out == {} and calls == []
++
++
++def test_cuda_torch_on_windows_is_untouched():
++    out, calls = decide(cfg(), B4, torch_module = fake_torch(arches = (), hip = None))
++    assert out == {} and calls == []
++    out, _ = decide(
++        cfg(), B4, environ = {"UNSLOTH_ROCM_PREFER_ROCBLAS": "0"}, torch_module = fake_torch(hip = None)
++    )
++    assert out == {}
++
++
++def test_no_torch_or_no_gpu_is_untouched(monkeypatch):
++    monkeypatch.delitem(sys.modules, "torch", raising = False)
++    assert rbe.worker_blas_env(cfg(), platform = "win32", environ = {}, params_fn = lambda c, t: B4) == {}
++    assert decide(cfg(), B4, torch_module = fake_torch(available = False))[0] == {}
++
++
++@pytest.mark.parametrize(
++    "arches", [("gfx1100",), ("gfx1201",), ("gfx1150",), ("gfx1151", "gfx1201"), ("gfx942",)]
++)
++def test_unmeasured_arches_keep_rocblas(arches):
++    assert decide(cfg(), B4, torch_module = fake_torch(arches = arches))[0] == {}
++
++
++def test_old_hip_keeps_rocblas():
++    assert decide(cfg(), B4, torch_module = fake_torch(hip = "7.12.1"))[0] == {}
++    assert decide(cfg(), B4, torch_module = fake_torch(hip = "garbage"))[0] == {}
++
++
++@pytest.mark.parametrize(
++    "environ",
++    [
++        {"TORCH_BLAS_PREFER_HIPBLASLT": "0"},
++        {"TORCH_BLAS_PREFER_HIPBLASLT": "1"},
++        {"TORCH_BLAS_PREFER_HIPBLASLT": ""},
++        {"TORCH_BLAS_PREFER_CUBLASLT": "0"},
++    ],
++)
++def test_user_value_is_never_overridden(environ):
++    # Nothing added: the worker inherits the user's own value unchanged.
++    out, calls = decide(cfg(), B4, environ = environ)
++    assert out == {} and calls == []
++
++
++@pytest.mark.parametrize("value", ["1", "true", "ON", "yes"])
++def test_kill_switch_keeps_rocblas(value):
++    assert decide(cfg(), B4, environ = {"UNSLOTH_ROCM_PREFER_ROCBLAS": value})[0] == {}
++
++
++@pytest.mark.parametrize("value", ["0", "false", "off"])
++def test_explicit_hipblaslt_request_applies_to_every_config_on_windows_rocm(value):
++    environ = {"UNSLOTH_ROCM_PREFER_ROCBLAS": value}
++    assert decide(cfg("Full Finetuning"), B06, environ = environ)[0] == ENV
++    assert (
++        decide(cfg(), B4, environ = environ, torch_module = fake_torch(arches = ("gfx1100",)))[0] == ENV
++    )
++
++
++def test_unrecognised_kill_switch_value_uses_the_rule():
++    environ = {"UNSLOTH_ROCM_PREFER_ROCBLAS": "maybe"}
++    assert decide(cfg(), B4, environ = environ)[0] == ENV
++    assert decide(cfg(), B06, environ = environ)[0] == {}
++
++
++def test_failures_never_raise_and_keep_rocblas():
++    assert decide(cfg(), RuntimeError("hub down"))[0] == {}
++    broken = types.SimpleNamespace(version = types.SimpleNamespace(hip = "7.14"), cuda = None)
++    assert decide(cfg(), B4, torch_module = broken)[0] == {}
++
++
++def test_model_params_reads_dense_config_and_skips_moe(monkeypatch):
++    import utils.hardware.hardware as hw
++    import utils.hardware.vram_estimation as ve
++
++    seen = {}
++    monkeypatch.setattr(
++        hw, "_resolve_model_identifier_for_gpu_estimate", lambda n, hf_token = None: n
++    )
++
++    def load(name, hf_token = None):
++        seen["name"] = name
++        return object()
++
++    monkeypatch.setattr(hw, "_load_config_for_gpu_estimate", load)
++    monkeypatch.setattr(ve, "compute_total_params", lambda arch: B4)
++    monkeypatch.setattr(
++        ve, "extract_arch_config", lambda c: types.SimpleNamespace(num_experts = None)
++    )
++    assert rbe._model_params(cfg(model_snapshot_path = "/snap/q4"), None) == B4
++    assert seen["name"] == "/snap/q4"
++    monkeypatch.setattr(ve, "extract_arch_config", lambda c: types.SimpleNamespace(num_experts = 128))
++    assert rbe._model_params(cfg(), None) is None
++    monkeypatch.setattr(ve, "extract_arch_config", lambda c: None)
++    assert rbe._model_params(cfg(), None) is None
++
++
++def _calls_in_order(func_node):
++    names = []
++    for node in ast.walk(func_node):
++        if isinstance(node, ast.Call):
++            f = node.func
++            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
++            names.append((node.lineno, name))
++    return [n for _, n in sorted(names)]
++
++
++def test_both_worker_spawn_sites_add_the_env_before_spawning():
++    src = Path(__file__).resolve().parents[1] / "core" / "training" / "training.py"
++    tree = ast.parse(src.read_text(encoding = "utf-8"))
++    sites = 0
++    for fn in ast.walk(tree):
++        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
++            continue
++        calls = _calls_in_order(fn)
++        if "Process" not in calls or "child_environment_for_spawn" not in calls:
++            continue
++        assert "worker_blas_env" in calls, fn.name
++        assert calls.index("worker_blas_env") < calls.index("child_environment_for_spawn"), fn.name
++        sites += 1
++    assert sites == 2
