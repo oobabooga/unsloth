@@ -1,0 +1,75 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_eager.py b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+index bf862a9ded..565a9ef1f8 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_eager.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+@@ -327,9 +327,17 @@ def _make_prepare(mod: Any, stock: Any) -> Any:
+             )
+         import torch
+ 
+-        query = attn.to_q(hidden_states)
+-        key = attn.to_k(hidden_states)
+-        value = attn.to_v(hidden_states)
++        from .diffusion_int8_gemm import _rdna_shared
++
++        # Native RDNA W8A8 projections share one rotation + act quant (bit-identical); else each runs its own.
++        shared = _rdna_shared(hidden_states, (attn.to_q, attn.to_k, attn.to_v))
++        if shared is None:
++            query = attn.to_q(hidden_states)
++            key = attn.to_k(hidden_states)
++            value = attn.to_v(hidden_states)
++        else:
++            query, key, value = shared
++            del shared
+         head_dim = attn.inner_dim // attn.heads
+         query = query.unflatten(-1, (-1, head_dim))
+         key = key.unflatten(-1, (-1, head_dim))
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+index 77bab1db80..86627f9616 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+@@ -56,6 +56,45 @@ def _native(cls, lin):
+     return layer
+ 
+ 
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@torch.no_grad()
++def test_q21_eager_rdna_rotq(rdna_cpu, monkeypatch, dtype):
++    """Qwen-Image-2.1's eager QKV helper: one rotation + act quant for q/k/v, three GEMMs, outputs bit-identical to
++    the three stock projections; a hooked projection keeps the three separate forwards."""
++    from core.inference import diffusion_qwenimage21_eager as eager
++
++    cls, calls = rdna_cpu
++    parts = [_native(cls, torch.nn.Linear(256, 256)) for _ in range(3)]
++    attn = types.SimpleNamespace(
++        to_q = parts[0], to_k = parts[1], to_v = parts[2], heads = 2, inner_dim = 256,
++        norm_q = torch.nn.Identity(), norm_k = torch.nn.Identity(),
++    )
++    setattr(attn, eager._ATTR, eager.EAGER)
++    x = torch.randn(2, 19, 256, generator = torch.Generator().manual_seed(141)).to(dtype)
++    prefix = torch.randn(2, 5, 2, 128, dtype = dtype)
++    cache = types.SimpleNamespace(get = lambda: (prefix, -prefix))
++    monkeypatch.setattr(eager, "_norm_rope", lambda t, norm, rope: norm(t) + rope)
++
++    calls.update(rotq = 0, mm = 0)
++    q, k, v = (p(x).unflatten(-1, (-1, 128)) for p in parts)
++    ref = (q + 0.5, torch.cat([prefix, k + 0.5], 1), torch.cat([-prefix, v], 1))
++    assert calls == {"rotq": 3, "mm": 3}
++
++    def run(rotations):
++        calls.update(rotq = 0, mm = 0)
++        prepare = eager._make_prepare(None, lambda *args: pytest.fail("stock helper"))
++        out = prepare(attn, x, 0.5, cache, "cached", None)
++        assert calls == {"rotq": rotations, "mm": 3}
++        assert out[3] == x.shape[1]
++        assert all(torch.equal(a, b) for a, b in zip(ref, out[:3]))
++
++    run(1)
++    seen = []
++    attn.to_k.register_forward_hook(lambda *_: seen.append(1))
++    run(3)
++    assert seen == [1]
++
++
+ def test_shared_rotq_is_bit_identical_to_each_linear_with_one_quant(rdna_cpu):
+     cls, calls = rdna_cpu
+     torch.manual_seed(0)
