@@ -28,6 +28,7 @@ ap.add_argument("--steps", type = int, default = 8)
 ap.add_argument("--idle-min", type = float, default = 5.0)
 ap.add_argument("--idle-max", type = float, default = 180.0)
 ap.add_argument("--repo", default = "unsloth/Qwen-Image-2.1")
+ap.add_argument("--rest-after", action = "store_true")
 a = ap.parse_args()
 backend = Path(a.checkout).resolve() / "studio" / "backend"
 sys.path.insert(0, str(backend))
@@ -155,7 +156,9 @@ try:
                     break
                 time.sleep(0.25)
             done_s = time.perf_counter() - t0
-            if done_s < a.idle_min:
+            if a.rest_after:
+                time.sleep(a.idle_min)  # the same rest after the race in every arm (GPU clocks / heat)
+            elif done_s < a.idle_min:
                 time.sleep(a.idle_min - done_s)
             rep = race.report()
             rec["idles"].append({"after_render": ri, "done_s": round(done_s, 2), "pending": rep.get("pending"),

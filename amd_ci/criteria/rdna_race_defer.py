@@ -25,13 +25,13 @@ def gates(obs: dict) -> list:
     bad = [k for k, r in runs.items() if not r.get("ok")]
     rep = lambda r: r.get("report") or {}  # noqa: E731
     base = _runs(head, "a_base")
-    heads = [r for k, r in runs.items() if k.startswith(("a_off", "a_defer", "a_inline", "b_"))]
-    defer_a = _runs(head, "a_defer")
-    inline_a = _runs(head, "a_inline") + base
-    off = _runs(head, "a_off") + _runs(head, "b_off")
+    heads = [r for k, r in runs.items() if k.startswith(("a_off", "a_defer", "a_inline", "b_", "a2_"))]
+    defer_a = _runs(head, "a_defer") + _runs(head, "a2_defer")
+    inline_a = _runs(head, "a_inline") + _runs(head, "a2_inline") + base
+    off = _runs(head, "a_off") + _runs(head, "b_off") + _runs(head, "a2_off")
     return [
         ("probe finished", head.get("verdict") == "ok", str(head.get("verdict"))[:200]),
-        ("every process ok", not bad and len(runs) >= 10, ",".join(bad) or str(len(runs))),
+        ("every process ok", not bad and len(runs) >= 9, ",".join(bad) or str(len(runs))),
         ("native RDNA int8 path ran", all(rep(r).get("today_calls", 0) + rep(r).get("tile_calls", 0) > 0
                                           for r in runs.values()), ""),
         ("arms import their own tree", all(not r.get("has_defer") for r in base) and all(r.get("has_defer")
@@ -59,7 +59,8 @@ def table(obs: dict) -> str:
     head = obs.get("head") or {}
     L = ["| arm | n | render1 s | req decides r1 | idle s | render2 s | 1344 s | units | published | hash r1 | hash r2 |",
          "|---|---|---|---|---|---|---|---|---|---|---|"]
-    for p in ("a_base", "a_off", "a_defer", "a_inline", "b_off", "b_defer", "b_inline"):
+    for p in ("a_base", "a_off", "a_defer", "a_inline", "b_off", "b_defer", "b_inline", "a2_off", "a2_defer",
+              "a2_inline"):
         rs = _runs(head, p)
 
         def col(i, f):

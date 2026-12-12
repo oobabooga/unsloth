@@ -36,6 +36,8 @@ def main() -> int:
     ap.add_argument("--out", required = True)
     ap.add_argument("--reps", type = int, default = 3)
     ap.add_argument("--steps", type = int, default = 8)
+    ap.add_argument("--only-rest", action = "store_true",
+                    help = "case a2 only: off / defer / inline, 1024, idle (+5 s rest in every arm), 1024")
     a = ap.parse_args()
     out = Path(a.out)
     obs: dict = {"state": a.state, "runs": {}}
@@ -66,7 +68,7 @@ def main() -> int:
     arms = {"base": (base_tree, {}), "off": (a.checkout, {RACE: "0"}), "defer": (a.checkout, {}),
             "inline": (a.checkout, {DEFER: "0"})}
 
-    def run(label, arm, store, triton, plan):
+    def run(label, arm, store, triton, plan, rest = False):
         tree, extra = arms[arm]
         env = dict(os.environ)
         env.pop(RACE, None)
@@ -86,7 +88,7 @@ def main() -> int:
         rec_path = work / f"{label}.json"
         rec_path.unlink(missing_ok = True)
         cmd = [sys.executable, "-u", str(child), "--checkout", tree, "--out", str(rec_path), "--label", label,
-               "--store", store, "--plan", plan, "--steps", str(a.steps)]
+               "--store", store, "--plan", plan, "--steps", str(a.steps)] + (["--rest-after"] if rest else [])
         t0 = time.perf_counter()
         with open(logs / f"{label}.log", "wb") as fh:
             try:
@@ -109,6 +111,17 @@ def main() -> int:
     warm = run("warm", "defer", "delete", tc_b, "1024,idle")
     if not warm.get("ok"):
         obs["verdict"] = "warm run failed"
+        save()
+        return 0
+    if a.only_rest:
+        order = ["off", "defer", "inline"]
+        for i in range(a.reps):
+            for arm in order[i:] + order[:i]:
+                tc = work / f"triton_a2_{arm}{i + 1}"
+                shutil.rmtree(tc, ignore_errors = True)
+                run(f"a2_{arm}{i + 1}", arm, "delete", tc, "1024,idle,1024", rest = True)
+                shutil.rmtree(tc, ignore_errors = True)
+        obs["verdict"] = "ok"
         save()
         return 0
     run("warm_base", "base", "delete", work / "triton_wb", "1024")
