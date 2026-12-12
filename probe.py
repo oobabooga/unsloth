@@ -136,7 +136,7 @@ def wait_health(port, proc, timeout):
     return False
 
 
-KEY = re.compile(r"host_map|materialize|MoE cache|moe.cache|lookups|cannot map|copied|model buffer size|"
+KEY = re.compile(r"lazy read|buffer size|load_tensors|host_map|materialize|MoE cache|moe.cache|lookups|cannot map|copied|model buffer size|"
                  r"CPU_Mapped|ROCm_Host|ROCm0|offloaded|load_tensors|lazy|failed|error|KV buffer", re.I)
 
 
@@ -147,7 +147,7 @@ def run_arm(args, name, extra, env_add, port):
     env.update(env_add)
     cmd = [args.server, "-m", args.model, "--host", "127.0.0.1", "--port", str(port), "-ngl", "99",
            "--cpu-moe", "--moe-cache-mib", str(args.cache_mib), "-c", "8192", "-fa", "on", "--parallel", "1",
-           *extra]
+           *extra, *args.server_args.split()]
     rec = {"arm": name, "cmd": cmd[1:], "env": env_add}
     rec["mem_before"] = snapshot()
     t0 = time.time()
@@ -201,12 +201,14 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--load-timeout", type=int, default=1200)
     ap.add_argument("--arms", default="mmap_copy,mmap_nocopy,none")
+    ap.add_argument("--server-args", default="")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     arms = {
         "mmap_copy": (["--load-mode", "mmap"], {}),
         "mmap_nocopy": (["--load-mode", "mmap"], {"LLAMA_MOE_CACHE_MATERIALIZE": "0"}),
         "none": (["--load-mode", "none"], {}),
+        "none_lazy_on": (["--load-mode", "none", "--lazy-mode", "on"], {}),
     }
     order = [a for a in args.arms.split(",") if a]
     results = []
