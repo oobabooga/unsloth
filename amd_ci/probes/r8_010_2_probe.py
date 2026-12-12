@@ -41,7 +41,8 @@ if POINT != "none":
     _orig = _K.conv3d
     _child = __name__ != "__main__"
     def _inject(*a, **k):
-        if not FIRED and ARMED[0]:
+        # one shot per arm across processes: a later prebuild child is a fresh process
+        if not FIRED and ARMED[0] and not os.listdir(os.environ["ARM_MARKS"]):
             caller = sys._getframe(1).f_code.co_name
             hit = (
                 (POINT == "sc_child" and _child and caller == "_selfcheck")
