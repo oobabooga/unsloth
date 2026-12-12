@@ -49,6 +49,7 @@ ARMS = {
     "q06_1k": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0"], {}),
     "q06_1k_lt": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
     "q17_late": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--steps", "3"], {"AM14_LATE_ENV": "torch"}),
+    "micro_bias": (["@micro"], {"DISABLE_ADDMM_CUDA_LT": "0"}),
     "micro_late": (["@micro"], {"AM14_LATE_ENV": "cuda"}),
     "q17_rb_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"UNSLOTH_ROCM_PREFER_ROCBLAS": "1"}),
 }
