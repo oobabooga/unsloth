@@ -1,0 +1,157 @@
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_eager.py b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+index bf862a9ded..663836632d 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_eager.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_eager.py
+@@ -38,7 +38,7 @@ _LOCK = threading.Lock()
+ _STOCK: dict = {}
+ _FAILED = [False]
+ _FUSION: dict = {}
+-STATS = {"qk_fused": 0, "mod_broadcast": 0}
++STATS = {"qk_fused": 0, "qk_solo": 0, "mod_broadcast": 0}
+ 
+ 
+ def disabled() -> bool:
+@@ -130,15 +130,23 @@ def _kernel() -> Any:
+         ROWS: tl.constexpr,  # rows per program
+         REAL_FMA_X: tl.constexpr,  # fma pairing of real part
+         IMAG_FMA_X: tl.constexpr,  # fma pairing of imag part
++        SOLO_HEADS: tl.constexpr = 0,  # > 0: batch 1 with this many heads, a multiple of ROWS
+     ):
+         pid = tl.program_id(0).to(tl.int64)
+         rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+-        ok = rows < n_rows
+-        h = rows % n_heads
+-        bs = rows // n_heads
+-        s = bs % n_seq
+-        b = bs // n_seq
+-        base = b * stride_b + s * stride_s + h * stride_h
++        if SOLO_HEADS:
++            # Whole programs per token: no batch term, no runtime divisor, every row valid. The strides stay
++            # (q / k may be slices of a packed QKV).
++            ok = tl.full((ROWS,), True, tl.int1)
++            s = rows // SOLO_HEADS
++            base = s * stride_s + (rows % SOLO_HEADS) * stride_h
++        else:
++            ok = rows < n_rows
++            h = rows % n_heads
++            bs = rows // n_heads
++            s = bs % n_seq
++            b = bs // n_seq
++            base = b * stride_b + s * stride_s + h * stride_h
+         i = tl.arange(0, HALF)
+         m = ok[:, None]
+         xe = tl.load(x_ptr + base[:, None] + 2 * i[None, :], mask = m, other = 0.0)
+@@ -176,6 +184,12 @@ _ROWS = 16
+ _WARPS = 4
+ 
+ 
++def _solo_heads(batch: int, heads: int) -> int:
++    """ROCm, batch 1, whole programs per token: the kernel's constant-divisor row mapping (0 = the general one).
++    gfx1151 bf16 D128: about 1067 -> 668 static instructions, same VGPRs; CUDA keeps the general mapping."""
++    return heads if batch == 1 and heads % _ROWS == 0 and _rocm() else 0
++
++
+ def _fusion(device: Any) -> Optional[tuple]:
+     index = device.index
+     if index not in _FUSION:
+@@ -254,6 +268,7 @@ def _norm_rope(x: Any, norm: Any, freqs: Any) -> Optional[Any]:
+     out = torch.empty((batch, seq, heads, dim), device = x.device, dtype = x.dtype)
+     rows = batch * seq * heads
+     f = torch.view_as_real(freqs)
++    solo = _solo_heads(batch, heads)
+     try:
+         with torch.cuda.device(x.device):
+             _kernel()[((rows + _ROWS - 1) // _ROWS,)](
+@@ -273,6 +288,7 @@ def _norm_rope(x: Any, norm: Any, freqs: Any) -> Optional[Any]:
+                 ROWS = _ROWS,
+                 REAL_FMA_X = fusion[0] == "x",
+                 IMAG_FMA_X = fusion[1] == "x",
++                SOLO_HEADS = solo,
+                 num_warps = _WARPS,
+                 **_launch_options(),
+             )
+@@ -280,6 +296,8 @@ def _norm_rope(x: Any, norm: Any, freqs: Any) -> Optional[Any]:
+         _FAILED[0] = True
+         return None
+     STATS["qk_fused"] += 1
++    if solo:
++        STATS["qk_solo"] += 1
+     return out
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_eager.py b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+index 53603b63d3..38ce0751c1 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_eager.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_eager.py
+@@ -457,3 +457,71 @@ def test_the_load_site_installs_before_tp2_placement():
+     engage = src.index("_tp2_engage(", site)
+     assert site < min(place, engage)
+     assert src.count("q21_eager(pipe, logger)") == 1
++
++
++def test_solo_heads_mapping_only_for_rocm_batch_one_whole_programs(monkeypatch):
++    monkeypatch.setattr(e, "is_rocm_torch", lambda _torch: True)
++    assert e._solo_heads(1, 32) == 32
++    assert e._solo_heads(1, 16) == 16
++    assert e._solo_heads(2, 32) == 0
++    assert e._solo_heads(1, 24) == 0
++    monkeypatch.setattr(e, "is_rocm_torch", lambda _torch: False)
++    assert e._solo_heads(1, 32) == 0
++
++
++_SOLO_INTERP = r"""
++import sys, torch
++sys.path.insert(0, sys.argv[1])
++from core.inference import diffusion_qwenimage21_eager as e
++e.is_rocm_torch = lambda _torch: True  # the ROCm build of the kernel (plain ops)
++k = e._kernel()
++import triton, triton.language as tl
++
++
++@triton.jit
++def _rsqrt(x):
++    return tl.rsqrt(x)
++
++
++e._rsqrt = _rsqrt  # the interpreter has no HIP libdevice; both arms share it
++assert "SOLO_HEADS" in k.arg_names, k.arg_names
++torch.manual_seed(0)
++bad = []
++for dtype in (torch.bfloat16, torch.float16):
++    for seq in (7, 10):
++        for fusion in ("xx", "xy", "yx", "yy"):
++            heads, dim = 32, 64
++            qkv = torch.randn(1, seq, 3, heads, dim).to(dtype)
++            x = qkv[:, :, 1]  # a packed-QKV slice: strided over the sequence
++            w = (torch.rand(dim) + 0.5).to(dtype)
++            f = torch.view_as_real(torch.polar(torch.ones(seq, dim // 2), torch.rand(seq, dim // 2) * 6))
++            outs = []
++            for solo in (0, heads):
++                o = torch.full((1, seq, heads, dim), 7.0, dtype = dtype)
++                rows = seq * heads
++                k[((rows + e._ROWS - 1) // e._ROWS,)](
++                    x, w, f, o, rows, heads, seq, x.stride(0), x.stride(1), x.stride(2), f.stride(0), 1e-6,
++                    HALF = dim // 2, ROWS = e._ROWS, REAL_FMA_X = fusion[0] == "x", IMAG_FMA_X = fusion[1] == "x",
++                    SOLO_HEADS = solo, num_warps = 4,
++                )
++                outs.append(o)
++            if not torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16)) or (outs[1] == 7.0).all(-1).any():
++                bad.append((str(dtype), seq, fusion))
++print("BAD", bad)
++"""
++
++
++def test_solo_heads_kernel_is_bit_identical_under_the_triton_interpreter(tmp_path):
++    import subprocess
++    from pathlib import Path
++
++    pytest.importorskip("triton")
++    script = tmp_path / "solo.py"
++    script.write_text(_SOLO_INTERP, encoding = "utf-8")
++    env = dict(os.environ, TRITON_INTERPRET = "1", CUDA_VISIBLE_DEVICES = "")
++    backend = str(Path(e.__file__).resolve().parents[2])
++    r = subprocess.run(
++        [sys.executable, str(script), backend], capture_output = True, text = True, env = env, timeout = 600
++    )
++    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
++    assert "BAD []" in r.stdout, r.stdout[-2000:]
