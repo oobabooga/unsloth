@@ -25,7 +25,7 @@ ck = str(Path(a.checkout).resolve())
 env = dict(os.environ, PYTHONPATH = os.pathsep.join([ck] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])),
            UNSLOTH_DISABLE_AUTO_UPDATES = "1", PYTHONUNBUFFERED = "1", PYTHONIOENCODING = "utf-8", PYTHONUTF8 = "1",
            HF_HUB_DISABLE_TELEMETRY = "1", TORCH_LOGS = "recompiles,graph_breaks")
-for k in ("TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT", "UNSLOTH_ROCM_PREFER_ROCBLAS", "UNSLOTH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE", "UNSLOTH_BLOCK_COMPILE", "PYTEST_ADDOPTS"):
+for k in ("PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT", "UNSLOTH_ROCM_PREFER_ROCBLAS", "UNSLOTH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE", "UNSLOTH_BLOCK_COMPILE", "PYTEST_ADDOPTS"):
     env.pop(k, None)
 env.pop("UNSLOTH_FLA_AUTOTUNE", None)
 env["HF_HOME"] = str(Path(tempfile.gettempdir()) / "am14_hf")
@@ -50,6 +50,7 @@ ARMS = {
     "q06_1k_lt": (["--model", "unsloth/Qwen3-0.6B", "--prof-steps", "0"], {"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
     "q17_late": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--steps", "3"], {"AM14_LATE_ENV": "torch"}),
     "micro_bias": (["@micro"], {"DISABLE_ADDMM_CUDA_LT": "0"}),
+    "q17_rp_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"PYTORCH_ALLOC_CONF": "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"}),
     "micro_late": (["@micro"], {"AM14_LATE_ENV": "cuda"}),
     "q17_rb_mk": (["--model", "unsloth/Qwen3-1.7B", "--prof-steps", "0", "--markers", "4"], {"UNSLOTH_ROCM_PREFER_ROCBLAS": "1"}),
 }

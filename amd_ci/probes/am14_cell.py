@@ -116,6 +116,7 @@ try:
     PROF = {}
 
     MK = {"on": False, "cur": [], "steps": []}
+    ALS = []
 
     def mark(tag):
         if MK["on"]:
@@ -165,6 +166,12 @@ try:
         def on_step_end(self, args, state, control, **k):
             mark("end")
             torch.cuda.synchronize(); steps.append(round(time.time() - self.t, 4))
+            try:
+                ms_ = torch.cuda.memory_stats()
+                ALS.append([ms_.get(k, None) for k in ("num_device_alloc", "num_device_free", "num_alloc_retries", "segment.all.current", "reserved_bytes.all.current", "num_sync_all_streams")])
+                res["alloc_stats"] = ALS
+            except Exception as e:
+                res["alloc_stats_err"] = repr(e)[:200]
             if MK["on"] and MK["cur"]:
                 h0, e0 = MK["cur"][0][1], MK["cur"][0][2]
                 MK["steps"].append([(tg, round((h - h0) * 1e3, 3), round(e0.elapsed_time(e), 3)) for tg, h, e in MK["cur"]])
