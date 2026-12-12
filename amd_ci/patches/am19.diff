@@ -1,0 +1,148 @@
+diff --git a/tests/test_own_8bit_optim.py b/tests/test_own_8bit_optim.py
+index 798776dab6..6eaf859d4b 100644
+--- a/tests/test_own_8bit_optim.py
++++ b/tests/test_own_8bit_optim.py
+@@ -488,7 +488,9 @@ def test_paged_step_under_compile_goes_straight_to_bnb(env, monkeypatch):
+     assert len(env.multi) == 1
+ 
+ 
+-def test_step_stays_on_bnb_under_rocm(env, monkeypatch):
++def test_rocm_routes_the_adam_step_and_keeps_paged_on_bnb(env, monkeypatch):
++    # bitsandbytes' ROCm 8-bit Adam is one slow launch per weight: ROCm takes the multi-tensor launch too, paged
++    # optimizers keep bitsandbytes' step there
+     w = torch.nn.Parameter(torch.zeros(4))
+     two = env.opt.Optimizer2State([w], {"lr": 1e-3})
+     two.initialized = True
+@@ -496,7 +498,11 @@ def test_step_stays_on_bnb_under_rocm(env, monkeypatch):
+     two.is_paged = False
+     monkeypatch.setattr(env.own._stand_in(), "_is_rocm_torch", lambda torch: True)
+     two.step()
+-    assert env.multi == [] and env.own.ROUTED["multi_tensor"] == 0
++    assert len(env.multi) == 1 and env.own.ROUTED["multi_tensor"] == 1
++    assert env.calls == []
++    two.is_paged = True
++    two.step()
++    assert len(env.multi) == 1 and env.own.ROUTED["multi_tensor"] == 1
+     assert env.calls == [("bnb_step", "Optimizer2State")]
+ 
+ 
+diff --git a/tests/test_own_8bit_optim_gpu.py b/tests/test_own_8bit_optim_gpu.py
+index 7d1996f99a..af3e7d3a5a 100644
+--- a/tests/test_own_8bit_optim_gpu.py
++++ b/tests/test_own_8bit_optim_gpu.py
+@@ -17,10 +17,12 @@ import pytest
+ torch = pytest.importorskip("torch")
+ pytestmark = [
+     pytest.mark.gpu,
+-    pytest.mark.skipif(
+-        not torch.cuda.is_available() or torch.version.hip is not None, reason = "needs an NVIDIA GPU"
+-    ),
++    pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU"),
+ ]
++NVIDIA_ONLY = pytest.mark.skipif(torch.version.hip is not None, reason = "bitwise equality: NVIDIA only")
++ROCM_ONLY = pytest.mark.skipif(torch.version.hip is None, reason = "the ROCm route")
++# Largest weight difference (ulps of the weight dtype) from bitsandbytes' own ROCm kernel over the 60 steps
++ROCM_MAX_ULPS = {"float32": 64, "bfloat16": 2, "float16": 2}
+ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ 
+ BODY = r"""
+@@ -157,6 +159,19 @@ print("OUT " + json.dumps(out))
+ """
+ 
+ 
++def _run_body(body = BODY):
++    pytest.importorskip("bitsandbytes")
++    env = dict(os.environ)
++    env["UNSLOTH_BNB_SHIM"] = "0"
++    proc = subprocess.run(
++        [sys.executable, "-c", textwrap.dedent(body)],
++        capture_output = True, text = True, env = env, timeout = 1200, cwd = REPO,
++    )  # fmt: skip
++    assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-8000:]
++    return json.loads([l for l in proc.stdout.splitlines() if l.startswith("OUT ")][-1][4:])
++
++
++@NVIDIA_ONLY
+ def test_routed_steps_bitwise_equal_to_bitsandbytes():
+     pytest.importorskip("bitsandbytes")
+     env = dict(os.environ)
+@@ -190,3 +205,54 @@ def test_routed_steps_bitwise_equal_to_bitsandbytes():
+         )
+         assert out[f"{name}/multi1"]["paged_states"] >= 2, name
+     assert out["override32"]["state1_dtype"] == "torch.float32"
++
++
++ROCM_LION = r"""
++import json, os
++import torch
++import unsloth
++import bitsandbytes as bnb
++from unsloth.optimizers import own_8bit
++os.environ["UNSLOTH_OWN_8BIT_OPTIM"] = "1"
++out = {}
++for name, cls in (("Lion8bit", bnb.optim.Lion8bit), ("AdEMAMix8bit", bnb.optim.AdEMAMix8bit)):
++    p = torch.nn.Parameter(torch.randn(1 << 21, device = "cuda") * 0.02)
++    opt = cls([p], lr = 1e-4)
++    before = dict(own_8bit.ROUTED)
++    for _ in range(3):
++        p.grad = torch.randn_like(p) * 1e-3
++        opt.step()
++    torch.cuda.synchronize()
++    out[name] = {k: own_8bit.ROUTED[k] - before[k] for k in before}
++print("OUT " + json.dumps(out))
++"""
++
++
++@ROCM_ONLY
++def test_rocm_routes_adam_within_rounding_of_bitsandbytes():
++    """ROCm: bitsandbytes' 8-bit Adam launches one slow kernel per weight, so Adam / AdamW take Unsloth's Triton
++    launch there too. Not bitwise (bitsandbytes' ROCm build rounds differently): every weight stays within a few
++    ulps of bitsandbytes' own kernel over 60 steps (NaN gradients, bf16 / fp16 / fp32 weights, 8-bit and 32-bit
++    state). Paged optimizers keep bitsandbytes' step."""
++    out = _run_body()
++    print(json.dumps(out, indent = 1))
++    rows = {k: v for k, v in out.items() if isinstance(v, dict) and "routed_off" in v}
++    assert "AdamW8bit_wd/multi1" in rows and "AdamW32bit_wd/multi0" in rows
++    for name, row in rows.items():
++        assert sum(row["routed_off"].values()) == 0, (name, row)
++        if name.startswith("Paged"):
++            assert sum(row["routed_on"].values()) == 0 and row["equal"], (name, row)
++            continue
++        assert sum(row["routed_on"].values()) > 0, (name, row)
++        for dtype, shape, differing, ulps, _ in row["detail"]:
++            assert ulps <= ROCM_MAX_ULPS[dtype], (name, dtype, shape, differing, ulps)
++    assert out["AdamW8bit/multi1"]["routed_on"]["multi_tensor"] == 60
++    assert out["AdamW8bit/multi0"]["routed_on"]["8bit"] > 0
++    assert out["AdamW32bit/multi0"]["routed_on"]["32bit"] > 0
++
++
++@ROCM_ONLY
++def test_rocm_keeps_lion_and_ademamix_on_bitsandbytes():
++    out = _run_body(ROCM_LION)
++    for name, routed in out.items():
++        assert sum(routed.values()) == 0, (name, routed)
+diff --git a/unsloth/optimizers/own_8bit.py b/unsloth/optimizers/own_8bit.py
+index 1dd3d7c482..50ee94e382 100644
+--- a/unsloth/optimizers/own_8bit.py
++++ b/unsloth/optimizers/own_8bit.py
+@@ -230,8 +230,9 @@ def _kernels_for(
+     stand_in = _stand_in()
+     if _ROCM[0] is None:
+         _ROCM[0] = bool(stand_in._is_rocm_torch(torch))
+-    if _ROCM[0]:
+-        # ROCm steps with IEEE ops, not bitsandbytes' fast math: keep bitsandbytes' ROCm kernel
++    if _ROCM[0] and family != "adam":
++        # ROCm: Adam only. bitsandbytes' ROCm 8-bit Adam launches one slow kernel per weight (0.3 s a step for
++        # 17M LoRA weights on a 7900 XTX); the Triton kernel steps it within 3e-7 of it. Lion / AdEMAMix unmeasured.
+         return None
+     if p.dtype is torch.bfloat16 and not stand_in._bf16_triton_ok(device):
+         return None
+@@ -716,7 +717,7 @@ def _route_step(base2, base8):
+         if (
+             not own_8bit_enabled()
+             or (getattr(self, "is_paged", False) and torch.compiler.is_compiling())
+-            or _stand_in()._is_rocm_torch(torch)
++            or (getattr(self, "is_paged", False) and _stand_in()._is_rocm_torch(torch))
+         ):
+             return base8.step(self, closure)
+         loss = None
