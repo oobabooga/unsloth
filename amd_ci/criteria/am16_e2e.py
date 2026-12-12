@@ -35,6 +35,8 @@ def gates(obs):
             out.append((f"{name}/{m} trained", c.get("stage") == "done" and bool(c.get("step_s")), str(c.get("error"))[:300]))
             f = str(c.get("unsloth_file") or "")
             out.append((f"{name}/{m} imported the state's unsloth", f.startswith(str(o.get("checkout"))), f))
+            if "direct" in m:
+                continue
             p = c.get("parent") or {}
             mf = p.get("module_file")
             out.append((f"{name}/{m} parent rule module from the state's tree (or absent at base)",
@@ -71,7 +73,7 @@ def head_is_worse(base, head):
 def table(obs):
     rows = ["| arm | base env | base blas | base mean s | head env | head blas | head mean s | head/base | base loss | head loss |", "|---|---|---|---|---|---|---|---|---|---|"]
     b, h = _c(obs.get("base")), _c(obs.get("head"))
-    for m in POS + NEG:
+    for m in POS + NEG + tuple(k for k in b if "direct" in k):
         x, y = b.get(m, {}), h.get(m, {})
         mx, my = _mean(x), _mean(y)
         rows.append(f"| {m} | {(x.get('parent') or {}).get('worker_env')} | {_bl(x)} | {mx and round(mx, 4)} | {(y.get('parent') or {}).get('worker_env')} | {_bl(y)} | "

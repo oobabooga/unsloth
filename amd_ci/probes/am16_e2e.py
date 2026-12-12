@@ -26,6 +26,9 @@ ARMS = {
     "q17_qlora": ("unsloth/Qwen3-1.7B-bnb-4bit", "LoRA/QLoRA", True),
     "q06_lora": ("unsloth/Qwen3-0.6B", "LoRA/QLoRA", False),
     "q17_ff": ("unsloth/Qwen3-1.7B", "Full Finetuning", False),
+    # Same cell without the torch-holding parent and spawn: rocBLAS, to compare the Studio-shaped launch with a plain one.
+    "q17_direct_a": ("unsloth/Qwen3-1.7B", "LoRA/QLoRA", False),
+    "q17_direct_b": ("unsloth/Qwen3-1.7B", "LoRA/QLoRA", False),
 }
 PARENT = r'''
 import json, multiprocessing as mp, os, runpy, sys
@@ -82,7 +85,8 @@ for name in [x for x in a.arms.split(",") if x]:
     cenv = dict(env, UNSLOTH_COMPILE_LOCATION = str(work / "ucache"), TORCHINDUCTOR_CACHE_DIR = str(work / "inductor"),
                 TRITON_CACHE_DIR = str(work / "triton"))
     try:
-        p = subprocess.run([a.python, "-u", str(script), ck, json.dumps(spec)], env = cenv, cwd = work,
+        argv = [a.python, "-u"] + (cell_argv if "direct" in name else [str(script), ck, json.dumps(spec)])
+        p = subprocess.run(argv, env = cenv, cwd = work,
                            capture_output = True, text = True, encoding = "utf-8", errors = "replace", timeout = a.timeout)
         so, se, rc = p.stdout or "", p.stderr or "", p.returncode
     except subprocess.TimeoutExpired:
