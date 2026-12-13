@@ -1,0 +1,1515 @@
+diff --git a/studio/backend/core/inference/diffusion_cuda_graph.py b/studio/backend/core/inference/diffusion_cuda_graph.py
+index b03d8e97e..2fcb5e287 100644
+--- a/studio/backend/core/inference/diffusion_cuda_graph.py
++++ b/studio/backend/core/inference/diffusion_cuda_graph.py
+@@ -4169,6 +4169,8 @@ def wrappers_over(model: Any) -> tuple:
+ def _holds_graphs(handle: Any) -> bool:
+     if getattr(handle, "cache", None):
+         return True
++    if any(getattr(seg, "cache", None) for seg in getattr(handle, "segments", None) or ()):
++        return True
+     fallback = getattr(handle, "fallback_handle", None)
+     return fallback is not None and fallback is not handle and _holds_graphs(fallback)
+ 
+diff --git a/studio/backend/core/inference/diffusion_flux2_rope.py b/studio/backend/core/inference/diffusion_flux2_rope.py
+index b13e0ceee..7f74eb071 100644
+--- a/studio/backend/core/inference/diffusion_flux2_rope.py
++++ b/studio/backend/core/inference/diffusion_flux2_rope.py
+@@ -67,6 +67,8 @@ def _kernel() -> Optional[Callable]:
+         import triton.language as tl
+     except Exception:  # noqa: BLE001
+         return None
++    if not callable(getattr(triton, "jit", None)):
++        return None
+ 
+     # enable_fp_fusion=False is not enough: packed f32x2 mul.rn/add.rn contract to FFMA on sm_120 (Triton 3.5/3.6).
+     @triton.jit
+diff --git a/studio/backend/core/inference/diffusion_flux3_rope.py b/studio/backend/core/inference/diffusion_flux3_rope.py
+index df4d1550c..640e76645 100644
+--- a/studio/backend/core/inference/diffusion_flux3_rope.py
++++ b/studio/backend/core/inference/diffusion_flux3_rope.py
+@@ -108,6 +108,12 @@ def _log_failed(exc: BaseException) -> None:
+         pass
+ 
+ 
++def _must_propagate(exc: BaseException) -> bool:
++    from .diffusion_batched import is_oom_error
++    from .video_vae_multigpu import sticky_cuda_error
++    return is_oom_error(exc) or sticky_cuda_error(exc)
++
++
+ def _fused_apply_rotary_emb(
+     x,
+     freqs_cis,
+@@ -132,7 +138,14 @@ def _fused_apply_rotary_emb(
+             _CALLS[0] += 1
+             return out
+         except Exception as exc:  # noqa: BLE001 -- never fail a render over the fast path
++            # OOM goes to the caller's memory recovery (stock allocates more), a poisoned context fails stock too.
++            if _must_propagate(exc):
++                raise
+             _FAILED[0] = True
++            from .host_pinning import consume_cuda_error
++
++            # a failed HIP / CUDA launch can leave the error pending for stock's next launch
++            consume_cuda_error()
+             _log_failed(exc)
+     return stock(
+         x,
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index 954ea9e16..a65ea6e64 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -36,6 +36,8 @@ If the CUDA kernel cannot be built or loaded on NVIDIA (no NVRTC, failed compile
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import contextvars
+ import math
+ import os
+ import threading
+@@ -216,6 +218,9 @@ _LOADED: dict = {}
+ # (device index, head dim) -> why the CUDA kernel cannot run there (NVRTC, compile, module load or launch error)
+ _CUDA_FAILED: dict = {}
+ STATS = {"int8": 0, "native": 0, "triton": 0}
++_QUERY_FALLBACK: contextvars.ContextVar = contextvars.ContextVar(
++    "unsloth_int8_query_fallback", default = None
++)
+ _OUT_KIND = {"torch.float16": 0, "torch.bfloat16": 1, "torch.float32": 2}
+ _KINDS: dict = {}  # torch dtype -> _OUT_KIND, filled on first use (torch is imported lazily)
+ # Card verdicts and long / mid race floors persist per card + toolchain + these sources; sink decisions stay per
+@@ -1842,11 +1847,25 @@ def int8_attention_impl(
+                     exc,
+                 )
+     STATS["native"] += 1
++    if fallback is None:
++        held = _QUERY_FALLBACK.get()
++        if held is not None and held[0] is q:
++            fallback = held[1]
+     with torch.autocast(q.device.type, enabled = False):
+         out = fallback() if fallback is not None else native_attention(q, k, v)
+     return out if getattr(out, "dtype", v.dtype) == v.dtype else out.to(v.dtype)
+ 
+ 
++@contextlib.contextmanager
++def query_fallback(query: Any, fallback: Callable) -> Any:
++    """Eager calls on ``query`` that the kernel does not run call ``fallback()``, not torch attention on every row."""
++    token = _QUERY_FALLBACK.set((query, fallback))
++    try:
++        yield
++    finally:
++        _QUERY_FALLBACK.reset(token)
++
++
+ def _tracing() -> bool:
+     """Dispatch modes or tracing: tensors look plain, so calls must use the op, not raw ctypes."""
+     import torch
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 89a9f639c..aa718946e 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -5087,21 +5087,17 @@ def refine_plan_from_loaded_weights(
+             on = _refine_chain(pipe, plan, family, speed_mode, None, labels)
+             if _denoiser_partly_streamed(on) and graphs_off_when_streamed(pipe):
+                 off_labels = {**labels, "graphs": "off"}
+-                off = _refine_chain(pipe, plan, family, speed_mode, None, off_labels)
+-                # Where it keeps more of the denoiser resident, or where the graph-free whole-render (or, against a
+-                # learned graph peak split into phases, denoise-phase) peak needs more room than the envelope read:
+-                # never reserve below it. Else (no graph peak recorded, so the envelope read is the static seed) the
+-                # seed placement stands. A graph-free plan that read no reserve (no room for a resident group, or a
+-                # small-host plan keeping its flat figure) never wins; one read from an unguided-only record never
+-                # wins on residency over a guided envelope (guided renders would size from the flat estimate).
++                pipe.__dict__.pop(_STARVED_HEADROOM_ATTR, None)
++                try:
++                    off = _refine_chain(pipe, plan, family, speed_mode, None, off_labels)
++                finally:
++                    starved = pipe.__dict__.pop(_STARVED_HEADROOM_ATTR, None)
+                 if (
+                     _headroom_mib(off) > 0
+                     and _denoiser_partly_streamed(off)
++                    and not (_cfg_off_only(off) and not _cfg_off_only(on))
+                     and (
+-                        (
+-                            _resident_dit_mib(off) > _resident_dit_mib(on)
+-                            and not (_cfg_off_only(off) and not _cfg_off_only(on))
+-                        )
++                        _resident_dit_mib(off) > _resident_dit_mib(on)
+                         # an unrefined graph envelope read no reserve (0 is not a 0 MiB reserve): residency decides
+                         or (_headroom_mib(on) > 0 and _headroom_mib(off) > _headroom_mib(on))
+                         or (
+@@ -5109,6 +5105,13 @@ def refine_plan_from_loaded_weights(
+                             and _denoise_headroom_mib(off) > _denoise_headroom_mib(on)
+                         )
+                     )
++                ) or (
++                    # graph-free peak leaves no room for a group, yet the envelope sized groups from a smaller reserve
++                    starved is not None
++                    and _headroom_mib(off) == 0
++                    and _denoiser_partly_streamed(off)
++                    and not (starved[1] and not _cfg_off_only(on))
++                    and 0 < _headroom_mib(on) < starved[0]
+                 ):
+                     # marked first: a pipe refusing the mark keeps the graph envelope (outer except)
+                     setattr(pipe, PLANNED_GRAPHS_OFF_ATTR, True)
+@@ -5122,11 +5125,16 @@ def refine_plan_from_loaded_weights(
+             if logger is not None:
+                 logger.debug("diffusion.memory: graph-free placement skipped (%s)", exc)
+     chosen = _refine_chain(pipe, plan, family, speed_mode, logger, labels)
++    try:
++        pipe.__dict__.pop(_STARVED_HEADROOM_ATTR, None)
++    except Exception:  # noqa: BLE001
++        pass
+     return chosen
+ 
+ 
+ # Set on a pipe placed from the graph-free learned peak: arm_graphs_after_placement then keeps graphs off.
+ PLANNED_GRAPHS_OFF_ATTR = "_unsloth_planned_graphs_off"
++_STARVED_HEADROOM_ATTR = "_unsloth_starved_headroom"
+ # 0 = always size a graphs-on load from the envelope of both graph modes (the pre-fix behaviour).
+ GRAPHS_OFF_PLACEMENT_ENV = "UNSLOTH_DIFFUSION_GRAPHS_OFF_PLACEMENT"
+ 
+@@ -6107,6 +6115,12 @@ def _refine_plan_from_loaded_weights(
+         if te_yields and te_room > 0:
+             estimates["te_yields_to_edit"] = True
+         if dit_room <= 0 and te_room <= 0 and not reference_cut:
++            if learned:
++                # no room for any group at a learned peak: refine_plan_from_loaded_weights must not read as no reserve
++                try:
++                    pipe.__dict__[_STARVED_HEADROOM_ATTR] = (int(headroom), bool(cfg_off_only))
++                except Exception:  # noqa: BLE001
++                    pass
+             return plan
+         if whole_dit or wide_dit:
+             estimates["resident_dit_slack_mib"] = _resident_dit_slack_mib(memory)
+diff --git a/studio/backend/core/inference/diffusion_mps_glue.py b/studio/backend/core/inference/diffusion_mps_glue.py
+index 64d60b5b5..a128a0638 100644
+--- a/studio/backend/core/inference/diffusion_mps_glue.py
++++ b/studio/backend/core/inference/diffusion_mps_glue.py
+@@ -377,8 +377,15 @@ def _is_oom(exc: BaseException) -> bool:
+     return (oom is not None and isinstance(exc, oom)) or "out of memory" in str(exc).lower()
+ 
+ 
+-def _launch_failed(what: str, exc: BaseException) -> None:
++def _launch_failed(
++    what: str,
++    exc: BaseException,
++    raise_oom: bool = False,
++) -> None:
+     if _is_oom(exc):
++        # FLUX.3 re-raises (stock ops would allocate more on this device); no latch either way.
++        if raise_oom:
++            raise exc
+         _log().info(
+             "diffusion.mps_glue: %s launch ran out of memory; stock ops for this call", what
+         )
+@@ -458,7 +465,13 @@ def _mod_operand(t: Any, x: Any) -> Optional[Any]:
+     return e
+ 
+ 
+-def _fused_ln_mod(norm: Any, x: Any, scale: Any, shift: Any) -> Optional[Any]:
++def _fused_ln_mod(
++    norm: Any,
++    x: Any,
++    scale: Any,
++    shift: Any,
++    raise_oom: bool = False,
++) -> Optional[Any]:
+     eps = _plain_layer_norm(norm)
+     if (
+         eps is None
+@@ -479,7 +492,7 @@ def _fused_ln_mod(norm: Any, x: Any, scale: Any, shift: Any) -> Optional[Any]:
+     try:
+         out = _launch_ln_mod(x, sc, sh, eps)
+     except Exception as exc:  # noqa: BLE001
+-        _launch_failed("ln_mod", exc)
++        _launch_failed("ln_mod", exc, raise_oom)
+         return None
+     STATS["adaln"] += 1
+     return out
+@@ -585,8 +598,15 @@ def _addcmul_form(cls: type) -> bool:
+     )
+ 
+ 
+-def _ln_mod(norm: Any, x: Any, scale: Any, shift: Any, addcmul: bool) -> Any:
+-    out = _fused_ln_mod(norm, x, scale, shift)
++def _ln_mod(
++    norm: Any,
++    x: Any,
++    scale: Any,
++    shift: Any,
++    addcmul: bool,
++    raise_oom: bool = False,
++) -> Any:
++    out = _fused_ln_mod(norm, x, scale, shift, raise_oom)
+     if out is not None:
+         return out
+     STATS["fallback"] += 1
+@@ -945,7 +965,7 @@ def _fused_norm_real_rope(x: Any, norm: Any, cos: Any, sin: Any) -> Optional[Any
+     try:
+         out = _launch_rope(x, cos, sin, cos.stride(0), sin.stride(0), 0, weight, mode, eps)
+     except Exception as exc:  # noqa: BLE001
+-        _launch_failed("norm+rope", exc)
++        _launch_failed("norm+rope", exc, raise_oom = True)
+         return None
+     STATS["qk_norm_rope"] += 1
+     return out
+@@ -979,6 +999,7 @@ def _make_flux3_processor(mod: Any, prev: Callable) -> Callable:
+             if fused_q is not None:
+                 fused_k = _fused_norm_real_rope(key, attn.norm_k, cos, sin)
+         if fused_k is None:
++            fused_q = None  # free fused Q before stock's fp32 copies
+             STATS["fallback"] += 1
+             query = attn.norm_q(query.float())
+             key = attn.norm_k(key.float())
+@@ -1013,7 +1034,9 @@ def _make_flux3_mode(prev: Callable) -> Callable:
+         import torch
+ 
+         mod_shift, mod_scale, mod_gate = torch.chunk(temb_mod, 3, dim = -1)
+-        norm_hidden_states = _ln_mod(self.norm, hidden_states, mod_scale, mod_shift, False)
++        norm_hidden_states = _ln_mod(
++            self.norm, hidden_states, mod_scale, mod_shift, False, raise_oom = True
++        )
+         attn_output = self.attn(hidden_states = norm_hidden_states, image_rotary_emb = image_rotary_emb)
+         ff_output = self.ff(norm_hidden_states)
+         return hidden_states + mod_gate * (attn_output + ff_output)
+@@ -1054,9 +1077,11 @@ def _make_flux3_single(prev: Callable) -> Callable:
+ 
+         mod_shift, mod_scale, mod_gate = torch.chunk(temb_mod, 3, dim = -1)
+         c_mod_shift, c_mod_scale, c_mod_gate = torch.chunk(temb_mod_context, 3, dim = -1)
+-        norm_hidden_states = _ln_mod(self.norm, hidden_states, mod_scale, mod_shift, False)
++        norm_hidden_states = _ln_mod(
++            self.norm, hidden_states, mod_scale, mod_shift, False, raise_oom = True
++        )
+         norm_encoder_hidden_states = _ln_mod(
+-            self.norm, encoder_hidden_states, c_mod_scale, c_mod_shift, False
++            self.norm, encoder_hidden_states, c_mod_scale, c_mod_shift, False, raise_oom = True
+         )
+         combined = torch.cat([norm_encoder_hidden_states, norm_hidden_states], dim = 1)
+         attn_output = self.attn(hidden_states = combined, image_rotary_emb = image_rotary_emb)
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_math.py b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+index 661393bae..6f4cb9e52 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_math.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_math.py
+@@ -54,35 +54,47 @@ def _bounded_attention(
+ ):
+     import torch
+     from .diffusion_attention import mps_prefill_attention
+-    from .diffusion_qwenimage21_rocm import int8_takes_whole
++    from .diffusion_qwenimage21_rocm import int8_takes_whole, whole_query_int8
++
++    def attend(rows):
++        outputs = []
++        for start in range(0, query.shape[1], rows):
++            part = query[:, start : start + rows]
++            part_mask = mask
++            if mask is not None and mask.shape[-2] != 1:
++                part_mask = mask[..., start : start + rows, :]
++            if causal_offset is not None:
++                causal = torch.arange(key.shape[1], device = query.device)[None, :] <= (
++                    causal_offset
++                    + start
++                    + torch.arange(part.shape[1], device = query.device)[:, None]
++                )
++                causal = causal[None, None]
++                part_mask = causal if part_mask is None else causal & part_mask
++            outputs.append(dispatch(part, key, value, attn_mask = part_mask, dropout_p = 0.0, **kwargs))
++        if not outputs:
++            return query.new_empty((*query.shape[:-1], value.shape[-1]))
++        return torch.cat(outputs, dim = 1)
+ 
+     rows = _query_rows(query, key, budget)
+     whole = mask is None and causal_offset is None
+     if whole and int8_takes_whole(
+         dispatch, query, key, value, attn_mask = None, dropout_p = 0.0, **kwargs
+     ):
+-        # the INT8 kernel builds no scores, and 512-row parts would fall below its token floor
+-        rows = max(1, query.shape[1])
+-    elif mps_prefill_attention(query, key, value, mask, seq_dim = 1):
++        return whole_query_int8(
++            dispatch,
++            query,
++            key,
++            value,
++            lambda: attend(rows),
++            attn_mask = None,
++            dropout_p = 0.0,
++            **kwargs,
++        )
++    if mps_prefill_attention(query, key, value, mask, seq_dim = 1):
+         # Decided per call: the prefill kernel never builds the scores, so neither budget nor element cap applies.
+         rows = max(1, query.shape[1])
+-    outputs = []
+-    for start in range(0, query.shape[1], rows):
+-        part = query[:, start : start + rows]
+-        part_mask = mask
+-        if mask is not None and mask.shape[-2] != 1:
+-            part_mask = mask[..., start : start + rows, :]
+-        if causal_offset is not None:
+-            # The segment can see all preceding segments, then a triangle over its own keys.
+-            causal = torch.arange(key.shape[1], device = query.device)[None, :] <= (
+-                causal_offset + start + torch.arange(part.shape[1], device = query.device)[:, None]
+-            )
+-            causal = causal[None, None]
+-            part_mask = causal if part_mask is None else causal & part_mask
+-        outputs.append(dispatch(part, key, value, attn_mask = part_mask, dropout_p = 0.0, **kwargs))
+-    if not outputs:
+-        return query.new_empty((*query.shape[:-1], value.shape[-1]))
+-    return torch.cat(outputs, dim = 1)
++    return attend(rows)
+ 
+ 
+ def _eligible(processor, hidden_states, attention_mask, segments):
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+index f60c642ed..41b0f40db 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_rocm.py
+@@ -96,6 +96,15 @@ def int8_takes_whole(dispatch: Any, query: Any, key: Any, value: Any, **kwargs:
+     return route_takes and _kernel_runs(query, key, value)
+ 
+ 
++def whole_query_int8(
++    dispatch: Any, query: Any, key: Any, value: Any, bounded: Any, **kwargs: Any
++) -> Any:
++    """Whole-query INT8 route; if its kernel fails at launch, ``bounded`` runs, never torch attention on every row."""
++    from .diffusion_int8_attention import query_fallback
++    with query_fallback(query, bounded):
++        return dispatch(query, key, value, **kwargs)
++
++
+ def _kernel_runs(query: Any, key: Any, value: Any) -> bool:
+     """A failed or unverified kernel falls back to SDPA on the whole query, so the call must stay chunked."""
+     from . import diffusion_int8_attention as I8
+@@ -162,7 +171,14 @@ def _processor_class() -> type:
+                 "parallel_config": self._parallel_config,
+             }
+             if int8_takes_whole(dispatch, query, key, value, **kwargs):
+-                output = dispatch(query, key, value, **kwargs)
++                output = whole_query_int8(
++                    dispatch,
++                    query,
++                    key,
++                    value,
++                    lambda: _chunk_attention(query, key, value, dispatch, **kwargs),
++                    **kwargs,
++                )
+             else:
+                 output = _chunk_attention(query, key, value, dispatch, **kwargs)
+             output = output[:, :seq_len_q].flatten(2, 3).type_as(query)
+diff --git a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+index ae5512ef5..ac292f375 100644
+--- a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+@@ -265,6 +265,52 @@ def _hip_oom(exc: BaseException) -> bool:
+     )
+ 
+ 
++def reset_unloaded_kernels(objs: Any) -> int:
++    """Clear cached Triton kernels that an OOM in module load left with a launcher but no module, so they reload."""
++    n = 0
++    for obj in objs:
++        for _ in range(4):
++            if obj is None or hasattr(obj, "device_caches"):
++                break
++            obj = getattr(obj, "fn", None)
++        caches = getattr(obj, "device_caches", None)
++        if not isinstance(caches, dict):
++            continue
++        for entry in list(caches.values()):
++            cache = entry[0] if isinstance(entry, tuple) and entry else None
++            if not isinstance(cache, dict):
++                continue
++            for k in list(cache.values()):
++                if (
++                    getattr(k, "_run", None) is not None
++                    and getattr(k, "module", 0) is None
++                    and getattr(k, "function", 0) is None
++                ):
++                    k._run = None
++                    n += 1
++    return n
++
++
++def _vendored_jit_objects() -> list:
++    prefix = __name__.rpartition(".")[0] + ".rocm_triton_conv3d"
++    out: list = []
++    for name, m in list(sys.modules.items()):
++        if m is not None and (name == prefix or name.startswith(prefix + ".")):
++            out.extend(vars(m).values())
++    return out
++
++
++def _consume_hip_error() -> None:
++    """Triton's HIP launcher leaves its runtime error pending: clear it, or the next launch raises it."""
++    from .host_pinning import consume_cuda_error
++
++    consume_cuda_error()
++    try:
++        reset_unloaded_kernels(_vendored_jit_objects())
++    except Exception:  # noqa: BLE001
++        pass
++
++
+ def _selfcheck(torch: Any, mod: Any, device: Any, dtype: Any) -> bool:
+     """One small conv per route against F.conv3d in fp32, once per (device, dtype); a miss keeps MIOpen."""
+     key = ("selfcheck", str(device), str(dtype), bool(getattr(mod, "ALLOW_WINOGRAD", False)))
+@@ -300,6 +346,7 @@ def _selfcheck(torch: Any, mod: Any, device: Any, dtype: Any) -> bool:
+             raise
+         except Exception as exc:  # noqa: BLE001 - no Triton HIP backend, compile failure, ...
+             if _hip_oom(exc):
++                _consume_hip_error()
+                 raise torch.OutOfMemoryError(str(exc)[:500]) from exc
+             ok = False
+             _STATE["selfcheck_error"] = repr(exc)[:300]
+@@ -365,6 +412,8 @@ def _make_conv_forward(module: Any, original: Any, logger: Any):
+         except torch.OutOfMemoryError as exc:
+             if not _hip_oom(exc.__cause__):
+                 raise
++            checked = None
++        if checked is None:
+             COUNTS["fallback_memory"] += 1
+             return original(input, weight, bias)
+         if not checked:
+@@ -416,18 +465,21 @@ def _make_conv_forward(module: Any, original: Any, logger: Any):
+         except Exception as exc:  # noqa: BLE001 - MIOpen for this shape from now on
+             if _reraise(torch, exc):
+                 raise
++            y = None
+             if _hip_oom(exc):
++                _consume_hip_error()
+                 COUNTS["fallback_memory"] += 1
+-                return original(input, weight, bias)
+-            _FAILED.add(key)
+-            COUNTS["fallback_error"] += 1
+-            if logger is not None:
+-                logger.warning(
+-                    "diffusion.rocm_triton_conv3d: Triton conv3d failed for x=%s w=%s, MIOpen from now on: %s",
+-                    key[0],
+-                    key[1],
+-                    repr(exc)[:300],
+-                )
++            else:
++                _FAILED.add(key)
++                COUNTS["fallback_error"] += 1
++                if logger is not None:
++                    logger.warning(
++                        "diffusion.rocm_triton_conv3d: Triton conv3d failed for x=%s w=%s, MIOpen from now on: %s",
++                        key[0],
++                        key[1],
++                        repr(exc)[:300],
++                    )
++        if y is None:
+             return original(input, weight, bias)
+         COUNTS["routed"] += 1
+         return y
+@@ -500,13 +552,28 @@ def _gated() -> bool:
+     return prebuild_enabled() and _manifest_path() is not None
+ 
+ 
++# 2: a HIP refusal leaves no verdict; older negative entries are dropped once and rechecked.
++MANIFEST_VERSION = 2
++
++
++def _migrate_manifest(data: dict) -> dict:
++    if data.get("v", 1) >= MANIFEST_VERSION:
++        return data
++    out = dict(data)
++    out["selfcheck"] = {k: v for k, v in (data.get("selfcheck") or {}).items() if v}
++    out["refused"] = {
++        k: r for k, r in (data.get("refused") or {}).items() if not _hip_oom(RuntimeError(str(r)))
++    }
++    return out
++
++
+ def _read_manifest(path: str) -> dict:
+     import json
+     try:
+         with open(path, "r", encoding = "utf-8") as f:
+             data = json.load(f)
+         if isinstance(data, dict):
+-            return data
++            return _migrate_manifest(data)
+     except Exception:  # noqa: BLE001 - absent, or mid-replace on Windows: next poll
+         pass
+     return {}
+@@ -553,7 +620,7 @@ def _merge_manifest(
+     bad = dict(data.get("refused") or {})
+     bad.update(refused or {})
+     tmp = f"{path}.{os.getpid()}.tmp"
+-    out = {"keys": merged, "selfcheck": checks}
++    out = {"v": MANIFEST_VERSION, "keys": merged, "selfcheck": checks}
+     if bad:
+         out["refused"] = bad
+     with open(tmp, "w", encoding = "utf-8") as f:
+@@ -1226,6 +1293,8 @@ def _prebuild_child_run(job: dict) -> int:
+                 del x, w, b
+             except Exception as exc:  # noqa: BLE001
+                 if isinstance(exc, torch.OutOfMemoryError) or _hip_oom(exc):
++                    if _hip_oom(exc):
++                        _consume_hip_error()
+                     torch.cuda.empty_cache()
+                     report["oom"].append(spec["key"])
+                     report["current"] = None
+diff --git a/studio/backend/core/inference/host_pinning.py b/studio/backend/core/inference/host_pinning.py
+index e5d2ecbf5..dbc51ee0b 100644
+--- a/studio/backend/core/inference/host_pinning.py
++++ b/studio/backend/core/inference/host_pinning.py
+@@ -118,6 +118,43 @@ def reset_cache() -> None:
+ _get_last_error: Any = None
+ 
+ 
++def _loaded_windows_modules(prefix: str) -> list:
++    try:
++        import ctypes
++        import ctypes.wintypes as wt
++        import os
++
++        k32 = ctypes.WinDLL("kernel32")
++        psapi = ctypes.WinDLL("psapi")
++        k32.GetCurrentProcess.restype = wt.HANDLE
++        psapi.EnumProcessModules.argtypes = [
++            wt.HANDLE,
++            ctypes.POINTER(wt.HMODULE),
++            wt.DWORD,
++            ctypes.POINTER(wt.DWORD),
++        ]
++        psapi.EnumProcessModules.restype = wt.BOOL
++        k32.GetModuleFileNameW.argtypes = [wt.HMODULE, wt.LPWSTR, wt.DWORD]
++        k32.GetModuleFileNameW.restype = wt.DWORD
++        mods = (wt.HMODULE * 4096)()
++        needed = wt.DWORD()
++        if not psapi.EnumProcessModules(
++            k32.GetCurrentProcess(), mods, ctypes.sizeof(mods), ctypes.byref(needed)
++        ):
++            return []
++        found = []
++        for i in range(min(len(mods), needed.value // ctypes.sizeof(wt.HMODULE))):
++            buf = ctypes.create_unicode_buffer(1024)
++            if not k32.GetModuleFileNameW(mods[i], buf, 1024):
++                continue
++            name = os.path.basename(buf.value).lower()
++            if name.startswith(prefix) and name.endswith(".dll") and buf.value not in found:
++                found.append(buf.value)
++        return found
++    except Exception:  # noqa: BLE001
++        return []
++
++
+ def _resolve_get_last_error() -> Any:
+     """``cudaGetLastError`` (``hipGetLastError`` on ROCm) of the runtime torch already loaded."""
+     import ctypes
+@@ -131,11 +168,13 @@ def _resolve_get_last_error() -> Any:
+         import glob
+         import os
+ 
+-        # torch's wheels ship the runtime DLL next to torch's own; loading it again returns the mapped module
++        # The mapped runtime goes first: ROCm SDK and split CUDA wheels keep it outside torch\lib.
++        prefix = "amdhip64" if hip else "cudart64_"
+         pattern = "amdhip64*.dll" if hip else "cudart64_*.dll"
+-        for path in sorted(
++        paths = _loaded_windows_modules(prefix) + sorted(
+             glob.glob(os.path.join(os.path.dirname(torch.__file__), "lib", pattern))
+-        ):
++        )
++        for path in paths:
+             fn = getattr(ctypes.CDLL(path), sym, None)
+             if fn is not None:
+                 return fn
+diff --git a/studio/backend/core/inference/video_minimax_h3_vae.py b/studio/backend/core/inference/video_minimax_h3_vae.py
+index 53dfab55c..d1a2c3fc8 100644
+--- a/studio/backend/core/inference/video_minimax_h3_vae.py
++++ b/studio/backend/core/inference/video_minimax_h3_vae.py
+@@ -506,7 +506,25 @@ def _is_oom(exc: BaseException) -> bool:
+             return True
+     except Exception:  # noqa: BLE001
+         pass
+-    return "out of memory" in str(exc).lower()
++    from .diffusion_rocm_triton_conv3d import _hip_oom
++
++    # Triton's HIP launcher raises a plain RuntimeError, sometimes only "hipErrorOutOfMemory"
++    return _hip_oom(exc) or "out of memory" in str(exc).lower()
++
++
++def _consume_launch_error() -> None:
++    from .host_pinning import consume_cuda_error
++    consume_cuda_error()
++
++
++def _reset_unloaded_kernels() -> None:
++    try:
++        from .diffusion_rocm_triton_conv3d import reset_unloaded_kernels
++        k = _kernels()
++        if k is not None:
++            reset_unloaded_kernels(vars(k).values())
++    except Exception:  # noqa: BLE001
++        pass
+ 
+ 
+ def _guarded(fast: Any, stock: Any, label: str) -> Any:
+@@ -518,7 +536,10 @@ def _guarded(fast: Any, stock: Any, label: str) -> Any:
+         try:
+             return fast(self, *args, **kwargs)
+         except Exception as exc:  # noqa: BLE001
++            # a failed HIP launch leaves its error pending: the caller's retry or the stock launch would raise it
++            _consume_launch_error()
+             if _is_oom(exc):
++                _reset_unloaded_kernels()
+                 raise
+             # the stock path rejects this input too: caller's error, keep the fast path
+             out = stock(self, *args, **kwargs)
+diff --git a/studio/backend/core/inference/video_stream_encode.py b/studio/backend/core/inference/video_stream_encode.py
+index b0b7f304c..4f264ab1c 100644
+--- a/studio/backend/core/inference/video_stream_encode.py
++++ b/studio/backend/core/inference/video_stream_encode.py
+@@ -220,11 +220,8 @@ class StreamEncode:
+             host = x.cpu() if device.type != "cpu" else x
+         chunk = _Chunk(host, done, int(x.shape[0]))
+         self.chunks.append(chunk)
+-        if self._thread is None:
+-            self._thread = threading.Thread(
+-                target = self._encode, name = "video-stream-encode", daemon = True
+-            )
+-            self._thread.start()
++        if not self._start_encoder():
++            return
+         self._queue.put(chunk)
+ 
+     @contextlib.contextmanager
+@@ -408,6 +405,19 @@ class StreamEncode:
+                 pos += part.size
+         return True
+ 
++    def _start_encoder(self) -> bool:
++        """Publish the thread only once started: close() must never join a thread that never ran."""
++        if self._thread is not None:
++            return True
++        thread = threading.Thread(target = self._encode, name = "video-stream-encode", daemon = True)
++        try:
++            thread.start()
++        except Exception as exc:  # noqa: BLE001
++            self.invalidate(f"encoder start failed: {type(exc).__name__}")
++            return False
++        self._thread = thread
++        return True
++
+     def _join(self) -> None:
+         if self._thread is not None:
+             self._queue.put(_STOP)
+@@ -646,11 +656,8 @@ class H3StreamEncode(StreamEncode):
+         # a view of the final frames: never spooled, never compared
+         item = _Chunk(dst, done, count, spool = False)
+         self.chunks.append(item)
+-        if self._thread is None:
+-            self._thread = threading.Thread(
+-                target = self._encode, name = "video-stream-encode", daemon = True
+-            )
+-            self._thread.start()
++        if not self._start_encoder():
++            return
+         self._queue.put(item)
+ 
+     def finish(self) -> None:
+@@ -690,7 +697,10 @@ class H3StreamEncode(StreamEncode):
+             for values in self._pixel:
+                 host = torch.tensor(values, dtype = torch.float32)
+                 if device.type == "cuda" and host_pinning_allowed(device):
+-                    host = host.pin_memory()
++                    try:
++                        host = host.pin_memory()
++                    except Exception:  # noqa: BLE001 - pin refused: the pageable constants are the same values
++                        pass
+                 pair.append(host.to(device, non_blocking = True).view(1, -1, 1, 1, 1))
+             held = (device, tuple(pair))
+             self._pixel_on = held
+diff --git a/studio/backend/tests/test_diffusion_flux3_rope.py b/studio/backend/tests/test_diffusion_flux3_rope.py
+index fb4f849e0..8c0943b54 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rope.py
++++ b/studio/backend/tests/test_diffusion_flux3_rope.py
+@@ -35,6 +35,8 @@ class _Flux3Like:
+ @pytest.fixture(autouse = True)
+ def _restore(monkeypatch):
+     monkeypatch.delenv(fr.FLUX3_FUSED_ROPE_ENV, raising = False)
++    # the ROCm path also reads the shared switch: a host setting must not decide these tests
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_FUSED_ROPE", raising = False)
+     fr.uninstall()
+     yield
+     fr.uninstall()
+@@ -134,6 +136,26 @@ def test_no_triton_keeps_stock(monkeypatch):
+     assert not fr.install_for_pipe(_Flux3Like(), "cuda")
+ 
+ 
++def test_triton_stub_without_jit_keeps_stock(monkeypatch):
++    import sys
++    import types
++
++    from core.inference import diffusion_flux2_rope
++
++    stub = types.ModuleType("triton")
++    stub.language = types.ModuleType("triton.language")
++    monkeypatch.setitem(sys.modules, "triton", stub)
++    monkeypatch.setitem(sys.modules, "triton.language", stub.language)
++    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    diffusion_flux2_rope._kernel.cache_clear()
++    try:
++        assert fr._kernel() is None
++        assert not fr.install_for_pipe(_Flux3Like(), "cuda")
++    finally:
++        diffusion_flux2_rope._kernel.cache_clear()
++    assert fmod.apply_rotary_emb is stock_rope
++
++
+ def test_install_is_idempotent_and_uninstall_restores(fake_kernel):
+     assert fr.install("cuda") and fr.install("cuda")
+     fr.uninstall()
+@@ -251,6 +273,57 @@ def test_a_failed_launch_disables_the_fused_path_for_the_load(monkeypatch):
+     assert len(calls) == 2
+ 
+ 
++@pytest.mark.parametrize(
++    "exc",
++    [
++        torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 64.00 MiB"),
++        RuntimeError("HIP out of memory. Tried to allocate 64.00 MiB"),
++        RuntimeError("Triton Error [HIP]: an illegal memory access was encountered"),
++    ],
++    ids = ["torch_oom", "hip_oom_text", "sticky_illegal_address"],
++)
++def test_launch_oom_and_sticky_errors_propagate_and_keep_fusion(monkeypatch, exc):
++    calls = []
++
++    def failing_launch(x, cos, sin):
++        calls.append(1)
++        raise exc
++
++    monkeypatch.setattr(fr, "_kernel", lambda: failing_launch)
++    monkeypatch.setattr(fr, "_eligible", lambda *a, **k: True)
++    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    assert fr.install_for_pipe(_Flux3Like(), "cuda")
++    x = torch.randn(1, 6, 2, 8)
++    freqs = _freqs(6, 8)
++    with pytest.raises(type(exc)):
++        fmod.apply_rotary_emb(x, freqs, sequence_dim = 1)
++    assert not fr._FAILED[0]
++    with pytest.raises(type(exc)):
++        fmod.apply_rotary_emb(x, freqs, sequence_dim = 1)
++    assert len(calls) == 2
++
++
++def test_a_failed_launch_clears_the_pending_device_error(monkeypatch):
++    from core.inference import host_pinning
++
++    cleared = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: cleared.append(1))
++
++    def failing_launch(x, cos, sin):
++        raise RuntimeError("Triton Error [HIP]: invalid device function")
++
++    monkeypatch.setattr(fr, "_kernel", lambda: failing_launch)
++    monkeypatch.setattr(fr, "_eligible", lambda *a, **k: True)
++    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
++    assert fr.install_for_pipe(_Flux3Like(), "cuda")
++    x = torch.randn(1, 6, 2, 8)
++    freqs = _freqs(6, 8)
++    assert torch.equal(
++        fmod.apply_rotary_emb(x, freqs, sequence_dim = 1), stock_rope(x, freqs, sequence_dim = 1)
++    )
++    assert cleared == [1] and fr._FAILED[0]
++
++
+ @needs_cuda
+ @pytest.mark.parametrize(
+     "shape,x_dtype,freq_dtype",
+diff --git a/studio/backend/tests/test_diffusion_graphs_off_placement.py b/studio/backend/tests/test_diffusion_graphs_off_placement.py
+index 1087b4fb1..2b3567b31 100644
+--- a/studio/backend/tests/test_diffusion_graphs_off_placement.py
++++ b/studio/backend/tests/test_diffusion_graphs_off_placement.py
+@@ -422,3 +422,30 @@ def test_an_unrefined_graph_free_small_host_plan_never_wins(monkeypatch):
+     )
+     assert chosen is on
+     assert not _planned(target)
++
++
++def test_an_unguided_graph_free_record_never_displaces_a_guided_split_peak(pipe, monkeypatch):
++    _prime(
++        "step",
++        2488,
++        {"pre_decode": 1200, "decode": 2488, "decode_unpadded": 2488, "unpadded": 2488},
++    )
++    assert mp.record(**BUCKET, quant = f"{LABEL}|graphs:off|{dm.CFG_OFF_PART}", peak_mib = 2200)
++    placed = _place(pipe)
++    assert not placed.estimates.get("measured_learned_cfg_off")
++    assert not _planned(pipe)
++    monkeypatch.setenv(GRAPHS_OFF_ENV, "0")
++    assert placed.resident_transformer_mib == _place(pipe).resident_transformer_mib
++
++
++def test_a_graph_free_peak_too_large_for_any_group_never_adds_residency(pipe):
++    _prime("step", 2488)
++    _prime("off", 4100)
++    below = _place(pipe)
++    assert _planned(pipe) and below.resident_transformer_mib
++    _prime("off", 4800)
++    starved = _place(pipe)
++    assert _planned(pipe)
++    assert not starved.resident_transformer_mib
++    assert pipe._unsloth_peak_identity[1].endswith("|graphs:off")
++    assert not hasattr(pipe, "_unsloth_starved_headroom")
+diff --git a/studio/backend/tests/test_diffusion_layer_split_speed.py b/studio/backend/tests/test_diffusion_layer_split_speed.py
+index 4a742a2a4..176cd966b 100644
+--- a/studio/backend/tests/test_diffusion_layer_split_speed.py
++++ b/studio/backend/tests/test_diffusion_layer_split_speed.py
+@@ -771,3 +771,27 @@ def test_zimage_real_rope_probes_every_card_of_a_split(monkeypatch):
+     assert out["zimage_rope_cards"] == (0, 1)
+     monkeypatch.setattr(zf, "_FUSION", {})
+     assert zf.probe_split_cards((0, 1)) == ()  # no install probed a card: the patch is not in use
++
++
++def test_a_segment_only_split_still_counts_as_holding_graphs_for_the_oom_retry(monkeypatch):
++    from core.inference import diffusion as diff
++
++    monkeypatch.setattr(cg, "_RETIRED_POOLS", [0, 0])
++    block = nn.Identity()
++    shared = bg._Shared(0, None)
++    handle = bg.BlockGraphSet(block, shared)
++    graphs = [bg.BlockGraph(block, block.forward, shared) for _ in range(2)]
++    handle.graphs.extend(graphs)
++    seg = bg.SegmentGraph(graphs, shared)
++    handle.segments.append(seg)
++    entry = bg._SegEntry()
++    entry.graph, entry.outputs, entry.slots, entry.pool = object(), None, (), None
++    seg.cache[("layout",)] = entry
++    assert not handle.cache
++    held = cg.holds_any_graph((handle,))
++    assert held, "a live segment graph is a held graph"
++    cg.reset_all((handle,))
++    assert not seg.cache and not cg.holds_any_graph((handle,))
++    assert diff._retry_single_after_graph_oom(
++        True, 1, graphs_held = held, retried = False, split_blocked = False
++    )
+diff --git a/studio/backend/tests/test_diffusion_mps_glue.py b/studio/backend/tests/test_diffusion_mps_glue.py
+index 4ce7b7232..4ac87874e 100644
+--- a/studio/backend/tests/test_diffusion_mps_glue.py
++++ b/studio/backend/tests/test_diffusion_mps_glue.py
+@@ -1056,6 +1056,74 @@ def test_flux3_engaged_matches_stock_in_fp32(engaged, batch, compact):
+     assert [c for c in engaged.calls if c[0] == "rope"] == [("rope", 0, 2)] * 4
+ 
+ 
++@needs_f3
++@pytest.mark.parametrize("kernel", ["ln_mod_f32", "rope_f32"])
++@pytest.mark.parametrize(
++    "exc",
++    [
++        torch.OutOfMemoryError("MPS backend out of memory"),
++        RuntimeError("MPS backend out of memory (MPS allocated: 30 GB)"),
++    ],
++    ids = ["torch_oom", "mps_oom_text"],
++)
++def test_flux3_launch_oom_propagates_without_latching(engaged, kernel, exc):
++    def oom(*a, **k):
++        raise exc
++
++    setattr(engaged, kernel, oom)
++    mode, single = _flux3_blocks(torch.float32)
++    G.install_for_pipe(_flux3_pipe(), "mps", "default", None)
++    with pytest.raises(type(exc)):
++        _run_flux3(mode, single, _flux3_inputs(torch.float32))
++    assert not G._FAILED[0] and G.STATS["fallback"] == 0
++
++
++def test_flux2_launch_oom_still_runs_stock_for_that_call(engaged):
++    def oom(*a, **k):
++        raise torch.OutOfMemoryError("MPS backend out of memory")
++
++    engaged.ln_mod_f32 = engaged.rope_f32 = oom
++    double, single = _flux2_blocks(torch.float32)
++    inputs = _flux2_inputs(torch.float32)
++    want = _run_flux2(double, single, inputs)
++    G.install_for_pipe(_flux2_pipe(), "mps", "default", None)
++    got = _run_flux2(double, single, inputs)
++    for x, y in zip(want, got):
++        assert torch.equal(x, y)
++    assert not G._FAILED[0] and G.STATS["fallback"] > 0
++
++
++@needs_f3
++def test_flux3_key_launch_failure_frees_the_fused_query(engaged, monkeypatch):
++    import weakref
++
++    real = engaged.rope_f32
++    seen = {"n": 0, "q": None}
++
++    def q_then_fail(x, ta, tb, w, out, *a, **k):
++        seen["n"] += 1
++        if seen["n"] == 2:
++            raise RuntimeError("command buffer error")
++        real(x, ta, tb, w, out, *a, **k)
++        seen["q"] = weakref.ref(out)
++
++    engaged.rope_f32 = q_then_fail
++    stock_dispatch = f3.dispatch_attention_fn
++    live = []
++
++    def dispatch(*a, **k):
++        live.append(seen["q"] is not None and seen["q"]() is not None)
++        return stock_dispatch(*a, **k)
++
++    monkeypatch.setattr(f3, "dispatch_attention_fn", dispatch)
++    mode, single = _flux3_blocks(torch.float32)
++    inputs = _flux3_inputs(torch.float32)
++    G.install_for_pipe(_flux3_pipe(), "mps", "default", None)
++    _run_flux3(mode, single, inputs)
++    assert seen["n"] == 2 and G._FAILED[0]
++    assert live and live[0] is False
++
++
+ def _ref_glue_bf16(mode, single, inputs):
+     import copy
+ 
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_math.py b/studio/backend/tests/test_diffusion_qwenimage21_math.py
+index 341013b96..6638d0c73 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_math.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_math.py
+@@ -307,6 +307,7 @@ def test_int8_routed_decode_is_not_split_below_the_route_floor(monkeypatch, rout
+ 
+     from core.inference import diffusion_qwenimage21_rocm as R
+ 
++    monkeypatch.delenv(R.INT8_FULL_QUERY_ENV, raising = False)
+     monkeypatch.setattr(D, "_on_card", lambda x, r: True)
+     monkeypatch.setattr(R, "_kernel_runs", lambda *a: True)
+     D._DECISIONS.clear()
+@@ -329,3 +330,43 @@ def test_int8_routed_decode_is_not_split_below_the_route_floor(monkeypatch, rout
+ def test_bounded_processor_stays_routable():
+     from core.inference import diffusion_int8_attention_dispatch as D
+     assert D._calls_dispatch(bounded._processor_class()())
++
++
++def _failing_int8_kernel(monkeypatch):
++    from core.inference import diffusion_int8_attention as I8
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    native = []
++
++    def record(q, k, v, **kw):
++        native.append(q.shape[1])
++        return q.new_zeros((*q.shape[:-1], v.shape[-1]))
++
++    def launch_fails(*a, **k):
++        raise RuntimeError("injected launch failure")
++
++    monkeypatch.delenv("UNSLOTH_QWEN_IMAGE_ROCM_INT8_FULL_QUERY", raising = False)
++    monkeypatch.setattr(D, "_on_card", lambda x, r: True)
++    monkeypatch.setattr(D, "_STATE", {**D._STATE, "original": record})
++    monkeypatch.setattr(I8, "_call_route", lambda q, k, v: (None, 0, "triton", {}))
++    monkeypatch.setattr(I8, "_verified_at", lambda *a: True)
++    monkeypatch.setattr(I8, "_fallback_card", lambda *a: False)
++    monkeypatch.setattr(I8, "_uses_long", lambda *a: False)
++    monkeypatch.setattr(I8, "_vblk_applies", lambda *a: False)
++    monkeypatch.setattr(I8, "_run", launch_fails)
++    monkeypatch.setattr(I8, "native_attention", lambda q, k, v, scale = None: record(q, k, v))
++    monkeypatch.setattr(I8, "_BROKEN", set())
++    D._DECISIONS.clear()
++    return native, D
++
++
++def test_a_failed_int8_launch_keeps_the_bounded_attention(monkeypatch):
++    native, D = _failing_int8_kernel(monkeypatch)
++    route = D.Int8Route(None, 1024, torch.float32, 0, 8, "triton", cards = {0: 1024})
++    q, k = torch.randn(1, 1100, 2, 8), torch.randn(1, 1200, 2, 8)
++    with torch.inference_mode():
++        out = bounded._bounded_attention(
++            q, k, k, D.routed_dispatch_attention_fn, backend = route, parallel_config = None
++        )
++    D._DECISIONS.clear()
++    assert native == [512, 512, 76] and out.shape == q.shape
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+index 8e54be69c..3b768e5fc 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_rocm.py
+@@ -224,6 +224,7 @@ def _qkv(rows, keys = None):
+ 
+ 
+ def test_int8_route_takes_the_whole_query_not_short_chunks(monkeypatch, int8_route):
++    monkeypatch.delenv(chunks.INT8_FULL_QUERY_ENV, raising = False)
+     assert int8_route == "native"
+     calls = []
+     dispatch = _routed(calls)
+@@ -263,6 +264,8 @@ def test_processor_sends_int8_routed_query_whole(monkeypatch, route_kind):
+     patched._attention_backend = "native" if route_kind == "native" else route
+     if route_kind == "kill":
+         monkeypatch.setenv(chunks.INT8_FULL_QUERY_ENV, "0")
++    else:
++        monkeypatch.delenv(chunks.INT8_FULL_QUERY_ENV, raising = False)
+     monkeypatch.setattr(D, "_on_card", lambda x, r: True)
+     monkeypatch.setattr(chunks, "_kernel_runs", lambda *a: True)
+     D._DECISIONS.clear()
+@@ -279,3 +282,43 @@ def test_chunked_processor_stays_routable():
+     pytest.importorskip("diffusers.models.transformers.transformer_qwenimage21")
+     from core.inference import diffusion_int8_attention_dispatch as D
+     assert D._calls_dispatch(chunks._processor_class()())
++
++
++def test_processor_keeps_chunks_after_a_failed_int8_launch(monkeypatch):
++    torch = pytest.importorskip("torch")
++    module = pytest.importorskip("diffusers.models.transformers.transformer_qwenimage21")
++    from core.inference import diffusion_int8_attention as I8
++    from core.inference import diffusion_int8_attention_dispatch as D
++
++    native = []
++
++    def record(q, k, v, **kw):
++        native.append(q.shape[1])
++        return q.new_zeros((*q.shape[:-1], v.shape[-1]))
++
++    def launch_fails(*a, **k):
++        raise RuntimeError("injected launch failure")
++
++    monkeypatch.delenv(chunks.INT8_FULL_QUERY_ENV, raising = False)
++    monkeypatch.setattr(D, "_on_card", lambda x, r: True)
++    monkeypatch.setattr(D, "_STATE", {**D._STATE, "original": record})
++    monkeypatch.setattr(I8, "_call_route", lambda q, k, v: (None, 0, "triton", {}))
++    monkeypatch.setattr(I8, "_verified_at", lambda *a: True)
++    monkeypatch.setattr(I8, "_fallback_card", lambda *a: False)
++    monkeypatch.setattr(I8, "_uses_long", lambda *a: False)
++    monkeypatch.setattr(I8, "_vblk_applies", lambda *a: False)
++    monkeypatch.setattr(I8, "_run", launch_fails)
++    monkeypatch.setattr(I8, "native_attention", lambda q, k, v, scale = None: record(q, k, v))
++    monkeypatch.setattr(I8, "_BROKEN", set())
++    monkeypatch.setattr(module, "dispatch_attention_fn", D.routed_dispatch_attention_fn)
++    monkeypatch.setattr(chunks, "_can_chunk", lambda *a: True)
++    attn = module.QwenImage21Attention(dim = 16, heads = 2, dim_head = 8)
++    patched = chunks._processor_class()()
++    patched._attention_backend = D.Int8Route(
++        None, 1024, torch.float32, 0, 8, "triton", cards = {0: 1024}
++    )
++    D._DECISIONS.clear()
++    with torch.inference_mode():
++        patched(attn, torch.randn(1, 1100, 16))
++    D._DECISIONS.clear()
++    assert native == [512, 512, 76]
+diff --git a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+index 2d94ac70c..407b2d41a 100644
+--- a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+@@ -1269,3 +1269,142 @@ def test_hip_runtime_oom_in_live_selfcheck_caches_no_verdict(gpu, monkeypatch):
+         assert R.COUNTS["routed"] == 1
+     for k in [k for k in R._STATE if isinstance(k, tuple) and k[0] == "selfcheck"]:
+         R._STATE.pop(k)
++
++
++def _hip_refusal_holding(store):
++    def conv3d(x, w, b, stride, padding, dilation):
++        import weakref
++
++        out = torch.empty(4096)
++        store.append(weakref.ref(out))
++        raise RuntimeError("Triton Error [HIP]:  Code: 2, Messsage: out of memory")
++
++    return conv3d
++
++
++@pytest.mark.parametrize("check", [False, True])
++def test_hip_runtime_oom_fallback_frees_the_failed_launch_and_clears_the_error(
++    gpu, monkeypatch, check
++):
++    from core.inference import host_pinning
++
++    monkeypatch.setenv(R.ENABLE_ENV, "1")
++    if check:
++        monkeypatch.setenv(R.SELFCHECK_ENV, "1")
++        for k in [k for k in R._STATE if isinstance(k, tuple) and k[0] == "selfcheck"]:
++            monkeypatch.delitem(R._STATE, k)
++    consumed = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: consumed.append(1))
++    store, alive = [], []
++    monkeypatch.setattr(gpu, "conv3d", _hip_refusal_holding(store))
++    stock = torch.nn.Conv3d._conv_forward
++
++    def miopen(self, input, weight, bias):
++        alive.append(store[-1]() is not None)
++        return stock(self, input, weight, bias)
++
++    monkeypatch.setattr(torch.nn.Conv3d, "_conv_forward", miopen)
++    vae = _vae()
++    R.install(vae)
++    x = _x()
++    with torch.no_grad():
++        ref = F.conv3d(x, vae.conv.weight, vae.conv.bias, padding = 1)
++        out = vae.conv(x)
++    assert torch.equal(out, ref)
++    assert R.COUNTS["fallback_memory"] == 1 and not R._FAILED
++    assert alive == [False], "MIOpen ran while the failed Triton launch still held its tensors"
++    assert consumed == [1], "the HIP refusal must not stay pending for MIOpen's launch"
++    if check:
++        assert not any(isinstance(k, tuple) and k[0] == "selfcheck" for k in R._STATE)
++        for k in [k for k in R._STATE if isinstance(k, tuple) and k[0] == "selfcheck"]:
++            R._STATE.pop(k)
++
++
++@pytest.mark.parametrize("check", [True, False])
++def test_hip_runtime_oom_in_conv_child_clears_the_pending_error(cold, monkeypatch, check):
++    from core.inference import host_pinning
++
++    consumed = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: consumed.append(1))
++    monkeypatch.setattr(R, "_child_device", lambda *_: torch.device("cpu"))
++    job = _job(cold, _TINY64[:1])
++    if check:
++        monkeypatch.setenv(R.SELFCHECK_ENV, "1")
++        job.update(selfcheck = ["bfloat16"], specs = [])
++    cold.fail = RuntimeError("Triton Error [HIP]:  Code: 2, Messsage: out of memory")
++    assert R._prebuild_child_run(job) == 0
++    R._child_exit(0)
++    assert consumed == [1], "the next variant's launch would raise the pending HIP refusal"
++
++
++def _half_loaded_kernel(monkeypatch, error):
++    from unittest import mock
++
++    tc = pytest.importorskip("triton.compiler.compiler")
++    kernel = object.__new__(tc.CompiledKernel)
++    kernel._run = kernel.module = kernel.function = None
++    kernel.metadata = types.SimpleNamespace(shared = 0, tmem_size = None, num_warps = 1)
++    kernel.metadata_group, kernel.hash = {}, "hash"
++    kernel.src, kernel.name, kernel.kernel = None, "fake", b""
++    loader = mock.Mock(side_effect = [error, (1, 2, 0, 0, 1024)])
++    driver = types.SimpleNamespace(
++        get_current_device = lambda: 0,
++        launcher_cls = lambda *a: lambda function: function,
++        utils = types.SimpleNamespace(load_binary = loader, unload_module = lambda m: None),
++        get_current_target = lambda: types.SimpleNamespace(warp_size = 32),
++    )
++    monkeypatch.setattr(tc, "driver", types.SimpleNamespace(active = driver))
++    monkeypatch.setattr(tc, "max_shared_mem", lambda *_: 65536)
++    with pytest.raises(RuntimeError):
++        kernel.run
++    jit = types.SimpleNamespace(device_caches = {0: ({"key": kernel}, None, None, None, None)})
++    return kernel, loader, jit
++
++
++def test_hip_runtime_oom_in_module_load_reloads_the_cached_kernel(gpu, monkeypatch):
++    err = RuntimeError("Triton Error [HIP]:  Code: 2, Messsage: out of memory")
++    kernel, loader, jit = _half_loaded_kernel(monkeypatch, err)
++    fake = types.ModuleType(R.__name__.rpartition(".")[0] + ".rocm_triton_conv3d._oom_probe")
++    fake.jit = jit
++    monkeypatch.setitem(sys.modules, fake.__name__, fake)
++    monkeypatch.setenv(R.ENABLE_ENV, "1")
++    vae = _vae()
++    R.install(vae)
++    x = _x()
++    with torch.no_grad():
++        gpu.fail = err
++        vae.conv(x)
++    assert R.COUNTS["fallback_memory"] == 1 and not R._FAILED
++    # the retry must load the module again, not launch the cached launcher with function=None
++    assert kernel.run(kernel.function) == 2 and loader.call_count == 2
++    kernel.module = None
++
++
++def test_a_legacy_manifest_drops_hip_refusal_verdicts_once(cold):
++    import json
++
++    path = R._manifest_path()
++    os.makedirs(os.path.dirname(path), exist_ok = True)
++    oom = "RuntimeError: Triton Error [HIP]:  Code: 2, Messsage: out of memory"
++    fault = "RuntimeError: Triton Error [HIP]:  Code: 700, Messsage: an illegal memory access"
++    with open(path, "w", encoding = "utf-8") as f:
++        json.dump(
++            {
++                "keys": ["ok"],
++                "selfcheck": {"bad|sc": False, "good|sc": True},
++                "refused": {"oom": oom, "fault": fault},
++            },
++            f,
++        )
++    R._refresh(force = True)
++    assert "ok" in R._READY and R._PB["selfcheck"] == {"good|sc": True}
++    assert R._REFUSED == {
++        "fault"
++    }, "a refused HIP allocation would keep MIOpen forever after the upgrade"
++    R._merge_manifest(path, selfcheck = {"bad|sc": False})
++    data = R._read_manifest(path)
++    assert data["v"] == R.MANIFEST_VERSION and data["selfcheck"] == {
++        "bad|sc": False,
++        "good|sc": True,
++    }
++    assert data["refused"] == {"fault": fault} and data["keys"] == ["ok"]
+diff --git a/studio/backend/tests/test_h3_vae_u8_sink.py b/studio/backend/tests/test_h3_vae_u8_sink.py
+index 832c761f5..aa69b58a1 100644
+--- a/studio/backend/tests/test_h3_vae_u8_sink.py
++++ b/studio/backend/tests/test_h3_vae_u8_sink.py
+@@ -230,3 +230,66 @@ def test_a_non_finite_chunk_is_refused():
+     session = _open(pipe)
+     with pytest.raises(NonFiniteFramesError):
+         _render(pipe, session, z)
++
++
++def _refuse_thread_start(monkeypatch):
++    import threading
++    import types
++
++    class _NoThread(threading.Thread):
++        def start(self):
++            raise RuntimeError("can't start new thread")
++
++    monkeypatch.setattr(
++        vse, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": _NoThread})
++    )
++
++
++def test_a_refused_encoder_thread_keeps_the_sink_decode(monkeypatch):
++    pipe = _Pipe(_vae())
++    z = _latents(14)
++    reference = _reference(pipe, z)
++    session = _open(pipe)
++    _refuse_thread_start(monkeypatch)
++    frames = _render(pipe, session, z)
++    assert session.sink_passes == 1 and torch.equal(frames, reference)
++    assert session.take(frames, 8, (torch.rand(2, _RATE * len(frames) // 8) - 0.5), _RATE) is None
++    assert vse.STATS["last"] == "encoder start failed: RuntimeError"
++
++
++def test_a_refused_encoder_thread_keeps_the_passive_stream_closable(monkeypatch):
++    monkeypatch.setenv(SINK_ENV, "0")
++    pipe = _Pipe(_vae())
++    z = _latents(14)
++    reference = _reference(pipe, z)
++    session = _open(pipe)
++    _refuse_thread_start(monkeypatch)
++    frames = _render(pipe, session, z)
++    assert session.sink_passes == 0 and torch.equal(frames, reference)
++    assert session.take(frames, 8, (torch.rand(2, _RATE * len(frames) // 8) - 0.5), _RATE) is None
++    assert vse.STATS["last"] == "encoder start failed: RuntimeError"
++
++
++def test_a_refused_pin_keeps_the_pixel_constants(monkeypatch):
++    pipe = _Pipe(_vae())
++    session = _open(pipe)
++    cuda = torch.device("cuda")
++    real_to = torch.Tensor.to
++
++    def refuse_pin(self, *args, **kwargs):
++        raise RuntimeError("host pin refused")
++
++    def to(self, *args, **kwargs):
++        # this host has no CUDA: the copy to the card is the identity
++        if args and args[0] == cuda:
++            return self
++        return real_to(self, *args, **kwargs)
++
++    monkeypatch.setattr(vse, "host_pinning_allowed", lambda device: True)
++    monkeypatch.setattr(torch.Tensor, "pin_memory", refuse_pin)
++    monkeypatch.setattr(torch.Tensor, "to", to)
++    mean, std = session._pixel_tensors(cuda)
++    monkeypatch.undo()
++    assert mean.flatten().tolist() == pytest.approx(list(_PIXEL[0]))
++    assert std.flatten().tolist() == pytest.approx(list(_PIXEL[1]))
++    session.close()
+diff --git a/studio/backend/tests/test_host_register_refusal.py b/studio/backend/tests/test_host_register_refusal.py
+index c8e41e652..37c658564 100644
+--- a/studio/backend/tests/test_host_register_refusal.py
++++ b/studio/backend/tests/test_host_register_refusal.py
+@@ -3,6 +3,8 @@
+ 
+ """A refused cudaHostRegister must not leave its error pending for the thread's next kernel launch."""
+ 
++import sys
++
+ import pytest
+ 
+ torch = pytest.importorskip("torch")
+@@ -61,11 +63,48 @@ def test_the_resolver_asks_the_runtime_torch_runs_on(monkeypatch, tmp_path, hip,
+     monkeypatch.setattr(torch, "__file__", str(tmp_path / "__init__.py"))
+     monkeypatch.setattr(sys, "platform", platform)
+     monkeypatch.setattr(ctypes, "CDLL", _Lib)
++    # a real Windows host maps its own runtime: this case pins the torch\lib fallback
++    monkeypatch.setattr(hp, "_loaded_windows_modules", lambda prefix: [])
+     assert hp._resolve_get_last_error() == want
+     if platform == "win32":
+         assert len(opened) == 1 and str(lib) in opened[0]
+ 
+ 
++@pytest.mark.parametrize("hip, dll", [("7.1", "amdhip64_7.dll"), (None, "cudart64_13.dll")])
++def test_windows_resolver_uses_the_runtime_dll_the_process_mapped(monkeypatch, tmp_path, hip, dll):
++    import ctypes
++    import sys
++
++    (tmp_path / "lib").mkdir()
++    mapped = str(tmp_path / "sdk" / "bin" / dll)
++    opened = []
++
++    class _Lib:
++        def __init__(self, path):
++            opened.append(path)
++
++        def __getattr__(self, name):
++            return name
++
++    monkeypatch.setattr(torch.version, "hip", hip, raising = False)
++    monkeypatch.setattr(torch, "__file__", str(tmp_path / "__init__.py"))
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setattr(ctypes, "CDLL", _Lib)
++    monkeypatch.setattr(
++        hp,
++        "_loaded_windows_modules",
++        lambda prefix: [mapped] if dll.startswith(prefix) else [],
++        raising = False,
++    )
++    assert hp._resolve_get_last_error() == ("hipGetLastError" if hip else "cudaGetLastError")
++    assert opened == [mapped]
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason = "lists the real mapped DLLs on Windows")
++def test_windows_module_list_never_raises_off_windows():
++    assert hp._loaded_windows_modules("amdhip64") == []
++
++
+ @pytest.mark.parametrize(
+     "hip, cuda, want", [(None, "13.0", "libcudart.so.13"), ("6.4.1", None, "libamdhip64.so.6")]
+ )
+diff --git a/studio/backend/tests/test_integrated_gpu_no_host_pin.py b/studio/backend/tests/test_integrated_gpu_no_host_pin.py
+index e104cb9ed..45444df4c 100644
+--- a/studio/backend/tests/test_integrated_gpu_no_host_pin.py
++++ b/studio/backend/tests/test_integrated_gpu_no_host_pin.py
+@@ -409,7 +409,12 @@ def test_stream_encode_host_buffers_are_pageable_on_an_integrated_gpu(monkeypatc
+     import queue
+ 
+     sess = types.SimpleNamespace(
+-        _torch = fake._torch, _side = None, chunks = [], _thread = object(), _queue = queue.SimpleQueue()
++        _torch = fake._torch,
++        _side = None,
++        chunks = [],
++        _thread = object(),
++        _queue = queue.SimpleQueue(),
++        _start_encoder = lambda: True,
+     )
+     vse.StreamEncode._push_uint8(sess, _X())
+     assert calls == ([] if integrated else ["empty"])
+diff --git a/studio/backend/tests/test_pr23224_runtime_resolver_gpu.py b/studio/backend/tests/test_pr23224_runtime_resolver_gpu.py
+new file mode 100644
+index 000000000..256eb16bc
+--- /dev/null
++++ b/studio/backend/tests/test_pr23224_runtime_resolver_gpu.py
+@@ -0,0 +1,23 @@
++# Real-GPU probe for PR 23224: the pending-error clear resolves the runtime this process mapped.
++import os
++import sys
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++def test_consume_cuda_error_resolves_the_mapped_runtime():
++    torch.zeros(1, device="cuda").add_(1)
++    torch.cuda.synchronize()
++    from core.inference import host_pinning as H
++
++    fn = H._resolve_get_last_error()
++    print("resolved:", fn, "hip:", torch.version.hip)
++    assert fn is not None
++    H._get_last_error = None
++    H.consume_cuda_error()
++    assert H._get_last_error is not None
++    torch.zeros(4, device="cuda").mul_(2)
++    torch.cuda.synchronize()
+diff --git a/studio/backend/tests/test_video_minimax_h3_vae.py b/studio/backend/tests/test_video_minimax_h3_vae.py
+index 392312e5e..b29b3481f 100644
+--- a/studio/backend/tests/test_video_minimax_h3_vae.py
++++ b/studio/backend/tests/test_video_minimax_h3_vae.py
+@@ -733,6 +733,55 @@ def test_an_oom_in_the_fused_path_is_not_masked():
+     assert not getattr(holder, "_unsloth_fast_failed", False)
+ 
+ 
++@pytest.mark.parametrize(
++    "text",
++    [
++        "hipErrorOutOfMemory",
++        "HIP error: hipErrorOutOfMemory",
++        "Triton Error [HIP]:  Code: 2, Messsage: out of memory",
++    ],
++)
++def test_a_hip_allocation_refusal_in_the_fused_path_reaches_the_caller(monkeypatch, text):
++    from core.inference import host_pinning
++
++    consumed = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: consumed.append(1))
++    calls = []
++
++    def fast(self, x):
++        raise RuntimeError(text)
++
++    def stock(self, x):
++        calls.append("stock")
++        return x
++
++    holder = types.SimpleNamespace()
++    with pytest.raises(RuntimeError):
++        H._guarded(fast, stock, "decoder")(holder, 1)
++    assert calls == [], "the stock decoder must not run on a card that just refused an allocation"
++    assert not getattr(
++        holder, "_unsloth_fast_failed", False
++    ), "a transient refusal must keep the fast path"
++    assert consumed == [1], "the refusal must not stay pending for the caller's single-tile retry"
++
++
++def test_a_failed_fused_launch_clears_the_pending_error_before_the_stock_path(monkeypatch):
++    from core.inference import host_pinning
++
++    order = []
++    monkeypatch.setattr(host_pinning, "consume_cuda_error", lambda: order.append("consume"))
++
++    def fast(self, x):
++        raise RuntimeError("Triton Error [HIP]:  Code: 98, Messsage: invalid device function")
++
++    def stock(self, x):
++        order.append("stock")
++        return x + 1
++
++    assert H._guarded(fast, stock, "decoder")(types.SimpleNamespace(), 1) == 2
++    assert order == ["consume", "stock"]
++
++
+ def test_the_fp16_encoder_falls_back_to_the_stock_encoder(monkeypatch):
+     vae = _tiny_vae()
+     ref_vae = copy.deepcopy(vae)
+@@ -1520,3 +1569,39 @@ def test_the_fast_path_runs_on_rocm(monkeypatch):
+         assert H._no_fp_fusion() == {"enable_fp_fusion": False}
+     finally:
+         H._hip.cache_clear()
++
++
++def test_an_oom_in_a_fused_module_load_reloads_the_cached_kernel(monkeypatch):
++    from unittest import mock
++
++    tc = pytest.importorskip("triton.compiler.compiler")
++    err = RuntimeError("hipErrorOutOfMemory")
++    kernel = object.__new__(tc.CompiledKernel)
++    kernel._run = kernel.module = kernel.function = None
++    kernel.metadata = types.SimpleNamespace(shared = 0, tmem_size = None, num_warps = 1)
++    kernel.metadata_group, kernel.hash = {}, "hash"
++    kernel.src, kernel.name, kernel.kernel = None, "fake", b""
++    loader = mock.Mock(side_effect = [err, (1, 2, 0, 0, 1024)])
++    driver = types.SimpleNamespace(
++        get_current_device = lambda: 0,
++        launcher_cls = lambda *a: lambda function: function,
++        utils = types.SimpleNamespace(load_binary = loader, unload_module = lambda m: None),
++        get_current_target = lambda: types.SimpleNamespace(warp_size = 32),
++    )
++    monkeypatch.setattr(tc, "driver", types.SimpleNamespace(active = driver))
++    monkeypatch.setattr(tc, "max_shared_mem", lambda *_: 65536)
++    jit = types.SimpleNamespace(device_caches = {0: ({"key": kernel}, None, None, None, None)})
++    monkeypatch.setattr(H, "_kernels", lambda: types.SimpleNamespace(add_rmsnorm = jit))
++
++    def fast(self, x):
++        return kernel.run(kernel.function)
++
++    forward = H._guarded(fast, lambda self, x: -1, "decoder")
++    holder = types.SimpleNamespace()
++    with pytest.raises(RuntimeError, match = "hipErrorOutOfMemory"):
++        forward(holder, 1)
++    assert (
++        forward(holder, 1) == 2
++    ), "the single-tile retry must reload the module, not launch function=None"
++    assert loader.call_count == 2 and not getattr(holder, "_unsloth_fast_failed", False)
++    kernel.module = None
