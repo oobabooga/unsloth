@@ -103,15 +103,15 @@ def smi():
 
 
 def procs():
+    # every process with its cumulative CPU seconds and working set: deltas between samples give the CPU hogs
     ps = (
-        "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python|comfy|main' } |"
-        " ForEach-Object { [string]$_.ProcessId + '|' + $_.Name + '|' + [string]$_.WorkingSetSize + '|' +"
-        " ($_.CommandLine -replace '\\s+', ' ').Substring(0, [Math]::Min(220, ($_.CommandLine + '').Length)) }"
+        "Get-Process | ForEach-Object { [string]$_.Id + '|' + $_.ProcessName + '|' + [string][math]::Round($_.CPU, 1)"
+        " + '|' + [string][math]::Round($_.WorkingSet64 / 1MB) + '|' + [string]$_.StartTime.ToString('HH:mm:ss') }"
     )
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                            capture_output = True, text = True, timeout = 60)
-        return [ln for ln in r.stdout.splitlines() if ln.strip()][:40]
+        return [ln for ln in r.stdout.splitlines() if ln.strip()]
     except Exception as e:  # noqa: BLE001
         return [repr(e)]
 
@@ -126,8 +126,14 @@ def main():
             rec = {"t": ts, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)), "pdh": pdh()}
             if i % 3 == 0:
                 rec["smi"] = smi()
-            if i % 6 == 0:
+            if i % 3 == 0:
                 rec["procs"] = procs()
+            if i % 30 == 0:
+                try:
+                    rec["powercfg"] = subprocess.run(["powercfg", "/getactivescheme"], capture_output = True,
+                                                     text = True, timeout = 20).stdout.strip()
+                except Exception as e:  # noqa: BLE001
+                    rec["powercfg"] = repr(e)
             fh.write(json.dumps(rec) + "\n")
             fh.flush()
             i += 1
