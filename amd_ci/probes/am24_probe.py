@@ -107,6 +107,8 @@ def main() -> int:
     ap.add_argument("--repeats", type = int, default = 2)
     ap.add_argument("--steps", type = int, default = 25)
     ap.add_argument("--timeout", type = int, default = 1500)
+    ap.add_argument("--ensure-triton-windows", default = "",
+                    help = "Windows: pip spec installed when `import triton` fails (Inductor needs Triton)")
     args = ap.parse_args()
     args.out = args.out.resolve()
     out_dir = args.out.parent
@@ -117,6 +119,17 @@ def main() -> int:
     obs["git_head"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd = args.checkout,
                                      capture_output = True, text = True).stdout.strip()
     cases = args.cases.split(",")
+    if args.ensure_triton_windows and os.name == "nt":
+        chk = [args.python, "-c", "import triton; print(triton.__version__)"]
+        r = subprocess.run(chk, capture_output = True, text = True)
+        rec = {"before": (r.stdout.strip() or r.stderr.strip()[-200:])}
+        if r.returncode != 0:
+            ins = subprocess.run([args.python, "-m", "pip", "install", "-q", args.ensure_triton_windows],
+                                 capture_output = True, text = True, timeout = 900)
+            rec["install_rc"], rec["install_tail"] = ins.returncode, (ins.stdout + ins.stderr)[-1500:]
+            r = subprocess.run(chk, capture_output = True, text = True)
+        rec["after"] = r.stdout.strip() or r.stderr.strip()[-300:]
+        obs["triton_windows"] = rec
     if "moe" in cases:
         obs["moe_build"] = build_moe(args.python, moe_dir, out_dir / f"moe_build_{args.state}.log")
     for i in range(args.repeats):
