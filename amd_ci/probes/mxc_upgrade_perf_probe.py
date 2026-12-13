@@ -20,7 +20,7 @@ DEPS = ["pytest<9.2", "structlog", "filelock", "psutil", "huggingface_hub", "htt
 _CHILD = r'''
 import json, os, statistics, sys, time, uuid
 from pathlib import Path
-backend_dir, out, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3])
+backend_dir, result_path, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3])
 sys.path.insert(0, backend_dir)
 os.chdir(backend_dir)
 from core.inference import tools, mxc_runtime
@@ -85,7 +85,7 @@ for b in backends:
         res["escape"][b] = {"leaked": leaked, "control": "in-workdir" in out, "record": rec, "output": out[-600:]}
     except Exception as e:
         res["escape"][b] = {"error": repr(e)}
-json.dump(res, open(out, "w"), indent=2)
+json.dump(res, open(result_path, "w"), indent=2)
 '''
 
 
