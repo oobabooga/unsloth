@@ -1,0 +1,597 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 2239a3dc8a14..fdbf1e0e2879 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -274,6 +274,30 @@ void ggml_cuda_mul_mat_q(
+         }
+ 
+         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
++
++        // Flash-Next prefill on gfx1201: both widths fit the mean of 40 rows.
++        // Allow the wider tile for uneven routing before computing any padding.
++        if (cc == GGML_CUDA_CC_RDNA4 + 1 && ids && !gate && !fallback && J_best == 48 &&
++                ne02 == 512 && ids->ne[0] == 10 && ne12 == 2048 &&
++                (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
++                 src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_Q2_0)) {
++            static const bool enabled = [] {
++                const char * v = getenv("GGML_HIP_FLASHNEXT_J64");
++                return v && v[0] == '1' && v[1] == '\0';
++            }();
++            if (enabled) {
++                const auto cfg = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
++                if (cfg.type == src0->type && cfg.J == 64 && !cfg.stream_k && mmq_get_nbytes_shared(cfg, cc) <= smpbo) {
++                    J_best = cfg.J;
++                    nthreads_best = cfg.nthreads;
++                    static const bool logged = [] {
++                        GGML_LOG_INFO("ggml_cuda: Flash-Next routed MMQ using J=64\n");
++                        return true;
++                    }();
++                    (void) logged;
++                }
++            }
++        }
+     }
+     GGML_ASSERT(J_best > 0);
+ 
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 4bf57286f657..35fb5c61414a 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -5,6 +5,45 @@
+ #include "mmf.cuh"
+ #include "convert.cuh"
+ 
++#if defined(GGML_USE_HIP)
++// Flash-Next BF16 HC up, K=320. Each wave replays five 32-lane reductions
++// and the reduction of their lane-zero results in the original lane order.
++static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y, float * dst) {
++    const int lane = threadIdx.x;
++    const float2 * y2 = (const float2 *) y;
++    float2 a[5];
++#pragma unroll
++    for (int w = 0; w < 5; ++w) {
++        a[w] = y2[32*w + lane];
++    }
++    for (int row = 4*blockIdx.x + threadIdx.y; row < 10240; row += 4*gridDim.x) {
++        const int * x2 = (const int *) (x + row*320);
++        float partial[5];
++#pragma unroll
++        for (int w = 0; w < 5; ++w) {
++            const int pair = x2[32*w + lane];
++            const auto * b = reinterpret_cast<const nv_bfloat16 *>(&pair);
++            partial[w] = 0.0f;
++            ggml_cuda_mad(partial[w], ggml_cuda_cast<float>(b[0]), a[w].x);
++            ggml_cuda_mad(partial[w], ggml_cuda_cast<float>(b[1]), a[w].y);
++        }
++        float v = 0.0f;
++#pragma unroll
++        for (int w = 0; w < 5; ++w) {
++            const float sum = warp_reduce_sum<32>(partial[w]);
++            const float first = ggml_cuda_shfl(sum, 0, 32);
++            if (lane == w) {
++                v = first;
++            }
++        }
++        v = warp_reduce_sum<32>(v);
++        if (lane == 0) {
++            dst[row] = v;
++        }
++    }
++}
++#endif // defined(GGML_USE_HIP)
++
+ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
+ #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
+@@ -636,6 +675,33 @@ void launch_mul_mat_vec_f_cuda(
+     const int device = ggml_cuda_get_device();
+     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+ 
++#if defined(GGML_USE_HIP)
++    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> &&
++                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float>) {
++        if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_RDNA4 + 1 && warp_size == 32 &&
++                ncols == 320 && nrows == 10240 && stride_row == 320 && !ids &&
++                nchannels_dst == 1 && nsamples_or_ntokens == 1 && !fusion.gate && !fusion.x_bias &&
++                !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
++                !fusion.shared_gate && !fusion.shared_dst) {
++            static const bool enabled = [] {
++                const char * v = getenv("GGML_HIP_HC_UP_320");
++                return v && v[0] == '1' && v[1] == '\0';
++            }();
++            if (enabled) {
++                static const bool logged = [] {
++                    GGML_LOG_INFO("ggml_cuda: hc_up K=320 using mmvf_hc_up_gfx1201\n");
++                    return true;
++                }();
++                (void) logged;
++                // Cap the grid at 1792 waves and walk the remaining rows in each wave.
++                const ggml_cuda_kernel_launch_params p = {dim3(448), dim3(32, 4), 0, stream};
++                ggml_cuda_kernel_launch(mmvf_hc_up_gfx1201, p, x, y, dst);
++                return;
++            }
++        }
++    }
++#endif // defined(GGML_USE_HIP)
++
+     int64_t block_size_best = warp_size;
+     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+     int64_t max_block_size  = 256;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index bf01d03f3b71..8c3f4d967ded 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -944,6 +944,9 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
++    vk_pipeline pipeline_hc_up_pair_f32[4];
++    vk_pipeline pipeline_hc_up_pair_q8[4];
++
+     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
+     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
+@@ -1061,6 +1064,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
+     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
+     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
++    vk_pipeline pipeline_topk_ballot_f32;
+     vk_pipeline pipeline_topk_radix_f32;
+     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+     vk_pipeline pipeline_sum_rows_f32;
+@@ -1102,6 +1106,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_rwkv_wkv6_f32;
+     vk_pipeline pipeline_rwkv_wkv7_f32;
+     vk_pipeline pipeline_gated_linear_attn_f32;
++    vk_pipeline pipeline_lightning_indexer_q1;
+     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
+     vk_pipeline pipeline_gated_delta_net[4][2][2];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 63791f14a5b1..9b0d27225724 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3906,6 +3906,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #undef OCP_DMMV_DATA
+ #undef OCP_DMMV_LEN
+ 
++    // Qwen4 HC up has 256 weights per row. Both Q8_0 shaders consume eight
++    // weights per lane, so the upper half of wave64 only joins the reduction.
++    static const bool hc_up_pair = [] {
++        const char * value = getenv("GGML_VK_HC_UP_PAIR");
++        return value && strcmp(value, "1") == 0;
++    }();
++    if (hc_up_pair && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA4 &&
++            device->driver_id == vk::DriverId::eMesaRadv && device->subgroup_size == 64 &&
++            device->subgroup_size_control && device->subgroup_require_full_support && device->subgroup_arithmetic &&
++            device->subgroup_min_size <= 32 && device->subgroup_max_size >= 64) {
++        const auto red = SHADER_REDUCTION_MODE_SUBGROUP;
++        for (uint32_t i = 0; i < 4; ++i) {
++            ggml_vk_create_pipeline(device, device->pipeline_hc_up_pair_f32[i], "mul_mat_vec_hc_up_pair_f32",
++                    arr_dmmv_q8_0_f32_f32_len[red], arr_dmmv_q8_0_f32_f32_data[red], "main",
++                    mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {32, 2, i+1}, 1, true, true, 32);
++#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
++            if (device->integer_dot_product) {
++                ggml_vk_create_pipeline(device, device->pipeline_hc_up_pair_q8[i], "mul_mat_vec_hc_up_pair_q8_1",
++                        arr_dmmv_q8_0_q8_1_f32_len[red], arr_dmmv_q8_0_q8_1_f32_data[red], "main",
++                        mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {32, 2, i+1}, 1, true, true, 32);
++            }
++#endif
++        }
++    }
++
+ #if !defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+     GGML_UNUSED(rm_stdq_int);
+     GGML_UNUSED(rm_kq_int);
+@@ -4452,6 +4477,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
+                 nary_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_nary_search_f32_len, topk_nary_search_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2}, 1, true, true, device->subgroup_size);
++
++                // Separate variant so other k values keep the original shader and LDS footprint.
++                static const bool wave_hist = [] {
++                    const char * value = getenv("GGML_VK_RDNA_TOPK_BALLOT");
++                    return value && strcmp(value, "1") == 0;
++                }();
++                if (wave_hist && BLOCK_SIZE == 1024 && device->vendor_id == VK_VENDOR_ID_AMD &&
++                    (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
++                    (device->subgroup_size == 32 || device->subgroup_size == 64) &&
++                    nary_shmem + (BLOCK_SIZE + 1 - device->subgroup_size) * sizeof(int) <= device->properties.limits.maxComputeSharedMemorySize) {
++                    ggml_vk_create_pipeline2(device, device->pipeline_topk_ballot_f32, "topk_ballot_f32",
++                                             topk_ballot_f32_len, topk_ballot_f32_data, "main", 2, sizeof(vk_op_topk_push_constants),
++                                             {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2},
++                                             1, true, true, device->subgroup_size);
++                }
+             } else if (2 * sizeof(int) * BLOCK_SIZE <= device->properties.limits.maxComputeSharedMemorySize) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_argsort_f32_len, topk_argsort_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, NCOLS_PADDED_LOG2}, 1, true);
+             }
+@@ -4595,6 +4635,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
+ 
++    const char * qsa_q1 = getenv("GGML_VK_QSA_HEADS");
++    if (qsa_q1 && qsa_q1[0] == '1' && qsa_q1[1] == 0 && device->fp16 &&
++            device->vendor_id == VK_VENDOR_ID_AMD && vk_instance.device_indices.size() == 1 &&
++            (device->architecture == vk_device_architecture::AMD_RDNA3 ||
++             device->architecture == vk_device_architecture::AMD_RDNA4)) {
++        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_q1, "lightning_indexer_q1",
++            lightning_indexer_q1_len, lightning_indexer_q1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants),
++            {1, 1, 1}, {(uint32_t) GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1, true);
++    }
++
+     for (ggml_type k_type : lightning_indexer_k_types) {
+         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+         const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
+@@ -6816,6 +6866,22 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
+     GGML_ASSERT(num_cols >= 1 && num_cols <= mul_mat_vec_max_cols);
+ 
++    // Keep the selected activation precision and the original matvec fallbacks.
++    if (a_type == GGML_TYPE_Q8_0 && m == 8192 && k == 256 && num_cols <= 4 &&
++            (ctx->device->pipeline_hc_up_pair_f32[num_cols-1] || ctx->device->pipeline_hc_up_pair_q8[num_cols-1])) {
++        static const bool logged = [] {
++            GGML_LOG_INFO("ggml_vulkan: hc_up using two rows per wave32\n");
++            return true;
++        }();
++        (void) logged;
++        if (b_type == GGML_TYPE_F32 && ctx->device->pipeline_hc_up_pair_f32[num_cols-1]) {
++            return ctx->device->pipeline_hc_up_pair_f32[num_cols-1];
++        }
++        if (b_type == GGML_TYPE_Q8_1 && ctx->device->pipeline_hc_up_pair_q8[num_cols-1]) {
++            return ctx->device->pipeline_hc_up_pair_q8[num_cols-1];
++        }
++    }
++
+     if (b_type == GGML_TYPE_Q8_1) {
+         switch (a_type) {
+             case GGML_TYPE_Q2_0:
+@@ -6891,6 +6957,34 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+         }
+     }
+ 
++    // Qwen4 hc_down_inject: 260 output rows, each with 1024 eight-weight chunks.
++    // Keep the chosen activation format and distribute each row over four waves.
++    if (a_type == GGML_TYPE_Q8_0 && m == 260 && k == 8192 && num_cols <= 4 &&
++            (b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_Q8_1) &&
++            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
++            ctx->device->architecture == vk_device_architecture::AMD_RDNA4 &&
++            ctx->device->driver_id == vk::DriverId::eMesaRadv &&
++            ctx->device->subgroup_size == 64 && ctx->device->subgroup_arithmetic &&
++            ctx->device->subgroup_size_control && vk_instance.device_indices.size() == 1) {
++        static const bool wide_hc = [] {
++            const char * v = getenv("GGML_VK_HC_DOWN_4W");
++            return v && v[0] == '1' && v[1] == 0;
++        }();
++        if (wide_hc) {
++            const auto & wide = b_type == GGML_TYPE_Q8_1
++                ? ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][a_type][num_cols-1]
++                : ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_LARGE][a_type][num_cols-1];
++            if (wide) {
++                static const bool logged = [] {
++                    GGML_LOG_INFO("ggml_vulkan: hc_down_inject using four wave64 subgroups per row\n");
++                    return true;
++                }();
++                (void) logged;
++                return wide;
++            }
++        }
++    }
++
+     if (b_type == GGML_TYPE_Q8_1) {
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+@@ -11768,6 +11862,16 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         }
+         return nullptr;
+     case GGML_OP_LIGHTNING_INDEXER:
++        // One token, four QSA heads, gathered F32 pools. Same 64-key dispatch grid.
++        if (ctx->device->pipeline_lightning_indexer_q1 && src1->type == GGML_TYPE_F32 &&
++                src0->ne[0] == 128 && src0->ne[1] == 4 && src0->ne[2] == 1 && src1->ne[2] >= 1024) {
++            static const bool logged = [] {
++                GGML_LOG_INFO("ggml_vulkan: lightning_indexer_q1 scoring four heads in parallel\n");
++                return true;
++            }();
++            (void) logged;
++            return ctx->device->pipeline_lightning_indexer_q1;
++        }
+         // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
+         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
+             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
+@@ -14313,6 +14417,15 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+             pipeline = ctx->device->pipeline_topk_f32[pipeline_idx];
+         }
+ 
++        if (k == 512 && pipeline_idx == 10 && ctx->device->pipeline_topk_ballot_f32) {
++            pipeline = ctx->device->pipeline_topk_ballot_f32;
++            static const bool logged = [] {
++                GGML_LOG_INFO("ggml_vulkan: top_k K=512 using the ballot histogram\n");
++                return true;
++            }();
++            (void) logged;
++        }
++
+         vk_op_topk_push_constants pc2 = pc;
+         pc2.ncols_input = num_elements;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
+index df9536eac8f2..10d633e10e33 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
+@@ -58,8 +58,14 @@ layout(push_constant) uniform PushConstants {
+ // 1D array: with k_tile[BK][K_STRIDE] the kernel is 2-3x slower on RADV
+ #define K_STRIDE (HEAD_SIZE / 4 + 1)
+ shared FLOAT_TYPEV4 k_tile[BK * K_STRIDE];
++#ifdef QSA_ONE_TOKEN
++shared FLOAT_TYPEV4 q_heads[4][HEAD_SIZE / 4];
++shared float        w_heads[4];
++shared float        head_dot[4][BK];
++#else
+ shared FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4];
+ shared float        w_tile[BT];
++#endif
+ 
+ void main() {
+     const uint tid = gl_LocalInvocationID.x;
+@@ -100,6 +106,37 @@ void main() {
+     }
+ 
+     const uint kl = tid % BK;
++#ifdef QSA_ONE_TOKEN
++    // One 64-key stripe per head. Publish all four queries with the staged keys.
++    if (tid < 4 * (HEAD_SIZE / 4)) {
++        const uint h = tid / (HEAD_SIZE / 4);
++        const uint c4 = tid % (HEAD_SIZE / 4);
++        const uint b = h * q_nb1 + s * q_nb3 + c4 * 4;
++        q_heads[h][c4] = FLOAT_TYPEV4(q[b], q[b + 1], q[b + 2], q[b + 3]);
++    }
++    if (tid < 4) {
++        w_heads[tid] = weights[tid + s * w_nb3];
++    }
++    barrier();
++
++    const uint head = tid / BK;
++    float qk = 0.0;
++    [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
++        qk += float(dot(k_tile[kl * K_STRIDE + c4], q_heads[head][c4]));
++    }
++    head_dot[head][kl] = qk;
++    barrier();
++
++    // Keep the original ascending head order and apply the mask only once.
++    const uint ik = ik0 + kl;
++    if (head == 0 && ik < n_kv) {
++        float total = 0.0;
++        [[unroll]] for (uint h = 0; h < 4; ++h) {
++            total += max(head_dot[h][kl], 0.0) * w_heads[h];
++        }
++        dst[ik + s * d_nb3] = total + float(mask[ik + (s % n_masks) * m_nb3]);
++    }
++#else
+     const uint tl = tid / BK;
+ 
+     float score[TPI];
+@@ -161,4 +198,5 @@ void main() {
+             dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
+         }
+     }
++#endif
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_nary_search.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_nary_search.comp
+index 3f6296bdaf7d..360542c36c59 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_nary_search.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_nary_search.comp
+@@ -34,7 +34,12 @@ layout (push_constant) uniform parameter {
+ // pairs of (gid, value)
+ shared ivec2 dst_row[BLOCK_SIZE];
+ 
++#ifdef BALLOT_HIST
++// Slot zero holds the winning bin size. All other slots are private to a wave and bin.
++shared int counts[BLOCK_SIZE + 1];
++#else
+ shared int counts[SUBGROUP_SIZE];
++#endif
+ shared int sh_min_idx;
+ shared uint sh_total;
+ shared uint offset_partials[BLOCK_SIZE / SUBGROUP_SIZE];
+@@ -112,7 +117,40 @@ void topk(const uint row) {
+         uint total = 0;
+         uint limit = min(p.k, p.ncols_input - gl_WorkGroupID.x * BLOCK_SIZE);
+ 
++#ifdef BALLOT_HIST
++        // A short tail keeps every real key. The search would put all
++        // occurrences of the minimum last, so preserve that partition.
++        if (limit < p.k) {
++            if (gl_SubgroupID == 0) {
++                uint low = 0xFFFFFFFFu;
++                for (uint i = gl_SubgroupInvocationID; i < limit; i += SUBGROUP_SIZE) {
++                    low = min(low, f2ui(intBitsToFloat(dst_row[i].y)));
++                }
++                low = subgroupMin(low);
++                if (subgroupElect()) {
++                    sh_total = low;
++                }
++            }
++            barrier();
++            range_min = sh_total;
++            mask = 0u;
++        }
++#endif
+         while (mask != 0) {
++#ifdef BALLOT_HIST
++            // Every lane votes on its own key. Lane b intersects the votes
++            // for the bits of b to get the members of bin b in this wave.
++            const uint lane = gl_SubgroupInvocationID;
++            const uint key = f2ui(intBitsToFloat(dst_row[tid].y));
++            const uint digit = (key & mask) >> shift;
++            uvec4 members = subgroupBallot(tid < p.ncols_input && key >= range_min && key < range_max);
++            [[unroll]] for (int bit = 0; bit < SUBGROUP_SIZE_LOG2; ++bit) {
++                const uint flag = 1u << bit;
++                const uvec4 ones = subgroupBallot((digit & flag) != 0u);
++                members &= (lane & flag) != 0u ? ones : ~ones;
++            }
++            counts[1u + gl_SubgroupID * SUBGROUP_SIZE + lane] = int(subgroupBallotBitCount(members));
++#else
+             barrier();
+             // Initialize bucket counts to zero.
+             if (tid < SUBGROUP_SIZE) {
+@@ -128,6 +166,7 @@ void topk(const uint row) {
+                     atomicAdd(counts[bucket], 1);
+                 }
+             }
++#endif
+             barrier();
+ 
+             // On the first subgroup, do a scan to count (from the top down) how
+@@ -135,12 +174,25 @@ void topk(const uint row) {
+             // that is over the limit. Copy it to the other invocations through
+             // shared memory.
+             if (tid < SUBGROUP_SIZE) {
++#ifdef BALLOT_HIST
++                uint bin_size = 0;
++                [[unroll]] for (int i = 0; i < BLOCK_SIZE; i += SUBGROUP_SIZE) {
++                    bin_size += counts[i + SUBGROUP_SIZE - tid];
++                }
++                uint partial_sum = bin_size;
++#else
+                 uint partial_sum = counts[SUBGROUP_SIZE - 1 - tid];
++#endif
+                 partial_sum = subgroupInclusiveAdd(partial_sum) + total;
+                 uint t = subgroupBallotFindLSB(subgroupBallot(partial_sum >= limit));
+                 if (tid == t) {
+                     sh_min_idx = int(SUBGROUP_SIZE - 1 - t);
+                     sh_total = partial_sum;
++#ifdef BALLOT_HIST
++                    // The next iteration writes only slots 1..BLOCK_SIZE before its
++                    // first barrier, so all readers can finish reading slot zero.
++                    counts[0] = int(bin_size);
++#endif
+                 }
+             }
+             barrier();
+@@ -158,7 +210,11 @@ void topk(const uint row) {
+             if (total == p.k) {
+                 break;
+             }
++#ifdef BALLOT_HIST
++            total -= counts[0];
++#else
+             total -= counts[min_idx];
++#endif
+             mask >>= SUBGROUP_SIZE_LOG2;
+             shift -= SUBGROUP_SIZE_LOG2;
+             if (shift < 0) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 53b9b574c6b6..1a41e2251b3c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1134,6 +1134,7 @@ void process_shaders() {
+ 
+     string_to_spv("topk_argsort_f32", "topk_argsort.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_nary_search_f32", "topk_nary_search.comp", {{"A_TYPE", "float"}});
++    string_to_spv("topk_ballot_f32", "topk_nary_search.comp", {{"A_TYPE", "float"}, {"BALLOT_HIST", "1"}});
+     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+ 
+@@ -1200,6 +1201,9 @@ void process_shaders() {
+             li_dict.insert({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}});
+         }
+         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
++        if (fp16) {
++            string_to_spv("lightning_indexer_q1", "lightning_indexer.comp", merge_maps(li_dict, {{"QSA_ONE_TOKEN", "1"}}), fp16);
++        }
+     }
+ 
+     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 08e74571cba2..4fa8fa1179a0 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17797,6 +17797,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_bin_bcast(ggml_sub_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+     test_cases.emplace_back(new test_bin_bcast(ggml_div_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+ 
++    // Qwen4 hc_down_inject, with a control past the short verify widths.
++    for (int n : { 1, 2, 3, 4, 5 }) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
++    }
++
+     // BF16 activations with F32 weights
+     for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
+         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {10, 5, 4, 3}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
+@@ -18418,6 +18423,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+     }
+ 
++    // Flash-Next BF16 hyper-connection up projection, single-token decode.
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 10240, 1, 320, {1, 1}, {1, 1}));
++
++    // Qwen4 HC up, including the first width outside the short Vulkan path.
++    for (int64_t n : {1, 2, 3, 4, 5}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
++    }
++
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+@@ -19182,6 +19195,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 1024, 10, false, 256, n, 128));
+     }
++    // Flash-Next routing at 40 assignments per expert on average, with smaller weights.
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, 512, 10, false, 128, 2048, 256));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
+ 
+     // multiple blocks per row: exercises the block-stride loop and the
+@@ -19833,6 +19848,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
+ 
++    // Qwen4 QSA selects 2048 / 4 pools, including partial final workgroups.
++    for (int64_t pools : {4096, 4160, 8256, 15424, 16384, 32768}) {
++        for (int64_t queries : {1, 4}) {
++            for (bool ties : {false, true}) {
++                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {pools, queries, 1, 1}, 512, ties));
++            }
++        }
++    }
++
+     // rows that CUDA processes in several chunks (bitonic, radix)
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
+@@ -21288,6 +21312,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // one live query, four QSA heads (Vulkan GGML_VK_QSA_HEADS=1 path), plus near-boundary and multi-slot controls
++    for (int kv : { 1023, 1024, 1025, 16384 }) {
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 1, 1, 1, GGML_TYPE_F32));
++    }
++    test_cases.emplace_back(new test_lightning_indexer(128, 4, 1025, 1, 2, 1, GGML_TYPE_F32));
++    test_cases.emplace_back(new test_lightning_indexer(128, 4, 1025, 2, 1, 1, GGML_TYPE_F32));
++
+     // iq4_nl mat-vec: m > 8192 takes the small-workgroup path on Intel, and m = 9218
+     // leaves a short last row group (m % 4 != 0). n spans both TPB branches.
+     // Only f32 activations are checked: the CPU reference does not support
+@@ -21403,6 +21434,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+ 
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
++    // one live query, four QSA heads
++    for (int kv : { 1024, 16384, 32768 }) {
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 1, 1, 1, GGML_TYPE_F32));
++    }
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
+     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
+@@ -22096,6 +22131,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // Qwen4 hc_down_inject, with a control past the short verify widths.
++    for (int n : { 1, 2, 3, 4, 5 }) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
++    }
++
+     // qwen4exp sparse-attention indexer: nrows = n_tokens/n_stream, so tg gives nrows==1.
+     // Sweep nrows to expose how much of the device a single row leaves idle.
+     for (auto cols : {8192, 32768, 131072}) {
