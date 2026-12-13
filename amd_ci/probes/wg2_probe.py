@@ -38,6 +38,10 @@ if run([py, "-c", "import pytest"])[0] != 0:
     obs["pip_pytest"] = run([py, "-m", "pip", "install", "-q", "pytest"])[0]
 obs["torch"] = run([py, "-c", "import torch; print(torch.__version__); print(torch.__config__.show())"])[1][-1500:]
 save()
+f = work / "adamw.json"
+rc, txt = run([py, str(HERE / "wg2_adamw.py"), str(f)])
+obs["adamw"] = json.loads(f.read_text(encoding = "utf-8")) if f.exists() else {"rc": rc, "tail": txt[-3000:]}
+save()
 f = work / "trace.json"
 rc, txt = run([py, str(HERE / "wg2_trace.py"), ck, str(f)])
 obs["trace"] = json.loads(f.read_text(encoding = "utf-8")) if f.exists() else {"rc": rc, "tail": txt[-3000:]}

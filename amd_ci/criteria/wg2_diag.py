@@ -40,6 +40,7 @@ def table(obs):
         o = obs.get(name) or {}
         rows.append(f"\n### {name}\n")
         t = o.get("tests") or {}
+        rows.append("- adamw: " + json.dumps(o.get("adamw"))[:4000])
         rows.append(f"- tests: rc={t.get('rc')} {t.get('summary')}")
         for k, v in (o.get("trace") or {}).items():
             rows.append(f"- {k}: " + json.dumps(v)[:6000])
