@@ -33,6 +33,7 @@ def wrapped(rank, world, port, out, ns_dtype, stack_bytes, mode, ck, rec):
                          inp_each = [h(x[i]) for i in range(x.shape[0])])
             y = ns(holder, *a, **k)
             entry["out"] = [h(y[i]) for i in range(y.shape[0])]
+            entry["out_stride"] = list(y.stride())
             log.append(entry)
             return y
 
@@ -47,13 +48,21 @@ def wrapped(rank, world, port, out, ns_dtype, stack_bytes, mode, ck, rec):
         return run0(M_, params, *a, **k)
 
     T._run = run
+    dig0 = T._digest
+    digs = []
+
+    def digest(tensors):
+        digs.append([h(t) for t in tensors] + [[list(t.shape), list(t.stride())] for t in tensors])
+        return dig0(tensors)
+
+    T._digest = digest
     import torch.distributed as dist
 
     destroy = dist.destroy_process_group
 
     def d(*a, **k):
         with open(f"{rec}.{rank}.json", "w", encoding = "utf-8") as f:
-            json.dump(log, f)
+            json.dump({"log": log, "digs": digs}, f)
         return destroy(*a, **k)
 
     dist.destroy_process_group = d
@@ -80,7 +89,11 @@ if __name__ == "__main__":
     for r in range(world):
         try:
             with open(f"{rec}.{r}.json", encoding = "utf-8") as f:
-                logs += json.load(f)
+                d_ = json.load(f)
+                logs += d_["log"]
+                digs_all = d_["digs"]
+                if len(digs_all) >= 2:
+                    rows.append({"rank_param_diff": r, "diff": [i for i, (a, b) in enumerate(zip(digs_all[0], digs_all[1])) if a != b]})
         except Exception as e:
             logs.append({"rank": r, "error": repr(e)})
     # per single matrix: input hash -> output hashes seen (rank, phase, stack size, align)
@@ -91,7 +104,7 @@ if __name__ == "__main__":
     mism = [{"inp": k[0], "shape": k[1], "calls": v} for k, v in per.items() if len({c[-1] for c in v}) > 1]
     own_in = {k for k, v in per.items() if any(c[1] == "owned" for c in v)}
     loc_in = {k for k, v in per.items() if any(c[1] == "local" for c in v)}
-    summary = {"rows": [{k: r.get(k) for k in ("rank", "owned", "local", "equal", "owned_calls", "local_calls", "error")} for r in rows],
+    summary = {"rows": [{k: r.get(k) for k in ("rank", "owned", "local", "equal", "owned_calls", "local_calls", "error")} for r in rows if "diff" not in r] + [r for r in rows if "diff" in r],
                "n_calls": len(logs), "n_inputs": len(per), "same_input_diff_output": mism,
                "inputs_owned_not_local": [list(k) for k in sorted(own_in - loc_in, key = str)][:20],
                "inputs_local_not_owned": [list(k) for k in sorted(loc_in - own_in, key = str)][:20],

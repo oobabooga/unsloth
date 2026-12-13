@@ -58,7 +58,7 @@ for mode, sb in (("replicated", "9216"), ("replicated", "None"), ("observer", "9
         save()
 obs["tests"] = {}
 for env_name, extra in (("default", {}), ("omp1", {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}),
-                        ("cbwr", {"MKL_CBWR": "COMPATIBLE"}), ("cbwr_strict", {"MKL_CBWR": "AUTO,STRICT"})):
+                        ("dyn0", {"OMP_DYNAMIC": "FALSE"})):
     rc, txt = run([py, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--color=no", "-k", a.k,
                    "tests/test_muon_ddp_ns_gloo.py"], extra)
     obs["tests"][env_name] = {"rc": rc, "summary": [l for l in txt.splitlines() if "passed" in l or "failed" in l][-3:],

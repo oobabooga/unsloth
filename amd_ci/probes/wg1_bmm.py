@@ -57,5 +57,25 @@ for threads in (None, 1):
     key = f"threads_{torch.get_num_threads()}"
     r[key] = {"raw": {f"{m}x{n}x{k}": raw(m, n, k) for m, n, k in cases},
               "ns": {f"{m}x{n}x{k}": ns(m, n, k) for m, n, k in cases}}
+def micro():
+    res = {}
+    g = torch.Generator().manual_seed(5)
+    for shape in ((48, 32), (32, 48), (48, 48), (4, 16, 24)):
+        p = torch.randn(shape, generator = g) * 0.1
+        O = torch.randn(shape, generator = g)
+        Ot = O.mT.contiguous().mT
+        buf = torch.empty(O.numel() + 3)
+        Om = buf[3:].view(shape)
+        Om.copy_(O)
+        alpha = -0.02 * 0.2 * (max(shape[-2:]) ** 0.5)
+        ref = p.clone().add_(O, alpha = alpha)
+        res[str(shape)] = {"T_vs_contig": torch.equal(ref, p.clone().add_(Ot, alpha = alpha)),
+                           "misaligned_vs_contig": torch.equal(ref, p.clone().add_(Om, alpha = alpha)),
+                           "foreach_T_vs_contig": torch.equal(ref, torch._foreach_add([p.clone()], [Ot], alpha = alpha)[0]),
+                           "Ot_contig": Ot.is_contiguous()}
+    return res
+
+
+r["micro"] = micro()
 with open(out, "w", encoding = "utf-8") as f:
     json.dump(r, f, indent = 1, default = str)
