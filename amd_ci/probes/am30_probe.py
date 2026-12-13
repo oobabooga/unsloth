@@ -102,7 +102,7 @@ def deps():
     rec = {"before": before}
     specs = []
     for n in NEED:
-        if not before.get(n):
+        if not before.get(n) and n != "unsloth_zoo":  # the git zoo is installed (imports only after unsloth); never pip it
             specs.append({"torchao": "torchao>=0.15.0", "gguf": "gguf>=0.10.0"}.get(n, n))
     if a.item in NEW_TF and str(before.get("transformers") or "").split("+")[0] != "5.27.1":
         specs += ["transformers==5.27.1", "trl==1.19.0", "peft==0.22.0"]
