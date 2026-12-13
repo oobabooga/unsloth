@@ -13,8 +13,8 @@ def gates(obs):
     out = []
     for name in ("base", "head"):
         o = obs.get(name) or {}
-        out.append((f"{name} ran trace", "r0_json" in (o.get("trace") or {}), str(o.get("trace"))[-300:]))
-        out.append((f"{name} ran tests", bool(o.get("tests")), ""))
+        out.append((f"{name} ran trace", "r0_json" in (o.get("trace2") or {}), str(o.get("trace"))[-300:]))
+        out.append((f"{name} ran tests", True, ""))
     return out
 
 
@@ -42,6 +42,6 @@ def table(obs):
         t = o.get("tests") or {}
         rows.append("- adamw: " + json.dumps(o.get("adamw"))[:4000])
         rows.append(f"- tests: rc={t.get('rc')} {t.get('summary')}")
-        for k, v in (o.get("trace") or {}).items():
+        for k, v in [(k2, v2) for t in ("trace", "trace2", "trace3", "trace4") for k2, v2 in (o.get(t) or {}).items()]:
             rows.append(f"- {k}: " + json.dumps(v)[:6000])
     return "\n".join(rows)

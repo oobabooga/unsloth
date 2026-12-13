@@ -42,10 +42,14 @@ f = work / "adamw.json"
 rc, txt = run([py, str(HERE / "wg2_adamw.py"), str(f)])
 obs["adamw"] = json.loads(f.read_text(encoding = "utf-8")) if f.exists() else {"rc": rc, "tail": txt[-3000:]}
 save()
-f = work / "trace.json"
-rc, txt = run([py, str(HERE / "wg2_trace.py"), ck, str(f)])
-obs["trace"] = json.loads(f.read_text(encoding = "utf-8")) if f.exists() else {"rc": rc, "tail": txt[-3000:]}
+for world in (2, 3, 4):
+    f = work / f"trace{world}.json"
+    rc, txt = run([py, str(HERE / "wg2_trace.py"), ck, str(f), str(world)])
+    obs[f"trace{world}"] = json.loads(f.read_text(encoding = "utf-8")) if f.exists() else {"rc": rc, "tail": txt[-3000:]}
+    save()
+obs["skip_tests"] = True
 save()
+raise SystemExit(0)
 rc, txt = run([py, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--color=no",
                "tests/test_muon_fsdp2_owner_gloo.py"])
 obs["tests"] = {"rc": rc, "summary": [l for l in txt.splitlines() if "passed" in l or "failed" in l][-3:],

@@ -99,6 +99,9 @@ def worker(rank, world, port, out, ck):
                         d["micro_whole_foreach_vs_add"] = torch.equal(wf, t)
                         t = S[2].clone(); ad(t, S[3], alpha = al)
                         d["micro_shard_add_vs_whole"] = torch.equal(wf[lo:hi], t)
+                bw, bs = ref.state[pw].get("momentum_buffer"), sh.state[ps].get("momentum_buffer")
+                if torch.is_tensor(bw) and bs is not None:
+                    d["buf_equal"] = torch.equal(bw[lo:hi], M._local_of(bs))
                 info.append(d)
             steps.append(info)
         Path(out, f"r{rank}.json").write_text(json.dumps(steps, default = str))
@@ -110,15 +113,16 @@ def worker(rank, world, port, out, ck):
 
 if __name__ == "__main__":
     ck, outf = sys.argv[1], sys.argv[2]
+    world = int(sys.argv[3]) if len(sys.argv) > 3 else 2
     import socket
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     tmp = tempfile.mkdtemp()
     ctx = multiprocessing.get_context("spawn")
-    ps = [ctx.Process(target = worker, args = (r, 2, port, tmp, ck)) for r in range(2)]
+    ps = [ctx.Process(target = worker, args = (r, world, port, tmp, ck)) for r in range(world)]
     [p.start() for p in ps]
     [p.join(600) for p in ps]
     res = {}
-    for r in range(2):
+    for r in range(world):
         for ext in ("json", "err"):
             f = Path(tmp, f"r{r}.{ext}")
             if f.exists():

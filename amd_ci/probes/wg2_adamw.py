@@ -45,5 +45,17 @@ for name, f in ops.items():
     w = f(a.clone(), b, c)
     h = torch.cat([f(a[:24].clone(), b[:24].clone(), c[:24].clone()), f(a[24:].clone(), b[24:].clone(), c[24:].clone())])
     res[f"op_{name}"] = dict(equal = torch.equal(w, h), bad = (w != h).nonzero().flatten().tolist()[:40])
+for n, world in ((168, 3), (168, 2), (168, 4), (1568, 2), (1568, 3)):
+    g0 = torch.Generator().manual_seed(n)
+    b, g = torch.randn(n, generator = g0), torch.randn(n, generator = g0)
+    w = b.clone(); torch._foreach_lerp_([w], [g], 0.05)
+    h = torch.cat([x for x in [c.clone() for c in b.chunk(-(-n // (-(-n // world))))]])
+    parts = []
+    size = -(-n // world)
+    for i in range(world):
+        lo, hi = min(i * size, n), min((i + 1) * size, n)
+        x = b[lo:hi].clone(); torch._foreach_lerp_([x], [g[lo:hi].clone()], 0.05); parts.append(x)
+    h = torch.cat(parts)
+    res[f"lerp_{n}_w{world}"] = dict(equal = torch.equal(w, h), bad = (w != h).nonzero().flatten().tolist()[:40])
 json.dump(res, open(sys.argv[1], "w"), indent = 1)
 print(json.dumps(res))
