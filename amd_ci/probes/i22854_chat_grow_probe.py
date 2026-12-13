@@ -196,6 +196,14 @@ print("READY held=%d free=%d total=%d" % (held >> 20, free.value >> 20, total.va
 while True: time.sleep(60)
 '''
 
+HIP_INFO = r'''
+import ctypes, glob, os, sys
+d = sys.argv[1]
+names = glob.glob(os.path.join(d, "amdhip64*.dll")) + glob.glob(os.path.join(d, "libamdhip64.so*")) + glob.glob(os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "amdhip64*.dll")) + glob.glob("/opt/rocm/lib/libamdhip64.so*")
+lib = ctypes.CDLL(names[0]); free, total = ctypes.c_size_t(), ctypes.c_size_t()
+print("lib", names[0], "rc", lib.hipMemGetInfo(ctypes.byref(free), ctypes.byref(total)), "free=%d total=%d" % (free.value >> 20, total.value >> 20))
+'''
+
 BALLAST_HOST = r'''
 import ctypes, sys, time, os
 target = int(sys.argv[1]); C = 256 << 20; held = []
@@ -318,13 +326,19 @@ def main() -> int:
             fetch(HF + s, cache / s)
         res["setup_s"] = round(time.time() - t0, 1)
         res["sys_before"] = sysmem()
-        vb, vtxt = start_helper(BALLAST_VRAM, [bd, a.vram_free_mib], work / "ballast_vram.log")
-        res["vram_ballast"] = vtxt[-300:]
-        if vb: procs.append(vb)
-        res["sys_after_vram_ballast"] = sysmem()
-        held = re.search(r"held=(\d+)", vtxt)
-        shared = bool(held) and (res["sys_before"]["avail_mib"] - res["sys_after_vram_ballast"]["avail_mib"]) > 0.5 * int(held.group(1))
+        # No VRAM ballast: on this UMA iGPU an 84 GB hipMalloc ballast in a second process broke the server's
+        # HIP init (cudaMemGetInfo: unspecified launch failure). Instead llama.cpp's own fit leaves all but
+        # vram_free_mib of the device unused (--fit-target), which gives the same expert split as a 16 GB card.
+        q = subprocess.run([sys.executable, "-c", HIP_INFO, str(bd)], capture_output = True, text = True, timeout = 300)
+        res["hip_info"] = (q.stdout + q.stderr)[-400:]
+        mt = re.search(r"free=(\d+) total=(\d+)", q.stdout)
+        dev_total = int(mt.group(2)) if mt else 0
+        res["device_total_mib"] = dev_total
+        fit_target = max(992, dev_total - a.vram_free_mib + 992) if dev_total else 992
+        res["fit_target"] = fit_target
+        shared = dev_total > 0.5 * res["sys_before"]["total_mib"]
         res["device_memory_from_ram"] = shared
+        res["vram_ballast"] = "READY (fit-target %d, no ballast process)" % fit_target
         # on UMA the model's device share also comes out of RAM: give it back so host pressure matches a dGPU box
         tgt = a.host_avail_mib + (a.vram_free_mib if shared else 0)
         hb, htxt = start_helper(BALLAST_HOST, [tgt], work / "ballast_host.log")
@@ -333,7 +347,8 @@ def main() -> int:
         res["sys_after_host_ballast"] = sysmem()
         exe = bd / ("llama-server.exe" if WIN else "llama-server")
         s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-        cmd = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port), *COMMON, *arm["args"]]
+        common = list(COMMON); common[common.index("--fit-target") + 1] = str(fit_target)
+        cmd = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port), *common, *arm["args"]]
         env = dict(os.environ); env.pop("LLAMA_MOE_CACHE_MATERIALIZE", None); env.update(arm["env"])
         if not WIN:
             env["LD_LIBRARY_PATH"] = f"{bd}:{env.get('LD_LIBRARY_PATH', '')}"
