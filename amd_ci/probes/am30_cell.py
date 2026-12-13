@@ -135,7 +135,7 @@ try:
                       clip_folded = (getattr(bo, "CLIP_FOLDED", None) or [None])[0] if bo else None,
                       clip_patched = getattr(bo, "_CLIP_PATCHED", None) if bo else None,
                       clip_fn = getattr(torch.nn.utils.clip_grad_norm_, "__module__", None),
-                      multi_tensor_steps = len(getattr(opt, "_unsloth_multi_tensor_steps", {}) or {}) if hasattr(opt, "_unsloth_multi_tensor_steps") else None)
+                      multi_tensor_steps = str(getattr(opt, "_unsloth_multi_tensor_steps", None))[:80])
         try:
             import unsloth.kernels.adam8bit_blockwise as ab
             engage.update(launchers = len(getattr(ab, "_LAUNCHERS", {})),
