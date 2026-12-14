@@ -92,6 +92,19 @@ def fetch(url, dest, sha):
             open(dest, "wb").write(b"GGUF-fake " + os.path.basename(dest).encode())
         open(dest + ".ok", "w").close()
         return "DRY %s" % os.path.basename(dest)
+    # per-machine model cache under the preamble's AMD_CI_CACHE_ROOT (outlives the job): a slow-HF runner pays the download once
+    croot = os.environ.get("AMD_CI_CACHE_ROOT")
+    cf_ = os.path.join(croot, "f3models", sha[:16] + "_" + os.path.basename(dest)) if croot else None
+    if cf_ and os.path.exists(cf_ + ".ok"):
+        try:
+            try:
+                os.link(cf_, dest)
+            except OSError:
+                shutil.copyfile(cf_, dest)
+            open(dest + ".ok", "w").close()
+            return "CACHE_HIT %s %s" % (os.path.basename(dest), sha[:12])
+        except Exception as e:  # noqa: BLE001
+            log("cache read failed", cf_, e)
     last = None
     for _ in range(8):
         try:
@@ -103,7 +116,19 @@ def fetch(url, dest, sha):
             if h.hexdigest() != sha:
                 last = "SHA_BAD %s got %s want %s" % (url, h.hexdigest(), sha); continue
             open(dest + ".ok", "w").close()
-            return "SHA_OK %s %s (%.2f GB in %.0f s)" % (os.path.basename(dest), sha[:12], n / 1e9, time.time() - t0)
+            msg = "SHA_OK %s %s (%.2f GB in %.0f s)" % (os.path.basename(dest), sha[:12], n / 1e9, time.time() - t0)
+            if cf_ and n > 1e9:
+                try:
+                    os.makedirs(os.path.dirname(cf_), exist_ok=True)
+                    if shutil.disk_usage(os.path.dirname(cf_)).free > n + 80 * 2 ** 30:  # leave the machine >= 80 GiB
+                        try:
+                            os.link(dest, cf_)
+                        except OSError:
+                            shutil.copyfile(dest, cf_)
+                        open(cf_ + ".ok", "w").close(); msg += " cached"
+                except Exception as e:  # noqa: BLE001
+                    msg += " cache_write_failed %s" % e
+            return msg
         except Exception as e:
             last = "%s: %s" % (type(e).__name__, e); time.sleep(10)
     raise RuntimeError("DL_FAIL %s %s" % (url, last))

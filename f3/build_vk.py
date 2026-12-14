@@ -27,11 +27,14 @@ def run(cmd, out, env=None, timeout=5400):
 def fetch(url, dest):
     for i in range(4):
         try:
-            with urllib.request.urlopen(url, timeout=600) as r, open(dest, "wb") as f:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0", "Accept": "*/*"})  # LunarG answers 403 to urllib's default agent
+            with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
             return True
         except Exception as e:  # noqa: BLE001
             log("fetch retry", i, url, e); time.sleep(10)
+    if shutil.which("curl"):
+        return subprocess.call(["curl", "-fL", "--retry", "5", "-sS", url, "-o", dest]) == 0
     return False
 
 
@@ -60,6 +63,12 @@ def vk_env(W, I):
                 k, v = ln.split("=", 1); env[k] = v
         env["VULKAN_SDK"] = V
         env["PATH"] = os.path.join(V, "Bin") + ";" + env.get("PATH", "")
+        if not shutil.which("ninja", path=env["PATH"]) or not shutil.which("cmake", path=env["PATH"]):
+            venv = os.path.join(W, "bvenv_vk")
+            subprocess.call([sys.executable, "-m", "venv", venv])
+            subprocess.call([os.path.join(venv, "Scripts", "python.exe"), "-m", "pip", "-q", "install", "cmake", "ninja"])
+            env["PATH"] = os.path.join(venv, "Scripts") + ";" + env["PATH"]
+        log("cmake", shutil.which("cmake", path=env["PATH"]), "ninja", shutil.which("ninja", path=env["PATH"]))
         return env, ["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DBUILD_SHARED_LIBS=OFF"]
     X = os.path.join(V, "x86_64")
     if not os.path.exists(os.path.join(X, "bin", "glslc")):
@@ -96,16 +105,18 @@ def main():
     if r is None:
         sys.exit(1)
     env, extra = r
+    env["CCACHE_DISABLE"] = "1"
     S = os.path.join(W, "src_vk"); B = os.path.join(S, "build")
     shutil.rmtree(S, ignore_errors=True); os.makedirs(S)
     with tarfile.open(a.src) as tf:
         tf.extractall(S)
     flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_VULKAN=ON", "-DGGML_NATIVE=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
-             "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_TESTS=ON", "-DGGML_RPC=OFF"] + extra
-    if run(["cmake", "-S", S, "-B", B] + flags, os.path.join(I, "cmake.log"), env):
+             "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_TESTS=ON", "-DGGML_RPC=OFF", "-DGGML_CCACHE=OFF"] + extra
+    cm = shutil.which("cmake", path=env["PATH"]) or "cmake"
+    if run([cm, "-S", S, "-B", B] + flags, os.path.join(I, "cmake.log"), env):
         log("FATAL configure"); print(open(os.path.join(I, "cmake.log"), errors="replace").read()[-4000:]); sys.exit(2)
     tb = time.time()
-    rc = run(["cmake", "--build", B, "--target"] + TARGETS + ["-j", str(os.cpu_count() or 16)], os.path.join(I, "build.log"), env)
+    rc = run([cm, "--build", B, "--target"] + TARGETS + ["-j", str(os.cpu_count() or 16)], os.path.join(I, "build.log"), env)
     log("build rc", rc, "in %.0f s" % (time.time() - tb))
     bl = open(os.path.join(I, "build.log"), errors="replace").read()
     if rc:

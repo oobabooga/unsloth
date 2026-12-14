@@ -14,7 +14,8 @@ sys.path.insert(0, HERE)
 import f3amd as F  # noqa: E402
 
 WIN = os.name == "nt"; EXE = ".exe" if WIN else ""
-SWS = ["GGML_HIP_FA_WMMA_512", "GGML_HIP_GDN_MMA_RDNA", "GGML_VK_IQ3_XXS_MMQ"]
+SWS = ["GGML_HIP_FA_WMMA_512", "GGML_HIP_GDN_MMA_RDNA", "GGML_VK_IQ3_XXS_MMQ", "GGML_HIP_BANDED_WMMA", "GGML_VK_TOP_K_ROWS"]
+KVW = "Flash Attention over K/V rows"  # resolve_fused_ops warning when the backend lacks the rows path
 SRV = ["-np", "1", "-fa", "on", "-ngl", "99", "-c", "40960", "-b", "2048", "-ub", "512", "--jinja", "-lm", "none", "-lv", "4"]
 
 
@@ -56,8 +57,13 @@ def grep(path, *keys):
 # kernel-level engagement proof (one short pp512 per arm, switch off / on)
 FAM = {"fa512": {"mma512": r"flash_attn_ext_f16(?:ILi|<\s*)512\D", "tile512": r"flash_attn_tile(?:ILi|<\s*)512\D"},
        "gdn": {"gdn_mma": r"gdn_single", "gdn_scalar": r"gated_delta_net_cuda"},
-       "vkiq3": {"iq3xxs_q8_1": r"iq3_xxs_q8_1", "iq3xxs_other": r"iq3_xxs(?!_q8_1)", "iq3s_q8_1": r"iq3_s_q8_1"}}
-NEED = {"fa512": ("mma512", "tile512"), "gdn": ("gdn_mma", "gdn_scalar"), "vkiq3": ("iq3xxs_q8_1", None)}
+       "vkiq3": {"iq3xxs_q8_1": r"iq3_xxs_q8_1", "iq3xxs_other": r"iq3_xxs(?!_q8_1)", "iq3s_q8_1": r"iq3_s_q8_1"},
+       "banded": {"banded_wmma_amd": r"flash_attn_ext_banded_wmma_amd", "banded_f32": r"flash_attn_ext_banded_f32", "banded_vec": r"flash_attn_ext_banded_vec",
+                  "banded_mma": r"flash_attn_ext_banded_mma(?!_tile)"},
+       "vktopk": {"top_k_rows": r"top_k_rows", "top_k_mask": r"top_k_mask", "fa_any": r"flash_attn"}}
+VKF = {"vkiq3": "iq3", "vktopk": ""}  # GGML_VK_PIPELINE_STATS filter ("" lists every compiled pipeline)
+PCTX = {"vktopk": ["-c", "32768", "-b", "2048", "-ub", "512"]}  # QSA top-k only selects rows on a long context
+NEED = {"fa512": ("mma512", "tile512"), "gdn": ("gdn_mma", "gdn_scalar"), "vkiq3": ("iq3xxs_q8_1", None), "banded": ("banded_wmma_amd", "banded_f32"), "vktopk": ("top_k_rows", None)}
 
 
 def find_rocprof():
@@ -68,7 +74,7 @@ def find_rocprof():
 def kernel_proof(pn, B, sw, km, O, vk):
     import re
     ppl = os.path.join(B, "llama-perplexity" + EXE)
-    base = [ppl, "-m", km, "-f", os.path.join(HERE, "kld.txt"), "-c", "512", "-b", "512", "-ub", "512", "--chunks", "1", "-ngl", "99", "-fa", "on", "-lm", "none"]
+    base = [ppl, "-m", km, "-f", os.path.join(HERE, "kld.txt"), ] + PCTX.get(pn, ["-c", "512", "-b", "512", "-ub", "512"]) + ["--chunks", "1", "-ngl", "99", "-fa", "on", "-lm", "none"]
     out = {"method": None}
     rp = None if vk else find_rocprof()
     for arm, v in (("off", None), ("on", "1")):
@@ -76,12 +82,12 @@ def kernel_proof(pn, B, sw, km, O, vk):
         lf = os.path.join(O, "proof_%s_%s.log" % (pn, arm))
         names = collections.Counter()
         if vk:
-            out["method"] = "GGML_VK_PIPELINE_STATS=iq3 (pipelines are compiled lazily on first use, so a listed pipeline was used) + GGML_VK_PERF_LOGGER=1"
-            e.update({"GGML_VK_PIPELINE_STATS": "iq3", "GGML_VK_PERF_LOGGER": "1"})
+            out["method"] = "GGML_VK_PIPELINE_STATS=%r (pipelines are compiled lazily on first use, so a listed pipeline was used) + GGML_VK_PERF_LOGGER=1" % VKF[pn]
+            e.update({"GGML_VK_PIPELINE_STATS": VKF[pn] or "_", "GGML_VK_PERF_LOGGER": "1"})
             rc, _ = run(base, lf, e, 1800)
             for ln in grep(lf, "pipeline stats for"):
                 names[ln.split("pipeline stats for", 1)[1].strip().rstrip(":")] += 1
-            perf = [ln for ln in grep(lf, "iq3_xxs") if "MUL_MAT" in ln][:40]
+            perf = [ln for ln in grep(lf, "iq3_xxs", "TOP_K", "FLASH_ATTN", "CUSTOM") if "MUL_MAT" in ln or "TOP_K" in ln or "FLASH_ATTN" in ln or "CUSTOM" in ln][:60]
         elif rp:
             out["method"] = "rocprofv3 --kernel-trace --stats (%s)" % rp
             d = os.path.join(O, "rocprof_%s_%s" % (pn, arm)); shutil.rmtree(d, ignore_errors=True)
@@ -106,7 +112,8 @@ def kernel_proof(pn, B, sw, km, O, vk):
             open(lf, "w", encoding="utf-8").write("".join(keep))
             perf = []
         fam = {k: sum(c for n, c in names.items() if re.search(rx, n)) for k, rx in FAM[pn].items()}
-        out[arm] = {"rc": rc, "families": fam, "n_kernel_names": len(names),
+        out[arm] = {"kv_rows_warning": [x[:240] for x in grep(lf, KVW)][:4],
+                    "rc": rc, "families": fam, "n_kernel_names": len(names),
                     "examples": {k: [n[:200] for n in names if re.search(rx, n)][:3] for k, rx in FAM[pn].items()}, "perf_iq3": perf}
     new, old = NEED[pn]
     on, off = out["on"]["families"], out["off"]["families"]
@@ -123,14 +130,15 @@ def main():
     ap.add_argument("--hip-art", default=""); ap.add_argument("--vk-art", required=True)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--dry", default=""); ap.add_argument("--skip", default=""); ap.add_argument("--only", default="")
+    ap.add_argument("--phase", type=int, default=3)
     a = ap.parse_args()
     F.DRY = a.dry or None
     F.load_shas()
     W = os.path.abspath(a.work); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True)
-    hip = a.os == "linux" and bool(a.hip_art)
+    hip = bool(a.hip_art)
     res = {"os": a.os, "notes": ["GGML_HIP_GDN_MMA_RDNA threshold is hard-coded (RDNA3.5: n_tokens >= 512); no env knob, so no 256/1024 sweep. "
                                  "At -ub 512 a 1024 threshold would never engage and 256 differs only on sub-512 tail ubatches."]}
-    models = ["q4iq3"] + (["q4q4", "g26"] if hip else [])
+    models = (["q4iq3"] + (["q4q4", "g26"] if hip else [])) if a.phase == 3 else (["q4q4", "q4iq3"] + (["ink"] if hip else []))
     jobs = []
     if hip:
         u, s = F.ASSETS[a.os]["r10"]
@@ -162,10 +170,17 @@ def main():
     Q4 = m("q4q4", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
     IQ3 = m("q4iq3", "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
     G26 = m("g26", "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf")
+    INK = m("ink", "Inkling-2-Mini-UD-Q4_K_XL.gguf")
     # patch: (switch, binary, backend device, tbo [(op, params regex)], KLD model, timing [(tag, model, scens)])
     P = {"fa512": ("GGML_HIP_FA_WMMA_512", "hip", "ROCm0", [("FLASH_ATTN_EXT", "")], G26, [("g26", G26, ["pp8k", "d16k", "chat"])]),
          "gdn": ("GGML_HIP_GDN_MMA_RDNA", "hip", "ROCm0", [("GATED_DELTA_NET", "")], Q4, [("q4q4", Q4, ["pp8k"]), ("q4iq3", IQ3, ["pp8k"])]),
          "vkiq3": ("GGML_VK_IQ3_XXS_MMQ", "vk", "Vulkan0", [("MUL_MAT", "type_a=iq3"), ("MUL_MAT_ID", "type_a=iq3")], IQ3, [("q4iq3", IQ3, ["pp8k", "d0"])])}
+    P4 = {"banded": ("GGML_HIP_BANDED_WMMA", "hip", "ROCm0", [("FLASH_ATTN_EXT", "")], INK, [("ink", INK, ["pp8k", "d0", "d16k"])]),
+          "vktopk": ("GGML_VK_TOP_K_ROWS", "vk", "Vulkan0", [("FLASH_ATTN_EXT", "")], Q4, [("q4q4", Q4, ["d16k", "d32k"]), ("q4iq3", IQ3, ["d16k", "d32k"])])}
+    KCTX = {"vktopk": "32768"}
+    if a.phase == 4:
+        P = P4
+        res["notes"] = ["phase 4: wt_final2 + 30-hip-fattn-banded-wmma (GGML_HIP_BANDED_WMMA) / 30-vk-top-k-rows-qsa (GGML_VK_TOP_K_ROWS)"]
     only = [x for x in a.only.split(",") if x] or list(P)
     res["tbo"], res["kld"], res["timing"] = {}, {}, {}
     for pn in only:
@@ -199,7 +214,7 @@ def main():
                 res["kld"][pn] = "llama-perplexity missing"
             else:
                 bb = os.path.join(W, "kld_%s.bin" % pn)
-                base = [ppl, "-m", km, "-f", os.path.join(HERE, "kld.txt"), "-c", "8192", "-b", "2048", "-ub", "512", "-ngl", "99", "-fa", "on",
+                base = [ppl, "-m", km, "-f", os.path.join(HERE, "kld.txt"), "-c", KCTX.get(pn, "8192"), "-b", "2048", "-ub", "512", "-ngl", "99", "-fa", "on",
                         "--chunks", "4", "-lv", "4", "-lm", "none", "--kl-divergence-base", bb]
                 f = lambda s: os.path.join(O, "kld_%s_%s.txt" % (pn, s))  # noqa: E731
                 rc0, _ = run(base, f("base"), env_with(B, None, vk), 3600)
@@ -243,7 +258,14 @@ def main():
                 by[(x["round"], x["scen"], x.get("turn", 0))][x["arm"]] = x["sha"]
             pairs = lambda p, q: (sum(1 for v in by.values() if v.get(p) and v.get(q) and v[p] == v[q]), sum(1 for v in by.values() if v.get(p) and v.get(q)))  # noqa: E731
             sl = {nm: sum(1 for fl in glob.glob(os.path.join(d, "srv_%s_r*.log" % nm)) if grep(fl, sw + "=1")) for nm in ("P0", "P1", "P0_aa")}
-            res["timing"][g] = {"rc": rc, "P0==P1": pairs("P0", "P1"), "P0==P0_aa": pairs("P0", "P0_aa"), "P1==P0_aa": pairs("P1", "P0_aa"),
+            pre = collections.defaultdict(list)
+            for x in rows:
+                if x.get("scen", "").startswith("d") and x["scen"] != "d0" and x.get("pp"):
+                    pre[(x["arm"], x["scen"])].append(x["pp"])
+            med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
+            res.setdefault("prefill_at_depth", {})[g] = {"%s %s" % k: round(med(v), 1) for k, v in sorted(pre.items())}
+            kvw = {nm: sum(len(grep(fl, KVW)) for fl in glob.glob(os.path.join(d, "srv_%s_r*.log" % nm))) for nm in ("P0", "P1", "P0_aa")}
+            res["timing"][g] = {"kv_rows_warning_lines": kvw, "rc": rc, "P0==P1": pairs("P0", "P1"), "P0==P0_aa": pairs("P0", "P0_aa"), "P1==P0_aa": pairs("P1", "P0_aa"),
                                 "switch_log_server_logs": sl, "ok": len(rows),
                                 "non_ok": sum(1 for ln in lines if '"status": "ok"' not in ln and '"status": "peak"' not in ln)}
             log("timing", g, res["timing"][g])

@@ -5,6 +5,7 @@
 # our own libs, RPATH $ORIGIN) and $AMD_CI_WORK/art/info/*. The ROCm runtime is NOT packed: the timing job overlays these files onto
 # the round-10 release bundle, so the ROCm libs are byte-identical to U_r10.
 set +e
+export CCACHE_DISABLE=1  # some runners preset a ccache dir this user cannot write
 W="$AMD_CI_WORK"; J="$GITHUB_WORKSPACE/f3"; A="$W/art"; I="$A/info"; RR="$W/rocm"; ROCM_VER=10.3.0a20261128
 mkdir -p "$I" "$RR"
 exec > >(tee -a "$I/build.log") 2>&1
@@ -28,7 +29,7 @@ cmake -S "$S" -B "$S/build" -G Ninja -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_U
   -DCMAKE_CXX_FLAGS="-I$RR/include" -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1151 \
   -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=${F3_TESTS:-OFF} -DGGML_HIP=ON -DGGML_OPENMP=OFF -DGGML_CUDA_FORCE_CUBLAS=OFF \
   -DGGML_RPC=ON -DGGML_HIP_ROCWMMA_FATTN=OFF -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=OFF -DGGML_STATIC=OFF \
-  -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON > "$I/cmake.log" 2>&1 || { echo "FATAL: cmake"; tail -40 "$I/cmake.log"; exit 2; }
+  -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CCACHE=OFF > "$I/cmake.log" 2>&1 || { echo "FATAL: cmake"; tail -40 "$I/cmake.log"; exit 2; }
 grep -E "^(GGML_HIP|GPU_TARGETS|AMDGPU_TARGETS|GGML_HIP_GRAPHS)[:=]" "$S/build/CMakeCache.txt" | tee -a "$I/tools.txt"
 tb=$(date +%s)
 ninja -C "$S/build" -j "$(nproc)" > "$I/ninja.log" 2>&1; rc=$?
