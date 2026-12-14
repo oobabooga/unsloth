@@ -1,0 +1,569 @@
+diff --git a/studio/backend/core/inference/rocm_umem_reserve.py b/studio/backend/core/inference/rocm_umem_reserve.py
+new file mode 100644
+index 0000000000..f535c648a5
+--- /dev/null
++++ b/studio/backend/core/inference/rocm_umem_reserve.py
+@@ -0,0 +1,306 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Back a ROCm integrated GPU's resident weights with free pages before the checkpoint is paged in (Windows).
++
++On Windows an integrated Radeon's device memory is the WDDM shared segment, i.e. system pages. A resident load
++copies the host components to the device, and that same copy pages the mapped checkpoint in: both take pages from
++the free list. When the checkpoint is not in the standby cache (the first load after another program evicted it),
++the page-ins empty the free list partway through the copy and the remaining device allocations are served from
++repurposed standby pages. That process then runs every kernel slower for its whole life, with bit-identical output:
++MiniMax-H3 864x480x124 on a Radeon 8060S ran 38.6 - 39.3 s/step in the 3 processes whose copy emptied the free list
++and 31.1 - 31.4 s/step in the 4 whose copy never did (AMD CI run 49143962341, same box, same job).
++
++``reserve_device_pages`` makes the device allocations the copy is about to make (one per host tensor, same sizes, same
++order as ``Module._apply``) and writes them, so their pages are backed now, while the free list still holds them.
++It then moves the components itself, each tensor into its own block, so the weights end where a load without the
++reservation puts them.
++A single block the size of the whole copy fixed the speed as well, but the weights then sat in one segment and the
++render changed (PSNR 37 dB against the base render in AMD CI run 49156567185); keeping the layout keeps the output.
++``UNSLOTH_ROCM_UMEM_RESERVE=0`` turns it off; ``=1`` also runs it on a ROCm integrated GPU under Linux (tests,
++measurements)."""
++
++from __future__ import annotations
++
++import os
++import sys
++from typing import Any, Iterable, Optional
++
++RESERVE_ENV = "UNSLOTH_ROCM_UMEM_RESERVE"
++_GiB = 1 << 30
++# below this the copy is too small for the free list to run dry under it
++MIN_RESERVE_BYTES = 2 * _GiB
++# device memory the reservation leaves free beyond the block
++FREE_HEADROOM_BYTES = 4 * _GiB
++
++last_reserve: dict = {}
++# id(host tensor) -> its backed device blocks, held until that tensor's own copy
++_HELD: dict = {}
++
++
++def _env() -> str:
++    return (os.environ.get(RESERVE_ENV) or "").strip().lower()
++
++
++def reserve_wanted(
++    device: Any = None,
++    *,
++    platform: Optional[str] = None,
++    integrated: Optional[bool] = None,
++) -> bool:
++    """Windows plus a ROCm integrated GPU, unless the env turns it off; ``=1`` adds Linux."""
++    raw = _env()
++    if raw in ("0", "off", "false", "no"):
++        return False
++    platform = sys.platform if platform is None else platform
++    forced = raw in ("1", "on", "true", "yes", "force")
++    if not forced and platform != "win32":
++        return False
++    if integrated is None:
++        try:
++            from .host_pinning import rocm_is_integrated
++            integrated = rocm_is_integrated(device)
++        except Exception:  # noqa: BLE001 - unclassifiable device: leave the load as it is
++            integrated = False
++    return bool(integrated)
++
++
++def _modules(pipe: Any) -> list:
++    """The pipeline's nn.Module components (diffusers ``components``), else the object itself if it is a module."""
++    try:
++        import torch
++    except Exception:  # noqa: BLE001
++        return []
++    components = getattr(pipe, "components", None)
++    if isinstance(components, dict):
++        return [m for m in components.values() if isinstance(m, torch.nn.Module)]
++    if isinstance(pipe, torch.nn.Module):
++        return [pipe]
++    if isinstance(pipe, (list, tuple)):
++        return [m for m in pipe if isinstance(m, torch.nn.Module)]
++    return []
++
++
++def _host_tensors(tensor: Any) -> list:
++    """The plain tensors ``tensor.to(device)`` copies: a wrapper subclass's inner tensors, else the tensor itself."""
++    flatten = getattr(tensor, "__tensor_flatten__", None)
++    if callable(flatten) and type(tensor).__name__ not in ("Tensor", "Parameter"):
++        try:
++            out = []
++            for name in flatten()[0]:
++                out.extend(_host_tensors(getattr(tensor, name)))
++            return out
++        except Exception:  # noqa: BLE001 - unflattenable: count the logical tensor
++            pass
++    return [tensor]
++
++
++def copy_requests(modules: Iterable[Any]) -> list:
++    """``(tensor, [bytes, ...])`` for each tensor ``module.to(device)`` copies, in ``Module._apply`` order (children
++    first, then the module's own parameters and buffers); a wrapper subclass lists its inner tensors' sizes. A tensor
++    already off the host (or meta) is not copied; a parameter shared by several modules is copied once."""
++    seen: set = set()
++    out: list = []
++
++    def visit(module: Any) -> None:
++        for child in getattr(module, "_modules", {}).values():
++            if child is not None:
++                visit(child)
++        for table in ("_parameters", "_buffers"):
++            for t in getattr(module, table, {}).values():
++                if t is None or id(t) in seen:
++                    continue
++                seen.add(id(t))
++                try:
++                    if getattr(t, "is_meta", False) or t.device.type != "cpu":
++                        continue
++                    sizes = []
++                    for inner in _host_tensors(t):
++                        if getattr(inner, "is_meta", False) or inner.device.type != "cpu":
++                            continue
++                        n = int(inner.numel()) * int(inner.element_size())
++                        if n > 0:
++                            sizes.append(n)
++                    if sizes:
++                        out.append((t, sizes))
++                except Exception:  # noqa: BLE001
++                    continue
++
++    for module in modules:
++        try:
++            visit(module)
++        except Exception:  # noqa: BLE001
++            continue
++    return out
++
++
++def copy_request_sizes(modules: Iterable[Any]) -> list:
++    """Bytes of each device allocation the copy makes, in order."""
++    return [n for _t, sizes in copy_requests(modules) for n in sizes]
++
++
++def host_bytes_to_move(modules: Iterable[Any]) -> int:
++    """Total bytes the copy moves to the device."""
++    return sum(copy_request_sizes(modules))
++
++
++def plan_reserve_bytes(move_bytes: int, free_bytes: Optional[int]) -> tuple[int, str]:
++    """(bytes to reserve, reason). Zero when the copy is small or the block would not leave the headroom free."""
++    if move_bytes < MIN_RESERVE_BYTES:
++        return 0, f"copy {move_bytes / _GiB:.1f} GiB is under {MIN_RESERVE_BYTES / _GiB:.0f} GiB"
++    want = int(move_bytes)
++    if free_bytes is None:
++        return 0, "free device memory unreadable"
++    if want + FREE_HEADROOM_BYTES > free_bytes:
++        return 0, (
++            f"copy {want / _GiB:.1f} GiB plus {FREE_HEADROOM_BYTES / _GiB:.0f} GiB headroom exceeds "
++            f"{free_bytes / _GiB:.1f} GiB free"
++        )
++    return want, f"copy {move_bytes / _GiB:.1f} GiB, {free_bytes / _GiB:.1f} GiB free"
++
++
++def reserve_device_pages(
++    pipe: Any,
++    device: Any,
++    logger: Any = None,
++    *,
++    torch: Any = None,
++) -> int:
++    """Pre-back the device pages a resident ``pipe.to(device)`` is about to fill; returns the bytes backed.
++
++    Call right before the copy, with nothing in between that empties the allocator cache."""
++    global last_reserve
++    last_reserve = {"reserved": 0}
++    if not reserve_wanted(device):
++        last_reserve["reason"] = "not a Windows ROCm integrated GPU"
++        return 0
++    try:
++        if torch is None:
++            import torch  # noqa: F811
++        dev = torch.device(device)
++        if dev.type != "cuda":
++            last_reserve["reason"] = f"device {dev}"
++            return 0
++        modules = _modules(pipe)
++        requests = copy_requests(modules)
++        sizes = [n for _t, ns in requests for n in ns]
++        move = sum(sizes)
++        try:
++            free, _total = torch.cuda.mem_get_info(dev)
++        except Exception:  # noqa: BLE001
++            free = None
++        nbytes, reason = plan_reserve_bytes(move, free)
++        last_reserve.update({"move_bytes": move, "free_bytes": free, "reason": reason, "blocks": 0})
++        if nbytes <= 0:
++            if logger is not None:
++                logger.info("rocm.umem_reserve: not reserved (%s)", reason)
++            return 0
++        last_reserve["idle_before"] = _idle_segment_bytes(torch, dev)
++        # Same requests, same order as the copy: the allocator lays these blocks out exactly as the copy would.
++        for t, ns in requests:
++            held = []
++            for n in ns:
++                block = torch.empty(n, dtype = torch.uint8, device = dev)
++                block.zero_()  # back every page now, not on the copy's first touch
++                held.append(block)
++            _HELD[id(t)] = held
++        del block
++        torch.cuda.synchronize(dev)
++        last_reserve["reserved"] = nbytes
++        last_reserve["blocks"] = len(sizes)
++        if logger is not None:
++            logger.info(
++                "rocm.umem_reserve: backed %.1f GiB of device pages in %d blocks before the resident copy (%s)",
++                nbytes / _GiB,
++                len(sizes),
++                reason,
++            )
++        _copy_into_reserved(modules, dev)
++        return nbytes
++    except Exception as exc:  # noqa: BLE001 - a reservation is never worth failing a load over
++        _HELD.clear()  # a block left over is idle cache, which release_unused_reserve hands back
++        last_reserve["reason"] = f"failed: {exc!r}"[:300]
++        if logger is not None:
++            logger.info("rocm.umem_reserve: skipped (%s)", last_reserve["reason"])
++        return 0
++
++
++def _copy_into_reserved(modules: list, dev: Any) -> None:
++    """Move each module as ``module.to(dev)`` would (``Module._apply``, same order). A plain tensor is copied into its
++    own backed block; a wrapper subclass gets its blocks handed back right before its copy, whose same-sized requests
++    take them again (best fit). The caller's ``pipe.to`` then finds every component on the device."""
++
++    import torch
++
++    def convert(t: Any) -> Any:
++        held = _HELD.pop(id(t), None)
++        if held is None:
++            return t.to(dev)
++        if (
++            len(held) == 1
++            and type(t) in (torch.Tensor, torch.nn.Parameter)
++            and t.device.type == "cpu"
++            and t.is_contiguous()
++            and int(held[0].numel()) == int(t.numel()) * int(t.element_size())
++        ):
++            # A plain tensor lands in its own block: the block is the allocation its copy would make.
++            out = held[0].view(t.dtype).view(t.shape)
++            out.copy_(t)
++            return out
++        # A wrapper subclass copies its inner tensors itself: hand its blocks back for those same-sized requests.
++        del held[:]
++        return t.to(dev)
++
++    for module in modules:
++        module._apply(convert)
++
++
++def _idle_segment_bytes(torch: Any, dev: Any) -> Optional[int]:
++    """Bytes of allocator segments on ``dev`` with nothing allocated in them (what ``empty_cache`` hands back)."""
++    try:
++        index = dev.index if dev.index is not None else torch.cuda.current_device()
++        total = 0
++        for seg in torch.cuda.memory_snapshot():
++            if int(seg.get("device", index)) != index:
++                continue
++            if int(seg.get("allocated_size", 0)) == 0 and int(seg.get("active_size", 0)) == 0:
++                total += int(seg.get("total_size", 0))
++        return total
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def release_unused_reserve(
++    device: Any,
++    logger: Any = None,
++    *,
++    torch: Any = None,
++) -> int:
++    """After the copy: a reserved block the copy did not take back (a tensor the copy skipped) would stay as an idle
++    segment a load without the reservation does not have. Empty the cache only when there are more idle segment
++    bytes than before the reservation; returns those extra bytes (0 when no reservation was made)."""
++    _HELD.clear()
++    if not last_reserve.get("reserved"):
++        return 0
++    try:
++        if torch is None:
++            import torch  # noqa: F811
++        dev = torch.device(device)
++        before = last_reserve.get("idle_before")
++        after = _idle_segment_bytes(torch, dev)
++        if before is None or after is None:
++            return 0
++        extra = max(0, after - before)
++        last_reserve["idle_left"] = extra
++        if extra > 0:
++            torch.cuda.empty_cache()
++        if logger is not None:
++            logger.info(
++                "rocm.umem_reserve: the copy reused the reserved blocks (%.1f MiB of reserved segments left unused%s)",
++                extra / (1 << 20),
++                ", released" if extra > 0 else "",
++            )
++        return extra
++    except Exception as exc:  # noqa: BLE001
++        last_reserve["idle_left_error"] = repr(exc)[:200]
++        return 0
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index d044d30ebf..0a6cb239b0 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -15556,7 +15556,12 @@ class VideoBackend:
+             )
+             if whole_set_resident:
+                 # If it fits, skip enable_auto_cpu_offload (host RAM); pipe.to is safe at load, not mid-block.
++                # Windows ROCm iGPU: back the copy's device pages from the free list before its page-ins drain it.
++                from .rocm_umem_reserve import release_unused_reserve, reserve_device_pages
++
++                reserve_device_pages(pipe, device, logger)
+                 pipe.to(device)
++                release_unused_reserve(device, logger)
+                 offload_policy = "none"
+                 # Resident and hookless, which is the condition the regional compile needs.
+                 denoiser_pinned = denoiser is not None
+diff --git a/studio/backend/tests/test_rocm_umem_reserve.py b/studio/backend/tests/test_rocm_umem_reserve.py
+new file mode 100644
+index 0000000000..edaa18dc69
+--- /dev/null
++++ b/studio/backend/tests/test_rocm_umem_reserve.py
+@@ -0,0 +1,234 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Windows ROCm integrated GPU backs a resident load's device pages before the copy pages the checkpoint in:
++a copy whose page-ins empty the free list gets repurposed standby pages for the rest of its tensors, and that
++process runs every MiniMax-H3 step about 24% slower (AMD CI run 49143962341)."""
++
++import ast
++from pathlib import Path
++
++import pytest
++import torch
++
++VIDEO = Path(__file__).resolve().parents[1] / "core" / "inference" / "video.py"
++GiB = 1 << 30
++
++
++class _Net(torch.nn.Module):
++    def __init__(self, n):
++        super().__init__()
++        self.weight = torch.nn.Parameter(torch.zeros(n, dtype = torch.uint8), requires_grad = False)
++        self.register_buffer("table", torch.zeros(16, dtype = torch.float32))
++
++
++class _Pipe:
++    def __init__(self, *modules):
++        self.components = {f"m{i}": m for i, m in enumerate(modules)}
++        self.components["scheduler"] = object()  # not a module: ignored
++
++
++class _FakeCuda:
++    def __init__(self, free):
++        self.free = free
++        self.calls = []
++
++    def mem_get_info(self, dev):
++        return self.free, 128 * GiB
++
++    def synchronize(self, dev):
++        self.calls.append("sync")
++
++
++class _Block:
++    def __init__(self, log, n):
++        self.log, self.n = log, n
++
++    def zero_(self):
++        self.log.append(("zero", self.n))
++        return self
++
++
++class _FakeTorch:
++    """torch with a recording device allocation; everything else is the real module."""
++
++    uint8 = torch.uint8
++    nn = torch.nn
++
++    def __init__(self, free):
++        self.cuda = _FakeCuda(free)
++        self.log = []
++
++    def device(self, d):
++        return torch.device(d)
++
++    def empty(
++        self,
++        n,
++        dtype = None,
++        device = None,
++    ):
++        self.log.append(("empty", n, str(device)))
++        return _Block(self.log, n)
++
++
++@pytest.fixture
++def win_igpu(monkeypatch):
++    from core.inference import rocm_umem_reserve as r
++
++    monkeypatch.delenv(r.RESERVE_ENV, raising = False)
++    monkeypatch.setattr(r.sys, "platform", "win32")
++    import core.inference.host_pinning as hp
++
++    monkeypatch.setattr(hp, "rocm_is_integrated", lambda device = None: True)
++    return r
++
++
++def test_wanted_only_on_windows_rocm_integrated(monkeypatch):
++    from core.inference import rocm_umem_reserve as r
++
++    monkeypatch.delenv(r.RESERVE_ENV, raising = False)
++    assert r.reserve_wanted(platform = "win32", integrated = True)
++    assert not r.reserve_wanted(platform = "win32", integrated = False)
++    assert not r.reserve_wanted(platform = "linux", integrated = True)
++    monkeypatch.setenv(r.RESERVE_ENV, "1")
++    assert r.reserve_wanted(platform = "linux", integrated = True)
++    assert not r.reserve_wanted(platform = "linux", integrated = False)
++    monkeypatch.setenv(r.RESERVE_ENV, "0")
++    assert not r.reserve_wanted(platform = "win32", integrated = True)
++
++
++def test_host_bytes_count_each_storage_once_and_skip_device_and_meta():
++    from core.inference.rocm_umem_reserve import host_bytes_to_move
++
++    a = _Net(1000)
++    b = _Net(500)
++    b.weight = a.weight  # tied: one storage
++    m = torch.nn.Linear(4, 4, device = "meta")
++    assert host_bytes_to_move([a, b, m]) == 1000 + 64 + 64
++
++
++def test_plan_reserves_copy_plus_rounding_only_when_it_fits():
++    from core.inference.rocm_umem_reserve import plan_reserve_bytes
++
++    n, _ = plan_reserve_bytes(58 * GiB, 81 * GiB)
++    assert n == 58 * GiB
++    assert plan_reserve_bytes(1 * GiB, 81 * GiB)[0] == 0  # too small to matter
++    assert plan_reserve_bytes(58 * GiB, 60 * GiB)[0] == 0  # would not leave headroom
++    assert plan_reserve_bytes(58 * GiB, None)[0] == 0
++
++
++def test_copy_requests_follow_module_apply_order():
++    """Children before the module's own parameters, then buffers; a shared parameter once; device / meta skipped."""
++    from core.inference.rocm_umem_reserve import copy_request_sizes
++
++    root = _Net(300)
++    root.child = _Net(200)
++    root.child.inner = _Net(100)
++    root.tied = torch.nn.Module()
++    root.tied.weight = root.child.weight  # same Parameter: moved once
++    root.meta = torch.nn.Linear(4, 4, device = "meta")
++    assert copy_request_sizes([root]) == [100, 64, 200, 64, 300, 64]
++
++
++def test_reserve_mirrors_each_copy_request_then_frees(win_igpu, monkeypatch):
++    r = win_igpu
++    a, b = torch.zeros(1), torch.zeros(1)
++    requests = [(a, [30 * GiB, 1 << 20]), (b, [28 * GiB])]
++    sizes = [30 * GiB, 1 << 20, 28 * GiB]
++    monkeypatch.setattr(r, "copy_requests", lambda modules: list(requests))
++    moved = []
++
++    def fake_copy(modules, dev):
++        # each tensor's blocks are still held when the copy starts, and handed back by the copy
++        moved.append({k: len(v) for k, v in r._HELD.items()})
++
++    monkeypatch.setattr(r, "_copy_into_reserved", fake_copy)
++    ft = _FakeTorch(free = 81 * GiB)
++    got = r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft)
++    assert got == sum(sizes)
++    assert moved == [{id(a): 2, id(b): 1}]
++    assert ft.log == [x for n in sizes for x in (("empty", n, "cuda:0"), ("zero", n))]
++    assert ft.cuda.calls == ["sync"]
++    assert r.last_reserve["reserved"] == sum(sizes)
++    assert r.last_reserve["blocks"] == 3
++
++
++def test_reserve_skips_when_the_copy_would_not_leave_headroom(win_igpu, monkeypatch):
++    r = win_igpu
++    monkeypatch.setattr(r, "copy_requests", lambda modules: [(torch.zeros(1), [58 * GiB])])
++    ft = _FakeTorch(free = 60 * GiB)
++    assert r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft) == 0
++    assert ft.log == []
++
++
++def test_release_empties_cache_only_for_unused_reserved_segments(win_igpu, monkeypatch):
++    r = win_igpu
++    monkeypatch.setattr(r, "copy_requests", lambda modules: [(torch.zeros(1), [30 * GiB])])
++    monkeypatch.setattr(r, "_copy_into_reserved", lambda modules, dev: None)
++    ft = _FakeTorch(free = 81 * GiB)
++    idle = iter([5 << 20, 5 << 20, 5 << 20, 9 << 20])
++    monkeypatch.setattr(r, "_idle_segment_bytes", lambda torch, dev: next(idle))
++    emptied = []
++    ft.cuda.empty_cache = lambda: emptied.append(1)
++    r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft)
++    assert r.release_unused_reserve("cuda:0", torch = ft) == 0  # copy took every block back
++    assert emptied == []
++    r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft)
++    assert r.release_unused_reserve("cuda:0", torch = ft) == 4 << 20
++    assert emptied == [1]
++
++
++def test_reserve_is_a_noop_off_windows_and_on_cpu(monkeypatch):
++    from core.inference import rocm_umem_reserve as r
++
++    monkeypatch.delenv(r.RESERVE_ENV, raising = False)
++    monkeypatch.setattr(r.sys, "platform", "linux")
++    ft = _FakeTorch(free = 81 * GiB)
++    assert r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft) == 0
++    assert ft.log == []
++
++
++def test_reserve_failure_never_fails_the_load(win_igpu, monkeypatch):
++    r = win_igpu
++    monkeypatch.setattr(r, "copy_requests", lambda modules: [(torch.zeros(1), [58 * GiB])])
++    ft = _FakeTorch(free = 81 * GiB)
++
++    def boom(*a, **k):
++        raise RuntimeError("HIP out of memory")
++
++    ft.empty = boom
++    assert r.reserve_device_pages(_Pipe(_Net(8)), "cuda:0", torch = ft) == 0
++    assert "failed" in r.last_reserve["reason"]
++    assert r._HELD == {}
++
++
++def test_copy_lands_plain_tensors_in_their_blocks_and_frees_subclass_blocks_first(monkeypatch):
++    """_copy_into_reserved copies a plain tensor into its held block and returns a view of it; a tensor whose block
++    does not fit it gets the block handed back right before its own .to, in Module._apply order."""
++    from core.inference import rocm_umem_reserve as r
++
++    net = _Net(8)
++    net.weight.data.fill_(7)
++    block = torch.zeros(8, dtype = torch.uint8)
++    r._HELD[id(net.weight)] = [block]
++    events = []
++
++    class _Held(list):
++        def __delitem__(self, k):
++            events.append("free table")
++            super().__delitem__(k)
++
++    r._HELD[id(net.table)] = _Held([torch.zeros(1, dtype = torch.uint8)])  # size mismatch: falls back
++    real_to = torch.Tensor.to
++
++    def to(self, *a, **k):
++        events.append(f"to {tuple(self.shape)}")
++        return real_to(self, *a, **k)
++
++    monkeypatch.setattr(torch.Tensor, "to", to)
++    r._copy_into_reserved([net], torch.device("cpu"))
++    assert events == ["free table", "to (16,)"]
++    assert net.weight.data_ptr() == block.data_ptr()
++    assert block.tolist() == [7] * 8
++    assert r._HELD == {}
