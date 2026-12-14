@@ -1,0 +1,379 @@
+diff --git a/studio/backend/core/inference/diffusion_fp8_dequant.py b/studio/backend/core/inference/diffusion_fp8_dequant.py
+index 6172a11f95..ee8f97edd4 100644
+--- a/studio/backend/core/inference/diffusion_fp8_dequant.py
++++ b/studio/backend/core/inference/diffusion_fp8_dequant.py
+@@ -17,10 +17,12 @@ from .rocm_bf16 import is_rocm_torch
+ # ``0`` widens a whole layer at once again (two float32 matrices per call).
+ FP8_DEQUANT_FUSED_ENV = "UNSLOTH_DIFFUSION_FP8_DEQUANT_FUSED"
+ INT8_ONE_PASS_ENV = "UNSLOTH_DIFFUSION_INT8_DEQUANT_ONE_PASS"
++FP8_DEQUANT_ROCM_PITCH_ENV = "UNSLOTH_DIFFUSION_FP8_DEQUANT_ROCM_PITCH"
+ # float32 scratch per chunk; a layer whose whole widen fits stays one expression.
+ CHUNK_SCRATCH_BYTES_CPU = 16 << 20
+ CHUNK_SCRATCH_BYTES_ACCEL = 64 << 20
+ _TRITON_BLOCK = 1024
++_ROCM_ARCH_CACHE: dict = {}
+ _TRITON_STATE: dict = {"kernel": None, "failed": None}
+ _BF16_NAN: dict = {}
+ # Specialisations launched once in eager, so a CUDA-graph capture may replay-record them.
+@@ -67,7 +69,8 @@ def _bf16_nan(device: Any) -> int:
+ 
+ 
+ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+-    """``out[r, c] = (decode(codes[r, c]) * scale[r]).to(out.dtype)``; contiguous 2-D codes / out, fp32 scale."""
++    """``out[r, c] = (decode(codes[r, c]) * scale[r]).to(out.dtype)``; contiguous 2-D codes, row-major (optionally
++    row-pitched) 2-D out with ``out.stride(1) == 1``, fp32 scale."""
+     import torch
+     import triton
+ 
+@@ -75,6 +78,7 @@ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+     if kernel is None:
+         kernel = _TRITON_STATE["kernel"] = _build_kernel()
+     rows, cols = codes.shape
++    out_stride = int(out.stride(0))
+     grid = (rows, triton.cdiv(cols, _TRITON_BLOCK))
+     # No FMA contraction: the multiply rounds once, as torch's.
+     kernel[grid](
+@@ -82,6 +86,7 @@ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+         scale,
+         out,
+         cols,
++        out_stride,
+         FMT = _FMT_ID[fmt],
+         BF16 = out.dtype == torch.bfloat16,
+         BF16_NAN = _bf16_nan(out.device) if out.dtype == torch.bfloat16 else 0,
+@@ -121,12 +126,13 @@ def prewarm_triton(device: Any, dtype: Any, fmts: Any) -> bool:
+                 kernel = _TRITON_STATE["kernel"] = _build_kernel()
+             with torch.cuda.device(index):
+                 for _index, out_dtype, fmt in todo:
+-                    # same specialisation as launch_triton: uint8 codes, fp32 scale, cols % 16 == 0
++                    # same specialisation as launch_triton: uint8 codes, fp32 scale, cols % 16 == 0, out_stride % 16 == 0
+                     kernel.warmup(
+                         torch.uint8,
+                         torch.float32,
+                         out_dtype,
+                         _TRITON_BLOCK,
++                        _TRITON_BLOCK,
+                         FMT = _FMT_ID[fmt],
+                         BF16 = out_dtype == torch.bfloat16,
+                         BF16_NAN = nan,
+@@ -145,7 +151,64 @@ def prewarm_triton(device: Any, dtype: Any, fmts: Any) -> bool:
+     return True
+ 
+ 
+-def _triton_ok(codes: Any, dtype: Any) -> bool:
++def _rocm_pitch_enabled() -> bool:
++    return (os.environ.get(FP8_DEQUANT_ROCM_PITCH_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
++def _rocm_out_pitch(codes: Any, dtype: Any) -> int:
++    """Row pitch P (elements) for a 16-bit dequantized weight on ROCm gfx11xx, matching ``diffusion_rocm_weight_pitch``.
++    Writes directly into an ``[N, K + P][:, :K]`` view so hipBLASLt avoids power-of-two ``lda`` channel aliasing
++    without an extra copy; returns 0 off ROCm, when disabled, for small K, or when TunableOp covers ``(N, K)``."""
++    import torch
++
++    if not _rocm_pitch_enabled():
++        return 0
++    if not getattr(codes, "is_cuda", False) or codes.dim() != 2:
++        return 0
++    if dtype not in (torch.bfloat16, torch.float16) or not is_rocm_torch(torch):
++        return 0
++    rows, cols = int(codes.shape[0]), int(codes.shape[1])
++    from . import diffusion_rocm_weight_pitch as rwp
++
++    if cols < rwp.MIN_IN_FEATURES:
++        return 0
++    dev = getattr(codes, "device", None)
++    idx = getattr(dev, "index", None)
++    arch_key = (idx if idx is not None else str(dev), id(rwp._arch))
++    if arch_key not in _ROCM_ARCH_CACHE:
++        _ROCM_ARCH_CACHE[arch_key] = rwp._arch(dev)
++    p = rwp.pitch(_ROCM_ARCH_CACHE[arch_key])
++    if p <= 0:
++        return 0
++    shapes = rwp.table_shapes()
++    if shapes is not None and ("*" in shapes or (rows, cols) in shapes):
++        return 0
++    return p
++
++
++def _alloc_out(
++    rows: int,
++    cols: int,
++    dtype: Any,
++    device: Any,
++    pitch: int = 0,
++) -> Any:
++    import torch
++    if pitch > 0:
++        return torch.empty((rows, cols + pitch), dtype = dtype, device = device)[:, :cols]
++    return torch.empty((rows, cols), dtype = dtype, device = device)
++
++
++def _triton_ok(
++    codes: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> bool:
+     import torch
+ 
+     if _TRITON_STATE["failed"] is not None or not codes.is_cuda or not codes.is_contiguous():
+@@ -156,12 +219,19 @@ def _triton_ok(codes: Any, dtype: Any) -> bool:
+     if not (0 < rows < (1 << 31) and 0 < cols and -(-cols // _TRITON_BLOCK) < 65536):
+         return False
+     # Under CUDA-graph capture only an already compiled specialisation (no JIT, no NaN probe sync).
+-    return not torch.cuda.is_current_stream_capturing() or _warm_key(codes, dtype) in _WARM
++    return not torch.cuda.is_current_stream_capturing() or _warm_key(codes, dtype, pitch) in _WARM
+ 
+ 
+-def _warm_key(codes: Any, dtype: Any) -> tuple:
++def _warm_key(
++    codes: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> tuple:
+     cols = codes.shape[1]
+-    return (str(codes.device), codes.dtype, dtype, cols % 16 == 0, cols == 1)
++    base = (str(codes.device), codes.dtype, dtype, cols % 16 == 0, cols == 1)
++    if pitch > 0:
++        return (*base, (cols + pitch) % 16 == 0, True)
++    return base
+ 
+ 
+ def _triton_failed(exc: BaseException) -> None:
+@@ -187,11 +257,17 @@ def int8_one_pass_ok(codes: Any, dtype: Any, fmt: Optional[str]) -> bool:
+     return sys.platform == "win32" and is_rocm_torch(torch)
+ 
+ 
+-def int8_one_pass(codes: Any, scale: Any, dtype: Any) -> Any:
++def int8_one_pass(
++    codes: Any,
++    scale: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> Any:
+     """Bitwise equal to ``(codes.float() * scale[:, None]).to(dtype)``: float32 multiply, rounded once on store."""
+     import torch
+ 
+-    out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++    rows, cols = int(codes.shape[0]), int(codes.shape[1])
++    out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+     torch.mul(codes, scale.reshape(-1, 1), out = out)
+     return out
+ 
+@@ -209,22 +285,25 @@ def dequant_rows(
+     import torch
+ 
+     rows = codes.shape[0]
++    cols = int(codes.shape[1]) if codes.dim() >= 2 else codes.numel() // max(1, rows)
+     scale = scale.reshape(-1)
+     # A per-tensor (one-element) scale is valid: broadcast it, since the kernel and the row chunks read scale[row].
+     if scale.numel() == 1 and rows != 1:
+         scale = scale.expand(rows)
+     if scale.numel() != rows:
+         raise ValueError(f"weight scale has {scale.numel()} values for {rows} rows")
++    pitch = _rocm_out_pitch(codes, dtype)
+     if triton_ok:
+         # Triton launches on the current device's current stream and the capture probe reads that stream too:
+         # both must be the operand's device, not whichever GPU the caller left current.
+         guard = torch.cuda.device(codes.device) if codes.is_cuda else contextlib.nullcontext()
+         with guard:
+-            if _triton_ok(codes, dtype):
+-                out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++            ok = _triton_ok(codes, dtype, pitch) if pitch > 0 else _triton_ok(codes, dtype)
++            if ok:
++                out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+                 try:
+                     launch_triton(codes, scale.contiguous(), out, fmt)
+-                    _WARM.add(_warm_key(codes, dtype))
++                    _WARM.add(_warm_key(codes, dtype, pitch))
+                     return out
+                 except Exception as exc:  # noqa: BLE001 - no Triton / launch failure: chunked torch below
+                     _triton_failed(exc)
+@@ -235,12 +314,15 @@ def dequant_rows(
+             if out is not None:
+                 return out
+     if int8_one_pass_ok(codes, dtype, fmt):
+-        return int8_one_pass(codes, scale, dtype)
+-    cols = codes.numel() // max(1, rows)
++        return int8_one_pass(codes, scale, dtype, pitch)
+     step = chunk_rows(rows, cols, codes.device, 8 if codes.device.type == "mps" else 4)
+     if not step:
++        if pitch > 0:
++            out = _alloc_out(rows, cols, dtype, codes.device, pitch)
++            out.copy_((widen(codes) * scale[:, None]).to(dtype))
++            return out
+         return (widen(codes) * scale[:, None]).to(dtype)
+-    out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++    out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+     for start in range(0, rows, step):
+         stop = min(rows, start + step)
+         wide = widen(codes[start:stop])
+diff --git a/studio/backend/core/inference/diffusion_fp8_dequant_triton.py b/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
+index 8e7285c914..5b6d95759a 100644
+--- a/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
++++ b/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
+@@ -32,6 +32,7 @@ def dequant_rows_kernel(
+     scale_ptr,
+     out_ptr,
+     cols,
++    out_stride,
+     FMT: tl.constexpr,
+     BF16: tl.constexpr,
+     BF16_NAN: tl.constexpr,
+@@ -40,9 +41,10 @@ def dequant_rows_kernel(
+     row = tl.program_id(0).to(tl.int64)
+     col = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+     mask = col < cols
+-    offs = row * cols + col
++    in_offs = row * cols + col
++    out_offs = row * out_stride + col
+     s = tl.load(scale_ptr + row)
+-    c = tl.load(codes_ptr + offs, mask = mask, other = 0)
++    c = tl.load(codes_ptr + in_offs, mask = mask, other = 0)
+     if FMT == 0:
+         wide = c.to(tl.float32)
+     else:
+@@ -78,4 +80,4 @@ def dequant_rows_kernel(
+             out = _fp16_bits(prod).to(tl.float16, bitcast = True)
+         else:
+             out = prod.to(out_ptr.dtype.element_ty)
+-    tl.store(out_ptr + offs, out, mask = mask)
++    tl.store(out_ptr + out_offs, out, mask = mask)
+diff --git a/studio/backend/tests/test_diffusion_fp8_dequant.py b/studio/backend/tests/test_diffusion_fp8_dequant.py
+index 0738a11f54..567cef7d97 100644
+--- a/studio/backend/tests/test_diffusion_fp8_dequant.py
++++ b/studio/backend/tests/test_diffusion_fp8_dequant.py
+@@ -534,3 +534,128 @@ def test_one_element_scale_broadcasts_on_kernel_and_chunked_paths(monkeypatch):
+     assert torch.equal(got, want)
+     with pytest.raises(ValueError):
+         fd.dequant_rows(codes, torch.ones(3), torch.bfloat16, lambda c: c.float(), triton_ok = False)
++
++
++def test_rocm_gfx11_dequant_writes_pitched_weight_and_honors_guards(monkeypatch):
++    import types
++
++    from core.inference import diffusion_rocm_weight_pitch as rwp
++
++    fd = _fd()
++    fd._ROCM_ARCH_CACHE.clear()
++    monkeypatch.delenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV, raising = False)
++    monkeypatch.delenv(rwp.PITCH_ENV, raising = False)
++    monkeypatch.setattr(fd, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(rwp, "_arch", lambda dev: "gfx1151")
++    monkeypatch.setattr(rwp, "table_shapes", lambda: None)
++
++    def fake_codes(rows, cols):
++        return types.SimpleNamespace(
++            is_cuda = True,
++            dim = lambda: 2,
++            shape = (rows, cols),
++            device = types.SimpleNamespace(type = "cuda", index = 0),
++        )
++
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 64
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.float16) == 64
++    assert fd._rocm_out_pitch(fake_codes(32, 512), torch.bfloat16) == 0
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.float32) == 0
++
++    monkeypatch.setattr(rwp, "table_shapes", lambda: {(32, 1024)})
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    assert fd._rocm_out_pitch(fake_codes(64, 1024), torch.bfloat16) == 64
++    monkeypatch.setattr(rwp, "table_shapes", lambda: None)
++
++    monkeypatch.setenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV, "0")
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    monkeypatch.delenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV)
++
++    monkeypatch.setenv(rwp.PITCH_ENV, "0")
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    monkeypatch.delenv(rwp.PITCH_ENV)
++
++    # Verify pitched output stride and bitwise equality on dequant_rows (chunked + Triton + int8_one_pass).
++    codes = torch.randint(-127, 127, (8, 1024), dtype = torch.int8)
++    scale = torch.linspace(0.25, 1.5, 8, dtype = torch.float32)
++    want = (codes.float() * scale[:, None]).to(torch.bfloat16)
++
++    monkeypatch.setattr(fd, "_rocm_out_pitch", lambda c, dt: 64)
++    monkeypatch.setattr(fd, "chunk_rows", lambda *a, **k: 3)
++    got_chunked = fd.dequant_rows(
++        codes, scale, torch.bfloat16, lambda c: c.float(), triton_ok = False
++    )
++    assert got_chunked.shape == (8, 1024) and got_chunked.stride() == (1088, 1)
++    assert torch.equal(_bits(got_chunked.contiguous()), _bits(want))
++
++    got_one_pass = fd.int8_one_pass(codes, scale, torch.bfloat16, pitch = 64)
++    assert got_one_pass.shape == (8, 1024) and got_one_pass.stride() == (1088, 1)
++    assert torch.equal(_bits(got_one_pass.contiguous()), _bits(want))
++
++    seen_strides = []
++
++    def fake_launch(c, s, out, fmt):
++        seen_strides.append(out.stride())
++        out.copy_((c.float() * s[:, None]).to(out.dtype))
++
++    monkeypatch.setattr(fd, "_triton_ok", lambda *a: True)
++    monkeypatch.setattr(fd, "launch_triton", fake_launch)
++    got_triton = fd.dequant_rows(codes, scale, torch.bfloat16, lambda c: c.float(), triton_ok = True)
++    assert seen_strides == [(1088, 1)]
++    assert got_triton.shape == (8, 1024) and got_triton.stride() == (1088, 1)
++    assert torch.equal(_bits(got_triton.contiguous()), _bits(want))
++
++
++_INTERP_PITCHED = textwrap.dedent(
++    """
++    import json, os, sys
++    os.environ["TRITON_INTERPRET"] = "1"
++    sys.path.insert(0, sys.argv[1])
++    import torch
++    import core.inference.diffusion_fp8_dequant as fd
++    res = []
++    for fmt in ("float8_e4m3fn", "float8_e5m2", None):
++        for cols in (1024, 1025):
++            codes = torch.randint(0, 256, (4, cols), dtype = torch.uint8).contiguous()
++            if fmt is None:
++                codes = codes.view(torch.int8)
++            scales = torch.tensor([0.5, 1.25, 2.0**-10, -0.75], dtype = torch.float32)
++            wide = codes.to(torch.float32) if fmt is None else codes.view(getattr(torch, fmt)).to(torch.float32)
++            for dt in (torch.bfloat16, torch.float16):
++                ref = (wide * scales[:, None]).to(dt)
++                buf = torch.full((4, cols + 64), 7, dtype = dt)
++                out = buf[:, :cols]
++                fd.launch_triton(codes, scales, out, fmt)
++                nan = torch.isnan(ref)
++                pad_intact = bool(torch.equal(buf[:, cols:], torch.full((4, 64), 7, dtype = dt)))
++                res.append(dict(
++                    fmt = fmt, cols = cols, dtype = str(dt),
++                    stride = list(out.stride()),
++                    nan_pos = bool(torch.equal(torch.isnan(out), nan)),
++                    values = bool(torch.equal(out.contiguous().view(torch.int16)[~nan], ref.view(torch.int16)[~nan])),
++                    pad_intact = pad_intact,
++                ))
++    print("RESULT " + json.dumps(res))
++    """
++)
++
++
++def test_triton_kernel_pitched_out_stride_is_bitwise_under_interpreter():
++    pytest.importorskip("triton")
++    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    env = dict(os.environ, TRITON_INTERPRET = "1", CUDA_VISIBLE_DEVICES = "")
++    proc = subprocess.run(
++        [sys.executable, "-c", _INTERP_PITCHED, backend_dir],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 600,
++    )
++    line = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
++    if not line and "interpret" in proc.stderr.lower() and "not supported" in proc.stderr.lower():
++        pytest.skip(f"Triton interpreter cannot run here: {proc.stderr[-400:]}")
++    assert line, proc.stderr[-4000:]
++    res = json.loads(line[0][len("RESULT ") :])
++    for r in res:
++        assert r["stride"] == [r["cols"] + 64, 1], r
++        assert r["nan_pos"] and r["values"] and r["pad_intact"], r
