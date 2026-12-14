@@ -43,6 +43,9 @@ ap.add_argument("--model", default = "unsloth/Qwen3-0.6B")
 ap.add_argument("--steps", type = int, default = 8)
 ap.add_argument("--timeout", type = int, default = 1800)
 ap.add_argument("--no-tests", action = "store_true")
+ap.add_argument("--pytest-k", default = None)
+ap.add_argument("--only-file", default = None)
+ap.add_argument("--no-cells", action = "store_true")
 a = ap.parse_args()
 py = sys.executable
 ck = Path(a.checkout).resolve()
@@ -132,11 +135,13 @@ def run_tests():
             shutil.copy(HERE / "am32_tests" / Path(f).name, ck / f)
             carried.append(f)
     sel = [f for f in files if Path(f).name.startswith("test_") and (ck / f).is_file()]
+    if a.only_file:
+        sel = [f for f in sel if f == a.only_file]
     if not sel:
         return {"rc": "no_tests", "cases": {}, "file": "", "carried_from_head": carried}
     junit = work / "junit.xml"
     rc, out = run([py, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "-rA", "--color=no",
-                   f"--junitxml={junit}", "-o", "junit_family=xunit1", *sel], a.timeout,
+                   f"--junitxml={junit}", "-o", "junit_family=xunit1", *(["-k", a.pytest_k] if a.pytest_k else []), *sel], a.timeout,
                   {"UNSLOTH_COMPILE_LOCATION": str(work / "ucache_t"), "UNSLOTH_IS_PRESENT": "1"}, cwd = ck)
     cases = {}
     try:
@@ -181,6 +186,6 @@ obs["test"] = {"rc": "skipped", "cases": {}} if a.no_tests else run_tests()
 save()
 obs["cells"] = {}
 extra = {"UNSLOTH_IS_PRESENT": "1"} if a.item in ("glm5", "grpo_ent") else {}
-for i in range(a.repeats):
+for i in range(0 if a.no_cells else a.repeats):
     obs["cells"][f"r{i}"] = cell(f"r{i}", extra)
     save()
