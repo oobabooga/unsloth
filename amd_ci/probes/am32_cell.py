@@ -271,8 +271,24 @@ try:
                     dec = [torch.equal(o4.state[q]["momentum_buffer"].float(),
                                        q8_dequantize(o2.state[p]["momentum_q"], o2.state[p]["momentum_absmax"], torch.float32))
                            for p, q in zip(m2.parameters(), m4.parameters()) if "momentum_buffer" in o4.state[q]]
-                    for s in range(3, 6):
+                    diag = {}
+                    if eight:
+                        # one step on both, then compare codes / scales / weights (where a repack diverges)
+                        m5 = copy.deepcopy(m2); o5 = opt(m5, True); o5.load_state_dict(copy.deepcopy(sd))
+                        step(m4, o4, 3); step(m5, o5, 3)
+                        pq = [(o4.state[q], o5.state[p]) for p, q in zip(m5.parameters(), m4.parameters())]
+                        diag = {"codes_equal": [bool(torch.equal(x.get("momentum_q"), y.get("momentum_q"))) if torch.is_tensor(x.get("momentum_q")) else None for x, y in pq],
+                                "absmax_equal": [bool(torch.equal(x.get("momentum_absmax"), y.get("momentum_absmax"))) if torch.is_tensor(x.get("momentum_absmax")) else None for x, y in pq],
+                                "absmax_shape": [[list(x["momentum_absmax"].shape), list(y["momentum_absmax"].shape)] if torch.is_tensor(x.get("momentum_absmax")) else None for x, y in pq],
+                                "code_mismatch": [int((x["momentum_q"] != y["momentum_q"]).sum()) if torch.is_tensor(x.get("momentum_q")) else None for x, y in pq],
+                                "weight_maxdiff": [float((p - q).abs().max()) for p, q in zip(m5.parameters(), m4.parameters())],
+                                "keys": [sorted(x) for x, _ in pq][:1]}
+                        rng_steps = range(4, 6)
+                    else:
+                        rng_steps = range(3, 6)
+                    for s in rng_steps:
                         step(m4, o4, s)
+                    res["fix"][k + "_diag"] = diag
                     res["fix"][k] = {"ok": True, "decoded_exact": all(dec) and len(dec) == len(shapes),
                                      "sha": sha_tensors(sorted(m4.named_parameters())),
                                      "equals_uninterrupted": sha_tensors(sorted(m4.named_parameters())) == res["shas"][f"{tag}_uninterrupted"]}
@@ -505,6 +521,7 @@ try:
             try:
                 src = Path(sys.modules[type(tr).__module__].__file__).read_text(encoding = "utf-8")
                 res["engage"][f"{tag}_trainer_has_unsloth_truncation"] = "_unsloth_grpo_is_truncated" in src
+                res["engage"][f"{tag}_truncation_calls"] = src.count("_unsloth_grpo_is_truncated(") - src.count("def _unsloth_grpo_is_truncated(")
                 res["engage"][f"{tag}_trainer_file"] = sys.modules[type(tr).__module__].__file__
             except Exception as e:  # noqa: BLE001
                 res["engage"][f"{tag}_src_err"] = repr(e)[:200]
@@ -540,7 +557,8 @@ try:
                 torch.cuda.empty_cache()
         if a.item == "rloo":
             sub("rloo", lambda: run("rloo", "RLOO", {"mask_truncated_completions": True}))
-            res["engaged_ok"] = bool(res["engage"].get("rloo_trainer_file"))
+            sub("rloo_nomask", lambda: run("rloo_nomask", "RLOO", {"mask_truncated_completions": False}))
+            res["engaged_ok"] = (res["engage"].get("rloo_truncation_calls") or 0) > 0
         else:
             sub("grpo_ent", lambda: run("grpo_ent", "GRPO", {}, entropy_coef = 0.01))
             res["head_checks"]["grpo_ent_entropy_metric_logged"] = bool(res["fix"].get("grpo_ent_entropy_logged"))
