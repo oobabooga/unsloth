@@ -53,6 +53,7 @@ def main():
     ap.add_argument("--work", required=True); ap.add_argument("--os", required=True); ap.add_argument("--art", required=True)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--dry", default="")
+    ap.add_argument("--skip", default="")  # comma list of tbo,kld
     a = ap.parse_args()
     F.DRY = a.dry or None
     F.load_shas()
@@ -81,7 +82,7 @@ def main():
     # 1. test-backend-ops FLASH_ATTN_EXT: no switch, each switch on
     tbo = os.path.join(B, "test-backend-ops" + EXE)
     res["tbo"] = {}
-    for sw in ["none"] + list(SW.values()):
+    for sw in ([] if "tbo" in a.skip else ["none"] + list(SW.values())):
         p = os.path.join(O, "tbo_%s.txt" % sw)
         if not os.path.exists(tbo):
             res["tbo"][sw] = "test-backend-ops missing from the build"; continue
@@ -93,18 +94,21 @@ def main():
     ppl = os.path.join(B, "llama-perplexity" + EXE)
     kt = os.path.join(HERE, "kld.txt")
     res["kld"] = {}
-    for t, m, c in (("kvrows", Q4, 32768), ("bias", INK, 8192)):
+    for t, m, c in (() if "kld" in a.skip else (("kvrows", Q4, 32768), ("bias", INK, 8192))):
         if not os.path.exists(ppl):
             res["kld"][t] = "llama-perplexity missing"; continue
         bb = os.path.join(W, "kld_%s.bin" % t)
         base = [ppl, "-m", m, "-f", kt, "-c", str(c), "-b", "2048", "-ub", "512", "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
-                "--chunks", "4", "--kl-divergence-base", bb]
+                "--chunks", "4", "-lv", "4", "--kl-divergence-base", bb]
         rc0, _ = run(base, os.path.join(O, "kld_%s_base.txt" % t), env_with(B), 3600)
         rc1, _ = run(base + ["--kl-divergence"], os.path.join(O, "kld_%s_on.txt" % t), env_with(B, {SW[t]: "1"}), 3600)
+        rca, _ = run(base + ["--kl-divergence"], os.path.join(O, "kld_%s_aa.txt" % t), env_with(B), 3600)  # A/A: switch off vs base
         res["kld"][t] = {"rc": [rc0, rc1], "engaged_base": len(grep(os.path.join(O, "kld_%s_base.txt" % t), "engaged")),
                          "engaged_on": len(grep(os.path.join(O, "kld_%s_on.txt" % t), "engaged")),
                          "engage_line": (grep(os.path.join(O, "kld_%s_on.txt" % t), "engaged") or [""])[0][:300],
-                         "stats": grep(os.path.join(O, "kld_%s_on.txt" % t), "Mean    KLD", "Mean KLD", "Same top p", "Mean PPL", "Maximum KLD", "99.0%   KLD")}
+                         "stats": grep(os.path.join(O, "kld_%s_on.txt" % t), "Mean    KLD", "Mean KLD", "Same top p", "Mean PPL", "Maximum KLD", "99.0%   KLD"),
+                         "rc_aa": rca, "engaged_aa": len(grep(os.path.join(O, "kld_%s_aa.txt" % t), "engaged")),
+                         "stats_aa": grep(os.path.join(O, "kld_%s_aa.txt" % t), "Mean    KLD", "Mean KLD", "Same top p", "Mean PPL(Q)/", "Maximum KLD", "99.0%   KLD")}
         log("kld", t, res["kld"][t])
         try:
             os.remove(bb)
@@ -122,7 +126,7 @@ def main():
             else:
                 e["LD_LIBRARY_PATH"] = B + os.pathsep + os.environ.get("LD_LIBRARY_PATH", "")
             arms.append({"name": nm, "cmd": [os.path.join(B, "llama-server" + EXE), "-m", m, "--host", "127.0.0.1", "--port", str(F.PORT)] + args +
-                         ["-np", "1", "-fa", "on", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", "--no-mmap"],
+                         ["-np", "1", "-fa", "on", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", "-lm", "none", "-lv", "4"],
                          "port": F.PORT, "ready_s": 1800, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}, "env": e, "files": files})
         plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": [{"name": "t_" + t, "arms": arms}], "scens": scens,
                 "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}

@@ -466,6 +466,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--r11-art", default="")
     ap.add_argument("--strata", default="1")
+    ap.add_argument("--vk-arch", default="", help="Vulkan-only follow-up: the U_r11 Vulkan bundle (tar.gz / zip); arms U_r11v, U_r10v, U_r11v_aa")
+    ap.add_argument("--vk-src", default="", help="label of where --vk-arch came from (recorded in status.json)")
     ap.add_argument("--dry", default="", help="local dry run: FAKEDIR with fake assets (dl/) and a fake server")
     ap.add_argument("--studio-src", default="", help="an existing unsloth checkout (dry run)")
     a = ap.parse_args()
@@ -475,6 +477,9 @@ def main():
     models = a.models.split(",")
     strata_on = a.strata == "1" and any(m in STRATA_FAM for m in models)
     A = ASSETS[a.os]
+    VK = bool(a.vk_arch)
+    if VK:  # only the round-10 Vulkan release is fetched; no mainline, no ROCm runtime, no Strata
+        A = {"r10v": A["r10v"]}; strata_on = False
     jobs = [(u, os.path.join(W, "dl", os.path.basename(u)), s) for u, s in A.values()]
     mj, links = model_jobs(W, models, strata_on)
     t0 = time.time()
@@ -482,7 +487,7 @@ def main():
     with cf.ThreadPoolExecutor(8) as ex:
         bfuts = [ex.submit(fetch, *j) for j in jobs]
         mfuts = [ex.submit(fetch, *j) for j in mj]
-        rt = ex.submit(rocm_runtime, W, O)
+        rt = ex.submit(rocm_runtime, W, O) if not VK else ex.submit(lambda: [])
         cap = ex.submit(capture_python, W, O)
         st = ex.submit(strata_install, W, O) if strata_on else None
         for f in bfuts + mfuts:
@@ -503,14 +508,19 @@ def main():
             bins[k] = unpack(os.path.join(W, "dl", os.path.basename(u)), os.path.join(W, "bins", k))
         except Exception as e:
             log("unpack", k, "failed", e); status["notes"].append("unpack %s failed: %s" % (k, e))
-    if a.r11_art and os.path.exists(a.r11_art) and "r10" in bins:
+    if VK:
+        bins["r11v"] = unpack(a.vk_arch, os.path.join(W, "bins", "r11v"))
+        import hashlib as _h
+        status["r11v_source"] = "%s sha256 %s" % (a.vk_src or a.vk_arch, _h.sha256(open(a.vk_arch, "rb").read()).hexdigest())
+        log("r11v", status["r11v_source"])
+    elif a.r11_art and os.path.exists(a.r11_art) and "r10" in bins:
         bins["r11"] = overlay_r11(W, O, bins["r10"], a.r11_art)
     else:
         status["notes"].append("U_r11 not available (build artifact missing: %r)" % a.r11_art); log(status["notes"][-1])
     extra["m"] = rdirs
     for k in list(bins):
         out = probe(k, bins[k], O, extra.get(k, ()))
-        if not DRY and not has_gpu(out, vk=k in ("r10v", "mv")):
+        if not DRY and not has_gpu(out, vk=k in ("r10v", "mv", "r11v")):
             status["notes"].append("%s lists no GPU device: dropped" % k); log("WARNING", status["notes"][-1]); bins.pop(k)
     if "r11" in bins and "r10" in bins:
         v11 = open(os.path.join(O, "version_r11.txt"), encoding="utf-8").read(); v10 = open(os.path.join(O, "version_r10.txt"), encoding="utf-8").read()
@@ -518,6 +528,17 @@ def main():
         status["r11_version"] = vl(v11); status["r10_version"] = vl(v10)
         if vl(v11) == vl(v10):
             status["notes"].append("WARNING: r11 --version equals r10 (overlay may not have engaged)")
+    # ---- Vulkan driver (Linux: Mesa / RADV package + vulkaninfo; Windows: the WMI driver version is in the job's gpu_wmi.txt)
+    if not WIN:
+        dv = ""
+        for c in (["vulkaninfo", "--summary"], ["dpkg-query", "-W", "-f", "${Package} ${Version}\\n", "mesa-vulkan-drivers", "libvulkan1", "mesa-libgallium"],
+                  ["sh", "-c", "ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>&1; cat /usr/share/vulkan/icd.d/radeon_icd*.json 2>&1 | head -20"]):
+            try:
+                r = subprocess.run(c, capture_output=True, text=True, timeout=120)
+                dv += "$ %s (rc %s)\n%s%s\n" % (" ".join(c), r.returncode, r.stdout[-4000:], r.stderr[-800:])
+            except Exception as e:
+                dv += "$ %s: %s\n" % (" ".join(c), e)
+        open(os.path.join(O, "vk_driver.txt"), "w", encoding="utf-8").write(dv); log("vulkan driver\n" + dv[-3000:])
     # ---- Studio capture (plan-only) from unsloth main, the U_r11 binary (else r10) for its --help probes, ROCm torch importable
     caps = {}
     sb = bins.get("r11") or bins.get("r10")
@@ -568,12 +589,14 @@ def main():
     # ---- plan
     hf_ = {k: flags_of(O, k) for k in bins}
     groups, notes = [], {}
-    ref = "U_r11" if "r11" in bins else "U_r10"
+    ref = "U_r11v" if VK else ("U_r11" if "r11" in bins else "U_r10")
     for gi, m in enumerate(models):
         md = os.path.join(W, "m", m)
         main_f = os.path.join(md, os.path.basename(MODELS[m][0][2]))
         files = [main_f] + ([os.path.join(md, f[1]) for f in MODELS[m] if f[0] == "S2"])
         S = caps.get(m, {})
+        if VK and "stvk" in S:
+            S.setdefault("st", S["stvk"])
         if "st" not in S:
             status["notes"].append("%s: no Studio capture, U and M arms skipped" % m); continue
         arms = []
@@ -598,6 +621,12 @@ def main():
         stv = S.get("stvk", S["st"])["argv"]; st0v = S.get("st0vk", S.get("st0", S["st"]))["argv"]
         senvv = {k: v for k, v in S.get("stvk", S["st"])["env"].items() if k.startswith(("GGML_", "HIP_", "HSA_", "ROC", "LLAMA_", "AMD_", "GPU_"))}
         st = S["st"]["argv"]; st0 = S.get("st0", S["st"])["argv"]
+        if VK:
+            mk("U_r11v", "r11v", stv, senvv); mk("U_r10v", "r10v", stv, senvv); mk("U_r11v_aa", "r11v", stv, senvv)
+            groups.append({"name": m, "arms": arms})
+            for x in arms:
+                log(m, x["name"], " ".join(x["cmd"]))
+            continue
         mk("U_r11", "r11", st, senv)
         mk("U_r10", "r10", st, senv)
         for sfx, b, a_st, a_st0 in (("", "m", st, st0), ("v", "mv", stv, st0v)):
