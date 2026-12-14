@@ -28,7 +28,8 @@ TESTS = {"autofit": ["tests/test_auto_fit_optimizer.py"],
          "rloo": ["tests/test_grpo_stop_string_truncation.py"],
          "grpo_ent": ["tests/test_grpo_fused_route.py"],
          "glm5": ["tests/test_glm5_next_sparse.py"]}
-NEW_TF = ("glm5",)
+NEW_TF = ("glm5", "gguf")
+PIN = {"rloo": ["trl==1.20.0"]}
 EXTRA_NEED = {"qat": ("torchao",)}
 NEED = ("peft", "unsloth_zoo", "trl", "transformers", "datasets", "accelerate", "gguf", "pytest")
 
@@ -81,6 +82,8 @@ def probe_imports():
             "    except Exception as e:\n        r[n] = None; r[n + '_error'] = repr(e)[:300]\n"
             "try:\n    import torchao.quantization.qat; r['torchao_qat'] = True\n"
             "except Exception as e:\n    r['torchao_qat'] = False; r['torchao_qat_error'] = repr(e)[:300]\n"
+            "try:\n    import triton; r['triton'] = triton.__version__\n"
+            "except Exception as e:\n    r['triton'] = None; r['triton_error'] = repr(e)[:200]\n"
             "try:\n    import kernels; r['kernels'] = getattr(kernels, '__version__', 'ok')\n"
             "except Exception:\n    r['kernels'] = None\n"
             "try:\n    import torch; r['hip'] = torch.version.hip; r['gpu'] = torch.cuda.is_available()\n"
@@ -109,6 +112,11 @@ def deps():
             specs.append({"torchao": "torchao>=0.15.0", "gguf": "gguf>=0.10.0"}.get(n, n))
     if a.item in NEW_TF and str(before.get("transformers") or "").split("+")[0] != "5.27.1":
         specs += ["transformers==5.27.1"]
+    for spec in PIN.get(a.item, []):
+        if str(before.get(spec.split("==")[0]) or "").split("+")[0] != spec.split("==")[1]:
+            specs.append(spec)
+    if os.name == "nt" and not before.get("triton"):
+        specs.append("triton-windows>=3.8,<3.9")  # what install.ps1 pairs with torch 2.11.0+rocm7.14.0
     rec["installed"] = specs
     if specs and before.get("torch"):
         rec["pip_rc"], rec["pip_tail"] = pip(specs, before["torch"])
