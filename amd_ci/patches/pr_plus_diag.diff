@@ -1,0 +1,4054 @@
+diff --git a/studio/backend/core/inference/mlx_inference.py b/studio/backend/core/inference/mlx_inference.py
+index 901360b2c..1d0699578 100644
+--- a/studio/backend/core/inference/mlx_inference.py
++++ b/studio/backend/core/inference/mlx_inference.py
+@@ -7635,6 +7635,9 @@ class MLXInferenceBackend:
+         if precision_folder:
+             from hub.utils.mlx_variants import download_precision_folder
+             load_source = download_precision_folder(model_name, precision_folder, hf_token)
++        elif getattr(config, "config_dir", None):
++            # The root checkpoint a precision-folder download left off refs/main, as classified.
++            load_source = str(config.config_dir)
+ 
+         preserve_dtype = (
+             preserve_dtype
+diff --git a/studio/backend/hub/routes/inventory.py b/studio/backend/hub/routes/inventory.py
+index 363453643..9c2414057 100644
+--- a/studio/backend/hub/routes/inventory.py
++++ b/studio/backend/hub/routes/inventory.py
+@@ -37,6 +37,7 @@ from hub.schemas.inventory import (
+     AddScanFolderRequest,
+     CachedGgufResponse,
+     CachedModelsResponse,
++    CheckpointUpdateResponse,
+     DeleteCachedModelResponse,
+     DeleteImpactResponse,
+     GgufVariantsResponse,
+@@ -204,6 +205,16 @@ async def get_gguf_variants(
+     )
+ 
+ 
++@router.get("/checkpoint-update", response_model = CheckpointUpdateResponse)
++async def get_checkpoint_update(
++    repo_id: str = Query(..., max_length = 256),
++    load_path: Optional[str] = Query(None, max_length = 4096),
++    hf_token: HfTokenArg = Depends(get_request_hf_token),
++    current_subject: str = Depends(get_current_subject),
++):
++    return await gguf_variants.checkpoint_update_response(repo_id, hf_token, load_path)
++
++
+ @router.post("/download", response_model = DownloadStartResponse, status_code = 202)
+ async def download_model(
+     body: DownloadModelRequest,
+diff --git a/studio/backend/hub/schemas/downloads.py b/studio/backend/hub/schemas/downloads.py
+index 3941341a1..1b573fe53 100644
+--- a/studio/backend/hub/schemas/downloads.py
++++ b/studio/backend/hub/schemas/downloads.py
+@@ -63,7 +63,7 @@ class DownloadModelRequest(BaseModel):
+     update_cache_path: Optional[str] = Field(
+         None,
+         max_length = 4096,
+-        description = "An installed GGUF copy's path or cache reference. Pins updates to its known cache.",
++        description = "An installed copy's path or cache reference (a GGUF variant, or a whole safetensors checkpoint when no variant is given). Pins updates to its known cache.",
+     )
+ 
+ 
+diff --git a/studio/backend/hub/schemas/inventory.py b/studio/backend/hub/schemas/inventory.py
+index b71646981..502d545c4 100644
+--- a/studio/backend/hub/schemas/inventory.py
++++ b/studio/backend/hub/schemas/inventory.py
+@@ -147,6 +147,16 @@ class GgufVariantDetail(BaseModel):
+     )
+ 
+ 
++class CheckpointUpdateResponse(BaseModel):
++    """Whether a downloaded root checkpoint (no variants) has newer weights on the Hub."""
++
++    repo_id: str
++    update_available: bool = Field(
++        False,
++        description = "A weight file on the Hub's main differs from, or is missing in, the cached copy",
++    )
++
++
+ class GgufVariantsResponse(BaseModel):
+     """Response for listing GGUF quantization variants in a HuggingFace repo."""
+ 
+diff --git a/studio/backend/hub/services/models/cache_inventory.py b/studio/backend/hub/services/models/cache_inventory.py
+index 1799e8870..c5b5db9d6 100644
+--- a/studio/backend/hub/services/models/cache_inventory.py
++++ b/studio/backend/hub/services/models/cache_inventory.py
+@@ -31,6 +31,7 @@ from hub.utils.snapshot_filters import (
+     snapshot_download_size,
+ )
+ from hub.services.models.common import (
++    PRECISION_FOLDERS_TRAIN_BLOCK_REASON,
+     _capabilities_for_format,
+     _classify_non_gguf_model_format,
+     _diffusers_pipeline_artifact_kind,
+@@ -470,6 +471,7 @@ def _cache_inventory_fields(
+     companion: bool = False,
+     stt_only: bool = False,
+     tts_only: bool = False,
++    precision_folder: Optional[Path] = None,
+ ) -> dict:
+     """Load identity plus the capability block for one cache row. The SOLE producer of a row's ``capabilities``: every flag is derived from the snapshot this row describes, so add new flags here rather than patching them on afterwards. *identity* is accepted already resolved so it cannot be resolved twice to different answers."""
+     if identity is None:
+@@ -481,7 +483,7 @@ def _cache_inventory_fields(
+             payload_snapshots = payload_snapshots,
+         )
+     # The directory this row loads from: the non-GGUF scan passes only identity, so snapshot_path alone classified nothing.
+-    classify_snapshot = identity.load_snapshot or snapshot_path
++    classify_snapshot = precision_folder or identity.load_snapshot or snapshot_path
+     can_chat_override = None
+     if classify_snapshot is not None:
+         if model_format == "adapter":
+@@ -515,6 +517,12 @@ def _cache_inventory_fields(
+     # A VAE / text-encoder mirror holds no language model. Set HERE rather than left to the row's companion flag alone: startup auto-load filters on capabilities.can_chat, not on that flag.
+     if companion:
+         capabilities["can_chat"] = False
++    if precision_folder is not None:
++        capabilities.update(
++            can_train = False,
++            supports_lora = False,
++            train_block_reason = PRECISION_FOLDERS_TRAIN_BLOCK_REASON,
++        )
+     return {
+         "inventory_id": _local_inventory_id("cache", model_format, repo_id),
+         "load_id": identity.load_id,
+@@ -1082,6 +1090,11 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
+                 payload_snapshots, complete = candidate_snapshots, candidate_complete
+                 break
+ 
++    newest = _newest_snapshot_dir(complete or payload_snapshots)
++    repo_path = getattr(repo_info, "repo_path", None)
++    pick = hf_cache_scan.main_or_newest_checkpoint(Path(repo_path), newest) if repo_path else newest
++    if pick != newest and str(pick) not in _resolved_snapshot_ids(complete):
++        pick = newest
+     if model_format == "adapter":
+         selected_blobs = adapter_blobs
+     elif model_format == "safetensors":
+@@ -1095,7 +1108,7 @@ def _repo_non_gguf_model_payload(repo_info) -> _CachedNonGgufPayload:
+         has_runnable_weights = model_format != "unknown",
+         model_format = model_format,
+         last_modified = max((mtime for _size, mtime in selected_blobs.values()), default = 0.0),
+-        payload_snapshot = _newest_snapshot_dir(complete or payload_snapshots),
++        payload_snapshot = pick,
+         payload_snapshots = _resolved_snapshot_ids(payload_snapshots),
+     )
+ 
+@@ -1394,6 +1407,17 @@ def _scan_cached_models(
+                 # Flags are OR-ed over revisions, so no payload snapshot means no directory serves the row and it would reach for the Hub.
+                 if not payload.payload_snapshots:
+                     snapshot_partial = True
++                from hub.utils.mlx_variants import (
++                    folder_only_precision_folders,
++                    preferred_precision_folder,
++                )
++
++                # MLX precision folders and no root checkpoint load through a folder, as GGUF quants.
++                folders = folder_only_precision_folders(cached_id, repo_path)
++                precision_folder = None
++                if folders is not None:
++                    precision_folder = folders.get(preferred_precision_folder(folders))
++                    snapshot_partial = precision_folder is None
+                 try:
+                     from core.inference.native_audio import native_audio_type_from_local_path
+                     native_audio_type = native_audio_type_from_local_path(str(load_snapshot or ""))
+@@ -1491,8 +1515,13 @@ def _scan_cached_models(
+                         companion = bool(row["companion"]),
+                         stt_only = bool(is_whisper_stt),
+                         tts_only = is_output_audio,
++                        requires_variant = precision_folder is not None,
++                        precision_folder = precision_folder,
+                     )
+                 )
++                # Another cache's folder loads by its path; a bare id resolves in the active cache first.
++                if precision_folder is not None and not row["active_cache"]:
++                    row["load_id"] = str(precision_folder)
+                 # Pin the immutable snapshot, not the bare id: refs/main can move after this structural scan.
+                 if row_task is None and pipeline_artifact_kind is not None:
+                     row["load_id"] = str(load_snapshot)
+diff --git a/studio/backend/hub/services/models/common.py b/studio/backend/hub/services/models/common.py
+index a3e6c54fd..cbcf9ce02 100644
+--- a/studio/backend/hub/services/models/common.py
++++ b/studio/backend/hub/services/models/common.py
+@@ -505,6 +505,11 @@ def _gguf_train_block_reason(gguf_path: str | Path) -> Optional[str]:
+         return "This GGUF could not be read."
+ 
+ 
++PRECISION_FOLDERS_TRAIN_BLOCK_REASON = (
++    "This download holds only MLX precision folders; training needs the root checkpoint."
++)
++
++
+ def _capabilities_for_format(
+     model_format: ModelFormat,
+     source: str,
+diff --git a/studio/backend/hub/services/models/deletion.py b/studio/backend/hub/services/models/deletion.py
+index eeeb7bb29..65cc75bbd 100644
+--- a/studio/backend/hub/services/models/deletion.py
++++ b/studio/backend/hub/services/models/deletion.py
+@@ -693,6 +693,113 @@ def _has_unprotected_snapshot(
+     return False
+ 
+ 
++def reclaim_replaced_mlx_copies(
++    repo_id: str,
++    folder: Optional[str],
++    *,
++    hub_cache: Path,
++    published_revision: Optional[str],
++    protected_revisions: frozenset[str] = frozenset(),
++) -> int:
++    """After a verified MLX publication, unlink what it superseded in the other snapshots: *folder*'s
++    older copies, or for a whole-repo job (None) the older root checkpoint: only files that job
++    fetches (never a GGUF, ONNX or other ignored format, nor a precision folder), and in a
++    subdirectory only a path the published snapshot holds again. Runs under the publication lock; a
++    blob goes once no snapshot links it. Returns bytes freed."""
++    from hub.utils.mlx_variants import PRECISION_FOLDER_RE, is_complete_precision_checkpoint
++    from hub.utils.precision_ledger import read_ledger
++    from hub.utils.snapshot_filters import (
++        resolve_snapshot_ignore_patterns_for_files,
++        sibling_matches_ignore,
++    )
++    from hub.utils.snapshot_reuse import repo_cache_dir
++
++    def files(root: Path) -> set[str]:
++        return {p.relative_to(root).as_posix() for p in root.rglob("*") if not p.is_dir()}
++
++    repo_dir = repo_cache_dir("model", repo_id, hub_cache)
++    snapshots = repo_dir / "snapshots"
++    if not published_revision or snapshots.is_symlink():
++        return 0
++    if folder is not None:
++        # Only the job that took the ledger entry: another may own the folder's newest copy.
++        if (read_ledger(repo_dir).get(folder) or {}).get("commit") != published_revision:
++            return 0
++    elif not is_complete_precision_checkpoint(snapshots / published_revision):
++        return 0
++    keep = protected_revisions | {published_revision}
++    stale: list[Path] = []
++    # Snapshot selectors rank by mtime, so a reclaim must not make an older revision look newest.
++    stamps: dict[Path, os.stat_result] = {}
++    published: Optional[set[str]] = None
++    try:
++        for snapshot in snapshots.iterdir():
++            if snapshot.name in keep or snapshot.is_symlink() or not snapshot.is_dir():
++                continue
++            stamps[snapshot] = snapshot.stat()
++            if folder is not None:
++                top = snapshot / folder
++                entries = [top] if top.is_symlink() else top.iterdir() if top.is_dir() else []
++                # Only the folder's own files are replaced; a nested folder or GGUF is another download's.
++                stale.extend(
++                    p
++                    for p in entries
++                    if (p.is_symlink() or not p.is_dir()) and not p.name.lower().endswith(".gguf")
++                )
++                continue
++            if published is None:
++                published = files(snapshots / published_revision)
++            older = files(snapshot)
++            # The whole-repo job's own filter: what it skips (GGUF, ONNX, duplicate formats) is another download's.
++            ignore = resolve_snapshot_ignore_patterns_for_files(published | older)
++            for name in older:
++                top, sep, _ = name.partition("/")
++                if sibling_matches_ignore(name, ignore) or (
++                    sep and (PRECISION_FOLDER_RE.fullmatch(top) or name not in published)
++                ):
++                    continue
++                stale.append(snapshot / name)
++    except OSError as exc:
++        logger.debug("Stopping the MLX reclaim of %s: %s", repo_id, exc)
++    blobs = set()
++    for entry in stale:
++        try:
++            if not entry.is_symlink():
++                continue
++            # The first hop: a shared-store blob is linked again from blobs/ (see _unlink_variant_blob).
++            blob = _own_blob_link(
++                Path(os.path.normpath(entry.parent / os.readlink(entry))), repo_dir
++            )
++            if _unlink_snapshot_entry(entry, repo_dir) and blob is not None:
++                blobs.add(blob)
++        except OSError as exc:
++            logger.debug("Could not unlink %s: %s", entry, exc)
++    references = _snapshot_blob_reference_counts(repo_dir)
++    freed = 0
++    for blob in blobs:
++        try:
++            if blob.exists() and not references.get(blob.resolve(), 0):
++                freed += _unlink_variant_blob(blob, hub_cache)
++        except OSError as exc:
++            logger.debug("Could not unlink %s: %s", blob, exc)
++    for directory in sorted({p.parent for p in stale}, key = lambda p: len(p.parts), reverse = True):
++        for path in (directory, *directory.parents):
++            if path == snapshots or path.name in keep:
++                break
++            try:
++                path.rmdir()
++            except OSError:
++                break
++    for snapshot, stamp in stamps.items():
++        try:
++            os.utime(snapshot, ns = (stamp.st_atime_ns, stamp.st_mtime_ns))
++        except OSError:
++            pass
++    if blobs:
++        cache_inventory.invalidate_hf_cache_scans()
++    return freed
++
++
+ def reclaim_replaced_gguf_variant(
+     repo_id: str,
+     variant: str,
+diff --git a/studio/backend/hub/services/models/downloads.py b/studio/backend/hub/services/models/downloads.py
+index faa8caf0c..98f1eca22 100644
+--- a/studio/backend/hub/services/models/downloads.py
++++ b/studio/backend/hub/services/models/downloads.py
+@@ -25,6 +25,7 @@ from hub.utils import gguf_plan
+ from hub.utils import inventory_scan as hf_cache_scan
+ from hub.utils.hf_cache_state import (
+     has_active_incomplete_blobs,
++    iter_repo_cache_dirs,
+     preferred_repo_cache_dirs,
+     repo_cache_dir_name,
+     scoped_delete_root,
+@@ -232,17 +233,29 @@ def _gguf_update_cache_paths(repo_id: str, variant: Optional[str], cache_path: s
+     from hub.utils.host_paths import resolve_host_path_reference
+     from utils.hf_cache_settings import get_hf_cache_paths, paths_for_known_hub_cache
+ 
+-    if not variant or not _is_valid_gguf_variant(variant) or not _is_valid_repo_id(repo_id):
+-        raise HTTPException(status_code = 400, detail = "A GGUF update needs a valid repo and variant.")
++    if (variant and not _is_valid_gguf_variant(variant)) or not _is_valid_repo_id(repo_id):
++        raise HTTPException(status_code = 400, detail = "An update needs a valid repo and variant.")
+     path = resolve_host_path_reference(cache_path) or cache_path
+     root = scoped_delete_root("model", repo_id, path)
+     if root is None or not Path(path).expanduser().exists():
+         raise HTTPException(
+-            status_code = 400, detail = "The selected GGUF copy is no longer in a known cache."
++            status_code = 400, detail = "The selected copy is no longer in a known cache."
+         )
+     active = get_hf_cache_paths()
+-    if account_access.managed_account() and root != active.hub_cache.resolve():
+-        # Managed accounts can only write to the Models folder.
++    # Managed accounts can only write to the Models folder.
++    redirected = account_access.managed_account() and root != active.hub_cache.resolve()
++    target = active.hub_cache.resolve() if redirected else root
++    # A whole-snapshot job skips every GGUF and would move refs/main off the quants it writes beside.
++    if not variant and any(
++        any(p.suffix.lower() == ".gguf" for p in (copy / "snapshots").glob("*/**/*"))
++        for copy in iter_repo_cache_dirs("model", repo_id)
++        if copy.parent.resolve() == target
++    ):
++        raise HTTPException(
++            status_code = 400,
++            detail = "The copy this update writes into holds GGUF quants; update them one variant at a time.",
++        )
++    if redirected:
+         return active, None
+     expected = repo_cache_dir_name("model", repo_id).lower()
+     resolved = Path(path).expanduser().resolve(strict = False)
+@@ -341,7 +354,7 @@ async def download_model_response(
+     update_repo_id = None
+     if update_cache_path is not None:
+         if not update_cache_path.strip() or body.scope_id:
+-            raise HTTPException(status_code = 400, detail = "A GGUF update needs an installed copy.")
++            raise HTTPException(status_code = 400, detail = "An update needs an installed copy.")
+         cache_paths, update_repo_id = await asyncio.to_thread(
+             _gguf_update_cache_paths, body.repo_id.strip(), body.gguf_variant, update_cache_path
+         )
+@@ -848,9 +861,11 @@ async def get_model_transport_status_response(
+             _variant_transport_status, repo_id, variant, hf_token, hub_cache = hub_cache
+         )
+     return {
+-        "has_partial": has_active_incomplete_blobs("model", repo_id),
+-        "last_transport": download_registry.read_active_transport_marker("model", repo_id),
+-        "resumable": download_registry.is_resumable_partial("model", repo_id),
++        "has_partial": has_active_incomplete_blobs("model", repo_id, root = hub_cache),
++        "last_transport": download_registry.read_active_transport_marker(
++            "model", repo_id, root = hub_cache
++        ),
++        "resumable": download_registry.is_resumable_partial("model", repo_id, root = hub_cache),
+     }
+ 
+ 
+diff --git a/studio/backend/hub/services/models/gguf_variants.py b/studio/backend/hub/services/models/gguf_variants.py
+index 56b9b6fb2..ffb29aa9b 100644
+--- a/studio/backend/hub/services/models/gguf_variants.py
++++ b/studio/backend/hub/services/models/gguf_variants.py
+@@ -33,7 +33,12 @@ from core.inference.engram_tables import (
+     remember_listing,
+     remembered_listing,
+ )
+-from hub.schemas.inventory import EngramTableDetail, GgufVariantDetail, GgufVariantsResponse
++from hub.schemas.inventory import (
++    CheckpointUpdateResponse,
++    EngramTableDetail,
++    GgufVariantDetail,
++    GgufVariantsResponse,
++)
+ from hub.utils import download_manifest
+ from hub.utils import download_registry
+ from hub.utils import inventory_scan as hf_cache_scan
+@@ -110,9 +115,7 @@ _VARIANT_REQUIREMENT_NEG_TTL = 60.0
+ # Fail fast on a slow link so the variant render isn't blocked for seconds.
+ _GGUF_METADATA_TIMEOUT_SECONDS = 5.0
+ _VARIANT_HASH_LOCK = threading.Lock()
+-_HF_UPDATE_REQUIREMENTS: "OrderedDict[tuple[str, str], tuple[Optional[dict], float]]" = (
+-    OrderedDict()
+-)
++_HF_UPSTREAM_SIBLINGS: "OrderedDict[tuple[str, str], tuple[Optional[list], float]]" = OrderedDict()
+ _HF_UPDATE_POS_TTL = 300.0
+ _HF_UPDATE_NEG_TTL = 120.0
+ _HF_UPDATE_TIMEOUT_SECONDS = 3.0
+@@ -387,30 +390,39 @@ def _gguf_all_variant_requirements(
+ 
+ def _hf_update_requirements(repo_id: str) -> Optional[dict[str, _GgufVariantRequirement]]:
+     """Return upstream plans for an additive verdict, {} for no verdict, or None outside ModelScope."""
++    siblings = hf_upstream_siblings(repo_id)
++    if siblings is None:
++        return None
++    return _build_gguf_variant_requirements(siblings, repo_id) if siblings else {}
++
++
++def hf_upstream_siblings(repo_id: str) -> Optional[list]:
++    """Hugging Face's own file list (with hashes) for an update check under ModelScope, which can lag
++    the upstream repo: [] for no verdict, None outside ModelScope. Cached, with a per-host cooldown."""
+     try:
+         from utils.hub_settings import active_source, hugging_face_endpoint, MODELSCOPE
+ 
+         if active_source() != MODELSCOPE:
+             return None
+         if hf_env_offline():
+-            return {}
++            return []
+         from hub.modelscope.upstream import has_explicit_repo_alias
+ 
+         if has_explicit_repo_alias("model", repo_id):
+-            return {}
++            return []
+         endpoint = hugging_face_endpoint()
+     except Exception:
+-        return {}
++        return []
+     key = (endpoint, repo_id.lower())
+     now = time.monotonic()
+     with _VARIANT_HASH_LOCK:
+-        cached = _HF_UPDATE_REQUIREMENTS.get(key)
++        cached = _HF_UPSTREAM_SIBLINGS.get(key)
+         if cached is not None:
+             known, stamp = cached
+             if now - stamp < (_HF_UPDATE_POS_TTL if known is not None else _HF_UPDATE_NEG_TTL):
+-                return known or {}
++                return known or []
+         if now < _HF_UPDATE_COOLDOWNS.get(endpoint, 0.0):
+-            return {}
++            return []
+     from huggingface_hub.errors import OfflineModeIsEnabled
+ 
+     unreachable = False
+@@ -421,9 +433,9 @@ def _hf_update_requirements(repo_id: str) -> Optional[dict[str, _GgufVariantRequ
+             files_metadata = True,
+             timeout = _HF_UPDATE_TIMEOUT_SECONDS,
+         )
+-        found: Optional[dict] = _build_gguf_variant_requirements(list(info.siblings), repo_id) or {}
++        found: Optional[list] = list(info.siblings or ())
+     except OfflineModeIsEnabled:
+-        return {}
++        return []
+     except Exception as e:
+         from httpx import TransportError
+ 
+@@ -439,11 +451,11 @@ def _hf_update_requirements(repo_id: str) -> Optional[dict[str, _GgufVariantRequ
+                 if now >= retry_at:
+                     _HF_UPDATE_COOLDOWNS.pop(host)
+             _HF_UPDATE_COOLDOWNS[endpoint] = now + _HF_UPDATE_NEG_TTL
+-        _HF_UPDATE_REQUIREMENTS[key] = (found, now)
+-        _HF_UPDATE_REQUIREMENTS.move_to_end(key)
+-        while len(_HF_UPDATE_REQUIREMENTS) > _VARIANT_HASH_MAX:
+-            _HF_UPDATE_REQUIREMENTS.popitem(last = False)
+-    return found or {}
++        _HF_UPSTREAM_SIBLINGS[key] = (found, now)
++        _HF_UPSTREAM_SIBLINGS.move_to_end(key)
++        while len(_HF_UPSTREAM_SIBLINGS) > _VARIANT_HASH_MAX:
++            _HF_UPSTREAM_SIBLINGS.popitem(last = False)
++    return found or []
+ 
+ 
+ def _manifest_variant_blob_hashes(
+@@ -1371,6 +1383,7 @@ async def _mlx_precision_variants_answer(
+     offline: bool,
+     cache_readable: bool = True,
+     info = None,
++    check_updates: bool = False,
+ ) -> Optional[VariantsAnswer]:
+     """The precision folders of an MLX repo (``4-bit/``, ``6-bit/``, ``8bit/``) as its variants,
+     else None. Each folder is a whole checkpoint, so a pick downloads and loads that folder alone.
+@@ -1378,9 +1391,11 @@ async def _mlx_precision_variants_answer(
+     if is_local_path(repo_id) or not _is_valid_repo_id(repo_id):
+         return None
+     from hub.utils.mlx_variants import (
++        cached_precision_folders,
+         cached_precision_snapshots,
+-        is_complete_precision_checkpoint,
++        commit_hashes,
+         looks_like_mlx_repo,
++        weights_stale,
+     )
+     from hub.utils.snapshot_filters import (
+         precision_variant_subfolders,
+@@ -1420,6 +1435,17 @@ async def _mlx_precision_variants_answer(
+             # A caller refused this repo's cache learns nothing from it.
+             if not cache_readable:
+                 return None
++            for folder, path in cached_precision_folders(repo_id).items():
++                try:
++                    folder_sizes = {
++                        f"{folder}/{child.name}": child.stat().st_size
++                        for child in path.iterdir()
++                        if child.is_file()
++                    }
++                except OSError:
++                    continue
++                cached_folders[folder] = (path, folder_sizes, True)
++            # Other refs/main folders (torn, or a Studio fetch unfinished) list as not downloaded.
+             for snapshot in cached_precision_snapshots(repo_id):
+                 try:
+                     local_sizes = {
+@@ -1430,17 +1456,9 @@ async def _mlx_precision_variants_answer(
+                 except OSError:
+                     continue
+                 for folder, names in precision_variant_subfolders(local_sizes).items():
+-                    previous = cached_folders.get(folder)
+-                    if previous is not None and previous[2]:
+-                        continue
+-                    path = snapshot / folder
+-                    complete = is_complete_precision_checkpoint(path)
+-                    if previous is None or complete:
+-                        cached_folders[folder] = (
+-                            path,
+-                            {name: local_sizes[name] for name in names},
+-                            complete,
+-                        )
++                    if folder not in cached_folders:
++                        sizes_of = {name: local_sizes[name] for name in names}
++                        cached_folders[folder] = (snapshot / folder, sizes_of, False)
+             for path, folder_sizes, _ in cached_folders.values():
+                 sizes.update(folder_sizes)
+                 try:
+@@ -1454,7 +1472,29 @@ async def _mlx_precision_variants_answer(
+         if not folders:
+             return None
+         online_cache = cache_readable and not cached_folders
+-        snapshots = list(cached_precision_snapshots(repo_id)) if online_cache else []
++        admitted = cached_precision_folders(repo_id) if online_cache else {}
++        # A case-insensitive volume still opens a folder the Hub renamed by case.
++        folded: dict[str, Path] = {}
++        for name, path in admitted.items():
++            folded.setdefault(name.lower(), path)
++        # A complete cached folder the Hub no longer lists still loads, as a cached GGUF quant does.
++        dropped: set[str] = set()
++        listed = {folder.lower() for folder in folders}
++        for name, path in admitted.items():
++            if name.lower() in listed:
++                continue
++            try:
++                local = {
++                    f"{name}/{child.name}": child.stat().st_size
++                    for child in path.iterdir()
++                    if child.is_file()
++                }
++            except OSError:
++                continue
++            sizes.update(local)
++            folders[name] = list(local)
++            listed.add(name.lower())
++            dropped.add(name)
+ 
+         def _weights(names) -> Optional[tuple[str, ...]]:
+             # Content hashes: two folders of one architecture and dtype can match in size alone.
+@@ -1466,24 +1506,59 @@ async def _mlx_precision_variants_answer(
+             if repo_ships_root_safetensors(sizes)
+             else None
+         )
+-        rows = sorted(
+-            (
+-                GgufVariantDetail(
+-                    filename = f"{folder}/",
+-                    quant = folder,
+-                    size_bytes = sum(sizes[name] for name in names),
+-                    download_size_bytes = sum(sizes[name] for name in names),
+-                    downloaded = (
+-                        cached_folders[folder][2]
+-                        if folder in cached_folders
+-                        else any(
+-                            is_complete_precision_checkpoint(snapshot / folder)
+-                            for snapshot in snapshots
+-                        )
++
++        def _folder_weights(folder: str, files) -> dict[str, tuple[Optional[str], int]]:
++            return {
++                name[len(folder) + 1 :]: (sha, size)
++                for name, sha, size in files
++                if name.startswith(f"{folder}/") and name.lower().endswith(".safetensors")
++            }
++
++        def _row(folder: str, names) -> GgufVariantDetail:
++            if folder in cached_folders:
++                complete = cached_folders[folder][0] if cached_folders[folder][2] else None
++            else:
++                complete = admitted.get(folder) or folded.get(folder.lower())
++            # Hashes come from this request's Hub read; a cache-only listing claims no update.
++            checked = (
++                check_updates
++                and not offline
++                and not hf_env_offline()
++                and complete is not None
++                and bool(hashes)
++                and folder not in dropped
++            )
++            local = (
++                commit_hashes(repo_id, complete.parent, hf_token, f"{folder}/") if checked else None
++            )
++            stale = checked and weights_stale(
++                complete,
++                _folder_weights(folder, ((n, hashes.get(n), sizes[n]) for n in names)),
++                local_hashes = local,
++            )
++            # Under ModelScope, Hugging Face's own hashes catch an update the mirror lags on.
++            upstream = (hf_upstream_siblings(repo_id) or []) if checked and not stale else []
++            if upstream:
++                stale = weights_stale(
++                    complete,
++                    _folder_weights(
++                        folder,
++                        ((s.rfilename, sibling_sha256(s), int(s.size or 0)) for s in upstream),
+                     ),
++                    local_hashes = local,
++                    missing_is_update = False,
+                 )
+-                for folder, names in folders.items()
+-            ),
++            return GgufVariantDetail(
++                filename = f"{folder}/",
++                quant = folder,
++                size_bytes = sum(sizes[name] for name in names),
++                download_size_bytes = sum(sizes[name] for name in names),
++                downloaded = complete is not None,
++                update_available = stale,
++            )
++
++        rows = sorted(
++            (_row(folder, names) for folder, names in folders.items()),
+             key = lambda row: row.size_bytes,
+         )
+         default = next(
+@@ -1511,6 +1586,54 @@ async def _mlx_precision_variants_answer(
+     return VariantsAnswer(response, None, cache_authorized = False)
+ 
+ 
++def _pinned_checkpoint_snapshot(repo_id: str, load_path: Optional[str]) -> Optional[Path]:
++    """The snapshot a row pins as its load id, which a load opens instead of ``refs/main``. Matched
++    against the known caches' own snapshot paths, so the caller's path is never opened."""
++    if not load_path:
++        return None
++    from hub.utils.hf_cache_state import iter_repo_cache_dirs
++    from hub.utils.host_paths import resolve_host_path_reference
++
++    wanted = os.path.normcase(resolve_host_path_reference(load_path) or load_path)
++    for repo_dir in iter_repo_cache_dirs("model", repo_id):
++        try:
++            snapshots = list((repo_dir / "snapshots").iterdir())
++        except OSError:
++            continue
++        for snapshot in snapshots:
++            if wanted in {os.path.normcase(p) for p in (str(snapshot), os.path.realpath(snapshot))}:
++                return snapshot
++    raise HTTPException(status_code = 400, detail = "The load path is not a cached snapshot.")
++
++
++async def checkpoint_update_response(
++    repo_id: str,
++    hf_token: Optional[str],
++    load_path: Optional[str] = None,
++) -> CheckpointUpdateResponse:
++    text = (repo_id or "").strip()
++    # Validated before is_local_path, which probes the filesystem (a UNC path reaches the network).
++    if not _is_valid_repo_id(text) or is_local_path(text):
++        raise HTTPException(status_code = 400, detail = "A Hugging Face repo ID is required.")
++    if hf_env_offline():  # before the access check, which can itself ask the Hub
++        return CheckpointUpdateResponse(repo_id = text)
++    if account_access.managed_account():
++        await listing_thread(False, account_access.require_model_access, text, hf_token = hf_token)
++    hf_token = account_access.account_hf_token(hf_token)
++    from hub.utils.mlx_variants import root_checkpoint_update_available
++
++    # The variants listing's gate: a caller the Hub would refuse learns nothing about the cache.
++    if await listing_thread(
++        False, hub_cached_read_refused, hf_token, repo_id = text, is_cached = lambda: True
++    ):
++        return CheckpointUpdateResponse(repo_id = text)
++    snapshot = await listing_thread(True, _pinned_checkpoint_snapshot, text, load_path)
++    stale = await listing_thread(False, root_checkpoint_update_available, text, hf_token, snapshot)
++    if stale is None:
++        raise HTTPException(status_code = 503, detail = "Hugging Face did not answer; try again later.")
++    return CheckpointUpdateResponse(repo_id = text, update_available = stale)
++
++
+ _LOOKUP_REMOTE_ENV = "UNSLOTH_LOOKUP_TABLE_REMOTE"
+ _LOOKUP_DEADLINE_S = 2.0
+ _LOOKUP_CONCURRENCY = 4
+@@ -3337,6 +3460,7 @@ async def get_gguf_variants_answer(
+                 offline,
+                 cache_readable = answer.cache_authorized,
+                 info = hub_model_info[-1] if hub_model_info and not offline else None,
++                check_updates = not prefer_local_cache,
+             )
+             if mlx_answer is not None:
+                 return mlx_answer
+diff --git a/studio/backend/hub/services/models/local_inventory.py b/studio/backend/hub/services/models/local_inventory.py
+index 0465fa2a9..0c791889c 100644
+--- a/studio/backend/hub/services/models/local_inventory.py
++++ b/studio/backend/hub/services/models/local_inventory.py
+@@ -777,7 +777,22 @@ def _scan_hf_cache(
+             model_id,
+             repo_cache_dir = repo_dir,
+         )
+-        resolved = hf_cache_scan.resolve_hf_cache_realpath(repo_dir)
++        from hub.utils.mlx_variants import stranded_root_snapshot
++
++        # A precision-folder download moved refs/main off the root checkpoint a bare id still loads.
++        if stranded := stranded_root_snapshot(model_id, repo_dir):
++            snapshot_partial, snapshot_partial_transport, snapshot_partial_resumable = (
++                False,
++                None,
++                False,
++            )
++        newest = hf_cache_scan.resolve_hf_cache_realpath(repo_dir)
++        if stranded:
++            resolved = str(stranded.resolve())
++        elif newest:
++            resolved = str(hf_cache_scan.main_or_newest_checkpoint(repo_dir, Path(newest)))
++        else:
++            resolved = None
+         scan_path = Path(resolved) if resolved else repo_dir
+         load_path = repo_dir if active_cache else scan_path
+         # _apply_format_aware_partial below rewrites per row, so a hybrid repo's gguf row does not taint its safetensors row.
+@@ -861,6 +876,7 @@ def _scan_hf_cache(
+             snapshot_partial_transport = snapshot_partial_transport,
+             snapshot_partial_resumable = snapshot_partial_resumable,
+         )
++        rows = _precision_folder_rows(model_id, repo_dir, rows)
+         # Denoiser-less pipeline (a GGUF's borrowed VAE / encoder): partial so no picker loads it, flagged so the Hub offers no Continue.
+         latest_snapshot = hf_cache_scan.latest_snapshot_dir(repo_dir)
+         if not snapshot_partial and (
+@@ -889,6 +905,48 @@ def _scan_hf_cache(
+     return found
+ 
+ 
++def _precision_folder_rows(
++    model_id: str, repo_dir: Path, rows: List[LocalModelInfo]
++) -> List[LocalModelInfo]:
++    """MLX precision folders and no root checkpoint: the repo loads through a folder, as a GGUF
++    repo through a quant, so it is complete while a folder loads and has no root to train."""
++    from hub.utils.mlx_variants import folder_only_precision_folders, preferred_precision_folder
++
++    folders = folder_only_precision_folders(model_id, repo_dir)
++    if folders is None:
++        return rows
++    folder = folders.get(preferred_precision_folder(folders))
++    partial = folder is None
++    chat = not partial and model_common._local_transformers_can_chat(folder) is not False
++    return [
++        row
++        if row.model_format == "gguf"
++        else row.model_copy(
++            update = {
++                "model_format": "safetensors",
++                "runtime": model_common._runtime_for_format("safetensors"),
++                "artifact_kind": "transformers_model",
++                "inventory_id": _local_inventory_id(row.source, "safetensors", model_id),
++                "partial": partial,
++                # Another cache's copy loads by path: the folder's, not the snapshot root's.
++                **({"load_id": str(folder)} if folder and row.active_cache is False else {}),
++                "capabilities": _capabilities_for_format(
++                    "safetensors", row.source, partial = partial
++                ).model_copy(
++                    update = {
++                        "can_chat": chat,
++                        "requires_variant": not partial,
++                        "can_train": False,
++                        "supports_lora": False,
++                        "train_block_reason": model_common.PRECISION_FOLDERS_TRAIN_BLOCK_REASON,
++                    }
++                ),
++            }
++        )
++        for row in rows
++    ]
++
++
+ def _hosts_artifacts(repo_id: str) -> bool:
+     """``mirror_hosts_artifacts``, False when the family tables are unavailable."""
+     try:
+diff --git a/studio/backend/hub/tests/test_download_to_folder.py b/studio/backend/hub/tests/test_download_to_folder.py
+index 5b428b6f7..2aae75f73 100644
+--- a/studio/backend/hub/tests/test_download_to_folder.py
++++ b/studio/backend/hub/tests/test_download_to_folder.py
+@@ -304,12 +304,21 @@ def test_gguf_update_keeps_the_selected_copy_repo_casing(settings_store, monkeyp
+     assert calls["repo"] == ["org/model"]
+     assert set(seen) == {"org/model"}
+     assert not list((active.hub_cache / "models--Org--Model").iterdir())
++    (quants := active.hub_cache / "models--Org--Model" / "snapshots" / "b").mkdir(parents = True)
++    (quants / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
++    ref = cache_reference(str(snapshot))
++    claim = _start(monkeypatch, _body(update_cache_path = ref))[1]["claim"][0]
++    assert (claim["variant"], claim["hub_cache"]) == (None, str(other.hub_cache))
++    (repo / "blobs").mkdir()
++    (repo / "blobs" / "x.incomplete").write_bytes(b"x")
++    status = downloads.get_model_transport_status_response("Org/Model", "", update_cache_path = ref)
++    assert asyncio.run(status)["has_partial"] is True
+ 
+ 
+ def test_gguf_update_rejects_a_copy_outside_known_caches(settings_store, monkeypatch, tmp_path):
+     unlisted = tmp_path / "unlisted" / "hub" / "models--Org--Model"
+     unlisted.mkdir(parents = True)
+-    with pytest.raises(HTTPException, match = "selected GGUF copy") as exc:
++    with pytest.raises(HTTPException, match = "selected copy") as exc:
+         _start(monkeypatch, _body(gguf_variant = "Q4_K_M", update_cache_path = str(unlisted)))
+     assert exc.value.status_code == 400
+ 
+@@ -353,6 +362,10 @@ def test_managed_account_updates_another_cache_copy_into_the_models_folder(
+             "Org/Model", "Q4_K_M", update_cache_path = str(snapshot)
+         )
+     )
++    (quants := active.hub_cache / "models--Org--Model" / "snapshots" / "a").mkdir(parents = True)
++    (quants / "model-Q4_K_M.GGUF").write_bytes(b"GGUF")
++    with pytest.raises(HTTPException, match = "GGUF quants"):
++        _start(monkeypatch, _body(update_cache_path = str(snapshot)))
+ 
+ 
+ def test_paused_update_in_another_cache_reports_resumable_with_cold_hash_caches(
+diff --git a/studio/backend/hub/utils/inventory_scan.py b/studio/backend/hub/utils/inventory_scan.py
+index f1e894db5..bf5842b78 100644
+--- a/studio/backend/hub/utils/inventory_scan.py
++++ b/studio/backend/hub/utils/inventory_scan.py
+@@ -513,6 +513,35 @@ def resolve_hf_cache_realpath(repo_dir: Path) -> Optional[str]:
+         return None
+ 
+ 
++def main_or_newest_checkpoint(repo_dir: Path, newest: Optional[Path]) -> Optional[Path]:
++    """*newest*, unless both it and refs/main's snapshot hold a whole safetensors checkpoint and *newest* no
++    GGUF quant (which only it may hold): a later fetch into an older revision bumps its mtime, and a
++    row then describes the copy an update left."""
++    main = default_ref_snapshot(repo_dir)
++    if main is None or newest is None:
++        return newest
++
++    def whole(snapshot: Path) -> bool:
++        weights = any(
++            p.suffix == ".safetensors"
++            and _weight_family_kind(p.name) == "base"
++            and not p.name.startswith("._")
++            for p in snapshot.iterdir()
++        )
++        return (
++            weights
++            and (snapshot / "config.json").is_file()
++            and snapshot_holds_a_complete_payload(snapshot, quants = False)
++        )
++
++    try:
++        if main == newest.resolve() or _offered_gguf_quants(newest):
++            return newest
++        return main if whole(main) and whole(newest) else newest
++    except OSError:
++        return newest
++
++
+ def resolve_snapshot_dir_for_scan(
+     repo_type: str,
+     repo_id: str,
+diff --git a/studio/backend/hub/utils/mlx_variants.py b/studio/backend/hub/utils/mlx_variants.py
+index cb457c61d..8e49e54e6 100644
+--- a/studio/backend/hub/utils/mlx_variants.py
++++ b/studio/backend/hub/utils/mlx_variants.py
+@@ -7,11 +7,21 @@ from __future__ import annotations
+ 
+ import os
+ import re
+-from collections.abc import Iterator
++import threading
++import time
++from collections.abc import Callable, Iterator
++from itertools import chain
+ from pathlib import Path
+ from typing import Optional
+ 
+-from hub.utils.snapshot_filters import PRECISION_FOLDER_RE
++from hub.utils.snapshot_filters import (
++    PRECISION_FOLDER_RE,
++    resolve_snapshot_ignore_patterns_for_files,
++    sibling_matches_ignore,
++)
++from loggers import get_logger
++
++logger = get_logger(__name__)
+ 
+ 
+ def looks_like_mlx_repo(model_id: str) -> bool:
+@@ -40,23 +50,230 @@ def cached_precision_snapshots(repo_id: str) -> Iterator[Path]:
+             yield snapshot
+ 
+ 
++def _refs_main_copy_unfinished(
++    repo_id: str, repo_dir: Path, snapshot: Path, folder: Optional[str]
++) -> bool:
++    """A Studio fetch of *folder* (the whole repo for None) that started at this snapshot's commit
++    and has not verified."""
++    from hub.utils.download_manifest import read_manifest, verify_against_disk
++
++    manifest = read_manifest("model", repo_id, folder, hub_cache = repo_dir.parent)
++    return (
++        manifest is not None
++        and manifest.commit_hash == snapshot.name
++        and not verify_against_disk(manifest, snapshot).ok
++    )
++
++
++def _cached_folder_copies(repo_id: str) -> Iterator[tuple[str, Path]]:
++    """Trusted (folder, path) copies, best first and lazily, so a lookup stops at its folder.
++
++    Per cache, the active one first: refs/main's copy, unless a Studio fetch of that folder at
++    the same commit never finished; then the folder ledger, for a folder a later one-folder
++    download left in an older snapshot."""
++    from hub.utils.hf_cache_state import iter_repo_cache_dirs
++    from hub.utils.snapshot_reuse import repo_cache_dir
++    from utils.hf_cache_settings import active_hf_hub_cache
++
++    seen: set[str] = set()
++    active = repo_cache_dir("model", repo_id, active_hf_hub_cache())
++    try:
++        first = [(active, None)] if active.is_dir() else []
++    except OSError:
++        first = []
++    candidates = chain(
++        first,
++        ((main.parent.parent, main) for main in cached_precision_snapshots(repo_id)),
++        ((repo_dir, None) for repo_dir in iter_repo_cache_dirs("model", repo_id)),
++    )
++    for repo_dir, main in candidates:
++        key = os.path.realpath(repo_dir)
++        if key in seen:
++            continue
++        seen.add(key)
++        yield from _repo_dir_copies(repo_id, repo_dir, main)
++
++
++def _repo_dir_copies(
++    repo_id: str,
++    repo_dir: Path,
++    main: Optional[Path] = None,
++) -> Iterator[tuple[str, Path]]:
++    from hub.utils.hf_cache_state import ref_snapshot_dir
++    from hub.utils.precision_ledger import read_ledger, recorded_copy
++
++    main = main or ref_snapshot_dir(repo_dir)
++    if main is not None:
++        yield from admitted_main_folders(repo_id, repo_dir, main).items()
++    for folder, entry in read_ledger(repo_dir).items():
++        path = recorded_copy(repo_dir, folder, entry)
++        if path is not None and is_complete_precision_checkpoint(path):
++            yield folder, path
++
++
++def repo_dir_precision_folders(repo_id: str, repo_dir: Path) -> dict[str, Path]:
++    """The folders one cache's copy of *repo_id* loads, by the rule ``_cached_folder_copies`` uses."""
++    found: dict[str, Path] = {}
++    for folder, path in _repo_dir_copies(repo_id, repo_dir):
++        found.setdefault(folder, path)
++    return found
++
++
++_ROOT_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".npz")
++_NAMED_BITS = {"mxfp4": 4, "nvfp4": 4, "fp8": 8, "fp32": 32, "f32": 32}  # bf16, fp16, f16: 16
++
++
++def _snapshots(repo_dir: Path) -> list[Path]:
++    try:
++        return [path for path in (repo_dir / "snapshots").iterdir() if path.is_dir()]
++    except OSError:
++        return []
++
++
++def _holds_root_checkpoint(snapshot: Path) -> bool:
++    try:
++        names = [child.name for child in snapshot.iterdir() if child.is_file()]
++    except OSError:
++        return False
++    if {"model_index.json", "modular_model_index.json"} & set(names):
++        return True
++    return "config.json" in names and any(n.lower().endswith(_ROOT_WEIGHT_SUFFIXES) for n in names)
++
++
++def folder_only_precision_folders(repo_id: str, repo_dir: Path) -> Optional[dict[str, Path]]:
++    """For one cache's copy holding precision folders and no root checkpoint in any revision, the
++    folders a load opens (empty while none is loadable); None for every other repo."""
++    from hub.utils.precision_ledger import read_ledger
++
++    snapshots = _snapshots(repo_dir)
++    if any(_holds_root_checkpoint(snapshot) for snapshot in snapshots):
++        return None
++    if not read_ledger(repo_dir) and not any(_holds_precision_folders(s) for s in snapshots):
++        return None
++    return repo_dir_precision_folders(repo_id, repo_dir)
++
++
++def _holds_precision_folders(snapshot: Path) -> bool:
++    try:
++        return any(
++            PRECISION_FOLDER_RE.fullmatch(child.name) and (child / "config.json").is_file()
++            for child in snapshot.iterdir()
++        )
++    except OSError:
++        return False
++
++
++def stranded_root_snapshot(repo_id: str, repo_dir: Path) -> Optional[Path]:
++    """The newest complete root checkpoint off refs/main, once a precision-folder download moved
++    refs/main to a snapshot holding none; a bare id loads it, as GGUF loads its newest complete
++    quant snapshot."""
++    from hub.utils.hf_cache_state import ref_snapshot_dir, snapshot_selection_key
++
++    main = ref_snapshot_dir(repo_dir)
++    if main is None or _holds_root_checkpoint(main) or not _holds_precision_folders(main):
++        return None
++    for snapshot in sorted(_snapshots(repo_dir), key = snapshot_selection_key, reverse = True):
++        if (
++            snapshot != main
++            and is_complete_precision_checkpoint(snapshot)
++            and not _refs_main_copy_unfinished(repo_id, repo_dir, snapshot, None)
++        ):
++            return snapshot
++    return None
++
++
++def stranded_root(repo_id: str) -> Optional[Path]:
++    """``stranded_root_snapshot`` in the cache a bare id resolves to."""
++    from utils.utils import hf_cache_snapshot_dir_for_repo
++    try:
++        main = hf_cache_snapshot_dir_for_repo(repo_id)
++        return main and stranded_root_snapshot(repo_id, main.parent.parent)
++    except Exception as exc:  # noqa: BLE001 - an unreadable cache leaves the bare id as it was
++        logger.debug("Could not look for a stranded root checkpoint of %s: %s", repo_id, exc)
++        return None
++
++
++def bare_root_snapshot(repo_id: str) -> Optional[Path]:
++    """The snapshot a bare-id load of a root checkpoint opens."""
++    from utils.utils import hf_cache_snapshot_dir_for_repo
++    return stranded_root(repo_id) or hf_cache_snapshot_dir_for_repo(repo_id)
++
++
++def _bits(folder: str) -> int:
++    name = folder.lower().removeprefix("mlx").lstrip("-_")
++    if match := re.match(r"([0-9]{1,2})[-_]?bit", name):
++        return int(match.group(1))
++    return _NAMED_BITS.get(name, 16)
++
++
++def bare_load_precision_folder(repo_id: str) -> Optional[str]:
++    """The cached folder a bare-id load opens when no cache holds a root checkpoint, as a bare
++    GGUF id opens a cached quant."""
++    from hub.utils.hf_cache_state import iter_repo_cache_dirs
++
++    try:
++        if any(
++            _holds_root_checkpoint(snapshot)
++            for repo_dir in iter_repo_cache_dirs("model", repo_id)
++            for snapshot in _snapshots(repo_dir)
++        ):
++            return None
++        folders = cached_precision_folders(repo_id)
++    except Exception as exc:  # noqa: BLE001 - an unreadable cache leaves the bare id as it was
++        logger.debug("No cached precision folder for %s: %s", repo_id, exc)
++        return None
++    return preferred_precision_folder(folders)
++
++
++def preferred_precision_folder(folders) -> Optional[str]:
++    """4-bit, else the nearest wider, else the nearest narrower: the folder a bare id means."""
++    return min(folders, key = lambda f: (_bits(f) < 4, abs(_bits(f) - 4), f.lower()), default = None)
++
++
++def cached_precision_folders(repo_id: str) -> dict[str, Path]:
++    """Each precision folder's trusted cached copy (see ``_cached_folder_copies``). No network."""
++    found: dict[str, Path] = {}
++    for folder, path in _cached_folder_copies(repo_id):
++        found.setdefault(folder, path)
++    return found
++
++
++def admitted_main_folders(repo_id: str, repo_dir: Path, snapshot: Path) -> dict[str, Path]:
++    """Complete precision folders of *snapshot*, less any a Studio fetch left unfinished there."""
++    try:
++        folders = [p for p in snapshot.iterdir() if PRECISION_FOLDER_RE.fullmatch(p.name)]
++    except OSError:
++        return {}
++    return {
++        path.name: path
++        for path in folders
++        if is_complete_precision_checkpoint(path)
++        and not _refs_main_copy_unfinished(repo_id, repo_dir, snapshot, path.name)
++    }
++
++
+ def cached_precision_folder(repo_id: str, folder: str) -> Optional[Path]:
+     """The cached ``<snapshot>/<folder>`` when it holds a complete checkpoint, else None. No network."""
+     if not is_precision_folder(folder):
+         return None
+-    for snapshot in cached_precision_snapshots(repo_id):
+-        path = snapshot / folder.strip()
+-        if is_complete_precision_checkpoint(path):
++    wanted, folded = folder.strip(), None
++    for name, path in _cached_folder_copies(repo_id):
++        if name == wanted:
+             return path
+-    return None
++        if folded is None and name.lower() == wanted.lower():
++            folded = path
++    return folded
+ 
+ 
+ def _has_config_and_weights(path: Path) -> bool:
+     from utils.paths.path_utils import is_appledouble_metadata
+-    return (path / "config.json").is_file() and any(
+-        weight.is_file() and not is_appledouble_metadata(weight)
+-        for weight in path.glob("*.safetensors")
+-    )
++    try:
++        return (path / "config.json").is_file() and any(
++            weight.is_file() and not is_appledouble_metadata(weight)
++            for weight in path.glob("*.safetensors")
++        )
++    except OSError:
++        return False
+ 
+ 
+ def is_complete_precision_checkpoint(path: Path) -> bool:
+@@ -82,6 +299,7 @@ def precision_folder_config_dir(
+ 
+     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+ 
++    _preserve_main_folders(repo_id)
+     try:
+         config_path = call_with_anonymous_retry(
+             lambda token: hf_hub_download(
+@@ -100,6 +318,168 @@ def precision_folder_config_dir(
+     return Path(config_path).parent
+ 
+ 
++# HF cache blob names: sha256 for LFS files, the git etag (sha1) otherwise.
++_BLOB_NAME_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
++
++
++def _snapshot_relative(name: str) -> bool:
++    """Hub file names are POSIX-relative; anything else must not be joined onto a snapshot."""
++    return (
++        bool(name)
++        and not (set(name) & {"\\", ":", "\x00"})
++        and not name.startswith("/")
++        and ".." not in name.split("/")
++    )
++
++
++def _holds_weights(folder: Path) -> bool:
++    from utils.paths.path_utils import any_not_appledouble_metadata
++    try:
++        return any_not_appledouble_metadata(folder.glob("*.safetensors"))
++    except OSError:
++        return False
++
++
++def weights_stale(
++    snapshot: Path,
++    remote: dict[str, tuple[Optional[str], int]],
++    *,
++    local_hashes: Optional[Callable[[], dict[str, str]]] = None,
++    missing_is_update: bool = True,
++) -> bool:
++    """Whether a Hub weight file (snapshot-relative name -> hash, size) is missing from *snapshot*
++    or holds other bytes. A copy with no blob name is judged by *local_hashes* (its commit's Hub
++    hashes); failing those, by size, which misses an equal-size requant rather than showing a phantom
++    update. A file with no known hash is skipped."""
++    for name, (sha, size) in remote.items():
++        if not sha or not _snapshot_relative(name) or name.rpartition("/")[2].startswith("._"):
++            continue
++        local = snapshot / name
++        try:
++            local_size = local.stat().st_size
++            # One hop: a repo blob may itself link to a shared Xet blob named by its Xet hash.
++            blob = Path(os.readlink(local)) if local.is_symlink() else None
++        except FileNotFoundError:
++            if missing_is_update:
++                return True
++            continue
++        except OSError:
++            continue
++        if blob is not None and blob.parent.name == "blobs" and _BLOB_NAME_RE.fullmatch(blob.name):
++            local_sha: Optional[str] = blob.name
++        else:
++            local_sha = local_hashes().get(name) if local_hashes is not None else None
++        if local_sha:
++            if local_sha != sha:
++                return True
++        elif size and local_size != size:
++            return True
++    return False
++
++
++def commit_hashes(
++    repo_id: str,
++    snapshot: Path,
++    hf_token,
++    prefix: str = "",
++) -> Optional[Callable[[], dict[str, str]]]:
++    """The Hub hashes of the commit *snapshot* is named for, under *prefix* and with it stripped,
++    fetched on first use: what a copy without blob symlinks holds."""
++    if not _BLOB_NAME_RE.fullmatch(snapshot.name):
++        return None
++
++    def hashes() -> dict[str, str]:
++        from hub.services.models.gguf_variants import _snapshot_file_hashes
++        every = _snapshot_file_hashes(repo_id, snapshot.name, hf_token)  # cached per commit
++        return {n[len(prefix) :]: s for n, s in every.items() if n.startswith(prefix)}
++
++    return hashes
++
++
++_HUB_SIBLINGS: dict[tuple[str, str, str], tuple[list, float]] = {}
++_HUB_SIBLINGS_LOCK = threading.Lock()
++_HUB_SIBLINGS_TTL = 60.0
++
++
++def _hub_siblings(repo_id: str, hf_token) -> list:
++    """The Hub's ``main`` file list with hashes, cached for a minute like the GGUF variant plans."""
++    from huggingface_hub import HfApi
++
++    from hub.utils.hf_tokens import call_with_anonymous_retry
++    from hub.utils.inventory_scan import token_fingerprint
++
++    key = (os.environ.get("HF_ENDPOINT", ""), repo_id.lower(), token_fingerprint(hf_token))
++    with _HUB_SIBLINGS_LOCK:
++        hit = _HUB_SIBLINGS.get(key)
++    if hit is not None and time.monotonic() - hit[1] < _HUB_SIBLINGS_TTL:
++        return hit[0]
++    info = call_with_anonymous_retry(
++        lambda token: HfApi(token = token).model_info(repo_id, files_metadata = True, timeout = 5.0),
++        hf_token,
++    )
++    siblings = list(info.siblings or ())
++    with _HUB_SIBLINGS_LOCK:
++        if len(_HUB_SIBLINGS) >= 256:
++            _HUB_SIBLINGS.clear()
++        _HUB_SIBLINGS[key] = (siblings, time.monotonic())
++    return siblings
++
++
++def root_checkpoint_update_available(
++    repo_id: str,
++    hf_token,
++    snapshot: Optional[Path] = None,
++) -> Optional[bool]:
++    """Whether the cached root checkpoint a load opens differs from the Hub's ``main``: *snapshot*
++    when the row pins one, else what the bare repo id resolves to. False offline or uncached; None
++    when the Hub cannot answer, so a caller does not take a timeout for "no update"."""
++    from utils.utils import hf_env_offline
++
++    snapshot = snapshot or bare_root_snapshot(repo_id)
++    if snapshot is None or not _has_config_and_weights(snapshot) or hf_env_offline():
++        return False
++    from hub.services.models.gguf_variants import hf_upstream_siblings
++    from hub.utils.gguf_plan import sibling_sha256
++
++    def root_weights(siblings: list) -> dict[str, tuple[Optional[str], int]]:
++        # Only what a download fetches. A nested file (a drafter) counts only beside cached weights:
++        # mlx-lm's own fetch takes a drafter folder's JSON but not its weights.
++        skipped = resolve_snapshot_ignore_patterns_for_files(s.rfilename for s in siblings)
++        return {
++            s.rfilename: (sibling_sha256(s), s.size if isinstance(s.size, int) else 0)
++            for s in siblings
++            if s.rfilename.lower().endswith(".safetensors")
++            and not sibling_matches_ignore(s.rfilename, skipped)
++            and _snapshot_relative(s.rfilename)
++            and ("/" not in s.rfilename or _holds_weights((snapshot / s.rfilename).parent))
++        }
++
++    try:
++        siblings = _hub_siblings(repo_id, hf_token)
++    except Exception:  # noqa: BLE001
++        return None
++    local = commit_hashes(repo_id, snapshot, hf_token)
++    if weights_stale(snapshot, root_weights(siblings), local_hashes = local):
++        return True
++    # Under ModelScope, Hugging Face's own hashes catch an update the mirror has not taken yet.
++    upstream = hf_upstream_siblings(repo_id)
++    return bool(upstream) and weights_stale(
++        snapshot, root_weights(upstream), local_hashes = local, missing_is_update = False
++    )
++
++
++def _preserve_main_folders(repo_id: str) -> None:
++    """An unpinned Hub call moves refs/main: keep the folders it holds now reachable first."""
++    from hub.utils.precision_ledger import preserve_main_folders
++    from hub.utils.snapshot_reuse import repo_cache_dir
++    from utils.hf_cache_settings import active_hf_hub_cache
++
++    try:
++        preserve_main_folders(repo_cache_dir("model", repo_id, active_hf_hub_cache()), repo_id)
++    except Exception as exc:  # noqa: BLE001 - readers fall back to refs/main, as before the ledger
++        logger.warning("Could not record cached precision folders of %s: %s", repo_id, exc)
++
++
+ def download_precision_folder(repo_id: str, folder: str, hf_token: Optional[str]) -> str:
+     cached = cached_precision_folder(repo_id, folder)
+     if cached is not None:
+@@ -109,6 +489,7 @@ def download_precision_folder(repo_id: str, folder: str, hf_token: Optional[str]
+     from hub.utils.hf_tokens import call_with_anonymous_retry
+     from utils.hf_cache_settings import active_hf_hub_cache
+ 
++    _preserve_main_folders(repo_id)
+     snapshot = call_with_anonymous_retry(
+         lambda token: snapshot_download(
+             repo_id,
+@@ -119,7 +500,11 @@ def download_precision_folder(repo_id: str, folder: str, hf_token: Optional[str]
+         hf_token,
+     )
+     path = os.path.join(snapshot, folder)
+-    # Offline, snapshot_download hands back whatever the cache holds, even a config.json alone.
+-    if not _has_config_and_weights(Path(path)):
++    # Unreachable, snapshot_download hands back whatever the cache holds, even a config.json alone
++    # or a copy a Studio fetch left unfinished.
++    snapshot = Path(snapshot)
++    if not _has_config_and_weights(Path(path)) or _refs_main_copy_unfinished(
++        repo_id, snapshot.parent.parent, snapshot, folder.strip()
++    ):
+         raise FileNotFoundError(f"{repo_id} has no checkpoint in its '{folder}' folder.")
+     return path
+diff --git a/studio/backend/hub/utils/precision_ledger.py b/studio/backend/hub/utils/precision_ledger.py
+new file mode 100644
+index 000000000..f9cb6f222
+--- /dev/null
++++ b/studio/backend/hub/utils/precision_ledger.py
+@@ -0,0 +1,202 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Which snapshot holds each verified MLX precision folder in one Hub cache.
++
++A one-folder download publishes a snapshot that holds only that folder, so a sibling folder
++fetched earlier stays in an older snapshot. Directory age cannot tell a finished copy from an
++interrupted one there, so a folder is admitted off ``refs/main`` only when it is recorded here:
++by the job that verified it, or as it stood when a later publication moved ``refs/main`` off it."""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import uuid
++from pathlib import Path
++from typing import Iterable, Optional
++
++LEDGER_NAME = "studio-folders.json"
++_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
++
++
++def ledger_path(repo_dir: Path) -> Path:
++    # Beside refs/main's publication journal: scan_cache_dir skips .locks, and so does inventory.
++    return repo_dir.parent / ".locks" / repo_dir.name / LEDGER_NAME
++
++
++def _valid_entry(folder: str, entry) -> bool:
++    from hub.utils.download_manifest import expected_path_is_safe
++    from hub.utils.mlx_variants import is_precision_folder
++
++    if not is_precision_folder(folder) or folder != folder.strip() or not isinstance(entry, dict):
++        return False
++    files, sequence = entry.get("files"), entry.get("sequence")
++    return (
++        isinstance(entry.get("commit"), str)
++        and _COMMIT_SHA.fullmatch(entry["commit"]) is not None
++        and type(sequence) is int
++        and sequence >= 0
++        and isinstance(files, list)
++        and bool(files)
++        and all(
++            isinstance(f, list)
++            and len(f) == 3
++            and isinstance(f[0], str)
++            and f[0].startswith(f"{folder}/")
++            and expected_path_is_safe(f[0])
++            and type(f[1]) is int
++            and f[1] >= 0
++            and (f[2] is None or isinstance(f[2], str))
++            for f in files
++        )
++    )
++
++
++def read_ledger(repo_dir: Path) -> dict[str, dict]:
++    """Valid entries only; an unreadable ledger reads as empty, which falls back to refs/main."""
++    try:
++        data = json.loads(ledger_path(repo_dir).read_text(encoding = "utf-8"))
++    except (OSError, ValueError):
++        return {}
++    if not isinstance(data, dict):
++        return {}
++    return {folder: entry for folder, entry in data.items() if _valid_entry(folder, entry)}
++
++
++def folder_files(expected_files: Iterable) -> dict[str, list[list]]:
++    """Each precision folder among a job's verified files, as ``[path, size, sha256]`` rows."""
++    from hub.utils.snapshot_filters import precision_variant_subfolders
++
++    by_path = {f.path: f for f in expected_files}
++    return {
++        folder: [[name, int(by_path[name].size), by_path[name].sha256] for name in sorted(names)]
++        for folder, names in precision_variant_subfolders(by_path).items()
++    }
++
++
++def recorded_copy(repo_dir: Path, folder: str, entry: dict) -> Optional[Path]:
++    """The recorded folder when every recorded file is still on disk at its size."""
++    from hub.utils.download_manifest import ExpectedFile, Manifest, verify_against_disk
++
++    snapshot = repo_dir / "snapshots" / entry["commit"]
++    files = tuple(ExpectedFile(path, size, sha) for path, size, sha in entry["files"])
++    manifest = Manifest(
++        repo_type = "model", repo_id = "", variant = None, started_at = "", expected_files = files
++    )
++    if not verify_against_disk(manifest, snapshot).ok:
++        return None
++    return snapshot / folder
++
++
++def record_verified_folders(
++    repo_dir: Path,
++    commit: str,
++    sequence: int,
++    expected_files: Iterable,
++    *,
++    next_sequence: Optional[int] = None,
++    previous: Optional[str] = None,
++    repo_id: Optional[str] = None,
++) -> None:
++    """Record the folders one verified job fetched at ``commit``. The caller holds the repo's
++    ``studio-main.lock``; the latest-started job (highest ``sequence``) owns each folder.
++
++    When this publication moves ``refs/main`` off ``previous``, each folder readers admitted
++    there a moment ago is recorded as it is on disk (see ``_bootstrap``), so it stays readable."""
++    from hub.utils.mlx_variants import is_complete_precision_checkpoint
++
++    if not _COMMIT_SHA.fullmatch(commit or ""):
++        return
++    ledger = read_ledger(repo_dir)
++    recorded = set()
++    for folder, files in folder_files(expected_files).items():
++        # A Hub folder short of a shard verifies against its own plan but cannot load.
++        if not is_complete_precision_checkpoint(repo_dir / "snapshots" / commit / folder):
++            continue
++        current = ledger.get(folder)
++        # An entry from an earlier journal can carry a sequence this one has not reached.
++        if (
++            current is None
++            or current["sequence"] <= sequence
++            or (next_sequence is not None and current["sequence"] >= next_sequence)
++        ):
++            ledger[folder] = {"commit": commit, "sequence": sequence, "files": files}
++            recorded.add(folder)
++    changed = bool(recorded)
++    if previous and _COMMIT_SHA.fullmatch(previous) and repo_id:
++        changed = _bootstrap(ledger, repo_dir, previous, repo_id, skip = recorded) or changed
++    if changed:
++        _write_ledger(repo_dir, ledger)
++
++
++def _bootstrap(
++    ledger: dict,
++    repo_dir: Path,
++    previous: str,
++    repo_id: str,
++    skip = (),
++) -> bool:
++    """Record, as it stands, each folder readers admit at ``previous``: readers rank refs/main's copy
++    above an older entry, so the entry follows it (keeping its sequence for job ordering)."""
++    from hub.utils.mlx_variants import admitted_main_folders
++    from utils.paths.path_utils import is_appledouble_metadata
++
++    changed = False
++    old = repo_dir / "snapshots" / previous
++    for folder, path in admitted_main_folders(repo_id, repo_dir, old).items():
++        current = ledger.get(folder)
++        if folder in skip or (
++            current is not None
++            and current["commit"] == previous
++            and recorded_copy(repo_dir, folder, current) is not None
++        ):
++            continue
++        try:
++            files = sorted(
++                [f"{folder}/{child.name}", child.stat().st_size, None]
++                for child in path.iterdir()
++                if child.is_file() and not is_appledouble_metadata(child)
++            )
++        except OSError:
++            continue
++        sequence = current["sequence"] if current is not None else 0
++        ledger[folder] = {"commit": previous, "sequence": sequence, "files": files}
++        changed = True
++    return changed
++
++
++def preserve_main_folders(repo_dir: Path, repo_id: str) -> None:
++    """Before a move of ``refs/main`` outside the publication journal (a load-time fetch),
++    record the folders readers admit there so they stay readable once it moves."""
++    from huggingface_hub.utils import WeakFileLock
++
++    ref = repo_dir / "refs" / "main"
++    try:
++        if not _COMMIT_SHA.fullmatch(ref.read_text(encoding = "utf-8").strip()):
++            return
++    except (OSError, UnicodeError):
++        return
++    lock_dir = repo_dir.parent / ".locks" / repo_dir.name
++    lock_dir.mkdir(parents = True, exist_ok = True)
++    with WeakFileLock(lock_dir / "studio-main.lock"):
++        try:
++            previous = ref.read_text(encoding = "utf-8").strip()
++        except (OSError, UnicodeError):
++            return
++        ledger = read_ledger(repo_dir)
++        if _COMMIT_SHA.fullmatch(previous) and _bootstrap(ledger, repo_dir, previous, repo_id):
++            _write_ledger(repo_dir, ledger)
++
++
++def _write_ledger(repo_dir: Path, ledger: dict) -> None:
++    path = ledger_path(repo_dir)
++    path.parent.mkdir(parents = True, exist_ok = True)
++    tmp = path.parent / f".{LEDGER_NAME}.{uuid.uuid4().hex}.tmp"
++    try:
++        tmp.write_text(json.dumps(ledger, sort_keys = True), encoding = "utf-8")
++        os.replace(tmp, path)
++    except BaseException:
++        tmp.unlink(missing_ok = True)
++        raise
+diff --git a/studio/backend/hub/workers/hf_download.py b/studio/backend/hub/workers/hf_download.py
+index 0e23bd526..85764ba88 100644
+--- a/studio/backend/hub/workers/hf_download.py
++++ b/studio/backend/hub/workers/hf_download.py
+@@ -479,8 +479,11 @@ def _update_main_ref(
+     verified: bool = False,
+     on_publish = None,
+     owner: str | None = None,
++    expected_files = (),
++    repo_id: str | None = None,
++    records_folders: bool = False,
+ ) -> int | None:
+-    """Persist one decision under the lock; no network, transfer or verification here."""
++    """Persist one decision under the lock; no network or transfer here."""
+     from huggingface_hub.utils import WeakFileLock
+ 
+     lock_dir = repo_dir.parent / ".locks" / repo_dir.name
+@@ -493,12 +496,30 @@ def _update_main_ref(
+             _load_main_ref_state(state_path, previous),
+             lambda attempt_owner: _main_ref_owner_is_alive(lock_dir, attempt_owner),
+         )
++        attempt = None
+         if commit is not None:
+             if owner is None:
+                 raise ValueError("refs/main attempt requires a live owner")
+             state, sequence = _start_main_ref(before, commit, owner)
+         else:
++            attempt = dict(before.attempts).get(sequence)
+             state = _finish_main_ref(before, sequence, verified)
++        if verified and attempt is not None:
++            # Before refs/main moves, so no crash leaves an older folder with no way back.
++            try:
++                from hub.utils.precision_ledger import record_verified_folders
++                record_verified_folders(
++                    repo_dir,
++                    attempt,
++                    sequence,
++                    expected_files if records_folders else (),
++                    next_sequence = state.next_sequence,
++                    previous = previous if previous != state.published_commit else None,
++                    repo_id = repo_id,
++                )
++            except Exception as e:
++                # Readers then fall back to refs/main alone, as before the ledger.
++                print(f"Could not record verified precision folders ({e})", file = sys.stderr)
+         try:
+             _write_ref(state_path, json.dumps(asdict(state)))
+             if verified and previous != state.published_commit:
+@@ -527,6 +548,7 @@ def _pinned_snapshot_download(
+     expected_files = (),
+     verify = None,
+     on_publish = None,
++    records_folders: bool = False,
+     **kwargs,
+ ):
+     """Transfer and verify outside the lock; publish and reclaim under it."""
+@@ -566,7 +588,26 @@ def _pinned_snapshot_download(
+         except BaseException:
+             _update_main_ref(repo_dir, sequence = sequence)
+             raise
+-        _update_main_ref(repo_dir, sequence = sequence, verified = True, on_publish = on_publish)
++        if records_folders and not expected_files:
++            # No plan: verify only checked what was on disk, so record what readers would admit.
++            from hub.utils.download_manifest import expected_files_from_snapshot_dir
++            from hub.utils.mlx_variants import admitted_main_folders
++
++            admitted = admitted_main_folders(repo_id, repo_dir, Path(path))
++            expected_files = [
++                f
++                for f in expected_files_from_snapshot_dir(Path(path))
++                if f.path.partition("/")[0] in admitted
++            ]
++        _update_main_ref(
++            repo_dir,
++            sequence = sequence,
++            verified = True,
++            on_publish = on_publish,
++            expected_files = expected_files,
++            repo_id = repo_id,
++            records_folders = records_folders,
++        )
+         return path
+     finally:
+         owner_lock.release()
+@@ -1023,7 +1064,13 @@ def _download_snapshot(
+         if manifest is not None and manifest.metadata_derived:
+             commit = download_manifest.normalized_commit_hash(manifest.commit_hash)
+ 
+-    purged = prepare_cache_for_transport("model", repo_id, mode)
++    # A paused download of one folder or quant keeps its partials once this job knows its own plan;
++    # without metadata it fetches whatever the ignore patterns let through, folders included.
++    own = {f.sha256 for f in expected_files if f.sha256}
++    others = _variant_blob_hashes(repo_id) - own if info is not None else frozenset()
++    purged = prepare_cache_for_transport(
++        "model", repo_id, mode, protected_blob_hashes = _protected_blob_hashes() | others
++    )
+     if purged:
+         print(
+             f"Purged {purged} untrusted partial blob(s) for {repo_id} "
+@@ -1058,6 +1105,9 @@ def _download_snapshot(
+         commit,
+         expected_files = expected_files,
+         verify = verify,
++        # A repo with no root checkpoint fetches its precision folders whole.
++        records_folders = True,
++        on_publish = _reclaim_replaced_mlx_root(repo_id),
+         repo_id = repo_id,
+         token = _hf_token_arg(hf_token),
+         ignore_patterns = ignore_patterns,
+@@ -1084,6 +1134,97 @@ def _gguf_variant_target_plan(
+     return resolve_variant_plan(info.siblings, variant, repo_id)
+ 
+ 
++def _variant_reclaimer(repo_id: str, variant: str, plan, hf_token: str | None):
++    """A verified variant update's ``on_publish``: the superseded quant, or MLX precision folder."""
++    from hub.utils.mlx_variants import is_precision_folder
++
++    # BF16 or FP8 also names a GGUF quant; only a folder of non-GGUF files is a precision folder.
++    mlx_folder = is_precision_folder(variant) and not any(
++        name.lower().endswith(".gguf") for name in plan.target_filenames
++    )
++
++    def reclaim(state: _MainRefState) -> None:
++        try:
++            from hub.services.models.deletion import reclaim_replaced_gguf_variant
++            from hub.utils.snapshot_reuse import repo_cache_dir
++
++            if mlx_folder:
++                # The ledger and the snapshots keep the Hub's spelling; the request may be lowercased.
++                folder = plan.target_filenames[0].split("/", 1)[0]
++                _reclaim_mlx_copies(repo_id, folder, state)
++                return
++            reclaim_replaced_gguf_variant(
++                repo_id,
++                variant,
++                plan.main_hashes,
++                hf_token,
++                hub_cache = repo_cache_dir("model", repo_id).parent,
++                protected_revisions = frozenset(
++                    [state.published_commit, *(sha for _, sha in state.attempts)]
++                ),
++                published_revision = state.published_commit,
++            )
++        except Exception as e:
++            print(
++                f"Verified update for {repo_id} [{variant}], but stale-cache "
++                f"reclaim failed ({type(e).__name__}: {e})",
++                file = sys.stderr,
++            )
++
++    return reclaim
++
++
++def _variant_blob_hashes(repo_id: str) -> frozenset[str]:
++    from hub.utils import download_manifest
++
++    hashes = set()
++    for variant, _path in download_manifest.iter_variant_manifests("model", repo_id):
++        manifest = download_manifest.read_manifest("model", repo_id, variant)
++        hashes.update(f.sha256 for f in (manifest.expected_files if manifest else ()) if f.sha256)
++    return frozenset(hashes)
++
++
++def _reclaim_replaced_mlx_root(repo_id: str):
++    """An MLX whole-repo update's ``on_publish``: the older root checkpoint, and the older copies of
++    each folder this publication verified, as a quant update's."""
++    from hub.utils.mlx_variants import looks_like_mlx_repo
++
++    if not looks_like_mlx_repo(repo_id):
++        return None
++
++    def reclaim(state: _MainRefState) -> None:
++        from hub.utils.precision_ledger import read_ledger
++        from hub.utils.snapshot_reuse import repo_cache_dir
++        try:
++            ledger = read_ledger(repo_cache_dir("model", repo_id))
++            # The folders this publication verified are superseded elsewhere too.
++            for folder in [
++                None,
++                *(f for f, e in ledger.items() if e["commit"] == state.published_commit),
++            ]:
++                _reclaim_mlx_copies(repo_id, folder, state)
++        except Exception as e:
++            print(
++                f"Verified update for {repo_id}, but stale-cache reclaim failed "
++                f"({type(e).__name__}: {e})",
++                file = sys.stderr,
++            )
++
++    return reclaim
++
++
++def _reclaim_mlx_copies(repo_id: str, folder: str | None, state: _MainRefState) -> None:
++    from hub.services.models.deletion import reclaim_replaced_mlx_copies
++    from hub.utils.snapshot_reuse import repo_cache_dir
++    reclaim_replaced_mlx_copies(
++        repo_id,
++        folder,
++        hub_cache = repo_cache_dir("model", repo_id).parent,
++        published_revision = state.published_commit,
++        protected_revisions = frozenset(sha for _, sha in state.attempts),
++    )
++
++
+ def _download_gguf_variant(
+     repo_id: str,
+     variant: str,
+@@ -1215,34 +1356,14 @@ def _download_gguf_variant(
+         else _reuse_unchanged_files("model", repo_id, commit, expected_files, hf_token)
+     )
+     _preflight_disk_space("model", repo_id, to_download, commit)
+-
+-    def reclaim(state: _MainRefState) -> None:
+-        try:
+-            from hub.services.models.deletion import reclaim_replaced_gguf_variant
+-            from hub.utils.snapshot_reuse import repo_cache_dir
+-            reclaim_replaced_gguf_variant(
+-                repo_id,
+-                variant,
+-                plan.main_hashes,
+-                hf_token,
+-                hub_cache = repo_cache_dir("model", repo_id).parent,
+-                protected_revisions = frozenset(
+-                    [state.published_commit, *(sha for _, sha in state.attempts)]
+-                ),
+-                published_revision = state.published_commit,
+-            )
+-        except Exception as e:
+-            print(
+-                f"Verified GGUF update for {repo_id} [{variant}], but stale-cache "
+-                f"reclaim failed ({type(e).__name__}: {e})",
+-                file = sys.stderr,
+-            )
++    from hub.utils.mlx_variants import is_precision_folder
+ 
+     snapshot_path = _pinned_snapshot_download(
+         snapshot_download,
+         commit,
+         expected_files = expected_files,
+-        on_publish = reclaim,
++        on_publish = _variant_reclaimer(repo_id, variant, plan, hf_token),
++        records_folders = is_precision_folder(variant),
+         repo_id = repo_id,
+         token = _hf_token_arg(hf_token),
+         allow_patterns = targets,
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index a3e859869..6841fbb3f 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -17671,15 +17671,20 @@ def _mlx_estimate_available() -> bool:
+         return False
+ 
+ 
+-def _the_revision_that_loads(snapshots: list) -> list:
+-    """Just the revision `main` names, where it names one that is here."""
++def _the_revision_that_loads(snapshots: list, repo_id: str) -> list:
++    """Just the revision `main` names, where it names one that is here, then the root checkpoint
++    a precision-folder download left behind it."""
+     from hub.utils.hf_cache_state import ref_snapshot_dir
++    from hub.utils.mlx_variants import stranded_root_snapshot
+ 
+     paths = [Path(snapshot) for snapshot in snapshots]
+     if not paths:
+         return paths
+     pinned = ref_snapshot_dir(paths[0].parent.parent)
+-    return [pinned] if pinned is not None else paths
++    if pinned is None:
++        return paths
++    stranded = stranded_root_snapshot(repo_id, pinned.parent.parent)
++    return [pinned] if stranded is None else [pinned, stranded]
+ 
+ 
+ def _local_mlx_model_dir(config: ModelConfig) -> Optional[str]:
+@@ -17752,6 +17757,11 @@ def _local_mlx_model_dir(config: ModelConfig) -> Optional[str]:
+     names = [_mlx_load_identifier(str(identifier))]
+     if "/" not in names[0]:
+         names.append(f"unsloth/{names[0]}")
++    if folder:
++        # The copy a load opens, which can sit in an older snapshot than refs/main.
++        from hub.utils.mlx_variants import cached_precision_folder
++        copies = (cached_precision_folder(name, folder) for name in names)
++        return next((str(c) for c in copies if c is not None and _usable(c)), None)
+     try:
+         from utils.models.model_config import _iter_hf_cache_snapshots
+         roots = _estimate_hf_cache_roots()
+@@ -17763,12 +17773,21 @@ def _local_mlx_model_dir(config: ModelConfig) -> Optional[str]:
+                 snapshots = _iter_hf_cache_snapshots(name, cache_dir = root)
+             except Exception:
+                 continue
+-            for snapshot in _the_revision_that_loads(list(snapshots)):
++            for snapshot in _the_revision_that_loads(list(snapshots), name):
+                 if found := _pick(snapshot):
+                     return found
+     return None
+ 
+ 
++def _opens_resident_folder(request, model_identifier: str, resident: Optional[str]) -> bool:
++    """Whether the request opens the resident folder; a bare id opens the one it resolves to."""
++    named = (request.gguf_variant or "").strip()
++    if not named and resident:
++        from hub.utils.mlx_variants import bare_load_precision_folder
++        named = bare_load_precision_folder(model_identifier) or ""
++    return named == str(resident or "")
++
++
+ def _mlx_load_identifier(identifier: str) -> str:
+     """The repository the MLX load would actually open, not the one selected."""
+     try:
+@@ -22051,10 +22070,10 @@ async def _load_model_impl(
+                 and (backend.models.get(backend.active_model_name) or {}).get("engine", "auto")
+                 == request.engine
+                 # Folder names are case-sensitive, so 6-BIT is not the resident 6-bit/.
+-                and (request.gguf_variant or "").strip()
+-                == str(
+-                    (backend.models.get(backend.active_model_name) or {}).get("precision_folder")
+-                    or ""
++                and _opens_resident_folder(
++                    request,
++                    model_identifier,
++                    (backend.models.get(backend.active_model_name) or {}).get("precision_folder"),
+                 )
+                 and _mlx_runtime_settings_match(backend, request)
+                 and _non_gguf_runtime_settings_match(backend, request)
+diff --git a/studio/backend/tests/test_cache_inventory_path_boundary.py b/studio/backend/tests/test_cache_inventory_path_boundary.py
+index 50ab24023..4e34f3609 100644
+--- a/studio/backend/tests/test_cache_inventory_path_boundary.py
++++ b/studio/backend/tests/test_cache_inventory_path_boundary.py
+@@ -502,6 +502,7 @@ def test_download_progress_hides_the_cache_dir_it_measured(
+ _ROUTES_WITHOUT_HOST_PATHS = {
+     "remove_scan_folder_endpoint": "status and id only",
+     "get_gguf_variants": "filenames and quant labels, no directory",
++    "get_checkpoint_update": "the repo id and a boolean",
+     "is_sdxl_checkpoint": "a boolean; repo_id must be a Hub id",
+     "download_model": "job id and status",
+     "cancel_download_model": "job id and status",
+diff --git a/studio/backend/tests/test_gguf_update_hf_hash.py b/studio/backend/tests/test_gguf_update_hf_hash.py
+index d90cb080e..a4eae932c 100644
+--- a/studio/backend/tests/test_gguf_update_hf_hash.py
++++ b/studio/backend/tests/test_gguf_update_hf_hash.py
+@@ -39,7 +39,7 @@ def hub(monkeypatch):
+     monkeypatch.setattr(hub_settings, "hugging_face_endpoint", lambda: hub.endpoint)
+     monkeypatch.setattr(GV, "time", SimpleNamespace(monotonic = lambda: hub.now))
+     monkeypatch.setattr(GV, "_HF_UPDATE_COOLDOWNS", {})
+-    monkeypatch.setattr(GV, "_HF_UPDATE_REQUIREMENTS", OrderedDict())
++    monkeypatch.setattr(GV, "_HF_UPSTREAM_SIBLINGS", OrderedDict())
+     monkeypatch.setattr(GV, "_VARIANT_REQUIREMENT_CACHE", OrderedDict())
+     monkeypatch.setattr(GV, "_VARIANT_REQUIREMENT_LAST_KNOWN", OrderedDict())
+     return hub
+diff --git a/studio/backend/tests/test_mlx_inference_backend.py b/studio/backend/tests/test_mlx_inference_backend.py
+index 400a7b7d5..60d8b75ef 100644
+--- a/studio/backend/tests/test_mlx_inference_backend.py
++++ b/studio/backend/tests/test_mlx_inference_backend.py
+@@ -1257,6 +1257,19 @@ def test_mlx_inference_text_load_forwards_studio_settings(monkeypatch):
+     assert backend.models["fake/text"]["base_model"] is None
+ 
+ 
++def test_a_bare_load_opens_the_root_a_precision_folder_download_left_behind(monkeypatch, tmp_path):
++    from core.inference.mlx_inference import MLXInferenceBackend
++
++    _install_fake_mlx(monkeypatch)
++    calls = []
++    _install_fake_fast_mlx(monkeypatch, calls)
++    config = SimpleNamespace(
++        identifier = "fake/text", config_dir = str(tmp_path), is_vision = False, is_lora = False
++    )
++    assert MLXInferenceBackend().load_model(config)
++    assert calls[0][0] == (str(tmp_path),)
++
++
+ def test_the_mlx_lm_retry_resolves_saved_dtype_from_its_own_shards(monkeypatch, tmp_path):
+     import json
+     from core.inference import mlx_inference as mi
+diff --git a/studio/backend/tests/test_mlx_precision_variants.py b/studio/backend/tests/test_mlx_precision_variants.py
+index 838526058..11c19a1f8 100644
+--- a/studio/backend/tests/test_mlx_precision_variants.py
++++ b/studio/backend/tests/test_mlx_precision_variants.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import os
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
+@@ -229,6 +230,7 @@ def test_gguf_listing_is_answered_without_asking_for_mlx_folders(monkeypatch):
+ 
+ def test_download_fetches_only_the_picked_folder(monkeypatch, tmp_path):
+     from hub.utils import mlx_variants
++    from hub.utils.download_manifest import ExpectedFile, write_manifest
+ 
+     snapshot = tmp_path / "snapshots" / "abc"
+     calls = []
+@@ -248,12 +250,18 @@ def test_download_fetches_only_the_picked_folder(monkeypatch, tmp_path):
+ 
+     monkeypatch.setattr(mlx_variants, "cached_precision_folder", lambda repo, folder: None)
+     monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot_download)
++    monkeypatch.setenv("HF_HUB_OFFLINE", "1")  # offline, a fetch still loads an index-less copy
+     path = mlx_variants.download_precision_folder(_REPO, "6-bit", None)
+     assert path == str(snapshot / "6-bit")
+     assert calls == [(_REPO, ["6-bit/*"])]
+     for shard in (snapshot / "6-bit").glob("*.safetensors"):
+         shard.unlink()
+     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **k: str(snapshot))
++    with pytest.raises(FileNotFoundError):
++        mlx_variants.download_precision_folder(_REPO, "6-bit", None)
++    meta = dict(hub_cache = tmp_path.parent, commit_hash = "abc", metadata_derived = True)
++    write_manifest("model", _REPO, "6-bit", [ExpectedFile("6-bit/tokenizer.json", 9)], **meta)
++    monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot_download)
+     with pytest.raises(FileNotFoundError):
+         mlx_variants.download_precision_folder(_REPO, "6-bit", None)
+ 
+@@ -261,7 +269,7 @@ def test_download_fetches_only_the_picked_folder(monkeypatch, tmp_path):
+         mlx_variants, "cached_precision_folder", lambda repo, folder: snapshot / folder
+     )
+     assert mlx_variants.download_precision_folder(_REPO, "6-bit", None) == str(snapshot / "6-bit")
+-    assert len(calls) == 1
++    assert len(calls) == 2
+ 
+ 
+ def test_cached_precision_folder_needs_every_shard(monkeypatch, tmp_path):
+@@ -390,6 +398,105 @@ def test_a_downloaded_precision_folder_loads_offline(monkeypatch, tmp_path):
+     assert download_precision_folder(_REPO, "6-bit", None) == str(folder)
+ 
+ 
++@pytest.mark.parametrize("cached", ["folder", "embedding", "stray", "unfinished", "root"])
++def test_a_repo_of_precision_folders_lists_and_loads_as_a_folder(monkeypatch, tmp_path, cached):
++    from huggingface_hub import scan_cache_dir
++
++    from hub.services.models import cache_inventory, local_inventory
++    from hub.utils.download_manifest import ExpectedFile, write_manifest
++    from utils.models import model_config
++
++    folder = _cached_repo(monkeypatch, tmp_path, _REPO, "6-bit")
++    hub, sha = tmp_path / "hub", "a" * 40
++    root, siblings = folder.parents[1] / ("0" * 40), [folder.parent / n for n in ("3bit", "mxfp4")]
++    extra = {"root": [root], "folder": siblings, "stray": siblings[:1]}
++    for path in (folder, *extra.get(cached, [])):
++        path.mkdir(parents = True, exist_ok = True)
++        (path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
++        (path / "model.safetensors").write_bytes(b"x")
++    if cached == "root":  # a whole-repo vision download at an older commit, then a folder download
++        (root / "config.json").write_text(
++            json.dumps({"model_type": "qwen2_5_vl", "vision_config": {}})
++        )
++        os.utime(root, (0, 0))
++        files = [
++            ExpectedFile(n, (root / n).stat().st_size) for n in ("config.json", "model.safetensors")
++        ]
++        write_manifest(
++            "model", _REPO, None, files, hub_cache = hub, commit_hash = root.name, metadata_derived = True
++        )
++    if cached == "embedding":
++        (folder / "modules.json").write_text("[]")
++    if cached == "stray":  # a root config alone, and another cache's repo dir with no snapshots
++        (folder.parent / "config.json").write_text("{}")
++        (tmp_path / "other" / folder.parents[2].name / "blobs").mkdir(parents = True)
++        roots = [hub, tmp_path / "other"]
++        monkeypatch.setattr(
++            "hub.utils.hf_cache_state.hf_cache_roots", lambda scan_errors = None: roots
++        )
++    if cached == "unfinished":
++        files = [ExpectedFile("6-bit/model.safetensors", 9)]
++        meta = dict(hub_cache = hub, commit_hash = sha, metadata_derived = True)
++        write_manifest("model", _REPO, "6-bit", files, **meta)
++    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
++    monkeypatch.setattr(model_config, "is_model_cached", lambda *a, **k: True)
++    monkeypatch.setattr("utils.hardware.hardware.is_apple_silicon", lambda: True)
++    # A bare id opens a cached folder only when no revision holds a root checkpoint.
++    config = model_config.ModelConfig.from_identifier(_REPO)
++    loads = cached in ("folder", "embedding", "stray")
++    assert config.gguf_variant == ("mxfp4" if cached == "folder" else "6-bit" if loads else None)
++    (row,) = cache_inventory._scan_cached_models(
++        cache_scans = [scan_cache_dir(hub)], active_hub_cache = hub
++    )
++    (local,) = [r for r in local_inventory._scan_hf_cache(hub) if r.model_format != "gguf"]
++    caps = [row["capabilities"], local.capabilities.model_dump()]
++    if cached == "root":  # the older root still lists and loads; a bare id opens it
++        from hub.utils.mlx_variants import bare_root_snapshot, stranded_root
++        from routes import inference
++
++        assert [row["partial"], local.partial, *(c["can_chat"] for c in caps)] == [0, 0, 1, 1]
++        assert not any(c["requires_variant"] for c in caps)
++        assert inference._the_revision_that_loads([root], _REPO) == [folder.parent, root]
++        assert bare_root_snapshot(_REPO) == root == stranded_root(_REPO) == Path(config.config_dir)
++        assert config.is_vision  # classified by the root it opens, not refs/main's text folder
++        for name in (
++            "config.json",
++            "model.safetensors",
++        ):  # once refs/main holds a root, it loads that
++            (folder.parent / name).write_bytes(b"{}")
++        assert bare_root_snapshot(_REPO) == folder.parent and stranded_root(_REPO) is None
++        # nor does a single-file checkpoint with no config become folder-only
++        plain = hub / "models--o--plain" / "snapshots" / sha
++        (plain / "fp8").mkdir(parents = True)  # a precision name alone is no MLX folder
++        for name in ("model.safetensors", "fp8/model.safetensors"):
++            (plain / name).write_bytes(b"x")
++        rows = [r for r in local_inventory._scan_hf_cache(hub) if "plain" in r.id]
++        assert rows and not any(r.partial or r.capabilities.requires_variant for r in rows)
++        return
++    assert [row["partial"], local.partial] == [cached == "unfinished"] * 2
++    assert [
++        (c["can_chat"], c["requires_variant"], c["can_train"] or c["supports_lora"]) for c in caps
++    ] == [(cached != "embedding" and loads, loads, False)] * 2
++    if cached == "folder":  # another cache's copy loads by the folder's own path
++        scans = cache_inventory._scan_cached_models(
++            cache_scans = [scan_cache_dir(hub)], active_hub_cache = tmp_path
++        )
++        far = local_inventory._scan_hf_cache(hub, active_cache = False)
++        assert {scans[0]["load_id"], far[0].load_id} == {str(folder.parent / "mxfp4")}
++        # A folder download cut off after its config lists as a partial folder repo, not an unknown artifact.
++        (hub / "models--o--cfg" / "snapshots" / sha / "8-bit").mkdir(parents = True)
++        (hub / "models--o--cfg" / "snapshots" / sha / "8-bit" / "config.json").write_text("{}")
++        (hub / "models--o--cfg" / "blobs").mkdir()
++        (hub / "models--o--cfg" / "blobs" / "w.incomplete").write_bytes(b"x")
++        (cfg,) = [r for r in local_inventory._scan_hf_cache(hub) if "cfg" in r.id]
++        assert (cfg.partial, cfg.runtime, cfg.artifact_kind, cfg.inventory_id.split(":")[1]) == (
++            True,
++            "transformers",
++            "transformers_model",
++            "safetensors",
++        )
++
++
+ @pytest.mark.parametrize("active_copy", ["none", "config_only", "missing_shard", "complete"])
+ def test_a_precision_folder_in_a_previous_cache_loads_offline(
+     monkeypatch, tmp_path, tmp_cache_home_allowed, active_copy
+@@ -599,6 +706,7 @@ def test_memory_estimate_prices_the_picked_folder(monkeypatch, tmp_path):
+     [
+         (None, None, "reuse"),
+         ("6-bit", None, "reload"),
++        ("6-bit", "bare", "reuse"),
+         ("6-bit", "6-bit", "reuse"),
+         ("6-bit", "8bit", "reload"),
+         ("6-bit", "6-BIT", "reload"),
+@@ -609,10 +717,14 @@ def test_a_request_reuses_only_the_resident_precision_folder(
+     monkeypatch, resident_folder, requested, expected
+ ):
+     from hub.services.models import account_access
++    from hub.utils import mlx_variants
+     from models.inference import LoadRequest
+     from routes import inference
+ 
+     calls = []
++    if requested == "bare":  # a bare id resolving to the resident folder is that folder
++        requested = None
++        monkeypatch.setattr(mlx_variants, "bare_load_precision_folder", lambda repo: "6-bit")
+ 
+     def _record(step):
+         def _stop(*args, **kwargs):
+@@ -706,3 +818,495 @@ def test_the_resident_folder_survives_the_worker_hop():
+     )
+     projection = worker[worker.index('"gguf_variant",\n') :][:200]
+     assert '"precision_folder",' in projection
++
++
++def _blob_cached(folder: Path, shards: dict[str, str]) -> None:
++    blobs = next(p for p in folder.parents if p.name.startswith("models--")) / "blobs"
++    blobs.mkdir(exist_ok = True)
++    index = {"weight_map": dict(zip(shards, shards))}
++    (folder / "model.safetensors.index.json").write_text(json.dumps(index))
++    (folder / "config.json").write_text("{}")
++    for name, sha in shards.items():
++        (blobs / sha).write_bytes(b"w" * 8)
++        (folder / name).symlink_to(blobs / sha)
++
++
++_A, _B, _C = "a" * 64, "b" * 64, "c" * 64
++_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
++_WEIGHTS, _TOKENS = dict(zip(_SHARDS, (_A, _B))), []
++
++
++def _hub_files(monkeypatch, files):
++    siblings = [SimpleNamespace(rfilename = n, size = 8, lfs = {"sha256": h}) for n, h in files.items()]
++    hub = SimpleNamespace(tags = ["mlx"], library_name = None, pipeline_tag = None, siblings = siblings)
++    info = SimpleNamespace(model_info = lambda *a, **k: hub if files else 1 / 0)
++    monkeypatch.setattr("huggingface_hub.HfApi", lambda token = None: _TOKENS.append(token) or info)
++    monkeypatch.setattr("hub.utils.mlx_variants._HUB_SIBLINGS", {})  # the Hub's contents changed
++    for name in (
++        "UNSLOTH_STUDIO_HUB_SOURCE",
++        "TRANSFORMERS_OFFLINE",
++        "HF_TOKEN",
++        "HUGGING_FACE_HUB_TOKEN",
++    ):
++        monkeypatch.delenv(name, raising = False)
++
++
++def test_a_precision_folder_whose_second_shard_changed_offers_an_update(monkeypatch, tmp_path):
++    folder = _cached_repo(monkeypatch, tmp_path, _REPO, "6-bit")
++    _blob_cached(folder, _WEIGHTS)
++    _no_gguf_rows(monkeypatch)
++
++    def rows(second, **kwargs):
++        files = {"6-bit/config.json": _C, f"6-bit/{_SHARDS[0]}": _A, f"6-bit/{_SHARDS[1]}": second}
++        _hub_files(monkeypatch, {**files, "8-bit/config.json": _C, "8-bit/model.safetensors": _C})
++        answer = asyncio.run(gguf_variants.get_gguf_variants_answer(_REPO, **kwargs))
++        return {v.quant: (v.downloaded, v.update_available) for v in answer.response.variants}
++
++    assert rows(_B) == {"6-bit": (True, False), "8-bit": (False, False)}
++    assert rows(_C) == {"6-bit": (True, True), "8-bit": (False, False)}
++    assert rows(_C, prefer_local_cache = True)["6-bit"] == (True, False)
++    for name in _SHARDS:  # a copy without blob symlinks is judged by its commit's hashes
++        (folder / name).unlink()
++        (folder / name).write_bytes(b"w" * 8)
++    commit = {f"6-bit/{name}": sha for name, sha in _WEIGHTS.items()}
++    monkeypatch.setattr(gguf_variants, "_snapshot_file_hashes", lambda *a: commit)
++    assert rows(_C)["6-bit"] == (True, True)
++    # Under ModelScope a mirror that lags is caught by Hugging Face's own hashes.
++    up = lambda name: SimpleNamespace(rfilename = name, size = 8, lfs = {"sha256": _C})  # noqa: E731
++    upstream = [up("6-bit/extra.safetensors"), up(f"8-bit/{_SHARDS[1]}")]
++    monkeypatch.setattr(gguf_variants, "hf_upstream_siblings", lambda repo: upstream)
++    # Neither a file only upstream has nor another folder's same-named shard is this folder's update.
++    assert rows(_B)["6-bit"] == (True, False)
++    upstream.append(up(f"6-bit/{_SHARDS[1]}"))
++    assert rows(_B) == {"6-bit": (True, True), "8-bit": (False, False)}
++    _hub_files(monkeypatch, {"8-bit/config.json": _C, "8-bit/model.safetensors": _C})
++    dropped = asyncio.run(gguf_variants.get_gguf_variants_answer(_REPO)).response.variants
++    # A cached folder the Hub no longer lists stays downloaded, unflagged even by the upstream hashes above.
++    assert {v.quant: (v.downloaded, v.update_available) for v in dropped} == {
++        "6-bit": (True, False),
++        "8-bit": (False, False),
++    }
++    monkeypatch.setattr(gguf_variants, "hf_env_offline", lambda: True)
++    assert rows(_C)["6-bit"] == (True, False)
++
++
++def test_a_root_check_reads_commit_hashes_upstream_hashes_and_a_short_cache(monkeypatch, tmp_path):
++    from hub.utils.mlx_variants import root_checkpoint_update_available
++
++    snapshot = _cached_repo(monkeypatch, tmp_path, _REPO, "")
++    _blob_cached(snapshot, _WEIGHTS)
++    for name in _SHARDS:  # a copy without blob symlinks; every shard is the same size
++        (snapshot / name).unlink()
++        (snapshot / name).write_bytes(b"w" * 8)
++    commit, upstream = dict(_WEIGHTS), []
++    monkeypatch.setattr(gguf_variants, "_snapshot_file_hashes", lambda *a: commit)
++    monkeypatch.setattr(gguf_variants, "hf_upstream_siblings", lambda repo: upstream)
++    _hub_files(monkeypatch, {**_WEIGHTS, _SHARDS[1]: _C})
++    check = lambda: root_checkpoint_update_available(_REPO, None)  # noqa: E731
++    assert check() is True  # its commit's hashes, not the equal size
++    asked = len(_TOKENS)
++    commit[_SHARDS[1]] = _C
++    assert check() is False and len(_TOKENS) == asked  # the Hub's answer is reused for a while
++    upstream.append(
++        SimpleNamespace(rfilename = "model-extra.safetensors", size = 8, lfs = {"sha256": _A})
++    )
++    assert check() is False  # a file only upstream has is not an update
++    upstream.append(SimpleNamespace(rfilename = _SHARDS[0], size = 8, lfs = {"sha256": _C}))
++    assert check() is True
++
++
++def test_a_far_cache_row_loads_refs_main_over_a_newer_mtime(tmp_path):
++    from huggingface_hub import scan_cache_dir
++
++    from hub.services.models import cache_inventory, local_inventory
++
++    repo = tmp_path / "hub" / "models--o--m"
++    for commit in ("a" * 40, "b" * 40):
++        (repo / "snapshots" / commit).mkdir(parents = True)
++        (repo / "snapshots" / commit / "config.json").write_text("{}")
++        (repo / "snapshots" / commit / "model.safetensors").write_bytes(commit.encode())
++    (repo / "refs").mkdir()
++    (repo / "refs" / "main").write_text("b" * 40)
++    os.utime(repo / "snapshots" / ("a" * 40), (2e9, 2e9))  # a later fetch into the older revision
++    scans = [scan_cache_dir(repo.parent)]
++    (row,) = cache_inventory._scan_cached_models(cache_scans = scans, active_hub_cache = tmp_path)
++    far = lambda: local_inventory._scan_hf_cache(repo.parent, active_cache = False)[0].load_id  # noqa: E731
++    assert row["load_id"] == far() == str((repo / "snapshots" / ("b" * 40)).resolve())
++    a = str((repo / "snapshots" / ("a" * 40)).resolve())
++    b = repo / "snapshots" / ("b" * 40)
++    (b / "model.safetensors").rename(b / "pytorch_model.bin")  # a refs/main of another format
++    (row,) = cache_inventory._scan_cached_models(
++        cache_scans = [scan_cache_dir(repo.parent)], active_hub_cache = tmp_path
++    )
++    assert row["load_id"] == far() == a
++    (b / "pytorch_model.bin").rename(b / "adapter_model.safetensors")  # nor an adapter
++    assert far() == a
++    (b / "adapter_model.safetensors").rename(b / "model-00001-of-00002.safetensors")  # nor torn
++    assert far() == a
++    (b / "model-00001-of-00002.safetensors").rename(b / "model.safetensors")
++    # Only the newest holds a GGUF quant.
++    (repo / "snapshots" / ("a" * 40) / "m-Q4_K_M.gguf").write_bytes(b"GGUF")
++    os.utime(
++        repo / "snapshots" / ("a" * 40), (2e9, 2e9)
++    )  # a coarse-mtime filesystem can tie it with b
++    rows = local_inventory._scan_hf_cache(repo.parent, active_cache = False)
++    assert {(r.model_format, r.load_id) for r in rows} == {("gguf", a), ("safetensors", a)}
++
++
++def test_a_root_checkpoint_update_is_judged_by_the_snapshot_a_load_opens(monkeypatch, tmp_path):
++    snapshot = _cached_repo(monkeypatch, tmp_path, _REPO, "")
++    _blob_cached(snapshot, _WEIGHTS)
++    changed, extra = {**_WEIGHTS, _SHARDS[1]: _C}, {**_WEIGHTS, "model-extra.safetensors": _C}
++
++    def stale(files, load_path = None):
++        precision = {"config.json": _C, "model.safetensors.index.json": _C, "4-bit/config.json": _C}
++        precision["4-bit/model.safetensors"] = _C
++        _hub_files(monkeypatch, files and {**precision, **files})
++        answer = gguf_variants.checkpoint_update_response(_REPO, None, load_path)
++        return asyncio.run(answer).update_available
++
++    assert [stale(_WEIGHTS), stale(changed), stale(extra)] == [False, True, True]
++    with pytest.raises(gguf_variants.HTTPException, match = "did not answer") as unanswered:
++        stale({})
++    assert unanswered.value.status_code == 503
++    # Counted: a cached drafter, a new shard beside it. Not: a folder without weights, a skipped duplicate.
++    (snapshot / "dspark").mkdir()
++    (snapshot / "dspark" / "d.safetensors").symlink_to(snapshot.parents[1] / "blobs" / _A)
++    (snapshot / "mtp").mkdir()
++    (snapshot / "mtp" / "config.json").write_text("{}")
++    nested = ("dspark/d", "dspark/e", "mtp/m", "consolidated")
++    verdicts = [stale({**_WEIGHTS, f"{d}.safetensors": _C}) for d in nested]
++    assert verdicts == [True, True, False, False]
++    repo_blob = snapshot.parent.parent / "blobs" / _B
++    repo_blob.rename(shared := repo_blob.with_name("d" * 64))
++    repo_blob.symlink_to(shared)
++    assert stale(_WEIGHTS) is False
++    (snapshot.parent.parent / "refs" / "main").unlink()
++    assert [stale(changed), stale(changed, str(snapshot))] == [False, True]
++    with pytest.raises(gguf_variants.HTTPException):
++        stale(changed, str(tmp_path / "elsewhere"))
++    monkeypatch.setattr(gguf_variants.account_access, "managed_account", lambda: True)
++    checked = []
++    grant = lambda ref, **kw: checked.append((ref, kw))  # noqa: E731
++    monkeypatch.setattr(gguf_variants.account_access, "require_model_access", grant)
++    assert stale(changed, str(snapshot)) is True and _TOKENS[-1] is False
++    assert checked == [(_REPO, {"hf_token": None})]
++    monkeypatch.setattr(gguf_variants, "hub_cached_read_refused", lambda *a, **k: True)
++    assert stale(changed, str(tmp_path / "elsewhere")) is False
++    monkeypatch.setattr(gguf_variants, "hf_env_offline", lambda: True)
++    checked.clear()
++    assert stale(changed, str(snapshot)) is False and checked == []  # offline asks no grant
++
++
++@pytest.mark.parametrize("sibling", ["finished", "unfinished"])
++def test_a_sibling_folder_outlives_a_later_folder_download(monkeypatch, tmp_path, sibling):
++    from huggingface_hub import constants
++
++    from hub.utils import download_manifest as dm
++    from hub.utils.mlx_variants import cached_precision_folder
++    from hub.workers import hf_download as w
++
++    old = _cached_repo(monkeypatch, tmp_path, _REPO, "6-bit")
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
++    for name in ("config.json", "tokenizer.json", "model.safetensors"):
++        (old / name).write_text("{}")
++    (old / "._config.json").write_bytes(b"\x00\x05\x16\x07" + b"\0" * 60)
++    if sibling == "unfinished":
++        sha = "f" * 64
++        files = [dm.ExpectedFile("6-bit/model.safetensors", 99, sha)]
++        dm.write_manifest(
++            "model",
++            _REPO,
++            "6-bit",
++            files,
++            hub_cache = old.parents[3],
++            commit_hash = "a" * 40,
++            metadata_derived = True,
++        )
++    assert (cached_precision_folder(_REPO, "6-bit") == old) is (sibling == "finished")
++    # An older entry, even one whose copy still verifies, yields to the refs/main copy.
++    (old.parents[1] / ("c" * 40) / "6-bit").mkdir(parents = True)
++    (old.parents[1] / ("c" * 40) / "6-bit" / "config.json").write_text("{}")
++    ledger = old.parents[3] / ".locks" / old.parents[2].name / "studio-folders.json"
++    ledger.parent.mkdir(parents = True, exist_ok = True)
++    older = {"commit": "c" * 40, "sequence": 0, "files": [["6-bit/config.json", 2, None]]}
++    ledger.write_text(json.dumps({"6-bit": older}))
++
++    def transfer(**kwargs):
++        folder = old.parents[1] / ("b" * 40) / "8-bit"
++        folder.mkdir(parents = True)
++        (folder / "config.json").write_text("{}")
++        (folder / "model.safetensors").write_text("w")
++        return str(folder.parent)
++
++    # With no plan (metadata recovered inside verify) a job records the folders readers admit.
++    expected = [
++        dm.ExpectedFile("8-bit/config.json", 2),
++        dm.ExpectedFile("8-bit/model.safetensors", 1),
++    ]
++    expected = expected if sibling == "finished" else []
++    w._pinned_snapshot_download(
++        transfer, "b" * 40, repo_id = _REPO, expected_files = expected, records_folders = True
++    )
++    assert (old.parents[2] / "refs" / "main").read_text() == "b" * 40
++    assert cached_precision_folder(_REPO, "8-bit") == old.parent.parent / ("b" * 40) / "8-bit"
++    from hub.utils.precision_ledger import read_ledger
++
++    assert read_ledger(old.parents[2])["8-bit"]["commit"] == "b" * 40
++    assert (cached_precision_folder(_REPO, "6-bit") == old) is (sibling == "finished")
++    answer = asyncio.run(gguf_variants._mlx_precision_variants_answer(_REPO, None, offline = True))
++    downloaded = {row.quant for row in answer.response.variants if row.downloaded}
++    assert downloaded == ({"6-bit", "8-bit"} if sibling == "finished" else {"8-bit"})
++    from routes import inference as ri
++
++    config = SimpleNamespace(path = _REPO, identifier = _REPO, is_local = False, is_gguf = False)
++    picked = ri._local_mlx_model_dir(SimpleNamespace(**vars(config), gguf_variant = "6-bit"))
++    assert picked == (str(old) if sibling == "finished" else None)
++    (old / "._config.json").unlink()  # macOS cleanup must not unrecord the folder
++    assert (cached_precision_folder(_REPO, "6-bit") == old) is (sibling == "finished")
++    if sibling == "unfinished":
++        # With no plan, a job records only what readers admit: never the vetoed copy.
++        w._pinned_snapshot_download(
++            lambda **kwargs: str(old.parent), "a" * 40, repo_id = _REPO, records_folders = True
++        )
++        assert cached_precision_folder(_REPO, "6-bit") is None
++    # A recorded file the completeness check does not look at still counts.
++    (old / "tokenizer.json").unlink()
++    assert cached_precision_folder(_REPO, "6-bit") is None
++
++
++def _publish(repo, commit, files, on_publish):
++    """A verified one-job publication of ``files`` (name -> bytes) at ``commit``."""
++    import hashlib
++
++    from hub.utils import download_manifest as dm
++    from hub.workers import hf_download as w
++
++    def transfer(**kwargs):
++        for name, data in files.items():
++            blob = repo / "blobs" / hashlib.sha256(data).hexdigest()
++            blob.parent.mkdir(exist_ok = True)
++            blob.write_bytes(data)
++            (repo / "snapshots" / commit / name).parent.mkdir(parents = True, exist_ok = True)
++            (repo / "snapshots" / commit / name).symlink_to(blob)
++        return str(repo / "snapshots" / commit)
++
++    expected = [dm.ExpectedFile(n, len(d), hashlib.sha256(d).hexdigest()) for n, d in files.items()]
++    w._pinned_snapshot_download(
++        transfer,
++        commit,
++        repo_id = _REPO,
++        expected_files = expected,
++        records_folders = True,
++        on_publish = on_publish,
++    )
++
++
++def test_an_update_reclaims_only_the_copies_it_superseded(monkeypatch, tmp_path):
++    import hashlib
++
++    from huggingface_hub import constants
++
++    from hub.utils import download_manifest as dm
++    from hub.workers import hf_download as w
++
++    repo = _cached_repo(monkeypatch, tmp_path, _REPO, "").parents[1]
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(repo.parent))
++
++    def publish(commit, files, on_publish):
++        _publish(repo, commit, files, on_publish)
++
++    root = {"config.json": b"{}", "model.safetensors": b"r1"}
++    folder = lambda data: {
++        f"6-bit/{n}": d for n, d in {"config.json": b"{}", "model.safetensors": data}.items()
++    }
++    # Formats the root job skips, and a folder it no longer fetches; then a renamed shard, a sidecar.
++    skipped = ["m-Q8_0.gguf", "onnx/m.onnx", "model.onnx", "pytorch_model.bin", "lora/a"]
++    others = {name: c.encode() for name, c in zip(skipped, "qoxpl")}
++    old = {"model-00001-of-00002.safetensors": b"s1", "mtp/w.safetensors": b"m1"}
++    eight = {"8-bit/config.json": b"{}", "8-bit/model.safetensors": b"e"}
++    publish("a" * 40, {**root, **folder(b"f1"), **eight, **others, **old}, None)
++    f1 = repo / "blobs" / hashlib.sha256(b"f1").hexdigest()
++    (store := repo.parent / "store").write_bytes(f1.read_bytes())
++    f1.unlink()
++    f1.symlink_to(store)  # a shared-store blob, two hops from the snapshot
++    os.utime(repo / "snapshots" / ("a" * 40), (1, 1))
++    publish("b" * 40, folder(b"f2"), lambda state: w._reclaim_mlx_copies(_REPO, "6-bit", state))
++    blobs = lambda: {b.read_bytes() for b in (repo / "blobs").iterdir()}
++    assert not (repo / "snapshots" / ("a" * 40) / "6-bit").exists() and b"f1" not in blobs()
++    assert (repo / "snapshots" / ("a" * 40)).stat().st_mtime == 1  # still ranks as the older root
++    new = {"model.safetensors": b"r2", "mtp/w.safetensors": b"m2", "m-Q8_0.gguf": b"q2"}  # q2: torn
++    publish("c" * 40, {**root, **new}, w._reclaim_replaced_mlx_root(_REPO))
++    a = repo / "snapshots" / ("a" * 40)
++    # The older root went; every file the root job skips, and every precision folder, stayed.
++    assert not any((a / name).exists() for name in ("config.json", "model.safetensors", *old))
++    assert all((a / name).exists() for name in (*eight, *others))
++    assert blobs() == {b"{}", b"e", b"f2", b"r2", b"m2", b"q2", *others.values()}
++    # A repo not named as MLX keeps today's behaviour.
++    assert w._reclaim_replaced_mlx_root("o/plain-model") is None
++    # A whole-repo job publishing folders alone supersedes those folders, never the root.
++    publish(
++        "d" * 40,
++        {"8-bit/config.json": b"{}", "8-bit/model.safetensors": b"e2"},
++        w._reclaim_replaced_mlx_root(_REPO),
++    )
++    assert (repo / "snapshots" / ("c" * 40) / "model.safetensors").exists() and b"e" not in blobs()
++    sha = "9" * 64
++    dm.write_manifest(
++        "model", _REPO, "8-bit", [dm.ExpectedFile("8-bit/x", 1, sha)], hub_cache = repo.parent
++    )
++    assert sha in w._variant_blob_hashes(_REPO)  # a whole-repo job leaves this paused partial
++
++
++def test_an_update_requested_in_lowercase_reclaims_the_folder_it_replaced(monkeypatch, tmp_path):
++    from huggingface_hub import constants
++
++    from hub.workers import hf_download as w
++
++    repo = _cached_repo(monkeypatch, tmp_path, _REPO, "").parents[1]
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(repo.parent))
++    folder = lambda data: {"BF16/config.json": b"{}", "BF16/model.safetensors": data}
++    _publish(repo, "a" * 40, folder(b"old"), None)
++    os.utime(repo / "snapshots" / ("a" * 40), (1, 1))
++    # The picker's stored answer names the folder in lowercase; the plan keeps the Hub's spelling.
++    plan = SimpleNamespace(target_filenames = tuple(folder(b"")), main_hashes = frozenset())
++    _publish(repo, "b" * 40, folder(b"new"), w._variant_reclaimer(_REPO, "bf16", plan, None))
++    assert not (repo / "snapshots" / ("a" * 40) / "BF16" / "model.safetensors").exists()
++    assert b"old" not in {b.read_bytes() for b in (repo / "blobs").iterdir()}
++
++
++def test_a_folder_update_keeps_a_gguf_cached_inside_the_folder(monkeypatch, tmp_path):
++    from huggingface_hub import constants
++
++    from hub.workers import hf_download as w
++
++    repo = _cached_repo(monkeypatch, tmp_path, _REPO, "").parents[1]
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(repo.parent))
++    folder = lambda data: {"4-bit/config.json": b"{}", "4-bit/model.safetensors": data}
++    nested = {"4-bit/m-Q4_K_M.gguf": b"quant", "4-bit/lora/adapter_model.safetensors": b"lora"}
++    _publish(repo, "a" * 40, {**folder(b"old"), **nested}, None)
++    os.utime(repo / "snapshots" / ("a" * 40), (1, 1))
++    _publish(
++        repo, "b" * 40, folder(b"new"), lambda state: w._reclaim_mlx_copies(_REPO, "4-bit", state)
++    )
++    old = repo / "snapshots" / ("a" * 40) / "4-bit"
++    assert not (old / "model.safetensors").exists() and (old / "m-Q4_K_M.gguf").exists()
++    assert (old / "lora" / "adapter_model.safetensors").exists()
++    assert {b"quant", b"lora"} <= {b.read_bytes() for b in (repo / "blobs").iterdir()}
++
++
++@pytest.mark.parametrize("apple", [True, False])
++def test_a_bare_id_looks_for_cached_folders_only_where_mlx_loads(monkeypatch, apple):
++    from hub.utils import mlx_variants
++    from utils.models import model_config
++
++    seen = []
++    monkeypatch.setattr("utils.hardware.hardware.is_apple_silicon", lambda: apple)
++    monkeypatch.setattr(mlx_variants, "bare_load_precision_folder", lambda i: seen.append(i))
++    monkeypatch.setattr(mlx_variants, "stranded_root", lambda i: seen.append(i))
++    monkeypatch.setattr(model_config, "is_model_cached", lambda *a, **k: True)
++    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
++    # Named like any repo: an MLX repo can be known by its card alone.
++    try:
++        model_config.ModelConfig.from_identifier("someone/Llama-4bit")
++    except Exception:
++        pass
++    assert seen == (["someone/Llama-4bit"] * 2 if apple else [])
++
++
++@pytest.mark.parametrize("target", ["BF16/m-BF16.gguf", "BF16/model.safetensors"])
++def test_a_variant_update_reclaims_by_what_it_downloaded(monkeypatch, target):
++    from hub.services.models import deletion
++    from hub.workers import hf_download as w
++
++    calls = []
++    monkeypatch.setattr(
++        deletion, "reclaim_replaced_gguf_variant", lambda *a, **k: calls.append("gguf")
++    )
++    monkeypatch.setattr(w, "_reclaim_mlx_copies", lambda *a: calls.append("mlx"))
++    plan = SimpleNamespace(target_filenames = (target,), main_hashes = frozenset({"h"}))
++    w._variant_reclaimer(_REPO, "BF16", plan, None)(w._MainRefState(published_commit = "c" * 40))
++    assert calls == ["gguf" if target.endswith(".gguf") else "mlx"]
++
++
++def test_the_latest_started_folder_job_owns_the_ledger_entry(tmp_path):
++    from hub.utils.download_manifest import ExpectedFile
++    from hub.utils.precision_ledger import read_ledger
++    from hub.workers import hf_download as w
++
++    repo_dir, lock_dir = tmp_path / "models--o--m", tmp_path / ".locks" / "models--o--m"
++    lock_dir.mkdir(parents = True)
++    files = [ExpectedFile("8-bit/config.json", 2), ExpectedFile("8-bit/model.safetensors", 1)]
++    locks, sequences = [], {}
++    for commit in (c * 40 for c in "90abcdef"):
++        folder = repo_dir / "snapshots" / commit / ("6-bit" if commit[0] == "9" else "8-bit")
++        folder.mkdir(parents = True)
++        (folder / "config.json").write_text("{}")
++        (folder / "model.safetensors").write_text("w")
++        locks.append(w._main_ref_owner_lock(lock_dir, commit[:32]))
++        sequences[commit] = w._update_main_ref(repo_dir, commit = commit, owner = commit[:32])
++    # An update replaces the folder; an earlier-started job finishing last does not.
++    for commit, holder in (("a", "a"), ("b", "b"), ("d", "d"), ("c", "d")):
++        w._update_main_ref(
++            repo_dir,
++            sequence = sequences[commit * 40],
++            verified = True,
++            expected_files = files,
++            repo_id = "o/m",  # refs/main's older 8-bit never displaces a job's own
++            records_folders = True,
++        )
++        assert read_ledger(repo_dir)["8-bit"]["commit"] == holder * 40
++    # A scoped subset records nothing, nor does a Hub folder short of a shard.
++    torn = repo_dir / "snapshots" / ("f" * 40) / "8-bit"
++    (torn / "model.safetensors").rename(torn / _SHARDS[0])
++    index = {"weight_map": dict(zip("ab", _SHARDS))}
++    (torn / "model.safetensors.index.json").write_text(json.dumps(index))
++    plan = [ExpectedFile(f"8-bit/{p.name}", p.stat().st_size) for p in torn.iterdir()]
++    for commit, records in (("e", False), ("f", True)):
++        w._update_main_ref(
++            repo_dir,
++            sequence = sequences[commit * 40],
++            verified = True,
++            expected_files = files if commit == "e" else plan,
++            records_folders = records,
++        )
++        assert read_ledger(repo_dir)["8-bit"]["commit"] == "d" * 40
++    # A job that does not win refs/main still records its own folder.
++    sixes = [ExpectedFile(f.path.replace("8-bit", "6-bit"), f.size) for f in files]
++    w._update_main_ref(
++        repo_dir,
++        sequence = sequences["9" * 40],
++        verified = True,
++        expected_files = sixes,
++        records_folders = True,
++    )
++    assert (repo_dir / "refs" / "main").read_text() != "9" * 40
++    assert read_ledger(repo_dir)["6-bit"]["commit"] == "9" * 40
++    for lock in locks:
++        lock.release()
++
++
++@pytest.mark.parametrize("mover", ["fetch", "probe"])
++def test_a_load_time_fetch_keeps_the_folders_refs_main_held(monkeypatch, tmp_path, mover):
++    from hub.utils import mlx_variants as v
++
++    def ckpt(folder):
++        folder.mkdir(parents = True, exist_ok = True)
++        for name in ("config.json", "model.safetensors"):
++            (folder / name).write_text("{}")
++        return folder
++
++    old = ckpt(_cached_repo(monkeypatch, tmp_path, _REPO, "4-bit"))
++    new = ckpt(old.parents[1] / ("b" * 40) / "8-bit")
++
++    def move(*args, **kwargs):
++        (old.parents[2] / "refs" / "main").write_text("b" * 40)
++        return str(new / "config.json") if mover == "probe" else str(new.parent)
++
++    monkeypatch.setattr("huggingface_hub.snapshot_download", move)
++    monkeypatch.setattr("huggingface_hub.hf_hub_download", move)
++    load = v.download_precision_folder if mover == "fetch" else v.precision_folder_config_dir
++    assert Path(load(_REPO, "8-bit", None)) == new
++    assert v.cached_precision_folders(_REPO) == {"4-bit": old, "8-bit": new}
++    fresh = ckpt(new.parent / "4-bit")  # refs/main's copy outranks the entry
++    assert v.cached_precision_folder(_REPO, "4-bit") == fresh
+diff --git a/studio/backend/utils/models/model_config.py b/studio/backend/utils/models/model_config.py
+index 70ff44498..5f9061e0c 100644
+--- a/studio/backend/utils/models/model_config.py
++++ b/studio/backend/utils/models/model_config.py
+@@ -4651,7 +4651,8 @@ class ModelConfig:
+     # Repo a refused-Hub cached GGUF came from, for the download interlock.
+     gguf_cache_repo: Optional[str] = None
+     gguf_variant: Optional[str] = None  # Quantization variant (e.g. "Q4_K_M")
+-    # A picked MLX precision folder's config, for route checks only; sizing needs the folder's weights.
++    # A picked MLX precision folder's config, for route checks only (sizing needs the folder's
++    # weights); or the root checkpoint a precision-folder download left off refs/main, which loads.
+     config_dir: Optional[str] = None
+     base_model: Optional[str] = None  # Base model (for LoRAs)
+     # Set for a GGUF only audio.cpp runs; loads via the native-audio worker, never llama-server.
+@@ -5180,12 +5181,26 @@ class ModelConfig:
+             check_model = identifier
+ 
+         precision_folder = None
++        from utils.hardware.hardware import is_apple_silicon
++
++        # Only an MLX load opens a precision folder; elsewhere the cache scan is pure cost.
++        mlx_id = not is_local and not is_lora and is_apple_silicon()
++        if not gguf_variant and mlx_id:
++            from hub.utils.mlx_variants import bare_load_precision_folder
++            gguf_variant = bare_load_precision_folder(identifier)
+         if gguf_variant and not is_local and not is_lora:
+             from hub.utils.mlx_variants import precision_folder_config_dir
+             folder_config = precision_folder_config_dir(identifier, gguf_variant.strip(), hf_token)
+             if folder_config is not None:
+                 precision_folder = gguf_variant.strip()
+                 check_model = str(folder_config)
++        stranded_root = None
++        if not precision_folder and mlx_id:
++            from hub.utils import mlx_variants
++
++            # Classify the root checkpoint the load opens, not refs/main's folder-only snapshot.
++            if (stranded_root := mlx_variants.stranded_root(identifier)) is not None:
++                check_model = str(stranded_root)
+ 
+         with _offline_while_reading(check_model):
+             vision = is_vision_model(check_model, hf_token = hf_token)
+@@ -5196,7 +5211,7 @@ class ModelConfig:
+ 
+         return cls(
+             gguf_variant = precision_folder,
+-            config_dir = check_model if precision_folder else None,
++            config_dir = check_model if precision_folder or stranded_root else None,
+             identifier = identifier,
+             display_name = display_name,
+             path = path,
+diff --git a/studio/frontend/src/components/assistant-ui/composer-model-picker/composer-model-picker.tsx b/studio/frontend/src/components/assistant-ui/composer-model-picker/composer-model-picker.tsx
+index 16de3c894..2568b8b65 100644
+--- a/studio/frontend/src/components/assistant-ui/composer-model-picker/composer-model-picker.tsx
++++ b/studio/frontend/src/components/assistant-ui/composer-model-picker/composer-model-picker.tsx
+@@ -65,6 +65,7 @@ import {
+   hfApiToken,
+   isHiddenModelId,
+   jobKeyOf,
++  checkCheckpointUpdate,
+   listGgufVariants,
+   matchesRecommendedBrowse,
+   resolveOwnerProviderLogo,
+@@ -189,6 +190,7 @@ import { diffusionRouteSearch } from "@/lib/diffusion-route-search";
+ import { Folder02Icon, FolderExportIcon } from "@/lib/folder-icons";
+ import { classifyVariantFitOnCard } from "@/lib/gguf-fit";
+ import { extractParamLabel } from "@/lib/model-size";
++import { RefreshGlyph } from "@/lib/refresh-icon";
+ import { Tick02Icon } from "@/lib/tick-icon";
+ import { toast } from "@/lib/toast";
+ import { cn } from "@/lib/utils";
+@@ -230,9 +232,11 @@ import {
+   useSyncExternalStore,
+ } from "react";
+ import {
++  WHOLE_CHECKPOINT,
+   applyPickerUpdates,
+   createPickerUpdates,
+   pickerRowUpdates,
++  storedUpdates,
+ } from "./picker-updates";
+ import { useAnimatedListHeight } from "./animated-height";
+ import { useComposerModelPickerSource } from "./context";
+@@ -495,7 +499,7 @@ function residentMeta(row: Row): ModelSelectorChangeMeta {
+     source: LOCAL_PATH.test(row.id) ? "local" : "hub",
+     isLora: false,
+     isDownloaded: true,
+-    isGguf: Boolean(row.loadedQuant),
++    isGguf: row.format !== "mlx" && Boolean(row.loadedQuant),
+     ...(row.loadedQuant ? { ggufVariant: row.loadedQuant } : {}),
+   };
+ }
+@@ -616,7 +620,13 @@ async function scanRowUpdates(
+   {
+     background,
+     onReadStart,
+-  }: { background?: boolean; onReadStart?: () => void } = {},
++    cached,
++  }: {
++    background?: boolean;
++    onReadStart?: () => void;
++    /** The row's cached copy, which a Discover row does not carry: the root check judges it. */
++    cached?: CachedModelRepo;
++  } = {},
+ ): Promise<void> {
+   const target = quantTarget(row);
+   const canRead = () =>
+@@ -635,7 +645,20 @@ async function scanRowUpdates(
+       }
+       onReadStart?.();
+       return rowQuants({ ...target, remote: true, everyQuant: true }).then(
+-        ({ quants }) => finish(quants),
++        async ({ quants, mlx }) => {
++          // Root weights are judged beside any downloaded folders; a folder-only copy has none.
++          if (!onDeviceMlx(row) || cached?.capabilities?.requires_variant) {
++            return finish(quants);
++          }
++          const folders = mlx ? quants : [];
++          const whole = await wholeCheckpointUpdate(row.id, cached?.load_id ?? undefined);
++          if (whole) {
++            return finish([...folders, whole]);
++          }
++          return folders.some((v) => v.downloaded)
++            ? finish(folders, true)
++            : finish();
++        },
+         () => finish(),
+       );
+     },
+@@ -643,6 +666,31 @@ async function scanRowUpdates(
+   );
+ }
+ 
++/** A downloaded MLX repo: one whole checkpoint, or precision folders listed like quants. */
++function isCachedMlx(row: Row): boolean {
++  return row.kind === "cached" && row.format === "mlx";
++}
++
++/** A downloaded MLX repo, as its cached row or as an on-device Discover or search row. */
++function onDeviceMlx(row: Row): boolean {
++  return (
++    isCachedMlx(row) ||
++    (row.kind === "hub" && row.onDevice === true && row.format === "mlx")
++  );
++}
++
++/** Null when the check fails, so a failure is not stored as "no update". */
++async function wholeCheckpointUpdate(repoId: string, loadId?: string) {
++  const update_available = await checkCheckpointUpdate(
++    repoId,
++    useHfTokenStore.getState().token || undefined,
++    loadId,
++  ).catch(() => null);
++  return update_available === null
++    ? null
++    : { quant: WHOLE_CHECKPOINT, downloaded: true, update_available };
++}
++
+ function modelDownloading(repoId: string): boolean {
+   return Boolean(
+     selectActiveJob(useDownloadManagerStore.getState(), "model", repoId),
+@@ -1812,7 +1860,13 @@ export function ComposerModelPicker({
+   const activeVariant = pane ? pane.ggufVariant : runtimeVariant;
+   const modelLoading = pane ? pane.loading === true : runtimeLoading;
+   const loadedModels = useChatRuntimeStore((s) => s.loadedModels);
++  const loadedIsMlx = useChatRuntimeStore((s) => s.loadedIsMlx);
+   const servedId = servedCheckpoint(loadedModels, checkpoint ?? "", activeVariant);
++  // loadedIsMlx describes the Chat model, whichever picker or pane lists it.
++  const mlxServedId =
++    loadedIsMlx === true
++      ? servedCheckpoint(loadedModels, runtimeCheckpoint ?? "", runtimeVariant).toLowerCase()
++      : null;
+   const chatModels = useChatRuntimeStore((s) => s.models);
+   const pinned = usePinnedModelsStore((s) => s.pinned);
+   const togglePinned = usePinnedModelsStore((s) => s.togglePinned);
+@@ -1998,6 +2052,17 @@ export function ComposerModelPicker({
+   }, [tabStrip]);
+ 
+   const inventory = useChatPickerInventory({ enabled: open });
++  // An on-device Discover row has no cached row of its own; its checks and updates use that copy.
++  const cachedModelById = useMemo(
++    () =>
++      new Map(
++        inventory.cachedModels.map((repo) => [
++          repo.repo_id.toLowerCase(),
++          repo,
++        ]),
++      ),
++    [inventory.cachedModels],
++  );
+   // Latched: an empty inventory's revalidation reads as unready and flipped the open panel's tab.
+   const [inventorySeenReady, setInventorySeenReady] = useState(false);
+   if (inventory.cachedReady && !inventorySeenReady) {
+@@ -2543,7 +2608,12 @@ export function ComposerModelPicker({
+         tab: DEVICE_TAB,
+         kind: "loaded",
+         section: repoSection(m.id),
+-        format: m.quant ? "gguf" : "checkpoint",
++        format:
++          checkpoint.toLowerCase() === mlxServedId
++            ? "mlx"
++            : m.quant
++              ? "gguf"
++              : "checkpoint",
+         aliases: checkpoint === m.id ? undefined : [m.id],
+         loaded: true,
+         loadedQuant: m.quant ?? null,
+@@ -2610,6 +2680,7 @@ export function ComposerModelPicker({
+     npuModels,
+     loraModels,
+     loadedModels,
++    mlxServedId,
+     servedId,
+     recommended,
+     mlxTaggedHub,
+@@ -2693,8 +2764,7 @@ export function ComposerModelPicker({
+     }
+     const due = rows.filter(
+       (row) =>
+-        row.kind === "gguf" &&
+-        row.gguf &&
++        ((row.kind === "gguf" && row.gguf) || onDeviceMlx(row)) &&
+         !row.partial &&
+         pickerUpdates.canScan(row.id),
+     );
+@@ -2725,13 +2795,14 @@ export function ComposerModelPicker({
+         }
+         await scanRowUpdates(row, () => live && !document.hidden, {
+           background: true,
++          cached: row.cached ?? cachedModelById.get(row.id.toLowerCase()),
+         });
+       }
+     })();
+     return () => {
+       live = false;
+     };
+-  }, [online, rows, scanVersion]);
++  }, [online, rows, scanVersion, cachedModelById]);
+   const quantsEpochRef = useRef(quantsEpoch);
+   quantsEpochRef.current = quantsEpoch;
+   useEffect(() => {
+@@ -3461,6 +3532,7 @@ export function ComposerModelPicker({
+     target: QuantTarget,
+     seq: number,
+     gen: number,
++    listing?: Awaited<ReturnType<typeof rowQuants>>,
+   ) => {
+     if (!source) {
+       return;
+@@ -3470,7 +3542,7 @@ export function ComposerModelPicker({
+       defaultVariant,
+       mlx,
+       hasVision,
+-    } = await rowQuants(target);
++    } = listing ?? (await rowQuants(target));
+     if (pickSeq.current !== seq || resolveGen.current !== gen) {
+       return;
+     }
+@@ -3529,6 +3601,7 @@ export function ComposerModelPicker({
+     const updateGeneration = pickerUpdates.generation(row.id);
+     const recordOfferUpdates =
+       (row.kind === "gguf" ||
++        onDeviceMlx(row) ||
+         (row.kind === "hub" && row.onDevice === true && row.hub?.isGguf)) &&
+       target.remote &&
+       target.everyQuant &&
+@@ -3573,8 +3646,9 @@ export function ComposerModelPicker({
+       if (!mlx && list.length > 0) {
+         noteListedFit(row.id, list);
+       }
++      // A folder listing leaves an MLX repo's root weights unchecked.
+       if (recordOfferUpdates) {
+-        pickerUpdates.record(row.id, list, updateGeneration);
++        pickerUpdates.record(row.id, list, updateGeneration, onDeviceMlx(row));
+       }
+       if (mlxRepo && !(mlx && list.length > 0)) {
+         pickWhole();
+@@ -3864,9 +3938,16 @@ export function ComposerModelPicker({
+           gen,
+         );
+       } catch {
++        const onDisk = await favoriteListingOnDisk(row, target);
+         if (pickSeq.current !== seq || resolveGen.current !== gen) {
+           return;
+         }
++        if (onDisk) {
++          // With the listing in hand nothing awaits after the staleness check above.
++          await pickQuantRow(row, target, seq, gen, onDisk);
++          resetView();
++          return;
++        }
+         if (row.kind === "cached") {
+           source.onPick(row.id, cachedMeta(row));
+           resetView();
+@@ -4277,7 +4358,6 @@ export function ComposerModelPicker({
+ 
+   const chipLabel = chosenName ?? pane?.placeholder ?? "Select model";
+   const chosenVariant = browseOnly ? undefined : shown?.variant;
+-  const loadedIsMlx = useChatRuntimeStore((s) => s.loadedIsMlx);
+   const formatDetail =
+     activeVariant && chosenLoaded && !pending
+       ? `${loadedIsMlx ? "MLX" : "GGUF"} · ${activeVariant}`
+@@ -4318,6 +4398,23 @@ export function ComposerModelPicker({
+   };
+   const ejectsAll = loadedModels.length > 1;
+ 
++  // A favorite precision folder lists from disk when the Hub refuses the repo, as a GGUF favorite's quant does.
++  const favoriteListingOnDisk = async (row: Row, target: QuantTarget) => {
++    const favorite = row.favoriteQuant?.toLowerCase();
++    if (!favorite || !onDeviceMlx(row)) {
++      return null;
++    }
++    const onDisk = await rowQuants({
++      ...target,
++      remote: false,
++      everyQuant: false,
++    }).catch(() => null);
++    return onDisk?.mlx &&
++      onDisk.quants.some((v) => v.quant.toLowerCase() === favorite)
++      ? onDisk
++      : null;
++  };
++
+   const settingsMeta = async (
+     row: Row,
+   ): Promise<ModelSelectorChangeMeta | null> => {
+@@ -4348,6 +4445,7 @@ export function ComposerModelPicker({
+               : target,
+           )) ?? listing;
+       }
++      listing ??= await favoriteListingOnDisk(row, target);
+       if (listing) {
+         const { quants: list, defaultVariant, mlx, hasVision } = listing;
+         const favorite = row.favoriteQuant?.toLowerCase();
+@@ -4437,15 +4535,16 @@ export function ComposerModelPicker({
+   const startUpdate = async (
+     repoId: string,
+     variant: GgufVariantDetail,
++    cached?: { cache_path?: string | null },
+   ): Promise<void> => {
+     const updateCachePath = quantUpdateCachePath(
+       variant,
+-      cachedGgufById.get(repoId.toLowerCase()),
++      cachedGgufById.get(repoId.toLowerCase()) ?? cached,
+     );
+     const outcome = await downloadManager.requestStart({
+       kind: "model",
+       repoId,
+-      variant: variant.quant,
++      variant: variant.quant || null,
+       expectedBytes: quantBytes(variant),
+       ...(updateCachePath ? { updateCachePath } : { downloadDir: null }),
+     });
+@@ -4474,7 +4573,7 @@ export function ComposerModelPicker({
+             <>
+               This will update{" "}
+               <span className="font-medium text-foreground">
+-                {row.id} ({variant.quant})
++                {variant.quant ? `${row.id} (${variant.quant})` : row.id}
+               </span>
+               .
+             </>
+@@ -4482,7 +4581,12 @@ export function ComposerModelPicker({
+           repoId: row.id,
+           variant: variant.quant,
+           disabled: source?.deleteDisabled,
+-          onConfirm: () => startUpdate(row.id, variant),
++          onConfirm: () =>
++            startUpdate(
++              row.id,
++              variant,
++              row.cached ?? cachedModelById.get(row.id.toLowerCase()),
++            ),
+           onUpdated: () => {
+             void inventory.refreshInventory();
+           },
+@@ -4762,7 +4866,12 @@ export function ComposerModelPicker({
+         : undefined;
+     const updateCandidates = hubCached
+       ? (deviceQuants.get(`gguf:${hubCached.repo_id}`) ?? NO_QUANTS)
+-      : onDisk;
++      : onDeviceMlx(row)
++        ? storedUpdates(
++            answers.get(`gguf:${row.id}`.toLowerCase()),
++            row.sizeBytes,
++          )
++        : onDisk;
+     const partials = partialsOf(row);
+     const manyQuants = onDisk.length + partials.length > 1;
+     const wholeQuant = onDisk.length === 1 ? onDisk[0].quant : null;
+@@ -4777,11 +4886,16 @@ export function ComposerModelPicker({
+           : onDisk.length === 1
+             ? onDisk[0]
+             : undefined;
++    const favoriteFolder = onDeviceMlx(row)
++      ? updateCandidates.find(
++          (v) => v.quant === row.favoriteQuant?.toLowerCase(),
++        )
++      : undefined;
+     const pleTable = (row.kind === "gguf" || row.kind === "local") &&
+       (savedVariant?.is_strata_ple ?? row.lora?.isStrataPle);
+     const headerUpdates = pickerRowUpdates(
+       updateCandidates,
+-      row.favoriteQuant ? (savedVariant ?? null) : undefined,
++      row.favoriteQuant ? (savedVariant ?? favoriteFolder ?? null) : undefined,
+     );
+     const pressHeaderUpdate = headerUpdates.length === 1
+       ? pressUpdateFor(row, headerUpdates[0])
+@@ -5074,6 +5188,24 @@ export function ComposerModelPicker({
+                             },
+                           ]
+                         : []),
++                      // One update has the menu's own entry; several each get theirs.
++                      ...(headerUpdates.length > 1
++                        ? headerUpdates.flatMap((variant) => {
++                            const press = pressUpdateFor(row, variant);
++                            return press
++                              ? [
++                                  {
++                                    key: `update:${variant.quant}`,
++                                    label: variant.quant
++                                      ? `Update ${variant.quant}`
++                                      : "Update root weights",
++                                    icon: <RefreshGlyph className="size-icon" />,
++                                    onSelect: press,
++                                  },
++                                ]
++                              : [];
++                          })
++                        : []),
+                       {
+                         key: "run-settings",
+                         label: "Run settings",
+@@ -5585,6 +5717,7 @@ export function ComposerModelPicker({
+     );
+     const tracksUpdates =
+       row.kind === "gguf" ||
++      onDeviceMlx(row) ||
+       (row.kind === "hub" && row.onDevice === true && row.hub?.isGguf === true);
+     const { ordered, recommended } = pickerOrderedGgufVariants(
+       tracksUpdates
+@@ -5615,7 +5748,8 @@ export function ComposerModelPicker({
+             ),
+             // The tag's confirm reads the store, so a Discover row without an answer keeps the menu only.
+             onUpdate:
+-              offer.mlx || (row.kind === "hub" && !offerAnswer)
++              (offer.mlx && !onDeviceMlx(row)) ||
++              (row.kind === "hub" && !offerAnswer)
+                 ? undefined
+                 : pressUpdateFor(row, variant),
+           }),
+diff --git a/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-model.ts b/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-model.ts
+index c5aca4488..f6de8288c 100644
+--- a/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-model.ts
++++ b/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-model.ts
+@@ -681,10 +681,16 @@ export function canUpdateGgufVariant(
+   variant: { update_available?: boolean } | undefined,
+   isGguf = true,
+ ): boolean {
+-  if (!isGguf || variant?.update_available !== true) {
++  if (variant?.update_available !== true) {
+     return false;
+   }
+-  return row.kind === "gguf" || (row.kind === "hub" && row.format === "gguf");
++  if ((row.kind === "cached" || row.kind === "hub") && row.format === "mlx") {
++    return true;
++  }
++  return (
++    isGguf &&
++    (row.kind === "gguf" || (row.kind === "hub" && row.format === "gguf"))
++  );
+ }
+ 
+ export function quantUpdateCachePath(
+diff --git a/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-updates.ts b/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-updates.ts
+index b2f4d4aa5..8e877b198 100644
+--- a/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-updates.ts
++++ b/studio/frontend/src/components/assistant-ui/composer-model-picker/picker-updates.ts
+@@ -17,6 +17,35 @@ interface VariantUpdate {
+   update_available?: boolean;
+ }
+ 
++/** The quant an answer records for a downloaded checkpoint with no variants. */
++export const WHOLE_CHECKPOINT = "";
++
++type StoredUpdate = {
++  quant: string;
++  filename: string;
++  size_bytes: number;
++  downloaded: true;
++  update_available: true;
++};
++const NO_STORED_UPDATES: StoredUpdate[] = [];
++
++/** A row with no listed variants, rebuilt from its stored answer; folder names come back lowercased. */
++export function storedUpdates(
++  answer: UpdateAnswer | undefined,
++  sizeBytes = 0,
++): StoredUpdate[] {
++  if (!answer?.quants.size) {
++    return NO_STORED_UPDATES; // stable, so memoized rows without an answer do not re-render
++  }
++  return [...answer.quants].map((quant) => ({
++    quant,
++    filename: "",
++    size_bytes: quant === WHOLE_CHECKPOINT ? sizeBytes : 0,
++    downloaded: true,
++    update_available: true,
++  }));
++}
++
+ function repoKey(repoId: string): string {
+   return `gguf:${repoId.trim().toLowerCase()}`;
+ }
+@@ -130,10 +159,12 @@ export function createPickerUpdates(
+     return !inFlight.has(key) && !failed.has(key) && !fresh(repoId);
+   }
+ 
++  /** *partial*: the list leaves the root weights unchecked, so their verdict and the answer's age stand. */
+   function record(
+     repoId: string,
+     variants: readonly VariantUpdate[],
+     requestedAt: number,
++    partial = false,
+   ) {
+     if (requestedAt !== generation(repoId)) {
+       return;
+@@ -144,10 +175,16 @@ export function createPickerUpdates(
+         .map((variant) => variant.quant.toLowerCase()),
+     );
+     const key = repoKey(repoId);
+-    failed.delete(key);
++    const prior = snapshot.answers.get(key);
++    if (partial && prior?.quants.has(WHOLE_CHECKPOINT)) {
++      quants.add(WHOLE_CHECKPOINT);
++    }
++    if (!partial) {
++      failed.delete(key);
++    }
+     const answers = new Map(snapshot.answers);
+     answers.delete(key);
+-    answers.set(key, { quants, at: now() });
++    answers.set(key, { quants, at: partial ? (prior?.at ?? 0) : now() });
+     publish(answers);
+   }
+ 
+@@ -201,12 +238,15 @@ export function createPickerUpdates(
+       const key = repoKey(repoId);
+       inFlight.add(key);
+       const requestedAt = generation(repoId);
+-      return (variants?: readonly VariantUpdate[]) => {
++      return (variants?: readonly VariantUpdate[], partial = false) => {
+         inFlight.delete(key);
+         if (requestedAt !== generation(repoId)) {
+           publish(snapshot.answers, true);
+         } else if (variants) {
+-          record(repoId, variants, requestedAt);
++          record(repoId, variants, requestedAt, partial);
++          if (partial) {
++            failed.add(key); // the root check failed: no retry this session, as for a failed scan
++          }
+         } else {
+           failed.add(key);
+         }
+diff --git a/studio/frontend/src/features/chat/api/chat-api.ts b/studio/frontend/src/features/chat/api/chat-api.ts
+index 3f02322aa..0a1599463 100644
+--- a/studio/frontend/src/features/chat/api/chat-api.ts
++++ b/studio/frontend/src/features/chat/api/chat-api.ts
+@@ -701,6 +701,8 @@ export interface CachedGgufRepo {
+ 
+ export interface CachedRepoCapabilities {
+   can_chat?: boolean;
++  /** Only precision folders are cached: a load must name one. */
++  requires_variant?: boolean;
+ }
+ 
+ export async function getGgufDownloadProgress(
+diff --git a/studio/frontend/src/features/hub/catalog/download-section.tsx b/studio/frontend/src/features/hub/catalog/download-section.tsx
+index 10058c330..9e816f5ef 100644
+--- a/studio/frontend/src/features/hub/catalog/download-section.tsx
++++ b/studio/frontend/src/features/hub/catalog/download-section.tsx
+@@ -39,7 +39,9 @@ export function DownloadSection({
+   mediaPage,
+   assetRuntime,
+   isMlx = false,
++  foldersOnly = false,
+   onRunPrecision,
++  loadId,
+ }: {
+   repoId: string;
+   isGguf: boolean;
+@@ -71,7 +73,11 @@ export function DownloadSection({
+   mediaPage?: MediaStudioPage;
+   assetRuntime?: AssetRuntime;
+   isMlx?: boolean;
++  /** Only precision folders are downloaded: the repo card's root checkpoint is not. */
++  foldersOnly?: boolean;
+   onRunPrecision?: (selection: HubModelRunSelection) => void;
++  /** The cached copy's load id: a root update check judges that copy. */
++  loadId?: string | null;
+ }) {
+   if (isGguf || preferredGgufFile) {
+     return (
+@@ -101,7 +107,8 @@ export function DownloadSection({
+     <SafetensorsDownloadCard
+       assetRuntime={assetRuntime}
+       repoId={repoId}
+-      isDownloaded={isDownloaded}
++      isDownloaded={isDownloaded && !foldersOnly}
++      holdsFolders={foldersOnly}
+       isPartial={isPartial}
+       partialTransport={partialTransport}
+       partialResumable={partialResumable}
+@@ -111,10 +118,12 @@ export function DownloadSection({
+       isLoadingThisModel={isLoadingThisModel}
+       cachePath={cachePath}
+       knownBytes={knownBytes}
+-      onRun={onRun ? () => onRun({}) : undefined}
++      onRun={onRun && !foldersOnly ? () => onRun({}) : undefined}
+       onRunCheckpoint={onRunCheckpoint}
+       runPending={runPending}
+       onChange={onChange}
++      checkMlxUpdate={isMlx}
++      loadId={loadId}
+     />
+   );
+   if (!isMlx) return repoCard;
+@@ -124,6 +133,9 @@ export function DownloadSection({
+         repoId={repoId}
+         onRun={onRunPrecision}
+         runPending={runPending}
++        cachePath={cachePath}
++        activeQuant={activeQuant}
++        isLoadingThisModel={isLoadingThisModel}
+       />
+       {repoCard}
+     </div>
+diff --git a/studio/frontend/src/features/hub/catalog/mlx-precision-card.tsx b/studio/frontend/src/features/hub/catalog/mlx-precision-card.tsx
+index 134fce9e3..c08d528d1 100644
+--- a/studio/frontend/src/features/hub/catalog/mlx-precision-card.tsx
++++ b/studio/frontend/src/features/hub/catalog/mlx-precision-card.tsx
+@@ -3,48 +3,80 @@
+ 
+ import { useEffect, useState } from "react";
+ import { cn } from "@/lib/utils";
++import { selectActiveJob, useDownloadManagerStore } from "../download-manager";
++import { useOnlineStatus } from "../hooks/use-online-status";
+ import { type GgufVariantsResponse, listGgufVariants } from "../inventory/api";
++import { useGgufVariantsCacheVersion } from "../inventory/use-gguf-variants-cache-version";
+ import type { HubModelRunSelection } from "../lib/model-run-selection";
+ import { formatBytes } from "../lib/format";
++import { fingerprintToken } from "../lib/token-fingerprint";
+ import { useHfTokenStore } from "../stores/hf-token-store";
+ import { DotTag } from "./dot-tag";
+ import { ModelRunActionButton } from "./download-card";
++import { MlxUpdateAction } from "./mlx-update-action";
+ 
+ export function MlxPrecisionCard({
+   repoId,
+   onRun,
+   runPending = false,
++  cachePath,
++  activeQuant = null,
++  isLoadingThisModel = false,
+ }: {
+   repoId: string;
+   onRun?: (selection: HubModelRunSelection) => void;
+   runPending?: boolean;
++  /** The cached copy an update writes into. */
++  cachePath?: string | null;
++  activeQuant?: string | null;
++  isLoadingThisModel?: boolean;
+ }) {
+   const hfToken = useHfTokenStore((s) => s.token);
+-  const [listing, setListing] = useState<GgufVariantsResponse | null>(null);
+-  const [picked, setPicked] = useState<string | null>(null);
++  const online = useOnlineStatus();
++  const version = useGgufVariantsCacheVersion(repoId);
++  const jobActive = useDownloadManagerStore((s) =>
++    Boolean(selectActiveJob(s, "model", repoId)),
++  );
++  // Scoped, so a refetch after a download keeps the card and its pick, and another repo starts afresh.
++  const scope = `${repoId}::${fingerprintToken(hfToken)}`;
++  const [fetched, setFetched] = useState<{
++    scope: string;
++    version: string;
++    listing: GgufVariantsResponse | null;
++  }>();
++  const [picked, setPicked] = useState<{ scope: string; quant: string }>();
+ 
+   useEffect(() => {
+     const controller = new AbortController();
+-    setListing(null);
+-    setPicked(null);
+     listGgufVariants(repoId, hfToken || undefined, {
+       signal: controller.signal,
+     })
+       .then((res) => {
+         if (controller.signal.aborted) return;
+-        if (res.variant_format === "mlx" && res.variants.length > 0) {
+-          setListing(res);
+-          setPicked(res.default_variant ?? res.variants[0].quant);
+-        }
++        const mlx = res.variant_format === "mlx" && res.variants.length > 0;
++        setFetched({ scope, version, listing: mlx ? res : null });
+       })
+-      .catch(() => {
+-      });
++      .catch(() => undefined);
+     return () => controller.abort();
+-  }, [repoId, hfToken]);
++  }, [repoId, hfToken, version, scope]);
+ 
++  const listing = fetched?.scope === scope ? fetched.listing : null;
+   if (!listing) return null;
++  const pickedQuant =
++    picked?.scope === scope ? picked.quant : listing.default_variant;
+   const chosen =
+-    listing.variants.find((v) => v.quant === picked) ?? listing.variants[0];
++    listing.variants.find((v) => v.quant === pickedQuant) ??
++    listing.variants[0];
++  // A listing read before the last download ended still calls the updated folder stale.
++  const canUpdate =
++    fetched?.version === version &&
++    online &&
++    chosen.downloaded === true &&
++    chosen.update_available === true &&
++    !jobActive &&
++    !runPending &&
++    !isLoadingThisModel &&
++    activeQuant?.toLowerCase() !== chosen.quant.toLowerCase();
+ 
+   return (
+     <div className="hub-download-card" data-mlx-precision-card={true}>
+@@ -62,7 +94,7 @@ export function MlxPrecisionCard({
+             type="button"
+             role="radio"
+             aria-checked={v.quant === chosen.quant}
+-            onClick={() => setPicked(v.quant)}
++            onClick={() => setPicked({ scope, quant: v.quant })}
+             className={cn(
+               "flex h-8 items-center gap-2 rounded-md px-1.5 text-left text-ui-12",
+               v.quant === chosen.quant
+@@ -81,21 +113,31 @@ export function MlxPrecisionCard({
+           </button>
+         ))}
+       </div>
+-      {onRun && (
++      {(onRun || canUpdate) && (
+         <div className="flex items-center justify-end">
+-          <ModelRunActionButton
+-            label={`Configure and run ${repoId} ${chosen.quant}`}
+-            loading={runPending}
+-            onClick={() =>
+-              onRun({
+-                ggufVariant: chosen.quant,
+-                ggufFilename: chosen.filename,
+-                expectedBytes: chosen.size_bytes,
+-                precisionFolder: true,
+-                downloaded: chosen.downloaded === true,
+-              })
+-            }
+-          />
++          {canUpdate && (
++            <MlxUpdateAction
++              repoId={repoId}
++              variant={chosen.quant}
++              expectedBytes={chosen.download_size_bytes ?? chosen.size_bytes}
++              cachePath={cachePath}
++            />
++          )}
++          {onRun && (
++            <ModelRunActionButton
++              label={`Configure and run ${repoId} ${chosen.quant}`}
++              loading={runPending}
++              onClick={() =>
++                onRun({
++                  ggufVariant: chosen.quant,
++                  ggufFilename: chosen.filename,
++                  expectedBytes: chosen.size_bytes,
++                  precisionFolder: true,
++                  downloaded: chosen.downloaded === true,
++                })
++              }
++            />
++          )}
+         </div>
+       )}
+     </div>
+diff --git a/studio/frontend/src/features/hub/catalog/mlx-update-action.tsx b/studio/frontend/src/features/hub/catalog/mlx-update-action.tsx
+new file mode 100644
+index 000000000..dc3128f96
+--- /dev/null
++++ b/studio/frontend/src/features/hub/catalog/mlx-update-action.tsx
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { Refresh01Icon } from "@hugeicons/core-free-icons";
++import { HugeiconsIcon } from "@hugeicons/react";
++import { useEffect, useState } from "react";
++import { downloadManager } from "../download-manager";
++import { useOnlineStatus } from "../hooks/use-online-status";
++import { checkCheckpointUpdate } from "../inventory/api";
++import { useGgufVariantsCacheVersion } from "../inventory/use-gguf-variants-cache-version";
++import { fingerprintToken } from "../lib/token-fingerprint";
++import { useHfTokenStore } from "../stores/hf-token-store";
++import { UpdateConfirmDialog } from "./download-card";
++
++/** Whether a downloaded MLX copy's root weights are behind the Hub; false while unknown. */
++export function useMlxRootUpdate(
++  repoId: string,
++  loadId: string | null | undefined,
++  enabled: boolean,
++): boolean {
++  const hfToken = useHfTokenStore((s) => s.token);
++  const online = useOnlineStatus();
++  // A finished download invalidates the repo's listing; the verdict is read again with it.
++  const version = useGgufVariantsCacheVersion(repoId);
++  const key = `${repoId}::${loadId ?? ""}::${fingerprintToken(hfToken)}::${version}`;
++  const [answer, setAnswer] = useState<{ key: string; stale: boolean }>();
++  const checking = enabled && online;
++  useEffect(() => {
++    if (!checking) return;
++    let live = true;
++    checkCheckpointUpdate(repoId, hfToken || undefined, loadId).then(
++      (stale) => live && setAnswer({ key, stale }),
++      () => undefined,
++    );
++    return () => {
++      live = false;
++    };
++  }, [checking, key, repoId, hfToken, loadId]);
++  return checking && answer?.key === key && answer.stale;
++}
++
++/** Re-downloads one MLX copy into the cache it lives in: the root weights, or one precision folder. */
++export function MlxUpdateAction({
++  repoId,
++  variant,
++  expectedBytes,
++  cachePath,
++}: {
++  repoId: string;
++  variant: string | null;
++  expectedBytes: number;
++  cachePath?: string | null;
++}) {
++  const [open, setOpen] = useState(false);
++  const target = variant ? `${repoId} (${variant})` : repoId;
++  return (
++    <>
++      <button
++        type="button"
++        onClick={() => setOpen(true)}
++        aria-label={`Update ${target}`}
++        className="hub-action-btn ml-1 text-amber-700 dark:text-amber-300"
++      >
++        <HugeiconsIcon icon={Refresh01Icon} strokeWidth={1.75} />
++        Update
++      </button>
++      <UpdateConfirmDialog
++        open={open}
++        onOpenChange={setOpen}
++        title={variant ? "Update precision?" : "Update model?"}
++        updating={false}
++        onConfirm={() => {
++          setOpen(false);
++          void downloadManager.requestStart({
++            kind: "model",
++            repoId,
++            variant,
++            expectedBytes,
++            ...(cachePath
++              ? { updateCachePath: cachePath }
++              : { downloadDir: null }),
++          });
++        }}
++        description={
++          <>
++            This will re-download the latest version of{" "}
++            <span className="font-medium text-foreground">{target}</span> from
++            Hugging Face.
++          </>
++        }
++      />
++    </>
++  );
++}
+diff --git a/studio/frontend/src/features/hub/catalog/model-inspector.tsx b/studio/frontend/src/features/hub/catalog/model-inspector.tsx
+index d9af1b482..9210419f9 100644
+--- a/studio/frontend/src/features/hub/catalog/model-inspector.tsx
++++ b/studio/frontend/src/features/hub/catalog/model-inspector.tsx
+@@ -838,7 +838,9 @@ export const ModelInspector = memo(function ModelInspector({
+               runPending={runConfigPending}
+               onChange={onInventoryChange}
+               isMlx={isMlx}
++              foldersOnly={isMlx && !model.isGguf && model.requiresVariant === true}
+               onRunPrecision={precisionRunAction}
++              loadId={model.loadId}
+               onRunCheckpoint={mediaPage === "images" && onRun && model.hubRepoId
+                 ? (checkpointFilename) => onRun({ checkpointFilename }, "images")
+                 : undefined}
+diff --git a/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx b/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
+index 452ff0bb9..393acf386 100644
+--- a/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
++++ b/studio/frontend/src/features/hub/catalog/safetensors-download-card.tsx
+@@ -39,6 +39,7 @@ import {
+   ModelRunActionButton,
+ } from "./download-card";
+ import { QuantOptionsMenu } from "./gguf-download-card";
++import { MlxUpdateAction, useMlxRootUpdate } from "./mlx-update-action";
+ import { useCardDelete } from "./use-card-delete";
+ import { DeleteImpactSummary, useDeleteImpact } from "./delete-impact";
+ import {
+@@ -66,6 +67,7 @@ export function SafetensorsDownloadCard({
+   partialTransport = null,
+   partialResumable = false,
+   companionPrefetch = false,
++  holdsFolders = false,
+   modelFormat,
+   isActive,
+   isLoadingThisModel,
+@@ -76,6 +78,8 @@ export function SafetensorsDownloadCard({
+   runPending = false,
+   onChange,
+   assetRuntime,
++  checkMlxUpdate = false,
++  loadId,
+ }: {
+   repoId: string;
+   isDownloaded: boolean;
+@@ -83,6 +87,8 @@ export function SafetensorsDownloadCard({
+   partialTransport?: string | null;
+   partialResumable?: boolean;
+   companionPrefetch?: boolean;
++  /** Precision folders are cached though the root is not: Delete still applies. */
++  holdsFolders?: boolean;
+   modelFormat?: ModelInventoryFormat | null;
+   isActive: boolean;
+   isLoadingThisModel: boolean;
+@@ -93,6 +99,9 @@ export function SafetensorsDownloadCard({
+   runPending?: boolean;
+   onChange?: () => void;
+   assetRuntime?: AssetRuntime;
++  /** A downloaded MLX root checkpoint: offer Update when the Hub has newer weights. */
++  checkMlxUpdate?: boolean;
++  loadId?: string | null;
+ }) {
+   const hfToken = useHfTokenStore((s) => s.token);
+   const online = useOnlineStatus();
+@@ -226,7 +235,22 @@ export function SafetensorsDownloadCard({
+     !cancelling &&
+     !downloadAction.starting &&
+     !isLoadingThisModel;
+-  const hasCachedFiles = isDownloaded || isPartial || companionPrefetch;
++  const mlxRootStale = useMlxRootUpdate(
++    repoId,
++    loadId,
++    checkMlxUpdate && installed && !checkpoint && !isPartial,
++  );
++  const showUpdateAction =
++    mlxRootStale &&
++    !hubPlan &&
++    !downloading &&
++    !repoPeerActive &&
++    !cancelling &&
++    !downloadAction.starting &&
++    !isActive &&
++    !isLoadingThisModel &&
++    !runPending;
++  const hasCachedFiles = isDownloaded || isPartial || companionPrefetch || holdsFolders;
+   const canDelete =
+     hasCachedFiles &&
+     !downloading &&
+@@ -316,7 +340,7 @@ export function SafetensorsDownloadCard({
+             {/* Same 3-dots menu as GGUF, at repo level (no quant); pinning is
+                 omitted here. Managed HF-cache repos only. */}
+             {(isDownloaded ||
+-              ((isPartial || companionPrefetch) && !downloading)) &&
++              ((isPartial || companionPrefetch || holdsFolders) && !downloading)) &&
+               !/^([/\\~.]|[A-Za-z]:)/.test(repoId) && (
+               <QuantOptionsMenu
+                 repoId={repoId}
+@@ -331,7 +355,15 @@ export function SafetensorsDownloadCard({
+             )}
+           </div>
+         </div>
+-        {showDownloadAction && !showRunAction && <CardDivider />}
++        {(showDownloadAction || showUpdateAction) && !showRunAction && <CardDivider />}
++        {showUpdateAction && (
++          <MlxUpdateAction
++            repoId={repoId}
++            variant={null}
++            expectedBytes={modelTotalBytes ?? 0}
++            cachePath={cachePath}
++          />
++        )}
+         {showDownloadAction && (
+           <DownloadActionButton
+             downloading={downloadAction.downloading}
+diff --git a/studio/frontend/src/features/hub/index.ts b/studio/frontend/src/features/hub/index.ts
+index 0d4e1f9ca..3f284ddf1 100644
+--- a/studio/frontend/src/features/hub/index.ts
++++ b/studio/frontend/src/features/hub/index.ts
+@@ -78,6 +78,7 @@ export {
+   addScanFolder,
+   buildCachedInventoryRow,
+   buildLocalInventoryRows,
++  checkCheckpointUpdate,
+   dedupeSameSourceHubCacheRows,
+   defaultCapabilities,
+   deleteCachedDataset,
+diff --git a/studio/frontend/src/features/hub/inventory/api.ts b/studio/frontend/src/features/hub/inventory/api.ts
+index 430d3aad5..24fa35de0 100644
+--- a/studio/frontend/src/features/hub/inventory/api.ts
++++ b/studio/frontend/src/features/hub/inventory/api.ts
+@@ -642,6 +642,30 @@ export async function listGgufVariants(
+   return withAbort(promise, signal);
+ }
+ 
++/** Whether a downloaded whole checkpoint (no variants) has newer weights on the Hub. */
++export async function checkCheckpointUpdate(
++  repoId: string,
++  hfToken?: string,
++  loadId?: string | null,
++): Promise<boolean> {
++  const params = new URLSearchParams({ repo_id: repoId });
++  // A row loads a pinned snapshot when its load id is a path, not the repo id.
++  if (loadId && loadId.toLowerCase() !== repoId.toLowerCase()) {
++    params.set("load_path", loadId);
++  }
++  const result = await withHubTimeout(
++    GGUF_VARIANTS_TIMEOUT_MS,
++    async (signal) =>
++      parseJsonOrThrow<{ update_available?: boolean }>(
++        await authFetch(`/api/hub/checkpoint-update?${params}`, {
++          headers: hubTokenHeader(hfToken),
++          signal,
++        }),
++      ),
++  );
++  return result.update_available === true;
++}
++
+ export function invalidateGgufVariantsCache(repoId?: string): void {
+   if (!repoId) {
+     ggufVariantsCache.clear();
+diff --git a/studio/frontend/src/features/hub/inventory/index.ts b/studio/frontend/src/features/hub/inventory/index.ts
+index aed111d7d..df0afdf1f 100644
+--- a/studio/frontend/src/features/hub/inventory/index.ts
++++ b/studio/frontend/src/features/hub/inventory/index.ts
+@@ -11,6 +11,7 @@ export {
+ } from "./constants";
+ export {
+   addScanFolder,
++  checkCheckpointUpdate,
+   listCachedDatasets,
+   listCachedGguf,
+   listCachedModels,
+diff --git a/studio/frontend/src/features/model-picker/inventory/use-chat-picker-inventory.ts b/studio/frontend/src/features/model-picker/inventory/use-chat-picker-inventory.ts
+index 972ed6601..8db8ca0e2 100644
+--- a/studio/frontend/src/features/model-picker/inventory/use-chat-picker-inventory.ts
++++ b/studio/frontend/src/features/model-picker/inventory/use-chat-picker-inventory.ts
+@@ -76,6 +76,7 @@ function toCachedModelRepo(row: CachedInventoryRow, opaqueKind?: FamilyOverrideA
+     library_name: row.libraryName,
+     // Single-file checkpoints fail as pipelines; undefined would read as "full pipeline".
+     single_file: row.singleFile ?? false,
++    capabilities: { requires_variant: row.capabilities.requiresVariant },
+   };
+ }
+ 
+diff --git a/studio/frontend/tests/composer-model-picker.test.ts b/studio/frontend/tests/composer-model-picker.test.ts
+index 9d1401962..aa847d819 100644
+--- a/studio/frontend/tests/composer-model-picker.test.ts
++++ b/studio/frontend/tests/composer-model-picker.test.ts
+@@ -424,7 +424,7 @@ test("a quant still resolving never overrides a newer pick", () => {
+   );
+   assert.match(
+     picker,
+-    /await rowQuants\(target\);\s+if \(pickSeq\.current !== seq \|\| resolveGen\.current !== gen\) \{\s+return;/,
++    /listing \?\? \(await rowQuants\(target\)\);\s+if \(pickSeq\.current !== seq \|\| resolveGen\.current !== gen\) \{\s+return;/,
+   );
+   assert.match(
+     picker,
+@@ -686,6 +686,10 @@ test("a downloaded MLX repo still resolves its precision folder", () => {
+   // On Device rows resolve one too, and a plain snapshot falls back to loading whole.
+   assert.match(src, /row\.kind === "cached" && row\.format === "mlx"/);
+   assert.match(src, /row\.kind === "cached" && !\(mlx && quant\)/);
++  // A favorite folder still on disk survives a Hub listing that fails.
++  assert.match(src, /if \(!favorite \|\| !onDeviceMlx\(row\)\) \{\s*return null;\s*\}\s*const onDisk = await rowQuants\(\{\s*\.\.\.target,\s*remote: false,\s*everyQuant: false,\s*\}\)\.catch\(\(\) => null\);\s*return onDisk\?\.mlx &&\s*onDisk\.quants\.some\(\(v\) => v\.quant\.toLowerCase\(\) === favorite\)\s*\? onDisk\s*: null;/);
++  assert.match(src, /\)\) \?\? listing;\s*\}\s*listing \?\?= await favoriteListingOnDisk\(row, target\);/);
++  assert.match(src, /\} = listing \?\? \(await rowQuants\(target\)\);/);
+ });
+ 
+ test("cached MLX repos offer their precisions, plain snapshots load whole, and favorites show quant offers", () => {
+@@ -1302,7 +1306,7 @@ test("Only models that fit judges MLX and safetensors results by the checkpoint
+   );
+ });
+ 
+-test("a standalone resident GGUF opens Run settings under its bare path", () => {
++test("a resident with no row of its own: a standalone GGUF keys Run settings by bare path; the Chat MLX model lists and picks as MLX", () => {
+   const picker = readSrc(
+     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
+   );
+@@ -1310,6 +1314,8 @@ test("a standalone resident GGUF opens Run settings under its bare path", () =>
+     picker,
+     /isStandaloneGgufPath\(row\.id\)\s*\? \{ \.\.\.residentMeta\(row\), ggufVariant: undefined, isGguf: true \}\s*: residentMeta\(row\);/,
+   );
++  assert.match(picker, /loadedIsMlx === true\s*\? servedCheckpoint\(loadedModels, runtimeCheckpoint \?\? "", runtimeVariant\)[\s\S]*format:\s*checkpoint\.toLowerCase\(\) === mlxServedId\s*\? "mlx"\s*: m\.quant\s*\? "gguf"/);
++  assert.match(picker, /isGguf: row\.format !== "mlx" && Boolean\(row\.loadedQuant\)/);
+ });
+ 
+ test("an empty Connected tab offers Add connection, ChatGPT and Anthropic", async () => {
+@@ -1610,7 +1616,7 @@ test("closing, a tab change or unmount abandons a quant still resolving, but not
+   );
+   assert.match(
+     picker,
+-    /if \(pickSeq\.current !== seq \|\| resolveGen\.current !== gen\) \{\s*return;\s*\}\s*if \(row\.kind === "cached"\)/,
++    /const onDisk = await favoriteListingOnDisk\(row, target\);\s*if \(pickSeq\.current !== seq \|\| resolveGen\.current !== gen\) \{\s*return;\s*\}\s*if \(onDisk\) \{\s*\/\/ .*\s*await pickQuantRow\(row, target, seq, gen, onDisk\);\s*resetView\(\);\s*return;\s*\}\s*if \(row\.kind === "cached"\)/,
+   );
+   // The NPU download's load still keys on pickSeq alone.
+   assert.match(
+@@ -2050,17 +2056,17 @@ test("hovering the Effort slider shows the chip's Select effort hint", () => {
+   assert.match(slider, /onPointerEnter=\{\(\) => setHintOpen\(false\)\}/);
+ });
+ 
+-test("Update is offered on cached and Discover GGUF rows only", () => {
++test("Update is offered on cached GGUF and on-device Discover rows only", () => {
+   const stale = { update_available: true };
+   const yes = [
+     { kind: "gguf", format: "gguf" },
+     { kind: "hub", format: "gguf" },
++    { kind: "hub", format: "mlx" },
+   ] as const;
+   for (const row of yes) {
+     assert.equal(canUpdateGgufVariant(row, stale), true);
+   }
+   const no = [
+-    { kind: "hub", format: "mlx" },
+     { kind: "hub", format: "checkpoint" },
+     { kind: "localGguf", format: "gguf" },
+     { kind: "local", format: "gguf" },
+@@ -2085,6 +2091,41 @@ test("Update is offered on cached and Discover GGUF rows only", () => {
+   );
+ });
+ 
++test("a downloaded MLX repo checks its root weights beside its folders", () => {
++  const can = (format: "mlx" | "checkpoint") =>
++    canUpdateGgufVariant(
++      { kind: "cached", format },
++      { update_available: true },
++      false,
++    );
++  assert.deepEqual([can("mlx"), can("checkpoint")], [true, false]);
++  const picker = readSrc(
++    "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
++  );
++  assert.match(
++    picker,
++    /\.catch\(\(\) => null\);\s*return update_available === null\s*\? null/,
++  );
++  for (const pin of [
++    /!onDeviceMlx\(row\) \|\| cached\?\.capabilities\?\.requires_variant[\s\S]{0,200}wholeCheckpointUpdate\(row\.id, cached\?\.load_id[\s\S]{0,120}finish\(\[\.\.\.folders, whole\]\);\s*\}\s*return folders\.some\(\(v\) => v\.downloaded\)\s*\? finish\(folders, true\)/,
++    /headerUpdates\.length > 1\s*\? headerUpdates\.flatMap[\s\S]{0,400}label: variant\.quant\s*\? `Update \$\{variant\.quant\}`\s*: "Update root weights"/,
++    /isCachedMlx\(row\) \|\|\s*\(row\.kind === "hub" && row\.onDevice === true && row\.format === "mlx"\)/,
++    /\(\(row\.kind === "gguf" && row\.gguf\) \|\| onDeviceMlx\(row\)\) &&/,
++    /background: true,\s*cached: row\.cached \?\? cachedModelById/,
++    /recordOfferUpdates =\s*\(row\.kind === "gguf" \|\|\s*onDeviceMlx\(row\) \|\|/,
++    /record\(row\.id, list, updateGeneration, onDeviceMlx\(row\)\)/,
++    /: onDeviceMlx\(row\)\s*\? storedUpdates\(/,
++    /favoriteFolder = onDeviceMlx\(row\)/,
++    /tracksUpdates =\s*row\.kind === "gguf" \|\|\s*onDeviceMlx\(row\) \|\|/,
++    /startUpdate\(\s*row\.id,\s*variant,\s*row\.cached \?\? cachedModelById/,
++  ]) {
++    assert.match(picker, pin);
++  }
++  const inventory = readSrc("features/model-picker/inventory/use-chat-picker-inventory.ts");
++  assert.match(inventory, /capabilities: \{ requires_variant: row\.capabilities\.requiresVariant \}/);
++  assert.match(picker, /favoriteQuant \? \(savedVariant \?\? favoriteFolder \?\? null\)/);
++});
++
+ test("an update writes to the copy it updates, not the Download to folder", () => {
+   const repo = { cache_path: "/cache/a/models--o--r" };
+   assert.equal(
+@@ -2136,7 +2177,7 @@ test("Discover GGUF rows can run the Update their tag offers", () => {
+   );
+   assert.match(
+     picker,
+-    /offer\.mlx \|\| \(row\.kind === "hub" && !offerAnswer\)\s*\? undefined\s*: pressUpdateFor\(row, variant\)/,
++    /\(offer\.mlx && !onDeviceMlx\(row\)\) \|\|\s*\(row\.kind === "hub" && !offerAnswer\)\s*\? undefined\s*: pressUpdateFor\(row, variant\)/,
+   );
+   assert.match(picker, /onDisk,\s*updateCandidates,\s*resolving === row\.key/);
+   assert.match(
+diff --git a/studio/frontend/tests/hub-checkpoint-update-load-path.test.ts b/studio/frontend/tests/hub-checkpoint-update-load-path.test.ts
+new file mode 100644
+index 000000000..666db6404
+--- /dev/null
++++ b/studio/frontend/tests/hub-checkpoint-update-load-path.test.ts
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import test from "node:test";
++import ts from "@typescript/typescript6";
++
++const text = readFileSync(
++  new URL("../src/features/hub/inventory/api.ts", import.meta.url),
++  "utf8",
++);
++const source = ts.createSourceFile(
++  "api.ts",
++  text,
++  ts.ScriptTarget.Latest,
++  true,
++);
++const declaration = source.statements.find(
++  (node): node is ts.FunctionDeclaration =>
++    ts.isFunctionDeclaration(node) &&
++    node.name?.text === "checkCheckpointUpdate",
++);
++assert.ok(declaration, "checkCheckpointUpdate must exist");
++const body = ts.transpileModule(
++  declaration.getText(source).replace(/^export /, ""),
++  {
++    compilerOptions: { target: ts.ScriptTarget.ES2022 },
++  },
++).outputText;
++
++async function requestedUrl(repoId: string, loadId: string): Promise<string> {
++  let url = "";
++  const build = new Function(
++    "authFetch",
++    "withHubTimeout",
++    "parseJsonOrThrow",
++    "hubTokenHeader",
++    "GGUF_VARIANTS_TIMEOUT_MS",
++    `${body}\nreturn checkCheckpointUpdate;`,
++  );
++  const check = build(
++    async (u: string) => {
++      url = u;
++      return {};
++    },
++    (_ms: number, run: (signal: AbortSignal) => Promise<unknown>) =>
++      run(new AbortController().signal),
++    async () => ({ update_available: false }),
++    () => ({}),
++    1,
++  );
++  await check(repoId, undefined, loadId);
++  return url;
++}
++
++test("a load id that differs from the repo id only in case is not sent as a load path", async () => {
++  const url = await requestedUrl("Org/Model-MLX", "org/model-mlx");
++  assert.doesNotMatch(url, /load_path=/);
++});
++
++test("a pinned snapshot path is still sent as the load path", async () => {
++  const url = await requestedUrl(
++    "Org/Model-MLX",
++    "/cache/models--Org--Model-MLX/snapshots/abc",
++  );
++  assert.match(url, /load_path=/);
++});
+diff --git a/studio/frontend/tests/hub-companion-prefetch.test.ts b/studio/frontend/tests/hub-companion-prefetch.test.ts
+index 5fd354629..e8b7e23c3 100644
+--- a/studio/frontend/tests/hub-companion-prefetch.test.ts
++++ b/studio/frontend/tests/hub-companion-prefetch.test.ts
+@@ -158,7 +158,7 @@ test("the download card keeps Delete for a companion-only repo", () => {
+   const card = readSrc("features/hub/catalog/safetensors-download-card.tsx");
+   assert.match(card, /hasCachedFiles = isDownloaded \|\| isPartial \|\| companionPrefetch/);
+   assert.match(card, /canDelete =\s+hasCachedFiles &&/);
+-  assert.match(card, /\(isPartial \|\| companionPrefetch\) && !downloading/);
++  assert.match(card, /\(isPartial \|\| companionPrefetch \|\| holdsFolders\) && !downloading/);
+   const section = readSrc("features/hub/catalog/download-section.tsx");
+   assert.match(section, /companionPrefetch=\{companionPrefetch\}/);
+   const inspector = readSrc("features/hub/catalog/model-inspector.tsx");
+diff --git a/studio/frontend/tests/hub-mlx-update.test.ts b/studio/frontend/tests/hub-mlx-update.test.ts
+new file mode 100644
+index 000000000..50eb2c97a
+--- /dev/null
++++ b/studio/frontend/tests/hub-mlx-update.test.ts
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import test from "node:test";
++
++const read = (path: string) =>
++  readFileSync(new URL(`../src/features/hub/catalog/${path}`, import.meta.url), "utf8");
++
++test("a downloaded MLX copy offers the Update GGUF quants do, written into its own cache", () => {
++  const action = read("mlx-update-action.tsx");
++  const folders = read("mlx-precision-card.tsx");
++  const root = read("safetensors-download-card.tsx");
++  const section = read("download-section.tsx");
++  for (const [source, pin] of [
++    [action, /\.\.\.\(cachePath\s*\? \{ updateCachePath: cachePath \}\s*: \{ downloadDir: null \}\)/],
++    // A finished download invalidates the listing, so the verdict is read again; unknown is no Update.
++    [action, /useGgufVariantsCacheVersion\(repoId\)[\s\S]*checking = enabled && online;[\s\S]*return checking && answer\?\.key === key && answer\.stale;/],
++    // That refetch keeps the card and the picked folder; another repo's listing never shows.
++    [folders, /\}, \[repoId, hfToken, version, scope\]\);/],
++    [folders, /fetched\?\.scope === scope \? fetched\.listing : null/],
++    [folders, /picked\?\.scope === scope \? picked\.quant : listing\.default_variant/],
++    [folders, /fetched\?\.version === version &&\s*online &&\s*chosen\.downloaded === true &&\s*chosen\.update_available === true &&\s*!jobActive &&\s*!runPending &&\s*!isLoadingThisModel &&/],
++    [folders, /activeQuant\?\.toLowerCase\(\) !== chosen\.quant\.toLowerCase\(\)/],
++    [folders, /variant=\{chosen\.quant\}[\s\S]{0,120}cachePath=\{cachePath\}/],
++    [root, /useMlxRootUpdate\(\s*repoId,\s*loadId,\s*checkMlxUpdate && installed && !checkpoint && !isPartial,\s*\)/],
++    [root, /mlxRootStale &&\s*!hubPlan &&\s*!downloading &&\s*!repoPeerActive &&\s*!cancelling &&\s*!downloadAction\.starting &&\s*!isActive &&\s*!isLoadingThisModel &&\s*!runPending;/],
++    // A folder-only copy is not installed as a root checkpoint, so its folder load id is never checked.
++    [section, /isDownloaded=\{isDownloaded && !foldersOnly\}[\s\S]*checkMlxUpdate=\{isMlx\}\s*loadId=\{loadId\}/],
++    [section, /cachePath=\{cachePath\}\s*activeQuant=\{activeQuant\}\s*isLoadingThisModel=\{isLoadingThisModel\}/],
++    [read("model-inspector.tsx"), /onRunPrecision=\{precisionRunAction\}\s*loadId=\{model\.loadId\}/],
++  ] as const) {
++    assert.match(source, pin);
++  }
++});
+diff --git a/studio/frontend/tests/picker-update-tag-sticky.test.ts b/studio/frontend/tests/picker-update-tag-sticky.test.ts
+index 6020dfabb..5f64140ec 100644
+--- a/studio/frontend/tests/picker-update-tag-sticky.test.ts
++++ b/studio/frontend/tests/picker-update-tag-sticky.test.ts
+@@ -4,9 +4,11 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ import {
++  WHOLE_CHECKPOINT,
+   applyPickerUpdates,
+   createPickerUpdates,
+   pickerRowUpdates,
++  storedUpdates,
+ } from "../src/components/assistant-ui/composer-model-picker/picker-updates.ts";
+ 
+ const repo = "Org/Model";
+@@ -68,3 +70,41 @@ test("a pinned row shows only its own quant's update", () => {
+     updatedQ8,
+   ]);
+ });
++
++test("a whole checkpoint's answer survives a reload and clears once its update starts", () => {
++  let persisted = "";
++  const storage = {
++    getItem: () => persisted,
++    setItem: (_key: string, value: string) => void (persisted = value),
++  };
++  const whole = {
++    quant: WHOLE_CHECKPOINT,
++    downloaded: true,
++    update_available: true,
++  };
++  const store = createPickerUpdates(storage);
++  store.beginScan(repo)?.([whole]);
++  const reloaded = createPickerUpdates(storage).getSnapshot().answers;
++  assert.deepEqual(storedUpdates(reloaded.get(key), 42), [
++    { ...whole, filename: "", size_bytes: 42 },
++  ]);
++  store.forget(repo, WHOLE_CHECKPOINT);
++  assert.deepEqual(storedUpdates(store.getSnapshot().answers.get(key)), []);
++});
++
++test("a folder listing leaves the root weights' verdict, age and failed check to the root check", () => {
++  let clock = 1e9;
++  const store = createPickerUpdates({ getItem: () => null, setItem: () => undefined }, () => clock);
++  const [root, folder] = [WHOLE_CHECKPOINT, "4-bit"].map((quant) => ({ quant, downloaded: true, update_available: true }));
++  const quants = () => [...(store.getSnapshot().answers.get(key)?.quants ?? [])].sort();
++  const list = () => store.record(repo, [folder], store.generation(repo), true);
++  store.record(repo, [root], store.generation(repo));
++  clock += 7 * 60 * 60 * 1000;
++  list();
++  assert.deepEqual([quants(), store.canScan(repo)], [[WHOLE_CHECKPOINT, "4-bit"], true]);
++  (store.beginScan(repo) ?? assert.fail("due"))([folder], true); // root check failed: no retry this session
++  list();
++  assert.deepEqual([quants(), store.canScan(repo)], [[WHOLE_CHECKPOINT, "4-bit"], false]);
++  store.record(repo, [folder, { ...root, update_available: false }], store.generation(repo));
++  assert.deepEqual(quants(), ["4-bit"]);
++});
+diff --git a/tests/studio/test_model_picker_contracts.py b/tests/studio/test_model_picker_contracts.py
+index e63727d17..8cd225ce2 100644
+--- a/tests/studio/test_model_picker_contracts.py
++++ b/tests/studio/test_model_picker_contracts.py
+@@ -3514,7 +3514,9 @@ def test_cached_classification_reads_the_snapshot_the_row_loads():
+     """_scan_cached_models passes only identity; snapshot_path alone made the gate a no-op."""
+     src = _read_backend("hub/services/models/cache_inventory.py")
+     fields = src.split("def _cache_inventory_fields", 1)[1].split("\ndef ", 1)[0]
+-    assert "classify_snapshot = identity.load_snapshot or snapshot_path" in fields
++    assert (
++        "classify_snapshot = precision_folder or identity.load_snapshot or snapshot_path" in fields
++    )
+     assert "_local_transformers_can_chat(classify_snapshot)" in fields
+     assert fields.index("identity = _resolve_load_identity(") < fields.index("classify_snapshot =")
+ 
+diff --git a/studio/backend/tests/test_zz_diag_22808.py b/studio/backend/tests/test_zz_diag_22808.py
+new file mode 100644
+index 000000000..360c1158c
+--- /dev/null
++++ b/studio/backend/tests/test_zz_diag_22808.py
+@@ -0,0 +1,60 @@
++import os
++from pathlib import Path
++
++import sys; sys.path.insert(0, str(Path(__file__).parent))
++from test_mlx_precision_variants import _REPO, _cached_repo, _publish
++
++
++def _diag(repo, tag):
++    from hub.services.models.deletion import _snapshot_blob_reference_counts
++    out = [tag, "blobs=" + repr(sorted((b.name[:8], b.read_bytes() if b.exists() else None) for b in (repo / "blobs").iterdir()))]
++    for link in sorted((repo / "snapshots").rglob("*")):
++        if link.is_symlink():
++            out.append(f"{link.relative_to(repo)} -> {os.readlink(link)!r} exists={link.exists()} res={link.resolve()}")
++    out.append("counts=" + repr({str(k): v for k, v in _snapshot_blob_reference_counts(repo).items()}))
++    return "\n".join(out)
++
++
++def test_diag_reclaim(monkeypatch, tmp_path):
++    import hashlib
++
++    from huggingface_hub import constants
++
++    from hub.utils import download_manifest as dm
++    from hub.workers import hf_download as w
++
++    repo = _cached_repo(monkeypatch, tmp_path, _REPO, "").parents[1]
++    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(repo.parent))
++
++    def publish(commit, files, on_publish):
++        _publish(repo, commit, files, on_publish)
++
++    root = {"config.json": b"{}", "model.safetensors": b"r1"}
++    folder = lambda data: {
++        f"6-bit/{n}": d for n, d in {"config.json": b"{}", "model.safetensors": data}.items()
++    }
++    # Formats the root job skips, and a folder it no longer fetches; then a renamed shard, a sidecar.
++    skipped = ["m-Q8_0.gguf", "onnx/m.onnx", "model.onnx", "pytorch_model.bin", "lora/a"]
++    others = {name: c.encode() for name, c in zip(skipped, "qoxpl")}
++    old = {"model-00001-of-00002.safetensors": b"s1", "mtp/w.safetensors": b"m1"}
++    eight = {"8-bit/config.json": b"{}", "8-bit/model.safetensors": b"e"}
++    publish("a" * 40, {**root, **folder(b"f1"), **eight, **others, **old}, None)
++    f1 = repo / "blobs" / hashlib.sha256(b"f1").hexdigest()
++    (store := repo.parent / "store").write_bytes(f1.read_bytes())
++    f1.unlink()
++    f1.symlink_to(store)  # a shared-store blob, two hops from the snapshot
++    os.utime(repo / "snapshots" / ("a" * 40), (1, 1))
++    publish("b" * 40, folder(b"f2"), lambda state: w._reclaim_mlx_copies(_REPO, "6-bit", state))
++    blobs = lambda: {b.read_bytes() for b in (repo / "blobs").iterdir()}
++    state1 = _diag(repo, "after-folder")
++    assert not (repo / "snapshots" / ("a" * 40) / "6-bit").exists() and b"f1" not in blobs()
++    assert (repo / "snapshots" / ("a" * 40)).stat().st_mtime == 1  # still ranks as the older root
++    new = {"model.safetensors": b"r2", "mtp/w.safetensors": b"m2", "m-Q8_0.gguf": b"q2"}  # q2: torn
++    publish("c" * 40, {**root, **new}, w._reclaim_replaced_mlx_root(_REPO))
++    a = repo / "snapshots" / ("a" * 40)
++    state2 = _diag(repo, "after-root")
++    missing = [n for n in (*eight, *others) if not (a / n).exists()]
++    assert not missing, f"missing={missing} {state1} {state2}"
++    # The older root went; every file the root job skips, and every precision folder, stayed.
++    assert not any((a / name).exists() for name in ("config.json", "model.safetensors", *old))
++    assert all((a / name).exists() for name in (*eight, *others))
