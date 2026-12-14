@@ -1,0 +1,1026 @@
+diff --git a/studio/backend/core/inference/diffusion_fp8_dequant.py b/studio/backend/core/inference/diffusion_fp8_dequant.py
+index 6172a11f95..ee8f97edd4 100644
+--- a/studio/backend/core/inference/diffusion_fp8_dequant.py
++++ b/studio/backend/core/inference/diffusion_fp8_dequant.py
+@@ -17,10 +17,12 @@ from .rocm_bf16 import is_rocm_torch
+ # ``0`` widens a whole layer at once again (two float32 matrices per call).
+ FP8_DEQUANT_FUSED_ENV = "UNSLOTH_DIFFUSION_FP8_DEQUANT_FUSED"
+ INT8_ONE_PASS_ENV = "UNSLOTH_DIFFUSION_INT8_DEQUANT_ONE_PASS"
++FP8_DEQUANT_ROCM_PITCH_ENV = "UNSLOTH_DIFFUSION_FP8_DEQUANT_ROCM_PITCH"
+ # float32 scratch per chunk; a layer whose whole widen fits stays one expression.
+ CHUNK_SCRATCH_BYTES_CPU = 16 << 20
+ CHUNK_SCRATCH_BYTES_ACCEL = 64 << 20
+ _TRITON_BLOCK = 1024
++_ROCM_ARCH_CACHE: dict = {}
+ _TRITON_STATE: dict = {"kernel": None, "failed": None}
+ _BF16_NAN: dict = {}
+ # Specialisations launched once in eager, so a CUDA-graph capture may replay-record them.
+@@ -67,7 +69,8 @@ def _bf16_nan(device: Any) -> int:
+ 
+ 
+ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+-    """``out[r, c] = (decode(codes[r, c]) * scale[r]).to(out.dtype)``; contiguous 2-D codes / out, fp32 scale."""
++    """``out[r, c] = (decode(codes[r, c]) * scale[r]).to(out.dtype)``; contiguous 2-D codes, row-major (optionally
++    row-pitched) 2-D out with ``out.stride(1) == 1``, fp32 scale."""
+     import torch
+     import triton
+ 
+@@ -75,6 +78,7 @@ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+     if kernel is None:
+         kernel = _TRITON_STATE["kernel"] = _build_kernel()
+     rows, cols = codes.shape
++    out_stride = int(out.stride(0))
+     grid = (rows, triton.cdiv(cols, _TRITON_BLOCK))
+     # No FMA contraction: the multiply rounds once, as torch's.
+     kernel[grid](
+@@ -82,6 +86,7 @@ def launch_triton(codes: Any, scale: Any, out: Any, fmt: Optional[str]) -> None:
+         scale,
+         out,
+         cols,
++        out_stride,
+         FMT = _FMT_ID[fmt],
+         BF16 = out.dtype == torch.bfloat16,
+         BF16_NAN = _bf16_nan(out.device) if out.dtype == torch.bfloat16 else 0,
+@@ -121,12 +126,13 @@ def prewarm_triton(device: Any, dtype: Any, fmts: Any) -> bool:
+                 kernel = _TRITON_STATE["kernel"] = _build_kernel()
+             with torch.cuda.device(index):
+                 for _index, out_dtype, fmt in todo:
+-                    # same specialisation as launch_triton: uint8 codes, fp32 scale, cols % 16 == 0
++                    # same specialisation as launch_triton: uint8 codes, fp32 scale, cols % 16 == 0, out_stride % 16 == 0
+                     kernel.warmup(
+                         torch.uint8,
+                         torch.float32,
+                         out_dtype,
+                         _TRITON_BLOCK,
++                        _TRITON_BLOCK,
+                         FMT = _FMT_ID[fmt],
+                         BF16 = out_dtype == torch.bfloat16,
+                         BF16_NAN = nan,
+@@ -145,7 +151,64 @@ def prewarm_triton(device: Any, dtype: Any, fmts: Any) -> bool:
+     return True
+ 
+ 
+-def _triton_ok(codes: Any, dtype: Any) -> bool:
++def _rocm_pitch_enabled() -> bool:
++    return (os.environ.get(FP8_DEQUANT_ROCM_PITCH_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
++def _rocm_out_pitch(codes: Any, dtype: Any) -> int:
++    """Row pitch P (elements) for a 16-bit dequantized weight on ROCm gfx11xx, matching ``diffusion_rocm_weight_pitch``.
++    Writes directly into an ``[N, K + P][:, :K]`` view so hipBLASLt avoids power-of-two ``lda`` channel aliasing
++    without an extra copy; returns 0 off ROCm, when disabled, for small K, or when TunableOp covers ``(N, K)``."""
++    import torch
++
++    if not _rocm_pitch_enabled():
++        return 0
++    if not getattr(codes, "is_cuda", False) or codes.dim() != 2:
++        return 0
++    if dtype not in (torch.bfloat16, torch.float16) or not is_rocm_torch(torch):
++        return 0
++    rows, cols = int(codes.shape[0]), int(codes.shape[1])
++    from . import diffusion_rocm_weight_pitch as rwp
++
++    if cols < rwp.MIN_IN_FEATURES:
++        return 0
++    dev = getattr(codes, "device", None)
++    idx = getattr(dev, "index", None)
++    arch_key = (idx if idx is not None else str(dev), id(rwp._arch))
++    if arch_key not in _ROCM_ARCH_CACHE:
++        _ROCM_ARCH_CACHE[arch_key] = rwp._arch(dev)
++    p = rwp.pitch(_ROCM_ARCH_CACHE[arch_key])
++    if p <= 0:
++        return 0
++    shapes = rwp.table_shapes()
++    if shapes is not None and ("*" in shapes or (rows, cols) in shapes):
++        return 0
++    return p
++
++
++def _alloc_out(
++    rows: int,
++    cols: int,
++    dtype: Any,
++    device: Any,
++    pitch: int = 0,
++) -> Any:
++    import torch
++    if pitch > 0:
++        return torch.empty((rows, cols + pitch), dtype = dtype, device = device)[:, :cols]
++    return torch.empty((rows, cols), dtype = dtype, device = device)
++
++
++def _triton_ok(
++    codes: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> bool:
+     import torch
+ 
+     if _TRITON_STATE["failed"] is not None or not codes.is_cuda or not codes.is_contiguous():
+@@ -156,12 +219,19 @@ def _triton_ok(codes: Any, dtype: Any) -> bool:
+     if not (0 < rows < (1 << 31) and 0 < cols and -(-cols // _TRITON_BLOCK) < 65536):
+         return False
+     # Under CUDA-graph capture only an already compiled specialisation (no JIT, no NaN probe sync).
+-    return not torch.cuda.is_current_stream_capturing() or _warm_key(codes, dtype) in _WARM
++    return not torch.cuda.is_current_stream_capturing() or _warm_key(codes, dtype, pitch) in _WARM
+ 
+ 
+-def _warm_key(codes: Any, dtype: Any) -> tuple:
++def _warm_key(
++    codes: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> tuple:
+     cols = codes.shape[1]
+-    return (str(codes.device), codes.dtype, dtype, cols % 16 == 0, cols == 1)
++    base = (str(codes.device), codes.dtype, dtype, cols % 16 == 0, cols == 1)
++    if pitch > 0:
++        return (*base, (cols + pitch) % 16 == 0, True)
++    return base
+ 
+ 
+ def _triton_failed(exc: BaseException) -> None:
+@@ -187,11 +257,17 @@ def int8_one_pass_ok(codes: Any, dtype: Any, fmt: Optional[str]) -> bool:
+     return sys.platform == "win32" and is_rocm_torch(torch)
+ 
+ 
+-def int8_one_pass(codes: Any, scale: Any, dtype: Any) -> Any:
++def int8_one_pass(
++    codes: Any,
++    scale: Any,
++    dtype: Any,
++    pitch: int = 0,
++) -> Any:
+     """Bitwise equal to ``(codes.float() * scale[:, None]).to(dtype)``: float32 multiply, rounded once on store."""
+     import torch
+ 
+-    out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++    rows, cols = int(codes.shape[0]), int(codes.shape[1])
++    out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+     torch.mul(codes, scale.reshape(-1, 1), out = out)
+     return out
+ 
+@@ -209,22 +285,25 @@ def dequant_rows(
+     import torch
+ 
+     rows = codes.shape[0]
++    cols = int(codes.shape[1]) if codes.dim() >= 2 else codes.numel() // max(1, rows)
+     scale = scale.reshape(-1)
+     # A per-tensor (one-element) scale is valid: broadcast it, since the kernel and the row chunks read scale[row].
+     if scale.numel() == 1 and rows != 1:
+         scale = scale.expand(rows)
+     if scale.numel() != rows:
+         raise ValueError(f"weight scale has {scale.numel()} values for {rows} rows")
++    pitch = _rocm_out_pitch(codes, dtype)
+     if triton_ok:
+         # Triton launches on the current device's current stream and the capture probe reads that stream too:
+         # both must be the operand's device, not whichever GPU the caller left current.
+         guard = torch.cuda.device(codes.device) if codes.is_cuda else contextlib.nullcontext()
+         with guard:
+-            if _triton_ok(codes, dtype):
+-                out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++            ok = _triton_ok(codes, dtype, pitch) if pitch > 0 else _triton_ok(codes, dtype)
++            if ok:
++                out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+                 try:
+                     launch_triton(codes, scale.contiguous(), out, fmt)
+-                    _WARM.add(_warm_key(codes, dtype))
++                    _WARM.add(_warm_key(codes, dtype, pitch))
+                     return out
+                 except Exception as exc:  # noqa: BLE001 - no Triton / launch failure: chunked torch below
+                     _triton_failed(exc)
+@@ -235,12 +314,15 @@ def dequant_rows(
+             if out is not None:
+                 return out
+     if int8_one_pass_ok(codes, dtype, fmt):
+-        return int8_one_pass(codes, scale, dtype)
+-    cols = codes.numel() // max(1, rows)
++        return int8_one_pass(codes, scale, dtype, pitch)
+     step = chunk_rows(rows, cols, codes.device, 8 if codes.device.type == "mps" else 4)
+     if not step:
++        if pitch > 0:
++            out = _alloc_out(rows, cols, dtype, codes.device, pitch)
++            out.copy_((widen(codes) * scale[:, None]).to(dtype))
++            return out
+         return (widen(codes) * scale[:, None]).to(dtype)
+-    out = torch.empty(codes.shape, dtype = dtype, device = codes.device)
++    out = _alloc_out(rows, cols, dtype, codes.device, pitch)
+     for start in range(0, rows, step):
+         stop = min(rows, start + step)
+         wide = widen(codes[start:stop])
+diff --git a/studio/backend/core/inference/diffusion_fp8_dequant_triton.py b/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
+index 8e7285c914..5b6d95759a 100644
+--- a/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
++++ b/studio/backend/core/inference/diffusion_fp8_dequant_triton.py
+@@ -32,6 +32,7 @@ def dequant_rows_kernel(
+     scale_ptr,
+     out_ptr,
+     cols,
++    out_stride,
+     FMT: tl.constexpr,
+     BF16: tl.constexpr,
+     BF16_NAN: tl.constexpr,
+@@ -40,9 +41,10 @@ def dequant_rows_kernel(
+     row = tl.program_id(0).to(tl.int64)
+     col = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+     mask = col < cols
+-    offs = row * cols + col
++    in_offs = row * cols + col
++    out_offs = row * out_stride + col
+     s = tl.load(scale_ptr + row)
+-    c = tl.load(codes_ptr + offs, mask = mask, other = 0)
++    c = tl.load(codes_ptr + in_offs, mask = mask, other = 0)
+     if FMT == 0:
+         wide = c.to(tl.float32)
+     else:
+@@ -78,4 +80,4 @@ def dequant_rows_kernel(
+             out = _fp16_bits(prod).to(tl.float16, bitcast = True)
+         else:
+             out = prod.to(out_ptr.dtype.element_ty)
+-    tl.store(out_ptr + offs, out, mask = mask)
++    tl.store(out_ptr + out_offs, out, mask = mask)
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index e8a1de1834..457d100ffb 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -1987,23 +1987,41 @@ def accuracy(got: Any, ref: Any) -> dict:
+ 
+ 
+ def _median_ms(fns: dict, rounds: int = 5) -> dict:
+-    """Median CUDA-event ms per callable, interleaved; sinkless probes count toward no plan."""
++    """Median ms per callable, interleaved; sinkless probes count toward no plan. Uses host clock on Windows ROCm
++    (rocm-systems#13190 PAL event timestamp bug) and CUDA events elsewhere."""
++    import time
+     import torch
+ 
++    from .rocm_bf16 import win_rocm_host_clock
++
++    host_clock = win_rocm_host_clock(torch)
++    stream = torch.cuda.current_stream() if host_clock else None
+     _RACE.path = False
+     try:
+         for fn in fns.values():
+             fn()
+             fn()
++        if host_clock:
++            stream.synchronize()
+         times: dict = {name: [] for name in fns}
+         for _ in range(rounds):
+             for name, fn in fns.items():
+-                a, b = torch.cuda.Event(enable_timing = True), torch.cuda.Event(enable_timing = True)
+-                a.record()
+-                fn()
+-                b.record()
+-                b.synchronize()
+-                times[name].append(a.elapsed_time(b))
++                if host_clock:
++                    stream.synchronize()
++                    t0 = time.perf_counter()
++                    fn()
++                    stream.synchronize()
++                    times[name].append((time.perf_counter() - t0) * 1000.0)
++                else:
++                    a, b = (
++                        torch.cuda.Event(enable_timing = True),
++                        torch.cuda.Event(enable_timing = True),
++                    )
++                    a.record()
++                    fn()
++                    b.record()
++                    b.synchronize()
++                    times[name].append(a.elapsed_time(b))
+     finally:
+         _RACE.path = None
+     return {name: sorted(ts)[len(ts) // 2] for name, ts in times.items()}
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+index 6e2a832aff..4ff413f94f 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_speed.py
+@@ -183,9 +183,14 @@ def _on_rocm(device: Any) -> bool:
+ 
+ def _rocm_miopen_immediate(device: Any, logger: Any) -> bool:
+     """As the generic image load (this one never reaches ``apply_speed_optims``); process-global, so not under the
+-    speed switch."""
++    speed switch. Also seeds the shipped MIOpen user db before H3-Image's first conv locks MIOpen's db path."""
+     if not _on_rocm(device):
+         return False
++    try:
++        from . import diffusion_rocm_miopen_db as rocm_miopen_db
++        rocm_miopen_db.seed_process(device, logger)
++    except Exception:  # noqa: BLE001 - MIOpen keeps its own db
++        pass
+     try:
+         from .diffusion_speed import _enable_miopen_immediate
+         return _enable_miopen_immediate(logger)
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 047d2c1b8a..2d8bae56d7 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -190,7 +190,13 @@ def _time_ms(
+     stop = None,
+ ) -> dict:
+     """Median ms per arm. Syncs only the current stream: a device-wide sync can break a sibling capture. ``stop()``
+-    true between rounds (a render arrived at an idle-spell unit) raises ``_Preempted``."""
++    true between rounds (a render arrived at an idle-spell unit) raises ``_Preempted``. Uses host clock on Windows ROCm
++    (rocm-systems#13190 PAL event timestamp bug)."""
++    import time
++
++    from .rocm_bf16 import win_rocm_host_clock
++
++    host_clock = win_rocm_host_clock(torch)
+     stream = torch.cuda.current_stream()
+     for f in fns.values():
+         f()
+@@ -201,14 +207,22 @@ def _time_ms(
+         if stop is not None and stop():
+             raise _Preempted()
+         for nm in names if r % 2 == 0 else names[::-1]:
+-            e0 = torch.cuda.Event(enable_timing = True)
+-            e1 = torch.cuda.Event(enable_timing = True)
+-            e0.record(stream)
+-            for _ in range(_REPS):
+-                fns[nm]()
+-            e1.record(stream)
+-            e1.synchronize()
+-            got[nm].append(e0.elapsed_time(e1) / _REPS)
++            if host_clock:
++                stream.synchronize()
++                t0 = time.perf_counter()
++                for _ in range(_REPS):
++                    fns[nm]()
++                stream.synchronize()
++                got[nm].append((time.perf_counter() - t0) * 1000.0 / _REPS)
++            else:
++                e0 = torch.cuda.Event(enable_timing = True)
++                e1 = torch.cuda.Event(enable_timing = True)
++                e0.record(stream)
++                for _ in range(_REPS):
++                    fns[nm]()
++                e1.record(stream)
++                e1.synchronize()
++                got[nm].append(e0.elapsed_time(e1) / _REPS)
+     return {nm: statistics.median(v) for nm, v in got.items()}
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_rocm_miopen_db.py b/studio/backend/core/inference/diffusion_rocm_miopen_db.py
+index f509ae2f98..4c26ec6997 100644
+--- a/studio/backend/core/inference/diffusion_rocm_miopen_db.py
++++ b/studio/backend/core/inference/diffusion_rocm_miopen_db.py
+@@ -38,6 +38,7 @@ _SHIPPED_MARK = ".unsloth_shipped"
+ _DB_DIR = Path(__file__).resolve().parent / "rocm_miopen_db"
+ _LOCK = threading.RLock()
+ _UNSET = object()
++_STARTUP_OWNER = object()
+ _STATE: dict = {"active": False, "path": None, "snapshot": _UNSET, "owners": set(), "db": None}
+ 
+ 
+@@ -227,6 +228,23 @@ def _restore() -> None:
+     _STATE.update(active = False, path = None, snapshot = _UNSET, db = None)
+ 
+ 
++def seed_process(device: Any = None, logger: Any = None) -> bool:
++    """Seed ``MIOPEN_USER_DB_PATH`` once before the process's first conv runs (MIOpen reads it only once).
++    Holds a process-level claim so unloading an earlier pipeline does not drop the variable before a later
++    pipeline (e.g. Wan 2.2) loads; explicit ``uninstall()`` or ``UNSLOTH_DIFFUSION_ROCM_MIOPEN_DB=0`` still
++    restores it."""
++    ok, why = eligible(device)
++    if not ok:
++        if _STATE["active"] and disabled():
++            uninstall(None)
++        return False
++    with _LOCK:
++        if not _activate(why, logger):
++            return False
++        _STATE["owners"].add(_STARTUP_OWNER)
++    return True
++
++
+ def install_for_pipe(
+     pipe: Any,
+     device: Any = None,
+diff --git a/studio/backend/core/inference/diffusion_speed.py b/studio/backend/core/inference/diffusion_speed.py
+index 5f9b8dbf8a..5b151c35c8 100644
+--- a/studio/backend/core/inference/diffusion_speed.py
++++ b/studio/backend/core/inference/diffusion_speed.py
+@@ -2061,9 +2061,9 @@ def _vae_decode_compile_allowed(pipe: Any, speed_mode: str) -> bool:
+     than 256 on Windows ROCm, where compiled decode skips the routing that keeps it off the broken fused kernels."""
+     if _fused_vae_planned(pipe) or _rocm_fused_vae_planned(pipe):
+         return False
+-    from .diffusion_vae_attn_chunked import vae_has_untrusted_head, windows_rocm
++    from .diffusion_vae_attn_chunked import rocm_untrusted_wide_head_host, vae_has_untrusted_head
+ 
+-    if windows_rocm() and vae_has_untrusted_head(getattr(pipe, "vae", None)):
++    if rocm_untrusted_wide_head_host() and vae_has_untrusted_head(getattr(pipe, "vae", None)):
+         return False
+     if _denoiser_unet(pipe) is not None:
+         return True
+diff --git a/studio/backend/core/inference/diffusion_vae_attn_chunked.py b/studio/backend/core/inference/diffusion_vae_attn_chunked.py
+index 7554dbaa1d..02f345b54d 100644
+--- a/studio/backend/core/inference/diffusion_vae_attn_chunked.py
++++ b/studio/backend/core/inference/diffusion_vae_attn_chunked.py
+@@ -15,6 +15,7 @@ from .diffusion_compiling import is_compiling as _thread_compiling
+ VAE_ATTN_CHUNK_ENV = "UNSLOTH_VAE_ATTN_CHUNKED"
+ VAE_ATTN_CHUNK_MB_ENV = "UNSLOTH_VAE_ATTN_CHUNK_MB"
+ VAE_ATTN_HALF_MATH_ENV = "UNSLOTH_VAE_ATTN_HALF_MATH"
++VAE_ATTN_ROCM_WIDE_HEAD_ENV = "UNSLOTH_VAE_ATTN_ROCM_WIDE_HEAD_GUARD"
+ _FALSE = ("0", "false", "no", "off")
+ # fp32 score bytes per chunk; a full matrix at or under this runs unchunked (FLUX.1 1024x1024 is exactly 1 GiB).
+ DEFAULT_SCORE_BUDGET_MB = 1024
+@@ -94,11 +95,12 @@ def score_budget_bytes(default_mb: int = DEFAULT_SCORE_BUDGET_MB) -> int:
+     return max(1, mb) * 2**20
+ 
+ 
+-# Widest head the Windows ROCm fused SDPA kernels compute correctly. AMD's Windows torch 2.11.0+rocm7.14.0 on gfx1151
+-# accepts head dim 512 (the VAE's single-head mid-block) in flash and efficient attention and returns garbage: relative
+-# error 19-38 against math in fp32 and bf16, NaN through the default dispatch, with or without the AOTriton experimental
+-# switch; 128 and 256 match math. That wrecked every Windows AMD VAE encode / decode (renders and training latents).
++# Widest head the ROCm fused SDPA kernels compute reliably on gfx11 / Windows ROCm. AMD's Windows torch
++# 2.11.0+rocm7.14.0 on gfx1151 accepts head dim 512 in flash/efficient attention and returns garbage (rel err 19-38 /
++# NaN), and Linux ROCm gfx11 (W7900 / 7900 XTX / gfx1151) with AOTriton experimental enabled hits silent corruption /
++# hangs at head dim 384 / 512 (vllm-omni#7484, #10205). 128 and 256 match math.
+ WINDOWS_ROCM_FUSED_MAX_HEAD_DIM = 256
++_LINUX_ROCM_WIDE_HEAD_ARCH_PREFIXES = ("gfx11",)
+ 
+ 
+ def windows_rocm(torch: Any = None) -> bool:
+@@ -114,10 +116,48 @@ def windows_rocm(torch: Any = None) -> bool:
+     return is_rocm_torch(torch)
+ 
+ 
++def _rocm_wide_head_linux_enabled() -> bool:
++    return os.environ.get(VAE_ATTN_ROCM_WIDE_HEAD_ENV, "").strip().lower() not in _FALSE
++
++
++def _rocm_gfx_arch(torch: Any, device: Any = None) -> str:
++    try:
++        from .rocm_bf16 import _device_gfx_arch
++
++        ordinal = getattr(device, "index", None) if device is not None else None
++        if ordinal is None and isinstance(device, int):
++            ordinal = device
++        return _device_gfx_arch(torch, ordinal)
++    except Exception:  # noqa: BLE001
++        return ""
++
++
++def _linux_rocm_gfx11(torch: Any = None, device: Any = None) -> bool:
++    import sys
++
++    if not sys.platform.startswith("linux") or not _rocm_wide_head_linux_enabled():
++        return False
++    if torch is None:
++        try:
++            import torch
++        except Exception:  # noqa: BLE001
++            return False
++    if not is_rocm_torch(torch):
++        return False
++    return _rocm_gfx_arch(torch, device).startswith(_LINUX_ROCM_WIDE_HEAD_ARCH_PREFIXES)
++
++
++def rocm_untrusted_wide_head_host(torch: Any = None, device: Any = None) -> bool:
++    """True on Windows ROCm (any arch) or Linux ROCm gfx11 (unless ``UNSLOTH_VAE_ATTN_ROCM_WIDE_HEAD_GUARD=0``)."""
++    return windows_rocm(torch) or _linux_rocm_gfx11(torch, device)
++
++
+ def _windows_rocm_untrusted_head(q: Any, torch: Any) -> bool:
+     shape = getattr(q, "shape", None) or ()
+     return (
+-        len(shape) > 0 and int(shape[-1]) > WINDOWS_ROCM_FUSED_MAX_HEAD_DIM and windows_rocm(torch)
++        len(shape) > 0
++        and int(shape[-1]) > WINDOWS_ROCM_FUSED_MAX_HEAD_DIM
++        and rocm_untrusted_wide_head_host(torch, getattr(q, "device", None))
+     )
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_vae_fold_race.py b/studio/backend/core/inference/diffusion_vae_fold_race.py
+index 215dd72207..f7f8f9335a 100644
+--- a/studio/backend/core/inference/diffusion_vae_fold_race.py
++++ b/studio/backend/core/inference/diffusion_vae_fold_race.py
+@@ -248,7 +248,13 @@ def _accuracy(conv: Any, two_x: Any, fold: Any, device: Any, dtype: Any, side: i
+ 
+ 
+ def _time_ms(torch: Any, fns: dict, x: Any) -> dict:
+-    """Median ms per arm, ABBA rounds on the current stream (no device-wide sync)."""
++    """Median ms per arm, ABBA rounds on the current stream (no device-wide sync). Uses host clock on Windows ROCm
++    (rocm-systems#13190 PAL event timestamp bug)."""
++    import time
++
++    from .rocm_bf16 import win_rocm_host_clock
++
++    host_clock = win_rocm_host_clock(torch)
+     stream = torch.cuda.current_stream()
+     for _ in range(_WARM):
+         for f in fns.values():
+@@ -258,14 +264,22 @@ def _time_ms(torch: Any, fns: dict, x: Any) -> dict:
+     got: dict = {nm: [] for nm in names}
+     for r in range(_ROUNDS):
+         for nm in names if r % 2 == 0 else names[::-1]:
+-            e0 = torch.cuda.Event(enable_timing = True)
+-            e1 = torch.cuda.Event(enable_timing = True)
+-            e0.record(stream)
+-            for _ in range(_REPS):
+-                fns[nm](x)
+-            e1.record(stream)
+-            e1.synchronize()
+-            got[nm].append(e0.elapsed_time(e1) / _REPS)
++            if host_clock:
++                stream.synchronize()
++                t0 = time.perf_counter()
++                for _ in range(_REPS):
++                    fns[nm](x)
++                stream.synchronize()
++                got[nm].append((time.perf_counter() - t0) * 1000.0 / _REPS)
++            else:
++                e0 = torch.cuda.Event(enable_timing = True)
++                e1 = torch.cuda.Event(enable_timing = True)
++                e0.record(stream)
++                for _ in range(_REPS):
++                    fns[nm](x)
++                e1.record(stream)
++                e1.synchronize()
++                got[nm].append(e0.elapsed_time(e1) / _REPS)
+     return {nm: statistics.median(v) for nm, v in got.items()}
+ 
+ 
+diff --git a/studio/backend/core/inference/rocm_bf16.py b/studio/backend/core/inference/rocm_bf16.py
+index b17eafbf84..484eb6a2ed 100644
+--- a/studio/backend/core/inference/rocm_bf16.py
++++ b/studio/backend/core/inference/rocm_bf16.py
+@@ -10,6 +10,7 @@ import re
+ from typing import Any, Optional
+ 
+ ROCM_BF16_ENV = "UNSLOTH_STUDIO_ROCM_BF16"
++WIN_ROCM_HOST_CLOCK_ENV = "UNSLOTH_DIFFUSION_ROCM_WIN_HOST_CLOCK"
+ 
+ # GCN gfx6xx-8xx, Vega gfx90x except gfx908 / gfx90a (MFMA), RDNA1/2 gfx101x-103x. Unknown targets keep torch's answer.
+ _NO_NATIVE_BF16_ARCH = re.compile(r"^gfx(?:[6-8][0-9a-f]{2}|90[0-79c]|10[0-3][0-9a-f])$")
+@@ -23,6 +24,29 @@ def is_rocm_torch(torch: Any) -> bool:
+     )
+ 
+ 
++def win_rocm_host_clock(torch: Any = None) -> bool:
++    """True on Windows ROCm when races should time via ``stream.synchronize() + time.perf_counter()`` instead of
++    ``torch.cuda.Event.elapsed_time`` (rocm-systems#13190: Windows PAL leaves ``profileTs_`` stale across events).
++    Kill switch ``UNSLOTH_DIFFUSION_ROCM_WIN_HOST_CLOCK=0`` restores event timing."""
++    import sys
++
++    if sys.platform != "win32":
++        return False
++    if (os.environ.get(WIN_ROCM_HOST_CLOCK_ENV) or "").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    if torch is None:
++        try:
++            import torch
++        except Exception:  # noqa: BLE001
++            return False
++    return is_rocm_torch(torch)
++
++
+ def rocm_bf16_forced_off() -> bool:
+     return os.environ.get(ROCM_BF16_ENV, "").strip().lower() in ("0", "false", "no", "off")
+ 
+diff --git a/studio/backend/tests/test_diffusion_fp8_dequant.py b/studio/backend/tests/test_diffusion_fp8_dequant.py
+index 0738a11f54..567cef7d97 100644
+--- a/studio/backend/tests/test_diffusion_fp8_dequant.py
++++ b/studio/backend/tests/test_diffusion_fp8_dequant.py
+@@ -534,3 +534,128 @@ def test_one_element_scale_broadcasts_on_kernel_and_chunked_paths(monkeypatch):
+     assert torch.equal(got, want)
+     with pytest.raises(ValueError):
+         fd.dequant_rows(codes, torch.ones(3), torch.bfloat16, lambda c: c.float(), triton_ok = False)
++
++
++def test_rocm_gfx11_dequant_writes_pitched_weight_and_honors_guards(monkeypatch):
++    import types
++
++    from core.inference import diffusion_rocm_weight_pitch as rwp
++
++    fd = _fd()
++    fd._ROCM_ARCH_CACHE.clear()
++    monkeypatch.delenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV, raising = False)
++    monkeypatch.delenv(rwp.PITCH_ENV, raising = False)
++    monkeypatch.setattr(fd, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(rwp, "_arch", lambda dev: "gfx1151")
++    monkeypatch.setattr(rwp, "table_shapes", lambda: None)
++
++    def fake_codes(rows, cols):
++        return types.SimpleNamespace(
++            is_cuda = True,
++            dim = lambda: 2,
++            shape = (rows, cols),
++            device = types.SimpleNamespace(type = "cuda", index = 0),
++        )
++
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 64
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.float16) == 64
++    assert fd._rocm_out_pitch(fake_codes(32, 512), torch.bfloat16) == 0
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.float32) == 0
++
++    monkeypatch.setattr(rwp, "table_shapes", lambda: {(32, 1024)})
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    assert fd._rocm_out_pitch(fake_codes(64, 1024), torch.bfloat16) == 64
++    monkeypatch.setattr(rwp, "table_shapes", lambda: None)
++
++    monkeypatch.setenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV, "0")
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    monkeypatch.delenv(fd.FP8_DEQUANT_ROCM_PITCH_ENV)
++
++    monkeypatch.setenv(rwp.PITCH_ENV, "0")
++    assert fd._rocm_out_pitch(fake_codes(32, 1024), torch.bfloat16) == 0
++    monkeypatch.delenv(rwp.PITCH_ENV)
++
++    # Verify pitched output stride and bitwise equality on dequant_rows (chunked + Triton + int8_one_pass).
++    codes = torch.randint(-127, 127, (8, 1024), dtype = torch.int8)
++    scale = torch.linspace(0.25, 1.5, 8, dtype = torch.float32)
++    want = (codes.float() * scale[:, None]).to(torch.bfloat16)
++
++    monkeypatch.setattr(fd, "_rocm_out_pitch", lambda c, dt: 64)
++    monkeypatch.setattr(fd, "chunk_rows", lambda *a, **k: 3)
++    got_chunked = fd.dequant_rows(
++        codes, scale, torch.bfloat16, lambda c: c.float(), triton_ok = False
++    )
++    assert got_chunked.shape == (8, 1024) and got_chunked.stride() == (1088, 1)
++    assert torch.equal(_bits(got_chunked.contiguous()), _bits(want))
++
++    got_one_pass = fd.int8_one_pass(codes, scale, torch.bfloat16, pitch = 64)
++    assert got_one_pass.shape == (8, 1024) and got_one_pass.stride() == (1088, 1)
++    assert torch.equal(_bits(got_one_pass.contiguous()), _bits(want))
++
++    seen_strides = []
++
++    def fake_launch(c, s, out, fmt):
++        seen_strides.append(out.stride())
++        out.copy_((c.float() * s[:, None]).to(out.dtype))
++
++    monkeypatch.setattr(fd, "_triton_ok", lambda *a: True)
++    monkeypatch.setattr(fd, "launch_triton", fake_launch)
++    got_triton = fd.dequant_rows(codes, scale, torch.bfloat16, lambda c: c.float(), triton_ok = True)
++    assert seen_strides == [(1088, 1)]
++    assert got_triton.shape == (8, 1024) and got_triton.stride() == (1088, 1)
++    assert torch.equal(_bits(got_triton.contiguous()), _bits(want))
++
++
++_INTERP_PITCHED = textwrap.dedent(
++    """
++    import json, os, sys
++    os.environ["TRITON_INTERPRET"] = "1"
++    sys.path.insert(0, sys.argv[1])
++    import torch
++    import core.inference.diffusion_fp8_dequant as fd
++    res = []
++    for fmt in ("float8_e4m3fn", "float8_e5m2", None):
++        for cols in (1024, 1025):
++            codes = torch.randint(0, 256, (4, cols), dtype = torch.uint8).contiguous()
++            if fmt is None:
++                codes = codes.view(torch.int8)
++            scales = torch.tensor([0.5, 1.25, 2.0**-10, -0.75], dtype = torch.float32)
++            wide = codes.to(torch.float32) if fmt is None else codes.view(getattr(torch, fmt)).to(torch.float32)
++            for dt in (torch.bfloat16, torch.float16):
++                ref = (wide * scales[:, None]).to(dt)
++                buf = torch.full((4, cols + 64), 7, dtype = dt)
++                out = buf[:, :cols]
++                fd.launch_triton(codes, scales, out, fmt)
++                nan = torch.isnan(ref)
++                pad_intact = bool(torch.equal(buf[:, cols:], torch.full((4, 64), 7, dtype = dt)))
++                res.append(dict(
++                    fmt = fmt, cols = cols, dtype = str(dt),
++                    stride = list(out.stride()),
++                    nan_pos = bool(torch.equal(torch.isnan(out), nan)),
++                    values = bool(torch.equal(out.contiguous().view(torch.int16)[~nan], ref.view(torch.int16)[~nan])),
++                    pad_intact = pad_intact,
++                ))
++    print("RESULT " + json.dumps(res))
++    """
++)
++
++
++def test_triton_kernel_pitched_out_stride_is_bitwise_under_interpreter():
++    pytest.importorskip("triton")
++    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    env = dict(os.environ, TRITON_INTERPRET = "1", CUDA_VISIBLE_DEVICES = "")
++    proc = subprocess.run(
++        [sys.executable, "-c", _INTERP_PITCHED, backend_dir],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 600,
++    )
++    line = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
++    if not line and "interpret" in proc.stderr.lower() and "not supported" in proc.stderr.lower():
++        pytest.skip(f"Triton interpreter cannot run here: {proc.stderr[-400:]}")
++    assert line, proc.stderr[-4000:]
++    res = json.loads(line[0][len("RESULT ") :])
++    for r in res:
++        assert r["stride"] == [r["cols"] + 64, 1], r
++        assert r["nan_pos"] and r["values"] and r["pad_intact"], r
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rocm.py b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+index 916d1edfb1..ce1f7d54bd 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rocm.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+@@ -603,3 +603,66 @@ def test_direct_launch_never_crosses_cards(monkeypatch):
+         ("regular", 1),
+     ], log
+     assert T._FAST_LAUNCH["ok"] is True
++
++
++def test_win_rocm_host_clock_gate_and_median_ms_uses_host_clock(monkeypatch):
++    import time
++
++    from core.inference import rocm_bf16
++
++    monkeypatch.delenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV, raising = False)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(sys, "platform", "win32")
++    assert rocm_bf16.win_rocm_host_clock(torch) is True
++    monkeypatch.setenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV, "0")
++    assert rocm_bf16.win_rocm_host_clock(torch) is False
++    monkeypatch.delenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV)
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert rocm_bf16.win_rocm_host_clock(torch) is False
++
++    # On win32 ROCm, _median_ms must use stream.synchronize() + time.perf_counter(), never torch.cuda.Event.
++    monkeypatch.setattr(sys, "platform", "win32")
++    syncs = [0]
++    clock = [0.0]
++
++    class _Stream:
++        def synchronize(self):
++            syncs[0] += 1
++
++    def forbid_event(*a, **k):
++        raise AssertionError("torch.cuda.Event must not be used on Windows ROCm")
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
++    monkeypatch.setattr(torch.cuda, "Event", forbid_event)
++    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
++
++    def make_fn(delta_s):
++        def fn():
++            clock[0] += delta_s
++
++        return fn
++
++    got = I._median_ms({"fast": make_fn(0.002), "slow": make_fn(0.005)}, rounds = 3)
++    assert got["fast"] == pytest.approx(2.0) and got["slow"] == pytest.approx(5.0)
++    assert syncs[0] >= 1 + 2 * 3 * 2
++
++    # Kill switch restores CUDA event timing.
++    monkeypatch.setenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV, "0")
++    events_made = [0]
++
++    class _FakeEvent:
++        def __init__(self, enable_timing = False):
++            events_made[0] += 1
++
++        def record(self, stream = None):
++            pass
++
++        def synchronize(self):
++            pass
++
++        def elapsed_time(self, other):
++            return 7.5
++
++    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
++    got_ev = I._median_ms({"a": lambda: None}, rounds = 2)
++    assert got_ev == {"a": 7.5} and events_made[0] == 4
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+index 6204dc49d2..3f2c1f77bd 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+@@ -503,3 +503,37 @@ def test_shipped_preraced_keys_name_todays_gfx1151_tile():
+         live = race._skey((0, n, k, int(mb[1:]), "torch.bfloat16", False), cfg)
+         # the short-K tile runs with redirected lanes by default; _preraced_today matches without that suffix
+         assert live.removesuffix("|zero_tail") == skey
++
++
++def test_win_rocm_time_ms_uses_host_clock(monkeypatch):
++    import time
++
++    from core.inference import rocm_bf16
++
++    monkeypatch.delenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV, raising = False)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(sys, "platform", "win32")
++
++    clock = [0.0]
++    syncs = [0]
++
++    class _Stream:
++        def synchronize(self):
++            syncs[0] += 1
++
++    def forbid_event(*a, **k):
++        raise AssertionError("torch.cuda.Event must not be used on Windows ROCm")
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
++    monkeypatch.setattr(torch.cuda, "Event", forbid_event)
++    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
++
++    def arm(dt):
++        def run():
++            clock[0] += dt
++
++        return run
++
++    got = race._time_ms(torch, {"today": arm(0.004), "fast": arm(0.001)})
++    assert got["today"] == pytest.approx(4.0) and got["fast"] == pytest.approx(1.0)
++    assert syncs[0] >= 1 + 2 * race._ROUNDS * 2
+diff --git a/studio/backend/tests/test_diffusion_rocm_miopen_db.py b/studio/backend/tests/test_diffusion_rocm_miopen_db.py
+index 4afd911f34..392f9fc523 100644
+--- a/studio/backend/tests/test_diffusion_rocm_miopen_db.py
++++ b/studio/backend/tests/test_diffusion_rocm_miopen_db.py
+@@ -267,3 +267,49 @@ def test_shipped_dbs_are_package_data():
+     root = Path(md.__file__).resolve().parents[4]
+     text = (root / "pyproject.toml").read_text(encoding = "utf-8")
+     assert '"backend/core/inference/rocm_miopen_db/*/*"' in text
++
++
++def test_seed_process_keeps_miopen_db_across_pipe_release_and_honors_opt_out(env, monkeypatch):
++    import os
++
++    _ship(env / "shipped")
++    assert md.seed_process()
++    dest = os.environ.get(md.USER_DB_ENV)
++    assert dest and Path(dest) == env / "cache" / "miopen_db" / "gfx1151_win_test"
++    # An earlier pipeline loading and unloading must not clear the process-seeded db before Wan loads.
++    p1 = _pipe()
++    assert md.install_for_pipe(p1)
++    md.release(p1)
++    assert os.environ.get(md.USER_DB_ENV) == dest
++    assert md.is_active()
++    # Opting out restores the variable cleanly.
++    monkeypatch.setenv(md.MIOPEN_DB_ENV, "0")
++    assert not md.seed_process()
++    assert md.USER_DB_ENV not in os.environ and not md.is_active()
++
++
++def test_warm_hardware_and_h3_image_seed_miopen_db_before_first_conv(monkeypatch):
++    from utils import torch_warmup
++    from utils import hardware
++    from core.inference import diffusion_minimax_h3_image_speed as h3_speed
++    from core.inference import diffusion_speed as ds
++    from core.inference import rocm_bf16
++
++    events = []
++    monkeypatch.setattr(
++        hardware, "ensure_hardware_detected", lambda epoch = None: events.append("hw")
++    )
++    monkeypatch.setattr(
++        md, "seed_process", lambda device = None, logger = None: events.append(("seed", device)) or True
++    )
++    torch_warmup._warm_hardware(None)
++    assert events == ["hw", ("seed", None)]
++
++    events.clear()
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(
++        ds, "_enable_miopen_immediate", lambda logger = None: events.append("imm") or True
++    )
++    assert h3_speed._rocm_miopen_immediate("cuda", None) is True
++    assert events == [("seed", "cuda"), "imm"]
+diff --git a/studio/backend/tests/test_diffusion_vae_attn_chunked.py b/studio/backend/tests/test_diffusion_vae_attn_chunked.py
+index 3547367225..4b1d40aceb 100644
+--- a/studio/backend/tests/test_diffusion_vae_attn_chunked.py
++++ b/studio/backend/tests/test_diffusion_vae_attn_chunked.py
+@@ -550,3 +550,70 @@ def test_mode_matches_through_an_sdpa_wrapper(rocm, monkeypatch, redispatch):
+             out = F.scaled_dot_product_attention(q, q, q)
+     assert mode.chunked == 1
+     torch.testing.assert_close(out, ref, atol = 1e-5, rtol = 1e-5)
++
++
++def test_linux_rocm_gfx11_wide_head_guard_blocks_fused_sdpa_and_compile(monkeypatch):
++    import sys
++
++    from core.inference import diffusion_speed as S
++
++    monkeypatch.delenv(C.VAE_ATTN_ROCM_WIDE_HEAD_ENV, raising = False)
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(torch.version, "hip", "7.13.0", raising = False)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda idx = 0: types.SimpleNamespace(gcnArchName = "gfx1151:sramecc-:xnack-"),
++    )
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.backends.cuda, "SDPAParams", lambda *a: object())
++    monkeypatch.setattr(torch.backends.cuda, "can_use_flash_attention", lambda p, d: True)
++    monkeypatch.setattr(torch.backends.cuda, "can_use_efficient_attention", lambda p, d: True)
++
++    def fake_q(head_dim):
++        return types.SimpleNamespace(
++            device = types.SimpleNamespace(type = "cuda", index = 0),
++            dtype = torch.bfloat16,
++            shape = (1, 1, 1024, head_dim),
++            requires_grad = False,
++        )
++
++    # Linux ROCm gfx1151: heads > 256 (384, 512) are blocked; heads <= 256 stay fused.
++    assert C.fused_sdpa_available(fake_q(512), fake_q(512), fake_q(512)) is False
++    assert C.fused_sdpa_available(fake_q(384), fake_q(384), fake_q(384)) is False
++    assert C.fused_sdpa_available(fake_q(256), fake_q(256), fake_q(256)) is True
++    assert C.rocm_untrusted_wide_head_host(torch, 0) is True
++
++    # gfx1100 (RX 7900 XTX / W7900) is also guarded; non-gfx11 (e.g. gfx942) is not.
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda idx = 0: types.SimpleNamespace(gcnArchName = "gfx1100"),
++    )
++    assert C.fused_sdpa_available(fake_q(384), fake_q(384), fake_q(384)) is False
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda idx = 0: types.SimpleNamespace(gcnArchName = "gfx942"),
++    )
++    assert C.fused_sdpa_available(fake_q(512), fake_q(512), fake_q(512)) is True
++
++    # Restore gfx1151 and verify compiled VAE decode is also declined for wide-head VAEs.
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda idx = 0: types.SimpleNamespace(gcnArchName = "gfx1151"),
++    )
++    vae = _tiny_vae("AutoencoderKLWan")
++    pipe = types.SimpleNamespace(vae = vae)
++    monkeypatch.setattr(S, "_fused_vae_planned", lambda _p: False)
++    monkeypatch.setattr(S, "_rocm_fused_vae_planned", lambda _p: False)
++    assert S._vae_decode_compile_allowed(pipe, S.SPEED_MAX) is False
++
++    # Kill switch restores stock Linux gfx11 behavior while leaving Windows ROCm guarded.
++    monkeypatch.setenv(C.VAE_ATTN_ROCM_WIDE_HEAD_ENV, "0")
++    assert C.fused_sdpa_available(fake_q(512), fake_q(512), fake_q(512)) is True
++    assert C.rocm_untrusted_wide_head_host(torch, 0) is False
++    monkeypatch.setattr(sys, "platform", "win32")
++    assert C.rocm_untrusted_wide_head_host(torch, 0) is True
++    assert C.fused_sdpa_available(fake_q(512), fake_q(512), fake_q(512)) is False
+diff --git a/studio/backend/tests/test_diffusion_vae_fold_race.py b/studio/backend/tests/test_diffusion_vae_fold_race.py
+index 5f585e51f0..e8fff6a92a 100644
+--- a/studio/backend/tests/test_diffusion_vae_fold_race.py
++++ b/studio/backend/tests/test_diffusion_vae_fold_race.py
+@@ -562,3 +562,37 @@ def test_idle_race_launches_nothing_while_a_capture_records_on_its_card(monkeypa
+     )  # noqa: SLF001
+     race.run_idle_job(job)
+     assert events == ["race", ("sync", 1), ("empty", 0)] and store.puts == 1
++
++
++def test_win_rocm_time_ms_uses_host_clock(monkeypatch):
++    import time
++
++    from core.inference import rocm_bf16
++
++    monkeypatch.delenv(rocm_bf16.WIN_ROCM_HOST_CLOCK_ENV, raising = False)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(sys, "platform", "win32")
++
++    clock = [0.0]
++    syncs = [0]
++
++    class _Stream:
++        def synchronize(self):
++            syncs[0] += 1
++
++    def forbid_event(*a, **k):
++        raise AssertionError("torch.cuda.Event must not be used on Windows ROCm")
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
++    monkeypatch.setattr(torch.cuda, "Event", forbid_event)
++    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
++
++    def arm(dt):
++        def run(_x):
++            clock[0] += dt
++
++        return run
++
++    got = race._time_ms(torch, {"2x": arm(0.006), "fold": arm(0.002)}, None)
++    assert got["2x"] == pytest.approx(6.0) and got["fold"] == pytest.approx(2.0)
++    assert syncs[0] >= 1 + 2 * race._ROUNDS * 2
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index 5899c4d1dc..b436a4107c 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -180,6 +180,12 @@ def _run_stage(name: str, fn) -> None:
+ def _warm_hardware(epoch: Optional[int] = None) -> None:
+     from utils.hardware import ensure_hardware_detected
+     ensure_hardware_detected(epoch)
++    # Seed MIOPEN_USER_DB_PATH once before any model/VAE runs a conv (MIOpen reads it only on the first conv).
++    try:
++        from core.inference.diffusion_rocm_miopen_db import seed_process as _seed_miopen_db
++        _seed_miopen_db(logger = logger)
++    except Exception as exc:  # noqa: BLE001 -- MIOpen keeps its own db on failure
++        logger.debug("rocm miopen db startup seed skipped: %r", exc)
+ 
+ 
+ def _warm_transformers() -> None:
