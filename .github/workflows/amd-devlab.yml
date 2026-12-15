@@ -1,0 +1,96 @@
+name: AMD DevLab vk upload ring speed (llama.cpp 596, base vs mirror head vs ring off)
+
+on:
+  push:
+    branches: [amd-devlab-vk-ring-speed-pr596]
+
+permissions: {}
+
+jobs:
+  amd:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 150
+    env:
+      BASE_REPO: https://github.com/unslothai/llama.cpp
+      BASE_SHA: efa8709c5421c9c9303aeab8e3a30efa5534c118
+      HEAD_REPO: https://github.com/LeoBorcherding/llama.cpp
+      HEAD_SHA: a4871b219225cd902dcfe989d0064c221bda9718
+      MODEL_URL: https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-UD-Q4_K_XL.gguf
+    steps:
+      - name: Hardware
+        run: |
+          uname -a
+          cat /etc/os-release | head -4
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -h
+          lspci -nn | grep -iE 'vga|display|processing accelerator' || true
+          df -h "$RUNNER_TEMP" | tail -1
+
+      - name: Bootstrap (cmake, ninja, Vulkan SDK)
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"/{tmp,src,sdk,models}
+          python3 -m venv "$W/venv"
+          "$W/venv/bin/pip" install -q cmake ninja
+          V=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt)
+          echo "Vulkan SDK $V"
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/$V/linux/vulkan_sdk.tar.xz" | tar -xJ -C "$W/sdk" --strip-components=1
+
+      - name: Vulkan device
+        run: |
+          W="$RUNNER_TEMP/w"; source "$W/sdk/setup-env.sh"
+          vulkaninfo 2>/dev/null | grep -iE 'deviceName|driverInfo|driverName|apiVersion|maxBufferSize' | sort -u || true
+
+      - name: Fetch sources and model
+        run: |
+          W="$RUNNER_TEMP/w"
+          for arm in base head; do
+            if [ $arm = base ]; then R=$BASE_REPO; S=$BASE_SHA; else R=$HEAD_REPO; S=$HEAD_SHA; fi
+            git init -q "$W/src/$arm"
+            git -C "$W/src/$arm" fetch -q --depth 1 "$R" "$S"
+            git -C "$W/src/$arm" checkout -q FETCH_HEAD
+            echo "$arm: $(git -C "$W/src/$arm" rev-parse HEAD)"
+          done
+          curl -fsSL --retry 3 -o "$W/models/m.gguf" "$MODEL_URL"
+          ls -l "$W/models/m.gguf"
+
+      - name: Build base and head (Vulkan, Release)
+        run: |
+          W="$RUNNER_TEMP/w"; source "$W/sdk/setup-env.sh"; export PATH="$W/venv/bin:$PATH" TMPDIR="$W/tmp"
+          for arm in base head; do
+            cmake -S "$W/src/$arm" -B "$W/build-$arm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF > "$W/cfg-$arm.log" 2>&1 || { tail -40 "$W/cfg-$arm.log"; exit 1; }
+            cmake --build "$W/build-$arm" -j "$(nproc)" --target llama-bench > "$W/build-$arm.log" 2>&1 || { tail -60 "$W/build-$arm.log"; exit 1; }
+            echo "$arm built"
+          done
+
+      - name: Bench, 3 rotated rounds (base / head / head ring off) x (mmap default, --no-host 1)
+        run: |
+          set +e
+          W="$RUNNER_TEMP/w"; source "$W/sdk/setup-env.sh"; export TMPDIR="$W/tmp"
+          M="$W/models/m.gguf"
+          SUM="$W/summary.tsv"; printf 'load\tround\tarm\ttest\tts\tring_line\texit\n' > "$SUM"
+          one() {  # load round arm
+            local load=$1 r=$2 arm=$3 bin envs LA
+            case $arm in base) bin=base; envs="";; head) bin=head; envs="";; ringoff) bin=head; envs="GGML_VK_UPLOAD_RING_MIB=0";; esac
+            case $load in mmap) LA="";; nohost) LA="--no-host 1";; esac
+            local log="$W/$load-r$r-$arm.log"
+            env $envs timeout 1500 "$W/build-$bin/bin/llama-bench" -v -m "$M" -dev Vulkan0 -ngl 99 -ncmoe 99 -mmp 1 $LA -p 512,2048 -n 128 -r 1 -o md > "$log" 2>&1
+            local rc=$? ring=$(grep -m1 -o 'upload ring [0-9]* MiB' "$log")
+            for t in pp512 pp2048 tg128; do
+              local ts=$(grep -E "\| +$t " "$log" | awk -F'|' '{print $(NF-1)}' | awk '{print $1}')
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$load" "$r" "$arm" "$t" "${ts:--}" "${ring:-none}" "$rc" >> "$SUM"
+            done
+            echo "$load r$r $arm exit=$rc ring=${ring:-none}"; grep -E '\| +(pp|tg)[0-9]+ ' "$log"
+            [ $rc -ne 0 ] && tail -20 "$log"
+          }
+          for load in mmap nohost; do
+            for r in 1 2 3; do
+              case $r in 1) order="base head ringoff";; 2) order="head ringoff base";; 3) order="ringoff base head";; esac
+              for arm in $order; do one $load $r $arm; done
+            done
+          done
+          grep -m4 -E 'CPU_Mapped|Vulkan_Host|CPU model buffer|model buffer size' "$W/nohost-r1-head.log" "$W/mmap-r1-head.log"
+          echo "=================== SUMMARY"
+          cat "$SUM"
+          echo "=================== MEANS"
+          awk -F'\t' 'NR>1 && $5!="-" {k=$1"\t"$3"\t"$4; s[k]+=$5; n[k]++} END {for (k in s) printf "%s\t%.2f\t(n=%d)\n", k, s[k]/n[k], n[k]}' "$SUM" | sort
