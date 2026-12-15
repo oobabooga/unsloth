@@ -28,9 +28,9 @@ cmake -S "$S" -B "$S/build" -G Ninja -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_U
   -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CCACHE=OFF > "$I/cmake.log" 2>&1 || { echo "FATAL: cmake"; tail -40 "$I/cmake.log"; exit 2; }
 grep -E "^(GGML_HIP|GPU_TARGETS|AMDGPU_TARGETS|GGML_HIP_GRAPHS)[:=]" "$S/build/CMakeCache.txt" | tee -a "$I/tools.txt"
 tb=$(date +%s)
-ninja -C "$S/build" -j "$(nproc)" > "$I/ninja.log" 2>&1; rc=$?
+ninja -C "$S/build" -j "$(nproc)" -k 0 > "$I/ninja.log" 2>&1; rc=$?
 echo "ninja rc=$rc in $(( $(date +%s) - tb )) s"
-grep -E "^FAILED:" "$I/ninja.log" | sort -u | head -20
+grep -E "^FAILED:" "$I/ninja.log" | sort -u | head -60; grep -cE "^FAILED:.*(ggml-hip|ggml-cuda)" "$I/ninja.log" | sed "s/^/HIP object failures: /"
 [ -x "$S/build/bin/llama-server" ] || { echo "FATAL: no llama-server"; grep -E "error:" "$I/ninja.log" | head -30; exit 3; }
 P="$W/pack"; mkdir -p "$P"
 ( cd "$S/build/bin" && cp -a llama-server lib*.so* "$P/" && for x in test-backend-ops llama-perplexity; do [ "${F3_TESTS:-OFF}" = ON ] && [ -e "$x" ] && cp -a "$x" "$P/"; done; true )
