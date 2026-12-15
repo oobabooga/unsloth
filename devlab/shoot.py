@@ -29,8 +29,23 @@ async def main():
         await page.wait_for_timeout(3000)
         await maybe_click(page, "Remind me later")
         await page.get_by_text("Select model", exact = True).first.click()
-        await page.wait_for_timeout(2500)
-        await page.get_by_role("button", name = f"Run settings for {label} {quant}").first.click()
+        await page.wait_for_timeout(3000)
+
+        async def labels():
+            return await page.eval_on_selector_all(
+                "[aria-label]", "els => els.map(e => e.getAttribute('aria-label')).filter(l => l.includes('Run settings'))"
+            )
+
+        target = f"Run settings for {label} {quant}"
+        found = await labels()
+        if target not in found:
+            await maybe_click(page, label)
+            await page.wait_for_timeout(2000)
+            found = await labels()
+        print("run settings labels:", found)
+        await page.screenshot(path = f"{prefix}-picker.png")
+        name = target if target in found else f"Run settings for {label}"
+        await page.get_by_role("button", name = name).first.click(timeout = 15000)
         await page.wait_for_timeout(4000)
         box = page.locator("input[aria-label='Context']").first
         await box.click()

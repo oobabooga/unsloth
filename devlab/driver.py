@@ -162,15 +162,15 @@ def llama_log_excerpt(name):
     return files[-1], lines[:120]
 
 
-def load(name, scenario):
+def load(name, scenario, extra = None):
     offset = os.path.getsize(SIDES[name]["log"])
-    body = {"model_path": MODEL, "gguf_variant": VARIANT, "max_seq_length": 32768, "cache_type_kv": "q8_0"}
+    body = {"model_path": MODEL, "gguf_variant": VARIANT, "max_seq_length": 32768, "cache_type_kv": "q8_0", **(extra or {})}
     t0 = time.time()
     code, r = api(name, "POST", "/api/inference/load", body, timeout = 3600)
     took = round(time.time() - t0, 1)
     new = server_lines_since(name, offset)
     starts = [l for l in new.splitlines() if "Starting llama-server" in l]
-    notes = [l for l in new.splitlines() if re.search(r"Overriding the unmapped|Lookup tables|lazy", l)]
+    notes = [l for l in new.splitlines() if re.search(r"Overriding the unmapped|Lookup tables|lazy|GB is available", l)]
     argv = starts[-1] if starts else ""
     flags = re.findall(r"--(?:load-mode|lazy-mode|device|gpu-layers|fit|n-gpu-layers) \S+|-ngl \S+", argv)
     status = api(name, "GET", "/api/inference/status")[1]
@@ -214,19 +214,43 @@ def hog_to(target_gib):
     return proc, avail
 
 
+LOADS = {"default": {}, "manual20": {"gpu_memory_mode": "manual", "gpu_layers": 20}}
+HOG = {"proc": None}
+
+
+def rehog(tag):
+    """Fresh hog before each step, so every side sees the same free RAM."""
+    if HOG["proc"]:
+        HOG["proc"].kill()
+        HOG["proc"].wait()
+        HOG["proc"] = None
+        time.sleep(15)
+    if tag != "pressure":
+        return probe().get("avail_mib")
+    HOG["proc"], _ = hog_to(float(E.get("TARGET_AVAIL_GIB", "24")))
+    return probe().get("avail_mib")
+
+
 def scenario(tag):
-    rec = {"probe": probe()}
+    rec = {"probe": probe(), "estimates": {}, "loads": {}, "ui": {}}
     log(tag, "probe", rec["probe"])
+    rec["avail_before_estimates_mib"] = rehog(tag)
     rec["estimates"] = {c: {s: estimate(s, ex) for s in SIDES} for c, ex in ESTIMATES.items()}
     log(tag, "estimates", json.dumps(rec["estimates"]))
-    save()
     rec["ui"] = {s: shoot(s, tag) for s in SIDES}
     save()
-    rec["loads"] = {}
-    for s in SIDES:
-        rec["loads"][s] = load(s, tag)
-        log(tag, "load", s, rec["loads"][s]["http"], rec["loads"][s]["flags"], rec["loads"][s]["seconds"], "s")
-        save()
+    for cfg, extra in LOADS.items():
+        if tag == "fits" and cfg != "default":
+            continue
+        for s in SIDES:
+            avail = rehog(tag)
+            est = estimate(s, extra)
+            out = load(s, f"{tag}-{cfg}", extra)
+            out.update(avail_mib = avail, estimate = est)
+            rec["loads"][f"{cfg}-{s}"] = out
+            log(tag, cfg, s, "avail", avail, "estimate on_disk", est.get("lookup_table_on_disk"),
+                "launch", out["http"], out["flags"], out["seconds"], "s")
+            save()
     RESULTS["scenarios"][tag] = rec
     save()
 
@@ -243,16 +267,12 @@ def main():
         auth(s)
         RESULTS.setdefault("system", {})[s] = api(s, "GET", "/api/system")[1]
     save()
-    hog = None
     try:
         for tag in E.get("SCENARIOS", "fits,pressure").split(","):
-            if tag == "pressure":
-                hog, before = hog_to(float(E.get("TARGET_AVAIL_GIB", "24")))
-                RESULTS["hog_from_avail_mib"] = before
             scenario(tag)
     finally:
-        if hog:
-            hog.kill()
+        if HOG["proc"]:
+            HOG["proc"].kill()
         for s in SIDES:
             SIDES[s]["proc"].kill()
         save()
