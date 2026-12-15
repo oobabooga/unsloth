@@ -65,8 +65,23 @@ def venv_python(venv: Path) -> str:
     return str(venv / ("Scripts/python.exe" if WIN else "bin/python"))
 
 
+_UV = []
+
+
+def find_uv(log: Path):
+    """uv (pip cannot resolve the ROCm torch index against PyPI): on PATH, else installed into the job venv."""
+    if not _UV:
+        uv = shutil.which("uv")
+        if not uv:
+            sh([sys.executable, "-m", "pip", "install", "-q", "uv"], log, timeout = 600)
+            cand = Path(sys.executable).parent / ("uv.exe" if WIN else "uv")
+            uv = str(cand) if cand.is_file() else None
+        _UV.append(uv)
+    return _UV[0]
+
+
 def pip_cmd(py: str):
-    uv = shutil.which("uv")
+    uv = _UV[0] if _UV else shutil.which("uv")
     if uv:
         return [uv, "pip", "install", "--python", py, "--index-strategy", "unsafe-best-match"]
     return [py, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
@@ -79,7 +94,7 @@ def build_venv(venv: Path, index: str, spec: str, log: Path, stack: bool) -> dic
         info["reused"] = True
         return info
     py = venv_python(venv)
-    uv = shutil.which("uv")
+    uv = find_uv(log)
     steps = [("venv", [uv, "venv", "-q", "--seed", "--python", sys.executable, str(venv)] if uv else
               [sys.executable, "-m", "venv", str(venv)]),
              ("torch", pip_cmd(py) + ["--pre", "--index-url", index, "--extra-index-url", PYPI, *spec.split()])]
