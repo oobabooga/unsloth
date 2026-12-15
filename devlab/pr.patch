@@ -1,0 +1,488 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 63a6f5e6478..13a62dc206e 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -16374,17 +16374,42 @@ class LlamaCppBackend:
+         tensor_parallel: Optional[bool] = None,
+     ) -> bool:
+         """Whether a launch on this host leaves lazily read lookup tables on disk."""
++        return self.lookup_table_launch_placement(
++            None, extra_args, env, gpu_ids = gpu_ids, tensor_parallel = tensor_parallel
++        )[0]
++
++    def lookup_table_launch_placement(
++        self,
++        model_path: Optional[str],
++        extra_args: Optional[Iterable[str]] = None,
++        env: Optional[Mapping[str, str]] = None,
++        *,
++        gpu_ids: Optional[Iterable[int]] = None,
++        tensor_parallel: Optional[bool] = None,
++        load_mode: Optional[str] = None,
++        file_bytes: Optional[int] = None,
++        lazy_table_bytes: Optional[int] = None,
++        placement_args: Sequence[str] = (),
++    ) -> tuple[bool, bool]:
++        """``(on_disk, paged)`` for this model's lazily read lookup tables at launch.
++
++        ``paged``: auto keeps them resident on this GPU, but the load outgrows host RAM, so the
++        launch maps it and appends ``--lazy-mode on`` (``_page_an_oversized_unmapped_load``).
++        Without ``model_path`` only the default answer. ``load_mode`` is the request's Load Mode,
++        ``file_bytes`` / ``lazy_table_bytes`` the GGUF size and lazily read table bytes with a
++        swapped Engram table, ``placement_args`` the layer flags Studio emits. Call it on a
++        backend that read ``model_path``'s metadata: the preflight reads its block count."""
+         _env = dict(os.environ if env is None else env)
+         try:
+             binary = self._find_llama_server_binary()
+             caps = self.probe_server_capabilities(binary)
+             if not caps.get("supports_lazy_mode"):
+-                return False
++                return False, False
+             mode = _effective_lazy_mode(
+                 extra_args, _env, flag = str(caps.get("lazy_mode_flag") or "--lazy-mode")
+             )
+             if mode != "auto":
+-                return mode in ("on", "on-direct")
++                return mode in ("on", "on-direct"), False
+             tensor = (
+                 _effective_tensor_parallel(extra_args, False, _env)
+                 if tensor_parallel is None
+@@ -16399,10 +16424,10 @@ class LlamaCppBackend:
+                     rows = list(self._get_gpu_memory(binary, for_llama_server = True) or ())
+                 # An empty Vulkan inventory is a failed probe: it may be an iGPU, where auto is off.
+                 if not rows and (vulkan or _gpu_device_node_present()):
+-                    return False
++                    return False, False
+             shared = {idx for idx, _free, total in rows if total <= 0} if vulkan else set()
+             picked = [int(i) for i in gpu_ids] if gpu_ids else None
+-            return not self._lazy_auto_resolves_off(
++            if not self._lazy_auto_resolves_off(
+                 gpu_indices = picked,
+                 detected_gpus = [(idx, free) for idx, free, _total in rows],
+                 shared_gpu_ids = shared,
+@@ -16413,9 +16438,87 @@ class LlamaCppBackend:
+                 device_list = None if picked else False,
+                 tensor_parallel = tensor_parallel,
+                 integrated_gpu_ids = shared,
++            ):
++                return True, False
++            if not model_path or cpu_child or not rows:
++                return False, False
++            if picked:
++                rows = [row for row in rows if row[0] in picked] or rows
++            shared = {idx for idx, _free, total in rows if total <= 0} if vulkan else set()
++            detected = [(idx, free) for idx, free, _total in rows]
++            # The Model Memory settings own the load mode at launch, as in the Metal preview.
++            settings = _model_memory_settings_or_none() or (False, False)
++            scrub_memory_env(_env, settings)
++            supports_load_mode = load_mode_support(caps)
++            managed, extras = apply_model_memory_policy(
++                extra_args,
++                supports_load_mode = supports_load_mode,
++                weights_in_host_memory = True,
++                gpu_offload_confirmed = False,
++                env = _env,
++                settings = settings,
+             )
+-        except Exception:
+-            return False
++            selected, extras = apply_load_mode_policy(
++                extras,
++                supports_load_mode = supports_load_mode,
++                weights_in_host_memory = True,
++                requested_load_mode = load_mode,
++                settings = settings,
++            )
++            argv = [
++                str(binary or ""),
++                "-m",
++                str(model_path),
++                *managed,
++                *selected,
++                *(str(a) for a in placement_args),
++                *(str(a) for a in extras),
++            ]
++            auto_unmapped = self._auto_load_mode_unmapped(
++                caps,
++                gpu_indices = [idx for idx, _free in detected],
++                detected_gpus = detected,
++                shared_gpu_ids = shared,
++                is_vulkan_backend = vulkan,
++                probe_integrated_cuda = False,
++                extra_args = argv,
++                env = _env,
++                device_list = False,
++                tensor_parallel = tensor,
++                integrated_gpu_ids = shared,
++            )
++            lazy: list = []
++
++            def lazy_table_flags(paged_argv: list) -> list:
++                lazy[:] = self._paged_lookup_table_flags(
++                    model_path, caps, paged_argv, _env, table_bytes = lazy_table_bytes
++                )
++                return lazy
++
++            self._page_an_oversized_unmapped_load(
++                argv,
++                _env,
++                lambda: bool(
++                    self._launch_host_shortfall_message(
++                        argv,
++                        detected,
++                        _env,
++                        shared_gpu_ids = shared,
++                        honor_opt_out = False,
++                        integrated_gpu_ids = shared,
++                        file_bytes = file_bytes,
++                    )
++                ),
++                auto_unmapped = auto_unmapped,
++                lazy_table_flags = lazy_table_flags,
++                announce = False,
++            )
++            return bool(lazy), bool(lazy)
++        except Exception:  # noqa: BLE001 -- unpriced: keep the resident answer
++            logger.debug(
++                "Lookup tables: could not tell where the launch keeps them.", exc_info = True
++            )
++            return False, False
+ 
+     def _managed_lazy_mode_flags(
+         self,
+@@ -21284,8 +21387,11 @@ class LlamaCppBackend:
+         shared_gpu_ids: Iterable[int] = (),
+         honor_opt_out: bool = True,
+         integrated_gpu_ids: Iterable[int] = (),
++        file_bytes: Optional[int] = None,
+     ) -> Optional[str]:
+-        """Advisory shortfall warning, never blocks; UNSLOTH_ALLOW_HOST_OFFLOAD=1 silences only the message, never the pageable-load override."""
++        """Advisory shortfall warning, never blocks; UNSLOTH_ALLOW_HOST_OFFLOAD=1 silences only the message, never the pageable-load override.
++
++        ``file_bytes`` replaces the GGUF size read from disk (a swapped Engram table)."""
+         argv = [str(a) for a in cmd or ()]
+         if not argv:
+             return None
+@@ -21302,7 +21408,9 @@ class LlamaCppBackend:
+         ).strip():
+             return None
+         try:
+-            model_bytes = self._gguf_read_bytes(model_path)
++            model_bytes = (
++                self._gguf_read_bytes(model_path) if file_bytes is None else int(file_bytes)
++            )
+         except Exception:
+             return None
+         gpus = [] if child_has_no_gpu else list(detected_gpus or ())
+@@ -22025,9 +22133,12 @@ class LlamaCppBackend:
+         caps: Optional[Mapping[str, object]],
+         argv: Iterable[str],
+         env: Optional[Mapping[str, str]] = None,
++        *,
++        table_bytes: Optional[int] = None,
+     ) -> list[str]:
+         """``[<lazy flag>, "on"]`` to stream the tables auto streams elsewhere: mmap prefetch skips
+-        only lazy ranges (llama-mmap.cpp). Empty when a lazy mode is set or nothing would stream."""
++        only lazy ranges (llama-mmap.cpp). Empty when a lazy mode is set or nothing would stream.
++        ``table_bytes`` replaces the scan (an Engram table the GGUF on disk does not hold)."""
+         caps = caps or {}
+         if not model_path or not caps.get("supports_lazy_mode"):
+             return []
+@@ -22039,7 +22150,11 @@ class LlamaCppBackend:
+             argv, flags
+         ):
+             return []
+-        if self._lazy_read_host_bytes(model_path, caps = caps, extra_args = argv, env = source_env) <= 0:
++        if table_bytes is None:
++            table_bytes = self._lazy_read_host_bytes(
++                model_path, caps = caps, extra_args = argv, env = source_env
++            )
++        if table_bytes <= 0:
+             return []
+         return [flag, "on"]
+ 
+@@ -22198,11 +22313,13 @@ class LlamaCppBackend:
+         auto_unmapped: bool = False,
+         lazy_table_flags: Optional[Callable[[list], list]] = None,
+         fit_headroom_flags: Optional[Callable[[list], list]] = None,
++        announce: bool = True,
+     ) -> tuple[list, Optional[str]]:
+         """Returns (cmd, note); rewrites an oversized non-pageable load to mmap so it finishes; judges effective env state, not argv; never blocks.
+ 
+         ``auto_unmapped``: auto is none for this child, so an unset mode is rewritten too, and
+-        ``lazy_table_flags(argv)`` / ``fit_headroom_flags(argv)`` are appended."""
++        ``lazy_table_flags(argv)`` / ``fit_headroom_flags(argv)`` are appended. ``announce=False``
++        (the estimate's preview) skips the warning and returns no note."""
+         original = cmd if isinstance(cmd, list) else list(cmd or ())
+         _mlock_now, _reserves_ram_now = resolve_effective_memory_state(
+             original, env, auto_unmapped = auto_unmapped
+@@ -22234,6 +22351,8 @@ class LlamaCppBackend:
+             except Exception:  # noqa: BLE001 -- the mapping still applies without the margin
+                 logger.debug("Fit headroom: could not read the launch's margin.", exc_info = True)
+         paged = [*paged, *headroom]
++        if not announce:
++            return paged, None
+         logger.warning(
+             "Overriding the unmapped load mode (%s) for an oversized model: it would "
+             "allocate the whole model in host RAM instead of paging it in.%s%s",
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 682026d9f35..b3d87dbcc3f 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -1317,6 +1317,14 @@ class EstimateMemoryRequest(BaseModel):
+         "-nkvo, --swa-full and the cache-type flags all move this estimate.",
+     )
+ 
++    load_mode: Optional[Literal["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"]] = Field(
++        None,
++        description = (
++            "As /load's load_mode. Decides whether an oversized load on an integrated GPU "
++            "is memory-mapped at launch, which leaves its lookup tables on disk."
++        ),
++    )
++
+     max_seq_length: Optional[int] = Field(
+         None,
+         ge = 0,
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 3411372bf46..b54576a4dff 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -16632,6 +16632,8 @@ def _gguf_memory_breakdown(
+     selected_gpu_ids: Optional[list[int]] = None,
+     n_cpu_moe: Optional[int] = None,
+     layer_split: Optional[_ManualLayerSplit] = None,
++    # Only decides whether an oversized iGPU load is mapped, leaving its lookup table on disk.
++    load_mode: Optional[str] = None,
+ ) -> Optional[_GgufMemoryBreakdown]:
+     """None if nothing sizes. Files are cached; the KV and compute buffers are re-derived per call."""
+     from core.inference.llama_server_args import (
+@@ -16929,8 +16931,11 @@ def _gguf_memory_breakdown(
+         LlamaCppBackend._clear_manual_placement_env(_lt_env)
+     LlamaCppBackend._reconcile_split_mode_env(_lt_env, tensor_parallel = bool(tensor_parallel))
+     lazy_table_bytes = lookup_table_bytes
++    # The GGUF bytes llama-server reads, for the launch's host-RAM preflight; None reads the file.
++    _lt_file_bytes = None
+     if engram_table_bytes is not None:
+         delta = engram_table_bytes - lookup_table_bytes
++        _lt_file_bytes = max(0, LlamaCppBackend._get_gguf_size_bytes(gguf_path) + delta)
+         weights_bytes += delta
+         main_bytes += delta
+         lookup_table_bytes = engram_table_bytes
+@@ -16938,12 +16943,31 @@ def _gguf_memory_breakdown(
+         lazy_table_bytes = lazy_read_bytes(
+             _lt_arch, {PLE_TABLE_TENSOR: engram_table_bytes}, _lt_mode
+         )
++    # On an iGPU auto keeps the table resident, but a load host RAM cannot hold is mapped with
++    # --lazy-mode on at launch (paged), which leaves the table on disk.
++    _lt_paged = False
+     if lazy_table_bytes:
+-        lookup_table_on_disk = _lt_backend.lookup_tables_stream_by_default(
++        # Manual layers launch as --gpu-layers N --fit off [--n-cpu-moe K]; Auto's flags come
++        # from its plan.
++        _lt_placement: list[str] = []
++        if gpu_memory_mode == "manual" and gpu_layers is not None and gpu_layers >= 0:
++            _lt_placement = ["--gpu-layers", str(gpu_layers), "--fit", "off"]
++            _lt_moe = probe._resolve_cpu_moe_flag(
++                int(n_cpu_moe or 0), probe.n_moe_layers, probe._leading_dense_block_count or 0
++            )
++            if _lt_moe is not None:
++                _lt_placement += ["--n-cpu-moe", str(_lt_moe)]
++        # The per-request probe read this GGUF; the live backend holds the loaded model's state.
++        lookup_table_on_disk, _lt_paged = probe.lookup_table_launch_placement(
++            gguf_path,
+             _lt_extras,
+             _lt_env,
+             gpu_ids = selected_gpu_ids,
+             tensor_parallel = tensor_parallel,
++            load_mode = load_mode,
++            file_bytes = _lt_file_bytes,
++            lazy_table_bytes = lazy_table_bytes if engram_table_bytes is not None else None,
++            placement_args = _lt_placement,
+         )
+     if not lookup_table_on_disk and engram_table_bytes is None:
+         try:
+@@ -17123,7 +17147,13 @@ def _gguf_memory_breakdown(
+                 )
+             )
+ 
+-        if not _lt_user and not _lt_override_moves_table() and _lt_resident_fits():
++        # Studio adds --lazy-mode off only where auto streams; a paged iGPU load keeps "on".
++        if (
++            not _lt_paged
++            and not _lt_user
++            and not _lt_override_moves_table()
++            and _lt_resident_fits()
++        ):
+             lookup_table_on_disk = False
+     if lookup_table_on_disk:
+         weights_bytes = max(0, weights_bytes - lookup_table_bytes)
+@@ -24660,6 +24690,7 @@ async def estimate_memory(
+             n_cpu_moe = request.n_cpu_moe,
+             selected_gpu_ids = pinned_gpu_ids,
+             layer_split = _manual_estimate_split(request, gguf_path),
++            load_mode = request.load_mode,
+         )
+         breakdown = price(n_ctx = request.n_ctx or 0)
+         if breakdown is None:
+diff --git a/studio/backend/tests/test_lookup_table_pricing.py b/studio/backend/tests/test_lookup_table_pricing.py
+index 72a9cd785e2..3b7b39e0441 100644
+--- a/studio/backend/tests/test_lookup_table_pricing.py
++++ b/studio/backend/tests/test_lookup_table_pricing.py
+@@ -1077,6 +1077,111 @@ class TestEstimate:
+         stale = breakdown(selected_gpu_ids = [0], llama_extra_args = ["--device", "Vulkan1"])
+         assert stale.lookup_table_on_disk is False
+ 
++    @pytest.fixture
++    def igpu(self, monkeypatch):
++        _caps(
++            monkeypatch,
++            supports_lazy_mode = True,
++            supports_load_mode = True,
++            supports_load_mode_auto = True,
++        )
++        _static(monkeypatch, "_is_vulkan_backend", lambda b = None: True)
++        _static(monkeypatch, "_cgroup_available_memory_mib", lambda: None)
++        _gpus(monkeypatch, (0, 30000, 0))
++
++    @pytest.fixture
++    def carve_out(self, monkeypatch, igpu):
++        """A 100 GB iGPU reading beside 16 GiB of RAM: a carve-out the Auto fit credits."""
++        _gpus(monkeypatch, (0, 100_000, 0))
++        _ram(monkeypatch, 16)
++        _static(monkeypatch, "_total_system_memory_mib", lambda: 16 * 1024)
++
++    @pytest.mark.parametrize(
++        "ram_gib, kw, on_disk",
++        [
++            (16, {}, True),
++            (256, {}, False),
++            (16, {"llama_extra_args": ["-lzm", "off"]}, False),
++            (16, {"llama_extra_args": ["-lzm", "auto"]}, False),
++            (16, {"load_mode": "dio"}, False),
++            (16, {"load_mode": "none"}, True),
++            (16, {"llama_extra_args": ["--load-mode", "dio"]}, False),
++        ],
++        ids = ["oversized", "fits_ram", "lazy_off", "explicit_auto", "dio", "none", "extra_dio"],
++    )
++    def test_an_oversized_integrated_gpu_load_streams_the_table_as_the_launch_does(
++        self, breakdown, monkeypatch, igpu, ram_gib, kw, on_disk
++    ):
++        """Auto keeps the table resident on an iGPU, but the launch maps a load RAM cannot hold
++        and appends --lazy-mode on (_page_an_oversized_unmapped_load); DirectIO is never mapped."""
++        _ram(monkeypatch, ram_gib)
++        b = breakdown(**kw)
++        assert b.lookup_table_on_disk is on_disk
++        assert b.weights_bytes == int(round(self.WEIGHTS)) - (FLASH_NEXT_TABLE if on_disk else 0)
++
++    @pytest.mark.parametrize("ram_gib, on_disk", [(56, False), (16, True)])
++    def test_a_swapped_engram_table_sizes_the_paging_preflight(
++        self, breakdown, monkeypatch, igpu, ram_gib, on_disk
++    ):
++        """A 5 GiB table in place of the bundled one leaves a GGUF that 56 GiB of RAM holds."""
++        _ram(monkeypatch, ram_gib)
++        b = breakdown(engram_table_bytes = 5 * GIB)
++        assert b.lookup_table_on_disk is on_disk
++
++    @pytest.mark.parametrize("gpu_layers, on_disk", [(5, False), (2, True)])
++    def test_manual_layers_size_the_paging_preflight_as_launched(
++        self, breakdown, carve_out, gpu_layers, on_disk
++    ):
++        """--gpu-layers N --fit off credits the iGPU pool only when N covers all 4 blocks, so a
++        partial offload leaves the load to host RAM, which the launch then maps."""
++        assert breakdown().lookup_table_on_disk is False
++        manual = breakdown(gpu_memory_mode = "manual", gpu_layers = gpu_layers)
++        assert manual.lookup_table_on_disk is on_disk
++
++    def test_the_loaded_model_does_not_move_the_paging_preflight(
++        self, breakdown, monkeypatch, carve_out
++    ):
++        """The preview reads the priced GGUF, not the live backend's block count or Engram table."""
++        live = ri.get_llama_cpp_backend()
++        monkeypatch.setattr(live, "_n_layers", 12, raising = False)
++        monkeypatch.setattr(live, "_n_weight_layers", None, raising = False)
++        monkeypatch.setattr(
++            live, "_launch_ple", ("/elsewhere/model.gguf", "/elsewhere/table.gguf"), raising = False
++        )
++        manual = breakdown(gpu_memory_mode = "manual", gpu_layers = 5)
++        assert manual.lookup_table_on_disk is False
++
++    def test_manual_cpu_experts_size_the_paging_preflight_as_launched(
++        self, breakdown, tmp_path, carve_out
++    ):
++        """--n-cpu-moe keeps experts on the host, so every block on the iGPU is no longer a full
++        offload and the pool is not credited."""
++        tensors = [
++            ("token_embd.weight", [2048, 151936], IQ4_NL),
++            (PLE, [160, 320001536], IQ4_NL),
++            ("blk.0.ffn_up_exps.weight", [256, 256, 8], F16),
++        ]
++        moe = _write(
++            tmp_path / "moe" / "Qwen4-MoE.gguf",
++            _header("qwen4exp", tensors, {**_ATTN, "expert_count": 8, "expert_used_count": 2}),
++        )
++        kw = {"gguf": moe, "gpu_memory_mode": "manual", "gpu_layers": 5}
++        assert breakdown(**kw).lookup_table_on_disk is False
++        assert breakdown(**kw, n_cpu_moe = 1).lookup_table_on_disk is True
++
++    def test_an_engram_table_for_a_quant_without_its_own_streams_when_paged(
++        self, breakdown, tmp_path, monkeypatch, igpu
++    ):
++        """A quant downloaded without its table shard has nothing for the scan to find; the swapped
++        table the launch reads is what streams."""
++        _ram(monkeypatch, 16)
++        bare = _write(
++            tmp_path / "bare" / "Qwen4-NoTable.gguf",
++            _header("qwen4exp", [("token_embd.weight", [2048, 151936], IQ4_NL)], _ATTN),
++        )
++        b = breakdown(gguf = bare, engram_table_bytes = 14 * GIB)
++        assert (b.lookup_table_bytes, b.lookup_table_on_disk) == (14 * GIB, True)
++
+     def test_an_explicit_lazy_mode_on_prices_every_flagged_table(self, breakdown, monkeypatch):
+         modes = []
+         real = glt.local_lookup_info
+diff --git a/studio/frontend/src/features/model-picker/api/memory-estimate.ts b/studio/frontend/src/features/model-picker/api/memory-estimate.ts
+index b7c7379f393..dd74bcb8b4a 100644
+--- a/studio/frontend/src/features/model-picker/api/memory-estimate.ts
++++ b/studio/frontend/src/features/model-picker/api/memory-estimate.ts
+@@ -99,6 +99,8 @@ export interface MemoryEstimateRequest {
+   selectedGpuIds?: number[] | null;
+   tensorSplit?: number[] | null;
+   llamaExtraArgs?: string[] | null;
++  /** The Load Mode pick, so an oversized iGPU load prices its lookup table where it lands. */
++  loadMode?: string | null;
+ }
+ 
+ const UNAVAILABLE: MemoryEstimate = {
+@@ -201,6 +203,7 @@ function estimateRequestBody(
+     selected_gpu_ids: payload.selectedGpuIds ?? null,
+     tensor_split: payload.tensorSplit ?? null,
+     llama_extra_args: payload.llamaExtraArgs ?? null,
++    load_mode: payload.loadMode ?? null,
+   });
+ }
+ 
+diff --git a/studio/frontend/src/features/model-picker/components/model-config-page.tsx b/studio/frontend/src/features/model-picker/components/model-config-page.tsx
+index 827881272d9..779f27cc068 100644
+--- a/studio/frontend/src/features/model-picker/components/model-config-page.tsx
++++ b/studio/frontend/src/features/model-picker/components/model-config-page.tsx
+@@ -3845,6 +3845,7 @@ export function ModelConfigPage({
+           selectedGpuIds: runtimeConfig.selectedGpuIds ?? null,
+           tensorSplit: target.isGguf ? (runtimeConfig.tensorSplit ?? null) : null,
+           llamaExtraArgs: runtimeConfig.llamaExtraArgs ?? null,
++          loadMode: target.isGguf ? (runtimeConfig.loadMode ?? null) : null,
+         }
+       : null;
+   const estimateGpuDevices = gpuSelectionContext.indexKind
+diff --git a/studio/frontend/src/features/model-picker/hooks/use-memory-estimate.ts b/studio/frontend/src/features/model-picker/hooks/use-memory-estimate.ts
+index 21c76625e04..da78b098a73 100644
+--- a/studio/frontend/src/features/model-picker/hooks/use-memory-estimate.ts
++++ b/studio/frontend/src/features/model-picker/hooks/use-memory-estimate.ts
+@@ -122,6 +122,7 @@ export function estimateKey(
+     request.selectedGpuIds ?? null,
+     request.tensorSplit ?? null,
+     request.llamaExtraArgs ?? null,
++    request.loadMode ?? null,
+     inventory,
+   ]);
+ }
