@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""One cell of the 2026-12-15 AMD regression check (unsloth + unsloth-zoo main, base vs head). Observes only.
+
+Modes (JSON to --out, never stdout):
+  sft        tiny Mistral FastModel LoRA SFT (--quant 16|4), --optim, 12 steps; losses, grad norms, per-step
+             wall times, peak memory, own 8-bit routing counters
+  resume     adamw_8bit: 8 straight steps vs 4 steps + checkpoint + resume to 8 (portable resume path)
+  gdn        tiny Qwen3.5 (gated delta net) FastModel float16 LoRA SFT, 6 steps; the opt-in float16 gated norm
+             engagement counter (head zoo only), loss / grad finiteness
+  multilora  tiny Mistral (plain transformers) with inject_multi_lora, 3 adapters, mixed batch, 5 AdamW steps,
+             Triton path and the PyTorch fallback
+  save       16-bit LoRA SFT 3 steps, save_pretrained_merged (merged_16bit) + reload logits vs PEFT logits,
+             then save_pretrained_ggml (LoRA GGUF) and read the GGUF back
+  infer      for_inference greedy generate, token ids + logits digest
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import sys
+import time
+import traceback
+from pathlib import Path
+
+TOKENIZER = "trl-internal-testing/tiny-MistralForCausalLM-0.1"
+QWEN_TOKENIZER = "Qwen/Qwen3-0.6B"
+WORDS = ("the of and to in is was for on as with by he at from his an were are which this be "
+         "or has had not but first one their its new after who they have two also been other more all "
+         "she time year can city world river music house water light green small large north south").split()
+TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def build_mistral(model_dir: Path) -> None:
+    if (model_dir / "config.json").is_file():
+        return
+    import torch
+    import transformers
+    tmp = model_dir.with_name(model_dir.name + f".tmp{os.getpid()}")
+    tok = transformers.AutoTokenizer.from_pretrained(TOKENIZER)
+    torch.manual_seed(0)
+    cfg = transformers.MistralConfig(
+        vocab_size = len(tok), hidden_size = 256, intermediate_size = 512, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, sliding_window = None,
+        max_position_embeddings = 4096, bos_token_id = tok.bos_token_id, eos_token_id = tok.eos_token_id,
+        tie_word_embeddings = False,
+    )
+    model = transformers.MistralForCausalLM(cfg).to(torch.bfloat16)
+    model.save_pretrained(tmp)
+    tok.save_pretrained(tmp)
+    tmp.rename(model_dir)
+
+
+def build_qwen35(model_dir: Path, cfg_json: Path) -> None:
+    if (model_dir / "config.json").is_file():
+        return
+    import torch
+    import transformers
+    tmp = model_dir.with_name(model_dir.name + f".tmp{os.getpid()}")
+    tok = transformers.AutoTokenizer.from_pretrained(QWEN_TOKENIZER)
+    d = json.loads(cfg_json.read_text(encoding = "utf-8"))
+    d["vocab_size"] = len(tok)
+    d["bos_token_id"], d["eos_token_id"], d["pad_token_id"] = None, tok.eos_token_id, tok.pad_token_id
+    d.pop("transformers_version", None)
+    d.pop("architectures", None)
+    cfg = transformers.AutoConfig.for_model(d.pop("model_type"), **d)
+    torch.manual_seed(0)
+    model = transformers.AutoModelForCausalLM.from_config(cfg).to(torch.bfloat16)
+    model.save_pretrained(tmp)
+    tok.save_pretrained(tmp)
+    tmp.rename(model_dir)
+
+
+def make_docs(n = 64, seed = 0):
+    rng = random.Random(seed)
+    return [" ".join(rng.choice(WORDS) for _ in range(rng.choice([8, 15, 25, 40, 60]))) + "." for _ in range(n)]
+
+
+def digest(t) -> str:
+    import torch
+    return hashlib.sha256(t.detach().to(torch.float32).cpu().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+
+def versions(res):
+    import torch
+    import transformers
+    import unsloth
+    import unsloth_zoo
+    res["unsloth_file"] = unsloth.__file__
+    res["unsloth_zoo_file"] = unsloth_zoo.__file__
+    v = {"torch": torch.__version__, "hip": torch.version.hip, "cuda": torch.version.cuda,
+         "transformers": transformers.__version__, "unsloth": getattr(unsloth, "__version__", None),
+         "unsloth_zoo": getattr(unsloth_zoo, "__version__", None)}
+    for m in ("trl", "peft", "bitsandbytes", "triton", "torchao"):
+        try:
+            v[m] = __import__(m).__version__
+        except Exception as e:  # noqa: BLE001
+            v[m] = f"ERR {type(e).__name__}: {str(e)[:200]}"
+    p = torch.cuda.get_device_properties(0)
+    v["device"], v["arch"] = p.name, getattr(p, "gcnArchName", None)
+    res["versions"] = v
+
+
+def _step_timer():
+    from transformers import TrainerCallback
+    import torch
+
+    class T(TrainerCallback):
+        def __init__(self):
+            self.times, self._t = [], None
+
+        def on_step_begin(self, args, state, control, **kw):
+            torch.cuda.synchronize()
+            self._t = time.perf_counter()
+
+        def on_step_end(self, args, state, control, **kw):
+            torch.cuda.synchronize()
+            self.times.append(time.perf_counter() - self._t)
+    return T()
+
+
+def _own8():
+    m = sys.modules.get("unsloth.optimizers.own_8bit")
+    return dict(getattr(m, "ROUTED", {}) or {}) if m else None
+
+
+def _ds(tt, n = 64):
+    from datasets import Dataset
+    return Dataset.from_dict({"text": [d + (tt.eos_token or "") for d in make_docs(n)]})
+
+
+def _load(model_dir, quant, dtype):
+    from unsloth import FastModel
+    return FastModel.from_pretrained(str(model_dir), max_seq_length = 512, dtype = dtype,
+                                     load_in_4bit = quant == 4, load_in_16bit = quant == 16, full_finetuning = False)
+
+
+def _peft(model, targets = TARGETS):
+    from unsloth import FastModel
+    return FastModel.get_peft_model(model, r = 8, lora_alpha = 16, lora_dropout = 0.0, random_state = 0,
+                                    target_modules = targets, use_gradient_checkpointing = "unsloth")
+
+
+def _trainer(model, tt, out_dir, steps, optim, fp16 = False, optim_args = None, save_steps = None, ds = None):
+    from trl import SFTConfig, SFTTrainer
+    kw = dict(output_dir = str(out_dir), per_device_train_batch_size = 4, gradient_accumulation_steps = 1,
+              max_steps = steps, learning_rate = 1e-3, logging_steps = 1, bf16 = not fp16, fp16 = fp16,
+              report_to = "none", seed = 0, dataset_text_field = "text", max_length = 128,
+              dataset_num_proc = 1, warmup_steps = 0, optim = optim, lr_scheduler_type = "constant")
+    if optim_args:
+        kw["optim_args"] = optim_args
+    if save_steps:
+        kw.update(save_strategy = "steps", save_steps = save_steps, save_only_model = False)
+    else:
+        kw["save_strategy"] = "no"
+    timer = _step_timer()
+    tr = SFTTrainer(model = model, train_dataset = ds if ds is not None else _ds(tt), processing_class = tt,
+                    args = SFTConfig(**kw), callbacks = [timer])
+    return tr, timer
+
+
+def _hist(trainer):
+    logs = [h for h in trainer.state.log_history if "loss" in h]
+    return ([float(h["loss"]) for h in logs],
+            [float(h["grad_norm"]) if h.get("grad_norm") is not None else None for h in logs])
+
+
+def mode_sft(res, args):
+    import torch
+    versions(res)
+    dtype = torch.bfloat16
+    model, tok = _load(args.model_dir, args.quant, dtype)
+    res["n_linear4bit"] = sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit")
+    model = _peft(model)
+    tt = getattr(tok, "tokenizer", tok)
+    if tt.pad_token is None:
+        tt.pad_token = tt.eos_token
+    torch.cuda.reset_peak_memory_stats()
+    tr, timer = _trainer(model, tt, args.out.parent / (args.out.stem + "_tr"), args.steps, args.optim,
+                         optim_args = args.optim_args or None)
+    res["stage"] = "train"
+    tr.train()
+    res["losses"], res["grad_norms"] = _hist(tr)
+    res["step_times"] = timer.times
+    res["peak_alloc_mib"] = torch.cuda.max_memory_allocated() / 2**20
+    res["peak_reserved_mib"] = torch.cuda.max_memory_reserved() / 2**20
+    res["optimizer_class"] = type(getattr(tr.optimizer, "optimizer", tr.optimizer)).__name__
+    res["optimizer_module"] = type(getattr(tr.optimizer, "optimizer", tr.optimizer)).__module__
+    res["own_8bit_routed"] = _own8()
+
+
+def mode_resume(res, args):
+    import torch
+    versions(res)
+    out = {}
+    for tag in ("straight", "resumed"):
+        model, tok = _load(args.model_dir, 16, torch.bfloat16)
+        model = _peft(model)
+        tt = getattr(tok, "tokenizer", tok)
+        if tt.pad_token is None:
+            tt.pad_token = tt.eos_token
+        ckdir = args.out.parent / (args.out.stem + f"_{tag}")
+        if tag == "straight":
+            tr, _ = _trainer(model, tt, ckdir, 8, "adamw_8bit")
+            tr.train()
+            out[tag] = _hist(tr)[0]
+        else:
+            tr, _ = _trainer(model, tt, ckdir, 4, "adamw_8bit", save_steps = 4)
+            tr.train()
+            first = _hist(tr)[0]
+            del tr, model
+            torch.cuda.empty_cache()
+            model, tok = _load(args.model_dir, 16, torch.bfloat16)
+            model = _peft(model)
+            tr, _ = _trainer(model, tt, ckdir, 8, "adamw_8bit", save_steps = 4)
+            tr.train(resume_from_checkpoint = str(ckdir / "checkpoint-4"))
+            out[tag] = first + _hist(tr)[0]
+            res["resumed_optimizer_state_dtypes"] = sorted({str(v.dtype) for s in tr.optimizer.state.values()
+                                                            for v in s.values() if torch.is_tensor(v)})
+        del tr, model
+        torch.cuda.empty_cache()
+    res["losses"] = out
+    a, b = out.get("straight") or [], out.get("resumed") or []
+    res["max_abs_loss_diff"] = max((abs(x - y) for x, y in zip(a, b)), default = None) if len(a) == len(b) else None
+    res["own_8bit_routed"] = _own8()
+
+
+def mode_gdn(res, args):
+    import torch
+    versions(res)
+    try:
+        import unsloth_zoo.temporary_patches.gated_norm_fp16 as g
+    except Exception as e:  # noqa: BLE001
+        g = None
+        res["gated_norm_module"] = f"absent: {type(e).__name__}"
+    model, tok = _load(args.model_dir, 16, torch.float16)
+    res["model_class"] = type(model).__name__
+    names = {type(m).__name__ for m in model.modules()}
+    res["has_gated_delta_net"] = any(n.endswith("GatedDeltaNet") for n in names)
+    res["gdn_norm_forward_marked"] = sorted({type(m).__name__ for m in model.modules()
+                                             if type(m).__name__.endswith("RMSNormGated")
+                                             and getattr(type(m).forward, "_unsloth_gated_norm_fp16", False)})
+    model = _peft(model, TARGETS + ["in_proj_qkv", "in_proj_z", "out_proj"])
+    tt = getattr(tok, "tokenizer", tok)
+    if tt.pad_token is None:
+        tt.pad_token = tt.eos_token
+    torch.cuda.reset_peak_memory_stats()
+    tr, timer = _trainer(model, tt, args.out.parent / (args.out.stem + "_tr"), 6, "adamw_torch", fp16 = True)
+    res["stage"] = "train"
+    tr.train()
+    res["losses"], res["grad_norms"] = _hist(tr)
+    res["step_times"] = timer.times
+    res["peak_alloc_mib"] = torch.cuda.max_memory_allocated() / 2**20
+    res["all_finite"] = all(x == x and abs(x) != float("inf") for x in res["losses"] + [v for v in res["grad_norms"] if v is not None])
+    res["gated_norm_engaged"] = dict(g._STATS) if g is not None else None
+    res["env_UNSLOTH_GATED_NORM_FP16"] = os.environ.get("UNSLOTH_GATED_NORM_FP16")
+
+
+def mode_multilora(res, args):
+    import torch
+    import transformers
+    versions(res)
+    import unsloth.kernels.multi_lora as ml
+    out = {}
+    for path in ("triton", "torch"):
+        ml.set_multi_lora_triton(path == "triton")
+        torch.manual_seed(0)
+        model = transformers.AutoModelForCausalLM.from_pretrained(str(args.model_dir), dtype = torch.bfloat16).cuda()
+        ml.inject_multi_lora(model, TARGETS, num_adapters = 3, r = 8, lora_alpha = 16)
+        for n, p in model.named_parameters():
+            if p.requires_grad and "lora_B" in n:
+                torch.nn.init.normal_(p, std = 0.02)
+        params = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr = 1e-3)
+        g = torch.Generator().manual_seed(0)
+        ids = torch.randint(10, 1000, (6, 64), generator = g).cuda()
+        adapters = torch.tensor([0, 1, 2, 0, -1, 2], device = "cuda")
+        losses, times = [], []
+        calls = {"seg_mm": 0}
+        orig = ml._launch_seg_mm
+
+        def spy(*a, **k):
+            calls["seg_mm"] += 1
+            return orig(*a, **k)
+        ml._launch_seg_mm = spy
+        try:
+            for _ in range(5):
+                torch.cuda.synchronize()
+                t = time.perf_counter()
+                ml.set_multi_lora_batch(model, adapters, seq_len = ids.shape[1])
+                loss = model(input_ids = ids, labels = ids).loss
+                loss.backward()
+                opt.step()
+                opt.zero_grad(set_to_none = True)
+                torch.cuda.synchronize()
+                times.append(time.perf_counter() - t)
+                losses.append(float(loss))
+        finally:
+            ml._launch_seg_mm = orig
+        out[path] = {"losses": losses, "step_times": times, "seg_mm_launches": calls["seg_mm"],
+                     "use_triton_flag": bool(ml._TRITON_ENABLED)}
+        del model, opt
+        torch.cuda.empty_cache()
+    res["paths"] = out
+    a, b = out["triton"]["losses"], out["torch"]["losses"]
+    res["max_abs_loss_diff_triton_vs_torch"] = max(abs(x - y) for x, y in zip(a, b))
+
+
+def mode_save(res, args):
+    import torch
+    import transformers
+    versions(res)
+    model, tok = _load(args.model_dir, args.quant, torch.bfloat16)
+    model = _peft(model)
+    tt = getattr(tok, "tokenizer", tok)
+    if tt.pad_token is None:
+        tt.pad_token = tt.eos_token
+    tr, _ = _trainer(model, tt, args.out.parent / (args.out.stem + "_tr"), 3, "adamw_torch")
+    tr.train()
+    res["losses"] = _hist(tr)[0]
+    ids = tt("the river music house water light green", return_tensors = "pt").input_ids.cuda()
+    model.eval()
+    with torch.no_grad():
+        ref = model(input_ids = ids).logits.float().cpu()
+    mdir = args.out.parent / (args.out.stem + "_merged")
+    t = time.perf_counter()
+    res["stage"] = "merge"
+    model.save_pretrained_merged(str(mdir), tok, save_method = "merged_16bit")
+    res["merge_s"] = time.perf_counter() - t
+    res["merged_files"] = sorted(p.name for p in mdir.iterdir())
+    m2 = transformers.AutoModelForCausalLM.from_pretrained(str(mdir), dtype = torch.bfloat16).cuda().eval()
+    with torch.no_grad():
+        got = m2(input_ids = ids).logits.float().cpu()
+    res["merged_max_abs_logit_diff"] = float((got - ref).abs().max())
+    res["merged_ref_logit_absmax"] = float(ref.abs().max())
+    del m2
+    res["stage"] = "lora_gguf"
+    gdir = args.out.parent / (args.out.stem + "_lora_gguf")
+    t = time.perf_counter()
+    try:
+        path = model.save_pretrained_ggml(str(gdir), tok)
+        res["lora_gguf_s"] = time.perf_counter() - t
+        res["lora_gguf_path"] = str(path)
+        p = Path(str(path))
+        res["lora_gguf_bytes"] = p.stat().st_size if p.is_file() else None
+        try:
+            sys.path.insert(0, str(Path(p).parent))
+            import gguf  # noqa: F401
+        except Exception:
+            pass
+        try:
+            from gguf import GGUFReader
+            r = GGUFReader(str(p))
+            names = [t.name for t in r.tensors]
+            res["lora_gguf_tensors"] = len(names)
+            res["lora_gguf_tensor_sample"] = sorted(names)[:6]
+            res["lora_gguf_arch"] = str(bytes(r.fields["general.architecture"].parts[-1]), "utf-8") \
+                if "general.architecture" in r.fields else None
+            res["lora_gguf_alpha"] = float(r.fields["adapter.lora.alpha"].parts[-1][0]) \
+                if "adapter.lora.alpha" in r.fields else None
+        except Exception as e:  # noqa: BLE001
+            res["lora_gguf_read_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    except Exception as e:  # noqa: BLE001
+        res["lora_gguf_error"] = f"{type(e).__name__}: {str(e)[:1200]}"
+        res["lora_gguf_traceback"] = traceback.format_exc()[-3000:]
+
+
+def mode_infer(res, args):
+    import torch
+    from unsloth import FastModel
+    versions(res)
+    model, tok = _load(args.model_dir, 16, torch.bfloat16)
+    FastModel.for_inference(model)
+    tt = getattr(tok, "tokenizer", tok)
+    ids = tt("the river music house water", return_tensors = "pt").input_ids.to("cuda")
+    with torch.no_grad():
+        logits = model(input_ids = ids).logits
+        out = model.generate(input_ids = ids, max_new_tokens = 16, do_sample = False, use_cache = True)
+    res["logits_digest"] = digest(logits[0, -1])
+    res["logits_last_head"] = [round(float(x), 4) for x in logits[0, -1, :8]]
+    res["generated_ids"] = out[0, ids.shape[1]:].tolist()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", required = True, choices = ("sft", "resume", "gdn", "multilora", "save", "infer"))
+    ap.add_argument("--out", required = True, type = Path)
+    ap.add_argument("--model-dir", type = Path, required = True)
+    ap.add_argument("--qwen35-config", type = Path)
+    ap.add_argument("--quant", type = int, default = 16, choices = (4, 16))
+    ap.add_argument("--optim", default = "adamw_torch")
+    ap.add_argument("--optim-args", default = "")
+    ap.add_argument("--steps", type = int, default = 12)
+    args = ap.parse_args()
+    res: dict = {"mode": args.mode, "quant": args.quant, "optim": args.optim, "stage": "start"}
+    t0 = time.perf_counter()
+    try:
+        if args.mode == "gdn":
+            build_qwen35(args.model_dir, args.qwen35_config)
+        else:
+            build_mistral(args.model_dir)
+        fn = {"sft": mode_sft, "resume": mode_resume, "gdn": mode_gdn, "multilora": mode_multilora,
+              "save": mode_save, "infer": mode_infer}[args.mode]
+        fn(res, args)
+        res["stage"] = "done"
+        res["ok"] = True
+    except Exception as e:  # noqa: BLE001
+        res["error"] = f"{type(e).__name__}: {e}"[:1500]
+        res["traceback"] = traceback.format_exc()[-4000:]
+    res["wall_s"] = time.perf_counter() - t0
+    args.out.write_text(json.dumps(res, indent = 2, default = str), encoding = "utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
