@@ -1,0 +1,57 @@
+diff --git a/tests/test_multi_lora.py b/tests/test_multi_lora.py
+index 85943b527a..fce956d3b3 100644
+--- a/tests/test_multi_lora.py
++++ b/tests/test_multi_lora.py
+@@ -1075,3 +1075,25 @@ def test_an_absent_adapter_cannot_corrupt_present_tokens_in_the_reference_path(p
+     assert torch.isfinite(A.grad[0]).all() and torch.isfinite(B.grad[0]).all()
+     assert A.grad[0].abs().max() > 0
+     assert torch.isfinite(X.grad).all()
++
++
++def test_torch_path_traces_fullgraph_on_cpu():
++    """The PyTorch fallback (CPU, or UNSLOTH_MULTI_LORA_TRITON=0) must trace under fullgraph: Dynamo
++    cannot trace tensor.is_inference(), so the dequant clone check stays out of compiled code."""
++    torch._dynamo.reset()
++    try:
++        torch.manual_seed(0)
++        m = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 8))
++        ml.inject_multi_lora(m, ["0", "2"], 2, r = 4)
++        for _, layer in ml._layers(m):
++            for B in layer.lora_B:
++                torch.nn.init.normal_(B, std = 0.05)
++        x = torch.randn(6, 16)
++        ml.set_multi_lora_batch(m, torch.tensor([0, 1, -1, 0, 1, 1]))
++        eager = m(x)
++        compiled = torch.compile(m, fullgraph = True, backend = "eager")(x)
++        compiled.sum().backward()
++        torch.testing.assert_close(compiled, eager)
++        assert all(p.grad is not None for p in m.parameters() if p.requires_grad)
++    finally:
++        torch._dynamo.reset()
+diff --git a/unsloth/kernels/multi_lora.py b/unsloth/kernels/multi_lora.py
+index c923983e18..3cc10d9e6d 100644
+--- a/unsloth/kernels/multi_lora.py
++++ b/unsloth/kernels/multi_lora.py
+@@ -599,10 +599,18 @@ def multi_lora_linear(X, W, W_quant, bias, A, B, scales, batch: Optional[MultiLo
+     if _use_triton(X):
+         Y = MultiLoRA_W.apply(X, W, W_quant, A, B, scales, batch.sorted_idx, batch.seg_start)
+     else:
+-        Wd = fast_dequantize(W, W_quant, dtype = X.dtype) if W_quant is not None else W
+-        if Wd.is_inference() and torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
+-            # fast_dequantize runs under inference mode; F.linear saves Wd for dX.
+-            Wd = Wd.clone()
++        Wd = W
++        if W_quant is not None:
++            Wd = fast_dequantize(W, W_quant, dtype = X.dtype)
++            # fast_dequantize runs under inference mode; F.linear saves Wd for dX. Dynamo cannot trace
++            # is_inference(), so a compiled forward (fullgraph) skips the check.
++            if (
++                not torch.compiler.is_compiling()
++                and Wd.is_inference()
++                and torch.is_grad_enabled()
++                and not torch.is_inference_mode_enabled()
++            ):
++                Wd = Wd.clone()
+         Y = F.linear(X, Wd.to(X.dtype))
+         # Autocast: base matmul is low precision but the delta promotes to X.dtype.
+         Y = Y + multi_lora_delta(X, A, B, scales, batch).to(Y.dtype)
