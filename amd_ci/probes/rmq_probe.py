@@ -363,7 +363,10 @@ def main() -> int:
     root = Path(a.home) if a.home else (Path(work) / "rmq_home" if work else a.out.parent.parent / "rmq_home")
     # one model cache for every state and pass (downloaded once, read by every arm)
     os.environ.setdefault("HF_HOME", str(root / "hf_home"))
-    home = root / f"studio_home_{a.state or 'x'}"
+    # ONE Studio home for both states: its cached races (ROCm flash vs native SDPA, INT8 attention, tile races) are
+    # near coin flips, so per-state homes made base and head run different attention kernels (other bytes, other
+    # speed) whatever the patch did. The first warm-up decides, every later arm of either tree reads the same answer.
+    home = root / "studio_home_shared"
     home.mkdir(parents = True, exist_ok = True)
     obs: dict = {"state": a.state, "tag": a.tag, "platform": sys.platform, "runs": [],
                  "env": {k: os.environ.get(k) for k in ("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "HF_HOME",
