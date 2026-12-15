@@ -95,15 +95,17 @@ def build_venv(venv: Path, index: str, spec: str, log: Path, stack: bool) -> dic
         return info
     py = venv_python(venv)
     uv = find_uv(log)
-    steps = [("venv", [uv, "venv", "-q", "--seed", "--python", sys.executable, str(venv)] if uv else
+    steps = [("venv", [uv, "venv", "-q", "--clear", "--seed", "--python", sys.executable, str(venv)] if uv else
               [sys.executable, "-m", "venv", str(venv)]),
              ("torch", pip_cmd(py) + ["--pre", "--index-url", index, "--extra-index-url", PYPI, *spec.split()])]
     if stack:
         steps.append(("stack", pip_cmd(py) + ["--extra-index-url", PYPI, "transformers==5.24.0", "peft==0.21.3",
                                               *STACK]))
     info["steps"] = {}
+    # The job's constraints file pins the job venv's torch; this venv carries its own.
+    env = {k: v for k, v in os.environ.items() if k not in ("PIP_CONSTRAINT", "UV_CONSTRAINT")}
     for name, cmd in steps:
-        rc = sh(cmd, log, timeout = 3000)
+        rc = sh(cmd, log, timeout = 3000, env = env)
         info["steps"][name] = rc
         if rc != 0:
             info["error"] = f"step {name} rc={rc}"
