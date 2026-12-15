@@ -33,7 +33,7 @@ PRESETS = {
 WIN = os.name == "nt"
 STACK = ["accelerate", "sentencepiece>=0.2.0", "protobuf", "huggingface_hub>=0.34.0", "einops", "psutil", "tqdm",
          "regex", "pillow", "packaging", "numpy", "requests", "filelock", "typing_extensions", "pydantic", "pyyaml",
-         "msgspec", "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<5.0.0"]
+         "msgspec", "torchao", "hf_transfer", "wheel", "certifi", "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<5.0.0"]
 
 
 def sh(cmd, log: Path, timeout = 3600, env = None, cwd = None):
@@ -99,7 +99,7 @@ def build_venv(venv: Path, index: str, spec: str, log: Path, stack: bool) -> dic
               [sys.executable, "-m", "venv", str(venv)]),
              ("torch", pip_cmd(py) + ["--pre", "--index-url", index, "--extra-index-url", PYPI, *spec.split()])]
     if stack:
-        steps.append(("stack", pip_cmd(py) + ["--extra-index-url", PYPI, "transformers==5.24.0", "peft==0.21.3",
+        steps.append(("stack", pip_cmd(py) + ["--extra-index-url", PYPI, "transformers==5.18.0", "peft==0.21.3", "trl==1.18.0",
                                               *STACK]))
     info["steps"] = {}
     # The job's constraints file pins the job venv's torch; this venv carries its own.
@@ -245,7 +245,8 @@ def main() -> int:
                 if home.exists():
                     shutil.rmtree(home, ignore_errors = True)
                 home.mkdir(parents = True)
-                e = env_with([args.checkout], {"UNSLOTH_ROCM_TUNABLEOP": "1", "HOME": str(home),
+                # Core checkout after the zoo: unsloth_zoo only needs to find it (find_spec), never imports it here.
+                e = env_with([args.checkout, str(core)], {"UNSLOTH_ROCM_TUNABLEOP": "1", "HOME": str(home),
                                                "USERPROFILE": str(home), "HF_HOME": str(hf)})
                 obs["tunable"][kind] = child(f"tunable_{kind}", py, "amdg_tunable.py",
                                              ["--model", model, "--kind", kind, "--steps", "6"], e, 2400)
