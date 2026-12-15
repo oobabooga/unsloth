@@ -1,0 +1,1967 @@
+diff --git a/studio/backend/core/inference/diffusion_compile_cache.py b/studio/backend/core/inference/diffusion_compile_cache.py
+index f33f2d9be1..faa73da17d 100644
+--- a/studio/backend/core/inference/diffusion_compile_cache.py
++++ b/studio/backend/core/inference/diffusion_compile_cache.py
+@@ -264,9 +264,11 @@ _GRAPH_SWITCHES = {
+     "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED": "flag:on",
+     "UNSLOTH_DIFFUSION_FLUX3_SPAN_FUSED": "flag:on",
+     "UNSLOTH_DIFFUSION_FLUX3_FUSED_QKV": "flag:on",
++    "UNSLOTH_DIFFUSION_FLUX3_RDNA_MERGED": "flag:on",
+     "UNSLOTH_DIFFUSION_FLUX1_GELU_FUSED": "tri:auto",
+     "UNSLOTH_DIFFUSION_Q21_CONVROT_FUSED": "flag:on",
+     "UNSLOTH_DIFFUSION_Q21_DENSE_FUSED": "flag:on",
++    "UNSLOTH_DIFFUSION_KREA2_RDNA_MERGED": "flag:on",
+     "UNSLOTH_QWEN21_FUSED_QKROPE": "flag:on",
+     "UNSLOTH_DIFFUSION_ZIMAGE_SWIGLU": "flag:on",
+     "UNSLOTH_DIFFUSION_MOSS_FUSED": "flag:on",
+diff --git a/studio/backend/core/inference/diffusion_flux_convrot_fused.py b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+index 6beeae2609..1607abea17 100644
+--- a/studio/backend/core/inference/diffusion_flux_convrot_fused.py
++++ b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+@@ -37,6 +37,7 @@ from .diffusion_compiling import is_compiling as _thread_compiling
+ FLUX_CONVROT_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED"
+ FLUX3_SPAN_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX3_SPAN_FUSED"
+ FLUX3_FUSED_QKV_ENV = "UNSLOTH_DIFFUSION_FLUX3_FUSED_QKV"
++FLUX3_RDNA_MERGED_ENV = "UNSLOTH_DIFFUSION_FLUX3_RDNA_MERGED"
+ # Flux3Attention.__dict__: (to_q, to_k, to_v, merge_payloads result) while the three run as one GEMM
+ _QKV_ATTR = "_unsloth_f3_fused_qkv"
+ _MARK = "__unsloth_flux_convrot_fused__"
+@@ -51,9 +52,11 @@ _CALLS = {
+     "gelu": [0],
+     "merged": [0],
+     "fp8_shared": [0],
++    "rdna_merged": [0],
+ }
+ _F3_MERGED = "_unsloth_f3_merged_qkv_mlp"
+ _F3_FP8_SHARED = "_unsloth_f3_fp8_shared_quant"
++_F3_RDNA_MERGED = "_unsloth_f3_rdna_merged_qkv_mlp"
+ _MERGED_FIRST_CALL = "merged_quant_linears"
+ _SHARED_FIRST_CALL = "shared_fp8_act_quant"
+ # FLUX.1 modules ``install`` marked (the GELU patches sit on shared diffusers classes: only these take the fused path)
+@@ -160,6 +163,26 @@ def fused_qkv_disabled() -> bool:
+     )
+ 
+ 
++def rdna_merged_disabled() -> bool:
++    return (
++        flux_convrot_fused_disabled()
++        or fused_qkv_disabled()
++        or (os.environ.get(FLUX3_RDNA_MERGED_ENV) or "").strip().lower()
++        in ("0", "off", "false", "no")
++    )
++
++
++def _merged_rdna_block(block: Any, linears: tuple) -> Any:
++    """Merged native RDNA W8A8 (to_q, to_k, to_v, ff.linear_in) payload while those modules are unchanged."""
++    rec = block.__dict__.get(_F3_RDNA_MERGED)
++    if rec is None:
++        return None
++    parts, merged = rec
++    if len(parts) != len(linears) or any(a is not b for a, b in zip(parts, linears)):
++        return None
++    return merged
++
++
+ def _merged_qkv(attn: Any) -> Any:
+     """Merged Q / K / V rows while the projections are still the merged modules (LoRA / replaced: three GEMMs)."""
+     rec = attn.__dict__.get(_QKV_ATTR)
+@@ -221,7 +244,7 @@ def merge_qkv(transformer: Any, logger: Any = None) -> int:
+ 
+ def is_replica_record(key: str, value: Any) -> bool:
+     """The merged QKV buffer lives outside the module tree, so a deep copy would leave it on the source card."""
+-    return key in (_QKV_ATTR, _F3_MERGED, _F3_FP8_SHARED)
++    return key in (_QKV_ATTR, _F3_MERGED, _F3_FP8_SHARED, _F3_RDNA_MERGED)
+ 
+ 
+ def rebuild_replica(source: Any, replica: Any) -> int:
+@@ -230,6 +253,8 @@ def rebuild_replica(source: Any, replica: Any) -> int:
+     n = merge_linears(replica) if merged_count(source) or pending else 0
+     if shared_count(source) or _SHARED_FIRST_CALL in hooks:
+         n += share_linears(replica)
++    if rdna_merged_count(source):
++        n += merge_native_linears(replica)
+     if not fused_qkv_count(source):
+         return n
+     return merge_qkv(replica) + n
+@@ -529,7 +554,18 @@ def _f3_merged_ready(block: Any) -> bool:
+ def _f3_attn_ff(block: Any, x: Any, image_rotary_emb: Any, mod: Any) -> Optional[tuple]:
+     parts = None
+     if _f3_block_ready(block):
+-        parts = _shared_qkv(block.attn, x, (block.ff.linear_in,))
++        linears = (block.attn.to_q, block.attn.to_k, block.attn.to_v, block.ff.linear_in)
++        rdna_merged = (
++            None
++            if _int8_attention_route(block.attn)
++            else _merged_rdna_block(block, linears)
++        )
++        if rdna_merged is not None:
++            parts = _gemm.shared_rotq_linears(x, linears, merged = rdna_merged)
++            if parts is not None:
++                _count("rdna_merged")
++        if parts is None:
++            parts = _shared_qkv(block.attn, x, (block.ff.linear_in,))
+     if parts is None and _F3_MERGED in block.__dict__ and _f3_merged_ready(block):
+         attn, ff = block.attn, block.ff
+         parts = _merged_run(block, _F3_MERGED, (attn.to_q, attn.to_k, attn.to_v, ff.linear_in), x)
+@@ -1027,7 +1063,7 @@ def retire_merged_linears(transformer: Any, logger: Any = None) -> int:
+ 
+     cancel_first_call(transformer, _MERGED_FIRST_CALL)
+     cancel_first_call(transformer, _SHARED_FIRST_CALL)
+-    n = merged_count(transformer) + shared_count(transformer)
++    n = merged_count(transformer) + shared_count(transformer) + rdna_merged_count(transformer)
+     if not n:
+         return 0
+     try:
+@@ -1042,6 +1078,7 @@ def retire_merged_linears(transformer: Any, logger: Any = None) -> int:
+     for block in transformer.modules():
+         block.__dict__.pop(_F3_MERGED, None)
+         block.__dict__.pop(_F3_FP8_SHARED, None)
++        block.__dict__.pop(_F3_RDNA_MERGED, None)
+     if logger is not None:
+         logger.info(
+             "diffusion.flux_convrot_fused: retired %d merged FLUX.3 groups (placement change)", n
+@@ -1049,6 +1086,98 @@ def retire_merged_linears(transformer: Any, logger: Any = None) -> int:
+     return n
+ 
+ 
++def rdna_merged_count(transformer: Any) -> int:
++    if transformer is None:
++        return 0
++    return sum(1 for m in transformer.modules() if _F3_RDNA_MERGED in m.__dict__)
++
++
++def _release_native_parts(cards: Any) -> None:
++    """Return old per-Linear native RDNA buffers (replaced by merged row views) to the allocator."""
++    try:
++        import gc
++
++        if not cards or not torch.cuda.is_available():
++            return
++        gc.collect()
++        for index in cards:
++            with torch.cuda.device(index):
++                torch.cuda.synchronize()
++                torch.cuda.empty_cache()
++    except Exception:  # noqa: BLE001 - only a memory hint
++        pass
++
++
++def merge_native_linears(transformer: Any, logger: Any = None) -> int:
++    """Merge resident native RDNA W8A8 FLUX.3 ``(to_q, to_k, to_v, ff.linear_in)`` blocks into one bit-exact
++    ``w8a8_mm`` GEMM per block (row views replace each Linear's buffers, so persistent memory is unchanged). Idempotent."""
++    if rdna_merged_disabled() or type(transformer).__name__ != "Flux3Transformer2DModel":
++        return 0
++    attn_cls, ff_cls = _CLS.get("Flux3Attention"), _CLS.get("Flux3FeedForward")
++    if attn_cls is None or ff_cls is None or not getattr(ff_cls.forward, _MARK, False):
++        return 0
++    from .diffusion_cond_blocks import _offloaded
++    from .diffusion_int8_fused import resident_cuda_cards
++
++    cards = resident_cuda_cards(transformer)
++    if not cards or _offloaded(transformer) is not None:
++        return 0
++    count = 0
++    merged_now = 0
++    for m in transformer.modules():
++        patched = getattr(type(m).forward, _MARK, False) or type(m) in _SPAN_STOCK
++        if (
++            type(m).__name__ not in ("Flux3ModeTransformerBlock", "Flux3SingleTransformerBlock")
++            or not patched
++        ):
++            continue
++        if _F3_RDNA_MERGED in m.__dict__:
++            count += 1
++            continue
++        attn, ff = getattr(m, "attn", None), getattr(m, "ff", None)
++        if (
++            type(attn) is not attn_cls
++            or type(ff) is not ff_cls
++            or getattr(attn, "fused_projections", False)
++            or _int8_attention_route(attn)
++        ):
++            continue
++        parts = (attn.to_q, attn.to_k, attn.to_v, ff.linear_in)
++        try:
++            merged = _gemm.merge_rdna_native_payloads(parts, logger)
++        except Exception as exc:  # noqa: BLE001
++            from .diffusion_batched import is_oom_error
++
++            if not is_oom_error(exc):
++                raise
++            torch.cuda.empty_cache()
++            if logger is not None:
++                logger.info(
++                    "diffusion.flux_convrot_fused: RDNA native merge stopped at %d (out of memory)",
++                    count,
++                )
++            break
++        if merged is not None:
++            m.__dict__[_F3_RDNA_MERGED] = (parts, merged)
++            count += 1
++            merged_now += 1
++            # this block's replaced buffers back to the driver now: as allocator cache they cannot hold the next,
++            # larger merged buffer, so a whole-model pass would raise the load peak by every replaced buffer
++            dev = parts[0].weight_q.device
++            parts = merged = None
++            if dev.type == "cuda" and torch.cuda.is_available():
++                with torch.cuda.device(dev):
++                    torch.cuda.empty_cache()
++    if merged_now:
++        _release_native_parts(cards)
++    if logger is not None and count:
++        logger.info(
++            "diffusion.flux_convrot_fused: Q / K / V + MLP input as one native RDNA W8A8 GEMM on %d FLUX.3 blocks",
++            count,
++        )
++    return count
++
++
+ def merged_count(transformer: Any) -> int:
+     if transformer is None:
+         return 0
+@@ -1266,6 +1395,10 @@ def install(transformer: Any, logger: Any = None) -> dict:
+                     "rotation + act quant per block",
+                     native,
+                 )
++            if type(transformer).__name__ == "Flux3Transformer2DModel":
++                rdna_merged = merge_native_linears(transformer, logger)
++                if rdna_merged:
++                    result["rdna_merged"] = rdna_merged
+         if cuda_native:
+             result["cuda_native"] = cuda_native
+             if logger is not None:
+@@ -1310,6 +1443,8 @@ def install_eager_rdna(transformer: Any, logger: Any = None) -> dict:
+     out: dict = {"patches": patches}
+     if native:
+         out["rdna_native"] = native
++    if result.get("rdna_merged"):
++        out["rdna_merged"] = result["rdna_merged"]
+     if cuda_native:
+         out["cuda_native"] = cuda_native
+     return out
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index c41e197468..ae1357f79b 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4217,9 +4217,98 @@ def rdna_native_rotated(module: Any) -> bool:
+     )
+ 
+ 
+-def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
++def _rdna_merged_live(merged: Any, linears: tuple, device: Any) -> bool:
++    """``merged`` (from :func:`merge_rdna_native_payloads`) still owns the first ``len(views)`` Linears' buffers on
++    ``device``. Traced: plain attribute reads and identity checks only."""
++    if not isinstance(merged, tuple) or len(merged) != 5 or merged[0] != "rdna_native":
++        return False
++    wq, views = merged[1], merged[4]
++    if len(views) > len(linears) or wq.device != device:
++        return False
++    for m, view in zip(linears, views):
++        if m.weight_q is not view:
++            return False
++    return True
++
++
++def merge_rdna_native_payloads(linears: tuple, logger: Any = None) -> Optional[tuple]:
++    """Concatenate bias-free RDNA native W8A8 Linears along dim 0 into one buffer and repoint each Linear's buffers
++    to its row slice (one copy; in-place updates write through). Undone if another holder keeps an old buffer.
++    Returns ``("rdna_native", wq, ws, splits, views)`` or None. Eager only."""
++    import sys
++
++    import torch
++
++    if len(linears) < 2:
++        return None
++    if not all(rdna_native_rotated(m) and not _hooked(m) for m in linears):
++        return None
++    d0 = linears[0]
++    for m in linears:
++        d = m.__dict__
++        if "_diffusers_hook" in d or "_hf_hook" in d:
++            return None
++        if getattr(m, "bias", None) is not None:
++            return None
++        if m.in_features != d0.in_features or m.compute_dtype != d0.compute_dtype:
++            return None
++    qd = [getattr(m, "weight_q", None) for m in linears]
++    sc = [getattr(m, "weight_scale", None) for m in linears]
++    q0, s0 = qd[0], sc[0]
++    for q, s in zip(qd, sc):
++        if not (torch.is_tensor(q) and torch.is_tensor(s)):
++            return None
++        if (
++            q.dtype != torch.int8
++            or q.dim() != 2
++            or not q.is_contiguous()
++            or q.shape[0] == 0
++            or q.shape[0] % 128 != 0
++            or q.shape[1] != q0.shape[1]
++            or q.device != q0.device
++        ):
++            return None
++        if (
++            s.dim() != 1
++            or s.shape[0] != q.shape[0]
++            or s.dtype != s0.dtype
++            or s.device != q.device
++            or not s.is_contiguous()
++        ):
++            return None
++    with torch.no_grad():
++        wq = torch.cat(qd, 0)
++        ws = torch.cat(sc, 0)
++    olds = list(zip(qd, sc))
++    splits = tuple(int(q.shape[0]) for q in qd)
++    del qd, sc, q, s, q0, s0
++    rows = 0
++    for m, (q, s) in zip(linears, olds):
++        n = int(q.shape[0])
++        m.weight_q = wq[rows : rows + n]
++        m.weight_scale = ws[rows : rows + n]
++        rows += n
++    del q, s
++    # Each old buffer is now held by ``olds`` alone (+ the loop name + getrefcount's argument).
++    if any(sys.getrefcount(t) > 3 for pair in olds for t in pair):
++        for m, (q, s) in zip(linears, olds):
++            m.weight_q = q
++            m.weight_scale = s
++        if logger is not None:
++            logger.info(
++                "diffusion.int8_gemm: RDNA native rows kept apart (another holder keeps their buffers)"
++            )
++        return None
++    views = tuple(m.weight_q for m in linears)
++    return ("rdna_native", wq, ws, splits, views)
++
++
++def _rdna_shared(x: Any, linears: tuple, merged: Any = None) -> Optional[list]:
+     """``[m(x) for m in linears]`` for native RDNA W8A8 Linears with one rotation + act quant: each Linear's own
+-    forward (``_forward_rdna``) on the same codes, so bit-identical. None when any is not on that path for ``x``."""
++    forward (``_forward_rdna``) on the same codes, so bit-identical. When ``merged`` (from
++    :func:`merge_rdna_native_payloads`) covers the leading Linears, runs them as one ``w8a8_mm`` GEMM (still bit-exact:
++    int32 accumulation over K, per-row x per-column fp32 dequant, 128-aligned N splits). None when any is not on that
++    path for ``x``."""
+     import torch
+ 
+     if not all(rdna_native_rotated(m) and not _hooked(m) for m in linears):
+@@ -4238,6 +4327,15 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+ 
+     # [..., K] in, [..., N] out: no reshape around the ops (a compiled reshape fed them an unbound size symbol)
+     xq, xs = rdna.rotq(x, d0.rot_group)
++    if _rdna_merged_live(merged, linears, x.device):
++        _, wq, ws, splits, views = merged
++        y = rdna.w8a8_mm(xq, xs, wq, ws.view(torch.float32), None, x.dtype)
++        outs = list(torch.split(y, splits, dim = -1))
++        for m in linears[len(views) :]:
++            outs.append(
++                rdna.w8a8_mm(xq, xs, m.weight_q, m.weight_scale.view(torch.float32), m.bias, x.dtype)
++            )
++        return outs
+     return [
+         rdna.w8a8_mm(xq, xs, m.weight_q, m.weight_scale.view(torch.float32), m.bias, x.dtype)
+         for m in linears
+@@ -4361,7 +4459,8 @@ def shared_rotq_linears(
+             return None
+         return [lora_output(m, sp[1], x, y) for m, sp, y in zip(linears, splits, outs)]
+     if linears and rdna_native_rotated(linears[0]):
+-        return _rdna_shared(x, linears)
++        # merged only when given: keeps the two-argument call (and anything wrapping it) for every other caller
++        return _rdna_shared(x, linears) if merged is None else _rdna_shared(x, linears, merged = merged)
+     if linears and cuda_native_rotated(linears[0]):
+         return _cuda_native_shared(x, linears)
+     # records first: an unswapped Linear must bail before the row-count guard or the trace specializes on rows
+diff --git a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+index 0cd05eeca2..b79db253a5 100644
+--- a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
++++ b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+@@ -26,11 +26,16 @@ PREFIX_ENV = "UNSLOTH_DIFFUSION_KREA2_PREFIX_KV"
+ # auto: only auto's cuDNN pick moves to native flash, on FLASH_FASTER_CAPABILITIES cards; explicit backends stay.
+ BACKEND_ENV = "UNSLOTH_DIFFUSION_KREA2_PREFIX_KV_BACKEND"
+ SHARED_ROTQ_ENV = "UNSLOTH_DIFFUSION_KREA2_SHARED_ROTQ"
++RDNA_MERGED_ENV = "UNSLOTH_DIFFUSION_KREA2_RDNA_MERGED"
+ CLASS_NAME = "Krea2Transformer2DModel"
+ STARTS_ATTR = "_unsloth_krea2_kv_starts"
+ _INSTALLED_ATTR = "_unsloth_krea2_prefix_kv"
+ _SWIGLU_SHARED_ATTR = "_unsloth_krea2_shared_rotq"
+ _SWIGLU_MARK = "__unsloth_krea2_shared_rotq__"
++_RDNA_QKVG_ATTR = "_unsloth_krea2_rdna_qkvg"
++_RDNA_GATE_UP_ATTR = "_unsloth_krea2_rdna_gate_up"
++_RDNA_MERGED_FIRST_CALL = "krea2_rdna_merged"
++_RDNA_DEVICE_TYPES = ("cuda",)
+ _OP_NAME = "unsloth_studio::krea2_prefix_attention"
+ MAX_ROWS = 64
+ _OFF = ("0", "off", "false", "no")
+@@ -70,6 +75,282 @@ def shared_rotq_enabled() -> bool:
+     return _rocm_torch()
+ 
+ 
++def rdna_merged_disabled() -> bool:
++    return (os.environ.get(RDNA_MERGED_ENV) or "").strip().lower() in _OFF
++
++
++def rdna_merged_enabled() -> bool:
++    """ROCm only: merge resident native RDNA W8A8 (to_q/to_k/to_v/to_gate) and (gate/up) into one GEMM each."""
++    return not rdna_merged_disabled() and shared_rotq_enabled()
++
++
++def _rdna_merged_intact(owner: Any, attr: str, live_parts: tuple) -> Optional[tuple]:
++    """Traced: plain attribute reads and identity checks only. Returns (fused_linear, splits) or None."""
++    rec = owner.__dict__.get(attr)
++    if rec is None:
++        return None
++    fused, orig_parts, code_views, splits = rec
++    if len(orig_parts) != len(live_parts):
++        return None
++    for live, orig, code in zip(live_parts, orig_parts, code_views):
++        if live is not orig or live.weight_q is not code:
++            return None
++        d = live.__dict__
++        if (
++            "forward" in d
++            or d.get("_forward_hooks")
++            or d.get("_forward_pre_hooks")
++            or "_diffusers_hook" in d
++            or "_hf_hook" in d
++        ):
++            return None
++    return fused, splits
++
++
++def _plain_rdna_native(lin: Any) -> bool:
++    from .diffusion_int8_gemm import rdna_native_rotated
++
++    if not rdna_native_rotated(lin):
++        return False
++    d = lin.__dict__
++    if (
++        "forward" in d
++        or d.get("_forward_hooks")
++        or d.get("_forward_pre_hooks")
++        or "_diffusers_hook" in d
++        or "_hf_hook" in d
++    ):
++        return False
++    return lin.weight_q.dim() == 2 and lin.weight_q.device.type in _RDNA_DEVICE_TYPES
++
++
++def _fuse_rdna_native(parts: tuple) -> Optional[tuple]:
++    """Merge resident native RDNA W8A8 Linears into one GEMM; parts keep zero-copy row views (zero extra memory)."""
++    import contextlib
++    import types
++    import torch
++    from torch import nn
++
++    from .diffusion_native_quant import NATIVE_INT8, native_linear_class
++
++    if len(parts) < 2 or not all(_plain_rdna_native(p) for p in parts):
++        return None
++    first = parts[0]
++    has_bias = [p.bias is not None for p in parts]
++    if any(has_bias) and not all(has_bias):
++        return None
++    if not all(
++        p.in_features == first.in_features
++        and p.rot_group == first.rot_group
++        and p.compute_dtype == first.compute_dtype
++        and p.weight_q.device == first.weight_q.device
++        and (p.bias is None or p.bias.dtype == first.bias.dtype)
++        for p in parts
++    ):
++        return None
++    n_out = sum(int(p.out_features) for p in parts)
++    with torch.no_grad():
++        codes = torch.cat([p.weight_q.detach() for p in parts], dim = 0)
++        scale = torch.cat([p.weight_scale.detach().view(torch.float32) for p in parts], dim = 0)
++        bias = (
++            nn.Parameter(torch.cat([p.bias.detach() for p in parts]), requires_grad = False)
++            if first.bias is not None
++            else None
++        )
++    stand_in = types.SimpleNamespace(
++        in_features = int(first.in_features),
++        out_features = n_out,
++        weight = torch.empty(0, dtype = first.compute_dtype, device = codes.device),
++        bias = bias,
++    )
++    dev = codes.device
++    scope = (
++        torch.cuda.device(dev)
++        if dev.type == "cuda" and torch.cuda.is_available()
++        else contextlib.nullcontext()
++    )
++    try:
++        with scope:
++            fused = native_linear_class()(
++                stand_in,
++                NATIVE_INT8,
++                act_int8 = True,
++                rot_group = int(first.rot_group),
++                codes = codes,
++                scale = scale,
++            )
++    except Exception:  # noqa: BLE001 - unexpected layout keeps separate GEMMs
++        return None
++    if not (fused.act_int8 and fused.rot_group == int(first.rot_group) and fused._rdna):
++        return None
++    if first.rot_group and hasattr(first, "rot_h"):
++        fused.rot_h = first.rot_h.detach().clone()
++    splits = tuple(int(p.out_features) for p in parts)
++    start = 0
++    for p, n in zip(parts, splits):
++        stop = start + n
++        p.weight_q = fused.weight_q[start:stop]
++        p.weight_scale = fused.weight_scale[start:stop]
++        if bias is not None:
++            p.bias = nn.Parameter(fused.bias.detach()[start:stop], requires_grad = False)
++        start = stop
++    return fused, tuple(parts), tuple(p.weight_q for p in parts), splits
++
++
++def _resident_device(root: Any) -> Any:
++    try:
++        devices = {p.device for p in root.parameters()}
++    except Exception:  # noqa: BLE001
++        return None
++    if len(devices) != 1:
++        return None
++    dev = next(iter(devices))
++    return dev if dev.type in _RDNA_DEVICE_TYPES else None
++
++
++def _drop_cached(device: Any) -> None:
++    """Return one block's replaced per-Linear buffers to the driver before the next, larger merged buffer: as
++    allocator cache they cannot hold it, so a whole-model pass would grow the peak by every replaced buffer."""
++    try:
++        import torch
++
++        if device is not None and device.type == "cuda" and torch.cuda.is_available():
++            with torch.cuda.device(device):
++                torch.cuda.empty_cache()
++    except Exception:  # noqa: BLE001 - memory hint only
++        pass
++
++
++def _release_rdna_parts(root: Any) -> None:
++    try:
++        import gc
++        import torch
++
++        device = _resident_device(root)
++        if device is None or device.type != "cuda" or not torch.cuda.is_available():
++            return
++        gc.collect()
++        with torch.cuda.device(device):
++            torch.cuda.synchronize()
++            torch.cuda.empty_cache()
++    except Exception:  # noqa: BLE001 - memory hint only
++        pass
++
++
++def rdna_merged_count(transformer: Any) -> dict:
++    out = {"qkvg": 0, "gate_up": 0}
++    if transformer is None:
++        return out
++    for blk in getattr(transformer, "transformer_blocks", None) or ():
++        attn = getattr(blk, "attn", None)
++        if attn is not None and _RDNA_QKVG_ATTR in attn.__dict__:
++            out["qkvg"] += 1
++        ff = getattr(blk, "ff", None)
++        if ff is not None and _RDNA_GATE_UP_ATTR in ff.__dict__:
++            out["gate_up"] += 1
++    return out
++
++
++def install_rdna_merged_modules(transformer: Any, logger: Any = None) -> dict:
++    """Merge resident Krea-2 RDNA native W8A8 attention (q/k/v/gate) and SwiGLU (gate/up) projections."""
++    result = {"qkvg": 0, "gate_up": 0}
++    if not rdna_merged_enabled() or not enabled():
++        return result
++    dev = _resident_device(transformer)
++    if dev is None:
++        return result
++    fused_now = 0
++    for blk in getattr(transformer, "transformer_blocks", None) or ():
++        attn = getattr(blk, "attn", None)
++        if attn is not None:
++            qkvg_parts = tuple(getattr(attn, n, None) for n in ("to_q", "to_k", "to_v", "to_gate"))
++            if all(p is not None for p in qkvg_parts):
++                if _rdna_merged_intact(attn, _RDNA_QKVG_ATTR, qkvg_parts) is not None:
++                    result["qkvg"] += 1
++                elif all(getattr(p, "weight_q", None) is not None and p.weight_q.device == dev for p in qkvg_parts):
++                    rec = _fuse_rdna_native(qkvg_parts)
++                    if rec is not None:
++                        attn.__dict__[_RDNA_QKVG_ATTR] = rec
++                        result["qkvg"] += 1
++                        fused_now += 1
++                        _drop_cached(dev)
++        ff = getattr(blk, "ff", None)
++        if ff is not None and ff.__dict__.get(_SWIGLU_SHARED_ATTR, False):
++            ff_parts = (getattr(ff, "gate", None), getattr(ff, "up", None))
++            if all(p is not None for p in ff_parts):
++                if _rdna_merged_intact(ff, _RDNA_GATE_UP_ATTR, ff_parts) is not None:
++                    result["gate_up"] += 1
++                elif all(getattr(p, "weight_q", None) is not None and p.weight_q.device == dev for p in ff_parts):
++                    rec = _fuse_rdna_native(ff_parts)
++                    if rec is not None:
++                        ff.__dict__[_RDNA_GATE_UP_ATTR] = rec
++                        result["gate_up"] += 1
++                        fused_now += 1
++                        _drop_cached(dev)
++    if fused_now:
++        _release_rdna_parts(transformer)
++    if logger is not None and (result["qkvg"] or result["gate_up"]):
++        logger.info(
++            "diffusion.krea2: merged RDNA native W8A8 GEMMs on %d attention(s) (Q/K/V/gate) and %d SwiGLU(s) (gate/up)",
++            result["qkvg"],
++            result["gate_up"],
++        )
++    return result
++
++
++def install_rdna_merged(
++    transformer: Any,
++    logger: Any = None,
++    offload_active: bool = False,
++) -> Any:
++    """Install Krea-2 RDNA W8A8 merged GEMMs on resident denoisers (deferred to first forward until placed)."""
++    if rdna_merged_disabled() or not rdna_merged_enabled():
++        uninstall_rdna_merged(transformer)
++        return {"qkvg": 0, "gate_up": 0}
++    if type(transformer).__name__ != CLASS_NAME or offload_active or not installed(transformer):
++        return {"qkvg": 0, "gate_up": 0}
++    if _resident_device(transformer) is not None:
++        return install_rdna_merged_modules(transformer, logger)
++    from .diffusion_int8_fused import run_on_first_call
++
++    run_on_first_call(
++        transformer, _RDNA_MERGED_FIRST_CALL, lambda t: install_rdna_merged_modules(t, logger)
++    )
++    return None
++
++
++def uninstall_rdna_merged(transformer: Any = None) -> int:
++    """Drop merged Krea-2 RDNA records (parts keep their live weight_q/weight_scale views)."""
++    if transformer is None:
++        return 0
++    from .diffusion_int8_fused import cancel_first_call
++
++    cancel_first_call(transformer, _RDNA_MERGED_FIRST_CALL)
++    removed = 0
++    for blk in getattr(transformer, "transformer_blocks", None) or ():
++        attn = getattr(blk, "attn", None)
++        if attn is not None and attn.__dict__.pop(_RDNA_QKVG_ATTR, None) is not None:
++            removed += 1
++        ff = getattr(blk, "ff", None)
++        if ff is not None and ff.__dict__.pop(_RDNA_GATE_UP_ATTR, None) is not None:
++            removed += 1
++    return removed
++
++
++def is_replica_record(key: str, value: Any) -> bool:
++    """Merged Krea-2 RDNA records hold source-card modules outside the tree: drop on replica copy."""
++    return key in (_RDNA_QKVG_ATTR, _RDNA_GATE_UP_ATTR)
++
++
++def rebuild_replica(source: Any, replica: Any) -> int:
++    counts = rdna_merged_count(source)
++    hooks = getattr(source, "__dict__", {}).get("_unsloth_first_call_hooks") or {}
++    if not (counts["qkvg"] or counts["gate_up"] or _RDNA_MERGED_FIRST_CALL in hooks):
++        return 0
++    rebuilt = install_rdna_merged_modules(replica)
++    return int(rebuilt["qkvg"]) + int(rebuilt["gate_up"])
++
++
+ def _shared_rotq_candidate(module: Any, gemm: Any) -> bool:
+     """True when ``module`` is an RDNA native W8A8 rotated Linear (never a swapped CUDA ConvRot Linear)."""
+     return bool(gemm.rdna_native_rotated(module))
+@@ -383,12 +664,18 @@ def processor_cls() -> Any:
+                 # the op has no autograd formula
+                 return super().__call__(attn, hidden_states, attention_mask, image_rotary_emb)
+             qkvg = None
+-            if getattr(self, "_unsloth_shared_rotq", False) and _shared_rotq_candidate(
+-                _lora_base(attn.to_q), _gemm
+-            ):
+-                qkvg = _gemm.shared_rotq_linears(
+-                    hidden_states, (attn.to_q, attn.to_k, attn.to_v, attn.to_gate)
++            if getattr(self, "_unsloth_shared_rotq", False):
++                merged = _rdna_merged_intact(
++                    attn, _RDNA_QKVG_ATTR, (attn.to_q, attn.to_k, attn.to_v, attn.to_gate)
+                 )
++                if merged is not None:
++                    fused, splits = merged
++                    if fused._rdna_on(hidden_states):
++                        qkvg = list(torch.split(fused(hidden_states), splits, dim = -1))
++                if qkvg is None and _shared_rotq_candidate(_lora_base(attn.to_q), _gemm):
++                    qkvg = _gemm.shared_rotq_linears(
++                        hidden_states, (attn.to_q, attn.to_k, attn.to_v, attn.to_gate)
++                    )
+             if qkvg is not None:
+                 query = qkvg[0].unflatten(-1, (attn.num_heads, attn.head_dim))
+                 key = qkvg[1].unflatten(-1, (attn.num_kv_heads, attn.head_dim))
+@@ -433,14 +720,17 @@ def _make_swiglu_forward(stock: Any) -> Any:
+     _gemm.resolve_peft_forward()
+ 
+     def forward(self, hidden_states):
+-        if (
+-            self.__dict__.get(_SWIGLU_SHARED_ATTR, False)
+-            and not torch.is_grad_enabled()
+-            and _shared_rotq_candidate(_lora_base(self.gate), _gemm)
+-        ):
+-            pair = _gemm.shared_rotq_linears(hidden_states, (self.gate, self.up))
+-            if pair is not None:
+-                return self.down(F.silu(pair[0]) * pair[1])
++        if self.__dict__.get(_SWIGLU_SHARED_ATTR, False) and not torch.is_grad_enabled():
++            merged = _rdna_merged_intact(self, _RDNA_GATE_UP_ATTR, (self.gate, self.up))
++            if merged is not None:
++                fused, splits = merged
++                if fused._rdna_on(hidden_states):
++                    gate, up = torch.split(fused(hidden_states), splits, dim = -1)
++                    return self.down(F.silu(gate) * up)
++            if _shared_rotq_candidate(_lora_base(self.gate), _gemm):
++                pair = _gemm.shared_rotq_linears(hidden_states, (self.gate, self.up))
++                if pair is not None:
++                    return self.down(F.silu(pair[0]) * pair[1])
+         return stock(self, hidden_states)
+ 
+     functools.update_wrapper(
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 370e3878ee..1b83f18ef9 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -9117,6 +9117,9 @@ def _apply_group_offloading_packed(
+         # merged groups live outside the module tree: drop them before the hooks take the weights
+         from .diffusion_flux_convrot_fused import retire_merged_linears
+         retire_merged_linears(module, logger)
++    elif type(module).__name__ == "Krea2Transformer2DModel":
++        from .diffusion_krea2_prefix_kv import uninstall_rdna_merged
++        uninstall_rdna_merged(module)
+     kwargs = _with_dict_block_modules(apply, module, kwargs)
+     pack = (
+         bool(kwargs.get("use_stream"))
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+index 32fb9d6047..3e8b907d32 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+@@ -431,15 +431,19 @@ def _on_card(torch: Any, dev: Any) -> Any:
+ 
+ 
+ def rdna_native_qkv(transformer: Any) -> bool:
+-    """Whether any DiT block's Q / K / V are native W8A8 Linears on the RDNA kernels (the shared QKV quant serves)."""
++    """Whether any DiT block's Q / K / V (or fused ``to_qkv``) are native W8A8 Linears on the RDNA kernels."""
+     try:
+         from .diffusion_int8_gemm import rdna_native_rotated
+         for block in getattr(transformer, "transformer_blocks", None) or ():
+             attn = getattr(block, "attn", None)
+-            if attn is not None and all(
+-                rdna_native_rotated(getattr(attn, n, None)) for n in ("to_q", "to_k", "to_v")
++            if attn is None:
++                continue
++            if getattr(attn, "fused_projections", False) and rdna_native_rotated(
++                getattr(attn, "to_qkv", None)
+             ):
+                 return True
++            if all(rdna_native_rotated(getattr(attn, n, None)) for n in ("to_q", "to_k", "to_v")):
++                return True
+     except Exception:  # noqa: BLE001
+         return False
+     return False
+diff --git a/studio/backend/core/inference/diffusion_multigpu.py b/studio/backend/core/inference/diffusion_multigpu.py
+index 83476469b5..77bcfdd70a 100644
+--- a/studio/backend/core/inference/diffusion_multigpu.py
++++ b/studio/backend/core/inference/diffusion_multigpu.py
+@@ -3980,6 +3980,8 @@ def _copy_module(module: Any, device: Any) -> Any:
+         keep.append(buffer)
+     from .diffusion_flux_convrot_fused import is_replica_record as f3_qkv_record
+     from .diffusion_flux_convrot_fused import rebuild_replica as f3_qkv_rebuild
++    from .diffusion_krea2_prefix_kv import is_replica_record as krea2_rdna_record
++    from .diffusion_krea2_prefix_kv import rebuild_replica as krea2_rdna_rebuild
+     from .diffusion_moss_fused import is_replica_record as moss_qkv_record
+     from .diffusion_moss_fused import rebuild_replica as moss_qkv_rebuild
+     from .diffusion_qwenimage21_dense_fused import is_replica_record, rebuild_replica
+@@ -3995,6 +3997,7 @@ def _copy_module(module: Any, device: Any) -> Any:
+                 or key in _SOURCE_ONLY_ATTRS
+                 or is_replica_record(key, value)
+                 or f3_qkv_record(key, value)
++                or krea2_rdna_record(key, value)
+                 or moss_qkv_record(key, value)
+                 or zimage_qkv_record(key, value)
+             ):
+@@ -4049,7 +4052,7 @@ def _copy_module(module: Any, device: Any) -> Any:
+         f3_qkv_rebuild(module, replica)
+     except Exception:  # noqa: BLE001 - the replica runs three GEMMs
+         pass
+-    for rebuild in (moss_qkv_rebuild, zimage_qkv_rebuild):
++    for rebuild in (krea2_rdna_rebuild, moss_qkv_rebuild, zimage_qkv_rebuild):
+         try:
+             rebuild(module, replica)
+         except Exception:  # noqa: BLE001 - the replica runs three GEMMs
+diff --git a/studio/backend/core/inference/diffusion_speed.py b/studio/backend/core/inference/diffusion_speed.py
+index 5f9b8dbf8a..22c315aa82 100644
+--- a/studio/backend/core/inference/diffusion_speed.py
++++ b/studio/backend/core/inference/diffusion_speed.py
+@@ -1568,6 +1568,13 @@ def _compile_repeated_blocks(
+             offload_active = offload_active,
+             denoiser_offloaded = denoiser_offloaded,
+         )
++        if type(transformer).__name__ == "Krea2Transformer2DModel":
++            try:
++                from .diffusion_krea2_prefix_kv import install_rdna_merged
++                moved = offload_active if denoiser_offloaded is None else bool(denoiser_offloaded)
++                install_rdna_merged(transformer, logger, offload_active = moved)
++            except Exception as exc:  # noqa: BLE001 - optimisation only
++                _warn(logger, "krea2 rdna merged gemms", exc)
+         try:
+             transformer.compile_repeated_blocks(**dit_kwargs)
+             from .diffusion_tp2 import stages_uncompiled
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 6bd224f6e5..97fd6b0afc 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -22,6 +22,7 @@ from .rocm_bf16 import is_rocm_torch
+ 
+ STRIDED_ATTN_ENV = "UNSLOTH_H3_STRIDED_ATTN"
+ FUSED_QKV_ENV = "UNSLOTH_H3_FUSED_QKV"
++FUSED_QKV_RDNA_ENV = "UNSLOTH_H3_FUSED_QKV_RDNA"
+ SHARED_QKV_ENV = "UNSLOTH_H3_SHARED_QKV_QUANT"
+ ATTN_ARCH_ENV = "UNSLOTH_H3_ATTN_ARCH"
+ STRIDED_SAGE_ENV = "UNSLOTH_H3_STRIDED_SAGE"
+@@ -601,9 +602,17 @@ def install_gfx1151_video_auto(
+             and m.head_dim == 128
+             and type(m.processor) is _diffusers_h3_processor()
+             and m.processor._parallel_config is None
+-            and all(
+-                rdna_native_rotated(p) and p.weight_q.device.index == index
+-                for p in (m.to_q, m.to_k, m.to_v)
++            and (
++                (
++                    getattr(m, "fused_projections", False)
++                    and rdna_native_rotated(getattr(m, "to_qkv", None))
++                    and m.to_qkv.weight_q.device.index == index
++                )
++                or all(
++                    rdna_native_rotated(getattr(m, n, None))
++                    and getattr(m, n).weight_q.device.index == index
++                    for n in ("to_q", "to_k", "to_v")
++                )
+             )
+             for m in modules
+         ):
+@@ -1093,6 +1102,36 @@ def _cat_rows(parts: list) -> Any:
+     return unflatten(inner, new_ctx, size, None)
+ 
+ 
++def _rdna_native_qkv_parts(parts: tuple) -> bool:
++    """Resident native RDNA W8A8 Q / K / V Linears (bit-identical to fuse: int32 accumulation, row-wise epilogue)."""
++    if not _enabled(FUSED_QKV_RDNA_ENV):
++        return False
++    from .diffusion_int8_gemm import rdna_native_rotated
++
++    if not all(rdna_native_rotated(p) for p in parts):
++        return False
++    if any(
++        "forward" in p.__dict__
++        or getattr(p, "_forward_pre_hooks", None)
++        or getattr(p, "_forward_hooks", None)
++        or hasattr(p, "_hf_hook")
++        or hasattr(p, "_diffusers_hook")
++        or getattr(p, "bias", None) is not None
++        or p.weight_q.dim() != 2
++        for p in parts
++    ):
++        return False
++    first = parts[0]
++    return all(
++        p.in_features == first.in_features
++        and p.out_features == first.out_features
++        and p.rot_group == first.rot_group
++        and p.compute_dtype == first.compute_dtype
++        and p.weight_q.device == first.weight_q.device
++        for p in parts
++    )
++
++
+ def _fusable_parts(module: Any) -> Optional[tuple]:
+     """(to_q, to_k, to_v, rotation group or None), or None when not fusable."""
+     from .diffusion_convrot import is_rotated_linear
+@@ -1102,6 +1141,8 @@ def _fusable_parts(module: Any) -> Optional[tuple]:
+     parts = tuple(getattr(module, name, None) for name in ("to_q", "to_k", "to_v"))
+     if any(p is None for p in parts):
+         return None
++    if _rdna_native_qkv_parts(parts):
++        return parts[0], parts[1], parts[2], int(parts[0].rot_group)
+     from torch import nn
+ 
+     # never a wrapper: an unpadded token refiner (PadToMinM) hits _int_mm's M > 16 assert on a short compiled prompt
+@@ -1136,11 +1177,17 @@ def _self_check(parts: tuple, fused: Any) -> bool:
+     """Bit-exact against the three projections on this device."""
+     import torch
+ 
+-    w = parts[0].weight
+-    device = w.device
+-    dtype = getattr(w, "dtype", torch.bfloat16)
++    if hasattr(parts[0], "weight_q"):
++        device = parts[0].weight_q.device
++        dtype = getattr(parts[0], "compute_dtype", torch.bfloat16)
++        in_features = int(parts[0].in_features)
++    else:
++        w = parts[0].weight
++        device = w.device
++        dtype = getattr(w, "dtype", torch.bfloat16)
++        in_features = int(w.shape[-1])
+     g = torch.Generator(device = device).manual_seed(0)
+-    x = torch.randn(1, 33, int(w.shape[-1]), device = device, dtype = dtype, generator = g)
++    x = torch.randn(1, 33, in_features, device = device, dtype = dtype, generator = g)
+     with torch.no_grad():
+         ref = torch.cat([p(x) for p in parts], dim = -1)
+         out = fused(x)
+@@ -1148,7 +1195,7 @@ def _self_check(parts: tuple, fused: Any) -> bool:
+ 
+ 
+ # engagement census since import
+-FUSED_QKV_STATS = {"int8": 0, "fp8": 0, "refused": 0}
++FUSED_QKV_STATS = {"int8": 0, "rdna_int8": 0, "fp8": 0, "refused": 0}
+ 
+ 
+ def _empty_cuda_cache() -> None:
+@@ -1161,10 +1208,45 @@ def _empty_cuda_cache() -> None:
+ 
+ 
+ def _fuse_parts(to_q: Any, to_k: Any, to_v: Any, group: Optional[int], kind: str) -> Any:
++    import types
++    import torch
+     from torch import nn
+ 
+     from .diffusion_convrot import _install_rotation
+ 
++    if kind == "rdna_int8":
++        from .diffusion_native_quant import NATIVE_INT8, native_linear_class
++
++        parts = (to_q, to_k, to_v)
++        with torch.no_grad():
++            codes = torch.cat([p.weight_q.detach() for p in parts], dim = 0)
++            scale = torch.cat([p.weight_scale.detach().view(torch.float32) for p in parts], dim = 0)
++        stand_in = types.SimpleNamespace(
++            in_features = int(to_q.in_features),
++            out_features = int(codes.shape[0]),
++            weight = torch.empty(0, dtype = to_q.compute_dtype, device = codes.device),
++            bias = None,
++        )
++        dev = codes.device
++        scope = (
++            torch.cuda.device(dev)
++            if dev.type == "cuda" and torch.cuda.is_available()
++            else contextlib.nullcontext()
++        )
++        with scope:
++            linear = native_linear_class()(
++                stand_in,
++                NATIVE_INT8,
++                act_int8 = True,
++                rot_group = int(group or 0),
++                codes = codes,
++                scale = scale,
++            )
++        if not (linear.act_int8 and linear.rot_group == int(group or 0) and linear._rdna):
++            raise ValueError("fused RDNA W8A8 QKV Linear did not arm RDNA kernels")
++        if group and hasattr(to_q, "rot_h"):
++            linear.rot_h = to_q.rot_h.detach().clone()
++        return linear
+     if kind == "fp8":
+         from . import diffusion_merged_quant_linear as mql
+ 
+@@ -1197,7 +1279,14 @@ def fuse_h3_qkv_(transformer: Any, logger: Any = None) -> int:
+         if spec is None:
+             continue
+         to_q, to_k, to_v, group = spec
+-        kind = "int8" if _per_token_int8(getattr(to_q, "weight", None)) else "fp8"
++        from .diffusion_int8_gemm import rdna_native_rotated
++
++        if rdna_native_rotated(to_q):
++            kind = "rdna_int8"
++        elif _per_token_int8(getattr(to_q, "weight", None)):
++            kind = "int8"
++        else:
++            kind = "fp8"
+         for attempt in (0, 1):
+             try:
+                 linear = _fuse_parts(to_q, to_k, to_v, group, kind)
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_merged_qkv_mlp.py b/studio/backend/tests/test_diffusion_flux3_rdna_merged_qkv_mlp.py
+new file mode 100644
+index 0000000000..2ddae8c21f
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_merged_qkv_mlp.py
+@@ -0,0 +1,375 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""FLUX.3 native RDNA W8A8: merge (to_q, to_k, to_v, ff.linear_in) into one bit-exact w8a8_mm GEMM per block.
++
++Covers mode blocks, single blocks, and span-aware edit blocks (diffusion_cond_blocks._flux3_span_single_forward) in
++both eager and compiled fullgraph modes, zero-copy buffer sharing and refcount rollback, LoRA / replacement fallback,
++offloaded refusal, replica rebuild, retirement, alignment for diffusion_flux3_qk_rope, kill switches, and MegaCache
++graph-switch registration."""
++
++from __future__ import annotations
++
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++import core.inference.diffusion_compile_cache as compile_cache
++import core.inference.diffusion_int8_fused as i8f
++import core.inference.diffusion_int8_gemm as gemm
++import core.inference.diffusion_native_quant as nq
++import core.inference.diffusion_native_w8a8_rdna as rdna
++from core.inference.diffusion_autoopt import apply as ao
++from core.inference.diffusion_autoopt import patches as ap
++
++
++@pytest.fixture()
++def rdna_cpu(monkeypatch):
++    """Run native RDNA W8A8 Linears on CPU with counted exact reference kernels."""
++    calls = {"rotq": 0, "mm": 0, "mm_n": []}
++
++    def rotq(x2, group):
++        calls["rotq"] += 1
++        return rdna.reference_rotq(x2, group)
++
++    def mm(xq, xs, wq, ws, bias, out_dtype):
++        calls["mm"] += 1
++        calls["mm_n"].append(int(wq.shape[0]))
++        return rdna.reference_mm(xq, xs, wq, ws, bias, out_dtype)
++
++    monkeypatch.setattr(
++        rdna, "_STATE", {"devices": {}, "on": {None: True}, "broken": None, "rotq": rotq, "mm": mm}
++    )
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    cls = nq.native_linear_class()
++    monkeypatch.setattr(cls, "_rdna_on", lambda self, x: bool(self._rdna))
++    return cls, calls
++
++
++@pytest.fixture()
++def flux3(monkeypatch):
++    pytest.importorskip("diffusers")
++    f3 = pytest.importorskip("diffusers.models.transformers.transformer_flux3")
++    from core.inference import diffusion_flux_convrot_fused as fused
++
++    for env in (
++        fused.FLUX_CONVROT_FUSED_ENV,
++        fused.FLUX3_FUSED_QKV_ENV,
++        "UNSLOTH_DIFFUSION_FLUX3_RDNA_MERGED",
++        fused.FLUX3_SPAN_FUSED_ENV,
++        "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED_LOAD",
++    ):
++        monkeypatch.delenv(env, raising = False)
++    fused.uninstall()
++    yield f3, fused
++    fused.uninstall()
++
++
++def _native(cls, lin, rdna_on = True):
++    layer = cls(lin, nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
++    layer._rdna = rdna_on
++    return layer
++
++
++def _native_block(f3, cls, kind, dim = 512, heads = 4, hd = 128, seed = 0):
++    torch.manual_seed(seed)
++    block = (
++        f3.Flux3ModeTransformerBlock(dim, heads, hd)
++        if kind == "mode"
++        else f3.Flux3SingleTransformerBlock(dim, heads, hd)
++    ).eval()
++    attn, ff = block.attn, block.ff
++    for owner, name in (
++        (attn, "to_q"),
++        (attn, "to_k"),
++        (attn, "to_v"),
++        (ff, "linear_in"),
++        (ff, "linear_out"),
++    ):
++        setattr(owner, name, _native(cls, getattr(owner, name)))
++    attn.to_out[0] = _native(cls, attn.to_out[0])
++    return block
++
++
++class Flux3Transformer2DModel(torch.nn.Module):
++    def __init__(self, *blocks):
++        super().__init__()
++        self.blocks = torch.nn.ModuleList(blocks)
++        self.single_transformer_blocks = torch.nn.ModuleList(
++            [b for b in blocks if type(b).__name__ == "Flux3SingleTransformerBlock"]
++        )
++
++
++def _rope(seq, dim = 128):
++    g = torch.Generator().manual_seed(1)
++    ang = torch.rand(seq, dim, generator = g) * 3
++    return ang.cos(), ang.sin()
++
++
++def _reset_calls(calls):
++    calls["rotq"] = 0
++    calls["mm"] = 0
++    calls["mm_n"].clear()
++
++
++def test_merge_rdna_native_payloads_shares_storage_and_matches_four_gemms(rdna_cpu):
++    cls, calls = rdna_cpu
++    torch.manual_seed(3)
++    linears = tuple(
++        _native(cls, torch.nn.Linear(512, n, bias = False))
++        for n in (512, 512, 512, 2048)
++    )
++    x = torch.randn(2, 19, 512, dtype = torch.bfloat16)
++    with torch.no_grad():
++        ref = gemm.shared_rotq_linears(x, linears)
++        assert calls["rotq"] == 1 and calls["mm"] == 4
++        assert calls["mm_n"] == [512, 512, 512, 2048]
++        before = [(m.weight_q.clone(), m.weight_scale.clone()) for m in linears]
++
++        merged = gemm.merge_rdna_native_payloads(linears)
++        assert merged is not None
++        tag, wq, ws, splits, views = merged
++        assert tag == "rdna_native"
++        assert tuple(wq.shape) == (3584, 512) and tuple(ws.shape) == (3584,)
++        assert splits == (512, 512, 512, 2048) and len(views) == 4
++
++        offset = 0
++        for m, (q0, s0), n in zip(linears, before, splits):
++            assert m.weight_q.untyped_storage().data_ptr() == wq.untyped_storage().data_ptr()
++            assert m.weight_q.data_ptr() == wq[offset].data_ptr()
++            assert m.weight_scale.untyped_storage().data_ptr() == ws.untyped_storage().data_ptr()
++            assert torch.equal(m.weight_q, q0) and torch.equal(m.weight_scale, s0)
++            offset += n
++
++        _reset_calls(calls)
++        got = gemm.shared_rotq_linears(x, linears, merged = merged)
++        assert got is not None
++        assert calls["rotq"] == 1 and calls["mm"] == 1 and calls["mm_n"] == [3584]
++        for a, b in zip(ref, got):
++            assert a.shape == b.shape and torch.equal(a, b)
++
++        # In-place write-through reaches the merged buffer.
++        linears[1].weight_q.zero_()
++        assert not wq[512:1024].any()
++
++
++def test_merge_rdna_native_payloads_rolls_back_if_holder_pins_buffer_or_unaligned(rdna_cpu):
++    cls, _calls = rdna_cpu
++    torch.manual_seed(4)
++    linears = tuple(
++        _native(cls, torch.nn.Linear(512, 256, bias = False)) for _ in range(3)
++    )
++    pinned = linears[1].weight_q
++    orig = [(m.weight_q, m.weight_scale) for m in linears]
++    assert gemm.merge_rdna_native_payloads(linears) is None
++    for m, (q, s) in zip(linears, orig):
++        assert m.weight_q is q and m.weight_scale is s
++    del pinned
++
++    # Unaligned N (not divisible by 128) or biased Linear is cleanly declined.
++    unaligned = tuple(
++        _native(cls, torch.nn.Linear(512, 192, bias = False)) for _ in range(2)
++    )
++    assert gemm.merge_rdna_native_payloads(unaligned) is None
++    biased = (
++        _native(cls, torch.nn.Linear(512, 256, bias = True)),
++        _native(cls, torch.nn.Linear(512, 256, bias = False)),
++    )
++    assert gemm.merge_rdna_native_payloads(biased) is None
++
++
++@pytest.mark.parametrize("kind", ["mode", "single"])
++@pytest.mark.parametrize("mode", ["eager", "compiled"])
++def test_flux3_block_merges_qkv_and_mlp_into_one_rdna_gemm_bit_identically(
++    rdna_cpu, flux3, monkeypatch, kind, mode
++):
++    """Real Studio STAGE_LOAD / install path: 1 rotq + 1 merged w8a8_mm for (Q, K, V, ff.linear_in),
++    reducing total per-block GEMMs from 6 -> 3 with bit-identical outputs in eager & fullgraph compile."""
++    cls, calls = rdna_cpu
++    f3, fused = flux3
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++
++    block = _native_block(f3, cls, kind)
++    transformer = Flux3Transformer2DModel(block)
++    dim = 512
++    hs, enc = torch.randn(1, 12, dim), torch.randn(1, 5, dim)
++    mod, cmod = torch.randn(1, 1, 3 * dim) * 0.1, torch.randn(1, 1, 3 * dim) * 0.1
++    if kind == "mode":
++        rope = _rope(12, 128)
++        run = lambda b: b(hs, mod, rope)  # noqa: E731
++    else:
++        rope = _rope(17, 128)
++        run = lambda b: b(hs, enc, mod, cmod, rope)  # noqa: E731
++
++    with torch.no_grad():
++        ref = run(block)
++        assert calls["rotq"] == 6 and calls["mm"] == 6
++
++        out_install = fused.install_eager_rdna(transformer)
++        assert out_install["rdna_native"] == 6
++        assert out_install["rdna_merged"] == 1
++        assert fused.rdna_merged_count(transformer) == 1
++        # Idempotent second install (STAGE_PRE_COMPILE after STAGE_LOAD).
++        assert fused.merge_native_linears(transformer) == 1
++
++        _reset_calls(calls)
++        before_cnt = fused.call_counts()["rdna_merged"]
++        if mode == "compiled":
++            torch._dynamo.reset()
++            got = run(torch.compile(block, backend = "eager", fullgraph = True))
++            torch._dynamo.reset()
++        else:
++            got = run(block)
++            assert fused.call_counts()["rdna_merged"] == before_cnt + 1
++
++    # 3 rotq (shared QKV+MLP, to_out, ff.linear_out) and 3 GEMMs (merged QKV+MLP, to_out, ff.linear_out).
++    assert calls["rotq"] == 3 and calls["mm"] == 3
++    assert calls["mm_n"][0] == 512 * 3 + block.ff.linear_in.out_features
++    ref_t = (ref,) if torch.is_tensor(ref) else ref
++    got_t = (got,) if torch.is_tensor(got) else got
++    assert len(ref_t) == len(got_t) and all(torch.equal(a, b) for a, b in zip(ref_t, got_t))
++
++
++def test_flux3_edit_span_single_block_engages_merged_rdna_gemm(rdna_cpu, flux3, monkeypatch):
++    """FLUX.3 Klein Edit path (diffusion_cond_blocks._flux3_span_single_forward -> JOINT_ATTN_FF)
++    runs the exact same 4-way merged native RDNA GEMM bit-identically."""
++    from core.inference import diffusion_cond_blocks as cond
++
++    cls, calls = rdna_cpu
++    f3, fused = flux3
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++
++    block = _native_block(f3, cls, "single")
++    transformer = Flux3Transformer2DModel(block)
++    dim = 512
++    # 8 image tokens + 6 reference tokens + 5 text tokens = 19 total tokens.
++    hs = torch.randn(1, 14, dim)
++    enc = torch.randn(1, 5, dim)
++    mod = torch.randn(1, 1, 3 * dim) * 0.1
++    cmod = torch.randn(1, 1, 3 * dim) * 0.1
++    rmod = torch.randn(1, 1, 3 * dim) * 0.1
++    span = torch.empty(6, 0)
++    rope = _rope(19, 128)
++
++    orig_fwd = f3.Flux3SingleTransformerBlock.forward
++    try:
++        assert cond.patch_single_class(f3.Flux3SingleTransformerBlock) is None
++        with torch.no_grad():
++            ref = block(
++                hs, enc, mod, cmod, rope, unsloth_cond_mod = rmod, unsloth_cond_span = span
++            )
++            assert calls["rotq"] == 6 and calls["mm"] == 6
++
++            res = fused.install(transformer)
++            assert res["rdna_merged"] == 1
++            assert cond.JOINT_ATTN_FF is fused._span_attn_ff
++
++            _reset_calls(calls)
++            got = block(
++                hs, enc, mod, cmod, rope, unsloth_cond_mod = rmod, unsloth_cond_span = span
++            )
++            assert calls["rotq"] == 3 and calls["mm"] == 3
++            assert all(torch.equal(a, b) for a, b in zip(ref, got))
++    finally:
++        fused.uninstall()
++        cond._PATCHED_SINGLE.pop(f3.Flux3SingleTransformerBlock, None)
++        f3.Flux3SingleTransformerBlock.forward = orig_fwd
++
++
++def test_merged_rdna_split_views_stay_aligned_for_flux3_qk_rope():
++    """Verify Klein 4B (3072/18432 -> 27648) and Klein 9B (4096/24576 -> 36864) split views satisfy
++    diffusion_flux3_qk_rope.eligible alignment invariants (16-byte ptr, 8-elem strides[:3], stride3==1)."""
++    for dim, heads, mlp_in in ((3072, 24, 18432), (4096, 32, 24576)):
++        total_n = 3 * dim + mlp_in
++        y = torch.empty((1, 16, total_n), dtype = torch.bfloat16)
++        q, k, v, h = torch.split(y, (dim, dim, dim, mlp_in), dim = -1)
++        for t in (q, k, v):
++            t4 = t.unflatten(-1, (heads, dim // heads))
++            assert t4.data_ptr() % 16 == 0
++            assert t4.stride(3) == 1
++            assert all(st % 8 == 0 for st in t4.stride()[:3])
++        assert h.shape == (1, 16, mlp_in)
++
++
++def test_lora_replacement_and_buffer_swap_fall_back_safely(rdna_cpu, flux3, monkeypatch):
++    """Replacing a Linear (LoRA wrapper) or replacing weight_q falls back cleanly without reading stale weights."""
++    cls, calls = rdna_cpu
++    f3, fused = flux3
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++
++    block = _native_block(f3, cls, "mode")
++    transformer = Flux3Transformer2DModel(block)
++    dim = 512
++    hs, mod, rope = torch.randn(1, 10, dim), torch.randn(1, 1, 3 * dim) * 0.1, _rope(10, 128)
++    assert fused.install(transformer)["rdna_merged"] == 1
++
++    # 1. Buffer replacement on to_v invalidates _rdna_merged_live -> falls back to 4 separate GEMMs + shared rotq.
++    block.attn.to_v.weight_q = block.attn.to_v.weight_q.clone()
++    _reset_calls(calls)
++    with torch.no_grad():
++        block(hs, mod, rope)
++    assert calls["rotq"] == 3 and calls["mm"] == 6
++
++    # 2. Retiring drops _F3_RDNA_MERGED while keeping parts intact.
++    assert fused.retire_merged_linears(transformer) == 1
++    assert fused.rdna_merged_count(transformer) == 0
++
++
++def test_offloaded_transformer_and_kill_switches_skip_rdna_merge(rdna_cpu, flux3, monkeypatch):
++    cls, calls = rdna_cpu
++    f3, fused = flux3
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++
++    # Offloaded denoiser must never merge weights (hooks own each Linear's weights).
++    from core.inference import diffusion_cond_blocks as cond
++
++    block = _native_block(f3, cls, "mode")
++    transformer = Flux3Transformer2DModel(block)
++    monkeypatch.setattr(cond, "_offloaded", lambda _m: "group_offloading")
++    res = fused.install(transformer)
++    assert res.get("rdna_merged", 0) == 0 and fused.rdna_merged_count(transformer) == 0
++    monkeypatch.setattr(cond, "_offloaded", lambda _m: None)
++
++    # Each kill switch disables the merge cleanly.
++    for env in (fused.FLUX3_RDNA_MERGED_ENV, fused.FLUX3_FUSED_QKV_ENV):
++        fused.uninstall()
++        monkeypatch.setenv(env, "0")
++        b = _native_block(f3, cls, "mode")
++        t = Flux3Transformer2DModel(b)
++        res = fused.install(t)
++        assert res.get("rdna_merged", 0) == 0 and fused.rdna_merged_count(t) == 0
++        _reset_calls(calls)
++        with torch.no_grad():
++            b(torch.randn(1, 8, 512), torch.randn(1, 1, 1536) * 0.1, _rope(8, 128))
++        assert calls["rotq"] == 3 and calls["mm"] == 6
++        monkeypatch.delenv(env, raising = False)
++
++
++def test_replica_record_rebuild_and_compile_cache_switch(rdna_cpu, flux3, monkeypatch):
++    cls, _calls = rdna_cpu
++    f3, fused = flux3
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++
++    src = Flux3Transformer2DModel(_native_block(f3, cls, "mode", seed = 1))
++    dst = Flux3Transformer2DModel(_native_block(f3, cls, "mode", seed = 2))
++    assert fused.install(src)["rdna_merged"] == 1
++    assert fused.is_replica_record(fused._F3_RDNA_MERGED, None)
++    assert fused.rdna_merged_count(dst) == 0
++    assert fused.rebuild_replica(src, dst) == 1
++    assert fused.rdna_merged_count(dst) == 1
++
++    # MegaCache graph switch registered: unset returns no entry (default key unchanged); "0" differentiates as "off".
++    assert fused.FLUX3_RDNA_MERGED_ENV in compile_cache._GRAPH_SWITCHES
++    monkeypatch.delenv(fused.FLUX3_RDNA_MERGED_ENV, raising = False)
++    assert fused.FLUX3_RDNA_MERGED_ENV not in compile_cache.graph_switches()
++    monkeypatch.setenv(fused.FLUX3_RDNA_MERGED_ENV, "0")
++    assert compile_cache.graph_switches().get(fused.FLUX3_RDNA_MERGED_ENV) == "off"
+diff --git a/studio/backend/tests/test_diffusion_krea2_rdna_merged.py b/studio/backend/tests/test_diffusion_krea2_rdna_merged.py
+new file mode 100644
+index 0000000000..95abd65b70
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_krea2_rdna_merged.py
+@@ -0,0 +1,316 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Krea-2 ROCm RDNA native W8A8 merged GEMMs:
++- attention (to_q, to_k, to_v, to_gate) -> 1 merged w8a8_mm GEMM (4->1, eliminates narrow GQA K/V GEMMs),
++- SwiGLU (gate, up) -> 1 merged w8a8_mm GEMM (2->1),
++with zero-copy row views (zero extra steady-state memory), bit-exact parity, kill switches,
++compile-cache keying, hook/LoRA/offload/replica safety, and zero Dynamo graph breaks."""
++
++from __future__ import annotations
++
++import copy
++import inspect
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++if not hasattr(diffusers, "Krea2Transformer2DModel"):
++    pytest.skip("diffusers without Krea 2", allow_module_level = True)
++
++from core.inference import diffusion_compile_cache as cc  # noqa: E402
++from core.inference import diffusion_convrot as convrot  # noqa: E402
++from core.inference import diffusion_krea2_prefix_kv as pkv  # noqa: E402
++from core.inference import diffusion_krea2_text_trim as trim  # noqa: E402
++from core.inference import diffusion_native_quant as nq  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++
++TEXT, GRID, LAYERS, DIM, BLOCKS = 40, 4, 3, 32, 2
++GROUP = 256
++
++
++class _Pipe:
++    def __init__(self, transformer):
++        self.transformer = transformer
++
++
++def _inputs(valid_rows = (6,), suffix = 3):
++    g = torch.Generator().manual_seed(11 + sum(valid_rows))
++    batch = len(valid_rows)
++    mask = torch.zeros(batch, TEXT, dtype = torch.bool)
++    for b, n in enumerate(valid_rows):
++        mask[b, :n] = True
++        mask[b, TEXT - suffix :] = True
++    pos = diffusers.Krea2Pipeline.prepare_position_ids(TEXT, GRID, GRID, torch.device("cpu"))
++    return {
++        "hidden_states": torch.randn(batch, GRID * GRID, 8, generator = g),
++        "encoder_hidden_states": torch.randn(batch, TEXT, LAYERS, DIM, generator = g),
++        "timestep": torch.full((batch,), 0.5),
++        "position_ids": pos,
++        "encoder_attention_mask": mask,
++        "return_dict": False,
++    }
++
++
++def _rdna_quantized_krea2(monkeypatch):
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    torch.manual_seed(7)
++    model = diffusers.Krea2Transformer2DModel(
++        in_channels = 8,
++        num_layers = BLOCKS,
++        attention_head_dim = 128,
++        num_attention_heads = 2,
++        num_key_value_heads = 1,
++        intermediate_size = 256,
++        timestep_embed_dim = 16,
++        text_hidden_dim = DIM,
++        num_text_layers = LAYERS,
++        text_num_attention_heads = 2,
++        text_num_key_value_heads = 2,
++        text_intermediate_size = 32,
++        num_layerwise_text_blocks = 1,
++        num_refiner_text_blocks = 1,
++        axes_dims_rope = (32, 48, 48),
++    ).eval()
++    cls = nq.native_linear_class()
++    for blk in model.transformer_blocks:
++        for name in ("to_q", "to_k", "to_v", "to_gate"):
++            q = cls(getattr(blk.attn, name), nq.NATIVE_INT8, act_int8 = True, rot_group = GROUP)
++            assert q._rdna is True
++            setattr(blk.attn, name, q)
++        blk.attn.to_out[0] = cls(
++            blk.attn.to_out[0], nq.NATIVE_INT8, act_int8 = True, rot_group = GROUP
++        )
++        for name in ("gate", "up", "down"):
++            setattr(
++                blk.ff,
++                name,
++                cls(getattr(blk.ff, name), nq.NATIVE_INT8, act_int8 = True, rot_group = GROUP),
++            )
++    return model
++
++
++def _stub_rdna_ops(monkeypatch):
++    counts = {"rotq": 0, "mm": 0, "shapes": []}
++    h = convrot.build_convrot_hadamard(GROUP, device = torch.device("cpu"), dtype = torch.float32)
++
++    def rotq(x, group):
++        assert group == GROUP
++        counts["rotq"] += 1
++        xf = x.float().reshape(*x.shape[:-1], -1, group)
++        xr = (xf @ h.T).reshape(x.shape)
++        s = xr.abs().amax(dim = -1, keepdim = True).clamp(min = 1e-12) / 127.0
++        xq = (xr / s).round().clamp(-127, 127).to(torch.int8)
++        return xq, s.squeeze(-1).to(torch.float32)
++
++    def w8a8_mm(xq, xs, wq, ws, bias, out_dtype):
++        counts["mm"] += 1
++        counts["shapes"].append((int(wq.shape[0]), int(wq.shape[1])))
++        acc = xq.reshape(-1, xq.shape[-1]).to(torch.int32) @ wq.to(torch.int32).T
++        y = acc.float() * xs.reshape(-1, 1) * ws.reshape(1, -1)
++        if bias is not None:
++            y = y + bias.float()
++        return y.reshape(*xq.shape[:-1], wq.shape[0]).to(out_dtype)
++
++    monkeypatch.setattr(rdna, "rotq", rotq)
++    monkeypatch.setattr(rdna, "w8a8_mm", w8a8_mm)
++    monkeypatch.setattr(
++        nq.native_linear_class(),
++        "_rdna_on",
++        lambda self, x: bool(self._rdna and self.act_int8 and self.rot_group == GROUP),
++    )
++    return counts
++
++
++def _clean_env(monkeypatch):
++    monkeypatch.delenv(trim.TEXT_TRIM_ENV, raising = False)
++    monkeypatch.delenv(pkv.PREFIX_ENV, raising = False)
++    monkeypatch.delenv(pkv.BACKEND_ENV, raising = False)
++    monkeypatch.delenv(pkv.SHARED_ROTQ_ENV, raising = False)
++    monkeypatch.delenv(pkv.RDNA_MERGED_ENV, raising = False)
++    monkeypatch.setattr(trim, "BUCKET", 8)
++    monkeypatch.setattr(pkv, "_rocm_torch", lambda: True)
++    monkeypatch.setattr(pkv, "_RDNA_DEVICE_TYPES", ("cuda", "cpu"))
++
++
++def test_rdna_merged_cuts_mm_in_half_zero_copy_bit_identical(monkeypatch):
++    _clean_env(monkeypatch)
++    counts = _stub_rdna_ops(monkeypatch)
++    base = _rdna_quantized_krea2(monkeypatch)
++    merged = copy.deepcopy(base)
++    kw = _inputs((6,))
++    try:
++        assert pkv.install(base) == BLOCKS
++        assert trim.install_for_pipe(_Pipe(base))
++        with torch.no_grad():
++            ref = base(**kw)[0]
++        # Shared rotq without merge: 8 rotq, 16 mm (4 attn + 1 out + 2 swiglu + 1 down per block)
++        assert counts["rotq"] == 8 and counts["mm"] == 16
++
++        assert pkv.install(merged) == BLOCKS
++        assert trim.install_for_pipe(_Pipe(merged))
++        res = pkv.install_rdna_merged(merged)
++        assert res == {"qkvg": BLOCKS, "gate_up": BLOCKS}
++
++        # Zero-copy row views: every part shares storage with its merged weight_q and weight_scale
++        blk0 = merged.transformer_blocks[0]
++        fused_qkvg = blk0.attn.__dict__[pkv._RDNA_QKVG_ATTR][0]
++        assert fused_qkvg.out_features == 256 + 128 + 128 + 256
++        for part in (blk0.attn.to_q, blk0.attn.to_k, blk0.attn.to_v, blk0.attn.to_gate):
++            assert part.weight_q.untyped_storage().data_ptr() == fused_qkvg.weight_q.untyped_storage().data_ptr()
++            assert (
++                part.weight_scale.untyped_storage().data_ptr()
++                == fused_qkvg.weight_scale.untyped_storage().data_ptr()
++            )
++        fused_ff = blk0.ff.__dict__[pkv._RDNA_GATE_UP_ATTR][0]
++        assert fused_ff.out_features == 512
++        for part in (blk0.ff.gate, blk0.ff.up):
++            assert part.weight_q.untyped_storage().data_ptr() == fused_ff.weight_q.untyped_storage().data_ptr()
++
++        counts["rotq"] = counts["mm"] = 0
++        counts["shapes"].clear()
++        with torch.no_grad():
++            got = merged(**kw)[0]
++        # Merged: 8 rotq, 8 mm (1 merged qkvg + 1 out + 1 merged gate_up + 1 down per block)
++        assert counts["rotq"] == 8 and counts["mm"] == 8
++        assert (768, 256) in counts["shapes"] and (512, 256) in counts["shapes"]
++        assert torch.equal(got, ref)
++    finally:
++        trim.uninstall(base)
++        trim.uninstall(merged)
++        pkv.uninstall_rdna_merged(merged)
++        pkv.uninstall_swiglu_shared(merged)
++
++
++@pytest.mark.parametrize(
++    "env", ["UNSLOTH_DIFFUSION_KREA2_RDNA_MERGED", "UNSLOTH_DIFFUSION_KREA2_SHARED_ROTQ"]
++)
++def test_rdna_merged_kill_switches_and_compile_cache_key(monkeypatch, env):
++    _clean_env(monkeypatch)
++    _stub_rdna_ops(monkeypatch)
++    model = _rdna_quantized_krea2(monkeypatch)
++    try:
++        assert pkv.install(model) == BLOCKS
++        monkeypatch.setenv(env, "0")
++        assert pkv.install_rdna_merged(model) == {"qkvg": 0, "gate_up": 0}
++        assert pkv.rdna_merged_count(model) == {"qkvg": 0, "gate_up": 0}
++    finally:
++        pkv.uninstall_rdna_merged(model)
++        pkv.uninstall_swiglu_shared(model)
++
++    # Compile cache key moves when UNSLOTH_DIFFUSION_KREA2_RDNA_MERGED=0 and stays default when unset
++    assert pkv.RDNA_MERGED_ENV in cc._GRAPH_SWITCHES
++    monkeypatch.delenv(pkv.RDNA_MERGED_ENV, raising = False)
++    tiny = torch.nn.Sequential(torch.nn.Linear(16, 16, bias = False))
++    k0 = cc.cache_key(
++        cc.environment_fingerprint(),
++        cc.model_fingerprint(
++            transformer = tiny,
++            quant = "int8",
++            family = "krea-2",
++            dtype = "torch.bfloat16",
++            attention_backend = "native",
++            compile_kwargs = {"fullgraph": True},
++        ),
++    )
++    monkeypatch.setenv(pkv.RDNA_MERGED_ENV, "0")
++    k1 = cc.cache_key(
++        cc.environment_fingerprint(),
++        cc.model_fingerprint(
++            transformer = tiny,
++            quant = "int8",
++            family = "krea-2",
++            dtype = "torch.bfloat16",
++            attention_backend = "native",
++            compile_kwargs = {"fullgraph": True},
++        ),
++    )
++    assert k1 != k0
++
++
++def test_rdna_merged_falls_back_on_hook_offload_uninstall_and_rebuilds_on_replica(monkeypatch):
++    _clean_env(monkeypatch)
++    counts = _stub_rdna_ops(monkeypatch)
++    model = _rdna_quantized_krea2(monkeypatch)
++    kw = _inputs((6,))
++    fired = []
++    try:
++        assert pkv.install(model) == BLOCKS
++        assert trim.install_for_pipe(_Pipe(model))
++        # offload_active=True refuses merging
++        assert pkv.install_rdna_merged(model, offload_active = True) == {"qkvg": 0, "gate_up": 0}
++        assert pkv.install_rdna_merged(model) == {"qkvg": BLOCKS, "gate_up": BLOCKS}
++        with torch.no_grad():
++            ref = model(**kw)[0]
++        assert counts["mm"] == 8
++
++        # Forward hook added after merge falls back to live row-view parts and fires hook bit-identically
++        counts["rotq"] = counts["mm"] = 0
++        h1 = model.transformer_blocks[0].attn.to_k.register_forward_hook(
++            lambda m, i, o: fired.append("to_k")
++        )
++        h2 = model.transformer_blocks[1].ff.up.register_forward_hook(
++            lambda m, i, o: fired.append("up")
++        )
++        try:
++            with torch.no_grad():
++                got = model(**kw)[0]
++        finally:
++            h1.remove()
++            h2.remove()
++        assert fired == ["to_k", "up"]
++        # blk0 attn fell back (+3 mm), blk1 ff fell back (+1 mm) -> 8 + 4 = 12 mm
++        assert counts["mm"] == 12
++        assert torch.equal(got, ref)
++
++        # Replica record detection & rebuild
++        blk0 = model.transformer_blocks[0]
++        assert pkv.is_replica_record(pkv._RDNA_QKVG_ATTR, blk0.attn.__dict__[pkv._RDNA_QKVG_ATTR])
++        assert pkv.is_replica_record(pkv._RDNA_GATE_UP_ATTR, blk0.ff.__dict__[pkv._RDNA_GATE_UP_ATTR])
++        assert not pkv.is_replica_record("unrelated", object())
++        replica = copy.deepcopy(model)
++        pkv.uninstall_rdna_merged(replica)
++        assert pkv.rdna_merged_count(replica) == {"qkvg": 0, "gate_up": 0}
++        assert pkv.rebuild_replica(model, replica) == 2 * BLOCKS
++        assert pkv.rdna_merged_count(replica) == {"qkvg": BLOCKS, "gate_up": BLOCKS}
++
++        # Uninstall retires cleanly
++        assert pkv.uninstall_rdna_merged(model) == 2 * BLOCKS
++        assert pkv.rdna_merged_count(model) == {"qkvg": 0, "gate_up": 0}
++    finally:
++        trim.uninstall(model)
++        pkv.uninstall_rdna_merged(model)
++        pkv.uninstall_swiglu_shared(model)
++
++
++def test_rdna_merged_traces_without_graph_breaks_and_wired_in_compile_and_memory(monkeypatch):
++    _clean_env(monkeypatch)
++    _stub_rdna_ops(monkeypatch)
++    model = _rdna_quantized_krea2(monkeypatch)
++    kw = _inputs((6,))
++    try:
++        assert pkv.install(model) == BLOCKS
++        assert trim.install_for_pipe(_Pipe(model))
++        with torch.no_grad():
++            ref = model(**kw)[0]
++        assert pkv.install_rdna_merged(model) == {"qkvg": BLOCKS, "gate_up": BLOCKS}
++        torch._dynamo.reset()
++        for blk in model.transformer_blocks:
++            blk.compile(backend = "aot_eager", fullgraph = True, dynamic = False)
++        with torch.no_grad():
++            got = model(**kw)[0]
++        assert torch.equal(got, ref)
++    finally:
++        torch._dynamo.reset()
++        trim.uninstall(model)
++        pkv.uninstall_rdna_merged(model)
++        pkv.uninstall_swiglu_shared(model)
++
++    # Confirm default Studio wiring in diffusion_speed, diffusion_memory, and diffusion_multigpu
++    from core.inference import diffusion_memory, diffusion_multigpu, diffusion_speed
++
++    assert "install_rdna_merged" in inspect.getsource(diffusion_speed)
++    assert "uninstall_rdna_merged" in inspect.getsource(diffusion_memory)
++    assert "krea2_rdna_rebuild" in inspect.getsource(diffusion_multigpu)
+diff --git a/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py b/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py
+new file mode 100644
+index 0000000000..479c0d48ca
+--- /dev/null
++++ b/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py
+@@ -0,0 +1,271 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image and MiniMax-H3 video ROCm RDNA native W8A8 QKV fusion (``fuse_h3_qkv_``):
++bit-exact parity against unfused to_q/to_k/to_v, 3->1 rotq and w8a8_mm counts, kill switches,
++safety refusals, and downstream compatibility with ``rdna_native_qkv`` and ``install_gfx1151_video_auto``."""
++
++from __future__ import annotations
++
++import copy
++import sys
++import types
++
++import pytest
++import torch
++
++h3 = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
++
++from core.inference import diffusion_convrot as convrot  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_rdna as h3_rdna  # noqa: E402
++from core.inference import diffusion_native_quant as nq  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import video_minimax_h3_attn as A  # noqa: E402
++
++GROUP = 256
++DIM = 256
++
++
++def _tiny_rdna_h3(monkeypatch) -> torch.nn.Module:
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    torch.manual_seed(0)
++    model = h3.MiniMaxH3Transformer3DModel(
++        num_attention_heads = 2,
++        attention_head_dim = 128,
++        hidden_size = DIM,
++        num_layers = 2,
++        num_refiner_layers = 1,
++        ffn_dim = 256,
++        in_channels = 4,
++        audio_in_channels = 4,
++        patch_size = (1, 2, 2),
++        text_dim = 32,
++        freq_dim = 32,
++        time_embed_hidden_dim = 64,
++        time_embed_dim = 32,
++        rope_freq_dim = 4,
++    ).eval()
++    cls = nq.native_linear_class()
++    for attn in A._h3_attention_modules(model):
++        for name in ("to_q", "to_k", "to_v"):
++            q = cls(getattr(attn, name), nq.NATIVE_INT8, act_int8 = True, rot_group = GROUP)
++            assert q._rdna is True
++            setattr(attn, name, q)
++        q_out = cls(attn.to_out[0], nq.NATIVE_INT8, act_int8 = True, rot_group = GROUP)
++        attn.to_out[0] = q_out
++    return model
++
++
++def _stub_rdna_runtime(monkeypatch):
++    """Route NativeWeightOnlyLinear._rdna_on(x) -> True on CPU and count rdna.rotq / rdna.w8a8_mm calls."""
++    counts = {"rotq": 0, "mm": 0}
++    h = convrot.build_convrot_hadamard(GROUP, device = torch.device("cpu"), dtype = torch.float32)
++
++    def rotq(x, group):
++        assert group == GROUP
++        counts["rotq"] += 1
++        xf = x.float().reshape(*x.shape[:-1], -1, group)
++        xr = (xf @ h.T).reshape(x.shape)
++        s = xr.abs().amax(dim = -1, keepdim = True).clamp(min = 1e-12) / 127.0
++        xq = (xr / s).round().clamp(-127, 127).to(torch.int8)
++        return xq, s.squeeze(-1).to(torch.float32)
++
++    def w8a8_mm(xq, xs, wq, ws, bias, out_dtype):
++        counts["mm"] += 1
++        acc = xq.reshape(-1, xq.shape[-1]).to(torch.int32) @ wq.to(torch.int32).T
++        y = acc.float() * xs.reshape(-1, 1) * ws.reshape(1, -1)
++        if bias is not None:
++            y = y + bias.float()
++        return y.reshape(*xq.shape[:-1], wq.shape[0]).to(out_dtype)
++
++    monkeypatch.setattr(rdna, "rotq", rotq)
++    monkeypatch.setattr(rdna, "w8a8_mm", w8a8_mm)
++    monkeypatch.setattr(
++        nq.native_linear_class(),
++        "_rdna_on",
++        lambda self, x: bool(self._rdna and self.act_int8 and self.rot_group == GROUP),
++    )
++    return counts
++
++
++def _inputs(seed: int = 3) -> dict:
++    g = torch.Generator().manual_seed(seed)
++    n_text, n_video, n_audio = 5, 8, 3
++    seq = n_text + n_video + n_audio
++    text_idx = torch.arange(0, n_text)
++    video_idx = torch.arange(n_text, n_text + n_video)
++    audio_idx = torch.arange(n_text + n_video, seq)
++    tags = torch.zeros(seq, dtype = torch.long)
++    tags[text_idx] = 1
++    tags[audio_idx] = 2
++    pos = torch.randint(0, 6, (seq, 3), generator = g)
++    return dict(
++        hidden_states = torch.randn(1, n_video, 16, generator = g),
++        audio_hidden_states = torch.randn(1, n_audio, 4, generator = g),
++        encoder_hidden_states = torch.randn(1, n_text, 32, generator = g),
++        timestep = torch.tensor([0.7, 0.2]),
++        timestep_indices = torch.randint(0, 2, (seq,), generator = g),
++        token_tags = tags,
++        position_ids = pos,
++        video_indices = video_idx,
++        audio_indices = audio_idx,
++        text_indices = text_idx,
++        return_dict = False,
++    )
++
++
++def test_rdna_native_qkv_fuses_bit_identically_and_cuts_rotq_and_mm(monkeypatch):
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    counts = _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    stock = copy.deepcopy(model)
++    kw = _inputs()
++
++    with torch.no_grad():
++        ref = stock(**kw)
++    # 3 attention modules x (3 QKV + 1 to_out) = 12 rotq, 12 mm
++    assert counts == {"rotq": 12, "mm": 12}
++
++    before = dict(A.FUSED_QKV_STATS)
++    fused_n = A.fuse_h3_qkv_(model)
++    assert fused_n == 3
++    assert A.fused_qkv_count(model) == 3
++    assert A.FUSED_QKV_STATS["rdna_int8"] - before["rdna_int8"] == 3
++    assert A.FUSED_QKV_STATS["int8"] == before["int8"]
++    assert A.FUSED_QKV_STATS["fp8"] == before["fp8"]
++
++    attn0 = model.transformer_blocks[0].attn
++    assert attn0.fused_projections is True
++    assert all(not hasattr(attn0, n) for n in ("to_q", "to_k", "to_v"))
++    assert type(attn0.to_qkv).__name__ == "NativeWeightOnlyLinear"
++    assert attn0.to_qkv.out_features == 3 * DIM
++    assert attn0.to_qkv.in_features == DIM
++    assert attn0.to_qkv.rot_group == GROUP and attn0.to_qkv._rdna is True
++
++    counts["rotq"] = counts["mm"] = 0
++    with torch.no_grad():
++        got = model(**kw)
++    # 3 attention modules x (1 fused to_qkv + 1 to_out) = 6 rotq, 6 mm
++    assert counts == {"rotq": 6, "mm": 6}
++    assert all(torch.equal(x, y) for x, y in zip(got, ref))
++
++
++def test_rdna_native_qkv_works_under_strided_processor_bit_identically(monkeypatch):
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    counts = _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    stock = copy.deepcopy(model)
++    kw = _inputs()
++
++    assert A.fuse_h3_qkv_(model) == 3
++    assert A.install_strided_attention(model, qk_rope = False, stock_dispatch = True) == 3
++    with torch.no_grad():
++        ref = stock(**kw)
++    counts["rotq"] = counts["mm"] = 0
++    with torch.no_grad():
++        got = model(**kw)
++    assert counts == {"rotq": 6, "mm": 6}
++    assert all(torch.equal(x, y) for x, y in zip(got, ref))
++
++
++@pytest.mark.parametrize("env", ["UNSLOTH_H3_FUSED_QKV", "UNSLOTH_H3_FUSED_QKV_RDNA"])
++def test_rdna_native_qkv_kill_switches_leave_projections_unfused(monkeypatch, env):
++    _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    monkeypatch.setenv(env, "0")
++    assert A.fuse_h3_qkv_(model) == 0
++    assert A.fused_qkv_count(model) == 0
++    assert hasattr(model.transformer_blocks[0].attn, "to_q")
++
++
++def test_rdna_native_qkv_refusals_keep_affected_modules_intact(monkeypatch):
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    attn0 = model.transformer_blocks[0].attn
++    attn1 = model.transformer_blocks[1].attn
++    attn0.to_k.register_forward_pre_hook(lambda m, a: None)
++    attn1.to_v.bias = torch.nn.Parameter(torch.zeros(DIM))
++    # Only the refiner attention remains eligible
++    assert A.fuse_h3_qkv_(model) == 1
++    assert not attn0.fused_projections and hasattr(attn0, "to_k")
++    assert not attn1.fused_projections and hasattr(attn1, "to_v")
++    assert model.token_refiner.refiner_blocks[0].attn.fused_projections is True
++
++
++def test_rdna_native_qkv_self_check_refusal_counts_and_preserves_parts(monkeypatch):
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    monkeypatch.setattr(A, "_self_check", lambda parts, fused: False)
++    before = dict(A.FUSED_QKV_STATS)
++    assert A.fuse_h3_qkv_(model) == 0
++    assert A.FUSED_QKV_STATS["refused"] - before["refused"] == 3
++    assert hasattr(model.transformer_blocks[0].attn, "to_q")
++
++
++def test_rdna_native_qkv_helper_recognizes_fused_to_qkv(monkeypatch):
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    assert h3_rdna.rdna_native_qkv(model) is True
++    assert A.fuse_h3_qkv_(model) == 3
++    assert h3_rdna.rdna_native_qkv(model) is True
++
++
++def test_install_gfx1151_video_auto_accepts_fused_rdna_to_qkv(monkeypatch):
++    """After fuse_h3_qkv_ deletes to_q/to_k/to_v and sets to_qkv, the gfx1151 video INT8 attention race
++    must still recognize the 50 fused RDNA blocks instead of raising AttributeError or returning 0."""
++    from core.inference import diffusion_int8_attention as i8
++
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    monkeypatch.delenv(A.GFX1151_VIDEO_RACE_ENV, raising = False)
++    _stub_rdna_runtime(monkeypatch)
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++
++    base_attn = _tiny_rdna_h3(monkeypatch).transformer_blocks[0].attn
++
++    class _FakeBlock(torch.nn.Module):
++        def __init__(self, attn):
++            super().__init__()
++            self.attn = attn
++
++    class MiniMaxH3Transformer3DModel(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.transformer_blocks = torch.nn.ModuleList(
++                [_FakeBlock(copy.deepcopy(base_attn)) for _ in range(50)]
++            )
++
++    model = MiniMaxH3Transformer3DModel()
++    assert A.fuse_h3_qkv_(model) == 50
++    for blk in model.transformer_blocks:
++        blk.attn.heads = 56
++        blk.attn.head_dim = 128
++        # Fake device index 0 for the card-index check without a real GPU
++        blk.attn.to_qkv._buffers["weight_q"] = types.SimpleNamespace(
++            device = types.SimpleNamespace(index = 0)
++        )
++
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(A, "is_rocm_torch", lambda t: True)
++    monkeypatch.setattr(i8, "mode", lambda p: "auto")
++    monkeypatch.setattr(i8, "_device_index", lambda dev: 0)
++    monkeypatch.setattr(i8, "_gfx_arch", lambda idx: "gfx1151")
++    monkeypatch.setattr(i8, "_secondary_cards", lambda idx, t: [])
++    import contextlib
++    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
++    verdict_called = []
++    monkeypatch.setattr(
++        i8, "verdict", lambda *a, **k: verdict_called.append(True) or {"ok": False}
++    )
++
++    # Reaching i8.verdict proves the 50 fused to_qkv blocks passed the RDNA eligibility check.
++    assert A.install_gfx1151_video_auto(model, "cuda:0", torch.bfloat16, None, None) == 0
++    assert verdict_called == [True]
