@@ -38,10 +38,6 @@ async def main():
 
         target = f"Run settings for {label} {quant}"
         found = await labels()
-        if target not in found:
-            await maybe_click(page, label)
-            await page.wait_for_timeout(2000)
-            found = await labels()
         print("run settings labels:", found)
         await page.screenshot(path = f"{prefix}-picker.png")
         name = target if target in found else f"Run settings for {label}"
@@ -57,7 +53,7 @@ async def main():
         await page.evaluate("document.activeElement && document.activeElement.blur()")
         await page.wait_for_timeout(1000)
         await page.screenshot(path = f"{prefix}-panel.png")
-        await page.get_by_text("Max Memory Usage", exact = True).first.click()
+        await page.get_by_text("Max Memory Usage", exact = True).first.click(timeout = 15000)
         await page.wait_for_timeout(2500)
         text = await page.inner_text("body")
         with open(f"{prefix}-panel.txt", "w", encoding = "utf-8") as fh:

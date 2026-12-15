@@ -218,17 +218,31 @@ LOADS = {"default": {}, "manual20": {"gpu_memory_mode": "manual", "gpu_layers": 
 HOG = {"proc": None}
 
 
+def settle(limit = 240):
+    """Poll available RAM until two readings 10 s apart differ by under 1 GiB."""
+    last = probe().get("avail_mib") or 0
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        time.sleep(10)
+        now = probe().get("avail_mib") or 0
+        if abs(now - last) < 1024:
+            return now
+        last = now
+    return last
+
+
 def rehog(tag):
-    """Fresh hog before each step, so every side sees the same free RAM."""
+    """Fresh hog before each step, sized from a settled reading, so every side sees the same free RAM."""
+    for s in SIDES:
+        api(s, "POST", "/api/inference/unload", {"model_path": MODEL}, timeout = 600)
     if HOG["proc"]:
         HOG["proc"].kill()
         HOG["proc"].wait()
         HOG["proc"] = None
-        time.sleep(15)
-    if tag != "pressure":
-        return probe().get("avail_mib")
-    HOG["proc"], _ = hog_to(float(E.get("TARGET_AVAIL_GIB", "24")))
-    return probe().get("avail_mib")
+    settle()
+    if tag == "pressure":
+        HOG["proc"], _ = hog_to(float(E.get("TARGET_AVAIL_GIB", "24")))
+    return settle()
 
 
 def scenario(tag):
