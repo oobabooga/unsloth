@@ -1,0 +1,3391 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index 00ba0e76e1..61fc9377e6 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -3037,8 +3037,9 @@ def messages_have_tool_history(messages) -> bool:
+     )
+ 
+ 
+-def alternating_turns(messages: list) -> list:
+-    """Alternating user/assistant text turns ending on the newest user; same-role: later kept."""
++def alternating_turns(messages: list, keep_reasoning: bool = False) -> list:
++    """Alternating user/assistant text turns ending on the newest user; same-role: later kept.
++    ``keep_reasoning`` carries an assistant turn's ``reasoning_content`` for templates that replay it."""
+     from core.inference.message_content import content_to_text, named_turn
+ 
+     messages = list(messages or [])
+@@ -3053,10 +3054,23 @@ def alternating_turns(messages: list) -> list:
+             if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
+                 continue
+             text = content_to_text(message.get("content")).strip()
++            reasoning = (
++                message.get("reasoning_content")
++                if keep_reasoning and message["role"] == "assistant"
++                else None
++            )
+             # Kept even empty: an earlier recording or picture replays as a user turn with no text.
+-            if not text and message["role"] == "assistant":
++            # A reply cut inside its thought keeps that thought only between two user turns, which
++            # would otherwise merge, never in place of the answer before it.
++            if (
++                not text
++                and message["role"] == "assistant"
++                and not (reasoning and turns and turns[-1]["role"] == "user")
++            ):
+                 continue
+             turn = named_turn({"role": message["role"], "content": text}, message)
++            if reasoning:
++                turn["reasoning_content"] = reasoning
+         if turns and turns[-1]["role"] == turn["role"]:
+             turns[-1] = turn
+         elif turns or turn["role"] == "user":
+@@ -3319,6 +3333,32 @@ def neutralize_for_render(tokenizer, messages: list, tools: Optional[list]):
+     return neutralize_control_markup_in_messages(messages, None, markup), tools, markup
+ 
+ 
++def fit_reasoning_kwargs(tokenizer, kwargs: dict) -> dict:
++    """One render's kwargs as the template it selects reads them: thinking off sent as effort "none"
++    where that is the template's only off switch, and an effort it does not list fitted to one it does."""
++    if "enable_thinking" not in kwargs and "reasoning_effort" not in kwargs:
++        return kwargs
++    template = "\n".join(_selected_chat_template_strings(tokenizer, kwargs.get("tools")))
++    if kwargs.get("enable_thinking") is False and "reasoning_effort" not in kwargs:
++        from core.inference.llama_cpp import _thinking_off_effort
++
++        # Swapped, not added: a processor rejecting enable_thinking would otherwise drop "none" with it.
++        if _thinking_off_effort(template) == "none":
++            kwargs = {
++                **{k: v for k, v in kwargs.items() if k != "enable_thinking"},
++                "reasoning_effort": "none",
++            }
++    if "reasoning_effort" in kwargs:
++        from core.inference.llama_cpp import _fit_reasoning_effort_to_template
++        kwargs = {
++            **kwargs,
++            "reasoning_effort": _fit_reasoning_effort_to_template(
++                template, kwargs["reasoning_effort"]
++            ),
++        }
++    return kwargs
++
++
+ def apply_chat_template_for_generation(
+     tokenizer,
+     messages: list,
+@@ -3353,36 +3393,8 @@ def apply_chat_template_for_generation(
+     if reasoning_kwargs:
+         attempts.append(dict(reasoning_kwargs))
+     attempts.append({})
+-    if enable_thinking is False and reasoning_effort is None:
+-        from core.inference.llama_cpp import _thinking_off_effort
+-
+-        # Swapped, not added: a processor rejecting enable_thinking would otherwise drop "none" with it.
+-        def _off(kw: dict) -> dict:
+-            template = "\n".join(_selected_chat_template_strings(tokenizer, kw.get("tools")))
+-            if "enable_thinking" not in kw or _thinking_off_effort(template) != "none":
+-                return kw
+-            return {
+-                **{k: v for k, v in kw.items() if k != "enable_thinking"},
+-                "reasoning_effort": "none",
+-            }
+-
+-        attempts = [_off(kw) for kw in attempts]
+-    if any("reasoning_effort" in kw for kw in attempts):
+-        from core.inference.llama_cpp import _fit_reasoning_effort_to_template
+-
+-        # Fit per attempt: sanitizing or a tools-less retry can switch tool_use to default.
+-        attempts = [
+-            {
+-                **kw,
+-                "reasoning_effort": _fit_reasoning_effort_to_template(
+-                    "\n".join(_selected_chat_template_strings(tokenizer, kw.get("tools"))),
+-                    kw["reasoning_effort"],
+-                ),
+-            }
+-            if "reasoning_effort" in kw
+-            else kw
+-            for kw in attempts
+-        ]
++    # Fit per attempt: sanitizing or a tools-less retry can switch tool_use to default.
++    attempts = [fit_reasoning_kwargs(tokenizer, kw) for kw in attempts]
+ 
+     # A tools=-less retry selects "default", so its messages need that template's profile.
+     _fallback_markup = _UNPARSED
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 63a6f5e647..19699f11ff 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -10515,6 +10515,64 @@ _KV_RESIDENT_MAX_SHARE = 0.3
+ _KV_RESIDENT_USER_ENVS = ("LLAMA_ARG_KV_RESIDENT", "LLAMA_KV_RESIDENT")
+ 
+ 
++_QWEN4_WINDOW_CTX_ENV = "UNSLOTH_QWEN4_WINDOW_CTX"
++_QWEN4_WINDOW_CTX = 49152
++_QWEN4_WINDOW_HOST_BYTES = _QWEN4_WINDOW_CTX * 10 * 2 * 2 * 256 * 2
++
++
++def _qwen4_window_device_bytes(cells: int) -> int:
++    # #628 adds a straddle and a sink page per tensor (2 MiB pages, 20 K/V tensors).
++    return (cells * 1024 + 4 * 1024**2) * 20
++
++
++# 30720 + straddle + sink = 34,816 cells: prompts that fit the stock 32K stay resident (14336 was 6-8% slower on 28K).
++_QWEN4_WINDOW_CELLS = 30720
++_QWEN4_WINDOW_DEVICE_BYTES = _qwen4_window_device_bytes(_QWEN4_WINDOW_CELLS)
++# Microbatch and MTP are priced at this 14336-cell plan; fit takes the emitted window's extra from the expert cache.
++_QWEN4_WINDOW_PLAN_CELLS = 14336
++_QWEN4_WINDOW_PLAN_DEVICE_BYTES = _qwen4_window_device_bytes(_QWEN4_WINDOW_PLAN_CELLS)
++
++
++def _qwen4_window_ctx_enabled(env: Mapping[str, str]) -> bool:
++    return (env.get(_QWEN4_WINDOW_CTX_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++
++
++def _qwen4_window_ctx_ok(
++    model_path, caps, detected, *, available_mib, total_mib, env, slots, kv, backend, rows, mtp
++) -> bool:
++    return bool(
++        sys.platform.startswith("linux")
++        and backend == "cuda"
++        and len(detected or ()) == 1
++        and 11776 <= detected[0][1] <= (total_mib or 0) <= 12 * 1024
++        and (available_mib or 0) >= 48 * 1024
++        and slots == 1
++        and rows
++        and mtp
++        and (kv or "f16") == "f16"
++        and os.path.basename(model_path or "").lower().startswith("qwen4-35b-a3b-ud-q4_k_xl")
++        and caps.get("supports_kv_resident")
++        and _kv_offload_from_args(None, env)
++        and _moe_switch(_KV_RESIDENT_ENV, env) != "off"
++        and not any(key in env for key in _KV_RESIDENT_USER_ENVS + _CTX_OVERRIDE_ENVS)
++        and not any(
++            key in env
++            for key in (
++                _MOE_CACHE_CPU_SHARE_ENV,
++                "GGML_CUDA_KV_RESIDENT",
++                "LLAMA_KV_RESIDENT_ALL_LAYERS",
++                "LLAMA_KV_RESIDENT_SINK",
++                "LLAMA_ARG_CACHE_TYPE_K",
++                "LLAMA_ARG_CACHE_TYPE_V",
++                "LLAMA_ARG_SPEC_TYPE",
++                "LLAMA_ARG_N_PARALLEL",
++                "LLAMA_ARG_FLASH_ATTN",
++                "LLAMA_ARG_SPEC_DRAFT_N_MAX",
++            )
++        )
++    )
++
++
+ def _kv_resident_flags(
+     cmd: Sequence[str],
+     env: Mapping[str, str],
+@@ -10525,6 +10583,7 @@ def _kv_resident_flags(
+     single_gpu: bool,
+     resident_share: Optional[float],
+     pinned: bool,
++    cache_window: bool = False,
+     switch_env: Optional[Mapping[str, str]] = None,
+ ) -> list[str]:
+     """``--kv-resident`` for a spilled single-slot Qwen4 above 32K on one Linux CUDA GPU under the pinned Auto
+@@ -10549,9 +10608,14 @@ def _kv_resident_flags(
+         or not _argv_moe_cache_auto(cmd)
+         or not pinned
+         or resident_share is None
+-        or resident_share >= _KV_RESIDENT_MAX_SHARE
++        or (
++            resident_share >= _KV_RESIDENT_MAX_SHARE
++            and not (cache_window and ctx == _QWEN4_WINDOW_CTX)
++        )
+     ):
+         return []
++    if cache_window and ctx == _QWEN4_WINDOW_CTX:
++        return ["--kv-resident", str(_QWEN4_WINDOW_CELLS)]
+     return ["--kv-resident", str(_KV_RESIDENT_CELLS)]
+ 
+ 
+@@ -36485,10 +36549,58 @@ class LlamaCppBackend:
+                                                     _cache_share,
+                                                 )
+ 
++                                            _window_ok = (
++                                                _qwen4_window_ctx_enabled(os.environ)
++                                                and not extra_args
++                                                and not _user_named_batch
++                                                and not intent.spec_draft_n_max
++                                                and not intent.cache_type_kv
++                                                and self._is_qwen4_model(model_path)
++                                                and self._n_layers == 41
++                                                and self._n_kv_heads == 2
++                                                and self._kv_key_length
++                                                == self._kv_value_length
++                                                == 256
++                                                and _qwen4_window_ctx_ok(
++                                                    model_path,
++                                                    server_caps,
++                                                    _detected_gpus,
++                                                    available_mib = self._available_system_memory_mib(),
++                                                    total_mib = total_by_idx.get(ranked[0][0]),
++                                                    env = os.environ,
++                                                    slots = n_parallel,
++                                                    kv = cache_type_kv,
++                                                    backend = self._mtp_draft_gpu_backend(binary),
++                                                    rows = self._qsa_rows_replace_mask(
++                                                        flash_attn = planned_flash_attn,
++                                                        n_parallel = n_parallel,
++                                                        gpu_ids = [g[0] for g in ranked],
++                                                    ),
++                                                    mtp = _mtp_will_engage
++                                                    and _engaged_is_mtp
++                                                    and not _mtp_draft_for_budget,
++                                                )
++                                                and _lib_reads_env(
++                                                    _llama_lib_dir(binary),
++                                                    _GGML_GPU_LIB_GLOBS["cuda"],
++                                                    "GGML_CUDA_KV_RESIDENT",
++                                                )
++                                            )
++
+                                             def _cache_capped(_f = _spilled_moe_ctx_at) -> int:
+                                                 _want = _f()
+                                                 _got, _share = _cache_cap_of(_want)
+                                                 _spill_cache_cap.clear()
++                                                if (
++                                                    _window_ok
++                                                    and n_parallel == 1
++                                                    and (cache_type_kv or "f16") == "f16"
++                                                    and _got == _KV_RESIDENT_MIN_CTX
++                                                    and _want > _QWEN4_WINDOW_CTX
++                                                    and _share is not None
++                                                ):
++                                                    _got = _QWEN4_WINDOW_CTX
++                                                    _spill_cache_cap["window"] = True
+                                                 _spill_cache_floor_kv[cache_type_kv or "f16"] = (
+                                                     bool(
+                                                         _got < _want
+@@ -38141,6 +38253,11 @@ class LlamaCppBackend:
+                             if _short is None:
+                                 return None
+                             _scan = self._gguf_tensor_scan(model_path) or (None, {}, 0)
++                            if (
++                                _spill_cache_cap.get("window")
++                                and effective_ctx == _QWEN4_WINDOW_CTX
++                            ):
++                                _short -= _QWEN4_WINDOW_HOST_BYTES - _QWEN4_WINDOW_PLAN_DEVICE_BYTES
+                             return _moe_resident_expert_share(_short, _scan[2])
+                         except Exception as e:
+                             logger.debug(f"MoE resident share unpriceable ({e})")
+@@ -40637,6 +40754,9 @@ class LlamaCppBackend:
+                             + _cache_fit["mtp_bytes"]
+                             + _ckpt_host_bytes,
+                         )
++                        if _spill_cache_cap.get("window") and effective_ctx == _QWEN4_WINDOW_CTX:
++                            # CUDA backs even the hot pages with host allocations for eviction.
++                            _peak_growth += _QWEN4_WINDOW_HOST_BYTES
+                         self._host_peak_estimate_bytes = self._host_peak_bytes(
+                             _cache_fit, _peak_growth
+                         )
+@@ -44156,6 +44276,7 @@ class LlamaCppBackend:
+                                 gpu_backend = self._mtp_draft_gpu_backend(binary),
+                                 single_gpu = _fit_devices == 1 and len(_detected_gpus or ()) == 1,
+                                 resident_share = _spill_mtp_share,
++                                cache_window = bool(_spill_cache_cap.get("window")),
+                                 pinned = _argv_loads_pinned(run_cmd, env),
+                             )
+                         )
+@@ -44166,7 +44287,7 @@ class LlamaCppBackend:
+                                 "Qwen4 resident KV window: the newest %s cells of the sparse attention layers stay "
+                                 "in VRAM, the rest in host memory, for %.0f%% projected expert residency "
+                                 "(set %s=0 to keep the whole KV cache in VRAM).",
+-                                _KV_RESIDENT_CELLS,
++                                _kv_resident_now[1],
+                                 100 * (_spill_mtp_share or 0.0),
+                                 _KV_RESIDENT_ENV,
+                             )
+diff --git a/studio/backend/core/inference/mlx_inference.py b/studio/backend/core/inference/mlx_inference.py
+index f9dae32ab9..88d7e6175d 100644
+--- a/studio/backend/core/inference/mlx_inference.py
++++ b/studio/backend/core/inference/mlx_inference.py
+@@ -2386,6 +2386,7 @@ def _render_registered_vlm_prompt(
+     num_audios = 0,
+     continue_final_message = False,
+     tools = None,
++    **template_kwargs,
+ ):
+     """Resumes a partial from the swept messages, since a raw partial could close the turn."""
+     from mlx_vlm import prompt_utils
+@@ -2428,6 +2429,7 @@ def _render_registered_vlm_prompt(
+         num_images = num_images,
+         num_audios = num_audios,
+         **({"tools": tools} if tools else {}),
++        **template_kwargs,
+     )
+     if isinstance(rendered, str) and rendered.strip():
+         # A prefilled open "<think>" would resume the answer inside the reasoning block.
+@@ -10753,13 +10755,25 @@ class MLXInferenceBackend:
+         extra_audio_arrays = None,
+         speak = False,
+         tools = None,
+-        **_sampler,
++        enable_thinking = None,
++        reasoning_effort = None,
++        preserve_thinking = None,
++        temperature = 0.7,
++        top_p = 0.9,
++        top_k = 40,
++        min_p = 0.0,
++        repetition_penalty = 1.0,
++        presence_penalty = 0.0,
++        frequency_penalty = 0.0,
++        seed = None,
++        logit_bias = None,
+     ):
+         """Audio-input chat (omni models): waveform in, incremental text deltas out (the audio route
+-        forwards deltas, unlike the snapshot-diffing text/vision paths). Greedy, so the worker's
+-        sampler kwargs go unused. ``speak`` answers in the model's own voice instead: the reply
++        forwards deltas, unlike the snapshot-diffing text/vision paths), sampled as the chat path
++        samples. ``speak`` answers in the model's own voice instead: the reply
+         text, then one ``{"speech": <base64 wav>, "sample_rate": ...}`` item. ``tools`` (a list,
+-        empty for tool history alone) renders the catalogue and keeps ``messages`` as sent."""
++        empty for tool history alone) renders the catalogue and keeps ``messages`` as sent; the
++        reasoning controls reach the template as they do on the chat path."""
+         entry = self.models.get(self.active_model_name) or {}
+         if entry.get("audio_type") != "audio_vlm":
+             raise RuntimeError(
+@@ -10779,42 +10793,110 @@ class MLXInferenceBackend:
+ 
+         from mlx_vlm import stream_generate as vlm_stream
+ 
+-        if not system_prompt:
+-            system_prompt = "You are an assistant that transcribes speech accurately."
+-
++        # No transcription default: the reply answers with the caller's prompt, as GGUF's does. The
++        # default text also opened the clip's turn, so open an empty one when no user turn exists.
++        turns = alternating_turns(messages, keep_reasoning = True) if tools is None else messages
++        if not any(isinstance(m, dict) and m.get("role") == "user" for m in turns):
++            turns = [*turns, {"role": "user", "content": ""}]
+         audio_messages = messages_with_attached_image(
+-            alternating_turns(messages) if tools is None else messages,
++            turns,
+             system_prompt = system_prompt,
+-            fallback_user_text = "Please transcribe this audio.",
+             image = 0,
+             audio = audio_array,
+         )
++        from core.inference.chat_template_helpers import (
++            chat_render_target,
++            fit_reasoning_kwargs,
++        )
++
++        target = chat_render_target(self._processor)
++        controls = {
++            key: value
++            for key, value in (
++                ("enable_thinking", enable_thinking),
++                ("reasoning_effort", reasoning_effort),
++                ("preserve_thinking", preserve_thinking),
++            )
++            if value is not None
++        }
+         prompt = _render_registered_vlm_prompt(
+             self._processor,
+             self._model,
+             audio_messages,
+             num_images = 0,
+             num_audios = 1,
+-            **({"tools": tools} if tools else {}),
++            # Fitted to the template that renders, as the chat path fits them; this renderer passes
++            # them on unchecked.
++            **fit_reasoning_kwargs(target, {**({"tools": tools} if tools else {}), **controls}),
+         )
+         if prompt is None:
+             raise RuntimeError(
+                 "mlx-vlm has no registered prompt renderer for this model family; "
+                 "cannot build an audio prompt."
+             )
++        # A prompt that opens the thought leaves its opener out of the sampled text.
++        prefill = _think_prefix(
++            prompt,
++            getattr(target, "all_special_tokens", None),
++            audio_messages,
++            False,
++        )
+ 
+-        max_new_tokens = self._generation_limit(
++        requested = max_new_tokens
++        # The clip's one placeholder stands for all its frames, on any load, so count them as
++        # GGUF does; an uncountable clip falls back to the usual count.
++        counted = self._count_media_prompt_tokens(prompt, audio = [audio_array])
++        max_new_tokens, prompt_n = self._sized_generation(
+             prompt,
+             max_new_tokens,
++            None if counted is None else range(counted),
+             audio = [audio_array],
+             cap = UNSET_GENERATION_BUDGET,
+         )
+         logger.info("MLX audio-input generating: prompt_len=%d", len(prompt))
+         markers = detect_reasoning_channel_markers(self._processor)
+-        normalizer = make_reasoning_normalizer(markers) if markers is not None else None
+-        budget = self._reasoning_budget_processor(prompt, markers)
++        normalizer = (
++            # A prompt ending in the opener (Gemma 4 after a tool result) starts inside the thought.
++            make_reasoning_normalizer(
++                markers, in_reasoning = prompt_opens_reasoning_channel(prompt, markers)
++            )
++            if markers is not None
++            else None
++        )
++        budget = self._reasoning_budget_processor(
++            prompt,
++            markers,
++            prompt_n = prompt_n,
++            max_tokens = requested,
++            limit = max_new_tokens,
++            enable_thinking = enable_thinking,
++        )
++        sampling = dict(
++            temperature = temperature,
++            top_p = top_p,
++            top_k = int(top_k or 0),
++            min_p = float(min_p or 0.0),
++        )
++        if seed is not None:
++            # generate_step builds its sampler only when none is given, so this one carries the chain.
++            sampling["sampler"] = _make_seeded_mlx_sampler(
++                seed,
++                temp = temperature,
++                top_p = top_p,
++                top_k = sampling["top_k"],
++                min_p = sampling["min_p"],
++            )
++        processors = _mlx_sampling_processors(
++            repetition_penalty = repetition_penalty,
++            presence_penalty = presence_penalty,
++            frequency_penalty = frequency_penalty,
++            logit_bias = logit_bias,
++            reasoning_budget = budget,
++        )
++        if processors:
++            sampling["logits_processors"] = processors
+         # Matched on the sampled deltas, for the reason _generate_text gives.
+-        sequences = _mlx_stop_sequences(stop)
++        sequences = _mlx_stop_sequences(stop, _mlx_reply_thought(prefill, markers, prompt))
+         sampled = ""
+         released = 0
+         stopped = False
+@@ -10829,6 +10911,8 @@ class MLXInferenceBackend:
+             self._release_vlm_snapshots()
+             generation_scope.enter_context(self._generation_scopes("vision", "audio"))
+             final_response = None
++            if prefill:
++                yield prefill
+             try:
+                 with closing(
+                     _iter_vlm_responses(
+@@ -10838,13 +10922,11 @@ class MLXInferenceBackend:
+                             prompt,
+                             audio = [audio_array],
+                             max_tokens = max_new_tokens,
+-                            # Greedy; the knobs below are load-time state, not caller kwargs.
+-                            temperature = 0.0,
++                            **sampling,
+                             **self._kv_runtime_quant_kwargs(),
+                             **self._kv_quant_generate_kwargs(),
+                             **self._kv_window_generate_kwargs(),
+                             **self._prefill_step_kwargs(),
+-                            **({"logits_processors": [budget]} if budget is not None else {}),
+                         )
+                     )
+                 ) as responses:
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index 2d2083d249..7866be0f40 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -4772,6 +4772,13 @@ class InferenceOrchestrator:
+         extra_audio_arrays: Optional[list] = None,
+         speak: bool = False,
+         tools: Optional[list] = None,
++        enable_thinking: Optional[bool] = None,
++        reasoning_effort: Optional[str] = None,
++        preserve_thinking: Optional[bool] = None,
++        presence_penalty: Optional[float] = None,
++        frequency_penalty: Optional[float] = None,
++        seed: Optional[int] = None,
++        logit_bias: Optional[dict] = None,
+     ) -> Generator[str, None, None]:
+         """Audio input generation (e.g. Gemma 3n): streams text tokens; with ``speak``, then one
+         ``{"speech", "sample_rate"}`` item carrying the spoken reply."""
+@@ -4793,6 +4800,19 @@ class InferenceOrchestrator:
+             extra_audio_arrays = extra_audio_arrays,
+             speak = speak,
+             tools = tools,
++            optional_kwargs = {
++                key: value
++                for key, value in (
++                    ("enable_thinking", enable_thinking),
++                    ("reasoning_effort", reasoning_effort),
++                    ("preserve_thinking", preserve_thinking),
++                    ("presence_penalty", presence_penalty),
++                    ("frequency_penalty", frequency_penalty),
++                    ("seed", seed),
++                    ("logit_bias", logit_bias),
++                )
++                if value is not None
++            },
+         )
+ 
+     def _generate_audio_input_inner(
+@@ -4814,6 +4834,7 @@ class InferenceOrchestrator:
+         extra_audio_arrays: Optional[list] = None,
+         speak: bool = False,
+         tools: Optional[list] = None,
++        optional_kwargs: Optional[dict] = None,
+     ) -> Generator[str, None, None]:
+         """Shared inner logic for audio input generation (Whisper + ASR). ``stats_holder``: as in
+         generate_chat_response, caller-owned and filled on gen_done with the worker's usage /
+@@ -4863,6 +4884,7 @@ class InferenceOrchestrator:
+                 cmd["speak"] = True
+             if tools is not None:
+                 cmd["tools"] = tools
++            cmd.update(optional_kwargs or {})
+ 
+             read_one, drain, release_mailbox = self._direct_reader(request_id, cancel_event)
+             try:
+diff --git a/studio/backend/core/inference/worker.py b/studio/backend/core/inference/worker.py
+index eab719aef0..0412ff33b9 100644
+--- a/studio/backend/core/inference/worker.py
++++ b/studio/backend/core/inference/worker.py
+@@ -2167,6 +2167,19 @@ def _handle_generate_audio_input(backend, cmd: dict, resp_queue: Any, cancel_eve
+                 audio_kwargs["speak"] = True
+             if cmd.get("tools") is not None:
+                 audio_kwargs["tools"] = cmd["tools"]
++            for name in (
++                "enable_thinking",
++                "reasoning_effort",
++                "preserve_thinking",
++                "presence_penalty",
++                "frequency_penalty",
++                "seed",
++                "logit_bias",
++            ):
++                if name in cmd and _backend_declares(
++                    backend, name, "generate_audio_input_response"
++                ):
++                    audio_kwargs[name] = cmd[name]
+             generator = backend.generate_audio_input_response(**audio_kwargs, **extra_audio_kwargs)
+ 
+         logger.info("Starting audio input generation for request_id=%s", request_id)
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index dc84f5e7d8..70d49240c5 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -7284,7 +7284,7 @@ def _apply_current_date_prompt(
+     return f"{date_line}\n\n{system_prompt.lstrip()}" if system_prompt else date_line
+ 
+ 
+-# Mirrors the backends' default audio instruction, so the date prepends rather than replaces it.
++# Mirrors the Transformers backend's default audio instruction, so the date prepends rather than replaces it.
+ _AUDIO_INPUT_SYSTEM_PROMPT = "You are an assistant that transcribes speech accurately."
+ 
+ 
+@@ -37007,10 +37007,18 @@ async def produce_openai_chat_completions(
+                 system_prompt, chat_messages, _ = await _extract_content_parts_async(
+                     payload.messages
+                 )
+-                # A spoken reply answers the question, so the transcription default does not apply.
++                # A spoken reply answers the question, so the transcription default does not apply;
++                # nor does it on MLX, whose reply answers with the caller's prompt as GGUF's does.
+                 system_prompt = (
+                     _apply_current_date_prompt(system_prompt, request)
+                     if _speak
++                    else _apply_current_date_prompt(
++                        system_prompt,
++                        request,
++                        tools = bool(_audio_tools),
++                        controls = _template_controls(payload),
++                    )
++                    if model_info.get("is_mlx")
+                     else _audio_input_system_prompt(system_prompt, request)
+                 )
+             except _DecodedAudioTooLongError as e:
+@@ -37028,12 +37036,50 @@ async def produce_openai_chat_completions(
+             created = int(time.time())
+ 
+             # Fill recommended sampling + operator pins so audio-input honors them like chat.
++            _audio_model_id = getattr(backend, "active_model_name", None) or model_name
++            _audio_client_sampling = _client_sampling(payload)
+             _fill_recommended_sampling_openai(
+-                payload, getattr(backend, "active_model_name", None) or model_name
++                payload, _audio_model_id, explicit = _audio_client_sampling
+             )
+ 
++            # MLX writes a thought as a leading <think> block (its opener prefilled or normalized), so
++            # when this request thinks that block is reasoning_content and later tags are answer
++            # text, as llama-server splits.
++            _audio_splits = bool(model_info.get("is_mlx")) and not _speak
++            if _audio_splits:
++                _audio_features = (
++                    await asyncio.to_thread(
++                        _sf_rendered_features, backend, model_info, _audio_tools
++                    )
++                )[0]
++                # The request's thinking mode, as the chat path reads it for its split and sampling.
++                _audio_splits = _sf_parse_think_markers(
++                    _audio_features, payload.enable_thinking, payload.reasoning_effort
++                )
++                if _audio_features.get("supports_reasoning"):
++                    _fill_recommended_sampling_openai(
++                        payload,
++                        _audio_model_id,
++                        thinking = _audio_splits,
++                        explicit = _audio_client_sampling,
++                    )
++
+             # Request-scoped usage/budget receptacle (filled at gen_done).
+             _audio_stats_holder: dict = {}
++            # Forwarded only when set, as the chat path does.
++            _audio_request_kwargs = {
++                key: value
++                for key in (
++                    "enable_thinking",
++                    "reasoning_effort",
++                    "preserve_thinking",
++                    "presence_penalty",
++                    "frequency_penalty",
++                    "seed",
++                    "logit_bias",
++                )
++                if (value := getattr(payload, key, None)) is not None
++            }
+ 
+             def audio_input_generate():
+                 if model_info.get("audio_type") == "whisper":
+@@ -37062,6 +37108,7 @@ async def produce_openai_chat_completions(
+                     **extra_audio_kwargs,
+                     **({"speak": True} if _speak else {}),
+                     **_audio_tool_kwargs,
++                    **_audio_request_kwargs,
+                 )
+ 
+             if payload.stream:
+@@ -37081,6 +37128,42 @@ async def produce_openai_chat_completions(
+                             StreamToolCallHealer(_audio_heal, _audio_tools) if _audio_heal else None
+                         )
+                         heal_state = {"idx": 0}
++                        # Split before healing, so tool markup inside a thought is never healed.
++                        splitter = (
++                            _ResponsesReasoningExtractor(
++                                parse_think_markers = True, single_block = True
++                            )
++                            if _audio_splits
++                            else None
++                        )
++
++                        def _reply_lines(reasoning, visible):
++                            lines = []
++                            if reasoning:
++                                api_monitor.mark_first_token(monitor_id)
++                                lines.append(
++                                    _chat_reasoning_chunk(
++                                        completion_id, created, model_name, reasoning
++                                    )
++                                )
++                            if visible and healer is not None:
++                                lines.extend(
++                                    _sf_heal_events_to_sse(
++                                        healer.feed(visible),
++                                        completion_id,
++                                        created,
++                                        model_name,
++                                        heal_state,
++                                        payload.parallel_tool_calls,
++                                        monitor_id,
++                                    )
++                                )
++                            elif visible:
++                                api_monitor.append_reply(monitor_id, visible)
++                                lines.append(
++                                    _chat_content_chunk(completion_id, created, model_name, visible)
++                                )
++                            return lines
+ 
+                         gen = audio_input_generate()
+                         gen_step = ThreadStepper(gen).next
+@@ -37119,22 +37202,17 @@ async def produce_openai_chat_completions(
+                                     finish_reason = None,
+                                 )
+                                 continue
+-                            if chunk_text and healer is not None:
+-                                for line in _sf_heal_events_to_sse(
+-                                    healer.feed(chunk_text),
+-                                    completion_id,
+-                                    created,
+-                                    model_name,
+-                                    heal_state,
+-                                    payload.parallel_tool_calls,
+-                                    monitor_id,
+-                                ):
+-                                    yield line
+-                            elif chunk_text:
+-                                api_monitor.append_reply(monitor_id, chunk_text)
+-                                yield _chat_content_chunk(
+-                                    completion_id, created, model_name, chunk_text
++                            if chunk_text:
++                                parts = (
++                                    splitter.feed(chunk_text)
++                                    if splitter is not None
++                                    else ("", chunk_text)
+                                 )
++                                for line in _reply_lines(*parts):
++                                    yield line
++                        if splitter is not None:
++                            for line in _reply_lines(*splitter.finish()):
++                                yield line
+                         # A cancelled stream must not heal incomplete markup into a call.
+                         if healer is not None and not cancelled:
+                             for line in _sf_heal_events_to_sse(
+@@ -37168,6 +37246,18 @@ async def produce_openai_chat_completions(
+                         api_monitor.set_perf(monitor_id, stop_reason = _audio_finish)
+                         api_monitor.finish(monitor_id, "cancelled" if cancelled else "completed")
+                         yield _chat_final_chunk(completion_id, created, model_name, _audio_finish)
++                        # A cancelled run may stop before its stats are refreshed, so they could be stale.
++                        if isinstance(_audio_stats, dict) and not cancelled:
++                            usage_line = _openai_stream_usage_chunk(
++                                payload,
++                                completion_id,
++                                created,
++                                model_name,
++                                _audio_stats.get("usage"),
++                                _audio_stats.get("timings"),
++                            )
++                            if usage_line is not None:
++                                yield usage_line
+                         yield "data: [DONE]\n\n"
+                     except asyncio.CancelledError:
+                         cancel_event.set()
+@@ -37240,6 +37330,11 @@ async def produce_openai_chat_completions(
+                 _audio_json_finish = (
+                     "stop" if cancel_event.is_set() else _stats_finish_reason(_audio_json_stats)
+                 )
++                _audio_reasoning = ""
++                if _audio_splits:
++                    _audio_reasoning, full_text = _extract_responses_reasoning(
++                        full_text, parse_think_markers = True, single_block = True
++                    )
+                 _audio_msg = {"role": "assistant", "content": full_text}
+                 if (
+                     _audio_heal
+@@ -37279,6 +37374,7 @@ async def produce_openai_chat_completions(
+                         CompletionChoice(
+                             message = CompletionMessage(
+                                 content = _audio_msg["content"],
++                                reasoning_content = _audio_reasoning or None,
+                                 audio = _speech_reply or None,
+                                 tool_calls = _audio_msg.get("tool_calls"),
+                             ),
+diff --git a/studio/backend/studio_mcp/forward.py b/studio/backend/studio_mcp/forward.py
+index face552347..452d9ff850 100644
+--- a/studio/backend/studio_mcp/forward.py
++++ b/studio/backend/studio_mcp/forward.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ from typing import Any, Optional
++from urllib.parse import unquote, urlsplit
+ 
+ import httpx
+ 
+@@ -36,10 +37,15 @@ ALLOWED_PREFIXES = (
+ )
+ 
+ 
+-def checked_path(url: httpx.URL) -> str:
++def _has_dot_segment(path: str) -> bool:
++    return any(s in (".", "..") for s in path.replace("\\", "/").split("/"))
++
++
++def checked_path(url: httpx.URL, raw_path: Optional[str] = None) -> str:
++    if raw_path is not None and _has_dot_segment(unquote(urlsplit(raw_path).path)):
++        raise RuntimeError(f"Unsloth Studio MCP does not forward to {raw_path!r}")
+     path = url.path
+-    segments = path.split("/")
+-    if not path.startswith(ALLOWED_PREFIXES) or any(s in (".", "..") for s in segments):
++    if not path.startswith(ALLOWED_PREFIXES) or _has_dot_segment(path):
+         raise RuntimeError(f"Unsloth Studio MCP does not forward to {path!r}")
+     return path
+ 
+@@ -89,7 +95,7 @@ async def _send(
+         transport = transport, base_url = FORWARD_BASE_URL, timeout = None
+     ) as client:
+         request = client.build_request(method, path, headers = headers, **body)
+-        checked_path(request.url)
++        checked_path(request.url, path)
+         return await client.send(request)
+ 
+ 
+diff --git a/studio/backend/studio_mcp/inputs.py b/studio/backend/studio_mcp/inputs.py
+index a7f9c78d54..17fd72a37c 100644
+--- a/studio/backend/studio_mcp/inputs.py
++++ b/studio/backend/studio_mcp/inputs.py
+@@ -47,7 +47,9 @@ class ImageInput(BaseModel):
+             raise ValueError("Give exactly one of path, data_url, gallery_id or video_id.")
+         if self.frame is not None and self.video_id is None:
+             raise ValueError("frame goes with video_id.")
+-        if self.video_id is not None and not _MEDIA_ID.match(self.video_id):
++        if self.gallery_id is not None and not _MEDIA_ID.fullmatch(self.gallery_id):
++            raise ValueError("Unsloth Studio gallery ids are letters, digits, - and _.")
++        if self.video_id is not None and not _MEDIA_ID.fullmatch(self.video_id):
+             raise ValueError("Unsloth Studio video ids are letters, digits, - and _.")
+         return self
+ 
+diff --git a/studio/backend/tests/test_chat_input_audio_part.py b/studio/backend/tests/test_chat_input_audio_part.py
+index 266d08b06d..41a5c08ccf 100644
+--- a/studio/backend/tests/test_chat_input_audio_part.py
++++ b/studio/backend/tests/test_chat_input_audio_part.py
+@@ -776,6 +776,253 @@ def test_extra_clips_join_the_latest_user_turn_in_order():
+     assert len(single[-1]["content"]) == 2
+ 
+ 
++def test_alternating_turns_keeps_reasoning_only_beside_an_answer():
++    from core.inference.chat_template_helpers import alternating_turns
++
++    history = [
++        {"role": "user", "content": "capital?"},
++        {"role": "assistant", "content": "Paris", "reasoning_content": "France"},
++        {"role": "assistant", "content": "", "reasoning_content": "stray"},
++        {"role": "user", "content": "why?"},
++    ]
++    kept = alternating_turns(history, keep_reasoning = True)
++    assert kept[1] == {"role": "assistant", "content": "Paris", "reasoning_content": "France"}
++    assert "reasoning_content" not in alternating_turns(history)[1]
++    # A reply cut inside its thought still parts the two questions.
++    cut = [history[0], history[2], history[3]]
++    assert [t["content"] for t in alternating_turns(cut, keep_reasoning = True)] == [
++        "capital?",
++        "",
++        "why?",
++    ]
++
++
++_REASONING_CONTROLS = {
++    "enable_thinking": True,
++    "reasoning_effort": "low",
++    "preserve_thinking": True,
++    "presence_penalty": 0.5,
++    "frequency_penalty": 0.25,
++    "seed": 7,
++    "logit_bias": {"5": -100.0},
++}
++
++
++@pytest.mark.parametrize("controls", [{}, _REASONING_CONTROLS])
++def test_an_audio_question_carries_the_reasoning_controls_to_the_backend(monkeypatch, controls):
++    from types import SimpleNamespace
++
++    from core.inference import worker
++
++    seen = {}
++    backend = SimpleNamespace(
++        active_model_name = "m",
++        generate_audio_input_response = lambda **kwargs: seen.update(kwargs) or iter(()),
++    )
++    backend.models = {"m": {"is_mlx": True, "has_audio_input": True}}
++    idle = SimpleNamespace(is_loaded = False)
++    monkeypatch.setattr(inference_route, "get_llama_cpp_backend", lambda: idle)
++    monkeypatch.setattr(inference_route, "get_inference_backend", lambda: backend)
++    monkeypatch.setattr(inference_route, "_decode_audio_clips", lambda clips: [[0.0]])
++    body = {
++        "model": "m",
++        "messages": [{"role": "user", "content": "hi"}],
++        "audio_base64": AUDIO_B64,
++    }
++    with _route_client() as client:
++        assert client.post("/chat/completions", json = {**body, **controls}).status_code == 200
++    # The penalties default to 0.0 on the payload; logit_bias keys arrive as token ids.
++    expected = {"presence_penalty": 0.0, "frequency_penalty": 0.0, **controls}
++    if controls:
++        expected["logit_bias"] = {5: -100.0}
++    assert {k: seen[k] for k in seen if k in _REASONING_CONTROLS} == expected
++
++    # The worker forwards them only to a backend that names them, as Transformers' does not.
++    class _Renders(_CapturingAudioBackend):
++        def generate_audio_input_response(
++            self,
++            enable_thinking = None,
++            reasoning_effort = None,
++            preserve_thinking = None,
++            presence_penalty = None,
++            frequency_penalty = None,
++            seed = None,
++            logit_bias = None,
++            **kw,
++        ):
++            controls = dict(
++                enable_thinking = enable_thinking,
++                reasoning_effort = reasoning_effort,
++                preserve_thinking = preserve_thinking,
++                presence_penalty = presence_penalty,
++                frequency_penalty = frequency_penalty,
++                seed = seed,
++                logit_bias = logit_bias,
++            )
++            return super().generate_audio_input_response(**controls, **kw)
++
++    cmd = {"request_id": "r", "audio_clips": [b"\0\0\0\0"], **_REASONING_CONTROLS}
++    sink, cancel = SimpleNamespace(put = lambda *a, **k: None), SimpleNamespace(is_set = lambda: False)
++    for target, expected in ((_Renders(), _REASONING_CONTROLS), (_CapturingAudioBackend(), {})):
++        worker._handle_generate_audio_input(target, cmd, sink, cancel)
++        assert {k: v for k, v in target.calls[0].items() if k in _REASONING_CONTROLS} == expected
++
++
++@pytest.mark.parametrize("stream", [True, False])
++@pytest.mark.parametrize(
++    ("is_mlx", "speak", "reasons", "thinking", "splits"),
++    [
++        (True, False, True, None, True),
++        (False, False, True, None, False),
++        (True, True, True, None, False),
++        (True, False, False, None, False),
++        # Thinking turned off keeps a leading tag block in the answer, as the chat path does.
++        (True, False, True, False, False),
++    ],
++)
++def test_an_audio_reply_thought_is_reasoning_content_as_on_gguf(
++    monkeypatch, stream, is_mlx, speak, reasons, thinking, splits
++):
++    import json
++    from types import SimpleNamespace
++
++    # Tags after the leading thought are answer text, as llama-server reads them.
++    reply = ("<think>why", "</think>Use <th", "ink>x</think> <")
++    backend = SimpleNamespace(
++        active_model_name = "m", generate_audio_input_response = lambda **_kw: iter(reply)
++    )
++    backend.models = {"m": {"is_mlx": is_mlx, "has_audio_input": True, "speaks": speak}}
++    idle = SimpleNamespace(is_loaded = False)
++    # A template with no reasoning protocol (Gemma 3n) keeps literal tags in the transcript.
++    features = ({"supports_reasoning": reasons}, None)
++    monkeypatch.setattr(inference_route, "get_llama_cpp_backend", lambda: idle)
++    monkeypatch.setattr(inference_route, "get_inference_backend", lambda: backend)
++    monkeypatch.setattr(inference_route, "_decode_audio_clips", lambda clips: [[0.0]])
++    monkeypatch.setattr(inference_route, "_sf_rendered_features", lambda *a, **k: features)
++    body = {"model": "m", "messages": [{"role": "user", "content": ""}], "audio_base64": AUDIO_B64}
++    body["stream"] = stream
++    if thinking is not None:
++        body["enable_thinking"] = thinking
++    if speak:
++        body["modalities"] = ["text", "audio"]
++    with _route_client() as client:
++        response = client.post("/chat/completions", json = body)
++
++    assert response.status_code == 200, response.text
++    if stream:
++        lines = [l[6:] for l in response.text.splitlines() if l.startswith("data: {")]
++        deltas = [json.loads(line)["choices"][0]["delta"] for line in lines]
++        message = {
++            key: "".join(d.get(key) or "" for d in deltas) or None
++            for key in ("content", "reasoning_content")
++        }
++    else:
++        message = response.json()["choices"][0]["message"]
++    answer = "Use <think>x</think> <"
++    expected = (answer, "why") if splits else (f"<think>why</think>{answer}", None)
++    assert (message["content"], message.get("reasoning_content")) == expected
++
++
++@pytest.mark.parametrize(
++    ("is_mlx", "cancel", "opted_in"),
++    [(True, False, True), (False, False, True), (True, True, True), (True, False, False)],
++)
++def test_an_audio_reply_keeps_the_callers_prompt_and_reports_usage_as_on_gguf(
++    monkeypatch, is_mlx, cancel, opted_in
++):
++    import json
++    from types import SimpleNamespace
++
++    seen = {}
++
++    def _reply(**kwargs):
++        seen.update(kwargs)
++        kwargs["stats_holder"]["stats"] = {"usage": {"prompt_tokens": 9, "completion_tokens": 2}}
++        if cancel:
++            kwargs["cancel_event"].set()
++        return iter(("o", "k"))
++
++    backend = SimpleNamespace(active_model_name = "m", generate_audio_input_response = _reply)
++    backend.models = {"m": {"is_mlx": is_mlx, "has_audio_input": True}}
++    idle = SimpleNamespace(is_loaded = False)
++    monkeypatch.setattr(inference_route, "get_llama_cpp_backend", lambda: idle)
++    monkeypatch.setattr(inference_route, "get_inference_backend", lambda: backend)
++    monkeypatch.setattr(inference_route, "_decode_audio_clips", lambda clips: [[0.0]])
++    dated = []
++    monkeypatch.setattr(
++        inference_route,
++        "_apply_current_date_prompt",
++        lambda prompt, *a, **k: dated.append(k) or prompt,
++    )
++    body = {
++        "model": "m",
++        "messages": [{"role": "user", "content": ""}],
++        "audio_base64": AUDIO_B64,
++        "stream": True,
++        "stream_options": {"include_usage": opted_in},
++    }
++    with _route_client() as client:
++        response = client.post("/chat/completions", json = body)
++        default = seen["system_prompt"]
++        own = {
++            **body,
++            "stream": False,
++            "messages": [{"role": "system", "content": "Be terse."}, *body["messages"]],
++        }
++        assert client.post("/chat/completions", json = own).status_code == 200
++
++    assert response.status_code == 200, response.text
++    # Transformers keeps its transcription default; MLX answers as GGUF does, with the caller's own.
++    assert default == ("" if is_mlx else inference_route._AUDIO_INPUT_SYSTEM_PROMPT)
++    assert seen["system_prompt"] == "Be terse."
++    if is_mlx:
++        assert dated[-1]["tools"] is False and "controls" in dated[-1]
++    chunks = [json.loads(l[6:]) for l in response.text.splitlines() if l.startswith("data: {")]
++    # A cancelled run's stats may be the previous request's, so it reports none.
++    usage = [c["usage"] for c in chunks if c.get("usage")]
++    reports = opted_in and not cancel
++    assert usage == ([chunks[-1]["usage"]] if reports else []) and response.text.endswith(
++        "[DONE]\n\n"
++    )
++    assert not reports or (chunks[-1]["choices"] == [] and usage[0]["total_tokens"] == 11)
++    # The finish chunk still closes the choices, before any usage chunk.
++    assert chunks[-1 - reports]["choices"][0]["finish_reason"] == "stop"
++
++
++@pytest.mark.parametrize("enable_thinking", [True, False])
++def test_an_audio_reply_samples_as_recommended_for_its_thinking_mode(monkeypatch, enable_thinking):
++    from types import SimpleNamespace
++
++    from utils.inference.inference_config import resolve_effective_sampling
++
++    model, seen = "unsloth/Qwen3-4B", {}
++    backend = SimpleNamespace(
++        active_model_name = model,
++        generate_audio_input_response = lambda **kw: seen.update(kw) or iter(()),
++    )
++    backend.models = {model: {"is_mlx": True, "has_audio_input": True}}
++    features = ({"supports_reasoning": True, "reasoning_style": "enable_thinking"}, None)
++    idle = SimpleNamespace(is_loaded = False)
++    monkeypatch.setattr(inference_route, "get_llama_cpp_backend", lambda: idle)
++    monkeypatch.setattr(inference_route, "get_inference_backend", lambda: backend)
++    monkeypatch.setattr(inference_route, "_decode_audio_clips", lambda clips: [[0.0]])
++    monkeypatch.setattr(inference_route, "_sf_rendered_features", lambda *a, **k: features)
++    body = {
++        "model": model,
++        "messages": [{"role": "user", "content": "hi"}],
++        "audio_base64": AUDIO_B64,
++        "enable_thinking": enable_thinking,
++        "top_k": 5,
++    }
++    with _route_client() as client:
++        assert client.post("/chat/completions", json = body).status_code == 200
++    expected = resolve_effective_sampling(model, {"top_k": 5}, thinking = enable_thinking)
++    assert expected != resolve_effective_sampling(model, {"top_k": 5}, thinking = not enable_thinking)
++    assert {k: seen[k] for k in ("temperature", "top_p", "top_k")} == {
++        k: expected[k] for k in ("temperature", "top_p", "top_k")
++    }
++
++
+ @pytest.mark.parametrize(("stream", "stop"), [(True, None), (False, None), (True, ["HALT"])])
+ def test_a_spoken_question_gets_a_spoken_reply(monkeypatch, stream, stop):
+     import json
+diff --git a/studio/backend/tests/test_diffusion_flux3_coalesce_pairs.py b/studio/backend/tests/test_diffusion_flux3_coalesce_pairs.py
+index 8e696e39b5..9c3525eafd 100644
+--- a/studio/backend/tests/test_diffusion_flux3_coalesce_pairs.py
++++ b/studio/backend/tests/test_diffusion_flux3_coalesce_pairs.py
+@@ -8,6 +8,7 @@ FLUX.3 load still renders each request alone. CPU only."""
+ from __future__ import annotations
+ 
+ import sys
++import time
+ import types
+ from pathlib import Path
+ 
+@@ -25,6 +26,7 @@ from core.inference import diffusion_flux3 as F  # noqa: E402
+ from core.inference import diffusion_multigpu as mg  # noqa: E402
+ from test_image_concurrency import (  # noqa: E402,F401  (fixture)
+     _post_while_rendering,
++    _waiting,
+     studio,
+ )
+ 
+@@ -231,6 +233,13 @@ def test_members_left_out_of_a_pair_rejoin_behind_it_instead_of_rendering_alone(
+     inner = backend.generate
+ 
+     def generate(**kwargs):
++        if not backend.calls:
++            # The fake returns at once; hold it until the left-out pair has rejoined, or the test races its end.
++            deadline = time.monotonic() + 5
++            while time.monotonic() < deadline and not (
++                trace.snapshot()["counts"].get("rejoined", 0) >= 2 and _waiting() >= 2
++            ):
++                time.sleep(0.01)
+         try:
+             return inner(**kwargs)
+         finally:
+diff --git a/studio/backend/tests/test_mcp_forward.py b/studio/backend/tests/test_mcp_forward.py
+index 90736f32d4..90cf03408b 100644
+--- a/studio/backend/tests/test_mcp_forward.py
++++ b/studio/backend/tests/test_mcp_forward.py
+@@ -199,6 +199,13 @@ def test_a_streamed_upload_is_refused():
+         "/api/hub/transport-status",
+         "/api/hub/cached-gguf",
+         "/api/hub/download/../token",
++        "/api/inference/images/gallery/../file",
++        "/api/inference/images/gallery/../../status",
++        "/api/inference/images/gallery/%2e%2e/file",
++        "/api/inference/images/gallery/.%2e/file",
++        "/api/inference/images/gallery/..%5cstatus",
++        "/v1/audio/gallery/./file",
++        "/api/hub/download/./cancel",
+     ],
+ )
+ def test_a_path_outside_the_allowlist_raises(path):
+@@ -221,7 +228,14 @@ def test_a_path_outside_the_allowlist_raises(path):
+     ],
+ )
+ def test_allowlisted_paths_pass_the_check(path):
+-    assert checked_path(httpx.URL(FORWARD_BASE_URL + path)) == path
++    assert checked_path(httpx.URL(FORWARD_BASE_URL + path), raw_path = path) == path
++
++
++def test_dot_in_query_or_segment_passes_checked_path():
++    raw = "/api/inference/images/gallery/x%2ey/file?next=/../status"
++    assert checked_path(httpx.URL(FORWARD_BASE_URL + raw), raw_path = raw) == (
++        "/api/inference/images/gallery/x.y/file"
++    )
+ 
+ 
+ def test_padded_bodies_parse():
+diff --git a/studio/backend/tests/test_mcp_tools_media.py b/studio/backend/tests/test_mcp_tools_media.py
+index b9a5a252e5..ff8c1fdf75 100644
+--- a/studio/backend/tests/test_mcp_tools_media.py
++++ b/studio/backend/tests/test_mcp_tools_media.py
+@@ -84,6 +84,12 @@ def test_an_image_input_takes_exactly_one_source(fields):
+         ImageInput(**fields)
+ 
+ 
++@pytest.mark.parametrize("bad_id", ["..", ".", "", "a/b", "a?x=1", "a\n", "a" * 129])
++def test_an_image_input_rejects_invalid_gallery_id(bad_id):
++    with pytest.raises(ValidationError):
++        ImageInput(gallery_id = bad_id)
++
++
+ def test_an_oversized_file_is_refused_before_it_is_read(file_spy, tmp_path):
+     path = tmp_path / "mcp-input-big.png"
+     path.write_bytes(PNG + b"\x00" * 2048)
+diff --git a/studio/backend/tests/test_mlx_inference_backend.py b/studio/backend/tests/test_mlx_inference_backend.py
+index 794847f405..9307d487cd 100644
+--- a/studio/backend/tests/test_mlx_inference_backend.py
++++ b/studio/backend/tests/test_mlx_inference_backend.py
+@@ -5464,21 +5464,55 @@ def test_mlx_generate_audio_input_deltas_and_reject(monkeypatch):
+     args = dict(messages = turn, system_prompt = "", audio_array = audio, max_new_tokens = 64)
+ 
+     assert list(backend.generate_audio_input_response(**args)) == ["H", "e", "l"]
+-    assert calls["kwargs"]["audio"] == [audio] and calls["kwargs"]["temperature"] == 0.0
++    assert calls["kwargs"]["audio"] == [audio] and calls["kwargs"]["temperature"] == 0.7
+     assert calls["audios"] == 1 and backend.last_generation_stats is not None
+     assert "prefill_step_size" not in calls["kwargs"] and "logits_processors" not in calls["kwargs"]
+     backend._prefill_step = 8192
+     list(backend.generate_audio_input_response(**args))
+     assert calls["kwargs"]["prefill_step_size"] == 8192
+-    backend._prefill_step, backend._reasoning_budget_processor = None, lambda prompt, _m: prompt
++    backend._prefill_step = None
++    backend._reasoning_budget_processor = lambda prompt, _m, **_kw: prompt
+     list(backend.generate_audio_input_response(**args))
+     assert calls["kwargs"]["logits_processors"] == ["P<audio>"]
+     assert calls["messages"][-1]["content"][1:] == [{"type": "text", "text": "what is said?"}]
++    # Sampled as the chat path samples, not greedily: a seed carries the whole chain.
++    knobs = dict(temperature = 1.0, top_p = 0.95, top_k = 64, min_p = 0.05)
++    seeded = []
++    monkeypatch.setattr(
++        mlx_inference, "_make_seeded_mlx_sampler", lambda *a, **k: seeded.append((a, k)) or "S"
++    )
++    penalties = dict(repetition_penalty = 1.1, presence_penalty = 0.5, frequency_penalty = 0.2)
++    sample_utils = types.ModuleType("mlx_lm.sample_utils")
++    sample_utils.make_logits_processors = lambda **_k: [SimpleNamespace()]
++    monkeypatch.setitem(sys.modules, "mlx_lm", types.ModuleType("mlx_lm"))
++    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", sample_utils)
++    list(
++        backend.generate_audio_input_response(
++            **args, **knobs, **penalties, seed = 7, logit_bias = {1: 1.0}
++        )
++    )
++    assert {k: calls["kwargs"][k] for k in knobs} == knobs and calls["kwargs"]["sampler"] == "S"
++    assert seeded == [((7,), dict(temp = 1.0, top_p = 0.95, top_k = 64, min_p = 0.05))]
++    # Bias and the three penalties run before the budget, which forces its token last.
++    assert calls["kwargs"]["logits_processors"][-1] == "P<audio>"
++    assert len(calls["kwargs"]["logits_processors"]) == 5
+ 
++    # With no user turn the clip still opens one.
++    args["messages"] = [{"role": "assistant", "content": "hi"}]
++    list(backend.generate_audio_input_response(**args))
++    assert calls["messages"][-1] == {
++        "role": "user",
++        "content": [{"type": "audio", "audio": audio}, {"type": "text", "text": ""}],
++    }
++
++    # No transcription default: an audio-only turn is answered as sent, as on GGUF.
+     args["messages"] = [{"role": "user", "content": "  "}]
+     list(backend.generate_audio_input_response(**args))
+-    assert calls["messages"][-1]["content"][1:] == [
+-        {"type": "text", "text": "Please transcribe this audio."}
++    assert calls["messages"] == [
++        {
++            "role": "user",
++            "content": [{"type": "audio", "audio": audio}, {"type": "text", "text": "  "}],
++        }
+     ]
+ 
+     args["messages"] = [
+@@ -5487,14 +5521,14 @@ def test_mlx_generate_audio_input_deltas_and_reject(monkeypatch):
+         {"role": "user", "content": ""},
+     ]
+     list(backend.generate_audio_input_response(**args))
+-    assert calls["messages"][1:] == [
++    assert calls["messages"] == [
+         {"role": "user", "content": "old unrelated question"},
+         {"role": "assistant", "content": "old answer"},
+         {
+             "role": "user",
+             "content": [
+                 {"type": "audio", "audio": audio},
+-                {"type": "text", "text": "Please transcribe this audio."},
++                {"type": "text", "text": ""},
+             ],
+         },
+     ]
+@@ -5503,7 +5537,7 @@ def test_mlx_generate_audio_input_deltas_and_reject(monkeypatch):
+         "role": "user",
+         "content": [
+             {"type": "audio", "audio": audio},
+-            {"type": "text", "text": "Please transcribe this audio."},
++            {"type": "text", "text": ""},
+         ],
+     }
+     for history, expected in (
+@@ -5543,13 +5577,128 @@ def test_mlx_generate_audio_input_deltas_and_reject(monkeypatch):
+     ):
+         args["messages"] = [*history, {"role": "user", "content": ""}]
+         list(backend.generate_audio_input_response(**args))
+-        assert calls["messages"][1:] == expected
++        assert calls["messages"] == expected
+ 
+     backend.models["m"]["audio_type"] = None
+     with pytest.raises(RuntimeError, match = "not supported .* MLX"):
+         next(backend.generate_audio_input_response(**args))
+ 
+ 
++def test_an_audio_reply_renders_reasoning_controls_and_sizes_its_thinking_budget(monkeypatch):
++    from core.inference import mlx_inference
++    from core.inference.mlx_inference import MLXInferenceBackend
++
++    seen, rendered, streamed, replayed, opens, texts = [], [], {}, [], [""], ["ok"]
++    stats = dict(prompt_tokens = 5, prompt_tps = 1.0, generation_tokens = 1, generation_tps = 1.0)
++
++    def _fake_stream(model, processor, prompt, **kwargs):
++        streamed.update(kwargs)
++        for text in texts:
++            yield SimpleNamespace(text = text, **stats)
++
++    def _apply_chat_template(_processor, _config, messages, **kwargs):
++        controls = ("enable_thinking", "reasoning_effort", "preserve_thinking")
++        rendered.append({k: v for k, v in kwargs.items() if k in controls})
++        replayed.append([m.get("reasoning_content") for m in messages])
++        return "P<audio>" + opens[0]
++
++    prompt_utils = types.ModuleType("mlx_vlm.prompt_utils")
++    prompt_utils.MODEL_CONFIG = {"gemma3n": object()}
++    prompt_utils.apply_chat_template = _apply_chat_template
++    fake_vlm = types.ModuleType("mlx_vlm")
++    fake_vlm.stream_generate, fake_vlm.prompt_utils = _fake_stream, prompt_utils
++    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_vlm)
++    monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_utils)
++    backend = MLXInferenceBackend.__new__(MLXInferenceBackend)
++    backend._generation_lock = threading.Lock()
++    backend._model, backend._processor = _audio_model(), _audio_processor()
++    backend.active_model_name, backend.last_generation_stats = "m", None
++    backend.models = {"m": {"audio_type": "audio_vlm"}}
++    budget = lambda _tokens, logits: logits
++    backend._reasoning_budget_processor = lambda _p, _m, **kw: seen.append(kw) or budget
++    # Unset, the media default stops the reply before the window does.
++    sized = {None: (2048, 5), 64: (64, 5)}
++    backend._sized_generation = lambda _p, limit, *_a, **_kw: sized[limit]
++    backend._count_media_prompt_tokens = lambda *_a, **_k: None
++    args = dict(messages = [{"role": "user", "content": "hi"}], system_prompt = "", audio_array = [0.0])
++
++    list(backend.generate_audio_input_response(**args, max_new_tokens = None, enable_thinking = True))
++    # A follow-up keeps the earlier thought for a template that replays it, as chat does.
++    args["messages"] = [
++        {"role": "user", "content": "first"},
++        {"role": "assistant", "content": "A", "reasoning_content": "because"},
++        *args["messages"],
++    ]
++    controls = dict(reasoning_effort = "low", preserve_thinking = True)
++    list(backend.generate_audio_input_response(**args, max_new_tokens = 64, **controls))
++    assert seen == [
++        dict(prompt_n = 5, max_tokens = None, limit = 2048, enable_thinking = True),
++        dict(prompt_n = 5, max_tokens = 64, limit = 64, enable_thinking = None),
++    ]
++    assert rendered == [{"enable_thinking": True}, controls]
++    assert replayed[-1][-3:] == [None, "because", None]
++    assert streamed["max_tokens"] == 64 and streamed["logits_processors"] == [budget]
++
++    # An effort the rendering template rejects is fitted as chat fits it; here that template is the
++    # nested tokenizer's, as on LFM3-Audio.
++    backend._processor.tokenizer.chat_template = (
++        "{%- if reasoning_effort not in ['low', 'xhigh'] %}{{- raise_exception('no') }}{%- endif %}"
++    )
++    list(backend.generate_audio_input_response(**args, max_new_tokens = 64, reasoning_effort = "high"))
++    assert rendered[-1]["reasoning_effort"] in ("low", "xhigh")
++    # A prompt that opens the thought starts the reply with its opener, as the chat path does.
++    opens[0] = "<think>\n"
++    assert list(backend.generate_audio_input_response(**args, max_new_tokens = 64)) == [
++        "<think>\n",
++        "ok",
++    ]
++    # A prompt ending in a channel opener (Gemma 4 after a tool result) starts inside the thought.
++    started = []
++    channel = ("<|channel>thought\n", "<channel|>")
++    monkeypatch.setattr(
++        mlx_inference, "detect_reasoning_channel_markers", lambda *_a, **_k: channel
++    )
++    monkeypatch.setattr(
++        mlx_inference,
++        "make_reasoning_normalizer",
++        lambda _m, in_reasoning = False: started.append(in_reasoning)
++        or SimpleNamespace(feed = str, finish = str, drain = str),
++    )
++    for opens[0] in ("<|channel>thought\n", ""):
++        list(backend.generate_audio_input_response(**args, max_new_tokens = 64))
++    assert started == [True, False]
++    # A stop string matches the answer only, not the thought's opener or body.
++    texts[:] = ["<|channel>thought\n", "a\nb", "<channel|>", "A\nB"]
++    reply = "".join(backend.generate_audio_input_response(**args, max_new_tokens = 64, stop = "\n"))
++    assert reply == "<|channel>thought\na\nb<channel|>A"
++
++
++def test_an_audio_reply_is_sized_from_the_clip_frames_without_a_context_budget(monkeypatch):
++    from core.inference.mlx_inference import MLXInferenceBackend
++
++    fake_vlm = types.ModuleType("mlx_vlm")
++    fake_vlm.stream_generate = lambda *_a, **_k: iter(())
++    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_vlm)
++    backend, seen, counted = MLXInferenceBackend.__new__(MLXInferenceBackend), [], []
++    backend._generation_lock = threading.Lock()
++    backend._model, backend._processor = _audio_model(), _audio_processor()
++    backend.active_model_name, backend.last_generation_stats = "m", None
++    backend.models, backend._kv_context_budget = {"m": {"audio_type": "audio_vlm"}}, None
++    # An audio-only load reads no images, which must not leave the clip uncounted.
++    backend._reads_vision_input = lambda: False
++    monkeypatch.setattr(
++        "core.inference.mlx_inference._render_registered_vlm_prompt", lambda *_a, **_k: "P<audio>"
++    )
++    backend._count_media_prompt_tokens = lambda _p, audio = None: counted.append(audio) or 90
++    backend._count_prompt_tokens = lambda *_a: pytest.fail("the placeholder count was used")
++    backend._prompt_within_window = lambda _p, tokens, *_a: len(tokens)
++    backend._reasoning_budget_processor = lambda _p, _m, **kw: seen.append(kw["prompt_n"])
++    args = dict(messages = [{"role": "user", "content": "hi"}], system_prompt = "", audio_array = [0.0])
++
++    list(backend.generate_audio_input_response(**args, max_new_tokens = 64))
++    assert seen == [90] and counted == [[[0.0]]]
++
++
+ @pytest.mark.parametrize(
+     ("samples", "cancel_at", "reply"),
+     [
+diff --git a/studio/backend/tests/test_orchestrator_unload_cancel.py b/studio/backend/tests/test_orchestrator_unload_cancel.py
+index 5e5bb8c8d6..d91fca4bdf 100644
+--- a/studio/backend/tests/test_orchestrator_unload_cancel.py
++++ b/studio/backend/tests/test_orchestrator_unload_cancel.py
+@@ -626,6 +626,33 @@ def test_audio_input_generation_bails_when_unload_pending(monkeypatch):
+     o._gen_lock.release()
+ 
+ 
++def test_audio_input_command_carries_only_the_reasoning_controls_set(monkeypatch):
++    o = _bare_orchestrator()
++    o.active_model_name, sent = "m", []
++    monkeypatch.setattr(o, "_ensure_subprocess_alive", lambda: True)
++    monkeypatch.setattr(o, "_claim_worker", lambda _cancel: None)
++    monkeypatch.setattr(o, "_release_worker", lambda _cancel: None)
++    monkeypatch.setattr(o, "_send_cmd", sent.append)
++    monkeypatch.setattr(o, "_direct_reader", lambda *_a: (None, None, lambda: None))
++    monkeypatch.setattr(o, "_consume_token_stream", lambda *_a, **_k: iter(()))
++    args = dict(messages = [], system_prompt = "", audio_array = [0.0])
++
++    list(o.generate_audio_input_response(**args))
++    set_ = {"reasoning_effort": "low", "preserve_thinking": False, "presence_penalty": 0.5}
++    set_.update(frequency_penalty = 0.25, seed = 0, logit_bias = {"5": 1.0})
++    list(o.generate_audio_input_response(**args, **set_))
++    controls = (
++        "enable_thinking",
++        "reasoning_effort",
++        "preserve_thinking",
++        "presence_penalty",
++        "frequency_penalty",
++        "seed",
++        "logit_bias",
++    )
++    assert [{k: cmd[k] for k in controls if k in cmd} for cmd in sent] == [{}, set_]
++
++
+ def test_audio_response_bails_when_unload_pending(monkeypatch):
+     o = _bare_orchestrator()
+     monkeypatch.setattr(o, "_ensure_subprocess_alive", lambda: True)
+diff --git a/studio/backend/tests/test_qwen4_kv_resident.py b/studio/backend/tests/test_qwen4_kv_resident.py
+index 35a0929b02..e1bd051086 100644
+--- a/studio/backend/tests/test_qwen4_kv_resident.py
++++ b/studio/backend/tests/test_qwen4_kv_resident.py
+@@ -178,3 +178,79 @@ def test_the_emitted_pair_stays_recorded_for_the_whole_load():
+     init, emitted = assigned
+     assert isinstance(init, ast.List) and not init.elts
+     assert isinstance(emitted, ast.Name) and emitted.id == "_kv_resident_now"
++
++
++def _window_plan(**overrides):
++    opts = dict(
++        model_path = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
++        caps = {"supports_kv_resident": True},
++        detected = [(0, 11931)],
++        total_mib = 12288,
++        available_mib = 61440,
++        slots = 1,
++        backend = "cuda",
++        rows = True,
++        mtp = True,
++        kv = None,
++        env = {},
++    )
++    return lc._qwen4_window_ctx_ok(**{**opts, **overrides})
++
++
++def test_window_budget_and_matching_argv():
++    assert _window_plan()
++    assert lc._QWEN4_WINDOW_HOST_BYTES == 960 * 1024**2
++    assert lc._QWEN4_WINDOW_DEVICE_BYTES == 680 * 1024**2
++    assert lc._QWEN4_WINDOW_PLAN_DEVICE_BYTES == 360 * 1024**2
++    cmd = [a for a in _CMD if a not in ("--cache-type-k", "--cache-type-v", "q8_0")]
++    cmd[cmd.index("-c") + 1] = "49152"
++    assert _flags(cmd = cmd, resident_share = 0.31) == []
++    assert _flags(cmd = cmd, resident_share = 0.31, cache_window = True) == ["--kv-resident", "30720"]
++    for extra in (["-c", "32768"], ["-c", "65536"], ["--parallel", "2"], ["--kv-resident", "0"]):
++        assert _flags(cmd = cmd + extra, resident_share = 0.31, cache_window = True) == []
++
++
++@pytest.mark.parametrize(
++    "kw",
++    [
++        {"model_path": "Qwen4-35B-A3B-UD-IQ3_XXS.gguf"},
++        {"caps": {}},
++        {"slots": 2},
++        {"available_mib": 49151},
++        {"total_mib": 16384},
++        {"detected": [(0, 11800), (1, 11800)]},
++        {"detected": [(0, 8100)]},
++        {"detected": [(0, 11775)]},
++        {"rows": False},
++        {"mtp": False},
++        {"kv": "q8_0"},
++        {"backend": "rocm"},
++        {"env": {"LLAMA_ARG_CTX_SIZE": "32768"}},
++        {"env": {"UNSLOTH_KV_RESIDENT": "off"}},
++        {"env": {"LLAMA_KV_RESIDENT": "8192"}},
++        {"env": {"GGML_CUDA_KV_RESIDENT": "0"}},
++        {"env": {"LLAMA_ARG_KV_OFFLOAD": "0"}},
++        {"env": {"LLAMA_ARG_NO_KV_OFFLOAD": ""}},
++    ],
++)
++def test_window_plan_exclusions(kw, monkeypatch):
++    assert not _window_plan(**kw)
++    monkeypatch.setattr(sys, "platform", "win32")
++    assert not _window_plan()
++
++
++@pytest.mark.parametrize(
++    "value, on",
++    [
++        (None, True),
++        ("1", True),
++        ("", True),
++        ("0", False),
++        ("off", False),
++        ("false", False),
++        ("no", False),
++    ],
++)
++def test_window_default_on_with_kill_switch(value, on):
++    env = {} if value is None else {lc._QWEN4_WINDOW_CTX_ENV: value}
++    assert lc._qwen4_window_ctx_enabled(env) is on
+diff --git a/tests/test_cpu_backend_rope_scaling.py b/tests/test_cpu_backend_rope_scaling.py
+new file mode 100644
+index 0000000000..f6f2fd9d2a
+--- /dev/null
++++ b/tests/test_cpu_backend_rope_scaling.py
+@@ -0,0 +1,298 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""The CPU backend's FastLanguageModel.from_pretrained gives RoPE models the GPU loader's RoPE config.
++
++Before, the CPU route handed a caller's rope_scaling to transformers as is: on transformers 5 a legacy
++{"type": "linear", ...} raised KeyError: 'rope_type' and a dict without rope_theta dropped the base (NoneType ** Tensor).
++A max_seq_length past the checkpoint's window kept the default RoPE, where the GPU loader applies linear scaling.
++Both routes now share unsloth/models/_rope_scaling.py; the expected values below are the GPU branch's kwargs
++(FastLlamaModel.from_pretrained) applied to the same checkpoint."""
++
++from __future__ import annotations
++
++import ast
++import importlib.util
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++_ROOT = Path(__file__).resolve().parents[1]
++_HELPERS = (
++    "_get_rope_theta",
++    "_rope_scaling_as_dict",
++    "_user_rope_scaling",
++    "_extended_rope_scaling",
++)
++THETA = 50000.0
++
++# name -> (checkpoint rope_scaling, caller rope_scaling, max_seq_length); checkpoints hold 512 positions.
++CASES = {
++    "legacy_type": (None, {"type": "linear", "factor": 4.0}, 256),
++    "no_theta": (None, {"rope_type": "linear", "factor": 4.0}, 256),
++    "legacy_type_long": (None, {"type": "linear", "factor": 4.0}, 2048),
++    "yarn_no_window": (None, {"rope_type": "yarn", "factor": 4.0}, 2048),
++    "auto": (None, None, 2048),
++    "auto_on_linear_checkpoint": ({"rope_type": "linear", "factor": 2.0}, None, 2048),
++    "auto_keeps_llama3": (
++        {
++            "rope_type": "llama3",
++            "factor": 8.0,
++            "low_freq_factor": 1.0,
++            "high_freq_factor": 4.0,
++            "original_max_position_embeddings": 64,
++        },
++        None,
++        2048,
++    ),
++    "within_window": (None, None, 256),
++}
++
++
++def _rope_module():
++    spec = importlib.util.spec_from_file_location(
++        "_crs_rope_scaling", _ROOT / "unsloth" / "models" / "_rope_scaling.py"
++    )
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def _llama_config(checkpoint_scaling):
++    from transformers import LlamaConfig
++
++    kwargs = dict(
++        vocab_size = 128,
++        hidden_size = 64,
++        intermediate_size = 128,
++        num_hidden_layers = 1,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++        head_dim = 16,
++        max_position_embeddings = 512,
++        rope_theta = THETA,
++        tie_word_embeddings = False,
++    )
++    if checkpoint_scaling is not None:
++        kwargs["rope_scaling"] = dict(checkpoint_scaling, rope_theta = THETA)
++    return LlamaConfig(**kwargs)
++
++
++def _key(config):
++    """(rope_type, factor, original_max_position_embeddings, rope_theta, max_position_embeddings) of a config."""
++    params = dict(
++        getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
++    )
++    theta = params.get("rope_theta", getattr(config, "rope_theta", None))
++    rope_type = params.get("rope_type") or params.get("type")
++    return [
++        None if rope_type == "default" else rope_type,
++        params.get("factor"),
++        params.get("original_max_position_embeddings"),
++        theta,
++        config.max_position_embeddings,
++    ]
++
++
++def _gpu_route_kwargs(rope, config, rope_scaling, max_seq_length):
++    """FastLlamaModel.from_pretrained's RoPE kwargs (checked against its source below)."""
++    model_max_seq_length = config.max_position_embeddings
++    kwargs = {}
++    if rope_scaling is not None:
++        kwargs["rope_scaling"] = rope._user_rope_scaling(config, rope_scaling)
++    elif max_seq_length > model_max_seq_length:
++        linear_scaling, _ = rope._extended_rope_scaling(
++            config, max_seq_length / model_max_seq_length
++        )
++        if linear_scaling is not None:
++            kwargs["rope_scaling"] = linear_scaling
++    kwargs["max_position_embeddings"] = max(max_seq_length, model_max_seq_length)
++    return kwargs
++
++
++def _expected(rope, tmp_path):
++    """Per case, the config the GPU loader builds: from_pretrained(checkpoint, **its RoPE kwargs)."""
++    from transformers import AutoConfig
++
++    out = {}
++    for name, (checkpoint_scaling, rope_scaling, max_seq_length) in CASES.items():
++        path = tmp_path / f"cfg_{name}"
++        _llama_config(checkpoint_scaling).save_pretrained(path)
++        config = AutoConfig.from_pretrained(path)
++        gpu = AutoConfig.from_pretrained(
++            path, **_gpu_route_kwargs(rope, config, rope_scaling, max_seq_length)
++        )
++        cpu = AutoConfig.from_pretrained(
++            path, **rope.load_rope_overrides(config, rope_scaling, max_seq_length)
++        )
++        out[name] = (_key(gpu), _key(cpu))
++    return out
++
++
++def test_gpu_loader_uses_the_shared_rope_helpers():
++    """llama.py defines none of the helpers and its RoPE branch calls them as _gpu_route_kwargs does."""
++    source = (_ROOT / "unsloth" / "models" / "llama.py").read_text(encoding = "utf-8")
++    tree = ast.parse(source)
++    defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
++    assert not defined & set(_HELPERS)
++    imported = {
++        a.name
++        for n in tree.body
++        if isinstance(n, ast.ImportFrom) and n.module == "_rope_scaling"
++        for a in n.names
++    }
++    assert set(_HELPERS) <= imported
++    for call in (
++        "_user_rope_scaling(model_config, rope_scaling)",
++        "_extended_rope_scaling(model_config, factor)",
++        "factor = max_seq_length / model_max_seq_length",
++        "max_position_embeddings = max(max_seq_length, model_max_seq_length)",
++    ):
++        assert call in source, call
++
++
++def test_rope_module_is_loadable_by_file_without_torch():
++    tree = ast.parse(
++        (_ROOT / "unsloth" / "models" / "_rope_scaling.py").read_text(encoding = "utf-8")
++    )
++    modules = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
++    modules |= {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
++    assert not any(m.split(".")[0] in ("torch", "unsloth", "") for m in modules), modules
++
++
++def test_cpu_overrides_match_the_gpu_loader_config(tmp_path):
++    pytest.importorskip("transformers")
++    for name, (gpu, cpu) in _expected(_rope_module(), tmp_path).items():
++        assert cpu == gpu, (name, cpu, gpu)
++
++
++def test_non_rope_models_get_no_automatic_scaling():
++    transformers = pytest.importorskip("transformers")
++    rope = _rope_module()
++    for config in (transformers.GPT2Config(), transformers.OPTConfig()):
++        assert rope.load_rope_overrides(config, None, 1 << 16) == {}
++
++
++_PROBE = r"""
++import json, sys
++import torch
++root, cases = sys.argv[1], json.loads(sys.argv[2])
++import unsloth
++from unsloth import FastLanguageModel
++result = {"device_type": unsloth.DEVICE_TYPE}
++for name, (rope_scaling, max_seq_length) in cases.items():
++    kw = {} if rope_scaling is None else {"rope_scaling": rope_scaling}
++    try:
++        model, tok = FastLanguageModel.from_pretrained(f"{root}/{name}", max_seq_length = max_seq_length,
++                                                       dtype = torch.float32, load_in_4bit = False, **kw)
++        c = model.config
++        params = dict(getattr(c, "rope_parameters", None) or getattr(c, "rope_scaling", None) or {})
++        rope_type = params.get("rope_type") or params.get("type")
++        inv = [b for n, b in model.named_buffers() if n.endswith("inv_freq")][0]
++        ids = torch.arange(5, 21).unsqueeze(0)
++        loss = model(input_ids = ids, labels = ids).loss
++        result[name] = dict(ok = True, key = [None if rope_type == "default" else rope_type, params.get("factor"),
++                                              params.get("original_max_position_embeddings"),
++                                              params.get("rope_theta", getattr(c, "rope_theta", None)),
++                                              c.max_position_embeddings],
++                            inv_freq = inv.float().tolist(), loss = float(loss))
++    except Exception as error:
++        result[name] = dict(ok = False, error = f"{type(error).__name__}: {error}"[:300])
++print("PROBE " + json.dumps(result))
++"""
++
++
++def _tiny_checkpoints(root):
++    tokenizers = pytest.importorskip("tokenizers")
++    import torch
++    from transformers import LlamaForCausalLM, PreTrainedTokenizerFast
++
++    tok = tokenizers.Tokenizer(
++        tokenizers.models.WordLevel({f"t{i}": i for i in range(128)}, unk_token = "t0")
++    )
++    tok.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
++    tok = PreTrainedTokenizerFast(
++        tokenizer_object = tok, unk_token = "t0", pad_token = "t1", eos_token = "t2"
++    )
++    for name, (checkpoint_scaling, _, _) in CASES.items():
++        torch.manual_seed(0)
++        LlamaForCausalLM(_llama_config(checkpoint_scaling)).save_pretrained(root / name)
++        tok.save_pretrained(root / name)
++
++
++def test_cpu_from_pretrained_matches_the_gpu_loader_config(tmp_path):
++    pytest.importorskip("transformers")
++    expected = _expected(_rope_module(), tmp_path)
++    _tiny_checkpoints(tmp_path)
++    env = {
++        k: v
++        for k, v in os.environ.items()
++        if k not in ("UNSLOTH_ALLOW_CPU", "UNSLOTH_FORCE_CPU", "UNSLOTH_DISABLE_CPU_FALLBACK")
++    }
++    env.update({"CUDA_VISIBLE_DEVICES": "", "UNSLOTH_FORCE_GPU_PATH": "1", "HF_HUB_OFFLINE": "1"})
++    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
++    cases = {
++        name: [rope_scaling, max_seq_length]
++        for name, (_, rope_scaling, max_seq_length) in CASES.items()
++    }
++    out = subprocess.run(
++        [sys.executable, "-c", _PROBE, str(tmp_path), json.dumps(cases)],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 1200,
++    )
++    probe = next(
++        (json.loads(l[6:]) for l in out.stdout.splitlines() if l.startswith("PROBE ")), None
++    )
++    if probe is None:
++        pytest.fail(out.stdout[-2000:] + out.stderr[-4000:])
++    if probe.pop("device_type") != "cpu":
++        pytest.skip(
++            reason = "UNSLOTH_FORCE_GPU_PATH with no visible GPU did not pick the CPU backend on this host"
++        )
++    failures = {}
++    for name, got in probe.items():
++        if not got["ok"] or got["key"] != expected[name][0]:
++            failures[name] = (got.get("error") or got["key"], expected[name][0])
++    assert not failures, failures
++    # Linear scaling divides every inverse frequency by its factor; within the window the default RoPE stays.
++    base = probe["within_window"]["inv_freq"]
++    for name in ("legacy_type", "no_theta", "legacy_type_long", "auto"):
++        assert probe[name]["inv_freq"] == pytest.approx([f / 4.0 for f in base], rel = 1e-6), name
++    # A linear checkpoint with a short unscaled window (512 / 2) counts as trained on 1024 tokens: 2 * 4 * 512 / 1024.
++    assert probe["auto_on_linear_checkpoint"]["key"][1] == 4.0
++    assert probe["auto_on_linear_checkpoint"]["inv_freq"] == pytest.approx(
++        [f / 4.0 for f in base], rel = 1e-6
++    )
++
++
++def test_only_the_fastllamamodel_family_gets_automatic_scaling():
++    # GPU FastModel keeps these checkpoints' RoPE past the window; a flat linear dict would make Phi-3's longrope
++    # config refuse to build and, on transformers 5, drop Gemma 3's per-layer-type rope_theta.
++    import transformers
++
++    rope = _rope_module()
++    longrope = {"type": "longrope", "short_factor": [1.0] * 4, "long_factor": [2.0] * 4}
++    configs = [
++        transformers.Phi3Config(
++            hidden_size = 32,
++            num_attention_heads = 4,
++            max_position_embeddings = 512,
++            original_max_position_embeddings = 256,
++            rope_scaling = longrope,
++        ),
++        transformers.Qwen3MoeConfig(max_position_embeddings = 512),
++        transformers.Gemma3TextConfig(max_position_embeddings = 512),
++    ]
++    for config in configs:
++        assert rope.load_rope_overrides(config, None, 2048) == {}, config.model_type
++    llama = transformers.LlamaConfig(max_position_embeddings = 512)
++    assert rope.load_rope_overrides(llama, None, 2048)["max_position_embeddings"] == 2048
++    gemma3 = transformers.Gemma3TextConfig(max_position_embeddings = 512)
++    if rope._per_layer_type_rope(gemma3):
++        caller = {"rope_type": "linear", "factor": 4.0}
++        assert "rope_scaling" not in rope.load_rope_overrides(gemma3, caller, 256)
+diff --git a/tests/test_dpo_reference_snapshot.py b/tests/test_dpo_reference_snapshot.py
+index 3b932a298e..fdb8718421 100644
+--- a/tests/test_dpo_reference_snapshot.py
++++ b/tests/test_dpo_reference_snapshot.py
+@@ -22,6 +22,7 @@ def _hooks():
+         "_unsloth_dpo_copy_policy_into_reference",
+         "_unsloth_complete_reference_adapter",
+         "_unsloth_resize_reference_vocab",
++        "_unsloth_sync_reference_rope",
+         "dpo_trainer_reference_snapshot",
+     }
+     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+@@ -103,6 +104,7 @@ def _run(
+         "_unsloth_dpo_reference_loadable": _NS["_unsloth_dpo_reference_loadable"],
+         "_unsloth_dpo_copy_policy_into_reference": _NS["_unsloth_dpo_copy_policy_into_reference"],
+         "_unsloth_resize_reference_vocab": _NS.get("_unsloth_resize_reference_vocab"),
++        "_unsloth_sync_reference_rope": _NS.get("_unsloth_sync_reference_rope"),
+         "create_model_from_path": lambda path, **kwargs: _Policy(out, tied, offload).to(dtype),
+         "is_peft_model": lambda m: False,
+         "get_config_model_id": lambda config: config,
+@@ -260,6 +262,7 @@ def test_bf16_full_finetuning_reference_gets_the_policy_autocast(monkeypatch):
+         "_unsloth_dpo_reference_loadable": _NS["_unsloth_dpo_reference_loadable"],
+         "_unsloth_dpo_copy_policy_into_reference": _NS["_unsloth_dpo_copy_policy_into_reference"],
+         "_unsloth_resize_reference_vocab": _NS.get("_unsloth_resize_reference_vocab"),
++        "_unsloth_sync_reference_rope": _NS.get("_unsloth_sync_reference_rope"),
+         "create_model_from_path": lambda path, **kwargs: _bf16_llama(1),
+         "is_peft_model": lambda m: False,
+         "get_config_model_id": lambda config: config,
+@@ -281,3 +284,163 @@ def test_bf16_full_finetuning_reference_gets_the_policy_autocast(monkeypatch):
+         plain, torch.nn.Module.state_dict(_bf16_llama(3))
+     )
+     assert not getattr(plain, "_unsloth_bf16_autocast_wrapped", False)
++
++
++_ROPES = {
++    "llama_linear": ("llama", {"rope_type": "linear", "factor": 4.0}),
++    "llama_yarn": (
++        "llama",
++        {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64},
++    ),
++    "llama_llama3": (
++        "llama",
++        {
++            "rope_type": "llama3",
++            "factor": 8.0,
++            "low_freq_factor": 1.0,
++            "high_freq_factor": 4.0,
++            "original_max_position_embeddings": 16,
++        },
++    ),
++    "llama_dynamic": ("llama", {"rope_type": "dynamic", "factor": 4.0}),
++    "qwen3_linear": ("qwen3", {"rope_type": "linear", "factor": 4.0}),
++    "gemma3_yarn": (
++        "gemma3",
++        {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64},
++    ),
++    "gemma3_vlm_yarn": (
++        "gemma3_vlm",
++        {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64},
++    ),
++}
++
++
++def _with_rope(cfg, rope):
++    params = getattr(cfg, "rope_parameters", None)
++    if isinstance(params, dict) and "full_attention" in params:
++        cfg.rope_parameters = {**params, "full_attention": {**params["full_attention"], **rope}}
++    elif params is not None:
++        # Transformers 5 keeps the base inside rope_parameters.
++        cfg.rope_parameters = {**params, **rope}
++    else:
++        cfg.rope_scaling = dict(rope)
++
++
++def _model(
++    seed,
++    case = "llama_linear",
++    scaled = True,
++):
++    import transformers
++
++    family, rope = _ROPES[case]
++    size = dict(
++        vocab_size = 64,
++        hidden_size = 32,
++        intermediate_size = 64,
++        num_hidden_layers = 2,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++        max_position_embeddings = 64,
++    )
++    if family == "llama":
++        cfg = transformers.LlamaConfig(**size)
++        cls = transformers.LlamaForCausalLM
++    elif family == "qwen3":
++        cfg = transformers.Qwen3Config(head_dim = 8, **size)
++        cls = transformers.Qwen3ForCausalLM
++    else:
++        cfg = transformers.Gemma3TextConfig(
++            head_dim = 8,
++            sliding_window = 16,
++            layer_types = ["sliding_attention", "full_attention"],
++            **size,
++        )
++        cls = transformers.Gemma3ForCausalLM
++    if scaled:
++        _with_rope(cfg, rope)
++    if family == "gemma3_vlm":
++        cfg = transformers.Gemma3Config(
++            text_config = cfg.to_dict(),
++            vision_config = dict(
++                hidden_size = 16,
++                intermediate_size = 32,
++                num_hidden_layers = 1,
++                num_attention_heads = 2,
++                image_size = 28,
++                patch_size = 14,
++            ),
++            mm_tokens_per_image = 4,
++        )
++        cls = transformers.Gemma3ForConditionalGeneration
++    torch.manual_seed(seed)
++    return cls(cfg).eval()
++
++
++def _frequencies(model):
++    return {
++        f"{name}.{key}": value
++        for name, module in model.named_modules()
++        for key, value in module._buffers.items()
++        if "inv_freq" in key
++    }
++
++
++def _fields(model):
++    configs = [model.config, model.config.get_text_config()]
++    return [
++        repr(getattr(config, name, None))
++        for config in configs
++        for name in (
++            "rope_parameters",
++            "rope_scaling",
++            "rope_theta",
++            "max_position_embeddings",
++            "original_max_position_embeddings",
++        )
++    ]
++
++
++def _assert_same_rope(reference, policy):
++    ours, theirs = _frequencies(reference), _frequencies(policy)
++    assert ours.keys() == theirs.keys() and ours
++    assert all(torch.equal(ours[k], theirs[k]) for k in ours)
++    assert _fields(reference) == _fields(policy)
++    # Longer than max_position_embeddings, so dynamic scaling engages too.
++    ids = torch.randint(5, 64, (1, 96), generator = torch.Generator().manual_seed(0))
++    with torch.no_grad():
++        assert torch.equal(reference(input_ids = ids).logits, policy(input_ids = ids).logits)
++
++
++def _rope_reference(monkeypatch, policy, case):
++    import transformers.integrations.deepspeed as ds
++
++    monkeypatch.setattr(ds, "is_deepspeed_zero3_enabled", lambda: False)
++    namespace = {
++        **{k: v for k, v in _NS.items() if k.startswith("_unsloth_")},
++        "create_model_from_path": lambda path, **kwargs: _model(1, case, scaled = False),
++        "is_peft_model": lambda m: False,
++        "get_config_model_id": lambda config: config,
++        "torch": torch,
++        "warnings": __import__("warnings"),
++    }
++    exec(textwrap.dedent(hook("__init__", TRL_INIT)), namespace)
++    trainer = types.SimpleNamespace()
++    with pytest.warns(UserWarning, match = "later TRL warning"):
++        namespace["__init__"](trainer, policy, None)
++    return trainer.ref_model.eval()
++
++
++@pytest.mark.parametrize("case", sorted(_ROPES))
++def test_reference_keeps_load_time_rope_scaling(monkeypatch, case):
++    policy = _model(0, case)
++    reference = _rope_reference(monkeypatch, policy, case)
++    assert reference is not policy
++    _assert_same_rope(reference, policy)
++
++
++def test_reference_rope_left_alone_when_it_matches(monkeypatch):
++    policy = _model(0, scaled = False)
++    reference = _rope_reference(monkeypatch, policy, "llama_linear")
++    assert reference.model.rotary_emb is not policy.model.rotary_emb
++    _assert_same_rope(reference, policy)
+diff --git a/tests/test_grpo_rloo_reference_snapshot.py b/tests/test_grpo_rloo_reference_snapshot.py
+index 23cc32514c..2d1fed03f8 100644
+--- a/tests/test_grpo_rloo_reference_snapshot.py
++++ b/tests/test_grpo_rloo_reference_snapshot.py
+@@ -25,6 +25,7 @@ def _hooks():
+         "_unsloth_dpo_reference_loadable",
+         "_unsloth_dpo_copy_policy_into_reference",
+         "_unsloth_resize_reference_vocab",
++        "_unsloth_sync_reference_rope",
+         "dpo_trainer_reference_snapshot",
+     }
+     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+@@ -95,6 +96,7 @@ def _run(
+         "_unsloth_dpo_reference_loadable": _NS["_unsloth_dpo_reference_loadable"],
+         "_unsloth_dpo_copy_policy_into_reference": _NS["_unsloth_dpo_copy_policy_into_reference"],
+         "_unsloth_resize_reference_vocab": _NS.get("_unsloth_resize_reference_vocab"),
++        "_unsloth_sync_reference_rope": _NS.get("_unsloth_sync_reference_rope"),
+         "create_model_from_path": lambda path, **kwargs: _Policy(out),
+         "is_peft_model": lambda m: peft,
+         "get_config_model_id": lambda config: config,
+diff --git a/tests/test_longrope_model_level_rotary.py b/tests/test_longrope_model_level_rotary.py
+index 5d85708c84..836da34edd 100644
+--- a/tests/test_longrope_model_level_rotary.py
++++ b/tests/test_longrope_model_level_rotary.py
+@@ -22,6 +22,8 @@ import pytest
+ import torch
+ 
+ LLAMA = pathlib.Path(__file__).resolve().parent.parent / "unsloth" / "models" / "llama.py"
++# llama.py imports its RoPE config helpers from here.
++ROPE_SCALING = LLAMA.with_name("_rope_scaling.py")
+ 
+ DIM = 8
+ MAX_POSITION = 1 << 17
+@@ -73,6 +75,7 @@ def _llama():
+     from transformers.utils import logging
+ 
+     tree = ast.parse(LLAMA.read_text(encoding = "utf-8"))
++    tree.body += ast.parse(ROPE_SCALING.read_text(encoding = "utf-8")).body
+     names = [
+         "_get_rope_theta",
+         "_rope_scaling_as_dict",
+diff --git a/tests/test_mamba_lora_raw_read_without_fused_kernel.py b/tests/test_mamba_lora_raw_read_without_fused_kernel.py
+new file mode 100644
+index 0000000000..84ca99dd25
+--- /dev/null
++++ b/tests/test_mamba_lora_raw_read_without_fused_kernel.py
+@@ -0,0 +1,110 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""transformers 5.25 removed FalconMambaMixer's fused `mamba_inner_fn` branch, but its forward still computes
++``self.dt_proj.weight @ time_step`` (JambaMambaMixer too). The Mamba LoRA patch only engaged on mixers that call
++a fused kernel, so a LoRA adapter on dt_proj was silently skipped: unmerged logits stopped matching the merged
++model and the adapter got no gradient."""
++
++import importlib.util
++import pathlib
++import sys
++
++import pytest
++import torch
++
++peft = pytest.importorskip("peft")
++modeling = pytest.importorskip("transformers.models.falcon_mamba.modeling_falcon_mamba")
++
++_FIX = pathlib.Path(__file__).resolve().parents[1] / "unsloth" / "models" / "_mamba_lora.py"
++
++
++def _patch_fn():
++    spec = importlib.util.spec_from_file_location("_unsloth_mamba_lora_raw_read", _FIX)
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = module
++    spec.loader.exec_module(module)
++    return module.patch_mamba_fused_lora
++
++
++def _falcon_mamba():
++    from transformers import FalconMambaConfig, FalconMambaForCausalLM
++    config = FalconMambaConfig(
++        vocab_size = 64,
++        hidden_size = 32,
++        state_size = 8,
++        num_hidden_layers = 2,
++        expand = 2,
++        conv_kernel = 4,
++        time_step_rank = 4,
++        use_mambapy = False,
++    )
++    return FalconMambaForCausalLM(config)
++
++
++def _jamba():
++    from transformers import JambaConfig, JambaForCausalLM
++    config = JambaConfig(
++        vocab_size = 64,
++        hidden_size = 32,
++        intermediate_size = 64,
++        num_hidden_layers = 2,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++        attn_layer_period = 2,
++        attn_layer_offset = 1,
++        expert_layer_period = 2,
++        expert_layer_offset = 1,
++        num_experts = 2,
++        mamba_d_state = 8,
++        mamba_d_conv = 4,
++        mamba_expand = 2,
++        mamba_dt_rank = 4,
++        use_mamba_kernels = False,
++    )
++    return JambaForCausalLM(config)
++
++
++_ARCHS = pytest.mark.parametrize("build", [_falcon_mamba, _jamba], ids = ["falcon_mamba", "jamba"])
++
++
++def _model(build):
++    torch.manual_seed(0)
++    model = build().float()
++    lora = peft.LoraConfig(
++        r = 4, lora_alpha = 8, target_modules = ["x_proj", "dt_proj"], lora_dropout = 0.0
++    )
++    model = peft.get_peft_model(model, lora)
++    for name, param in model.named_parameters():
++        if "lora_B" in name:
++            torch.nn.init.normal_(param, std = 0.5)
++    return model
++
++
++def _ids():
++    return torch.randint(0, 64, (2, 12), generator = torch.Generator().manual_seed(1))
++
++
++@_ARCHS
++def test_eval_logits_match_the_merged_model(build):
++    model = _model(build)
++    _patch_fn()(model)
++    model.eval()
++    ids = _ids()
++    with torch.no_grad():
++        unmerged = model(input_ids = ids).logits
++        merged = model.merge_and_unload()(input_ids = ids).logits
++    assert torch.allclose(unmerged, merged, atol = 1e-5), (unmerged - merged).abs().max()
++
++
++@_ARCHS
++def test_dt_proj_adapter_gets_a_gradient_in_training(build):
++    model = _model(build)
++    _patch_fn()(model)
++    model.train()
++    ids = _ids()
++    model(input_ids = ids, labels = ids).loss.backward()
++    grads = {n: p.grad for n, p in model.named_parameters() if "dt_proj" in n and "lora_" in n}
++    assert grads, "no dt_proj adapter"
++    for name, grad in grads.items():
++        assert grad is not None and grad.abs().sum() > 0, name
+diff --git a/tests/test_muon_packed_qkv_split.py b/tests/test_muon_packed_qkv_split.py
+new file mode 100644
+index 0000000000..0c8e6ea627
+--- /dev/null
++++ b/tests/test_muon_packed_qkv_split.py
+@@ -0,0 +1,214 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import importlib.util
++import math
++import os
++import sys
++import types
++
++import pytest
++import torch
++import transformers
++
++_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++_OPT = os.path.join(_ROOT, "unsloth", "optimizers")
++
++
++def _load(name, filename):
++    spec = importlib.util.spec_from_file_location(name, os.path.join(_OPT, filename))
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++M = _load("unsloth.optimizers.muon_packed_under_test", "muon.py")
++
++LR = 2e-3
++H = 256  # 8-bit momentum keeps one absmax per row only from 256 columns on
++
++
++def _config(arch):
++    common = dict(vocab_size = 128, bos_token_id = 0, eos_token_id = 0, pad_token_id = 0)
++    if arch == "mpt":
++        config = transformers.MptConfig(**common, d_model = H, n_heads = 4, n_layers = 1, max_seq_len = 64)
++    elif arch == "dbrx":
++        config = transformers.DbrxConfig(
++            **common,
++            d_model = H,
++            n_heads = 4,
++            n_layers = 1,
++            max_seq_len = 64,
++            attn_config = dict(kv_n_heads = 2, clip_qkv = 8.0, rope_theta = 10000.0),
++            ffn_config = dict(ffn_hidden_size = 48, moe_num_experts = 4, moe_top_k = 4),
++        )
++    elif arch in ("bigcode_mqa", "bigcode_mha"):
++        config = transformers.GPTBigCodeConfig(
++            **common,
++            n_embd = H,
++            n_head = 4,
++            n_layer = 1,
++            n_positions = 64,
++            multi_query = arch == "bigcode_mqa",
++        )
++    else:
++        config = transformers.GPT2Config(**common, n_embd = H, n_head = 4, n_layer = 1, n_positions = 64)
++    config._attn_implementation = "eager"
++    return config
++
++
++@pytest.fixture(autouse = True)
++def _split_packed_on(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_MUON_SPLIT_PACKED", "1")
++
++
++def _model(arch):
++    torch.manual_seed(0)
++    return transformers.AutoModelForCausalLM.from_config(_config(arch)).float()
++
++
++_LAYOUTS = {
++    "mpt": [("Wqkv.weight", 0, (H, H, H))],
++    "dbrx": [
++        ("Wqkv.weight", 0, (H, H // 2, H // 2)),
++        ("mlp.w1", 0, (48,) * 4),
++        ("mlp.v1", 0, (48,) * 4),
++        ("mlp.w2", 0, (48,) * 4),
++    ],
++    "bigcode_mqa": [("c_attn.weight", 0, (H, H // 4, H // 4))],
++    "gpt2": [("c_attn.weight", 1, (H, H, H))],  # Conv1D: [in, out]
++}
++
++
++def _targets(model, arch):
++    named = dict(model.named_parameters())
++    out = []
++    for suffix, axis, sizes in _LAYOUTS[arch]:
++        (name,) = [n for n in named if n.endswith(suffix)]
++        out.append((named[name], axis, sizes))
++    return out
++
++
++def _args(optim_args):
++    return types.SimpleNamespace(
++        learning_rate = LR,
++        weight_decay = 0.0,
++        adam_beta1 = 0.9,
++        adam_beta2 = 0.999,
++        adam_epsilon = 1e-8,
++        optim_args = optim_args,
++        fsdp = None,
++        deepspeed = None,
++    )
++
++
++def _ns64(x, steps = 5):
++    a, b, c = M.DEFAULT_NS_COEFFICIENTS
++    y = x.double()
++    tall = y.shape[0] > y.shape[1]
++    y = y.T if tall else y
++    y = y / y.norm().clamp(min = 1e-7)
++    for _ in range(steps):
++        A = y @ y.T
++        y = a * y + (b * A + c * A @ A) @ y
++    return y.T if tall else y
++
++
++def _update(u):
++    return -LR * 0.2 * math.sqrt(max(u.shape)) * _ns64(u)
++
++
++@pytest.mark.parametrize("arch", list(_LAYOUTS))
++def test_packed_weights_registered_as_blocks(arch):
++    model = _model(arch)
++    _, kwargs = M.get_muon_cls_and_kwargs(_args("momentum_8bit=false"), model)
++    for weight, axis, sizes in _targets(model, arch):
++        spec = kwargs["fused_blocks"].get(id(weight))
++        assert spec == (axis, M._row_blocks(sizes)), (arch, tuple(weight.shape), spec)
++        assert id(weight) not in M.fused_blocks_for(model)
++    for weight, _, _ in _targets(model, arch):
++        weight.requires_grad_(False)
++    assert not M.packed_blocks_for(model)
++
++
++def test_multi_head_bigcode_is_not_split():
++    model = _model("bigcode_mha")
++    assert not M.packed_blocks_for(model)
++
++
++def test_dbrx_backend_subclass_is_matched():
++    model = _model("dbrx")
++    (attn,) = [m for m in model.modules() if type(m).__name__ == "DbrxAttention"]
++    attn.__class__ = type("DbrxSdpaAttention", (type(attn),), {})
++    assert id(attn.Wqkv.weight) in M.packed_blocks_for(model)
++
++
++@pytest.mark.parametrize("split", [True, False])
++@pytest.mark.parametrize("arch", list(_LAYOUTS))
++def test_trainer_kwargs_split_packed_matches_fp64_oracle(arch, split):
++    model = _model(arch)
++    flag = "true" if split else "false"
++    cls, kwargs = M.get_muon_cls_and_kwargs(
++        _args(f"momentum_8bit=false,ns_dtype=float32,split_fused={flag}"), model
++    )
++    params = [p for p in model.parameters() if p.requires_grad]
++    opt = cls(params, **kwargs)
++    ids = torch.randint(0, 128, (2, 16), generator = torch.Generator().manual_seed(1))
++    targets = _targets(model, arch)
++    bufs = [torch.zeros_like(w, dtype = torch.float64) for w, _, _ in targets]
++    for _ in range(2):
++        opt.zero_grad()
++        model(input_ids = ids, labels = ids).loss.backward()
++        before = [(w.detach().double().clone(), w.grad.double().clone()) for w, _, _ in targets]
++        opt.step()
++        for i, ((weight, axis, sizes), (w0, g)) in enumerate(zip(targets, before)):
++            assert all(part.norm() > 0 for part in g.split(sizes, dim = axis))
++            bufs[i] = bufs[i] + 0.05 * (g - bufs[i])
++            u = g + 0.95 * (bufs[i] - g)
++            if split:
++                want = torch.cat([_update(part) for part in u.split(sizes, dim = axis)], dim = axis)
++            else:
++                want = _update(u)
++            got = weight.detach().double() - w0
++            assert ((got - want).norm() / want.norm()).item() < 1e-3, (arch, split, i)
++
++
++@pytest.mark.parametrize("arch", list(_LAYOUTS))
++def test_8bit_momentum_split_packed(arch, monkeypatch):
++    # The row-wise 8-bit momentum cannot be sliced by column, so GPT-2's c_attn stays one matrix.
++    monkeypatch.setenv("UNSLOTH_MUON_8BIT_MIN_NUMEL", "0")
++    monkeypatch.setenv("UNSLOTH_MUON_8BIT_SR", "0")
++    model = _model(arch)
++    cls, kwargs = M.get_muon_cls_and_kwargs(_args("momentum_8bit=true,ns_dtype=float32"), model)
++    opt = cls([p for p in model.parameters() if p.requires_grad], **kwargs)
++    ids = torch.randint(0, 128, (2, 16), generator = torch.Generator().manual_seed(1))
++    targets = _targets(model, arch)
++    for _ in range(2):
++        opt.zero_grad()
++        model(input_ids = ids, labels = ids).loss.backward()
++        before = [(w.detach().double().clone(), w.grad.double().clone()) for w, _, _ in targets]
++        opt.step()
++        for (weight, axis, sizes), (w0, g) in zip(targets, before):
++            state = opt.state[weight]
++            assert "momentum_q" in state and "momentum_buffer" not in state
++            u = 0.05 * g + 0.95 * M._full_momentum(dict(state), weight.grad).double()
++            got = weight.detach().double() - w0
++            if axis == 0:
++                want = torch.cat([_update(part) for part in u.split(sizes, dim = axis)], dim = axis)
++            else:
++                want = _update(u)
++            assert ((got - want).norm() / want.norm()).item() < 1e-3, (arch, axis)
++
++
++@pytest.mark.parametrize("value", [None, "0"])
++@pytest.mark.parametrize("arch", list(_LAYOUTS))
++def test_off_by_default_keeps_whole_matrix(arch, value, monkeypatch):
++    if value is None:
++        monkeypatch.delenv("UNSLOTH_MUON_SPLIT_PACKED", raising = False)
++    else:
++        monkeypatch.setenv("UNSLOTH_MUON_SPLIT_PACKED", value)
++    model = _model(arch)
++    assert not M.packed_blocks_for(model)
++    _, kwargs = M.get_muon_cls_and_kwargs(_args("momentum_8bit=false"), model)
++    assert all(id(w) not in kwargs["fused_blocks"] for w, _, _ in _targets(model, arch))
+diff --git a/tests/test_portable_resume_groups.py b/tests/test_portable_resume_groups.py
+index 2d1c863d42..695b594506 100644
+--- a/tests/test_portable_resume_groups.py
++++ b/tests/test_portable_resume_groups.py
+@@ -161,3 +161,62 @@ def test_cyclic_scheduler_remap_after_split():
+     want = [g["lr"] for g in src.param_groups]
+     assert [g["lr"] for g in dst.param_groups] == pytest.approx([want[0], want[0], want[1]])
+     assert len(dl.base_momentums) == len(dl.max_momentums) == 3
++
++
++@pytest.mark.parametrize(
++    "case", ["resume", "midswap", "disabled", "short", "scheduler", "packed", "full"]
++)
++def test_plain_trainer_sharded_adam_resume(case, tmp_path, monkeypatch):
++    import torch.distributed.checkpoint as dcp
++    from types import SimpleNamespace
++
++    pr = _portable()
++    model, named = _named([(1e-3, 0.1), (1e-5, 0.0)])
++    named["state"]["0.weight"]["exp_avg"].fill_(0.25)
++    if case == "packed":
++        named["state"]["0.weight"]["exp_avg"] = torch.zeros(4, 4, dtype = torch.uint8)
++    directory = tmp_path / "optimizer_dcp"
++    dcp.save(named, checkpoint_id = directory)
++    opt = torch.optim.AdamW([{"params": [p]} for p in reversed(list(model.parameters()))])
++    lr = torch.optim.lr_scheduler.StepLR(opt, step_size = 3)
++    if case != "scheduler":
++        state = dict(lr.state_dict(), last_epoch = 7, base_lrs = [1e-3, 1e-5])
++        torch.save(state, tmp_path / "scheduler.pt")
++    trainer = SimpleNamespace(
++        model = model,
++        optimizer = opt,
++        lr_scheduler = lr,
++        _load_optimizer_and_scheduler = lambda path: "ordinary",
++    )
++    assert pr.install_portable_resume(trainer)
++    monkeypatch.setenv("UNSLOTH_FSDP2_DCP_TO_FULL", "1")
++    if case == "disabled":
++        monkeypatch.delenv("UNSLOTH_FSDP2_DCP_TO_FULL")
++        monkeypatch.setattr(
++            dcp.FileSystemReader, "read_metadata", lambda self: pytest.fail("read DCP")
++        )
++    elif case == "short":
++        next(directory.glob("*.distcp")).write_bytes(b"")
++    elif case == "midswap":
++        directory.rename(tmp_path / "optimizer_dcp.tmp-2")
++    elif case == "full":
++        (tmp_path / "optimizer.pt").touch()
++        assert trainer._load_optimizer_and_scheduler(tmp_path) == "ordinary"
++        return
++    if case not in ("resume", "midswap"):
++        why = {
++            "disabled": "UNSLOTH_FSDP2_DCP_TO_FULL",
++            "short": "incomplete optimizer checkpoint",
++            "scheduler": "scheduler.pt",
++            "packed": "dense Adam moments",
++        }
++        with pytest.raises(RuntimeError, match = why[case]):
++            trainer._load_optimizer_and_scheduler(tmp_path)
++        assert not opt.state
++        return
++    trainer._load_optimizer_and_scheduler(tmp_path)
++    assert lr.last_epoch == 7 and lr.base_lrs == [1e-5, 1e-3]
++    assert [g["lr"] for g in opt.param_groups] == lr.base_lrs
++    for name, p in model.named_parameters():
++        for key in ("step", "exp_avg", "exp_avg_sq"):
++            assert torch.equal(opt.state[p][key], named["state"][name][key])
+diff --git a/tests/test_rl_reference_adapter_vocab_rope.py b/tests/test_rl_reference_adapter_vocab_rope.py
+index d037307265..a9c90334d3 100644
+--- a/tests/test_rl_reference_adapter_vocab_rope.py
++++ b/tests/test_rl_reference_adapter_vocab_rope.py
+@@ -42,6 +42,7 @@ _NS = _functions(
+         "_unsloth_dpo_copy_policy_into_reference",
+         "_unsloth_complete_reference_adapter",
+         "_unsloth_resize_reference_vocab",
++        "_unsloth_sync_reference_rope",
+         "dpo_trainer_reference_snapshot",
+         "preference_trainer_complete_reference_adapter",
+     },
+diff --git a/tests/test_rl_skip_ref_adapter.py b/tests/test_rl_skip_ref_adapter.py
+index 5c7d9fa8ec..b2c53f8ce9 100644
+--- a/tests/test_rl_skip_ref_adapter.py
++++ b/tests/test_rl_skip_ref_adapter.py
+@@ -25,6 +25,11 @@ _BODY = """
+                 if ".default." in name:
+                     ref_param.data.copy_(param.data)
+ """
++# TRL main nests a multi-line `if (` inside the owner, whose `):` the header search must walk past.
++_MAIN_BODY = _BODY.replace(
++    "        if default_config.target_parameters:",
++    "        if (\n            default_config.target_parameters\n        ):",
++)
+ _FORMS = {
+     # TRL 0.27 - 1.3
+     "grpo_old": "    if is_peft_available() and is_peft_model(model) and args.beta != 0.0:" + _BODY,
+@@ -34,6 +39,13 @@ _FORMS = {
+     "    elif is_peft_model(model) and args.beta != 0.0:" + _BODY,
+     "rloo_new": "    if peft_config is not None:\n        log.append('wrap')\n"
+     "    elif is_peft_model(model):" + _BODY + "    else:\n        log.append('else')\n",
++    # TRL main (#8945): a multi-line `if (` condition that also skips a zero-initialized adapter
++    "grpo_main": "    if (\n        is_peft_model(model)\n        and args.beta != 0.0\n"
++    "        and (peft_config is None and not is_adapter_zero_initialized(model))\n    ):"
++    + _MAIN_BODY,
++    "rloo_main": "    if (\n        is_peft_model(model)  # the policy's adapter\n"
++    "        and (peft_config is None and not is_adapter_zero_initialized(model))\n    ):"
++    + _MAIN_BODY,
+ }
+ 
+ 
+@@ -53,7 +65,11 @@ def _run(source, peft_config = None):
+     code = (
+         "def init(model, args, peft_config, log, ref_param = None):\n" + source + "    return log\n"
+     )
+-    namespace = {"is_peft_available": lambda: True, "is_peft_model": lambda m: True}
++    namespace = {
++        "is_peft_available": lambda: True,
++        "is_peft_model": lambda m: True,
++        "is_adapter_zero_initialized": lambda m: False,
++    }
+     exec(code, namespace)
+     model, log = _Model(), []
+     namespace["init"](model, type("A", (), {"beta": 0.04})(), peft_config, log)
+@@ -81,6 +97,18 @@ def test_dpo_and_commented_blocks_are_left_alone():
+         "        # " + line.strip() for line in _FORMS["grpo_old"].splitlines() if line.strip()
+     )
+     assert rl._skip_rl_ref_adapter(commented) == commented
++    multiline_dpo = (
++        "    if (\n        is_peft_model(model)\n        and ref_model is None\n    ):" + _BODY
++    )
++    assert rl._skip_rl_ref_adapter(multiline_dpo) == multiline_dpo
++    # Inside an outer PEFT `if`, the scan must stop at the multi-line owner, not disable the outer block.
++    nested = "    if is_peft_model(model):\n        setup()\n" + "\n".join(
++        "    " + x if x.strip() else x for x in multiline_dpo.split("\n")
++    )
++    assert rl._skip_rl_ref_adapter(nested) == nested
++    # A comment on the opening `if (` still finds the GRPO owner.
++    commented_open = _FORMS["grpo_main"].replace("    if (\n", "    if (  # owner\n", 1)
++    assert "Unsloth: no frozen ref adapter" in rl._skip_rl_ref_adapter(commented_open)
+ 
+ 
+ @pytest.mark.parametrize("trainer", ["rloo", "grpo"])
+diff --git a/tests/test_rope_cache_current_device.py b/tests/test_rope_cache_current_device.py
+index 5d6198e250..841fbac647 100644
+--- a/tests/test_rope_cache_current_device.py
++++ b/tests/test_rope_cache_current_device.py
+@@ -19,6 +19,8 @@ from real_accelerator import has_real_cuda
+ 
+ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+ LLAMA = REPO_ROOT / "unsloth" / "models" / "llama.py"
++# llama.py imports its RoPE config helpers from here.
++ROPE_SCALING = REPO_ROOT / "unsloth" / "models" / "_rope_scaling.py"
+ GEMMA = REPO_ROOT / "unsloth" / "models" / "gemma.py"
+ 
+ DEVICES = 4
+@@ -55,6 +57,8 @@ def _load(
+     extra_ns = None,
+ ):
+     tree = ast.parse(path.read_text(encoding = "utf-8"))
++    if path == LLAMA:
++        tree.body += ast.parse(ROPE_SCALING.read_text(encoding = "utf-8")).body
+     nodes = []
+     for name in names:
+         node = next(
+diff --git a/tests/version_compat/_rl_anchors.py b/tests/version_compat/_rl_anchors.py
+index 5234c44966..e6d69de50b 100644
+--- a/tests/version_compat/_rl_anchors.py
++++ b/tests/version_compat/_rl_anchors.py
+@@ -20,6 +20,26 @@ def _rl_py_constant(name: str) -> str:
+     raise AssertionError(f"unsloth/models/rl.py no longer defines {name}")
+ 
+ 
++def _rl_py_function(name: str, *constants: str):
++    """A module-level function of unsloth/models/rl.py with the module-level names it reads, for code that only needs re."""
++    tree = ast.parse(RL_PY.read_text("utf-8"))
++    nodes = [
++        node
++        for node in tree.body
++        if (isinstance(node, ast.FunctionDef) and node.name in (name, *constants))
++        or (
++            isinstance(node, ast.Assign)
++            and any(isinstance(t, ast.Name) and t.id in constants for t in node.targets)
++        )
++    ]
++    found = {n.name if isinstance(n, ast.FunctionDef) else n.targets[0].id for n in nodes}
++    missing = {name, *constants} - found
++    assert not missing, f"unsloth/models/rl.py no longer defines {sorted(missing)}"
++    namespace = {"re": re}
++    exec(compile(ast.Module(body = nodes, type_ignores = []), str(RL_PY), "exec"), namespace)
++    return namespace[name]
++
++
+ def _reject_aux_loss_opt_in(src: str) -> str:
+     """rl.py's substitution, applied exactly as rl.py applies it."""
+     return re.sub(
+diff --git a/tests/version_compat/test_trl_grpo_fake_run.py b/tests/version_compat/test_trl_grpo_fake_run.py
+index 1c7eb15921..cabaf91a03 100644
+--- a/tests/version_compat/test_trl_grpo_fake_run.py
++++ b/tests/version_compat/test_trl_grpo_fake_run.py
+@@ -132,15 +132,38 @@ def test_grpo_patch_preserves_grad_checkpointing_block(generated_grpo_source):
+     )
+ 
+ 
++def _live_ref_adapter_lines(source: str) -> list:
++    """Ref-adapter lines neither removed (peft_pattern, TRL 1.4-1.x) nor under rl.py's `if False:` guard (TRL main)."""
++    lines = source.splitlines()
++    live = []
++    for i, line in enumerate(lines):
++        stripped = line.lstrip()
++        if stripped.startswith("#") or not (
++            'add_adapter("ref"' in line or "ref_param.data.copy_(param.data)" in line
++        ):
++            continue
++        depth = len(line) - len(stripped)
++        for above in reversed(lines[:i]):
++            indent = len(above) - len(above.lstrip())
++            if not above.strip() or indent >= depth:
++                continue
++            depth = indent
++            if above.strip().startswith("if False:  # Unsloth: no frozen ref adapter"):
++                break
++            if indent == 0:
++                live.append(stripped)
++                break
++    return live
++
++
+ def test_grpo_patch_neutralizes_ref_adapter_and_qlora_cast(generated_grpo_source):
+     """On TRL >= 1.7.0, generated trainers must lack the ref-adapter copy and QLoRA bf16 cast."""
+     from packaging.version import Version
+ 
+     if _trl_version() < Version("1.7.0"):
+         pytest.skip("targets the TRL >= 1.7.0 PEFT / _is_quantized_model shapes")
+-    assert (
+-        "ref_param.data.copy_(param.data)" not in generated_grpo_source
+-    ), "TRL's PEFT ref-adapter init survived; rl.py peft_pattern re.sub no-oped"
++    live = _live_ref_adapter_lines(generated_grpo_source)
++    assert not live, f"TRL's PEFT ref-adapter init survived outside Unsloth's `if False:`: {live}"
+     assert (
+         "if _is_quantized_model:" not in generated_grpo_source
+     ), "TRL's hardcoded QLoRA bf16 cast survived; rl.py neutralization no-oped"
+diff --git a/tests/version_compat/test_trl_grpo_pinned_symbols.py b/tests/version_compat/test_trl_grpo_pinned_symbols.py
+index 949e4b650d..7d1878bca5 100644
+--- a/tests/version_compat/test_trl_grpo_pinned_symbols.py
++++ b/tests/version_compat/test_trl_grpo_pinned_symbols.py
+@@ -4,12 +4,17 @@
+ 
+ from __future__ import annotations
+ 
++import ast
+ import re
+ 
+ import pytest
+ 
+ from tests.version_compat._fetch import fetch_text, first_match, has_def, is_bound
+-from tests.version_compat._rl_anchors import _reject_aux_loss_opt_in, _rl_py_constant
++from tests.version_compat._rl_anchors import (
++    _reject_aux_loss_opt_in,
++    _rl_py_constant,
++    _rl_py_function,
++)
+ 
+ 
+ # 0.19.0 is pyproject-excluded (broken) but kept to see which symbols break.
+@@ -429,14 +434,28 @@ def test_trl_grpo_peft_ref_adapter_block_contract(tag: str):
+         )
+     src = fetch_text("huggingface/trl", tag, "trl/trainer/grpo_trainer.py")
+     assert src is not None
+-    assert "elif is_peft_model(model) and args.beta != 0.0:" in src, (
+-        f"{tag}: PEFT ref-adapter `elif` anchor gone; unsloth/models/rl.py "
+-        f"peft_pattern re.sub no-ops and TRL's ref adapter init runs under Unsloth"
++    # The behaviour that matters: rl.py's own pass puts TRL's `add_adapter("ref")` under `if False:`, whatever
++    # spelling the owning condition uses (one-line `elif` through 1.x releases, a multi-line `if (` on main).
++    skip = _rl_py_function(
++        "_skip_rl_ref_adapter",
++        "_RL_REF_ADAPTER_HEADER",
++        "_RL_REF_ADAPTER_MULTILINE_HEADER",
++        "_is_rl_ref_adapter_multiline_header",
+     )
+-    assert "ref_param.data.copy_(param.data)" in src, (
+-        f"{tag}: `ref_param.data.copy_(param.data)` end-anchor gone; "
+-        f"unsloth/models/rl.py peft_pattern loses its DOTALL end match"
++    assert (
++        'add_adapter("ref"' in src
++    ), f"{tag}: TRL no longer adds a ref adapter; re-check unsloth/models/rl.py"
++    patched = skip(src)
++    ast.parse(patched)
++    assert "Unsloth: no frozen ref adapter" in patched, (
++        f"{tag}: unsloth/models/rl.py _skip_rl_ref_adapter no longer finds the condition owning "
++        f'add_adapter("ref"), so TRL\'s ref adapter init runs under Unsloth'
+     )
++    if "elif is_peft_model(model) and args.beta != 0.0:" in src:
++        assert "ref_param.data.copy_(param.data)" in src, (
++            f"{tag}: `ref_param.data.copy_(param.data)` end-anchor gone; "
++            f"unsloth/models/rl.py peft_pattern loses its DOTALL end match"
++        )
+     assert "enable_input_require_grads" in src, (
+         f"{tag}: `enable_input_require_grads` block gone from grpo_trainer.py; "
+         f"the tightened PR #6904 regex assumed it follows the ref-adapter block"
+diff --git a/unsloth/_cpu_init.py b/unsloth/_cpu_init.py
+index f7510a77ab..c9b9595a43 100644
+--- a/unsloth/_cpu_init.py
++++ b/unsloth/_cpu_init.py
+@@ -399,6 +399,29 @@ def _zoo_takes_architecture_skip_modules():
+     )
+ 
+ 
++@functools.lru_cache(maxsize = None)
++def _zoo_takes_rope_scaling_resolver():
++    # An older unsloth_zoo would hand the kwarg to transformers, which refuses it.
++    import inspect
++    from unsloth_zoo.cpu import loader
++    return (
++        "rope_scaling_resolver" in inspect.signature(loader.FastCPUModel.from_pretrained).parameters
++    )
++
++
++def _cpu_rope_scaling_resolver(config, rope_scaling, max_seq_length):
++    """The GPU loader's RoPE overrides for the checkpoint the CPU route loads: a caller's rope_scaling normalized
++    as on GPU, and automatic linear scaling when max_seq_length is past the checkpoint's window."""
++    rope = _load_by_file("_rope_scaling", "models", "_rope_scaling.py")
++    overrides = rope.load_rope_overrides(config, rope_scaling, max_seq_length)
++    if rope_scaling is None and "rope_scaling" in overrides:
++        print(
++            f"Unsloth (CPU): this model handles {config.max_position_embeddings} tokens; RoPE scaling of "
++            f"{round(overrides['rope_scaling']['factor'], 3)} extends it to max_seq_length = {max_seq_length}."
++        )
++    return overrides
++
++
+ def _attach_inkling2_lora_targets(model):
+     """Inkling 2's q/k/v/o_proj wrap .linear, which PEFT cannot target; expose the GPU loader's alias map."""
+     config = getattr(model, "config", None)
+@@ -453,6 +476,9 @@ def _cpu_from_pretrained(
+         kwargs["architecture_skip_modules"] = _load_by_file(
+             "_quantization_skip", "models", "_quantization_skip.py"
+         )._architecture_skip_modules
++    if _zoo_takes_rope_scaling_resolver() and "rope_scaling_resolver" not in kwargs:
++        # The GPU loaders' RoPE handling (legacy "type", rope_theta on transformers 5, automatic scaling).
++        kwargs["rope_scaling_resolver"] = _cpu_rope_scaling_resolver
+     with packed_load or contextlib.nullcontext(), tokenizer_overrides, pissa_init:
+         model, tokenizer = FastCPUModel.from_pretrained(*args, **kwargs)
+     if _cpu_requested_float32(args, kwargs):
+diff --git a/unsloth/models/_mamba_lora.py b/unsloth/models/_mamba_lora.py
+index 0adba7510a..18950b4798 100644
+--- a/unsloth/models/_mamba_lora.py
++++ b/unsloth/models/_mamba_lora.py
+@@ -376,6 +376,15 @@ def _calls_fused(fn):
+     return code is not None and any(name in code.co_names for name in _FUSED_FNS)
+ 
+ 
++def _reads_raw_weight(fn):
++    """Whether ``fn`` reads an adapted leaf's ``.weight`` directly (``self.dt_proj.weight @ x``)."""
++    try:
++        source = inspect.getsource(inspect.unwrap(fn))
++    except (OSError, TypeError):
++        return False
++    return any(f"self.{leaf}.weight" in source for leaf in _RAW_WEIGHT_LEAVES)
++
++
+ def _leaves_called(fn):
+     """Raw-weight leaves the non-fused path calls as modules, so an adapter on them runs there.
+ 
+@@ -449,6 +458,7 @@ def _patch_class(cls):
+ 
+     # transformers 4.x: forward picks cuda_kernels_forward or a same-signature torch path.
+     slow_takes = None
++    fused = True
+     slow = getattr(cls, "slow_forward", None) or getattr(cls, "torch_forward", None)
+     cuda_forward = getattr(cls, "cuda_kernels_forward", None)
+     if callable(cuda_forward) and callable(slow):
+@@ -461,10 +471,12 @@ def _patch_class(cls):
+         legacy = True
+     else:
+         # transformers 5: one forward whose fused branch short-circuits unless the kernel returns None.
+-        if not _calls_fused(forward):
++        # FalconMambaMixer (5.25+) and JambaMambaMixer call no fused kernel but read dt_proj.weight raw.
++        fused = _calls_fused(forward)
++        if not fused and not _reads_raw_weight(forward):
+             return False
+         legacy = False
+-    if not _gate_module_fns(cls) and not legacy:
++    if not legacy and fused and not _gate_module_fns(cls):
+         return False
+     called = _leaves_called(slow if legacy else forward)
+ 
+@@ -503,9 +515,11 @@ def _patch_class(cls):
+             finally:
+                 while len(raw) > depth:
+                     raw.pop()
+-        names = _gate_module_fns(cls)
++        names = _gate_module_fns(cls) if fused else []
+         modules = {leaf: self._modules[leaf] for leaf in leaves}
+-        weights = {leaf: _merged_weight(modules[leaf]) for leaf in leaves} if names else {}
++        weights = (
++            {leaf: _merged_weight(modules[leaf]) for leaf in leaves} if (names or not fused) else {}
++        )
+         fused_cover = [leaf for leaf in leaves if weights.get(leaf) is not None]
+         use_slow = sum(leaf in called for leaf in leaves) > len(fused_cover)
+         merged = []
+diff --git a/unsloth/models/_rope_scaling.py b/unsloth/models/_rope_scaling.py
+new file mode 100644
+index 0000000000..d93b98a8b3
+--- /dev/null
++++ b/unsloth/models/_rope_scaling.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""RoPE scaling decisions shared by the GPU loaders and the CPU route (loaded by file there, so no torch or
++GPU-stack imports here)."""
++
++__all__ = [
++    "load_rope_overrides",
++]
++
++
++def _get_rope_theta(config, default = 10000.0):
++    """Get rope_theta from config, handling both transformers 4.x and 5.x."""
++    try:
++        return config.rope_theta
++    except (AttributeError, KeyError):
++        pass
++    rp = getattr(config, "rope_parameters", None)
++    if isinstance(rp, dict):
++        return rp.get("rope_theta", default)
++    return default
++
++
++def _rope_scaling_as_dict(rope_scaling):
++    """Normalize config.rope_scaling (dict or config object) to a dict; {} on failure."""
++    if isinstance(rope_scaling, dict):
++        return rope_scaling
++    for converter in ("to_dict", "dict"):
++        fn = getattr(rope_scaling, converter, None)
++        if callable(fn):
++            try:
++                d = fn()
++                if isinstance(d, dict):
++                    return d
++            except Exception:
++                pass
++    try:
++        return {k: v for k, v in vars(rope_scaling).items() if not k.startswith("_")}
++    except TypeError:
++        return {}
++
++
++def _user_rope_scaling(config, rope_scaling):
++    """The caller's rope_scaling as a dict. On transformers v5 it carries the config's rope_theta:
++    assigning rope_scaling there replaces all of rope_parameters, base included."""
++    scaling = dict(_rope_scaling_as_dict(rope_scaling))
++    if "rope_type" not in scaling and "type" in scaling:
++        scaling["rope_type"] = scaling["type"]
++    # Pin YaRN's pretraining window to the checkpoint's, before max_position_embeddings is widened.
++    if scaling.get("rope_type") == "yarn" and "original_max_position_embeddings" not in scaling:
++        existing = _rope_scaling_as_dict(
++            getattr(config, "rope_scaling", None) or getattr(config, "rope_parameters", None) or {}
++        )
++        scaling["original_max_position_embeddings"] = (
++            existing.get("original_max_position_embeddings") or config.max_position_embeddings
++        )
++    if isinstance(getattr(config, "rope_parameters", None), dict) and "rope_theta" not in scaling:
++        scaling["rope_theta"] = _get_rope_theta(config)
++    return scaling
++
++
++def _extended_rope_scaling(config, factor):
++    """RoPE scaling to extend a model past its native window. Keeps native llama3 as-is
++    (linear extension is far worse for long context); everything else gets linear. Returns
++    (scaling_or_None, type): None keeps llama3. The linear dict carries rope_theta so
++    transformers v5 (which stores it under rope_parameters) keeps the real base, not 10000.
++    Only llama3 is preserved because patch_llama_rope_scaling can only rebuild linear/llama3/
++    longrope and its longrope branch needs a top-level original_max_position_embeddings."""
++    existing = _rope_scaling_as_dict(
++        getattr(config, "rope_scaling", None) or getattr(config, "rope_parameters", None) or {}
++    )
++    existing_type = existing.get("rope_type") or existing.get("type")
++    if existing_type == "llama3":
++        return None, existing_type
++    if existing_type == "linear":
++        native = float(existing.get("factor") or 1.0)
++        window = config.max_position_embeddings
++        trained = max(window, getattr(config, "max_sequence_length", None) or 0)
++        # LongLoRA / lmsys keep the unscaled window; deepseek-coder's is already scaled.
++        if window / native < 2048:
++            trained = max(trained, window * native)
++        factor = max(native, native * factor * window / trained)
++    return {
++        "type": "linear",
++        "factor": factor,
++        "rope_theta": _get_rope_theta(config),
++    }, existing_type
++
++
++def _uses_rope(config):
++    """RoPE configs carry rope_theta (transformers 4) or rope_parameters (5); GPT-2 / OPT / Bloom have neither."""
++    if isinstance(getattr(config, "rope_parameters", None), dict):
++        return True
++    try:
++        return getattr(config, "rope_theta", None) is not None
++    except Exception:
++        return False
++
++
++# FastLanguageModel sends these to FastLlamaModel, the only GPU loader that extends RoPE past the window; the
++# rest (FastModel) keep it, and linear scaling would break their own RoPE (longrope, mrope, per-layer-type).
++_EXTENDED_ROPE_MODEL_TYPES = frozenset(("llama", "mistral", "gemma", "gemma2", "qwen2", "qwen3"))
++
++
++def _per_layer_type_rope(config):
++    """transformers 5 keys rope_parameters by layer type for Gemma 3 style models; a flat rope_scaling would drop that."""
++    rp = getattr(config, "rope_parameters", None)
++    return isinstance(rp, dict) and any(isinstance(v, dict) for v in rp.values())
++
++
++def load_rope_overrides(config, rope_scaling, max_seq_length):
++    """from_pretrained overrides the GPU loader gives a RoPE model for (rope_scaling, max_seq_length).
++
++    A caller's rope_scaling goes through _user_rope_scaling (rope_type from a legacy "type", the config's
++    rope_theta on transformers 5, YaRN's pretraining window). Without one, a max_seq_length past the
++    checkpoint's window gets _extended_rope_scaling's linear factor (native llama3 is kept), and
++    max_position_embeddings widens to max_seq_length, for the FastLlamaModel family only. Per-layer-type
++    configs keep the caller's rope_scaling unchanged. The automatic dict is normalized too: transformers'
++    own rotary classes read rope_parameters["rope_type"], which a bare "type" does not set on v5."""
++    overrides = {}
++    if rope_scaling is not None and not _per_layer_type_rope(config):
++        overrides["rope_scaling"] = _user_rope_scaling(config, rope_scaling)
++    native = getattr(config, "max_position_embeddings", None)
++    if (
++        getattr(config, "model_type", None) not in _EXTENDED_ROPE_MODEL_TYPES
++        or not _uses_rope(config)
++        or not isinstance(native, int)
++        or isinstance(native, bool)
++        or native <= 0
++        or not isinstance(max_seq_length, int)
++        or max_seq_length <= native
++    ):
++        return overrides
++    if rope_scaling is None:
++        scaling, _ = _extended_rope_scaling(config, max_seq_length / native)
++        if scaling is not None:
++            overrides["rope_scaling"] = _user_rope_scaling(config, scaling)
++    overrides["max_position_embeddings"] = max_seq_length
++    return overrides
+diff --git a/unsloth/models/fsdp2_native.py b/unsloth/models/fsdp2_native.py
+index 94fdca8926..9fffe44ebd 100644
+--- a/unsloth/models/fsdp2_native.py
++++ b/unsloth/models/fsdp2_native.py
+@@ -5852,10 +5852,7 @@ def _unstepped_optimizer_params(root, optimizer, state):
+     return unstepped
+ 
+ 
+-# Sharded (torch.distributed.checkpoint) resume. The optimizer directory is opt-in
+-# (UNSLOTH_FSDP2_DCP_OPTIM=1): only a native FSDP2 run can read it back, while the full optimizer.pt
+-# also loads into a plain (single GPU) Trainer resume, which would silently skip a directory it does
+-# not know. Every resume reads both formats, whichever the checkpoint holds.
++# Sharded (torch.distributed.checkpoint) optimizer directory, opt-in via UNSLOTH_FSDP2_DCP_OPTIM=1.
+ _OPTIMIZER_DCP_DIR = "optimizer_dcp"
+ 
+ 
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index c51c37aade..d9ecdb7748 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -2614,82 +2614,12 @@ def PeftModel_fast_forward(
+         )
+ 
+ 
+-def _get_rope_theta(config, default = 10000.0):
+-    """Get rope_theta from config, handling both transformers 4.x and 5.x."""
+-    try:
+-        return config.rope_theta
+-    except (AttributeError, KeyError):
+-        pass
+-    rp = getattr(config, "rope_parameters", None)
+-    if isinstance(rp, dict):
+-        return rp.get("rope_theta", default)
+-    return default
+-
+-
+-def _rope_scaling_as_dict(rope_scaling):
+-    """Normalize config.rope_scaling (dict or config object) to a dict; {} on failure."""
+-    if isinstance(rope_scaling, dict):
+-        return rope_scaling
+-    for converter in ("to_dict", "dict"):
+-        fn = getattr(rope_scaling, converter, None)
+-        if callable(fn):
+-            try:
+-                d = fn()
+-                if isinstance(d, dict):
+-                    return d
+-            except Exception:
+-                pass
+-    try:
+-        return {k: v for k, v in vars(rope_scaling).items() if not k.startswith("_")}
+-    except TypeError:
+-        return {}
+-
+-
+-def _user_rope_scaling(config, rope_scaling):
+-    """The caller's rope_scaling as a dict. On transformers v5 it carries the config's rope_theta:
+-    assigning rope_scaling there replaces all of rope_parameters, base included."""
+-    scaling = dict(_rope_scaling_as_dict(rope_scaling))
+-    if "rope_type" not in scaling and "type" in scaling:
+-        scaling["rope_type"] = scaling["type"]
+-    # Pin YaRN's pretraining window to the checkpoint's, before max_position_embeddings is widened.
+-    if scaling.get("rope_type") == "yarn" and "original_max_position_embeddings" not in scaling:
+-        existing = _rope_scaling_as_dict(
+-            getattr(config, "rope_scaling", None) or getattr(config, "rope_parameters", None) or {}
+-        )
+-        scaling["original_max_position_embeddings"] = (
+-            existing.get("original_max_position_embeddings") or config.max_position_embeddings
+-        )
+-    if isinstance(getattr(config, "rope_parameters", None), dict) and "rope_theta" not in scaling:
+-        scaling["rope_theta"] = _get_rope_theta(config)
+-    return scaling
+-
+-
+-def _extended_rope_scaling(config, factor):
+-    """RoPE scaling to extend a model past its native window. Keeps native llama3 as-is
+-    (linear extension is far worse for long context); everything else gets linear. Returns
+-    (scaling_or_None, type): None keeps llama3. The linear dict carries rope_theta so
+-    transformers v5 (which stores it under rope_parameters) keeps the real base, not 10000.
+-    Only llama3 is preserved because patch_llama_rope_scaling can only rebuild linear/llama3/
+-    longrope and its longrope branch needs a top-level original_max_position_embeddings."""
+-    existing = _rope_scaling_as_dict(
+-        getattr(config, "rope_scaling", None) or getattr(config, "rope_parameters", None) or {}
+-    )
+-    existing_type = existing.get("rope_type") or existing.get("type")
+-    if existing_type == "llama3":
+-        return None, existing_type
+-    if existing_type == "linear":
+-        native = float(existing.get("factor") or 1.0)
+-        window = config.max_position_embeddings
+-        trained = max(window, getattr(config, "max_sequence_length", None) or 0)
+-        # LongLoRA / lmsys keep the unscaled window; deepseek-coder's is already scaled.
+-        if window / native < 2048:
+-            trained = max(trained, window * native)
+-        factor = max(native, native * factor * window / trained)
+-    return {
+-        "type": "linear",
+-        "factor": factor,
+-        "rope_theta": _get_rope_theta(config),
+-    }, existing_type
++from ._rope_scaling import (
++    _get_rope_theta,
++    _rope_scaling_as_dict,
++    _user_rope_scaling,
++    _extended_rope_scaling,
++)
+ 
+ 
+ def _llama3_inv_freq_from_config(
+diff --git a/unsloth/models/portable_resume.py b/unsloth/models/portable_resume.py
+index 32b8290fcc..5e92b8729d 100644
+--- a/unsloth/models/portable_resume.py
++++ b/unsloth/models/portable_resume.py
+@@ -1864,6 +1864,68 @@ def _adam_backend_switch(inner, state_dict):
+     )
+ 
+ 
++def _resume_full_dcp(trainer, inner, directory):
++    """Read a trusted native FSDP2 Adam checkpoint into whole parameters."""
++    from .fsdp2_native import _SCHEDULER_NAME, _dcp_dir_gaps, _resume_torch_load
++
++    # Never switch a weights-only Trainer load here just because a directory exists.
++    if os.environ.get("UNSLOTH_FSDP2_DCP_TO_FULL") != "1":
++        raise RuntimeError(
++            f"Unsloth: {directory} is a sharded FSDP2 optimizer. Resume under native FSDP2, "
++            "or, for a trusted Adam checkpoint only, set UNSLOTH_FSDP2_DCP_TO_FULL=1. "
++            "This unpickles DCP data and needs RAM for the full optimizer on each process."
++        )
++    if type(inner) not in (torch.optim.Adam, torch.optim.AdamW):
++        raise RuntimeError("Unsloth: DCP to full resume requires torch Adam or AdamW.")
++    scheduler = os.path.join(os.path.dirname(directory), _SCHEDULER_NAME)
++    if trainer.lr_scheduler is None or not os.path.isfile(scheduler):
++        raise RuntimeError(f"Unsloth: DCP to full resume needs a scheduler and {scheduler}.")
++    gaps = _dcp_dir_gaps(directory)
++    if gaps:
++        raise RuntimeError(f"Unsloth: incomplete optimizer checkpoint {directory}: {gaps[0]}")
++    # In-memory core of dcp_to_torch_save: no second full file, no collectives (DDP ranks need all moments).
++    try:
++        from torch.distributed.checkpoint import FileSystemReader
++        from torch.distributed.checkpoint.default_planner import _EmptyStateDictLoadPlanner
++        from torch.distributed.checkpoint.state_dict_loader import _load_state_dict
++    except ImportError as exc:
++        raise RuntimeError(
++            "Unsloth: this torch lacks the full DCP reader. Resume under native FSDP2."
++        ) from exc
++    saved = {}
++    with torch.device("cpu"):
++        _load_state_dict(
++            saved,
++            storage_reader = FileSystemReader(directory),
++            planner = _EmptyStateDictLoadPlanner(),
++            no_dist = True,
++        )
++    # Packed states need layout-specific decoding; their codes are not moments.
++    required = {"step", "exp_avg", "exp_avg_sq"}
++    allowed = required | {"max_exp_avg_sq"}
++    dense = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
++    if (
++        not _is_named(saved)
++        or not saved.get("state")
++        or any(
++            not isinstance(entry, dict)
++            or not required <= entry.keys() <= allowed
++            or any(
++                not torch.is_tensor(v) or v.dtype not in dense
++                for k, v in entry.items()
++                if k != "step"
++            )
++            for entry in saved["state"].values()
++        )
++    ):
++        raise RuntimeError(
++            "Unsloth: DCP to full resume needs named, dense Adam moments. Resume under native FSDP2."
++        )
++    state = _resume_torch_load(scheduler, map_location = "cpu")
++    _load_named(trainer.model, inner, saved)
++    trainer.lr_scheduler.load_state_dict(remap_scheduler_state(trainer.optimizer, state))
++
++
+ def install_portable_resume(trainer):
+     """After Trainer.__init__ (models/_utils.py), for a model this process holds whole (one GPU, DDP): a
+     name-keyed optimizer.pt (a tensor / pipeline / expert parallel or native FSDP2 checkpoint) is loaded by
+@@ -1894,6 +1956,14 @@ def install_portable_resume(trainer):
+                 "optimizer state only resumes on the layout it was saved on."
+             )
+         inner = _inner(trainer.optimizer)
++        if not has_opt:
++            from .fsdp2_native import _OPTIMIZER_DCP_DIR, _resolve_dcp_dir
++
++            directory = os.path.join(checkpoint, _OPTIMIZER_DCP_DIR)
++            # As native FSDP2: a save stopped mid-swap leaves only a complete sibling copy.
++            resolved = _resolve_dcp_dir(directory)
++            if resolved is not None or os.path.lexists(directory):
++                return _resume_full_dcp(trainer, inner, resolved or directory)
+         own = inner.__dict__.get("load_state_dict")
+ 
+         def load(state_dict, *a, **k):
+diff --git a/unsloth/models/rl.py b/unsloth/models/rl.py
+index 20ac171ee3..88a0641ea8 100644
+--- a/unsloth/models/rl.py
++++ b/unsloth/models/rl.py
+@@ -5003,6 +5003,37 @@ _RL_REF_ADAPTER_HEADER = re.compile(
+ )
+ 
+ 
++# TRL main (#8945) spells the GRPO / RLOO owner over several lines: `if (`, `is_peft_model(model)`, `and ...`, `):`.
++_RL_REF_ADAPTER_MULTILINE_HEADER = re.compile(
++    r"^(?:el)?if\s*\((?:is_peft_available\(\)\s+and\s+)?is_peft_model\(model\)(?:\s+and\s+.*)?\)\s*:$"
++)
++
++
++def _is_rl_ref_adapter_multiline_header(lines, close, indent):
++    """True if lines[close] is the `):` ending an `if (` / `elif (` condition that _RL_REF_ADAPTER_MULTILINE_HEADER owns."""
++    if not re.match(r"^\)\s*:\s*(?:#.*)?$", lines[close].strip()):
++        return False
++    for k in range(close - 1, -1, -1):
++        line = lines[k]
++        if (
++            line.strip()
++            and not line.lstrip().startswith("#")
++            and len(line) - len(line.lstrip()) <= indent
++        ):
++            if len(line) - len(line.lstrip()) < indent or not re.match(
++                r"^(?:el)?if\s*\(\s*(?:#.*)?$", line.strip()
++            ):
++                return False
++            condition = " ".join(
++                x.split("#")[0].strip() for x in lines[k : close + 1] if x.split("#")[0].strip()
++            )
++            condition = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", condition))
++            return "ref_model" not in condition and bool(
++                _RL_REF_ADAPTER_MULTILINE_HEADER.match(condition)
++            )
++    return False
++
++
+ def _skip_rl_ref_adapter(init):
+     """Disable the frozen "ref" adapter copy (vLLM's LoRA sync rejects its weights; the base model is the reference).
+     The header stays and its body goes under `if False:`, so an elif / else chain keeps its meaning."""
+@@ -5019,7 +5050,9 @@ def _skip_rl_ref_adapter(init):
+             if indent >= depth:
+                 continue
+             depth = indent
+-            if _RL_REF_ADAPTER_HEADER.match(above):
++            if _RL_REF_ADAPTER_HEADER.match(above) or _is_rl_ref_adapter_multiline_header(
++                lines, j, indent
++            ):
+                 end = j + 1
+                 while end < len(lines) and (
+                     not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > indent
+@@ -5034,7 +5067,11 @@ def _skip_rl_ref_adapter(init):
+                     + "if False:  # Unsloth: no frozen ref adapter, the base model is the reference"
+                 ] + [("    " + x) if x.strip() else x for x in body]
+                 break
+-            if above.lstrip().startswith(("if ", "elif ", "def ")) or indent == 0:
++            if (
++                above.lstrip().startswith(("if ", "elif ", "def "))
++                or re.match(r"^\)\s*(?:->.*)?:\s*(?:#.*)?$", above.strip())
++                or indent == 0
++            ):
+                 break  # another condition owns it (DPO's ref_model is None, ...): leave it
+         else:
+             continue
+diff --git a/unsloth/models/rl_replacements.py b/unsloth/models/rl_replacements.py
+index 388af7bb5f..3fea295f57 100644
+--- a/unsloth/models/rl_replacements.py
++++ b/unsloth/models/rl_replacements.py
+@@ -1036,6 +1036,77 @@ def _unsloth_dpo_reference_loadable(
+     return True
+ 
+ 
++def _unsloth_sync_reference_rope(model, ref):
++    """Share the policy's rotary modules and RoPE config: TRL's reload drops them; state dicts never carry inv_freq."""
++    while hasattr(model, "_orig_mod"):
++        model = model._orig_mod
++    while hasattr(ref, "_orig_mod"):
++        ref = ref._orig_mod
++
++    def frequencies(module):
++        return {
++            k: v
++            for k, v in getattr(module, "_buffers", {}).items()
++            if "inv_freq" in k and v is not None
++        }
++
++    pairs, differs = [], False
++    for name, module in model.named_modules(remove_duplicate = False):
++        source = frequencies(module)
++        if not source or not name or next(module.parameters(), None) is not None:
++            continue
++        try:
++            target = ref.get_submodule(name)
++        except AttributeError:
++            continue
++        current = frequencies(target)
++        if not current or target is module:
++            continue
++        pairs.append(name)
++        differs = (
++            differs
++            or type(module) is not type(target)
++            or source.keys() != current.keys()
++            or any(
++                v.shape != current[k].shape
++                or not torch.equal(v.detach().cpu(), current[k].detach().cpu())
++                for k, v in source.items()
++            )
++        )
++    configs = [(getattr(model, "config", None), getattr(ref, "config", None))]
++    if all(hasattr(c, "get_text_config") for c in configs[0]):
++        text = (configs[0][0].get_text_config(), configs[0][1].get_text_config())
++        if text[0] is not configs[0][0]:
++            configs.append(text)
++    fields = (
++        "rope_parameters",
++        "rope_scaling",
++        "rope_theta",
++        "max_position_embeddings",
++        "original_max_position_embeddings",
++    )
++    changes = [
++        (dst, field, getattr(src, field))
++        for src, dst in configs
++        if src is not None and dst is not None
++        for field in fields
++        if hasattr(src, field) and repr(getattr(src, field)) != repr(getattr(dst, field, None))
++    ]
++    if not pairs or not (differs or changes):
++        return False
++    import copy
++
++    for name in pairs:
++        parent, _, child = name.rpartition(".")
++        setattr(ref.get_submodule(parent) if parent else ref, child, model.get_submodule(name))
++    for dst, field, value in changes:
++        try:
++            setattr(dst, field, copy.deepcopy(value))
++        except Exception:
++            pass
++    return True
++
++
+ def _unsloth_dpo_copy_policy_into_reference(
+     ref_model,
+     policy_sd,
+@@ -1174,6 +1245,7 @@ def dpo_trainer_reference_snapshot(function_name, function):
+         + textwrap.indent(
+             "from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled\n"
+             "if _unsloth_dpo_model_is_instance and not is_deepspeed_zero3_enabled():\n"
++            "    _unsloth_sync_reference_rope(self.model, self.ref_model)\n"
+             # Unbound calls: rl.py strips every literal `.state_dict()` (legacy vLLM weight loads).
+             "    _unsloth_policy_sd = torch.nn.Module.state_dict(self.model)\n"
+             "    _unsloth_resize_reference_vocab(self.model, self.ref_model, _unsloth_policy_sd, torch.nn.Module.state_dict(self.ref_model))\n"
+@@ -1203,6 +1275,7 @@ def dpo_trainer_reference_snapshot(function_name, function):
+ for _preference_trainer in ("dpo_trainer", "kto_trainer", "grpo_trainer", "rloo_trainer"):
+     RL_FUNCTIONS[_preference_trainer].append(dpo_trainer_reference_snapshot)
+     RL_PRE_ITEMS[_preference_trainer].append(inspect.getsource(_unsloth_dpo_reference_loadable))
++    RL_PRE_ITEMS[_preference_trainer].append(inspect.getsource(_unsloth_sync_reference_rope))
+     RL_PRE_ITEMS[_preference_trainer].append(
+         inspect.getsource(_unsloth_dpo_copy_policy_into_reference)
+     )
+diff --git a/unsloth/optimizers/muon.py b/unsloth/optimizers/muon.py
+index 617e8a5a08..3199a138b6 100644
+--- a/unsloth/optimizers/muon.py
++++ b/unsloth/optimizers/muon.py
+@@ -1384,6 +1384,71 @@ def gdn_blocks_for(model):
+     return blocks
+ 
+ 
++_PACKED_QKV_CLASSES = ("MptAttention", "DbrxAttention", "GPTBigCodeAttention", "GPT2Attention")
++
++
++def _class_in(module, names):
++    return next((c.__name__ for c in type(module).__mro__ if c.__name__ in names), None)
++
++
++_SPLIT_PACKED_ENV = "UNSLOTH_MUON_SPLIT_PACKED"
++
++
++def _split_packed_on():
++    # Opt-in: square blocks lose the cheaper Gram Newton-Schulz (T4 whole-step: MPT/GPT-2 +3.5-4%, DBRX +15%).
++    return os.environ.get(_SPLIT_PACKED_ENV, "0").strip().lower() in _TRUE_VALUES + ("on",)
++
++
++def packed_blocks_for(model):
++    """Skips multi-head GPTBigCode (interleaved q/k/v); not in fused_blocks_for, which the 8-bit default reads."""
++    blocks = {}
++    if not _split_packed_on():
++        return blocks
++    for module in model.modules():
++        if _class_in(module, ("DbrxExpertGLU",)):
++            count = getattr(module, "moe_num_experts", None)
++            width = getattr(module, "ffn_hidden_size", None)
++            hidden = getattr(module, "hidden_size", None)
++            if not all(type(n) is int and n > 0 for n in (count, width, hidden)) or count < 2:
++                continue
++            for attr in ("w1", "v1", "w2"):
++                weight = _weight_of(module, attr)
++                if (
++                    weight is not None
++                    and weight.requires_grad
++                    and weight.shape == (count * width, hidden)
++                ):
++                    blocks[id(weight)] = (0, _row_blocks((width,) * count))
++            continue
++        kind = _class_in(module, _PACKED_QKV_CLASSES)
++        if kind is None or getattr(module, "is_cross_attention", False):
++            continue
++        axis = 0
++        if kind == "GPT2Attention":
++            axis, weight = 1, _weight_of(module, "c_attn")
++            q = kv = getattr(module, "split_size", None)
++        elif kind == "GPTBigCodeAttention":
++            if not getattr(module, "multi_query", False):
++                continue
++            weight = _weight_of(module, "c_attn")
++            q, kv = getattr(module, "embed_dim", None), getattr(module, "kv_dim", None)
++        else:
++            weight = _weight_of(module, "Wqkv")
++            q = kv = getattr(module, "hidden_size", None)
++            if kind == "DbrxAttention":
++                heads, dim = (
++                    getattr(module, "num_key_value_heads", None),
++                    getattr(module, "head_dim", None),
++                )
++                kv = heads * dim if type(heads) is int and type(dim) is int else None
++        if weight is None or not weight.requires_grad or weight.ndim != 2:
++            continue
++        if type(q) is int and type(kv) is int and min(q, kv) > 0:
++            if weight.shape[axis] == q + 2 * kv and weight.shape[1 - axis] == q:
++                blocks[id(weight)] = (axis, _row_blocks((q, kv, kv)))
++    return blocks
++
++
+ def _block_views(t, spec):
+     axis, slices = spec
+     index = [slice(None)] * t.ndim
+@@ -4233,7 +4298,11 @@ def get_muon_cls_and_kwargs(args, model):
+         "adamw_eps": args.adam_epsilon,
+         "adamw_param_ids": adamw_param_ids_for(model),
+         "require_muon": True,
+-        "fused_blocks": {**fused_blocks_for(model), **gdn_blocks_for(model)},
++        "fused_blocks": {
++            **fused_blocks_for(model),
++            **gdn_blocks_for(model),
++            **packed_blocks_for(model),
++        },
+     }
+     kwargs.update(_parse_optim_args(getattr(args, "optim_args", None)))
+     if "momentum_8bit" not in kwargs and default_momentum_8bit(args, model):
