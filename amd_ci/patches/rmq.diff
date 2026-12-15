@@ -814,7 +814,7 @@ index 5f9b8dbf8a..22c315aa82 100644
              transformer.compile_repeated_blocks(**dit_kwargs)
              from .diffusion_tp2 import stages_uncompiled
 diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
-index 6bd224f6e5..97fd6b0afc 100644
+index 6bd224f6e5..af51c41a9a 100644
 --- a/studio/backend/core/inference/video_minimax_h3_attn.py
 +++ b/studio/backend/core/inference/video_minimax_h3_attn.py
 @@ -22,6 +22,7 @@ from .rocm_bf16 import is_rocm_torch
@@ -892,7 +892,7 @@ index 6bd224f6e5..97fd6b0afc 100644
      from torch import nn
  
      # never a wrapper: an unpadded token refiner (PadToMinM) hits _int_mm's M > 16 assert on a short compiled prompt
-@@ -1136,11 +1177,17 @@ def _self_check(parts: tuple, fused: Any) -> bool:
+@@ -1136,19 +1177,69 @@ def _self_check(parts: tuple, fused: Any) -> bool:
      """Bit-exact against the three projections on this device."""
      import torch
  
@@ -914,19 +914,67 @@ index 6bd224f6e5..97fd6b0afc 100644
      with torch.no_grad():
          ref = torch.cat([p(x) for p in parts], dim = -1)
          out = fused(x)
-@@ -1148,7 +1195,7 @@ def _self_check(parts: tuple, fused: Any) -> bool:
+     return out.shape == ref.shape and torch.equal(out, ref)
  
  
++def _rdna_staged_check(ref: Any, fused: Any, x: Any) -> bool:
++    """The fused Linear reproduces the three projections' outputs, taken before their codes left the card."""
++    import torch
++
++    with torch.no_grad():
++        return bool(torch.equal(fused(x), ref))
++
++
++def _fuse_rdna_staged(parts: tuple, group: Optional[int]) -> Any:
++    """Fused RDNA W8A8 ``to_qkv`` with no transient: the reference output is taken first, the three projections'
++    int8 codes then wait in host memory (their card buffers released) while the fused buffer is built from them, so
++    the card never holds both copies of a block's Q / K / V. None (projections restored) when not bit-identical."""
++    import torch
++
++    first = parts[0]
++    dev = first.weight_q.device
++    g = torch.Generator(device = dev).manual_seed(0)
++    x = torch.randn(
++        1, 33, int(first.in_features), device = dev, dtype = first.compute_dtype, generator = g
++    )
++    with torch.no_grad():
++        ref = torch.cat([p(x) for p in parts], dim = -1)
++    host = [p.weight_q.detach().to("cpu") for p in parts]
++    for p, h in zip(parts, host):
++        p.weight_q = h
++    _empty_cuda_cache()
++    linear = None
++    try:
++        with torch.no_grad():
++            codes = torch.cat(host, dim = 0).to(dev)
++        linear = _fuse_parts(*parts, group, "rdna_int8", codes = codes)
++        codes = None
++        if not _rdna_staged_check(ref, linear, x):
++            FUSED_QKV_STATS["refused"] += 1
++            raise ValueError("fused output differs from the three projections")
++        return linear
++    except BaseException:
++        linear = codes = None
++        _empty_cuda_cache()
++        for p, h in zip(parts, host):
++            p.weight_q = h.to(dev)
++        raise
++
++
  # engagement census since import
 -FUSED_QKV_STATS = {"int8": 0, "fp8": 0, "refused": 0}
 +FUSED_QKV_STATS = {"int8": 0, "rdna_int8": 0, "fp8": 0, "refused": 0}
  
  
  def _empty_cuda_cache() -> None:
-@@ -1161,10 +1208,45 @@ def _empty_cuda_cache() -> None:
+@@ -1160,11 +1251,49 @@ def _empty_cuda_cache() -> None:
+         pass
  
  
- def _fuse_parts(to_q: Any, to_k: Any, to_v: Any, group: Optional[int], kind: str) -> Any:
+-def _fuse_parts(to_q: Any, to_k: Any, to_v: Any, group: Optional[int], kind: str) -> Any:
++def _fuse_parts(
++    to_q: Any, to_k: Any, to_v: Any, group: Optional[int], kind: str, codes: Any = None
++) -> Any:
 +    import types
 +    import torch
      from torch import nn
@@ -938,7 +986,8 @@ index 6bd224f6e5..97fd6b0afc 100644
 +
 +        parts = (to_q, to_k, to_v)
 +        with torch.no_grad():
-+            codes = torch.cat([p.weight_q.detach() for p in parts], dim = 0)
++            if codes is None:
++                codes = torch.cat([p.weight_q.detach() for p in parts], dim = 0)
 +            scale = torch.cat([p.weight_scale.detach().view(torch.float32) for p in parts], dim = 0)
 +        stand_in = types.SimpleNamespace(
 +            in_features = int(to_q.in_features),
@@ -969,11 +1018,12 @@ index 6bd224f6e5..97fd6b0afc 100644
      if kind == "fp8":
          from . import diffusion_merged_quant_linear as mql
  
-@@ -1197,7 +1279,14 @@ def fuse_h3_qkv_(transformer: Any, logger: Any = None) -> int:
+@@ -1197,8 +1326,22 @@ def fuse_h3_qkv_(transformer: Any, logger: Any = None) -> int:
          if spec is None:
              continue
          to_q, to_k, to_v, group = spec
 -        kind = "int8" if _per_token_int8(getattr(to_q, "weight", None)) else "fp8"
+-        for attempt in (0, 1):
 +        from .diffusion_int8_gemm import rdna_native_rotated
 +
 +        if rdna_native_rotated(to_q):
@@ -982,9 +1032,26 @@ index 6bd224f6e5..97fd6b0afc 100644
 +            kind = "int8"
 +        else:
 +            kind = "fp8"
-         for attempt in (0, 1):
++        if kind == "rdna_int8":
++            try:
++                linear = _fuse_rdna_staged((to_q, to_k, to_v), group)
++            except Exception as exc:  # noqa: BLE001 -- leave this module unfused
++                if logger is not None:
++                    logger.info("video.h3_attn: %s QKV left unfused: %s", kind, exc)
++                continue
++        for attempt in (0, 1) if linear is None else ():
              try:
                  linear = _fuse_parts(to_q, to_k, to_v, group, kind)
+                 break
+@@ -1212,7 +1355,7 @@ def fuse_h3_qkv_(transformer: Any, logger: Any = None) -> int:
+         if linear is None:
+             continue
+         try:
+-            if not _self_check((to_q, to_k, to_v), linear):
++            if kind != "rdna_int8" and not _self_check((to_q, to_k, to_v), linear):
+                 FUSED_QKV_STATS["refused"] += 1
+                 raise ValueError("fused output differs from the three projections")
+         except Exception as exc:  # noqa: BLE001 -- leave this module unfused
 diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_merged_qkv_mlp.py b/studio/backend/tests/test_diffusion_flux3_rdna_merged_qkv_mlp.py
 new file mode 100644
 index 0000000000..2ddae8c21f
@@ -1690,10 +1757,10 @@ index 0000000000..95abd65b70
 +    assert "krea2_rdna_rebuild" in inspect.getsource(diffusion_multigpu)
 diff --git a/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py b/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py
 new file mode 100644
-index 0000000000..479c0d48ca
+index 0000000000..80fac34a52
 --- /dev/null
 +++ b/studio/backend/tests/test_video_minimax_h3_attn_rdna_qkv.py
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,296 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -1897,11 +1964,36 @@ index 0000000000..479c0d48ca
 +    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
 +    _stub_rdna_runtime(monkeypatch)
 +    model = _tiny_rdna_h3(monkeypatch)
-+    monkeypatch.setattr(A, "_self_check", lambda parts, fused: False)
++    attn0 = model.transformer_blocks[0].attn
++    codes = [getattr(attn0, n).weight_q.clone() for n in ("to_q", "to_k", "to_v")]
++    monkeypatch.setattr(A, "_rdna_staged_check", lambda ref, fused, x: False)
 +    before = dict(A.FUSED_QKV_STATS)
 +    assert A.fuse_h3_qkv_(model) == 0
 +    assert A.FUSED_QKV_STATS["refused"] - before["refused"] == 3
-+    assert hasattr(model.transformer_blocks[0].attn, "to_q")
++    assert hasattr(attn0, "to_q") and not attn0.fused_projections
++    # the staged codes went back to the projections intact
++    for n, want in zip(("to_q", "to_k", "to_v"), codes):
++        got = getattr(attn0, n).weight_q
++        assert got.device == want.device and torch.equal(got, want)
++
++
++def test_rdna_native_qkv_releases_the_parts_codes_before_building_the_fused_buffer(monkeypatch):
++    """No transient: when the fused Linear is built, the three projections no longer hold their card buffers."""
++    monkeypatch.delenv(A.FUSED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.FUSED_QKV_RDNA_ENV, raising = False)
++    _stub_rdna_runtime(monkeypatch)
++    model = _tiny_rdna_h3(monkeypatch)
++    seen = []
++    orig = A._fuse_parts
++
++    def spy(to_q, to_k, to_v, group, kind, codes = None):
++        seen.append((codes is not None, [p.weight_q.device.type for p in (to_q, to_k, to_v)]))
++        return orig(to_q, to_k, to_v, group, kind, codes = codes)
++
++    monkeypatch.setattr(A, "_fuse_parts", spy)
++    assert A.fuse_h3_qkv_(model) == 3
++    # on CPU the staging device and the card are the same type; what matters is the pre-built codes path ran
++    assert seen and all(pre_built for pre_built, _ in seen)
 +
 +
 +def test_rdna_native_qkv_helper_recognizes_fused_to_qkv(monkeypatch):
