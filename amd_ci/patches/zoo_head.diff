@@ -1,0 +1,190 @@
+diff --git a/unsloth_zoo/device_type.py b/unsloth_zoo/device_type.py
+index e4eda9887..97497f2ff 100644
+--- a/unsloth_zoo/device_type.py
++++ b/unsloth_zoo/device_type.py
+@@ -238,7 +238,8 @@ pass
+ def is_hip():
+     if _IS_MLX:
+         return False
+-    return bool(getattr(getattr(torch, "version", None), "hip", None))
++    from .rocm_build import is_rocm_torch
++    return is_rocm_torch(torch)
+ pass
+ 
+ 
+@@ -392,13 +393,14 @@ def get_amd_attention_implementation(device = None):
+     # Prefer torch.version.hip: always present in ROCm wheels. rocm-smi
+     # reports the kernel driver version, which can differ from the runtime.
+     try:
+-        _hip_ver = getattr(torch.version, "hip", None)
++        from .rocm_build import rocm_version as _rocm_version
++        _hip_ver = _rocm_version(torch)
+         if _hip_ver is not None:
+             _hip_major = int(str(_hip_ver).split(".")[0])
+             if _hip_major < 7:
+                 return "sdpa"
+         else:
+-            # Fallback for unusual builds without torch.version.hip
++            # Fallback for unusual builds without torch.version.hip or a +rocm version tag
+             rocm_version = _detect_rocm_major_minor()
+             if rocm_version is not None:
+                 if int(rocm_version.split(".")[0]) < 7:
+diff --git a/unsloth_zoo/gradient_checkpointing.py b/unsloth_zoo/gradient_checkpointing.py
+index 9b5bf2636..b3964870e 100644
+--- a/unsloth_zoo/gradient_checkpointing.py
++++ b/unsloth_zoo/gradient_checkpointing.py
+@@ -2618,11 +2618,13 @@ pass
+ 
+ def _fp8_device_capable(device):
+     """CUDA sm89+ (Ada, Hopper, Blackwell) on the operand's own device; never ROCm (its fp8 is fnuz)."""
++    from .rocm_build import is_rocm_torch
++
+     index = device.index if device.index is not None else torch.cuda.current_device()
+     capable = _FP8_CAPABLE.get(index)
+     if capable is None:
+         try:
+-            capable = hasattr(torch, "float8_e4m3fn") and torch.version.hip is None and \
++            capable = hasattr(torch, "float8_e4m3fn") and not is_rocm_torch(torch) and \
+                 torch.cuda.get_device_capability(index) >= (8, 9)
+         except Exception:
+             capable = False
+diff --git a/unsloth_zoo/integrated_device.py b/unsloth_zoo/integrated_device.py
+index ae4d629b8..666a66a90 100644
+--- a/unsloth_zoo/integrated_device.py
++++ b/unsloth_zoo/integrated_device.py
+@@ -146,7 +146,8 @@ KEEP_ON_DEVICE_ENV = "UNSLOTH_GC_KEEP_ON_DEVICE"
+ def _hip_version_at_least(major, minor):
+     try:
+         import torch
+-        parts = str(torch.version.hip or "").split(".")
++        from .rocm_build import rocm_version
++        parts = str(rocm_version(torch) or "").split(".")
+         return (int(parts[0]), int(parts[1])) >= (major, minor)
+     except Exception:
+         return False
+@@ -335,7 +336,8 @@ def _is_hip_build():
+     probe below has to exclude HIP by name rather than by field presence."""
+     try:
+         import torch
+-        return bool(getattr(torch.version, "hip", None))
++        from .rocm_build import is_rocm_torch
++        return is_rocm_torch(torch)
+     except Exception:
+         return False
+ 
+diff --git a/unsloth_zoo/rocm_gemm_ktail.py b/unsloth_zoo/rocm_gemm_ktail.py
+index 22cfb905a..42c54c614 100644
+--- a/unsloth_zoo/rocm_gemm_ktail.py
++++ b/unsloth_zoo/rocm_gemm_ktail.py
+@@ -22,6 +22,8 @@ import os
+ 
+ import torch
+ 
++from .rocm_build import is_rocm_torch
++
+ _KTAIL = 64
+ _MODE = os.environ.get("UNSLOTH_ROCM_GEMM_KTAIL_PAD", "auto").strip().lower()
+ KTAIL_FORCE = _MODE in ("1", "true", "yes", "on")
+@@ -30,7 +32,7 @@ KTAIL_OFF = _MODE in ("0", "false", "no", "off")
+ 
+ def _gfx12_device_indices():
+     """Read once at import: a lazy fill inside a compiled block is a graph break."""
+-    if KTAIL_OFF or torch.version.hip is None:
++    if KTAIL_OFF or not is_rocm_torch(torch):
+         return frozenset()
+     try:
+         count = torch.cuda.device_count()
+diff --git a/unsloth_zoo/rocm_tunableop.py b/unsloth_zoo/rocm_tunableop.py
+index 2deafa384..522ac91f7 100644
+--- a/unsloth_zoo/rocm_tunableop.py
++++ b/unsloth_zoo/rocm_tunableop.py
+@@ -159,23 +159,27 @@ def _finalize(tun, path, tokens):
+ 
+ 
+ def _watch_backward(model, seen):
+-    """False with a hook that flips seen["backward"] on the first gradient of the earliest trainable parameter (the
+-    last computed in backward); True when there is none to watch, so the second training forward finalizes."""
++    """False with hooks that flip seen["backward"] on the first gradient of any trainable parameter (removing every
++    hook at once); True when there is none to watch, so the second training forward finalizes."""
+     try:
+-        param = next(p for p in model.parameters() if getattr(p, "requires_grad", False))
++        params = [p for p in model.parameters() if getattr(p, "requires_grad", False)]
+     except Exception:
+         return True
++    if not params:
++        return True
+     hooks = []
+ 
+     def on_grad(grad):
+         seen["backward"] = True
+-        hooks.pop().remove()
++        while hooks:
++            hooks.pop().remove()
+ 
+-    try:
+-        hooks.append(param.register_hook(on_grad))
+-    except Exception:
+-        return True
+-    return False
++    for param in params:
++        try:
++            hooks.append(param.register_hook(on_grad))
++        except Exception:
++            pass
++    return not hooks
+ 
+ 
+ def install_tunableop(torch_module, model, environ = None):
+diff --git a/unsloth_zoo/triton_fast_launch.py b/unsloth_zoo/triton_fast_launch.py
+index 88c6d4057..dcf328133 100644
+--- a/unsloth_zoo/triton_fast_launch.py
++++ b/unsloth_zoo/triton_fast_launch.py
+@@ -31,6 +31,8 @@ import os
+ 
+ import torch
+ 
++from .rocm_build import is_rocm_torch
++
+ try:
+     import triton
+     HAS_TRITON = True
+@@ -53,7 +55,7 @@ _ENABLED = (
+     HAS_TRITON
+     and _raw_stream is not None
+     and _current_device is not None
+-    and torch.version.hip is None
++    and not is_rocm_torch(torch)
+     and os.environ.get("TRITON_INTERPRET") != "1"
+     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
+     and _launcher_verified()
+diff --git a/unsloth_zoo/triton_kernels_compat.py b/unsloth_zoo/triton_kernels_compat.py
+index f5d7f26f3..b689b0841 100644
+--- a/unsloth_zoo/triton_kernels_compat.py
++++ b/unsloth_zoo/triton_kernels_compat.py
+@@ -27,6 +27,8 @@ import sys
+ 
+ import torch
+ 
++from .rocm_build import is_rocm_torch
++
+ __all__ = [
+     "get_triton_kernels",
+     "get_triton_kernels_backend",
+@@ -395,7 +397,7 @@ def _rocm_arch(device):
+ def _matmul_ogs_device_supported(device):
+     if device.type != "cuda":
+         return False
+-    if torch.version.hip is None:
++    if not is_rocm_torch(torch):
+         return True
+     return _rocm_arch(device) in _ROCM_MATMUL_OGS_ARCHS
+ 
+@@ -432,7 +434,7 @@ _CAPABILITY = {}
+ def _device_capability(device):
+     # Asked on every expert forward (each decode token), so cached per explicit device.
+     device = device if isinstance(device, torch.device) else torch.device(device)
+-    if device.type != "cuda" or torch.version.hip is not None:
++    if device.type != "cuda" or is_rocm_torch(torch):
+         return None
+     capability = _CAPABILITY.get(device.index) if device.index is not None else None
+     if capability is None:
