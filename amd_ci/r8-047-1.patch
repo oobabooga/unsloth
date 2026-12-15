@@ -1,0 +1,169 @@
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -557,7 +557,9 @@
+ # Use a ragged length so timing includes the last partial key tile.
+ _GFX1151_VIDEO_ROWS = 15431
+ GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
+-# {(card index, flash load, native backend): INT8 won}
++# Windows has a different native SDPA and Triton build. Require an explicit trial there.
++GFX1151_WIN_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
++# {(platform, card index, flash load, native backend, block V layout): INT8 won}
+ _GFX1151_VIDEO_RACES: dict = {}
+ 
+ 
+@@ -570,12 +572,14 @@
+ def install_gfx1151_video_auto(
+     transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
+ ) -> int:
+-    """Race only the resident, hosted Linux H3 video blocks. Leave the refiner alone."""
++    """Race only the resident, hosted H3 video blocks. Leave the refiner alone."""
++    import math
+     import sys
+     import torch
+ 
++    windows = sys.platform == "win32" and os.environ.get(GFX1151_WIN_RACE_ENV) == "1"
+     if (
+-        sys.platform != "linux"
++        (sys.platform != "linux" and not windows)
+         or not _enabled(GFX1151_VIDEO_RACE_ENV)
+         or dtype != torch.bfloat16
+         or not is_rocm_torch(torch)
+@@ -617,8 +621,16 @@
+             check = _i8.verdict(dev, dtype, 56, 128, timed = False, impl_only = "triton")
+             if not check.get("ok") or not (check.get("long") or {}).get("ok"):
+                 return 0
+-            # One race per card and incumbent per process: a reload reuses it
+-            key = (index, flash, native)
++            # A reload may have disabled the verified block V layout.
++            route = (index, 128, "triton")
++            if (index, 128) in _i8._BROKEN or route in _i8._LONG_BROKEN:
++                return 0
++            block_v = (
++                _i8.vblk_enabled()
++                and bool(check["long"].get("vblk_equal"))
++                and route not in _i8._VBLK_BROKEN
++            )
++            key = (sys.platform, index, flash, native, block_v)
+             if key not in _GFX1151_VIDEO_RACES:
+                 q, k, v = _i8.probe_inputs(dev, dtype, _GFX1151_VIDEO_ROWS, 56, 128)
+                 arms = {
+@@ -628,9 +640,20 @@
+                 if flash:
+                     arms["flash"] = lambda: _video_dispatch(q, k, v, "flash")
+                 ms = _i8._median_ms(arms)
++                logger.info("video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms)
++                if not all(math.isfinite(ms[name]) and ms[name] > 0 for name in arms):
++                    return 0
++                won = _video_race_won(ms, flash)
++                if windows and won:
++                    # 900 calls after exact start. Require at least 36 s gross on a 20-step clip.
++                    won = all(ms[name] - ms["int8"] >= 40 for name in arms if name != "int8")
++                    if won:
++                        # Check the serving 56-head binary as well as the small numerical probes.
++                        first = arms["int8"]()
++                        won = bool(torch.isfinite(first).all()) and torch.equal(first, arms["int8"]())
++                        del first
+                 del q, k, v, arms
+-                _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
+-                logger.info("video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms)
++                _GFX1151_VIDEO_RACES[key] = won
+             if not _GFX1151_VIDEO_RACES[key]:
+                 return 0
+ 
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -568,7 +568,8 @@
+     assert _equal(_run(model), _run(off)) and not calls
+ 
+ 
+-def test_gfx1151_video_install_is_all_or_none(monkeypatch):
++@pytest.mark.parametrize("platform", ["linux", "win32"])
++def test_gfx1151_video_install_is_all_or_none(monkeypatch, platform):
+     import logging
+     import sys
+     from types import SimpleNamespace
+@@ -581,7 +582,7 @@
+     device = torch.device("cuda:1")
+     for attn in saved:
+         attn.heads, attn.head_dim = 56, 128
+-        attn.processor._attention_backend = "flash"
++        attn.processor._attention_backend = "flash" if platform == "linux" else None
+         for proj in (attn.to_q, attn.to_k, attn.to_v):
+             proj.weight_q = SimpleNamespace(device = device)
+ 
+@@ -594,7 +595,7 @@
+     check = {"ok": True, "long": {"ok": False}, "impl": "triton"}
+     monkeypatch.setattr(I8, "verdict", lambda *a, **kw: check)
+     monkeypatch.setattr(I8, "probe_inputs", lambda *_: (None,) * 3)
+-    times = {"native": 100.0, "flash": 80.0, "int8": 78.0}
++    times = {"native": 100.0 if platform == "linux" else 80.0, "flash": 80.0, "int8": 78.0}
+     monkeypatch.setattr(I8, "_median_ms", lambda arms: {k: times[k] for k in arms})
+     policy = I8.Int8Policy()
+     monkeypatch.setenv(A.STRIDED_ATTN_ENV, "1")
+@@ -607,9 +608,17 @@
+ 
+     installed = []
+ 
++    real_install = I8.install_int8_attention
++
+     def record_install(transformer, *, modules, floor, **kwargs):
+         installed.append((modules, floor()))
+-        return 49 if len(installed) == 1 else 50
++        if len(installed) == 1:
++            return 49
++        with monkeypatch.context() as gpu:
++            gpu.setattr(torch.cuda, "is_available", lambda: True)
++            gpu.setattr(I8, "implementation", lambda *_: "triton")
++            gpu.setattr(I8, "register_route", lambda *_: None)
++            return real_install(transformer, modules = modules, floor = floor, **kwargs)
+ 
+     monkeypatch.setattr(I8, "install_int8_attention", record_install)
+     monkeypatch.setattr(A, "_GFX1151_VIDEO_RACES", {})
+@@ -619,19 +628,41 @@
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "0")
+     assert install() == 0 and not raced  # kill switch
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++    win_env = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
+     monkeypatch.setattr(sys, "platform", "win32")
+-    assert install() == 0 and not raced  # Linux only
+-    monkeypatch.setattr(sys, "platform", "linux")
+-    assert install() == 0  # long check failed
++    monkeypatch.delenv(win_env, raising = False)
+     check["long"]["ok"] = True
+-    assert install() == 0 and not installed  # lost to flash
++    assert install() == 0 and not raced
++    monkeypatch.setenv(win_env, "1")
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "0")
++    assert install() == 0 and not raced
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++    monkeypatch.setattr(sys, "platform", platform)
++    check["long"]["ok"] = False
++    assert install() == 0 and not raced
++    check["long"]["ok"] = True
++    assert install() == 0 and not installed  # lost to the incumbent
+     assert install() == 0 and len(raced) == 1  # the loss is cached per card
+     A._GFX1151_VIDEO_RACES.clear()
+     times["int8"] = 60.0
++    if platform == "win32":
++        assert install() == 0 and not installed  # only 20 ms ahead of native
++        A._GFX1151_VIDEO_RACES.clear()
++        times["native"] = float("inf")
++        assert install() == 0 and not A._GFX1151_VIDEO_RACES
++        times["native"] = 110.0
++        outputs = iter([float("nan"), 1.0, 2.0, 1.0, 1.0])
++        monkeypatch.setattr(I8, "int8_attention", lambda *_: torch.tensor([next(outputs)]))
++        for _ in range(2):  # nonfinite and then nonrepeatable
++            assert install() == 0 and not installed
++            A._GFX1151_VIDEO_RACES.clear()
+     assert install() == 0 and all(m.processor is old for m, old in saved.items())
+     assert install() == 50 and installed == [(list(saved), (check, 15000))] * 2
+     assert A.strided_attention_count(model) == 50
+     assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    assert all(m.processor._attention_backend == old._attention_backend for m, old in saved.items())
++    assert all(m.processor._unsloth_int8_min_tokens == 15000 for m in saved)
++    assert A.install_int8_exact_start(model, _Pipe(), 2) == 50
+ 
+ 
+ def test_video_race_must_beat_both_routes_on_a_flash_load():
