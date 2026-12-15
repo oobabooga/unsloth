@@ -1,0 +1,199 @@
+name: AMD DevLab llama.cpp 619 Vulkan iGPU host buffer
+
+on:
+  push:
+    branches: [amd-devlab-jq-pr619-vk-hostbuf]
+
+permissions: {}
+
+jobs:
+  amd:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 180
+    env:
+      BASE_SHA: ade310008647ae40fd48287d0eab6563c061fc31
+      HEAD_SHA: 2ea630ad2e0be50122709faafef32743b0e6cf39
+      MODEL_REPO: unsloth/Qwen3-30B-A3B-GGUF
+      MODEL_FILE: Qwen3-30B-A3B-UD-Q4_K_XL.gguf
+    steps:
+      - name: Hardware
+        run: |
+          set +e
+          uname -a
+          hostname
+          lscpu | head -20
+          free -h
+          lspci -nn | grep -iE 'vga|display' || true
+          for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename $d)" in *-*) continue;; esac
+            [ -r $d/device/mem_info_gtt_total ] || continue
+            echo "$(basename $d): gtt_total=$(cat $d/device/mem_info_gtt_total) vram_total=$(cat $d/device/mem_info_vram_total 2>/dev/null)"
+          done
+          cat /proc/cmdline
+          ls /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>/dev/null
+          which vulkaninfo glslc cmake ninja || true
+          pkg-config --modversion vulkan || true
+          ls /usr/include/vulkan/vulkan.hpp 2>/dev/null || true
+          ldconfig -p | grep libvulkan || true
+          df -h "$RUNNER_TEMP" /tmp | cat
+
+      - name: Toolchain
+        run: |
+          set -eo pipefail
+          W="$RUNNER_TEMP/w"; mkdir -p $W/{tmp,hf,sdk,logs}
+          echo "W=$W" >> $GITHUB_ENV
+          python3 -m venv $W/venv
+          . $W/venv/bin/activate
+          pip install -q cmake ninja 'huggingface_hub[cli]' hf_transfer
+          echo "$W/venv/bin" >> $GITHUB_PATH
+          if [ -f /usr/include/vulkan/vulkan.hpp ] && command -v glslc >/dev/null; then
+            echo "system Vulkan dev + glslc"
+          else
+            echo "fetching LunarG Vulkan SDK (no sudo for apt)"
+            curl -fsSL -o $W/sdk/vk.tar.xz https://sdk.lunarg.com/sdk/download/latest/linux/vulkan-sdk.tar.xz
+            tar -C $W/sdk -xJf $W/sdk/vk.tar.xz
+            SDK=$(dirname $(dirname $(find $W/sdk -path '*/x86_64/bin/glslc' | head -1)))
+            echo "VULKAN_SDK=$SDK" >> $GITHUB_ENV
+            echo "$SDK/bin" >> $GITHUB_PATH
+            echo "SDK at $SDK"
+            ldconfig -p | grep -q 'libvulkan.so.1 ' || echo "LD_LIBRARY_PATH=$SDK/lib" >> $GITHUB_ENV
+          fi
+
+      - name: Vulkan device
+        run: |
+          set +e
+          vulkaninfo --summary 2>&1 | tee $W/logs/vulkaninfo.txt | sed -n '/Devices:/,$p'
+          grep -E 'deviceName|deviceType|driverName|driverInfo' $W/logs/vulkaninfo.txt
+
+      - name: Model download (background) + build base and head
+        run: |
+          set -eo pipefail
+          export HF_HOME=$W/hf TMPDIR=$W/tmp
+          echo "HF_ENDPOINT=${HF_ENDPOINT:-unset}"
+          ( hf download "$MODEL_REPO" "$MODEL_FILE" --local-dir $W/model > $W/logs/download.log 2>&1; echo "dl exit $?" >> $W/logs/download.log ) &
+          DLPID=$!
+          build() {
+            local name=$1 url=$2 sha=$3
+            git init -q $W/$name && cd $W/$name
+            git fetch -q --depth 1 "$url" "$sha" && git checkout -q FETCH_HEAD
+            echo "$name at $(git rev-parse HEAD)"
+            cmake -B build -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF > $W/logs/cmake-$name.log 2>&1 || { tail -50 $W/logs/cmake-$name.log; exit 1; }
+            cmake --build build -j $(nproc) --target llama-bench llama-batched-bench llama-completion > $W/logs/build-$name.log 2>&1 || { tail -80 $W/logs/build-$name.log; exit 1; }
+            ls -la build/bin
+          }
+          time build base https://github.com/unslothai/llama.cpp.git $BASE_SHA
+          time build head https://github.com/LeoBorcherding/llama.cpp.git $HEAD_SHA
+          wait $DLPID
+          cat $W/logs/download.log | tail -5
+          ls -la $W/model
+          $W/head/build/bin/llama-completion --list-devices 2>&1 | tail -5
+
+      - name: Loads (A base, B head auto, C head on, D head env on)
+        run: |
+          set +e
+          M=$W/model/$MODEL_FILE
+          GTT=$(for d in /sys/class/drm/card[0-9]*; do case "$(basename $d)" in *-*) continue;; esac; [ -r $d/device/mem_info_gtt_used ] && echo $d/device/mem_info_gtt_used && break; done)
+          echo "GTT=$GTT" >> $GITHUB_ENV
+          echo "sampling $GTT"
+          cat > $W/sample.sh <<'EOF'
+          #!/bin/bash
+          f=$1; out=$2; peak=0
+          while :; do u=$(cat $f); [ "$u" -gt "$peak" ] && { peak=$u; echo $peak > $out; }; sleep 0.5; done
+          EOF
+          chmod +x $W/sample.sh
+          run_load() {
+            local arm=$1; shift
+            local bin=$1; shift
+            local base0=$(cat $GTT)
+            $W/sample.sh $GTT $W/logs/peak-load-$arm.txt & local sp=$!
+            "$@" > $W/logs/load-$arm.out 2> $W/logs/load-$arm.err
+            local rc=$?
+            kill $sp; wait $sp 2>/dev/null
+            local peak=$(cat $W/logs/peak-load-$arm.txt)
+            echo "=== load $arm rc=$rc gtt_before=$base0 gtt_peak=$peak ($(awk -v p=$peak 'BEGIN{printf "%.2f GiB", p/2^30}'))"
+            grep -E 'make_cpu_buft_list|model buffer size|no_host is set' $W/logs/load-$arm.err
+            echo "load $arm $rc $base0 $peak" >> $W/logs/summary-loads.txt
+            sleep 5
+          }
+          CO="-m $M -ngl 99 -cmoe -n 8 -p hi -no-cnv --temp 0"
+          run_load A base $W/base/build/bin/llama-completion $CO
+          run_load B head $W/head/build/bin/llama-completion $CO
+          run_load C head $W/head/build/bin/llama-completion $CO --cpu-host-buffer on
+          run_load D head env LLAMA_ARG_CPU_HOST_BUFFER=on $W/head/build/bin/llama-completion $CO
+          for a in A B C D; do echo "--- $a tail"; tail -3 $W/logs/load-$a.err; done
+
+      - name: Speed, 3 alternating rounds
+        run: |
+          set +e
+          M=$W/model/$MODEL_FILE
+          bench() {
+            local tag=$1; shift
+            local base0=$(cat $GTT)
+            $W/sample.sh $GTT $W/logs/peak-$tag.txt & local sp=$!
+            "$@" > $W/logs/$tag.out 2> $W/logs/$tag.err
+            local rc=$?
+            kill $sp; wait $sp 2>/dev/null
+            echo "=== $tag rc=$rc gtt_before=$base0 gtt_peak=$(cat $W/logs/peak-$tag.txt)"
+            cat $W/logs/$tag.out | grep -v '^$' | tail -6
+            [ $rc -ne 0 ] && tail -20 $W/logs/$tag.err
+            sleep 5
+          }
+          for r in 1 2 3; do
+            bench lb-base-r$r $W/base/build/bin/llama-bench -m $M -ngl 99 -ot "exps=CPU" -p 512 -n 128 -r 3 -o jsonl
+            bench lb-head-r$r $W/head/build/bin/llama-bench -m $M -ngl 99 -ot "exps=CPU" -p 512 -n 128 -r 3 -o jsonl
+            BB="-m $M -ngl 99 -cmoe -c 2048 -npp 512 -ntg 128 -npl 1 --output-format jsonl"
+            bench bb-A-r$r $W/base/build/bin/llama-batched-bench $BB
+            bench bb-B-r$r $W/head/build/bin/llama-batched-bench $BB
+            bench bb-C-r$r $W/head/build/bin/llama-batched-bench $BB --cpu-host-buffer on
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, glob, os, re, statistics as st
+          W = os.environ["W"]; G = 2**30
+          def peak(tag):
+              try: return int(open(f"{W}/logs/peak-{tag}.txt").read())
+              except Exception: return None
+          def fmt(xs):
+              xs = [x for x in xs if x is not None]
+              return f"{st.mean(xs):.1f} [{min(xs):.1f}-{max(xs):.1f}] n={len(xs)}" if xs else "n/a"
+          print("## loads")
+          for a in "ABCD":
+              p = peak(f"load-{a}")
+              lines = []
+              try:
+                  lines = [l.strip() for l in open(f"{W}/logs/load-{a}.err") if re.search("make_cpu_buft_list|model buffer size", l)]
+              except Exception: pass
+              print(f"{a}: peak GTT {p/G:.2f} GiB" if p else f"{a}: peak n/a")
+              for l in lines: print("   ", l)
+          print("## llama-bench (-ot exps=CPU), t/s per rep mean")
+          for arm in ("base", "head"):
+              pp, tg, pk = [], [], []
+              for r in (1, 2, 3):
+                  pk.append(peak(f"lb-{arm}-r{r}"))
+                  try:
+                      for l in open(f"{W}/logs/lb-{arm}-r{r}.out"):
+                          if not l.startswith("{"): continue
+                          d = json.loads(l)
+                          (pp if d["n_prompt"] > 0 else tg).append(d["avg_ts"])
+                  except Exception as e: print(arm, r, e)
+              pk = [x for x in pk if x]
+              print(f"{arm}: pp512 {fmt(pp)} | tg128 {fmt(tg)} | peak GTT {max(pk)/G:.2f} GiB" if pk else f"{arm}: pp512 {fmt(pp)} | tg128 {fmt(tg)}")
+          print("## llama-batched-bench -cmoe")
+          for arm in "ABC":
+              pp, tg, pk = [], [], []
+              for r in (1, 2, 3):
+                  pk.append(peak(f"bb-{arm}-r{r}"))
+                  try:
+                      for l in open(f"{W}/logs/bb-{arm}-r{r}.out"):
+                          if l.startswith("{"):
+                              d = json.loads(l); pp.append(d["speed_pp"]); tg.append(d["speed_tg"])
+                  except Exception as e: print(arm, r, e)
+              pk = [x for x in pk if x]
+              print(f"{arm}: pp512 {fmt(pp)} | tg128 {fmt(tg)} | peak GTT {max(pk)/G:.2f} GiB" if pk else f"{arm}: pp512 {fmt(pp)} | tg128 {fmt(tg)}")
+          EOF
+          tar -C $W -czf $W/logs.tgz logs
+          echo "--- full load stderr for A and B (buffer section)"
+          for a in A B C D; do echo "### $a"; grep -E 'load_tensors|make_cpu_buft_list|llama_context|ggml_vulkan|repack|CPU_REPACK' $W/logs/load-$a.err | head -40; done
