@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_sa.sh: compile-only check of the standalone FA512 pin branch (8d2bbb37329e = ggml-org 88405c1af + pin-1216-hip-fa-wmma512-prefill)
+# build_sa.sh: compile-only check of the standalone FA512 pin branch (4d5bb8275817 = ggml-org 88405c1af + pin-1216-hip-fa-wmma512-prefill)
 # with TheRock 10.3.0a20261128 HIP, GPU_TARGETS gfx1100;gfx1201;gfx1151, targets ggml-hip + test-backend-ops (-j4), then
 # test-backend-ops -o FLASH_ATTN_EXT on the gfx1151 here with GGML_HIP_FA_WMMA_512 unset and =1 (gfx1151 is outside the switch's scope).
 set +e
@@ -7,7 +7,7 @@ W="$AMD_CI_WORK"; J="$GITHUB_WORKSPACE/f3"; I="$W/out"; RR="$W/rocm"; ROCM_VER=1
 mkdir -p "$I" "$RR"; exec > >(tee -a "$I/build.log") 2>&1; t0=$(date +%s)
 echo "runner ${RUNNER_NAME:-?} nproc $(nproc)"
 python3 -m venv "$W/bvenv" && "$W/bvenv/bin/pip" -q install cmake ninja > "$I/pip.log" 2>&1; export PATH="$W/bvenv/bin:$PATH"
-sha256sum "$J/standalone.tar.xz" | tee "$I/src_sha.txt"; grep -q babbb13bf61385aeb4b8bea7bd1b95ad6bda7d8ba0762b4a14bd15a2799916fc "$I/src_sha.txt" || { echo "FATAL: source sha"; exit 1; }
+sha256sum "$J/standalone.tar.xz" | tee "$I/src_sha.txt"; grep -q 27e4549dea630e9c44041efef86bc249e6e8958abace0c587124473e1475264e "$I/src_sha.txt" || { echo "FATAL: source sha"; exit 1; }
 curl -sfL --retry 3 "https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-$ROCM_VER.tar.gz" | tar -xzf - -C "$RR" --strip-components=1
 CL="$RR/llvm/bin"; [ -x "$CL/clang" ] || CL="$RR/lib/llvm/bin"; [ -x "$CL/clang" ] || { echo "FATAL: no clang"; exit 1; }
 BC="$RR/lib/llvm/amdgcn/bitcode"; [ -d "$BC" ] || BC=$(dirname "$(find "$RR" -name ocml.bc | head -1)")
