@@ -504,8 +504,16 @@ def launch(studio_src: Optional[str] = None, python: Optional[str] = None, port:
         _write_shim(home_p, tree_info["python"], Path(tree_info["studio_backend"]), Path(tree_info["tree"]),
                     pythonpath_tree)
         (home_p / "bin" / ".dbench_shim").write_text("1")
-    password = password or os.environ.get("DIFFUSION_BENCH_STUDIO_NEW_PASSWORD") or f"dbench-{secrets.token_urlsafe(12)}"
-    extra_env = {"UNSLOTH_STUDIO_PASSWORD": password, "PYTHONUNBUFFERED": "1", **(env or {})}
+    reused = None
+    try:
+        if (home_p / "auth" / "auth.db").is_file() and (home_p / "dbench_server.json").is_file():
+            reused = json.loads((home_p / "dbench_server.json").read_text()).get("password")
+    except Exception:  # noqa: BLE001
+        reused = None
+    password = password or reused or os.environ.get("DIFFUSION_BENCH_STUDIO_NEW_PASSWORD") or f"dbench-{secrets.token_urlsafe(12)}"
+    extra_env = {"PYTHONUNBUFFERED": "1", **(env or {})}
+    if not reused:
+        extra_env["UNSLOTH_STUDIO_PASSWORD"] = password
     if gpu is not None:
         extra_env.update({"CUDA_VISIBLE_DEVICES": str(gpu), "HIP_VISIBLE_DEVICES": str(gpu)})
     log = C.WS / "logs" / f"dbench_studio_{port}_{time.strftime('%Y%m%d_%H%M%S')}.log"
