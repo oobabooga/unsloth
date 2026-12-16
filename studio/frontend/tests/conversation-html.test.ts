@@ -8,6 +8,7 @@ import {
   buildConversationHtmlDocument,
   markdownToHtml,
 } from "../src/features/chat/utils/conversation-html.ts";
+import { replyModelLabel } from "../src/features/chat/model-switch.ts";
 
 test("renders markdown with role sections", () => {
   const body = buildConversationHtmlBody([
@@ -114,4 +115,35 @@ test("the document is standalone and locks out scripts and remote loads", () => 
   );
   assert.match(doc, /<title>A &lt;\/title&gt;&lt;script&gt;<\/title>/);
   assert.match(doc, /<p>x<\/p>/);
+});
+
+test("each reply names the model that wrote it", () => {
+  const body = buildConversationHtmlBody([
+    {
+      title: "Chat",
+      messages: [
+        { role: "user", content: "Compare" },
+        { role: "assistant", content: "First", model: "Qwen3-8B-GGUF" },
+        { role: "assistant", content: "Second", model: "gpt-5 <pro>" },
+        { role: "assistant", content: "Unrecorded" },
+      ],
+    },
+  ]);
+  assert.match(body, /<h3 class="role">Assistant <span class="response-model">Qwen3-8B-GGUF<\/span><\/h3>/);
+  assert.match(body, /<span class="response-model">gpt-5 &lt;pro&gt;<\/span>/);
+  assert.equal(body.match(/<h3 class="role">Assistant<\/h3>/g)?.length, 1);
+  assert.match(body, /<h3 class="role">User<\/h3>/);
+});
+
+test("a reply is labelled as its details sheet shows it, audio replies by their stamp", () => {
+  const reply = (custom: Record<string, unknown>) => ({ id: "a", role: "assistant", metadata: { custom } });
+  const stamp = { modelId: "unsloth/orpheus-3b-0.1-ft-GGUF", label: "orpheus-3b-0.1-ft" };
+  assert.equal(
+    replyModelLabel(reply({ modelStamp: stamp, responseDetails: { modelId: "x", modelLabel: "Qwen3-8B-GGUF" } })),
+    "Qwen3-8B-GGUF",
+  );
+  assert.equal(replyModelLabel(reply({ responseDetails: { modelId: "x", modelLabel: "", responseModelId: "gpt-5" } })), "gpt-5");
+  assert.equal(replyModelLabel(reply({ modelStamp: stamp })), "orpheus-3b-0.1-ft");
+  assert.equal(replyModelLabel(reply({ modelStamp: { modelId: "unsloth/orpheus-3b-0.1-ft-GGUF" } })), "unsloth/orpheus-3b-0.1-ft-GGUF");
+  assert.equal(replyModelLabel(reply({})), undefined);
 });

@@ -92,6 +92,7 @@ import { zipEntryPaths } from "../utils/export-file-names";
 import { resolveChatInstructions, toolResultModelText } from "../api/chat-adapter";
 import { toolCallReplayArguments } from "../tool-call-arguments";
 import { codexLocalToolRoundId, startsNewCodexToolRound } from "../codex-reasoning";
+import { replyModelLabel } from "../model-switch";
 import {
   settleThreadScopedSettingsForCopy,
   threadScopedDefault,
@@ -656,6 +657,7 @@ async function loadConversationForHtml(
             : messageToMarkdown(rest, format === "pdf" ? "pdf" : "markdown"),
         ),
         images,
+        model: msg.role === "assistant" ? replyModelLabel(msg) : undefined,
       };
     })),
   };
