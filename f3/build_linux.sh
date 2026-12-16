@@ -12,7 +12,7 @@ t0=$(date +%s)
 echo "runner ${RUNNER_NAME:-?} nproc $(nproc)"; for t in cmake ninja git patchelf c++ g++ gcc python3; do echo "$t: $(command -v $t)"; done
 python3 -m venv "$W/bvenv" && "$W/bvenv/bin/pip" -q install cmake ninja patchelf > "$I/pip.log" 2>&1; export PATH="$W/bvenv/bin:$PATH"
 cmake --version | head -1; ninja --version; patchelf --version
-SRC="${F3_SRC:-$J/src_c12.tar.xz}"; SRC_SHA="${F3_SRC_SHA:-e46d338b9e16465809b8f9d05c53f2ed63e768bb654f72605b4d02e4d2c2017c}"  # reusable: another tarball + sha
+SRC="${F3_SRC:-$J/src_c12.tar.xz}"; SRC_SHA="${F3_SRC_SHA:-170a7fcaf75c6cad6698d8765a6c40f362f678f1a71cc9fa966d9e78951192e1}"  # reusable: another tarball + sha
 echo "$(sha256sum "$SRC")" | tee "$I/src_sha.txt"
 grep -q "$SRC_SHA" "$I/src_sha.txt" || { echo "FATAL: source tarball sha"; exit 1; }
 curl -sfL --retry 3 "https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-$ROCM_VER.tar.gz" | tar -xzf - -C "$RR" --strip-components=1
