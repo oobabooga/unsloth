@@ -1,0 +1,132 @@
+name: AMD DevLab llama.cpp 240 shared MTP accuracy
+
+on:
+  push:
+    branches: [amd-devlab-jq-pr240-mtp-kld]
+
+permissions: {}
+
+env:
+  BASE_SHA: 4ac7797857e6dc524e45a568772972a3b21c7ef9   # LeoBorcherding/llama.cpp night-shift-tester/240-base
+  HEAD_SHA: bec385b304731eb94f2c96242e5d653537596811   # night-shift-tester/240 (PR head f9fc9fe0 + FP8/NVFP4 scale fix)
+  REPO: unsloth/Qwen3.8-Flash-Next-GGUF
+  QUANT: UD-IQ1_S
+  MTP_HEAD: MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
+  LONGEST: "131072"
+
+jobs:
+  # accuracy: BASE vs HEAD, MTP off: KLD at 512/8192/32768, needle + base==head greedy identity at 32768 and LONGEST, shared-head load
+  # mtp:      HEAD only, MTP off vs on, greedy, 512 new tokens, 3 prompts at ~500 / 8k / 32k / LONGEST
+  # Two runners in parallel; base and head of any comparison always share one job.
+  pr240:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [accuracy, mtp]
+    steps:
+      - name: Hardware
+        run: |
+          set +e
+          uname -a; hostname; cat /etc/os-release | head -2
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -h
+          lspci -nn | grep -iE 'vga|display' || true
+          for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename $d)" in *-*) continue;; esac
+            [ -r $d/device/mem_info_gtt_total ] || continue
+            echo "$(basename $d): gtt_total=$(cat $d/device/mem_info_gtt_total) vram_total=$(cat $d/device/mem_info_vram_total)"
+          done
+          cat /sys/module/amdgpu/version 2>/dev/null; modinfo amdgpu 2>/dev/null | grep -E '^(version|firmware.*gc_11_5_1)' | head -3
+          cat /proc/cmdline
+          ls -d /opt/rocm* 2>/dev/null; /opt/rocm/bin/hipconfig --version 2>/dev/null
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx1' | head -6
+          df -h "$RUNNER_TEMP" /tmp | cat
+
+      - name: Fetch harness, toolchain, model download (background)
+        run: |
+          set -eo pipefail
+          W="$RUNNER_TEMP/w"; LOGS=$W/logs; mkdir -p $W/{tmp,hf,models,ci} $LOGS
+          echo "W=$W" >> $GITHUB_ENV; echo "LOGS=$LOGS" >> $GITHUB_ENV; echo "TMPDIR=$W/tmp" >> $GITHUB_ENV
+          echo "MODEL=$W/models/$QUANT/Qwen3.8-Flash-Next-$QUANT-00001-of-00003.gguf" >> $GITHUB_ENV
+          for f in build.sh kld.sh greedy.py; do
+            curl -fsSL -o $W/ci/$f "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/ci/$f"
+          done
+          chmod +x $W/ci/*.sh
+          python3 -m venv $W/venv; . $W/venv/bin/activate
+          pip install -q cmake ninja 'huggingface_hub[cli]'
+          echo "HF_ENDPOINT=${HF_ENDPOINT:-unset}"
+          nohup bash -c "HF_HOME=$W/hf hf download $REPO --include '$QUANT/*' '$MTP_HEAD' --local-dir $W/models > $LOGS/download.log 2>&1; echo dl_exit=\$? >> $LOGS/download.log" > /dev/null 2>&1 &
+          curl -fsSL -o $W/wt.zip https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
+          cd $W && python3 -c "import zipfile;zipfile.ZipFile('wt.zip').extractall('.')"
+          cat $W/wikitext-2-raw/wiki.test.raw $W/wikitext-2-raw/wiki.train.raw > $W/wiki.test+train.raw
+          wc -c $W/wikitext-2-raw/wiki.test.raw $W/wiki.test+train.raw
+
+      - name: Build
+        run: $W/ci/build.sh ${BUILDS}
+        env:
+          BUILDS: ${{ matrix.role == 'mtp' && format('head {0}', env.HEAD_SHA) || format('base {0} head {1}', env.BASE_SHA, env.HEAD_SHA) }}
+
+      - name: Wait for model
+        run: |
+          while ! grep -q dl_exit $LOGS/download.log; do sleep 30; done
+          tail -3 $LOGS/download.log; grep -q 'dl_exit=0' $LOGS/download.log
+          du -sh $W/models/$QUANT $W/models/$MTP_HEAD; ls -la $W/models/$QUANT
+          sha256sum $W/models/$QUANT/*.gguf $W/models/$MTP_HEAD | tee $LOGS/model-sha256.txt
+
+      - name: KLD, MTP off (512 / 8192 / 32768)
+        if: matrix.role == 'accuracy'
+        run: |
+          F=$W/wikitext-2-raw/wiki.test.raw
+          $W/ci/kld.sh 512 50 $F
+          $W/ci/kld.sh 8192 4 $F
+          $W/ci/kld.sh 32768 2 $F
+          echo "65536+ not run: llama-perplexity holds n_ctx x 248320-vocab logits in RAM (~130 GB at 65536) on top of the 66 GB model."
+
+      - name: Needle at 10/50/90% + base==head greedy identity (32768, LONGEST)
+        if: matrix.role == 'accuracy'
+        run: |
+          set -a; . $W/backend.env; set +a
+          SA="-m $MODEL -ngl 999 -dev $DEV -lm none -fa auto -c $((LONGEST + 1024)) -np 1 -b 2048 -ub 512 --no-webui --seed 42"
+          python3 -I $W/ci/greedy.py needle --bin $W/head/build/bin/llama-server --base-bin $W/base/build/bin/llama-server \
+            --server-args "$SA" --lengths 32768,$LONGEST --corpus $W/wiki.test+train.raw --out $LOGS/needle
+
+      - name: Shared MTP head load, base vs head
+        if: matrix.role == 'accuracy'
+        run: |
+          set +e
+          set -a; . $W/backend.env; set +a
+          for b in base head; do
+            timeout 900 $W/$b/build/bin/llama-server -m $MODEL -ngl 999 -dev $DEV -lm none -c 4096 -np 1 --no-webui --port 18241 \
+              -md $W/models/$MTP_HEAD -ngld 999 -devd $DEV --spec-type draft-mtp --spec-draft-n-max 2 > $LOGS/load-shared-$b.log 2>&1 &
+            pid=$!; ok=no
+            for i in $(seq 1 180); do
+              kill -0 $pid 2>/dev/null || break
+              curl -sf http://127.0.0.1:18241/health >/dev/null && { ok=yes; break; }
+              sleep 5
+            done
+            [ $ok = yes ] && curl -s http://127.0.0.1:18241/completion -d '{"prompt":"The capital of France is","n_predict":16,"temperature":0}' | python3 -c "import json,sys;r=json.load(sys.stdin);print(repr(r['content']),r['timings'].get('draft_n'),r['timings'].get('draft_n_accepted'))"
+            kill $pid 2>/dev/null; wait $pid 2>/dev/null
+            echo "shared head load on $b: serving=$ok"
+            grep -iE 'not found|GGML_ASSERT|error|draft-mtp' $LOGS/load-shared-$b.log | head -8
+            sleep 5
+          done
+
+      - name: MTP greedy losslessness, HEAD MTP off vs on
+        if: matrix.role == 'mtp'
+        run: |
+          set -a; . $W/backend.env; set +a
+          SA="-m $MODEL -ngl 999 -dev $DEV -lm none -fa auto -c $((LONGEST + 1024)) -np 1 -b 2048 -ub 512 --no-webui --seed 42"
+          MA="-md $W/models/$MTP_HEAD -ngld 999 -devd $DEV --spec-type draft-mtp --spec-draft-n-max 2"
+          python3 -I $W/ci/greedy.py mtp --bin $W/head/build/bin/llama-server --server-args "$SA" --mtp-args "$MA" \
+            --lengths 500,8192,32768,$LONGEST --n-predict 512 --corpus $W/wiki.test+train.raw --out $LOGS/mtp
+          grep -iE 'draft-mtp|speculative|accept' $LOGS/mtp/server-mtp-on.log | head -10
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr240-${{ matrix.role }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: warn
