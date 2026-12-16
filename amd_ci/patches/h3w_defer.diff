@@ -1,0 +1,347 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index a7500d9daf..b88b643273 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -18864,9 +18864,22 @@ class VideoBackend:
+                     if self._gen.get("phase") == "encode":
+                         self._gen.update(phase = "denoise")
+ 
++                def _gfx1151_video_probe() -> None:
++                    # Windows gfx1151 opt-in: the INT8 attention probe deferred from load, host side.
++                    if fam.name != "minimax-h3":
++                        return
++                    try:
++                        from .video_minimax_h3_attn import run_gfx1151_video_probe
++                        for owner in (pipe, state.pipe):
++                            run_gfx1151_video_probe(getattr(owner, "transformer", None), logger)
++                    except Exception as exc:  # noqa: BLE001 -- an optimisation must never fail a render
++                        logger.warning("video.h3_attn: gfx1151 video INT8 probe skipped: %s", exc)
++
+                 def _on_denoise_entry() -> None:
++                    _gfx1151_video_probe()
+                     _enter_denoise()
+                     from .video_stream_residency import begin_denoise
++
+                     begin_denoise(state.pipe, logger = logger)
+ 
+                 ticker = _CompletedStepTicker(steps)
+@@ -18889,6 +18902,8 @@ class VideoBackend:
+ 
+                 def _tick(enqueued: int) -> None:
+                     """Mark submitted steps with a CUDA/MPS event; skip while another thread captures (events unsafe then)."""
++                    # a pipeline without a progress bar: still before the first INT8 (post exact start) step
++                    _gfx1151_video_probe()
+                     _enter_denoise()
+                     with _hold_off_cuda_graph_capture() as clear:
+                         if not clear:
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 6bd224f6e5..ea3feed92c 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -557,6 +557,10 @@ def install_strided_attention(
+ # Use a ragged length so timing includes the last partial key tile.
+ _GFX1151_VIDEO_ROWS = 15431
+ GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
++# Windows has its own SDPA and Triton builds: the race runs there only when opted in.
++GFX1151_WIN_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
++# the denoiser attribute holding the opt-in's pending probe (card key, device, dtype) until the first render
++GFX1151_WIN_PROBE_ATTR = "_unsloth_gfx1151_win_probe"
+ # {(card index, flash load, native backend): INT8 won}
+ _GFX1151_VIDEO_RACES: dict = {}
+ 
+@@ -570,12 +574,13 @@ def _video_race_won(ms: dict, flash: bool) -> bool:
+ def install_gfx1151_video_auto(
+     transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
+ ) -> int:
+-    """Race only the resident, hosted Linux H3 video blocks. Leave the refiner alone."""
++    """Race only the resident, hosted H3 video blocks. Leave the refiner alone."""
+     import sys
+     import torch
+ 
++    windows = sys.platform == "win32" and os.environ.get(GFX1151_WIN_RACE_ENV) == "1"
+     if (
+-        sys.platform != "linux"
++        (sys.platform != "linux" and not windows)
+         or not _enabled(GFX1151_VIDEO_RACE_ENV)
+         or dtype != torch.bfloat16
+         or not is_rocm_torch(torch)
+@@ -613,24 +618,32 @@ def install_gfx1151_video_auto(
+             return 0
+         flash = "flash" in backends
+         native = None if None in backends else "native"
+-        with torch.no_grad(), torch.cuda.device(dev):
+-            check = _i8.verdict(dev, dtype, 56, 128, timed = False, impl_only = "triton")
+-            if not check.get("ok") or not (check.get("long") or {}).get("ok"):
+-                return 0
+-            # One race per card and incumbent per process: a reload reuses it
+-            key = (index, flash, native)
+-            if key not in _GFX1151_VIDEO_RACES:
+-                q, k, v = _i8.probe_inputs(dev, dtype, _GFX1151_VIDEO_ROWS, 56, 128)
+-                arms = {
+-                    "native": lambda: _video_dispatch(q, k, v, native),
+-                    "int8": lambda: _i8.int8_attention(q, k, v),
+-                }
+-                if flash:
+-                    arms["flash"] = lambda: _video_dispatch(q, k, v, "flash")
+-                ms = _i8._median_ms(arms)
+-                del q, k, v, arms
+-                _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
+-                logger.info("video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms)
++        key = (index, flash, native)
++        # Windows opt-in: the accuracy check and the INT8 probe run at the first render's denoise
++        # entry (run_gfx1151_video_probe), not at load. A failure there takes INT8 off for the load.
++        deferred = windows and key not in _GFX1151_VIDEO_RACES
++        if deferred:
++            check = {"ok": True, "impl": "triton", "deferred": "to the first render"}
++        else:
++            with torch.no_grad(), torch.cuda.device(dev):
++                check = _i8.verdict(dev, dtype, 56, 128, timed = False, impl_only = "triton")
++                if not check.get("ok") or not (check.get("long") or {}).get("ok"):
++                    return 0
++                # One race per card and incumbent per process: a reload reuses it
++                if key not in _GFX1151_VIDEO_RACES:
++                    q, k, v = _i8.probe_inputs(dev, dtype, _GFX1151_VIDEO_ROWS, 56, 128)
++                    arms = {
++                        "native": lambda: _video_dispatch(q, k, v, native),
++                        "int8": lambda: _i8.int8_attention(q, k, v),
++                    }
++                    if flash:
++                        arms["flash"] = lambda: _video_dispatch(q, k, v, "flash")
++                    ms = _i8._median_ms(arms)
++                    del q, k, v, arms
++                    _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
++                    logger.info(
++                        "video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms
++                    )
+             if not _GFX1151_VIDEO_RACES[key]:
+                 return 0
+ 
+@@ -654,6 +667,8 @@ def install_gfx1151_video_auto(
+             return 0
+         for m in modules:
+             m.processor._unsloth_gfx1151_video = True
++        if deferred:
++            transformer.__dict__[GFX1151_WIN_PROBE_ATTR] = (key, dev, dtype)
+         installed = True
+         return count
+     except Exception as exc:  # noqa: BLE001 - an unavailable probe keeps the entire stock path
+@@ -665,6 +680,46 @@ def install_gfx1151_video_auto(
+                 m.set_processor(proc)
+ 
+ 
++def run_gfx1151_video_probe(transformer: Any, logger: Any = None) -> Optional[bool]:
++    """The Windows opt-in's INT8 check, deferred from load: run once, host side, before the first
++    render's denoise. ``None`` when nothing is pending; ``False`` takes INT8 and its exact start off.
++
++    In the served model INT8 beats native by only ~15% per call on Windows, so a timed race flips on
++    noise: the opt-in only requires the long Triton check and a finite output that is bit-identical
++    on a second call. The result is cached per card like the Linux race."""
++    import torch
++
++    state = getattr(transformer, "__dict__", None)
++    pending = state.pop(GFX1151_WIN_PROBE_ATTR, None) if state is not None else None
++    if pending is None:
++        return None
++    key, dev, dtype = pending
++    log = logger if logger is not None else _i8._log()
++    try:
++        with torch.no_grad(), torch.cuda.device(dev):
++            check = _i8.verdict(dev, dtype, 56, 128, timed = False, impl_only = "triton")
++            won = bool(check.get("ok")) and bool((check.get("long") or {}).get("ok"))
++            if won:
++                q, k, v = _i8.probe_inputs(dev, dtype, _GFX1151_VIDEO_ROWS, 56, 128)
++                first = _i8.int8_attention(q, k, v)
++                won = bool(torch.isfinite(first).all()) and torch.equal(
++                    first, _i8.int8_attention(q, k, v)
++                )
++                del q, k, v, first
++    except Exception as exc:  # noqa: BLE001 - a probe that cannot run keeps the 16-bit path
++        log.info("video.h3_attn: gfx1151 video Windows INT8 probe raised: %s", exc)
++        won = False
++    _GFX1151_VIDEO_RACES[key] = won
++    log.info("video.h3_attn: gfx1151 video Windows opt-in, race skipped, INT8 probe ok=%s", won)
++    if not won:
++        remove_int8_exact_start(transformer)
++        _i8.remove_int8_attention(transformer)
++        log.warning(
++            "video.h3_attn: gfx1151 video Windows INT8 probe failed, INT8 attention off for this load"
++        )
++    return won
++
++
+ def _video_dispatch(q: Any, k: Any, v: Any, backend: Optional[str]) -> Any:
+     from diffusers.models.transformers.transformer_minimax_h3 import dispatch_attention_fn
+     return dispatch_attention_fn(q, k, v, backend = backend).contiguous()
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+index 8af0323c5b..67b92d764c 100644
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -568,7 +568,8 @@ def test_the_loader_step_takes_int8_off_when_the_exact_start_cannot_install(monk
+     assert _equal(_run(model), _run(off)) and not calls
+ 
+ 
+-def test_gfx1151_video_install_is_all_or_none(monkeypatch):
++@pytest.mark.parametrize("platform", ["linux", "win32"])
++def test_gfx1151_video_install_is_all_or_none(monkeypatch, platform):
+     import logging
+     import sys
+     from types import SimpleNamespace
+@@ -581,7 +582,7 @@ def test_gfx1151_video_install_is_all_or_none(monkeypatch):
+     device = torch.device("cuda:1")
+     for attn in saved:
+         attn.heads, attn.head_dim = 56, 128
+-        attn.processor._attention_backend = "flash"
++        attn.processor._attention_backend = "flash" if platform == "linux" else None
+         for proj in (attn.to_q, attn.to_k, attn.to_v):
+             proj.weight_q = SimpleNamespace(device = device)
+ 
+@@ -594,7 +595,7 @@ def test_gfx1151_video_install_is_all_or_none(monkeypatch):
+     check = {"ok": True, "long": {"ok": False}, "impl": "triton"}
+     monkeypatch.setattr(I8, "verdict", lambda *a, **kw: check)
+     monkeypatch.setattr(I8, "probe_inputs", lambda *_: (None,) * 3)
+-    times = {"native": 100.0, "flash": 80.0, "int8": 78.0}
++    times = {"native": 100.0 if platform == "linux" else 80.0, "flash": 80.0, "int8": 78.0}
+     monkeypatch.setattr(I8, "_median_ms", lambda arms: {k: times[k] for k in arms})
+     policy = I8.Int8Policy()
+     monkeypatch.setenv(A.STRIDED_ATTN_ENV, "1")
+@@ -607,9 +608,17 @@ def test_gfx1151_video_install_is_all_or_none(monkeypatch):
+ 
+     installed = []
+ 
++    real_install = I8.install_int8_attention
++
+     def record_install(transformer, *, modules, floor, **kwargs):
+         installed.append((modules, floor()))
+-        return 49 if len(installed) == 1 else 50
++        if len(installed) == 1:
++            return 49
++        with monkeypatch.context() as gpu:
++            gpu.setattr(torch.cuda, "is_available", lambda: True)
++            gpu.setattr(I8, "implementation", lambda *_: "triton")
++            gpu.setattr(I8, "register_route", lambda *_: None)
++            return real_install(transformer, modules = modules, floor = floor, **kwargs)
+ 
+     monkeypatch.setattr(I8, "install_int8_attention", record_install)
+     monkeypatch.setattr(A, "_GFX1151_VIDEO_RACES", {})
+@@ -619,12 +628,26 @@ def test_gfx1151_video_install_is_all_or_none(monkeypatch):
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "0")
+     assert install() == 0 and not raced  # kill switch
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++    win_env = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
+     monkeypatch.setattr(sys, "platform", "win32")
+-    assert install() == 0 and not raced  # Linux only
+-    monkeypatch.setattr(sys, "platform", "linux")
+-    assert install() == 0  # long check failed
++    monkeypatch.delenv(win_env, raising = False)
++    check["long"]["ok"] = True
++    assert install() == 0 and not raced
++    monkeypatch.setenv(win_env, "1")
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "0")
++    assert install() == 0 and not raced
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++    monkeypatch.setattr(sys, "platform", platform)
++    if platform == "win32":
++        _windows_probe_runs_at_the_first_render(
++            monkeypatch, model, saved, check, install, installed
++        )
++        assert not raced
++        return
++    check["long"]["ok"] = False
++    assert install() == 0 and not raced
+     check["long"]["ok"] = True
+-    assert install() == 0 and not installed  # lost to flash
++    assert install() == 0 and not installed  # lost to the incumbent
+     assert install() == 0 and len(raced) == 1  # the loss is cached per card
+     A._GFX1151_VIDEO_RACES.clear()
+     times["int8"] = 60.0
+@@ -632,6 +655,67 @@ def test_gfx1151_video_install_is_all_or_none(monkeypatch):
+     assert install() == 50 and installed == [(list(saved), (check, 15000))] * 2
+     assert A.strided_attention_count(model) == 50
+     assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    assert all(m.processor._attention_backend == old._attention_backend for m, old in saved.items())
++    assert all(m.processor._unsloth_int8_min_tokens == 15000 for m in saved)
++    assert A.install_int8_exact_start(model, _Pipe(), 2) == 50
++    assert A.run_gfx1151_video_probe(model) is None  # Linux raced at load: nothing pending
++
++
++def _windows_probe_runs_at_the_first_render(monkeypatch, model, saved, check, install, installed):
++    """The Windows opt-in never races and never probes during load: the long check and the INT8
++    probe (finite, bit-identical on a second call) run once at the first render's denoise entry."""
++    import logging
++
++    log = logging.getLogger(__name__)
++    verdicts, probes, outputs = [], [], []
++    monkeypatch.setattr(I8, "verdict", lambda *a, **kw: verdicts.append(1) or check)
++
++    def int8_attention(*_):
++        probes.append(1)
++        return torch.tensor([outputs.pop(0)])
++
++    monkeypatch.setattr(I8, "int8_attention", int8_attention)
++
++    def load():
++        # a fresh load: the stock processors again
++        for m, old in saved.items():
++            m.set_processor(old)
++        count = install()
++        if count:
++            assert A.install_int8_exact_start(model, _Pipe(), 2) == count
++        return count
++
++    assert load() == 0 and all(m.processor is old for m, old in saved.items())  # all or none
++    attempts = [
++        (False, []),  # the long check fails
++        (True, [float("nan")]),  # nonfinite
++        (True, [1.0, 2.0]),  # nonrepeatable
++    ]
++    for long_ok, values in attempts:
++        check["long"]["ok"] = long_ok
++        outputs[:] = values
++        verdicts.clear(), probes.clear()
++        assert load() == 50 and not verdicts and not probes  # nothing runs during load
++        assert I8.int8_attention_count(model) == 50
++        assert A.run_gfx1151_video_probe(model, log) is False
++        assert len(verdicts) == 1 and len(probes) == len(values)
++        assert I8.int8_attention_count(model) == 0 and A.int8_exact_start_count(model) == 0
++        assert A._EXACT_HOOK_ATTR not in model.__dict__
++        assert A.run_gfx1151_video_probe(model, log) is None  # one shot
++        assert load() == 0 and len(probes) == len(values)  # the failure is cached per card
++        A._GFX1151_VIDEO_RACES.clear()
++    check["long"]["ok"] = True
++    outputs[:] = [1.0, 1.0]
++    verdicts.clear(), probes.clear()
++    assert load() == 50 and not verdicts and not probes
++    assert installed[-1][0] == list(saved) and installed[-1][1][1] == 15000
++    assert A.run_gfx1151_video_probe(model, log) is True and len(probes) == 2
++    assert I8.int8_attention_count(model) == 50 and A.int8_exact_start_count(model) == 50
++    assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    assert all(m.processor._unsloth_int8_min_tokens == 15000 for m in saved)
++    assert A.run_gfx1151_video_probe(model, log) is None
++    # a reload on the same card reuses the passed probe: the in-process verdict, no new probe
++    assert load() == 50 and len(probes) == 2 and A.run_gfx1151_video_probe(model, log) is None
+ 
+ 
+ def test_video_race_must_beat_both_routes_on_a_flash_load():
+@@ -701,3 +785,22 @@ def test_the_h3_load_uses_the_loader_step():
+         and isinstance(n.test, ast.BoolOp)
+     )
+     assert ast.unparse(guard.test) == "int8_auto and h3_int8_gate.exact_steps > 0"
++
++
++def test_generate_runs_the_deferred_gfx1151_probe_before_the_first_int8_step():
++    """The Windows opt-in's probe runs at denoise entry (and, without a progress bar, at the first
++    step tick, still inside the 16-bit exact start), never during load."""
++    tree = ast.parse((BACKEND_DIR / "core" / "inference" / "video.py").read_text(encoding = "utf-8"))
++    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
++
++    def first_call(name):
++        stmt = next(
++            s for s in funcs[name].body if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
++        )
++        return stmt.value.func.id
++
++    assert first_call("_on_denoise_entry") == "_gfx1151_video_probe"
++    assert first_call("_tick") == "_gfx1151_video_probe"
++    probe = ast.unparse(funcs["_gfx1151_video_probe"])
++    assert "run_gfx1151_video_probe" in probe and "except Exception" in probe
++    assert "run_gfx1151_video_probe" not in ast.unparse(_load_fn())
