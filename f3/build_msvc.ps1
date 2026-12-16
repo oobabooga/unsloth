@@ -1,5 +1,5 @@
 # build_msvc.ps1 (spp F2c pins, 12-16): MSVC (VS 2022 cl.exe) compile of r13tl + GGML_ALLOC_MEASURE_REUSE + LLAMA_MOE_LAYER_MAJOR_KEEP_HOST
-# (f3/src_f2c.tar.xz, sha256 checked), then test-alloc under GGML_ALLOC_MEASURE_REUSE unset / 0 / verify. CPU backend only (no CUDA toolkit or
+# + the 3 #677 MSVC fixes 573c8af6 0ee112e7 180ee6ae (base fix, CI tree only) (f3/src_f2c.tar.xz, sha256 checked), then test-alloc under GGML_ALLOC_MEASURE_REUSE unset / 0 / verify. CPU backend only (no CUDA toolkit or
 # Vulkan SDK here), release flags (GGML_NATIVE=OFF, BACKEND_DL, CPU_ALL_VARIANTS, RPC), tools + server ON, tests ON, ninja -k 0 so every
 # failing object is listed. Verdict lines: "MSVC release targets: OK|FAIL" (everything outside tests\) and "MSVC tests: OK|FAIL".
 $ErrorActionPreference = "Continue"
