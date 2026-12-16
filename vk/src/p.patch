@@ -1,0 +1,165 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8c428d394430..bb6966a43d4c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1986,6 +1986,14 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
+     return supported;
+ }
+ 
++static bool ggml_vk_moe_tile_expert_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_VK_MOE_TILE_EXPERT");
++        return e != nullptr && strcmp(e, "1") == 0;
++    }();
++    return enabled;
++}
++
+ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+ 
+     bool kscales2 = false;    // two scale sets per block
+@@ -2852,7 +2860,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         uint32_t push_constant_size, uint32_t param_count,
+         const spec_fn_t& spec_fn,
+         bool disable_robustness = false, bool require_full_subgroups = false, uint32_t required_subgroup_size = 0,
+-        bool create_aligned = true, bool pin_subgroup_to_warp = false, bool create_aligned_k_tail = false
++        bool create_aligned = true, bool pin_subgroup_to_warp = false, bool create_aligned_k_tail = false,
++        bool allow_narrow_id = false
+     ) {
+         GGML_ASSERT(!key.stream_k || (!key.mul_mat_id && param_count == 3 && push_constant_size == sizeof(vk_mat_mat_push_constants) && create_aligned));
+         // Non-ID matmul shaders declare the Stream-K scratch binding in all specializations.
+@@ -2863,7 +2872,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         const bool first_call = vec.empty();
+         for (size_t i = 0; i < tile_configs.size(); i++) {
+             const auto& tc = tile_configs[i];
+-            if (tc.narrow_n_max != 0 && (key.mul_mat_id || device->disable_narrow_mul_mat)) {
++            if (tc.narrow_n_max != 0 && ((key.mul_mat_id && !allow_narrow_id) || (!key.mul_mat_id && device->disable_narrow_mul_mat))) {
+                 continue;
+             }
+ 
+@@ -3213,7 +3222,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
+             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
++            bool allow_narrow_id = false;
++            if (key.mul_mat_id && ggml_vk_moe_tile_expert_enabled() && !tc.empty()) {
++                const bool k_tile = (key.type_a == GGML_TYPE_Q3_K || key.type_a == GGML_TYPE_Q6_K ||
++                                     key.type_a == GGML_TYPE_NVFP4);
++                const uint32_t n_bm = k_tile ? 64u : 128u;
++                const uint32_t n_bn = 32u;
++                // same layout as the stock L cm1 int warptile (itm/itn/itk, arch, magic bias), narrowed to BM x 32
++                std::vector<uint32_t> n_wt = k_tile ? l_warptile_mmq_cm1_int_k : l_warptile_mmq_cm1_int;
++                GGML_ASSERT(n_wt.size() >= 13);
++                n_wt[0] = cm1_sg * (n_bm / std::min(cm1_sg, n_bm)) * (n_bn / 32);
++                n_wt[1] = n_bm;
++                n_wt[2] = n_bn;
++                n_wt[4] = std::min(cm1_sg, n_bm);
++                if (n_wt[0] <= device->properties.limits.maxComputeWorkGroupInvocations &&
++                    ggml_vk_matmul_cm1_int_shmem_support(device, n_wt, true, key.type_a)) {
++                    tc.push_back({ n_wt, { n_bm, n_bn, 1u }, s_align, n_bn });
++                    allow_narrow_id = true;
++                }
++            }
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true, false, allow_narrow_id);
+         };
+ 
+         std::vector<vk_tile_config> tc_mmq_cm1_int = {
+@@ -3662,7 +3690,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+             if (configs.size() <= 1) return 0;
+             for (uint32_t i = 0; i < configs.size(); ++i) {
+-                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
++                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max &&
++                    !(configs[i].unaligned && configs[i].unaligned->wg_denoms[0] > 32 && m <= 32)) {
++                    return i;
++                }
+             }
+             uint32_t last = (uint32_t)configs.size() - 1;
+             while (last > 0 && configs[last].narrow_n_max != 0) --last;
+@@ -9211,10 +9242,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+                                                   y_decode_vector_staging || y_needs_k_padding);
+     const bool qy_needs_dequant = y_needs_reformat;
+ 
+-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
++    uint32_t n_tile_sel = (uint32_t) nei1;
++    if (ggml_vk_moe_tile_expert_enabled() && n_as > 0) {
++        n_tile_sel = (uint32_t) std::max<uint64_t>(1, CEIL_DIV(nei0 * nei1, n_as));
++        static std::atomic<bool> logged_moe_tile{false};
++        if (!logged_moe_tile.exchange(true, std::memory_order_relaxed)) {
++            GGML_LOG_INFO("ggml_vulkan: GGML_VK_MOE_TILE_EXPERT=1 active (per-expert MUL_MAT_ID tile sizing, nei0=%llu nei1=%llu n_experts=%llu -> n_eff=%u)\n",
++                (unsigned long long) nei0, (unsigned long long) nei1, (unsigned long long) n_as, n_tile_sel);
++        }
++    }
++
++    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, n_tile_sel, true));
+     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
+ 
+-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
++    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, n_tile_sel, aligned, true);
+ 
+     const uint32_t bn = pipeline->wg_denoms[1];
+     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+index d75abd15559c..8816bdfc0d8c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+@@ -319,6 +319,11 @@ void main() {
+                     }
+ 
+                     [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++#ifdef MUL_MAT_ID
++                        if (ic * BN + b_col0 + c * TN >= _ne1) {
++                            continue;
++                        }
++#endif
+                         coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+                         coopMatLoad(cache_b, buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+ 
+@@ -349,6 +354,11 @@ void main() {
+                 }
+             }
+             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++#ifdef MUL_MAT_ID
++                if (ic * BN + b_col0 + c * TN >= _ne1) {
++                    continue;
++                }
++#endif
+                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+                     coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                 }
+@@ -375,6 +385,11 @@ void main() {
+                 }
+ 
+                 [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++#ifdef MUL_MAT_ID
++                    if (ic * BN + b_col0 + c * TN >= _ne1) {
++                        continue;
++                    }
++#endif
+                     coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
+                         coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
+                             USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
+@@ -402,6 +417,11 @@ void main() {
+                 }
+             }
+             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++#ifdef MUL_MAT_ID
++                if (ic * BN + b_col0 + c * TN >= _ne1) {
++                    continue;
++                }
++#endif
+                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+                     coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                 }
+@@ -423,6 +443,11 @@ void main() {
+                 }
+ 
+                 [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++#ifdef MUL_MAT_ID
++                    if (ic * BN + b_col0 + c * TN >= _ne1) {
++                        continue;
++                    }
++#endif
+                     coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
+                         coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
+                             USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
