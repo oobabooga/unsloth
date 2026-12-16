@@ -1,4 +1,4 @@
-# build_msvc.ps1 (spp F2c pins, 12-16): MSVC (VS 2022 cl.exe) compile of r13tl + GGML_ALLOC_MEASURE_REUSE + LLAMA_MOE_LAYER_MAJOR_KEEP_HOST
+# build_msvc.ps1 (spp2 F3, 12-16): MSVC (VS 2022 cl.exe) compile of r13 final + #711 + #714 + LLAMA_MOE_PROMPT_LEND (4982c1e9e433)
 # + the 3 #677 MSVC fixes 573c8af6 0ee112e7 180ee6ae (base fix, CI tree only) (f3/src_f2c.tar.xz, sha256 checked), then test-alloc under GGML_ALLOC_MEASURE_REUSE unset / 0 / verify. CPU backend only (no CUDA toolkit or
 # Vulkan SDK here), release flags (GGML_NATIVE=OFF, BACKEND_DL, CPU_ALL_VARIANTS, RPC), tools + server ON, tests ON, ninja -k 0 so every
 # failing object is listed. Verdict lines: "MSVC release targets: OK|FAIL" (everything outside tests\) and "MSVC tests: OK|FAIL".
@@ -43,21 +43,15 @@ Log "FAILED objects: $($failed.Count) (tests $($ftest.Count), release targets $(
 $frel | Select-Object -First 30 | ForEach-Object { Log "  REL $_" }
 $ftest | Select-Object -First 30 | ForEach-Object { Log "  TEST $_" }
 Get-Content "$I\build.log" | Select-String -Pattern ": (fatal )?error [A-Z]+[0-9]+" | Select-Object -First 60 | ForEach-Object { Log "  ERR $_" }
-foreach ($x in "llama-server.exe", "llama-cli.exe", "llama-perplexity.exe", "ggml-cpu-x64.dll", "ggml-cpu-haswell.dll", "test-alloc.exe") {
+foreach ($x in "llama-server.exe", "llama-cli.exe", "llama-perplexity.exe", "ggml-cpu-x64.dll", "ggml-cpu-haswell.dll", "test-moe-cache-lend.exe") {
   Log "  artifact $x present=$(Test-Path "$S\build\bin\$x")" }
-$talloc = "FAIL"
-if (Test-Path "$S\build\bin\test-alloc.exe") {
-  $ok = 0
-  foreach ($m in @("unset", "0", "1", "verify")) {
-    if ($m -eq "unset") { Remove-Item Env:GGML_ALLOC_MEASURE_REUSE -ErrorAction SilentlyContinue } else { $env:GGML_ALLOC_MEASURE_REUSE = $m }
-    Push-Location "$S\build\bin"; & ".\test-alloc.exe" *> "$I\test-alloc-$m.log"; $trc = $LASTEXITCODE; Pop-Location
-    Log "test-alloc GGML_ALLOC_MEASURE_REUSE=$m rc=$trc"; Get-Content "$I\test-alloc-$m.log" -Tail 6 | ForEach-Object { Log "    $_" }
-    if ($trc -eq 0) { $ok++ }
-  }
-  Remove-Item Env:GGML_ALLOC_MEASURE_REUSE -ErrorAction SilentlyContinue
-  if ($ok -eq 4) { $talloc = "OK" }
+$tlend = "FAIL"
+if (Test-Path "$S\build\bin\test-moe-cache-lend.exe") {
+  Push-Location "$S\build\bin"; & ".\test-moe-cache-lend.exe" *> "$I\test-moe-cache-lend.log"; $trc = $LASTEXITCODE; Pop-Location
+  Log "test-moe-cache-lend rc=$trc"; Get-Content "$I\test-moe-cache-lend.log" -Tail 6 | ForEach-Object { Log "    $_" }
+  if ($trc -eq 0) { $tlend = "OK" }
 }
-Log "test-alloc all modes: $talloc"
+Log "test-moe-cache-lend: $tlend"
 Log "MSVC release targets: $(if ($frel.Count -eq 0 -and (Test-Path "$S\build\bin\llama-server.exe")) { 'OK' } else { 'FAIL' })"
 Log "MSVC tests: $(if (@($ftest | Where-Object { $_ -notmatch "test-moe-scale-reduce" }).Count -eq 0) { 'OK' } else { 'FAIL' })"
 Log "=== MSVC BUILD DONE rc=$brc total $([int]((Get-Date) - $t00).TotalSeconds) s ==="
