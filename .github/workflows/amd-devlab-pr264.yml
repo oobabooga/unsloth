@@ -1,0 +1,151 @@
+name: AMD DevLab llama.cpp PR 264 MoE HIP base vs head
+
+on:
+  push:
+    branches: [amd-devlab-jq-llamacpp-pr264-moe-hip]
+
+permissions: {}
+
+env:
+  BASE_SHA: d270642232e6a6c92a5d4522a163b95efd842b1a   # unslothai/llama.cpp base/upstream-d27064223
+  HEAD_SHA: 8c8e003e248227e2a0079bc749dd9a4983503c9f   # unslothai/llama.cpp pull/264/head
+  REPO: unsloth/Qwen3-30B-A3B-GGUF
+  FILE: Qwen3-30B-A3B-UD-Q4_K_XL.gguf
+
+jobs:
+  pr264:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 240
+    steps:
+      - name: Hardware
+        run: |
+          set +e
+          uname -a; hostname; head -2 /etc/os-release
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -h
+          lspci -nn | grep -iE 'vga|display' || true
+          for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename $d)" in *-*) continue;; esac
+            [ -r $d/device/mem_info_gtt_total ] || continue
+            echo "$(basename $d): gtt_total=$(cat $d/device/mem_info_gtt_total) vram_total=$(cat $d/device/mem_info_vram_total)"
+          done
+          ls -d /opt/rocm* 2>/dev/null; /opt/rocm/bin/hipconfig --version 2>/dev/null
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx1' | head -6
+          df -h "$RUNNER_TEMP" /tmp | cat
+
+      - name: Toolchain, sources, model download (background)
+        run: |
+          set -eo pipefail
+          W="$RUNNER_TEMP/w"; L=$W/logs; mkdir -p $W/{tmp,models} $L
+          { echo "W=$W"; echo "L=$L"; echo "TMPDIR=$W/tmp"; echo "MODEL=$W/models/$FILE"; } >> $GITHUB_ENV
+          mkdir -p $W/ci; curl -fsSL -o $W/ci/pr264.py "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/ci/pr264.py"
+          python3 -m venv $W/venv; . $W/venv/bin/activate
+          pip install -q cmake ninja
+          nohup bash -c "for b in \"\${HF_ENDPOINT:-https://huggingface.co}\" https://huggingface.co; do
+              curl -fsSL --retry 5 -C - \"\$b/$REPO/resolve/main/$FILE\" -o $W/models/$FILE && { echo dl_exit=0; exit 0; }
+            done; echo dl_exit=1" > $L/download.log 2>&1 &
+          if [ -x /opt/rocm/bin/hipconfig ]; then
+            ROCM=$(readlink -f /opt/rocm)
+          else
+            # no system ROCm on this host: TheRock gfx1151 SDK from pip
+            pip install -q --index-url https://repo.amd.com/rocm/whl/gfx1151/ --extra-index-url https://pypi.org/simple "rocm[libraries,devel]"
+            rocm-sdk init
+            ROCM=$(rocm-sdk path --root)
+          fi
+          echo "ROCM=$ROCM" >> $GITHUB_ENV
+          export PATH="$ROCM/bin:$PATH"
+          { echo "ROCm root: $ROCM"; echo "hipconfig --version: $(hipconfig --version)"; cat $ROCM/.info/version 2>/dev/null; hipconfig --full 2>/dev/null | head -20; } | tee $L/rocm-version.txt
+          git init -q $W/repo
+          git -C $W/repo fetch -q --depth 1 https://github.com/unslothai/llama.cpp $BASE_SHA
+          git -C $W/repo fetch -q --depth 1 https://github.com/unslothai/llama.cpp $HEAD_SHA
+          git -C $W/repo worktree add -q --detach $W/base $BASE_SHA
+          git -C $W/repo worktree add -q --detach $W/head $HEAD_SHA
+
+      - name: Build base and head (HIP gfx1151)
+        run: |
+          set +e
+          . $W/venv/bin/activate; export PATH="$ROCM/bin:$PATH" ROCM_PATH=$ROCM HIP_PATH=$ROCM HIPCXX="$(hipconfig -l)/clang"
+          for a in base head; do
+            s=$(date +%s)
+            cmake -S $W/$a -B $W/$a/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1151 -DGPU_TARGETS=gfx1151 \
+              -DCMAKE_PREFIX_PATH=$ROCM -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON > $L/build-$a.log 2>&1 &&
+            cmake --build $W/$a/build --target test-backend-ops llama-bench llama-completion -j "$(nproc)" >> $L/build-$a.log 2>&1
+            rc=$?
+            echo "build $a rc=$rc in $(( $(date +%s) - s ))s" | tee -a $L/summary.txt
+            if [ $rc != 0 ]; then
+              echo "FIRST ERROR ($a):" | tee -a $L/summary.txt
+              grep -m1 -B2 -A8 -E 'error:|Error [0-9]' $L/build-$a.log | tee -a $L/summary.txt
+              tail -30 $L/build-$a.log
+            fi
+          done
+
+      - name: test-backend-ops
+        timeout-minutes: 90
+        run: |
+          set +e
+          export PATH="$ROCM/bin:$PATH"
+          T=$W/head/build/bin/test-backend-ops; [ -x $T ] || T=$W/base/build/bin/test-backend-ops
+          $T -b x > $L/tbo-list.txt 2>&1
+          BK=$(grep -oE '\b(ROCm|HIP|CUDA)[0-9]+\b' $L/tbo-list.txt | head -1); BK=${BK:-ROCm0}
+          echo "BK=$BK" >> $GITHUB_ENV; echo "backend: $BK" | tee -a $L/summary.txt
+          tbo() {  # tbo <arm> <tag> <op>
+            local out=$L/tbo-$1-$2.txt
+            [ -x $W/$1/build/bin/test-backend-ops ] || { echo "tbo $1 $2: NOT BUILT" | tee -a $L/summary.txt; return; }
+            $W/$1/build/bin/test-backend-ops -b $BK -o $3 > $out 2>&1; local rc=$?
+            echo "tbo $1 $2 rc=$rc: $(grep -E 'tests passed' $out | tail -1)" | tee -a $L/summary.txt
+            grep -E '\bFAIL\b' $out | grep -vE 'tests passed' | sed 's/^/    /' | tee $L/tbo-$1-$2.fails | head -40 | tee -a $L/summary.txt
+          }
+          ( unset GGML_CUDA_MM_IDS_SORT; tbo head mmid-unset MUL_MAT_ID )
+          GGML_CUDA_MM_IDS_SORT=1 tbo head mmid-sort1 MUL_MAT_ID
+          GGML_CUDA_MM_IDS_SORT=0 tbo head mmid-sort0 MUL_MAT_ID
+          tbo head getrows GET_ROWS
+          tbo base mmid MUL_MAT_ID
+          tbo base getrows GET_ROWS
+
+      - name: Wait for model
+        run: |
+          while ! grep -q dl_exit $L/download.log; do sleep 20; done
+          cat $L/download.log; grep -q dl_exit=0 $L/download.log
+          ls -l $MODEL; sha256sum $MODEL | tee $L/model-sha256.txt
+
+      - name: llama-bench base, head, head, base
+        timeout-minutes: 90
+        run: |
+          set +e
+          export PATH="$ROCM/bin:$PATH"
+          i=0
+          for a in base head head base; do
+            i=$((i+1))
+            [ -x $W/$a/build/bin/llama-bench ] || { echo "bench $a: NOT BUILT" | tee -a $L/summary.txt; continue; }
+            $W/$a/build/bin/llama-bench -m $MODEL -dev $BK -ngl 999 -fa 1 -ub 2048 -p 512,2048 -n 128 -r 3 -o jsonl \
+              > $L/bench-$i-$a.jsonl 2> $L/bench-$i-$a.err
+            echo "bench pass $i ($a) rc=$?"; python3 -I $W/ci/pr264.py bench1 $L/bench-$i-$a.jsonl
+          done
+
+      - name: Greedy completion md5
+        timeout-minutes: 20
+        run: |
+          set +e
+          export PATH="$ROCM/bin:$PATH"
+          python3 -I $W/ci/pr264.py prompt $W/prompt.txt
+          for a in base head; do
+            [ -x $W/$a/build/bin/llama-completion ] || { echo "greedy $a: NOT BUILT" | tee -a $L/summary.txt; continue; }
+            $W/$a/build/bin/llama-completion -m $MODEL -dev $BK -ngl 999 -fa 1 --temp 0 --seed 1 -n 128 -no-cnv \
+              -f $W/prompt.txt > $L/greedy-$a.txt 2> $L/greedy-$a.err < /dev/null
+            echo "greedy $a rc=$? md5=$(md5sum < $L/greedy-$a.txt | cut -d' ' -f1) prompt_tokens=$(grep -oE 'prompt eval time.*/ *[0-9]+ tokens' $L/greedy-$a.err | grep -oE '[0-9]+ tokens')" | tee -a $L/summary.txt
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          set +e
+          python3 -I $W/ci/pr264.py summary $L | tee -a $L/summary.txt
+          echo; cat $L/rocm-version.txt; echo; cat $L/summary.txt
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr264-moe-hip-logs
+          path: ${{ env.L }}
+          if-no-files-found: warn
