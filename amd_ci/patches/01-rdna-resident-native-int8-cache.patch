@@ -1,0 +1,610 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 2994f0126..284d20859 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -5063,6 +5063,74 @@ def _memory_request_forces_offload(memory_mode: Optional[str], cpu_offload: bool
+     return mode is None and bool(cpu_offload)
+ 
+ 
++def _native_build_act_int8(
++    target: Any,
++    native_scheme: Optional[str],
++    family: Optional[str],
++    *,
++    rdna_auto_w8a8: Any,
++    rdna_explicit_int8: Any,
++) -> bool:
++    """``act_int8`` of the load's in-place native build (W8A8 vs weight-only int8)."""
++    return native_scheme == TQ_INT8 and bool(
++        native_int8_act(target)
++        or rdna_auto_w8a8 is not None
++        or (
++            rdna_explicit_int8 is not None
++            and (
++                rdna_auto_w8a8_reason(target, family) is not None
++                or rdna_explicit_w8a8_reason(target, family) is not None
++            )
++        )
++    )
++
++
++def _native_resident_cache_act(
++    target: Any,
++    native_scheme: Optional[str],
++    native_offload_scheme: Optional[str],
++    family: Optional[str],
++    *,
++    kind: str,
++    rdna_auto_w8a8: Any,
++    rdna_explicit_int8: Any,
++    forced_offload: bool,
++    lora_active: bool,
++) -> Optional[bool]:
++    """``act_int8`` of a resident ROCm RDNA int8 build the native cache may serve back, else None: the compiled
++    resident RDNA int8 tiers (``rdna_auto_w8a8`` / ``rdna_explicit_int8``), bf16 compute, no LoRA, no forced offload.
++    Never raises."""
++    try:
++        from .diffusion_native_cache import resident_cache_enabled
++
++        if (
++            not resident_cache_enabled()
++            or kind != "pipeline"
++            or native_scheme != TQ_INT8
++            or native_offload_scheme is not None
++            or forced_offload
++            or lora_active
++            or (rdna_auto_w8a8 is None and rdna_explicit_int8 is None)
++            or getattr(target, "device", None) != "cuda"
++        ):
++            return None
++        import torch
++
++        from .rocm_bf16 import is_rocm_torch
++
++        if not is_rocm_torch(torch) or getattr(target, "dtype", None) != torch.bfloat16:
++            return None
++        return _native_build_act_int8(
++            target,
++            native_scheme,
++            family,
++            rdna_auto_w8a8 = rdna_auto_w8a8,
++            rdna_explicit_int8 = rdna_explicit_int8,
++        )
++    except Exception:  # noqa: BLE001 - unanswerable: build at load, as before
++        return None
++
++
+ def _rocm_hosted_int8_route_reason(
+     fam: Any,
+     target: Any,
+@@ -12182,6 +12250,17 @@ class DiffusionBackend:
+                     and native_scheme is None
+                     and getattr(target, "device", None) == "cuda"
+                 )
++                native_resident_act = _native_resident_cache_act(
++                    target,
++                    native_scheme,
++                    native_offload_scheme,
++                    getattr(fam, "name", None),
++                    kind = kind,
++                    rdna_auto_w8a8 = rdna_auto_w8a8,
++                    rdna_explicit_int8 = rdna_explicit_int8,
++                    forced_offload = _memory_request_forces_offload(memory_mode, cpu_offload),
++                    lora_active = _has_active_lora(loras),
++                )
+                 if transformer_quant_pinned is not None and not dense_quant_supported_kind(kind):
+                     transformer_quant_decline = dense_quant_unsupported_kind_reason(kind)
+                     transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+@@ -12800,6 +12879,7 @@ class DiffusionBackend:
+                 native_streamed = False
+                 # Set when an fp16-only card read its int8 DiT from the hosted ConvRot file (no at-load quantise).
+                 hosted_native_scheme = None
++                native_resident_hit = False
+ 
+                 def supply_vae(pipe_kwargs: dict[str, Any]) -> None:
+                     if "vae" not in pipe_kwargs:
+@@ -13259,6 +13339,48 @@ class DiffusionBackend:
+                                         pipe_kwargs["transformer"] = native_cached
+                                         native_scheme = native_offload_scheme
+                                         transformer_quant_engaged = native_offload_scheme
++                                if (
++                                    pipeline_seed_scheme is None
++                                    and native_resident_act is not None
++                                    and native_scheme == TQ_INT8
++                                    and hosted_native_scheme is None
++                                    and not _has_active_lora(loras)
++                                    and not _pipeline_prequant_skipped
++                                    and "transformer" not in pipe_kwargs
++                                    and self._native_resident_cache_plan_ok(
++                                        fam,
++                                        target,
++                                        base = base,
++                                        repo_id = repo_id,
++                                        memory_mode = memory_mode,
++                                        cpu_offload = cpu_offload,
++                                        base_local_dir = _base_local_dir,
++                                        fetch_base = fetch_base,
++                                        text_encoder_quant = text_encoder_quant,
++                                    )
++                                ):
++                                    # A hit skips the at-load quantise, as a hosted native read does.
++                                    resident_cached = self._native_quant_from_cache(
++                                        fam,
++                                        transformer_cls,
++                                        native_scheme,
++                                        target,
++                                        base = base,
++                                        source_base = _base_local_dir or fetch_base,
++                                        config_kwargs = {
++                                            "local_files_only": local_files_only,
++                                            "cache_dir": hub_cache_dir(),
++                                            **({"token": hf_token} if hf_token else {}),
++                                        },
++                                        cancel_check = lambda: self._raise_if_load_cancelled(
++                                            _load_token
++                                        ),
++                                        act_int8 = native_resident_act,
++                                    )
++                                    if resident_cached is not None:
++                                        pipe_kwargs["transformer"] = resident_cached
++                                        hosted_native_scheme = native_scheme
++                                        native_resident_hit = True
+                                 if (
+                                     pipeline_seed_scheme is None
+                                     and not _has_active_lora(loras)
+@@ -14164,7 +14286,14 @@ class DiffusionBackend:
+                             if rdna_explicit_int8 is not None and not keeps_resident:
+                                 # Measured resident only: an offloaded int8 DiT keeps the eager weight-only path.
+                                 rdna_explicit_int8 = None
+-                            if rdna_auto_w8a8 is not None and not keeps_resident:
++                            if native_resident_hit and not keeps_resident:
++                                # The dense DiT was never read: keep (and report) the cached int8 build.
++                                logger.info(
++                                    "diffusion.transformer_quant: the '%s' offload keeps the cached resident "
++                                    "int8 build",
++                                    plan.offload_policy,
++                                )
++                            elif rdna_auto_w8a8 is not None and not keeps_resident:
+                                 # Measured resident only: AUTO keeps bf16 when even the int8 plan offloads.
+                                 native_scheme = rdna_auto_w8a8 = None
+                                 plan = bf16_plan
+@@ -14232,23 +14361,12 @@ class DiffusionBackend:
+                                 native_kwargs = (
+                                     {
+                                         "offload": plan.offload_policy != OFFLOAD_NONE,
+-                                        "act_int8": native_scheme == TQ_INT8
+-                                        and (
+-                                            native_int8_act(target)
+-                                            or rdna_auto_w8a8 is not None
+-                                            or (
+-                                                rdna_explicit_int8 is not None
+-                                                and (
+-                                                    rdna_auto_w8a8_reason(
+-                                                        target, getattr(fam, "name", None)
+-                                                    )
+-                                                    is not None
+-                                                    or rdna_explicit_w8a8_reason(
+-                                                        target, getattr(fam, "name", None)
+-                                                    )
+-                                                    is not None
+-                                                )
+-                                            )
++                                        "act_int8": _native_build_act_int8(
++                                            target,
++                                            native_scheme,
++                                            getattr(fam, "name", None),
++                                            rdna_auto_w8a8 = rdna_auto_w8a8,
++                                            rdna_explicit_int8 = rdna_explicit_int8,
+                                         ),
+                                     }
+                                     if native_scheme is not None
+@@ -14330,7 +14448,8 @@ class DiffusionBackend:
+                                                 _load_token
+                                             ),
+                                             defer = True,
+-                                            native_cache = native_cache_ok,
++                                            native_cache = native_cache_ok
++                                            or (native_resident_act is not None and keeps_resident),
+                                         )
+                                     if not hasattr(pending_cache_write, "start"):
+                                         pending_cache_write = None
+@@ -16323,8 +16442,10 @@ class DiffusionBackend:
+         source_base: Optional[str],
+         config_kwargs: Optional[dict] = None,
+         cancel_check: Optional[Callable[[], None]] = None,
++        act_int8: Optional[bool] = None,
+     ) -> Any:
+-        """The forced-offload native ``transformer`` from the local prequant cache, or None. CUDA only. Never raises."""
++        """The native ``transformer`` from the local prequant cache, or None. CUDA only. Never raises. ``act_int8``:
++        the build's activation flag (default: the forced-offload build's, ``native_int8_act``)."""
+         try:
+             if fam is None or scheme is None or getattr(target, "device", None) != "cuda":
+                 return None
+@@ -16333,7 +16454,8 @@ class DiffusionBackend:
+             spec = native_spec(
+                 scheme,
+                 getattr(fam, "name", None),
+-                act_int8 = scheme == TQ_INT8 and native_int8_act(target),
++                act_int8 = scheme == TQ_INT8
++                and (native_int8_act(target) if act_int8 is None else bool(act_int8)),
+             )
+             module = read_for_load(
+                 fam,
+@@ -16356,6 +16478,45 @@ class DiffusionBackend:
+             logger.warning("diffusion.prequant_cache: native read skipped (%s)", exc)
+             return None
+ 
++    def _native_resident_cache_plan_ok(
++        self,
++        fam: Any,
++        target: Any,
++        *,
++        base: Optional[str],
++        repo_id: Optional[str],
++        memory_mode: Optional[str],
++        cpu_offload: bool,
++        base_local_dir: Optional[str],
++        fetch_base: Optional[str],
++        text_encoder_quant: Optional[str],
++    ) -> bool:
++        """Whether the load's int8 plan keeps the denoiser resident, priced on the whole card (as the hosted RDNA int8
++        read) and on the memory free now (the later in-place replan's view; a miss rebuilds as before). Never
++        raises."""
++        try:
++            memory = snapshot_device_memory(target)
++            for override in (replace(memory, free_mib = memory.total_mib), memory):
++                planned = self._seeded_pipeline_plan(
++                    TQ_INT8,
++                    target,
++                    base or repo_id or "",
++                    fam,
++                    memory_mode,
++                    cpu_offload,
++                    repo_id = repo_id or "",
++                    base_local_dir = base_local_dir,
++                    fetch_base = fetch_base,
++                    device_memory_override = override,
++                    text_encoder_quant = text_encoder_quant,
++                )
++                if planned is None or not plan_keeps_transformer_resident(planned):
++                    return False
++            return True
++        except Exception as exc:  # noqa: BLE001 - unanswerable: build at load, as before
++            logger.info("diffusion.prequant_cache: resident native read skipped (%s)", exc)
++            return False
++
+     @staticmethod
+     def _native_quant_build_streamed(
+         fam: Any,
+diff --git a/studio/backend/core/inference/diffusion_native_cache.py b/studio/backend/core/inference/diffusion_native_cache.py
+index 0a7a2f766..f315df458 100644
+--- a/studio/backend/core/inference/diffusion_native_cache.py
++++ b/studio/backend/core/inference/diffusion_native_cache.py
+@@ -17,6 +17,17 @@ from . import diffusion_prequant_cache as _cache
+ 
+ NATIVE_LAYOUT_VERSION = 1
+ NATIVE_META_KEY = "unsloth_native_layers"
++# Resident ROCm RDNA int8 builds (quantised at load on the card) are cached and read back too. =0 rebuilds every load.
++RESIDENT_CACHE_ENV = "UNSLOTH_DIFFUSION_NATIVE_CACHE_RESIDENT"
++
++
++def resident_cache_enabled() -> bool:
++    return (os.environ.get(RESIDENT_CACHE_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
+ 
+ 
+ def native_spec(
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+index 08e24b642..42ff2219a 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+@@ -282,6 +282,11 @@ def test_explicit_w8a8_reason_is_rocm_only(monkeypatch):
+ def test_load_path_asks_for_the_explicit_w8a8_table():
+     """The act_int8 decision at load reads ``rdna_explicit_w8a8_reason`` for an explicit int8 request."""
+     src = (_BACKEND / "core" / "inference" / "diffusion.py").read_text(encoding = "utf-8")
+-    i = src.index('"act_int8": native_scheme == TQ_INT8')
+-    block = src[i : src.index("if native_scheme is not None", i)]
++    i = src.index('"act_int8": _native_build_act_int8(')
++    assert (
++        "rdna_explicit_int8 = rdna_explicit_int8"
++        in src[i : src.index("if native_scheme is not None", i)]
++    )
++    i = src.index("def _native_build_act_int8(")
++    block = src[i : src.index("\ndef ", i + 1)]
+     assert "rdna_explicit_int8 is not None" in block and "rdna_explicit_w8a8_reason(" in block
+diff --git a/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+new file mode 100644
+index 000000000..14ae94d6b
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+@@ -0,0 +1,269 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A resident ROCm RDNA int8 build (quantised on the card at every load) is cached and read back like the
++forced-offload native build, keyed on the act flag the build itself used."""
++
++from __future__ import annotations
++
++import itertools
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++pytest.importorskip("safetensors")
++pytest.importorskip("accelerate")
++
++BACKEND = Path(__file__).resolve().parents[1]
++if str(BACKEND) not in sys.path:
++    sys.path.insert(0, str(BACKEND))
++
++from core.inference import diffusion as D  # noqa: E402
++from core.inference import diffusion_native_cache as NC  # noqa: E402
++from core.inference import diffusion_prequant_cache as C  # noqa: E402
++from core.inference import diffusion_transformer_quant as tq  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++FAMILY = "flux.1"
++RESIDENT_ENV = getattr(NC, "RESIDENT_CACHE_ENV", "UNSLOTH_DIFFUSION_NATIVE_CACHE_RESIDENT")
++BASE = "black-forest-labs/FLUX.1-schnell"
++ROCM = types.SimpleNamespace(device = "cuda", dtype = torch.bfloat16)
++
++
++def _fam():
++    return detect_family(BASE, override = FAMILY)
++
++
++@pytest.fixture
++def base_dir(tmp_path):
++    root = tmp_path / "FLUX.1-schnell"
++    torch.manual_seed(0)
++    model = diffusers.FluxTransformer2DModel(
++        patch_size = 1,
++        in_channels = 16,
++        num_layers = 1,
++        num_single_layers = 1,
++        attention_head_dim = 256,
++        num_attention_heads = 2,
++        joint_attention_dim = 512,
++        pooled_projection_dim = 64,
++        axes_dims_rope = (32, 112, 112),
++    )
++    model.save_pretrained(str(root / "transformer"), safe_serialization = True)
++    return str(root)
++
++
++@pytest.fixture(autouse = True)
++def cache_root(tmp_path, monkeypatch):
++    root = tmp_path / "cache"
++    monkeypatch.setenv(C.ENV_DIR, str(root))
++    monkeypatch.setenv(C.ENV_ASYNC, "0")
++    monkeypatch.delenv(C.ENV_MODE, raising = False)
++    monkeypatch.delenv(RESIDENT_ENV, raising = False)
++    monkeypatch.setattr(C, "_hub_source_stale", lambda shards, logger = None: False)
++    return root
++
++
++@pytest.fixture
++def rdna(monkeypatch):
++    """A ROCm torch whose RDNA explicit W8A8 table measured this family; the NVIDIA act flag is off (ROCm)."""
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch = None: True)
++    monkeypatch.setattr(D, "native_int8_act", lambda target: False)
++    monkeypatch.setattr(D, "rdna_auto_w8a8_reason", lambda target, family: None)
++    monkeypatch.setattr(D, "rdna_explicit_w8a8_reason", lambda target, family: "measured W8A8")
++
++
++def _act(**kw):
++    args = dict(
++        kind = "pipeline",
++        rdna_auto_w8a8 = None,
++        rdna_explicit_int8 = "explicit int8 on RDNA",
++        forced_offload = False,
++        lora_active = False,
++    )
++    args.update(kw)
++    target = args.pop("target", ROCM)
++    native = args.pop("native_scheme", "int8")
++    offload = args.pop("native_offload_scheme", None)
++    return D._native_resident_cache_act(target, native, offload, FAMILY, **args)
++
++
++def _build(base_dir, act_int8):
++    model = diffusers.FluxTransformer2DModel.from_pretrained(
++        base_dir, subfolder = "transformer", torch_dtype = torch.bfloat16
++    )
++    view = types.SimpleNamespace(transformer = model)
++    assert (
++        tq._quantize_native(
++            view,
++            "int8",
++            family = FAMILY,
++            min_features = tq.DEFAULT_MIN_LINEAR_FEATURES,
++            act_int8 = act_int8,
++            logger = None,
++        )
++        == "int8"
++    )
++    return model
++
++
++def _read(base_dir, **kw):
++    return D.DiffusionBackend._native_quant_from_cache(
++        _fam(),
++        diffusers.FluxTransformer2DModel,
++        "int8",
++        ROCM,
++        base = BASE,
++        source_base = base_dir,
++        **kw,
++    )
++
++
++def test_resident_rdna_build_round_trips_under_its_own_act_flag(base_dir, rdna):
++    act = _act()
++    assert act is True
++    # the act flag the load's in-place build uses is the one the read keys on
++    assert (
++        D._native_build_act_int8(
++            ROCM,
++            "int8",
++            FAMILY,
++            rdna_auto_w8a8 = None,
++            rdna_explicit_int8 = "explicit int8 on RDNA",
++        )
++        is act
++    )
++    built = _build(base_dir, act)
++    pipe = types.SimpleNamespace(transformer = built)
++    saved = D.DiffusionBackend._save_pipeline_quant_to_cache(
++        pipe,
++        _fam(),
++        [("transformer", built)],
++        loras = None,
++        base = BASE,
++        source_base = base_dir,
++        defer = True,
++        native_cache = act is not None,
++    )
++    assert isinstance(saved, str) and Path(saved).is_file()
++    # the forced-offload default (native_int8_act: False on ROCm) never finds the W8A8 entry
++    assert _read(base_dir) is None
++    read = _read(base_dir, act_int8 = act)
++    assert read is not None and read._unsloth_runtime_quant_info["cache_path"]
++    sa, sb = built.state_dict(), read.state_dict()
++    assert sa.keys() == sb.keys()
++    for k in sa:
++        assert sa[k].dtype == sb[k].dtype and torch.equal(sa[k], sb[k]), k
++    lin_a = next(m for m in built.modules() if type(m).__name__ == "NativeWeightOnlyLinear")
++    lin_b = next(m for m in read.modules() if type(m).__name__ == "NativeWeightOnlyLinear")
++    assert lin_a.act_int8 and lin_b.act_int8 and lin_a.rot_group == lin_b.rot_group
++
++
++def test_weight_only_resident_build_keys_apart(base_dir, rdna, monkeypatch):
++    monkeypatch.setattr(D, "rdna_explicit_w8a8_reason", lambda target, family: None)
++    act = _act()
++    assert act is False
++    built = _build(base_dir, act)
++    pipe = types.SimpleNamespace(transformer = built)
++    assert D.DiffusionBackend._save_pipeline_quant_to_cache(
++        pipe,
++        _fam(),
++        [("transformer", built)],
++        loras = None,
++        base = BASE,
++        source_base = base_dir,
++        native_cache = True,
++    )
++    assert _read(base_dir, act_int8 = True) is None
++    assert _read(base_dir, act_int8 = False) is not None
++
++
++def test_resident_cache_gates(rdna, monkeypatch):
++    assert _act() is True
++    assert _act(rdna_explicit_int8 = None, rdna_auto_w8a8 = "auto row") is True
++    # nothing outside the compiled resident RDNA int8 tiers
++    assert _act(rdna_explicit_int8 = None) is None
++    assert _act(forced_offload = True) is None
++    assert _act(lora_active = True) is None
++    assert _act(kind = "single_file") is None
++    assert _act(native_scheme = "fp8") is None
++    assert _act(native_scheme = None) is None
++    assert _act(native_offload_scheme = "int8") is None
++    assert _act(target = types.SimpleNamespace(device = "mps", dtype = torch.bfloat16)) is None
++    assert _act(target = types.SimpleNamespace(device = "cuda", dtype = torch.float16)) is None
++    monkeypatch.setenv(RESIDENT_ENV, "0")
++    assert _act() is None
++    monkeypatch.delenv(RESIDENT_ENV)
++    # NVIDIA keeps today's behaviour (its resident builds are torchao or hosted)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch = None: False)
++    assert _act() is None
++
++
++def test_build_act_flag_is_the_previous_inline_expression(monkeypatch):
++    for nat, auto_row, explicit_row in itertools.product((False, True), repeat = 3):
++        monkeypatch.setattr(D, "native_int8_act", lambda target, v = nat: v)
++        monkeypatch.setattr(
++            D, "rdna_auto_w8a8_reason", lambda t, f, v = auto_row: "row" if v else None
++        )
++        monkeypatch.setattr(
++            D, "rdna_explicit_w8a8_reason", lambda t, f, v = explicit_row: "row" if v else None
++        )
++        for scheme, auto, explicit in itertools.product(
++            ("int8", "fp8", None), (None, "auto"), (None, "explicit")
++        ):
++            old = scheme == "int8" and (
++                nat or auto is not None or (explicit is not None and (auto_row or explicit_row))
++            )
++            got = D._native_build_act_int8(
++                ROCM, scheme, FAMILY, rdna_auto_w8a8 = auto, rdna_explicit_int8 = explicit
++            )
++            assert bool(got) == bool(old)
++
++
++def test_plan_check_prices_the_whole_card_and_never_raises(monkeypatch):
++    seen = {}
++
++    class Memory:
++        free_mib = 1000
++        total_mib = 98304
++
++    def fake_replace(obj, **kw):
++        seen.update(kw)
++        return types.SimpleNamespace(free_mib = kw["free_mib"], total_mib = obj.total_mib)
++
++    monkeypatch.setattr(D, "snapshot_device_memory", lambda target: Memory())
++    monkeypatch.setattr(D, "replace", fake_replace)
++    monkeypatch.setattr(D, "plan_keeps_transformer_resident", lambda plan: plan == "resident")
++    backend = types.SimpleNamespace()
++    kw = dict(
++        base = BASE,
++        repo_id = BASE,
++        memory_mode = None,
++        cpu_offload = False,
++        base_local_dir = None,
++        fetch_base = None,
++        text_encoder_quant = None,
++    )
++    for plan, want in (("resident", True), ("offload", False), (None, False)):
++        backend._seeded_pipeline_plan = lambda *a, _p = plan, **k: _p
++        assert (
++            D.DiffusionBackend._native_resident_cache_plan_ok(backend, _fam(), ROCM, **kw) is want
++        )
++    assert seen["free_mib"] == 98304
++
++    # Whole card fits but the memory free now does not: the later replan would offload, so no read.
++    backend._seeded_pipeline_plan = lambda *a, **k: (
++        "offload" if k["device_memory_override"].free_mib == 1000 else "resident"
++    )
++    assert D.DiffusionBackend._native_resident_cache_plan_ok(backend, _fam(), ROCM, **kw) is False
++
++    def boom(*a, **k):
++        raise RuntimeError("no table")
++
++    backend._seeded_pipeline_plan = boom
++    assert D.DiffusionBackend._native_resident_cache_plan_ok(backend, _fam(), ROCM, **kw) is False
+diff --git a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+index 87e930657..7a922e700 100644
+--- a/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
++++ b/studio/backend/tests/test_diffusion_rdna_eager_w8a8.py
+@@ -153,8 +153,10 @@ def test_the_at_load_build_stays_weight_only():
+     # Only the hosted file serves the eager tier: quantising W8A8 at load costs ~40-60 s on gfx1151, so a load without
+     # the hosted file keeps today's weight-only build (never slower to its first image than before).
+     src = _load_src()
+-    i = src.index('"act_int8": native_scheme == TQ_INT8')
+-    block = src[i : src.index("if native_scheme is not None", i)]
++    i = src.index('"act_int8": _native_build_act_int8(')
++    assert "rdna_eager" not in src[i : src.index("if native_scheme is not None", i)]
++    i = src.index("def _native_build_act_int8(")
++    block = src[i : src.index("\ndef ", i + 1)]
+     assert "rdna_eager" not in block
+     assert "rdna_explicit_int8 is not None" in block and "rdna_explicit_w8a8_reason(" in block
+ 
