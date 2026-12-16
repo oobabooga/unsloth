@@ -150,10 +150,12 @@ def main() -> int:
         return done()
     password = "amdci-" + secrets.token_hex(8)
     pw_file = Path(home) / "amd_ci_probe_password.txt"
-    if pw_file.exists():
-        password = pw_file.read_text(encoding = "utf-8").strip()
-    else:
+    # --password only sets the first password: a later state's Studio refuses it.
+    first_launch = not pw_file.exists()
+    if first_launch:
         pw_file.write_text(password, encoding = "utf-8")
+    else:
+        password = pw_file.read_text(encoding = "utf-8").strip()
     port = _free_port()
     backend = args.checkout / "studio" / "backend"
     log_path = args.out.with_suffix(".studio.log")
@@ -161,7 +163,7 @@ def main() -> int:
     with open(log_path, "w", encoding = "utf-8") as log:
         proc = subprocess.Popen(
             [sys.executable, str(backend / "run.py"), "--host", "127.0.0.1", "--port", str(port),
-             "--api-only", "--password", password],
+             "--api-only", *(["--password", password] if first_launch else [])],
             cwd = str(backend), env = env, stdout = log, stderr = subprocess.STDOUT,
         )
     api = Api(f"http://127.0.0.1:{port}")
