@@ -460,6 +460,38 @@ def _save_to_workdir(image, workdir: str, account) -> dict:
     return {"name": name, "size": os.path.getsize(target), "gallery_image_id": image.id}
 
 
+def _names_resident(selected: str, status: dict) -> bool:
+    """Whether a name the model index cannot resolve still names the loaded model. Chat names a
+    loaded file ``<repo>:<file>`` from status, and a loose local file is never indexed that way."""
+    from core.inference.media_model_index import same_identity
+
+    # only the leading side: trailing whitespace may belong to the filename
+    selected = selected.lstrip()
+    repo = str(status.get("repo_id") or "")
+    if same_identity(selected, repo):
+        return True
+    filename = str(status.get("gguf_filename") or "")
+    for name in (repo, status.get("display_repo_id")):
+        # not stripped either: "/models " and "/models" are different folders
+        name = str(name or "")
+        if not name.strip():
+            continue
+        if not filename:
+            if same_identity(selected, name):
+                return True
+            continue
+        # the file half keeps filesystem case, which a repo id comparison would fold:
+        # a sibling file in the same folder is another model
+        cut = len(name)
+        if (
+            selected[cut : cut + 1] == ":"
+            and same_identity(selected[:cut], name)
+            and os.path.normcase(selected[cut + 1 :]) == os.path.normcase(filename)
+        ):
+            return True
+    return False
+
+
 def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) -> str:
     import asyncio
 
@@ -489,14 +521,14 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) 
     pinned_resident = None
     if selected := request_image_model.get():
         from core.inference.media_auto_switch import _resolve_pick, _retired_copy_as_base
-        from core.inference.media_model_index import IMAGE_TASK, resident_is_pick, same_identity
+        from core.inference.media_model_index import IMAGE_TASK, resident_is_pick
         from routes.inference import _resident_load
 
         pick = _resolve_pick(DIFFUSION, selected, IMAGE_TASK)
         if pick is not None:
             matches = resident_is_pick(status, selected, _retired_copy_as_base(pick))
         else:
-            matches = same_identity(selected, status.get("repo_id") or "")
+            matches = _names_resident(selected, status)
         if not matches:
             return "Error: a different image model is loaded. Unload it before using the selected generator."
         pinned_resident = _resident_load(status)
