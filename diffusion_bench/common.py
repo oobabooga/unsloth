@@ -386,7 +386,7 @@ def gpu_query(device: Optional[str] = None) -> dict:
 WEIGHT_MIN_BYTES = 64 << 20  # files this size and up are the weights a load streams (and the prequant caches)
 
 
-def cell_weight_files(cell: dict, limit: int = 64) -> list:
+def cell_weight_files(cell: dict, limit: int = 4096) -> list:
     """The large files a cell's load reads: its options.files (baseline UI / sd.cpp), the Hugging Face snapshot of
     its model repo (Studio, diffusers), and the cell's Studio home (prequant caches a returning launch reuses)."""
     opts = cell.get("options") or {}
@@ -403,6 +403,11 @@ def cell_weight_files(cell: dict, limit: int = 64) -> list:
             roots.append(str(hub / ("models--" + model.replace("/", "--")) / "blobs"))
     if opts.get("studio_home"):
         roots.append(str(opts["studio_home"]))
+    for extra in opts.get("drop_roots") or []:  # amd lane: every weight file a load can read
+        if extra == "HFHUB":
+            extra = str(Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or
+                                                                    Path.home() / ".cache" / "huggingface") / "hub"))
+        roots.append(str(extra))
     out, seen = [], set()
     for r in roots:
         p = Path(r)
