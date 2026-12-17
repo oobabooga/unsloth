@@ -470,6 +470,66 @@ def _engagement(cell: dict, backend, rec: dict) -> None:
             eng["fingerprint"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}", "levers": None}
 
 
+def _lane_snap(backend) -> dict:
+    """amd lane: the Studio server process tree's I/O and memory, from /proc (Linux) or psutil (elsewhere)."""
+    out: dict = {"t": time.time()}
+    try:
+        import psutil
+
+        srv = getattr(backend, "server", None)
+        pid = getattr(srv, "server_pid", None) or getattr(srv, "leader_pid", None)
+        if not pid:
+            out["error"] = "no server pid"
+            return out
+        root = psutil.Process(int(pid))
+        procs = [root] + root.children(recursive = True)
+        out["pids"] = [p.pid for p in procs]
+        agg = {"read_bytes": 0, "read_chars": 0, "rss_anon_kb": 0, "rss_file_kb": 0, "rss_shmem_kb": 0,
+               "vm_hwm_kb": 0, "maps_rs_n": 0, "maps_rs_bytes": 0, "maps_st_shared_bytes": 0,
+               "maps_st_private_bytes": 0, "private_bytes": 0, "rss_bytes": 0}
+        for p in procs:
+            try:
+                io = p.io_counters()
+                agg["read_bytes"] += int(getattr(io, "read_bytes", 0) or 0)
+                agg["read_chars"] += int(getattr(io, "read_chars", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                mi = p.memory_info()
+                agg["rss_bytes"] += int(mi.rss)
+                agg["private_bytes"] += int(getattr(mi, "private", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+            if not sys.platform.startswith("linux"):
+                continue
+            try:
+                with open(f"/proc/{p.pid}/status") as fh:
+                    for line in fh:
+                        k = line.split(":")[0]
+                        if k in ("RssAnon", "RssFile", "RssShmem", "VmHWM"):
+                            key = {"RssAnon": "rss_anon_kb", "RssFile": "rss_file_kb", "RssShmem": "rss_shmem_kb",
+                                   "VmHWM": "vm_hwm_kb"}[k]
+                            agg[key] += int(line.split()[1])
+                with open(f"/proc/{p.pid}/maps") as fh:
+                    for line in fh:
+                        f = line.split()
+                        if len(f) < 2:
+                            continue
+                        lo, hi = (int(x, 16) for x in f[0].split("-"))
+                        size = hi - lo
+                        if f[1] == "r--s":
+                            agg["maps_rs_n"] += 1
+                            agg["maps_rs_bytes"] += size
+                        if len(f) >= 6 and f[-1].endswith(".safetensors"):
+                            agg["maps_st_shared_bytes" if f[1].endswith("s") else "maps_st_private_bytes"] += size
+            except Exception:  # noqa: BLE001
+                pass
+        out.update(agg)
+    except Exception as exc:  # noqa: BLE001 - a snapshot never fails a cell
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, mem_block: dict | None = None) -> dict:
     cell = C.expand_env(cell)
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")  # torch indices == NVML / nvidia-smi indices
@@ -564,6 +624,15 @@ def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, m
             # the OS file cache the load starts from (between arms, a cold vs warm page cache moves load_s by tens
             # of seconds: a 6 GiB prequant file pushed out by another home cost 22 s); options.page_cache "drop"
             # asks the kernel to drop the weight files' clean pages first, and the residency after is what counts
+            for repo in opts.get("delete_hub_repos") or []:  # amd lane: free disk between items
+                hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or
+                                                                  Path.home() / ".cache" / "huggingface") / "hub")
+                d = hub / ("models--" + str(repo).replace("/", "--"))
+                if d.is_dir() and d.parent == hub:
+                    import shutil as _sh
+
+                    _sh.rmtree(d, ignore_errors = True)
+                    say(f"amd lane: deleted hub repo {repo} ({d})")
             rec["page_cache"] = C.page_cache_state(C.cell_weight_files(cell), drop = opts.get("page_cache") == "drop")
             pc = rec["page_cache"]
             say(f"page cache before load: {pc['method']} {pc.get('resident_frac')} of {pc['bytes'] / 2**30:.2f} GiB "
@@ -583,6 +652,7 @@ def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, m
         rec["timing"]["load_s"] = rec["load_s"]
         rec["phase"] = "render"
         rec["host_after_load"] = C.host_memory()
+        rec["lane_after_load"] = _lane_snap(backend)
         say(f"loaded in {rec['load_s']}s: {json.dumps(rec['status'], default = str)[:400]}")
 
         cadence = opts.get("cadence")
@@ -775,6 +845,7 @@ def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, m
             rec["smi_baseline_gib"] = rec["memory"]["baseline_vram_gib"] or 0.0
             rec["peak_smi_delta_gib"] = rec["memory"]["peak_vram_over_base_gib"] or 0.0
             rec["peak_own_gib"] = rec["memory"]["peak_vram_own_gib"] or 0.0
+        rec["lane_end"] = _lane_snap(backend) if backend is not None else None
         rec["host_end"] = C.host_memory()
         try:
             rec["env"] = C.env_fingerprint(backend.trees() if backend else None)

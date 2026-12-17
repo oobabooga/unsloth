@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import statistics
 import threading
 import time
@@ -251,9 +252,16 @@ def tree_rss_mib(pids: set) -> Optional[float]:
     except Exception:  # noqa: BLE001
         return None
     tot = 0
-    for pid in pids:
+    for pid in pids:  # amd lane: RssAnon (anonymous only) on Linux, total RSS elsewhere
         try:
-            tot += psutil.Process(pid).memory_info().rss
+            if sys.platform.startswith("linux"):
+                with open(f"/proc/{pid}/status") as fh:
+                    for line in fh:
+                        if line.startswith("RssAnon:"):
+                            tot += int(line.split()[1]) * 1024
+                            break
+            else:
+                tot += psutil.Process(pid).memory_info().rss
         except Exception:  # noqa: BLE001
             continue
     return tot / 2**20
