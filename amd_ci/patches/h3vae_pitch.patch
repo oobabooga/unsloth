@@ -1,5 +1,36 @@
+diff --git a/studio/backend/core/inference/diffusion_rocm_weight_pitch.py b/studio/backend/core/inference/diffusion_rocm_weight_pitch.py
+index 175ed8cfb4..1ff658a54b 100644
+--- a/studio/backend/core/inference/diffusion_rocm_weight_pitch.py
++++ b/studio/backend/core/inference/diffusion_rocm_weight_pitch.py
+@@ -179,6 +179,26 @@ def install(
+     return 1
+ 
+ 
++def pad_resident(
++    module: Any,
++    logger: Any = None,
++    family: Optional[str] = None,
++) -> int:
++    """Pad now, for weights already placed and before any activation exists (load time). The cache is emptied before,
++    so no padded copy lands in a cached block and pins its segment, and after, so the replaced storage goes back to the
++    device. Weights off the device stay contiguous. Returns the number padded."""
++    if module is None or _env() in ("0", "off", "false", "no"):
++        return 0
++    if pitch(_arch(0)) <= 0:
++        return 0
++    import torch
++
++    if _must_defer(torch):
++        return 0
++    _release_old_storage(torch)
++    return pad_weights(module, logger, family = family)
++
++
+ def _child_hook(root_ref: Any, mod: Any, args: Any) -> None:
+     root = root_ref()
+     handle = root.__dict__.get(_HOOK_ATTR) if root is not None else None
 diff --git a/studio/backend/core/inference/video_minimax_h3_vae.py b/studio/backend/core/inference/video_minimax_h3_vae.py
-index 23d43e9f39..9b49db379d 100644
+index 23d43e9f39..c21d6e86e3 100644
 --- a/studio/backend/core/inference/video_minimax_h3_vae.py
 +++ b/studio/backend/core/inference/video_minimax_h3_vae.py
 @@ -51,6 +51,10 @@ H3_ROCM_SINGLE_FRAME_ENV = "UNSLOTH_H3_ROCM_SINGLE_FRAME_ENCODER"
@@ -7,19 +38,22 @@ index 23d43e9f39..9b49db379d 100644
  H3_MPS_SINGLE_FRAME_ENV = "UNSLOTH_H3_MPS_SINGLE_FRAME_ENCODER"
  H3_VAE_LEVER_CALLS_ATTR = "_unsloth_h3_vae_lever_calls"
 +# ROCm gfx1151: the ViT decoder's 16-bit Linears (K 1024 / 2048 / 4096 / 8192) take the denoiser's K + 64 row pitch
-+# (diffusion_rocm_weight_pitch) on the first decode. "0" keeps them contiguous.
++# (diffusion_rocm_weight_pitch) at load, once the VAE is placed. "0" keeps them contiguous.
 +LEVER_ROCM_WEIGHT_PITCH = "rocm_weight_pitch"
 +H3_VAE_ROCM_PITCH_ENV = "UNSLOTH_H3_VAE_ROCM_PITCH"
  
  
  _TILE_BATCH_MAX = 4
-@@ -1865,6 +1869,21 @@ def _install_rocm_single_frame_encoder(vae: Any) -> int:
+@@ -1865,6 +1869,49 @@ def _install_rocm_single_frame_encoder(vae: Any) -> int:
      return _install_single_frame_encoder(vae)[1]
  
  
 +def _install_rocm_decoder_pitch(vae: Any, logger: Any = None) -> bool:
-+    """Arm the gfx11 Linear row pitch on the video VAE's ViT decoder: it pads on the first decode. Not the H3-Image VAE,
-+    whose ROCm tile graphs could capture the contiguous weights before the pad."""
++    """Re-store the video VAE's ViT decoder 16-bit Linears with the gfx11 K + 64 row pitch now, at load: the VAE is
++    placed and no activation exists yet, so the replaced storage goes straight back to the card (a pad inside the
++    first decode left it reserved: +0.85 GiB Linux, +2.5 GiB Windows on gfx1151). Weights still on the CPU (offload
++    rotation) stay contiguous, since a move would drop the pitch. Not the H3-Image VAE, whose ROCm tile graphs could
++    capture the contiguous weights."""
 +    if _env(H3_VAE_ROCM_PITCH_ENV) in _FALSE or not _on_rocm():
 +        return False
 +    if type(vae).__name__ != "AutoencoderKLMiniMaxH3":
@@ -29,13 +63,38 @@ index 23d43e9f39..9b49db379d 100644
 +        return False
 +    from . import diffusion_rocm_weight_pitch as rocm_weight_pitch
 +
-+    return rocm_weight_pitch.install(decoder, logger, family = "minimax-h3 vae") > 0
++    import torch
++
++    device = next((p.device for p in decoder.parameters()), None)
++    on_card = device is not None and device.type == "cuda"
++    before = _reserved_mib(torch, device) if on_card else None
++    n = rocm_weight_pitch.pad_resident(decoder, logger, family = "minimax-h3 vae")
++    if n and before is not None and logger is not None:
++        after = _reserved_mib(torch, device)
++        if after is not None:
++            logger.info(
++                "video.h3_vae_fast: decoder pitch at load, reserved %d -> %d MiB, allocated %d MiB",
++                before[0],
++                after[0],
++                after[1],
++            )
++    return n > 0
++
++
++def _reserved_mib(torch: Any, device: Any) -> Optional[tuple]:
++    try:
++        return (
++            torch.cuda.memory_reserved(device) >> 20,
++            torch.cuda.memory_allocated(device) >> 20,
++        )
++    except Exception:  # noqa: BLE001 - log only
++        return None
 +
 +
  def _install_single_frame_encoder(vae: Any) -> tuple:
      """``(lever, wrapped conv count)``; ``(None, 0)`` when no single-frame lever applies."""
      lever = _single_frame_lever()
-@@ -1962,6 +1981,12 @@ def apply_h3_vae_speedups(
+@@ -1962,6 +2009,12 @@ def apply_h3_vae_speedups(
                      "video.h3_vae_fast: single_frame_encoder failed, keeping the stock path: %s",
                      exc,
                  )
@@ -44,21 +103,21 @@ index 23d43e9f39..9b49db379d 100644
 +                engaged.append(LEVER_ROCM_WEIGHT_PITCH)
 +        except Exception as exc:  # noqa: BLE001 - optimisation only
 +            if logger is not None:
-+                logger.warning("video.h3_vae_fast: decoder weight pitch not armed: %s", exc)
++                logger.warning("video.h3_vae_fast: decoder weight pitch not applied: %s", exc)
      if not planned or not cuda_fast_path_available(vae):
          # not bitwise, so off when the plan is empty (speed_mode="off")
          try:
 diff --git a/studio/backend/tests/test_video_minimax_h3_vae_rocm_pitch.py b/studio/backend/tests/test_video_minimax_h3_vae_rocm_pitch.py
 new file mode 100644
-index 0000000000..c7e399901f
+index 0000000000..ba9b3c58e6
 --- /dev/null
 +++ b/studio/backend/tests/test_video_minimax_h3_vae_rocm_pitch.py
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,156 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
-+"""MiniMax-H3 video VAE on ROCm gfx1151: the ViT decoder's 16-bit Linears take the denoiser's K + 64 row pitch on the
-+first decode (CPU tensors stand in for the card, no GPU)."""
++"""MiniMax-H3 video VAE on ROCm gfx1151: the ViT decoder's 16-bit Linears take the denoiser's K + 64 row pitch at load,
++before any decode (CPU tensors stand in for the card, no GPU)."""
 +
 +from __future__ import annotations
 +
@@ -133,7 +192,7 @@ index 0000000000..c7e399901f
 +        return vae.decoder(torch.randn(1, 3, 1024, dtype = torch.bfloat16))
 +
 +
-+def test_first_decode_pads_the_decoder_linears_on_gfx1151(gfx1151):
++def test_load_pads_the_decoder_linears_on_gfx1151(gfx1151):
 +    torch.manual_seed(0)
 +    vae = AutoencoderKLMiniMaxH3()
 +    weights = [lin.weight.detach().clone() for lin in _linears(vae)]
@@ -143,15 +202,26 @@ index 0000000000..c7e399901f
 +    vae2 = AutoencoderKLMiniMaxH3()
 +    vae2.load_state_dict(vae.state_dict())
 +    got = H.apply_h3_vae_speedups(vae2, speed_mode = "default", consumer_gpu = True)
-+    with torch.no_grad():
-+        out = vae2.decoder(x)
++    # padded by the load itself: no decode has run, so no activation shares the allocator with the swap
 +    for block in vae2.decoder.transformer_blocks:
 +        assert _padded(block.to_q) and _padded(block.ff)
 +        assert not _padded(block.small)
 +    assert LEVER in got
++    assert not vae2.decoder._forward_pre_hooks  # nothing left to run on the first decode
 +    for lin, w in zip(_linears(vae2), weights):
 +        assert torch.equal(lin.weight, w)
++    with torch.no_grad():
++        out = vae2.decoder(x)
 +    assert torch.equal(out, ref)
++
++
++def test_decoder_off_the_card_stays_contiguous(gfx1151, monkeypatch):
++    # offload rotation: the weights are on the CPU at load, and a later move would drop the pitch anyway
++    monkeypatch.setattr(wp, "_DEVICE_TYPES", ("cuda",))
++    vae = AutoencoderKLMiniMaxH3()
++    assert LEVER not in H.apply_h3_vae_speedups(vae, speed_mode = "default", consumer_gpu = True)
++    _decode(vae)
++    assert not any(_padded(lin) for lin in _linears(vae))
 +
 +
 +@pytest.mark.parametrize(
