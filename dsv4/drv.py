@@ -684,6 +684,54 @@ def swap_llama_bin(home, which):
     return {"exe": hits[0], "libdir": str(libdir), "src": str(src), "copied": n, "version": ver}
 
 
+RAW_TEMPLATE = {}
+
+
+def raw_arm(name, arm, R, home):
+    """Run this arm's first Vulkan argv (else the first arm's) straight against the installed (swapped) llama-server, without Studio:
+    exit code and first error lines within 300 s (a server that comes up is stopped)."""
+    exe = "llama-server.exe" if WIN else "llama-server"
+    vk = [sp.get("argv") for sp in R.get("spawns") or [] if sp.get("argv") and "Vulkan0" in sp.get("argv")]
+    if vk and "argv" not in RAW_TEMPLATE:
+        RAW_TEMPLATE["argv"] = vk[0]
+    argv = list(vk[0] if vk else RAW_TEMPLATE.get("argv") or [])
+    R["studio_used_vulkan"] = bool(vk)
+    if not argv:
+        R["raw"] = "no Vulkan argv captured"; return
+    real = sorted(glob.glob(str(home / "llama.cpp" / "**" / (exe + ".real" if (arm.get("strip_args") and not WIN) else exe)), recursive=True), key=len)
+    real = [p for p in real if p.endswith(exe)] or sorted(glob.glob(str(home / "llama.cpp" / "**" / exe), recursive=True), key=len)
+    argv[0] = real[0]
+    for flag in arm.get("strip_args") or []:
+        argv = [a for a in argv if a != flag]
+    if "--api-key-file" in argv:
+        i = argv.index("--api-key-file"); del argv[i:i + 2]
+    if "--port" in argv:
+        s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); argv[argv.index("--port") + 1] = str(s_.getsockname()[1]); s_.close()
+    env = dict(os.environ, **(arm.get("env") or {}))
+    if not WIN:
+        env["LD_LIBRARY_PATH"] = os.path.dirname(real[0]) + ":" + os.path.dirname(os.path.realpath(real[0])) + ":" + env.get("LD_LIBRARY_PATH", "")
+    lp = O / ("raw_%s.log" % name)
+    t0 = time.time(); rc = None
+    with open(lp, "w", encoding="utf-8") as fh:
+        pr = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=A.work)
+        while time.time() - t0 < 300:
+            rc = pr.poll()
+            if rc is not None:
+                break
+            try:
+                if "server is listening" in lp.read_text(encoding="utf-8", errors="replace"):
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(2)
+        if rc is None:
+            pr.kill(); pr.wait(); rc = "running (stopped by harness)"
+    txt = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+    errs = [l[-300:] for l in txt if re.search(r"(?i)(error|abort|failed|cannot|SET_ROWS|pre-allocated|GGML_ASSERT|listening)", l)][:12]
+    R["raw"] = {"rc": rc, "s": round(time.time() - t0), "argv": argv, "first_errors": errs, "log": lp.name}
+    log("raw", name, "rc", rc, errs[:3])
+
+
 def run_arms(home, env):
     import hashlib, tarfile
     arms = json.loads((HERE / A.arms).read_text(encoding="utf-8"))
@@ -796,6 +844,12 @@ def run_arms(home, env):
         R["crashed"] = any(sp.get("gone") and sp.get("phase", "").startswith(name) for sp in R["spawns"])
         save()
         stop_studio(st)
+        if arm.get("load_only"):
+            try:
+                raw_arm(name, arm, R, home)
+            except Exception as e:  # noqa: BLE001
+                R["raw_error"] = "%s: %s" % (type(e).__name__, e)
+            save()
         d = O / ("studio_logs_" + name); d.mkdir(exist_ok=True)
         for p in glob.glob(str(home / "**" / "logs" / "**" / "*.log"), recursive=True):
             if os.path.getmtime(p) >= t_arm - 5:
