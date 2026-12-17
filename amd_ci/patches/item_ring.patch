@@ -1,0 +1,154 @@
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 67cdaf2cdd..2bedc9b900 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -19,7 +19,10 @@ PREFETCH_SKIP_CACHED_ENV = "UNSLOTH_DIFFUSION_PREFETCH_SKIP_CACHED"
+ PREFETCH_TE_ENV = "UNSLOTH_DIFFUSION_PREFETCH_TE"
+ FAST_UPLOAD_ENV = "UNSLOTH_DIFFUSION_FAST_UPLOAD"
+ FAST_UPLOAD_GGUF_ENV = "UNSLOTH_DIFFUSION_FAST_UPLOAD_GGUF"
++# ``0`` keeps the stock pageable ``.to`` on a Windows ROCm APU; ``1`` also takes the ring on a Linux ROCm APU.
++FAST_UPLOAD_APU_ENV = "UNSLOTH_DIFFUSION_FAST_UPLOAD_APU"
+ _SWITCH_OFF = ("0", "off", "false", "no")
++_SWITCH_FORCE = ("1", "on", "true", "yes", "force")
+ 
+ _PREFETCH_THREADS = 8
+ _PREFETCH_READ_BYTES = 64 << 20
+@@ -59,6 +62,22 @@ def fast_upload_enabled() -> bool:
+     return _switch_on(FAST_UPLOAD_ENV)
+ 
+ 
++def apu_ring_wanted(device: Any) -> bool:
++    """A Windows ROCm APU (Strix Halo) takes the ring although it pins no weights. Its stock ``.to`` from pageable
++    host memory copies at about 1.8-2.4 GB/s on a gfx1151 runner (the resident placement of FLUX.3 klein int8, Z-Image or
++    Krea-2: 5.6 / 7.3 / 9-18 s per load, against 0.8-2.2 s for the same bytes on Linux ROCm). The ring holds 16
++    pinned 16 MiB slots for the length of the copy and frees them after, so the RAM the APU's own memory comes from
++    is not kept locked (#15077). Linux ROCm APUs already copy at RAM speed and keep the stock ``.to``."""
++    raw = (os.environ.get(FAST_UPLOAD_APU_ENV) or "").strip().lower()
++    if raw in _SWITCH_OFF:
++        return False
++    from .host_pinning import rocm_is_integrated
++
++    if not rocm_is_integrated(device):
++        return False
++    return raw in _SWITCH_FORCE or sys.platform == "win32"
++
++
+ class LoadPrefetch:
+     """Handle on a running prefetch: ``stop`` ends the reads at the next request boundary."""
+ 
+@@ -725,8 +744,13 @@ def fast_upload(
+             from .host_pinning import host_pinning_allowed
+ 
+             target = torch.device(device)
+-            # The ring is pinned memory: an integrated GPU takes the stock ``.to`` instead.
+-            if target.type == "cuda" and torch.cuda.is_available() and host_pinning_allowed(target):
++            # The ring is pinned memory: an integrated GPU takes the stock ``.to`` instead, except a Windows ROCm
++            # APU, whose pageable copy is the slow part of the load (apu_ring_wanted).
++            if (
++                target.type == "cuda"
++                and torch.cuda.is_available()
++                and (host_pinning_allowed(target) or apu_ring_wanted(target))
++            ):
+                 if target.index is None:
+                     target = torch.device("cuda", torch.cuda.current_device())
+                 sources = _upload_candidates(modules, target)
+diff --git a/studio/backend/tests/test_diffusion_fast_load_rocm_apu_ring.py b/studio/backend/tests/test_diffusion_fast_load_rocm_apu_ring.py
+new file mode 100644
+index 0000000000..a3abad10a1
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_fast_load_rocm_apu_ring.py
+@@ -0,0 +1,94 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Windows ROCm APU places resident weights through the pinned upload ring; every other integrated GPU keeps the
++stock pageable ``.to`` (#15077). GPU-free: the device classifiers and the ring itself are stubbed."""
++
++from __future__ import annotations
++
++import sys
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_fast_load as fl  # noqa: E402
++from core.inference import host_pinning  # noqa: E402
++
++
++@pytest.fixture
++def device(monkeypatch):
++    """``device(platform, kind)`` with kind one of ``rocm_apu``, ``cuda_igpu``, ``discrete``."""
++    rings: list = []
++
++    def ring(sources, target):
++        rings.append(target)
++        return [src.detach().clone() for src in sources]
++
++    def make(platform: str, kind: str) -> list:
++        monkeypatch.setattr(sys, "platform", platform)
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++        monkeypatch.setattr(host_pinning, "host_pinning_allowed", lambda d = None: kind == "discrete")
++        monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda d = None: kind == "rocm_apu")
++        monkeypatch.setattr(fl, "_ring_copy", ring)
++        monkeypatch.setattr(fl, "_UPLOAD_MIN_TOTAL_BYTES", 0)
++        monkeypatch.setattr(fl, "_UPLOAD_MIN_TENSOR_BYTES", 0)
++        monkeypatch.delenv(fl.FAST_UPLOAD_ENV, raising = False)
++        monkeypatch.delenv(
++            getattr(fl, "FAST_UPLOAD_APU_ENV", "UNSLOTH_DIFFUSION_FAST_UPLOAD_APU"), raising = False
++        )
++        return rings
++
++    return make
++
++
++def _staged(module) -> int:
++    with fl.fast_upload([module], "cuda") as staged:
++        return staged
++
++
++def test_a_windows_rocm_apu_places_through_the_ring(device):
++    rings = device("win32", "rocm_apu")
++    module = torch.nn.Linear(64, 64)
++    assert _staged(module) == 2
++    assert rings == [torch.device("cuda", 0)]
++
++
++@pytest.mark.parametrize(
++    "platform, kind",
++    [("linux", "rocm_apu"), ("win32", "cuda_igpu"), ("linux", "cuda_igpu")],
++)
++def test_other_integrated_gpus_keep_the_stock_copy(device, platform, kind):
++    rings = device(platform, kind)
++    assert _staged(torch.nn.Linear(64, 64)) == 0
++    assert rings == []
++
++
++@pytest.mark.parametrize("platform", ["win32", "linux"])
++def test_a_discrete_gpu_is_unchanged(device, platform):
++    rings = device(platform, "discrete")
++    assert _staged(torch.nn.Linear(64, 64)) == 2
++    assert len(rings) == 1
++
++
++@pytest.mark.parametrize("value", ["0", "off"])
++def test_the_apu_switch_turns_the_windows_ring_off(device, monkeypatch, value):
++    rings = device("win32", "rocm_apu")
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_FAST_UPLOAD_APU", value)
++    assert _staged(torch.nn.Linear(64, 64)) == 0
++    assert rings == []
++
++
++def test_the_apu_switch_forces_the_ring_on_a_linux_rocm_apu(device, monkeypatch):
++    rings = device("linux", "rocm_apu")
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_FAST_UPLOAD_APU", "1")
++    assert _staged(torch.nn.Linear(64, 64)) == 2
++    assert len(rings) == 1
++
++
++def test_the_global_fast_upload_switch_still_wins(device, monkeypatch):
++    rings = device("win32", "rocm_apu")
++    monkeypatch.setenv(fl.FAST_UPLOAD_ENV, "0")
++    assert _staged(torch.nn.Linear(64, 64)) == 0
++    assert rings == []
