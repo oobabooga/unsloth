@@ -67,9 +67,12 @@ def unpack_art(W, art, name):
     if os.path.isdir(art):
         for f in os.listdir(art):
             shutil.copy2(os.path.join(art, f), os.path.join(d, f))
+    elif art.endswith(".zip"):
+        zipfile.ZipFile(art).extractall(d)
     else:
         tarfile.open(art).extractall(d)
-    return d
+    hit = [r for r, _, fs in os.walk(d) if "llama-server" + EXE in fs]
+    return hit[0] if hit else d
 
 
 def capture(cap_py, studio_be, binp, model, label, O, envs=(), ctx="0"):
@@ -175,6 +178,7 @@ def main():
     ap.add_argument("--work", required=True); ap.add_argument("--os", required=True)
     ap.add_argument("--art-hip", default=""); ap.add_argument("--art-vk", default="")
     ap.add_argument("--rounds", type=int, default=3); ap.add_argument("--budget-min", type=float, default=125)
+    ap.add_argument("--mode", default="full", help="full | st619 (row 30 on Studio's own argv only: auto vs --cpu-host-buffer on)")
     a = ap.parse_args()
     F.load_shas()
     W = os.path.abspath(a.work); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True)
@@ -236,8 +240,11 @@ def main():
                      ("hip_b", be, hb, [SW_B + "=1"]), ("hip_cb", be, hb, [SW_C + "=1", SW_B + "=1"])]
         if "vk" in bins:
             vb = os.path.join(bins["vk"], "llama-server" + EXE)
-            plan += [("vk_main", bem, vb, []), ("vk_off", be, vb, []), ("vk_c", be, vb, [SW_C + "=1"]), ("vk_b", be, vb, [SW_B + "=1"]),
-                     ("vk_cb", be, vb, [SW_C + "=1", SW_B + "=1"])]
+            if a.mode == "st619":
+                plan += [("vk_off", bem, vb, [])]
+            else:
+                plan += [("vk_main", bem, vb, []), ("vk_off", be, vb, []), ("vk_c", be, vb, [SW_C + "=1"]), ("vk_b", be, vb, [SW_B + "=1"]),
+                         ("vk_cb", be, vb, [SW_C + "=1", SW_B + "=1"])]
         for lab, b_, binp, envs in plan:
             caps[lab] = capture(cap_py, b_, binp, M, lab, O, envs)
     except Exception as e:
@@ -277,6 +284,21 @@ def main():
         st["groups"]["kld_hip"] = kld(O, hb, M, [1024, 2048, 256], B, "hip"); save()
         arms = [mk_arm("off2048", hb, set_ub(off, 2048), M, files, se)]
         st["groups"]["hipprobe"] = run_group(O, "hipprobe", arms, 1, ["pp8k"], B, per); save()
+    if "vk" in bins and clean.get("vk_off"):
+        # row 30 on Studio's own Vulkan argv (Windows: -ngl -1 --fit off leaves ~11 GB of CPU weights out of Vulkan_Host under #619 AUTO)
+        vb = bins["vk"]; voff = clean["vk_off"]; se = senv_of(caps["vk_off"])
+        arms = [mk_arm("st_auto", vb, voff, M, files, se), mk_arm("st_hoston", vb, voff + ["--cpu-host-buffer", "on"], M, files, se),
+                mk_arm("st_auto_aa", vb, voff, M, files, se)]
+        if a.mode == "st619":
+            st["groups"]["vkst619"] = run_group(O, "vkst619", arms, R, ["pp512", "pp8k", "d16k", "d0"], B, 90.0); save()
+            st["wall_s"] = round(time.time() - T0); save()
+            r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(HERE, "b4summ.py"), O], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            open(os.path.join(O, "SUMMARY.md"), "w", encoding="utf-8").write(r.stdout + r.stderr); log("\n" + r.stdout + r.stderr[-3000:])
+            print("=== B4 DONE ===", flush=True)
+            return 0
+        st619_arms = arms
+    else:
+        st619_arms = None
     if "vk" in bins:
         vb = bins["vk"]
         voff = clean.get("vk_off")
@@ -302,6 +324,8 @@ def main():
             se = senv_of(caps["vk_off"])
             arms = [mk_arm("b2048", vb, set_ub(voff, 2048), M, files, dict(se, **on_b))]
             st["groups"]["vkprobe"] = run_group(O, "vkprobe", arms, 1, ["pp8k"], B, per); save()
+    if st619_arms and a.os == "linux":
+        st["groups"]["vkst619"] = run_group(O, "vkst619", st619_arms, R, ["pp512", "pp8k", "d16k", "d0"], B, 90.0); save()
     st["wall_s"] = round(time.time() - T0); save()
     r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(HERE, "b4summ.py"), O], capture_output=True, text=True, encoding="utf-8", errors="replace")
     open(os.path.join(O, "SUMMARY.md"), "w", encoding="utf-8").write(r.stdout + r.stderr); log("\n" + r.stdout + r.stderr[-3000:])
