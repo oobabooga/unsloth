@@ -301,6 +301,9 @@ def unsloth_exe(home):
     return w
 
 
+CREDS = {}
+
+
 class Studio:
     def __init__(self, home, env):
         self.home = home; self.env = env; self.token = None; self.proc = None
@@ -324,18 +327,23 @@ class Studio:
                 if self.proc.poll() is not None:
                     raise RuntimeError("studio exited rc=%s" % self.proc.returncode)
                 time.sleep(3)
-        boot = None
-        for _ in range(120):
-            c = glob.glob(str(self.home / "**" / ".bootstrap_password"), recursive=True)
-            if c and Path(c[0]).read_text(encoding="utf-8").strip():
-                boot = Path(c[0]); break
-            time.sleep(1)
-        bp = boot.read_text(encoding="utf-8").strip()
-        tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": bp})
-        try:
-            tok = http(self.base + "/api/auth/change-password", {"current_password": bp, "new_password": secrets.token_urlsafe(14)}, token=tok["access_token"])
-        except Exception as e:  # noqa: BLE001
-            log("change-password", e)
+        if CREDS.get("pw"):  # a later arm: the bootstrap password was consumed by the first arm's change-password
+            tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": CREDS["pw"]})
+        else:
+            boot = None
+            for _ in range(120):
+                c = glob.glob(str(self.home / "**" / ".bootstrap_password"), recursive=True)
+                if c and Path(c[0]).read_text(encoding="utf-8").strip():
+                    boot = Path(c[0]); break
+                time.sleep(1)
+            bp = boot.read_text(encoding="utf-8").strip()
+            tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": bp})
+            newpw = secrets.token_urlsafe(14)
+            try:
+                tok = http(self.base + "/api/auth/change-password", {"current_password": bp, "new_password": newpw}, token=tok["access_token"])
+                CREDS["pw"] = newpw
+            except Exception as e:  # noqa: BLE001
+                log("change-password", e); CREDS["pw"] = bp
         self.token = tok["access_token"]
         log("studio up", self.base)
 
