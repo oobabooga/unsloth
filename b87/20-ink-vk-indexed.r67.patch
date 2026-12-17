@@ -1,0 +1,180 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 0b15faae7f..6d0570292b 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -7172,6 +7172,9 @@ def _llama_lib_reuses_pageable_moe_cache(
+         return False
+ 
+ 
++_INKLING2_VK_INDEXED = os.environ.get("UNSLOTH_INKLING2_VK_INDEXED") == "1"
++
++
+ class _Inkling2BandedSupport(NamedTuple):
+     """backend: ggml GPU backend, None if unknown; quant_kv: quantized banded K/V + shared mask;
+     tile_kv: every visible CUDA card dequantizes q8_0 / q4_0 in the tile (Turing MMA);
+@@ -13935,6 +13938,7 @@ class LlamaCppBackend:
+         # Set from reserves_micro_batch_outputs() by the callers that know the binary.
+         self._reserves_micro_batch_outputs: bool = False
+         self._qsa_kv_rows_ids: frozenset = frozenset()
++        self._inkling2_vk_indexed = False
+         # None resolves the installed build on first use.
+         self._inkling2_banded_support: Optional[_Inkling2BandedSupport] = None
+         self._resumes_thoughts: bool = True
+@@ -27518,6 +27522,43 @@ class LlamaCppBackend:
+                 widest = max(widest, heads)
+         return (widest or n_kv or 1) * (key_len + val_len)
+ 
++    def _inkling2_vk_indexed_apu(self, binary: str, model_path: str, draft_path: str) -> bool:
++        """Match the one-slot Vulkan FA reserve measured on Inkling 2 Mini."""
++        if (
++            sys.platform != "win32"
++            or self._architecture != "inkling2_loop"
++            or self._context_length != 1048576
++            or self._n_layers != 48
++            or self._embedding_length != 2304
++            or self._inkling2_bias_heads() != 24
++            or self._n_kv_heads != 8
++            or self._kv_key_length != 128
++            or self._kv_value_length != 128
++            or os.path.basename(model_path) != "Inkling-2-Mini-UD-Q4_K_XL.gguf"
++            or os.path.basename(draft_path) != "dspark-Inkling-2-Mini-Q8_0_Old.gguf"
++            or self._inkling2_banded().backend != "vulkan"
++            or not self._inkling2_banded().banded_pos
++        ):
++            return False
++        try:
++            rows = self._run_vulkan_probe(binary)
++            return bool(
++                len(rows) == 1
++                and rows[0].get("type_known")
++                and rows[0].get("is_igpu")
++                and re.search(r"\b8060S\b", rows[0].get("name") or "", re.I)
++                and (self._total_system_memory_mib() or 0) >= 120 * 1024
++                and (self._available_system_memory_mib() or 0) >= 96 * 1024
++                and _lib_dir_matches(
++                    _llama_lib_dir(binary),
++                    ("ggml-vulkan.dll", "libggml-vulkan.so*"),
++                    re.compile(rb"data_bias_idx\x00"),
++                )
++            )
++        except Exception as exc:
++            logger.debug("Inkling 2 Vulkan indexed FA probe failed: %s", exc)
++            return False
++
+     def _inkling2_banded_terms(
+         self,
+         n_ctx: int,
+@@ -27818,6 +27859,20 @@ class LlamaCppBackend:
+                 + ub
+                 * (self._INKLING2_REL_BIAS_BYTES_PER_HEAD * n_head + self._INKLING2_REL_INDEX_BYTES)
+             )
++            if (
++                getattr(self, "_inkling2_vk_indexed", False)
++                and flash_attn
++                and not layer_split
++                and not swa_full
++                and n_parallel == 1
++                and ub == 512
++                and cache_type_kv == "f16"
++                and n_ctx <= 1048576
++            ):
++                # Non-banded Vulkan FA reads an i32 index and a small bias table.
++                # At 576256, GPU + host scratch is 8643 MiB (~31 B per KQ cell).
++                # Budget 56 B including regrowth, plus 512 MiB for short prompts.
++                return min(per_tok * n_ctx, 56 * ub * n_ctx + 512 * 1024**2)
+             if not flash_attn:
+                 per_tok += ub * n_head * 4
+             return int(per_tok * n_ctx)
+@@ -34871,6 +34926,7 @@ class LlamaCppBackend:
+                 )
+             except Exception:
+                 self._qsa_kv_rows_ids = frozenset()
++            self._inkling2_vk_indexed = False
+             if self._architecture in _INKLING2_ARCHS:
+                 self._inkling2_banded_support = self.inkling2_banded_support(binary)
+             self._resumes_thoughts = self.resumes_thoughts(binary)
+@@ -35443,6 +35499,28 @@ class LlamaCppBackend:
+                     # drives GPU-aware speculative defaults, the list feeds the CPU-fallback check.
+                     _detected_gpus = list(gpus)
+                     self._detected_gpu_count = len(_detected_gpus)
++                    if (
++                        _INKLING2_VK_INDEXED
++                        and is_vulkan_backend
++                        and intent.n_parallel_from_default
++                        and cache_ram is None
++                        and ctx_checkpoints is None
++                        and intent.spec_draft_n_max is None
++                        and _spec_canon_requested == "auto"
++                        and gpu_memory_mode == "auto"
++                        and not (requested_ctx or extra_args or gpu_ids or tensor_parallel or n_cpu_moe)
++                        and not (n_batch or n_ubatch or swa_full)
++                        and not any(k.startswith("LLAMA_ARG_") for k in os.environ)
++                        and planned_flash_attn
++                        and _planned_cache_pair == ("f16", "f16")
++                        and _spec_canon == "dspark"
++                        and mtp_draft_path
++                        and len(gpus) == 1
++                        and gpus[0][1] >= 93 * 1024
++                        and self._inkling2_vk_indexed_apu(binary, model_path, mtp_draft_path)
++                    ):
++                        self._inkling2_vk_indexed = True
++                        logger.info("Inkling 2 Vulkan indexed FA pricing enabled for one-slot F16 plans")
+                     _auto_tp_reason = auto_tensor_split_reason(
+                         platform = sys.platform,
+                         backends = self._installed_ggml_backends(binary),
+diff --git a/studio/backend/tests/test_inkling2_banded_quant_kv.py b/studio/backend/tests/test_inkling2_banded_quant_kv.py
+index 7cd0697bc7..bca8b74b70 100644
+--- a/studio/backend/tests/test_inkling2_banded_quant_kv.py
++++ b/studio/backend/tests/test_inkling2_banded_quant_kv.py
+@@ -761,3 +761,51 @@ class TestBandedPositionReserve:
+             assert fixed._compute_buffer_ctx_bytes(65536, ub, "f16", n_parallel = 4, **kw) == (
+                 dense._compute_buffer_ctx_bytes(65536, ub, "f16", n_parallel = 4, **kw)
+             )
++
++
++def test_vk_indexed_scratch_only_for_single_slot_f16_fa():
++    b = _inkling2_mini(_Inkling2BandedSupport("vulkan", banded_pos = True))
++    b._architecture = "inkling2_loop"
++    estimate = b._compute_buffer_ctx_bytes
++    for ctx in (576256, 1048576):
++        assert estimate(ctx, 512, "f16") == 198 * 512 * ctx
++    ctx = 1048576
++    cases = [
++        (512, "f16", dict(n_parallel = 2)),
++        (512, "f16", dict(layer_split = True)),
++        (512, "f16", dict(swa_full = True)),
++        (512, "f16", dict(flash_attn = False)),
++        (256, "f16", {}),
++        (1024, "f16", {}),
++        (512, "q8_0", {}),
++        (512, "bf16", {}),
++    ]
++    stock = [estimate(ctx, ub, kv, **kw) for ub, kv, kw in cases]
++    b._inkling2_vk_indexed = True
++    assert [estimate(ctx, ub, kv, **kw) for ub, kv, kw in cases] == stock
++    assert estimate(4096, 512, "f16") == 198 * 512 * 4096
++    assert estimate(576256, 512, "f16") == 16269 * MIB
++    assert estimate(1048576, 512, "f16") == 29184 * MIB
++
++
++def test_vk_indexed_apu_requires_the_shader_and_host_headroom(monkeypatch, tmp_path):
++    b = _inkling2_mini(_Inkling2BandedSupport("vulkan", banded_pos = True))
++    b._architecture = "inkling2_loop"
++    model = "Inkling-2-Mini-UD-Q4_K_XL.gguf"
++    draft = "dspark-Inkling-2-Mini-Q8_0_Old.gguf"
++    row = dict(type_known = True, is_igpu = True, name = "AMD Radeon(TM) 8060S Graphics")
++    monkeypatch.setattr(b, "_run_vulkan_probe", lambda binary: [row])
++    monkeypatch.setattr(b, "_total_system_memory_mib", lambda: 130150)
++    monkeypatch.setattr(b, "_available_system_memory_mib", lambda: 110000)
++    monkeypatch.setattr(llama_cpp, "_llama_lib_dir", lambda binary: tmp_path)
++    monkeypatch.setattr(sys, "platform", "win32")
++    eligible = b._inkling2_vk_indexed_apu
++    assert not eligible("test", model, draft)
++    (tmp_path / "ggml-vulkan.dll").write_bytes(b"data_bias_idx\x00")
++    assert eligible("test", model, draft)
++    assert not eligible("test", model, "other.gguf")
++    row["is_igpu"] = False
++    assert not eligible("test", model, draft)
++    row["is_igpu"] = True
++    monkeypatch.setattr(b, "_available_system_memory_mib", lambda: None)
++    assert not eligible("test", model, draft)
