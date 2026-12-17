@@ -1,0 +1,238 @@
+--- a/ggml/src/ggml-cuda/depth-mix.cu
++++ b/ggml/src/ggml-cuda/depth-mix.cu
+@@ -4,6 +4,7 @@
+ #include "fwht.cuh"
+ #include "ggml-backend-impl.h"
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <cstring>
+ #include <vector>
+@@ -20,6 +21,8 @@
+ #define DEPTH_MIX_BLOCK 1024
+ #define DEPTH_MIX_MAX_N 32
+ #define DEPTH_MIX_MAX_NQ 3
++#define DEPTH_MIX_WIDE_MAX_NQ 4
++#define DEPTH_MIX_WIDE_MAX_T 8
+ #define DEPTH_MIX_MAX_NCOLS 8192
+ 
+ struct depth_mix_params {
+@@ -51,7 +54,8 @@
+     float   post_eps;
+ };
+ 
+-template <int nq>
++// odd: n is odd and the output is computed (GGML_CUDA_DEPTH_MIX_WIDE only); a separate instantiation keeps the default kernels as they were
++template <int nq, bool odd = false>
+ static __global__ void __launch_bounds__(DEPTH_MIX_BLOCK, 1) depth_mix_f32(const depth_mix_params p) {
+     extern __shared__ float4 depth_mix_smem[];
+     float * normed = (float *) depth_mix_smem; // [ncols]
+@@ -196,6 +200,54 @@
+     // Here one thread per row forms the same 32 lane partials (zero past n/2) and the same additions that end in lane 0. Floating-point addition is commutative, so a + b and b + a round alike.
+     if (p.out || p.post_mode) {
+         const int nh = n / 2;
++        if constexpr (odd || nq > DEPTH_MIX_MAX_NQ) {
++        // The wide instantiations (GGML_CUDA_DEPTH_MIX_WIDE / _WIDE_PROMPT only, never launched otherwise): an odd n (scores-first product) puts its
++        // last column, the cur row, alone in lane n/2, and nq = 4 is the loop message mix. One query at a time keeps 16 partials live instead of
++        // 16*nq (no local-memory spill at 1024 threads); per (query, lane) these are the same products and the same additions as the loop below.
++        for (int e = e0 + tid; e < e1; e += DEPTH_MIX_BLOCK) {
++            const float * xr  = p.prev_t ? p.prev_t + e*p.prev_t_s1 + t*p.prev_t_s2 : p.prev + e + t*p.prev_s2;
++            const int64_t xs  = p.prev_t ? 1 : p.prev_s1;
++            const float   xn  = normed[e];
++#pragma unroll 1
++            for (int j = 0; j < nq; ++j) {
++                float v[WARP_SIZE/2];
++#pragma unroll
++                for (int l = 0; l < WARP_SIZE/2; ++l) {
++                    v[l] = 0.0f;
++                    if (l < nh) {
++                        const int k = 2*l;
++                        const float x0 = k     < n - 1 ? xr[k*xs]       : xn;
++                        const float x1 = k + 1 < n - 1 ? xr[(k + 1)*xs] : xn;
++                        float sumf = 0.0f;
++                        ggml_cuda_mad(sumf, x0, sc[j*n + k]);
++                        ggml_cuda_mad(sumf, x1, sc[j*n + k + 1]);
++                        v[l] = sumf;
++                    } else if (odd && l == nh) {
++                        float sumf = 0.0f;
++                        ggml_cuda_mad(sumf, xn, sc[j*n + n - 1]);
++                        v[l] = sumf;
++                    }
++                }
++#pragma unroll
++                for (int l = 0; l < WARP_SIZE/2; ++l) {
++                    v[l] = __fadd_rn(v[l], 0.0f);
++                }
++#pragma unroll
++                for (int o = WARP_SIZE/4; o > 0; o >>= 1) {
++#pragma unroll
++                    for (int l = 0; l < o; ++l) {
++                        v[l] = __fadd_rn(v[l], v[l + o]);
++                    }
++                }
++                if (p.out) {
++                    p.out[e*p.out_se + j*p.out_sj + t*p.out_s2] = v[0];
++                }
++                if (p.post_mode && j == 0) {
++                    mixed[e] = v[0];
++                }
++            }
++        }
++        } else {
+         for (int e = e0 + tid; e < e1; e += DEPTH_MIX_BLOCK) {
+             // the earlier rows transposed: a CONCAT of their own, or the plain rows read across (the same values)
+             const float * xr  = p.prev_t ? p.prev_t + e*p.prev_t_s1 + t*p.prev_t_s2 : p.prev + e + t*p.prev_s2;
+@@ -243,6 +295,7 @@
+                 }
+             }
+         }
++        }
+     }
+ 
+     // intermediates used outside the chain
+@@ -354,6 +407,44 @@
+     depth_mix_shadow_list().push_back(e);
+ }
+ 
++// GGML_CUDA_DEPTH_MIX_WIDE=1 (read once, AMD GPUs, mixes of up to DEPTH_MIX_WIDE_MAX_T tokens): also fuse the two decode mixes
++// the default path leaves to separate ops on Inkling 2: an odd stack whose last product is scores-first (the separate product
++// is a rocBLAS GEMV / GEMM, not MMVF, so the fused sum matches it to rounding as the even scores-first form already does) and the
++// 4-query loop message mix. Unset or 0: the original decisions, bit for bit.
++static bool depth_mix_wide_env() {
++    static const bool wide = [] {
++        const char * e = getenv("GGML_CUDA_DEPTH_MIX_WIDE");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return wide;
++}
++
++// GGML_CUDA_DEPTH_MIX_WIDE_PROMPT=1 (read once, any GPU, mixes of more than DEPTH_MIX_WIDE_MAX_T tokens): the same two mixes in prompt
++// ubatches, where the separate ops are a cuBLAS / rocBLAS batched GEMM with an odd leading dimension (align1 tiles, ~170 us per call on
++// an RTX 4090 at -ub 512), a batched GEMV and a PERMUTE + CONT copy of the stack. The fused kernel computes both products in FP32 in the
++// MMVF order; the separate GEMMs run on TF32 tensor cores (cublasSetMathMode TF32), so the result moves by rounding only and is
++// checked by test-backend-ops DEPTH_MIX_FUSE against the CPU (NMSE <= 1e-6) and by KLD end to end. Unset or 0: stock decisions.
++static bool depth_mix_wide_prompt_env() {
++    static const bool wide = [] {
++        const char * e = getenv("GGML_CUDA_DEPTH_MIX_WIDE_PROMPT");
++        const bool on = e != nullptr && atoi(e) != 0;
++        if (on) {
++            GGML_LOG_INFO("%s: GGML_CUDA_DEPTH_MIX_WIDE_PROMPT=1: prompt depth mixes with an odd stack or 4 queries are fused\n", __func__);
++        }
++        return on;
++    }();
++    return wide;
++}
++
++// engagement count of the prompt path, logged at powers of two (fused graph nodes, not graph builds)
++static void depth_mix_wide_prompt_count(int n, int nq, int64_t T) {
++    static std::atomic<int64_t> n_fused{0};
++    const int64_t k = ++n_fused;
++    if ((k & (k - 1)) == 0) {
++        GGML_LOG_INFO("depth_mix: wide prompt fusion engaged %lld times (last: n %d, nq %d, T %lld)\n", (long long) k, n, nq, (long long) T);
++    }
++}
++
+ static bool depth_mix_debug() {
+     static const bool debug = getenv("GGML_CUDA_DEPTH_MIX_DEBUG") != nullptr;
+     return debug;
+@@ -519,7 +610,10 @@
+         prev->nb[2] % (2*sizeof(float)) != 0) {
+         DEPTH_MIX_DECLINE("unaligned stack rows");
+     }
+-    if (n < 2 || n > DEPTH_MIX_MAX_N || nq < 1 || nq > DEPTH_MIX_MAX_NQ || ncols % 2 != 0 || ncols > DEPTH_MIX_MAX_NCOLS ||
++    const bool wide_prompt = T > DEPTH_MIX_WIDE_MAX_T && depth_mix_wide_prompt_env();
++    const bool wide = wide_prompt || (depth_mix_wide_env() && GGML_CUDA_CC_IS_AMD(ggml_cuda_info().devices[ctx->device].cc) &&
++        T <= DEPTH_MIX_WIDE_MAX_T);
++    if (n < 2 || n > DEPTH_MIX_MAX_N || nq < 1 || nq > (wide ? DEPTH_MIX_WIDE_MAX_NQ : DEPTH_MIX_MAX_NQ) || ncols % 2 != 0 || ncols > DEPTH_MIX_MAX_NCOLS ||
+         mm1->ne[0] != n || mm1->ne[2] != T) {
+         DEPTH_MIX_DECLINE("sizes");
+     }
+@@ -558,13 +652,20 @@
+         return !bad_padding_clear && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+             !ggml_cuda_op_mul_mat_use_fwht(mm) && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false);
+     };
+-    if (!takes_mmvf(mm1)) {
++    // GGML_CUDA_DEPTH_MIX_WIDE_PROMPT: a 4-query first product is a cuBLAS GEMM, not MMVF, on Ampere+; in a prompt the fused kernel computes it as MMVF would
++    auto f32_product = [&](const ggml_tensor * mm) {
++        const ggml_tensor * src0 = mm->src[0];
++        const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
++            && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
++        return !bad_padding_clear && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && !ggml_cuda_op_mul_mat_use_fwht(mm);
++    };
++    if (!(takes_mmvf(mm1) || (wide_prompt && f32_product(mm1)))) {
+         DEPTH_MIX_DECLINE("first product not MMVF");
+     }
+     // scores as src0: the separate product is not a MMVF (src1 has ncols columns); fused, it is computed as MMVF computes the states_t-first order.
+     // The separate scores-first product sums in another order, so this form matches it to rounding (within the 1e-6 NMSE of the tests), not bit for bit, and GGML_CUDA_DEPTH_MIX_SHADOW reports byte differences for it.
+     const bool mm2_flipped = mm2 && mm2->src[0] == sm;
+-    if (mm2 && !((mm2_flipped || takes_mmvf(mm2)) && n % 2 == 0 && sm->nb[1] == n*sizeof(float))) {
++    if (mm2 && !((mm2_flipped || takes_mmvf(mm2)) && (n % 2 == 0 || (wide && mm2_flipped)) && sm->nb[1] == n*sizeof(float))) {
+         // the second product stays a separate op
+         mm2 = nullptr;
+         if (form_b) {
+@@ -883,11 +984,26 @@
+     const dim3 grid(nsplit, T, 1);
+     const size_t smem = (post_rms ? 2 : 1)*ncols*sizeof(float);
+     const ggml_cuda_kernel_launch_params launch_params(grid, dim3(DEPTH_MIX_BLOCK, 1, 1), smem, ctx->stream());
+-    switch (nq) {
+-        case 1: ggml_cuda_kernel_launch(depth_mix_f32<1>, launch_params, p); break;
+-        case 2: ggml_cuda_kernel_launch(depth_mix_f32<2>, launch_params, p); break;
+-        case 3: ggml_cuda_kernel_launch(depth_mix_f32<3>, launch_params, p); break;
+-        default: GGML_ABORT("fatal error");
++    if (wide_prompt && !shadow && (nq > DEPTH_MIX_MAX_NQ || ((n & 1) && (p.out || p.post_mode)) || !takes_mmvf(mm1))) {
++        depth_mix_wide_prompt_count((int) n, (int) nq, T);
++    }
++    // an odd stack reaches the output loop only under GGML_CUDA_DEPTH_MIX_WIDE / _WIDE_PROMPT (mm2 is kept separate otherwise)
++    if ((n & 1) && (p.out || p.post_mode)) {
++        switch (nq) {
++            case 1: ggml_cuda_kernel_launch(depth_mix_f32<1, true>, launch_params, p); break;
++            case 2: ggml_cuda_kernel_launch(depth_mix_f32<2, true>, launch_params, p); break;
++            case 3: ggml_cuda_kernel_launch(depth_mix_f32<3, true>, launch_params, p); break;
++            case 4: ggml_cuda_kernel_launch(depth_mix_f32<4, true>, launch_params, p); break;
++            default: GGML_ABORT("fatal error");
++        }
++    } else {
++        switch (nq) {
++            case 1: ggml_cuda_kernel_launch(depth_mix_f32<1>, launch_params, p); break;
++            case 2: ggml_cuda_kernel_launch(depth_mix_f32<2>, launch_params, p); break;
++            case 3: ggml_cuda_kernel_launch(depth_mix_f32<3>, launch_params, p); break;
++            case 4: ggml_cuda_kernel_launch(depth_mix_f32<4>, launch_params, p); break; // GGML_CUDA_DEPTH_MIX_WIDE only
++            default: GGML_ABORT("fatal error");
++        }
+     }
+ 
+     if (depth_mix_debug()) {
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16861,6 +16861,31 @@
+         test_cases.emplace_back(new test_depth_mix_fuse(2304, 10, 3, T, false, true));
+         test_cases.emplace_back(new test_depth_mix_fuse(2304, 10, 1, T, true, true));
+     }
++    // the scores-first product (Inkling 2 mix) at decode and verify sizes: odd stacks and the 4-query loop message mix,
++    // which GGML_CUDA_DEPTH_MIX_WIDE=1 fuses on AMD (separate ops otherwise; either way they must match the CPU)
++    for (int64_t T : { 1, 2, 3, 8, 9 }) {
++        for (int64_t n : { 2, 3, 4, 5, 31 }) {
++            test_cases.emplace_back(new test_depth_mix_fuse(2304, n, 1, T, false, false, 0, true));
++        }
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 2, 4, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 3, 4, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 5, 3, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 3, 1, T, true, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 2, 4, T, true, false, 0, true));
++    }
++    // prompt sizes of the same two mixes (odd stacks with the scores-first product, the 4-query loop message mix): separate ops by default,
++    // fused under GGML_CUDA_DEPTH_MIX_WIDE_PROMPT=1; either way they must match the CPU
++    for (int64_t T : { 9, 77, 512 }) {
++        for (int64_t n : { 3, 13, 31 }) {
++            test_cases.emplace_back(new test_depth_mix_fuse(2304, n, 1, T, false, false, 0, true));
++        }
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 13, 3, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 12, 4, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 13, 4, T, false, false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 13, 4, T, false, true,  0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 7,  1, T, true,  false, 0, true));
++        test_cases.emplace_back(new test_depth_mix_fuse(2304, 7,  4, T, true,  true,  0, true));
++    }
+     test_cases.emplace_back(new test_depth_mix_fuse(2304, 14, 1, 512, false, true));
+     test_cases.emplace_back(new test_depth_mix_fuse(2304, 13, 3, 77, true, true));
+     test_cases.emplace_back(new test_depth_mix_fuse(1002, 9, 1, 3, false, true));

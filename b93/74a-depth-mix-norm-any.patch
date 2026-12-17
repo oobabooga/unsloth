@@ -1,0 +1,172 @@
+diff --git a/ggml/src/ggml-cuda/depth-mix-gate.h b/ggml/src/ggml-cuda/depth-mix-gate.h
+new file mode 100644
+index 0000000..6860a8e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/depth-mix-gate.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++#pragma once
++
++// Host-only rule for the norms around the fused depth mix (depth-mix.cu), kept free of CUDA headers so that a CPU test
++// can check it.
++//
++// By default the depth mix kernel takes the RMS_NORM of cur (and the ADD before it) and the weighted RMS_NORM of a
++// one-query mix output only on NVIDIA cc >= 10.0, where its rounding was measured against the separate kernels.
++// GGML_CUDA_DEPTH_MIX_NORM_ANY=1 takes them on every device the depth mix fusion itself runs on: AMD RDNA with 32-wide
++// waves and NVIDIA before cc 10.0. The fusion's own checks (warp size, decode-size mixes before Ada, layouts, memory
++// ranges) still decide whether a chain fuses at all.
++// GGML_CUDA_DISABLE_DEPTH_MIX_NORM_FUSION=1 still wins over both.
++
++#include <cstdlib>
++
++static inline bool ggml_cuda_depth_mix_norm_any_parse(const char * value) {
++    return value != nullptr && atoi(value) != 0;
++}
++
++static inline bool ggml_cuda_depth_mix_norm_fusion_allowed(const bool norm_disabled, const bool norm_any,
++                                                           const bool is_nvidia, const int cc) {
++    if (norm_disabled) {
++        return false;
++    }
++    if (is_nvidia && cc >= 1000) {
++        return true;
++    }
++    return norm_any;
++}
+diff --git a/ggml/src/ggml-cuda/depth-mix.cu b/ggml/src/ggml-cuda/depth-mix.cu
+index 44bc250..f7e4115 100644
+--- a/ggml/src/ggml-cuda/depth-mix.cu
++++ b/ggml/src/ggml-cuda/depth-mix.cu
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ #include "depth-mix.cuh"
++#include "depth-mix-gate.h"
+ #include "mmvf.cuh"
+ #include "fwht.cuh"
+ #include "ggml-backend-impl.h"
+@@ -627,6 +628,12 @@ static int depth_mix_try(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph,
+         if (ncols % 4 != 0 || ncols/4 > DEPTH_MIX_BLOCK) {
+             DEPTH_MIX_DECLINE("norm: row length");
+         }
++        // GGML_CUDA_DEPTH_MIX_NORM_ANY devices (AMD, NVIDIA before cc 10.0): the dynamic shared memory of the launch below (one or two rows of
++        // ncols floats) must fit the per-block limit without an opt-in (64 KiB LDS on RDNA, 48 KiB on NVIDIA); the cc >= 10.0 default is unchanged
++        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 1000) &&
++                (post_rms ? 2 : 1)*ncols*sizeof(float) + 4096 > ggml_cuda_info().devices[device].smpb) {
++            DEPTH_MIX_DECLINE("norm: shared memory");
++        }
+         if (pre_rms) {
+             const ggml_tensor * x = pre_rs ? pre_rs : pre_add ? pre_add : pre_rms->src[0];
+             if (!depth_mix_rows4_ok(pre_rms, ncols, T) || !depth_mix_rows4_ok(x, ncols, T)) {
+@@ -909,11 +916,20 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph *
+         depth_mix_shadow_check(cgraph, i, ctx->stream());
+     }
+     // the norms around the mix in the kernel, on NVIDIA cc >= 10.0 only: the add + rms_norm rounding is replicated as measured there (B200, RTX PRO 6000)
++    // GGML_CUDA_DEPTH_MIX_NORM_ANY=1 (default off): also on AMD RDNA and NVIDIA before cc 10.0, wherever the depth mix itself fuses (depth-mix-gate.h)
+     static const bool norm_disabled = getenv("GGML_CUDA_DISABLE_DEPTH_MIX_NORM_FUSION") != nullptr;
++    static const bool norm_any      = ggml_cuda_depth_mix_norm_any_parse(getenv("GGML_CUDA_DEPTH_MIX_NORM_ANY"));
+     const int cc = ggml_cuda_info().devices[ctx->device].cc;
+-    if (!norm_disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 1000) {
++    if (ggml_cuda_depth_mix_norm_fusion_allowed(norm_disabled, norm_any, GGML_CUDA_CC_IS_NVIDIA(cc), cc)) {
+         const int n_fused = depth_mix_try(ctx, cgraph, i, memory_ok, true);
+         if (n_fused > 0) {
++            if (norm_any && !(GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 1000)) {
++                static bool logged = false;
++                if (!logged) {
++                    logged = true;
++                    GGML_LOG_INFO("%s: depth mix norms fused on cc %d (GGML_CUDA_DEPTH_MIX_NORM_ANY=1)\n", __func__, cc);
++                }
++            }
+             return n_fused;
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/depth-mix.cuh b/ggml/src/ggml-cuda/depth-mix.cuh
+index 02dc445..09d7177 100644
+--- a/ggml/src/ggml-cuda/depth-mix.cuh
++++ b/ggml/src/ggml-cuda/depth-mix.cuh
+@@ -15,6 +15,7 @@
+ // On NVIDIA cc >= 10.0 the kernel also takes the norms around the chain, with the rounding of the separate kernels (the vector path of rms_norm_f32 with one float4 per thread, ncols/4 <= 1024).
+ // Before the chain: the RMS_NORM of x, or of x = a + b after an ADD [and RESHAPE] (the sum is written); after it: [RESHAPE,] RMS_NORM, MUL by a weight row of a one-query mix output.
+ // GGML_CUDA_DISABLE_DEPTH_MIX_NORM_FUSION=1 keeps those on their own kernels.
++// GGML_CUDA_DEPTH_MIX_NORM_ANY=1 (default off) also takes them on AMD RDNA and NVIDIA before cc 10.0 (depth-mix-gate.h).
+ // Returns the number of nodes after node i (the first CONCAT, or the ADD / RMS_NORM before it) taken by the fused kernel, 0 if the nodes at i do not form one.
+ // memory_ok(cgraph, i, count, outs, n_outs): the outputs of nodes [i, i + count) overlap no input of the chain
+ typedef bool (*depth_mix_memory_check_t)(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes, int out_count);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 32701bd..6215780 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -519,6 +519,7 @@ endif() # test-dflash2-conv-fuse
+ llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+ llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
+ llama_build_and_test(test-inkling-down.cpp LINK ggml)
++llama_build_and_test(test-depth-mix-norm-gate.cpp)
+ llama_build_and_test(test-fit-moe-cache-backoff.cpp)
+ 
+ llama_build(test-export-graph-ops.cpp)
+diff --git a/tests/test-depth-mix-norm-gate.cpp b/tests/test-depth-mix-norm-gate.cpp
+new file mode 100644
+index 0000000..fd18fec
+--- /dev/null
++++ b/tests/test-depth-mix-norm-gate.cpp
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// CPU test of the rule that decides where the fused depth mix also takes the norms around it (depth-mix-gate.h):
++// unset GGML_CUDA_DEPTH_MIX_NORM_ANY keeps the old rule (NVIDIA cc >= 10.0 only) on every device, the switch adds the
++// other devices, and GGML_CUDA_DISABLE_DEPTH_MIX_NORM_FUSION wins over both.
++
++#include "../ggml/src/ggml-cuda/depth-mix-gate.h"
++
++#include <cstdio>
++
++// the values of GGML_CUDA_CC_OFFSET_AMD + RDNA arch numbers do not matter here: only is_nvidia and cc >= 1000 do
++struct dev { const char * name; bool is_nvidia; int cc; };
++
++static int n_fail = 0;
++
++static void check(bool cond, const char * what, const dev & d) {
++    if (!cond) {
++        fprintf(stderr, "FAIL: %s (%s, cc %d)\n", what, d.name, d.cc);
++        ++n_fail;
++    }
++}
++
++int main() {
++    const dev devs[] = {
++        { "T4",          true,  750 },
++        { "A100",        true,  800 },
++        { "RTX 3090",    true,  860 },
++        { "RTX 4090",    true,  890 },
++        { "H100",        true,  900 },
++        { "B200",        true,  1000 },
++        { "RTX 5090",    true,  1200 },
++        { "gfx1030",     false, 0x1000000 + 0x1030 },
++        { "gfx1100",     false, 0x1000000 + 0x1100 },
++        { "gfx1151",     false, 0x1000000 + 0x1151 },
++        { "gfx1201",     false, 0x1000000 + 0x1201 },
++    };
++
++    // the switch value parser: unset, empty and 0 are off
++    check(!ggml_cuda_depth_mix_norm_any_parse(nullptr), "parse(nullptr) is off", devs[0]);
++    check(!ggml_cuda_depth_mix_norm_any_parse(""),      "parse(\"\") is off",    devs[0]);
++    check(!ggml_cuda_depth_mix_norm_any_parse("0"),     "parse(\"0\") is off",   devs[0]);
++    check( ggml_cuda_depth_mix_norm_any_parse("1"),     "parse(\"1\") is on",    devs[0]);
++
++    for (const dev & d : devs) {
++        const bool old_rule = d.is_nvidia && d.cc >= 1000; // the condition before this change
++
++        // switch off: exactly the old rule (default behaviour unchanged)
++        check(ggml_cuda_depth_mix_norm_fusion_allowed(false, false, d.is_nvidia, d.cc) == old_rule, "off == old rule", d);
++        // switch on: every device
++        check(ggml_cuda_depth_mix_norm_fusion_allowed(false, true, d.is_nvidia, d.cc), "on allows", d);
++        // the disable switch wins over both
++        check(!ggml_cuda_depth_mix_norm_fusion_allowed(true, false, d.is_nvidia, d.cc), "disabled, switch off", d);
++        check(!ggml_cuda_depth_mix_norm_fusion_allowed(true, true,  d.is_nvidia, d.cc), "disabled, switch on", d);
++    }
++
++    if (n_fail == 0) {
++        printf("test-depth-mix-norm-gate: OK\n");
++        return 0;
++    }
++    fprintf(stderr, "test-depth-mix-norm-gate: %d failures\n", n_fail);
++    return 1;
++}
