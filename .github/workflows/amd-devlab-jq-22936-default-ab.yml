@@ -1,0 +1,86 @@
+name: AMD DevLab 22936 default 7.2.4 image, main vs PR
+
+on:
+  push:
+    branches: [amd-devlab-jq-22936-default-ab]
+
+permissions: {}
+
+jobs:
+  ab:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 90
+    steps:
+      - name: Hardware
+        timeout-minutes: 3
+        run: |
+          set +e
+          hostname; uname -r; grep PRETTY /etc/os-release
+          grep -h gfx_target_version /sys/class/kfd/kfd/topology/nodes/*/properties
+          docker version --format 'docker {{.Server.Version}}'; df -h "$(docker info --format '{{.DockerRootDir}}')"
+
+      - name: Checkouts and smoke script
+        timeout-minutes: 5
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"; echo "W=$W" >> "$GITHUB_ENV"
+          git clone -q --filter=blob:none https://github.com/LeoBorcherding/unsloth.git "$W/head"
+          git -C "$W/head" fetch -q origin 3dd2ad4093580fd1ba7e4b68700565b7abf4e7f5 || git -C "$W/head" fetch -q origin mirror/amd-docker-rocm10
+          git -C "$W/head" checkout -q 3dd2ad4093580fd1ba7e4b68700565b7abf4e7f5
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth.git "$W/main"
+          git -C "$W/main" checkout -q 3f4e57606e9
+          for a in main head; do echo "$a $(git -C "$W/$a" rev-parse HEAD)"; done
+          cat > "$W/smoke.py" <<'PY'
+          import torch, sys, importlib.metadata as md
+          print("torch", torch.__version__, "hip", torch.version.hip)
+          print("cuda.is_available", torch.cuda.is_available())
+          torch.manual_seed(0)
+          m = torch.nn.Sequential(torch.nn.Linear(2048, 4096), torch.nn.GELU(), torch.nn.Linear(4096, 2048)).cuda().to(torch.bfloat16)
+          x = torch.randn(64, 2048, device="cuda", dtype=torch.bfloat16)
+          q = torch.randn(2, 8, 256, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+          loss = m(x).float().pow(2).mean() + torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True).float().mean()
+          loss.backward(); torch.cuda.synchronize()
+          g = sum(p.grad.float().norm().item() for p in m.parameters())
+          print("loss", loss.item(), "grad_norm", g)
+          import bitsandbytes; print("bitsandbytes", bitsandbytes.__version__)
+          from unsloth import FastLanguageModel; print("unsloth import OK")
+          PY
+
+      - name: Build default image at main and at the PR
+        timeout-minutes: 60
+        run: |
+          set +e
+          for a in main head; do
+            t0=$(date +%s)
+            ( cd "$W/$a/docker" && DOCKER_BUILDKIT=1 IMAGE_NAME=ab TAG=jq-22936-$a \
+              UNSLOTH_REF=fd3bbb269ea2f7db2321c8950d22a0c345dca6e6 UNSLOTH_ZOO_REF=9b3fccb098a01b12b7c3336fcde5b76f43a4cce2 \
+              timeout --signal=INT 28m bash build.sh --rocm > "$W/build-$a.log" 2>&1 )
+            rc=$?
+            echo "RESULT build $a rc=$rc in $(( $(date +%s) - t0 ))s"
+            [ $rc -ne 0 ] && tail -30 "$W/build-$a.log"
+            docker image ls ab:jq-22936-$a --format "RESULT image $a size={{.Size}}"
+          done
+
+      - name: Compare build record and packages, smoke both
+        timeout-minutes: 15
+        run: |
+          set +e
+          for a in main head; do
+            docker run --rm --entrypoint cat ab:jq-22936-$a /etc/unsloth-rocm-build > "$W/rec-$a.txt"
+            docker run --rm --entrypoint sh ab:jq-22936-$a -c 'python -m pip freeze 2>/dev/null || uv pip freeze' | sort > "$W/freeze-$a.txt"
+            echo "RESULT $a packages=$(wc -l < "$W/freeze-$a.txt")"
+          done
+          echo "--- build record diff (empty = identical)"; diff "$W/rec-main.txt" "$W/rec-head.txt" && echo "RESULT build record identical"
+          cat "$W/rec-head.txt"
+          echo "--- package diff (empty = identical)"; diff "$W/freeze-main.txt" "$W/freeze-head.txt" && echo "RESULT packages identical"
+          for a in main head; do
+            echo "=== smoke $a"
+            docker run --rm --device /dev/kfd --device /dev/dri \
+              --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" --ipc=host \
+              -v "$W/smoke.py:/smoke.py:ro" ab:jq-22936-$a python /smoke.py > "$W/smoke-$a.log" 2>&1
+            echo "RESULT smoke $a rc=$?"
+            grep -E '^(torch|cuda|loss|bitsandbytes|unsloth)|ERROR' "$W/smoke-$a.log"
+          done
+
+      - name: Clean up our images
+        if: always()
+        run: docker image rm -f ab:jq-22936-main ab:jq-22936-head || true
