@@ -1,0 +1,130 @@
+name: AMD DevLab MiniMax-H3-Image grain, Vulkan vs HIP
+
+on:
+  push:
+    branches: [amd-devlab-h3-image-grain]
+
+permissions: {}
+
+env:
+  SD_REPO: https://github.com/unslothai/stable-diffusion.cpp.git
+  SD_COMMIT: b8ee94caafb9e0d503119d5351a336bc76efb896          # the tree of the release Unsloth Studio pins
+  SD_TAG: master-982-0518b34-ub8ee94c
+  VK_ZIP: sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip
+  VK_SHA256: c283a31b53cbdba7197cd1b15bad6a54363ed1fad591f35a9012d872c1ebf8f0
+  GGUF_REPO: unsloth/MiniMax-H3-Image-GGUF
+  DIT_FILE: minimax_h3_image_pruned-UD-Q4_K_XL.gguf
+  TE_REPO: unsloth/MiniMax-H3-GGUF
+  TE_FILE: qwen3vl_32b_minimax_h3-Q4_K_M.gguf
+  VAE_REPO: MiniMaxAI/MiniMax-H3-Image
+  VAE_FILE: vae/diffusion_pytorch_model.safetensors
+
+jobs:
+  grain:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 330
+    steps:
+      - name: Hardware
+        run: |
+          uname -a; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h
+          lspci -nn | grep -iE 'vga|display' || true
+          for f in /sys/class/drm/card*/device/mem_info_{vram,gtt}_total; do [ -f "$f" ] && echo "$f $(cat $f)"; done
+          cat /sys/module/amdgpu/parameters/timeout_period 2>/dev/null || true
+          ls /opt/rocm/bin/hipconfig 2>/dev/null && /opt/rocm/bin/hipconfig --version || echo "no /opt/rocm"
+          ls /usr/share/vulkan/icd.d/ 2>/dev/null; ldconfig -p | grep -E 'libvulkan.so' || true
+          df -h "$RUNNER_TEMP" | tail -1
+
+      - name: Setup, downloads (background) and the Vulkan prebuilt Unsloth Studio ships
+        run: |
+          W="$RUNNER_TEMP/h3g"; mkdir -p "$W"/{tmp,hf,out,h}
+          { echo "W=$W"; echo "TMPDIR=$W/tmp"; echo "HF_HOME=$W/hf"; echo "HUGGINGFACE_HUB_CACHE=$W/hf/hub"; echo "OUT=$W/out"; } >> "$GITHUB_ENV"
+          for f in run.sh grain.py; do
+            curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/.github/amd-devlab/$f" -o "$W/h/$f"
+          done
+          chmod +x "$W/h/run.sh"
+          python3 -m venv "$W/venv" && "$W/venv/bin/pip" -q install huggingface_hub numpy pillow cmake ninja
+          export HF_HOME="$W/hf" HUGGINGFACE_HUB_CACHE="$W/hf/hub"
+          nohup "$W/venv/bin/python" -c "
+          import os, time
+          from huggingface_hub import hf_hub_download as d
+          for r, f in [(os.environ['GGUF_REPO'], os.environ['DIT_FILE']), (os.environ['TE_REPO'], os.environ['TE_FILE']), (os.environ['VAE_REPO'], os.environ['VAE_FILE'])]:
+              t = time.time(); p = d(r, f); print(p, os.path.getsize(p), f'{time.time()-t:.0f}s', flush=True)
+          print('DONE', flush=True)
+          " > "$W/download.log" 2>&1 &
+          cd "$W" && curl -fsSL -o vk.zip "https://github.com/unslothai/stable-diffusion.cpp/releases/download/$SD_TAG/$VK_ZIP"
+          echo "$VK_SHA256  vk.zip" | sha256sum --check --strict
+          mkdir -p sd-vk && cd sd-vk && python3 -m zipfile -e ../vk.zip . && find . -name sd-cli -exec chmod +x {} \; && chmod +x ./* 2>/dev/null || true
+          BIN=$(find "$W/sd-vk" -type f -name sd-cli | head -1); echo "VK_BIN=$BIN" >> "$GITHUB_ENV"
+          ( export LD_LIBRARY_PATH="$(dirname "$BIN")"; "$BIN" --version; "$BIN" --list-devices ) 2>&1 | tee "$W/out/devices-vulkan.txt"
+
+      - name: Build HIP sd-cli at the same commit, with the release's ggml patches
+        timeout-minutes: 120
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          . "$W/venv/bin/activate"
+          if [ -x /opt/rocm/bin/hipconfig ]; then
+            ROCM_PATH=/opt/rocm; echo "toolchain: system /opt/rocm"
+          else
+            pip -q install --index-url https://repo.amd.com/rocm/whl/gfx1151/ "rocm[libraries,devel]"
+            ROCM_PATH=$(rocm-sdk path --root); echo "toolchain: TheRock wheels $(pip show rocm | grep Version)"
+          fi
+          export ROCM_PATH HIP_PATH=$ROCM_PATH PATH="$ROCM_PATH/bin:$PATH" CMAKE_PREFIX_PATH="$ROCM_PATH"
+          hipconfig --version | tee "$OUT/hip-version.txt"
+          git clone -q --filter=blob:none "$SD_REPO" "$W/sd-src" && cd "$W/sd-src" && git checkout -q "$SD_COMMIT"
+          git submodule update --init --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_HIPBLAS=ON -DHIP_PLATFORM=amd -DGPU_TARGETS=gfx1151 \
+            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF > "$OUT/hip-cmake.log" 2>&1 || { tail -40 "$OUT/hip-cmake.log"; exit 1; }
+          cmake --build build -j "$(nproc)" --target sd-cli > "$OUT/hip-build.log" 2>&1 || { grep -m20 -i error "$OUT/hip-build.log"; tail -20 "$OUT/hip-build.log"; exit 1; }
+          BIN=$(find "$W/sd-src/build" -type f -name sd-cli | head -1); echo "HIP_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$ROCM_PATH/lib" >> "$GITHUB_ENV"
+          ( export LD_LIBRARY_PATH="$ROCM_PATH/lib:$(dirname "$BIN")"; "$BIN" --version; "$BIN" --list-devices ) 2>&1 | tee "$OUT/devices-hip.txt"
+          grep -qi -E 'rocm|hip' "$OUT/devices-hip.txt" || { echo "::error::HIP build sees no ROCm device"; exit 1; }
+
+      - name: Wait for downloads
+        timeout-minutes: 90
+        run: |
+          until grep -q DONE "$W/download.log"; do grep -q Traceback "$W/download.log" && { cat "$W/download.log"; exit 1; }; sleep 15; done
+          cat "$W/download.log"
+          {
+            echo "DIT=$(grep '^/' "$W/download.log" | sed -n 1p | cut -d' ' -f1)"
+            echo "TE=$(grep '^/' "$W/download.log" | sed -n 2p | cut -d' ' -f1)"
+            echo "VAE=$(grep '^/' "$W/download.log" | sed -n 3p | cut -d' ' -f1)"
+          } >> "$GITHUB_ENV"
+
+      - name: Renders (1024, seed 1234, 6 steps, Q4_K_XL)
+        timeout-minutes: 240
+        shell: bash {0}
+        run: |
+          R="$W/h/run.sh"
+          # A: what Unsloth Studio runs on Linux AMD (Vulkan prebuilt, diffusion FA) vs B: HIP, same commit
+          "$R" vk_fa       "$VK_BIN"  1024 --diffusion-fa
+          "$R" hip_fa      "$HIP_BIN" 1024 --diffusion-fa
+          # isolate the DiT: text encoder and VAE both on the CPU, only the diffusion model on the GPU
+          "$R" vk_dit_only  "$VK_BIN"  1024 --diffusion-fa --backend te=cpu,vae=cpu
+          "$R" hip_dit_only "$HIP_BIN" 1024 --diffusion-fa --backend te=cpu,vae=cpu
+          # Vulkan bisection: no FA, no coopmat, no integer dot, no fp16 at all
+          "$R" vk_nofa     "$VK_BIN"  1024
+          GGML_VK_DISABLE_COOPMAT=1 "$R" vk_fa_nocoopmat "$VK_BIN" 1024 --diffusion-fa
+          GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 "$R" vk_fa_nodp4a "$VK_BIN" 1024 --diffusion-fa
+          GGML_VK_DISABLE_F16=1 "$R" vk_fa_nof16 "$VK_BIN" 1024 --diffusion-fa
+          # the reporter's 4 MP observation, both backends
+          "$R" vk_fa_2048  "$VK_BIN"  2048 --diffusion-fa
+          "$R" hip_fa_2048 "$HIP_BIN" 2048 --diffusion-fa
+          true
+
+      - name: Grain metrics
+        if: always()
+        run: |
+          cd "$OUT" && cat runs.txt 2>/dev/null
+          "$W/venv/bin/python" "$W/h/grain.py" "$OUT" hip_fa || true
+          ls -la "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h3-image-grain
+          path: ${{ runner.temp }}/h3g/out/
+          retention-days: 7
