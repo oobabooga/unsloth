@@ -1,0 +1,638 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index cdc4d390cde0..1d0ad3d9e68f 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1798,7 +1798,7 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+         LOG_WRN("%s: --moe-cache-mib auto needs --fit on, not using a MoE cache\n", __func__);
+     }
+ 
+-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
++    llama_model * model = common_fit_refuses_load() ? nullptr : common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+         return;
+     }
+diff --git a/common/fit-host-budget.h b/common/fit-host-budget.h
+new file mode 100644
+index 000000000000..43b9a1663c42
+--- /dev/null
++++ b/common/fit-host-budget.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// system memory budget of the fit's last rung: pure helpers, so the platform arithmetic is testable with injected values
++// (tests/test-fit-host-budget.cpp). The platform readers are in fit.cpp (common_fit_host_free) and follow the mlock budget of
++// src/llama-mlock-budget.h: Windows = min(available physical, commit left), macOS = free + inactive + purgeable pages
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++// the fit keeps at least this much system memory free
++static constexpr int64_t COMMON_FIT_HOST_FLOOR = int64_t(1024) * 1024 * 1024;
++
++// Windows: the pages must be both resident and committed, so the smaller of the two
++static inline int64_t common_fit_host_avail_windows(uint64_t avail_phys, uint64_t avail_page_file) {
++    return int64_t(std::min(avail_phys, avail_page_file));
++}
++
++// macOS: pages the kernel can hand out without paging
++static inline int64_t common_fit_host_avail_apple(uint64_t free_pages, uint64_t inactive_pages, uint64_t purgeable_pages, uint64_t page_size) {
++    return int64_t((free_pages + inactive_pages + purgeable_pages) * page_size);
++}
++
++// system memory left after a placement: host_need = KV cache and compute buffers in system memory (+ weights unless mapped),
++// uma_used = what the placement puts on devices that share system memory (integrated GPUs: their buffers are system RAM)
++static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need, int64_t uma_used) {
++    return host_free - host_need - uma_used;
++}
++
++// whether the placement keeps the floor free; host_free < 0 means unknown (no check)
++static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
++    return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
++}
++
++// integrated GPU with weights mapped in system memory: the mapped weights the GPU does not hold are read from the same RAM its
++// buffers take, so the GPU keeps a reserve for their working set: min(25% of those weights, max(4 GiB, 10% of system RAM)).
++// override_mib >= 0 (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB) replaces it, 0 = no reserve
++static inline int64_t common_fit_igpu_mapped_reserve(int64_t mapped_cpu, int64_t host_total, int64_t override_mib) {
++    if (override_mib >= 0) {
++        return override_mib * 1024 * 1024;
++    }
++    if (mapped_cpu <= 0) {
++        return 0;
++    }
++    const int64_t cap = std::max<int64_t>(int64_t(4) * 1024 * 1024 * 1024, host_total / 10);
++    return std::min(mapped_cpu / 4, cap);
++}
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 17a5a72329d9..4c6d15aca509 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -50,6 +50,8 @@ enum common_layer_fraction_t {
+     LAYER_FRACTION_MOE  = 4, // everything but sparse MoE weights
+ };
+ 
++static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
++
+ class common_params_fit_exception : public std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+@@ -591,6 +593,8 @@ static void common_params_fit_impl(
+         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+     }
+     constexpr int64_t MiB = 1024*1024;
++    common_fit_reset_shortfalls();
++    g_fit_refusal.clear();
+     typedef std::vector<llama_device_memory_data> dmds_t;
+     const llama_model_params default_mparams = llama_model_default_params();
+ 
+@@ -849,6 +853,16 @@ static void common_params_fit_impl(
+             margins.push_back(margins_s[id]);
+         }
+     }
++    {
++        // integrated GPUs keep a reserve for the working set of the weights left mapped in system memory
++        std::vector<int64_t> dev_free;
++        int64_t model_total = int64_t(dmds_full.back().mb.model);
++        for (size_t id = 0; id < nd; id++) {
++            dev_free.push_back(dmds_full[id].free);
++            model_total += int64_t(dmds_full[id].mb.model);
++        }
++        common_fit_add_igpu_mapped_reserve(devs, dev_free, model_total, common_fit_weights_mapped(mparams), margins);
++    }
+ 
+     std::vector<std::string> dev_names;
+     {
+@@ -1585,6 +1599,41 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
++        // last device of the back-to-front fill: a device still below its target holds as few layers as it can and the context is
++        // fixed, so shrink the prompt ubatch (the compute buffer scales with context x ubatch) until the projector and the draft
++        // model, which the server can still move to the CPU, cover what is missing
++        for (uint32_t n_ubatch_min = common_fit_ubatch_min(cparams->n_ubatch);
++                id == 0 && cparams->n_ubatch > n_ubatch_min && !common_fit_shortfalls_covered(); ) {
++            const uint32_t n_ubatch_prev = cparams->n_ubatch;
++            cparams->n_ubatch = std::max(n_ubatch_min, n_ubatch_prev / 2);
++            LOG_WRN("%s: n_ubatch %u -> %u: with this context size the compute buffer does not fit the free memory target "
++                "(LLAMA_FIT_UBATCH_MIN sets the floor, LLAMA_FIT_UBATCH_STEPDOWN=0 keeps n_ubatch)\n", __func__, n_ubatch_prev, cparams->n_ubatch);
++            mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
++            common_fit_reset_shortfalls();
++            for (size_t jd = 0; jd < nd; jd++) {
++                common_fit_note_device(devs[jd], dmds_full[jd].free - mem[jd], margins[jd], dmds_extra.empty() ? 0 : int64_t(dmds_extra[jd].mb.total()));
++            }
++        }
++        if (id == 0) {
++            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap)
++            const int64_t host_free = common_fit_host_free();
++            int64_t host_need = -1;
++            if (host_free >= 0) {
++                llama_model_params mparams_host = *mparams;
++                set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
++                const dmds_t dmds_host = common_get_device_memory_data_impl(
++                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++                const llama_memory_breakdown_data & host = dmds_host.back().mb;
++                host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
++            }
++            // an integrated GPU's buffers are system RAM too
++            int64_t uma_used = 0;
++            for (size_t jd = 0; jd < nd; jd++) {
++                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
++            }
++            common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
++        }
+     }
+     // writes the placement of steps 3 and 4, or the one with all experts in system memory if they could not place every layer in device memory
+     auto set_final_placement = [&]() {
+@@ -1745,6 +1794,7 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
+     }
+ 
+     // print info for devices that were not changed during the conversion from dense only to full layers:
+@@ -1753,6 +1803,7 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
+     }
+ 
+     set_final_placement();
+@@ -2507,3 +2558,217 @@ void common_fit_print(
+     printf("%zu ", dmd.back().mb.compute/1024/1024);
+     printf("\n");
+ }
++
++#include "fit-host-budget.h"
++
++#if defined(_WIN32)
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#elif defined(__APPLE__)
++#    include <mach/mach.h>
++#endif
++
++static std::vector<common_fit_shortfall> g_fit_shortfalls;
++static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_sidecars; // per device: bytes of the target the server can move to the CPU
++
++std::vector<common_fit_shortfall> common_fit_last_shortfalls() {
++    return g_fit_shortfalls;
++}
++
++void common_fit_reset_shortfalls() {
++    g_fit_shortfalls.clear();
++}
++
++void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra) {
++    // a later placement step reprints every device: its projection replaces the earlier one
++    auto it = g_fit_shortfalls.begin();
++    while (it != g_fit_shortfalls.end() && it->dev != dev) {
++        ++it;
++    }
++    const bool known = it != g_fit_shortfalls.end() && it->deficit == target - projected_free;
++    if (it != g_fit_shortfalls.end()) {
++        g_fit_shortfalls.erase(it);
++    }
++    if (projected_free >= target) {
++        return;
++    }
++    g_fit_shortfalls.push_back({ dev, target - projected_free, extra, projected_free });
++    if (!known) {
++        constexpr int64_t MiB = 1024*1024;
++        LOG_WRN("%s: %s is projected to keep %" PRId64 " MiB free, %" PRId64 " MiB below its target of %" PRId64 " MiB: "
++            "nothing more can move to system memory with this context size\n", __func__,
++            dev ? ggml_backend_dev_name(dev) : "?", projected_free/MiB, (target - projected_free)/MiB, target/MiB);
++    }
++}
++
++void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes) {
++    for (auto & sc : g_fit_sidecars) {
++        if (sc.first == dev) {
++            sc.second += bytes;
++            return;
++        }
++    }
++    g_fit_sidecars.push_back({ dev, bytes });
++}
++
++bool common_fit_shortfalls_covered() {
++    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
++        int64_t movable = sf.extra;
++        for (const auto & sc : g_fit_sidecars) {
++            movable += sc.first == sf.dev ? sc.second : 0;
++        }
++        if (sf.deficit > movable) {
++            return false;
++        }
++    }
++    return true;
++}
++
++uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
++    const char * stepdown = getenv("LLAMA_FIT_UBATCH_STEPDOWN");
++    if ((stepdown != nullptr && atoi(stepdown) == 0) || n_ubatch != llama_context_default_params().n_ubatch) {
++        return n_ubatch; // switched off, or the ubatch was chosen (-ub other than the default)
++    }
++    const char * min_env = getenv("LLAMA_FIT_UBATCH_MIN");
++    const int    n_min   = min_env != nullptr ? atoi(min_env) : 64;
++    return uint32_t(std::min<int>(std::max(n_min, 1), int(n_ubatch)));
++}
++
++int64_t common_fit_host_free() {
++#if defined(__linux__)
++    // MemAvailable, capped by this process's cgroup v2 limit (containers)
++    int64_t res = -1;
++    if (FILE * f = fopen("/proc/meminfo", "r")) {
++        char line[256];
++        long long kib = -1;
++        while (fgets(line, sizeof(line), f) != nullptr) {
++            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
++                res = int64_t(kib) * 1024;
++                break;
++            }
++        }
++        fclose(f);
++    }
++    auto read_i64 = [](const char * path) -> int64_t {
++        long long v = -1;
++        if (FILE * f = fopen(path, "r")) {
++            if (fscanf(f, "%lld", &v) != 1) {
++                v = -1; // "max": no limit
++            }
++            fclose(f);
++        }
++        return v;
++    };
++    const int64_t cg_max = read_i64("/sys/fs/cgroup/memory.max");
++    const int64_t cg_cur = read_i64("/sys/fs/cgroup/memory.current");
++    if (res >= 0 && cg_max > 0 && cg_cur >= 0) {
++        res = std::min(res, std::max<int64_t>(0, cg_max - cg_cur));
++    }
++    return res;
++#elif defined(_WIN32)
++    MEMORYSTATUSEX status;
++    status.dwLength = sizeof(status);
++    if (!GlobalMemoryStatusEx(&status)) {
++        return -1;
++    }
++    return common_fit_host_avail_windows(status.ullAvailPhys, status.ullAvailPageFile);
++#elif defined(__APPLE__)
++    vm_statistics64_data_t vm;
++    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
++        return -1;
++    }
++    return common_fit_host_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size);
++#else
++    return -1; // unknown: no host check
++#endif
++}
++
++bool common_fit_weights_mapped(const llama_model_params * mparams) {
++    return llama_supports_mmap() && (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
++        mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
++}
++
++bool common_fit_refuses_load() {
++    if (g_fit_refusal.empty()) {
++        return false;
++    }
++    LOG_ERR("%s: not loading the model: %s\n", __func__, g_fit_refusal.c_str());
++    return true;
++}
++
++void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used) {
++    constexpr int64_t MiB = 1024*1024;
++    std::string reason;
++    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
++        // the projector and the draft model the server can still move to the CPU count as free
++        int64_t movable = sf.extra;
++        for (const auto & sc : g_fit_sidecars) {
++            movable += sc.first == sf.dev ? sc.second : 0;
++        }
++        if (sf.deficit > movable) {
++            reason += string_format("%s%s is %" PRId64 " MiB short of its free memory target with the fewest layers it can hold, "
++                "n_ubatch = %s and the projector and draft model on the CPU", reason.empty() ? "" : "; ",
++                sf.dev ? ggml_backend_dev_name(sf.dev) : "?", (sf.deficit - movable)/MiB, "the smallest allowed");
++        }
++    }
++    if (host_need >= 0 && !common_fit_host_fits(host_free, host_need, uma_used)) {
++        reason += string_format("%ssystem memory: this placement needs %" PRId64 " MiB (KV cache, compute buffers%s%s) of %" PRId64
++            " MiB available, keeping %" PRId64 " MiB free", reason.empty() ? "" : "; ", (host_need + uma_used)/MiB,
++            common_fit_weights_mapped(mparams) ? "" : ", weights", uma_used > 0 ? ", integrated GPU buffers" : "",
++            host_free/MiB, COMMON_FIT_HOST_FLOOR/MiB);
++    }
++    if (reason.empty()) {
++        return;
++    }
++    reason += ". Lower the context size (-c), use fewer parallel slots, free device or system memory, or lower --fit-target";
++    const char * env = getenv("LLAMA_FIT_ALLOW_SHORTFALL");
++    if (env != nullptr && atoi(env) != 0) {
++        LOG_WRN("%s: %s (loading anyway: LLAMA_FIT_ALLOW_SHORTFALL is set)\n", __func__, reason.c_str());
++        return;
++    }
++    LOG_ERR("%s: the model does not fit at this context size: %s\n", __func__, reason.c_str());
++    // a failed fit leaves the params unfitted and the caller would load with them: common_fit_refuses_load() stops that load
++    g_fit_refusal = reason;
++    throw common_params_fit_exception("the model does not fit at this context size (LLAMA_FIT_ALLOW_SHORTFALL=1 loads anyway)");
++}
++
++
++void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
++        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins) {
++    constexpr int64_t MiB = 1024*1024;
++    if (!weights_mapped) {
++        return;
++    }
++    const char *  env          = getenv("LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB");
++    const int64_t override_mib = env != nullptr ? std::max(0, atoi(env)) : -1;
++    int64_t host_total = 0;
++    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
++        size_t free = 0;
++        size_t total = 0;
++        ggml_backend_dev_memory(cpu, &free, &total);
++        host_total = int64_t(total);
++    }
++    static bool logged = false;
++    for (size_t id = 0; id < devs.size() && id < margins.size() && id < dev_free.size(); id++) {
++        if (ggml_backend_dev_type(devs[id]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        // the weights that cannot be on the GPU even if it fills to its target stay mapped in system memory
++        const int64_t on_dev_max = std::max<int64_t>(0, dev_free[id] - margins[id]);
++        const int64_t mapped_cpu = std::max<int64_t>(0, model_total - on_dev_max);
++        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, override_mib);
++        if (reserve <= 0) {
++            continue;
++        }
++        margins[id] += reserve;
++        if (!logged) {
++            logged = true;
++            LOG_INF("%s: %s shares system memory with %" PRId64 " MiB of mapped weights: keeping %" PRId64 " MiB more free for "
++                "their working set (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB sets it, 0 = off)\n", __func__, ggml_backend_dev_name(devs[id]),
++                mapped_cpu/MiB, reserve/MiB);
++        }
++    }
++}
+diff --git a/common/fit.h b/common/fit.h
+index 38e4e8b541db..339996201b41 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -80,6 +80,42 @@ void common_fit_print(
+ 
+ void common_memory_breakdown_print(const llama_context * ctx);
+ 
++// devices the last common_fit_params left below their free memory target, e.g. the context is fixed by --fit-ctx and nothing
++// more could move to system memory: the fit still loads, so a projector or draft model loaded next goes into the missing memory
++struct common_fit_shortfall {
++    ggml_backend_dev_t dev;
++    int64_t deficit; // bytes below the target
++    int64_t extra;   // bytes of the extra (draft) model the fit placed on the device
++    int64_t free;    // projected free bytes, negative if even this placement does not fit
++};
++
++std::vector<common_fit_shortfall> common_fit_last_shortfalls();
++
++// used by the fit: record the projection of a device, warn when it is below its target
++void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra);
++void common_fit_reset_shortfalls();
++
++// bytes of a device's free memory target the server can still move to the CPU (the projector); the fit shrinks n_ubatch only for
++// the part of a shortfall that these and the extra model on the device cannot cover
++void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
++bool common_fit_shortfalls_covered();
++// smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
++uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
++// available system memory in bytes, -1 if unknown (Linux: MemAvailable capped by the cgroup v2 limit; Windows: min(available
++// physical, commit left); macOS: free + inactive + purgeable pages)
++int64_t common_fit_host_free();
++// the weights in system memory are mapped from the file (page cache), not allocated
++bool common_fit_weights_mapped(const llama_model_params * mparams);
++// last rung of the fit: a device still below its target after the sidecars move and n_ubatch reached its floor, or system memory
++// below host_need + uma_used (integrated GPU buffers) + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
++void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used);
++// true (and logs why) if the last fit refused the load: the caller must not load the model
++bool common_fit_refuses_load();
++// integrated GPUs with weights mapped in system memory: add common_fit_igpu_mapped_reserve to their target in margins (used by the fit)
++// dev_free: free memory per device, model_total: weight bytes of the whole model
++void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
++        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins);
++
+ // one row of the memory breakdown: a device, the host or another buffer type
+ struct common_memory_breakdown_row {
+     enum kind_t { DEVICE, HOST, BUFFER_TYPE };
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3f44eae79c9b..84f0917903d3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -350,6 +350,7 @@ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTOR
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+ # debug tool for chat template differential analysis (not registered as a test, run it manually)
+ llama_build(test-chat-analysis.cpp)
++llama_build_and_test(test-fit-host-budget.cpp  LABEL behavior)
+ llama_build_and_test(test-log.cpp  LABEL behavior)
+ llama_build_and_test(test-fit-uma.cpp)
+ llama_build_and_test(
+diff --git a/tests/test-fit-host-budget.cpp b/tests/test-fit-host-budget.cpp
+new file mode 100644
+index 000000000000..cd7b404e7eb2
+--- /dev/null
++++ b/tests/test-fit-host-budget.cpp
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// the system memory rung of --fit with injected platform numbers (common/fit-host-budget.h)
++#include "../common/fit-host-budget.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++static int n_fail = 0;
++
++static void check(bool ok, const char * what) {
++    printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
++    n_fail += ok ? 0 : 1;
++}
++
++int main() {
++    constexpr int64_t MiB = 1024*1024;
++    constexpr int64_t GiB = 1024*MiB;
++
++    // Windows: the smaller of available physical memory and commit left
++    check(common_fit_host_avail_windows(uint64_t(117156)*MiB, uint64_t(143000)*MiB) == 117156*MiB, "windows: physical is the limit");
++    check(common_fit_host_avail_windows(uint64_t(117156)*MiB, uint64_t(20000)*MiB)  ==  20000*MiB, "windows: commit left is the limit");
++
++    // macOS: free + inactive + purgeable pages
++    check(common_fit_host_avail_apple(1000, 500, 24, 16384) == int64_t(1524)*16384, "apple: free + inactive + purgeable");
++
++    // unknown host memory: no check
++    check(common_fit_host_fits(-1, 100*GiB, 100*GiB), "unknown host memory is not a refusal");
++
++    // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
++    // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
++    const int64_t host_free = 117156*MiB;
++    const int64_t host_need = (58 + 55)*MiB;
++    const int64_t uma_used  = 81638*MiB;
++    check(common_fit_host_left(host_free, host_need, 0) == (117156 - 113)*MiB, "discrete accounting: the iGPU buffers are not counted");
++    check(common_fit_host_left(host_free, host_need, uma_used) == (117156 - 113 - 81638)*MiB, "iGPU buffers count against system memory");
++    check(common_fit_host_fits(host_free, host_need, uma_used), "that placement still leaves 35405 MiB (the run starved on mapped experts, not on buffers)");
++
++    // the same box with less free system memory: the iGPU placement alone no longer leaves the 1 GiB floor
++    check(!common_fit_host_fits(82000*MiB, host_need, uma_used), "82000 MiB free: 249 MiB left after the iGPU buffers, below the floor");
++    check(common_fit_host_fits(82775*MiB, host_need, uma_used), "82775 MiB free: exactly the floor (1024 MiB) left");
++    check(!common_fit_host_fits(82774*MiB, host_need, uma_used), "82774 MiB free: 1 MiB under the floor");
++
++    // the run's measured low point after load: 0.11 GiB available, below the floor
++    check(!common_fit_host_fits(int64_t(0.11*GiB), 0, 0), "0.11 GiB available is below the 1 GiB floor");
++
++    // the iGPU reserve for the mapped-weight working set, same run: 222180 MiB of weights, the iGPU reports 99436 MiB free and has a
++    // target of 17675 MiB (--fit-target 16384 + projector 1291), so at most 81761 MiB of weights fit on it and 140419 MiB stay mapped
++    {
++        const int64_t mapped_cpu = (222180 - (99436 - 17675))*MiB;
++        const int64_t host_total = 130198*MiB;
++        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, -1);
++        check(reserve == host_total/10, "b_amdci: the reserve is capped at 10% of RAM (13019 MiB), not 25% of the mapped weights (35104 MiB)");
++        check(reserve/MiB == 13019, "b_amdci: 13019 MiB reserve");
++        const int64_t placement = (99436 - 17675)*MiB - reserve;
++        check(placement/MiB == 68741, "b_amdci: the iGPU placement drops from 81761 to 68741 MiB"); 
++        check(common_fit_igpu_mapped_reserve(8*GiB, host_total, -1) == 2*GiB, "small spill: 25% of the mapped weights");
++        check(common_fit_igpu_mapped_reserve(0, host_total, -1) == 0, "nothing mapped: no reserve");
++        check(common_fit_igpu_mapped_reserve(100*GiB, 16*GiB, -1) == 4*GiB, "16 GiB box: the 4 GiB floor of the cap");
++        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 0) == 0, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=0: off");
++        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 2048) == 2048*MiB, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=2048");
++        // with the reserve the placement leaves 113 MiB host buffers + 68741 MiB iGPU out of 117156 MiB: 48301 MiB for mapped pages
++        check(common_fit_host_left(117156*MiB, 113*MiB, placement)/MiB == 48301, "b_amdci: 48301 MiB left for the mapped working set instead of 35405");
++    }
++
++    if (n_fail) {
++        printf("%d check(s) failed\n", n_fail);
++        return 1;
++    }
++    printf("all checks passed\n");
++    return 0;
++}
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index eeb93cf3e183..ee1d79d443ed 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4545,6 +4545,14 @@ struct mtmd_model_loader {
+ 
+             // alloc memory and offload data
+             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
++            if (!model.buf) {
++                size_t total_size = 0;
++                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
++                    total_size += ggml_backend_buft_get_alloc_size(buft, t);
++                }
++                throw mtmd_buffer_alloc_error(mtmd_format("%s: failed to allocate the %s weight buffer (%.2f MiB)",
++                    __func__, ggml_backend_buft_name(buft), total_size / 1024.0 / 1024.0));
++            }
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!no_alloc) {
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 7cd810273e15..9c29215fb636 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -11,6 +11,13 @@
+ #include <unordered_set>
+ #include <cstdint>
+ #include <cmath>
++#include <stdexcept>
++#include <string>
++
++// a weight buffer of the projector could not be allocated (out of device memory): mtmd_init_from_file retries on the CPU
++struct mtmd_buffer_alloc_error : public std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
+ 
+ enum mtmd_modality {
+     MTMD_MODALITY_VISION,
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index f28b487ae987..dca9e880f53d 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1669,11 +1669,32 @@ private:
+     }
+ };
+ 
++// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
++static bool mtmd_gpu_oom_cpu_fallback_enabled() {
++    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
++    return env == nullptr || atoi(env) != 0;
++}
++
+ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+         const struct llama_model * text_model,
+         const struct mtmd_context_params ctx_params) {
+     try {
+         return new mtmd_context(mmproj_fname, text_model, ctx_params);
++    } catch (const mtmd_buffer_alloc_error & e) {
++        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
++            LOG_ERR("%s: error: %s\n", __func__, e.what());
++            return nullptr;
++        }
++        // the GPU context was destroyed with the exception, so its buffers are free again
++        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
++    } catch (const std::exception & e) {
++        LOG_ERR("%s: error: %s\n", __func__, e.what());
++        return nullptr;
++    }
++    try {
++        mtmd_context_params cpu_params = ctx_params;
++        cpu_params.use_gpu = false;
++        return new mtmd_context(mmproj_fname, text_model, cpu_params);
+     } catch (const std::exception & e) {
+         LOG_ERR("%s: error: %s\n", __func__, e.what());
+         return nullptr;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6c969fb1c368..13653e168110 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1432,6 +1432,7 @@ private:
+                             if (i < params_base.fit_params_target.size()) {
+                                 SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+                                 params_base.fit_params_target[i] += size;
++                                common_fit_set_sidecar(dev, int64_t(size));
+                             }
+                             break;
+                         }
+@@ -1476,6 +1477,35 @@ private:
+ 
+         n_ctx = llama_n_ctx(ctx_tgt);
+ 
++        // --fit left a device below its free memory target (fixed context, nothing more to move to system memory): load the
++        // projector, then the draft model, on the CPU rather than into the missing memory. LLAMA_FIT_SIDECAR_SPILL=0 keeps them
++        const char * spill_env = getenv("LLAMA_FIT_SIDECAR_SPILL");
++        if (params_base.fit_params && (spill_env == nullptr || atoi(spill_env) != 0)) {
++            for (const common_fit_shortfall & sf : common_fit_last_shortfalls()) {
++                int64_t left = sf.deficit;
++                const char * dev_name = sf.dev ? ggml_backend_dev_name(sf.dev) : "?";
++                if (has_mmproj && mparams.use_gpu) {
++                    const auto it = mmproj_usage.backend_mem_usage.find(sf.dev);
++                    if (it != mmproj_usage.backend_mem_usage.end()) {
++                        mparams.use_gpu = false;
++                        left -= int64_t(it->second);
++                        SRV_WRN("--fit left %s %.0f MiB below its target: the projector loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
++                            dev_name, sf.deficit / 1048576.0);
++                    }
++                }
++                if (left > 0 && has_draft && sf.extra > 0 && params_base.speculative.draft.n_gpu_layers != 0) {
++                    params_base.speculative.draft.n_gpu_layers = 0;
++                    left -= sf.extra;
++                    SRV_WRN("--fit left %s %.0f MiB below its target: the draft model loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
++                        dev_name, sf.deficit / 1048576.0);
++                }
++                if (left > 0) {
++                    SRV_WRN("%s stays %.0f MiB below its --fit-target: decoding may run out of device memory (lower -c / --fit-ctx or free device memory)\n",
++                        dev_name, left / 1048576.0);
++                }
++            }
++        }
++
+         add_bos_token = llama_vocab_get_add_bos(vocab);
+ 
+         if (spec_mtp) {
