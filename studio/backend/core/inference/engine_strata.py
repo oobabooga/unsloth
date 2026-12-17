@@ -156,11 +156,10 @@ def has_install_model_data(env_path: Path) -> bool:
 
 def _installed_version(env_path: Path) -> str:
     # A rollback runs an older Strata than Strata.version.
-    try:
-        version = (env_path / INSTALLED_MARKER).read_text(encoding = "utf-8").strip()
-    except (OSError, ValueError):
-        version = ""
-    return version if re.fullmatch(r"\d+(\.\d+)+", version) else Strata.version
+    marker = env_path / INSTALLED_MARKER
+    return (
+        marker.read_text(encoding = "utf-8").strip() if marker.is_file() else ""
+    ) or Strata.version
 
 
 def _profile(env_path: Path, build: str) -> Path:
@@ -170,32 +169,15 @@ def _profile(env_path: Path, build: str) -> Path:
 
 
 def _auto_drafts(gpu_ids: list) -> bool:
-    # Strata's auto leaves the draft layer off below 6 GiB of total or free memory (qwen4_fit.mtp_auto_on).
+    # Strata's auto leaves the draft layer off below 6 GiB of free memory (qwen4_fit.mtp_auto_on).
     from utils.hardware import nvidia
     from .engine_install import gpu_platform
 
     if gpu_platform() != "cuda":
         return True
-    for row in nvidia.get_visible_gpu_utilization(list(gpu_ids))["devices"]:
-        free = row.get("vram_free_bytes")
-        usable = row.get("vram_total_gb") if free is None else free / 1024**3
-        if usable is not None and usable < 6:
-            return False
-    return True
-
-
-def _first_mtp(mtp: str | None, data: Path, launch: Launch, build: str) -> str | None:
-    # Strata's auto skips the draft layer when it finds both shards, as it does once Studio links them.
-    folder = data / "models" / _FAMILY
-    shards = (f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf", _TABLE[0])
-    if (
-        mtp != "auto"
-        or _profile(launch.env_path, build).is_file()
-        or (folder / "mtp-rt" / "dense.bin").is_file()
-        or not all((folder / name).is_file() for name in shards)
-    ):
-        return mtp
-    return "on" if _auto_drafts(launch.gpu_ids) else mtp
+    limit = 6 * 1024**3
+    rows = nvidia.get_visible_gpu_utilization(list(gpu_ids))["devices"]
+    return all(row.get("vram_free_bytes", limit) >= limit for row in rows)
 
 
 def _prepared_in(data: Path, env_path: Path, build: str) -> bool:
@@ -239,41 +221,15 @@ def _first_shard_digests(env_path: Path, build: str) -> tuple:
     return (earlier,) if version < (0, 2, 32) else (current, earlier)
 
 
-def _sha256(path: Path, cancelled) -> str:
-    with path.open("rb") as f:
-        sha = hashlib.sha256()
-        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-            if cancelled is not None and cancelled():
-                raise RuntimeError("Model load cancelled")
-            sha.update(chunk)
-    return sha.hexdigest()
-
-
-def _set_aside_newer_shard(shard: Path, build: str, cancelled) -> None:
-    """Clear a current first shard that a newer Strata left, before an older one stops on it."""
-    size, current = _QWEN4_SHARDS[build]
+def _set_aside_newer_shard(shard: Path, newer: str) -> None:
+    # An older Strata renames a shard it rejects to .bad and stops. Renamed first, setup fetches its own.
     mark = shard.with_name(shard.name + ".done")
     try:
-        if not shard.is_file() or shard.stat().st_size != size:
-            return
-        try:
-            known = mark.read_text(encoding = "utf-8", errors = "replace")
-        except FileNotFoundError:
-            known = ""
-        if _QWEN4_EARLIER_SHARDS[build] in known:
-            return
-        if current not in known and _sha256(shard, cancelled) != current:
-            return
-        if shard.stat().st_nlink > 1:
-            shard.unlink()
-        else:
-            # The only copy: Strata drops its .bad file once the replacement is complete.
+        if newer in mark.read_text(encoding = "utf-8"):
             os.replace(shard, shard.with_name(shard.name + ".bad"))
-        mark.unlink(missing_ok = True)
-    except OSError as exc:
-        logging.getLogger(__name__).warning(
-            "Unable to set aside Strata file %s (%s).", shard.name, type(exc).__name__
-        )
+            mark.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, cancelled) -> None:
@@ -289,7 +245,13 @@ def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, canc
         probe.unlink(missing_ok = True)
         os.link(source, probe)
         probe.unlink()
-        if _sha256(source, cancelled) in digests:
+        with source.open("rb") as f:
+            sha = hashlib.sha256()
+            for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("Model load cancelled")
+                sha.update(chunk)
+        if sha.hexdigest() in digests:
             os.link(source, dest)  # never overwrites
     except FileExistsError:
         pass
@@ -341,12 +303,10 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     from hub.utils.gguf import iter_hf_cache_snapshots
 
     folder = data / "models" / _FAMILY
-    size = _QWEN4_SHARDS[build][0]
+    size, current = _QWEN4_SHARDS[build]
     digests = _first_shard_digests(launch.env_path, build)
-    table, table_size, table_digest = _TABLE
-    reader, reader_size, reader_digest = _READER
-    if _QWEN4_SHARDS[build][1] not in digests:
-        _set_aside_newer_shard(folder / Path(gguf_file).name, build, launch.cancelled)
+    if current not in digests:
+        _set_aside_newer_shard(folder / Path(gguf_file).name, current)
 
     def copies():
         for snapshot in iter_hf_cache_snapshots(QWEN4_REPO, root = launch.hub_cache):
@@ -362,10 +322,10 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
         first = snapshot / gguf_file
         second = first.with_name(first.name.replace("-00001-of-", "-00002-of-"))
         _link_catalog_file(first, folder / first.name, size, digests, launch.cancelled)
-        _link_catalog_file(second, folder / table, table_size, (table_digest,), launch.cancelled)
+        _link_catalog_file(second, folder / _TABLE[0], _TABLE[1], _TABLE[2:], launch.cancelled)
         for parent in (snapshot, first.parent):
             _link_catalog_file(
-                parent / reader, folder / reader, reader_size, (reader_digest,), launch.cancelled
+                parent / _READER[0], folder / _READER[0], _READER[1], _READER[2:], launch.cancelled
             )
         have_first = (folder / first.name).is_file()
         have_table = (folder / _TABLE[0]).is_file()
@@ -565,7 +525,9 @@ class Strata(ServerEngine):
                 launch, gguf_file, build, keep or linked
             ):
                 data = keep or linked
-            mtp = _first_mtp(mtp, data, launch, build)
+            # Auto never fetches the draft layer once both shards are on disk, as linking leaves them.
+            if mtp == "auto" and not _profile(launch.env_path, build).is_file():
+                mtp = "on" if _auto_drafts(launch.gpu_ids) else mtp
         else:
             model_args = ["--model-path", launch.model_path]
         return Command(

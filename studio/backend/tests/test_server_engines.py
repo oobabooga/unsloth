@@ -1547,8 +1547,21 @@ def test_strata_links_only_first_shards_the_installed_version_accepts(
     assert (folder / engine_strata._TABLE[0]).exists()
 
 
-@pytest.mark.parametrize("case", ["linked", "only-copy", "unmarked", "earlier", "prepared"])
-def test_strata_rollback_sets_aside_a_current_first_shard(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "version, marked, kept",
+    [
+        ("0.2.33", b"part1", True),
+        ("0.2.33", b"older", True),
+        ("0.2.28", b"part1", False),
+        ("0.2.28", b"older", True),
+        ("0.2.28", None, True),
+        ("0.2.28", b"other", True),
+        ("0.2.33", b"other", True),
+    ],
+)
+def test_strata_rollback_sets_aside_a_shard_the_older_version_rejects(
+    tmp_path, monkeypatch, version, marked, kept
+):
     from core.inference import engine_strata, model_cache_search
 
     build = "UD-IQ3_XXS"
@@ -1556,38 +1569,21 @@ def test_strata_rollback_sets_aside_a_current_first_shard(tmp_path, monkeypatch,
     monkeypatch.setitem(engine_strata._QWEN4_SHARDS, build, (5, sha(b"part1")))
     monkeypatch.setitem(engine_strata._QWEN4_EARLIER_SHARDS, build, sha(b"older"))
     monkeypatch.setattr(model_cache_search, "find_in_hub_caches", lambda repo, check: None)
-    content = b"older" if case == "earlier" else b"part1"
-    cached = tmp_path / "cached.gguf"
-    cached.write_bytes(content)
     data = tmp_path / "hub" / ".unsloth-strata"
     shard = data / "models/qwen4-35b-a3b" / f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf"
     shard.parent.mkdir(parents = True)
-    if case == "only-copy":
-        shard.write_bytes(content)
-    else:
-        os.link(cached, shard)
+    cached = tmp_path / "cached.gguf"
+    cached.write_bytes(marked or b"part1")
+    os.link(cached, shard)
     mark = shard.with_name(shard.name + ".done")
-    if case != "unmarked":
-        mark.write_text(f"sha256 {sha(content)}", encoding = "utf-8")
+    if marked is not None:
+        mark.write_text(f"sha256 {sha(marked)}", encoding = "utf-8")
     launch = _launch(tmp_path, served_name = engine_strata.QWEN4_REPO, hub_cache = tmp_path / "hub")
-    marker = launch.env_path / engine_specs.INSTALLED_MARKER
-    gguf_file = f"{build}/{shard.name}"
-    if case == "prepared":
-        profile = engine_strata._profile(launch.env_path, build)
-        profile.parent.mkdir(parents = True)
-        profile.write_text("{}", encoding = "utf-8")
-
-    marker.write_text("0.2.33", encoding = "utf-8")
-    engine_strata._reuse_catalog_files(launch, gguf_file, build, data)
-    assert shard.read_bytes() == content
-    marker.write_text("0.2.28", encoding = "utf-8")
-    engine_strata._reuse_catalog_files(launch, gguf_file, build, data)
-
-    # A prepared profile does not stop setup from checking the shard again, for example for another context.
-    kept = case == "earlier"
-    assert shard.exists() is kept and mark.exists() is kept
-    assert shard.with_name(shard.name + ".bad").exists() is (case == "only-copy")
-    assert cached.read_bytes() == content
+    (launch.env_path / engine_specs.INSTALLED_MARKER).write_text(version, encoding = "utf-8")
+    engine_strata._reuse_catalog_files(launch, f"{build}/{shard.name}", build, data)
+    assert shard.exists() is kept and mark.exists() is (kept and marked is not None)
+    assert shard.with_name(shard.name + ".bad").exists() is not kept
+    assert cached.read_bytes() == (marked or b"part1")
 
 
 @pytest.mark.parametrize(
@@ -1613,70 +1609,44 @@ def test_strata_profiles_are_read_where_setup_writes_them(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "chosen, case, sent",
+    "chosen, free, platform, prepared, sent",
     [
-        ("auto", "shards", "on"),
-        ("auto", "no-shards", "auto"),
-        ("auto", "one-shard", "auto"),
-        ("auto", "layer", "auto"),
-        ("auto", "profile", "auto"),
-        ("auto", "small-card", "auto"),
-        ("auto", "busy-card", "auto"),
-        ("auto", "free-unknown", "on"),
-        ("auto", "other-card-small", "on"),
-        ("auto", "unknown-memory", "on"),
-        ("auto", "rocm", "on"),
-        ("off", "shards", "off"),
-        ("on", "small-card", "on"),
+        ("auto", "24100", "cuda", False, "on"),
+        ("auto", "24100", "cuda", True, "auto"),
+        ("auto", "6144", "cuda", False, "on"),
+        ("auto", "6143", "cuda", False, "auto"),
+        ("auto", "[N/A]", "cuda", False, "on"),
+        ("auto", "3900", "rocm", False, "on"),
+        ("off", "24100", "cuda", False, "off"),
+        ("on", "3900", "cuda", False, "on"),
     ],
 )
 def test_strata_first_preparation_asks_for_the_draft_layer(
-    tmp_path, monkeypatch, chosen, case, sent
+    tmp_path, monkeypatch, chosen, free, platform, prepared, sent
 ):
     from core.inference import engine_strata
     from utils.hardware import nvidia
 
-    # nvidia-smi's total and free MiB for the chosen card 0 and for card 1, which is not chosen.
-    big, small = ("24576", "24100"), ("4096", "3900")
-    first, second = {
-        "small-card": (small, big),
-        "busy-card": (("8192", "5120"), big),
-        "free-unknown": (("8192", "[N/A]"), big),
-        "unknown-memory": (("[N/A]", "[N/A]"), big),
-        "other-card-small": (big, small),
-        "rocm": (small, small),
-    }.get(case, (big, big))
+    # Card 1 is small, but only card 0 is chosen.
     out = "".join(
-        f"{i}, 0, 40, 100, {total}, 20, 300, {free}, 16, 4\n"
-        for i, (total, free) in enumerate((first, second))
+        f"{i}, 0, 40, 100, 24576, 20, 300, {mib}, 16, 4\n" for i, mib in enumerate((free, "3900"))
     )
     monkeypatch.setattr(
         nvidia.gpu_query,
         "run_nvidia_smi",
         lambda *a, **k: SimpleNamespace(returncode = 0, stdout = out),
     )
-    platform = "rocm" if case == "rocm" else "cuda"
     monkeypatch.setattr(engine_install, "gpu_platform", lambda: platform)
     build = "UD-IQ3_XXS"
     launch = _launch(tmp_path, model_path = "", served_name = engine_strata.QWEN4_REPO, gpu_ids = [0])
-    launch.model_data_dir = tmp_path / "data"
     launch.options = {
         "gguf_file": f"{build}/Qwen4-35B-A3B-{build}-00001-of-00002.gguf",
         "mtp": chosen,
     }
-    folder = launch.model_data_dir / "models/qwen4-35b-a3b"
-    present = [
-        folder / f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf",
-        folder / engine_strata._TABLE[0],
-    ]
-    present = present[: {"no-shards": 0, "one-shard": 1}.get(case, 2)]
-    if case == "layer":
-        present.append(folder / "mtp-rt/dense.bin")
-    if case == "profile":
-        present.append(engine_strata._profile(launch.env_path, build))
-    for path in present:
-        path.parent.mkdir(parents = True, exist_ok = True)
-        path.write_text("{}", encoding = "utf-8")
+    if prepared:
+        profile = engine_strata._profile(launch.env_path, build)
+        profile.parent.mkdir(parents = True)
+        profile.write_text("{}", encoding = "utf-8")
     argv = engine_specs.SERVER_ENGINES["strata"].command(launch).argv
     assert argv[argv.index("--mtp") + 1] == sent
 
