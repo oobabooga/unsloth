@@ -1,0 +1,256 @@
+diff --git a/tests/test_parallel_env.py b/tests/test_parallel_env.py
+index 9f4a2dce77..3a927dd125 100644
+--- a/tests/test_parallel_env.py
++++ b/tests/test_parallel_env.py
+@@ -39,6 +39,9 @@ def clean_env(monkeypatch):
+ 
+     for key in _ENV:
+         monkeypatch.delenv(key, raising = False)
++    # Layout rules only: no process group starts here, so the collective backend check (a CUDA / ROCm torch without
++    # NCCL, as native Windows ships, is refused) does not apply; test_parallel_preflight_gloo.py covers it.
++    monkeypatch.setattr(parallel_env.ParallelLayout, "check_backend", lambda self: None)
+     yield monkeypatch
+     for key in _ENV:  # what apply_parallel_env / parallelize wrote around monkeypatch
+         os.environ.pop(key, None)
+diff --git a/tests/test_parallel_auto.py b/tests/test_parallel_auto.py
+index 14aa6ca844..2a24d477e6 100644
+--- a/tests/test_parallel_auto.py
++++ b/tests/test_parallel_auto.py
+@@ -19,7 +19,9 @@ if multiprocessing.parent_process() is not None or getattr(
+     hide_accelerators()
+ 
+ import importlib  # noqa: E402
++import queue  # noqa: E402
+ import sys  # noqa: E402
++import time  # noqa: E402
+ import types  # noqa: E402
+ 
+ import pytest  # noqa: E402
+@@ -825,6 +827,9 @@ def _decision_worker(rank, world, port, out, snapshot):
+         dist.destroy_process_group()
+ 
+ 
++_SPAWN_TIMEOUT_S = 300
++
++
+ def _spawn(fn, *args):
+     import torch.multiprocessing as mp
+ 
+@@ -832,10 +837,28 @@ def _spawn(fn, *args):
+ 
+     ctx = mp.get_context("spawn")
+     out = ctx.Queue()
+-    mp.start_processes(
+-        fn, args = (2, _free_port(), out, *args), nprocs = 2, join = True, start_method = "spawn"
++    procs = mp.start_processes(
++        fn, args = (2, _free_port(), out, *args), nprocs = 2, join = False, start_method = "spawn"
+     )
++    # Read the results while the ranks run: a rank exits only once its queue feeder has written them,
++    # which blocks on a full pipe (Windows pipes fill with these results: joining first never returned).
+     results = {}
++    deadline = time.monotonic() + _SPAWN_TIMEOUT_S
++    while True:
++        try:
++            rank, r = out.get(timeout = 1)
++            results[rank] = r
++        except queue.Empty:
++            pass
++        if procs.join(timeout = 1 if len(results) == 2 else 0):
++            break
++        if time.monotonic() > deadline:
++            for p in procs.processes:
++                if p.is_alive():
++                    p.kill()
++            pytest.fail(
++                f"gloo ranks still running after {_SPAWN_TIMEOUT_S} s: {sorted(results)} reported"
++            )
+     while not out.empty():
+         rank, r = out.get(timeout = 5)
+         results[rank] = r
+diff --git a/tests/test_block_cudagraphs_gpu.py b/tests/test_block_cudagraphs_gpu.py
+index 249f3d01ce..eb43a5bc15 100644
+--- a/tests/test_block_cudagraphs_gpu.py
++++ b/tests/test_block_cudagraphs_gpu.py
+@@ -9,6 +9,7 @@ between layers that keep their activations: the recompute in backward leaves the
+ tensors alive. Variable lengths: graphs go off past the cap and the graph pool is released (it stayed
+ reserved: +3 to 4.75 GB on a T4)."""
+ 
++import gc
+ import importlib.util
+ import os
+ import sys
+@@ -199,6 +200,30 @@ def test_checkpointed_layers_between_kept_layers_keep_saved_tensors(monkeypatch)
+     assert not bc._CUDAGRAPH_STATE.get("kept")  # every kept layer ran its backward
+ 
+ 
++def _reserved_outside_blas():
++    # Collected first: the deleted models can sit in reference cycles (on Windows ROCm their 4 MiB weights kept six
++    # 20 MiB segments, 102 MiB, until a collection). cuBLAS / hipBLASLt keep one workspace per (handle, stream) for
++    # the process (cudagraph trees clear them around recording for the same reason), sized by the library.
++    gc.collect()
++    torch.cuda.synchronize()
++    torch._C._cuda_clearCublasWorkspaces()
++    torch.cuda.empty_cache()
++    return torch.cuda.memory_reserved()
++
++
++def _segments():
++    return [
++        (tuple(s.get("segment_pool_id", (0, 0))), s["total_size"] // 2**20, s.get("stream"))
++        for s in torch.cuda.memory_snapshot()
++    ]
++
++
++def _private_pool_mib():
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    return sum(s[1] for s in _segments() if s[0] != (0, 0))
++
++
+ def test_variable_lengths_turn_graphs_off_and_release_the_pool(monkeypatch):
+     monkeypatch.setattr(bc, "_CUDAGRAPH_MAX_SHAPES", 2)
+     # Lengths as they arrive without length buckets (these are all bucket lengths otherwise).
+@@ -211,19 +236,18 @@ def test_variable_lengths_turn_graphs_off_and_release_the_pool(monkeypatch):
+         records.append(c.record)
+ 
+     lengths = [256, 256, 384, 384, 512, 256, 640, 768]
+-    torch.cuda.empty_cache()
+-    base = torch.cuda.memory_reserved()
++    base = _reserved_outside_blas()
++    pools = _private_pool_mib()
+     graphed, eager, out = _train(lengths, checkpoint = False, steps = after)
+     _assert_same(graphed, eager, out)
+     assert records[3] > 0, records
+     # The third distinct length (step 4) turns graphs off for good: nothing recorded afterwards.
+     assert records[-1] == records[3], records
+     del graphed, eager, out
+-    torch.cuda.synchronize()
+-    torch.cuda.empty_cache()
+-    left = torch.cuda.memory_reserved() - base
+-    # The graph pool is gone: what stays reserved is at most allocator slack.
+-    assert left < 64 * 2**20, left / 2**20
++    # The graph pool is gone: no private pool segment is left, and what stays reserved is at most allocator slack.
++    assert _private_pool_mib() <= pools, _segments()
++    left = _reserved_outside_blas() - base
++    assert left < 64 * 2**20, (left / 2**20, _segments())
+     state = getattr(bc, "_CUDAGRAPH_STATE", None)
+     if state is not None:
+         assert state["off"] == "shapes" and state["release"] == "done", state
+diff --git a/tests/test_zz_rtf_diag.py b/tests/test_zz_rtf_diag.py
+new file mode 100644
+index 0000000000..094f999157
+--- /dev/null
++++ b/tests/test_zz_rtf_diag.py
+@@ -0,0 +1,112 @@
++"""Diagnostics for the RTF CI fixes (not for merge): numbers reported through warnings."""
++
++import importlib.util
++import os
++import sys
++import time
++import warnings
++
++import pytest
++import torch
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++
++
++def _load_cg():
++    spec = importlib.util.spec_from_file_location("_rtf_cg_gpu", os.path.join(HERE, "test_block_cudagraphs_gpu.py"))
++    mod = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = mod
++    spec.loader.exec_module(mod)
++    return mod
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
++def test_rtf_cg_blas_attribution(monkeypatch):
++    """The old measurement (no workspace clear) and the new one, same run."""
++    cg = _load_cg()
++    monkeypatch.setattr(cg.bc, "_CUDAGRAPH_MAX_SHAPES", 2)
++    monkeypatch.setattr(cg.bc, "_BUCKETS_PER_OCTAVE", 0, raising = False)
++    monkeypatch.setattr(cg.bc, "_CUDAGRAPH_STATE", getattr(cg.bc, "_new_cudagraph_state", dict)())
++    torch._dynamo.reset()
++    torch.cuda.empty_cache()
++    old_base = torch.cuda.memory_reserved()
++    new_base = cg._reserved_outside_blas()
++    graphed, eager, out = cg._train([256, 256, 384, 384, 512, 256, 640, 768], checkpoint = False)
++    del graphed, eager, out
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    old_left = torch.cuda.memory_reserved() - old_base
++    segs_before_clear = cg._segments()
++    new_left = cg._reserved_outside_blas() - new_base
++    warnings.warn(
++        f"RTF_DIAG cg old_left_mib={old_left / 2**20:.1f} new_left_mib={new_left / 2**20:.1f} "
++        f"segments_before_clear={segs_before_clear} segments_after_clear={cg._segments()} "
++        f"state={cg.bc._CUDAGRAPH_STATE.get('release')}"
++    )
++    torch._dynamo.reset()
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
++def test_rtf_cg_mutation_pool_kept_is_caught(monkeypatch):
++    """With the pool release disabled, the robustified test must still fail."""
++    cg = _load_cg()
++    monkeypatch.setattr(cg.bc, "_release_graph_pool", lambda *a, **k: None)
++    monkeypatch.setattr(cg.bc, "_CUDAGRAPH_STATE", getattr(cg.bc, "_new_cudagraph_state", dict)())
++    torch._dynamo.reset()
++    with pytest.raises(AssertionError) as error:
++        cg.test_variable_lengths_turn_graphs_off_and_release_the_pool(monkeypatch)
++    warnings.warn(f"RTF_DIAG cg_mutation caught: {str(error.value)[:600]}")
++    torch._dynamo.reset()
++    torch.cuda.empty_cache()
++
++
++def _gloo_rank(rank, world, port, dump_dir):
++    import datetime
++    import faulthandler
++
++    import torch.distributed as dist
++
++    fh = open(os.path.join(dump_dir, f"rank{rank}.txt"), "w", encoding = "utf-8")
++    faulthandler.dump_traceback_later(100, exit = True, file = fh)
++    os.environ.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(port), RANK = str(rank), WORLD_SIZE = str(world))
++    t0 = time.time()
++    fh.write(f"start USE_LIBUV={os.environ.get('USE_LIBUV')}\n")
++    fh.flush()
++    dist.init_process_group("gloo", rank = rank, world_size = world, timeout = datetime.timedelta(seconds = 60))
++    fh.write(f"init ok {time.time() - t0:.1f}s\n")
++    fh.flush()
++    x = torch.ones(4) * (rank + 1)
++    dist.all_reduce(x)
++    fh.write(f"all_reduce {x.tolist()} {time.time() - t0:.1f}s\n")
++    fh.flush()
++    dist.destroy_process_group()
++    fh.write("done\n")
++    fh.close()
++
++
++def test_rtf_two_gloo_ranks_tcp_localhost(tmp_path):
++    """Bare two-rank gloo over TCP localhost: does it start, and where does it stop."""
++    import socket
++
++    import torch.multiprocessing as mp
++
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++    procs = mp.start_processes(_gloo_rank, args = (2, port, str(tmp_path)), nprocs = 2, join = False,
++                               start_method = "spawn")
++    deadline = time.monotonic() + 150
++    error = None
++    try:
++        while not procs.join(timeout = 5):
++            if time.monotonic() > deadline:
++                for p in procs.processes:
++                    if p.is_alive():
++                        p.kill()
++                error = "timeout"
++                break
++    except Exception as e:  # noqa: BLE001
++        error = repr(e)[:800]
++    dumps = {f: open(os.path.join(tmp_path, f), encoding = "utf-8").read()[-3000:] for f in sorted(os.listdir(tmp_path))}
++    warnings.warn(f"RTF_DIAG gloo error={error} dumps={dumps}")
++    assert error is None, (error, dumps)
