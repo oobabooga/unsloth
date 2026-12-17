@@ -11,7 +11,20 @@ else:
     root=Path(os.environ['PROBE_ROOT']).resolve()
 if root.parent!=base or not re.fullmatch(r'p24183-[a-z0-9_]{8}',root.name): raise RuntimeError('unexpected test directory')
 if action=='cleanup':
-    shutil.rmtree(root)
+    # Git pack indexes have the Windows read-only file attribute.
+    def readonly_retry(fn,name,info):
+        path=Path(name)
+        if not (os.name=='nt' and isinstance(info[1],PermissionError) and
+                path.is_file() and not path.is_symlink() and root in path.resolve().parents):
+            raise info[1]
+        import stat
+        if not (path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise info[1]
+        path.chmod(stat.S_IWRITE)
+        fn(name)
+    shutil.rmtree(root,onerror=readonly_retry)
+    if root.exists(): raise RuntimeError('probe directory still exists')
+    print('Removed isolated per-job probe directory')
     sys.exit(0)
 os.chdir(root)
 os.environ.update(TMPDIR=str(root),TEMP=str(root),TMP=str(root),UV_CACHE_DIR=str(root/'u'),UV_PYTHON_INSTALL_DIR=str(root/'python'),UV_NO_CONFIG='1',PIP_DISABLE_PIP_VERSION_CHECK='1')

@@ -95,6 +95,7 @@ def native():
     a,b=rows
     print('NATIVE A/B (shared GPU, correctness only)',json.dumps(rows),flush=True)
     if a['mode']!=b['mode'] or a['sized']!=b['sized']: raise RuntimeError('APU planning changed')
+    if a['past_share'] or b['past_share']: raise RuntimeError('host share cap crossed on an APU')
     if b['sized'] and b['exception']: raise RuntimeError('A real APU is treated as discrete for the pinning exception')
     if b['exception']: print('Gate true with EMPTY GPU rows. No sized device to which this exception can apply.')
     print('PASS two offloaded loads and six measured completions. No discrete-GPU performance claim.')

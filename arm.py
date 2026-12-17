@@ -60,7 +60,11 @@ def smoke(arm,model,result):
                 time.sleep(.5)
             else: raise RuntimeError('health timeout')
             evidence=[line[:220] for line in read_log().splitlines() if re.search(r'offloaded [1-9]|ROCm\d+.*model buffer size|using device ROCm|n_expert\s+=|CPU.*model buffer size|gfx1151',line,re.I)]
-            print('Offload evidence',evidence[:12],flush=True)
+            print('Final offload evidence',evidence[-6:],flush=True)
+            buffers=[float(x) for x in re.findall(r'ROCm\d+\s+model buffer size\s*=\s*([\d.]+)\s*MiB',read_log(),re.I)]
+            print('ROCm model buffer allocations in MiB',buffers,flush=True)
+            if not buffers or buffers[-1]<=0: raise RuntimeError('no positive final GPU model buffer')
+            row['rocm_model_MiB']=buffers[-1]
             if not re.search(r'offloaded [1-9]\d*(?:/\d+)? layers to GPU|ROCm\d+.*model buffer size\s*=\s*[1-9]',read_log(),re.I):
                 raise RuntimeError('no GPU offload')
             if not re.search(r'ROCm\d+|gfx1151',read_log(),re.I): raise RuntimeError('no ROCm device')
