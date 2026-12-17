@@ -169,15 +169,18 @@ def _profile(env_path: Path, build: str) -> Path:
 
 
 def _auto_drafts(gpu_ids: list) -> bool:
-    # Strata's auto leaves the draft layer off below 6 GiB of free memory (qwen4_fit.mtp_auto_on).
+    # Strata's auto leaves the draft layer off below 6 GiB of total or free memory (qwen4_fit.mtp_auto_on).
     from utils.hardware import nvidia
     from .engine_install import gpu_platform
 
     if gpu_platform() != "cuda":
         return True
-    limit = 6 * 1024**3
-    rows = nvidia.get_visible_gpu_utilization(list(gpu_ids))["devices"]
-    return all(row.get("vram_free_bytes", limit) >= limit for row in rows)
+    for row in nvidia.get_visible_gpu_utilization(list(gpu_ids))["devices"]:
+        free = row.get("vram_free_bytes")
+        usable = row.get("vram_total_gb") if free is None else free / 1024**3
+        if usable is not None and usable < 6:
+            return False
+    return True
 
 
 def _prepared_in(data: Path, env_path: Path, build: str) -> bool:
@@ -221,15 +224,41 @@ def _first_shard_digests(env_path: Path, build: str) -> tuple:
     return (earlier,) if version < (0, 2, 32) else (current, earlier)
 
 
-def _set_aside_newer_shard(shard: Path, newer: str) -> None:
-    # An older Strata renames a shard it rejects to .bad and stops. Renamed first, setup fetches its own.
+def _sha256(path: Path, cancelled) -> str:
+    with path.open("rb") as f:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Model load cancelled")
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _set_aside_newer_shard(shard: Path, build: str, cancelled) -> None:
+    """Clear a current first shard that a newer Strata left, before an older one stops on it."""
+    size, current = _QWEN4_SHARDS[build]
     mark = shard.with_name(shard.name + ".done")
     try:
-        if newer in mark.read_text(encoding = "utf-8"):
+        if not shard.is_file() or shard.stat().st_size != size:
+            return
+        try:
+            known = mark.read_text(encoding = "utf-8", errors = "replace")
+        except FileNotFoundError:
+            known = ""
+        if _QWEN4_EARLIER_SHARDS[build] in known:
+            return
+        if current not in known and _sha256(shard, cancelled) != current:
+            return
+        if shard.stat().st_nlink > 1:
+            shard.unlink()
+        else:
+            # The only copy: Strata drops its .bad file once the replacement is complete.
             os.replace(shard, shard.with_name(shard.name + ".bad"))
-            mark.unlink()
-    except (OSError, ValueError):
-        pass
+        mark.unlink(missing_ok = True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Unable to set aside Strata file %s (%s).", shard.name, type(exc).__name__
+        )
 
 
 def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, cancelled) -> None:
@@ -245,13 +274,7 @@ def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, canc
         probe.unlink(missing_ok = True)
         os.link(source, probe)
         probe.unlink()
-        with source.open("rb") as f:
-            sha = hashlib.sha256()
-            for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                if cancelled is not None and cancelled():
-                    raise RuntimeError("Model load cancelled")
-                sha.update(chunk)
-        if sha.hexdigest() in digests:
+        if _sha256(source, cancelled) in digests:
             os.link(source, dest)  # never overwrites
     except FileExistsError:
         pass
@@ -306,7 +329,7 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     size, current = _QWEN4_SHARDS[build]
     digests = _first_shard_digests(launch.env_path, build)
     if current not in digests:
-        _set_aside_newer_shard(folder / Path(gguf_file).name, current)
+        _set_aside_newer_shard(folder / Path(gguf_file).name, build, launch.cancelled)
 
     def copies():
         for snapshot in iter_hf_cache_snapshots(QWEN4_REPO, root = launch.hub_cache):
