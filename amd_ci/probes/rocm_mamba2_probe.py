@@ -98,8 +98,8 @@ try:
     ref = torch.stack(ys, 1) + x * D[None, None, :, None]
     res = {}
     for dtype in (torch.float32, torch.bfloat16):
-        xx, BB, CC = x.to(dtype), B.to(dtype), C.to(dtype)
-        xx.requires_grad_(True)
+        xx = x.detach().to(dtype).clone().requires_grad_(True)
+        BB, CC = B.to(dtype), C.to(dtype)
         y = mamba_chunk_scan_combined(xx, dt, A, BB, CC, chunk_size=64, D=D)
         y.float().sum().backward()
         err = (y.float() - ref).abs().max().item()
