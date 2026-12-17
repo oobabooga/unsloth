@@ -35,8 +35,11 @@ if ($Patch) {
   Log "git apply rc=$arc $((Get-Content "$I\apply.log") -join ' | ')"
   if ($arc -ne 0) { Log "FATAL: patch"; exit 2 }
 }
+Push-Location $S; & git apply --whitespace=nowarn "$K\msvc_atomic_shim.patch" *> "$I\apply_shim.log"; $shrc = $LASTEXITCODE; Pop-Location
+Log "msvc atomic shim (expert-pool.cpp has GCC __atomic builtins; release builds the CPU side with clang) rc=$shrc"
+if ($shrc -ne 0) { Log "FATAL: shim"; exit 2 }
 cmake -S $S -B "$S\build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
-  -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DBUILD_SHARED_LIBS=ON -DGGML_RPC=ON `
+  -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DBUILD_SHARED_LIBS=ON -DGGML_RPC=OFF `
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_NUMBER=13171 *> "$I\configure.log"
 if ($LASTEXITCODE -ne 0) { Get-Content "$I\configure.log" -Tail 40 | ForEach-Object { Log "  $_" }; Log "FATAL: configure"; exit 3 }
 $tb = Get-Date
