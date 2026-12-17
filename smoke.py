@@ -145,7 +145,7 @@ try:
     check("PR: nothing is downloaded again", c["downloaded_gb"] == 0, f"{c['downloaded_gb']} GB, main {a['downloaded_gb']} GB")
     kinds = sorted(f"{p.name}:{'symlink' if p.is_symlink() else 'hard link' if p.stat().st_nlink > 1 else 'copy'}" for p in view.iterdir())
     check("PR: the folder holds both shards and the picture reader as links", len(kinds) == 3 and not any(k.endswith("copy") for k in kinds), kinds)
-    check("PR: the draft layer is requested and built", c["mtp"] == "on" and any(data.rglob("mtp-rt/dense.bin")), c)
+    check("PR: the draft layer is requested and built", c["mtp"] == "on" and (data / "models/qwen4-35b-a3b/prepared" / BUILD / "mtp-rt/dense.bin").is_file(), c)
     answers("PR"); features("PR"); speed("PR"); unload()
     envs = list((HOME / "engines/strata").glob("env-*")); want = "install" if WIN else "share/strata/install"
     check("the prepared profile is where Studio looks", any((e / want / f"strata-qwen4-35b-a3b-{BUILD.lower()}.json").is_file() for e in envs), [str(p.relative_to(HOME)) for e in envs for p in e.rglob("strata-qwen4-*.json") if "install" in p.parts])
