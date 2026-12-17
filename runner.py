@@ -74,10 +74,15 @@ def native():
         env[key]=os.pathsep.join(libs+[env.get(key,'')]).strip(os.pathsep)
         env['LLAMA_SERVER_PATH']=str(binary)
         return env
-    listing=subprocess.run([str(binary),'--list-devices'],capture_output=True,env=run_env('A'),timeout=60)
+    listing=subprocess.run([str(binary),'--list-devices','--verbosity','4'],capture_output=True,env=run_env('A'),timeout=60)
     text=(listing.stdout+listing.stderr).decode('utf-8','replace')
     print('HIP inventory',text[-1600:],flush=True)
-    if listing.returncode or 'rocm' not in text.lower() or not any(x in text.lower() for x in ['gfx1151','8060s','8050s']):
+    identity=text.lower()
+    if WIN:
+        cards=subprocess.run(['powershell.exe','-NoProfile','-Command','(Get-CimInstance Win32_VideoController).Name'],capture_output=True,timeout=25)
+        identity+='\n'+cards.stdout.decode('utf8','replace').lower()
+        print('Windows AMD devices', [line for line in identity.splitlines() if 'radeon' in line][:4],flush=True)
+    if listing.returncode or 'rocm0:' not in text.lower() or not any(x in identity for x in ['gfx1151','8060s','8050s']):
         raise RuntimeError('real Strix Halo ROCm device not confirmed')
     model=ROOT/'granite-3.1-1b-a400m-instruct-Q4_K_M.gguf'
     download('https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF/resolve/20c8444f497d3470eb373d8978159d9e2acfc38f/'+model.name,model,'4cb8e715a6ceb16d402b897e3de825e5600f4a2b07b04891deae332b327e0071')

@@ -38,7 +38,7 @@ def smoke(arm,model,result):
         s.bind(('127.0.0.1',0))
         port=s.getsockname()[1]
     url='http://127.0.0.1:'+str(port)
-    args=[binary,'-m',str(model),'--host','127.0.0.1','--port',str(port),'-ngl','99','--n-cpu-moe','4','-c','1024','--parallel','1','--threads','4']
+    args=[binary,'-m',str(model),'--host','127.0.0.1','--port',str(port),'-ngl','99','--n-cpu-moe','4','-c','1024','--parallel','1','--threads','4','--verbosity','5']
     if row['mode']=='none': args+=['--load-mode','none']
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     log=Path('server.log')
@@ -59,8 +59,8 @@ def smoke(arm,model,result):
                 except (OSError,urllib.error.URLError): pass
                 time.sleep(.5)
             else: raise RuntimeError('health timeout')
-            evidence=[line[:200] for line in read_log().splitlines() if re.search(r'offloaded [1-9]|ROCm\d+.*model buffer size|using device ROCm|n_expert\s+=|CPU.*model buffer size',line,re.I)]
-            print('Offload evidence',evidence[:10],flush=True)
+            evidence=[line[:220] for line in read_log().splitlines() if re.search(r'offloaded [1-9]|ROCm\d+.*model buffer size|using device ROCm|n_expert\s+=|CPU.*model buffer size|gfx1151',line,re.I)]
+            print('Offload evidence',evidence[:12],flush=True)
             if not re.search(r'offloaded [1-9]\d*(?:/\d+)? layers to GPU|ROCm\d+.*model buffer size\s*=\s*[1-9]',read_log(),re.I):
                 raise RuntimeError('no GPU offload')
             if not re.search(r'ROCm\d+|gfx1151',read_log(),re.I): raise RuntimeError('no ROCm device')
@@ -74,7 +74,8 @@ def smoke(arm,model,result):
                 if i: rates.append(round(timings['predicted_per_second'],2))
             if proc.poll() is not None: raise RuntimeError('server exited during test')
         except Exception:
-            print(read_log()[-1800:])
+            print('Driver details', [line[:190] for line in read_log().splitlines() if re.search(r'ROCm|[Oo]ffload|gfx1151|buffer size',line)][:14])
+            print(read_log()[-1100:])
             raise
         finally:
             if proc.poll() is None:
