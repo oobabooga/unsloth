@@ -34,6 +34,7 @@ ap.add_argument("--size", type = int, default = 512)
 ap.add_argument("--device", default = "cuda:0")
 ap.add_argument("--no-evict", action = "store_true")
 ap.add_argument("--no-render", action = "store_true")
+ap.add_argument("--place-cpu", action = "store_true", help = "keep the pipeline on CPU (card too small); render with model CPU offload")
 a = ap.parse_args()
 
 FAMILY = {"flux3": "flux.3-klein", "krea2": "krea-2"}[a.model]
@@ -183,6 +184,8 @@ try:
     sync = torch.cuda.synchronize if a.device.startswith("cuda") else (lambda: None)
     sync()
     t0 = time.perf_counter()
+    if a.place_cpu:  # the scope still sees the real target device; only the final .to(device) is skipped
+        diffusers.DiffusionPipeline.to = lambda self, *args, **kwargs: self
     pipe = diffusion.DiffusionBackend._assemble_pipe(
         None, a.snap, None, dtype, None, a.device, base_local_dir = a.snap, fam = fam, fetch_base = a.snap,
         local_files_only = True,
@@ -206,6 +209,8 @@ try:
 
     if not a.no_render:
         t1 = time.perf_counter()
+        if a.place_cpu:
+            pipe.enable_model_cpu_offload(gpu_id = 0)
         gen = torch.Generator(device = a.device.split(":")[0]).manual_seed(1234)
         with torch.inference_mode():
             res = pipe(prompt = PROMPT, height = a.size, width = a.size, num_inference_steps = a.steps,

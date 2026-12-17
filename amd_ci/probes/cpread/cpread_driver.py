@@ -98,6 +98,8 @@ def run_arm(py: str, tree: Path, model: str, snap: Path, tag: str, extra: dict, 
         cmd.append("--no-evict")
     if tag.startswith("W"):
         cmd.append("--no-render")
+    if a.place_cpu:
+        cmd.append("--place-cpu")
     t0 = time.time()
     try:
         r = subprocess.run(cmd, cwd = str(tree / "studio" / "backend"), env = arm_env(extra), capture_output = True,
@@ -162,6 +164,7 @@ def main() -> int:
     ap.add_argument("--snaps", default = None, help = "dir holding <model>/ snapshots (default WORK/snaps)")
     ap.add_argument("--steps", type = int, default = 4)
     ap.add_argument("--device", default = "cuda:0")
+    ap.add_argument("--place-cpu", action = "store_true")
     ap.add_argument("--size", type = int, default = 512)
     ap.add_argument("--arm-timeout", type = int, default = 3600)
     ap.add_argument("--min-free-gib", type = float, default = 15)
