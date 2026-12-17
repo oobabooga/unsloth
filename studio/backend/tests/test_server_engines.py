@@ -1583,7 +1583,8 @@ def test_strata_rollback_sets_aside_a_current_first_shard(tmp_path, monkeypatch,
     marker.write_text("0.2.28", encoding = "utf-8")
     engine_strata._reuse_catalog_files(launch, gguf_file, build, data)
 
-    kept = case in ("earlier", "prepared")
+    # A prepared profile does not stop setup from checking the shard again, for example for another context.
+    kept = case == "earlier"
     assert shard.exists() is kept and mark.exists() is kept
     assert shard.with_name(shard.name + ".bad").exists() is (case == "only-copy")
     assert cached.read_bytes() == content
@@ -1620,6 +1621,8 @@ def test_strata_profiles_are_read_where_setup_writes_them(tmp_path, monkeypatch,
         ("auto", "layer", "auto"),
         ("auto", "profile", "auto"),
         ("auto", "small-card", "auto"),
+        ("auto", "busy-card", "auto"),
+        ("auto", "free-unknown", "on"),
         ("auto", "other-card-small", "on"),
         ("auto", "unknown-memory", "on"),
         ("auto", "rocm", "on"),
@@ -1633,11 +1636,25 @@ def test_strata_first_preparation_asks_for_the_draft_layer(
     from core.inference import engine_strata
     from utils.hardware import nvidia
 
-    sizes = {"small-card": (4.0, 24.0), "other-card-small": (24.0, 4.0)}.get(case, (24.0, 24.0))
-    if case in ("unknown-memory", "rocm"):
-        sizes = (None, 4.0) if case == "unknown-memory" else (4.0, 4.0)
-    rows = [{"index": i, "memory_total_gb": size} for i, size in enumerate(sizes)]
-    monkeypatch.setattr(nvidia, "get_physical_gpu_inventory", lambda: {"devices": rows})
+    # nvidia-smi's total and free MiB for the chosen card 0 and for card 1, which is not chosen.
+    big, small = ("24576", "24100"), ("4096", "3900")
+    first, second = {
+        "small-card": (small, big),
+        "busy-card": (("8192", "5120"), big),
+        "free-unknown": (("8192", "[N/A]"), big),
+        "unknown-memory": (("[N/A]", "[N/A]"), big),
+        "other-card-small": (big, small),
+        "rocm": (small, small),
+    }.get(case, (big, big))
+    out = "".join(
+        f"{i}, 0, 40, 100, {total}, 20, 300, {free}, 16, 4\n"
+        for i, (total, free) in enumerate((first, second))
+    )
+    monkeypatch.setattr(
+        nvidia.gpu_query,
+        "run_nvidia_smi",
+        lambda *a, **k: SimpleNamespace(returncode = 0, stdout = out),
+    )
     platform = "rocm" if case == "rocm" else "cuda"
     monkeypatch.setattr(engine_install, "gpu_platform", lambda: platform)
     build = "UD-IQ3_XXS"

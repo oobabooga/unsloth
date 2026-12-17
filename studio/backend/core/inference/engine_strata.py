@@ -170,15 +170,18 @@ def _profile(env_path: Path, build: str) -> Path:
 
 
 def _auto_drafts(gpu_ids: list) -> bool:
-    # Strata's auto leaves the draft layer off below 6 GiB (qwen4_fit.MTP_AUTO_MIN_VRAM_GIB).
+    # Strata's auto leaves the draft layer off below 6 GiB of total or free memory (qwen4_fit.mtp_auto_on).
     from utils.hardware import nvidia
     from .engine_install import gpu_platform
 
     if gpu_platform() != "cuda":
         return True
-    rows = nvidia.get_physical_gpu_inventory().get("devices") or []
-    sizes = [row.get("memory_total_gb") for row in rows if row.get("index") in gpu_ids]
-    return all(size is None or size >= 6 for size in sizes)
+    for row in nvidia.get_visible_gpu_utilization(list(gpu_ids))["devices"]:
+        free = row.get("vram_free_bytes")
+        usable = row.get("vram_total_gb") if free is None else free / 1024**3
+        if usable is not None and usable < 6:
+            return False
+    return True
 
 
 def _first_mtp(mtp: str | None, data: Path, launch: Launch, build: str) -> str | None:
@@ -342,8 +345,7 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     digests = _first_shard_digests(launch.env_path, build)
     table, table_size, table_digest = _TABLE
     reader, reader_size, reader_digest = _READER
-    # An older Strata with a prepared profile loads its prepared files and never checks the shard.
-    if _QWEN4_SHARDS[build][1] not in digests and not _profile(launch.env_path, build).is_file():
+    if _QWEN4_SHARDS[build][1] not in digests:
         _set_aside_newer_shard(folder / Path(gguf_file).name, build, launch.cancelled)
 
     def copies():
