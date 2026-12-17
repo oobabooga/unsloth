@@ -723,6 +723,10 @@ def swap_llama_bin(home, which):
     return {"exe": hits[0], "libdir": str(libdir), "src": str(src), "copied": n, "version": ver}
 
 
+PARITY_PROMPTS = ["The three laws of thermodynamics are", "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+                  "Translate to French: The weather is nice today and we are going to the beach."]
+
+
 def bench2(port, key=None):
     """Two direct llama-server /completion requests: a short prompt, then ~2k tokens; 32 tokens out each. Returns timings."""
     base = "http://127.0.0.1:%d" % port
@@ -737,7 +741,22 @@ def bench2(port, key=None):
                         "tg_tps": tm.get("predicted_per_second"), "draft_n": tm.get("draft_n"), "draft_acc": tm.get("draft_n_accepted"), "wall": round(time.time() - t0, 1)})
         except Exception as e:  # noqa: BLE001
             out.append({"req": label, "error": "%s: %s" % (type(e).__name__, str(e)[:300]), "wall": round(time.time() - t0, 1)})
-    log("bench2", port, json.dumps(out)[:600])
+    for i, q in enumerate(PARITY_PROMPTS):
+        t0 = time.time()
+        try:
+            r = http(base + "/completion", {"prompt": q, "n_predict": 128, "temperature": 0, "top_k": 1, "cache_prompt": False, "id_slot": 0,
+                                            "n_probs": 2, "seed": 1}, token=key, timeout=1800)
+            probs = r.get("completion_probabilities") or []
+            toks = []
+            for pr in probs:
+                top = pr.get("top_logprobs") or pr.get("top_probs") or pr.get("probs") or []
+                toks.append({"id": pr.get("id"), "tok": pr.get("token"), "lp": pr.get("logprob", pr.get("prob")),
+                             "top": [[t.get("id"), t.get("token"), t.get("logprob", t.get("prob"))] for t in top[:2]]})
+            out.append({"req": "parity%d" % i, "content": r.get("content"), "tokens": toks, "tg_tps": (r.get("timings") or {}).get("predicted_per_second"),
+                        "wall": round(time.time() - t0, 1)})
+        except Exception as e:  # noqa: BLE001
+            out.append({"req": "parity%d" % i, "error": "%s: %s" % (type(e).__name__, str(e)[:300])})
+    log("bench2", port, json.dumps([{k: v for k, v in o.items() if k != "tokens"} for o in out])[:800])
     return out
 
 
@@ -808,7 +827,7 @@ def raw_arm(name, arm, R, home):
             pr.kill(); pr.wait(); rc = "running (stopped by harness)"
     txt = lp.read_text(encoding="utf-8", errors="replace").splitlines()
     errs = [l[-300:] for l in txt if re.search(r"(?i)(error|abort|failed|cannot|SET_ROWS|pre-allocated|GGML_ASSERT|listening|system memory)", l)][:16]
-    R["raw_kv_lines"] = [l[-300:] for l in txt if re.search(r"(?i)(KV buffer|kv_cache|cache_k|cache_v|stream|system memory|cannot be written|host fallback)", l)][:40]
+    R["raw_kv_lines"] = [l[-300:] for l in txt if re.search(r"(?i)(KV buffer|kv_cache|cache_k|cache_v|stream|system memory|cannot be written|host fallback|n_ctx_seq|n_ctx_slot|n_ctx  |slot .*n_ctx)", l)][:40]
     R["raw"] = {"rc": rc, "s": round(time.time() - t0), "argv": argv, "first_errors": errs, "log": lp.name}
     log("raw", name, "rc", rc, errs[:3])
 
@@ -930,7 +949,7 @@ def run_arms(home, env):
         for lf in sorted(glob.glob(str(home / "logs" / "llama-server" / "*.log")), key=os.path.getmtime):
             if os.path.getmtime(lf) >= t_arm - 5:
                 for l in Path(lf).read_text(encoding="utf-8", errors="replace").splitlines():
-                    if re.search(r"(?i)(KV buffer|llama_kv_cache|cannot be written|system memory|host fallback|SET_ROWS|pre-allocated|exited|abort|offloaded [0-9]+/)", l):
+                    if re.search(r"(?i)(KV buffer|llama_kv_cache|cannot be written|system memory|host fallback|SET_ROWS|pre-allocated|exited|abort|offloaded [0-9]+/|n_ctx_seq|n_ctx_slot|new slot)", l):
                         kv.append("%s: %s" % (Path(lf).name[-40:], l[-260:]))
         R["studio_kv_lines"] = kv[:80]
         save()
