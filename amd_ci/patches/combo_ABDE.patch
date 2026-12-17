@@ -1,0 +1,1797 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 1ae6750c06..62c85670ff 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -11821,6 +11821,13 @@ class DiffusionBackend:
+ 
+         import diffusers
+ 
++        # After the dynamo import window: MIOpen's one-time setup runs beside the weight reads, not in the first decode.
++        try:
++            from .diffusion_rocm_miopen_warm import maybe_start as _warm_miopen
++            _warm_miopen(target, logger)
++        except Exception as exc:  # noqa: BLE001 - optimisation only
++            logger.debug("miopen warm skipped: %r", exc)
++
+         # A Hub 429 / offline answer in transformers' Mistral regex probe must not fail a cached tokenizer load.
+         from .tokenizer_hub_probe import install as _guard_tokenizer_hub_probe
+ 
+@@ -13229,6 +13236,13 @@ class DiffusionBackend:
+                                     _base_local_dir or fetch_base,
+                                     prequant_scheme = pipeline_seed_scheme,
+                                     prequant_path_override = transformer_prequant_path,
++                                    native_resident_act = (
++                                        native_resident_act
++                                        if native_resident_act is not None
++                                        and not _pipeline_prequant_skipped
++                                        and plan_keeps_transformer_resident(plan)
++                                        else None
++                                    ),
+                                     prequant_base_repo = base,
+                                     text_encoders_replaced = tuple(_te_replaced or ())
+                                     + tuple(_image_cast_cached(_cast_cands, _fp16_variant))
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 67cdaf2cdd..52a615f255 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -483,6 +483,7 @@ def start_load_prefetch(
+     base_local_dir: Optional[str] = None,
+     prequant_scheme: Optional[str] = None,
+     prequant_path_override: Optional[str] = None,
++    native_resident_act: Optional[bool] = None,
+     prequant_base_repo: Optional[str] = None,
+     text_encoders_replaced: Iterable[str] = (),
+     cache_dir: Optional[str] = None,
+@@ -494,6 +495,8 @@ def start_load_prefetch(
+         return None
+     try:
+         paths: list[str] = []
++        snapshot = _snapshot_dir(base, base_local_dir, cache_dir)
++        native = None
+         seeded = False
+         if prequant_scheme:
+             from .diffusion_denoiser_prequant import denoiser_prequant_source
+@@ -516,12 +519,26 @@ def start_load_prefetch(
+                 if location and os.path.isfile(str(location)):
+                     paths.append(str(location))
+                     seeded = True
++        elif (
++            native_resident_act is not None
++            and sys.platform.startswith("linux")
++            and _switch_on("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH")
++        ):
++            from .diffusion_native_cache import resident_prefetch_path
++
++            # A resident RDNA cache hit never opens the dense transformer payloads.
++            native = resident_prefetch_path(
++                fam, snapshot, prequant_base_repo or base, native_resident_act
++            )
++            seeded = native is not None
+         paths += pipeline_component_files(
+-            _snapshot_dir(base, base_local_dir, cache_dir),
++            snapshot,
+             skip_denoiser = seeded,
+             skip_components = text_encoders_replaced,
+             variant = variant,
+         )
++        if native:
++            paths.append(native)
+         return start_prefetch(paths, logger = logger)
+     except Exception as exc:  # noqa: BLE001 - a prefetch is only a hint
+         if logger is not None:
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 47bc6ecea0..b494b16d03 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -11214,8 +11214,110 @@ def _install_group_offload_torchao_host_copy(go: Any) -> bool:
+     return True
+ 
+ 
++# "0" leaves streamless group-offload groups without cpu_param_dict (stock D2H .to("cpu") on each offload).
++SYNC_OFFLOAD_HOST_COPY_ENV = "UNSLOTH_GROUP_OFFLOAD_SYNC_HOST_COPY"
++_SYNC_OFFLOAD_HOST_COPY_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
++    "unsloth_sync_offload_host_copy_scope", default = False
++)
++
++
++def sync_group_offload_host_copies_enabled() -> bool:
++    return not _env_off(SYNC_OFFLOAD_HOST_COPY_ENV)
++
++
++@contextlib.contextmanager
++def sync_group_offload_host_copies(enabled: bool = True) -> Iterator[bool]:
++    """Keep unpinned CPU weight views on ``use_stream=False`` offload groups created inside this block."""
++    active = bool(enabled) and sync_group_offload_host_copies_enabled()
++    token = _SYNC_OFFLOAD_HOST_COPY_SCOPE.set(active)
++    try:
++        yield active
++    finally:
++        _SYNC_OFFLOAD_HOST_COPY_SCOPE.reset(token)
++
++
++def _restore_sync_offload_tensor(
++    target: Any,
++    cpu: Any,
++    is_wrapper: Optional[Callable[[Any], bool]],
++    restore_wrapper: Optional[Callable[[Any, Any], None]],
++) -> None:
++    import torch
++    if callable(is_wrapper) and is_wrapper(target):
++        flatten = getattr(cpu, "__tensor_flatten__", None)
++        unflatten = getattr(type(cpu), "__tensor_unflatten__", None)
++        if callable(flatten) and callable(unflatten):
++            names, ctx = flatten()
++            rebuilt = unflatten(
++                {name: getattr(cpu, name) for name in names}, ctx, cpu.size(), cpu.stride()
++            )
++            torch.utils.swap_tensors(target, rebuilt)
++            return
++        if callable(restore_wrapper):
++            restore_wrapper(target, cpu)
++            return
++    target.data = cpu
++
++
++def _install_group_offload_sync_host_copy(go: Any) -> bool:
++    """Retain unpinned CPU views on ``use_stream=False`` offload groups inside ``sync_group_offload_host_copies``."""
++    group_cls = getattr(go, "ModuleGroup", None)
++    orig_init = getattr(group_cls, "_init_cpu_param_dict", None)
++    if orig_init is None or getattr(orig_init, "_unsloth_sync_host_copy", False):
++        return False
++
++    @functools.wraps(orig_init)
++    def _init_cpu_param_dict(self, *args: Any, **kwargs: Any) -> Any:
++        cpu_param_dict = orig_init(self, *args, **kwargs)
++        if (
++            cpu_param_dict
++            or getattr(self, "stream", None) is not None
++            or getattr(self, "offload_to_disk_path", None) is not None
++            or not _SYNC_OFFLOAD_HOST_COPY_SCOPE.get()
++            or not sync_group_offload_host_copies_enabled()
++        ):
++            return cpu_param_dict
++        for module in getattr(self, "modules", None) or ():
++            for param in module.parameters():
++                cpu_param_dict[param] = self._to_cpu(param, True)
++            for buffer in module.buffers():
++                cpu_param_dict[buffer] = self._to_cpu(buffer, True)
++        for param in getattr(self, "parameters", None) or ():
++            cpu_param_dict[param] = self._to_cpu(param, True)
++        for buffer in getattr(self, "buffers", None) or ():
++            cpu_param_dict[buffer] = self._to_cpu(buffer, True)
++        if cpu_param_dict:
++            self._unsloth_sync_host_copies = True
++            if hasattr(self, "keep_cpu_copies"):
++                self.keep_cpu_copies = True
++        return cpu_param_dict
++
++    _init_cpu_param_dict._unsloth_sync_host_copy = True
++    group_cls._init_cpu_param_dict = _init_cpu_param_dict
++
++    orig_onload = getattr(group_cls, "_onload_from_memory", None)
++    if orig_onload is not None and not getattr(orig_onload, "_unsloth_sync_onload", False):
++
++        @functools.wraps(orig_onload)
++        def _onload_from_memory(self, *args: Any, **kwargs: Any) -> Any:
++            cpu_copies = getattr(self, "cpu_param_dict", None)
++            if (
++                getattr(self, "stream", None) is None
++                and getattr(self, "_unsloth_sync_host_copies", False)
++                and cpu_copies
++                and hasattr(self, "_process_tensors_from_modules")
++            ):
++                self._process_tensors_from_modules(cpu_copies)
++                return None
++            return orig_onload(self, *args, **kwargs)
++
++        _onload_from_memory._unsloth_sync_onload = True
++        group_cls._onload_from_memory = _onload_from_memory
++    return True
++
++
+ def install_group_offload_buffer_restore() -> bool:
+-    """Fix buffer restoration and torchao host-copy aliasing in diffusers stream group offload."""
++    """Fix buffer restoration and torchao host-copy aliasing in diffusers group offload."""
+     try:
+         from diffusers.hooks import group_offloading as go
+     except Exception:  # noqa: BLE001 - no group offload in this diffusers
+@@ -11223,6 +11325,7 @@ def install_group_offload_buffer_restore() -> bool:
+     from . import diffusion_go_compat as go_compat
+ 
+     _install_group_offload_torchao_host_copy(go)
++    _install_group_offload_sync_host_copy(go)
+     group_cls = getattr(go, "ModuleGroup", None)
+     original = getattr(group_cls, "_offload_to_memory", None)
+     if original is None or getattr(original, "_unsloth_buffer_restore", False):
+@@ -11230,12 +11333,35 @@ def install_group_offload_buffer_restore() -> bool:
+ 
+     @functools.wraps(original)
+     def _offload_to_memory(self, *args: Any, **kwargs: Any) -> Any:
+-        out = original(self, *args, **kwargs)
+         cpu_copies = getattr(self, "cpu_param_dict", None)
+-        if getattr(self, "stream", None) is None or not cpu_copies:
+-            return out
+         restore_torchao = go_compat.restore_fn(go)
+         is_torchao = go_compat.is_wrapper_fn(go)
++        if (
++            getattr(self, "stream", None) is None
++            and cpu_copies
++            and not getattr(self, "keep_cpu_copies", False)
++        ):
++            for group_module in getattr(self, "modules", None) or ():
++                for param in group_module.parameters():
++                    cpu = cpu_copies.get(param)
++                    if cpu is not None:
++                        _restore_sync_offload_tensor(param, cpu, is_torchao, restore_torchao)
++                for buffer in group_module.buffers():
++                    cpu = cpu_copies.get(buffer)
++                    if cpu is not None:
++                        _restore_sync_offload_tensor(buffer, cpu, is_torchao, restore_torchao)
++            for param in getattr(self, "parameters", None) or ():
++                cpu = cpu_copies.get(param)
++                if cpu is not None:
++                    _restore_sync_offload_tensor(param, cpu, is_torchao, restore_torchao)
++            for buffer in getattr(self, "buffers", None) or ():
++                cpu = cpu_copies.get(buffer)
++                if cpu is not None:
++                    _restore_sync_offload_tensor(buffer, cpu, is_torchao, restore_torchao)
++            return None
++        out = original(self, *args, **kwargs)
++        if not cpu_copies:
++            return out
+         for group_module in getattr(self, "modules", None) or ():
+             for buffer in group_module.buffers():
+                 cpu = cpu_copies.get(buffer)
+diff --git a/studio/backend/core/inference/diffusion_native_cache.py b/studio/backend/core/inference/diffusion_native_cache.py
+index f315df4589..cf2c0cedd8 100644
+--- a/studio/backend/core/inference/diffusion_native_cache.py
++++ b/studio/backend/core/inference/diffusion_native_cache.py
+@@ -104,6 +104,32 @@ def _header_metadata(path: Any) -> Optional[dict]:
+         return None
+ 
+ 
++def resident_prefetch_path(
++    fam: Any, source: Optional[str], base_repo: Optional[str], act_int8: bool
++) -> Optional[str]:
++    """Local I/O hint only. Do not contact the Hub, touch the LRU or declare a hit.
++    lookup and load still validate the entry after the encoder is ready.
++    """
++    try:
++        if not source or not resident_cache_enabled() or not _cache.enabled():
++            return None
++        if not _cache.cache_root().is_dir():
++            return None
++        spec = native_spec("int8", fam.name, act_int8 = act_int8)
++        keyed = _key_for(fam, spec, source, "transformer", base_id = base_repo)
++        if keyed is None:
++            return None
++        path = _cache._entry(keyed[0])
++        if path is not None:
++            real = os.path.realpath(str(path))
++            with _cache._lock:
++                if real not in _cache._REJECTED:
++                    return str(path)
++    except Exception:  # noqa: BLE001 -- retain the dense prefetch
++        pass
++    return None
++
++
+ def lookup(
+     fam: Any,
+     spec: dict,
+diff --git a/studio/backend/core/inference/diffusion_prequant.py b/studio/backend/core/inference/diffusion_prequant.py
+index a05f0cc2f6..2a0f30faed 100644
+--- a/studio/backend/core/inference/diffusion_prequant.py
++++ b/studio/backend/core/inference/diffusion_prequant.py
+@@ -3505,6 +3505,8 @@ def stream_prequantized_module(
+         _streamed_pin_plan,
+         install_group_offload_buffer_restore,
+         install_group_offload_hooks_eager,
++        sync_group_offload_host_copies,
++        sync_group_offload_host_copies_enabled,
+     )
+ 
+     onload = torch.device(device)
+@@ -3553,13 +3555,16 @@ def stream_prequantized_module(
+                 kwargs["low_cpu_mem_usage"] = not _streamed_pin_plan(
+                     payload_mib, 0, logger, device = onload
+                 )[0]
++        elif "low_cpu_mem_usage" in params and sync_group_offload_host_copies_enabled():
++            kwargs["low_cpu_mem_usage"] = True
+         # Pin through one slab arena: per-tensor pin_memory() rounds each weight to a power of two.
+         from .diffusion_pinned_arena import pinned_arena_for_group_offload
+ 
+         with pinned_arena_for_group_offload(
+             enabled = None if use_stream and not kwargs.get("low_cpu_mem_usage") else False
+         ) as arena:
+-            apply_group_offloading(module, **kwargs)
++            with sync_group_offload_host_copies(enabled = not use_stream):
++                apply_group_offloading(module, **kwargs)
+         if arena is not None and arena.payload_bytes:
+             module._unsloth_pin_arena_bytes = (arena.payload_bytes, arena.reserved_bytes)
+             if logger is not None:
+diff --git a/studio/backend/core/inference/diffusion_rocm_miopen_warm.py b/studio/backend/core/inference/diffusion_rocm_miopen_warm.py
+new file mode 100644
+index 0000000000..1276c57000
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_rocm_miopen_warm.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm: open MIOpen on a side thread while a diffusion load reads its weights, so the first VAE conv of the process
++does not pay MIOpen's one-time setup inside the first render. On Windows gfx1151 (torch 2.11.0+rocm7.14.0, AMD CI,
++Dec 16-17) the first decode of every fresh process took 2.6-4.8 s against 0.9-1.4 s for the next one (Z-Image-Turbo,
++Krea-2, FLUX.3 klein; FLUX.3 klein edit pays it in the reference-image encode instead); Linux gfx1151 showed no such
++gap. MIOpen loads its Composable Kernel conv library when a handle is created, once per process, whether or not a CK
++solver runs (ROCm/rocm-libraries#17108: about 1.8 s on gfx1201 once HIP is up). One tiny conv in immediate mode opens
++the handle; PyTorch gives a dead thread's handle back to its pool, so the render thread reuses it.
++
++The warm seeds Studio's MIOpen db first (MIOpen reads ``MIOPEN_USER_DB_PATH`` on the process's first conv) and turns
++on immediate mode, as every diffusion load does before its first conv; with ``MIOPEN_FIND_MODE`` /
++``MIOPEN_FIND_ENFORCE`` set by the user it does nothing (no Find trial launches off the render thread).
++``UNSLOTH_DIFFUSION_ROCM_MIOPEN_WARM``: ``0`` off, ``1`` on any ROCm OS; unset = Windows only (the measured gap)."""
++
++from __future__ import annotations
++
++import os
++import sys
++import threading
++import time
++from typing import Any, Optional
++
++ENV = "UNSLOTH_DIFFUSION_ROCM_MIOPEN_WARM"
++_FIND_ENVS = ("MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE")
++_LOCK = threading.Lock()
++_STATE: dict = {"started": False, "thread": None}
++STATS = {"started": 0, "done": 0, "failed": 0, "skipped": 0, "seconds": None}
++
++
++def wanted(platform: Optional[str] = None) -> bool:
++    raw = (os.environ.get(ENV) or "").strip().lower()
++    if raw in ("0", "off", "false", "no"):
++        return False
++    if raw in ("1", "on", "true", "yes"):
++        return True
++    return (platform or sys.platform) == "win32"
++
++
++def maybe_start(
++    target: Any,
++    logger: Any = None,
++    *,
++    platform: Optional[str] = None,
++) -> bool:
++    """Start the warm once per process for a ROCm torch target; True when this call started it. Never raises."""
++    try:
++        if not wanted(platform):
++            return False
++        if getattr(target, "backend", None) != "rocm" or not getattr(
++            target, "is_cuda_torch_device", False
++        ):
++            return False
++        if any(os.environ.get(k) for k in _FIND_ENVS):
++            return False
++        with _LOCK:
++            if _STATE["started"]:
++                return False
++            _STATE["started"] = True
++        thread = threading.Thread(
++            target = _run,
++            args = (getattr(target, "ordinal", None), logger),
++            name = "unsloth-miopen-warm",
++            daemon = True,
++        )
++        _STATE["thread"] = thread
++        STATS["started"] += 1
++        thread.start()
++        return True
++    except Exception:  # noqa: BLE001 - optimisation only
++        return False
++
++
++def _run(
++    ordinal: Optional[int],
++    logger: Any = None,
++    torch_mod: Any = None,
++) -> bool:
++    started = time.perf_counter()
++    try:
++        if torch_mod is None:
++            import torch as torch_mod  # noqa: PLW0127
++
++            from .rocm_bf16 import is_rocm_torch
++            if not is_rocm_torch(torch_mod):
++                STATS["skipped"] += 1
++                return False
++        torch = torch_mod
++        if not torch.cuda.is_available() or not bool(torch.backends.cudnn.enabled):
++            STATS["skipped"] += 1
++            return False
++        miopen = getattr(torch.backends, "miopen", None)
++        if (
++            miopen is None
++            or not hasattr(miopen, "immediate")
++            or any(os.environ.get(k) for k in _FIND_ENVS)
++        ):
++            STATS["skipped"] += 1
++            return False
++        if ordinal is not None:
++            torch.cuda.set_device(ordinal)
++        device = torch.device(
++            "cuda", ordinal if ordinal is not None else torch.cuda.current_device()
++        )
++        try:
++            from . import diffusion_rocm_miopen_db
++            diffusion_rocm_miopen_db.seed_process(device, logger)
++        except Exception:  # noqa: BLE001 - MIOpen keeps its own db, as when the startup seed fails
++            pass
++        # Every diffusion load sets this before its first conv (diffusion_speed._enable_miopen_immediate).
++        if not miopen.immediate:
++            miopen.immediate = True
++        stream = torch.cuda.Stream(device = device)
++        with torch.inference_mode(), torch.cuda.stream(stream):
++            x = torch.zeros((1, 4, 16, 16), device = device, dtype = torch.float32)
++            w = torch.zeros((4, 4, 3, 3), device = device, dtype = torch.float32)
++            torch.nn.functional.conv2d(x, w, padding = 1)
++        stream.synchronize()
++        STATS["done"] += 1
++        STATS["seconds"] = round(time.perf_counter() - started, 3)
++        if logger is not None:
++            logger.info(
++                "diffusion.rocm_miopen_warm: MIOpen opened on a side thread in %.2f s (the first VAE conv "
++                "of this process does not pay it)",
++                STATS["seconds"],
++            )
++        return True
++    except Exception as exc:  # noqa: BLE001 - the first render opens MIOpen itself, as before
++        STATS["failed"] += 1
++        if logger is not None:
++            logger.info("diffusion.rocm_miopen_warm: skipped (%s)", exc)
++        return False
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 202d5e31f2..0fd3cdfe62 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -20,6 +20,7 @@ from __future__ import annotations
+ 
+ import base64
+ import contextlib
++import contextvars
+ import json
+ import logging
+ import functools
+@@ -3252,11 +3253,107 @@ def _memory_policy(memory_mode: Optional[str], cpu_offload: bool) -> str:
+     return OFFLOAD_NONE
+ 
+ 
++VULKAN_PROBE_VRAM_ENV = "UNSLOTH_SD_CPP_VULKAN_PROBE_VRAM"
++_VULKAN_PROBE_SCOPE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
++    "_sd_cpp_vulkan_probe_scope", default = None
++)
++
++
++def _vulkan_probe_vram_enabled() -> bool:
++    return (os.environ.get(VULKAN_PROBE_VRAM_ENV) or "").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++
++
++@contextlib.contextmanager
++def _vulkan_probe_scope(
++    binary: Optional[str],
++    *,
++    files: Any = None,
++    purpose: str = "vae",
++):
++    """Carry the load's sd.cpp binary, offloaded weight files and placement purpose into ``_unmeasured_card_free_mib``
++    without altering its 3-argument signature, memoising ``_run_vulkan_probe`` across one placement decision."""
++    parent = _VULKAN_PROBE_SCOPE.get()
++    resolved_binary = binary if binary is not None else (parent.get("binary") if parent else None)
++    memo = parent["memo"] if parent is not None else {}
++    token = _VULKAN_PROBE_SCOPE.set(
++        {
++            "binary": resolved_binary,
++            "files": files if files is not None else (parent.get("files") if parent else None),
++            "purpose": purpose,
++            "memo": memo,
++        }
++    )
++    try:
++        yield
++    finally:
++        _VULKAN_PROBE_SCOPE.reset(token)
++
++
++def _vulkan_probe_card_mib(
++    description: Optional[str], ordinal: Optional[int]
++) -> "tuple[Optional[int], Optional[int]]":
++    """Free/total MiB from Studio's ggml-vulkan subprocess probe when single-card Linux amdgpu sysfs cannot answer
++    (Windows AMD, multi-AMD Linux, Intel Arc). iGPUs clamp free memory to the host spare RAM left after offloaded
++    weights and never trigger the discrete-VRAM host-RAM exhaustion drop."""
++    if not _vulkan_probe_vram_enabled():
++        return None, None
++    ctx = _VULKAN_PROBE_SCOPE.get()
++    if ctx is None:
++        return None, None
++    binary = ctx.get("binary")
++    memo = ctx["memo"]
++    if binary not in memo:
++        from core.inference.llama_cpp import LlamaCppBackend
++        memo[binary] = list(LlamaCppBackend._run_vulkan_probe(binary) or ())
++    rows = memo[binary]
++    if not rows:
++        return None, None
++    row = None
++    if ordinal is not None:
++        want = int(ordinal)
++        row = next((r for r in rows if r.get("index") == want), None)
++    else:
++        desc = (description or "").strip().lower()
++        if desc and len(rows) > 1:
++            matches = [
++                r
++                for r in rows
++                if (r.get("name") or "").strip().lower()
++                and (
++                    (r.get("name") or "").strip().lower() in desc
++                    or desc in (r.get("name") or "").strip().lower()
++                )
++            ]
++            if len(matches) == 1:
++                row = matches[0]
++        if row is None:
++            row = next((r for r in rows if r.get("index") == 0), rows[0])
++    if row is None:
++        return None, None
++    discrete = bool(row.get("type_known")) and not bool(row.get("is_igpu"))
++    free_mib = int(row.get("free_mib") or 0)
++    total_mib = int(row.get("total_mib") or 0) or None
++    if ctx.get("purpose") == "autofit":
++        return (free_mib, total_mib) if discrete else (None, None)
++    if discrete:
++        return free_mib, total_mib
++    files = ctx.get("files")
++    spare = _offload_host_spare_mib(files) if files is not None else None
++    if spare is None:
++        return None, None
++    return min(free_mib, max(0, int(spare))), None
++
++
+ def _unmeasured_card_free_mib(
+     klass: Optional[str], description: Optional[str], ordinal: Optional[int]
+ ) -> "tuple[Optional[int], Optional[int]]":
+     """Free/total MiB of unmeasured card read without device context: amdgpu sysfs for sole AMD
+-    Vulkan card, nvidia-smi for pinned CUDA card (else sd.cpp's first); (None, None) if unsure."""
++    Vulkan card (else ggml-vulkan's device probe), nvidia-smi for pinned CUDA card (else sd.cpp's first); (None, None) if unsure."""
+     try:
+         if klass == "cuda":
+             from core.inference.diffusion_device import smi_free_total_mib
+@@ -3266,11 +3363,13 @@ def _unmeasured_card_free_mib(
+             if free is None and not ordinal and os.environ.get("CUDA_VISIBLE_DEVICES") is None:
+                 free, total = _sole_nvidia_card_mib()
+             return free, total
+-        from core.inference.video_minimax_h3 import amdgpu_vram_reading, vulkan_device_is_amd
+-        if klass == "vulkan" and vulkan_device_is_amd(description):
+-            free, total = amdgpu_vram_reading()
+-            if free is not None:
+-                return free >> 20, None if total is None else total >> 20
++        if klass == "vulkan":
++            from core.inference.video_minimax_h3 import amdgpu_vram_reading, vulkan_device_is_amd
++            if vulkan_device_is_amd(description):
++                free, total = amdgpu_vram_reading()
++                if free is not None:
++                    return free >> 20, None if total is None else total >> 20
++            return _vulkan_probe_card_mib(description, ordinal)
+     except Exception:  # noqa: BLE001 -- an unreadable card keeps the offload
+         pass
+     return None, None
+@@ -3307,6 +3406,7 @@ def _offload_would_exhaust_host_ram(
+     klass: Optional[str],
+     description: Optional[str],
+     ordinal: Optional[int] = None,
++    binary: Optional[str] = None,
+ ) -> bool:
+     """--offload-to-cpu forces every weight into anonymous host RAM (``*=cpu`` params, which also turns off sd.cpp's
+     auto-fit). When RAM cannot hold them, auto drops it as long as the card holds the diffusion model: auto-fit then
+@@ -3321,7 +3421,8 @@ def _offload_would_exhaust_host_ram(
+         return False
+     from core.inference.diffusion_memory import _user_budget_reserve_mib
+ 
+-    free, card_total = _unmeasured_card_free_mib(klass, description, ordinal)
++    with _vulkan_probe_scope(binary, files = files, purpose = "autofit"):
++        free, card_total = _unmeasured_card_free_mib(klass, description, ordinal)
+     # sd.cpp's auto-fit takes no VRAM cap, so a lowered VRAM Budget keeps the offload it can enforce.
+     if free is None or _user_budget_reserve_mib(card_total or free) > 0:
+         return False
+@@ -3442,11 +3543,11 @@ def _offload_vae_flags(
+     if (klass in _GPU_VAE_CLASSES or metal) and sd_cpp_args_mod.sd_cpp_vae_tile_size_in_pixels(
+         binary
+     ):
+-        limit = (
+-            _offload_host_spare_mib(files)
+-            if metal
+-            else _offload_card_limit_mib(klass, description, ordinal)
+-        )
++        if metal:
++            limit = _offload_host_spare_mib(files)
++        else:
++            with _vulkan_probe_scope(binary, files = files, purpose = "vae"):
++                limit = _offload_card_limit_mib(klass, description, ordinal)
+         try:
+             from core.inference.sd_cpp_multigpu import file_mib
+             vae = file_mib(getattr(files, "vae", None))
+@@ -4357,25 +4458,27 @@ class SdCppDiffusionBackend:
+                 # Honor speed everywhere; offload only off-CPU (on CPU weights are resident, so the flags are no-ops)
+                 if placed == "cpu":
+                     return placed, ()
+-                if unmeasured and _offload_would_exhaust_host_ram(
+-                    files,
+-                    klass,
+-                    sd_cpp_listed_device(binary)[1] if binary else None,
+-                    gpu_ordinal,
+-                ):
+-                    unmeasured = False
+-                policy = _memory_policy(memory_mode, cpu_offload or unmeasured)
+-                return placed, tuple(
+-                    _offload_vae_flags(
+-                        policy,
++                with _vulkan_probe_scope(binary, files = files, purpose = "vae"):
++                    if unmeasured and _offload_would_exhaust_host_ram(
+                         files,
+-                        binary,
+-                        klass or placed,
+-                        gpu_ordinal,
++                        klass,
+                         sd_cpp_listed_device(binary)[1] if binary else None,
+-                        family = fam.name,
++                        gpu_ordinal,
++                        binary = binary,
++                    ):
++                        unmeasured = False
++                    policy = _memory_policy(memory_mode, cpu_offload or unmeasured)
++                    return placed, tuple(
++                        _offload_vae_flags(
++                            policy,
++                            files,
++                            binary,
++                            klass or placed,
++                            gpu_ordinal,
++                            sd_cpp_listed_device(binary)[1] if binary else None,
++                            family = fam.name,
++                        )
+                     )
+-                )
+ 
+             device, offload = _placement(*_running())
+             spawn_env = off_torch.child_env() if off_torch is not None else None
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index fbc8edf52a..e97506a357 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -4295,30 +4295,36 @@ def _h3_device_capacity_bytes(device: str) -> Optional[int]:
+         return None
+ 
+ 
+-# "0" uploads MiniMax-H3's whole-set-resident pipeline from the private checkpoint mappings, as before.
++# "0" uploads MiniMax-H3's modular pipeline from the private checkpoint mappings, as before.
+ H3_SHARED_UPLOAD_ENV = "UNSLOTH_VIDEO_H3_SHARED_UPLOAD"
+ 
+ 
+-def _h3_place_whole_set(
+-    pipe: Any,
+-    device: str,
+-    log: Any = None,
+-) -> None:
+-    """``pipe.to(device)``, first re-pointing clean private safetensors views at shared ones (ROCm only).
++def _h3_share_mapped_weights(pipe: Any, log: Any = None) -> tuple[int, int]:
++    """Re-point clean private safetensors views on ``pipe`` at shared read-only ones (ROCm only).
+ 
+-    This loader bypasses ``apply_memory_plan``; a ROCm upload from a MAP_PRIVATE page breaks copy-on-write and turns
+-    the checkpoint into anonymous memory."""
+-    if (os.environ.get(H3_SHARED_UPLOAD_ENV) or "").strip().lower() not in (
++    This loader bypasses ``apply_memory_plan`` on every placement tier; a ROCm upload from a MAP_PRIVATE page breaks
++    copy-on-write and turns the checkpoint into anonymous memory."""
++    if (os.environ.get(H3_SHARED_UPLOAD_ENV) or "").strip().lower() in (
+         "0",
+         "off",
+         "false",
+         "no",
+     ):
+-        try:
+-            from .rocm_shared_mapping import share_pipeline_mapped_weights
+-            share_pipeline_mapped_weights(pipe, log if log is not None else logger)
+-        except Exception:  # noqa: BLE001 - the private views upload as before
+-            pass
++        return 0, 0
++    try:
++        from .rocm_shared_mapping import share_pipeline_mapped_weights
++        return share_pipeline_mapped_weights(pipe, log if log is not None else logger)
++    except Exception:  # noqa: BLE001 - the private views upload as before
++        return 0, 0
++
++
++def _h3_place_whole_set(
++    pipe: Any,
++    device: str,
++    log: Any = None,
++) -> None:
++    """``pipe.to(device)``, first re-pointing clean private safetensors views at shared ones (ROCm only)."""
++    _h3_share_mapped_weights(pipe, log)
+     pipe.to(device)
+ 
+ 
+@@ -15807,6 +15813,7 @@ class VideoBackend:
+                     (free_before_placement or 0) / 1e9,
+                 )
+             else:
++                _h3_share_mapped_weights(pipe, logger)
+                 manager.enable_auto_cpu_offload(
+                     # Measured H3 activations exceed the official 12 GB example; 40 GB keeps big GPUs from OOMing.
+                     device = device,
+diff --git a/studio/backend/core/inference/video_minimax_h3_te.py b/studio/backend/core/inference/video_minimax_h3_te.py
+index 3d9fca0806..c2d906ca3b 100644
+--- a/studio/backend/core/inference/video_minimax_h3_te.py
++++ b/studio/backend/core/inference/video_minimax_h3_te.py
+@@ -1150,6 +1150,8 @@ def stream_h3_text_encoder(
+         _remove_group_offload_hooks,
+         install_group_offload_buffer_restore,
+         install_group_offload_hooks_eager,
++        sync_group_offload_host_copies,
++        sync_group_offload_host_copies_enabled,
+     )
+     from .diffusion_prequant import _evict_rotation_hook, _unhook_from_manager
+ 
+@@ -1192,12 +1194,15 @@ def stream_h3_text_encoder(
+             kwargs["low_cpu_mem_usage"] = not pin or table is not None
+         elif not pin:
+             return None
++    elif "low_cpu_mem_usage" in params and sync_group_offload_host_copies_enabled():
++        kwargs["low_cpu_mem_usage"] = True
+     try:
+         text_encoder.requires_grad_(False)
+         # The int8 weights are buffers, which stock diffusers leaves on the device after offload.
+         install_group_offload_buffer_restore()
+         install_group_offload_hooks_eager()
+-        apply_group_offloading(target, **kwargs)
++        with sync_group_offload_host_copies(enabled = not stream):
++            apply_group_offloading(target, **kwargs)
+         on_host = keep_h3_embedding_on_host(target, logger = logger)
+         if table is not None:
+             if on_host:
+diff --git a/studio/backend/tests/test_diffusion_backend.py b/studio/backend/tests/test_diffusion_backend.py
+index 9b9114f609..8760bad133 100644
+--- a/studio/backend/tests/test_diffusion_backend.py
++++ b/studio/backend/tests/test_diffusion_backend.py
+@@ -13976,6 +13976,43 @@ def test_auto_on_rdna_runs_compiled_w8a8_for_a_measured_family(fake_runtime, tmp
+     backend.unload()
+ 
+ 
++@pytest.mark.parametrize(
++    "repo, request_quant",
++    [("Qwen/Qwen-Image-2.1-Turbo", "auto"), ("unsloth/Krea-2-Turbo", "int8")],
++)
++def test_rdna_prefetch_receives_resident_build_policy(
++    fake_runtime, tmp_path, monkeypatch, repo, request_quant
++):
++    from core.inference import diffusion as dmod
++    from core.inference import diffusion_native_cache as nc
++    from core.inference import diffusion_rocm_compile as rc
++    from core.inference import rocm_bf16
++
++    diffusers = sys.modules["diffusers"]
++    diffusers.QwenImage21Pipeline = diffusers.Krea2Pipeline = _FakePipeline
++    diffusers.QwenImage21Transformer2DModel = diffusers.Krea2Transformer2DModel = _FakeTransformer
++    backend = DiffusionBackend()
++    _stub_rdna_w8a8_host(backend, monkeypatch)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda *a: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda *a: "gfx1151")
++    monkeypatch.setattr(rc, "rocm_block_compile_known", lambda *a: True)
++    monkeypatch.setattr(rc, "rocm_block_compile_works", lambda *a: True)
++    monkeypatch.delenv(nc.RESIDENT_CACHE_ENV, raising = False)
++    monkeypatch.setattr(dmod, "load_krea2_pipeline", lambda *a, **kw: _FakePipe())
++    seen = []
++    monkeypatch.setattr(
++        dmod, "start_load_prefetch", lambda *a, **kw: seen.append(kw.get("native_resident_act"))
++    )
++    backend.load_pipeline(
++        repo,
++        model_kind = "pipeline",
++        _base_local_dir = str(tmp_path),
++        transformer_quant = request_quant,
++    )
++    backend.unload()
++    assert seen == [True]
++
++
+ def test_auto_on_rdna_kill_switch_keeps_bf16(fake_runtime, tmp_path, monkeypatch):
+     from core.inference import diffusion_native_quant as nq
+ 
+diff --git a/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+index 14ae94d6b7..0d1025acd7 100644
+--- a/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+@@ -164,6 +164,64 @@ def test_resident_rdna_build_round_trips_under_its_own_act_flag(base_dir, rdna):
+     assert lin_a.act_int8 and lin_b.act_int8 and lin_a.rot_group == lin_b.rot_group
+ 
+ 
++def test_resident_prefetch_tracks_the_native_entry(base_dir, rdna, monkeypatch):
++    import json
++    from core.inference import diffusion_fast_load as fl
++
++    monkeypatch.setattr(fl, "sys", types.SimpleNamespace(platform = "linux"))
++    monkeypatch.delenv(fl.PREFETCH_ENV, raising = False)
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH", raising = False)
++    monkeypatch.setattr(C, "_REJECTED", set())
++    root = Path(base_dir)
++    (root / "model_index.json").write_text(
++        json.dumps(
++            {
++                "transformer": ["diffusers", "FluxTransformer2DModel"],
++                "vae": ["diffusers", "AutoencoderKL"],
++                "text_encoder": ["transformers", "CLIPTextModel"],
++            }
++        )
++    )
++    vae = root / "vae" / "diffusion_pytorch_model.safetensors"
++    vae.parent.mkdir()
++    vae.write_bytes(b"vae")
++    encoder = root / "text_encoder" / "model.safetensors"
++    encoder.parent.mkdir()
++    encoder.write_bytes(b"encoder")
++    dense = root / "transformer" / vae.name
++    model = _build(base_dir, True)
++    saved = NC.save(
++        model,
++        _fam(),
++        NC.native_spec("int8", FAMILY, act_int8 = True),
++        base_repo = BASE,
++        source_base = base_dir,
++    )
++    assert saved and Path(saved).is_file()
++    monkeypatch.setattr(fl, "start_prefetch", lambda paths, **kw: paths)
++
++    def files(act):
++        return fl.start_load_prefetch(
++            _fam(), base_dir, prequant_base_repo = BASE, native_resident_act = act
++        )
++
++    ordinary = [str(encoder), str(vae), str(dense)]
++    assert files(_act()) == [str(encoder), str(vae), saved]
++    assert _read(base_dir, act_int8 = True)._unsloth_runtime_quant_info["cache_path"] == saved
++    assert files(None) == files(False) == ordinary
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH", "0")
++    assert files(True) == ordinary
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH")
++    monkeypatch.setattr(fl.sys, "platform", "win32")
++    assert files(True) == ordinary
++    monkeypatch.setattr(fl.sys, "platform", "linux")
++    monkeypatch.setenv(RESIDENT_ENV, "0")
++    assert files(True) == ordinary
++    monkeypatch.delenv(RESIDENT_ENV)
++    C.note_rejected(saved)
++    assert files(True) == ordinary
++
++
+ def test_weight_only_resident_build_keys_apart(base_dir, rdna, monkeypatch):
+     monkeypatch.setattr(D, "rdna_explicit_w8a8_reason", lambda target, family: None)
+     act = _act()
+diff --git a/studio/backend/tests/test_diffusion_rocm_miopen_warm.py b/studio/backend/tests/test_diffusion_rocm_miopen_warm.py
+new file mode 100644
+index 0000000000..44b4359a0d
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rocm_miopen_warm.py
+@@ -0,0 +1,194 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm MIOpen side-thread warm at diffusion load: gate, once per process, db seed before the first conv, immediate
++mode, user Find mode left alone, failures swallowed, and the image load wiring (no GPU)."""
++
++from __future__ import annotations
++
++import ast
++import contextlib
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from core.inference import diffusion_rocm_miopen_db
++from core.inference import diffusion_rocm_miopen_warm as warm
++
++_ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_imports_this_tree():
++    assert Path(warm.__file__).resolve().is_relative_to(_ROOT)
++
++
++@pytest.fixture(autouse = True)
++def _fresh(monkeypatch):
++    for k in (warm.ENV, "MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE"):
++        monkeypatch.delenv(k, raising = False)
++    monkeypatch.setitem(warm._STATE, "started", False)
++    monkeypatch.setitem(warm._STATE, "thread", None)
++    for k in ("started", "done", "failed", "skipped"):
++        monkeypatch.setitem(warm.STATS, k, 0)
++    monkeypatch.setitem(warm.STATS, "seconds", None)
++
++
++@pytest.mark.parametrize(
++    "env, platform, expected",
++    [
++        (None, "win32", True),
++        (None, "linux", False),
++        ("1", "linux", True),
++        ("0", "win32", False),
++    ],
++)
++def test_gate(monkeypatch, env, platform, expected):
++    if env is not None:
++        monkeypatch.setenv(warm.ENV, env)
++    assert warm.wanted(platform) is expected
++
++
++class _Rec:
++    def __init__(self):
++        self.calls = []
++
++
++def _target(backend = "rocm", ordinal = 0):
++    return SimpleNamespace(backend = backend, is_cuda_torch_device = backend != "cpu", ordinal = ordinal)
++
++
++def test_starts_once_per_process_on_windows_rocm(monkeypatch):
++    ran = []
++    monkeypatch.setattr(warm, "_run", lambda ordinal, logger: ran.append(ordinal))
++    assert warm.maybe_start(_target(ordinal = 1), platform = "win32") is True
++    warm._STATE["thread"].join(5)
++    assert warm.maybe_start(_target(ordinal = 1), platform = "win32") is False
++    assert ran == [1]
++    assert warm.STATS["started"] == 1
++
++
++@pytest.mark.parametrize("backend", ["cuda", "cpu", "mps"])
++def test_not_started_off_rocm(monkeypatch, backend):
++    monkeypatch.setattr(warm, "_run", lambda *a: pytest.fail("must not run"))
++    assert warm.maybe_start(_target(backend = backend), platform = "win32") is False
++
++
++def test_not_started_on_linux_by_default_or_under_user_find(monkeypatch):
++    monkeypatch.setattr(warm, "_run", lambda *a: pytest.fail("must not run"))
++    assert warm.maybe_start(_target(), platform = "linux") is False
++    monkeypatch.setenv("MIOPEN_FIND_MODE", "3")
++    assert warm.maybe_start(_target(), platform = "win32") is False
++
++
++def _fake_torch(
++    rec,
++    *,
++    conv_raises = False,
++    immediate = False,
++):
++    class _Stream:
++        def __init__(self, device = None):
++            rec.calls.append(("stream", str(device)))
++
++        def synchronize(self):
++            rec.calls.append(("sync",))
++
++    def conv2d(
++        x,
++        w,
++        padding = 0,
++    ):
++        rec.calls.append(
++            ("conv2d", x["shape"], w["shape"], padding, fake.backends.miopen.immediate)
++        )
++        if conv_raises:
++            raise RuntimeError("miopenStatusUnknownError")
++        return x
++
++    @contextlib.contextmanager
++    def _ctx(*a, **k):
++        rec.calls.append(("stream_ctx",))
++        yield
++
++    fake = SimpleNamespace(
++        float32 = "float32",
++        device = lambda kind, index: f"{kind}:{index}",
++        zeros = lambda shape, device = None, dtype = None: {"shape": shape, "device": device},
++        inference_mode = contextlib.nullcontext,
++        nn = SimpleNamespace(functional = SimpleNamespace(conv2d = conv2d)),
++        backends = SimpleNamespace(
++            cudnn = SimpleNamespace(enabled = True),
++            miopen = SimpleNamespace(immediate = immediate),
++        ),
++        cuda = SimpleNamespace(
++            is_available = lambda: True,
++            set_device = lambda i: rec.calls.append(("set_device", i)),
++            current_device = lambda: 0,
++            Stream = _Stream,
++            stream = _ctx,
++        ),
++    )
++    return fake
++
++
++def test_seeds_the_db_then_runs_one_immediate_conv_on_a_side_stream(monkeypatch):
++    rec = _Rec()
++    monkeypatch.setattr(
++        diffusion_rocm_miopen_db,
++        "seed_process",
++        lambda device = None, logger = None: rec.calls.append(("seed", str(device))),
++    )
++    assert warm._run(1, None, torch_mod = _fake_torch(rec)) is True
++    names = [c[0] for c in rec.calls]
++    assert names.index("set_device") < names.index("seed") < names.index("conv2d")
++    conv = next(c for c in rec.calls if c[0] == "conv2d")
++    assert conv[1:4] == ((1, 4, 16, 16), (4, 4, 3, 3), 1)
++    assert conv[4] is True  # immediate mode: no Find trial launches off the render thread
++    assert ("seed", "cuda:1") in rec.calls
++    assert names.index("stream_ctx") < names.index("conv2d") < names.index("sync")
++    assert warm.STATS["done"] == 1 and warm.STATS["seconds"] is not None
++
++
++def test_user_find_mode_runs_nothing(monkeypatch):
++    rec = _Rec()
++    monkeypatch.setenv("MIOPEN_FIND_ENFORCE", "1")
++    monkeypatch.setattr(
++        diffusion_rocm_miopen_db, "seed_process", lambda *a, **k: pytest.fail("no seed")
++    )
++    assert warm._run(0, None, torch_mod = _fake_torch(rec)) is False
++    assert not any(c[0] == "conv2d" for c in rec.calls)
++    assert warm.STATS["skipped"] == 1
++
++
++def test_cudnn_disabled_runs_nothing(monkeypatch):
++    rec = _Rec()
++    fake = _fake_torch(rec)
++    fake.backends.cudnn.enabled = False
++    assert warm._run(0, None, torch_mod = fake) is False
++    assert not any(c[0] == "conv2d" for c in rec.calls)
++
++
++def test_a_failing_conv_is_swallowed(monkeypatch):
++    rec = _Rec()
++    monkeypatch.setattr(diffusion_rocm_miopen_db, "seed_process", lambda *a, **k: None)
++    assert warm._run(0, None, torch_mod = _fake_torch(rec, conv_raises = True)) is False
++    assert warm.STATS["failed"] == 1
++
++
++def test_image_load_starts_the_warm_after_the_diffusers_import():
++    src = (_ROOT / "core" / "inference" / "diffusion.py").read_text(encoding = "utf-8")
++    tree = ast.parse(src)
++    fn = next(
++        n
++        for n in ast.walk(tree)
++        if isinstance(n, ast.FunctionDef)
++        and n.name == "load_pipeline"
++        and any(isinstance(a, ast.arg) and a.arg == "repo_id" for a in n.args.args)
++        and "import diffusers" in ast.get_source_segment(src, n)
++    )
++    body = ast.get_source_segment(src, fn)
++    assert "diffusion_rocm_miopen_warm import maybe_start" in body
++    assert body.index("import diffusers") < body.index("diffusion_rocm_miopen_warm")
++    # Before the weights are read: ahead of the first pipeline assembly.
++    assert body.index("diffusion_rocm_miopen_warm") < body.index("from_pretrained")
+diff --git a/studio/backend/tests/test_sd_cpp_gpu_vae_offload.py b/studio/backend/tests/test_sd_cpp_gpu_vae_offload.py
+index ad25066b6c..6f6675ca89 100644
+--- a/studio/backend/tests/test_sd_cpp_gpu_vae_offload.py
++++ b/studio/backend/tests/test_sd_cpp_gpu_vae_offload.py
+@@ -303,3 +303,184 @@ def test_cpu_backend_restart_keeps_cpu_vae_flags(tmp_path, card):
+         assert backend_mod._cpu_backend_offload(offload_flags(policy), None, None) == offload_flags(
+             policy
+         )
++
++
++def _setup_vulkan_probe_env(
++    monkeypatch,
++    probe_rows,
++    *,
++    host_spare_mib = 40_000,
++):
++    from core.inference import diffusion_memory
++    from core.inference import llama_cpp as llama_mod
++    from core.inference import video_minimax_h3 as h3_mod
++
++    monkeypatch.delenv(GPU_VAE_ENV, raising = False)
++    monkeypatch.delenv(GPU_TE_ENV, raising = False)
++    monkeypatch.delenv("UNSLOTH_SD_CPP_VULKAN_PROBE_VRAM", raising = False)
++    monkeypatch.setattr(args_mod, "sd_cpp_vae_tile_size_in_pixels", lambda b: True)
++    monkeypatch.setattr(diffusion_memory, "_user_budget_reserve_mib", lambda base: 0)
++    monkeypatch.setattr(backend_mod, "_cpu_vae_tile_size", lambda files, binary, *a: 768)
++    monkeypatch.setattr(backend_mod, "_offload_host_spare_mib", lambda files: host_spare_mib)
++    monkeypatch.setattr(h3_mod, "amdgpu_vram_reading", lambda *a, **k: (None, None))
++    calls: list = []
++
++    def fake_probe(binary = None):
++        calls.append(binary)
++        return list(probe_rows)
++
++    monkeypatch.setattr(llama_mod.LlamaCppBackend, "_run_vulkan_probe", staticmethod(fake_probe))
++    return calls
++
++
++def test_windows_and_multi_amd_vulkan_discrete_card_uses_vulkan_probe(tmp_path, monkeypatch):
++    rows = [
++        {
++            "index": 0,
++            "free_mib": 1536,
++            "total_mib": 2048,
++            "is_igpu": True,
++            "type_known": True,
++            "name": "AMD Radeon(TM) Graphics",
++        },
++        {
++            "index": 1,
++            "free_mib": 15_800,
++            "total_mib": 16_384,
++            "is_igpu": False,
++            "type_known": True,
++            "name": "AMD Radeon RX 9070 XT",
++        },
++    ]
++    calls = _setup_vulkan_probe_env(monkeypatch, rows)
++    flags = backend_mod._offload_vae_flags(
++        OFFLOAD_MODEL,
++        _files(tmp_path),
++        "/opt/sd/sd-server",
++        "vulkan",
++        1,
++        "AMD Radeon RX 9070 XT",
++    )
++    assert "--vae-on-cpu" not in flags and "--clip-on-cpu" not in flags
++    assert flags[-2:] == ["--vae-tile-size", "1024"]
++    assert calls == ["/opt/sd/sd-server"]
++
++
++def test_windows_amd_igpu_vulkan_clamps_to_host_spare_ram_and_declines_autofit(
++    tmp_path, monkeypatch
++):
++    from core.inference import diffusion_small_host as small_host
++
++    igpu_rows = [
++        {
++            "index": 0,
++            "free_mib": 49_152,
++            "total_mib": 65_536,
++            "is_igpu": True,
++            "type_known": True,
++            "name": "AMD Radeon(TM) 8060S Graphics",
++        }
++    ]
++    # Roomy unified-RAM Strix Halo Windows host: both VAE and TE run on Vulkan0.
++    _setup_vulkan_probe_env(monkeypatch, igpu_rows, host_spare_mib = 40_000)
++    flags = backend_mod._offload_vae_flags(
++        OFFLOAD_MODEL,
++        _files(tmp_path),
++        "C:/sd/sd-server.exe",
++        "vulkan",
++        None,
++        "AMD Radeon(TM) 8060S Graphics",
++    )
++    assert "--vae-on-cpu" not in flags and "--clip-on-cpu" not in flags
++
++    # Tight unified host spare RAM: clamps iGPU free MiB so VAE tiles at 512 px and TE stays on CPU.
++    _setup_vulkan_probe_env(monkeypatch, igpu_rows, host_spare_mib = CARD_RESERVE_MIB + _need(512))
++    tight_flags = backend_mod._offload_vae_flags(
++        OFFLOAD_MODEL,
++        _files(tmp_path),
++        "C:/sd/sd-server.exe",
++        "vulkan",
++        0,
++        "AMD Radeon(TM) 8060S Graphics",
++    )
++    assert "--vae-on-cpu" not in tight_flags and "--clip-on-cpu" in tight_flags
++    assert tight_flags[-2:] == ["--vae-tile-size", "512"]
++
++    # Exhausted host spare RAM on iGPU: keeps both VAE and TE on CPU.
++    _setup_vulkan_probe_env(monkeypatch, igpu_rows, host_spare_mib = 512)
++    low_flags = backend_mod._offload_vae_flags(
++        OFFLOAD_MODEL,
++        _files(tmp_path),
++        "C:/sd/sd-server.exe",
++        "vulkan",
++        0,
++        "AMD Radeon(TM) 8060S Graphics",
++    )
++    assert "--vae-on-cpu" in low_flags and "--clip-on-cpu" in low_flags
++
++    # Auto-fit drop of --offload-to-cpu must NEVER trigger on an iGPU (shared system RAM),
++    # even when Vulkan reports a large shared heap.
++    dit_path = tmp_path / "dit.gguf"
++    llm_path = tmp_path / "llm.gguf"
++    with open(dit_path, "wb") as f:
++        f.truncate(8192 << 20)
++    with open(llm_path, "wb") as f:
++        f.truncate(8192 << 20)
++    heavy_files = SimpleNamespace(
++        diffusion_model = str(dit_path), vae = _files(tmp_path).vae, llm = str(llm_path)
++    )
++    monkeypatch.setattr(small_host, "host_ram_mib", lambda: (16_384, 10_240))
++    _setup_vulkan_probe_env(monkeypatch, igpu_rows, host_spare_mib = 40_000)
++    assert (
++        backend_mod._offload_would_exhaust_host_ram(
++            heavy_files, "vulkan", "AMD Radeon(TM) 8060S Graphics", 0
++        )
++        is False
++    )
++
++    # Kill switch keeps sysfs-only behavior (CPU VAE + CPU TE on Windows / multi-AMD Vulkan).
++    _setup_vulkan_probe_env(monkeypatch, igpu_rows, host_spare_mib = 40_000)
++    monkeypatch.setenv("UNSLOTH_SD_CPP_VULKAN_PROBE_VRAM", "0")
++    off_flags = backend_mod._offload_vae_flags(
++        OFFLOAD_MODEL,
++        _files(tmp_path),
++        "C:/sd/sd-server.exe",
++        "vulkan",
++        0,
++        "AMD Radeon(TM) 8060S Graphics",
++    )
++    assert "--vae-on-cpu" in off_flags and "--clip-on-cpu" in off_flags
++
++
++def test_vulkan_probe_is_memoized_once_across_autofit_and_vae_flags(tmp_path, monkeypatch):
++    from core.inference import diffusion_small_host as small_host
++
++    rows = [
++        {
++            "index": 0,
++            "free_mib": 12_000,
++            "total_mib": 16_384,
++            "is_igpu": False,
++            "type_known": True,
++            "name": "AMD Radeon RX 9070 XT",
++        }
++    ]
++    calls = _setup_vulkan_probe_env(monkeypatch, rows)
++    dit_path = tmp_path / "dit14.gguf"
++    with open(dit_path, "wb") as f:
++        f.truncate(14_000 << 20)
++    files = SimpleNamespace(diffusion_model = str(dit_path), vae = _files(tmp_path).vae)
++    monkeypatch.setattr(small_host, "host_ram_mib", lambda: (16_384, 10_000))
++
++    # Simulate _placement's outer _vulkan_probe_scope: autofit runs (14000 + 1024 > 12000 -> keeps offload),
++    # then _offload_vae_flags runs (12000 - 1024 = 10976 free -> GPU VAE + GPU TE), probing ggml-vulkan once.
++    with backend_mod._vulkan_probe_scope("/opt/sd/sd-server", files = files, purpose = "vae"):
++        exhausts = backend_mod._offload_would_exhaust_host_ram(
++            files, "vulkan", "AMD Radeon RX 9070 XT", 0, binary = "/opt/sd/sd-server"
++        )
++        flags = backend_mod._offload_vae_flags(
++            OFFLOAD_MODEL, files, "/opt/sd/sd-server", "vulkan", 0, "AMD Radeon RX 9070 XT"
++        )
++    assert exhausts is False
++    assert "--vae-on-cpu" not in flags and "--clip-on-cpu" not in flags
++    assert calls == ["/opt/sd/sd-server"]
+diff --git a/studio/backend/tests/test_video_h3_nonresident_shared_offload.py b/studio/backend/tests/test_video_h3_nonresident_shared_offload.py
+new file mode 100644
+index 0000000000..531fa09fd7
+--- /dev/null
++++ b/studio/backend/tests/test_video_h3_nonresident_shared_offload.py
+@@ -0,0 +1,521 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Non-whole-set MiniMax-H3 video placement on ROCm / integrated GPUs keeps shared read-only safetensors mappings.
++
++1. ``_load_h3_modular_pipeline`` skips ``apply_memory_plan`` on every tier, not only ``whole_set_resident`` (#24020):
++   the ``else`` branch (pinned denoiser + streamed conditioner, streamed denoiser + streamed conditioner, CPU-offload
++   rotation) must also re-point clean ``MAP_PRIVATE`` safetensors views at shared read-only (``r--s``) views before
++   installing hooks or uploading weights on Linux ROCm.
++2. On integrated GPUs (``gfx1151``, DGX Spark), ``host_pinning_allowed`` is False so ``stream_h3_text_encoder`` and
++   ``stream_prequantized_module`` pass ``use_stream=False`` (``mode == "sync"``). Without unpinned host-copy retention
++   and buffer restoration on streamless groups, ``ModuleGroup._offload_to_memory`` runs ``group_module.to("cpu")`` on
++   every leaf / block offload -- synchronously copying immutable INT8 weights back from the device into fresh ``rw-p``
++   anonymous host RAM and destroying the shared safetensors mapping."""
++
++from __future__ import annotations
++
++import ast
++import inspect
++import sys
++import textwrap
++import types
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("safetensors")
++pytest.importorskip("diffusers.hooks.group_offloading")
++
++from core.inference import diffusion_memory as dm  # noqa: E402
++from core.inference import diffusion_prequant as dp  # noqa: E402
++from core.inference import host_pinning as hp  # noqa: E402
++from core.inference import video as V  # noqa: E402
++from core.inference import video_minimax_h3_te as h3_te  # noqa: E402
++
++linux_only = pytest.mark.skipif(
++    not sys.platform.startswith("linux"), reason = "Linux /proc/self/maps file mappings"
++)
++
++
++def _perms(tensor: torch.Tensor) -> str:
++    ptr = tensor.data_ptr()
++    with open("/proc/self/maps", encoding = "utf-8") as maps:
++        for line in maps:
++            lo, hi = (int(x, 16) for x in line.split()[0].split("-"))
++            if lo <= ptr < hi:
++                return line.split()[1]
++    return "none"
++
++
++class _Manager:
++    def __init__(self, **components):
++        from diffusers.modular_pipelines.components_manager import UserCustomOffloadHook
++        self.components = dict(components)
++        self.model_hooks = [
++            types.SimpleNamespace(
++                model_id = name,
++                model = mod,
++                remove = lambda: None,
++                offload = lambda: None,
++                hook = types.SimpleNamespace(execution_device = torch.device("cuda", 0)),
++                __class__ = UserCustomOffloadHook,
++            )
++            for name, mod in components.items()
++        ]
++
++
++class _Int8Leaf(torch.nn.Module):
++    """Stand-in for ``Int8ConvRotLinear`` / ``NativeWeightOnlyLinear``: int8 codes + scale stored as buffers."""
++
++    def __init__(
++        self,
++        in_features: int = 64,
++        out_features: int = 64,
++    ):
++        super().__init__()
++        self.register_buffer("weight", torch.empty((out_features, in_features), dtype = torch.int8))
++        self.register_buffer("weight_scale", torch.empty((out_features,), dtype = torch.float32))
++        self.bias = torch.nn.Parameter(torch.empty((out_features,), dtype = torch.bfloat16))
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        w = self.weight.to(torch.float32) * self.weight_scale[:, None]
++        return torch.nn.functional.linear(x, w.to(x.dtype), self.bias)
++
++
++class _FakeEncoderInner(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.embed_tokens = torch.nn.Embedding(64, 64, dtype = torch.bfloat16)
++        self.layers = torch.nn.ModuleList([_Int8Leaf(64, 64), _Int8Leaf(64, 64)])
++        self.norm_weight = torch.nn.Parameter(torch.empty((64,), dtype = torch.bfloat16))
++
++    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
++        x = self.embed_tokens(input_ids)
++        for layer in self.layers:
++            x = layer(x)
++        return x * self.norm_weight
++
++
++class _FakeEncoder(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.model = _FakeEncoderInner()
++
++
++class _FakeDenoiserBlock(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.proj = _Int8Leaf(64, 64)
++        self.norm = torch.nn.LayerNorm(64, dtype = torch.bfloat16)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        return self.proj(self.norm(x))
++
++
++class _FakeDenoiser(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.patch_embed = _Int8Leaf(64, 64)
++        self.transformer_blocks = torch.nn.ModuleList([_FakeDenoiserBlock(), _FakeDenoiserBlock()])
++        self.proj_out = torch.nn.Linear(64, 64, dtype = torch.bfloat16)
++        self.register_buffer("rope_scale", torch.empty((64,), dtype = torch.float32))
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        x = self.patch_embed(x) * self.rope_scale.to(x.dtype)
++        for block in self.transformer_blocks:
++            x = block(x)
++        return self.proj_out(x)
++
++
++def _seed_and_save(module: torch.nn.Module, path: Path) -> dict[str, torch.Tensor]:
++    from safetensors.torch import load_file, save_file
++
++    torch.manual_seed(7)
++    state: dict[str, torch.Tensor] = {}
++    for k, t in module.state_dict().items():
++        if t.dtype == torch.int8:
++            state[k] = torch.randint(-127, 127, t.shape, dtype = torch.int8)
++        else:
++            state[k] = torch.randn(t.shape, dtype = t.dtype)
++    save_file(state, str(path))
++    ref = {k: v.clone() for k, v in state.items()}
++    module.load_state_dict(load_file(str(path)), strict = True, assign = True)
++    return ref
++
++
++def _ban_pin_memory(monkeypatch):
++    def _forbidden_pin(self, *_a, **_k):
++        raise AssertionError("integrated GPU path must never call Tensor.pin_memory()")
++
++    monkeypatch.setattr(torch.Tensor, "pin_memory", _forbidden_pin)
++
++
++def test_non_whole_set_modular_loader_shares_mapped_weights_before_offload():
++    """The non-whole-set ``else`` branch of ``_load_h3_modular_pipeline`` must share mapped weights before offload."""
++    src = textwrap.dedent(inspect.getsource(V.VideoBackend._load_h3_modular_pipeline))
++    tree = ast.parse(src)
++    ifs = [
++        n
++        for n in ast.walk(tree)
++        if isinstance(n, ast.If)
++        and isinstance(n.test, ast.Name)
++        and n.test.id == "whole_set_resident"
++    ]
++    assert len(ifs) == 1
++    orelse = ifs[0].orelse
++    assert orelse, "expected non-whole-set placement branch"
++    calls = [
++        (
++            n.lineno,
++            n.func.id if isinstance(n.func, ast.Name) else n.func.attr,
++        )
++        for stmt in orelse
++        for n in ast.walk(stmt)
++        if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
++    ]
++    names = [name for _, name in calls]
++    assert "_h3_share_mapped_weights" in names, names
++    share_line = next(line for line, name in calls if name == "_h3_share_mapped_weights")
++    for target in (
++        "enable_auto_cpu_offload",
++        "stream_h3_text_encoder",
++        "stream_prequantized_module",
++        "pin_prequantized_module",
++    ):
++        target_lines = [line for line, name in calls if name == target]
++        assert target_lines and all(share_line < line for line in target_lines), (
++            target,
++            share_line,
++            target_lines,
++        )
++
++
++@linux_only
++def test_h3_share_mapped_weights_helper_and_kill_switches(monkeypatch, tmp_path):
++    assert hasattr(V, "_h3_share_mapped_weights")
++    monkeypatch.setenv("UNSLOTH_ROCM_SHARED_MAPPING", "1")
++    monkeypatch.delenv(V.H3_SHARED_UPLOAD_ENV, raising = False)
++
++    denoiser = _FakeDenoiser()
++    encoder = _FakeEncoder()
++    dirty = torch.nn.Linear(64, 64, dtype = torch.bfloat16)
++    ref_d = _seed_and_save(denoiser, tmp_path / "denoiser.safetensors")
++    ref_e = _seed_and_save(encoder, tmp_path / "encoder.safetensors")
++    _seed_and_save(dirty, tmp_path / "dirty.safetensors")
++    with torch.no_grad():
++        dirty.weight[0, 0] = 42.0
++    expected_dirty = dirty.weight.clone()
++
++    pipe = types.SimpleNamespace(
++        components = {"transformer": denoiser, "text_encoder": encoder, "vae": dirty}
++    )
++    moved, nbytes = V._h3_share_mapped_weights(pipe, None)
++    assert moved > 0 and nbytes > 0
++    for mod, ref in ((denoiser, ref_d), (encoder, ref_e)):
++        for t in list(mod.parameters()) + list(mod.buffers()):
++            assert _perms(t) == "r--s"
++        for k, v in mod.state_dict().items():
++            assert torch.equal(v, ref[k])
++    assert _perms(dirty.weight) == "rw-p"
++    assert torch.equal(dirty.weight, expected_dirty)
++
++    # Kill switch UNSLOTH_VIDEO_H3_SHARED_UPLOAD=0 keeps private views untouched.
++    fresh = _FakeDenoiser()
++    _seed_and_save(fresh, tmp_path / "fresh.safetensors")
++    monkeypatch.setenv(V.H3_SHARED_UPLOAD_ENV, "0")
++    assert V._h3_share_mapped_weights(
++        types.SimpleNamespace(components = {"transformer": fresh}), None
++    ) == (0, 0)
++    assert all(_perms(t).endswith("p") for t in list(fresh.parameters()) + list(fresh.buffers()))
++
++
++@linux_only
++def test_integrated_h3_te_stream_keeps_shared_safetensors_views_without_d2h_copyback(
++    monkeypatch, tmp_path
++):
++    monkeypatch.setenv("UNSLOTH_ROCM_SHARED_MAPPING", "1")
++    monkeypatch.delenv(V.H3_SHARED_UPLOAD_ENV, raising = False)
++    monkeypatch.delenv(
++        getattr(dm, "SYNC_OFFLOAD_HOST_COPY_ENV", "UNSLOTH_GROUP_OFFLOAD_SYNC_HOST_COPY"),
++        raising = False,
++    )
++    monkeypatch.setattr(hp, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dm, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dp, "_unhook_from_manager", lambda *_a, **_k: True)
++    _ban_pin_memory(monkeypatch)
++
++    encoder = _FakeEncoder()
++    ref_state = _seed_and_save(encoder, tmp_path / "te.safetensors")
++    ref_model = _FakeEncoder()
++    ref_model.load_state_dict(ref_state, strict = True)
++    ref_model.eval()
++
++    from core.inference.rocm_shared_mapping import share_pipeline_mapped_weights
++
++    pipe = types.SimpleNamespace(components = {"text_encoder": encoder})
++    moved, _ = share_pipeline_mapped_weights(pipe)
++    assert moved > 0
++
++    ptrs_before = {
++        k: t.data_ptr() for k, t in list(encoder.named_parameters()) + list(encoder.named_buffers())
++    }
++    assert all(_perms(t) == "r--s" for t in list(encoder.parameters()) + list(encoder.buffers()))
++
++    mode = h3_te.stream_h3_text_encoder(_Manager(text_encoder = encoder), encoder, "cuda:0")
++    assert mode == "sync"
++
++    groups = dm._offload_groups(encoder.model)
++    assert groups
++    upload_perms: list[str] = []
++    for group in groups:
++        assert group.cpu_param_dict, "sync offload group must retain unpinned host views"
++        assert all(not t.is_pinned() and _perms(t) == "r--s" for t in group.cpu_param_dict.values())
++        group.onload_device = torch.device("cpu")
++        orig_transfer = group._transfer_tensor_to_device
++
++        def _record_transfer(
++            tensor,
++            source_tensor,
++            default_stream,
++            _orig = orig_transfer,
++        ):
++            upload_perms.append(_perms(source_tensor))
++            _orig(tensor, source_tensor.clone(), default_stream)
++
++        group._transfer_tensor_to_device = _record_transfer
++        group.onload_()
++        managed = (
++            [t for m in group.modules for t in list(m.parameters()) + list(m.buffers())]
++            + list(group.parameters)
++            + list(group.buffers)
++        )
++        # Simulated upload moved every managed parameter / INT8 buffer off the r--s file view onto an anon clone.
++        assert managed and all(_perms(t) == "rw-p" for t in managed)
++        with monkeypatch.context() as m:
++            m.setattr(
++                torch.Tensor,
++                "to",
++                lambda *_a, **_k: (_ for _ in ()).throw(
++                    AssertionError(
++                        "offload_ must restore host view without D2H Tensor.to copy-back"
++                    )
++                ),
++            )
++            group.offload_()
++        assert all(_perms(t) == "r--s" for t in managed)
++
++    for k, t in list(encoder.named_parameters()) + list(encoder.named_buffers()):
++        assert t.data_ptr() == ptrs_before[k], k
++        assert torch.equal(t, ref_state[k]), k
++
++    upload_perms.clear()
++    for ids in (torch.tensor([[1, 5, 9]]), torch.tensor([[2, 14, 31]])):
++        with torch.inference_mode():
++            got = encoder.model(ids)
++            want = ref_model.model(ids)
++        assert torch.equal(got, want)
++
++    assert upload_perms and all(p == "r--s" for p in upload_perms), upload_perms
++    for k, t in list(encoder.named_parameters()) + list(encoder.named_buffers()):
++        assert _perms(t) == "r--s", k
++        assert t.data_ptr() == ptrs_before[k], k
++
++
++@linux_only
++def test_integrated_h3_denoiser_stream_keeps_shared_views_including_top_group(
++    monkeypatch, tmp_path
++):
++    monkeypatch.setenv("UNSLOTH_ROCM_SHARED_MAPPING", "1")
++    monkeypatch.delenv(V.H3_SHARED_UPLOAD_ENV, raising = False)
++    monkeypatch.delenv(
++        getattr(dm, "SYNC_OFFLOAD_HOST_COPY_ENV", "UNSLOTH_GROUP_OFFLOAD_SYNC_HOST_COPY"),
++        raising = False,
++    )
++    monkeypatch.setattr(hp, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dm, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dp, "_unhook_from_manager", lambda *_a, **_k: True)
++    _ban_pin_memory(monkeypatch)
++
++    denoiser = _FakeDenoiser()
++    ref_state = _seed_and_save(denoiser, tmp_path / "dit.safetensors")
++    ref_model = _FakeDenoiser()
++    ref_model.load_state_dict(ref_state, strict = True)
++    ref_model.eval()
++
++    from core.inference.rocm_shared_mapping import share_pipeline_mapped_weights
++
++    pipe = types.SimpleNamespace(components = {"transformer": denoiser})
++    moved, _ = share_pipeline_mapped_weights(pipe)
++    assert moved > 0
++
++    ptrs_before = {
++        k: t.data_ptr()
++        for k, t in list(denoiser.named_parameters()) + list(denoiser.named_buffers())
++    }
++
++    mode = dp.stream_prequantized_module(_Manager(transformer = denoiser), denoiser, "cuda:0")
++    assert mode == "sync"
++
++    groups = dm._offload_groups(denoiser)
++    assert len(groups) >= 3  # 2 block groups + top-level unmatched_group
++    upload_perms: list[str] = []
++    for group in groups:
++        assert group.cpu_param_dict, f"group {getattr(group, 'group_id', '')} lost cpu_param_dict"
++        assert all(not t.is_pinned() and _perms(t) == "r--s" for t in group.cpu_param_dict.values())
++        group.onload_device = torch.device("cpu")
++        orig_transfer = group._transfer_tensor_to_device
++
++        def _record_transfer(
++            tensor,
++            source_tensor,
++            default_stream,
++            _orig = orig_transfer,
++        ):
++            upload_perms.append(_perms(source_tensor))
++            _orig(tensor, source_tensor.clone(), default_stream)
++
++        group._transfer_tensor_to_device = _record_transfer
++        group.onload_()
++        managed = (
++            [t for m in group.modules for t in list(m.parameters()) + list(m.buffers())]
++            + list(group.parameters)
++            + list(group.buffers)
++        )
++        assert managed and all(_perms(t) == "rw-p" for t in managed)
++        with monkeypatch.context() as m:
++            m.setattr(
++                torch.Tensor,
++                "to",
++                lambda *_a, **_k: (_ for _ in ()).throw(
++                    AssertionError(
++                        "offload_ must restore host view without D2H Tensor.to copy-back"
++                    )
++                ),
++            )
++            group.offload_()
++        assert all(_perms(t) == "r--s" for t in managed)
++
++    upload_perms.clear()
++    for seed in (11, 12):
++        torch.manual_seed(seed)
++        x = torch.randn(2, 4, 64, dtype = torch.bfloat16)
++        with torch.inference_mode():
++            got = denoiser(x)
++            want = ref_model(x)
++        assert torch.equal(got, want)
++
++    assert upload_perms and all(p == "r--s" for p in upload_perms), upload_perms
++    for k, t in list(denoiser.named_parameters()) + list(denoiser.named_buffers()):
++        assert _perms(t) == "r--s", k
++        assert t.data_ptr() == ptrs_before[k], k
++
++
++def test_integrated_h3_torchao_denoiser_stream_keeps_cpu_wrapper_without_d2h_copyback(monkeypatch):
++    quant = pytest.importorskip("torchao.quantization")
++    monkeypatch.delenv(
++        getattr(dm, "SYNC_OFFLOAD_HOST_COPY_ENV", "UNSLOTH_GROUP_OFFLOAD_SYNC_HOST_COPY"),
++        raising = False,
++    )
++    monkeypatch.setattr(hp, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dm, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dp, "_unhook_from_manager", lambda *_a, **_k: True)
++    _ban_pin_memory(monkeypatch)
++
++    class _AoModel(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.blocks = torch.nn.ModuleList(
++                [torch.nn.Linear(64, 64, dtype = torch.bfloat16) for _ in range(2)]
++            )
++
++        def forward(self, x: torch.Tensor) -> torch.Tensor:
++            for block in self.blocks:
++                x = block(x)
++            return x
++
++    torch.manual_seed(21)
++    model = _AoModel()
++    quant.quantize_(model, quant.Int8WeightOnlyConfig())
++    model.requires_grad_(False)
++    ref_model = _AoModel()
++    quant.quantize_(ref_model, quant.Int8WeightOnlyConfig())
++    ref_model.load_state_dict(model.state_dict(), assign = True)
++    ref_model.requires_grad_(False)
++
++    qdata_ptrs = [b.weight.qdata.data_ptr() for b in model.blocks]
++    mode = dp.stream_prequantized_module(_Manager(transformer = model), model, "cuda:0")
++    assert mode == "sync"
++
++    groups = dm._offload_groups(model)
++    assert groups
++    for group in groups:
++        if not group.modules and not group.parameters and not group.buffers:
++            continue
++        assert group.cpu_param_dict
++        group.onload_device = torch.device("cpu")
++        orig_transfer = group._transfer_tensor_to_device
++
++        def _clone_transfer(
++            tensor,
++            source_tensor,
++            default_stream,
++            _orig = orig_transfer,
++        ):
++            if hasattr(source_tensor, "__tensor_flatten__"):
++                names, ctx = source_tensor.__tensor_flatten__()
++                cloned = type(source_tensor).__tensor_unflatten__(
++                    {n: getattr(source_tensor, n).clone() for n in names},
++                    ctx,
++                    source_tensor.size(),
++                    source_tensor.stride(),
++                )
++            else:
++                cloned = source_tensor.clone()
++            _orig(tensor, cloned, default_stream)
++
++        group._transfer_tensor_to_device = _clone_transfer
++        group.onload_()
++        assert [b.weight.qdata.data_ptr() for b in model.blocks] != qdata_ptrs or len(groups) > 1
++        with monkeypatch.context() as m:
++            m.setattr(
++                torch.Tensor,
++                "to",
++                lambda *_a, **_k: (_ for _ in ()).throw(
++                    AssertionError("offload_ must restore torchao wrapper without D2H Tensor.to")
++                ),
++            )
++            group.offload_()
++
++    assert [b.weight.qdata.data_ptr() for b in model.blocks] == qdata_ptrs
++    for seed in (31, 32):
++        torch.manual_seed(seed)
++        x = torch.randn(4, 64, dtype = torch.bfloat16)
++        with torch.no_grad():
++            assert torch.equal(model(x), ref_model(x))
++    assert [b.weight.qdata.data_ptr() for b in model.blocks] == qdata_ptrs
++
++
++def test_sync_offload_host_copy_kill_switch_restores_legacy_behavior(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_GROUP_OFFLOAD_SYNC_HOST_COPY", "0")
++    monkeypatch.setattr(hp, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dm, "host_pinning_allowed", lambda *_a, **_k: False)
++    monkeypatch.setattr(dp, "_unhook_from_manager", lambda *_a, **_k: True)
++
++    denoiser = _FakeDenoiser()
++    torch.manual_seed(3)
++    for k, t in denoiser.state_dict().items():
++        if t.dtype == torch.int8:
++            t.copy_(torch.randint(-50, 50, t.shape, dtype = torch.int8))
++        else:
++            t.copy_(torch.randn(t.shape, dtype = t.dtype))
++    assert (
++        dp.stream_prequantized_module(_Manager(transformer = denoiser), denoiser, "cuda:0") == "sync"
++    )
++    groups = dm._offload_groups(denoiser)
++    assert groups and all(not g.cpu_param_dict for g in groups)
