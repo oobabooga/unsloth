@@ -11,6 +11,7 @@ ap.add_argument("--dest", required=True)
 ap.add_argument("--every", type=int, default=240)
 ap.add_argument("--max-min", type=float, default=200)
 ap.add_argument("--tag", default="")
+ap.add_argument("--raw-json", default="", help="poll this URL for {zip_url, sha256, ...}; download zip_url, verify sha256, unzip")
 ap.add_argument("--exclude", default="b13171-mix-b01aa90,b13171-mix-fb9792b")
 A = ap.parse_args()
 dest = Path(A.dest); ready = Path(str(dest) + ".ready")
@@ -24,6 +25,25 @@ def get(url, raw=False):
 
 
 t0 = time.time()
+while A.raw_json and time.time() - t0 < A.max_min * 60:
+    try:
+        meta = get(A.raw_json + "?t=%d" % time.time())
+        b = get(meta["zip_url"], raw=True)
+        sha = hashlib.sha256(b).hexdigest()
+        if sha != meta["sha256"]:
+            print("sha mismatch (stale raw cache?)", sha, meta["sha256"], flush=True)
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+            zipfile.ZipFile(io.BytesIO(b)).extractall(dest)
+            meta.update({"size": len(b), "sha256_verified": sha, "via": "raw", "files": len(list(dest.iterdir())), "waited_s": round(time.time() - t0)})
+            ready.write_text(json.dumps(meta), encoding="utf-8")
+            print("READY", ready.read_text(encoding="utf-8"), flush=True)
+            sys.exit(0)
+    except Exception as e:  # noqa: BLE001
+        print(time.strftime("%H:%M:%S"), "raw not ready:", repr(e)[:200], flush=True)
+    time.sleep(A.every)
+if A.raw_json:
+    print("TIMEOUT", flush=True); sys.exit(1)
 while time.time() - t0 < A.max_min * 60:
     try:
         rels = get("https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=15")
