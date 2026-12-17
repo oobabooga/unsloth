@@ -65,9 +65,26 @@ def child(case: str, checkout: Path, out: Path) -> None:
         files.add(str(path))
         return module
 
+    pad_mib = 1024
+    ctl = tmp / "control.safetensors"
+    save_file({"w": torch.randn(pad_mib * 2**19, dtype = torch.float32).to(torch.bfloat16)}, str(ctl))
+    host = load_file(str(ctl))["w"]
+    files.add(str(ctl))
+    dev_copy = host.to("cuda")
+    torch.cuda.synchronize()
+    res["control"] = _smaps({str(ctl)})
+    del dev_copy, host
+    files.discard(str(ctl))
+
     root = tmp / "release"
     refs = tiny.make_tiny_release(root)
-    te = mapped(tiny.make_text_encoder(refs["tokenizer"], layers = 51, seed = 3), "te.safetensors")
+    te = tiny.make_text_encoder(refs["tokenizer"], layers = 51, seed = 3)
+    # 1 GiB on a TE layer the dit_resident plan streams (>= te_resident_layers); the kept reference holds the
+    # original host view so its mapping can be read after the upload / stream copies.
+    pad_owner = te.model.language_model.layers[40]
+    pad_owner.register_buffer("_probe_pad", torch.randn(pad_mib * 2**19, dtype = torch.float32).to(torch.bfloat16))
+    te = mapped(te, "te.safetensors")
+    kept = pad_owner._probe_pad
     dit, _ = h3i.load_h3_image_transformer(
         root, dtype = torch.bfloat16, scheme = None, device = "cpu", keep_on_device = False
     )
@@ -110,6 +127,8 @@ def child(case: str, checkout: Path, out: Path) -> None:
         imgs.append(img.float().cpu().flatten().tolist())
     torch.cuda.synchronize()
     res["after_render"] = _smaps(files)
+    res["pad_device"] = str(pad_owner._probe_pad.device)
+    res["kept_numel"] = int(kept.numel())
     res["images"] = imgs
     pipe.release()
     out.write_text(json.dumps(res), encoding = "utf-8")

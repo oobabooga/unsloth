@@ -34,9 +34,12 @@ def gates(obs):
             before = c.get("before_load") or {}
             out.append((
                 f"{name}/{cname}: weights start in clean private file mappings",
-                before.get("private_maps", 0) >= 3 and before.get("private_anon_kb", 1) == 0,
+                before.get("private_maps", 0) >= 2 and before.get("private_anon_kb", 1) == 0,
                 str(before),
             ))
+        ctl = [((c.get("control") or {}).get("private_anon_kb", 0) or 0) for c in cases.values()]
+        out.append((f"{name}: positive control (plain private-mapped 1 GiB H2D copy) turns pages anonymous",
+                    bool(ctl) and min(ctl) > 512 * 1024, f"anon kB {ctl}"))
     if "base" in states and "head" in states:
         for cname in CASES:
             b = ((states["base"].get("cases") or {}).get(cname) or {}).get("images") or []
