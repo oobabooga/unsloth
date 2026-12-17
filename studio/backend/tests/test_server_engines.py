@@ -1043,7 +1043,7 @@ def test_strata_keeps_its_state_inside_the_install_and_reads_the_key_from_env(
     assert argv[argv.index("--api-key-env") + 1] == "STRATA_API_KEY"
     assert argv[argv.index("--gpu") + 1] == "0,1"
     assert argv[argv.index("--access") + 1] == "local"
-    assert argv[argv.index("--feed") + 1].endswith("/v0.2.28/strata-feed.json")
+    assert argv[argv.index("--feed") + 1].endswith("/v0.2.33/strata-feed.json")
     if system == "Windows":
         assert any(str(x).endswith("python.exe") for x in argv)
         assert command.env["LOCALAPPDATA"] == str(launch.workdir)
@@ -1517,6 +1517,84 @@ def test_strata_searches_other_locations_only_for_missing_shards(tmp_path, monke
     assert engine_strata._reuse_catalog_files(launch, gguf_file, build, cache / ".unsloth-strata")
 
 
+@pytest.mark.parametrize(
+    "version, cached, linked",
+    [
+        ("0.2.33", b"part1", True),
+        ("0.2.33", b"older", True),
+        ("0.2.33", b"wrong", False),
+        # Studio can roll back to a Strata that knows only the first upload.
+        ("0.2.28", b"part1", False),
+        ("0.2.28", b"older", True),
+    ],
+)
+def test_strata_links_only_first_shards_the_installed_version_accepts(
+    tmp_path, monkeypatch, version, cached, linked
+):
+    from core.inference import engine_strata, model_cache_search
+
+    build = "UD-IQ3_XXS"
+    sha = lambda content: hashlib.sha256(content).hexdigest()
+    monkeypatch.setitem(engine_strata._QWEN4_SHARDS, build, (5, sha(b"part1")))
+    monkeypatch.setitem(engine_strata._QWEN4_EARLIER_SHARDS, build, sha(b"older"))
+    monkeypatch.setattr(engine_strata, "_TABLE", (engine_strata._TABLE[0], 5, sha(b"part2")))
+    monkeypatch.setattr(model_cache_search, "find_in_hub_caches", lambda repo, check: None)
+    cache = tmp_path / "active"
+    _strata_copy(cache, build, first = cached)
+    gguf_file = f"{build}/Qwen4-35B-A3B-{build}-00001-of-00002.gguf"
+    launch = _launch(tmp_path, served_name = engine_strata.QWEN4_REPO, hub_cache = cache)
+    (launch.env_path / engine_specs.INSTALLED_MARKER).write_text(version, encoding = "utf-8")
+    data = cache / ".unsloth-strata"
+    engine_strata._reuse_catalog_files(launch, gguf_file, build, data)
+    folder = data / "models" / "qwen4-35b-a3b"
+    assert (folder / Path(gguf_file).name).exists() is linked
+    assert (folder / engine_strata._TABLE[0]).exists()
+
+
+@pytest.mark.parametrize(
+    "chosen, ready, sent",
+    [
+        ("auto", None, "on"),
+        ("auto", "layer", "auto"),
+        ("auto", "profile", "auto"),
+        ("off", None, "off"),
+        ("on", None, "on"),
+    ],
+)
+def test_strata_first_preparation_asks_for_the_draft_layer(tmp_path, chosen, ready, sent):
+    from core.inference import engine_strata
+
+    build = "UD-IQ3_XXS"
+    launch = _launch(tmp_path, model_path = "", served_name = engine_strata.QWEN4_REPO)
+    launch.model_data_dir = tmp_path / "data"
+    launch.options = {
+        "gguf_file": f"{build}/Qwen4-35B-A3B-{build}-00001-of-00002.gguf",
+        "mtp": chosen,
+    }
+    present = {
+        "layer": launch.model_data_dir / "models/qwen4-35b-a3b/mtp-rt/dense.bin",
+        "profile": engine_strata._profile(launch.env_path, build),
+    }.get(ready)
+    if present is not None:
+        present.parent.mkdir(parents = True)
+        present.write_text("{}", encoding = "utf-8")
+    argv = engine_specs.SERVER_ENGINES["strata"].command(launch).argv
+    assert argv[argv.index("--mtp") + 1] == sent
+
+
+def test_strata_models_with_the_same_quant_do_not_share_saved_launches(tmp_path, monkeypatch):
+    from core.inference import engine_strata
+
+    monkeypatch.setattr(engine_strata.platform, "system", lambda: "Linux")
+    launch = _launch(tmp_path)
+    states = []
+    for repo in (engine_strata.QWEN4_REPO, "unsloth/Qwen3.8-Flash-Next-GGUF"):
+        launch.served_name = repo
+        states.append(engine_specs.SERVER_ENGINES["strata"].command(launch).env["XDG_STATE_HOME"])
+    assert states[0] != states[1]
+    assert all(Path(state).is_relative_to(launch.env_path / "state") for state in states)
+
+
 def test_strata_selects_the_catalog_for_the_repo_id_in_any_case(tmp_path):
     from core.inference import engine_strata
 
@@ -1536,7 +1614,7 @@ def test_strata_cancel_verification_leaves_no_catalog_file(tmp_path):
     dest = tmp_path / "catalog" / source.name
     source.write_bytes(b"part1")
     with pytest.raises(RuntimeError, match = "Model load cancelled"):
-        _link_catalog_file(source, dest, 5, hashlib.sha256(b"part1").hexdigest(), lambda: True)
+        _link_catalog_file(source, dest, 5, (hashlib.sha256(b"part1").hexdigest(),), lambda: True)
     assert not dest.exists()
     assert source.read_bytes() == b"part1"
 

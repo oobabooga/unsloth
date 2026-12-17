@@ -58,20 +58,26 @@ def _cli(env_path: Path) -> list[Path]:
     return [current / "python" / "python.exe", current / "strata.py"]
 
 
-# Pins and canonical names from Strata 0.2.28's qwen4_family.gguf_files.
+# Pins and canonical names from Strata 0.2.33's qwen4_family.gguf_files.
 _QWEN4_SHARDS = {
     "UD-Q4_K_XL": (
         24_719_106_144,
-        "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+        "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
     ),
     "UD-IQ4_XS": (
         20_516_282_464,
-        "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+        "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
     ),
     "UD-IQ3_XXS": (
         17_214_963_808,
-        "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+        "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30",
     ),
+}
+# Same names and sizes as first uploaded (2026-12-04), from Strata's GGUF_FILES_EARLIER.
+_QWEN4_EARLIER_SHARDS = {
+    "UD-Q4_K_XL": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "UD-IQ4_XS": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+    "UD-IQ3_XXS": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
 }
 _TABLE = (
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
@@ -148,11 +154,21 @@ def has_install_model_data(env_path: Path) -> bool:
         return True
 
 
+def _profile(env_path: Path, build: str) -> Path:
+    return env_path / "share/strata/install" / f"strata-{_FAMILY}-{build.lower()}.json"
+
+
+def _first_mtp(mtp: str | None, data: Path, env_path: Path, build: str) -> str | None:
+    # Strata's auto skips the draft layer when it finds both shards, as it does once Studio links them.
+    if mtp != "auto" or _profile(env_path, build).is_file():
+        return mtp
+    return mtp if (data / "models" / _FAMILY / "mtp-rt" / "dense.bin").is_file() else "on"
+
+
 def _prepared_in(data: Path, env_path: Path, build: str) -> bool:
     # A prepared profile can outlive its download.
-    profile = env_path / "share/strata/install" / f"strata-{_FAMILY}-{build.lower()}.json"
     try:
-        args = json.loads(profile.read_text(encoding = "utf-8")).get("args")
+        args = json.loads(_profile(env_path, build).read_text(encoding = "utf-8")).get("args")
         native = Path(args[args.index("--native") + 1])
         return native.is_absolute() and native.is_relative_to(data) and native.is_file()
     except (AttributeError, IndexError, OSError, TypeError, ValueError):
@@ -183,7 +199,19 @@ def _has_legacy_model(
         return False
 
 
-def _link_catalog_file(source: Path, dest: Path, size: int, digest: str, cancelled) -> None:
+def _first_shard_digests(env_path: Path, build: str) -> tuple:
+    earlier = _QWEN4_EARLIER_SHARDS[build]
+    try:
+        version = (env_path / INSTALLED_MARKER).read_text(encoding = "utf-8").strip()
+        # A rolled-back Strata before 0.2.32 knows only the first upload and stops on any other file.
+        if tuple(int(part) for part in version.split(".")) < (0, 2, 32):
+            return (earlier,)
+    except (OSError, ValueError):
+        pass
+    return (_QWEN4_SHARDS[build][1], earlier)
+
+
+def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, cancelled) -> None:
     try:
         if dest.exists() or dest.with_name(dest.name + ".part").exists():
             return
@@ -202,7 +230,7 @@ def _link_catalog_file(source: Path, dest: Path, size: int, digest: str, cancell
                 if cancelled is not None and cancelled():
                     raise RuntimeError("Model load cancelled")
                 sha.update(chunk)
-        if sha.hexdigest() == digest:
+        if sha.hexdigest() in digests:
             os.link(source, dest)  # never overwrites
     except FileExistsError:
         pass
@@ -254,6 +282,10 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     from hub.utils.gguf import iter_hf_cache_snapshots
 
     folder = data / "models" / _FAMILY
+    size = _QWEN4_SHARDS[build][0]
+    digests = _first_shard_digests(launch.env_path, build)
+    table, table_size, table_digest = _TABLE
+    reader, reader_size, reader_digest = _READER
 
     def copies():
         for snapshot in iter_hf_cache_snapshots(QWEN4_REPO, root = launch.hub_cache):
@@ -268,11 +300,11 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     for snapshot in copies():
         first = snapshot / gguf_file
         second = first.with_name(first.name.replace("-00001-of-", "-00002-of-"))
-        _link_catalog_file(first, folder / first.name, *_QWEN4_SHARDS[build], launch.cancelled)
-        _link_catalog_file(second, folder / _TABLE[0], *_TABLE[1:], launch.cancelled)
+        _link_catalog_file(first, folder / first.name, size, digests, launch.cancelled)
+        _link_catalog_file(second, folder / table, table_size, (table_digest,), launch.cancelled)
         for parent in (snapshot, first.parent):
             _link_catalog_file(
-                parent / _READER[0], folder / _READER[0], *_READER[1:], launch.cancelled
+                parent / reader, folder / reader, reader_size, (reader_digest,), launch.cancelled
             )
         have_first = (folder / first.name).is_file()
         have_table = (folder / _TABLE[0]).is_file()
@@ -324,7 +356,7 @@ FULL_INSTALL_REQUIRED = (
 class Strata(ServerEngine):
     id = "strata"
     name = "Strata"
-    version = "0.2.28"
+    version = "0.2.33"
     systems = ("Linux", "Windows")
     formats = ("gguf",)
     gpu_platforms = ("cuda", "rocm")
@@ -425,6 +457,10 @@ class Strata(ServerEngine):
             from .strata_native_server import LISTENER_ENV
 
             env[LISTENER_ENV] = str(launch.workdir / _LISTENER_FILE)
+        else:
+            # Strata names a saved launch by quant and context alone, and refuses one saved by another model.
+            model_id = hashlib.sha256(launch.served_name.encode()).hexdigest()[:16]
+            env["XDG_STATE_HOME"] = str(launch.env_path / "state" / model_id)
         gguf_file = launch.options.get("gguf_file")
         build = qwen4_catalog_build(launch.served_name, gguf_file)
         saved = _saved_data_dir(launch.env_path)
@@ -461,12 +497,14 @@ class Strata(ServerEngine):
             None,
         )
         data = keep or launch.model_data_dir or legacy
+        mtp = launch.options.get("mtp")
         if catalog:
             model_args = ["--family", _FAMILY, "--model", build]
             if linked is not None and _reuse_catalog_files(
                 launch, gguf_file, build, keep or linked
             ):
                 data = keep or linked
+            mtp = _first_mtp(mtp, data, launch.env_path, build)
         else:
             model_args = ["--model-path", launch.model_path]
         return Command(
@@ -495,7 +533,7 @@ class Strata(ServerEngine):
                 "STRATA_API_KEY",
                 "--yes",
                 "--no-tui",
-                *(["--mtp", launch.options["mtp"]] if "mtp" in launch.options else []),
+                *(["--mtp", mtp] if mtp else []),
                 *(
                     ["--parallel", launch.options["parallel_requests"]]
                     if "parallel_requests" in launch.options

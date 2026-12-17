@@ -382,11 +382,12 @@ require the default engine. To use Strata, install it under **Settings > System 
 Inference engines**, then select it when loading the GGUF.
 
 Strata limits:
-- Pick Qwen4-35B-A3B from the Hub (`unsloth/Qwen4-35B-A3B-GGUF`). Strata 0.2.28 rejects
+- Pick Qwen4-35B-A3B from the Hub (`unsloth/Qwen4-35B-A3B-GGUF`). Strata 0.2.33 rejects
   a local copy of these files ("not a model size Strata knows"), even an identical one.
-- The first load downloads Strata's engine (about 0.6 GB) and its own copy of the build
-  plus derived files into the engine folder: about 59 GB for UD-Q4_K_XL, separate from
-  the Hugging Face cache. Later loads reuse it; the first load needs the network.
+- The first load reuses the build's shards from the Hugging Face cache. It downloads Strata's
+  engine (about 0.6 GB), the draft layer (1.7 GB) and, if not cached, `mmproj-BF16.gguf`
+  (0.9 GB), and writes derived files: about 27 GB for UD-Q4_K_XL. Later loads reuse them.
+  Where hard links do not work, such as exFAT, Strata downloads its own copy of the shards.
 - Strata needs the full Unsloth install. A GGUF-only install (`UNSLOTH_NO_TORCH=1`)
   cannot assign a GPU to an engine.
 
