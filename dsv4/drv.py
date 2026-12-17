@@ -19,6 +19,7 @@ FILES = json.loads((HERE / "files.json").read_text(encoding="utf-8"))
 for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
     os.environ.pop(k, None)
 
+WATCHDOG_MIB = int(os.environ.get("DSV4_WATCHDOG_MIB", "2048"))
 A = None; O = None; RES = {"events": [], "notes": []}; LOGF = None
 LOCK = threading.Lock()
 
@@ -119,6 +120,7 @@ class Mon(threading.Thread):
         super().__init__(daemon=True)
         self.stop = False; self.seen = {}; self.peak = {}; self.phase = "init"; self.series = []
         self.phase_peak = {}
+        self.seen_wd = False
 
     def bump(self, k, v, mode=max):
         if v is None:
@@ -132,6 +134,21 @@ class Mon(threading.Thread):
         while not self.stop:
             try:
                 m = meminfo()
+                if not WIN and m["avail"] < WATCHDOG_MIB * 2**20 and not self.seen_wd:
+                    self.seen_wd = True
+                    snap = run(["bash", "-c", "cat /proc/meminfo | head -25; cat /proc/swaps; for c in /sys/class/drm/card*/device; do echo $c gtt_used $(cat $c/mem_info_gtt_used) gtt_total $(cat $c/mem_info_gtt_total) vram $(cat $c/mem_info_vram_used); done; "
+                                              "ps -eo pid,rss,vsz,comm --sort=-rss | head -8; dmesg -T 2>&1 | tail -20"], timeout=30)[1]
+                    lls = sorted(glob.glob(os.path.join(A.work, "studio_home", "logs", "llama-server", "*.log")), key=os.path.getmtime)
+                    if lls:
+                        snap += "\n--- last 60 lines of %s ---\n" % lls[-1] + "\n".join(Path(lls[-1]).read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
+                    (O / "watchdog_snapshot.txt").write_text(snap, encoding="utf-8")
+                    ev("watchdog_kill", phase=self.phase, avail_mib=m["avail"] >> 20, swap_used_mib=m["swap_used"] >> 20)
+                    for p in psutil.process_iter(["pid", "name"]):
+                        if (p.info.get("name") or "").startswith("llama-server"):
+                            try:
+                                p.kill()
+                            except Exception:  # noqa: BLE001
+                                pass
                 self.bump("sys_used", m["used"]); self.bump("avail_min", m["avail"], min); self.bump("swap_used", m["swap_used"])
                 g = gtt()
                 gt = sum(v.get("mem_info_gtt_used", 0) for v in g.values()); vr = sum(v.get("mem_info_vram_used", 0) for v in g.values())
@@ -709,6 +726,63 @@ def swap_llama_bin(home, which):
     return {"exe": hits[0], "libdir": str(libdir), "src": str(src), "copied": n, "version": ver}
 
 
+PARITY_PROMPTS = ["The three laws of thermodynamics are", "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+                  "Translate to French: The weather is nice today and we are going to the beach."]
+
+
+def bench2(port, key=None):
+    """Two direct llama-server /completion requests: a short prompt, then ~2k tokens; 32 tokens out each. Returns timings."""
+    base = "http://127.0.0.1:%d" % port
+    fill = (HERE / "fill16k.txt").read_text(encoding="utf-8")
+    out = []
+    for label, prompt in (("short", "Hello! Briefly, what is a mixture-of-experts model?"), ("p2k", fill[:9000] + "\n\nSummarize the text above.")):
+        t0 = time.time()
+        try:
+            r = http(base + "/completion", {"prompt": prompt, "n_predict": 32, "temperature": 0, "cache_prompt": False}, token=key, timeout=1800)
+            tm = r.get("timings") or {}
+            out.append({"req": label, "n_prompt": tm.get("prompt_n"), "pp_tps": tm.get("prompt_per_second"), "n_pred": tm.get("predicted_n"),
+                        "tg_tps": tm.get("predicted_per_second"), "draft_n": tm.get("draft_n"), "draft_acc": tm.get("draft_n_accepted"), "wall": round(time.time() - t0, 1)})
+        except Exception as e:  # noqa: BLE001
+            out.append({"req": label, "error": "%s: %s" % (type(e).__name__, str(e)[:300]), "wall": round(time.time() - t0, 1)})
+    for i, q in enumerate(PARITY_PROMPTS):
+        t0 = time.time()
+        try:
+            r = http(base + "/completion", {"prompt": q, "n_predict": 128, "temperature": 0, "top_k": 1, "cache_prompt": False, "id_slot": 0,
+                                            "n_probs": 2, "seed": 1}, token=key, timeout=1800)
+            probs = r.get("completion_probabilities") or []
+            toks = []
+            for pr in probs:
+                top = pr.get("top_logprobs") or pr.get("top_probs") or pr.get("probs") or []
+                toks.append({"id": pr.get("id"), "tok": pr.get("token"), "lp": pr.get("logprob", pr.get("prob")),
+                             "top": [[t.get("id"), t.get("token"), t.get("logprob", t.get("prob"))] for t in top[:2]]})
+            out.append({"req": "parity%d" % i, "content": r.get("content"), "tokens": toks, "tg_tps": (r.get("timings") or {}).get("predicted_per_second"),
+                        "wall": round(time.time() - t0, 1)})
+        except Exception as e:  # noqa: BLE001
+            out.append({"req": "parity%d" % i, "error": "%s: %s" % (type(e).__name__, str(e)[:300])})
+    log("bench2", port, json.dumps([{k: v for k, v in o.items() if k != "tokens"} for o in out])[:800])
+    return out
+
+
+def studio_server_bench(R):
+    """bench2 against the llama-server Studio left running on Vulkan, if any."""
+    import psutil
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        if (p.info.get("name") or "").startswith("llama-server"):
+            a = p.info.get("cmdline") or []
+            if "--port" not in a:
+                continue
+            R["bench_server_argv"] = a
+            key = None
+            if "--api-key-file" in a:
+                try:
+                    key = Path(a[a.index("--api-key-file") + 1]).read_text(encoding="utf-8").strip().splitlines()[0]
+                except Exception:  # noqa: BLE001
+                    key = None
+            R["bench_on_vulkan"] = "Vulkan0" in a and "none" not in a
+            return bench2(int(a[a.index("--port") + 1]), key)
+    return None
+
+
 RAW_TEMPLATE = {}
 
 
@@ -739,12 +813,15 @@ def raw_arm(name, arm, R, home):
     t0 = time.time(); rc = None
     with open(lp, "w", encoding="utf-8") as fh:
         pr = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=A.work)
-        while time.time() - t0 < 300:
+        while time.time() - t0 < 900:
             rc = pr.poll()
             if rc is not None:
                 break
             try:
                 if "server is listening" in lp.read_text(encoding="utf-8", errors="replace"):
+                    if arm.get("bench2") and not R.get("bench_on_vulkan"):
+                        MON.phase = name + ":raw_bench2"
+                        R["bench2_raw"] = bench2(int(argv[argv.index("--port") + 1]))
                     break
             except Exception:  # noqa: BLE001
                 pass
@@ -752,7 +829,8 @@ def raw_arm(name, arm, R, home):
         if rc is None:
             pr.kill(); pr.wait(); rc = "running (stopped by harness)"
     txt = lp.read_text(encoding="utf-8", errors="replace").splitlines()
-    errs = [l[-300:] for l in txt if re.search(r"(?i)(error|abort|failed|cannot|SET_ROWS|pre-allocated|GGML_ASSERT|listening)", l)][:12]
+    errs = [l[-300:] for l in txt if re.search(r"(?i)(error|abort|failed|cannot|SET_ROWS|pre-allocated|GGML_ASSERT|listening|system memory)", l)][:16]
+    R["raw_kv_lines"] = [l[-300:] for l in txt if re.search(r"(?i)(KV buffer|kv_cache|cache_k|cache_v|stream|system memory|cannot be written|host fallback|n_ctx_seq|n_ctx_slot|n_ctx  |slot .*n_ctx)", l)][:40]
     R["raw"] = {"rc": rc, "s": round(time.time() - t0), "argv": argv, "first_errors": errs, "log": lp.name}
     log("raw", name, "rc", rc, errs[:3])
 
@@ -835,7 +913,10 @@ def run_arms(home, env):
             ev("arm_load", arm=name, **{k: v for k, v in R["load"].items() if k != "status"})
             model = status.get("loaded")[0] if status.get("loaded") else REPO
             R["fallback_lines"] = [h for h in scan_errors(home) if re.search(r"(?i)(hard-crashed|retrying|fell back|loaded successfully on CPU|GPU acceleration is disabled|exited with code)", h)][-20:]
-            if status.get("loaded") and arm.get("load_only"):
+            if status.get("loaded") and arm.get("bench2"):
+                MON.phase = name + ":bench2"
+                R["bench2_studio"] = studio_server_bench(R)
+            elif status.get("loaded") and arm.get("load_only"):
                 R["note"] = "load_only arm: chats skipped"
             elif status.get("loaded"):
                 MON.phase = name + ":p16k"
@@ -867,9 +948,16 @@ def run_arms(home, env):
         R["phase_peak"] = {ph: {k: round(v / 2**30, 2) for k, v in d.items()} for ph, d in MON.phase_peak.items() if ph.startswith(name + ":")}
         R["log_hits"] = [h for h in scan_errors(home) if True][-300:]
         R["crashed"] = any(sp.get("gone") and sp.get("phase", "").startswith(name) for sp in R["spawns"])
+        kv = []
+        for lf in sorted(glob.glob(str(home / "logs" / "llama-server" / "*.log")), key=os.path.getmtime):
+            if os.path.getmtime(lf) >= t_arm - 5:
+                for l in Path(lf).read_text(encoding="utf-8", errors="replace").splitlines():
+                    if re.search(r"(?i)(KV buffer|llama_kv_cache|cannot be written|system memory|host fallback|SET_ROWS|pre-allocated|exited|abort|offloaded [0-9]+/|n_ctx_seq|n_ctx_slot|new slot)", l):
+                        kv.append("%s: %s" % (Path(lf).name[-40:], l[-260:]))
+        R["studio_kv_lines"] = kv[:80]
         save()
         stop_studio(st)
-        if arm.get("load_only"):
+        if arm.get("load_only") or arm.get("bench2"):
             try:
                 raw_arm(name, arm, R, home)
             except Exception as e:  # noqa: BLE001
