@@ -1,0 +1,106 @@
+name: AMD DevLab 22934 bench default vs ROCm 10.1
+
+on:
+  push:
+    branches: [amd-devlab-jq-22934-bench]
+
+permissions: {}
+
+env:
+  HEAD_SHA: d2b1bc42e73fb3ca78b85c80d39e59c1a2743111
+
+jobs:
+  amd:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 100
+    steps:
+      - name: Hardware
+        timeout-minutes: 3
+        run: |
+          hostname; uname -r; free -h | head -2
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx' | head -6 || true
+
+      - name: Checkout head and write helpers
+        timeout-minutes: 5
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"/{tmp,cache,hf}
+          echo "W=$W" >> "$GITHUB_ENV"
+          git init -q "$W/src"
+          git -C "$W/src" fetch -q --depth 1 https://github.com/unslothai/unsloth refs/pull/22934/head
+          git -C "$W/src" checkout -q FETCH_HEAD
+          [ "$(git -C "$W/src" rev-parse HEAD)" = "$HEAD_SHA" ] || { echo "PR head moved past $HEAD_SHA"; exit 1; }
+          cat > "$W/micro.py" <<'EOF'
+          import json, statistics, sys, torch
+          F = torch.nn.functional
+          def timed(fn, warm=10, n=30):
+              for _ in range(warm): fn()
+              torch.cuda.synchronize(); ts = []
+              for _ in range(n):
+                  a = torch.cuda.Event(enable_timing=True); b = torch.cuda.Event(enable_timing=True)
+                  a.record(); fn(); b.record(); torch.cuda.synchronize(); ts.append(a.elapsed_time(b))
+              return statistics.median(ts)
+          out = {"torch": torch.__version__, "hip": torch.version.hip}
+          for name, shape in (("sdpa_1x16x4096x128", (1, 16, 4096, 128)), ("sdpa_4x8x2048x128", (4, 8, 2048, 128))):
+              q, k, v = (torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+              def step():
+                  o = F.scaled_dot_product_attention(q, k, v, is_causal=True); o.sum().backward()
+              out[name + "_fwdbwd_ms"] = round(timed(step), 3)
+          a = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16); b = torch.randn_like(a)
+          ms = timed(lambda: a @ b)
+          out["matmul_bf16_8192_tflops"] = round(2 * 8192**3 / (ms / 1e3) / 1e12, 2)
+          print("MICRO " + json.dumps(out))
+          EOF
+          cat > "$W/lora.py" <<'EOF'
+          import json, statistics, sys, time
+          four = sys.argv[1] == "4bit"
+          from unsloth import FastLanguageModel
+          import torch
+          model, tok = FastLanguageModel.from_pretrained("unsloth/Qwen3-0.6B", max_seq_length=1024, load_in_4bit=four, dtype=torch.bfloat16)
+          model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=16, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"], use_gradient_checkpointing="unsloth", random_state=0)
+          opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4)
+          g = torch.Generator().manual_seed(0)
+          ids = torch.randint(100, 20000, (2, 1024), generator=g).cuda()
+          ts, losses = [], []
+          model.train()
+          for i in range(25):
+              torch.cuda.synchronize(); t = time.time()
+              loss = model(input_ids=ids, labels=ids).loss; loss.backward(); opt.step(); opt.zero_grad(set_to_none=True)
+              torch.cuda.synchronize(); ts.append(1e3 * (time.time() - t)); losses.append(loss.item())
+          print("LORA " + json.dumps({"mode": sys.argv[1], "torch": torch.__version__, "step_ms_median": round(statistics.median(ts[5:]), 1),
+                                      "loss_first": round(losses[0], 4), "loss_last": round(losses[-1], 4), "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}))
+          EOF
+          cat > "$W/round.sh" <<'EOF'
+          set +e
+          label=$1; val=$2
+          export HOME="$W/home" UNSLOTH_STUDIO_HOME="$W/studio" TMPDIR="$W/tmp" UV_CACHE_DIR="$W/cache/uv" HF_HOME="$W/hf"
+          export UNSLOTH_SKIP_AUTOSTART=1 UNSLOTH_INSTALL_NO_ROLLBACK=1 UNSLOTH_ROCM_TORCH="$val"
+          mkdir -p "$HOME" "$UNSLOTH_STUDIO_HOME"
+          cd "$W/src"; t0=$(date +%s)
+          bash install.sh --local > "$W/$label.install.log" 2>&1 < /dev/null; rc=$?
+          echo "== $label UNSLOTH_ROCM_TORCH=$val install exit=$rc seconds=$(( $(date +%s)-t0 ))"
+          grep -E 'UNSLOTH_ROCM_TORCH|Keeping AMD|UNSLOTH_TORCH_EXTRA' "$W/$label.install.log" | head -5
+          PY="$UNSLOTH_STUDIO_HOME/unsloth_studio/bin/python"
+          for r in 1 2; do "$PY" -I "$W/micro.py" 2>&1 | grep -E '^MICRO|Error' | sed "s/^/$label r$r /"; done
+          "$PY" "$W/lora.py" 16bit > "$W/$label.l16.log" 2>&1; grep -E '^LORA' "$W/$label.l16.log" | sed "s/^/$label /" || tail -15 "$W/$label.l16.log"
+          "$PY" "$W/lora.py" 4bit > "$W/$label.l4.log" 2>&1; grep -E '^LORA' "$W/$label.l4.log" | sed "s/^/$label /" || tail -15 "$W/$label.l4.log"
+          EOF
+
+      - name: "A1 opt-in ROCm 10.1"
+        timeout-minutes: 25
+        run: bash "$W/round.sh" A1-rocm10.1 rocm10.1 | tee -a "$W/results.txt"
+      - name: "B1 default"
+        if: always()
+        timeout-minutes: 20
+        run: bash "$W/round.sh" B1-default default | tee -a "$W/results.txt"
+      - name: "A2 opt-in ROCm 10.1"
+        if: always()
+        timeout-minutes: 20
+        run: bash "$W/round.sh" A2-rocm10.1 rocm10.1 | tee -a "$W/results.txt"
+      - name: "B2 default"
+        if: always()
+        timeout-minutes: 20
+        run: bash "$W/round.sh" B2-default default | tee -a "$W/results.txt"
+      - name: Summary
+        if: always()
+        timeout-minutes: 1
+        run: grep -E 'MICRO|LORA|install exit' "$W/results.txt" || echo "no results"
