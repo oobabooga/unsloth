@@ -34,6 +34,17 @@ fatal = sr.SsmKernels(causal_conv1d=True, mamba_ssm=True, mamba_ssm_required=Tru
     probe="unsloth/NVIDIA-Nemotron-3-Nano-4B", model_types=frozenset({"nemotron_h"}),
     mamba_ssm_fatal=True, remote_code_used=True)
 out["native_triton_route"] = bool(sr.mamba2_runs_on_triton(native))
+try:
+    import transformers
+    out["transformers"] = transformers.__version__
+except Exception as e:
+    out["transformers"] = repr(e)
+for fn in ("_transformers_resolves_kernels_per_function", "_zoo_has_mamba2_triton_drop_ins", "_mamba_ssm_floor_reason"):
+    try:
+        out[fn] = getattr(sr, fn)()
+    except Exception as e:
+        out[fn] = repr(e)
+out["cc_on_path"] = shutil.which("cc") or shutil.which("gcc")
 route = bool(sr.mamba2_runs_on_triton(fatal))
 out["fatal_triton_route"] = route
 try:
@@ -43,6 +54,16 @@ try:
 except Exception as e:
     out["fatal_load"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
 out["messages"] = msgs
+if not out["fatal_load"].get("ok") and out["native_triton_route"]:
+    msgs2 = []
+    try:
+        inst = sr.ensure_ssm_runtime(native.probe, status_cb=lambda m, *a, **k: msgs2.append(str(m)),
+            wants_causal_conv1d=True, is_ssm=True, mamba_ssm_required=True, mamba_ssm_fatal=False,
+            mamba2_triton=True)
+        out["native_load"] = {"ok": True, "installed": list(inst)}
+    except Exception as e:
+        out["native_load"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    out["native_messages"] = msgs2
 print("PROBE_JSON " + json.dumps(out))
 '''
 
@@ -93,10 +114,32 @@ print("PROBE_JSON " + json.dumps(out))
 '''
 
 
-def _clean_env() -> dict:
+def _clean_env(farm_root: Path) -> dict:
+    """PATH without hipcc: a directory holding hipcc (ROCm images also link it into /usr/bin) is replaced by
+    a symlink farm of everything else in it, so gcc / cc stay reachable for Triton's launcher build."""
     env = dict(os.environ)
-    keep = [d for d in env.get("PATH", "").split(os.pathsep)
-            if d and not os.path.exists(os.path.join(d, "hipcc"))]
+    names = {"hipcc" + e for e in ("", ".exe", ".bat", ".cmd")}
+    keep = []
+    for i, d in enumerate(env.get("PATH", "").split(os.pathsep)):
+        if not d:
+            continue
+        if not any(os.path.exists(os.path.join(d, n)) for n in names):
+            keep.append(d)
+            continue
+        farm = farm_root / f"p{i}"
+        farm.mkdir(parents=True, exist_ok=True)
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            entries = []
+        for e in entries:
+            if e in names:
+                continue
+            try:
+                os.symlink(os.path.join(d, e), farm / e)
+            except OSError:
+                pass
+        keep.append(str(farm))
     env["PATH"] = os.pathsep.join(keep)
     for k in ("HIPCC", "ROCM_PATH", "HIP_PATH"):
         env.pop(k, None)
@@ -131,7 +174,8 @@ def main() -> None:
     ap.add_argument("--subdir", default="studio/backend")
     a = ap.parse_args()
     backend = str((a.checkout / a.subdir).resolve())
-    env = _clean_env()
+    import tempfile
+    env = _clean_env(Path(tempfile.mkdtemp(prefix="nohipcc_")))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (backend, env.get("PYTHONPATH", "")) if p)
     obs = {"state": a.state, "hipcc_originally_on_path": shutil.which("hipcc"),
            "python": sys.executable}
