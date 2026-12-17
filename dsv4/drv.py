@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""dsv4 crash matrix driver (AMD CI gfx1151, Linux or Windows): DeepSeek-V4.1-Flash-1214 GGUF through Unsloth Studio's real launch.
+
+preflight (disk, RAM, swap, GTT, host model caches) -> anonymous HF download (pinned snapshot, sizes checked) in parallel with the
+official Studio installer (unsloth.ai/install.sh | install.ps1, own UNSLOTH_STUDIO_HOME) -> Studio up -> /api/inference/load with UI
+defaults -> 3-turn chat, ~16K-token prompt, ~5 min decode, all through Studio's /v1/chat/completions. A monitor thread samples
+memory (system, swap, GTT/VRAM, llama-server RSS) and records every llama-server spawn (argv) and exit. Writes only under --work.
+No token or secret is used or sent.
+"""
+import argparse, glob, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
+from pathlib import Path
+
+WIN = os.name == "nt"
+REPO = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+SHA = "d84dcdef7b153330554f89c54070152486b12b8f"
+HERE = Path(__file__).resolve().parent
+T0 = time.time()
+FILES = json.loads((HERE / "files.json").read_text(encoding="utf-8"))
+for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+    os.environ.pop(k, None)
+
+A = None; O = None; RES = {"events": [], "notes": []}; LOGF = None
+LOCK = threading.Lock()
+
+
+def log(*a):
+    s = "[%s +%ds] %s" % (time.strftime("%H:%M:%S"), int(time.time() - T0), " ".join(str(x) for x in a))
+    print(s, flush=True)
+    if LOGF:
+        LOGF.write(s + "\n"); LOGF.flush()
+
+
+def save():
+    with LOCK:
+        (O / "result.json").write_text(json.dumps(RES, indent=1, default=str), encoding="utf-8")
+
+
+def ev(kind, **kw):
+    e = {"t": round(time.time() - T0, 1), "kind": kind, **kw}
+    with LOCK:
+        RES["events"].append(e)
+    log("EVENT", kind, json.dumps(kw, default=str)[:600])
+    save()
+
+
+def run(cmd, timeout=600, **kw):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:  # noqa: BLE001
+        return -1, "%s: %s" % (type(e).__name__, e)
+
+
+# ------------------------------------------------------------------ host facts
+def gtt():
+    out = {}
+    for d in glob.glob("/sys/class/drm/card*/device"):
+        for k in ("mem_info_gtt_total", "mem_info_gtt_used", "mem_info_vram_total", "mem_info_vram_used", "mem_info_vis_vram_used"):
+            try:
+                out.setdefault(os.path.basename(os.path.dirname(d)), {})[k] = int(open(os.path.join(d, k)).read().strip())
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def meminfo():
+    import psutil
+    vm = psutil.virtual_memory(); sw = psutil.swap_memory()
+    return {"total": vm.total, "avail": vm.available, "used": vm.total - vm.available, "swap_total": sw.total, "swap_used": sw.used}
+
+
+def preflight():
+    import psutil
+    P = {"runner": os.environ.get("RUNNER_NAME"), "os": sys.platform, "cpus": os.cpu_count(), "mem": meminfo(), "gtt": gtt(), "disks": {}}
+    cands = set()
+    for p in psutil.disk_partitions(all=False):
+        cands.add(p.mountpoint)
+    for v in ("RUNNER_TEMP", "AMD_CI_WORK", "AMD_CI_CACHE_ROOT", "HOME", "USERPROFILE", "LOCALAPPDATA", "RUNNER_TOOL_CACHE"):
+        if os.environ.get(v):
+            cands.add(os.environ[v])
+    for c in ("/mnt/scratch", "/var/tmp", "/tmp", "/data", "/mnt"):
+        cands.add(c)
+    for c in sorted(cands):
+        try:
+            du = shutil.disk_usage(c)
+            w = os.access(c, os.W_OK)
+            P["disks"][c] = {"total_gb": round(du.total / 1e9, 1), "free_gb": round(du.free / 1e9, 1), "writable": w}
+        except Exception:  # noqa: BLE001
+            pass
+    if not WIN:
+        P["df"] = run(["df", "-h"])[1][-4000:]
+        P["swapon"] = run(["bash", "-c", "cat /proc/swaps; cat /proc/meminfo | head -20; cat /sys/module/amdgpu/parameters/gttsize 2>/dev/null; "
+                                         "cat /sys/module/ttm/parameters/pages_limit 2>/dev/null; uname -a"])[1][-3000:]
+        P["rocminfo"] = run(["bash", "-c", "(command -v rocminfo || echo /opt/rocm/bin/rocminfo) | xargs -I{} sh -c '{} 2>&1' | grep -m6 -E 'Marketing Name|gfx1151|Size:'"])[1][-1500:]
+    else:
+        P["gpu_wmi"] = run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select Name,DriverVersion,AdapterRAM | Format-List | Out-String; "
+                                                                  "Get-CimInstance Win32_PageFileUsage | Format-List | Out-String"])[1][-2500:]
+    # host model caches: any DeepSeek-V4 GGUF already on this machine?
+    hits = []
+    roots = [os.environ.get("AMD_CI_CACHE_ROOT"), "/mnt/scratch", os.path.expanduser("~/.cache/huggingface"), os.environ.get("LOCALAPPDATA")]
+    for r in [x for x in roots if x and os.path.isdir(x)]:
+        for dp, dn, fn in os.walk(r):
+            if dp.count(os.sep) - r.count(os.sep) > 7:
+                dn[:] = []
+                continue
+            for f in fn:
+                if f.endswith(".gguf") and ("DeepSeek-V4" in f or "dspark" in f):
+                    try:
+                        hits.append([os.path.join(dp, f), os.path.getsize(os.path.join(dp, f))])
+                    except OSError:
+                        pass
+    P["host_dsv4_gguf"] = hits[:50]
+    return P
+
+
+# ------------------------------------------------------------------ monitor
+class Mon(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.stop = False; self.seen = {}; self.peak = {}; self.phase = "init"; self.series = []
+        self.phase_peak = {}
+
+    def bump(self, k, v, mode=max):
+        if v is None:
+            return
+        for d in (self.peak, self.phase_peak.setdefault(self.phase, {})):
+            d[k] = v if k not in d else mode(d[k], v)
+
+    def run(self):
+        import psutil
+        last_series = 0
+        while not self.stop:
+            try:
+                m = meminfo()
+                self.bump("sys_used", m["used"]); self.bump("avail_min", m["avail"], min); self.bump("swap_used", m["swap_used"])
+                g = gtt()
+                gt = sum(v.get("mem_info_gtt_used", 0) for v in g.values()); vr = sum(v.get("mem_info_vram_used", 0) for v in g.values())
+                if g:
+                    self.bump("gtt_used", gt); self.bump("vram_used", vr)
+                rss = 0; alive = []
+                for p in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+                    n = (p.info.get("name") or "").lower()
+                    if n.startswith("llama-server"):
+                        key = (p.info["pid"], p.info.get("create_time"))
+                        alive.append(key)
+                        try:
+                            mi = p.memory_info(); rss += mi.rss
+                            self.bump("llama_rss", mi.rss)
+                            if WIN:
+                                self.bump("llama_private", getattr(mi, "private", 0))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if key not in self.seen:
+                            self.seen[key] = {"argv": p.info.get("cmdline"), "phase": self.phase, "t": round(time.time() - T0, 1)}
+                            ev("llama_spawn", pid=key[0], phase=self.phase, argv=p.info.get("cmdline"))
+                for key in list(self.seen):
+                    if key not in alive and not self.seen[key].get("gone"):
+                        self.seen[key]["gone"] = round(time.time() - T0, 1)
+                        ev("llama_exit", pid=key[0], phase=self.phase)
+                now = time.time()
+                if now - last_series > 15:
+                    last_series = now
+                    self.series.append([round(now - T0), self.phase, m["used"] >> 20, m["avail"] >> 20, m["swap_used"] >> 20, gt >> 20, vr >> 20, rss >> 20])
+            except Exception as e:  # noqa: BLE001
+                log("monitor error", e)
+            time.sleep(2)
+
+
+MON = None
+
+
+# ------------------------------------------------------------------ download
+def dl_worker(models_root, pats):
+    env = dict(os.environ, HF_HOME=str(models_root), HF_HUB_DISABLE_TELEMETRY="1", HF_XET_HIGH_PERFORMANCE="1", HF_XET_CHUNK_CACHE_SIZE_BYTES="0")
+    code = ("import sys,time\nfrom huggingface_hub import snapshot_download\nt=time.time()\n"
+            "p=snapshot_download(%r, revision='main', allow_patterns=%r, max_workers=16)\nprint('SNAP', p, round(time.time()-t))\n") % (REPO, pats)
+    t0 = time.time()
+    lp = O / "download.log"
+    with open(lp, "a", encoding="utf-8") as fh:
+        rc = subprocess.run([sys.executable, "-c", code], env=env, stdout=fh, stderr=subprocess.STDOUT, timeout=A.dl_timeout * 60).returncode
+    txt = lp.read_text(encoding="utf-8", errors="replace")
+    m = re.findall(r"SNAP (\S+) (\d+)", txt)
+    return rc, (m[-1][0] if m else None), time.time() - t0
+
+
+def du_tree(p):
+    n = 0
+    for dp, _, fn in os.walk(p):
+        for f in fn:
+            try:
+                n += os.stat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+# ------------------------------------------------------------------ Studio
+def http(url, payload=None, token=None, timeout=600):
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    d = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=d, headers=h, method="POST" if d is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def install_studio(home):
+    env = dict(os.environ, UNSLOTH_STUDIO_HOME=str(home), UNSLOTH_SKIP_AUTOSTART="1", UNSLOTH_NONINTERACTIVE="1", CI="1")
+    env.pop("VIRTUAL_ENV", None)
+    t0 = time.time(); lp = O / "studio_install.log"
+    if WIN:
+        sp = Path(A.work) / "install.ps1"
+        urllib.request.urlretrieve("https://unsloth.ai/install.ps1", sp)
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(sp), "--skip-autostart"]
+    else:
+        sp = Path(A.work) / "install.sh"
+        urllib.request.urlretrieve("https://unsloth.ai/install.sh", sp)
+        cmd = ["sh", str(sp)]
+    with open(lp, "w", encoding="utf-8") as fh:
+        try:
+            rc = subprocess.run(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=3600, cwd=A.work).returncode
+        except subprocess.TimeoutExpired:
+            rc = "timeout"
+    txt = lp.read_text(encoding="utf-8", errors="replace")
+    keep = [l[-300:] for l in txt.splitlines() if re.search(r"(?i)(llama|prebuilt|app-b\d|rocm|hip|gfx|torch|vulkan|unsloth==|version|error|fail)", l)]
+    RES["install"] = {"rc": rc, "s": round(time.time() - t0), "lines": keep[-80:]}
+    log("studio install rc", rc, "in %.0fs" % (time.time() - t0))
+    save()
+    return rc
+
+
+def unsloth_exe(home):
+    pats = ["**/Scripts/unsloth.exe", "**/bin/unsloth.exe"] if WIN else ["bin/unsloth", "**/bin/unsloth"]
+    for p in pats:
+        h = sorted(glob.glob(str(home / p), recursive=True), key=len)
+        if h:
+            return h[0]
+    w = shutil.which("unsloth")
+    return w
+
+
+class Studio:
+    def __init__(self, home, env):
+        self.home = home; self.env = env; self.token = None; self.proc = None
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
+        self.base = "http://127.0.0.1:%d" % self.port
+        self.logp = O / "studio_server.log"
+
+    def up(self):
+        exe = unsloth_exe(self.home)
+        log("unsloth exe", exe)
+        RES["unsloth_exe"] = exe
+        fh = open(self.logp, "a", encoding="utf-8")
+        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WIN else {"start_new_session": True}
+        self.proc = subprocess.Popen([exe, "studio", "-p", str(self.port), "-H", "127.0.0.1"], env=self.env, stdout=fh, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, cwd=A.work, **kw)
+        dl = time.time() + 1200
+        while time.time() < dl:
+            try:
+                http(self.base + "/api/health", timeout=5); break
+            except Exception:  # noqa: BLE001
+                if self.proc.poll() is not None:
+                    raise RuntimeError("studio exited rc=%s" % self.proc.returncode)
+                time.sleep(3)
+        boot = None
+        for _ in range(120):
+            c = glob.glob(str(self.home / "**" / ".bootstrap_password"), recursive=True)
+            if c and Path(c[0]).read_text(encoding="utf-8").strip():
+                boot = Path(c[0]); break
+            time.sleep(1)
+        bp = boot.read_text(encoding="utf-8").strip()
+        tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": bp})
+        try:
+            tok = http(self.base + "/api/auth/change-password", {"current_password": bp, "new_password": secrets.token_urlsafe(14)}, token=tok["access_token"])
+        except Exception as e:  # noqa: BLE001
+            log("change-password", e)
+        self.token = tok["access_token"]
+        log("studio up", self.base)
+
+    def get(self, p, timeout=120):
+        return http(self.base + p, token=self.token, timeout=timeout)
+
+    def post(self, p, payload, timeout=1800):
+        return http(self.base + p, payload, token=self.token, timeout=timeout)
+
+
+def chat(st, model, msgs, max_tokens, wall, label, extra=None):
+    """Streamed chat through Studio's /v1/chat/completions; stops reading after `wall` s of streaming."""
+    body = {"model": model, "messages": msgs, "max_tokens": max_tokens, "stream": True, **(extra or {})}
+    req = urllib.request.Request(st.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + st.token})
+    t0 = time.time(); first = None; n = 0; text = []; reason = []; fin = None; usage = None; err = None
+    try:
+        with urllib.request.urlopen(req, timeout=A.req_timeout) as r:
+            for raw in r:
+                ln = raw.decode("utf-8", errors="replace").strip()
+                if ln.startswith("data:") and ln != "data: [DONE]":
+                    try:
+                        j = json.loads(ln[5:])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if j.get("error"):
+                        err = str(j["error"])[:800]
+                    usage = j.get("usage") or usage
+                    for c in j.get("choices") or []:
+                        d = c.get("delta") or {}
+                        if d.get("content") or d.get("reasoning_content"):
+                            n += 1; first = first or time.time()
+                            (text if d.get("content") else reason).append(d.get("content") or d.get("reasoning_content"))
+                        fin = c.get("finish_reason") or fin
+                elif ln.startswith("event:") or ln.startswith("{"):
+                    if "error" in ln:
+                        err = ln[:800]
+                if first and time.time() - first > wall:
+                    fin = fin or "wall_stop"; break
+    except urllib.error.HTTPError as e:
+        err = "HTTP %s %s" % (e.code, e.read().decode("utf-8", errors="replace")[:800])
+    except Exception as e:  # noqa: BLE001
+        err = "%s: %s" % (type(e).__name__, str(e)[:500])
+    dec = (time.time() - first) if first else 0
+    r = {"label": label, "chunks": n, "ttft_s": round(first - t0, 1) if first else None, "decode_s": round(dec, 1),
+         "chunk_per_s": round(n / dec, 3) if dec > 0 else None, "finish": fin, "usage": usage, "error": err,
+         "content_head": "".join(text)[:400], "reasoning_head": "".join(reason)[:200], "content_full": "".join(text)}
+    ev("chat_done", **{k: v for k, v in r.items() if k != "content_full"})
+    return r
+
+
+def grab_llama_logs(home, tag):
+    lls = sorted(glob.glob(str(home / "**" / "logs" / "**" / "*.log"), recursive=True), key=os.path.getmtime)
+    d = O / ("studio_logs_" + tag); d.mkdir(exist_ok=True)
+    for p in lls[-12:]:
+        try:
+            b = Path(p).read_bytes()
+            (d / Path(p).name).write_bytes(b if len(b) < 40e6 else b[:10_000_000] + b"\n...[cut]...\n" + b[-25_000_000:])
+        except Exception:  # noqa: BLE001
+            pass
+    return lls
+
+
+def scan_errors(home):
+    pats = re.compile(r"(?i)(cublas_handle|hipMalloc|out of memory|ROCm error|CUDA error|HIP error|abort|Exit -?\d|exit code|signal|"
+                      r"GPUs free|manual mode|selected:|--fit|respawn|fit-target|dflash requires|common_fit|layer_inp_dev_alloc|"
+                      r"fused DeepSeek|load-mode|failed|ggml_.*error|segfault|terminate|Traceback|est\. KV|MTP reserve|GGUF size)")
+    hits = []
+    for p in [O / "studio_server.log"] + sorted(glob.glob(str(home / "**" / "logs" / "**" / "*.log"), recursive=True)):
+        try:
+            for ln in Path(p).read_text(encoding="utf-8", errors="replace").splitlines():
+                if pats.search(ln):
+                    hits.append("%s: %s" % (Path(p).name, ln[-500:]))
+        except Exception:  # noqa: BLE001
+            pass
+    return hits
+
+
+def main():
+    global A, O, LOGF, MON
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--quant", required=True)
+    ap.add_argument("--dl-timeout", type=int, default=200, help="minutes")
+    ap.add_argument("--req-timeout", type=int, default=3600)
+    ap.add_argument("--budget-min", type=int, default=330, help="job wall budget")
+    ap.add_argument("--install-first", action="store_true", help="install Studio before the disk gate, then gate with a 6 GB margin")
+    A = ap.parse_args()
+    O = Path(A.work) / "out"; O.mkdir(parents=True, exist_ok=True)
+    LOGF = open(O / "driver.log", "a", encoding="utf-8")
+    RES.update({"quant": A.quant, "repo": REPO, "sha": SHA})
+    P = preflight(); RES["preflight"] = P; save()
+    log("preflight", json.dumps({k: P[k] for k in ("runner", "mem", "gtt", "disks", "host_dsv4_gguf")}, default=str)[:4000])
+    need_files = FILES["common"] + FILES[A.quant]
+    need = sum(s for _, s, _ in need_files)
+    studio_need = 25e9
+    home = Path(A.work) / "studio_home"
+    rc_inst = None
+    if A.install_first:
+        rc_inst = install_studio(home); studio_need = 6e9
+        RES["studio_home_gb"] = round(du_tree(home) / 1e9, 2); log("studio home size GB", RES["studio_home_gb"])
+    cands = [c for c in (os.environ.get("AMD_CI_WORK") or A.work, os.environ.get("AMD_CI_CACHE_ROOT")) if c and os.path.isdir(c) and os.access(c, os.W_OK)]
+    best = max(((c, shutil.disk_usage(c).free / 1e9) for c in cands), key=lambda x: x[1])
+    RES["disk_choice"] = {"path": best[0], "free_gb": round(best[1], 1), "need_gb": round((need + studio_need) / 1e9, 1), "candidates": cands}
+    log("disk choice", RES["disk_choice"])
+    if best[1] * 1e9 < need + studio_need:
+        RES["verdict"] = "NO_FIT_DISK"
+        RES["notes"].append("largest writable job filesystem %s has %.1f GB free; %s needs %.1f GB (model+drafter+mmproj) + 25 GB Studio" %
+                            (best[0], best[1], A.quant, need / 1e9))
+        ev("no_fit_disk", **RES["disk_choice"]); save(); return 0
+    models_root = Path(best[0]) / "dsv4_models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    (Path(A.work) / "out" / "models_root.txt").write_text(str(models_root), encoding="utf-8")
+    RES["models_root"] = str(models_root)
+    MON = Mon(); MON.start()
+    MON.phase = "download+install"
+    pats = [f for f, _, _ in need_files]
+    res = {}
+    th = threading.Thread(target=lambda: res.__setitem__("dl", dl_worker(models_root, pats)))
+    th.start()
+    # watch download progress
+    if rc_inst is None:
+        rc_inst = install_studio(home)
+        RES["studio_home_gb"] = round(du_tree(home) / 1e9, 2); log("studio home size GB", RES["studio_home_gb"])
+    while th.is_alive():
+        th.join(60)
+        got = du_tree(models_root)
+        log("download progress %.1f / %.1f GB" % (got / 1e9, need / 1e9))
+    rc, snap, dls = res["dl"]
+    RES["download"] = {"rc": rc, "snapshot": snap, "s": round(dls), "gbps": round(need / 1e9 / max(dls, 1), 3)}
+    log("download", RES["download"])
+    if rc != 0 or not snap:
+        RES["verdict"] = "DOWNLOAD_FAILED"; save()
+        log((O / "download.log").read_text(encoding="utf-8", errors="replace")[-3000:]); return 0
+    snap_sha = Path(snap).name
+    sizes = {}
+    for f, s, _ in need_files:
+        p = Path(snap) / f
+        sizes[f] = [os.path.getsize(p) if p.exists() else None, s]
+    RES["download"]["snapshot_sha_ok"] = snap_sha == SHA
+    RES["download"]["sizes_ok"] = all(a == b for a, b in sizes.values())
+    RES["download"]["sizes"] = sizes
+    log("snapshot", snap_sha, "sha ok", snap_sha == SHA, "sizes ok", RES["download"]["sizes_ok"])
+    if rc_inst != 0:
+        RES["verdict"] = "INSTALL_FAILED"; save()
+        log("\n".join(Path(O / "studio_install.log").read_text(encoding="utf-8", errors="replace").splitlines()[-60:])); return 0
+    env = dict(os.environ, UNSLOTH_STUDIO_HOME=str(home), HF_HOME=str(models_root), HF_HUB_DISABLE_TELEMETRY="1")
+    env.pop("VIRTUAL_ENV", None)
+    st = Studio(home, env)
+    MON.phase = "studio_up"
+    st.up()
+    try:
+        RES["studio_hw"] = {}
+        for p in ("/api/system", "/api/system/hardware", "/api/inference/status", "/api/settings/vram-budget"):
+            try:
+                RES["studio_hw"][p] = st.get(p)
+            except Exception as e:  # noqa: BLE001
+                RES["studio_hw"][p] = "ERR %s" % e
+    except Exception:  # noqa: BLE001
+        pass
+    save()
+    MON.phase = "load"
+    payload = {"model_path": REPO, "gguf_variant": A.quant}
+    t0 = time.time(); reply = None
+    try:
+        reply = st.post("/api/inference/load", payload, timeout=A.req_timeout * 2)
+    except urllib.error.HTTPError as e:
+        reply = {"error": "HTTP %s %s" % (e.code, e.read().decode("utf-8", errors="replace")[:1500])}
+    except Exception as e:  # noqa: BLE001
+        reply = {"error": "%s: %s" % (type(e).__name__, e)}
+    status = {}
+    for _ in range(600):
+        try:
+            status = st.get("/api/inference/status")
+        except Exception:  # noqa: BLE001
+            status = {}
+        if status.get("loaded") or not status.get("loading"):
+            break
+        time.sleep(5)
+    RES["load"] = {"s": round(time.time() - t0), "reply": reply, "status": status}
+    ev("load_done", s=round(time.time() - t0), error=(reply or {}).get("error") or (reply or {}).get("detail"), loaded=status.get("loaded"))
+    model = status.get("loaded")[0] if isinstance(status.get("loaded"), list) and status.get("loaded") else REPO
+    if status.get("loaded"):
+        MON.phase = "chat3"
+        msgs = []; turns = []
+        for i, q in enumerate(["Hi! In two sentences, what is a mixture-of-experts language model?",
+                               "Give me three concrete pros and three cons of running one on a 128 GB unified-memory laptop.",
+                               "Now summarize our conversation so far in one short paragraph."]):
+            msgs.append({"role": "user", "content": q})
+            r = chat(st, model, msgs, 768, 900, "turn%d" % (i + 1))
+            turns.append({k: v for k, v in r.items() if k != "content_full"})
+            msgs.append({"role": "assistant", "content": r["content_full"] or "(no answer)"})
+            if r["error"]:
+                break
+        RES["chat3"] = turns; save()
+        MON.phase = "prompt16k"
+        fill = (HERE / "fill16k.txt").read_text(encoding="utf-8")
+        RES["p16k"] = chat(st, model, [{"role": "user", "content": fill + "\n\nSummarize the text above in detail, section by section."}], 1024, 900, "p16k")
+        RES["p16k"].pop("content_full", None); save()
+        MON.phase = "decode5min"
+        dec = []; tot = 0.0
+        while tot < 300 and (time.time() - T0) < (A.budget_min - 25) * 60:
+            r = chat(st, model, [{"role": "user", "content": "Write a very long, detailed technical essay (at least 6000 words) on the history of numerical "
+                                                             "linear algebra, with many sections, examples and equations."}],
+                     16384, 300 - tot, "decode%d" % len(dec))
+            r.pop("content_full", None); dec.append(r); tot += r["decode_s"] or 0
+            if r["error"] or not r["chunks"]:
+                break
+        RES["decode"] = dec; save()
+        try:
+            RES["status_after"] = st.get("/api/inference/status")
+        except Exception as e:  # noqa: BLE001
+            RES["status_after"] = "ERR %s" % e
+    MON.phase = "done"
+    time.sleep(5)
+    RES["spawns"] = [{"pid": k[0], **v} for k, v in MON.seen.items()]
+    RES["peak"] = {k: (round(v / 2**30, 2)) for k, v in MON.peak.items()}
+    RES["phase_peak"] = {ph: {k: round(v / 2**30, 2) for k, v in d.items()} for ph, d in MON.phase_peak.items()}
+    RES["mem_series_cols"] = ["t", "phase", "sys_used_mib", "avail_mib", "swap_used_mib", "gtt_used_mib", "vram_used_mib", "llama_rss_mib"]
+    RES["mem_series"] = MON.series
+    RES["log_hits"] = scan_errors(home)[-400:]
+    RES["llama_logs"] = grab_llama_logs(home, A.quant)
+    crashed = any(v.get("gone") and v.get("phase") not in ("done",) for v in MON.seen.values()) or \
+        any(re.search(r"(?i)(cublas_handle|out of memory|ROCm error|abort)", h) for h in RES["log_hits"])
+    RES["verdict"] = "CRASH" if crashed else ("CLEAN" if status.get("loaded") and not any(
+        (t or {}).get("error") for t in (RES.get("chat3") or []) + [RES.get("p16k") or {}] + (RES.get("decode") or [])) else "LOAD_OR_CHAT_FAILED")
+    log("VERDICT", RES["verdict"], "peak GiB", RES["peak"])
+    save()
+    try:
+        st.post("/api/inference/unload", {"model_path": model}, timeout=300)
+    except Exception:  # noqa: BLE001
+        pass
+    MON.stop = True
+    try:
+        if WIN:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(st.proc.pid)], capture_output=True)
+        else:
+            os.killpg(st.proc.pid, 9)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        RES["fatal"] = traceback.format_exc()
+        log("FATAL", traceback.format_exc())
+        if MON:
+            RES["peak"] = {k: round(v / 2**30, 2) for k, v in MON.peak.items()}
+            RES["spawns"] = [{"pid": k[0], **v} for k, v in MON.seen.items()]
+            RES["mem_series"] = MON.series
+        save()
+        sys.exit(0)
