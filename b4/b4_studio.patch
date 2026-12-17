@@ -1,0 +1,608 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 0424c5406..ccff0fd37 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -10179,9 +10179,61 @@ _RESIDENT_MOE_UBATCH_CTX_FLOOR = 262144
+ # Pass-through flags and env twins that size the context: the user chose it, so the shrink leaves it alone.
+ _CTX_OVERRIDE_FLAGS = frozenset({"-c", "--ctx-size", "-fitc", "--fit-ctx", "--kv-unified-per-slot"})
+ _CTX_OVERRIDE_ENVS = ("LLAMA_ARG_CTX_SIZE", "LLAMA_ARG_FIT_CTX", "LLAMA_ARG_KV_UNIFIED_PER_SLOT")
++
++# LLAMA_QSA_POOL_RESERVE_UNSHARED=1 (unslothai/llama.cpp opt-in): libllama reserves a unified cache's QSA pool list
++# once (cache cells / ratio) instead of once per slot. Priced only when it is set in Studio's own environment, which
++# every llama-server child inherits, and the bundled libllama reads it; otherwise the per-slot price stays.
++_QSA_POOL_RESERVE_UNSHARED_ENV = "LLAMA_QSA_POOL_RESERVE_UNSHARED"
++
++
++def _qsa_pool_reserve_unshared(binary: Optional[str] = None) -> bool:
++    """Whether the launch's QSA pool reserve covers one sequence: the opt-in is on and libllama carries it."""
++    if str(os.environ.get(_QSA_POOL_RESERVE_UNSHARED_ENV) or "").strip() != "1":
++        return False
++    try:
++        binary = binary or LlamaCppBackend._find_llama_server_binary()
++        return bool(binary) and _lib_reads_env(
++            _llama_lib_dir(binary), _LLAMA_LIB_GLOBS, _QSA_POOL_RESERVE_UNSHARED_ENV
++        )
++    except Exception:
++        return False
++
++
+ # "on" = raise without the headroom gate, "off" = never raise, else auto.
+ _INKLING_UBATCH_ENV = "UNSLOTH_INKLING_UBATCH"
+ _QWEN4_UBATCH_ENV = "UNSLOTH_QWEN4_UBATCH"
++# Opt-in: the priced resident raise also on Vulkan and on an AMD APU (Strix Halo: Studio's Vulkan
++# default, skipped by the discrete-GPU gate). Unset keeps today's plan: both stay at 512 unless the
++# per-arch switch is "on".
++_RESIDENT_UBATCH_VK_UMA_ENV = "UNSLOTH_RESIDENT_UBATCH_VK_UMA"
++
++
++def _resident_ubatch_vk_uma(env: Optional[Mapping[str, str]] = None) -> bool:
++    """True only for an explicit on value of UNSLOTH_RESIDENT_UBATCH_VK_UMA."""
++    raw = str((os.environ if env is None else env).get(_RESIDENT_UBATCH_VK_UMA_ENV) or "")
++    return raw.strip().lower() in _MOE_SWITCH_ON
++
++
++# Vulkan holds a tensor in one buffer: RADV caps maxBufferSize / maxMemoryAllocationSize at 0xfffffffc and
++# maxStorageBufferRange at 0xffffffff (AMD Windows the same 4 GiB class), and ggml_backend_vk_device_supports_op
++# refuses an op whose tensor passes them. The cell-wide f16 KQ mask is context x micro-batch x 2 bytes, so
++# 1M cells at ub 2048 is exactly 4 GiB: that attention would leave the GPU (or the buffer would not allocate).
++_VK_MAX_TENSOR_BYTES = 0xFFFFFFFC
++
++
++def _vk_kq_mask_fits(n_ctx: int, n_ubatch: int) -> bool:
++    """Whether the cell-wide f16 KQ mask of n_ctx cells x n_ubatch rows fits one Vulkan buffer."""
++    return int(n_ctx) * int(n_ubatch) * 2 <= _VK_MAX_TENSOR_BYTES
++
++
++def _resident_ubatch_steps(target: int, current: int) -> list[int]:
++    """Opt-in step-down ladder below a resident target: halve while above the current micro-batch."""
++    steps: list[int] = []
++    ub = int(target) // 2
++    while ub > int(current):
++        steps.append(ub)
++        ub //= 2
++    return steps
+ # Architecture -> (micro-batch, log label, switch) for a MoE with every expert on the GPU.
+ _RESIDENT_MOE_UBATCH = {
+     **{
+@@ -26794,7 +26846,11 @@ class LlamaCppBackend:
+             -(-(6 * ub + 4 * key_len + 4) // ratio) + 4 + self._QSA_CTX_COMPUTE_SLACK_PER_SLOT
+         )
+         # A non-unified cache sizes one stream's pools and stays under this; Studio launches unified.
+-        extra = max(1, int(n_parallel)) * per_slot + self._QSA_CTX_COMPUTE_SLACK_PER_CELL
++        slots = max(1, int(n_parallel))
++        if slots > 1 and _qsa_pool_reserve_unshared():
++            # LLAMA_QSA_POOL_RESERVE_UNSHARED=1: the unified reserve holds the pools of the cache once.
++            slots = 1
++        extra = slots * per_slot + self._QSA_CTX_COMPUTE_SLACK_PER_CELL
+         if not flash_attn:
+             # Not measured: llama.cpp's unfused selection path builds an f32 mask plus a scatter copy.
+             extra += 2 * ub
+@@ -33096,6 +33152,31 @@ class LlamaCppBackend:
+             return False
+         return True
+ 
++    def _amd_apu_for_resident_ubatch(
++        self,
++        gpu_indices: Optional[Iterable[int]],
++        detected_gpus: Optional[Iterable[tuple[int, int]]],
++        shared_gpu_ids: Optional[Iterable[int]] = None,
++    ) -> bool:
++        """An AMD APU with its own reported memory (Strix Halo), for the opt-in resident raise.
++
++        A Vulkan iGPU reporting total 0 (host RAM, priced by the RAM guard) and an integrated CUDA
++        SoC stay out.
++        """
++        detected = list(detected_gpus or ())
++        if not detected or _metal_capable_host():
++            return False
++        on = set(gpu_indices) if gpu_indices else {idx for idx, _free in detected}
++        if not on or on & set(shared_gpu_ids or ()):
++            return False
++        try:
++            return bool(
++                self._amd_apu_wants_unified_memory(gpu_indices)
++            ) and not self._integrated_cuda_unified_memory(gpu_indices)
++        except Exception as e:
++            logger.debug(f"unified-memory probe failed ({e}); not raising the micro-batch")
++            return False
++
+     def _prepare_cpu_fallback_launch(
+         self,
+         binary: Optional[str],
+@@ -40376,6 +40457,8 @@ class LlamaCppBackend:
+                         _res_arch or "", (None, "MoE", None)
+                     )
+                     _res_ub_switch = _moe_switch(_res_env) if _res_env else "off"
++                    # Off (default): the two gates below read exactly as before.
++                    _res_vk_uma = _resident_ubatch_vk_uma()
+                     _res_resident = bool(
+                         gpus
+                         and not use_fit
+@@ -40388,9 +40471,28 @@ class LlamaCppBackend:
+                         and _layer_count_keeps_every_layer_on_gpu(
+                             extra_args, os.environ, self.n_layers
+                         )
+-                        and (not is_vulkan_backend or _res_ub_switch == "on")
+-                        and self._discrete_gpu_for_expert_spill(
+-                            gpu_indices, _detected_gpus, _shared_gpu_ids
++                        and (not is_vulkan_backend or _res_ub_switch == "on" or _res_vk_uma)
++                        and (
++                            self._discrete_gpu_for_expert_spill(
++                                gpu_indices, _detected_gpus, _shared_gpu_ids
++                            )
++                            or (
++                                _res_vk_uma
++                                and self._amd_apu_for_resident_ubatch(
++                                    gpu_indices, _detected_gpus, _shared_gpu_ids
++                                )
++                            )
++                        )
++                    )
++                    # Which launches only the opt-in admits: logged once with the raise below.
++                    _res_by_opt_in = bool(
++                        _res_resident
++                        and _res_vk_uma
++                        and (
++                            (is_vulkan_backend and _res_ub_switch != "on")
++                            or not self._discrete_gpu_for_expert_spill(
++                                gpu_indices, _detected_gpus, _shared_gpu_ids
++                            )
+                         )
+                     )
+                     _res_n_batch, _res_n_ubatch = _resident_moe_batch_ubatch(
+@@ -40522,6 +40624,8 @@ class LlamaCppBackend:
+                             _res_grows
+                             and not _res_fits
+                             and _res_ub_switch == "auto"
++                            # The opt-in raise never trades Auto context away.
++                            and not _res_by_opt_in
+                             and not explicit_ctx
+                             # A load that refuses a VRAM-capped context keeps the one that fits.
+                             and not intent.refuse_partial_gpu_fit
+@@ -40573,6 +40677,59 @@ class LlamaCppBackend:
+                                     _res_cost_mib,
+                                     _res_budget_mib,
+                                 ) = _res_fit_at(effective_ctx)
++                        # Opt-in launches never trade context: the largest micro-batch on the halving
++                        # ladder (Qwen4 2048 -> 1024) that fits the planned context, and on Vulkan only
++                        # one whose cell-wide KQ mask still fits one buffer.
++                        if _res_by_opt_in and _res_grows and _res_ub_switch != "on":
++                            _res_target = int(_effective_ubatch or 0)
++                            if is_vulkan_backend and not _vk_kq_mask_fits(effective_ctx, _res_target):
++                                _res_fits = False
++                            for _res_try in (
++                                []
++                                if _res_fits
++                                else _resident_ubatch_steps(
++                                    _res_target, int(_pre_raise[2] or _DEFAULT_LLAMA_N_UBATCH)
++                                )
++                            ):
++                                if is_vulkan_backend and not _vk_kq_mask_fits(
++                                    effective_ctx, _res_try
++                                ):
++                                    continue
++                                n_ubatch = _res_try
++                                _effective_ubatch = _ubatch_for_slots(n_parallel)
++                                _compute_buffer_pipeline = self._estimate_compute_buffer_bytes(
++                                    n_ubatch = _effective_ubatch,
++                                    n_parallel = n_parallel,
++                                    per_device_tensor = False,
++                                ) or (self._TENSOR_PARALLEL_BUFFER_RESERVE_MIB * 1024 * 1024)
++                                _compute_buffer_tensor = self._estimate_compute_buffer_bytes(
++                                    n_ubatch = _effective_ubatch,
++                                    n_parallel = n_parallel,
++                                    per_device_tensor = True,
++                                ) or (self._TENSOR_PARALLEL_BUFFER_RESERVE_MIB * 1024 * 1024)
++                                (
++                                    _res_fits,
++                                    _res_need_mib,
++                                    _res_cost_mib,
++                                    _res_budget_mib,
++                                ) = _res_fit_at(effective_ctx)
++                                if _res_fits:
++                                    logger.info(
++                                        "%s on GPU: --ubatch-size %s does not fit the planned context "
++                                        "%d%s; stepping down to %s.",
++                                        _res_label,
++                                        _res_target,
++                                        effective_ctx,
++                                        " (Vulkan KQ mask)"
++                                        if is_vulkan_backend
++                                        and not _vk_kq_mask_fits(effective_ctx, _res_target)
++                                        else "",
++                                        _res_try,
++                                    )
++                                    break
++                            _res_grows = int(_effective_ubatch or 0) > int(
++                                _pre_raise[2] or _DEFAULT_LLAMA_N_UBATCH
++                            )
+                         if _res_grows and (_res_fits or _res_ub_switch == "on"):
+                             logger.info(
+                                 "%s on GPU: raising --ubatch-size %s -> %s for faster "
+@@ -40582,6 +40739,13 @@ class LlamaCppBackend:
+                                 _effective_ubatch,
+                                 _res_cost_mib,
+                             )
++                            if _res_by_opt_in:
++                                logger.info(
++                                    "%s on GPU: the raise is admitted by %s=1 (%s).",
++                                    _res_label,
++                                    _RESIDENT_UBATCH_VK_UMA_ENV,
++                                    "Vulkan" if is_vulkan_backend else "AMD APU",
++                                )
+                             # A CPU replay hands back the pair as it was (see the spill raise).
+                             self._moe_spill_batch_restore = (_pre_raise[0], _pre_raise[1])
+                         else:
+diff --git a/studio/backend/tests/test_qsa_pool_reserve_unshared.py b/studio/backend/tests/test_qsa_pool_reserve_unshared.py
+new file mode 100644
+index 000000000..615f1e1a0
+--- /dev/null
++++ b/studio/backend/tests/test_qsa_pool_reserve_unshared.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LLAMA_QSA_POOL_RESERVE_UNSHARED=1: libllama reserves a unified cache's Qwen4 QSA pool list once, not once per slot.
++Studio prices the per-slot scorer scratch once only when the switch is set and the bundled libllama reads it."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++import core.inference.llama_cpp as lc  # noqa: E402
++from core.inference.llama_cpp import LlamaCppBackend  # noqa: E402
++
++_ENV = "LLAMA_QSA_POOL_RESERVE_UNSHARED"
++
++
++def _qwen4() -> LlamaCppBackend:
++    backend = LlamaCppBackend.__new__(LlamaCppBackend)
++    backend._architecture = "qwen4exp"
++    backend._indexer_key_length = 128
++    backend._compress_ratios = [0, 0, 0, 4] * 10 + [4]
++    backend._n_layers = 41
++    backend._nextn_predict_layers = 1
++    return backend
++
++
++def _per_slot(ub: int) -> int:
++    return -(-(6 * ub + 4 * 128 + 4) // 4) + 4 + LlamaCppBackend._QSA_CTX_COMPUTE_SLACK_PER_SLOT
++
++
++@pytest.fixture
++def _lib(tmp_path, monkeypatch):
++    binary = tmp_path / "llama-server"
++    binary.write_bytes(b"")
++    monkeypatch.setattr(LlamaCppBackend, "_find_llama_server_binary", staticmethod(lambda **k: str(binary)))
++    monkeypatch.setattr(lc, "_llama_lib_dir", lambda b: tmp_path)
++    return tmp_path
++
++
++@pytest.mark.parametrize("ub", [512, 2048])
++@pytest.mark.parametrize("n_parallel", [1, 4])
++def test_off_is_unchanged(_lib, monkeypatch, ub, n_parallel):
++    (_lib / "libllama.so").write_bytes(b"..." + _ENV.encode() + b"\0...")
++    monkeypatch.delenv(_ENV, raising = False)
++    got = _qwen4()._qsa_compute_bytes_per_cell(ub, n_parallel = n_parallel)
++    assert got == n_parallel * _per_slot(ub) + LlamaCppBackend._QSA_CTX_COMPUTE_SLACK_PER_CELL
++
++
++@pytest.mark.parametrize("ub", [512, 2048])
++def test_on_prices_the_pools_once(_lib, monkeypatch, ub):
++    (_lib / "libllama.so").write_bytes(b"..." + _ENV.encode() + b"\0...")
++    monkeypatch.setenv(_ENV, "1")
++    b = _qwen4()
++    one = b._qsa_compute_bytes_per_cell(ub, n_parallel = 1)
++    assert b._qsa_compute_bytes_per_cell(ub, n_parallel = 4) == one
++    monkeypatch.delenv(_ENV)
++    four = b._qsa_compute_bytes_per_cell(ub, n_parallel = 4)
++    assert four - one == 3 * _per_slot(ub)
++    # 1M cells x 4 slots: the saving the plan can spend (ub 512 ~2.6 GiB, ub 2048 ~9.2 GiB).
++    saved_gib = (four - one) * 1048576 / 1024**3
++    assert (2.5 if ub == 512 else 9.0) < saved_gib < (2.8 if ub == 512 else 9.5)
++
++
++@pytest.mark.parametrize("value", ["0", "", "true", "yes"])
++def test_only_literal_one_engages(_lib, monkeypatch, value):
++    (_lib / "libllama.so").write_bytes(b"..." + _ENV.encode() + b"\0...")
++    monkeypatch.setenv(_ENV, value)
++    assert not lc._qsa_pool_reserve_unshared()
++
++
++def test_a_libllama_without_the_pin_keeps_the_per_slot_price(_lib, monkeypatch):
++    (_lib / "libllama.so").write_bytes(b"...LLAMA_QSA_KPOOL_REUSE\0...")
++    monkeypatch.setenv(_ENV, "1")
++    b = _qwen4()
++    assert b._qsa_compute_bytes_per_cell(512, n_parallel = 4) == 4 * _per_slot(512) + (
++        LlamaCppBackend._QSA_CTX_COMPUTE_SLACK_PER_CELL
++    )
++
++
++def test_no_binary_fails_closed(monkeypatch):
++    monkeypatch.setattr(LlamaCppBackend, "_find_llama_server_binary", staticmethod(lambda **k: None))
++    monkeypatch.setenv(_ENV, "1")
++    assert not lc._qsa_pool_reserve_unshared()
++
++
++def test_non_qsa_models_stay_zero(_lib, monkeypatch):
++    (_lib / "libllama.so").write_bytes(b"..." + _ENV.encode() + b"\0...")
++    monkeypatch.setenv(_ENV, "1")
++    b = _qwen4()
++    b._architecture = "qwen35moe"
++    assert b._qsa_compute_bytes_per_cell(512, n_parallel = 4) == 0
+diff --git a/studio/backend/tests/test_resident_ubatch_vk_uma.py b/studio/backend/tests/test_resident_ubatch_vk_uma.py
+new file mode 100644
+index 000000000..c1c7fa69f
+--- /dev/null
++++ b/studio/backend/tests/test_resident_ubatch_vk_uma.py
+@@ -0,0 +1,265 @@
++"""UNSLOTH_RESIDENT_UBATCH_VK_UMA=1: the priced resident MoE ubatch raise on Vulkan and AMD APUs.
++
++Unset, a Vulkan launch and an AMD APU launch keep 512 exactly as before (the per-arch "on" switch
++still forces Vulkan).
++"""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import test_llama_cpp_placement as placement  # noqa: E402
++from test_inkling_resident_ubatch import (  # noqa: E402
++    _QWEN4_ID,
++    _auto_qwen4,
++    _ctx,
++    _cuda_rows,  # noqa: F401 - fixture
++    _TIGHT,  # 12 GB free, +4 GiB per doubling: the 2048 raise does not fit
++    _inkling_host,  # noqa: F401 - fixture
++    _inkling_launch,
++    _inkling_log,  # noqa: F401 - fixture
++)
++from test_llama_cpp_placement import (  # noqa: E402
++    _discrete_linux_host,  # noqa: F401 - fixture
++    _moe_cache_host,  # noqa: F401 - fixture
++    _ubatch_values,
++)
++import core.inference.llama_cpp as llama_cpp_module  # noqa: E402
++
++_ENV = "UNSLOTH_RESIDENT_UBATCH_VK_UMA"
++
++
++@pytest.fixture
++def _host(monkeypatch, _inkling_host):
++    monkeypatch.delenv(_ENV, raising = False)
++    return monkeypatch
++
++
++def _as(monkeypatch, *, vulkan = False, apu = False):
++    """Make every backend the launch helpers build a Vulkan one and / or an AMD APU."""
++    real = placement._backend
++    force_vulkan = vulkan
++
++    def backend(tmp_path, *, vulkan = False, memory):  # noqa: ARG001 - force_vulkan wins
++        b, gguf = real(tmp_path, vulkan = force_vulkan, memory = memory)
++        if apu:
++            b._amd_apu_wants_unified_memory = lambda *args, **kwargs: True
++        return b, gguf
++
++    monkeypatch.setattr(placement, "_backend", backend)
++
++
++def _qwen4(tmp_path, **kw):
++    return _inkling_launch(tmp_path, arch = "qwen4exp", model_identifier = _QWEN4_ID, **kw)
++
++
++def test_the_switch_parses_like_the_moe_switches():
++    read = llama_cpp_module._resident_ubatch_vk_uma
++    assert llama_cpp_module._RESIDENT_UBATCH_VK_UMA_ENV == _ENV
++    assert read({}) is False
++    for on in ("1", "on", "TRUE", " yes "):
++        assert read({_ENV: on}) is True
++    for off in ("0", "off", "auto", "bogus", ""):
++        assert read({_ENV: off}) is False
++
++
++def test_vulkan_keeps_512_without_the_switch(tmp_path, _host, _inkling_log):
++    _as(_host, vulkan = True)
++    backend, cmd = _qwen4(tmp_path)
++
++    assert _ubatch_values(cmd) == [], cmd
++    assert backend._moe_spill_batch_restore is None
++    assert _inkling_log == []
++
++
++def test_vulkan_takes_the_priced_raise_with_the_switch(tmp_path, _host, _inkling_log):
++    _as(_host, vulkan = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path)
++
++    assert _ubatch_values(cmd) == ["2048"], cmd
++    assert backend._n_ubatch == 2048
++    assert backend._moe_spill_batch_restore == (None, None)
++    assert _inkling_log == [
++        "Qwen4 on GPU: raising --ubatch-size 512 -> 2048 for faster prompt processing "
++        "(+512 MiB compute buffer).",
++        "Qwen4 on GPU: the raise is admitted by UNSLOTH_RESIDENT_UBATCH_VK_UMA=1 (Vulkan).",
++    ], _inkling_log
++
++
++def test_vulkan_with_the_switch_still_prices_the_raise(tmp_path, _host, _inkling_log):
++    """Unlike UNSLOTH_QWEN4_UBATCH=on, the opt-in keeps the headroom gate."""
++    _as(_host, vulkan = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path, **_TIGHT)
++
++    assert _ubatch_values(cmd) == [], cmd
++    assert backend._moe_spill_batch_restore is None
++    assert len(_inkling_log) == 1 and _inkling_log[0].startswith(
++        "Qwen4 on GPU: keeping --ubatch-size 512; 2048"
++    ), _inkling_log
++
++
++def test_vulkan_inkling_takes_1024_with_the_switch(tmp_path, _host):
++    _as(_host, vulkan = True)
++    _host.setenv(_ENV, "on")
++    backend, cmd = _inkling_launch(tmp_path)
++
++    assert _ubatch_values(cmd) == ["1024"], cmd
++    assert backend._n_ubatch == 1024
++
++
++def test_the_per_arch_off_switch_still_wins(tmp_path, _host):
++    _as(_host, vulkan = True)
++    _host.setenv(_ENV, "1")
++    _host.setenv("UNSLOTH_QWEN4_UBATCH", "off")
++    _backend, cmd = _qwen4(tmp_path)
++
++    assert _ubatch_values(cmd) == [], cmd
++
++
++def test_an_amd_apu_keeps_512_without_the_switch(tmp_path, _host, _inkling_log):
++    _as(_host, apu = True)
++    backend, cmd = _qwen4(tmp_path)
++
++    assert _ubatch_values(cmd) == [], cmd
++    assert backend._moe_spill_batch_restore is None
++    assert _inkling_log == []
++
++
++@pytest.mark.parametrize("vulkan, label", [(False, "AMD APU"), (True, "Vulkan")])
++def test_an_amd_apu_takes_the_raise_with_the_switch(tmp_path, _host, _inkling_log, vulkan, label):
++    _as(_host, vulkan = vulkan, apu = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path)
++
++    assert _ubatch_values(cmd) == ["2048"], cmd
++    assert backend._n_ubatch == 2048
++    assert _inkling_log[-1] == (
++        f"Qwen4 on GPU: the raise is admitted by UNSLOTH_RESIDENT_UBATCH_VK_UMA=1 ({label})."
++    ), _inkling_log
++
++
++def test_the_opt_in_never_trades_auto_context(tmp_path, _host, _inkling_log, _cuda_rows):
++    """Where the shipped rule would shrink Auto context for 2048, the opt-in keeps both."""
++    _as(_host, apu = True)
++    (tmp_path / "off").mkdir()
++    _backend, kept = _auto_qwen4(tmp_path / "off")
++    _host.setenv(_ENV, "1")
++    (tmp_path / "on").mkdir()
++    _backend, cmd = _auto_qwen4(tmp_path / "on")
++
++    assert _ubatch_values(kept) == _ubatch_values(cmd) == [], (kept, cmd)
++    assert _ctx(cmd) == _ctx(kept), (_ctx(cmd), _ctx(kept))
++    assert not any("so --ubatch-size 2048 fits" in line for line in _inkling_log), _inkling_log
++
++
++def test_a_discrete_hip_card_is_unchanged_by_the_switch(tmp_path, _host, _inkling_log):
++    """The shipped rule already covers it: same argv, and no opt-in line."""
++    _backend, base = _qwen4(tmp_path)
++    _host.setenv(_ENV, "1")
++    (tmp_path / "b").mkdir()
++    _backend, cmd = _qwen4(tmp_path / "b")
++
++    assert _ubatch_values(base) == _ubatch_values(cmd) == ["2048"], (base, cmd)
++    assert not any("admitted by" in line for line in _inkling_log), _inkling_log
++
++
++def test_the_apu_gate(monkeypatch):
++    backend = llama_cpp_module.LlamaCppBackend()
++    monkeypatch.setattr(llama_cpp_module, "_metal_capable_host", lambda: False)
++    backend._amd_apu_wants_unified_memory = lambda *args, **kwargs: True
++    backend._integrated_cuda_unified_memory = lambda *args, **kwargs: False
++    gate = backend._amd_apu_for_resident_ubatch
++
++    assert gate([0], [(0, 90_000)]) is True
++    assert gate(None, [(0, 90_000)]) is True
++    # Nothing detected, or a Vulkan total-0 iGPU (host RAM as VRAM) chosen.
++    assert gate([0], []) is False
++    assert gate([0], [(0, 90_000)], {0}) is False
++    assert gate(None, [(0, 8_000), (1, 8_000)], {1}) is False
++    backend._integrated_cuda_unified_memory = lambda *args, **kwargs: True
++    assert gate([0], [(0, 90_000)]) is False
++    backend._integrated_cuda_unified_memory = lambda *args, **kwargs: False
++    backend._amd_apu_wants_unified_memory = lambda *args, **kwargs: False
++    assert gate([0], [(0, 90_000)]) is False
++    monkeypatch.setattr(llama_cpp_module, "_metal_capable_host", lambda: True)
++    backend._amd_apu_wants_unified_memory = lambda *args, **kwargs: True
++    assert gate([0], [(0, 90_000)]) is False
++
++
++# o1 r58: the opt-in never trades context, so a 2048 that misses the planned context steps down the
++# halving ladder (Qwen4 1024) instead of staying at 512; Vulkan also caps the cell-wide KQ mask.
++_STEP = dict(size_gib = 8, memory = [(0, 12_000, 16_000)], raise_cost_mib = 1536)
++
++
++def test_the_ladder_helpers():
++    steps = llama_cpp_module._resident_ubatch_steps
++    fits = llama_cpp_module._vk_kq_mask_fits
++    assert steps(2048, 512) == [1024]
++    assert steps(1024, 512) == []
++    assert steps(4096, 512) == [2048, 1024]
++    assert steps(2048, 1024) == []
++    # 1M cells x 2048 rows x 2 bytes is exactly 4 GiB: over RADV's 0xfffffffc buffer cap.
++    assert fits(1_048_576, 1024) is True
++    assert fits(1_048_576, 2048) is False
++    assert fits(786_432, 2048) is True
++    assert fits(2_097_152, 1024) is False
++
++
++@pytest.mark.parametrize("vulkan, label", [(False, "AMD APU"), (True, "Vulkan")])
++def test_the_opt_in_steps_down_when_2048_misses(tmp_path, _host, _inkling_log, vulkan, label):
++    _as(_host, vulkan = vulkan, apu = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path, **_STEP)
++
++    assert _ubatch_values(cmd) == ["1024"], (cmd, _inkling_log)
++    assert backend._n_ubatch == 1024
++    assert backend._moe_spill_batch_restore == (None, None)
++    assert any("stepping down to 1024" in line for line in _inkling_log), _inkling_log
++    assert any(f"admitted by UNSLOTH_RESIDENT_UBATCH_VK_UMA=1 ({label})" in line for line in _inkling_log)
++
++
++def test_the_step_down_is_off_without_the_switch(tmp_path, _host, _inkling_log):
++    _as(_host, apu = True)
++    backend, cmd = _qwen4(tmp_path, **_STEP)
++
++    assert _ubatch_values(cmd) == [], cmd
++    assert backend._moe_spill_batch_restore is None
++    assert not any("stepping down" in line for line in _inkling_log), _inkling_log
++
++
++def test_a_discrete_card_never_steps_down(tmp_path, _host, _inkling_log):
++    """The shipped discrete rule is untouched by the switch: 2048 or 512, never 1024."""
++    _host.setenv(_ENV, "1")
++    _backend, cmd = _qwen4(tmp_path, **_STEP)
++
++    assert _ubatch_values(cmd) == [], cmd
++    assert not any("stepping down" in line for line in _inkling_log), _inkling_log
++
++
++def test_vulkan_caps_the_kq_mask_at_1m_cells(tmp_path, _host, _inkling_log):
++    """Plenty of memory, but 1M cells x 2048 rows of f16 mask is one 4 GiB tensor on Vulkan."""
++    _as(_host, vulkan = True, apu = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path, n_ctx = 1_048_576, context_length = 1_048_576, kv_per_cell = 8)
++
++    assert _ubatch_values(cmd) == ["1024"], (cmd, _inkling_log)
++    assert any("(Vulkan KQ mask); stepping down to 1024" in line for line in _inkling_log), _inkling_log
++
++
++def test_hip_apu_keeps_2048_at_1m_cells(tmp_path, _host, _inkling_log):
++    """The mask cap is Vulkan only: the same 1M launch on HIP takes 2048."""
++    _as(_host, apu = True)
++    _host.setenv(_ENV, "1")
++    backend, cmd = _qwen4(tmp_path, n_ctx = 1_048_576, context_length = 1_048_576, kv_per_cell = 8)
++
++    assert _ubatch_values(cmd) == ["2048"], (cmd, _inkling_log)
++    assert not any("stepping down" in line for line in _inkling_log), _inkling_log
