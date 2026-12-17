@@ -1,0 +1,129 @@
+name: "AMD CI: Strata 0.2.33 with a cached Qwen4 build (gfx1151, Linux and Windows)"
+
+on:
+  push:
+    branches: [amd-ci-strata-qwen4-shards]
+
+permissions:
+  contents: read
+
+env:
+  MAIN_SHA: "247397d61a7828ab8b9a0a00c71fa2eeb1652d73"
+  PR_SHA: "d0902e5ccbe"
+  PR_BRANCH: "strata-qwen4-current-shards"
+
+jobs:
+  linux:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Stop if another job shares this machine
+        run: |
+          uname -a; free -g; df -h "$RUNNER_TEMP"
+          n=$(pgrep -c Runner.Worker || true); used=0
+          for f in /sys/class/drm/card*/device/mem_info_vram_used; do [ -r "$f" ] && used=$(( used + $(cat "$f") / 1048576 )); done
+          echo "runner workers: $n, VRAM used: $used MiB"
+          if [ "$n" -gt 1 ] || [ "$used" -gt 4096 ]; then echo "::error::machine is shared with another job, not starting"; exit 1; fi
+      - name: Sources
+        run: |
+          W="$RUNNER_TEMP/strata-smoke"; mkdir -p "$W"/{bin,tmp,uv}
+          printf '#!/bin/sh\necho "refused: sudo $*" >&2\nexit 1\n' > "$W/bin/sudo"; chmod +x "$W/bin/sudo"
+          git clone -q --filter=blob:none --no-checkout https://github.com/oobabooga/unsloth "$W/pr"
+          git -C "$W/pr" fetch -q origin "$PR_BRANCH"; git -C "$W/pr" checkout -q --detach FETCH_HEAD
+          git -C "$W/pr" worktree add -q --detach "$W/main" "$MAIN_SHA"
+          case "$(git -C "$W/pr" rev-parse HEAD)" in "$PR_SHA"*) ;; *) echo "wrong PR commit"; exit 1;; esac
+          { echo "W=$W"; echo "TMPDIR=$W/tmp"; echo "UV_CACHE_DIR=$W/uv"; echo "UNSLOTH_STUDIO_HOME=$W/studio"; echo "UV_EXTRA_INDEX_URL=https://pypi.org/simple"; } >> "$GITHUB_ENV"
+          echo "$W/bin" >> "$GITHUB_PATH"
+      - name: Install Studio
+        timeout-minutes: 90
+        run: |
+          set +e
+          cd "$W/pr" && UNSLOTH_SKIP_AUTOSTART=1 bash install.sh --local > "$W/install.log" 2>&1; rc=$?
+          tail -25 "$W/install.log"; echo "install.sh exit $rc"
+          PY="$W/studio/unsloth_studio/bin/python"; [ -x "$PY" ] || exit 1
+          "$PY" -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+          echo "PY=$PY" >> "$GITHUB_ENV"
+      - name: Smoke test
+        run: |
+          set +e
+          "$PY" -u "$GITHUB_WORKSPACE/smoke.py" "$W" "$W/main" "$W/pr"
+          exit $?
+      - name: Strata unit tests, main then PR
+        if: always()
+        run: |
+          set +e
+          uv pip install -q --python "$PY" pytest pytest-asyncio || "$PY" -m pip install -q pytest pytest-asyncio
+          for s in main pr; do echo "== $s"; (cd "$W/$s" && "$PY" -m pytest -q -p no:cacheprovider studio/backend/tests/test_server_engines.py studio/backend/tests/test_strata_native_lifecycle.py 2>&1 | grep -E "^(FAILED|ERROR)|passed|failed|error" | cut -c1-230 | tail -30); done
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: strata-linux, path: "${{ runner.temp }}/strata-smoke/out", retention-days: 7, if-no-files-found: warn }
+
+  windows:
+    runs-on: [self-hosted, Windows, strix-halo, devlab-dispatch]
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Stop if another job shares this machine
+        run: |
+          $n = @(Get-Process -Name "Runner.Worker" -ErrorAction SilentlyContinue).Count
+          Write-Host "machine $env:COMPUTERNAME, runner workers: $n"
+          if ($n -gt 1) { Write-Host "::error::machine is shared with another job, not starting"; exit 1 }
+      - name: Sources
+        run: |
+          $ErrorActionPreference = "Continue"
+          $W = "$env:RUNNER_TEMP\ss"; New-Item -ItemType Directory -Force -Path "$W\tmp", "$W\uv" | Out-Null
+          git config --global core.longpaths true
+          git clone -q --filter=blob:none --no-checkout https://github.com/oobabooga/unsloth "$W\pr"
+          git -C "$W\pr" fetch -q origin $env:PR_BRANCH; git -C "$W\pr" checkout -q --detach FETCH_HEAD
+          git -C "$W\pr" worktree add -q --detach "$W\main" $env:MAIN_SHA
+          $head = git -C "$W\pr" rev-parse HEAD
+          if (-not $head.StartsWith($env:PR_SHA)) { Write-Host "wrong PR commit $head"; exit 1 }
+          Add-Content -Path $env:GITHUB_ENV -Value "W=$W"
+          Add-Content -Path $env:GITHUB_ENV -Value "TMP=$W\tmp"
+          Add-Content -Path $env:GITHUB_ENV -Value "TEMP=$W\tmp"
+          Add-Content -Path $env:GITHUB_ENV -Value "UV_CACHE_DIR=$W\uv"
+          Add-Content -Path $env:GITHUB_ENV -Value "UNSLOTH_STUDIO_HOME=$W\studio"
+          exit 0
+      - name: Install Studio
+        timeout-minutes: 150
+        run: |
+          $ErrorActionPreference = "Continue"
+          Push-Location "$env:W\pr"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1" --local --skip-autostart --no-rollback *>&1 |
+            Tee-Object -FilePath "$env:W\install.log" | Select-Object -Last 30 | Out-String | Write-Host
+          Write-Host "install.ps1 exit $LASTEXITCODE"
+          Pop-Location
+          $py = "$env:W\studio\unsloth_studio\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $py)) { Write-Host "no Studio venv"; exit 1 }
+          & $py -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+          Add-Content -Path $env:GITHUB_ENV -Value "PY=$py"
+          exit 0
+      - name: Smoke test
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:PYTHONUTF8 = "1"
+          & $env:PY -u "$env:GITHUB_WORKSPACE\smoke.py" "$env:W" "$env:W\main" "$env:W\pr"
+          exit $LASTEXITCODE
+      - name: Strata unit tests, main then PR
+        if: always()
+        run: |
+          $ErrorActionPreference = "Continue"
+          & uv pip install -q --python $env:PY pytest pytest-asyncio
+          if ($LASTEXITCODE -ne 0) { & $env:PY -m pip install -q pytest pytest-asyncio }
+          foreach ($s in "main", "pr") {
+            Write-Host "== $s"; Push-Location "$env:W\$s"
+            & $env:PY -m pytest -q -p no:cacheprovider studio/backend/tests/test_server_engines.py studio/backend/tests/test_strata_native_lifecycle.py 2>&1 |
+              ForEach-Object { "$_" } | Where-Object { $_ -match "^(FAILED|ERROR)|passed|failed|error" } | Select-Object -Last 30 | ForEach-Object { Write-Host $_.Substring(0, [Math]::Min(230, $_.Length)) }
+            Pop-Location
+          }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: strata-windows, path: "${{ runner.temp }}/ss/out", retention-days: 7, if-no-files-found: warn }
