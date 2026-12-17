@@ -612,13 +612,17 @@ def main():
 
 def studio_pkg_dir(home):
     """Directory holding the `studio` package the installed Studio imports (site-packages or the --local source tree)."""
-    exe = unsloth_exe(home)
-    py = os.path.join(os.path.dirname(exe), "python.exe" if WIN else "python")
-    rc, out = run([py, "-c", "import importlib.util as u; s=u.find_spec('studio'); print('SPEC', list(s.submodule_search_locations)[0])"])
-    m = re.search(r"SPEC (.+)", out)
-    if not m:
-        raise RuntimeError("cannot locate studio package: %s" % out[-800:])
-    return Path(m.group(1).strip()).parent
+    cands = [home / "unsloth_studio" / "bin" / "python", home / "unsloth_studio" / "Scripts" / "python.exe"]
+    cands += [Path(p).parent / ("Scripts/python.exe" if WIN else "bin/python") for p in glob.glob(str(home / "**" / "pyvenv.cfg"), recursive=True)]
+    out = ""
+    for py in cands:
+        if not py.exists():
+            continue
+        rc, out = run([str(py), "-c", "import importlib.util as u; s=u.find_spec('studio'); print('SPEC', list(s.submodule_search_locations)[0])"])
+        m = re.search(r"SPEC (.+)", out)
+        if m:
+            return Path(m.group(1).strip()).parent
+    raise RuntimeError("cannot locate studio package: %s %s" % ([str(c) for c in cands], out[-600:]))
 
 
 def stop_studio(st):
@@ -639,11 +643,36 @@ def stop_studio(st):
     time.sleep(10)
 
 
+def swap_llama_bin(home, which):
+    """Copy a llama.cpp build over Studio's installed llama-server directory ("prebuilt" restores the original)."""
+    exe = "llama-server.exe" if WIN else "llama-server"
+    hits = sorted(glob.glob(str(home / "llama.cpp" / "**" / exe), recursive=True), key=len)
+    if not hits:
+        raise RuntimeError("no Studio llama-server under %s" % home)
+    d = Path(hits[0]).parent
+    bak = Path(A.work) / "prebuilt_bin"
+    if not bak.exists():
+        shutil.copytree(d, bak)
+    src = bak if which == "prebuilt" else Path(os.path.expandvars(which))
+    n = 0
+    for f in src.iterdir():
+        if f.is_file():
+            shutil.copy2(f, d / f.name); n += 1
+    ver = run([str(d / exe), "--version"], timeout=60)[1].strip()[-400:]
+    return {"dir": str(d), "src": str(src), "files": n, "version": ver}
+
+
 def run_arms(home, env):
     import hashlib, tarfile
     arms = json.loads((HERE / A.arms).read_text(encoding="utf-8"))
-    pkg = studio_pkg_dir(home)
-    RES["studio_pkg_dir"] = str(pkg); RES["arms"] = {}
+    RES["arms"] = {}
+    try:
+        pkg = studio_pkg_dir(home)
+    except Exception as e:  # noqa: BLE001
+        if any(a.get("overlay") or a.get("md5") for a in arms):
+            raise
+        pkg = None; RES["studio_pkg_dir_err"] = str(e)[:800]
+    RES["studio_pkg_dir"] = str(pkg)
     log("studio package parent", pkg)
     for arm in arms:
         name = arm["name"]; R = {"spec": arm}; RES["arms"][name] = R
@@ -653,12 +682,16 @@ def run_arms(home, env):
         if arm.get("overlay"):
             with tarfile.open(HERE / arm["overlay"]) as tf:
                 tf.extractall(pkg)
-        lp = pkg / "studio" / "backend" / "core" / "inference" / "llama_cpp.py"
-        R["llama_cpp_md5"] = hashlib.md5(lp.read_bytes()).hexdigest()
+        lp = pkg / "studio" / "backend" / "core" / "inference" / "llama_cpp.py" if pkg else None
+        R["llama_cpp_md5"] = hashlib.md5(lp.read_bytes()).hexdigest() if lp and lp.exists() else None
         R["md5_ok"] = (R["llama_cpp_md5"] == arm.get("md5")) if arm.get("md5") else None
         log("arm", name, "llama_cpp.py md5", R["llama_cpp_md5"], "ok", R["md5_ok"])
         if arm.get("md5") and not R["md5_ok"]:
             R["error"] = "overlay md5 mismatch"; save(); continue
+        if arm.get("llama_bin"):
+            R["llama_bin"] = swap_llama_bin(home, arm["llama_bin"])
+            log("arm", name, "llama bin", R["llama_bin"])
+        R["t_start_local"] = time.strftime("%m/%d/%Y %H:%M:%S")
         e2 = dict(env, **(arm.get("env") or {}))
         st = Studio(home, e2); st.logp = O / ("studio_server_%s.log" % name)
         MON.phase = name + ":up"
@@ -670,8 +703,8 @@ def run_arms(home, env):
             R["model_memory"] = st.get("/api/settings/model-memory")
             MON.phase = name + ":load"
             payload = {"model_path": REPO, "gguf_variant": A.quant}
-            if A.ctx:
-                payload["max_seq_length"] = A.ctx
+            if arm.get("ctx") or A.ctx:
+                payload["max_seq_length"] = arm.get("ctx") or A.ctx
             if A.n_parallel:
                 payload["n_parallel"] = A.n_parallel
             R["payload"] = payload
@@ -718,6 +751,7 @@ def run_arms(home, env):
         except Exception as e:  # noqa: BLE001
             import traceback
             R["fatal"] = traceback.format_exc()[-3000:]; log("arm fatal", name, R["fatal"])
+        R["t_end_local"] = time.strftime("%m/%d/%Y %H:%M:%S")
         R["spawns"] = [{"pid": k[0], **v} for k, v in list(MON.seen.items())[n_spawn0:]]
         R["phase_peak"] = {ph: {k: round(v / 2**30, 2) for k, v in d.items()} for ph, d in MON.phase_peak.items() if ph.startswith(name + ":")}
         R["log_hits"] = [h for h in scan_errors(home) if True][-300:]
