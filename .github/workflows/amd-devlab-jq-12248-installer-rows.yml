@@ -1,0 +1,144 @@
+name: AMD DevLab 12248 installer rows (19178 / 20464 / 20462 vs main)
+
+on:
+  push:
+    branches: [amd-devlab-jq-12248-installer-rows]
+
+permissions: {}
+
+env:
+  BASE_SHA: 9db3f731e4f91797a252301e876181f686f54201
+  PR19178_SHA: 5cf3cedb894e51a7e7216d4b41ceb46474303ae6
+  PR20464_SHA: c69fbec0c165c03265aa0bb1eafd67d4da734846
+  PR20462_SHA: 3fc21e878a39d6d2079a14d6cbb292997f999f17
+
+jobs:
+  amd:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 200
+    steps:
+      - name: Hardware
+        timeout-minutes: 3
+        run: |
+          hostname; uname -a; . /etc/os-release && echo "$PRETTY_NAME"
+          lscpu | grep -E 'Model name|^CPU\(s\)'; free -h | head -2
+          lspci -nn | grep -iE 'vga|display|3d controller' || true
+          echo "nvidia-smi: $(command -v nvidia-smi || echo absent)"
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx' | head -6 || echo "rocminfo absent"
+          cat /opt/rocm/.info/version 2>/dev/null || echo "no /opt/rocm/.info/version"
+          ls -d /opt/rocm* 2>/dev/null || echo "no /opt/rocm"
+          cat /sys/module/amdgpu/version 2>/dev/null || modinfo -F version amdgpu 2>/dev/null || true
+          ls -l /dev/kfd /dev/dri 2>/dev/null || true
+          echo "UNSLOTH_* / HIP / ROCR / CUDA env on the runner:"; env | grep -E '^(UNSLOTH_|HIP_|ROCR_|CUDA_)' || echo "(none)"
+
+      - name: Fetch base and PR heads, write helpers
+        timeout-minutes: 8
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"/{tmp,cache/uv,hf,logs}
+          echo "W=$W" >> "$GITHUB_ENV"
+          get() {  # dir ref expected_sha
+            git init -q "$W/$1"
+            git -C "$W/$1" fetch -q --depth 1 https://github.com/unslothai/unsloth "$2"
+            git -C "$W/$1" checkout -q FETCH_HEAD
+            got=$(git -C "$W/$1" rev-parse HEAD)
+            [ "$got" = "$3" ] || { echo "$1: $2 is at $got, expected $3 (head moved)"; exit 1; }
+            echo "$1 at $got"
+          }
+          get base "$BASE_SHA" "$BASE_SHA"
+          get pr19178 refs/pull/19178/head "$PR19178_SHA"
+          get pr20464 refs/pull/20464/head "$PR20464_SHA"
+          get pr20462 refs/pull/20462/head "$PR20462_SHA"
+          cat > "$W/probe.py" <<'EOF'
+          import json, torch
+          d = {"torch": torch.__version__, "hip": torch.version.hip, "cuda": torch.version.cuda,
+               "is_available": torch.cuda.is_available()}
+          if d["is_available"]:
+              p = torch.cuda.get_device_properties(0)
+              d["device"] = torch.cuda.get_device_name(0)
+              d["arch"] = getattr(p, "gcnArchName", None)
+              x = torch.ones(1024, device="cuda"); d["matmul_ok"] = float((x @ x).item()) == 1024.0
+          print("PROBE " + json.dumps(d))
+          EOF
+          cat > "$W/run.sh" <<'EOF'
+          set +e
+          label=$1; src=$2; shift 2   # remaining args: VAR=value assignments for this run
+          H="$W/runs/$label"; mkdir -p "$H/home" "$H/studio"
+          log="$W/logs/$label.install.log"
+          (
+            unset UNSLOTH_FORCE_ROCM_TORCH UNSLOTH_SECOND_VENDOR_TORCH UNSLOTH_SECOND_VENDOR_TORCH_INDEX_URL
+            export HOME="$H/home" UNSLOTH_STUDIO_HOME="$H/studio" TMPDIR="$W/tmp" UV_CACHE_DIR="$W/cache/uv" HF_HOME="$W/hf"
+            export UNSLOTH_SKIP_AUTOSTART=1 UNSLOTH_INSTALL_NO_ROLLBACK=1
+            for a in "$@"; do export "$a"; done
+            cd "$W/$src"
+            t0=$(date +%s)
+            bash install.sh --local > "$log" 2>&1 < /dev/null; rc=$?
+            echo "RESULT $label src=$src@$(git rev-parse --short=10 HEAD) env=[$*] exit=$rc seconds=$(( $(date +%s) - t0 ))"
+          )
+          sed 's/\x1b\[[0-9;]*m//g' "$log" > "$log.plain"
+          grep -E '\[(INFO|WARN)\]' "$log.plain" | sed "s#$W/runs/[^/ ]*#<RUN>#g" | sort -u > "$W/logs/$label.notices"
+          echo "-- vendor/force/second-venv lines:"
+          grep -nE 'NVIDIA|AMD GPU|FORCE_ROCM|integrated GPU|ROCm PyTorch|CUDA PyTorch|second venv|SECOND_VENDOR|HIP_VISIBLE|gfx1151|repo\.amd\.com|index' "$log.plain" | cut -c1-260 | head -40
+          PY="$H/studio/unsloth_studio/bin/python"
+          if [ -x "$PY" ]; then "$PY" -I "$W/probe.py" 2>&1 | tail -3 | sed "s/^/$label /"; else echo "$label PROBE no main venv python at $PY"; fi
+          echo "-- studio home dirs:"; ls -1 "$H/studio" | sed "s/^/$label   /"
+          for v in rocm cuda; do
+            d="$H/studio/unsloth_studio_$v"
+            if [ -d "$d" ]; then
+              echo "$label SECOND_VENV $v present"
+              [ -x "$d/bin/python" ] && "$d/bin/python" -I "$W/probe.py" 2>&1 | tail -2 | sed "s/^/$label second-$v /"
+            else
+              echo "$label SECOND_VENV $v absent"
+            fi
+          done
+          [ -f "$H/studio/second_torch_venv.json" ] && { echo "$label second_torch_venv.json:"; cat "$H/studio/second_torch_venv.json"; } || echo "$label second_torch_venv.json absent"
+          EOF
+
+      # Run 1: AMD-only APU with UNSLOTH_FORCE_ROCM_TORCH=1, base vs #20464
+      - name: "1a base, FORCE_ROCM=1"
+        timeout-minutes: 30
+        run: bash "$W/run.sh" r1-base-force base UNSLOTH_FORCE_ROCM_TORCH=1 | tee -a "$W/results.txt"
+      - name: "1b #20464, FORCE_ROCM=1"
+        if: always()
+        timeout-minutes: 30
+        run: bash "$W/run.sh" r1-pr20464-force pr20464 UNSLOTH_FORCE_ROCM_TORCH=1 | tee -a "$W/results.txt"
+      # Run 2: env unset, base vs #19178
+      - name: "2a base, env unset"
+        if: always()
+        timeout-minutes: 30
+        run: bash "$W/run.sh" r2-base-unset base | tee -a "$W/results.txt"
+      - name: "2b #19178, env unset"
+        if: always()
+        timeout-minutes: 30
+        run: bash "$W/run.sh" r2-pr19178-unset pr19178 | tee -a "$W/results.txt"
+      # Run 3: #20462 second-vendor venv, unset then =1
+      - name: "3a #20462, SECOND_VENDOR unset"
+        if: always()
+        timeout-minutes: 30
+        run: bash "$W/run.sh" r3-pr20462-unset pr20462 | tee -a "$W/results.txt"
+      - name: "3b #20462, SECOND_VENDOR=1"
+        if: always()
+        timeout-minutes: 40
+        run: bash "$W/run.sh" r3-pr20462-second pr20462 UNSLOTH_SECOND_VENDOR_TORCH=1 | tee -a "$W/results.txt"
+
+      - name: Summary
+        if: always()
+        timeout-minutes: 2
+        run: |
+          grep -E '^RESULT|PROBE|SECOND_VENV|second_torch_venv' "$W/results.txt" || echo "no results"
+          for pair in "r1-base-force r1-pr20464-force" "r2-base-unset r2-pr19178-unset" "r2-base-unset r3-pr20462-unset" "r3-pr20462-unset r3-pr20462-second"; do
+            set -- $pair
+            echo "== [INFO]/[WARN] lines only in $2 (vs $1):"
+            comm -13 "$W/logs/$1.notices" "$W/logs/$2.notices" || true
+            echo "== only in $1 (vs $2):"
+            comm -23 "$W/logs/$1.notices" "$W/logs/$2.notices" || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-logs
+          path: |
+            ${{ runner.temp }}/w/logs
+            ${{ runner.temp }}/w/results.txt
+          retention-days: 14
