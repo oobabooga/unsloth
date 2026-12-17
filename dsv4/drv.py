@@ -136,8 +136,11 @@ class Mon(threading.Thread):
                 m = meminfo()
                 if not WIN and m["avail"] < WATCHDOG_MIB * 2**20 and not self.seen_wd:
                     self.seen_wd = True
-                    snap = run(["bash", "-c", "cat /proc/meminfo | head -25; cat /proc/swaps; for c in /sys/class/drm/card*/device; do echo $c gtt $(cat $c/mem_info_gtt_used) vram $(cat $c/mem_info_vram_used); done; "
+                    snap = run(["bash", "-c", "cat /proc/meminfo | head -25; cat /proc/swaps; for c in /sys/class/drm/card*/device; do echo $c gtt_used $(cat $c/mem_info_gtt_used) gtt_total $(cat $c/mem_info_gtt_total) vram $(cat $c/mem_info_vram_used); done; "
                                               "ps -eo pid,rss,vsz,comm --sort=-rss | head -8; dmesg -T 2>&1 | tail -20"], timeout=30)[1]
+                    lls = sorted(glob.glob(os.path.join(A.work, "studio_home", "logs", "llama-server", "*.log")), key=os.path.getmtime)
+                    if lls:
+                        snap += "\n--- last 60 lines of %s ---\n" % lls[-1] + "\n".join(Path(lls[-1]).read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
                     (O / "watchdog_snapshot.txt").write_text(snap, encoding="utf-8")
                     ev("watchdog_kill", phase=self.phase, avail_mib=m["avail"] >> 20, swap_used_mib=m["swap_used"] >> 20)
                     for p in psutil.process_iter(["pid", "name"]):
@@ -741,18 +744,20 @@ def bench2(port, key=None):
                         "tg_tps": tm.get("predicted_per_second"), "draft_n": tm.get("draft_n"), "draft_acc": tm.get("draft_n_accepted"), "wall": round(time.time() - t0, 1)})
         except Exception as e:  # noqa: BLE001
             out.append({"req": label, "error": "%s: %s" % (type(e).__name__, str(e)[:300]), "wall": round(time.time() - t0, 1)})
-    for i, q in enumerate(PARITY_PROMPTS):
+    for i, (q, nodraft) in enumerate([(q, False) for q in PARITY_PROMPTS] + [(q, True) for q in PARITY_PROMPTS]):
         t0 = time.time()
+        body = {"prompt": q, "n_predict": 128, "temperature": 0, "top_k": 1, "cache_prompt": False, "id_slot": 0, "n_probs": 2, "seed": 1}
+        if nodraft:
+            body["speculative.n_max"] = 0
         try:
-            r = http(base + "/completion", {"prompt": q, "n_predict": 128, "temperature": 0, "top_k": 1, "cache_prompt": False, "id_slot": 0,
-                                            "n_probs": 2, "seed": 1}, token=key, timeout=1800)
+            r = http(base + "/completion", body, token=key, timeout=1800)
             probs = r.get("completion_probabilities") or []
             toks = []
             for pr in probs:
                 top = pr.get("top_logprobs") or pr.get("top_probs") or pr.get("probs") or []
                 toks.append({"id": pr.get("id"), "tok": pr.get("token"), "lp": pr.get("logprob", pr.get("prob")),
                              "top": [[t.get("id"), t.get("token"), t.get("logprob", t.get("prob"))] for t in top[:2]]})
-            out.append({"req": "parity%d" % i, "content": r.get("content"), "tokens": toks, "tg_tps": (r.get("timings") or {}).get("predicted_per_second"),
+            out.append({"req": ("parity%d_nodraft" % (i - 3)) if nodraft else ("parity%d" % i), "draft_n": (r.get("timings") or {}).get("draft_n"), "content": r.get("content"), "tokens": toks, "tg_tps": (r.get("timings") or {}).get("predicted_per_second"),
                         "wall": round(time.time() - t0, 1)})
         except Exception as e:  # noqa: BLE001
             out.append({"req": "parity%d" % i, "error": "%s: %s" % (type(e).__name__, str(e)[:300])})
