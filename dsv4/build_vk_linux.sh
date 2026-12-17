@@ -33,7 +33,8 @@ for p in "$@"; do
   log "patch $p sha256 $(sha256sum "$K/$p" | cut -d' ' -f1)"
   (cd "$S" && git apply --whitespace=nowarn "$K/$p") > "$I/apply_$p.log" 2>&1 || { cat "$I/apply_$p.log" | tee -a "$I/build.txt"; log "FATAL: patch $p"; exit 2; }
 done
-cmake -S "$S" -B "$S/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
+export CCACHE_DISABLE=1
+cmake -S "$S" -B "$S/build" -G Ninja -DGGML_CCACHE=OFF -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
   -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DBUILD_SHARED_LIBS=ON -DGGML_RPC=ON \
   -DLLAMA_BUILD_TESTS=$([ -n "${BUILD_TBO:-}" ] && echo ON || echo OFF) -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_NUMBER=13171 \
   "-DVulkan_LIBRARY=$VKLIB" "-DVulkan_INCLUDE_DIR=$SDK/include" -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON > "$I/configure.log" 2>&1 || { tail -40 "$I/configure.log" | tee -a "$I/build.txt"; log "FATAL: configure"; exit 3; }
