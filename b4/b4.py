@@ -114,6 +114,9 @@ def set_ub(argv, ub):
 def mk_arm(name, b, argv, model, files, env_extra=None):
     env = {("PATH" if WIN else "LD_LIBRARY_PATH"): os.pathsep.join([b, os.environ.get("PATH" if WIN else "LD_LIBRARY_PATH", "")])}
     env.update(env_extra or {})
+    argv = list(argv)
+    if "--verbosity" not in argv and "-lv" not in argv:  # INFO lines (compute buffer, n_ubatch, engagement) need verbosity 4
+        argv += ["-lv", "4"]
     return {"name": name, "cmd": [os.path.join(b, "llama-server" + EXE), "-m", model, "--host", "127.0.0.1", "--port", str(F.PORT)] + list(argv),
             "port": F.PORT, "ready_s": 1500, "extra_body": F.EX, "env": env, "files": files}
 
