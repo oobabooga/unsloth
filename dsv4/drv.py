@@ -301,6 +301,9 @@ def unsloth_exe(home):
     return w
 
 
+CREDS = {}
+
+
 class Studio:
     def __init__(self, home, env):
         self.home = home; self.env = env; self.token = None; self.proc = None
@@ -324,18 +327,23 @@ class Studio:
                 if self.proc.poll() is not None:
                     raise RuntimeError("studio exited rc=%s" % self.proc.returncode)
                 time.sleep(3)
-        boot = None
-        for _ in range(120):
-            c = glob.glob(str(self.home / "**" / ".bootstrap_password"), recursive=True)
-            if c and Path(c[0]).read_text(encoding="utf-8").strip():
-                boot = Path(c[0]); break
-            time.sleep(1)
-        bp = boot.read_text(encoding="utf-8").strip()
-        tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": bp})
-        try:
-            tok = http(self.base + "/api/auth/change-password", {"current_password": bp, "new_password": secrets.token_urlsafe(14)}, token=tok["access_token"])
-        except Exception as e:  # noqa: BLE001
-            log("change-password", e)
+        if CREDS.get("pw"):  # a later arm: the bootstrap password was consumed by the first arm's change-password
+            tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": CREDS["pw"]})
+        else:
+            boot = None
+            for _ in range(120):
+                c = glob.glob(str(self.home / "**" / ".bootstrap_password"), recursive=True)
+                if c and Path(c[0]).read_text(encoding="utf-8").strip():
+                    boot = Path(c[0]); break
+                time.sleep(1)
+            bp = boot.read_text(encoding="utf-8").strip()
+            tok = http(self.base + "/api/auth/login", {"username": "unsloth", "password": bp})
+            newpw = secrets.token_urlsafe(14)
+            try:
+                tok = http(self.base + "/api/auth/change-password", {"current_password": bp, "new_password": newpw}, token=tok["access_token"])
+                CREDS["pw"] = newpw
+            except Exception as e:  # noqa: BLE001
+                log("change-password", e); CREDS["pw"] = bp
         self.token = tok["access_token"]
         log("studio up", self.base)
 
@@ -643,23 +651,110 @@ def stop_studio(st):
     time.sleep(10)
 
 
+def copy_retry(f, t):
+    """copy2 that waits for Windows to release a file still mapped by a dying llama-server (WinError 32)."""
+    import psutil
+    for i in range(60):
+        try:
+            shutil.copy2(f, t); return
+        except PermissionError:
+            for p in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    if (p.info.get("name") or "").lower().startswith("llama-server") or "llama.cpp" in (p.info.get("exe") or ""):
+                        p.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(3)
+    shutil.copy2(f, t)
+
+
 def swap_llama_bin(home, which):
-    """Copy a llama.cpp build over Studio's installed llama-server directory ("prebuilt" restores the original)."""
+    """Copy a llama.cpp build over Studio's installed llama.cpp ("prebuilt" restores the original). Every file of the build overwrites each
+    same-named file under <home>/llama.cpp (symlinks followed); files Studio lacks go beside its libggml-base."""
     exe = "llama-server.exe" if WIN else "llama-server"
-    hits = sorted(glob.glob(str(home / "llama.cpp" / "**" / exe), recursive=True), key=len)
+    root = home / "llama.cpp"
+    hits = sorted(glob.glob(str(root / "**" / exe), recursive=True), key=len)
     if not hits:
         raise RuntimeError("no Studio llama-server under %s" % home)
-    d = Path(hits[0]).parent
-    bak = Path(A.work) / "prebuilt_bin"
+    base = sorted(glob.glob(str(root / "**" / ("ggml-base.dll" if WIN else "libggml-base.so*")), recursive=True), key=len)
+    libdir = Path(base[0]).parent if base else Path(hits[0]).parent
+    bak = Path(A.work) / "prebuilt_llama"
     if not bak.exists():
-        shutil.copytree(d, bak)
-    src = bak if which == "prebuilt" else Path(os.path.expandvars(which))
-    n = 0
-    for f in src.iterdir():
-        if f.is_file():
-            shutil.copy2(f, d / f.name); n += 1
-    ver = run([str(d / exe), "--version"], timeout=60)[1].strip()[-400:]
-    return {"dir": str(d), "src": str(src), "files": n, "version": ver}
+        shutil.copytree(root, bak, symlinks=True)
+    if which == "prebuilt":
+        for f in bak.rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                t = root / f.relative_to(bak)
+                if t.exists() and not t.is_symlink():
+                    copy_retry(f, t)
+        src = bak; n = -1
+    else:
+        src = Path(os.path.expandvars(which)); n = 0
+        index = {}
+        for t in root.rglob("*"):
+            if (t.is_file() or t.is_symlink()) and not t.is_dir():
+                index.setdefault(t.name, []).append(t)
+        for f in src.iterdir():
+            if not f.is_file():
+                continue
+            targets = [t for t in index.get(f.name, []) if not t.is_symlink()] or ([] if index.get(f.name) else [libdir / f.name])
+            if index.get(f.name) and not targets:  # only symlinks carry this name: write through them
+                targets = [Path(os.path.realpath(index[f.name][0]))]
+            for t in targets:
+                copy_retry(f, t); n += 1
+    env = dict(os.environ)
+    if not WIN:
+        env["LD_LIBRARY_PATH"] = str(libdir) + ":" + env.get("LD_LIBRARY_PATH", "")
+    ver = run([hits[0], "--version"], timeout=60, env=env)[1].strip()[-400:]
+    return {"exe": hits[0], "libdir": str(libdir), "src": str(src), "copied": n, "version": ver}
+
+
+RAW_TEMPLATE = {}
+
+
+def raw_arm(name, arm, R, home):
+    """Run this arm's first Vulkan argv (else the first arm's) straight against the installed (swapped) llama-server, without Studio:
+    exit code and first error lines within 300 s (a server that comes up is stopped)."""
+    exe = "llama-server.exe" if WIN else "llama-server"
+    vk = [sp.get("argv") for sp in R.get("spawns") or [] if sp.get("argv") and "Vulkan0" in sp.get("argv")]
+    if vk and "argv" not in RAW_TEMPLATE:
+        RAW_TEMPLATE["argv"] = vk[0]
+    argv = list(vk[0] if vk else RAW_TEMPLATE.get("argv") or [])
+    R["studio_used_vulkan"] = bool(vk)
+    if not argv:
+        R["raw"] = "no Vulkan argv captured"; return
+    real = sorted(glob.glob(str(home / "llama.cpp" / "**" / (exe + ".real" if (arm.get("strip_args") and not WIN) else exe)), recursive=True), key=len)
+    real = [p for p in real if p.endswith(exe)] or sorted(glob.glob(str(home / "llama.cpp" / "**" / exe), recursive=True), key=len)
+    argv[0] = real[0]
+    for flag in arm.get("strip_args") or []:
+        argv = [a for a in argv if a != flag]
+    if "--api-key-file" in argv:
+        i = argv.index("--api-key-file"); del argv[i:i + 2]
+    if "--port" in argv:
+        s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); argv[argv.index("--port") + 1] = str(s_.getsockname()[1]); s_.close()
+    env = dict(os.environ, **(arm.get("env") or {}))
+    if not WIN:
+        env["LD_LIBRARY_PATH"] = os.path.dirname(real[0]) + ":" + os.path.dirname(os.path.realpath(real[0])) + ":" + env.get("LD_LIBRARY_PATH", "")
+    lp = O / ("raw_%s.log" % name)
+    t0 = time.time(); rc = None
+    with open(lp, "w", encoding="utf-8") as fh:
+        pr = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=A.work)
+        while time.time() - t0 < 300:
+            rc = pr.poll()
+            if rc is not None:
+                break
+            try:
+                if "server is listening" in lp.read_text(encoding="utf-8", errors="replace"):
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(2)
+        if rc is None:
+            pr.kill(); pr.wait(); rc = "running (stopped by harness)"
+    txt = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+    errs = [l[-300:] for l in txt if re.search(r"(?i)(error|abort|failed|cannot|SET_ROWS|pre-allocated|GGML_ASSERT|listening)", l)][:12]
+    R["raw"] = {"rc": rc, "s": round(time.time() - t0), "argv": argv, "first_errors": errs, "log": lp.name}
+    log("raw", name, "rc", rc, errs[:3])
 
 
 def run_arms(home, env):
@@ -691,6 +786,17 @@ def run_arms(home, env):
         if arm.get("llama_bin"):
             R["llama_bin"] = swap_llama_bin(home, arm["llama_bin"])
             log("arm", name, "llama bin", R["llama_bin"])
+        wrapped = None
+        if arm.get("strip_args") and not WIN:
+            exe = Path(R.get("llama_bin", {}).get("exe") or sorted(glob.glob(str(home / "llama.cpp" / "**" / "llama-server"), recursive=True), key=len)[0])
+            real = exe.with_name("llama-server.real")
+            if not real.exists():
+                shutil.move(str(exe), str(real))
+            drop = " ".join(arm["strip_args"])
+            exe.write_text("#!/bin/bash\n# dsv4 harness: drop %s from Studio's argv\nargs=()\nfor a in \"$@\"; do case \" %s \" in *\" $a \"*) ;; *) args+=(\"$a\");; esac; done\n"
+                           "exec \"$(dirname \"$0\")/llama-server.real\" \"${args[@]}\"\n" % (drop, drop), encoding="utf-8")
+            exe.chmod(0o755); wrapped = (exe, real); R["strip_args"] = arm["strip_args"]
+            log("arm", name, "wrapper drops", drop)
         R["t_start_local"] = time.strftime("%m/%d/%Y %H:%M:%S")
         e2 = dict(env, **(arm.get("env") or {}))
         st = Studio(home, e2); st.logp = O / ("studio_server_%s.log" % name)
@@ -728,7 +834,10 @@ def run_arms(home, env):
                          "context_length": reply.get("context_length"), "status": {k: status.get(k) for k in ("loaded", "context_length", "memory_warning", "notice", "gguf_variant")}}
             ev("arm_load", arm=name, **{k: v for k, v in R["load"].items() if k != "status"})
             model = status.get("loaded")[0] if status.get("loaded") else REPO
-            if status.get("loaded"):
+            R["fallback_lines"] = [h for h in scan_errors(home) if re.search(r"(?i)(hard-crashed|retrying|fell back|loaded successfully on CPU|GPU acceleration is disabled|exited with code)", h)][-20:]
+            if status.get("loaded") and arm.get("load_only"):
+                R["note"] = "load_only arm: chats skipped"
+            elif status.get("loaded"):
                 MON.phase = name + ":p16k"
                 fill = (HERE / "fill16k.txt").read_text(encoding="utf-8")
                 r = chat(st, model, [{"role": "user", "content": fill + "\n\nSummarize the text above in detail, section by section."}], 512, 600, name + ":p16k")
@@ -752,12 +861,20 @@ def run_arms(home, env):
             import traceback
             R["fatal"] = traceback.format_exc()[-3000:]; log("arm fatal", name, R["fatal"])
         R["t_end_local"] = time.strftime("%m/%d/%Y %H:%M:%S")
+        if wrapped:
+            wrapped[0].unlink(); shutil.move(str(wrapped[1]), str(wrapped[0]))
         R["spawns"] = [{"pid": k[0], **v} for k, v in list(MON.seen.items())[n_spawn0:]]
         R["phase_peak"] = {ph: {k: round(v / 2**30, 2) for k, v in d.items()} for ph, d in MON.phase_peak.items() if ph.startswith(name + ":")}
         R["log_hits"] = [h for h in scan_errors(home) if True][-300:]
         R["crashed"] = any(sp.get("gone") and sp.get("phase", "").startswith(name) for sp in R["spawns"])
         save()
         stop_studio(st)
+        if arm.get("load_only"):
+            try:
+                raw_arm(name, arm, R, home)
+            except Exception as e:  # noqa: BLE001
+                R["raw_error"] = "%s: %s" % (type(e).__name__, e)
+            save()
         d = O / ("studio_logs_" + name); d.mkdir(exist_ok=True)
         for p in glob.glob(str(home / "**" / "logs" / "**" / "*.log"), recursive=True):
             if os.path.getmtime(p) >= t_arm - 5:
