@@ -154,15 +154,45 @@ def has_install_model_data(env_path: Path) -> bool:
         return True
 
 
+def _installed_version(env_path: Path) -> str:
+    # A rollback runs an older Strata than Strata.version.
+    try:
+        version = (env_path / INSTALLED_MARKER).read_text(encoding = "utf-8").strip()
+    except (OSError, ValueError):
+        version = ""
+    return version if re.fullmatch(r"\d+(\.\d+)+", version) else Strata.version
+
+
 def _profile(env_path: Path, build: str) -> Path:
-    return env_path / "share/strata/install" / f"strata-{_FAMILY}-{build.lower()}.json"
+    # Strata keeps profiles beside its components folder, which command() moves on Windows.
+    root = env_path if platform.system() == "Windows" else env_path / "share/strata"
+    return root / "install" / f"strata-{_FAMILY}-{build.lower()}.json"
 
 
-def _first_mtp(mtp: str | None, data: Path, env_path: Path, build: str) -> str | None:
+def _auto_drafts(gpu_ids: list) -> bool:
+    # Strata's auto leaves the draft layer off below 6 GiB (qwen4_fit.MTP_AUTO_MIN_VRAM_GIB).
+    from utils.hardware import nvidia
+    from .engine_install import gpu_platform
+
+    if gpu_platform() != "cuda":
+        return True
+    rows = nvidia.get_physical_gpu_inventory().get("devices") or []
+    sizes = [row.get("memory_total_gb") for row in rows if row.get("index") in gpu_ids]
+    return all(size is None or size >= 6 for size in sizes)
+
+
+def _first_mtp(mtp: str | None, data: Path, launch: Launch, build: str) -> str | None:
     # Strata's auto skips the draft layer when it finds both shards, as it does once Studio links them.
-    if mtp != "auto" or _profile(env_path, build).is_file():
+    folder = data / "models" / _FAMILY
+    shards = (f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf", _TABLE[0])
+    if (
+        mtp != "auto"
+        or _profile(launch.env_path, build).is_file()
+        or (folder / "mtp-rt" / "dense.bin").is_file()
+        or not all((folder / name).is_file() for name in shards)
+    ):
         return mtp
-    return mtp if (data / "models" / _FAMILY / "mtp-rt" / "dense.bin").is_file() else "on"
+    return "on" if _auto_drafts(launch.gpu_ids) else mtp
 
 
 def _prepared_in(data: Path, env_path: Path, build: str) -> bool:
@@ -200,15 +230,47 @@ def _has_legacy_model(
 
 
 def _first_shard_digests(env_path: Path, build: str) -> tuple:
-    earlier = _QWEN4_EARLIER_SHARDS[build]
+    current, earlier = _QWEN4_SHARDS[build][1], _QWEN4_EARLIER_SHARDS[build]
+    # Strata before 0.2.32 knows only the first upload and stops on any other file.
+    version = tuple(int(part) for part in _installed_version(env_path).split("."))
+    return (earlier,) if version < (0, 2, 32) else (current, earlier)
+
+
+def _sha256(path: Path, cancelled) -> str:
+    with path.open("rb") as f:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Model load cancelled")
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _set_aside_newer_shard(shard: Path, build: str, cancelled) -> None:
+    """Clear a current first shard that a newer Strata left, before an older one stops on it."""
+    size, current = _QWEN4_SHARDS[build]
+    mark = shard.with_name(shard.name + ".done")
     try:
-        version = (env_path / INSTALLED_MARKER).read_text(encoding = "utf-8").strip()
-        # A rolled-back Strata before 0.2.32 knows only the first upload and stops on any other file.
-        if tuple(int(part) for part in version.split(".")) < (0, 2, 32):
-            return (earlier,)
-    except (OSError, ValueError):
-        pass
-    return (_QWEN4_SHARDS[build][1], earlier)
+        if not shard.is_file() or shard.stat().st_size != size:
+            return
+        try:
+            known = mark.read_text(encoding = "utf-8", errors = "replace")
+        except FileNotFoundError:
+            known = ""
+        if _QWEN4_EARLIER_SHARDS[build] in known:
+            return
+        if current not in known and _sha256(shard, cancelled) != current:
+            return
+        if shard.stat().st_nlink > 1:
+            shard.unlink()
+        else:
+            # The only copy: Strata drops its .bad file once the replacement is complete.
+            os.replace(shard, shard.with_name(shard.name + ".bad"))
+        mark.unlink(missing_ok = True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Unable to set aside Strata file %s (%s).", shard.name, type(exc).__name__
+        )
 
 
 def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, cancelled) -> None:
@@ -224,13 +286,7 @@ def _link_catalog_file(source: Path, dest: Path, size: int, digests: tuple, canc
         probe.unlink(missing_ok = True)
         os.link(source, probe)
         probe.unlink()
-        with source.open("rb") as f:
-            sha = hashlib.sha256()
-            for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                if cancelled is not None and cancelled():
-                    raise RuntimeError("Model load cancelled")
-                sha.update(chunk)
-        if sha.hexdigest() in digests:
+        if _sha256(source, cancelled) in digests:
             os.link(source, dest)  # never overwrites
     except FileExistsError:
         pass
@@ -286,6 +342,9 @@ def _reuse_catalog_files(launch: Launch, gguf_file: str, build: str, data: Path)
     digests = _first_shard_digests(launch.env_path, build)
     table, table_size, table_digest = _TABLE
     reader, reader_size, reader_digest = _READER
+    # An older Strata with a prepared profile loads its prepared files and never checks the shard.
+    if _QWEN4_SHARDS[build][1] not in digests and not _profile(launch.env_path, build).is_file():
+        _set_aside_newer_shard(folder / Path(gguf_file).name, build, launch.cancelled)
 
     def copies():
         for snapshot in iter_hf_cache_snapshots(QWEN4_REPO, root = launch.hub_cache):
@@ -504,7 +563,7 @@ class Strata(ServerEngine):
                 launch, gguf_file, build, keep or linked
             ):
                 data = keep or linked
-            mtp = _first_mtp(mtp, data, launch.env_path, build)
+            mtp = _first_mtp(mtp, data, launch, build)
         else:
             model_args = ["--model-path", launch.model_path]
         return Command(
@@ -518,7 +577,7 @@ class Strata(ServerEngine):
                 *(["--"] if windows else []),
                 *(["--data-dir", data] if windows or data != legacy else []),
                 "--feed",
-                f"{_RELEASES}/v{self.version}/strata-feed.json",
+                f"{_RELEASES}/v{_installed_version(launch.env_path)}/strata-feed.json",
                 *model_args,
                 *(["--context", launch.context] if launch.context else []),
                 "--port",
