@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+KERNEL = "import torch; x = torch.ones(1024, device='cuda') * 2; print('KERNEL_OK', float(x.sum().item()), flush=True)"
 CHILD = (
     "import sys, torch;"
     "p = torch.cuda.get_device_properties(0);"
@@ -27,15 +28,15 @@ CHILD = (
 DECOY = "gfx1100"
 
 
-def run_child(cwd: Path) -> dict:
+def run_child(cwd: Path, code: str = CHILD) -> dict:
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     try:
-        r = subprocess.run([sys.executable, "-c", CHILD], cwd = cwd, env = env,
+        r = subprocess.run([sys.executable, "-c", code], cwd = cwd, env = env,
                            capture_output = True, text = True, encoding = "utf-8",
                            errors = "replace", timeout = 900)
         out = r.stdout + "\n" + r.stderr
-        return {"rc": r.returncode, "import_ok": "IMPORT_OK" in r.stdout,
+        return {"rc": r.returncode, "import_ok": "IMPORT_OK" in r.stdout, "kernel_ok": "KERNEL_OK" in r.stdout,
                 "warned": "cannot run this PyTorch build" in out,
                 "warning": next((l for l in out.splitlines() if "cannot run this PyTorch build" in l), None),
                 "arch": next((l.split()[1] for l in r.stdout.splitlines()
@@ -62,22 +63,37 @@ def main() -> int:
     arch = (obs["control"].get("arch") or "").split(":")[0].strip().lower()
     obs["device_arch"] = arch
     src = pack_dir / f"torch_{arch}.kpack" if pack_dir and arch else None
-    if src is None or not src.is_file() or arch == DECOY:
+    obs["variants"] = {}
+    if src is None or not src.is_file() or arch == DECOY or (pack_dir / f"torch_{DECOY}.kpack").exists():
         obs["simulated"] = False
     else:
-        dst = pack_dir / f"torch_{DECOY}.kpack"
-        if dst.exists():
-            obs["simulated"] = False
-            obs["sim_error"] = f"{dst.name} already exists"
-        else:
-            os.replace(src, dst)
+        obs["simulated"] = True
+        aside = pack_dir.parent / f"_aside_{src.name}"
+        decoy = pack_dir / f"torch_{DECOY}.kpack"
+        # rename: the device's pack under another arch's name; empty_decoy: pack gone, empty other-arch file.
+        for variant in ("rename", "empty_decoy"):
+            v: dict = {}
             try:
-                obs["packs_during"] = sorted(p.name for p in pack_dir.iterdir())
-                obs["simulated"] = True
-                obs["sim"] = run_child(args.checkout)
+                if variant == "rename":
+                    os.replace(src, decoy)
+                else:
+                    os.replace(src, aside)
+                    decoy.write_bytes(b"")
+                v["packs_during"] = sorted(p.name for p in pack_dir.iterdir())
+                v["kernel"] = run_child(args.checkout, KERNEL)
+                v["sim"] = run_child(args.checkout)
             finally:
-                os.replace(dst, src)
-            obs["restored"] = src.is_file() and not dst.exists()
+                if variant == "rename":
+                    if decoy.exists():
+                        os.replace(decoy, src)
+                else:
+                    if decoy.exists():
+                        decoy.unlink()
+                    if aside.exists():
+                        os.replace(aside, src)
+            v["restored"] = src.is_file() and not decoy.exists() and not aside.exists()
+            obs["variants"][variant] = v
+        obs["restored"] = all(v["restored"] for v in obs["variants"].values())
     args.out.write_text(json.dumps(obs, indent = 2), encoding = "utf-8")
     return 0
 
