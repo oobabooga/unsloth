@@ -99,7 +99,7 @@ def answers(label):
     r = chat("What is the capital of France? Answer with one word."); check(f"{label}: chat", "paris" in str(r.get("content")).lower(), r.get("content", r))
 def features(label):
     tool = {"type": "function", "function": {"name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
-    r = chat("What is the weather in Paris? Use the tool.", tools = [tool]); check(f"{label}: tool call", "Paris" in json.dumps(r.get("tool_calls")), json.dumps(r.get("tool_calls"))[:160])
+    r = chat("What is the weather in Paris? Use the tool.", tools = [tool]); check(f"{label}: tool call", "Paris" in json.dumps(r.get("tool_calls")), json.dumps(r)[:600])
     raw = b"".join(b"\0" + bytes((255, 0, 0)) * 256 for _ in range(256)); ch = lambda t, b: struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b))
     png = b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw)) + ch(b"IEND", b"")
     r = chat([{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}, {"type": "text", "text": "What colour is this image? One word."}])
@@ -110,7 +110,11 @@ def speed(label):
         seen = len(log_text()); chat(p, max_tokens = 400, chat_template_kwargs = {"enable_thinking": False}); time.sleep(2)
         for n, ms in re.findall(r"(\d+) generated in (\d+) ms", log_text()[seen:])[-1:]: rates.append((int(n), int(ms)))
     total = round(1000 * sum(n for n, _ in rates) / max(1, sum(t for _, t in rates)), 1); results.append((f"{label}: speed", True, f"{total} tok/s")); say("SPEED", label, total, rates)
-def unload(): call("POST", "/api/inference/unload", {"model_path": REPO}); time.sleep(4)
+def keep_engine_logs():
+    out = WORK / "out"; out.mkdir(exist_ok = True)
+    for p in [*HOME.glob("engines/strata/run/*/Strata/launch/*.engine.log"), *HOME.glob("engines/strata/env-*/state/**/launch/*.engine.log")]:
+        shutil.copy(p, out / f"engine-{int(time.time())}-{p.parent.parent.parent.name}-{p.name}")
+def unload(): keep_engine_logs(); call("POST", "/api/inference/unload", {"model_path": REPO}); time.sleep(4)
 
 hub = HF / "hub"; data = hub / ".unsloth-strata"; folder = data / "models/qwen4-35b-a3b"
 def links(): p = folder / NAME; return p.stat().st_nlink if p.exists() else 0
@@ -131,13 +135,13 @@ try:
     view = data / "files" / BUILD
 
     start(MAIN, "main"); install("0.2.28"); a = load("main")
-    if a["context"]: answers("main"); speed("main")
+    if a["context"]: answers("main"); features("main"); speed("main")
     unload(); stop()
 
     start(PR, "pr")
     b = load("PR, Strata already has the build")
     check("PR: a build Strata downloaded stays in its folder", b["model_path"] is None and b["downloaded_gb"] == 0, b)
-    answers("PR, existing install"); unload()
+    answers("PR, existing install"); features("PR, existing install"); unload()
     shutil.move(str(data), str(WORK / "strata-main-data"))
 
     c = load("PR first load")
