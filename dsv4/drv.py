@@ -612,13 +612,17 @@ def main():
 
 def studio_pkg_dir(home):
     """Directory holding the `studio` package the installed Studio imports (site-packages or the --local source tree)."""
-    exe = unsloth_exe(home)
-    py = os.path.join(os.path.dirname(exe), "python.exe" if WIN else "python")
-    rc, out = run([py, "-c", "import importlib.util as u; s=u.find_spec('studio'); print('SPEC', list(s.submodule_search_locations)[0])"])
-    m = re.search(r"SPEC (.+)", out)
-    if not m:
-        raise RuntimeError("cannot locate studio package: %s" % out[-800:])
-    return Path(m.group(1).strip()).parent
+    cands = [home / "unsloth_studio" / "bin" / "python", home / "unsloth_studio" / "Scripts" / "python.exe"]
+    cands += [Path(p).parent / ("Scripts/python.exe" if WIN else "bin/python") for p in glob.glob(str(home / "**" / "pyvenv.cfg"), recursive=True)]
+    out = ""
+    for py in cands:
+        if not py.exists():
+            continue
+        rc, out = run([str(py), "-c", "import importlib.util as u; s=u.find_spec('studio'); print('SPEC', list(s.submodule_search_locations)[0])"])
+        m = re.search(r"SPEC (.+)", out)
+        if m:
+            return Path(m.group(1).strip()).parent
+    raise RuntimeError("cannot locate studio package: %s %s" % ([str(c) for c in cands], out[-600:]))
 
 
 def stop_studio(st):
@@ -661,8 +665,14 @@ def swap_llama_bin(home, which):
 def run_arms(home, env):
     import hashlib, tarfile
     arms = json.loads((HERE / A.arms).read_text(encoding="utf-8"))
-    pkg = studio_pkg_dir(home)
-    RES["studio_pkg_dir"] = str(pkg); RES["arms"] = {}
+    RES["arms"] = {}
+    try:
+        pkg = studio_pkg_dir(home)
+    except Exception as e:  # noqa: BLE001
+        if any(a.get("overlay") or a.get("md5") for a in arms):
+            raise
+        pkg = None; RES["studio_pkg_dir_err"] = str(e)[:800]
+    RES["studio_pkg_dir"] = str(pkg)
     log("studio package parent", pkg)
     for arm in arms:
         name = arm["name"]; R = {"spec": arm}; RES["arms"][name] = R
@@ -672,8 +682,8 @@ def run_arms(home, env):
         if arm.get("overlay"):
             with tarfile.open(HERE / arm["overlay"]) as tf:
                 tf.extractall(pkg)
-        lp = pkg / "studio" / "backend" / "core" / "inference" / "llama_cpp.py"
-        R["llama_cpp_md5"] = hashlib.md5(lp.read_bytes()).hexdigest()
+        lp = pkg / "studio" / "backend" / "core" / "inference" / "llama_cpp.py" if pkg else None
+        R["llama_cpp_md5"] = hashlib.md5(lp.read_bytes()).hexdigest() if lp and lp.exists() else None
         R["md5_ok"] = (R["llama_cpp_md5"] == arm.get("md5")) if arm.get("md5") else None
         log("arm", name, "llama_cpp.py md5", R["llama_cpp_md5"], "ok", R["md5_ok"])
         if arm.get("md5") and not R["md5_ok"]:
