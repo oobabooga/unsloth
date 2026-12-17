@@ -1,0 +1,2277 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index cdc4d390cde0..7299924abbb0 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1798,7 +1798,17 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+         LOG_WRN("%s: --moe-cache-mib auto needs --fit on, not using a MoE cache\n", __func__);
+     }
+ 
+-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
++    // the draft loads after the target model: without a split of its own it would follow the target's fitted split (or the
++    // free memory left by the target), not the placement the fit priced
++    if (params.fit_params && params.speculative.has_dft() && common_fit_extra_split(params.speculative.draft.tensor_split, 128)) {
++        std::string ts;
++        for (size_t i = 0; i < 128 && params.speculative.draft.tensor_split[i] > 0.0f; i++) {
++            ts += (ts.empty() ? "" : ",") + std::to_string(int64_t(params.speculative.draft.tensor_split[i]));
++        }
++        COM_INF("fit: loading the draft model with the split it was measured with: %s (LLAMA_FIT_DRAFT_SPLIT=0 to inherit the target's)\n", ts.c_str());
++    }
++
++    llama_model * model = common_fit_refuses_load() ? nullptr : common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+         return;
+     }
+diff --git a/common/common.h b/common/common.h
+index f33b2d009018..b8ff4f7ea22c 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -380,6 +380,8 @@ struct common_params_speculative_draft {
+ 
+     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+ 
++    float tensor_split[128] = {0}; // split of the draft model over its devices, all 0 = the target's (--fit sets the one it measured)
++
+     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+ };
+ 
+diff --git a/common/fit-host-budget.h b/common/fit-host-budget.h
+new file mode 100644
+index 000000000000..43b9a1663c42
+--- /dev/null
++++ b/common/fit-host-budget.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// system memory budget of the fit's last rung: pure helpers, so the platform arithmetic is testable with injected values
++// (tests/test-fit-host-budget.cpp). The platform readers are in fit.cpp (common_fit_host_free) and follow the mlock budget of
++// src/llama-mlock-budget.h: Windows = min(available physical, commit left), macOS = free + inactive + purgeable pages
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++// the fit keeps at least this much system memory free
++static constexpr int64_t COMMON_FIT_HOST_FLOOR = int64_t(1024) * 1024 * 1024;
++
++// Windows: the pages must be both resident and committed, so the smaller of the two
++static inline int64_t common_fit_host_avail_windows(uint64_t avail_phys, uint64_t avail_page_file) {
++    return int64_t(std::min(avail_phys, avail_page_file));
++}
++
++// macOS: pages the kernel can hand out without paging
++static inline int64_t common_fit_host_avail_apple(uint64_t free_pages, uint64_t inactive_pages, uint64_t purgeable_pages, uint64_t page_size) {
++    return int64_t((free_pages + inactive_pages + purgeable_pages) * page_size);
++}
++
++// system memory left after a placement: host_need = KV cache and compute buffers in system memory (+ weights unless mapped),
++// uma_used = what the placement puts on devices that share system memory (integrated GPUs: their buffers are system RAM)
++static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need, int64_t uma_used) {
++    return host_free - host_need - uma_used;
++}
++
++// whether the placement keeps the floor free; host_free < 0 means unknown (no check)
++static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
++    return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
++}
++
++// integrated GPU with weights mapped in system memory: the mapped weights the GPU does not hold are read from the same RAM its
++// buffers take, so the GPU keeps a reserve for their working set: min(25% of those weights, max(4 GiB, 10% of system RAM)).
++// override_mib >= 0 (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB) replaces it, 0 = no reserve
++static inline int64_t common_fit_igpu_mapped_reserve(int64_t mapped_cpu, int64_t host_total, int64_t override_mib) {
++    if (override_mib >= 0) {
++        return override_mib * 1024 * 1024;
++    }
++    if (mapped_cpu <= 0) {
++        return 0;
++    }
++    const int64_t cap = std::max<int64_t>(int64_t(4) * 1024 * 1024 * 1024, host_total / 10);
++    return std::min(mapped_cpu / 4, cap);
++}
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 17a5a72329d9..66282efaca49 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -22,6 +22,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <functional>
++#include <map>
+ #include <set>
+ #include <string>
+ #include <type_traits>
+@@ -50,6 +51,9 @@ enum common_layer_fraction_t {
+     LAYER_FRACTION_MOE  = 4, // everything but sparse MoE weights
+ };
+ 
++static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
++static std::vector<float> g_fit_extra_split; // free MiB of each device of the extra model when it was measured (its default split)
++
+ class common_params_fit_exception : public std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+@@ -521,6 +525,59 @@ common_device_memory_data_vec common_get_device_memory_data(
+     return ret;
+ }
+ 
++// device memory each further context takes on dev beyond its buffers: its own backend, which on CUDA/HIP with the cuBLAS
++// handle created at init (GGML_CUDA_BLAS_PREINIT) holds a handle and workspace. A first backend loads what the process shares
++// (BLAS libraries), a second one shows the per-context part. Measured once per device; LLAMA_FIT_CTX_OVERHEAD=0: not counted
++int64_t common_fit_backend_overhead(ggml_backend_dev_t dev) {
++    static const bool enabled = [] {
++        const char * env = getenv("LLAMA_FIT_CTX_OVERHEAD");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    if (!enabled || dev == nullptr ||
++            (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
++        return 0;
++    }
++    static std::map<ggml_backend_dev_t, int64_t> measured;
++    const auto it = measured.find(dev);
++    if (it != measured.end()) {
++        return it->second;
++    }
++    int64_t overhead = 0;
++    ggml_backend_t first = ggml_backend_dev_init(dev, nullptr);
++    if (first != nullptr) {
++        size_t free0 = 0;
++        size_t free1 = 0;
++        size_t total = 0;
++        ggml_backend_dev_memory(dev, &free0, &total);
++        ggml_backend_t second = ggml_backend_dev_init(dev, nullptr);
++        ggml_backend_dev_memory(dev, &free1, &total);
++        if (second != nullptr) {
++            overhead = std::max<int64_t>(0, int64_t(free0) - int64_t(free1));
++            ggml_backend_free(second);
++        }
++        ggml_backend_free(first);
++    }
++    measured[dev] = overhead;
++    if (overhead > 0) {
++        LOG_INF("%s: each further context on %s takes %" PRId64 " MiB of device memory (LLAMA_FIT_CTX_OVERHEAD=0 to not count it)\n",
++            __func__, ggml_backend_dev_name(dev), overhead/(1024*1024));
++    }
++    return overhead;
++}
++
++// the extra model runs in a context of its own: one backend overhead on each device of the extra model
++static void common_fit_add_extra_ctx_overhead(const std::vector<ggml_backend_dev_t> & devs, const std::vector<ggml_backend_dev_t> & devs_extra,
++        std::vector<llama_device_memory_data> & dmds_extra) {
++    for (ggml_backend_dev_t dev : devs_extra) {
++        for (size_t id = 0; id < devs.size(); id++) {
++            if (devs[id] == dev) {
++                dmds_extra[id].mb.context += common_fit_backend_overhead(dev);
++                break;
++            }
++        }
++    }
++}
++
+ // drafts that borrow token_embd/output from their target (DFlash, DSpark, Eagle3) cannot create a context on their
+ // own: while measuring such a draft, give it an allocation-free target context as ctx_other (its memory is counted with
+ // the main model, not here) and the backend top-k samplers the speculative decoder installs on the draft
+@@ -572,6 +629,99 @@ struct common_fit_draft_target {
+         }
+     }
+ 
++    // what the speculative decoder adds to the target once the draft is attached (common_speculative_impl_draft_dflash and
++    // eagle3): extraction of the target layers the draft reads grows the target's compute buffers, and DFlash/DSpark decoders
++    // read them from a device buffer of n_layers x n_embd x n_batch floats on the target's output device
++    // (llama_context::layer_inp_dev_alloc); added to dmds_extra (laid out on devs, host last). LLAMA_FIT_DRAFT_HOOKUP=0: off
++    void add_hookup(const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs,
++            std::vector<llama_device_memory_data> & dmds_extra, ggml_log_level log_level) {
++        static const bool enabled = [] {
++            const char * env = getenv("LLAMA_FIT_DRAFT_HOOKUP");
++            return env == nullptr || atoi(env) != 0;
++        }();
++        if (!enabled || ctx == nullptr || dmds_extra.size() != devs.size() + 1) {
++            return;
++        }
++
++        std::vector<int32_t> ids;
++        char arch[64] = {0};
++        {
++            struct user_data_t {
++                ggml_log_callback callback;
++                void * user_data;
++                ggml_log_level min_level;
++            } ud;
++            llama_log_get(&ud.callback, &ud.user_data);
++            ud.min_level = log_level;
++            llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
++                const user_data_t * ud = (const user_data_t *) user_data;
++                ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
++            }, &ud);
++            llama_model_params mp = *extra->mparams;
++            mp.no_alloc  = true;
++            mp.load_mode = LLAMA_LOAD_MODE_NONE;
++            llama_model * dft = common_model_load(extra->paths_model, mp);
++            llama_log_set(ud.callback, ud.user_data);
++            if (dft == nullptr) {
++                return;
++            }
++            const int32_t * p = llama_model_target_layer_ids(dft);
++            ids.assign(p, p + llama_model_target_layer_ids_n(dft));
++            llama_model_meta_val_str(dft, "general.architecture", arch, sizeof(arch));
++            llama_model_free(dft);
++        }
++        if (ids.empty()) {
++            return;
++        }
++
++        auto dev_index = [&](ggml_backend_dev_t dev) {
++            for (size_t id = 0; id < devs.size(); id++) {
++                if (devs[id] == dev) {
++                    return id;
++                }
++            }
++            return devs.size(); // host
++        };
++
++        const llama_memory_breakdown before = llama_get_memory_breakdown(ctx);
++        const int32_t n_layer = llama_model_n_layer(model);
++        uint32_t n_inp     = 0;
++        bool     ascending = true;
++        for (size_t k = 0; k < ids.size(); k++) {
++            ascending = ascending && (k == 0 || ids[k] > ids[k - 1]);
++            if (ids[k] >= 0 && ids[k] < n_layer) {
++                llama_set_embeddings_layer_inp(ctx, (uint32_t) ids[k], true);
++                n_inp++;
++            }
++        }
++        llama_sched_reserve(ctx);
++        const llama_memory_breakdown after = llama_get_memory_breakdown(ctx);
++
++        std::vector<int64_t> added(devs.size() + 1, 0);
++        for (const auto & [buft, mb] : after) {
++            const auto it = before.find(buft);
++            const int64_t grown = int64_t(mb.compute) - (it == before.end() ? 0 : int64_t(it->second.compute));
++            if (grown > 0) {
++                added[dev_index(ggml_backend_buft_get_device(buft))] += grown;
++            }
++        }
++
++        const char * dev_env = getenv("LLAMA_DFLASH_DEV");
++        if (strcmp(arch, "dflash") == 0 && ascending && n_inp > 0 && (dev_env == nullptr || atoi(dev_env) != 0)) {
++            const int64_t bytes = int64_t(n_inp) * llama_model_n_embd(model) * llama_n_batch(ctx) * int64_t(sizeof(float));
++            ggml_backend_dev_t dev = llama_model_get_dev_output(model);
++            added[dev == nullptr ? devs.size() : dev_index(dev)] += bytes;
++        }
++
++        for (size_t id = 0; id < added.size(); id++) {
++            if (added[id] > 0) {
++                dmds_extra[id].mb.context += added[id];
++                LOG_TRC("%s: the draft's hookup on the target adds %" PRId64 " MiB on %s\n", __func__, added[id]/(1024*1024),
++                    id < devs.size() ? ggml_backend_dev_name(devs[id]) : "the host");
++            }
++        }
++    }
++
+     ~common_fit_draft_target() {
+         *cparams_dft = cparams_dft_orig;
+         for (llama_sampler * chain : chains) {
+@@ -591,6 +741,9 @@ static void common_params_fit_impl(
+         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+     }
+     constexpr int64_t MiB = 1024*1024;
++    common_fit_reset_shortfalls();
++    g_fit_refusal.clear();
++    g_fit_extra_split.clear();
+     typedef std::vector<llama_device_memory_data> dmds_t;
+     const llama_model_params default_mparams = llama_model_default_params();
+ 
+@@ -610,6 +763,7 @@ static void common_params_fit_impl(
+     std::string placement_extra;  // main model placement that memory was measured at, for a shared model
+     bool        share_compute_extra  = false; // extra model shares compute buffers with main model (same devices)
+     bool        logged_share_compute = false;
++    std::map<std::string, dmds_t> hookup_extra; // what attaching the draft adds to the target, per context size and placement
+ 
+     // a context that shares the main model runs on its weights wherever the fit puts them, so its memory follows the placement of the main model as well as the context size
+     auto placement_key = [&](const llama_model_params * mp) {
+@@ -668,6 +822,19 @@ static void common_params_fit_impl(
+ 
+             dmds_extra = dmds_t(devs.size() + 1);
+             dmds_extra.back().mb = measured.back().mb;
++
++            // with no tensor split the loader splits a model by the free memory of its devices at load time; for a draft that is
++            // after the target model took its share, so it lands elsewhere than measured here. Keep the split it was measured with.
++            g_fit_extra_split.clear();
++            bool split_default = true;
++            for (size_t je = 0; extra->mparams->tensor_split != nullptr && je < devs_extra.size(); je++) {
++                split_default = split_default && extra->mparams->tensor_split[je] == 0.0f;
++            }
++            if (!extra->shares_model && split_default && devs_extra.size() > 1) {
++                for (size_t je = 0; je < devs_extra.size(); je++) {
++                    g_fit_extra_split.push_back(float(std::max<int64_t>(measured[je].free, 0) / MiB));
++                }
++            }
+             for (size_t je = 0; je < devs_extra.size(); je++) {
+                 for (size_t id = 0; id < devs.size(); id++) {
+                     if (devs_extra[je] == devs[id]) {
+@@ -678,6 +845,7 @@ static void common_params_fit_impl(
+                     }
+                 }
+             }
++            common_fit_add_extra_ctx_overhead(devs, devs_extra, dmds_extra);
+             if (extra->shares_model) {
+                 for (llama_device_memory_data & dmd : dmds_extra) {
+                     dmd.mb.model = 0;
+@@ -691,6 +859,21 @@ static void common_params_fit_impl(
+             placement_extra = placement;
+         }
+ 
++        // what attaching the draft adds to the target depends on where the target's layers are, so it is measured per placement
++        if (!extra->shares_model) {
++            const std::string key = std::to_string(cparams->n_ctx) + "|" + placement_key(mp);
++            auto it = hookup_extra.find(key);
++            if (it == hookup_extra.end()) {
++                dmds_t added(devs.size() + 1);
++                common_fit_draft_target draft_target(paths_model, mp, cparams, extra->cparams, extra->backend_sampling, log_level);
++                draft_target.add_hookup(extra, devs, added, log_level);
++                it = hookup_extra.emplace(key, std::move(added)).first;
++            }
++            for (size_t id = 0; id < dmds.size() && id < it->second.size(); id++) {
++                dmds[id].mb.context += it->second[id].mb.context;
++            }
++        }
++
+         size_t saved_dev_compute = 0;
+         for (size_t id = 0; id < dmds.size(); id++) {
+             dmds[id].mb.model   += dmds_extra[id].mb.model;
+@@ -849,6 +1032,16 @@ static void common_params_fit_impl(
+             margins.push_back(margins_s[id]);
+         }
+     }
++    {
++        // integrated GPUs keep a reserve for the working set of the weights left mapped in system memory
++        std::vector<int64_t> dev_free;
++        int64_t model_total = int64_t(dmds_full.back().mb.model);
++        for (size_t id = 0; id < nd; id++) {
++            dev_free.push_back(dmds_full[id].free);
++            model_total += int64_t(dmds_full[id].mb.model);
++        }
++        common_fit_add_igpu_mapped_reserve(devs, dev_free, model_total, common_fit_weights_mapped(mparams), margins);
++    }
+ 
+     std::vector<std::string> dev_names;
+     {
+@@ -1585,6 +1778,41 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
++        // last device of the back-to-front fill: a device still below its target holds as few layers as it can and the context is
++        // fixed, so shrink the prompt ubatch (the compute buffer scales with context x ubatch) until the projector and the draft
++        // model, which the server can still move to the CPU, cover what is missing
++        for (uint32_t n_ubatch_min = common_fit_ubatch_min(cparams->n_ubatch);
++                id == 0 && cparams->n_ubatch > n_ubatch_min && !common_fit_shortfalls_covered(); ) {
++            const uint32_t n_ubatch_prev = cparams->n_ubatch;
++            cparams->n_ubatch = std::max(n_ubatch_min, n_ubatch_prev / 2);
++            LOG_WRN("%s: n_ubatch %u -> %u: with this context size the compute buffer does not fit the free memory target "
++                "(LLAMA_FIT_UBATCH_MIN sets the floor, LLAMA_FIT_UBATCH_STEPDOWN=0 keeps n_ubatch)\n", __func__, n_ubatch_prev, cparams->n_ubatch);
++            mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
++            common_fit_reset_shortfalls();
++            for (size_t jd = 0; jd < nd; jd++) {
++                common_fit_note_device(devs[jd], dmds_full[jd].free - mem[jd], margins[jd], dmds_extra.empty() ? 0 : int64_t(dmds_extra[jd].mb.total()));
++            }
++        }
++        if (id == 0) {
++            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap)
++            const int64_t host_free = common_fit_host_free();
++            int64_t host_need = -1;
++            if (host_free >= 0) {
++                llama_model_params mparams_host = *mparams;
++                set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
++                const dmds_t dmds_host = common_get_device_memory_data_impl(
++                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++                const llama_memory_breakdown_data & host = dmds_host.back().mb;
++                host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
++            }
++            // an integrated GPU's buffers are system RAM too
++            int64_t uma_used = 0;
++            for (size_t jd = 0; jd < nd; jd++) {
++                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
++            }
++            common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
++        }
+     }
+     // writes the placement of steps 3 and 4, or the one with all experts in system memory if they could not place every layer in device memory
+     auto set_final_placement = [&]() {
+@@ -1745,6 +1973,7 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
+     }
+ 
+     // print info for devices that were not changed during the conversion from dense only to full layers:
+@@ -1753,6 +1982,7 @@ static void common_params_fit_impl(
+         LOG_TRC(
+             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
++        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
+     }
+ 
+     set_final_placement();
+@@ -2025,6 +2255,7 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
+             ret.back().mb.context += measured[je].mb.total();
+         }
+     }
++    common_fit_add_extra_ctx_overhead(devs, devs_extra, ret);
+     if (extra->shares_model) {
+         for (llama_device_memory_data & dmd : ret) {
+             dmd.mb.model = 0;
+@@ -2105,8 +2336,18 @@ uint32_t common_fit_n_ubatch(
+ 
+             if (extra != nullptr) {
+                 extra->cparams->n_ctx = cparams->n_ctx;
++                // a draft that borrows its target's embeddings (DFlash, DSpark, Eagle3) needs the target context as ctx_other, as in
++                // common_params_fit_impl; without it the measurement throws and the growth stops at the first step
++                std::unique_ptr<common_fit_draft_target> draft_target;
++                if (!extra->shares_model) {
++                    draft_target.reset(new common_fit_draft_target(
++                        paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
++                }
+                 bool outside = false;
+-                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
++                std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
++                if (draft_target) {
++                    draft_target->add_hookup(extra, devs, dmds_extra, log_level);
++                }
+                 const bool no_pp     = devs.size() <= 1 || mparams->split_mode != LLAMA_SPLIT_MODE_LAYER || cparams->moe_cache_size > 0;
+                 const bool share_cmp = extra->shares_compute && no_pp && common_fit_extra_same_devs;
+                 for (size_t id = 0; id < dmds.size(); id++) {
+@@ -2507,3 +2748,235 @@ void common_fit_print(
+     printf("%zu ", dmd.back().mb.compute/1024/1024);
+     printf("\n");
+ }
++
++#include "fit-host-budget.h"
++
++#if defined(_WIN32)
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#elif defined(__APPLE__)
++#    include <mach/mach.h>
++#endif
++
++static std::vector<common_fit_shortfall> g_fit_shortfalls;
++static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_sidecars; // per device: bytes of the target the server can move to the CPU
++
++std::vector<common_fit_shortfall> common_fit_last_shortfalls() {
++    return g_fit_shortfalls;
++}
++
++void common_fit_reset_shortfalls() {
++    g_fit_shortfalls.clear();
++}
++
++void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra) {
++    // a later placement step reprints every device: its projection replaces the earlier one
++    auto it = g_fit_shortfalls.begin();
++    while (it != g_fit_shortfalls.end() && it->dev != dev) {
++        ++it;
++    }
++    const bool known = it != g_fit_shortfalls.end() && it->deficit == target - projected_free;
++    if (it != g_fit_shortfalls.end()) {
++        g_fit_shortfalls.erase(it);
++    }
++    if (projected_free >= target) {
++        return;
++    }
++    g_fit_shortfalls.push_back({ dev, target - projected_free, extra, projected_free });
++    if (!known) {
++        constexpr int64_t MiB = 1024*1024;
++        LOG_WRN("%s: %s is projected to keep %" PRId64 " MiB free, %" PRId64 " MiB below its target of %" PRId64 " MiB: "
++            "nothing more can move to system memory with this context size\n", __func__,
++            dev ? ggml_backend_dev_name(dev) : "?", projected_free/MiB, (target - projected_free)/MiB, target/MiB);
++    }
++}
++
++void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes) {
++    for (auto & sc : g_fit_sidecars) {
++        if (sc.first == dev) {
++            sc.second += bytes;
++            return;
++        }
++    }
++    g_fit_sidecars.push_back({ dev, bytes });
++}
++
++bool common_fit_shortfalls_covered() {
++    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
++        int64_t movable = sf.extra;
++        for (const auto & sc : g_fit_sidecars) {
++            movable += sc.first == sf.dev ? sc.second : 0;
++        }
++        if (sf.deficit > movable) {
++            return false;
++        }
++    }
++    return true;
++}
++
++uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
++    const char * stepdown = getenv("LLAMA_FIT_UBATCH_STEPDOWN");
++    if ((stepdown != nullptr && atoi(stepdown) == 0) || n_ubatch != llama_context_default_params().n_ubatch) {
++        return n_ubatch; // switched off, or the ubatch was chosen (-ub other than the default)
++    }
++    const char * min_env = getenv("LLAMA_FIT_UBATCH_MIN");
++    const int    n_min   = min_env != nullptr ? atoi(min_env) : 64;
++    return uint32_t(std::min<int>(std::max(n_min, 1), int(n_ubatch)));
++}
++
++int64_t common_fit_host_free() {
++#if defined(__linux__)
++    // MemAvailable, capped by this process's cgroup v2 limit (containers)
++    int64_t res = -1;
++    if (FILE * f = fopen("/proc/meminfo", "r")) {
++        char line[256];
++        long long kib = -1;
++        while (fgets(line, sizeof(line), f) != nullptr) {
++            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
++                res = int64_t(kib) * 1024;
++                break;
++            }
++        }
++        fclose(f);
++    }
++    auto read_i64 = [](const char * path) -> int64_t {
++        long long v = -1;
++        if (FILE * f = fopen(path, "r")) {
++            if (fscanf(f, "%lld", &v) != 1) {
++                v = -1; // "max": no limit
++            }
++            fclose(f);
++        }
++        return v;
++    };
++    const int64_t cg_max = read_i64("/sys/fs/cgroup/memory.max");
++    const int64_t cg_cur = read_i64("/sys/fs/cgroup/memory.current");
++    if (res >= 0 && cg_max > 0 && cg_cur >= 0) {
++        res = std::min(res, std::max<int64_t>(0, cg_max - cg_cur));
++    }
++    return res;
++#elif defined(_WIN32)
++    MEMORYSTATUSEX status;
++    status.dwLength = sizeof(status);
++    if (!GlobalMemoryStatusEx(&status)) {
++        return -1;
++    }
++    return common_fit_host_avail_windows(status.ullAvailPhys, status.ullAvailPageFile);
++#elif defined(__APPLE__)
++    vm_statistics64_data_t vm;
++    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
++        return -1;
++    }
++    return common_fit_host_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size);
++#else
++    return -1; // unknown: no host check
++#endif
++}
++
++bool common_fit_weights_mapped(const llama_model_params * mparams) {
++    return llama_supports_mmap() && (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
++        mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
++}
++
++bool common_fit_refuses_load() {
++    if (g_fit_refusal.empty()) {
++        return false;
++    }
++    LOG_ERR("%s: not loading the model: %s\n", __func__, g_fit_refusal.c_str());
++    return true;
++}
++
++void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used) {
++    constexpr int64_t MiB = 1024*1024;
++    std::string reason;
++    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
++        // the projector and the draft model the server can still move to the CPU count as free
++        int64_t movable = sf.extra;
++        for (const auto & sc : g_fit_sidecars) {
++            movable += sc.first == sf.dev ? sc.second : 0;
++        }
++        if (sf.deficit > movable) {
++            reason += string_format("%s%s is %" PRId64 " MiB short of its free memory target with the fewest layers it can hold, "
++                "n_ubatch = %s and the projector and draft model on the CPU", reason.empty() ? "" : "; ",
++                sf.dev ? ggml_backend_dev_name(sf.dev) : "?", (sf.deficit - movable)/MiB, "the smallest allowed");
++        }
++    }
++    if (host_need >= 0 && !common_fit_host_fits(host_free, host_need, uma_used)) {
++        reason += string_format("%ssystem memory: this placement needs %" PRId64 " MiB (KV cache, compute buffers%s%s) of %" PRId64
++            " MiB available, keeping %" PRId64 " MiB free", reason.empty() ? "" : "; ", (host_need + uma_used)/MiB,
++            common_fit_weights_mapped(mparams) ? "" : ", weights", uma_used > 0 ? ", integrated GPU buffers" : "",
++            host_free/MiB, COMMON_FIT_HOST_FLOOR/MiB);
++    }
++    if (reason.empty()) {
++        return;
++    }
++    reason += ". Lower the context size (-c), use fewer parallel slots, free device or system memory, or lower --fit-target";
++    const char * env = getenv("LLAMA_FIT_ALLOW_SHORTFALL");
++    if (env != nullptr && atoi(env) != 0) {
++        LOG_WRN("%s: %s (loading anyway: LLAMA_FIT_ALLOW_SHORTFALL is set)\n", __func__, reason.c_str());
++        return;
++    }
++    LOG_ERR("%s: the model does not fit at this context size: %s\n", __func__, reason.c_str());
++    // a failed fit leaves the params unfitted and the caller would load with them: common_fit_refuses_load() stops that load
++    g_fit_refusal = reason;
++    throw common_params_fit_exception("the model does not fit at this context size (LLAMA_FIT_ALLOW_SHORTFALL=1 loads anyway)");
++}
++
++
++void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
++        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins) {
++    constexpr int64_t MiB = 1024*1024;
++    if (!weights_mapped) {
++        return;
++    }
++    const char *  env          = getenv("LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB");
++    const int64_t override_mib = env != nullptr ? std::max(0, atoi(env)) : -1;
++    int64_t host_total = 0;
++    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
++        size_t free = 0;
++        size_t total = 0;
++        ggml_backend_dev_memory(cpu, &free, &total);
++        host_total = int64_t(total);
++    }
++    static bool logged = false;
++    for (size_t id = 0; id < devs.size() && id < margins.size() && id < dev_free.size(); id++) {
++        if (ggml_backend_dev_type(devs[id]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        // the weights that cannot be on the GPU even if it fills to its target stay mapped in system memory
++        const int64_t on_dev_max = std::max<int64_t>(0, dev_free[id] - margins[id]);
++        const int64_t mapped_cpu = std::max<int64_t>(0, model_total - on_dev_max);
++        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, override_mib);
++        if (reserve <= 0) {
++            continue;
++        }
++        margins[id] += reserve;
++        if (!logged) {
++            logged = true;
++            LOG_INF("%s: %s shares system memory with %" PRId64 " MiB of mapped weights: keeping %" PRId64 " MiB more free for "
++                "their working set (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB sets it, 0 = off)\n", __func__, ggml_backend_dev_name(devs[id]),
++                mapped_cpu/MiB, reserve/MiB);
++        }
++    }
++}
++
++bool common_fit_extra_split(float * tensor_split, size_t n) {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_FIT_DRAFT_SPLIT");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    float sum = 0.0f;
++    for (float x : g_fit_extra_split) {
++        sum += x;
++    }
++    if (!enabled || sum <= 0.0f || g_fit_extra_split.size() > n) {
++        return false;
++    }
++    for (size_t i = 0; i < n; i++) {
++        tensor_split[i] = i < g_fit_extra_split.size() ? g_fit_extra_split[i] : 0.0f;
++    }
++    return true;
++}
+diff --git a/common/fit.h b/common/fit.h
+index 38e4e8b541db..b7948bdb7c90 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -80,6 +80,47 @@ void common_fit_print(
+ 
+ void common_memory_breakdown_print(const llama_context * ctx);
+ 
++// devices the last common_fit_params left below their free memory target, e.g. the context is fixed by --fit-ctx and nothing
++// more could move to system memory: the fit still loads, so a projector or draft model loaded next goes into the missing memory
++struct common_fit_shortfall {
++    ggml_backend_dev_t dev;
++    int64_t deficit; // bytes below the target
++    int64_t extra;   // bytes of the extra (draft) model the fit placed on the device
++    int64_t free;    // projected free bytes, negative if even this placement does not fit
++};
++
++std::vector<common_fit_shortfall> common_fit_last_shortfalls();
++
++// used by the fit: record the projection of a device, warn when it is below its target
++void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra);
++void common_fit_reset_shortfalls();
++
++// bytes of a device's free memory target the server can still move to the CPU (the projector); the fit shrinks n_ubatch only for
++// the part of a shortfall that these and the extra model on the device cannot cover
++void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
++bool common_fit_shortfalls_covered();
++// smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
++uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
++// available system memory in bytes, -1 if unknown (Linux: MemAvailable capped by the cgroup v2 limit; Windows: min(available
++// physical, commit left); macOS: free + inactive + purgeable pages)
++int64_t common_fit_host_free();
++// the weights in system memory are mapped from the file (page cache), not allocated
++bool common_fit_weights_mapped(const llama_model_params * mparams);
++// last rung of the fit: a device still below its target after the sidecars move and n_ubatch reached its floor, or system memory
++// below host_need + uma_used (integrated GPU buffers) + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
++void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used);
++// true (and logs why) if the last fit refused the load: the caller must not load the model
++bool common_fit_refuses_load();
++// the split of the draft model over its devices when the last fit measured it (free memory, the loader default then) into
++// tensor_split[0..n); false if there is none (one device, an explicit split, no draft) or LLAMA_FIT_DRAFT_SPLIT=0
++bool common_fit_extra_split(float * tensor_split, size_t n);
++// device memory each further context (draft, projector) takes on dev beyond its buffers (backend, cuBLAS handle and workspace)
++int64_t common_fit_backend_overhead(ggml_backend_dev_t dev);
++// integrated GPUs with weights mapped in system memory: add common_fit_igpu_mapped_reserve to their target in margins (used by the fit)
++// dev_free: free memory per device, model_total: weight bytes of the whole model
++void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
++        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins);
++
+ // one row of the memory breakdown: a device, the host or another buffer type
+ struct common_memory_breakdown_row {
+     enum kind_t { DEVICE, HOST, BUFFER_TYPE };
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 0af351404555..204ce724c2ce 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3918,6 +3918,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
+         result.model                 = params_spec.mparams;
+         result.n_gpu_layers          = params_spec.n_gpu_layers;
+         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
++        if (std::any_of(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), [](float x) { return x > 0.0f; })) {
++            std::copy(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), std::begin(result.tensor_split));
++        }
+ 
+         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
+         // (the device list is null-terminated, so a single device means size 2)
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 3d4ea532a97a..da6b1ad9a676 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -120,6 +120,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+ 
+ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+ 
++// device of the output layer, nullptr for the CPU
++LLAMA_API ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model);
++
+ // smallest MoE cache size that caches every layer with all of its experts in host memory, 0 if no layer would be cached
+ LLAMA_API size_t llama_model_moe_cache_min_size(const struct llama_model * model);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c7f5e06f5f9f..4b613c2aee03 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1189,6 +1189,38 @@ static void dsv4_set_kq_mask(
+     GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+ 
++    if (plan.pool) {
++        // unified compressed cache: a token sees the rows its sequence maps for its first n_visible blocks
++        GGML_ASSERT(n_stream == 1 && plan.seq.size() == n_tokens);
++
++        const int64_t n_kv = dst->ne[0];
++        const int64_t ps   = plan.pool->get_page_size();
++
++        const auto fill = [&](auto * data, auto zero, auto ninf) {
++            for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
++                auto * row = data + i*n_kv;
++                std::fill(row, row + n_kv, ninf);
++
++                const int64_t n_visible = plan.n_visible[i];
++                const auto & table = plan.pool->get_table(plan.seq[i]);
++                for (int64_t lp = 0; lp*ps < n_visible; ++lp) {
++                    GGML_ASSERT(lp < (int64_t) table.size() && table[lp] >= 0);
++                    const int64_t r0 = (int64_t) table[lp]*ps;
++                    const int64_t n  = std::min(ps, n_visible - lp*ps);
++                    GGML_ASSERT(r0 + n <= n_kv);
++                    std::fill(row + r0, row + r0 + n, zero);
++                }
++            }
++        };
++
++        if (dst->type == GGML_TYPE_F32) {
++            fill((float *) dst->data, 0.0f, -INFINITY);
++        } else {
++            fill((ggml_fp16_t *) dst->data, llama_cast<ggml_fp16_t>(0.0f), llama_cast<ggml_fp16_t>(-INFINITY));
++        }
++        return;
++    }
++
+     if (dst->type == GGML_TYPE_F32) {
+         float * data = (float *) dst->data;
+ 
+diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
+index 5f2a47a3e861..938a97edc448 100644
+--- a/src/llama-kv-cache-dsv4.cpp
++++ b/src/llama-kv-cache-dsv4.cpp
+@@ -25,6 +25,17 @@ static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
+ static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
+ static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
+ 
++// unified KV: rows per page of the shared compressed-row pool (rounded up to the V4.1 candidate block size)
++static constexpr uint32_t DSV4_POOL_PAGE = 64;
++
++static bool dsv4_unified_kv_enabled() {
++    static const bool res = []() {
++        const char * env = getenv("LLAMA_DSV4_UNIFIED_KV");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    return res;
++}
++
+ static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
+     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
+ }
+@@ -336,6 +347,63 @@ static void dsv4_state_read_tensor_streams(
+     }
+ }
+ 
++// a sequence's rows of a pooled (unified) compressed cache, in logical order: the same bytes as its stream
++// of the per-sequence layout
++static void dsv4_state_write_tensor_pool(
++        llama_io_write_i          & io,
++        ggml_tensor               * tensor,
++        uint32_t                    n_rows,
++        const llama_dsv4_row_pool & pool,
++        llama_seq_id                seq_id) {
++    const int32_t  type_i   = (int32_t) tensor->type;
++    const uint64_t ne0      = tensor->ne[0];
++    const uint64_t rows     = n_rows;
++    const uint64_t row_size = ggml_row_size(tensor->type, tensor->ne[0]);
++
++    io.write(&type_i,   sizeof(type_i));
++    io.write(&ne0,      sizeof(ne0));
++    io.write(&rows,     sizeof(rows));
++    io.write(&row_size, sizeof(row_size));
++
++    const uint32_t ps = pool.get_page_size();
++    for (uint32_t r0 = 0; r0 < n_rows; r0 += ps) {
++        const int64_t row = pool.row(seq_id, r0);
++        if (row < 0) {
++            throw std::runtime_error("DSV4 state: compressed row is not mapped in the row pool");
++        }
++        io.write_tensor(tensor, (size_t) row*row_size, (size_t) std::min(ps, n_rows - r0)*row_size);
++    }
++}
++
++static void dsv4_state_read_tensor_pool(
++        llama_io_read_i           & io,
++        ggml_tensor               * tensor,
++        uint32_t                    n_rows,
++        const llama_dsv4_row_pool & pool,
++        llama_seq_id                seq_id) {
++    int32_t  type_i_ref;
++    uint64_t ne0_ref;
++    uint64_t rows_ref;
++    uint64_t row_size_ref;
++
++    io.read(&type_i_ref,   sizeof(type_i_ref));
++    io.read(&ne0_ref,      sizeof(ne0_ref));
++    io.read(&rows_ref,     sizeof(rows_ref));
++    io.read(&row_size_ref, sizeof(row_size_ref));
++
++    const uint64_t row_size = ggml_row_size(tensor->type, tensor->ne[0]);
++    if (type_i_ref != (int32_t) tensor->type || ne0_ref != (uint64_t) tensor->ne[0] || rows_ref != n_rows || row_size_ref != row_size) {
++        throw std::runtime_error("DSV4 state tensor metadata mismatch");
++    }
++
++    const uint32_t ps = pool.get_page_size();
++    for (uint32_t r0 = 0; r0 < n_rows; r0 += ps) {
++        const int64_t row = pool.row(seq_id, r0);
++        GGML_ASSERT(row >= 0);
++        io.read_tensor(tensor, (size_t) row*row_size, (size_t) std::min(ps, n_rows - r0)*row_size);
++    }
++}
++
+ // serialized compressed-KV layers: all except per-device mirrors (kv_src[il] != il), refilled from their source on read
+ static std::vector<uint32_t> dsv4_k_cache_state_layers(const llama_kv_cache * kv, const std::vector<int32_t> & kv_src) {
+     std::vector<uint32_t> res;
+@@ -353,12 +421,15 @@ static void dsv4_state_write_k_cache(
+         llama_seq_id          seq_id,
+         llama_state_seq_flags flags,
+         uint32_t              n_rows,
+-        const std::vector<int32_t> & kv_src) {
++        const std::vector<int32_t> & kv_src,
++        const llama_dsv4_row_pool * pool) {
+     GGML_UNUSED(flags);
+ 
+     uint32_t s0;
+     uint32_t ns;
+     dsv4_state_src_stream_range(kv->get_n_stream(), seq_id, s0, ns);
++    // pooled: a single sequence is written in its logical row order, the whole state as the raw stream
++    const bool by_pool = pool && seq_id >= 0;
+ 
+     const uint32_t version = DSV4_K_CACHE_STATE_VER;
+     const uint32_t kv_size = kv->get_size();
+@@ -377,7 +448,11 @@ static void dsv4_state_write_k_cache(
+ 
+     for (uint32_t il : layer_ids) {
+         io.write(&il, sizeof(il));
+-        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns);
++        if (by_pool) {
++            dsv4_state_write_tensor_pool(io, kv->get_k_storage(il), n_rows, *pool, seq_id);
++        } else {
++            dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns);
++        }
+     }
+ }
+ 
+@@ -386,9 +461,12 @@ static void dsv4_state_read_k_cache(
+         llama_kv_cache   * kv,
+         llama_seq_id       seq_id,
+         llama_state_seq_flags flags,
+-        const std::vector<int32_t> & kv_src) {
++        const std::vector<int32_t> & kv_src,
++        llama_dsv4_row_pool * pool) {
+     GGML_UNUSED(flags);
+ 
++    const bool by_pool = pool && seq_id >= 0;
++
+     uint32_t version;
+     uint32_t n_rows_ref;
+     uint32_t ns;
+@@ -421,6 +499,11 @@ static void dsv4_state_read_k_cache(
+         throw std::runtime_error("DSV4 K-cache layer count mismatch");
+     }
+ 
++    // the caller cleared the sequence: map fresh pages for its rows
++    if (by_pool && !pool->prepare_rows(seq_id, n_rows_ref)) {
++        throw std::runtime_error("DSV4 state: the unified compressed KV cache is full");
++    }
++
+     for (uint32_t il : layer_ids) {
+         uint32_t il_ref;
+         io.read(&il_ref, sizeof(il_ref));
+@@ -428,7 +511,11 @@ static void dsv4_state_read_k_cache(
+             throw std::runtime_error("DSV4 K-cache layer id mismatch");
+         }
+ 
+-        dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
++        if (by_pool) {
++            dsv4_state_read_tensor_pool(io, kv->get_k_storage(il), n_rows_ref, *pool, seq_id);
++        } else {
++            dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
++        }
+     }
+ }
+ 
+@@ -454,17 +541,39 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+         uint32_t kv_size,
+         uint32_t n_stream,
+         uint32_t n_rs_seq,
+-        const std::vector<uint32_t> & rs_idx) {
++        const std::vector<uint32_t> & rs_idx,
++        const llama_dsv4_row_pool * pool) {
+     llama_kv_cache_dsv4_context::comp_plan plan;
+     plan.n_visible.resize(ubatch.n_tokens);
+-    plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
++    // unified compressed cache: one graph stream, visibility per token from the row pool
++    plan.n_stream = pool ? 1 : dsv4_comp_graph_n_stream(ubatch, n_stream);
++    plan.pool = pool;
+ 
+     // n_stream is the persistent cache/state layout; plan.n_stream is the
+     // graph view for this ubatch and can be a subset of those streams.
+-    if (n_stream <= 1 && ubatch.n_seqs_unq > 1) {
++    if (!pool && n_stream <= 1 && ubatch.n_seqs_unq > 1) {
+         throw std::runtime_error("DSV4 single compressed stream cannot serve multiple sequences");
+     }
+ 
++    if (pool) {
++        plan.seq.resize(ubatch.n_tokens);
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            plan.seq[i] = ubatch.seq_id[i][0];
++        }
++    }
++
++    // compressed-cache row of a sequence's logical row: its stream offset, or its pool row
++    const auto cache_row = [&](llama_seq_id seq_id, int64_t lrow) -> int64_t {
++        if (pool) {
++            const int64_t row = pool->row(seq_id, lrow);
++            if (row < 0) {
++                throw std::runtime_error("DSV4 compressed row is not mapped in the row pool");
++            }
++            return row;
++        }
++        return dsv4_stream_offset(n_stream, seq_id, kv_size) + lrow;
++    };
++
+     const int64_t state_rows = (int64_t) state_size*n_stream;
+ 
+     struct persist_row {
+@@ -520,7 +629,9 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+ 
+         const int64_t n_visible = (int64_t) (pos + 1)/ratio;
+         plan.n_visible[i] = (int32_t) n_visible;
+-        plan.n_kv = std::max(plan.n_kv, n_visible);
++        if (!pool) {
++            plan.n_kv = std::max(plan.n_kv, n_visible);
++        }
+ 
+         for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+             const llama_seq_id seq_id = ubatch.seq_id[i][s];
+@@ -543,9 +654,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+             }
+ 
+             const llama_pos source_start = pos + 1 - ratio;
+-            const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
+ 
+-            plan.state_write_idxs.push_back(cache_off + pos/ratio);
++            plan.state_write_idxs.push_back(cache_row(seq_id, pos/ratio));
+             plan.state_write_pos.push_back((int32_t) source_start);
+             ++state_write_counts[seq_id];
+ 
+@@ -571,7 +681,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+ 
+         // Pad each stream to the reserve plan's block count.
+         const auto append_dummy_block = [&](llama_seq_id seq_id, uint32_t i) {
+-            const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
++            // the pool never maps the last row of its single stream
++            const int64_t cache_off = pool ? 0 : dsv4_stream_offset(n_stream, seq_id, kv_size);
+             const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
+ 
+             plan.state_write_idxs.push_back(cache_off + kv_size - 1);
+@@ -637,7 +748,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+         assert(i < ubatch.n_tokens);
+ 
+         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+-        const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
++        const int64_t cache_off = pool ? 0 : dsv4_stream_offset(n_stream, seq_id, kv_size);
+         const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
+ 
+         plan.state_write_idxs.push_back(cache_off + kv_size - 1);
+@@ -657,6 +768,19 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
+                 overlap_cur_reads.begin(), overlap_cur_reads.end());
+     }
+ 
++    if (pool) {
++        // the graph spans the highest visible pool row of any token; row_end grows with n_visible, so it is
++        // enough to evaluate it at the largest n_visible of each sequence
++        std::map<llama_seq_id, int64_t> nv_max;
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            auto & nv = nv_max[plan.seq[i]];
++            nv = std::max<int64_t>(nv, plan.n_visible[i]);
++        }
++        for (const auto & [seq_id, nv] : nv_max) {
++            plan.n_kv = std::max(plan.n_kv, pool->row_end(seq_id, nv));
++        }
++    }
++
+     // Keep the mask (and with it the compressed-attention branch) present even
+     // before the first block is visible, so the graph topology never changes.
+     // Padded slots are masked out; comp cache buffers are zero-initialized.
+@@ -767,14 +891,15 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
+         uint32_t kv_size,
+         uint32_t n_stream,
+         uint32_t n_rs_seq,
+-        const std::vector<uint32_t> & rs_idx) {
++        const std::vector<uint32_t> & rs_idx,
++        const llama_dsv4_row_pool * pool) {
+     std::vector<llama_kv_cache_dsv4_context::comp_plan> plans;
+     plans.reserve(ubatches.size());
+ 
+     // the first ubatch touching a seq consumes its rollback restore
+     std::vector<uint32_t> rs(rs_idx);
+     for (const llama_ubatch & ubatch : ubatches) {
+-        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, pad_blocks, state_size, kv_size, n_stream, n_rs_seq, rs));
++        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, pad_blocks, state_size, kv_size, n_stream, n_rs_seq, rs, pool));
+ 
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+             const llama_seq_id seq_id = ubatch.seq_id_unq[s];
+@@ -789,12 +914,13 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
+ 
+ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
+         const std::vector<llama_ubatch> & ubatches,
+-        uint32_t n_stream) {
++        uint32_t n_stream,
++        bool pooled) {
+     llama_kv_cache::slot_info_vec_t sinfos;
+     sinfos.reserve(ubatches.size());
+ 
+     for (const llama_ubatch & ubatch : ubatches) {
+-        if (n_stream <= 1 && ubatch.n_seqs_unq > 1) {
++        if (!pooled && n_stream <= 1 && ubatch.n_seqs_unq > 1) {
+             throw std::runtime_error("DSV4 single compressed stream cannot serve multiple sequences");
+         }
+ 
+@@ -834,7 +960,8 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_raw_read_sinfos(
+         const llama_ubatch & ubatch = ubatches[i];
+         const auto & sinfo_write = sinfos_write[i];
+ 
+-        if (!dsv4_ubatch_has_coupled(ubatch)) {
++        // a unified raw cache writes a coupled token once, tagged with all of its sequences
++        if (!dsv4_ubatch_has_coupled(ubatch) || sinfo_write.n_stream() == 1) {
+             sinfos.push_back(sinfo_write);
+             continue;
+         }
+@@ -869,10 +996,11 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
+         uint32_t state_size,
+         uint32_t kv_size,
+         uint32_t n_stream,
+-        uint32_t n_rs_seq) {
++        uint32_t n_rs_seq,
++        bool pooled) {
+     llama_kv_cache_dsv4_context::comp_plan plan;
+     plan.n_visible.resize(ubatch.n_tokens);
+-    plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
++    plan.n_stream = pooled ? 1 : dsv4_comp_graph_n_stream(ubatch, n_stream);
+     plan.n_kv = kv_size;
+ 
+     if (ubatch.n_tokens == 0) {
+@@ -909,6 +1037,195 @@ static void dsv4_make_k_only(llama_hparams & hparams) {
+     hparams.n_embd_head_v_mla_impl = hparams.n_embd_head_k();
+ }
+ 
++//
++// llama_dsv4_row_pool
++//
++
++llama_dsv4_row_pool::llama_dsv4_row_pool(uint32_t n_rows, uint32_t page_size, uint32_t n_seq_max) :
++    page_size(page_size),
++    owners(n_rows/page_size),
++    table(n_seq_max) {
++    GGML_ASSERT(page_size > 0 && n_rows >= page_size);
++    clear();
++}
++
++int64_t llama_dsv4_row_pool::row(llama_seq_id seq_id, int64_t lrow) const {
++    if (seq_id < 0 || (size_t) seq_id >= table.size() || lrow < 0) {
++        return -1;
++    }
++    const auto & t = table[seq_id];
++    const int64_t lp = lrow/page_size;
++    if (lp >= (int64_t) t.size() || t[lp] < 0) {
++        return -1;
++    }
++    return (int64_t) t[lp]*page_size + lrow%page_size;
++}
++
++int64_t llama_dsv4_row_pool::row_end(llama_seq_id seq_id, int64_t n_lrows) const {
++    if (n_lrows <= 0 || seq_id < 0 || (size_t) seq_id >= table.size()) {
++        return 0;
++    }
++    const auto & t = table[seq_id];
++    const int64_t n_lp = std::min<int64_t>((n_lrows + page_size - 1)/page_size, t.size());
++    int64_t res = 0;
++    for (int64_t lp = 0; lp < n_lp; ++lp) {
++        if (t[lp] < 0) {
++            continue;
++        }
++        const int64_t n_in = std::min<int64_t>(page_size, n_lrows - lp*page_size);
++        res = std::max(res, (int64_t) t[lp]*page_size + n_in);
++    }
++    return res;
++}
++
++int32_t llama_dsv4_row_pool::alloc_page() {
++    if (free_pages.empty()) {
++        return -1;
++    }
++    const uint32_t page = *free_pages.begin();
++    free_pages.erase(free_pages.begin());
++    return (int32_t) page;
++}
++
++void llama_dsv4_row_pool::release(llama_seq_id seq_id, uint32_t page) {
++    owners[page].reset(seq_id);
++    if (owners[page].none()) {
++        free_pages.insert(page);
++    }
++}
++
++bool llama_dsv4_row_pool::prepare_write(llama_seq_id seq_id, int64_t lrow, std::vector<std::pair<uint32_t, uint32_t>> & cow) {
++    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < table.size() && lrow >= 0);
++
++    auto & t = table[seq_id];
++    const int64_t lp = lrow/page_size;
++    if (lp >= (int64_t) t.size()) {
++        t.resize(lp + 1, -1);
++    }
++
++    if (t[lp] >= 0 && owners[t[lp]].count() == 1) {
++        return true;
++    }
++
++    const int32_t page = alloc_page();
++    if (page < 0) {
++        return false;
++    }
++    owners[page].set(seq_id);
++
++    if (t[lp] >= 0) {
++        // shared page: this sequence gets its own copy before it writes
++        cow.emplace_back((uint32_t) t[lp], (uint32_t) page);
++        release(seq_id, (uint32_t) t[lp]);
++    }
++    t[lp] = page;
++
++    return true;
++}
++
++bool llama_dsv4_row_pool::needs_page(llama_seq_id seq_id, int64_t lrow) const {
++    const auto & t = table[seq_id];
++    const int64_t lp = lrow/page_size;
++    return lp >= (int64_t) t.size() || t[lp] < 0 || owners[t[lp]].count() > 1;
++}
++
++bool llama_dsv4_row_pool::prepare_rows(llama_seq_id seq_id, int64_t n_lrows) {
++    std::vector<std::pair<uint32_t, uint32_t>> cow;
++    for (int64_t lp = 0; lp*page_size < n_lrows; ++lp) {
++        if (!prepare_write(seq_id, lp*page_size, cow)) {
++            return false;
++        }
++    }
++    // only called on a cleared sequence: nothing is shared
++    GGML_ASSERT(cow.empty());
++    return true;
++}
++
++void llama_dsv4_row_pool::seq_rm(llama_seq_id seq_id) {
++    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < table.size());
++    for (int32_t page : table[seq_id]) {
++        if (page >= 0) {
++            release(seq_id, (uint32_t) page);
++        }
++    }
++    table[seq_id].clear();
++}
++
++void llama_dsv4_row_pool::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
++    if (seq_id_src == seq_id_dst) {
++        return;
++    }
++    seq_rm(seq_id_dst);
++    table[seq_id_dst] = table[seq_id_src];
++    for (int32_t page : table[seq_id_dst]) {
++        if (page >= 0) {
++            owners[page].set(seq_id_dst);
++        }
++    }
++}
++
++void llama_dsv4_row_pool::seq_keep(llama_seq_id seq_id) {
++    for (llama_seq_id s = 0; s < (llama_seq_id) table.size(); ++s) {
++        if (s != seq_id) {
++            seq_rm(s);
++        }
++    }
++}
++
++void llama_dsv4_row_pool::clear() {
++    for (auto & o : owners) {
++        o.reset();
++    }
++    for (auto & t : table) {
++        t.clear();
++    }
++    free_pages.clear();
++    for (uint32_t p = 0; p < owners.size(); ++p) {
++        free_pages.insert(p);
++    }
++}
++
++void llama_dsv4_row_pool::state_write(llama_io_write_i & io) const {
++    const uint32_t n_seq = table.size();
++    io.write(&page_size, sizeof(page_size));
++    io.write(&n_seq,     sizeof(n_seq));
++    for (const auto & t : table) {
++        const uint32_t n = t.size();
++        io.write(&n, sizeof(n));
++        if (n > 0) {
++            io.write(t.data(), n*sizeof(int32_t));
++        }
++    }
++}
++
++void llama_dsv4_row_pool::state_read(llama_io_read_i & io) {
++    uint32_t page_size_ref;
++    uint32_t n_seq;
++    io.read(&page_size_ref, sizeof(page_size_ref));
++    io.read(&n_seq,         sizeof(n_seq));
++    if (page_size_ref != page_size || n_seq != table.size()) {
++        throw std::runtime_error("DSV4 row pool state mismatch");
++    }
++    clear();
++    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++        uint32_t n;
++        io.read(&n, sizeof(n));
++        table[s].resize(n);
++        if (n > 0) {
++            io.read(table[s].data(), n*sizeof(int32_t));
++        }
++        for (int32_t page : table[s]) {
++            if (page >= (int32_t) owners.size()) {
++                throw std::runtime_error("DSV4 row pool page out of range");
++            }
++            if (page >= 0) {
++                owners[page].set(s);
++                free_pages.erase((uint32_t) page);
++            }
++        }
++    }
++}
++
+ //
+ // llama_dsv4_comp_state
+ //
+@@ -1247,6 +1564,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+     n_rs_seq(n_rs_seq),
+     rs_idx(n_seq_max, 0),
+     rs_max(n_seq_max, 0) {
++    // every cache below is written with global row ids (disable_set_rows_per_stream at the end)
++    llama_kv_cache_global_rows_scope global_rows(unified);
+ 
+     const layer_filter_cb filter_raw = [&](int32_t il) {
+         if (filter && !filter(il)) {
+@@ -1256,10 +1575,12 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+         return true;
+     };
+ 
+-    GGML_UNUSED(unified);
++    // Unified KV with several sequences: the raw window cache and the compressed K caches are one stream shared
++    // by all sequences (compressed rows through llama_dsv4_row_pool); the compressor state stays per sequence.
++    // LLAMA_DSV4_UNIFIED_KV=0: one full-size stream per sequence for everything, as before.
++    const bool pooled = unified && n_seq_max > 1 && dsv4_unified_kv_enabled();
+ 
+-    // Keep DSV4 KV/state streams per sequence even when public KV mode is unified.
+-    const bool unified_raw = false;
++    const bool unified_raw = pooled;
+ 
+     hparams_raw.n_layer_nextn = 0;
+     hparams_csa.n_layer_nextn = 0;
+@@ -1369,35 +1690,61 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+         return !is_v41 && filter_csa(il);
+     };
+ 
++    // compressor state: always one stream per sequence
+     const bool unified_compressed = false;
+ 
+-    LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, ratio_csa));
++    // pooled: pages of a multiple of the V4.1 candidate block size, so each candidate block of the shared stream
++    // holds rows of one sequence's block; slack of one partial page per sequence; the last row is the scratch row
++    // of the dummy block writes and is never mapped
++    uint32_t page_size = DSV4_POOL_PAGE;
++    if (is_v41 && model.hparams.dsv41_cand_block_size > 0) {
++        const uint32_t bs = model.hparams.dsv41_cand_block_size;
++        page_size = (page_size + bs - 1)/bs*bs;
++    }
++
++    const auto comp_cells = [&](uint32_t ratio) -> uint32_t {
++        const uint32_t n_rows = dsv4_comp_size(kv_size, ratio);
++        if (!pooled) {
++            return GGML_PAD(n_rows, 256u);
++        }
++        const uint32_t n_pages = (n_rows + page_size - 1)/page_size + n_seq_max;
++        return GGML_PAD(n_pages*page_size + 1, 256u);
++    };
++
++    const auto make_pool = [&](const llama_kv_cache * kv) -> std::unique_ptr<llama_dsv4_row_pool> {
++        if (!pooled) {
++            return nullptr;
++        }
++        return std::make_unique<llama_dsv4_row_pool>((kv->get_size() - 1)/page_size*page_size, page_size, n_seq_max);
++    };
++
++    LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells%s\n",
++            __func__, dsv4_comp_size(kv_size, ratio_csa), pooled ? " (unified, shared by all sequences)" : "");
+ 
+     kv_csa = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_csa, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
++            v_trans, offload, pooled, comp_cells(ratio_csa), n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
+ 
+-    LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, ratio_hca));
++    LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells%s\n",
++            __func__, dsv4_comp_size(kv_size, ratio_hca), pooled ? " (unified, shared by all sequences)" : "");
+ 
+     kv_hca = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_hca, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
++            v_trans, offload, pooled, comp_cells(ratio_hca), n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
+ 
+-    LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
+-            __func__, dsv4_comp_size(kv_size, ratio_csa));
++    LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells%s\n",
++            __func__, dsv4_comp_size(kv_size, ratio_csa), pooled ? " (unified, shared by all sequences)" : "");
+ 
+     kv_lid = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_lid, type_k, type_v,
+-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
++            v_trans, offload, pooled, comp_cells(ratio_csa), n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
+ 
+     // DSV4 writes these caches with global row ids (compression plans, per-stream fan-out)
+     for (llama_kv_cache * kv : { kv_raw->get_base(), kv_raw->get_swa(), kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+-        kv->disable_set_rows_per_stream();
++        kv->disable_set_rows_per_stream(unified);
+     }
+ 
+     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
+@@ -1421,6 +1768,10 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+             model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
+             2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_lid);
+ 
++    csa_pool = make_pool(kv_csa.get());
++    hca_pool = make_pool(kv_hca.get());
++    lid_pool = make_pool(kv_lid.get());
++
+     // DSV4 attention reads compressed-K / compressor-state rows that the current
+     // graph does not necessarily overwrite; uninitialized buffer contents would
+     // otherwise leak in (instance-specific garbage) and corrupt recall. Zero all
+@@ -1499,11 +1850,12 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
+     }
+ 
+     const bool raw_per_seq  = kv_raw->get_base()->get_n_stream() != 1;
+-    const bool comp_per_seq = csa_state->get_n_stream() > 1;
++    const bool comp_per_seq = csa_state->get_n_stream() > 1 && !csa_pool;
+     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
+ 
+     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
+-        auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
++        // a unified raw cache tags a coupled token with all its sequences, no per-sequence copies
++        auto ubatches_raw = raw_per_seq ? dsv4_build_raw_write_ubatches(ubatches) : ubatches;
+ 
+         auto sinfos_raw_base_write = kv_raw->get_base()->prepare(ubatches_raw);
+         if (sinfos_raw_base_write.empty()) {
+@@ -1517,6 +1869,11 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
+ 
+         auto sinfos_raw_swa_read = dsv4_build_raw_read_sinfos(sinfos_raw_swa_write, ubatches);
+ 
++        if (!prepare_pools(ubatches)) {
++            LLAMA_LOG_WARN("%s: the unified DSV4 compressed KV cache is full\n", __func__);
++            return nullptr;
++        }
++
+         return std::make_unique<llama_kv_cache_dsv4_context>(
+                 this,
+                 std::move(sinfos_raw_base_write),
+@@ -1643,6 +2000,12 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
+     kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1);
+     kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1);
+ 
++    for (auto * pool : { csa_pool.get(), hca_pool.get(), lid_pool.get() }) {
++        if (pool) {
++            pool->seq_cp(seq_id_src, seq_id_dst);
++        }
++    }
++
+     csa_state->seq_cp(seq_id_src, seq_id_dst);
+     hca_state->seq_cp(seq_id_src, seq_id_dst);
+     lid_state->seq_cp(seq_id_src, seq_id_dst);
+@@ -1742,9 +2105,16 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
+         const uint32_t n_rows_lid = seq_id >= 0 ?
+             dsv4_state_n_used_k_rows(pos_max, lid_state->get_ratio(), kv_lid->get_size()) : kv_lid->get_size();
+ 
+-        dsv4_state_write_k_cache(io, kv_csa.get(), seq_id, flags, n_rows_csa, comp_il_src);
+-        dsv4_state_write_k_cache(io, kv_hca.get(), seq_id, flags, n_rows_hca, comp_il_src);
+-        dsv4_state_write_k_cache(io, kv_lid.get(), seq_id, flags, n_rows_lid, comp_il_src);
++        dsv4_state_write_k_cache(io, kv_csa.get(), seq_id, flags, n_rows_csa, comp_il_src, csa_pool.get());
++        dsv4_state_write_k_cache(io, kv_hca.get(), seq_id, flags, n_rows_hca, comp_il_src, hca_pool.get());
++        dsv4_state_write_k_cache(io, kv_lid.get(), seq_id, flags, n_rows_lid, comp_il_src, lid_pool.get());
++
++        if (csa_pool && seq_id < 0) {
++            // whole state of the shared stream: the page tables go with the rows
++            csa_pool->state_write(io);
++            hca_pool->state_write(io);
++            lid_pool->state_write(io);
++        }
+     }
+ 
+     csa_state->state_write(io, seq_id, flags, rs_idx);
+@@ -1782,9 +2152,15 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id,
+     if (!partial_only) {
+         clear_compressed(seq_id, true);
+ 
+-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
+-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
+-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
++        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src, csa_pool.get());
++        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src, hca_pool.get());
++        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src, lid_pool.get());
++
++        if (csa_pool && seq_id < 0) {
++            csa_pool->state_read(io);
++            hca_pool->state_read(io);
++            lid_pool->state_read(io);
++        }
+ 
+         // the io can defer the tensor reads until it is destroyed, so the mirrors are refilled before the next graph
+         comp_mirrors_stale = true;
+@@ -1836,6 +2212,100 @@ int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
+     return comp_read[il];
+ }
+ 
++const llama_dsv4_row_pool * llama_kv_cache_dsv4::get_csa_pool() const {
++    return csa_pool.get();
++}
++
++const llama_dsv4_row_pool * llama_kv_cache_dsv4::get_hca_pool() const {
++    return hca_pool.get();
++}
++
++const llama_dsv4_row_pool * llama_kv_cache_dsv4::get_lid_pool() const {
++    return lid_pool.get();
++}
++
++bool llama_kv_cache_dsv4::prepare_pools(const std::vector<llama_ubatch> & ubatches) {
++    if (!csa_pool) {
++        return true;
++    }
++
++    // the (seq, logical page) pairs the ubatches write into
++    const auto pages_written = [&](const llama_dsv4_row_pool & pool, uint32_t ratio) {
++        std::set<std::pair<llama_seq_id, int64_t>> res;
++        for (const llama_ubatch & ubatch : ubatches) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const llama_pos pos = ubatch.pos[i];
++                if (pos < 0 || (pos + 1) % ratio != 0) {
++                    continue;
++                }
++                for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
++                    res.emplace(ubatch.seq_id[i][s], (int64_t) (pos/ratio)/pool.get_page_size());
++                }
++            }
++        }
++        return res;
++    };
++
++    const auto w_csa = pages_written(*csa_pool, csa_state->get_ratio());
++    const auto w_hca = pages_written(*hca_pool, hca_state->get_ratio());
++    const auto w_lid = pages_written(*lid_pool, lid_state->get_ratio());
++
++    // all-or-nothing: check the free pages first (an upper bound: two sequences writing into one shared page
++    // count twice), so a full pool fails the batch with the pools untouched
++    const auto fits = [](const llama_dsv4_row_pool & pool, const std::set<std::pair<llama_seq_id, int64_t>> & w) {
++        uint32_t n_new = 0;
++        for (const auto & [seq_id, lp] : w) {
++            n_new += pool.needs_page(seq_id, lp*pool.get_page_size());
++        }
++        return n_new <= pool.get_n_free();
++    };
++
++    if (!fits(*csa_pool, w_csa) || !fits(*hca_pool, w_hca) || !fits(*lid_pool, w_lid)) {
++        return false;
++    }
++
++    std::vector<std::pair<uint32_t, uint32_t>> cow_csa;
++    std::vector<std::pair<uint32_t, uint32_t>> cow_hca;
++    std::vector<std::pair<uint32_t, uint32_t>> cow_lid;
++
++    const auto prepare = [](llama_dsv4_row_pool & pool, const std::set<std::pair<llama_seq_id, int64_t>> & w,
++            std::vector<std::pair<uint32_t, uint32_t>> & cow) {
++        for (const auto & [seq_id, lp] : w) {
++            const bool ok = pool.prepare_write(seq_id, lp*pool.get_page_size(), cow);
++            GGML_ASSERT(ok);
++        }
++    };
++
++    prepare(*csa_pool, w_csa, cow_csa);
++    prepare(*hca_pool, w_hca, cow_hca);
++    prepare(*lid_pool, w_lid, cow_lid);
++
++    pool_copy_pages(kv_csa.get(), csa_pool->get_page_size(), cow_csa);
++    pool_copy_pages(kv_hca.get(), hca_pool->get_page_size(), cow_hca);
++    pool_copy_pages(kv_lid.get(), lid_pool->get_page_size(), cow_lid);
++
++    return true;
++}
++
++void llama_kv_cache_dsv4::pool_copy_pages(llama_kv_cache * kv, uint32_t page_size, const std::vector<std::pair<uint32_t, uint32_t>> & cow) {
++    if (cow.empty()) {
++        return;
++    }
++
++    // every storage layer, mirrors included: a mirror holds the same rows as its source
++    std::vector<uint8_t> buf;
++    for (uint32_t il : kv->get_layer_ids()) {
++        ggml_tensor * t = kv->get_k_storage(il);
++        const size_t row_size  = ggml_row_size(t->type, t->ne[0]);
++        const size_t page_size_b = (size_t) page_size*row_size;
++        buf.resize(page_size_b);
++        for (const auto & [src, dst] : cow) {
++            ggml_backend_tensor_get(t, buf.data(), (size_t) src*page_size_b, page_size_b);
++            ggml_backend_tensor_set(t, buf.data(), (size_t) dst*page_size_b, page_size_b);
++        }
++    }
++}
++
+ uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
+     return n_seq_max;
+ }
+@@ -1906,6 +2376,21 @@ void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
+         kv_csa->clear(data);
+         kv_hca->clear(data);
+         kv_lid->clear(data);
++        for (auto * pool : { csa_pool.get(), hca_pool.get(), lid_pool.get() }) {
++            if (pool) {
++                pool->clear();
++            }
++        }
++    } else if (csa_pool) {
++        GGML_ASSERT((uint32_t) seq_id < n_seq_max);
++
++        // shared stream: unmap the sequence's pages; their rows keep finite values, so no clearing is needed
++        for (llama_kv_cache * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
++            kv->seq_rm(seq_id, -1, -1);
++        }
++        csa_pool->seq_rm(seq_id);
++        hca_pool->seq_rm(seq_id);
++        lid_pool->seq_rm(seq_id);
+     } else {
+         GGML_ASSERT((uint32_t) seq_id < n_seq_max);
+ 
+@@ -2233,13 +2718,13 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+     ubatches(std::move(ubatches)),
+     plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->is_overlap(), true,
+                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
+-                kv->get_n_rs_seq(), kv->get_rs_idx())),
++                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_csa_pool())),
+     plans_hca(dsv4_build_comp_plans(this->ubatches, kv->get_hca_state()->get_ratio(), kv->get_hca_state()->is_overlap(), false,
+                 kv->get_hca_state()->get_state_size(), kv->get_hca()->get_size(), kv->get_hca_state()->get_n_stream(),
+-                kv->get_n_rs_seq(), kv->get_rs_idx())),
++                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_hca_pool())),
+     plans_lid(dsv4_build_comp_plans(this->ubatches, kv->get_lid_state()->get_ratio(), kv->get_lid_state()->is_overlap(), true,
+                 kv->get_lid_state()->get_state_size(), kv->get_lid()->get_size(), kv->get_lid_state()->get_n_stream(),
+-                kv->get_n_rs_seq(), kv->get_rs_idx())),
++                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_lid_pool())),
+     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(
+                 kv->get_raw(),
+                 std::move(sinfos_raw_base_write),
+@@ -2252,15 +2737,15 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+     ctx_lid_mem(nullptr),
+     ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(
+                 kv->get_csa(),
+-                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream()),
++                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream(), kv->get_csa_pool() != nullptr),
+                 this->ubatches)),
+     ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
+                 kv->get_hca(),
+-                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
++                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream(), kv->get_hca_pool() != nullptr),
+                 this->ubatches)),
+     ctx_lid(std::make_unique<llama_kv_cache_dsv4_comp_context>(
+                 kv->get_lid(),
+-                dsv4_build_comp_sinfos(this->ubatches, kv->get_lid()->get_n_stream()),
++                dsv4_build_comp_sinfos(this->ubatches, kv->get_lid()->get_n_stream(), kv->get_lid_pool() != nullptr),
+                 this->ubatches)),
+     csa_state(kv->get_csa_state()),
+     hca_state(kv->get_hca_state()),
+@@ -2432,7 +2917,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+ 
+     reserve_plan_csa = dsv4_build_reserve_comp_plan(
+             ubatch, csa_state->get_ratio(), csa_state->is_overlap(),
+-            csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq());
++            csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq(),
++            kv->get_csa_pool() != nullptr);
+ 
+     return reserve_plan_csa;
+ }
+@@ -2446,7 +2932,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+ 
+     reserve_plan_hca = dsv4_build_reserve_comp_plan(
+             ubatch, hca_state->get_ratio(), hca_state->is_overlap(),
+-            hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq());
++            hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq(),
++            kv->get_hca_pool() != nullptr);
+ 
+     return reserve_plan_hca;
+ }
+@@ -2460,7 +2947,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
+ 
+     reserve_plan_lid = dsv4_build_reserve_comp_plan(
+             ubatch, lid_state->get_ratio(), lid_state->is_overlap(),
+-            lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
++            lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq(),
++            kv->get_lid_pool() != nullptr);
+ 
+     return reserve_plan_lid;
+ }
+diff --git a/src/llama-kv-cache-dsv4.h b/src/llama-kv-cache-dsv4.h
+index c22ca1ab68b7..d5473ec8d11c 100644
+--- a/src/llama-kv-cache-dsv4.h
++++ b/src/llama-kv-cache-dsv4.h
+@@ -3,11 +3,71 @@
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+ 
++#include <bitset>
+ #include <map>
++#include <set>
+ #include <memory>
+ #include <unordered_map>
+ #include <vector>
+ 
++//
++// llama_dsv4_row_pool
++//
++
++// Unified-KV row pool for one DSV4 compressed K cache. With --kv-unified and several sequences the cache is
++// one stream of rows shared by all sequences instead of one full-size stream per sequence. Rows are handed out
++// in pages of `page_size` rows. A sequence's logical compressed row r (= its block index) lives at
++//     table[seq][r/page_size]*page_size + r%page_size
++// Pages are taken lowest-first, so a lone sequence gets physical row == logical row. After seq_cp the source
++// and destination share their pages; a write into a shared page first copies it (copy-on-write).
++class llama_dsv4_row_pool {
++public:
++    using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
++
++    llama_dsv4_row_pool(uint32_t n_rows, uint32_t page_size, uint32_t n_seq_max);
++
++    uint32_t get_page_size() const { return page_size; }
++    uint32_t get_n_pages()   const { return (uint32_t) owners.size(); }
++
++    // physical row of a logical row, -1 if the page is not mapped
++    int64_t row(llama_seq_id seq_id, int64_t lrow) const;
++
++    // largest physical row + 1 among the logical rows [0, n_lrows) of seq_id (0 if none)
++    int64_t row_end(llama_seq_id seq_id, int64_t n_lrows) const;
++
++    // map the page holding lrow for writing: allocates a free page, or copies a shared one;
++    // the copies (src page, dst page) are appended to cow; false if the pool is full
++    bool prepare_write(llama_seq_id seq_id, int64_t lrow, std::vector<std::pair<uint32_t, uint32_t>> & cow);
++
++    // whether writing lrow needs a free page (unmapped or shared page)
++    bool needs_page(llama_seq_id seq_id, int64_t lrow) const;
++
++    uint32_t get_n_free() const { return (uint32_t) free_pages.size(); }
++
++    // map the logical rows [0, n_lrows) of seq_id to free pages (state read); false if the pool is full
++    bool prepare_rows(llama_seq_id seq_id, int64_t n_lrows);
++
++    void seq_rm  (llama_seq_id seq_id);
++    void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
++    void seq_keep(llama_seq_id seq_id);
++    void clear();
++
++    const std::vector<int32_t> & get_table(llama_seq_id seq_id) const { return table[seq_id]; }
++
++    void state_write(llama_io_write_i & io) const;
++    void state_read (llama_io_read_i  & io);
++
++private:
++    uint32_t page_size;
++
++    std::vector<seq_set_t> owners;            // [n_pages] sequences that map the page
++    std::vector<std::vector<int32_t>> table;  // [n_seq_max] logical page -> physical page, -1 = unmapped
++    std::set<uint32_t> free_pages;
++
++    int32_t alloc_page();
++    void    release(llama_seq_id seq_id, uint32_t page);
++};
++
+ class llama_dsv4_comp_state {
+ public:
+     using stream_copy_info = llama_kv_cache::stream_copy_info;
+@@ -84,7 +144,8 @@ private:
+ // DSV4 uses a normal raw/SWA token cache plus compressed K-only block caches.
+ // The compressed caches are storage only; DSV4-specific visibility and block
+ // planning are handled by llama_kv_cache_dsv4_context / llm_graph_input_dsv4.
+-// FIXME: currently the cache only supports non-unified mode even if unified flag is passed
++// With unified KV and n_seq_max > 1 the compressed K caches are one stream shared through llama_dsv4_row_pool
++// (LLAMA_DSV4_UNIFIED_KV=0 keeps one full-size stream per sequence); the compressor state stays per sequence.
+ // FIXME: we currently conflate token_pos and buffer contents. See https://github.com/ggml-org/llama.cpp/pull/25521#discussion_r3558173819
+ 
+ class llama_kv_cache_dsv4 : public llama_memory_i {
+@@ -159,6 +220,11 @@ public:
+ 
+     uint32_t get_n_seq_max() const;
+ 
++    // unified compressed caches: the row pools, nullptr in the per-sequence stream layout
++    const llama_dsv4_row_pool * get_csa_pool() const;
++    const llama_dsv4_row_pool * get_hca_pool() const;
++    const llama_dsv4_row_pool * get_lid_pool() const;
++
+     // copy the sources into their mirrors after a state read
+     void refill_comp_mirrors();
+ 
+@@ -193,7 +259,18 @@ private:
+     std::unique_ptr<llama_dsv4_comp_state> hca_state;
+     std::unique_ptr<llama_dsv4_comp_state> lid_state;
+ 
++    std::unique_ptr<llama_dsv4_row_pool> csa_pool;
++    std::unique_ptr<llama_dsv4_row_pool> hca_pool;
++    std::unique_ptr<llama_dsv4_row_pool> lid_pool;
++
++    // map the compressed rows the ubatches complete; false (nothing changed) if a pool is full
++    bool prepare_pools(const std::vector<llama_ubatch> & ubatches);
++
++    void pool_copy_pages(llama_kv_cache * kv, uint32_t page_size, const std::vector<std::pair<uint32_t, uint32_t>> & cow);
++
+     void clear_compressed(llama_seq_id seq_id, bool data);
++
++    friend class llama_kv_cache_dsv4_context;
+ };
+ 
+ // DSV4 raw attention only uses the SWA half of kv_raw. The base half is kept
+@@ -341,6 +418,16 @@ public:
+         // Graph-width for compressed rows. This can be larger than n_visible
+         // so masked padding rows do not force a new graph at every CSA block.
+         int64_t n_kv = 0;
++
++        // Unified compressed cache: the row pool and the sequence of each token (its first seq id).
++        // nullptr: per-sequence streams, visible rows are [0, n_visible) of the token's stream.
++        const llama_dsv4_row_pool * pool = nullptr;
++        std::vector<llama_seq_id> seq;
++
++        // physical row of logical compressed row lrow as seen by token i
++        int64_t phys_row(uint32_t i, int64_t lrow) const {
++            return pool ? pool->row(seq[i], lrow) : lrow;
++        }
+     };
+ 
+     llama_kv_cache_dsv4_context(llama_memory_status status);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 97d7c0951a3a..59695e7408a9 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -27,6 +27,61 @@ static bool ggml_is_power_of_2(int n) {
+ 
+ static thread_local const llama_kv_resident_params * g_kv_resident = nullptr;
+ 
++static thread_local int  llama_kv_cache_global_rows_depth      = 0;
++static thread_local bool llama_kv_cache_global_rows_kvu        = false;
++static thread_local bool llama_kv_cache_global_rows_per_stream = false;
++
++llama_kv_cache_global_rows_scope::llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok) {
++    llama_kv_cache_global_rows_depth++;
++    llama_kv_cache_global_rows_kvu        = kv_unified_requested;
++    llama_kv_cache_global_rows_per_stream = per_stream_ok;
++}
++
++llama_kv_cache_global_rows_scope::~llama_kv_cache_global_rows_scope() {
++    llama_kv_cache_global_rows_depth--;
++    llama_kv_cache_global_rows_kvu        = false;
++    llama_kv_cache_global_rows_per_stream = false;
++}
++
++// what a user can change when one write over all streams of a layer is too large for the device: these caches keep a
++// stream per sequence whatever --kv-unified says, so only the number of slots and the context size help
++static const char * llama_kv_merged_write_hint(bool kv_unified_requested, uint32_t n_stream) {
++    if (n_stream <= 1) {
++        return "use a smaller context";
++    }
++    return kv_unified_requested ? "this cache type does not honor --kv-unified yet, use fewer --parallel slots or a smaller context"
++                                : "use fewer --parallel slots or a smaller context";
++}
++
++// whether dev can run one SET_ROWS into a [n_embd, n_rows] cache tensor of type, as cpy_k/cpy_v do with global row ids
++static bool llama_kv_merged_write_supported(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t n_rows) {
++    ggml_init_params params = {
++        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    ggml_tensor * dst  = ggml_new_tensor_2d(ctx.get(), type, n_embd, n_rows);
++    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, 1);
++    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
++    return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, rows, ids));
++}
++
++bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream) {
++    if (n_stream <= 1) {
++        return false;
++    }
++    if (const char * env = getenv("LLAMA_KV_SET_ROWS_PER_STREAM")) {
++        return atoi(env) != 0;
++    }
++    if (ggml_row_size(type, n_embd)*kv_size*n_stream > UINT32_MAX) {
++        return true;
++    }
++    return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++        !llama_kv_merged_write_supported(dev, type, n_embd, kv_size*n_stream) && llama_kv_merged_write_supported(dev, type, n_embd, kv_size);
++}
++
++
+ llama_kv_resident_scope::llama_kv_resident_scope(const llama_kv_resident_params * params) {
+     g_kv_resident = params;
+ }
+@@ -457,6 +512,42 @@ llama_kv_cache::llama_kv_cache(
+             buft = kvres.buft;
+         }
+ 
++        // with several streams a write without per-stream ids is one SET_ROWS over all streams of the layer; where the device cannot
++        // run that (e.g. Vulkan above its storage buffer range) the scheduler would abort on the pre-allocated tensor. Then write
++        // per stream if the writer can (any cache outside a llama_kv_cache_global_rows_scope, or one that allows it), else keep
++        // the layer in system memory. LLAMA_KV_HOST_FALLBACK=0: keep it on the device
++        ggml_backend_dev_t dev_kv = buft != ggml_backend_cpu_buffer_type() ? ggml_backend_buft_get_device(buft) : nullptr;
++        const uint32_t n_embd_v_kv = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
++        auto write_supported = [&](int64_t n_rows) {
++            return llama_kv_merged_write_supported(dev_kv, type_k, hparams.n_embd_k_gqa(il), n_rows) &&
++                (is_mla || llama_kv_merged_write_supported(dev_kv, type_v, n_embd_v_kv, n_rows));
++        };
++        bool relocate = false;
++        if (dev_kv != nullptr && !write_supported(int64_t(kv_size)*n_stream)) {
++            // with one stream there is no smaller write to fall back to
++            const bool per_stream_ok = n_stream > 1 && (llama_kv_cache_global_rows_depth == 0 || llama_kv_cache_global_rows_per_stream);
++            if (per_stream_ok && write_supported(kv_size)) {
++                merged_write_unsupported = true;
++            } else {
++                relocate = llama_kv_cache_global_rows_depth > 0;
++            }
++        }
++        if (relocate) {
++            static const bool host_fallback = [] {
++                const char * env = getenv("LLAMA_KV_HOST_FALLBACK");
++                return env == nullptr || atoi(env) != 0;
++            }();
++            const int64_t n_rows = int64_t(kv_size)*n_stream;
++            if (host_fallback) {
++                LLAMA_LOG_WARN("%s: layer %u K cache (%.2f MiB, %u streams) cannot be written on %s: one write spans all streams, "
++                    "keeping this layer's cache in system memory (LLAMA_KV_HOST_FALLBACK=0 to keep it on the device); to keep it on the device, %s\n",
++                    __func__, il, ggml_row_size(type_k, hparams.n_embd_k_gqa(il))*double(n_rows)/1024.0/1024.0, n_stream, dev_name,
++                    llama_kv_merged_write_hint(llama_kv_cache_global_rows_kvu, n_stream));
++                buft     = ggml_backend_cpu_buffer_type();
++                dev_name = "CPU";
++            }
++        }
++
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+ 
+         ggml_context * ctx = ctx_for_buft(buft);
+@@ -515,6 +606,8 @@ llama_kv_cache::llama_kv_cache(
+         if (env) {
+             set_rows_per_stream = atoi(env) != 0;
+         } else {
++            // a device that cannot write all streams of a layer at once (see the layer loop) needs per-stream writes too
++            set_rows_per_stream = merged_write_unsupported;
+             for (const auto & layer : layers) {
+                 if ((layer.k && ggml_nbytes(layer.k) > UINT32_MAX) || (layer.v && ggml_nbytes(layer.v) > UINT32_MAX)) {
+                     set_rows_per_stream = true;
+@@ -1950,11 +2043,41 @@ static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tenso
+     return res;
+ }
+ 
+-void llama_kv_cache::disable_set_rows_per_stream() {
++void llama_kv_cache::disable_set_rows_per_stream(bool kv_unified_requested) {
+     if (set_rows_per_stream) {
+         LLAMA_LOG_INFO("%s: caller writes with global row ids, per-stream writes off\n", __func__);
+     }
+     set_rows_per_stream = false;
++
++    static const bool check = [] {
++        const char * env = getenv("LLAMA_KV_MERGED_WRITE_CHECK");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    if (n_stream <= 1 || !check) {
++        return;
++    }
++
++    // with global row ids every write is one SET_ROWS into all streams of a layer (cpy_k/cpy_v); a backend that cannot
++    // run it on the device holding the cache (e.g. Vulkan, whose storage buffer binding is limited to 4 GiB) would make
++    // the scheduler abort on the pre-allocated cache tensor, so fail here with the sizes instead
++    for (const auto & layer : layers) {
++        for (ggml_tensor * t : { layer.k, layer.v }) {
++            if (t == nullptr || t->buffer == nullptr || !ggml_is_contiguous(t)) {
++                continue;
++            }
++            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                continue;
++            }
++            if (!llama_kv_merged_write_supported(dev, t->type, t->ne[0], t->ne[1]*t->ne[2])) {
++                throw std::runtime_error(format(
++                    "layer %u %s cache (%.2f MiB, %u streams) cannot be written on %s: one write spans all streams, which this "
++                    "backend does not support at this size; %s",
++                    layer.il, t == layer.k ? "K" : "V", ggml_nbytes(t)/1024.0/1024.0, n_stream, ggml_backend_dev_name(dev),
++                    llama_kv_merged_write_hint(kv_unified_requested, n_stream)));
++            }
++        }
++    }
+ }
+ 
+ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index ebe576d480b7..6af1640fda67 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -35,6 +35,21 @@ struct llama_kv_resident_scope {
+ // llama_kv_cache
+ //
+ 
++// while one is alive, the caches created on this thread are written with global row ids, one SET_ROWS across all streams of
++// a layer (DSV4): their ctor keeps a layer whose merged write the device cannot run in system memory.
++// kv_unified_requested: --kv-unified was given but these caches keep a stream per sequence (for the messages)
++// per_stream_ok: the writer switches to per-stream ids when the cache turns per-stream writes on, so only a layer whose single
++// stream the device cannot write either is kept in system memory
++struct llama_kv_cache_global_rows_scope {
++    llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok = false);
++    ~llama_kv_cache_global_rows_scope();
++};
++
++// whether a cache layer of n_stream x [n_embd, kv_size] on dev will be written per stream: above UINT32_MAX bytes, where dev
++// cannot write all streams at once but can write one, or as LLAMA_KV_SET_ROWS_PER_STREAM says (for writers that must size
++// their cache for it before creating it)
++bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
++
+ class llama_kv_cache : public llama_memory_i {
+ public:
+     struct stream_copy_info {
+@@ -232,7 +247,8 @@ public:
+     ggml_tensor * get_v_scale(int32_t il) const;
+ 
+     // for callers that build their own global row ids instead of using set_input_k_idxs / set_input_v_idxs
+-    void disable_set_rows_per_stream();
++    // kv_unified_requested: --kv-unified was given but this cache keeps a stream per sequence (for the error hint)
++    void disable_set_rows_per_stream(bool kv_unified_requested = false);
+ 
+     // store k_cur and v_cur in the cache based on the provided head location
+     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
+@@ -341,6 +357,9 @@ private:
+     // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
+     bool set_rows_per_stream = false;
+ 
++    // a layer's device cannot run one SET_ROWS over all its streams but can per stream: write per stream
++    bool merged_write_unsupported = false;
++
+     // env: LLAMA_ATTN_ROT_DISABLE
+     uint32_t n_rot_k = 0;
+     uint32_t n_rot_v = 0;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index bad73f5e3592..84c323afe775 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4871,6 +4871,10 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int
+     return model->devices[i].dev;
+ }
+ 
++ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model) {
++    return model->dev_output();
++}
++
+ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
+     model->attn_rot = value;
+ }
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 17fb5f6282a9..a8b8469bc4de 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -410,8 +410,10 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
+         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
+             const int64_t nv = plan.n_visible[i];
+             if (nv > 0) {
+-                GGML_ASSERT((nv - 1)/bs < n_blk);
+-                pin[i*n_blk + (nv - 1)/bs] = 1e30f;
++                // the block of the newest visible row: in a unified cache its row in the shared stream
++                const int64_t row = plan.phys_row((uint32_t) i, nv - 1);
++                GGML_ASSERT(row >= 0 && row/bs < n_blk);
++                pin[i*n_blk + row/bs] = 1e30f;
+             }
+         }
+         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3f44eae79c9b..84f0917903d3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -350,6 +350,7 @@ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTOR
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+ # debug tool for chat template differential analysis (not registered as a test, run it manually)
+ llama_build(test-chat-analysis.cpp)
++llama_build_and_test(test-fit-host-budget.cpp  LABEL behavior)
+ llama_build_and_test(test-log.cpp  LABEL behavior)
+ llama_build_and_test(test-fit-uma.cpp)
+ llama_build_and_test(
+diff --git a/tests/test-fit-host-budget.cpp b/tests/test-fit-host-budget.cpp
+new file mode 100644
+index 000000000000..cd7b404e7eb2
+--- /dev/null
++++ b/tests/test-fit-host-budget.cpp
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// the system memory rung of --fit with injected platform numbers (common/fit-host-budget.h)
++#include "../common/fit-host-budget.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++static int n_fail = 0;
++
++static void check(bool ok, const char * what) {
++    printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
++    n_fail += ok ? 0 : 1;
++}
++
++int main() {
++    constexpr int64_t MiB = 1024*1024;
++    constexpr int64_t GiB = 1024*MiB;
++
++    // Windows: the smaller of available physical memory and commit left
++    check(common_fit_host_avail_windows(uint64_t(117156)*MiB, uint64_t(143000)*MiB) == 117156*MiB, "windows: physical is the limit");
++    check(common_fit_host_avail_windows(uint64_t(117156)*MiB, uint64_t(20000)*MiB)  ==  20000*MiB, "windows: commit left is the limit");
++
++    // macOS: free + inactive + purgeable pages
++    check(common_fit_host_avail_apple(1000, 500, 24, 16384) == int64_t(1524)*16384, "apple: free + inactive + purgeable");
++
++    // unknown host memory: no check
++    check(common_fit_host_fits(-1, 100*GiB, 100*GiB), "unknown host memory is not a refusal");
++
++    // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
++    // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
++    const int64_t host_free = 117156*MiB;
++    const int64_t host_need = (58 + 55)*MiB;
++    const int64_t uma_used  = 81638*MiB;
++    check(common_fit_host_left(host_free, host_need, 0) == (117156 - 113)*MiB, "discrete accounting: the iGPU buffers are not counted");
++    check(common_fit_host_left(host_free, host_need, uma_used) == (117156 - 113 - 81638)*MiB, "iGPU buffers count against system memory");
++    check(common_fit_host_fits(host_free, host_need, uma_used), "that placement still leaves 35405 MiB (the run starved on mapped experts, not on buffers)");
++
++    // the same box with less free system memory: the iGPU placement alone no longer leaves the 1 GiB floor
++    check(!common_fit_host_fits(82000*MiB, host_need, uma_used), "82000 MiB free: 249 MiB left after the iGPU buffers, below the floor");
++    check(common_fit_host_fits(82775*MiB, host_need, uma_used), "82775 MiB free: exactly the floor (1024 MiB) left");
++    check(!common_fit_host_fits(82774*MiB, host_need, uma_used), "82774 MiB free: 1 MiB under the floor");
++
++    // the run's measured low point after load: 0.11 GiB available, below the floor
++    check(!common_fit_host_fits(int64_t(0.11*GiB), 0, 0), "0.11 GiB available is below the 1 GiB floor");
++
++    // the iGPU reserve for the mapped-weight working set, same run: 222180 MiB of weights, the iGPU reports 99436 MiB free and has a
++    // target of 17675 MiB (--fit-target 16384 + projector 1291), so at most 81761 MiB of weights fit on it and 140419 MiB stay mapped
++    {
++        const int64_t mapped_cpu = (222180 - (99436 - 17675))*MiB;
++        const int64_t host_total = 130198*MiB;
++        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, -1);
++        check(reserve == host_total/10, "b_amdci: the reserve is capped at 10% of RAM (13019 MiB), not 25% of the mapped weights (35104 MiB)");
++        check(reserve/MiB == 13019, "b_amdci: 13019 MiB reserve");
++        const int64_t placement = (99436 - 17675)*MiB - reserve;
++        check(placement/MiB == 68741, "b_amdci: the iGPU placement drops from 81761 to 68741 MiB"); 
++        check(common_fit_igpu_mapped_reserve(8*GiB, host_total, -1) == 2*GiB, "small spill: 25% of the mapped weights");
++        check(common_fit_igpu_mapped_reserve(0, host_total, -1) == 0, "nothing mapped: no reserve");
++        check(common_fit_igpu_mapped_reserve(100*GiB, 16*GiB, -1) == 4*GiB, "16 GiB box: the 4 GiB floor of the cap");
++        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 0) == 0, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=0: off");
++        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 2048) == 2048*MiB, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=2048");
++        // with the reserve the placement leaves 113 MiB host buffers + 68741 MiB iGPU out of 117156 MiB: 48301 MiB for mapped pages
++        check(common_fit_host_left(117156*MiB, 113*MiB, placement)/MiB == 48301, "b_amdci: 48301 MiB left for the mapped working set instead of 35405");
++    }
++
++    if (n_fail) {
++        printf("%d check(s) failed\n", n_fail);
++        return 1;
++    }
++    printf("all checks passed\n");
++    return 0;
++}
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index eeb93cf3e183..ee1d79d443ed 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4545,6 +4545,14 @@ struct mtmd_model_loader {
+ 
+             // alloc memory and offload data
+             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
++            if (!model.buf) {
++                size_t total_size = 0;
++                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
++                    total_size += ggml_backend_buft_get_alloc_size(buft, t);
++                }
++                throw mtmd_buffer_alloc_error(mtmd_format("%s: failed to allocate the %s weight buffer (%.2f MiB)",
++                    __func__, ggml_backend_buft_name(buft), total_size / 1024.0 / 1024.0));
++            }
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!no_alloc) {
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 7cd810273e15..9c29215fb636 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -11,6 +11,13 @@
+ #include <unordered_set>
+ #include <cstdint>
+ #include <cmath>
++#include <stdexcept>
++#include <string>
++
++// a weight buffer of the projector could not be allocated (out of device memory): mtmd_init_from_file retries on the CPU
++struct mtmd_buffer_alloc_error : public std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
+ 
+ enum mtmd_modality {
+     MTMD_MODALITY_VISION,
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index f28b487ae987..dca9e880f53d 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1669,11 +1669,32 @@ private:
+     }
+ };
+ 
++// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
++static bool mtmd_gpu_oom_cpu_fallback_enabled() {
++    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
++    return env == nullptr || atoi(env) != 0;
++}
++
+ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+         const struct llama_model * text_model,
+         const struct mtmd_context_params ctx_params) {
+     try {
+         return new mtmd_context(mmproj_fname, text_model, ctx_params);
++    } catch (const mtmd_buffer_alloc_error & e) {
++        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
++            LOG_ERR("%s: error: %s\n", __func__, e.what());
++            return nullptr;
++        }
++        // the GPU context was destroyed with the exception, so its buffers are free again
++        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
++    } catch (const std::exception & e) {
++        LOG_ERR("%s: error: %s\n", __func__, e.what());
++        return nullptr;
++    }
++    try {
++        mtmd_context_params cpu_params = ctx_params;
++        cpu_params.use_gpu = false;
++        return new mtmd_context(mmproj_fname, text_model, cpu_params);
+     } catch (const std::exception & e) {
+         LOG_ERR("%s: error: %s\n", __func__, e.what());
+         return nullptr;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6c969fb1c368..3d6bcb7855b9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1431,7 +1431,10 @@ private:
+                         if (ggml_backend_dev_get(i) == dev) {
+                             if (i < params_base.fit_params_target.size()) {
+                                 SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+-                                params_base.fit_params_target[i] += size;
++                                // the projector runs in a context of its own
++                                const size_t size_ctx = size + size_t(common_fit_backend_overhead(dev));
++                                params_base.fit_params_target[i] += size_ctx;
++                                common_fit_set_sidecar(dev, int64_t(size_ctx));
+                             }
+                             break;
+                         }
+@@ -1476,6 +1479,35 @@ private:
+ 
+         n_ctx = llama_n_ctx(ctx_tgt);
+ 
++        // --fit left a device below its free memory target (fixed context, nothing more to move to system memory): load the
++        // projector, then the draft model, on the CPU rather than into the missing memory. LLAMA_FIT_SIDECAR_SPILL=0 keeps them
++        const char * spill_env = getenv("LLAMA_FIT_SIDECAR_SPILL");
++        if (params_base.fit_params && (spill_env == nullptr || atoi(spill_env) != 0)) {
++            for (const common_fit_shortfall & sf : common_fit_last_shortfalls()) {
++                int64_t left = sf.deficit;
++                const char * dev_name = sf.dev ? ggml_backend_dev_name(sf.dev) : "?";
++                if (has_mmproj && mparams.use_gpu) {
++                    const auto it = mmproj_usage.backend_mem_usage.find(sf.dev);
++                    if (it != mmproj_usage.backend_mem_usage.end()) {
++                        mparams.use_gpu = false;
++                        left -= int64_t(it->second);
++                        SRV_WRN("--fit left %s %.0f MiB below its target: the projector loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
++                            dev_name, sf.deficit / 1048576.0);
++                    }
++                }
++                if (left > 0 && has_draft && sf.extra > 0 && params_base.speculative.draft.n_gpu_layers != 0) {
++                    params_base.speculative.draft.n_gpu_layers = 0;
++                    left -= sf.extra;
++                    SRV_WRN("--fit left %s %.0f MiB below its target: the draft model loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
++                        dev_name, sf.deficit / 1048576.0);
++                }
++                if (left > 0) {
++                    SRV_WRN("%s stays %.0f MiB below its --fit-target: decoding may run out of device memory (lower -c / --fit-ctx or free device memory)\n",
++                        dev_name, left / 1048576.0);
++                }
++            }
++        }
++
+         add_bos_token = llama_vocab_get_add_bos(vocab);
+ 
+         if (spec_mtp) {
