@@ -11,7 +11,8 @@ while read -r L U SHA TB <&3; do
   tar xzf $f -C $D && tar xzf $H/$TB -C $D && chmod +x $D/test-backend-ops
   ls $D | grep -E '^libggml-(hip|vulkan|cuda)' > $O/${L}_backends.txt
   (cd $D && timeout 600 ./test-backend-ops support -o MUL_MAT_ID > $O/${L}_support.log 2>&1)
-  t0=$(date +%s); (cd $D && timeout 3600 ./test-backend-ops test -o MUL_MAT_ID > $O/${L}_mmid.log 2>&1); rc=$?
+  KS=""; [[ $L == *_ks0 ]] && KS="GGML_CUDA_GRAPH_SRC_TYPE_CHECK=0"
+  t0=$(date +%s); (cd $D && env $KS timeout 3600 ./test-backend-ops test -o MUL_MAT_ID > $O/${L}_mmid.log 2>&1); rc=$?
   echo "$L test rc=$rc $(( $(date +%s)-t0 )) s; $(grep -E 'tests passed|Backend .*:|OK$|FAIL$' $O/${L}_mmid.log | tail -4 | tr '\n' ' ')" | tee -a $O/status.txt
   rm -rf $D
 done 3< $H/arms_ci.txt
