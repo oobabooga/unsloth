@@ -85,6 +85,7 @@ def states(work):
     if not os.path.isdir(os.path.join(mdir, "studio", "backend")):
         os.makedirs(mdir, exist_ok = True)
         sh(["git", "init", "-q"], mdir)
+        sh(["git", "config", "core.autocrlf", "false"], mdir)
         sh(["git", "fetch", "-q", "--depth", "1", "https://github.com/unslothai/unsloth", MAIN_SHA], mdir)
         sh(["git", "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"], mdir)
     fdir = os.path.join(root, "fix")
@@ -134,25 +135,26 @@ def main():
         env["LD_LIBRARY_PATH"] = sdir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     env["PYTHONUTF8"] = "1"
 
-    ready = os.path.join(out, "ballast_ready.json")
-    if os.path.exists(ready):
-        os.remove(ready)
-    bal = subprocess.Popen([sys.executable, os.path.join(HERE, "ballast.py"), str(a.target_gib), ready])
-    for _ in range(600):
-        if os.path.exists(ready) or bal.poll() is not None:
-            break
-        time.sleep(1)
-    time.sleep(2)
-    if not os.path.exists(ready):
-        log("BALLAST NOT READY rc", bal.poll())
-        summary["ballast"] = None
-    else:
-        with open(ready, encoding = "utf-8") as f:
-            summary["ballast"] = json.load(f)
-        log("ballast", summary["ballast"])
+    summary["ballast"] = []
+    bal = None
     try:
         for i, side in enumerate(a.legs.split(",")):
             tag = "%d-%s" % (i, side)
+            # A fresh ballast per leg: swap can take the previous one's pages, which would hand later
+            # legs more available RAM than the first.
+            ready = os.path.join(out, "ballast-%s.json" % tag)
+            bal = subprocess.Popen([sys.executable, os.path.join(HERE, "ballast.py"), str(a.target_gib), ready])
+            for _ in range(900):
+                if os.path.exists(ready) or bal.poll() is not None:
+                    break
+                time.sleep(1)
+            time.sleep(2)
+            binfo = None
+            if os.path.exists(ready):
+                with open(ready, encoding = "utf-8") as f:
+                    binfo = json.load(f)
+            summary["ballast"].append(binfo)
+            log("ballast", tag, binfo)
             lj = os.path.join(out, "leg-%s.json" % tag)
             lo = os.path.join(out, "leg-%s.log" % tag)
             log("LEG", tag)
@@ -184,7 +186,12 @@ def main():
             for p in res.get("server_logs") or []:
                 dst = os.path.join(out, "server-%s-%s" % (tag, os.path.basename(p)))
                 shutil.copy(p, dst)
+            res["ballast"] = binfo
             summary["legs"].append(res)
+            bal.kill()
+            bal.wait()
+            bal = None
+            time.sleep(5)
             g = [x.get("predicted_per_second") for x in res.get("gens") or [] if x.get("predicted_per_second")]
             log(
                 "RESULT", tag, "ok", res.get("load_ok"), "fit-target", res["fit_target"], "ctx", res["ctx_flag"],
@@ -192,7 +199,8 @@ def main():
                 "tok/s", g, "avail before", (res.get("host_before") or {}).get("available_mib"),
             )
     finally:
-        bal.kill()
+        if bal is not None:
+            bal.kill()
     with open(os.path.join(out, "summary.json"), "w", encoding = "utf-8") as f:
         json.dump(summary, f, indent = 1)
     rows = ["| leg | --fit-target MiB | -c | layers on GPU | GPU weights MiB | host weights MiB | decode tok/s | avail RAM at load MiB |", "|---|---|---|---|---|---|---|---|"]
