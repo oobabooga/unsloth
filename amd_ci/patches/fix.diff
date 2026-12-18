@@ -1,0 +1,176 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 23cc74b10..e5e46687a 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -5228,6 +5228,39 @@ def _rocm_hosted_int8_route_reason(
+         return None
+ 
+ 
++def _rdna_auto_w8a8_after_failed_seed(
++    fam: Any,
++    target: Any,
++    transformer_quant: Optional[str],
++    *,
++    kind: str,
++    speed_mode: Optional[str],
++    memory_mode: Optional[str],
++    cpu_offload: bool,
++) -> Optional[str]:
++    """AUTO's at-load W8A8 reason once its hosted int8 seed failed at load, for rows that otherwise build at load
++    (Qwen-Image-2.1), else None: hosted-only rows keep bf16 as before. Never raises."""
++    try:
++        if transformer_quant != TQ_AUTO or getattr(fam, "name", None) in RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY:
++            return None
++        if (
++            _rocm_hosted_int8_route_reason(
++                fam,
++                target,
++                None,
++                kind = kind,
++                speed_mode = speed_mode,
++                memory_mode = memory_mode,
++                cpu_offload = cpu_offload,
++            )
++            is None
++        ):
++            return None
++        return rdna_auto_w8a8_reason(target, getattr(fam, "name", None))
++    except Exception:  # noqa: BLE001 - unanswerable keeps bf16
++        return None
++
++
+ def _pipeline_quant_uncompilable_reason(
+     target: Any,
+     fam: Any,
+@@ -13598,6 +13631,39 @@ class DiffusionBackend:
+                                         )
+                                         pipeline_seed_scheme = None
+                                         plan = bf16_pipeline_plan
++                                        rdna_auto_w8a8 = _rdna_auto_w8a8_after_failed_seed(
++                                            fam,
++                                            target,
++                                            transformer_quant,
++                                            kind = kind,
++                                            speed_mode = speed_mode,
++                                            memory_mode = memory_mode,
++                                            cpu_offload = cpu_offload,
++                                        )
++                                        if rdna_auto_w8a8 is not None:
++                                            # The seed stood in for AUTO's at-load W8A8 build: fall back to it, not bf16.
++                                            logger.info(
++                                                "diffusion.transformer_quant: auto keeps its at-load native int8 "
++                                                "W8A8 build on this RDNA GPU (%s)",
++                                                rdna_auto_w8a8,
++                                            )
++                                            transformer_quant = TQ_INT8
++                                            native_scheme = native_quant_scheme(
++                                                target, TQ_INT8, family = getattr(fam, "name", None)
++                                            )
++                                            native_resident_act = _native_resident_cache_act(
++                                                target,
++                                                native_scheme,
++                                                native_offload_scheme,
++                                                getattr(fam, "name", None),
++                                                kind = kind,
++                                                rdna_auto_w8a8 = rdna_auto_w8a8,
++                                                rdna_explicit_int8 = rdna_explicit_int8,
++                                                forced_offload = _memory_request_forces_offload(
++                                                    memory_mode, cpu_offload
++                                                ),
++                                                lora_active = _has_active_lora(loras),
++                                            )
+                                         raise_on_unified_memory_shortfall(
+                                             self._resident_sized_plan(
+                                                 plan,
+diff --git a/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+index 777d1ea2a..d4166d8d9 100644
+--- a/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
++++ b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+@@ -147,3 +147,39 @@ def test_rocm_auto_planner_seeds_qwen21_turbo_on_resident_plan(monkeypatch):
+         types.SimpleNamespace(offload_policy = OFFLOAD_GROUP, stream_transformer = True)
+     )
+     assert D.DiffusionBackend._rocm_hosted_int8_seed(off_planner, fam, GPU_BF16, **kw) is None
++
++
++def test_failed_hosted_seed_restores_auto_at_load_w8a8_for_qwen21_only(monkeypatch):
++    _setup_rocm(monkeypatch, arch = "gfx1151")
++    args = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
++    pick = D._rdna_auto_w8a8_after_failed_seed
++    for pair in (QWEN21, QWEN21_TURBO):
++        assert pick(detect_family(pair[0], override = pair[1]), GPU_BF16, tq.TQ_AUTO, **args) is not None
++    qwen21 = detect_family(QWEN21[0], override = QWEN21[1])
++    # Explicit int8 keeps its own fallback; hosted-only rows keep bf16; offload never took the seed.
++    assert pick(qwen21, GPU_BF16, tq.TQ_INT8, **args) is None
++    assert pick(detect_family(FLUX3[0], override = FLUX3[1]), GPU_BF16, tq.TQ_AUTO, **args) is None
++    assert pick(qwen21, GPU_BF16, tq.TQ_AUTO, **{**args, "memory_mode": "low_vram"}) is None
++
++
++def test_failed_seed_branch_re_picks_the_auto_build():
++    import ast
++    import inspect
++
++    tree = ast.parse(inspect.getsource(D.DiffusionBackend.load_pipeline).replace("\n    ", "\n")[4:])
++    branches = [
++        node
++        for node in ast.walk(tree)
++        if isinstance(node, ast.If)
++        and any(
++            isinstance(s, ast.Assign)
++            and isinstance(s.value, ast.Name)
++            and s.value.id == "bf16_pipeline_plan"
++            for s in node.orelse
++        )
++    ]
++    assert len(branches) == 1
++    body = ast.unparse(ast.Module(body = branches[0].orelse, type_ignores = []))
++    assert "rdna_auto_w8a8 = _rdna_auto_w8a8_after_failed_seed(" in body
++    assert "native_scheme = native_quant_scheme(" in body
++    assert "native_resident_act = _native_resident_cache_act(" in body
+diff --git a/studio/backend/tests/test_amd_real_failed_seed_fallback.py b/studio/backend/tests/test_amd_real_failed_seed_fallback.py
+new file mode 100644
+index 000000000..c29620de1
+--- /dev/null
++++ b/studio/backend/tests/test_amd_real_failed_seed_fallback.py
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Real gfx1151: Qwen-Image-2.1-Turbo AUTO whose planned hosted int8 seed fails at load keeps the at-load W8A8 build."""
++
++import json
++import logging
++import time
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.skipif(
++    not (torch.cuda.is_available() and getattr(torch.version, "hip", None)), reason = "needs ROCm GPU"
++)
++
++
++def test_failed_seed_keeps_auto_int8_w8a8(monkeypatch, caplog):
++    from core.inference import diffusion as D
++    from core.inference import diffusion_denoiser_prequant as DP
++
++    seed_calls = []
++    monkeypatch.setattr(DP, "denoiser_prequant_pipe_kwargs", lambda *a, **k: seed_calls.append(k.get("scheme")) or {})
++    caplog.set_level(logging.INFO)
++    backend = D.DiffusionBackend()
++    backend.begin_load("Qwen/Qwen-Image-2.1-Turbo", model_kind = "pipeline")
++    deadline = time.time() + 2400
++    phase = None
++    while time.time() < deadline:
++        prog = backend.load_progress()
++        phase = prog.get("phase")
++        if phase in ("ready", "error") or (phase is None and backend.is_loaded()):
++            break
++        time.sleep(5)
++    status = backend.status()
++    keep = {k: status.get(k) for k in status if "quant" in k}
++    lines = [r.getMessage() for r in caplog.records if "transformer_quant" in r.getMessage() or "denoiser_prequant" in r.getMessage()]
++    print("OBS " + json.dumps(dict(phase = phase, progress = backend.load_progress(), seed_calls = seed_calls, status = keep, lines = lines[-12:]), default = str))
++    assert backend.is_loaded(), backend.load_progress()
++    assert seed_calls == ["int8"], "the hosted seed was not planned"
++    assert any("auto keeps its at-load native int8 W8A8 build" in l for l in lines)
++    assert str(status.get("transformer_quant")) == "int8", keep
