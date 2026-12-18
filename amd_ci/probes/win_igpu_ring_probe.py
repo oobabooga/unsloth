@@ -65,17 +65,29 @@ def main() -> int:
                 if t.name == getattr(miodb, "WARM_THREAD", ""):
                     t.join(120)
 
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
         g = torch.Generator().manual_seed(0)
-        n_t = 256
-        per = int(a.gib * 2**30 / n_t / 2)
-        cpu = [torch.randint(-(2**15), 2**15 - 1, (per,), generator = g, dtype = torch.int16).view(torch.bfloat16)
-               for _ in range(n_t)]
-        obs["staged_gib"] = sum(t.numel() * t.element_size() for t in cpu) / 2**30
+        sizes = [4096 * 4096, 4096 * 1024, 3072 * 3072, 128 * 4096, 4096]
+        cpu, total, i = {}, 0, 0
+        while total < a.gib * 2**30:
+            n = sizes[i % len(sizes)]
+            cpu[f"w{i}"] = torch.randint(-(2**15), 2**15 - 1, (n,), generator = g, dtype = torch.int16).view(torch.bfloat16)
+            total += 2 * n
+            i += 1
+        path = a.out.parent / f"ring_probe_{a.state}.safetensors"
+        save_file(cpu, str(path))
+        obs["staged_gib"] = total / 2**30
+        obs["n_tensors"] = len(cpu)
+        keys = list(cpu)
 
         def module():
+            # Fresh mmap per run: weights fault in on the copy, as in a real pipeline load.
             m = torch.nn.Module()
-            for i, t in enumerate(cpu):
-                m.register_parameter(f"p{i}", torch.nn.Parameter(t, requires_grad = False))
+            with safe_open(str(path), framework = "pt") as f:
+                for k in keys:
+                    m.register_parameter(k, torch.nn.Parameter(f.get_tensor(k), requires_grad = False))
             return m
 
         def run(fast: bool):
@@ -91,7 +103,7 @@ def main() -> int:
                 m.to("cuda")
             torch.cuda.synchronize()
             dt = time.perf_counter() - t0
-            same = all(torch.equal(p.cpu(), c) for p, c in zip(m.parameters(), cpu))
+            same = all(torch.equal(getattr(m, k).cpu().view(torch.int16), cpu[k].view(torch.int16)) for k in keys)
             ondev = all(p.device.type == "cuda" for p in m.parameters())
             del m
             torch.cuda.empty_cache()
@@ -106,6 +118,7 @@ def main() -> int:
                 if kind == "fast":
                     engaged.append(e)
                 ident.append(bool(same and ondev))
+        path.unlink(missing_ok = True)
         obs.update(stock_s = stock, fast_s = fast, engaged = engaged, identical = all(ident),
                    stock_median = statistics.median(stock), fast_median = statistics.median(fast))
     except Exception as exc:  # noqa: BLE001
