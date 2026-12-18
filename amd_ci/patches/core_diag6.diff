@@ -1,0 +1,203 @@
+diff --git a/tests/test_parallel_auto.py b/tests/test_parallel_auto.py
+index 14aa6ca844..019b40b7cc 100644
+--- a/tests/test_parallel_auto.py
++++ b/tests/test_parallel_auto.py
+@@ -19,7 +19,9 @@ if multiprocessing.parent_process() is not None or getattr(
+     hide_accelerators()
+ 
+ import importlib  # noqa: E402
++import queue  # noqa: E402
+ import sys  # noqa: E402
++import time  # noqa: E402
+ import types  # noqa: E402
+ 
+ import pytest  # noqa: E402
+@@ -825,17 +827,51 @@ def _decision_worker(rank, world, port, out, snapshot):
+         dist.destroy_process_group()
+ 
+ 
++_SPAWN_TIMEOUT_S = 300
++
++
+ def _spawn(fn, *args):
+     import torch.multiprocessing as mp
+ 
+     from test_fsdp2_native_trainer_ckpt_gloo import _free_port
+ 
++    from real_accelerator import HIDDEN_ACCELERATORS
++
+     ctx = mp.get_context("spawn")
+     out = ctx.Queue()
+-    mp.start_processes(
+-        fn, args = (2, _free_port(), out, *args), nprocs = 2, join = True, start_method = "spawn"
+-    )
++    # Hidden before the ranks start, not only by the ranks' module import: by then their torch import has loaded
++    # the GPU runtime on Windows ROCm, and torchao's import then asks for a device that is not there.
++    saved = {key: os.environ.get(key) for key in HIDDEN_ACCELERATORS}
++    os.environ.update(HIDDEN_ACCELERATORS)
++    try:
++        procs = mp.start_processes(
++            fn, args = (2, _free_port(), out, *args), nprocs = 2, join = False, start_method = "spawn"
++        )
++    finally:
++        for key, value in saved.items():
++            if value is None:
++                os.environ.pop(key, None)
++            else:
++                os.environ[key] = value
++    # Read the results while the ranks run: a rank exits only once its queue feeder has written them,
++    # which blocks on a full pipe (Windows pipes fill with these results: joining first never returned).
+     results = {}
++    deadline = time.monotonic() + _SPAWN_TIMEOUT_S
++    while True:
++        try:
++            rank, r = out.get(timeout = 1)
++            results[rank] = r
++        except queue.Empty:
++            pass
++        if procs.join(timeout = 1 if len(results) == 2 else 0):
++            break
++        if time.monotonic() > deadline:
++            for p in procs.processes:
++                if p.is_alive():
++                    p.kill()
++            pytest.fail(
++                f"gloo ranks still running after {_SPAWN_TIMEOUT_S} s: {sorted(results)} reported"
++            )
+     while not out.empty():
+         rank, r = out.get(timeout = 5)
+         results[rank] = r
+diff --git a/tests/test_block_cudagraphs_gpu.py b/tests/test_block_cudagraphs_gpu.py
+index 249f3d01ce..eb43a5bc15 100644
+--- a/tests/test_block_cudagraphs_gpu.py
++++ b/tests/test_block_cudagraphs_gpu.py
+@@ -9,6 +9,7 @@ between layers that keep their activations: the recompute in backward leaves the
+ tensors alive. Variable lengths: graphs go off past the cap and the graph pool is released (it stayed
+ reserved: +3 to 4.75 GB on a T4)."""
+ 
++import gc
+ import importlib.util
+ import os
+ import sys
+@@ -199,6 +200,30 @@ def test_checkpointed_layers_between_kept_layers_keep_saved_tensors(monkeypatch)
+     assert not bc._CUDAGRAPH_STATE.get("kept")  # every kept layer ran its backward
+ 
+ 
++def _reserved_outside_blas():
++    # Collected first: the deleted models can sit in reference cycles (on Windows ROCm their 4 MiB weights kept six
++    # 20 MiB segments, 102 MiB, until a collection). cuBLAS / hipBLASLt keep one workspace per (handle, stream) for
++    # the process (cudagraph trees clear them around recording for the same reason), sized by the library.
++    gc.collect()
++    torch.cuda.synchronize()
++    torch._C._cuda_clearCublasWorkspaces()
++    torch.cuda.empty_cache()
++    return torch.cuda.memory_reserved()
++
++
++def _segments():
++    return [
++        (tuple(s.get("segment_pool_id", (0, 0))), s["total_size"] // 2**20, s.get("stream"))
++        for s in torch.cuda.memory_snapshot()
++    ]
++
++
++def _private_pool_mib():
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    return sum(s[1] for s in _segments() if s[0] != (0, 0))
++
++
+ def test_variable_lengths_turn_graphs_off_and_release_the_pool(monkeypatch):
+     monkeypatch.setattr(bc, "_CUDAGRAPH_MAX_SHAPES", 2)
+     # Lengths as they arrive without length buckets (these are all bucket lengths otherwise).
+@@ -211,19 +236,18 @@ def test_variable_lengths_turn_graphs_off_and_release_the_pool(monkeypatch):
+         records.append(c.record)
+ 
+     lengths = [256, 256, 384, 384, 512, 256, 640, 768]
+-    torch.cuda.empty_cache()
+-    base = torch.cuda.memory_reserved()
++    base = _reserved_outside_blas()
++    pools = _private_pool_mib()
+     graphed, eager, out = _train(lengths, checkpoint = False, steps = after)
+     _assert_same(graphed, eager, out)
+     assert records[3] > 0, records
+     # The third distinct length (step 4) turns graphs off for good: nothing recorded afterwards.
+     assert records[-1] == records[3], records
+     del graphed, eager, out
+-    torch.cuda.synchronize()
+-    torch.cuda.empty_cache()
+-    left = torch.cuda.memory_reserved() - base
+-    # The graph pool is gone: what stays reserved is at most allocator slack.
+-    assert left < 64 * 2**20, left / 2**20
++    # The graph pool is gone: no private pool segment is left, and what stays reserved is at most allocator slack.
++    assert _private_pool_mib() <= pools, _segments()
++    left = _reserved_outside_blas() - base
++    assert left < 64 * 2**20, (left / 2**20, _segments())
+     state = getattr(bc, "_CUDAGRAPH_STATE", None)
+     if state is not None:
+         assert state["off"] == "shapes" and state["release"] == "done", state
+diff --git a/tests/test_zz_rtf_diag4.py b/tests/test_zz_rtf_diag4.py
+new file mode 100644
+index 0000000000..77b268770d
+--- /dev/null
++++ b/tests/test_zz_rtf_diag4.py
+@@ -0,0 +1,59 @@
++"""Diagnostics round 4 (not for merge): GPU visibility inside the parallel auto spawned ranks."""
++
++import os
++import sys
++import warnings
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "LOCAL_RANK")
++
++
++def _state(tag, rows):
++    import torch
++
++    r = {k: os.environ.get(k) for k in KEYS}
++    try:
++        r["avail"], r["count"] = torch.cuda.is_available(), torch.cuda.device_count()
++    except Exception as e:  # noqa: BLE001
++        r["err"] = repr(e)[:150]
++    rows.append((tag, r))
++
++
++def _worker(rank, world, port, out, hip):
++    rows = []
++    _state("start", rows)
++    import test_parallel_auto as pa
++
++    _state("after test module", rows)
++    pa._init(rank, world, port)
++    _state("after _init", rows)
++    try:
++        import unsloth  # noqa: F401
++        _state("after unsloth", rows)
++        import torchao  # noqa: F401
++        _state("after torchao", rows)
++    except Exception as e:  # noqa: BLE001
++        rows.append(("crash", repr(e)[:200]))
++    import torch.distributed as dist
++
++    out.put((rank, {"rows": rows}))
++    dist.destroy_process_group()
++
++
++def test_rtf_rank_visibility():
++    import test_parallel_auto as pa
++
++    res = pa._spawn(_worker, False)
++    for rank, r in sorted(res.items()):
++        warnings.warn(f"RTF_DIAG4 rank={rank} {r['rows']}")
++
++
++def test_rtf_rank_visibility_hip_hidden(monkeypatch):
++    import real_accelerator
++    import test_parallel_auto as pa
++
++    monkeypatch.setitem(real_accelerator.HIDDEN_ACCELERATORS, "HIP_VISIBLE_DEVICES", "")
++    res = pa._spawn(_worker, True)
++    for rank, r in sorted(res.items()):
++        warnings.warn(f"RTF_DIAG4H rank={rank} {r['rows']}")
