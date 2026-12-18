@@ -51,8 +51,14 @@ try:
     while not type(inner).__name__.endswith("Muon") and hasattr(inner, "optimizer"):
         inner = inner.optimizer
     res["optimizer"] = f"{type(inner).__module__}.{type(inner).__name__}"
-    inner.register_step_pre_hook(lambda o, x, k: (torch.cuda.synchronize(), st.__setitem__("o", time.perf_counter())))
-    inner.register_step_post_hook(lambda o, x, k: (torch.cuda.synchronize(), opt_ms.append(1e3 * (time.perf_counter() - st["o"]))))
+    def _pre(o, x, k):  # must return None: a returned tuple replaces step()'s (args, kwargs)
+        torch.cuda.synchronize(); st["o"] = time.perf_counter()
+
+    def _post(o, x, k):
+        torch.cuda.synchronize(); opt_ms.append(1e3 * (time.perf_counter() - st["o"]))
+
+    inner.register_step_pre_hook(_pre)
+    inner.register_step_post_hook(_post)
     res["stage"] = "train"
     save()
     trainer.train()
