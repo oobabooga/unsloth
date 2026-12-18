@@ -23,6 +23,13 @@ import psutil  # noqa: E402
 from core.inference.llama_cpp import GgufLoadIntent, LlamaCppBackend  # noqa: E402
 
 res = {"backend_dir": backend_dir, "gguf": gguf}
+# Reporter's host readings (OS sees 31.6 GiB of a 128 GB APU, ~22 GiB available): override only the two values
+# Studio's shared-memory cap reads. The GPU, llama.cpp, the model and the placement stay real.
+_ft, _fa = os.environ.get("RD_FAKE_TOTAL_MIB"), os.environ.get("RD_FAKE_AVAIL_MIB")
+if _ft and _fa:
+    LlamaCppBackend._total_system_memory_mib = staticmethod(lambda: int(_ft))
+    LlamaCppBackend._available_system_memory_mib = staticmethod(lambda: int(_fa))
+    res["simulated_host"] = {"total_mib": int(_ft), "available_mib": int(_fa)}
 vm = psutil.virtual_memory()
 res["host_before"] = {"total_mib": vm.total >> 20, "available_mib": vm.available >> 20}
 try:

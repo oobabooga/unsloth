@@ -102,6 +102,7 @@ def main():
     ap.add_argument("work")
     ap.add_argument("target_gib", type = float)
     ap.add_argument("--legs", default = "main,fix,main,fix")
+    ap.add_argument("--fake-host", default = "", help = "TOTAL_MIB,AVAIL_MIB Studio reads instead of the real host")
     a = ap.parse_args()
     work = os.path.abspath(a.work)
     out = os.path.join(work, "out")
@@ -134,6 +135,9 @@ def main():
     else:
         env["LD_LIBRARY_PATH"] = sdir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     env["PYTHONUTF8"] = "1"
+    if a.fake_host:
+        env["RD_FAKE_TOTAL_MIB"], env["RD_FAKE_AVAIL_MIB"] = a.fake_host.split(",")
+        summary["simulated_host"] = a.fake_host
 
     summary["ballast"] = []
     bal = None
@@ -143,9 +147,12 @@ def main():
             # A fresh ballast per leg: swap can take the previous one's pages, which would hand later
             # legs more available RAM than the first.
             ready = os.path.join(out, "ballast-%s.json" % tag)
-            bal = subprocess.Popen([sys.executable, os.path.join(HERE, "ballast.py"), str(a.target_gib), ready])
+            if a.target_gib <= 0:
+                with open(ready, "w", encoding = "utf-8") as f:
+                    json.dump({"status": "OFF"}, f)
+            bal = None if a.target_gib <= 0 else subprocess.Popen([sys.executable, os.path.join(HERE, "ballast.py"), str(a.target_gib), ready])
             for _ in range(900):
-                if os.path.exists(ready) or bal.poll() is not None:
+                if os.path.exists(ready) or (bal is not None and bal.poll() is not None):
                     break
                 time.sleep(1)
             time.sleep(2)
@@ -188,8 +195,9 @@ def main():
                 shutil.copy(p, dst)
             res["ballast"] = binfo
             summary["legs"].append(res)
-            bal.kill()
-            bal.wait()
+            if bal is not None:
+                bal.kill()
+                bal.wait()
             bal = None
             time.sleep(5)
             g = [x.get("predicted_per_second") for x in res.get("gens") or [] if x.get("predicted_per_second")]
