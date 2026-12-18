@@ -15,7 +15,7 @@ for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
     os.environ.pop(k, None)
 ap = argparse.ArgumentParser()
 ap.add_argument("--work", required=True); ap.add_argument("--n-prompt", type=int, default=4000); ap.add_argument("--n-predict", type=int, default=128)
-ap.add_argument("--ctx", type=int, default=6144); ap.add_argument("--preempt-mib", type=int, default=4096); ap.add_argument("--budget-min", type=float, default=80)
+ap.add_argument("--ctx", type=int, default=6144); ap.add_argument("--preempt-mib", type=int, default=4096); ap.add_argument("--budget-min", type=float, default=80); ap.add_argument("--dec-rounds", type=int, default=3)
 A = ap.parse_args()
 T0 = time.time()
 W = Path(A.work); O = W / "out" / "preempt"; O.mkdir(parents=True, exist_ok=True)
@@ -39,10 +39,10 @@ s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); PORT = s_.getsockname()[1]; s_.
 URL = "http://127.0.0.1:%d" % PORT
 
 
-def argv(binname, preempt, ctx):
+def argv(binname, preempt, ctx, np_=2):
     exe = str(W / "bins" / binname / "llama-server.exe")
     # Studio's own Windows gfx1151 Vulkan argv for this model (run 50250007194 cand_32k spawn), with -np 2 / -c ctx / our port
-    a = [exe, "-m", M, "--port", str(PORT), "--parallel", "2", "--flash-attn", "on", "--no-context-shift", "-c", str(ctx), "--alias", "test",
+    a = [exe, "-m", M, "--port", str(PORT), "--parallel", str(np_), "--flash-attn", "on", "--no-context-shift", "-c", str(ctx), "--alias", "test",
          "--fit", "on", "--metrics", "--kv-unified", "--fit-ctx", str(ctx), "--jinja"]
     if DRAFT:
         a += ["--model-draft", DRAFT, "--spec-type", "draft-dspark", "--spec-draft-n-max", "3", "--spec-draft-n-ubatch", "64"]
@@ -53,9 +53,9 @@ def argv(binname, preempt, ctx):
 SRV = None
 
 
-def start(name, binname, preempt, env=None):
+def start(name, binname, preempt, env=None, ctx=None, np_=2):
     global SRV
-    a = argv(binname, preempt, A.ctx)
+    a = argv(binname, preempt, ctx or A.ctx, np_)
     log("--- start", name, " ".join(a), "env", env or {})
     lf = open(O / ("srv_%s.log" % name), "w", encoding="utf-8", errors="replace")
     SRV = subprocess.Popen(a, stdout=lf, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {})), cwd=str(W / "bins" / binname),
@@ -147,6 +147,25 @@ if left() > 15 * 60 and start("rel", "base", False):
     C("solo", "--prompts", "prompts.json", "--which", "B", "--out", "rel_solo_B.json", "--n-predict", N)
     C("pair", "--prompts", "prompts.json", "--out", "rel_pair.json", "--n-predict", N)
 stop()
+# decode A/A (coordinator 12-18): Studio's 32K Vulkan argv (-np 4 -c 32768, dspark draft), fresh server per launch, Studio warm-up,
+# interleaved base / cand / base_aa / cand_aa x dec_rounds; single-user 512-token greedy decode (clients.py decode)
+DEC = {}
+for rnd in range(1, A.dec_rounds + 1):
+    for nm, b in (("base", "base"), ("cand", "cand"), ("base_aa", "base"), ("cand_aa", "cand")):
+        if left() < 8 * 60:
+            log("decode A/A: budget out at", nm, rnd); break
+        tag = "dec_%s_r%d" % (nm, rnd)
+        if start(tag, b, False, ctx=32768, np_=4):
+            C("decode", "--out", tag + ".json")
+            try:
+                d = json.load(open(O / (tag + ".json"), encoding="utf-8"))
+                v = d[0].get("tps") if d and d[0].get("status") == 200 else None
+            except Exception as e:
+                v = None; log("decode parse", tag, e)
+            DEC.setdefault(nm, []).append(v); log("decode", tag, v)
+        stop()
+json.dump(DEC, open(O / "decode_aa.json", "w", encoding="utf-8"), indent=1)
+log("DECODE A/A", json.dumps(DEC))
 r = subprocess.run([sys.executable, str(HERE / "verdict.py"), str(O), N], capture_output=True, text=True, encoding="utf-8")
 (O / "verdict.txt").write_text(r.stdout + r.stderr, encoding="utf-8")
 log("verdict rc", r.returncode, (r.stdout + r.stderr)[-1500:])
