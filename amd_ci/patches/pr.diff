@@ -1,0 +1,354 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ed5a1771a..23cc74b10 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -5177,6 +5177,7 @@ def _rocm_hosted_int8_route_reason(
+     W8A8 quantise at load). Never raises."""
+     try:
+         from .diffusion_rocm_hosted_int8 import (
++            rocm_image_hosted_int8_auto_enabled,
+             rocm_image_hosted_int8_enabled,
+             rocm_image_hosted_int8_family_ok,
+             rocm_image_hosted_int8_reason,
+@@ -5194,9 +5195,13 @@ def _rocm_hosted_int8_route_reason(
+         if _memory_request_forces_offload(memory_mode, cpu_offload):
+             return None
+         if auto:
+-            # AUTO reads the same hosted file an explicit int8 pick reads, on the compiled tier only, and only for the
+-            # rows measured with that file on gfx1151 (the Qwen rows keep their own AUTO build).
+-            if getattr(fam, "name", None) not in RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY:
++            # AUTO reads the same hosted file an explicit int8 pick reads, on the compiled tier only, for measured
++            # rdna_auto_w8a8 families on gfx1151 (rocm_image_hosted_int8_reason enforces ROCM_IMAGE_HOSTED_INT8_ARCHS
++            # and hosted ConvRot availability; UNSLOTH_ROCM_IMAGE_HOSTED_INT8_AUTO=0 keeps arch-free rows at-load).
++            if (
++                getattr(fam, "name", None) not in RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY
++                and not rocm_image_hosted_int8_auto_enabled()
++            ):
+                 return None
+             if speed_mode is not None and normalize_speed_mode(speed_mode) not in (
+                 SPEED_DEFAULT,
+@@ -9937,8 +9942,11 @@ class DiffusionBackend:
+             logger.info(
+                 "diffusion.denoiser_prequant: %s on this ROCm GPU reads the hosted int8 "
+                 "ConvRot checkpoint as native W8A8 Linears instead of quantising the dense denoiser shards "
+-                "(UNSLOTH_ROCM_IMAGE_HOSTED_INT8=0 keeps the dense shards)",
++                "(%s=0 keeps the dense shards)",
+                 "an explicit int8 pick" if raw is not None else "AUTO's int8 W8A8 pick",
++                "UNSLOTH_ROCM_IMAGE_HOSTED_INT8"
++                if raw is not None
++                else "UNSLOTH_ROCM_IMAGE_HOSTED_INT8_AUTO",
+             )
+             return TQ_INT8
+         except Exception as exc:  # noqa: BLE001 -- an unanswerable probe keeps the released shards
+diff --git a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+index bd6517ef6..3a13a6021 100644
+--- a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
++++ b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+@@ -11,8 +11,10 @@ it instead (``diffusion_native_hosted.load_native_from_hosted``, which refuses a
+ Only a load whose runtime build would be W8A8 qualifies, since the hosted file is W8A8 only: an explicit int8 request on
+ the compiled RDNA tier (``rdna_explicit_int8_reason``) for a family whose explicit or AUTO table measured W8A8
+ (``rdna_explicit_w8a8`` / ``rdna_auto_w8a8``), or with ``UNSLOTH_NATIVE_INT8_ACT=1``; off Linux, with no compiled tier,
+-the eager RDNA Triton W8A8 tier (``rdna_eager_w8a8_reason``), which reads only this file and never quantises at load. AUTO is never changed and
+-weight-only families keep the dense shards. Only the target card's measured archs take the route
++the eager RDNA Triton W8A8 tier (``rdna_eager_w8a8_reason``), which reads only this file and never quantises at load. AUTO
++reads it where its own row picks W8A8 on the compiled tier (FLUX.3 Klein, Z-Image, Qwen-Image-2.1 / Turbo;
++``UNSLOTH_ROCM_IMAGE_HOSTED_INT8_AUTO=0`` keeps Qwen-Image-2.1 on the at-load build); weight-only families keep the
++dense shards. Only the target card's measured archs take the route
+ (``ROCM_IMAGE_HOSTED_INT8_ARCHS``, gfx1151): other RDNA3 / RDNA4 cards keep the at-load build. Kill switch
+ ``UNSLOTH_ROCM_IMAGE_HOSTED_INT8=0``; ``UNSLOTH_NATIVE_INT8_ACT=0`` also keeps the old path. Torch-free at import."""
+ 
+@@ -22,6 +24,8 @@ import os
+ from typing import Any, Optional
+ 
+ ROCM_IMAGE_HOSTED_INT8_ENV = "UNSLOTH_ROCM_IMAGE_HOSTED_INT8"
++# ``0`` keeps arch-free rdna_auto_w8a8 families (Qwen-Image-2.1 / Turbo) on the dense at-load AUTO build.
++ROCM_IMAGE_HOSTED_INT8_AUTO_ENV = "UNSLOTH_ROCM_IMAGE_HOSTED_INT8_AUTO"
+ 
+ # Hosted W8A8 measured only on gfx1151; other gfx11xx/gfx12xx cards keep the at-load build.
+ ROCM_IMAGE_HOSTED_INT8_ARCHS = frozenset({"gfx1151"})
+@@ -32,6 +36,11 @@ def rocm_image_hosted_int8_enabled() -> bool:
+     return raw not in ("0", "off", "false", "no")
+ 
+ 
++def rocm_image_hosted_int8_auto_enabled() -> bool:
++    raw = (os.environ.get(ROCM_IMAGE_HOSTED_INT8_AUTO_ENV) or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
+ def _target_arch_measured(target: Any) -> bool:
+     """Whether ``target``'s own card (its ordinal, not the current device) is a measured arch. Never raises."""
+     try:
+diff --git a/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+new file mode 100644
+index 000000000..6b1117ca6
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+@@ -0,0 +1,149 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm AUTO (rdna_auto_w8a8) seeds Qwen-Image-2.1 and Qwen-Image-2.1-Turbo from hosted INT8-ConvRot on gfx1151."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++import torch
++
++from core.inference import diffusion as D
++from core.inference import diffusion_rocm_hosted_int8 as RH
++from core.inference import diffusion_transformer_quant as tq
++from core.inference import rocm_bf16
++from core.inference.diffusion_families import detect_family
++from core.inference.diffusion_memory import OFFLOAD_GROUP, OFFLOAD_NONE
++
++FLUX3 = ("black-forest-labs/flux-3-image-klein", "flux.3-klein")
++QWEN21 = ("Qwen/Qwen-Image-2.1", "qwen-image-2.1")
++QWEN21_TURBO = ("Qwen/Qwen-Image-2.1-Turbo", "qwen-image-2.1")
++QWEN = ("Qwen/Qwen-Image", "qwen-image")
++GPU_BF16 = types.SimpleNamespace(device = "cuda", dtype = torch.bfloat16, ordinal = 0)
++
++
++def _setup_rocm(monkeypatch, *, arch: str = "gfx1151"):
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _t, _o: arch)
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda _n: False)
++    monkeypatch.setattr(tq, "rocm_rdna_w8a8_ready", lambda ordinal = None: True)
++    monkeypatch.setattr(tq, "_rdna_compile_tier_proven", lambda target: True)
++    monkeypatch.setattr(D, "compile_eligible", lambda *a, **k: True)
++    for env in (
++        RH.ROCM_IMAGE_HOSTED_INT8_ENV,
++        RH.ROCM_IMAGE_HOSTED_INT8_AUTO_ENV,
++        "UNSLOTH_NATIVE_INT8_ACT",
++        "UNSLOTH_NATIVE_INT8_ROT",
++        "UNSLOTH_DIFFUSION_INT8_CONVROT",
++    ):
++        monkeypatch.delenv(env, raising = False)
++
++
++def test_rocm_auto_route_admits_qwen21_and_turbo_on_gfx1151_with_kill_switch(monkeypatch):
++    _setup_rocm(monkeypatch, arch = "gfx1151")
++    args = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
++
++    for pair in (QWEN21, QWEN21_TURBO):
++        fam = detect_family(pair[0], override = pair[1])
++        assert D._rocm_hosted_int8_route_reason(fam, GPU_BF16, None, **args) is not None
++        assert D._rocm_hosted_int8_route_reason(fam, GPU_BF16, "auto", **args) is not None
++        # Non-compiling or offloaded modes still decline AUTO hosted seeding.
++        for off in (
++            dict(speed_mode = "off"),
++            dict(speed_mode = "eager"),
++            dict(memory_mode = "low_vram"),
++            dict(cpu_offload = True),
++        ):
++            assert D._rocm_hosted_int8_route_reason(fam, GPU_BF16, None, **{**args, **off}) is None
++
++    # Qwen-Image (no hosted ConvRot build) stays untouched.
++    assert (
++        D._rocm_hosted_int8_route_reason(
++            detect_family(QWEN[0], override = QWEN[1]), GPU_BF16, None, **args
++        )
++        is None
++    )
++
++    # Dedicated AUTO kill switch disables Qwen-Image-2.1 AUTO seeding while keeping FLUX.3 AUTO intact.
++    monkeypatch.setenv(RH.ROCM_IMAGE_HOSTED_INT8_AUTO_ENV, "0")
++    assert (
++        D._rocm_hosted_int8_route_reason(
++            detect_family(QWEN21[0], override = QWEN21[1]), GPU_BF16, None, **args
++        )
++        is None
++    )
++    assert (
++        D._rocm_hosted_int8_route_reason(
++            detect_family(FLUX3[0], override = FLUX3[1]), GPU_BF16, None, **args
++        )
++        is not None
++    )
++    # Explicit int8 on Qwen-Image-2.1 still works when only AUTO switch is off.
++    assert (
++        D._rocm_hosted_int8_route_reason(
++            detect_family(QWEN21[0], override = QWEN21[1]), GPU_BF16, "int8", **args
++        )
++        is not None
++    )
++
++
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1201"])
++def test_rocm_auto_qwen21_keeps_unmeasured_discrete_rdna_off_hosted_seed(monkeypatch, arch):
++    _setup_rocm(monkeypatch, arch = arch)
++    fam = detect_family(QWEN21[0], override = QWEN21[1])
++    args = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
++    assert D._rocm_hosted_int8_route_reason(fam, GPU_BF16, None, **args) is None
++
++
++def test_rocm_auto_planner_seeds_qwen21_turbo_on_resident_plan(monkeypatch):
++    _setup_rocm(monkeypatch, arch = "gfx1151")
++    from core.inference import diffusion_prequant as pq
++
++    fam = detect_family(QWEN21_TURBO[0], override = QWEN21_TURBO[1])
++    source = pq.PrequantSource(
++        kind = "repo",
++        location = "unsloth/Qwen-Image-2.1-Turbo-FP8",
++        filename = "Qwen-Image-2.1-Turbo-INT8-ConvRot.safetensors",
++    )
++    monkeypatch.setattr(pq, "hosted_prequant_refusal", lambda *a, **k: None)
++    monkeypatch.setattr(D, "denoiser_prequant_source", lambda *a, **k: source)
++    monkeypatch.setattr(
++        D,
++        "snapshot_device_memory",
++        lambda target: D.DeviceMemory(
++            backend = "rocm", device = "cuda", memory_kind = "unified_memory", total_mib = 1000, free_mib = 10
++        ),
++    )
++
++    class _Planner:
++        def __init__(self, plan):
++            self.plan = plan
++            self.calls = []
++
++        def _seeded_pipeline_plan(self, scheme, *a, **k):
++            self.calls.append(scheme)
++            return self.plan
++
++    kw = dict(
++        raw = None,
++        kind = "pipeline",
++        speed_mode = None,
++        memory_mode = None,
++        cpu_offload = False,
++        base = QWEN21_TURBO[0],
++        repo_id = QWEN21_TURBO[0],
++        fetch_base = QWEN21_TURBO[0],
++        transformer_prequant_path = None,
++        local_files_only = False,
++        text_encoder_quant = None,
++    )
++    res_planner = _Planner(types.SimpleNamespace(offload_policy = OFFLOAD_NONE))
++    assert D.DiffusionBackend._rocm_hosted_int8_seed(res_planner, fam, GPU_BF16, **kw) == tq.TQ_INT8
++    assert res_planner.calls == [tq.TQ_INT8]
++
++    off_planner = _Planner(
++        types.SimpleNamespace(offload_policy = OFFLOAD_GROUP, stream_transformer = True)
++    )
++    assert D.DiffusionBackend._rocm_hosted_int8_seed(off_planner, fam, GPU_BF16, **kw) is None
+diff --git a/studio/backend/tests/test_diffusion_rocm_hosted_int8.py b/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
+index 1c21e0416..8fac86d53 100644
+--- a/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
++++ b/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
+@@ -353,12 +353,15 @@ def test_planner_keeps_auto_off_the_hosted_file_off_gfx1151(planner_host, monkey
+     assert _seed(planner, raw = None) is None
+ 
+ 
+-def test_auto_route_takes_only_the_gfx1151_measured_rows(eligible):
++def test_auto_route_takes_only_the_gfx1151_measured_rows(eligible, monkeypatch):
+     args = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
+     assert D._rocm_hosted_int8_route_reason(_fam(), GPU_BF16, None, **args) is not None
+     assert D._rocm_hosted_int8_route_reason(_fam(), GPU_BF16, "auto", **args) is not None
+-    # Qwen-Image 2.1 has an arch-free AUTO row and a hosted file: AUTO keeps its own build
++    # Qwen-Image 2.1 has an rdna_auto_w8a8 row and a hosted ConvRot file: AUTO seeds it on gfx1151 unless switched off.
++    assert D._rocm_hosted_int8_route_reason(_fam(QWEN21), GPU_BF16, None, **args) is not None
++    monkeypatch.setenv(RH.ROCM_IMAGE_HOSTED_INT8_AUTO_ENV, "0")
+     assert D._rocm_hosted_int8_route_reason(_fam(QWEN21), GPU_BF16, None, **args) is None
++    monkeypatch.delenv(RH.ROCM_IMAGE_HOSTED_INT8_AUTO_ENV, raising = False)
+     for off in (dict(speed_mode = "off"), dict(speed_mode = "eager"), dict(memory_mode = "low_vram")):
+         assert D._rocm_hosted_int8_route_reason(_fam(), GPU_BF16, None, **{**args, **off}) is None
+ 
+diff --git a/studio/backend/tests/test_amd_real_auto_qwen21_route.py b/studio/backend/tests/test_amd_real_auto_qwen21_route.py
+new file mode 100644
+index 000000000..e220bbc64
+--- /dev/null
++++ b/studio/backend/tests/test_amd_real_auto_qwen21_route.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Real gfx1151 hardware, no monkeypatches: AUTO route for Qwen-Image-2.1 / Turbo onto the hosted ConvRot DiT."""
++
++import json
++import os
++
++import pytest
++import torch
++
++from core.inference import diffusion as D
++from core.inference.diffusion_device import resolve_diffusion_device_target
++from core.inference.diffusion_families import detect_family
++
++pytestmark = pytest.mark.skipif(
++    not (torch.cuda.is_available() and getattr(torch.version, "hip", None)), reason = "needs ROCm GPU"
++)
++
++ARGS = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
++
++
++def _route(repo, fam_id, quant = None, **kw):
++    fam = detect_family(repo, override = fam_id)
++    return D._rocm_hosted_int8_route_reason(fam, resolve_diffusion_device_target(), quant, **{**ARGS, **kw})
++
++
++def _record(name, value):
++    print(f"OBS {name} = {json.dumps(value)}")
++
++
++def test_target_is_gfx1151_bf16():
++    from core.inference.rocm_bf16 import _device_gfx_arch
++
++    t = resolve_diffusion_device_target()
++    arch = _device_gfx_arch(torch, getattr(t, "ordinal", None))
++    _record("target", dict(device = t.device, dtype = str(t.dtype), arch = arch))
++    assert t.device == "cuda" and t.dtype == torch.bfloat16 and arch == "gfx1151"
++
++
++@pytest.mark.parametrize("repo", ["Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"])
++def test_auto_routes_qwen21_to_hosted_convrot(repo):
++    r = _route(repo, "qwen-image-2.1")
++    _record(f"auto_route {repo}", r)
++    assert r is not None
++
++
++@pytest.mark.parametrize("repo", ["Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"])
++def test_auto_kill_switch_and_offload_keep_qwen21_off(repo, monkeypatch):
++    for off in (dict(speed_mode = "off"), dict(memory_mode = "low_vram"), dict(cpu_offload = True)):
++        assert _route(repo, "qwen-image-2.1", **off) is None, off
++    monkeypatch.setenv("UNSLOTH_ROCM_IMAGE_HOSTED_INT8_AUTO", "0")
++    assert _route(repo, "qwen-image-2.1") is None
++    monkeypatch.setenv("UNSLOTH_ROCM_IMAGE_HOSTED_INT8", "0")
++    assert _route(repo, "qwen-image-2.1") is None
++
++
++def test_unchanged_rows():
++    # Explicit int8 Qwen-Image-2.1 and AUTO FLUX.3 Klein / Z-Image took the route before; Qwen-Image never did.
++    obs = dict(
++        explicit_qwen21 = _route("Qwen/Qwen-Image-2.1", "qwen-image-2.1", "int8"),
++        auto_flux3 = _route("black-forest-labs/flux-3-image-klein", "flux.3-klein"),
++        auto_qwen = _route("Qwen/Qwen-Image", "qwen-image"),
++        fp8_qwen21 = _route("Qwen/Qwen-Image-2.1", "qwen-image-2.1", "fp8"),
++    )
++    _record("unchanged", obs)
++    assert obs["explicit_qwen21"] is not None
++    assert obs["auto_flux3"] is not None
++    assert obs["auto_qwen"] is None
++    assert obs["fp8_qwen21"] is None
++
++
++def test_seed_resolves_real_hosted_file_for_turbo():
++    # Full planner seed against the real Hub header, resident plan from this card's real memory.
++    repo = "Qwen/Qwen-Image-2.1-Turbo"
++    fam = detect_family(repo, override = "qwen-image-2.1")
++    backend = D.DiffusionBackend()
++    seed = backend._rocm_hosted_int8_seed(
++        fam,
++        resolve_diffusion_device_target(),
++        raw = None,
++        base = repo,
++        repo_id = repo,
++        fetch_base = repo,
++        transformer_prequant_path = None,
++        local_files_only = False,
++        text_encoder_quant = None,
++        **ARGS,
++    )
++    _record("seed turbo", seed)
++    assert seed == "int8"
