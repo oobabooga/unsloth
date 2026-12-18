@@ -98,6 +98,19 @@ def _pinned_host_ram(monkeypatch):
     monkeypatch.setattr(LlamaCppBackend, "_cgroup_memory_limit_mib", staticmethod(lambda: None))
 
 
+# iGPU budgets are capped by available host RAM (#24261); pin it so runner RAM can't shift picks.
+_PINNED_HOST_AVAILABLE_MIB = 240 * 1024
+
+
+@pytest.fixture(autouse = True)
+def _pinned_host_available_ram(monkeypatch):
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_available_system_memory_mib",
+        staticmethod(lambda: _PINNED_HOST_AVAILABLE_MIB),
+    )
+
+
 def _backend(tmp_path: Path, *, vulkan: bool, memory):
     backend = LlamaCppBackend()
     gguf = _write_gguf(tmp_path / "model.gguf")
@@ -1520,6 +1533,143 @@ def test_auto_drops_a_sidecar_on_a_shallow_spill_too(tmp_path):
     assert backend.spec_fallback_reason == "drafter_moe_spill"
 
 
+def _dsv41_spilled_backend(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    available_gib: int = 236,
+):
+    """DeepSeek-V4.1-Flash-1214 UD-IQ1_S with 120 GB of routed experts and its DSpark on one RTX 5090, 241 GiB host."""
+    gb = 1024**3
+    monkeypatch.setattr(llama_cpp_module.sys, "platform", "linux")
+    for key in list(os.environ):
+        if key.startswith(("LLAMA_MOE_CACHE", "UNSLOTH_MOE", "UNSLOTH_DSV41")):
+            monkeypatch.delenv(key)
+    backend, gguf, sidecar = _spilled_moe_backend(
+        tmp_path, card_mib = 32607, architecture = "deepseek41", loop_count = None
+    )
+    target = gguf.rename(tmp_path / llama_cpp_module._DSV41_EXPERT_FIRST_MODEL)
+    sidecar = sidecar.rename(tmp_path / llama_cpp_module._DSV41_EXPERT_FIRST_DRAFT)
+    backend._get_gguf_size_bytes = lambda path: (1 * gb if str(path) == str(sidecar) else 125 * gb)
+    backend._gguf_tensor_scan = lambda _path: (None, {}, 120 * gb)
+    backend._estimate_mtp_overhead_bytes = lambda *args, **kwargs: 9 * gb
+
+    def read_metadata(_path):
+        backend._n_layers = 40
+        backend._n_experts = 384
+        backend._expert_used_count = 6
+        backend._architecture = "deepseek41"
+        backend._loop_count = None
+        backend._context_length = 1048576
+
+    backend._read_gguf_metadata = read_metadata
+    caps = backend.probe_server_capabilities()
+    backend.probe_server_capabilities = lambda _binary = None: {
+        **caps,
+        "fit_measures_borrowed_drafts": True,
+        "supports_moe_cache_auto": True,
+    }
+    backend._mtp_draft_gpu_backend = lambda *args, **kwargs: "cuda"
+    # A desktop session holds some VRAM: free sits under the 31 GiB floor, the card's total does not.
+    backend._get_gpu_memory = lambda _binary = None, **_kw: [(0, 30_000, 32607)]
+    backend._get_gpu_free_memory = lambda _binary = None, **_kw: [(0, 30_000)]
+    # MemTotal 241 GiB; MemAvailable at plan time sits under the 240 GiB floor.
+    backend._host_memory_capacity_mib = lambda: 241 * 1024
+    backend._available_system_memory_mib = lambda: available_gib * 1024
+    return backend, target, sidecar
+
+
+def _launch_dsv41(backend, gguf, sidecar, **kwargs):
+    kwargs.setdefault("speculative_type", "auto")
+    return _launch(
+        backend,
+        gguf,
+        dspark_draft_path = str(sidecar),
+        n_ctx = 0,
+        n_parallel = 4,
+        n_parallel_from_default = True,
+        **kwargs,
+    )["cmd"]
+
+
+def test_auto_drops_dspark_for_dsv41_experts_on_a_32gb_card(tmp_path, monkeypatch):
+    backend, gguf, sidecar = _dsv41_spilled_backend(tmp_path, monkeypatch)
+
+    cmd = _launch_dsv41(backend, gguf, sidecar)
+
+    assert "--model-draft" not in cmd
+    assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
+    assert cmd[cmd.index("--ubatch-size") + 1] == "1024"
+    assert backend.spec_fallback_reason == "drafter_moe_spill"
+
+
+@pytest.mark.parametrize("case", ["kill_switch", "explicit_dspark"])
+def test_dsv41_expert_first_leaves_dspark_otherwise(tmp_path, monkeypatch, case):
+    backend, gguf, sidecar = _dsv41_spilled_backend(tmp_path, monkeypatch)
+    if case == "kill_switch":
+        monkeypatch.setenv("UNSLOTH_DSV41_EXPERT_FIRST", "0")
+    spec = "dspark" if case == "explicit_dspark" else "auto"
+
+    cmd = _launch_dsv41(backend, gguf, sidecar, speculative_type = spec)
+
+    assert cmd[cmd.index("--model-draft") + 1] == str(sidecar)
+    assert cmd[cmd.index("--spec-type") + 1] == "draft-dspark"
+
+
+@pytest.mark.parametrize(
+    "ctx, switch, spec, free, available, veto, drop",
+    [
+        (131072, "1", "auto", 32111, 241, False, True),
+        (160000, "1", "auto", 32111, 241, False, True),
+        (160768, "1", "auto", 32202, 500, False, True),
+        (131072, None, "auto", 32111, 241, False, True),
+        (160000, None, "auto", 32111, 241, False, True),
+        (131072, "0", "auto", 32111, 241, False, False),
+        (131072, "off", "auto", 32111, 241, False, False),
+        (131072, "junk", "auto", 32111, 241, False, True),
+        (131072, "1", "dspark", 32111, 241, False, False),
+        (131072, "1", "auto", 32111, 241, True, False),
+        (131072, "1", "auto", 30000, 241, False, False),
+        (131072, "1", "auto", 32111, 229, False, False),
+        (130816, "1", "auto", 32111, 241, False, False),
+        (161024, "1", "auto", 32111, 241, False, False),
+    ],
+)
+def test_dsv41_fixed_context_auto_spec(
+    tmp_path, monkeypatch, ctx, switch, spec, free, available, veto, drop
+):
+    backend, gguf, sidecar = _dsv41_spilled_backend(tmp_path, monkeypatch, available_gib = available)
+    caps = backend.probe_server_capabilities()
+    backend.probe_server_capabilities = lambda _binary = None: {**caps, "supports_fit_ctx": True}
+    backend._get_gpu_memory = lambda _binary = None, **_kw: [(0, free, 32607)]
+    backend._get_gpu_free_memory = lambda _binary = None, **_kw: [(0, free)]
+    if switch is not None:
+        monkeypatch.setenv("UNSLOTH_DSV41_FIXED_EXPERT_FIRST", switch)
+    if veto:
+        monkeypatch.setenv("UNSLOTH_DSV41_EXPERT_FIRST", "0")
+
+    cmd = _launch(
+        backend,
+        gguf,
+        dspark_draft_path = str(sidecar),
+        speculative_type = spec,
+        n_ctx = ctx,
+        n_parallel = 4,
+        n_parallel_from_default = True,
+    )["cmd"]
+
+    assert cmd[cmd.index("-c") + 1] == str(ctx)
+    assert cmd[cmd.index("--fit-ctx") + 1] == str(ctx)
+    if drop:
+        assert "--model-draft" not in cmd
+        assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
+        assert cmd[cmd.index("--ubatch-size") + 1] == "1024"
+        assert backend.spec_fallback_reason == "drafter_moe_spill"
+    else:
+        assert cmd[cmd.index("--model-draft") + 1] == str(sidecar)
+        assert cmd[cmd.index("--spec-type") + 1] == "draft-dspark"
+
+
 def test_a_target_that_fits_keeps_its_sidecar(tmp_path):
     backend, gguf, sidecar = _spilled_moe_backend(tmp_path, card_mib = 24 * 1024)
 
@@ -2847,19 +2997,25 @@ def test_an_unmapped_load_that_fits_is_left_exactly_as_asked(tmp_path, monkeypat
     assert backend.last_load_warning is None
 
 
-def test_the_override_keeps_a_lock_rather_than_dropping_it(tmp_path, monkeypatch):
-    """`mlock` is unmapped too, but it also says "keep this in RAM". The pageable
-    equivalent is `mmap+mlock`, which upstream mmaps, so the request survives the
-    override instead of being silently discarded."""
+@pytest.mark.parametrize("keep_lock", [False, True], ids = ["default", "kill-switch"])
+def test_the_override_maps_a_lock_and_drops_it_unless_kept(tmp_path, monkeypatch, keep_lock):
+    """`mlock` is unmapped too, and also says "keep this in RAM". Locking a load larger than
+    the RAM left is an OOM kill (mmap+mlock pins every page), so the override maps it
+    unlocked; UNSLOTH_OVERSIZED_KEEP_MLOCK=1 carries the lock onto mmap+mlock as before."""
     backend, gguf = _offload_backend_std(tmp_path, monkeypatch = monkeypatch)
     monkeypatch.delenv("UNSLOTH_ALLOW_HOST_OFFLOAD", raising = False)
+    if keep_lock:
+        monkeypatch.setenv("UNSLOTH_OVERSIZED_KEEP_MLOCK", "1")
+    else:
+        monkeypatch.delenv("UNSLOTH_OVERSIZED_KEEP_MLOCK", raising = False)
 
     cmd = _launch(backend, gguf, extra_args = ["--load-mode", "mlock"])["cmd"]
 
     assert cmd, "the unmapped oversized load never spawned llama-server"
     _modes = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--load-mode" and i + 1 < len(cmd)]
-    assert _modes == ["mmap+mlock"], f"the lock was not carried onto a mapping: {cmd}"
+    assert _modes == (["mmap+mlock"] if keep_lock else ["mmap"]), cmd
     assert "memory mapping instead" in (backend.last_load_warning or "")
+    assert ("without the lock" in (backend.last_load_warning or "")) is not keep_lock
 
 
 def test_the_override_reaches_the_env_twin_llama_cpp_reads_first(tmp_path, monkeypatch):
@@ -3570,6 +3726,210 @@ def test_a_retry_off_the_igpu_withdraws_the_paging_headroom():
     withdraw = retry.index("if _paged_headroom and not _retry_auto_unmapped:")
     assert withdraw < retry.index("self._page_an_oversized_unmapped_load(")
     assert "auto_unmapped = _retry_auto_unmapped" in retry
+
+
+def _hip_apu(
+    monkeypatch,
+    *,
+    free_mib,
+    carve_mib = 512,
+    used_mib = 0,
+    unified = frozenset({0}),
+):
+    """A Windows ROCm APU whose HIP free reading is ``free_mib`` (PAL adds the shared heap)."""
+    import types
+
+    torch = types.SimpleNamespace(
+        cuda = types.SimpleNamespace(
+            mem_get_info = lambda _ordinal = 0: (free_mib * 1024**2, (free_mib + 151) * 1024**2)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(llama_cpp_module.sys, "platform", "win32")
+    monkeypatch.setattr(
+        LlamaCppBackend, "_rocm_unified_memory_gpu_ids", staticmethod(lambda: set(unified))
+    )
+    monkeypatch.setattr(
+        LlamaCppBackend, "_resolve_visible_physical_ids", staticmethod(lambda: None)
+    )
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_igpu_dedicated_memory_bytes",
+        staticmethod(lambda *_a, **_kw: None if carve_mib is None else carve_mib * 1024**2),
+    )
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_windows_apu_gpu_used_bytes",
+        staticmethod(lambda: None if used_mib is None else used_mib * 1024**2),
+    )
+    monkeypatch.setattr(LlamaCppBackend, "_WINDOWS_APU_CARVE_OUT_FREE", None)
+    for name in (
+        "GGML_CUDA_ENABLE_UNIFIED_MEMORY",
+        "UNSLOTH_ENABLE_UNIFIED_MEMORY",
+        "UNSLOTH_DISABLE_UNIFIED_MEMORY",
+    ):
+        monkeypatch.delenv(name, raising = False)
+
+
+def test_the_unbacked_part_of_a_strix_halo_hip_reading(monkeypatch):
+    """#18316: 110079 MiB HIP free on a 64 GB machine with 54335 MiB available."""
+    _hip_apu(monkeypatch, free_mib = 110_079)
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 54_335)
+    )
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (
+        110_079 - 54_335 - 512,
+        54_335 + 512,
+    )
+    # A reading RAM can back, a second device, a discrete card, or another OS: no lift.
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 120_000)
+    )
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, 110_079)
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 54_335)
+    )
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0, 1]) == (0, None)
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([1]) == (0, None)
+    monkeypatch.setattr(LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: None))
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+    monkeypatch.setattr(llama_cpp_module.sys, "platform", "linux")
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+
+
+def test_an_unreadable_carve_out_keeps_the_plain_headroom(monkeypatch):
+    """128 GB Strix Halo with a 96 GiB carve-out: unknown must not count as none."""
+    _hip_apu(monkeypatch, free_mib = 110_301, carve_mib = 98_128)
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 4_603)
+    )
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (
+        110_301 - 4_603 - 98_128,
+        4_603 + 98_128,
+    )
+    _hip_apu(monkeypatch, free_mib = 110_301, carve_mib = None)
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+
+
+def test_a_used_carve_out_backs_nothing(monkeypatch):
+    """Dedicated memory another model holds is not free."""
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 54_335)
+    )
+    _hip_apu(monkeypatch, free_mib = 110_079, carve_mib = 8 * 1024, used_mib = 6 * 1024)
+    backed = 54_335 + 2 * 1024
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (110_079 - backed, backed)
+    _hip_apu(monkeypatch, free_mib = 110_079, carve_mib = 8 * 1024, used_mib = None)
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+
+
+def test_managed_allocations_are_backed_by_ram_alone(monkeypatch):
+    _hip_apu(monkeypatch, free_mib = 110_079, carve_mib = 8 * 1024)
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 54_335)
+    )
+    monkeypatch.setenv("UNSLOTH_ENABLE_UNIFIED_MEMORY", "1")
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (110_079 - 54_335, 54_335)
+
+
+def test_the_unbacked_lift_rides_on_the_paging_headroom(monkeypatch):
+    """Launch and retry both take the flag and the headroom their margins carry from one helper."""
+    import inspect
+
+    monkeypatch.setattr(llama_cpp_module, "_paged_load_needs_fit_headroom", lambda: True)
+    probes = []
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_rocm_apu_unbacked_free_mib",
+        staticmethod(lambda ids: probes.append(list(ids)) or (55_232, 54_847)),
+    )
+    lift = LlamaCppBackend._paged_fit_headroom_with_lift
+    rows = [(0, 100_000)]
+    assert lift(["--fit", "on"], {}, [], rows, 15_360, is_vulkan_backend = False) == (
+        ["--fit-target", str(16_384 + 55_232)],
+        15_360 + 55_232,
+    )
+    assert probes == [[0]]
+    assert lift(["--fit", "on"], {}, [], rows, 15_360, is_vulkan_backend = True) == (
+        ["--fit-target", "16384"],
+        15_360,
+    )
+    assert lift(["--fit", "off"], {}, [], rows, 15_360, is_vulkan_backend = False) == ([], 15_360)
+    assert probes == [[0]]
+
+    src = inspect.getsource(LlamaCppBackend.load_model)
+    for closure in ("def _launch_fit_headroom(", "def _retry_fit_headroom("):
+        body = src[src.index(closure) :]
+        assert body.index("self._paged_fit_headroom_with_lift(") < body.index("return _")
+    assert "fit_headroom_flags = _launch_fit_headroom" in src
+    assert "fit_headroom_flags = _retry_fit_headroom" in src
+
+
+def test_an_unattributable_carve_out_says_why_the_lift_is_off(monkeypatch):
+    """Two AMD/Intel adapters in the DirectX registry: no lift, but one line saying so."""
+    _hip_apu(monkeypatch, free_mib = 110_079, carve_mib = None)
+    monkeypatch.setattr(
+        LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: 54_335)
+    )
+    lines = []
+    monkeypatch.setattr(llama_cpp_module.logger, "info", lambda msg, *a, **k: lines.append(msg))
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+    assert len(lines) == 1 and "carve-out is unreadable" in lines[0]
+    lines.clear()
+    _hip_apu(monkeypatch, free_mib = 16 * 1024, carve_mib = None)
+    assert LlamaCppBackend._rocm_apu_unbacked_free_mib([0]) == (0, None)
+    assert lines == []
+
+
+@pytest.mark.parametrize(
+    "avail_mib, headroom_mib",
+    # With 12 GiB backed, the full 16 GiB margin would leave the fitter nothing.
+    [(54_335, 15_360), (12 * 1024 - 512, 6 * 1024)],
+    ids = ["reporter", "low-ram"],
+)
+def test_a_paged_windows_rocm_apu_load_keeps_llama_cpps_fitter_inside_ram(
+    tmp_path, monkeypatch, avail_mib, headroom_mib
+):
+    """#18316: the child's fitter must be left only what RAM can back, not 110 GiB less 16 GiB."""
+    monkeypatch.setattr(llama_cpp_module, "_paged_load_needs_fit_headroom", lambda: True)
+    backend, gguf = _igpu_backend(tmp_path, monkeypatch, avail_mib = avail_mib)
+    _hip_apu(monkeypatch, free_mib = 110_079)
+
+    cmd = _launch(backend, gguf)["cmd"]
+
+    assert _modes(cmd, "--load-mode") == ["mmap"], cmd
+    # What llama.cpp may fill: the backed memory less its own margin and the paging headroom.
+    budget = 110_079 - int(_modes(cmd, "--fit-target")[-1])
+    assert budget == avail_mib + 512 - 1024 - headroom_mib > 0, cmd
+
+
+@pytest.mark.parametrize("extra_args", [["--fit", "off"], ["--fit-target", "4096"]])
+def test_no_hip_probe_when_the_launch_takes_no_paging_margin(tmp_path, monkeypatch, extra_args):
+    """The HIP read can open a context in this process; skip it when no margin is added."""
+    monkeypatch.setattr(llama_cpp_module, "_paged_load_needs_fit_headroom", lambda: True)
+    backend, gguf = _igpu_backend(tmp_path, monkeypatch, avail_mib = 17 * 1024)
+    _hip_apu(monkeypatch, free_mib = 110_079)
+    probes = []
+    real = LlamaCppBackend._rocm_apu_unbacked_free_mib
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_rocm_apu_unbacked_free_mib",
+        staticmethod(lambda ids: probes.append(list(ids)) or real(ids)),
+    )
+
+    _launch(backend, gguf, extra_args = extra_args)
+
+    assert probes == []
+
+
+def test_a_paged_apu_load_ram_can_back_keeps_the_plain_headroom(tmp_path, monkeypatch):
+    monkeypatch.setattr(llama_cpp_module, "_paged_load_needs_fit_headroom", lambda: True)
+    backend, gguf = _igpu_backend(tmp_path, monkeypatch, avail_mib = 40 * 1024)
+    _hip_apu(monkeypatch, free_mib = 36 * 1024)
+
+    cmd = _launch(backend, gguf)["cmd"]
+
+    assert _modes(cmd, "--fit-target")[-1:] == ["16384"], cmd
 
 
 def test_an_igpu_model_without_a_table_is_only_mapped(tmp_path, monkeypatch):
@@ -4652,10 +5012,17 @@ def test_the_opt_out_silences_the_replay_warning_without_licensing_the_oom(tmp_p
     assert backend.last_load_warning is None, backend.last_load_warning
 
 
-def test_an_effective_lock_survives_the_replay_override_as_a_mapped_one(tmp_path, monkeypatch):
-    """force_pageable_load's own rule, reached through this rung: "keep this in RAM" is
-    honoured over a mapping the kernel can fall back on, so --load-mode mlock becomes
-    mmap+mlock rather than losing the lock."""
+@pytest.mark.parametrize("keep_lock", [False, True], ids = ["default", "kill-switch"])
+def test_an_effective_lock_on_the_replay_override_maps_unlocked_unless_kept(
+    tmp_path, monkeypatch, keep_lock
+):
+    """Reached through this rung: an oversized --load-mode mlock maps without the lock, since
+    locking more than the RAM left is an OOM kill; UNSLOTH_OVERSIZED_KEEP_MLOCK=1 keeps
+    mmap+mlock as before."""
+    if keep_lock:
+        monkeypatch.setenv("UNSLOTH_OVERSIZED_KEEP_MLOCK", "1")
+    else:
+        monkeypatch.delenv("UNSLOTH_OVERSIZED_KEEP_MLOCK", raising = False)
     backend, gguf = _vulkan_cpu_replay_backend(
         tmp_path, monkeypatch, gguf_gb = 20.0, free_mib = 24 * 1024, avail_mib = 12 * 1024
     )
@@ -4664,7 +5031,8 @@ def test_an_effective_lock_survives_the_replay_override_as_a_mapped_one(tmp_path
 
     replay = captured["cmds"][-1]
     assert not _unmapped_tokens(replay), replay
-    assert "mmap+mlock" in replay, replay
+    assert ("mmap+mlock" in replay) is keep_lock, replay
+    assert "--mlock" not in replay, replay
 
 
 def test_a_shadowed_lock_is_not_resurrected_by_the_replay_override(tmp_path, monkeypatch):
