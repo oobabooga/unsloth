@@ -5,7 +5,7 @@ set +e
 H=$(cd "$(dirname "$0")" && pwd); WK=${AMD_CI_WORK:?}; O=$WK/out; mkdir -p $O
 while read -r L U SHA TB <&3; do
   [ -z "$L" ] && continue; D=$WK/a_$L; rm -rf $D; mkdir -p $D; f=$WK/dl_$(basename $U)
-  [ -f $f ] || curl -sfL --retry 3 -o $f $U
+  if [[ $U == parts:* ]]; then f=$WK/dl_${U#parts:}; cat $H/${U#parts:}.part* > $f; else [ -f $f ] || curl -sfL --retry 3 -o $f $U; fi
   got=$(sha256sum < $f | cut -c1-64); echo "$L $(basename $U) sha $got want $SHA"
   [ "$got" = "$SHA" ] || { echo "$L sha_mismatch" | tee -a $O/status.txt; continue; }
   tar xzf $f -C $D && tar xzf $H/$TB -C $D && chmod +x $D/test-backend-ops
