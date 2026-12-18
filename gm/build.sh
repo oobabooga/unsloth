@@ -22,7 +22,7 @@ COMMON="-DGGML_CCACHE=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DCMA
 cmake -S "$S" -B "$S/b" -G Ninja $COMMON -DCMAKE_C_COMPILER="$CL/clang" -DCMAKE_CXX_COMPILER="$CL/clang++" -DCMAKE_CXX_FLAGS="-I$RR/include" \
   -DGPU_TARGETS=gfx1151 -DGGML_HIP=ON -DGGML_HIP_ROCWMMA_FATTN=OFF > "$I/cmake.log" 2>&1 || { echo "FATAL: cmake"; tail -30 "$I/cmake.log"; exit 2; }
 pack() { local v=$1 P="$W/pack_v$1"; mkdir -p "$P"; ( cd "$S/b/bin" && cp -a $2 lib*.so* "$P/" ); ( cd "$P" && for f in *; do [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null; done ); }
-for v in 0 1 2 4; do
+for v in 0 1 2 4 8; do
   sed -i "s/^#define GGML_MMQ_AMD_DBG [0-9]*/#define GGML_MMQ_AMD_DBG $v/" "$S/ggml/src/ggml-cuda/mmq.cuh"; grep -m1 "^#define GGML_MMQ_AMD_DBG" "$S/ggml/src/ggml-cuda/mmq.cuh"
   T="test-mmq-amd"; [ $v = 0 ] && T="test-mmq-amd test-backend-ops llama-bench"
   tb=$(date +%s); ninja -C "$S/b" -j "$(nproc)" $T > "$I/ninja_v$v.log" 2>&1; rc=$?

@@ -10,7 +10,7 @@ export TEST_MMQ_AMD_PEAK=59.4 TEST_MMQ_AMD_REPS=20
 run() { local tag=$1 v=$2; shift 2; local B="$W/bins/pack_v$v"; [ -x "$B/test-mmq-amd" ] || { echo "$tag: no variant $v"; return; }
   env "$@" LD_LIBRARY_PATH="$B:$RR/lib:$RR/lib64" "$B/test-mmq-amd" > "$O/$tag.txt" 2>&1; echo "$tag: $(grep -c '^case' "$O/$tag.txt") cases"; }
 run base_pb0 0 GGML_HIP_MMQ_PREBIAS=0; run base_pb1 0 GGML_HIP_MMQ_PREBIAS=1; run base_pb0_aa 0 GGML_HIP_MMQ_PREBIAS=0; run base_pb1_aa 0 GGML_HIP_MMQ_PREBIAS=1
-for v in 1 2 4; do run dbg${v}_pb0 $v GGML_HIP_MMQ_PREBIAS=0; run dbg${v}_pb1 $v GGML_HIP_MMQ_PREBIAS=1; done
+for v in 1 2 4 8; do run dbg${v}_pb0 $v GGML_HIP_MMQ_PREBIAS=0; run dbg${v}_pb1 $v GGML_HIP_MMQ_PREBIAS=1; done
 B="$W/bins/pack_v0"; export LD_LIBRARY_PATH="$B:$RR/lib:$RR/lib64"
 for e in 0 1; do for op in MUL_MAT MUL_MAT_ID; do
   GGML_HIP_MMQ_PREBIAS=$e timeout 2400 "$B/test-backend-ops" test -o $op -b ROCm0 > "$O/tbo_${op}_pb$e.log" 2>&1
