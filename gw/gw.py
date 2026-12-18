@@ -393,9 +393,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True); ap.add_argument("--hip", required=True); ap.add_argument("--vk", required=True)
     ap.add_argument("--rounds", type=int, default=3); ap.add_argument("--budget-min", type=float, default=100)
+    ap.add_argument("--phases", default="A,B,C", help="comma list of A (HIP MMQ), B (Vulkan direct512 rider), C (HIP vs Vulkan llama-bench)")
     a = ap.parse_args()
     W = os.path.abspath(a.work); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True); B = a.budget_min
     hip, vk = a.hip, a.vk
+    PH = set(a.phases.split(","))
     have_hip = os.path.exists(os.path.join(hip, "test-mmq-amd" + EXE)); have_vk = os.path.exists(os.path.join(vk, "llama-server" + EXE))
     ST["bins"] = {"hip": have_hip, "vk": have_vk}
     corpus = os.path.join(HERE, "gemma_answers.txt")
@@ -407,7 +409,7 @@ def main():
     fut_rt = ex.submit(rocm_rt, W, O) if have_hip else None
     save(O)
     # B1 (Vulkan correctness) while the models download
-    if have_vk:
+    if have_vk and "B" in PH:
         ST["devices_vk"] = list_devices("vk", vk, [], O)[-1500:]
         try:
             ST["B1"] = b1(O, vk)
@@ -422,7 +424,7 @@ def main():
             log(fut_rt.result()); rt = os.path.join(W, "rocm_rt", "bin")
         except Exception as e:
             ST["notes"].append("ROCm runtime failed: %r" % e)
-    if have_hip and rt:
+    if have_hip and rt and "A" in PH:
         ST["devices_hip"] = list_devices("hip", hip, [rt], O)[-1500:]
         try:
             ST["A1"] = a1(O, hip, rt)
@@ -437,7 +439,7 @@ def main():
         except Exception as e:
             ST["notes"].append("fetch failed: %s" % e); log("FETCH FAILED", e)
     log("downloads done at %.0f s" % (time.time() - T0)); ST["downloads_done_s"] = round(time.time() - T0); save(O)
-    if have_hip and rt:  # timing after the downloads finished (quiet host)
+    if have_hip and rt and "A" in PH:  # timing after the downloads finished (quiet host)
         try:
             ST["A2"] = a2(O, hip, rt)
         except Exception as e:
@@ -446,7 +448,7 @@ def main():
     gm = os.path.join(W, "m", "g26", os.path.basename(GEMMA[2])); gmtp = os.path.join(W, "m", "g26", os.path.basename(GMTP[2]))
     qm = os.path.join(W, "m", "q4q4", os.path.basename(QW1[2])); qm2 = os.path.join(W, "m", "q4q4", os.path.basename(QW2[2]))
     have_g = os.path.exists(gm + ".ok") and os.path.exists(gmtp + ".ok"); have_q = os.path.exists(qm + ".ok") and os.path.exists(qm2 + ".ok")
-    if have_vk and have_g:
+    if have_vk and have_g and "B" in PH:
         try:
             ST["B2"] = b2(O, vk, gm, corpus); save(O)
             ST["B2_greedy"] = greedy(O, vk, gm, open(corpus, encoding="utf-8", errors="replace").read())
@@ -481,7 +483,7 @@ def main():
         except Exception as e:
             ST["notes"].append("B3 failed: %r" % e); log("B3 failed", e)
         save(O)
-    if have_vk and have_q:
+    if have_vk and have_q and "B" in PH:
         try:
             files = [qm, qm2]
             run_seq(O, "q4ctl", [(0, arm("off_a", vk, qm, Q_ARGV, files, "0")), (0, arm("on_a", vk, qm, Q_ARGV, files, "1"))], ["d0", "chat"])
@@ -508,11 +510,11 @@ def main():
             C["q4_vk_unset"] = bench(O, "q4_vk_unset", vk, [], qm, None, reps=reps)
         if have_q and have_hip and rt:
             C["q4_hip"] = bench(O, "q4_hip", hip, [rt], qm, None, reps=reps)
-        if have_g and have_vk and left(B) > 6 * 60:
+        if have_g and have_vk and "B" in PH and left(B) > 6 * 60:
             C["g26_vk_unset_aa"] = bench(O, "g26_vk_unset_aa", vk, [], gm, None, reps=reps, verbose=True)
         elif have_g:
             ST["notes"].append("C Gemma Vulkan A/A repeat skipped (budget)")
-        if have_g and have_vk and left(B) > 3 * 60:
+        if have_g and have_vk and "B" in PH and left(B) > 3 * 60:
             r = bench(O, "g26_vk_sw1_q8kv", vk, [], gm, "1", kv="q8_0", pd=("4096", "16384"), reps=1, verbose=True)
             r["note"] = "q8_0 K/V, pp4096 at depth 16384, switch on: the selector requires F16 K/V, so no marker is expected"; C["g26_vk_sw1_q8kv"] = r
             ST["verdict"]["C_q8kv_marker_absent"] = r["marker"] == 0
