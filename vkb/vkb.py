@@ -20,7 +20,7 @@ Phases (one process, all on Vulkan0, arms = env switches of the same binary):
 Exit 0 = result written (out/vkb_status.json, out/SUMMARY.md); 3 = VOID gate failed.
 """
 import argparse, hashlib, json, os, platform, re, shutil, statistics as stt, subprocess, sys, tarfile, threading, time
-import urllib.request
+import urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
@@ -339,8 +339,11 @@ def ident_phase(d, model, arms, osn, st):
                 row["error"] = "server not healthy rc=%s" % p.poll()
             else:
                 for tag, pr in prompts:
-                    r = http("http://127.0.0.1:%d/completion" % port, {"prompt": pr, "n_predict": 64, "temperature": 0, "top_k": 1,
-                                                                       "seed": 1, "cache_prompt": False})
+                    try:
+                        r = http("http://127.0.0.1:%d/completion" % port, {"prompt": pr, "n_predict": 64, "temperature": 0, "top_k": 1,
+                                                                           "seed": 1, "cache_prompt": False})
+                    except urllib.error.HTTPError as e:
+                        row[tag + "_error"] = "HTTP %s %s" % (e.code, e.read()[:300]); continue
                     tm = r.get("timings", {})
                     row[tag] = {"md5": hashlib.md5(r["content"].encode("utf-8")).hexdigest(), "prompt_n": tm.get("prompt_n"),
                                 "n": tm.get("predicted_n"), "head": r["content"][:120]}
