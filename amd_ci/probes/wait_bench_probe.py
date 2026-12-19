@@ -85,7 +85,7 @@ def main() -> None:
     py = venv / ("Scripts/python.exe" if WIN else "bin/python")
     run([str(py), "-m", "pip", "install", "-q", "playwright", "psutil"], log, env=env)
     browser = "msedge" if WIN else "chromium"
-    if not WIN:
+    if not WIN and run([str(py), "-m", "playwright", "install", "chromium"], log, env=env) != 0:
         run([str(py), "-m", "playwright", "install", "--with-deps", "chromium"], log, env=env)
 
     port = free_port()
@@ -110,6 +110,8 @@ def main() -> None:
                   "--password", "AmdCi-24446-pass", "--browser", browser, "--dpr", "1", "--label", args.state,
                   "--out", str(out_json), "--reps", str(args.reps), "--only", CONFIGS], log, env=env, timeout=2400)
         obs["bench_rc"] = rc
+        if rc != 0:
+            obs["log_tail"] = log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
         rows = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else []
         per: dict = {}
         for r in rows:
