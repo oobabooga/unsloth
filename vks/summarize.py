@@ -97,8 +97,9 @@ G["eng_line"] = not bad_line
 if bad_line:
     VOID.append("engagement line wrong: %s" % bad_line[:6])
 thr = {t: v["threads"] for t, v in launch.items()}
+# each launch logs the target's n_threads and the draft's (1 when every draft layer is offloaded): compare per-launch sets
 G["threads"] = sorted({x for v in thr.values() for x in v})
-if len(G["threads"]) > 1:
+if len({tuple(sorted(set(v))) for v in thr.values()}) > 1:
     VOID.append("n_threads differs between launches: %s" % thr)
 if not G["threads"]:
     INFO.append("n_threads not found in server logs")
