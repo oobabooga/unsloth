@@ -1,0 +1,187 @@
+diff --git a/common/fit-host-budget.h b/common/fit-host-budget.h
+index 875efe0..0c488e6 100644
+--- a/common/fit-host-budget.h
++++ b/common/fit-host-budget.h
+@@ -30,6 +30,20 @@ static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need,
+     return host_free - host_need - uma_used;
+ }
+ 
++// the part of `used` bytes on an integrated GPU that comes out of system memory. A GPU that reports more memory (dev_total) than the
++// host has (host_total) has a BIOS carve-out of at least the difference (Strix Halo with 96 of 128 GB given to the GPU in firmware:
++// Windows sees 32 GB), dedicated VRAM the host never sees, which is filled first. Unknown totals (<= 0): all of it, as before
++static inline int64_t common_fit_igpu_host_used(int64_t used, int64_t dev_total, int64_t host_total) {
++    if (used <= 0) {
++        return 0;
++    }
++    if (dev_total <= 0 || host_total <= 0) {
++        return used;
++    }
++    const int64_t dedicated = std::max<int64_t>(dev_total - host_total, 0);
++    return used - std::min(used, dedicated);
++}
++
+ // whether the placement keeps the floor free; host_free < 0 means unknown (no check)
+ static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
+     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 59833dc..feaaa25 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -9,6 +9,7 @@
+ #include "json.h"
+ #include "llama-cpp.h"
+ #include "log.h"
++#include "fit-host-budget.h"
+ 
+ #include "../src/llama-ext.h"
+ #include "fit-fine.h"
+@@ -262,6 +263,21 @@ int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_r
+     return std::min(dev_free, std::max<int64_t>(host_avail - host_resident, 0));
+ }
+ 
++int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total) {
++    if (dev_total <= 0 || host_total <= 0) {
++        return 0;
++    }
++    return std::max<int64_t>(dev_total - host_total, 0);
++}
++
++int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident) {
++    const int64_t capped = common_fit_uma_free(dev_free, host_avail, host_resident);
++    if (dedicated <= 0) {
++        return capped;
++    }
++    return std::min(dev_free, std::max<int64_t>(dedicated, 0) + capped);
++}
++
+ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         const std::vector<std::string> & paths_model,
+         const llama_model_params * mparams,
+@@ -400,12 +416,22 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         size_t input = 0;
+         size_t lazy  = 0;
+         llama_model_host_fixed_weights(model, &input, &lazy);
++        // a BIOS carve-out (the GPU reports more memory than the host has) is dedicated VRAM: only the rest is capped by the host.
++        // LLAMA_FIT_UMA_DEDICATED=0: cap all of it, as before
++        static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
+         if (uma_input && all_igpu && !mapped && input > 0 && sum_free > 0) {
+             const int64_t host_avail = common_fit_host_avail();
+             for (size_t i = 0; i < nd; i++) {
+                 const double  share = double(ret[i].free) / double(sum_free);
+                 const int64_t avail = host_avail < 0 ? -1 : int64_t(double(host_avail) * share);
+-                const int64_t cap   = common_fit_uma_free(int64_t(ret[i].free), avail, int64_t(double(input) * share));
++                const int64_t dedicated = uma_dedicated ? common_fit_uma_dedicated(int64_t(ret[i].total), int64_t(ret.back().total)) : 0;
++                const int64_t cap   = common_fit_uma_free_dedicated(int64_t(ret[i].free), dedicated, avail, int64_t(double(input) * share));
++                if (dedicated > 0) {
++                    LOG_INF("%s: %s reports %" PRId64 " MiB total vs. %" PRId64 " MiB of system memory: %" PRId64 " MiB is dedicated "
++                            "(BIOS carve-out) and not capped by free system memory (LLAMA_FIT_UMA_DEDICATED=0 caps it)\n", __func__,
++                            ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].total)/(1024*1024),
++                            int64_t(ret.back().total)/(1024*1024), dedicated/(1024*1024));
++                }
+                 LOG_DBG("%s: unified memory: %s reports %" PRId64 " MiB free, %zu MiB of input-layer weights resident on the host "
+                         "(%zu MiB lazy), host memory available %" PRId64 " MiB -> %" PRId64 " MiB\n", __func__,
+                         ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].free)/(1024*1024), input/(1024*1024),
+@@ -1842,10 +1868,15 @@ static void common_params_fit_impl(
+                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
+                 host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
+             }
+-            // an integrated GPU's buffers are system RAM too
++            // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
++            // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
++            static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
+             int64_t uma_used = 0;
+             for (size_t jd = 0; jd < nd; jd++) {
+-                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
++                if (ggml_backend_dev_type(devs[jd]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                    continue;
++                }
++                uma_used += uma_dedicated ? common_fit_igpu_host_used(mem[jd], int64_t(dmds_full[jd].total), int64_t(dmds_full.back().total)) : mem[jd];
+             }
+             common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
+         }
+diff --git a/common/fit.h b/common/fit.h
+index e6ed124..94cc40d 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -199,6 +199,14 @@ common_device_memory_data_vec common_get_device_memory_data(
+ // resident bytes are subtracted from dev_free instead)
+ int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
+ 
++// unified memory: the part of an integrated GPU's memory that cannot be host RAM, a BIOS carve-out (dedicated VRAM, e.g. 96 GB of a
++// 128 GB Strix Halo given to the GPU in firmware, so the OS sees 32 GB). The GPU's reported total then exceeds the host's total
++// memory, and at least the difference is device memory the host input layer does not compete for. 0 = no carve-out (or unknown)
++int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total);
++
++// common_fit_uma_free for a device with `dedicated` bytes of carve-out: only the rest of its free memory is capped by the host
++int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident);
++
+ // unified memory: whether the load maps the input-layer weights instead of holding them resident (then common_fit_uma_free is not
+ // applied). auto_maps: load mode auto maps on these devices; mlock_maps: mmap+mlock counts as mapped (its lazily read tables are
+ // never locked)
+diff --git a/tests/test-fit-host-budget.cpp b/tests/test-fit-host-budget.cpp
+index 04c89c0..89fc872 100644
+--- a/tests/test-fit-host-budget.cpp
++++ b/tests/test-fit-host-budget.cpp
+@@ -36,6 +36,25 @@ int main() {
+     // unknown host memory: no check
+     check(common_fit_host_fits(-1, 100*GiB, 100*GiB), "unknown host memory is not a refusal");
+ 
++    // issue 24472: Strix Halo with a 96 GB BIOS carve-out, Windows sees ~32 GB (32 GiB here) and has ~22156 MiB free; Vulkan reports
++    // 114507 MiB for the iGPU (carve-out heap + shared heap). All of a 33.8 GB MoE on the iGPU (~36000 MiB with KV and compute)
++    {
++        const int64_t host_total = 32*GiB;
++        const int64_t host_free  = 22156*MiB;
++        const int64_t vk_total   = 114507*MiB;
++        const int64_t on_gpu     = 36000*MiB;
++        const int64_t host_need  = 600*MiB;
++        const bool before = common_fit_host_fits(host_free, host_need, on_gpu);
++        const bool after  = common_fit_host_fits(host_free, host_need, common_fit_igpu_host_used(on_gpu, vk_total, host_total));
++        printf("issue 24472 host check, all layers on the iGPU: before %s, after %s\n", before ? "fits" : "refused", after ? "fits" : "refused");
++        check(!before, "before: the carve-out counted as system memory refuses the full GPU placement");
++        check(after, "after: what fits the carve-out is not system memory");
++        check(common_fit_igpu_host_used(on_gpu, vk_total, host_total) == 0, "36000 MiB fits a ~81 GB carve-out entirely");
++        check(common_fit_igpu_host_used(100*GiB, vk_total, host_total) == 100*GiB - (vk_total - host_total), "beyond the carve-out counts");
++        check(common_fit_igpu_host_used(on_gpu, 114540*MiB, 128*GiB) == on_gpu, "no carve-out (shared memory only): all of it, as before");
++        check(common_fit_igpu_host_used(on_gpu, -1, host_total) == on_gpu, "unknown totals: all of it");
++    }
++
+     // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
+     // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
+     const int64_t host_free = 117156*MiB;
+diff --git a/tests/test-fit-uma.cpp b/tests/test-fit-uma.cpp
+index 81ef616..0e71407 100644
+--- a/tests/test-fit-uma.cpp
++++ b/tests/test-fit-uma.cpp
+@@ -30,6 +30,32 @@ int main() {
+     check(common_fit_uma_free(dev_free, -1, ple) == dev_free - ple, "unknown host memory: the table comes off the reported free memory");
+     check(common_fit_uma_free(dev_free, 10 * GiB, ple) == 0, "never below zero");
+ 
++    // issue 24472: Windows Strix Halo (Radeon 8060S), 128 GB with a 96 GB BIOS carve-out, so Windows sees ~32 GB. Vulkan sums the
++    // device-local carve-out heap and the shared heap of an iGPU: 114507 MiB total, 108782 MiB free. With ~11.5 GB of system memory
++    // available and the input layer resident, the plain cap left 10524 MiB, so the experts of a 33.8 GB MoE went to the CPU
++    {
++        const int64_t vk_total   = 114507 * MiB;
++        const int64_t vk_free    = 108782 * MiB;
++        const int64_t host_total = 32 * GiB;
++        const int64_t host_avail = 11 * GiB + 512 * MiB;
++        const int64_t input      = 1000 * MiB;
++        const int64_t before     = common_fit_uma_free(vk_free, host_avail, input);
++        const int64_t dedicated  = common_fit_uma_dedicated(vk_total, host_total);
++        const int64_t after      = common_fit_uma_free_dedicated(vk_free, dedicated, host_avail, input);
++        printf("issue 24472 cap: before %lld MiB, after %lld MiB (dedicated %lld MiB)\n",
++            (long long) (before/MiB), (long long) (after/MiB), (long long) (dedicated/MiB));
++        check(before == host_avail - input && before < 34 * GiB, "before: the plain cap leaves the GPU less than the 33.8 GB model");
++        check(dedicated == vk_total - host_total, "a GPU reporting more memory than the host has a carve-out of at least the difference");
++        check(after == dedicated + (host_avail - input) && after > 80 * GiB, "the carve-out is not capped by free system memory");
++        check(after <= vk_free, "never above the reported free memory");
++        check(common_fit_uma_free_dedicated(vk_free, 0, host_avail, input) == before, "no carve-out (or LLAMA_FIT_UMA_DEDICATED=0): as before");
++    }
++    // shared memory only (Linux GTT, or a 512 MB carve-out): the GPU reports no more than the host has, so nothing is dedicated
++    check(common_fit_uma_dedicated(114540 * MiB, 128 * GiB) == 0, "unified memory without a carve-out: nothing dedicated");
++    check(common_fit_uma_free_dedicated(dev_free, common_fit_uma_dedicated(114540 * MiB, 128 * GiB), avail, ple) == avail - ple,
++        "unified memory without a carve-out: the cap is unchanged");
++    check(common_fit_uma_dedicated(100 * GiB, -1) == 0 && common_fit_uma_dedicated(0, 32 * GiB) == 0, "unknown totals: nothing dedicated");
++
+     // the load modes that map the input layer, so the cap above is not applied (a DGX Spark under mmap+mlock was capped to 0 MiB:
+     // its 129 GB lazily read engram table counted as resident, though mmap+mlock maps it and never locks it)
+     check(common_fit_uma_load_maps(LLAMA_LOAD_MODE_MMAP, false, false), "mmap maps");

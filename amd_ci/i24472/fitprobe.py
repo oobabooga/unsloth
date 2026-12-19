@@ -1,0 +1,365 @@
+"""Issue 24472 diagnostic on a Windows gfx1151 runner.
+
+Subcommands:
+  mem OUTDIR                      memory layout (GlobalMemoryStatusEx, registry qwMemorySize, DXGI, Vulkan heaps via vulkan-1.dll)
+  fit BINDIR GGUF OUTDIR LABEL    llama-fit-params + llama-server load, default env and LLAMA_FIT_UMA_INPUT=0
+  build SRC_TGZ PATCH WORK        build r14 + patch with Vulkan if the toolchain is present (prints BUILD_SKIPPED otherwise)
+"""
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from ctypes import wintypes
+
+MiB = 1024 * 1024
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+# ---------------------------------------------------------------- memory layout
+def mem_status():
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+    m = MEMORYSTATUSEX()
+    m.dwLength = ctypes.sizeof(m)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    r = {"ullTotalPhys_MiB": m.ullTotalPhys // MiB, "ullAvailPhys_MiB": m.ullAvailPhys // MiB,
+         "ullTotalPageFile_MiB": m.ullTotalPageFile // MiB}
+    kb = ctypes.c_uint64(0)
+    if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kb)):
+        r["GetPhysicallyInstalledSystemMemory_MiB"] = kb.value // 1024
+    return r
+
+
+def registry():
+    import winreg
+    out = []
+    base = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    try:
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
+    except OSError as e:
+        return [{"error": str(e)}]
+    i = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(k, i)
+        except OSError:
+            break
+        i += 1
+        if not sub.startswith("0"):
+            continue
+        d = {"key": sub}
+        try:
+            sk = winreg.OpenKey(k, sub)
+        except OSError as e:
+            d["error"] = str(e)
+            out.append(d)
+            continue
+        for name in ("DriverDesc", "HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize",
+                     "HardwareInformation.AdapterString", "DriverVersion"):
+            try:
+                v, t = winreg.QueryValueEx(sk, name)
+                if isinstance(v, bytes):
+                    if len(v) in (4, 8):
+                        v = int.from_bytes(v, "little")
+                    else:
+                        v = v.decode("utf-16-le", "replace").rstrip("\x00")
+                if isinstance(v, int) and "Size" in name:
+                    d[name + "_MiB"] = v // MiB
+                d[name] = v
+            except OSError:
+                pass
+        out.append(d)
+    return out
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+    def __init__(self, s):
+        import uuid
+        u = uuid.UUID(s)
+        super().__init__()
+        self.Data1, self.Data2, self.Data3 = u.fields[0], u.fields[1], u.fields[2]
+        b = u.bytes[8:]
+        for j in range(8):
+            self.Data4[j] = b[j]
+
+
+def _vcall(obj, idx, restype, argtypes, *args):
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    f = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])
+    return f(obj, *args)
+
+
+def dxgi():
+    class LUID(ctypes.Structure):
+        _fields_ = [("Low", wintypes.DWORD), ("High", wintypes.LONG)]
+
+    class DESC1(ctypes.Structure):
+        _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", ctypes.c_uint), ("DeviceId", ctypes.c_uint),
+                    ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint),
+                    ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+                    ("SharedSystemMemory", ctypes.c_size_t), ("AdapterLuid", LUID), ("Flags", ctypes.c_uint)]
+
+    class QVMI(ctypes.Structure):
+        _fields_ = [("Budget", ctypes.c_uint64), ("CurrentUsage", ctypes.c_uint64),
+                    ("AvailableForReservation", ctypes.c_uint64), ("CurrentReservation", ctypes.c_uint64)]
+
+    out = []
+    fac = ctypes.c_void_p()
+    hr = ctypes.windll.dxgi.CreateDXGIFactory1(ctypes.byref(GUID("770aae78-f26f-4dba-a829-253c83d1b387")),
+                                               ctypes.byref(fac))
+    if hr != 0:
+        return [{"error": "CreateDXGIFactory1 hr=%#x" % (hr & 0xFFFFFFFF)}]
+    i = 0
+    while True:
+        ad = ctypes.c_void_p()
+        hr = _vcall(fac, 12, ctypes.c_long, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], i, ctypes.byref(ad))
+        if hr != 0:
+            break
+        i += 1
+        d = DESC1()
+        _vcall(ad, 10, ctypes.c_long, [ctypes.POINTER(DESC1)], ctypes.byref(d))
+        r = {"Description": d.Description, "VendorId": hex(d.VendorId), "DeviceId": hex(d.DeviceId),
+             "DedicatedVideoMemory_MiB": d.DedicatedVideoMemory // MiB,
+             "DedicatedSystemMemory_MiB": d.DedicatedSystemMemory // MiB,
+             "SharedSystemMemory_MiB": d.SharedSystemMemory // MiB, "Flags": d.Flags}
+        a3 = ctypes.c_void_p()
+        hr = _vcall(ad, 0, ctypes.c_long, [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                    ctypes.byref(GUID("645967a4-1392-4310-a798-8053ce3e93fd")), ctypes.byref(a3))
+        if hr == 0:
+            for grp, nm in ((0, "local"), (1, "nonlocal")):
+                q = QVMI()
+                if _vcall(a3, 14, ctypes.c_long, [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(QVMI)], 0, grp,
+                          ctypes.byref(q)) == 0:
+                    r["QueryVideoMemoryInfo_" + nm] = {"Budget_MiB": q.Budget // MiB,
+                                                       "CurrentUsage_MiB": q.CurrentUsage // MiB}
+        out.append(r)
+    return out
+
+
+def vulkan_heaps():
+    vk = ctypes.WinDLL("vulkan-1.dll")
+
+    class AppInfo(ctypes.Structure):
+        _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("pApplicationName", ctypes.c_char_p),
+                    ("applicationVersion", ctypes.c_uint32), ("pEngineName", ctypes.c_char_p),
+                    ("engineVersion", ctypes.c_uint32), ("apiVersion", ctypes.c_uint32)]
+
+    class InstInfo(ctypes.Structure):
+        _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("flags", ctypes.c_uint32),
+                    ("pApplicationInfo", ctypes.POINTER(AppInfo)), ("enabledLayerCount", ctypes.c_uint32),
+                    ("ppEnabledLayerNames", ctypes.c_void_p), ("enabledExtensionCount", ctypes.c_uint32),
+                    ("ppEnabledExtensionNames", ctypes.c_void_p)]
+
+    class MemType(ctypes.Structure):
+        _fields_ = [("propertyFlags", ctypes.c_uint32), ("heapIndex", ctypes.c_uint32)]
+
+    class MemHeap(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint64), ("flags", ctypes.c_uint32)]
+
+    class MemProps(ctypes.Structure):
+        _fields_ = [("memoryTypeCount", ctypes.c_uint32), ("memoryTypes", MemType * 32),
+                    ("memoryHeapCount", ctypes.c_uint32), ("memoryHeaps", MemHeap * 16)]
+
+    class Budget(ctypes.Structure):
+        _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("heapBudget", ctypes.c_uint64 * 16),
+                    ("heapUsage", ctypes.c_uint64 * 16)]
+
+    class MemProps2(ctypes.Structure):
+        _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("memoryProperties", MemProps)]
+
+    app = AppInfo(0, None, b"fitprobe", 1, b"fitprobe", 1, (1 << 22) | (1 << 12))
+    ci = InstInfo(1, None, 0, ctypes.pointer(app), 0, None, 0, None)
+    inst = ctypes.c_void_p()
+    rc = vk.vkCreateInstance(ctypes.byref(ci), None, ctypes.byref(inst))
+    if rc != 0:
+        return [{"error": "vkCreateInstance %d" % rc}]
+    n = ctypes.c_uint32(0)
+    vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(n), None)
+    devs = (ctypes.c_void_p * n.value)()
+    vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(n), devs)
+    out = []
+    flagnames = {1: "DEVICE_LOCAL", 2: "HOST_VISIBLE", 4: "HOST_COHERENT", 8: "HOST_CACHED", 16: "LAZILY_ALLOCATED",
+                 32: "PROTECTED", 64: "DEVICE_COHERENT_AMD", 128: "DEVICE_UNCACHED_AMD"}
+    for pd in devs:
+        props = ctypes.create_string_buffer(8192)
+        vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(pd), props)
+        raw = props.raw
+        dtype = int.from_bytes(raw[16:20], "little")
+        name = raw[20:276].split(b"\0")[0].decode("utf-8", "replace")
+        b = Budget(1000237000, None)
+        mp = MemProps2(1000059006, ctypes.cast(ctypes.pointer(b), ctypes.c_void_p))
+        vk.vkGetPhysicalDeviceMemoryProperties2(ctypes.c_void_p(pd), ctypes.byref(mp))
+        m = mp.memoryProperties
+        heaps = []
+        for h in range(m.memoryHeapCount):
+            hp = m.memoryHeaps[h]
+            types = [" | ".join(v for k, v in flagnames.items() if m.memoryTypes[t].propertyFlags & k) or "0"
+                     for t in range(m.memoryTypeCount) if m.memoryTypes[t].heapIndex == h]
+            heaps.append({"heap": h, "size_MiB": hp.size // MiB,
+                          "flags": "DEVICE_LOCAL" if hp.flags & 1 else ("MULTI_INSTANCE" if hp.flags & 2 else "0"),
+                          "budget_MiB": b.heapBudget[h] // MiB, "usage_MiB": b.heapUsage[h] // MiB,
+                          "memory_types": types})
+        out.append({"name": name, "deviceType": {1: "INTEGRATED_GPU", 2: "DISCRETE_GPU", 3: "VIRTUAL", 4: "CPU"}
+                    .get(dtype, dtype), "heaps": heaps})
+    vk.vkDestroyInstance(inst, None)
+    return out
+
+
+def cmd_mem(outdir):
+    os.makedirs(outdir, exist_ok=True)
+    res = {}
+    for k, f in (("GlobalMemoryStatusEx", mem_status), ("registry", registry), ("dxgi", dxgi),
+                 ("vulkan", vulkan_heaps)):
+        try:
+            res[k] = f()
+        except Exception as e:  # noqa: BLE001 report every part
+            res[k] = {"error": repr(e)}
+    vi = shutil.which("vulkaninfo") or next((os.path.join(r"C:\Windows\System32", f) for f in
+                                             os.listdir(r"C:\Windows\System32") if f.lower().startswith("vulkaninfo")),
+                                            None)
+    res["vulkaninfo_path"] = vi
+    if vi:
+        try:
+            p = subprocess.run([vi, "--summary"], capture_output=True, text=True, timeout=60, errors="replace")
+            open(os.path.join(outdir, "vulkaninfo_summary.txt"), "w", encoding="utf-8").write(p.stdout + p.stderr)
+            p = subprocess.run([vi], capture_output=True, text=True, timeout=60, errors="replace")
+            full = p.stdout + p.stderr
+            open(os.path.join(outdir, "vulkaninfo_full.txt"), "w", encoding="utf-8").write(full)
+            i = full.find("VkPhysicalDeviceMemoryProperties")
+            log(full[i:i + 4000] if i >= 0 else "(no memory properties in vulkaninfo)")
+        except Exception as e:  # noqa: BLE001
+            res["vulkaninfo_error"] = repr(e)
+    json.dump(res, open(os.path.join(outdir, "memlayout.json"), "w", encoding="utf-8"), indent=2)
+    log(json.dumps(res, indent=2))
+
+
+# ---------------------------------------------------------------- fit runs
+KEY = re.compile(r"unified memory|projected to use|fit|load_tensors|offload|ggml_vulkan|Vulkan0|layers|expert|"
+                 r"memory|MiB|error|failed", re.I)
+
+
+def run_logged(cmd, env, logpath, timeout, stop_re=None):
+    log("RUN", " ".join(cmd), "| env:", {k: v for k, v in env.items() if k.startswith("LLAMA_")})
+    full = dict(os.environ)
+    full.update(env)
+    t0 = time.time()
+    with open(logpath, "w", encoding="utf-8", errors="replace") as fh:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=full, text=True,
+                             errors="replace", bufsize=1)
+        stopped = False
+        try:
+            for line in p.stdout:
+                fh.write(line)
+                if stop_re and re.search(stop_re, line):
+                    stopped = True
+                    break
+                if time.time() - t0 > timeout:
+                    fh.write("\n=== TIMEOUT ===\n")
+                    break
+        finally:
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.wait(30)
+            except Exception:  # noqa: BLE001
+                pass
+    log("  rc=%s stopped_on_ready=%s %.0fs" % (p.returncode, stopped, time.time() - t0))
+    return p.returncode
+
+
+def summarize(logpath):
+    out = []
+    pat = re.compile(r"unified memory|projected to use|common_fit|fit_params|load_tensors|offloaded|"
+                     r"llama_params_fit|ggml_vulkan: \d|Vulkan0|model buffer|KV buffer|compute buffer|"
+                     r"n_gpu_layers|-ngl|-ot|override|error|failed|Device \d", re.I)
+    for line in open(logpath, encoding="utf-8", errors="replace"):
+        if pat.search(line) and len(line) < 600:
+            out.append(line.rstrip())
+    return out
+
+
+def cmd_fit(bindir, gguf, outdir, label):
+    os.makedirs(outdir, exist_ok=True)
+    exe = lambda n: os.path.join(bindir, n + ".exe")  # noqa: E731
+    res = {}
+    lp = os.path.join(outdir, label + "_list_devices.log")
+    run_logged([exe("llama-server"), "--list-devices"], {}, lp, 120)
+    log(open(lp, encoding="utf-8", errors="replace").read()[-3000:])
+    arms = [("default", {}), ("uma_input0", {"LLAMA_FIT_UMA_INPUT": "0"})]
+    if label == "head":
+        arms.append(("dedicated0", {"LLAMA_FIT_UMA_DEDICATED": "0"}))
+    common = ["--device", "Vulkan0", "-m", gguf, "-c", "32768", "-v"]
+    for arm, env in arms:
+        if os.path.exists(exe("llama-fit-params")):
+            lp = os.path.join(outdir, "%s_%s_fitparams.log" % (label, arm))
+            rc = run_logged([exe("llama-fit-params")] + common, env, lp, 600)
+            res["%s_%s_fitparams" % (label, arm)] = {"rc": rc, "lines": summarize(lp)}
+        lp = os.path.join(outdir, "%s_%s_server.log" % (label, arm))
+        rc = run_logged([exe("llama-server")] + common + ["--fit", "on", "--port", "18093", "--host", "127.0.0.1"],
+                        env, lp, 900, stop_re=r"server is listening|main: model loaded|all slots are idle")
+        res["%s_%s_server" % (label, arm)] = {"rc": rc, "lines": summarize(lp)}
+        time.sleep(5)
+    for k, v in res.items():
+        log("\n======== %s (rc=%s) ========" % (k, v["rc"]))
+        for line in v["lines"]:
+            log(line)
+    json.dump(res, open(os.path.join(outdir, label + "_fit_summary.json"), "w", encoding="utf-8"), indent=2)
+
+
+# ---------------------------------------------------------------- head build
+def cmd_build(src_tgz, patch, work):
+    os.makedirs(work, exist_ok=True)
+    tools = {"cmake": shutil.which("cmake"), "glslc": shutil.which("glslc"), "VULKAN_SDK": os.environ.get("VULKAN_SDK"),
+             "cl": shutil.which("cl"), "ninja": shutil.which("ninja")}
+    vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    tools["vswhere"] = os.path.exists(vswhere)
+    if tools["vswhere"]:
+        p = subprocess.run([vswhere, "-latest", "-products", "*", "-property", "installationPath"], capture_output=True,
+                           text=True)
+        tools["vs_install"] = p.stdout.strip()
+    if tools["VULKAN_SDK"] and not tools["glslc"]:
+        g = os.path.join(tools["VULKAN_SDK"], "Bin", "glslc.exe")
+        tools["glslc"] = g if os.path.exists(g) else None
+    log("TOOLCHAIN", json.dumps(tools))
+    json.dump(tools, open(os.path.join(work, "toolchain.json"), "w", encoding="utf-8"), indent=2)
+    if not (tools["cmake"] and tools["glslc"] and tools.get("vs_install")):
+        log("BUILD_SKIPPED: no Vulkan SDK (glslc) / cmake / MSVC on this runner")
+        return 0
+    subprocess.check_call(["tar", "-xzf", src_tgz, "-C", work])
+    src = os.path.join(work, "llama.cpp-b13171-mix-8dc11a8")
+    subprocess.check_call(["git", "apply", "-v", patch], cwd=src)
+    b = os.path.join(src, "build")
+    rc = subprocess.call(["cmake", "-S", src, "-B", b, "-DGGML_VULKAN=ON", "-DLLAMA_CURL=OFF",
+                          "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_OPENSSL=OFF"])
+    if rc == 0:
+        rc = subprocess.call(["cmake", "--build", b, "--config", "Release", "-j", "16", "--target", "llama-fit-params",
+                              "llama-server"])
+    log("BUILD_RC", rc)
+    if rc == 0:
+        bindir = os.path.join(b, "bin", "Release")
+        open(os.path.join(work, "HEAD_BINDIR"), "w", encoding="utf-8").write(bindir)
+    return rc
+
+
+if __name__ == "__main__":
+    c = sys.argv[1]
+    if c == "mem":
+        cmd_mem(sys.argv[2])
+    elif c == "fit":
+        cmd_fit(*sys.argv[2:6])
+    elif c == "build":
+        sys.exit(cmd_build(*sys.argv[2:5]))
