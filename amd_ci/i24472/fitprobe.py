@@ -321,38 +321,87 @@ def cmd_fit(bindir, gguf, outdir, label):
 
 
 # ---------------------------------------------------------------- head build
+def sh(cmd, **kw):
+    log("RUN", cmd if isinstance(cmd, str) else " ".join(cmd))
+    t0 = time.time()
+    rc = subprocess.call(cmd, **kw)
+    log("  rc=%s %.0fs" % (rc, time.time() - t0))
+    return rc
+
+
 def cmd_build(src_tgz, patch, work):
     os.makedirs(work, exist_ok=True)
-    tools = {"cmake": shutil.which("cmake"), "glslc": shutil.which("glslc"), "VULKAN_SDK": os.environ.get("VULKAN_SDK"),
-             "cl": shutil.which("cl"), "ninja": shutil.which("ninja")}
+    here = os.path.dirname(os.path.abspath(__file__))
     vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-    tools["vswhere"] = os.path.exists(vswhere)
+    tools = {"cmake": shutil.which("cmake"), "glslc": shutil.which("glslc"), "VULKAN_SDK": os.environ.get("VULKAN_SDK"),
+             "cl": shutil.which("cl"), "ninja": shutil.which("ninja"), "vswhere": os.path.exists(vswhere)}
+    vcvars = None
     if tools["vswhere"]:
-        p = subprocess.run([vswhere, "-latest", "-products", "*", "-property", "installationPath"], capture_output=True,
-                           text=True)
+        p = subprocess.run([vswhere, "-latest", "-products", "*", "-requires",
+                            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                           capture_output=True, text=True)
         tools["vs_install"] = p.stdout.strip()
-    if tools["VULKAN_SDK"] and not tools["glslc"]:
-        g = os.path.join(tools["VULKAN_SDK"], "Bin", "glslc.exe")
-        tools["glslc"] = g if os.path.exists(g) else None
-    log("TOOLCHAIN", json.dumps(tools))
-    json.dump(tools, open(os.path.join(work, "toolchain.json"), "w", encoding="utf-8"), indent=2)
-    if not (tools["cmake"] and tools["glslc"] and tools.get("vs_install")):
-        log("BUILD_SKIPPED: no Vulkan SDK (glslc) / cmake / MSVC on this runner")
-        return 0
-    subprocess.check_call(["tar", "-xzf", src_tgz, "-C", work])
+        c = os.path.join(tools["vs_install"], r"VC\Auxiliary\Build\vcvars64.bat") if tools["vs_install"] else ""
+        vcvars = c if c and os.path.exists(c) else None
+    log("TOOLCHAIN_PRESENT", json.dumps(tools), "vcvars:", vcvars)
+    # cmake + ninja: pip, into a venv under the work dir
+    bt = os.path.join(work, "bt")
+    sh([sys.executable, "-m", "venv", bt])
+    sh([os.path.join(bt, "Scripts", "python.exe"), "-m", "pip", "install", "-q", "cmake", "ninja"])
+    btbin = os.path.join(bt, "Scripts")
+    # Vulkan SDK: LunarG silent install into the work dir (same version llama.cpp's release CI uses)
+    sdk = tools["VULKAN_SDK"]
+    if not (sdk and os.path.exists(os.path.join(sdk, "Bin", "glslc.exe"))):
+        ver = "1.4.357.0"
+        inst = os.path.join(work, "VulkanSDK-Installer.exe")
+        sh(["curl.exe", "-sSL", "--retry", "3", "-o", inst,
+            "https://sdk.lunarg.com/sdk/download/%s/windows/vulkansdk-windows-X64-%s.exe" % (ver, ver)])
+        sdk = os.path.join(work, "VulkanSDK", ver)
+        try:
+            sh([inst, "--root", sdk, "--accept-licenses", "--default-answer", "--confirm-command", "install"],
+               timeout=1200)
+        except subprocess.TimeoutExpired:
+            log("VulkanSDK installer timed out")
+        if not os.path.exists(os.path.join(sdk, "Bin", "glslc.exe")):
+            log("BUILD_FAILED: Vulkan SDK install did not produce glslc.exe under", sdk)
+            for root, _d, files in os.walk(work):
+                for f in files:
+                    if f.lower() == "glslc.exe":
+                        log("  found glslc at", root)
+            return 1
+    log("VULKAN_SDK", sdk)
+    # MSVC: installed VS if it has the VC tools, else a portable MSVC + Windows SDK in the work dir
+    if not vcvars:
+        rc = sh([sys.executable, os.path.join(here, "portable-msvc.py"), "--accept-license", "--host", "x64",
+                 "--target", "x64"], cwd=work)
+        vcvars = os.path.join(work, "msvc", "setup_x64.bat")
+        if rc != 0 or not os.path.exists(vcvars):
+            log("BUILD_FAILED: portable MSVC failed")
+            return 1
+    log("VCVARS", vcvars)
+    sh(["tar", "-xzf", src_tgz, "-C", work])
     src = os.path.join(work, "llama.cpp-b13171-mix-8dc11a8")
-    subprocess.check_call(["git", "apply", "-v", patch], cwd=src)
+    if sh(["git", "apply", "-v", patch], cwd=src) != 0:
+        log("BUILD_FAILED: patch did not apply")
+        return 1
     b = os.path.join(src, "build")
-    rc = subprocess.call(["cmake", "-S", src, "-B", b, "-DGGML_VULKAN=ON", "-DLLAMA_CURL=OFF",
-                          "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_OPENSSL=OFF"])
-    if rc == 0:
-        rc = subprocess.call(["cmake", "--build", b, "--config", "Release", "-j", "16", "--target", "llama-fit-params",
-                              "llama-server"])
+    env = dict(os.environ)
+    env["VULKAN_SDK"] = sdk
+    env["PATH"] = os.pathsep.join([btbin, os.path.join(sdk, "Bin"), env.get("PATH", "")])
+    script = os.path.join(work, "build.bat")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write('@echo on\r\ncall "%s" || exit /b 1\r\n' % vcvars)
+        fh.write('cmake -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=OFF '
+                 '-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=OFF || exit /b 2\r\n'
+                 % (src, b))
+        fh.write('cmake --build "%s" --config Release -j 16 --target llama-server llama-fit-params || exit /b 3\r\n' % b)
+    rc = sh(["cmd.exe", "/c", script], env=env, cwd=work)
     log("BUILD_RC", rc)
-    if rc == 0:
-        bindir = os.path.join(b, "bin", "Release")
+    bindir = os.path.join(b, "bin")
+    if rc == 0 and os.path.exists(os.path.join(bindir, "llama-server.exe")):
         open(os.path.join(work, "HEAD_BINDIR"), "w", encoding="utf-8").write(bindir)
-    return rc
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
