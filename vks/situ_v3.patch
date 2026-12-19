@@ -1,0 +1,267 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1125,6 +1125,7 @@
+     vk_pipeline pipeline_qk_rms;
+     vk_pipeline pipeline_ssm_conv_silu_f32;
+     vk_pipeline pipeline_pending_kvg;
++    vk_pipeline pipeline_situ;
+     vk_pipeline pipeline_hc_post_norm;
+     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
+@@ -1550,6 +1551,7 @@
+     bool fused_hc_up_pre {};
+     // QSA indexer gather+add+top_k fused into one radix-select
+     bool fused_topk_qsa {};
++    bool fused_situ {};
+     bool fused_hc_post_gate {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+     vk_moe_fusion fused_moe {VK_MOE_NONE};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4891,6 +4891,15 @@
+                 pending_kvg_data, "main", 6, sizeof(uint32_t), {64, 1, 1}, {}, 1);
+     }
+ 
++    static const bool situ = [] {
++        const char * e = getenv("GGML_VK_SITU");
++        return e && e[0] == '1' && !e[1] && !getenv("GGML_VK_DISABLE_MOE_FUSION");
++    }();
++    if (situ && device->vendor_id == VK_VENDOR_ID_AMD && device->uma && vk_instance.device_indices.size() == 1) {
++        ggml_vk_create_pipeline(device, device->pipeline_situ, "situ_f32", situ_f32_len, situ_f32_data,
++                "main", 2, sizeof(vk_op_push_constants), {128, 1, 1}, {}, 1);
++    }
++
+     static const bool hc_post_norm = [] {
+         const char * e = getenv("GGML_VK_HC_POST_NORM");
+         return e && e[0] == '1' && !e[1];
+@@ -15622,6 +15631,18 @@
+ 
+         break;
+     case GGML_OP_SCALE:
++        if (ctx->fused_situ) {
++            auto ** nd = cgraph->nodes + node_idx;
++            const vk_op_push_constants pc = { uint32_t(src0->ne[0]), uint32_t(src0->ne[1] * src0->ne[2]),
++                ggml_get_op_params_f32(nd[0], 0), ggml_get_op_params_f32(nd[2], 0),
++                ggml_get_op_params_f32(nd[6], 0), ggml_get_op_params_f32(nd[8], 0) };
++            auto pipe = ctx->device->pipeline_situ;
++            ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
++            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipe,
++                    { ggml_vk_tensor_subbuffer(ctx, src0->view_src), ggml_vk_tensor_subbuffer(ctx, nd[9]) },
++                    pc, { pc.KX, pc.KY, 1 });
++            break;
++        }
+         if (ctx->fused_hc_post_gate) {
+             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+@@ -17959,6 +17980,82 @@
+     return !ggml_vk_tensors_overlap(scale, silu, false);
+ }
+ 
++// Smallest token count (ne[2]) the fused SiTU takes. Default 64: above every
++// decode / verify batch a Studio plan builds (slots x (draft max + 1) <= 4 x 8 = 32)
++// and equal to the drafter's prompt ubatch (--spec-draft-n-ubatch 64), so decode
++// and speculative verify keep the stock unfused graph. Values above 512 never
++// match (diagnostic: pipeline created, no graph fused). Read once per process.
++static int64_t ggml_vk_situ_min_tokens() {
++    static const int64_t min_t = [] {
++        const char * e = getenv("GGML_VK_SITU_MIN_T");
++        const long long v = e && e[0] ? atoll(e) : 64;
++        return (int64_t) (v < 1 ? 1 : v);
++    }();
++    return min_t;
++}
++
++// Packed Inkling SiTU. The up view is metadata over an external input, so
++// validate it separately from the nine arithmetic ops. Only the last MUL writes.
++static bool ggml_vk_situ_nodes(const ggml_cgraph * g, int i) {
++    if (i + 9 >= g->n_nodes || g->nodes[i]->op != GGML_OP_SCALE) {
++        return false;
++    }
++    auto ** nd = g->nodes + i;
++    const auto * gate = nd[0]->src[0];
++    const auto * up = nd[5];
++    if (!gate || gate->op != GGML_OP_VIEW || up->op != GGML_OP_VIEW ||
++        gate->ne[0] != 1152 || gate->ne[1] != 8 || gate->ne[2] < ggml_vk_situ_min_tokens() || gate->ne[2] > 512 || gate->ne[3] != 1 ||
++        gate->type != GGML_TYPE_F32 || gate->view_offs != 0 || up->view_offs != 1152*sizeof(float) ||
++        (up->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, i + 5) != 1) {
++        return false;
++    }
++    const auto * gu = gate->view_src;
++    if (!gu || gu != gate->src[0] || gu != up->src[0] || gu != up->view_src || gu->type != GGML_TYPE_F32 ||
++        gu->ne[0] != 2304 || gu->ne[1] != 8 || gu->ne[2] != gate->ne[2] || gu->ne[3] != 1 || !ggml_is_contiguous(gu)) {
++        return false;
++    }
++    for (int d = 0; d < 3; ++d) {
++        if (gate->nb[d] != gu->nb[d] || up->nb[d] != gu->nb[d]) {
++            return false;
++        }
++    }
++    static constexpr ggml_op ops[] = {
++        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
++        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
++    };
++    const int idx[] = { i, i+1, i+2, i+3, i+4, i+6, i+7, i+8, i+9 };
++    const int out = i + 9;
++    if (!ggml_can_fuse_subgraph_ext(g, idx, 9, ops, &out, 1)) {
++        return false;
++    }
++    for (int k = 0; k <= 9; ++k) {
++        const auto * t = nd[k];
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, t) ||
++            (k != 5 && (t->view_src || !ggml_is_contiguous(t))) ||
++            (t->op == GGML_OP_SCALE && ggml_get_op_params_f32(t, 1) != 0.0f)) {
++            return false;
++        }
++    }
++    return ggml_get_unary_op(nd[1]) == GGML_UNARY_OP_TANH && ggml_get_unary_op(nd[3]) == GGML_UNARY_OP_SIGMOID &&
++           ggml_get_unary_op(nd[7]) == GGML_UNARY_OP_TANH &&
++           nd[1]->src[0] == nd[0] && nd[2]->src[0] == nd[1] && nd[3]->src[0] == gate &&
++           nd[4]->src[0] == nd[2] && nd[4]->src[1] == nd[3] &&
++           nd[6]->src[0] == up && nd[7]->src[0] == nd[6] && nd[8]->src[0] == nd[7] &&
++           nd[9]->src[0] == nd[4] && nd[9]->src[1] == nd[8];
++}
++
++static bool ggml_vk_can_fuse_situ(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
++    if (!ctx->device->pipeline_situ || !ggml_vk_situ_nodes(g, i)) {
++        return false;
++    }
++    const auto * gu = g->nodes[i]->src[0]->view_src;
++    const auto * out = g->nodes[i + 9];
++    auto valid = [&](const ggml_tensor * t) {
++        return t->buffer && ggml_backend_buffer_is_vk(t->buffer) && get_misalign_bytes(ctx, t) == 0;
++    };
++    return valid(gu) && valid(out) && !ggml_vk_tensors_overlap(gu, out, false);
++}
++
+ static constexpr std::initializer_list<ggml_op> gdn_beta_ops = {
+     GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
+     GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY
+@@ -18496,6 +18593,18 @@
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    {
++        // engagement line at the first graph compute of the process (a --fit probe only reserves, and it silences logs)
++        static bool situ_logged = false;
++        if (!situ_logged && getenv("GGML_VK_SITU")) {
++            situ_logged = true;
++            GGML_LOG_INFO("ggml_vulkan: GGML_VK_SITU=%s -> fused SiTU %s on %s (amd=%d uma=%d devices=%zu min_t=%lld)\n", getenv("GGML_VK_SITU"),
++                    ctx->device->pipeline_situ ? "enabled" : "off", ctx->device->name.c_str(),
++                    ctx->device->vendor_id == VK_VENDOR_ID_AMD ? 1 : 0, ctx->device->uma ? 1 : 0, vk_instance.device_indices.size(),
++                    (long long) ggml_vk_situ_min_tokens());
++        }
++    }
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+@@ -18701,6 +18810,7 @@
+         ctx->fused_hc_up_pre = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
++        ctx->fused_situ = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         ctx->fused_moe = VK_MOE_NONE;
+         const char *fusion_string {};
+@@ -18724,6 +18834,11 @@
+                 op_srcs_fused_elementwise[0] = false;
+                 op_srcs_fused_elementwise[1] = true;
+                 op_srcs_fused_elementwise[2] = true;
++            } else if (ggml_vk_can_fuse_situ(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = 9;
++                ctx->fused_situ = true;
++                fusion_string = "SITU";
++                std::fill_n(op_srcs_fused_elementwise, 10, false);
+             } else if (ggml_vk_can_fuse_gdn_beta(ctx, cgraph, i)) {
+                 ctx->num_additional_fused_ops = 7;
+                 ctx->fused_ops_write_mask |= 1u << 4;
+@@ -19000,6 +19115,7 @@
+                 ctx->fused_hc_up_pre = false;
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
++                ctx->fused_situ = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 ctx->fused_moe = VK_MOE_NONE;
+                 fusion_string = nullptr;
+@@ -19210,7 +19326,10 @@
+     for (int i = 0; i < graph->n_nodes; ++i) {
+         vk_moe_fusion fusion;
+         vk_moe_down_sum ds;
+-        const int n = ggml_vk_moe_pattern(graph, i, fusion, ds);
++        // Protect the internal up view in both reorder passes. The chain's
++        // allocation dependencies keep the packed input live through MUL.
++        const int n = ctx->device->pipeline_situ && !ctx->device->disable_fusion && ggml_vk_situ_nodes(graph, i)
++                    ? 9 : ggml_vk_moe_pattern(graph, i, fusion, ds);
+         if (n > 0) {
+             moe_chain[i] = n;
+             std::fill(in_moe_chain.begin() + i, in_moe_chain.begin() + i + n + 1, true);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++#version 450
++
++#include "unary_ops.glsl"
++
++layout(local_size_x = 128) in;
++layout(push_constant) uniform Params {
++    uint width;
++    uint rows;
++    float gate_in;
++    float gate_out;
++    float up_in;
++    float up_out;
++} p;
++layout(binding = 0, std430) readonly buffer GateUp { float gu[]; };
++layout(binding = 1, std430) writeonly buffer Result { float result[]; };
++
++void main() {
++    uint x = gl_GlobalInvocationID.x;
++    uint row = gl_GlobalInvocationID.y;
++    if (x >= p.width || row >= p.rows) {
++        return;
++    }
++    uint i = 2 * p.width * row + x;
++    float g = gu[i];
++    float u = gu[i + p.width];
++    // Keep the SCALE and MUL boundaries and the stock Vulkan nonlinearities.
++    precise float gate = op_tanh(g * p.gate_in + 0.0) * p.gate_out + 0.0;
++    precise float act = gate * op_sigmoid(g);
++    precise float up = op_tanh(u * p.up_in + 0.0) * p.up_out + 0.0;
++    precise float out_val = act * up;
++    result[row * p.width + x] = out_val;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1356,6 +1356,7 @@
+ #endif
+ 
+     string_to_spv("pending_kvg", "pending_kvg.comp", {});
++    string_to_spv("situ_f32", "situ.comp", {});
+     string_to_spv("hc_post_norm_f32", "hc_post_norm.comp", {});
+     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+     string_to_spv("qk_rms_pair", "qk_rms_pair.comp", {});
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17167,6 +17167,15 @@
+     for (int64_t n_tokens : { 1, 3, 32 }) {
+         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
+     }
++    // Set GGML_VK_SITU to 0 and 1 for the same extended cases in both arms.
++    if (std::getenv("GGML_VK_SITU")) {
++        // 3, 12, 32, 63: decode / verify widths that stay unfused (GGML_VK_SITU_MIN_T, default 64); 64 = first fused width
++        for (int64_t n_tokens : { 3, 12, 31, 32, 63, 64, 154, 512 }) {
++            test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
++        }
++        test_cases.emplace_back(new test_situ({1152, 8, 33}, 2.0f, 10.0f));
++        test_cases.emplace_back(new test_situ({1152, 8, 65}, 2.0f, 10.0f));
++    }
+     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+     for (bool with_w : { false, true }) {
+         for (bool with_f : { false, true }) {
