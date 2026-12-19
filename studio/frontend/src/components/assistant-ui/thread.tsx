@@ -14,6 +14,26 @@ import {
   useInCharacterChat,
   useInCharacterReply,
 } from "@/features/characters";
+import {
+  ClawChannelBadge,
+  ClawComposerSlot,
+  ClawComposerTop,
+  ClawDeliveryHeader,
+  ClawComposerModel,
+  ClawMessageFiles,
+  ClawReplyButton,
+  ClawReplyChip,
+  ClawSentFiles,
+  ClawUserBubble,
+  stopClawTurn,
+  useClawAnswering,
+  useClawComposerPlaceholder,
+  useClawComposerSubmit,
+  useClawPromptQueue,
+  useClawReplyDue,
+  useClawTurnActive,
+  useInClawThread,
+} from "@/features/claw";
 import { addressName } from "@/features/profile";
 import { AiSpeechIcon, AssistantIcon, BookmarkIcon, FileSearchIcon, FilterHorizontalCircleIcon, TrashIcon } from "@/lib/hugeicons-derived";
 import { createPortal } from "react-dom";
@@ -43,6 +63,7 @@ import {
   useGeneratedImageOverlay,
 } from "@/components/assistant-ui/generated-image-overlay-context";
 import { AutoReadAloud } from "@/components/assistant-ui/auto-read-aloud";
+import { VoiceShortcuts } from "@/components/assistant-ui/voice-shortcuts";
 import { CompactionDivider } from "@/components/assistant-ui/compaction-divider";
 import { ModelSwitchCaption } from "@/components/assistant-ui/model-switch-caption";
 import {
@@ -70,6 +91,7 @@ import {
 } from "@/components/assistant-ui/message-response-details-sheet";
 import { ComposerDraftPreview } from "@/components/assistant-ui/composer-draft-preview";
 import { PromptQueueList } from "@/components/assistant-ui/lazy-prompt-queue-list";
+import { preloadPromptQueueList } from "@/components/assistant-ui/prompt-queue-list-loader";
 import { QueueResumeIcon } from "@/components/assistant-ui/queue-resume-icon";
 import { observeReplyPaint } from "@/components/assistant-ui/reply-paint";
 import { observeDistantRow } from "@/components/assistant-ui/distant-rows";
@@ -116,6 +138,7 @@ import {
 import { plusMenuHintVisible } from "@/features/chat/plus-menu-hint-state";
 import { useOnboardingStore } from "@/features/onboarding/store";
 import { withToolConfirmation } from "@/components/assistant-ui/tool-confirmation-controls";
+import { ToolPartWithFullResult } from "@/components/assistant-ui/trimmed-tool-result";
 import { ToolFallback } from "@/components/assistant-ui/tool-fallback";
 import { ToolGroup } from "@/components/assistant-ui/tool-group";
 import { CodeExecutionToolUI } from "@/components/assistant-ui/tool-ui-code-execution";
@@ -125,7 +148,7 @@ import {
 } from "@/components/assistant-ui/tool-ui-image-generation";
 import { KnowledgeBaseToolUI } from "@/components/assistant-ui/tool-ui-knowledge-base";
 import { ReadSkillToolUI } from "@/components/assistant-ui/tool-ui-read-skill";
-import { SkillMentionPopover } from "@/components/assistant-ui/skill-mentions";
+import { PlusAddSkillRow, PlusSkillRows, usePlusSkillMatches } from "@/components/assistant-ui/plus-menu-skills";
 import {
   ChatSkillsDialog,
   contextReportBranch,
@@ -256,7 +279,7 @@ import {
   sortProjectsByActivity,
   useChatProjects,
 } from "@/features/chat/hooks/use-chat-projects";
-import { NewProjectDialog } from "@/features/chat/components/new-project-dialog";
+import { NewProjectDialog } from "@/features/chat/components/lazy-project-dialogs";
 import { ResearchMessage } from "@/features/chat/components/research-message";
 import {
   DeepResearchComposerButton,
@@ -356,8 +379,6 @@ import { PermissionModeComposerPill } from "@/features/chat/permission-mode-sele
 import {
   chatOwnedSamplingKeys,
   codeToolsOn,
-  imageToolAvailable,
-  localImagePillCount,
   settleThreadScopedSettingsForCopy,
   useChatRuntimeStore,
 } from "@/features/chat/stores/chat-runtime-store";
@@ -468,6 +489,7 @@ import { useRagAvailabilityStore } from "@/features/rag/api/rag-availability";
 import { ThreadDocumentsBar } from "@/features/rag/components/thread-documents-bar";
 import { KnowledgeBaseComposerButton } from "@/features/rag/components/knowledge-base-composer-button";
 import { useUserProfileStore } from "@/features/profile/stores/user-profile-store";
+import { buildHolidayWelcome, HolidayComposerFrost, HolidayHolly, useHolidayGreetings } from "@/features/holiday";
 import { resolveGreeting } from "@/features/profile/greeting";
 import { usePublishedFrame } from "@/features/settings/hooks/use-published-frame";
 import { useVoiceSettingsStore } from "@/features/settings/stores/voice-settings-store";
@@ -485,7 +507,11 @@ import { Tick02Icon } from "@/lib/tick-icon";
 import { BrowserAgentMenuItem, BrowserAgentPill } from "@/features/browser/agent/lazy-composer-toggle";
 import { CreateImageMenuItem, CreateImagePill } from "@/features/chat/create-image-toggle";
 import { CreateImageModelPicker } from "@/features/chat/create-image-model-picker";
-import { useCreateImagePickerStore } from "@/features/chat/stores/create-image-store";
+import {
+  createImagePillCount,
+  useCreateImagePickerStore,
+  useCreateImageStore,
+} from "@/features/chat/stores/create-image-store";
 import { ComputerUseMenuItem, ComputerUsePill } from "@/features/computer-use/lazy-composer-toggle";
 import {
   BranchNextIcon,
@@ -508,6 +534,7 @@ import {
   MessagePrimitive,
   TextMessagePartProvider,
   ThreadPrimitive,
+  type ToolCallMessagePartComponent,
   useAui,
   useAuiEvent,
   useAuiState,
@@ -546,15 +573,19 @@ import {
   PlusItemText,
   plusOffText,
   PlusMenuFooter,
+  PlusMenuSettingsButton,
   PlusSubContent,
-  PlusMenuNoResults,
+  PlusMenuGroup,
   PlusMenuQueryContext,
   PlusMenuSection,
   matchesPlusQuery,
   plusHeadingLabel,
   plusMenuGroups,
+  plusRowSegments,
+  PLUS_MENU_SECTIONS,
   usePlusMenuPlacement,
   usePlusMenuSearch,
+  usePlusCloseOnNoResults,
   usePlusSearchLabel,
 } from "@/components/assistant-ui/plus-menu-parts";
 import { PlusMcpSubmenu, PlusSkillsSubmenu } from "@/features/chat/plus-menu-submenus";
@@ -2423,14 +2454,14 @@ export const Thread: FC<{
       const distance = viewportEl
         ? viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight
         : Number.POSITIVE_INFINITY;
-      const runOwnsBottom =
-        aui.thread().getState().isRunning ||
-        performance.now() - runStartAtRef.current < RUN_SHRINK_WINDOW_MS;
+      const justSent = performance.now() - runStartAtRef.current < RUN_SHRINK_WINDOW_MS;
+      // Mid-reply shrink keeps the blank instead of moving the conversation, until the next send or an unclamped scroll.
+      const midReply = aui.thread().getState().isRunning && !justSent;
       // At the bottom the shrink only drops blank spacer, so apply it now.
       if (
-        runOwnsBottom ||
         distance >= applied - desired ||
-        autoScrollContext.getIsAtBottom()
+        justSent ||
+        (!midReply && autoScrollContext.getIsAtBottom())
       ) {
         applySpacerPx(desired);
       }
@@ -2562,6 +2593,7 @@ export const Thread: FC<{
             viewportRef={viewportElRef}
           />
           <ForkChatShortcut />
+          <ClawAnsweringTurn />
           <ContextReportMount />
           <PendingCompactionStatus threadId={threadId} />
 
@@ -2625,6 +2657,7 @@ export const Thread: FC<{
         onDrop={onDrop}
       >
         {!hideComposer && <AutoReadAloud />}
+        {!hideComposer && <VoiceShortcuts />}
         <IntentAwareScrollProvider value={autoScrollContext}>
           <div
             ref={composedViewportRef}
@@ -2819,7 +2852,7 @@ const ThreadComposerDock: FC<{
     threadId,
     activeThreadId,
   ]);
-  const queueVisible = usePromptQueueUI(
+  const localQueueVisible = usePromptQueueUI(
     (s) => {
       const entry = findPromptQueueEntry(s, promptQueueThreadIds);
       return Boolean(
@@ -2827,6 +2860,12 @@ const ThreadComposerDock: FC<{
       );
     },
   );
+  const clawQueueLength = useClawPromptQueue()?.items.length ?? 0;
+  const queueVisible = localQueueVisible || clawQueueLength > 0;
+  const replyRunning = useAuiState(({ thread }) => thread.isRunning);
+  useEffect(() => {
+    if (replyRunning) preloadPromptQueueList();
+  }, [replyRunning]);
   const dockRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = dockRef.current;
@@ -2967,11 +3006,14 @@ const ThreadComposerDock: FC<{
           ref={composerColumnRef}
           className="pointer-events-auto mx-auto w-full max-w-(--thread-max-width)"
         >
-          <ComposerAnimated
-            disabled={disabled}
-            threadId={threadId}
-            menuSide="top"
-          />
+          <ClawComposerTop />
+          <ClawComposerSlot>
+            <ComposerAnimated
+              disabled={disabled}
+              threadId={threadId}
+              menuSide="top"
+            />
+          </ClawComposerSlot>
         </div>
       </div>
     </div>
@@ -3009,7 +3051,13 @@ const pickRandom = <T,>(arr: T[]): T =>
 // same mascot. Greeting varies by local time; name-bearing lines drop the
 // name when none is set. Text is a message key, translated at render so a
 // language switch updates the open greeting.
-type Welcome = { key: TranslationKey; name?: string; sloth: string };
+type Welcome = {
+  key: TranslationKey;
+  name?: string;
+  sloth: string;
+  enlarge?: boolean;
+  holly?: boolean;
+};
 const DEFAULT_WELCOME: Welcome = {
   key: "welcome.onYourMind",
   sloth: "sloth magnify final.png",
@@ -3082,14 +3130,19 @@ const ThreadWelcome: FC<{
   );
   const composerAtBottom = useNewChatComposerDocked();
   useMarkChatWelcome();
+  const holiday = useHolidayGreetings();
   const [welcome, setWelcome] = useState<Welcome>(DEFAULT_WELCOME);
   const t = useT();
 
   useEffect(() => {
     const raw = addressName({ nickname, displayName }, "");
     const name = raw.length > 20 ? `${raw.slice(0, 20)}…` : raw;
-    setWelcome(buildWelcome(new Date().getHours(), name));
-  }, [displayName, nickname]);
+    setWelcome(
+      holiday
+        ? buildHolidayWelcome(holiday, name)
+        : buildWelcome(new Date().getHours(), name),
+    );
+  }, [displayName, nickname, holiday]);
 
   const currentEmojiSrc = `Sloth emojis/${welcome.sloth}`;
 
@@ -3120,7 +3173,10 @@ const ThreadWelcome: FC<{
           {!incognito && greeting.kind === "text" && greeting.icon.kind === "sloth" && (
             <MascotImg
               src={currentEmojiSrc}
-              className="unsloth-welcome-sloth size-[calc(40px*var(--ui-space-scale,1))] -translate-y-[2px]"
+              className={cn(
+                "unsloth-welcome-sloth size-[calc(40px*var(--ui-space-scale,1))] -translate-y-[2px]",
+                welcome.enlarge && "scale-[1.15]",
+              )}
             />
           )}
           {!incognito && greeting.kind === "text" && greeting.icon.kind === "custom" && (
@@ -3143,6 +3199,9 @@ const ThreadWelcome: FC<{
                 ? customText
                 : t(welcome.key, welcome.name ? { name: welcome.name } : undefined)}
           </h1>
+          {holiday === "christmas" && welcome.holly && !incognito && !customText && (
+            <HolidayHolly className="holiday-greeting-holly" />
+          )}
         </div>
       )}
       {incognito && (
@@ -3289,19 +3348,14 @@ const Composer: FC<{
   const nativeDragging = useContext(NativeAttachmentDragContext);
   const { overlay, closeOverlay } = useGeneratedImageOverlay();
   const characterPlaceholder = useCharacterComposerPlaceholder();
-  const setImageToolsEnabled = useChatRuntimeStore(
-    (s) => s.setImageToolsEnabled,
-  );
+  const inClawThread = useInClawThread();
+  const clawSubmit = useClawComposerSubmit();
+  const clawPlaceholder = useClawComposerPlaceholder();
   const toolsEnabled = useChatRuntimeStore((s) => s.toolsEnabled);
 
   const supportsTools = useChatRuntimeStore((s) => s.supportsTools);
   const codeToolsEnabled = useChatRuntimeStore((s) => s.codeToolsEnabled);
-  const imageToolsEnabled = useChatRuntimeStore((s) => s.imageToolsEnabled);
-  const supportsBuiltinImageGeneration = useChatRuntimeStore(
-    (s) => s.supportsBuiltinImageGeneration,
-  );
-  // The local Images pill counts only while it is on, like RAG.
-  const localImagePills = useChatRuntimeStore(localImagePillCount);
+  const createImagePills = useCreateImageStore(createImagePillCount);
   const mcpEnabledForChat = useChatRuntimeStore((s) => s.mcpEnabledForChat);
   const ragEnabled = useChatRuntimeStore((s) => s.ragEnabled);
   const deepResearchEnabled = useChatRuntimeStore(
@@ -3343,14 +3397,13 @@ const Composer: FC<{
     }
   }, [deepResearchEnabled, hasResearchMessage, researchThreadId, researchUsed]);
   // More than 4 pills: collapse to icons only. Search, Tools, and permissions
-  // always show; Images, RAG, MCP and Deep Research are conditional.
+  // always show; Create image, RAG, MCP and Deep Research are conditional.
   // Narrow viewports collapse too: the labelled row is wider than a phone composer.
   const isMobile = useIsMobile();
   const pillCount =
     3 +
     (ragEnabled ? 1 : 0) +
-    (supportsBuiltinImageGeneration ? 1 : 0) +
-    localImagePills +
+    createImagePills +
     (mcpEnabledForChat ? 1 : 0) +
     (effectiveDeepResearchEnabled ? 1 : 0);
   // Long labels can still overflow under the count threshold; measuring collapses just enough.
@@ -3389,20 +3442,9 @@ const Composer: FC<{
   // Read by both writers that could put sent text back; armed by every path that clears the composer.
   const justSentRef = useRef<SentTextGuard | null>(null);
   const draftKeyRef = useRef<string | null>(null);
-  // True while the @skill picker has a row to pick, so Enter selects it instead of sending.
-  const mentionConsumesEnterRef = useRef(false);
-  const setMentionConsumesEnter = useCallback((consumesEnter: boolean) => {
-    mentionConsumesEnterRef.current = consumesEnter;
-  }, []);
-  // True while the @skill picker is open, so Escape closes it without collapsing the composer.
-  const mentionOpenRef = useRef(false);
-  const setMentionOpen = useCallback((open: boolean) => {
-    mentionOpenRef.current = open;
-  }, []);
   const { inputProps, isComposing, isComposingRef, imeSessionOpenRef } =
     useImeComposerInputHandlers({
       submitOnEnter: true,
-      skipEnterRef: mentionConsumesEnterRef,
       sendShortcut,
       onSubmitKey: submitOnKey,
       justSentRef,
@@ -3544,6 +3586,7 @@ const Composer: FC<{
   // A conversation opening from the URL reads empty until it attaches; it must not get the new-chat floor.
   const threadEmpty = useAuiState(
     ({ thread, threads }) =>
+      !inClawThread &&
       thread.isEmpty &&
       !thread.isLoading &&
       (threadId == null || threads.mainThreadId === threadId),
@@ -3635,11 +3678,20 @@ const Composer: FC<{
   const hasAttachments = useAuiState(
     ({ composer }) => composer.attachments.length > 0,
   );
-  const hasPendingAttachments = useAuiState(({ composer }) =>
+  const failedImageId = useAuiState(({ composer }) =>
+    composer.attachments.find(
+      (attachment) =>
+        attachment.type === "image" &&
+        attachment.status.type === "incomplete" &&
+        attachment.status.reason === "error",
+    )?.id,
+  );
+  const hasRunningAttachments = useAuiState(({ composer }) =>
     composer.attachments.some(
       (attachment) => attachment.status.type === "running",
     ),
   );
+  const hasPendingAttachments = hasRunningAttachments || failedImageId !== undefined;
   const attachmentsAreQueueableText = useAuiState(
     ({ composer }) =>
       composer.attachments.length > 0 &&
@@ -5521,6 +5573,19 @@ const Composer: FC<{
   }, [dismissWaitToast]);
   cancelQueuedSendRef.current = cancelQueuedSend;
 
+  // Cancel before removing a failed photo so a parked prompt cannot go out without it.
+  useEffect(() => {
+    if (!failedImageId) return;
+    const composer = aui.composer();
+    if (!composer.getState().attachments.some((a) => a.id === failedImageId)) {
+      return;
+    }
+    if (pendingSendRef.current || sendAfterDictationRef.current) {
+      cancelQueuedSend();
+    }
+    void composer.attachment({ id: failedImageId }).remove();
+  }, [aui, cancelQueuedSend, failedImageId]);
+
   const enqueueSend = useCallback(
     (
       waitingOn:
@@ -5726,6 +5791,7 @@ const Composer: FC<{
   // Fire the parked send once all waits clear, unless the composer was emptied. A late-dropped
   // image must land first or it attaches to the next draft.
   useEffect(() => {
+    if (hasPendingAttachments) return;
     const liveThreadIsRunning =
       threadIsRunning || aui.thread().getState().isRunning;
     const livePromptQueueActive = Boolean(
@@ -5817,6 +5883,7 @@ const Composer: FC<{
     }
   }, [
     pendingSend,
+    hasPendingAttachments,
     indexingActive,
     threadScopedSettingsPending,
     preStreamRunActive,
@@ -5876,9 +5943,9 @@ const Composer: FC<{
       if (
         event.key === "Escape" &&
         !event.isComposing &&
-        !mentionOpenRef.current &&
-        event.target instanceof Node &&
-        editorRef.current?.contains(event.target)
+        event.target instanceof Element &&
+        editorRef.current?.contains(event.target) &&
+        !event.target.closest(".unsloth-composer-surface")?.querySelector('.unsloth-composer-plus[data-state="open"]')
       ) {
         setIsWritingExpanded(false);
       }
@@ -6078,6 +6145,11 @@ const Composer: FC<{
       );
       submitIntentRef.current = "default";
       pendingFollowUpBehaviorRef.current = behavior;
+      if (clawSubmit) {
+        event.preventDefault();
+        clawSubmit();
+        return;
+      }
       // Later rewrite chunks would refill the cleared composer.
       if (usePromptEnhanceRun.getState().running) {
         event.preventDefault();
@@ -6292,7 +6364,9 @@ const Composer: FC<{
           return;
         }
         clearStoredDraft();
-        setImageToolsEnabled(true);
+        // The edit needs hosted image_generation, which Deep Research withholds: the edit wins.
+        const runtime = useChatRuntimeStore.getState();
+        if (runtime.deepResearchEnabled) runtime.setDeepResearchEnabled(false);
         setPendingImageEditReference({
           threadId: overlay.threadId ?? referenceThreadId,
           openaiImageGenerationCallId: overlay.openaiImageGenerationCallId,
@@ -6352,13 +6426,13 @@ const Composer: FC<{
       promptQueueThreadIds,
       preStreamThreadIds,
       referenceThreadId,
-      setImageToolsEnabled,
       setPendingImageEditReference,
       sendReservedComposer,
       shouldBlockSend,
       steerParkedSend,
       hasPendingQueueStart,
       threadIsRunning,
+      clawSubmit,
     ],
   );
 
@@ -6390,8 +6464,6 @@ const Composer: FC<{
     () => ({ startQueue, stopQueue }),
     [startQueue, stopQueue],
   );
-  // Skills off sends no read_skill, so a mention would load nothing.
-  const [skillsSwitchOn] = useSkillsSwitch();
 
   // The composer renders on every keystroke, since it owns the draft. Nothing in these controls
   // reads the text, so their elements are kept from one render to the next: React skips a subtree
@@ -6422,7 +6494,6 @@ const Composer: FC<{
         <CreateImagePill />
         <BrowserAgentPill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
         <ComputerUsePill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
-        <ImagesToggle />
         <KnowledgeBaseComposerButton side={effectiveMenuSide} />
         {mcpEnabledForChat ? (
           <McpComposerButton side={effectiveMenuSide} />
@@ -6435,6 +6506,7 @@ const Composer: FC<{
   const attachments = useMemo(
     () => (
       <>
+        <ClawReplyChip />
         <ComposerAttachments oneRowInChat={true} />
         <PendingAudioChip />
       </>
@@ -6477,7 +6549,14 @@ const Composer: FC<{
     );
   const audioUploadBusy = audioUpload.busy;
   const rightControls = useMemo(
-    () => (
+    () => inClawThread ? (
+      <ClawComposerActions
+        disabled={rightControlsDisabled}
+        dictationDisabled={dictationEntryDisabled}
+        onSendClick={onRightControlsSend}
+        onDictateClick={onRightControlsDictate}
+      />
+    ) : (
       <ComposerRightControls
         disabled={rightControlsDisabled}
         dictationDisabled={dictationEntryDisabled}
@@ -6496,6 +6575,7 @@ const Composer: FC<{
       />
     ),
     [
+      inClawThread,
       rightControlsDisabled,
       dictationEntryDisabled,
       rightControlsQueueDisabled,
@@ -6555,8 +6635,8 @@ const Composer: FC<{
           className="unsloth-composer-left"
           data-pill-compact={pillCompact}
         >
-          {toolsMenu}
-          {!isDictating ? pills : null}
+          {inClawThread ? <ClawAttachButton /> : toolsMenu}
+          {!isDictating && !inClawThread ? pills : null}
         </div>
         {isDictating ? (
           <ChatDictationBar
@@ -6582,7 +6662,7 @@ const Composer: FC<{
                 placeholder={
                   overlay
                     ? t("chatComposer.imageEditPlaceholder")
-                    : (characterPlaceholder ?? t("chatComposer.placeholder"))
+                    : (characterPlaceholder ?? clawPlaceholder ?? t("chatComposer.placeholder"))
                 }
                 ref={composerSurfaceRef}
                 data-type-to-activate="composer"
@@ -6678,14 +6758,6 @@ const Composer: FC<{
 
   return (
     <PromptQueueContext.Provider value={queueContextValue}>
-    <ComposerPrimitive.Unstable_TriggerPopoverRoot>
-      <SkillMentionPopover
-        // mentions remain available without Code because each one offers read_skill.
-        enabled={supportsTools && skillsSwitchOn}
-        composerRef={editorRef}
-        onConsumesEnterChange={setMentionConsumesEnter}
-        onOpenChange={setMentionOpen}
-      />
     <ComposerPrimitive.Root
       ref={attachComposer}
       // skip find-in-page because it cannot index the textarea and would match toolbar pills.
@@ -6713,6 +6785,7 @@ const Composer: FC<{
       ) : null}
       {isTauri ? (
         <div className="aui-composer-attachment-dropzone unsloth-composer-surface relative z-10">
+          <HolidayComposerFrost snowBand />
           {composerContent}
           {dropOverlay}
         </div>
@@ -6723,12 +6796,12 @@ const Composer: FC<{
           onDragOverCapture={claimPortaledDrop}
           onDropCapture={claimPortaledDrop}
         >
+          <HolidayComposerFrost snowBand />
           {composerContent}
           {dropOverlay}
         </ComposerPrimitive.AttachmentDropzone>
       )}
     </ComposerPrimitive.Root>
-    </ComposerPrimitive.Unstable_TriggerPopoverRoot>
     </PromptQueueContext.Provider>
   );
 };
@@ -7092,45 +7165,6 @@ const CodeToolsToggle: FC = () => {
   );
 };
 
-const ImagesToggle: FC = () => {
-  const t = useT();
-  const modelLoaded = useChatRuntimeStore(
-    (s) => !!s.params.checkpoint && !s.modelLoading,
-  );
-  // The provider's own image_generation, or the image or video model loaded in
-  // Unsloth for a model that calls Unsloth tools. Mirror of
-  // shared-composer's imageDisabled / showImagePill so this composer matches the empty state.
-  const imageToolShown = useChatRuntimeStore(imageToolAvailable);
-  const imageToolsEnabled = useChatRuntimeStore((s) => s.imageToolsEnabled);
-  const setImageToolsEnabled = useChatRuntimeStore(
-    (s) => s.setImageToolsEnabled,
-  );
-  if (!imageToolShown) {
-    return null;
-  }
-  const disabled = !modelLoaded;
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={() => setImageToolsEnabled(!imageToolsEnabled)}
-      className="composer-pill-btn"
-      data-pill-label="Images"
-      data-active={imageToolsEnabled && !disabled ? "true" : "false"}
-      aria-label={
-        imageToolsEnabled
-          ? t("chatComposer.disableImages")
-          : t("chatComposer.enableImages")
-      }
-    >
-      <PillGlyph>
-        <HugeiconsIcon icon={ImageIcon} className="size-3.5" strokeWidth={2} />
-      </PillGlyph>
-      <span>{t("chatComposer.images")}</span>
-    </button>
-  );
-};
-
 const TOOL_STATUS_GLYPHS = {
   approval: ShieldAlertIcon,
   computer: Cursor02Icon,
@@ -7258,11 +7292,89 @@ function usePickComposerAttachment(): () => void {
     );
     openFilePicker(attachmentAccept, (files) => {
       for (const file of files) {
-        void aui.composer().addAttachment(file);
+        // The adapter already reported the failure to the user.
+        void aui.composer().addAttachment(file).catch(() => undefined);
       }
     });
   }, [aui, audioAttachmentsEnabled]);
 }
+
+const ClawAttachButton: FC = () => {
+  const t = useT();
+  const pickAttachment = usePickComposerAttachment();
+  const canAdd = useAuiState(({ composer }) => composer.isEditing);
+  return (
+    <TooltipIconButton
+      tooltip={t("settings.chat.menu.addFiles")}
+      aria-label={t("settings.chat.menu.addFiles")}
+      type="button"
+      variant="ghost"
+      className="size-9 rounded-full text-foreground"
+      disabled={!canAdd}
+      onClick={() => pickAttachment()}
+    >
+      <HugeiconsIcon icon={Attachment01Icon} strokeWidth={2} className="size-5" />
+    </TooltipIconButton>
+  );
+};
+
+const ClawComposerActions: FC<{
+  disabled: boolean;
+  dictationDisabled: boolean;
+  onSendClick: (event: { preventDefault: () => void }) => void;
+  onDictateClick: () => void;
+}> = ({ disabled, dictationDisabled, onSendClick, onDictateClick }) => {
+  const t = useT();
+  const turnActive = useClawTurnActive();
+  const micLabel = t("chatComposer.dictate");
+  return (
+    <div className="aui-composer-action-wrapper flex min-w-0 shrink-0 items-center gap-1.5">
+      <ClawComposerModel />
+      <ComposerPrimitive.If dictation={false}>
+        <TooltipIconButton
+          tooltip={micLabel}
+          aria-label={micLabel}
+          type="button"
+          variant="ghost"
+          className="size-9 rounded-full text-foreground"
+          disabled={dictationDisabled}
+          onClick={onDictateClick}
+        >
+          <MicIcon className="unsloth-dictate-icon size-6" />
+        </TooltipIconButton>
+      </ComposerPrimitive.If>
+      {turnActive ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          className="aui-composer-cancel size-9 rounded-full"
+          aria-label={t("claw.composer.stopTurn")}
+          title={t("claw.composer.stopTurn")}
+          onClick={() => void stopClawTurn()}
+        >
+          <HugeiconsIcon icon={StopIcon} className="composer-glyph-snap size-3.5 fill-current" />
+        </Button>
+      ) : null}
+      <TooltipIconButton
+        tooltip={t("promptQueue.sendLabel")}
+        side="bottom"
+        type="submit"
+        variant="primary"
+        size="icon"
+        disabled={disabled}
+        onClick={(event) => {
+          event.preventDefault();
+          onSendClick(event);
+        }}
+        className="aui-composer-send ml-1.5 size-9 rounded-full"
+        aria-label={t("promptQueue.sendLabel")}
+      >
+        <ArrowUpIcon className="unsloth-send-icon aui-composer-send-icon size-[calc(21px*var(--ui-space-scale,1))] stroke-2" />
+      </TooltipIconButton>
+    </div>
+  );
+};
 
 const LazyCharacterChatPicker = lazy(() =>
   import("@/features/characters/chat/start-picker").then((module) => ({
@@ -7315,11 +7427,7 @@ const ComposerToolsMenu: FC<{
   const supportsBuiltinCodeExecution = useChatRuntimeStore(
     (s) => s.supportsBuiltinCodeExecution,
   );
-  const imageToolShown = useChatRuntimeStore(imageToolAvailable);
-  const imageToolsEnabled = useChatRuntimeStore((s) => s.imageToolsEnabled);
-  const setImageToolsEnabled = useChatRuntimeStore(
-    (s) => s.setImageToolsEnabled,
-  );
+  const [skillsSwitchOn] = useSkillsSwitch();
   const setReasoningEnabled = useChatRuntimeStore((s) => s.setReasoningEnabled);
   const connectionsEnabled = useExternalProvidersStore(
     (s) => s.connectionsEnabled,
@@ -7341,7 +7449,6 @@ const ComposerToolsMenu: FC<{
     modelLoaded && !(supportsTools || supportsBuiltinWebSearch);
   const codeDisabled =
     modelLoaded && !(supportsTools || supportsBuiltinCodeExecution);
-  const imageDisabled = !modelLoaded;
   const mcpDisabled = modelLoaded && !supportsTools;
   const researchDisabled =
     !researchAvailable ||
@@ -7453,22 +7560,28 @@ const ComposerToolsMenu: FC<{
 
   const [plusOpen, setPlusOpen] = useState(false);
   const plusText = useAuiState(({ composer }) => (plusOpen ? composer.text : ""));
+  const setPlusText = (next: string) =>
+    flushResourcesSync(() => aui.composer().setText(next));
   const search = usePlusMenuSearch(
     plusOpen,
     plusText,
-    (next) => aui.composer().setText(next),
+    setPlusText,
     inputRef,
     () => setPlusMenuOpen(false),
+    () => setPlusMenuOpen(true),
   );
   const searchOn = (on: boolean) => search.query !== "" || !on;
   // Outside the panel, so the MCP and Skills dialogs survive it closing.
   const mcpMenu = useMcpMenu({ watch: false, openDialog: afterPlusPanelCloses });
+  const connectorsShown = !mcpDisabled;
   const [skillsDialogOpen, setSkillsDialogOpen] = useState(false);
+  const [skillsDialogNew, setSkillsDialogNew] = useState(false);
   const setPlusMenuOpen = (open: boolean) => {
     setPlusOpen(open);
     if (open) {
       finishPlusMenuHint();
       void refreshRecentPrompts();
+      if (connectorsShown) void mcpMenu.refresh();
     } else {
       search.reset();
     }
@@ -7653,7 +7766,7 @@ const ComposerToolsMenu: FC<{
           {recentPrompts.map((p) => (
             <DropdownMenuItem
               key={`prompt:${p.id}`}
-              onSelect={() => insertSavedPrompt(inputRef.current, p.text, (next) => aui.composer().setText(next))}
+              onSelect={() => insertSavedPrompt(inputRef.current, p.text, setPlusText)}
             >
               <span className="truncate">{p.name}</span>
             </DropdownMenuItem>
@@ -7787,32 +7900,6 @@ const ComposerToolsMenu: FC<{
     !query || matchesPlusQuery(key, query, searchLabel(key));
   const headingLabels = plusHeadingLabels;
   const contextualRows: Record<string, { on: boolean; node: ReactNode }> = {
-    images: {
-      on: imageToolShown,
-      node: (
-          <DropdownMenuItem
-            disabled={imageDisabled}
-            className={
-              imageToolsEnabled && !imageDisabled
-                ? "text-primary font-medium"
-                : undefined
-            }
-            onSelect={() => setImageToolsEnabled(searchOn(imageToolsEnabled))}
-          >
-            <HugeiconsIcon icon={ImageIcon} strokeWidth={2} />
-            <PlusItemText
-              label={t("chatComposer.images")}
-              description={
-                imageDisabled
-                  ? t("composerModelPicker.foot.loadFirst")
-                  : imageToolsEnabled
-                    ? plusOffText("Images")
-                    : PLUS_ITEM_DESCRIPTIONS.images
-              }
-            />
-          </DropdownMenuItem>
-      ),
-    },
     permissions: { on: isDictating, node: <BypassPermissionsMenuItem /> },
   };
   const panelNodes: Partial<Record<PlusMenuItemId, ReactNode>> = {
@@ -7896,19 +7983,46 @@ const ComposerToolsMenu: FC<{
         </DropdownMenuItem>
     ),
   };
+  // Search reaches a section's rows even when its pin hides it.
+  const sectionShown = (key: string) =>
+    (!!query || plusPins[key as PlusMenuItemId] !== false) &&
+    (key === "connectedApps" ? connectors != null : skillMatches.length > 0 || addSkillShown);
   const rowShown = (key: string) =>
+    PLUS_MENU_SECTIONS.has(key) ? sectionShown(key) :
     key in contextualRows
       ? contextualRows[key].on && shows(key)
       : plusPins[key as PlusMenuItemId] !== false &&
         panelNodes[key as PlusMenuItemId] != null &&
         shows(key);
+  const connectors =
+    connectorsShown ? mcpMenu.renderConnectors(query, () => setPlusMenuOpen(false)) : null;
+  const { matches: skillMatches, pending: skillsPending } = usePlusSkillMatches(
+    query,
+    // Like the tool pills: unknown until a model loads, so list skills rather than nothing.
+    skillsSwitchOn && (supportsTools || !modelLoaded),
+    supportsTools || !modelLoaded,
+  );
+  const addSkillShown = matchesPlusQuery("addSkill", query, t("chatComposer.addSkill"));
   const groups = plusMenuGroups(plusOrder, { projectsLast: !isNewChat })
     .map((group) => ({
       heading: group.heading,
       rows: group.items.flatMap((id) => (id === "tools" ? [id, ...Object.keys(contextualRows)] : [id])).filter(rowShown),
     }))
     .filter((group) => group.rows.length > 0);
-  const noResults = !!query && groups.length === 0;
+  const sectionNode = (key: string) =>
+    key === "connectedApps" ? (
+      connectors
+    ) : (
+      <>
+        {query ? null : <PlusMenuSection>{t("skills.title")}</PlusMenuSection>}
+        <PlusSkillRows skills={skillMatches} inputRef={inputRef} setText={setPlusText} />
+        {addSkillShown ? (
+          <PlusAddSkillRow onAdd={() => afterPlusPanelCloses(() => { setSkillsDialogNew(true); setSkillsDialogOpen(true); })} />
+        ) : null}
+      </>
+    );
+  const noResults = !!query && groups.length === 0 && skillMatches.length === 0 && !skillsPending && !imagePickerOpen && !connectors && !addSkillShown;
+  usePlusCloseOnNoResults(noResults, () => setPlusMenuOpen(false));
   const flatMenu = !groups[0]?.heading;
   return (
     <>
@@ -7934,6 +8048,7 @@ const ComposerToolsMenu: FC<{
           type="button"
           aria-label={t("chatComposer.toolsAndAttachments")}
           data-tooltip-side="top"
+          data-tooltip-kbd="@"
           title={plusOpen || hintShown ? undefined : t("chatComposer.addFilesAndMore")}
           ref={plusRef}
           className="unsloth-composer-plus"
@@ -7957,8 +8072,10 @@ const ComposerToolsMenu: FC<{
             : undefined
         }
         className="unsloth-plus-menu composer-plus-menu w-[calc(420px*var(--ui-space-scale,1))]"
+        outside={imagePickerOpen ? null : <PlusMenuSettingsButton />}
         ref={search.contentRef}
-        data-plus-flat={flatMenu && !query ? "" : undefined}
+        data-plus-flat={flatMenu || query ? "" : undefined}
+        data-plus-quiet={noResults ? "" : undefined}
                 data-plus-plain={plusDescriptions ? undefined : ""}
         onKeyDown={search.onKeyDown}
         {...search.contentProps}
@@ -7974,19 +8091,30 @@ const ComposerToolsMenu: FC<{
       >
         {imagePickerOpen ? <CreateImageModelPicker onClose={() => setPlusMenuOpen(false)} /> : (
         <PlusMenuQueryContext.Provider value={query}>
-        {noResults ? <PlusMenuNoResults query={query} /> : null}
-        {groups.map((group, index) => (
-          <Fragment key={group.heading ?? `top-${index}`}>
-            {query || !group.heading ? null : (
-              <PlusMenuSection>{plusHeadingLabel(group.heading, headingLabels)}</PlusMenuSection>
-            )}
-            {group.rows.map((key) => (
-              <Fragment key={key}>
-                {key in contextualRows ? contextualRows[key].node : panelNodes[key as PlusMenuItemId]}
-              </Fragment>
-            ))}
-          </Fragment>
-        ))}
+        {groups.map((group, index) => {
+          const segments = plusRowSegments(group.rows);
+          const headingAt = segments.findIndex((segment) => !segment.section);
+          return (
+            <Fragment key={group.heading ?? `top-${index}`}>
+              {segments.map((segment, at) =>
+                segment.section ? (
+                  <PlusMenuGroup key={segment.keys[0]}>{sectionNode(segment.keys[0])}</PlusMenuGroup>
+                ) : (
+                  <PlusMenuGroup key={`rows-${at}`}>
+                    {query || !group.heading || at !== headingAt ? null : (
+                      <PlusMenuSection>{plusHeadingLabel(group.heading, headingLabels)}</PlusMenuSection>
+                    )}
+                    {segment.keys.map((key) => (
+                      <Fragment key={key}>
+                        {key in contextualRows ? contextualRows[key].node : panelNodes[key as PlusMenuItemId]}
+                      </Fragment>
+                    ))}
+                  </PlusMenuGroup>
+                ),
+              )}
+            </Fragment>
+          );
+        })}
         </PlusMenuQueryContext.Provider>
         )}
         {imagePickerOpen ? null : <PlusMenuFooter />}
@@ -7997,7 +8125,14 @@ const ComposerToolsMenu: FC<{
         onOpenChange={setNewProjectOpen}
       />
       {mcpMenu.dialogs}
-      <ChatSkillsDialog open={skillsDialogOpen} onOpenChange={setSkillsDialogOpen} />
+      <ChatSkillsDialog
+        open={skillsDialogOpen}
+        onOpenChange={(open) => {
+          setSkillsDialogOpen(open);
+          if (!open) setSkillsDialogNew(false);
+        }}
+        startNew={skillsDialogNew}
+      />
     </>
   );
 };
@@ -8009,10 +8144,28 @@ const PromptQueueStack: FC<{ queueThreadIds: string[] }> = ({
     findPromptQueueEntry(s, queueThreadIds),
   );
   const items = usePromptQueueUI((s) => s.items);
+  const clawQueue = useClawPromptQueue();
   const visibleItems = queueEntry
     ? items.filter((item) => item.runId === queueEntry.runId)
     : [];
 
+  if (clawQueue) {
+    if (clawQueue.items.length === 0) return null;
+    return (
+      <PromptQueueList
+        key={clawQueue.entry.runId}
+        entry={clawQueue.entry}
+        items={clawQueue.items}
+        onEdit={() => false}
+        onRemove={clawQueue.remove}
+        onMove={() => false}
+        onSteer={() => false}
+        onResume={() => undefined}
+        remote={true}
+        itemIcon={clawQueue.itemIcon}
+      />
+    );
+  }
   if (!queueEntry || visibleItems.length === 0) return null;
 
   return (
@@ -8370,9 +8523,12 @@ const MessageError: FC = () => {
 };
 
 const GeneratingIndicator: FC = () => {
+  const clawReplyDue = useClawReplyDue();
   const show = useAuiState(
-    ({ message }) =>
-      message.content.length === 0 && message.status?.type === "running",
+    ({ message, thread }) =>
+      message.content.every((part) => part.type === "text" && part.text === "") &&
+      (message.status?.type === "running" ||
+        (clawReplyDue && message.role === "assistant" && thread.messages.at(-1)?.id === message.id)),
   );
   if (!show) {
     return null;
@@ -8805,25 +8961,28 @@ const ToolGroupThenCompaction = memo<
 });
 ToolGroupThenCompaction.displayName = "ToolGroupThenCompaction";
 
-const WebSearchToolUIConfirmable = withToolConfirmation(WebSearchToolUI);
+const withToolCard = (component: ToolCallMessagePartComponent) =>
+  withToolConfirmation((props) => <ToolPartWithFullResult Component={component} props={props} />);
+
+const WebSearchToolUIConfirmable = withToolCard(WebSearchToolUI);
 const KnowledgeBaseToolUIConfirmable =
-  withToolConfirmation(KnowledgeBaseToolUI);
-const PythonToolUIConfirmable = withToolConfirmation(PythonToolUI);
-const TerminalToolUIConfirmable = withToolConfirmation(TerminalToolUI);
+  withToolCard(KnowledgeBaseToolUI);
+const PythonToolUIConfirmable = withToolCard(PythonToolUI);
+const TerminalToolUIConfirmable = withToolCard(TerminalToolUI);
 const CodeExecutionToolUIConfirmable =
-  withToolConfirmation(CodeExecutionToolUI);
-const ImageGenerationToolUIConfirmable = withToolConfirmation(
+  withToolCard(CodeExecutionToolUI);
+const ImageGenerationToolUIConfirmable = withToolCard(
   ImageGenerationToolUI,
 );
-const VideoGenerationToolUIConfirmable = withToolConfirmation(
+const VideoGenerationToolUIConfirmable = withToolCard(
   VideoGenerationToolUI,
 );
-const RenderHtmlToolUIConfirmable = withToolConfirmation(RenderHtmlToolUI);
+const RenderHtmlToolUIConfirmable = withToolCard(RenderHtmlToolUI);
 // Read at render time, not module scope: the skill modules reach the chat barrel.
-const ReadSkillToolUIConfirmable = withToolConfirmation((props) => (
+const ReadSkillToolUIConfirmable = withToolCard((props) => (
   <ReadSkillToolUI {...props} />
 ));
-const ToolFallbackConfirmable = withToolConfirmation(ToolFallback);
+const ToolFallbackConfirmable = withToolCard(ToolFallback);
 
 function AssistantImagePart() {
   const { part } = useAui();
@@ -8850,7 +9009,7 @@ const ASSISTANT_PART_COMPONENTS = {
       web_search: WebSearchToolUIConfirmable,
       search_knowledge_base: KnowledgeBaseToolUIConfirmable,
       read_skill: ReadSkillToolUIConfirmable,
-      update_memory: withToolConfirmation(MemoryToolUI),
+      update_memory: withToolCard(MemoryToolUI),
       studio_load_skill: ReadSkillToolUIConfirmable,
       python: PythonToolUIConfirmable,
       terminal: TerminalToolUIConfirmable,
@@ -8908,6 +9067,7 @@ const AssistantMessage: FC = () => {
   const t = useT();
   const aui = useAui();
   const focusReveal = useActionBarFocusReveal();
+  const inClawThread = useInClawThread();
   const replyRef = focusReveal.ref;
   useEffect(() => {
     if (replyRef.current) return observeReplyPaint(replyRef.current);
@@ -9035,6 +9195,7 @@ const AssistantMessage: FC = () => {
           </div>
         ) : (
           <>
+            <ClawDeliveryHeader />
             <FloatingResponseModelBadge />
             {researchRunId ? (
               <ResearchMessage />
@@ -9051,6 +9212,7 @@ const AssistantMessage: FC = () => {
                   />
                 </PartsWithRoundTail>
                 <SourcesGroup />
+                <ClawSentFiles />
                 <MessageHtmlArtifacts />
                 <ContinueMessageBar />
               </>
@@ -9066,7 +9228,7 @@ const AssistantMessage: FC = () => {
         {/* Match the row height so wrapping live text cannot move the picker. */}
         <BranchPicker className="mr-0.5 h-8" />
         <LiveGenerationLine />
-        <AssistantActionBar />
+        {inClawThread ? <ClawAssistantActionBar /> : <AssistantActionBar />}
       </div>
       </WindowedMessageBody>
       </CharacterReplyFrame>
@@ -9531,6 +9693,9 @@ async function exportMessageMarkdown(content: string): Promise<void> {
     }
   }
 }
+const ASSISTANT_ACTION_BAR =
+  "aui-assistant-action-bar-root col-start-3 row-start-2 flex min-w-0 flex-wrap items-center gap-1 text-chat-icon-fg [&_button:not([data-slot=message-timing-trigger])]:size-8 [&_button]:!rounded-full [&_button:hover]:bg-chat-icon-bg-hover [&_button:hover]:text-chat-icon-fg-hover";
+
 const AssistantActionBar: FC = () => {
   const t = useT();
   const aui = useAui();
@@ -9542,7 +9707,6 @@ const AssistantActionBar: FC = () => {
   const researchActive = useThreadResearchActive();
   const activeProjectId = useChatRuntimeStore((s) => s.activeProjectId);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const ttsEnabled = useVoiceSettingsStore((s) => s.ttsEnabled);
   // On by default; off moves Edit response into the More menu.
   const inlineEdit = useChatPreferencesStore((s) => s.showInlineEditResponse);
   // hideWhenRunning is thread-level; keep the bar while speaking, it holds the only Stop control.
@@ -9565,7 +9729,7 @@ const AssistantActionBar: FC = () => {
         // Autohide drops each bar's ~8 tooltip subscriptions; "not-last" keeps the newest reply's bar
         // tabbable, useActionBarFocusReveal remounts others on focus, "never" while speaking.
         autohide={speaking ? "never" : "not-last"}
-        className="aui-assistant-action-bar-root col-start-3 row-start-2 flex min-w-0 flex-wrap items-center gap-1 text-chat-icon-fg [&_button:not([data-slot=message-timing-trigger])]:size-8 [&_button]:!rounded-full [&_button:hover]:bg-chat-icon-bg-hover [&_button:hover]:text-chat-icon-fg-hover"
+        className={ASSISTANT_ACTION_BAR}
       >
         <CopyButton />
         {inlineEdit && <EditAssistantMessageButton />}
@@ -9576,27 +9740,7 @@ const AssistantActionBar: FC = () => {
             </ActionBarPrimitive.Reload>
           )
         )}
-        {ttsEnabled && (
-          <MessagePrimitive.If speaking={false}>
-            <ActionBarPrimitive.Speak asChild={true}>
-              <TooltipIconButton tooltip={t("messageActions.readAloud")} aria-label={t("messageActions.readAloud")}>
-                <HugeiconsIcon icon={ReadAloudIcon} strokeWidth={1.75} className="size-icon" />
-              </TooltipIconButton>
-            </ActionBarPrimitive.Speak>
-          </MessagePrimitive.If>
-        )}
-        {/* Not gated on ttsEnabled: disabling it mid-read must not remove the only stop control. */}
-        <MessagePrimitive.If speaking={true}>
-          <ActionBarPrimitive.StopSpeaking asChild={true}>
-            <TooltipIconButton
-              tooltip={t("messageActions.stopReading")}
-              aria-label={t("messageActions.stopReading")}
-              className="text-destructive"
-            >
-              <HugeiconsIcon icon={VolumeMute02Icon} strokeWidth={1.75} className="size-icon" />
-            </TooltipIconButton>
-          </ActionBarPrimitive.StopSpeaking>
-        </MessagePrimitive.If>
+        <SpeechButtons />
         <ForkCountBadge />
         <ForkMessageButton />
         <DeleteMessageButton />
@@ -9701,6 +9845,52 @@ const AssistantActionBar: FC = () => {
   );
 };
 
+const ClawAssistantActionBar: FC = () => {
+  const speaking = useAuiState(({ message }) => message.speech != null);
+  return (
+    <ActionBarPrimitive.Root
+      hideWhenRunning={!speaking}
+      autohide={speaking ? "never" : "not-last"}
+      className={ASSISTANT_ACTION_BAR}
+    >
+      <CopyButton />
+      <ClawReplyButton />
+      <SpeechButtons />
+      <MessageTiming side="top" className="h-8 px-2" />
+    </ActionBarPrimitive.Root>
+  );
+};
+
+const SpeechButtons: FC = () => {
+  const t = useT();
+  const ttsEnabled = useVoiceSettingsStore((s) => s.ttsEnabled);
+  return (
+    <>
+      {ttsEnabled && (
+        <MessagePrimitive.If speaking={false}>
+          <ActionBarPrimitive.Speak asChild={true}>
+            <TooltipIconButton tooltip={t("messageActions.readAloud")} aria-label={t("messageActions.readAloud")}>
+              <HugeiconsIcon icon={ReadAloudIcon} strokeWidth={1.75} className="size-icon" />
+            </TooltipIconButton>
+          </ActionBarPrimitive.Speak>
+        </MessagePrimitive.If>
+      )}
+      {/* Not gated on ttsEnabled: disabling it mid-read must not remove the only stop control. */}
+      <MessagePrimitive.If speaking={true}>
+        <ActionBarPrimitive.StopSpeaking asChild={true}>
+          <TooltipIconButton
+            tooltip={t("messageActions.stopReading")}
+            aria-label={t("messageActions.stopReading")}
+            className="text-destructive"
+          >
+            <HugeiconsIcon icon={VolumeMute02Icon} strokeWidth={1.75} className="size-icon" />
+          </TooltipIconButton>
+        </ActionBarPrimitive.StopSpeaking>
+      </MessagePrimitive.If>
+    </>
+  );
+};
+
 // A character reply shows the model in its name line instead.
 const FloatingResponseModelBadge: FC = () =>
   useInCharacterReply() ? null : (
@@ -9777,6 +9967,69 @@ const UserMessageMedia: FC<{ align: SentMessageAlign }> = ({ align }) => (
   </>
 );
 
+/** Pending copy of the claw's turn, built like the real messages so the swap moves nothing. */
+const ClawAnsweringTurn: FC = () => {
+  const t = useT();
+  const answering = useClawAnswering();
+  const scrollToBottom = useScrollThreadToBottom();
+  const sends = answering?.sends ?? [];
+  const ids = sends.flatMap((send) => (send.inboundId ? [send.inboundId] : []));
+  const shown = useAuiState(({ thread }) => {
+    if (ids.length === 0) return "";
+    const recent = thread.messages.slice(-40);
+    return ids.filter((id) => recent.some((message) => message.id === id)).join(" ");
+  });
+  const lastRole = useAuiState(({ thread }) => thread.messages.at(-1)?.role ?? null);
+  const visible = sends.filter((send) => !send.inboundId || !shown.split(" ").includes(send.inboundId));
+  const newest = visible.at(-1)?.clientId;
+  useLayoutEffect(() => {
+    if (newest) scrollToBottom("auto");
+  }, [newest, scrollToBottom]);
+  for (const send of visible) if (send.inboundId) shownPrompts.add(send.inboundId);
+  const replyDue =
+    visible.length > 0 || Boolean((answering?.turnHere || sends.length > 0) && lastRole === "user");
+  if (!answering || !replyDue) return null;
+  return (
+    <>
+      {visible.map((send) => (
+        <div
+          key={send.clientId}
+          className="aui-user-message-root mx-auto flex w-full max-w-(--thread-content-max-width) flex-col items-end gap-y-2 pt-6 pb-4 text-ui-15p5 [font-weight:410] tracking-[0.01em] dark:tracking-[0.02em]"
+          data-claw-answering=""
+        >
+          <div className="aui-user-message-content-wrapper flex w-full min-w-0 flex-col items-end">
+            <div className="flex w-full min-w-0 items-center justify-end gap-1.5">
+              <div
+                dir="auto"
+                className="aui-user-message-content wrap-break-word w-fit max-w-[80%] whitespace-pre-wrap rounded-xl bg-[#f5f5f5] px-4 py-2.5 text-[#0f1114] dark:bg-card dark:text-foreground"
+              >
+                <p>
+                  {send.text ||
+                    (send.files === 1
+                      ? t("claw.queue.filesOne")
+                      : t("claw.queue.files", { count: send.files }))}
+                </p>
+              </div>
+            </div>
+            <UserMessageFooter />
+          </div>
+          <span className="aui-user-reveal-sentinel" aria-hidden={true} />
+        </div>
+      ))}
+      <div
+        className="aui-assistant-message-root relative mx-auto min-w-0 w-full max-w-(--thread-content-max-width) pt-0.5 pb-4 text-ui-15p5 [font-weight:410] tracking-[0.01em] dark:tracking-[0.02em]"
+        data-claw-preparing=""
+      >
+        <div className="aui-assistant-message-content wrap-break-word min-w-0 text-[#0f1114] dark:text-foreground leading-relaxed">
+          <GeneratingStatus />
+        </div>
+        <div className="aui-assistant-message-footer mt-1.5 -ml-[var(--icon-btn-inset)] flex min-h-8 min-w-0 flex-wrap items-center gap-y-1" />
+        <span className="aui-assistant-reveal-sentinel" aria-hidden={true} />
+      </div>
+    </>
+  );
+};
+
 const UserMessage: FC = () => {
   const t = useT();
   const focusReveal = useActionBarFocusReveal();
@@ -9812,12 +10065,18 @@ const UserMessage: FC = () => {
       ) : (
         <WindowedMessageBody>
           <UserMessageMedia align="end" />
+          <ClawMessageFiles />
           <div className="aui-user-message-content-wrapper flex w-full min-w-0 flex-col items-end">
             {hasContent ? (
-              <div
-                dir="auto"
-                className="aui-user-message-content wrap-break-word [&_p]:whitespace-pre-wrap! w-fit max-w-[80%] rounded-xl bg-[#f5f5f5] px-4 py-2.5 text-[#0f1114] dark:text-foreground dark:bg-card">
-                <MessagePrimitive.Parts />
+              <div className="flex w-full min-w-0 items-center justify-end gap-1.5">
+                <ClawChannelBadge />
+                <ClawUserBubble>
+                  <div
+                    dir="auto"
+                    className="aui-user-message-content wrap-break-word [&_p]:whitespace-pre-wrap! w-fit max-w-[80%] rounded-xl bg-[#f5f5f5] px-4 py-2.5 text-[#0f1114] dark:text-foreground dark:bg-card">
+                    <MessagePrimitive.Parts />
+                  </div>
+                </ClawUserBubble>
               </div>
             ) : null}
             <UserMessageFooter>
@@ -9872,6 +10131,14 @@ const UserActionBar: FC<{ showTime?: boolean }> = ({ showTime }) => {
   const t = useT();
   const ownsResearchMessage = useOwnsResearchMessage();
   const researchActive = useThreadResearchActive();
+  const inClawThread = useInClawThread();
+  if (inClawThread) {
+    return (
+      <UserMessageActionBar showTime={showTime}>
+        <CopyButton />
+      </UserMessageActionBar>
+    );
+  }
   return (
     <UserMessageActionBar showTime={showTime}>
       <CopyButton />
@@ -10048,6 +10315,8 @@ const BranchPicker: FC<BranchPickerPrimitive.Root.Props> = ({
   ...rest
 }) => {
   const t = useT();
+  const inClawThread = useInClawThread();
+  if (inClawThread) return null;
   return (
     <BranchPickerPrimitive.Root
       hideWhenSingleBranch={true}

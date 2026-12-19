@@ -16,6 +16,7 @@ import {
   AiTranslateIcon,
   MaskTheater02Icon,
   ActivityIcon,
+  CrabIcon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ProjectIcon } from "@/lib/project-icon";
@@ -33,6 +34,7 @@ import {
 } from "../stores/appearance-custom-store";
 import { useChatProjects } from "@/features/chat";
 import { useSidebarOrganizationStore } from "@/features/chat";
+import { HolidayNavSettingsRow } from "@/features/holiday";
 
 const ITEM_META: Record<
   SidebarNavItemPref["id"],
@@ -53,6 +55,7 @@ const ITEM_META: Record<
   characters: { icon: MaskTheater02Icon, labelKey: "shell.navigation.characters" },
   assistants: { icon: AssistantIcon, labelKey: "shell.navigation.assistants" },
   monitor: { icon: ActivityIcon, labelKey: "shell.navigation.monitor" },
+  claw: { icon: CrabIcon, labelKey: "shell.navigation.claw" },
 };
 
 function FixedRow({ icon, label }: { icon: IconSvgElement; label: string }) {
@@ -178,6 +181,7 @@ export function SidebarNavCustomizer() {
           />
         ))}
       </Reorder.Group>
+      <HolidayNavSettingsRow />
       {unpinnedCount > 1 && (
         <>
           <div className="mx-2 my-1 border-t border-border/70" />

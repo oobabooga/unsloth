@@ -12,6 +12,7 @@ import {
   classifiedAttachmentFile,
   needsAttachmentTrackInspection,
 } from "@/lib/video-utils";
+import { setThreadOpenReader, takeThreadOpen } from "@/lib/thread-open-prefetch";
 import {
   AssistantRuntimeProvider,
   type Attachment,
@@ -46,6 +47,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { useBrowserAgentStore } from "@/features/browser/agent/agent-store";
+import { ClawAwareAttachmentAdapter, isShownClawThread } from "@/features/claw";
 import { browserAgentToolsForTurn } from "@/features/browser/agent/tools";
 import { StudioDictationAdapter } from "./adapters/studio-dictation-adapter";
 import { StudioSpeechSynthesisAdapter } from "./adapters/studio-speech-synthesis-adapter";
@@ -56,12 +58,13 @@ import {
   hasUncountableChatVideo,
   messagesContainImage,
   resolveProjectId,
+  mcpServerScope,
 } from "./api/chat-adapter";
 import {
   CHAT_HISTORY_UPDATED_EVENT,
   confirmedChatMessageIds,
+  getChatMessage,
   getChatProject,
-  streamChatCompletions,
   uploadChatAttachmentOriginal,
 } from "./api/chat-api";
 import { forgetThreadReads } from "./api/thread-read-cache";
@@ -70,11 +73,17 @@ import {
   selectCodeToolNames,
   selectedToolsRunInStudio as selectToolsRunInStudio,
 } from "./api/code-tool-placement";
-import { getResearchThreadState } from "./api/research-api";
+import {
+  cancelResearchRun,
+  createResearchRun,
+  getResearchThreadState,
+  isPermanentResearchError,
+} from "./api/research-api";
 import {
   cancelChatGenerationRun,
   type ChatGenerationRun,
   getActiveChatGenerationRuns,
+  ChatGenerationApiError,
   ChatGenerationStalledError,
   followChatGenerationRun,
   isTerminalChatGenerationRun,
@@ -126,6 +135,7 @@ import {
   convertedImageType,
   getChatImageSizeError,
   normalizeChatImage,
+  readChatImageDataURL,
 } from "./image-normalize";
 import { chatModelLoaded } from "./lib/chat-model-loaded";
 import {
@@ -156,7 +166,10 @@ import {
   releaseHeldThreadScopedEdits,
   useChatRuntimeStore,
 } from "./stores/chat-runtime-store";
+import { useCreateImageStore } from "./stores/create-image-store";
 import {
+  ensureResearchRunFollowed,
+  watchResearchRun,
   ingestResearchUpdate,
   useResearchRunStore,
 } from "./stores/research-run-store";
@@ -195,6 +208,7 @@ import {
   markServerActiveGenerationRunsUnknown,
   forgetServerActiveGenerationRun,
   syncServerActiveGenerationRuns,
+  confirmLiveRuns,
   recoveredContentToImport,
   recoveredReasoningSummaryMetadata,
   recoveredGenerationFinalMetadata,
@@ -276,11 +290,10 @@ import {
 } from "./utils/chat-thread-tombstones";
 import {
   answeringCheckpoint,
-  buildTitleRequest,
   fallbackTitleFromUserText,
-  requestTitle,
   titleCheckpoint,
 } from "./utils/chat-title";
+import { generateTitleWithModel } from "./utils/generate-title";
 import { syncExportedRepositoryToBackend } from "./utils/delete-thread-message";
 import { getImageInputUnavailableReason } from "./utils/image-input-support";
 import {
@@ -308,6 +321,7 @@ import {
   currentContextUsageSettingsKey,
   refreshContextUsage,
   setActiveBranchReader,
+  setContextUsageCountedElsewhere,
 } from "./utils/refresh-context-usage";
 import {
   RUN_CHECKPOINT_INTERVAL_MS,
@@ -317,6 +331,17 @@ import {
 import { isAssistantLocalThreadId } from "./utils/thread-ids";
 import { sanitizeThreadScopedSettings } from "./utils/thread-scoped-settings";
 import { VideoAttachmentAdapter } from "./video-attachment-adapter";
+
+setContextUsageCountedElsewhere(isShownClawThread);
+
+function readThreadOpening(threadId: string) {
+  return loadGenerationOverlaySnapshot(
+    threadId,
+    getActiveChatGenerationRuns,
+    (id) => listStoredChatMessages(id, { view: "display" }),
+  );
+}
+setThreadOpenReader(readThreadOpening);
 
 const pendingHistoryAppendByMessageId = new Map<string, Promise<void>>();
 const unsettledHistoryAppendIds = new Set<string>();
@@ -446,7 +471,8 @@ async function mcpToolOnlyEnabled(): Promise<boolean | null> {
       listMcpServers(),
       projectId ? getChatProject(projectId) : null,
     ]);
-    return mcpImageMappingsEnabled(projectMcpServers(servers, project?.mcpServerIds));
+    const selected = mcpServerScope(state.activeThreadId, state.mcpChatServerIds).mcp_server_ids;
+    return mcpImageMappingsEnabled(projectMcpServers(projectMcpServers(servers, selected), project?.mcpServerIds));
   } catch {
     return null;
   }
@@ -454,7 +480,10 @@ async function mcpToolOnlyEnabled(): Promise<boolean | null> {
 
 class VisionImageAdapter implements AttachmentAdapter {
   accept = CHAT_IMAGE_ACCEPT;
-  private readonly converted = new Map<string, Promise<File | null>>();
+  private readonly prepared = new Map<
+    string,
+    Promise<{ file: File; image: string } | null>
+  >();
   private readonly toolOnlyIds = new Set<string>();
 
   async *add({
@@ -543,49 +572,50 @@ class VisionImageAdapter implements AttachmentAdapter {
       status: { type: "requires-action", reason: "composer-send" },
     } satisfies PendingAttachment & { mcpToolOnly?: boolean };
     if (mcpToolOnly) this.toolOnlyIds.add(attachment.id);
-    if (convertedImageType(picked) === null) {
-      yield attachment;
-      return;
-    }
+    // The composer clears the draft before awaiting send(), so read the photo now.
+    const prepared = normalizeChatImage(picked).then(async (file) => {
+      if (mcpToolOnly && file.size > 10 * 1024 * 1024) {
+        throw new Error("The converted image is over the 10 MB limit for MCP tools.");
+      }
+      return { file, image: await readChatImageDataURL(file) };
+    });
+    // A draft switch can close the generator at the first yield, before the await below.
+    this.prepared.set(attachment.id, prepared.catch(() => null));
     yield {
       ...attachment,
       status: { type: "running", reason: "uploading", progress: 0 },
     };
-    const conversion = normalizeChatImage(picked);
-    this.converted.set(
-      attachment.id,
-      conversion.catch(() => null),
-    );
-    let file: File;
     try {
-      file = await conversion;
+      const { file } = await prepared;
+      // Removed or sent while reading: yielding again would restore the chip.
+      if (!this.prepared.has(attachment.id)) return;
+      yield { ...attachment, name: file.name, contentType: file.type, file };
     } catch (error) {
-      if (!this.converted.has(attachment.id)) {
-        return;
-      }
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (!this.prepared.delete(attachment.id)) return;
       this.toolOnlyIds.delete(attachment.id);
+      toast.error(error instanceof Error ? error.message : String(error));
       throw error;
     }
-    if (mcpToolOnly && file.size > 10 * 1024 * 1024) {
-      const reason =
-        "The converted image is over the 10 MB limit for MCP tools.";
-      this.toolOnlyIds.delete(attachment.id);
-      toast.error(reason);
-      throw new Error(reason);
-    }
-    // Removed while converting: yielding again would put it back.
-    if (!this.converted.has(attachment.id)) {
-      return;
-    }
-    yield { ...attachment, name: file.name, contentType: file.type, file };
   }
 
   async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
-    const conversion = this.converted.get(attachment.id);
-    this.converted.delete(attachment.id);
+    const prepared = this.prepared.get(attachment.id);
+    this.prepared.delete(attachment.id);
     this.toolOnlyIds.delete(attachment.id);
-    const file = conversion ? await conversion : attachment.file;
+    const result = await prepared;
+    if (!result) {
+      // The composer already cleared the draft; throwing here would lose the text too.
+      toast.error(`Could not read ${attachment.name}. The message was sent without it.`);
+      return {
+        id: attachment.id,
+        type: "image",
+        name: attachment.name,
+        contentType: attachment.contentType,
+        content: [],
+        status: { type: "complete" },
+      };
+    }
+    const { file, image } = result;
     const current = await mcpToolOnlyEnabled();
     if (current !== isMcpToolOnly(attachment)) {
       const reason =
@@ -601,33 +631,16 @@ class VisionImageAdapter implements AttachmentAdapter {
       id: attachment.id,
       type: "image",
       ...toolOnly,
-      name: file?.name ?? attachment.name,
-      contentType: file?.type ?? attachment.contentType,
-      content: file
-        ? [
-            {
-              type: "image",
-              image: await this.fileToBase64DataURL(file),
-              ...toolOnly,
-            },
-          ]
-        : [],
+      name: file.name,
+      contentType: file.type,
+      content: [{ type: "image", image, ...toolOnly }],
       status: { type: "complete" },
     };
   }
 
   async remove(attachment: { id: string }): Promise<void> {
-    this.converted.delete(attachment.id);
+    this.prepared.delete(attachment.id);
     this.toolOnlyIds.delete(attachment.id);
-  }
-
-  private async fileToBase64DataURL(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(new Error("Failed to read image file"));
-      reader.readAsDataURL(file);
-    });
   }
 }
 
@@ -1262,8 +1275,8 @@ export function selectedToolsRunInStudio(
   state: Parameters<typeof codeToolsOn>[0] &
     Pick<
       ReturnType<typeof useChatRuntimeStore.getState>,
-      "toolsEnabled" | "deepResearchEnabled"
-    > = useChatRuntimeStore.getState(),
+      "toolsEnabled" | "deepResearchEnabled" | "mcpEnabledForChat"
+    > & { enabledMcpServers: number },
 ): boolean {
   const external = parseExternalModelId(state.params.checkpoint);
   const provider = external
@@ -1273,6 +1286,8 @@ export function selectedToolsRunInStudio(
     : undefined;
   return selectToolsRunInStudio({
     toolsEnabled: state.toolsEnabled,
+    mcpEnabledForChat: state.mcpEnabledForChat,
+    enabledMcpServers: state.enabledMcpServers,
     codeToolsEnabled: codeToolsOn(state),
     deepResearchEnabled: state.deepResearchEnabled,
     external: Boolean(external),
@@ -1396,12 +1411,6 @@ class ToolOnlyAttachmentAdapter implements AttachmentAdapter {
   }
 }
 
-function clip(input: string, maxLen: number): string {
-  const text = input.replace(/\s+/g, " ").trim();
-  if (text.length <= maxLen) return text;
-  return text.slice(0, maxLen).trimEnd();
-}
-
 function extractTextParts(m: ThreadMessage | undefined): string {
   if (!m) return "";
   const content = Array.isArray(m.content) ? m.content : [];
@@ -1419,35 +1428,6 @@ function titleTextOf(m: ThreadMessage | undefined): string {
   const sample = attachmentsSample(m.attachments);
   if (sample.length === 0) return text;
   return text.length > 0 ? `${text}\n\n${sample}` : sample;
-}
-
-async function generateTitleWithModel(payload: {
-  checkpoint: string;
-  userText: string;
-  assistantText?: string;
-}): Promise<string | null> {
-  if (!payload.checkpoint) return null;
-
-  const user = clip(payload.userText, 256);
-  const assistant = clip(payload.assistantText ?? "", 384);
-  const parts: string[] = [`User: ${user}`];
-  if (assistant) {
-    parts.push(`Assistant: ${assistant}`);
-  }
-
-  try {
-    // Inside the try: building this encrypts a browser key over the network.
-    const request = await buildTitleRequest(
-      payload.checkpoint,
-      parts.join("\n"),
-    );
-    if (!request) return null;
-    return await requestTitle(request, (attempt) =>
-      streamChatCompletions(attempt, new AbortController().signal),
-    );
-  } catch {
-    return null;
-  }
 }
 
 const inflightTitleByKey = new Set<string>();
@@ -1491,6 +1471,9 @@ function toThreadMessage(m: MessageRecord): ThreadMessage {
           ...(typeof m.metadata?.revision === "number" ? { revision: m.metadata.revision } : {}),
           // A character chat's hidden opening and turn markers must stay hidden after a reload.
           ...(m.metadata?.roleplay ? { roleplay: m.metadata.roleplay } : {}),
+          ...((m.metadata as Record<string, unknown> | undefined)?.claw
+            ? { claw: (m.metadata as Record<string, unknown>).claw }
+            : {}),
         },
       },
     };
@@ -1645,7 +1628,9 @@ function scheduleGenerationRecovery(
       (metadata.incomplete as { reason?: unknown } | undefined)?.reason ===
       "quote_cut";
     let currentMetadata = { ...metadata };
+    let stopped = false;
     const serverCancel = () => {
+      stopped = true;
       void cancelChatGenerationRun(runId).catch(() => {});
     };
     const runtime = useChatRuntimeStore.getState();
@@ -1673,6 +1658,10 @@ function scheduleGenerationRecovery(
           : [];
       });
 
+    let serverWrites = false;
+    let republish: ReturnType<typeof setTimeout> | null = null;
+    let republishes = 0;
+    let lastRunning = true;
     /** `running` is passed in: a stalled follow settles while the run is non-terminal. */
     const commit = async (
       nextMetadata: Record<string, unknown>,
@@ -1680,8 +1669,9 @@ function scheduleGenerationRecovery(
       save = true,
     ) => {
       currentMetadata = nextMetadata;
+      lastRunning = running;
       const content = rebuild();
-      if (save) {
+      if (save && !serverWrites) {
         await saveStoredChatMessage({
           id: storedMessage.id,
           threadId,
@@ -1695,6 +1685,7 @@ function scheduleGenerationRecovery(
         });
       }
 
+      let shown = false;
       for (const view of views) {
         const listItem = view.threadListItem().getState();
         if (
@@ -1704,6 +1695,7 @@ function scheduleGenerationRecovery(
           continue;
         try {
           const exported = view.thread().export();
+          shown ||= exported.messages.some((item) => item.message.id === storedMessage.id);
           const messages = exported.messages.map((item) =>
             item.message.id === storedMessage.id
               ? {
@@ -1730,9 +1722,34 @@ function scheduleGenerationRecovery(
           // Storage remains authoritative if the thread unmounted between awaits.
         }
       }
+      if (!shown && serverWrites && running && republish === null && republishes < 40) {
+        republishes += 1;
+        republish = setTimeout(() => {
+          republish = null;
+          if (lastRunning) void commit(currentMetadata, true, false);
+        }, 250);
+      }
+    };
+
+    const dropFromViews = () => {
+      for (const view of views) {
+        const listItem = view.threadListItem().getState();
+        if (listItem.remoteId !== threadId) continue;
+        try {
+          const exported = view.thread().export();
+          const dropped = exported.messages.find((item) => item.message.id === storedMessage.id);
+          if (!dropped) continue;
+          const messages = exported.messages.filter((item) => item !== dropped);
+          const headId =
+            exported.headId === storedMessage.id ? dropped.parentId : exported.headId;
+          view.thread().import({ ...exported, headId, messages });
+        } catch {
+        }
+      }
     };
 
     const schedule = createRecoveryPublishSchedule(RUN_CHECKPOINT_INTERVAL_MS);
+    let pendingHandoff = false;
     const publish = async (run: ChatGenerationRun) => {
       const status = run.status;
       const runModel = useChatRuntimeStore
@@ -1775,6 +1792,19 @@ function scheduleGenerationRecovery(
         });
       }
       const settled = nextMetadata.generationSettled === true;
+      if (settled && serverWrites) {
+        // The producer's saved row is final (it carries metadata the events lack); no row: drop the stream.
+        const saved = await getChatMessage(threadId, storedMessage.id).catch(() => undefined);
+        if (saved === null) {
+          dropFromViews();
+          return;
+        }
+        if (saved?.metadata) nextMetadata = { ...nextMetadata, ...saved.metadata };
+      }
+      // A completed snapshot can precede the hidden tool replay; keep it unsettled until research binds it.
+      pendingHandoff = settled && (status === "completed" || status === "failed") &&
+        !!run.requestPayload.research_handoff && !run.cancelRequested && !stopped;
+      if (pendingHandoff) nextMetadata.generationSettled = false;
       await commit(
         nextMetadata,
         generationNeedsRecovery(nextMetadata),
@@ -1787,6 +1817,8 @@ function scheduleGenerationRecovery(
         generationIsSettled(run.status, cursor, run.lastEventSeq),
       );
 
+    let researchQuestion: string | null = null;
+    let lastRun: ChatGenerationRun | undefined;
     try {
       let lastPublishedStatus = "";
       let identityValidated = false;
@@ -1798,11 +1830,15 @@ function scheduleGenerationRecovery(
         })) {
           if (!identityValidated) {
             if (
+              update.run.id !== runId ||
               update.run.threadId !== threadId ||
               update.run.assistantMessageId !== storedMessage.id
             ) {
               return;
             }
+            serverWrites =
+              (update.run.requestPayload as { contentWriter?: unknown } | undefined)
+                ?.contentWriter === "server";
             if (cursor === 0 && raw.length === 0) {
               const requestMessages = update.run.requestPayload.messages;
               const lastRequestMessage = Array.isArray(requestMessages)
@@ -1841,10 +1877,12 @@ function scheduleGenerationRecovery(
             schedule.attach(update.run.lastEventSeq);
             identityValidated = true;
           }
+          lastRun = update.run;
           let advanced = false;
           let recoveredProviderCompaction: ReturnType<
             typeof toolRecovery.apply
           >;
+          const handedOff = researchQuestion !== null;
           if (update.event?.type === "chunk") {
             recoveredProviderCompaction = toolRecovery.apply(
               update.event.payload,
@@ -1852,11 +1890,12 @@ function scheduleGenerationRecovery(
               update.event.seq,
               update.run.requestPayload.session_id,
             );
+            researchQuestion = toolRecovery.researchQuestion();
           }
           if (update.event && update.event.seq > cursor) {
             advanced = true;
             cursor = update.event.seq;
-            if (update.event.type === "chunk") {
+            if (update.event.type === "chunk" && !handedOff) {
               const chunk = update.event.payload as {
                 _admissionStatus?: { state?: unknown; reason?: unknown };
                 _generationProgress?: unknown;
@@ -2003,6 +2042,7 @@ function scheduleGenerationRecovery(
               }
             }
           }
+          if (update.event && !advanced && update.run.requestPayload.research_handoff) continue;
           const shouldPublish =
             caughtUp(update.run) &&
             ((update.event?.type === "chunk" && advanced) ||
@@ -2025,9 +2065,98 @@ function scheduleGenerationRecovery(
         if (!(error instanceof ChatGenerationStalledError)) throw error;
         followStalled = true;
       }
+      if (
+        researchQuestion !== null &&
+        !followStalled && !stopped &&
+        // The successful tool marker precedes the model's acknowledgement, which can fail.
+        (lastRun?.status === "completed" || lastRun?.status === "failed") &&
+        !lastRun.cancelRequested &&
+        lastRun.id === runId && lastRun.threadId === threadId &&
+        lastRun.assistantMessageId === storedMessage.id &&
+        cursor >= lastRun.lastEventSeq
+      ) {
+        try {
+          const state = await getResearchThreadState(threadId);
+          const matches = (active: typeof state.activeRun) =>
+            active?.assistantMessageId === storedMessage.id &&
+            active.userMessageId === lastRun?.userMessageId ? active : null;
+          let researchRun = matches(state.activeRun);
+          if (!researchRun && !state.hasRun && !state.activeRun && !stopped) {
+            const saved = lastRun.requestPayload.research_handoff;
+            if (!saved?.inferenceRequest) {
+              throw new Error("The original research settings are unavailable. Please resend the question.");
+            }
+            try {
+              researchRun = await createResearchRun({
+                ...saved,
+                recoveredGenerationId: runId,
+                threadId,
+                userMessageId: lastRun.userMessageId,
+                assistantMessageId: storedMessage.id,
+                ...(researchQuestion ? { question: researchQuestion } : {}),
+              });
+            } catch (error) {
+              researchRun = matches((await getResearchThreadState(threadId)).activeRun);
+              if (!researchRun) throw error;
+            }
+          }
+          if (researchRun && !stopped) {
+            const { id, retryCount = 0 } = researchRun;
+            ensureResearchRunFollowed(id, researchRun);
+            const cancel = () => {
+              void cancelResearchRun(id, retryCount).catch(() => {});
+            };
+            runtime.registerThreadServerCancel(threadId, cancel);
+            runtime.setThreadRunning(threadId, true, { owner: cancel });
+            void (async () => {
+              try {
+                for await (const update of watchResearchRun(id)) {
+                  if ((update.retryCount ?? 0) !== retryCount) break;
+                }
+              } catch {
+                // The store reports connection errors to the research panel.
+              } finally {
+                runtime.clearThreadServerCancel(threadId, cancel);
+                runtime.setThreadRunning(threadId, false, { owner: cancel });
+              }
+            })();
+            await commit(
+              {
+                ...currentMetadata,
+                generationSettled: true,
+                incomplete: undefined,
+                researchRunId: researchRun.id,
+                researchRun,
+                serverManaged: true,
+                serverRevision: researchRun.lastEventSeq,
+              },
+              false,
+              false,
+            );
+          }
+        } catch (error) {
+          if (!stopped) {
+            toast.error("Deep research could not start", {
+              description: error instanceof Error ? error.message : String(error),
+            });
+          }
+          if (
+            pendingHandoff &&
+            !stopped &&
+            !isPermanentResearchError(error) &&
+            lastRun.requestPayload.research_handoff?.inferenceRequest
+          ) {
+            await commit(currentMetadata, false, false);
+            return;
+          }
+        }
+      }
+      if (pendingHandoff && currentMetadata.generationSettled !== true && !followStalled) {
+        await commit({ ...currentMetadata, generationSettled: true }, false);
+      }
       if (followStalled || generationNeedsRecovery(currentMetadata)) {
-        // Fence the run server-side, or create_run 409s Continue and the next message.
-        serverCancel();
+        // Fence the run server-side, or create_run 409s; a producer-written run is the producer's to end.
+        if (!serverWrites) serverCancel();
         // The follow hit its no-progress deadline; settle the reply, keeping replayed content.
         await commit(
           {
@@ -2046,6 +2175,12 @@ function scheduleGenerationRecovery(
           false,
         );
       }
+    } catch (error) {
+      if (serverWrites && error instanceof ChatGenerationApiError && error.status === 404) {
+        dropFromViews();
+        return;
+      }
+      throw error;
     } finally {
       useChatRuntimeStore.getState().clearLiveGenerationForThread(threadId);
       // EVERY exit, not just the terminal one: a permanent follower error (another tab deletes the
@@ -2653,6 +2788,7 @@ function useStudioRuntimeAdapters(
       const confirmedAtRead = confirmedChatMessageIds(remoteId);
       try {
         const thread = aui.thread();
+        if (thread.getState().isLoading) return Promise.resolve(false);
         runningAtRead = thread.getState().isRunning;
         parentsAtRead = new Map(thread.export().messages.map((item) => [item.message.id, item.parentId]));
         if ([...parentsAtRead.keys()].some((id) => unsettledHistoryAppendIds.has(id))) {
@@ -2663,7 +2799,16 @@ function useStudioRuntimeAdapters(
       }
       // After the append barrier, so a skipped recovery cannot supersede an in-flight read.
       const generation = beginSavedHistoryReconciliation(remoteId);
-      return readStoredChatMessages(remoteId)
+      return readStoredChatMessages(remoteId, { view: "display" })
+        .then(async (read) => {
+          // Before the import: a run newer than the last active-runs read would import as interrupted.
+          await confirmLiveRuns(remoteId, read.messages, async (id) =>
+            (await getActiveChatGenerationRuns(id))
+              .filter((run) => !isTerminalChatGenerationRun(run))
+              .map((run) => run.id),
+          );
+          return read;
+        })
         .then(({ messages, fromBackend, backendMessages }) => {
           if (isSavedHistoryReconciliationSuperseded(remoteId, generation)) {
             return true;
@@ -2966,10 +3111,13 @@ function useStudioRuntimeAdapters(
         let activeGenerationRuns: ChatGenerationRun[];
         let activeGenerationRunsLoaded: boolean;
         try {
-          const snapshot = await loadGenerationOverlaySnapshot(
+          const started = (await (
+            takeThreadOpen(remoteId) as ReturnType<typeof readThreadOpening> | null
+          )?.catch(() => null)) ?? null;
+          const snapshot = started ?? await loadGenerationOverlaySnapshot(
             remoteId,
             getActiveChatGenerationRuns,
-            listStoredChatMessages,
+            (id) => listStoredChatMessages(id, { view: "display" }),
           );
           msgs = snapshot.messages;
           activeGenerationRuns = snapshot.activeRuns;
@@ -3218,7 +3366,9 @@ function useStudioRuntimeAdapters(
                 visibleThreadId === remoteId) &&
               store.activeThreadId !== remoteId
             ) {
-              store.setActiveThreadId(remoteId);
+              store.setActiveThreadId(remoteId, {
+                draftMaterialized: store.activeThreadId === null,
+              });
             }
           }
           const existingMessage = await getStoredChatMessage(
@@ -3310,7 +3460,7 @@ function useStudioRuntimeAdapters(
     const text = new TextAttachmentAdapter();
     const largeFallback = (browser: AttachmentAdapter) =>
       new LargeDocumentFallbackAdapter(browser, server);
-    return new DraftScopedAttachmentAdapter(
+    const chat = new DraftScopedAttachmentAdapter(
       new PreStreamAwareAttachmentAdapter(
         new CompositeAttachmentAdapter([
           new VisionImageAdapter(),
@@ -3360,6 +3510,9 @@ function useStudioRuntimeAdapters(
           return Boolean(current.remoteId && draft?.initialized);
         };
       },
+    );
+    return new ClawAwareAttachmentAdapter(chat, () =>
+      isShownClawThread(aui.threadListItem().getState().remoteId),
     );
   }, [aui, newThreadSwitchStateRef]);
   const adapters = useMemo(
@@ -3607,6 +3760,8 @@ function ThreadNewChatSwitch({
     );
     if (!returningToOwnChat) {
       switchState.nonceThread = null;
+      // Both drafts have no thread id, so setActiveThreadId cannot see this switch.
+      useChatRuntimeStore.getState().resetDraftChatSettings();
     }
     const shouldClearAttachments = switchState.hasSwitched;
     const clearAfterSwitch =
@@ -4082,8 +4237,9 @@ function ThreadContextUsageRecount({
   const globalSystemPromptKey = useGlobalSystemPromptStore((s) =>
     JSON.stringify([s.systemPrompt, s.systemVariables]),
   );
+  const createImageEnabled = useCreateImageStore((s) => s.enabled);
   const promptSettings = useChatRuntimeStore((state) =>
-    currentContextUsageSettingsKey(state, browserTools, globalSystemPromptKey),
+    currentContextUsageSettingsKey(state, browserTools, globalSystemPromptKey, createImageEnabled),
   );
   const threadSettingsPending = useChatRuntimeStore((s) => s.threadScopedSettingsPending);
   const threadLoading = useAuiState(({ thread }) => thread.isLoading);

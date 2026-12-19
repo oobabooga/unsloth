@@ -57,10 +57,17 @@ function chatApi(body: Record<string, unknown>) {
       },
       "../lib/load-request": loadWithStubs(
         new URL("../src/features/chat/lib/load-request.ts", import.meta.url),
-        { "./server-tuning-fields": {} },
+        {
+          "./server-tuning-fields": {},
+          "../../../lib/managed-engine.ts": loadWithStubs(
+            new URL("../src/lib/managed-engine.ts", import.meta.url),
+            {},
+          ),
+        },
       ),
       "./generation-length.ts": {},
       "./gguf-variants-request": {},
+      "./message-delta-cache": {},
       "./padded-response": { assertCompletedPaddedBody: () => {} },
       "../utils/chat-edited-sampling-keys": { copyChatEditedSamplingKeys: () => {} },
       "@/features/hf-auth": { prepareHfTokenForUse: async () => ({ proceed: true }) },

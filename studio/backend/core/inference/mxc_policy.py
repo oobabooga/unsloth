@@ -71,6 +71,13 @@ def dacl_fallback_enabled() -> bool:
         return False
 
 
+def _appcontainer_local_appdata(workdir: str) -> str:
+    # Windows derives the child's TEMP/TMP as <this>\Packages\<id>\AC\Temp but creates the
+    # profile under the real LocalAppData, so any other root names a missing TEMP (#23646).
+    host = os.environ.get("LOCALAPPDATA")
+    return os.path.realpath(host) if host and os.path.isdir(host) else workdir
+
+
 def _reject_grants_over_dacl_journal(grants: list[str]) -> None:
     # A workload that can write the journal chooses which ACLs wxc-exec rewrites on recovery.
     journal = os.path.normcase(os.path.realpath(mxc_runtime.dacl_state_path()))
@@ -193,10 +200,7 @@ def _scan_workdir(workdir: str, *, required: bool) -> tuple[str, ...]:
     except os_sandbox.WorkdirUnsafeError as exc:
         raise MxcPolicyError(str(exc)) from exc
     if required and os_sandbox.WORKDIR_SCAN_INCOMPLETE in limitations:
-        raise MxcPolicyError(
-            "the session workdir is too large to check for host channels, "
-            "so this call needs the user's approval. Call the tool again to ask for it."
-        )
+        raise MxcPolicyError(os_sandbox.WORKDIR_TOO_LARGE_REFUSAL)
     return limitations
 
 
@@ -620,8 +624,8 @@ def build_launch_request(
     # Downloads use the tool binaries on the isolated PATH, with no session-installed executables.
     if not rc_dir:
         workload_env = _with_session_packages(workload_env, workdir)
-    # MXC ProcessContainer validator requires LOCALAPPDATA; point it inside the session, not at the real profile
-    workload_env.setdefault("LOCALAPPDATA", workdir)
+    # Required by the MXC validator; the child sees Windows' rewrite to its package AC folder, not this value.
+    workload_env.setdefault("LOCALAPPDATA", _appcontainer_local_appdata(workdir))
     if rc_dir:
         wgetrc = os.path.join(rc_dir, "wgetrc")
         workload_env.update(

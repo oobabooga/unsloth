@@ -12,6 +12,7 @@ import { Route as monitorRoute } from "./routes/monitor";
 import { Route as dataRecipesRoute } from "./routes/data-recipes";
 import { Route as dataRecipeRoute } from "./routes/data-recipes.$recipeId";
 import { Route as chatRoute } from "./routes/chat";
+import { Route as clawRoute } from "./routes/claw";
 import { Route as exportRoute } from "./routes/export";
 import { Route as imagesRoute } from "./routes/images";
 import { Route as videoRoute } from "./routes/video";
@@ -27,6 +28,7 @@ import { Route as assistantsRoute } from "./routes/assistants";
 import { Route as charactersRoute } from "./routes/characters";
 import { Route as characterRoute } from "./routes/characters.$characterId";
 import { Route as characterEditRoute } from "./routes/characters.$characterId.edit";
+import { Route as assistantSettingsRoute } from "./routes/characters.$characterId.settings";
 import { Route as changePasswordRoute } from "./routes/change-password";
 import { Route as settingsRoute } from "./routes/settings";
 import { Route as studioRoute } from "./routes/studio";
@@ -39,6 +41,7 @@ const routeTree = rootRoute.addChildren([
   settingsRoute,
   studioRoute,
   chatRoute,
+  clawRoute,
   projectsRoute,
   libraryRoute,
   tasksRoute,
@@ -47,6 +50,7 @@ const routeTree = rootRoute.addChildren([
   assistantsRoute,
   characterRoute,
   characterEditRoute,
+  assistantSettingsRoute,
   exportRoute,
   imagesRoute,
   videoRoute,

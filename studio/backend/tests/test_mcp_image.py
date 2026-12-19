@@ -682,13 +682,13 @@ def test_every_local_exit_without_a_tool_loop_refuses_the_image():
         and getattr(node.func, "id", None) == "_refuse_unused_mcp_image"
     ]
     assert len(calls) == 8
-    # The forced image approval parks the GGUF stream, so the slot must be tracked for reclaim.
+    # The forced image approval parks the GGUF stream, so every streamed tool turn tracks the slot.
     slot = [
         ast.unparse(node.value)
         for node in ast.walk(ast.parse(src))
         if isinstance(node, ast.keyword) and node.arg == "on_decode_slot"
     ]
-    assert slot and all("_mcp_image is not None" in expr for expr in slot)
+    assert slot and all(expr.endswith("if payload.stream else None") for expr in slot)
     external = inspect.getsource(inf._proxy_to_external_provider)
     assert "_refuse_unused_mcp_image(_mcp_image, _catalog_names(studio_tool_payloads))" in external
     assert "_refuse_unused_mcp_image(_mcp_image, _catalog_names(external_studio_tools))" in external
@@ -732,3 +732,16 @@ def test_gguf_loop_gates_and_forwards_the_image_like_the_other_loops():
         "decision.as_assistant_tool_call()"
     )
     assert "kwargs['mcp_image'] = image_share['image']" in statements
+
+
+def test_disabled_image_tool_does_not_enable_attachments(mapped_server):
+    from routes import mcp_servers as routes_mcp
+    mcp_servers_db.update_server("srv1", {"disabled_tools_json": '["lookup"]'})
+    for cached in (None, [LOOKUP]):
+        if cached is None:
+            mcp_client.invalidate_tool_cache("srv1")
+        else:
+            mcp_client.cache_tools("srv1", cached)
+        assert not routes_mcp._row_to_response(
+            mcp_servers_db.get_server("srv1")
+        ).image_mappings_active
