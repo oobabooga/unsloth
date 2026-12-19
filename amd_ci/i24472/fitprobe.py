@@ -404,6 +404,253 @@ def cmd_build(src_tgz, patch, work):
     return 1
 
 
+
+# ---------------------------------------------------------------- fake-host A/B (run 4)
+# Windows reads host RAM through GlobalMemoryStatusEx. The CI boxes have a 512 MB VGM carve-out and 128 GB visible
+# RAM, so the reporter's layout (96 GB BIOS carve-out, Windows sees ~32 GB) cannot be set without a BIOS change.
+# Both arms get the SAME source hook: every GlobalMemoryStatusEx call in the build reads the real values, then
+# replaces total / avail / page-file numbers with LLAMA_TEST_HOST_* (MiB) when set. The Vulkan device, its heaps,
+# its budget and every allocation stay real. The hook prints one LLAMA_TEST_FAKE_HOST line when it engages.
+HOOK_H = r"""#pragma once
+#include <cstdio>
+#include <cstdlib>
+static inline BOOL llama_fake_gmse(LPMEMORYSTATUSEX m) {
+    BOOL r = GlobalMemoryStatusEx(m);
+    if (!r) {
+        return r;
+    }
+    auto get = [](const char * n, DWORDLONG & dst) {
+        const char * v = std::getenv(n);
+        if (v && *v) {
+            dst = (DWORDLONG) std::strtoull(v, nullptr, 10) << 20;
+            return true;
+        }
+        return false;
+    };
+    bool any = false;
+    any |= get("LLAMA_TEST_HOST_TOTAL_MIB", m->ullTotalPhys);
+    any |= get("LLAMA_TEST_HOST_AVAIL_MIB", m->ullAvailPhys);
+    any |= get("LLAMA_TEST_HOST_PAGEFILE_TOTAL_MIB", m->ullTotalPageFile);
+    any |= get("LLAMA_TEST_HOST_PAGEFILE_AVAIL_MIB", m->ullAvailPageFile);
+    if (any) {
+        static int n = 0;
+        if (n++ < 3) {
+            fprintf(stderr, "LLAMA_TEST_FAKE_HOST engaged: total=%llu avail=%llu pf_total=%llu pf_avail=%llu MiB\n",
+                    (unsigned long long) (m->ullTotalPhys >> 20), (unsigned long long) (m->ullAvailPhys >> 20),
+                    (unsigned long long) (m->ullTotalPageFile >> 20), (unsigned long long) (m->ullAvailPageFile >> 20));
+        }
+    }
+    return r;
+}
+"""
+HOOK_FILES = ["common/common.cpp", "common/fit.cpp", "ggml/src/ggml-cpu/ggml-cpu.cpp", "src/llama-mmap.cpp",
+              "src/llama-moe-cache.cpp", "tools/server/server-common.cpp"]
+
+
+def apply_hook(src):
+    hp = os.path.abspath(os.path.join(src, "common", "llama_test_fake_host.h"))
+    open(hp, "w", encoding="utf-8", newline="\n").write(HOOK_H)
+    inc = '#include "%s"\n' % hp.replace("\\", "/")
+    n_calls = 0
+    for rel in HOOK_FILES:
+        f = os.path.join(src, *rel.split("/"))
+        lines = open(f, encoding="utf-8").read().split("\n")
+        out, n_inc = [], 0
+        for ln in lines:
+            if "GlobalMemoryStatusEx(" in ln:
+                n_calls += ln.count("GlobalMemoryStatusEx(")
+                ln = ln.replace("GlobalMemoryStatusEx(", "llama_fake_gmse(")
+            out.append(ln)
+            if re.match(r"\s*#\s*include\s*<windows\.h>", ln):
+                out.append(inc.rstrip("\n"))
+                n_inc += 1
+        if n_inc == 0:
+            log("HOOK_FAILED: no <windows.h> include in", rel)
+            return -1
+        open(f, "w", encoding="utf-8", newline="\n").write("\n".join(out))
+    log("HOOK applied: %d call sites in %d files" % (n_calls, len(HOOK_FILES)))
+    return n_calls
+
+
+def toolchain(work):
+    here = os.path.dirname(os.path.abspath(__file__))
+    vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    vcvars = None
+    if os.path.exists(vswhere):
+        p = subprocess.run([vswhere, "-latest", "-products", "*", "-requires",
+                            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                           capture_output=True, text=True)
+        c = os.path.join(p.stdout.strip(), r"VC\Auxiliary\Build\vcvars64.bat") if p.stdout.strip() else ""
+        vcvars = c if c and os.path.exists(c) else None
+    bt = os.path.join(work, "bt")
+    sh([sys.executable, "-m", "venv", bt])
+    sh([os.path.join(bt, "Scripts", "python.exe"), "-m", "pip", "install", "-q", "cmake", "ninja"])
+    sdk = os.environ.get("VULKAN_SDK")
+    if not (sdk and os.path.exists(os.path.join(sdk, "Bin", "glslc.exe"))):
+        ver = "1.4.357.0"
+        inst = os.path.join(work, "VulkanSDK-Installer.exe")
+        sh(["curl.exe", "-sSL", "--retry", "3", "-o", inst,
+            "https://sdk.lunarg.com/sdk/download/%s/windows/vulkansdk-windows-X64-%s.exe" % (ver, ver)])
+        sdk = os.path.join(work, "VulkanSDK", ver)
+        sh([inst, "--root", sdk, "--accept-licenses", "--default-answer", "--confirm-command", "install"], timeout=1200)
+        if not os.path.exists(os.path.join(sdk, "Bin", "glslc.exe")):
+            log("BUILD_FAILED: no glslc")
+            return None
+    if not vcvars:
+        rc = sh([sys.executable, os.path.join(here, "portable-msvc.py"), "--accept-license", "--host", "x64",
+                 "--target", "x64"], cwd=work)
+        vcvars = os.path.join(work, "msvc", "setup_x64.bat")
+        if rc != 0 or not os.path.exists(vcvars):
+            return None
+    return vcvars, sdk, os.path.join(bt, "Scripts")
+
+
+def cmd_build2(src_tgz, patch, work):
+    os.makedirs(work, exist_ok=True)
+    tc = toolchain(work)
+    if not tc:
+        return 1
+    vcvars, sdk, btbin = tc
+    env = dict(os.environ)
+    env["VULKAN_SDK"] = sdk
+    env["PATH"] = os.pathsep.join([btbin, os.path.join(sdk, "Bin"), env.get("PATH", "")])
+    for arm in ("base", "head"):
+        d = os.path.join(work, arm)
+        os.makedirs(d, exist_ok=True)
+        sh(["tar", "-xzf", src_tgz, "-C", d])
+        src = os.path.join(d, "llama.cpp-b13171-mix-8dc11a8")
+        if arm == "head" and sh(["git", "apply", "-v", patch], cwd=src) != 0:
+            log("BUILD_FAILED: patch did not apply")
+            return 1
+        if apply_hook(src) <= 0:
+            return 1
+        b = os.path.join(src, "build")
+        script = os.path.join(d, "build.bat")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write('@echo on\r\ncall "%s" || exit /b 1\r\n' % vcvars)
+            fh.write('cmake -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON '
+                     '-DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF '
+                     '-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON || exit /b 2\r\n' % (src, b))
+            fh.write('cmake --build "%s" --config Release -j 16 --target llama-server llama-fit-params || exit /b 3\r\n'
+                     % b)
+        rc = sh(["cmd.exe", "/c", script], env=env, cwd=d)
+        bindir = os.path.join(b, "bin")
+        log("BUILD_RC", arm, rc)
+        if rc != 0 or not os.path.exists(os.path.join(bindir, "llama-server.exe")):
+            return 1
+        open(os.path.join(work, arm.upper() + "_BINDIR"), "w", encoding="utf-8").write(bindir)
+    return 0
+
+
+def http_json(url, payload=None, timeout=600):
+    import urllib.request
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+PROMPT = ("Write a detailed, step by step explanation of how a hash map handles collisions, with examples in "
+          "Python, and compare open addressing with separate chaining.")
+
+
+def placement(logpath):
+    txt = open(logpath, encoding="utf-8", errors="replace").read()
+    bufs = {}
+    for m in re.finditer(r"load_tensors:\s+(\S+) model buffer size =\s+([\d.]+) MiB", txt):
+        bufs[m.group(1)] = bufs.get(m.group(1), 0.0) + float(m.group(2))
+    proj = re.findall(r"projected to use (\d+) MiB of device memory vs\. (\d+) MiB of free device memory", txt)
+    return {"model_buffers_mib": bufs, "projected": proj[:3],
+            "fake_host_engaged": "LLAMA_TEST_FAKE_HOST engaged" in txt,
+            "dedicated_lines": [l for l in txt.splitlines() if "dedicated" in l.lower()][:6],
+            "offloaded": re.findall(r"offloaded (\d+)/(\d+) layers", txt)[:2],
+            "n_ctx": re.findall(r"n_ctx(?:_seq)?\s*=\s*(\d+)", txt)[:2],
+            "oom": bool(re.search(r"out of memory|ErrorOutOfDeviceMemory|failed to allocate|alloc.*failed", txt, re.I))}
+
+
+def server_arm(bindir, gguf, outdir, name, env, reps):
+    exe = os.path.join(bindir, "llama-server.exe")
+    lp = os.path.join(outdir, name + "_server.log")
+    full = dict(os.environ)
+    full.update(env)
+    cmd = [exe, "--device", "Vulkan0", "-m", gguf, "-c", "32768", "--fit", "on", "-np", "1", "-v",
+           "--port", "18094", "--host", "127.0.0.1"]
+    log("ARM", name, "env:", env, "cmd:", " ".join(cmd))
+    fh = open(lp, "w", encoding="utf-8", errors="replace")
+    p = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=full)
+    res = {"name": name, "env": env, "tps": [], "ready": False}
+    t0 = time.time()
+    try:
+        while time.time() - t0 < 1200:
+            if p.poll() is not None:
+                break
+            try:
+                if http_json("http://127.0.0.1:18094/health", timeout=5).get("status") == "ok":
+                    res["ready"] = True
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(3)
+        res["load_s"] = round(time.time() - t0, 1)
+        if res["ready"]:
+            for i in range(reps + 1):
+                r = http_json("http://127.0.0.1:18094/completion",
+                              {"prompt": PROMPT, "n_predict": 256, "temperature": 0, "ignore_eos": True,
+                               "cache_prompt": False, "seed": 1}, timeout=900)
+                t = r.get("timings", {})
+                log("  %s rep %d: decode %.2f tok/s over %s tokens, prefill %.1f tok/s" % (
+                    name, i, t.get("predicted_per_second", 0), t.get("predicted_n"), t.get("prompt_per_second", 0)))
+                if i > 0:  # first request is warmup
+                    res["tps"].append(round(t.get("predicted_per_second", 0), 2))
+                    res.setdefault("prefill_tps", []).append(round(t.get("prompt_per_second", 0), 1))
+    except Exception as e:  # noqa: BLE001
+        res["error"] = repr(e)
+        log("  ERROR", repr(e))
+    finally:
+        res["rc_before_kill"] = p.poll()
+        if p.poll() is None:
+            p.kill()
+        try:
+            p.wait(60)
+        except Exception:  # noqa: BLE001
+            pass
+        fh.close()
+    res.update(placement(lp))
+    if res["tps"]:
+        s = sorted(res["tps"])
+        res["tps_median"] = s[len(s) // 2]
+    log("RESULT", json.dumps(res))
+    time.sleep(8)
+    return res
+
+
+def cmd_ab(base_bin, head_bin, gguf, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    fake = {"LLAMA_TEST_HOST_TOTAL_MIB": "32804", "LLAMA_TEST_HOST_AVAIL_MIB": "11264",
+            "LLAMA_TEST_HOST_PAGEFILE_TOTAL_MIB": "37804", "LLAMA_TEST_HOST_PAGEFILE_AVAIL_MIB": "16384"}
+    out = {"fake_host": fake, "gmse_real": mem_status(), "arms": []}
+    # real host (128 GB visible, 512 MB carve-out): the fix must not change anything
+    for arm, b in (("base", base_bin), ("head", head_bin)):
+        lp = os.path.join(outdir, arm + "_real_fitparams.log")
+        run_logged([os.path.join(b, "llama-fit-params.exe"), "--device", "Vulkan0", "-m", gguf, "-c", "32768", "-v"],
+                   {}, lp, 600)
+        out[arm + "_real_fitparams"] = placement(lp)
+        out[arm + "_real_fitparams_tail"] = summarize(lp)[-12:]
+    # reporter's host view, interleaved base / head / base / head, then the kill switch
+    order = [("base_fake", base_bin, dict(fake)), ("head_fake", head_bin, dict(fake)),
+             ("base_fake_2", base_bin, dict(fake)), ("head_fake_2", head_bin, dict(fake)),
+             ("head_fake_killswitch", head_bin, dict(fake, LLAMA_FIT_UMA_DEDICATED="0")),
+             ("base_real", base_bin, {}), ("head_real", head_bin, {})]
+    for name, b, env in order:
+        out["arms"].append(server_arm(b, gguf, outdir, name, env, 3))
+        json.dump(out, open(os.path.join(outdir, "ab_summary.json"), "w", encoding="utf-8"), indent=2)
+    log("\n================ SUMMARY")
+    for a in out["arms"]:
+        log("%-22s ready=%s fake=%s tps=%s median=%s bufs=%s proj=%s oom=%s" % (
+            a["name"], a["ready"], a["fake_host_engaged"], a["tps"], a.get("tps_median"), a["model_buffers_mib"],
+            a["projected"][:1], a["oom"]))
+    return 0
+
 if __name__ == "__main__":
     c = sys.argv[1]
     if c == "mem":
@@ -412,3 +659,7 @@ if __name__ == "__main__":
         cmd_fit(*sys.argv[2:6])
     elif c == "build":
         sys.exit(cmd_build(*sys.argv[2:5]))
+    elif c == "build2":
+        sys.exit(cmd_build2(*sys.argv[2:5]))
+    elif c == "ab":
+        sys.exit(cmd_ab(*sys.argv[2:6]))
