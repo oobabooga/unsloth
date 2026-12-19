@@ -59,6 +59,18 @@ def host_facts() -> dict:
     return facts
 
 
+def _api_set_present():
+    """IsApiSetImplemented for the API set every MXC release checks, asked directly (works on any tree)."""
+    try:
+        import ctypes
+        fn = ctypes.WinDLL("kernelbase.dll", winmode = 0x800).IsApiSetImplemented
+        fn.argtypes = [ctypes.c_char_p]
+        fn.restype = ctypes.c_int
+        return bool(fn(b"api-win-appmodel-processmodel~securityenvironment"))
+    except Exception as exc:  # noqa: BLE001
+        return repr(exc)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type = Path, required = True)
@@ -85,8 +97,11 @@ def main() -> int:
     from backend.core.inference import mxc_runtime
 
     release = mxc_runtime._windows_release()
-    api = mxc_runtime.builtin_container_api_present()
-    pin, reason = mxc_runtime.selection()
+    api = _api_set_present()
+    if hasattr(mxc_runtime, "selection"):
+        pin, reason = mxc_runtime.selection()
+    else:  # a tree before the deterministic selector (the base arm)
+        pin, reason = mxc_runtime.target_pin(), "target_pin() of this tree"
     out["facts"] = {"release": release, "api_set_present": api,
                     "documented_table_says": mxc_runtime.builtin_container_supported(release)}
     out["selected"] = {"pin": pin.version, "reason": reason}
