@@ -626,8 +626,11 @@ def server_arm(bindir, gguf, outdir, name, env, reps):
 
 def cmd_ab(base_bin, head_bin, gguf, outdir):
     os.makedirs(outdir, exist_ok=True)
-    fake = {"LLAMA_TEST_HOST_TOTAL_MIB": "32804", "LLAMA_TEST_HOST_AVAIL_MIB": "11264",
-            "LLAMA_TEST_HOST_PAGEFILE_TOTAL_MIB": "37804", "LLAMA_TEST_HOST_PAGEFILE_AVAIL_MIB": "16384"}
+    # Attempt 5: the reporter's Studio log reads 22156 MiB available of 32804 MiB; with this model's 11259 MiB
+    # host-resident input layer that gives the reported ~10.5 GB "free device memory". Commit headroom is not in
+    # the report: a system-managed page file is assumed (32 GB more commit), so only the iGPU cap is in play.
+    fake = {"LLAMA_TEST_HOST_TOTAL_MIB": "32804", "LLAMA_TEST_HOST_AVAIL_MIB": "22156",
+            "LLAMA_TEST_HOST_PAGEFILE_TOTAL_MIB": "65572", "LLAMA_TEST_HOST_PAGEFILE_AVAIL_MIB": "54924"}
     out = {"fake_host": fake, "gmse_real": mem_status(), "arms": []}
     # real host (128 GB visible, 512 MB carve-out): the fix must not change anything
     for arm, b in (("base", base_bin), ("head", head_bin)):
@@ -639,8 +642,7 @@ def cmd_ab(base_bin, head_bin, gguf, outdir):
     # reporter's host view, interleaved base / head / base / head, then the kill switch
     order = [("base_fake", base_bin, dict(fake)), ("head_fake", head_bin, dict(fake)),
              ("base_fake_2", base_bin, dict(fake)), ("head_fake_2", head_bin, dict(fake)),
-             ("head_fake_killswitch", head_bin, dict(fake, LLAMA_FIT_UMA_DEDICATED="0")),
-             ("base_real", base_bin, {}), ("head_real", head_bin, {})]
+             ("head_fake_killswitch", head_bin, dict(fake, LLAMA_FIT_UMA_DEDICATED="0"))]
     for name, b, env in order:
         out["arms"].append(server_arm(b, gguf, outdir, name, env, 3))
         json.dump(out, open(os.path.join(outdir, "ab_summary.json"), "w", encoding="utf-8"), indent=2)
