@@ -1,0 +1,674 @@
+diff --git a/.github/workflows/studio-tool-sandbox-live.yml b/.github/workflows/studio-tool-sandbox-live.yml
+index a78e610402..8a0b064035 100644
+--- a/.github/workflows/studio-tool-sandbox-live.yml
++++ b/.github/workflows/studio-tool-sandbox-live.yml
+@@ -202,8 +202,10 @@ jobs:
+           $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'windows-arm64' } else { 'windows-x86_64' }
+           $dir = Join-Path $studioHome "mxc-runtime\$arch"
+           $env:UNSLOTH_STUDIO_HOME = $studioHome
++          $clock = [Diagnostics.Stopwatch]::StartNew()
+           python studio/install_mxc_prebuilt.py --install-dir $dir
+           if ($LASTEXITCODE -ne 0) { Write-Host "::error::MXC install failed ($LASTEXITCODE)"; exit 1 }
++          Write-Host ("MXC install took {0:N1} s" -f $clock.Elapsed.TotalSeconds)
+           if (Test-Path -LiteralPath (Join-Path $dir 'wxc-host-prep.exe')) {
+             # No built-in container (Server, or an older 26100 UBR): MXC 1.0.1 needs its AppContainer tier and opt-in.
+             python studio/install_mxc_prebuilt.py --install-dir $dir --prepare-host
+diff --git a/studio/backend/core/inference/mxc_runtime.py b/studio/backend/core/inference/mxc_runtime.py
+index e50e40e189..4e19f1547a 100644
+--- a/studio/backend/core/inference/mxc_runtime.py
++++ b/studio/backend/core/inference/mxc_runtime.py
+@@ -95,7 +95,7 @@ PRIMARY_PIN = MxcPin(
+         ),
+     },
+ )
+-# The BaseContainer releases below it, newest first: the installer falls back to each in turn.
++# Older BaseContainer releases: what UNSLOTH_MXC_PIN can force, and an install of one keeps running until replaced.
+ MXC_1_2_0_PIN = MxcPin(
+     version = "1.2.0",
+     revision = "d666552e8d88074f337ac522973341221f5f15cb",
+@@ -176,11 +176,27 @@ RETIRED_DACL_EXEC_SHA256 = {
+     "6049c64723af1173c3739dc6cd6b2f33f6c021bb2832c4216233cba7f71aee9a",  # 0.8.0 x64
+     "dde1c592270e9a659b01dccad70362da7b99fec114885fa4d625507aa775a503",  # 0.8.0 arm64
+ }
+-# The BaseContainer ladder, newest first: the installer keeps the first one this Windows runs.
+-BASE_CONTAINER_PINS = (PRIMARY_PIN, MXC_1_2_0_PIN, MXC_1_1_0_PIN)
+-PINS = (*BASE_CONTAINER_PINS, LEGACY_PIN)
++# The pinned compatibility table, newest first: (pin, needs Windows' built-in container). Every pin runs
++# on Windows x64 and ARM64 from build MIN_WINDOWS_BUILD. 1.1.0, 1.2.0 and 1.3.0 run only on the built-in
++# container (BaseContainer, "PSEC"), and all three decide that with the same check: the
++# SECURITY_ENVIRONMENT_API_SET below (BaseContainerRunner::is_base_container_api_present). Their documented
++# OS floors (docs/backends/process-container/os-version-support.md) are identical at v1.0.1 through v1.3.0.
++# So a Windows that cannot run the newest BaseContainer pin cannot run an older one either: the
++# selector picks the newest pin, or 1.0.1, never a release in between.
++COMPATIBILITY = (
++    (PRIMARY_PIN, True),
++    (MXC_1_2_0_PIN, True),
++    (MXC_1_1_0_PIN, True),
++    (LEGACY_PIN, False),
++)
++BASE_CONTAINER_PINS = tuple(pin for pin, builtin in COMPATIBILITY if builtin)
++PINS = tuple(pin for pin, _builtin in COMPATIBILITY)
++_BASE_CONTAINER_VERSIONS = frozenset(pin.version for pin in BASE_CONTAINER_PINS)
+ PIN_ENV = "UNSLOTH_MXC_PIN"
++# What every MXC release asks Windows (IsApiSetImplemented) before it reports the base-container tier.
++SECURITY_ENVIRONMENT_API_SET = "api-win-appmodel-processmodel~securityenvironment"
+ # First UBR with BaseContainer per release (MXC docs/backends/process-container/os-version-support.md).
++# Used only when the API set cannot be asked.
+ BUILTIN_CONTAINER_MIN_UBR = {26100: 9278, 26200: 9278, 26300: 9550, 28000: 2804}
+ _DEMOTED_MARKER = "pin-demoted.json"
+ _ARCHITECTURES = ("x86_64", "arm64")
+@@ -457,6 +473,32 @@ def host_prep_runs_here() -> bool:
+     return process_elevated() or host_prep_uac_allowed()
+ 
+ 
++@functools.lru_cache(maxsize = 1)  # Windows adds the API set at an update, which applies at reboot
++def builtin_container_api_present() -> bool | None:
++    """Whether Windows implements the built-in container API set every MXC release checks; None when unknown.
++
++    The same IsApiSetImplemented call `wxc-exec --probe` makes, without installing or starting MXC."""
++    if sys.platform != "win32":
++        return None
++    try:
++        import ctypes
++
++        # System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32); the API set contract, then the DLL behind it.
++        for name in ("api-ms-win-core-apiquery-l2-1-0.dll", "kernelbase.dll"):
++            try:
++                function = ctypes.WinDLL(name, winmode = 0x00000800).IsApiSetImplemented
++                break
++            except (OSError, AttributeError):
++                continue
++        else:
++            return None
++        function.argtypes = [ctypes.c_char_p]
++        function.restype = ctypes.c_int  # BOOL
++        return bool(function(SECURITY_ENVIRONMENT_API_SET.encode("ascii")))
++    except (OSError, AttributeError, ValueError, TypeError):
++        return None
++
++
+ def builtin_container_supported(release: tuple[int, int, int] | None) -> bool | None:
+     """Whether this Windows has the built-in container the primary pin needs; None when it cannot tell."""
+     if release is None:
+@@ -500,13 +542,15 @@ def demoted_versions(release: tuple[int, int, int] | None = None) -> frozenset[s
+ 
+ 
+ def demoted_by_probe(release: tuple[int, int, int] | None = None) -> bool:
+-    """The installer saw the primary pin fail on this exact Windows release."""
+-    return PRIMARY_PIN.version in demoted_versions(release)
++    """The installer saw a built-in container pin fail on this exact Windows release.
++
++    One verdict covers them all: they share one OS requirement (see COMPATIBILITY)."""
++    return bool(demoted_versions(release) & _BASE_CONTAINER_VERSIONS)
+ 
+ 
+ def record_probe_demotion(reason: str, versions: tuple[str, ...] | None = None) -> None:
+     label = _release_label(_windows_release())
+-    versions = tuple(versions or (PRIMARY_PIN.version,))
++    versions = tuple(versions or sorted(_BASE_CONTAINER_VERSIONS, reverse = True))
+     path = _demoted_marker_path()
+     path.parent.mkdir(parents = True, exist_ok = True)
+     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+@@ -530,18 +574,62 @@ def forced_pin() -> MxcPin | None:
+     return next((pin for pin in PINS if override == pin.version), None)
+ 
+ 
+-def target_pin() -> MxcPin:
++def _release_text(release: tuple[int, int, int] | None) -> str:
++    if release is None:
++        return "an unreadable Windows release"
++    product_type, build, ubr = release
++    kind = "Windows Server" if product_type != 1 else "Windows"
++    return f"{kind} build {build}.{ubr if ubr >= 0 else '?'}"
++
++
++def choose_pin(
++    release: tuple[int, int, int] | None,
++    api_present: bool | None,
++    demoted: frozenset[str] = frozenset(),
++) -> tuple[MxcPin, str]:
++    """The single newest pin in COMPATIBILITY this Windows runs, and why. Pure: OS facts in, one pin out.
++
++    ``release`` is (product type, build, UBR); ``api_present`` is builtin_container_api_present();
++    ``demoted`` the pins the installer's probe saw fail on this exact release."""
++    where = _release_text(release)
++    if release is not None and release[1] < MIN_WINDOWS_BUILD:
++        # Studio keeps the software sandbox here (mxc_probe); the pin only names what setup would fetch.
++        return LEGACY_PIN, f"{where} is older than build {MIN_WINDOWS_BUILD}"
++    if demoted & _BASE_CONTAINER_VERSIONS:
++        return LEGACY_PIN, (
++            f"MXC {', '.join(sorted(demoted & _BASE_CONTAINER_VERSIONS, reverse = True))} "
++            f"failed its probe on {where}"
++        )
++    if api_present is not None:
++        builtin = api_present
++        source = (
++            f"the built-in container API set is {'present' if api_present else 'absent'} on {where}"
++        )
++    else:
++        # The API set could not be asked: the documented build floors decide, and unknown
++        # (a build between rows, an unreadable UBR) tries the newest pin; its probe has the last word.
++        builtin = builtin_container_supported(release)
++        source = f"{where} {'is below' if builtin is False else 'meets'} the documented built-in container floor"
++    for pin, needs_builtin in COMPATIBILITY:
++        if needs_builtin and builtin is False:
++            continue
++        return pin, source
++    return LEGACY_PIN, source
++
++
++def selection() -> tuple[MxcPin, str]:
++    """(pin, reason): UNSLOTH_MXC_PIN when it names a pin, else choose_pin() on this Windows' facts."""
+     forced = forced_pin()
+     if forced is not None:
+-        return forced
++        return forced, f"{PIN_ENV}={forced.version}"
+     if sys.platform != "win32":
+-        return PRIMARY_PIN
++        return PRIMARY_PIN, "not Windows"
+     release = _windows_release()
+-    if builtin_container_supported(release) is False:
+-        return LEGACY_PIN
+-    demoted = demoted_versions(release)
+-    # Newest first; a pin the installer saw fail on this Windows release is skipped.
+-    return next((pin for pin in BASE_CONTAINER_PINS if pin.version not in demoted), LEGACY_PIN)
++    return choose_pin(release, builtin_container_api_present(), demoted_versions(release))
++
++
++def target_pin() -> MxcPin:
++    return selection()[0]
+ 
+ 
+ def _installed_pin() -> MxcPin | None:
+@@ -589,12 +677,10 @@ def selected_pin() -> MxcPin:
+ def _selected_pin_uncached() -> MxcPin:
+     target = target_pin()
+     if target in BASE_CONTAINER_PINS and forced_pin() is None and sys.platform == "win32":
+-        # Another approved pin already installed (1.0.1, or a rung of the ladder) runs until the
+-        # installer replaces it, unless the installer saw it fail on this Windows release.
++        # Another approved pin already installed (1.0.1, or an older BaseContainer pin) runs until the
++        # installer replaces it.
+         installed = _installed_pin()
+-        if installed is LEGACY_PIN or (
+-            installed in BASE_CONTAINER_PINS and installed.version not in demoted_versions()
+-        ):
++        if installed is LEGACY_PIN or installed in BASE_CONTAINER_PINS:
+             return installed
+     return target
+ 
+diff --git a/studio/backend/core/inference/sandbox_setup_plan.py b/studio/backend/core/inference/sandbox_setup_plan.py
+index 666a3c91e2..d249e72b61 100644
+--- a/studio/backend/core/inference/sandbox_setup_plan.py
++++ b/studio/backend/core/inference/sandbox_setup_plan.py
+@@ -376,6 +376,10 @@ def windows_builtin_container_update() -> tuple[str, str] | None:
+     needed = BUILTIN_CONTAINER_MIN_UBR.get(build)
+     if needed is None or ubr >= needed:
+         return None
++    from .mxc_runtime import builtin_container_api_present
++
++    if builtin_container_api_present():  # Windows already has it, whatever the build table says
++        return None
+     return f"{build}.{ubr}", f"{build}.{needed}"
+ 
+ 
+diff --git a/studio/backend/tests/test_install_mxc_prebuilt.py b/studio/backend/tests/test_install_mxc_prebuilt.py
+index e5c535a31b..388a514a1b 100644
+--- a/studio/backend/tests/test_install_mxc_prebuilt.py
++++ b/studio/backend/tests/test_install_mxc_prebuilt.py
+@@ -50,6 +50,7 @@ def _archive(entries: list[tuple[str, bytes, int | None]]) -> bytes:
+ 
+ _HOST_PREP = b"official-host-prep"
+ _LEGACY = installer.mxc_runtime.LEGACY_PIN
++_REAL_SELECTION = installer.mxc_runtime.selection
+ _EXEC_MEMBER = _LEGACY.artifacts[("x86_64", "exec")][0]
+ _PREP_MEMBER = _LEGACY.artifacts[("x86_64", "prep")][0]
+ _ARM64_EXEC_MEMBER = _LEGACY.artifacts[("arm64", "exec")][0]
+@@ -597,12 +598,14 @@ def _auto_primary(
+     tier = "base-container",
+     probe = None,
+ ):
+-    """main() on a PC that selected 1.1.0 by itself; returns the pins install_mxc_release was asked for."""
++    """main() on a PC that selected the primary pin by itself; returns the pins install_mxc_release was asked for."""
+     monkeypatch.delenv(installer.mxc_runtime.PIN_ENV, raising = False)
+     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "home"))
+     monkeypatch.setattr(installer.mxc_runtime, "_windows_release", lambda: (1, 29000, 1))
+     monkeypatch.setattr(
+-        installer.mxc_runtime, "target_pin", lambda: installer.mxc_runtime.PRIMARY_PIN
++        installer.mxc_runtime,
++        "selection",
++        lambda: (installer.mxc_runtime.PRIMARY_PIN, "the built-in container API set is present"),
+     )
+     monkeypatch.setattr(
+         installer, "_is_elevated", lambda: False
+@@ -636,42 +639,61 @@ def test_primary_install_falls_back_to_legacy_when_the_probe_finds_no_built_in_c
+ ):
+     installed = _auto_primary(monkeypatch, tmp_path, tier)
+     assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+-    ladder = [pin.version for pin in installer.mxc_runtime.BASE_CONTAINER_PINS]
++    primary = installer.mxc_runtime.PRIMARY_PIN.version
+     legacy = installer.mxc_runtime.LEGACY_PIN.version
+-    assert installed == ([*ladder, legacy] if falls_back else ladder[:1])
++    # One package normally, two at most: never an older BaseContainer release in between.
++    assert installed == ([primary, legacy] if falls_back else [primary])
+     assert installer.mxc_runtime.demoted_by_probe((1, 29000, 1)) is falls_back
+-    expected = set(ladder) if falls_back else set()
+-    assert installer.mxc_runtime.demoted_versions((1, 29000, 1)) == expected
++    every = {pin.version for pin in installer.mxc_runtime.BASE_CONTAINER_PINS}
++    assert installer.mxc_runtime.demoted_versions((1, 29000, 1)) == (every if falls_back else set())
+ 
+ 
+-def test_the_installer_keeps_the_newest_release_this_windows_runs(tmp_path, monkeypatch, capsys):
++def test_the_installer_never_tries_an_older_base_container_release(tmp_path, monkeypatch, capsys):
+     runtime = installer.mxc_runtime
+-    # This Windows cannot run the primary pin but runs the previous BaseContainer release.
++    # Even a probe that would pass on the previous release is never asked: they share one requirement.
+     tiers = {
+         runtime.PRIMARY_PIN.version: None,
+         runtime.BASE_CONTAINER_PINS[1].version: "base-container",
++        runtime.LEGACY_PIN.version: "appcontainer-dacl",
+     }
+     installed = _auto_primary(
+         monkeypatch, tmp_path, probe = lambda _root, pin = None: tiers[pin.version]
+     )
+     assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+-    assert installed == [runtime.PRIMARY_PIN.version, runtime.BASE_CONTAINER_PINS[1].version]
+-    assert runtime.demoted_versions((1, 29000, 1)) == {runtime.PRIMARY_PIN.version}
++    assert installed == [runtime.PRIMARY_PIN.version, runtime.LEGACY_PIN.version]
+     out = capsys.readouterr().out
++    assert (
++        f"selected MXC {runtime.PRIMARY_PIN.version}: the built-in container API set is present"
++        in out
++    )
+     assert f"cannot run MXC {runtime.PRIMARY_PIN.version}" in out
+-    assert f"MXC {runtime.BASE_CONTAINER_PINS[1].version} installed and validated" in out
++    assert f"MXC {runtime.LEGACY_PIN.version} installed and validated" in out
++
++
++@pytest.mark.parametrize("api", [False, True])
++def test_the_installer_downloads_only_the_selected_release(tmp_path, monkeypatch, capsys, api):
++    runtime = installer.mxc_runtime
++    installed = _auto_primary(monkeypatch, tmp_path)
++    monkeypatch.setattr(runtime, "selection", _REAL_SELECTION)
++    monkeypatch.setattr(runtime.sys, "platform", "win32")
++    monkeypatch.setattr(runtime, "builtin_container_api_present", lambda: api)
++    assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
++    expected = runtime.PRIMARY_PIN if api else runtime.LEGACY_PIN
++    assert installed == [expected.version]
++    out = capsys.readouterr().out
++    assert f"selected MXC {expected.version}: the built-in container API set is " in out
++    assert not runtime.demoted_by_probe((1, 29000, 1))
+ 
+ 
+-def test_the_ladder_starts_below_a_release_already_demoted_here(tmp_path, monkeypatch):
++def test_a_release_already_demoted_here_installs_only_the_fallback(tmp_path, monkeypatch):
+     runtime = installer.mxc_runtime
+-    ladder = runtime.BASE_CONTAINER_PINS
+     installed = _auto_primary(monkeypatch, tmp_path, tier = None)
+-    monkeypatch.setattr(runtime, "target_pin", lambda: ladder[1])
+-    runtime.record_probe_demotion("tier: None", versions = (ladder[0].version,))
++    monkeypatch.setattr(runtime, "selection", _REAL_SELECTION)
++    monkeypatch.setattr(runtime.sys, "platform", "win32")
++    monkeypatch.setattr(runtime, "builtin_container_api_present", lambda: True)
++    runtime.record_probe_demotion("tier: None", versions = (runtime.PRIMARY_PIN.version,))
+     assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+-    assert installed == [pin.version for pin in (*ladder[1:], runtime.LEGACY_PIN)]
+-    # The earlier demotion is kept alongside the new ones.
+-    assert runtime.demoted_versions((1, 29000, 1)) == {pin.version for pin in ladder}
++    assert installed == [runtime.LEGACY_PIN.version]
+ 
+ 
+ def test_a_probe_that_cannot_run_never_demotes(tmp_path, monkeypatch):
+diff --git a/studio/backend/tests/test_mxc_launch_memo.py b/studio/backend/tests/test_mxc_launch_memo.py
+index 91eeee76cf..df0807a785 100644
+--- a/studio/backend/tests/test_mxc_launch_memo.py
++++ b/studio/backend/tests/test_mxc_launch_memo.py
+@@ -20,6 +20,7 @@ def windows_pin_inputs(monkeypatch, tmp_path):
+     release = (1, 26100, 1)
+     monkeypatch.setattr(mxc_runtime, "_windows_release", lambda: release)
+     monkeypatch.setattr(mxc_runtime, "builtin_container_supported", lambda _release: True)
++    monkeypatch.setattr(mxc_runtime, "builtin_container_api_present", lambda: None)
+     reads = {"marker": 0, "installed": 0}
+     real_demoted = mxc_runtime.demoted_versions
+ 
+@@ -64,8 +65,8 @@ def test_each_launch_rereads_the_pin_so_a_new_marker_applies_to_the_next(windows
+         assert mxc_runtime.selected_pin() is mxc_runtime.PRIMARY_PIN
+     demote()
+     with scan_memo():
+-        assert mxc_runtime.selected_pin() is mxc_runtime.BASE_CONTAINER_PINS[1]
+-        assert mxc_runtime.selected_pin() is mxc_runtime.BASE_CONTAINER_PINS[1]
++        assert mxc_runtime.selected_pin() is mxc_runtime.LEGACY_PIN
++        assert mxc_runtime.selected_pin() is mxc_runtime.LEGACY_PIN
+     assert reads["marker"] == 2
+ 
+ 
+@@ -74,7 +75,7 @@ def test_outside_a_launch_every_ask_is_live(windows_pin_inputs):
+     reads, demote = windows_pin_inputs
+     assert mxc_runtime.selected_pin() is mxc_runtime.PRIMARY_PIN
+     demote()
+-    assert mxc_runtime.selected_pin() is mxc_runtime.BASE_CONTAINER_PINS[1]
++    assert mxc_runtime.selected_pin() is mxc_runtime.LEGACY_PIN
+     assert reads["marker"] == 2
+ 
+ 
+diff --git a/studio/backend/tests/test_mxc_pin.py b/studio/backend/tests/test_mxc_pin.py
+index 9a0afb8a86..61056d5318 100644
+--- a/studio/backend/tests/test_mxc_pin.py
++++ b/studio/backend/tests/test_mxc_pin.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import json
+ import os
+ import re
++import sys
+ import urllib.request
+ 
+ import pytest
+@@ -69,10 +70,13 @@ def _windows(
+     release,
+     *,
+     demoted = None,
++    api = None,
+ ):
+     monkeypatch.delenv(mxc_runtime.PIN_ENV, raising = False)
+     monkeypatch.setattr(mxc_runtime.sys, "platform", "win32")
+     monkeypatch.setattr(mxc_runtime, "_windows_release", lambda: release)
++    # The built-in container API set: None = it could not be asked, so the documented floors decide.
++    monkeypatch.setattr(mxc_runtime, "builtin_container_api_present", lambda: api)
+     monkeypatch.setattr(
+         mxc_runtime,
+         "demoted_versions",
+@@ -105,11 +109,100 @@ def _windows(
+         ((1, 22631, -1), _LEGACY),  # ...and so is a release older than the table
+     ],
+ )
+-def test_the_pin_follows_windows_built_in_container_support(monkeypatch, release, pin):
++def test_without_the_api_set_the_documented_floors_pick_the_pin(monkeypatch, release, pin):
+     _windows(monkeypatch, release)
+     assert mxc_runtime.selected_pin() is pin
+ 
+ 
++_X64_ARM64 = pytest.mark.parametrize("architecture", ["x86_64", "arm64"])
++
++
++# (product type, build, UBR), what IsApiSetImplemented answers, the pin. The API set is what every MXC
++# release checks before it reports the base-container tier, so it wins over the build table both ways.
++_MATRIX = [
++    ((3, 20348, 6019), False, _LEGACY),  # Windows Server 2022: below build 26100
++    ((3, 20348, 6019), True, _LEGACY),  # ...below the floor whatever it reports
++    ((1, 22631, 4000), False, _LEGACY),  # Windows 11 23H2
++    ((1, 26100, 9277), False, _LEGACY),  # 24H2 one update below the documented floor
++    ((1, 26100, 9278), True, _PRIMARY),  # 24H2 at the floor
++    ((1, 26100, 9278), False, _LEGACY),  # ...but Windows has not enabled the API set
++    ((1, 26100, 4000), True, _PRIMARY),  # ...or has it below the documented floor
++    ((3, 26100, 34034), False, _LEGACY),  # Windows Server 2025 (windows-latest)
++    ((1, 26200, 9168), False, _LEGACY),  # the RTX 5090 desktop
++    ((1, 26200, 9278), True, _PRIMARY),
++    ((1, 26200, 10251), True, _PRIMARY),  # windows-11-arm, AMD CI Windows 11
++    ((1, 26200, 10251), False, _LEGACY),  # a missing feature beats the build
++    ((1, 26300, 9549), False, _LEGACY),  # 26H2 / Insider below its floor
++    ((1, 26300, 9550), True, _PRIMARY),
++    ((1, 26300, 8000), True, _PRIMARY),  # an Insider flight that already has it
++    ((1, 28000, 3086), True, _PRIMARY),  # 26H1, the RTX Spark laptop
++    ((1, 28000, 2803), False, _LEGACY),
++    ((1, 29000, 1), True, _PRIMARY),  # newer than the table
++    ((1, 29000, 1), False, _LEGACY),
++    (None, True, _PRIMARY),  # an unreadable release: the API set still answers
++    (None, False, _LEGACY),
++]
++
++
++@_X64_ARM64
++@pytest.mark.parametrize(("release", "api", "pin"), _MATRIX)
++def test_the_selector_picks_one_pin_from_the_os_facts(monkeypatch, release, api, pin, architecture):
++    monkeypatch.setattr(mxc_runtime, "_expected_architecture", lambda: architecture)
++    chosen, reason = mxc_runtime.choose_pin(release, api)
++    assert chosen is pin
++    assert reason
++    # The pick ships for this architecture, so the installer downloads exactly one package.
++    assert (architecture, "exec") in chosen.artifacts
++    _windows(monkeypatch, release, api = api)
++    assert mxc_runtime.target_pin() is pin
++    assert mxc_runtime.selected_pin() is pin
++
++
++@pytest.mark.parametrize("api", [True, None])
++def test_a_release_the_probe_demoted_gets_the_fallback_whatever_the_api_set_says(monkeypatch, api):
++    chosen, reason = mxc_runtime.choose_pin((1, 26200, 10251), api, frozenset({_PRIMARY.version}))
++    assert chosen is _LEGACY
++    assert "failed its probe" in reason
++
++
++def test_the_selector_never_picks_an_older_base_container_pin():
++    # They share one OS requirement: the answer is the newest one, or 1.0.1.
++    picks = {
++        mxc_runtime.choose_pin(release, api, demoted)[0]
++        for release, api, _pin in _MATRIX
++        for demoted in (frozenset(), frozenset({_PRIMARY.version}), frozenset({_PREVIOUS.version}))
++    }
++    picks |= {
++        mxc_runtime.choose_pin((1, build, ubr), None)[0]
++        for build in (20348, 22000, 22631, 26100, 26150, 26200, 26300, 27000, 28000, 29000)
++        for ubr in (-1, 0, 2803, 2804, 9277, 9278, 9549, 9550, 99999)
++    }
++    assert picks == {_PRIMARY, _LEGACY}
++
++
++def test_the_api_set_is_asked_only_on_windows(monkeypatch):
++    monkeypatch.setattr(mxc_runtime.sys, "platform", "linux")
++    mxc_runtime.builtin_container_api_present.cache_clear()
++    try:
++        assert mxc_runtime.builtin_container_api_present() is None
++    finally:
++        mxc_runtime.builtin_container_api_present.cache_clear()
++
++
++def test_the_api_set_name_is_the_one_mxc_checks():
++    # secenv.rs SECURITY_ENVIRONMENT_API_SET, identical in MXC 1.0.1, 1.1.0, 1.2.0 and 1.3.0.
++    assert (
++        mxc_runtime.SECURITY_ENVIRONMENT_API_SET
++        == "api-win-appmodel-processmodel~securityenvironment"
++    )
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason = "asks this Windows itself")
++def test_the_api_set_answers_on_windows():
++    mxc_runtime.builtin_container_api_present.cache_clear()
++    assert mxc_runtime.builtin_container_api_present() in (True, False)
++
++
+ def _managed_files(
+     monkeypatch,
+     tmp_path,
+@@ -166,10 +259,10 @@ def test_an_installed_older_rung_keeps_running_until_the_installer_replaces_it(
+     assert mxc_runtime.selected_pin() is _PREVIOUS
+ 
+ 
+-def test_an_installed_rung_demoted_on_this_release_is_not_kept(monkeypatch, tmp_path):
++def test_an_installed_base_container_pin_demoted_on_this_release_is_not_kept(monkeypatch, tmp_path):
+     _windows(monkeypatch, (1, 26200, 9999), demoted = True)
+     _managed_files(monkeypatch, tmp_path, _PRIMARY, prep = False)
+-    assert mxc_runtime.selected_pin() is _PREVIOUS
++    assert mxc_runtime.selected_pin() is _LEGACY
+ 
+ 
+ def test_a_forced_pin_ignores_what_is_installed(monkeypatch, tmp_path):
+@@ -179,12 +272,15 @@ def test_a_forced_pin_ignores_what_is_installed(monkeypatch, tmp_path):
+     assert mxc_runtime.selected_pin() is _PRIMARY
+ 
+ 
+-def test_a_probe_demotion_moves_a_supported_looking_windows_down_the_ladder(monkeypatch):
+-    _windows(monkeypatch, (1, 29000, 1), demoted = True)
+-    assert mxc_runtime.selected_pin() is _PREVIOUS
++@pytest.mark.parametrize("api", [True, None])
++def test_a_probe_demotion_moves_a_supported_looking_windows_to_the_fallback(monkeypatch, api):
++    _windows(monkeypatch, (1, 29000, 1), demoted = True, api = api)
++    assert mxc_runtime.selected_pin() is _LEGACY
+ 
+ 
+-def test_the_ladder_is_newest_first_and_ends_at_the_legacy_pin():
++def test_the_compatibility_table_is_newest_first_and_ends_at_the_legacy_pin():
++    assert [pin for pin, _builtin in mxc_runtime.COMPATIBILITY] == list(mxc_runtime.PINS)
++    assert [builtin for _pin, builtin in mxc_runtime.COMPATIBILITY] == [True, True, True, False]
+     versions = [
+         tuple(int(part) for part in pin.version.split("."))
+         for pin in mxc_runtime.BASE_CONTAINER_PINS
+@@ -199,13 +295,16 @@ def test_the_ladder_is_newest_first_and_ends_at_the_legacy_pin():
+     ("demoted", "expected"),
+     [
+         ([], "primary"),
+-        (["primary"], "previous"),
+-        (["primary", "previous"], "oldest"),
++        (["primary"], "legacy"),
++        (["primary", "previous"], "legacy"),
+         (["primary", "previous", "oldest"], "legacy"),
+-        (["previous"], "primary"),
++        # A marker an older Studio wrote: any BaseContainer pin failing means they all would.
++        (["previous"], "legacy"),
++        (["oldest"], "legacy"),
++        (["1.0.9"], "primary"),
+     ],
+ )
+-def test_each_rung_a_release_demoted_is_skipped(monkeypatch, tmp_path, demoted, expected):
++def test_a_demotion_marker_picks_the_fallback_in_one_step(monkeypatch, tmp_path, demoted, expected):
+     pins = {
+         "primary": _PRIMARY,
+         "previous": _PREVIOUS,
+@@ -216,18 +315,22 @@ def test_each_rung_a_release_demoted_is_skipped(monkeypatch, tmp_path, demoted,
+     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
+     monkeypatch.setattr(mxc_runtime.sys, "platform", "win32")
+     monkeypatch.setattr(mxc_runtime, "_windows_release", lambda: (1, 26200, 9999))
++    monkeypatch.setattr(mxc_runtime, "builtin_container_api_present", lambda: True)
+     if demoted:
+         mxc_runtime.record_probe_demotion(
+-            "tier: None", versions = tuple(pins[name].version for name in demoted)
++            "tier: None",
++            versions = tuple(pins[name].version if name in pins else name for name in demoted),
+         )
+     assert mxc_runtime.target_pin() is pins[expected]
+ 
+ 
+-@pytest.mark.parametrize("version", [_PRIMARY.version, _LEGACY.version])
+-def test_the_environment_can_force_either_pin(monkeypatch, version):
+-    _windows(monkeypatch, (3, 26100, 1))
++@pytest.mark.parametrize("version", [pin.version for pin in mxc_runtime.PINS])
++@pytest.mark.parametrize("api", [True, False])
++def test_the_environment_can_force_any_pin(monkeypatch, version, api):
++    _windows(monkeypatch, (3, 26100, 1), api = api)
+     monkeypatch.setenv(mxc_runtime.PIN_ENV, version)
+     assert mxc_runtime.selected_pin().version == version
++    assert mxc_runtime.selection()[1] == f"{mxc_runtime.PIN_ENV}={version}"
+ 
+ 
+ def test_an_unknown_forced_version_is_ignored(monkeypatch):
+@@ -257,13 +360,13 @@ def test_a_fallback_recorded_on_an_unreadable_release_keeps_applying(monkeypatch
+     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
+     monkeypatch.setattr(mxc_runtime.sys, "platform", "win32")
+     monkeypatch.setattr(mxc_runtime, "_windows_release", lambda: None)
++    monkeypatch.setattr(mxc_runtime, "builtin_container_api_present", lambda: None)
+     assert mxc_runtime.selected_pin() is _PRIMARY
+     mxc_runtime.record_probe_demotion("tier: None")
+-    assert mxc_runtime.selected_pin() is _PREVIOUS
+-    mxc_runtime.record_probe_demotion(
+-        "tier: None", versions = tuple(pin.version for pin in mxc_runtime.BASE_CONTAINER_PINS)
+-    )
+     assert mxc_runtime.selected_pin() is _LEGACY
++    assert mxc_runtime.demoted_versions() == {
++        pin.version for pin in mxc_runtime.BASE_CONTAINER_PINS
++    }
+ 
+ 
+ def test_an_unreadable_update_revision_keeps_the_product_type_and_build(monkeypatch):
+diff --git a/studio/install_mxc_prebuilt.py b/studio/install_mxc_prebuilt.py
+index 0af9224319..e2187385a4 100644
+--- a/studio/install_mxc_prebuilt.py
++++ b/studio/install_mxc_prebuilt.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+-"""Install Microsoft's pinned MXC runtime for Studio on Windows: the newest BaseContainer release this Windows runs (1.3.0, then 1.2.0, then 1.1.0), or 1.0.1 without BaseContainer."""
++"""Install Microsoft's pinned MXC runtime for Studio on Windows: the one release this Windows runs, chosen from its OS facts (1.3.0 with the built-in container, else 1.0.1)."""
+ 
+ from __future__ import annotations
+ 
+@@ -291,47 +291,28 @@ def _require_builtin_container(
+     print(f"[mxc-prebuilt] {problem}; installing it", file = sys.stderr)
+ 
+ 
+-def _install_newest_runnable(
+-    install_dir: Path, first: mxc_runtime.MxcPin
++def _install_selected(
++    install_dir: Path, pin: mxc_runtime.MxcPin
+ ) -> tuple[bool, mxc_runtime.MxcPin]:
+-    """Walk the BaseContainer ladder from ``first``, newest first, and keep the first pin this Windows runs.
+-
+-    Each candidate is qualified by its own `wxc-exec --probe` before it replaces anything; when none
+-    qualifies, MXC 1.0.1 (AppContainer + DACL fallback) is installed. (changed, installed pin)."""
+-    ladder = mxc_runtime.BASE_CONTAINER_PINS
+-    demoted = mxc_runtime.demoted_versions()
+-    candidates = [
+-        pin for pin in ladder[ladder.index(first) :] if pin is first or pin.version not in demoted
+-    ]
+-    failed: list[tuple[mxc_runtime.MxcPin, NoBuiltinContainer]] = []
+-    chosen = None
+-    for pin in candidates:
+-        qualify = functools.partial(_require_builtin_container, install_dir = install_dir, pin = pin)
+-        try:
+-            changed = install_mxc_release(install_dir, pin, qualify = qualify)
+-        except NoBuiltinContainer as exc:
+-            print(
+-                f"[mxc-prebuilt] this Windows cannot run MXC {pin.version} ({exc}); trying an older release"
+-            )
+-            failed.append((pin, exc))
+-            continue
+-        chosen = pin
+-        break
+-    if chosen is None:
+-        print(
+-            f"[mxc-prebuilt] this Windows has no built-in container for MXC "
+-            f"{', '.join(pin.version for pin, _exc in failed)}; installing MXC "
+-            f"{mxc_runtime.LEGACY_PIN.version} for the fallback sandbox"
+-        )
+-        changed = install_mxc_release(install_dir, mxc_runtime.LEGACY_PIN)
+-        chosen = mxc_runtime.LEGACY_PIN
+-    if failed:
+-        # Only once a runtime is in place: a failed fallback retries the whole choice next time.
+-        mxc_runtime.record_probe_demotion(
+-            "; ".join(f"MXC {pin.version} {exc}" for pin, exc in failed),
+-            versions = tuple(sorted(demoted | {pin.version for pin, _exc in failed})),
+-        )
+-    return changed, chosen
++    """Install the one BaseContainer ``pin`` the selector chose, qualified by its own `wxc-exec --probe`.
++
++    Only when that probe reports another tier does it fall back one step, to MXC 1.0.1 (AppContainer +
++    DACL), and record that for this Windows release. The BaseContainer pins share one OS requirement,
++    so no older one is tried. (changed, installed pin)."""
++    qualify = functools.partial(_require_builtin_container, install_dir = install_dir, pin = pin)
++    try:
++        return install_mxc_release(install_dir, pin, qualify = qualify), pin
++    except NoBuiltinContainer as exc:
++        failure = exc
++    legacy = mxc_runtime.LEGACY_PIN
++    print(
++        f"[mxc-prebuilt] this Windows cannot run MXC {pin.version} ({failure}); "
++        f"installing MXC {legacy.version} for the fallback sandbox"
++    )
++    changed = install_mxc_release(install_dir, legacy)
++    # Only once a runtime is in place: a failed fallback asks the newest pin again next time.
++    mxc_runtime.record_probe_demotion(f"MXC {pin.version} {failure}")
++    return changed, legacy
+ 
+ 
+ def install_mxc_release(
+@@ -611,9 +592,10 @@ def main(argv: list[str] | None = None) -> int:
+         parser.error("--install-dir is required")
+     install_dir = args.install_dir.expanduser().resolve()
+     try:
+-        pin = mxc_runtime.target_pin()
++        pin, reason = mxc_runtime.selection()
++        print(f"[mxc-prebuilt] selected MXC {pin.version}: {reason}")
+         if pin in mxc_runtime.BASE_CONTAINER_PINS and mxc_runtime.forced_pin() is None:
+-            changed, pin = _install_newest_runnable(install_dir, pin)
++            changed, pin = _install_selected(install_dir, pin)
+         else:
+             changed = install_mxc_release(install_dir, pin)
+     except KeptCurrentRuntime as exc:
