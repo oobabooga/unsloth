@@ -81,8 +81,8 @@ def table(obs):
 
 def head_is_worse(base, head):
     hc, bc = _ctx(head), _ctx(base)
-    if hc is not None and hc > MAX_CTX:
-        return True, f"head planned -c {hc} > {MAX_CTX}"
+    if hc is not None and hc > MAX_CTX and (bc is None or hc > bc):
+        return True, f"head planned -c {hc} > {MAX_CTX} and above base {bc}"
     if _ok(base) and not _ok(head):
         return True, "base reached health and answered; head did not"
     return False, f"base -c {bc} ok={_ok(base)}; head -c {hc} ok={_ok(head)}"

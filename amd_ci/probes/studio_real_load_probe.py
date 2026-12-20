@@ -240,7 +240,7 @@ if res["port"]:
         res["health"] = {"error": repr(e)[:400]}
     if res["health"].get("status") == 200:
         body = json.dumps({"messages": [{"role": "user", "content": "Reply with exactly: hello from strix halo"}],
-                           "max_tokens": 48, "temperature": 0}).encode()
+                           "max_tokens": 256, "temperature": 0}).encode()
         t = time.time()
         try:
             r = urllib.request.urlopen(urllib.request.Request(
@@ -403,6 +403,9 @@ def main() -> int:
     for k in ("UNSLOTH_STUDIO_HOME", "STUDIO_HOME"):
         env.pop(k, None)
     env["UNSLOTH_HOME"] = str(uhome)
+    # Attempt 1 (auto) installed the Vulkan bundle on this gfx1151 box; the change is about the HIP bundle.
+    env["UNSLOTH_LLAMA_CPP_BACKEND"] = os.environ.get("R32C_LLAMA_BACKEND", "hip")
+    obs["install_llama_backend_request"] = env["UNSLOTH_LLAMA_CPP_BACKEND"]
 
     dl_proc = None
     if not dl_done.is_file():
