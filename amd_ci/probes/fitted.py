@@ -100,7 +100,9 @@ with log.open("w") as f:
                     extra={}
                     if "recovering_thought" in inspect.signature(backend.generate_chat_completion).parameters:
                         extra["recovering_thought"]=True
-                    events=list(backend.generate_chat_completion(messages=[m.model_dump(exclude_none=True) for m in req.messages],enable_thinking=think,thread_id=fixture.THREAD,context_overflow=req.context_overflow,compact_context=req.compact_context,context_policy="checkpoint",**extra))
+                    _,messages,_=route._extract_content_parts(req.messages)
+                    assert messages[1]["content"]==""
+                    events=list(backend.generate_chat_completion(messages=messages,enable_thinking=think,thread_id=fixture.THREAD,context_overflow=req.context_overflow,compact_context=req.compact_context,context_policy="checkpoint",**extra))
                     wire=sent[0]
                     compacted=any(isinstance(e,dict) and e.get("type")=="context_truncated" and e.get("checkpoint_started",True) for e in events)
                     assert compacted and count(wire["messages"])<2048
