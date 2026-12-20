@@ -94,6 +94,41 @@ with log.open("w") as f:
                     answer=(msg.get("content") or "").strip()
                     row=dict(q=i,target=n,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"])
                     print("RESULT",row,flush=True)
+                    if not answer and row["finish"]=="length" and row["has_thought"]:
+                        from core.inference import cut_thought
+                        thought=msg.get("reasoning_content") or msg.get("reasoning")
+                        row["recovery"]={}
+                        for mode in ("note","tail","resume"):
+                            original=thought
+                            tries=[]
+                            row["recovery"][mode]=tries
+                            for step in range(2):
+                                follow=dict(wire)
+                                note=cut_thought.note(False,None)
+                                messages=[dict(role="user",content=q)]
+                                if mode=="resume":
+                                    messages.append(dict(role="assistant",reasoning_content=original[-1024:],content=""))
+                                    follow.update(continue_final_message=True,add_generation_prompt=False)
+                                else:
+                                    if mode=="tail":
+                                        messages.append(dict(role="assistant",content="Working notes (unverified):\n"+original[-768:]))
+                                    messages.append(dict(role="user",content=note+"\nOriginal request: "+q))
+                                follow["messages"]=messages
+                                try:
+                                    reply=send("/v1/chat/completions",follow)
+                                except HTTPError as exc:
+                                    tries.append(dict(error=exc.code))
+                                    break
+                                c=reply["choices"][0]
+                                m=c["message"]
+                                ans=(m.get("content") or "").strip()
+                                tries.append(dict(usage=reply["usage"],visible=bool(ans),correct=ans==expected,finish=c["finish_reason"]))
+                                if ans or c["finish_reason"]!="length":
+                                    break
+                                original=m.get("reasoning_content") or m.get("reasoning") or ""
+                                if not original:
+                                    break
+                            print("RETRY",mode,tries,flush=True)
                     rows.append(row)
                     Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
     finally:
