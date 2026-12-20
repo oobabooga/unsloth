@@ -1,0 +1,255 @@
+diff -ruN a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu	2026-12-20 05:00:41.792192802 -0800
++++ b/ggml/src/ggml-cuda/fusion.cu	2026-12-20 05:00:41.794192798 -0800
+@@ -1,4 +1,5 @@
+ #include "fusion.cuh"
++#include "hc-prompt-gate.h"
+ #include "graph.cuh"
+ #include "gemma4-fuse.cuh"
+ #include "binbcast.cuh"
+@@ -3580,6 +3581,32 @@
+     return enabled;
+ }
+ 
++// GGML_HIP_HC_PROMPT_FUSE=1: the same fused prompt hyper-connection path on HIP RDNA3 / RDNA3.5 / RDNA4 (see
++// hc-prompt-gate.h). Default off; read once per process; always off in non-HIP builds.
++static bool ggml_hip_hc_prompt_fuse_enabled() {
++#ifdef GGML_USE_HIP
++    static const bool enabled = []() {
++        const char * env = getenv("GGML_HIP_HC_PROMPT_FUSE");
++        return env != nullptr && std::strcmp(env, "1") == 0;
++    }();
++    return enabled;
++#else
++    return false;
++#endif // GGML_USE_HIP
++}
++
++// HIP side of the device gate (hc-prompt-gate.h): GGML_HIP_HC_PROMPT_FUSE=1 and an RDNA WMMA device with 32-lane waves and
++// >= 48 KiB shared memory. Never true for an NVIDIA device or in a non-HIP build.
++static bool ggml_hip_hc_prompt_device_ok(const int device) {
++    if (!ggml_hip_hc_prompt_fuse_enabled()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return ggml_cuda_hc_prompt_arch_ok(false, true, GGML_CUDA_CC_IS_NVIDIA(cc), turing_mma_available(cc),
++                                       GGML_CUDA_CC_IS_AMD(cc) && amd_wmma_available(cc),
++                                       ggml_cuda_info().devices[device].warp_size, ggml_cuda_info().devices[device].smpbo);
++}
++
+ struct ggml_cuda_hc_prompt_match {
+     const ggml_tensor * sc_in    = nullptr;
+     const ggml_tensor * sc_out   = nullptr;
+@@ -3628,14 +3655,20 @@
+ //   -> MUL_MAT(mm_down) -> SCALE -> [VIEW ->] SILU -> MUL_MAT(mm_up) -> RESHAPE(g3) -> DSV4_HC_PRE(gated)
+ static bool ggml_cuda_match_hc_prompt(
+         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
+-    if (!ggml_cuda_hc_prompt_fuse_enabled()) {
+-        return false;
++    // GGML_HIP_HC_PROMPT_FUSE on a HIP RDNA WMMA device; otherwise the NVIDIA-only checks below decide, unchanged
++    const bool hip_ok = ggml_hip_hc_prompt_device_ok(device);
++    if (!hip_ok) {
++        if (!ggml_cuda_hc_prompt_fuse_enabled()) {
++            return false;
++        }
+     }
+ 
+     const int    cc    = ggml_cuda_info().devices[device].cc;
+     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
+-        return false;
++    if (!hip_ok) {
++        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
++            return false;
++        }
+     }
+ 
+     m = {};
+@@ -3934,7 +3967,11 @@
+     {
+         static std::atomic<bool> logged{false};
+         if (!logged.exchange(true)) {
+-            GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_CUDA_HC_PROMPT_FUSE=1)\n", __func__);
++            if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
++                GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_CUDA_HC_PROMPT_FUSE=1)\n", __func__);
++            } else {
++                GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_HIP_HC_PROMPT_FUSE=1)\n", __func__);
++            }
+         }
+     }
+ 
+diff -ruN a/ggml/src/ggml-cuda/hc-prompt-gate.h b/ggml/src/ggml-cuda/hc-prompt-gate.h
+--- a/ggml/src/ggml-cuda/hc-prompt-gate.h	1969-12-31 16:00:00.000000000 -0800
++++ b/ggml/src/ggml-cuda/hc-prompt-gate.h	2026-12-20 05:00:41.799192787 -0800
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++#pragma once
++
++#include <cstddef>
++
++// Device gate of the fused prompt hyper-connection path (fusion.cu, ggml_cuda_match_hc_prompt), kept free of CUDA/HIP
++// headers so tests/test-hc-prompt-gate.cpp can check it on the CPU.
++//   NVIDIA: GGML_CUDA_HC_PROMPT_FUSE=1 and Turing+ MMA, unchanged.
++//   HIP:    GGML_HIP_HC_PROMPT_FUSE=1 on an RDNA3 / RDNA3.5 / RDNA4 GPU whose MMQ runs on WMMA, with 32-lane waves
++//           (the fused q8_1 producer reduces amax and sums over 32-lane groups like quantize_mmq_q8_1).
++// GGML_CUDA_HC_PROMPT_FUSE never enables a HIP device and GGML_HIP_HC_PROMPT_FUSE never enables an NVIDIA one.
++static inline bool ggml_cuda_hc_prompt_arch_ok(
++        const bool cuda_env, const bool hip_env, const bool is_nvidia, const bool turing_mma,
++        const bool hip_rdna_wmma, const int warp_size, const size_t smpbo) {
++    if (smpbo < 48 * 1024) {
++        return false;
++    }
++    if (is_nvidia) {
++        return cuda_env && turing_mma;
++    }
++    return hip_env && hip_rdna_wmma && warp_size == 32;
++}
+diff -ruN a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+--- a/tests/CMakeLists.txt	2026-12-20 05:00:41.805192774 -0800
++++ b/tests/CMakeLists.txt	2026-12-20 05:00:41.807192770 -0800
+@@ -183,6 +183,8 @@
+ 
+ llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
+ 
++llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
++
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-grammar-radix.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+     set_tests_properties(test-grammar-radix PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_INDEX=1;LLAMA_GRAMMAR_PAIR=0")
+diff -ruN a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-20 05:00:41.812192759 -0800
++++ b/tests/test-backend-ops.cpp	2026-12-20 05:00:41.814192755 -0800
+@@ -6805,6 +6805,63 @@
+     }
+ };
+ 
++// The qwen4exp prompt hyper-connection block that GGML_CUDA_HC_PROMPT_FUSE (NVIDIA) / GGML_HIP_HC_PROMPT_FUSE (HIP RDNA)
++// fuse in ggml_cuda_try_fuse_hc_prompt, built in qwen4exp's node order:
++//   VIEW(inject) -> SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT(Q8_0 down+inject)
++//   -> SCALE -> VIEW -> SILU -> MUL_MAT(Q8_0 up) -> RESHAPE -> DSV4_HC_PRE(gated)
++// Both the new residual streams and the mixed stream are compared.
++struct test_hc_prompt_fuse : public test_case {
++    const int64_t n_embd;
++    const int64_t n_lo;
++    const int64_t n_tokens;
++    ggml_tensor * hp    = nullptr;
++    ggml_tensor * mixed = nullptr;
++
++    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64)
++        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_PROMPT_FUSE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, mixed }; }
++    double max_nmse_err() override { return 5e-4; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t hc = 4;
++
++        ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_tokens);
++        ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, hc, n_tokens);
++        ggml_tensor * lo_prv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_lo + hc, n_tokens); // previous block's down + inject rows
++        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, hc);
++        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc * n_embd, n_lo + hc);
++        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
++
++        ggml_tensor * inject = ggml_view_2d(ctx, lo_prv, hc, n_tokens, lo_prv->nb[1], ggml_row_size(lo_prv->type, n_lo));
++        ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        hp = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
++
++        ggml_tensor * xn  = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w_norm);
++        ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc * n_embd, n_tokens);
++
++        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn2), 1.0f / (float) hc);
++        ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
++        ggml_tensor * gate      = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
++
++        mixed = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn2,  n_embd, hc, n_tokens),
++                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
++        ggml_set_name(mixed, "out");
++        return mixed;
++    }
++};
++
+ struct test_dsv4_hc_chain : public test_case {
+     const ggml_type wtype;
+     const int64_t   n_embd;
+@@ -17344,6 +17401,11 @@
+     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
++    // qwen4exp prompt hyper-connection block (fused under GGML_CUDA_HC_PROMPT_FUSE / GGML_HIP_HC_PROMPT_FUSE)
++    for (int64_t n_tokens : {64, 512, 513}) {
++        test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
++    }
++    test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
+     for (int64_t n_embd : {96, 256}) {
+         for (int64_t n_tokens : {1, 64}) {
+             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
+diff -ruN a/tests/test-hc-prompt-gate.cpp b/tests/test-hc-prompt-gate.cpp
+--- a/tests/test-hc-prompt-gate.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/test-hc-prompt-gate.cpp	2026-12-20 05:00:41.820946090 -0800
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// CPU check of the fused prompt hyper-connection device gate (ggml/src/ggml-cuda/hc-prompt-gate.h):
++//   1. with GGML_HIP_HC_PROMPT_FUSE unset the gate equals the pre-patch NVIDIA-only condition for every input,
++//   2. GGML_CUDA_HC_PROMPT_FUSE never enables a non-NVIDIA device, GGML_HIP_HC_PROMPT_FUSE never an NVIDIA one,
++//   3. HIP needs an RDNA WMMA device with 32-lane waves and >= 48 KiB shared memory.
++#include "../ggml/src/ggml-cuda/hc-prompt-gate.h"
++
++#include <cstdio>
++
++static bool old_gate(bool cuda_env, bool is_nvidia, bool turing_mma, size_t smpbo) {
++    // fusion.cu before the patch: enabled() && IS_NVIDIA && turing_mma_available && smpbo >= 48 KiB
++    return cuda_env && is_nvidia && turing_mma && smpbo >= 48 * 1024;
++}
++
++int main() {
++    const size_t smpbos[]     = { 32 * 1024, 48 * 1024 - 1, 48 * 1024, 64 * 1024, 228 * 1024 };
++    const int    warp_sizes[] = { 32, 64 };
++    int n_checked = 0;
++    int n_fail    = 0;
++    int n_hip_on  = 0;
++
++    for (int bits = 0; bits < 32; ++bits) {
++        const bool cuda_env      = bits & 1;
++        const bool hip_env       = bits & 2;
++        const bool is_nvidia     = bits & 4;
++        const bool turing_mma    = bits & 8;
++        const bool hip_rdna_wmma = bits & 16;
++        for (const size_t smpbo : smpbos) {
++            for (const int ws : warp_sizes) {
++                const bool got = ggml_cuda_hc_prompt_arch_ok(cuda_env, hip_env, is_nvidia, turing_mma, hip_rdna_wmma, ws, smpbo);
++                bool want;
++                if (!hip_env) {
++                    want = old_gate(cuda_env, is_nvidia, turing_mma, smpbo);          // (1) default off: unchanged
++                } else if (is_nvidia) {
++                    want = old_gate(cuda_env, is_nvidia, turing_mma, smpbo);          // (2) HIP env ignored on NVIDIA
++                } else {
++                    want = hip_rdna_wmma && ws == 32 && smpbo >= 48 * 1024;           // (3) HIP RDNA, any CUDA env
++                }
++                if (!is_nvidia && !hip_env && got) {
++                    want = false;                                                     // (2) CUDA env alone never enables HIP
++                }
++                n_hip_on += got && !is_nvidia;
++                ++n_checked;
++                if (got != want) {
++                    ++n_fail;
++                    fprintf(stderr, "FAIL cuda_env=%d hip_env=%d nvidia=%d turing=%d rdna_wmma=%d ws=%d smpbo=%zu got=%d want=%d\n",
++                            cuda_env, hip_env, is_nvidia, turing_mma, hip_rdna_wmma, ws, smpbo, got, want);
++                }
++            }
++        }
++    }
++    printf("hc-prompt-gate: %d cases, %d failures, %d HIP-enabled cases\n", n_checked, n_fail, n_hip_on);
++    return n_fail == 0 && n_hip_on > 0 ? 0 : 1;
++}
