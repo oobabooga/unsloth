@@ -118,6 +118,9 @@ def main():
     ap.add_argument("--models", required=True, help="comma list of keys, run in order; key:R sets R rounds")
     ap.add_argument("--aa", default="", help="model key that also gets the U_hip_aa arm")
     ap.add_argument("--budget-min", type=float, default=70, help="past this, remaining models drop to 2 rounds")
+    ap.add_argument("--cap-ctx", type=int, default=0, help="when Studio's -c exceeds this (either bundle), also run U_hip_c / U_vk_c "
+                    "(+ U_hip_c_aa on --aa): Studio's argv with only -c set to this value (run 1 on Windows: HIP 'unspecified launch "
+                    "failure' at -c 1048576 on qwen4 / inkling / nemochonk, Vulkan compute-buffer OOM on inkling)")
     a = ap.parse_args()
     W = os.path.abspath(a.work); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True)
     order = [(m.split(":")[0], int(m.split(":")[1]) if ":" in m else 3) for m in a.models.split(",")]
@@ -205,8 +208,21 @@ def main():
                 status["notes"].append("%s %s skipped: capture %s missing" % (key, name, cp)); continue
             env = {I.LIBVAR: os.pathsep.join([bins[b], os.environ.get(I.LIBVAR, "")])}
             env.update({k: v for k, v in caps[cp]["env"].items() if k.startswith(("GGML_", "HIP_", "HSA_", "ROC", "LLAMA_", "AMD_", "GPU_", "RADV_", "MESA_"))})
+            if I.WIN and caps[cp]["env"].get("PATH"):  # Studio's own Windows launch PATH (bundle dir first, then torch\lib)
+                env["PATH"] = caps[cp]["env"]["PATH"]
             arms.append({"name": name, "cmd": [os.path.join(bins[b], I.SERVER), "-m", main_f, "--host", "127.0.0.1", "--port", str(I.PORT)] + caps[cp]["argv"],
                          "port": I.PORT, "ready_s": 1500, "extra_body": I.EX, "env": env, "files": [f for f in files if os.path.exists(f)]})
+        over = a.cap_ctx and any("-c" in c["argv"] and int(c["argv"][c["argv"].index("-c") + 1]) > a.cap_ctx for c in caps.values())
+        if over:
+            status["notes"].append("%s: Studio -c over %d, capped arms U_hip_c / U_vk_c added" % (key, a.cap_ctx))
+            for src_name, nm in (("U_hip", "U_hip_c"), ("U_vk", "U_vk_c"), ("U_hip_aa", "U_hip_c_aa")):
+                x0 = next((x for x in arms if x["name"] == src_name), None)
+                if x0 is None:
+                    continue
+                cmd = list(x0["cmd"])
+                if "-c" in cmd:
+                    cmd[cmd.index("-c") + 1] = str(a.cap_ctx)
+                arms.append(dict(x0, name=nm, cmd=cmd))
         for x in arms:
             log("arm", key, x["name"], " ".join(x["cmd"]), "env", json.dumps({k: v for k, v in x["env"].items() if k != I.LIBVAR}))
         if len(arms) >= 2:
