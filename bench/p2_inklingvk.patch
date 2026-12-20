@@ -1,0 +1,414 @@
+From 574cb633164ccf8ff0a6bdba832c5d99c6dcefab Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 19 Dec 2026 21:17:47 -0800
+Subject: [PATCH] Studio: price Inkling 2's Vulkan chunk copies so ub 1024 at
+ 1M is not picked
+
+On the b13171 Vulkan build each query-row chunk of an Inkling 2 full-attention
+layer gets its own scheduler copy of its f16 mask rows, and the i32 distances
+are copied and made contiguous once: 24 B per cell and ub token. Past the
+0xFFFFFFFC Vulkan tensor cap the contiguous copy runs on the CPU and every
+chunk's distance rows are copied too: 48 B. Inkling-2-Mini at 1M cells, 4 slots
+and ub 1024 then asks 52018217072 bytes and fails to load on gfx1151, while the
+planner priced the ub raise at about 3.5 GiB.
+
+Price the larger of the existing chunk estimate and these copies. ub 512 and
+below price as before; other backends and builds are unchanged.
+UNSLOTH_INKLING2_VULKAN_CHUNK_COPIES=off restores the old price.
+---
+ studio/backend/core/inference/llama_cpp.py    |  76 ++++++-
+ studio/backend/tests/_launch_plan_harness.py  |  21 ++
+ .../tests/fixtures/launch_plan/golden.txt     |  10 +
+ .../test_inkling2_vulkan_chunk_copies.py      | 206 ++++++++++++++++++
+ 4 files changed, 310 insertions(+), 3 deletions(-)
+ create mode 100644 studio/backend/tests/test_inkling2_vulkan_chunk_copies.py
+
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 272a76d56f..853d434ea6 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -7470,6 +7470,8 @@ _INKLING2_BANDED_QUANT_KV_RE = re.compile(rb"flash_attn_ext_banded\w*ggml_type8E
+ _INKLING2_MULTI_SEQ_DENSE_RE = re.compile(rb"inkling2_loop: %zu cache slots exceed")
+ _INKLING2_MULTI_SEQ_DENSE_BUILD = 12649
+ _INKLING2_VULKAN_CHUNKED_FIT_ENV = "UNSLOTH_INKLING2_VULKAN_CHUNKED_FIT"
++# =off drops the per-chunk scheduler copies from that price (_inkling2_vulkan_chunk_copy_bytes).
++_INKLING2_VULKAN_CHUNK_COPIES_ENV = "UNSLOTH_INKLING2_VULKAN_CHUNK_COPIES"
+ # First build with the DSpark speed fixes; b12776 and older run DSpark at 0.56-0.94x of plain decoding.
+ _DSPARK_AUTO_MIN_BUILD = 12823
+ # r12 r75 expert-first: DeepSeek-V4.1-Flash-1214 UD-IQ1_S spilled on one 32 GB CUDA card (RTX 5090). Auto DSpark
+@@ -29513,12 +29515,80 @@ class LlamaCppBackend:
+                 n_swa = n_ctx if swa_full else min(n_ctx, window * slots + ub)
+                 elems = max(elems, self._inkling2_chunk_elems(n_swa, ub, n_head, n_stream))
+         n_kv = _pad_kv_cells(n_ctx)
+-        return int(
+-            self._INKLING2_REL_BIAS_BYTES_PER_HEAD * elems
+-            + (self._INKLING2_BANDED_POS_MASK_BYTES * ub + split_extra) * n_kv
++        fixed = (
++            split_extra * n_kv
+             + self._INKLING2_DENSE_BLOCK_BYTES * n_head * ub * ub
+             + self._INKLING2_RESERVED_RUNTIME_BYTES_PER_UB * ub
+         )
++        chunked = (
++            self._INKLING2_REL_BIAS_BYTES_PER_HEAD * elems
++            + self._INKLING2_BANDED_POS_MASK_BYTES * ub * n_kv
++        )
++        copies = self._inkling2_vulkan_chunk_copy_bytes(
++            n_ctx, ub, n_head, n_parallel = slots, kv_unified = kv_unified, swa_full = swa_full
++        )
++        return int(max(chunked, copies) + fixed)
++
++    # b13171 Vulkan scheduler copies on the chunked path (Inkling-2-Mini, 4 slots, unified, f16, FA on). Flash
++    # attention reads the bias through its indices, but each query-row chunk of an attention layer gets its own
++    # copy of its f16 mask rows (2 B per cell, ub token and layer), and the cache's i32 distances [n_kv, ub] are
++    # copied in and made contiguous once (8 B). Past the Vulkan tensor cap that contiguous copy runs on the CPU
++    # and each chunk's distance rows are copied back too (4 B per layer instead of the 8 B). gfx1151 at 1M cells:
++    # ub 512 reserves 12542 MiB, ub 1024 asks 49608 MiB; RX 7900 XTX at 64K cells: 913 / 1782 MiB at ub 512 /
++    # 1024, and 21982 MiB at ub 8192, where the sliding layers' 12K-cell cache is chunked too.
++    _INKLING2_VK_CHUNK_MASK_BYTES = 2
++    _INKLING2_VK_REL_POS_BYTES = 4
++
++    def _inkling2_attention_slots(self) -> tuple[int, int]:
++        """(full-attention, sliding) cache slots, loop slots expanded; (0, 0) when the pattern is unknown."""
++        pattern = getattr(self, "_sliding_window_pattern", None) or []
++        n_layers = int(getattr(self, "_n_layers", None) or 0)
++        if not pattern or n_layers <= 0:
++            return 0, 0
++        swa = sum(1 for i in range(n_layers) if i < len(pattern) and pattern[i])
++        return n_layers - swa, swa
++
++    def _inkling2_vulkan_chunk_copy_bytes(
++        self,
++        n_ctx: int,
++        ub: int,
++        n_head: int,
++        *,
++        n_parallel: int = 1,
++        kv_unified: Optional[bool] = None,
++        swa_full: bool = False,
++    ) -> int:
++        """Mask and distance copies of the chunked caches; 0 for a cache whose layers run one call each."""
++        if _moe_switch(_INKLING2_VULKAN_CHUNK_COPIES_ENV) == "off":
++            return 0
++        full, swa = self._inkling2_attention_slots()
++        if full + swa <= 0:
++            return 0
++        slots = max(1, int(n_parallel))
++        streams = {1, slots} if kv_unified is None else {1 if kv_unified or slots == 1 else slots}
++        window = self._effective_sliding_window()
++        caches = [(n_ctx, full)]
++        if window > 0 and swa:
++            caches.append((n_ctx if swa_full else min(n_ctx, window * slots + ub), swa))
++        mask, rel = self._INKLING2_VK_CHUNK_MASK_BYTES, self._INKLING2_VK_REL_POS_BYTES
++        best = 0
++        for n_stream in streams:
++            total = 0
++            for cells, layers in caches:
++                n_kv = _pad_kv_cells(math.ceil(max(1, int(cells)) / n_stream))
++                rows = max(1, ub // n_stream) * n_stream
++                if (
++                    layers <= 0
++                    or self._inkling2_chunk_elems(cells, ub, n_head, n_stream)
++                    >= n_kv * rows * n_head
++                ):
++                    continue
++                if rel * n_kv * ub > _VK_MAX_TENSOR_BYTES:
++                    total += (mask + rel) * layers * ub * n_kv
++                else:
++                    total += (mask * layers + 2 * rel) * ub * n_kv
++            best = max(best, total)
++        return best
+ 
+     def _inkling2_banded_pos_reserve_bytes(
+         self,
+diff --git a/studio/backend/tests/_launch_plan_harness.py b/studio/backend/tests/_launch_plan_harness.py
+index 46905f7f09..a27e59c3f3 100644
+--- a/studio/backend/tests/_launch_plan_harness.py
++++ b/studio/backend/tests/_launch_plan_harness.py
+@@ -197,6 +197,21 @@ PROFILES["i24171_off"] = {
+     **PROFILES["i24171"],
+     "env": {"UNSLOTH_INKLING2_VULKAN_CHUNKED_FIT": "off"},
+ }
++# Ryzen AI MAX+ 395 (gfx1151) on the b13171 Vulkan build with a ~100 GB GPU pool (AMD CI): Inkling-2-Mini at
++# 1M cells and 4 slots reserves 12542 MiB of compute at ub 512 and fails to allocate 49608 MiB at ub 1024.
++PROFILES["gfx1151_vk"] = {
++    "igpu": True,
++    "card": "AMD Radeon(TM) 8060S Graphics",
++    "total_mib": 102912,
++    "free_mib": 101656,
++    "ram_mib": 127897,
++    "avail_mib": 120000,
++    "multi_seq_dense_lib": True,
++}
++PROFILES["gfx1151_vk_off"] = {
++    **PROFILES["gfx1151_vk"],
++    "env": {"UNSLOTH_INKLING2_VULKAN_CHUNK_COPIES": "off"},
++}
+ 
+ # --help blocks a profile's build adds to the fixture help text.
+ HELP_EXTRA = {
+@@ -388,6 +403,12 @@ def cells(full = None):
+                     add(group, model, vram, 4, avail + 5, avail = avail)
+     # Qwen4-35B-A3B on that Strix Halo (#24261 kept it in system RAM): the whole model stays on the GPU.
+     add("vulkan-win", "qwen4_35b_a3b_q4kxl", 112, 4, 32, "strix_win")
++    # Inkling-2-Mini with DSpark on a gfx1151 Vulkan pool, its kill switch, and the models that load at 1M there.
++    for group in ("vulkan-linux", "vulkan-win"):
++        for profile in ("gfx1151_vk", "gfx1151_vk_off"):
++            add(group, "inkling2_mini_q4kxl_dspark", 100, 4, 64, profile)
++        for model in ("qwen4_35b_a3b_q4kxl", "nemochonk_95b_a7b_q4kxl", "muse_glimmer_q4kxl"):
++            add(group, model, 100, 4, 64, "gfx1151_vk")
+     pat = os.environ.get("LAUNCH_PLAN_FILTER")
+     if pat:
+         import re
+diff --git a/studio/backend/tests/fixtures/launch_plan/golden.txt b/studio/backend/tests/fixtures/launch_plan/golden.txt
+index 450492f6cb..e69917d662 100644
+--- a/studio/backend/tests/fixtures/launch_plan/golden.txt
++++ b/studio/backend/tests/fixtures/launch_plan/golden.txt
+@@ -1304,6 +1304,8 @@ vulkan-linux|gemma4_26b_a4b_q4kxl|v16|g4|r32|auto  c=134656 np=2 b=- ub=1536 kv=
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v16|g4|r64|hip_auto_lib  c=134656 np=2 b=- ub=1536 kv=-/- fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=8 load=none mmproj=mmproj-F16.gguf
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v24|g4|r32|auto  c=151296 np=1 b=- ub=1120 kv=-/- fa=on spec=mtp:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=8 load=none mmproj=mmproj-F16.gguf
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v32|g4|r32|auto  c=262144 np=4 b=- ub=1120 kv=-/- fa=on spec=mtp:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=8751 ckpt=2 load=none mmproj=mmproj-F16.gguf
++vulkan-linux|inkling2_mini_q4kxl_dspark|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=dspark:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=39410 ckpt=9 load=- mmproj=mmproj-F16.gguf md=dspark-Inkling-2-Mini-Q8_0.gguf
++vulkan-linux|inkling2_mini_q4kxl_dspark|v100|g4|r64|gfx1151_vk_off  c=1048576 np=4 b=- ub=1024 kv=-/- fa=on spec=dspark:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=35870 ckpt=9 load=- mmproj=mmproj-F16.gguf md=dspark-Inkling-2-Mini-Q8_0.gguf
+ vulkan-linux|inkling2_mini_q4kxl_dspark|v24|g4|r32|auto  c=42496 np=4 b=- ub=- kv=q8_0/q8_0 fa=on spec=ngram-mod:dflt fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=4 load=none mmproj=mmproj-F16.gguf
+ vulkan-linux|inkling2_mini_q4kxl|v06|g4|r32|auto  c=32768 np=1 b=- ub=- kv=-/- fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=3099 ckpt=10 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|inkling2_mini_q4kxl|v08|g4|r32|auto  c=32768 np=1 b=- ub=- kv=-/- fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=10 load=- mmproj=mmproj-F16.gguf
+@@ -1316,6 +1318,8 @@ vulkan-linux|inkling2_mini_q4kxl|v24|g4|r32|igpu  c=26624 np=4 b=- ub=- kv=q8_0/
+ vulkan-linux|inkling2_mini_q4kxl|v32|g4|r32|auto  c=111616 np=4 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=4 load=none mmproj=mmproj-F16.gguf
+ vulkan-linux|inkling2_mini_q4kxl|v32|g4|r64|i24171  c=180224 np=2 b=- ub=- kv=f16/f16 fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=9232 ckpt=10 load=none mmproj=mmproj-F16.gguf
+ vulkan-linux|inkling2_mini_q4kxl|v32|g4|r64|i24171_off  c=180224 np=2 b=- ub=- kv=f16/f16 fa=on spec=none fit=on ft=978 ngl=- ncmoe=- moe=- share=- cram=9232 ckpt=10 load=none mmproj=mmproj-F16.gguf
++vulkan-linux|muse_glimmer_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=19884 ckpt=20 load=none mmproj=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
++vulkan-linux|nemochonk_95b_a7b_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=ngram-mod:dflt fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=16743 ckpt=29 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen36_35b_a3b_q4kxl|v06|g4|r32|auto  c=97536 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=2304 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen36_35b_a3b_q4kxl|v08|g4|r32|auto  c=134400 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=2955 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen36_35b_a3b_q4kxl|v10|g4|r32|auto  c=171264 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=3704 ckpt=26 load=- mmproj=mmproj-F16.gguf
+@@ -1345,9 +1349,15 @@ vulkan-linux|qwen4_35b_a3b_iq3xxs|v24|g4|r32|igpu  c=148480 np=4 b=- ub=- kv=-/-
+ vulkan-linux|qwen4_35b_a3b_iq3xxs|v32|g4|r32|auto  c=424192 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=11096 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v06|g4|r32|auto  c=67584 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=806 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v08|g4|r32|auto  c=90624 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=1575 ckpt=26 load=- mmproj=mmproj-F16.gguf
++vulkan-linux|qwen4_35b_a3b_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=27980 ckpt=25 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v10|g4|r32|auto  c=113920 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=2341 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v12|g4|r32|auto  c=137216 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=mtp:2 fit=on ft=992 ngl=- ncmoe=- moe=- share=- cram=3106 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v16|g4|r32|auto  c=166656 np=2 b=- ub=- kv=q8_0/q8_0 fa=on spec=mtp:2 fit=on ft=992 ngl=- ncmoe=- moe=- share=- cram=- ckpt=13 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v24|g4|r32|auto  c=178432 np=2 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=on ft=1213 ngl=- ncmoe=- moe=- share=- cram=- ckpt=13 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|qwen4_35b_a3b_q4kxl|v32|g4|r32|auto  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=26 load=- mmproj=mmproj-F16.gguf
++vulkan-win|inkling2_mini_q4kxl_dspark|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=dspark:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=9 load=- mmproj=mmproj-F16.gguf md=dspark-Inkling-2-Mini-Q8_0.gguf
++vulkan-win|inkling2_mini_q4kxl_dspark|v100|g4|r64|gfx1151_vk_off  c=1048576 np=4 b=- ub=1024 kv=-/- fa=on spec=dspark:2+md fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=9 load=- mmproj=mmproj-F16.gguf md=dspark-Inkling-2-Mini-Q8_0.gguf
++vulkan-win|muse_glimmer_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=20 load=none mmproj=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
++vulkan-win|nemochonk_95b_a7b_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=- kv=-/- fa=on spec=ngram-mod:dflt fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=29 load=- mmproj=mmproj-F16.gguf
++vulkan-win|qwen4_35b_a3b_q4kxl|v100|g4|r64|gfx1151_vk  c=1048576 np=4 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=25 load=- mmproj=mmproj-F16.gguf
+ vulkan-win|qwen4_35b_a3b_q4kxl|v112|g4|r32|strix_win  c=1048576 np=4 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=6 load=- mmproj=mmproj-F16.gguf
+diff --git a/studio/backend/tests/test_inkling2_vulkan_chunk_copies.py b/studio/backend/tests/test_inkling2_vulkan_chunk_copies.py
+new file mode 100644
+index 0000000000..ef2c764866
+--- /dev/null
++++ b/studio/backend/tests/test_inkling2_vulkan_chunk_copies.py
+@@ -0,0 +1,206 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Inkling-2-Mini on the b13171 Vulkan build: the chunked path's scheduler copies scale with the micro-batch.
++
++AMD CI gfx1151 (Radeon 8060S, ~100 GB pool), 4 slots, unified f16 cache, flash attention: 1M cells reserve
++12542 MiB of compute at ub 512 and ask 49608 MiB at ub 1024 (``failed to allocate Vulkan0 buffer of size
++52018217072``); the ROCm build at ub 1024 needs 6595 MiB.
++"""
++
++from __future__ import annotations
++
++import os
++import sys
++
++import pytest
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++if HERE not in sys.path:
++    sys.path.insert(0, HERE)
++
++from core.inference.llama_cpp import (  # noqa: E402
++    _INKLING2_VULKAN_CHUNK_COPIES_ENV,
++    _INKLING2_VULKAN_CHUNKED_FIT_ENV,
++    _VK_MAX_TENSOR_BYTES,
++    _Inkling2BandedSupport,
++)
++from test_inkling2_banded_quant_kv import _inkling2_mini  # noqa: E402
++
++MIB = 1 << 20
++VULKAN_B13171 = _Inkling2BandedSupport("vulkan", False, False, True, True, True)
++
++# (n_ctx, ub, slots) -> Vulkan0 compute buffer MiB read from b13171 Vulkan logs (4 slots unified, f16, FA on).
++MEASURED = {
++    (1048576, 512, 4): 12542.33,
++    (1048576, 1024, 4): 52018217072 / MIB,
++    (262144, 1024, 4): 6402.85,
++    (131072, 1024, 4): 3342.34,
++    (251392, 512, 4): 3076.36,
++}
++# RX 7900 XTX (RADV NAVI31), same build and shape: priced above, not tightly (the chunk and block terms lead).
++COVERED = {
++    (65536, 512, 4): 913.33,
++    (65536, 1024, 4): 1782.46,
++    (65536, 8192, 4): 23049920640 / MIB,
++}
++
++
++@pytest.fixture(autouse = True)
++def _switches_on(monkeypatch):
++    monkeypatch.delenv(_INKLING2_VULKAN_CHUNK_COPIES_ENV, raising = False)
++    monkeypatch.delenv(_INKLING2_VULKAN_CHUNKED_FIT_ENV, raising = False)
++
++
++def _total_mib(
++    b,
++    ctx,
++    ub,
++    slots,
++    unified = True,
++):
++    return (
++        b._estimate_compute_buffer_bytes(n_ubatch = ub, n_parallel = slots)
++        + b._compute_buffer_ctx_bytes(
++            ctx, ub, "f16", flash_attn = True, n_parallel = slots, kv_unified = unified
++        )
++    ) / MIB
++
++
++def test_full_attention_slots_follow_the_expanded_pattern():
++    b = _inkling2_mini(VULKAN_B13171)
++    assert b._inkling2_attention_slots() == (8, 40)
++    b._sliding_window_pattern = []
++    assert b._inkling2_attention_slots() == (0, 0)
++    assert b._inkling2_vulkan_chunk_copy_bytes(1048576, 1024, 24, n_parallel = 4) == 0
++
++
++@pytest.mark.parametrize("key", sorted(MEASURED))
++def test_price_covers_every_vulkan_reading_without_much_slack(key):
++    ctx, ub, slots = key
++    est = _total_mib(_inkling2_mini(VULKAN_B13171), ctx, ub, slots)
++    assert MEASURED[key] <= est <= MEASURED[key] * 1.25, (key, est)
++
++
++@pytest.mark.parametrize("key", sorted(COVERED))
++def test_price_covers_the_discrete_radv_readings(key):
++    ctx, ub, slots = key
++    assert _total_mib(_inkling2_mini(VULKAN_B13171), ctx, ub, slots) >= COVERED[key]
++
++
++def test_a_chunked_sliding_cache_adds_its_copies():
++    # ub 8192 over 4 slots: the 1024-cell window spans 12288 cells, past one 64-row tile per 2^29 elements.
++    b = _inkling2_mini(VULKAN_B13171)
++    copy = b._inkling2_vulkan_chunk_copy_bytes(65536, 8192, 24, n_parallel = 4, kv_unified = True)
++    assert copy == (2 * 8 + 8) * 8192 * 65536 + (2 * 40 + 8) * 8192 * 12288
++    # ub 1024 keeps the 5120-cell sliding cache in one call per layer.
++    assert (
++        b._inkling2_vulkan_chunk_copy_bytes(65536, 1024, 24, n_parallel = 4, kv_unified = True)
++        == (2 * 8 + 8) * 1024 * 65536
++    )
++
++
++def test_the_old_price_missed_the_ub_1024_readings(monkeypatch):
++    monkeypatch.setenv(_INKLING2_VULKAN_CHUNK_COPIES_ENV, "off")
++    b = _inkling2_mini(VULKAN_B13171)
++    assert _total_mib(b, 1048576, 1024, 4) < MEASURED[(1048576, 1024, 4)] / 3
++    assert _total_mib(b, 262144, 1024, 4) < MEASURED[(262144, 1024, 4)]
++
++
++def test_the_tensor_cap_doubles_the_copies():
++    # The i32 distances [n_kv, ub] pass 0xFFFFFFFC bytes at 1M cells and ub 1024, not one 256-cell step below.
++    b = _inkling2_mini(VULKAN_B13171)
++    below, at = 1048576 - 256, 1048576
++    assert 4 * below * 1024 <= _VK_MAX_TENSOR_BYTES < 4 * at * 1024
++    copy = b._inkling2_vulkan_chunk_copy_bytes
++    assert copy(below, 1024, 24, n_parallel = 4, kv_unified = True) == 24 * 1024 * below
++    assert copy(at, 1024, 24, n_parallel = 4, kv_unified = True) == 48 * 1024 * at
++
++
++@pytest.mark.parametrize("slots,unified", [(1, True), (2, True), (2, False), (4, True), (4, None)])
++def test_ub_512_and_below_price_as_before(monkeypatch, slots, unified):
++    b = _inkling2_mini(VULKAN_B13171)
++    cases = [(c, ub) for c in range(4096, 1_100_000, 30011) for ub in (64, 256, 512)]
++
++    def prices():
++        return [
++            b._compute_buffer_ctx_bytes(
++                c, ub, "f16", flash_attn = True, n_parallel = slots, kv_unified = unified
++            )
++            for c, ub in cases
++        ]
++
++    on = prices()
++    monkeypatch.setenv(_INKLING2_VULKAN_CHUNK_COPIES_ENV, "off")
++    assert prices() == on
++
++
++@pytest.mark.parametrize("unified", [True, False, None])
++def test_rounding_a_context_down_to_256_never_raises_the_price_at_ub_1024(unified):
++    b = _inkling2_mini(VULKAN_B13171)
++    for ctx in range(4096, 1_100_000, 4099):
++        down = ctx // 256 * 256
++        assert b._compute_buffer_ctx_bytes(
++            down, 1024, "f16", n_parallel = 4, kv_unified = unified
++        ) <= b._compute_buffer_ctx_bytes(ctx, 1024, "f16", n_parallel = 4, kv_unified = unified)
++
++
++@pytest.mark.parametrize(
++    "support",
++    [
++        _Inkling2BandedSupport("cuda", True, True, True, True, True),
++        _Inkling2BandedSupport("hip", True, False, True, True, True),
++        _Inkling2BandedSupport("metal", False),
++        _Inkling2BandedSupport("sycl", False, False, True, True, True),
++        _Inkling2BandedSupport("cpu", False, False, True, True, True),
++        _Inkling2BandedSupport("vulkan", False, False, False, False, False),
++    ],
++)
++def test_other_backends_and_unknown_vulkan_builds_are_unchanged(monkeypatch, support):
++    b = _inkling2_mini(support)
++    b._inkling2_metal_indexed = False
++    cases = [(c, ub, s) for c in (131072, 1048576) for ub in (512, 1024, 2048) for s in (1, 4)]
++    on = [b._compute_buffer_ctx_bytes(c, ub, "f16", n_parallel = s) for c, ub, s in cases]
++    monkeypatch.setenv(_INKLING2_VULKAN_CHUNK_COPIES_ENV, "off")
++    assert [b._compute_buffer_ctx_bytes(c, ub, "f16", n_parallel = s) for c, ub, s in cases] == on
++
++
++def test_the_chunked_fit_switch_still_turns_the_whole_price_off(monkeypatch):
++    b = _inkling2_mini(VULKAN_B13171)
++    monkeypatch.setenv(_INKLING2_VULKAN_CHUNKED_FIT_ENV, "off")
++    off = b._compute_buffer_ctx_bytes(1048576, 1024, "f16", n_parallel = 4, kv_unified = True)
++    monkeypatch.setenv(_INKLING2_VULKAN_CHUNK_COPIES_ENV, "off")
++    assert b._compute_buffer_ctx_bytes(1048576, 1024, "f16", n_parallel = 4, kv_unified = True) == off
++
++
++@pytest.fixture(scope = "module")
++def replay(tmp_path_factory):
++    import _launch_plan_harness as H
++    data = H.run_matrix(jobs = 2, only = "|gfx1151_vk", workdir = str(tmp_path_factory.mktemp("lp")))
++    return {
++        (row["cell"]["group"], row["cell"]["model"], row["cell"]["profile"]): row
++        for row in data["results"].values()
++    }
++
++
++def _flag(argv, name):
++    return argv[argv.index(name) + 1] if name in argv else None
++
++
++@pytest.mark.parametrize("group", ["vulkan-linux", "vulkan-win"])
++def test_replay_inkling_keeps_1m_at_ub_512(replay, group):
++    row = replay[(group, "inkling2_mini_q4kxl_dspark", "gfx1151_vk")]
++    argv = row["argv"]
++    assert argv, row.get("error")
++    assert _flag(argv, "-c") == "1048576"
++    assert _flag(argv, "--parallel") == "4"
++    assert "--kv-unified" in argv
++    assert _flag(argv, "--ubatch-size") is None, argv
++    assert _flag(argv, "--spec-type") == "draft-dspark"
++
++
++@pytest.mark.parametrize("group", ["vulkan-linux", "vulkan-win"])
++def test_replay_kill_switch_restores_the_failing_plan(replay, group):
++    argv = replay[(group, "inkling2_mini_q4kxl_dspark", "gfx1151_vk_off")]["argv"]
++    assert _flag(argv, "-c") == "1048576"
++    assert _flag(argv, "--ubatch-size") == "1024"
+-- 
+2.43.0
+
