@@ -1,27 +1,8 @@
-From fcf10c6ceabc6a790627185a4d6ae26870a99d5e Mon Sep 17 00:00:00 2001
-From: Daniel Han <danielhanchen@gmail.com>
-Date: Sat, 19 Dec 2026 22:01:21 -0800
-Subject: [PATCH] Studio: plan Windows HIP on AMD APUs to the WDDM
- shared-memory residency ceiling
-
-On a Windows Strix Halo (gfx1151) HIP reads ~100 GB free, so Auto planned Inkling-2-Mini,
-NemoChonk and Qwen4-35B-A3B at -c 1048576. WDDM then refuses the first submission (PAL result -5,
-a sticky 'unspecified launch failure') once the adapter's Shared Usage passes about two thirds of
-SharedSystemMemory. The torch probe now caps a unified APU's free memory at registry dedicated +
-0.64 x SharedSystemMemory less the adapter's current usage. UNSLOTH_WINDOWS_HIP_SHARED_CAP=off
-restores the old reading; a share in (0, 1] replaces 0.64.
----
- studio/backend/core/inference/llama_cpp.py    |  85 +++++++++
- .../tests/test_windows_hip_apu_shared_cap.py  | 169 ++++++++++++++++++
- studio/backend/utils/hardware/hardware.py     |   7 +
- 3 files changed, 261 insertions(+)
- create mode 100644 studio/backend/tests/test_windows_hip_apu_shared_cap.py
-
 diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
-index 2d32e6543d..f3206ad151 100644
+index 2d32e6543d..bdab6761ed 100644
 --- a/studio/backend/core/inference/llama_cpp.py
 +++ b/studio/backend/core/inference/llama_cpp.py
-@@ -14348,6 +14348,35 @@ def _report_live_llama_timings(callback, chunk) -> None:
+@@ -14348,6 +14348,77 @@ def _report_live_llama_timings(callback, chunk) -> None:
  # Matches llama.cpp's --fit margin; an iGPU's VRAM is shared system RAM.
  _IGPU_HOST_RESERVE_MIB = 1024
  _WINDOWS_APU_CARVE_OUT_TTL_S = 5.0
@@ -33,6 +14,48 @@ index 2d32e6543d..f3206ad151 100644
 +# Vulkan is not affected. UNSLOTH_WINDOWS_HIP_SHARED_CAP: "off" disables, a share in (0, 1] replaces 0.64.
 +_WINDOWS_HIP_SHARED_CAP_ENV = "UNSLOTH_WINDOWS_HIP_SHARED_CAP"
 +_WINDOWS_HIP_SHARED_CAP_SHARE = 0.64
++
++
++# The shared-memory cap above prices what Studio's plan counts, but Windows also keeps the pinned
++# ROCm_Host input buffers (the KQ mask, Inkling's distance rows: up to 6 B x n_ctx x ubatch) and the
++# drafter / projector buffers resident, so a plan inside it can still pass the ceiling. Measured safe
++# on that host with Studio's own argv: Qwen4-35B-A3B at 262144 (fails at 1048576), NemoChonk at 294912
++# (fails at 327680), Inkling-2-Mini at 819200 (fails at 851968). Auto on Windows HIP over a unified APU
++# therefore stops at 262144; an explicit context is never capped. UNSLOTH_WINDOWS_HIP_APU_AUTO_CTX:
++# "off" disables, a positive integer replaces 262144.
++_WINDOWS_HIP_APU_AUTO_CTX_ENV = "UNSLOTH_WINDOWS_HIP_APU_AUTO_CTX"
++_WINDOWS_HIP_APU_AUTO_CTX = 262144
++
++
++def _windows_hip_apu_auto_ctx_cap(
++    binary: Optional[str], env: Optional[Mapping[str, str]] = None
++) -> Optional[int]:
++    """Auto context ceiling for a HIP llama-server over a unified-memory APU on Windows; None elsewhere."""
++    if sys.platform != "win32":
++        return None
++    raw = (
++        ((os.environ if env is None else env).get(_WINDOWS_HIP_APU_AUTO_CTX_ENV) or "")
++        .strip()
++        .lower()
++    )
++    if raw in {"0", "off", "false", "no", "disabled"}:
++        return None
++    cap = _WINDOWS_HIP_APU_AUTO_CTX
++    if raw:
++        try:
++            cap = int(raw) if int(raw) > 0 else cap
++        except ValueError:
++            pass
++    try:
++        if LlamaCppBackend._is_vulkan_backend(binary):
++            return None
++        if "hip" not in LlamaCppBackend._installed_ggml_backends(binary):
++            return None
++        if not LlamaCppBackend._rocm_unified_memory_gpu_ids():
++            return None
++    except Exception:
++        return None
++    return cap
 +
 +
 +def _windows_hip_shared_cap_share(env: Optional[Mapping[str, str]] = None) -> Optional[float]:
@@ -57,7 +80,7 @@ index 2d32e6543d..f3206ad151 100644
  _HOST_RAM_HEADROOM_MIB = 2048
  # The host keeps the larger of a GB floor or a RAM share, else the desktop becomes unusable.
  _CARVEOUT_ADVICE_MIN_HOST_GB = 8
-@@ -20910,6 +20939,53 @@ class LlamaCppBackend:
+@@ -20910,6 +20981,53 @@ class LlamaCppBackend:
          LlamaCppBackend._WINDOWS_APU_CARVE_OUT_FREE = (time.monotonic(), generation, answer)
          return answer
  
@@ -111,7 +134,7 @@ index 2d32e6543d..f3206ad151 100644
      # PHYSICAL integrated ids, keyed per visibility mask; integratedness cannot change under a fixed mask.
      _INTEGRATED_CUDA_IDS: dict[tuple, set[int]] = {}
  
-@@ -23613,6 +23689,15 @@ class LlamaCppBackend:
+@@ -23613,6 +23731,15 @@ class LlamaCppBackend:
                              or LlamaCppBackend._linux_apu_carve_out_free_mib()
                          )
                          raw_mib = min(raw_mib, avail + (carve_out_mib or 0))
@@ -127,12 +150,32 @@ index 2d32e6543d..f3206ad151 100644
                  elif integrated:
                      commit = _windows_integrated_cuda_commit_mib(raw_mib, total_mib)
                      LlamaCppBackend._note_commit_fit_headroom(
+@@ -38193,6 +38320,19 @@ class LlamaCppBackend:
+                         effective_ctx = 0
+                     # An OOM recovery never plans a bigger Auto context than the load that crashed.
+                     _oom_ctx_cap = self._gpu_oom_ctx_cap(intent) if requested_ctx <= 0 else None
++                    _apu_ctx_cap = (
++                        _windows_hip_apu_auto_ctx_cap(binary) if requested_ctx <= 0 else None
++                    )
++                    if _apu_ctx_cap and (effective_ctx <= 0 or effective_ctx > _apu_ctx_cap):
++                        logger.info(
++                            f"Auto: Windows HIP on a unified-memory APU caps the context at "
++                            f"{_apu_ctx_cap} (native {effective_ctx or 'unknown'}): longer contexts "
++                            f"pass the memory Windows keeps resident for HIP. Set the context length "
++                            f"to go higher, or {_WINDOWS_HIP_APU_AUTO_CTX_ENV}=off."
++                        )
++                        _oom_ctx_cap = (
++                            min(_oom_ctx_cap, _apu_ctx_cap) if _oom_ctx_cap else _apu_ctx_cap
++                        )
+                     if _oom_ctx_cap:
+                         effective_ctx = (
+                             min(effective_ctx, _oom_ctx_cap) if effective_ctx > 0 else _oom_ctx_cap
 diff --git a/studio/backend/tests/test_windows_hip_apu_shared_cap.py b/studio/backend/tests/test_windows_hip_apu_shared_cap.py
 new file mode 100644
-index 0000000000..d4f7ceecbd
+index 0000000000..421f9501a7
 --- /dev/null
 +++ b/studio/backend/tests/test_windows_hip_apu_shared_cap.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,259 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -302,6 +345,96 @@ index 0000000000..d4f7ceecbd
 +        sys.modules, "winreg", t7072._fake_winreg({"{bbbbbbbb-0000-0000-0000-000000000000}": rec})
 +    )
 +    assert "shared_memory_bytes" not in hw._windows_amd_adapter_records_by_luid()[0x14CF5]
++
++
++@pytest.fixture
++def hip_apu(monkeypatch):
++    B = LlamaCppBackend
++    monkeypatch.setattr(lc.sys, "platform", "win32")
++    monkeypatch.delenv(lc._WINDOWS_HIP_APU_AUTO_CTX_ENV, raising = False)
++    state = {"vulkan": False, "backends": frozenset({"cpu", "hip"}), "unified": {0}}
++    monkeypatch.setattr(B, "_is_vulkan_backend", staticmethod(lambda b = None: state["vulkan"]))
++    monkeypatch.setattr(
++        B, "_installed_ggml_backends", staticmethod(lambda b = None: state["backends"])
++    )
++    monkeypatch.setattr(
++        B, "_rocm_unified_memory_gpu_ids", staticmethod(lambda: set(state["unified"]))
++    )
++    return state
++
++
++def test_auto_ctx_cap_scope(hip_apu, monkeypatch):
++    assert lc._windows_hip_apu_auto_ctx_cap("llama-server.exe") == 262144
++    assert (
++        lc._windows_hip_apu_auto_ctx_cap("x", env = {lc._WINDOWS_HIP_APU_AUTO_CTX_ENV: "131072"})
++        == 131072
++    )
++    assert (
++        lc._windows_hip_apu_auto_ctx_cap("x", env = {lc._WINDOWS_HIP_APU_AUTO_CTX_ENV: "junk"})
++        == 262144
++    )
++    for off in ("off", "0", "no"):
++        assert (
++            lc._windows_hip_apu_auto_ctx_cap("x", env = {lc._WINDOWS_HIP_APU_AUTO_CTX_ENV: off})
++            is None
++        )
++    hip_apu["vulkan"] = True
++    assert lc._windows_hip_apu_auto_ctx_cap("x") is None
++    hip_apu["vulkan"] = False
++    hip_apu["backends"] = frozenset({"cpu", "cuda"})
++    assert lc._windows_hip_apu_auto_ctx_cap("x") is None
++    hip_apu["backends"] = frozenset({"cpu", "hip"})
++    hip_apu["unified"] = set()
++    assert lc._windows_hip_apu_auto_ctx_cap("x") is None
++    hip_apu["unified"] = {0}
++    monkeypatch.setattr(lc.sys, "platform", "linux")
++    assert lc._windows_hip_apu_auto_ctx_cap("x") is None
++
++
++def _auto_ctx(
++    tmp_path,
++    monkeypatch,
++    n_ctx = 0,
++):
++    from pathlib import Path
++
++    sys.path.insert(0, str(Path(__file__).resolve().parent))
++    import test_dsv41_measured_auto_sizing as m
++
++    monkeypatch.setattr(LlamaCppBackend, "_INTEGRATED_CUDA_IDS", {})
++    monkeypatch.setattr(lc, "_kv_host_fallback_available", lambda _binary, env = None: True)
++    monkeypatch.setattr(
++        LlamaCppBackend, "_total_system_memory_mib", staticmethod(lambda: 128 * 1024)
++    )
++    cmd, _b = m._auto(
++        tmp_path,
++        vulkan = False,
++        memory = [(0, 101_668, 0)],
++        ram_gib = 120,
++        integrated_cuda = False,
++        n_ctx = n_ctx,
++    )
++    return int(cmd[cmd.index("-c") + 1])
++
++
++# The load path on this (Linux) test host: the scope is covered above, the wiring here.
++def _cap_to(monkeypatch, cap):
++    monkeypatch.setattr(lc, "_windows_hip_apu_auto_ctx_cap", lambda binary, env = None: cap)
++
++
++def test_auto_plan_stops_at_the_cap(tmp_path, monkeypatch):
++    _cap_to(monkeypatch, 262144)
++    assert _auto_ctx(tmp_path, monkeypatch) == 262144
++
++
++def test_auto_plan_without_the_cap_goes_higher(tmp_path, monkeypatch):
++    _cap_to(monkeypatch, None)
++    assert _auto_ctx(tmp_path, monkeypatch) > 262144
++
++
++def test_explicit_context_is_never_capped(tmp_path, monkeypatch):
++    _cap_to(monkeypatch, 262144)
++    assert _auto_ctx(tmp_path, monkeypatch, n_ctx = 524288) == 524288
 diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
 index f3bc8cfb67..563ee90158 100644
 --- a/studio/backend/utils/hardware/hardware.py
@@ -327,6 +460,3 @@ index f3bc8cfb67..563ee90158 100644
                  driver = _parse_windows_driver_version(driver_version)
                  if driver is not None:
                      record["driver_version"] = _format_driver_version(driver)
--- 
-2.43.0
-

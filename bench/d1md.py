@@ -83,7 +83,10 @@ def main():
     for i, key in enumerate(keys):
         if (time.time() - T0) / 60 > a.budget_min:
             status["notes"].append("budget hit before %s" % key); break
-        md = pend.pop(key).result()
+        try:
+            md = pend.pop(key).result(timeout=max(60, a.budget_min * 60 - (time.time() - T0)))
+        except Exception as e:  # noqa: BLE001  (a stalled download must not eat the job)
+            status["notes"].append("%s download not done: %s" % (key, type(e).__name__)); log(status["notes"][-1]); break
         if i + 1 < len(keys):
             pend[keys[i + 1]] = dl.submit(M.get_model, W, keys[i + 1])
         main_f = os.path.join(md, D.ARGV[key][0])
@@ -132,6 +135,7 @@ def main():
     status["total_min"] = round((time.time() - T0) / 60, 1)
     json.dump(status, open(os.path.join(O, "status.json"), "w", encoding="utf-8"), indent=1)
     log("done", json.dumps(status))
+    sys.stdout.flush(); os._exit(0)  # a stuck download thread must not hold the job
 
 
 if __name__ == "__main__":
