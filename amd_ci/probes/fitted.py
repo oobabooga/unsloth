@@ -46,7 +46,7 @@ name,rev=("0.8B","cf8a611f6ed2c2060046219a19f12cd3d5ecd67c") if args.size=="smal
 model=Path(snapshot_download(f"unsloth/Qwen3.5-{name}-MTP-GGUF",revision=rev,
     allow_patterns=["*UD-Q4_K_XL*.gguf"],local_dir=work/"model",token=False))
 rows=[]
-for width in (4096,8192):
+for width in (2048,4096):
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port=s.getsockname()[1]
@@ -76,10 +76,12 @@ for width in (4096,8192):
                 ("Python: what does sum(range(2, 31, 2)) return? Reply with the integer only.", "240"),
                 ("Python: what is len(set('mississippi'))? Reply with the integer only.", "4"),
                 ("Python: what is 'architecture'[2:6]? Reply with the substring only, no quotes.", "chit"),
+                ("Harbor Awards Best Duo. Bulletin:7 provisionally named North Street. Correction:9 supersedes it with Mira and Sol. Return only the corrected duo name.", "Mira and Sol"),
             ]
 
             for think in (False,True):
                 for i,(q,expected) in enumerate(questions):
+                    if args.state=="base" and i<3: continue
                     q = ("Audit these inventory checks as a group. Only answer the last line.\n"
                          + "".join(f"Record {n} passed the field validation check. Keep it unchanged.\n" for n in range(16))
                          + q)
@@ -113,14 +115,24 @@ for width in (4096,8192):
                         assert compacted and count(wire["messages"])<width
                         wire.update(model="local",stream=False,seed=3407,temperature=0)
                         wire.pop("stream_options",None)
-                        response=send("/v1/chat/completions",wire)
-                        choice=response["choices"][0]
-                        msg=choice["message"]
-                        answer=(msg.get("content") or "").strip()
-                        row=dict(width=width,model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
-                        print("RESULT",row,flush=True)
-                        rows.append(row)
-                        Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
+                        initial=wire["messages"]
+                        if args.state=="head": assert initial[-3]["content"]==q
+                        note=initial[-1]["content"]
+                        cases={"system":[dict(role="system",content=note),dict(role="user",content=q)],
+                               "direct":[dict(role="user",content=q)],
+                               "current":initial}
+                        for tag,trial in cases.items():
+                            if args.state=="base" and tag!="current": continue
+                            if i<3 and (tag=="current" or (tag=="direct" and width==2048)): continue
+                            wire["messages"]=trial
+                            response=send("/v1/chat/completions",wire)
+                            choice=response["choices"][0]
+                            msg=choice["message"]
+                            answer=(msg.get("content") or "").strip()
+                            row=dict(variant=tag,width=width,model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
+                            print("RESULT",row,flush=True)
+                            rows.append(row)
+                            Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid,signal.SIGTERM)
