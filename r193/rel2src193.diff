@@ -1,0 +1,1386 @@
+diff -ruN a/cmake/build-info.cmake b/cmake/build-info.cmake
+--- a/cmake/build-info.cmake	2026-12-20 01:36:01.771208019 -0800
++++ b/cmake/build-info.cmake	2026-12-20 01:36:01.774972227 -0800
+@@ -1,5 +1,5 @@
+-set(BUILD_NUMBER 13171)
+-set(BUILD_COMMIT "368fbb730")
++set(BUILD_NUMBER 0)
++set(BUILD_COMMIT "unknown")
+ set(BUILD_COMPILER "unknown")
+ set(BUILD_TARGET "unknown")
+ 
+@@ -46,6 +46,3 @@
+ else()
+     set(BUILD_TARGET "${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}")
+ endif()
+-
+-# Unsloth fingerprint: shows in --version and strings.
+-set(BUILD_TARGET "${BUILD_TARGET} (Compiled by the Unsloth team)")
+diff -ruN a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp	2026-12-20 01:36:01.845903440 -0800
++++ b/common/common.cpp	2026-12-20 01:36:01.863126272 -0800
+@@ -1760,15 +1760,32 @@
+     // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
+     // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
+     const int32_t n_batch_old = params.n_batch;
+-    if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
++    if (n_batch_old <= 0 || params.n_ubatch <= 0 || params.n_ubatch_stride > 0) {
+         return;
+     }
++    // LLAMA_MOE_LAYER_MAJOR_STRIDE=1: n_ubatch does not divide n_batch (Studio's -b 2048 -ub 1536, NemoChonk and the 12 GB Qwen4
++    // plans): grow n_batch all the same and split each one-sequence batch in pieces of the old n_batch (llama_batch_allocr::
++    // set_ubatch_stride), so the ubatches stay 1536, 512, 1536, 512, ... and the outputs bit-identical, while a layer-major group
++    // spans several old batches (one expert sweep for up to LLAMA_MOE_LAYER_MAJOR_BATCH tokens instead of two per 2048)
++    int32_t stride = 0;
++    if (n_batch_old % params.n_ubatch != 0) {
++        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_STRIDE");
++        if (e == nullptr || strcmp(e, "1") != 0) {
++            return;
++        }
++        stride = n_batch_old;
++    }
+     n_batch -= n_batch % n_batch_old;
+     if (n_batch <= n_batch_old || n_batch < 2*params.n_ubatch) {
+         return;
+     }
+     params.n_batch  = n_batch;
+     cparams.n_batch = (uint32_t) n_batch;
++    if (stride > 0) {
++        params.n_ubatch_stride  = stride;
++        cparams.n_ubatch_stride = (uint32_t) stride;
++        LOG_INF("%s: MoE cache: ubatches split as in batches of %d tokens (LLAMA_MOE_LAYER_MAJOR_STRIDE=1)\n", __func__, stride);
++    }
+     LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch);
+ }
+ 
+@@ -2625,6 +2642,7 @@
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.kv_resident         = (uint32_t) params.kv_resident;
++    cparams.n_ubatch_stride     = (uint32_t) std::max(0, params.n_ubatch_stride);
+ 
+     return cparams;
+ }
+diff -ruN a/common/common.h b/common/common.h
+--- a/common/common.h	2026-12-20 01:36:01.845903440 -0800
++++ b/common/common.h	2026-12-20 01:36:01.863126272 -0800
+@@ -659,6 +659,7 @@
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+     int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all
++    int32_t n_ubatch_stride = 0; // set by common_fit_apply_lm_batch (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): the n_batch before it grew
+ 
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+diff -ruN a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp	2026-12-20 01:36:01.852860996 -0800
++++ b/common/speculative.cpp	2026-12-20 01:36:01.872213876 -0800
+@@ -2733,7 +2733,12 @@
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+         if (draft_head_fallback) {
+-            const int32_t n_out = N > 0 ? llama_model_draft_head_n_outside(llama_get_model(ctx_dft), prompt.data(), N) : 0;
++            int32_t n_out = N > 0 ? llama_model_draft_head_n_outside(llama_get_model(ctx_dft), prompt.data(), N) : 0;
++            if (n_out > 0 && llama_model_draft_head_n_extra(llama_get_model(ctx_dft)) > 0) {
++                // LLAMA_MTP_DRAFT_HEAD_EXTRA: the prompt's outside tokens join the head; only those that did not fit count
++                llama_synchronize(ctx_dft);
++                n_out = llama_model_draft_head_add(llama_get_model(ctx_dft), prompt.data(), N);
++            }
+             const bool full = n_out > 0 && (int64_t) n_out * 8 >= N;
+             llama_set_draft_head_full(ctx_dft, seq_id, full);
+             draft_full[seq_id] = full;
+@@ -2985,7 +2990,14 @@
+                 const llama_tokens & toks = *dp.prompt;
+                 const size_t n_new = toks.size() - gen_seen[seq_id];
+                 if (n_new > 0) {
+-                    gen_out[seq_id] += llama_model_draft_head_n_outside(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
++                    const int32_t n_o = llama_model_draft_head_n_outside(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
++                    // generated tokens count as outside when they were (they could not be drafted), so a script the subset does
++                    // not cover still falls back; with LLAMA_MTP_DRAFT_HEAD_EXTRA they join the head for their next use
++                    gen_out[seq_id] += n_o;
++                    if (n_o > 0 && llama_model_draft_head_n_extra(llama_get_model(ctx_dft)) > 0) {
++                        llama_synchronize(ctx_dft);
++                        llama_model_draft_head_add(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
++                    }
+                     gen_seen[seq_id] = toks.size();
+                 }
+                 const int64_t n_gen = (int64_t) (gen_seen[seq_id] - gen_beg[seq_id]);
+diff -ruN a/ggml/.gitignore b/ggml/.gitignore
+--- a/ggml/.gitignore	1969-12-31 16:00:00.000000000 -0800
++++ b/ggml/.gitignore	2026-12-20 01:36:02.285948978 -0800
+@@ -0,0 +1,2 @@
++src/ggml-vulkan-shaders.hpp
++src/ggml-vulkan-shaders.cpp
+diff -ruN a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu	2026-12-20 01:36:02.238902749 -0800
++++ b/ggml/src/ggml-cuda/fusion.cu	2026-12-20 01:36:02.504902280 -0800
+@@ -1,4 +1,5 @@
+ #include "fusion.cuh"
++#include "hc-prompt-gate.h"
+ #include "graph.cuh"
+ #include "gemma4-fuse.cuh"
+ #include "binbcast.cuh"
+@@ -3580,6 +3581,20 @@
+     return enabled;
+ }
+ 
++// GGML_HIP_HC_PROMPT_FUSE=1: the same fused prompt hyper-connection path on HIP RDNA3 / RDNA3.5 / RDNA4 (see
++// hc-prompt-gate.h). Default off; read once per process; always off in non-HIP builds.
++static bool ggml_hip_hc_prompt_fuse_enabled() {
++#ifdef GGML_USE_HIP
++    static const bool enabled = []() {
++        const char * env = getenv("GGML_HIP_HC_PROMPT_FUSE");
++        return env != nullptr && std::strcmp(env, "1") == 0;
++    }();
++    return enabled;
++#else
++    return false;
++#endif // GGML_USE_HIP
++}
++
+ struct ggml_cuda_hc_prompt_match {
+     const ggml_tensor * sc_in    = nullptr;
+     const ggml_tensor * sc_out   = nullptr;
+@@ -3628,13 +3643,17 @@
+ //   -> MUL_MAT(mm_down) -> SCALE -> [VIEW ->] SILU -> MUL_MAT(mm_up) -> RESHAPE(g3) -> DSV4_HC_PRE(gated)
+ static bool ggml_cuda_match_hc_prompt(
+         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
+-    if (!ggml_cuda_hc_prompt_fuse_enabled()) {
++    const bool cuda_env = ggml_cuda_hc_prompt_fuse_enabled();
++    const bool hip_env  = ggml_hip_hc_prompt_fuse_enabled();
++    if (!cuda_env && !hip_env) {
+         return false;
+     }
+ 
+     const int    cc    = ggml_cuda_info().devices[device].cc;
+     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
++    const bool   hip_rdna_wmma = GGML_CUDA_CC_IS_AMD(cc) && amd_wmma_available(cc);
++    if (!ggml_cuda_hc_prompt_arch_ok(cuda_env, hip_env, GGML_CUDA_CC_IS_NVIDIA(cc), turing_mma_available(cc),
++                                     hip_rdna_wmma, ggml_cuda_info().devices[device].warp_size, smpbo)) {
+         return false;
+     }
+ 
+@@ -3934,7 +3953,8 @@
+     {
+         static std::atomic<bool> logged{false};
+         if (!logged.exchange(true)) {
+-            GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_CUDA_HC_PROMPT_FUSE=1)\n", __func__);
++            GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (%s=1)\n", __func__,
++                          GGML_CUDA_CC_IS_NVIDIA(cc) ? "GGML_CUDA_HC_PROMPT_FUSE" : "GGML_HIP_HC_PROMPT_FUSE");
+         }
+     }
+ 
+diff -ruN a/ggml/src/ggml-cuda/hc-prompt-gate.h b/ggml/src/ggml-cuda/hc-prompt-gate.h
+--- a/ggml/src/ggml-cuda/hc-prompt-gate.h	1969-12-31 16:00:00.000000000 -0800
++++ b/ggml/src/ggml-cuda/hc-prompt-gate.h	2026-12-20 01:36:02.507872932 -0800
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++#pragma once
++
++#include <cstddef>
++
++// Device gate of the fused prompt hyper-connection path (fusion.cu, ggml_cuda_match_hc_prompt), kept free of CUDA/HIP
++// headers so tests/test-hc-prompt-gate.cpp can check it on the CPU.
++//   NVIDIA: GGML_CUDA_HC_PROMPT_FUSE=1 and Turing+ MMA, unchanged.
++//   HIP:    GGML_HIP_HC_PROMPT_FUSE=1 on an RDNA3 / RDNA3.5 / RDNA4 GPU whose MMQ runs on WMMA, with 32-lane waves
++//           (the fused q8_1 producer reduces amax and sums over 32-lane groups like quantize_mmq_q8_1).
++// GGML_CUDA_HC_PROMPT_FUSE never enables a HIP device and GGML_HIP_HC_PROMPT_FUSE never enables an NVIDIA one.
++static inline bool ggml_cuda_hc_prompt_arch_ok(
++        const bool cuda_env, const bool hip_env, const bool is_nvidia, const bool turing_mma,
++        const bool hip_rdna_wmma, const int warp_size, const size_t smpbo) {
++    if (smpbo < 48 * 1024) {
++        return false;
++    }
++    if (is_nvidia) {
++        return cuda_env && turing_mma;
++    }
++    return hip_env && hip_rdna_wmma && warp_size == 32;
++}
+diff -ruN a/ggml/src/ggml-zdnn/.gitignore b/ggml/src/ggml-zdnn/.gitignore
+--- a/ggml/src/ggml-zdnn/.gitignore	1969-12-31 16:00:00.000000000 -0800
++++ b/ggml/src/ggml-zdnn/.gitignore	2026-12-20 01:36:02.475896100 -0800
+@@ -0,0 +1 @@
++zdnn.h
+diff -ruN a/include/llama.h b/include/llama.h
+--- a/include/llama.h	2026-12-20 01:36:02.680104616 -0800
++++ b/include/llama.h	2026-12-20 01:36:02.682901967 -0800
+@@ -424,6 +424,7 @@
+         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+         uint32_t kv_resident;       // KV cells per sequence of the sparse-attention layers kept in device memory, the rest in host memory, 0 = all in device memory [EXPERIMENTAL]
++        uint32_t n_ubatch_stride;   // a one-sequence batch is split into ubatches as if submitted in pieces of this many tokens, 0 = off [EXPERIMENTAL]
+ 
+         // Abort callback
+         // if it returns true, execution of llama_decode() will be aborted
+@@ -1330,6 +1331,13 @@
+     // 0 when it has none
+     LLAMA_API int32_t llama_model_draft_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
+ 
++    // Extra rows of the restricted MTP draft head (LLAMA_MTP_DRAFT_HEAD_EXTRA, row views only): the number of slots, 0 when off
++    LLAMA_API int32_t llama_model_draft_head_n_extra(const struct llama_model * model);
++
++    // Put the tokens outside the subset into the extra rows (oldest first out) and return how many are still outside, as
++    // llama_model_draft_head_n_outside after the call. Copies head rows: synchronize the draft context first.
++    LLAMA_API int32_t llama_model_draft_head_add(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
++
+     // Draft seq_id with the full output head instead of the restricted one (MTP contexts), until set back to false
+     LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
+     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+diff -ruN a/src/llama-batch.cpp b/src/llama-batch.cpp
+--- a/src/llama-batch.cpp	2026-12-20 01:36:02.688413234 -0800
++++ b/src/llama-batch.cpp	2026-12-20 01:36:02.759107132 -0800
+@@ -52,6 +52,8 @@
+         bool output_all) {
+     clear();
+ 
++    ubatch_stride = 0;
++
+     this->vocab        = &vocab;
+     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
+     this->n_embd_state = batch_inp.n_embd_state;
+@@ -687,7 +689,39 @@
+     used.resize(get_n_tokens(), false);
+ }
+ 
++bool llama_batch_allocr::stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
++    // one sequence set only: its tokens are used in batch order, so the pieces are [k*stride, (k + 1)*stride)
++    if (ubatch_stride == 0 || seq_set_map.size() != 1 || used.size() <= ubatch_stride) {
++        return false;
++    }
++    uint32_t cur = 0;
++    while (cur < used.size() && used[cur]) {
++        ++cur;
++    }
++    if (cur >= used.size()) {
++        return false;
++    }
++    const uint32_t end = std::min<uint32_t>((uint32_t) used.size(), (cur/ubatch_stride + 1)*ubatch_stride);
++    const uint32_t r   = end - cur;
++    uint32_t m = std::min(n_ubatch, r);
++    if (n_keep_tail > 0) {
++        GGML_ASSERT(n_ubatch > n_keep_tail);
++        // as split_equal at the end of the piece: the last n_keep_tail tokens of the piece are not split
++        if (r > n_ubatch && r - n_ubatch < n_keep_tail) {
++            m = r - n_keep_tail;
++        }
++    }
++    n_ubatch    = m;
++    n_keep_tail = 0;
++    return true;
++}
++
+ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
++    {
++        uint32_t n_keep_tail = 0;
++        stride_limit(n_ubatch, n_keep_tail);
++    }
++
+     // find the first unused token
+     uint32_t cur_idx = 0;
+     while (cur_idx < used.size() && used[cur_idx]) {
+@@ -722,6 +756,8 @@
+ }
+ 
+ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
++    stride_limit(n_ubatch, n_keep_tail);
++
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+ 
+@@ -893,6 +929,11 @@
+ }
+ 
+ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
++    {
++        uint32_t n_keep_tail = 0;
++        stride_limit(n_ubatch, n_keep_tail);
++    }
++
+     // find the first unused token
+     uint32_t cur_idx = 0;
+     while (cur_idx < used.size() && used[cur_idx]) {
+diff -ruN a/src/llama-batch.h b/src/llama-batch.h
+--- a/src/llama-batch.h	2026-12-20 01:36:02.689377247 -0800
++++ b/src/llama-batch.h	2026-12-20 01:36:02.759107132 -0800
+@@ -218,6 +218,12 @@
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+     llama_ubatch split_seq(uint32_t n_ubatch);
+ 
++    // split a batch of one sequence set as if it had been submitted in pieces of n_stride tokens (0 = off); init() resets it.
++    // The ubatches (n_keep_tail included) are those of the pieces, so a caller that grows n_batch to a multiple of the old one
++    // keeps the old ubatch boundaries (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE). Other batches are not changed.
++    void set_ubatch_stride(uint32_t n_stride) { ubatch_stride = n_stride; }
++    uint32_t get_ubatch_stride() const { return ubatch_stride; }
++
+     // a helper method for creating a well-defined ubatch of tokens
+     // TODO: support embeddings if needed in the future
+     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+@@ -229,6 +235,11 @@
+     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
+     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+ 
++    // with a stride: the n_ubatch and n_keep_tail that give the ubatch of the current piece (false: the stride does not apply)
++    bool stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
++
++    uint32_t ubatch_stride = 0;
++
+     // for debugging, start with LLAMA_BATCH_DEBUG=2
+     void ubatch_print(const llama_ubatch & ubatch, int debug);
+ 
+diff -ruN a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp	2026-12-20 01:36:02.689784083 -0800
++++ b/src/llama-context.cpp	2026-12-20 01:36:02.759107132 -0800
+@@ -401,6 +401,13 @@
+ 
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+ 
++    // the ubatch stride (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE=1) is the n_batch the caller started from: it must
++    // divide the grown n_batch and be smaller than it, else it is off
++    cparams.n_ubatch_stride = params.n_ubatch_stride;
++    if (cparams.n_ubatch_stride > 0 && (cparams.n_ubatch_stride >= cparams.n_batch || cparams.n_batch % cparams.n_ubatch_stride != 0)) {
++        cparams.n_ubatch_stride = 0;
++    }
++
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+@@ -488,7 +495,12 @@
+         }
+         // no group is larger than the ubatches of one batch
+         if (cparams.n_ubatch > 0) {
+-            lm_ub_max = std::max(1, std::min<int>(lm_ub_max, (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch)));
++            int n_ub_batch = (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch);
++            if (cparams.n_ubatch_stride > 0) {
++                // each stride piece is split on its own (e.g. -b 2048 -ub 1536 grown to 4096: 1536, 512, 1536, 512)
++                n_ub_batch = (int) ((cparams.n_batch/cparams.n_ubatch_stride)*((cparams.n_ubatch_stride + cparams.n_ubatch - 1)/cparams.n_ubatch));
++            }
++            lm_ub_max = std::max(1, std::min<int>(lm_ub_max, n_ub_batch));
+         }
+         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
+         // LLAMA_MOE_LAYER_MAJOR_SERVER=0 turns off all of the following (server prompts: samplers, MTP targets, memory reserve and
+@@ -609,6 +621,9 @@
+     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
+     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
+     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
++    if (cparams.n_ubatch_stride > 0) {
++        LLAMA_LOG_INFO("%s: n_ubatch_stride       = %u (ubatches split as in batches of %u tokens, LLAMA_MOE_LAYER_MAJOR_STRIDE)\n", __func__, cparams.n_ubatch_stride, cparams.n_ubatch_stride);
++    }
+     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
+     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
+     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
+@@ -3275,6 +3290,8 @@
+         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+         return -1;
+     }
++    // init() cleared it: only decode splits by the stride (the memory splits the whole batch in init_batch below)
++    balloc->set_ubatch_stride(cparams.n_ubatch_stride);
+ 
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+@@ -7415,6 +7432,7 @@
+         /*.moe_cache_size              =*/ 0,
+         /*.moe_cache_cpu_share         =*/ 0.0f,
+         /*.kv_resident                 =*/ 0,
++        /*.n_ubatch_stride             =*/ 0,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+         /*.embeddings                  =*/ false,
+diff -ruN a/src/llama-cparams.h b/src/llama-cparams.h
+--- a/src/llama-cparams.h	2026-12-20 01:36:02.689901955 -0800
++++ b/src/llama-cparams.h	2026-12-20 01:36:02.759107132 -0800
+@@ -62,6 +62,7 @@
+     float  moe_cache_cpu_share;
+ 
+     uint32_t kv_resident; // see llama_context_params, 0 = off
++    uint32_t n_ubatch_stride; // see llama_context_params, 0 = off (a multiple of n_batch's pieces, below n_batch)
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+diff -ruN a/src/llama-draft-head-extra.h b/src/llama-draft-head-extra.h
+--- a/src/llama-draft-head-extra.h	1969-12-31 16:00:00.000000000 -0800
++++ b/src/llama-draft-head-extra.h	2026-12-20 01:36:02.759107132 -0800
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// LLAMA_MTP_DRAFT_HEAD_EXTRA=K: K extra rows next to the restricted MTP draft head (LLAMA_MTP_DRAFT_VOCAB / the row views), filled
++// with the head rows of tokens outside the subset that the current requests use (prompt and generated tokens). A tokenizer whose
++// ids follow the BPE rank (tekken: NemoChonk) leaves common words of a topic outside a rank cut (" timedelta", " durations"), and
++// a drafter predicts exactly those repeated words well, so drafting them again costs one K-row product per drafted token instead
++// of the whole vocabulary. This is the host bookkeeping only: which slot holds which token, first in, first out.
++
++#pragma once
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++struct llama_draft_head_extra {
++    std::vector<int32_t> slot_tok; // [K] token in each slot, -1: free (its row is the pad row, see llama_model::init_draft_head_view)
++    int32_t next = 0;              // the slot the next new token takes (the oldest one once all are used)
++
++    void init(int32_t k) {
++        slot_tok.assign(k > 0 ? k : 0, -1);
++        next = 0;
++    }
++
++    int32_t size() const {
++        return (int32_t) slot_tok.size();
++    }
++
++    // Adds the tokens outside `in` (the membership of the subset and the extra slots, updated here) and returns the slots whose
++    // token changed as {slot, token}, in slot order, for the caller to copy rows; evicted tokens leave `in`. *n_left: how many of
++    // the tokens are still outside afterwards (more new distinct tokens than slots in one call, or invalid ids).
++    std::vector<std::pair<int32_t, int32_t>> add(const int32_t * toks, int32_t n, std::vector<uint8_t> & in, int32_t * n_left) {
++        const int32_t k       = size();
++        const int32_t n_vocab = (int32_t) in.size();
++        std::vector<uint8_t> changed(k, 0);
++        for (int32_t i = 0; k > 0 && i < n; ++i) {
++            const int32_t t = toks[i];
++            if (t < 0 || t >= n_vocab || in[t]) {
++                continue;
++            }
++            const int32_t s = next;
++            next = (next + 1) % k;
++            if (slot_tok[s] >= 0) {
++                in[slot_tok[s]] = 0;
++            }
++            slot_tok[s] = t;
++            in[t]       = 1;
++            changed[s]  = 1;
++        }
++        std::vector<std::pair<int32_t, int32_t>> out;
++        for (int32_t s = 0; s < k; ++s) {
++            if (changed[s]) {
++                out.emplace_back(s, slot_tok[s]);
++            }
++        }
++        if (n_left != nullptr) {
++            int32_t left = 0;
++            for (int32_t i = 0; i < n; ++i) {
++                const int32_t t = toks[i];
++                left += t < 0 || t >= n_vocab || !in[t];
++            }
++            *n_left = left;
++        }
++        return out;
++    }
++};
+diff -ruN a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp	2026-12-20 01:36:02.689901955 -0800
++++ b/src/llama-graph.cpp	2026-12-20 01:36:02.759901832 -0800
+@@ -2239,7 +2239,7 @@
+         return nullptr;
+     }
+     if (!dh->runs.empty()) {
+-        return build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs);
++        return build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs, dh->extra_w, dh->extra_ids);
+     }
+ 
+     ggml_tensor * res = ggml_mul_mat_ext(ctx0, dh->w, cur, w_s, get_input_scale(w));
+@@ -2266,7 +2266,9 @@
+           ggml_tensor * cur,
+           ggml_tensor * w_s,
+           ggml_tensor * d2t,
+-          const std::vector<std::pair<int64_t, int64_t>> & runs) const {
++          const std::vector<std::pair<int64_t, int64_t>> & runs,
++          ggml_tensor * extra_w,
++          ggml_tensor * extra_ids) const {
+     ggml_tensor * res = nullptr;
+     for (const auto & [first, n_rows] : runs) {
+         ggml_tensor * rows = ggml_view_2d(ctx0, w, w->ne[0], n_rows, w->nb[1], (size_t) first * w->nb[1]);
+@@ -2284,6 +2286,20 @@
+     const int64_t n_vocab   = w->ne[1];
+     GGML_ASSERT(n_sub == d2t->ne[0]);
+     ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
++    if (extra_w != nullptr && extra_ids != nullptr) {
++        // LLAMA_MTP_DRAFT_HEAD_EXTRA: the rows of tokens outside the subset that requests use, scattered first; free slots
++        // point at the first subset token with its row, and the subset's scatter below writes that logit again
++        ggml_tensor * xr = ggml_mul_mat_ext(ctx0, extra_w, cur, w_s, get_input_scale(w));
++        if (w->type == GGML_TYPE_NVFP4) {
++            ggml_prec_set_acc(xr, GGML_PREC_BF16);
++        }
++        prec_policy.apply(xr, w);
++        cb(xr, "draft_head_extra_logits", -1);
++        const int64_t n_extra = xr->ne[0];
++        full = ggml_set_rows(ctx0, full,
++                ggml_reshape_3d(ctx0, xr,        1,       n_extra, n_outputs),
++                ggml_reshape_3d(ctx0, extra_ids, n_extra, 1,       1));
++    }
+     full = ggml_set_rows(ctx0, full,
+             ggml_reshape_3d(ctx0, res, 1,     n_sub, n_outputs),
+             ggml_reshape_3d(ctx0, d2t, n_sub, 1,     1));
+diff -ruN a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h	2026-12-20 01:36:02.690901953 -0800
++++ b/src/llama-graph.h	2026-12-20 01:36:02.759901832 -0800
+@@ -1297,7 +1297,9 @@
+               ggml_tensor * cur,
+               ggml_tensor * w_s,
+               ggml_tensor * d2t,
+-              const std::vector<std::pair<int64_t, int64_t>> & runs) const;
++              const std::vector<std::pair<int64_t, int64_t>> & runs,
++              ggml_tensor * extra_w   = nullptr,
++              ggml_tensor * extra_ids = nullptr) const;
+ 
+     // do mat_mul, while optionally apply lora and the weight scale
+     ggml_tensor * build_lora_mm(
+diff -ruN a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp	2026-12-20 01:36:02.695901944 -0800
++++ b/src/llama-model.cpp	2026-12-20 01:36:02.765901821 -0800
+@@ -2490,14 +2490,45 @@
+     return ids;
+ }
+ 
++// LLAMA_MTP_DRAFT_HEAD_NEMOCHONK=1 (default off): the NemoChonk MTP sidecar drafts with the restricted head too. Its draft step
++// reads the whole Q8_0 output.weight (262144 x 3072, 816 MiB) per drafted token, about 9% of a 5090 decode step at MTP n2. The
++// tekken vocabulary is ordered by BPE rank, so the subset is the single id range [0, n_max) and the head is read in place as one
++// view (no copy, no device memory beyond the id map); where views are not possible the full head stays. The target verifies every
++// draft, so the text is the target's; only the draft acceptance changes. Unset or 0: the full head, as before.
++static bool llama_draft_head_nemochonk() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_NEMOCHONK");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++// LLAMA_MTP_DRAFT_HEAD_EXTRA=K (default 0: off, at most 4096): see llama-draft-head-extra.h
++static int32_t llama_draft_head_extra_rows() {
++    static const int32_t k = [] {
++        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_EXTRA");
++        return e != nullptr ? std::max(0, std::min(4096, atoi(e))) : 0;
++    }();
++    return k;
++}
++
++static std::mutex & llama_draft_head_mutex() {
++    static std::mutex mtx;
++    return mtx;
++}
++
+ // the MTP draft step of these models projects onto the whole vocabulary (248k rows) at every drafted token; a copy of the rows of
+ // the most frequent tokens makes it a fraction of that, and the target still verifies every draft. Made on first use, so a target
+ // next to a separate drafter holds none; with no_alloc (--fit) it is sized like the weights.
+ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w) const {
+-    static std::mutex mtx;
+-    std::lock_guard<std::mutex> lock(mtx);
++    std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
+     if (!draft_head_done) {
+         ggml_tensor * src = draft_head_source();
++        // a NemoChonk MTP file loaded without its own output.weight drafts with the target's (the graph passes that tensor)
++        if (src == nullptr && w != nullptr && arch == LLM_ARCH_NEMOCHONK && output == nullptr && llama_draft_head_nemochonk() &&
++                hparams.n_layer_nextn > 0) {
++            src = const_cast<ggml_tensor *>(w);
++        }
+         if (src == nullptr || src != w) {
+             return nullptr;
+         }
+@@ -2508,7 +2539,8 @@
+ }
+ 
+ ggml_tensor * llama_model::draft_head_source() const {
+-    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
++    const bool nemochonk = arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk();
++    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && !nemochonk) {
+         return nullptr;
+     }
+     ggml_tensor * src = nullptr;
+@@ -2556,6 +2588,12 @@
+     if (init_draft_head_view(src, n_max, buft, dev)) {
+         return;
+     }
++    if (arch == LLM_ARCH_NEMOCHONK) {
++        // NemoChonk spills its experts on every consumer card, so a copy would come out of the MoE cache: views or the full head
++        LLAMA_LOG_INFO("%s: keeping the full NemoChonk MTP draft head: its rows cannot be read in place here "
++                "(LLAMA_MTP_DRAFT_HEAD_NEMOCHONK)\n", __func__);
++        return;
++    }
+     // a device copy sits beside the full head, which the target keeps. When some layers of the target run on the CPU, a --fit
+     // load pays for the copy with target layers, and each layer moved to the CPU costs more per token than the smaller draft
+     // projection saves (a dense 27B on a 12-16 GB card: 51 instead of 53 of 66 layers on the GPU, decode 4-9% slower). So the
+@@ -2670,10 +2708,12 @@
+ // head where the copy would not be made either (a layer on the CPU, LLAMA_MTP_DRAFT_HEAD_PARTIAL); =2 also uses the views
+ // there, since they cost no target layers. Unset or 0: the copy as before. Returns false to fall back to the copy path.
+ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const {
+-    static const int mode = [] {
++    static const int mode_env = [] {
+         const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW");
+-        return e != nullptr ? atoi(e) : 0;
++        return e != nullptr ? atoi(e) : -1;
+     }();
++    // the NemoChonk head (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK) is only ever read in place: mode 1 unless the variable says otherwise
++    const int mode = mode_env >= 0 ? mode_env : (arch == LLM_ARCH_NEMOCHONK ? 1 : 0);
+     if (mode <= 0) {
+         return false;
+     }
+@@ -2717,20 +2757,33 @@
+         }
+     }
+ 
++    const int32_t n_extra = llama_draft_head_extra_rows();
+     ggml_init_params ip = {
+-        /*.mem_size   =*/ ggml_tensor_overhead(),
++        /*.mem_size   =*/ 3*ggml_tensor_overhead(),
+         /*.mem_buffer =*/ NULL,
+         /*.no_alloc   =*/ true,
+     };
+     ggml_context_ptr ctx { ggml_init(ip) };
+     ggml_tensor * d2t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_sub);
+     ggml_set_name(d2t, "draft_head.d2t");
++    ggml_tensor * extra_w   = nullptr;
++    ggml_tensor * extra_ids = nullptr;
++    if (n_extra > 0) {
++        extra_w   = ggml_new_tensor_2d(ctx.get(), src->type, src->ne[0], n_extra);
++        extra_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_extra);
++        ggml_set_name(extra_w,   "draft_head.extra.weight");
++        ggml_set_name(extra_ids, "draft_head.extra.ids");
++    }
+ 
+     ggml_backend_buffer_ptr buf;
+     if (no_alloc()) {
+         buf.reset(ggml_backend_buft_alloc_buffer(buft, 0)); // sized by memory_breakdown, as the other weights
+         if (buf) {
+             d2t->buffer = buf.get();
++            if (extra_w != nullptr) {
++                extra_w->buffer   = buf.get();
++                extra_ids->buffer = buf.get();
++            }
+         }
+     } else {
+         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+@@ -2742,6 +2795,20 @@
+     if (!no_alloc()) {
+         const std::vector<int64_t> map(ids.begin(), ids.end());
+         ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
++        if (extra_w != nullptr) {
++            // free slots hold the row of the first subset token and point at it: the subset's own scatter comes after the
++            // extra one in the draft graph and writes that logit again, so free slots never change a logit
++            const size_t rs = src->nb[1];
++            std::vector<uint8_t> row(rs);
++            ggml_backend_tensor_get(src, row.data(), (size_t) ids[0] * rs, rs);
++            std::vector<uint8_t> rows((size_t) n_extra * rs);
++            for (int32_t s = 0; s < n_extra; ++s) {
++                memcpy(rows.data() + (size_t) s * rs, row.data(), rs);
++            }
++            ggml_backend_tensor_set(extra_w, rows.data(), 0, rows.size());
++            const std::vector<int64_t> pad(n_extra, (int64_t) ids[0]);
++            ggml_backend_tensor_set(extra_ids, pad.data(), 0, pad.size() * sizeof(int64_t));
++        }
+     }
+     LLAMA_LOG_INFO("%s: MTP draft head restricted to %lld of %d tokens, read in place from %zu row ranges of %s on %s "
+             "(%.1f MiB not copied; LLAMA_MTP_DRAFT_HEAD_VIEW=0: copy)\n", __func__, (long long) n_sub, n_vocab, runs.size(),
+@@ -2754,6 +2821,14 @@
+     for (const llama_token t : ids) {
+         draft_head.in[t] = 1;
+     }
++    draft_head.extra_w   = extra_w;
++    draft_head.extra_ids = extra_ids;
++    draft_head.d2t_first = ids[0];
++    draft_head.extra.init(extra_w != nullptr ? n_extra : 0);
++    if (extra_w != nullptr) {
++        LLAMA_LOG_INFO("%s: MTP draft head: %d extra rows for the tokens outside the subset that requests use, %.2f MiB "
++                "(LLAMA_MTP_DRAFT_HEAD_EXTRA)\n", __func__, n_extra, (double) n_extra * src->nb[1] / 1048576.0);
++    }
+     pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+     return true;
+ }
+@@ -2763,6 +2838,11 @@
+ int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
+     ggml_tensor * src = draft_head_source();
+     const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
++    if (src == nullptr && arch == LLM_ARCH_NEMOCHONK) {
++        // a head built on the target's output.weight (see get_draft_head) has no source of its own here
++        std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
++        dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
++    }
+     if (dh == nullptr || dh->in.empty()) {
+         return 0;
+     }
+@@ -2778,6 +2858,53 @@
+     return model->draft_head_n_outside(tokens, n_tokens);
+ }
+ 
++// the head the draft graphs use, once built (a head built on a borrowed tensor has no draft_head_source())
++static const llama_model::llama_draft_head * llama_draft_head_built(const llama_model::llama_draft_head & dh, bool done) {
++    return done && dh.w != nullptr ? &dh : nullptr;
++}
++
++int32_t llama_model::draft_head_n_extra() const {
++    std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
++    const llama_draft_head * dh = llama_draft_head_built(draft_head, draft_head_done);
++    return dh != nullptr && dh->extra_w != nullptr && !no_alloc() ? dh->extra.size() : 0;
++}
++
++// rows are copied with blocking reads and writes of the head's buffer: the caller makes sure no draft graph is running
++int32_t llama_model::draft_head_add(const llama_token * tokens, int32_t n_tokens) const {
++    {
++        std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
++        llama_draft_head * dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
++        if (dh != nullptr && dh->extra_w != nullptr && !no_alloc() && n_tokens > 0) {
++            int32_t n_left = 0;
++            const auto changed = dh->extra.add(tokens, n_tokens, dh->in, &n_left);
++            if (!changed.empty()) {
++                const size_t rs = dh->src->nb[1];
++                std::vector<uint8_t> row(rs);
++                for (const auto & [slot, tok] : changed) {
++                    ggml_backend_tensor_get(dh->src, row.data(), (size_t) tok * rs, rs);
++                    ggml_backend_tensor_set(dh->extra_w, row.data(), (size_t) slot * rs, rs);
++                }
++                std::vector<int64_t> ids_host(dh->extra.size());
++                for (int32_t s = 0; s < dh->extra.size(); ++s) {
++                    const int32_t t = dh->extra.slot_tok[s];
++                    ids_host[s] = t >= 0 ? (int64_t) t : dh->d2t_first;
++                }
++                ggml_backend_tensor_set(dh->extra_ids, ids_host.data(), 0, ids_host.size() * sizeof(int64_t));
++            }
++            return n_left;
++        }
++    }
++    return draft_head_n_outside(tokens, n_tokens);
++}
++
++int32_t llama_model_draft_head_n_extra(const llama_model * model) {
++    return model->draft_head_n_extra();
++}
++
++int32_t llama_model_draft_head_add(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
++    return model->draft_head_add(tokens, n_tokens);
++}
++
+ // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     uint32_t hadamard_version = 0;
+diff -ruN a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h	2026-12-20 01:36:02.695901944 -0800
++++ b/src/llama-model.h	2026-12-20 01:36:02.765901821 -0800
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama.h"
++#include "llama-draft-head-extra.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-hparams.h"
+@@ -855,6 +856,12 @@
+         // LLAMA_MTP_DRAFT_HEAD_VIEW: the subset as {first row, rows} ranges of src in d2t order; w is src itself and the draft
+         // graph multiplies views of these rows instead of a copy (empty: the copy in w)
+         std::vector<std::pair<int64_t, int64_t>> runs;
++        // LLAMA_MTP_DRAFT_HEAD_EXTRA=K (row views only): K rows of src for tokens outside the subset that requests use, and their
++        // ids (llama_draft_head_extra keeps which slot holds which token; free slots repeat the row of the first subset token)
++        ggml_tensor * extra_w   = nullptr;
++        ggml_tensor * extra_ids = nullptr;
++        int64_t       d2t_first = 0; // the first subset token: the id and row of every free extra slot
++        llama_draft_head_extra extra;
+     };
+     mutable llama_draft_head draft_head;
+     mutable bool draft_head_done = false;
+@@ -1142,6 +1149,8 @@
+     void init_draft_head(ggml_tensor * src) const;
+     bool init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const;
+     int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
++    int32_t draft_head_add(const llama_token * tokens, int32_t n_tokens) const;
++    int32_t draft_head_n_extra() const;
+     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
+ 
+     // model must define these
+diff -ruN a/tests/.gitignore b/tests/.gitignore
+--- a/tests/.gitignore	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/.gitignore	2026-12-20 01:36:02.838901693 -0800
+@@ -0,0 +1,9 @@
++*
++!*.*
++!snapshots/
++!fusion/
++!llama-context/
++*.o
++ggml-common.h
++**/*.swp
++!peg-parser
+diff -ruN a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+--- a/tests/CMakeLists.txt	2026-12-20 01:36:02.799415951 -0800
++++ b/tests/CMakeLists.txt	2026-12-20 01:36:02.840420515 -0800
+@@ -182,6 +182,7 @@
+ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
+ llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
++llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-grammar-radix.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+@@ -206,6 +207,7 @@
+     set_tests_properties(test-grammar-ascii PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_ASCII_MASK=1")
+     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
++    llama_build_and_test(test-ubatch-stride.cpp LABEL behavior LINK llama)
+     llama_build_and_test(test-kv-row-pack.cpp  LABEL behavior)
+     llama_build_and_test(test-mmap-populate-budget.cpp LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+@@ -455,6 +457,7 @@
+ if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-draft-head-view calls the CPU backend directly: not buildable with dynamic loading
+     llama_build_and_test(test-draft-head-view.cpp  LABEL "main" LINK ggml)
+ endif() # test-draft-head-view
++llama_build_and_test(test-draft-head-extra.cpp LABEL "main")
+ # needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
+ llama_build(test-qsa-kpool-reuse.cpp)
+ llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+diff -ruN a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-20 01:36:02.801238972 -0800
++++ b/tests/test-backend-ops.cpp	2026-12-20 01:36:02.840901689 -0800
+@@ -6669,6 +6669,63 @@
+     }
+ };
+ 
++// The qwen4exp prompt hyper-connection block that GGML_CUDA_HC_PROMPT_FUSE (NVIDIA) / GGML_HIP_HC_PROMPT_FUSE (HIP RDNA)
++// fuse in ggml_cuda_try_fuse_hc_prompt, built in qwen4exp's node order:
++//   VIEW(inject) -> SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT(Q8_0 down+inject)
++//   -> SCALE -> VIEW -> SILU -> MUL_MAT(Q8_0 up) -> RESHAPE -> DSV4_HC_PRE(gated)
++// Both the new residual streams and the mixed stream are compared.
++struct test_hc_prompt_fuse : public test_case {
++    const int64_t n_embd;
++    const int64_t n_lo;
++    const int64_t n_tokens;
++    ggml_tensor * hp    = nullptr;
++    ggml_tensor * mixed = nullptr;
++
++    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64)
++        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_PROMPT_FUSE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, mixed }; }
++    double max_nmse_err() override { return 5e-4; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t hc = 4;
++
++        ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_tokens);
++        ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, hc, n_tokens);
++        ggml_tensor * lo_prv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_lo + hc, n_tokens); // previous block's down + inject rows
++        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, hc);
++        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc * n_embd, n_lo + hc);
++        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
++
++        ggml_tensor * inject = ggml_view_2d(ctx, lo_prv, hc, n_tokens, lo_prv->nb[1], ggml_row_size(lo_prv->type, n_lo));
++        ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        hp = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
++
++        ggml_tensor * xn  = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w_norm);
++        ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc * n_embd, n_tokens);
++
++        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn2), 1.0f / (float) hc);
++        ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
++        ggml_tensor * gate      = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
++
++        mixed = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn2,  n_embd, hc, n_tokens),
++                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
++        ggml_set_name(mixed, "out");
++        return mixed;
++    }
++};
++
+ // Compare the retained residual and normalized output independently.
+ struct test_vk_hc_post_norm : public test_case {
+     const int n;
+@@ -17344,6 +17401,11 @@
+     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
+     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
++    // qwen4exp prompt hyper-connection block (fused under GGML_CUDA_HC_PROMPT_FUSE / GGML_HIP_HC_PROMPT_FUSE)
++    for (int64_t n_tokens : {64, 512, 513}) {
++        test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
++    }
++    test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
+     for (int64_t n_embd : {96, 256}) {
+         for (int64_t n_tokens : {1, 64}) {
+             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
+diff -ruN a/tests/test-draft-head-extra.cpp b/tests/test-draft-head-extra.cpp
+--- a/tests/test-draft-head-extra.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/test-draft-head-extra.cpp	2026-12-20 01:36:02.842901686 -0800
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// LLAMA_MTP_DRAFT_HEAD_EXTRA: the slot bookkeeping of the extra draft head rows (src/llama-draft-head-extra.h). Tokens outside
++// the subset take slots first in, first out; evicted tokens leave the membership; subset tokens, repeats and invalid ids take no
++// slot; the reported slot changes are the final state of each changed slot, so the caller copies each row once.
++
++#include "../src/llama-draft-head-extra.h"
++
++#include <cstdio>
++#include <vector>
++
++static int n_fail = 0;
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); n_fail++; } } while (0)
++
++int main() {
++    const int32_t n_vocab = 64;
++    const int32_t n_sub   = 16; // subset: ids [0, 16)
++
++    std::vector<uint8_t> in(n_vocab, 0);
++    for (int32_t t = 0; t < n_sub; ++t) {
++        in[t] = 1;
++    }
++
++    // off: nothing changes, every outside token stays outside
++    {
++        llama_draft_head_extra x;
++        x.init(0);
++        std::vector<uint8_t> m = in;
++        const std::vector<int32_t> toks = { 3, 40, 41, 40 };
++        int32_t left = -1;
++        const auto ch = x.add(toks.data(), (int32_t) toks.size(), m, &left);
++        CHECK(ch.empty());
++        CHECK(left == 3);
++        CHECK(m == in);
++    }
++
++    llama_draft_head_extra x;
++    x.init(4);
++    std::vector<uint8_t> m = in;
++
++    // subset tokens, repeats and invalid ids take no slot; repeats of a new token are covered after the call
++    {
++        const std::vector<int32_t> toks = { 1, 20, 20, 2, 21, -1, 64, 20 };
++        int32_t left = -1;
++        const auto ch = x.add(toks.data(), (int32_t) toks.size(), m, &left);
++        CHECK(ch.size() == 2);
++        CHECK(ch.size() == 2 && ch[0].first == 0 && ch[0].second == 20);
++        CHECK(ch.size() == 2 && ch[1].first == 1 && ch[1].second == 21);
++        CHECK(left == 2); // -1 and 64
++        CHECK(m[20] && m[21]);
++        CHECK(x.slot_tok[2] == -1 && x.slot_tok[3] == -1);
++    }
++
++    // fill the rest, then the oldest slot is reused and its token leaves the membership
++    {
++        const std::vector<int32_t> toks = { 22, 23, 24 };
++        int32_t left = -1;
++        const auto ch = x.add(toks.data(), (int32_t) toks.size(), m, &left);
++        CHECK(left == 0);
++        CHECK(ch.size() == 3);
++        CHECK(x.slot_tok[0] == 24 && x.slot_tok[1] == 21 && x.slot_tok[2] == 22 && x.slot_tok[3] == 23);
++        CHECK(!m[20] && m[21] && m[22] && m[23] && m[24]);
++        int32_t n_in = 0;
++        for (int32_t t = 0; t < n_vocab; ++t) {
++            n_in += m[t];
++        }
++        CHECK(n_in == n_sub + 4);
++    }
++
++    // more new tokens than slots in one call: each slot reports its final token once, the evicted ones count as outside
++    {
++        const std::vector<int32_t> toks = { 30, 31, 32, 33, 34, 35 };
++        int32_t left = -1;
++        const auto ch = x.add(toks.data(), (int32_t) toks.size(), m, &left);
++        CHECK(ch.size() == 4);
++        CHECK(left == 2); // 30 and 31 were evicted within the call
++        CHECK(!m[30] && !m[31] && m[32] && m[33] && m[34] && m[35]);
++        for (const auto & [slot, tok] : ch) {
++            CHECK(x.slot_tok[slot] == tok);
++        }
++        for (int32_t t = 0; t < n_sub; ++t) {
++            CHECK(m[t]); // the subset never leaves
++        }
++    }
++
++    printf("%s\n", n_fail == 0 ? "all checks pass" : "FAILED");
++    return n_fail == 0 ? 0 : 1;
++}
+diff -ruN a/tests/test-draft-head-view.cpp b/tests/test-draft-head-view.cpp
+--- a/tests/test-draft-head-view.cpp	2026-12-20 01:36:02.804039022 -0800
++++ b/tests/test-draft-head-view.cpp	2026-12-20 01:36:02.843901684 -0800
+@@ -60,6 +60,25 @@
+     return v;
+ }
+ 
++// the full head the target computes: the reference the restricted logits must equal on the subset
++static std::vector<float> run_full(ggml_backend_t backend, ggml_tensor * w, ggml_tensor * cur) {
++    ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * out = ggml_mul_mat_ext(ctx, w, cur, nullptr, nullptr);
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out);
++    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    if (!ggml_gallocr_alloc_graph(galloc, gf) || ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
++        fprintf(stderr, "graph failed\n");
++        exit(1);
++    }
++    std::vector<float> v(ggml_nelements(out));
++    ggml_backend_tensor_get(out, v.data(), 0, ggml_nbytes(out));
++    ggml_gallocr_free(galloc);
++    ggml_free(ctx);
++    return v;
++}
++
+ static int check(ggml_backend_t backend, ggml_type type, int64_t n_embd, int64_t n_vocab, const runs_t & runs, int64_t n_out,
+                  bool exact, std::mt19937 & rng) {
+     std::vector<int64_t> ids;
+@@ -102,6 +121,7 @@
+ 
+     const std::vector<float> a = run_graph(backend, w, sub, cur, d2t, runs, false);
+     const std::vector<float> b = run_graph(backend, w, sub, cur, d2t, runs, true);
++    const std::vector<float> f = run_full(backend, w, cur);
+ 
+     int64_t n_finite = 0;
+     for (float x : a) {
+@@ -118,16 +138,123 @@
+             max_rel = INFINITY; // -inf in one and a value in the other: wrong row mapping
+         }
+     }
+-    const bool ok = n_finite == n_sub * n_out && (exact ? same : max_rel < 1e-2);
++    // the view's logits are the full head's on the subset ids (so a greedy draft is the full head's argmax over the subset)
++    double max_rel_full = 0.0;
++    bool same_full = true;
++    for (int64_t o = 0; o < n_out; ++o) {
++        for (const int64_t id : ids) {
++            const float x = b[(size_t) (o * n_vocab + id)];
++            const float y = f[(size_t) (o * n_vocab + id)];
++            same_full = same_full && memcmp(&x, &y, sizeof(float)) == 0;
++            max_rel_full = std::max(max_rel_full, (double) std::fabs(x - y) / (std::fabs(y) + 1e-3));
++        }
++    }
++    // against the full head the same rule holds for quantized heads and single outputs; a float head with several outputs
++    // may round differently in the longer full-head product (relative 1e-3, the same CPU blocking as above)
++    const bool exact_full = ggml_is_quantized(type) || n_out == 1;
++    const bool ok = n_finite == n_sub * n_out && (exact ? same : max_rel < 1e-2) && (exact_full ? same_full : max_rel_full < 1e-2);
++    max_rel = std::max(max_rel, max_rel_full);
+     printf("%-5s n_embd %4lld vocab %5lld runs %zu subset %5lld outputs %lld: %s (finite %lld, max rel %.2g)\n", ggml_type_name(type),
+            (long long) n_embd, (long long) n_vocab, runs.size(), (long long) n_sub, (long long) n_out,
+-           !ok ? "MISMATCH" : same ? "bit-identical" : "close", (long long) n_finite, max_rel);
++           !ok ? "MISMATCH" : same && same_full ? "bit-identical" : "close", (long long) n_finite, max_rel);
+ 
+     ggml_backend_buffer_free(buf);
+     ggml_free(ctx);
+     return ok ? 0 : 1;
+ }
+ 
++// LLAMA_MTP_DRAFT_HEAD_EXTRA: K extra rows (tokens outside the subset, free slots repeating the first subset row and id) scattered
++// before the subset, as build_draft_head_view does: every subset and extra token gets the full head's logit, the rest -inf
++static int check_extra(ggml_backend_t backend, ggml_type type, int64_t n_embd, int64_t n_vocab, int64_t n_sub, int64_t n_out,
++                       const std::vector<int64_t> & slots, std::mt19937 & rng) {
++    const int64_t k = (int64_t) slots.size();
++    ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, n_embd, n_vocab);
++    ggml_tensor * xw  = ggml_new_tensor_2d(ctx, type, n_embd, k);
++    ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_out);
++    ggml_tensor * d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_sub);
++    ggml_tensor * xid = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, k);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<float> wf(n_embd * n_vocab);
++    for (float & x : wf) {
++        x = nd(rng);
++    }
++    std::vector<uint8_t> wq(ggml_nbytes(w));
++    ggml_quantize_chunk(type, wf.data(), wq.data(), 0, n_vocab, n_embd, nullptr);
++    ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
++    std::vector<int64_t> ids(n_sub);
++    for (int64_t i = 0; i < n_sub; ++i) {
++        ids[i] = i; // the tekken layout: one range from id 0
++    }
++    ggml_backend_tensor_set(d2t, ids.data(), 0, ids.size() * sizeof(int64_t));
++    const size_t rs = w->nb[1];
++    std::vector<uint8_t> xq((size_t) k * rs);
++    std::vector<int64_t> xids(k);
++    for (int64_t s = 0; s < k; ++s) {
++        xids[s] = slots[s] >= 0 ? slots[s] : ids[0]; // a free slot: the first subset row and id
++        memcpy(xq.data() + s * rs, wq.data() + (size_t) xids[s] * rs, rs);
++    }
++    ggml_backend_tensor_set(xw, xq.data(), 0, xq.size());
++    ggml_backend_tensor_set(xid, xids.data(), 0, xids.size() * sizeof(int64_t));
++    std::vector<float> cf(n_embd * n_out);
++    for (float & x : cf) {
++        x = nd(rng);
++    }
++    ggml_backend_tensor_set(cur, cf.data(), 0, cf.size() * sizeof(float));
++
++    ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * gctx = ggml_init(gp);
++    // the same ops as build_draft_head_view with extra rows
++    ggml_tensor * rows = ggml_view_2d(gctx, w, w->ne[0], n_sub, w->nb[1], 0);
++    ggml_tensor * res  = ggml_mul_mat_ext(gctx, rows, cur, nullptr, nullptr);
++    ggml_tensor * xr   = ggml_mul_mat_ext(gctx, xw, cur, nullptr, nullptr);
++    ggml_tensor * full = ggml_fill(gctx, ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, n_vocab, n_out), -INFINITY);
++    full = ggml_set_rows(gctx, full, ggml_reshape_3d(gctx, xr, 1, k, n_out), ggml_reshape_3d(gctx, xid, k, 1, 1));
++    full = ggml_set_rows(gctx, full, ggml_reshape_3d(gctx, res, 1, n_sub, n_out), ggml_reshape_3d(gctx, d2t, n_sub, 1, 1));
++    ggml_tensor * out = ggml_reshape_2d(gctx, full, n_vocab, n_out);
++    ggml_cgraph * gf = ggml_new_graph(gctx);
++    ggml_build_forward_expand(gf, out);
++    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    if (!ggml_gallocr_alloc_graph(galloc, gf) || ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
++        fprintf(stderr, "graph failed\n");
++        exit(1);
++    }
++    std::vector<float> b(ggml_nelements(out));
++    ggml_backend_tensor_get(out, b.data(), 0, ggml_nbytes(out));
++    ggml_gallocr_free(galloc);
++    ggml_free(gctx);
++    const std::vector<float> f = run_full(backend, w, cur);
++
++    std::vector<uint8_t> in(n_vocab, 0);
++    for (int64_t i = 0; i < n_sub; ++i) {
++        in[ids[i]] = 1;
++    }
++    for (int64_t t : slots) {
++        if (t >= 0) {
++            in[t] = 1;
++        }
++    }
++    bool ok = true;
++    int64_t n_in = 0;
++    for (int64_t t = 0; t < n_vocab; ++t) {
++        n_in += in[t];
++        for (int64_t o = 0; o < n_out; ++o) {
++            const float x = b[(size_t) (o * n_vocab + t)];
++            const float y = f[(size_t) (o * n_vocab + t)];
++            ok = ok && (in[t] ? memcmp(&x, &y, sizeof(float)) == 0 : (std::isinf(x) && x < 0));
++        }
++    }
++    printf("%-5s extra rows %3lld (%lld used) subset %5lld outputs %lld: %s (%lld tokens with a logit)\n", ggml_type_name(type),
++           (long long) k, (long long) std::count_if(slots.begin(), slots.end(), [](int64_t t) { return t >= 0; }),
++           (long long) n_sub, (long long) n_out, ok ? "exact" : "MISMATCH", (long long) n_in);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return ok ? 0 : 1;
++}
++
+ int main() {
+     ggml_backend_t backend = ggml_backend_cpu_init();
+     if (backend == nullptr) {
+@@ -143,6 +270,8 @@
+         { { 0, 1621 }, { 4044, 33 } },
+         { { 0, 1000 }, { 1500, 7 }, { 4000, 96 } },
+         { { 0, 2048 } },
++        // NemoChonk (tekken, BPE-rank ids, LLAMA_MTP_DRAFT_HEAD_NEMOCHONK): one range from id 0, 98304 of 262144 scaled down
++        { { 0, 1536 } },
+     };
+     const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_F32 };
+ 
+@@ -159,6 +288,15 @@
+             }
+         }
+     }
++    // extra rows: none used, some used (one free slot left), all used; quantized heads, the draft's single output and a few
++    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K }) {
++        for (int64_t n_out : { 1, 3 }) {
++            n_fail += check_extra(backend, type, 512, n_vocab, 1536, n_out, std::vector<int64_t>(16, -1), rng);
++            n_fail += check_extra(backend, type, 512, n_vocab, 1536, n_out, { 4000, 1536, 2500, -1, 3071, 4095, 1999, 2000 }, rng);
++            n_fail += check_extra(backend, type, 512, n_vocab, 1536, n_out, { 1600, 1700, 1800, 1900 }, rng);
++            n_case += 3;
++        }
++    }
+     ggml_backend_free(backend);
+     printf("%d of %d cases pass\n", n_case - n_fail, n_case);
+     return n_fail == 0 ? 0 : 1;
+diff -ruN a/tests/test-hc-prompt-gate.cpp b/tests/test-hc-prompt-gate.cpp
+--- a/tests/test-hc-prompt-gate.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/test-hc-prompt-gate.cpp	2026-12-20 01:36:02.847994018 -0800
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// CPU check of the fused prompt hyper-connection device gate (ggml/src/ggml-cuda/hc-prompt-gate.h):
++//   1. with GGML_HIP_HC_PROMPT_FUSE unset the gate equals the pre-patch NVIDIA-only condition for every input,
++//   2. GGML_CUDA_HC_PROMPT_FUSE never enables a non-NVIDIA device, GGML_HIP_HC_PROMPT_FUSE never an NVIDIA one,
++//   3. HIP needs an RDNA WMMA device with 32-lane waves and >= 48 KiB shared memory.
++#include "../ggml/src/ggml-cuda/hc-prompt-gate.h"
++
++#include <cstdio>
++
++static bool old_gate(bool cuda_env, bool is_nvidia, bool turing_mma, size_t smpbo) {
++    // fusion.cu before the patch: enabled() && IS_NVIDIA && turing_mma_available && smpbo >= 48 KiB
++    return cuda_env && is_nvidia && turing_mma && smpbo >= 48 * 1024;
++}
++
++int main() {
++    const size_t smpbos[]     = { 32 * 1024, 48 * 1024 - 1, 48 * 1024, 64 * 1024, 228 * 1024 };
++    const int    warp_sizes[] = { 32, 64 };
++    int n_checked = 0;
++    int n_fail    = 0;
++    int n_hip_on  = 0;
++
++    for (int bits = 0; bits < 32; ++bits) {
++        const bool cuda_env      = bits & 1;
++        const bool hip_env       = bits & 2;
++        const bool is_nvidia     = bits & 4;
++        const bool turing_mma    = bits & 8;
++        const bool hip_rdna_wmma = bits & 16;
++        for (const size_t smpbo : smpbos) {
++            for (const int ws : warp_sizes) {
++                const bool got = ggml_cuda_hc_prompt_arch_ok(cuda_env, hip_env, is_nvidia, turing_mma, hip_rdna_wmma, ws, smpbo);
++                bool want;
++                if (!hip_env) {
++                    want = old_gate(cuda_env, is_nvidia, turing_mma, smpbo);          // (1) default off: unchanged
++                } else if (is_nvidia) {
++                    want = old_gate(cuda_env, is_nvidia, turing_mma, smpbo);          // (2) HIP env ignored on NVIDIA
++                } else {
++                    want = hip_rdna_wmma && ws == 32 && smpbo >= 48 * 1024;           // (3) HIP RDNA, any CUDA env
++                }
++                if (!is_nvidia && !hip_env && got) {
++                    want = false;                                                     // (2) CUDA env alone never enables HIP
++                }
++                n_hip_on += got && !is_nvidia;
++                ++n_checked;
++                if (got != want) {
++                    ++n_fail;
++                    fprintf(stderr, "FAIL cuda_env=%d hip_env=%d nvidia=%d turing=%d rdna_wmma=%d ws=%d smpbo=%zu got=%d want=%d\n",
++                            cuda_env, hip_env, is_nvidia, turing_mma, hip_rdna_wmma, ws, smpbo, got, want);
++                }
++            }
++        }
++    }
++    printf("hc-prompt-gate: %d cases, %d failures, %d HIP-enabled cases\n", n_checked, n_fail, n_hip_on);
++    return n_fail == 0 && n_hip_on > 0 ? 0 : 1;
++}
+diff -ruN a/tests/test-ubatch-stride.cpp b/tests/test-ubatch-stride.cpp
+--- a/tests/test-ubatch-stride.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/test-ubatch-stride.cpp	2026-12-20 01:36:02.855901663 -0800
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// llama_batch_allocr::set_ubatch_stride (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): a one-sequence batch of a grown n_batch must split into
++// exactly the ubatches its pieces of the old n_batch gave when they were submitted one by one (n_keep_tail included), for
++// split_simple, split_equal and split_seq; a batch of several sequence sets must not change. The kill switch (stride 0) must
++// give the plain split, which differs from the piecewise one, so the comparison can fail.
++
++#include "llama.h"
++
++#include "../src/llama-batch.h"
++#include "../src/llama-vocab.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++enum split_mode { SPLIT_SIMPLE, SPLIT_EQUAL, SPLIT_SEQ };
++
++static const char * mode_name(split_mode m) {
++    return m == SPLIT_SIMPLE ? "simple" : m == SPLIT_EQUAL ? "equal" : "seq";
++}
++
++// tokens [p0, p0 + n) of sequence 0 (or alternating sequences 0 and 1 when two_seqs), output on the last one
++static bool fill(llama_batch_ext & b, int p0, int n, bool two_seqs) {
++    for (int i = 0; i < n; ++i) {
++        const llama_seq_id s = two_seqs ? (llama_seq_id) (i % 2) : 0;
++        const int32_t idx = b.add_token(s);
++        if (idx < 0) {
++            return false;
++        }
++        const float row[2] = { (float) (p0 + i), 1.0f };
++        const llama_pos pos[4] = { two_seqs ? (llama_pos) ((p0 + i)/2) : (llama_pos) (p0 + i), 0, 0, 0 };
++        if (!b.set_token_embd(idx, { row, 1, 2 }) || !b.set_token_pos(idx, pos) || !b.set_output(idx, i == n - 1)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// the sizes and first positions of the ubatches of one batch
++static std::vector<std::pair<uint32_t, llama_pos>> split_all(int p0, int n, bool two_seqs, split_mode mode, uint32_t n_ubatch,
++        uint32_t keep_tail, uint32_t stride) {
++    static llama_vocab vocab;
++    llama_batch_ext b(/*n_tokens_max*/ 512, /*n_embd*/ 2, /*n_embd_inp_enc*/ 2, /*n_seq_max*/ 4, nullptr, /*n_vocab*/ 0, /*n_pos_per_embd*/ 1);
++    std::vector<std::pair<uint32_t, llama_pos>> out;
++    if (!fill(b, p0, n, two_seqs)) {
++        fprintf(stderr, "fill failed\n");
++        exit(2);
++    }
++    llama_batch_allocr ba(1);
++    if (!ba.init(b, vocab, false)) {
++        fprintf(stderr, "init failed\n");
++        exit(2);
++    }
++    ba.set_ubatch_stride(stride);
++    ba.split_reset();
++    for (int guard = 0; guard < 1024; ++guard) {
++        llama_ubatch ub = mode == SPLIT_SIMPLE ? ba.split_simple(n_ubatch) :
++                          mode == SPLIT_EQUAL  ? ba.split_equal(n_ubatch, false, keep_tail) :
++                                                 ba.split_seq(n_ubatch);
++        if (ub.n_tokens == 0) {
++            break;
++        }
++        out.emplace_back(ub.n_tokens, ub.pos[0]);
++    }
++    return out;
++}
++
++int main() {
++    llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
++
++    int n_cases = 0, n_fail = 0, n_plain_differs = 0, n_multi = 0;
++    const split_mode modes[3] = { SPLIT_SIMPLE, SPLIT_EQUAL, SPLIT_SEQ };
++    for (split_mode mode : modes) {
++        for (uint32_t ub : { 3u, 4u, 5u, 6u, 7u }) {
++            for (uint32_t stride : { 4u, 6u, 8u, 10u }) {
++                if (ub > stride) {
++                    continue; // n_ubatch <= n_batch, as llama_context clamps it
++                }
++                for (uint32_t tail : { 0u, 1u, 2u, 3u }) {
++                    if (mode != SPLIT_EQUAL && tail > 0) {
++                        continue;
++                    }
++                    if (tail >= ub) {
++                        continue; // split_equal asserts n_ubatch > n_keep_tail
++                    }
++                    for (int n = 1; n <= 7*(int) stride + 3; ++n) {
++                        // reference: the pieces of the old n_batch submitted one by one
++                        std::vector<std::pair<uint32_t, llama_pos>> ref;
++                        for (int p0 = 0; p0 < n; p0 += (int) stride) {
++                            const auto part = split_all(p0, std::min<int>((int) stride, n - p0), false, mode, ub, tail, 0);
++                            ref.insert(ref.end(), part.begin(), part.end());
++                        }
++                        const auto got   = split_all(0, n, false, mode, ub, tail, stride);
++                        const auto plain = split_all(0, n, false, mode, ub, tail, 0);
++                        n_cases++;
++                        if (got != ref) {
++                            n_fail++;
++                            if (n_fail <= 10) {
++                                fprintf(stderr, "FAIL %s ub=%u stride=%u tail=%u n=%d: %zu ubatches, piecewise %zu\n",
++                                    mode_name(mode), ub, stride, tail, n, got.size(), ref.size());
++                            }
++                        }
++                        if (plain != ref) {
++                            n_plain_differs++;
++                        }
++                        // two sequence sets: the stride does not apply
++                        if (n >= 2 && mode != SPLIT_SEQ) {
++                            const auto m_on  = split_all(0, n, true, mode, ub, 0, stride);
++                            const auto m_off = split_all(0, n, true, mode, ub, 0, 0);
++                            n_multi++;
++                            if (m_on != m_off) {
++                                n_fail++;
++                                if (n_fail <= 10) {
++                                    fprintf(stderr, "FAIL two seqs %s ub=%u stride=%u n=%d: the stride changed the split\n",
++                                        mode_name(mode), ub, stride, n);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // the stride matters exactly when n_ubatch does not divide it: the plain split must then differ in some cases
++    printf("test-ubatch-stride: %d one-sequence cases, %d two-sequence cases, %d failures; the plain split (stride 0) differs from "
++        "the piecewise one in %d cases\n", n_cases, n_multi, n_fail, n_plain_differs);
++    if (n_plain_differs == 0) {
++        fprintf(stderr, "FAIL: the plain split never differs, the test cannot detect a missing stride\n");
++        return 1;
++    }
++    return n_fail == 0 ? 0 : 1;
++}
+diff -ruN a/tools/server/tests/.gitignore b/tools/server/tests/.gitignore
+--- a/tools/server/tests/.gitignore	1969-12-31 16:00:00.000000000 -0800
++++ b/tools/server/tests/.gitignore	2026-12-20 01:36:02.933047018 -0800
+@@ -0,0 +1,2 @@
++.venv
++tmp
