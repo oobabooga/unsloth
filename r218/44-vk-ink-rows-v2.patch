@@ -1,0 +1,91 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-graph.h"
++#include <atomic>
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -5096,6 +5097,60 @@
+         const int64_t n_stream     = kq_mask->ne[3];
+         const int64_t n_seq_tokens = bias_idxs->ne[1]/n_stream;
+         const int64_t n_rows       = bias->ne[2]/n_stream;
++        // On Vulkan the same CPU input rows used to become a new split input at
++        // every visit. A single stream has no inter-stream gaps to compact.
++        // Slice BEFORE transfer: the unsliced I32 input can reach 4 GiB.
++        static const bool share_rows = []() {
++            const char * s = std::getenv("LLAMA_VK_INKLING_SHARE_ROWS");
++            return s && std::strcmp(s, "1") == 0;
++        }();
++        if (share_rows && !is_swa && cparams.kv_unified && cparams.flash_attn && !cparams.training &&
++                sched && ggml_backend_sched_get_n_copies(sched) == 1 &&
++                (kq_mask->flags & GGML_TENSOR_FLAG_INPUT) && (bias_idxs->flags & GGML_TENSOR_FLAG_INPUT) &&
++                n_stream == 1 && kq_mask->type == GGML_TYPE_F16 && bias_idxs->type == GGML_TYPE_I32 &&
++                ggml_are_same_shape(kq_mask, bias_idxs) && ggml_is_matrix(kq_mask) &&
++                ggml_is_contiguous(kq_mask) && ggml_is_contiguous(bias_idxs)) {
++            auto * device = model.dev_layer(il);
++            auto * reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
++            bool vk = reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
++            for (int i = 0; vk && i < ggml_backend_sched_get_n_backends(sched); ++i) {
++                auto * other = ggml_backend_get_device(ggml_backend_sched_get_backend(sched, i));
++                vk = other == device || (other && (ggml_backend_dev_type(other) == GGML_BACKEND_DEVICE_TYPE_CPU ||
++                                                    ggml_backend_dev_type(other) == GGML_BACKEND_DEVICE_TYPE_ACCEL));
++            }
++            if (vk) {
++                auto & rows = inp->vk_rows;
++                auto it = std::find_if(rows.begin(), rows.end(), [&](const auto & x) {
++                    return x.start == i_row && x.mask->ne[1] == n_rows;
++                });
++                if (it == rows.end()) {
++                    auto slice = [&](ggml_tensor * x) {
++                        return ggml_view_2d(ctx0, x, x->ne[0], n_rows, x->nb[1], i_row*x->nb[1]);
++                    };
++                    rows.push_back({i_row, slice(kq_mask), slice(bias_idxs)});
++                    it = rows.end() - 1;
++                } else {
++                    static const bool logged = []() {
++                        LLAMA_LOG_INFO("LLAMA_VK_INKLING_SHARE_ROWS: reusing full-attention mask and distance views\n");
++                        return true;
++                    }();
++                    (void) logged;
++                    // engagement under real load: one line per graph (first ones, then powers of two)
++                    if (it == rows.begin() && !inp->vk_logged) {
++                        inp->vk_logged = true;
++                        static std::atomic<int64_t> n_graphs{0};
++                        const int64_t n = ++n_graphs;
++                        if (n <= 4 || (n & (n - 1)) == 0) {
++                            LLAMA_LOG_WARN("LLAMA_VK_INKLING_SHARE_ROWS engaged: graph %lld n_kv=%lld n_tokens=%lld shared_chunks=%zu il=%d\n",
++                                (long long) n, (long long) bias_idxs->ne[0], (long long) n_seq_tokens, rows.size(), il);
++                        }
++                    }
++                }
++                return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, it->mask, nullptr,
++                        sinks, nullptr, kq_scale, il, bias, it->distance);
++            }
++        }
++
+         ggml_tensor *& dev = inp->self_rel_pos_dev[is_swa];
+         if (!dev) {
+             dev = ggml_cont(ctx0, bias_idxs);
+Only in srcp/src: llama-graph.cpp.orig
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -858,6 +858,15 @@
+     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
+     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+ 
++    // Non-SWA dense input views shared within this graph. No values are cached.
++    struct vk_chunk {
++        int64_t start;
++        ggml_tensor * mask;
++        ggml_tensor * distance;
++    };
++    std::vector<vk_chunk> vk_rows;
++    bool vk_logged = false;
++
+     // [base, swa] device copies, made once per graph
+     ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
+ 
+Only in srcp/src: llama-graph.h.orig
