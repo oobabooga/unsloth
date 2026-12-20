@@ -116,6 +116,12 @@ with log.open("w") as f:
                     msg=choice["message"]
                     answer=(msg.get("content") or "").strip()
                     row=dict(model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
+                    if row["task"] and wire["messages"][-3]["content"]==q:
+                        joined=wire["messages"][:-3]+[dict(role="user",content=wire["messages"][-1]["content"]+"\nOriginal request: "+q)]
+                        variant=send("/v1/chat/completions",{**wire,"messages":joined})
+                        item=variant["choices"][0]
+                        ans=(item["message"].get("content") or "").strip()
+                        row["joined"]=dict(correct=ans==expected,visible=bool(ans),finish=item["finish_reason"],usage=variant["usage"])
                     print("RESULT",row,flush=True)
                     rows.append(row)
                     Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
@@ -131,14 +137,14 @@ with log.open("w") as f:
             for scope in (None,"p"):
                 revision=memory.update(scope,"release_codename","HAWK" if scope else "MOSS",0)
                 for i in range(9):
-                    revision=memory.update(scope,f"tool_{i}",f"Save batch {i} with invoice and date.",revision)
+                    revision=memory.update(scope,f"tool_{i}",f"Batch {i} in CSV.",revision)
             for i,(scope,expected) in enumerate([("project","HAWK"),("personal","MOSS")]):
                 prompt=f"What is my saved {scope} release codename? Use memory if necessary. Reply with just the codename, or UNKNOWN if unavailable."
                 req=ChatCompletionRequest(model="local",thread_id=thread,messages=[dict(role="user",content=prompt)])
                 block=memory.apply_to_request(req,2048) or ""
                 offered=memory.offer(thread)
                 assert expected not in block
-                system=block+"\\n"+_build_tool_action_nudge(tools=offered,model_name="test")
+                system=block+"\n"+_build_tool_action_nudge(tools=offered,model_name="test")
                 messages=[dict(role="system",content=system),dict(role="user",content=prompt)]
                 correct=False
                 usage=[]
