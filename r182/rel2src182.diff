@@ -1,0 +1,260 @@
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 2888c13..8386c0a 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -20,6 +20,7 @@ else()
+     add_subdirectory(diffusion-gemma-server)
+     add_subdirectory(embedding)
+     add_subdirectory(eval-callback)
++    add_subdirectory(tdump182)
+ 
+     add_subdirectory(gguf-hash)
+     add_subdirectory(gguf)
+diff --git a/examples/tdump182/CMakeLists.txt b/examples/tdump182/CMakeLists.txt
+new file mode 100644
+index 0000000..9b63a1f
+--- /dev/null
++++ b/examples/tdump182/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET tdump182)
++add_executable(${TARGET} tdump182.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/tdump182/tdump182.cpp b/examples/tdump182/tdump182.cpp
+new file mode 100644
+index 0000000..f3126d0
+--- /dev/null
++++ b/examples/tdump182/tdump182.cpp
+@@ -0,0 +1,231 @@
++// tdump182: deterministic greedy prefill + decode with optional per-node checksums, for arm-vs-arm bisection of
++// QUEUE_VERIFY row 182 (GGML_CUDA_ENABLE_UNIFIED_MEMORY=1 changes Qwen4 greedy text on gfx1151 ROCm).
++//
++// Usage: tdump182 -m MODEL -f PROMPT.txt -n N_GEN -c CTX -b B -ub UB -ngl 99 --fit off -fa on [other common args]
++// Env:
++//   TD_NPROMPT=N      keep the first N prompt tokens (0 = all)
++//   TD_OUT=FILE       per-call token / logits record (TSV), default tdump_tokens.tsv
++//   TD_MODE=none|filter|all   none: no eval callback (the faithful path, no extra syncs); filter: only node names that match
++//                     TD_FILTER (default: per-layer outputs); all: every node
++//   TD_FILTER=REGEX   node-name filter for TD_MODE=filter
++//   TD_CALLS=a:b      dump nodes only for llama_process call indices a..b inclusive (default all calls)
++//   TD_DUMP=FILE      node checksum TSV (default tdump_nodes.tsv)
++//   TD_SRCS=1         also checksum the non-weight sources of every dumped node (KV / state views, inputs)
++//   TD_MAX_MB=256     tensors above this size are hashed but get no float stats
++// Each call (prefill chunk or decode step) is one llama_process; decode is greedy argmax over the full vocab.
++#include "arg.h"
++#include "common.h"
++#include "log.h"
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <clocale>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <regex>
++#include <string>
++#include <vector>
++
++static const char * env_or(const char * k, const char * d) {
++    const char * v = getenv(k);
++    return v && *v ? v : d;
++}
++
++static uint64_t fnv1a(const uint8_t * p, size_t n, uint64_t h = 1469598103934665603ULL) {
++    for (size_t i = 0; i < n; ++i) {
++        h ^= p[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++struct td_state {
++    FILE *       dump    = nullptr;
++    int          mode    = 0; // 0 none, 1 filter, 2 all
++    std::regex   re;
++    bool         srcs    = false;
++    long         call    = 0;
++    long         call_lo = 0;
++    long         call_hi = -1;
++    long         seq     = 0;
++    size_t       max_b   = 256u << 20;
++    std::vector<uint8_t> buf;
++};
++
++static bool in_window(const td_state & s) {
++    return s.call >= s.call_lo && (s.call_hi < 0 || s.call <= s.call_hi);
++}
++
++// raw span of a (possibly strided) tensor: from data to the last element
++static size_t span_bytes(const ggml_tensor * t) {
++    return ggml_nbytes(t);
++}
++
++static float elem_f(const ggml_tensor * t, const uint8_t * base, int64_t i0, int64_t i1, int64_t i2, int64_t i3, bool & ok) {
++    const uint8_t * p = base + i0 * t->nb[0] + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
++    switch (t->type) {
++        case GGML_TYPE_F32:  return *(const float *) p;
++        case GGML_TYPE_F16:  return ggml_fp16_to_fp32(*(const ggml_fp16_t *) p);
++        case GGML_TYPE_BF16: return ggml_bf16_to_fp32(*(const ggml_bf16_t *) p);
++        case GGML_TYPE_I32:  return (float) *(const int32_t *) p;
++        default: ok = false; return 0.0f;
++    }
++}
++
++// one TSV row: call seq role name op type ne0..3 sum asum amax nnan hash
++static void emit(td_state & s, const ggml_tensor * t, const char * role) {
++    const size_t nb = span_bytes(t);
++    s.buf.resize(nb);
++    if (nb) {
++        ggml_backend_tensor_get(t, s.buf.data(), 0, nb);
++    }
++    const uint64_t h = fnv1a(s.buf.data(), nb);
++    double sum = 0, asum = 0, amax = 0;
++    long nnan = 0;
++    bool ok = nb <= s.max_b && ggml_is_quantized(t->type) == false;
++    if (ok) {
++        for (int64_t i3 = 0; i3 < t->ne[3] && ok; ++i3)
++        for (int64_t i2 = 0; i2 < t->ne[2] && ok; ++i2)
++        for (int64_t i1 = 0; i1 < t->ne[1] && ok; ++i1)
++        for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
++            const float v = elem_f(t, s.buf.data(), i0, i1, i2, i3, ok);
++            if (!ok) break;
++            if (std::isnan(v) || std::isinf(v)) { nnan++; continue; }
++            sum += v; asum += std::fabs(v); amax = std::fmax(amax, std::fabs(v));
++        }
++    }
++    if (ok) {
++        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t%.9g\t%.9g\t%.9g\t%ld\t%016llx\n", s.call, s.seq, role, t->name,
++                ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
++                (long long) t->ne[3], sum, asum, amax, nnan, (unsigned long long) h);
++    } else {
++        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t-\t-\t-\t-\t%016llx\n", s.call, s.seq, role, t->name, ggml_op_desc(t),
++                ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
++                (unsigned long long) h);
++    }
++}
++
++static bool td_cb(struct ggml_tensor * t, bool ask, void * ud) {
++    td_state & s = *(td_state *) ud;
++    if (s.mode == 0 || !in_window(s)) {
++        return ask ? false : true;
++    }
++    const bool want = s.mode == 2 || std::regex_search(t->name, s.re);
++    if (ask) {
++        return want;
++    }
++    if (!want) {
++        return true;
++    }
++    s.seq++;
++    // sources first (as read after the node ran), then the node: the first differing row of a seq is then a source (state /
++    // stale memory) or, when every source matched, the node itself (the op). In-place sources (same bytes as the output) and
++    // weights are skipped.
++    if (s.srcs) {
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            const ggml_tensor * src = t->src[j];
++            if (!src || !src->buffer || src->data == t->data) continue;
++            if (ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
++            char role[16];
++            snprintf(role, sizeof(role), "src%d", j);
++            emit(s, src, role);
++        }
++    }
++    emit(s, t, "node");
++    fflush(s.dump);
++    return true;
++}
++
++int main(int argc, char ** argv) {
++    std::setlocale(LC_NUMERIC, "C");
++    common_params params;
++    common_init();
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
++        return 1;
++    }
++    td_state st;
++    const std::string mode = env_or("TD_MODE", "none");
++    st.mode = mode == "all" ? 2 : mode == "filter" ? 1 : 0;
++    st.re   = std::regex(env_or("TD_FILTER", "^(ffn_out|kqv_out|linear_attn_out|final_output|hc_combine|indexer_top_k|indexer_sel|result_norm|result_output)"));
++    st.srcs = atoi(env_or("TD_SRCS", "0")) != 0;
++    st.max_b = (size_t) atol(env_or("TD_MAX_MB", "256")) << 20;
++    {
++        const std::string w = env_or("TD_CALLS", "");
++        const size_t c = w.find(':');
++        if (c != std::string::npos) {
++            st.call_lo = atol(w.substr(0, c).c_str());
++            st.call_hi = c + 1 < w.size() ? atol(w.substr(c + 1).c_str()) : -1;
++        }
++    }
++    if (st.mode) {
++        st.dump = fopen(env_or("TD_DUMP", "tdump_nodes.tsv"), "w");
++        if (!st.dump) { fprintf(stderr, "tdump182: cannot open TD_DUMP\n"); return 1; }
++        fprintf(st.dump, "call\tseq\trole\tname\top\ttype\tne\tsum\tasum\tamax\tnnan\thash\n");
++        params.cb_eval = td_cb;
++        params.cb_eval_user_data = &st;
++    }
++    params.warmup = false;
++
++    llama_backend_init();
++    llama_numa_init(params.numa);
++    auto init = common_init_from_params(params);
++    llama_model * model = init->model();
++    llama_context * ctx = init->context();
++    if (!model || !ctx) { LOG_ERR("tdump182: init failed\n"); return 1; }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++
++    std::vector<llama_token> toks = common_tokenize(ctx, params.prompt, llama_vocab_get_add_bos(vocab), true);
++    const long keep = atol(env_or("TD_NPROMPT", "0"));
++    if (keep > 0 && (long) toks.size() > keep) toks.resize(keep);
++    if (toks.empty()) { LOG_ERR("tdump182: empty prompt (-f)\n"); return 1; }
++    FILE * tf = fopen(env_or("TD_OUT", "tdump_tokens.tsv"), "w");
++    if (!tf) { LOG_ERR("tdump182: cannot open TD_OUT\n"); return 1; }
++    fprintf(tf, "call\tkind\tn_tokens\tpos\ttoken\ttop1\ttop2\tgap\tlogits_hash\n");
++    fprintf(stderr, "tdump182: prompt %zu tokens, n_gen %d, n_batch %d, mode %s\n", toks.size(), params.n_predict, params.n_batch, mode.c_str());
++
++    auto record = [&](const char * kind, int n, long pos) -> llama_token {
++        const float * lg = llama_get_logits_ith(ctx, -1);
++        int best = 0, second = -1;
++        for (int i = 1; i < n_vocab; ++i) {
++            if (lg[i] > lg[best]) { second = best; best = i; }
++            else if (second < 0 || lg[i] > lg[second]) { second = i; }
++        }
++        const uint64_t h = fnv1a((const uint8_t *) lg, sizeof(float) * (size_t) n_vocab);
++        fprintf(tf, "%ld\t%s\t%d\t%ld\t%d\t%.6f\t%.6f\t%.6f\t%016llx\n", st.call, kind, n, pos, best, lg[best], lg[second],
++                lg[best] - lg[second], (unsigned long long) h);
++        fflush(tf);
++        return best;
++    };
++
++    const int nb = std::max(1, (int) params.n_batch);
++    long pos = 0;
++    llama_token next = 0;
++    for (size_t off = 0; off < toks.size(); off += nb) {
++        const int n = (int) std::min((size_t) nb, toks.size() - off);
++        common_batch b = common_batch_get_one(ctx, toks.data() + off, n);
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) { LOG_ERR("tdump182: prefill failed at %zu\n", off); return 2; }
++        pos += n;
++        next = record("p", n, pos);
++        st.call++;
++    }
++    common_batch b1(ctx);
++    for (int i = 0; i < params.n_predict; ++i) {
++        b1.clear();
++        b1.add(next, (llama_pos) pos, 0, true);
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b1.get())) { LOG_ERR("tdump182: decode failed at %d\n", i); return 2; }
++        pos += 1;
++        next = record("d", 1, pos);
++        st.call++;
++        if (llama_vocab_is_eog(vocab, next)) break;
++    }
++    fclose(tf);
++    if (st.dump) fclose(st.dump);
++    fprintf(stderr, "tdump182: done, %ld calls\n", st.call);
++    llama_backend_free();
++    return 0;
++}
