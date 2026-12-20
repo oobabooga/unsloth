@@ -116,6 +116,16 @@ with log.open("w") as f:
                     msg=choice["message"]
                     answer=(msg.get("content") or "").strip()
                     row=dict(model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
+                    if args.state=="head":
+                        for tag,body in [
+                            ("bare",questions[i][0]),
+                            ("original",q),
+                            ("brief","Continue the original request.\n"+q),
+                        ]:
+                            sample=send("/v1/chat/completions",{**wire,"messages":[dict(role="user",content=body)]})
+                            item=sample["choices"][0]
+                            ans=(item["message"].get("content") or "").strip()
+                            row[tag]=dict(correct=ans==expected,visible=bool(ans),finish=item["finish_reason"],usage=sample["usage"])
                     if row["task"] and wire["messages"][-3]["content"]==q:
                         joined=wire["messages"][:-3]+[dict(role="user",content=wire["messages"][-1]["content"]+"\nOriginal request: "+q)]
                         variant=send("/v1/chat/completions",{**wire,"messages":joined})
@@ -180,4 +190,3 @@ with log.open("w") as f:
                 os.killpg(proc.pid,signal.SIGKILL)
                 proc.wait()
         print(log.read_text(errors="replace")[-1300:])
-
