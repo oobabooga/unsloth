@@ -54,17 +54,20 @@ def main():
         futs = [ex.submit(M.fetch_ro, I.ASSETS[k][0], os.path.join(W, "dl", os.path.basename(I.ASSETS[k][0])), I.ASSETS[k][1]) for k in I.ASSETS]
         cap = ex.submit(I.capture_python, W, O)
         src = os.path.join(W, "unsloth")
-        cl = ex.submit(subprocess.run, ["git", "clone", "-q", "--depth", "1", "https://github.com/unslothai/unsloth", src], timeout=1800)
+        cl = ex.submit(subprocess.run, ["git", "-c", "core.autocrlf=false", "clone", "-q", "--depth", "1", "https://github.com/unslothai/unsloth", src], timeout=1800)
         for f in futs:
             log(f.result())
         cap_py, cap_gpu = cap.result(); cl.result()
     head = os.path.join(W, "unsloth_head")
-    subprocess.run(["git", "clone", "-q", src, head], timeout=600)
+    subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "-q", src, head], timeout=600)
     status = {"tag": I.TAG, "models": keys, "notes": [], "base_commit": subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %s"], capture_output=True, text=True).stdout.strip()}
     for p in sorted(glob.glob(os.path.join(HERE, "*.patch"))):
         r = subprocess.run(["git", "-C", head, "apply", "--whitespace=nowarn", p], capture_output=True, text=True)
         status["notes"].append("apply %s rc %d %s" % (os.path.basename(p), r.returncode, (r.stdout + r.stderr)[-400:]))
         log(status["notes"][-1])
+        if r.returncode != 0:  # head == base would be a void comparison
+            json.dump(status, open(os.path.join(O, "status.json"), "w", encoding="utf-8"), indent=1)
+            raise SystemExit("patch %s does not apply" % os.path.basename(p))
     bins = {k: I.unpack(os.path.join(W, "dl", os.path.basename(u)), os.path.join(W, "bins", k)) for k, (u, _s) in I.ASSETS.items()}
     for k in bins:
         I.probe(k, bins[k], O)
