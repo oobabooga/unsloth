@@ -1,0 +1,128 @@
+diff --git a/examples/tdump182/tdump182.cpp b/examples/tdump182/tdump182.cpp
+index f3126d0..f4953f7 100644
+--- a/examples/tdump182/tdump182.cpp
++++ b/examples/tdump182/tdump182.cpp
+@@ -12,6 +12,8 @@
+ //   TD_DUMP=FILE      node checksum TSV (default tdump_nodes.tsv)
+ //   TD_SRCS=1         also checksum the non-weight sources of every dumped node (KV / state views, inputs)
+ //   TD_MAX_MB=256     tensors above this size are hashed but get no float stats
++//   TD_OUT_FROM=N     (o1 r157) prompt tokens at position >= N also request logits, as llama-perplexity does (n_ctx/2): every
++//                     output row of a call is hashed and NaN-counted (column nnan_out); -1 (default) = last token only
+ // Each call (prefill chunk or decode step) is one llama_process; decode is greedy argmax over the full vocab.
+ #include "arg.h"
+ #include "common.h"
+@@ -85,7 +87,7 @@ static void emit(td_state & s, const ggml_tensor * t, const char * role) {
+     }
+     const uint64_t h = fnv1a(s.buf.data(), nb);
+     double sum = 0, asum = 0, amax = 0;
+-    long nnan = 0;
++    long nnan = 0, ninf = 0;
+     bool ok = nb <= s.max_b && ggml_is_quantized(t->type) == false;
+     if (ok) {
+         for (int64_t i3 = 0; i3 < t->ne[3] && ok; ++i3)
+@@ -94,16 +96,17 @@ static void emit(td_state & s, const ggml_tensor * t, const char * role) {
+         for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+             const float v = elem_f(t, s.buf.data(), i0, i1, i2, i3, ok);
+             if (!ok) break;
+-            if (std::isnan(v) || std::isinf(v)) { nnan++; continue; }
++            if (std::isnan(v)) { nnan++; continue; }
++            if (std::isinf(v)) { ninf++; continue; } // masks hold -inf by design: counted apart (o1 r157)
+             sum += v; asum += std::fabs(v); amax = std::fmax(amax, std::fabs(v));
+         }
+     }
+     if (ok) {
+-        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t%.9g\t%.9g\t%.9g\t%ld\t%016llx\n", s.call, s.seq, role, t->name,
++        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t%.9g\t%.9g\t%.9g\t%ld\t%016llx\t%ld\n", s.call, s.seq, role, t->name,
+                 ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+-                (long long) t->ne[3], sum, asum, amax, nnan, (unsigned long long) h);
++                (long long) t->ne[3], sum, asum, amax, nnan, (unsigned long long) h, ninf);
+     } else {
+-        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t-\t-\t-\t-\t%016llx\n", s.call, s.seq, role, t->name, ggml_op_desc(t),
++        fprintf(s.dump, "%ld\t%ld\t%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld\t-\t-\t-\t-\t%016llx\t-\n", s.call, s.seq, role, t->name, ggml_op_desc(t),
+                 ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                 (unsigned long long) h);
+     }
+@@ -164,7 +167,7 @@ int main(int argc, char ** argv) {
+     if (st.mode) {
+         st.dump = fopen(env_or("TD_DUMP", "tdump_nodes.tsv"), "w");
+         if (!st.dump) { fprintf(stderr, "tdump182: cannot open TD_DUMP\n"); return 1; }
+-        fprintf(st.dump, "call\tseq\trole\tname\top\ttype\tne\tsum\tasum\tamax\tnnan\thash\n");
++        fprintf(st.dump, "call\tseq\trole\tname\top\ttype\tne\tsum\tasum\tamax\tnnan\thash\tninf\n");
+         params.cb_eval = td_cb;
+         params.cb_eval_user_data = &st;
+     }
+@@ -185,32 +188,56 @@ int main(int argc, char ** argv) {
+     if (toks.empty()) { LOG_ERR("tdump182: empty prompt (-f)\n"); return 1; }
+     FILE * tf = fopen(env_or("TD_OUT", "tdump_tokens.tsv"), "w");
+     if (!tf) { LOG_ERR("tdump182: cannot open TD_OUT\n"); return 1; }
+-    fprintf(tf, "call\tkind\tn_tokens\tpos\ttoken\ttop1\ttop2\tgap\tlogits_hash\n");
+-    fprintf(stderr, "tdump182: prompt %zu tokens, n_gen %d, n_batch %d, mode %s\n", toks.size(), params.n_predict, params.n_batch, mode.c_str());
++    fprintf(tf, "call\tkind\tn_tokens\tpos\ttoken\ttop1\ttop2\tgap\tlogits_hash\tn_out\tnnan_out\n");
++    fprintf(stderr, "tdump182: prompt %zu tokens, n_gen %d, n_batch %d, n_ubatch %d, out_from %s, mode %s\n", toks.size(), params.n_predict, params.n_batch,
++            params.n_ubatch, env_or("TD_OUT_FROM", "-1"), mode.c_str());
+ 
+-    auto record = [&](const char * kind, int n, long pos) -> llama_token {
++    auto record = [&](const char * kind, int n, long pos, int n_out) -> llama_token {
+         const float * lg = llama_get_logits_ith(ctx, -1);
+         int best = 0, second = -1;
+         for (int i = 1; i < n_vocab; ++i) {
+             if (lg[i] > lg[best]) { second = best; best = i; }
+             else if (second < 0 || lg[i] > lg[second]) { second = i; }
+         }
+-        const uint64_t h = fnv1a((const uint8_t *) lg, sizeof(float) * (size_t) n_vocab);
+-        fprintf(tf, "%ld\t%s\t%d\t%ld\t%d\t%.6f\t%.6f\t%.6f\t%016llx\n", st.call, kind, n, pos, best, lg[best], lg[second],
+-                lg[best] - lg[second], (unsigned long long) h);
++        // every output row of this call (n_out rows, the last one is lg): one hash, one NaN / Inf count
++        uint64_t h = 1469598103934665603ULL;
++        long nnan = 0;
++        for (int r = 0; r < n_out; ++r) {
++            const float * row = llama_get_logits_ith(ctx, r - n_out);
++            if (!row) { continue; }
++            h = fnv1a((const uint8_t *) row, sizeof(float) * (size_t) n_vocab, h);
++            for (int i = 0; i < n_vocab; ++i) { if (std::isnan(row[i]) || std::isinf(row[i])) { nnan++; } }
++        }
++        fprintf(tf, "%ld\t%s\t%d\t%ld\t%d\t%.6f\t%.6f\t%.6f\t%016llx\t%d\t%ld\n", st.call, kind, n, pos, best, lg[best], lg[second],
++                lg[best] - lg[second], (unsigned long long) h, n_out, nnan);
+         fflush(tf);
+         return best;
+     };
+ 
+     const int nb = std::max(1, (int) params.n_batch);
++    const long out_from = atol(env_or("TD_OUT_FROM", "-1"));
++    common_batch bp(ctx);
+     long pos = 0;
+     llama_token next = 0;
+     for (size_t off = 0; off < toks.size(); off += nb) {
+         const int n = (int) std::min((size_t) nb, toks.size() - off);
+-        common_batch b = common_batch_get_one(ctx, toks.data() + off, n);
+-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) { LOG_ERR("tdump182: prefill failed at %zu\n", off); return 2; }
++        int n_out = 1;
++        if (out_from < 0) {
++            common_batch b = common_batch_get_one(ctx, toks.data() + off, n);
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) { LOG_ERR("tdump182: prefill failed at %zu\n", off); return 2; }
++        } else {
++            bp.clear();
++            n_out = 0;
++            for (int k = 0; k < n; ++k) {
++                const long p = pos + k;
++                const bool want = p >= out_from || k == n - 1;
++                bp.add(toks[off + k], (llama_pos) p, 0, want);
++                n_out += want;
++            }
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, bp.get())) { LOG_ERR("tdump182: prefill failed at %zu\n", off); return 2; }
++        }
+         pos += n;
+-        next = record("p", n, pos);
++        next = record("p", n, pos, n_out);
+         st.call++;
+     }
+     common_batch b1(ctx);
+@@ -219,7 +246,7 @@ int main(int argc, char ** argv) {
+         b1.add(next, (llama_pos) pos, 0, true);
+         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b1.get())) { LOG_ERR("tdump182: decode failed at %d\n", i); return 2; }
+         pos += 1;
+-        next = record("d", 1, pos);
++        next = record("d", 1, pos, 1);
+         st.call++;
+         if (llama_vocab_is_eog(vocab, next)) break;
+     }
