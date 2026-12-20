@@ -221,7 +221,7 @@ def tokens():
 
 KEEP = re.compile(r"compute buffer size|KV buffer size|RS buffer size|model buffer size|memory_breakdown_print: \|  |offloaded \d+/\d+ layers|"
                   r"ErrorOutOfDeviceMemory|failed to allocate|Device memory allocation|out of memory|failed to create context|"
-                  r"LLAMA_VK_INKLING_SHARE_ROWS|exceeds|draft|n_ubatch +=|n_ctx +=")
+                  r"LLAMA_VK_INKLING_SHARE_ROWS|exceeds|n_ubatch +=|n_ctx +=")
 
 
 def arm(name, d, on, ub, mdir, threads, deep=False, conc=False, timing=True):
@@ -230,7 +230,7 @@ def arm(name, d, on, ub, mdir, threads, deep=False, conc=False, timing=True):
     tail = ["--parallel", "4", "--flash-attn", "on", "--no-context-shift", "-c", "1048576", "--ubatch-size", str(ub), "--cache-ram", "40547",
             "-ngl", "-1", "--fit", "off", "--kv-unified", "--jinja", "--model-draft", os.path.join(mdir, "dspark-Inkling-2-Mini-Q8_0.gguf"),
             "--spec-type", "draft-dspark", "--spec-draft-n-max", "2", "--spec-draft-n-ubatch", "64", "--no-spec-draft-backend-sampling",
-            "--mmproj", os.path.join(mdir, "mmproj-F16.gguf"), "--ctx-checkpoints", "9", "--device", "Vulkan0"]
+            "--mmproj", os.path.join(mdir, "mmproj-F16.gguf"), "--ctx-checkpoints", "9", "--device", "Vulkan0", "--verbosity", "4"]
     cmd = [os.path.join(d, "llama-server" + EXE), "-m", os.path.join(mdir, "Inkling-2-Mini-UD-Q4_K_XL.gguf")] + tail + \
           ["--threads", str(threads), "--host", "127.0.0.1", "--port", str(PORT)]
     e = dict(os.environ)
@@ -271,7 +271,7 @@ def arm(name, d, on, ub, mdir, threads, deep=False, conc=False, timing=True):
 
                 def one(i):
                     try:
-                        outs[i] = complete(T[100000 + i * 3000: 100000 + i * 3000 + 2048 + 300 * i], 48)["content"]
+                        outs[i] = complete(T[60000 + i * 3000: 60000 + i * 3000 + 2048 + 300 * i], 48)["content"]
                     except Exception as ex:  # noqa: BLE001
                         outs[i] = "ERR %s" % ex
                 th = [threading.Thread(target=one, args=(i,)) for i in range(4)]
@@ -286,7 +286,7 @@ def arm(name, d, on, ub, mdir, threads, deep=False, conc=False, timing=True):
     f.close()
     txt = open(lf, encoding="utf-8", errors="replace").read()
     rec["rc"] = p.returncode
-    rec["mem"] = [ln[:300] for ln in txt.splitlines() if KEEP.search(ln) and "speculative" not in ln][:80]
+    rec["mem"] = [ln[:300] for ln in txt.splitlines() if KEEP.search(ln)][:200]
     rec["engaged_lines"] = len(re.findall(r"LLAMA_VK_INKLING_SHARE_ROWS engaged", txt))
     rec["engaged_tail"] = re.findall(r"LLAMA_VK_INKLING_SHARE_ROWS engaged: [^\r\n]*", txt)[-3:]
     open(os.path.join(OUT, "rows.jsonl"), "a", encoding="utf-8").write(json.dumps(rec) + "\n")
@@ -321,8 +321,9 @@ def main():
         log("models", [m for _, m in res]); st["models_dl"] = [m for _, m in res]
         ready["ink"] = all(ok for ok, _ in res)
     th = threading.Thread(target=dl); th.start()
-    df = os.path.join(HERE, DIFF)
-    if hashlib.sha256(open(df, "rb").read()).hexdigest() != DIFF_SHA:
+    raw = open(os.path.join(HERE, DIFF), "rb").read().replace(b"\r\n", b"\n")  # Windows checkout: CRLF
+    df = os.path.join(OUT, "patch_lf.patch"); open(df, "wb").write(raw)
+    if hashlib.sha256(raw).hexdigest() != DIFF_SHA:
         st["void"].append("patch sha mismatch"); th.join(); return done(3)
     S = prepare_source(W, st)
     if not S:
