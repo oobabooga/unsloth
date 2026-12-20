@@ -1,0 +1,242 @@
+diff --git a/ggml/src/ggml-cuda/hc-mix2.cu b/ggml/src/ggml-cuda/hc-mix2.cu
+--- a/ggml/src/ggml-cuda/hc-mix2.cu
++++ b/ggml/src/ggml-cuda/hc-mix2.cu
+@@ -359,6 +359,194 @@
+     GGML_UNUSED_VARS(x, w_norm, w_down, rstd_out, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
+     NO_DEVICE_CODE;
+ #endif // defined(RDNA3) || defined(RDNA4)
++}
++
++template <int NP2, int off>
++static __device__ __forceinline__ void hc_mix2_reduce_scatter_step_n(float (&v)[NP2], const int lane) {
++    if constexpr (off >= NP2) {
++#pragma unroll
++        for (int i = 0; i < NP2; ++i) {
++            v[i] += __shfl_xor(v[i], off, WARP_SIZE);
++        }
++    } else {
++        const bool upper = lane & off;
++#pragma unroll
++        for (int i = 0; i < off; ++i) {
++            const float send = upper ? v[i] : v[i + off];
++            const float keep = upper ? v[i + off] : v[i];
++            v[i] = keep + __shfl_xor(send, off, WARP_SIZE);
++        }
++    }
++}
++
++// Truncated power-of-two reduce-scatter for active slots R*nt <= NP2 <= WARP_SIZE:
++// produces bit-identical IEEE-754 sums on lanes 0..R*nt-1 while cutting v[] from 32 VGPRs to NP2.
++template <int NP2>
++static __device__ __forceinline__ float hc_mix2_reduce_scatter_n(float (&v)[NP2]) {
++    static_assert(WARP_SIZE == 32, "wave32");
++    static_assert(NP2 == 4 || NP2 == 8 || NP2 == 16 || NP2 == 32, "power-of-two NP2");
++    const int lane = threadIdx.x % WARP_SIZE;
++    hc_mix2_reduce_scatter_step_n<NP2, 16>(v, lane);
++    hc_mix2_reduce_scatter_step_n<NP2,  8>(v, lane);
++    hc_mix2_reduce_scatter_step_n<NP2,  4>(v, lane);
++    hc_mix2_reduce_scatter_step_n<NP2,  2>(v, lane);
++    hc_mix2_reduce_scatter_step_n<NP2,  1>(v, lane);
++    return v[0];
++}
++
++template <int nt, int R>
++static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, (R == 8 && nt >= 3) ? 1 : (nt <= 2 && R <= 4) ? 3 : 2) hc_mix2_down_hip_unroll_f32(
++        const float * __restrict__ x, const float * __restrict__ w_norm, const char * __restrict__ w_down,
++        float * __restrict__ rstd_out, float * __restrict__ lo_inject, float * __restrict__ lo_act,
++        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down,
++        const int64_t sl1, const float eps, const float scale, const float bias) {
++#if defined(RDNA3) || defined(RDNA4)
++    constexpr int n_embd = HC_MIX2_N_EMBD;
++    constexpr int wps    = HC_MIX2_NWARPS/HC_MIX2_HC;
++    constexpr int kw     = n_embd/wps;
++    constexpr int niter  = kw/(4*WARP_SIZE);
++    constexpr int NP2    = (R*nt <= 4) ? 4 : (R*nt <= 8) ? 8 : (R*nt <= 16) ? 16 : 32;
++    constexpr int CH     = (R*nt <= 8) ? 4 : 2;
++    static_assert(HC_MIX2_NWARPS % HC_MIX2_HC == 0 && kw % (4*WARP_SIZE) == 0, "whole warps per stream");
++    static_assert(R*nt <= WARP_SIZE && niter % CH == 0, "one reduced value per lane and whole K chunks");
++
++    __shared__ float red[HC_MIX2_NWARPS][WARP_SIZE];
++    __shared__ float red_sq[HC_MIX2_NWARPS][nt];
++
++    const int warp = threadIdx.x / WARP_SIZE;
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int s    = warp / wps;
++    const int r0   = blockIdx.x*R;
++    const int e0   = (warp % wps)*kw + 4*lane;
++
++    const block_q8_0 * wr[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        const int row = min(r0 + r, n_rows - 1);
++        wr[r] = (const block_q8_0 *) (w_down + row*nb_down) + (s*n_embd + (warp % wps)*kw)/QK8_0 + lane/8;
++    }
++
++    float v[NP2];
++#pragma unroll
++    for (int i = 0; i < NP2; ++i) {
++        v[i] = 0.0f;
++    }
++    float sq[nt];
++#pragma unroll
++    for (int t = 0; t < nt; ++t) {
++        sq[t] = 0.0f;
++    }
++
++#pragma unroll
++    for (int kb = 0; kb < niter; kb += CH) {
++        int    q[CH][R];
++        half   dh[CH][R];
++        float4 wn[CH];
++        float4 ax[CH][nt];
++#pragma unroll
++        for (int u = 0; u < CH; ++u) {
++            const int k = kb + u;
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                q[u][r]  = get_int_b2(wr[r][4*k].qs, lane % 8);
++                dh[u][r] = wr[r][4*k].d;
++            }
++            wn[u] = *(const float4 *) (w_norm + s*sw1 + e0 + k*4*WARP_SIZE);
++#pragma unroll
++            for (int t = 0; t < nt; ++t) {
++                ax[u][t] = *(const float4 *) (x + s*sx1 + t*sx2 + e0 + k*4*WARP_SIZE);
++            }
++        }
++#pragma unroll
++        for (int u = 0; u < CH; ++u) {
++            float d[R];
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                d[r] = __half2float(dh[u][r]);
++            }
++#pragma unroll
++            for (int t = 0; t < nt; ++t) {
++                float4 a = ax[u][t];
++                sq[t] += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
++                a.x *= wn[u].x;
++                a.y *= wn[u].y;
++                a.z *= wn[u].z;
++                a.w *= wn[u].w;
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    v[r*nt + t] += d[r]*hc_mix2_dot4(q[u][r], a);
++                }
++            }
++        }
++    }
++    red[warp][lane] = hc_mix2_reduce_scatter_n<NP2>(v);
++#pragma unroll
++    for (int t = 0; t < nt; ++t) {
++        sq[t] = warp_reduce_sum(sq[t]);
++    }
++    if (lane == 0) {
++#pragma unroll
++        for (int t = 0; t < nt; ++t) {
++            red_sq[warp][t] = sq[t];
++        }
++    }
++    __syncthreads();
++
++    const int j = threadIdx.x;
++    if (j < R*nt) {
++        const int r   = j / nt;
++        const int t   = j % nt;
++        const int row = r0 + r;
++        if (row < n_rows) {
++            float val = 0.0f;
++#pragma unroll
++            for (int ss = 0; ss < HC_MIX2_HC; ++ss) {
++                float sum = 0.0f;
++                float sqs = 0.0f;
++#pragma unroll
++                for (int w = 0; w < wps; ++w) {
++                    sum += red[ss*wps + w][j];
++                    sqs += red_sq[ss*wps + w][t];
++                }
++                val += sum*rsqrtf(sqs/n_embd + eps);
++            }
++            val = val*scale + bias;
++            lo_inject[row + t*sl1] = val;
++            if (row < n_lo) {
++                const float act = ggml_cuda_op_silu_single(val);
++#pragma unroll
++                for (int c = 0; c < HC_MIX2_LO_COPIES; ++c) {
++                    lo_act[c*nt*n_lo + row + t*n_lo] = act;
++                }
++            }
++        }
++    }
++    if (blockIdx.x == 0 && j < HC_MIX2_HC*nt) {
++        const int ss = j / nt;
++        const int t  = j % nt;
++        float sqs = 0.0f;
++#pragma unroll
++        for (int w = 0; w < wps; ++w) {
++            sqs += red_sq[ss*wps + w][t];
++        }
++        rstd_out[ss*nt + t] = rsqrtf(sqs/n_embd + eps);
++    }
++#else
++    GGML_UNUSED_VARS(x, w_norm, w_down, rstd_out, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
++    NO_DEVICE_CODE;
++#endif // defined(RDNA3) || defined(RDNA4)
++}
++
++static int hc_mix2_hip_down_rows_cfg() {
++    static const int cfg = [] {
++        const char * env = getenv("GGML_HIP_HC_MIX2_DOWN_R");
++        if (!env || !env[0]) {
++            return 0;
++        }
++        const int v = atoi(env);
++        return (v == 4 || v == 8) ? v : 0;
++    }();
++    return cfg;
+ }
+ #endif // defined(HC_MIX2_HIP)
+ 
+@@ -704,11 +892,38 @@
+         const hc_mix2_prefetch & pf) {
+     const cudaStream_t stream = ctx.stream();
+ 
+-    // two rows of w_down per block: as fast as 4 or 8 rows at 1 and 2 tokens, faster from 3 tokens on (more blocks in flight)
+-    constexpr int R = 2;
+-    const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R - 1)/R, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+-    ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
+-            sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
++    const int r_cfg = hc_mix2_hip_down_rows_cfg();
++    if (r_cfg == 8 && 8*nt <= WARP_SIZE) {
++        if constexpr (8*nt <= WARP_SIZE) {
++            constexpr int R8 = 8;
++            static uint64_t log_n8 = 0;
++            const uint64_t n = __atomic_add_fetch(&log_n8, 1, __ATOMIC_RELAXED);
++            if ((n & (n - 1)) == 0 && n <= 64) {
++                GGML_LOG_WARN("ggml_hip: hc_mix2_down_hip_unroll_f32 engaged (#%llu, nt=%d, R=%d, n_rows=%d)\n",
++                    (unsigned long long) n, nt, R8, n_rows);
++            }
++            const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R8 - 1)/R8, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
++            ggml_cuda_kernel_launch(hc_mix2_down_hip_unroll_f32<nt, R8>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
++                    sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
++        }
++    } else if (r_cfg == 4 || r_cfg == 8) {
++        constexpr int R4 = 4;
++        static uint64_t log_n4 = 0;
++        const uint64_t n = __atomic_add_fetch(&log_n4, 1, __ATOMIC_RELAXED);
++        if ((n & (n - 1)) == 0 && n <= 64) {
++            GGML_LOG_WARN("ggml_hip: hc_mix2_down_hip_unroll_f32 engaged (#%llu, nt=%d, R=%d, n_rows=%d)\n",
++                (unsigned long long) n, nt, R4, n_rows);
++        }
++        const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R4 - 1)/R4, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
++        ggml_cuda_kernel_launch(hc_mix2_down_hip_unroll_f32<nt, R4>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
++                sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
++    } else {
++        // two rows of w_down per block: default stock path when GGML_HIP_HC_MIX2_DOWN_R is unset
++        constexpr int R = 2;
++        const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R - 1)/R, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
++        ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
++                sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
++    }
+ 
+     const ggml_cuda_kernel_launch_params params(dim3(HC_MIX2_N_EMBD/HC_MIX2_UP_E, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+     auto kup = hc_mix2_up_f32<nt, GGML_TYPE_Q8_0>;
