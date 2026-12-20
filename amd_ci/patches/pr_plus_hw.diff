@@ -1,0 +1,441 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index ca74a6841..34af65ee4 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -13074,6 +13074,41 @@ def _hip_pin_env(
+ _HIP_HC_PROMPT_FUSE_SWITCH = "UNSLOTH_HIP_HC_PROMPT_FUSE"
+ _HIP_HC_PROMPT_FUSE_ENV = "GGML_HIP_HC_PROMPT_FUSE"
+ _HIP_HC_PROMPT_FUSE_ARCHS = frozenset({"gfx1151", "gfx1201"})
++# A chat-only install has no ROCm torch to read the arch from (#22093), so the one device --list-devices
++# shows names it; Strix Halo (gfx1151) is planned blind there, as its listed total is a carve-out.
++_HIP_LISTED_ARCH_SWITCH = "UNSLOTH_HIP_LISTED_ARCH"
++_HIP_LISTED_ARCH_BY_NAME = {
++    "AMD Radeon AI PRO R9700": "gfx1201",
++    "AMD Radeon RX 9070 XT": "gfx1201",
++    "AMD Radeon RX 9070": "gfx1201",
++    "AMD Radeon RX 9070 GRE": "gfx1201",
++}
++_HIP_LISTED_GFX1151_RE = re.compile(r"(?<![\w-])radeon(?:\(tm\))?\s+80[456]0s(?!\w)", re.IGNORECASE)
++
++
++def _hip_listed_arch(listed) -> Optional[str]:
++    """gfx arch of the single ``ROCm0`` a HIP build lists, by name; None for any other listing."""
++    if not listed or len(listed) != 1 or listed[0][0] != "ROCm0":
++        return None
++    match = _LISTED_DEVICE_MEMORY_RE.match(listed[0][1])
++    if not match:
++        return None
++    name = match.group(1).strip()
++    if _HIP_LISTED_GFX1151_RE.search(name):
++        return "gfx1151"
++    return _HIP_LISTED_ARCH_BY_NAME.get(name)
++
++
++def _hip_listed_arch_for_load(binary: Optional[str], env: Mapping[str, str]) -> Optional[str]:
++    """The arch this load's --list-devices run named (no extra spawn), unless an arch override or the
++    switch says otherwise. Only filled when no ROCm torch and no visibility mask (hip_device_inventory)."""
++    if (
++        not binary
++        or _moe_switch(_HIP_LISTED_ARCH_SWITCH, env) == "off"
++        or any(k.startswith("HSA_OVERRIDE_GFX_VERSION") for k in env)
++    ):
++        return None
++    return (getattr(_LOAD_PROBE_STATE, "hip_listed_arch", None) or {}).get(binary)
+ 
+ 
+ def _hip_hc_prompt_fuse_env(
+@@ -14956,12 +14991,14 @@ def _load_probe_memo_scope():
+         getattr(_LOAD_PROBE_STATE, "logged", None),
+         getattr(_LOAD_PROBE_STATE, "companion_listings", None),
+         getattr(_LOAD_PROBE_STATE, "hip_pin_cards", None),
++        getattr(_LOAD_PROBE_STATE, "hip_listed_arch", None),
+     )
+     _LOAD_PROBE_STATE.metal_transient = {}
+     _LOAD_PROBE_STATE.logged = set()
+     _LOAD_PROBE_STATE.companion_listings = {}
+     # HIP placement can precede _arm_load_probe_memo. Keep only eligibility, never a VRAM snapshot.
+     _LOAD_PROBE_STATE.hip_pin_cards = {}
++    _LOAD_PROBE_STATE.hip_listed_arch = {}
+     try:
+         yield
+     finally:
+@@ -14972,6 +15009,7 @@ def _load_probe_memo_scope():
+             _LOAD_PROBE_STATE.logged,
+             _LOAD_PROBE_STATE.companion_listings,
+             _LOAD_PROBE_STATE.hip_pin_cards,
++            _LOAD_PROBE_STATE.hip_listed_arch,
+         ) = prev
+ 
+ 
+@@ -24330,6 +24368,9 @@ class LlamaCppBackend:
+         pins = getattr(_LOAD_PROBE_STATE, "hip_pin_cards", None)
+         if pins is not None and not display:
+             pins[binary] = _hip_listed_pin_card(listed, rows)
++        archs = getattr(_LOAD_PROBE_STATE, "hip_listed_arch", None)
++        if archs is not None and not display:
++            archs[binary] = _hip_listed_arch(listed)
+         # A failed probe is never cached; an APU-only listing is, else each poll respawns it.
+         with _hip_inventory_lock:
+             if listed is not None:
+@@ -50738,16 +50779,25 @@ class LlamaCppBackend:
+                             _hip_added = sorted(set(_hip_env) - set(_attempt_env))
+                             _attempt_env = _hip_env
+                             _log_hip_pins_once(_hip_added)
++                        # No ROCm torch: the listed ROCm0's arch, also for a blind (APU) plan, which pins no GPU.
++                        _hc_listed_arch = _hip_listed_arch_for_load(binary, _attempt_env)
+                         _hc_env = (
+                             None
+-                            if _spawn_cpu_only or not _detected_gpus or len(_pin_gpu_ids) != 1
++                            if _spawn_cpu_only
++                            or (
++                                (not _detected_gpus or len(_pin_gpu_ids) != 1)
++                                and not (
++                                    _hc_listed_arch and not _detected_gpus and not _pin_gpu_ids
++                                )
++                            )
+                             else _hip_hc_prompt_fuse_env(
+                                 _attempt_env,
+                                 gpu_backend = self._mtp_draft_gpu_backend(binary),
+                                 single_gpu = _fit_devices == 1,
+-                                arch = lambda _i = _pin_gpu_ids[
+-                                    0
+-                                ]: self._rocm_arch_by_physical_id().get(_i),
++                                arch = lambda _i = (_pin_gpu_ids or [0])[0]: (
++                                    self._rocm_arch_by_physical_id().get(_i)
++                                    or (_hc_listed_arch if _i == 0 else None)
++                                ),
+                                 qwen4 = self._is_qwen4_model(model_path),
+                                 lib_dir = _llama_lib_dir(binary) if binary else None,
+                             )
+diff --git a/studio/backend/tests/_launch_plan_harness.py b/studio/backend/tests/_launch_plan_harness.py
+index 717557741..fb7b660a4 100644
+--- a/studio/backend/tests/_launch_plan_harness.py
++++ b/studio/backend/tests/_launch_plan_harness.py
+@@ -281,6 +281,20 @@ PROFILES["gfx1151_vk_off"] = {
+     **PROFILES["gfx1151_vk"],
+     "env": {"UNSLOTH_INKLING2_VULKAN_CHUNK_COPIES": "off"},
+ }
++# Ryzen AI MAX+ 395 (Radeon 8060S, gfx1151) on a Windows chat-only HIP install (no ROCm torch, #22093):
++# --list-devices as the AMD CI runner prints it, so Auto plans blind (65536, not the 1M native window).
++# "hc_lib": a build that reads GGML_HIP_HC_PROMPT_FUSE (#24667); "rocm_torch" stubs a ROCm torch's arch.
++PROFILES["gfx1151_hip"] = {
++    "card": "AMD Radeon(TM) 8060S Graphics",
++    "total_mib": 100575,
++    "free_mib": 100418,
++    "ram_mib": 130000,
++    "avail_mib": 115836,
++    "hc_lib": True,
++}
++PROFILES["gfx1151_hip_off"] = {**PROFILES["gfx1151_hip"], "env": {"UNSLOTH_HIP_LISTED_ARCH": "0"}}
++PROFILES["r9700_hip"] = {"hc_lib": True}
++PROFILES["r9700_hip_torch"] = {"hc_lib": True, "rocm_torch": "gfx1201"}
+ 
+ # --help blocks a profile's build adds to the fixture help text.
+ HELP_EXTRA = {
+@@ -504,6 +518,12 @@ def cells(full = None):
+             add(group, "inkling2_mini_q4kxl_dspark", 100, 4, 64, profile)
+         for model in ("qwen4_35b_a3b_q4kxl", "nemochonk_95b_a7b_q4kxl", "muse_glimmer_q4kxl"):
+             add(group, model, 100, 4, 64, "gfx1151_vk")
++    for model in ("qwen4_35b_a3b_q4kxl", "nemochonk_95b_a7b_q4kxl"):
++        for profile in ("gfx1151_hip", "gfx1151_hip_off"):
++            add("rocm-win", model, 100, 4, 128, profile)
++    for group in ("rocm-linux", "rocm-win"):
++        for profile in ("r9700_hip", "r9700_hip_torch"):
++            add(group, "qwen4_35b_a3b_q4kxl", 32, 4, 64, profile)
+     pat = os.environ.get("LAUNCH_PLAN_FILTER")
+     if pat:
+         import re
+@@ -1250,6 +1270,14 @@ def _run_cell(cell, models_dir, out, torch, psutil, HM, L, CQ, NV, RI, LoadReque
+         L._fitter_has_marker = lambda b, m: m == (
+             b"draft shares compute buffers with target",
+         ) or _ha_marker(b, m)
++    if prof.get("hc_lib"):
++        _hc_reads = L._lib_reads_env
++        L._lib_reads_env = (
++            lambda d, g, name, *a, **k: name == "GGML_HIP_HC_PROMPT_FUSE"
++            or _hc_reads(d, g, name, *a, **k)
++        )
++    if prof.get("rocm_torch"):
++        B._rocm_arch_by_physical_id = staticmethod(lambda: {0: prof["rocm_torch"]})
+     if prof.get("uma_cap_lib") and hasattr(L, "_fitter_caps_unified_free"):
+         L._fitter_caps_unified_free = lambda *a, **k: True
+     if prof.get("nemochonk_rollback_lib"):
+diff --git a/studio/backend/tests/fixtures/launch_plan/golden.txt b/studio/backend/tests/fixtures/launch_plan/golden.txt
+index 74546991f..fb79d27f8 100644
+--- a/studio/backend/tests/fixtures/launch_plan/golden.txt
++++ b/studio/backend/tests/fixtures/launch_plan/golden.txt
+@@ -1081,6 +1081,8 @@ rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r32|auto  c=190720 np=1 b=- ub=- kv=-/- fa
+ rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r32|bigub  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=26 load=- mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
+ rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r32|bigub_off  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=26 load=- mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
+ rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r32|bigub_rows  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=26 load=- mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
++rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0,GGML_HIP_HC_PROMPT_FUSE=1
++rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip_torch  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0,GGML_HIP_HC_PROMPT_FUSE=1
+ rocm-win|gemma4_26b_a4b_q4kxl|v06|g4|r32|auto  c=62720 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+ rocm-win|gemma4_26b_a4b_q4kxl|v08|g4|r32|auto  c=89088 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+ rocm-win|gemma4_26b_a4b_q4kxl|v10|g4|r32|auto  c=115712 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+@@ -1164,6 +1166,8 @@ rocm-win|inkling2_mini_q4kxl|v24|g4|r16|auto  c=104960 np=4 b=- ub=- kv=-/- fa=o
+ rocm-win|inkling2_mini_q4kxl|v24|g4|r32|auto  c=104960 np=4 b=- ub=- kv=-/- fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=2 load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
+ rocm-win|inkling2_mini_q4kxl|v24|g4|r64|auto  c=104960 np=4 b=- ub=- kv=-/- fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=5 load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
+ rocm-win|inkling2_mini_q4kxl|v32|g4|r32|auto  c=307200 np=4 b=- ub=- kv=-/- fa=on spec=none fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=2 load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
++rocm-win|nemochonk_95b_a7b_q4kxl|v100|g4|r128|gfx1151_hip  c=65536 np=2 b=- ub=- kv=-/- fa=on spec=ngram-mod:dflt fit=on ft=- ngl=- ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf
++rocm-win|nemochonk_95b_a7b_q4kxl|v100|g4|r128|gfx1151_hip_off  c=65536 np=2 b=- ub=- kv=-/- fa=on spec=ngram-mod:dflt fit=on ft=- ngl=- ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf
+ rocm-win|qwen36_35b_a3b_q4kxl|v06|g4|r32|auto  c=97536 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=2304 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ rocm-win|qwen36_35b_a3b_q4kxl|v08|g4|r32|auto  c=134400 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=2955 ckpt=26 load=- mmproj=mmproj-F16.gguf
+ rocm-win|qwen36_35b_a3b_q4kxl|v10|g4|r32|auto  c=171264 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=3704 ckpt=26 load=- mmproj=mmproj-F16.gguf
+@@ -1263,6 +1267,8 @@ rocm-win|qwen4_35b_a3b_iq3xxs|v24|g4|r64|auto  c=167936 np=1 b=- ub=- kv=-/- fa=
+ rocm-win|qwen4_35b_a3b_iq3xxs|v32|g4|r32|auto  c=424192 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=26 load=- mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
+ rocm-win|qwen4_35b_a3b_q4kxl|v06|g4|r32|auto  c=67584 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=auto share=- cram=806 ckpt=26 load=- mmproj=mmproj-F16.gguf env=LLAMA_MOE_CACHE_MATERIALIZE=0
+ rocm-win|qwen4_35b_a3b_q4kxl|v08|g4|r32|auto  c=90624 np=1 b=- ub=- kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=auto share=- cram=1575 ckpt=26 load=- mmproj=mmproj-F16.gguf env=LLAMA_MOE_CACHE_MATERIALIZE=0
++rocm-win|qwen4_35b_a3b_q4kxl|v100|g4|r128|gfx1151_hip  c=65536 np=2 b=- ub=- kv=-/- fa=on spec=ngram-mod,mtp:2 fit=on ft=1504 ngl=- ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf env=GGML_HIP_HC_PROMPT_FUSE=1
++rocm-win|qwen4_35b_a3b_q4kxl|v100|g4|r128|gfx1151_hip_off  c=65536 np=2 b=- ub=- kv=-/- fa=on spec=ngram-mod,mtp:2 fit=on ft=1504 ngl=- ncmoe=- moe=- share=- cram=- ckpt=- load=none mmproj=mmproj-F16.gguf
+ rocm-win|qwen4_35b_a3b_q4kxl|v10|g4|r32|auto  c=113920 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=512 ngl=- ncmoe=- moe=auto share=- cram=2035 ckpt=26 load=- mmproj=mmproj-F16.gguf env=LLAMA_MOE_CACHE_MATERIALIZE=0
+ rocm-win|qwen4_35b_a3b_q4kxl|v12|g4|r16|auto  c=164608 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=992 ngl=- ncmoe=- moe=- share=- cram=- ckpt=16 load=- mmproj=mmproj-F16.gguf
+ rocm-win|qwen4_35b_a3b_q4kxl|v12|g4|r18|avail13  c=164608 np=1 b=- ub=1024 kv=q8_0/q8_0 fa=on spec=none fit=on ft=992 ngl=- ncmoe=- moe=- share=- cram=- ckpt=16 load=- mmproj=mmproj-F16.gguf
+@@ -1335,6 +1341,8 @@ rocm-win|qwen4_35b_a3b_q4kxl|v24|g4|r34|avail29  c=178432 np=2 b=- ub=1024 kv=-/
+ rocm-win|qwen4_35b_a3b_q4kxl|v24|g4|r35|avail30  c=178432 np=2 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=on ft=1213 ngl=- ncmoe=- moe=- share=- cram=- ckpt=14 load=- mmproj=mmproj-F16.gguf
+ rocm-win|qwen4_35b_a3b_q4kxl|v24|g4|r64|auto  c=178432 np=2 b=- ub=1024 kv=-/- fa=on spec=mtp:2 fit=on ft=1213 ngl=- ncmoe=- moe=auto share=- cram=6008 ckpt=26 load=none mmproj=mmproj-F16.gguf
+ rocm-win|qwen4_35b_a3b_q4kxl|v32|g4|r32|auto  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=26 load=- mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0
++rocm-win|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=- load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0,GGML_HIP_HC_PROMPT_FUSE=1
++rocm-win|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip_torch  c=190720 np=1 b=- ub=- kv=-/- fa=on spec=mtp:2 fit=off ft=- ngl=-1 ncmoe=- moe=- share=- cram=0 ckpt=- load=none mmproj=mmproj-F16.gguf env=CUDA_VISIBLE_DEVICES=0,GGML_HIP_HC_PROMPT_FUSE=1
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v06|g4|r32|auto  c=62720 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v08|g4|r32|auto  c=89088 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+ vulkan-linux|gemma4_26b_a4b_q4kxl|v10|g4|r32|auto  c=115712 np=1 b=- ub=1120 kv=q8_0/q8_0 fa=on spec=mtp:2+md fit=on ft=512 ngl=- ncmoe=- moe=- share=- cram=- ckpt=15 load=- mmproj=mmproj-F16.gguf
+diff --git a/studio/backend/tests/test_hip_hc_prompt_fuse.py b/studio/backend/tests/test_hip_hc_prompt_fuse.py
+index 3db258bc7..fbc1c16be 100644
+--- a/studio/backend/tests/test_hip_hc_prompt_fuse.py
++++ b/studio/backend/tests/test_hip_hc_prompt_fuse.py
+@@ -156,10 +156,15 @@ def test_launch_path_calls_it():
+     i = src.index("else_hip_hc_prompt_fuse_env(")
+     call = src[i : i + 600]
+     assert "qwen4=self._is_qwen4_model(model_path)" in call
+-    assert "arch=lambda_i=_pin_gpu_ids[0]:self._rocm_arch_by_physical_id().get(_i)" in call
++    assert (
++        "arch=lambda_i=(_pin_gpu_ids or[0])[0]:(self._rocm_arch_by_physical_id().get(_i)"
++        "or(_hc_listed_arch if_i==0 elseNone))"
++    ).replace(" ", "") in call
+     assert "single_gpu=_fit_devices==1" in call
++    # One GPU, or a blind plan whose single listed ROCm0 named the arch (chat-only, #22093).
+     assert (
+-        "if_spawn_cpu_onlyornot_detected_gpusorlen(_pin_gpu_ids)!=1else_hip_hc_prompt_fuse_env("
+-        in src
+-    )
++        "_hc_listed_arch=_hip_listed_arch_for_load(binary,_attempt_env)_hc_env=(Noneif_spawn_cpu_only"
++        "or((not_detected_gpusorlen(_pin_gpu_ids)!=1)and not(_hc_listed_arch and not_detected_gpus"
++        "and not_pin_gpu_ids))else_hip_hc_prompt_fuse_env("
++    ).replace(" ", "") in src
+     assert src.index("else_hip_pin_env(") < i
+diff --git a/studio/backend/tests/test_hip_listed_arch.py b/studio/backend/tests/test_hip_listed_arch.py
+new file mode 100644
+index 000000000..4840e9c02
+--- /dev/null
++++ b/studio/backend/tests/test_hip_listed_arch.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A chat-only (no ROCm torch) HIP install names the GPU arch from the --list-devices run it already makes."""
++
++from __future__ import annotations
++
++import sys
++
++import pytest
++
++import core.inference.llama_cpp as lc
++
++
++def _row(
++    name,
++    total = 32624,
++    free = 32000,
++):
++    return (f"{name} ({total} MiB, {free} MiB free)",)
++
++
++@pytest.mark.parametrize(
++    "name, arch",
++    [
++        ("AMD Radeon AI PRO R9700", "gfx1201"),
++        ("AMD Radeon RX 9070 XT", "gfx1201"),
++        ("AMD Radeon(TM) 8060S Graphics", "gfx1151"),
++        ("AMD Radeon 8050S Graphics", "gfx1151"),
++        ("AMD Radeon(TM) 890M Graphics", None),
++        ("AMD Radeon RX 7900 XTX", None),
++        ("AMD Radeon RX 9060 XT", None),
++        ("AMD Radeon Graphics", None),
++    ],
++)
++def test_listed_arch_by_name(name, arch):
++    assert lc._hip_listed_arch([("ROCm0", *_row(name))]) == arch
++
++
++def test_listed_arch_needs_one_rocm0():
++    r9700 = ("ROCm0", *_row("AMD Radeon AI PRO R9700"))
++    assert lc._hip_listed_arch(None) is None
++    assert lc._hip_listed_arch([]) is None
++    assert lc._hip_listed_arch([("ROCm1", r9700[1])]) is None
++    assert lc._hip_listed_arch([r9700, ("ROCm1", *_row("AMD Radeon AI PRO R9700"))]) is None
++    assert lc._hip_listed_arch([("ROCm0", "garbled")]) is None
++
++
++@pytest.fixture
++def chat_only(monkeypatch):
++    import core.training.worker  # noqa: F401 - import before simulating a chat-only install
++
++    backend = lc.LlamaCppBackend
++    monkeypatch.setitem(sys.modules, "torch", None)
++    monkeypatch.setattr(lc, "_HIP_ORDINAL_MASK_ENV", ("TEST_HIP_MASK",))
++    monkeypatch.delenv("TEST_HIP_MASK", raising = False)
++    monkeypatch.setattr(lc, "_hip_inventory_cache", {})
++    monkeypatch.setenv("UNSLOTH_LLAMA_HIP_LIST_DEVICES", "1")
++    monkeypatch.setattr(backend, "_installed_ggml_backends", staticmethod(lambda b: {"hip"}))
++    state = {
++        "listed": [("ROCm0", *_row("AMD Radeon(TM) 8060S Graphics", 100575, 100418))],
++        "spawns": 0,
++    }
++
++    def run(binary):
++        state["spawns"] += 1
++        return list(state["listed"])
++
++    monkeypatch.setattr(backend, "_run_list_device_rows", staticmethod(run))
++    return state
++
++
++def test_load_reuses_the_inventory_listing(chat_only):
++    with lc._load_probe_memo_scope():
++        # The APU is dropped from the inventory (blind plan) but its arch is kept for the launch env.
++        assert lc.LlamaCppBackend.hip_device_inventory("server") == []
++        assert lc._hip_listed_arch_for_load("server", {}) == "gfx1151"
++        assert lc._hip_listed_arch_for_load("server", {}) == "gfx1151"
++        assert chat_only["spawns"] == 1
++        assert lc._hip_listed_arch_for_load("other", {}) is None
++        assert chat_only["spawns"] == 1
++    with lc._load_probe_memo_scope():
++        assert lc._hip_listed_arch_for_load("server", {}) is None
++
++
++def test_switch_and_overrides(chat_only):
++    with lc._load_probe_memo_scope():
++        lc.LlamaCppBackend.hip_device_inventory("server")
++        for env in (
++            {"UNSLOTH_HIP_LISTED_ARCH": "0"},
++            {"UNSLOTH_HIP_LISTED_ARCH": "off"},
++            {"HSA_OVERRIDE_GFX_VERSION": "11.5.1"},
++        ):
++            assert lc._hip_listed_arch_for_load("server", env) is None
++        assert lc._hip_listed_arch_for_load(None, {}) is None
++
++
++def test_not_filled_by_display_mask_or_rocm_torch(chat_only, monkeypatch):
++    with lc._load_probe_memo_scope():
++        lc.LlamaCppBackend.hip_device_inventory("server", display = True)
++        assert lc._hip_listed_arch_for_load("server", {}) is None
++    monkeypatch.setenv("TEST_HIP_MASK", "0")
++    with lc._load_probe_memo_scope():
++        lc.LlamaCppBackend.hip_device_inventory("server")
++        assert lc._hip_listed_arch_for_load("server", {}) is None
++    monkeypatch.delenv("TEST_HIP_MASK")
++    monkeypatch.setitem(sys.modules, "torch", type(sys)("torch"))
++    monkeypatch.setattr(lc.LlamaCppBackend, "_torch_is_rocm", staticmethod(lambda t: True))
++    with lc._load_probe_memo_scope():
++        lc.LlamaCppBackend.hip_device_inventory("server")
++        assert lc._hip_listed_arch_for_load("server", {}) is None
+diff --git a/studio/backend/tests/test_hw_hip_listed_arch.py b/studio/backend/tests/test_hw_hip_listed_arch.py
+new file mode 100644
+index 000000000..c21c34f9d
+--- /dev/null
++++ b/studio/backend/tests/test_hw_hip_listed_arch.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""gfx1151 hardware: a no-torch load names the arch from the real HIP --list-devices and turns on the fusion."""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++import core.inference.llama_cpp as lc
++
++_BUNDLE = Path(os.environ.get("RUNNER_TEMP") or Path.home()) / "amd24689_llama_hip"
++
++
++def _server() -> str:
++    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
++    hits = sorted(_BUNDLE.rglob(exe)) if _BUNDLE.is_dir() else []
++    if not hits:
++        installer = Path(__file__).resolve().parents[2] / "install_llama_prebuilt.py"
++        r = subprocess.run(
++            [sys.executable, str(installer), "--install-dir", str(_BUNDLE), "--llama-backend", "hip",
++             "--rocm-gfx", "gfx1151"],
++            capture_output = True, text = True, encoding = "utf-8", errors = "replace", timeout = 1800,
++        )
++        print(r.stdout[-4000:], r.stderr[-4000:])
++        hits = sorted(_BUNDLE.rglob(exe))
++    assert hits, "HIP llama.cpp prebuilt did not install"
++    return str(hits[0])
++
++
++def test_listed_arch_turns_on_fusion_without_torch(monkeypatch):
++    import core.training.worker  # noqa: F401
++
++    binary = _server()
++    raw = subprocess.run([binary, "--list-devices"], capture_output = True, text = True,
++                         encoding = "utf-8", errors = "replace", timeout = 120)
++    monkeypatch.setitem(sys.modules, "torch", None)
++    monkeypatch.setattr(lc, "_hip_inventory_cache", {})
++    monkeypatch.setattr(lc, "_lib_reads_env", lambda *a, **k: True)
++    for k in [k for k in os.environ if k.startswith("HSA_OVERRIDE_GFX_VERSION")]:
++        monkeypatch.delenv(k)
++    for k in lc._HIP_ORDINAL_MASK_ENV:
++        monkeypatch.delenv(k, raising = False)
++    with lc._load_probe_memo_scope():
++        inventory = lc.LlamaCppBackend.hip_device_inventory(binary)
++        listed = lc.LlamaCppBackend._run_list_device_rows(binary)
++        torch_arch = lc.LlamaCppBackend._rocm_arch_by_physical_id().get(0)
++        listed_arch = getattr(lc, "_hip_listed_arch_for_load", lambda b, e: None)(binary, {})
++        arch = torch_arch or listed_arch
++        fused = lc._hip_hc_prompt_fuse_env({}, gpu_backend = "rocm", single_gpu = True, arch = arch, qwen4 = True)
++    obs = {"raw": (raw.stdout + raw.stderr)[-3000:], "listed": listed, "inventory": inventory,
++           "torch_arch": torch_arch, "listed_arch": listed_arch, "fused": fused}
++    print("AMD24689_OBS " + json.dumps(obs, default = str))
++    assert arch == "gfx1151", obs
++    assert fused == {"GGML_HIP_HC_PROMPT_FUSE": "1"}, obs
+diff --git a/studio/backend/tests/test_launch_plan_guard.py b/studio/backend/tests/test_launch_plan_guard.py
+index 4f8d9494f..1071a96e2 100644
+--- a/studio/backend/tests/test_launch_plan_guard.py
++++ b/studio/backend/tests/test_launch_plan_guard.py
+@@ -299,6 +299,26 @@ def test_dropped_auto_drafter_launches_the_spec_off_plan(plan):
+         assert any("mtp" in t for t in kept), (vram, profile, kept)
+ 
+ 
++def test_hip_hc_prompt_fuse_without_rocm_torch(plan):
++    """#24667's Qwen4 fusion reaches a chat-only HIP install (#22093) as it does a ROCm torch one; a Strix
++    Halo there plans blind, inside the Windows HIP APU ceiling (262144)."""
++    res = plan["results"]
++    want = {
++        "rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip": "1",
++        "rocm-linux|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip_torch": "1",
++        "rocm-win|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip": "1",
++        "rocm-win|qwen4_35b_a3b_q4kxl|v32|g4|r64|r9700_hip_torch": "1",
++        "rocm-win|qwen4_35b_a3b_q4kxl|v100|g4|r128|gfx1151_hip": "1",
++        "rocm-win|qwen4_35b_a3b_q4kxl|v100|g4|r128|gfx1151_hip_off": None,
++        "rocm-win|nemochonk_95b_a7b_q4kxl|v100|g4|r128|gfx1151_hip": None,
++    }
++    got = {cid: (res[cid].get("env_added") or {}).get("GGML_HIP_HC_PROMPT_FUSE") for cid in want}
++    assert got == want
++    for cid in res:
++        if "gfx1151_hip" in cid:
++            assert 0 < _int(_flag(res[cid]["argv"], "-c", "--ctx-size"), 0) <= 262144, cid
++
++
+ def test_golden_launch_table(plan):
+     if os.environ.get("LAUNCH_PLAN_FILTER") or os.environ.get("LAUNCH_PLAN_FULL") == "1":
+         pytest.skip("the golden table covers the whole CI matrix only")
