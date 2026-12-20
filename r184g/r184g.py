@@ -200,7 +200,7 @@ if WIN:
     os.getpgid = lambda pid: -1
     if not hasattr(signal, "SIGKILL"):
         signal.SIGKILL = signal.SIGTERM
-ARGV = ["-ngl", "99", "-fa", "on", "-c", "32768", "--parallel", "2", "-b", "2048", "-ub", "2048", "--no-mmap", "-t", "8", "--jinja"]
+ARGV = ["-ngl", "99", "-fa", "on", "-c", "32768", "--parallel", "2", "-b", "2048", "-ub", "2048", "-lm", "none", "-t", "8", "--jinja"]
 STATUS["argv"] = ARGV
 NOTHINK = {"chat_template_kwargs": {"enable_thinking": False}}
 GPU_LABEL = "gfx1151 Radeon 8060S %s" % A.os
