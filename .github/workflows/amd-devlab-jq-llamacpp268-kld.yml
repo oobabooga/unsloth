@@ -1,0 +1,104 @@
+name: AMD DevLab llama.cpp 268 MoE cache small-batch KLD
+
+on:
+  push:
+    branches: [amd-devlab-jq-llamacpp268-kld]
+
+permissions: {}
+
+env:
+  BASE_SHA: ade310008647ae40fd48287d0eab6563c061fc31     # ggml-org/llama.cpp master
+  HEAD_SHA: c159c1fac1685e265587fe1601a4c2a0f4eae53b     # unslothai/llama.cpp moe-offload-prefetch-cache (PR 268)
+  MIRROR_SHA: edab1798464ae545057e40f5f47793a51560558e   # LeoBorcherding/llama.cpp night-shift-tester/268
+  REPO: unsloth/Qwen4-35B-A3B-GGUF
+
+jobs:
+  # Measure only. Base, head and mirror share one job (one host).
+  # Part 1  -b/-ub 32: the batch size asked for. Note: at 32 tokens ggml's op offload (GGML_OP_OFFLOAD_MIN_BATCH=32)
+  #         also moves BASE's CPU expert matmuls to the GPU, so the BASE reference there is not pure CPU experts.
+  # Part 1b -b/-ub 8: below the op-offload threshold, so BASE experts stay on the CPU, and inside the cache's
+  #         in-graph lookup (<= 8 tokens), the path a 1-token decode takes.
+  # Part 2  -b/-ub 2048: large-batch path, expected KLD 0.
+  # Part 3  llama-server greedy, 128 tokens.
+  kld:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 300
+    steps:
+      - name: Hardware
+        run: |
+          set +e
+          uname -a; hostname; head -2 /etc/os-release
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -h
+          lspci -nn | grep -iE 'vga|display' || true
+          for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename $d)" in *-*) continue;; esac
+            [ -r $d/device/mem_info_gtt_total ] || continue
+            echo "$(basename $d): gtt_total=$(cat $d/device/mem_info_gtt_total) vram_total=$(cat $d/device/mem_info_vram_total)"
+          done
+          ls -d /opt/rocm* 2>/dev/null; /opt/rocm/bin/hipconfig --version 2>/dev/null; echo
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx1' | head -6
+          df -h "$RUNNER_TEMP" /tmp | cat
+
+      - name: Fetch harness, toolchain, model download (background), wikitext
+        run: |
+          set -eo pipefail
+          W="$RUNNER_TEMP/w"; LOGS=$W/logs; mkdir -p $W/{tmp,hf,models,ci} $LOGS
+          echo "W=$W" >> $GITHUB_ENV; echo "LOGS=$LOGS" >> $GITHUB_ENV; echo "TMPDIR=$W/tmp" >> $GITHUB_ENV
+          echo "MODEL=$W/models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" >> $GITHUB_ENV
+          echo "CORPUS=$W/wikitext-2-raw/wiki.test.raw" >> $GITHUB_ENV
+          for f in build.sh kld.sh greedy.py report.py; do
+            curl -fsSL -o $W/ci/$f "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/ci/$f"
+          done
+          chmod +x $W/ci/*.sh
+          python3 -m venv $W/venv; . $W/venv/bin/activate
+          pip install -q cmake ninja 'huggingface_hub[cli]'
+          echo "HF_ENDPOINT=${HF_ENDPOINT:-unset}"
+          nohup bash -c "HF_HOME=$W/hf hf download $REPO --include 'UD-Q4_K_XL/*' --local-dir $W/models > $LOGS/download.log 2>&1; echo dl_exit=\$? >> $LOGS/download.log" > /dev/null 2>&1 &
+          curl -fsSL -o $W/wt.zip https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
+          cd $W && python3 -c "import zipfile;zipfile.ZipFile('wt.zip').extractall('.')"
+          wc -c $W/wikitext-2-raw/wiki.test.raw
+
+      - name: Build base, head, mirror (HIP gfx1151, Release)
+        run: |
+          $W/ci/build.sh \
+            base   https://github.com/ggml-org/llama.cpp.git       $BASE_SHA \
+            head   https://github.com/unslothai/llama.cpp.git      $HEAD_SHA \
+            mirror https://github.com/LeoBorcherding/llama.cpp.git $MIRROR_SHA
+
+      - name: Wait for model
+        run: |
+          while ! grep -q dl_exit $LOGS/download.log; do sleep 30; done
+          tail -3 $LOGS/download.log; grep -q 'dl_exit=0' $LOGS/download.log
+          ls -la $W/models/UD-Q4_K_XL; test -f $MODEL
+          sha256sum $W/models/UD-Q4_K_XL/*.gguf | tee $LOGS/model-sha256.txt
+
+      - name: Part 1, decode-path KLD (-b 32 -ub 32, c 512, 30 chunks)
+        run: $W/ci/kld.sh b32 32
+
+      - name: Part 1b, KLD below op offload and inside the in-graph lookup (-b 8 -ub 8)
+        run: $W/ci/kld.sh b8 8
+
+      - name: Part 2, prompt-size KLD (-b 2048 -ub 2048)
+        run: $W/ci/kld.sh b2048 2048
+
+      - name: Part 3, greedy llama-server decode
+        run: |
+          set -a; . $W/backend.env; set +a
+          python3 -I $W/ci/greedy.py $W $LOGS $MODEL | tee $LOGS/greedy.md
+
+      - name: Report
+        if: always()
+        run: |
+          { cat $LOGS/shas.txt; cat $LOGS/hip-version.txt; echo
+            for t in b32 b8 b2048; do python3 -I $W/ci/report.py $LOGS $t; done
+            echo; echo '### arms (device lookup lines)'; echo '```'; cat $LOGS/arms.txt; echo '```'
+            echo; echo '### greedy'; grep '^|' $LOGS/greedy.md; } | tee $LOGS/REPORT.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llamacpp268-kld-gfx1151
+          path: ${{ env.LOGS }}
+          if-no-files-found: warn
