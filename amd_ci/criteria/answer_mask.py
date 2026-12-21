@@ -12,7 +12,7 @@ def base_shows_defect(base):
     return base["kept"][0] == ""
 
 def head_is_fixed(head):
-    return head["kept"] == [ANSWER, ANSWER, "", "Example: <think>text</think>.<|im_end|>"]
+    return head["kept"] == [ANSWER, ANSWER, "", "Example: <think>text</think>.<|im_end|>", "REAL<|im_end|>"] and head["pad_count"] == 0
 
 def table(obs):
-    return "\n".join(f"{k} {v.get('kept')}" for k,v in obs.items() if not k.startswith("_"))
+    return "\n".join(f"{k} {v.get('kept')} padded={v.get('pad_count')}" for k,v in obs.items() if not k.startswith("_"))
