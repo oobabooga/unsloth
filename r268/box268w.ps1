@@ -54,7 +54,7 @@ ShaOk "a3a10271617efaccd8fdfd544a2d74483781be43ade30dd02240c6e0a1241803" $SRC
 ShaOk "888f11eb6c127fe71cb6872083b5b0ec1cc80b8925dbfe5ca7e9b5090d1aed0f" "$K\51-fa-query-tiles.patch"
 foreach ($t in "p", "x") { New-Item -ItemType Directory -Force -Path "$W\s$t" | Out-Null; tar.exe -xJf $SRC -C "$W\s$t" --strip-components=1 }
 ShaOk "32189d9b1242cc2dd504a983cedcf8845ec1567526062ded2ff61e88f439b7a8" "$W\sp\ggml\src\ggml-cpu\ops.cpp"
-Push-Location "$W\sx"; git.exe apply --whitespace=nowarn "$K\51-fa-query-tiles.patch"; $arc = $LASTEXITCODE; Pop-Location
+Push-Location "$W\sx"; git.exe -c core.autocrlf=false -c core.eol=lf apply --whitespace=nowarn "$K\51-fa-query-tiles.patch"; $arc = $LASTEXITCODE; Pop-Location
 if ($arc -ne 0) { Die "patch apply" 2 }
 ShaOk "9b1d0e970b59bf7ed485854f5b73835c283e727cf832af7911809201edc3f529" "$W\sx\ggml\src\ggml-cpu\ops.cpp"
 ShaOk "08d3718cf8428ef3d5950e799f75972b87b4764cc12e3483a83c58b99bde7813" "$W\sx\tests\test-cpu-fa-query-tiles.cpp"
