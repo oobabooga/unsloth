@@ -54,7 +54,8 @@ SectionEnd
         if name!="normal":
             subprocess.run(["icacls",target,"/deny","*S-1-1-0:(WD)"],check=True)
         try:
-            subprocess.run(f'"{d/"test.exe"}" {args} /D={target}',cwd=d,timeout=30,check=True)
+            proc=subprocess.run(f'"{d/"test.exe"}" {args} /D={target}',cwd=d,timeout=30)
+            results[name+"_rc"]=proc.returncode
             results[name]=(d/"trace.txt").read_text().replace(str(target),"<dir>")
             (d/"trace.txt").unlink()
         finally:
