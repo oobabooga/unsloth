@@ -65,7 +65,7 @@ foreach ($t in "p", "x") {
     -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DGGML_RPC=OFF `
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON *> "$O\cmake_$t.log"
   if ($LASTEXITCODE -ne 0) { Get-Content "$O\cmake_$t.log" -Tail 30 | ForEach-Object { Log "  $_" }; Die "configure $t" 2 }
-  Get-Content "$O\cmake_$t.log" | Select-String -Pattern "compiler identification|OpenMP|GGML_CPU_ALL_VARIANTS|Adding CPU backend variant" | ForEach-Object { Log "  $t: $_" }
+  Get-Content "$O\cmake_$t.log" | Select-String -Pattern "compiler identification|OpenMP|GGML_CPU_ALL_VARIANTS|Adding CPU backend variant" | ForEach-Object { Log "  ${t}: $_" }
   $tb = Get-Date
   cmake --build $B -j 16 *> "$O\build_$t.log"
   $brc = $LASTEXITCODE
@@ -84,7 +84,7 @@ foreach ($cc in "clang", "msvc") {
   cmake -S "$W\sx" -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release $tc $tcx -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF -DBUILD_SHARED_LIBS=ON `
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF `
     -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF *> "$O\cmake_u_$cc.log"
-  Get-Content "$O\cmake_u_$cc.log" | Select-String -Pattern "compiler identification|OpenMP|x86 detected|Adding CPU backend" | ForEach-Object { Log "  u_$cc: $_" }
+  Get-Content "$O\cmake_u_$cc.log" | Select-String -Pattern "compiler identification|OpenMP|x86 detected|Adding CPU backend" | ForEach-Object { Log "  u_${cc}: $_" }
   cmake --build $B -j 16 --target ggml ggml-base ggml-cpu *> "$O\build_u_$cc.log"
   Log "unit lib build $cc rc=$LASTEXITCODE"
   $libs = @("ggml.lib", "ggml-base.lib", "ggml-cpu.lib") | ForEach-Object { (Get-ChildItem -Path $B -Recurse -Filter $_ | Select-Object -First 1).FullName }
