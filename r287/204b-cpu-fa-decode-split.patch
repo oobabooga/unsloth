@@ -1,0 +1,359 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index e9f70a8..efdd1a2 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9987,6 +9987,60 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
+ #endif
+ }
+ 
++// GGML_CPU_FA_DECODE_SPLIT=1: single-query FA over a K/V row list (Studio's unified-KV decode and draft steps)
++// splits the list across the workers like the stock dense split-KV path does for single-query FA without a
++// row list, and each worker runs its slice for all heads in K/V-head groups. Not bit-identical to the
++// row-list path (chunked online softmax, as in the stock split path). Default off; =trace logs engagement.
++static int ggml_fa_decode_split_mode() {
++    static const int mode = [] {
++        const char * s = getenv("GGML_CPU_FA_DECODE_SPLIT");
++        return s == nullptr ? 0 : strcmp(s, "trace") == 0 ? 2 : strcmp(s, "1") == 0 ? 1 : 0;
++    }();
++    return mode;
++}
++
++// stock ggml_flash_attn_ext_reduce_partials, bounded by the number of mask columns instead of K rows
++static void ggml_fa_split_reduce(const ggml_compute_params * params, ggml_tensor * dst,
++        const float * partials_base, int64_t n_chunks, int64_t chunk_size, int64_t n_cols) {
++    const int64_t DV        = dst->src[2]->ne[0];
++    const int64_t n_q_heads = dst->src[0]->ne[2];
++    const int64_t partial_size = 2 + DV;
++
++    float * VKQ_final = (float *) params->wdata + params->ith*(dst->src[1]->ne[0] + 2*DV + CACHE_LINE_SIZE_F32);
++
++    for (int64_t q_head = params->ith; q_head < n_q_heads; q_head += params->nth) {
++        float M_final = -INFINITY;
++        float S_final = 0.0f;
++        memset(VKQ_final, 0, DV*sizeof(float));
++
++        for (int64_t chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
++            if (chunk_idx*chunk_size >= n_cols) continue;
++
++            const float * partial   = partials_base + (q_head*n_chunks + chunk_idx)*partial_size;
++            const float   M_chunk   = partial[0];
++            const float   S_chunk   = partial[1];
++            const float * VKQ_chunk = partial + 2;
++
++            if (S_chunk == 0.0f) continue;
++
++            const float M_new     = fmaxf(M_final, M_chunk);
++            const float scale_old = expf(M_final - M_new);
++            const float scale_new = expf(M_chunk - M_new);
++
++            for (int64_t d = 0; d < DV; ++d) {
++                VKQ_final[d] = VKQ_final[d]*scale_old + VKQ_chunk[d]*scale_new;
++            }
++            S_final = S_final*scale_old + S_chunk*scale_new;
++            M_final = M_new;
++        }
++
++        if (S_final != 0.0f) {
++            ggml_vec_scale_f32(DV, VKQ_final, 1.0f/S_final);
++        }
++        memcpy((char *) dst->data + q_head*dst->nb[1], VKQ_final, dst->nb[1]);
++    }
++}
++
+ static void ggml_flash_attn_ext_reduce_partials(
+         const ggml_compute_params * params,
+         ggml_tensor * dst,
+@@ -10168,6 +10222,47 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         ggml_barrier(params->threadpool);
+ 
+ #if GGML_FA_DR_SUPPORTED
++        // GGML_CPU_FA_DECODE_SPLIT: one query over a row list, split the list across the workers
++        if (ggml_fa_decode_split_mode() != 0 && nth > 1 && !disable_chunking && !use_ref &&
++                dst->op == GGML_OP_FLASH_ATTN_EXT && dst->src[5] != nullptr &&
++                neq1 == 1 && neq3 == 1 && q->type == GGML_TYPE_F32 &&
++                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++                DK <= 512 && DV <= 512 && DK % 16 == 0 && DV % 16 == 0 &&
++                neq2 % nek2 == 0 && neq2 % nev2 == 0 && neq2/nek2 == neq2/nev2 &&
++                dst->src[5]->ne[0] >= 256*nth &&
++                params->wsize >= sizeof(float)*(nth*(DK + 2*DV + CACHE_LINE_SIZE_F32) + neq2*nth*(2 + DV))) {
++            const int64_t n_cols     = dst->src[5]->ne[0];
++            const int64_t chunk_size = (n_cols + nth - 1)/nth;
++            const int64_t grp        = neq2/nek2;   // heads of one K/V head
++            const int64_t partial_size = 2 + DV;
++            float * partials_base = (float *) params->wdata + nth*(DK + 2*DV + CACHE_LINE_SIZE_F32);
++
++            if (ith == 0 && ggml_fa_decode_split_mode() == 2) {
++                static int n_logged = 0; // only worker 0 of a graph touches it
++                if (n_logged < 8) {
++                    n_logged++;
++                    GGML_LOG_INFO("GGML_CPU_FA_DECODE_SPLIT engaged: H=%d Hkv=%d D=%d n_cols=%d nth=%d chunk=%d\n",
++                            (int) neq2, (int) nek2, (int) DK, (int) n_cols, nth, (int) chunk_size);
++                }
++            }
++
++            const int64_t ic0 = std::min<int64_t>(ith*chunk_size, n_cols);
++            const int64_t ic1 = std::min<int64_t>(ic0 + chunk_size, n_cols);
++            float * chunk_partials = partials_base + ith*partial_size;
++            for (int64_t g = 0; g < nek2; ++g) {
++                for (int64_t h0 = g*grp; h0 < (g + 1)*grp; h0 += GGML_FA_DR_MAX) {
++                    const int64_t h1 = std::min<int64_t>(h0 + GGML_FA_DR_MAX, (g + 1)*grp);
++                    // an empty slice still writes M = -inf, S = 0
++                    ggml_compute_forward_flash_attn_ext_f16_rows(params, dst, (int) h0, (int) h1,
++                            ic0, ic1, chunk_partials, nth*partial_size);
++                }
++            }
++
++            ggml_barrier(params->threadpool);
++            ggml_fa_split_reduce(params, dst, partials_base, nth, chunk_size, n_cols);
++            return;
++        }
++
+         // GGML_CPU_FA_DECODE_ROWS: group the few-query rows that share a K/V head (see the kernel above)
+         if (ggml_fa_decode_rows_mode() != 0 && nth > 1 && !disable_chunking && !use_ref &&
+                 dst->op == GGML_OP_FLASH_ATTN_EXT && q->type == GGML_TYPE_F32 &&
+diff --git a/tests/test-cpu-fa-decode-split.cpp b/tests/test-cpu-fa-decode-split.cpp
+new file mode 100644
+index 0000000..478ddd6
+--- /dev/null
++++ b/tests/test-cpu-fa-decode-split.cpp
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// GGML_CPU_FA_DECODE_SPLIT: single-query CPU flash attention over a K/V row list, split across workers.
++// Not bit-identical to the stock row-list path, so the gate is the distance to an f64 reference:
++// the split result must be no farther from it than the stock result (x1.5 + 1e-7 slack per case).
++// The env switch is read once per process: each mode runs in its own child process.
++//
++//   test-cpu-fa-decode-split                 accuracy gate, exit 0 = PASS
++//   test-cpu-fa-decode-split --bench [nth]   timing in this process (set the env yourself)
++
++#include "ggml.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++#if defined(_WIN32)
++int main() {
++    printf("test-cpu-fa-decode-split: skipped on Windows (needs fork)\n");
++    return 0;
++}
++#else
++#include <sys/wait.h>
++#include <unistd.h>
++
++struct sp_case { int D, H, Hkv, n_kv, n_cols, nth; bool sinks; float softcap; };
++
++static int g_engaged = 0;
++static void log_cb(enum ggml_log_level, const char * text, void *) {
++    if (strstr(text, "GGML_CPU_FA_DECODE_SPLIT engaged")) g_engaged++;
++}
++
++struct sp_data {
++    std::vector<float> q, sinks;
++    std::vector<ggml_fp16_t> k, v, mask;
++    std::vector<int32_t> rows;
++};
++
++static sp_data make_data(const sp_case & c, uint32_t seed) {
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
++    sp_data d;
++    d.q.resize((size_t) c.D*c.H);
++    for (auto & x : d.q) x = nd(rng);
++    d.k.resize((size_t) c.D*c.n_kv*c.Hkv);
++    d.v.resize(d.k.size());
++    // keys with a few strong directions so the softmax is peaked, as in real attention
++    for (auto & x : d.k) x = ggml_fp32_to_fp16(nd(rng)*(ud(rng) < 0.01f ? 4.0f : 1.0f));
++    for (auto & x : d.v) x = ggml_fp32_to_fp16(nd(rng));
++    std::vector<int> perm(c.n_kv);
++    for (int i = 0; i < c.n_kv; ++i) perm[i] = i;
++    std::shuffle(perm.begin(), perm.end(), rng);
++    d.rows.resize(c.n_cols);
++    d.mask.resize(c.n_cols);
++    for (int col = 0; col < c.n_cols; ++col) {
++        const bool pad = col >= c.n_kv || ud(rng) < 0.03f;
++        d.rows[col] = pad ? -1 : perm[col];
++        d.mask[col] = ggml_fp32_to_fp16(pad ? -INFINITY : 0.0f);
++    }
++    d.sinks.resize(c.H);
++    for (auto & x : d.sinks) x = nd(rng);
++    return d;
++}
++
++static std::vector<float> run_ggml(const sp_case & c, const sp_data & d, int reps, double * us) {
++    const size_t mem = d.k.size()*4 + d.q.size()*8 + (size_t) c.n_cols*16 + (size_t) 512*1024*1024;
++    ggml_init_params ip = { mem, nullptr, false };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.D, 1, c.H, 1);
++    ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.D, c.n_kv, c.Hkv, 1);
++    ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.D, c.n_kv, c.Hkv, 1);
++    ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.n_cols, 1, 1, 1);
++    ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_cols, 1);
++    memcpy(q->data, d.q.data(), d.q.size()*4);
++    memcpy(k->data, d.k.data(), d.k.size()*2);
++    memcpy(v->data, d.v.data(), d.v.size()*2);
++    memcpy(m->data, d.mask.data(), d.mask.size()*2);
++    memcpy(r->data, d.rows.data(), d.rows.size()*4);
++    ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf((float) c.D), 0.0f, c.softcap);
++    if (c.sinks) {
++        ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.H);
++        memcpy(sk->data, d.sinks.data(), c.H*4);
++        ggml_flash_attn_ext_set_sinks(out, sk);
++    }
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out);
++    if (ggml_graph_compute_with_ctx(ctx, gf, c.nth) != GGML_STATUS_SUCCESS) exit(2);
++    if (reps > 0) {
++        std::vector<double> t;
++        for (int i = 0; i < reps; ++i) {
++            const auto t0 = std::chrono::steady_clock::now();
++            ggml_graph_compute_with_ctx(ctx, gf, c.nth);
++            t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
++        }
++        std::sort(t.begin(), t.end());
++        us[0] = t[0];
++        us[1] = t[t.size()/2];
++    }
++    std::vector<float> res((float *) out->data, (float *) out->data + ggml_nelements(out));
++    ggml_free(ctx);
++    return res;
++}
++
++// f64 reference with the same f16 Q rounding the CPU path uses for F16 K (Q kept in F32: none)
++static std::vector<double> run_ref(const sp_case & c, const sp_data & d) {
++    std::vector<double> out((size_t) c.D*c.H, 0.0);
++    const double scale = 1.0/sqrt((double) c.D);
++    for (int h = 0; h < c.H; ++h) {
++        const int hk = h/(c.H/c.Hkv);
++        std::vector<double> s(c.n_cols, -INFINITY);
++        double mx = c.sinks ? d.sinks[h] : -INFINITY;
++        for (int col = 0; col < c.n_cols; ++col) {
++            if (d.rows[col] < 0) continue;
++            const ggml_fp16_t * kr = &d.k[((size_t) hk*c.n_kv + d.rows[col])*c.D];
++            double acc = 0;
++            for (int i = 0; i < c.D; ++i) acc += (double) ggml_fp16_to_fp32(kr[i])*d.q[(size_t) h*c.D + i];
++            acc *= scale;
++            if (c.softcap != 0.0f) acc = c.softcap*tanh(acc/c.softcap);
++            s[col] = acc;
++            mx = std::max(mx, acc);
++        }
++        double sum = c.sinks ? exp(d.sinks[h] - mx) : 0.0;
++        for (int col = 0; col < c.n_cols; ++col) {
++            if (d.rows[col] < 0) continue;
++            const double w = exp(s[col] - mx);
++            sum += w;
++            const ggml_fp16_t * vr = &d.v[((size_t) hk*c.n_kv + d.rows[col])*c.D];
++            for (int i = 0; i < c.D; ++i) out[(size_t) h*c.D + i] += w*ggml_fp16_to_fp32(vr[i]);
++        }
++        for (int i = 0; i < c.D; ++i) out[(size_t) h*c.D + i] /= sum;
++    }
++    return out;
++}
++
++static std::vector<sp_case> cases() {
++    return {
++        //  D    H  Hkv  n_kv  n_cols nth sinks softcap
++        {512, 16, 2, 9000, 9216, 16, false, 0.0f},   // Gemma-4 global, 16 workers
++        {512, 16, 2, 5000, 5120, 4,  false, 0.0f},
++        {256, 16, 4, 8000, 8192, 8,  false, 0.0f},   // Qwen3.5
++        {256, 24, 4, 4000, 4096, 12, true,  0.0f},   // Qwen3.8-27B, sinks
++        {128, 32, 8, 3000, 3072, 6,  false, 30.0f},  // softcap
++        {256, 16, 8, 1100, 1280, 16, false, 0.0f},   // too short to split at 16 workers: stock
++    };
++}
++
++static int child(const char * path, const char * mode) {
++    if (mode) setenv("GGML_CPU_FA_DECODE_SPLIT", mode, 1); else unsetenv("GGML_CPU_FA_DECODE_SPLIT");
++    ggml_log_set(log_cb, nullptr);
++    FILE * f = fopen(path, "wb");
++    if (!f) return 3;
++    const auto cs = cases();
++    for (size_t i = 0; i < cs.size(); ++i) {
++        const auto r = run_ggml(cs[i], make_data(cs[i], 99 + (uint32_t) i), 0, nullptr);
++        fwrite(r.data(), 4, r.size(), f);
++    }
++    fwrite(&g_engaged, sizeof(int), 1, f);
++    fclose(f);
++    return 0;
++}
++
++static std::vector<float> slurp(const std::string & p) {
++    std::vector<float> b;
++    FILE * f = fopen(p.c_str(), "rb");
++    if (!f) return b;
++    float x;
++    while (fread(&x, 4, 1, f) == 1) b.push_back(x);
++    fclose(f);
++    return b;
++}
++
++static int bench(int nth) {
++    const char * env = getenv("GGML_CPU_FA_DECODE_SPLIT");
++    const sp_case cs[] = {
++        {512, 16, 2, 4096, 4096, nth, false, 0.0f}, {512, 16, 2, 16384, 16384, nth, false, 0.0f},
++        {512, 16, 2, 32768, 32768, nth, false, 0.0f}, {256, 16, 4, 16384, 16384, nth, false, 0.0f},
++        {256, 24, 4, 16384, 16384, nth, false, 0.0f},
++    };
++    for (const auto & c : cs) {
++        double us[2];
++        run_ggml(c, make_data(c, 5), 40, us);
++        printf("bench mode=%s nth=%d split-d1 D=%d H=%d Hkv=%d N=1 n_kv=%d  min %9.1f us  median %9.1f us\n",
++            env ? env : "unset", nth, c.D, c.H, c.Hkv, c.n_kv, us[0], us[1]);
++    }
++    return 0;
++}
++
++int main(int argc, char ** argv) {
++    if (argc >= 2 && strcmp(argv[1], "--bench") == 0) return bench(argc >= 3 ? atoi(argv[2]) : 8);
++    char dir[] = "/tmp/fasplitXXXXXX";
++    if (!mkdtemp(dir)) return 3;
++    const std::string paths[2] = { std::string(dir) + "/a.bin", std::string(dir) + "/b.bin" };
++    const char * modes[2] = { nullptr, "trace" };
++    for (int m = 0; m < 2; ++m) {
++        const pid_t pid = fork();
++        if (pid == 0) _exit(child(paths[m].c_str(), modes[m]));
++        int st = 0;
++        waitpid(pid, &st, 0);
++        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { printf("FAIL: child %d\n", m); return 1; }
++    }
++    const auto a = slurp(paths[0]), b = slurp(paths[1]);
++    unlink(paths[0].c_str()); unlink(paths[1].c_str()); rmdir(dir);
++    if (a.size() != b.size() || a.empty()) { printf("FAIL: sizes\n"); return 1; }
++    int ea, eb;
++    memcpy(&ea, &a.back(), 4);
++    memcpy(&eb, &b.back(), 4);
++    bool ok = true;
++    size_t off = 0;
++    const auto cs = cases();
++    for (size_t i = 0; i < cs.size(); ++i) {
++        const auto ref = run_ref(cs[i], make_data(cs[i], 99 + (uint32_t) i));
++        double ea2 = 0, eb2 = 0, rn = 0;
++        size_t diff = 0;
++        for (size_t j = 0; j < ref.size(); ++j) {
++            ea2 += (a[off + j] - ref[j])*(a[off + j] - ref[j]);
++            eb2 += (b[off + j] - ref[j])*(b[off + j] - ref[j]);
++            rn  += ref[j]*ref[j];
++            diff += memcmp(&a[off + j], &b[off + j], 4) != 0;
++        }
++        off += ref.size();
++        const double ra = sqrt(ea2/rn), rb = sqrt(eb2/rn);
++        const bool pass = rb <= 1.5*ra + 1e-7;
++        ok &= pass;
++        printf("case %zu D=%d H=%d Hkv=%d cols=%d nth=%d: rel L2 err vs f64 stock %.3e split %.3e, %zu/%zu values differ %s\n",
++            i, cs[i].D, cs[i].H, cs[i].Hkv, cs[i].n_cols, cs[i].nth, ra, rb, diff, ref.size(), pass ? "ok" : "FAIL");
++    }
++    printf("engaged lines: unset %d, trace %d\n", ea, eb);
++    if (ea != 0 || eb == 0) ok = false;
++    printf(ok ? "PASS\n" : "FAIL\n");
++    return ok ? 0 : 1;
++}
++#endif
