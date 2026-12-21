@@ -42,7 +42,7 @@ for th in 1 4 7; do for a in off x1 on4 on9; do
   case $a in off) E="";; x1) E="GGML_CPU_REPACK_MMID_GEMM=1 GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS=4";; on4) E="GGML_CPU_REPACK_MMID_GEMM=2 GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS=4";; on9) E="GGML_CPU_REPACK_MMID_GEMM=2";; esac
   env $E "$W/build/bin/test_mmid_route" "$d" "$th" > "$d/cases.jsonl" 2> "$d/stderr.log" || { log "FAILED: unit $a t$th rc $?"; exit 4; }
 done; done
-python3 -I "$K/summ259_unit.py" "$W/out/unit" > "$W/out/unit_summary.txt" 2>&1; urc=$?
+python3 "$K/summ259_unit.py" "$W/out/unit" > "$W/out/unit_summary.txt" 2>&1; urc=$?
 log "unit gate rc $urc: $(grep VERDICT "$W/out/unit_summary.txt")"
 [ $urc -eq 0 ] || { log "FAILED: unit gate (route != repack dense numerics on this ISA); timing not run"; exit 4; }
 rm -f "$U"/*/*.bin
@@ -73,7 +73,7 @@ fi
   python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],'wb').write(z.read('wikitext-2-raw/wiki.test.raw'))" \
   "$W/m/wikitext-2-raw-v1.zip" "$W/m/wiki.test.raw"; }
 # GGUF type census of the expert tensors (which repack layouts the route can reach on this ISA)
-python3 -I - "${MODELS[@]}" > "$W/out/expert_types.txt" 2>&1 <<'EOF' || true
+python3 - "${MODELS[@]}" > "$W/out/expert_types.txt" 2>&1 <<'EOF' || true
 import sys, struct, collections
 TYPES = {0:'F32',1:'F16',2:'Q4_0',3:'Q4_1',6:'Q5_0',7:'Q5_1',8:'Q8_0',10:'Q2_K',11:'Q3_K',12:'Q4_K',13:'Q5_K',14:'Q6_K',16:'IQ2_XXS',
          17:'IQ2_XS',18:'IQ3_XXS',19:'IQ1_S',20:'IQ4_NL',21:'IQ3_S',22:'IQ2_S',23:'IQ4_XS',29:'IQ1_M',30:'BF16',39:'MXFP4'}
@@ -108,6 +108,6 @@ rc=0
 for i in "${!MODELS[@]}"; do
   G_LEVEL=${LEVELS[$i]} TEXT="$W/m/wiki.test.raw" PP=${PP:-512,2048,4096} bash "$K/run259.sh" "$W/build/bin" "$W/out" "${MODELS[$i]}" || rc=$?
 done
-python3 -I "$K/summ259.py" "$W/out" | tee "$W/out/summary.txt"
+python3 "$K/summ259.py" "$W/out" | tee "$W/out/summary.txt"
 log "box259 done rc $rc"
 exit $rc
