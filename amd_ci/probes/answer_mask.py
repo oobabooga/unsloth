@@ -23,9 +23,15 @@ q = {"role":"user", "content":"What is 2+2?"}
 a = {"role":"assistant", "content":"The answer is 4."}
 t = dict(a,reasoning_content="Let me calculate 2+2=4.")
 chats = [[q,t], [q,a], [dict(q,content="Explain </think> in detail.")],
-         [q,dict(t,content="Example: <think>text</think>.")]]
+         [q,dict(t,content="Example: <think>text</think>.")],
+         [q,dict(t,reasoning_content="Review <think>x</think>. Then review <think>y</think>.",content="REAL")]]
 ids = [tok(tok.apply_chat_template(c, tokenize=False), add_special_tokens=False).input_ids for c in chats]
 labels = mask({"input_ids":ids})["labels"]
 kept = [tok.decode([i for i in row if i!=-100]) for row in labels]
-args.out.write_text(json.dumps(dict(kept=kept, lengths=list(map(len,ids)),
+tok.pad_token = tok.eos_token
+mask = du.train_on_responses_only(None, tokenizer=tok, return_function=True,
+    instruction_part="<|im_start|>user\n", response_part="</think>")
+cut = tok("<|im_start|>assistant\n<think>The user mentions </think> so I should check my notes.",add_special_tokens=False).input_ids
+pad = mask({"input_ids":[cut+[tok.pad_token_id]*2],"attention_mask":[[1]*len(cut)+[0,0]]})["labels"][0]
+args.out.write_text(json.dumps(dict(kept=kept, lengths=list(map(len,ids)),pad_count=sum(i!=-100 for i in pad),
     special=tok.added_tokens_decoder[248069].special)),encoding="utf-8")
