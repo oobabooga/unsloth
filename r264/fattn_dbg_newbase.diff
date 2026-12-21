@@ -1,0 +1,237 @@
+--- fattn.cu.clean_newbase	2026-12-21 04:57:46.781862512 -0800
++++ fattn.cu.dbg_newbase	2026-12-21 04:56:41.619961700 -0800
+@@ -8,6 +8,10 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++#include <vector>
+ 
+ template <int ncols1>
+ __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+@@ -732,6 +736,9 @@
+ // 3: as 2, and the RDNA sparse tile for D 256 / 8 Q columns per KV head runs with f32 accumulation (fattn-tile-sparse-f32.cu;
+ //    the fp16 tile keeps half2 V*KQ accumulators, 2.7x less accurate than the WMMA verify path it replaces).
+ // One query per sequence already takes the sparse tile on RDNA by the stock rule in ggml_cuda_flash_attn_ext_tile_shall_use_sparse.
++// row 264 debug 2: set while the debug wrapper re-runs an attention node with the stock (dense) kernel choice
++static bool g_fa_dbg_force_dense = false;
++
+ int ggml_cuda_fattn_tile_sparse_rdna_level() {
+     static const int level = [] {
+         const char * e = getenv("GGML_HIP_FA_TILE_SPARSE_RDNA");
+@@ -762,6 +769,9 @@
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
++    if (g_fa_dbg_force_dense) {
++        return false;
++    }
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+     const ggml_tensor * mask = dst->src[3];
+@@ -1633,7 +1643,7 @@
+     return f16_extra.end - (uintptr_t) dst->data;
+ }
+ 
+-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+@@ -1650,6 +1660,194 @@
+     }
+ }
+ 
++// ---- row 264 debug 2: f32 reference attention for the QSA (top-k mask) nodes ----
++// GGML_HIP_FA_DEBUG_REF=1: replace the output of each node where the RDNA sparse rule holds (level 1: one query) with an f32
++//   reference over the finite mask columns (graph safe, no sync). The KLD of the stock and sparse runs against this run
++//   measures each kernel's distance to exact attention.
++// GGML_HIP_FA_DEBUG_CMP=N (needs GGML_CUDA_DISABLE_GRAPHS=1): for the first N such nodes (level 2 rule: up to 4 queries) run the
++//   normal path (A), the stock dense path (D) and the reference (R) on the same inputs, log relative errors, keep A.
++static __global__ void fa_dbg_ref_kernel(
++        const char * Q, const char * K, const char * V, const char * mask, char * dst, float * scratch,
++        const int D, const int n_kv, const int n_q, const int n_head, const int gqa, const int k_ne3, const int m_ne3,
++        const int64_t nbq1, const int64_t nbq2, const int64_t nbq3,
++        const int64_t nbk1, const int64_t nbk2, const int64_t nbk3,
++        const int64_t nbv1, const int64_t nbv2, const int64_t nbv3,
++        const int64_t nbm1, const int64_t nbm3,
++        const int64_t nbd1, const int64_t nbd2, const int64_t nbd3, const float scale) {
++    const int h = blockIdx.x, q = blockIdx.y, s = blockIdx.z;
++    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, nw = blockDim.x / 32;
++    const int kh = h / gqa;
++    __shared__ float qs[512];
++    __shared__ float red[32];
++    __shared__ double redd[32];
++    const float * qrow = (const float *) (Q + q*nbq1 + h*nbq2 + s*nbq3);
++    for (int d = tid; d < D; d += blockDim.x) {
++        qs[d] = qrow[d]*scale;
++    }
++    __syncthreads();
++    float * sc = scratch + ((int64_t(s)*n_q + q)*n_head + h)*int64_t(n_kv);
++    const half * mrow = (const half *) (mask + q*nbm1 + (s % m_ne3)*nbm3);
++    const char * Kb = K + kh*nbk2 + (s % k_ne3)*nbk3;
++    const char * Vb = V + kh*nbv2 + (s % k_ne3)*nbv3;
++    for (int c = warp; c < n_kv; c += nw) {
++        const float m = __half2float(mrow[c]);
++        float v = -INFINITY;
++        if (isfinite(m)) {
++            const half * krow = (const half *) (Kb + c*nbk1);
++            float acc = 0.0f;
++            for (int d = lane; d < D; d += 32) {
++                acc += qs[d]*__half2float(krow[d]);
++            }
++            acc = warp_reduce_sum<32>(acc);
++            v = acc + m;
++        }
++        if (lane == 0) {
++            sc[c] = v;
++        }
++    }
++    __syncthreads();
++    float mx = -INFINITY;
++    for (int c = tid; c < n_kv; c += blockDim.x) {
++        mx = fmaxf(mx, sc[c]);
++    }
++    mx = warp_reduce_max<32>(mx);
++    if (lane == 0) { red[warp] = mx; }
++    __syncthreads();
++    mx = -INFINITY;
++    for (int i = 0; i < nw; ++i) { mx = fmaxf(mx, red[i]); }
++    double sum = 0.0;
++    for (int c = tid; c < n_kv; c += blockDim.x) {
++        const float v = sc[c];
++        sum += v == -INFINITY ? 0.0 : exp(double(v) - double(mx));
++    }
++    for (int o = 16; o > 0; o >>= 1) { sum += __shfl_xor(sum, o, 32); }
++    if (lane == 0) { redd[warp] = sum; }
++    __syncthreads();
++    sum = 0.0;
++    for (int i = 0; i < nw; ++i) { sum += redd[i]; }
++    float * drow = (float *) (dst + h*nbd1 + q*nbd2 + s*nbd3);
++    for (int d = tid; d < D; d += blockDim.x) {
++        double o = 0.0;
++        for (int c = 0; c < n_kv; ++c) {
++            const float v = sc[c];
++            if (v != -INFINITY) {
++                o += exp(double(v) - double(mx)) * double(__half2float(((const half *) (Vb + c*nbv1))[d]));
++            }
++        }
++        drow[d] = float(o / sum);
++    }
++}
++
++static bool fa_dbg_node(const ggml_tensor * dst, const int max_q) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * M = dst->src[3];
++    if (dst->op != GGML_OP_FLASH_ATTN_EXT || !M || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
++            M->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 || dst->src[4] || dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst) ||
++            Q->ne[0] != 256 || V->ne[0] != 256 || K->ne[0] != 256) {
++        return false;
++    }
++    float max_bias = 0.0f, softcap = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
++    const int64_t n_kv_max = ggml_get_op_params_i32(dst, 4);
++    const int64_t n_kv = K->ne[1], n_q = Q->ne[1];
++    // the RDNA sparse rule of ggml_cuda_fattn_tile_sparse_rdna, without the switch
++    return max_bias == 0.0f && softcap == 0.0f && n_kv_max > 0 && n_kv >= 4096 && 4*n_kv_max <= n_kv &&
++        (n_q == 1 || (n_q <= max_q && n_q*n_kv_max <= n_kv));
++}
++
++static void fa_dbg_ref(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, char * out) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * M = dst->src[3];
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++    const int n_kv = K->ne[1], n_q = Q->ne[1], n_head = Q->ne[2], n_seq = Q->ne[3];
++    GGML_ASSERT(n_head % K->ne[2] == 0 && dst->ne[1] == n_head && dst->ne[2] == n_q);
++    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), size_t(n_seq)*n_q*n_head*n_kv);
++    fa_dbg_ref_kernel<<<dim3(n_head, n_q, n_seq), 256, 0, ctx.stream()>>>(
++        (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) M->data, out, scratch.ptr,
++        int(Q->ne[0]), n_kv, n_q, n_head, int(n_head / K->ne[2]), int(K->ne[3]), int(M->ne[3]),
++        Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], M->nb[1], M->nb[3],
++        dst->nb[1], dst->nb[2], dst->nb[3], scale);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const int dbg_ref = [] { const char * e = getenv("GGML_HIP_FA_DEBUG_REF"); return e ? atoi(e) : 0; }();
++    static const int dbg_cmp = [] { const char * e = getenv("GGML_HIP_FA_DEBUG_CMP"); return e ? atoi(e) : 0; }();
++    static int n_ref = 0, n_cmp = 0;
++    if (dbg_ref > 0 && fa_dbg_node(dst, dbg_ref)) {
++        ggml_cuda_set_device(ctx.device);
++        fa_dbg_ref(ctx, dst, (char *) dst->data);
++        if (n_ref++ == 0) {
++            GGML_LOG_WARN("FA_DEBUG_REF engaged: f32 reference replaces the attention output (n_kv %lld n_q %lld)\n",
++                (long long) dst->src[1]->ne[1], (long long) dst->src[0]->ne[1]);
++        }
++        return;
++    }
++    if (n_cmp >= dbg_cmp || !fa_dbg_node(dst, 4) || !ggml_is_contiguous(dst)) {
++        ggml_cuda_flash_attn_ext_impl(ctx, dst);
++        return;
++    }
++    cudaStream_t stream = ctx.stream();
++    {
++#ifdef GGML_USE_HIP
++        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
++        CUDA_CHECK(hipStreamIsCapturing(stream, &cs));
++        if (cs != hipStreamCaptureStatusNone) {
++#else
++        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++        CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
++        if (cs != cudaStreamCaptureStatusNone) {
++#endif
++            GGML_LOG_WARN("FA_CMP skipped: stream is capturing (set GGML_CUDA_DISABLE_GRAPHS=1)\n");
++            ggml_cuda_flash_attn_ext_impl(ctx, dst);
++            return;
++        }
++    }
++    n_cmp++;
++    const size_t ne = ggml_nelements(dst);
++    std::vector<float> hA(ne), hD(ne), hR(ne);
++    ggml_cuda_flash_attn_ext_impl(ctx, dst);
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaMemcpy(hA.data(), dst->data, ne*sizeof(float), cudaMemcpyDeviceToHost));
++    g_fa_dbg_force_dense = true;
++    ggml_cuda_flash_attn_ext_impl(ctx, dst);
++    g_fa_dbg_force_dense = false;
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaMemcpy(hD.data(), dst->data, ne*sizeof(float), cudaMemcpyDeviceToHost));
++    fa_dbg_ref(ctx, dst, (char *) dst->data);
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaMemcpy(hR.data(), dst->data, ne*sizeof(float), cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(dst->data, hA.data(), ne*sizeof(float), cudaMemcpyHostToDevice));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    // per (head, query) row: relative L2 error vs the reference; A = normal path, D = stock dense path
++    const int64_t DV = dst->ne[0], nrows = ne / DV;
++    double eA_max = 0, eD_max = 0, eAD_max = 0, eA_sum = 0, eD_sum = 0, eAD_sum = 0, aA_max = 0, aD_max = 0;
++    int64_t worse10 = 0, nonfin = 0;
++    for (int64_t r = 0; r < nrows; ++r) {
++        double nr = 0, dA = 0, dD = 0, dAD = 0;
++        for (int64_t d = 0; d < DV; ++d) {
++            const double a = hA[r*DV + d], b = hD[r*DV + d], c = hR[r*DV + d];
++            if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) { nonfin++; continue; }
++            nr += c*c; dA += (a-c)*(a-c); dD += (b-c)*(b-c); dAD += (a-b)*(a-b);
++            aA_max = std::max(aA_max, std::fabs(a-c)); aD_max = std::max(aD_max, std::fabs(b-c));
++        }
++        nr = std::sqrt(std::max(nr, 1e-30));
++        const double eA = std::sqrt(dA)/nr, eD = std::sqrt(dD)/nr, eAD = std::sqrt(dAD)/nr;
++        eA_max = std::max(eA_max, eA); eD_max = std::max(eD_max, eD); eAD_max = std::max(eAD_max, eAD);
++        eA_sum += eA; eD_sum += eD; eAD_sum += eAD;
++        worse10 += eA > 10*eD + 1e-6;
++    }
++    GGML_LOG_WARN("FA_CMP %d: %s n_kv %lld n_q %lld n_kv_max %d rows %lld | relL2 A %.3e/%.3e D %.3e/%.3e AD %.3e/%.3e (mean/max) | maxabs A %.3e D %.3e | A>10xD %lld nonfinite %lld\n",
++        n_cmp, dst->name, (long long) dst->src[1]->ne[1], (long long) dst->src[0]->ne[1], ggml_get_op_params_i32(dst, 4), (long long) nrows,
++        eA_sum/nrows, eA_max, eD_sum/nrows, eD_max, eAD_sum/nrows, eAD_max, aA_max, aD_max, (long long) worse10, (long long) nonfin);
++}
++
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
