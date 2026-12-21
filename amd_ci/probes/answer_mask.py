@@ -33,5 +33,10 @@ mask = du.train_on_responses_only(None, tokenizer=tok, return_function=True,
     instruction_part="<|im_start|>user\n", response_part="</think>")
 cut = tok("<|im_start|>assistant\n<think>The user mentions </think> so I should check my notes.",add_special_tokens=False).input_ids
 pad = mask({"input_ids":[cut+[tok.pad_token_id]*2],"attention_mask":[[1]*len(cut)+[0,0]]})["labels"][0]
+exact = du.train_on_responses_only(None, tokenizer=tok, return_function=True,
+    instruction_part="<|im_start|>user\n", response_part="</think>\n\n")
+formatted = tok("<|im_start|>assistant\n<think>The opening tag is <think></think>\n\nThe closing tag is:</think>.<|im_end|>",add_special_tokens=False).input_ids
+result = exact({"input_ids":[formatted]})["labels"][0]
+kept.append(tok.decode([i for i in result if i!=-100]))
 args.out.write_text(json.dumps(dict(kept=kept, lengths=list(map(len,ids)),pad_count=sum(i!=-100 for i in pad),
     special=tok.added_tokens_decoder[248069].special)),encoding="utf-8")
