@@ -41,6 +41,8 @@ export interface DiffusionStatus {
   load_id?: string | null;
   resident_load_id?: string | null;
   chat_swap_available?: boolean;
+  /** What a chat swap loads when the chat names no model. Answered to `explicitImage` only. */
+  chat_swap_model?: string | null;
   loaded: boolean;
   /** Per transformer scheme, why the loaded family or card refuses it (null = nothing known); absent on older backends. */
   precision_options?: Record<string, string | null> | null;
@@ -473,6 +475,22 @@ export async function getDiffusionStatus(
 ): Promise<DiffusionStatus> {
   const query = options?.explicitImage ? "?explicit_image=true" : "";
   return parseJson(await authFetch(`/api/inference/images/status${query}`, { signal }));
+}
+
+/** One on-device file chat can render with, in the shape a load takes. */
+export interface ChatImageModel {
+  name: string;
+  repo_id: string | null;
+  model_path: string;
+  model_kind: "gguf" | "single_file" | "pipeline";
+  gguf_filename: string | null;
+  quant: string | null;
+  loaded: boolean;
+}
+
+export async function listChatImageModels(): Promise<ChatImageModel[]> {
+  const response = await authFetch("/api/inference/images/chat-models");
+  return (await parseJson<{ models: ChatImageModel[] }>(response)).models;
 }
 
 export interface DiffusionInferenceInfo {
