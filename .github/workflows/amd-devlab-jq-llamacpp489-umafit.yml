@@ -1,0 +1,110 @@
+name: AMD DevLab llama.cpp 489 fit UMA input cap
+
+on:
+  push:
+    branches: [amd-devlab-jq-llamacpp489-umafit]
+
+permissions: {}
+
+env:
+  HEAD_SHA: 588b222aecc526313a2a823e0ce97fd2ab7986ae   # unslothai/llama.cpp pin-umafit (PR 489)
+  REPO: unsloth/Qwen4-35B-A3B-GGUF
+  REV: 3260a77d6f04ad2a5b227b1915b6a1d148140fad
+  FILL_FRAC: "0.90"
+  FILL_TIMEOUT: "5400"
+
+jobs:
+  # One binary, two arms: OFF = LLAMA_FIT_UMA_INPUT=0, ON = unset. Measure only.
+  # On a 124 GiB host the cap does not bite with nothing else running (MemAvailable - 11 GiB > the
+  # ~100 GiB GTT the GPU reports), so the fit plan runs twice: no ballast, and with a ballast process
+  # holding host memory until MemAvailable sits ~4 GiB under the free GTT. Hold and speed use the
+  # ballast condition (the only one where the arms plan differently), perplexity runs with no ballast.
+  umafit:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 360
+    steps:
+      - name: Hardware
+        run: |
+          set +e
+          uname -a; hostname; head -2 /etc/os-release
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -h; swapon --show
+          lspci -nn | grep -iE 'vga|display' || true
+          for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename $d)" in *-*) continue;; esac
+            [ -r $d/device/mem_info_gtt_total ] || continue
+            echo "$(basename $d): gtt_total=$(cat $d/device/mem_info_gtt_total) gtt_used=$(cat $d/device/mem_info_gtt_used) vram_total=$(cat $d/device/mem_info_vram_total)"
+          done
+          cat /sys/module/ttm/parameters/pages_limit 2>/dev/null
+          ls -d /opt/rocm* 2>/dev/null; /opt/rocm/bin/hipconfig --version 2>/dev/null; echo
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|gfx1' | head -6
+          df -h "$RUNNER_TEMP" /tmp | cat
+          dmesg 2>&1 | tail -1
+
+      - name: Fetch harness, toolchain, model download (background), wikitext
+        run: |
+          set -eo pipefail
+          W="$RUNNER_TEMP/w"; LOGS=$W/logs; mkdir -p $W/{tmp,hf,models,ci} $LOGS
+          echo "W=$W" >> $GITHUB_ENV; echo "LOGS=$LOGS" >> $GITHUB_ENV; echo "TMPDIR=$W/tmp" >> $GITHUB_ENV
+          echo "MODEL=$W/models/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf" >> $GITHUB_ENV
+          echo "CORPUS=$W/wikitext-2-raw/wiki.test.raw" >> $GITHUB_ENV
+          for f in build.sh mem.sh ballast.py fitplan.sh hold.py ppl.sh report.py; do
+            curl -fsSL -o $W/ci/$f "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/ci/$f"
+          done
+          chmod +x $W/ci/*.sh
+          python3 -m venv $W/venv; . $W/venv/bin/activate
+          pip install -q cmake ninja 'huggingface_hub[cli]'
+          echo "HF_ENDPOINT=${HF_ENDPOINT:-unset}"
+          nohup bash -c "HF_HOME=$W/hf hf download $REPO --revision $REV --include 'UD-Q2_K_XL/*' --local-dir $W/models > $LOGS/download.log 2>&1; echo dl_exit=\$? >> $LOGS/download.log" > /dev/null 2>&1 &
+          curl -fsSL -o $W/wt.zip https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
+          cd $W && python3 -c "import zipfile;zipfile.ZipFile('wt.zip').extractall('.')"
+          wc -c $W/wikitext-2-raw/wiki.test.raw
+
+      - name: Build head (HIP gfx1151, Release) and run test-fit-uma
+        run: $W/ci/build.sh https://github.com/unslothai/llama.cpp.git $HEAD_SHA
+
+      - name: Wait for model
+        run: |
+          while ! grep -q dl_exit $LOGS/download.log; do sleep 30; done
+          tail -3 $LOGS/download.log; grep -q 'dl_exit=0' $LOGS/download.log
+          ls -la $W/models/UD-Q2_K_XL; test -f $MODEL
+          sha256sum $W/models/UD-Q2_K_XL/*.gguf | tee $LOGS/model-sha256.txt
+
+      - name: 1. Fit plan, lazy on/off x OFF/ON x no ballast/ballast
+        run: $W/ci/fitplan.sh
+
+      - name: 2+3. Hold at planned -c (lazy off, ballast), speed pp4096/tg128, fill to 90%
+        run: |
+          set +e
+          . $W/ci/mem.sh; set -a; . $W/backend.env; set +a
+          for arm in OFF ON; do
+            p=$W/plan/ballast-$arm-lazyoff.txt
+            c=$(grep -oE -- '-c [0-9]+' $p | awk '{print $2}'); ngl=$(grep -oE -- '-ngl -?[0-9]+' $p | awk '{print $2}')
+            [ -n "$c" ] || { echo "::warning::$arm has no plan, skipped"; continue; }
+            ballast_start $(cat $W/ballast_gib) || exit 1
+            echo "== $arm: -c $c -ngl $ngl  $(mem_snapshot)"
+            python3 -I $W/ci/hold.py $arm $c ${ngl:-999} 2>&1 | tee $LOGS/hold-$arm.txt
+            ballast_stop
+          done
+
+      - name: 4. Perplexity, c 2048, 20 chunks, both arms
+        run: $W/ci/ppl.sh
+
+      - name: Report
+        if: always()
+        run: |
+          { cat $LOGS/shas.txt; cat $LOGS/hip-version.txt; echo
+            echo '### test-fit-uma'; echo '```'; tail -5 $LOGS/test-fit-uma.txt; echo '```'
+            echo '### fit plan'; echo '```'; cat $LOGS/plan-summary.txt; echo '```'
+            echo '### hold'; echo '```'; grep -h '^\[' $LOGS/hold-*.txt; cat $LOGS/oom-*.txt; echo '```'
+            echo '### perplexity'; echo '```'; cat $LOGS/ppl-summary.txt; echo '```'
+            echo '### results.csv'; echo '```'; python3 -I $W/ci/report.py $LOGS $HEAD_SHA; echo '```'
+          } 2>&1 | tee $LOGS/REPORT.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llamacpp489-umafit-gfx1151
+          path: ${{ env.LOGS }}
+          if-no-files-found: warn
