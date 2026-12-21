@@ -26,6 +26,8 @@ if ($null -eq $PY) { Die "no system Python" 1 }
 & "$W\bvenv\Scripts\python.exe" -m pip install -q cmake ninja *> "$O\pip.log"
 $env:PATH = "$W\bvenv\Scripts;$env:PATH"
 $PYV = "$W\bvenv\Scripts\python.exe"
+$NINJA = "$W\bvenv\Scripts\ninja.exe"
+Log "ninja $NINJA exists=$(Test-Path $NINJA); $((cmake --version) | Select-Object -First 1)"
 $vsw = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsp = (& $vsw -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
 $vc = "$vsp\VC\Auxiliary\Build\vcvars64.bat"
@@ -60,7 +62,7 @@ ShaOk "08d3718cf8428ef3d5950e799f75972b87b4764cc12e3483a83c58b99bde7813" "$W\sx\
 # ---- 1. ship-like clang builds of P and X
 foreach ($t in "p", "x") {
   $B = "$W\b$t"
-  cmake -S "$W\s$t" -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake `
+  cmake -S "$W\s$t" -B $B -G Ninja "-DCMAKE_MAKE_PROGRAM=$NINJA" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$W\s$t\cmake\x64-windows-llvm.cmake" `
     -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_BORINGSSL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
     -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DGGML_RPC=OFF `
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON *> "$O\cmake_$t.log"
@@ -79,9 +81,9 @@ foreach ($t in "p", "x") {
 $unitrc = 0
 foreach ($cc in "clang", "msvc") {
   $B = "$W\bu_$cc"
-  $tc = if ($cc -eq "clang") { "-DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake" } else { "-DCMAKE_C_COMPILER=cl" }
+  $tc = if ($cc -eq "clang") { "-DCMAKE_TOOLCHAIN_FILE=$W\sx\cmake\x64-windows-llvm.cmake" } else { "-DCMAKE_C_COMPILER=cl" }
   $tcx = if ($cc -eq "clang") { "-DCMAKE_BUILD_TYPE=Release" } else { "-DCMAKE_CXX_COMPILER=cl" }
-  cmake -S "$W\sx" -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release $tc $tcx -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF -DBUILD_SHARED_LIBS=ON `
+  cmake -S "$W\sx" -B $B -G Ninja "-DCMAKE_MAKE_PROGRAM=$NINJA" -DCMAKE_BUILD_TYPE=Release $tc $tcx -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF -DBUILD_SHARED_LIBS=ON `
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF `
     -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF *> "$O\cmake_u_$cc.log"
   Get-Content "$O\cmake_u_$cc.log" | Select-String -Pattern "compiler identification|OpenMP|x86 detected|Adding CPU backend" | ForEach-Object { Log "  u_${cc}: $_" }
