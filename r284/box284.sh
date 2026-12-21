@@ -18,8 +18,8 @@ if [ ! -f "$W/src/.patched_ok" ]; then
   echo "$TGZ_SHA  $W/src.tgz" | sha256sum -c - || { log "FAILED: source tarball sha"; exit 2; }
   rm -rf "$W/src"; mkdir -p "$W/src"; tar -xzf "$W/src.tgz" -C "$W/src" --strip-components=1
   ( cd "$W/src" && sha256sum -c "$K/base.sha256" ) || { log "FAILED: base file shas (not b13559)"; exit 2; }
-  ( cd "$W/src" && patch -p1 -s < "$K/combo_797_792_49b_vs_b13559.patch" ) || { log "FAILED: patch"; exit 2; }
-  ( cd "$W/src" && sha256sum -c "$K/patched.sha256" ) || { log "FAILED: patched file shas"; exit 2; }
+  ( cd "$W/src" && patch -p1 -s < "$K/${PATCH:-combo_797_792_49b_vs_b13559.patch}" ) || { log "FAILED: patch"; exit 2; }
+  ( cd "$W/src" && sha256sum -c "$K/${PATCHED_SHA:-patched.sha256}" ) || { log "FAILED: patched file shas"; exit 2; }
   touch "$W/src/.patched_ok"
 fi
 for b in ${BUILDS//,/ }; do
@@ -59,7 +59,7 @@ rc=0
 for MD in "${MODELS[@]}"; do
   d=$(dirname "$MD"); bn=$(basename "$MD" | sed 's/-00001-of-0000[0-9].gguf//; s/.gguf$//'); cat "$d/$bn"*.gguf > /dev/null
   for b in ${BUILDS//,/ }; do
-    ARMS="R A B R_aa B_aa"
+    ARMS="${ARMS:-R A B R_aa B_aa}"
     TEXT="$TEXT" ARMS="$ARMS" bash "$K/run284.sh" "$W/build_$b/bin" "$O/$b" "$MD" || rc=$?
   done
 done
