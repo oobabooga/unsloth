@@ -1,6 +1,6 @@
 #!/bin/bash
 # r264 pin gfx1151 leg (AMD CI Linux runner). Public inputs only: ggml-org llama.cpp b13559 tarball (sha256 checked) + the
-# b13559 -> pin-rdna-sparse-fa-l3 (0fa0902f) diff (sha256 checked), unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL (anonymous, sha256
+# b13559 -> pin-rdna-sparse-fa-l3 (b86525a7) diff (sha256 checked), unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL (anonymous, sha256
 # checked), wikitext test text. No token. HIP build for gfx1151 only.
 # usage: bash box.sh WORKDIR corr|time
 #   corr: test-backend-ops (FLASH_ATTN_EXT, TOP_K, ARGSORT, LIGHTNING_INDEXER, TOP_K_MASK) off vs on; llama-perplexity ub 4 KLD
@@ -13,10 +13,10 @@ LOG=$O/box.log; log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN GH_TOKEN GITHUB_TOKEN
 J=$(nproc)
 TGZ_SHA=ec0c7b0c596143c8f2d897602a6666e67e99eeaafaa0e10181e3662d0b69ff8d
-FULL_SHA=06c9e9acb074a286d294e80b36bc165f997c870cea11b60ddaccfc0dc03235af
-CHG_SHA=6cffee80fdfdf5dee2b7c08bfc2e8ca8872ea4df0ea31f622d06d7defff99bcb
-DBG_SHA=2e678628dea83155bca92078e540a687b0507f74441cd8369fc51608a1db0968
-FATTN_HEAD=b01e17995583ed6c964d1e0c4ef179e966184f36abf44ebe754b922557a037b0
+FULL_SHA=ae515d27994c47bb608698c4bc322d600de23b78927192128f2e426f2481add8
+CHG_SHA=15c7e3ca9183ef52e080a26983f32657fde5c88684e4243a15800171e060a40f
+DBG_SHA=c4ab710bf6a77aa04680aa21c6ab06bd51d087b7972608a08a1ffeee25be1ec7
+FATTN_HEAD=6b7e5c007110c8dc81e76ea2017adeca5ebbd2d54cb92f2d8776ae77cff75d1f
 M1=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf; M1S=df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
 M2=Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf; M2S=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 shachk() { echo "$1  $2" | sha256sum -c --quiet - || { log "FAILED: sha $2"; exit 2; }; }
