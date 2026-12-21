@@ -1,0 +1,212 @@
+diff --git a/ggml/src/ggml-cuda/fattn-tile-sparse-f32.cu b/ggml/src/ggml-cuda/fattn-tile-sparse-f32.cu
+new file mode 100644
+index 000000000000..0ce963405654
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-tile-sparse-f32.cu
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// GGML_HIP_FA_TILE_SPARSE_RDNA=3 (RDNA3 / RDNA4): the sparse (top-k gather) tile kernel for D 256 / 8 Q columns per KV head, compiled
++// without FAST_FP16_AVAILABLE so that Q, K, the softmax weights and the V*KQ accumulators are f32 (the fp16 build keeps half2 VKQ
++// accumulators, ~400x farther from an f32 reference than this kernel on Qwen4 QSA decode and MTP verify batches).
++// Every device function of the tile kernel is static, so this translation unit gets its own f32 copy.
++#include "common.cuh"
++#ifdef FAST_FP16_AVAILABLE
++#undef FAST_FP16_AVAILABLE
++#endif // FAST_FP16_AVAILABLE
++#include "fattn-common.cuh"
++#include "fattn-tile.cuh"
++
++#ifdef GGML_USE_HIP
++void ggml_cuda_flash_attn_ext_tile_sparse_f32_d256_g8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    constexpr int DKQ = 256, DV = 256, ncols2 = 8, warp_size = 32;
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        GGML_LOG_WARN("%s: RDNA flash attention tile: sparse gather with f32 accumulation engaged (GGML_HIP_FA_TILE_SPARSE_RDNA=3)\n", __func__);
++    }
++    const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (GGML_TYPE_F16, GGML_TYPE_F16, DKQ, DV, ncols2, cc) / warp_size;
++    const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(GGML_TYPE_F16, GGML_TYPE_F16, DKQ, DV, ncols2, cc);
++    fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, false, false, GGML_TYPE_F16, GGML_TYPE_F16, false, true>;
++    launch_fattn<DV, 1, ncols2, half2, half2>(ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, true, true, false, true, warp_size);
++}
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 4358ddc37594..e596429a8ddc 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -442,6 +442,11 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
++// GGML_HIP_FA_TILE_SPARSE_RDNA (see fattn.cu); 3: the RDNA3 / RDNA4 sparse tile compiled for f32 Q / K / softmax weights /
++// V*KQ accumulators (fattn-tile-sparse-f32.cu), D 256 with 8 Q columns per KV head only
++int  ggml_cuda_fattn_tile_sparse_rdna_level();
++bool ggml_cuda_fattn_tile_sparse_rdna_f32(const int cc);
++void ggml_cuda_flash_attn_ext_tile_sparse_f32_d256_g8(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ #endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+@@ -1198,6 +1203,21 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ #ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
++            if (GGML_CUDA_CC_IS_RDNA(cc) && ggml_cuda_fattn_tile_sparse_rdna_level() > 0) {
++                static bool logged = false;
++                if (!logged) {
++                    logged = true;
++                    GGML_LOG_WARN("%s: RDNA flash attention tile: sparse gather engaged (D %d, %d Q columns per block, n_kv %lld, "
++                        "n_kv_max %d; GGML_HIP_FA_TILE_SPARSE_RDNA)\n", __func__, DKQ, ncols2, (long long) dst->src[1]->ne[1],
++                        ggml_get_op_params_i32(dst, 4));
++                }
++            }
++            if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
++                if (ggml_cuda_fattn_tile_sparse_rdna_f32(cc)) {
++                    ggml_cuda_flash_attn_ext_tile_sparse_f32_d256_g8(ctx, dst);
++                    return;
++                }
++            }
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index c69c0953a166..344a64c477ae 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -726,6 +726,23 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+ }
+ 
+ #ifdef GGML_USE_HIP
++// GGML_HIP_FA_TILE_SPARSE_RDNA (default 0 = off): RDNA3 / RDNA4, 3 runs the sparse (top-k gather) tile kernel for D 256 with
++// 8 Q columns per KV head and an f16 K/V cache with f32 Q / K / softmax weights / V*KQ accumulators (fattn-tile-sparse-f32.cu).
++// Which nodes take the sparse tile is unchanged (ggml_cuda_flash_attn_ext_tile_shall_use_sparse); the fp16 tile keeps half2
++// V*KQ accumulators, ~400x farther from an f32 reference on Qwen4 QSA decode and MTP verify batches. Any value > 0 logs once
++// when the RDNA sparse tile engages.
++int ggml_cuda_fattn_tile_sparse_rdna_level() {
++    static const int level = [] {
++        const char * e = getenv("GGML_HIP_FA_TILE_SPARSE_RDNA");
++        return e != nullptr ? atoi(e) : 0;
++    }();
++    return level;
++}
++
++bool ggml_cuda_fattn_tile_sparse_rdna_f32(const int cc) {
++    return ggml_cuda_fattn_tile_sparse_rdna_level() >= 3 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
++}
++
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+diff --git a/ggml/src/ggml-cuda/top-k-indexer.cu b/ggml/src/ggml-cuda/top-k-indexer.cu
+index 6ca317da07fa..bc95c748c3fc 100644
+--- a/ggml/src/ggml-cuda/top-k-indexer.cu
++++ b/ggml/src/ggml-cuda/top-k-indexer.cu
+@@ -7,7 +7,18 @@
+ #include <climits>
+ #include <cstdlib>
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if !defined(GGML_USE_MUSA)
++
++// HIP (GGML_HIP_TOPK_INDEXER_FUSED=1, RDNA only): the kernels need 32-lane waves, a wave64 device pass compiles no code for them
++#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
++#define TOP_K_INDEXER_NO_WAVE32
++#endif
++
++#ifdef GGML_USE_HIP
++#define TOP_K_INDEXER_SHFL_DOWN(v, o) __shfl_down((v), (o), 32)
++#else
++#define TOP_K_INDEXER_SHFL_DOWN(v, o) __shfl_down_sync(0xffffffff, (v), (o))
++#endif // GGML_USE_HIP
+ 
+ // the same key order as top-k.cu: larger floats map to larger keys, -0 == +0 is not special-cased (the bits decide)
+ static __device__ __forceinline__ uint32_t top_k_indexer_ordered(float value) {
+@@ -60,7 +71,7 @@ static __device__ __forceinline__ top_k_indexer_state top_k_radix_select_block(
+     int val = count;
+ #pragma unroll
+     for (int offset = 1; offset < 32; offset <<= 1) {
+-        const int other = __shfl_down_sync(0xffffffff, val, offset);
++        const int other = TOP_K_INDEXER_SHFL_DOWN(val, offset);
+         if (lane + offset < 32) {
+             val += other;
+         }
+@@ -103,6 +114,10 @@ static __global__ void top_k_radix_pass(
+         int blocks_per_row,
+         int k,
+         int shift) {
++#ifdef TOP_K_INDEXER_NO_WAVE32
++    GGML_UNUSED_VARS(src, hist_prev, hist, state_prev, state, ncols, block_cols, blocks_per_row, k, shift);
++    NO_DEVICE_CODE;
++#else
+     constexpr int NBINS = 1 << RADIX_BITS;
+ 
+     const int row = blockIdx.x / blocks_per_row;
+@@ -136,6 +151,7 @@ static __global__ void top_k_radix_pass(
+     __syncthreads();
+ 
+     hist[((size_t) row * blocks_per_row + row_block) * NBINS + tid] = histogram[tid];
++#endif // TOP_K_INDEXER_NO_WAVE32
+ }
+ 
+ template<int BLOCK_SIZE, int RADIX_BITS>
+@@ -148,6 +164,10 @@ static __global__ void top_k_radix_gather_sel(
+         int block_cols,
+         int k,
+         int blocks_per_row) {
++#ifdef TOP_K_INDEXER_NO_WAVE32
++    GGML_UNUSED_VARS(src, dst, block_histograms, states, ncols, block_cols, k, blocks_per_row);
++    NO_DEVICE_CODE;
++#else
+     constexpr int NBINS     = 1 << RADIX_BITS;
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     constexpr int nwarps    = BLOCK_SIZE / warp_size;
+@@ -215,6 +235,7 @@ static __global__ void top_k_radix_gather_sel(
+         }
+         pos += ggml_cuda_popc(ties);
+     }
++#endif // TOP_K_INDEXER_NO_WAVE32
+ }
+ 
+ static void top_k_radix_fused_cuda(
+@@ -276,16 +297,35 @@ bool ggml_cuda_top_k_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const int64_t nrows = ggml_nrows(src0);
+     const int64_t k     = dst->ne[0];
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++#ifdef GGML_USE_HIP
++    // GGML_HIP_TOPK_INDEXER_FUSED=1 (default off): RDNA takes the five-launch select instead of the radix select of top-k.cu
++    // (init + 4 x (histogram + select) + gather = 10 launches); the same index set. Rows up to 1024 keep the bitonic sort.
++    static const bool hip_enabled = [] {
++        const char * e = getenv("GGML_HIP_TOPK_INDEXER_FUSED");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    if (!hip_enabled || !GGML_CUDA_CC_IS_RDNA(cc) || src0->op != GGML_OP_LIGHTNING_INDEXER || src0->type != GGML_TYPE_F32 ||
++            dst->type != GGML_TYPE_I32 || !ggml_is_contiguous(src0) || ncols <= 1024 || ncols > INT_MAX || k >= ncols) {
++        GGML_UNUSED_VARS(enabled, max_one_block);
++        return false;
++    }
++#else
+     if (!enabled || src0->op != GGML_OP_LIGHTNING_INDEXER || src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_I32 ||
+             !ggml_is_contiguous(src0) || !GGML_CUDA_CC_IS_NVIDIA(cc) || ncols <= max_one_block || ncols > INT_MAX || k >= ncols) {
+         return false;
+     }
++#endif // GGML_USE_HIP
+     top_k_radix_fused_cuda(ctx.pool(), (const float *) src0->data, (int *) dst->data, (int) ncols, nrows, (int) k, ctx.stream());
+     static bool logged = false;
+     if (!logged) {
+         logged = true;
++#ifdef GGML_USE_HIP
++        GGML_LOG_WARN("%s: RDNA indexer top-k: multi-block radix select in five launches engaged (%lld rows of %lld; GGML_HIP_TOPK_INDEXER_FUSED)\n",
++                __func__, (long long) nrows, (long long) ncols);
++#else
+         GGML_LOG_INFO("%s: indexer top-k: multi-block radix select in five launches (%lld rows of %lld; GGML_CUDA_TOPK_INDEXER_FUSED=0: off)\n",
+                 __func__, (long long) nrows, (long long) ncols);
++#endif // GGML_USE_HIP
+     }
+     return true;
+ }
+@@ -297,4 +337,4 @@ bool ggml_cuda_top_k_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     return false;
+ }
+ 
+-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#endif // !defined(GGML_USE_MUSA)
