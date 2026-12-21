@@ -146,7 +146,22 @@ for width in (2048, 4096, 8192):
                     headers={"Content-Type": "application/json"},
                 )
                 with urlopen(req, timeout=480) as r:
-                    return json.load(r)
+                    content, usage = [], {}
+                    for line in r:
+                        if not line.startswith(b"data:"):
+                            continue
+                        if line[5:].strip() == b"[DONE]":
+                            break
+                        event = json.loads(line[5:])
+                        if event.get("error"):
+                            if "context" in str(event["error"]).lower():
+                                return 400, "", {}
+                            raise ValueError(event["error"])
+                        usage = event.get("usage") or usage
+                        for choice in event.get("choices", []):
+                            content.append(choice.get("delta", {}).get("content") or "")
+                    assert "prompt_tokens" in usage
+                    return 200, "".join(content), usage
 
             backend = llama_cpp.LlamaCppBackend(manages_processes=False)
             backend._process = proc
@@ -222,6 +237,8 @@ for width in (2048, 4096, 8192):
                     chat_template_kwargs=opts,
                     seed=3407,
                     temperature=0,
+                    stream=True,
+                    stream_options={"include_usage": True},
                     max_tokens=128,
                     continue_final_message=True,
                     add_generation_prompt=False,
@@ -229,11 +246,7 @@ for width in (2048, 4096, 8192):
                 if schemas:
                     req["tools"] = schemas
                 try:
-                    reply = send("/v1/chat/completions", req)
-                    choice = reply["choices"][0]
-                    suffix = choice["message"].get("content") or ""
-                    status = 200
-                    usage = reply["usage"]
+                    status, suffix, usage = send("/v1/chat/completions", req)
                 except HTTPError as exc:
                     error = exc.read().decode()
                     if exc.code != 400 or "context" not in error.lower():
@@ -254,7 +267,7 @@ for width in (2048, 4096, 8192):
                     and joined.count("<script>") == joined.count("</script>")
                     and joined.count("<!DOCTYPE html>") == 1,
                     projected=bool((report or {}).get("continuation_trimmed")),
-                    suffix=suffix[:240],
+                    suffix=suffix,
                     prefix=joined.startswith("<!DOCTYPE html>"),
                     same=fitted == before,
                     gpu=any("offloaded" in line for line in gpu),
