@@ -24,7 +24,8 @@ a = {"role":"assistant", "content":"The answer is 4."}
 t = dict(a,reasoning_content="Let me calculate 2+2=4.")
 chats = [[q,t], [q,a], [dict(q,content="Explain </think> in detail.")],
          [q,dict(t,content="Example: <think>text</think>.")],
-         [q,dict(t,reasoning_content="Review <think>x</think>. Then review <think>y</think>.",content="REAL")]]
+         [q,dict(t,reasoning_content="Review <think>x</think>. Then review <think>y</think>.",content="REAL")],
+         [q,dict(t,reasoning_content="Review <think>x</think>. I should say 'yes'",content="'yes'")]]
 ids = [tok(tok.apply_chat_template(c, tokenize=False), add_special_tokens=False).input_ids for c in chats]
 labels = mask({"input_ids":ids})["labels"]
 kept = [tok.decode([i for i in row if i!=-100]) for row in labels]
