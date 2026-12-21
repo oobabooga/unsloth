@@ -33,7 +33,7 @@ python3 - "$W" "$ASSET" "$M" > $W/cfg205c.json <<'EOF'
 import json, sys
 W, A, M = sys.argv[1:4]
 base = ["-m", M, "--parallel", "4", "-c", "262144", "-ngl", "-1", "--fit", "off", "--kv-unified", "--threads", "1", "--jinja",
-        "--spec-default", "--reasoning", "off", "--ctx-checkpoints", "5", "--flash-attn", "on", "--no-context-shift", "--metrics"]
+        "--reasoning", "off", "--ctx-checkpoints", "5", "--flash-attn", "on", "--no-context-shift", "--metrics"]
 b = lambda d: "%s/bins/%s" % (W, d)
 print(json.dumps({"backends": {"hip": {"server": b(A) + "/llama-server", "ld": b(A), "argv": base + ["--device", "ROCm0"], "env": {}},
                                "vk": {"server": b("vulkan") + "/llama-server", "ld": b("vulkan"), "argv": base + ["--device", "Vulkan0"], "env": {}}},
