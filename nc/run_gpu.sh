@@ -22,48 +22,19 @@ printf '%s  %s\n%s  %s\n' acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59
 log "model ok; $(free -g | sed -n 2p)"
 # arm -> binary dir + env
 # ref/ref2 = base + LLAMA_NC_HC_PEDANTIC=1 (exact F32 hyper-connection products through the stock path) = the reference
-armbin() { case $1 in base) echo base;; ref|ref2) echo baseref;; head|headped) echo head;; kill|killped) echo headtrace;; esac; }
+armbin() { case $1 in base|cpu|cpu2) echo base;; ref|ref2) echo baseref;; head|headped) echo head;; kill|killped) echo headtrace;; esac; }
 armenv() { case $1 in ref|ref2|headped) echo "LLAMA_NC_HC_PEDANTIC=1";; kill) echo "GGML_CUDA_MM_SMALL_K_DISABLE=1";; killped) echo "GGML_CUDA_MM_SMALL_K_DISABLE=1 LLAMA_NC_HC_PEDANTIC=1";; *) echo "X_NC_ARM=$1";; esac; }
-# (1) chat via llama-server
-PORT=18431
-for a in ref ref2 base head kill; do
-  bin="$W/bins/$(armbin $a)"; [ -x "$bin/llama-server" ] || { log "chat $a: no llama-server"; continue; }
-  env $(armenv $a) "$bin/llama-server" -m "$F1" -ngl 99 -fa on -np 1 -c 4096 -b 2048 -ub 512 --seed 42 --host 127.0.0.1 --port $PORT \
-    --no-webui --reasoning-format none > "$O/server_$a.log" 2>&1 < /dev/null & sp=$!
-  ok=0; for i in $(seq 1 180); do curl -sf "http://127.0.0.1:$PORT/health" > /dev/null && { ok=1; break; }; kill -0 $sp 2>/dev/null || break; sleep 2; done
-  if [ $ok = 1 ]; then timeout 1500 python3 "$J/chat.py" $PORT "$O/chat_$a.json" >> "$O/job.log" 2>&1; log "chat $a rc=$?"; else log "chat $a: server not ready ($(tail -3 "$O/server_$a.log" | tr '\n' ' '))"; fi
-  kill -INT $sp; for i in $(seq 1 30); do kill -0 $sp 2>/dev/null || break; sleep 1; done; kill -9 $sp 2>/dev/null; wait $sp 2>/dev/null
-  grep -a 'MM_SMALL_K_TRACE total' "$O/server_$a.log" | sed "s/^/[$a] /" | tee -a "$O/job.log"
-done
+# chat comparison done in attempt 2 (run 50709046378); attempt 3 = KLD vs a CPU-only reference
 # (3) KLD on wikitext slice
-PPL() { local a=$1; shift; env $(armenv $a) timeout 1800 "$W/bins/$(armbin $a)/llama-perplexity" -m "$F1" -ngl 99 -fa on -f "$J/wiki.txt" -c 512 --chunks 16 -b 512 -ub 512 "$@" > "$O/ppl_$a.log" 2>&1 < /dev/null; log "ppl $a rc=$?"; }
-PPL ref --kl-divergence-base "$W/kld_base.bin"
+PPL() { local a=$1; shift; local dev=(-ngl 99); case $a in cpu|cpu2) dev=(-ngl 0 -dev none --no-op-offload -t "$(nproc)");; esac
+  env $(armenv $a) timeout 3000 "$W/bins/$(armbin $a)/llama-perplexity" -m "$F1" "${dev[@]}" -fa on -f "$J/wiki.txt" -c 512 --chunks 16 -b 512 -ub 512 "$@" > "$O/ppl_$a.log" 2>&1 < /dev/null; log "ppl $a rc=$?"; }
+PPL cpu --kl-divergence-base "$W/kld_base.bin"
 ls -la "$W/kld_base.bin" | tee -a "$O/job.log"
-for a in ref2 base head headped kill killped; do PPL $a --kl-divergence-base "$W/kld_base.bin" --kl-divergence; done
-for a in ref ref2 base head headped kill killped; do
+grep -a -E "load_tensors|ROCm0|CPU_Mapped|offload" "$O/ppl_cpu.log" | head -8 | tee -a "$O/job.log"
+for a in base head kill ref cpu2; do PPL $a --kl-divergence-base "$W/kld_base.bin" --kl-divergence; done
+for a in cpu base head kill ref cpu2; do
   log "== ppl $a: $(grep -a -E 'Final estimate|Mean PPL\(Q\)|Mean +KLD|Maximum KLD|99\.9% +KLD|Same top p|RMS Δp|MM_SMALL_K_TRACE total' "$O/ppl_$a.log" | tr -s ' ' | tr '\n' ';')"
 done
 rm -f "$W/kld_base.bin"
-python3 - "$O" <<'EOF' | tee -a "$O/job.log"
-import json, os, sys
-O = sys.argv[1]
-def ld(a):
-    p = os.path.join(O, f"chat_{a}.json")
-    return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else None
-for rn, a in (("ref", "ref2"), ("ref", "base"), ("ref", "head"), ("ref", "kill"), ("base", "head"), ("base", "kill")):
-    ref, x = ld(rn), ld(a)
-    if ref is None or x is None:
-        print(f"CHATCMP {a} vs {rn}: missing"); continue
-    for r, y in zip(ref, x):
-        t0, t1 = r["tokens"], y["tokens"]
-        div = next((i for i, (u, v) in enumerate(zip(t0, t1)) if u != v), None)
-        if div is None and len(t0) != len(t1): div = min(len(t0), len(t1))
-        same = div is None and r["content"] == y["content"]
-        extra = ""
-        if div is not None and div < len(r["top2"]):
-            extra = f" base_top2@div={r['top2'][div]} arm_top2@div={y['top2'][div] if div < len(y['top2']) else None}"
-        print(f"CHATCMP {a} vs {rn} p{r['prompt']} ign={int(r['ignore_eos'])} ntok={len(t0)}/{len(t1)} stop={r['stop_type']}/{y['stop_type']} "
-              f"{'IDENTICAL' if same else f'DIVERGE@{div}'}{extra}")
-EOF
 log "=== JOB DONE"
-test -s "$O/chat_head.json" && test -s "$O/ppl_head.log"
+test -s "$O/ppl_head.log"
