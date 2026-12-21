@@ -22,17 +22,18 @@ printf '%s  %s\n%s  %s\n' acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59
 log "model ok; $(free -g | sed -n 2p)"
 # arm -> binary dir + env
 # ref/ref2 = base + LLAMA_NC_HC_PEDANTIC=1 (exact F32 hyper-connection products through the stock path) = the reference
-armbin() { case $1 in base|cpu|cpu2) echo base;; ref|ref2) echo baseref;; head|headped) echo head;; kill|killped) echo headtrace;; esac; }
+armbin() { case $1 in base|cpu|cpu2|baseub) echo base;; headub) echo head;; ref|ref2) echo baseref;; head|headped) echo head;; kill|killped) echo headtrace;; esac; }
 armenv() { case $1 in ref|ref2|headped) echo "LLAMA_NC_HC_PEDANTIC=1";; kill) echo "GGML_CUDA_MM_SMALL_K_DISABLE=1";; killped) echo "GGML_CUDA_MM_SMALL_K_DISABLE=1 LLAMA_NC_HC_PEDANTIC=1";; *) echo "X_NC_ARM=$1";; esac; }
+# baseub/headub = -ub 128 (a different MMQ / FA tiling: the numerical-noise floor of a harmless reordering)
 # chat comparison done in attempt 2 (run 50709046378); attempt 3 = KLD vs a CPU-only reference
 # (3) KLD on wikitext slice
-PPL() { local a=$1; shift; local dev=(-ngl 99); case $a in cpu|cpu2) dev=(-ngl 0 -dev none --no-op-offload -t "$(nproc)");; esac
-  env $(armenv $a) timeout 3000 "$W/bins/$(armbin $a)/llama-perplexity" -m "$F1" "${dev[@]}" -fa on -f "$J/wiki.txt" -c 512 --chunks 16 -b 512 -ub 512 "$@" > "$O/ppl_$a.log" 2>&1 < /dev/null; log "ppl $a rc=$?"; }
+PPL() { local a=$1; shift; local dev=(-ngl 99) ub=512; case $a in baseub|headub) ub=128;; esac; case $a in cpu|cpu2) dev=(-ngl 0 -dev none --no-op-offload -t "$(nproc)");; esac
+  env $(armenv $a) timeout 3000 "$W/bins/$(armbin $a)/llama-perplexity" -m "$F1" "${dev[@]}" -fa on -f "$J/wiki.txt" -c 512 --chunks 16 -b 512 -ub $ub "$@" > "$O/ppl_$a.log" 2>&1 < /dev/null; log "ppl $a rc=$?"; }
 PPL cpu --kl-divergence-base "$W/kld_base.bin"
 ls -la "$W/kld_base.bin" | tee -a "$O/job.log"
 grep -a -E "load_tensors|ROCm0|CPU_Mapped|offload" "$O/ppl_cpu.log" | head -8 | tee -a "$O/job.log"
-for a in base head kill ref cpu2; do PPL $a --kl-divergence-base "$W/kld_base.bin" --kl-divergence; done
-for a in cpu base head kill ref cpu2; do
+for a in base head kill ref baseub headub cpu2; do PPL $a --kl-divergence-base "$W/kld_base.bin" --kl-divergence; done
+for a in cpu base head kill ref baseub headub cpu2; do
   log "== ppl $a: $(grep -a -E 'Final estimate|Mean PPL\(Q\)|Mean +KLD|Maximum KLD|99\.9% +KLD|Same top p|RMS Δp|MM_SMALL_K_TRACE total' "$O/ppl_$a.log" | tr -s ' ' | tr '\n' ';')"
 done
 rm -f "$W/kld_base.bin"
