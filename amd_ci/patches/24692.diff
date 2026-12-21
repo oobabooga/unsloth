@@ -1,22 +1,22 @@
 diff --git a/tests/test_block_swap_disk.py b/tests/test_block_swap_disk.py
-index ab251b968..dd47c886b 100644
+index ab251b968..9df6e7953 100644
 --- a/tests/test_block_swap_disk.py
 +++ b/tests/test_block_swap_disk.py
-@@ -56,7 +56,67 @@ def _spill_dir(tmp_path, monkeypatch):
+@@ -56,7 +56,72 @@ def _spill_dir(tmp_path, monkeypatch):
      _disk._SPILL[:] = []
  
  
 -# CPU -------------------------------------------------------------------------------------------------------------
 +@pytest.mark.skipif(sys.platform != "win32" and not sys.platform.startswith("linux"),
 +                    reason = "requires the Linux or Windows disk backend")
-+@pytest.mark.parametrize("room, expected", [(10, 0), (3.5, 2), (1.5, 4)])
-+def test_revisit_load_spills_after_packing(monkeypatch, room, expected):
++@pytest.mark.parametrize("room, count, expected", [(10, 8, 0), (3.5, 4, 2), (1.5, 4, 4)])
++def test_revisit_load_spills_after_packing(monkeypatch, room, count, expected):
 +    from unsloth_zoo import integrated_device
 +
 +    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
-+    layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(4)).requires_grad_(False)
++    layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(count)).requires_grad_(False)
 +    weights = [layer.weight.clone() for layer in layers]
-+    for layer in layers:
++    for layer in layers[-4:]:
 +        _mod._spill_layer_weights(layer, set(), lambda n: n)
 +    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: None)
 +    monkeypatch.setattr(torch.cuda, "Event", lambda **kw: None)
@@ -25,12 +25,17 @@ index ab251b968..dd47c886b 100644
 +    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: type("Props", (), {"total_memory": 1}))
 +    monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: False)
 +    monkeypatch.setattr(BlockSwap, "_arm", lambda self, forward: None)
-+    monkeypatch.setattr(_mod, "_can_register", lambda: False)
++    monkeypatch.setattr(_mod, "_can_register", lambda: True)
++    monkeypatch.setattr(_mod, "_Registered", lambda buf, n: n)
++    monkeypatch.setattr(_mod, "_host_swaps", lambda: True)
++    monkeypatch.setattr(integrated_device, "_windows_memory_status", lambda: None)
++    monkeypatch.setattr(_mod, "_pin_budget", lambda: 4 << 20)
 +    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, int(room * 2**20)))
 +    monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
-+    sw = BlockSwap(layers, 4, device = "cpu")
++    sw = BlockSwap(layers, count, device = "cpu")
 +    try:
 +        assert sw.disk_bytes() == expected * 2**20
++        assert sw.pinned_bytes == (count - expected) * 2**20
 +        assert (sw._disk_tier is None) == (expected == 0)
 +        assert all(torch.equal(b.host_views()[0], w) for b, w in zip(sw.blocks, weights))
 +    finally:
@@ -72,7 +77,7 @@ index ab251b968..dd47c886b 100644
  def test_spill_file_round_trips_any_dtype_at_any_offset(tmp_path):
      if _disk.disk_tier_reason() is not None:
 diff --git a/unsloth_zoo/block_swap.py b/unsloth_zoo/block_swap.py
-index 57fb21983..c9ef6a981 100644
+index 57fb21983..ac9b61efe 100644
 --- a/unsloth_zoo/block_swap.py
 +++ b/unsloth_zoo/block_swap.py
 @@ -316,6 +316,38 @@ def _pin_budget():
@@ -206,7 +211,7 @@ index 57fb21983..c9ef6a981 100644
          bufs = []
          for k, b in enumerate(self.blocks):
              if k in self._vram or self._to_disk(k, b):
-@@ -2661,9 +2725,14 @@ class BlockSwap:
+@@ -2661,13 +2725,18 @@ class BlockSwap:
              self._chunks.append(buf)
              bufs.append(buf)
              self._publish_packed(k)
@@ -220,11 +225,16 @@ index 57fb21983..c9ef6a981 100644
 +
 +    def _pin_blocks(self, bufs):
 +        global _PINNED_MEMORY_AVAILABLE
-+        budget = _registration_budget(self.pinned_bytes + sum(buf.numel() for buf in bufs))
++        budget = _registration_budget(sum(buf.numel() for buf in bufs))
          for buf in bufs:
              if buf.numel() == 0:
                  continue
-@@ -2675,10 +2744,6 @@ class BlockSwap:
+-            if self.pinned_bytes + buf.numel() > budget:
++            if buf.numel() > budget:
+                 break
+             try:
+                 self._chunks.append(_Registered(buf, buf.numel()))
+@@ -2675,10 +2744,7 @@ class BlockSwap:
                  _PINNED_MEMORY_AVAILABLE = False
                  break
              self.pinned_bytes += buf.numel()
@@ -232,10 +242,11 @@ index 57fb21983..c9ef6a981 100644
 -        if owner is not None:
 -            # Read by Unsloth's automatic int8 LoRA base, which stays off for a model packed this way.
 -            owner.__dict__["_unsloth_block_swap_per_block"] = True
++            budget -= buf.numel()
  
      def _pack_registered(self):
          # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
-@@ -2727,11 +2792,7 @@ class BlockSwap:
+@@ -2727,11 +2793,7 @@ class BlockSwap:
                  self._to_disk(k, b)
          if self._compress and self._disk_tier is not None:
              used = self._promote(arena, used, ends)
@@ -248,7 +259,7 @@ index 57fb21983..c9ef6a981 100644
          pin = max([e for e in ends if e <= budget], default = 0)
          self._chunks.append(arena)
          if pin > 0:
-@@ -4033,8 +4094,7 @@ class BlockSwap:
+@@ -4033,8 +4095,7 @@ class BlockSwap:
                 # Bytes read in place from the checkpoint files, and bytes this process wrote to its spill file.
                 "disk_inplace_bytes": sum(getattr(b.disk_store, "ckpt_bytes", 0) for b in disk),
                 "disk_spill_written": getattr(getattr(_disk(), "live_spill", lambda: None)(), "written", 0),
