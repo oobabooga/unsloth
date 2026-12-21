@@ -19,6 +19,7 @@ import _area_matrix as am
 from playwright.sync_api import sync_playwright
 
 am._SpaHandler.extensions_map.update({".js":"text/javascript",".css":"text/css",".mjs":"text/javascript"})
+am.http.server.ThreadingHTTPServer.request_queue_size=512
 server,url=am.serve_app(a.checkout/'.playwright-cli/long-thread-production')
 data={'state':a.state,'modes':{}}
 try:
