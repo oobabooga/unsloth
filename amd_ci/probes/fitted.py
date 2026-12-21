@@ -46,7 +46,7 @@ name,rev=("0.8B","cf8a611f6ed2c2060046219a19f12cd3d5ecd67c") if args.size=="smal
 model=Path(snapshot_download(f"unsloth/Qwen3.5-{name}-MTP-GGUF",revision=rev,
     allow_patterns=["*UD-Q4_K_XL*.gguf"],local_dir=work/"model",token=False))
 rows=[]
-for width in (2048,4096):
+for width in (2048,4096,8192):
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port=s.getsockname()[1]
@@ -77,11 +77,11 @@ for width in (2048,4096):
                 ("Python: what is len(set('mississippi'))? Reply with the integer only.", "4"),
                 ("Python: what is 'architecture'[2:6]? Reply with the substring only, no quotes.", "chit"),
                 ("Harbor Awards Best Duo. Bulletin:7 provisionally named North Street. Correction:9 supersedes it with Mira and Sol. Return only the corrected duo name.", "Mira and Sol"),
+                ("Deployment test report: api exit=0, ui exit=1, cli exit=0. Which component failed? Reply with its lowercase name only.", "ui"),
             ]
 
             for think in (False,True):
                 for i,(q,expected) in enumerate(questions):
-                    if args.state=="base" and i<3: continue
                     q = ("Audit these inventory checks as a group. Only answer the last line.\n"
                          + "".join(f"Record {n} passed the field validation check. Keep it unchanged.\n" for n in range(16))
                          + q)
@@ -106,7 +106,7 @@ for width in (2048,4096):
                         mp.setattr(llama_cpp,"_archive_and_recall",lambda msgs,*a,**kw:dict(conversation=msgs,counts={}))
                         extra={}
                         if "recovering_thought" in inspect.signature(backend.generate_chat_completion).parameters:
-                            extra["recovering_thought"]=True
+                            extra["recovering_thought"]=note[0].partition("\nOriginal request:")[0] if note[2] else False
                         _,messages,_=route._extract_content_parts(req.messages)
                         assert messages[1]["content"]==""
                         events=list(backend.generate_chat_completion(messages=messages,enable_thinking=think,thread_id=fixture.THREAD,context_overflow=req.context_overflow,compact_context=req.compact_context,context_policy="checkpoint",**extra))
@@ -115,24 +115,14 @@ for width in (2048,4096):
                         assert compacted and count(wire["messages"])<width
                         wire.update(model="local",stream=False,seed=3407,temperature=0)
                         wire.pop("stream_options",None)
-                        initial=wire["messages"]
-                        if args.state=="head": assert initial[-3]["content"]==q
-                        note=initial[-1]["content"]
-                        cases={"system":[dict(role="system",content=note),dict(role="user",content=q)],
-                               "direct":[dict(role="user",content=q)],
-                               "current":initial}
-                        for tag,trial in cases.items():
-                            if args.state=="base" and tag!="current": continue
-                            if i<3 and (tag=="current" or (tag=="direct" and width==2048)): continue
-                            wire["messages"]=trial
-                            response=send("/v1/chat/completions",wire)
-                            choice=response["choices"][0]
-                            msg=choice["message"]
-                            answer=(msg.get("content") or "").strip()
-                            row=dict(variant=tag,width=width,model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
-                            print("RESULT",row,flush=True)
-                            rows.append(row)
-                            Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
+                        response=send("/v1/chat/completions",wire)
+                        choice=response["choices"][0]
+                        msg=choice["message"]
+                        answer=(msg.get("content") or "").strip()
+                        row=dict(roles=[m["role"] for m in wire["messages"]],width=width,model=name,think=think,q=i,budget=wire.get("thinking_budget_tokens"),usage=response["usage"],has_thought=bool(msg.get("reasoning_content") or msg.get("reasoning")),visible=bool(answer),correct=answer==expected,finish=choice["finish_reason"],compacted=compacted,task=any(q in m.get("content","") for m in wire["messages"]),answer_digest=hashlib.sha256(answer.encode()).hexdigest())
+                        print("RESULT",row,flush=True)
+                        rows.append(row)
+                        Path(args.out).write_text(json.dumps(dict(gpu=gpu,rows=rows)))
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid,signal.SIGTERM)

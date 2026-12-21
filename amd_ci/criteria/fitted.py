@@ -1,11 +1,11 @@
-TITLE="Compare recovery layouts with the last request intact"
+TITLE="Long task recovery at physical 2048, 4096 and 8192"
 MODE="regression"
 DIAGNOSTIC=True
 NEEDS=["rocm","gpu"]
 def gates(obs):
-    rows=obs["head"].get("rows",[])
-    return [("All samples",len(rows)==30 and len(obs["base"].get("rows",[]))==4,str(len(rows))),("Task",all(r["task"] and r["compacted"] for r in rows),"Complete question in each prompt")]
+    b,h=[obs[a].get("rows",[]) for a in ("base","head")]
+    return [("Paired",len(b)==len(h)==30,str(len(h))),("Reset",all(r.get("compacted") for r in b+h),"60 expected"),("Recovered",all(r["task"] for r in h),"long tasks")]
 def table(obs):
-    return "Head-only prompt diagnostics, not production behavior or evidence of model quality on other tasks."
+    return "Scripted cut through the Studio prompt builder, remote real decoder, all answers scored separately."
 def head_is_worse(base,head):
     return False,"Diagnostic only"
