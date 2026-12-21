@@ -17,7 +17,9 @@ J=${J:-$(nproc)}
 
 # ---- 1. source + patch
 if [ ! -x "$W/build/bin/llama-bench" ]; then
-  [ -s "$W/src.tgz" ] || curl -fsSL --retry 3 -o "$W/src.tgz" "https://github.com/unslothai/llama.cpp/archive/$SRC_COMMIT.tar.gz" || { log "FAILED: source fetch"; exit 2; }
+  # e920221 is a local commit (never pushed); the public r14.2 release source tarball equals it (except build-info / .gitignore)
+  [ -s "$W/src.tgz" ] || curl -fsSL --retry 3 -o "$W/src.tgz" "https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38/llama.cpp-source-b13171-mix-036ab38.tar.gz" || { log "FAILED: source fetch"; exit 2; }
+  echo "06ed75bbe9674302970743d8bc8f1d4e5c45271eff6e7c76603c2544407447a2  $W/src.tgz" | sha256sum -c - || { log "FAILED: source tarball sha"; exit 2; }
   rm -rf "$W/src"; mkdir -p "$W/src"; tar -xzf "$W/src.tgz" -C "$W/src" --strip-components=1
   echo "$REPACK_SHA_BASE  $W/src/ggml/src/ggml-cpu/repack.cpp" | sha256sum -c - || { log "FAILED: base repack.cpp sha (not r14.2)"; exit 2; }
   (cd "$W/src" && patch -p1 < "$K/259-cpu-repack-mmid-gemm.patch") || { log "FAILED: patch"; exit 2; }
@@ -29,7 +31,7 @@ if [ ! -x "$W/build/bin/llama-bench" ]; then
 fi
 grep -m1 -E 'GGML_AVX512|-march' "$W/build/CMakeCache.txt" > /dev/null; grep -E '^GGML_(NATIVE|AVX512|AVX2):' "$W/build/CMakeCache.txt" | tee -a "$LOG"
 
-python3 -c "import numpy" 2>/dev/null || python3 -m pip install --user -q numpy || { log "FAILED: numpy for summ259_unit.py"; exit 2; }
+python3 -c "import numpy" 2>/dev/null || python3 -m pip install --user -q numpy 2>/dev/null || python3 -m pip install --user -q --break-system-packages numpy || { log "FAILED: numpy for summ259_unit.py"; exit 2; }
 
 # ---- 2. unit gate on this ISA (route == repack dense gemm bit-for-bit; on9 split; thread-count determinism)
 g++ -O2 -std=c++17 -I"$W/src/ggml/include" "$K/test_mmid_route.cpp" -o "$W/build/bin/test_mmid_route" -L"$W/build/bin" \
