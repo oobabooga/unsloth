@@ -1,6 +1,6 @@
 #!/bin/bash
 # r264 pin gfx1151 leg (AMD CI Linux runner). Public inputs only: ggml-org llama.cpp b13559 tarball (sha256 checked) + the
-# b13559 -> pin-rdna-sparse-fa-l3 (b86525a7) diff (sha256 checked), unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL (anonymous, sha256
+# b13559 -> pin-rdna-sparse-fa-l3 (688cc45c) diff (sha256 checked), unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL (anonymous, sha256
 # checked), wikitext test text. No token. HIP build for gfx1151 only.
 # usage: bash box.sh WORKDIR corr|time
 #   corr: test-backend-ops (FLASH_ATTN_EXT, TOP_K, ARGSORT, LIGHTNING_INDEXER, TOP_K_MASK) off vs on; llama-perplexity ub 4 KLD
@@ -13,10 +13,10 @@ LOG=$O/box.log; log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN GH_TOKEN GITHUB_TOKEN
 J=$(nproc)
 TGZ_SHA=ec0c7b0c596143c8f2d897602a6666e67e99eeaafaa0e10181e3662d0b69ff8d
-FULL_SHA=ae515d27994c47bb608698c4bc322d600de23b78927192128f2e426f2481add8
-CHG_SHA=15c7e3ca9183ef52e080a26983f32657fde5c88684e4243a15800171e060a40f
-DBG_SHA=c4ab710bf6a77aa04680aa21c6ab06bd51d087b7972608a08a1ffeee25be1ec7
-FATTN_HEAD=6b7e5c007110c8dc81e76ea2017adeca5ebbd2d54cb92f2d8776ae77cff75d1f
+FULL_SHA=b2506946dccebd44b87b470aa25410ab2b8da63af75a0ad14dc5f6a01032c844
+CHG_SHA=f43948dfec32a93451cb1c02fa323f4537e955d4b6887a44e99b4f869b873913
+DBG_SHA=2ceba5ed61a0cc989867e0cae7ef1eec441d09d9deac7e9b281b2dbbc8c290f4
+FATTN_HEAD=5fdabec97188fd6a997d9403f28fc8e0739e9c3cd5acea9694c1a66c80825670
 M1=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf; M1S=df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
 M2=Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf; M2S=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 shachk() { echo "$1  $2" | sha256sum -c --quiet - || { log "FAILED: sha $2"; exit 2; }; }
@@ -61,14 +61,14 @@ LDU=$ROOT/lib:$ROOT/lib/llvm/lib
 log "toolchain: $TC clang $($CL --version | head -1)"
 
 # ---- 3. build (gfx1151 only), static, then (corr) the debug llama-perplexity from the same tree + fattn_dbg_newbase.diff
-TG="llama-server"; [ "$MODE" = corr ] && TG="test-backend-ops llama-perplexity llama-completion llama-server"; [ "$MODE" = iso ] && TG="llama-perplexity"
+TG="llama-server"; [ "$MODE" = corr ] && TG="test-backend-ops llama-perplexity llama-completion llama-server"; { [ "$MODE" = iso ] || [ "$MODE" = ref ]; } && TG="llama-perplexity"
 t0=$(date +%s)
 HIPCXX=$CL cmake -S "$W/s" -B "$W/b" -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
   -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$ROOT" > "$O/cmake.log" 2>&1 || { log "FAILED: cmake $(tail -20 "$O/cmake.log")"; exit 2; }
 cmake --build "$W/b" -j "$J" --target $TG > "$O/build.log" 2>&1 || { log "FAILED: build"; tail -40 "$O/build.log" | tee -a "$LOG"; exit 2; }
 mkdir -p "$W/bin/clean"; for t in $TG; do cp "$W/b/bin/$t" "$W/bin/clean/"; done
 log "build clean ok $(( $(date +%s)-t0 ))s: $TG"
-if [ "$MODE" = corr ]; then
+if [ "$MODE" = corr ] || [ "$MODE" = ref ]; then
   cp "$W/s/ggml/src/ggml-cuda/fattn.cu" "$W/fattn.cu.clean"
   patch "$W/s/ggml/src/ggml-cuda/fattn.cu" < "$K/fattn_dbg_newbase.diff" > /dev/null || { log "FAILED: dbg diff"; exit 2; }
   cmake --build "$W/b" -j "$J" --target llama-perplexity > "$O/build_dbg.log" 2>&1 && { mkdir -p "$W/bin/dbg"; cp "$W/b/bin/llama-perplexity" "$W/bin/dbg/"; log "build dbg ok"; } || log "debug build FAILED (cmp skipped): $(tail -5 "$O/build_dbg.log")"
@@ -122,6 +122,26 @@ if [ "$MODE" = corr ] || [ "$MODE" = iso ]; then
     PTO=1800 pr cmp_on GGML_CUDA_DISABLE_GRAPHS=1 GGML_HIP_FA_DEBUG_CMP=100000000 GGML_HIP_TOPK_INDEXER_FUSED=1 GGML_HIP_FA_TILE_SPARSE_RDNA=3
     python3 "$K/cmpsum.py" "$O/ppl/cmp_on.log" | tee "$O/cmpsum_on.txt" | tee -a "$LOG"
   fi
+fi
+
+# ---- 6b. ref: KLD of OFF / F32 tile / fused / ON against the f32 exact-attention reference (debug GGML_HIP_FA_DEBUG_REF=4 on every
+#      QSA node of 1-4 queries), and per-call error of the OFF path (stock f16 sparse tile) vs the reference
+if [ "$MODE" = ref ]; then
+  mkdir -p "$O/ppl" "$W/kl"
+  PPL="-m $MODEL -f $K/wiki.test.raw -c 16384 --chunks 1 -fa on -ngl -1 --fit off --load-mode none -b 512 -ub 4 -t 16"
+  pr() { local n=$1; shift; local t0=$(date +%s); env "$@" timeout ${PTO:-1500} $PPLBIN $PPL $PX > "$O/ppl/$n.log" 2>&1; local rc=$?; echo "RC $rc" >> "$O/ppl/$n.log"
+         log "ppl $n rc $rc $(( $(date +%s)-t0 ))s | $(grep -E 'Final estimate|Mean +KLD|Maximum KLD|99.9% +KLD|Same top p' "$O/ppl/$n.log" | tr -s ' ' | tr '\n' ' ') | sparse $(grep -c 'sparse gather engaged' "$O/ppl/$n.log") f32 $(grep -c 'f32 accumulation engaged' "$O/ppl/$n.log") five $(grep -c 'five launches engaged' "$O/ppl/$n.log") ref $(grep -c 'FA_DEBUG_REF engaged' "$O/ppl/$n.log")"; }
+  if [ -x "$W/bin/dbg/llama-perplexity" ]; then
+    PPLBIN=$W/bin/dbg/llama-perplexity
+    PX="--kl-divergence-base $W/kl/ref.kld"; pr ref_base GGML_HIP_FA_DEBUG_REF=4
+    PX=""; PTO=1800 pr cmp_off GGML_CUDA_DISABLE_GRAPHS=1 GGML_HIP_FA_DEBUG_CMP=100000000
+    python3 "$K/cmpsum.py" "$O/ppl/cmp_off.log" | tee "$O/cmpsum_off.txt" | tee -a "$LOG"
+    PPLBIN=$W/bin/clean/llama-perplexity; PX="--kl-divergence-base $W/kl/ref.kld --kl-divergence"
+    pr off_vs_ref X=0
+    pr f32_vs_ref GGML_HIP_FA_TILE_SPARSE_RDNA=3
+    pr on_vs_ref GGML_HIP_TOPK_INDEXER_FUSED=1 GGML_HIP_FA_TILE_SPARSE_RDNA=3
+    rm -f "$W/kl/ref.kld"
+  else log "FAILED: no debug build"; fi
 fi
 
 # ---- 7. time: qbench
