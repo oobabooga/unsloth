@@ -3,15 +3,17 @@
 TITLE = "Unsloth expert LoRA in plain transformers + PEFT and back in Unsloth, trained on gfx1151"
 MODE = "differential"
 NEEDS = ["rocm", "gpu", "nvidia"]
-TOL = 0.05  # relative to the LoRA's own effect on the logits, bf16
-SHARED = ("glm4_moe-16bit", "glm4_moe-16bit-patterns", "qwen2_moe-16bit")
+TOL = 0.05  # bf16 logits, relative to the LoRA's own effect
+TOL32 = 1e-4  # the same in fp32: a wrong rank or alpha cannot hide in rounding
+SHARED = ("glm4_moe-16bit", "glm4_moe-16bit-patterns", "qwen2_moe-16bit", "qwen2_moe-16bit-patterns")
 CONTROL = "qwen3_moe-16bit"
 REQUIRED = SHARED + (CONTROL,)
 
 
 def _ok(step):
     e = (step or {}).get("rel_err")
-    return (step or {}).get("rc") == 0 and e is not None and e <= TOL and step.get("lora_effect", 0) > 0.05
+    return (step or {}).get("rc") == 0 and e is not None and e <= TOL and step.get("lora_effect", 0) > 0.05 \
+        and step.get("n_layers", 0) > 0 and not step.get("bad_layers") and step.get("rel_err32", 1) <= TOL32
 
 
 def _problems(o):
@@ -20,7 +22,7 @@ def _problems(o):
         for step in ("plain", "reload"):
             s = cells.get(name, {}).get(step)
             if not _ok(s):
-                out.append(f"{name} {step}: rc={(s or {}).get('rc')} rel_err={(s or {}).get('rel_err')} {(s or {}).get('err', '')[-160:]}")
+                out.append(f"{name} {step}: rc={(s or {}).get('rc')} rel_err={(s or {}).get('rel_err')} fp32={(s or {}).get('rel_err32')} bad={(s or {}).get('bad_layers')} {(s or {}).get('err', '')[-160:]}")
     return out
 
 
@@ -43,7 +45,7 @@ def table(obs):
     rows = ["| state | cell | train | plain PEFT | Unsloth reload |", "|---|---|---|---|---|"]
     def show(s):
         s = s or {}
-        if s.get("rel_err") is not None: return f"rel err {s['rel_err']:.2e} (LoRA effect {s['lora_effect']:.2f})"
+        if s.get("rel_err") is not None: return f"bf16 {s['rel_err']:.2e}, fp32 {s['rel_err32']:.2e}, differing layers {s['bad_layers'] or 0} of {s['n_layers']}"
         return "size mismatch" if "size mismatch" in s.get("err", "") else (s.get("err") or "-").strip().splitlines()[-1][:120]
     for n, o in obs.items():
         if n.startswith("_"): continue

@@ -7,6 +7,14 @@ import os, sys, json, torch
 work, fam, bits, patt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 IDS = torch.arange(5, 37)[None].cuda()
 base, adapter = work + "/base", work + "/adapter"
+def layers(m):  # what the adapter is, layer by layer: no rounding involved
+    out = {}
+    for n, x in m.named_modules():
+        a = getattr(x, "lora_A", None)
+        if a is not None and "default" in a:
+            k = n.split("model.model.", 1)[-1] + ":" + str(getattr(x, "parameter_name", None) or "")
+            out[k] = (x.r["default"], float(x.scaling["default"]), a["default"].weight.detach().float().cpu(), x.lora_B["default"].weight.detach().float().cpu())
+    return out
 def logits(m):
     with torch.no_grad(): return m(input_ids=IDS).logits.float().cpu()
 '''
@@ -35,19 +43,26 @@ for i in range(3):
 m.eval(); want = logits(m)
 with m.disable_adapter(): off = logits(m)
 m.save_pretrained(adapter)
-torch.save((want, off), work + "/want.pt")
+lay = layers(m)
+m.float(); want32 = logits(m)
+with m.disable_adapter(): off32 = logits(m)
+torch.save((want, off, want32, off32, lay), work + "/want.pt")
 print("CFG", {k: v for k, v in json.load(open(adapter + "/adapter_config.json")).items() if "target" in k or "pattern" in k})
 '''
 CMP = '''
-want, off = torch.load(work + "/want.pt")
-print("RESULT " + json.dumps(dict(rel_err=((got-want).norm()/(off-want).norm()).item(), lora_effect=(off-want).abs().max().item(), device=str(m.device))))
+want, off, want32, off32, lay = torch.load(work + "/want.pt")
+mine = layers(m)
+bad = sorted(set(lay) ^ set(mine)) + [k for k in lay if k in mine and not (lay[k][:2] == mine[k][:2] and torch.equal(lay[k][2], mine[k][2]) and torch.equal(lay[k][3], mine[k][3]))]
+m.float(); got32 = logits(m)
+print("RESULT " + json.dumps(dict(n_layers=len(lay), bad_layers=bad[:6], rel_err32=((got32-want32).norm()/(off32-want32).norm()).item(), rel_err=((got-want).norm()/(off-want).norm()).item(), lora_effect=(off-want).abs().max().item(), device=str(m.device))))
 '''
 PLAIN = COMMON + '''
 import transformers
 from peft import PeftModel
 q = dict(quantization_config=transformers.BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)) if bits=="4" else {}
 m = transformers.AutoModelForCausalLM.from_pretrained(base, dtype=torch.bfloat16, device_map={"":0}, **q)
-got = logits(PeftModel.from_pretrained(m, adapter).eval())
+m = PeftModel.from_pretrained(m, adapter).eval()
+got = logits(m)
 assert "unsloth" not in sys.modules
 WHO = "plain_peft"
 ''' + CMP
@@ -58,7 +73,7 @@ got = logits(m.eval()); WHO = "unsloth_reload"
 print("LIVE", m.peft_config["default"].target_modules, m.peft_config["default"].target_parameters)
 ''' + CMP
 
-CELLS = (("glm4_moe","16","0"),("glm4_moe","16","1"),("qwen2_moe","16","0"),("qwen3_moe","16","0"),("glm4_moe","4","0"))
+CELLS = (("glm4_moe","16","0"),("glm4_moe","16","1"),("qwen2_moe","16","0"),("qwen2_moe","16","1"),("qwen3_moe","16","0"),("glm4_moe","4","0"))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -72,6 +87,7 @@ def main():
         except Exception as e: obs[p] = repr(e)
     checkout = os.path.abspath(args.checkout)
     for fam, bits, patt in CELLS:
+        if bits == "4" and "Error" in obs["bitsandbytes"]: continue  # cannot be a 4-bit load here
         work = tempfile.mkdtemp(dir=os.environ.get("RUNNER_TEMP")); cell = obs["cells"][f"{fam}-{bits}bit" + ("-patterns" if patt == "1" else "")] = {}
         for step, src in (("make",MAKE),("train",TRAIN),("plain",PLAIN),("reload",RELOAD)):
             env = dict(os.environ, UNSLOTH_COMPILE_LOCATION=work + "/cc")
