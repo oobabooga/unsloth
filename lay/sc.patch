@@ -1,0 +1,656 @@
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index db9e938e32..06e6ab5f98 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -42,6 +42,7 @@ ggml_add_backend_library(ggml-vulkan
+                          ggml-vulkan-push-constants.h
+                          ggml-vulkan-common.h
+                          ggml-vulkan-codegen.h
++                         ggml-vulkan-shader-cache.h
+                          ggml-vulkan-codegen.cpp
+                          ggml-vulkan-buffers.cpp
+                          ggml-vulkan-comm.cpp
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-shader-cache.h b/ggml/src/ggml-vulkan/ggml-vulkan-shader-cache.h
+new file mode 100644
+index 0000000000..7b1ac61f71
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-shader-cache.h
+@@ -0,0 +1,364 @@
++#pragma once
++
++// Disk cache for the SPIR-V that is compiled on demand (see ggml_vk_compile_variant). Without it, every process compiles its shaders again.
++//
++// GGML_VK_SHADER_CACHE=<directory>: unset or empty = off (default). The files go to <directory>/ggml-vk-shaders, which is made with mode 0700.
++// GGML_VK_SHADER_CACHE_MIB=<n>: size limit of that folder (default 128), the oldest files are deleted first.
++// GGML_VK_SHADER_CACHE_STATS=1: log the time of each shader.
++//
++// The key (ggml commit and version, the Vulkan devices with their driver versions, the recipe, the epilogue) is stored in each file and compared
++// byte by byte, and the SPIR-V has a checksum. Every mismatch or error means: compile as if there was no cache.
++// Files are written under a temporary name and renamed, so that other processes only see complete files.
++// POSIX: the folder and the files must belong to this user, and other users must not be able to write to the folder. No symbolic links are followed.
++// Windows: the folder relies on the access rights that it inherits, use one inside of the user profile.
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++#ifndef _WIN32
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace ggml_vk_shader_cache {
++
++struct header {
++    char     magic[8];
++    uint64_t n_key;
++    uint64_t n_words;
++    uint64_t sum;
++};
++
++static constexpr char     file_magic[8] = { 'G', 'G', 'V', 'K', 'S', 'P', 'V', '1' };
++static constexpr uint64_t max_words     = 16u << 20; // 64 MiB, far above any shader
++static constexpr uint64_t max_key       = 16u << 20;
++
++inline uint64_t fnv(const void * data, size_t size, uint64_t h) {
++    const uint8_t * p = (const uint8_t *) data;
++    for (size_t i = 0; i < size; i++) {
++        h = (h ^ p[i])*0x100000001b3ull;
++    }
++    return h;
++}
++
++inline std::string file_name(const std::string & key) {
++    char name[48];
++    snprintf(name, sizeof(name), "%016llx%016llx.spv", (unsigned long long) fnv(key.data(), key.size(), 0xcbf29ce484222325ull),
++        (unsigned long long) fnv(key.data(), key.size(), 0x9ae16a3b2f90404full));
++    return name;
++}
++
++inline std::string temp_name(const std::string & name) {
++    static std::atomic<uint32_t> count{0};
++#ifdef _WIN32
++    const unsigned long long pid = 0;
++#else
++    const unsigned long long pid = (unsigned long long) getpid();
++#endif
++    char tmp[96];
++    snprintf(tmp, sizeof(tmp), ".%llx.%llx.%x.tmp", pid, (unsigned long long) std::chrono::system_clock::now().time_since_epoch().count(), count++);
++    return name + tmp;
++}
++
++inline bool ends_with(const std::string & s, const char * end) {
++    const size_t n = strlen(end);
++    return s.size() >= n && s.compare(s.size() - n, n, end) == 0;
++}
++
++inline std::string pack(const std::string & key, const std::vector<uint32_t> & words) {
++    header h;
++    memcpy(h.magic, file_magic, sizeof(h.magic));
++    h.n_key   = key.size();
++    h.n_words = words.size();
++    h.sum     = fnv(words.data(), words.size()*sizeof(uint32_t), key.size());
++    std::string res((const char *) &h, sizeof(h));
++    res += key;
++    res.append((const char *) words.data(), words.size()*sizeof(uint32_t));
++    return res;
++}
++
++inline bool unpack(const std::string & file, const std::string & key, std::vector<uint32_t> & words) {
++    header h;
++    if (file.size() < sizeof(h)) {
++        return false;
++    }
++    memcpy(&h, file.data(), sizeof(h));
++    if (memcmp(h.magic, file_magic, sizeof(h.magic)) != 0 || h.n_key != key.size() || h.n_words == 0 || h.n_words > max_words ||
++            file.size() != sizeof(h) + h.n_key + h.n_words*sizeof(uint32_t) || file.compare(sizeof(h), key.size(), key) != 0) {
++        return false;
++    }
++    std::vector<uint32_t> res(h.n_words);
++    memcpy(res.data(), file.data() + sizeof(h) + h.n_key, h.n_words*sizeof(uint32_t));
++    if (fnv(res.data(), h.n_words*sizeof(uint32_t), h.n_key) != h.sum) {
++        return false;
++    }
++    words = std::move(res);
++    return true;
++}
++
++// one open cache folder
++struct folder {
++    struct entry {
++        std::string name;
++        int64_t     time;
++        uint64_t    size;
++    };
++
++#ifdef _WIN32
++    std::filesystem::path path;
++
++    explicit folder(const std::filesystem::path & parent) {
++        std::error_code ec;
++        const std::filesystem::path p = parent / "ggml-vk-shaders";
++        std::filesystem::create_directories(p, ec);
++        if (std::filesystem::is_directory(p, ec)) {
++            path = p;
++        }
++    }
++
++    bool ok() const { return !path.empty(); }
++
++    bool read(const std::string & name, std::string & data) const {
++        std::ifstream f(path / name, std::ios::binary | std::ios::ate);
++        const std::streamoff size = f ? (std::streamoff) f.tellg() : -1;
++        if (size <= 0 || (uint64_t) size > sizeof(header) + max_key + max_words*sizeof(uint32_t)) {
++            return false;
++        }
++        data.resize((size_t) size);
++        f.seekg(0);
++        return (bool) f.read(&data[0], size);
++    }
++
++    bool write(const std::string & name, const std::string & data) const {
++        const std::filesystem::path tmp = path / temp_name(name);
++        std::error_code ec;
++        {
++            std::ofstream f(tmp, std::ios::binary);
++            f.write(data.data(), data.size());
++            f.close();
++            if (f.fail()) {
++                std::filesystem::remove(tmp, ec);
++                return false;
++            }
++        }
++        std::filesystem::rename(tmp, path / name, ec);
++        if (ec) {
++            std::filesystem::remove(tmp, ec);
++            return false;
++        }
++        return true;
++    }
++
++    void remove(const std::string & name) const {
++        std::error_code ec;
++        std::filesystem::remove(path / name, ec);
++    }
++
++    std::vector<entry> list() const {
++        std::vector<entry> res;
++        std::error_code ec;
++        for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
++            std::error_code e1, e2;
++            const auto     time = it->last_write_time(e1);
++            const uint64_t size = it->file_size(e2);
++            if (!e1 && !e2) {
++                const auto age = std::chrono::duration_cast<std::chrono::seconds>(decltype(time)::clock::now() - time).count();
++                res.push_back({ it->path().filename().string(), -(int64_t) age, size });
++            }
++        }
++        return res;
++    }
++
++    static int64_t now() { return 0; } // list() gives negative ages
++#else
++    int fd = -1;
++
++    explicit folder(const char * parent) {
++        const std::string path = std::string(parent) + "/ggml-vk-shaders";
++        std::error_code ec;
++        std::filesystem::create_directories(parent, ec);
++        (void) !mkdir(path.c_str(), 0700); // it may exist
++        fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        struct stat st;
++        if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
++            close(fd);
++            fd = -1;
++        }
++    }
++
++    ~folder() {
++        if (fd >= 0) {
++            close(fd);
++        }
++    }
++
++    folder(const folder &) = delete;
++    folder & operator=(const folder &) = delete;
++
++    bool ok() const { return fd >= 0; }
++
++    bool read(const std::string & name, std::string & data) const {
++        const int f = openat(fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++        if (f < 0) {
++            return false;
++        }
++        struct stat st;
++        bool ok = fstat(f, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
++            st.st_size > 0 && (uint64_t) st.st_size <= sizeof(header) + max_key + max_words*sizeof(uint32_t);
++        if (ok) {
++            data.resize((size_t) st.st_size);
++            size_t n = 0;
++            while (n < data.size()) {
++                const ssize_t r = ::read(f, &data[n], data.size() - n);
++                if (r <= 0) {
++                    break;
++                }
++                n += (size_t) r;
++            }
++            ok = n == data.size();
++        }
++        close(f);
++        return ok;
++    }
++
++    bool write(const std::string & name, const std::string & data) const {
++        const std::string tmp = temp_name(name);
++        const int f = openat(fd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++        if (f < 0) {
++            return false;
++        }
++        size_t n = 0;
++        while (n < data.size()) {
++            const ssize_t r = ::write(f, &data[n], data.size() - n);
++            if (r <= 0) {
++                break;
++            }
++            n += (size_t) r;
++        }
++        const bool ok = close(f) == 0 && n == data.size() && renameat(fd, tmp.c_str(), fd, name.c_str()) == 0;
++        if (!ok) {
++            unlinkat(fd, tmp.c_str(), 0);
++        }
++        return ok;
++    }
++
++    void remove(const std::string & name) const {
++        unlinkat(fd, name.c_str(), 0);
++    }
++
++    std::vector<entry> list() const {
++        std::vector<entry> res;
++        const int d = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++        DIR * dir = d >= 0 ? fdopendir(d) : nullptr;
++        if (dir == nullptr) {
++            if (d >= 0) {
++                close(d);
++            }
++            return res;
++        }
++        while (const dirent * e = readdir(dir)) {
++            struct stat st;
++            if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
++                res.push_back({ e->d_name, (int64_t) st.st_mtime, (uint64_t) st.st_size });
++            }
++        }
++        closedir(dir);
++        return res;
++    }
++
++    static int64_t now() { return (int64_t) std::time(nullptr); }
++#endif
++
++    // leftovers of killed processes, then the oldest shaders until the folder is at 3/4 of the limit
++    void trim(uint64_t limit) const {
++        std::vector<entry> files;
++        uint64_t total = 0;
++        for (auto & e : list()) {
++            if (ends_with(e.name, ".tmp") && e.name.find(".spv.") != std::string::npos) {
++                if (now() - e.time > 3600) {
++                    remove(e.name);
++                }
++            } else if (ends_with(e.name, ".spv")) {
++                total += e.size;
++                files.push_back(std::move(e));
++            }
++        }
++        if (total <= limit) {
++            return;
++        }
++        std::sort(files.begin(), files.end(), [](const entry & a, const entry & b) { return a.time < b.time; });
++        for (const auto & e : files) {
++            if (total <= limit/4*3) {
++                break;
++            }
++            remove(e.name);
++            total -= e.size;
++        }
++    }
++};
++
++inline uint64_t limit_bytes() {
++    const char * env = getenv("GGML_VK_SHADER_CACHE_MIB");
++    const long long n = env != nullptr ? atoll(env) : 0;
++    return (uint64_t) (n > 0 ? std::min(n, 65536ll) : 128) << 20;
++}
++
++// the folder of this process, nullptr if the cache is off or the folder cannot be trusted
++inline const folder * open_folder() {
++    static const folder * res = []() -> const folder * {
++        const char * env = getenv("GGML_VK_SHADER_CACHE");
++        if (env == nullptr || *env == '\0') {
++            return nullptr;
++        }
++#ifdef _WIN32
++        const wchar_t * dir = _wgetenv(L"GGML_VK_SHADER_CACHE"); // getenv loses the characters outside of the ANSI code page
++        const folder * f = new folder(std::filesystem::path(dir != nullptr ? dir : L""));
++#else
++        const folder * f = new folder(env);
++#endif
++        if (!f->ok()) {
++            delete f;
++            return nullptr;
++        }
++        f->trim(limit_bytes());
++        return f;
++    }();
++    return res;
++}
++
++inline bool load(const folder & f, const std::string & key, std::vector<uint32_t> & words) {
++    std::string data;
++    return f.read(file_name(key), data) && unpack(data, key, words);
++}
++
++inline void store(const folder & f, const std::string & key, const std::vector<uint32_t> & words) {
++    static std::atomic<uint64_t> n_bytes{0}; // written by this process: a long run must not pass the limit either
++    if (key.size() > max_key || words.empty() || words.size() > max_words) {
++        return;
++    }
++    const std::string data = pack(key, words);
++    const uint64_t limit = limit_bytes();
++    if (data.size() > limit/4 || !f.write(file_name(key), data)) {
++        return;
++    }
++    if ((n_bytes += data.size()) > limit/4) {
++        n_bytes = 0;
++        f.trim(limit);
++    }
++}
++
++} // namespace ggml_vk_shader_cache
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dee7b34969..0097404f43 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,4 +1,6 @@
+ #include "ggml-vulkan-common.h"
++#include "ggml-vulkan-shader-cache.h"
++#include <atomic>
+ 
+ #include <numeric>
+ 
+@@ -2287,8 +2289,44 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
+     }
+ }
+ 
++// What the SPIR-V in the disk cache was compiled for: the build and the Vulkan devices with their drivers.
++static const std::string & ggml_vk_shader_cache_tag() {
++    static const std::string tag = [] {
++        std::string res = std::string(ggml_commit()) + " " + ggml_version() + "\n";
++        for (const vk::PhysicalDevice & dev : vk_instance.instance.enumeratePhysicalDevices()) {
++            const vk::PhysicalDeviceProperties props = dev.getProperties();
++            res += std::to_string(props.vendorID) + ":" + std::to_string(props.deviceID) + ":" + std::to_string(props.driverVersion) + ":" + std::to_string(props.apiVersion) + "\n";
++        }
++        return res;
++    }();
++    return tag;
++}
++
++static void ggml_vk_shader_cache_stat(const char * what, int64_t t_start_us, size_t n_words) {
++    static const bool on = getenv("GGML_VK_SHADER_CACHE_STATS") != nullptr;
++    static std::atomic<int64_t> total_us{0};
++    static std::atomic<int32_t> n{0};
++    if (on) {
++        const int64_t t = ggml_time_us() - t_start_us;
++        const int64_t total = total_us += t;
++        GGML_LOG_INFO("ggml_vulkan: shader %d %s in %.1f ms, %zu words, %.0f ms in total\n", ++n, what, t/1e3, n_words, total/1e3);
++    }
++}
++
+ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, const std::string & epilogue, size_t n_slots) {
+     vk_compiled_shader result;
++    const int64_t t_start_us = ggml_time_us();
++    const ggml_vk_shader_cache::folder * cache = ggml_vk_shader_cache::open_folder();
++    std::string cache_key;
++    if (cache != nullptr) {
++        cache_key = ggml_vk_shader_cache_tag() + std::to_string(n_slots) + " " + std::to_string(size) + "\n";
++        cache_key.append(data, size);
++        cache_key += epilogue;
++        if (ggml_vk_shader_cache::load(*cache, cache_key, result.spirv)) {
++            ggml_vk_shader_cache_stat("read", t_start_us, result.spirv.size());
++            return result;
++        }
++    }
+     ggml_vk_compile_shader_variant(size, data, epilogue.data(), epilogue.size(), n_slots,
+         [](void * user, const uint32_t * words, size_t count, const char * error) {
+             auto & out = *static_cast<vk_compiled_shader *>(user);
+@@ -2298,6 +2336,10 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, const
+                 out.spirv.assign(words, words + count);
+             }
+         }, &result);
++    ggml_vk_shader_cache_stat("compiled", t_start_us, result.spirv.size());
++    if (cache != nullptr) {
++        ggml_vk_shader_cache::store(*cache, cache_key, result.spirv);
++    }
+     return result;
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3c61e1c067..7fd90b914e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -181,6 +181,9 @@ set(LLAMA_CONTEXT_TEST_SRC
+ )
+ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
++llama_build_and_test(test-vk-shader-cache.cpp LABEL behavior)
++target_include_directories(test-vk-shader-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
++
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+diff --git a/tests/test-vk-shader-cache.cpp b/tests/test-vk-shader-cache.cpp
+new file mode 100644
+index 0000000000..bb42ffe5f2
+--- /dev/null
++++ b/tests/test-vk-shader-cache.cpp
+@@ -0,0 +1,187 @@
++// The disk cache of the SPIR-V that ggml-vulkan compiles on demand (GGML_VK_SHADER_CACHE). Needs no GPU.
++#undef NDEBUG
++#include "ggml-vulkan-shader-cache.h"
++
++#include <thread>
++
++namespace fs = std::filesystem;
++namespace sc = ggml_vk_shader_cache;
++
++static int n_fail = 0;
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); n_fail++; } } while (0)
++
++static std::vector<uint32_t> shader(uint32_t seed, size_t n) {
++    std::vector<uint32_t> res(n);
++    for (size_t i = 0; i < n; i++) {
++        res[i] = seed = seed*1664525u + 1013904223u;
++    }
++    return res;
++}
++
++static bool get(const sc::folder & f, const std::string & key, const std::vector<uint32_t> & want) {
++    std::vector<uint32_t> w;
++    return sc::load(f, key, w) && w == want;
++}
++
++static std::string slurp(const fs::path & p) {
++    std::ifstream f(p, std::ios::binary);
++    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++}
++
++static void spit(const fs::path & p, const std::string & s) {
++    std::ofstream f(p, std::ios::binary);
++    f.write(s.data(), s.size());
++}
++
++int main() {
++    const fs::path root = fs::current_path() / ("vk-shader-cache-test-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
++    const fs::path dir  = root / "ggml-vk-shaders";
++    const std::string key = "commit version\ndevice\nshader A\n";
++    const auto a = shader(1, 5000), b = shader(2, 700);
++    std::vector<uint32_t> w;
++
++    { // miss, store, hit; another key (build, driver, recipe) never hits
++        sc::folder f(root.string().c_str());
++        CHECK(f.ok());
++        CHECK(!sc::load(f, key, w) && w.empty());
++        sc::store(f, key, a);
++        CHECK(get(f, key, a));
++        CHECK(!sc::load(f, "x" + key, w));
++        sc::store(f, "x" + key, b);
++        CHECK(get(f, key, a) && get(f, "x" + key, b));
++        sc::store(f, "empty", {});
++        CHECK(!sc::load(f, "empty", w));
++        fs::remove(dir / sc::file_name("x" + key));
++    }
++
++    const fs::path file = dir / sc::file_name(key);
++    const std::string good = slurp(file);
++    { // any damage is a miss, and storing again repairs it
++        sc::folder f(root.string().c_str());
++        for (size_t i = 0; i < good.size(); i += i < 256 ? 1 : 997) {
++            std::string bad = good;
++            bad[i] ^= 0x10;
++            spit(file, bad);
++            CHECK(!sc::load(f, key, w) && w.empty());
++        }
++        for (const size_t n : { (size_t) 0, (size_t) 7, sizeof(sc::header), good.size()/2, good.size() - 1 }) {
++            spit(file, good.substr(0, n));
++            CHECK(!sc::load(f, key, w));
++        }
++        spit(file, good + "x");
++        CHECK(!sc::load(f, key, w));
++        fs::rename(file, dir / sc::file_name("other")); // the file of one key under the name of another one
++        CHECK(!sc::load(f, "other", w));
++        fs::remove(dir / sc::file_name("other"));
++        sc::store(f, key, a);
++        CHECK(get(f, key, a));
++    }
++
++    { // several writers and readers: a reader sees a complete file or none
++        std::vector<std::thread> t;
++        std::atomic<int> n_bad{0}, n_hit{0};
++        for (int i = 0; i < 8; i++) {
++            t.emplace_back([&, i] {
++                sc::folder f(root.string().c_str());
++                for (int j = 0; j < 200; j++) {
++                    const std::string k = "key " + std::to_string(j % 5);
++                    const auto want = shader(100 + j % 5, 3000);
++                    std::vector<uint32_t> got;
++                    if (sc::load(f, k, got)) {
++                        n_hit++;
++                        n_bad += got != want;
++                    }
++                    if ((i + j) % 2 == 0) {
++                        sc::store(f, k, want);
++                    }
++                }
++            });
++        }
++        for (auto & x : t) {
++            x.join();
++        }
++        CHECK(n_bad == 0 && n_hit > 0);
++        for (const auto & e : fs::directory_iterator(dir)) {
++            CHECK(!sc::ends_with(e.path().filename().string(), ".tmp"));
++        }
++    }
++
++    { // size limit: the oldest files go first, other files stay
++        sc::folder f(root.string().c_str());
++        for (const auto & e : fs::directory_iterator(dir)) {
++            fs::remove(e.path());
++        }
++        spit(dir / "note.txt", std::string(100000, 'x'));
++        for (int i = 0; i < 10; i++) {
++            const std::string k = "old " + std::to_string(i);
++            f.write(sc::file_name(k), sc::pack(k, shader(i, 2500)));
++            fs::last_write_time(dir / sc::file_name(k), fs::file_time_type::clock::now() - std::chrono::hours(20 - i));
++        }
++        const std::string stale = sc::file_name("s") + ".1.1.1.tmp", fresh = sc::file_name("s") + ".2.2.2.tmp";
++        spit(dir / stale, "x");
++        spit(dir / fresh, "x");
++        fs::last_write_time(dir / stale, fs::file_time_type::clock::now() - std::chrono::hours(3));
++        f.trim(60000);
++        CHECK(!fs::exists(dir / sc::file_name("old 0")) && fs::exists(dir / sc::file_name("old 9")));
++        uint64_t total = 0;
++        for (const auto & e : fs::directory_iterator(dir)) {
++            total += sc::ends_with(e.path().filename().string(), ".spv") ? (uint64_t) fs::file_size(e.path()) : 0;
++        }
++        CHECK(total > 0 && total <= 45000);
++        CHECK(fs::exists(dir / "note.txt") && !fs::exists(dir / stale) && fs::exists(dir / fresh));
++    }
++
++#ifndef _WIN32
++    { // files and folders that another user could have written are not used
++        const fs::path f2 = dir / sc::file_name(key);
++        sc::folder f(root.string().c_str());
++        sc::store(f, key, a);
++        CHECK(get(f, key, a));
++        CHECK((fs::status(dir).permissions() & fs::perms::mask) == fs::perms::owner_all);
++        CHECK((fs::status(f2).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
++        fs::permissions(f2, fs::perms::group_write, fs::perm_options::add);
++        CHECK(!sc::load(f, key, w));
++        fs::permissions(f2, fs::perms::group_write, fs::perm_options::remove);
++        CHECK(get(f, key, a));
++        fs::rename(f2, root / "elsewhere"); // a symbolic link instead of the file
++        fs::create_symlink(root / "elsewhere", f2);
++        CHECK(!sc::load(f, key, w));
++        fs::remove(f2);
++        CHECK(mkfifo(f2.c_str(), 0600) == 0); // must not block
++        CHECK(!sc::load(f, key, w));
++        fs::remove(f2);
++        for (const fs::perms p : { fs::perms::group_write, fs::perms::others_write }) {
++            fs::permissions(dir, p, fs::perm_options::add);
++            CHECK(!sc::folder(root.string().c_str()).ok());
++            fs::permissions(dir, p, fs::perm_options::remove);
++        }
++        CHECK(sc::folder(root.string().c_str()).ok());
++        fs::rename(dir, root / "real");
++        fs::create_directory_symlink(root / "real", dir);
++        CHECK(!sc::folder(root.string().c_str()).ok());
++        fs::remove(dir);
++        fs::rename(root / "real", dir);
++        if (geteuid() == 0) { // only root can make a folder and a file of another user
++            sc::store(f, key, a);
++            CHECK(chown(f2.c_str(), 12345, 12345) == 0 && !sc::load(f, key, w));
++            CHECK(chown(dir.c_str(), 12345, 12345) == 0 && !sc::folder(root.string().c_str()).ok());
++            CHECK(chown(dir.c_str(), 0, 0) == 0);
++        } else { // read only: reads still work, nothing is written, nothing breaks (root ignores the mode)
++            sc::store(f, key, a);
++            fs::permissions(dir, fs::perms::owner_write, fs::perm_options::remove);
++            sc::folder ro(root.string().c_str());
++            CHECK(ro.ok() && get(ro, key, a));
++            sc::store(ro, "new", b);
++            CHECK(!sc::load(ro, "new", w));
++            fs::permissions(dir, fs::perms::owner_write, fs::perm_options::add);
++            CHECK(!sc::folder("/proc/ggml-no-such-folder").ok());
++        }
++    }
++#endif
++    CHECK(!sc::folder((file.string() + ".not-a-folder/" + std::string(5000, 'x')).c_str()).ok());
++
++    std::error_code ec;
++    fs::remove_all(root, ec);
++    printf("test-vk-shader-cache: %s\n", n_fail ? "FAILED" : "OK");
++    return n_fail ? 1 : 0;
++}
