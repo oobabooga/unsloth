@@ -8,7 +8,7 @@ import argparse, base64, json, os, re, shutil, socket, struct, subprocess, sys, 
 from pathlib import Path
 
 HF = "https://huggingface.co/ggml-org"
-PROMPT = "Once upon a time there was a little girl named Lily. " * 12
+PROMPT = "Once upon a time there was a little girl named Lily. " * 4
 
 
 def fetch(url, dest):
@@ -56,7 +56,7 @@ def serve(exe, env, model, log, ngl="99", mmproj=None):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     cmd = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port), "-ngl", ngl, "-fa", "off",
-           "-c", "2048", "--no-warmup", "-lv", "4", "--fit", "off"]
+           "-c", "2048", "-np", "1", "--no-warmup", "-lv", "4", "--fit", "off"]
     if mmproj:
         cmd += ["--mmproj", str(mmproj), "--jinja"]
     res = {"ready": False, "answered": False, "text": None}
