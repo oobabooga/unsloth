@@ -1,0 +1,288 @@
+diff --git a/studio/backend/core/inference/brief_tools.py b/studio/backend/core/inference/brief_tools.py
+new file mode 100644
+index 0000000000..32790fb6bd
+--- /dev/null
++++ b/studio/backend/core/inference/brief_tools.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Tool descriptions for a small window: the same tools in fewer words."""
++
++from __future__ import annotations
++
++import copy
++import json
++import re
++from collections.abc import Iterator
++
++# The share of the window Studio's own tools may take before they are described in fewer words.
++TOOLS_SHARE = 0.2
++_SENTENCE = re.compile(r"(?<=[.!?])(?<!e\.g\.)(?<!i\.e\.)\s+(?=\S)")
++
++
++def _described(schema: object) -> Iterator[dict]:
++    """Every parameter below ``schema`` that has a description, nested ones included."""
++    if not isinstance(schema, dict):
++        return
++    for parameter in (schema.get("properties") or {}).values():
++        if isinstance(parameter, dict):
++            if isinstance(parameter.get("description"), str):
++                yield parameter
++            yield from _described(parameter)
++    yield from _described(schema.get("items"))
++
++
++def brief_tools(tools: list[dict], room: float, tokens: float) -> list[dict]:
++    """``tools``, which cost ``tokens``, as they are when that fits ``room``, else with as many whole
++    sentences of their descriptions as do. Names, parameters, types and allowed values always stay, and
++    so does the first sentence about each tool; the first ones about parameters come next, then the
++    second ones."""
++    if not tools or tokens <= room:
++        return tools
++    each = tokens / len(json.dumps(tools, ensure_ascii = False))
++    brief = copy.deepcopy(tools)
++    waiting = []
++    for order, tool in enumerate(brief):
++        function = tool.get("function") or {}
++        slots = [function] if isinstance(function.get("description"), str) else []
++        slots += _described(function.get("parameters"))
++        for nested, slot in enumerate(slots):
++            sentences = _SENTENCE.split(slot["description"].strip())
++            about_tool = slot is function
++            slot["description"] = sentences.pop(0) if about_tool else ""
++            for place, sentence in enumerate(sentences, start = int(about_tool)):
++                waiting.append(((place, not about_tool, order, nested), slot, sentence))
++    left = room - each * len(json.dumps(brief, ensure_ascii = False))
++    full: set[int] = set()
++    for _, slot, sentence in sorted(waiting, key = lambda entry: entry[0]):
++        # A description stops at its first sentence that does not fit: a later one may refer to it.
++        price = each * len(sentence)
++        if id(slot) in full or price > left:
++            full.add(id(slot))
++            continue
++        slot["description"] = f"{slot['description']} {sentence}".strip()
++        left -= price
++    for tool in brief:
++        for slot in _described((tool.get("function") or {}).get("parameters")):
++            if not slot["description"]:
++                del slot["description"]
++    return brief
++
++
++def fit_tool_descriptions(tools: list[dict], window: int) -> list[dict]:
++    """``tools`` for a model with this window. MCP tools have their own share and stay as they are."""
++    from .tool_loop_controller import MCP_TOOL_SEARCH_NAME
++    from .tools import MCP_TOOL_PREFIX, _loaded_token_counter
++
++    def is_own(tool: dict) -> bool:
++        name = str((tool.get("function") or {}).get("name") or "")
++        return name != MCP_TOOL_SEARCH_NAME and not name.startswith(MCP_TOOL_PREFIX)
++
++    own = [tool for tool in tools if is_own(tool)]
++    text = json.dumps(own, ensure_ascii = False)
++    room = window * TOOLS_SHARE
++    # A token is rarely less than two characters here, so most windows need no count.
++    if len(text) / 2 <= room:
++        return tools
++    counter = _loaded_token_counter(window)
++    try:
++        tokens = counter(text) if counter is not None else None
++    except Exception:  # noqa: BLE001 -- an uncounted list is estimated
++        tokens = None
++    brief = iter(brief_tools(own, room, len(text) / 4 if tokens is None else tokens))
++    return [next(brief) if is_own(tool) else tool for tool in tools]
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 9254761cb3..aac1aef519 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -7121,6 +7121,7 @@ async def _select_request_tools(
+     engine = None,
+     encoder: "Optional[str | Callable[[], str]]" = None,
+     recall_only: bool = False,
++    window: Optional[int] = None,
+ ) -> list[dict]:
+     """Empty result skips the loop, so a model-emitted built-in call cannot ride an empty allow-list."""
+     from core.inference.tools import (
+@@ -7292,6 +7293,11 @@ async def _select_request_tools(
+     delegated = _delegated_tool_names.get()
+     if delegated is not None:
+         tools = [tool for tool in tools if tool["function"]["name"] in delegated]
++    if window is None and engine is not None:
++        window = _monitor_context_length()
++    if window:
++        from core.inference.brief_tools import fit_tool_descriptions
++        tools = await asyncio.to_thread(fit_tool_descriptions, tools, window)
+     return tools
+ 
+ 
+diff --git a/studio/backend/routes/managed_engine_chat.py b/studio/backend/routes/managed_engine_chat.py
+index eaa97bc6d0..a5bcc3b90b 100644
+--- a/studio/backend/routes/managed_engine_chat.py
++++ b/studio/backend/routes/managed_engine_chat.py
+@@ -337,6 +337,7 @@ async def managed_tool_chat(
+             encoder = await asyncio.to_thread(
+                 api._loaded_model_type, backend.active_model_name, info
+             ),
++            window = backend._managed_engine.context,
+         )
+         if tools_on or mcp_on
+         else []
+diff --git a/studio/backend/tests/test_brief_tools.py b/studio/backend/tests/test_brief_tools.py
+new file mode 100644
+index 0000000000..7312819e8a
+--- /dev/null
++++ b/studio/backend/tests/test_brief_tools.py
+@@ -0,0 +1,152 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Tool descriptions for a small window."""
++
++import asyncio
++import copy
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from core.chat_memory import TOOL as MEMORY_TOOL
++from core.inference import tools as studio_tools
++from core.inference.brief_tools import TOOLS_SHARE, brief_tools as brief, fit_tool_descriptions
++from core.inference.task_list import TOOL as TASK_LIST
++from core.inference.tool_tasks import with_background_tools
++
++EVERY_TOOL = with_background_tools(
++    [tool for tool in studio_tools.ALL_TOOLS if tool["function"]["name"] != "view_image"]
++    + [TASK_LIST, studio_tools.READ_SKILL_TOOL, MEMORY_TOOL, studio_tools.ASK_USER_TOOL]
++)
++
++
++def _tokens(tools):
++    return len(json.dumps(tools, ensure_ascii = False)) / 4
++
++
++def _bare(value):
++    """The schema without its descriptions."""
++    if isinstance(value, dict):
++        return {
++            key: _bare(item)
++            for key, item in value.items()
++            if not (key == "description" and isinstance(item, str))
++        }
++    return [_bare(item) for item in value] if isinstance(value, list) else value
++
++
++def _descriptions(value):
++    if isinstance(value, dict):
++        for key, item in value.items():
++            if key == "description" and isinstance(item, str):
++                yield item
++            else:
++                yield from _descriptions(item)
++    elif isinstance(value, list):
++        for item in value:
++            yield from _descriptions(item)
++
++
++@pytest.fixture(autouse = True)
++def no_tokenizer(monkeypatch):
++    monkeypatch.setattr(studio_tools, "_loaded_token_counter", lambda _window: None)
++
++
++def test_tools_that_fit_are_not_touched():
++    assert fit_tool_descriptions(EVERY_TOOL, 32_768) is EVERY_TOOL
++    one = [studio_tools.WEB_SEARCH_TOOL]
++    assert fit_tool_descriptions(one, 4096) == one
++
++
++@pytest.mark.parametrize("window", [2048, 4096, 8192])
++def test_a_small_window_keeps_every_tool_parameter_and_type(window):
++    before = copy.deepcopy(EVERY_TOOL)
++    fitted = fit_tool_descriptions(EVERY_TOOL, window)
++    assert _tokens(fitted) < _tokens(EVERY_TOOL)
++    assert _bare(fitted) == _bare(EVERY_TOOL)
++    assert EVERY_TOOL == before
++    # Whole sentences from the start of what was there, and one about each tool at least.
++    full = list(_descriptions(EVERY_TOOL))
++    assert all(any(text.startswith(part) for text in full) for part in _descriptions(fitted))
++    assert all(tool["function"]["description"] for tool in fitted)
++
++
++def test_more_room_says_more():
++    sizes = [_tokens(fit_tool_descriptions(EVERY_TOOL, window)) for window in (4096, 8192, 16_384)]
++    assert sizes == sorted(sizes) and sizes[0] < sizes[1] < sizes[2]
++    assert sizes[1] <= 8192 * TOOLS_SHARE * 1.05
++
++
++def test_the_same_window_always_gets_the_same_words():
++    assert fit_tool_descriptions(EVERY_TOOL, 4096) == fit_tool_descriptions(EVERY_TOOL, 4096)
++
++
++def test_an_abbreviation_does_not_end_a_sentence():
++    tool = {
++        "type": "function",
++        "function": {
++            "name": "save",
++            "description": "Save a fact, e.g. You prefer tea. Then stop.",
++            "parameters": {"type": "object", "properties": {}},
++        },
++    }
++    assert (
++        brief([tool], 1, 100)[0]["function"]["description"] == "Save a fact, e.g. You prefer tea."
++    )
++
++
++def test_mcp_tools_stay_as_they_are_and_in_place():
++    listing = {
++        "type": "function",
++        "function": {
++            "name": "mcp_tool_search",
++            "description": "Find a tool. Available: mail, calendar. " * 40,
++            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
++        },
++    }
++    server = copy.deepcopy(listing)
++    server["function"]["name"] = "mcp__mail__send"
++    fitted = fit_tool_descriptions([*EVERY_TOOL, listing, server, EVERY_TOOL[0]], 4096)
++    assert fitted[-3:-1] == [listing, server]
++    assert [tool["function"]["name"] for tool in fitted[: len(EVERY_TOOL)]] == [
++        tool["function"]["name"] for tool in EVERY_TOOL
++    ]
++
++
++def test_the_model_counts_its_own_tokens(monkeypatch):
++    asked = []
++    monkeypatch.setattr(
++        studio_tools,
++        "_loaded_token_counter",
++        lambda _window: lambda text: asked.append(text) or 900,
++    )
++    assert fit_tool_descriptions(EVERY_TOOL, 8192) == EVERY_TOOL
++    assert len(asked) == 1
++
++
++def _selected(monkeypatch, loaded, **kwargs):
++    from routes import inference
++
++    monkeypatch.setattr(inference, "_monitor_context_length", lambda: loaded)
++    monkeypatch.setattr(inference, "_enabled_agent_skills", lambda: [])
++    payload = inference.ChatCompletionRequest(
++        model = "local",
++        messages = [{"role": "user", "content": "hi"}],
++        enabled_tools = ["web_search", "python", "terminal", "edit_file", "render_html"],
++    )
++    return asyncio.run(
++        inference._select_request_tools(payload, tools_on = True, mcp_allowed = False, **kwargs)
++    )
++
++
++def test_a_local_model_gets_tools_sized_for_its_window(monkeypatch):
++    engine = SimpleNamespace()
++    small = _selected(monkeypatch, 2048, engine = engine)
++    large = _selected(monkeypatch, 131_072, engine = engine)
++    assert _tokens(small) < _tokens(large)
++    assert _bare(small) == _bare(large)
++    # A connected provider is not described by the model that happens to be loaded here.
++    assert _selected(monkeypatch, 2048) == large
++    assert _selected(monkeypatch, None, window = 2048) == small
