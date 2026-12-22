@@ -9,7 +9,7 @@ Per backend (HIP, Vulkan), fully on GPU, -fa on, -lm none (no mmap), -c 262144 i
   studio  (ornith-q4, STUDIO=1) Unsloth Studio main, `unsloth run` default load: llama-server argv + one warm turn
 Writes OUT/status.json, OUT/SUMMARY.md and one log per run. Public inputs only, no token.
 """
-import json, os, platform, re, secrets, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
+import glob, json, os, platform, re, secrets, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
 
 LLAMA_REPO = "https://github.com/unslothai/llama.cpp"
 LLAMA_SHA = os.environ["LLAMA_SHA"]
@@ -186,9 +186,12 @@ def build(S, name):
         env, extra = r
     else:
         env, extra = dict(os.environ), ["-DGGML_VULKAN=ON"]
+        lib = next((x for x in sorted(glob.glob("/usr/lib/x86_64-linux-gnu/libvulkan.so*") + glob.glob("/usr/lib64/libvulkan.so*"))), None)
+        if lib:
+            extra.append("-DVulkan_LIBRARY=" + lib)
     flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF", "-DLLAMA_OPENSSL=OFF", "-DLLAMA_BUILD_TESTS=OFF",
              "-DBUILD_SHARED_LIBS=ON", "-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
-             "-DLLAMA_FATAL_WARNINGS=OFF"]
+             "-DLLAMA_FATAL_WARNINGS=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF"]
     Bd = os.path.join(W, "build-" + name); t = time.time()
     if run(["cmake", "-S", S, "-B", Bd] + flags + extra, os.path.join(OUT, "cmake-%s.log" % name), env=env):
         st["notes"].append("%s cmake failed" % name); return None
@@ -245,10 +248,15 @@ def bench(d, name, dev, M):
 
 
 # ---------- llama-server ----------
+KEYS = {}
+
+
 def http(port, path, body=None, timeout=1800):
+    h = {"Content-Type": "application/json"}
+    if port in KEYS:
+        h["Authorization"] = "Bearer " + KEYS[port]
     req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path),
-                                 data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Content-Type": "application/json"})
+                                 data=json.dumps(body).encode() if body is not None else None, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
@@ -400,6 +408,12 @@ def studio():
         pass
     sport = int(argv[argv.index("--port") + 1]) if "--port" in argv else None
     st["studio"]["server_port"] = sport
+    if sport and "--api-key-file" in argv:
+        try:
+            KEYS[sport] = open(argv[argv.index("--api-key-file") + 1]).read().strip()
+            print("::add-mask::" + KEYS[sport], flush=True)
+        except OSError:
+            pass
     if sport and wait_health(sport, None, 2400):
         st["studio"]["load_s"] = round(time.time() - t)
         try:
@@ -410,7 +424,10 @@ def studio():
     else:
         st["studio"]["error"] = "llama-server never healthy"
     st["studio"].update(pk.stop())
-    _kill_group(proc); rl.close(); save(); log("studio", st["studio"])
+    _kill_group(proc); rl.close()
+    lp = os.path.join(OUT, "studio-run.log")
+    open(lp, "w").write(re.sub(r"sk-unsloth-[0-9a-f]+", "sk-unsloth-REDACTED", open(lp, errors="replace").read()))
+    save(); log("studio", st["studio"])
 
 
 def _kill_group(proc):
