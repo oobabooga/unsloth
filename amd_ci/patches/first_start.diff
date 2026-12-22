@@ -1,0 +1,394 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index fa0f7aa41c..e028ee6e8c 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -690,6 +690,7 @@ from .diffusion_transformer_quant import (
+     RDNA_AUTO_W8A8_CACHED_BUILD,
+     RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY,
+     rdna_auto_w8a8_reason,
++    rdna_auto_w8a8_row,
+     rdna_eager_w8a8_reason,
+     rdna_explicit_int8_reason,
+     rdna_explicit_w8a8_reason,
+@@ -5755,6 +5756,50 @@ def _rdna_w8a8_quantise_planned(fam: Any, kwargs: dict, target_fn: Callable[[],
+         return False
+ 
+ 
++def _rdna_int8_planned(fam: Any, kwargs: dict, target: Any) -> bool:
++    """A ROCm RDNA pipeline load that will most likely run its denoiser as W8A8 (AUTO or an explicit int8 pick), asked
++    before the plan's own compile probe. Only starts the first-start builds early. Never raises."""
++    try:
++        if fam is None or _has_active_lora(kwargs.get("loras")):
++            return False
++        if _memory_request_forces_offload(
++            kwargs.get("memory_mode"), bool(kwargs.get("cpu_offload"))
++        ):
++            return False
++        speed = kwargs.get("speed_mode")
++        if speed is not None and normalize_speed_mode(speed) not in (SPEED_DEFAULT, SPEED_MAX):
++            return False
++        raw = kwargs.get("transformer_quant")
++        if raw is not None and str(raw).strip().lower() not in ("", "auto"):
++            if normalize_transformer_quant(raw) != TQ_INT8:
++                return False
++        return rdna_auto_w8a8_row(target, getattr(fam, "name", None)) is not None
++    except Exception:  # noqa: BLE001 - an early start only
++        return False
++
++
++def _first_start_attention(fam: Any, index: int) -> Optional[tuple]:
++    """(heads, head dim) when this family's denoiser races the INT8 attention kernel on ROCm card ``index`` by
++    default, else None: a first start then builds the race's kernels early. Never raises."""
++    try:
++        import torch
++
++        from . import diffusion_int8_attention_dispatch as dispatch
++        from .diffusion_int8_attention import mode
++        from .rocm_bf16 import _device_gfx_arch
++
++        cls = getattr(fam, "transformer_class", None)
++        if not dispatch.enabled() or mode() == "off":
++            return None
++        if cls not in dispatch.ROCM_AUTO_DITS.get(
++            (_device_gfx_arch(torch, index), sys.platform), ()
++        ):
++            return None
++        return dispatch.FIRST_START_ATTENTION.get(cls)
++    except Exception:  # noqa: BLE001
++        return None
++
++
+ def _kick_early_probe_prewarm(fam: Any, target: Any) -> bool:
+     """Compile the int8 probe kernels beside the weight reads, not after them. Never raises."""
+     try:
+@@ -5773,6 +5818,9 @@ def _kick_early_probe_prewarm(fam: Any, target: Any) -> bool:
+         producer = fused_on and cls in ("Flux2Transformer2DModel", "Flux3Transformer2DModel")
+         gelu = fused_on and cls == "FluxTransformer2DModel"
+         extra = {"gelu": True} if gelu else {}
++        attention = _first_start_attention(fam, index)
++        if attention is not None:
++            extra["attention"] = attention
+         return start_early_probe_prewarm(
+             index, rotated = rotated, producer = producer, logger = logger, **extra
+         )
+@@ -6420,6 +6468,27 @@ class DiffusionBackend:
+         # The INDEXED string, so _resolve_device_target can rebuild a selection an override would erase.
+         return target.torch_device, target.dtype
+ 
++    def _kick_rdna_first_start(self, fam: Any, kwargs: dict, token: Any, cancel_event: Any) -> None:
++        """ROCm RDNA int8: a first start builds its check kernels beside the plan's own compile probe and the weight
++        reads, not after them. Same rules as the kick after the plan (idle engine, live load). Never raises."""
++        try:
++            target = self._target_for_ordinal(fam, kwargs.get("gpu_ordinal"))
++            if not _rdna_int8_planned(fam, kwargs, target):
++                return
++            from . import diffusion_int8_gemm  # noqa: F401 - its cold imports outside the lock
++
++            with self._load_cancel_lock:
++                if (
++                    self._state is None
++                    and self._active_generate_cancel is None
++                    and self._load_token == token
++                    and not self._unload_waiters
++                    and not (cancel_event is not None and cancel_event.is_set())
++                ):
++                    _kick_early_probe_prewarm(fam, target)
++        except Exception:  # noqa: BLE001 - an early start only
++            pass
++
+     def _stop_load_prefetch(self, join_probes: bool = True) -> None:
+         """End a load's page-cache prefetch and join the early probe warm-up: kernel timing follows, alone.
+         ``join_probes=False`` only where a new prefetch starts and no timing follows (the warm-up keeps compiling)."""
+@@ -8589,6 +8658,8 @@ class DiffusionBackend:
+                 if checkpoint_base:
+                     kwargs["_checkpoint_base"] = checkpoint_base
+             kwargs["base_repo"] = base
++            if kind == "pipeline":
++                self._kick_rdna_first_start(fam, kwargs, token, cancel_event)
+             # The plan already priced the dense encoder. Never repeat its online probes offline.
+             planned_bf16 = kwargs.pop("planned_te_bf16_auto", False) and local_files_only
+             required_te = kwargs.pop("require_cached_text_encoder", None)
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index e8a1de1834..a75e593f90 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -2144,6 +2144,59 @@ def _long_check(device: Any, dtype: Any, head_dim: int, impl: str) -> Optional[d
+     return found
+ 
+ 
++def _prebuild(device: Any, dtype: Any, heads: int, head_dim: int, timed: bool) -> None:
++    """Compile the Triton kernels ``_check`` is about to launch on several threads (Triton compiles outside the GIL),
++    ROCm only. Never raises: a kernel that does not build here is built, and judged, by the check."""
++    from .diffusion_native_w8a8_rdna import parallel_build_workers
++
++    if not _is_rocm() or parallel_build_workers() < 2:
++        return
++    try:
++        import torch
++        from concurrent.futures import ThreadPoolExecutor
++        from . import diffusion_int8_attention_triton as triton_kernel
++
++        config = device_config(_device_index(torch.device(device)), head_dim, "triton")
++        short = select_config(config, 0)
++        jobs = [(1000, 1000, min(int(heads), 4), short)]
++        jobs += [(tokens, tokens, int(heads), short) for tokens in RACE_TOKENS if timed]
++        if config.get("long_keys"):
++            lengths = int(config["long_keys"]) + LONG_PROBE_EXTRA, _long_aligned_keys(config)
++            layouts = [config]
++            if config.get("long_vblk_heads") and vblk_enabled():
++                layouts.append({**config, "vblk": 1})
++            jobs += [
++                (LONG_PROBE_QUERIES, keys, LONG_PROBE_HEADS, c) for keys in lengths for c in layouts
++            ]
++
++        def build(job: tuple) -> None:
++            queries, keys, n, cfg = job
++            triton_kernel.BUILD.on = True
++            try:
++                x = torch.empty((1, keys, n, head_dim), device = device, dtype = dtype)
++                _run(x[:, :queries], x, x, "triton", config = cfg)
++            except Exception:  # noqa: BLE001 - the check launches it again and reports
++                pass
++            finally:
++                triton_kernel.BUILD.on = False
++
++        with ThreadPoolExecutor(min(parallel_build_workers(), len(jobs))) as pool:
++            list(pool.map(build, jobs))
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def prebuild_check_kernels(index: int, heads: int, head_dim: int) -> None:
++    """``_prebuild`` ahead of the load that will run the check (bf16, timed). Never raises."""
++    try:
++        import torch
++        if implementation(index, head_dim) == "triton":
++            with torch.cuda.device(index):
++                _prebuild(torch.device("cuda", index), torch.bfloat16, heads, head_dim, True)
++    except Exception:  # noqa: BLE001 - the check builds them
++        pass
++
++
+ def _check(
+     device: Any,
+     dtype: Any,
+@@ -2159,6 +2212,8 @@ def _check(
+     import torch
+ 
+     out: dict = {"ok": False, "ms": {}, "min_tokens": None, "impl": impl}
++    if impl == "triton":
++        _prebuild(device, dtype, heads, head_dim, timed)
+     try:
+         with torch.no_grad():
+             q, k, v = probe_inputs(device, dtype, 1000, min(int(heads), 4), head_dim)
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index 1b174eecb0..62d7435675 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -114,6 +114,11 @@ ROCM_AUTO_DITS: dict = {
+         }
+     ),
+ }
++# (heads, head dim) of the DiTs whose first start builds the check's kernels while the weights are read
++FIRST_START_ATTENTION: dict = {
++    "Flux3Transformer2DModel": (24, 128),
++    "QwenImage21Transformer2DModel": (32, 128),
++}
+ # processors that already run the kernel themselves
+ _STRIDED_FLAG = "_unsloth_int8"
+ # Blocks kept native under Auto (forced or NATIVE_BLOCKS_ENV=0 routes them): Qwen-Image-2.1 block 0 INT8 rel L2 error
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_triton.py b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+index e66573f746..193a494086 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_triton.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+@@ -27,6 +27,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import math
++import threading
+ import types
+ from typing import Any, Optional
+ from .diffusion_compiling import is_compiling as _thread_compiling
+@@ -1223,6 +1224,10 @@ def _launcher(
+         return None
+ 
+ 
++# ``BUILD.on`` (per thread): ``_launch`` only compiles, so the launch that follows finds the kernel in Triton's cache
++BUILD = threading.local()
++
++
+ def _launch(kernel: Any, plan: dict, name: str, tensors: tuple) -> None:
+     """``kernel[grid](*tensors, *scalars, **meta)`` of the plan. The first call per device goes through Triton's
+     launch (compile or cache lookup, argument specialisation); later calls on that device hand the same arguments
+@@ -1230,6 +1235,9 @@ def _launch(kernel: Any, plan: dict, name: str, tensors: tuple) -> None:
+     pay the per-argument specialisation again. Taken only while every tensor is 16-byte aligned, as at the first
+     call (the alignment is part of what was compiled); any failure falls back to the regular launch for good."""
+     grid, scalars, meta = plan[name + "_grid"], plan[name + "_args"], plan[name + "_meta"]
++    if getattr(BUILD, "on", False):
++        kernel.warmup(*tensors, *scalars, grid = grid, **meta)
++        return
+     # TRITON_INTERPRET or no Triton: no compiled JITFunction to hand arguments to
+     if (
+         triton is not None
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index db3d6894c5..a6e127aeb3 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -5236,6 +5236,7 @@ def start_early_probe_prewarm(
+     producer: bool,
+     logger: Any = None,
+     gelu: bool = False,
++    attention: Optional[tuple] = None,
+ ) -> bool:
+     """Run ``_prewarm_probes``' compiles in a thread during the disk-bound load (saved 10-14 s on a new L4).
+ 
+@@ -5248,7 +5249,7 @@ def start_early_probe_prewarm(
+         import torch
+ 
+         if is_rocm_torch(torch):
+-            return torch.cuda.is_available() and _start_rdna_parity_prewarm(index)
++            return torch.cuda.is_available() and _start_rdna_parity_prewarm(index, attention)
+         if int8_gemm_mode() == "off":
+             return False
+         from .diffusion_convrot_quant import verdict_file_present
+@@ -5282,21 +5283,37 @@ def start_early_probe_prewarm(
+         return False
+ 
+ 
+-def _rdna_parity_run(index: int) -> None:
++def _rdna_parity_run(index: int, attention: Optional[tuple] = None) -> None:
++    builds = None
+     try:
+         import torch
+ 
+-        from .diffusion_native_w8a8_rdna import prepare
++        from .diffusion_native_w8a8_rdna import first_start, prepare
+ 
+-        prepare(torch.device("cuda", int(index)))
++        device = torch.device("cuda", int(index))
++        if attention is not None and first_start(device):
++            from .diffusion_int8_attention import prebuild_check_kernels
++            builds = threading.Thread(
++                target = prebuild_check_kernels,
++                args = (index, *attention),
++                name = "unsloth-int8-attention-early",
++                daemon = True,
++            )
++            builds.start()
++        prepare(device)
+         _EARLY_DONE[index] = ("rdna_parity",)
+     except Exception:  # noqa: BLE001
+         pass
++    finally:
++        # joined with this thread, so no timed check runs beside a build
++        if builds is not None and builds.ident is not None:
++            builds.join()
+ 
+ 
+-def _start_rdna_parity_prewarm(index: int) -> bool:
++def _start_rdna_parity_prewarm(index: int, attention: Optional[tuple] = None) -> bool:
+     """ROCm RDNA: ``diffusion_native_w8a8_rdna.prepare`` (cold Triton compiles) beside the load's reads; its lock
+-    makes the load's own call wait for it. Never raises."""
++    makes the load's own call wait for it. ``attention`` = (heads, head dim) of a DiT whose INT8 attention check
++    follows: its kernels are built beside it on a first start. Never raises."""
+     try:
+         from .diffusion_native_w8a8_rdna import rdna_triton_disabled
+ 
+@@ -5307,7 +5324,7 @@ def _start_rdna_parity_prewarm(index: int) -> bool:
+                 return False
+             thread = threading.Thread(
+                 target = _rdna_parity_run,
+-                args = (index,),
++                args = (index, attention),
+                 name = "unsloth-rdna-parity-early",
+                 daemon = True,
+             )
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 6f674fcec1..8bd2e3d438 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -1071,6 +1071,34 @@ def _probe_oom(torch: Any, exc: BaseException) -> bool:
+         return False
+ 
+ 
++def _parity_slot(arch: str) -> str:
++    # a probe with the packed kernel off by env never checks it: keep its verdict apart
++    slot = f"parity:{arch}" + (":rotq_rows" if rotq_fast_disabled() or _ROTQ_OVERRIDDEN else "")
++    if any(
++        zero_tail(_mm_cfg(m, k, arch)) for m, k in ((1, 1), (1024, _SHORT_K), (1024, _SHORT_K + 1))
++    ):
++        slot += ":zero_tail"
++    return slot
++
++
++def first_start(device: Any = None) -> bool:
++    """No parity result of this card in this process nor on disk: ``prepare`` will build and probe. Never raises."""
++    if rdna_triton_disabled():
++        return False
++    try:
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch
++
++        key = _key(device)
++        arch = _device_gfx_arch(torch, key.index)
++        if key in _STATE["devices"] or not _ARCH.match(arch):
++            return False
++        return _stored_parity(key, _parity_slot(arch)) is None
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def prepare(device: Any = None) -> bool:
+     if rdna_triton_disabled():
+         return False
+@@ -1102,15 +1130,7 @@ def prepare(device: Any = None) -> bool:
+         elif _ops() is None:
+             why = "no torch.library.custom_op"
+         else:
+-            # a probe with the packed kernel off by env never checks it: keep its verdict apart
+-            slot = f"parity:{arch}" + (
+-                ":rotq_rows" if rotq_fast_disabled() or _ROTQ_OVERRIDDEN else ""
+-            )
+-            if any(
+-                zero_tail(_mm_cfg(m, k, arch))
+-                for m, k in ((1, 1), (1024, _SHORT_K), (1024, _SHORT_K + 1))
+-            ):
+-                slot += ":zero_tail"
++            slot = _parity_slot(arch)
+             stored = _stored_parity(key, slot)
+             if stored is not None:
+                 why = stored[0]
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 80da0e6719..83f56fc107 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1790,8 +1790,8 @@ def _rdna_compile_tier_proven(target: Any) -> bool:
+         return False
+ 
+ 
+-def rdna_auto_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+-    """Measured reason AUTO picks W8A8 for ``family`` on ROCm RDNA, else None. Kill switch UNSLOTH_NATIVE_INT8_ACT=0."""
++def rdna_auto_w8a8_row(target: Any, family: Optional[str]) -> Optional[str]:
++    """``rdna_auto_w8a8_reason`` before its compile probe."""
+     name = str(family or "").strip().lower()
+     reason = _FAMILY_RDNA_AUTO_W8A8.get(name)
+     if reason is None or not _rocm_cuda(target) or not native_quant_host(target):
+@@ -1808,11 +1808,15 @@ def rdna_auto_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+         return None
+     if native_quant_scheme(target, TQ_INT8, family = family) != TQ_INT8:
+         return None
+-    if not _rdna_compile_tier_proven(target):
+-        return None
+     return reason
+ 
+ 
++def rdna_auto_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
++    """Measured reason AUTO picks W8A8 for ``family`` on ROCm RDNA, else None. Kill switch UNSLOTH_NATIVE_INT8_ACT=0."""
++    reason = rdna_auto_w8a8_row(target, family)
++    return reason if reason is not None and _rdna_compile_tier_proven(target) else None
++
++
+ _FAMILY_RDNA_EXPLICIT_W8A8: dict[str, str] = _profile_table("rdna_explicit_w8a8", quant = True)
+ 
+ # Only archs with measured W8A8 rows (kernels accept all gfx11/12); others stay weight-only. Widen per measurement.
