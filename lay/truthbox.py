@@ -7,7 +7,7 @@ ap = argparse.ArgumentParser(); ap.add_argument("--work", default="."); ap.add_a
 H = os.path.dirname(os.path.abspath(__file__)); W = os.path.abspath(A.work); O = W + "/out"; T0 = time.time(); os.makedirs(O, exist_ok=True)
 for d in ("dl", "m", "bins", "t"): os.makedirs(W + "/" + d, exist_ok=True)
 st = {"void": [], "arms": {}}
-def sha(p):
+def shasum(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
         for b in iter(lambda: f.read(1 << 22), b""): h.update(b)
@@ -26,7 +26,7 @@ def fetch(url, p, sha=None):
     for k in range(6):
         if subprocess.call(["curl", "-sfL", "-C", "-", "--retry", "5", "--connect-timeout", "30", "-o", p, url]) == 0: break
         time.sleep(10)
-    if sha and sha(p) != sha: st["void"].append("sha256 " + p); end(1)
+    if sha and shasum(p) != sha: st["void"].append("sha256 " + p); end(1)
     open(p + ".ok", "w").close(); log("have", os.path.basename(p), os.path.getsize(p))
 UP = "https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-vulkan-x64.tar.gz"
 R142 = "https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38/app-b13171-mix-036ab38-linux-x64-vulkan.tar.gz"; R142S = "92d24cc46f558e7c51b5233b97bea71b9a736ba904e91cf7114f34022b48e586"
@@ -75,7 +75,7 @@ def get(fs):
     for r in ("/root/w/models",):
         for p in glob.glob(r + "/**/" + n, recursive=True):
             q = [os.path.join(os.path.dirname(p), os.path.basename(x[0])) for x in fs]
-            if all(os.path.exists(x) for x in q) and sha(p) == fs[0][1]: log("found", p); return p
+            if all(os.path.exists(x) for x in q) and shasum(p) == fs[0][1]: log("found", p); return p
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(2) as ex: list(ex.map(lambda x: fetch(R + x[0], W + "/m/" + os.path.basename(x[0]), x[1]), fs))
     return W + "/m/" + os.path.basename(fs[0][0])
