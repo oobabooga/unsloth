@@ -40,6 +40,7 @@ static double ms(clk::time_point a) { return std::chrono::duration<double, std::
 #endif
 static const uint64_t ROW = 72, VOC = VOC_N, HEADS = 16, TBL = ROW*VOC*HEADS, PG = 4096;
 static const int UB = 1024, NUB = 8, GATHER_T = 12;
+static int GROUP = 1; // ubatches whose rows are needed at once (r15 computes up to 4 together)
 static double GPU_MS = 160; // compute time of one ubatch, the disk can work meanwhile
 static uint64_t rs = 88172645463325252ull;
 static uint64_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
@@ -72,14 +73,14 @@ static const char * cold(const char * f) { // drop the standby pages: needs admi
     HANDLE h = CreateFileA(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL); if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     return how;
 }
-static HANDLE hdisk = INVALID_HANDLE_VALUE, hd = INVALID_HANDLE_VALUE;
+static HANDLE hdisk = INVALID_HANDLE_VALUE, hd = INVALID_HANDLE_VALUE; static char fname[600];
 static dstat disk_stat() { dstat d; DISK_PERFORMANCE p; DWORD n; if (DeviceIoControl(hdisk, IOCTL_DISK_PERFORMANCE, NULL, 0, &p, sizeof(p), &n, NULL)) { d.mb = p.BytesRead.QuadPart/1e6; d.n = p.ReadCount; d.ms = p.ReadTime.QuadPart/1e4; } return d; }
 static void disk_open(const char * f) {
-    char full[600], v[16]; GetFullPathNameA(f, 600, full, NULL); snprintf(v, 16, "\\\\.\\%c:", full[0]); hdisk = CreateFileA(v, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    char full[600], v[16]; GetFullPathNameA(f, 600, full, NULL); snprintf(fname, 600, "%s", full); snprintf(v, 16, "\\\\.\\%c:", full[0]); hdisk = CreateFileA(v, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     hd = CreateFileA(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL); if (hd == INVALID_HANDLE_VALUE) printf("direct open failed\n");
 }
 static void disk_close() { CloseHandle(hd); }
-static bool direct_read(void * b, uint64_t p) { OVERLAPPED o{}; o.Offset = (DWORD) (p*PG); o.OffsetHigh = (DWORD) ((p*PG) >> 32); DWORD n; return ReadFile(hd, b, PG, &n, &o) && n == PG; }
+static bool direct_read(void * b, uint64_t p) { thread_local HANDLE hd = CreateFileA(fname, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL); OVERLAPPED o{}; o.Offset = (DWORD) (p*PG); o.OffsetHigh = (DWORD) ((p*PG) >> 32); DWORD n; return ReadFile(hd, b, PG, &n, &o) && n == PG; }
 static size_t resident(const std::vector<uint64_t> & pg) { size_t n = 0; for (uint64_t p : pg) { PSAPI_WORKING_SET_EX_INFORMATION w; w.VirtualAddress = base + p*PG; if (QueryWorkingSetEx(GetCurrentProcess(), &w, sizeof(w)) && w.VirtualAttributes.Valid) n++; } return n; }
 static void pf_today(const std::vector<uint64_t> & pg) {
     std::vector<WIN32_MEMORY_RANGE_ENTRY> e; for (uint64_t p : pg) { if (!e.empty() && (char *) e.back().VirtualAddress + e.back().NumberOfBytes == base + p*PG) e.back().NumberOfBytes += PG; else e.push_back({ base + p*PG, PG }); }
@@ -177,9 +178,22 @@ int main(int argc, char ** argv) {
     const char * f = argv[1]; const int reps = argc > 2 ? atoi(argv[2]) : 3; const bool g = argc > 3 && atoi(argv[3]); const std::string only = argc > 4 ? argv[4] : "";
     if (g) { auto t = clk::now(); if (!gen(f)) { printf("cannot write the file\n"); return 1; } printf("file written: %.0f MB in %.1f s\n", TBL/1e6, ms(t)/1e3); }
     disk_open(f); for (int r = 0; r < 2; r++) { probe(1, 4000); probe(8, 4000); probe(32, 3000); probe(64, 3000); }
+    for (int thr : { 1, 4 }) { // the whole table read once in the background
+        const char * how = cold(f); auto t = clk::now(); std::atomic<uint64_t> k{0}; const uint64_t B = 8 << 20;
+        par(thr, [&](int) { FILE * h = fopen(f, "rb"); setvbuf(h, NULL, _IONBF, 0); std::vector<char> b(B); for (uint64_t o; (o = k.fetch_add(B)) < TBL;) {
+#ifdef _WIN32
+            _fseeki64(h, o, SEEK_SET);
+#else
+            fseeko(h, o, SEEK_SET);
+#endif
+            if (!fread(b.data(), 1, B, h)) printf("read failed\n"); } fclose(h); });
+        printf("WHOLE TABLE read once with %d threads: %.1f s, %.0f MB/s (%s)\n", thr, ms(t)/1e3, TBL/1e3/ms(t), how);
+    }
     struct A { std::string n; int kind, thr, ahead, adv; }; // kind 0 faults, 1 today, 2 vector, 3 threads
     std::vector<A> arms = { { "faults", 0, 0, 0, 0 }, { "today", 1, 0, 0, 0 }, { "today_normal", 1, 0, 0, 1 }, { "faults_normal", 0, 0, 0, 1 }, { "vector", 2, 0, 0, 0 }, { "threads16", 3, 16, 0, 0 }, { "threads64", 3, 64, 0, 0 },
-        { "today_ahead", 1, 0, 1, 0 }, { "vector_ahead", 2, 0, 1, 0 }, { "threads16_ahead", 3, 16, 1, 0 }, { "threads64_ahead", 3, 64, 1, 0 }, { "warm", 0, 0, 0, 0 } };
+        { "today_ahead", 1, 0, 1, 0 }, { "vector_ahead", 2, 0, 1, 0 }, { "threads16_ahead", 3, 16, 1, 0 }, { "threads64_ahead", 3, 64, 1, 0 }, { "par2", 4, 2, 0, 0 }, { "par4", 4, 4, 0, 0 }, { "par8", 4, 8, 0, 0 }, { "par16", 4, 16, 0, 0 }, { "par4_ahead", 4, 4, 1, 0 }, { "par8_ahead", 4, 8, 1, 0 }, { "merge64k", 5, 16, 0, 0 }, { "vector_par4", 6, 4, 0, 0 }, { "warm", 0, 0, 0, 0 } };
+    if (argc > 5) GROUP = atoi(argv[5]);
+    printf("ubatches needed at once: %d\n", GROUP);
     std::map<std::string, std::vector<double>> st, dec, tot;
     for (int r = 0; r < reps; r++) for (size_t ai = 0; ai < arms.size(); ai++) {
         const A & a = arms[(ai + r*5) % arms.size()]; if (!only.empty() && ("," + only + ",").find("," + a.n + ",") == std::string::npos) continue;
@@ -189,12 +203,21 @@ int main(int argc, char ** argv) {
         if (a.n == "warm") pf_threads(pages(rows, 0, rows.size()), 64);
         std::vector<uint64_t> all = pages(rows, 0, rows.size()); const size_t res0 = resident(all); const dstat s0 = disk_stat();
         double stall = 0, call = 0, first = 0; std::vector<std::thread> bg; auto t0 = clk::now();
-        auto fetch = [&](const std::vector<uint64_t> & p) { if (a.kind == 1) pf_today(p); if (a.kind == 2 && !pf_vec(p)) pf_today(p); if (a.kind == 3) pf_threads(p, a.thr); };
-        if (a.ahead) bg.emplace_back([&] { for (int u = 0; u < NUB; u++) fetch(pages(rows, u*per, (u + 1)*per)); }); // in the order of the ubatches
-        for (int u = 0; u < NUB; u++) {
-            auto t = clk::now(); if (!a.ahead) { fetch(pages(rows, u*per, (u + 1)*per)); call += ms(t); }
-            std::atomic<uint64_t> s{0}; par(GATHER_T, [&](int i) { uint64_t x = 0; char b[72]; for (size_t k = u*per + i; k < (size_t) (u + 1)*per; k += GATHER_T) { memcpy(b, base + rows[k]*ROW, ROW); x += (unsigned char) b[0] + (unsigned char) b[71]; } s += x; });
-            sum_sink += s; const double d = ms(t); stall += d; if (!u) first = d; std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(GPU_MS));
+        auto fetch = [&](const std::vector<uint64_t> & p) { if (a.kind == 1) pf_today(p); if (a.kind == 2 && !pf_vec(p)) pf_today(p); if (a.kind == 3) pf_threads(p, a.thr);
+            if (a.kind == 5) { // join pages that lie less than 64 KB apart, read what is between them too
+                std::vector<uint64_t> q; for (uint64_t x : p) { if (!q.empty() && x - q.back() < (uint64_t) a.thr) for (uint64_t y = q.back() + 1; y < x; y++) q.push_back(y); q.push_back(x); } pf_today(q);
+            }
+            if (a.kind == 6) par(a.thr, [&](int i) { const size_t n = p.size(), T = a.thr; std::vector<uint64_t> q(p.begin() + n*i/T, p.begin() + n*(i + 1)/T); if (!pf_vec(q)) pf_today(q); });
+            if (a.kind == 4) par(a.thr, [&](int i) { const size_t n = p.size(), T = a.thr; pf_today(std::vector<uint64_t>(p.begin() + n*i/T, p.begin() + n*(i + 1)/T)); }); };
+        if (a.ahead) bg.emplace_back([&] { for (int u = 1; u < NUB; u++) fetch(pages(rows, u*per, (u + 1)*per)); }); // in the order of the ubatches
+        for (int g = 0; g < NUB; g += GROUP) {
+            auto t = clk::now();
+            const bool own_first = a.ahead && !g; // the first ubatch reads its own rows, the thread starts behind it
+            if (!a.ahead) { for (int u = g; u < g + GROUP; u++) fetch(pages(rows, u*per, (u + 1)*per)); call += ms(t); } else if (own_first) fetch(pages(rows, 0, per));
+            for (int u = g; u < g + GROUP; u++) {
+                std::atomic<uint64_t> s{0}; par(GATHER_T, [&](int i) { uint64_t x = 0; char b[72]; for (size_t k = u*per + i; k < (size_t) (u + 1)*per; k += GATHER_T) { memcpy(b, base + rows[k]*ROW, ROW); x += (unsigned char) b[0] + (unsigned char) b[71]; } s += x; }); sum_sink += s;
+            }
+            const double d = ms(t); stall += d; if (!g) first = d; std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(GPU_MS*GROUP));
         }
         const double total = ms(t0); for (auto & x : bg) x.join(); const dstat s1 = disk_stat(); const double busy = ms(t0);
         // decode: 200 steps of 4 new tokens (one sampled, three drafted), 64 rows each, cold
