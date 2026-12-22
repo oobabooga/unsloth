@@ -1,0 +1,1291 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index b3e3b48d67..35fa77f725 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -3090,6 +3090,11 @@ def _unified_memory_shortfall_text(plan: Any, family: Optional[str]) -> Optional
+     )
+ 
+ 
++def unified_memory_shortfall(plan: Any) -> bool:
++    """Whether ``plan``'s weights are past the unified-memory budget, whatever override would load them anyway."""
++    return _unified_memory_shortfall_text(plan, None) is not None
++
++
+ def unified_memory_shortfall_message(plan: Any, *, family: Optional[str] = None) -> Optional[str]:
+     """On UNIFIED device memory, a user-facing refusal when the WEIGHTS alone cannot fit the safe
+     budget (else None).
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index e7a1875075..32bdbf8fae 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -2584,6 +2584,8 @@ class _VideoLoadState:
+     denoiser_host_copy: bool = False
+     # MiniMax-H3: conditioner streamed leaf by leaf (VRAM floor counts its streamed footprint).
+     te_streamed: bool = False
++    # Unified memory too small for the whole set: the conditioner is read from its file for each new prompt.
++    te_from_file: bool = False
+     # MiniMax-H3: video_minimax_h3_residency.H3Residency of a streamed denoiser, re-fitted per request.
+     h3_residency: Any = None
+     resolved: Optional[dict] = None
+@@ -4062,8 +4064,11 @@ def _h3_request_vae_gb(state: Any) -> Optional[float]:
+     if (
+         not getattr(state, "denoiser_pinned", False)
+         or not getattr(state, "te_streamed", False)
+-        or getattr(state, "transformer_quant", None) is not None
+         or getattr(state, "denoiser_streamed", False)
++        or (
++            getattr(state, "transformer_quant", None) is not None
++            and not getattr(state, "te_from_file", False)
++        )
+     ):
+         return None
+     return _h3_vae_device_gb(getattr(state, "pipe", None))
+@@ -15322,11 +15327,14 @@ class VideoBackend:
+         te_scheme: Optional[str] = None,
+         device_memory: Optional[DeviceMemory] = None,
+         pipe: Any = None,
+-    ) -> None:
+-        """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device."""
++    ) -> bool:
++        """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device.
++
++        True when the whole set does not fit but everything except the conditioner does, so the conditioner has to
++        be read from its file for each prompt; False keeps the normal placement."""
+         components = getattr(fam, "bf16_components_gb", None)
+         if not components:
+-            return
++            return False
+         import torch
+ 
+         # Same rule as the conventional path: the table is bf16, so an fp32 promotion on an accelerator doubles it.
+@@ -15347,24 +15355,36 @@ class VideoBackend:
+             te_scheme, bf16_gb = h3_bf16_te_gb(text_encoder_gb, pipe = pipe)
+         )
+         mib_per_gb = 1000.0**3 / (1024.0 * 1024.0)
+-        plan = plan_diffusion_memory(
+-            target = target,
+-            device_memory = (
+-                device_memory
+-                if device_memory is not None
+-                else settled_snapshot_device_memory(target)
+-            ),
+-            model_dense_mib = int(
+-                (transformer_gb + text_encoder_gb + vae_gb) * dtype_scale * mib_per_gb
+-            ),
+-            runtime_headroom_mib = estimate_video_runtime_mib(
+-                width = fam.resolution_presets[0][0],
+-                height = fam.resolution_presets[0][1],
+-                num_frames = fam.default_num_frames,
+-            ),
+-            requested_mode = normalize_memory_mode(memory_mode),
+-        )
+-        raise_on_unified_memory_shortfall(plan, family = getattr(fam, "name", None), logger = logger)
++        if device_memory is None:
++            device_memory = settled_snapshot_device_memory(target)
++
++        def _plan(weights_gb: float) -> Any:
++            return plan_diffusion_memory(
++                target = target,
++                device_memory = device_memory,
++                model_dense_mib = int(weights_gb * dtype_scale * mib_per_gb),
++                runtime_headroom_mib = estimate_video_runtime_mib(
++                    width = fam.resolution_presets[0][0],
++                    height = fam.resolution_presets[0][1],
++                    num_frames = fam.default_num_frames,
++                ),
++                requested_mode = normalize_memory_mode(memory_mode),
++            )
++
++        family = getattr(fam, "name", None)
++        plan = _plan(transformer_gb + text_encoder_gb + vae_gb)
++        from .diffusion_memory import unified_memory_shortfall
++        from .video_minimax_h3_te import h3_te_file_stream_supported
++
++        from_file = h3_te_file_stream_supported(te_scheme) and unified_memory_shortfall(plan)
++        if from_file:
++            from .video_minimax_h3 import H3_VAE_BUILT_GB
++            from .video_minimax_h3_te_file import H3_TE_FILE_STREAM_GB
++
++            # The least this load can hold, so also the number a refusal names.
++            plan = _plan(transformer_gb + H3_TE_FILE_STREAM_GB + min(vae_gb, H3_VAE_BUILT_GB))
++        raise_on_unified_memory_shortfall(plan, family = family, logger = logger)
++        return bool(from_file)
+ 
+     def _load_h3_modular_pipeline(
+         self,
+@@ -15534,7 +15554,7 @@ class VideoBackend:
+                 te_index_declined = True
+         # Keep the pre-seed free pool: re-reading after seeding double-counts hosted components.
+         preseed_memory = settled_snapshot_device_memory(umem_target)
+-        self._raise_on_modular_unified_shortfall(
++        te_from_file = self._raise_on_modular_unified_shortfall(
+             fam,
+             target = umem_target,
+             dtype = dtype,
+@@ -15778,6 +15798,7 @@ class VideoBackend:
+                 # The staging fetch accepted either cache root; this lookup searches only the live one.
+                 local_files_only = local_files_only,
+                 logger = logger,
++                **({"from_file": True} if te_from_file else {}),
+             )
+             if text_encoder is None:
+                 # Best-effort like the denoiser: missing, unreadable or mismatched artifacts stay dense, not fail.
+@@ -15811,6 +15832,7 @@ class VideoBackend:
+                     auto_available = False,
+                 )
+             )
++        te_from_file = bool(te_from_file) and text_encoder_quant_engaged is not None
+         # Pass the token again or gated components load anonymously; workflow= narrows names, not blocks.
+         if (scheme is not None and transformer_quant_engaged is None) or (
+             te_scheme is not None and text_encoder_quant_engaged is None
+@@ -15975,7 +15997,7 @@ class VideoBackend:
+             whole_set_resident = effective_speed != SPEED_OFF and _h3_dense_denoiser_fits(
+                 whole_set_sizes, free_before_placement
+             )
+-            if whole_set_resident:
++            if te_from_file or whole_set_resident:
+                 from .video_minimax_h3_vae import place_rocm_decoder_pitch
+ 
+                 place_rocm_decoder_pitch(
+@@ -15985,18 +16007,33 @@ class VideoBackend:
+                     workflow = workflow,
+                     logger = logger,
+                 )
++                if te_from_file:
++                    # One memory pool: a rotation or a streamed denoiser would only copy it onto itself, and the load
++                    # guard has already priced the denoiser and the VAEs beside one conditioner layer.
++                    from .video_minimax_h3_te_file import h3_te_file_stream
++                    h3_te_file_stream(pipe.text_encoder).place(device)
++                    te_streamed = "file"
+                 # If it fits, skip enable_auto_cpu_offload (host RAM); pipe.to is safe at load, not mid-block.
+                 _h3_place_whole_set(pipe, device, logger)
+                 offload_policy = "none"
+                 # Resident and hookless, which is the condition the regional compile needs.
+                 denoiser_pinned = denoiser is not None
+-                logger.info(
+-                    "video.h3_placement: the whole component set fits on this device (%.1f GB "
+-                    "against %.1f GB free), so every component stays resident and the CPU-offload "
+-                    "rotation is not installed",
+-                    sum(whole_set_sizes) / 1e9,
+-                    (free_before_placement or 0) / 1e9,
+-                )
++                if te_from_file:
++                    logger.info(
++                        "video.h3_placement: unified memory cannot hold the conditioner beside the denoiser, so the "
++                        "denoiser (%.1f GB) and the VAEs (%.1f GB) stay resident and the conditioner is read from "
++                        "its file for each new prompt",
++                        (whole_set_sizes or (0,))[0] / 1e9,
++                        _h3_vae_device_gb(pipe) or 0.0,
++                    )
++                else:
++                    logger.info(
++                        "video.h3_placement: the whole component set fits on this device (%.1f GB "
++                        "against %.1f GB free), so every component stays resident and the CPU-offload "
++                        "rotation is not installed",
++                        sum(whole_set_sizes) / 1e9,
++                        (free_before_placement or 0) / 1e9,
++                    )
+             else:
+                 manager.enable_auto_cpu_offload(
+                     # Measured H3 activations exceed the official 12 GB example; 40 GB keeps big GPUs from OOMing.
+@@ -16832,7 +16869,9 @@ class VideoBackend:
+                         else ""
+                     )
+                     + (
+-                        "; the conditioner streams leaf by leaf (group offload)"
++                        "; the conditioner is read from its file for each new prompt"
++                        if te_from_file
++                        else "; the conditioner streams leaf by leaf (group offload)"
+                         if te_streamed
+                         else ""
+                     ),
+@@ -16978,6 +17017,7 @@ class VideoBackend:
+                 # A slab-arena pin released the pageable source, so the pinned copy is the only one.
+                 denoiser_host_copy = denoiser_streamed == "stream" and not denoiser_single_host_copy,
+                 te_streamed = bool(te_streamed),
++                te_from_file = te_from_file,
+                 h3_residency = residency,
+                 resolved = resolved,
+             )
+@@ -18684,7 +18724,8 @@ class VideoBackend:
+                             transformer_streamed = bool(getattr(state, "denoiser_host_copy", False)),
+                             text_encoder_streamed = bool(getattr(state, "te_streamed", False)),
+                         )
+-                        if shortfall is not None:
++                        # A conditioner read from its file has no host copy, and the floor above priced the one pool.
++                        if shortfall is not None and not state.te_from_file:
+                             raise RuntimeError(shortfall)
+                 elif (
+                     state.engine == "diffusers"
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index c3c69088c7..f81e096f20 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -54,6 +54,8 @@ H3_TEXT_ENCODER_BF16_GB = 66.7
+ H3_TRANSFORMER_BF16_GB = 66.3
+ # Video + audio VAE (bf16_components_gb), a floor so a tiny conditioner can't claim an unfit base.
+ H3_VAE_RESIDENT_GB = 11.1
++# Both VAEs as this loader builds them (bf16), against the released fp32 files above.
++H3_VAE_BUILT_GB = 5.6
+ # Streamed denoiser's device footprint (running + prefetched group + top-level modules); below the VAE term.
+ H3_TRANSFORMER_STREAMED_GB = 3.0
+ 
+diff --git a/studio/backend/core/inference/video_minimax_h3_te.py b/studio/backend/core/inference/video_minimax_h3_te.py
+index d7fb2dee4e..7f540a61e5 100644
+--- a/studio/backend/core/inference/video_minimax_h3_te.py
++++ b/studio/backend/core/inference/video_minimax_h3_te.py
+@@ -109,6 +109,11 @@ def h3_te_auto_scheme(
+         return H3_TE_INT8
+ 
+ 
++def h3_te_file_stream_supported(scheme: Optional[str]) -> bool:
++    """Whether ``scheme``'s hosted conditioner can be read from its file one layer at a time."""
++    return h3_te_quant_scheme(scheme) == H3_TE_INT8
++
++
+ def h3_te_quant_filename(scheme: Optional[str]) -> Optional[str]:
+     """The hosted checkpoint's path inside ``H3_TE_QUANT_REPO`` for ``scheme``, or None."""
+     return H3_TE_QUANT_FILES.get(scheme or "")
+@@ -481,8 +486,10 @@ def load_h3_quantized_text_encoder(
+     local_files_only: bool = False,
+     cancel_event: Optional[Any] = None,
+     logger: Any = None,
++    from_file: bool = False,
+ ) -> Optional[Any]:
+-    """Loads with local_files_only so a reload after eviction never re-downloads; stays on CPU since enable_auto_cpu_offload owns placement; None on any problem."""
++    """Loads with local_files_only so a reload after eviction never re-downloads; stays on CPU since enable_auto_cpu_offload owns placement; None on any problem.
++    ``from_file``: the layers stay in the file and are read for each prompt (video_minimax_h3_te_file); int8 only."""
+     try:
+         filename = h3_te_quant_filename(scheme)
+         if filename is None:
+@@ -495,6 +502,8 @@ def load_h3_quantized_text_encoder(
+ 
+         from utils.hf_xet_fallback import hf_hub_download_with_xet_fallback
+ 
++        from .video_minimax_h3_te_file import H3TeFileStream, h3_te_streamed_from_file
++
+         # Resolve as the stager did, so a cached legacy copy is read, not 401ed or re-pulled (27 GB).
+         source_repo = h3_te_quant_source(scheme)
+         path = hf_hub_download_with_xet_fallback(
+@@ -542,7 +551,10 @@ def load_h3_quantized_text_encoder(
+         encoder.lm_head = torch.nn.Identity()
+ 
+         gguf_weights: set = set()
++        file_names: dict[str, str] = {}
+         if filename.endswith(".gguf"):
++            if from_file:
++                raise ValueError(f"the {scheme} conditioner cannot be read layer by layer")
+             state_dict, quantized, gguf_weights = _h3_gguf_state(encoder, path, dtype)
+         else:
+             int8_linear_cls = _int8_convrot_linear_class()
+@@ -586,6 +598,9 @@ def load_h3_quantized_text_encoder(
+                 for name in names:
+                     if name.endswith(_QUANT_SUFFIX):
+                         continue
++                    if from_file and h3_te_streamed_from_file(h3_te_remap_key(name)):
++                        file_names[name] = h3_te_remap_key(name)
++                        continue
+                     tensor = handle.get_tensor(name)
+                     if (
+                         not name.endswith(_SCALE_SUFFIX)
+@@ -610,13 +625,18 @@ def load_h3_quantized_text_encoder(
+                 f"e.g. {', '.join(sorted(dense)[:3])}; it is not the {scheme} checkpoint this "
+                 f"path budgets for"
+             )
+-        # GGUF projections were swapped in whole, so only their weights may be missing.
++        # GGUF projections were swapped in whole, so only their weights may be missing (or stay in the file).
++        absent = gguf_weights | set(file_names.values())
+         missing, unexpected = encoder.load_state_dict(state_dict, strict = False, assign = True)
+-        if unexpected or set(missing) - gguf_weights:
++        if unexpected or set(missing) - absent:
+             raise ValueError(
+                 f"the {scheme} checkpoint does not match the conditioner: missing "
+-                f"{sorted(set(missing) - gguf_weights)[:3]}, unexpected {sorted(unexpected)[:3]}"
++                f"{sorted(set(missing) - absent)[:3]}, unexpected {sorted(unexpected)[:3]}"
+             )
++        if from_file:
++            encoder._unsloth_h3_te_file = H3TeFileStream(
++                encoder, path, file_names, dtype, logger = logger
++            ).install()
+         # A dense CPU rebuild is the 51 GB allocation this path avoids, so leftover meta is a refusal.
+         stranded = _meta_tensor_names(encoder)
+         if stranded:
+diff --git a/studio/backend/core/inference/video_minimax_h3_te_file.py b/studio/backend/core/inference/video_minimax_h3_te_file.py
+new file mode 100644
+index 0000000000..b7436c12e5
+--- /dev/null
++++ b/studio/backend/core/inference/video_minimax_h3_te_file.py
+@@ -0,0 +1,462 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3's hosted INT8 conditioner read from its file one decoder layer at a time.
++
++For unified-memory machines that cannot hold the conditioner (27 GB) beside the denoiser. A discrete card streams it
++from host RAM; here host RAM is the same pool, so between prompts it is held nowhere: a reader thread fills a small
++ring of host buffers, the running layer's weights sit in one device buffer, and both go away when the encode ends.
++Same weights, same forward, same bits as the resident conditioner."""
++
++from __future__ import annotations
++
++import functools
++import os
++import queue
++import re
++import threading
++import time
++from concurrent.futures import ThreadPoolExecutor
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any, Optional
++
++# Decimal GB alive during an encode: two host buffers and one device buffer of 0.49 GB, plus the 1.2 GB vision tower
++# (held twice while it is copied, image prompts only).
++H3_TE_FILE_STREAM_GB = 3.0
++
++# Host buffers: one being filled while the other is copied to the device.
++_RING = 2
++_READERS = 4
++_PIECE = 16 << 20
++_ALIGN = 64
++
++_LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
++_VISUAL_PREFIX = "model.visual."
++_EMBED_NAME = "model.language_model.embed_tokens.weight"
++
++
++class H3TeFileError(RuntimeError):
++    """The conditioner's file could not be read for this prompt; the next prompt tries again."""
++
++
++def h3_te_streamed_from_file(name: str) -> bool:
++    """Whether the transformers-named tensor stays in the file: decoder layers, vision tower, token table."""
++    return (
++        name == _EMBED_NAME or name.startswith(_VISUAL_PREFIX) or _LAYER_RE.match(name) is not None
++    )
++
++
++@dataclass
++class _Entry:
++    owner: Any
++    leaf: str
++    is_parameter: bool
++    offset: int  # in the file
++    nbytes: int
++    dtype: Any  # stored
++    target: Any  # what the module computes with
++    shape: tuple
++    at: int = 0  # in the buffer
++
++
++@dataclass
++class _Chunk:
++    label: str
++    entries: list = field(default_factory = list)
++    size: int = 0
++
++    def add(self, entry: _Entry) -> None:
++        entry.at = self.size
++        self.entries.append(entry)
++        self.size += -(-entry.nbytes // _ALIGN) * _ALIGN
++
++
++def _set_tensor(entry: _Entry, tensor: Any) -> None:
++    import torch
++    if entry.is_parameter:
++        entry.owner._parameters[entry.leaf] = torch.nn.Parameter(tensor, requires_grad = False)
++    else:
++        entry.owner._buffers[entry.leaf] = tensor
++
++
++class _Files:
++    """One unbuffered handle per reader, so reads run in parallel without a shared file position."""
++
++    def __init__(self, path: str, count: int) -> None:
++        self._idle: queue.SimpleQueue = queue.SimpleQueue()
++        self._all: list = []
++        try:
++            for _ in range(count):
++                handle = open(path, "rb", buffering = 0)  # noqa: SIM115 - closed in close()
++                self._all.append(handle)
++                self._idle.put(handle)
++        except BaseException:
++            self.close()
++            raise
++
++    def read(self, offset: int, view: memoryview) -> None:
++        handle = self._idle.get()
++        try:
++            handle.seek(offset)
++            done = 0
++            while done < len(view):
++                got = handle.readinto(view[done:])
++                if not got:
++                    raise OSError("the file ends before its last tensor")
++                done += got
++        finally:
++            self._idle.put(handle)
++
++    def close(self) -> None:
++        for handle in self._all:
++            handle.close()
++
++
++class _Run:
++    """One encode: the reader thread, its host ring and the device buffer."""
++
++    def __init__(self, path: str, chunks: list) -> None:
++        import torch
++
++        self.stopped = threading.Event()
++        self.started = time.perf_counter()
++        self.waited = 0.0
++        self.taken = 0
++        self.ready: queue.Queue = queue.Queue()
++        self.free: queue.Queue = queue.Queue()
++        self.device_buffer: Any = None
++        self.files = _Files(path, _READERS)
++        self.pool = ThreadPoolExecutor(_READERS, thread_name_prefix = "h3-te-read")
++        try:
++            size = max(chunk.size for chunk in chunks)
++            for _ in range(min(_RING, len(chunks))):
++                self.free.put(torch.empty(size, dtype = torch.uint8))
++            self.thread = threading.Thread(
++                target = self._read_ahead, args = (chunks,), name = "h3-te-file", daemon = True
++            )
++            self.thread.start()
++        except BaseException:
++            self.pool.shutdown(wait = True)
++            self.files.close()
++            raise
++
++    def fill(self, chunk: _Chunk, buffer: Any) -> None:
++        view = memoryview(buffer.numpy())
++        jobs = [
++            (entry.offset + at, view[entry.at + at : entry.at + min(at + _PIECE, entry.nbytes)])
++            for entry in chunk.entries
++            for at in range(0, entry.nbytes, _PIECE)
++        ]
++
++        def read(job: tuple) -> None:
++            if not self.stopped.is_set():
++                self.files.read(*job)
++
++        list(self.pool.map(read, jobs))
++
++    def _read_ahead(self, chunks: list) -> None:
++        try:
++            for index, chunk in enumerate(chunks):
++                buffer = self.free.get()
++                if self.stopped.is_set():
++                    return
++                self.fill(chunk, buffer)
++                self.ready.put((index, buffer))
++        except BaseException as exc:  # noqa: BLE001 - handed to the encode, which raises it
++            self.ready.put((None, exc))
++
++    def take(self, index: int) -> Any:
++        began = time.perf_counter()
++        got, value = self.ready.get()
++        self.waited += time.perf_counter() - began
++        if got is None:
++            raise H3TeFileError(
++                f"MiniMax-H3's text encoder could not be read from disk ({value}). Check that the model file is "
++                "still there and generate again."
++            ) from value
++        if got != index:
++            raise RuntimeError(
++                f"MiniMax-H3 text encoder layer {index} ran out of order (read {got})"
++            )
++        self.taken += 1
++        return value
++
++    def stop(self) -> None:
++        self.stopped.set()
++        self.free.put(None)  # wakes a reader waiting for a buffer
++        self.thread.join()
++        self.pool.shutdown(wait = True)
++        self.files.close()
++        self.device_buffer = None
++        for ring in (self.ready, self.free):
++            while not ring.empty():
++                ring.get_nowait()
++
++
++def _file_identity(path: str) -> tuple:
++    stat = os.stat(path)
++    return stat.st_size, stat.st_mtime_ns
++
++
++class H3TeFileStream:
++    """Feeds ``encoder`` from ``path``. Built while the streamed tensors are still on meta; ``install`` replaces them
++    with empty ones, so ``.to(device)`` moves nothing and no size count sees them."""
++
++    def __init__(
++        self,
++        encoder: Any,
++        path: str,
++        names: dict[str, str],
++        dtype: Any,
++        logger: Any = None,
++    ) -> None:
++        """``names``: checkpoint name of every streamed tensor to its name in ``encoder``."""
++        from .safetensors_pread import _tensor_spans
++
++        self.path = str(path)
++        self.logger = logger
++        self.identity = _file_identity(self.path)
++        self.encodes = 0
++        self._lock = threading.Lock()
++        self._run: Optional[_Run] = None
++        self._bound: dict[str, _Chunk] = {}
++        self._vision_buffer: Any = None
++        self._model = encoder.model
++        self._hooks: list = []
++        self._device: Any = None
++
++        spans = _tensor_spans(self.path)
++        stored = _stored_types(self.path, names)
++        layers: dict[int, _Chunk] = {}
++        self._vision = _Chunk("vision")
++        self._embed: Optional[_Entry] = None
++        for source, target in names.items():
++            owner_path, _, leaf = target.rpartition(".")
++            owner = encoder.get_submodule(owner_path)
++            is_parameter = leaf in owner._parameters
++            meta = owner._parameters[leaf] if is_parameter else owner._buffers[leaf]
++            file_dtype, shape = stored[source]
++            offset, nbytes = spans[source]
++            if tuple(meta.shape) != shape:
++                raise ValueError(f"{target}: checkpoint shape {shape} != model {tuple(meta.shape)}")
++            if nbytes != meta.numel() * file_dtype.itemsize:
++                raise ValueError(f"{target}: {nbytes} bytes in the file do not hold {shape}")
++            converts = file_dtype.is_floating_point and not source.endswith(".weight_scale")
++            if file_dtype.is_floating_point != meta.dtype.is_floating_point:
++                raise ValueError(f"{target}: stored as {file_dtype}, the model has {meta.dtype}")
++            entry = _Entry(
++                owner = owner,
++                leaf = leaf,
++                is_parameter = is_parameter,
++                offset = offset,
++                nbytes = nbytes,
++                dtype = file_dtype,
++                target = dtype if converts and dtype is not None else file_dtype,
++                shape = shape,
++            )
++            layer = _LAYER_RE.match(target)
++            if target == _EMBED_NAME:
++                self._embed = entry
++            elif layer is not None:
++                index = int(layer.group(1))
++                layers.setdefault(index, _Chunk(f"layer {index}")).add(entry)
++            elif target.startswith(_VISUAL_PREFIX):
++                self._vision.add(entry)
++            else:
++                raise ValueError(f"{target}: not a streamed tensor")
++        if self._embed is None or sorted(layers) != list(range(len(layers))) or not layers:
++            raise ValueError("the checkpoint has no complete decoder stack to stream")
++        self._layers = [layers[i] for i in range(len(layers))]
++
++    @property
++    def file_bytes(self) -> int:
++        return sum(c.size for c in self._layers) + self._vision.size + self._embed.nbytes
++
++    def install(self) -> "H3TeFileStream":
++        for chunk in (*self._layers, self._vision):
++            self._empty(chunk)
++        self._empty_entry(self._embed)
++        embed = self._embed.owner
++        embed.forward = self._embed_rows
++        decoder = self._model.language_model.layers
++        for index in range(len(self._layers)):
++            self._hooks.append(
++                decoder[index].register_forward_pre_hook(functools.partial(self._load_layer, index))
++            )
++        stock = self._model.forward
++
++        @functools.wraps(stock)
++        def forward(*args: Any, **kwargs: Any) -> Any:
++            with self._lock:
++                self._start(any(kwargs.get(k) is not None for k in _PIXEL_KWARGS))
++                try:
++                    return stock(*args, **kwargs)
++                finally:
++                    self._finish()
++
++        self._model.forward = forward
++        return self
++
++    def place(self, device: Any) -> None:
++        import torch
++        self._device = torch.device(device)
++
++    # -- one encode ---------------------------------------------------------------------------------------------------
++
++    def _start(self, vision: bool) -> None:
++        import torch
++
++        if self._device is None:
++            self._device = torch.device("cpu")
++        try:
++            identity = _file_identity(self.path)
++        except OSError as exc:
++            raise H3TeFileError(
++                f"MiniMax-H3's text encoder file is gone ({Path(self.path).name}). Load the model again to "
++                "download it."
++            ) from exc
++        if identity != self.identity:
++            raise H3TeFileError(
++                "MiniMax-H3's text encoder file changed since the model was loaded. Load the model again."
++            )
++        self.encodes += 1
++        try:
++            self._run = _Run(self.path, self._layers)
++        except OSError as exc:
++            raise H3TeFileError(
++                f"MiniMax-H3's text encoder could not be read from disk ({exc}). Generate again."
++            ) from exc
++        if vision and self._vision.entries:
++            try:
++                # Up front, not in a hook on the tower: its wrappers read the position table's shape before calling it.
++                host = torch.empty(self._vision.size, dtype = torch.uint8)
++                self._run.fill(self._vision, host)
++                self._bind(self._vision, host.to(self._device, copy = True))
++            except OSError as exc:
++                self._finish()
++                raise H3TeFileError(
++                    f"MiniMax-H3's text encoder could not be read from disk ({exc}). Generate again."
++                ) from exc
++            except BaseException:
++                self._finish()
++                raise
++
++    def _finish(self) -> None:
++        run, self._run = self._run, None
++        for chunk in list(self._bound.values()):
++            self._empty(chunk)
++        if run is not None:
++            run.stop()
++            if self.logger is not None:
++                self.logger.info(
++                    "video.h3_te_file: %d of %d conditioner layers read and run in %.2f s (%.2f s waiting for the file)",
++                    run.taken,
++                    len(self._layers),
++                    time.perf_counter() - run.started,
++                    run.waited,
++                )
++        _release_device_cache(self._device)
++
++    def _load_layer(self, index: int, _module: Any, _args: Any) -> None:
++        import torch
++
++        run = self._run
++        if run is None:
++            raise RuntimeError("MiniMax-H3's text encoder layers only run inside its own forward")
++        if index == 0:
++            self._empty(self._vision)
++        else:
++            self._empty(self._layers[index - 1])
++        host = run.take(index)
++        if run.device_buffer is None:
++            run.device_buffer = torch.empty(
++                max(c.size for c in self._layers), dtype = torch.uint8, device = self._device
++            )
++        chunk = self._layers[index]
++        # Queued on the same stream as the previous layer's work, so it overwrites that layer only once it has run.
++        run.device_buffer[: chunk.size].copy_(host[: chunk.size])
++        run.free.put(host)
++        self._bind(chunk, run.device_buffer)
++
++    def _bind(self, chunk: _Chunk, buffer: Any) -> None:
++        self._bound[chunk.label] = chunk
++        for entry in chunk.entries:
++            tensor = buffer[entry.at : entry.at + entry.nbytes].view(entry.dtype).view(entry.shape)
++            _set_tensor(entry, tensor.to(entry.target))
++
++    def _empty(self, chunk: _Chunk) -> None:
++        self._bound.pop(chunk.label, None)
++        for entry in chunk.entries:
++            self._empty_entry(entry)
++
++    def _empty_entry(self, entry: _Entry) -> None:
++        import torch
++        _set_tensor(entry, torch.empty(0, dtype = entry.target, device = self._device or "cpu"))
++
++    def _embed_rows(self, input_ids: Any) -> Any:
++        """The token table's rows for this prompt, read one by one (10 KB each)."""
++        import torch
++
++        entry = self._embed
++        ids, inverse = torch.unique(input_ids.detach().to("cpu"), return_inverse = True)
++        rows, dim = entry.shape
++        if ids.numel() and (int(ids[0]) < 0 or int(ids[-1]) >= rows):
++            raise IndexError(f"token id out of range for a table of {rows} rows")
++        stride = dim * entry.dtype.itemsize
++        host = torch.empty(ids.numel() * stride, dtype = torch.uint8)
++        view = memoryview(host.numpy())
++        run = self._run
++        try:
++            for slot, row in enumerate(ids.tolist()):
++                run.files.read(
++                    entry.offset + row * stride, view[slot * stride : (slot + 1) * stride]
++                )
++        except OSError as exc:
++            raise H3TeFileError(
++                f"MiniMax-H3's text encoder could not be read from disk ({exc}). Generate again."
++            ) from exc
++        table = host.view(entry.dtype).view(ids.numel(), dim)
++        return table[inverse].to(input_ids.device, entry.target)
++
++
++_PIXEL_KWARGS = ("pixel_values", "pixel_values_videos")
++
++
++def _stored_types(path: str, names: dict[str, str]) -> dict[str, tuple]:
++    import torch
++    from safetensors import safe_open
++
++    kinds = {
++        "BF16": torch.bfloat16,
++        "F16": torch.float16,
++        "F32": torch.float32,
++        "I8": torch.int8,
++    }
++    out = {}
++    with safe_open(path, framework = "pt", device = "cpu") as handle:
++        for name in names:
++            piece = handle.get_slice(name)
++            kind = str(piece.get_dtype())
++            if kind not in kinds:
++                raise ValueError(f"{name}: stored as {kind}, which this reader does not stream")
++            out[name] = (kinds[kind], tuple(int(v) for v in piece.get_shape()))
++    return out
++
++
++def _release_device_cache(device: Any) -> None:
++    """The encode's buffers go back to the system, not to torch's cache: the denoise wants differently sized blocks."""
++    import torch
++
++    module = getattr(torch, str(getattr(device, "type", "cpu")), None)
++    empty_cache = getattr(module, "empty_cache", None)
++    if callable(empty_cache):
++        try:
++            empty_cache()
++        except Exception:  # noqa: BLE001 - the cache is reused by the denoise instead
++            pass
++
++
++def h3_te_file_stream(text_encoder: Any) -> Optional[H3TeFileStream]:
++    """The stream feeding ``text_encoder``, or None for a conditioner that is held in memory."""
++    return getattr(text_encoder, "_unsloth_h3_te_file", None)
+diff --git a/studio/backend/tests/test_h3_te_file_stream.py b/studio/backend/tests/test_h3_te_file_stream.py
+new file mode 100644
+index 0000000000..b3ba26264a
+--- /dev/null
++++ b/studio/backend/tests/test_h3_te_file_stream.py
+@@ -0,0 +1,307 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""CPU tests: MiniMax-H3's INT8 conditioner read from its file one layer at a time, for unified-memory machines that
++cannot hold it beside the denoiser. Same bits as the resident one, nothing held between prompts."""
++
++from __future__ import annotations
++
++import gc
++import json
++import os
++import re
++import threading
++import types
++import weakref
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("transformers")
++pytest.importorskip("safetensors")
++
++import core.inference.video_minimax_h3_te as te  # noqa: E402
++import core.inference.video_minimax_h3_te_file as te_file  # noqa: E402
++
++LAYERS = 50
++DIM = 256
++IMAGE, START = 7, 8
++
++
++def _config():
++    from transformers import Qwen3VLConfig
++    return Qwen3VLConfig(
++        text_config = {
++            "hidden_size": DIM,
++            "intermediate_size": DIM,
++            "num_hidden_layers": LAYERS + 4,
++            "num_attention_heads": 2,
++            "num_key_value_heads": 1,
++            "head_dim": DIM // 2,
++            "vocab_size": 64,
++            "max_position_embeddings": 512,
++            "rope_scaling": {
++                "rope_type": "default",
++                "mrope_section": [24, 20, 20],
++                "mrope_interleaved": True,
++            },
++        },
++        vision_config = {
++            "depth": 2,
++            "hidden_size": 32,
++            "intermediate_size": 64,
++            "num_heads": 2,
++            "out_hidden_size": DIM,
++            "patch_size": 16,
++            "spatial_merge_size": 2,
++            "temporal_patch_size": 2,
++            "num_position_embeddings": 64,
++            "deepstack_visual_indexes": [0],
++        },
++        image_token_id = IMAGE,
++        video_token_id = 9,
++        vision_start_token_id = START,
++        vision_end_token_id = 10,
++    )
++
++
++@pytest.fixture(scope = "module")
++def release(tmp_path_factory):
++    """The hosted layout: 50 INT8 ConvRot decoder layers, bf16 rest, plus the released config."""
++    import transformers
++    from safetensors.torch import save_file
++
++    from core.inference.diffusion_convrot import quantize_convrot_int8_weight
++
++    root = tmp_path_factory.mktemp("h3te")
++    config = _config()
++    config.save_pretrained(str(root / "text_encoder"))
++    torch.manual_seed(0)
++    model = transformers.Qwen3VLForConditionalGeneration(config).to(torch.bfloat16)
++    meta = json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256})
++    blob = torch.tensor(list(meta.encode()), dtype = torch.uint8)
++    out = {}
++    for name, value in model.state_dict().items():
++        if name.startswith("lm_head") or name.startswith("model.language_model.norm"):
++            continue
++        layer = re.match(r"model\.language_model\.layers\.(\d+)\.", name)
++        if layer and int(layer.group(1)) >= LAYERS:
++            continue
++        hosted = name.replace("model.language_model.", "model.").replace("model.visual.", "visual.")
++        if layer and value.ndim == 2:
++            codes, scale = quantize_convrot_int8_weight(value, 256)
++            prefix = hosted[: -len(".weight")]
++            out[prefix + ".weight"] = codes
++            out[prefix + ".weight_scale"] = scale
++            out[prefix + ".comfy_quant"] = blob.clone()
++        else:
++            out[hosted] = value.clone().contiguous()
++    path = root / "te_int8.safetensors"
++    save_file(out, str(path))
++    return types.SimpleNamespace(root = root, path = path)
++
++
++@pytest.fixture
++def load(release, monkeypatch):
++    import utils.hf_xet_fallback as xet
++
++    monkeypatch.setattr(xet, "hf_hub_download_with_xet_fallback", lambda *a, **k: str(release.path))
++
++    def _load(**kwargs):
++        encoder = te.load_h3_quantized_text_encoder(
++            "x/y",
++            "int8",
++            dtype = torch.bfloat16,
++            local_base = str(release.root),
++            local_files_only = True,
++            **kwargs,
++        )
++        assert encoder is not None
++        te.install_h3_te_read_capture(encoder)
++        return encoder
++
++    return _load
++
++
++def _text(encoder, ids):
++    with torch.inference_mode():
++        return encoder.model(
++            input_ids = torch.tensor([ids]),
++            attention_mask = torch.ones(1, len(ids), dtype = torch.long),
++            output_hidden_states = True,
++            use_cache = False,
++        ).hidden_states[LAYERS]
++
++
++def _image(encoder):
++    ids = torch.tensor([[1, START, IMAGE, IMAGE, IMAGE, IMAGE, 10, 5]])
++    generator = torch.Generator().manual_seed(1)
++    kwargs = {}
++    import inspect
++
++    if "mm_token_type_ids" in inspect.signature(type(encoder.model).forward).parameters:
++        kwargs["mm_token_type_ids"] = (ids == IMAGE).long()
++    with torch.inference_mode():
++        return encoder.model(
++            input_ids = ids,
++            attention_mask = torch.ones_like(ids),
++            pixel_values = torch.randn(16, 3 * 2 * 16 * 16, generator = generator).to(torch.bfloat16),
++            image_grid_thw = torch.tensor([[1, 4, 4]]),
++            output_hidden_states = True,
++            use_cache = False,
++            **kwargs,
++        ).hidden_states[LAYERS]
++
++
++def _weight_bytes(encoder):
++    names = [n for n, _ in (*encoder.named_parameters(), *encoder.named_buffers())]
++    tensors = [t for t in (*encoder.parameters(), *encoder.buffers())]
++    return {
++        n: t.numel() * t.element_size()
++        for n, t in zip(names, tensors)
++        if t.numel() and "inv_freq" not in n
++    }
++
++
++def _reader_threads():
++    return [t.name for t in threading.enumerate() if t.name.startswith("h3-te-")]
++
++
++def test_the_streamed_conditioner_gives_the_resident_one_bit_for_bit(load):
++    resident, streamed = load(), load(from_file = True)
++    for ids in ([1, 2, 3, 4, 3], [20, 21, 63]):
++        want = _text(resident, ids)
++        assert want.abs().sum() > 0 and torch.equal(_text(streamed, ids), want)
++    want = _image(resident)
++    assert torch.equal(_image(streamed), want)
++    # The vision tower must matter in this comparison.
++    assert not torch.equal(want[:, 2], want[:, 0])
++    assert te_file.h3_te_file_stream(streamed).encodes == 3
++    assert te_file.h3_te_file_stream(resident) is None
++
++
++def test_float32_vision_reads_the_same_position_table(load):
++    from core.inference.h3_vision_fp32 import h3_vision_float32
++
++    out = []
++    for encoder in (load(), load(from_file = True)):
++        with h3_vision_float32(encoder):
++            out.append(_image(encoder))
++    assert torch.equal(*out)
++
++
++def test_only_the_running_layer_is_in_memory_and_nothing_between_prompts(load):
++    encoder = load(from_file = True)
++    assert _weight_bytes(encoder) == {}
++    # What the placement does; on meta tensors it raises, on real ones it would copy 27 GB.
++    encoder.to("cpu")
++    assert encoder.dtype == torch.bfloat16
++    seen = []
++
++    def held(_module, _args):
++        layers = {
++            n.split(".layers.")[1].split(".")[0] for n in _weight_bytes(encoder) if ".layers." in n
++        }
++        seen.append((layers, any(".visual." in n for n in _weight_bytes(encoder))))
++
++    for layer in encoder.model.language_model.layers[:LAYERS]:
++        layer.register_forward_pre_hook(held)
++    _image(encoder)
++    assert seen == [({str(i)}, False) for i in range(LAYERS)]
++    assert _weight_bytes(encoder) == {}
++    stream = te_file.h3_te_file_stream(encoder)
++    assert stream._run is None and stream._bound == {}
++    assert _reader_threads() == []
++
++
++def test_the_buffers_are_freed_when_the_encode_ends(load, monkeypatch):
++    encoder = load(from_file = True)
++    made = []
++    real = torch.empty
++
++    def empty(*args, **kwargs):
++        out = real(*args, **kwargs)
++        if kwargs.get("dtype") is torch.uint8 and out.numel() > 10_000:
++            made.append((out.numel(), weakref.ref(out)))
++        return out
++
++    monkeypatch.setattr(torch, "empty", empty)
++    _text(encoder, [1, 2, 3])
++    layer = max(c.size for c in te_file.h3_te_file_stream(encoder)._layers)
++    # Two host buffers and one device buffer of one layer, whatever the number of layers.
++    assert [n for n, _ in made if n == layer] == [layer] * 3
++    gc.collect()
++    assert [ref() for _, ref in made] == [None] * len(made)
++
++
++@pytest.mark.parametrize("at", [0, 20, LAYERS - 1])
++def test_a_stop_in_the_middle_ends_the_read_and_the_next_prompt_is_whole(load, at):
++    class Stopped(Exception):
++        pass
++
++    encoder = load(from_file = True)
++    want = _text(load(), [1, 2, 3])
++
++    def stop(_module, _args):
++        raise Stopped
++
++    handle = encoder.model.language_model.layers[at].register_forward_pre_hook(stop)
++    with pytest.raises(Stopped):
++        _text(encoder, [1, 2, 3])
++    handle.remove()
++    assert _reader_threads() == []
++    assert _weight_bytes(encoder) == {}
++    assert torch.equal(_text(encoder, [1, 2, 3]), want)
++
++
++def test_a_failed_read_names_the_problem_and_the_next_prompt_reads_again(load, monkeypatch):
++    encoder = load(from_file = True)
++    want = _text(encoder, [1, 2, 3])
++    real, calls = te_file._Files.read, []
++
++    def broken(self, offset, view):
++        calls.append(offset)
++        if len(calls) > 100:
++            raise OSError("device not ready")
++        return real(self, offset, view)
++
++    monkeypatch.setattr(te_file._Files, "read", broken)
++    with pytest.raises(te_file.H3TeFileError, match = "device not ready"):
++        _text(encoder, [1, 2, 3])
++    assert _reader_threads() == [] and _weight_bytes(encoder) == {}
++    monkeypatch.setattr(te_file._Files, "read", real)
++    assert torch.equal(_text(encoder, [1, 2, 3]), want)
++
++
++def test_a_replaced_or_deleted_file_is_refused_not_decoded(load, release):
++    encoder = load(from_file = True)
++    stat = os.stat(release.path)
++    os.utime(release.path, ns = (stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
++    try:
++        with pytest.raises(te_file.H3TeFileError, match = "changed since the model was loaded"):
++            _text(encoder, [1, 2])
++    finally:
++        os.utime(release.path, ns = (stat.st_atime_ns, stat.st_mtime_ns))
++    _text(encoder, [1, 2])
++    moved = release.path.with_suffix(".away")
++    os.rename(release.path, moved)
++    try:
++        with pytest.raises(te_file.H3TeFileError, match = "is gone"):
++            _text(encoder, [1, 2])
++    finally:
++        os.rename(moved, release.path)
++
++
++def test_unloading_drops_the_encoder(load):
++    encoder = load(from_file = True)
++    _text(encoder, [1, 2])
++    gone = weakref.ref(encoder)
++    del encoder
++    gc.collect()
++    assert gone() is None
++
++
++def test_a_gguf_conditioner_is_not_streamed():
++    assert te.h3_te_file_stream_supported("int8")
++    assert not te.h3_te_file_stream_supported("q4_k_m")
++    assert not te.h3_te_file_stream_supported(None)
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index cc61af688f..4c0fb8640d 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -6,6 +6,7 @@
+ import builtins
+ import contextlib
+ import json
++import re
+ import dataclasses
+ import functools
+ import inspect
+@@ -14949,35 +14950,165 @@ def test_h3_unified_preflight_uses_the_seeded_encoder_provenance(
+     assert seen["model_dense_mib"] == int((20.3 + encoder_gb + 11.1) * 1000**3 / 1024**2)
+ 
+ 
+-def test_h3_unified_quantized_components_still_refuse_a_spark_sized_pool(fake_runtime, monkeypatch):
++def _h3_unified_guard(
++    monkeypatch,
++    memory,
++    *,
++    te_scheme = "int8",
++    device = "cuda",
++):
+     import core.inference.video as video_mod
+-    from core.inference.diffusion_memory import DeviceMemory
+ 
+     fam = _detect_load_family("MiniMaxAI/MiniMax-H3", None, "minimax-h3")
+-    memory = DeviceMemory("cuda", "cuda", "unified_memory", 45 * 1024, 54 * 1024)
+     monkeypatch.setattr(video_mod, "settled_snapshot_device_memory", lambda _target: memory)
+-    with pytest.raises(RuntimeError, match = "unified memory") as exc:
+-        VideoBackend._raise_on_modular_unified_shortfall(
+-            fam,
+-            target = types.SimpleNamespace(device = "cuda", supports_model_cpu_offload = True),
+-            dtype = sys.modules["torch"].bfloat16,
+-            device = "cuda",
+-            memory_mode = None,
+-            scheme = "fp8",
+-            te_scheme = "int8",
+-        )
+-    assert "57 GB" in str(exc.value)
+-    # A larger unified pool can load the quantized pair even though the old 93 GiB estimate refused it.
+-    monkeypatch.setattr(video_mod, "settled_snapshot_device_memory", _unified_snapshot(128))
+-    VideoBackend._raise_on_modular_unified_shortfall(
++    return VideoBackend._raise_on_modular_unified_shortfall(
+         fam,
+-        target = types.SimpleNamespace(device = "mps", supports_model_cpu_offload = True),
++        target = types.SimpleNamespace(device = device, supports_model_cpu_offload = True),
+         dtype = sys.modules["torch"].bfloat16,
+-        device = "mps",
++        device = device,
+         memory_mode = None,
+         scheme = "fp8",
+-        te_scheme = "int8",
++        te_scheme = te_scheme,
++    )
++
++
++@pytest.mark.parametrize(
++    "kind, free_gib, total_gib, from_file",
++    [
++        # RTX Spark 64 GB with Windows running: 52 GB free of 62.5.
++        ("unified_memory", 52, 62.5, True),
++        ("unified_memory", 45, 54, True),
++        # The whole set fits: placement as before.
++        ("unified_memory", 100, 128, False),
++        ("unified_memory", 85, 96, False),
++        # Not one pool: never read from the file, whatever the size.
++        ("discrete_vram", 11, 12, False),
++        ("discrete_vram", 31, 32, False),
++        ("discrete_vram", 170, 180, False),
++    ],
++)
++def test_h3_reads_the_conditioner_from_its_file_only_where_unified_memory_needs_it(
++    fake_runtime, monkeypatch, kind, free_gib, total_gib, from_file
++):
++    from core.inference.diffusion_memory import DeviceMemory
++    memory = DeviceMemory("cuda", "cuda", kind, int(free_gib * 1024), int(total_gib * 1024))
++    assert _h3_unified_guard(monkeypatch, memory) is from_file
++
++
++def test_h3_unified_refusal_names_what_the_smallest_placement_needs(fake_runtime, monkeypatch):
++    from core.inference.diffusion_memory import DeviceMemory
++
++    small = DeviceMemory("cuda", "cuda", "unified_memory", 30 * 1024, 62 * 1024)
++    with pytest.raises(RuntimeError, match = "unified memory") as exc:
++        _h3_unified_guard(monkeypatch, small)
++    # Denoiser 20.3, both VAEs 5.6 and the conditioner's read buffers 3.0, not the 57 GB of the whole set.
++    needed = int(re.search(r"needs about (\d+) GB", str(exc.value)).group(1))
++    assert 27 <= needed <= 31
++    # A conditioner that cannot be read by layer still needs the whole set.
++    with pytest.raises(RuntimeError) as exc:
++        _h3_unified_guard(
++            monkeypatch,
++            DeviceMemory("cuda", "cuda", "unified_memory", 45 * 1024, 62 * 1024),
++            te_scheme = "q4_k_m",
++        )
++    assert int(re.search(r"needs about (\d+) GB", str(exc.value)).group(1)) > 40
++
++
++@pytest.mark.parametrize("total_gib, from_file", [(64, True), (128, False)])
++@pytest.mark.parametrize("device", ["cuda", "mps"])
++def test_h3_unified_load_places_everything_but_the_conditioner(
++    fake_runtime, monkeypatch, total_gib, from_file, device
++):
++    import core.inference.diffusion_prequant as prequant_mod
++    import core.inference.video as video_mod
++    import core.inference.video_minimax_h3_te as te_mod
++    from core.inference.diffusion_device import DiffusionDeviceTarget
++    from core.inference.diffusion_memory import DeviceMemory
++
++    torch = sys.modules["torch"]
++    torch.device = lambda name: types.SimpleNamespace(type = str(name).split(":")[0], index = None)
++    memory = DeviceMemory(
++        device, device, "unified_memory", int(total_gib * 0.8 * 1024), total_gib * 1024
+     )
++    order: list = []
++    stream = types.SimpleNamespace(place = lambda where: order.append(("place", where)))
++    encoder = types.SimpleNamespace()
++
++    def load_encoder(*_a, **kwargs):
++        order.append(("encoder", bool(kwargs.get("from_file"))))
++        if kwargs.get("from_file"):
++            encoder._unsloth_h3_te_file = stream
++        return encoder
++
++    class Pipe(_FakeModularPipe):
++        def get_component_spec(self, _name):
++            return types.SimpleNamespace(pretrained_model_name_or_path = "MiniMaxAI/MiniMax-H3")
++
++        def update_components(self, **kwargs):
++            for name, value in kwargs.items():
++                setattr(self, name, value)
++
++        def to(self, where):
++            order.append(("to", where))
++            return self
++
++    manager = _FakeComponentsManager()
++    diffusers = sys.modules["diffusers"]
++    diffusers.ComponentsManager = lambda: manager
++    diffusers.ModularPipeline = types.SimpleNamespace(from_pretrained = lambda *_a, **_kw: Pipe())
++    diffusers.MiniMaxH3Transformer3DModel = object
++    monkeypatch.setattr(video_mod, "settled_snapshot_device_memory", lambda _target: memory)
++    monkeypatch.setattr(
++        prequant_mod,
++        "resolve_prequant_source",
++        lambda *_a, **_kw: types.SimpleNamespace(location = "unsloth/MiniMax-H3-FP8"),
++    )
++    monkeypatch.setattr(
++        prequant_mod, "load_prequantized_transformer", lambda *_a, **_kw: _FakeTransformer()
++    )
++    monkeypatch.setattr(te_mod, "load_h3_quantized_text_encoder", load_encoder)
++    monkeypatch.setattr(prequant_mod, "pin_prequantized_module", lambda *_a, **_kw: True)
++    fam = _detect_load_family("MiniMaxAI/MiniMax-H3", None, "minimax-h3")
++    backend = VideoBackend()
++    backend._load_h3_modular_pipeline(
++        diffusers = diffusers,
++        torch = torch,
++        fam = fam,
++        repo_id = fam.base_repo,
++        base = fam.base_repo,
++        kind = "pipeline",
++        dtype = torch.bfloat16,
++        device = device,
++        hf_token = None,
++        memory_mode = None,
++        transformer_quant = "fp8",
++        text_encoder_quant = "int8",
++        target = DiffusionDeviceTarget(
++            device = device,
++            dtype = torch.bfloat16,
++            backend = device,
++            vendor = "nvidia" if device == "cuda" else "apple",
++            supports_model_cpu_offload = True,
++            supports_default_torch_compile = False,
++            supports_pinned_transfer = False,
++        ),
++    )
++    state = backend._state
++    assert state.te_from_file is from_file
++    assert order[0] == ("encoder", from_file)
++    if from_file:
++        assert order[1:] == [("place", device), ("to", device)]
++        assert manager.offload is None
++        assert (state.offload_policy, state.denoiser_pinned, state.te_streamed) == (
++            "none",
++            True,
++            True,
++        )
++        assert "read from its file" in json.dumps(state.resolved, default = str)
++    else:
++        # Free memory is unreadable here, so this is the rotation an unreadable card has always taken.
++        assert ("place", device) not in order
++        assert manager.offload is not None
+ 
+ 
+ @pytest.mark.parametrize("total_gib, fallback_fits", [(128, False), (160, True)])
