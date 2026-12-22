@@ -19,7 +19,7 @@ FILES = {"q59": [(Q, "Qwen3.5-9B-UD-Q4_K_XL.gguf", 5966095584, "6f5d30666c2d8ae1
 COMMON = "--host 127.0.0.1 --port 18431 --parallel 4 --flash-attn on --no-context-shift -c 32768 --cache-ram 0 -ngl -1 --fit off --metrics --kv-unified --threads 1 --jinja --verbosity 4".split()
 EXTRA = {"q59": "--spec-default --reasoning off --ctx-checkpoints 5".split(),
          "g26": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-n-ubatch", "4", "--reasoning", "on", "--chat-template-kwargs", '{"preserve_thinking": false}', "--ctx-checkpoints", "2"]}
-QUOTAS = ["0.5", "0.7", "1", "1.25", "1.5", "2", "4", "max"]
+QUOTAS = ["0.5", "0.7", "0.85", "1", "1.2", "1.5", "max"]
 PROMPTS = ["Explain how a suspension bridge carries load, step by step.", "Write a short story about a lighthouse keeper who finds a map.",
            "Compare quicksort and mergesort: complexity, memory use and stability.", "Describe the water cycle for a ten year old.",
            "What caused the fall of the Western Roman Empire? Give several factors.", "Write a Python class for an LRU cache with tests.",
@@ -90,7 +90,7 @@ class Ctl:
         if s.kind == "systemd":
             r = sh("systemctl", "--user", "set-property", "--runtime", s.name + ".scope", "CPUQuota=" + ("" if q == "max" else "%g%%" % (float(q) * 100)))
         elif s.kind == "docker":
-            r = sh("docker", "update", "--cpu-quota", "-1" if q == "max" else str(int(float(q) * 100000)), s.name)
+            r = sh("docker", "update", "--cpu-quota", "-1" if q == "max" else str(round(float(q) * 100000)), s.name)
         else:
             open(s.qf + ".n", "w").write(q + "\n"); os.replace(s.qf + ".n", s.qf); time.sleep(0.25); return "emu " + q
         if r.returncode: raise RuntimeError("quota set failed: " + r.stdout)
@@ -195,7 +195,7 @@ def main():
                     c.start([os.path.join(d, "llama-server")] + args, env, lp)
                     if not healthy(c, lp): log("NO SERVER", m, arm, k, r, sh("tail", "-3", lp).stdout[-600:]); bad += 1; continue
                     c.ready(); c.set("max"); chat(WARM, 64); load = time.time() - t; s = []
-                    for j, p in enumerate(PROMPTS):
+                    for j, p in enumerate(PROMPTS[:len(QUOTAS)]):
                         q = QUOTAS[(j + 3 * r) % len(QUOTAS)]; got = c.set(q); u, th = cpu_ns(c.pid), c.thr()
                         tm, h, wall = chat(p, a.n); du, dth = cpu_ns(c.pid) - u, c.thr() - th
                         row = dict(model=m, arm=arm, ctl=k, round=r, pos=j, quota=q, cpu_max=got, tps=tm["predicted_per_second"], n=tm["predicted_n"], pp_ms=tm["prompt_ms"], pn=tm["prompt_n"], draft=[tm.get("draft_n"), tm.get("draft_n_accepted")], wall=round(wall, 3), cpu_ms_tok=round(1000 * du / max(1, tm["predicted_n"]), 3), thr_pct=round(100 * dth / wall, 1), sha=h)
