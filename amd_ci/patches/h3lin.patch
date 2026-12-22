@@ -1,0 +1,1064 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index e8a1de1834..b726949c5d 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -165,15 +165,33 @@ ROCM_KERNEL_CONFIGS: dict = {
+         64: {"bm": 128, "bn": 32, "warps": 4, "stages": 1, "pv": "f16_t", "kscale": "tile"},
+     },
+     # R9700, Qwen-Image-2.1 1024^2 joint length (4160 / 4301 tokens, 32 heads): gfx1151's short config was within 1%
+-    # of a 60-config sweep's best, 2.68 / 2.88 ms per call vs 5.69 / 6.15 ms for AOTriton flash. Head dim 128 only and
+-    # no long variant: neither was measured on gfx1201.
++    # of a 60-config sweep's best, 2.68 / 2.88 ms per call vs 5.69 / 6.15 ms for AOTriton flash. Head dim 128 only: 64
++    # was not measured on gfx1201.
+     "gfx1201": {
+-        128: {"bm": 64, "bn": 32, "warps": 4, "stages": 1, "pv": "f16_t", "kscale": "tile"},
++        128: {
++            "bm": 64,
++            "bn": 32,
++            "warps": 4,
++            "stages": 1,
++            "pv": "f16_t",
++            "kscale": "tile",
++            # MiniMax-H3 video (56 heads, 15431 keys): 54 ms per call, 58 with the config above, 134 for native SDPA.
++            # No other long call was measured, so the variant is that head count's alone.
++            "long_keys": 15000,
++            "long": {"bm": 128, "bn": 64, "warps": 8},
++            "long_heads": (56,),
++        },
+     },
+ }
+ # gfx1200 / gfx1100: gfx1201's config won or was within 3% of a 49-config sweep (Qwen-Image-2.1 1024^2, Triton 3.6).
+-ROCM_KERNEL_CONFIGS["gfx1200"] = ROCM_KERNEL_CONFIGS["gfx1201"]
+-ROCM_KERNEL_CONFIGS["gfx1100"] = ROCM_KERNEL_CONFIGS["gfx1201"]
++# Not the long variant: MiniMax-H3 video was measured on gfx1201 only.
++ROCM_KERNEL_CONFIGS["gfx1200"] = ROCM_KERNEL_CONFIGS["gfx1100"] = {
++    128: {
++        key: value
++        for key, value in ROCM_KERNEL_CONFIGS["gfx1201"][128].items()
++        if not key.startswith("long")
++    }
++}
+ # Triton stand-in when the CUDA kernel cannot load, tuned on sm80 / sm89 / sm120 (sm86 = sm80, fits its 99 KB smem).
+ # 16-bit P.V beat int8 P.V on every card; sm75 has no entry (Triton cannot compile its int8 dot).
+ _TRITON_SM80: dict = {
+@@ -659,7 +677,7 @@ def select_config(config: dict, keys: int) -> dict:
+     return {
+         key: value
+         for key, value in chosen.items()
+-        if key not in ("long_keys", "long", "long_vblk_heads")
++        if key not in ("long_keys", "long", "long_vblk_heads", "long_heads")
+     }
+ 
+ 
+@@ -1660,6 +1678,12 @@ def _uses_long(config: Optional[dict], keys: int) -> bool:
+     return bool(long_keys) and int(keys) >= int(long_keys)
+ 
+ 
++def _long_heads(config: Optional[dict], q: Any) -> bool:
++    """Whether the config's long variant covers this call's head count (``long_heads``; absent: every count)."""
++    only = (config or {}).get("long_heads")
++    return not only or int(q.shape[2]) in only
++
++
+ def _vblk_applies(
+     config: Optional[dict], index: int, impl: Optional[str], q: Any, k: Any, v: Any
+ ) -> bool:
+@@ -1695,7 +1719,9 @@ def _run(
+     if not config:
+         head_dim = int(q.shape[-1])
+         config = device_config(index, head_dim, impl)
+-        if _uses_long(config, k.shape[1]) and not _long_ready(index, head_dim, impl, q, k, v):
++        if _uses_long(config, k.shape[1]) and not (
++            _long_heads(config, q) and _long_ready(index, head_dim, impl, q, k, v)
++        ):
+             config = select_config(config, 0)
+     if impl == "triton":
+         from . import diffusion_int8_attention_triton as triton_kernel
+@@ -1807,8 +1833,8 @@ def int8_attention_impl(
+         # records (the check's host read cannot run while recording)
+         reason = "non-finite input or graph capture on a fallback card"
+     if reason is None and impl is not None and _verified_at(index, q, k, v, impl):
+-        if _uses_long(config, k.shape[1]) and not _long_ready(
+-            index, int(q.shape[-1]), impl, q, k, v
++        if _uses_long(config, k.shape[1]) and not (
++            _long_heads(config, q) and _long_ready(index, int(q.shape[-1]), impl, q, k, v)
+         ):
+             config = select_config(
+                 config, 0
+@@ -1836,7 +1862,11 @@ def int8_attention_impl(
+                     "diffusion.int8_attention: long kernel with block V^T failed, channel-major V^T from here on: %s",
+                     exc,
+                 )
+-            elif _uses_long(config, k.shape[1]) and _long_ready(index, head_dim, impl, q, k, v):
++            elif (
++                _uses_long(config, k.shape[1])
++                and _long_heads(config, q)
++                and _long_ready(index, head_dim, impl, q, k, v)
++            ):
+                 # only the long variant failed: the verified short kernel keeps every call, long ones included
+                 _LONG_BROKEN.add((index, head_dim, impl))
+                 _log().warning(
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index db3d6894c5..9be3c5c6a8 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4359,6 +4359,9 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+         return None
+     if not all(m._rdna_on(x) for m in linears):
+         return None
++    ao = d0._rdna_ao
++    if any(m._rdna_ao != ao for m in linears):
++        return None
+     for m in linears:
+         d = m.__dict__
+         if "_diffusers_hook" in d or "_hf_hook" in d:
+@@ -4366,9 +4369,9 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+     from . import diffusion_native_w8a8_rdna as rdna
+ 
+     # [..., K] in, [..., N] out: no reshape around the ops (a compiled reshape fed them an unbound size symbol)
+-    xq, xs = rdna.rotq(x, d0.rot_group)
++    xq, xs = rdna.rotq(x, d0.rot_group, ao)
+     return [
+-        rdna.w8a8_mm(xq, xs, m.weight_q, m.weight_scale.view(torch.float32), m.bias, x.dtype)
++        rdna.w8a8_mm(xq, xs, m.weight_q, m.weight_scale.view(torch.float32), m.bias, x.dtype, ao)
+         for m in linears
+     ]
+ 
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+index 7cb3394a56..e9b52194ce 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+@@ -59,7 +59,7 @@ def rdna_h3_image_auto_enabled() -> bool:
+ 
+ 
+ def h3_image_rdna_archs() -> frozenset:
+-    """The gfx archs whose cards may read the hosted H3-Image DiT on the RDNA kernels (H3 video keeps gfx1151 only)."""
++    """The gfx archs whose cards may read the hosted H3-Image DiT on the RDNA kernels (H3 video: ``video_minimax_h3_rdna.h3_video_rdna_archs``)."""
+     from .diffusion_rocm_hosted_int8 import ROCM_IMAGE_HOSTED_INT8_ARCHS
+ 
+     if (os.environ.get(H3_IMAGE_RDNA_GFX1201_ENV) or "").strip().lower() in _OFF:
+diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
+index a195ef8567..b7dfe06a15 100644
+--- a/studio/backend/core/inference/diffusion_native_quant.py
++++ b/studio/backend/core/inference/diffusion_native_quant.py
+@@ -736,6 +736,7 @@ def native_linear_class():
+             self._int8pack_scales: dict = {}
+             # ROCm RDNA: fused rotate+quant and int8 GEMM kernels, probed per card here, in eager, before any trace.
+             self._rdna = False
++            self._rdna_ao = False  # torchao's activation rounding on those kernels
+             # ROCm, shape the kernels take: ``_rdna_on`` then follows the operand's card, not the build card.
+             self._rdna_rocm = False
+             if self.act_int8:
+@@ -997,9 +998,15 @@ def native_linear_class():
+ 
+         def _forward_rdna(self, x: Any) -> Any:
+             # [..., K] in, [..., N] out: no reshape around the ops (a compiled reshape fed them an unbound size symbol)
+-            xq, xs = rdna.rotq(x, self.rot_group)
++            xq, xs = rdna.rotq(x, self.rot_group, self._rdna_ao)
+             return rdna.w8a8_mm(
+-                xq, xs, self.weight_q, self.weight_scale.view(torch.float32), self.bias, x.dtype
++                xq,
++                xs,
++                self.weight_q,
++                self.weight_scale.view(torch.float32),
++                self.bias,
++                x.dtype,
++                self._rdna_ao,
+             )
+ 
+         def _rdna_on(self, x: Any) -> bool:
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 6f674fcec1..0f5eea4b54 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -146,6 +146,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         ROWS: tl.constexpr,  # activation rows per program
+         ROWS_P2: tl.constexpr,  # ROWS next pow2
+         ROT: tl.constexpr,  # apply the Hadamard
++        AO: tl.constexpr,  # torchao's step and range
+     ):
+         # One program = ROWS whole rows laid out as (row, group) lanes, so each row's amax closes in the tile.
+         pid = tl.program_id(0)
+@@ -178,12 +179,17 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         sel = lr[:, None] == j[None, :]
+         amax = tl.max(tl.where(sel, tl.max(tl.abs(z), axis = 1)[:, None], 0.0), axis = 0)
+         # As _w8a8_rows: s = max(amax, 1e-12) * fp32(1 / 127), reciprocal in fp64 rounded to fp32.
+-        s = tl.maximum(amax, 1e-12) * 0.007874015748031496
++        if AO:
++            # torchao's Int8Tensor: amax / 127.5 in the activation dtype, codes down to -128
++            s = (amax.to(tl.float64) / 127.5).to(tl.float32).to(x_ptr.dtype.element_ty)
++            s = tl.maximum(s.to(tl.float32), 1.1920928955078125e-07)
++        else:
++            s = tl.maximum(amax, 1e-12) * 0.007874015748031496
+         inv = (1.0 / s.to(tl.float64)).to(tl.float32)
+         inv_t = tl.max(tl.where(sel, inv[None, :], 0.0), axis = 1)
+         # Round half to even for |p| < 2**22 without libdevice (no shared spelling on HIP); fp fusion is off.
+         p = (z * inv_t[:, None] + 12582912.0) - 12582912.0
+-        p = tl.minimum(tl.maximum(p, -127.0), 127.0)
++        p = tl.minimum(tl.maximum(p, -128.0 if AO else -127.0), 127.0)
+         tl.store(
+             q_ptr + row_c[:, None] * (NG * G) + gi[:, None] * G + offs_n[None, :],
+             p.to(tl.int8),
+@@ -206,6 +212,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         BLOCK_K: tl.constexpr,
+         ROWS: tl.constexpr,
+         ROWS_P2: tl.constexpr,
++        AO: tl.constexpr,
+     ):
+         # rotq_rows' maths, lane for lane (the same BLOCK_K steps of one fp32 dot per (row, group) lane, the same
+         # rounding), so codes and scales match it bit for bit. Two changes: the group count is a constant, and the
+@@ -232,11 +239,16 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         j = tl.arange(0, ROWS_P2)
+         sel = lr[:, None] == j[None, :]
+         amax = tl.max(tl.where(sel, tl.max(tl.abs(z), axis = 1)[:, None], 0.0), axis = 0)
+-        s = tl.maximum(amax, 1e-12) * 0.007874015748031496
++        if AO:
++            # torchao's Int8Tensor: amax / 127.5 in the activation dtype, codes down to -128
++            s = (amax.to(tl.float64) / 127.5).to(tl.float32).to(x_ptr.dtype.element_ty)
++            s = tl.maximum(s.to(tl.float32), 1.1920928955078125e-07)
++        else:
++            s = tl.maximum(amax, 1e-12) * 0.007874015748031496
+         inv = (1.0 / s.to(tl.float64)).to(tl.float32)
+         inv_t = tl.max(tl.where(sel, inv[None, :], 0.0), axis = 1)
+         p = (z * inv_t[:, None] + 12582912.0) - 12582912.0
+-        p = tl.minimum(tl.maximum(p, -127.0), 127.0)
++        p = tl.minimum(tl.maximum(p, -128.0 if AO else -127.0), 127.0)
+         w = tl.sum(
+             tl.reshape(p.to(tl.int32) & 0xFF, (BLOCK_M, G // 4, 4))
+             << (tl.arange(0, 4) * 8)[None, None, :],
+@@ -268,6 +280,7 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         HAS_BIAS: tl.constexpr,
+         EVEN_K: tl.constexpr,
+         ZERO_TAIL: tl.constexpr,
++        AO: tl.constexpr,  # torchao rounds to the output dtype before the weight scale too
+         BLOCK_M: tl.constexpr,
+         BLOCK_N: tl.constexpr,
+         BLOCK_K: tl.constexpr,
+@@ -309,6 +322,8 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+         xs = tl.load(xs_ptr + rm)
+         ws = tl.load(ws_ptr + rn)
+         y = acc.to(tl.float32) * xs[:, None]
++        if AO:
++            y = y.to(c_ptr.dtype.element_ty).to(tl.float32)
+         y = y * ws[None, :]
+         if HAS_BIAS:
+             y = y + tl.load(b_ptr + rn).to(tl.float32)[None, :]
+@@ -385,6 +400,7 @@ def _rotq_launch(
+     x2: Any,
+     group: int,
+     fast: bool = True,
++    ao: bool = False,
+ ) -> tuple:
+     import torch
+ 
+@@ -397,9 +413,9 @@ def _rotq_launch(
+         return q, s
+     tile = _rotq_tile(k, group)
+     if tile is None or x2.stride(-1) != 1:
+-        return reference_rotq(x2, group)
++        return reference_rotq(x2, group, ao)
+     if _STATE.get("broken"):
+-        return reference_rotq(x2, group)
++        return reference_rotq(x2, group, ao)
+     g, ng, bm, rows = tile
+     _, bk, _, stages = _CFG["rotq"]
+     kern = _kernels()
+@@ -407,7 +423,7 @@ def _rotq_launch(
+     packed = _rotq_fast_tile(k, group) if fast and _rotq_fast_on(x2.device) else None
+     if packed is not None:
+         try:
+-            _launch_rotq_fast(kern, x2, h, q, s, m, packed)
++            _launch_rotq_fast(kern, x2, h, q, s, m, packed, ao)
+             return q, s
+         except torch.cuda.OutOfMemoryError:
+             raise
+@@ -416,13 +432,13 @@ def _rotq_launch(
+             _rotq_fast_off(x2.device, f"{_FAST_BUILD_FAILED}{type(exc).__name__}: {str(exc)[:200]}")
+     warps = _rotq_warps_for(x2.device)
+     try:
+-        _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages)
++        _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages, ao)
+     except torch.cuda.OutOfMemoryError:
+         raise
+     except Exception as exc:  # noqa: BLE001 - a kernel that cannot build here: stock maths from now on
+         _raise_if_oom(exc)
+         _mark_broken("rotate+quant", exc)
+-        return reference_rotq(x2, group)
++        return reference_rotq(x2, group, ao)
+     return q, s
+ 
+ 
+@@ -500,7 +516,16 @@ def _run(fn: Any, grid: tuple, *args: Any, **kwargs: Any) -> None:
+         fn[grid](*args, **kwargs)
+ 
+ 
+-def _launch_rotq_fast(kern, x2, h, q, s, m, tile) -> None:
++def _launch_rotq_fast(
++    kern,
++    x2,
++    h,
++    q,
++    s,
++    m,
++    tile,
++    ao = False,
++) -> None:
+     import torch
+     ng, lanes, rows, warps = tile
+     with torch.cuda.device(x2.device):
+@@ -519,13 +544,30 @@ def _launch_rotq_fast(kern, x2, h, q, s, m, tile) -> None:
+             BLOCK_K = 32,  # rotq_rows' K step: the same accumulation steps per lane
+             ROWS = rows,
+             ROWS_P2 = max(kern.triton.next_power_of_2(rows), _MIN_ROWS_P2),
++            AO = bool(ao),
+             num_warps = warps,
+             num_stages = 1,
+             enable_fp_fusion = False,
+         )
+ 
+ 
+-def _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages) -> None:
++def _launch_rotq(
++    kern,
++    x2,
++    h,
++    q,
++    s,
++    m,
++    ng,
++    g,
++    bm,
++    bk,
++    rows,
++    group,
++    warps,
++    stages,
++    ao = False,
++) -> None:
+     import torch
+     triton = kern.triton
+     with torch.cuda.device(x2.device):
+@@ -545,6 +587,7 @@ def _launch_rotq(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages
+             ROWS = rows,
+             ROWS_P2 = max(triton.next_power_of_2(rows), _MIN_ROWS_P2),
+             ROT = bool(group),
++            AO = bool(ao),
+             num_warps = warps,
+             num_stages = stages,
+             enable_fp_fusion = False,
+@@ -575,7 +618,15 @@ def _mark_broken(what: str, exc: BaseException) -> None:
+     )
+ 
+ 
+-def _mm_launch(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype: Any) -> Any:
++def _mm_launch(
++    xq: Any,
++    xs: Any,
++    wq: Any,
++    ws: Any,
++    bias: Any,
++    out_dtype: Any,
++    ao: bool = False,
++) -> Any:
+     import torch
+ 
+     xq, xs, wq, ws = xq.contiguous(), xs.contiguous(), wq.contiguous(), ws.contiguous()
+@@ -588,15 +639,20 @@ def _mm_launch(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype: Any) ->
+     if m == 0:
+         return out
+     if _STATE.get("broken"):
+-        return reference_mm_stock(xq, xs, wq, ws, bias, out_dtype)
++        return reference_mm_stock(xq, xs, wq, ws, bias, out_dtype, ao)
+     try:
+-        _launch_mm(xq, xs, wq, ws, bias, out, m, n, k)
++        if ao:
++            _launch_tile(
++                _mm_cfg(m, k, _card_arch(xq.device)), xq, xs, wq, ws, bias, out, m, n, k, ao = True
++            )
++        else:
++            _launch_mm(xq, xs, wq, ws, bias, out, m, n, k)
+     except torch.cuda.OutOfMemoryError:
+         raise
+     except Exception as exc:  # noqa: BLE001
+         _raise_if_oom(exc)
+         _mark_broken("int8 GEMM", exc)
+-        return reference_mm_stock(xq, xs, wq, ws, bias, out_dtype)
++        return reference_mm_stock(xq, xs, wq, ws, bias, out_dtype, ao)
+     return out
+ 
+ 
+@@ -662,7 +718,19 @@ def zero_tail(cfg: tuple) -> bool:
+     return _ZERO_TAIL and tuple(cfg) in _ZERO_TAIL_TILES
+ 
+ 
+-def _launch_tile(cfg, xq, xs, wq, ws, bias, out, m, n, k) -> None:
++def _launch_tile(
++    cfg,
++    xq,
++    xs,
++    wq,
++    ws,
++    bias,
++    out,
++    m,
++    n,
++    k,
++    ao = False,
++) -> None:
+     import torch
+ 
+     kern = _kernels()
+@@ -684,6 +752,7 @@ def _launch_tile(cfg, xq, xs, wq, ws, bias, out, m, n, k) -> None:
+             HAS_BIAS = bias is not None,
+             EVEN_K = k % bk == 0,
+             ZERO_TAIL = zero_tail(cfg),
++            AO = bool(ao),
+             BLOCK_M = bm,
+             BLOCK_N = bn,
+             BLOCK_K = bk,
+@@ -694,12 +763,17 @@ def _launch_tile(cfg, xq, xs, wq, ws, bias, out, m, n, k) -> None:
+         )
+ 
+ 
+-def reference_rotq(x2: Any, group: int) -> tuple:
+-    """Eager ``_w8a8_rows`` prologue: (int8 codes [..., K], fp32 row scales [..., 1])."""
++def reference_rotq(
++    x2: Any,
++    group: int,
++    ao: bool = False,
++) -> tuple:
++    """Eager ``_w8a8_rows`` prologue: (int8 codes [..., K], fp32 row scales [..., 1]). ``ao``: torchao's Int8Tensor
++    activation quant instead."""
+     import torch
+ 
+     if x2.dim() != 2:
+-        q, s = reference_rotq(x2.reshape(-1, x2.shape[-1]), group)
++        q, s = reference_rotq(x2.reshape(-1, x2.shape[-1]), group, ao)
+         return q.view(x2.shape), s.view(*x2.shape[:-1], 1)
+ 
+     from .diffusion_convrot import build_convrot_hadamard
+@@ -707,6 +781,11 @@ def reference_rotq(x2: Any, group: int) -> tuple:
+     if group:
+         h = build_convrot_hadamard(int(group), device = x2.device, dtype = x2.dtype)
+         x2 = (x2.reshape(x2.shape[0], -1, int(group)) @ h).reshape(x2.shape)
++    if ao:
++        s = (x2.abs().amax(1, keepdim = True) / 127.5).float()
++        s = s.clamp(min = torch.finfo(torch.float32).eps)
++        inv = (1.0 / s.double()).float()
++        return torch.mul(x2, inv).round().clamp(-128, 127).to(torch.int8), s
+     s = torch.linalg.vector_norm(x2, ord = float("inf"), dim = 1, keepdim = True, dtype = torch.float32)
+     s = s.clamp(min = 1e-12) * (1.0 / 127.0)
+     inv = (1.0 / s.double()).float()
+@@ -714,12 +793,20 @@ def reference_rotq(x2: Any, group: int) -> tuple:
+     return q, s
+ 
+ 
+-def reference_mm_stock(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype: Any) -> Any:
++def reference_mm_stock(
++    xq: Any,
++    xs: Any,
++    wq: Any,
++    ws: Any,
++    bias: Any,
++    out_dtype: Any,
++    ao: bool = False,
++) -> Any:
+     """The stock ``_w8a8_rows`` GEMM + epilogue (torch._int_mm needs > 16 rows; fewer go through fp32)."""
+     import torch
+ 
+     if xq.dim() != 2:
+-        out = reference_mm_stock(xq.reshape(-1, xq.shape[-1]), xs, wq, ws, bias, out_dtype)
++        out = reference_mm_stock(xq.reshape(-1, xq.shape[-1]), xs, wq, ws, bias, out_dtype, ao)
+         return out.view(*xq.shape[:-1], wq.shape[0])
+ 
+     if xq.shape[0] > 16 and xq.is_cuda:
+@@ -727,6 +814,8 @@ def reference_mm_stock(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype:
+     else:
+         acc = (xq.float() @ wq.float().t()).round().to(torch.int32)
+     out = torch.mul(acc, xs.reshape(-1, 1))
++    if ao:
++        out = out.to(out_dtype).float()
+     w = ws.reshape(-1)
+     out = torch.addcmul(bias.float(), out, w) if bias is not None else out * w
+     return out.to(out_dtype)
+@@ -765,16 +854,24 @@ def _ops() -> Optional[types.SimpleNamespace]:
+         @custom_op(
+             f"{_NS}::{_ROTQ_OP}",
+             mutates_args = (),
+-            schema = "(Tensor x, int group) -> (Tensor, Tensor)",
++            schema = "(Tensor x, int group, bool ao=False) -> (Tensor, Tensor)",
+         )
+-        def _rotq(x, group):
++        def _rotq(
++            x,
++            group,
++            ao = False,
++        ):
+             k = x.shape[-1]
+-            q, s = _rotq_launch(x.reshape(-1, k), group)
++            q, s = _rotq_launch(x.reshape(-1, k), group, ao = ao)
+             # contiguous like the fake: the group-0 stock fallback keeps a strided activation's layout
+             return q.contiguous().view(*x.shape[:-1], k), s.view(*x.shape[:-1], 1)
+ 
+         @_rotq.register_fake
+-        def _(x, group):
++        def _(
++            x,
++            group,
++            ao = False,
++        ):
+             return (
+                 x.new_empty(x.shape, dtype = torch.int8),
+                 x.new_empty((*x.shape[:-1], 1), dtype = torch.float32),
+@@ -783,16 +880,32 @@ def _ops() -> Optional[types.SimpleNamespace]:
+         @custom_op(
+             f"{_NS}::{_MM_OP}",
+             mutates_args = (),
+-            schema = "(Tensor xq, Tensor xs, Tensor wq, Tensor ws, Tensor? bias, ScalarType out_dtype) -> Tensor",
++            schema = "(Tensor xq, Tensor xs, Tensor wq, Tensor ws, Tensor? bias, ScalarType out_dtype, bool ao=False) -> Tensor",
+         )
+-        def _mm(xq, xs, wq, ws, bias, out_dtype):
++        def _mm(
++            xq,
++            xs,
++            wq,
++            ws,
++            bias,
++            out_dtype,
++            ao = False,
++        ):
+             out = _mm_launch(
+-                xq.reshape(-1, xq.shape[-1]), xs.reshape(-1, 1), wq, ws, bias, out_dtype
++                xq.reshape(-1, xq.shape[-1]), xs.reshape(-1, 1), wq, ws, bias, out_dtype, ao
+             )
+             return out.view(*xq.shape[:-1], wq.shape[0])
+ 
+         @_mm.register_fake
+-        def _(xq, xs, wq, ws, bias, out_dtype):
++        def _(
++            xq,
++            xs,
++            wq,
++            ws,
++            bias,
++            out_dtype,
++            ao = False,
++        ):
+             return xq.new_empty((*xq.shape[:-1], wq.shape[0]), dtype = out_dtype)
+     except Exception:  # noqa: BLE001 - a registration failure keeps the stock path
+         return None
+@@ -1178,10 +1291,23 @@ def state() -> dict:
+     return {str(k): why for k, why in _STATE["devices"].items()}
+ 
+ 
+-def rotq(x: Any, group: int) -> tuple:
+-    """(int8 codes, fp32 row scales [..., 1]) of ``x`` ([..., K]): pass the activation as it is, not reshaped."""
+-    return _STATE["rotq"](x, group)
+-
+-
+-def w8a8_mm(xq: Any, xs: Any, wq: Any, ws: Any, bias: Any, out_dtype: Any) -> Any:
+-    return _STATE["mm"](xq, xs, wq, ws, bias, out_dtype)
++def rotq(
++    x: Any,
++    group: int,
++    ao: bool = False,
++) -> tuple:
++    """(int8 codes, fp32 row scales [..., 1]) of ``x`` ([..., K]): pass the activation as it is, not reshaped. ``ao``:
++    torchao's Int8Tensor rounding (step amax / 127.5 in the activation dtype), for a card whose clips came from it."""
++    return _STATE["rotq"](x, group, ao)
++
++
++def w8a8_mm(
++    xq: Any,
++    xs: Any,
++    wq: Any,
++    ws: Any,
++    bias: Any,
++    out_dtype: Any,
++    ao: bool = False,
++) -> Any:
++    return _STATE["mm"](xq, xs, wq, ws, bias, out_dtype, ao)
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 104a49b1b2..085be71e8c 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -16559,15 +16559,18 @@ class VideoBackend:
+                 int8_auto
+                 and _enabled(STRIDED_ATTN_ENV)
+                 and h3_int8_gate.exact_steps >= 2
+-                and denoiser_pinned
+-                and not denoiser_streamed
+                 and denoiser_component == "transformer"
+                 and attention_engaged in (None, "native", "flash")
+                 and hasattr(getattr(pipe, "scheduler", None), "_step_index")
+             ):
+                 from .video_minimax_h3_attn import install_gfx1151_video_auto
+                 h3_int8_modules = install_gfx1151_video_auto(
+-                    h3_denoiser, h3_torch_device, dtype, h3_policy, logger
++                    h3_denoiser,
++                    h3_torch_device,
++                    dtype,
++                    h3_policy,
++                    logger,
++                    resident = bool(denoiser_pinned) and not denoiser_streamed,
+                 )
+                 if h3_int8_modules:
+                     h3_attn_levers += ("h3_strided_attn",)
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 002e05f009..e58aba81f4 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -559,6 +559,10 @@ _GFX1151_VIDEO_ROWS = 15431
+ GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
+ GFX1151_WIN_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
+ GFX1151_WIN_PROBE_ATTR = "_unsloth_gfx1151_win_probe"
++# RDNA4 cards with a whole-clip measurement (gfx1201: Radeon AI PRO R9700) race the same way, streamed denoisers
++# included; Linux only.
++RDNA4_VIDEO_ARCHS = frozenset({"gfx1201"})
++RDNA4_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_RDNA4_RACE"
+ _GFX1151_VIDEO_RACES: dict = {}
+ 
+ 
+@@ -577,15 +581,22 @@ _GFX1151_STOCK_ATTR = "_unsloth_gfx1151_stock_processors"
+ 
+ 
+ def install_gfx1151_video_auto(
+-    transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
++    transformer: Any,
++    device: Any,
++    dtype: Any,
++    policy: Any,
++    logger: Any,
++    resident: bool = True,
+ ) -> int:
++    """INT8 attention for H3 video on the ROCm cards with a measured gain, raced on the video's own row count.
++    gfx1151 takes it over a ``resident`` RDNA W8A8 denoiser; RDNA4 also over one that streams block by block (the
++    processors sit below the offload hooks and hold no weights)."""
+     import sys
+     import torch
+ 
+     windows = sys.platform == "win32" and os.environ.get(GFX1151_WIN_RACE_ENV) == "1"
+     if (
+         (sys.platform != "linux" and not windows)
+-        or not _enabled(GFX1151_VIDEO_RACE_ENV)
+         or dtype != torch.bfloat16
+         or not is_rocm_torch(torch)
+         or _i8.mode(policy) != "auto"
+@@ -602,7 +613,10 @@ def install_gfx1151_video_auto(
+         if dev.type != "cuda":
+             return 0
+         index = _i8._device_index(dev)
+-        if _i8._gfx_arch(index) != "gfx1151" or _i8._secondary_cards(index, transformer):
++        arch = _i8._gfx_arch(index)
++        rdna4 = arch in RDNA4_VIDEO_ARCHS and not windows and _enabled(RDNA4_VIDEO_RACE_ENV)
++        apu = arch == "gfx1151" and resident and _enabled(GFX1151_VIDEO_RACE_ENV)
++        if not (rdna4 or apu) or _i8._secondary_cards(index, transformer):
+             return 0
+         modules = [block.attn for block in transformer.transformer_blocks]
+         if len(modules) != 50 or not all(
+@@ -610,9 +624,12 @@ def install_gfx1151_video_auto(
+             and m.head_dim == 128
+             and type(m.processor) is _diffusers_h3_processor()
+             and m.processor._parallel_config is None
+-            and all(
+-                rdna_native_rotated(p) and p.weight_q.device.index == index
+-                for p in (m.to_q, m.to_k, m.to_v)
++            and (
++                rdna4
++                or all(
++                    rdna_native_rotated(p) and p.weight_q.device.index == index
++                    for p in (m.to_q, m.to_k, m.to_v)
++                )
+             )
+             for m in modules
+         ):
+@@ -643,8 +660,11 @@ def install_gfx1151_video_auto(
+                     del q, k, v, arms
+                     _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
+                     logger.info(
+-                        "video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms
++                        "video.h3_attn: %s video %d rows, ms=%s", arch, _GFX1151_VIDEO_ROWS, ms
+                     )
++                if rdna4:
++                    # the resident block count is read from free VRAM after this
++                    torch.cuda.empty_cache()
+             if not _GFX1151_VIDEO_RACES[key]:
+                 return 0
+ 
+@@ -674,7 +694,7 @@ def install_gfx1151_video_auto(
+         installed = True
+         return count
+     except Exception as exc:  # noqa: BLE001 - an unavailable probe keeps the entire stock path
+-        logger.info("video.h3_attn: gfx1151 video race skipped: %s", exc)
++        logger.info("video.h3_attn: ROCm video race skipped: %s", exc)
+         return 0
+     finally:
+         if not installed:
+diff --git a/studio/backend/core/inference/video_minimax_h3_rdna.py b/studio/backend/core/inference/video_minimax_h3_rdna.py
+index 578732f657..c8a5ee5305 100644
+--- a/studio/backend/core/inference/video_minimax_h3_rdna.py
++++ b/studio/backend/core/inference/video_minimax_h3_rdna.py
+@@ -12,8 +12,9 @@ and the context embedder, as the torchao build quantises them) becomes a ``Nativ
+ codes, nothing quantised at load; the curve-form AdaLN is installed by ``h3_prepare_prequant_model``.
+ 
+ Explicit ``transformer_quant="int8"``, and Auto (an unset precision) on the same cards (``UNSLOTH_H3_VIDEO_RDNA_AUTO=0``
+-opts Auto out); gfx1151 only (``ROCM_IMAGE_HOSTED_INT8_ARCHS``), bf16
+-only. Kill switches: ``UNSLOTH_H3_VIDEO_RDNA_W8A8=0`` (this route) and the shared ones (``UNSLOTH_NATIVE_INT8_ACT=0``,
++opts Auto out); gfx1151 (``ROCM_IMAGE_HOSTED_INT8_ARCHS``) and gfx1201 (``H3_VIDEO_RDNA_EXTRA_ARCHS``), bf16
++only. Kill switches: ``UNSLOTH_H3_VIDEO_RDNA_W8A8=0`` (this route), ``UNSLOTH_H3_VIDEO_RDNA_GFX1201=0`` (gfx1151 only)
++and the shared ones (``UNSLOTH_NATIVE_INT8_ACT=0``,
+ ``UNSLOTH_NATIVE_INT8_RDNA_TRITON=0``, ``UNSLOTH_ROCM_IMAGE_HOSTED_INT8=0``, ``UNSLOTH_DIFFUSION_INT8_CONVROT=0``).
+ Torch-free at import."""
+ 
+@@ -27,6 +28,11 @@ H3_VIDEO_RDNA_ENV = "UNSLOTH_H3_VIDEO_RDNA_W8A8"
+ H3_VIDEO_FAMILY = "minimax-h3"
+ RDNA_H3_VIDEO_W8A8_REASON = "int8 W8A8 on the RDNA Triton kernels, read from the hosted INT8-ConvRot denoiser (measured on gfx1151)"
+ H3_VIDEO_RDNA_AUTO_ENV = "UNSLOTH_H3_VIDEO_RDNA_AUTO"
++H3_VIDEO_RDNA_GFX1201_ENV = "UNSLOTH_H3_VIDEO_RDNA_GFX1201"
++# gfx1201 (R9700 32 GB): the same denoiser Linears as MiniMax-H3-Image (66.3 GB bf16, 20.3 GB int8), whose RDNA route
++# runs 1.40 s/step there vs 2.93 on torchao's per-Linear torch._int_mm (2048x2048, the same hosted ConvRot codes). Off
++# this route Linux Auto runs the video denoiser on that torchao path, and Windows (torchao stub) loads it bf16.
++H3_VIDEO_RDNA_EXTRA_ARCHS = frozenset({"gfx1201"})
+ RDNA_H3_VIDEO_AUTO_REASON = (
+     "auto: int8 W8A8 on the RDNA Triton kernels (2.0-2.3x faster than GGUF Q8_0 on gfx1151)"
+ )
+@@ -50,6 +56,29 @@ def rdna_h3_video_auto_enabled() -> bool:
+     return RDNA_H3_VIDEO_AUTO_MEASURED
+ 
+ 
++def h3_video_rdna_archs() -> frozenset:
++    """The gfx archs whose cards may read the hosted H3 video denoiser on the RDNA kernels."""
++    from .diffusion_rocm_hosted_int8 import ROCM_IMAGE_HOSTED_INT8_ARCHS
++
++    if (os.environ.get(H3_VIDEO_RDNA_GFX1201_ENV) or "").strip().lower() in _OFF:
++        return ROCM_IMAGE_HOSTED_INT8_ARCHS
++    return ROCM_IMAGE_HOSTED_INT8_ARCHS | H3_VIDEO_RDNA_EXTRA_ARCHS
++
++
++def _torchao_rounding(device: Any) -> bool:
++    """gfx1201 rendered this denoiser through torchao before the kernels took it: they keep its rounding (step amax /
++    127.5, one more bf16 rounding), so a clip does not change. gfx1151 keeps the rounding it shipped with."""
++    import torch
++
++    from .rocm_bf16 import _device_gfx_arch
++
++    device = torch.device(device)
++    if device.type != "cuda":
++        return False
++    index = torch.cuda.current_device() if device.index is None else device.index
++    return _device_gfx_arch(torch, index) in H3_VIDEO_RDNA_EXTRA_ARCHS
++
++
+ def rdna_h3_video_auto_reason(
+     fam: Any,
+     target: Any,
+@@ -101,7 +130,7 @@ def rdna_h3_video_w8a8_reason(
+             return None
+         if dtype is None:
+             dtype = getattr(target, "dtype", None)
+-        if not rdna_card_ready(device, dtype, probe = probe):
++        if not rdna_card_ready(device, dtype, probe = probe, archs = h3_video_rdna_archs()):
+             return None
+         return RDNA_H3_VIDEO_W8A8_REASON
+     except Exception:  # noqa: BLE001 - unanswerable keeps today's answer
+@@ -195,6 +224,10 @@ def load_h3_video_rdna_transformer(
+         if built is None:
+             return None
+         model, native_count, _quantised = built
++        if _torchao_rounding(device):
++            for module in model.modules():
++                if hasattr(module, "_rdna_ao"):
++                    module._rdna_ao = True
+         _log(
+             logger,
+             "info",
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py b/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
+index 2fe6d12be7..e2854f8b4b 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
+@@ -32,11 +32,49 @@ def _fake_rocm(monkeypatch, arch):
+ 
+ @pytest.mark.parametrize("arch", ["gfx1200", "gfx1100"])
+ def test_consumer_rdna_runs_the_gfx1201_head_dim_128_config(monkeypatch, arch):
++    # the long variant (MiniMax-H3 video) was measured on gfx1201 alone
++    want = I.select_config(I.ROCM_KERNEL_CONFIGS["gfx1201"][128], 0)
+     _fake_rocm(monkeypatch, arch)
+-    assert I.device_config(0, 128) == I.ROCM_KERNEL_CONFIGS["gfx1201"][128]
++    assert I.device_config(0, 128) == want
+     assert I.device_config(0, 64) is None
+     _fake_rocm(monkeypatch, arch + ":sramecc-:xnack-")
+-    assert I.device_config(0, 128) == I.ROCM_KERNEL_CONFIGS["gfx1201"][128]
++    assert I.device_config(0, 128) == want
++
++
++@pytest.mark.parametrize(
++    "arch, heads, keys, long",
++    [
++        ("gfx1201", 56, 15431, True),
++        ("gfx1201", 24, 16800, False),
++        ("gfx1201", 56, 4160, False),
++        ("gfx1200", 56, 15431, False),
++    ],
++)
++def test_rdna4_long_variant_is_minimax_h3_videos_alone(monkeypatch, arch, heads, keys, long):
++    import contextlib
++
++    from core.inference import diffusion_int8_attention_triton as T
++
++    _fake_rocm(monkeypatch, arch)
++    calls = []
++    monkeypatch.setattr(
++        T, "_int8_attention", lambda q, k, v, config = None, **_: calls.append(config) or v
++    )
++    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
++    key = (0, 128, "torch.bfloat16", "triton")
++    monkeypatch.setattr(I, "_VERIFIED", {key})
++    monkeypatch.setattr(I, "_LONG_VERIFIED", {key})
++    monkeypatch.setattr(I, "unsupported_reason", lambda *a: None)
++    monkeypatch.setattr(
++        I, "_call_route", lambda q, k, v: (None, 0, "triton", I.device_config(0, 128))
++    )
++    q = torch.empty(1, 1, heads, 128, dtype = torch.bfloat16)
++    k = torch.empty(1, 1, heads, 128, dtype = torch.bfloat16).expand(1, keys, heads, 128)
++    I.int8_attention_impl(q, k, k)
++    I.int8_attention(q, k, k)
++    table = I.ROCM_KERNEL_CONFIGS[arch][128]
++    want = I.select_config(table, keys if long else 0)
++    assert [I.select_config(c, keys) for c in calls] == [want, want]
+ 
+ 
+ KLEIN = "Flux3Transformer2DModel"
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rocm.py b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+index 916d1edfb1..dc65884d7f 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rocm.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+@@ -130,17 +130,18 @@ def test_rocm_config_is_keyed_by_measured_gfx_arch(monkeypatch):
+ 
+ def test_gfx1201_runs_the_short_gfx1151_kernel_at_head_dim_128_only(monkeypatch):
+     """R9700 at the Qwen-Image-2.1 1024^2 joint length (4160 / 4301 tokens, 32 heads): the gfx1151 short config was
+-    within 1% of the sweep's best, 2.68 ms per call vs 5.69 ms for AOTriton flash. No long variant (not measured
+-    there) and no head dim 64 entry (no gfx1201 measurement)."""
++    within 1% of the sweep's best, 2.68 ms per call vs 5.69 ms for AOTriton flash. The long variant is MiniMax-H3
++    video's alone (56 heads) and there is no head dim 64 entry (no gfx1201 measurement)."""
+     _fake_rocm(monkeypatch, arch = "gfx1201")
+     short = {
+         k: v
+         for k, v in I.ROCM_KERNEL_CONFIGS["gfx1151"][128].items()
+         if k not in ("long_keys", "long", "long_vblk_heads")
+     }
+-    assert I.device_config(0, 128) == short
++    config = I.device_config(0, 128)
++    assert I.select_config(config, 0) == short
++    assert config["long_heads"] == (56,) and config["long_keys"] >= 15000
+     assert I.device_config(0, 64) is None
+-    assert I.select_config(I.device_config(0, 128), 75000) == short
+     assert I.ROCM_KERNEL_CONFIGS["gfx1151"][128]["long_keys"] == 8000
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+index eb85895031..2c9d10a77e 100644
+--- a/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_w8a8_rdna.py
+@@ -307,10 +307,45 @@ def test_rotq_warps_are_read_once_per_card(shipped_rotq, monkeypatch):
+     assert asked == [0, 1]
+ 
+ 
++@pytest.mark.parametrize("k", [512, 2048])
++def test_torchao_rounding_matches_int8tensor_bit_for_bit(k):
++    """gfx1201 rendered MiniMax-H3 video through torchao's Int8Tensor: ``ao`` keeps its step (amax / 127.5 in bf16) and
++    its extra bf16 rounding, so moving the Linears to these kernels does not change a clip."""
++    pytest.importorskip("torchao")
++    from torchao.quantization import PerRow
++    from torchao.quantization.quantize_.workflows.int8.int8_tensor import (
++        Int8Tensor,
++        QuantizeTensorToInt8Kwargs,
++    )
++
++    from core.inference.diffusion_convrot import build_convrot_hadamard
++
++    gen = torch.Generator().manual_seed(k)
++    x = (torch.randn(96, k, generator = gen) * torch.exp(torch.randn(k, generator = gen))).bfloat16()
++    x[3] = 0
++    wq = torch.randint(-127, 128, (64, k), generator = gen, dtype = torch.int8)
++    ws = torch.rand(64, 1, generator = gen) * 1e-2 + 1e-4
++    weight = Int8Tensor(
++        wq,
++        ws,
++        [1, k],
++        torch.bfloat16,
++        zero_point = torch.zeros_like(ws, dtype = torch.int8),
++        act_quant_kwargs = QuantizeTensorToInt8Kwargs(granularity = PerRow()),
++    )
++    h = build_convrot_hadamard(256, device = x.device, dtype = x.dtype)
++    stock = torch.nn.functional.linear((x.reshape(96, -1, 256) @ h).reshape(x.shape), weight)
++    q, s = rdna.reference_rotq(x, 256, ao = True)
++    out = rdna.reference_mm_stock(q, s, wq, ws.view(-1), None, x.dtype, ao = True)
++    assert torch.equal(out, stock)
++    q, s = rdna.reference_rotq(x, 256)
++    assert not torch.equal(rdna.reference_mm_stock(q, s, wq, ws.view(-1), None, x.dtype), stock)
++
++
+ def test_rotq_launch_uses_the_cards_warps(shipped_rotq, monkeypatch):
+     seen = {}
+ 
+-    def fake_launch(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages):
++    def fake_launch(kern, x2, h, q, s, m, ng, g, bm, bk, rows, group, warps, stages, ao):
+         seen["warps"], seen["bm"], seen["bk"] = warps, bm, bk
+ 
+     monkeypatch.setattr(rdna, "_launch_rotq", fake_launch)
+diff --git a/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py b/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
+index e0983159a9..8f61980c2b 100644
+--- a/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
++++ b/studio/backend/tests/test_diffusion_rdna_w8a8_zero_tail.py
+@@ -36,7 +36,7 @@ _INTERP = textwrap.dedent(
+         bm, bn, bk, gm, warps, stages = cfg
+         kern.w8a8_mm[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
+             xq, wq, xs, ws, bias if bias is not None else ws, out, m, n, k,
+-            HAS_BIAS = bias is not None, EVEN_K = k % bk == 0, ZERO_TAIL = zt, BLOCK_M = bm, BLOCK_N = bn,
++            HAS_BIAS = bias is not None, EVEN_K = k % bk == 0, ZERO_TAIL = zt, AO = False, BLOCK_M = bm, BLOCK_N = bn,
+             BLOCK_K = bk, GROUP_M = gm, num_warps = warps, num_stages = stages)
+ 
+     tiles = list(dict.fromkeys(
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+index 728b285287..3a36ec7c45 100644
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -754,14 +754,50 @@ def _gfx1151_video_load(monkeypatch, times):
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
+     policy = I8.Int8Policy()
+ 
+-    def install():
++    def install(**kw):
+         return A.install_gfx1151_video_auto(
+-            model, device, torch.bfloat16, policy, logging.getLogger(__name__)
++            model, device, torch.bfloat16, policy, logging.getLogger(__name__), **kw
+         )
+ 
+     return model, install, saved, raced
+ 
+ 
++def test_rdna4_video_takes_int8_over_a_streamed_denoiser(monkeypatch):
++    """R9700: the torchao int8 denoiser streams block by block there, so neither residency nor the RDNA
++    W8A8 projections are asked for; the race and its rollback are gfx1151's."""
++    import sys
++
++    from core.inference import diffusion_int8_gemm as gemm
++
++    times = {"native": 100.0, "int8": 60.0}
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: "gfx1201")
++    monkeypatch.setattr(gemm, "rdna_native_rotated", lambda _: False)
++    monkeypatch.setenv(A.RDNA4_VIDEO_RACE_ENV, "0")
++    assert install(resident = False) == 0 and not raced  # kill switch
++    monkeypatch.delenv(A.RDNA4_VIDEO_RACE_ENV)
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setenv(A.GFX1151_WIN_RACE_ENV, "1")
++    assert install(resident = False) == 0 and not raced  # Linux only
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert install(resident = False) == 50 and len(raced) == 1
++    assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    for m, proc in saved.items():
++        m.set_processor(proc)
++    A._GFX1151_VIDEO_RACES.clear()
++    times["int8"] = 90.0
++    assert install(resident = False) == 0  # a lost race keeps the stock processors
++    assert all(m.processor is old for m, old in saved.items())
++
++
++@pytest.mark.parametrize("arch", ["gfx1151", "gfx1100", "gfx1200"])
++def test_other_rocm_cards_keep_16_bit_attention_over_a_streamed_denoiser(monkeypatch, arch):
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, {"native": 100.0, "int8": 60.0})
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: arch)
++    assert install(resident = False) == 0 and not raced
++    assert install() == (50 if arch == "gfx1151" else 0)
++
++
+ def test_gfx1151_video_race_reruns_when_the_kernel_layout_changes(monkeypatch):
+     times = {"native": 100.0, "int8": 80.0}
+     model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
+diff --git a/studio/backend/tests/test_h3_video_rdna_w8a8.py b/studio/backend/tests/test_h3_video_rdna_w8a8.py
+index 465760d458..9fd86cb55e 100644
+--- a/studio/backend/tests/test_h3_video_rdna_w8a8.py
++++ b/studio/backend/tests/test_h3_video_rdna_w8a8.py
+@@ -44,12 +44,13 @@ KILL_ENVS = (
+     "UNSLOTH_ROCM_IMAGE_HOSTED_INT8",
+     "UNSLOTH_DIFFUSION_INT8_CONVROT",
+ )
++GFX1201_ENV = "UNSLOTH_H3_VIDEO_RDNA_GFX1201"
+ H3 = SimpleNamespace(name = "minimax-h3", modular_workflow = "fl2va", label = "MiniMax-H3")
+ 
+ 
+ @pytest.fixture(autouse = True)
+ def _env(monkeypatch):
+-    for env in KILL_ENVS:
++    for env in KILL_ENVS + (GFX1201_ENV, R.H3_VIDEO_RDNA_AUTO_ENV):
+         monkeypatch.delenv(env, raising = False)
+ 
+ 
+@@ -121,7 +122,7 @@ def test_only_an_explicit_int8_takes_the_route(monkeypatch, requested):
+     assert V._h3_video_rdna_int8_reason(H3, _target(), requested) is None
+ 
+ 
+-@pytest.mark.parametrize("arch", ["gfx1100", "gfx1201", "gfx942"])
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1200", "gfx942"])
+ def test_unmeasured_archs_keep_the_old_answer(monkeypatch, arch):
+     _fake_rocm(monkeypatch, arch = arch)
+     assert R.rdna_h3_video_w8a8_reason(H3, _target(), "int8") is None
+@@ -674,3 +675,57 @@ def test_the_h3_loader_reads_natively_for_autos_rdna_pick():
+     )
+     text = ast.unparse(reason.value)
+     assert "_h3_video_rdna_auto_reason(fam, umem_target, dtype) is not None" in text
++
++
++# -- gfx1201 (R9700 32 GB): the same route as gfx1151; off it Linux Auto runs torchao's per-Linear torch._int_mm and
++# Windows (torchao stub) loads the 66.3 GB bf16 denoiser --
++
++
++def test_gfx1201_reads_the_hosted_denoiser_on_the_rdna_kernels(monkeypatch):
++    calls: list = []
++    _fake_rocm(monkeypatch, arch = "gfx1201", calls = calls)
++    assert R.rdna_h3_video_w8a8_reason(H3, _target(1), "int8") == R.RDNA_H3_VIDEO_W8A8_REASON
++    assert [str(c) for c in calls] == ["cuda:1"]  # the kernels' parity probe still gates the load
++    # what the H3 loader asks (video.py rdna_reason): Auto's pick reads natively, never the torchao build
++    assert (
++        V._h3_video_rdna_auto_reason(H3, _target(), torch.bfloat16) == R.RDNA_H3_VIDEO_AUTO_REASON
++    )
++    assert (
++        V._h3_video_rdna_int8_reason(H3, _target(), "int8", probe = True)
++        == R.RDNA_H3_VIDEO_W8A8_REASON
++    )
++    # Windows: no torchao reader, yet Auto still takes the hosted int8 denoiser; explicit int8 passes preflight
++    assert _auto(monkeypatch, torchao_ok = False) == "int8"
++    _preflight(_target())
++
++
++def test_the_gfx1201_kill_switch_restores_the_old_answers(monkeypatch):
++    calls: list = []
++    _fake_rocm(monkeypatch, arch = "gfx1201", calls = calls)
++    monkeypatch.setenv(GFX1201_ENV, "0")
++    assert R.rdna_h3_video_w8a8_reason(H3, _target(), "int8") is None
++    assert V._h3_video_rdna_auto_reason(H3, _target(), torch.bfloat16) is None
++    assert _auto(monkeypatch, torchao_ok = False) is None
++    assert _auto(monkeypatch, torchao_ok = True) == "int8"  # Linux: the torchao build, as before
++    with pytest.raises(RuntimeError, match = "NVIDIA tensor-core paths"):
++        _preflight(_target())
++    assert calls == []
++    # gfx1151 does not read the switch
++    _fake_rocm(monkeypatch, arch = "gfx1151")
++    assert R.rdna_h3_video_w8a8_reason(H3, _target(), "int8") == R.RDNA_H3_VIDEO_W8A8_REASON
++
++
++def test_gfx1201_still_needs_the_parity_probe_and_bf16(monkeypatch):
++    _fake_rocm(monkeypatch, arch = "gfx1201", probe = False)
++    assert R.rdna_h3_video_w8a8_reason(H3, _target(), "int8") is None
++    _fake_rocm(monkeypatch, arch = "gfx1201")
++    assert R.rdna_h3_video_w8a8_reason(H3, _target(dtype = torch.float16), "int8") is None
++
++
++@pytest.mark.parametrize("arch,want", [("gfx1201", True), ("gfx1151", False)])
++def test_gfx1201_keeps_torchaos_rounding(monkeypatch, arch, want):
++    from core.inference import video_minimax_h3_rdna as rdna_video
++
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda torch_, index: arch)
++    assert rdna_video._torchao_rounding("cuda:0") is want
++    assert rdna_video._torchao_rounding("cpu") is False
