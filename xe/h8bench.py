@@ -328,8 +328,12 @@ def run(plan_path, out, only=None, rounds=None, groups=None):
             continue
         od = os.path.join(out, g["name"]); os.makedirs(od, exist_ok=True)
         rf = open(os.path.join(od, "rows.jsonl"), "a", encoding="utf-8")
-        for r in range(n):
-            for a in arms[r % len(arms):] + arms[:r % len(arms)]:
+        for r in range(rounds or g.get("rounds") or n):
+            k = r // 2 % len(arms)
+            order = arms[k:] + arms[:k]
+            if r % 2:   # odd rounds mirror the round before: every arm gets the same mean position and a new predecessor
+                order = order[::-1]
+            for a in order:
                 print(time.strftime("%H:%M:%S"), "group", g["name"], "round", r, "arm", a["name"], flush=True)
                 launch(a, od, r, P, pl["scens"], rf, pl["mem"], pl["idle_mib"])
         rf.close()
