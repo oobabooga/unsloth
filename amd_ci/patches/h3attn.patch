@@ -1,0 +1,683 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index e8a1de1834..eae69950c4 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -168,12 +168,30 @@ ROCM_KERNEL_CONFIGS: dict = {
+     # of a 60-config sweep's best, 2.68 / 2.88 ms per call vs 5.69 / 6.15 ms for AOTriton flash. Head dim 128 only and
+     # no long variant: neither was measured on gfx1201.
+     "gfx1201": {
+-        128: {"bm": 64, "bn": 32, "warps": 4, "stages": 1, "pv": "f16_t", "kscale": "tile"},
++        128: {
++            "bm": 64,
++            "bn": 32,
++            "warps": 4,
++            "stages": 1,
++            "pv": "f16_t",
++            "kscale": "tile",
++            # MiniMax-H3 video only (56 heads, 15k keys and up)
++            "long_keys": 15000,
++            "long": {"bm": 128, "warps": 8, "pv": "fp8_t"},
++            "long_heads": (56,),
++        },
+     },
+ }
+ # gfx1200 / gfx1100: gfx1201's config won or was within 3% of a 49-config sweep (Qwen-Image-2.1 1024^2, Triton 3.6).
+ ROCM_KERNEL_CONFIGS["gfx1200"] = ROCM_KERNEL_CONFIGS["gfx1201"]
+-ROCM_KERNEL_CONFIGS["gfx1100"] = ROCM_KERNEL_CONFIGS["gfx1201"]
++# gfx1100 has no E4M3 dot product and no H3 measurement: the short config alone.
++ROCM_KERNEL_CONFIGS["gfx1100"] = {
++    128: {
++        key: value
++        for key, value in ROCM_KERNEL_CONFIGS["gfx1201"][128].items()
++        if not key.startswith("long")
++    }
++}
+ # Triton stand-in when the CUDA kernel cannot load, tuned on sm80 / sm89 / sm120 (sm86 = sm80, fits its 99 KB smem).
+ # 16-bit P.V beat int8 P.V on every card; sm75 has no entry (Triton cannot compile its int8 dot).
+ _TRITON_SM80: dict = {
+@@ -659,7 +677,7 @@ def select_config(config: dict, keys: int) -> dict:
+     return {
+         key: value
+         for key, value in chosen.items()
+-        if key not in ("long_keys", "long", "long_vblk_heads")
++        if key not in ("long_keys", "long", "long_vblk_heads", "long_heads")
+     }
+ 
+ 
+@@ -1660,6 +1678,12 @@ def _uses_long(config: Optional[dict], keys: int) -> bool:
+     return bool(long_keys) and int(keys) >= int(long_keys)
+ 
+ 
++def _long_heads(config: Optional[dict], q: Any) -> bool:
++    """Whether the config's long variant covers this call's head count (``long_heads``; absent: every count)."""
++    only = (config or {}).get("long_heads")
++    return not only or int(q.shape[2]) in only
++
++
+ def _vblk_applies(
+     config: Optional[dict], index: int, impl: Optional[str], q: Any, k: Any, v: Any
+ ) -> bool:
+@@ -1695,7 +1719,9 @@ def _run(
+     if not config:
+         head_dim = int(q.shape[-1])
+         config = device_config(index, head_dim, impl)
+-        if _uses_long(config, k.shape[1]) and not _long_ready(index, head_dim, impl, q, k, v):
++        if _uses_long(config, k.shape[1]) and not (
++            _long_heads(config, q) and _long_ready(index, head_dim, impl, q, k, v)
++        ):
+             config = select_config(config, 0)
+     if impl == "triton":
+         from . import diffusion_int8_attention_triton as triton_kernel
+@@ -1807,8 +1833,8 @@ def int8_attention_impl(
+         # records (the check's host read cannot run while recording)
+         reason = "non-finite input or graph capture on a fallback card"
+     if reason is None and impl is not None and _verified_at(index, q, k, v, impl):
+-        if _uses_long(config, k.shape[1]) and not _long_ready(
+-            index, int(q.shape[-1]), impl, q, k, v
++        if _uses_long(config, k.shape[1]) and not (
++            _long_heads(config, q) and _long_ready(index, int(q.shape[-1]), impl, q, k, v)
+         ):
+             config = select_config(
+                 config, 0
+@@ -1836,7 +1862,11 @@ def int8_attention_impl(
+                     "diffusion.int8_attention: long kernel with block V^T failed, channel-major V^T from here on: %s",
+                     exc,
+                 )
+-            elif _uses_long(config, k.shape[1]) and _long_ready(index, head_dim, impl, q, k, v):
++            elif (
++                _uses_long(config, k.shape[1])
++                and _long_heads(config, q)
++                and _long_ready(index, head_dim, impl, q, k, v)
++            ):
+                 # only the long variant failed: the verified short kernel keeps every call, long ones included
+                 _LONG_BROKEN.add((index, head_dim, impl))
+                 _log().warning(
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_triton.py b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+index e66573f746..4249360cc4 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_triton.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_triton.py
+@@ -87,6 +87,18 @@ if triton is not None:
+         # round half to even in fp32 for |x| < 2**22: adding then removing 1.5 * 2**23 drops the fraction
+         return (x + 12582912.0) - 12582912.0
+ 
++    @triton.jit
++    def _e4m3(x, SIGNED: tl.constexpr):
++        # fp32 (|x| <= 448) to E4M3, half to even: 2^-120 moves the exponent onto E4M3's bias (E4M3 subnormals land
++        # on fp32 subnormals, which the AMD backend keeps), then the top bits are the code. Triton's own cast is about
++        # 25 instructions per element before gfx950 / its hardware convert.
++        bits = (x * 7.52316384526264e-37).to(tl.int32, bitcast = True)
++        mag = bits & 0x7FFFFFFF if SIGNED else bits
++        code = (mag + 0x7FFFF + ((mag >> 20) & 1)) >> 20
++        if SIGNED:
++            code = code | ((bits >> 24) & 0x80)
++        return code.to(tl.int8).to(tl.float8e4nv, bitcast = True)
++
+     if not join_free_rotation():
+ 
+         @triton.jit
+@@ -135,7 +147,8 @@ if triton is not None:
+         D: tl.constexpr,
+         MODE: tl.constexpr,
+     ):
+-        # per (batch, head, channel) over every STEP-th token: MODE 0 mean -> c; MODE 1 mid-range -> c, half range -> g
++        # per (batch, head, channel) over every STEP-th token: MODE 0 mean -> c; MODE 1 mid-range -> c, half range -> g;
++        # MODE 2 max |x| / 448 -> g (the scale that puts a channel on E4M3's range)
+         b = (bh // n_heads).to(tl.int64)
+         h = (bh % n_heads).to(tl.int64)
+         cols = tl.arange(0, D)
+@@ -157,11 +170,15 @@ if triton is not None:
+             ).to(tl.float32)
+             if MODE == 0:
+                 acc += tl.sum(x, axis = 0)
++            elif MODE == 2:
++                hi = tl.maximum(hi, tl.max(tl.abs(x), axis = 0))
+             else:
+                 lo = tl.minimum(lo, tl.min(tl.where(live[:, None], x, 3.0e38), axis = 0))
+                 hi = tl.maximum(hi, tl.max(tl.where(live[:, None], x, -3.0e38), axis = 0))
+         if MODE == 0:
+             tl.store(c_ptr + bh.to(tl.int64) * D + cols, acc / n_sub)
++        elif MODE == 2:
++            tl.store(g_ptr + bh.to(tl.int64) * D + cols, tl.maximum(hi, 1e-12) * (1.0 / 448.0))
+         else:
+             tl.store(c_ptr + bh.to(tl.int64) * D + cols, 0.5 * (hi + lo))
+             tl.store(g_ptr + bh.to(tl.int64) * D + cols, tl.maximum(0.5 * (hi - lo), 1e-12))
+@@ -266,6 +283,47 @@ if triton is not None:
+         else:
+             tl.store(q_ptr + (base + rows[:, None]) * D + cols[None, :], q)
+ 
++    @triton.jit
++    def _fp8_v(
++        x_ptr,
++        g_ptr,
++        o_ptr,
++        bh,
++        blk,
++        n_rows,
++        n_pad,
++        n_heads,
++        x_stride_b,
++        x_stride_s,
++        x_stride_h,
++        T: tl.constexpr,
++        D: tl.constexpr,
++        VB: tl.constexpr,
++    ):
++        # one tile of T keys of one (batch, head): x / gain per channel as E4M3, channel-major [BH, D, n_pad] or
++        # (VB) block-contiguous [BH, n_pad / VB, D, VB], as ``_transpose_v`` stores the 16-bit copy
++        b = (bh // n_heads).to(tl.int64)
++        h = (bh % n_heads).to(tl.int64)
++        rows = blk * T + tl.arange(0, T)
++        cols = tl.arange(0, D)
++        x = tl.load(
++            x_ptr
++            + b * x_stride_b
++            + h * x_stride_h
++            + rows[:, None].to(tl.int64) * x_stride_s
++            + cols[None, :],
++            mask = (rows < n_rows)[:, None],
++            other = 0.0,
++        ).to(tl.float32)
++        g = tl.load(g_ptr + bh.to(tl.int64) * D + cols)
++        q = _e4m3(x * (1.0 / g)[None, :], True)
++        base = bh.to(tl.int64) * n_pad * D
++        if VB:
++            off = ((rows // VB)[:, None] * D + cols[None, :]).to(tl.int64) * VB + (rows % VB)[:, None]
++        else:
++            off = cols[None, :].to(tl.int64) * n_pad + rows[:, None]
++        tl.store(o_ptr + base + off, q)
++
+     @triton.jit
+     def _transpose_v(
+         x_ptr,
+@@ -491,12 +549,15 @@ if triton is not None:
+         # copy. Statistics blocks go first (longest); each block is its standalone kernel's code, so bits match.
+         bh = tl.program_id(0)
+         blk = tl.program_id(1)
+-        j = blk - 1 - V_STATS
++        j = blk - 1 - (V_STATS != 0)
+         if blk == 0:
+             _stats(k_ptr, kc_ptr, kc_ptr, bh, sk, n_heads, k_sb, k_ss, k_sh, STEP, SR, D, 0)
+         elif j < 0:
+-            if V_STATS:
++            if V_STATS == 1:
+                 _stats(v_ptr, vc_ptr, vg_ptr, bh, sk, n_heads, v_sb, v_ss, v_sh, STEP, SR, D, 1)
++            elif V_STATS == 2:
++                # E4M3 V has no per-tile scale to absorb a missed peak, so every key counts
++                _stats(v_ptr, vc_ptr, vg_ptr, bh, sk, n_heads, v_sb, v_ss, v_sh, 1, SR, D, 2)
+         elif j < n_qblk:
+             _quant_rows(
+                 q_ptr,
+@@ -563,8 +624,9 @@ if triton is not None:
+         D: tl.constexpr,
+         K_TILE: tl.constexpr,
+         V_Q: tl.constexpr,
++        VB: tl.constexpr = 0,
+     ):
+-        # Needs prep_kernel's statistics: centred K tiles, then INT8 V tiles (V_Q 1 key-, 2 channel-major).
++        # Needs prep_kernel's statistics: centred K tiles, then V tiles (V_Q INT8 1 key-, 2 channel-major; 3 E4M3).
+         bh = tl.program_id(0)
+         blk = tl.program_id(1)
+         if blk < n_kblk:
+@@ -587,6 +649,23 @@ if triton is not None:
+                 True,
+                 K_TILE,
+             )
++        elif V_Q == 3:
++            _fp8_v(
++                v_ptr,
++                vg_ptr,
++                vi_ptr,
++                bh,
++                blk - n_kblk,
++                sk,
++                n_kpad,
++                n_heads,
++                v_sb,
++                v_ss,
++                v_sh,
++                T,
++                D,
++                VB,
++            )
+         else:
+             if V_Q != 0:
+                 _quant_v(
+@@ -680,6 +759,22 @@ if triton is not None:
+             w = tl.math.exp2(m_tile - m_new) * (1.0 / 127.0)
+             acc = acc * alpha[:, None] + pv * (w * vs)[:, None]
+             l_i = l_i * alpha + tl.sum(p8, axis = 1) * w
++        elif PV_MODE == 5:
++            # E4M3 P in 0..256 (2^8 folded into the exponent, 448 is the largest E4M3 value), E4M3 V with one scale
++            # per channel applied to the output: the 8-bit WMMA of RDNA4 with fp32 accumulation
++            p = tl.math.exp2(s - (m_new - 8.0)[:, None])
++            if V_BLK:
++                v = tl.load(
++                    v_ptr
++                    + kbase * D
++                    + (t * D + cols[None, :]).to(tl.int64) * BN
++                    + offs_n[:, None]
++                )
++            else:
++                v = tl.load(v_ptr + kbase * D + cols[None, :].to(tl.int64) * n_kpad + keys[:, None])
++            acc = acc * alpha[:, None]
++            acc += tl.dot(_e4m3(p, False), v, out_dtype = tl.float32)
++            l_i = l_i * alpha + tl.sum(p, axis = 1)
+         else:
+             p = tl.math.exp2(s - m_new[:, None])
+             if PV_MODE == 1:
+@@ -863,6 +958,8 @@ if triton is not None:
+             vg = tl.load(vg_ptr + bh.to(tl.int64) * D + cols)
+             vc = tl.load(vc_ptr + bh.to(tl.int64) * D + cols)
+             out = out * vg[None, :] + vc[None, :]
++        elif PV_MODE == 5:
++            out = out * tl.load(vg_ptr + bh.to(tl.int64) * D + cols)[None, :]
+         tl.store(
+             o_ptr + b * o_sb + h * o_sh + rows[:, None].to(tl.int64) * o_ss + cols[None, :],
+             out.to(o_ptr.dtype.element_ty),
+@@ -917,7 +1014,7 @@ def _pad(n: int, multiple: int) -> int:
+     return (n + multiple - 1) // multiple * multiple
+ 
+ 
+-PV_MODES = {"half_strided": 0, "half": 1, "int8": 2, "half_t": 3, "int8_t": 4, "f16_t": 3}
++PV_MODES = {"half_strided": 0, "half": 1, "int8": 2, "half_t": 3, "int8_t": 4, "f16_t": 3, "fp8_t": 5}
+ # blocks along y in one launch; a call whose fused launch would need more runs one launch per quantiser
+ GRID_LIMIT = 65535
+ # Launch arithmetic (padded lengths, grids, non-tensor args) cached per call signature: short calls are mostly glue.
+@@ -954,15 +1051,18 @@ def _make_plan(
+     BH = B * H
+     mode = PV_MODES[pv]
+     int8_v = pv in ("int8", "int8_t")
++    fp8_v = pv == "fp8_t"
+     v_t = 2 if pv == "f16_t" else 1 if pv == "half_t" else 0
+     # block-contiguous V^T (one key tile = one contiguous run); only the 16-bit transposed P.V modes store V^T
+-    v_blk = bool(config.get("vblk")) and v_t != 0
++    v_blk = bool(config.get("vblk")) and (v_t != 0 or fp8_v)
+     n_qblk = n_qpad // QUANT_ROWS
+     rk = bn if k_tile else QUANT_ROWS
+     n_kblk = n_kpad // rk
+     n_vblk = n_kpad // QUANT_ROWS if v_t else 0
+-    n_vqblk = n_kpad // bn if int8_v else 0
+-    prep_blocks = 1 + int(int8_v) + n_qblk + n_vblk
++    # E4M3 V has one scale per channel, so its rows per block are free (int8 V has one scale per key tile)
++    v_rows = QUANT_ROWS if fp8_v else bn
++    n_vqblk = n_kpad // v_rows if int8_v or fp8_v else 0
++    prep_blocks = 1 + int(int8_v or fp8_v) + n_qblk + n_vblk
+     kv_blocks = n_kblk + n_vqblk
+     sq_, sk_, sv_ = _strides(q), _strides(k), _strides(v)
+     return {
+@@ -970,6 +1070,7 @@ def _make_plan(
+         "mode": mode,
+         "k_tile": k_tile,
+         "int8_v": int8_v,
++        "fp8_v": fp8_v,
+         "v_t": v_t,
+         "shape": (B, Sq, Sk, H, D),
+         "BH": BH,
+@@ -981,7 +1082,7 @@ def _make_plan(
+         "mul": mul,
+         "strides": (sq_, sk_, sv_),
+         # one launch for what reads only the inputs, one for what needs their statistics
+-        "fused": prep_blocks <= GRID_LIMIT and kv_blocks <= GRID_LIMIT,
++        "fused": fp8_v or (prep_blocks <= GRID_LIMIT and kv_blocks <= GRID_LIMIT),
+         "prep_grid": (BH, prep_blocks),
+         "prep_args": (Sq, Sk, n_qpad, n_kpad, H, *sq_, *sk_, *sv_, mul, n_qblk),
+         "prep_meta": {
+@@ -989,7 +1090,7 @@ def _make_plan(
+             "STEP": STATS_STEP,
+             "SR": 32,
+             "D": D,
+-            "V_STATS": int(int8_v),
++            "V_STATS": 2 if fp8_v else int(int8_v),
+             "V_T": v_t,
+             "VB": bn if v_blk else 0,
+         },
+@@ -997,10 +1098,11 @@ def _make_plan(
+         "kv_args": (Sk, n_kpad, H, *sk_, *sv_, 1.0, n_kblk),
+         "kv_meta": {
+             "RK": rk,
+-            "T": bn,
++            "T": v_rows,
+             "D": D,
+             "K_TILE": k_tile,
+-            "V_Q": (2 if pv == "int8_t" else 1) if int8_v else 0,
++            "V_Q": 3 if fp8_v else (2 if pv == "int8_t" else 1) if int8_v else 0,
++            "VB": bn if v_blk and fp8_v else 0,
+         },
+         "attn_grid": (n_qpad // bm, BH),
+         "attn_args": (Sq, Sk, n_qpad, n_kpad, H, 1.0, 0, 0, 0, 0, 0, 0, *sv_, Sq * H * D, H * D, D),
+@@ -1083,6 +1185,10 @@ def _quantise(plan: dict, q: Any, k: Any, v: Any) -> dict:
+         vi = torch.empty((BH, n_kpad, D), dtype = torch.int8, device = dev)
+         vs = torch.empty((BH, n_kpad // plan["bn"]), dtype = torch.float32, device = dev)
+         out.update(vi = vi, vs = vs, vc = vc, vg = vg)
++    elif plan["fp8_v"]:
++        vg = torch.empty((BH, D), dtype = torch.float32, device = dev)
++        vi = torch.empty((BH, D, n_kpad), dtype = torch.float8_e4m3fn, device = dev)
++        out.update(vi = vi, vg = vg)
+     elif plan["v_t"]:
+         vh = torch.empty(
+             (BH, D, n_kpad), dtype = torch.float16 if plan["v_t"] == 2 else v.dtype, device = dev
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 104a49b1b2..085be71e8c 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -16559,15 +16559,18 @@ class VideoBackend:
+                 int8_auto
+                 and _enabled(STRIDED_ATTN_ENV)
+                 and h3_int8_gate.exact_steps >= 2
+-                and denoiser_pinned
+-                and not denoiser_streamed
+                 and denoiser_component == "transformer"
+                 and attention_engaged in (None, "native", "flash")
+                 and hasattr(getattr(pipe, "scheduler", None), "_step_index")
+             ):
+                 from .video_minimax_h3_attn import install_gfx1151_video_auto
+                 h3_int8_modules = install_gfx1151_video_auto(
+-                    h3_denoiser, h3_torch_device, dtype, h3_policy, logger
++                    h3_denoiser,
++                    h3_torch_device,
++                    dtype,
++                    h3_policy,
++                    logger,
++                    resident = bool(denoiser_pinned) and not denoiser_streamed,
+                 )
+                 if h3_int8_modules:
+                     h3_attn_levers += ("h3_strided_attn",)
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 002e05f009..17c4101215 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -559,6 +559,9 @@ _GFX1151_VIDEO_ROWS = 15431
+ GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
+ GFX1151_WIN_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
+ GFX1151_WIN_PROBE_ATTR = "_unsloth_gfx1151_win_probe"
++# RDNA4 cards (RX 9070 / 9060 series, Radeon AI PRO R9700) race the same way, streamed denoisers included; Linux only.
++RDNA4_VIDEO_ARCHS = frozenset({"gfx1200", "gfx1201"})
++RDNA4_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_RDNA4_RACE"
+ _GFX1151_VIDEO_RACES: dict = {}
+ 
+ 
+@@ -577,15 +580,22 @@ _GFX1151_STOCK_ATTR = "_unsloth_gfx1151_stock_processors"
+ 
+ 
+ def install_gfx1151_video_auto(
+-    transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
++    transformer: Any,
++    device: Any,
++    dtype: Any,
++    policy: Any,
++    logger: Any,
++    resident: bool = True,
+ ) -> int:
++    """INT8 attention for H3 video on the ROCm cards with a measured gain, raced on the video's own row count.
++    gfx1151 takes it over a ``resident`` RDNA W8A8 denoiser; RDNA4 also over one that streams block by block (the
++    processors sit below the offload hooks and hold no weights)."""
+     import sys
+     import torch
+ 
+     windows = sys.platform == "win32" and os.environ.get(GFX1151_WIN_RACE_ENV) == "1"
+     if (
+         (sys.platform != "linux" and not windows)
+-        or not _enabled(GFX1151_VIDEO_RACE_ENV)
+         or dtype != torch.bfloat16
+         or not is_rocm_torch(torch)
+         or _i8.mode(policy) != "auto"
+@@ -602,7 +612,10 @@ def install_gfx1151_video_auto(
+         if dev.type != "cuda":
+             return 0
+         index = _i8._device_index(dev)
+-        if _i8._gfx_arch(index) != "gfx1151" or _i8._secondary_cards(index, transformer):
++        arch = _i8._gfx_arch(index)
++        rdna4 = arch in RDNA4_VIDEO_ARCHS and not windows and _enabled(RDNA4_VIDEO_RACE_ENV)
++        apu = arch == "gfx1151" and resident and _enabled(GFX1151_VIDEO_RACE_ENV)
++        if not (rdna4 or apu) or _i8._secondary_cards(index, transformer):
+             return 0
+         modules = [block.attn for block in transformer.transformer_blocks]
+         if len(modules) != 50 or not all(
+@@ -610,9 +623,12 @@ def install_gfx1151_video_auto(
+             and m.head_dim == 128
+             and type(m.processor) is _diffusers_h3_processor()
+             and m.processor._parallel_config is None
+-            and all(
+-                rdna_native_rotated(p) and p.weight_q.device.index == index
+-                for p in (m.to_q, m.to_k, m.to_v)
++            and (
++                rdna4
++                or all(
++                    rdna_native_rotated(p) and p.weight_q.device.index == index
++                    for p in (m.to_q, m.to_k, m.to_v)
++                )
+             )
+             for m in modules
+         ):
+@@ -643,8 +659,11 @@ def install_gfx1151_video_auto(
+                     del q, k, v, arms
+                     _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
+                     logger.info(
+-                        "video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms
++                        "video.h3_attn: %s video %d rows, ms=%s", arch, _GFX1151_VIDEO_ROWS, ms
+                     )
++                if rdna4:
++                    # the resident block count is read from free VRAM after this
++                    torch.cuda.empty_cache()
+             if not _GFX1151_VIDEO_RACES[key]:
+                 return 0
+ 
+@@ -674,7 +693,7 @@ def install_gfx1151_video_auto(
+         installed = True
+         return count
+     except Exception as exc:  # noqa: BLE001 - an unavailable probe keeps the entire stock path
+-        logger.info("video.h3_attn: gfx1151 video race skipped: %s", exc)
++        logger.info("video.h3_attn: ROCm video race skipped: %s", exc)
+         return 0
+     finally:
+         if not installed:
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py b/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
+index 2fe6d12be7..bc813ca6ab 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rdna_consumer.py
+@@ -32,11 +32,41 @@ def _fake_rocm(monkeypatch, arch):
+ 
+ @pytest.mark.parametrize("arch", ["gfx1200", "gfx1100"])
+ def test_consumer_rdna_runs_the_gfx1201_head_dim_128_config(monkeypatch, arch):
++    # gfx1100 (RDNA3) has no E4M3 dot product: it keeps the short config alone at every length
++    table = I.ROCM_KERNEL_CONFIGS["gfx1201"][128]
++    want = table if arch == "gfx1200" else I.select_config(table, 0)
+     _fake_rocm(monkeypatch, arch)
+-    assert I.device_config(0, 128) == I.ROCM_KERNEL_CONFIGS["gfx1201"][128]
++    assert I.device_config(0, 128) == want
+     assert I.device_config(0, 64) is None
+     _fake_rocm(monkeypatch, arch + ":sramecc-:xnack-")
+-    assert I.device_config(0, 128) == I.ROCM_KERNEL_CONFIGS["gfx1201"][128]
++    assert I.device_config(0, 128) == want
++
++
++@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
++@pytest.mark.parametrize("heads, keys, long", [(56, 15431, True), (24, 16800, False), (56, 4160, False)])
++def test_rdna4_long_variant_is_minimax_h3_videos_alone(monkeypatch, arch, heads, keys, long):
++    import contextlib
++
++    from core.inference import diffusion_int8_attention_triton as T
++
++    _fake_rocm(monkeypatch, arch)
++    calls = []
++    monkeypatch.setattr(
++        T, "_int8_attention", lambda q, k, v, config = None, **_: calls.append(config) or v
++    )
++    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
++    key = (0, 128, "torch.bfloat16", "triton")
++    monkeypatch.setattr(I, "_VERIFIED", {key})
++    monkeypatch.setattr(I, "_LONG_VERIFIED", {key})
++    monkeypatch.setattr(I, "unsupported_reason", lambda *a: None)
++    monkeypatch.setattr(I, "_call_route", lambda q, k, v: (None, 0, "triton", I.device_config(0, 128)))
++    q = torch.empty(1, 1, heads, 128, dtype = torch.bfloat16)
++    k = torch.empty(1, 1, heads, 128, dtype = torch.bfloat16).expand(1, keys, heads, 128)
++    I.int8_attention_impl(q, k, k)
++    I.int8_attention(q, k, k)
++    table = I.ROCM_KERNEL_CONFIGS[arch][128]
++    want = I.select_config(table, keys if long else 0)
++    assert [I.select_config(c, keys) for c in calls] == [want, want]
+ 
+ 
+ KLEIN = "Flux3Transformer2DModel"
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_rocm.py b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+index 916d1edfb1..dc65884d7f 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_rocm.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_rocm.py
+@@ -130,17 +130,18 @@ def test_rocm_config_is_keyed_by_measured_gfx_arch(monkeypatch):
+ 
+ def test_gfx1201_runs_the_short_gfx1151_kernel_at_head_dim_128_only(monkeypatch):
+     """R9700 at the Qwen-Image-2.1 1024^2 joint length (4160 / 4301 tokens, 32 heads): the gfx1151 short config was
+-    within 1% of the sweep's best, 2.68 ms per call vs 5.69 ms for AOTriton flash. No long variant (not measured
+-    there) and no head dim 64 entry (no gfx1201 measurement)."""
++    within 1% of the sweep's best, 2.68 ms per call vs 5.69 ms for AOTriton flash. The long variant is MiniMax-H3
++    video's alone (56 heads) and there is no head dim 64 entry (no gfx1201 measurement)."""
+     _fake_rocm(monkeypatch, arch = "gfx1201")
+     short = {
+         k: v
+         for k, v in I.ROCM_KERNEL_CONFIGS["gfx1151"][128].items()
+         if k not in ("long_keys", "long", "long_vblk_heads")
+     }
+-    assert I.device_config(0, 128) == short
++    config = I.device_config(0, 128)
++    assert I.select_config(config, 0) == short
++    assert config["long_heads"] == (56,) and config["long_keys"] >= 15000
+     assert I.device_config(0, 64) is None
+-    assert I.select_config(I.device_config(0, 128), 75000) == short
+     assert I.ROCM_KERNEL_CONFIGS["gfx1151"][128]["long_keys"] == 8000
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_triton_offsets.py b/studio/backend/tests/test_diffusion_int8_attention_triton_offsets.py
+index a7458364cd..557e70ff0f 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_triton_offsets.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_triton_offsets.py
+@@ -24,6 +24,7 @@ try:
+     from triton.compiler.compiler import make_backend
+ 
+     _TARGET = GPUTarget("cuda", 80, 32)
++    _RDNA4 = GPUTarget("hip", "gfx1201", 32)  # ``fp8_t`` only: E4M3 is no sm80 type
+     make_backend(_TARGET)
+ except Exception:  # noqa: BLE001 -- a Triton without the NVIDIA backend or this API
+     pytest.skip("this Triton cannot lower to TTIR offline", allow_module_level = True)
+@@ -32,7 +33,8 @@ _STRIDE = re.compile(r"(_stride_[bsh]|_s[bsh])$")
+ _FLOATS = ("mul", "kmul", "qk_mul")
+ 
+ 
+-def _ttir(kernel, consts, ptrs):
++def _ttir(kernel, consts, ptrs, target = None):
++    target = target or _TARGET
+     sig = {}
+     for p in kernel.params:
+         if p.is_constexpr:
+@@ -46,14 +48,14 @@ def _ttir(kernel, consts, ptrs):
+         signature = sig,
+         constexprs = {(kernel.arg_names.index(k),): v for k, v in consts.items()},
+     )
+-    backend = make_backend(_TARGET)
++    backend = make_backend(target)
+     opts = backend.parse_options({"num_warps": 4})
+     ctx = ir.context()
+     ir.load_dialects(ctx)
+     backend.load_dialects(ctx)
+     return str(
+         src.make_ir(
+-            _TARGET, opts, backend.get_codegen_implementation(opts), backend.get_module_map(), ctx
++            target, opts, backend.get_codegen_implementation(opts), backend.get_module_map(), ctx
+         )
+     )
+ 
+@@ -99,6 +101,14 @@ CASES = (
+         for kt, q in ((False, 0), (True, 1), (True, 2))
+     ]
+ )
++FP8_CASES = [("stats_kernel", {"STEP": 1, "R": 64, "D": 64, "MODE": 2}, _F32)] + [
++    (
++        "kv_kernel",
++        {"RK": 64, "T": 64, "D": 128, "K_TILE": True, "V_Q": 3, "VB": vb},
++        {**_F32, **_I8, "vi_ptr": "*fp8e4nv"},
++    )
++    for vb in (0, 32)
++]
+ 
+ 
+ @pytest.mark.parametrize("name,consts,ptrs", CASES)
+@@ -107,6 +117,12 @@ def test_quantiser_offsets_are_int64(name, consts, ptrs):
+     assert _narrow_offsets(_ttir(kernel, consts, ptrs), kernel) == []
+ 
+ 
++@pytest.mark.parametrize("name,consts,ptrs", FP8_CASES)
++def test_e4m3_quantiser_offsets_are_int64(name, consts, ptrs):
++    kernel = getattr(T, name)
++    assert _narrow_offsets(_ttir(kernel, consts, ptrs, _RDNA4), kernel) == []
++
++
+ @pytest.mark.parametrize("pv", sorted(T.PV_MODES))
+ def test_attention_offsets_are_int64(monkeypatch, pv):
+     import torch
+@@ -120,6 +136,7 @@ def test_attention_offsets_are_int64(monkeypatch, pv):
+         **_F32,
+         "q_ptr": "*i8",
+         "k_ptr": "*i8",
+-        "v_ptr": "*i8" if meta["PV_MODE"] in (2, 4) else "*fp16",
++        "v_ptr": "*i8" if meta["PV_MODE"] in (2, 4) else "*fp8e4nv" if pv == "fp8_t" else "*fp16",
+     }
+-    assert _narrow_offsets(_ttir(T.attn_kernel, consts, ptrs), T.attn_kernel) == []
++    target = _RDNA4 if pv == "fp8_t" else None
++    assert _narrow_offsets(_ttir(T.attn_kernel, consts, ptrs, target), T.attn_kernel) == []
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+index 728b285287..07cfe945c4 100644
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -754,14 +754,51 @@ def _gfx1151_video_load(monkeypatch, times):
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
+     policy = I8.Int8Policy()
+ 
+-    def install():
++    def install(**kw):
+         return A.install_gfx1151_video_auto(
+-            model, device, torch.bfloat16, policy, logging.getLogger(__name__)
++            model, device, torch.bfloat16, policy, logging.getLogger(__name__), **kw
+         )
+ 
+     return model, install, saved, raced
+ 
+ 
++@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
++def test_rdna4_video_takes_int8_over_a_streamed_denoiser(monkeypatch, arch):
++    """RX 9060 XT / R9700: the torchao int8 denoiser streams block by block there, so neither residency nor the RDNA
++    W8A8 projections are asked for; the race and its rollback are gfx1151's."""
++    import sys
++
++    from core.inference import diffusion_int8_gemm as gemm
++
++    times = {"native": 100.0, "int8": 60.0}
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: arch)
++    monkeypatch.setattr(gemm, "rdna_native_rotated", lambda _: False)
++    monkeypatch.setenv(A.RDNA4_VIDEO_RACE_ENV, "0")
++    assert install(resident = False) == 0 and not raced  # kill switch
++    monkeypatch.delenv(A.RDNA4_VIDEO_RACE_ENV)
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setenv(A.GFX1151_WIN_RACE_ENV, "1")
++    assert install(resident = False) == 0 and not raced  # Linux only
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert install(resident = False) == 50 and len(raced) == 1
++    assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    for m, proc in saved.items():
++        m.set_processor(proc)
++    A._GFX1151_VIDEO_RACES.clear()
++    times["int8"] = 90.0
++    assert install(resident = False) == 0  # a lost race keeps the stock processors
++    assert all(m.processor is old for m, old in saved.items())
++
++
++@pytest.mark.parametrize("arch", ["gfx1151", "gfx1100"])
++def test_other_rocm_cards_keep_16_bit_attention_over_a_streamed_denoiser(monkeypatch, arch):
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, {"native": 100.0, "int8": 60.0})
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: arch)
++    assert install(resident = False) == 0 and not raced
++    assert install() == (50 if arch == "gfx1151" else 0)
++
++
+ def test_gfx1151_video_race_reruns_when_the_kernel_layout_changes(monkeypatch):
+     times = {"native": 100.0, "int8": 80.0}
+     model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
