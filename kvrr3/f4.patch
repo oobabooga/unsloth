@@ -1,0 +1,2121 @@
+diff -ruN -x tests r142/common/arg.cpp f4/common/arg.cpp
+--- r142/common/arg.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/common/arg.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -1744,6 +1744,18 @@
+         }
+     ).set_env("LLAMA_ARG_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
++        {"--kv-resident-seqs"}, "N",
++        "with --kv-unified and --preempt-ram: size the SWA cache for the windows of N sequences, so N = 1 gives one user the\n"
++        "SWA memory of -np 1; more users run batched while their windows fit and the others are parked in host RAM until\n"
++        "there is room (default: 0 = a window per slot)",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.n_seq_resident = value;
++        }
++    ).set_env("LLAMA_ARG_KV_RESIDENT_SEQS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"--preempt-policy"}, "{fcfs}",
+         string_format("which slot is parked when the cache fills: fcfs parks the most recently arrived request and resumes "
+             "in arrival order (default: %s)", COMMON_PREEMPT_POLICY_DEFAULT),
+diff -ruN -x tests r142/common/common.cpp f4/common/common.cpp
+--- r142/common/common.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/common/common.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -2625,6 +2625,8 @@
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.kv_resident         = (uint32_t) params.kv_resident;
++    // [TAG_KVU_RESIDENT] only llama-server with --preempt-ram keeps the other sequences out of the cache
++    cparams.n_seq_resident      = params.kv_unified && params.preempt_ram_mib != 0 ? (uint32_t) std::max(0, params.n_seq_resident) : 0;
+ 
+     return cparams;
+ }
+diff -ruN -x tests r142/common/common.h f4/common/common.h
+--- r142/common/common.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/common/common.h	2026-12-20 20:10:09.000000000 -0800
+@@ -707,6 +707,7 @@
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
++    int32_t n_seq_resident      = 0;     // with --preempt-ram: sequences resident in the unified cache at once, the rest parked (0 = all slots)
+     int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
+     std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
+     bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)
+diff -ruN -x tests r142/include/llama.h f4/include/llama.h
+--- r142/include/llama.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/include/llama.h	2026-12-20 20:10:09.000000000 -0800
+@@ -452,6 +452,12 @@
+         // a source/target/parent context
+         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
+         struct llama_context * ctx_other;
++
++        // with a unified iSWA KV cache: size the SWA cells for the windows of this many sequences, 0 = n_seq_max. More
++        // sequences may hold cells while their windows fit; when they do not, llama_decode() returns 1 (no KV slot) and the
++        // caller frees room, e.g. by parking a sequence (llama-server --preempt-ram). Ignored for caches that do not share
++        // cells. [EXPERIMENTAL]
++        uint32_t n_seq_resident;
+     };
+ 
+     struct llama_model_tensor_override {
+@@ -923,6 +929,18 @@
+     // false for a recurrent state, a cache with a stream per sequence, or one that keeps its own streams per sequence whatever the unified flag says
+     LLAMA_API bool llama_memory_shares_cells(llama_memory_t mem);
+ 
++    // llama_context_params.n_seq_resident once resolved (0 = SWA windows for n_seq_max sequences)
++    LLAMA_API uint32_t llama_n_seq_resident(const struct llama_context * ctx);
++
++    // cells of the SWA cache of a unified iSWA memory with a standard sliding window when it holds fewer cells than the base
++    // cache, else -1; n_window, if not NULL, receives the window (a sequence holds at most that many SWA cells between steps)
++    LLAMA_API int32_t llama_swa_n_cells(const struct llama_context * ctx, int32_t * n_window);
++
++    // recurrent state rows of a hybrid memory sized for the resident sequences (n_seq_resident) instead of n_seq_max, else -1;
++    // n_free, if not NULL, receives the rows no sequence holds. A sequence holds one row while it has a state; a ubatch that
++    // needs more rows than are free fails with 1 (no memory slot), like a full KV cache. [EXPERIMENTAL]
++    LLAMA_API int32_t llama_rs_n_rows(const struct llama_context * ctx, int32_t * n_free);
++
+     // [TAG_PREEMPT] cells held by at least one sequence, read from the cells themselves: a cell several sequences share counts once
+     // n_reclaimable, if not NULL, receives how many of them are held only by sequences in seq_free (freed if those sequences were removed)
+     // returns -1 when the memory cannot tell (a recurrent state, or a cache that keeps per-sequence streams of its own)
+diff -ruN -x tests r142/src/CMakeLists.txt f4/src/CMakeLists.txt
+--- r142/src/CMakeLists.txt	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/CMakeLists.txt	2026-12-20 20:10:09.000000000 -0800
+@@ -22,6 +22,12 @@
+     llama-impl.cpp
+     llama-io.cpp
+     llama-kv-cache.cpp
++    llama-kv-cache-kvufast.cpp
++    llama-kv-cache-kvufast-ring.cpp
++    llama-kv-cache-kvufast-seqgates.cpp
++    llama-kv-cache-kvufast-park.cpp
++    llama-memory-recurrent-rsrows.cpp
++    llama-memory-hybrid-idx-qsapool.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
+diff -ruN -x tests r142/src/llama-context.cpp f4/src/llama-context.cpp
+--- r142/src/llama-context.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-context.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -7,7 +7,10 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-cache-iswa.h"
++#include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory.h"
++#include "llama-memory-recurrent.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -434,6 +437,14 @@
+         cparams.kv_unified = true;
+     }
+ 
++    // [TAG_KVU_RESIDENT] a unified cache whose caller keeps at most n_seq_resident sequences in it (llama-server parks the
++    // others with --preempt-ram) needs the SWA windows and the worst-case ubatch of those only; LLAMA_KVU_RESIDENT=0 turns it off
++    cparams.n_seq_resident = 0;
++    if (params.n_seq_resident > 0 && params.n_seq_resident < cparams.n_seq_max && cparams.kv_unified &&
++            !llm_arch_is_recurrent(model.arch) && llama_kvu_resident_enabled()) {
++        cparams.n_seq_resident = params.n_seq_resident;
++    }
++
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+ 
+@@ -760,8 +771,22 @@
+             }
+         }
+         llama_kv_resident_scope kvres_scope(kvres_params.n_cells > 0 ? &kvres_params : nullptr);
++        llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);  // [TAG_KVU_RESIDENT]
+ 
+         memory.reset(model.create_memory(params_mem, cparams));
++
++        // [TAG_KVU_RESIDENT] a cache with its own cells per sequence cannot park one to make room: created again with full windows
++        if (cparams.n_seq_resident > 0 && !(memory && memory->shares_cells())) {
++            LLAMA_LOG_WARN("%s: n_seq_resident = %u ignored, this cache does not share its cells between sequences\n", __func__, cparams.n_seq_resident);
++            cparams.n_seq_resident = 0;
++            llama_kv_seq_resident_scope seq_res_off(0);
++            memory.reset();
++            memory.reset(model.create_memory(params_mem, cparams));
++        }
++        if (cparams.n_seq_resident > 0) {
++            LLAMA_LOG_INFO("%s: n_seq_resident        = %u (of %u sequences: SWA windows sized for %u, more run while their windows fit)\n",
++                    __func__, cparams.n_seq_resident, cparams.n_seq_max, cparams.n_seq_resident);
++        }
+     }
+ 
+     // init backends
+@@ -1339,7 +1364,7 @@
+ 
+     const int64_t t_start_us = ggml_time_us();
+ 
+-    const uint32_t n_seqs = cparams.n_seq_max;
++    const uint32_t n_seqs = llama_kvu_rs_reserve_seqs(memory.get(), cparams.n_seq_max);  // pin-kvu-fast-rsrows
+     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+ 
+     const size_t max_nodes = this->graph_max_nodes();
+@@ -1641,7 +1666,7 @@
+             throw std::runtime_error("failed to initialize memory context");
+         }
+ 
+-        const uint32_t n_seqs = cparams.n_seq_max;
++        const uint32_t n_seqs = llama_kvu_rs_reserve_seqs(memory.get(), cparams.n_seq_max);  // pin-kvu-fast-rsrows
+         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+ 
+         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+@@ -7426,6 +7451,7 @@
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
++        /*.n_seq_resident              =*/ 0,
+     };
+ 
+     return result;
+@@ -7995,6 +8021,42 @@
+     return mem->get_can_shift();
+ }
+ 
++uint32_t llama_n_seq_resident(const llama_context * ctx) {
++    return ctx ? ctx->get_cparams().n_seq_resident : 0;
++}
++
++int32_t llama_swa_n_cells(const llama_context * ctx, int32_t * n_window) {
++    if (n_window) {
++        *n_window = 0;
++    }
++
++    if (!ctx) {
++        return -1;
++    }
++
++    // [TAG_KVU_RESIDENT] a standard sliding window of a unified iSWA cache whose SWA cells are fewer than the base cache's
++    const auto & hp   = ctx->get_model().hparams;
++    const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(ctx->get_memory());
++
++    // a hybrid model with sliding-window layers holds that iSWA cache beside its recurrent state (llama-memory-hybrid-iswa)
++    if (!iswa) {
++        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(ctx->get_memory())) {
++            iswa = hyb->get_mem_attn();
++        }
++    }
++
++    if (!iswa || hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0 || !iswa->get_swa() || !iswa->get_base() ||
++            iswa->get_swa()->get_size() >= iswa->get_base()->get_size()) {
++        return -1;
++    }
++
++    if (n_window) {
++        *n_window = (int32_t) hp.n_swa;
++    }
++
++    return (int32_t) iswa->get_swa()->get_size();
++}
++
+ bool llama_memory_shares_cells(llama_memory_t mem) {
+     if (!mem) {
+         return false;
+diff -ruN -x tests r142/src/llama-cparams.h f4/src/llama-cparams.h
+--- r142/src/llama-cparams.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-cparams.h	2026-12-20 20:10:09.000000000 -0800
+@@ -53,6 +53,7 @@
+     bool no_perf;
+     bool op_offload;
+     bool kv_unified;
++    uint32_t n_seq_resident; // [TAG_KVU_RESIDENT] SWA windows of a unified iSWA cache sized for this many sequences, 0 = n_seq_max
+     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
+diff -ruN -x tests r142/src/llama-graph.cpp f4/src/llama-graph.cpp
+--- r142/src/llama-graph.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-graph.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -1859,6 +1859,11 @@
+         }
+     }
+ 
++    // pin-kvu-fast-seqgates: a graph that took the unmasked causal attention for a lone sequence serves only a lone one
++    if (banded && params.cparams.n_seq_max > 1 && params.cparams.causal_attn && llama_kvufast_seqgates_enabled()) {
++        res &= banded_causal_lone == attn_ctx->get_base()->kvufast_lone(params.ubatch);
++    }
++
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+diff -ruN -x tests r142/src/llama-graph.h f4/src/llama-graph.h
+--- r142/src/llama-graph.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-graph.h	2026-12-20 20:10:09.000000000 -0800
+@@ -882,6 +882,8 @@
+     int banded_pos = 0;
+     // the graph may take the causal attention without a mask (one sequence, causal, CUDA or CPU layers)
+     bool banded_causal_ok = false;
++    // pin-kvu-fast-seqgates: banded_causal_ok came from a lone sequence of a unified cache (n_seq_max > 1)
++    bool banded_causal_lone = false;
+ 
+     // cells of the banded attention of one cache for this memory context and ubatch, and whether it takes the positions
+     uint32_t get_n_kv_banded(const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const;
+diff -ruN -x tests r142/src/llama-kv-cache-iswa.cpp f4/src/llama-kv-cache-iswa.cpp
+--- r142/src/llama-kv-cache-iswa.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-kv-cache-iswa.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -5,6 +5,8 @@
+ #include "llama-model.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <cassert>
+ 
+ //
+@@ -72,6 +74,12 @@
+     //       https://github.com/ggml-org/llama.cpp/issues/17037
+     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+ 
++    // [TAG_KVU_RESIDENT] a unified SWA cache holds the windows of the resident sequences only
++    if (unified && llama_kv_seq_resident_cap() > 0 && llama_kv_seq_resident_cap() < n_seq_max) {
++        size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*llama_kv_seq_resident_cap() + n_ubatch), 256);
++        LLAMA_LOG_INFO("%s: SWA KV cache sized for %u resident sequences of %u\n", __func__, llama_kv_seq_resident_cap(), n_seq_max);
++    }
++
+     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
+     if (swa_full) {
+         LLAMA_LOG_WARN("%s: using full-size SWA cache (ref: %s)\n",
+@@ -103,6 +111,11 @@
+             model, no_alloc, hparams, type_k, type_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
++
++    // pin-kvu-fast-swaring: the ring a 1-slot cache would have, for a lone sequence of a unified cache
++    if (unified && !swa_full) {
++        kv_swa->kvufast_set_ring(GGML_PAD(std::min(size_base, hparams.n_swa + n_ubatch), 256));
++    }
+ }
+ 
+ void llama_kv_cache_iswa::clear(bool data) {
+@@ -353,3 +366,29 @@
+ 
+     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+ }
++
++//
++// [TAG_KVU_RESIDENT] resident sequence cap
++//
++
++static thread_local uint32_t g_kv_seq_resident = 0;
++
++llama_kv_seq_resident_scope::llama_kv_seq_resident_scope(uint32_t n) {
++    g_kv_seq_resident = n;
++}
++
++llama_kv_seq_resident_scope::~llama_kv_seq_resident_scope() {
++    g_kv_seq_resident = 0;
++}
++
++uint32_t llama_kv_seq_resident_cap() {
++    return g_kv_seq_resident;
++}
++
++bool llama_kvu_resident_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_RESIDENT");
++        return !(s && strcmp(s, "0") == 0);
++    }();
++    return enabled;
++}
+diff -ruN -x tests r142/src/llama-kv-cache-kvufast-park.cpp f4/src/llama-kv-cache-kvufast-park.cpp
+--- r142/src/llama-kv-cache-kvufast-park.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-kv-cache-kvufast-park.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-parklayout: a lone sequence that is parked comes back in the cells it left.
++//
++// A lone sequence of a unified cache attends densely over the cells of a 1-slot cache (pin-kvu-fast-rows, -swaring): the
++// numbers depend on where its cells sit (the order the attention reads them, n_kv, and for an SWA ring the masked cells of
++// the window it already left). A park writes only the cells the sequence still sees, and the restore packs them from the
++// head, so a parked lone sequence continued in another layout than a never-parked one (gemma-4 26B, 6144-token prompt:
++// another reply under LLAMA_SERVER_PREEMPT_EVERY). While the sequence is lone, the park also remembers in this process where
++// its cells were, the head, and the extent of the cells it held (masked SWA cells included); the restore of that sequence
++// puts the cells back there when they are free and are the ones it left (else it searches as before), and while it stays
++// lone n_kv keeps that extent, as the masked cells a never-parked sequence still holds would. The masked cells themselves
++// are not brought back (their data may have been overwritten meanwhile). Nothing is added to the state data, so saved files
++// and other processes are unchanged. LLAMA_KVU_FAST_PARKLAYOUT=0 turns it off.
++//
++// Those masked cells are the "ghosts": cells a never-parked run still holds (masked, so never read) and the restored run
++// does not. While the restored sequence stays lone, the cache keeps them in its bookkeeping as the never-parked run does:
++//   - find_slot() counts them as used cells for the "search from the start" heuristic (head > used + 2*n_tokens), so the
++//     next cell is the one a never-parked run takes, and the 1-slot ring is left when a ghost lies beyond it;
++//   - n_kv covers the live ghost with the highest cell, as used_max_p1() of the never-parked run does;
++//   - a ghost goes when the never-parked run would drop it: a ubatch overwrites it or a later cell of the sequence (apply_ubatch
++//     purges every position below an overwritten one), or seq_rm() covers its position (that also lowers the head the same way);
++//   - a park of the restored sequence carries its live ghosts on, so a second park keeps the extent of the first;
++//   - prepare() puts the ghost bookkeeping back with the cells (a failed or retried prepare changes nothing);
++//   - another sequence, a cache clear, seq_keep / seq_add / seq_div on it end the bookkeeping (the row lists do not depend on
++//     the layout), and a fresh request on the same sequence id starts with no ghosts (seq_rm() of all its positions).
++
++#include "llama-kv-cache.h"
++
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <limits>
++
++static bool llama_kvufast_parklayout_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_FAST_PARKLAYOUT");
++        const bool on = s == nullptr || atoi(s) != 0;
++        if (!on) {
++            LLAMA_LOG_INFO("%s: LLAMA_KVU_FAST_PARKLAYOUT=0, a parked lone sequence is restored from the head\n", __func__);
++        }
++        return on;
++    }();
++    return enabled;
++}
++
++bool llama_kvufast_trace();
++
++// the memo only serves a cache whose lone sequence attends densely (pin-kvu-fast-rows for a full cache, pin-kvu-fast-swaring for
++// an SWA cache): with those off the row lists read the cells as before, and the restore must be the one of the base tree
++static bool llama_kvufast_env_on(const char * name) {
++    const char * s = getenv(name);
++    return s == nullptr || atoi(s) != 0;
++}
++
++// the restored sequence is still lone (no other sequence joined, nothing else in the cache): the ghosts stand for its cells
++bool llama_kv_cache::kvufast_ghost_live(llama_seq_id seq_id) const {
++    if (kvufast_extent_seq < 0 || seq_id != kvufast_extent_seq || n_stream != 1 || v_cells.empty() || kvufast_shared.test(seq_id)) {
++        return false;
++    }
++
++    const auto & cells = v_cells[0];
++
++    return cells.get_used() == cells.seq_n_cells(seq_id);
++}
++
++// the ghosts whose positions are above the cut (those at or below it are gone), by position
++std::vector<std::pair<llama_pos, uint32_t>>::const_iterator llama_kv_cache::kvufast_ghost_begin() const {
++    return std::upper_bound(kvufast_ghosts.begin(), kvufast_ghosts.end(), std::make_pair(kvufast_ghost_cut, UINT32_MAX));
++}
++
++uint32_t llama_kv_cache::kvufast_ghost_maxp1() const {
++    if (kvufast_ghost_maxp1_cut != kvufast_ghost_cut) {
++        kvufast_ghost_maxp1_cut = kvufast_ghost_cut;
++        kvufast_ghost_maxp1_v   = 0;
++        for (auto it = kvufast_ghost_begin(); it != kvufast_ghosts.end(); ++it) {
++            kvufast_ghost_maxp1_v = std::max(kvufast_ghost_maxp1_v, it->second + 1);
++        }
++    }
++    return kvufast_ghost_maxp1_v;
++}
++
++uint32_t llama_kv_cache::kvufast_ghost_head(llama_seq_id seq_id, uint32_t head, uint32_t head_cur, uint32_t n_tokens) const {
++    if (head_cur == head || !kvufast_ghost_live(seq_id)) {
++        return head_cur;
++    }
++
++    const uint32_t n_ghost = (uint32_t) std::distance(kvufast_ghost_begin(), kvufast_ghosts.cend());
++
++    // the never-parked run counts its masked cells as used
++    return head > v_cells[0].get_used() + n_ghost + 2*n_tokens ? head_cur : head;
++}
++
++uint32_t llama_kv_cache::kvufast_ghost_wrap(llama_seq_id seq_id, uint32_t n_wrap) const {
++    if (n_wrap >= get_size() || !kvufast_ghost_live(seq_id) || kvufast_ghost_maxp1() <= n_wrap) {
++        return n_wrap;
++    }
++
++    // a never-parked run holds a cell beyond the ring, so it searches the whole cache (kvufast_ring)
++    return get_size();
++}
++
++void llama_kv_cache::kvufast_ghost_place(const slot_info & sinfo, const llama_seq_id * seq_pos_max_rm) {
++    if (kvufast_extent_seq < 0 || sinfo.n_stream() != 1 || sinfo.strm[0] != 0 || kvufast_ghosts.empty()) {
++        return;
++    }
++
++    // a ubatch that overwrites a cell of the sequence purges every position below it (apply_ubatch), the ghosts with them;
++    // a cell placed on a ghost overwrites it in the never-parked run
++    llama_pos cut = seq_pos_max_rm[kvufast_extent_seq];
++
++    for (const uint32_t idx : sinfo.idxs[0]) {
++        auto it = std::lower_bound(kvufast_ghost_idx.begin(), kvufast_ghost_idx.end(), std::make_pair(idx, (llama_pos) -1));
++        if (it != kvufast_ghost_idx.end() && it->first == idx) {
++            cut = std::max(cut, it->second);
++        }
++    }
++
++    kvufast_ghost_cut = std::max(kvufast_ghost_cut, cut);
++}
++
++void llama_kv_cache::kvufast_ghost_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    if (kvufast_extent_seq < 0 || (seq_id >= 0 && seq_id != kvufast_extent_seq) || n_stream != 1 || v_heads.empty()) {
++        return;
++    }
++
++    const auto first = kvufast_ghost_begin();
++    if (first == kvufast_ghosts.cend() || p1 <= first->first || p0 > kvufast_ghosts.back().first) {
++        return;  // no live ghost in [p0, p1)
++    }
++
++    if (p0 > first->first) {
++        kvufast_ghost_forget();  // a hole inside the ghosts: not kept track of
++        return;
++    }
++
++    // the ghosts below p1 go; the never-parked run frees their cells, so its head moves down to the lowest one
++    uint32_t idx_min = UINT32_MAX;
++    llama_pos cut = kvufast_ghost_cut;
++    for (auto it = first; it != kvufast_ghosts.cend() && it->first < p1; ++it) {
++        idx_min = std::min(idx_min, it->second);
++        cut     = it->first;
++    }
++
++    kvufast_ghost_cut = cut;
++
++    if (idx_min < v_heads[0]) {
++        v_heads[0] = idx_min;
++    }
++}
++
++void llama_kv_cache::kvufast_ghost_forget() {
++    kvufast_extent_seq = -1;
++}
++
++std::pair<llama_seq_id, llama_pos> llama_kv_cache::kvufast_ghost_state() const {
++    return { kvufast_extent_seq, kvufast_ghost_cut };
++}
++
++void llama_kv_cache::kvufast_ghost_state_set(const std::pair<llama_seq_id, llama_pos> & state) {
++    kvufast_extent_seq = state.first;
++    kvufast_ghost_cut  = state.second;
++}
++
++void llama_kv_cache::kvufast_memo_save(llama_seq_id seq_id) const {
++    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
++        return;
++    }
++
++    kvufast_memo.erase(seq_id);
++
++    if (!llama_kvufast_parklayout_enabled() || n_stream != 1 || v_cells.empty() || kvufast_shared.test(seq_id)) {
++        return;
++    }
++
++    static const bool rows_on   = llama_kvufast_env_on("LLAMA_KVU_FAST_ROWS");
++    static const bool swaring_on = llama_kvufast_env_on("LLAMA_KVU_FAST_SWARING");
++    const bool is_swa = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE;
++    if (is_swa ? !(swaring_on && kvufast_n_ring > 0) : !rows_on) {
++        return;
++    }
++
++    const auto & cells = v_cells[0];
++
++    // lone: every used cell holds the sequence, and only it
++    const uint32_t n_used = cells.get_used();
++    if (n_used == 0 || n_used != cells.seq_n_cells(seq_id)) {
++        return;
++    }
++
++    kvufast_memo_t memo;
++    memo.head = v_heads[0];
++
++    const llama_pos p_max = cells.seq_pos_max(seq_id);
++    const uint32_t  n_max = cells.used_max_p1();
++
++    // the cells the state writes (the unmasked ones, by cell index), and the masked ones it leaves (the ghosts)
++    for (uint32_t i = 0; i < n_max; ++i) {
++        if (cells.is_empty(i)) {
++            continue;
++        }
++        if (cells.seq_count(i) != 1) {
++            return;
++        }
++        const llama_pos p = cells.pos_get(i);
++        if (!llama_hparams::is_masked_swa(n_swa, swa_type, p, p_max)) {
++            memo.idxs.push_back(i);
++            memo.pos.push_back(p);
++        } else {
++            memo.ghosts.emplace_back(p, i);
++        }
++    }
++
++    // a sequence parked again keeps the ghosts of its last park that a never-parked run still holds
++    if (kvufast_ghost_live(seq_id)) {
++        memo.ghosts.insert(memo.ghosts.end(), kvufast_ghost_begin(), kvufast_ghosts.cend());
++    }
++
++    std::sort(memo.ghosts.begin(), memo.ghosts.end());
++
++    kvufast_memo[seq_id] = std::move(memo);
++}
++
++bool llama_kv_cache::kvufast_memo_layout(uint32_t strm, llama_seq_id seq_id, const llama_ubatch & ubatch, uint32_t cell_count, slot_info & sinfo) const {
++    auto it = kvufast_memo.find(seq_id);
++    if (it == kvufast_memo.end() || strm != 0 || n_stream != 1 || kvufast_shared.test(seq_id)) {
++        return false;
++    }
++
++    const auto & memo  = it->second;
++    const auto & cells = v_cells[0];
++
++    // the restored cells are the ones the sequence left, in the same order, and nobody holds their cells now
++    if (memo.idxs.size() != cell_count || cells.get_used() != 0) {
++        return false;
++    }
++    for (uint32_t i = 0; i < cell_count; ++i) {
++        if (ubatch.pos[i] != memo.pos[i] || memo.idxs[i] >= cells.size() || !cells.is_empty(memo.idxs[i])) {
++            return false;
++        }
++    }
++
++    sinfo.s0   = 0;
++    sinfo.s1   = 0;
++    sinfo.strm = { 0 };
++    sinfo.idxs = { memo.idxs };
++
++    return true;
++}
++
++void llama_kv_cache::kvufast_memo_finish(uint32_t strm, llama_seq_id seq_id, bool placed) {
++    auto it = kvufast_memo.find(seq_id);
++    if (it == kvufast_memo.end()) {
++        return;
++    }
++
++    if (placed && strm == 0) {
++        v_heads[0]          = it->second.head;
++        kvufast_extent_seq  = seq_id;
++        kvufast_ghosts      = std::move(it->second.ghosts);
++        kvufast_ghost_cut   = -1;
++
++        kvufast_ghost_idx.clear();
++        for (const auto & [p, idx] : kvufast_ghosts) {
++            kvufast_ghost_idx.emplace_back(idx, p);
++        }
++        std::sort(kvufast_ghost_idx.begin(), kvufast_ghost_idx.end());
++
++        kvufast_ghost_maxp1_cut = std::numeric_limits<llama_pos>::min();
++
++        if (llama_kvufast_trace()) {
++            LLAMA_LOG_WARN("%s: kvu fast parklayout: seq %d back in its %zu cells, head %u, %zu ghost cells, extent %u\n", __func__, seq_id,
++                    it->second.idxs.size(), it->second.head, kvufast_ghosts.size(), kvufast_ghost_maxp1());
++        }
++    }
++
++    kvufast_memo.erase(it);
++}
++
++uint32_t llama_kv_cache::kvufast_n_kv(uint32_t n_kv) const {
++    if (kvufast_extent_seq < 0 || n_stream != 1 || v_cells.empty()) {
++        return n_kv;
++    }
++
++    const auto & cells = v_cells[0];
++
++    // only while the restored sequence is still lone; afterwards (another sequence, a fresh start) the extent is forgotten
++    if (kvufast_shared.test(kvufast_extent_seq) || cells.get_used() == 0 || cells.get_used() != cells.seq_n_cells(kvufast_extent_seq)) {
++        kvufast_extent_seq = -1;
++        return n_kv;
++    }
++
++    // the extent of the never-parked run: its cells and the live ghosts
++    const uint32_t extent = kvufast_ghost_maxp1();
++    if (extent == 0) {
++        return n_kv;
++    }
++
++    const uint32_t n_pad = 256;
++
++    return std::max(n_kv, std::min(cells.size(), std::max(n_pad, GGML_PAD(extent, n_pad))));
++}
+diff -ruN -x tests r142/src/llama-kv-cache-kvufast-ring.cpp f4/src/llama-kv-cache-kvufast-ring.cpp
+--- r142/src/llama-kv-cache-kvufast-ring.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-kv-cache-kvufast-ring.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-swaring: a lone sequence of a unified SWA cache keeps the cell layout of a 1-slot cache.
++//
++// The SWA cache of a unified cache with N slots holds n_swa*N + n_ubatch cells; a 1-slot cache holds n_swa + n_ubatch.
++// The slot search wraps at the end of the cache and the masked cells of the window are reused only then, so one sequence
++// alone spreads over the whole larger ring and its dense n_kv grows to it (3x at N = 4). While a sequence is lone (see
++// llama-kv-cache-kvufast.cpp) and its cells fit the 1-slot ring, its slot search wraps at that ring: the cells, the head
++// and n_kv then evolve exactly as in the 1-slot cache, and the ubatch attends densely as there. When nothing fits the ring
++// the search covers the whole cache as before. LLAMA_KVU_FAST_SWARING=0 turns it off.
++
++#include "llama-kv-cache.h"
++
++#include "llama-impl.h"
++
++#include <cstdlib>
++
++bool llama_kvufast_trace();
++
++static bool llama_kvufast_swaring_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_FAST_SWARING");
++        const bool on = s == nullptr || atoi(s) != 0;
++        if (!on) {
++            LLAMA_LOG_INFO("%s: LLAMA_KVU_FAST_SWARING=0, a lone sequence of a unified SWA cache uses the whole ring\n", __func__);
++        }
++        return on;
++    }();
++    return enabled;
++}
++
++void llama_kv_cache::kvufast_set_ring(uint32_t n_ring) {
++    kvufast_n_ring = n_ring;
++    if (n_ring > 0 && n_ring < get_size() && llama_kvufast_swaring_enabled()) {
++        LLAMA_LOG_INFO("%s: kvu fast swaring: a lone sequence keeps to the first %u of %u SWA cells\n", __func__, n_ring, get_size());
++    }
++}
++
++uint32_t llama_kv_cache::kvufast_ring(const llama_ubatch & ubatch) const {
++    const uint32_t size = get_size();
++    if (kvufast_n_ring == 0 || kvufast_n_ring >= size || n_stream != 1 || v_cells.empty() || !llama_kvufast_swaring_enabled()) {
++        return size;
++    }
++    if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq == nullptr) {
++        return size;
++    }
++
++    const llama_seq_id s = ubatch.seq_id_unq[0];
++    if (s < 0 || s >= LLAMA_MAX_SEQ || kvufast_shared.test(s)) {
++        return size;
++    }
++
++    // before the placement: an empty cache, or cells that all hold the sequence and lie in the ring
++    const auto & cells = v_cells[0];
++    if (cells.get_used() != cells.seq_n_cells(s) || cells.used_max_p1() > kvufast_n_ring) {
++        return size;
++    }
++
++    if (llama_kvufast_trace()) {
++        LLAMA_LOG_WARN("%s: kvu fast swaring: seq %d searches the ring %u (head %u, %u cells, extent %u)\n", __func__, s,
++                kvufast_n_ring, v_heads[0], cells.get_used(), cells.used_max_p1());
++    }
++    return kvufast_n_ring;
++}
++
++bool llama_kv_cache::kvufast_ring_dense(const llama_ubatch & ubatch) const {
++    if (kvufast_n_ring == 0 || n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE || !llama_kvufast_swaring_enabled()) {
++        return false;
++    }
++
++    const bool dense = kvufast_lone(ubatch) && v_cells[0].used_max_p1() <= kvufast_n_ring;
++    if (dense != kvufast_lone_last) {
++        kvufast_lone_last = dense;
++        if (llama_kvufast_trace()) LLAMA_LOG_WARN("%s: kvu fast swaring: %s (seq %d, %u cells, extent %u of ring %u)\n", __func__,
++                dense ? "lone, dense" : "row lists", ubatch.n_seqs_unq > 0 ? ubatch.seq_id_unq[0] : -1,
++                v_cells[0].get_used(), v_cells[0].used_max_p1(), kvufast_n_ring);
++    }
++
++    return dense;
++}
+diff -ruN -x tests r142/src/llama-kv-cache-kvufast-seqgates.cpp f4/src/llama-kv-cache-kvufast-seqgates.cpp
+--- r142/src/llama-kv-cache-kvufast-seqgates.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-kv-cache-kvufast-seqgates.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-seqgates: graph gates that a 1-slot context takes from n_seq_max == 1 are taken per ubatch for a lone
++// sequence of a unified cache (llama-kv-cache-kvufast.cpp), so one user at -kvu -np N builds the graph of -np 1.
++// Gate today: the Inkling-2 banded causal attention without a mask (src/models/inkling2.cpp; the n_kv x n_tokens mask of a
++// long prompt is what made -kvu -np 4 prefill about 5% slower than -np 1). A graph built for a lone ubatch is reused only
++// for a lone one (llm_graph_input_mem_hybrid_iswa_rel::can_reuse). LLAMA_KVU_FAST_SEQGATES=0 keeps n_seq_max == 1.
++
++#include "llama-kv-cache.h"
++
++#include "llama-impl.h"
++
++#include <atomic>
++#include <cstdlib>
++
++bool llama_kvufast_seqgates_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_FAST_SEQGATES");
++        const bool on = s == nullptr || atoi(s) != 0;
++        if (!on) {
++            LLAMA_LOG_INFO("%s: LLAMA_KVU_FAST_SEQGATES=0, single-sequence graph gates need n_seq_max == 1\n", __func__);
++        }
++        return on;
++    }();
++    return enabled;
++}
++
++bool llama_kv_cache_context::kvufast_lone(const llama_ubatch & ubatch) const {
++    return kv != nullptr && kv->kvufast_lone(ubatch);
++}
++
++// logs, once per gate, that a lone sequence took it (the engagement evidence of the pin)
++void llama_kvufast_seqgates_note(const char * gate) {
++    static std::atomic<int> n_logged{0};
++    if (n_logged.fetch_add(1) < 4) {
++        LLAMA_LOG_INFO("%s: kvu fast seqgates: a lone sequence takes %s\n", __func__, gate);
++    }
++}
+diff -ruN -x tests r142/src/llama-kv-cache-kvufast.cpp f4/src/llama-kv-cache-kvufast.cpp
+--- r142/src/llama-kv-cache-kvufast.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-kv-cache-kvufast.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-rows: one active sequence of a unified KV cache takes the path of a 1-slot cache.
++//
++// A unified cache with several slots (-kvu -np N) attends over per-sequence row lists (ggml_flash_attn_ext_rows), so a
++// sequence skips the cells of the others. With one active sequence that list is every used cell, the same cells a 1-slot
++// cache attends densely, but the row-list kernels give up the dense fast paths. The choice is made per batch from the
++// sequences of the batch and the cells they own, never from n_seq_max, -np or kv_unified:
++//   - shared: a batch holds the sequence with another one, or the cache holds a cell without it. Sticky: a park (the cells
++//     removed, the state restored later) keeps it, so a parked run and a never-parked run take the same path; it clears
++//     only when the sequence starts again from position 0 with no cells. Only a batch that runs counts: prepare() puts the
++//     flags back and the first apply_ubatch() of its slots commits them, so a failed or abandoned prepare (a ubatch that
++//     does not fit, another cache of the memory out of room, a retry with a smaller batch) changes nothing.
++//   - lone: the ubatch has one sequence, it is not shared and every used cell holds it. Its non-SWA caches attend densely,
++//     exactly as a 1-slot cache of the same size does (same n_kv, same mask).
++// Users that arrive together (one batch) are shared from their first token, so several users keep today's path.
++// LLAMA_KVU_FAST_ROWS=0 turns it off (row lists for every ubatch of a unified cache, as before).
++
++#include "llama-kv-cache.h"
++
++#include "llama-impl.h"
++
++#include <cstdlib>
++#include <map>
++
++static bool llama_kvufast_rows_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_FAST_ROWS");
++        const bool on = s == nullptr || atoi(s) != 0;
++        if (!on) {
++            LLAMA_LOG_INFO("%s: LLAMA_KVU_FAST_ROWS=0, a lone sequence of a unified cache keeps the row lists\n", __func__);
++        }
++        return on;
++    }();
++    return enabled;
++}
++
++void llama_kv_cache::kvufast_batch(const std::vector<llama_ubatch> & ubatches) {
++    kvufast_shared_prev = kvufast_shared;
++    kvufast_in_prepare  = true;
++
++    // a 1-slot cache holds one sequence, which is lone whenever it holds cells: no per-step bookkeeping
++    if (n_stream != 1 || v_cells.empty() || n_seq_max <= 1) {
++        return;
++    }
++
++    const auto & cells = v_cells[0];
++
++    // the sequences of the batch and the lowest position each starts at
++    std::map<llama_seq_id, llama_pos> seqs;
++    for (const auto & ub : ubatches) {
++        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
++            for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
++                const llama_seq_id s = ub.seq_id[i][j];
++                if (s < 0 || s >= LLAMA_MAX_SEQ) {
++                    continue;
++                }
++                const llama_pos p = ub.pos ? ub.pos[i] : 0;
++                auto it = seqs.find(s);
++                if (it == seqs.end()) {
++                    seqs.emplace(s, p);
++                } else if (p < it->second) {
++                    it->second = p;
++                }
++            }
++        }
++    }
++
++    // a sequence that starts again from nothing forgets that it was shared
++    for (const auto & [s, p0] : seqs) {
++        if (p0 == 0 && cells.seq_pos_max(s) < 0) {
++            kvufast_shared.reset(s);
++        }
++    }
++
++    if (seqs.size() > 1) {
++        for (const auto & [s, p0] : seqs) {
++            kvufast_shared.set(s);
++        }
++    } else if (seqs.size() == 1) {
++        const llama_seq_id s = seqs.begin()->first;
++        if (cells.get_used() != cells.seq_n_cells(s)) {
++            kvufast_shared.set(s);
++        }
++    }
++}
++
++void llama_kv_cache::kvufast_prepared(bool success) {
++    kvufast_in_prepare  = false;
++    kvufast_shared_next = kvufast_shared;
++    kvufast_next_valid  = success;
++    kvufast_shared      = kvufast_shared_prev;
++}
++
++void llama_kv_cache::kvufast_applied() {
++    if (kvufast_in_prepare || !kvufast_next_valid) {
++        return;
++    }
++    kvufast_shared     = kvufast_shared_next;
++    kvufast_next_valid = false;
++}
++
++void llama_kv_cache::kvufast_drop_next() {
++    kvufast_next_valid = false;
++}
++
++bool llama_kv_cache::kvufast_lone(const llama_ubatch & ubatch) const {
++    if (n_stream != 1 || v_cells.empty() || ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq == nullptr) {
++        return false;
++    }
++
++    const llama_seq_id s = ubatch.seq_id_unq[0];
++    if (s < 0 || s >= LLAMA_MAX_SEQ || kvufast_shared.test(s)) {
++        return false;
++    }
++
++    const auto & cells = v_cells[0];
++
++    return cells.get_used() > 0 && cells.get_used() == cells.seq_n_cells(s);
++}
++
++// LLAMA_KVU_FAST_TRACE=1 logs every switch between the lone and the shared path (warning level, so that it shows)
++bool llama_kvufast_trace() {
++    static const bool on = [] {
++        const char * s = getenv("LLAMA_KVU_FAST_TRACE");
++        return s != nullptr && atoi(s) != 0;
++    }();
++    return on;
++}
++
++bool llama_kv_cache::kvufast_dense(const llama_ubatch & ubatch) const {
++    if (!llama_kvufast_rows_enabled() || (n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE)) {
++        return false;
++    }
++
++    const bool lone = kvufast_lone(ubatch);
++    if (lone != kvufast_lone_last) {
++        kvufast_lone_last = lone;
++        if (llama_kvufast_trace()) LLAMA_LOG_WARN("%s: kvu fast rows: %s (seq %d, %u cells)\n", __func__, lone ? "lone, dense" : "shared, row lists",
++                ubatch.n_seqs_unq > 0 ? ubatch.seq_id_unq[0] : -1, v_cells.empty() ? 0u : v_cells[0].get_used());
++    }
++
++    return lone;
++}
+diff -ruN -x tests r142/src/llama-kv-cache.cpp f4/src/llama-kv-cache.cpp
+--- r142/src/llama-kv-cache.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-kv-cache.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -800,6 +800,9 @@
+         v_heads[s] = 0;
+     }
+ 
++    // pin-kvu-fast-parklayout: no restored sequence any more
++    kvufast_ghost_forget();
++
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+@@ -861,6 +864,9 @@
+         }
+     }
+ 
++    // pin-kvu-fast-parklayout: the masked cells a never-parked run would free here (and its head)
++    kvufast_ghost_rm(seq_id, p0, p1);
++
+     return true;
+ }
+ 
+@@ -964,6 +970,9 @@
+ 
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+ 
++    // pin-kvu-fast-parklayout: the restored sequence stops being tracked
++    kvufast_ghost_forget();
++
+     auto & cells = v_cells[seq_to_stream[seq_id]];
+     auto & head  = v_heads[seq_to_stream[seq_id]];
+ 
+@@ -990,6 +999,9 @@
+     }
+ 
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
++
++    // pin-kvu-fast-parklayout: positions move, the restored sequence stops being tracked
++    kvufast_ghost_forget();
+     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
+ 
+     auto & cells = v_cells[seq_to_stream[seq_id]];
+@@ -1040,6 +1052,9 @@
+     }
+ 
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
++
++    // pin-kvu-fast-parklayout: positions move, the restored sequence stops being tracked
++    kvufast_ghost_forget();
+     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
+ 
+     auto & cells = v_cells[seq_to_stream[seq_id]];
+@@ -1178,6 +1193,117 @@
+     // remember the old state of the cells so we can restore it in the end
+     std::vector<state_t> states;
+ 
++    // pin-kvu-fast-rows: the shared flags of the batch's sequences, before any slot search
++    kvufast_batch(ubatches);
++
++    // pin-kvu-fast-parklayout: the ghost bookkeeping goes back with the cells
++    const auto kvufast_ghost_saved = kvufast_ghost_state();
++
++    // [TAG_KVU_RESIDENT] apply_ubatch() also purges, outside the slot, a sequence's positions below a cell the ubatch overwrites
++    // (an SWA cell masked for it). The slot copy above does not hold them, so a prepare that fails at a later ubatch (an SWA cache
++    // out of cells) or that is retried with another split would leave holes inside the sequences' windows: keep them too, per ubatch.
++    // Only for an SWA cache created with --kv-resident-seqs (sized below a window per sequence, so it runs out of cells); every
++    // other cache, and LLAMA_KVU_RESIDENT=0, keeps the code path as before
++    struct purge_t {
++        std::vector<uint32_t>              strm;
++        std::vector<std::vector<uint32_t>> idxs;
++        std::vector<llama_kv_cells>        cells;
++    };
++
++    std::vector<purge_t> purges;
++
++    const bool keep_purged = keep_purged_swa;
++
++    auto purge_backup = [&](const slot_info & sinfo) {
++        purge_t res;
++
++        // the positions apply_ubatch() will purge: per sequence, all those <= the largest one it overwrites in the slot
++        std::vector<std::pair<llama_seq_id, llama_pos>> rm;
++
++        auto note = [&](llama_seq_id seq_id, llama_pos pos) {
++            for (auto & r : rm) {
++                if (r.first == seq_id) {
++                    r.second = std::max(r.second, pos);
++                    return;
++                }
++            }
++            rm.emplace_back(seq_id, pos);
++        };
++
++        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++            const auto & cells = v_cells[sinfo.strm[s]];
++
++            for (const uint32_t idx : sinfo.idxs[s]) {
++                if (cells.is_empty(idx)) {
++                    continue;
++                }
++
++                if (cells.seq_count(idx) == 1) {
++                    note(cells.seq_get(idx), cells.pos_get(idx));
++                    continue;
++                }
++
++                const auto & seq_set = cells.seq_get_all(idx);
++
++                for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
++                    if (seq_set.test(seq_id)) {
++                        note(seq_id, cells.pos_get(idx));
++                    }
++                }
++            }
++        }
++
++        if (rm.empty()) {
++            return res;
++        }
++
++        // the cells of those positions, read from the per-sequence position sets (no scan of the cache), minus the slot's own
++        for (uint32_t strm = 0; strm < v_cells.size(); ++strm) {
++            const auto & cells = v_cells[strm];
++
++            std::vector<uint32_t> idxs;
++
++            for (const auto & [seq_id, pos_rm] : rm) {
++                if ((uint32_t) seq_id >= seq_to_stream.size() || (uint32_t) seq_to_stream[seq_id] != strm) {
++                    continue;
++                }
++
++                for (const auto & [pos, idx] : cells.seq_pos_get(seq_id)) {
++                    if (pos > pos_rm) {
++                        break;
++                    }
++                    idxs.push_back(idx);
++                }
++            }
++
++            if (idxs.empty()) {
++                continue;
++            }
++
++            std::vector<uint32_t> in_slot;
++
++            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++                if ((uint32_t) sinfo.strm[s] == strm) {
++                    in_slot.insert(in_slot.end(), sinfo.idxs[s].begin(), sinfo.idxs[s].end());
++                }
++            }
++
++            std::sort(in_slot.begin(), in_slot.end());
++            std::sort(idxs.begin(), idxs.end());
++            idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
++            idxs.erase(std::remove_if(idxs.begin(), idxs.end(),
++                    [&](uint32_t idx) { return std::binary_search(in_slot.begin(), in_slot.end(), idx); }), idxs.end());
++
++            if (!idxs.empty()) {
++                res.cells.push_back(cells.cp(idxs));
++                res.idxs.push_back(std::move(idxs));
++                res.strm.push_back(strm);
++            }
++        }
++
++        return res;
++    };
++
+     bool success = true;
+ 
+     for (const auto & ubatch : ubatches) {
+@@ -1204,6 +1330,10 @@
+             states.push_back(std::move(state));
+         }
+ 
++        if (keep_purged) {
++            purges.push_back(purge_backup(sinfo_new));  // [TAG_KVU_RESIDENT]
++        }
++
+         // now emplace the ubatch
+         apply_ubatch(sinfo_new, ubatch);
+     }
+@@ -1221,8 +1351,21 @@
+             cells.set(sinfo.idxs[s], it->v_cells[s]);
+             head = it->v_heads_old[s];
+         }
++
++        // [TAG_KVU_RESIDENT] the positions this ubatch purged outside its slot, in the same reverse order
++        const size_t k = (size_t) std::distance(it, states.rend()) - 1;
++
++        for (size_t j = 0; k < purges.size() && j < purges[k].strm.size(); ++j) {
++            v_cells[purges[k].strm[j]].set(purges[k].idxs[j], purges[k].cells[j]);
++        }
+     }
+ 
++    // pin-kvu-fast-rows: the shared flags go back too; the first apply of these slots commits them
++    kvufast_prepared(success);
++
++    // pin-kvu-fast-parklayout: and the ghosts (applying the slots redoes it)
++    kvufast_ghost_state_set(kvufast_ghost_saved);
++
+     if (!success) {
+         return {};
+     }
+@@ -1425,6 +1568,9 @@
+             head_cur = 0;
+         }
+ 
++        // pin-kvu-fast-parklayout: a restored lone sequence counts the masked cells a never-parked run still holds
++        head_cur = kvufast_ghost_head(seq_id, v_heads[seq_to_stream[seq_id]], head_cur, n_tokens);
++
+         if (n_tokens > cells.size()) {
+             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
+             return { };
+@@ -1436,7 +1582,32 @@
+         // for non-continuous slots, we test the tokens one by one
+         const uint32_t n_test = cont ? n_tokens : 1;
+ 
++        // pin-kvu-fast-swaring: a lone sequence of a unified SWA cache wraps at the ring size of a 1-slot cache
++        uint32_t n_wrap = kvufast_ring(ubatch);
++        // pin-kvu-fast-parklayout: and leaves the ring where a never-parked run holds a cell beyond it
++        n_wrap = kvufast_ghost_wrap(seq_id, n_wrap);
++        const uint32_t head_ring = head_cur;
++        if (n_wrap < cells.size() && head_cur > n_wrap) {
++            head_cur = 0;
++        }
++
+         while (true) {
++            if (n_wrap < cells.size()) {
++                if (n_tested >= n_wrap) {
++                    // nothing fits in the ring: search the whole cache from the head, as without the ring
++                    n_wrap   = cells.size();
++                    n_tested = 0;
++                    head_cur = head_ring;
++                    res.idxs[s].clear();
++                    continue;
++                }
++                if (head_cur + n_test > n_wrap) {
++                    n_tested += n_wrap - head_cur;
++                    head_cur = 0;
++                    continue;
++                }
++            }
++
+             if (head_cur + n_test > cells.size()) {
+                 n_tested += cells.size() - head_cur;
+                 head_cur = 0;
+@@ -1620,6 +1791,9 @@
+ 
+     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+ 
++    // pin-kvu-fast-rows: a batch that runs commits the shared flags its prepare() set
++    kvufast_applied();
++
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+             const uint32_t i = s*sinfo.size() + ii;
+@@ -1671,6 +1845,9 @@
+         }
+     }
+ 
++    // pin-kvu-fast-parklayout: the masked cells of a restored lone sequence that a never-parked run would overwrite or purge here
++    kvufast_ghost_place(sinfo, seq_pos_max_rm);
++
+     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
+     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
+     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
+@@ -1820,6 +1997,9 @@
+         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+     }
+ 
++    // pin-kvu-fast-parklayout: a restored lone sequence attends over the extent it had before the park
++    result = kvufast_n_kv(result);
++
+     return result;
+ }
+ 
+@@ -3208,6 +3388,11 @@
+         return;
+     }
+ 
++    // pin-kvu-fast-parklayout: where a lone sequence's cells are, for its restore in this process
++    if (seq_id >= 0) {
++        kvufast_memo_save(seq_id);
++    }
++
+     io.write(&n_stream, sizeof(n_stream));
+ 
+     for (uint32_t s = 0; s < n_stream; ++s) {
+@@ -3545,6 +3730,13 @@
+             ubatch.seq_id[i]   = &dest_seq_id;
+         }
+ 
++        // pin-kvu-fast-parklayout: a parked lone sequence comes back in the cells it left
++        slot_info kvufast_sinfo;
++        const bool kvufast_placed = sinfo_in == nullptr && kvufast_memo_layout(strm, dest_seq_id, ubatch, cell_count, kvufast_sinfo);
++        if (kvufast_placed) {
++            sinfo_in = &kvufast_sinfo;
++        }
++
+         if (sinfo_in) {
+             // this cache mirrors another one, so it takes that cache's layout instead of searching for its own cells
+             if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count) {
+@@ -3578,6 +3770,9 @@
+             }
+         }
+ 
++        // pin-kvu-fast-rows: a restore is no batch, so the shared flags of a prepare() that never ran are dropped
++        kvufast_drop_next();
++
+         // note: apply_ubatch() rebuilds llama_kv_cell_ext from the ubatch
+         //       only ext.tok and the M-RoPE 2D position round-trip through it
+         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
+@@ -3591,6 +3786,9 @@
+             cells.ext_set(sinfo.idxs[0][i], exts[i]);
+         }
+ 
++        // pin-kvu-fast-parklayout: its head and the extent of the cells it held
++        kvufast_memo_finish(strm, dest_seq_id, kvufast_placed);
++
+         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
+ 
+         // DEBUG CHECK: verify that all cells were allocated and have correct seq_id and pos values
+@@ -4004,6 +4202,14 @@
+     kv->kv_resident_update(sinfos[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++    // pin-kvu-fast-rows: one lone sequence attends densely, as in a 1-slot cache
++    if (n_kv_rows > 0 && kv->kvufast_dense(ubatches[i_cur])) {
++        n_kv_rows = 0;
++    }
++    // pin-kvu-fast-swaring: and so does a lone sequence of an SWA cache whose cells stay in the 1-slot ring
++    if (n_kv_rows > 0 && kv->kvufast_ring_dense(ubatches[i_cur])) {
++        n_kv_rows = 0;
++    }
+ 
+     i_pos_contiguous = SIZE_MAX;
+ 
+diff -ruN -x tests r142/src/llama-kv-cache.h f4/src/llama-kv-cache.h
+--- r142/src/llama-kv-cache.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-kv-cache.h	2026-12-20 20:10:09.000000000 -0800
+@@ -6,6 +6,7 @@
+ #include "llama-memory.h"
+ 
+ #include <cstdint>
++#include <map>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -31,6 +32,19 @@
+     ~llama_kv_resident_scope();
+ };
+ 
++// [TAG_KVU_RESIDENT] while one is alive, a unified iSWA cache created on this thread sizes its SWA cells for the windows of n
++// sequences instead of n_seq_max (0 = off). More sequences may hold cells while their windows fit; when they do not, a ubatch
++// finds no slot and the caller parks one (llama-server --preempt-ram). llama_context sets it from cparams.n_seq_resident.
++struct llama_kv_seq_resident_scope {
++    explicit llama_kv_seq_resident_scope(uint32_t n);
++    ~llama_kv_seq_resident_scope();
++};
++
++uint32_t llama_kv_seq_resident_cap();
++
++// LLAMA_KVU_RESIDENT=0: n_seq_resident is ignored (the kill switch of the resident cap)
++bool llama_kvu_resident_enabled();
++
+ //
+ // llama_kv_cache
+ //
+@@ -327,7 +341,84 @@
+     // resident KV window: keep the pages of the cells written by the applied ubatch in device memory
+     void kv_resident_update(const slot_info & sinfo);
+ 
++    // pin-kvu-fast: one active sequence of a unified cache takes the path of a 1-slot cache (llama-kv-cache-kvufast.cpp)
++    // a sequence is shared once a batch holds it with another sequence or the cache holds a cell without it; that sticks
++    // (a park keeps it) until the sequence starts again from position 0 with no cells
++    void kvufast_batch(const std::vector<llama_ubatch> & ubatches);
++
++    // the flags kvufast_batch() set for a prepare() are put back when it returns, and the first apply_ubatch() of its slots
++    // commits them: a failed prepare, or one whose slots are never applied (another cache of a hybrid / iSWA memory failed,
++    // the server retries a smaller batch), leaves no trace. A state restore drops flags that were never applied.
++    void kvufast_prepared(bool success);
++    void kvufast_applied();
++    void kvufast_drop_next();
++
++    // the only sequence of the ubatch was never shared and every used cell holds it
++    bool kvufast_lone(const llama_ubatch & ubatch) const;
++
++    // a lone ubatch of a non-SWA cache attends densely, as a 1-slot cache does, instead of over row lists
++    bool kvufast_dense(const llama_ubatch & ubatch) const;
++
++    // pin-kvu-fast-swaring: the SWA ring size of the 1-slot cache (min(size_base, n_swa + n_ubatch) padded), 0 = none
++    // a lone sequence of a unified SWA cache searches its cells in that ring, so its cells, head and n_kv evolve as in
++    // the 1-slot cache, and then attends densely too (kvufast_ring_dense)
++    void kvufast_set_ring(uint32_t n_ring);
++
++    // the size the slot search of the ubatch wraps at: the ring for a lone sequence that fits it, else the cache size
++    uint32_t kvufast_ring(const llama_ubatch & ubatch) const;
++
++    bool kvufast_ring_dense(const llama_ubatch & ubatch) const;
++
++    // pin-kvu-fast-parklayout: a parked lone sequence is restored in the cells it left (llama-kv-cache-kvufast-park.cpp)
++    void kvufast_memo_save(llama_seq_id seq_id) const;
++    bool kvufast_memo_layout(uint32_t strm, llama_seq_id seq_id, const llama_ubatch & ubatch, uint32_t cell_count, slot_info & sinfo) const;
++    void kvufast_memo_finish(uint32_t strm, llama_seq_id seq_id, bool placed);
++    uint32_t kvufast_n_kv(uint32_t n_kv) const;
++
++    // the masked cells a never-parked run still holds (ghosts), kept in the bookkeeping while the restored sequence is lone
++    uint32_t kvufast_ghost_head(llama_seq_id seq_id, uint32_t head, uint32_t head_cur, uint32_t n_tokens) const;
++    uint32_t kvufast_ghost_wrap(llama_seq_id seq_id, uint32_t n_wrap) const;
++    void     kvufast_ghost_place(const slot_info & sinfo, const llama_seq_id * seq_pos_max_rm);
++    void     kvufast_ghost_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
++    void     kvufast_ghost_forget();
++    std::pair<llama_seq_id, llama_pos> kvufast_ghost_state() const;
++    void     kvufast_ghost_state_set(const std::pair<llama_seq_id, llama_pos> & state);
++
+ private:
++    uint32_t kvufast_n_ring = 0;
++
++    struct kvufast_memo_t {
++        uint32_t head   = 0;
++        std::vector<uint32_t>  idxs;
++        std::vector<llama_pos> pos;
++        std::vector<std::pair<llama_pos, uint32_t>> ghosts;  // (pos, cell) of the masked cells the state leaves out
++    };
++
++    mutable std::map<llama_seq_id, kvufast_memo_t> kvufast_memo;
++
++    // the restored lone sequence and its ghosts (by position, and by cell); ghosts at positions <= the cut are gone
++    mutable llama_seq_id kvufast_extent_seq = -1;
++    std::vector<std::pair<llama_pos, uint32_t>> kvufast_ghosts;
++    std::vector<std::pair<uint32_t, llama_pos>> kvufast_ghost_idx;
++    llama_pos                                   kvufast_ghost_cut = -1;
++
++    mutable llama_pos kvufast_ghost_maxp1_cut = 0;
++    mutable uint32_t  kvufast_ghost_maxp1_v   = 0;
++
++    bool     kvufast_ghost_live(llama_seq_id seq_id) const;
++    uint32_t kvufast_ghost_maxp1() const;
++    std::vector<std::pair<llama_pos, uint32_t>>::const_iterator kvufast_ghost_begin() const;
++
++    std::bitset<LLAMA_MAX_SEQ> kvufast_shared;
++
++    // the flags before the prepare() in flight, and the ones the last successful prepare() set (until applied or dropped)
++    std::bitset<LLAMA_MAX_SEQ> kvufast_shared_prev;
++    std::bitset<LLAMA_MAX_SEQ> kvufast_shared_next;
++    bool                       kvufast_next_valid = false;
++    bool                       kvufast_in_prepare = false;
++
++    mutable bool kvufast_lone_last = false;
++
+     const llama_model & model;
+     const llama_hparams & hparams;
+ 
+@@ -389,6 +480,10 @@
+     // this is the SWA type of the cache - not to be confused with the model SWA type
+     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+ 
++    // [TAG_KVU_RESIDENT] prepare() also restores the cells apply_ubatch() purges outside the slot: only an SWA cache created under a
++    // resident cap (llama_kv_seq_resident_scope), whose SWA cells run out; any other cache keeps the code path as before
++    const bool keep_purged_swa = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE && llama_kv_seq_resident_cap() > 0 && llama_kvu_resident_enabled();
++
+     // ggml contexts for the KV cache along with the allocated backend buffers:
+     llama_memory_bufs ctxs_bufs;
+ 
+@@ -521,6 +616,9 @@
+     uint32_t get_n_kv() const;
+     uint32_t get_n_kv_pos_contiguous() const;
+     uint32_t get_n_kv_rows() const;
++
++    // pin-kvu-fast-seqgates: the ubatch is the only sequence of this unified cache (llama_kv_cache::kvufast_lone)
++    bool kvufast_lone(const llama_ubatch & ubatch) const;
+     uint32_t get_size() const;
+ 
+     ggml_type type_k() const;
+@@ -608,3 +706,7 @@
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
+ };
++
++// pin-kvu-fast-seqgates: LLAMA_KVU_FAST_SEQGATES=0 keeps the single-sequence graph gates on n_seq_max == 1
++bool llama_kvufast_seqgates_enabled();
++void llama_kvufast_seqgates_note(const char * gate);
+diff -ruN -x tests r142/src/llama-memory-hybrid-idx-qsapool.cpp f4/src/llama-memory-hybrid-idx-qsapool.cpp
+--- r142/src/llama-memory-hybrid-idx-qsapool.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-memory-hybrid-idx-qsapool.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-qsapool: the QSA k-pool list of a unified cache is sized for the sequences that can hold state at once.
++//
++// The pooled key list of the qwen4exp indexer is reserved for kv_size/kpool pools per sequence, n_seq_max sequences (a cell
++// shared by several sequences is pooled once per sequence). With the recurrent state rows limited to R sequences
++// (--kv-resident-seqs, pin-kvu-fast-rsrows) at most R sequences hold state, so the list is reserved for R: one user at
++// -kvu -np N --kv-resident-seqs 1 gets the compute buffer of -np 1. A batch that still needs more pools (an n_cmpl family
++// sharing one state row across more sequences) only makes ggml-alloc grow the buffer at that decode.
++// LLAMA_KVU_QSAPOOL=0 keeps n_seq_max.
++
++#include "llama-memory-hybrid-idx.h"
++#include "llama-memory-recurrent.h"
++
++#include "llama-impl.h"
++
++#include <cstdlib>
++#include <cstring>
++
++uint32_t llama_kvu_qsa_pool_seqs(const llama_memory_i * mem, uint32_t n_seq_max) {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_QSAPOOL");
++        return !(s && strcmp(s, "0") == 0);
++    }();
++
++    if (!enabled) {
++        return n_seq_max;
++    }
++
++    return llama_kvu_rs_reserve_seqs(mem, n_seq_max);
++}
+diff -ruN -x tests r142/src/llama-memory-hybrid-idx.cpp f4/src/llama-memory-hybrid-idx.cpp
+--- r142/src/llama-memory-hybrid-idx.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-memory-hybrid-idx.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -132,6 +132,8 @@
+         llama_kv_cache::slot_info_vec_t heads_idx;
+         if (mem_idx) {
+             heads_idx = heads_attn;
++            // pin-kvu-fast-rows: the indexer cache mirrors the attention cache's cells, so it takes the same shared flags
++            mem_idx->kvufast_batch(ubatches);
+         }
+ 
+         return std::make_unique<llama_memory_hybrid_idx_context>(
+@@ -518,7 +520,7 @@
+         mem->kpool_layout_update();
+         auto st = kpool_build_sizes();
+         const auto * idx = mem->get_mem_idx();
+-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
++        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * llama_kvu_qsa_pool_seqs(mem, idx->get_n_seq_max());  // pin-kvu-fast-qsapool
+         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+         st.n_pool_ub   = st.n_pool_real;
+@@ -778,7 +780,7 @@
+ 
+     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
+     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
+-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
++    const uint32_t n_pool_max = kv_size / kpool * llama_kvu_qsa_pool_seqs(mem, idx->get_n_seq_max());  // pin-kvu-fast-qsapool
+     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
+     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+ }
+diff -ruN -x tests r142/src/llama-memory-hybrid-idx.h f4/src/llama-memory-hybrid-idx.h
+--- r142/src/llama-memory-hybrid-idx.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-memory-hybrid-idx.h	2026-12-20 20:10:09.000000000 -0800
+@@ -255,3 +255,6 @@
+     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
+     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+ };
++
++// pin-kvu-fast-qsapool: sequences the k-pool list is reserved for (n_seq_max, or the limited recurrent state rows)
++uint32_t llama_kvu_qsa_pool_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
+diff -ruN -x tests r142/src/llama-memory-recurrent-rsrows.cpp f4/src/llama-memory-recurrent-rsrows.cpp
+--- r142/src/llama-memory-recurrent-rsrows.cpp	1969-12-31 16:00:00.000000000 -0800
++++ f4/src/llama-memory-recurrent-rsrows.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++//
++// pin-kvu-fast-rsrows: the recurrent state rows of a hybrid memory sized for the resident sequences, not for n_seq_max.
++//
++// A recurrent memory keeps one state row per sequence (times 1 + n_rs_seq rollback snapshots with MTP, plus the rs_replay
++// pending inputs), so `-kvu -np 4` allocates four rows for one user. With a unified cache whose caller keeps at most
++// n_seq_resident sequences in it (llama-server --kv-resident-seqs with --preempt-ram parks the others), the memory allocates
++// that many rows. The cells vector keeps n_seq_max entries, since cells[seq_id].tail is also the per-sequence metadata;
++// only the first `size` cells are data rows. A ubatch whose sequences need more rows than are free finds no slot (llama_decode
++// returns 1, as for a full KV cache), and a parked sequence frees its row. The compute reserve uses at most that many
++// sequences, since no ubatch can hold more. LLAMA_KVU_RSROWS=0 (or LLAMA_KVU_RESIDENT=0) allocates n_seq_max rows as before.
++
++#include "llama-memory-recurrent.h"
++
++#include "llama-context.h"
++#include "llama-impl.h"
++#include "llama-kv-cache.h"
++#include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-iswa.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++
++static bool llama_kvu_rsrows_enabled() {
++    static const bool enabled = [] {
++        const char * s = getenv("LLAMA_KVU_RSROWS");
++        return !(s && strcmp(s, "0") == 0);
++    }();
++    return enabled;
++}
++
++uint32_t llama_kvu_rs_rows(uint32_t mem_size, uint32_t n_seq_max) {
++    const uint32_t cap = llama_kv_seq_resident_cap();
++
++    if (cap == 0 || cap >= mem_size || mem_size != std::max(1u, n_seq_max) || !llama_kvu_resident_enabled()) {
++        return mem_size;
++    }
++
++    if (!llama_kvu_rsrows_enabled()) {
++        LLAMA_LOG_INFO("%s: LLAMA_KVU_RSROWS=0, recurrent state rows for all %u sequences\n", __func__, n_seq_max);
++        return mem_size;
++    }
++
++    LLAMA_LOG_INFO("%s: recurrent state rows for %u resident sequences of %u\n", __func__, cap, n_seq_max);
++
++    return cap;
++}
++
++bool llama_memory_recurrent::rsrows_limited() const {
++    return size < cells.size();
++}
++
++uint32_t llama_memory_recurrent::rsrows_free() const {
++    uint32_t res = 0;
++    for (uint32_t i = 0; i < size; ++i) {
++        res += cells[i].is_empty() ? 1 : 0;
++    }
++    return res;
++}
++
++bool llama_memory_recurrent::rsrows_room(const llama_ubatch & ubatch) const {
++    if (!rsrows_limited()) {
++        return true;
++    }
++
++    // as find_slot: a sequence needs a free row unless it owns its tail cell; of the sequences sharing a cell, the last one of
++    // the ubatch to move out finds the cell its own
++    uint32_t n_need = 0;
++
++    std::map<int32_t, uint32_t> shared;  // tail cell -> sequences of the ubatch on it
++
++    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
++        const llama_seq_id seq_id = ubatch.seq_id[s*ubatch.n_seq_tokens][0];
++        if (seq_id < 0 || (uint32_t) seq_id >= cells.size()) {
++            return false;
++        }
++
++        const int32_t tail = cells[seq_id].tail;
++        if (tail < 0) {
++            n_need++;
++        } else if (cells[tail].seq_id.size() > 1) {
++            shared[tail]++;
++        }
++    }
++
++    for (const auto & [tail, n] : shared) {
++        n_need += n == cells[tail].seq_id.size() ? n - 1 : n;
++    }
++
++    const uint32_t n_free = rsrows_free();
++
++    if (n_need > n_free) {
++        LLAMA_LOG_DEBUG("%s: the ubatch needs %u state rows, %u of %u are free\n", __func__, n_need, n_free, size);
++        return false;
++    }
++
++    return true;
++}
++
++// the recurrent part of a memory, or nullptr
++static const llama_memory_recurrent * llama_kvu_rs_mem(const llama_memory_i * mem) {
++    if (const auto * m = dynamic_cast<const llama_memory_recurrent *>(mem)) {
++        return m;
++    }
++    if (const auto * m = dynamic_cast<const llama_memory_hybrid *>(mem)) {
++        return m->get_mem_recr();
++    }
++    if (const auto * m = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
++        return m->get_mem_recr();
++    }
++    return nullptr;
++}
++
++uint32_t llama_kvu_rs_reserve_seqs(const llama_memory_i * mem, uint32_t n_seq_max) {
++    const auto * rs = llama_kvu_rs_mem(mem);
++
++    if (rs && rs->rsrows_limited() && rs->size > 0) {
++        return std::min(n_seq_max, rs->size);
++    }
++
++    return n_seq_max;
++}
++
++int32_t llama_rs_n_rows(const llama_context * ctx, int32_t * n_free) {
++    if (n_free) {
++        *n_free = -1;
++    }
++
++    const auto * rs = ctx ? llama_kvu_rs_mem(ctx->get_memory()) : nullptr;
++
++    if (!rs || !rs->rsrows_limited()) {
++        return -1;
++    }
++
++    if (n_free) {
++        *n_free = (int32_t) rs->rsrows_free();
++    }
++
++    return (int32_t) rs->size;
++}
+diff -ruN -x tests r142/src/llama-memory-recurrent.cpp f4/src/llama-memory-recurrent.cpp
+--- r142/src/llama-memory-recurrent.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-memory-recurrent.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -41,6 +41,10 @@
+     cells.clear();
+     cells.resize(mem_size);
+ 
++    // pin-kvu-fast-rsrows: the state rows of the resident sequences only (cells keeps one entry per sequence for the tails)
++    mem_size = llama_kvu_rs_rows(mem_size, n_seq_max);
++    size     = mem_size;
++
+     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
+     struct ggml_backend_buft_comparator {
+         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+@@ -179,7 +183,7 @@
+ }
+ 
+ void llama_memory_recurrent::clear(bool data) {
+-    for (int32_t i = 0; i < (int32_t) size; ++i) {
++    for (int32_t i = 0; i < (int32_t) cells.size(); ++i) {
+         cells[i].pos = -1;
+         cells[i].seq_id.clear();
+         cells[i].src = -1;
+@@ -224,7 +228,7 @@
+ 
+     // models like Mamba or RWKV can't have a state partially erased at the end
+     // of the sequence because their state isn't preserved for previous tokens
+-    if (seq_id >= (int64_t) size) {
++    if (seq_id >= (int64_t) cells.size()) {
+         // could be fatal
+         return false;
+     }
+@@ -317,7 +321,7 @@
+         p1 = std::numeric_limits<llama_pos>::max();
+     }
+ 
+-    if ((uint32_t) seq_id_dst < size && (uint32_t) seq_id_src < size) {
++    if ((uint32_t) seq_id_dst < cells.size() && (uint32_t) seq_id_src < cells.size()) {
+         auto & tail_src = cells[seq_id_src];
+         auto & tail_dst = cells[seq_id_dst];
+         if (tail_dst.tail >= 0) {
+@@ -344,7 +348,7 @@
+ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
+     uint32_t new_head = size;
+ 
+-    for (uint32_t i = 0; i < size; ++i) {
++    for (uint32_t i = 0; i < cells.size(); ++i) {
+         if ((llama_seq_id) i != seq_id) {
+             cells[i].tail = -1;
+         }
+@@ -392,7 +396,7 @@
+     }
+ 
+     // for Mamba-like or RWKV models, only the pos needs to be shifted
+-    if (0 <= seq_id && seq_id < (int64_t) size) {
++    if (0 <= seq_id && seq_id < (int64_t) cells.size()) {
+         const int32_t tail_id = cells[seq_id].tail;
+         if (tail_id >= 0) {
+             auto & cell = cells[tail_id];
+@@ -422,7 +426,7 @@
+     }
+ 
+     // for Mamba-like or RWKV models, only the pos needs to be changed
+-    if (0 <= seq_id && seq_id < (int64_t) size) {
++    if (0 <= seq_id && seq_id < (int64_t) cells.size()) {
+         const int32_t tail_id = cells[seq_id].tail;
+         if (tail_id >= 0) {
+             auto & cell = cells[tail_id];
+@@ -584,7 +588,7 @@
+         for (uint32_t j = 0; j < n_seq_id; ++j) {
+             const llama_seq_id seq_id = ubatch.seq_id[i][j];
+ 
+-            if (seq_id < 0 || (uint32_t) seq_id >= size) {
++            if (seq_id < 0 || (uint32_t) seq_id >= cells.size()) {
+                 // too big seq_id
+                 // TODO: would it be possible to resize the cache instead?
+                 LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n", __func__, seq_id, n_seq_max);
+@@ -608,10 +612,15 @@
+         }
+     }
+ 
++    // pin-kvu-fast-rsrows: with fewer state rows than sequences, no slot when the ubatch needs more free rows than there are
++    if (!rsrows_room(ubatch)) {
++        return false;
++    }
++
+ #ifndef NDEBUG
+     {
+         std::vector<int32_t> tails_verif;
+-        tails_verif.assign(size, -1);
++        tails_verif.assign(cells.size(), -1);
+         for (uint32_t i = 0; i < size; ++i) {
+             auto & cell = cells[i];
+             for (llama_seq_id seq_id : cell.seq_id) {
+@@ -621,7 +630,7 @@
+                 tails_verif[seq_id] = i;
+             }
+         }
+-        for (uint32_t i = 0; i < size; ++i) {
++        for (uint32_t i = 0; i < cells.size(); ++i) {
+             if (tails_verif[i] != cells[i].tail) {
+                 LLAMA_LOG_ERROR("%s: wrong tail for seq_id %d, (%d instead of %d)\n", __func__, i, cells[i].tail, tails_verif[i]);
+             }
+@@ -699,7 +708,7 @@
+             }
+ 
+             // swap tails
+-            for (uint32_t j = 0; j < size; ++j) {
++            for (uint32_t j = 0; j < cells.size(); ++j) {
+                 int32_t & tail = cells[j].tail;
+                 if (tail == src_id) {
+                     tail = dst_id;
+diff -ruN -x tests r142/src/llama-memory-recurrent.h f4/src/llama-memory-recurrent.h
+--- r142/src/llama-memory-recurrent.h	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/llama-memory-recurrent.h	2026-12-20 20:10:09.000000000 -0800
+@@ -12,6 +12,14 @@
+ // llama_memory_recurrent
+ //
+ 
++// pin-kvu-fast-rsrows: the state rows a recurrent memory of mem_size cells for n_seq_max sequences allocates: the resident
++// sequence cap (llama_kv_seq_resident_cap(), set from llama_context_params.n_seq_resident) when it is smaller, else mem_size.
++// LLAMA_KVU_RSROWS=0 (or LLAMA_KVU_RESIDENT=0) keeps mem_size
++uint32_t llama_kvu_rs_rows(uint32_t mem_size, uint32_t n_seq_max);
++
++// the compute reserve's sequences: a ubatch never holds more sequences than a recurrent memory has rows
++uint32_t llama_kvu_rs_reserve_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
++
+ // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
+ //       see the implementation of llama_kv_cache_context_i for an example how to do it
+ class llama_memory_recurrent : public llama_memory_i {
+@@ -61,6 +69,15 @@
+     // find a contiguous slot of memory cells and emplace the ubatch there
+     bool find_slot(const llama_ubatch & ubatch);
+ 
++    // pin-kvu-fast-rsrows (llama-memory-recurrent-rsrows.cpp): true when the state rows are fewer than the sequences
++    bool rsrows_limited() const;
++
++    // enough free rows for the sequences of the ubatch that do not own one yet (always true when the rows are not limited)
++    bool rsrows_room(const llama_ubatch & ubatch) const;
++
++    // rows no sequence holds
++    uint32_t rsrows_free() const;
++
+     bool get_can_shift() const override;
+ 
+     // [TAG_PREEMPT] one state per sequence
+diff -ruN -x tests r142/src/models/inkling2.cpp f4/src/models/inkling2.cpp
+--- r142/src/models/inkling2.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/src/models/inkling2.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -464,9 +464,16 @@
+         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+         causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
+     }
+-    const bool causal_ok = inp->banded && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 &&
++    // pin-kvu-fast-seqgates: a lone sequence of a unified cache (-kvu -np N, one user) is a cache of one sequence too
++    const bool kvu_lone = cparams.n_seq_max > 1 && cparams.causal_attn && llama_kvufast_seqgates_enabled() &&
++        attn->mctx->get_base()->kvufast_lone(ubatch);
++    inp->banded_causal_lone = inp->banded && kvu_lone;
++    const bool causal_ok = inp->banded && (cparams.n_seq_max == 1 || kvu_lone) && cparams.causal_attn && n_tokens <= 65535 &&
+         causal_devs && inkling2_banded_causal_enabled();
+     inp->banded_causal_ok = causal_ok;
++    if (kvu_lone && causal_ok) {
++        llama_kvufast_seqgates_note("the Inkling-2 banded causal attention without a mask");
++    }
+     // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
+     bool use_pos[2];
+     inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos);
+diff -ruN -x tests r142/tools/server/server-context.cpp f4/tools/server/server-context.cpp
+--- r142/tools/server/server-context.cpp	2026-12-20 12:30:51.000000000 -0800
++++ f4/tools/server/server-context.cpp	2026-12-20 20:10:09.000000000 -0800
+@@ -1378,10 +1378,30 @@
+         return res;
+     }
+ 
++    // [TAG_SPEC_FAMILY] the per-sequence state of the speculative decoder goes with the cells: the MTP head pairs the first
++    // token of the next batch with the last target row of this sequence (pending_h), so a member that does not get it drafts
++    // its first step from a zero or stale row, writes that into its draft cache, and drafts and accepts other tokens than the
++    // parent and the same prompt alone. LLAMA_SPEC_FAMILY_STATE=0: not copied
++    void copy_spec_state_to(const server_slot & other) const {
++        static const bool enabled = [] {
++            const char * env = getenv("LLAMA_SPEC_FAMILY_STATE");
++            return env == nullptr || atoi(env) != 0;
++        }();
++        if (!enabled || spec == nullptr || other.spec != spec) {
++            return;
++        }
++        common_speculative_sync(spec);
++        std::vector<uint8_t> data;
++        if (common_speculative_get_state(spec, id, data)) {
++            common_speculative_set_state(spec, other.id, data);
++        }
++    }
++
+     // the other slot continues from the tokens processed so far
+     void copy_prompt_to(server_slot & other) const {
+         mem.seq_rm(other.id,     -1, -1);
+         mem.seq_cp(id, other.id, -1, -1);
++        copy_spec_state_to(other);
+ 
+         other.prompt = prompt.clone();
+     }
+@@ -1391,6 +1411,7 @@
+ 
+         mem.seq_rm(other.id,     -1, -1);
+         mem.seq_cp(id, other.id, -1, -1);
++        copy_spec_state_to(other);
+ 
+         other.i_batch = i_batch;
+ 
+@@ -1648,6 +1669,16 @@
+         std::string msg;
+         error_type  type = ERROR_TYPE_SERVER;
+ 
++        // [TAG_KVU_RSROWS] an n_cmpl family is never parked and each member needs its own recurrent state row at once
++        for (const auto & task : tasks) {
++            if (preempt_rs_rows > 0 && task.params.n_cmpl > preempt_rs_rows) {
++                error = format_error_response(string_format(
++                        "n_cmpl = %d needs %d recurrent state rows at once, but this server keeps %d (--kv-resident-seqs %d); use n_cmpl <= %d",
++                        task.params.n_cmpl, task.params.n_cmpl, preempt_rs_rows, preempt_n_seq_resident, preempt_rs_rows), ERROR_TYPE_INVALID_REQUEST);
++                return true;
++            }
++        }
++
+         for (const auto & task : tasks) {
+             if (!task_prompt_rejected(task, msg, type, /* with_sampler */ true)) {
+                 continue;
+@@ -2280,6 +2311,30 @@
+                 SRV_WRN("%s", "preemption: off, this cache keeps its own cells per sequence even when unified, so parking one frees no room for another\n");
+             }
+ 
++            // [TAG_KVU_RESIDENT] the context sized its SWA windows for this many sequences: the SWA cells are a second pool, and a
++            // parked slot comes back only when its window fits there too (LLAMA_KVU_RESIDENT=0 sizes a window per slot again)
++            preempt_n_seq_resident = (int32_t) llama_n_seq_resident(ctx_tgt);
++            if (preempt_n_seq_resident > 0) {
++                if (!preempt_last_resort_possible() || params_base.preempt_ram_mib == 0) {
++                    SRV_ERR("--kv-resident-seqs %d needs a shared pool of cells and --preempt-ram to park the other slots\n", preempt_n_seq_resident);
++                    return false;
++                }
++                preempt_swa_cells = std::max(0, llama_swa_n_cells(ctx_tgt, &preempt_swa_window));
++                if (preempt_swa_cells > 0) {
++                    SRV_INF("preemption: SWA cache of %d cells holds the windows (%d tokens) of %d of %d slots (--kv-resident-seqs); more run while their windows fit, the others are parked in host RAM\n",
++                            preempt_swa_cells, preempt_swa_window, preempt_n_seq_resident, (int) slots.size());
++                } else if (llama_rs_n_rows(ctx_tgt, nullptr) <= 0) {
++                    SRV_INF("preemption: --kv-resident-seqs %d has no effect here (no sliding-window cache smaller than the pool)\n", preempt_n_seq_resident);
++                }
++            }
++
++            // [TAG_KVU_RSROWS] the recurrent state rows of a hybrid model are sized for the resident sequences too: a third pool, counted in rows
++            preempt_rs_rows = preempt_n_seq_resident > 0 ? std::max(0, llama_rs_n_rows(ctx_tgt, nullptr)) : 0;
++            if (preempt_rs_rows > 0) {
++                SRV_INF("preemption: %d recurrent state rows for %d slots (--kv-resident-seqs); a prompt waits for a free row, the others are parked in host RAM\n",
++                        preempt_rs_rows, (int) slots.size());
++            }
++
+             // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
+             // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context
+             // (its memory buffers only: the breakdown's context column also carries a MoE expert cache, which is never parked).
+@@ -4438,6 +4493,164 @@
+ 
+     bool preempt_unshared = false;  // the sequences do not draw on one pool of cells
+ 
++    // [TAG_KVU_RESIDENT] sequences that may hold cells at once (--kv-resident-seqs), 0 = every slot
++    int32_t preempt_n_seq_resident = 0;
++
++    // [TAG_KVU_RESIDENT] the SWA cache when it holds fewer windows than slots (0 = not modelled): between steps a sequence holds
++    // at most preempt_swa_window of its cells there, plus what it decodes next (one step, or one ubatch of its prompt)
++    int32_t preempt_swa_cells  = 0;
++    int32_t preempt_swa_window = 0;
++
++    // [TAG_KVU_RSROWS] recurrent state rows when fewer than the slots (0 = one per slot): a slot in the cache holds one while it has
++    // tokens there; a slot that has none yet takes one with its first ubatch
++    int32_t preempt_rs_rows = 0;
++
++    static bool preempt_rs_holds(const server_slot & slot) {
++        return slot.state != SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() > 0;
++    }
++
++    static bool preempt_rs_wants(const server_slot & slot) {
++        return slot.is_processing() && slot.state != SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == 0 && slot.task;
++    }
++
++    // rows the processing slots hold, plus the rows of the slots that come before `slot` in fcfs order and still need one
++    // (parked ones included, so a prompt does not take the row a parked head waits for)
++    int32_t preempt_rs_ahead(const server_slot & slot) const {
++        int32_t res = 0;
++
++        for (const auto & other : slots) {
++            if (&other == &slot || !other.is_processing()) {
++                continue;
++            }
++
++            if (preempt_rs_holds(other)) {
++                res++;
++            } else if ((other.state == SLOT_STATE_PREEMPTED || preempt_rs_wants(other)) && other.task &&
++                       preempt_rank(other) < preempt_rank(slot)) {
++                res++;
++            }
++        }
++
++        return res;
++    }
++
++    // the rows a prompt takes: an n_cmpl family shares the parent's row after the prompt, then each member needs its own (the
++    // children come after the parent, so preempt_rs_ahead() of the parent does not count them)
++    static int32_t preempt_rs_need(const server_slot & slot) {
++        return slot.task && slot.task->is_parent() ? std::max(1, slot.task->params.n_cmpl) : 1;
++    }
++
++    // a prompt that has no row yet waits while the rows are taken, or promised to older requests
++    bool preempt_rs_held(const server_slot & slot) const {
++        return preempt_rs_rows > 0 && preempt_rs_wants(slot) && preempt_rs_ahead(slot) + preempt_rs_need(slot) > preempt_rs_rows;
++    }
++
++    // a request not started yet that still holds the row of its previous prompt, while it waits at another gate (the swap
++    // budget, a parked head's reservation): it holds that row against an older request the row gate keeps waiting, and the
++    // two would wait on each other. Its cached prompt is dropped (it only saves a re-prefill), so the older one takes the row.
++    bool preempt_rs_release_held() {
++        if (preempt_rs_rows <= 0) {
++            return false;
++        }
++
++        const server_slot * older = nullptr;
++        for (const auto & slot : slots) {
++            if (preempt_rs_held(slot) && (!older || preempt_rank(slot) < preempt_rank(*older))) {
++                older = &slot;
++            }
++        }
++
++        if (!older) {
++            return false;
++        }
++
++        for (auto & slot : slots) {
++            if (&slot == older || slot.state != SLOT_STATE_STARTED || !slot.task || slot.n_preempt > 0 || slot.preempt_reprefill ||
++                    !preempt_rs_holds(slot) || preempt_is_family(slot) || preempt_rank(slot) < preempt_rank(*older) || !preempt_held(slot)) {
++                continue;
++            }
++
++            SLT_INF(slot, "drops its cached prompt of %d tokens: it waits, and the older task %d needs its recurrent state row\n",
++                    slot.prompt.n_tokens(), older->task->id);
++
++            slot.prompt_clear();
++
++            return true;
++        }
++
++        return false;
++    }
++
++    // a parked slot comes back when a row is free for it, beside the rows promised to older requests; rows held by idle slots
++    // are not free yet (the caller purges them and asks again)
++    bool preempt_rs_room(const server_slot & slot) const {
++        if (preempt_rs_rows <= 0) {
++            return true;
++        }
++
++        if (preempt_rs_ahead(slot) >= preempt_rs_rows) {
++            return false;
++        }
++
++        int32_t n_free = 0;
++        llama_rs_n_rows(ctx_tgt, &n_free);
++
++        int32_t n_older = 0;
++        for (const auto & other : slots) {
++            if (&other != &slot && preempt_rs_wants(other) && preempt_rank(other) < preempt_rank(slot)) {
++                n_older++;
++            }
++        }
++
++        return n_free > n_older;
++    }
++
++    int32_t preempt_swa_step(const server_slot & slot) const {
++        switch (slot.state) {
++            case SLOT_STATE_GENERATING:
++            case SLOT_STATE_DONE_PROMPT:
++                return 1 + preempt_n_spec(slot);
++            case SLOT_STATE_STARTED:
++            case SLOT_STATE_PROCESSING_PROMPT:
++                return preempt_held(slot) ? 0 : std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - preempt_n_retained(slot)));
++            default:
++                return 0;
++        }
++    }
++
++    // SWA cells the slots in the cache hold or take next (idle slots with a cached prompt included)
++    int32_t preempt_swa_used() const {
++        int32_t res = 0;
++
++        for (const auto & slot : slots) {
++            if (slot.state != SLOT_STATE_PREEMPTED) {
++                res += std::min(slot.prompt.n_tokens(), preempt_swa_window) + preempt_swa_step(slot);
++            }
++        }
++
++        return res;
++    }
++
++    // a parked slot's window plus its first step after the resume
++    int32_t preempt_swa_need(const server_slot & slot) const {
++        const int32_t n_have = preempt_n_retained(slot);
++        const int32_t n_step = slot.state_before_preempt == SLOT_STATE_GENERATING ? 1 + preempt_n_spec(slot) :
++                std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - n_have));
++
++        return std::min(n_have, preempt_swa_window) + n_step;
++    }
++
++    // a parked slot fits the SWA cache beside everyone's next step (with nobody there, any window fits by construction)
++    bool preempt_swa_room(const server_slot & slot) const {
++        if (preempt_swa_cells <= 0) {
++            return true;
++        }
++
++        const int32_t used = preempt_swa_used();
++
++        return used == 0 || used + preempt_swa_need(slot) + preempt_n_margin() <= preempt_swa_cells;
++    }
++
+     bool preempt_batch_abandoned = false;
+ 
+     // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
+@@ -5107,6 +5320,11 @@
+             return true;
+         }
+ 
++        // [TAG_KVU_RSROWS] no free recurrent state row
++        if (preempt_rs_held(slot)) {
++            return true;
++        }
++
+         if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task) {
+             return false;
+         }
+@@ -5149,6 +5367,13 @@
+ 
+         slot.preempt_hold_logged = true;
+ 
++        // [TAG_KVU_RSROWS]
++        if (preempt_rs_held(slot) && !preempt_concurrency_held(slot)) {
++            SLT_INF(slot, "request waits: the %d recurrent state rows (--kv-resident-seqs) are held or promised to older requests%s\n",
++                    preempt_rs_rows, preempt_rs_need(slot) > 1 ? " (an n_cmpl family takes one per member)" : "");
++            return;
++        }
++
+         if (preempt_concurrency_held(slot) || !preempt_reserved_for) {
+             SLT_INF(slot, "request waits: %d older requests in flight already use every swap --preempt-ram %d MiB can hold (--preempt-recompute is off)\n",
+                     preempt_max_active(), params_base.preempt_ram_mib);
+@@ -5362,6 +5587,16 @@
+                 const int64_t projected = occupied == 0 ? 0 : preempt_kv_projected();
+ 
+                 for (auto * slot : parked) {
++                    // [TAG_KVU_RESIDENT] the SWA cache is a second pool when it holds fewer windows than slots
++                    if (!preempt_swa_room(*slot)) {
++                        continue;
++                    }
++
++                    // [TAG_KVU_RSROWS] and the recurrent state rows a third one
++                    if (!preempt_rs_room(*slot)) {
++                        continue;
++                    }
++
+                     if (occupied + preempt_n_need(*slot) + margin <= n_cells &&
+                         (projected < 0 || preempt_n_final(*slot) < 0 || projected + preempt_n_final(*slot) + margin <= (int64_t) n_cells)) {
+                         best = slot;
+@@ -5571,6 +5806,25 @@
+ 
+         preempt_update_reservation();
+ 
++        // [TAG_KVU_RSROWS] the prompts that may take a row now find it free: purge idle slots that still hold one
++        while (preempt_rs_rows > 0) {
++            int32_t n_free = 0;
++            llama_rs_n_rows(ctx_tgt, &n_free);
++
++            int32_t n_want = 0;
++            for (const auto & slot : slots) {
++                n_want += preempt_rs_wants(slot) && !preempt_held(slot) ? 1 : 0;
++            }
++
++            if (n_want <= n_free || !try_clear_idle_slots()) {
++                break;
++            }
++        }
++
++        // [TAG_KVU_RSROWS] a waiting request must not keep the row of its previous prompt from an older one the row gate holds
++        while (preempt_rs_release_held()) {
++        }
++
+         if (preempt_test_every > 0) {
+             for (auto & slot : slots) {
+                 if (slot.state != SLOT_STATE_GENERATING || !preempt_parkable(slot) ||
+@@ -7036,7 +7290,7 @@
+ 
+     // [TAG_PREEMPT] For clients deciding whether to rely on parking; notices is the in-stream notice protocol version.
+     json preempt_props() const {
+-        return json {
++        json res = json {
+             { "enabled",     params_base.kv_unified && slots.size() >= 2 && params_base.preempt_ram_mib != 0 &&
+                              !preempt_recurrent && !preempt_unshared && ctx_tgt && llama_get_memory(ctx_tgt) },
+             { "ram_mib",     params_base.preempt_ram_mib },
+@@ -7047,6 +7301,13 @@
+             { "policy",      "fcfs" },
+             { "recompute",   params_base.preempt_recompute },
+         };
++
++        // [TAG_KVU_RESIDENT] only with --kv-resident-seqs, so the default contract keeps its keys
++        if (preempt_n_seq_resident > 0) {
++            res["resident"] = preempt_n_seq_resident;
++        }
++
++        return res;
+     }
+ 
+     bool preempt_last_resort_possible() const {
