@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def child(path, task, check_only=False):
+    import faulthandler; faulthandler.dump_traceback_later(float(os.environ.get("ARMS_DUMP_S", 200)), exit=True)
     import torch
     torch.manual_seed(0); d, h = "cuda", torch.float16
     R = lambda *s, dt=h, k=1.0: (torch.randn(*s, device=d) * k).to(dt)
@@ -52,11 +53,11 @@ def child(path, task, check_only=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state", default="base"); ap.add_argument("--checkout"); ap.add_argument("--out", required=True)
-    ap.add_argument("--budget-min", type=float, default=35); ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--budget-min", type=float, default=30); ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--check-only", action="store_true"); ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--kernels", default=f"{HERE}/kernel_arms")
     ap.add_argument("--warm", type=int, default=12, help="first compile every kernel, N at a time, so self-tuning kernels do not spend the timed passes compiling")
-    ap.add_argument("--warm-timeout", type=int, default=600)
+    ap.add_argument("--warm-timeout", type=int, default=240)
     a = ap.parse_args()
     probe = "import torch, triton; p = torch.cuda.get_device_properties(0); print(torch.__version__, triton.__version__, torch.version.hip, p.name, p.total_memory >> 30)"
     env = lambda: subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
@@ -74,8 +75,7 @@ def main():
     if a.warm and a.state == "base":
         def warm(j):
             t = time.time()
-            if t - t0 > 25 * 60: return
-            try: r = subprocess.run([sys.executable, os.path.abspath(__file__), "child", j[1], j[2], "check"], capture_output=True, text=True, timeout=a.warm_timeout).returncode
+            try: q = subprocess.run([sys.executable, os.path.abspath(__file__), "child", j[1], j[2], "check"], capture_output=True, text=True, timeout=a.warm_timeout); r = f"{q.returncode} {q.stdout.strip()[-90:]} {q.stderr.strip()[-700:] if q.returncode else str()}"
             except subprocess.TimeoutExpired: r = "timeout"
             print(f"[warm {time.time()-t0:.0f}s] {j[0]} rc={r} took {time.time()-t:.0f}s", flush=True)
         with ThreadPoolExecutor(a.warm) as ex: list(ex.map(warm, jobs))
@@ -86,10 +86,10 @@ def main():
         if time.time() - t0 > a.budget_min * 60: obs["skipped"].append(key); return
         try:
             r = subprocess.run([sys.executable, os.path.abspath(__file__), "child", path, task, "check" if a.check_only else "time"], capture_output=True, text=True, timeout=a.timeout)
-            o = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {"fail": r.stderr.strip()[-400:]}
-        except subprocess.TimeoutExpired: o = {"fail": f"timeout {a.timeout} s"}
+            o = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {"fail": r.stderr.strip()[-900:]}
+        except subprocess.TimeoutExpired as x: o = {"fail": f"timeout {a.timeout} s"}
         except (ValueError, IndexError) as x: o = {"fail": f"no result: {x}"}
-        obs["results"][key] = o; save(); print(f"[{time.time()-t0:.0f}s] {key} {str(o)[-260:]}", flush=True)
+        obs["results"][key] = o; save(); print(f"[{time.time()-t0:.0f}s] {key} {json.dumps(o)[-900:]}", flush=True)
     with ThreadPoolExecutor(a.jobs) as ex: list(ex.map(one, jobs))
     save(); return 0
 
