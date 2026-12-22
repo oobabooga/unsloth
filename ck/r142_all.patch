@@ -1,0 +1,1029 @@
+
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ a/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -5084,6 +5084,215 @@
+     }
+ }
+ 
++GGML_VDM_INLINE __m256i ggml_q5_1_codes(const block_q5_1 * GGML_RESTRICT x) {
++    return _mm256_or_si256(bytes_from_nibbles_32(x->qs), _mm256_and_si256(bytes_from_bits_32(x->qh), _mm256_set1_epi8(0x10)));
++}
++
++GGML_VDM_INLINE void ggml_vec_dot_q5_1_q8_1_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
++    const block_q5_1 * GGML_RESTRICT x = vx;
++    const int nb = n / QK5_1;
++    __m256 acc[GGML_VDM_MAX] = {0};
++    float summs[GGML_VDM_MAX] = {0};
++    for (int c = 0; c < nc; ++c) {
++        acc[c] = _mm256_setzero_ps();
++    }
++    for (int ib = 0; ib < nb; ++ib) {
++        const __m256  dx = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
++        const float   mx = GGML_CPU_FP16_TO_FP32(x[ib].m);
++        const __m256i qx = ggml_q5_1_codes(&x[ib]);
++        for (int c = 0; c < nc; ++c) {
++            const block_q8_1 * GGML_RESTRICT y = (const block_q8_1 *) vy[c] + ib;
++            summs[c] += mx * GGML_CPU_FP16_TO_FP32(y->s);
++            const __m256 q = mul_sum_us8_pairs_float(qx, _mm256_loadu_si256((const __m256i *) y->qs));
++            acc[c] = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y->d))), acc[c]);
++        }
++    }
++    for (int c = 0; c < nc; ++c) {
++        s[c] = hsum_float_8(acc[c]) + summs[c];
++    }
++}
++
++GGML_VDM_INLINE void ggml_vec_dot_q8_0_q8_0_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
++    const block_q8_0 * GGML_RESTRICT x = vx;
++    const int nb = n / QK8_0;
++    __m256 acc[GGML_VDM_MAX] = {0};
++    for (int c = 0; c < nc; ++c) {
++        acc[c] = _mm256_setzero_ps();
++    }
++    for (int ib = 0; ib < nb; ++ib) {
++        const float   dx = GGML_CPU_FP16_TO_FP32(x[ib].d);
++        const __m256i qx = _mm256_loadu_si256((const __m256i *) x[ib].qs);
++        for (int c = 0; c < nc; ++c) {
++            const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy[c] + ib;
++            const __m256 q = mul_sum_i8_pairs_float(qx, _mm256_loadu_si256((const __m256i *) y->qs));
++            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y->d)), q, acc[c]);
++        }
++    }
++    for (int c = 0; c < nc; ++c) {
++        s[c] = hsum_float_8(acc[c]);
++    }
++}
++
++// ggml_cpu_rows_dot: every 32-bit lane sums the same 4 products as in vec_dot and the lanes are added up in the same order, so
++// the results have the bits of ggml_vec_dot_q8_0_q8_0 and ggml_vec_dot_q5_1_q8_1
++// q8_0 with VNNI: the inputs are stored + 128 and the weights are the signed operand, one dot product per input and one per
++// block of weights for the 128*sum(weights) to subtract
++#if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
++#define GGML_ROWS_VNNI 1
++#define GGML_ROWS_ZMM  1
++#define GGML_ROWS_DPBUSD _mm256_dpbusd_epi32
++#elif defined(__AVXVNNI__)
++#define GGML_ROWS_VNNI 1
++#define GGML_ROWS_ZMM  0
++#define GGML_ROWS_DPBUSD _mm256_dpbusd_avx_epi32
++#else
++#define GGML_ROWS_VNNI 0
++#define GGML_ROWS_ZMM  0
++#endif
++
++void ggml_cpu_rows_prep(enum ggml_type type, void * y, float * d, int64_t nb) {
++    if (type == GGML_TYPE_Q5_1) {
++        const block_q8_1 * b = y;
++        for (int64_t i = 0; i < nb; ++i) {
++            d[2*i    ] = GGML_CPU_FP16_TO_FP32(b[i].d);
++            d[2*i + 1] = GGML_CPU_FP16_TO_FP32(b[i].s);
++        }
++        return;
++    }
++    block_q8_0 * b = y;
++    for (int64_t i = 0; i < nb; ++i) {
++        d[2*i    ] = GGML_CPU_FP16_TO_FP32(b[i].d);
++        d[2*i + 1] = 0.0f;
++#if GGML_ROWS_VNNI
++        _mm256_storeu_si256((__m256i *) b[i].qs, _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) b[i].qs), _mm256_set1_epi8((char) 0x80)));
++#endif
++    }
++}
++
++GGML_VDM_INLINE void ggml_rows1_n(const bool q51, int nb, const void * GGML_RESTRICT vx, const void * const * y, const float * const * d, const int nc, float * GGML_RESTRICT s) {
++    __m256 acc[8];
++    float  summs[8] = {0};
++    for (int c = 0; c < nc; ++c) {
++        acc[c] = _mm256_setzero_ps();
++    }
++    for (int ib = 0; ib < nb; ++ib) {
++        const block_q8_0 * x8 = (const block_q8_0 *) vx + ib;
++        const block_q5_1 * x5 = (const block_q5_1 *) vx + ib;
++        const __m256i qx = q51 ? ggml_q5_1_codes(x5) : _mm256_loadu_si256((const __m256i *) x8->qs);
++        const __m256  dx = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(q51 ? x5->d : x8->d));
++        const float   mx = q51 ? GGML_CPU_FP16_TO_FP32(x5->m) : 0.0f;
++#if GGML_ROWS_VNNI
++        const __m256i zero = _mm256_setzero_si256();
++        const __m256i comp = q51 ? zero : _mm256_sub_epi32(zero, GGML_ROWS_DPBUSD(zero, _mm256_set1_epi8((char) 0x80), qx));
++#else
++        const __m256i ax   = q51 ? qx : _mm256_sign_epi8(qx, qx);
++        const __m256i ones = _mm256_set1_epi16(1);
++#endif
++        for (int c = 0; c < nc; ++c) {
++            // block_q8_1 has d and s before the codes, block_q8_0 only d
++            const __m256i qy = _mm256_loadu_si256((const __m256i *) (q51 ? ((const block_q8_1 *) y[c])[ib].qs : ((const block_q8_0 *) y[c])[ib].qs));
++#if GGML_ROWS_VNNI
++            const __m256i q = q51 ? GGML_ROWS_DPBUSD(comp, qx, qy) : GGML_ROWS_DPBUSD(comp, qy, qx);
++#else
++            const __m256i q = _mm256_madd_epi16(ones, _mm256_maddubs_epi16(ax, q51 ? qy : _mm256_sign_epi8(qy, qx)));
++#endif
++            if (q51) {
++                summs[c] += mx * d[c][2*ib + 1];
++            }
++            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_mul_ps(dx, _mm256_broadcast_ss(&d[c][2*ib])), acc[c]);
++        }
++    }
++    for (int c = 0; c < nc; ++c) {
++        s[c] = q51 ? hsum_float_8(acc[c]) + summs[c] : hsum_float_8(acc[c]);
++    }
++}
++
++#if GGML_ROWS_ZMM
++// two rows, one per 256-bit half
++GGML_VDM_INLINE void ggml_rows2_n(const bool q51, int nb, const void * GGML_RESTRICT vx0, const void * GGML_RESTRICT vx1,
++        const void * const * y, const float * const * d, const int nc, float * GGML_RESTRICT s0, float * GGML_RESTRICT s1) {
++    __m512 acc[8];
++    float  summs0[8] = {0};
++    float  summs1[8] = {0};
++    for (int c = 0; c < nc; ++c) {
++        acc[c] = _mm512_setzero_ps();
++    }
++    const __m512i zero = _mm512_setzero_si512();
++    for (int ib = 0; ib < nb; ++ib) {
++        const block_q8_0 * a8 = (const block_q8_0 *) vx0 + ib;
++        const block_q8_0 * b8 = (const block_q8_0 *) vx1 + ib;
++        const block_q5_1 * a5 = (const block_q5_1 *) vx0 + ib;
++        const block_q5_1 * b5 = (const block_q5_1 *) vx1 + ib;
++        const __m512i qx = _mm512_inserti64x4(_mm512_castsi256_si512(
++                q51 ? ggml_q5_1_codes(a5) : _mm256_loadu_si256((const __m256i *) a8->qs)),
++                q51 ? ggml_q5_1_codes(b5) : _mm256_loadu_si256((const __m256i *) b8->qs), 1);
++        const __m512 dx = _mm512_insertf32x8(_mm512_set1_ps(GGML_CPU_FP16_TO_FP32(q51 ? a5->d : a8->d)),
++                                             _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(q51 ? b5->d : b8->d)), 1);
++        const float m0 = q51 ? GGML_CPU_FP16_TO_FP32(a5->m) : 0.0f;
++        const float m1 = q51 ? GGML_CPU_FP16_TO_FP32(b5->m) : 0.0f;
++        const __m512i comp = q51 ? zero : _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, _mm512_set1_epi8((char) 0x80), qx));
++        for (int c = 0; c < nc; ++c) {
++            const __m512i qy = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (q51 ? ((const block_q8_1 *) y[c])[ib].qs : ((const block_q8_0 *) y[c])[ib].qs)));
++            const __m512  q  = _mm512_cvtepi32_ps(q51 ? _mm512_dpbusd_epi32(comp, qx, qy) : _mm512_dpbusd_epi32(comp, qy, qx));
++            if (q51) {
++                summs0[c] += m0 * d[c][2*ib + 1];
++                summs1[c] += m1 * d[c][2*ib + 1];
++            }
++            acc[c] = _mm512_fmadd_ps(q, _mm512_mul_ps(dx, _mm512_set1_ps(d[c][2*ib])), acc[c]);
++        }
++    }
++    for (int c = 0; c < nc; ++c) {
++        const float h0 = hsum_float_8(_mm512_castps512_ps256(acc[c]));
++        const float h1 = hsum_float_8(_mm512_extractf32x8_ps(acc[c], 1));
++        s0[c] = q51 ? h0 + summs0[c] : h0;
++        s1[c] = q51 ? h1 + summs1[c] : h1;
++    }
++}
++#endif
++
++#define GGML_ROWS_CASES(CALL) \
++    switch (nc) { \
++        case 1:  CALL(1); break; \
++        case 2:  CALL(2); break; \
++        case 3:  CALL(3); break; \
++        case 4:  CALL(4); break; \
++        case 5:  CALL(5); break; \
++        case 6:  CALL(6); break; \
++        case 7:  CALL(7); break; \
++        default: CALL(8); break; \
++    }
++
++GGML_VDM_INLINE void ggml_rows_dot_type(const bool q51, int nb, int nrows, const char * x, size_t bx, const void * const * y, const float * const * d, int nc, float * const * out) {
++    int r = 0;
++    float s0[8];
++#if GGML_ROWS_ZMM
++    float s1[8];
++    for (; r + 1 < nrows; r += 2) {
++#define GGML_ROWS_CALL2(N) ggml_rows2_n(q51, nb, x + r*bx, x + (r + 1)*bx, y, d, N, s0, s1)
++        GGML_ROWS_CASES(GGML_ROWS_CALL2)
++        for (int c = 0; c < nc; ++c) {
++            out[c][r    ] = s0[c];
++            out[c][r + 1] = s1[c];
++        }
++    }
++#endif
++    for (; r < nrows; ++r) {
++#define GGML_ROWS_CALL1(N) ggml_rows1_n(q51, nb, x + r*bx, y, d, N, s0)
++        GGML_ROWS_CASES(GGML_ROWS_CALL1)
++        for (int c = 0; c < nc; ++c) {
++            out[c][r] = s0[c];
++        }
++    }
++}
++
++void ggml_cpu_rows_dot(enum ggml_type type, int nb, int nrows, const void * x, size_t bx, const void * const * y, const float * const * d, int nc, float * const * out) {
++    if (type == GGML_TYPE_Q5_1) {
++        ggml_rows_dot_type(true, nb, nrows, x, bx, y, d, nc, out);
++    } else {
++        ggml_rows_dot_type(false, nb, nrows, x, bx, y, d, nc, out);
++    }
++}
++
+ GGML_VDM_DISPATCH(ggml_vec_dot_iq3_s_q8_K_multi)
+ GGML_VDM_DISPATCH(ggml_vec_dot_iq4_nl_q8_0_multi)
+ GGML_VDM_DISPATCH(ggml_vec_dot_iq1_s_q8_K_multi)
+@@ -5095,6 +5304,8 @@
+ GGML_VDM_DISPATCH(ggml_vec_dot_iq3_xxs_q8_K_multi)
+ GGML_VDM_DISPATCH(ggml_vec_dot_mxfp4_q8_0_multi)
+ GGML_VDM_DISPATCH(ggml_vec_dot_q5_0_q8_0_multi)
++GGML_VDM_DISPATCH(ggml_vec_dot_q5_1_q8_1_multi)
++GGML_VDM_DISPATCH(ggml_vec_dot_q8_0_q8_0_multi)
+ #undef GGML_VDM_DISPATCH
+ 
+ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type) {
+@@ -5110,6 +5321,8 @@
+         case GGML_TYPE_IQ3_XXS: return ggml_vec_dot_iq3_xxs_q8_K_multi;
+         case GGML_TYPE_MXFP4:   return ggml_vec_dot_mxfp4_q8_0_multi;
+         case GGML_TYPE_Q5_0:    return ggml_vec_dot_q5_0_q8_0_multi;
++        case GGML_TYPE_Q5_1:    return ggml_vec_dot_q5_1_q8_1_multi;
++        case GGML_TYPE_Q8_0:    return ggml_vec_dot_q8_0_q8_0_multi;
+         default:               return NULL;
+     }
+ }
+
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ a/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -505,7 +505,24 @@
+ #endif
+ 
+ // Threadpool def
++// GGML_CPU_MOE_ONE_PASS (see ggml_cpu_moe_one_pass): the counters of one expert job
++#define GGML_MOE1_MAX_PAIRS 64 // selected experts x tokens
++#define GGML_MOE1_MAX_TOK   8
++
++struct ggml_moe1_ctr {
++    atomic_int GGML_CACHE_ALIGN v;
++};
++
++struct ggml_moe1_state {
++    struct ggml_moe1_ctr x_claim, x_done;           // input rows
++    struct ggml_moe1_ctr a_claim, c_claim;          // gate/up tasks, down tasks
++    struct ggml_moe1_ctr a_done[GGML_MOE1_MAX_PAIRS]; // finished gate/up tasks of an expert
++    struct ggml_moe1_ctr ready [GGML_MOE1_MAX_PAIRS]; // 1 once the input of the down matrix is there
++};
++
+ struct ggml_threadpool {
++    struct ggml_moe1_state moe1[2]; // used in turns, thread 0 clears the one that no thread can be in
++
+     ggml_mutex_t mutex;       // mutex for cond.var
+     ggml_cond_t  cond;        // cond.var for waiting for new work
+ 
+@@ -1690,6 +1707,20 @@
+     }
+ }
+ 
++// GGML_CPU_MMID_ROWS=1: q8_0 and q5_1 experts, two weight rows (AVX-512 VNNI) and up to 8 input rows per pass, bit-identical to
++// their vec_dot; 2 = only q5_1, 3 = only q8_0; read once in ggml_cpu_init()
++static int ggml_cpu_mmid_rows = 0;
++
++static inline bool ggml_cpu_mmid_rows_type(enum ggml_type type) {
++#if defined(__AVX2__)
++    return (type == GGML_TYPE_Q5_1 && (ggml_cpu_mmid_rows == 1 || ggml_cpu_mmid_rows == 2)) ||
++           (type == GGML_TYPE_Q8_0 && (ggml_cpu_mmid_rows == 1 || ggml_cpu_mmid_rows == 3));
++#else
++    UNUSED(type);
++    return false;
++#endif
++}
++
+ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
+ 
+     void * ptr = *p;
+@@ -2230,6 +2261,15 @@
+         incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
+     }
+ 
++    // GGML_CPU_MMID_ROWS: the inputs in the form the kernels read, and for each block its scale and (q5_1) its sum as floats
++#if defined(__AVX2__)
++    float * row_scales = NULL;
++    if (ggml_cpu_mmid_rows_type(type) && !params->use_ref &&
++            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32 && ne13 == 1) {
++        row_scales = incr_ptr_aligned(&wdata_cur, 2*(ne10/32)*ne11*ne12*sizeof(float), 64);
++    }
++#endif
++
+     int64_t * matrix_row_counts = // [n_as]
+         incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
+ 
+@@ -2280,6 +2320,11 @@
+                     } else {
+                         from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                     }
++#if defined(__AVX2__)
++                    if (row_scales) {
++                        ggml_cpu_rows_prep(type, wdata_row, row_scales + 2*((i12*ne11 + i11)*(ne10/32) + ne10_block_start), ne10_block_end - ne10_block_start);
++                    }
++#endif
+                 }
+             }
+         }
+@@ -2368,6 +2413,24 @@
+             const int64_t ir1_start = dr1 * ith1;
+             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+ 
++#if defined(__AVX2__)
++            if (row_scales) {
++                for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
++                    const int nc = (int) MIN(8, ir1_end - iir1);
++                    const void  * ys[8];
++                    const float * fy[8];
++                    float       * out[8];
++                    for (int c = 0; c < nc; ++c) {
++                        const struct mmid_row_mapping m = MMID_MATRIX_ROW(cur_a, iir1 + c);
++                        const int64_t row = m.i1 % ne11 + m.i2*ne11;
++                        ys [c] = (const char *) wdata + row*row_size;
++                        fy [c] = row_scales + 2*row*(ne10/32);
++                        out[c] = (float *) ((char *) dst->data + m.i1*nb1 + m.i2*nb2) + ir0_start;
++                    }
++                    ggml_cpu_rows_dot(type, (int) (ne00/32), (int) (ir0_end - ir0_start), src0_cur + ir0_start*nb01, nb01, ys, fy, nc, out);
++                }
++            } else
++#endif
+             ggml_compute_forward_mul_mat_id_one_chunk(
+                 dst, src0, src1, ids, cur_a,
+                 ir0_start, ir0_end, ir1_start, ir1_end,
+@@ -3471,6 +3534,8 @@
+ #endif
+ }
+ 
++static size_t ggml_cpu_moe_one_pass_wsize(const struct ggml_tensor * node);
++
+ struct ggml_cplan ggml_graph_plan(
+           const struct ggml_cgraph * cgraph,
+                                int   n_threads,
+@@ -3574,6 +3639,10 @@
+                         // Workspace for tiled (see tiled.h)
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
++                        if (ggml_cpu_mmid_rows_type(src0->type)) {
++                            cur += 2*(ggml_nelements(src1)/32)*sizeof(float) + 64;
++                        }
++                        cur = MAX(cur, ggml_cpu_moe_one_pass_wsize(node));
+                     } break;
+                 case GGML_OP_OUT_PROD:
+                     {
+@@ -3764,6 +3833,372 @@
+     return 0;
+ }
+ 
++// r14.2 has no 4-row FP4 dot
++static inline int  ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) { (void) type; (void) single_col; return 0; }
++static inline void ggml_cpu_fp4_rows4_dot(int body, enum ggml_type type, int64_t n, float * s, const char * x, size_t bx, const void * y) { (void) body; (void) type; (void) n; (void) s; (void) x; (void) bx; (void) y; }
++
++// GGML_CPU_MOE_ONE_PASS=1 (or "trace"): MUL_MAT_ID gate + up (or merged gate_up), the gated activation and MUL_MAT_ID down of a
++// small batch run as one job. The threads take tasks from counters, the thread that finishes the last gate/up task of an expert
++// computes its activation, and the down tasks of an expert wait for that expert only. The separate ops have a barrier after the
++// input of each matmul and after each op. Every value comes from the same dot product, so the result has the same bits.
++// The gate, up and activation tensors are not written: only graphs that read them nowhere else take this path.
++// GGML_CPU_MOE_ONE_PASS_TASKS: tasks per thread and phase (3), GGML_CPU_MOE_ONE_PASS_PF: weight rows to prefetch ahead (0)
++static int ggml_cpu_moe_one_pass_mode  = 0; // initialized once in ggml_cpu_init()
++static int ggml_cpu_moe_one_pass_pf    = 0;
++static int ggml_cpu_moe_one_pass_tasks = 3;
++
++struct ggml_moe1_group {
++    int32_t expert;
++    int32_t n;
++    int16_t pair[GGML_MOE1_MAX_TOK]; // slot + tok*n_ids
++};
++
++// the most that a job starting at this MUL_MAT_ID needs
++static size_t ggml_cpu_moe_one_pass_wsize(const struct ggml_tensor * node) {
++    const struct ggml_tensor * ids = node->src[2];
++    const int64_t n_pairs = ids->ne[0]*ids->ne[1];
++    if (ggml_cpu_moe_one_pass_mode == 0 || ids->ne[1] > GGML_MOE1_MAX_TOK || n_pairs > GGML_MOE1_MAX_PAIRS) {
++        return 0;
++    }
++    const size_t row_x  = node->src[1]->ne[0]*sizeof(float) + 512;
++    const size_t row_ff = node->src[0]->ne[1]*sizeof(float) + 512;
++    return 64 + ids->ne[1]*row_x + n_pairs*4*row_ff;
++}
++
++static void ggml_moe1_rows(
++        const struct ggml_tensor * w, int32_t expert, int64_t r0, int64_t r1,
++        const void * const * cols, int nc, float * const * out, int64_t out_r0, const struct ggml_tensor * scale, bool single_col) {
++    const enum ggml_type type = w->type;
++    const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
++    const int    n    = (int) w->ne[0];
++    const size_t nb1  = w->nb[1];
++    const char * base = (const char *) w->data + expert*w->nb[2];
++    const int    pf   = ggml_cpu_moe_one_pass_pf;
++
++#if defined(__AVX2__)
++    const ggml_vec_dot_multi_t vdm = nc >= 2 && ggml_cpu_mmid_multi ? ggml_cpu_vec_dot_multi(type) : NULL;
++#endif
++#if defined(__AVX2__) || defined(__ARM_NEON)
++    const int rows4 = type_traits_cpu[type].vec_dot_type == GGML_TYPE_Q8_0 ? ggml_cpu_fp4_rows4_mode(type, single_col) : 0;
++#else
++    UNUSED(single_col);
++#endif
++
++    for (int64_t b0 = r0; b0 < r1; b0 += 16) {
++        const int64_t b1 = MIN(b0 + 16, r1);
++#if defined(__AVX2__)
++        if (vdm != NULL && !rows4) {
++            for (int64_t r = b0; r < b1; ++r) {
++                if (pf > 0 && r + pf < r1) {
++                    for (size_t o = 0; o < nb1; o += 64) {
++                        _mm_prefetch(base + (r + pf)*nb1 + o, _MM_HINT_T0);
++                    }
++                }
++                float tmp[8];
++                vdm(n, tmp, base + r*nb1, cols, nc);
++                for (int c = 0; c < nc; ++c) {
++                    out[c][r - out_r0] = tmp[c];
++                }
++            }
++            continue;
++        }
++#endif
++        for (int c = 0; c < nc; ++c) {
++            int64_t r = b0;
++#if defined(__AVX2__) || defined(__ARM_NEON)
++            for (; rows4 && r + 3 < b1; r += 4) {
++                ggml_cpu_fp4_rows4_dot(rows4, type, n, &out[c][r - out_r0], base + r*nb1, nb1, cols[c]);
++            }
++#endif
++            for (; r < b1; ++r) {
++                if (pf > 0 && c == 0 && r + pf < r1) {
++                    const char * p = base + (r + pf)*nb1;
++                    for (size_t o = 0; o < nb1; o += 64) {
++#if defined(__x86_64__) || defined(_M_X64)
++                        _mm_prefetch(p + o, _MM_HINT_T0);
++#elif defined(__GNUC__)
++                        __builtin_prefetch(p + o);
++#endif
++                    }
++                }
++                vec_dot(n, &out[c][r - out_r0], 0, base + r*nb1, 0, cols[c], 0, 1);
++            }
++        }
++    }
++
++    if (scale) {
++        const bool per_ch_exp = scale->ne[0] == w->ne[1] && scale->ne[1] == w->ne[2];
++        const bool per_expert = !per_ch_exp && ggml_nelements(scale) == w->ne[2];
++        const char * sd = (const char *) scale->data + (per_ch_exp ? expert*scale->nb[1] : per_expert ? expert*scale->nb[0] : 0);
++        for (int c = 0; c < nc; ++c) {
++            for (int64_t r = r0; r < r1; ++r) {
++                out[c][r - out_r0] *= *(const float *) (sd + (per_ch_exp ? r*scale->nb[0] : 0));
++            }
++        }
++    }
++}
++
++static int ggml_moe1_next(const struct ggml_cgraph * cgraph, int i) {
++    for (++i; i < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[i]->op); ++i) {}
++    return i < cgraph->n_nodes && (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) ? i : -1;
++}
++
++static bool ggml_moe1_mmid_ok(const struct ggml_tensor * t) {
++    const struct ggml_tensor * w = t->src[0];
++    const struct ggml_tensor * s = t->src[3];
++    return t->op == GGML_OP_MUL_MAT_ID && t->type == GGML_TYPE_F32 && t->src[4] == NULL && w->extra == NULL && w->ne[3] == 1 &&
++        t->src[1]->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && t->nb[0] == sizeof(float) &&
++        type_traits_cpu[w->type].vec_dot != NULL && (s == NULL || s->type == GGML_TYPE_F32);
++}
++
++// returns the number of nodes after node_n that are done too, 0 if the separate ops have to run
++static int ggml_cpu_moe_one_pass(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, int * n_jobs) {
++    if (params->use_ref || ggml_is_numa()) {
++        return 0;
++    }
++    struct ggml_tensor * m0 = cgraph->nodes[node_n];
++    const struct ggml_tensor * ids = m0->src[2];
++    const int64_t n_ids   = ids->ne[0];
++    const int64_t n_tok   = ids->ne[1];
++    const int64_t n_pairs = n_ids*n_tok;
++    if (n_tok > GGML_MOE1_MAX_TOK || n_pairs > GGML_MOE1_MAX_PAIRS || ids->ne[2] != 1 || !ggml_moe1_mmid_ok(m0) || m0->src[1]->ne[1] != 1) {
++        return 0;
++    }
++
++    // the chain
++    const int i1 = ggml_moe1_next(cgraph, node_n);
++    if (i1 < 0) {
++        return 0;
++    }
++    struct ggml_tensor * m1 = cgraph->nodes[i1]->op == GGML_OP_MUL_MAT_ID ? cgraph->nodes[i1] : NULL;
++    const int ig = m1 ? ggml_moe1_next(cgraph, i1) : i1;
++    const int id = ig < 0 ? -1 : ggml_moe1_next(cgraph, ig);
++    if (id < 0) {
++        return 0;
++    }
++    struct ggml_tensor * glu  = cgraph->nodes[ig];
++    struct ggml_tensor * down = cgraph->nodes[id];
++    if (glu->op != GGML_OP_GLU || glu->type != GGML_TYPE_F32 || glu->src[0] == NULL || glu->src[1] == NULL ||
++            !ggml_moe1_mmid_ok(down) || down->src[1] != glu || down->src[2] != ids || !ggml_node_has_n_uses(cgraph, ig, 1)) {
++        return 0;
++    }
++    const enum ggml_glu_op glu_op = ggml_get_glu_op(glu);
++    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU && glu_op != GGML_GLU_OP_REGLU && glu_op != GGML_GLU_OP_GEGLU_QUICK) {
++        return 0;
++    }
++
++    const int64_t n_ff = glu->ne[0];
++    const struct ggml_tensor * w[2];  // of the gate and of the up rows
++    const struct ggml_tensor * sc[2];
++    int64_t row0[2];                  // the first row of the part in w
++    if (m1) {
++        if (!ggml_moe1_mmid_ok(m1) || m1->src[1] != m0->src[1] || m1->src[2] != ids || m0->ne[0] != n_ff || m1->ne[0] != n_ff ||
++                type_traits_cpu[m0->src[0]->type].vec_dot_type != type_traits_cpu[m1->src[0]->type].vec_dot_type ||
++                !ggml_node_has_n_uses(cgraph, node_n, 1) || !ggml_node_has_n_uses(cgraph, i1, 1)) {
++            return 0;
++        }
++        const struct ggml_tensor * gate = glu->src[0] == m0 && glu->src[1] == m1 ? m0 : glu->src[0] == m1 && glu->src[1] == m0 ? m1 : NULL;
++        if (gate == NULL) {
++            return 0;
++        }
++        const struct ggml_tensor * up = gate == m0 ? m1 : m0;
++        w[0] = gate->src[0]; sc[0] = gate->src[3]; row0[0] = 0;
++        w[1] = up->src[0];   sc[1] = up->src[3];   row0[1] = 0;
++        for (int i = node_n + 1; i < i1; ++i) {
++            if (cgraph->nodes[i]->view_src == m0 || cgraph->nodes[i]->view_src == m1) {
++                return 0;
++            }
++        }
++    } else {
++        // the two halves are views of the merged result, and nothing else reads it
++        if (m0->ne[0] != 2*n_ff || (m0->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_n) != 2) {
++            return 0;
++        }
++        for (int k = 0; k < 2; ++k) {
++            const struct ggml_tensor * v = glu->src[k];
++            if (v->op != GGML_OP_VIEW || v->view_src != m0 || (v->flags & GGML_TENSOR_FLAG_OUTPUT) || v->ne[0] != n_ff || v->ne[1] != n_ids || v->ne[2] != n_tok ||
++                    v->nb[1] != m0->nb[1] || v->nb[2] != m0->nb[2] || (v->view_offs != 0 && v->view_offs != n_ff*sizeof(float))) {
++                return 0;
++            }
++            w[k] = m0->src[0]; sc[k] = m0->src[3]; row0[k] = v->view_offs/sizeof(float);
++        }
++        for (int i = node_n + 1; i < ig; ++i) {
++            if (cgraph->nodes[i] != glu->src[0] && cgraph->nodes[i] != glu->src[1]) {
++                return 0;
++            }
++            if (ggml_node_get_use_count(cgraph, i) != 1) {
++                return 0;
++            }
++        }
++    }
++    const struct ggml_tensor * x  = m0->src[1];
++    const struct ggml_tensor * wd = down->src[0];
++    const enum ggml_type vt_x = type_traits_cpu[w[0]->type].vec_dot_type;
++    const enum ggml_type vt_d = type_traits_cpu[wd->type].vec_dot_type;
++    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || glu->ne[1] != n_ids || glu->ne[2] != n_tok || x->ne[2] != n_tok || wd->ne[0] != n_ff ||
++            (vt_x != GGML_TYPE_F32 && !type_traits_cpu[vt_x].from_float) || (vt_d != GGML_TYPE_F32 && !type_traits_cpu[vt_d].from_float)) {
++        return 0;
++    }
++
++    const size_t row_x  = GGML_PAD(ggml_row_size(vt_x, x->ne[0]), 64);
++    const size_t row_ff = GGML_PAD(n_ff*sizeof(float), 64);
++    const size_t row_d  = GGML_PAD(ggml_row_size(vt_d, n_ff), 64);
++    if (params->wsize < 64 + n_tok*row_x + n_pairs*(3*row_ff + row_d)) {
++        return 0;
++    }
++
++    // the experts, in the order in which they appear; the same on every thread
++    struct ggml_moe1_group grp[GGML_MOE1_MAX_PAIRS];
++    int16_t dead[GGML_MOE1_MAX_PAIRS];
++    int n_grp  = 0;
++    int n_dead = 0;
++    for (int64_t t = 0; t < n_tok; ++t) {
++        for (int64_t s = 0; s < n_ids; ++s) {
++            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + s*ids->nb[0]);
++            const int16_t pair = (int16_t) (t*n_ids + s);
++            if (e < 0) {
++                dead[n_dead++] = pair;
++                continue;
++            }
++            if (e >= wd->ne[2]) {
++                return 0; // the ops report it
++            }
++            int g = 0;
++            while (g < n_grp && grp[g].expert != e) {
++                ++g;
++            }
++            if (g == n_grp) {
++                grp[n_grp++] = (struct ggml_moe1_group) { e, 0, { 0 } };
++            }
++            if (grp[g].n == GGML_MOE1_MAX_TOK - 1) {
++                return 0; // 8 rows of an expert go to the tiled kernels
++            }
++            grp[g].pair[grp[g].n++] = pair;
++        }
++    }
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++    struct ggml_moe1_state * st = &params->threadpool->moe1[*n_jobs & 1];
++    if (ith == 0) {
++        memset(&params->threadpool->moe1[(*n_jobs + 1) & 1], 0, sizeof(*st)); // all threads have left the previous job
++        if (ggml_cpu_moe_one_pass_mode == 2) {
++            GGML_LOG_INFO("moe-one-pass %s %s %s n_tok=%d experts=%d pairs=%d dead=%d merged=%d nth=%d\n", down->name, ggml_type_name(w[0]->type),
++                    ggml_type_name(wd->type), (int) n_tok, n_grp, (int) n_pairs - n_dead, n_dead, m1 == NULL, nth);
++        }
++    }
++    ++*n_jobs;
++
++    char * qx = (char *) GGML_PAD((uintptr_t) params->wdata, 64);
++    char * ff = qx + n_tok*row_x;          // [pair][gate, up, act]
++    char * qd = ff + n_pairs*3*row_ff;     // [pair]
++
++    if (n_grp > 0) {
++        // the input rows; every one is read before a down task writes, dst may reuse the memory of x
++        for (int t; (t = atomic_fetch_add_explicit(&st->x_claim.v, 1, memory_order_relaxed)) < n_tok; ) {
++            const float * src = (const float *) ((const char *) x->data + t*x->nb[2]);
++            if (vt_x == GGML_TYPE_F32) {
++                memcpy(qx + t*row_x, src, x->ne[0]*sizeof(float));
++            } else {
++                type_traits_cpu[vt_x].from_float(src, qx + t*row_x, x->ne[0]);
++            }
++            atomic_fetch_add_explicit(&st->x_done.v, 1, memory_order_release);
++        }
++        while (atomic_load_explicit(&st->x_done.v, memory_order_acquire) < n_tok) {
++            ggml_thread_cpu_relax();
++        }
++
++        // gate and up
++        const int n_a = (int) MAX(1, MIN((ggml_cpu_moe_one_pass_tasks*nth + n_grp - 1)/n_grp, n_ff/8));
++        for (int i; (i = atomic_fetch_add_explicit(&st->a_claim.v, 1, memory_order_relaxed)) < n_a*n_grp; ) {
++            const int g = i/n_a;
++            const struct ggml_moe1_group * gr = &grp[g];
++            const int64_t r0 = n_ff*(i%n_a    )/n_a;
++            const int64_t r1 = n_ff*(i%n_a + 1)/n_a;
++            const void * cols[GGML_MOE1_MAX_TOK];
++            float      * out [GGML_MOE1_MAX_TOK];
++            for (int k = 0; k < 2; ++k) {
++                for (int c = 0; c < gr->n; ++c) {
++                    cols[c] = qx + gr->pair[c]/n_ids*row_x;
++                    out [c] = (float *) (ff + (gr->pair[c]*3 + k)*row_ff);
++                }
++                ggml_moe1_rows(w[k], gr->expert, row0[k] + r0, row0[k] + r1, cols, gr->n, out, row0[k], sc[k], n_tok == 1);
++            }
++            if (atomic_fetch_add_explicit(&st->a_done[g].v, 1, memory_order_acq_rel) == n_a - 1) {
++                for (int c = 0; c < gr->n; ++c) {
++                    char  * p   = ff + gr->pair[c]*3*row_ff;
++                    float * act = (float *) (p + 2*row_ff);
++                    switch (glu_op) {
++                        case GGML_GLU_OP_SWIGLU: ggml_vec_swiglu_f32     ((int) n_ff, act, (const float *) p, (const float *) (p + row_ff)); break;
++                        case GGML_GLU_OP_GEGLU:  ggml_vec_geglu_f32      ((int) n_ff, act, (const float *) p, (const float *) (p + row_ff)); break;
++                        case GGML_GLU_OP_REGLU:  ggml_vec_reglu_f32      ((int) n_ff, act, (const float *) p, (const float *) (p + row_ff)); break;
++                        default:                 ggml_vec_geglu_quick_f32((int) n_ff, act, (const float *) p, (const float *) (p + row_ff)); break;
++                    }
++                    if (vt_d != GGML_TYPE_F32) {
++                        type_traits_cpu[vt_d].from_float(act, qd + gr->pair[c]*row_d, n_ff);
++                    }
++                }
++                atomic_store_explicit(&st->ready[g].v, 1, memory_order_release);
++            }
++        }
++    }
++
++    // down, then the zeros of the slots without an expert
++    const int64_t n_out = wd->ne[1];
++    const int n_c = n_grp == 0 ? 0 : (int) MAX(1, MIN((ggml_cpu_moe_one_pass_tasks*nth + n_grp - 1)/n_grp, n_out/16));
++    for (int i; (i = atomic_fetch_add_explicit(&st->c_claim.v, 1, memory_order_relaxed)) < n_c*n_grp + n_dead; ) {
++        if (i >= n_c*n_grp) {
++            const int pair = dead[i - n_c*n_grp];
++            memset((char *) down->data + pair%n_ids*down->nb[1] + pair/n_ids*down->nb[2], 0, n_out*sizeof(float));
++            continue;
++        }
++        const int g = i/n_c;
++        const struct ggml_moe1_group * gr = &grp[g];
++        while (!atomic_load_explicit(&st->ready[g].v, memory_order_acquire)) {
++            ggml_thread_cpu_relax();
++        }
++        const int64_t r0 = n_out*(i%n_c    )/n_c;
++        const int64_t r1 = n_out*(i%n_c + 1)/n_c;
++        const void * cols[GGML_MOE1_MAX_TOK];
++        float      * out [GGML_MOE1_MAX_TOK];
++        for (int c = 0; c < gr->n; ++c) {
++            const int pair = gr->pair[c];
++            cols[c] = vt_d == GGML_TYPE_F32 ? ff + (pair*3 + 2)*row_ff : qd + pair*row_d;
++            out [c] = (float *) ((char *) down->data + pair%n_ids*down->nb[1] + pair/n_ids*down->nb[2]);
++        }
++        ggml_moe1_rows(wd, gr->expert, r0, r1, cols, gr->n, out, 0, down->src[3], n_tok == 1);
++    }
++
++    return id - node_n;
++}
++
++// profile build only
++struct prof_ent { char key[128]; int64_t us; int64_t n; };
++static struct prof_ent prof_tab[1024];
++static int prof_n = 0;
++static int prof_on = -1;
++static void prof_dump(void) {
++    for (int i = 0; i < prof_n; ++i) {
++        fprintf(stderr, "PROF %s us=%lld n=%lld\n", prof_tab[i].key, (long long) prof_tab[i].us, (long long) prof_tab[i].n);
++    }
++}
++static void prof_add(const struct ggml_tensor * t, int n_fused, int64_t us, int wide) {
++    char key[128];
++    const struct ggml_tensor * w = t->src[0];
++    const bool mm = t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID;
++    snprintf(key, sizeof(key), "%s phase=%s type=%s part=%s fused=%d", ggml_op_name(t->op), wide == 1 ? "decode" : wide <= 8 ? "verify" : "prompt", mm ? ggml_type_name(w->type) : "-",
++        !mm ? "-" : strstr(w->name, "down_exps") ? "down_exps" : strstr(w->name, "_exps") ? "gateup_exps" : strstr(w->name, "output") ? "output" : "dense", n_fused);
++    int i = 0;
++    while (i < prof_n && strcmp(prof_tab[i].key, key) != 0) { ++i; }
++    if (i == prof_n) {
++        if (prof_n == 1024) { return; }
++        strcpy(prof_tab[prof_n++].key, key);
++        prof_tab[i].us = prof_tab[i].n = 0;
++    }
++    prof_tab[i].us += us;
++    prof_tab[i].n  += 1;
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3792,6 +4227,18 @@
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    int prof_wide = 1;
++    if (state->ith == 0) {
++        if (prof_on < 0) { prof_on = getenv("GGML_CPU_PROF") != NULL; if (prof_on) { atexit(prof_dump); } }
++        if (prof_on) {
++            for (int i = 0; i < cgraph->n_nodes; ++i) {
++                const struct ggml_tensor * t = cgraph->nodes[i];
++                if (t->op == GGML_OP_MUL_MAT_ID) { prof_wide = (int) t->src[2]->ne[1]; break; }
++            }
++        }
++    }
++    int n_one_pass = 0; // expert jobs of this graph so far, the same on every thread
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3804,9 +4251,13 @@
+             continue;
+         }
+ 
++        const int64_t prof_t0 = state->ith == 0 && prof_on ? ggml_time_us() : 0;
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
++        int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
++        if (n_fused == 0 && node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_moe_one_pass_mode != 0) {
++            n_fused = ggml_cpu_moe_one_pass(cgraph, node_n, &params, &n_one_pass);
++        }
+         if (n_fused > 0) {
+             node_n += n_fused;
+         } else {
+@@ -3822,6 +4273,9 @@
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (state->ith == 0 && prof_on) {
++            prof_add(node, n_fused, ggml_time_us() - prof_t0, prof_wide);
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+@@ -4082,6 +4536,10 @@
+         threadpool->ec               = GGML_STATUS_SUCCESS;
+     }
+ 
++    if (ggml_cpu_moe_one_pass_mode != 0) {
++        memset(threadpool->moe1, 0, sizeof(threadpool->moe1)); // no worker reads them between graphs
++    }
++
+ #ifdef GGML_USE_OPENMP
+     if (n_threads > 1) {
+         #pragma omp parallel num_threads(n_threads)
+@@ -4625,6 +5083,18 @@
+             const char * env = getenv("GGML_CPU_MMID_MULTI");
+             ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
+         }
++        {
++            const char * env = getenv("GGML_CPU_MMID_ROWS");
++            ggml_cpu_mmid_rows = env != NULL ? atoi(env) : 0;
++        }
++        {
++            const char * env = getenv("GGML_CPU_MOE_ONE_PASS");
++            ggml_cpu_moe_one_pass_mode = env == NULL ? 0 : strcmp(env, "trace") == 0 ? 2 : atoi(env) != 0;
++            env = getenv("GGML_CPU_MOE_ONE_PASS_PF");
++            ggml_cpu_moe_one_pass_pf = env != NULL ? MAX(0, MIN(64, atoi(env))) : 0;
++            env = getenv("GGML_CPU_MOE_ONE_PASS_TASKS");
++            ggml_cpu_moe_one_pass_tasks = env != NULL ? MAX(1, MIN(16, atoi(env))) : 3;
++        }
+ 
+         {
+             const char * env = getenv("GGML_CPU_MMID_LOCAL_WIDE");
+
+--- a/ggml/src/ggml-cpu/quants.h
++++ a/ggml/src/ggml-cpu/quants.h
+@@ -61,6 +61,12 @@
+ typedef void (*ggml_vec_dot_multi_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
+ #if defined(__AVX2__)
+ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type);
++
++// GGML_CPU_MMID_ROWS (x86 AVX2 and newer): rows of q8_0 or q5_1 weights x up to 8 inputs of their vec_dot_type, bit-identical to vec_dot
++// prep: turn nb blocks of an input into the form that ggml_cpu_rows_dot reads (in place) and write scale, sum (q5_1) of each to d
++void ggml_cpu_rows_prep(enum ggml_type type, void * y, float * d, int64_t nb);
++// out[c][r] = row r of x (bx bytes apart) . input c
++void ggml_cpu_rows_dot(enum ggml_type type, int nb, int nrows, const void * x, size_t bx, const void * const * y, const float * const * d, int nc, float * const * out);
+ #endif
+ 
+ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+
+--- a/tests/test-cpu-moe-one-pass.cpp
++++ a/tests/test-cpu-moe-one-pass.cpp
+@@ -0,0 +1,203 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// GGML_CPU_MOE_ONE_PASS and GGML_CPU_MMID_ROWS against the separate ops, bit for bit. Both switches are set by CMake.
++// One pass: the same expert job twice, the second time with its gate result marked as an output, which keeps the ops separate.
++// q8_0 and q5_1 rows: MUL_MAT_ID against one vec_dot per value.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <random>
++#include <utility>
++#include <vector>
++
++static std::mt19937 rng(7);
++static int n_engaged = 0;
++
++static void log_cb(ggml_log_level, const char * text, void *) {
++    n_engaged += strncmp(text, "moe-one-pass", 12) == 0;
++}
++
++// random rows; for the quantized types 61 of them are quantized once and repeated, 61 so that the experts differ
++static void fill(ggml_tensor * t) {
++    std::normal_distribution<float> nd(0.0f, 0.1f);
++    if (t->type == GGML_TYPE_F32) {
++        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
++            ((float *) t->data)[i] = nd(rng);
++        }
++        return;
++    }
++    static std::map<std::pair<int, int64_t>, std::vector<uint8_t>> cache;
++    const int64_t n_row = 61;
++    std::vector<uint8_t> & rows = cache[{ t->type, t->ne[0] }];
++    if (rows.empty()) {
++        std::vector<float> f(n_row*t->ne[0]);
++        for (float & v : f) {
++            v = nd(rng);
++        }
++        std::vector<float> im(t->ne[0], 1.0f);
++        rows.resize(n_row*t->nb[1]);
++        ggml_quantize_init(t->type);
++        ggml_quantize_chunk(t->type, f.data(), rows.data(), 0, n_row, t->ne[0], im.data());
++    }
++    for (int64_t r = 0; r < ggml_nrows(t); ++r) {
++        memcpy((char *) t->data + r*t->nb[1], rows.data() + (r % n_row)*t->nb[1], t->nb[1]);
++    }
++}
++
++struct job {
++    ggml_type gu, down;
++    int64_t k, ff, n_tok;
++    int live;      // slots with an expert per token, the others are -1
++    bool merged, scale;
++    int glu;
++    int threads;
++};
++
++static bool test_job(ggml_backend_t be, const job & j) {
++    const int64_t n_expert = 6, n_used = 4;
++    ggml_context * ctx = ggml_init({ 64*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
++    ggml_tensor * g = ggml_new_tensor_3d(ctx, j.gu, j.k, j.merged ? 2*j.ff : j.ff, n_expert);
++    ggml_tensor * u = ggml_new_tensor_3d(ctx, j.gu, j.k, j.ff, n_expert);
++    ggml_tensor * d = ggml_new_tensor_3d(ctx, j.down, j.ff, j.k, n_expert);
++    ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, j.k, 1, j.n_tok);
++    ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
++    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, j.n_tok);
++    ggml_tensor * out[2];
++    ggml_cgraph * gf[2];
++    for (int i = 0; i < 2; ++i) {
++        const auto mm = [&](ggml_tensor * w, ggml_tensor * in) {
++            return j.scale ? ggml_mul_mat_id_ext(ctx, w, in, ids, s, nullptr) : ggml_mul_mat_id(ctx, w, in, ids);
++        };
++        ggml_tensor * a = mm(g, x);
++        if (i == 1) {
++            ggml_set_output(a);
++        }
++        ggml_tensor * b;
++        if (j.merged) {
++            ggml_tensor * m = a;
++            a = ggml_view_3d(ctx, m, j.ff, n_used, j.n_tok, m->nb[1], m->nb[2], 0);
++            b = ggml_view_3d(ctx, m, j.ff, n_used, j.n_tok, m->nb[1], m->nb[2], j.ff*sizeof(float));
++        } else {
++            b = mm(u, x);
++        }
++        ggml_tensor * act = j.glu == 0 ? ggml_swiglu_split(ctx, a, b) : j.glu == 1 ? ggml_geglu_split(ctx, a, b) : ggml_reglu_split(ctx, a, b);
++        out[i] = mm(d, act);
++        gf[i]  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf[i], out[i]);
++    }
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
++    for (ggml_tensor * t : { g, u, d, x }) {
++        fill(t);
++    }
++    for (int64_t e = 0; e < n_expert; ++e) {
++        ((float *) s->data)[e] = j.scale ? 0.5f + 0.13f*e : 1.0f;
++    }
++    for (int64_t t = 0; t < j.n_tok; ++t) {
++        for (int64_t i = 0; i < n_used; ++i) {
++            // the experts of the tokens overlap, the dead slots move
++            const bool on = (i + t) % n_used < j.live;
++            ((int32_t *) ids->data)[t*n_used + i] = on ? (int32_t) ((i + 2*(t % 2)) % n_expert) : -1;
++        }
++    }
++    ggml_backend_cpu_set_n_threads(be, j.threads);
++    const int before = n_engaged;
++    ggml_backend_graph_compute(be, gf[0]);
++    const int engaged = n_engaged - before;
++    ggml_backend_graph_compute(be, gf[1]);
++    const int engaged_ref = n_engaged - before - engaged;
++    const bool same = memcmp(out[0]->data, out[1]->data, ggml_nbytes(out[0])) == 0;
++    const bool ok = same && engaged == 1 && engaged_ref == 0;
++    if (!ok) {
++        printf("FAIL one pass %s %s k=%d ff=%d tok=%d live=%d merged=%d scale=%d glu=%d threads=%d: same=%d engaged=%d/%d\n", ggml_type_name(j.gu), ggml_type_name(j.down),
++                (int) j.k, (int) j.ff, (int) j.n_tok, j.live, j.merged, j.scale, j.glu, j.threads, same, engaged, engaged_ref);
++    }
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return ok;
++}
++
++static bool test_rows(ggml_backend_t be, ggml_type type, int64_t k, int64_t m, int64_t n_tok, bool per_slot, int threads) {
++    const int64_t n_expert = 5, n_used = 3;
++    ggml_context * ctx = ggml_init({ 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
++    ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, k, m, n_expert);
++    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, per_slot ? n_used : 1, n_tok);
++    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
++    ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
++    ggml_cgraph * gf  = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
++    fill(w);
++    fill(x);
++    if (type == GGML_TYPE_Q8_0) {
++        memset((char *) w->data + 2, 0x81, 32); // the largest codes, where a 16-bit sum would saturate
++    }
++    ((float *) x->data)[0] = 100.0f;
++    for (int64_t i = 0; i < n_used*n_tok; ++i) {
++        ((int32_t *) ids->data)[i] = (int32_t) (rng() % n_expert);
++    }
++    ggml_backend_cpu_set_n_threads(be, threads);
++    ggml_backend_graph_compute(be, gf);
++
++    const ggml_type_traits_cpu * tr = ggml_get_type_traits_cpu(type);
++    std::vector<uint8_t> qx(ggml_row_size(tr->vec_dot_type, k));
++    bool ok = true;
++    for (int64_t t = 0; t < n_tok; ++t) {
++        for (int64_t i = 0; i < n_used; ++i) {
++            ggml_get_type_traits_cpu(tr->vec_dot_type)->from_float((const float *) ((const char *) x->data + (per_slot ? i : 0)*x->nb[1] + t*x->nb[2]), qx.data(), k);
++            const char * we = (const char *) w->data + ((const int32_t *) ids->data)[t*n_used + i]*w->nb[2];
++            for (int64_t r = 0; r < m; ++r) {
++                float ref;
++                tr->vec_dot((int) k, &ref, 0, we + r*w->nb[1], 0, qx.data(), 0, 1);
++                ok = ok && memcmp(&ref, (const char *) out->data + r*4 + i*out->nb[1] + t*out->nb[2], 4) == 0;
++            }
++        }
++    }
++    if (!ok) {
++        printf("FAIL %s rows k=%d m=%d tok=%d per_slot=%d threads=%d\n", ggml_type_name(type), (int) k, (int) m, (int) n_tok, per_slot, threads);
++    }
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return ok;
++}
++
++int main() {
++    ggml_backend_t be = ggml_backend_cpu_init();
++    ggml_log_set(log_cb, nullptr);
++    int n = 0, bad = 0;
++    const ggml_type types[][2] = {
++        { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K }, { GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0 }, { GGML_TYPE_MXFP4, GGML_TYPE_MXFP4 },
++        { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_1 }, { GGML_TYPE_F32, GGML_TYPE_F32 },
++    };
++    for (const auto & t : types) {
++        for (const int64_t n_tok : { 1, 2, 5 }) {
++            for (const int live : { 0, 1, 4 }) {
++                for (const int mode : { 0, 1, 2, 3 }) {
++                    for (const int threads : { 1, 3 }) {
++                        bad += !test_job(be, { t[0], t[1], 512, 256, n_tok, live, (mode & 1) != 0, (mode & 2) != 0, (mode + live) % 3, threads });
++                        ++n;
++                    }
++                }
++            }
++        }
++    }
++    for (const int64_t k : { 32, 256, 544 }) {
++        for (const int64_t m : { 1, 7, 64 }) {
++            for (const int64_t n_tok : { 1, 3, 9, 40 }) {
++                for (const int threads : { 1, 3 }) {
++                    for (const ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_1 }) {
++                        bad += !test_rows(be, type, k, m, n_tok, n_tok == 3, threads);
++                        ++n;
++                    }
++                }
++            }
++        }
++    }
++    ggml_backend_free(be);
++    printf("%d of %d cases passed\n", n - bad, n);
++    return bad == 0 ? 0 : 1;
++}
