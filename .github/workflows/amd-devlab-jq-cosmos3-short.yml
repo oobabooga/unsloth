@@ -1,0 +1,122 @@
+name: "AMD DevLab gfx1151: Cosmos3 Edge default / Nano bf16 resident / Restyle 33f, Unsloth Studio main 532883e"
+
+# Unsloth Studio from unslothai/unsloth main 532883ef0e6e639450681795605b7a1bf95a1e74, driven over its HTTP API. Public inputs only
+# (anonymous git + HF), no token or secret; the per-run Studio password is masked. Rows, one run each:
+#   1 nvidia/Cosmos3-Edge, default load (the Video picker's body), one T2V 832x480x53, then a screenshot of /video
+#   2 nvidia/Cosmos3-Nano, memory_mode=fast (resident, no offload), one T2V 832x480x53
+#   3 Restyle: /video/restyle/status (which weights setup picks, or its refusal), setup, one 33-frame 832x480 restyle with
+#     sd-server verbose (LOG_LEVEL=DEBUG) and per-latent-frame time from /video/restyle/progress
+# A load error or refusal is the row's answer: recorded verbatim, then the next row.
+
+on:
+  push:
+    branches: [amd-devlab-jq-cosmos3-short]
+
+permissions:
+  contents: read
+
+jobs:
+  cosmos3:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 330
+    env:
+      SRC_REPO: https://github.com/unslothai/unsloth.git
+      SRC_SHA: 532883ef0e6e639450681795605b7a1bf95a1e74
+      PORT: "18741"
+    steps:
+      - name: Hardware
+        shell: bash {0}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          {
+          echo "runner ${RUNNER_NAME:-?}"; uname -a; hostname; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h; df -h "$RUNNER_TEMP" | tail -1
+          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
+          lspci -nn | grep -iE 'vga|display' || true
+          grep -h gfx_target_version /sys/class/kfd/kfd/topology/nodes/*/properties
+          for c in /sys/class/drm/card*/device; do [ -e $c/mem_info_gtt_total ] && echo "$c vram_total=$(( $(cat $c/mem_info_vram_total) >> 20 ))MiB gtt_total=$(( $(cat $c/mem_info_gtt_total) >> 20 ))MiB"; done
+          ls -l /dev/kfd /dev/dri/renderD* 2>&1
+          echo "system ROCm: $(cat /opt/rocm/.info/version 2>/dev/null || /opt/rocm/bin/hipconfig --version 2>/dev/null || ls -d /opt/rocm* 2>/dev/null || echo none)"
+          cat /sys/module/amdgpu/version 2>/dev/null; modinfo -F version amdgpu 2>/dev/null
+          vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName|driverInfo|apiVersion|conformanceVersion' | head -10 || echo "no vulkaninfo"
+          env | grep -E '^(HSA_|HIP_|ROCR_|HF_ENDPOINT)' || true
+          } 2>&1 | tee "$GITHUB_WORKSPACE/out/00-hardware.txt"
+          [ -e /dev/kfd ] && grep -qh 'gfx_target_version 110501' /sys/class/kfd/kfd/topology/nodes/*/properties || { echo "GATE FAILED: no gfx1151 via KFD"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Install Unsloth Studio from main
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/cosmos3-$GITHUB_RUN_ID"
+          mkdir -p "$W/tmp" "$W/hf" "$W/uv" "$W/cmd" "$W/pw"
+          { echo "W=$W"; echo "TMPDIR=$W/tmp"; echo "HF_HOME=$W/hf"; echo "HF_HUB_CACHE=$W/hf/hub"; echo "UV_CACHE_DIR=$W/uv"; echo "CMDLINE_DIR=$W/cmd"; echo "UNSLOTH_STUDIO_HOME=$W/studio"; } >> "$GITHUB_ENV"
+          export TMPDIR="$W/tmp" HF_HOME="$W/hf" UV_CACHE_DIR="$W/uv"
+          git clone -q --filter=blob:none "$SRC_REPO" "$W/src"
+          git -C "$W/src" checkout -q "$SRC_SHA"
+          git -C "$W/src" log -1 --format='unsloth %H %ci %s' | tee "$GITHUB_WORKSPACE/out/01-versions.txt"
+          t0=$(date +%s)
+          ( cd "$W/src" && UNSLOTH_STUDIO_HOME="$W/studio" UNSLOTH_SKIP_AUTOSTART=1 bash install.sh --local --no-rollback > "$W/install.log" 2>&1 ) || { tail -150 "$W/install.log"; exit 1; }
+          echo "install.sh $(( $(date +%s) - t0 ))s" | tee -a "$GITHUB_WORKSPACE/out/01-versions.txt"
+          PY=$(find "$W/studio" -maxdepth 4 -path '*/bin/python' | head -1)
+          "$PY" -c "import torch, diffusers; print('torch', torch.__version__, 'hip', torch.version.hip, 'dev', torch.cuda.get_device_name(0) if torch.cuda.is_available() else None, 'diffusers', diffusers.__version__)" | tee -a "$GITHUB_WORKSPACE/out/01-versions.txt"
+          P="DevLab-$GITHUB_RUN_ID-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          echo "::add-mask::$P"; printf '%s' "$P" > "$W/pw/pw"
+          # Playwright for the one screenshot, ready before the rows so row 1 can shoot with Edge still loaded.
+          ( python3 -m venv "$W/pw-venv" && "$W/pw-venv/bin/pip" install -q playwright && PLAYWRIGHT_BROWSERS_PATH="$W/ms-playwright" "$W/pw-venv/bin/python" -m playwright install chromium > "$W/playwright-install.log" 2>&1 ) || echo "playwright setup failed (screenshot will be skipped)"
+
+      - name: Rows 1-3 through Unsloth Studio
+        timeout-minutes: 270
+        shell: bash {0}
+        run: |
+          O="$GITHUB_WORKSPACE/out"
+          PY=$(find "$UNSLOTH_STUDIO_HOME" -maxdepth 4 -path '*/bin/python' | head -1); echo "studio python $PY"
+          echo idle > "$W/label"
+          python3 ci/memsample.py "$O/mem.csv" "$W/label" & MS=$!
+          sleep 3
+          D="$GITHUB_WORKSPACE/ci"
+          cd "$W/src/studio/backend"
+          # DEBUG + zeroed dedup: the full sd-server argv and its (already -v) stdout land in the server log.
+          export LOG_LEVEL=DEBUG UNSLOTH_STUDIO_ACCESS_LOG_DEDUP_MS=0 UNSLOTH_STUDIO_ACCESS_LOG_POLL_DEDUP_MS=0 PYTHONUNBUFFERED=1
+          setsid "$PY" run.py --port "$PORT" --password "$(cat "$W/pw/pw")" > "$O/studio-server.log" 2>&1 < /dev/null &
+          SPID=$!
+          PW="$(cat "$W/pw/pw")" timeout -k 10 15600 "$PY" "$D/drive.py" "$PORT" "$O" "$W"; echo "driver rc=$?"
+          {
+          echo "--- sd.cpp"; for b in $(find "$UNSLOTH_STUDIO_HOME" "$HOME/.unsloth" -type f \( -name sd-cli -o -name sd-server \) 2>/dev/null); do echo "$b"; "$b" --version 2>&1 | head -3; done
+          find "$UNSLOTH_STUDIO_HOME" -maxdepth 5 -iname '*sd*cpp*.json' -size -64k 2>/dev/null | while read j; do echo "$j"; head -c 1500 "$j"; echo; done
+          } > "$O/02-native-builds.txt" 2>&1
+          cat "$O/02-native-builds.txt"
+          cp "$CMDLINE_DIR"/sd-server-*.cmdline "$O/" 2>/dev/null
+          kill -INT -- "-$SPID" 2>/dev/null
+          for _ in $(seq 1 60); do kill -0 "$SPID" 2>/dev/null || break; sleep 1; done
+          kill -KILL -- "-$SPID" 2>/dev/null
+          pkill -TERM -f "$UNSLOTH_STUDIO_HOME" 2>/dev/null; sleep 5; pkill -KILL -f "$UNSLOTH_STUDIO_HOME" 2>/dev/null
+          echo idle > "$W/label"; sleep 2; kill $MS 2>/dev/null
+          true
+
+      - name: Summary
+        if: always()
+        shell: bash {0}
+        run: |
+          O="$GITHUB_WORKSPACE/out"
+          python3 ci/summary.py "$O" > "$O/SUMMARY.md" 2>&1; cat "$O/SUMMARY.md"
+          grep -E 'sd-server|cosmos3|offload|Traceback|ERROR|refus' "$O/studio-server.log" | grep -vE 'GET /api/inference/video/(generate|load|restyle)/?-?progress' | head -600 > "$O/studio-server-key-lines.log"
+          tail -120 "$W/install.log" > "$O/install-tail.log" 2>/dev/null
+          P=$(cat "$W/pw/pw" 2>/dev/null); [ -n "$P" ] && grep -rlF "$P" "$O" 2>/dev/null | xargs -r sed -i "s|$P|REDACTED|g"
+          gzip -f "$O/studio-server.log" 2>/dev/null; du -sh "$O"; ls -la "$O"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cosmos3-short-strix
+          path: out/
+          retention-days: 7
+
+      - name: Clean up
+        if: always()
+        shell: bash {0}
+        run: |
+          pkill -INT -f "$W/" 2>/dev/null; sleep 10
+          pkill -KILL -f "$W/" 2>/dev/null || true
+          rm -rf "$W"
