@@ -1,0 +1,274 @@
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index c5d573b6a8..57dc29f85a 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -2339,6 +2339,8 @@ class ModuleListStreamer:
+         self.handles = []
+         self.streamed = 0
+         self.keeps_parameters = True
++        self.staged_uploads = False
++        self._stage: Any = None
+         self._host: dict = {}
+         self._blocks: dict = {}
+         self.left_gemm = 0
+@@ -2394,10 +2396,32 @@ class ModuleListStreamer:
+                     owner._buffers[name] = moved
+                 continue
+             # copied on the current stream, which the block's compute follows: no event to wait on
+-            moved = _to_device(host, self.device)
++            moved = self._staged_copy(host) if self.staged_uploads else None
++            if moved is None:
++                moved = _to_device(host, self.device)
+             if not _point(tensor, moved):
+                 self._to_legacy(owner, kind, name, moved)
+ 
++    def _staged_copy(self, host: Any) -> Any:
++        """``host`` on the device through one reused pinned buffer, or None for the direct copy."""
++        import torch
++
++        size = host.numel() * host.element_size()
++        if type(host) is not torch.Tensor or size < 1 << 16 or not host.is_contiguous():
++            return None
++        try:
++            if self._stage is None or self._stage.numel() < size:
++                self._stage = None
++                self._stage = _pinned_bytes(size)
++        except RuntimeError as exc:
++            logger.warning("diffusion.minimax_h3_image: encoder uploads stay direct: %s", exc)
++            self.staged_uploads = False
++            return None
++        staged = self._stage[:size].view(host.dtype).view(host.shape)
++        staged.copy_(host)
++        # blocking: the next tensor reuses the buffer
++        return staged.to(self.device, copy = True)
++
+     def _to_legacy(
+         self,
+         owner: Any,
+@@ -2458,6 +2482,11 @@ class ModuleListStreamer:
+                     self._to_legacy(owner, kind, name, host, rehome = True)
+ 
+ 
++def _pinned_bytes(size: int) -> Any:
++    import torch
++    return torch.empty(size, dtype = torch.uint8, pin_memory = True)
++
++
+ def _host_snapshot(tensor: Any) -> Any:
+     import torch
+ 
+@@ -6215,6 +6244,9 @@ def _log_te_mapped_share(encoder: Any) -> None:
+ 
+ 
+ TE_TAIL_DROP_ENV = "UNSLOTH_H3_IMAGE_TE_TAIL_DROP"
++# A direct ROCm copy out of the encoder's file mapping never completes on a host too short to cache the file: RX 9060 XT,
++# 31 GB host, no picture in 33 minutes. A host with room keeps the encoder in RAM and never gets here.
++TE_STAGED_UPLOAD_ENV = "UNSLOTH_H3_IMAGE_TE_STAGED_UPLOAD"
+ # Headroom so the kept head fits the cache: an oversized head is evicted whole.
+ TE_PAGE_KEEP_MARGIN_GB = 2.0
+ 
+@@ -7473,7 +7505,7 @@ def _place_text_encoder(
+                 child.to(device)
+         keep = te_page_keep_bytes(plan) if per_prompt else None
+         sizes = [_module_host_bytes(layer) for layer in layers] if keep is not None else ()
+-        stream_list(
++        te_streamer = stream_list(
+             pipe,
+             encoder.model.language_model,
+             layers,
+@@ -7489,9 +7521,28 @@ def _place_text_encoder(
+         if keep is not None:
+             # after the streamer's hooks, so each tail layer is back on its host views
+             install_te_page_drop(layers, keep, sizes)
++            _stage_encoder_uploads(te_streamer)
+     return encoder
+ 
+ 
++def _stage_encoder_uploads(streamer: Any) -> bool:
++    import torch
++
++    from .rocm_bf16 import is_rocm_torch
++
++    if (
++        not isinstance(streamer, ModuleListStreamer)
++        or not is_rocm_torch(torch)
++        or _env_off(TE_STAGED_UPLOAD_ENV)
++    ):
++        return False
++    streamer.staged_uploads = True
++    logger.info(
++        "diffusion.minimax_h3_image: encoder layers upload through a pinned buffer (host RAM is short)"
++    )
++    return True
++
++
+ def stage_minimax_h3_image_downloads(
+     repo_id: str = H3_IMAGE_BASE_REPO,
+     *,
+diff --git a/studio/backend/tests/test_h3_image_te_staged_upload.py b/studio/backend/tests/test_h3_image_te_staged_upload.py
+new file mode 100644
+index 0000000000..f57a89c4dd
+--- /dev/null
++++ b/studio/backend/tests/test_h3_image_te_staged_upload.py
+@@ -0,0 +1,161 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image encoder uploads on a ROCm host too short to cache the encoder: every layer goes through one reused
++pinned buffer, because a direct copy from file pages that leave the cache never completes there. CPU only."""
++
++from __future__ import annotations
++
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++if str(_BACKEND) not in sys.path:
++    sys.path.insert(0, str(_BACKEND))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("transformers")
++
++from core.inference import diffusion_minimax_h3_image as h3i  # noqa: E402
++from core.inference import diffusion_offload_prefetch as prefetch  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++
++
++def _layers(n = 3):
++    torch.manual_seed(0)
++    layers = torch.nn.ModuleList(torch.nn.Linear(256, 256, bias = True) for _ in range(n))
++    for layer in layers:
++        layer.register_buffer("codes", torch.randint(-128, 128, (256, 512), dtype = torch.int8))
++    return layers
++
++
++def _watch(monkeypatch):
++    direct, buffers = [], []
++    real = prefetch._to_device
++    monkeypatch.setattr(
++        prefetch, "_to_device", lambda src, dev: direct.append(src.numel()) or real(src, dev)
++    )
++    monkeypatch.setattr(
++        h3i,
++        "_pinned_bytes",
++        lambda size: buffers.append(size) or torch.empty(size, dtype = torch.uint8),
++    )
++    return direct, buffers
++
++
++def test_large_tensors_go_through_one_buffer_and_keep_their_values(monkeypatch):
++    layers = _layers()
++    want = [(m.weight.clone(), m.bias.clone(), m.codes.clone()) for m in layers]
++    host = [m.weight.data_ptr() for m in layers]
++    x = torch.randn(2, 256)
++    ref = x
++    for m in layers:
++        ref = m(ref)
++    streamer = h3i.ModuleListStreamer(layers, "cpu", 0)
++    streamer.staged_uploads = True
++    direct, buffers = _watch(monkeypatch)
++    seen = []
++    for m, (w, b, c) in zip(layers, want):
++        m.register_forward_hook(
++            lambda mod, a, o, w = w, b = b, c = c: seen.append(
++                torch.equal(mod.weight, w)
++                and torch.equal(mod.bias, b)
++                and torch.equal(mod.codes, c)
++            ),
++            prepend = True,
++        )
++    out = x
++    for m in layers:
++        out = m(out)
++    assert torch.equal(out, ref) and seen == [True] * 3
++    assert buffers == [256 * 512, 256 * 256 * 4] or buffers == [
++        256 * 256 * 4
++    ]  # grown at most once, then reused
++    assert set(direct) == {256}  # the small bias alone is copied directly
++    assert [m.weight.data_ptr() for m in layers] == host  # back on the host views
++
++
++def test_a_refused_pinned_buffer_falls_back_to_direct_copies(monkeypatch):
++    layers = _layers(2)
++    streamer = h3i.ModuleListStreamer(layers, "cpu", 0)
++    streamer.staged_uploads = True
++    direct, _ = _watch(monkeypatch)
++
++    def refuse(size):
++        raise RuntimeError("pin limit")
++
++    monkeypatch.setattr(h3i, "_pinned_bytes", refuse)
++    x = torch.randn(1, 256)
++    ref = x
++    for m in layers:
++        ref = torch.nn.functional.linear(ref, m.weight.clone(), m.bias.clone())
++    out = x
++    for m in layers:
++        out = m(out)
++    assert torch.equal(out, ref) and not streamer.staged_uploads and len(direct) == 6
++
++
++@pytest.mark.parametrize(
++    "rocm, env, want", [(True, None, True), (True, "0", False), (False, None, False)]
++)
++def test_rocm_alone_stages_and_the_switch_turns_it_off(monkeypatch, rocm, env, want):
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: rocm)
++    monkeypatch.delenv(h3i.TE_STAGED_UPLOAD_ENV, raising = False)
++    if env is not None:
++        monkeypatch.setenv(h3i.TE_STAGED_UPLOAD_ENV, env)
++    streamer = h3i.ModuleListStreamer(_layers(1), "cpu", 0)
++    assert streamer.staged_uploads is False
++    assert h3i._stage_encoder_uploads(streamer) is want and streamer.staged_uploads is want
++    assert h3i._stage_encoder_uploads(None) is False
++
++
++def _place(
++    monkeypatch,
++    *,
++    te_mapped,
++    room_gb = 0.0,
++):
++    """Place a two-layer encoder as the loader does: ``te_mapped`` is the plan of a host too short to keep it."""
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.delenv(h3i.TE_STAGED_UPLOAD_ENV, raising = False)
++    encoder = torch.nn.Module()
++    encoder.model = torch.nn.Module()
++    encoder.model.language_model = torch.nn.Module()
++    encoder.model.language_model.layers = _layers(2)
++    plan = types.SimpleNamespace(
++        placement = h3i.PLACE_STREAM,
++        parked = False,
++        vae_parked = False,
++        te_resident_layers = 0,
++        te_mapped = te_mapped,
++        te_kept_on_host = not te_mapped,
++        host_gb = 45.0 + room_gb,
++        host_need_gb = 45.0,
++    )
++    pipe = types.SimpleNamespace(_unsloth_h3_streamers = [])
++    monkeypatch.setattr(
++        h3i,
++        "make_list_streamer",
++        lambda owner, members, *a, **k: h3i.ModuleListStreamer(members, "cpu", 0),
++    )
++    h3i._place_text_encoder(pipe, encoder, plan, "cpu", per_prompt = te_mapped)
++    return pipe._unsloth_h3_streamers[0]
++
++
++@pytest.mark.parametrize("drop", ["1", "0"])
++def test_an_encoder_read_from_its_file_stages_with_or_without_the_page_drop(monkeypatch, drop):
++    monkeypatch.setenv(h3i.TE_TAIL_DROP_ENV, drop)
++    assert _place(monkeypatch, te_mapped = True).staged_uploads is True
++
++
++def test_a_host_that_keeps_the_encoder_in_ram_copies_as_before(monkeypatch):
++    streamer = _place(monkeypatch, te_mapped = False)
++    direct, buffers = _watch(monkeypatch)
++    x = torch.randn(1, 256)
++    for layer in streamer._blocks.values():
++        x = layer(x)
++    assert streamer.staged_uploads is False and buffers == [] and len(direct) == 6
