@@ -1,5 +1,5 @@
 diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
-index e7a1875075..8896630cdd 100644
+index e7a1875075..251f344cc9 100644
 --- a/studio/backend/core/inference/video.py
 +++ b/studio/backend/core/inference/video.py
 @@ -188,6 +188,7 @@ from .diffusion_memory import (
@@ -162,11 +162,53 @@ index e7a1875075..8896630cdd 100644
      def _video_planned_auto_denoiser_scheme(
          self,
          fam: Any,
+@@ -11522,6 +11647,24 @@ class VideoBackend:
+         te_planned, _ = video_te_quant_request(
+             fam, text_encoder_quant, base = base, speed_mode = load_kwargs.get("speed_mode")
+         )
++        # The load's own decision, so the plan stages the hosted int8 file it reads instead of the dense shards.
++        if (
++            allow_device_probe
++            and not baking_loras
++            and self._unified_auto_int8(
++                fam,
++                kind = kind,
++                base = base,
++                transformer_quant = transformer_quant,
++                speed_mode = load_kwargs.get("speed_mode"),
++                memory_mode = load_kwargs.get("memory_mode"),
++                text_encoder_quant = te_planned,
++                gpu_ordinal = load_kwargs.get("gpu_ordinal"),
++                hf_token = hf_token,
++                ltx25_dev = ltx25_dev,
++            )
++        ):
++            transformer_quant = TQ_INT8
+         # Same resolution as the load: an H3 auto pick the loader serves from a hosted checkpoint is
+         # not staged dense first (66.3 GB unopened), else the swap lands outside the plan.
+         transformer_quant = (
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index c7031fbc53..4853f0e049 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -300,8 +300,11 @@ async def video_download_plan(
+                 request.hf_token,
+                 False,
+             )
++        from core.inference.diffusion_memory import unified_oversize_scoped
++
+         plan = await asyncio.to_thread(
+-            backend.download_plan,
++            # "Load anyway" keeps the bf16 DiT, so the plan has to know about it as the load does.
++            unified_oversize_scoped(request.allow_oversized_load, backend.download_plan),
+             request.model_path,
+             gpu_ordinal = gpu_ordinal,
+             gguf_filename = request.gguf_filename,
 diff --git a/studio/backend/tests/test_video_hosted_int8_fit.py b/studio/backend/tests/test_video_hosted_int8_fit.py
-index 0cde91a5b8..84178f70bc 100644
+index 0cde91a5b8..db4025199e 100644
 --- a/studio/backend/tests/test_video_hosted_int8_fit.py
 +++ b/studio/backend/tests/test_video_hosted_int8_fit.py
-@@ -354,3 +354,127 @@ def test_windows_gfx1151_dense_is_refused_and_the_hosted_int8_dit_fits():
+@@ -354,3 +354,215 @@ def test_windows_gfx1151_dense_is_refused_and_the_hosted_int8_dit_fits():
      assert "needs about 73 GB" in unified_memory_shortfall_message(dense, family = "ltx-2.5")
      assert unified_memory_shortfall_message(dense, family = "ltx-2.5") is not None
      assert unified_memory_shortfall_message(hosted, family = "ltx-2.5") is None
@@ -294,3 +336,91 @@ index 0cde91a5b8..84178f70bc 100644
 +    monkeypatch.setattr(V.logger, "debug", lambda msg, *a: seen.append(msg))
 +    assert _planned_quant(monkeypatch) is None
 +    assert not [m for m in seen if "unified auto int8 check skipped" in m]
++
++
++# ---------------------------------------------------------------------------------------------------------------------
++# /video/download-plan stages files before the load runs, so it has to make the same choice.
++
++DENSE = "transformer/diffusion_pytorch_model-00001-of-00002.safetensors"
++_LTX_FILES = [
++    (CONVROT, 25_000_000_000),
++    ("model_index.json", 1000),
++    ("transformer/config.json", 1000),
++    ("transformer/diffusion_pytorch_model.safetensors.index.json", 1000),
++    (DENSE, 20_000_000_000),
++    ("transformer/diffusion_pytorch_model-00002-of-00002.safetensors", 20_000_000_000),
++    ("text_encoder/config.json", 1000),
++    ("text_encoder/model.safetensors", 25_000_000_000),
++    ("vae/config.json", 1000),
++    ("vae/diffusion_pytorch_model.safetensors", 2_000_000_000),
++    ("scheduler/scheduler_config.json", 1000),
++    ("tokenizer/tokenizer.json", 1000),
++]
++
++
++def _staged(monkeypatch, **request):
++    """Files the /video/download-plan route asks the frontend to download."""
++    import asyncio
++
++    from core.inference.diffusion import DiffusionBackend
++    from models.inference import VideoLoadRequest
++    from routes import inference as inference_routes
++    from routes import video as video_routes
++
++    class _Hub:
++        token = None
++
++        def model_info(self, repo, **_kwargs):
++            return types.SimpleNamespace(sha = "0" * 40, siblings = [_Sibling(*f) for f in _LTX_FILES])
++
++    async def _as_is(request, *_args, **_kwargs):
++        return request, None
++
++    async def _card(*_args, **_kwargs):
++        return 0
++
++    monkeypatch.setattr("huggingface_hub.HfApi", lambda *a, **k: _Hub())
++    monkeypatch.setattr(
++        DiffusionBackend, "_hub_file_is_cached", staticmethod(lambda *a, **k: False)
++    )
++    monkeypatch.setattr(
++        "core.inference.video_denoiser_prequant.hosted_denoiser_refused", lambda *a, **k: False
++    )
++    monkeypatch.setattr(inference_routes, "_route_nvfp4_request", _as_is)
++    monkeypatch.setattr(video_routes, "_selected_gpu_ordinal", _card)
++    monkeypatch.setattr(video_routes, "_training_is_active", lambda: False)
++    monkeypatch.setattr(V, "assert_video_precision_available", lambda *a, **k: None)
++    monkeypatch.setattr(V, "get_video_backend", V.VideoBackend)
++    plan = asyncio.run(
++        video_routes.video_download_plan(
++            VideoLoadRequest(
++                model_path = LTX[0], family_override = LTX[1], model_kind = "pipeline", **request
++            ),
++            current_subject = "u",
++        )
++    )
++    assert not plan.plan_failed
++    return {name for entry in plan.entries for name in entry.files}
++
++
++def test_the_download_plan_stages_the_hosted_int8_dit_for_auto_there(monkeypatch):
++    _unified_host(monkeypatch)
++    auto = _staged(monkeypatch)
++    assert CONVROT in auto and "transformer/config.json" in auto
++    assert not [f for f in auto if f.startswith("transformer/") and f.endswith(".safetensors")]
++    assert auto == _staged(monkeypatch, transformer_quant = "int8")
++
++
++@pytest.mark.parametrize(
++    "host, request_fields",
++    [
++        ({"free_gib": 118, "total_gib": 120}, {}),  # bf16 fits
++        ({"kind": "discrete_vram"}, {}),
++        ({}, {"transformer_quant": "off"}),
++        ({}, {"allow_oversized_load": True}),  # "Load anyway" loads bf16
++    ],
++)
++def test_the_download_plan_keeps_the_dense_dit_for_other_loads(monkeypatch, host, request_fields):
++    _unified_host(monkeypatch, **host)
++    staged = _staged(monkeypatch, **request_fields)
++    assert DENSE in staged and CONVROT not in staged

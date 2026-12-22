@@ -280,6 +280,19 @@ class StudioHttpBackend(Backend):
         # The recorded load_body never carries it.
         send = {**body, "hf_token": self._token} if self.hf_token_set else body
         if self.kind == "video":
+            # what the UI stages before it loads: which denoiser files does the download plan name for this pick?
+            try:
+                pl = self.client.video_download_plan(self.cell["model"], **send)
+                fs = [f for e in pl.get("entries") or [] for f in e.get("files") or []]
+                print("DOWNLOAD_PLAN", {"request": {k: v for k, v in body.items() if v is not None},
+                                        "required_gb": round((pl.get("required_bytes") or 0) / 1e9, 1),
+                                        "plan_failed": pl.get("plan_failed"),
+                                        "int8": [f for f in fs if "INT8" in f],
+                                        "dense_dit": [f for f in fs if f.startswith("transformer/") and
+                                                      f.endswith(".safetensors")]}, flush = True)
+            except Exception as exc:  # noqa: BLE001 -- evidence only
+                print("DOWNLOAD_PLAN failed", repr(exc)[:400], flush = True)
+            t1 = time.perf_counter()
             st = self.client.video_load(self.cell["model"], timeout = timeout, **send)
         else:
             st = self.client.images_load(self.cell["model"], timeout = timeout, **send)
