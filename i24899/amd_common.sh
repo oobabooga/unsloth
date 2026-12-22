@@ -3,7 +3,7 @@ set -u; H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); J=$AMD_CI_WORK; OUT=$J/
 U=https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38
 get() { curl -sfL --retry 5 --retry-delay 5 --retry-all-errors "$1"; }
 build_all() {
-  cd $J; mkdir -p src vk venv_i; python3 -m venv venv_i >/dev/null 2>&1; PY=$J/venv_i/bin/python; $PY -m pip install -q numpy ninja cmake 'huggingface_hub[hf_xet]' > $OUT/pip.log 2>&1 || say "pip rc $?"
+  cd $J; mkdir -p src vk venv_i; python3 -m venv venv_i >/dev/null 2>&1; PY=$J/venv_i/bin/python; $PY -m pip install -q numpy pyyaml requests tqdm ninja cmake 'huggingface_hub[hf_xet]' > $OUT/pip.log 2>&1 || say "pip rc $?"
   export PATH=$J/venv_i/bin:$PATH
   get $U/llama.cpp-source-commit-368fbb7301827e01c054f4d4613204390272a75f.tar.gz | tar xz -C src --strip-components=1 || { say "source FAIL"; exit 3; }
   get https://sdk.lunarg.com/sdk/download/latest/linux/vulkan-sdk.tar.xz | tar xJ -C vk --strip-components=1
