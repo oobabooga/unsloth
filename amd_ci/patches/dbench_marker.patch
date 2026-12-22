@@ -1,0 +1,252 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index e7a1875075..251f344cc9 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -188,6 +188,7 @@ from .diffusion_memory import (
+     raise_on_unified_memory_shortfall,
+     scoped_allow_oversized_load,
+     unified_memory_refusal_code,
++    unified_memory_shortfall_message,
+     reclaim_host_memory,
+     reclaim_offload_host_memory,
+     refine_memory_plan_for_components,
+@@ -199,6 +200,7 @@ from .diffusion_memory import (
+     request_fast_pins,
+     safetensors_prefix_mib,
+     settled_snapshot_device_memory,
++    snapshot_device_memory,
+     start_background_pins,
+     stop_background_pins,
+ )
+@@ -5491,6 +5493,88 @@ def _video_hosted_read_dit_gb(
+         return None
+ 
+ 
++# "0" restores the refusal: auto on unified memory never switches to the hosted int8 DiT.
++VIDEO_UNIFIED_AUTO_INT8_ENV = "UNSLOTH_VIDEO_UNIFIED_AUTO_INT8"
++
++
++def _video_unified_auto_int8(
++    fam: Any,
++    *,
++    target: Any,
++    kind: str,
++    base: Optional[str],
++    transformer_quant: Optional[str],
++    speed_mode: Optional[str],
++    memory_mode: Optional[str] = None,
++    text_encoder_quant: Optional[str] = None,
++    reclaimable_mib: int = 0,
++    hf_token: Optional[str] = None,
++    ltx25_dev: bool = False,
++) -> bool:
++    """Whether an auto load runs as an explicit int8 one: on unified memory the dense bf16 DiT would be refused (no
++    offload to fall back on), and the hosted int8 file, read without its dense shards, fits. Never raises."""
++    try:
++        raw = (os.environ.get(VIDEO_UNIFIED_AUTO_INT8_ENV) or "").strip().lower()
++        if raw in ("0", "off", "false", "no") or kind != "pipeline":
++            return False
++        requested = normalize_transformer_quant(
++            video_transformer_quant_request(transformer_quant, speed_mode)
++        )
++        if requested != TQ_AUTO:
++            return False
++        # None unless an explicit int8 pick here is read from, and priced at, the hosted file.
++        if (
++            _video_hosted_read_dit_gb(
++                fam,
++                target = target,
++                transformer_quant = TQ_INT8,
++                kind = kind,
++                native_hosted_planned = TQ_INT8,
++                source_dir = base,
++            )
++            is None
++        ):
++            return False
++        memory = snapshot_device_memory(target)
++        if getattr(memory, "memory_kind", None) != "unified_memory":
++            return False
++
++        def _shortfall(scheme: Optional[str]) -> Optional[str]:
++            plan = _video_seed_plan(
++                fam,
++                target = target,
++                scheme = scheme,
++                memory_mode = memory_mode,
++                text_encoder_quant = text_encoder_quant,
++                base_repo = base,
++                reclaimable_mib = reclaimable_mib,
++                hf_token = hf_token,
++                ltx25_dev = ltx25_dev,
++                device_memory_reader = lambda: memory,
++            )
++            if plan is None:
++                raise ValueError("no component sizes")
++            return unified_memory_shortfall_message(plan, family = getattr(fam, "name", None))
++
++        # An allowed oversized load reports no shortfall, so it keeps bf16.
++        if _shortfall(None) is None:
++            return False
++        memory = settled_snapshot_device_memory(
++            target
++        )  # the last load's memory may still be coming back
++        if _shortfall(None) is None or _shortfall(TQ_INT8) is not None:
++            return False
++        logger.info(
++            "video.transformer_quant: auto takes the hosted int8 DiT for %s: the bf16 DiT does not fit this "
++            "unified-memory device",
++            getattr(fam, "name", None),
++        )
++        return True
++    except Exception as exc:  # noqa: BLE001 -- unanswerable: the bf16 load and its guard, as before
++        logger.debug("video.transformer_quant: unified auto int8 check skipped: %r", exc)
++        return False
++
++
+ def _video_native_cache_spec(
+     fam: Any,
+     *,
+@@ -8826,6 +8910,20 @@ class VideoBackend:
+                 kwargs.get("gpu_ordinal"),
+                 base = base,
+             )
++            # Settled before the prefetch, so the plan, the download and the load all read an explicit int8 pick.
++            if not baking_loras and self._unified_auto_int8(
++                fam,
++                kind = kind,
++                base = base,
++                transformer_quant = kwargs.get("transformer_quant"),
++                speed_mode = kwargs.get("speed_mode"),
++                memory_mode = kwargs.get("memory_mode"),
++                text_encoder_quant = te_planned,
++                gpu_ordinal = kwargs.get("gpu_ordinal"),
++                hf_token = kwargs.get("hf_token"),
++                ltx25_dev = ltx25_dev,
++            ):
++                kwargs["transformer_quant"] = TQ_INT8
+             # Verify the hosted denoiser here, or keep dense shards: it drops 66 GB unchecked.
+             h3_auto_denoiser = (
+                 self._h3_planned_auto_denoiser_scheme(
+@@ -10553,6 +10651,33 @@ class VideoBackend:
+         logger.info("video.ltx25_te: bf16 encoder %s (%s)", "kept" if fits else "not kept", why)
+         return fits
+ 
++    def _unified_auto_int8(
++        self,
++        fam: Any,
++        *,
++        gpu_ordinal: Optional[int] = None,
++        **kwargs: Any,
++    ) -> bool:
++        """``_video_unified_auto_int8`` on this load's card, crediting the pipeline it will evict. Never raises."""
++        try:
++            # SCOPED, not pinned: this pooled to_thread worker must not keep this request's card.
++            with diffusion_device_scope(gpu_ordinal):
++                target = (
++                    resolve_diffusion_device_target()
++                    if gpu_ordinal is None
++                    else resolve_diffusion_device_target(ordinal = gpu_ordinal)
++                )
++                return _video_unified_auto_int8(
++                    fam,
++                    target = target,
++                    reclaimable_mib = _pipeline_device_mib(
++                        getattr(self._state, "pipe", None), ordinal = _target_ordinal(target)
++                    ),
++                    **kwargs,
++                )
++        except Exception:  # noqa: BLE001 -- unanswerable: the bf16 load and its guard, as before
++            return False
++
+     def _video_planned_auto_denoiser_scheme(
+         self,
+         fam: Any,
+@@ -11522,6 +11647,24 @@ class VideoBackend:
+         te_planned, _ = video_te_quant_request(
+             fam, text_encoder_quant, base = base, speed_mode = load_kwargs.get("speed_mode")
+         )
++        # The load's own decision, so the plan stages the hosted int8 file it reads instead of the dense shards.
++        if (
++            allow_device_probe
++            and not baking_loras
++            and self._unified_auto_int8(
++                fam,
++                kind = kind,
++                base = base,
++                transformer_quant = transformer_quant,
++                speed_mode = load_kwargs.get("speed_mode"),
++                memory_mode = load_kwargs.get("memory_mode"),
++                text_encoder_quant = te_planned,
++                gpu_ordinal = load_kwargs.get("gpu_ordinal"),
++                hf_token = hf_token,
++                ltx25_dev = ltx25_dev,
++            )
++        ):
++            transformer_quant = TQ_INT8
+         # Same resolution as the load: an H3 auto pick the loader serves from a hosted checkpoint is
+         # not staged dense first (66.3 GB unopened), else the swap lands outside the plan.
+         transformer_quant = (
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index cd1dc338f7..0759a67257 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -1037,6 +1037,19 @@ def _release_cached_device_memory(device: Optional[str]) -> None:
+         pass
+ 
+ 
++def _free_card_for_encode(config: dict) -> None:
++    """Hand this process's cached memory back before the worker encodes: always for a worker that loads its weights
++    per encode, and for one that keeps them only when the card is short (after an untiled decode the cache can hold
++    nearly all of it, and the worker, another process, then dies in a failed launch)."""
++    device = config.get("device")
++    if config.get("resident"):
++        from .video_ltx25_te_worker import ENCODE_MARGIN_MIB, _encode_room_mib
++        room = _encode_room_mib({"device": device})
++        if room is None or room >= ENCODE_MARGIN_MIB:
++            return
++    _release_cached_device_memory(device)
++
++
+ def _server_reserved_mib(device: Optional[str]) -> Optional[int]:
+     """What this (server) process holds on ``device`` right now, for the worker's budget check."""
+     kind = str(device or "").split(":", 1)[0]
+@@ -1760,9 +1773,8 @@ class Ltx25TextEncoderClient:
+             self.wait_ready(cancel)
+             self._seq += 1
+             seq = self._seq
+-            if not self.config.get("resident"):
+-                # Cached-only blocks must not count against the worker's room (it subtracts what we reserve).
+-                _release_cached_device_memory(self.config.get("device"))
++            # Cached-only blocks must not count against the worker's room (it subtracts what we reserve).
++            _free_card_for_encode(self.config)
+             self._cmd.put(
+                 {
+                     "type": "encode",
+@@ -1825,8 +1837,7 @@ class Ltx25TextEncoderClient:
+             self.wait_ready(cancel)
+             self._seq += 1
+             seq = self._seq
+-            if not self.config.get("resident"):
+-                _release_cached_device_memory(self.config.get("device"))
++            _free_card_for_encode(self.config)
+             self._cmd.put(
+                 {
+                     "type": "encode",
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index c7031fbc53..4853f0e049 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -300,8 +300,11 @@ async def video_download_plan(
+                 request.hf_token,
+                 False,
+             )
++        from core.inference.diffusion_memory import unified_oversize_scoped
++
+         plan = await asyncio.to_thread(
+-            backend.download_plan,
++            # "Load anyway" keeps the bf16 DiT, so the plan has to know about it as the load does.
++            unified_oversize_scoped(request.allow_oversized_load, backend.download_plan),
+             request.model_path,
+             gpu_ordinal = gpu_ordinal,
+             gguf_filename = request.gguf_filename,
