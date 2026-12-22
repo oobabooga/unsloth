@@ -1,0 +1,675 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_cutlass.py b/studio/backend/core/inference/diffusion_int8_cutlass.py
+index 11ef8e270a..64d621970f 100644
+--- a/studio/backend/core/inference/diffusion_int8_cutlass.py
++++ b/studio/backend/core/inference/diffusion_int8_cutlass.py
+@@ -1190,6 +1190,46 @@ def native_mm(xq: Any, x_scale: Any, weight_q: Any, w_scale: Any) -> Any:
+     return out.to(torch.float16)
+ 
+ 
++NATIVE_SETTLED_ENV = "UNSLOTH_DIFFUSION_INT8_CUTLASS_NATIVE_SETTLED"
++# sm75 (T4): (tiles under ``_NATIVE_LARGE_M`` rows, tiles from there on), by ``tiles`` entry; the first that passes its
++# probe serves every weight shape from the first image. The race it replaces cost a new install its fast kernels for the
++# first images and made a back-to-back client wait up to 3.5 s per image for one shape's timings.
++# Under sustained load on two T4 (12 weight shapes of the image models), times faster than the kernel new installs start
++# with: the small tile 1.29-1.73x at 512 rows, the large one 1.18-1.69x at 4096 and 4608 rows, the fastest of 7 there.
++_NATIVE_SETTLED_TILES = (
++    ((128, 256, 64, 64, 64, 64, 2, 1), (128, 256, 64, 64, 64, 64, 2, 4)),
++    ((128, 256, 64, 64, 64, 64, 2, 4),),
++)
++
++
++def native_settled(index: int) -> Optional[dict]:
++    """A plan entry for any weight shape on sm75 card ``index``, or None: race (switched off, forced, no usable tile).
++    The caller checked that nothing captures or compiles: the first call per card may probe."""
++    raw = (os.environ.get(NATIVE_SETTLED_ENV) or "").strip().lower()
++    if raw in ("0", "off", "false", "no") or mode() != "auto":
++        return None
++    import torch
++
++    ok = {tuple(int(v) for v in dims): t for t, dims in enumerate(tiles(75))}
++    probed = probed_tiles(index)
++    entry = {}
++    for m, want in zip((min(_NATIVE_RACE_M), max(_NATIVE_RACE_M)), _NATIVE_SETTLED_TILES):
++        entry[m] = next(
++            (
++                ok[d]
++                for d in want
++                if ok.get(d) in probed
++                and has_kernel(
++                    75, ok[d], torch.float16, torch.float32, torch.float32, False, EPI_NATIVE
++                )
++            ),
++            None,
++        )
++        if entry[m] is None:
++            return None
++    return entry
++
++
+ # (card, N, K) -> {race M: tile or None}, sm75 NativeWeightOnlyLinear
+ _NATIVE_PLAN: dict = {}
+ _NATIVE_RACES: dict = {}
+@@ -1242,6 +1282,10 @@ def native_prepare(weight_q: Any, x_dtype: Any, has_bias: bool) -> None:
+         _NATIVE_PLAN[key] = {}
+         if family(torch.cuda.get_device_capability(index)) != 75 or not probed_tiles(index):
+             return
++        settled = native_settled(index)
++        if settled is not None:
++            _NATIVE_PLAN[key] = settled
++            return
+         kind, today = _native_today(index)
+         cached = _native_cache_get(index, key, kind)
+         if cached is not None:
+@@ -1346,6 +1390,10 @@ def native_prepare_or_defer(weight_q: Any, x_dtype: Any, has_bias: bool) -> None
+         if family(torch.cuda.get_device_capability(index)) != 75 or not probed_tiles(index):
+             _NATIVE_PLAN[key] = {}  # what native_prepare stores here, without probing twice
+             return
++        settled = native_settled(index)
++        if settled is not None:
++            _NATIVE_PLAN[key] = settled
++            return
+         cached = _native_cache_get(index, key, native_served_kind(index))
+         if cached is not None:
+             _NATIVE_PLAN[key] = cached
+diff --git a/studio/backend/core/inference/diffusion_int8_cutlass_defer.py b/studio/backend/core/inference/diffusion_int8_cutlass_defer.py
+index 66c945bb97..226902a66d 100644
+--- a/studio/backend/core/inference/diffusion_int8_cutlass_defer.py
++++ b/studio/backend/core/inference/diffusion_int8_cutlass_defer.py
+@@ -42,6 +42,10 @@ returns (``hold``, ``LOST_ENV``): the race runs to the end on an idle card, only
+ waits for the rest. A card whose Triton GEMM won its check races right after the load too (``WON_ENV``): its Triton
+ kernel serves the shapes until then; the first render does not wait (eager schedule: RTX 3060 renders waited 0.6-3.7 s).
+ 
++A ``resumable`` job's quota unit does not hold a render to its end either: once a render has waited ``_QUOTA_SLICE_S``
++the unit stops after the step in flight, keeps what it measured and goes on after that render. No step runs twice and
++the gaps between requests do part of the work, so the waits add up to less than the one wait for a whole unit.
++
+ Only image loads arm it (``allow``); each arm is an owner, and its queued shapes and finalizer belong to it
+ (``cancel(owner = ...)`` on a failed load, ``cancel()`` on unload). ``UNSLOTH_DIFFUSION_INT8_CUTLASS_DEFER=0`` races at
+ load, as before."""
+@@ -91,6 +95,8 @@ _IDLE_MAX_S = 600.0
+ # 0 = never drain into a back-to-back render: one took 72.8 s on A100-40GB (13.5 s warm).
+ _MAX_RENDERS = 0
+ _PER_RENDER = 1
++# how long a render waits for a resumable quota unit before that unit stops after its step in flight
++_QUOTA_SLICE_S = 0.1
+ _WAIT_MAX_S = 600.0
+ _WAIT_POLL_S = 0.1
+ _RETRY_S = 0.5
+@@ -255,6 +261,7 @@ class _Job:
+         "rate",
+         "price_noted",
+         "charged",
++        "resumable",
+     )
+ 
+     def __init__(
+@@ -268,6 +275,8 @@ class _Job:
+         promote_after: int = 0,
+     ) -> None:
+         self.index = index
++        # its units keep their finished steps when stopped (``schedule``)
++        self.resumable = False
+         # its units start right after a render ends and give way to the next one (``eager``)
+         self.eager = False
+         # the render after the first image already waited for it (``first_wait_seconds``)
+@@ -317,6 +326,8 @@ _STATE: dict = {
+     "gave_up": False,  # hit _WAIT_MAX_S: no more waits for this load
+     "quota": 0,  # shapes the last render's end owes: the next render waits for them
+     "quota_wait": False,
++    "held_from": None,  # perf_counter a render began to wait for a quota unit
++    "sliced": False,  # the running quota unit stopped for a waiting render (``_SliceStop``)
+     "trickle": False,  # the running unit is a quota unit, not an idle-spell one
+     "staged": False,
+     "released": False,  # the pending refresh releases staged winners: it starts the render check's CUTLASS side
+@@ -341,6 +352,7 @@ _STATUS: dict = {
+     "drains": 0,
+     "trickled": 0,
+     "gave_up": 0,
++    "slices": 0,  # quota units that stopped for a waiting render and go on after it
+     "yields": 0,  # idle-spell units that gave way to a render
+     "max_wait_ms": 0.0,  # longest wait of a render on the race
+     "priced": 0,  # sustained race points put off until idle or paid for (``_UnitStop.price``)
+@@ -379,9 +391,11 @@ def schedule(
+     drain: bool = True,
+     promote_after: int = 0,
+     pace_after: int = 0,
++    resumable: bool = False,
+ ) -> None:
+     """Queue ``units`` (one weight shape each) for card ``index`` under ``owner`` (default: this context's
+     ``current_owner``); ``before()`` runs once ahead of them, ``after()`` once they are done (not after a cancel).
++    ``resumable``: every unit of the job keeps its finished steps when ``unit_stop`` ends it and goes on from there.
+     ``drain = False``: idle spells only, until ``promote_after`` (> 0) renders ran back to back with it pending."""
+     if owner is None:
+         owner = current_owner() or 0
+@@ -398,9 +412,11 @@ def schedule(
+         if job is None:
+             job = _JOBS[key] = _Job(index, owner, logger, before, after, drain, promote_after)
+             job.pace_after = max(0, int(pace_after))
++            job.resumable = bool(resumable)
+             job.units.append(before)
+         elif after is not job.after:
+             job.after = _chain(job.after, after)
++            job.resumable = job.resumable and bool(resumable)
+         job.units.extend(units)
+         job.n_shapes += len(units)
+         if _STATUS["state"] not in ("pending", "running"):
+@@ -838,6 +854,8 @@ def render_begin(cancel: Any = None, key: Any = None) -> bool:
+ 
+         draining = False
+         quota_timed_out = False
++        if _STATE["active"] == 1:
++            _STATE["held_from"] = time.perf_counter()
+         if _STATE["active"] == 1 and (_STATE["drain"] or _starved()):
+             # nested passes (hires, Detailer) never drain
+             drained = _arm_drain()
+@@ -872,6 +890,7 @@ def render_begin(cancel: Any = None, key: Any = None) -> bool:
+         while _STATE["running"] and not _STATE["gave_up"] and not stop():
+             waited = True
+             _COND.wait(_WAIT_POLL_S)
++        _STATE["held_from"] = None
+         if draining:
+             _STATE["drain"] = False
+         if (
+@@ -1141,10 +1160,43 @@ class _UnitStop:
+         return True
+ 
+ 
+-def unit_stop() -> Optional[_UnitStop]:
++class _SliceStop:
++    """``unit_stop`` of a resumable quota unit: true once a render has waited ``_QUOTA_SLICE_S`` for it, but never
++    before the unit's first step, so every render end brings it further."""
++
++    __slots__ = ("fired", "steps")
++
++    def __init__(self) -> None:
++        self.fired = False
++        self.steps = 0
++
++    def __call__(self) -> bool:
++        self.steps += 1
++        job, held = _STATE["job"], _STATE["held_from"]
++        if job is not None and job.cancelled:
++            return True
++        if (
++            self.steps > 1
++            and held is not None
++            and not _STATE["drain"]
++            and time.perf_counter() - held >= _QUOTA_SLICE_S
++        ):
++            if not self.fired:
++                self.fired = True
++                with _COND:
++                    _STATE["sliced"] = True
++                    _STATUS["slices"] += 1
++            return True
++        return False
++
++
++def unit_stop() -> Any:
+     """The running unit's stop (``cut.race_stop``): idle-spell units under ``race_idle``. None for a render's quota
+     unit or a drain, which its render waits for: they run to the end and time exactly as before (a stop adds syncs
+     inside the sustained timings)."""
++    job = _STATE["job"]
++    if race_idle() and _STATE["trickle"] and not _STATE["drain"]:
++        return _SliceStop() if job is not None and job.resumable else None
+     if not race_idle() or _STATE["trickle"] or _STATE["drain"]:
+         return None
+     return _UnitStop()
+@@ -1304,6 +1356,7 @@ def _worker() -> None:
+                 _STATE["unit"] = unit
+                 _STATE["priced_now"] = False
+                 _STATE["trickle"] = trickle
++                _STATE["sliced"] = False
+                 if not trickle and _STATE["staged"] and not job.eager and not _eager_left():
+                     _release_staged()
+             if unit is None:
+@@ -1330,6 +1383,7 @@ def _worker() -> None:
+                 _STATE["job"] = None
+                 _STATE["unit"] = None
+                 _STATE["trickle"] = False
++                sliced, _STATE["sliced"] = _STATE["sliced"] and result is False, False
+                 priced_now, _STATE["priced_now"] = _STATE["priced_now"], False
+                 if job.pace_after and unit is not job.before and result is not False:
+                     job.idle_renders = 0
+@@ -1349,6 +1403,12 @@ def _worker() -> None:
+                         # put off at its price: the job's other units run first, between renders as before
+                         job.units.append(unit)
+                         _STATE["retry_at"] = time.perf_counter()
++                    elif result is False and sliced:
++                        # its finished steps are kept: the waiting render starts now, the next render end goes on
++                        job.units.insert(0, unit)
++                        _STATE["quota"] = 0
++                        _STATUS["trickled"] -= 1
++                        _STATE["retry_at"] = time.perf_counter()
+                     elif result is False:
+                         job.units.insert(0, unit)
+                         if owed:
+@@ -1515,6 +1575,8 @@ def _reset_for_tests() -> None:
+             gave_up = False,
+             quota = 0,
+             quota_wait = False,
++            held_from = None,
++            sliced = False,
+             trickle = False,
+             staged = False,
+             released = False,
+@@ -1541,6 +1603,7 @@ def _reset_for_tests() -> None:
+             trickled = 0,
+             gave_up = 0,
+             yields = 0,
++            slices = 0,
+             max_wait_ms = 0.0,
+             priced = 0,
+             error = None,
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 7fef2afb6f..9afd3b26bb 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -19,7 +19,9 @@ CUTLASS race thread, which runs it once a render has ended and Studio has been i
+ key's shape (exact int32 accumulation and the same fp32 epilogue, so the verdict does not depend on the values), stores
+ the verdict as an inline race would, and publishes the winner before the next render is let in; that render re-records
+ its CUDA graphs. A stored winner is re-checked the same way in a unit, on today's tile until it passes. A render that
+-arrives stops an idle-spell unit at its next timing round; nothing of it is stored and it runs again later. Not armed
++arrives stops a unit after its step in flight (one tile's check or one timing round; a unit between back-to-back
++renders: once that render waited ``diffusion_int8_cutlass_defer._QUOTA_SLICE_S``); the steps it finished stay in memory
++and it goes on from them later. Not armed
+ (video) or ``UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE_DEFER=0``: the race runs inline as before."""
+ 
+ from __future__ import annotations
+@@ -196,18 +198,23 @@ def _time_ms(
+     torch,
+     fns: dict,
+     stop = None,
++    got: Optional[dict] = None,
+ ) -> dict:
+     """Median ms per arm. Syncs only the current stream: a device-wide sync can break a sibling capture. ``stop()``
+-    true between rounds (a render arrived at an idle-spell unit) raises ``_Preempted``."""
++    true between rounds (a render arrived) raises ``_Preempted``; ``got`` keeps the finished rounds for the next try."""
+     stream = torch.cuda.current_stream()
+     for f in fns.values():
+         f()
+     stream.synchronize()
+     names = list(fns)
+-    got: dict = {nm: [] for nm in names}
+-    for r in range(_ROUNDS):
++    got = {} if got is None else got
++    if set(got) != set(names):
++        got.clear()
++        got.update({nm: [] for nm in names})
++    for r in range(min(len(v) for v in got.values()), _ROUNDS):
+         if stop is not None and stop():
+             raise _Preempted()
++        took: dict = {}
+         for nm in names if r % 2 == 0 else names[::-1]:
+             e0 = torch.cuda.Event(enable_timing = True)
+             e1 = torch.cuda.Event(enable_timing = True)
+@@ -216,7 +223,9 @@ def _time_ms(
+                 fns[nm]()
+             e1.record(stream)
+             e1.synchronize()
+-            got[nm].append(e0.elapsed_time(e1) / _REPS)
++            took[nm] = e0.elapsed_time(e1) / _REPS
++        for nm, ms in took.items():
++            got[nm].append(ms)
+     return {nm: statistics.median(v) for nm, v in got.items()}
+ 
+ 
+@@ -263,9 +272,14 @@ def _race(
+     n,
+     k,
+     stop = None,
++    part: Optional[dict] = None,
+ ) -> tuple:
+-    """(winning tile or None, record). ``record["errors"]`` counts candidates that raised (such a race is not stored)."""
+-    rec: dict = {"m": int(m), "today": list(today_cfg), "equal": {}, "ms": {}, "errors": 0}
++    """(winning tile or None, record). ``record["errors"]`` counts candidates that raised (such a race is not stored).
++    ``part``: the checked tiles and timed rounds of an earlier try that ``stop`` ended; the race goes on from them."""
++    part = {} if part is None else part
++    rec: dict = part.setdefault(
++        "rec", {"m": int(m), "today": list(today_cfg), "equal": {}, "ms": {}, "errors": 0}
++    )
+     ref = torch.empty_like(out)
+     launch(today_cfg, xq, xs, wq, ws, bias, ref, m, n, k)
+     scratch = torch.empty_like(out)
+@@ -274,6 +288,11 @@ def _race(
+         if tile == tuple(today_cfg):
+             continue
+         name = "x".join(map(str, tile))
++        arm = lambda t = tile: launch(t, xq, xs, wq, ws, bias, scratch, m, n, k)  # noqa: E731
++        if name in rec["equal"]:
++            if rec["equal"][name] is True:
++                fns[tile] = arm
++            continue
+         if stop is not None and stop():
+             raise _Preempted()
+         try:
+@@ -286,12 +305,16 @@ def _race(
+             continue
+         rec["equal"][name] = ok
+         if ok:
+-            fns[tile] = lambda t = tile: launch(t, xq, xs, wq, ws, bias, scratch, m, n, k)
++            fns[tile] = arm
+     del ref
+     if len(fns) == 1:
+         rec["pick"] = None
+         return None, rec
+-    ms = _time_ms(torch, fns) if stop is None else _time_ms(torch, fns, stop)
++    ms = (
++        _time_ms(torch, fns)
++        if stop is None
++        else _time_ms(torch, fns, stop, part.setdefault("rounds", {}))
++    )
+     rec["ms"] = {
+         ("today" if nm == "today" else "x".join(map(str, nm))): round(v, 4) for nm, v in ms.items()
+     }
+@@ -448,6 +471,7 @@ def _defer(
+             # idle spells first: only a client busy past this many renders waits for one key per render
+             drain = False,
+             promote_after = _DEFER_TRICKLE_AFTER,
++            resumable = True,
+         )
+         with defer._COND:
+             job = defer._JOBS.get((int(index), owner, "idle"))
+@@ -529,7 +553,9 @@ def _run_unit(torch, launch, spec: dict, key: tuple, stop) -> tuple:
+         if same:
+             return tile, dict(spec["stored"] or {}, source = "stored", recheck_equal = True)
+         # a stored winner that no longer reproduces today's output is never served: race the key again
+-    win, rec = _race(torch, launch, today, xq, xs, wq, ws, bias, out, m, n, k, stop = stop)
++    win, rec = _race(
++        torch, launch, today, xq, xs, wq, ws, bias, out, m, n, k, stop, spec.setdefault("part", {})
++    )
+     with _LOCK:
+         _STATE["races"] += 1
+     if not rec["errors"] and _store().put(
+diff --git a/studio/backend/tests/test_diffusion_int8_cutlass_native_settled.py b/studio/backend/tests/test_diffusion_int8_cutlass_native_settled.py
+new file mode 100644
+index 0000000000..b3d79e8418
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_int8_cutlass_native_settled.py
+@@ -0,0 +1,160 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""T4 native INT8 layers run one fixed CUTLASS tile from the first image; no shape races and no image waits (fakes)."""
++
++from __future__ import annotations
++
++import contextlib
++
++import pytest
++
++from core.inference import diffusion_int8_cutlass as cut
++from core.inference import diffusion_int8_cutlass_defer as defer
++from core.inference import diffusion_int8_gemm as g8
++
++torch = pytest.importorskip("torch")
++
++_REAL = (
++    (128, 256, 64, 64, 64, 64, 2, 1),
++    (256, 128, 64, 64, 64, 64, 2, 1),
++    (128, 128, 64, 64, 64, 64, 2, 1),
++    (64, 128, 64, 32, 64, 64, 2, 1),
++    (128, 256, 64, 64, 64, 64, 2, 4),
++    (128, 128, 64, 64, 64, 64, 2, 4),
++    (64, 64, 64, 32, 32, 64, 2, 1),
++)
++_SHAPES = ((3840, 3840), (10240, 3840), (4096, 4096), (27648, 3072), (5120, 1536))
++
++
++class _Wq:
++    is_cuda = True
++    device = torch.device("cuda", 0)
++
++    def __init__(self, n, k):
++        self.shape = (n, k)
++
++
++def _want(probed):
++    """Tile index per race point, from the module's own candidate lists."""
++    return {
++        m: next(_REAL.index(d) for d in want if _REAL.index(d) in probed)
++        for m, want in zip((512, 4096), cut._NATIVE_SETTLED_TILES)
++    }
++
++
++@pytest.fixture
++def t4(monkeypatch):
++    for name in (
++        cut.CUTLASS_ENV,
++        defer.DEFER_ENV,
++        defer.MAX_RENDERS_ENV,
++        "UNSLOTH_DIFFUSION_INT8_CUTLASS_NATIVE_SETTLED",
++    ):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setenv(defer.IDLE_ENV, "0")
++    state = {"probed": tuple(range(len(_REAL))), "cap": (7, 5), "raced": []}
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: state["cap"])
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(torch.cuda, "device", lambda *a: contextlib.nullcontext())
++    monkeypatch.setattr(cut, "tiles", lambda fam: _REAL)
++    monkeypatch.setattr(cut, "probed_tiles", lambda index: state["probed"])
++    monkeypatch.setattr(cut, "has_kernel", lambda *a, **k: True)
++    monkeypatch.setattr(g8, "_cut_cache_key", lambda index: None)
++    to = torch.Tensor.to
++    monkeypatch.setattr(
++        torch.Tensor,
++        "to",
++        lambda self, *a, **k: self if a and isinstance(a[0], torch.device) else to(self, *a, **k),
++    )
++
++    def race(
++        index,
++        w,
++        ws,
++        bias,
++        xs_dt,
++        today,
++        m,
++        epilogue = cut.EPI_TORCHAO,
++    ):
++        state["raced"].append((tuple(w.shape), m))
++        return {"tile": 3, "us": {}}
++
++    monkeypatch.setattr(cut, "race", race)
++
++    def clear():
++        defer._reset_for_tests()
++        for d in (cut._NATIVE_PLAN, cut._NATIVE_RACES, cut._NATIVE_DEFERRED, cut._NATIVE_INLINE):
++            d.clear()
++
++    clear()
++    yield state
++    clear()
++
++
++def _image(*weights):
++    with defer.allow():
++        defer.render_begin()
++        for w in weights:
++            cut.native_prepare_or_defer(w, torch.float16, False)
++        defer.render_end()
++
++
++def test_the_first_image_already_runs_the_fixed_tile(t4):
++    weights = [_Wq(n, k) for n, k in _SHAPES]
++    _image(*weights)
++    want = _want(t4["probed"])
++    assert [cut._NATIVE_PLAN.get((0, n, k)) for n, k in _SHAPES] == [want] * len(_SHAPES)
++    assert t4["raced"] == [] and not cut._NATIVE_DEFERRED
++
++
++def test_a_back_to_back_client_never_waits(t4):
++    weights = [_Wq(n, k) for n, k in _SHAPES]
++    for _ in range(6):
++        _image(*weights)
++    st = defer.status()
++    assert st["waits"] == 0 and st["shapes"] == 0 and st["pending_units"] == 0
++    assert t4["raced"] == []
++
++
++def test_a_video_load_takes_it_too(t4):
++    cut.native_prepare_or_defer(
++        _Wq(4096, 4096), torch.float16, False
++    )  # not armed: main raced inline here
++    assert cut._NATIVE_PLAN[(0, 4096, 4096)] == _want(t4["probed"]) and t4["raced"] == []
++
++
++def test_a_stored_race_result_of_an_older_version_is_not_used(t4, monkeypatch):
++    monkeypatch.setattr(cut, "_native_cache_get", lambda *a, **k: {512: None, 4096: None})
++    _image(_Wq(4096, 4096))
++    assert cut._NATIVE_PLAN[(0, 4096, 4096)] == _want(t4["probed"])
++
++
++def test_without_a_usable_tile_the_shapes_race_as_before(t4):
++    listed = {d for want in cut._NATIVE_SETTLED_TILES for d in want}
++    t4["probed"] = tuple(i for i, d in enumerate(_REAL) if d not in listed)
++    _image(_Wq(4096, 4096))
++    assert (0, 4096, 4096) in cut._NATIVE_DEFERRED or t4["raced"]
++
++
++@pytest.mark.parametrize("name,value", [("settled", "0"), ("force", "force")])
++def test_the_switches_bring_the_race_back(t4, monkeypatch, name, value):
++    if name == "settled":
++        monkeypatch.setenv(cut.NATIVE_SETTLED_ENV, value)
++    else:
++        monkeypatch.setattr(cut, "mode", lambda: "force")
++    assert cut.native_settled(0) is None
++
++
++def test_other_cards_keep_their_path(t4):
++    t4["cap"] = (8, 9)
++    _image(_Wq(4096, 4096))
++    assert cut._NATIVE_PLAN[(0, 4096, 4096)] == {}
++
++
++def test_layers_with_bias_or_float32_scales_are_left_alone(t4):
++    with defer.allow():
++        cut.native_prepare_or_defer(_Wq(4096, 4096), torch.float32, False)
++        cut.native_prepare_or_defer(_Wq(4096, 2048), torch.float16, True)
++    assert not cut._NATIVE_PLAN and t4["raced"] == []
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+index e00fb57979..1070cd5c63 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race_defer.py
+@@ -75,6 +75,7 @@ def env(monkeypatch):
+         _torch,
+         fns,
+         stop = None,
++        got = None,
+     ):
+         hook = box["time_hook"]
+         if hook is not None:
+@@ -469,3 +470,113 @@ def test_every_cancelled_key_is_queued_again_by_the_next_load(env):
+     assert _idle_done()
+     _, got = _render(env, calls)
+     assert got == [FAST, FAST]
++
++
++def _busy_client(env, monkeypatch, step_s):
++    """Back-to-back renders until the queued key is decided; every check and timing round sleeps ``step_s``. Returns
++    (waits of the renders, steps run)."""
++    steps: list = []
++    monkeypatch.setenv(defer.IDLE_ENV, "600")
++
++    def validate(_torch, _launch, tile, *a, **k):
++        steps.append(tile)
++        time.sleep(step_s)
++        return True
++
++    def rounds(
++        _torch,
++        fns,
++        stop = None,
++        got = None,
++    ):
++        got = {} if got is None else got
++        for r in range(len(got), race._ROUNDS):
++            if stop is not None and stop():
++                raise race._Preempted()
++            time.sleep(step_s)
++            steps.append(r)
++            got[r] = True
++        return {nm: 1.0 if nm == FAST else 10.0 for nm in fns}
++
++    monkeypatch.setattr(race, "_validate", validate)
++    monkeypatch.setattr(race, "_time_ms", rounds)
++    waits = []
++    for _ in range(60):
++        t0 = time.perf_counter()
++        defer.render_begin()
++        waits.append(time.perf_counter() - t0)
++        with defer.allow():
++            got = _call(env)
++        time.sleep(0.01)
++        defer.render_end()
++        if got == FAST:
++            break
++        time.sleep(0.03)  # an HTTP client's gap (0.1 s and more)
++    return waits, steps, got
++
++
++def test_a_back_to_back_client_waits_a_moment_and_the_race_goes_on_later(env, monkeypatch):
++    step = 0.12
++    waits, steps, got = _busy_client(env, monkeypatch, step)
++    assert got == FAST  # it converges
++    total = (len(race.RACE_TILES) + race._ROUNDS) * step
++    assert (
++        max(waits) < defer._QUOTA_SLICE_S + 2 * step < total
++    )  # before: one render waited for all of it
++    assert sum(waits) < total  # and all waits together cost less than that one did
++    assert sorted(map(str, steps)) == sorted(
++        map(str, [*race.RACE_TILES, *range(race._ROUNDS)])
++    )  # no step twice
++    assert defer.status()["slices"] >= 2 and defer.status()["gave_up"] == 0
++
++
++def test_a_race_that_fits_the_moment_ends_in_one_go(env, monkeypatch):
++    waits, steps, got = _busy_client(env, monkeypatch, 0.002)
++    assert got == FAST and defer.status()["slices"] == 0
++    assert len(waits) <= race._DEFER_TRICKLE_AFTER + 2
++
++
++def test_unloading_drops_the_kept_steps(env, monkeypatch):
++    monkeypatch.setenv(defer.IDLE_ENV, "600")
++    for _ in range(race._DEFER_TRICKLE_AFTER - 1):
++        _render(env)
++    defer.cancel()
++    assert not defer.pending()
++    _render(env)
++    assert race.report()["deferred"] == 2  # queued again from the start
++
++
++def test_time_ms_goes_on_from_the_rounds_it_finished(monkeypatch):
++    class _Event:
++        def __init__(self, **k):
++            pass
++
++        def record(self, *a):
++            pass
++
++        def synchronize(self):
++            pass
++
++        def elapsed_time(self, other):
++            return 3.0
++
++    class _Stream:
++        def synchronize(self):
++            pass
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
++    monkeypatch.setattr(torch.cuda, "Event", _Event)
++    calls, kept, asked = [], {}, [0]
++
++    def stop():
++        asked[0] += 1
++        return asked[0] == 3  # after two rounds
++
++    fns = {"today": lambda: calls.append("today"), FAST: lambda: calls.append("fast")}
++    with pytest.raises(race._Preempted):
++        race._time_ms(torch, fns, stop, kept)
++    assert {len(v) for v in kept.values()} == {2}
++    calls.clear()
++    got = race._time_ms(torch, fns, lambda: False, kept)
++    assert got == {"today": 1.0, FAST: 1.0}
++    assert len(calls) == 2 + 2 * race._REPS  # a warm-up call each, then the one round left
