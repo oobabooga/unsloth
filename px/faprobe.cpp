@@ -94,7 +94,7 @@ int main(int argc, char ** argv) {
         mtmd_context * ctx = mtmd_init_from_file(argv[2], mdl, p); if (!ctx) return 6; mtmd_bitmap * bm = mtmd_bitmap_init(w, h, px.data()); mtmd_input_text tx = { mtmd_default_marker(), strlen(mtmd_default_marker()), false, true }; auto * ch = mtmd_input_chunks_init(); const mtmd_bitmap * bs[1] = { bm };
         if (mtmd_tokenize(ctx, ch, &tx, bs, 1)) return 7;
         for (size_t i = 0; i < mtmd_input_chunks_size(ch); i++) { auto * c = mtmd_input_chunks_get(ch, i); if (mtmd_input_chunk_get_type(c) != MTMD_INPUT_CHUNK_TYPE_IMAGE) continue; const int64_t t0 = ggml_time_ms(); if (mtmd_encode_chunk(ctx, c)) return 8;
-            const size_t n = mtmd_input_chunk_get_n_tokens(c) * llama_model_n_embd_inp(mdl); FILE * o = fopen((std::string(argv[6]) + "_" + name + ".bin").c_str(), "wb"); fwrite(mtmd_get_output_embd(ctx), 4, n, o); fclose(o); printf("ARM %s tokens %zu masked_nodes %d ms %lld\n", name.c_str(), mtmd_input_chunk_get_n_tokens(c), C.il, (long long) (ggml_time_ms() - t0)); fflush(stdout); }
+            const size_t n = mtmd_input_chunk_get_n_tokens(c) * (size_t) atoi(getenv("FA_EMBD")); FILE * o = fopen((std::string(argv[6]) + "_" + name + ".bin").c_str(), "wb"); fwrite(mtmd_get_output_embd(ctx), 4, n, o); fclose(o); printf("ARM %s tokens %zu masked_nodes %d ms %lld\n", name.c_str(), mtmd_input_chunk_get_n_tokens(c), C.il, (long long) (ggml_time_ms() - t0)); fflush(stdout); }
         mtmd_input_chunks_free(ch); mtmd_bitmap_free(bm); mtmd_free(ctx);
     }
     printf("PROBE_DONE\n"); return 0;

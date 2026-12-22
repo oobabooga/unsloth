@@ -14,11 +14,11 @@ r = subprocess.run(c, shell=True, capture_output=True, text=True); log("compile"
 R = "unsloth/Muse-Glimmer-1.5-30B-GGUF"; MM = hf_hub_download(R, "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", local_dir=W + "/m"); TX = hf_hub_download(R, "Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf", local_dir=W + "/m"); log("files ready")
 NT = str(min(16, os.cpu_count() or 8)); N = int(os.environ.get("PX_N", "896")); open(W + "/p.rgb", "wb").write(page(N, N).tobytes())
 def probe(dev, arms, tag, extra={}):
-    q = subprocess.run([W + "/faprobe", TX, MM, W + "/p.rgb", str(N), str(N), W + "/" + tag, dev, arms], env={**os.environ, "LD_LIBRARY_PATH": LDP, "FA_LIBS": E, "FA_THREADS": NT, **extra}, capture_output=True, text=True); t = q.stdout + q.stderr
+    q = subprocess.run([W + "/faprobe", TX, MM, W + "/p.rgb", str(N), str(N), W + "/" + tag, dev, arms], env={**os.environ, "LD_LIBRARY_PATH": LDP, "FA_LIBS": E, "FA_THREADS": NT, "FA_EMBD": "6656", **extra}, capture_output=True, text=True); t = q.stdout + q.stderr
     open(f"probe_{tag}.log", "w").write(t[-400000:]); log(tag, "rc", q.returncode); print("\n".join(l for l in t.splitlines() if re.match(r"device|OP |ARM|PROBE|no dev|unexp|bad", l)), flush=True)
     if q.returncode: log(t[-1500:])
 d = subprocess.run([W + "/faprobe", TX, MM, W + "/p.rgb", str(N), str(N), W + "/x", "?", "x"], env={**os.environ, "LD_LIBRARY_PATH": LDP, "FA_LIBS": E}, capture_output=True, text=True).stdout; log(d); G = next(x for x in re.findall(r"device (\S+)", d) if x != "CPU")
-probe(G, "plain,none,ops,win,win_mask,cpu_op,exact,exact_all,noise1e-3,noise1e-4,nofa", "gpu"); probe("CPU", "plain,exact", "cpu")
+probe(G, "plain,none,ops,win,win_mask,cpu_op,exact,exact_all,noise1e-3,noise1e-5,noise1e-7,nofa", "gpu"); probe("CPU", "plain,exact,noise1e-7,noise1e-5", "cpu")
 A = {os.path.basename(p)[:-4]: np.fromfile(p, np.float32).reshape(-1, 6656) for p in glob.glob(W + "/gpu_*.bin") + glob.glob(W + "/cpu_*.bin")}
 def cmp(a, b):
     na = a / np.sqrt((a ** 2).mean(-1, keepdims=True) + 1e-12); nb = b / np.sqrt((b ** 2).mean(-1, keepdims=True) + 1e-12); k = (na * nb).mean(-1)
