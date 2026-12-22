@@ -12,7 +12,7 @@ def layers(m):  # what the adapter is, layer by layer: no rounding involved
     for n, x in m.named_modules():
         a = getattr(x, "lora_A", None)
         if a is not None and "default" in a:
-            k = n.split("model.model.", 1)[-1] + ":" + str(getattr(x, "parameter_name", None) or "")
+            k = n.split("model.model.", 1)[-1] + ":" + str(getattr(x, "parameter_name", None) or "").replace("weight", "")  # PEFT reaches a Linear through its .weight
             out[k] = (x.r["default"], float(x.scaling["default"]), a["default"].weight.detach().float().cpu(), x.lora_B["default"].weight.detach().float().cpu())
     return out
 def logits(m):
