@@ -22,6 +22,7 @@ Routes and fields follow studio/backend/routes/inference.py, routes/video.py and
 
 from __future__ import annotations
 
+import os
 import json
 import time
 import urllib.error
@@ -283,6 +284,13 @@ def decode_mp4(data: bytes) -> tuple:
 
     import numpy as np
 
+    try:  # the clip as Studio made it, sound included
+        import time as _time
+        raw = os.path.join(os.environ["AMD_CI_WORK"], "out", "raw")
+        os.makedirs(raw, exist_ok = True)
+        open(os.path.join(raw, f"{os.environ.get('DBENCH_ARM', 'x')}_{int(_time.time())}.mp4"), "wb").write(bytes(data))
+    except Exception as exc:  # noqa: BLE001
+        print("raw clip not kept:", exc)
     try:
         import av
 
