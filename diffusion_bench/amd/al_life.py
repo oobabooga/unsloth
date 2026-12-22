@@ -137,7 +137,7 @@ try:
                 err.append(type(x).__name__)
         th = threading.Thread(target = user); th.start(); time.sleep(0.5)
         t = time.perf_counter(); hit = e.cancel_generate(); th.join(120)
-        say("request_then_stop", pass_running = started, cancel_said = hit, ended = err, s = time.perf_counter() - t, hung = th.is_alive())
+        say("request_then_stop", queued_stop_worked = err != ["rendered"], pass_running = started, cancel_said = hit, ended = err, s = time.perf_counter() - t, hung = th.is_alive())
         image("after_stop")
         e.unload(); load("load2")
         started = wait_pass_start(); time.sleep(1.5)
@@ -156,6 +156,10 @@ try:
             say("unload_" + name, pass_running = started, pass_running_at_unload = still, s = s, state_gone = e._state is None,
                 card_left = used() - u0, alloc = torch.cuda.memory_allocated() / G,
                 threads = [x.name for x in threading.enumerate() if "after-load" in x.name])
+        load("load_a"); started = wait_pass_start(); time.sleep(1.5); still = in_pass()
+        load("load_b_during_the_pass"); time.sleep(1)
+        say("replaced_during_the_pass", pass_running = still, alloc = torch.cuda.memory_allocated() / G, card_left = used() - u0)
+        wait_pass_end(); image("after_replace"); e.unload()
         load("load_last"); wait_pass_end(); image("after_unload")
     elif PART == "lora":
         L = [(LORA, 1.0)]
