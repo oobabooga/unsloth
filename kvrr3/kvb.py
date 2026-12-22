@@ -224,7 +224,7 @@ def ids_of(srv, key, text, n):
 def run_arm(cell, arm, rnd, emit):
     tag = "%s_r%d" % (arm["name"], rnd)
     srv = Server(cell["name"], arm, tag)
-    tests = arm.get("tests") or cell["tests"]; G = cell.get("gen", 128)
+    tests = [t for t in arm.get("tests") or cell["tests"] if t != "deep" or rnd < cell.get("deep_rounds", 99)]; G = cell.get("gen", 128)
     try:
         props = json.loads(srv.get("/props", 60)); n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
         emit({"kind": "launch", "load_s": srv.load_s, "vram_mib": gpu_used(), "n_ctx": n_ctx, "slots": props.get("total_slots"), "preempt": props.get("preempt"), "bin": arm["bin"], "loaded": srv.loaded})
@@ -299,9 +299,12 @@ def main():
                 log("BALLAST FAILED"); continue
         arms = cell["arms"]
         for rnd in range(a.rounds or cell.get("rounds", 3)):
-            order = [arms[(i + rnd * 2) % len(arms)] for i in range(len(arms))]
-            if rnd % 2:
-                order.reverse()
+            if cell.get("orders"):  # written out: the A/A pair and the parking pair trade places, the optional arms come last
+                order = [next(x for x in arms if x["name"] == n) for n in cell["orders"][rnd]]
+            else:
+                order = [arms[(i + rnd * 2) % len(arms)] for i in range(len(arms))]
+                if rnd % 2:
+                    order.reverse()
             for arm in order:
                 if (time.time() - T0) / 60 > a.deadline_min:
                     log("DEADLINE, stopping"); kill_all(); return
@@ -311,7 +314,7 @@ def main():
                     with open(res, "a") as f:
                         f.write(json.dumps(rec) + "\n")
                     if rec["kind"] in ("launch", "end"):
-                        log(cell["name"], arm["name"], rnd, rec["kind"], {k: rec.get(k) for k in ("load_s", "vram_mib", "n_ctx", "slots")}, " ".join("%s=%s" % (n, h[:12]) for n, h in (rec.get("loaded") or {}).items() if n == "llama-server" or n.startswith(("libllama.so", "libllama-server", "libggml-cuda", "libggml-hip", "libggml-vulkan"))))
+                        log(cell["name"], arm["name"], rnd, rec["kind"], {k: rec.get(k) for k in ("load_s", "vram_mib", "n_ctx", "slots", "preempt") if k in rec}, " ".join("%s=%s" % (n, h[:12]) for n, h in (rec.get("loaded") or {}).items() if n == "llama-server" or n.startswith(("libllama.so", "libllama-server", "libggml-cuda", "libggml-hip", "libggml-vulkan"))))
                     elif rec["kind"].startswith("mu"):
                         log(cell["name"], arm["name"], rnd, rec["kind"], "agg %.1f slowest wall %.1f" % (rec["agg"], max(u["wall"] for u in rec["users"])), [u["err"] for u in rec["users"] if u["err"]])
                     else:
