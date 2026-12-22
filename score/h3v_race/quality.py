@@ -68,7 +68,10 @@ def main():
         st = next(Path(d).glob("**/dbench/states"))
         for cd in sorted(st.glob("*/runs/h3v_race__q_*")):
             tag = cd.name.replace("h3v_race__", "")
-            arm = "X4" if tag.startswith("q_x4") else next((a for a, (_, t) in ARMS.items() if t == tag), None)
+            new, state = d.name[:1] == "n", cd.parents[1].name
+            if tag.startswith("q_x4") or tag == "q_kill" or (new and state != "head"):
+                continue
+            arm = ("X" if new else "X32") if tag == "q_x" else next((a for a, (_, t) in ARMS.items() if t == tag), None)
             if arm is None or not (cd / "record.json").exists():
                 continue
             m, rec = renders(cd)
@@ -95,22 +98,37 @@ def main():
                          neg_snr_db=-(99.0 if err == 0 else float(10 * np.log10((b ** 2).sum() / err))))
             rows.setdefault(arm, {})[row] = r
             print(arm, row, json.dumps({k: round(v, 5) if isinstance(v, float) else v for k, v in r.items()}), flush=True)
-    # X vs OFF, K vs OFF direct distances (no REF) for context
-    direct = {}
-    for arm in ("X", "K"):
+    # distances to OFF (bf16, native attention), pictures and sound: is X further from bf16 than another bf16 kernel is?
+    to_off = {}
+    for arm in ("X", "X32", "K"):
         for row in sorted(set(media.get(arm, {})) & set(media.get("OFF", {}))):
             fx, fo = frames(media[arm][row]), frames(media["OFF"][row])
             idx = np.linspace(0, len(fo) - 1, 16).round().astype(int)
             with torch.no_grad():
-                direct.setdefault(arm, {})[row] = float(np.mean([float(net(t(fx[i]), t(fo[i]))) for i in idx]))
+                lp = [float(net(t(fx[i]), t(fo[i]))) for i in idx]
+            (ax, sr), (ao, _) = audio(media[arm][row]), audio(media["OFF"][row])
+            n = min(ao.shape[-1], ax.shape[-1]); a, b = ax[..., :n], ao[..., :n]; ma, mb = logmel(a, sr), logmel(b, sr)
+            err = float(((a - b) ** 2).sum())
+            to_off.setdefault(arm, {})[row] = {"lpips_mean": float(np.mean(lp)), "lpips_max": float(np.max(lp)), "logmel_l1": float(np.abs(ma - mb).mean()), "mcd_db": mcd(ma, mb),
+                "neg_snr_db": -(99.0 if err == 0 else float(10 * np.log10((b ** 2).sum() / err))), "rms_db": float(10 * np.log10((a ** 2).mean() / (b ** 2).mean()))}
+    direct = {a: {k: v["lpips_mean"] for k, v in m.items()} for a, m in to_off.items()}
+    def pair(p, q, m):
+        rr = sorted(set(p) & set(q))
+        x = np.array([p[i][m] - q[i][m] for i in rr]); g = np.random.default_rng(0); bs = x[g.integers(0, len(x), (20000, len(x)))].mean(1)
+        return {"n": len(rr), "a": float(np.mean([p[i][m] for i in rr])), "b": float(np.mean([q[i][m] for i in rr])), "d": float(x.mean()), "ci95": [float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))]}
+    M5 = ["lpips_mean", "lpips_max", "logmel_l1", "mcd_db", "neg_snr_db"]
+    pairs = {f"to OFF: {p} - {q}": {m: pair(to_off[p], to_off[q], m) for m in M5} for p, q in (("X", "K"), ("X32", "K"), ("X", "X32"))}
+    pairs.update({f"to REF: {p} - {q}": {m: pair(rows[p], rows[q], m) for m in M5} for p, q in (("X", "OFF"), ("X", "K"), ("X", "X32"), ("X32", "OFF"))})
+    loud = {a: [round(v["rms_db"], 2) for v in to_off[a].values()] for a in to_off}
+    print("PAIRS", json.dumps(pairs, indent = 1), "LOUD", json.dumps(loud), flush = True)
     # pairwise identity: KILL vs OFF, K vs OFF, X vs OFF frames
     mets = ["lpips_mean", "lpips_max", "logmel_l1", "mcd_db", "neg_snr_db"]
     off, k = rows.get("OFF", {}), rows.get("K", {})
     rk = sorted(set(off) & set(k))
     floor = {m: float(np.mean([abs(k[i][m] - off[i][m]) for i in rk])) if rk and all(m in k[i] for i in rk) else None for m in mets}
-    res = {"rule": __doc__.split("usage")[0].strip(), "direct_lpips_vs_off": direct, "floor": floor, "n_floor_rows": len(rk), "arms": {}, "info": info, "rows": rows}
+    res = {"rule": __doc__.split("usage")[0].strip(), "direct_lpips_vs_off": direct, "to_off": to_off, "pairs": pairs, "loud": loud, "floor": floor, "n_floor_rows": len(rk), "arms": {}, "info": info, "rows": rows}
     rng = np.random.default_rng(0)
-    for arm in ("X", "X4", "KILL", "K"):
+    for arm in ("X", "X32", "K"):
         x = rows.get(arm, {}); rr = sorted(set(x) & set(off))
         if not rr:
             continue
