@@ -1,0 +1,78 @@
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -765,6 +765,11 @@
+         }
+     }
+     float KQ_rowsum_add[cols_per_thread] = {0.0f};
++#ifdef RDNA3
++    // WMMA on RDNA3 rounds a sum depending on both factors of each product, even if one of them is zero. If the mask separates
++    //     the two columns of a pair for some row, the pair is multiplied as two passes to keep the masked V out of that row.
++    bool mask_splits_pair = false;
++#endif // RDNA3
+ 
+     if constexpr (cols_per_warp == 8) {
+         if (banded_ok && rel_f) {
+@@ -872,6 +877,9 @@
+             }
+         }
+         if (ncols2 > 1 || mask_h) {
++#ifdef RDNA3
++            bool mixed = false;
++#endif // RDNA3
+ #pragma unroll
+             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+@@ -884,7 +892,10 @@
+                     const int i = i0 + T_C_KQ::get_j(l);
+                     const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)) / ncols2;
+ 
+-                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*__half2float(tile_mask[j*(nbatch_fa + 8) + i]);
++                    // The other half of the pair is the partner of this column in the VKQ dot product.
++                    const half2 mask_pair = ((const half2 *) tile_mask)[(j*(nbatch_fa + 8) + i)/2];
++                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*__half2float(i % 2 == 0 ? mask_pair.x : mask_pair.y);
++                    mixed = mixed || isinf(__half2float(mask_pair.x)) != isinf(__half2float(mask_pair.y));
+                 }
+ #else
+ #pragma unroll
+@@ -898,6 +909,9 @@
+                 }
+ #endif // RDNA3
+             }
++#ifdef RDNA3
++            mask_splits_pair = __any(mixed);
++#endif // RDNA3
+         }
+ 
+         // Calculate softmax for each KQ column using the current max. value.
+@@ -1108,6 +1122,17 @@
+                     // Wide version of VKQ_C is column-major.
+ #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                     // AMD matrix C is column-major.
++#ifdef RDNA3
++                    if (mask_splits_pair) {
++                        T_A_VKQ A_odd = A;
++#pragma unroll
++                        for (int l = 0; l < T_A_VKQ::ne; ++l) {
++                            *((uint32_t *) &A.x[l])     &= 0x0000FFFFu;
++                            *((uint32_t *) &A_odd.x[l]) &= 0xFFFF0000u;
++                        }
++                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A_odd, B[k00/(np*T_A_VKQ::J)]);
++                    }
++#endif // RDNA3
+                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+ #else
+                     // swap A and B for CUDA.
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -1561,8 +1561,9 @@
+         halfx16_t       * xD = (halfx16_t       *) D.x;
+         const halfx16_t * xA = (const halfx16_t *) A.x;
+         const halfx16_t * xB = (const halfx16_t *) B.x;
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
++        // Each instruction writes one 16 bit half of D, only the tied variant keeps the other half.
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
+ #else
+         GGML_UNUSED_VARS(D, A, B);
+         NO_DEVICE_CODE;
