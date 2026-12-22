@@ -65,6 +65,37 @@ def gpu_used():
     return v
 
 
+SHA = {}
+
+
+def sha_of(p):
+    s = os.stat(p); k = (p, s.st_ino, s.st_size, s.st_mtime_ns)
+    if k not in SHA:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(8 << 20), b""):
+                h.update(b)
+        SHA[k] = h.hexdigest()
+    return SHA[k]
+
+
+def loaded(pid, d):
+    """sha256 of the engine files the RUNNING server has mapped (/proc/PID/maps), not of what the folder holds; any of them from another folder is an error"""
+    m = {}
+    for l in open("/proc/%d/maps" % pid):
+        p = l.split(None, 5)[5].strip() if len(l.split(None, 5)) > 5 else ""
+        n = os.path.basename(p)
+        if n == "llama-server" or n.startswith(("libllama", "libggml", "libmtmd")):
+            m[n] = p
+    bad = [p for p in m.values() if os.path.dirname(os.path.realpath(p)) != os.path.realpath(d) and os.path.dirname(p) != os.path.realpath(d)]
+    if bad:
+        raise RuntimeError("engine files loaded from another folder than %s: %s" % (d, bad))
+    r = {n: sha_of(p) for n, p in sorted(m.items())}
+    if "llama-server" not in r or not any(n.startswith("libllama.so") for n in r):
+        raise RuntimeError("llama-server / libllama.so not in the process maps: %s" % sorted(r))
+    return r
+
+
 class Server:
     def __init__(self, cell, arm, tag):
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
@@ -87,6 +118,11 @@ class Server:
                 raise RuntimeError("server not healthy in 900 s")
             time.sleep(0.25)
         self.load_s = time.time() - t
+        self.loaded = loaded(self.p.pid, d)
+        want = json.load(open(os.path.join(HERE, "ov_sha.json"))).get(re.sub("(hip|vk)$", "", arm["bin"]), {}) if os.path.exists(os.path.join(HERE, "ov_sha.json")) else {}
+        wrong = {n: (h[:12], want[n][:12]) for n, h in self.loaded.items() if n in want and want[n] != h}
+        if wrong:
+            self.stop(); raise RuntimeError("arm %s runs other binaries than %s: %s" % (arm["name"], arm["bin"], wrong))
 
     def get(self, path, timeout=30):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout); c.request("GET", path); r = c.getresponse().read(); c.close(); return r
@@ -188,10 +224,10 @@ def ids_of(srv, key, text, n):
 def run_arm(cell, arm, rnd, emit):
     tag = "%s_r%d" % (arm["name"], rnd)
     srv = Server(cell["name"], arm, tag)
-    tests = cell["tests"]; G = cell.get("gen", 128)
+    tests = arm.get("tests") or cell["tests"]; G = cell.get("gen", 128)
     try:
         props = json.loads(srv.get("/props", 60)); n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
-        emit({"kind": "launch", "load_s": srv.load_s, "vram_mib": gpu_used(), "n_ctx": n_ctx, "slots": props.get("total_slots"), "preempt": props.get("preempt")})
+        emit({"kind": "launch", "load_s": srv.load_s, "vram_mib": gpu_used(), "n_ctx": n_ctx, "slots": props.get("total_slots"), "preempt": props.get("preempt"), "bin": arm["bin"], "loaded": srv.loaded})
         E = lambda kind, rec, **k: emit(dict(rec, kind=kind, **k))
         m = cell.get("model", cell["name"])
         warm = ids_of(srv, m + ".w", code_text(1, 9000), cell.get("warm", 8192)); srv.ask(warm, 4)
@@ -275,7 +311,7 @@ def main():
                     with open(res, "a") as f:
                         f.write(json.dumps(rec) + "\n")
                     if rec["kind"] in ("launch", "end"):
-                        log(cell["name"], arm["name"], rnd, rec["kind"], {k: rec.get(k) for k in ("load_s", "vram_mib", "n_ctx", "slots")})
+                        log(cell["name"], arm["name"], rnd, rec["kind"], {k: rec.get(k) for k in ("load_s", "vram_mib", "n_ctx", "slots")}, " ".join("%s=%s" % (n, h[:12]) for n, h in (rec.get("loaded") or {}).items() if n == "llama-server" or n.startswith(("libllama.so", "libllama-server", "libggml-cuda", "libggml-hip", "libggml-vulkan"))))
                     elif rec["kind"].startswith("mu"):
                         log(cell["name"], arm["name"], rnd, rec["kind"], "agg %.1f slowest wall %.1f" % (rec["agg"], max(u["wall"] for u in rec["users"])), [u["err"] for u in rec["users"] if u["err"]])
                     else:

@@ -32,6 +32,11 @@ for be, k in (("hip", "u"), ("vk", "uvk")):
                 os.remove(p)
             shutil.copy2(os.path.join(W, "ov", n, f), p, follow_symlinks=False)
         BIN[n + be] = d
+sha = lambda p: __import__("hashlib").sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+want = {n: {f: sha(os.path.join(W, "ov", n, f)) for f in sorted(os.listdir(os.path.join(W, "ov", n))) if not os.path.islink(os.path.join(W, "ov", n, f))} for n in ("r142", "f4")}
+json.dump(want, open(os.path.join(HERE, "ov_sha.json"), "w"), indent=1); shutil.copy(os.path.join(HERE, "ov_sha.json"), O)  # kvb.py checks every running server against it
+if any(want["r142"][f] == want["f4"][f] for f in want["f4"] if f.startswith("libllama.so")):
+    sys.exit("the two overlays hold the same libllama")
 for n, d in BIN.items():
     if not xe.has_gpu(xe.probe(n, d, O), vk=n.endswith("vk")):
         sys.exit("no GPU device in " + n)
