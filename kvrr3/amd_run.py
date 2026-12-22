@@ -59,30 +59,15 @@ def capture(tag, binn, *extra):
     log("PLAN", tag, " ".join(av[2:]), env); return av, env
 
 
-def setf(a, f, v):
-    a = list(a); a[a.index(f) + 1] = str(v); return a
-
-
-cells = []
-for be in ("hip", "vk"):
-    B = capture("B_" + be, "r142" + be); Ap = capture("Ap_" + be, "r142" + be, "--parallel", "1"); D = capture("D_" + be, "f4" + be)
-    C = capture("C_" + be, "r142" + be, "--env", "UNSLOTH_LLAMA_SERVER_PREEMPT=1"); D1 = capture("D1_" + be, "f4" + be, "--env", "UNSLOTH_KV_RESIDENT_SEQS=1")
-    if not (B and D):
-        continue
-    arm = lambda n, b, x, **e: {"name": n, "bin": b + be, "argv": x[0], "env": dict(x[1], **e)}
-    A1 = ([t for t in setf(B[0], "--parallel", 1) if t != "--kv-unified"], {k: v for k, v in B[1].items() if k != "LLAMA_KV_ROWS_DISABLE"})
-    REL = dict(arm("Arel", "rel", A1), tests=["d0", "pp8k", "c16"])  # the untouched release against the r142 overlay
-    TR = {"LLAMA_KVU_FAST_TRACE": "1"}
-    arms = [arm("A", "r142", A1), arm("Ab", "r142", A1), arm("B", "r142", B), arm("D", "f4", D, **TR), REL]
-    if D1 and D1[0] != D[0]:
-        arms.append(arm("D1", "f4", D1, **TR))
-    np = B[0][B[0].index("--parallel") + 1]
-    if np != "4":   # the plain 4-slot plan of the earlier claim
-        B4 = setf(B[0], "--parallel", 4); B4 = B4 if "--kv-unified" in B4 else B4 + ["--kv-unified"]; arms.append(arm("B4", "r142", (B4, B[1])))
-    tests = ["d0", "pp8k", "c16", "deep", "mu2", "mu4"] if M == "g26" else ["d0", "pp8k", "c16", "mu2", "mu4"]
-    cells.append({"name": "%s_%s" % (M, be), "model": M, "free_mib": 0, "rounds": 3, "tests": tests, "deep": 60000, "gen": 128 if M == "g26" else 96, "arms": arms})
+sys.path.insert(0, HERE); import cells_amd  # noqa: E402
+cells = cells_amd.make(M, capture, log)
 json.dump({"cells": cells}, open(os.path.join(O, "plan.json"), "w"), indent=1)
-left = 134 - (time.time() - t0) / 60
-rc = subprocess.run([sys.executable, "-u", os.path.join(HERE, "kvb.py"), "--plan", os.path.join(O, "plan.json"), "--bins", ",".join("%s=%s" % kv for kv in BIN.items()),
-                     "--out", os.path.join(O, "kvb"), "--deadline-min", "%.0f" % left]).returncode
-log("kvb rc", rc); print("AMD_RUN_DONE" if rc == 0 else "AMD_RUN_FAILED")
+rcs = []
+for i, be in enumerate(("hip", "vk")):  # each backend gets an equal share of the time that is left
+    left = (134 - (time.time() - t0) / 60) / (2 - i)
+    names = [c["name"] for c in cells if c["name"].endswith("_" + be)]
+    log("backend", be, "%.0f min" % left, names)
+    rcs.append(subprocess.run([sys.executable, "-u", os.path.join(HERE, "kvb.py"), "--plan", os.path.join(O, "plan.json"), "--bins", ",".join("%s=%s" % kv for kv in BIN.items()),
+                               "--out", os.path.join(O, "kvb"), "--cells", ",".join(names), "--deadline-min", "%.0f" % left]).returncode)
+bad = cells_amd.check(os.path.join(O, "kvb"), M, log)
+log("kvb rc", rcs, "problems", bad); print("AMD_RUN_DONE" if not any(rcs) and not bad else "AMD_RUN_FAILED")
