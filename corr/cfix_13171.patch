@@ -1,0 +1,136 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 2cc338195..308485273 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -677,6 +677,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         KQ_max_new[col] = KQ_max[col];
+     }
+     float KQ_rowsum_add[cols_per_thread] = {0.0f};
++#ifdef RDNA3
++    // WMMA on RDNA3 rounds a sum depending on both factors of each product, even if one of them is zero. If the mask separates
++    //     the two columns of a pair for some row, the pair is multiplied as two passes to keep the masked V out of that row.
++    bool mask_splits_pair = false;
++#endif // RDNA3
+ 
+     if constexpr (cols_per_warp == 8) {
+         if (ncols2 > 1 || mask_h) {
+@@ -742,6 +747,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         }
+     } else { // not Turing mma or T_B_KQ::I > 8
+         if (ncols2 > 1 || mask_h) {
++#ifdef RDNA3
++            bool mixed = false;
++#endif // RDNA3
+ #pragma unroll
+             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+@@ -754,7 +762,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                     const int i = i0 + T_C_KQ::get_j(l);
+                     const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)) / ncols2;
+ 
+-                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*__half2float(tile_mask[j*(nbatch_fa + 8) + i]);
++                    // The other half of the pair is the partner of this column in the VKQ dot product.
++                    const half2 mask_pair = ((const half2 *) tile_mask)[(j*(nbatch_fa + 8) + i)/2];
++                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*__half2float(i % 2 == 0 ? mask_pair.x : mask_pair.y);
++                    mixed = mixed || isinf(__half2float(mask_pair.x)) != isinf(__half2float(mask_pair.y));
+                 }
+ #else
+ #pragma unroll
+@@ -768,6 +779,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                 }
+ #endif // RDNA3
+             }
++#ifdef RDNA3
++            mask_splits_pair = __any(mixed);
++#endif // RDNA3
+         }
+ 
+         // Calculate softmax for each KQ column using the current max. value.
+@@ -973,6 +987,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                     // Wide version of VKQ_C is column-major.
+ #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                     // AMD matrix C is column-major.
++#ifdef RDNA3
++                    if (mask_splits_pair) {
++                        T_A_VKQ A_odd = A;
++#pragma unroll
++                        for (int l = 0; l < T_A_VKQ::ne; ++l) {
++                            *((uint32_t *) &A.x[l])     &= 0x0000FFFFu;
++                            *((uint32_t *) &A_odd.x[l]) &= 0xFFFF0000u;
++                        }
++                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A_odd, B[k00/(np*T_A_VKQ::J)]);
++                    }
++#endif // RDNA3
+                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+ #else
+                     // swap A and B for CUDA.
+diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
+index 7a27624b9..0abfc9a25 100644
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -1561,8 +1561,9 @@ namespace ggml_cuda_mma {
+         halfx16_t       * xD = (halfx16_t       *) D.x;
+         const halfx16_t * xA = (const halfx16_t *) A.x;
+         const halfx16_t * xB = (const halfx16_t *) B.x;
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
++        // Each instruction writes one 16 bit half of D, only the tied variant keeps the other half.
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
+ #else
+         GGML_UNUSED_VARS(D, A, B);
+         NO_DEVICE_CODE;
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 09891d01c..f2a1ba075 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -76,12 +76,12 @@ static __global__ void rope_norm(const T *            x,
+     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
+     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+ 
+-    int       idst = i0 + i1 * s1  + i2 * s2  + i3 * s3;
++    int64_t   idst = i0 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
+     const int ix   = i0 + i1 * s01 + i2 * s02 + i3 * s03;
+     // Fusion optimization: ROPE + VIEW + SET_ROWS.
+     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
+     if (set_rows_stride != 0) {
+-        idst = i1 * s1 + i0;
++        idst = (int64_t) i1 * s1 + i0;
+         idst += row_indices[i2] * set_rows_stride;
+     }
+ 
+@@ -159,14 +159,14 @@ static __global__ void rope_neox(const T *            x,
+     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
+     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+ 
+-    int       idst = i0 / 2 + i1 * s1  + i2 * s2  + i3 * s3;
++    int64_t   idst = i0 / 2 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
+     const int ix   = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+     ggml_cuda_pdl_sync();
+ 
+     // Fusion optimization: ROPE + VIEW + SET_ROWS.
+     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
+     if (set_rows_stride != 0) {
+-        idst = i1 * s1 + i0 / 2;
++        idst = (int64_t) i1 * s1 + i0 / 2;
+         idst += row_indices[i2] * set_rows_stride;
+     }
+ 
+@@ -267,7 +267,7 @@ static __global__ void rope_multi(const T *            x,
+     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
+     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+ 
+-    int       idst = i0 / 2 + i1 * s1  + i2 * s2  + i3 * s3;
++    int64_t   idst = i0 / 2 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
+     const int ix   = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
+ 
+     ggml_cuda_pdl_sync();
+@@ -275,7 +275,7 @@ static __global__ void rope_multi(const T *            x,
+     // Fusion optimization: ROPE + VIEW + SET_ROWS.
+     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
+     if (set_rows_stride != 0) {
+-        idst = i1 * s1 + i0 / 2;
++        idst = (int64_t) i1 * s1 + i0 / 2;
+         idst += row_indices[i2] * set_rows_stride;
+     }
+ 
