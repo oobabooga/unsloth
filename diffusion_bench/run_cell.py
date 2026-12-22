@@ -589,6 +589,11 @@ def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, m
                 fh.write(f"{os.environ['DBENCH_LOAD_ONLY']},{rec['load_s']}\n")
             raise RuntimeError("load only: no render wanted")
 
+        pause = float(os.environ.get("DBENCH_PAUSE_S") or 0)
+        if pause:
+            say(f"pause {pause} s before the first image")
+            time.sleep(pause)
+            say("pause over")
         cadence = opts.get("cadence")
         gap_s = float(opts.get("gap_s") or 0) if cadence == "gapped" else 0.0
         if cadence == "back_to_back":
