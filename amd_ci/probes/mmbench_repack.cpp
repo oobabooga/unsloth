@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         if (!w->extra) { ggml_backend_buffer_free(rb); rb = nullptr; w->buffer = nullptr; w->data = nullptr; break; }
     }
     printf("weight buffer %s\n", rb ? "CPU_REPACK" : "plain");
-    ggml_backend_buffer_t wb = ggml_backend_alloc_ctx_tensors(ctx, ggml_backend_get_default_buffer_type(be));
+    ggml_backend_buffer_t wb = ggml_backend_alloc_ctx_tensors(ctx, be);
     ggml_backend_tensor_set(w, wq.data(), 0, ggml_nbytes(w));
     ggml_backend_tensor_set(x, xf.data(), 0, ggml_nbytes(x));
     double best = 1e30;
