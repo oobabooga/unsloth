@@ -9,7 +9,7 @@ cmd /c "`"$vc`" >nul 2>&1 && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*
 $h = (& git -C "$W\s" rev-parse HEAD); Write-Host "source $h"; if ($h -ne $SHA) { exit 1 }
 [IO.File]::WriteAllText("$W\pin.patch", [IO.File]::ReadAllText("$K\pin.patch").Replace("`r`n", "`n"))  # LF whatever the checkout did
 & git -C "$W\s" -c core.autocrlf=false apply --whitespace=nowarn "$W\pin.patch"; if ($LASTEXITCODE -ne 0) { Write-Host "FATAL: patch"; exit 2 }
-cmake -S "$W\s" -B "$W\b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_NUMBER=13559 -DLLAMA_BUILD_COMMIT=f8a649d *> "$O\configure.log"
+cmake -S "$W\s" -B "$W\b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_NUMBER=13559 -DLLAMA_BUILD_COMMIT=bfc23dd *> "$O\configure.log"
 if ($LASTEXITCODE -ne 0) { Get-Content "$O\configure.log" -Tail 30; exit 3 }
 $t = Get-Date; cmake --build "$W\b" --target llama-server *> "$O\build.log"; $rc = $LASTEXITCODE; Write-Host "build rc=$rc $([int]((Get-Date) - $t).TotalSeconds) s"
 if ($rc -ne 0) { Select-String -Path "$O\build.log" -Pattern "FAILED:|error C|error:" | Select-Object -First 20 | ForEach-Object { Write-Host $_.Line }; exit 4 }
