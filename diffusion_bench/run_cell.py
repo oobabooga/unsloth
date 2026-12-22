@@ -585,6 +585,11 @@ def run(cell: dict, out_root: Path, quiet: bool = False, parity: bool = False, m
         rec["host_after_load"] = C.host_memory()
         say(f"loaded in {rec['load_s']}s: {json.dumps(rec['status'], default = str)[:400]}")
 
+        pause = float(os.environ.get("DBENCH_PAUSE_S") or 0)
+        if pause:
+            say(f"pause {pause} s before the first image")
+            time.sleep(pause)
+            say("pause over")
         cadence = opts.get("cadence")
         gap_s = float(opts.get("gap_s") or 0) if cadence == "gapped" else 0.0
         if cadence == "back_to_back":
