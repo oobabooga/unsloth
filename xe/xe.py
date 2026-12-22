@@ -7,7 +7,7 @@ Arms per model: U = Studio main Auto argv (captured plan-only here, ROCm torch) 
 Uvk = Studio Auto argv captured against uvk; M / Mvk = the U / Uvk argv with fork-only flags (absent from its --help) dropped;
 S_best = Strata default launch (packs: Qwen4, Inkling). Same --threads on every llama.cpp arm when Studio passes none.
 Protocol (fair_r142 qbench): Studio warm request (when --moe-cache-mib) + Strata standard-v1 warm-up, never recorded; scenarios d0, chat, d16k, pp8k, pp32k (was: pp8k, d0,
-d16k, chat; greedy; 256 decode tokens; 3 rounds rotated, fresh server per launch; client clock.
+d16k, chat; greedy; 256 decode tokens; 3 rounds (4 for q4q4, g26, mg30, ink), odd rounds mirrored, fresh server per launch; client clock.
 
   python -u xe.py --work DIR --os linux|windows --models q4q4,g26 [--rounds 3] [--strata 1]
 """
@@ -598,7 +598,7 @@ def main():
         mk("U_aa", "u", st, senv)
         if stv is not None:
             mk("Uvk_aa", "uvk", stv, senvv)
-        groups.append({"name": m, "arms": arms})
+        groups.append({"name": m, "arms": arms, "rounds": {"q4q4": 4, "g26": 4, "mg30": 4, "ink": 4}.get(m, a.rounds)})
         for x in arms:
             log(m, x["name"], " ".join(x["cmd"]), ("DROPPED: %s" % x.get("dropped")) if x.get("dropped") else "")
     if DRY:
