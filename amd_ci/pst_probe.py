@@ -61,7 +61,14 @@ def cases():
         for _ in range(200): np.empty(1 << 20, np.uint8).fill(1)
     def raw():  # malloc'd 50 MB without madvise: what torch and Pillow do
         b = mmap.mmap(-1, 50 << 20); np.frombuffer(b, np.uint8).fill(1)
-    return {"float50": lambda: pic.astype(np.float32), "small200x1M": small, "clip194": lambda: clip.copy(), "plain_mmap50": raw}
+    d = {"float50": lambda: pic.astype(np.float32), "small200x1M": small, "clip194": lambda: clip.copy(), "plain_mmap50": raw}
+    try:
+        import torch; d["torch50"] = lambda: torch.from_numpy(pic).float()
+    except ImportError: pass
+    try:
+        from PIL import Image; im = Image.fromarray(pic); d["pillow4096"] = lambda: im.resize((4096, 4096), Image.NEAREST)
+    except ImportError: pass
+    return d
 
 
 STACKS = {}
@@ -95,9 +102,9 @@ def child(mode, api, avails, reps, path, slab):
     avail0 = meminfo()["MemAvailable"]
     for target in avails:
         t = time.time()
-        while (meminfo()["MemAvailable"] if mode.startswith("anon") else avail0 - len(keep) * slab / G) > target + slab / G:
-            if mode in ("anon", "anonhuge"):
-                p = LIBC.mmap(None, slab, 3, 0x22, -1, 0)
+        while (meminfo()["MemAvailable"] if mode.startswith(("anon", "shmem")) else avail0 - len(keep) * slab / G) > target + slab / G:
+            if mode in ("anon", "anonhuge", "shmem"):  # shmem = python mmap.mmap(-1, n), what Studio pins
+                p = LIBC.mmap(None, slab, 3, 0x21 if mode == "shmem" else 0x22, -1, 0)
                 if mode == "anonhuge": LIBC.madvise(p, slab, 14)
                 ctypes.memset(p, 1, slab)
             else:
@@ -121,7 +128,7 @@ def main():
     a = argparse.ArgumentParser(); a.add_argument("modes"); a.add_argument("--avail", default="6,2,0.8"); a.add_argument("--reps", type=int, default=1); a.add_argument("--dir", default="/tmp"); a.add_argument("--child", action="store_true"); a.add_argument("--slab", type=int, default=512)
     a.add_argument("--lib"); x = a.parse_args(); path = os.path.join(x.dir, "pinprobe.bin")
     if x.child: m, api = x.modes.split(":"); return child(m, api, [float(v) for v in x.avail.split(",")], x.reps, path, x.slab << 20)
-    host(); mi = meminfo(); modes = x.modes.split(","); need = mi["MemAvailable"] + 1 if any(not m.startswith("anon") for m in modes) else 0
+    host(); mi = meminfo(); modes = x.modes.split(","); need = mi["MemAvailable"] + 1 if any(not m.startswith(("anon", "shmem")) for m in modes) else 0
     buf = np.random.default_rng(0).integers(0, 256, 64 << 20, np.uint8).tobytes(); t = time.time()
     for p, n in ((path, need), (path + ".cache", 8)):
         with open(p, "wb", buffering=0) as f:
