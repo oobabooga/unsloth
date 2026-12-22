@@ -6,7 +6,7 @@ osr = dict(l.rstrip().split("=", 1) for l in open("/etc/os-release") if "=" in l
 os_s = f"{osr.get('PRETTY_NAME','Linux').strip(chr(34))} kernel {platform.release()}"
 hip = open(f"{LOGS}/hip-version.txt").read().split()[0] if os.path.exists(f"{LOGS}/hip-version.txt") else "?"
 gpu = f"Radeon 8060S gfx1151 (HIP {hip})"
-model = "unsloth/Qwen4-35B-A3B-GGUF UD-Q2_K_XL @3260a77"
+model = "unsloth/Qwen3-30B-A3B-GGUF UD-Q4_K_XL @d5b1d57 (head predates the qwen4 tokenizer)"
 with open(f"{LOGS}/results.csv", "w", newline="") as f:
     w = csv.writer(f)
     w.writerow(["pr", "machine", "os", "gpu", "model", "test", "arm", "metric", "value", "unit", "sha"])
