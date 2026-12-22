@@ -4,11 +4,26 @@ work, bes, legs = sys.argv[1], sys.argv[2].split(","), sys.argv[3].split(","); r
 K = os.path.dirname(os.path.abspath(__file__)); WIN = os.name == "nt"; TAG = "b13171-mix-036ab38"; O = os.path.join(work, "out"); M = os.path.join(work, "tmp", "m")
 os.makedirs(O, exist_ok=True); os.makedirs(M, exist_ok=True); T0 = time.time()
 log = lambda *a: print("[%7.1f]" % (time.time() - T0), *a, flush=True)
-def dl(url, p):
-    for k in range(5):
+def dl(url, p, sha=None):   # a cut connection ends urllib's read without an error: check the length, resume, and check the sum (AMD CI run 51068725598 lost a job to this)
+    size = None
+    for k in range(12):
+        have = os.path.getsize(p) if os.path.exists(p) else 0
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "drafter-bench/1.0"}), timeout=120) as r, open(p, "wb") as f: shutil.copyfileobj(r, f, 1 << 24)
-            return
+            if size is None or have < size:
+                h = {"User-Agent": "drafter-bench/1.0"}
+                if have and size: h["Range"] = "bytes=%d-" % have
+                with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=120) as r:
+                    part = r.status == 206; n = int(r.headers.get("Content-Length") or 0); size = size or n or None
+                    with open(p, "ab" if part else "wb") as f: shutil.copyfileobj(r, f, 1 << 24)
+                have = os.path.getsize(p)
+            if size and have != size:
+                log("cut at", have, "of", size); os.remove(p) if have > size else None; continue
+            if sha is None: return
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                while b := f.read(1 << 24): h.update(b)
+            if h.hexdigest() == sha: return
+            log("sha mismatch, again from the start", p); os.remove(p); size = None
         except Exception as e: log("retry", k, e); time.sleep(10)
     raise SystemExit("download failed: " + url)
 MU = "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/"; QW = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/"
@@ -17,11 +32,7 @@ F = {"msh": [(MU + "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "638bff03d01a73b9a6ef
 for l in legs:
     for u, sha in F[l]:
         p = os.path.join(M, u.rsplit("/", 1)[1])
-        if not os.path.exists(p):
-            dl(u, p); h = hashlib.sha256()
-            with open(p, "rb") as f:
-                while b := f.read(1 << 24): h.update(b)
-            if h.hexdigest() != sha: raise SystemExit("sha mismatch " + p)
+        dl(u, p, sha)
         log("model", os.path.basename(p))
 bad = 0
 for be in bes:
