@@ -10,6 +10,19 @@ index 1638cd8db327..3a3af9df77c6 100644
      llama-memory.cpp
      llama-moe-cache.cpp
      llama-memory-hybrid.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index decad096d168..ae973a6a38ac 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2470,6 +2470,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    const llama_row_lookahead::use in_use(model.lookahead.get());
++
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
 diff --git a/src/llama-ext.h b/src/llama-ext.h
 index 112d061340b1..fc11dc5680f5 100644
 --- a/src/llama-ext.h
@@ -38,10 +51,10 @@ index 112d061340b1..fc11dc5680f5 100644
  LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 diff --git a/src/llama-lookahead.cpp b/src/llama-lookahead.cpp
 new file mode 100644
-index 000000000000..ab83e7c0d4a2
+index 000000000000..70857f37ddfb
 --- /dev/null
 +++ b/src/llama-lookahead.cpp
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,188 @@
 +#include "llama-lookahead.h"
 +
 +#include "llama-ext.h"
@@ -49,6 +62,7 @@ index 000000000000..ab83e7c0d4a2
 +#include "llama-mmap.h"
 +
 +#include <algorithm>
++#include <chrono>
 +#include <cstdlib>
 +
 +size_t llama_row_lookahead::n_max() {
@@ -79,7 +93,7 @@ index 000000000000..ab83e7c0d4a2
 +            return;
 +        }
 +        once     = true;
-+        once_pos = 0;
++        once_pos = once_check = 0;
 +        t_once   = ggml_time_us();
 +        if (!thread.joinable()) {
 +            thread = std::thread([this] { run(); });
@@ -89,10 +103,9 @@ index 000000000000..ab83e7c0d4a2
 +}
 +
 +bool llama_row_lookahead::read_next() {
-+    const size_t size  = ggml_nbytes(tensor);
-+    const size_t chunk = 32u << 20; // the rows of a new prompt wait for at most one of these
-+    const char * base  = (const char *) tensor->data;
-+    if (once_pos % (8*chunk) == 0) {
++    const size_t size = ggml_nbytes(tensor);
++    const char * base = (const char *) tensor->data;
++    if (once_pos >= once_check) {
 +        // pages of the table that were read already count as available
 +        const size_t avail = llama_get_memory_available();
 +        if (avail < size + read_once_reserve()) {
@@ -100,12 +113,19 @@ index 000000000000..ab83e7c0d4a2
 +                    tensor->name, once_pos >> 20, avail >> 20, (size + read_once_reserve()) >> 20);
 +            return false;
 +        }
++        once_check = once_pos + (256u << 20);
 +    }
-+    const size_t n = std::min(chunk, size - once_pos);
++    const size_t  n  = std::min(once_chunk, size - once_pos);
++    const int64_t t0 = ggml_time_us();
 +    llama_prefetch({ { base + once_pos, n } });
-+    // the call may only start the reads: wait for the chunk before, so that no more than two are in flight
-+    if (once_pos > 0) {
-+        (void) *(const volatile char *) (base + once_pos - 1);
++    // the call may only start the read: wait for its end, so that never more than one chunk is in the way of another read
++    (void) *(const volatile char *) (base + once_pos + n - 1);
++    const int64_t t = ggml_time_us() - t0;
++    // about 5 ms per chunk
++    if (t > 8000 && once_chunk > (512u << 10)) {
++        once_chunk /= 2;
++    } else if (t < 3000 && once_chunk < (32u << 20)) {
++        once_chunk *= 2;
 +    }
 +    once_pos += n;
 +    if (once_pos < size) {
@@ -113,6 +133,21 @@ index 000000000000..ab83e7c0d4a2
 +    }
 +    LLAMA_LOG_INFO("%s: '%s' was read into the RAM, %zu MiB in %.1f s\n", __func__, tensor->name, size >> 20, (ggml_time_us() - t_once)/1e6);
 +    return false;
++}
++
++void llama_row_lookahead::read_rows(const std::vector<int32_t> & rows) {
++    for (size_t i = 0; i < rows.size() && !stop && owner_cur >= 0;) {
++        const size_t  n  = std::min(n_rows_call, rows.size() - i);
++        const int64_t t0 = ggml_time_us();
++        llama_prefetch_rows(tensor, rows.data() + i, n);
++        const int64_t t = ggml_time_us() - t0;
++        if (t > 100000 && n_rows_call > 16) {
++            n_rows_call /= 2;
++        } else if (t < 30000 && n_rows_call < 8192) {
++            n_rows_call *= 2;
++        }
++        i += n;
++    }
 +}
 +
 +void llama_row_lookahead::push(llama_seq_id owner, llama_pos pos, size_t n_tokens, std::vector<int32_t> rows) {
@@ -168,6 +203,10 @@ index 000000000000..ab83e7c0d4a2
 +            return;
 +        }
 +        if (queue.empty()) {
++            if (n_use > 0 || ggml_time_us() - t_use < 200000) {
++                cv.wait_for(lock, std::chrono::milliseconds(20));
++                continue;
++            }
 +            lock.unlock();
 +            const bool more = read_next();
 +            lock.lock();
@@ -178,7 +217,7 @@ index 000000000000..ab83e7c0d4a2
 +        queue.pop_front();
 +        owner_cur = cur.owner;
 +        lock.unlock();
-+        llama_prefetch_rows(tensor, cur.rows.data(), cur.rows.size());
++        read_rows(cur.rows);
 +        lock.lock();
 +        if (owner_cur >= 0) {
 +            auto & ranges = done[cur.owner];
@@ -206,14 +245,15 @@ index 000000000000..ab83e7c0d4a2
 +}
 diff --git a/src/llama-lookahead.h b/src/llama-lookahead.h
 new file mode 100644
-index 000000000000..36f99bf823a8
+index 000000000000..017d08114744
 --- /dev/null
 +++ b/src/llama-lookahead.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,90 @@
 +#pragma once
 +
 +#include "llama.h"
 +
++#include <atomic>
 +#include <condition_variable>
 +#include <cstdint>
 +#include <deque>
@@ -225,7 +265,8 @@ index 000000000000..36f99bf823a8
 +
 +// one background thread that reads a lazily read table before its rows are needed. Not created if both are off (unset or 0)
 +//   LLAMA_LAZY_LOOKAHEAD: the rows of the prompt tokens that follow the current ubatch, so that the disk works while the ubatches compute
-+//   LLAMA_LAZY_READ_ONCE: the whole table once after the load, while no prompt has rows to read, if the RAM has room for it
++//   LLAMA_LAZY_READ_ONCE: the whole table once after the load, if the RAM has room for it. Only while the model is idle, in steps of about
++//     5 ms, so that it does not hold up the reads of a prompt on any disk
 +struct llama_row_lookahead {
 +    // tokens to read ahead, 0 = off
 +    static size_t n_max();
@@ -249,8 +290,19 @@ index 000000000000..36f99bf823a8
 +    // start to read the whole table (LLAMA_LAZY_READ_ONCE), call it when the load is over. It ends early when the RAM gets short
 +    void read_once();
 +
++    // a batch runs: read_once() pauses
++    struct use {
++        use(llama_row_lookahead * la) : la(la) { if (la) { la->n_use++; } }
++        ~use() { if (la) { la->t_use = ggml_time_us(); la->n_use--; } }
++        use(const use &) = delete;
++        use & operator=(const use &) = delete;
++    private:
++        llama_row_lookahead * la;
++    };
++
 +private:
 +    void run();
++    void read_rows(const std::vector<int32_t> & rows); // in calls of at most about 100 ms, until stop or clear()
 +    bool read_next(); // false = nothing left to read
 +
 +    const ggml_tensor * tensor;
@@ -258,7 +310,7 @@ index 000000000000..36f99bf823a8
 +    std::mutex              mutex;
 +    std::condition_variable cv;
 +    std::thread             thread;
-+    bool                    stop = false;
++    std::atomic<bool>       stop { false };
 +
 +    struct part {
 +        llama_seq_id         owner;
@@ -267,13 +319,20 @@ index 000000000000..36f99bf823a8
 +        std::vector<int32_t> rows;
 +    };
 +    std::deque<part> queue;
-+    llama_seq_id     owner_cur = -1; // of the part being read, -1 if none or cleared
++    std::atomic<llama_seq_id> owner_cur { -1 }; // of the part being read, -1 if none or cleared
 +
 +    std::map<llama_seq_id, std::vector<std::pair<llama_pos, llama_pos>>> done;
 +
-+    bool    once     = false;
-+    size_t  once_pos = 0; // bytes of the table read by read_once()
-+    int64_t t_once   = 0; // us
++    std::atomic<int>     n_use { 0 };
++    std::atomic<int64_t> t_use { 0 }; // us, end of the last use
++
++    size_t  n_rows_call = 64;  // rows per call, follows the speed of the disk
++
++    bool    once       = false;
++    size_t  once_pos   = 0; // bytes of the table read by read_once()
++    size_t  once_check = 0; // the next look at the available RAM
++    size_t  once_chunk = 512u << 10; // follows the speed of the disk
++    int64_t t_once     = 0; // us
 +
 +    size_t n_pushed  = 0; // rows
 +    size_t n_dropped = 0;
