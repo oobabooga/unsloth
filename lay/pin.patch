@@ -11,7 +11,7 @@ index 1638cd8db327..3a3af9df77c6 100644
      llama-moe-cache.cpp
      llama-memory-hybrid.cpp
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 112d061340b1..48965e68886e 100644
+index 112d061340b1..a539552e00e5 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -140,6 +140,17 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
@@ -22,22 +22,22 @@ index 112d061340b1..48965e68886e 100644
 +// 0 if off, or if the model has no such table
 +LLAMA_API size_t llama_model_lookahead_n_tokens(const struct llama_model * model);
 +
-+// start reading the rows of tokens[n_prev, n_tokens) for owner (any number, e.g. a server slot), does not wait
++// start reading the rows of tokens[n_prev, n_tokens), the next tokens of sequence seq_id from position pos on, does not wait
 +// the n_prev tokens before them (at most 2 are used) select rows too, LLAMA_TOKEN_NULL = an image token
-+LLAMA_API void llama_model_lookahead(const struct llama_model * model, int32_t owner, const llama_token * tokens, size_t n_tokens, size_t n_prev);
++LLAMA_API void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev);
 +
-+// the owner's prompt ended or was cancelled: do not read the rest
-+LLAMA_API void llama_model_lookahead_clear(const struct llama_model * model, int32_t owner);
++// the prompt of the sequence ended or was cancelled: do not read the rest
++LLAMA_API void llama_model_lookahead_clear(const struct llama_model * model, llama_seq_id seq_id);
 +
  LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
  
  LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 diff --git a/src/llama-lookahead.cpp b/src/llama-lookahead.cpp
 new file mode 100644
-index 000000000000..834927c408f1
+index 000000000000..fd0208f11d68
 --- /dev/null
 +++ b/src/llama-lookahead.cpp
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,98 @@
 +#include "llama-lookahead.h"
 +
 +#include "llama-impl.h"
@@ -54,24 +54,14 @@ index 000000000000..834927c408f1
 +    return n;
 +}
 +
-+static size_t llama_row_lookahead_slot(int32_t row) {
-+    return (uint32_t) row * 2654435761u >> 12; // 2^20 entries
-+}
-+
-+void llama_row_lookahead::push(int32_t owner, std::vector<int32_t> rows) {
++void llama_row_lookahead::push(llama_seq_id owner, llama_pos pos, size_t n_tokens, std::vector<int32_t> rows) {
 +    if (rows.empty()) {
 +        return;
 +    }
 +    {
 +        std::lock_guard<std::mutex> lock(mutex);
-+        if (seen.empty()) {
-+            seen.resize(1u << 20);
-+        }
-+        for (const int32_t row : rows) {
-+            seen[llama_row_lookahead_slot(row)] = row + 1;
-+        }
 +        n_pushed += rows.size();
-+        queue.emplace_back(owner, std::move(rows));
++        queue.push_back({ owner, pos, pos + (llama_pos) n_tokens, std::move(rows) });
 +        if (!thread.joinable()) {
 +            LLAMA_LOG_INFO("%s: reading the rows of '%s' up to %zu prompt tokens ahead (LLAMA_LAZY_LOOKAHEAD)\n", __func__, tensor->name, n_max());
 +            thread = std::thread([this] { run(); });
@@ -80,37 +70,31 @@ index 000000000000..834927c408f1
 +    cv.notify_one();
 +}
 +
-+void llama_row_lookahead::clear(int32_t owner) {
++void llama_row_lookahead::clear(llama_seq_id owner) {
 +    std::lock_guard<std::mutex> lock(mutex);
 +    for (auto it = queue.begin(); it != queue.end();) {
-+        if (it->first != owner) {
++        if (it->owner != owner) {
 +            ++it;
 +            continue;
 +        }
-+        for (const int32_t row : it->second) {
-+            seen[llama_row_lookahead_slot(row)] = 0;
-+        }
-+        n_dropped += it->second.size();
++        n_dropped += it->rows.size();
 +        it = queue.erase(it);
 +    }
++    if (owner_cur == owner) {
++        owner_cur = -1;
++    }
++    done.erase(owner);
 +}
 +
-+bool llama_row_lookahead::covers(const int32_t * rows, size_t n_rows) {
-+    if (n_rows < 1024) {
-+        return false; // a decode step, its own prefetch is cheap
-+    }
++bool llama_row_lookahead::covers(llama_seq_id owner, llama_pos pos) {
 +    std::lock_guard<std::mutex> lock(mutex);
-+    if (seen.empty()) {
-+        return false;
++    bool res = false;
++    const auto it = done.find(owner);
++    if (it != done.end()) {
++        for (const auto & range : it->second) {
++            res = res || (pos >= range.first && pos < range.second);
++        }
 +    }
-+    const size_t step = std::max<size_t>(1, n_rows/251);
-+    size_t n = 0, n_seen = 0;
-+    for (size_t i = 0; i < n_rows; i += step) {
-+        n++;
-+        n_seen += seen[llama_row_lookahead_slot(rows[i])] == rows[i] + 1;
-+    }
-+    // later rows overwrite some of the entries: 1/7 after 10K tokens, 1/3 after 25K
-+    const bool res = n_seen*2 >= n;
 +    (res ? n_covered : n_missed)++;
 +    return res;
 +}
@@ -122,11 +106,21 @@ index 000000000000..834927c408f1
 +        if (stop) {
 +            return;
 +        }
-+        const std::vector<int32_t> rows = std::move(queue.front().second);
++        const part cur = std::move(queue.front());
 +        queue.pop_front();
++        owner_cur = cur.owner;
 +        lock.unlock();
-+        llama_prefetch_rows(tensor, rows.data(), rows.size());
++        llama_prefetch_rows(tensor, cur.rows.data(), cur.rows.size());
 +        lock.lock();
++        if (owner_cur >= 0) {
++            auto & ranges = done[cur.owner];
++            if (!ranges.empty() && cur.pos >= ranges.back().first && cur.pos <= ranges.back().second) {
++                ranges.back().second = std::max(ranges.back().second, cur.pos_end);
++            } else {
++                ranges.emplace_back(cur.pos, cur.pos_end);
++            }
++            owner_cur = -1;
++        }
 +    }
 +}
 +
@@ -138,23 +132,24 @@ index 000000000000..834927c408f1
 +    cv.notify_one();
 +    if (thread.joinable()) {
 +        thread.join();
-+        LLAMA_LOG_INFO("%s: %zu rows of '%s' read ahead (%zu dropped), %zu prompt ubatches found theirs on the way, %zu did not\n", __func__,
++        LLAMA_LOG_INFO("%s: %zu rows of '%s' read ahead (%zu dropped), %zu prompt tokens found theirs in memory, %zu did not\n", __func__,
 +                n_pushed, tensor->name, n_dropped, n_covered, n_missed);
 +    }
 +}
 diff --git a/src/llama-lookahead.h b/src/llama-lookahead.h
 new file mode 100644
-index 000000000000..6a402b10029a
+index 000000000000..15c380baf97d
 --- /dev/null
 +++ b/src/llama-lookahead.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,58 @@
 +#pragma once
 +
-+#include "ggml.h"
++#include "llama.h"
 +
 +#include <condition_variable>
 +#include <cstdint>
 +#include <deque>
++#include <map>
 +#include <mutex>
 +#include <thread>
 +#include <utility>
@@ -169,15 +164,15 @@ index 000000000000..6a402b10029a
 +    llama_row_lookahead(const ggml_tensor * tensor) : tensor(tensor) {}
 +    ~llama_row_lookahead();
 +
-+    // owner: e.g. a server slot
-+    void push(int32_t owner, std::vector<int32_t> rows);
++    // the rows of the tokens at positions [pos, pos + n_tokens) of sequence owner
++    void push(llama_seq_id owner, llama_pos pos, size_t n_tokens, std::vector<int32_t> rows);
 +
 +    // drop what the thread has not started yet, at most one push is still read after this
-+    void clear(int32_t owner);
++    void clear(llama_seq_id owner);
 +
-+    // whether the rows were handed to the thread lately (a sample of them is looked up)
++    // whether the thread is done with the rows of this token
 +    // a wrong answer costs time only: a row that was not prefetched is read by the page fault of its first use
-+    bool covers(const int32_t * rows, size_t n_rows);
++    bool covers(llama_seq_id owner, llama_pos pos);
 +
 +private:
 +    void run();
@@ -186,14 +181,23 @@ index 000000000000..6a402b10029a
 +
 +    std::mutex              mutex;
 +    std::condition_variable cv;
-+    std::deque<std::pair<int32_t, std::vector<int32_t>>> queue;
-+    std::vector<int32_t>    seen; // direct-mapped, row + 1
 +    std::thread             thread;
 +    bool                    stop = false;
 +
++    struct part {
++        llama_seq_id         owner;
++        llama_pos            pos;
++        llama_pos            pos_end;
++        std::vector<int32_t> rows;
++    };
++    std::deque<part> queue;
++    llama_seq_id     owner_cur = -1; // of the part being read, -1 if none or cleared
++
++    std::map<llama_seq_id, std::vector<std::pair<llama_pos, llama_pos>>> done;
++
 +    size_t n_pushed  = 0; // rows
 +    size_t n_dropped = 0;
-+    size_t n_covered = 0; // ubatches whose rows were on their way
++    size_t n_covered = 0; // prompt tokens whose rows were there in time
 +    size_t n_missed  = 0;
 +};
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
@@ -236,7 +240,7 @@ index 5f158b6af8c0..df0369b08745 100644
  #else
      for (const auto & range : mr) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index fe3cb0001da1..f7948b2b1d74 100644
+index fe3cb0001da1..32df341bbf6a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1588,7 +1588,15 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
@@ -266,7 +270,7 @@ index fe3cb0001da1..f7948b2b1d74 100644
      }
  
      // populate tensors_by_name
-@@ -3799,6 +3811,29 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
+@@ -3799,6 +3811,30 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
      return model->hparams.n_expert;
  }
  
@@ -275,7 +279,7 @@ index fe3cb0001da1..f7948b2b1d74 100644
 +    return model->lookahead && !model->lookahead_rows(&token, 1, 0).empty() ? llama_row_lookahead::n_max() : 0;
 +}
 +
-+void llama_model_lookahead(const struct llama_model * model, int32_t owner, const llama_token * tokens, size_t n_tokens, size_t n_prev) {
++void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev) {
 +    if (!model->lookahead) {
 +        return;
 +    }
@@ -283,13 +287,14 @@ index fe3cb0001da1..f7948b2b1d74 100644
 +    const size_t n_part = 512;
 +    for (size_t i = n_prev; i < n_tokens; i += n_part) {
 +        const size_t n_ctx = std::min<size_t>(i, 2);
-+        model->lookahead->push(owner, model->lookahead_rows(tokens + i - n_ctx, std::min(n_part, n_tokens - i) + n_ctx, n_ctx));
++        const size_t n     = std::min(n_part, n_tokens - i);
++        model->lookahead->push(seq_id, pos + (llama_pos) (i - n_prev), n, model->lookahead_rows(tokens + i - n_ctx, n + n_ctx, n_ctx));
 +    }
 +}
 +
-+void llama_model_lookahead_clear(const struct llama_model * model, int32_t owner) {
++void llama_model_lookahead_clear(const struct llama_model * model, llama_seq_id seq_id) {
 +    if (model->lookahead) {
-+        model->lookahead->clear(owner);
++        model->lookahead->clear(seq_id);
 +    }
 +}
 +
@@ -334,7 +339,7 @@ index f41bf00995dd..316fcf718ee2 100644
      // if false, the derived model does not use the LM head and builds its own output
      virtual bool has_lm_head() const { return true; }
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91a0217..0f8c9d6d1707 100644
+index f485d91a0217..31cf6aaf23d2 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1609,6 +1609,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
@@ -399,7 +404,7 @@ index f485d91a0217..0f8c9d6d1707 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1679,37 +1723,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1679,38 +1723,24 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      }
  
      for (int64_t i = 0; i < n_tokens; ++i) {
@@ -435,14 +440,23 @@ index f485d91a0217..0f8c9d6d1707 100644
      {
          ggml_tensor * ple = model.per_layer_tok_embd;
  
--        const bool prefetch = model.can_prefetch.count(ple);
-+        // the rows of a prompt can be on their way already (LLAMA_LAZY_LOOKAHEAD)
-+        const bool prefetch = model.can_prefetch.count(ple) && !(model.lookahead && model.lookahead->covers(idx.data(), idx.size()));
-         if (prefetch) {
+         const bool prefetch = model.can_prefetch.count(ple);
+-        if (prefetch) {
++        if (prefetch && model.lookahead && n_tokens >= 64) {
++            // part of a prompt: the rows of most tokens are there already (LLAMA_LAZY_LOOKAHEAD)
++            std::vector<int32_t> rest;
++            for (int64_t i = 0; i < n_tokens; ++i) {
++                if (!model.lookahead->covers(ubatch->seq_id[i][0], ubatch->pos[i])) {
++                    rest.insert(rest.end(), idx.begin() + i*n_heads, idx.begin() + (i + 1)*n_heads);
++                }
++            }
++            llama_prefetch_rows(ple, rest.data(), rest.size());
++        } else if (prefetch) {
              llama_prefetch_rows(ple, idx.data(), idx.size());
          }
+     }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1519..ff3ef0cd1246 100644
+index 7907794b1519..da20324ff411 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -369,6 +369,9 @@ struct server_slot {
@@ -489,7 +503,7 @@ index 7907794b1519..ff3ef0cd1246 100644
 +                            for (int32_t i = n_beg - n_prev; i < n_end; ++i) {
 +                                toks.push_back(input_tokens[i]);
 +                            }
-+                            llama_model_lookahead(model_tgt, slot.id, toks.data(), toks.size(), n_prev);
++                            llama_model_lookahead(model_tgt, slot.id, slot.prompt.tokens.pos_next() + (n_beg - slot.prompt.n_tokens()), toks.data(), toks.size(), n_prev);
 +                            slot.n_lookahead = n_end;
 +                        }
 +                    }

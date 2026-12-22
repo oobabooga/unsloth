@@ -32,7 +32,7 @@ def ctrl_c(p):  # a normal stop: Ctrl+C in the server's own console
     try: rc = p.wait(90)
     except Exception: p.kill(); p.wait(); rc = "KILLED"
     return rc, round(time.time() - t, 1)
-SET = [("hello", 0, 0, 4), ("8K cold 1", 0, 8192, 4), ("8K cold 2", 8192, 8192, 4), ("32K cold", 16384, 32768, 4), ("8K warm", 0, 8192, 128)]
+SET = [("hello", 0, 0, 4), ("8K cold 1", 0, 8192, 4), ("8K cold 2", 8192, 8192, 4), ("32K cold", 16384, 32768, 4), ("8K warm", 0, 8192, 4), ("0.5K new, decode", 49152, 500, 384), ("0.5K new 2, decode", 50000, 500, 384)]
 def start(arm, rnd):
     how = purge(); lf = os.path.join(OUT, "%s_%d.log" % (arm, rnd)); r = {"arm": arm, "round": rnd, "how": how, "req": []}; rows.append(r); p = None
     try:
@@ -56,9 +56,10 @@ def leave(o, wait):  # a client that asks for a 50K prompt and goes away
 print("threads", os.cpu_count(), "text", len(src), "files", FILES, "extra", EXTRA, flush=True); O = ["today", "patch", "once", "ram"]; start("today", 9)  # thrown away
 for i in range(N):
     for a in (O if i % 2 == 0 else O[::-1]): start(a, i)
-R = [r for r in rows if r["round"] != 9]; ok = not any(r.get("err") for r in rows); print("\n%-10s" % "median" + "".join("%10s" % a for a in O) + "   patch/today per round")
+R = [r for r in rows if r["round"] != 9]; ok = not any(r.get("err") for r in rows); print("\n%-20s" % "median tok/s" + "".join("%10s" % a for a in O) + "   patch/today per round, once/today per round")
 for k, s in enumerate(SET):
-    v = {a: [r["req"][k]["tps"] for r in R if r["arm"] == a and not r.get("err")] for a in O}; print("%-10s" % s[0] + "".join("%10s" % ("%.0f" % st.median(v[a]) if v[a] else "-") for a in O) + "   " + str(["%+.1f%%" % (100 * (b / a - 1)) for a, b in zip(v["today"], v["patch"])]), flush=True)
+    f = "dec" if "decode" in s[0] else "tps"; v = {a: [r["req"][k][f] for r in R if r["arm"] == a and not r.get("err")] for a in O}
+    print("%-20s" % s[0] + "".join("%10s" % ("%.0f" % st.median(v[a]) if v[a] else "-") for a in O) + "   " + "  ".join(str(["%+.1f%%" % (100 * (b / a - 1)) for a, b in zip(v["today"], v[x])]) for x in ("patch", "once")), flush=True)
 for i in range(N):
     v = {tuple(q["sha"] for q in r["req"]) for r in R if r["round"] == i and not r.get("err")}; ok = ok and len(v) == 1; print("TEXT round %d: %s" % (i, "identical in all arms" if len(v) == 1 else v), flush=True)
 purge(); p, f, _ = launch("patch", os.path.join(OUT, "cancel.log")); s = leave(1000000, 3); s.close(); time.sleep(3); a = disk(); time.sleep(3); b = disk(); q = http("completion", {"prompt": src[1300000:1330000], "n_predict": 4, "cache_prompt": False})
