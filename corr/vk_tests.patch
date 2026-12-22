@@ -1,0 +1,128 @@
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5015,6 +5015,9 @@
+     const std::array<int64_t, 4> ne;
+     const float eps;
+     const bool broadcast;
++    const bool with_fill; // an independent node that the backend must not place between the two
++    ggml_tensor * a_in = nullptr, * b_in = nullptr, * kv_in = nullptr;
++    ggml_backend_t sched_backend = nullptr;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -5024,13 +5027,13 @@
+     bool run_whole_graph() override { return true; }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR4(type, ne, eps, broadcast);
++        return with_fill ? VARS_TO_STR5(type, ne, eps, broadcast, with_fill) : VARS_TO_STR4(type, ne, eps, broadcast);
+     }
+ 
+     test_add_rms_norm(ggml_type type = GGML_TYPE_F32,
+             std::array<int64_t, 4> ne = {64, 5, 4, 3},
+-            float eps = 1e-6f, bool broadcast = false)
+-        : type(type), ne(ne), eps(eps), broadcast(broadcast) {}
++            float eps = 1e-6f, bool broadcast = false, bool with_fill = false)
++        : type(type), ne(ne), eps(eps), broadcast(broadcast), with_fill(with_fill) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         std::array<int64_t, 4> broadcast_dims = {ne[0]*2, ne[1]*3, ne[2]*3, ne[3]*4};
+@@ -5038,9 +5041,12 @@
+         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, broadcast ? broadcast_dims.data() : ne.data());
+         ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+ 
+-        ggml_set_param(a);
++        a_in = a; b_in = b;
++        kv_in = with_fill ? ggml_new_tensor_1d(ctx, type, 64) : nullptr;
++
++        if (!with_fill) { ggml_set_param(a); }
+         ggml_set_name(a, "a");
+-        ggml_set_param(b);
++        if (!with_fill) { ggml_set_param(b); }
+         ggml_set_name(b, "b");
+ 
+         // ADD operation followed by RMS_NORM
+@@ -5057,6 +5063,36 @@
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             init_tensor_uniform(t, -10.f, 10.f);
+         }
++        if (with_fill) {
++            std::mt19937 rng(2);
++            std::vector<float> va(ggml_nelements(a_in)), vb(ggml_nelements(b_in));
++            for (size_t i = 0; i < vb.size(); ++i) {
++                va[i] = (float) (rng() >> 8) * (2.0f / 16777216.0f) - 1.0f;
++                vb[i] = (float) (rng() >> 8) * (2.0f / 16777216.0f) - 1.0f;
++            }
++            ggml_backend_tensor_set(a_in, va.data(), 0, va.size() * sizeof(float));
++            ggml_backend_tensor_set(b_in, vb.data(), 0, vb.size() * sizeof(float));
++        }
++    }
++
++    bool deterministic(ggml_backend_t backend) override { sched_backend = backend; return with_fill; }
++
++    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
++        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true });
++        ggml_cgraph * g = ggml_new_graph(ctx);
++        ggml_tensor * out = ggml_rms_norm(ctx, ggml_add(ctx, a_in, b_in), eps);
++        ggml_set_output(out);
++        ggml_build_forward_expand(g, out);
++        ggml_build_forward_expand(g, ggml_fill(ctx, kv_in, 0.0f));
++        ggml_backend_t cpu = ggml_backend_dev_type(ggml_backend_get_device(sched_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU ? nullptr : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++        ggml_backend_t backends[2] = { sched_backend, cpu };
++        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, cpu ? 2 : 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
++        ggml_backend_sched_graph_compute(sched, g);
++        const bool ok = test_case::same_output(t1, out) && test_case::same_output(t1, t2);
++        ggml_backend_sched_free(sched);
++        if (cpu) { ggml_backend_free(cpu); }
++        ggml_free(ctx);
++        return ok;
+     }
+ 
+     float grad_eps() override {
+@@ -10088,6 +10124,29 @@
+     }
+ };
+ 
++// each row keeps only the first column of one block, so the result is wrong if the max of that block is lost
++struct test_soft_max_sparse_mask : public test_soft_max {
++    const int64_t block_size;
++
++    std::string vars() override {
++        return test_soft_max::vars() + "," + VAR_TO_STR(block_size);
++    }
++
++    test_soft_max_sparse_mask(int64_t n_blocks, int64_t block_size, bool sinks)
++        : test_soft_max(GGML_TYPE_F32, {n_blocks*block_size, n_blocks, 1, 1}, true, sinks), block_size(block_size) {}
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_soft_max::initialize_tensors(ctx);
++
++        ggml_tensor * mask = ggml_get_tensor(ctx, "mask");
++        std::vector<float> data(ggml_nelements(mask), -INFINITY);
++        for (int64_t row = 0; row < ne[1]; row++) {
++            data[row*(ne[0] + block_size)] = 0.0f;
++        }
++        ggml_backend_tensor_set(mask, data.data(), 0, ggml_nbytes(mask));
++    }
++};
++
+ // GGML_OP_SOFT_MAX_BACK
+ struct test_soft_max_back : public test_case {
+     const ggml_type type;
+@@ -18597,6 +18656,7 @@
+         }
+         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
+     }
++    test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {2880, 1, 1, 1}, 1e-5f, false, true));
+     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
+     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
+     for (int64_t n : { 64, 132, 512, 1024, 2816, 4096, 8192, 16384, 30 }) {
+@@ -20192,6 +20252,8 @@
+     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,      1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
++    test_cases.emplace_back(new test_soft_max_sparse_mask(40, 512, false));
++    test_cases.emplace_back(new test_soft_max_sparse_mask(40, 512, true));
+     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
+ 
+ 
