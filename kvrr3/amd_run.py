@@ -66,8 +66,9 @@ for be in ("hip", "vk"):
         continue
     arm = lambda n, b, x, **e: {"name": n, "bin": b + be, "argv": x[0], "env": dict(x[1], **e)}
     A1 = ([t for t in setf(B[0], "--parallel", 1) if t != "--kv-unified"], {k: v for k, v in B[1].items() if k != "LLAMA_KV_ROWS_DISABLE"})
+    REL = dict(arm("Arel", "rel", A1), tests=["d0", "pp8k", "c16"])  # the untouched release against the r142 overlay
     TR = {"LLAMA_KVU_FAST_TRACE": "1"}
-    arms = [arm("A", "r142", A1), arm("Ab", "r142", A1), arm("B", "r142", B), arm("D", "f4", D, **TR)]
+    arms = [arm("A", "r142", A1), arm("Ab", "r142", A1), arm("B", "r142", B), arm("D", "f4", D, **TR), REL]
     if D1 and D1[0] != D[0]:
         arms.append(arm("D1", "f4", D1, **TR))
     np = B[0][B[0].index("--parallel") + 1]
