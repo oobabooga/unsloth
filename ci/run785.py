@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """unslothai/llama.cpp#785 on gfx1151: HIP graphs off under GGML_CUDA_ENABLE_UNIFIED_MEMORY.
 
-Builds the PR head for HIP gfx1151, then on one binary:
-  ppl    llama-perplexity -c 16384 --chunks 1, KLD vs C at ub 1024, arms C / UK / F at ub 8 and ub 1024
-  bench  llama-bench -p 0 -n 128 -d 0,8192 -r 5, C / F / UK in 3 rotated rounds, then a C / C A/A pair
-  grep   the PR's warning line in every log (expected in F only)
-Arms: C = no unified memory; UK = UMA + GGML_HIP_UMA_GRAPHS=1 (graphs kept, the old behaviour); F = UMA (this PR).
+Follow-up run: is 1-token graph replay correct under unified memory, and what does a narrower gate cost?
+Builds two binaries for HIP gfx1151: F = the PR head, N = the PR head + ci/narrow.patch (under UMA, graphs only for
+1-token batches: off when any SET_ROWS writes more than one row).
+  ppl    llama-perplexity -c 16384 --chunks 1, KLD vs C at ub 1024: ub 1 for C / UK / N, ub 2 and 8 for C / N, ub 1024 N
+  bench  llama-bench -p 0 -n 128 -d 0,8192 -r 5, C / F / N / UK in 4 rotated rounds, then a C / C A/A pair
+  grep   'HIP graphs off' in every log (expected in F and N only)
+Arms: C = no UMA; UK = UMA + GGML_HIP_UMA_GRAPHS=1 (graphs kept); F = UMA (this PR); N = UMA (narrow gate).
 Writes OUT/results.csv, OUT/SUMMARY.md, OUT/status.json and one log per run.
 """
 import csv, hashlib, json, os, platform, re, shutil, statistics, subprocess, sys, threading, time, urllib.request
@@ -20,9 +22,11 @@ WIKI = ("https://raw.githubusercontent.com/oobabooga/unsloth/4908a0c9bb53547b8d9
 THEROCK_IDX = "https://repo.amd.com/rocm/whl/gfx1151/"
 MODEL_NAME = "Qwen4-35B-A3B UD-Q4_K_XL"
 UMA = {"GGML_CUDA_ENABLE_UNIFIED_MEMORY": "1"}
-ARMS = {"C": {}, "UK": dict(UMA, GGML_HIP_UMA_GRAPHS="1"), "F": dict(UMA)}
-ENG = r"HIP graphs off: GGML_CUDA_ENABLE_UNIFIED_MEMORY is set"
+ARMS = {"C": {}, "UK": dict(UMA, GGML_HIP_UMA_GRAPHS="1"), "F": dict(UMA), "N": dict(UMA)}
+BIN = {"C": "F", "UK": "F", "F": "F", "N": "N"}
+ENG = r"HIP graphs off"
 THREADS = 16
+BINS = {}
 
 W = os.path.abspath(sys.argv[1]); OUT = os.path.join(W, "out"); os.makedirs(OUT, exist_ok=True)
 T0 = time.time()
@@ -122,8 +126,8 @@ def hip_env():
                  "-DCMAKE_HIP_COMPILER=" + os.path.join(llvm, "clang++")]
 
 
-def build():
-    S = os.path.join(W, "src"); shutil.rmtree(S, ignore_errors=True); os.makedirs(S)
+def build(tag, patch=None):
+    S = os.path.join(W, "src" + tag); shutil.rmtree(S, ignore_errors=True); os.makedirs(S)
     gl = os.path.join(OUT, "git.log")
     for c in (["git", "init", "-q"], ["git", "fetch", "-q", "--depth", "1", REPO_URL, SHA], ["git", "checkout", "-q", "FETCH_HEAD"]):
         if run(c, gl, cwd=S):
@@ -132,6 +136,10 @@ def build():
     st["built_sha"] = head
     if head != SHA or "disable_due_to_uma" not in open(os.path.join(S, "ggml/src/ggml-cuda/graph.cuh")).read():
         st["void"].append("checkout is not the PR head (%s)" % head); return None
+    if patch:
+        if run(["git", "apply", "--index", patch], gl, cwd=S):
+            st["void"].append("patch %s did not apply" % patch); return None
+        st["patched_" + tag] = subprocess.run(["git", "diff", "--cached", "--stat"], cwd=S, capture_output=True, text=True).stdout
     r = hip_env()
     if r is None:
         st["void"].append("no HIP toolchain"); return None
@@ -139,18 +147,18 @@ def build():
     flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF", "-DLLAMA_OPENSSL=OFF", "-DLLAMA_BUILD_TESTS=OFF",
              "-DGGML_OPENMP=OFF", "-DBUILD_SHARED_LIBS=ON", "-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
              "-DLLAMA_FATAL_WARNINGS=OFF"]
-    Bd = os.path.join(W, "build"); t = time.time()
-    if run(["cmake", "-S", S, "-B", Bd] + flags + extra, os.path.join(OUT, "cmake.log"), env=env):
+    Bd = os.path.join(W, "build" + tag); t = time.time()
+    if run(["cmake", "-S", S, "-B", Bd] + flags + extra, os.path.join(OUT, "cmake%s.log" % tag), env=env):
         st["void"].append("cmake failed"); return None
     if run(["cmake", "--build", Bd, "--target", "llama-perplexity", "llama-bench", "-j", str(os.cpu_count() or 16)],
-           os.path.join(OUT, "build.log"), env=env):
+           os.path.join(OUT, "build%s.log" % tag), env=env):
         st["void"].append("build failed (see build.log)"); return None
-    d = os.path.join(W, "bins"); shutil.copytree(os.path.join(Bd, "bin"), d, dirs_exist_ok=True)
+    d = os.path.join(W, "bins" + tag); shutil.copytree(os.path.join(Bd, "bin"), d, dirs_exist_ok=True)
     for root, _, files in os.walk(Bd):
         for f in files:
             if ".so" in f and not os.path.exists(os.path.join(d, f)):
                 shutil.copy2(os.path.join(root, f), d, follow_symlinks=True)
-    st["build_s"] = round(time.time() - t); log("built in", st["build_s"], "s")
+    st["build_s_" + tag] = round(time.time() - t); log("built", tag, "in", st["build_s_" + tag], "s")
     return d
 
 
@@ -181,9 +189,10 @@ def num(s):
 
 def ppl(bins, model, wiki, base, name, arm, ub, kld):
     lf = os.path.join(OUT, "ppl_%s.log" % name); t = time.time()
+    bins = BINS[BIN[arm]]
     cmd = [os.path.join(bins, "llama-perplexity"), "-m", model, "-f", wiki, "-c", "16384", "--chunks", "1", "-b", str(ub), "-ub", str(ub),
            "-ngl", "99", "--fit", "off", "-t", str(THREADS), "-fa", "on", "--kl-divergence-base", base] + (["--kl-divergence"] if kld else [])
-    rc = run(cmd, lf, env=benv(bins, ARMS[arm]), timeout=40 * 60)
+    rc = run(cmd, lf, env=benv(bins, ARMS[arm]), timeout=60 * 60)
     txt = grep(lf, "ppl_" + name)
     F = r"([-+]?(?:nan|inf|[0-9.]+(?:e[-+]?[0-9]+)?))"
     g = lambda p: (lambda m: num(m.group(1)) if m else None)(re.search(p, txt, re.M | re.I))  # noqa: E731
@@ -195,6 +204,7 @@ def ppl(bins, model, wiki, base, name, arm, ub, kld):
 
 def bench(bins, model, name, arm, rnd):
     lf = os.path.join(OUT, "bench_%s.log" % name); jf = os.path.join(OUT, "bench_%s.json" % name)
+    bins = BINS[BIN[arm]]
     cmd = [os.path.join(bins, "llama-bench"), "-m", model, "-p", "0", "-n", "128", "-d", "0,8192", "-r", "5", "-ngl", "99",
            "-fa", "1", "-t", str(THREADS), "-o", "json", "-v"]
     rc = run(cmd, lf, env=benv(bins, ARMS[arm]), timeout=40 * 60, stdout_file=jf)
@@ -215,8 +225,8 @@ def summarize(h):
 
     def add(test, arm, metric, value, unit):
         rows.append(base + [test, arm, metric, value, unit, SHA])
-    L += ["# llama.cpp#785 on %s, %s, %s" % (h["gpu"], h["os"], h["machine"]), "",
-          "head %s (built %s), ROCm %s, build %ss" % (SHA, st.get("built_sha"), json.dumps(st.get("rocm")), st.get("build_s")),
+    L += ["# llama.cpp#785 ub 1 + narrow gate on %s, %s, %s" % (h["gpu"], h["os"], h["machine"]), "",
+          "head %s (built %s), ROCm %s, build F %ss N %ss" % (SHA, st.get("built_sha"), json.dumps(st.get("rocm")), st.get("build_s_F"), st.get("build_s_N")),
           "void: %s" % (st["void"] or "none"), "", "## 1. perplexity -c 16384 --chunks 1, KLD vs C ub 1024", "",
           "| run | arm | ub | PPL | mean KLD | same top p | rc | s |", "|---|---|---|---|---|---|---|---|"]
     for n, r in st["ppl"].items():
@@ -229,12 +239,10 @@ def summarize(h):
         add(test, r["arm"], "rc", r["rc"], "exit")
     P = st["ppl"]
     chk = []
-    if "UK8" in P:
-        chk.append("UK ub8 PPL is NaN (expected): %s" % (P["UK8"]["ppl"] is None or P["UK8"]["ppl"] != P["UK8"]["ppl"]))
-    if "F8" in P and "C8" in P:
-        chk.append("F ub8 PPL == C ub8 (expected): %s (%s vs %s)" % (P["F8"]["ppl"] == P["C8"]["ppl"], P["F8"]["ppl"], P["C8"]["ppl"]))
-    if "F1024" in P and "C1024" in P:
-        chk.append("F ub1024 PPL == C ub1024: %s (%s vs %s)" % (P["F1024"]["ppl"] == P["C1024"]["ppl"], P["F1024"]["ppl"], P["C1024"]["ppl"]))
+    for x, y in (("UK1", "C1"), ("N1", "C1"), ("N2", "C2"), ("N8", "C8")):
+        if x in P and y in P:
+            chk.append("%s PPL == %s: %s (%s vs %s; KLD %s vs %s)" % (x, y, P[x]["ppl"] == P[y]["ppl"], P[x]["ppl"], P[y]["ppl"],
+                                                                     P[x]["mean_kld"], P[y]["mean_kld"]))
     L += [""] + ["- " + c for c in chk]
 
     L += ["", "## 2. decode, llama-bench -p 0 -n 128 -d 0,8192 -r 5 (tok/s)", "",
@@ -245,12 +253,12 @@ def summarize(h):
     for n, d in by.items():
         a = next(iter(d.values()))
         L.append("| %s | %s | %s | %s | %s |" % (n, a["arm"], a["round"], *(round(d[k]["avg_ts"], 2) if k in d else "-" for k in (0, 8192))))
-    L += ["", "Pooled over the 3 rounds (15 samples per arm and depth); spread = min..max of the 3 round means:", "",
+    L += ["", "Pooled over the 4 rounds (20 samples per arm and depth); spread = min..max of the 3 round means:", "",
           "| depth | arm | median tok/s | min..max sample | round means | spread % | vs C |", "|---|---|---|---|---|---|---|"]
     med = {}
     for depth in (0, 8192):
-        for arm in ("C", "F", "UK"):
-            bs = [b for b in st["bench"] if b["arm"] == arm and b["depth"] == depth and b["round"] in (1, 2, 3) and b["samples_ts"]]
+        for arm in ("C", "F", "N", "UK"):
+            bs = [b for b in st["bench"] if b["arm"] == arm and b["depth"] == depth and b["round"] in (1, 2, 3, 4) and b["samples_ts"]]
             if not bs:
                 continue
             xs = [x for b in bs for x in b["samples_ts"]]
@@ -275,7 +283,7 @@ def summarize(h):
             t = "tg128_d%s_aa" % depth
             add(t, "C", "median_aa1", round(m1, 3), "tok/s"); add(t, "C", "median_aa2", round(m2, 3), "tok/s")
             add(t, "C", "aa_ratio", round(m2 / m1, 4), "x")
-    L += ["", "## 3. warning line '%s' per log (expected: F only)" % ENG, "", "| log | arm | warn lines | faults | as expected |",
+    L += ["", "## 3. warning line '%s' per log (expected: F and N only)" % ENG, "", "| log | arm | warn lines | faults | as expected |",
           "|---|---|---|---|---|"]
     bad = []
     for n, e in st["eng"].items():
@@ -283,12 +291,12 @@ def summarize(h):
             next((b["arm"] for b in st["bench"] if "bench_" + b["name"] == n), None)
         if arm is None:
             arm = re.sub(r"\d.*|_.*", "", n.split("_", 1)[1])
-        ok = (e["warn"] >= 1) == (arm == "F")
+        ok = (e["warn"] >= 1) == (arm in ("F", "N"))
         if not ok:
             bad.append(n)
         L.append("| %s | %s | %s | %s | %s |" % (n, arm, e["warn"], e["fault"], "yes" if ok else "**NO**"))
         add("log_grep_" + n, arm, "warn_lines", e["warn"], "count")
-    L += ["", "warning line placement: %s" % ("as expected (F only)" if not bad else "UNEXPECTED in " + ", ".join(bad))]
+    L += ["", "warning line placement: %s" % ("as expected (F and N only)" if not bad else "UNEXPECTED in " + ", ".join(bad))]
     with open(os.path.join(OUT, "results.csv"), "w", newline="") as f:
         w = csv.writer(f); w.writerow(["pr", "machine", "os", "gpu", "model", "test", "arm", "metric", "value", "unit", "sha"]); w.writerows(rows)
     open(os.path.join(OUT, "SUMMARY.md"), "w").write("\n".join(L) + "\n")
@@ -314,7 +322,8 @@ def main():
     ok, msg = fetch(WIKI[0], wiki, WIKI[1])
     if not ok:
         st["void"].append("wiki.test.raw: %s" % msg)
-    bins = build()
+    BINS["F"] = build("F"); BINS["N"] = build("N", os.path.abspath("ci/narrow.patch"))
+    bins = BINS["F"] and BINS["N"]
     th.join(); save()
     if not (bins and ready.get("m") and ok):
         st["void"].append("no binary, model or text"); save(); summarize(h); return 3
@@ -324,11 +333,11 @@ def main():
     if b["rc"] or not os.path.exists(base):
         st["void"].append("ppl BASE failed rc %s" % b["rc"])
     else:
-        for name, arm, ub in (("C1024", "C", 1024), ("UK1024", "UK", 1024), ("F1024", "F", 1024),
-                              ("C8", "C", 8), ("UK8", "UK", 8), ("F8", "F", 8)):
+        for name, arm, ub in (("N1024", "N", 1024), ("C1", "C", 1), ("UK1", "UK", 1), ("N1", "N", 1),
+                              ("C2", "C", 2), ("N2", "N", 2), ("C8", "C", 8), ("N8", "N", 8)):
             ppl(bins, model, wiki, base, name, arm, ub, True)
         os.remove(base)
-    orders = [("C", "F", "UK"), ("F", "UK", "C"), ("UK", "C", "F")]
+    orders = [("C", "F", "N", "UK"), ("F", "N", "UK", "C"), ("N", "UK", "C", "F"), ("UK", "C", "F", "N")]
     for rnd, order in enumerate(orders, 1):
         for arm in order:
             bench(bins, model, "%s_r%d" % (arm, rnd), arm, rnd)
