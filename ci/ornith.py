@@ -3,8 +3,8 @@
 
 usage: ornith.py WORKDIR LEG    (LEG = ornith-q4 | ornith-q5 | qwen35-q4)
 Per backend (HIP, Vulkan), fully on GPU, -fa on, -lm none (no mmap), -c 262144 if it loads:
-  bench   llama-bench pp512/tg128 at -d 0 (r3), 32768 (r1), 131072 (r1)
-  server  llama-server, 2 warmup + 5 timed 256-token turns per arm: off, draft-mtp n-max 2, n-max 3 (Ornith only)
+  bench   llama-bench pp512/tg128 at -d 0 (r3)
+  server  llama-server, 1 warmup + 3 timed 256-token turns per arm: off, draft-mtp n-max 2 (Ornith only)
           accept rate per arm, peak GTT + RAM, TTFT on a ~4000-token prompt (2 reps)
   studio  (ornith-q4, STUDIO=1) Unsloth Studio main, `unsloth run` default load: llama-server argv + one warm turn
 Writes OUT/status.json, OUT/SUMMARY.md and one log per run. Public inputs only, no token.
@@ -28,9 +28,6 @@ TURNS = [
     "Explain how a write-ahead log keeps a database consistent after a crash, step by step.",
     "Write a bash script that finds the ten largest files under a directory and prints them as a table.",
     "Implement a thread-safe LRU cache in C++ with get and put, and explain the locking.",
-    "Summarize the causes and effects of the 1929 stock market crash in a few paragraphs.",
-    "Write a SQL query that returns each customer's three most recent orders, then explain the window function.",
-    "Refactor this into idiomatic Rust: a loop that sums the squares of even numbers in a vector and prints the total.",
 ]
 
 W = os.path.abspath(sys.argv[1]); LEG = sys.argv[2]
@@ -232,7 +229,7 @@ def device(d, name):
 # ---------- llama-bench ----------
 def bench(d, name, dev, M):
     out = st["bench"].setdefault(name, [])
-    for depth, reps in ((0, 3), (32768, 1), (131072, 1)):
+    for depth, reps in ((0, 3),):
         tag = "bench-%s-d%d" % (name, depth); pk = Peak(); t = time.time()
         rc = run([os.path.join(d, "llama-bench"), "-m", M, "-dev", dev, "-ngl", "99", "-fa", "1", "-lm", "none",
                   "-p", "512", "-n", "128", "-d", str(depth), "-r", str(reps), "-o", "jsonl"],
@@ -336,9 +333,9 @@ def server_arm(d, name, dev, M, arm, nmax, port):
         try:
             res["turns"] = []
             for i, p in enumerate(TURNS):
-                r = chat(port, p); r["warmup"] = i < 2; res["turns"].append(r); log(key, "turn", i, r)
+                r = chat(port, p); r["warmup"] = i < 1; res["turns"].append(r); log(key, "turn", i, r)
             text, n = long_prompt(port); res["ttft_prompt_tokens"] = n
-            res["ttft"] = [ttft(port, text) for _ in range(2)]
+            res["ttft"] = [ttft(port, text)]
             log(key, "ttft", res["ttft"])
         except Exception as e:  # noqa: BLE001
             res["error"] = "%s: %s" % (type(e).__name__, e); log(key, "error", res["error"])
@@ -438,7 +435,7 @@ def summary():
         for r in rows:
             L.append("| %s | %d | %s | %s | %s | %s | %s |" % (b, r["depth"], r.get("pp512"), r.get("tg128"), r["gtt_peak_gib"],
                                                              r["ram_used_peak_gib"], r["rc"]))
-    L += ["", "## llama-server, 5 timed 256-token turns after 2 warmups", "",
+    L += ["", "## llama-server, 3 timed 256-token turns after 1 warmup", "",
           "| backend/arm | ctx | tg mean [min-max] | accept | TTFT ~4k tok (s) | pp on it (t/s) | peak GTT GiB | peak RAM used GiB |",
           "|---|---|---|---|---|---|---|---|"]
     for k, r in st["server"].items():
@@ -476,7 +473,7 @@ def main():
         if not dev:
             continue
         bench(d, name, dev, M)
-        arms = [("off", 0)] + ([("mtp2", 2), ("mtp3", 3)] if HAS_MTP else [])
+        arms = [("off", 0)] + ([("mtp2", 2)] if HAS_MTP else [])
         for arm, nmax in arms:
             server_arm(d, name, dev, M, arm, nmax, port); port += 1
     if os.environ.get("STUDIO") == "1" and STUDIO_SHA:
