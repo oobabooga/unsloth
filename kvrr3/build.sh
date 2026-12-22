@@ -5,7 +5,7 @@ K=$(cd "$(dirname "$0")" && pwd); cd "$AMD_CI_WORK"; mkdir -p out/ov b; cd b
 curl -fsSL --retry 5 -o s.tgz https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38/llama.cpp-source-b13171-mix-036ab38.tar.gz
 echo "06ed75bbe9674302970743d8bc8f1d4e5c45271eff6e7c76603c2544407447a2  s.tgz" | sha256sum -c
 command -v ninja >/dev/null || python3 -m pip install -q --user --break-system-packages ninja || python3 -m pip install -q --user ninja; command -v cmake >/dev/null || python3 -m pip install -q --user --break-system-packages cmake; export PATH="$HOME/.local/bin:$PATH"
-gcc --version | head -1; cmake --version | head -1; ldd --version | head -1; nproc
+gcc --version | sed -n 1p; cmake --version | sed -n 1p; ldd --version | sed -n 1p; nproc
 for n in r142 f4; do
   mkdir -p $n; tar -xzf s.tgz -C $n --strip-components=1; if [ $n = f4 ]; then (cd f4 && patch -p1 -s < "$K/f4.patch"); fi
   G=""; if command -v ninja >/dev/null; then G="-G Ninja"; fi
