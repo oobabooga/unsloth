@@ -1,5 +1,5 @@
 """PR 24091 on transformers 5.27.1: caller cache reuse per state; decode timing base/head interleaved (head state)."""
-import argparse, json, os, re, shutil, subprocess, sys
+import argparse, hashlib, io, json, os, re, shutil, subprocess, sys, urllib.request, zipfile
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -16,11 +16,27 @@ def save():
     a.out.write_text(json.dumps(obs, indent = 1), encoding = "utf-8")
 
 
+def find_uv():
+    """uv on PATH, else the PyPI wheel's binary (sha256 checked): the runner's install keeps uv off PATH."""
+    if shutil.which("uv"):
+        return shutil.which("uv")
+    dst = ROOT / "uv"
+    if not dst.exists():
+        meta = json.load(urllib.request.urlopen("https://pypi.org/pypi/uv/json", timeout = 60))
+        f = next(u for u in meta["urls"] if "manylinux" in u["filename"] and u["filename"].endswith("x86_64.whl"))
+        data = urllib.request.urlopen(f["url"], timeout = 300).read()
+        assert hashlib.sha256(data).hexdigest() == f["digests"]["sha256"]
+        z = zipfile.ZipFile(io.BytesIO(data))
+        dst.write_bytes(z.read(next(n for n in z.namelist() if n.endswith("/scripts/uv"))))
+        dst.chmod(0o755)
+    return str(dst)
+
+
 def overlay():
     if (OV / "transformers").is_dir():
         return
     skip = re.compile(r"^(torch|nvidia|cuda|triton|numpy|setuptools|sympy|networkx|mpmath|jinja2|markupsafe|pandas|pyarrow)")
-    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    uv = find_uv()
     src, req = ROOT / "r.in", ROOT / "r.txt"
     src.write_text(f"transformers=={V}\ntrl==1.20.0\npeft==0.20.0\naccelerate\n")
     env = {k: v for k, v in os.environ.items() if not k.endswith("CONSTRAINT")}
