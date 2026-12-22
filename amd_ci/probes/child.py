@@ -35,11 +35,14 @@ R["import_s"] = time.perf_counter() - T0
 T = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 if a.lib == "unsloth":
     kw = {} if a.dtype == "auto" else {"dtype": getattr(torch, a.dtype)}
+    for q in os.environ.get("CPUP_PATCH", "").split("+"):
+        if q == "head":
+            from unsloth_zoo.cpu import ops; ops._native_bf16_gemm = lambda: True
     model, tok = FastLanguageModel.from_pretrained(a.model, max_seq_length=a.seq, load_in_4bit=a.bits == 4,
         load_in_8bit=a.bits == 8, full_finetuning=a.full, **kw)
     if not a.full:
         model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=16, target_modules=T, random_state=3407,
-                                                 use_gradient_checkpointing="unsloth")
+                                                 use_gradient_checkpointing={"0": False, "1": True}.get(a.gc, "unsloth"))
 else:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from peft import LoraConfig, get_peft_model
@@ -65,6 +68,8 @@ if a.task == "sft":      # every row at least seq tokens: full 2 x 512 batches
     ds = Dataset.from_dict({"text": joined})
 elif a.task in ("packed", "short"):
     ds = Dataset.from_dict({"text": text[:2000]})
+elif a.task == "grpo":
+    ds = Dataset.from_dict({"prompt": [f"### Instruction:\n{r['instruction']}\n{r['input']}\n### Response:\n" for r in rows][:400]})
 else:
     ds = Dataset.from_dict({"prompt": [f"### Instruction:\n{r['instruction']}\n{r['input']}\n### Response:\n" for r in rows][:400],
         "chosen": [r["output"] for r in rows][:400], "rejected": [rows[i + 1]["output"] for i in range(400)]})
@@ -72,13 +77,15 @@ common = dict(output_dir=os.path.join(os.path.dirname(os.path.abspath(a.out)), "
     gradient_accumulation_steps=a.ga, max_steps=a.steps, learning_rate=2e-4, logging_steps=1, optim=a.optim, seed=3407,
     report_to="none", save_strategy="no", warmup_steps=2, weight_decay=0.01)
 import inspect
-if a.gc != "default": common["gradient_checkpointing"] = a.gc == "1"
+if a.gc != "default" and a.lib == "stock": common["gradient_checkpointing"] = a.gc == "1"
 if a.lib == "stock":
     common["use_cpu"] = True
     common["bf16"] = a.dtype == "bfloat16"; common["fp16"] = False
-C = DPOConfig if a.task == "dpo" else SFTConfig
+if a.task == "grpo": from trl import GRPOConfig, GRPOTrainer
+C = DPOConfig if a.task == "dpo" else GRPOConfig if a.task == "grpo" else SFTConfig
 names = inspect.signature(C.__init__).parameters
-common["max_length" if "max_length" in names or a.lib == "stock" else "max_seq_length"] = a.seq
+if a.task == "grpo": common.update(num_generations=4, max_completion_length=64, per_device_train_batch_size=4, gradient_accumulation_steps=1)
+else: common["max_length" if "max_length" in names or a.lib == "stock" else "max_seq_length"] = a.seq
 if a.task == "packed": common["packing"] = True
 if a.task in ("sft", "packed", "short"): common["dataset_text_field"] = "text"
 prof = None
@@ -95,8 +102,9 @@ class CB(TrainerCallback):
         if len(s.t) == 1: R["first_step_done_s"] = time.perf_counter() - T0
         if a.profile and state.global_step == 5: prof.__exit__(None, None, None)
 cb = CB()
-Tr = DPOTrainer if a.task == "dpo" else SFTTrainer
-tr = Tr(model=model, args=C(**common), train_dataset=ds, processing_class=tok, callbacks=[cb])
+Tr = DPOTrainer if a.task == "dpo" else GRPOTrainer if a.task == "grpo" else SFTTrainer
+if a.task == "grpo": tr = Tr(model=model, args=C(**common), train_dataset=ds, processing_class=tok, callbacks=[cb], reward_funcs=[lambda completions, **k: [float(len(set(c)) % 7) for c in completions]])
+else: tr = Tr(model=model, args=C(**common), train_dataset=ds, processing_class=tok, callbacks=[cb])
 R["trainer_s"] = time.perf_counter() - T0
 R["rss_before_train"] = rss()
 try:
@@ -127,4 +135,4 @@ if prof is not None:
     R["profile_total"] = sum(e.self_cpu_time_total for e in prof.key_averages()) / 1e6
     R["profile_steps_s"] = cb.t[3:5]
 json.dump(R, open(a.out, "w"), default=str)
-os._exit(0) if sys.platform == "win32" else None
+sys.stdout.flush(); sys.stderr.flush(); os._exit(0) if sys.platform == "win32" else None

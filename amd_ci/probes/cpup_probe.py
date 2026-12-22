@@ -30,8 +30,14 @@ def main() -> int:
         logf = d / "bench.log"
         with open(logf, "ab") as fh:
             run = lambda c, **k: subprocess.run(c, stdout = fh, stderr = subprocess.STDOUT, env = env, **k).returncode
-            obs["venv"] = [run([a.python, "-m", "venv", str(venv)]) or run(["uv", "venv", "--seed", str(venv)]) if not py.exists() else 0,
-                           run([str(py), "-m", "pip", "install", "-q", "torch==2.14.0", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])]
+            fh.write(f"python {a.python}\n".encode()); fh.flush()
+            obs["venv"] = [run([a.python, "-m", "venv", str(venv)])]
+            if run([str(py), "-m", "pip", "--version"]):
+                import urllib.request
+                obs["venv"].append(run([a.python, "-m", "venv", "--clear", "--without-pip", str(venv)]))
+                urllib.request.urlretrieve("https://bootstrap.pypa.io/get-pip.py", d / "get-pip.py")
+                obs["venv"].append(run([str(py), str(d / "get-pip.py")]))
+            obs["venv"].append(run([str(py), "-m", "pip", "install", "-q", "torch==2.14.0", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"]))
             env.update(ARMS = (HERE / a.arms_file).read_text(encoding = "utf-8").strip(), BENCH_OUT = str(d), HF_HOME = str(d / "hf"))
             obs["rc"] = run([str(py), "-u", str(HERE / "bench.py")], timeout = 4 * 3600)
         obs["log"] = logf.read_text(encoding = "utf-8", errors = "replace")
