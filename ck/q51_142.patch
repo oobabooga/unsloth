@@ -1,0 +1,571 @@
+diff -ruN a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-22 00:14:56.394756864 -0800
++++ b/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-22 00:14:56.429695446 -0800
+@@ -1609,6 +1609,15 @@
+ 
+ // GGML_CPU_MMID_MULTI=0 turns the multi-row path off; read once in ggml_cpu_init()
+ static bool ggml_cpu_mmid_multi = true;
++// GGML_CPU_MMID_MULTI_Q51=0 leaves q5_1 and q8_0 out of it
++static bool ggml_cpu_mmid_multi_q51 = true;
++
++static inline ggml_vec_dot_multi_t ggml_cpu_mmid_vdm(enum ggml_type type) {
++    if (!ggml_cpu_mmid_multi || (!ggml_cpu_mmid_multi_q51 && (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0))) {
++        return NULL;
++    }
++    return ggml_cpu_vec_dot_multi(type);
++}
+ 
+ static void ggml_compute_forward_mul_mat_id_one_chunk(
+     struct ggml_tensor * dst,
+@@ -1643,7 +1652,7 @@
+ 
+ #if defined(__AVX2__)
+     // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
+-    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
++    const ggml_vec_dot_multi_t vdm = !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_mmid_vdm(type) : NULL;
+     if (vdm != NULL) {
+         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
+             const int nc = (int) MIN(8, ir1_end - iir1);
+@@ -3876,7 +3885,7 @@
+     const int    pf   = ggml_cpu_moe_one_pass_pf;
+ 
+ #if defined(__AVX2__)
+-    const ggml_vec_dot_multi_t vdm = nc >= 2 && ggml_cpu_mmid_multi ? ggml_cpu_vec_dot_multi(type) : NULL;
++    const ggml_vec_dot_multi_t vdm = nc >= 2 ? ggml_cpu_mmid_vdm(type) : NULL;
+ #endif
+ #if defined(__AVX2__) || defined(__ARM_NEON)
+     const int rows4 = type_traits_cpu[type].vec_dot_type == GGML_TYPE_Q8_0 ? ggml_cpu_fp4_rows4_mode(type, single_col) : 0;
+@@ -5082,6 +5091,8 @@
+         {
+             const char * env = getenv("GGML_CPU_MMID_MULTI");
+             ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
++            env = getenv("GGML_CPU_MMID_MULTI_Q51");
++            ggml_cpu_mmid_multi_q51 = env == NULL || atoi(env) != 0;
+         }
+         {
+             const char * env = getenv("GGML_CPU_MMID_ROWS");
+diff -ruN a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+--- a/ggml/src/ggml-cpu/repack.cpp	2026-12-22 00:14:56.394756864 -0800
++++ b/ggml/src/ggml-cpu/repack.cpp	2026-12-22 00:14:56.427822060 -0800
+@@ -9,6 +9,8 @@
+ #include "simd-mappings.h"
+ #include "traits.h"
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include "arch-fallback.h"
+ 
+ #include <cmath>
+@@ -4347,6 +4349,249 @@
+ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
+ void gemv(int, float *, size_t, const void *, const void *, int, int);
+ 
++#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
++// Gemma 4 A4B down experts. Each VNNI lane owns one output, with the same
++// eight partial sums and affine correction as ggml_vec_dot_q5_1_q8_1.
++struct q51_rows16 {
++    ggml_half d[16], m[16];
++    uint64_t high[8]; // one mask bit per byte of a 64-byte dot operand
++    uint32_t low[4][16];
++};
++static_assert(sizeof(q51_rows16) == 16*sizeof(block_q5_1), "Q5_1 repack size");
++
++template <> int repack<block_q5_1, 4, 16>(ggml_tensor * t, const void * data, size_t size) {
++    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[1] % 16 == 0 && ggml_is_contiguous(t));
++    const auto * src = static_cast<const block_q5_1 *>(data);
++    auto * dst = static_cast<q51_rows16 *>(t->data);
++    const int nb = t->ne[0]/QK5_1;
++    for (int64_t r = 0; r < ggml_nrows(t); r += 16) {
++        for (int b = 0; b < nb; ++b, ++dst) {
++            alignas(64) uint32_t high[16];
++            for (int i = 0; i < 16; ++i) {
++                const auto & x = src[(r + i)*nb + b];
++                dst->d[i] = x.data.data.d;
++                dst->m[i] = x.data.data.m;
++                memcpy(&high[i], x.qh, 4);
++                for (int j = 0; j < 4; ++j) {
++                    memcpy(&dst->low[j][i], x.qs + 4*j, 4);
++                }
++            }
++            // Replicate each byte of qh across its dword, then extract
++            // consecutive nibbles into the masks for two groups of four.
++            const __m512i h = _mm512_loadu_si512(high);
++            for (int j = 0; j < 4; ++j) {
++                const __m512i v = _mm512_shuffle_epi8(h, _mm512_add_epi8(
++                    _mm512_broadcast_i32x4(_mm_set_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0)),
++                    _mm512_set1_epi8(j)));
++                dst->high[2*j]     = _mm512_test_epi8_mask(v, _mm512_set1_epi32(0x08040201));
++                dst->high[2*j + 1] = _mm512_test_epi8_mask(v, _mm512_set1_epi32(0x80402010));
++            }
++        }
++    }
++    return 0;
++}
++
++template <> void gemv<block_q5_1, 4, 16, GGML_TYPE_Q8_1>(
++        int n, float * s, size_t, const void * vx, const void * vy, int nr, int nc) {
++    GGML_ASSERT(nr == 1 && nc % 16 == 0);
++    const auto * x = static_cast<const q51_rows16 *>(vx);
++    const auto * y = static_cast<const block_q8_1 *>(vy);
++    const __m512i mask = _mm512_set1_epi8(15);
++    const __m512i bit = _mm512_set1_epi8(16);
++    for (int r = 0; r < nc; r += 16) {
++        __m512 a[8] = {};
++        __m512 m = _mm512_setzero_ps();
++        for (int b = 0; b < n/QK5_1; ++b, ++x) {
++            const __m512 d = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->d)),
++                                            _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[b].data.data.d)));
++            m = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->m)),
++                                _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[b].data.data.s)), m);
++            for (int j = 0; j < 4; ++j) {
++                const __m512i p = _mm512_loadu_si512(x->low[j]);
++                for (int k = 0; k < 2; ++k) {
++                    const int i = j + k*4;
++                    const __m512i q = _mm512_and_si512(k ? _mm512_srli_epi16(p, 4) : p, mask);
++                    const __m512i w = _mm512_mask_add_epi8(q, x->high[i], q, bit);
++                    int32_t v;
++                    memcpy(&v, y[b].qs + 4*i, 4);
++                    const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_set1_epi32(v));
++                    a[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), d, a[i]);
++                }
++            }
++        }
++        // Reproduce hsum_float_8 before adding the sum of minima.
++        for (int j = 0; j < 4; ++j) {
++            a[j] = _mm512_add_ps(a[j+4], a[j]);
++        }
++        const __m512 even = _mm512_add_ps(a[0], a[2]);
++        const __m512 odd  = _mm512_add_ps(a[1], a[3]);
++        _mm512_storeu_ps(s + r, _mm512_add_ps(_mm512_add_ps(even, odd), m));
++    }
++}
++
++#define GGML_Q51_ROWS 16
++
++// gemv for NC inputs that use the same expert: the weights are unpacked once for all of them
++template <int NC> static void q51_rows_dot(int nb, int nr, const char * vx, const block_q8_1 * const * y, float * const * out) {
++    const auto * x = reinterpret_cast<const q51_rows16 *>(vx);
++    const __m512i mask = _mm512_set1_epi8(15);
++    const __m512i bit  = _mm512_set1_epi8(16);
++    for (int r = 0; r < nr; r += 16) {
++        __m512 a[NC][8];
++        __m512 m[NC];
++        for (int c = 0; c < NC; ++c) {
++            m[c] = _mm512_setzero_ps();
++            for (int i = 0; i < 8; ++i) {
++                a[c][i] = _mm512_setzero_ps();
++            }
++        }
++        for (int b = 0; b < nb; ++b, ++x) {
++            const __m512 dx = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->d));
++            const __m512 mx = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->m));
++            __m512 d[NC];
++            for (int c = 0; c < NC; ++c) {
++                d[c] = _mm512_mul_ps(dx, _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.d)));
++                m[c] = _mm512_fmadd_ps(mx, _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.s)), m[c]);
++            }
++            for (int j = 0; j < 4; ++j) {
++                const __m512i p = _mm512_loadu_si512(x->low[j]);
++                for (int k = 0; k < 2; ++k) {
++                    const int i = j + k*4;
++                    const __m512i q = _mm512_and_si512(k ? _mm512_srli_epi16(p, 4) : p, mask);
++                    const __m512i w = _mm512_mask_add_epi8(q, x->high[i], q, bit);
++                    for (int c = 0; c < NC; ++c) {
++                        int32_t v;
++                        memcpy(&v, y[c][b].qs + 4*i, 4);
++                        const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_set1_epi32(v));
++                        a[c][i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), d[c], a[c][i]);
++                    }
++                }
++            }
++        }
++        for (int c = 0; c < NC; ++c) {
++            for (int j = 0; j < 4; ++j) {
++                a[c][j] = _mm512_add_ps(a[c][j + 4], a[c][j]);
++            }
++            _mm512_storeu_ps(out[c] + r, _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(a[c][0], a[c][2]), _mm512_add_ps(a[c][1], a[c][3])), m[c]));
++        }
++    }
++}
++#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#define GGML_Q51_ROWS 8
++
++// the layout of q51_rows16 for eight outputs; bit i of the byte n of high belongs to the byte n of the codes of group i
++struct q51_rows8 {
++    ggml_half d[8], m[8];
++    uint8_t  high[32];
++    uint32_t low[4][8];
++};
++static_assert(sizeof(q51_rows8) == 8*sizeof(block_q5_1), "Q5_1 repack size");
++
++template <> int repack<block_q5_1, 4, 8>(ggml_tensor * t, const void * data, size_t size) {
++    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[1] % 8 == 0 && ggml_is_contiguous(t));
++    const auto * src = static_cast<const block_q5_1 *>(data);
++    auto * dst = static_cast<q51_rows8 *>(t->data);
++    const int nb = t->ne[0]/QK5_1;
++    for (int64_t r = 0; r < ggml_nrows(t); r += 8) {
++        for (int b = 0; b < nb; ++b, ++dst) {
++            memset(dst->high, 0, sizeof(dst->high));
++            for (int i = 0; i < 8; ++i) {
++                const auto & x = src[(r + i)*nb + b];
++                dst->d[i] = x.data.data.d;
++                dst->m[i] = x.data.data.m;
++                for (int j = 0; j < 4; ++j) {
++                    memcpy(&dst->low[j][i], x.qs + 4*j, 4);
++                }
++                for (int n = 0; n < 32; ++n) {
++                    dst->high[4*i + n % 4] |= ((x.qh[n/8] >> (n % 8)) & 1) << (n/4);
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++template <int NC> static void q51_rows_dot(int nb, int nr, const char * vx, const block_q8_1 * const * y, float * const * out) {
++    const auto * x = reinterpret_cast<const q51_rows8 *>(vx);
++    const __m256i mask = _mm256_set1_epi8(15);
++    const __m256i bit  = _mm256_set1_epi8(16);
++    const __m256i ones = _mm256_set1_epi16(1);
++    for (int r = 0; r < nr; r += 8) {
++        __m256 a[NC][8];
++        __m256 m[NC];
++        for (int c = 0; c < NC; ++c) {
++            m[c] = _mm256_setzero_ps();
++            for (int i = 0; i < 8; ++i) {
++                a[c][i] = _mm256_setzero_ps();
++            }
++        }
++        for (int b = 0; b < nb; ++b, ++x) {
++            const __m256 dx = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x->d));
++            const __m256 mx = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x->m));
++            __m256 d[NC];
++            for (int c = 0; c < NC; ++c) {
++                d[c] = _mm256_mul_ps(dx, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.d)));
++                m[c] = _mm256_fmadd_ps(mx, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.s)), m[c]);
++            }
++            const __m256i h = _mm256_loadu_si256((const __m256i *) x->high);
++            for (int j = 0; j < 4; ++j) {
++                const __m256i p = _mm256_loadu_si256((const __m256i *) x->low[j]);
++                for (int k = 0; k < 2; ++k) {
++                    const int i = j + k*4;
++                    const __m256i q = _mm256_and_si256(k ? _mm256_srli_epi16(p, 4) : p, mask);
++                    const __m256i w = _mm256_or_si256(q, _mm256_and_si256(k ? _mm256_srli_epi16(h, j) : _mm256_slli_epi16(h, 4 - j), bit));
++                    for (int c = 0; c < NC; ++c) {
++                        int32_t v;
++                        memcpy(&v, y[c][b].qs + 4*i, 4);
++                        // two products are at most 2*31*128 = 7936 in magnitude, no saturation
++                        const __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(w, _mm256_set1_epi32(v)), ones);
++                        a[c][i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), d[c], a[c][i]);
++                    }
++                }
++            }
++        }
++        for (int c = 0; c < NC; ++c) {
++            for (int j = 0; j < 4; ++j) {
++                a[c][j] = _mm256_add_ps(a[c][j + 4], a[c][j]);
++            }
++            _mm256_storeu_ps(out[c] + r, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a[c][0], a[c][2]), _mm256_add_ps(a[c][1], a[c][3])), m[c]));
++        }
++    }
++}
++
++template <> void gemv<block_q5_1, 4, 8, GGML_TYPE_Q8_1>(
++        int n, float * s, size_t, const void * vx, const void * vy, int, int nc) {
++    const auto * y = static_cast<const block_q8_1 *>(vy);
++    q51_rows_dot<1>(n/QK5_1, nc, (const char *) vx, &y, &s);
++}
++#endif
++
++#ifdef GGML_Q51_ROWS
++// GGML_CPU_REPACK_Q51_COLS: inputs per pass over the packed q5_1 experts (1 = one gemv per input)
++// GGML_CPU_REPACK_Q51_TILE: groups of GGML_Q51_ROWS outputs per pass, 0 = all of the thread
++static int q51_env(const char * name, int def) {
++    const char * v = std::getenv(name);
++    return v ? atoi(v) : def;
++}
++static int q51_cols() {
++    static const int res = std::clamp(q51_env("GGML_CPU_REPACK_Q51_COLS", 4), 1, 4);
++    return res;
++}
++static int q51_tile() {
++    static const int res = std::max(0, q51_env("GGML_CPU_REPACK_Q51_TILE", 4));
++    return res;
++}
++
++static void q51_rows_dot_n(int nb, int nr, const char * x, const block_q8_1 * const * y, float * const * out, int nc) {
++    switch (nc) {
++        case 1:  q51_rows_dot<1>(nb, nr, x, y, out); break;
++        case 2:  q51_rows_dot<2>(nb, nr, x, y, out); break;
++        case 3:  q51_rows_dot<3>(nb, nr, x, y, out); break;
++        default: q51_rows_dot<4>(nb, nr, x, y, out); break;
++    }
++}
++#endif
++
+ template <> void gemv<block_q1_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemv_q1_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -5006,6 +5251,29 @@
+                 }
+             }
+ #endif
++#ifdef GGML_Q51_ROWS
++            if constexpr (std::is_same<BLOC_TYPE, block_q5_1>::value) {
++                const int cols = q51_cols();
++                if (cols > 1 && nr1 > 1) {
++                    const int64_t tile = q51_tile() > 0 ? q51_tile()*NB_COLS : ne01;
++                    for (int64_t r0 = src0_cur_start; r0 < src0_cur_end; r0 += tile) {
++                        const int nr = std::min(tile, src0_cur_end - r0);
++                        for (int64_t i = 0; i < nr1; i += cols) {
++                            const int nc = std::min<int64_t>(cols, nr1 - i);
++                            const block_q8_1 * y[4];
++                            float * out[4];
++                            for (int c = 0; c < nc; ++c) {
++                                const auto row = MMID_MATRIX_ROW(cur_a, i + c);
++                                y[c]   = (const block_q8_1 *) (wdata + (row.i1 % ne11)*nbw1 + row.i2*nbw2);
++                                out[c] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + r0;
++                            }
++                            q51_rows_dot_n(ne00/QK5_1, nr, src0_cur + r0*nb01, y, out, nc);
++                        }
++                    }
++                    ir1 = nr1;
++                }
++            }
++#endif
+             for (; ir1 < nr1; ++ir1) {
+                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+ 
+@@ -5034,9 +5302,31 @@
+     }
+ };
+ 
++#ifdef GGML_Q51_ROWS
++// Only the 3D expert layout is registered. Never instantiate dense GEMM.
++template <> bool tensor_traits<block_q5_1, 4, GGML_Q51_ROWS, GGML_TYPE_Q8_1>::compute_forward(
++        ggml_compute_params * params, ggml_tensor * op) {
++    GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ID);
++    forward_mul_mat_id(params, op);
++    return true;
++}
++#endif
++
+ }  // namespace ggml::cpu::repack
+ 
+ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++#ifdef GGML_Q51_ROWS
++    if (cur->type == GGML_TYPE_Q5_1 && ggml_n_dims(cur) == 3 && cur->ne[1] % GGML_Q51_ROWS == 0 && ggml_is_contiguous(cur)) {
++        static const bool enabled = [] {
++            const char * v = std::getenv("GGML_CPU_REPACK_Q51");
++            return v && std::strcmp(v, "1") == 0;
++        }();
++        if (enabled) {
++            static const ggml::cpu::repack::tensor_traits<block_q5_1, 4, GGML_Q51_ROWS, GGML_TYPE_Q8_1> q51;
++            return &q51;
++        }
++    }
++#endif
+     // instance for Q1_0
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+diff -ruN a/tests/test-cpu-repack-q51.cpp b/tests/test-cpu-repack-q51.cpp
+--- a/tests/test-cpu-repack-q51.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/test-cpu-repack-q51.cpp	2026-12-22 00:14:56.434340105 -0800
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// GGML_CPU_REPACK_Q51: q5_1 expert banks in the interleaved layout give the bytes of the plain ones.
++// With arguments "bench THREADS SECONDS WIDTHS" it times MUL_MAT_ID on banks larger than the caches: "RES width us_per_op".
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static ggml_backend_buffer_type_t repack_buft() {
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    auto get = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
++    if (get != nullptr) {
++        for (ggml_backend_buffer_type_t * b = get(dev); b != nullptr && *b != nullptr; ++b) {
++            if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
++                return *b;
++            }
++        }
++    }
++    return nullptr;
++}
++
++struct bank {
++    ggml_context * ctx;
++    ggml_tensor  * w;
++    ggml_backend_buffer_t buf;
++    bank(ggml_backend_buffer_type_t buft, int64_t k, int64_t n, int64_t e, const std::vector<uint8_t> & data) {
++        ctx = ggml_init({ ggml_tensor_overhead()*2, nullptr, true });
++        w   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_1, k, n, e);
++        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++        GGML_ASSERT(buf != nullptr);
++        if (buft == ggml_backend_cpu_buffer_type() || w->extra != nullptr) {
++            ggml_backend_tensor_set(w, data.data(), 0, data.size());
++        }
++    }
++    ~bank() {
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++};
++
++static std::vector<uint8_t> weights(int64_t k, int64_t n, int64_t e, uint32_t seed) {
++    std::vector<uint8_t> res(ggml_row_size(GGML_TYPE_Q5_1, k)*n*e);
++    std::mt19937 rng(seed);
++    for (size_t i = 0; i < res.size(); i += 24) {
++        const uint16_t d = rng() % 256 == 0 ? 0 : 0x1800 + rng() % 4096;
++        const uint16_t m = 0xb000 + rng() % 1024;
++        memcpy(&res[i], &d, 2);
++        memcpy(&res[i + 2], &m, 2);
++        for (size_t j = 4; j < 24; j += 4) {
++            const uint32_t u = rng();
++            memcpy(&res[i + j], &u, 4);
++        }
++    }
++    return res;
++}
++
++struct run {
++    ggml_context * ctx;
++    ggml_tensor * x, * ids;
++    std::vector<ggml_tensor *> y;
++    std::vector<ggml_cgraph *> g;
++    // one graph per bank
++    run(const std::vector<ggml_tensor *> & w, int n_used, int nt, bool per_expert, uint32_t seed) {
++        ctx = ggml_init({ (size_t) 64*1024*1024 + (size_t) (nt*n_used*(w[0]->ne[0] + w[0]->ne[1]*w.size())*4), nullptr, false });
++        x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w[0]->ne[0], per_expert ? n_used : 1, nt);
++        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, nt);
++        std::mt19937 rng(seed);
++        std::normal_distribution<float> dist;
++        for (int64_t i = 0; i < ggml_nelements(x); ++i) {
++            ((float *) x->data)[i] = i < 32 ? 0.0f : dist(rng);
++        }
++        for (ggml_tensor * t : w) {
++            y.push_back(ggml_mul_mat_id(ctx, t, x, ids));
++            g.push_back(ggml_new_graph(ctx));
++            ggml_build_forward_expand(g.back(), y.back());
++        }
++    }
++    ~run() { ggml_free(ctx); }
++    // distinct experts per token, as the router gives them; share: each token keeps this many of the first token
++    void route(std::mt19937 & rng, int n_expert, int share, bool sparse) {
++        std::vector<int32_t> e(n_expert);
++        int32_t * id = (int32_t *) ids->data;
++        const int n_used = ids->ne[0];
++        for (int t = 0; t < ids->ne[1]; ++t) {
++            for (int i = 0; i < n_expert; ++i) {
++                e[i] = i;
++            }
++            std::shuffle(e.begin(), e.end(), rng);
++            for (int i = 0, k = 0; i < n_used; ++i) {
++                if (t > 0 && i < share) {
++                    id[t*n_used + i] = id[i];
++                    continue;
++                }
++                while (t > 0 && std::find(id, id + share, e[k]) != id + share) {
++                    ++k;
++                }
++                id[t*n_used + i] = e[k++];
++            }
++        }
++        for (int i = 0; sparse && i < n_used*ids->ne[1]; i += 3) {
++            id[i] = -1;
++        }
++    }
++};
++
++int main(int argc, char ** argv) {
++    if (getenv("GGML_CPU_REPACK_Q51") == nullptr) {
++#if defined(_WIN32)
++        _putenv_s("GGML_CPU_REPACK_Q51", "1");
++#else
++        setenv("GGML_CPU_REPACK_Q51", "1", 0);
++#endif
++    }
++    const bool bench = argc == 5 && strcmp(argv[1], "bench") == 0;
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    ggml_backend_buffer_type_t raw = ggml_backend_cpu_buffer_type();
++    ggml_backend_buffer_type_t rep = repack_buft();
++    const bool on = atoi(getenv("GGML_CPU_REPACK_Q51")) == 1;
++
++    if (bench) {
++        const int n_layer = 5; // 5 x 190 MB
++        const std::vector<uint8_t> data = weights(704, 2816, 128, 1);
++        std::vector<bank *> banks;
++        std::vector<ggml_tensor *> w;
++        for (int i = 0; i < n_layer; ++i) {
++            banks.push_back(new bank(on ? rep : raw, 704, 2816, 128, data));
++            w.push_back(banks.back()->w);
++        }
++        GGML_ASSERT(!on || w[0]->extra != nullptr);
++        ggml_backend_cpu_set_n_threads(cpu, atoi(argv[2]));
++        for (char * p = strtok(argv[4], ","); p != nullptr; p = strtok(nullptr, ",")) {
++            const int nt = atoi(p);
++            run r(w, 8, nt, true, 7);
++            std::mt19937 rng(11);
++            std::vector<double> us;
++            double sum = 0;
++            for (int i = 0; sum < atof(argv[3])*1e6 || i < 4*n_layer; ++i) {
++                if (i % n_layer == 0) {
++                    r.route(rng, 128, nt > 1 && nt <= 8 ? 3 : 0, false);
++                }
++                const auto t0 = std::chrono::steady_clock::now();
++                GGML_ASSERT(ggml_backend_graph_compute(cpu, r.g[i % n_layer]) == GGML_STATUS_SUCCESS);
++                us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
++                sum += us.back();
++            }
++            std::sort(us.begin(), us.end());
++            printf("RES %d %.2f\n", nt, us[us.size()/2]);
++            fflush(stdout);
++        }
++        return 0;
++    }
++
++    int n_run = 0;
++    for (const auto & [k, n, e] : std::vector<std::array<int64_t, 3>>{ { 704, 2816, 16 }, { 640, 2048, 9 }, { 32, 16, 40 }, { 1280, 48, 12 } }) {
++        const std::vector<uint8_t> data = weights(k, n, e, (uint32_t) (k + n));
++        if (rep == nullptr) {
++            break;
++        }
++        bank a(raw, k, n, e, data);
++        bank b(rep, k, n, e, data);
++        if (b.w->extra == nullptr) {
++            break;
++        }
++        std::mt19937 rng(5);
++        for (int nt : { 1, 2, 3, 4, 5, 8, 33 }) {
++            for (int mode = 0; mode < 3; ++mode) {
++                run r({ a.w, b.w }, 4, nt, mode != 1, (uint32_t) (nt*7 + mode));
++                r.route(rng, (int) e, mode == 0 ? 2 : 0, mode == 2);
++                for (int th : { 1, 3 }) {
++                    ggml_backend_cpu_set_n_threads(cpu, th);
++                    memset(r.y[0]->data, 0x55, ggml_nbytes(r.y[0]));
++                    memset(r.y[1]->data, 0xaa, ggml_nbytes(r.y[1]));
++                    GGML_ASSERT(ggml_backend_supports_op(cpu, r.y[1]));
++                    GGML_ASSERT(ggml_backend_graph_compute(cpu, r.g[0]) == GGML_STATUS_SUCCESS);
++                    GGML_ASSERT(ggml_backend_graph_compute(cpu, r.g[1]) == GGML_STATUS_SUCCESS);
++                    if (memcmp(r.y[0]->data, r.y[1]->data, ggml_nbytes(r.y[0])) != 0) {
++                        printf("FAIL %dx%dx%d, %d tokens, mode %d, %d threads\n", (int) k, (int) n, (int) e, nt, mode, th);
++                        return 1;
++                    }
++                    ++n_run;
++                }
++            }
++        }
++    }
++    printf(n_run > 0 ? "%d cases OK\n" : "SKIP: no packed q5_1 layout for this CPU (%d)\n", n_run);
++    ggml_backend_free(cpu);
++    return 0;
++}
