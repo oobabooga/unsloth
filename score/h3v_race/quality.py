@@ -68,7 +68,7 @@ def main():
         st = next(Path(d).glob("**/dbench/states"))
         for cd in sorted(st.glob("*/runs/h3v_race__q_*")):
             tag = cd.name.replace("h3v_race__", "")
-            new, state = d.name[:1] == "n", cd.parents[1].name
+            new, state = d.name[:1] in "nm", cd.parents[1].name
             if tag.startswith("q_x4") or tag == "q_kill" or (new and state != "head"):
                 continue
             arm = ("X" if new else "X32") if tag == "q_x" else next((a for a, (_, t) in ARMS.items() if t == tag), None)
