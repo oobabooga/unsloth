@@ -576,6 +576,8 @@ interface GgufVariantsCacheEntry {
 }
 
 const ggufVariantsCache = new Map<string, GgufVariantsCacheEntry>();
+/** The batch still allowed to store its answer per key; a later request or invalidation revokes it. */
+const ggufVariantsBatches = new Map<string, symbol>();
 
 function pruneGgufVariantsCache(now = Date.now()): void {
   for (const [key, entry] of ggufVariantsCache) {
@@ -605,6 +607,45 @@ function ggufVariantsTtlMs(
   return GGUF_VARIANTS_TTL_MS;
 }
 
+function ggufVariantsCacheKey(
+  repoId: string,
+  hfToken: string | undefined,
+  mode: "offline" | "local" | "remote",
+  localPath: string | null,
+  includeCacheLocations: boolean,
+): string {
+  return `${repoId}::${fingerprintToken(hfToken)}::${mode}::${localPathCacheKey(localPath)}::${includeCacheLocations}`;
+}
+
+function shareGgufVariants(
+  key: string,
+  preferLocalCache: boolean,
+  request: Promise<GgufVariantsResponse>,
+): Promise<GgufVariantsResponse> {
+  const now = Date.now();
+  const promise = request.then((result) => {
+    const current = ggufVariantsCache.get(key);
+    if (current?.promise === promise) {
+      current.expiresAt =
+        Date.now() + ggufVariantsTtlMs(result, preferLocalCache);
+    }
+    return result;
+  });
+  ggufVariantsBatches.delete(key);
+  ggufVariantsCache.delete(key);
+  ggufVariantsCache.set(key, {
+    expiresAt: now + GGUF_VARIANTS_TTL_MS,
+    promise,
+  });
+  pruneGgufVariantsCache(now);
+  promise.catch(() => {
+    if (ggufVariantsCache.get(key)?.promise === promise) {
+      ggufVariantsCache.delete(key);
+    }
+  });
+  return promise;
+}
+
 export async function listGgufVariants(
   repoId: string,
   hfToken?: string,
@@ -620,9 +661,13 @@ export async function listGgufVariants(
   const localPath = options?.localPath?.trim() || null;
   const preferLocalCache = !!options?.preferLocalCache || offline;
   const signal = options?.signal;
-  const key = `${repoId}::${fingerprintToken(hfToken)}::${
-    offline ? "offline" : preferLocalCache ? "local" : "remote"
-  }::${localPathCacheKey(localPath)}::${!!options?.includeCacheLocations}`;
+  const key = ggufVariantsCacheKey(
+    repoId,
+    hfToken,
+    offline ? "offline" : preferLocalCache ? "local" : "remote",
+    localPath,
+    !!options?.includeCacheLocations,
+  );
   const now = Date.now();
   const hit = ggufVariantsCache.get(key);
   if (hit && now < hit.expiresAt) {
@@ -656,25 +701,61 @@ export async function listGgufVariants(
       return parseJsonOrThrow<GgufVariantsResponse>(response);
     },
   );
-  const promise = requestPromise.then((result) => {
-    const current = ggufVariantsCache.get(key);
-    if (current?.promise === promise) {
-      current.expiresAt =
-        Date.now() + ggufVariantsTtlMs(result, preferLocalCache);
+  return withAbort(
+    shareGgufVariants(key, preferLocalCache, requestPromise),
+    signal,
+  );
+}
+
+/** Local listings of many models in one request; null where unanswered or replaced by a later request.
+ *  A single listing asked for meanwhile goes out alone: the batch may be waiting on a slow folder. */
+export async function listLocalGgufVariants(
+  targets: { id: string; localPath: string | null }[],
+  hfToken?: string,
+): Promise<(GgufVariantsResponse | null)[]> {
+  const token = Symbol("batch");
+  const keys = targets.map(({ id, localPath }) => {
+    const key = ggufVariantsCacheKey(id, hfToken, "offline", localPath, true);
+    ggufVariantsCache.delete(key);
+    ggufVariantsBatches.set(key, token);
+    return key;
+  });
+  const batch = withHubTimeout(GGUF_VARIANTS_TIMEOUT_MS, async (signal) => {
+    const response = await authFetch("/api/hub/gguf-variants/local", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...hubTokenHeader(hfToken),
+      },
+      body: JSON.stringify({
+        targets: targets.map(({ id, localPath }) => ({
+          repo_id: id,
+          local_path: localPath,
+        })),
+      }),
+      signal,
+    });
+    return parseJsonOrThrow<{ results: (GgufVariantsResponse | null)[] }>(
+      response,
+    );
+  });
+  const results = await batch.then(
+    (answer) => answer.results,
+    () => [],
+  );
+  // Checked for every key first, as a batch can name the same model twice.
+  const current = keys.map((key) => ggufVariantsBatches.get(key) === token);
+  return keys.map((key, i) => {
+    if (!current[i]) {
+      return null;
     }
-    return result;
-  });
-  ggufVariantsCache.set(key, {
-    expiresAt: now + GGUF_VARIANTS_TTL_MS,
-    promise,
-  });
-  pruneGgufVariantsCache(now);
-  promise.catch(() => {
-    if (ggufVariantsCache.get(key)?.promise === promise) {
-      ggufVariantsCache.delete(key);
+    ggufVariantsBatches.delete(key);
+    const listing = results[i] ?? null;
+    if (listing) {
+      void shareGgufVariants(key, true, Promise.resolve(listing));
     }
+    return listing;
   });
-  return withAbort(promise, signal);
 }
 
 /** Whether a downloaded whole checkpoint (no variants) has newer weights on the Hub. */
@@ -704,13 +785,16 @@ export async function checkCheckpointUpdate(
 export function invalidateGgufVariantsCache(repoId?: string): void {
   if (!repoId) {
     ggufVariantsCache.clear();
+    ggufVariantsBatches.clear();
     bumpGgufVariantsCacheVersion();
     return;
   }
   const repoPrefix = `${repoId}::`.toLowerCase();
-  for (const key of ggufVariantsCache.keys()) {
-    if (key.toLowerCase().startsWith(repoPrefix)) {
-      ggufVariantsCache.delete(key);
+  for (const entries of [ggufVariantsCache, ggufVariantsBatches]) {
+    for (const key of entries.keys()) {
+      if (key.toLowerCase().startsWith(repoPrefix)) {
+        entries.delete(key);
+      }
     }
   }
   bumpGgufVariantsCacheVersion(repoId);
