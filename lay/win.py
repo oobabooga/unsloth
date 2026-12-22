@@ -18,7 +18,7 @@ def purge():  # empty the standby list (needs an administrator), and open the fi
     return "standby list purged" if r >= 0 else "files opened without cache"
 def http(u, b=None, t=1800): return json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/%s" % (PORT, u), data=json.dumps(b).encode() if b else None, headers={"Content-Type": "application/json"}), timeout=t).read())
 L = os.path.dirname(os.__file__); src = "".join(open(f, encoding="utf-8", errors="replace").read() for f in sorted(glob.glob(L + "/*.py")) + sorted(glob.glob(L + "/*/*.py"))); CH = 3.7
-ARMS = {"ram": (["--lazy-mode", "off"], {}), "today": (["--lazy-mode", "on"], {}), "patch": (["--lazy-mode", "on"], {"LLAMA_LAZY_LOOKAHEAD": "1"})}; rows = []
+ARMS = {"ram": (["--lazy-mode", "off"], {}), "today": (["--lazy-mode", "on"], {}), "patch": (["--lazy-mode", "on"], {"LLAMA_LAZY_LOOKAHEAD": "1"}), "once": (["--lazy-mode", "on"], {})}; rows = []
 def launch(arm, lf):
     x, e = ARMS[arm]; f = open(lf, "w"); env = {k: v for k, v in os.environ.items() if k != "LLAMA_LAZY_LOOKAHEAD"}; env.update(e); env["PATH"] = BIN + os.pathsep + env["PATH"]
     p = subprocess.Popen([os.path.join(BIN, "llama-server.exe"), "-m", M, "-np", "1", "-c", "65536", "-ub", "1024", "--load-mode", "none", "-lv", "4", "--host", "127.0.0.1", "--port", str(PORT)] + x + EXTRA, stdout=f, stderr=subprocess.STDOUT, env=env, creationflags=0x10); t = time.time()  # own console, for Ctrl+C
@@ -37,16 +37,23 @@ def start(arm, rnd):
     how = purge(); lf = os.path.join(OUT, "%s_%d.log" % (arm, rnd)); r = {"arm": arm, "round": rnd, "how": how, "req": []}; rows.append(r); p = None
     try:
         p, f, r["load_s"] = launch(arm, lf)
+        if arm == "once":  # the whole table read once after the load
+            t = time.time(); h = open(FILES[-1], "rb", buffering=0); n = 0
+            while True:
+                b = h.read(1 << 23)
+                if not b: break
+                n += len(b)
+            h.close(); r["once"] = "%.1f GB in %.1f s" % (n / 1e9, time.time() - t)
         for nm, o, c, n in SET:
             o = int(rnd * 200000 + o * CH); d0 = disk(); q = http("completion", {"prompt": src[o:o + int(c * CH)] if c else "Hello, who are you?", "n_predict": n, "temperature": 0, "top_k": 1, "seed": 1, "cache_prompt": False, "ignore_eos": True}); d1 = disk(); z = q["timings"]
             r["req"].append({"name": nm, "n": z["prompt_n"], "tps": round(z["prompt_per_second"]), "ms": round(z["prompt_ms"]), "dec": round(z["predicted_per_second"], 1), "MB": round(d1[0] - d0[0]), "reads": d1[1] - d0[1], "qd": round((d1[2] - d0[2]) / max(1, z["prompt_ms"]), 1), "sha": hashlib.sha256(q["content"].encode()).hexdigest()[:10]})
     except Exception as x: r["err"] = repr(x)[:200]
     if p: r["exit"] = ctrl_c(p); f.close()
     t = open(lf, errors="replace").read(); r["ahead"] = re.findall(r"~llama_row_lookahead: (.*)", t); r["prefetch"] = "enabling prefetch" in t; json.dump(rows, open(os.path.join(OUT, "win.json"), "w"), indent=1)
-    print("%5ds %-6s %d | load %s s | exit %s | %s | prefetch %s | ahead %s | %s\n      %s" % (time.time() - T0, arm, rnd, r.get("load_s"), r.get("exit"), how, r["prefetch"], r["ahead"], r.get("err", ""), " | ".join("%s: %d tok %d tok/s, %d MB, %d reads, %s at a time, dec %s" % (q["name"], q["n"], q["tps"], q["MB"], q["reads"], q["qd"], q["dec"]) for q in r["req"])), flush=True)
+    print("%5ds %-6s %d | load %s s | exit %s | %s | prefetch %s | ahead %s | %s\n      %s" % (time.time() - T0, arm, rnd, r.get("load_s"), r.get("exit"), how, r["prefetch"], r["ahead"], r.get("err") or r.get("once") or "", " | ".join("%s: %d tok %d tok/s, %d MB, %d reads, %s at a time, dec %s" % (q["name"], q["n"], q["tps"], q["MB"], q["reads"], q["qd"], q["dec"]) for q in r["req"])), flush=True)
 def leave(o, wait):  # a client that asks for a 50K prompt and goes away
     b = json.dumps({"prompt": src[o:o + 185000], "n_predict": 4, "cache_prompt": False}).encode(); s = socket.create_connection(("127.0.0.1", PORT)); s.sendall(b"POST /completion HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b); time.sleep(wait); return s
-print("threads", os.cpu_count(), "text", len(src), "files", FILES, "extra", EXTRA, flush=True); O = ["today", "patch", "ram"]; start("today", 9)  # thrown away
+print("threads", os.cpu_count(), "text", len(src), "files", FILES, "extra", EXTRA, flush=True); O = ["today", "patch", "once", "ram"]; start("today", 9)  # thrown away
 for i in range(N):
     for a in (O if i % 2 == 0 else O[::-1]): start(a, i)
 R = [r for r in rows if r["round"] != 9]; ok = not any(r.get("err") for r in rows); print("\n%-10s" % "median" + "".join("%10s" % a for a in O) + "   patch/today per round")
