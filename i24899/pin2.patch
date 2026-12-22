@@ -1,0 +1,129 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dee7b349698..e9f4c238225 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4378,7 +4378,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+     const uint32_t rms_set_rows_block_size = 128;
+     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
+-    const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
++    // bit 1: loop over the rows beyond the x workgroup limit, AMD and NVIDIA have no limit that a tensor can reach
++    const uint32_t rms_unroll = (device->driver_id != vk::DriverId::eQualcommProprietary ? 1 : 0) |
++                                (device->properties.limits.maxComputeWorkGroupCount[0] < INT32_MAX ? 2 : 0);
+ #define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
+     // 128/256/512 block sizes, picked by row length
+     for (uint32_t i = 0; i < 3; ++i) {
+@@ -12942,6 +12944,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+             elements = { (uint32_t)CEIL_DIV(ne00, 128), 1, 1 };
+         } else {
+             elements = { (uint32_t)ne01, (uint32_t)ne02, (uint32_t)ne03 };
++            elements[0] = std::min(elements[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+             elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+             elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+         }
+@@ -14537,7 +14540,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+                 ggml_vk_tensor_subbuffer(ctx, set_rows, true),
+                 ggml_vk_tensor_subbuffer(ctx, indices),
+             }, pc, {
+-                (uint32_t)src0->ne[1],
++                std::min((uint32_t)src0->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+                 std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                 std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+             });
+@@ -14590,7 +14593,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+                     ggml_vk_tensor_subbuffer(ctx, residual),
+                     ggml_vk_tensor_subbuffer(ctx, post_scale),
+                 }, pc, {
+-                    (uint32_t)src0->ne[1],
++                    std::min((uint32_t)src0->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+                     std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                     std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+                 });
+@@ -14690,6 +14693,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+ 
+         std::array<uint32_t, 3> elements;
+         elements = { (uint32_t)rms->src[0]->ne[1], (uint32_t)rms->src[0]->ne[2], (uint32_t)rms->src[0]->ne[3] };
++        elements[0] = std::min(elements[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+         elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+         elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+index e77dc7ec608..dcd0ce91a69 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+@@ -10,8 +10,11 @@
+ #endif
+ 
+ layout (constant_id = 3) const int BLOCK_SIZE = 512;
+-// false: loop with a runtime count instead of instantiating rms_norm() for fixed counts
+-layout (constant_id = 4) const bool UNROLL = true;
++// bit 0 clear: loop with a runtime count instead of instantiating rms_norm() for fixed counts
++// bit 1 clear: the device takes any row count in one dispatch, no loop over the excess rows
++layout (constant_id = 4) const uint FLAGS = 3;
++const bool UNROLL   = (FLAGS & 1) != 0;
++const bool ROW_LOOP = (FLAGS & 2) != 0;
+ layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+ 
+ #if RMS_NORM_ROPE_FUSION
+@@ -65,18 +68,19 @@ shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+ 
+ void rms_norm(uint num_iters) {
+     const uint ncols     = p.ne00;
+-    const uint nrows     = gl_NumWorkGroups.x;
++    const uint nrows     = ROW_LOOP ? p.ne01 : gl_NumWorkGroups.x;
+     const uint nchannels = p.ne02;
+     const uint nsamples  = p.ne03;
+ 
+-    const uint row       = gl_WorkGroupID.x;
+     const uint tid       = gl_LocalInvocationID.x;
+ 
+     const uint stride_row       = p.nb01;
+     const uint stride_channel   = p.nb02;
+     const uint stride_sample    = p.nb03;
+ 
+-    // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
++    // the grid is clamped to the device workgroup limit, iterate over the excess rows/channels/samples
++    uint row = gl_WorkGroupID.x;
++    do {
+     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+             barrier();
+@@ -218,6 +222,8 @@ void rms_norm(uint num_iters) {
+ #endif
+         }
+     }
++    row += gl_NumWorkGroups.x;
++    } while (ROW_LOOP && row < nrows);
+ }
+ 
+ void main() {
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 82736491a55..4b3c9a48f20 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -4502,6 +4502,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     // ne[2] > 65535 exceeds the CUDA gridDim.y limit (#27901)
+     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, false, false, GGML_ROPE_TYPE_NORMAL));
+     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, true,  false, GGML_ROPE_TYPE_NEOX));
++    test_cases.emplace_back(new test_rms_norm_mul_rope({4, 65537, 1, 1}));
++    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 65537, 2, 1}, 1e-6f, false, false));
++    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, {128, 65537, 1, 1}, 1e-6f, true, 1.5f));
+ 
+     for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+         for (int64_t n : {64, 128, 256, 1024}) {
+diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
+index 1a427fa80e6..e83f9757816 100644
+--- a/tests/test-backend-ops/other.cpp
++++ b/tests/test-backend-ops/other.cpp
+@@ -4553,6 +4553,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 65536, 1}, false, 1e-6f, false));
+     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 1, 65536}, false, 1e-6f, false));
+     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
++    // rows around the Vulkan maxComputeWorkGroupCount[0] limit of 65535, a long context re-pools this many blocks at once
++    for (int64_t rows : { 65535, 65536, 76957 }) {
++        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {128, rows, 1, 1}, false, 1e-6f, false));
++    }
++    test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 65537, 2, 2}, true, 1e-6f, false));
+ 
+     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
+         test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 3, 2, 1}));
