@@ -479,6 +479,9 @@ class StudioBackend(Backend):
                                            num_frames = c.get("frames"), fps = c.get("fps"), steps = steps,
                                            guidance = c.get("guidance"), seed = row["seed"], **gen)
             self.request_facts["studio_phases"] = pp.phases
+            raw = os.path.join(os.environ["AMD_CI_WORK"], "out", "raw")  # the clip as Studio made it, sound included
+            os.makedirs(raw, exist_ok = True)
+            open(os.path.join(raw, f"{os.environ['DBENCH_ARM']}_{row['seed']}.mp4"), "wb").write(bytes(res["mp4_bytes"]))
             frames = self._captured.get("frames")
             if frames is None or self.opts.get("video_frames") == "mp4":
                 from studio_client import decode_mp4
