@@ -19,7 +19,7 @@ def server():
         if c and os.path.basename(c[0]) == "llama-server": return int(d[6:]), c
     return None, []
 HOME = os.environ["UNSLOTH_STUDIO_HOME"]; PY = os.environ["STUDIO_PYTHON"]; BE = os.environ["STUDIO_BACKEND"]; REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"; VAR = os.environ.get("PX_VARIANT", "UD-Q4_K_XL"); log(smi(), PY, BE)
-subprocess.check_call([sys.executable, f("gen.py"), "pics"]); QA = [q for q in json.load(open("pics/qa.json")) if "2560x1920" in q["img"]]; log(len(QA), "questions on the largest pages")
+subprocess.check_call([sys.executable, f("gen.py"), "pics"]); QA = [q for q in json.load(open("pics/qa.json")) if "2560x1920" in q["img"] and (not os.environ.get("PX_KINDS") or q["kind"] in os.environ["PX_KINDS"].split(","))]; log(len(QA), "questions on the largest pages")
 norm = lambda s: re.sub(r"\s+", " ", s.strip().strip("*`\"'").rstrip(".").replace("$", "").strip("*`\"' ")).lower(); PW = None
 def round_(name, env):
     global PW
@@ -43,9 +43,9 @@ def round_(name, env):
         m = st["loaded"][0] if isinstance(st.get("loaded"), list) and st["loaded"] else REPO; r["rows"] = []
         for q in QA:
             u = "data:image/png;base64," + base64.b64encode(open("pics/" + q["img"], "rb").read()).decode(); t2 = time.time()
-            j = js(B + "/v1/chat/completions", dict(model=m, temperature=0, max_tokens=1200, stream=False, messages=[dict(role="user", content=[dict(type="image_url", image_url=dict(url=u)), dict(type="text", text=q["q"])])]), tok, 900)
-            g = j["choices"][0]["message"].get("content") or ""; g2 = re.sub(r"<think>.*?</think>", "", g, flags=re.S); r["rows"].append(dict(q, got=g2[:80], ok=norm(g2) == norm(q["a"]), n_prompt=(j.get("usage") or {}).get("prompt_tokens"), s=round(time.time() - t2, 1))); save()
-        r["score"] = f"{sum(x['ok'] for x in r['rows'])}/{len(r['rows'])}"; r["smi_after"] = smi(); log("SCORE", name, r["score"], "prompt tokens", sorted({x["n_prompt"] for x in r["rows"]}), r["smi_after"])
+            j = js(B + "/v1/chat/completions", dict(model=m, temperature=0, max_tokens=int(os.environ.get("PX_MAX", "4096")), stream=False, messages=[dict(role="user", content=[dict(type="image_url", image_url=dict(url=u)), dict(type="text", text=q["q"])])]), tok, 900)
+            m0 = j["choices"][0]["message"]; g = m0.get("content") or ""; g2 = re.sub(r"<think>.*?</think>", "", g, flags=re.S); r["rows"].append(dict(q, got=g2[:80], ok=norm(g2) == norm(q["a"]), raw=g[-200:], rlen=len(m0.get("reasoning_content") or ""), rtail=(m0.get("reasoning_content") or "")[-200:], fin=j["choices"][0].get("finish_reason"), n_out=(j.get("usage") or {}).get("completion_tokens"), n_prompt=(j.get("usage") or {}).get("prompt_tokens"), s=round(time.time() - t2, 1))); save()
+        log(name, [(x["px"], x["ok"], x["fin"], x["n_out"], x["got"][:20]) for x in r["rows"]]); r["score"] = f"{sum(x['ok'] for x in r['rows'])}/{len(r['rows'])}"; r["smi_after"] = smi(); log("SCORE", name, r["score"], "prompt tokens", sorted({x["n_prompt"] for x in r["rows"]}), r["smi_after"])
         r["studio_line"] = [l.strip()[-260:] for l in open(lf, errors="replace") if "Pictures may take" in l]; log(name, "log line", r["studio_line"])
         L = sorted(glob.glob(HOME + "/**/llama-server/llama-*.log", recursive=True), key=os.path.getmtime)
         if L: r["llama"] = [l.strip()[-220:] for l in open(L[-1], errors="replace") if re.search(r"image_max|worst-case memory|encoded in|encoding done|prompt eval time|error|warn", l)][:80]
