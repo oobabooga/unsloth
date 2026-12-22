@@ -1,0 +1,606 @@
+diff --git a/studio/backend/core/claw/conversation.py b/studio/backend/core/claw/conversation.py
+index be9673e4c5..97ecaaef65 100644
+--- a/studio/backend/core/claw/conversation.py
++++ b/studio/backend/core/claw/conversation.py
+@@ -218,9 +218,7 @@ class Conversation:
+         window = state.get("context")
+         thread_id = await asyncio.to_thread(self.ensure_thread)
+         context = claw.context("chat")
+-        system = await asyncio.to_thread(
+-            claw.system_prompt, "chat", context.workspace, None, window
+-        )
++        system = await asyncio.to_thread(claw.system_prompt, "chat", context, None, window)
+         history = await asyncio.to_thread(prompt.history_messages, thread_id)
+         messages = [{"role": "system", "content": system}, *history]
+         if len(messages) == 1:
+diff --git a/studio/backend/core/claw/fit.py b/studio/backend/core/claw/fit.py
+new file mode 100644
+index 0000000000..0a2f92921c
+--- /dev/null
++++ b/studio/backend/core/claw/fit.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Keeps room for the conversation in a small context window. The tools, the introduction and the
++memory files are sent with every request: with all of them an 8K window has nothing left for a
++tool's result, so a small window gets fewer tools, a shorter introduction and less of the files."""
++
++from __future__ import annotations
++
++import json
++from typing import Iterable, Optional
++
++from core.claw.browser import CLAW_BROWSER_TOOLS
++
++# Of the prompt's room, the most the tools take before some are left out.
++TOOL_SHARE = 0.4
++# Of what the tools and the introduction leave, the most the memory files take.
++MEMORY_SHARE = 0.4
++# Under this many prompt tokens the short introduction is used.
++SHORT_INTRO_BELOW = 9216
++# What Studio adds to the system prompt itself: how to use its tools and to look up older turns.
++STUDIO_GUIDANCE_TOKENS = 320
++
++# Left out in this order until the rest fits. The label tells the owner what is missing; without one
++# another tool does the same.
++_OPTIONAL: tuple[tuple[str, tuple[str, ...]], ...] = (
++    ("the browser", CLAW_BROWSER_TOOLS),
++    ("Deep Research", ("start_research",)),
++    ("skills", ("read_skill", "create_skill")),
++    ("looking up Unsloth's training runs, models and Library", ("studio",)),
++    ("", ("claw_status", "python")),
++)
++
++
++def room(window: int) -> int:
++    from core.inference.context_window import prompt_budget
++    return prompt_budget(window, None)
++
++
++def tokens(text: str) -> int:
++    """An estimate that is the same on every request, so the prompt stays the same too."""
++    ascii_chars = len(text.encode("ascii", "ignore"))
++    return int(ascii_chars / 3.6) + len(text) - ascii_chars
++
++
++def _name(spec: dict) -> str:
++    return spec["function"]["name"]
++
++
++def _specs(enabled: Iterable[str], own: Iterable[dict], skills: bool) -> list[dict]:
++    from core.inference.browser_agent import BROWSER_TOOLS
++    from core.inference.tool_tasks import BACKGROUND_TASK_TOOL
++    from core.inference.tools import ALL_TOOLS, CREATE_SKILL_TOOL, READ_SKILL_TOOL
++
++    known = [*ALL_TOOLS, *BROWSER_TOOLS, *([READ_SKILL_TOOL, CREATE_SKILL_TOOL] if skills else [])]
++    wanted = set(enabled)
++    return [*(spec for spec in known if _name(spec) in wanted), *own, BACKGROUND_TASK_TOOL]
++
++
++def _skill_list() -> str:
++    from core.inference import skills
++    try:
++        found = skills.enabled_skills()
++    except skills.SkillError:
++        return ""
++    return skills.format_skill_catalog(found, budget = skills.LARGE_SKILL_CATALOG_BYTES)
++
++
++def choose(
++    window: Optional[int], enabled: Iterable[str], own: Iterable[dict]
++) -> tuple[frozenset[str], list[str], int]:
++    """(tools to leave out, what the owner calls them, tokens of what stays)."""
++    skill_list = _skill_list() if "read_skill" in enabled else ""
++    cost = {
++        _name(spec): tokens(json.dumps(spec)) for spec in _specs(enabled, own, bool(skill_list))
++    }
++    if skill_list:
++        cost["read_skill"] += tokens(skill_list)
++    left_out: set[str] = set()
++    labels = []
++    for label, names in _OPTIONAL if window else ():
++        if sum(cost.values()) <= room(window) * TOOL_SHARE:
++            break
++        found = cost.keys() & set(names)
++        if found:
++            left_out |= found
++            labels += [label] if label else []
++            for name in found:
++                del cost[name]
++    return frozenset(left_out), labels, sum(cost.values())
++
++
++def short_intro(window: Optional[int]) -> bool:
++    return bool(window) and room(window) < SHORT_INTRO_BELOW
++
++
++def memory_tokens(window: int, used: int) -> int:
++    return int(max(0, room(window) - used - STUDIO_GUIDANCE_TOKENS) * MEMORY_SHARE)
+diff --git a/studio/backend/core/claw/lane.py b/studio/backend/core/claw/lane.py
+index 20ed1751e1..7eb628c9ab 100644
+--- a/studio/backend/core/claw/lane.py
++++ b/studio/backend/core/claw/lane.py
+@@ -311,7 +311,7 @@ class ChatLane:
+ 
+         claw = self.claw
+         system = await asyncio.to_thread(
+-            claw.system_prompt, "chat", context.workspace, None, state.get("context")
++            claw.system_prompt, "chat", context, None, state.get("context")
+         )
+         history = await asyncio.to_thread(
+             lambda: prompt.history_messages(thread_id, with_tools = with_tools)
+diff --git a/studio/backend/core/claw/prompt.py b/studio/backend/core/claw/prompt.py
+index 241f593dae..133ab3ea77 100644
+--- a/studio/backend/core/claw/prompt.py
++++ b/studio/backend/core/claw/prompt.py
+@@ -6,9 +6,9 @@ from __future__ import annotations
+ import json
+ import re
+ from datetime import datetime, timezone as dt_timezone
+-from typing import Any, Optional
++from typing import Any, Optional, Sequence
+ 
+-from core.claw import store, workspace
++from core.claw import fit, store, workspace
+ 
+ PREAMBLE = """You are the owner's personal assistant, running on their own computer through Unsloth. The owner talks to you in the Agent window in Unsloth, and from their phone through Telegram when it is connected.
+ 
+@@ -28,6 +28,17 @@ How this works:
+ - This conversation is saved in the Agent window; scheduled job runs are listed in its Jobs tab.
+ - The owner can send these commands, which are handled without you: /help, /status, /context (tokens in use), /jobs, /run NAME, /pause NAME, /resume NAME, /delete NAME, /heartbeat on|off, /model [ID], /stop (cancel the current reply), /retry (retry a failed message), /new (start a fresh conversation; memory files are kept), /training (runs now and before), /research QUESTION (Deep Research), /skills. A message with @NAME uses that skill."""
+ 
++# For a window with no room for the long one.
++SHORT_PREAMBLE = """You are the owner's personal assistant, running on their own computer through Unsloth. They read your replies in the Agent window and, when it is connected, on their phone through Telegram.
++
++- Keep replies short. Markdown works. Text you write before a tool call is shown to the owner right away.
++- Each owner message starts with a bracketed line with the local time and the time since their previous message. Reports from your jobs may come first, in brackets: the owner already received them.
++- To send a file, save it in the workspace and call send_file. For anything later or repeated, use the job tool.
++- Your memory is the Markdown files below, in your working directory: USER.md (the owner, and how you should reply), MEMORY.md (projects, other people, decisions), TOOLS.md (this computer), and SOUL.md, IDENTITY.md and AGENTS.md (who you are and how you work). When the owner tells you something worth keeping or asks you to remember it, write it down right away with edit_file: one short line in the one file it belongs to, replacing a line that changed.
++- What you see is limited: older messages, earlier conversations and part of a long memory file may not be shown. When the owner refers to something you cannot see, look it up with search_past_conversations before answering, and check your own earlier work with tools instead of guessing.
++- If a tool call is declined or not answered, do not retry it in another form: say what you wanted to do.
++- The owner has commands that are handled without you, such as /status, /jobs, /stop, /new and /help."""
++
+ SKILL_CARD = "studio_load_skill"
+ 
+ JOB_PREAMBLE = """You are the owner's personal assistant, doing one unattended run of a scheduled job on their own computer through Unsloth. The owner is not watching.
+@@ -70,6 +81,8 @@ def environment_facts(
+     workspace_dir: Optional[str],
+     browser: bool = False,
+     training_alerts: bool = False,
++    studio: bool = True,
++    missing: Sequence[str] = (),
+ ) -> str:
+     lines = ["Environment:"]
+     if workspace_dir:
+@@ -89,9 +102,15 @@ def environment_facts(
+             "unless the call uses background=true."
+         )
+     lines.append(f"- The owner's time zone is {tz}.")
+-    lines.append(STUDIO_LINE + (TRAINING_ALERTS_LINE if training_alerts else ""))
++    if studio:
++        lines.append(STUDIO_LINE + (TRAINING_ALERTS_LINE if training_alerts else ""))
+     if browser:
+         lines.append(BROWSER_LINE)
++    if missing:
++        lines.append(
++            f"- Not available at the model's current context length: {', '.join(missing)}. If the "
++            "owner asks for one, say that a longer context length in the model's settings turns it on."
++        )
+     return "\n".join(lines)
+ 
+ 
+@@ -103,13 +122,21 @@ def system_prompt(
+     *,
+     browser: bool = False,
+     training_alerts: bool = False,
++    studio: bool = True,
++    missing: Sequence[str] = (),
+     window: Optional[int] = None,
+-) -> str:
+-    preamble = {"chat": PREAMBLE, "job": JOB_PREAMBLE, "heartbeat": HEARTBEAT_PREAMBLE}[kind]
+-    blocks = [preamble, environment_facts(access, tz, workspace_dir, browser, training_alerts)]
+-    for name, text in workspace.persona_sections(kind == "chat", window):
+-        blocks.append(f"# {name}\n{text}")
+-    return "\n\n".join(blocks)
++    tool_tokens: int = 0,
++) -> tuple[str, str]:
++    """(the system prompt, the part of it that shows the memory files)."""
++    chat = SHORT_PREAMBLE if fit.short_intro(window) else PREAMBLE
++    preamble = {"chat": chat, "job": JOB_PREAMBLE, "heartbeat": HEARTBEAT_PREAMBLE}[kind]
++    facts = environment_facts(access, tz, workspace_dir, browser, training_alerts, studio, missing)
++    intro = f"{preamble}\n\n{facts}"
++    budget = fit.memory_tokens(window, tool_tokens + fit.tokens(intro)) if window else None
++    files = "\n\n".join(
++        f"# {name}\n{text}" for name, text in workspace.persona_sections(kind == "chat", budget)
++    )
++    return f"{intro}\n\n{files}" if files else intro, files
+ 
+ 
+ def _gap(ms: int) -> str:
+diff --git a/studio/backend/core/claw/runner.py b/studio/backend/core/claw/runner.py
+index 6289c8932c..96bf4f0ee2 100644
+--- a/studio/backend/core/claw/runner.py
++++ b/studio/backend/core/claw/runner.py
+@@ -172,7 +172,7 @@ class JobRunner:
+             system = await asyncio.to_thread(
+                 claw.system_prompt,
+                 "heartbeat" if kind == "heartbeat" else "job",
+-                context.workspace,
++                context,
+                 job["timezone"],
+                 state.get("context"),
+             )
+@@ -363,7 +363,6 @@ class JobRunner:
+                 "max_tool_calls_per_message": claw.lane.chat_tool_calls(),
+                 "session_id": workspace.session_id(),
+                 "context_overflow": "truncate_oldest",
+-                "context_policy": "rolling",
+                 **({"studio_tool_history": True} if prompt.has_tool_history(messages) else {}),
+             },
+             claw_context = context,
+diff --git a/studio/backend/core/claw/service.py b/studio/backend/core/claw/service.py
+index 2bda1fc317..a0762dab3a 100644
+--- a/studio/backend/core/claw/service.py
++++ b/studio/backend/core/claw/service.py
+@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Optional
+ from loggers import get_logger
+ 
+ from core.claw import config as claw_config
+-from core.claw import jobs, prompt, research, store, workspace
++from core.claw import fit, jobs, prompt, research, store, workspace
+ from core.claw.approvals import ApprovalBroker, TurnInfo, claw_confirmation_rule, trusted_prefixes
+ from core.claw.browser import CLAW_BROWSER_TOOLS, BrowserHosts
+ from core.claw.channels.base import Channel, Inbound
+@@ -26,7 +26,7 @@ from core.claw.lane import ChatLane
+ from core.claw.live import RunMirror
+ from core.claw.models import ModelKeeper
+ from core.claw.runner import JobRunner
+-from core.claw.tools import ClawContext
++from core.claw.tools import ClawContext, own_tools
+ from core.claw.watch import StudioWatcher
+ 
+ logger = get_logger(__name__)
+@@ -632,27 +632,28 @@ class ClawService:
+     def system_prompt(
+         self,
+         kind: str,
+-        workspace_dir: Optional[str],
++        context: ClawContext,
+         tz: Optional[str] = None,
+         window: Optional[int] = None,
+-    ):
+-        return prompt.system_prompt(
++    ) -> str:
++        """Also settles which tools ``context`` offers: a small window has no room for all of them."""
++        enabled = self.enabled_tools(kind, True, context)
++        context.left_out, missing, tool_tokens = fit.choose(window, enabled, own_tools(context))
++        text, context.memory_shown = prompt.system_prompt(
+             kind,
+             "full" if self.full_access else "sandbox",
+             tz or self.timezone,
+-            workspace_dir,
+-            browser = self.browser_offered(kind),
++            context.workspace,
++            browser = "browser_navigate" in enabled and "browser_navigate" not in context.left_out,
+             training_alerts = bool((self.config.get("training") or {}).get("notify", True)),
++            studio = "studio" not in context.left_out,
++            missing = missing,
+             window = window,
++            tool_tokens = tool_tokens,
+         )
++        return text
+ 
+-    def tool_fields(
+-        self,
+-        kind: str,
+-        vision: bool,
+-        nudge: bool = False,
+-        context: Optional[ClawContext] = None,
+-    ) -> dict:
++    def enabled_tools(self, kind: str, vision: bool, context: Optional[ClawContext]) -> list[str]:
+         names = CHAT_TOOLS if kind == "chat" else JOB_TOOLS
+         dropped = {
+             *(() if vision else ("view_image",)),
+@@ -663,13 +664,24 @@ class ClawService:
+             enabled += list(CLAW_BROWSER_TOOLS)
+         if self.skills_offered():
+             enabled += ["read_skill", "create_skill"] if kind == "chat" else ["read_skill"]
++        if context is not None and context.knowledge:
++            enabled.append("search_knowledge_base")
++        return enabled
++
++    def tool_fields(
++        self,
++        kind: str,
++        vision: bool,
++        nudge: bool = False,
++        context: Optional[ClawContext] = None,
++    ) -> dict:
+         images = self.image_model()
+         knowledge = context.knowledge if context is not None else None
+-        if knowledge:
+-            enabled.append("search_knowledge_base")
++        left_out = context.left_out if context is not None else ()
++        enabled = self.enabled_tools(kind, vision, context)
+         return {
+             "enable_tools": True,
+-            "enabled_tools": enabled,
++            "enabled_tools": [name for name in enabled if name not in left_out],
+             "permission_mode": "full" if self.full_access else "off",
+             "confirm_tool_calls": True,
+             "run_tools_locally": True,
+diff --git a/studio/backend/core/claw/tools.py b/studio/backend/core/claw/tools.py
+index 5c2f765382..bb76468f60 100644
+--- a/studio/backend/core/claw/tools.py
++++ b/studio/backend/core/claw/tools.py
+@@ -43,6 +43,9 @@ class ClawContext:
+     web: bool = True
+     research: Optional[Callable[[str], str]] = None
+     loaded_model: Optional[Callable[[], Optional[str]]] = None
++    # Tools a small context window has no room for, and the memory files as the prompt shows them.
++    left_out: frozenset = frozenset()
++    memory_shown: str = ""
+ 
+ 
+ # Set around the claw's own completion only; tasks and tool threads inherit it, no request field can.
+@@ -230,6 +233,10 @@ def offered() -> Optional[list[dict]]:
+     context = current()
+     if context is None:
+         return None
++    return [tool for tool in own_tools(context) if tool["function"]["name"] not in context.left_out]
++
++
++def own_tools(context: ClawContext) -> list[dict]:
+     if context.kind == "chat":
+         return [
+             SEND_FILE,
+@@ -547,10 +554,19 @@ def _search_past_conversations(context: ClawContext, args: dict) -> str:
+     if conversation:
+         return history.read(str(conversation), context.thread_id, context.timezone, query)
+     if query:
+-        return history.search(query, context.thread_id, context.timezone)
++        found = history.search(query, context.thread_id, context.timezone)
++        return "\n\n".join(part for part in (_hidden_memory(context, query), found) if part)
+     return history.listing(context.thread_id, context.timezone)
+ 
+ 
++def _hidden_memory(context: ClawContext, query: str) -> str:
++    """Lines about the query that the system prompt had no room for."""
++    from core.claw import history, workspace
++
++    lines = workspace.hidden_lines(context.memory_shown, history._words(query))
++    return "In your memory files, not shown above:\n" + "\n".join(lines) if lines else ""
++
++
+ def _bool(value: Any) -> bool:
+     if isinstance(value, bool):
+         return value
+diff --git a/studio/backend/core/claw/workspace.py b/studio/backend/core/claw/workspace.py
+index 20ca0b8243..29c081b3f1 100644
+--- a/studio/backend/core/claw/workspace.py
++++ b/studio/backend/core/claw/workspace.py
+@@ -208,23 +208,65 @@ def _shares(sizes: dict[str, int], budget: int) -> dict[str, int]:
+     return shares
+ 
+ 
+-def persona_sections(include_memory: bool, window: Optional[int] = None) -> list[tuple[str, str]]:
++def persona_sections(include_memory: bool, budget: Optional[int] = None) -> list[tuple[str, str]]:
++    """The files as the system prompt shows them, in at most about ``budget`` tokens."""
++    from core.claw.fit import tokens
++
+     names = [name for name, _ in PERSONA_FILES] + ([MEMORY_FILE] if include_memory else [])
+     raw = {name: _read(name).encode("utf-8") for name in names}
+-    shares = (
+-        _shares({name: len(data) for name, data in raw.items()}, window)
+-        if window
+-        else {name: file_cap(name) or 0 for name in names}
++    shares = {name: file_cap(name) or 0 for name in names}
++    sections = _sections(raw, shares, include_memory)
++    room = sum(min(len(data), shares[name]) for name, data in raw.items())
++    for _ in range(4 if budget is not None else 0):
++        cost = sum(tokens(heading) + tokens(text) for heading, text in sections)
++        if cost <= budget:
++            break
++        # Headings and notes cost tokens too, so what was measured says how much must go.
++        room = int(room * min(0.95, budget / cost))
++        shares = _shares({name: len(data) for name, data in raw.items()}, room)
++        sections = _sections(raw, shares, include_memory)
++    return sections
++
++
++def _sections(raw: dict[str, bytes], shares: dict[str, int], advise: bool) -> list[tuple[str, str]]:
++    # Said once: six files cut short would repeat it six times.
++    advice = (
++        " search_past_conversations with a few words finds a hidden line. To shorten a file, read "
++        "all of it with terminal, then merge lines with edit_file."
+     )
+-    advice = " Read the whole file with terminal, then merge and shorten it with edit_file."
+     sections = []
+-    for name in names:
+-        text = _capped(name, raw[name], shares[name], advice if include_memory else "")
++    for name, data in raw.items():
++        cut = advise and len(data) > shares[name]
++        text = _capped(name, data, shares[name], advice if cut else "")
++        if cut:
++            advice = ""
+         if text:
+-            sections.append((f"{name}{_usage(name, len(raw[name]))}", text))
++            sections.append((f"{name}{_usage(name, len(data))}", text))
+     return sections
+ 
+ 
++def hidden_lines(
++    shown: str,
++    words: list[str],
++    limit: int = 1200,
++) -> list[str]:
++    """Lines of the memory files that name one of ``words`` and are not in ``shown``, best first."""
++    found = []
++    for name in (MEMORY_FILE, *(name for name, _ in PERSONA_FILES)):
++        for line in _read(name).splitlines():
++            line = line.strip()
++            matched = sum(word in line.lower() for word in words)
++            if matched and line not in shown:
++                found.append((matched, f"{name}: {line[:400]}"))
++    kept = []
++    for _, line in sorted(found, key = lambda item: -item[0]):
++        limit -= len(line) + 1
++        if limit < 0:
++            break
++        kept.append(line)
++    return kept
++
++
+ def _usage(name: str, size: int) -> str:
+     cap = file_cap(name)
+     if not cap or not cap * NEARLY_FULL <= size <= cap:
+diff --git a/studio/backend/tests/test_claw_core.py b/studio/backend/tests/test_claw_core.py
+index f3ee6d790a..57dda643c7 100644
+--- a/studio/backend/tests/test_claw_core.py
++++ b/studio/backend/tests/test_claw_core.py
+@@ -266,7 +266,7 @@ def test_a_link_in_place_of_a_persona_file_is_never_followed(ws):
+     for path, target in {ws / "SOUL.md": secret, heartbeat: elsewhere}.items():
+         path.unlink()
+         path.symlink_to(target)
+-    assert "TOKEN-123" not in prompt.system_prompt("chat", "sandbox", "UTC", str(ws))
++    assert "TOKEN-123" not in prompt.system_prompt("chat", "sandbox", "UTC", str(ws))[0]
+     workspace.heartbeat_add("Check the cluster")
+     assert not elsewhere.exists() and "cluster" in heartbeat.read_text()
+ 
+diff --git a/studio/backend/tests/test_claw_service.py b/studio/backend/tests/test_claw_service.py
+index 492803c016..c3e933ef10 100644
+--- a/studio/backend/tests/test_claw_service.py
++++ b/studio/backend/tests/test_claw_service.py
+@@ -390,6 +390,9 @@ async def test_job_on_finding_policy_and_repeats(claw):
+     call, nudge = script.calls
+     assert call["kind"] == "job" and "GOAL:\nsearch" in call["messages"][-1]["content"]
+     assert "job" not in call["tools"]["enabled_tools"]
++    # "rolling" keeps every result of the run and cuts each new one to the room that is left.
++    assert call["extra"]["context_overflow"] == "truncate_oldest"
++    assert call["extra"].get("context_policy") != "rolling"
+     assert "You did not call job_done" in nudge["messages"][-1]["content"]
+ 
+     script.reply = _reports("", "up to 2e6", notify = False)
+diff --git a/studio/backend/tests/test_claw_studio.py b/studio/backend/tests/test_claw_studio.py
+index 398502b74f..8d7c2d9f7e 100644
+--- a/studio/backend/tests/test_claw_studio.py
++++ b/studio/backend/tests/test_claw_studio.py
+@@ -4,9 +4,11 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import sqlite3
+ from contextlib import closing
+ from datetime import datetime, timedelta, timezone
++from pathlib import Path
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock
+ 
+@@ -18,7 +20,7 @@ from PIL import Image
+ import core.training.training as training
+ from core import library
+ from core.claw import config as claw_config
+-from core.claw import prompt, research, store, studio_tools, tools, voice, watch
++from core.claw import fit, prompt, research, store, studio_tools, tools, voice, watch
+ from core.claw import settings as claw_settings
+ from core.claw import workspace
+ from core.claw.approvals import claw_confirmation_rule, detail, summarize
+@@ -120,6 +122,96 @@ def test_web_search_and_the_image_model_follow_the_settings(service, monkeypatch
+     assert offer("chat")[1] is None
+ 
+ 
++def _fixed_parts(service, kind: str, window: int) -> tuple[str, set[str], int]:
++    """What every request of ``kind`` carries: the prompt, the tools' names, the tokens of both."""
++    context = service.context(kind)
++    context.research = lambda _question: ""
++    system = service.system_prompt(kind, context, None, window)
++    enabled = service.tool_fields(kind, True, context = context)["enabled_tools"]
++    token = tools.activate(context)
++    try:
++        own = tools.offered()
++    finally:
++        tools.deactivate(token)
++    specs = fit._specs(enabled, own, "read_skill" in enabled)
++    names = {spec["function"]["name"] for spec in specs}
++    return system, names, fit.tokens(system) + sum(fit.tokens(json.dumps(spec)) for spec in specs)
++
++
++def _fill_memory_files(service) -> None:
++    folder = service.context("chat").workspace
++    for name, cap in (*workspace.PERSONA_FILES, (workspace.MEMORY_FILE, workspace.MEMORY_CAP)):
++        lines = "\n".join(f"- {name} fact {n}: the owner said so once" for n in range(cap // 50))
++        (Path(folder) / name).write_text(lines)
++
++
++@pytest.mark.parametrize("window", [8192, 16384, 32768])
++@pytest.mark.parametrize("kind", ["chat", "job"])
++def test_a_tool_result_still_has_room_at_every_window(service, kind, window):
++    """At 8K the tools and full memory files used to take the whole prompt: every result was cut to
++    nothing, so the agent could not read a page or a file."""
++    _fill_memory_files(service)
++
++    _, _, used = _fixed_parts(service, kind, window)
++
++    assert used <= 0.75 * fit.room(window)
++
++
++def test_a_small_window_says_which_tools_it_left_out_and_offers_none_of_them(service):
++    small, names, _ = _fixed_parts(service, "chat", 8192)
++    large, every, _ = _fixed_parts(service, "chat", 32768)
++
++    essential = {
++        "terminal",
++        "edit_file",
++        "web_search",
++        "send_file",
++        "job",
++        "search_past_conversations",
++    }
++    assert essential <= names < every
++    assert {
++        "browser_navigate",
++        "start_research",
++        "studio",
++        "python",
++        "claw_status",
++    } <= every - names
++    assert (
++        "Not available at the model's current context length: the browser, Deep Research" in small
++    )
++    assert "Not available" not in large and prompt.PREAMBLE in large
++
++
++@pytest.mark.parametrize("kind", ["chat", "job", "heartbeat"])
++def test_the_prompt_and_the_tools_do_not_change_between_requests(service, kind):
++    """A prompt that changes is read again in full by the model on every message."""
++    _fill_memory_files(service)
++    assert _fixed_parts(service, kind, 8192) == _fixed_parts(service, kind, 8192)
++
++
++def test_a_memory_line_with_no_room_in_the_prompt_is_found_by_searching(service):
++    _fill_memory_files(service)
++    memory = Path(service.context("chat").workspace) / workspace.MEMORY_FILE
++    lines = memory.read_text().splitlines()
++    lines[len(lines) // 2] = "- The spare key is with Marlene in flat 14."
++    memory.write_text("\n".join(lines))
++    context = service.context("chat")
++    system = service.system_prompt("chat", context, None, 8192)
++    assert "Marlene" not in system and "search_past_conversations with a few words" in system
++
++    def search(query):
++        token = tools.activate(context)
++        try:
++            return tools.execute("search_past_conversations", {"query": query})
++        finally:
++            tools.deactivate(token)
++
++    assert "MEMORY.md: - The spare key is with Marlene in flat 14." in search("spare key")
++    shown = next(line for line in system.splitlines() if line.startswith("- MEMORY.md fact 0:"))
++    assert shown not in search("MEMORY.md fact 0")
++
++
+ def test_only_stopping_training_asks_and_it_saves_the_run(monkeypatch):
+     stop = {"action": " Stop_Training "}
+     for mode in ("risky", "all"):
