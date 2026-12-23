@@ -1,0 +1,306 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 430abe3f85..38bd00e857 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -31,6 +31,7 @@ from __future__ import annotations
+ import calendar
+ import os
+ import re
++from collections import Counter
+ from collections.abc import Callable
+ from typing import Any, Optional
+ 
+@@ -50,7 +51,7 @@ from core.inference.context_window import (
+     prompt_budget,
+     truncate_oldest_messages,
+ )
+-from core.inference.instruction_pin import _has_non_text_part, is_substantive
++from core.inference.instruction_pin import _FUNCTION_WORDS, _has_non_text_part, is_substantive
+ from core.inference.mcp_images import is_synthetic_image_turn
+ from utils.current_date_prompt_settings import strip_current_date_update_note
+ 
+@@ -88,6 +89,9 @@ _TASK_UPDATE = re.compile(
+     r"|\sinstead[.!?]?$",
+     re.IGNORECASE,
+ )
++_WORD = re.compile(r"[^\W\d_]+")
++_ASKS = re.compile("[?？؟]")
++_NO_SPACES = re.compile(r"[\u0e00-\u0eff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+ _OPEN = "<carried_forward>"
+ _CLOSE = "</carried_forward>"
+ # indent for a wrapped instruction's later lines, so it stays one bullet when read back
+@@ -149,6 +153,36 @@ def _neutralise(text: str) -> str:
+     return _DELIMITERS.sub(lambda match: match.group(0).replace("<", "‹"), text)
+ 
+ 
++def _subjects(text: str) -> list[str]:
++    found: list[str] = []
++    for word in _WORD.findall(text.casefold()):
++        if _NO_SPACES.search(word):
++            found += [word[at : at + 2] for at in range(len(word) - 1)]
++        elif len(word) > 2 and word not in _FUNCTION_WORDS:
++            found.append(word.removesuffix("s"))
++    return found
++
++
++def _later_about(reserved: list[int], texts: dict[int, str]) -> dict[int, list[int]]:
++    """For each reserved request the later ones on its subject, newest first."""
++    subjects = {index: _subjects(texts[index]) for index in sorted(texts, reverse = True)}
++    uses = Counter(word for words in subjects.values() for word in set(words))
++    most = max(3, len(subjects) // 4)
++    found: dict[int, list[int]] = {}
++    for request in reserved:
++        words = subjects[request]
++        found[request] = []
++        for index, others in subjects.items():
++            # Said again: what came before that no longer changes it.
++            if index <= request or texts[index] == texts[request]:
++                break
++            shared = {word for word in set(words) & set(others) if uses[word] <= most}
++            # Two requests that only begin alike, "Add music" and "Add a menu", stand on their own.
++            if shared.difference(words[:1] if words[:1] == others[:1] else ()):
++                found[request].append(index)
++    return found
++
++
+ def _pick(
+     entries: list[Optional[tuple[str, int]]],
+     *,
+@@ -277,20 +311,37 @@ def _pick(
+         spend = _recent_first(spend[:-1], recent[:1]) + spend[-1:]
+     # Preserve explicit changes and open work through unrelated follow-ups.
+     updates = [i for i in recent[1:] if _TASK_UPDATE.search(entries[i][0])]
+-    chosen = _walk(recent[:1] + spend + updates + recent[1:])
+-    if len(unit) < 2:
+-        return chosen
+-    opening_text = _item(unit[0])[0]
+-    if opening_text not in chosen:
+-        return chosen
+-    missing = [index for index in unit[1:] if _item(index)[0] not in chosen]
+-    if not missing:
+-        return chosen
+-    if not any(_takeable(index) for index in missing):
+-        # Missing units over budget: opening is usually the only fit; dropping it buys nothing.
+-        return chosen
++    order = recent[:1] + spend + updates + recent[1:]
++    chosen = _walk(order)
++
++    def _lacks(index: int, needed: list[int]) -> bool:
++        return _item(index)[0] in chosen and any(
++            _takeable(i) and _item(i)[0] not in chosen for i in needed
++        )
++
+     # Whole or nothing: half a unit carries the abandoned request without its correction.
+-    return _walk(_after(unit[0])) or chosen
++    if _lacks(unit[0], unit[1:]):
++        order = _after(unit[0])
++        chosen = _walk(order)
++    needs: dict[int, list[int]] = {}
++    owed: list[int] = []
++    for i, later in _later_about(unit, {i: entries[i][0] for i in unit + recent}).items():
++        # A question may only ask about the subject, so the newest other request counts too.
++        newest = later[:1] + [j for j in later if not _ASKS.search(entries[j][0])][:1]
++        if _item(i)[0] in chosen:
++            owed += newest
++        # Making room for these must not lose a change that was already in.
++        needs[i] = newest + [j for j in later if _item(j)[0] in chosen]
++    if all(_item(i)[0] in chosen for i in owed):
++        return chosen
++    order = recent[:1] + owed + order
++    needs[unit[0]] += unit[1:]
++    while True:
++        chosen = _walk(order)
++        stale = [i for i in needs if i in order and _lacks(i, needs[i])]
++        if not stale:
++            return chosen
++        order = [i for i in order if i not in stale]
+ 
+ 
+ def _select_items(
+diff --git a/studio/backend/tests/test_checkpoint_compaction.py b/studio/backend/tests/test_checkpoint_compaction.py
+index e8f6ddd203..40d48b5065 100644
+--- a/studio/backend/tests/test_checkpoint_compaction.py
++++ b/studio/backend/tests/test_checkpoint_compaction.py
+@@ -5,6 +5,8 @@
+ 
+ from __future__ import annotations
+ 
++import itertools
++
+ import pytest
+ 
+ from core.inference import checkpoint
+@@ -3458,6 +3460,173 @@ def test_repeated_followups_leave_room_for_distinct_instructions(opening, change
+     assert items[-1] == requests[-1]
+ 
+ 
++_SMALL_TALK = [
++    "Can you recommend a soup for tonight?",
++    "How long do lentils cook?",
++    "What is a good film about chess?",
++    "Tell me a joke about trains.",
++    "Which planet has the most moons?",
++    "How do I clean a cast iron pan?",
++    "What rhymes with orange?",
++    "Is it going to be cold in Oslo in March?",
++    "How many stairs does the Eiffel Tower have?",
++    "Give me a name for a cat.",
++    "What is the capital of Mongolia?",
++    "Why is the sky blue?",
++]
++
++
++@pytest.mark.parametrize(
++    ("opening", "change"),
++    [
++        ("Remember that my boat is called Marigold.", "The boat has a new name: Clementine."),
++        ("I want a hotel, my budget is 300 crowns.", "Budget: 450 crowns now."),
++        ("Plan my week. The dentist is on Tuesday.", "The dentist moved to Thursday."),
++        ("Merk dir: mein Boot heißt Ringelblume.", "Das Boot hat einen neuen Namen: Klee."),
++        ("请记住，我的小船叫万寿菊。", "小船改名了，现在叫三叶草。"),
++        ("Запомни: моя лодка называется Ромашка.", "У лодки новое имя: лодка Клевер."),
++    ],
++)
++@pytest.mark.parametrize("position", [2, 6, 10])
++@pytest.mark.parametrize("budget", [40, 96, 1024])
++def test_a_remembered_fact_is_not_carried_without_its_change(opening, change, position, budget):
++    said = [opening, *_SMALL_TALK[:position], change, *_SMALL_TALK[position:]]
++
++    items = carried_forward_items(_user_turns(*said), max_tokens = budget)
++
++    assert items[-1] == said[-1]
++    assert opening not in items or items.index(opening) < items.index(change)
++    more = ["And why is the sea salty?", "Name three rivers.", "Is seven a prime?"]
++    entry = [*items, *more]
++    block = checkpoint._recap(entry, max_tokens = budget, max_items = 8, carried = len(items))
++    assert opening not in block or change in block
++
++
++def test_a_change_after_the_reset_goes_with_the_carried_request():
++    prior = ["Remember that my boat is called Marigold.", *_SMALL_TALK[:5]]
++    fresh = ["The boat has a new name: Clementine.", *_SMALL_TALK[5:10]]
++
++    block = checkpoint._recap(prior + fresh, max_tokens = 1024, max_items = 8, carried = len(prior))
++
++    assert prior[0] not in block or fresh[0] in block
++
++
++@pytest.mark.parametrize("carried", [0, 2])
++@pytest.mark.parametrize("budget", range(20, 200, 12))
++def test_a_later_change_does_not_split_the_opening_from_its_correction(carried, budget):
++    opening = "Remember that my boat is called Marigold."
++    correction = "No wait, write French poetry " + "with many careful details " * 6
++    change = "The boat has a new name: Clementine " + "after a long family debate " * 6
++    said = [opening, correction.strip(), *_SMALL_TALK[:3], change.strip(), *_SMALL_TALK[3:]]
++    cost = max(checkpoint.estimate_message_tokens(turn) for turn in _user_turns(*said[1:6]))
++
++    if carried:
++        items = checkpoint._recap(said, max_tokens = budget, max_items = 8, carried = carried)
++    else:
++        items = carried_forward_items(_user_turns(*said), max_tokens = budget)
++
++    assert items[-1] == said[-1]
++    if budget >= cost:
++        assert opening not in items or {said[1], said[5]} <= set(items)
++
++
++@pytest.mark.parametrize("carried", [0, 2])
++@pytest.mark.parametrize("budget", [40, 60, 80, 1024])
++@pytest.mark.parametrize("long", [0, 1, 2])
++def test_adding_one_change_does_not_push_out_another(carried, budget, long):
++    facts = ["Remember that my boat is called Marigold.", "Remember that my cat is called Alice."]
++    changes = ["The boat has a new name: Clementine.", "The cat has a new name: Bob."]
++    if long:
++        changes[long - 1] += " We talked it over at length" * 5
++    said = [*facts, *changes, *_SMALL_TALK[:5]]
++
++    if carried:
++        items = checkpoint._recap(said, max_tokens = budget, max_items = 8, carried = carried)
++    else:
++        items = carried_forward_items(_user_turns(*said), max_tokens = budget)
++
++    for fact, change in zip(facts, changes):
++        if checkpoint.estimate_message_tokens({"role": "user", "content": change}) <= budget:
++            assert fact not in items or change in items
++
++
++@pytest.mark.parametrize("carried", [0, 2])
++@pytest.mark.parametrize("asked", range(5))
++def test_a_question_about_a_fact_does_not_hide_its_change(carried, asked):
++    facts = ["Remember that my boat is called Marigold.", "Remember that my cat is called Alice."]
++    changes = ["The cat has a new name: Bob.", "The boat has a new name: Clementine."]
++    talk = _SMALL_TALK[:5]
++    talk[asked] = "What is the boat's current name?"
++    said = [*facts, *changes, *talk]
++
++    if carried:
++        items = checkpoint._recap(said, max_tokens = 1024, max_items = 8, carried = carried)
++    else:
++        items = carried_forward_items(_user_turns(*said))
++
++    assert facts[0] not in items or changes[1] in items
++    assert facts[1] not in items or changes[0] in items
++
++
++@pytest.mark.parametrize("budget", range(25, 60, 5))
++def test_a_change_inside_the_carried_block_is_not_pushed_out(budget):
++    costs = {
++        "Remember my boat is Marigold": 5,
++        "Remember my cat is Alice": 5,
++        "My cat is called Bob": 20,
++        "The boat became Clementine": 20,
++        "Why is the sky blue?": 5,
++    }
++    boat, cat, new_cat, new_boat, _ = said = list(costs)
++
++    block = checkpoint._recap(
++        said,
++        max_tokens = budget,
++        max_items = 8,
++        carried = 3,
++        estimate_message = lambda message: costs[message["content"]],
++    )
++
++    assert cat not in block or new_cat in block
++    assert boat not in block or new_boat in block
++
++
++def test_a_repeated_question_does_not_push_out_a_carried_change():
++    change = "The boat has a new name: Clementine."
++    carried = ["Remember that my boat is called Marigold.", _SMALL_TALK[10], change]
++    carried += _SMALL_TALK[:5]
++    fresh = [_SMALL_TALK[9], _SMALL_TALK[10], _SMALL_TALK[8]]
++
++    block = checkpoint._recap(carried + fresh, max_tokens = 1024, max_items = 8, carried = len(carried))
++
++    assert change in block
++
++
++def test_a_carried_fact_that_fits_only_after_reselection_still_needs_its_change():
++    costs = {
++        "Marigold is my boat": 30,
++        "Alice is my cat": 43,
++        "Tuesday dentist visit": 66,
++        "The boat became Clementine": 16,
++        "The cat became Bob": 22,
++        "The dentist moved Thursday": 31,
++        "Why sky blue": 50,
++    }
++    said = list(costs)
++
++    for fresh in itertools.permutations(said[3:6]):
++        for budget in range(50, 260, 5):
++            block = checkpoint._recap(
++                [*said[:3], *fresh, said[6]],
++                max_tokens = budget,
++                max_items = 8,
++                carried = 3,
++                estimate_message = lambda message: costs[message["content"]],
++            )
++            for fact, change in zip(said[:3], said[3:6]):
++                assert fact not in block or change in block
++
++
+ def test_an_unrelated_mention_of_instead_gets_no_special_priority():
+     example = "Explain the word 'instead' in the introduction."
+     fresh = ["Audit all incoming orders.", "Find missing receipts.", "Export totals."]
