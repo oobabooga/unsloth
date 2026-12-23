@@ -1,0 +1,145 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9d0d4b323d8f..cc4184e64b09 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1636,6 +1636,10 @@ static constexpr uint32_t FA_FLAG_FP8 = 4096;
+ // cm1: KV columns that the mask separates are not multiplied as one pair (SPLIT_PAIRS in flash_attn_base.glsl)
+ static constexpr uint32_t FA_FLAG_SPLIT_PAIRS = 8192;
+ 
++// scalar: 32 bit totals over the KV cells, kept in shared memory (KV_TOTALS in flash_attn_base.glsl)
++static constexpr uint32_t FA_FLAG_KV_TOTALS = 16384;
++static constexpr uint32_t FA_KV_TOTAL_CELLS = 2048;
++
+ // Separate cache key and SPIR-V. No staged loads exist in the direct variant.
+ static constexpr uint32_t FA_FLAG_DIRECT_512 = 2048u;
+ 
+@@ -11926,6 +11930,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && tuning_params.path == FA_COOPMAT1 && mask != nullptr && !disable_split_pairs) {
+         fa_pipeline_state.flags |= FA_FLAG_SPLIT_PAIRS;
+     }
++    // the scalar shader adds the values of a workgroup in 16 bit, over a long context that loses the small weights
++    static const bool disable_kv_totals = getenv("GGML_VK_DISABLE_FA_KV_TOTALS") != nullptr;
++    if (tuning_params.path == FA_SCALAR && f32acc && ctx->device->fp16 && k_type_eff != GGML_TYPE_BF16 && KV > FA_KV_TOTAL_CELLS && !disable_kv_totals) {
++        const uint32_t osh_size = tuning_params.block_rows * HSV / 4 + CEIL_DIV(tuning_params.block_rows, 2);
++        vk_fa_tuning_params totals_params = tuning_params;
++        // osh takes the place of a part of the unused memory that limits the occupancy
++        totals_params.limit_occupancy_shmem = tuning_params.limit_occupancy_shmem > osh_size ? tuning_params.limit_occupancy_shmem - osh_size : 0;
++        vk_fa_tuning_params check_params = totals_params;
++        check_params.limit_occupancy_shmem = std::max(totals_params.limit_occupancy_shmem, 1u) + osh_size;
++        if (ggml_vk_flash_attn_scalar_shmem_support(ctx->device, check_params, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
++            fa_pipeline_state.flags |= FA_FLAG_KV_TOTALS;
++            fa_pipeline_state.limit_occupancy_shmem = totals_params.limit_occupancy_shmem;
++        }
++    }
+     // K/V row lists end in masked padding, which gives contiguous split-K ranges uneven work
+     if (use_kv_rows && use_mask_opt && tuning_params.path == FA_COOPMAT2) {
+         fa_pipeline_state.flags |= FA_FLAG_KV_INTERLEAVE;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index fc5d05537ad0..e92583981493 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -58,6 +58,10 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
+ const uint32_t tmpsh_size = (SubGroupSize > 0) ? (row_split == 1 ? num_subgroups * D_split : num_subgroups) : WorkGroupSize;
+ shared float tmpsh[tmpsh_size];
+ shared FLOAT_TYPEV4 tmpshv4[tmpsh_size];
++// KV_TOTALS: the output rows, written by the one thread that owns the element
++shared uvec4 osh[KV_TOTALS ? Br * HSV / 4 : 1];
++shared float ltsh[KV_TOTALS ? Br : 1];
++shared float mtsh[KV_TOTALS ? Br : 1];
+ 
+ const uint32_t masksh_stride = Br + 1;
+ shared FLOAT_TYPE masksh[Bc * masksh_stride];
+@@ -230,8 +234,16 @@ void main() {
+     uint32_t mask_opt_idx = ~0;
+     uint32_t mask_opt_bits = 0;
+ 
++    // In 16 bits the total over a long context loses the small weights. KV_TOTALS reduces the threads after every part of
++    // KV_TOTAL_CELLS cells and adds the part into osh, ltsh and mtsh.
++    uint32_t part_end = start_j;
++
++    do {
++    const uint32_t part_start = part_end;
++    part_end = KV_TOTALS ? min(end_j, part_start + KV_TOTAL_CELLS / Bc) : end_j;
++
+     [[dont_unroll]]
+-    for (uint32_t j = start_j; j < end_j; ++j) {
++    for (uint32_t j = part_start; j < part_end; ++j) {
+         if (MASK_ENABLE) {
+             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
+                 mask_opt_idx = j / 16;
+@@ -738,6 +750,56 @@ void main() {
+         }
+     }
+ 
++    if (KV_TOTALS) {
++        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++            const bool first = part_start == start_j;
++            const float Mt = first ? NEG_FLT_MAX_OVER_2 : mtsh[tile_row(r)];
++            const float Mn = max(Mt, Mf[r]);
++            const float et = USE_EXP2 ? exp2(Mt - Mn) : exp(Mt - Mn);
++            const float ep = USE_EXP2 ? exp2(Mf[r] - Mn) : exp(Mf[r] - Mn);
++            if (col_tid == 0) {
++                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++                    const uint32_t o = (tile_row(r) * HSV) / 4 + d * D_split + d_tid;
++                    const vec4 total = (first ? vec4(0) : et * uintBitsToFloat(osh[o])) + ep * vec4(Of[r][d]);
++#if defined(FLOAT16)
++                    // the last part leaves 16 bit values: reading all rows back in 32 bit would take twice the registers
++                    osh[o] = part_end < end_j ? floatBitsToUint(total) : uvec4(packFloat2x16(f16vec2(total.xy)), packFloat2x16(f16vec2(total.zw)), 0, 0);
++#endif
++                }
++            }
++            Lf[r] = (first ? 0.0f : et * ltsh[tile_row(r)]) + ep * Lf[r];
++            Mf[r] = Mn;
++            // one row after the other: the loads of all rows at once would need a whole register file
++            barrier();
++        }
++        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++            if (col_tid == 0 && d_tid == 0) {
++                ltsh[tile_row(r)] = Lf[r];
++                mtsh[tile_row(r)] = Mf[r];
++            }
++            // the next part starts empty
++            Lf[r] = 0;
++            Mf[r] = NEG_FLT_MAX_OVER_2;
++            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++                Of[r][d] = FLOAT_TYPEV4(0.0);
++            }
++        }
++        barrier();
++    }
++    } while (KV_TOTALS && part_end < end_j);
++
++    if (KV_TOTALS) {
++        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++            Lf[r] = ltsh[tile_row(r)];
++            Mf[r] = mtsh[tile_row(r)];
++            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++#if defined(FLOAT16)
++                const uvec2 o = osh[(tile_row(r) * HSV) / 4 + d * D_split + d_tid].xy;
++                Of[r][d] = f16vec4(unpackFloat2x16(o.x), unpackFloat2x16(o.y));
++#endif
++            }
++        }
++    }
+ 
+     // If there is split_k, then the split_k resolve shader does the final
+     // division by L. Store the intermediate O value and per-row m and L values.
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 566a32fd8079..45f58af391d7 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -49,6 +49,14 @@ const bool SPLIT_PAIRS     = false;
+ const bool SPLIT_PAIRS     = (Flags & 8192) != 0;
+ #endif
+ 
++// scalar path: the 16 bit totals of every KV_TOTAL_CELLS cells are added into a 32 bit total in shared memory
++#if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
++const bool KV_TOTALS       = (Flags & 16384) != 0;
++#else
++const bool KV_TOTALS       = false;
++#endif
++const uint32_t KV_TOTAL_CELLS = 2048;
++
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+ const uint32_t HSK_pad = (HSK + 15) & ~15;
+ const uint32_t HSV_pad = (HSV + 15) & ~15;
