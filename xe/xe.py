@@ -632,6 +632,8 @@ def main():
         v_ = {k: {q: sorted(x for x in L if x)[len([x for x in L if x]) // 2] for q, L in z.items() if any(L)} for k, z in d_.items()}
         full = [k for k, z in v_.items() if len(z) == 3]; own = max(full, key=lambda k: z_(v_[k])) if full else None
         pick[g["name"]] = {"own": own, "probe": v_}
+        ownp = max(full, key=lambda k: v_[k]["pp8k"]) if full else None; pick[g["name"]]["own_pp"] = ownp
+        if ownp and ownp != own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == ownp][0], name="M_ownpp"))
         if own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == own][0], name="M_own"))
         else: notes["%s/M_own" % g["name"]] = ["NOT RUN: no mainline launch of its own answered the probe"]
     json.dump(pick, open(os.path.join(O, "pick.json"), "w", encoding="utf-8"), indent=1); log("mainline pick", json.dumps(pick)[:1500])
