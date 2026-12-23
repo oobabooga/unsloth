@@ -5,7 +5,8 @@ import json
 TITLE = "fp8-int4 QAT export on a real GPU, base versus head"
 MODE = "differential"
 NEEDS = ["rocm", "gpu"]
-MODES = ("lora", "fullplain")     # "full" (FastLanguageModel) and the no-QAT controls are reported, not judged
+MODES = ("lora", "full", "fullplain")
+BASE_TRAINS = ("lora", "fullplain")     # base "full" (FastLanguageModel, compiled) trains to NaN: part of the defect
 
 
 def _env(o):
@@ -19,7 +20,7 @@ def gates(obs):
     for s in ("base", "head"):
         ok, why = _env(obs.get(s))
         out.append((f"{s}: ROCm GPU and a torchao with plain fp8-int4", ok, why))
-        for m in MODES:
+        for m in (BASE_TRAINS if s == "base" else MODES):
             r = (obs.get(s) or {}).get(m) or {}
             losses = r.get("losses") or []
             out.append((f"{s} {m}: training ran and learned", len(losses) == 8 and losses[-1] < losses[0], str(losses or r)[:400]))

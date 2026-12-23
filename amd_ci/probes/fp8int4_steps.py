@@ -146,7 +146,7 @@ def check(arm, mode, out):
         for n, p in twin.named_parameters(): p.copy_(state[n])
     twin = _prepare_model_for_qat(twin, "fp8-int4").eval()
     for x in twin.modules():
-        if hasattr(x, "weight_fake_quantizer"): x.weight_fake_quantizer.enabled = False
+        if hasattr(x, "weight_fake_quantizer"): x.weight_fake_quantizer = None   # torchao 0.17 has no `enabled`: it would quantize twice
     with torch.no_grad(), torch.autocast("cuda", dtype=ref["dtype"]):
         e = twin(input_ids=ids).logits.float().cpu()
     rec["kl_export_vs_trained"] = kl(trained, e)
