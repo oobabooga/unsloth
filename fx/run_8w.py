@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""run_6w.py --work DIR: do replies of Gemma-4 get worse on the Vulkan attention shaders? gfx1151, published source of b13656-mix-d67e382 (today) against today + rows 592, 594, 603, 612 (fixed).
+"""run_8w.py --work DIR: do replies of Gemma-4 get worse on the Vulkan attention shaders? gfx1151, published source of b13656-mix-d67e382 (today) against today + rows 592, 594, 612 (fixed; row 603 crashes this driver and is left out). At the end: speed of Gemma-4-E2B.
 The first test of this kind (run_z, raw text) could not see small effects: on raw text the 12B and 26B are so unstable that two correct CPU builds differ by a KLD of 0.7 to 1.0.
 Here: real chats about 8K tokens (three) and 32K tokens (one). The CPU (32 bit K/V, no attention op) writes a greedy reply of up to 192 tokens, every other build is fed the same reply token
 by token. Compared: the logits behind every token of the reply.
@@ -57,7 +57,7 @@ os.environ["VULKAN_SDK"] = VK; os.environ["PATH"] = VK + "\\Bin;" + os.environ["
 rc, o = run(["cmake", "-S", S, "-B", B, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_VULKAN=ON", "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF", "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_TESTS=ON", "-DLLAMA_BUILD_EXAMPLES=OFF",
              "-DGGML_OPENMP=OFF", "-DCMAKE_PREFIX_PATH=" + VK, "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DLLAMA_BUILD_NUMBER=13656", "-DLLAMA_BUILD_COMMIT=r234"], "cmake")
 if rc: die("cmake", o)
-TG = "fa_ref"; ARM = {}
+TG = "fa_ref llama-bench"; ARM = {}
 for arm, p in (("base", None), ("fix", "fix")):
     if p:
         rc, o = run(G + ["apply", "--ignore-whitespace", "%s/%s.patch" % (H, p)], "apply_" + arm)
@@ -68,9 +68,9 @@ for arm, p in (("base", None), ("fix", "fix")):
 def env(d, **k): return dict({"R234_ARM": d}, **k)
 txt = W + "/text.txt"; open(txt, "w", encoding="utf-8", newline="\n").write("\n".join(open(p, encoding="utf-8", errors="replace").read() for p in sorted(glob.glob(S + "/docs/**/*.md", recursive=True) + glob.glob(S + "/tools/**/README.md", recursive=True) + glob.glob(S + "/src/*.cpp")))[:900000])
 D8 = "8192:0,8192:12000,8192:60000"; DA = D8 + ",32768:90000"
-AR = [("cpu reference", "base", "cpu", "0", "f32", {}), ("cpu attention op", "base", "cpu", "1", "f16", {}), ("vulkan without the op", "base", "gpu", "0", "f16", {}), ("today", "base", "gpu", "1", "f16", {}), ("fixed", "fix", "gpu", "1", "f16", {}), ("today Q8_0", "base", "gpu", "1", "q8_0", {}), ("fixed Q8_0", "fix", "gpu", "1", "q8_0", {}), ("fixed without row 603", "fix", "gpu", "1", "f16", {"GGML_VK_DISABLE_FA_KV_TOTALS": "1"})]
+AR = [("cpu reference", "base", "cpu", "0", "f32", {}), ("cpu attention op", "base", "cpu", "1", "f16", {}), ("vulkan without the op", "base", "gpu", "0", "f16", {}), ("today", "base", "gpu", "1", "f16", {}), ("fixed", "fix", "gpu", "1", "f16", {}), ("today Q8_0", "base", "gpu", "1", "q8_0", {}), ("fixed Q8_0", "fix", "gpu", "1", "q8_0", {})]
 J = {}
-for nm, m in (("E2B", f[1]), ("12B", f[2]), ("26B", f[3])):
+for nm, m in (("12B", f[2]), ("26B", f[3]), ("E2B", f[1])):
     m = m.result(); F = []
     for tag, arm, dev, fa, ty, k in AR:
         x = W + "/dl/ch_%s_%s" % (nm, tag.replace(" ", "_")); a0 = time.time()
@@ -89,6 +89,19 @@ for nm, m in (("E2B", f[1]), ("12B", f[2]), ("26B", f[3])):
     for n, T in K.items():
         S_ = {t: {"KLD": sum(z[0] * z[3] for z in v) / sum(z[3] for z in v), "max": max(z[1] for z in v), "other first choice": "%d of %d" % (sum(z[2] for z in v), sum(z[3] for z in v))} for t, v in T.items()}; nz = max(S_[t]["KLD"] for t in ("cpu attention op", "vulkan without the op") if t in S_)
         R.setdefault("chat", {})["%s %s" % (nm, n)] = S_; log(nm, n, *["%-26s KLD %.3e max %.2e other first choice %s" % (t, z["KLD"], z["max"], z["other first choice"]) for t, z in S_.items()], sep="\n")
-        J["%s %s" % (nm, n)] = {"noise": nz, "today / noise": round(S_["today"]["KLD"] / nz, 2), "fixed / noise": round(S_["fixed"]["KLD"] / nz, 2), "verdict": "says nothing, noise above 0.05" if nz > 0.05 else "replies change more than between correct builds" if S_["today"]["KLD"] > 2 * nz else "no effect on replies"}
+        if "today" not in S_: continue
+        J["%s %s" % (nm, n)] = {"noise": nz, **{t + " / noise": round(z["KLD"] / nz, 2) for t, z in S_.items() if t[:5] in ("today", "fixed")}, "verdict": "says nothing, noise above 0.05" if nz > 0.05 else "replies change more than between correct builds" if S_["today"]["KLD"] > 2 * nz else "no effect on replies"}
     save()
+V = {}; g = f[1].result(); AR = [("base", "base"), ("fix", "fix"), ("base_aa", "base")]
+CE = [("Gemma-4-E2B 512", g, ["-p", "512", "-n", "0"]), ("Gemma-4-E2B 8K", g, ["-p", "8192", "-n", "0"]), ("Gemma-4-E2B at 8K", g, ["-p", "512", "-n", "128", "-d", "8192"])]
+for r in range(a.rounds):
+    for tag, arm in AR[r % 3:] + AR[:r % 3]:
+        for nm, m, ar in CE:
+            rc, o = run([ARM[arm] + "/llama-bench.exe", "-m", m, "-ngl", "99", "-fa", "1", "-r", "2", "-ub", "512", "-o", "jsonl", "-dev", "Vulkan0"] + ar, "bench_%s_%s_%d" % (nm.replace(" ", "_"), tag, r), env(ARM[arm]), 1800)
+            if rc: R.setdefault("bench_fail", []).append("%s %s rc %s %s" % (nm, tag, rc, o[-200:]))
+            for l in o.splitlines():
+                if l.startswith("{"): j = json.loads(l); V.setdefault(nm + (" writing" if j["n_gen"] else " prompt"), {}).setdefault(tag, []).append(j["avg_ts"])
+    R["bench"] = {k: {x: [round(z, 2) for z in y] for x, y in v.items()} for k, v in V.items()}; save()
+for k, v in V.items():
+    m = {x: statistics.median(y) for x, y in v.items()}; b = statistics.median(v["base"] + v["base_aa"]); J["speed " + k] = "fix %+.2f%%, base against itself %.2f%%" % (100 * (m["fix"] / b - 1), 100 * abs(m["base_aa"] / m["base"] - 1))
 R["verdict"] = J; save(); print(json.dumps(J, indent=1)); print("RUN_A DONE")
