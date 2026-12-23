@@ -1,0 +1,503 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b0ec0..d1adc498da1 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -751,7 +751,8 @@ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+     const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
++    const uint32_t n_head_log2_flags = 0 // or-ed into the n_head_log2 of the kernel
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1070,7 +1071,7 @@ void launch_fattn(
+         KV_max.ptr,
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
++        scale, max_bias, m0, m1, n_head_log2 | n_head_log2_flags, logit_softcap,
+         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+         K->ne[0], n_kv, K->ne[2], K->ne[3],
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 4358ddc3759..1b3628c5b03 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -6,6 +6,12 @@
+ #include "common-math.cuh"
+ #include "fattn-common.cuh"
+ 
++// The value sum over the KV cache is kept in fp32. Only the products of one KV tile are summed in fp16,
++// a sum of all KV cells in fp16 loses more and more small products as it grows.
++// GGML_CUDA_FA_TILE_FP16_SUM=1 brings back the fp16 sum of all KV cells.
++// The kernel gets the switch in the highest bit of n_head_log2.
++#define FATTN_TILE_FP16_SUM_BIT (1u << 31)
++
+ // nbatch_fa == number of KQ rows to process per iteration
+ // nbatch_K == number of K columns to load in parallel for KQ calculation
+ 
+@@ -548,6 +554,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+         float * const KQ_max,
+         float * const KQ_sum,
+         T_acc * const VKQ,
++        const bool fp16_sum,
+         const int k_VKQ_0,
+         const int k_VKQ_max,
+         const int col_Q_0,
+@@ -640,6 +647,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+         KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
+     }
+ 
++#ifdef FAST_FP16_AVAILABLE
++    half2 VKQ_h2[cpw * ((DVp/2)/warp_size)]; // sum of the current KV tile
++#endif // FAST_FP16_AVAILABLE
++
+     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
+ #pragma unroll
+     for (int jc0 = 0; jc0 < cpw; jc0 += KQ_cs) {
+@@ -668,17 +679,20 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+ 
+ #ifdef FAST_FP16_AVAILABLE
+             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
++#endif // FAST_FP16_AVAILABLE
+ #pragma unroll
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size] *= KQ_max_scale_h2;
+-            }
++                float2 & val = VKQ[jc*((DVp/2)/warp_size) + i0/warp_size];
++#ifdef FAST_FP16_AVAILABLE
++                // start a new sum for each KV tile, or go on with the sum of the previous ones, which fp32 holds exactly
++                VKQ_h2[jc*((DVp/2)/warp_size) + i0/warp_size] = fp16_sum ? make_half2(val.x, val.y)*KQ_max_scale_h2 : make_half2(0.0f, 0.0f);
++                const float val_scale = fp16_sum ? 0.0f : KQ_max_scale;
+ #else
+-#pragma unroll
+-            for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
+-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
+-            }
++                const float val_scale = KQ_max_scale;
+ #endif // FAST_FP16_AVAILABLE
++                val.x *= val_scale;
++                val.y *= val_scale;
++            }
+         }
+ 
+ #pragma unroll
+@@ -732,7 +746,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+ #pragma unroll
+                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
+-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
++                    VKQ_h2[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+                 }
+             }
+         }
+@@ -768,6 +782,17 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+ 
+         __syncthreads();
+     }
++
++#ifdef FAST_FP16_AVAILABLE
++#pragma unroll
++    for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
++        const float2 VKQ_f2 = __half22float2(VKQ_h2[i]);
++        VKQ[i].x += VKQ_f2.x;
++        VKQ[i].y += VKQ_f2.y;
++    }
++#else
++    GGML_UNUSED(fp16_sum);
++#endif // FAST_FP16_AVAILABLE
+ }
+ 
+ template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false> // D == head size
+@@ -895,7 +920,7 @@ static __global__ void flash_attn_tile(
+     const int stride_V2   = s21;
+     const int stride_mask = s31;
+ 
+-    const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
++    const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2 & ~FATTN_TILE_FP16_SUM_BIT, m0, m1) : 1.0f;
+ 
+     constexpr int cpy_nb = 16;
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -917,13 +942,16 @@ static __global__ void flash_attn_tile(
+     __shared__ half2 Q_tmp[ncols * DKQ/2];
+     __shared__ half2 KV_tmp[nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV];
+     __shared__ half  KQ[ncols * nbatch_fa];
+-    __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
++    __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)];
++    float2 VKQ_f2[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+ #else
+     __shared__ float Q_tmp[ncols * DKQ];
+     __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+     __shared__ float KQ[ncols * nbatch_fa];
+     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
++    float2 * VKQ_f2 = VKQ;
+ #endif // FAST_FP16_AVAILABLE
++    const bool fp16_sum = n_head_log2 & FATTN_TILE_FP16_SUM_BIT;
+ 
+     float KQ_max[cpw];
+ #pragma unroll
+@@ -991,14 +1019,14 @@ static __global__ void flash_attn_tile(
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ_f2, fp16_sum, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+             k_VKQ_0 += gridDim.y*nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ_f2, fp16_sum, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+         }
+     } else {
+         // Branch without out-of-bounds checks.
+@@ -1006,10 +1034,17 @@ static __global__ void flash_attn_tile(
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ_f2, fp16_sum, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+         }
+     }
+ 
++#ifdef FAST_FP16_AVAILABLE
++#pragma unroll
++    for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
++        VKQ[i] = make_half2(VKQ_f2[i].x, VKQ_f2[i].y);
++    }
++#endif // FAST_FP16_AVAILABLE
++
+ #pragma unroll
+     for (int jc0 = 0; jc0 < cpw; ++jc0) {
+         KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
+@@ -1195,6 +1230,12 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
++    static const bool env_fp16_sum = [] {
++        const char * env = getenv("GGML_CUDA_FA_TILE_FP16_SUM");
++        return env != nullptr && strcmp(env, "1") == 0;
++    }();
++    const uint32_t fp16_sum = env_fp16_sum ? FATTN_TILE_FP16_SUM_BIT : 0;
++
+ #ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+@@ -1202,7 +1243,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+             launch_fattn<DV, 1, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1217,7 +1258,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1232,7 +1273,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1244,7 +1285,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1256,7 +1297,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1268,7 +1309,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+             return;
+         }
+     }
+@@ -1279,7 +1320,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+         fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+         launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, fp16_sum);
+         return;
+     }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3c61e1c067a..ea61ef305d9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -392,6 +392,7 @@ llama_build_and_test(test-moe-cache-ops.cpp)
+ 
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
++llama_build_and_test(test-fattn-sum.cpp LINK ggml)
+ 
+ if (BUILD_SHARED_LIBS)
+     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+diff --git a/tests/test-fattn-sum.cpp b/tests/test-fattn-sum.cpp
+new file mode 100644
+index 00000000000..e3f3e71ac60
+--- /dev/null
++++ b/tests/test-fattn-sum.cpp
+@@ -0,0 +1,232 @@
++// GGML_OP_FLASH_ATTN_EXT against an fp64 reference over 32768 KV cells with a broad softmax.
++// The weights are small and similar and the values have a non-zero mean, so the value sum gets large next to its summands:
++// a kernel which sums all KV cells in fp16 returns results that are too small.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <string>
++#include <vector>
++
++static constexpr double MAX_RMS_ERROR = 5e-3; // relative to the rms value of the reference
++
++// how the n_kv cells are picked from the K/V tensors
++enum fattn_cells {
++    FATTN_CELLS_ALL,    // K/V have n_kv rows
++    FATTN_CELLS_ROWS,   // kv_rows: scattered rows in random order, like several sequences in a unified KV cache
++    FATTN_CELLS_SPARSE, // the mask selects scattered rows, n_kv_max is set
++};
++
++struct fattn_case {
++    int64_t     n_embd_head;
++    int64_t     n_q;
++    int64_t     n_kv;
++    ggml_type   type_kv;
++    fattn_cells cells;
++};
++
++static std::vector<uint8_t> to_type(const std::vector<float> & data, const ggml_type type, const int64_t n_per_row) {
++    const int64_t nrows = data.size() / n_per_row;
++    std::vector<uint8_t> ret(ggml_row_size(type, n_per_row)*nrows);
++    ggml_quantize_chunk(type, data.data(), ret.data(), 0, nrows, n_per_row, nullptr);
++    return ret;
++}
++
++static std::vector<float> to_float(const std::vector<uint8_t> & data, const ggml_type type, const int64_t n) {
++    std::vector<float> ret(n);
++    if (type == GGML_TYPE_F16) {
++        ggml_fp16_to_fp32_row((const ggml_fp16_t *) data.data(), ret.data(), n);
++    } else {
++        ggml_get_type_traits(type)->to_float(data.data(), ret.data(), n);
++    }
++    return ret;
++}
++
++// relative rms error and gain - 1 of a backend, the first value is negative if the backend does not support the op
++static std::pair<double, double> run(ggml_backend_t backend, const fattn_case & c) {
++    const int64_t D           = c.n_embd_head;
++    const int64_t n_head      = 4;
++    const int64_t n_head_kv   = 1;
++    const float   scale       = 1.0f/sqrtf(float(D));
++
++    std::mt19937 rng(1234 + D);
++    std::normal_distribution<float> dist(0.0f, 1.0f);
++
++    std::vector<float> q_data(D*c.n_q*n_head);
++    std::vector<float> k_data(D*c.n_kv*n_head_kv);
++    std::vector<float> v_data(D*c.n_kv*n_head_kv);
++    for (float & x : q_data) { x = 0.5f*dist(rng); }
++    for (float & x : k_data) { x =      dist(rng); }
++    for (float & x : v_data) { x = 1.0f + 0.5f*dist(rng); }
++
++    const std::vector<uint8_t> k_raw = to_type(k_data, c.type_kv, D);
++    const std::vector<uint8_t> v_raw = to_type(v_data, c.type_kv, D);
++    k_data = to_float(k_raw, c.type_kv, k_data.size());
++    v_data = to_float(v_raw, c.type_kv, v_data.size());
++
++    // the other rows of K/V must not be read
++    const int64_t n_rows   = c.cells == FATTN_CELLS_ALL ? c.n_kv : 4*c.n_kv;
++    const size_t  row_size = ggml_row_size(c.type_kv, D);
++    std::vector<int32_t> rows(n_rows);
++    std::iota(rows.begin(), rows.end(), 0);
++    if (c.cells != FATTN_CELLS_ALL) {
++        std::shuffle(rows.begin(), rows.end(), rng);
++    }
++    rows.resize(c.n_kv);
++    const std::vector<uint8_t> other = to_type(std::vector<float>(D, 10.0f), c.type_kv, D);
++    std::vector<uint8_t> k_rows(row_size*n_rows);
++    std::vector<uint8_t> v_rows(row_size*n_rows);
++    for (int64_t i = 0; i < n_rows; i++) {
++        memcpy(k_rows.data() + i*row_size, k_raw.data(), row_size);
++        memcpy(v_rows.data() + i*row_size, other.data(), row_size);
++    }
++    std::vector<ggml_fp16_t> m_data(n_rows*c.n_q, ggml_fp32_to_fp16(c.cells == FATTN_CELLS_SPARSE ? -INFINITY : 0.0f));
++    for (int64_t i = 0; i < c.n_kv; i++) {
++        memcpy(k_rows.data() + rows[i]*row_size, k_raw.data() + i*row_size, row_size);
++        memcpy(v_rows.data() + rows[i]*row_size, v_raw.data() + i*row_size, row_size);
++        for (int64_t iq = 0; iq < c.n_q && c.cells == FATTN_CELLS_SPARSE; iq++) {
++            m_data[iq*n_rows + rows[i]] = ggml_fp32_to_fp16(0.0f);
++        }
++    }
++
++    ggml_init_params params = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, true };
++    ggml_context_ptr ctx(ggml_init(params));
++
++    ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, D, c.n_q,  n_head,    1);
++    ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), c.type_kv,     D, n_rows, n_head_kv, 1);
++    ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), c.type_kv,     D, n_rows, n_head_kv, 1);
++    ggml_tensor * m = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.cells == FATTN_CELLS_SPARSE ? n_rows : c.n_kv, c.n_q, 1, 1);
++    ggml_tensor * r = nullptr;
++    ggml_tensor * out;
++    if (c.cells == FATTN_CELLS_ROWS) {
++        r   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, c.n_kv);
++        out = ggml_flash_attn_ext_rows(ctx.get(), q, k, v, m, r, scale, 0.0f, 0.0f);
++    } else {
++        out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, scale, 0.0f, 0.0f);
++    }
++    if (c.cells == FATTN_CELLS_SPARSE) {
++        ggml_flash_attn_ext_set_n_kv_max(out, int32_t(c.n_kv));
++    }
++
++    if (!ggml_backend_supports_op(backend, out)) {
++        return {-1.0, 0.0};
++    }
++
++    ggml_cgraph * gf = ggml_new_graph(ctx.get());
++    ggml_build_forward_expand(gf, out);
++
++    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    GGML_ASSERT(buf);
++    ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
++    ggml_backend_tensor_set(k, k_rows.data(), 0, ggml_nbytes(k));
++    ggml_backend_tensor_set(v, v_rows.data(), 0, ggml_nbytes(v));
++    ggml_backend_tensor_set(m, m_data.data(), 0, ggml_nbytes(m));
++    if (r) {
++        ggml_backend_tensor_set(r, rows.data(), 0, ggml_nbytes(r));
++    }
++    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++
++    std::vector<float> res(ggml_nelements(out)); // [D, n_head, n_q]
++    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
++
++    double sum_ref2 = 0.0;
++    double sum_err2 = 0.0;
++    double sum_dot  = 0.0;
++    std::vector<double> kq(c.n_kv);
++    std::vector<double> ref(D);
++    for (int64_t iq = 0; iq < c.n_q; iq += std::max<int64_t>(1, c.n_q/4)) {
++        for (int64_t ih = 0; ih < n_head; ih++) {
++            const float * q_row = q_data.data() + (ih*c.n_q + iq)*D;
++            double kq_max = -INFINITY;
++            for (int64_t ik = 0; ik < c.n_kv; ik++) {
++                double dot = 0.0;
++                for (int64_t i = 0; i < D; i++) {
++                    dot += double(q_row[i])*k_data[ik*D + i];
++                }
++                kq[ik] = dot*scale;
++                kq_max = std::max(kq_max, kq[ik]);
++            }
++            std::fill(ref.begin(), ref.end(), 0.0);
++            double sum = 0.0;
++            for (int64_t ik = 0; ik < c.n_kv; ik++) {
++                const double p = exp(kq[ik] - kq_max);
++                sum += p;
++                for (int64_t i = 0; i < D; i++) {
++                    ref[i] += p*v_data[ik*D + i];
++                }
++            }
++            const float * res_row = res.data() + (iq*n_head + ih)*D;
++            for (int64_t i = 0; i < D; i++) {
++                const double r = ref[i]/sum;
++                sum_ref2 += r*r;
++                sum_err2 += (res_row[i] - r)*(res_row[i] - r);
++                sum_dot  += res_row[i]*r;
++            }
++        }
++    }
++    const double err = sqrt(sum_err2/sum_ref2);
++    return {std::isfinite(err) ? err : INFINITY, sum_dot/sum_ref2 - 1.0};
++}
++
++// Kernels which are known to sum all KV cells in fp16 are only reported.
++static bool must_be_exact(ggml_backend_dev_t dev, const fattn_case & c) {
++    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++        return true;
++    }
++    // HIP: tile kernel for a head size of 512, WMMA kernel for prompts with smaller heads
++    return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0 && c.n_embd_head == 512;
++}
++
++int main() {
++    ggml_backend_load_all();
++
++    int n_fail = 0;
++    int n_test = 0;
++    for (size_t id = 0; id < ggml_backend_dev_count(); id++) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(id);
++        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
++        if (!backend) {
++            continue;
++        }
++        const bool is_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
++        for (const fattn_cells cells : {FATTN_CELLS_ALL, FATTN_CELLS_ROWS, FATTN_CELLS_SPARSE}) {
++            for (const ggml_type type_kv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++                for (const int64_t D : {128, 256, 512}) {
++                    for (const int64_t n_q : {1, 4, 32}) {
++                        // the CPU rows check the reference, the CPU rounds the query to 8 bit for quantized K
++                        if (is_cpu && (n_q != 4 || D != 256 || type_kv != GGML_TYPE_F16)) {
++                            continue;
++                        }
++                        if (cells != FATTN_CELLS_ALL && D == 128) {
++                            continue;
++                        }
++                        const fattn_case c = {D, n_q, 32768, type_kv, cells};
++                        const auto [err, gain] = run(backend.get(), c);
++                        if (err < 0.0) {
++                            continue;
++                        }
++                        const bool strict = must_be_exact(dev, c);
++                        const bool ok     = err <= MAX_RMS_ERROR;
++                        printf("%s: head=%4" PRId64 " n_q=%2" PRId64 " n_kv=%" PRId64 " type_kv=%-4s cells=%-9s rms error %9.4f%% gain %+9.4f%%  %s\n", ggml_backend_dev_name(dev),
++                            D, n_q, c.n_kv, ggml_type_name(type_kv), cells == FATTN_CELLS_ALL ? "all" : cells == FATTN_CELLS_ROWS ? "row list" : "sparse", 100.0*err, 100.0*gain,
++                            ok ? "OK" : strict ? "FAIL" : "above the limit (not checked)");
++                        fflush(stdout);
++                        n_test += strict;
++                        n_fail += strict && !ok;
++                    }
++                }
++            }
++        }
++    }
++    printf("%d checked, %d failed\n", n_test, n_fail);
++    return n_fail == 0 && n_test > 0 ? 0 : 1;
++}
