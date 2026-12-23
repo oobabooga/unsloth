@@ -1,0 +1,289 @@
+"""Real GGUF, real Studio tool loop, one user message, many resets. Per request: which facts were in the prompt?"""
+import argparse, json, os, re, sys, tempfile, threading, time, random
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def build_tasks(fixture):
+    """task -> (pages {url: text}, question, facts [(label, value, evidence string)], history)"""
+    page, facts = fixture(30000)
+    pick = [facts[int(len(facts) * q)] for q in (0.03, 0.2, 0.4, 0.6, 0.8, 0.97)]
+    url = "https://example.org/awards"
+    ev = lambda w: f'Winner: "{w}"'
+    tasks = {}
+    tasks["six_facts"] = ({url: page}, f"Read {url} to the end, then tell me who won each of these: " + ", ".join(c for c, _ in pick) + ".",
+                          [(c, w, ev(w)) for c, w in pick], [])
+    invoice = [{"role": "user", "content": "Write a tiny HTML invoice page for a bakery with a header, a table and a footer."},
+               {"role": "assistant", "content": "<!doctype html><html><body>" + "".join(f"<tr><td>Loaf {k}</td><td>{k}.50</td></tr>" for k in range(200)) + "</body></html>"}]
+    c, w = facts[int(len(facts) * 0.3)]
+    tasks["one_fact_after_chat"] = ({url: page}, f"What won {c} at the awards? The full list is at {url}. Read the whole page before you answer.", [(c, w, ev(w))], invoice)
+    rng = random.Random(11)
+    towns = ["Arlow", "Benwick", "Corrin", "Dunmere", "Eastvale", "Farrow"]
+    pages, tf = {}, []
+    for t in towns:
+        v = rng.randrange(1000, 9999)
+        body = [f"# {t} annual report\n"]
+        for k in range(38):
+            body.append(f"Section {k+1}. The council of {t} reviewed item {rng.randrange(100,999)} and carried it forward to the next meeting without changes to the budget.")
+            if k == 19:
+                body.append(f"Registered bicycles in {t}: {v}")
+        pages[f"https://example.org/{t.lower()}"] = "\n".join(body)
+        tf.append((t, str(v), f"Registered bicycles in {t}: {v}"))
+    tasks["six_sites"] = (pages, "Read these six reports and give the number of registered bicycles for every town, then name the town with the most: " + " ".join(pages) + " .", tf, [])
+    for n in (40, 80):
+        tasks[f"trail{n}"] = trail(f"trail{n}", n, True); tasks[f"trail{n}_late"] = trail(f"trail{n}_late", n, False)
+    for n in (40, 80):
+        tasks[f"inbox{n}"] = inbox(f"inbox{n}", n, True); tasks[f"inbox{n}_late"] = inbox(f"inbox{n}_late", n, False)
+    tasks.update(gaps())
+    # Steps whose results push each other out: the code of each stands in its first line.
+    import hashlib
+    spans = [(1, 700), (5000, 5700), (9000, 9700), (12000, 12500), (20000, 20600), (30000, 30600)]
+    cmds = [f"seq {x} {y} | sha1sum | cut -c1-6; seq {x} {y}" for x, y in spans]
+    codes = [hashlib.sha1("".join(f"{n}\n" for n in range(x, y + 1)).encode()).hexdigest()[:6] for x, y in spans]
+    tasks["six_commands"] = ({}, "Run these six commands one after the other, each in its own terminal call, and read each output before the next: " + ", ".join(f"`{c}`" for c in cmds) +
+                             ". The first line of each output is a code. When all six have run, list the six codes in order.", [(f"command {k + 1}", c, c) for k, c in enumerate(codes)], [])
+    # A fact the user gave first and changed later, in a chat that has outgrown the window since.
+    talk = ["Can you recommend a soup for tonight?", "How long do lentils cook?", "What is a good film about chess?", "Tell me a joke about trains.", "Which planet has the most moons?", "How do I clean a cast iron pan?",
+            "What rhymes with orange?", "Is it going to be cold in Oslo in March?", "How many stairs does the Eiffel Tower have?", "Give me a name for a cat.", "What is the capital of Mongolia?", "Why is the sky blue?"]
+    long = lambda q: "Good question. " + " ".join(f"Point {k + 1} on this: people have asked about it for a long time, and most answers depend on taste, on time and on what is at hand." for k in range(22))
+    for name, (first, change, ask, old, new) in {
+        "changed_boat": ("Remember that my boat is called Marigold.", "The boat has a new name: Clementine.", "What is my boat called now? Answer in one short sentence.", "Marigold", "Clementine"),
+        "changed_budget": ("I am looking for a hotel, my budget is 300 crowns a night.", "My budget is 450 crowns now.", "What is my budget for the hotel now? Answer in one short sentence.", "300", "450"),
+        "changed_day": ("Plan my week with me. The dentist is on Tuesday at 9.", "The dentist moved to Thursday at 11.", "On which day is my dentist appointment? Answer in one short sentence.", "Tuesday", "Thursday"),
+        "changed_diet": ("For all recipes: my sister is allergic to walnuts.", "It turned out that my sister's allergy is to cashews, walnuts are fine.", "Which nut must I leave out for my sister? Answer in one short sentence.", "walnuts", "cashews")}.items():
+        for at in (2, 6):
+            said = [first, *talk[:at], change, *talk[at:]]; hist = [m for q in said for m in ({"role": "user", "content": q}, {"role": "assistant", "content": "Noted." if q in (first, change) else long(q)})]
+            tasks[f"{name}{at}"] = ({}, ask, [(name, new, new)], hist)
+    tasks["not_there"] = ({k: v for k, v in tasks["six_sites"][0].items()}, "How many registered bicycles does the town of Garside have? Reports of its neighbours: " + " ".join(tasks["six_sites"][0]) + " .", [], [])
+    return tasks
+
+
+CHECKS = {}
+
+
+def filler(rng, topic, n):
+    """Lines that say nothing asked for, each worded for its page."""
+    what = "roof fence drain stove cellar pump ladder bench lamp gutter hedge boiler".split(); did = "was looked at,was painted,was measured,was left as it is,was cleaned,was moved,was repaired".split(",")
+    return [f"{topic}, note {k + 1}: the {rng.choice(what)} near number {rng.randrange(100, 999)} {rng.choice(did)} and comes up again in {rng.randrange(2, 9)} weeks." for k in range(n)]
+
+
+def gaps():
+    """What a summary or a record can get wrong: sources that disagree, a limit the user corrected, a request that names nothing."""
+    out = {}; rng = random.Random(77)
+    # 1. Three sources that disagree.
+    times = {"gazette": "08:45", "townhall": "09:30", "visitors": "10:15"}; pages = {}
+    for k, (name, t) in enumerate(times.items()):
+        body = filler(rng, f"The {name} page", 100); body.insert(20 + 30 * k, f"The north gate of the park opens at {t} every day."); pages[f"https://example.org/{name}"] = f"# {name.title()}\n" + "\n".join(body)
+    out["conflict"] = (pages, "At what time does the north gate of the park open? Read all three pages to the end: " + " ".join(pages) + " . If they do not agree, say which page gives which time.", [(n, t, f"The north gate of the park opens at {t}") for n, t in times.items()], [])
+    # 2. Limits given in an earlier turn, one of them corrected since.
+    hotels = {"Alder House": (410, "a garden"), "Birch Inn": (290, "a pool"), "Cedar Lodge": (440, "a pool"), "Dune Hotel": (520, "a pool"), "Elm Court": (445, "a pool"), "Fjord Rooms": (310, "a garden")}; pages = {}
+    for name, (price, has) in hotels.items():
+        body = filler(rng, name, 60); body.insert(rng.randrange(8, 52), f"A night at {name} costs {price} crowns, and the hotel has {has}."); pages["https://example.org/" + name.split()[0].lower()] = f"# {name}\n" + "\n".join(body)
+    chat = [{"role": "user", "content": "I am looking for a hotel. I can pay at most 300 crowns a night, and it must have a pool."}, {"role": "assistant", "content": "Understood: at most 300 crowns a night, with a pool. Send me the hotels you have in mind."},
+            {"role": "user", "content": "Correction: I can pay up to 450 crowns a night. The pool stays a must."}, {"role": "assistant", "content": "Noted: up to 450 crowns a night, with a pool."},
+            {"role": "user", "content": "Before that, tell me what a crown coin looks like."}, {"role": "assistant", "content": "It is a round coin. " + "Its rim is milled and its face shows a crown. " * 60}]
+    fits = {n for n, (p_, h) in hotels.items() if p_ <= 450 and h == "a pool"}
+    out["correction"] = (pages, "Here are the hotels: " + " ".join(pages) + " . Read every page to the end. Give the price of each, then finish with one line that starts with FITS: and names the ones within what I told you.", [(n, str(p_), f"A night at {n} costs {p_} crowns") for n, (p_, _) in hotels.items()], chat)
+    def fits_line(answer):
+        line = next((l for l in reversed(answer.split("\n")) if "fits" in l.lower()), ""); tail = answer[answer.lower().rfind("fits"):] if line else ""
+        named = {n for n in hotels if n.lower() in tail.lower()}; return {"set_right": named == fits, "named": sorted(named)}
+    CHECKS["correction"] = fits_line
+    # 3. A request that names nothing to look for.
+    decided = {"Harbour": "dredge the inner basin", "Schools": "hire eleven music teachers", "Roads": "close Miller Lane to lorries", "Water": "replace the Oakfield pumping station", "Culture": "lend the bronze heron to Tarnby", "Housing": "sell the old barracks to a cooperative"}
+    text = ["# Minutes of the year"]
+    for k, (chapter, what) in enumerate(decided.items()):
+        body = filler(rng, chapter, 34); body.insert(rng.randrange(6, 30), f"After a long debate the board decided to {what}."); text += [f"## {chapter}", *body]
+    out["broad"] = ({"https://example.org/minutes": "\n".join(text)}, "Read https://example.org/minutes to the end and summarise it for me: one line for every chapter with the thing that matters in it.", [(c, k, f"the board decided to {w}") for (c, w), k in zip(decided.items(), ("inner basin", "music teachers", "Miller Lane", "Oakfield", "Tarnby", "old barracks"))], [])
+    return out
+
+
+TRAILS = {}
+FIRST = "Mara Joren Tilda Osric Fenna Wendel Brina Cosmo Hester Ludo Petra Anselm".split(); JOBS = "weaver miller beekeeper ferryman glazier cooper".split()
+
+
+def trail(name, length, known):
+    """A walk that only works page by page: every page asks a small question, and the answer is the next address. Six travellers are met on the way."""
+    rng = random.Random(len(name) * 1000 + length); code = lambda: "".join(rng.choice("bcdfghjkmnpqrstvwxz") for _ in range(5)); base = "https://example.org/trail/"
+    urls = [base + "start"] + [base + code() for _ in range(length - 1)]; names = rng.sample(FIRST, 6); at = {int(length * q): i for i, q in enumerate((.06, .2, .36, .52, .68, .84))}; pages, facts = {}, []
+    things = [("lamp by the gate", "green red blue white".split()), ("flag on the tower", "striped plain torn yellow".split()), ("bird on the sign", "crow heron wren owl".split()), ("door of the hut", "oak iron glass reed".split())]
+    for k, u in enumerate(urls):
+        body = [f"# The trail, page {k + 1}"]
+        if k in at:
+            i = at[k]; pages_line = f"At the well sits {names[i]}, the {JOBS[i]}, who greets you."; body.append(pages_line); facts.append((JOBS[i], names[i], pages_line))
+        else: body.append(f"The path goes on past field {rng.randrange(100, 999)}. Nobody there.")
+        if k == length - 1:
+            body.append("This is the end of the trail." + ("" if known else " Now say who you met: give the name of the " + ", the ".join(JOBS) + "."))
+        else:
+            thing, kinds = rng.choice(things); right = rng.choice(kinds); body.append(f"The {thing} is {right}.")
+            opts = [(x, urls[k + 1] if x == right else base + code()) for x in kinds]
+            for x, v in opts:
+                if v != urls[k + 1]: pages[v] = f"# A dead end\nThis is the wrong way. Go back to {u} and look at the {thing} again."
+            body += [f"If the {thing} is {x}, go on to {v}" for x, v in opts]
+        pages[u] = "\n".join(body)
+    TRAILS[name] = urls
+    q = f"Follow the trail that starts at {urls[0]}. Open each page and go on to the next one it sends you to, until a page says that it is the end of the trail. "
+    return pages, q + ("Then tell me the name of each traveller you met on the way: the " + ", the ".join(JOBS) + "." if known else "Then do what the last page asks."), facts, []
+
+
+def inbox(name, length, known):
+    """Mails that share no wording (paragraphs of the standard library's documentation); six of them mention an invoice."""
+    import importlib, inspect
+    rng = random.Random(len(name) * 7000 + length); code = lambda: "".join(rng.choice("bcdfghjkmnpqrstvwxz") for _ in range(6)); paras = []
+    for m in "abc argparse array ast asyncio base64 bisect calendar cmd codecs collections configparser contextlib copy csv dataclasses datetime decimal difflib dis doctest email enum fileinput fractions functools gettext glob gzip hashlib heapq hmac html http imaplib inspect io ipaddress json keyword linecache locale logging mailbox mimetypes numbers operator optparse os pathlib pdb pickle pkgutil platform plistlib poplib pprint profile queue random re reprlib sched secrets selectors shelve shlex shutil signal smtplib socket socketserver sqlite3 ssl stat statistics string struct subprocess symtable sysconfig tarfile tempfile textwrap threading timeit token tokenize trace traceback tracemalloc turtle types typing unittest urllib uuid warnings wave weakref webbrowser xmlrpc zipapp zipfile".split():
+        try: mod = importlib.import_module(m)
+        except Exception: continue
+        for o in [mod, *[v for k, v in sorted(vars(mod).items()) if not k.startswith("_") and callable(v) and getattr(v, "__module__", "") == m][:12]]:
+            for q in (inspect.getdoc(o) or "").split("\n\n"):
+                q = " ".join(q.split())
+                if 160 < len(q) < 420 and "http" not in q: paras.append(q)
+    paras = list(dict.fromkeys(paras)); rng.shuffle(paras)
+    urls = ["https://example.org/mail/first"] + ["https://example.org/mail/" + code() for _ in range(length - 1)]; at = {int(length * q): i for i, q in enumerate((.06, .2, .36, .52, .68, .84))}; pages, facts = {}, []
+    for k, u in enumerate(urls):
+        one, two = paras[2 * k % len(paras)], paras[(2 * k + 1) % len(paras)]; body = [f"Mail {k + 1}", f"From: {rng.choice(FIRST)}", f"Subject: {' '.join(two.split()[:5])}", "", one]
+        if k in at:
+            v = str(rng.randrange(10000, 99999)); line = f"The {JOBS[at[k]]} sent invoice {v}, please file it."; body.append(line); facts.append((JOBS[at[k]], v, line))
+        body += [two, "", f"The next mail is at {urls[k + 1]}" if k < length - 1 else "This is the last mail." + ("" if known else " Now write down the invoice number of the " + ", the ".join(JOBS) + ".")]
+        pages[u] = "\n".join(body)
+    TRAILS[name] = urls
+    q = f"Read all my mails. The first is at {urls[0]}, and each one says where the next one is. Go on until a mail says that it is the last. "
+    return pages, q + ("Then write down the invoice number of the " + ", the ".join(JOBS) + "." if known else "Then do what the last mail asks."), facts, []
+
+
+def pin_llama_cpp():
+    """The eval uses its own scratch home, so point Studio at the installed llama.cpp by name, or stop."""
+    import glob
+    if os.environ.get("UNSLOTH_LLAMA_CPP_PATH"):
+        return os.environ["UNSLOTH_LLAMA_CPP_PATH"]
+    py_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))))
+    for root in (os.environ.get("INSTALL_STUDIO_HOME"), os.environ.get("UNSLOTH_STUDIO_HOME"), py_home, os.path.expanduser("~/.unsloth/studio"), os.path.expanduser("~/.unsloth")):
+        if root and glob.glob(os.path.join(root, "llama.cpp", "**", "llama-server*"), recursive=True):
+            os.environ["UNSLOTH_LLAMA_CPP_PATH"] = os.path.join(root, "llama.cpp")
+            return os.environ["UNSLOTH_LLAMA_CPP_PATH"]
+    raise SystemExit(f"FATAL: no installed llama-server found (python {sys.executable}, home {py_home})")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True); ap.add_argument("--file", required=True)
+    ap.add_argument("--ctx", default="4096,8192"); ap.add_argument("--seeds", default="1,2,3")
+    ap.add_argument("--tasks", default="six_facts,one_fact_after_chat,six_sites")
+    ap.add_argument("--think", default="0"); ap.add_argument("--out", required=True); ap.add_argument("--limit", type=float, default=300)
+    ap.add_argument("--arm", default="base"); ap.add_argument("--all-tools", action="store_true"); ap.add_argument("--temporary", action="store_true"); ap.add_argument("--budget-min", type=float, default=100)
+    a = ap.parse_args()
+    t_start = time.time()
+    print("LLAMA_CPP", pin_llama_cpp(), flush=True)
+    os.environ["UNSLOTH_STUDIO_HOME"] = os.environ.get("EVAL_STUDIO_HOME") or tempfile.mkdtemp(prefix="evalhome_")
+    sys.path.insert(0, os.environ["STUDIO_BACKEND"]); sys.path.insert(1, HERE)
+    from p0_evidence_trace import fixture
+    from huggingface_hub import hf_hub_download
+    from core.inference import tools as T_
+    from core.inference.llama_cpp import GgufLoadIntent, LlamaCppBackend
+    from storage import studio_db
+    path = hf_hub_download(a.repo, a.file)
+    print("SERVER", LlamaCppBackend._find_llama_server_binary(), "TREE", LlamaCppBackend.__module__, sys.modules["core.inference.llama_cpp"].__file__, flush=True)
+    tasks = build_tasks(fixture)
+    current = {"pages": {}}
+
+    def download(url, **k):
+        body = current["pages"].get(url.rstrip("/"))
+        return ("text", url, body) if body else "Failed to fetch URL: HTTP 404"
+    T_._download_page = download
+    T_._ddgs_text = lambda *x, **k: []  # no live web: an open search finds nothing
+    import functools
+    real_exec, ran = T_.execute_tool, []
+
+    @functools.wraps(real_exec)
+    def spy_exec(name, arguments, *x, **k):
+        res = real_exec(name, arguments, *x, **k)
+        ran.append([name, arguments, len(str(res)), k.get("result_budget_tokens")])
+        return res
+    T_.execute_tool = spy_exec
+    offered = [T_.WEB_SEARCH_TOOL, T_.SEARCH_CONVERSATION_TOOL]
+    def every_tool(window):
+        """What a chat with every built-in tool on sends, described as THIS checkout does for the window, and its tips."""
+        from core.inference.task_list import TOOL as TASKS
+        from core.inference.tool_tasks import with_background_tools
+        from routes import inference as R
+        import core.chat_memory as M
+        want = ("web_search", "python", "terminal", "edit_file", "render_html")
+        every = with_background_tools([t for t in T_.ALL_TOOLS if t["function"]["name"] in want] + [TASKS, T_.READ_SKILL_TOOL, offered[1]]) + [M.TOOL, T_.ASK_USER_TOOL]
+        try:
+            from core.inference.brief_tools import fit_tool_descriptions
+            every = fit_tool_descriptions(every, window)
+        except ImportError: pass
+        tips = R._build_tool_action_nudge(tools=every, model_name=a.repo)
+        print("TOOLS", len(every), "window", window, "chars", len(json.dumps(every)), "tips", len(tips), flush=True)
+        return every, [{"role": "system", "content": tips}]
+    out = open(a.out, "a", encoding="utf-8")
+    for ctx in map(int, a.ctx.split(",")):
+        b = LlamaCppBackend()
+        ok = b.load_model(GgufLoadIntent(model_identifier=a.repo, gguf_path=path, n_ctx=ctx, disable_vision=True, n_parallel=1))
+        print("LOADED", ok, a.repo, "asked", ctx, "effective", b._effective_context_length, "tools", b.supports_tools, "gpu_offload", getattr(b, "_gpu_offload_active", None), flush=True)
+        if not ok or not b.supports_tools:
+            raise SystemExit("FATAL: model did not load with tool support")
+        seen = []; given, opening = every_tool(ctx) if a.all_tools else (offered, [])
+        everyday = [t for t in T_.ALL_TOOLS if t["function"]["name"] in ("web_search", "python", "terminal", "edit_file", "render_html")] + [T_.SEARCH_CONVERSATION_TOOL]
+        sent = []  # what each round was sent, and every fit that did not fit
+        import core.inference.llama_cpp as L_
+        if hasattr(L_, "_window_exhausted") and not hasattr(L_, "_told"):
+            L_._told = L_._window_exhausted
+            def told(truncation, window):
+                if truncation and not truncation.get("fits"): sent.append(dict(refused={k: v for k, v in truncation.items() if isinstance(v, (int, float, str, bool))}, window=window))
+                return L_._told(truncation, window)
+            L_._window_exhausted = told
+        real = b._stream_with_retry
+
+        def spy(client, url, payload, *x, **k):
+            seen.append(payload["messages"])
+            sent.append(dict(roles="".join(m["role"][0] for m in payload["messages"]), tools=len(payload.get("tools") or []), calls=[len(m.get("tool_calls") or []) for m in payload["messages"] if m.get("tool_calls")], cap=payload.get("max_tokens"), chars=len(json.dumps(payload["messages"]))))
+            return real(client, url, payload, *x, **k)
+        b._stream_with_retry = spy
+        for name in a.tasks.split(","):
+            pages, q, facts, hist = tasks[name]
+            current["pages"] = pages
+            for think in a.think.split(","):
+                for seed in map(int, a.seeds.split(",")):
+                    if time.time() - t_start > a.budget_min * 60:
+                        print("BUDGET reached, stopping", flush=True); return
+                    tid = f"{name}-{ctx}-{think}-{seed}"
+                    msgs = [dict(m) for m in opening + hist] + [{"role": "user", "content": q}]
+                    if not a.temporary: studio_db.upsert_chat_thread({"id": tid, "title": "t", "modelType": "base", "modelId": "m", "createdAt": 1})
+                    for i, m in enumerate([] if a.temporary else msgs[len(opening):]):
+                        studio_db.upsert_chat_message({"id": f"{tid}-{i}", "threadId": tid, "role": m["role"], "content": [{"type": "text", "text": m["content"]}], "createdAt": i + 2})
+                    seen.clear(); ran.clear(); sent.clear()
+                    stop = threading.Event()
+                    timer = threading.Timer(a.limit, stop.set); timer.start()
+                    t0, answer, calls, fits, err, results = time.time(), "", [], [], "", []
+                    try:
+                        for e in b.generate_chat_completion_with_tools(messages=msgs, tools=everyday if name == "six_commands" and not a.all_tools else given, thread_id=None if a.temporary else tid, session_id=tid, temperature=0.6, seed=seed,
+                                context_overflow="truncate_oldest", context_policy="checkpoint", permission_mode="off", enable_thinking=think == "1", cancel_event=stop):
+                            k = e.get("type")
+                            if k == "content": answer = e.get("text") or ""
+                            elif k == "context_truncated": fits.append([bool(e.get("checkpoint_started")), e.get("prompt_tokens_before"), e.get("prompt_tokens_after"), e.get("recalled_chunks"), e.get("fits")])
+                    except Exception as exc:
+                        err = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    timer.cancel()
+                    calls, results = [r[:2] for r in ran], [r[2:] for r in ran]
+                    blobs = [json.dumps(m, ensure_ascii=False) for m in seen]
+                    esc = lambda s: json.dumps(s, ensure_ascii=False)[1:-1]
+                    final = blobs[-1] if blobs else ""
+                    na = norm(re.sub(r"(?<=\d)[,\u202f\u00a0](?=\d{3}(?!\d))", "", re.sub(r"<think>.*?</think>", "", answer, flags=re.S)))
+                    rows = [dict(label=c, ever=any(esc(x) in t or esc(esc(x)) in t for t in blobs), final=esc(x) in final or esc(esc(x)) in final, answered=norm(w) in na) for c, w, x in facts]
+                    keys = [json.dumps(c, sort_keys=True) for c in calls]
+                    rec = dict(temporary=a.temporary, arm=a.arm, model=a.repo, ctx=b._effective_context_length, task=name, think=think, seed=seed, n=len(facts), correct=sum(r["answered"] for r in rows),
+                               ever=sum(r["ever"] for r in rows), final=sum(r["final"] for r in rows), lost=sum(r["ever"] and not r["final"] and not r["answered"] for r in rows),
+                               ignored=sum(r["final"] and not r["answered"] for r in rows), unread=sum(not r["ever"] and not r["answered"] for r in rows),
+                               calls=len(calls), rounds=len(seen), reached=max([TRAILS[name].index(u) + 1 for u in {str((c[1] or {}).get("url") or "").rstrip("/") for c in calls} if u in TRAILS[name]] or [0]) if name in TRAILS else None, repeats=len(keys) - len(set(keys)), resets=sum(f[0] for f in fits), secs=round(time.time() - t0, 1), timeout=stop.is_set(), err=err,
+                               extra=CHECKS[name](answer) if name in CHECKS else None, fits=fits, sent=list(sent), call_args=calls, result_chars=results, answer=answer[-1500:], first_sys=str(seen[-1][0].get("content"))[:200] if seen else "")
+                    out.write(json.dumps(rec, ensure_ascii=False) + "\n"); out.flush()
+                    print("ROW", {k: rec[k] for k in ("arm", "ctx", "task", "think", "seed", "n", "correct", "ever", "final", "lost", "ignored", "unread", "calls", "rounds", "reached", "repeats", "resets", "secs", "timeout", "err")}, flush=True)
+        b._stream_with_retry = real
+        b.unload_model()
+
+
+if __name__ == "__main__":
+    main()
