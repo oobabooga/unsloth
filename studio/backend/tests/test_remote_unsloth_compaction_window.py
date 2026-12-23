@@ -217,11 +217,8 @@ def test_stated_counts_try_the_trigger_for_that_window_first():
     ],
 )
 def test_a_refusal_lines_structured_counts_reach_the_refit(error, counts):
-    token = cloud_compaction._refusal_line.set(f"data: {json.dumps({'error': error})}")
-    try:
-        assert cloud_compaction.refused_overflow_counts() == counts
-    finally:
-        cloud_compaction._refusal_line.reset(token)
+    line = f"data: {json.dumps({'error': error})}"
+    assert cloud_compaction.refused_overflow_counts(line) == counts
 
 
 class _LlamaServer(_RemoteStudio):

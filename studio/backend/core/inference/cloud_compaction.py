@@ -11,13 +11,12 @@ managed engines never reach this module.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import hashlib
 import json
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 import structlog
 
@@ -243,17 +242,8 @@ def overflow_counts(text: str) -> Optional[tuple[int, int]]:
     return None
 
 
-# The refusal recover() runs for, so a refit can size itself from the numbers the provider stated.
-_refusal_line: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "cloud_compaction_refusal_line", default = None
-)
-
-
-def refused_overflow_counts() -> Optional[tuple[int, int]]:
-    """Inside an overflow recover(): (prompt tokens, window) the provider's refusal stated, else None."""
-    line = _refusal_line.get()
-    if not line:
-        return None
+def refused_overflow_counts(line: str) -> Optional[tuple[int, int]]:
+    """(prompt tokens, window) the provider's refusal line stated, else None."""
     payload = _sse_json(line)
     error = payload.get("error") if payload else None
     # Serialised whole: llama-server states the counts as n_prompt_tokens / n_ctx fields.
@@ -272,53 +262,55 @@ def _sse_line_has_output(line: str) -> bool:
     return bool(payload.get("choices")) or "_toolEvent" in payload
 
 
+async def _aclose(stream: AsyncIterator[str]) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if aclose is not None:
+        try:
+            await aclose()
+        except RuntimeError:
+            pass
+
+
 async def stream_with_overflow_retry(
     start: Callable[[], AsyncIterator[str]],
-    recover: Callable[[], Awaitable[Optional[Callable[[], AsyncIterator[str]]]]],
+    refit: Callable[[str], Any],
+    resend: Callable[[list[dict], Optional[int]], AsyncIterator[str]],
     refused: Callable[[str], bool] = sse_line_is_context_overflow,
 ) -> AsyncIterator[str]:
     """Relay ``start()``; if the provider refuses the prompt as too long before any output,
-    ``recover()`` compacts and returns the stream to send instead. That one is relayed as is,
-    so a second overflow reaches the client as the error it is."""
+    ``refit(line)`` (see ``fit_steps``) gives ``(messages, max_tokens, truncation_line)`` for
+    ``resend(messages, max_tokens)``, or no messages to let the refusal stand. The resend is
+    relayed as is, so a second overflow reaches the client as the error it is."""
     upstream = start()
-    retry = None
+    fit = None
     try:
         started = False
         async for line in upstream:
             if not started and refused(line):
-                token = _refusal_line.set(line)
-                try:
-                    retry = await recover()
-                finally:
-                    _refusal_line.reset(token)
-                if retry is None:
-                    yield line
-                    started = True
-                    continue
-                break
+                async for step in fit_steps(refit(line)):
+                    if isinstance(step, str):
+                        yield step
+                    elif step[0] is not None:
+                        fit = step
+                if fit is not None:
+                    break
+                started = True
             if not started and _sse_line_has_output(line):
                 started = True
             yield line
     finally:
-        aclose = getattr(upstream, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except RuntimeError:
-                pass
-    if retry is None:
+        await _aclose(upstream)
+    if fit is None:
         return
-    resent = retry()
+    messages, max_tokens, truncation_line = fit
+    resent = resend(messages, max_tokens)
     try:
+        if truncation_line:
+            yield truncation_line
         async for line in resent:
             yield line
     finally:
-        aclose = getattr(resent, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except RuntimeError:
-                pass
+        await _aclose(resent)
 
 
 async def fit_steps(fit: Any) -> AsyncIterator[Any]:
