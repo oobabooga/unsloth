@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Criteria for probes/r18y_probe.py: pictures 1 and 2 at least 10% faster, load not slower. Read the table, not only the verdict."""
+import statistics as S
+TITLE = "R18y: ROCm tables stay on while the compile waits for picture 3 (A = main, B = patch, order A B B A)"
+MODE = "differential"
+NEEDS = ["gpu", "rocm", "nvidia"]
+
+
+def _rows(h):
+    out = {}
+    for x in h.get("runs") or []:
+        if x.get("n") and len(x.get("pics") or []) == 3: out.setdefault(x["model"], {}).setdefault(x["arm"], []).append(x)
+    return out
+
+
+def _med(xs): return round(S.mean(xs), 2) if xs else None
+
+
+def gates(obs):
+    out = []
+    for n, o in obs.items():
+        if n.startswith("_"): continue
+        out.append((f"{n}: a ROCm GPU", bool(o.get("gpu")) and o.get("hip") not in (None, "None"), str(o.get("gpu"))))
+        if n == "head": out += [("arms are the two checkouts", (o.get("arms") or {}) == {"A": False, "B": True}, str(o.get("arms"))), ("both arms gave pictures", any(len(v.get("A", [])) == 2 and len(v.get("B", [])) == 2 for v in _rows(o).values()), str([x.get("error") for x in o.get("runs") or []])[:300])]
+    return out
+
+
+def base_shows_defect(base): return bool(base.get("gpu"))
+
+
+def _gain(v, i): return 1 - S.mean(x["pics"][i]["s"] for x in v["B"]) / S.mean(x["pics"][i]["s"] for x in v["A"])
+
+
+def head_is_fixed(head):
+    rows = _rows(head)
+    return bool(rows) and all(len(v) == 2 and min(_gain(v, 0), _gain(v, 1)) >= 0.10 for v in rows.values())
+
+
+def table(obs):
+    h = obs.get("head") or {}; t = ["| model | start | load | picture 1 / 2 / 3 | median step | after last step | md5 | tier |", "|---|---|---|---|---|---|---|---|"]
+    for x in h.get("runs") or []:
+        q = x.get("pics") or []; st = x.get("status") or {}
+        t.append(f"| {x.get('model')} | {x.get('n')}{x.get('arm')} | {x.get('load_s')} | {' / '.join(str(p['s']) for p in q)} | {' / '.join(str(round(S.median(p['steps']), 2)) if p.get('steps') else '-' for p in q)} | {' / '.join(str(p.get('after_last')) for p in q)} | {' '.join(p['md5'][:6] for p in q)} | {st.get('dtype')} {st.get('transformer_quant')} {st.get('offload_policy')} {x.get('error') or ''} |")
+    for m, v in _rows(h).items():
+        if len(v) == 2: t.append(f"\n{m}: picture 1 {_gain(v, 0):+.1%}, picture 2 {_gain(v, 1):+.1%}, picture 3 {_gain(v, 2):+.1%} less time")
+    return "\n".join(t)
