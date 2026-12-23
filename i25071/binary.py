@@ -3,7 +3,7 @@ import subprocess,sys,json,hashlib,re,time,os
 name,exe=sys.argv[1:3]; vocab=sys.argv[3]
 def tok(f,t=300):
     t0=time.time()
-    try: p=subprocess.run([exe,'-m',vocab,'-f',f,'--ids','--no-bos','--log-disable'],capture_output=True,timeout=t)
+    try: p=subprocess.run([exe,'-m',vocab,'-f',f,'--ids','--no-bos','--no-escape','--log-disable'],capture_output=True,timeout=t)
     except subprocess.TimeoutExpired: return 'TIMEOUT',None,t,''
     o=p.stdout.decode('utf-8','replace'); m=re.search(r'\[([\d, ]*)\]\s*$',o.strip())
     err=[l for l in (p.stderr.decode('utf-8','replace')+o[:0]).splitlines() if 'regex' in l.lower() or 'what()' in l]
