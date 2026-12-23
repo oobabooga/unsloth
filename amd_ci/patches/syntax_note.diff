@@ -1,0 +1,250 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 681f85ef93..61a13db510 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -13902,6 +13902,7 @@ def _edit_file_apply(
+         )
+         if result.startswith("Created "):
+             created.append(target)
++            result = _with_syntax_error(result, name, edits[0][1])
+         return result
+     for index, (old, new, _) in enumerate(edits, 1):
+         if not old:
+@@ -13959,7 +13960,7 @@ def _edit_file_apply(
+             # The ./ form records the resolved sandbox path without adding another download chip.
+             name = f"./{relative}"
+     # Windowed around the first replacement, rather than diffing the whole file.
+-    return _edit_file_receipt(
++    receipt = _edit_file_receipt(
+         before,
+         first_old,
+         first_new,
+@@ -13967,6 +13968,7 @@ def _edit_file_apply(
+         total,
+         change_at = change_at,
+     )
++    return _with_syntax_error(receipt, os.path.basename(target), after)
+ 
+ 
+ WEB_SEARCH_TOOL = {
+@@ -24372,6 +24374,27 @@ def _append_if_fits(result: str, note: str) -> "tuple[str, bool]":
+     return candidate + envelope, True
+ 
+ 
++# Parsing this much takes about 50 ms, an ordinary file one or two.
++_SYNTAX_CHECK_MAX_BYTES = 256 * 1024
++_MAX_SYNTAX_CHECKS = 3
++
++
++def _with_syntax_error(result: str, name: str, source: "str | bytes") -> str:
++    if not name.endswith(".py") or len(source) > _SYNTAX_CHECK_MAX_BYTES:
++        return result
++    try:
++        ast.parse(source, name)
++        return result
++    except SyntaxError as exc:
++        where = f"line {exc.lineno}: " if exc.lineno else ""
++        note = f"{name} has a syntax error now and will not run: {where}{exc.msg}"
++        if exc.text and exc.text.strip():
++            note += f"\n    {exc.text.strip()[:160]}"
++    except (ValueError, RecursionError, MemoryError):
++        return result
++    return _append_if_fits(result, _defuse_sentinels(note))[0]
++
++
+ def _fit_result_to_room(
+     text,
+     name = None,
+@@ -26061,6 +26084,33 @@ def _snapshot_differs(before: tuple, after: tuple) -> bool:
+     return before[2] is not None and after[2] is not None and before[2] != after[2]
+ 
+ 
++def _read_changed_file(workdir: str, name: str) -> bytes:
++    """A file a call left in its workdir; no link is followed, and a pipe cannot block."""
++    dir_fd, leaf = _edit_file_parent(os.path.join(os.path.realpath(workdir), name), workdir, False)
++    try:
++        if dir_fd is None and _is_outside_workdir(leaf, workdir):
++            return b""
++        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++        fd = os.open(leaf, flags | getattr(os, "O_BINARY", 0), dir_fd = dir_fd)
++        with os.fdopen(fd, "rb") as fh:
++            regular = S_ISREG(os.fstat(fd).st_mode)
++            return fh.read(_SYNTAX_CHECK_MAX_BYTES + 1) if regular else b""
++    finally:
++        if dir_fd is not None:
++            os.close(dir_fd)
++
++
++def _with_changed_files(result: str, sentinels: str, workdir: "str | None") -> str:
++    # A traceback of the command itself already says it.
++    if workdir and ".py" in sentinels and "SyntaxError" not in result:
++        files = json.loads(sentinels.partition("__FILES__:")[2].partition("\n")[0])
++        names = [entry["name"] for entry in files if entry["name"].endswith(".py")]
++        for name in names[:_MAX_SYNTAX_CHECKS]:
++            with contextlib.suppress(OSError):
++                result = _with_syntax_error(result, name, _read_changed_file(workdir, name))
++    return result + sentinels
++
++
+ def _created_file_sentinels(
+     workdir: str | None,
+     before: "dict[str, tuple]",
+@@ -26391,7 +26441,8 @@ def _python_exec(
+ 
+         # Without an id every first turn shares `_default`, so a card would serve another chat's file.
+         if session_id:
+-            result += _created_file_sentinels(workdir, _before, _scratch_name, call_token)
++            files = _created_file_sentinels(workdir, _before, _scratch_name, call_token)
++            result = _with_changed_files(result, files, workdir)
+ 
+         _forget_sandbox_capability_if_the_backend_failed(prepared, result)
+         return result
+@@ -26735,7 +26786,8 @@ def _bash_exec(
+         )
+         # Only for a chat that has an id (see _python_exec).
+         if session_id:
+-            result += _created_file_sentinels(workdir, _before, _scratch_name, call_token)
++            files = _created_file_sentinels(workdir, _before, _scratch_name, call_token)
++            result = _with_changed_files(result, files, workdir)
+         _forget_sandbox_capability_if_the_backend_failed(prepared, result)
+         return result
+ 
+diff --git a/studio/backend/tests/test_broken_python_is_reported.py b/studio/backend/tests/test_broken_python_is_reported.py
+new file mode 100644
+index 0000000000..4ba12d8af0
+--- /dev/null
++++ b/studio/backend/tests/test_broken_python_is_reported.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import json
++import os
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
++if _BACKEND_DIR not in sys.path:
++    sys.path.insert(0, _BACKEND_DIR)
++
++from core.inference import tools
++
++BROKEN = "def f(x):\n    return (x\n"
++NOTE = "a.py has a syntax error now and will not run: line 2: '(' was never closed\n    return (x"
++
++
++@pytest.fixture
++def run(monkeypatch, tmp_path):
++    monkeypatch.setattr(tools, "_get_workdir", lambda session_id = None: str(tmp_path))
++    return lambda tool, **arguments: tools.execute_tool(
++        tool, arguments, session_id = "s", disable_sandbox = True
++    )
++
++
++def _edit(
++    old,
++    new,
++    path = "a.py",
++):
++    return {"path": path, "edits": [{"old_string": old, "new_string": new}]}
++
++
++def test_an_edit_that_breaks_the_file_says_where(run, tmp_path):
++    assert "syntax error" not in run("edit_file", **_edit("", "def f(x):\n    return x\n"))
++    result = run("edit_file", **_edit("return x", "return (x"))
++    assert result.startswith("Edited ./a.py") and result.endswith(NOTE)
++    assert "syntax error" not in run("edit_file", **_edit("(x", "x"))
++
++
++def test_a_new_file_that_cannot_run_says_where(run):
++    result = run("edit_file", **_edit("", BROKEN))
++    assert result.startswith("Created a.py") and NOTE in result
++    assert "syntax error" not in run("edit_file", **_edit("", BROKEN, "notes.txt"))
++
++
++@pytest.mark.parametrize("tool", ["python", "terminal"])
++def test_a_file_written_by_code_is_checked_too(run, tool):
++    write = f"open('a.py', 'w').write({BROKEN!r}); open('b.py', 'w').write('x = 1')"
++    python = Path(sys.executable).as_posix()
++    call = {"code": write} if tool == "python" else {"command": f'"{python}" -c "{write}"'}
++    text, files = tools._split_ui_envelope(run(tool, **call))
++    assert text.endswith(NOTE) and "b.py" not in text
++    assert [f["name"] for f in json.loads(files.partition(":")[2])] == ["a.py", "b.py"]
++
++
++def test_a_traceback_is_not_said_twice(run):
++    result = run(
++        "python", code = f"open('a.py', 'w').write({BROKEN!r}); import runpy; runpy.run_path('a.py')"
++    )
++    assert "SyntaxError" in result and "will not run" not in result
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason = "links and pipes")
++def test_only_plain_files_inside_the_workdir_are_read(tmp_path):
++    inside, outside = tmp_path / "in", tmp_path / "out"
++    inside.mkdir(), outside.mkdir()
++    (outside / "a.py").write_text("private (")
++    os.symlink(outside / "a.py", inside / "a.py")
++    os.symlink(outside, inside / "sub")
++    os.mkfifo(inside / "pipe.py")
++    pipe = os.open(inside / "pipe.py", os.O_RDWR)
++    os.write(pipe, b"private (")
++    for name in ("a.py", "sub/a.py", "pipe.py", "gone.py"):
++        envelope = f'\n__FILES__:[{{"name": "{name}", "size": 9}}]'
++        assert tools._with_changed_files("ok", envelope, str(inside)) == "ok" + envelope
++    os.close(pipe)
++
++
++@pytest.mark.parametrize(
++    "source", ["(" * 5000, "x = 1\0", "x = (" + " " * 300_000], ids = ["deep", "nul", "long"]
++)
++def test_a_file_that_cannot_be_checked_changes_nothing(source):
++    result = tools._with_syntax_error("ok", "a.py", source)
++    assert result == "ok" or result.startswith("ok\n\na.py has a syntax error")
++
++
++def test_an_error_without_a_line_names_none():
++    result = tools._with_syntax_error("ok", "a.py", b"# coding: nope\nx = 1\n")
++    assert result.endswith("will not run: unknown encoding: nope")
++
++
++def test_no_room_no_note(monkeypatch):
++    monkeypatch.setattr(tools, "_model_text_fits", lambda text: len(text) <= 10)
++    assert tools._with_syntax_error("ok", "a.py", BROKEN) == "ok"
+diff --git a/studio/frontend/src/features/chat/lib/chat-files.ts b/studio/frontend/src/features/chat/lib/chat-files.ts
+index 141c9c3ad5..8140ea32f9 100644
+--- a/studio/frontend/src/features/chat/lib/chat-files.ts
++++ b/studio/frontend/src/features/chat/lib/chat-files.ts
+@@ -218,11 +218,11 @@ type EditReceipt = {
+   diff?: string;
+ };
+ 
+-/** The receipt minus its "Edited name (n replacements)" line. */
+ function receiptDiff(text: unknown): string | undefined {
+   if (typeof text !== "string") return undefined;
+-  const body = text.slice(text.indexOf("\n") + 1);
+-  return text.includes("\n") && body.trim() ? body : undefined;
++  const receipt = text.split("\n\n", 1)[0] ?? "";
++  const body = receipt.slice(receipt.indexOf("\n") + 1);
++  return receipt.includes("\n") && body.trim() ? body : undefined;
+ }
+ 
+ const messageCache = new WeakMap<object, (Found | EditReceipt)[]>();
+diff --git a/studio/frontend/tests/chat-files.test.ts b/studio/frontend/tests/chat-files.test.ts
+index 17b6233f3c..e96af17495 100644
+--- a/studio/frontend/tests/chat-files.test.ts
++++ b/studio/frontend/tests/chat-files.test.ts
+@@ -695,7 +695,8 @@ test("each edit_file receipt adds its diff to the file, oldest first", () => {
+       python("a1", sandboxResult("s", ["notes.md"])),
+       user("u2", "fix them"),
+       edit("a2", "@@ -1 +1 @@\n-a\n+b"),
+-      edit("a3", "@@ -2 +2 @@\n-c\n+d"),
++      edit("a3", "@@ -2 +2 @@\n-c\n+d\n\nnotes.md has a syntax error now\n    d"),
++      edit("a4", "\nnotes.md has a syntax error now"),
+     ],
+     [folder("s", "notes.md")],
+   );
