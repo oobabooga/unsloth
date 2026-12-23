@@ -1,0 +1,222 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3f5063a5900f..9d0d4b323d8f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1633,6 +1633,9 @@ static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
+ // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
+ static constexpr uint32_t FA_FLAG_FP8 = 4096;
+ 
++// cm1: KV columns that the mask separates are not multiplied as one pair (SPLIT_PAIRS in flash_attn_base.glsl)
++static constexpr uint32_t FA_FLAG_SPLIT_PAIRS = 8192;
++
+ // Separate cache key and SPIR-V. No staged loads exist in the direct variant.
+ static constexpr uint32_t FA_FLAG_DIRECT_512 = 2048u;
+ 
+@@ -11918,6 +11921,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     if ((ctx->device->architecture == vk_device_architecture::AMD_RDNA3 || is_intel) && tuning_params.path == FA_COOPMAT1 && !use_sparse) {
+         fa_pipeline_state.flags |= FA_FLAG_KV_INTERLEAVE;
+     }
++    // the matrix unit of RDNA3 lets the V of a masked token change the rounding of the rows that cannot see it
++    static const bool disable_split_pairs = getenv("GGML_VK_DISABLE_FA_SPLIT_PAIRS") != nullptr;
++    if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && tuning_params.path == FA_COOPMAT1 && mask != nullptr && !disable_split_pairs) {
++        fa_pipeline_state.flags |= FA_FLAG_SPLIT_PAIRS;
++    }
+     // K/V row lists end in masked padding, which gives contiguous split-K ranges uneven work
+     if (use_kv_rows && use_mask_opt && tuning_params.path == FA_COOPMAT2) {
+         fa_pipeline_state.flags |= FA_FLAG_KV_INTERLEAVE;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 37f1affe06ff..d095eb941b6b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -40,6 +40,14 @@ const bool USE_BIAS        = BiasBins != 0;
+ const bool USE_KV_ROWS     = (Flags & 512) != 0;
+ const bool KV_INTERLEAVE   = (Flags & 1024) != 0;
+ const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
++#if defined(BFLOAT16) || defined(FA_FP8)
++const bool SPLIT_PAIRS     = false;
++#else
++// RDNA3: the matrix unit adds the products of two neighbouring KV columns in one step, and the rounding of that sum depends
++// on the sign of a product that is zero: P = 0 of a masked token times V gives +0 or -0. If the mask separates such a pair for
++// some row, its two columns are added one after the other with +0 for the other V, so that a masked token cannot change a row.
++const bool SPLIT_PAIRS     = (Flags & 8192) != 0;
++#endif
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+ const uint32_t HSK_pad = (HSK + 15) & ~15;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+index 3fc7691bbc3e..5c8b0719156d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+@@ -18,6 +18,7 @@
+ #extension GL_KHR_shader_subgroup_basic : enable
+ #extension GL_KHR_shader_subgroup_arithmetic : enable
+ #extension GL_KHR_shader_subgroup_vote : enable
++#extension GL_KHR_shader_subgroup_shuffle : enable
+ #if defined(V_INTEL_LAYOUT)
+ #extension GL_KHR_shader_subgroup_quad : enable
+ #endif
+@@ -186,6 +187,23 @@ void v_raw_to_mat(inout coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_Matr
+ }
+ #endif
+ 
++#if !defined(BFLOAT16) && !defined(FA_FP8)
++// ones for the even KV columns of a V tile, zeros for the odd ones; staged through sfsh, which is idle after the softmax
++void load_v_even(inout coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> m) {
++    const uint32_t idx = gl_LocalInvocationIndex; // a workgroup has at least 64 threads
++    if (idx < 64 / pv_per_acc) {
++#if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
++        sfsh[idx] = vec4(uintBitsToFloat(packFloat2x16(f16vec2(1.0, 0.0))));
++#else
++        sfsh[idx] = ACC_TYPEV4(1.0, 0.0, 1.0, 0.0);
++#endif
++    }
++    barrier();
++    coopMatLoad(m, sfsh, 0, 4 / pv_per_acc, gl_CooperativeMatrixLayoutColumnMajor);
++    barrier();
++}
++#endif
++
+ void main() {
+ #ifdef NEEDS_INIT_IQ_SHMEM
+     if (fa_type_needs_shmem(FaTypeK) || fa_type_needs_shmem(FaTypeV)) {
+@@ -386,6 +404,7 @@ void main() {
+             mask_cache[idx] = f16vec4(0);
+         }
+ 
++        bool split_pairs = false; // the mask separates a column from its neighbour in some row
+         if (MASK_ENABLE) {
+             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
+                 mask_opt_idx = j / 16;
+@@ -493,13 +512,23 @@ void main() {
+                 }
+                 // skip the block if the mask is entirely -inf
+                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
++                bool split = false;
++                if (SPLIT_PAIRS) {
++                    // the same rows of the neighbouring column are Br / 4 threads away
++                    [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
++                        const vec4 m0 = vec4(mask_cache[idx]);
++                        split = split || any(notEqual(lessThanEqual(m0, vec4(NEG_FLT16_MAX)), lessThanEqual(subgroupShuffleXor(m0, Br / 4), vec4(NEG_FLT16_MAX))));
++                    }
++                    split = subgroupAny(split);
++                }
+                 barrier();
+                 if (gl_SubgroupInvocationID == 0) {
+-                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
++                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : split ? 1.0f : 0.0f;
+                 }
+                 barrier();
+                 [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                     max_mask = max(max_mask, tmpsh[s]);
++                    split_pairs = split_pairs || tmpsh[s] > 0.0f;
+                 }
+                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                     continue;
+@@ -850,6 +879,15 @@ void main() {
+             }
+         }
+ 
++        // SPLIT_PAIRS has a second copy of the loop for the blocks with a separated pair: first the even columns, then the odd ones
++        [[unroll]] for (uint32_t pass = 0; pass < (SPLIT_PAIRS ? 3 : 1); ++pass)
++        if (!SPLIT_PAIRS || split_pairs == (pass > 0)) {
++#if !defined(BFLOAT16) && !defined(FA_FP8)
++        coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> VSel;
++        if (pass > 0) {
++            load_v_even(VSel);
++        }
++#endif
+         // Each subgroup handles HSV/4 columns
+         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
+             const uint hsv_offset = (hsv_tile * col_sgs + sg_col) * 16;
+@@ -962,6 +1000,17 @@ void main() {
+                     }
+ #endif
+ 
++#if !defined(BFLOAT16)
++                    if (pass > 0) {
++                        // Clear the other column of each pair by selection: it has to become +0. A product with 0 keeps the sign of V,
++                        // and compilers rewrite sums that should repair it.
++                        [[unroll]] for (uint32_t e = 0; e < QMat.length(); ++e) {
++                            if ((VSel[e] == FLOAT_TYPE(0)) == (pass == 1)) {
++                                QMat[e] = FLOAT_TYPE(0);
++                            }
++                        }
++                    }
++#endif
+                     coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                     PVMat0 = coopMatMulAdd(KMat, QMat, PVMat0);
+                     if (q_tiles > 1) {
+@@ -1012,6 +1061,7 @@ void main() {
+                 }
+             }
+         }
++        }
+ 
+         barrier();
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
+index dc8138b5db07..2b818f75ed95 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
+@@ -631,6 +631,14 @@ void main() {
+         }
+         mx = fl_row_max(mx) + FATTN_KQ_MAX_OFFSET;
+ 
++        bool split_pairs = false; // the mask separates a column from its neighbour in some row
++        if (SPLIT_PAIRS && FL_SPLIT == 1 && MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO) {
++            [[unroll]] for (uint32_t k = 0; k + 1 < FL_CPL; k += 2) {
++                split_pairs = split_pairs || (s[k] <= NEG_FLT16_MAX) != (s[k + 1] <= NEG_FLT16_MAX);
++            }
++            split_pairs = subgroupAny(split_pairs);
++        }
++
+         if (FL_SPLIT > 1) {
+             // all subgroups of a row group take alpha from LDS, an empty O row keeps 1
+             float alpha = 1.0;
+@@ -725,6 +733,24 @@ void main() {
+             }
+         }
+ 
++        // SPLIT_PAIRS has a second copy of the loop for the tiles with a separated pair: first the even columns, then the odd ones
++        [[unroll]] for (uint32_t pass = 0; pass < (SPLIT_PAIRS ? 3 : 1); ++pass) {
++        if (SPLIT_PAIRS && split_pairs != (pass > 0)) {
++            continue;
++        }
++#if !defined(BFLOAT16) && !defined(FA_FP8)
++        coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> VSel;
++        if (pass > 0) {
++            // ones for the even KV columns of a V tile, zeros for the odd ones; P is in registers, its slab is free
++            fl_sg_barrier();
++            [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
++                fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(1.0, 0.0, 1.0, 0.0));
++            }
++            fl_sg_barrier();
++            coopMatLoad(VSel, sshf, a_base, fl_sstride, gl_CooperativeMatrixLayoutColumnMajor);
++            fl_sg_barrier();
++        }
++#endif
+         [[unroll]] for (uint32_t tl = 0; tl < VT; ++tl) {
+             const uint32_t t = dh * VT + tl;
+             if (!v_even && t >= HSV_pad / 16) {
+@@ -739,9 +765,21 @@ void main() {
+                 } else {
+                     coopMatLoad(Vb, kvshf, fl_kvbuf + c * 16 * fl_kstride + t * 4, fl_kstride, gl_CooperativeMatrixLayoutRowMajor);
+                 }
++#if !defined(BFLOAT16) && !defined(FA_FP8)
++                if (pass > 0) {
++                    // Clear the other column of each pair by selection: it has to become +0. A product with 0 keeps the sign of V,
++                    // and compilers rewrite sums that should repair it.
++                    [[unroll]] for (uint32_t e = 0; e < Vb.length(); ++e) {
++                        if ((VSel[e] == FLOAT_TYPE(0)) == (pass == 1)) {
++                            Vb[e] = FLOAT_TYPE(0);
++                        }
++                    }
++                }
++#endif
+                 Oacc[tl] = coopMatMulAdd(Pa[c], Vb, Oacc[tl]);
+             }
+         }
++        }
+ 
+         j = jn;
+     }
