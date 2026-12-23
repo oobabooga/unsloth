@@ -27,6 +27,7 @@ PTX = b""".version 6.0
 HSRC = b"""extern "C" __attribute__((global)) void k(const unsigned* a, unsigned* b) {
  unsigned i = blockIdx.x * blockDim.x + threadIdx.x; b[i] = a[i] + 1u; }"""
 
+CO1151 = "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"
 def main(api):
     cuda = api == "cuda"
     if cuda:
@@ -67,8 +68,10 @@ def main(api):
         for n in rn:
             try: R = C.CDLL(n); break
             except OSError: pass
-        pr = P(); ck("rtc", R.hiprtcCreateProgram(C.byref(pr), HSRC, b"k.hip", 0, None, None))
-        ck("compile", R.hiprtcCompileProgram(pr, 0, None)); n = sz(); R.hiprtcGetCodeSize(pr, C.byref(n)); code = C.create_string_buffer(n.value); R.hiprtcGetCode(pr, code)
+        if hasattr(R, "hiprtcCreateProgram"):
+            pr = P(); ck("rtc", R.hiprtcCreateProgram(C.byref(pr), HSRC, b"k.hip", 0, None, None))
+            ck("compile", R.hiprtcCompileProgram(pr, 0, None)); n = sz(); R.hiprtcGetCodeSize(pr, C.byref(n)); code = C.create_string_buffer(n.value); R.hiprtcGetCode(pr, code)
+        else: print("no hiprtc here: the kernel compiled for gfx1151 is used"); import base64, zlib; code = zlib.decompress(base64.b64decode(CO1151))
         ck("module", f("hipModuleLoadData")(C.byref(mod), code)); ck("func", f("hipModuleGetFunction")(C.byref(fn), mod, b"k"))
     sync = f("cuCtxSynchronize") if cuda else f("hipDeviceSynchronize")
     def run(a, b, words):
