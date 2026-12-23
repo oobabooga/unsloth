@@ -1,0 +1,340 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d5896cd274..75c3aab313 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -181,6 +181,7 @@ from .diffusion_conditioning import (
+ from .diffusion_ideogram4 import (
+     IDEOGRAM4_COMPONENT_FOLDERS,
+     ideogram4_host_plan,
++    vendor_nf4_host_refusal,
+     ideogram4_repo_is_fp8,
+     ideogram_cache_root_enabled,
+     load_ideogram4_pipeline,
+@@ -13593,6 +13594,19 @@ class DiffusionBackend:
+                                     lora_active = _has_active_lora(loras),
+                                     local_files_only = local_files_only,
+                                 )
++                                if fam.name == IDEOGRAM4_FAMILY_NAME and not ideogram_fp8_storage:
++                                    _host_total, _host_available = host_ram_mib()
++                                    _refuse = vendor_nf4_host_refusal(
++                                        _ideogram_source,
++                                        plan,
++                                        text_encoder_ready = ideogram_te is not None,
++                                        host_total_mib = _host_total,
++                                        host_available_mib = _host_available,
++                                        hf_token = hf_token,
++                                        local_files_only = local_files_only,
++                                    )
++                                    if _refuse:
++                                        raise RuntimeError(_refuse)
+                                 with (
+                                     _custom_pipeline_pread(dtype, None, _load_device(target)),
+                                     host_bnb_load(plan, _load_device(target), logger) as bnb_host,
+diff --git a/studio/backend/core/inference/diffusion_ideogram4.py b/studio/backend/core/inference/diffusion_ideogram4.py
+index 88be839774..290d4f8e35 100644
+--- a/studio/backend/core/inference/diffusion_ideogram4.py
++++ b/studio/backend/core/inference/diffusion_ideogram4.py
+@@ -473,6 +473,58 @@ def ideogram4_repo_is_fp8(
+     return False
+ 
+ 
++_VENDOR_NF4_KEY = ".attention.qkv.weight.quant_map"
++
++
++def vendor_nf4_host_refusal(
++    repo_id: str,
++    plan: Any,
++    *,
++    text_encoder_ready: bool,
++    host_total_mib: Optional[int],
++    host_available_mib: Optional[int],
++    hf_token: Optional[str] = None,
++    local_files_only: bool = False,
++) -> Optional[str]:
++    """Why this host cannot hold Ideogram's -nf4 export while the plan offloads it, else None.
++
++    An offloaded load keeps both towers and the text encoder in host RAM (15 GiB): on a 12.7 GB host the server was
++    killed seconds after the load."""
++    from .diffusion_small_host import _refusal, host_ram_check_disabled, host_reserve_mib
++
++    if host_available_mib is None or host_ram_check_disabled():
++        return None
++    if getattr(plan, "offload_policy", "none") == "none":
++        return None
++    try:
++        import safetensors
++
++        def shards(subfolder: str) -> list:
++            return _transformer_shard_paths(
++                repo_id, subfolder, hf_token or None, local_files_only = local_files_only
++            )
++
++        paths = shards("transformer")
++        with safetensors.safe_open(paths[0], "pt") as handle:
++            if not any(key.endswith(_VENDOR_NF4_KEY) for key in handle.keys()):
++                return None
++        paths += shards("unconditional_transformer")
++        stored = sum(os.path.getsize(p) for p in paths)
++        if not text_encoder_ready:
++            stored += sum(
++                os.path.getsize(p)
++                for p in _text_encoder_shard_paths(
++                    repo_id, hf_token or None, local_files_only = local_files_only
++                )
++            )
++    except Exception:  # noqa: BLE001 - unreadable sizes: let the load decide
++        return None
++    need, reserve = stored >> 20, host_reserve_mib(host_total_mib)
++    if need + reserve <= host_available_mib:
++        return None
++    return _refusal(need, reserve, host_available_mib, "offloading its 4-bit parts to system RAM")
++
++
+ def _fp8_storage_env() -> Optional[bool]:
+     value = (os.environ.get(FP8_STORAGE_ENV) or "").strip().lower()
+     if value in ("1", "on", "true", "yes", "force"):
+@@ -590,16 +642,34 @@ def load_ideogram4_transformer(
+     )
+ 
+     # Check every shard header so a dense-first multi-shard fp8 export still dequantizes.
+-    is_fp8 = False
++    is_fp8 = vendor_nf4 = False
+     for path in shard_paths:
+         check_cancelled()
+         with safetensors.safe_open(path, "pt") as handle:
+-            if any(key.endswith("_scale") for key in handle.keys()):
+-                is_fp8 = True
+-                break
++            keys = list(handle.keys())
++        if any(key.endswith("_scale") for key in keys):
++            is_fp8 = True
++            break
++        vendor_nf4 = vendor_nf4 or any(k.endswith(_VENDOR_NF4_KEY) for k in keys)
+     check_cancelled()
++    if not is_fp8 and vendor_nf4:
++        # Ideogram's own -nf4 export: from_pretrained reads its quantization_config but finds no split to_q/to_k/to_v.
++        from .diffusion_ideogram4_6 import _load_nf4_transformer
++
++        model = _load_nf4_transformer(
++            repo_id,
++            dtype,
++            token,
++            check_cancelled,
++            local_files_only = local_files_only,
++            subfolder = subfolder,
++            model_class = model_class,
++        )
++        # Rounded as in Ideogram's own loader (and the fp8 path below): the exact table draws the refusal card instead.
++        model.rotary_emb.inv_freq = model.rotary_emb.inv_freq.to(dtype)
++        return model
+     if not is_fp8:
+-        # Already the diffusers split layout (-nf4): let from_pretrained re-apply its quantization_config.
++        # Already the diffusers split layout (-nf4-diffusers): let from_pretrained re-apply its quantization_config.
+         model_kwargs: dict[str, Any] = {
+             "subfolder": subfolder,
+             "torch_dtype": dtype,
+diff --git a/studio/backend/core/inference/diffusion_ideogram4_6.py b/studio/backend/core/inference/diffusion_ideogram4_6.py
+index bccaffc94f..7f3ccbdeaa 100644
+--- a/studio/backend/core/inference/diffusion_ideogram4_6.py
++++ b/studio/backend/core/inference/diffusion_ideogram4_6.py
+@@ -345,26 +345,26 @@ def _load_nf4_transformer(
+     hf_token: Optional[str],
+     check_cancelled: Callable[[], None],
+     local_files_only: bool = False,
++    subfolder: str = "transformer",
++    model_class: Any = None,
+ ) -> Any:
+-    """The -nf4 DiT as bitsandbytes ``Linear4bit`` layers built from the stored NF4 states (the official loader's
++    """A vendor-layout -nf4 DiT (Ideogram 4.6, or either Ideogram 4 tower via ``model_class``) as bitsandbytes ``Linear4bit`` layers built from the stored NF4 states (the official loader's
+     ``swap_linears_to_bnb4bit`` + ``Params4bit.from_prequantized``), on the diffusers module layout."""
+     import bitsandbytes as bnb
+     import torch
+ 
+     token = hf_token or None
+-    config = _read_transformer_config(
+-        repo_id, "transformer", token, local_files_only = local_files_only
+-    )
++    config = _read_transformer_config(repo_id, subfolder, token, local_files_only = local_files_only)
+     config.pop("quantization_config", None)
+     hidden_size = int(config["attention_head_dim"]) * int(config["num_attention_heads"])
+     shard_paths = _transformer_shard_paths(
+         repo_id,
+-        "transformer",
++        subfolder,
+         token,
+         check_cancelled = check_cancelled,
+         local_files_only = local_files_only,
+     )
+-    cls = transformer_class()
++    cls = model_class or transformer_class()
+     default_dtype = torch.get_default_dtype()
+     torch.set_default_dtype(dtype)
+     try:
+@@ -417,7 +417,7 @@ def _load_nf4_transformer(
+     )
+     if real_missing or unexpected:
+         raise RuntimeError(
+-            f"ideogram 4.6 nf4 remap left keys unmatched for {repo_id}: "
++            f"ideogram nf4 remap left keys unmatched for {repo_id}/{subfolder}: "
+             f"missing={real_missing[:8]} unexpected={unexpected[:8]}"
+         )
+     # What diffusers' bitsandbytes loader stamps, so pipeline.to() / offload / the quant planner treat it as bnb.
+@@ -428,8 +428,9 @@ def _load_nf4_transformer(
+     except Exception:  # noqa: BLE001 - only read by diffusers' own .to() guard
+         model.quantization_method = "bitsandbytes"
+     logger.info(
+-        "diffusion.ideogram4_6: %s loads %d NF4 Linears (bitsandbytes), %d dense tensors",
++        "diffusion.ideogram4: %s/%s loads %d NF4 Linears (bitsandbytes), %d dense tensors",
+         repo_id,
++        subfolder,
+         len(quantized),
+         len(dense),
+     )
+diff --git a/studio/backend/tests/test_diffusion_ideogram4_vendor_nf4.py b/studio/backend/tests/test_diffusion_ideogram4_vendor_nf4.py
+new file mode 100644
+index 0000000000..a253b44a42
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_ideogram4_vendor_nf4.py
+@@ -0,0 +1,142 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Ideogram 4's own -nf4 export: fused attention.qkv, attention.o, and a quantization_config in config.json. CPU only."""
++
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++bnb = pytest.importorskip("bitsandbytes")
++
++from core.inference import diffusion_ideogram4 as ide4  # noqa: E402
++
++from .test_diffusion_ideogram4_6 import _nf4_dequant, _nf4_quantize  # noqa: E402
++
++CONFIG = {
++    "_class_name": "Ideogram4Transformer2DModel",
++    "adaln_dim": 64,
++    "attention_head_dim": 32,
++    "in_channels": 64,
++    "intermediate_size": 128,
++    "llm_features_dim": 64,
++    "mrope_section": [6, 5, 5],
++    "norm_eps": 1e-5,
++    "num_attention_heads": 2,
++    "num_layers": 1,
++    "rope_theta": 10000,
++}
++# As published in transformer/config.json of unsloth/ideogram-4-nf4.
++QUANTIZATION = {
++    "_load_in_4bit": True,
++    "bnb_4bit_compute_dtype": "bfloat16",
++    "bnb_4bit_quant_storage": "uint8",
++    "bnb_4bit_quant_type": "nf4",
++    "bnb_4bit_use_double_quant": False,
++    "load_in_4bit": True,
++    "quant_method": "bitsandbytes",
++}
++
++
++def _reference(seed: int):
++    if not hasattr(diffusers, "Ideogram4Transformer2DModel"):
++        pytest.skip("diffusers lacks Ideogram4Transformer2DModel")
++    torch.manual_seed(seed)
++    return diffusers.Ideogram4Transformer2DModel(
++        **{k: v for k, v in CONFIG.items() if k != "_class_name"}
++    ).eval()
++
++
++def _write(folder, model) -> None:
++    from safetensors.torch import save_file
++
++    dense = {k: v.contiguous() for k, v in model.state_dict().items() if not k.endswith("inv_freq")}
++    linears = {n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
++    names = {k[: -len(".weight")]: v for k, v in dense.items() if k.endswith(".weight")}
++    weights = {n: v for n, v in names.items() if n in linears}
++    for name in [n for n in weights if n.endswith("attention.to_q")]:
++        base = name[: -len("to_q")]
++        weights[base + "qkv"] = torch.cat([weights.pop(base + p) for p in ("to_q", "to_k", "to_v")])
++        weights[base + "o"] = weights.pop(base + "to_out.0")
++    out = {k: v.to(torch.bfloat16) for k, v in dense.items() if k[: -len(".weight")] not in linears}
++    for name, weight in weights.items():
++        key = name + ".weight"
++        out[key], out[key + ".absmax"], out[key + ".quant_map"] = _nf4_quantize(weight)
++        state = {
++            "quant_type": "nf4",
++            "blocksize": 64,
++            "dtype": "bfloat16",
++            "shape": list(weight.shape),
++        }
++        out[key + ".quant_state.bitsandbytes__nf4"] = torch.tensor(
++            list(json.dumps(state).encode()), dtype = torch.uint8
++        )
++    folder.mkdir()
++    (folder / "config.json").write_text(json.dumps({**CONFIG, "quantization_config": QUANTIZATION}))
++    save_file(out, str(folder / "diffusion_pytorch_model.safetensors"))
++
++
++@pytest.mark.parametrize("subfolder", ["transformer", "unconditional_transformer"])
++def test_the_published_nf4_towers_load_with_every_weight(tmp_path, subfolder):
++    reference = _reference(len(subfolder))
++    _write(tmp_path / subfolder, reference)
++
++    model = ide4.load_ideogram4_transformer(str(tmp_path), subfolder, torch.bfloat16)
++
++    assert type(model) is diffusers.Ideogram4Transformer2DModel
++    assert not [n for n, p in model.named_parameters() if p.is_meta]
++    checked = 0
++    for name, layer in reference.named_modules():
++        if not isinstance(layer, torch.nn.Linear):
++            continue
++        loaded = model.get_submodule(name)
++        assert isinstance(loaded, bnb.nn.Linear4bit), name
++        state = loaded.weight.quant_state
++        got = _nf4_dequant(
++            loaded.weight.data, state.absmax, _nf4_quantize(layer.weight)[2], layer.weight.shape
++        )
++        want = _nf4_dequant(*_nf4_quantize(layer.weight), layer.weight.shape)
++        assert torch.equal(got, want), name
++        checked += 1
++    assert checked >= 10
++    # Ideogram's loader casts the position table with the rest of the model (quantized_loading.py), as our fp8 path does.
++    table = reference.rotary_emb.inv_freq
++    assert torch.equal(model.rotary_emb.inv_freq, table.to(torch.bfloat16))
++
++
++def test_an_offloaded_load_that_host_ram_cannot_hold_is_refused(tmp_path, monkeypatch):
++    for name in ("transformer", "unconditional_transformer"):
++        _write(tmp_path / name, _reference(1))
++    (tmp_path / "text_encoder").mkdir()
++    (tmp_path / "text_encoder" / "model.safetensors").write_bytes(b"")
++    stored = {"transformer": 5000, "unconditional_transformer": 5000, "text_encoder": 5200}
++    monkeypatch.setattr(ide4.os.path, "getsize", lambda p: stored[str(p).split("/")[-2]] << 20)
++
++    def refusal(
++        available,
++        policy = "group",
++        source = tmp_path,
++        ready = False,
++    ):
++        return ide4.vendor_nf4_host_refusal(
++            str(source),
++            SimpleNamespace(offload_policy = policy),
++            text_encoder_ready = ready,
++            host_total_mib = 12978,
++            host_available_mib = available,
++        )
++
++    # a Colab T4: 10 GB free, 15.2 GB of weights and a 3 GB reserve
++    assert "needs about 17.8 GB" in refusal(10240) and "10.0 GB is available" in refusal(10240)
++    assert refusal(15200 + 3072) is None
++    assert refusal(10000 + 3072, ready = True) is None
++    assert refusal(10240, policy = "none") is None  # stays on the card
++    assert refusal(None) is None
++    assert refusal(10240, source = tmp_path / "missing") is None
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_HOST_RAM_CHECK", "0")
++    assert refusal(10240) is None
