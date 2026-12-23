@@ -106,6 +106,8 @@ def main() -> int:
                     [uv, "venv", "-q", "--python", a.python, str(v)],
                     [uv, "pip", "install", "--python", py, "--default-index", "https://pypi.org/simple", "--index", idx, *fam],
                     [uv, "pip", "install", "--python", py, "--no-deps", "-r", str(req)],
+                    # The import guards ask for installed packages; the pinned trees on PYTHONPATH come first and the cells assert it.
+                    [uv, "pip", "install", "--python", py, "--no-deps", "unsloth", "unsloth_zoo"],
                     [uv, "pip", "install", "--python", py, "pytest", "psutil"])]
             du = sum(f.stat().st_size for f in v.rglob("*") if f.is_file() and not f.is_symlink()) >> 20
             obs["install"][n] = {"rcs": rcs, "s": round(time.time() - t0), "mb": du, "index": idx}
@@ -138,6 +140,9 @@ def main() -> int:
                     rc = "timeout"
             obs["checks"][n][c] = dict(json.loads(js.read_text()) if js.is_file() else {}, rc = rc)
             print("check", n, c, str(obs["checks"][n][c])[:300], flush = True)
+        save()
+        if not obs["checks"][n]["unsloth_import"].get("ok"):
+            raise SystemExit(f"{n}: unsloth does not import, the training cells would all be void")
         if not a.dry:
             p = subprocess.run([py, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "-rfE", *[t for t in TESTS if (core / t).exists()]],
                                env = env_for(work / f"hc_{n}"), cwd = str(core), capture_output = True, text = True)
