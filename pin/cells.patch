@@ -1,0 +1,126 @@
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -8,6 +8,10 @@
+ #include "mma.cuh"
+ #include "fattn-common.cuh"
+ 
++#ifndef GGML_HIP_FA_VKQ_CELLS
++#define GGML_HIP_FA_VKQ_CELLS 0 // K/V cells per FP16 block of the value sum, 0: one FP16 sum
++#endif
++
+ using namespace ggml_cuda_mma;
+ 
+ // Config options for the MMA kernel.
+@@ -1324,6 +1328,63 @@
+         KQ_max[col] = -FLT_MAX/2.0f;
+     }
+ 
++#if GGML_HIP_FA_VKQ_CELLS
++    // The value sum stays in FP16 for GGML_HIP_FA_VKQ_CELLS K/V cells, then it is added to an FP32 total. The total does not fit into registers (256 values per
++    //     thread for head size 512), so it lives in private memory, which is read and written once per block of cells and not once per K/V tile.
++    // The total keeps the scale of KQ_max at its last update, the K/V tiles in between do not touch it.
++    constexpr bool vkq_blocks = DV >= 256 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
++    constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
++    float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
++    float * VKQ_T = VKQ_T_mem;
++    float   VKQ_T_KQ_max = 0.0f;
++    bool    VKQ_T_used   = false;
++    int     VKQ_cells    = 0;
++    if constexpr (vkq_blocks) {
++        __asm__ volatile("" : "+v"(VKQ_T)); // keeps the compiler from putting the total into registers, it would spill them for every K/V tile
++    }
++    // after a K/V tile that is not the last one
++    auto vkq_block_end = [&]() {
++        if constexpr (vkq_blocks) {
++            VKQ_cells += nbatch_fa;
++            if (VKQ_cells < GGML_HIP_FA_VKQ_CELLS) {
++                return;
++            }
++            VKQ_cells = 0;
++            const float diff = VKQ_T_KQ_max - KQ_max[0];
++            const float s    = VKQ_T_used && diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
++            if (VKQ_T_used) {
++#pragma unroll
++                for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        const float2 v = __half22float2(VKQ_C[i].x[l]);
++                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                        t[0] = t[0]*s + v.x;
++                        t[1] = t[1]*s + v.y;
++                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        const float2 v = __half22float2(VKQ_C[i].x[l]);
++                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                        t[0] = v.x;
++                        t[1] = v.y;
++                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
++                    }
++                }
++            }
++            VKQ_T_KQ_max = KQ_max[0];
++            VKQ_T_used   = true;
++        }
++    };
++#else
++    auto vkq_block_end = [&]() {};
++#endif // GGML_HIP_FA_VKQ_CELLS
++
+     // Load Q data into tile_Q, either temporarily or permanently.
+     // Q in registers is faster, but register pressure is the biggest bottleneck.
+     // The loading is done with decreasing granularity for D for better memory bandwidth.
+@@ -1459,6 +1520,7 @@
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0_next, k_VKQ_sup);
+             kb0 = kb0_next;
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -1479,6 +1541,7 @@
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+@@ -1499,6 +1562,7 @@
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -1510,6 +1574,24 @@
+              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
+     }
+ 
++#if GGML_HIP_FA_VKQ_CELLS
++    if constexpr (vkq_blocks) {
++        if (VKQ_T_used) {
++            const float diff = VKQ_T_KQ_max - KQ_max[0];
++            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
++#pragma unroll
++            for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                    const float2  v = __half22float2(VKQ_C[i].x[l]);
++                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                    VKQ_C[i].x[l] = make_half2(t[0]*s + v.x, t[1]*s + v.y);
++                }
++            }
++        }
++    }
++#endif // GGML_HIP_FA_VKQ_CELLS
++
+     // With multi-stage loading there is no __syncthreads at the end of the iter,
+     //     there can be a race condition on shared memory access for combining/writing back results.
+     if constexpr (nstages > 1 && nwarps*cols_per_warp > nbatch_fa) {
