@@ -50,7 +50,10 @@ def main():
     r = py("-c", f"import sys;sys.path.insert(0,{os.path.dirname(STEPS)!r});import fp8int4_steps as s;s.make_base({root + '/tiny'!r})")
     if r.returncode:
         obs["make_base_error"] = r.stderr[-1500:]
-    for mode in ("lora", "full"):
+    for mode in ("noqat", "full_noqat"):
+        r = py(STEPS, "--worker", a.state, mode, f"{root}/ctl_{mode}")
+        obs["control_" + mode] = next((json.loads(l[7:]) for l in r.stdout.splitlines() if l.startswith("RESULT ")), {"crash": r.stderr[-2500:]})
+    for mode in ("lora", "full", "fullplain"):
         out = f"{root}/out_{mode}"
         r = py(STEPS, "--worker", a.state, mode, out)
         rec = next((json.loads(l[7:]) for l in r.stdout.splitlines() if l.startswith("RESULT ")), None)

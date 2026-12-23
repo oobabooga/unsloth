@@ -49,7 +49,21 @@ def worker(arm, mode, out):
     dtype = torch.bfloat16 if bf16 else torch.float16
     base = f"{ROOT}/tiny"
     kw = dict(max_seq_length=256, dtype=dtype, load_in_4bit=False)
-    if mode == "full":
+    if mode in ("fullplain", "noqat"):    # transformers model, no FastLanguageModel: is a NaN the QAT step's or the loader's?
+        from unsloth.models._utils import _prepare_model_for_qat
+        from unsloth.save import patch_saving_functions
+        model = transformers.AutoModelForCausalLM.from_pretrained(base, dtype=dtype).cuda()
+        tok = transformers.AutoTokenizer.from_pretrained(base)
+        if mode == "fullplain":
+            model = _prepare_model_for_qat(model, "fp8-int4")
+        patch_saving_functions(model)
+    elif mode in ("full", "full_noqat"):
+        kw["use_gradient_checkpointing"] = False
+    if mode == "full_noqat":
+        model, tok = FastLanguageModel.from_pretrained(base, full_finetuning=True, **kw)
+    elif mode in ("fullplain", "noqat"):
+        pass
+    elif mode == "full":
         model, tok = FastLanguageModel.from_pretrained(base, full_finetuning=True, qat_scheme="fp8-int4", **kw) \
             if "qat_scheme" in inspect.signature(FastLanguageModel.from_pretrained).parameters \
             else FastLanguageModel.from_pretrained(base, full_finetuning=True, **kw)
@@ -63,25 +77,45 @@ def worker(arm, mode, out):
             use_gradient_checkpointing="unsloth", random_state=3407)
     torch.manual_seed(1)
     ids = torch.randint(3, 512, (4, 96), device="cuda")
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4 if mode == "full" else 2e-3)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-3 if mode == "lora" else 1e-4)
     model.train()
-    losses = []
-    for _ in range(8):
+    losses, bad = [], None
+    for step in range(8):
         with torch.autocast("cuda", dtype=dtype):
             loss = model(input_ids=ids, labels=ids).loss
         loss.backward()
-        opt.step(); opt.zero_grad(); losses.append(round(loss.item(), 4))
+        ng = [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+        gd = sorted({str(p.grad.dtype) for p in model.parameters() if p.grad is not None})
+        opt.step()
+        np_ = [n for n, p in model.named_parameters() if not torch.isfinite(p).all()]
+        if (ng or np_) and bad is None: bad = dict(step=step, bad_grads=len(ng), grads=ng[:4], bad_params=len(np_), params=np_[:4], grad_dtypes=gd)
+        opt.zero_grad(); losses.append(round(loss.item(), 4))
     model.eval()
     with torch.no_grad(), torch.autocast("cuda", dtype=dtype):
         trained = model(input_ids=ids).logits.float().cpu()
     rec = dict(arm=arm, mode=mode, tf=transformers.__version__, ao=torchao.__version__, torch=torch.__version__,
-               gpu=torch.cuda.get_device_name(0), losses=losses)
+               gpu=torch.cuda.get_device_name(0), losses=losses, nonfinite=bad)
+    if mode in ("noqat", "full_noqat"):
+        print("RESULT", json.dumps(rec), flush=True); return
+    weights = {}                          # the int4 grid values each layer trains on, computed on this GPU
+    from torchao.quantization.qat.fake_quantizer import Int4WeightFakeQuantizer
+    from unsloth.models._qat_lora_merged import qat_lora_merged_weight
+    root = model.base_model.model if mode == "lora" else model
+    with torch.no_grad():
+        for n, x in root.named_modules():
+            inner = getattr(x, "base_layer", x)
+            q = getattr(inner, "weight_fake_quantizer", None)
+            if q is None or n.endswith("base_layer"): continue
+            w = inner.weight
+            if hasattr(x, "lora_A"):
+                w = qat_lora_merged_weight(w, x.lora_A["default"].weight, x.lora_B["default"].weight, x.scaling["default"])
+            weights[n + ".weight"] = Int4WeightFakeQuantizer._fp8_activations_forward(q, w).cpu()
     try:
         model.save_pretrained_torchao(out, tok)
         rec["export"] = "OK"
         final = out + "-torchao" if mode == "lora" else out
         rec["files"] = sorted(os.listdir(final))
-        torch.save(dict(ids=ids.cpu(), trained=trained, dtype=dtype, final=final), out + ".ref.pt")
+        torch.save(dict(ids=ids.cpu(), trained=trained, dtype=dtype, final=final, weights=weights), out + ".ref.pt")
     except Exception as e:
         rec["export"] = f"{type(e).__name__}: {str(e)[:300]}"
     print("RESULT", json.dumps(rec), flush=True)
@@ -102,6 +136,9 @@ def check(arm, mode, out):
     m = transformers.AutoModelForCausalLM.from_pretrained(ref["final"], device_map={"": 0})
     q = {n: p for n, p in m.named_parameters() if isinstance(p, Int4Tensor) or isinstance(p.data, Int4Tensor)}
     rec = dict(arm=arm, mode=mode, n_int4=len(q), n_linear=sum(isinstance(x, torch.nn.Linear) for x in m.modules()))
+    want = ref["weights"]
+    rec["weights_same_layers"] = sorted(want) == sorted(q)
+    rec["weights_layers_not_equal"] = [n for n in q if n not in want or not torch.equal(dense(q[n]).to(want[n].dtype).cpu(), want[n])]
     twin = transformers.AutoModelForCausalLM.from_pretrained(f"{ROOT}/tiny", dtype=ref["dtype"]).cuda()
     state = {n: (dense(p).to(ref["dtype"]) if n in q else p.data.to(ref["dtype"])) for n, p in m.named_parameters()}
     raw = transformers.AutoModelForCausalLM.from_pretrained(f"{ROOT}/tiny", dtype=ref["dtype"]).cuda()
@@ -186,7 +223,9 @@ def driver(head):
         return lines
     make_base(f"{ROOT}/tiny")
     ok = True
-    for mode in ("lora", "full"):
+    for mode in ("noqat", "full_noqat"):
+        run("--worker", "base", mode, f"{ROOT}/ctl_{mode}")
+    for mode in ("lora", "full", "fullplain"):
         for arm in ("base", "head"):
             lines = run("--worker", arm, mode, f"{ROOT}/out_{arm}_{mode}")
             good = bool(lines) and '"export": "OK"' in lines[0]
