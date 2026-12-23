@@ -2,7 +2,7 @@
 """xe.py (xengine_1220, AMD CI gfx1151): r14.2 cross-engine speed cells on one runner (Linux ROCm or Windows 11). Stdlib only, no token.
 
 Bins (published release assets only, sha256 = GitHub digest; no CI build): u = unslothai/llama.cpp r14.2 b13171-mix-036ab38 rocm-gfx1151,
-uvk = its Vulkan asset, m = ggml-org b13590 HIP (Windows rocm-10.0 asset; b13590 publishes no Linux ROCm asset), mv = ggml-org b13590 Vulkan.
+uvk = its Vulkan asset, m = ggml-org b13638 HIP (Windows rocm-10.0 asset; b13638 publishes no Linux ROCm asset), mv = ggml-org b13638 Vulkan.
 Arms per model: U = Studio main Auto argv (captured plan-only here, ROCm torch) on u; U_aa = A/A repeat; U0 = Studio spec-off argv on u;
 Uvk = Studio Auto argv captured against uvk; M / Mvk = the U / Uvk argv with fork-only flags (absent from its --help) dropped;
 S_best = Strata default launch (packs: Qwen4, Inkling). Same --threads on every llama.cpp arm when Studio passes none.
@@ -20,16 +20,16 @@ WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 EX = {"chat_template_kwargs": {"enable_thinking": False}}
 REL = "https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38/"
-UP = "https://github.com/ggml-org/llama.cpp/releases/download/b13590/"
+UP = "https://github.com/ggml-org/llama.cpp/releases/download/b13638/"
 ASSETS = {
     "linux": {"u": (REL + "app-b13171-mix-036ab38-linux-x64-rocm-gfx1151.tar.gz", "b65c9a99c0a77f83ad789ae38098bce6f7d6ac43f029234974482fe2fd7ceb4b"),
               "uvk": (REL + "app-b13171-mix-036ab38-linux-x64-vulkan.tar.gz", "92d24cc46f558e7c51b5233b97bea71b9a736ba904e91cf7114f34022b48e586"),
               "m": ("https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-rocm-10.0-x64.tar.gz", "edc8af6129f54553980025ff7c65c05a00298c6328b9cc5c8d794b13c5f66dda"),  # last release with a Linux ROCm asset
-              "mv": (UP + "llama-b13590-bin-ubuntu-vulkan-x64.tar.gz", "dd656f32b657ea34b57067170cc570af5a9e26aecf1a83a06130217a82e33cf2")},
+              "mv": (UP + "llama-b13638-bin-ubuntu-vulkan-x64.tar.gz", "e5cccb60b9e434a8a45cd838684c584ea2aa761d6d855e194241283645d9095d")},
     "windows": {"u": (REL + "app-b13171-mix-036ab38-windows-x64-rocm-gfx1151.zip", "f38f73d4694f337200eb9eeb9203dc3e11d55cbb143e81c57155334e3e385def"),
                 "uvk": (REL + "app-b13171-mix-036ab38-windows-x64-vulkan.zip", "d2f37e8814f283af8f75ec906319995f8c0a18666cd93e35207f2776a6864280"),
-                "m": (UP + "llama-b13590-bin-win-rocm-10.0-x64.zip", "2feb4d324008a1bbe0a6aa0315d5c5d3907b0a32148e0f5c6ebb71a7038fe3ad"),
-                "mv": (UP + "llama-b13590-bin-win-vulkan-x64.zip", "9e1bf188ad916d7968794ff4db9ff5e980a570c6f80bdcb327534c23945c96bd")}}
+                "m": (UP + "llama-b13638-bin-win-rocm-10.0-x64.zip", "5e0fffdb6921c7ba9b1bcec13cb508ad5192d95775dac4c3c95f6fbd38e92a7c"),
+                "mv": (UP + "llama-b13638-bin-win-vulkan-x64.zip", "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05")}}
 VK = ("uvk", "mv")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
@@ -58,7 +58,7 @@ NSHARD = {"q4q4": 2, "nemo": 2}
 STRATA_OLD = {"q4q4": (Q4, OLD, "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")}
 STRATA_FAM = {"q4q4": ("qwen4-35b-a3b", "UD-Q4_K_XL"), "ink": ("inkling-2-mini", "UD-Q4_K_XL")}
 STRATA_ARGS = {"q4q4": ["--mtp", "on", "--draft-vocab", "en"], "ink": ["--drafting", "dflash2", "--draft-vocab", "en"]}   # S_best
-STRATA_VER = "v0.2.37"
+STRATA_VER = "v0.2.39"
 ROCM_VER = "10.0.0"
 ROCM_IDX = "https://stable.repo.amd.com/rocm/whl-next/"
 TORCH_IDX = ["https://repo.amd.com/rocm/whl/gfx1151/", "https://repo.amd.com/rocm/whl-multi-arch/"]
@@ -419,12 +419,18 @@ def filt(argv, flags, mainline=False):
     while i < len(argv):
         f = argv[i]
         n = 1 if i + 1 < len(argv) and (not argv[i + 1].startswith("-") or re.fullmatch(r"-\d+(\.\d+)?", argv[i + 1])) else 0
-        if flags is not None and ((f.startswith("-") and f not in flags) or (mainline and f == "--moe-cache-mib" and n and argv[i + 1] == "auto")):
+        if mainline and flags is not None and f == "--moe-cache-mib" and n and argv[i + 1] == "auto" and "--moe-cache-fit" in flags:
+            out.append("--moe-cache-fit")   # mainline's own automatic choice
+        elif flags is not None and ((f.startswith("-") and f not in flags) or (mainline and f == "--moe-cache-mib" and n and argv[i + 1] == "auto")):
             dropped.append(" ".join(argv[i:i + 1 + n]))
         else:
             out += argv[i:i + 1 + n]
         i += 1 + n
     return out, dropped
+
+
+def z_(v):
+    return (v["d0"] * v["chat"]) ** 0.5
 
 
 def main():
@@ -473,7 +479,7 @@ def main():
         except Exception as e:
             log("unpack", k, "failed", e); status["notes"].append("unpack %s failed: %s" % (k, e))
     if "m" not in A:
-        status["notes"].append("M (mainline HIP) not run on %s: ggml-org b13590 publishes no %s ROCm/HIP asset" % (a.os, a.os))
+        status["notes"].append("M (mainline HIP) not run on %s: ggml-org b13638 publishes no %s ROCm/HIP asset" % (a.os, a.os))
     extra["m"] = rdirs
     for k in list(bins):
         out = probe(k, bins[k], O, extra.get(k, ()))
@@ -505,7 +511,8 @@ def main():
     try:
         src = a.studio_src or os.path.join(W, "unsloth")
         if not a.studio_src:
-            subprocess.run(["git", "clone", "-q", "--depth", "1", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
+            subprocess.run(["git", "clone", "-q", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
+            subprocess.run(["git", "-C", src, "checkout", "-q", "d079b3489125e1e88ba1e44f7bdd6508a41a6bd2"], check=True, timeout=600)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); status["studio_commit"] = cl; status["torch_gpu"] = cap_gpu
         pb = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "backend_probe.py"), os.path.join(src, "studio")], capture_output=True,
@@ -550,7 +557,7 @@ def main():
             status["notes"].append("S_best %s: not supported (Strata %s has no pack for this model)" % (m, STRATA_VER))
     # ---- plan
     hf_ = {k: flags_of(O, k) for k in bins}
-    groups, notes = [], {}
+    groups, notes, probes = [], {}, {}
     keep = ("GGML_", "HIP_", "HSA_", "ROC", "LLAMA_", "AMD_", "GPU_")
     for gi, m in enumerate(models):
         md = os.path.join(W, "m", m)
@@ -596,8 +603,13 @@ def main():
         if m in sj and sj[m]:
             arms.append(strata_arm(W, O, m, sj[m]))
         mk("U_aa", "u", st, senv)
-        if stv is not None:
-            mk("Uvk_aa", "uvk", stv, senvv)
+        import mlown
+        for b_, k_, a_ in (("hip", "m", st), ("vk", "mv", stv)):   # mainline's own launches: probed once below, the fastest runs as M_own
+            if k_ not in bins or a_ is None: continue
+            fl = filt(list(a_), hf_.get(k_), mainline=True)[0]
+            for c_, av_ in mlown.candidates(m, main_f, fl + ([] if "--threads" in fl else ["--threads", str(nt)]), md).items():
+                if c_ in ("M_c2", "M_c5", "M_c7"): continue
+                n0 = len(arms); mk("P" + b_ + c_[1:], k_, av_[6:], mainline=True); probes.setdefault(m, []).extend(arms[n0:]); del arms[n0:]
         groups.append({"name": m, "arms": arms, "rounds": {"q4q4": 4, "g26": 4, "mg30": 4, "ink": 4}.get(m, a.rounds)})
         for x in arms:
             log(m, x["name"], " ".join(x["cmd"]), ("DROPPED: %s" % x.get("dropped")) if x.get("dropped") else "")
@@ -605,7 +617,25 @@ def main():
         for g in groups:
             for x in g["arms"]:
                 x["files"] = []
-    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["d0", "chat", "d16k", "pp8k", "pp32k"],
+    e = dict(os.environ); e.pop("QB_NDEC", None)
+    pick = {}
+    pp = os.path.join(O, "plan_probe.json"); json.dump({"prompts": os.path.join(HERE, "prompts.json"), "rounds": 1, "groups": [{"name": g["name"], "arms": probes.get(g["name"], []), "rounds": 1} for g in groups],
+                                                        "scens": ["pp8k", "d0", "chat"], "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}, open(pp, "w", encoding="utf-8"), indent=1)
+    log("mainline probe rc", subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", pp, os.path.join(O, "probe")], env=e))
+    for g in groups:
+        d_ = {}
+        try:
+            for l in open(os.path.join(O, "probe", g["name"], "rows.jsonl"), encoding="utf-8"):
+                r = json.loads(l)
+                if r.get("status") == "ok" and r.get("scen"): d_.setdefault(r["arm"], {}).setdefault(r["scen"], []).append(r.get("pp") if r["scen"].startswith("pp") else r.get("dec"))
+        except OSError: pass
+        v_ = {k: {q: sorted(x for x in L if x)[len([x for x in L if x]) // 2] for q, L in z.items() if any(L)} for k, z in d_.items()}
+        full = [k for k, z in v_.items() if len(z) == 3]; own = max(full, key=lambda k: z_(v_[k])) if full else None
+        pick[g["name"]] = {"own": own, "probe": v_}
+        if own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == own][0], name="M_own"))
+        else: notes["%s/M_own" % g["name"]] = ["NOT RUN: no mainline launch of its own answered the probe"]
+    json.dump(pick, open(os.path.join(O, "pick.json"), "w", encoding="utf-8"), indent=1); log("mainline pick", json.dumps(pick)[:1500])
+    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp8k", "pp32k", "d0", "d16k", "chat"],
             "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}
     pp = os.path.join(O, "plan.json"); json.dump(plan, open(pp, "w", encoding="utf-8"), indent=1)
     status["drops"] = notes; status["ref"] = "U"; status["release_u"] = REL; status["release_m"] = UP; status["strata"] = STRATA_VER
