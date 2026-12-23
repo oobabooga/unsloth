@@ -34,7 +34,7 @@ CELLS = {  # mode -> (model, steps, extra)
 CHECKS = ["versions", "matmul", "sdpa_causal", "sdpa_masked", "sdpa_hd256", "grouped_mm", "compile_mlp", "flex_compile",
           "bnb", "triton_kernel", "unsloth_import"]
 TESTS = ["tests/test_int8_lora_rocm_gpu.py", "tests/test_gdn_rocm_fp32_gpu.py", "tests/test_fla_rocm_autotune.py"]
-SKIP = re.compile(r"^(torch|torchvision|torchaudio|torchao|torchcodec|triton|triton-rocm|unsloth|unsloth-zoo|rocm|rocm[-_].*|"
+SKIP = re.compile(r"^(torch|torchvision|torchaudio|torchao|torchcodec|triton|triton-rocm|unsloth|unsloth[-_]zoo|rocm|rocm[-_].*|"
                   r"amdgpu.*|nvidia.*|xformers|vllm|flash[-_]attn.*|triton[-_]kernels)$", re.I)
 
 
@@ -76,7 +76,7 @@ def main() -> int:
     env0 = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "GITHUB_TOKEN", "HF_TOKEN", "PIP_CONSTRAINT",
             "UV_CONSTRAINT", "VIRTUAL_ENV") and not k.startswith("AMD_CI_AUDIT") and (a.dry or not k.startswith("UNSLOTH_"))}
     env0.update(PYTHONUTF8 = "1", TOKENIZERS_PARALLELISM = "false", HF_HUB_DISABLE_PROGRESS_BARS = "1",
-                TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "1")
+                TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "1", UV_SKIP_WHEEL_FILENAME_CHECK = "1")
     if not a.dry:
         env0["HF_HOME"] = str(work / "hf")
     os.environ["HF_HOME"] = env0["HF_HOME"]
@@ -84,10 +84,9 @@ def main() -> int:
     if a.dry:
         pys = dict.fromkeys(names, a.python)
     else:
-        uv = shutil.which("uv") or next((str(p) for p in (Path(a.python).parent / "uv", Path.home() / ".local/bin/uv") if p.exists()), None)
-        if not uv:
-            subprocess.run([a.python, "-m", "pip", "install", "-q", "uv"], check = True)
-            uv = str(Path(a.python).parent / "uv")
+        # Studio's own pin: uv 0.14 and newer refuse AMD's rocm-sdk-core wheel (its script is named amdclang++).
+        subprocess.run([a.python, "-m", "pip", "install", "-q", "--no-deps", "--target", str(work / "uv"), "uv==0.13.5"], check = True, env = env0)
+        uv = str(work / "uv" / "bin" / "uv")
         # Exact versions of what the installer put into its environment, the bitsandbytes pre-release included.
         code = ("import importlib.metadata as m, json\nfor x in m.distributions():\n"
                 "    u = x.read_text('direct_url.json'); u = json.loads(u).get('url') if u else None\n"
@@ -114,8 +113,11 @@ def main() -> int:
             save()
             v = subprocess.run([py, "-c", "import torch; print(torch.__version__, torch.version.hip)"], env = env0, capture_output = True, text = True)
             obs["install"][n]["torch"] = v.stdout.strip() or v.stderr[-300:]
-            if not any(rcs[:2]) and v.stdout.startswith(tv + " ") and "None" not in v.stdout:
+            if not any(rcs) and v.stdout.startswith(tv + " ") and "None" not in v.stdout:
                 pys[n] = py
+
+        if len(pys) < 2:
+            raise SystemExit("fewer than two environments installed: nothing to compare")
 
     def env_for(home):
         for p in (home / "tmp", home / ".cache", home / "cwd"):

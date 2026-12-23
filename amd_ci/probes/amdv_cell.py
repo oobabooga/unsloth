@@ -11,11 +11,14 @@ import threading
 import traceback
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--mode", required = True, choices = ["sft4", "sft16", "packed", "grpo", "moe", "reload", "lora16", "gguf"])
+ap.add_argument("--mode", required = True, choices = ["sft4", "sft16", "packed", "grpo", "moe", "reload", "lora16", "gguf", "gem"])
 ap.add_argument("--out", required = True)
 ap.add_argument("--steps", type = int, default = 60)
 ap.add_argument("--model", default = "")
 ap.add_argument("--attn", default = "")
+ap.add_argument("--pack-seq", type = int, default = 0)
+ap.add_argument("--gen", action = "store_true")
+ap.add_argument("--four-bit", action = "store_true")
 ap.add_argument("--gguf-file", default = "")
 ap.add_argument("--merged", default = "")
 ap.add_argument("--core", required = True)
@@ -236,10 +239,11 @@ def data_facts(trainer):
 
 def sft():
     from trl import SFTConfig, SFTTrainer
-    cls = FastModel if a.mode in ("sft16", "moe") else FastLanguageModel
-    model, tok = cls.from_pretrained(a.model, max_seq_length = 1024, dtype = None, load_in_4bit = a.mode == "sft4",
+    cls = FastModel if a.mode in ("sft16", "moe", "gem") else FastLanguageModel
+    model, tok = cls.from_pretrained(a.model, max_seq_length = a.pack_seq or 1024, dtype = None,
+                                     load_in_4bit = a.mode == "sft4" or a.four_bit,
                                      **({"gguf_file": a.gguf_file} if a.gguf_file else {}),
-                                     **({"load_in_16bit": True} if a.mode != "sft4" else {}),
+                                     **({"load_in_16bit": True} if a.mode != "sft4" and not a.four_bit else {}),
                                      **({"attn_implementation": a.attn} if a.attn else {}))
     res["model_class"] = type(model).__name__
     res["dtype"] = str(model.dtype)
@@ -254,9 +258,11 @@ def sft():
     model = cls.get_peft_model(model, **lora)
     phase("peft")
     n = 4 * a.steps * 2 if a.mode == "packed" else max(2 * a.steps, 64)
+    if a.pack_seq:
+        n = min(7000, a.steps * 2 * a.pack_seq // 120)
     ds = chat_rows(tok, n)
     kw = dict(SFT_ARGS)
-    if a.mode == "packed":
+    if a.mode == "packed" or a.pack_seq:
         kw["packing"] = True
     trainer = SFTTrainer(model = model, processing_class = tok, train_dataset = ds, args = SFTConfig(**kw))
     if a.mode == "sft4":
@@ -271,6 +277,8 @@ def sft():
     finish(trainer, cb)
     res["trainable"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
     res["trainable_dtypes"] = sorted({str(p.dtype) for p in model.parameters() if p.requires_grad})
+    if a.gen:
+        generate(model, tok, cls)
     if a.merged:
         t = time.perf_counter()
         model.save_pretrained_merged(a.merged, tok, save_method = "merged_16bit")
