@@ -1,0 +1,296 @@
+diff --git a/studio/backend/core/rag/embeddings.py b/studio/backend/core/rag/embeddings.py
+index f2a7ae78d1..e170bf7550 100644
+--- a/studio/backend/core/rag/embeddings.py
++++ b/studio/backend/core/rag/embeddings.py
+@@ -15,11 +15,12 @@ import threading
+ import weakref
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+-from functools import lru_cache
++from functools import lru_cache, wraps
+ from typing import Any, Callable
+ 
+ from utils.cpu_threads import fit_threads_to_affinity, runtime_capped_openblas_loaded
+ from utils.hardware.hardware import DeviceType, get_device
++from utils.process_lifetime import forks_wait
+ from utils.transformers_dtype import dtype_kwargs
+ from utils.utils import hf_env_offline
+ 
+@@ -575,6 +576,18 @@ def _route_linears_through_onednn(model) -> int:
+     return len(linears)
+ 
+ 
++def _let_forks_wait(model) -> None:
++    """Each batch of an encode, not the whole of it: starting a tool waits for one batch at most."""
++    forward = model.forward
++
++    @wraps(forward)
++    def gated(*args, **kwargs):
++        with forks_wait():
++            return forward(*args, **kwargs)
++
++    model.forward = gated
++
++
+ def _get(model_name: str | None = None):
+     """Cached SentenceTransformer, (re)loading on a name change. Loaded in fp16 on an
+     accelerator for a ~1.5x speedup at negligible accuracy loss, fp32 on CPU; see ``_load_dtype``
+@@ -663,6 +676,7 @@ def _get(model_name: str | None = None):
+                 finally:
+                     _emit_load_reports(report)
+             _route_linears_through_onednn(_model)
++            _let_forks_wait(_model)
+             _name = name
+             if download_pending:
+                 # Retire only once the model is constructed: retiring earlier let a failed construction fall through
+diff --git a/studio/backend/core/rag/vec_ann.py b/studio/backend/core/rag/vec_ann.py
+index f6df89479d..fb8c6ddea1 100644
+--- a/studio/backend/core/rag/vec_ann.py
++++ b/studio/backend/core/rag/vec_ann.py
+@@ -15,6 +15,8 @@ import sys
+ import time
+ from dataclasses import dataclass, field
+ 
++from utils.process_lifetime import forks_wait
++
+ logger = logging.getLogger(__name__)
+ 
+ DTYPE = "f16"
+@@ -148,7 +150,8 @@ def search(np, ann: Ann, q, fetch: int):
+         keys.append(np.asarray(m.keys, dtype = np.int64))
+         dist.append(np.asarray(m.distances, dtype = np.float64))
+     if len(ann.delta_keys) and f:
+-        d = 1.0 - (ann.delta_mat @ q).astype(np.float64)
++        with forks_wait():
++            d = 1.0 - (ann.delta_mat @ q).astype(np.float64)
+         keys.append(ann.delta_keys)
+         dist.append(d)
+     if not keys:
+diff --git a/studio/backend/core/rag/vec_cache.py b/studio/backend/core/rag/vec_cache.py
+index dd3caad478..c6d9010c57 100644
+--- a/studio/backend/core/rag/vec_cache.py
++++ b/studio/backend/core/rag/vec_cache.py
+@@ -18,6 +18,8 @@ import threading
+ from collections import OrderedDict
+ from dataclasses import dataclass
+ 
++from utils.process_lifetime import forks_wait
++
+ from . import hnsw_runtime, vec_ann
+ 
+ logger = logging.getLogger(__name__)
+@@ -248,7 +250,8 @@ def _search_entry(np, entry: _Entry, vector, fetch: int):
+     store = entry.store
+     f = min(int(fetch), n)
+     if n <= _BLOCK:
+-        scores = store.mat[:n] @ q
++        with forks_wait():
++            scores = store.mat[:n] @ q
+         idx = _top(np, scores, f)
+         best = scores[idx]
+     else:
+@@ -258,7 +261,8 @@ def _search_entry(np, entry: _Entry, vector, fetch: int):
+         # Running top-f: scratch is O(block + fetch), not O(scope).
+         for s0 in range(0, n, _BLOCK):
+             out = buf[: min(n, s0 + _BLOCK) - s0]
+-            np.matmul(store.mat[s0 : s0 + len(out)], q, out = out)
++            with forks_wait():
++                np.matmul(store.mat[s0 : s0 + len(out)], q, out = out)
+             part = _top(np, out, min(f, len(out)))
+             idx = np.concatenate([idx, part + s0])
+             best = np.concatenate([best, out[part]])
+diff --git a/studio/backend/tests/test_process_lifetime.py b/studio/backend/tests/test_process_lifetime.py
+index 14f8f573ed..8e35b4378e 100644
+--- a/studio/backend/tests/test_process_lifetime.py
++++ b/studio/backend/tests/test_process_lifetime.py
+@@ -10,6 +10,7 @@ import os
+ import signal
+ import subprocess
+ import sys
++import threading
+ import time
+ from pathlib import Path
+ 
+@@ -666,3 +667,99 @@ def test_an_older_process_lifetime_still_gets_the_parent_death_binding(monkeypat
+     native_path_leases.run_without_native_path_secret(lambda: None)
+ 
+     assert calls == ["bind"]
++
++
++_FORK_WHILE_MULTIPLYING = """
++import subprocess, sys, threading, time
++sys.path.insert(0, {backend!r})
++import numpy as np
++from core.rag import vec_cache
++from utils.process_lifetime import forks_wait
++
++square = np.random.rand(384, 384).astype("float32")
++rows = np.random.rand(200_000, 384).astype("float32")
++store = vec_cache._Store.__new__(vec_cache._Store)
++store.mat, store.rowids, store.ids = rows, np.arange(len(rows)), range(len(rows))
++entry = type("Entry", (), {{"n": len(rows), "store": store}})()
++steps, stop = [0], threading.Event()
++
++
++def work():
++    while not stop.is_set():
++        if {how!r} == "search":
++            vec_cache._search_entry(np, entry, rows[0], 5)
++        else:
++            with forks_wait():
++                square @ square
++        steps[0] += 1
++
++
++worker = threading.Thread(target = work, daemon = True)
++worker.start()
++forks, end = 0, time.monotonic() + 4
++while time.monotonic() < end:
++    subprocess.run(["true"], preexec_fn = lambda: None, check = True)
++    forks += 1
++stop.set()
++worker.join(20)
++print("steps", steps[0] > 5, "forks", forks > 5, "ended", not worker.is_alive())
++"""
++
++
++@pytest.mark.parametrize("how", ["product", "search"])
++def test_a_fork_waits_for_a_matrix_product_in_another_thread(how):
++    """OpenBLAS stops its threads before a fork: unguarded, both this product and the fork never end."""
++    if not sys.platform.startswith("linux"):
++        pytest.skip("needs a fork and a threaded OpenBLAS")
++    pytest.importorskip("numpy")
++    env = {**os.environ, "OPENBLAS_NUM_THREADS": "4"}
++    code = _FORK_WHILE_MULTIPLYING.format(backend = str(_BACKEND), how = how)
++    proc = subprocess.Popen(
++        [sys.executable, "-c", code],
++        stdout = subprocess.PIPE,
++        stderr = subprocess.STDOUT,
++        text = True,
++        env = env,
++        start_new_session = True,
++    )
++    try:
++        out, _ = proc.communicate(timeout = 60)
++    except subprocess.TimeoutExpired:
++        os.killpg(proc.pid, signal.SIGKILL)
++        proc.communicate()
++        pytest.fail("the process stands still: a fork ran into a matrix product")
++    assert "steps True forks True ended True" in out, out
++
++
++@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason = "no fork here")
++def test_a_fork_waits_for_one_batch_of_the_embedder():
++    from core.rag import embeddings
++
++    seen, started = [], threading.Event()
++
++    class Model:
++        def forward(self, batch):
++            started.set()
++            time.sleep(0.4)
++            seen.append(batch)
++            return batch
++
++    model = Model()
++    embeddings._let_forks_wait(model)
++    encode = threading.Thread(target = lambda: [model.forward(k) for k in range(20)], daemon = True)
++    encode.start()
++    assert started.wait(10)
++    subprocess.run([sys.executable, "-c", ""], preexec_fn = lambda: None, check = True)
++    assert 1 <= len(seen) <= 5, "the fork waits for the batch in flight, not for the whole encode"
++    encode.join(30)
++    assert seen == list(range(20))
++
++
++def test_a_fork_from_inside_a_product_does_not_wait_for_itself():
++    if not hasattr(os, "register_at_fork"):
++        pytest.skip("no fork here")
++    start = time.monotonic()
++    with pl.forks_wait(), pl.forks_wait():
++        subprocess.run([sys.executable, "-c", ""], preexec_fn = lambda: None, check = True)
++    assert time.monotonic() - start < 30
++    assert pl._fork_gate._computing == 0 and pl._fork_gate._forks == 0
+diff --git a/studio/backend/utils/process_lifetime.py b/studio/backend/utils/process_lifetime.py
+index d865f83d8f..b8acba5c7f 100644
+--- a/studio/backend/utils/process_lifetime.py
++++ b/studio/backend/utils/process_lifetime.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ import os
+ import signal
+ import sys
++import contextlib
+ import contextvars
+ import functools
+ import threading
+@@ -387,6 +388,70 @@ if hasattr(os, "register_at_fork"):
+     )
+ 
+ 
++_FORK_WAIT_SECONDS = 60.0
++
++
++class _ForkGate:
++    """OpenBLAS stops its worker threads before a fork. A product another thread is computing then never
++    ends, and neither does the fork, which holds the GIL: the whole process stands still."""
++
++    def __init__(self) -> None:
++        self._changed = threading.Condition()
++        self._computing = 0
++        self._forks = 0
++        self._mine = threading.local()
++
++    @contextlib.contextmanager
++    def computing(self):
++        depth = getattr(self._mine, "depth", 0)
++        if not depth:
++            with self._changed:
++                # A waiting fork goes first, or a loop of small steps would never let it in.
++                self._changed.wait_for(lambda: not self._forks, _FORK_WAIT_SECONDS)
++                self._computing += 1
++        self._mine.depth = depth + 1
++        try:
++            yield
++        finally:
++            self._mine.depth = depth
++            if not depth:
++                with self._changed:
++                    self._computing -= 1
++                    self._changed.notify_all()
++
++    def before_fork(self) -> None:
++        with self._changed:
++            self._forks += 1
++            if not getattr(self._mine, "depth", 0):
++                self._changed.wait_for(lambda: not self._computing, _FORK_WAIT_SECONDS)
++
++    def after_fork(self) -> None:
++        with self._changed:
++            self._forks = max(0, self._forks - 1)
++            self._changed.notify_all()
++
++
++_fork_gate = _ForkGate()
++
++
++def forks_wait():
++    """Around a matrix product on the CPU: a fork in another thread starts after it."""
++    return _fork_gate.computing()
++
++
++def _fresh_fork_gate() -> None:
++    global _fork_gate
++    _fork_gate = _ForkGate()
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(
++        before = lambda: _fork_gate.before_fork(),
++        after_in_parent = lambda: _fork_gate.after_fork(),
++        after_in_child = _fresh_fork_gate,
++    )
++
++
+ def _adopt_fork_reset() -> None:
+     """Register the child-side reset once, lazily. Best-effort like the rest of
+     this module: os.register_at_fork is POSIX-only and absent on Windows."""
