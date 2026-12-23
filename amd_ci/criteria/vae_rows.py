@@ -18,17 +18,20 @@ def gates(obs):
         errs = [f"{k}: {c['error']}" for k, c in cells.items() if c.get("error")]
         out.append((f"{n}: every cell measured", len(cells) == 6 and not errs, "; ".join(errs) or f"{len(cells)} cells"))
         out.append((f"{n}: gfx1151 on ROCm", bool(o.get("hip")) and "gfx1151" in str(o.get("arch")), f"{o.get('arch')} hip {o.get('hip')}"))
+        out.append((f"{n}: Studio's VAE attention installed", len(o.get("attn_patched") or {}) == 3 and all(o["attn_patched"].values()), str(o.get("attn_patched"))))
+        aa = {k: (c.get("aa_diff_255"), c.get("finite")) for k, c in cells.items()}
+        out.append((f"{n}: the same picture decodes the same twice", bool(aa) and all(d is not None and d <= 1 and f for d, f in aa.values()), str(aa)))
     return out
 
 
 def table(obs):
-    rows = ["| state | cell | calls | peak MiB | one image MiB | seconds | runs | 4 solo s | equal solo | max diff /255 | OOM calls | OOM ok | check us |", "|" + "---|" * 13]
+    rows = ["| state | cell | calls | peak MiB | one image MiB | seconds | runs | 4 solo s | equal solo | max diff /255 | A/A diff | OOM calls | OOM diff | check us |", "|" + "---|" * 14]
     for n, o in _states(obs).items():
         for k, c in (o.get("cells") or {}).items():
             g = c.get
             rows.append(f"| {n} | {k} | {g('calls')} | {g('peak_mib', 0):.0f} | {g('solo_peak_mib', 0):.0f} | {g('seconds', 0):.3f} | "
-                        f"{[round(x, 3) for x in g('spread', [])]} | {g('solo_seconds', 0):.3f} | {g('equal_solo')} | {g('max_diff_255', -1):.3f} | "
-                        f"{g('oom_calls')} | {g('oom_equal_solo')} | {g('row_chunk_us', -1):.1f} |")
+                        f"{[round(x, 3) for x in g('spread', [])]} | {g('solo_seconds', 0):.3f} | {g('equal_solo')} | {g('max_diff_255', -1):.3f} | {g('aa_diff_255', -1):.3f} | "
+                        f"{g('oom_calls')} | {g('oom_diff_255')} | {g('row_chunk_us', -1):.1f} |")
         rows.append(f"| {n} | compiles | {o.get('compiles')} |" + " |" * 10)
     return "\n".join(rows)
 
@@ -38,5 +41,5 @@ def base_shows_defect(base):
 
 
 def head_is_fixed(head):
-    return all(c["calls"] == [1] * 4 and c["equal_solo"] and c["peak_mib"] < 1.4 * c["solo_peak_mib"]
-               and c.get("oom_equal_solo", True) for c in head["cells"].values())
+    return all(c["calls"] == [1] * 4 and c["max_diff_255"] <= max(c["aa_diff_255"], 0) + 1e-6 and c["peak_mib"] < 1.4 * c["solo_peak_mib"]
+               and c.get("oom_diff_255", 0) <= c["aa_diff_255"] + 1e-6 for c in head["cells"].values())

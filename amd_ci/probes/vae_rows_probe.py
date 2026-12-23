@@ -42,6 +42,7 @@ def main() -> int:
     import torch
 
     from core.inference import diffusion_vae_oom as O
+    from core.inference import diffusion_vae_attn_chunked as C
     from core.inference import diffusion_vae_rows as R
 
     out["module"] = str(Path(R.__file__).resolve())
@@ -50,6 +51,8 @@ def main() -> int:
     out["arch"], out["integrated"] = getattr(p, "gcnArchName", None), int(getattr(p, "is_integrated", -1))
     for name in ("AutoencoderKL", "AutoencoderKLFlux2", "AutoencoderKLQwenImage"):
         vae, chans = build(torch, diffusers, name)
+        # As Studio does: AMD's fused SDPA kernels compute the VAE's 512-wide head wrong on this card.
+        out.setdefault("attn_patched", {})[name] = C.install(vae) or C.patch_attention_modules(vae)
         calls: list = []
         oom_at: list = []
         orig = vae._decode
@@ -83,19 +86,22 @@ def main() -> int:
             out["cells"][f"{name}@{side}"] = cell
             try:
                 run(z)
+                run(z[:1])
                 solo = [run(z[i : i + 1]) for i in range(4)]
+                again = torch.cat([run(z[i : i + 1])[0] for i in range(4)])
                 runs = [run(z) for _ in range(3)]
                 img, _, peak, seen = runs[-1]
                 ref = torch.cat([s[0] for s in solo])
-                cell.update(calls=seen, peak_mib=peak, solo_peak_mib=max(s[2] for s in solo),
+                diff = lambda a, b: float((a.clamp(-1, 1) - b.clamp(-1, 1)).abs().max() * 127.5)  # noqa: E731
+                cell.update(finite=bool(torch.isfinite(img).all()), aa_diff_255=diff(again, ref), calls=seen, peak_mib=peak, solo_peak_mib=max(s[2] for s in solo),
                             seconds=statistics.median(r[1] for r in runs), spread=[r[1] for r in runs],
                             solo_seconds=sum(s[1] for s in solo), equal_solo=bool(torch.equal(img, ref)),
-                            max_diff_255=float((img.clamp(-1, 1) - ref.clamp(-1, 1)).abs().max() * 127.5))
+                            max_diff_255=diff(img, ref))
                 if side == 512:
                     oom_at[:] = [3] if seen != [4] else [1]
                     rec, _, _, seen = run(z)
                     oom_at.clear()
-                    cell.update(oom_calls=seen, oom_equal_solo=bool(torch.equal(rec, ref)), oom_tiling_left=bool(vae.use_tiling))
+                    cell.update(oom_calls=seen, oom_equal_solo=bool(torch.equal(rec, ref)), oom_diff_255=diff(rec, ref), oom_tiling_left=bool(vae.use_tiling))
                     n = 2000
                     t = time.perf_counter()
                     for _ in range(n):
