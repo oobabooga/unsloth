@@ -21,9 +21,5 @@ def run(name, tree, part, home):
     print(f"== {name} {part} rc={rc} {time.time() - t:.0f}s", flush = True)
     for l in open(lg, encoding = "utf-8", errors = "replace"):
         if l.startswith("LIFE"): print(l.rstrip()[:420], flush = True)
-for pt in ("stop", "unload", "late"): run("life_" + pt, head, pt, "home_head")
-run("time_p_base", base, "mem", "home_base")
-for g in (3, 8, 30):
-    for n, st in ((1, "base"), (1, "head"), (2, "head"), (2, "base")):
-        run(f"gap{g}_{st}{n}", base if st == "base" else head, f"gap{g}", "home_" + st)
+run("left_base", base, "left", "home_base"); run("left_head", head, "left", "home_head")
 sys.exit(1 if bad else 0)
