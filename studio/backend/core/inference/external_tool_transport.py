@@ -73,8 +73,8 @@ class OAICompatTransport:
     ) -> None:
         """message_fitter: coroutine or async generator yielding progress lines, then (messages,
         max_tokens, line); overflow_refitter: same shape, once per provider turn on too-long refusal
-        before output; first_turn_overrides: replace kwargs on turn 1 only; reply_limit (only if
-        no max_tokens) sizes it from the fitted prompt's leftover window."""
+        before output, given its SSE line; first_turn_overrides: replace kwargs on turn 1 only;
+        reply_limit (only if no max_tokens) sizes it from the fitted prompt's leftover window."""
         self._client = client
         self.prompt_usage = prompt_usage
         self._model = model
@@ -165,19 +165,18 @@ class OAICompatTransport:
             request_kwargs["max_tokens"] = max_tokens
             if truncation_line:
                 yield truncation_line
-        if self.before_send is not None:
-            messages = self.before_send(messages)
-        if self._reply_limit is not None:
-            # Sized from this round's fitted prompt: a replayed summary shrinks it, tool results grow it.
-            request_kwargs["max_tokens"] = self._reply_limit(messages, tools)
-        self.sent_messages = messages
 
         def _send(
-            messages: list[dict[str, Any]],
-            request_kwargs: dict[str, Any],
-            tools = tools,
-            tool_choice = tool_choice,
+            messages: list[dict[str, Any]], request_kwargs: dict[str, Any], tools, tool_choice
         ):
+            if self.before_send is not None:
+                messages = self.before_send(messages)
+            if self._reply_limit is not None:
+                # Sized from this send's prompt (a summary shrinks it, tool results grow it) and the window
+                # served; a refit sizes the reply from the request's larger one.
+                limit = self._reply_limit(messages, tools)
+                request_kwargs = {**request_kwargs, "max_tokens": limit}
+            self.sent_messages = messages
             # Re-derived per turn: a last tool/user message must not resume an assistant turn.
             continue_final_message = bool(self._continue_final_message) and bool(
                 messages
@@ -211,79 +210,43 @@ class OAICompatTransport:
                 return lines
             return with_studio_timings(lines)
 
-        async def _recover(send_tools = tools, send_choice = tool_choice):
-            if self.prompt_usage is not None:
-                self.prompt_usage.prefix = None
-            fit = None
-            async for step in _fit_steps(self._overflow_refitter(unfitted, send_tools)):
-                if not isinstance(step, str):
-                    fit = step
-            if fit is None or fit[0] is None:
-                return None
-            refit_messages, max_tokens, truncation_line = fit
-            if self.before_send is not None:
-                refit_messages = self.before_send(refit_messages)
-            if self._reply_limit is not None:
-                # The refit sizes the reply from the request's window, not the smaller one served.
-                max_tokens = self._reply_limit(refit_messages, send_tools)
-            self.sent_messages = refit_messages
-
-            async def _resend():
-                if truncation_line:
-                    yield truncation_line
-                async for line in _send(
-                    refit_messages,
-                    {**request_kwargs, "max_tokens": max_tokens},
-                    tools = send_tools,
-                    tool_choice = send_choice,
-                ):
-                    yield line
-
-            return _resend
-
-        async def _withdraw_tools():
-            if self.prompt_usage is not None:
-                self.prompt_usage.prepare(self._client, self._model, None, None)
-            fit = None
-            async for step in _fit_steps(self._tools_refused_refitter(unfitted)):
-                if not isinstance(step, str):
-                    fit = step
-            if fit is None or fit[0] is None:
-                return None
-            self._tools_withdrawn = True
-            refit_messages, max_tokens, truncation_line = fit
-            if self.before_send is not None:
-                refit_messages = self.before_send(refit_messages)
-            if self._reply_limit is not None:
-                max_tokens = self._reply_limit(refit_messages, None)
-            self.sent_messages = refit_messages
-            resend_kwargs = {**request_kwargs, "max_tokens": max_tokens}
-
-            async def _resend():
-                if truncation_line:
-                    yield truncation_line
-
-                def first():
-                    return _send(refit_messages, resend_kwargs, tools = None, tool_choice = None)
-
-                # A server smaller than the estimate can still refuse the tool-free prompt as too long.
-                resent = (
-                    stream_with_overflow_retry(first, lambda: _recover(None, None))
-                    if self._overflow_refitter is not None
-                    else first()
+        def _send_with_retry(
+            messages,
+            max_tokens,
+            tools = tools,
+            tool_choice = tool_choice,
+        ):
+            def send(messages, max_tokens):
+                return _send(
+                    messages, {**request_kwargs, "max_tokens": max_tokens}, tools, tool_choice
                 )
-                async for line in resent:
-                    yield line
 
-            return _resend
+            def refit(refusal):
+                if self.prompt_usage is not None:
+                    self.prompt_usage.prefix = None
+                return self._overflow_refitter(unfitted, tools, refusal)
+
+            if self._overflow_refitter is None:
+                return send(messages, max_tokens)
+            return stream_with_overflow_retry(lambda: send(messages, max_tokens), refit, send)
 
         def _start():
-            if self._overflow_refitter is not None:
-                return stream_with_overflow_retry(lambda: _send(messages, request_kwargs), _recover)
-            return _send(messages, request_kwargs)
+            return _send_with_retry(messages, request_kwargs.get("max_tokens"))
+
+        def _refit_without_tools(_refusal):
+            if self.prompt_usage is not None:
+                self.prompt_usage.prepare(self._client, self._model, None, None)
+            return self._tools_refused_refitter(unfitted)
+
+        def _resend_without_tools(messages, max_tokens):
+            self._tools_withdrawn = True
+            # A server smaller than the estimate can still refuse the tool-free prompt as too long.
+            return _send_with_retry(messages, max_tokens, None, None)
 
         if tools and self._tools_refused_refitter is not None:
-            upstream = stream_with_overflow_retry(_start, _withdraw_tools, sse_line_refuses_tools)
+            upstream = stream_with_overflow_retry(
+                _start, _refit_without_tools, _resend_without_tools, sse_line_refuses_tools
+            )
         else:
             upstream = _start()
         try:

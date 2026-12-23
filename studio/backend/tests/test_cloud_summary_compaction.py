@@ -980,7 +980,8 @@ def test_the_connection_trigger_sets_where_the_summary_fit_starts():
     assert len(summaries) == 1
 
 
-def test_an_overflow_refusal_compacts_once_and_resends():
+def test_an_overflow_refusal_compacts_once_and_resends(monkeypatch):
+    monkeypatch.setattr(ri, "_ui_stream_events_enabled", lambda request: True)
     chat = _long_chat(turns = 4)
     chunks, [summary_call], chats = _bodies(
         _OverflowAt8k,
@@ -994,6 +995,7 @@ def test_an_overflow_refusal_compacts_once_and_resends():
     assert _SUMMARY in _system_text(resent)
     assert "question 3" in summary_call["messages"][1]["content"]
     assert not [c for c in chunks if "error" in c]
+    assert len(_progress_frames(chunks, "compacting")) == 1
     [truncation] = _truncations(chunks)
     assert truncation["summarized"] is True and truncation["checkpoint_started"] is True
     assert any(c.get("choices") and c["choices"][0]["delta"].get("content") == "ok" for c in chunks)
@@ -1018,10 +1020,8 @@ def test_an_overflow_with_auto_compact_off_is_not_retried():
 
 
 def test_a_tool_enabled_chat_recovers_from_an_overflow_refusal(monkeypatch):
-    async def connected(self) -> bool:
-        return False
-
-    monkeypatch.setattr(Request, "is_disconnected", connected)
+    _client_stays(monkeypatch)
+    monkeypatch.setattr(ri, "_ui_stream_events_enabled", lambda request: True)
     chunks, summaries, chats = _bodies(
         _OverflowAt8k,
         messages = _long_chat(turns = 4),
@@ -1034,6 +1034,7 @@ def test_a_tool_enabled_chat_recovers_from_an_overflow_refusal(monkeypatch):
     assert len(summaries) == 1 and len(chats) == 2
     assert chats[-1]["tools"] and _SUMMARY in _system_text(chats[-1])
     assert not [c for c in chunks if "error" in c]
+    assert len(_progress_frames(chunks, "compacting")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1724,7 +1725,7 @@ def test_openrouter_without_max_tokens_keeps_the_provider_default(ui, monkeypatc
 def test_an_overflow_retry_still_gets_the_room_its_refit_prompt_leaves():
     from core.inference.external_tool_transport import OAICompatTransport
 
-    sent = []
+    sent, seen = [], []
     overflow = (
         'data: {"error":{"message":"This model\'s maximum context length is 8192 tokens",'
         '"code":"context_length_exceeded"}}'
@@ -1741,7 +1742,10 @@ def test_an_overflow_retry_still_gets_the_room_its_refit_prompt_leaves():
                 return
             yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}'
 
-    async def refitter(messages, tools):
+    async def refitter(messages, tools, refusal):
+        yield "compacting"
+        # Relayed at once, not after the summary that would be written here.
+        assert seen == ["compacting"]
         # The fitter only knows the request's (larger) window, so its reply cap is too generous.
         yield (messages[-2:], 50_000, "")
 
@@ -1754,8 +1758,8 @@ def test_an_overflow_retry_still_gets_the_room_its_refit_prompt_leaves():
     )
 
     async def run(messages):
-        async for _ in transport._stream_provider(messages, None, None):
-            pass
+        async for line in transport._stream_provider(messages, None, None):
+            seen.append(line)
 
     asyncio.run(run([{"role": "user", "content": "a"}] * 5))
     assert sent == [5_000, 8_000]

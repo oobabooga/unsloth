@@ -36320,6 +36320,7 @@ async def _proxy_to_external_provider(
         force = None,
         auto = None,
         plan = None,
+        refusal = None,
     ):
         """Yields a progress line when a summary has to be written first, then
         ``(messages, max_tokens, truncation_line)``."""
@@ -36343,7 +36344,7 @@ async def _proxy_to_external_provider(
             for threshold in _overflow_retry_thresholds(
                 refused_tokens,
                 _effective_max_tokens(unbounded),
-                cloud_compaction.refused_overflow_counts(),
+                cloud_compaction.refused_overflow_counts(refusal),
             ):
                 bound = {"compaction_threshold": threshold}
                 _evicting_payload = unbounded.model_copy(update = bound)
@@ -36431,12 +36432,12 @@ async def _proxy_to_external_provider(
         async for step in _external_fit_steps(messages, None):
             yield step
 
-    async def _external_overflow_refit(messages, tools = _external_fit_tools):
+    async def _external_overflow_refit(messages, tools, refusal):
         """The provider refused the prompt as too long: summarise everything before the newest
         turn. ``(None, None, None)`` when the refit is no smaller, so the refusal stands."""
         nonlocal _external_truncation
         earlier, _external_truncation = _external_truncation, None
-        async for step in _external_fit_steps(messages, tools, force = "overflow"):
+        async for step in _external_fit_steps(messages, tools, force = "overflow", refusal = refusal):
             if isinstance(step, str):
                 yield step
                 continue
@@ -36668,6 +36669,8 @@ async def _proxy_to_external_provider(
                 )
 
             def _send_plain(messages, **overrides):
+                if _reply_room is not None:
+                    overrides["max_tokens"] = _reply_room(messages)
                 continuing = _continue_final_message(payload)
                 thought_closers = ()
                 if (
@@ -36723,33 +36726,18 @@ async def _proxy_to_external_provider(
                     _sent_messages, overrides["max_tokens"], truncation_line = fit
                     if truncation_line:
                         yield truncation_line
-                if _reply_room is not None:
-                    overrides["max_tokens"] = _reply_room(_sent_messages)
                 async for line in _send_plain(_sent_messages, **overrides):
                     yield line
 
-            async def _recover_plain():
-                fit = None
-                async for step in _external_overflow_refit(_unfitted_messages):
-                    if not isinstance(step, str):
-                        fit = step
-                if fit is None or fit[0] is None:
-                    return None
-                refit_messages, max_tokens, truncation_line = fit
-                if _reply_room is not None:
-                    max_tokens = _reply_room(refit_messages)
-
-                async def _resend():
-                    if truncation_line:
-                        yield truncation_line
-                    async for line in _send_plain(refit_messages, max_tokens = max_tokens):
-                        yield line
-
-                return _resend
-
             if _overflow_recovery and not _non_stream_custom_responses:
                 from core.inference import cloud_compaction
-                gen = cloud_compaction.stream_with_overflow_retry(_plain_turn, _recover_plain)
+                gen = cloud_compaction.stream_with_overflow_retry(
+                    _plain_turn,
+                    lambda refusal: _external_overflow_refit(
+                        _unfitted_messages, _external_fit_tools, refusal
+                    ),
+                    lambda messages, max_tokens: _send_plain(messages, max_tokens = max_tokens),
+                )
             else:
                 gen = _plain_turn()
         # Stops FastFlowLM for a waiting swap; a durable run has no client disconnect, so this is its only Stop.
