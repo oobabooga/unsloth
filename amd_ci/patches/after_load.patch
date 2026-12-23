@@ -1,17 +1,16 @@
 diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
-index fa0f7aa41c..2576a2fae4 100644
+index 67c7880365..bceab0d281 100644
 --- a/studio/backend/core/inference/diffusion.py
 +++ b/studio/backend/core/inference/diffusion.py
-@@ -696,6 +696,8 @@ from .diffusion_transformer_quant import (
+@@ -705,6 +705,7 @@ from .diffusion_transformer_quant import (
      rdna_w8a8_host_quant_device,
      cuda_w8a8_host_quant_device,
      fp16_card_w8a8_host_quant_device,
-+    fp16_deferred_compile_reason,
 +    rdna_compiles_after_load,
      turing_auto_int8_reason,
+     turing_int8_auto_eager_reason,
      native_offload_host,
-     native_quant_host,
-@@ -1749,6 +1751,19 @@ def _is_source_sized(workflow: str, family: Any = None) -> bool:
+@@ -1759,6 +1760,19 @@ def _is_source_sized(workflow: str, family: Any = None) -> bool:
      return workflow in ("img2img", "inpaint", "upscale")
  
  
@@ -31,104 +30,44 @@ index fa0f7aa41c..2576a2fae4 100644
  def _release_prefix_kv(pipe: Any) -> None:
      """Drop the denoiser's prefix KV caches (and a CFG-parallel replica's copies) before VAE decode."""
      try:
-@@ -2348,6 +2363,11 @@ class _LoadState:
+@@ -2361,6 +2375,9 @@ class _LoadState:
      speed_deferred: bool = False
      # That deferred engagement compiled the denoiser: LoRAs are off until a reload, which defers again.
      speed_auto_compiled: bool = False
-+    # What runs after the load, before any image (``after_load_pass``): "deferred" = that profile and its compile,
-+    # "ready" = the first compile of a load whose first image compiles anyway. None: nothing.
++    # What runs after the load, before any image (``after_load_pass``): "compile" = the compile that the first image
++    # would do, "warm" = one step of an image, for the one-time work of a load that does not compile. None: nothing.
 +    after_load: Optional[str] = None
-+    # Block inputs recorded from this load's eager renders for that compile (diffusion_bg_compile.BlockCompile).
-+    block_recorder: Any = None
      # Auto static skip plan for that deferred `default` tier, installed when it engages.
      deferred_static_plan: Optional[dict] = None
      # Successful generations on this load; drives the deferred engagement above.
-@@ -2574,6 +2594,8 @@ class _GenState:
+@@ -2588,6 +2605,8 @@ class _GenState:
      phase: str = "encode"
      preview: Optional[str] = None
      preview_seq: int = 0
-+    # The recording render of a fresh load (``after_load_pass``): nobody asked for it, so nobody sees it.
++    # The render after a fresh load (``after_load_pass``): nobody asked for it, so nobody sees it.
 +    quiet: bool = False
  
  
  def _estimate_eta(total_steps: int, step: int, first_step_at: float, now: float) -> Optional[float]:
-@@ -5535,7 +5557,10 @@ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> A
-         return None
-     pipe = getattr(state, "pipe", None)
-     model_offload = getattr(state, "offload_policy", OFFLOAD_NONE) == OFFLOAD_MODEL
--    resident = getattr(state, "offload_policy", OFFLOAD_NONE) == OFFLOAD_NONE
-+    # a streamed denoiser's compile runs on a block of its own: nothing a render moves belongs to it
-+    private = bool(getattr(bg, "private", False))
-+    resident = private or getattr(state, "offload_policy", OFFLOAD_NONE) == OFFLOAD_NONE
-+    model_offload = model_offload and not private
-     # A whole-module compile stops only by a freeze, which needs a resident denoiser.
-     stoppable = getattr(bg, "stoppable", None)
-     if (
-@@ -5545,8 +5570,21 @@ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> A
-         and not getattr(pipe, "_unsloth_loras", ())
-     ):
-         if getattr(bg, "idle", False):
-+            warm = bool(getattr(getattr(state, "compile_cache_ctx", None), "hit", False))
-+            if bg.starved(warm):
-+                # never beside a render: both threads switch torch's process-wide SDPA backend flags
-+                logger.info(
-+                    "diffusion.bg_compile: %.0f s of back-to-back renders left the background compile no idle time; "
-+                    "this render waits for it once",
-+                    bg.held_s,
-+                )
-+                waited = bg.finish(cancel)
-+                logger.info(
-+                    "diffusion.bg_compile: render waited %.1f s for the background compile", waited
-+                )
-+                return None
-             # Freeze only a resident denoiser: its eager forward moves no weight
--            freeze = getattr(state, "offload_policy", OFFLOAD_NONE) == OFFLOAD_NONE
-+            freeze = resident
-             waited, paused = bg.pause(cancel, budget_s = 0.0, freeze = freeze)
-             if paused:
-                 logger.info(
-@@ -5615,11 +5653,14 @@ def _bg_compile_module(
-     target: Any,
- ) -> Any:
-     """The denoiser whose compile may run in the background (``diffusion_bg_compile.select_module``), or None."""
-+    from .diffusion_native_quant import is_native_quantised
-     return bg_compile.select_module(
-         pipe,
-         speed_optims = speed_optims,
-         default_tier = speed_mode == SPEED_DEFAULT,
--        quantized = transformer_quant is not None,
-+        # Studio's own int8 / fp8 Linears render eagerly and compile like plain ones; torchao's do not
-+        quantized = transformer_quant is not None
-+        and not is_native_quantised(getattr(pipe, "transformer", None)),
-         gguf = bool(gguf_transformer),
-         step_cache = bool(transformer_cache) or bool(cache_auto),
-         device = getattr(target, "device", None),
-@@ -5716,6 +5757,24 @@ def _image_cast_candidates(
+@@ -5752,6 +5771,17 @@ def _image_cast_candidates(
          return []
  
  
 +def _after_load_mode(
-+    fp16_deferred: Optional[str],
-+    target: Any,
-+    engaged: Optional[str],
-+    *,
-+    compiled: bool,
-+    resident: bool,
-+    background: bool,
++    target: Any, engaged: Optional[str], *, compiled: bool, resident: bool, background: bool
 +) -> Optional[str]:
-+    """``_LoadState.after_load``: the profile an fp16-only card defers, or the compile a Strix Halo int8 load would
-+    otherwise do inside its first image. None: the images compile as they did."""
-+    if fp16_deferred is not None:
-+        return "deferred"
-+    if compiled and resident and not background and rdna_compiles_after_load(target, engaged):
-+        return "ready"
++    """``_LoadState.after_load``: which loads get an idle render, and for what. The render itself (``after_load_pass``)
++    knows no card or model. "compile": Strix Halo int8, which otherwise compiles inside its first image."""
++    # with the background compile switched off nothing compiles outside an image
++    if compiled and resident and not background and bg_compile.enabled():
++        return "compile" if rdna_compiles_after_load(target, engaged) else None
 +    return None
 +
 +
  def _rdna_w8a8_quantise_planned(fam: Any, kwargs: dict, target_fn: Callable[[], Any]) -> bool:
      """A pipeline load that will build its denoiser as ROCm RDNA W8A8 from the dense shards: an explicit int8 pick with
      a measured ``rdna_explicit_w8a8`` row, or AUTO with an ``rdna_auto_w8a8`` row; resident (no forced offload) and a
-@@ -6469,11 +6528,13 @@ class DiffusionBackend:
+@@ -6605,11 +6635,13 @@ class DiffusionBackend:
      @contextmanager
      def _model_transition_slot(self):
          """Sets the owner flag under the cancel lock before the teardown fence drops, so a queued cancel sees the reservation or owner."""
@@ -142,7 +81,7 @@ index fa0f7aa41c..2576a2fae4 100644
              yield
          finally:
              with self._generation_cancel_lock:
-@@ -6736,7 +6797,11 @@ class DiffusionBackend:
+@@ -6872,7 +6904,11 @@ class DiffusionBackend:
                          force = bool(stance())
                      except Exception:  # noqa: BLE001 - unknown: today's call
                          force = False
@@ -155,55 +94,11 @@ index fa0f7aa41c..2576a2fae4 100644
                      yield
              finally:
                  with self._generation_cancel_lock:
-@@ -15230,6 +15295,18 @@ class DiffusionBackend:
-                         and compile_eligible(target, is_gguf = False, family = fam, probe = False)
-                         and not fp16_compile_explicit_only(target)
-                     )
-+                    # The same on an fp16-only card, for the int8 models measured to earn the compile back there.
-+                    fp16_deferred = (
-+                        fp16_deferred_compile_reason(
-+                            target, fam.name, base, transformer_quant_engaged
-+                        )
-+                        if speed_mode is None
-+                        and effective_speed == SPEED_OFF
-+                        and not comfy_compile
-+                        and compile_eligible(target, is_gguf = False, family = fam, probe = False)
-+                        else None
-+                    )
-+                    speed_deferred = speed_deferred or fp16_deferred is not None
-                     # Unset speed that will never compile on ROCm: `eager` keeps TunableOp / MIOpen db / weight pitch.
-                     promoted = unset_speed_on_rocm(
-                         speed_mode,
-@@ -15260,7 +15337,10 @@ class DiffusionBackend:
-                         target = target,
-                         requested = attention_backend,
-                         speed_active = int8_attention_speed_active(
--                            speed_mode, effective_speed, speed_deferred
-+                            # an int8 load races its attention at the unset speed, deferred compile or not
-+                            speed_mode,
-+                            effective_speed,
-+                            speed_deferred and fp16_deferred is None,
-                         ),
-                         # granted by the unset-speed rule alone: only SPEED_UNSET_DITS race
-                         speed_unset_only = effective_speed == SPEED_OFF,
-@@ -16006,6 +16086,11 @@ class DiffusionBackend:
-                                 and normalize_speed_mode(speed_mode) in (None, SPEED_OFF)
-                                 else "auto: exact eager for the first two images; "
-                                 "the compile profile engages on the 3rd"
-+                                + (
-+                                    f"; compiled right after the load while Studio is idle ({fp16_deferred})"
-+                                    if fp16_deferred
-+                                    else ""
-+                                )
-                                 if speed_deferred
-                                 else f"auto: {compile_first_reason}"
-                                 if compile_first_reason is not None
-@@ -16234,6 +16319,14 @@ class DiffusionBackend:
+@@ -16444,6 +16480,13 @@ class DiffusionBackend:
                          cache_threshold = transformer_cache_threshold,
                          eager_patched = eager_patched,
                          speed_deferred = speed_deferred,
 +                        after_load = _after_load_mode(
-+                            fp16_deferred,
 +                            target,
 +                            transformer_quant_engaged,
 +                            compiled = bool(speed_applied.get("compiled")),
@@ -213,7 +108,7 @@ index fa0f7aa41c..2576a2fae4 100644
                          deferred_static_plan = deferred_static_plan,
                          compile_cache_ctx = compile_ctx,
                          bg_compile = load_bg_compile,
-@@ -16346,6 +16439,7 @@ class DiffusionBackend:
+@@ -16556,6 +16599,7 @@ class DiffusionBackend:
          diffusion_gc_settle.arm_after_load(logger)
          if self._state is not None:
              batch_idle_race.arm(self, self._state, logger)
@@ -221,37 +116,7 @@ index fa0f7aa41c..2576a2fae4 100644
          # after the pins: their pageable sources are freed by now
          trim_host_heap_after_load(logger)
          return self.status()
-@@ -19785,16 +19879,24 @@ class DiffusionBackend:
-             cache_auto = state.cache_auto,
-             target = target,
-         )
-+        recorded = getattr(state, "block_recorder", None)
-+        object.__setattr__(state, "block_recorder", None)
-         if bg_module is not None:
-+            seed_dir = getattr(state.compile_cache_ctx, "dir", None)
-+            armed = None
-+            if _denoiser_hooked(state.pipe):
-+                armed = bg_compile.arm_streamed(
-+                    bg_module, logger = logger, seed_dir = seed_dir, recorded = recorded
-+                )
-+            elif recorded is not None:
-+                recorded.close()
-             object.__setattr__(
-                 state,
-                 "bg_compile",
--                bg_compile.arm(
--                    bg_module,
--                    logger = logger,
--                    seed_dir = getattr(state.compile_cache_ctx, "dir", None),
--                ),
-+                armed or bg_compile.arm(bg_module, logger = logger, seed_dir = seed_dir),
-             )
-+        elif recorded is not None:
-+            recorded.close()
-         logger.info(
-             "diffusion.speed: deferred profile engaged on generation 3 (optims=%s, attention=%s%s)",
-             ",".join(state.speed_optims) or "none",
-@@ -19959,7 +20061,7 @@ class DiffusionBackend:
+@@ -20208,7 +20252,7 @@ class DiffusionBackend:
                          raise DiffusionModelReplacedError(expected_load or loaded_id, loaded_id)
                      require_pinned_checkpoint(loaded_id, getattr(state, "gguf_filename", None))
                      # Publish active step-0 state before slow setup, so a reload's mount probe does not read idle.
@@ -260,7 +125,7 @@ index fa0f7aa41c..2576a2fae4 100644
                      begin_attention_run(state)
              except BaseException:
                  if paused_bg is not None:
-@@ -20942,7 +21044,10 @@ class DiffusionBackend:
+@@ -21200,7 +21244,10 @@ class DiffusionBackend:
                      if _hires_pass is not None and _hires_pass.refine
                      else steps
                  )
@@ -272,7 +137,7 @@ index fa0f7aa41c..2576a2fae4 100644
                  # A single-image render's step time sizes the idle batch race's budget (diffusion_batch_idle_race).
                  note_rows = (
                      stance_rows
-@@ -21090,6 +21195,7 @@ class DiffusionBackend:
+@@ -21348,6 +21395,7 @@ class DiffusionBackend:
                              # A diffusers interrupt still decodes the race's batch while the request waits.
                              raise batch_idle_race.Preempted()
                          pipe._interrupt = True
@@ -280,7 +145,7 @@ index fa0f7aa41c..2576a2fae4 100644
                      cross_forward_step(pipe, step_index)
                      # Last denoise step issued: the prefix KV cache (Qwen-Image-2.1) is dead weight through decode.
                      num_steps = getattr(pipe, "_num_timesteps", None)
-@@ -21738,6 +21844,9 @@ class DiffusionBackend:
+@@ -21998,6 +22046,9 @@ class DiffusionBackend:
                          )
                  if restore_vae is not None:
                      restore_vae()
@@ -290,102 +155,46 @@ index fa0f7aa41c..2576a2fae4 100644
                  end_cfg_render(getattr(state, "pipe", None))
                  end_cfg_batch_render(getattr(state, "pipe", None))
                  from .diffusion_krea2_text_cache import end_render as end_krea2_text_render
-@@ -22305,6 +22414,155 @@ class DiffusionBackend:
+@@ -22601,6 +22652,90 @@ class DiffusionBackend:
              "key": key,
          }
  
 +    def _arm_after_load(self, state: Any) -> None:
-+        """The compile of a qualifying load starts while its user still types (``diffusion_bg_compile.after_load``)."""
++        """The one-time work of a qualifying load starts while its user still types (``diffusion_bg_compile.after_load``)."""
 +        if getattr(state, "after_load", None) is None:
 +            return
 +        try:
-+            from .diffusion_tp2 import is_installed
-+
-+            if state.after_load == "deferred" and is_installed(
-+                getattr(state.pipe, "transformer", None)
-+            ):
-+                # split over two cards it compiles inside an image: that stays the third one's
-+                object.__setattr__(state, "after_load", None)
-+                return
-+            if state.after_load == "deferred" and _denoiser_hooked(state.pipe):
-+                object.__setattr__(
-+                    state,
-+                    "block_recorder",
-+                    bg_compile.recorder(getattr(state.pipe, "transformer", None), logger),
-+                )
 +            bg_compile.after_load(self, state, logger)
-+        except Exception as exc:  # noqa: BLE001 - the images compile as they did
-+            logger.warning("diffusion.bg_compile: no compile after the load: %s", exc)
++        except Exception as exc:  # noqa: BLE001 - the first image does it, as before
++            logger.warning("diffusion.bg_compile: nothing runs after the load: %s", exc)
 +
 +    def after_load_ready(self, state: Any) -> Optional[bool]:
 +        """Whether ``after_load_pass`` may start now; None: this load is gone, or its images already did the work."""
-+        if self._state is not state:
-+            return None
-+        if state.after_load == "deferred" and not state.speed_deferred:
-+            return None
-+        if state.after_load == "ready" and state.generation_count:
++        if self._state is not state or state.generation_count:
 +            return None
 +        if self._generate_lock.locked() or self._loading is not None or self._teardown_waiters:
 +            return False
-+        # a timed kernel check beside a compile would measure the compile
++        # a timed kernel check beside a render would measure the render
 +        if int8_defer.pending() or int8_defer.held() or int8_defer.status().get("running"):
 +            return False
 +        return not diffusion_gc_settle.work_in_flight()
 +
 +    def after_load_pass(self, state: Any) -> bool:
-+        """The idle work of a fresh load; False: a request came first, try again in a later idle spell.
++        """The start of the default image on a fresh load, then stopped; nothing of it is counted, cached, shown or kept.
++        False: a request came first, try again in a later idle spell.
 +
-+        Two eager steps of the default image are enough to see every input layout of the denoiser; nothing of them is
-+        counted, cached, shown or kept. Then the deferred profile engages and its compile starts in the background."""
-+        recorder = getattr(state, "block_recorder", None)
-+        ready = state.after_load == "ready"
-+        t0 = time.perf_counter()
-+        if ready or recorder is None or not recorder.samples:
-+            if not self._after_load_render(state):
-+                return False
-+        if ready:
-+            logger.info(
-+                "diffusion.bg_compile: the first image's compile ran after the load (%.1f s)",
-+                time.perf_counter() - t0,
-+            )
-+            return True
-+        t1 = time.perf_counter()
-+        with batch_idle_race.idle_render() as stopped:
-+            if stopped is None:
-+                return False
-+            with self._generation_slot(threading.Event()):
-+                if self._state is not state or stopped():
-+                    return False
-+                if not state.speed_deferred or getattr(state.pipe, "_unsloth_loras", ()):
-+                    return True
-+                self._engage_deferred_speed(state)
-+                bg = state.bg_compile
-+        if bg is not None:
-+            bg.kick()
-+        logger.info(
-+            "diffusion.bg_compile: the compile starts after the load, before the first image (inputs recorded in "
-+            "%.1f s, profile engaged in %.1f s)",
-+            t1 - t0,
-+            time.perf_counter() - t1,
-+        )
-+        return True
-+
-+    def _after_load_render(self, state: Any) -> bool:
-+        """The default image up to the first denoiser call that brings nothing new, then stopped. False: a request
-+        stopped it before.
-+
-+        A denoiser that compiles in this very render runs two steps. A request stops it between two blocks: what
-+        was compiled until then is kept, so its image does not compile it again."""
++        One step does all one-time work of a model that does not compile, a compile needs two. A request stops it
++        between two blocks: what was compiled until then is kept, so its image does not compile it again."""
 +        from .diffusion_batch_race import RACE_PROMPTS
 +        from .diffusion_block_graph import repeated_blocks
 +
 +        transformer = getattr(state.pipe, "transformer", None)
 +        if transformer is None:
-+            return False
-+        ready = state.after_load == "ready"
-+        left = [2] if ready else None
-+        seen: set = set()
-+        complete = [False]
++            return True
++        compiles = state.after_load == "compile"
++        left = [2 if compiles else 1]
++        complete = False
++        t0 = time.perf_counter()
 +        with batch_idle_race.idle_render(left) as stopped:
 +            if stopped is None:
 +                return False
@@ -395,24 +204,11 @@ index fa0f7aa41c..2576a2fae4 100644
 +                if batch_idle_race.racing() and stopped():
 +                    raise batch_idle_race.Preempted()
 +
-+            def watch(_module: Any, args: tuple, kwargs: dict) -> None:
-+                if not batch_idle_race.racing():
-+                    return
-+                key = cuda_graph.graph_key((args, kwargs))
-+                if key in seen:
-+                    complete[0] = True
-+                    raise batch_idle_race.Preempted()
-+                seen.add(key)
-+
 +            blocks = repeated_blocks(transformer) or [transformer]
-+            if ready:
++            if compiles:
 +                # a hook inside a compiled denoiser would change its graph
 +                blocks = [m for m in blocks if getattr(m, "_compiled_call_impl", None) is not None]
 +            restore = bg_compile.stop_between([*blocks, *_encoder_layers(state.pipe)], halt)
-+            watching = None
-+            if not ready:
-+                watched = bg_compile.streamed_block(transformer) or transformer
-+                watching = watched.register_forward_pre_hook(watch, with_kwargs = True)
 +            steps, guidance = self._idle_race_defaults(state)
 +            try:
 +                with prompt_cache.fresh_encodes():
@@ -430,23 +226,27 @@ index fa0f7aa41c..2576a2fae4 100644
 +                        or None,
 +                        live_preview = False,
 +                    )
-+                complete[0] = True  # a model of one or two steps ran to its end
++                complete = True  # a model of one or two steps ran to its end
 +            except Exception as exc:  # noqa: BLE001 - stopped on purpose, or this load cannot be prepared
-+                complete[0] = complete[0] or bool(left and left[0] <= 0)
-+                if not complete[0] and not stopped():
++                complete = left[0] <= 0
++                if not complete and not stopped():
 +                    raise RuntimeError(
-+                        f"the recording pass failed: {type(exc).__name__}: {exc}"
++                        f"the pass after the load failed: {type(exc).__name__}: {exc}"
 +                    ) from exc
 +            finally:
 +                restore()
-+                if watching is not None:
-+                    watching.remove()
-+        return complete[0]
++        if complete:
++            logger.info(
++                "diffusion.bg_compile: the first image's %s ran after the load (%.1f s)",
++                "compile" if compiles else "one-time work",
++                time.perf_counter() - t0,
++            )
++        return complete
 +
      def idle_batch_race_release(self) -> bool:
          """Hand the stopped idle race's cached CUDA blocks back; False while a graph capture holds the lock."""
          from .diffusion_cuda_graph import hold_off_capture
-@@ -22383,7 +22641,7 @@ class DiffusionBackend:
+@@ -22679,7 +22814,7 @@ class DiffusionBackend:
      def generate_progress(self) -> dict[str, Any]:
          """Live per-step progress for an in-flight generation (lock-free read)."""
          gen = self._gen
@@ -455,7 +255,7 @@ index fa0f7aa41c..2576a2fae4 100644
              pool = getattr(self, "_card_replica_pool", None)
              return {
                  # A render on a card replica (or waiting in its line) has no step feed here but still runs.
-@@ -22412,7 +22670,16 @@ class DiffusionBackend:
+@@ -22708,7 +22843,16 @@ class DiffusionBackend:
              # Stop ends this account's running generation and its batched requests; plain queued requests keep their place.
              active = self._active_generate_cancel
              hit = False
@@ -473,7 +273,7 @@ index fa0f7aa41c..2576a2fae4 100644
                  expected_account is None
                  or self._active_generate_account in (None, expected_account)
              ):
-@@ -22500,6 +22767,7 @@ class DiffusionBackend:
+@@ -22796,6 +22940,7 @@ class DiffusionBackend:
                          (
                              self._active_generate_cancel is not None
                              and self._active_generate_account != expected_account
@@ -481,15 +281,6 @@ index fa0f7aa41c..2576a2fae4 100644
                          )
                          # Another account's request riding the running batch.
                          or foreign_slot_holders("diffusion", expected_account)
-@@ -22609,6 +22877,8 @@ class DiffusionBackend:
-         # A pinner still copying would hold its host copies past release_pinned_host_memory().
-         stop_background_pins(getattr(state, "pipe", None))
-         # An in-flight background compile still runs the denoiser the teardown below frees.
-+        if getattr(state, "block_recorder", None) is not None:
-+            state.block_recorder.close()
-         if state.bg_compile is not None:
-             try:
-                 state.bg_compile.close()
 diff --git a/studio/backend/core/inference/diffusion_batch_idle_race.py b/studio/backend/core/inference/diffusion_batch_idle_race.py
 index 2b89f40363..c68bc1a8d7 100644
 --- a/studio/backend/core/inference/diffusion_batch_idle_race.py
@@ -580,7 +371,7 @@ index 2b89f40363..c68bc1a8d7 100644
      with _COND:
          _RENDERS.discard(cancel)
 diff --git a/studio/backend/core/inference/diffusion_bg_compile.py b/studio/backend/core/inference/diffusion_bg_compile.py
-index 670f4080f7..1d7557eff5 100644
+index e3032358e3..6678687d24 100644
 --- a/studio/backend/core/inference/diffusion_bg_compile.py
 +++ b/studio/backend/core/inference/diffusion_bg_compile.py
 @@ -9,6 +9,7 @@ from __future__ import annotations
@@ -591,315 +382,10 @@ index 670f4080f7..1d7557eff5 100644
  import hashlib
  import json
  import os
-@@ -297,6 +298,26 @@ def idle_grace_seconds() -> float:
-     return max(0.0, min(_IDLE_GRACE_MAX_S, value))
- 
- 
-+STARVED_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_STARVED_S"
-+# Limit ~ compile seconds / saved share of a render: denoiser 8-16 s (4-7 s warm) for 21-26%, SDXL per block 74-136 s.
-+_STARVED_S = 40.0
-+_STARVED_WARM_S = 25.0
-+_STARVED_BLOCKS_S = 1000.0
-+
-+
-+def starved_limit_seconds(per_block: bool = False, warm: bool = False) -> float:
-+    raw = (os.environ.get(STARVED_ENV) or "").strip()
-+    try:
-+        value = float(raw) if raw else None
-+    except ValueError:
-+        value = None
-+    if value is None or value != value:
-+        if per_block:
-+            return _STARVED_BLOCKS_S
-+        return _STARVED_WARM_S if warm else _STARVED_S
-+    return value if value > 0 else float("inf")
-+
-+
- # Mid-trace freeze via sys.monitoring PY_START (3.12+): park only the compile thread, only inside torch's compile,
- # never with a lock-taking module frame (or a Studio frame inside a lock block) on its stack.
- _FREEZE_TOOL_IDS = (4, 3)
-@@ -1158,6 +1179,10 @@ def _flatten_sample(
-         return ("d", [(k, _flatten_sample(v, out, depth, budget)) for k, v in obj.items()])
-     if isinstance(obj, (int, float, bool, str, bytes)) or obj is None:
-         return ("v", obj)
-+    if isinstance(obj, slice) and all(
-+        v is None or isinstance(v, int) for v in (obj.start, obj.stop, obj.step)
-+    ):
-+        return ("v", obj)  # Qwen-Image-2.1's blocks get the rows of the prefix to keep as one
-     state = _plain_state(obj) if _objects_enabled() and depth < _OBJECT_DEPTH else None
-     if state is None:
-         raise TypeError(f"cannot make a static buffer for a {type(obj).__name__} in the call tree")
-@@ -1301,6 +1326,10 @@ class BackgroundCompile:
-         self.idle = idle_only_enabled()
-         self._idle_grace_s = idle_grace_seconds()
-         self._release_at = 0.0
-+        self.held_s = 0.0
-+        self._held_from: Optional[float] = None
-+        # A render starting later than this left the compile idle time: not back to back.
-+        self._gap_at = float("inf")
-         self._tid: Optional[int] = None
-         self._freeze_ok = False
-         self._frozen = False
-@@ -1385,6 +1414,9 @@ class BackgroundCompile:
-                 self._freezes_at_pause = self.freezes
-                 self._refusals = {}
-                 self._pause_t0 = t0
-+                if t0 >= self._gap_at:
-+                    self.held_s = 0.0
-+                self._held_from = t0 if self._parked else None
-                 self._stopped_after = None
-                 if self._freeze_ok and not self._parked:
-                     _FREEZE_TARGET[0] = self
-@@ -1415,8 +1447,9 @@ class BackgroundCompile:
-             if not self._pause_depth:
-                 self._release_epoch += 1
-                 if self.idle:
-+                    self._count_held(time.perf_counter())
-                     self._frame_memo = {}
--                    self._release_at = time.perf_counter() + self._idle_grace_s
-+                    self._release_at = self._gap_at = time.perf_counter() + self._idle_grace_s
-                     if (
-                         self._freeze_ok
-                         and self.freezes == self._freezes_at_pause
-@@ -1447,6 +1480,29 @@ class BackgroundCompile:
-                     self._parked = False
-             self._cv.notify_all()
- 
-+    def starved(self, warm: bool = False) -> bool:
-+        if not self.idle or self.held_s < starved_limit_seconds(self.yields(), warm):
-+            return False
-+        # Under a held pause or stance the compile cannot run: waiting for it could hang.
-+        return (
-+            time.perf_counter() < self._gap_at and not self._pause_depth and not _stance_mark()[1]
-+        )
-+
-+    def finish(self, cancel: Any = None) -> float:
-+        with self._cv:
-+            if not self._pause_depth:
-+                self._release_at = 0.0
-+            self._cv.notify_all()
-+        waited = self.wait(cancel)
-+        # A cancelled wait is no idle time: the next back-to-back render waits for the rest.
-+        self._gap_at = time.perf_counter() + self._idle_grace_s
-+        return waited
-+
-+    def _count_held(self, now: float) -> None:
-+        if self._held_from is not None:
-+            self.held_s += now - self._held_from
-+            self._held_from = None
-+
-     def _log_unfrozen(self) -> None:
-         if self.logger is None:
-             return
-@@ -1528,6 +1584,8 @@ class BackgroundCompile:
-                 _FROZEN_JOB[0] = self
-                 self._disarm_freeze()
-             self._parked = True
-+            if self._pause_depth and self._held_from is None:
-+                self._held_from = now
-             if self._pause_depth and self._stopped_after is None:
-                 self._stopped_after = now - self._pause_t0
-                 self._stopped_how = "frozen" if frozen else "block boundary"
-@@ -1549,6 +1607,7 @@ class BackgroundCompile:
-                 if not frozen:
-                     self._thaw = False
-                 end = time.perf_counter()
-+                self._count_held(end)  # a thaw or close under a held pause
-                 self.paused_s += end - now
-                 self._last_yield = end
- 
-@@ -1789,8 +1848,7 @@ class BackgroundCompile:
-                     if device is not None:
-                         torch.cuda.set_device(device)
-                     args, kwargs = _rebuild(spec, clones)
--                    # Past the gate: a frame of this module on the stack refuses every freeze.
--                    call = self._gate[1] if self._gate is not None else self.module
-+                    call = self._target(device)
-                     # Inline (the freeze refuses helper frames): a held stance runs eager; wait it out and redo any overlapped call.
-                     for _attempt in range(_STANCE_RETRIES):
-                         self._wait_out_stance()
-@@ -1854,6 +1912,10 @@ class BackgroundCompile:
-                 self._disarm_freeze()
-                 self._cv.notify_all()
- 
-+    def _target(self, device: Any) -> Callable:
-+        """What a sample is replayed on. Past the gate: a frame of this module on the stack refuses every freeze."""
-+        return self._gate[1] if self._gate is not None else self.module
-+
-     def _wait_out_stance(self) -> None:
-         """Parked (a render's pause returns at once) while a stance or a pause is held."""
-         if not _stance_mark()[1]:
-@@ -1919,6 +1981,7 @@ class BackgroundCompile:
-             "paused_s": round(self.paused_s, 2),
-             "float_seeds": self.float_seeds,
-             "idle_only": self.idle,
-+            "held_s": round(self.held_s, 3),
-             "freezes": self.freezes,
-             "thaws": self.thaws,
-             "pause_wait_s": round(self.pause_wait_s, 3),
-@@ -1926,6 +1989,286 @@ class BackgroundCompile:
+@@ -1990,6 +1991,134 @@ class BackgroundCompile:
          }
  
  
-+def _plain_clone(module: Any, device: Any) -> Any:
-+    """``module`` with its own weights on ``device`` and none of its hooks: same class, same plain attributes. Raises
-+    on a tensor subclass (its storage has several parts)."""
-+    import torch
-+
-+    memo: dict = {}
-+
-+    def like(source: dict, fn: Callable) -> dict:
-+        # the same container type: dynamo guards on it, so another one would compile the real blocks again
-+        return type(source)((k, None if v is None else fn(v)) for k, v in source.items())
-+
-+    def tensor(t: Any) -> Any:
-+        if type(t) not in (torch.Tensor, torch.nn.Parameter):
-+            raise TypeError(f"{type(t).__name__} weights")
-+        with torch.inference_mode(False), torch.no_grad():
-+            out = t.detach().to(device = device, copy = True)
-+        return torch.nn.Parameter(out, t.requires_grad) if type(t) is torch.nn.Parameter else out
-+
-+    def clone(m: Any) -> Any:
-+        if id(m) in memo:
-+            return memo[id(m)]
-+        new = memo[id(m)] = m.__class__.__new__(m.__class__)
-+        state = dict(m.__dict__)
-+        for name in ("forward", "_diffusers_hook", "_hf_hook", "_unsloth_below_hook_ref"):
-+            state.pop(name, None)
-+        for name, value in list(state.items()):
-+            if name.endswith("_hooks") or name.endswith("_hooks_with_kwargs"):
-+                state[name] = type(value)() if isinstance(value, dict) else value
-+        # Every other plain attribute stays the same object on purpose: dynamo may guard on its identity, and a graph
-+        # guarded on something only the copy owns would die with the copy. The int8 layers' own note is not guarded.
-+        if "_fused_served" in state:
-+            state["_fused_served"] = set(state["_fused_served"])
-+        state["_compiled_call_impl"] = None
-+        state["_parameters"] = like(m._parameters, tensor)
-+        state["_buffers"] = like(m._buffers, tensor)
-+        state["_modules"] = like(m._modules, clone)
-+        new.__dict__.update(state)
-+        return new
-+
-+    out = clone(module)
-+    for new in memo.values():  # attributes that name a module of the tree (a processor's layer)
-+        for name, value in new.__dict__.items():
-+            if isinstance(value, torch.nn.Module) and id(value) in memo:
-+                new.__dict__[name] = memo[id(value)]
-+    return out
-+
-+
-+def streamed_block(transformer: Any) -> Any:
-+    """The repeated block whose compiled graph serves every other one of a streamed denoiser that compiles below its
-+    offload hooks (``diffusion_block_graph.compile_below_offload_hooks``), or None. Not the first block: it may carry
-+    a wrapper of its own (``diffusion_block_restride``)."""
-+    try:
-+        from .diffusion_block_graph import repeated_blocks
-+
-+        blocks = repeated_blocks(transformer)
-+        if len(blocks) < 2 or len({type(b) for b in blocks}) != 1:
-+            return None
-+        return blocks[1]
-+    except Exception:  # noqa: BLE001
-+        return None
-+
-+
-+class BlockCompile(BackgroundCompile):
-+    """The compile of a streamed denoiser, on a private copy of one block that stays on the card meanwhile.
-+
-+    A replay of the whole denoiser moves its blocks through the offload hooks, so a render could neither stop it nor
-+    run beside it. The blocks share one graph per input layout: compiled once on the copy, dynamo's cache serves
-+    all of them, and the copy's weights are nobody else's."""
-+
-+    private = True
-+
-+    def __init__(self, transformer: Any, block: Any, **kwargs: Any) -> None:
-+        super().__init__(block, **kwargs)
-+        self.transformer = transformer
-+        self._call: Optional[Callable] = None
-+        # recording without a pending compile (before the profile engages): every eager call of the block counts
-+        self.open = False
-+
-+    def yields(self) -> bool:
-+        return False
-+
-+    def stoppable(self) -> bool:
-+        return self.idle and freeze_enabled()
-+
-+    def _install_gate(self) -> None:
-+        return None
-+
-+    def _record(self, module: Any, args: tuple, kwargs: dict) -> None:
-+        from .diffusion_block_graph import is_prefill
-+
-+        if is_prefill(kwargs):
-+            return None  # never runs compiled
-+        if not self.open or _NO_RECORD.get():
-+            return super()._record(module, args, kwargs)
-+        token = _FORCE_EAGER.set(True)
-+        try:
-+            return super()._record(module, args, kwargs)
-+        finally:
-+            _FORCE_EAGER.reset(token)
-+
-+    def _target(self, device: Any) -> Callable:
-+        if self._call is None:
-+            import torch
-+
-+            where = torch.device("cpu") if device is None else torch.device("cuda", device)
-+            copy = _plain_clone(self.module, where)
-+            settings = getattr(self.transformer, "_unsloth_regional_compile_kwargs", None)
-+            if not isinstance(settings, dict):
-+                raise RuntimeError("the denoiser has no per-block compile settings")
-+            live = type(copy).forward.__get__(copy, type(copy))
-+            self._call = torch.compile(live, **settings)
-+        return self._call
-+
-+    def _offload(self) -> None:
-+        self._call = None
-+
-+    def _seed_floats(self) -> Optional[tuple]:
-+        seeded, self.float_seeds = _seed_floats(self.transformer, self.seed_dir)
-+        return seeded
-+
-+    def close(self, timeout: Optional[float] = None) -> None:
-+        super().close(timeout)
-+        self._call = self.transformer = None
-+
-+
-+def recorder(transformer: Any, logger: Any = None) -> Optional[BlockCompile]:
-+    """A ``BlockCompile`` that records the inputs of ordinary eager renders, before the compile profile is engaged."""
-+    block = streamed_block(transformer) if enabled() else None
-+    if block is None:
-+        return None
-+    bg = BlockCompile(transformer, block, logger = logger)
-+    bg.open = True
-+    return bg if bg.install() else None
-+
-+
-+def arm_streamed(
-+    transformer: Any,
-+    *,
-+    logger: Any = None,
-+    seed_dir: Any = None,
-+    recorded: Optional[BlockCompile] = None,
-+) -> Optional[BlockCompile]:
-+    """The engaged profile's compile for a streamed denoiser: ``recorded`` goes on with the inputs it has. None when
-+    its blocks do not compile below their hooks."""
-+    block = streamed_block(transformer) if enabled() else None
-+    if block is None or getattr(block, "_unsloth_below_hook_ref", None) is None:
-+        if recorded is not None:
-+            recorded.close()
-+        return None
-+    bg = recorded
-+    if bg is None or bg.module is not block or bg.state != "recording":
-+        bg = BlockCompile(transformer, block, logger = logger)
-+        if not bg.install():
-+            return None
-+    bg.open = False
-+    bg.seed_dir = Path(seed_dir) if seed_dir else None
-+    return bg
-+
-+
 +def stop_between(modules: Any, halt: Callable[..., None]) -> Callable[[], None]:
 +    """Call ``halt()`` before each of ``modules`` runs; returns the restore. A compiled module gets it around its
 +    compiled call: a hook would become part of the graph, and the next image would compile everything again. After the
@@ -943,9 +429,9 @@ index 670f4080f7..1d7557eff5 100644
 +
 +
 +# For models whose LoRAs are baked in at load (int8). A dense model that used this would reload for its first LoRA and
-+# compile again a second later: give it another rule first.
++# do it all again a second later: give it another rule first.
 +AFTER_LOAD_ENV = "UNSLOTH_DIFFUSION_COMPILE_AFTER_LOAD"
-+# Idle time after the load before the recording pass: a request sent at once never meets it.
++# Idle time after the load before the pass: a request sent at once never meets it.
 +_AFTER_LOAD_IDLE_S = 1.0
 +_AFTER_LOAD_POLL_S = 0.25
 +_AFTER_LOAD_TRIES = 3
@@ -954,9 +440,16 @@ index 670f4080f7..1d7557eff5 100644
 +
 +
 +def wait_after_load_pass(timeout: float = 10.0) -> None:
-+    """Wait until a stopped pass has let go of its model: a teardown that collects before that frees nothing."""
-+    if _AFTER_LOAD_PASS.acquire(timeout = timeout):
-+        _AFTER_LOAD_PASS.release()
++    """Stop the pass and wait until it has let go of its model: a teardown that collects before that frees nothing.
++    Stopped again on every turn: a render that the pass starts now would wait for the slot the teardown holds."""
++    from . import diffusion_batch_idle_race as batch_idle_race
++
++    deadline = time.monotonic() + timeout
++    while not _AFTER_LOAD_PASS.acquire(timeout = 0.05):
++        if time.monotonic() >= deadline:
++            return
++        batch_idle_race.activity()
++    _AFTER_LOAD_PASS.release()
 +
 +
 +def after_load_enabled() -> bool:
@@ -969,12 +462,12 @@ index 670f4080f7..1d7557eff5 100644
 +    state: Any,
 +    logger: Any = None,
 +) -> Optional[threading.Thread]:
-+    """A model was loaded and the user is still typing: compile now what the images would compile later.
++    """A model was loaded and the user is still typing: do now what the first image would do once.
 +
 +    ``backend.after_load_ready(state)`` says True once Studio is idle, None when this load is gone or needs nothing
-+    more; ``backend.after_load_pass(state)`` then records, engages and starts the compile (or, for a denoiser that
-+    compiles on its first image anyway, runs that compile) and says whether it is done. Every request stops it."""
-+    if not after_load_enabled() or not enabled():
++    more; ``backend.after_load_pass(state)`` then runs the start of the default image and says whether it is done.
++    Every request stops it."""
++    if not after_load_enabled():
 +        return None
 +    ref = weakref.ref(state)
 +    del state
@@ -1005,7 +498,7 @@ index 670f4080f7..1d7557eff5 100644
 +                        done = True
 +                        if logger is not None:
 +                            logger.warning(
-+                                "diffusion.bg_compile: the compile after the load stopped: %s: %s",
++                                "diffusion.bg_compile: the pass after the load stopped: %s: %s",
 +                                type(exc).__name__,
 +                                exc,
 +                            )
@@ -1024,286 +517,11 @@ index 670f4080f7..1d7557eff5 100644
  def select_module(
      pipe: Any,
      *,
-diff --git a/studio/backend/core/inference/diffusion_block_graph.py b/studio/backend/core/inference/diffusion_block_graph.py
-index 9ff8dece17..f292e16aed 100644
---- a/studio/backend/core/inference/diffusion_block_graph.py
-+++ b/studio/backend/core/inference/diffusion_block_graph.py
-@@ -6,6 +6,8 @@ hooks stay eager; static inputs shared since replays never overlap"""
- 
- from __future__ import annotations
- 
-+import functools
-+import inspect
- import os
- import threading
- import traceback
-@@ -1732,6 +1734,40 @@ def compile_below_hooks_enabled() -> bool:
-     return (os.environ.get(COMPILE_BELOW_HOOKS_ENV) or "").strip().lower() not in _OFF
- 
- 
-+PREFILL_EAGER_ENV = "UNSLOTH_DIFFUSION_PREFILL_EAGER"
-+
-+
-+def is_prefill(kwargs: dict) -> bool:
-+    """The step that fills a prefix cache (Qwen-Image-2.1's first): it gets the prefix length as a slice, on which
-+    dynamo guards by value, so its graph would be compiled again for every prompt of another length."""
-+    if kwargs.get("kv_cache_mode") != "extract":
-+        return False
-+    return (os.environ.get(PREFILL_EAGER_ENV) or "").strip().lower() not in (
-+        "0",
-+        "false",
-+        "no",
-+        "off",
-+    )
-+
-+
-+def _prefill_eager(compiled: Any, live: Any) -> Any:
-+    """``compiled``, except that a prefill step (one step of a render) runs ``live``."""
-+
-+    try:
-+        if "kv_cache_mode" not in inspect.signature(live).parameters:
-+            return compiled
-+    except (TypeError, ValueError):
-+        return compiled
-+
-+    @functools.wraps(
-+        compiled
-+    )  # ``diffusion_cfg_batch`` finds a compiled call through ``__wrapped__``
-+    def call(*args: Any, **kwargs: Any) -> Any:
-+        return (live if is_prefill(kwargs) else compiled)(*args, **kwargs)
-+
-+    return call
-+
-+
- def compile_below_offload_hooks(transformer: Any, logger: Any = None) -> int:
-     """Compiles each block's own forward, keeping hooks eager; traced hooks recompile on every release."""
-     if not compile_below_hooks_enabled():
-@@ -1770,7 +1806,7 @@ def compile_below_offload_hooks(transformer: Any, logger: Any = None) -> int:
-         if callable(rewrap):
-             # A family adapter around the compiled call (LTX-2's STG flag) must wrap the moved compile too.
-             fn = rewrap(fn)
--        target.forward = fn
-+        target.forward = _prefill_eager(fn, live)
-         block._compiled_call_impl = None
-         block._unsloth_below_hook_ref = target
-         moved += 1
-diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
-index e92256e3e8..fdb9f5b00c 100644
---- a/studio/backend/core/inference/diffusion_families.py
-+++ b/studio/backend/core/inference/diffusion_families.py
-@@ -493,6 +493,10 @@ _FLUX3_KLEIN_TURING_AUTO_INT8 = (
-     "LPIPS 0.011 (4 prompts)"
- )
- # Turbo only: the undistilled Qwen-Image-2.1 stays fp16 (r29 T4 re-gate kept it out on a 0.01 paired LPIPS line).
-+_QWENIMAGE21_FP16_DEFERRED_COMPILE = (
-+    "T4 int8, one card: 76.7 -> 64.7 s/image compiled (1.19x); the compile costs about 16 s once"
-+)
-+_QWENIMAGE21_TURBO_FP16_DEFERRED_COMPILE = "T4 int8: 26.9 -> 22.4 s/image on one card (1.20x), 3.41 -> 3.72 images/min for four users on two (1.09x)"
- _QWENIMAGE21_TURBO_TURING_AUTO_INT8 = (
-     "T4: 34.2 -> 25.5 s/image against fp16 (1.34x, 3.71 -> 2.67 s/step), same partial offload and 11.8 GB torch "
-     "peak, LPIPS 0.048 (4 prompts)"
-@@ -1245,6 +1249,10 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
-             turing_auto_int8_variants = (
-                 ("Qwen/Qwen-Image-2.1-Turbo", _QWENIMAGE21_TURBO_TURING_AUTO_INT8),
-             ),
-+            fp16_deferred_compile_variants = (
-+                ("Qwen/Qwen-Image-2.1", _QWENIMAGE21_FP16_DEFERRED_COMPILE),
-+                ("Qwen/Qwen-Image-2.1-Turbo", _QWENIMAGE21_TURBO_FP16_DEFERRED_COMPILE),
-+            ),
-             preview_factors = "qwen_image_21",
-             auto_static_skip = (
-                 ("qwen/qwen-image-2.1", (("default", 3), ("max", 3), ("steps", 25))),
-diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
-index a195ef8567..e9fa704226 100644
---- a/studio/backend/core/inference/diffusion_native_quant.py
-+++ b/studio/backend/core/inference/diffusion_native_quant.py
-@@ -1124,8 +1124,11 @@ def native_linear_class():
-                 return None
-             from .diffusion_bg_compile import eager_forced  # noqa: PLC0415
- 
--            # Detailer crops and in-flight background compiles must not compile on this thread (#15063).
--            if eager_forced():
-+            # Detailer crops and in-flight background compiles must not compile on this thread (#15063): there only the
-+            # calls this layer already ran compiled stay compiled (the eager maths cost a T4 image about 20 s).
-+            forced = eager_forced()
-+            served = self.__dict__.setdefault("_fused_served", set())
-+            if forced and not served:
-                 return None
-             fn = _fused_w8a8(x.device)
-             if fn is None:
-@@ -1133,11 +1136,17 @@ def native_linear_class():
-             # Detached: guards on a view's base / Parameter shape would recompile per layout / layer.
-             x2 = x.reshape(-1, in_f).detach()
-             rot_h = self.rot_h if self.rot_group else None
--            out = self._forward_cutlass16(x2, rot_h, rows)
--            if out is not None:
--                return out.reshape(*x.shape[:-1], self.out_features)
-+            layout = (x2.dtype, str(x2.device), bool(torch.is_inference_mode_enabled()))
-+            if not forced or ("codes", *layout) in served:
-+                out = self._forward_cutlass16(x2, rot_h, rows)
-+                if out is not None:
-+                    served.add(("codes", *layout))
-+                    return out.reshape(*x.shape[:-1], self.out_features)
-             bias = self.bias.detach() if self.bias is not None else None
-             chunk = _INT_MM_FUSED_CHUNK_ELEMS // max(in_f, self.out_features)
-+            path = ("whole" if rows <= chunk or chunk < 2 * _INT_MM_MIN_ROWS else "parts", *layout)
-+            if forced and path not in served:
-+                return None
-             try:
-                 if rows <= chunk or chunk < 2 * _INT_MM_MIN_ROWS:
-                     out = fn(x2, rot_h, self.weight_q, self.weight_scale, bias)
-@@ -1174,6 +1183,7 @@ def native_linear_class():
-                 _fused_w8a8_failed(exc, x.device)
-                 return None
-             _FUSED_STATE["calls"] = _FUSED_STATE.get("calls", 0) + 1
-+            served.add(path)
-             return out.reshape(*x.shape[:-1], self.out_features)
- 
-         def _int8pack_scale(self, dtype: Any, device: Any) -> Any:
-diff --git a/studio/backend/core/inference/diffusion_offload_prefetch.py b/studio/backend/core/inference/diffusion_offload_prefetch.py
-index 17f32dccf0..e340e56de6 100644
---- a/studio/backend/core/inference/diffusion_offload_prefetch.py
-+++ b/studio/backend/core/inference/diffusion_offload_prefetch.py
-@@ -1327,7 +1327,8 @@ class GroupPrefetcher:
-                 self.stream.wait_event(after_top)
-             self._fill()
- 
--    def end(self) -> None:
-+    def end(self, aborted: bool = False) -> None:
-+        """``aborted``: the forward raised. The groups it reached are no order: the next forward keeps the one before."""
-         if not self.active:
-             return
-         # carried copies survive only an on-order (or skipped) forward: otherwise the next may read other groups
-@@ -1356,7 +1357,7 @@ class GroupPrefetcher:
-         if getattr(self, "capturing", False):
-             self.capturing = False
-             self._compute().wait_stream(self.stream)
--        if self.seen:
-+        if self.seen and not aborted:
-             self.order = list(self.seen)
-         if getattr(self, "_drop_slots_at_end", False):
-             self._drop_ring()
-@@ -1621,7 +1622,11 @@ def install_group_prefetch(
-             group._unsloth_prefetch_onload = group.onload_
-             group._unsloth_prefetcher = pf
-         module.register_forward_pre_hook(_eager(lambda *_a, **_k: pf.begin()))
--        module.register_forward_hook(_eager(lambda *_a, **_k: pf.end()), always_call = True)
-+        module.register_forward_hook(
-+            # torch hands an always-called hook None as the output of a forward that raised
-+            _eager(lambda _m, _a, out: pf.end(aborted = out is None)),
-+            always_call = True,
-+        )
-         setattr(module, PREFETCHER_ATTR, pf)
-         bump_placement_epoch()
-         state = getattr(module, "_unsloth_stream_state", None)
-@@ -2032,12 +2037,16 @@ def _list_stream_refusal(device: Any) -> Optional[str]:
-     return None
- 
- 
--def _end_stream_forward(pf: Any, release_after_forward: bool) -> None:
-+def _end_stream_forward(
-+    pf: Any,
-+    release_after_forward: bool,
-+    aborted: bool = False,
-+) -> None:
-     """``end()`` clears ``capturing``, so read it first; never ``empty_cache`` inside a graph capture."""
-     import torch
- 
-     capturing = bool(getattr(pf, "capturing", False))
--    pf.end()
-+    pf.end(aborted = aborted)
-     if release_after_forward and not capturing and not torch.cuda.is_current_stream_capturing():
-         torch.cuda.empty_cache()
- 
-@@ -2234,8 +2243,8 @@ def stream_module_list(
-             pf.begin()
-             pf.kick()  # the first streamed members copy while the resident ones run
- 
--        def _end(*_a: Any, **_k: Any) -> None:
--            _end_stream_forward(pf, release_after_forward)
-+        def _end(_module: Any, _args: Any, out: Any) -> None:
-+            _end_stream_forward(pf, release_after_forward, aborted = out is None)
- 
-         streamer.handles.append(owner.register_forward_pre_hook(_eager(_begin)))
-         streamer.handles.append(owner.register_forward_hook(_eager(_end), always_call = True))
-diff --git a/studio/backend/core/inference/diffusion_small_host.py b/studio/backend/core/inference/diffusion_small_host.py
-index 94602ad7f1..d12c6a1b8f 100644
---- a/studio/backend/core/inference/diffusion_small_host.py
-+++ b/studio/backend/core/inference/diffusion_small_host.py
-@@ -1681,12 +1681,13 @@ class _EncoderPrefetcher:
-         import torch
-         self._side_stream().wait_stream(torch.cuda.current_stream(self.device))
- 
--    def end(self) -> None:
-+    def end(self, aborted: bool = False) -> None:
-+        """``aborted``: the encode raised, so the layers it reached are no order to prefetch by."""
-         if not self.active:
-             return
-         self.active = False
-         self._halt()
--        if self.seen:
-+        if self.seen and not aborted:
-             self.order = list(self.seen)
- 
-     def onload(self, group: Any) -> None:
-@@ -1769,7 +1770,10 @@ def install_encoder_prefetch(
- 
-             group.onload_ = disable(onload_) if callable(disable) else onload_
-         module.register_forward_pre_hook(lambda *_a, **_k: pf.begin())
--        module.register_forward_hook(lambda *_a, **_k: pf.end(), always_call = True)
-+        # torch hands an always-called hook None as the output of a forward that raised
-+        module.register_forward_hook(
-+            lambda _m, _a, out: pf.end(aborted = out is None), always_call = True
-+        )
-         setattr(module, ENCODER_PREFETCH_ATTR, pf)
-         if logger is not None:
-             logger.info(
 diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
-index 80da0e6719..6bc018825c 100644
+index a3f93f5920..44fccf46c3 100644
 --- a/studio/backend/core/inference/diffusion_transformer_quant.py
 +++ b/studio/backend/core/inference/diffusion_transformer_quant.py
-@@ -1637,13 +1637,21 @@ _FAMILY_TURING_AUTO_INT8: dict[str, str] = _profile_table("turing_auto_int8", qu
- _FAMILY_TURING_AUTO_INT8_VARIANTS: dict[str, tuple[tuple[str, str], ...]] = _profile_table(
-     "turing_auto_int8_variants", quant = True
- )
-+_FAMILY_FP16_DEFERRED_COMPILE: dict[str, tuple[tuple[str, str], ...]] = _profile_table(
-+    "fp16_deferred_compile_variants", quant = True
-+)
- 
- 
--def _turing_auto_int8_variant_reason(family_key: str, base: Optional[str]) -> Optional[str]:
-+def _turing_auto_int8_variant_reason(
-+    family_key: str,
-+    base: Optional[str],
-+    table: Any = None,
-+) -> Optional[str]:
-     tail = str(base or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip().lower()
-     if not tail:
-         return None
--    for variant, reason in _FAMILY_TURING_AUTO_INT8_VARIANTS.get(family_key, ()):
-+    table = _FAMILY_TURING_AUTO_INT8_VARIANTS if table is None else table
-+    for variant, reason in table.get(family_key, ()):
-         if variant.rsplit("/", 1)[-1].strip().lower() == tail:
-             return reason
-     return None
-@@ -1661,6 +1669,16 @@ def turing_auto_int8_reason(
-     return reason
- 
- 
-+def fp16_deferred_compile_reason(
-+    target: Any, family: Optional[str], base: Optional[str], engaged: Optional[str]
-+) -> Optional[str]:
-+    """Why an int8 load with speed unset compiles from its 3rd image on an fp16-only card, else None."""
-+    key = str(family or "").strip().lower()
-+    if engaged != TQ_INT8 or fp16_card_int8_scheme(target, TQ_INT8, family) != TQ_INT8:
-+        return None
-+    return _turing_auto_int8_variant_reason(key, base, _FAMILY_FP16_DEFERRED_COMPILE)
-+
-+
- def fp16_card_native_host(target: Any, requested: Optional[str]) -> bool:
-     scheme = normalize_transformer_quant(requested)
-     if scheme == TQ_FP8 and not fp16_card_fp8_enabled():
-@@ -1919,6 +1937,25 @@ def _rdna_explicit_w8a8_arch_measured(target: Any) -> bool:
+@@ -1957,6 +1957,25 @@ def _rdna_explicit_w8a8_arch_measured(target: Any) -> bool:
          return False
  
  
@@ -1329,1297 +547,3 @@ index 80da0e6719..6bc018825c 100644
  def rdna_explicit_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
      """Measured reason an explicit int8 request runs W8A8 for ``family`` on ROCm RDNA, else None (weight-only).
      Only on the measured archs (``RDNA_EXPLICIT_W8A8_ARCHS``)."""
-diff --git a/studio/backend/core/inference/family_profile.py b/studio/backend/core/inference/family_profile.py
-index 9f71df41c8..2af22f846b 100644
---- a/studio/backend/core/inference/family_profile.py
-+++ b/studio/backend/core/inference/family_profile.py
-@@ -93,6 +93,9 @@ class FamilyProfile:
-     # Turing (sm_75, fp16-only) AUTO int8 evidence; None = fp16. Kill switch UNSLOTH_DIFFUSION_FP16_CARD_INT8=0.
-     turing_auto_int8: Optional[str] = None
-     turing_auto_int8_variants: tuple[tuple[str, str], ...] = ()
-+    # (base repo, measurement) of the models whose int8 build is worth compiling on an fp16-only card with speed unset;
-+    # the profile engages on the 3rd image. A model that renders in about a second never earns its compile back.
-+    fp16_deferred_compile_variants: tuple[tuple[str, str], ...] = ()
-     # Video: prequant DiT schemes AUTO seeds even where bf16 fits resident (else auto keeps resident bf16).
-     auto_prequant_when_resident: frozenset[str] = frozenset()
-     # Text-encoder int8 keep-bf16 schedule (skip_first, skip_last) decoder blocks; None = int8 falls back to fp8.
-diff --git a/studio/backend/tests/test_diffusion_bg_compile_idle.py b/studio/backend/tests/test_diffusion_bg_compile_idle.py
-index dacb208351..809f87fbce 100644
---- a/studio/backend/tests/test_diffusion_bg_compile_idle.py
-+++ b/studio/backend/tests/test_diffusion_bg_compile_idle.py
-@@ -29,7 +29,7 @@ needs_monitoring = pytest.mark.skipif(
- 
- @pytest.fixture(autouse = True)
- def _idle_env(monkeypatch):
--    for env in (bg.IDLE_ENV, bg.IDLE_GRACE_ENV, bg.FREEZE_ENV, bg.YIELD_ENV):
-+    for env in (bg.IDLE_ENV, bg.STARVED_ENV, bg.IDLE_GRACE_ENV, bg.FREEZE_ENV, bg.YIELD_ENV):
-         monkeypatch.delenv(env, raising = False)
-     monkeypatch.setenv(bg.IDLE_GRACE_ENV, "0.3")
-     yield
-@@ -384,6 +384,9 @@ class _FakeBg:
-     def compiling(self):
-         return True
- 
-+    def starved(self, warm = False):
-+        return False
-+
-     def yields(self):
-         return True
- 
-@@ -459,3 +462,217 @@ class _FakeBlocks(torch.nn.Module):
-         for blk in self.blocks:
-             x = blk(x)
-         return x
-+
-+
-+def _session(
-+    job,
-+    state,
-+    renders,
-+    render_s = 0.05,
-+):
-+    from core.inference import diffusion as d
-+
-+    out = []
-+    for _ in range(renders):
-+        t0 = time.perf_counter()
-+        paused = d._wait_or_pause_bg_compile(job, state, None, threading.Event())
-+        out.append((time.perf_counter() - t0, job.pending()))
-+        time.sleep(render_s)
-+        if paused is not None:
-+            paused.resume()
-+        time.sleep(0.01)
-+    return out
-+
-+
-+def _fake_job(
-+    monkeypatch,
-+    starved_s,
-+    n = 4,
-+    compile_s = 0.05,
-+):
-+    monkeypatch.setenv(bg.IDLE_GRACE_ENV, "5")
-+    if starved_s is not None:
-+        monkeypatch.setenv(bg.STARVED_ENV, starved_s)
-+    net = _FakeBlocks(n = n, compile_s = compile_s)
-+    job = bg.arm(net, logger = LOG)
-+    with torch.no_grad(), bg.force_eager():
-+        net(torch.randn(2, 4))
-+    job.kick()
-+    pipe = SimpleNamespace(_unsloth_loras = ())
-+    return (
-+        net,
-+        job,
-+        SimpleNamespace(pipe = pipe, speed_optims = (), offload_policy = "none", compile_cache_ctx = None),
-+    )
-+
-+
-+def test_back_to_back_renders_get_the_compiled_denoiser(monkeypatch):
-+    net, job, state = _fake_job(monkeypatch, "0.3")
-+    got = _session(job, state, 12)
-+    eager = [e for _, e in got]
-+    assert eager[0] is True and eager[-1] is False
-+    first = eager.index(False)
-+    assert 1 <= first <= 7, eager
-+    assert not any(eager[first:]) and job.state == "done" and len(net.compiled_blocks) == 4
-+    assert got[first][0] < 3.0
-+    assert max(w for i, (w, _) in enumerate(got) if i != first) < 4.0, got
-+
-+
-+def test_a_starved_compile_never_waits_when_switched_off(monkeypatch):
-+    net, job, state = _fake_job(monkeypatch, "0")
-+    got = _session(job, state, 10)
-+    assert all(e for _, e in got) and max(w for w, _ in got) < 4.0
-+    job.close(timeout = 5.0)
-+
-+
-+def test_a_cancelled_render_leaves_the_starved_compile_running(monkeypatch):
-+    from core.inference import diffusion as d
-+
-+    net, job, state = _fake_job(monkeypatch, "0.04", n = 6, compile_s = 0.5)
-+    _session(job, state, 1)
-+    assert job.pending() and job.starved()
-+    cancel = threading.Event()
-+    cancel.set()
-+    assert d._wait_or_pause_bg_compile(job, state, None, cancel) is None
-+    assert job.pending()
-+    _wait_for(lambda: job.state == "done")
-+
-+
-+def test_starved_limits(monkeypatch):
-+    whole = bg.BackgroundCompile(torch.nn.Linear(2, 2))
-+    blocks = bg.BackgroundCompile(_FakeBlocks(n = 1, compile_s = 0.0))
-+    assert not whole.yields() and blocks.yields()
-+    whole.held_s = blocks.held_s = 30.0
-+    assert whole.starved(warm = True) and not whole.starved() and not blocks.starved(warm = True)
-+    whole.held_s = blocks.held_s = 100.0
-+    assert whole.starved() and not blocks.starved()
-+    blocks.held_s = 1000.0
-+    assert blocks.starved()
-+    blocks.held_s = 100.0
-+    monkeypatch.setenv(bg.STARVED_ENV, "junk")
-+    assert whole.starved() and not blocks.starved()
-+    monkeypatch.setenv(bg.STARVED_ENV, "0")
-+    assert not whole.starved()
-+    monkeypatch.setenv(bg.STARVED_ENV, "90")
-+    assert whole.starved() and blocks.starved()
-+    monkeypatch.setenv(bg.IDLE_ENV, "0")
-+    assert not bg.BackgroundCompile(torch.nn.Linear(2, 2)).starved()
-+
-+
-+def _count_finishes(monkeypatch, job):
-+    calls, finish = [], job.finish
-+    monkeypatch.setattr(job, "finish", lambda cancel = None: calls.append(1) or finish(cancel))
-+    return calls
-+
-+
-+def test_pauses_between_images_never_cost_one_a_wait(monkeypatch):
-+    from core.inference import diffusion as d
-+
-+    net, job, state = _fake_job(monkeypatch, "0.5", n = 10, compile_s = 0.3)
-+    job._idle_grace_s = 0.1
-+    waits = _count_finishes(monkeypatch, job)
-+    t_end = time.time() + 60
-+    while job.pending() and time.time() < t_end:
-+        paused = d._wait_or_pause_bg_compile(job, state, None, threading.Event())
-+        time.sleep(0.3)
-+        if paused is not None:
-+            paused.resume()
-+        time.sleep(0.5)
-+    assert job.state == "done" and not waits
-+
-+
-+def test_held_seconds_count_each_stopped_second_once(monkeypatch):
-+    net, job, state = _fake_job(monkeypatch, None)
-+    _wait_for(lambda: job._parked)
-+    time.sleep(0.2)
-+    assert job.held_s == 0.0
-+    t0 = time.perf_counter()
-+    job.pause()
-+    job.pause()
-+    time.sleep(0.2)
-+    job.resume()
-+    assert job.held_s == 0.0
-+    time.sleep(0.2)
-+    job.resume()
-+    assert 0.4 <= job.held_s <= time.perf_counter() - t0
-+    job.close(timeout = 5.0)
-+
-+
-+def test_a_render_that_never_stopped_the_compile_did_not_hold_it_up(monkeypatch):
-+    net, job, state = _fake_job(monkeypatch, None, n = 1, compile_s = 1.5)
-+    with job._cv:
-+        job._release_at = 0.0
-+        job._cv.notify_all()
-+    _wait_for(lambda: not job._parked)
-+    job._lock_proxy = True
-+    assert job.pause(freeze = True)[1]
-+    time.sleep(0.3)
-+    assert not job._parked  # blocked outside Python: it goes on beside the render
-+    job.resume()
-+    assert job.held_s == 0.0
-+    job.close(timeout = 10.0)
-+
-+
-+def test_a_render_under_a_held_pause_or_stance_does_not_wait_for_the_compile(monkeypatch):
-+    from core.inference import diffusion_batch_race as race
-+
-+    net, job, state = _fake_job(monkeypatch, "0.04")
-+    _session(job, state, 1)
-+    assert job.starved()
-+    job.pause()
-+    assert not job.starved()
-+    job.resume()
-+    with race.dynamo_stance(True):
-+        assert not job.starved()
-+    assert job.starved()
-+    job.close(timeout = 5.0)
-+
-+
-+@pytest.mark.parametrize("ends", ["failed", "closed", "done"])
-+def test_the_wait_happens_once_however_the_compile_ends(monkeypatch, ends):
-+    from core.inference import diffusion as d
-+
-+    net, job, state = _fake_job(monkeypatch, "0.04", n = 2, compile_s = 0.3)
-+    if ends == "failed":
-+
-+        def boom(*args, **kwargs):
-+            raise RuntimeError("no compiler")
-+
-+        net.blocks[1].forward = boom
-+    waits = _count_finishes(monkeypatch, job)
-+    _session(job, state, 1)
-+    got: list = []
-+    threads = [
-+        threading.Thread(
-+            target = lambda: got.append(
-+                d._wait_or_pause_bg_compile(job, state, None, threading.Event())
-+            ),
-+            daemon = True,
-+        )
-+        for _ in range(2)
-+    ]
-+    for t in threads:
-+        t.start()
-+    _wait_for(lambda: len(waits) == 2)
-+    if ends == "closed":
-+        job.close(timeout = 10.0)
-+    for t in threads:
-+        t.join(20.0)
-+    assert got == [None, None]
-+    assert job.state == ("done" if ends == "done" else "failed")
-+    assert _session(job, state, 3) and len(waits) == 2
-+
-+
-+def test_a_cancelled_wait_leaves_the_rest_to_the_next_render(monkeypatch):
-+    from core.inference import diffusion as d
-+
-+    net, job, state = _fake_job(monkeypatch, "0.04", n = 6, compile_s = 0.3)
-+    waits = _count_finishes(monkeypatch, job)
-+    _session(job, state, 1)
-+    cancel = threading.Event()
-+    threading.Timer(0.2, cancel.set).start()
-+    t0 = time.perf_counter()
-+    d._wait_or_pause_bg_compile(job, state, None, cancel)
-+    assert job.pending() and time.perf_counter() - t0 < 1.5
-+    d._wait_or_pause_bg_compile(job, state, None, threading.Event())
-+    assert job.state == "done" and len(waits) == 2
-diff --git a/studio/backend/tests/test_diffusion_bg_compile_whole_module.py b/studio/backend/tests/test_diffusion_bg_compile_whole_module.py
-index 89faacfa31..8d42aecece 100644
---- a/studio/backend/tests/test_diffusion_bg_compile_whole_module.py
-+++ b/studio/backend/tests/test_diffusion_bg_compile_whole_module.py
-@@ -24,7 +24,13 @@ needs_monitoring = pytest.mark.skipif(
- 
- @pytest.fixture(autouse = True)
- def _idle_env(monkeypatch):
--    for env in (bg.IDLE_ENV, bg.IDLE_GRACE_ENV, bg.FREEZE_ENV, bg.YIELD_ENV):
-+    for env in (
-+        bg.IDLE_ENV,
-+        bg.STARVED_ENV,
-+        bg.IDLE_GRACE_ENV,
-+        bg.FREEZE_ENV,
-+        bg.YIELD_ENV,
-+    ):
-         monkeypatch.delenv(env, raising = False)
-     monkeypatch.setenv(bg.IDLE_GRACE_ENV, "0.3")
-     yield
-@@ -87,6 +93,9 @@ class _WholeModuleBg:
-     def compiling(self):
-         return True
- 
-+    def starved(self, warm = False):
-+        return False
-+
-     def yields(self):
-         return False
- 
-@@ -269,3 +278,38 @@ def test_a_stance_taken_right_after_the_wait_does_not_count_as_compiled():
-     assert taken == [1]
-     assert job.state == "done", job.error
-     assert len(graphs) >= 1, "the job reported done after running every sample eager"
-+
-+
-+def test_a_starved_whole_module_compile_makes_one_render_wait_and_never_runs_beside_one(
-+    monkeypatch,
-+):
-+    from core.inference import diffusion as d
-+
-+    monkeypatch.setenv(bg.STARVED_ENV, "0.2")
-+    monkeypatch.setenv(bg.IDLE_GRACE_ENV, "30")
-+    net = _net()
-+    job = bg.arm(net, logger = LOG)
-+    x = torch.randn(2, 8)
-+    with torch.no_grad(), bg.force_eager():
-+        want = net(x)
-+    job.kick()
-+    state = SimpleNamespace(
-+        pipe = SimpleNamespace(_unsloth_loras = ()),
-+        speed_optims = (),
-+        offload_policy = "none",
-+        compile_cache_ctx = None,
-+    )
-+    eager, t_end = [], time.time() + 120
-+    while job.pending() and time.time() < t_end:
-+        paused = d._wait_or_pause_bg_compile(job, state, None, threading.Event())
-+        assert paused is not None or not job.compiling()
-+        eager.append(paused is not None)
-+        with torch.no_grad(), bg.force_eager():
-+            torch.testing.assert_close(net(x), want)
-+        time.sleep(0.05)
-+        if paused is not None:
-+            paused.resume()
-+    assert job.state == "done" and job.error is None
-+    assert eager[0] is True and eager.count(False) == 1
-+    with torch.no_grad():
-+        torch.testing.assert_close(net(x), want)
-diff --git a/studio/backend/tests/test_diffusion_compile_after_load.py b/studio/backend/tests/test_diffusion_compile_after_load.py
-new file mode 100644
-index 0000000000..9f3218d3fb
---- /dev/null
-+++ b/studio/backend/tests/test_diffusion_compile_after_load.py
-@@ -0,0 +1,726 @@
-+# SPDX-License-Identifier: AGPL-3.0-only
-+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
-+
-+"""A streamed denoiser compiles on a private block, and that compile starts while the user of a fresh load still types."""
-+
-+from __future__ import annotations
-+
-+import logging
-+import threading
-+import time
-+
-+import pytest
-+
-+torch = pytest.importorskip("torch")
-+from torch import nn
-+
-+import core.inference.diffusion_batch_idle_race as idle
-+import core.inference.diffusion_bg_compile as bg
-+import core.inference.diffusion_block_graph as block_graph
-+
-+
-+class Block(nn.Module):
-+    def __init__(self, dim = 16):
-+        super().__init__()
-+        self.a = nn.Linear(dim, dim)
-+        self.b = nn.Linear(dim, dim)
-+        self.register_buffer("scale", torch.rand(dim))
-+        self.owner = [None]
-+
-+    def forward(self, x, t):
-+        return x + self.b(torch.relu(self.a(x) * self.scale)) * t
-+
-+
-+class _Ref:
-+    def __init__(self, forward):
-+        self.forward = forward
-+
-+
-+class Dit(nn.Module):
-+    """Blocks that compile below a hook, as ``compile_below_offload_hooks`` leaves them; the hook counts its moves."""
-+
-+    _repeated_blocks = ["Block"]
-+
-+    def __init__(self, n = 4):
-+        super().__init__()
-+        self.blocks = nn.ModuleList(Block() for _ in range(n))
-+        self.moves = 0
-+        for b in self.blocks:
-+            ref = _Ref(Block.forward.__get__(b, Block))
-+            b.__dict__["ref"] = ref
-+
-+            def hooked(
-+                *args,
-+                _ref = ref,
-+                **kwargs,
-+            ):
-+                self.moves += 1
-+                return _ref.forward(*args, **kwargs)
-+
-+            b.forward = hooked
-+
-+    def compile_blocks(self, backend):
-+        self._unsloth_regional_compile_kwargs = {"backend": backend, "dynamic": True}
-+        for b in self.blocks:
-+            ref = b.__dict__["ref"]
-+            ref.forward = torch.compile(ref.forward, **self._unsloth_regional_compile_kwargs)
-+            b._unsloth_below_hook_ref = ref
-+
-+    def forward(self, x, t):
-+        for b in self.blocks:
-+            x = b(x, t)
-+        return x
-+
-+
-+@pytest.fixture
-+def compiles(monkeypatch):
-+    torch._dynamo.reset()
-+    count = []
-+
-+    def backend(gm, _example):
-+        count.append(1)
-+        return gm.forward
-+
-+    count_backend = backend
-+    monkeypatch.setenv(bg.IDLE_GRACE_ENV, "0")
-+    monkeypatch.setattr(bg, "_seed_floats", lambda *a: (None, 0))
-+    monkeypatch.setattr(bg, "_keep_floats", lambda *a: 0)
-+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-+    yield count, count_backend
-+    torch._dynamo.reset()
-+
-+
-+def _x():
-+    return torch.randn(2, 8, 16), torch.tensor([0.5])
-+
-+
-+def test_one_private_block_compiles_for_all_streamed_blocks(compiles):
-+    count, backend = compiles
-+    dit, (x, t) = Dit(), _x()
-+    with torch.no_grad():
-+        want = dit(x, t)
-+        rec = bg.recorder(dit)
-+        dit(x, t)  # an ordinary eager render: no compile is pending
-+        assert len(rec.samples) == 1
-+        dit.compile_blocks(backend)
-+        job = bg.arm_streamed(dit, recorded = rec)
-+        assert job is rec
-+        moves = dit.moves
-+        assert job.kick()
-+        job.wait()
-+        assert job.state == "done", job.error
-+        assert dit.moves == moves  # no block of the model moved
-+        assert len(count) == 1
-+        got = dit(x, t)
-+        assert len(count) == 1  # and the first real render compiled nothing
-+    assert torch.allclose(got, want)
-+
-+
-+def test_the_private_block_shares_no_weight_and_no_hook():
-+    dit = Dit()
-+    src = dit.blocks[1]
-+    src.register_forward_pre_hook(lambda *a: None)
-+    src.owner_module = src.a
-+    new = bg._plain_clone(src, torch.device("cpu"))
-+    assert type(new) is Block and "forward" not in new.__dict__ and not new._forward_pre_hooks
-+    assert new.owner_module is new.a and new.a is not src.a
-+    for a, b in zip(new.state_dict().values(), src.state_dict().values()):
-+        assert torch.equal(a, b) and a.data_ptr() != b.data_ptr()
-+
-+
-+def test_a_block_without_a_compile_below_its_hook_keeps_the_whole_module_way():
-+    dit = Dit()
-+    rec = bg.recorder(dit)
-+    assert bg.arm_streamed(dit, recorded = rec) is None
-+    assert rec.state == "failed" and not dit.blocks[1]._forward_pre_hooks
-+
-+
-+def test_mixed_blocks_are_left_alone():
-+    dit = Dit()
-+
-+    class Other(Block):
-+        pass
-+
-+    Dit._repeated_blocks = ["Block", "Other"]
-+    try:
-+        dit.blocks.append(Other())
-+        assert bg.streamed_block(dit) is None
-+    finally:
-+        Dit._repeated_blocks = ["Block"]
-+
-+
-+class _Backend:
-+    def __init__(self, ready = True):
-+        self.ready, self.passes, self.answers = ready, [], [True]
-+
-+    def after_load_ready(self, state):
-+        return self.ready
-+
-+    def after_load_pass(self, state):
-+        self.passes.append(time.monotonic())
-+        return self.answers.pop(0)
-+
-+
-+class _State:
-+    pass
-+
-+
-+@pytest.fixture
-+def quick(monkeypatch):
-+    monkeypatch.delenv(bg.AFTER_LOAD_ENV, raising = False)
-+    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.15)
-+    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.02)
-+
-+
-+def test_the_pass_waits_for_an_idle_second(quick):
-+    b, state, t0 = _Backend(), _State(), time.monotonic()
-+    bg.after_load(b, state).join(5)
-+    assert len(b.passes) == 1 and b.passes[0] - t0 >= 0.15
-+
-+
-+def test_a_request_sent_at_once_never_meets_it(quick):
-+    b, state = _Backend(ready = False), _State()
-+    thread = bg.after_load(b, state)
-+    time.sleep(0.3)
-+    assert b.passes == []
-+    b.ready = None  # that request's images did the work, or the load is gone
-+    thread.join(5)
-+    assert not thread.is_alive() and b.passes == []
-+
-+
-+def test_a_stopped_pass_runs_again_later_but_not_for_ever(quick):
-+    b, state = _Backend(), _State()
-+    b.answers = [False] * 10
-+    bg.after_load(b, state).join(5)
-+    assert len(b.passes) == bg._AFTER_LOAD_TRIES
-+
-+
-+def test_it_does_not_keep_an_unloaded_model_alive(quick):
-+    b, state = _Backend(ready = False), _State()
-+    thread = bg.after_load(b, state)
-+    del state
-+    thread.join(5)
-+    assert not thread.is_alive()
-+
-+
-+def test_switched_off(quick, monkeypatch):
-+    monkeypatch.setenv(bg.AFTER_LOAD_ENV, "0")
-+    assert bg.after_load(_Backend(), _State()) is None
-+
-+
-+def test_an_idle_render_stops_for_a_request_and_leaves_no_trace():
-+    idle._reset_for_tests()
-+    with idle.idle_render() as stopped:
-+        assert idle.racing() and idle.may_compile() and not stopped()
-+        cancel = threading.Event()
-+        idle.track(cancel)
-+        thread = threading.Thread(target = idle.activity)  # another thread: a request
-+        thread.start()
-+        thread.join()
-+        assert stopped() and cancel.is_set()
-+        with idle.idle_render() as second:
-+            assert second is None  # one at a time
-+    assert not idle.racing() and not idle.may_compile() and not idle.preempted()
-+    idle.render_begin()
-+    with idle.idle_render() as stopped:
-+        assert stopped is None  # a render is under way
-+    idle.render_end()
-+    idle._reset_for_tests()
-+
-+
-+def test_a_teardown_waits_until_a_failed_pass_let_go_of_the_model(quick):
-+    """Its error's frames hold the model: collected before that, 16 GiB stayed on the card after an unload."""
-+    import gc
-+    import weakref
-+
-+    started, go = threading.Event(), threading.Event()
-+
-+    class Backend(_Backend):
-+        def after_load_pass(self, state):
-+            started.set()
-+            go.wait(10)
-+            try:
-+                raise RuntimeError("stopped")
-+            except RuntimeError as exc:
-+                self_ref = [exc, state]  # a cycle through the frame, as a real render's error has
-+                self_ref.append(self_ref)
-+                raise
-+
-+    state = _State()
-+    gone = weakref.ref(state)
-+    b = Backend()
-+    thread = bg.after_load(b, state)
-+    assert started.wait(10)
-+    del state
-+    threading.Timer(0.1, go.set).start()
-+    bg.wait_after_load_pass()
-+    gc.collect()
-+    assert gone() is None
-+    thread.join(10)
-+
-+
-+def _slot_user(b, cancel, log, name):
-+    def run():
-+        try:
-+            with b._generation_slot(cancel):
-+                log.append(name)
-+        except RuntimeError as exc:
-+            log.append(f"{name}: {exc}")
-+
-+    thread = threading.Thread(target = run)
-+    thread.start()
-+    while cancel not in b._queued_generate_cancels:
-+        time.sleep(0.005)
-+    return thread
-+
-+
-+def test_stop_reaches_the_request_that_waits_for_the_pass():
-+    from core.inference.diffusion import DIFFUSION_CANCELLED_MSG, DiffusionBackend
-+    from hub.services.models import account_access
-+
-+    idle._reset_for_tests()
-+    b, log, threads = DiffusionBackend(), [], []
-+    first, second = threading.Event(), threading.Event()
-+    with idle.idle_render() as stopped:
-+        with b._generation_slot(threading.Event()):
-+            assert not account_access.foreign_slot_holders("diffusion", "someone")
-+            assert b.cancel_generate() is False  # nothing of the user's runs
-+            threads = [_slot_user(b, first, log, "first"), _slot_user(b, second, log, "second")]
-+            assert stopped()
-+            assert b.cancel_generate() is True
-+            assert first.is_set() and not second.is_set()
-+    for thread in threads:
-+        thread.join(10)
-+    assert log == [f"first: {DIFFUSION_CANCELLED_MSG}", "second"]
-+    idle._reset_for_tests()
-+
-+
-+def test_the_pass_runs_as_the_account_that_loaded(quick):
-+    from utils.account_context import AccountContext, current_account_id, run_as
-+
-+    seen = []
-+
-+    class Backend(_Backend):
-+        def after_load_pass(self, state):
-+            seen.append(current_account_id())
-+            return True
-+
-+    state = _State()
-+    run_as(AccountContext("a2", "bob"), bg.after_load, Backend(), state).join(10)
-+    assert seen == ["a2"]
-+
-+
-+# ---- the image backend's side: what the pass does on a loaded model
-+
-+
-+@pytest.fixture
-+def engine(monkeypatch):
-+    from contextlib import contextmanager
-+    from types import SimpleNamespace
-+
-+    import core.inference.diffusion as d
-+
-+    idle._reset_for_tests()
-+    dit = Dit()
-+    encoder = nn.Module()
-+    encoder.layers = nn.ModuleList(nn.Identity() for _ in range(3))
-+
-+    class State(SimpleNamespace):  # a plain SimpleNamespace takes no weak reference
-+        pass
-+
-+    state = State(
-+        pipe = SimpleNamespace(transformer = dit, components = {"text_encoder": encoder}),
-+        after_load = "deferred",
-+        speed_deferred = True,
-+        generation_count = 0,
-+        block_recorder = bg.recorder(dit),
-+        bg_compile = None,
-+    )
-+    b = object.__new__(d.DiffusionBackend)
-+    b._state = state
-+    b._gen = None
-+    b._generate_lock = threading.Lock()
-+    b._loading = None
-+    b._teardown_waiters = 0
-+    b.log = []
-+    kicked = []
-+    x, t = _x()
-+
-+    @contextmanager
-+    def slot(cancel, stance = None):
-+        with b._generate_lock:
-+            yield
-+
-+    def generate(**kw):
-+        b.log.append(kw)
-+        for layer in b._state.pipe.components["text_encoder"].layers:
-+            b.log.append("layer")
-+            layer(x)
-+        assert idle.racing() and idle.may_compile()
-+        b._gen = d._GenState(total_steps = kw["steps"], quiet = idle.may_compile())
-+        assert b.generate_progress()["active"] is False
-+        with torch.no_grad():
-+            for step in range(kw["steps"]):
-+                b.log.append(step)
-+                dit(
-+                    x, t if step else t[0]
-+                )  # the first step has another layout, as a prefix cache's write has
-+                idle.step_ended()
-+
-+    def engage(st):
-+        b.log.append("engage")
-+        st.speed_deferred = False
-+        st.bg_compile = SimpleNamespace(kick = lambda: kicked.append(1))
-+
-+    monkeypatch.setattr(b, "_generation_slot", slot, raising = False)
-+    monkeypatch.setattr(b, "generate", generate, raising = False)
-+    monkeypatch.setattr(b, "_engage_deferred_speed", engage, raising = False)
-+    monkeypatch.setattr(b, "_idle_race_defaults", lambda st: (25, 1.0), raising = False)
-+    yield SimpleNamespace(b = b, state = state, dit = dit, kicked = kicked, x = x, t = t)
-+    idle._reset_for_tests()
-+
-+
-+def test_two_steps_record_every_layout_then_the_profile_engages(engine):
-+    b, state = engine.b, engine.state
-+    assert b.after_load_ready(state) is True
-+    assert b.after_load_pass(state) is True
-+    assert [e for e in b.log if e != "layer" and not isinstance(e, dict)] == [0, 1, 2, "engage"]
-+    assert engine.dit.moves == 4 * 2 + 1  # the third step stopped at its second block
-+    assert len(state.block_recorder.samples) == 2 and engine.kicked == [1]
-+    assert state.generation_count == 0
-+    assert all(
-+        len(m._forward_pre_hooks) <= 1 for m in engine.dit.blocks
-+    )  # only the recorder's own is left
-+    assert b.after_load_ready(state) is None  # nothing left to do
-+
-+
-+def test_a_request_stops_the_pass_between_two_blocks(engine):
-+    b, state = engine.b, engine.state
-+
-+    def request(*_a):
-+        thread = threading.Thread(target = idle.activity)
-+        thread.start()
-+        thread.join()
-+
-+    handle = engine.dit.blocks[2].register_forward_pre_hook(request, prepend = True)
-+    assert b.after_load_pass(state) is False
-+    handle.remove()
-+    assert engine.dit.moves == 2 and "engage" not in b.log and state.speed_deferred
-+    assert b.after_load_pass(state) is True  # a later idle spell
-+
-+
-+def test_the_request_that_stops_the_pass_renders_undisturbed(engine, monkeypatch):
-+    """Its render may begin before the stopped pass has cleaned up: no hook, flag or release of the pass may reach it."""
-+    import core.inference.diffusion as d
-+
-+    b, state = engine.b, engine.state
-+    released, done, seen = [], [], []
-+    monkeypatch.setattr(d, "_release_prefix_kv", lambda pipe: released.append(pipe))
-+
-+    def user():
-+        idle.activity()
-+        b._gen = d._GenState(total_steps = 8)
-+        seen.append(b.generate_progress()["active"])
-+        with torch.no_grad():
-+            done.append(engine.dit(engine.x, engine.t))
-+
-+    def request(*_a):
-+        handle.remove()
-+        thread = threading.Thread(target = user)
-+        thread.start()
-+        thread.join()
-+
-+    handle = engine.dit.blocks[2].register_forward_pre_hook(request, prepend = True)
-+    assert b.after_load_pass(state) is False
-+    assert len(done) == 1 and seen == [True]
-+    assert not released  # only inside the render, under its lock
-+
-+
-+def test_a_request_stops_the_pass_inside_the_prompt_encode(engine):
-+    b, state = engine.b, engine.state
-+    layers = state.pipe.components["text_encoder"].layers
-+
-+    def request(*_a):
-+        thread = threading.Thread(target = idle.activity)
-+        thread.start()
-+        thread.join()
-+
-+    handle = layers[0].register_forward_hook(request)
-+    assert b.after_load_pass(state) is False
-+    handle.remove()
-+    assert b.log.count("layer") == 2 and engine.dit.moves == 0
-+    assert all(not m._forward_pre_hooks for m in layers)
-+
-+
-+def test_a_compile_in_the_pass_itself_sees_no_hook(engine, compiles):
-+    """A hook on a block that compiles with ``Module.compile`` becomes part of its graph: the user's image would
-+    compile everything again."""
-+    b, state = engine.b, engine.state
-+    state.block_recorder.close()
-+    state.after_load, state.speed_deferred, state.block_recorder = "ready", False, None
-+    count, backend = compiles
-+    for block in engine.dit.blocks:
-+        block.__dict__.pop("forward")
-+        block.compile(backend = backend, dynamic = False)
-+    assert b.after_load_pass(state) is True
-+    assert [e for e in b.log if e != "layer" and not isinstance(e, dict)] == [0, 1]  # two steps
-+    done = len(count)
-+    assert done
-+    with torch.no_grad():
-+        engine.dit(engine.x, engine.t[0])
-+        engine.dit(engine.x, engine.t)
-+    assert len(count) == done
-+
-+
-+def test_a_request_stops_a_compiling_pass_between_two_blocks_and_keeps_what_it_compiled(
-+    engine, compiles
-+):
-+    b, state = engine.b, engine.state
-+    state.block_recorder.close()
-+    state.after_load, state.speed_deferred, state.block_recorder = "ready", False, None
-+    count, backend = compiles
-+
-+    def request_while_compiling(gm, example):
-+        if not count:
-+            thread = threading.Thread(target = idle.activity)
-+            thread.start()
-+            thread.join()
-+        return backend(gm, example)
-+
-+    blocks = engine.dit.blocks
-+    for block in blocks:
-+        block.__dict__.pop("forward")
-+        block.compile(backend = request_while_compiling, dynamic = False)
-+    calls = [m._compiled_call_impl for m in blocks]
-+    assert b.after_load_pass(state) is False
-+    assert len(count) == 1 and b.log[-1] == 0  # the second block of the first step never ran
-+    assert [m._compiled_call_impl for m in blocks] == calls
-+    assert all(not m._forward_pre_hooks for m in blocks)
-+    with torch.no_grad():
-+        blocks[0](engine.x, engine.t[0])
-+    assert len(count) == 1
-+    assert b.after_load_pass(state) is True  # a later idle spell does the rest
-+
-+
-+@pytest.mark.parametrize("after_load", ["ready", "deferred"])
-+def test_the_pass_renders_with_the_adapters_baked_in_at_load(engine, after_load):
-+    """Without them Studio switches the baked layers off, and the first image with its LoRA compiles again."""
-+    import core.inference.diffusion as d
-+
-+    b, state = engine.b, engine.state
-+    state.after_load = after_load
-+    state.pipe._unsloth_loras_baked = True
-+    d._record_baked_lora_specs(state.pipe, [("someone/style", 0.8)])
-+    assert b.after_load_pass(state) is True
-+    assert [e["loras"] for e in b.log if isinstance(e, dict)] == [[("someone/style", 0.8)]]
-+
-+
-+@pytest.mark.parametrize("after_load", ["ready", "deferred"])
-+def test_a_baked_adapter_whose_file_is_gone_only_ends_the_pass(
-+    engine, after_load, monkeypatch, caplog
-+):
-+    """The user sees no error, nothing of the pass stays behind, and the images compile as they did."""
-+    b, state = engine.b, engine.state
-+    if after_load == "ready":
-+        state.block_recorder.close()
-+        state.after_load, state.speed_deferred, state.block_recorder = "ready", False, None
-+    deferred = state.speed_deferred
-+
-+    def gone(**_kwargs):
-+        raise FileNotFoundError("someone/style is not on disk")
-+
-+    monkeypatch.setattr(b, "generate", gone)
-+    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.01)
-+    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.0)
-+    thread = bg.after_load(b, state, logging.getLogger(__name__))
-+    thread.join(30)
-+    assert not thread.is_alive()
-+    warned = [r for r in caplog.records if "the compile after the load stopped" in r.getMessage()]
-+    assert (
-+        len(warned) == 1 and "someone/style is not on disk" in warned[0].getMessage()
-+    )  # not retried
-+    assert state.speed_deferred is deferred and "engage" not in b.log and engine.kicked == []
-+    assert not b._generate_lock.locked() and not idle.racing()
-+    assert b.generate_progress()["active"] is False
-+    recorder_only = 1 if after_load == "deferred" else 0
-+    assert all(len(m._forward_pre_hooks) <= recorder_only for m in engine.dit.blocks)
-+    assert not engine.dit._forward_pre_hooks
-+
-+
-+def test_a_wrapped_compiled_call_never_stops_a_later_image():
-+    """Someone who wraps the compiled call during the pass keeps the pass's wrapper inside: it must be inert then."""
-+    from core.inference import diffusion_bg_compile as bg
-+
-+    module, calls, halts = torch.nn.Identity(), [], []
-+    module._compiled_call_impl = lambda x: calls.append(x)
-+    restore = bg.stop_between([module], lambda *a: halts.append(1))
-+    during = module._compiled_call_impl
-+    module._compiled_call_impl = lambda x: during(x)
-+    module(1)
-+    restore()
-+    module(2)
-+    assert calls == [1, 2] and halts == [1]
-+
-+
-+def test_inputs_a_users_image_left_are_enough(engine):
-+    b, state = engine.b, engine.state
-+    with torch.no_grad():
-+        engine.dit(engine.x, engine.t)
-+    assert b.after_load_pass(state) is True and b.log == ["engage"] and engine.kicked == [1]
-+
-+
-+def test_it_waits_for_renders_loads_and_kernel_checks(engine, monkeypatch):
-+    import core.inference.diffusion as d
-+
-+    b, state = engine.b, engine.state
-+    with b._generate_lock:
-+        assert b.after_load_ready(state) is False
-+    monkeypatch.setattr(d.int8_defer, "held", lambda *a: True)
-+    assert b.after_load_ready(state) is False
-+    b._state = None
-+    assert b.after_load_ready(state) is None
-+
-+
-+def test_a_load_that_compiles_on_its_first_image_does_that_early(engine):
-+    b, state = engine.b, engine.state
-+    state.after_load, state.speed_deferred, state.block_recorder = "ready", False, None
-+    assert b.after_load_ready(state) is True
-+    assert b.after_load_pass(state) is True
-+    assert "engage" not in b.log and engine.kicked == []
-+    state.generation_count = 1
-+    assert b.after_load_ready(state) is None
-+
-+
-+def test_a_starved_private_compile_makes_one_render_wait(monkeypatch):
-+    """Without the wait a full queue stays eager for good."""
-+    from types import SimpleNamespace
-+
-+    import core.inference.diffusion as d
-+
-+    calls = []
-+    job = SimpleNamespace(
-+        private = True,
-+        idle = True,
-+        held_s = 61.0,
-+        compiling = lambda: True,
-+        yields = lambda: False,
-+        stoppable = lambda: True,
-+        starved = lambda *a, **k: True,
-+        finish = lambda cancel: calls.append("finish") or 1.0,
-+        pause = lambda *a, **k: calls.append("pause") or (0.0, True),
-+    )
-+    state = SimpleNamespace(
-+        pipe = SimpleNamespace(_unsloth_loras = ()), offload_policy = "group", compile_cache_ctx = None
-+    )
-+    assert d._wait_or_pause_bg_compile(job, state, None, threading.Event()) is None
-+    assert calls == ["finish"]
-+    job.starved = lambda *a, **k: False
-+    assert d._wait_or_pause_bg_compile(job, state, None, threading.Event()) is job
-+    assert calls == ["finish", "pause"]
-+
-+
-+def _hooked(block):
-+    """The block's own forward behind an offload hook's reference, as a streamed block has it."""
-+    ref = _Ref(type(block).forward.__get__(block, type(block)))
-+    block.__dict__["ref"] = ref
-+    block.forward = lambda *args, **kwargs: ref.forward(*args, **kwargs)
-+    return ref
-+
-+
-+@pytest.mark.parametrize("fast_step", [False, True], ids = ["stock", "fast_step"])
-+def test_the_graphs_of_the_real_int8_block_outlive_the_private_copy(
-+    compiles, fast_step, monkeypatch
-+):
-+    """dynamo drops a graph when an object it guards on by identity is freed: nothing of the copy may be one."""
-+    import gc
-+    from types import SimpleNamespace
-+
-+    from core.inference import diffusion_native_quant as nq, diffusion_qwenimage21 as q21
-+    from .test_diffusion_cfg_pair import _q21, _q21_loop
-+
-+    count, backend = compiles
-+    model = _q21()
-+    nq.apply_native_weight_quant(
-+        model.transformer_blocks,
-+        "int8",
-+        filter_fn = lambda m, _n: isinstance(m, nn.Linear),
-+        act_int8 = True,
-+    )
-+    q21.uninstall()
-+    if fast_step:
-+        assert q21.install()
-+    try:
-+        refs = [_hooked(b) for b in model.transformer_blocks]
-+        rec = bg.recorder(model)
-+        want, _ = _q21_loop(model, steps = 3)
-+        assert rec.samples, rec.error
-+        model._unsloth_regional_compile_kwargs = {"backend": backend, "dynamic": True}
-+        monkeypatch.setattr(block_graph, "_group_offload_hook", lambda block: block)
-+        for ref, b in zip(refs, model.transformer_blocks):
-+            b._diffusers_hook = SimpleNamespace(_fn_refs = [ref])
-+            b._compiled_call_impl = object()  # as Module.compile leaves it
-+        assert block_graph.compile_below_offload_hooks(model) == len(refs)
-+        job = bg.arm_streamed(model, recorded = rec)
-+        assert job is rec and job.kick()
-+        job.wait()
-+        assert job.state == "done", job.error
-+        assert job._call is None  # the copy is gone
-+        gc.collect()
-+        done = len(count)
-+        assert done
-+        got, _ = _q21_loop(model, steps = 3)
-+        # stock diffusers hands the first block a slice of the joint sequence: one graph more, on main as here
-+        assert len(count) == done + (not fast_step), (done, len(count))
-+        done = len(count)
-+        _q21_loop(model, steps = 3, cond = False)  # other prompt lengths, no reference image
-+        assert len(count) == done, (done, len(count))
-+        assert torch.allclose(got, want, atol = 1e-4)
-+    finally:
-+        q21.uninstall()
-+
-+
-+def test_a_block_with_an_eager_prefill_still_reads_as_compiled():
-+    from core.inference.diffusion_cfg_batch import _compiled_callable
-+
-+    class Cached(nn.Module):
-+        def forward(
-+            self,
-+            x,
-+            kv_cache_mode = None,
-+        ):
-+            return x if kv_cache_mode == "extract" else x + 1
-+
-+    block = Cached()
-+    live = block.forward
-+    compiled = torch.compile(live, backend = "eager")
-+    call = block_graph._prefill_eager(compiled, live)
-+    assert call is not compiled and _compiled_callable(call) == _compiled_callable(compiled)
-+    assert _compiled_callable(call) and not _compiled_callable(live)
-+
-+
-+@pytest.mark.parametrize(
-+    "arch, engaged, facts, mode",
-+    [
-+        ("gfx1151", "int8", {}, "ready"),
-+        ("gfx1201", "int8", {}, None),  # not measured there
-+        ("gfx1151", None, {}, None),  # bf16 compiles from its third image
-+        ("gfx1151", "int8", {"compiled": False}, None),
-+        ("gfx1151", "int8", {"resident": False}, None),
-+        ("gfx1151", "int8", {"background": True}, None),
-+    ],
-+)
-+def test_strix_halo_int8_compiles_after_the_load(monkeypatch, arch, engaged, facts, mode):
-+    from types import SimpleNamespace
-+
-+    from core.inference import diffusion as d
-+    from core.inference import diffusion_transformer_quant as tq
-+    from core.inference import rocm_bf16
-+
-+    monkeypatch.setattr(tq, "_rocm_cuda", lambda target: True)
-+    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda t, i = None: arch)
-+    target = SimpleNamespace(device = "cuda", ordinal = 0)
-+    facts = {"compiled": True, "resident": True, "background": False, **facts}
-+    assert d._after_load_mode(None, target, engaged, **facts) == mode
-+    assert d._after_load_mode("fp16", target, engaged, **facts) == "deferred"
-+    monkeypatch.setattr(tq, "_rocm_cuda", lambda target: False)
-+    assert d._after_load_mode(None, target, engaged, **facts) is None
-diff --git a/studio/backend/tests/test_diffusion_fp16_card_int8.py b/studio/backend/tests/test_diffusion_fp16_card_int8.py
-index 4d221936c8..a2304f6891 100644
---- a/studio/backend/tests/test_diffusion_fp16_card_int8.py
-+++ b/studio/backend/tests/test_diffusion_fp16_card_int8.py
-@@ -560,3 +560,35 @@ def test_rdna_on_card_build_is_unchanged_on_cuda(nvidia, monkeypatch):
-     _cuda_on(monkeypatch)
-     for family in ("krea-2", "z-image", "qwen-image-2.1"):
-         assert tq.rdna_w8a8_host_quant_device(_target(torch.float16), family, "int8") is None
-+
-+
-+_COMPILED_LATER = ("Qwen/Qwen-Image-2.1", "unsloth/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo")
-+
-+
-+@pytest.mark.parametrize("base", _COMPILED_LATER)
-+def test_a_measured_int8_model_compiles_from_its_third_image(nvidia, monkeypatch, base):
-+    _cap(monkeypatch, (7, 5))
-+    reason = tq.fp16_deferred_compile_reason(_target(torch.float16), "qwen-image-2.1", base, "int8")
-+    assert reason and "T4" in reason
-+
-+
-+@pytest.mark.parametrize(
-+    "family, base, engaged, cap",
-+    [
-+        ("qwen-image-2.1", "Qwen/Qwen-Image-2.1", None, (7, 5)),  # the streamed fp16 build
-+        ("qwen-image-2.1", "Qwen/Qwen-Image-2.1", "fp8", (7, 5)),
-+        ("qwen-image-2.1", "someone/finetune", "int8", (7, 5)),
-+        ("qwen-image-2.1", None, "int8", (7, 5)),
-+        ("qwen-image-2.1", "Qwen/Qwen-Image-2.1", "int8", (8, 6)),
-+        ("qwen-image-2.1", "Qwen/Qwen-Image-2.1", "int8", None),
-+        # rendered in about a second: the compile (67 s on a T4) never pays back
-+        ("sdxl", "stabilityai/sdxl-turbo", "int8", (7, 5)),
-+        # its two-card pairs need the uncompiled denoiser
-+        ("flux.2-klein", "black-forest-labs/FLUX.2-klein-4B", "int8", (7, 5)),
-+    ],
-+)
-+def test_other_loads_on_an_fp16_card_stay_uncompiled(
-+    nvidia, monkeypatch, family, base, engaged, cap
-+):
-+    _cap(monkeypatch, cap)
-+    assert tq.fp16_deferred_compile_reason(_target(torch.float16), family, base, engaged) is None
-diff --git a/studio/backend/tests/test_diffusion_native_quant_fused.py b/studio/backend/tests/test_diffusion_native_quant_fused.py
-index 40a4023c8c..21945f1f63 100644
---- a/studio/backend/tests/test_diffusion_native_quant_fused.py
-+++ b/studio/backend/tests/test_diffusion_native_quant_fused.py
-@@ -528,3 +528,35 @@ def test_a_cpu_input_on_a_rocm_torch_is_not_judged_by_a_card_arch(monkeypatch):
-     )
-     nq._FUSED_STATE["fn"] = fn = lambda *_a: None
-     assert nq._fused_w8a8(torch.device("cpu")) is fn
-+
-+
-+@pytest.mark.parametrize("cutlass", [False, True])
-+def test_a_layer_served_compiled_stays_compiled_while_a_denoiser_compile_is_pending(
-+    monkeypatch, cutlass
-+):
-+    """Before, the image that waits for a pending compile ran every int8 layer on the eager maths: on a T4 it took 91 s
-+    instead of 71 s."""
-+    layer = _layer()
-+    calls = []
-+
-+    def fused(x2, rot_h, weight, scale, bias):
-+        calls.append(tuple(x2.shape))
-+        return x2.new_zeros(x2.shape[0], layer.out_features)
-+
-+    monkeypatch.setattr(nq, "_fused_w8a8", lambda *_a: fused)
-+    if cutlass:
-+        monkeypatch.setattr(
-+            type(layer),
-+            "_forward_cutlass16",
-+            lambda self, x2, rot_h, rows: fused(x2, rot_h, None, None, None),
-+        )
-+    x = torch.randn(64, 512, dtype = torch.bfloat16)
-+    with bg.force_eager():
-+        assert (
-+            layer._forward_fused(x) is None and calls == []
-+        )  # nothing compiled yet: nothing may compile now
-+    assert layer._forward_fused(x) is not None
-+    with bg.force_eager():
-+        assert layer._forward_fused(x) is not None  # warm: stays compiled
-+        assert layer._forward_fused(x.float()) is None  # another dtype would compile
-+    assert len(calls) == 2
-diff --git a/studio/backend/tests/test_diffusion_offload_prefetch.py b/studio/backend/tests/test_diffusion_offload_prefetch.py
-index cd2f5ca714..1c2ae8c410 100644
---- a/studio/backend/tests/test_diffusion_offload_prefetch.py
-+++ b/studio/backend/tests/test_diffusion_offload_prefetch.py
-@@ -891,3 +891,45 @@ def test_streamed_onload_of_a_compiled_wrapper_weight_does_not_swap(monkeypatch)
-         got = compiled(x)
-     assert torch.equal(got, torch.nn.functional.linear(x, two.TwoTensor(w + 1, w + 2), lin.bias))
-     torch._dynamo.reset()
-+
-+
-+def test_a_forward_that_raises_keeps_the_order_of_the_one_before():
-+    """Kept as the order, the groups an aborted forward reached would leave the next one without prefetch."""
-+    whole, groups, _log = _cpu_prefetcher("abcdef", depth = 2)
-+    _forward(whole, groups)
-+    whole.stats["prefetched"] = 0
-+    _forward(whole, groups)
-+    pf, groups, log = _cpu_prefetcher("abcdef", depth = 2)
-+    _forward(pf, groups)
-+    order = list(pf.order)
-+    pf.begin()
-+    for g in groups[:2]:
-+        pf.onload(g)
-+    pf.end(aborted = True)
-+    assert pf.order == order and not pf.ready and pf.inflight_bytes == 0
-+    pf.stats["prefetched"] = 0
-+    _forward(pf, groups)
-+    assert pf.stats["prefetched"] == whole.stats["prefetched"] == 6
-+    fresh, groups, _log = _cpu_prefetcher("abcdef", depth = 2)
-+    fresh.begin()
-+    fresh.onload(groups[0])
-+    fresh.end(aborted = True)
-+    assert fresh.order == []  # nothing to go by yet: the next forward records one
-+
-+
-+def test_the_hook_of_a_stream_tells_a_raise_from_an_end():
-+    """torch's contract the hooks rely on: an always-called forward hook gets None when the forward raised."""
-+    seen = []
-+
-+    class Net(torch.nn.Module):
-+        def forward(self, x):
-+            if x.sum() < 0:
-+                raise ValueError
-+            return x
-+
-+    net = Net()
-+    net.register_forward_hook(lambda _m, _a, out: seen.append(out is None), always_call = True)
-+    net(torch.ones(1))
-+    with pytest.raises(ValueError):
-+        net(-torch.ones(1))
-+    assert seen == [False, True]
-diff --git a/studio/backend/tests/test_diffusion_pipeline_prequant.py b/studio/backend/tests/test_diffusion_pipeline_prequant.py
-index dedc435d6d..0c75811900 100644
---- a/studio/backend/tests/test_diffusion_pipeline_prequant.py
-+++ b/studio/backend/tests/test_diffusion_pipeline_prequant.py
-@@ -1977,6 +1977,66 @@ def test_a_family_measured_slow_eager_compiles_bf16_from_render_1(
-         assert reason in status["resolved"]["speed_mode"]["reason"]
- 
- 
-+@pytest.mark.parametrize("reason, speed", [("T4: 1.25x", None), (None, None), ("T4: 1.25x", "off")])
-+def test_a_measured_int8_model_on_an_fp16_card_defers_its_compile(
-+    fake_runtime, monkeypatch, reason, speed
-+):
-+    backend, spy = _load_backend(monkeypatch)
-+    asked, raced = [], []
-+    monkeypatch.setattr(
-+        dmod,
-+        "fp16_deferred_compile_reason",
-+        lambda _t, family, base, engaged: asked.append((family, base, engaged)) or reason,
-+    )
-+    monkeypatch.setattr(dmod, "compile_eligible", lambda *_a, **_k: True)
-+    monkeypatch.setattr(dmod, "fp16_compile_explicit_only", lambda _t: True)
-+    monkeypatch.setattr(dmod, "fp16_card_native_scheme", lambda *_a, **_k: "int8")
-+    monkeypatch.setattr(dmod, "_native_quant_needs_compile", lambda *_a, **_k: False)
-+    monkeypatch.setattr(
-+        dmod,
-+        "apply_attention_backend",
-+        lambda *_a, **k: raced.append(k["speed_active"]),
-+    )
-+    status = _load(
-+        backend,
-+        speed_mode = speed,
-+        _pipeline_prequant_planned = None,
-+        _pipeline_prequant_skipped = (),
-+    )
-+    engaged = reason is not None and speed is None
-+    # Speed off keeps the full-precision build under Auto
-+    assert bool(spy.quantised) is (speed is None) and backend._state.speed_mode == "off"
-+    assert backend._state.speed_deferred is engaged
-+    assert (reason or "-") in status["resolved"]["speed_mode"]["reason"] or not engaged
-+    # the first two images run as before: the int8 attention race does not wait for the compile
-+    assert raced == [speed is None]
-+    if speed is None:
-+        assert asked == [("z-image", Z_IMAGE_REPO, backend._state.transformer_quant)]
-+
-+
-+def test_the_background_compile_takes_studios_own_int8_layers_only(monkeypatch):
-+    seen = []
-+    monkeypatch.setattr(
-+        dmod.bg_compile, "select_module", lambda _pipe, **k: seen.append(k["quantized"])
-+    )
-+    for native, quant in ((True, "int8"), (False, "int8"), (False, None)):
-+        monkeypatch.setattr(
-+            "core.inference.diffusion_native_quant.is_native_quantised", lambda _m, n = native: n
-+        )
-+        dmod._bg_compile_module(
-+            types.SimpleNamespace(transformer = object()),
-+            speed_optims = ("compiled",),
-+            speed_mode = "default",
-+            transformer_quant = quant,
-+            gguf_transformer = False,
-+            offload_policy = "none",
-+            transformer_cache = None,
-+            cache_auto = False,
-+            target = types.SimpleNamespace(device = "cuda", backend = "cuda"),
-+        )
-+    assert seen == [False, True, False]
-+
-+
- def test_only_moss_image_carries_the_render_1_compile_reason():
-     from core.inference.diffusion_families import _FAMILIES
-     from core.inference.family_profile import compile_from_render_one_reason
-diff --git a/studio/backend/tests/test_diffusion_small_host_prefetch.py b/studio/backend/tests/test_diffusion_small_host_prefetch.py
-index 6712ae40ea..5859b5abc8 100644
---- a/studio/backend/tests/test_diffusion_small_host_prefetch.py
-+++ b/studio/backend/tests/test_diffusion_small_host_prefetch.py
-@@ -654,3 +654,17 @@ def test_released_resident_groups_are_fenced():
-             torch.cuda.synchronize()
-             assert torch.equal(got, want)
-     assert pf.error is None and pf.stats["prefetched"] > 0
-+
-+
-+def test_an_encode_that_raises_keeps_the_order_of_the_one_before():
-+    groups = [_FakeGroup(f"g{i}", 10) for i in range(6)]
-+    pf = _FakePrefetcher(groups)
-+    _forward(pf, groups)
-+    order = list(pf.order)
-+    pf.begin()
-+    pf.onload(groups[0])
-+    pf.end(aborted = True)
-+    assert pf.order == order and pf.worker is None and not pf.ready
-+    pf.stats["prefetched"] = 0
-+    _forward(pf, groups)
-+    assert pf.stats["prefetched"] == 6
-diff --git a/studio/backend/tests/test_diffusion_speed.py b/studio/backend/tests/test_diffusion_speed.py
-index 26ea0081a7..330f49dd76 100644
---- a/studio/backend/tests/test_diffusion_speed.py
-+++ b/studio/backend/tests/test_diffusion_speed.py
-@@ -3431,7 +3431,10 @@ def test_the_load_races_int8_attention_by_the_unset_speed_rule():
-         for k in c.keywords
-         if k.arg == "speed_active" and "True" != ast.unparse(k.value)
-     ]
--    assert loads == ["int8_attention_speed_active(speed_mode, effective_speed, speed_deferred)"]
-+    # an int8 load that compiles from its 3rd image on an fp16 card races from the first one
-+    assert loads == [
-+        "int8_attention_speed_active(speed_mode, effective_speed, speed_deferred and fp16_deferred is None)"
-+    ]
-     unset = [ast.unparse(k.value) for c in calls for k in c.keywords if k.arg == "speed_unset_only"]
-     assert unset == ["effective_speed == SPEED_OFF"]
- 

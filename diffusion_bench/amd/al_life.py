@@ -7,7 +7,7 @@ from core.inference import diffusion as D
 from core.inference import diffusion_batch_idle_race as IDLE
 
 assert os.path.realpath(D.__file__).startswith(os.path.realpath(CK)), D.__file__
-HEAD = hasattr(D, "_after_load_mode")
+HEAD = hasattr(D.DiffusionBackend, "after_load_pass")
 MODEL = "Qwen/Qwen-Image-2.1"
 LORA = "prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA:Qwen-Image-2.1-Natural-Exposure-LoRA-4000.safetensors"
 G = 1 << 30
@@ -17,6 +17,9 @@ CUR = {}
 
 
 def avail():
+    if os.name == "nt":
+        import psutil
+        return psutil.virtual_memory().available / G
     return int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) / (1 << 20)
 
 
@@ -104,9 +107,9 @@ def wait_pass_end(limit = 60):
     return time.time() - t
 
 
-def image(name, loras = None, seed = 7):
+def image(name, loras = None, seed = 7, steps = 8):
     with phase(name) as kw:
-        res = e.generate(prompt = "a red fox in fresh snow, morning light", width = 1024, height = 1024, steps = 8, seed = seed, loras = loras)
+        res = e.generate(prompt = "a red fox in fresh snow, morning light", width = 1024, height = 1024, steps = steps, seed = seed, loras = loras)
         im = res["images"][0].convert("RGB")
         kw["sha"] = hashlib.sha256(im.tobytes()).hexdigest()[:12]
     im.save(OUT.replace(".json", f"_{name}.png"))
@@ -124,6 +127,9 @@ try:
         with phase("idle") as kw:
             kw["waited"] = round(wait_pass_end(), 1)
         image("first"); image("second")
+    elif PART.startswith("gap"):  # the user clicks N seconds after the load
+        load(); running = in_pass(); time.sleep(float(PART[3:])); say("click", after = float(PART[3:]), pass_running = in_pass())
+        image("first", steps = 25); image("second", steps = 25)
     elif PART == "stop":
         load()
         started = wait_pass_start(); time.sleep(1.5)
@@ -161,6 +167,43 @@ try:
         say("replaced_during_the_pass", pass_running = still, alloc = torch.cuda.memory_allocated() / G, card_left = used() - u0)
         wait_pass_end(); image("after_replace"); e.unload()
         load("load_last"); wait_pass_end(); image("after_unload")
+    elif PART == "late":
+        # an unload at many moments of the pass and right after a click: never near the old 10 s wait
+        torch.cuda.init(); u0 = used()
+        for i, wait in enumerate((0.0, 0.1, 0.2, 0.4, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0)):
+            load(f"late_load_{i}"); started = wait_pass_start(); time.sleep(wait); still = in_pass()
+            err = []
+            def click():
+                try: e.generate(prompt = "a boat", width = 1024, height = 1024, steps = 8, seed = 1); err.append("rendered")
+                except BaseException as x: err.append(type(x).__name__)
+            th = threading.Thread(target = click) if i % 2 else None
+            if th: th.start(); time.sleep(0.05)
+            t = time.perf_counter(); e.unload(); s = time.perf_counter() - t
+            if th: th.join(120)
+            time.sleep(2)
+            say("late_unload", wait = wait, click = bool(th), pass_running = started, pass_running_at_unload = still, s = s, ended = err, state_gone = e._state is None, card_left = used() - u0)
+        load("load_last"); wait_pass_end(); image("after_late")
+    elif PART == "left":
+        # what stays on the card after an unload; same steps on main and on the change
+        import gc
+        torch.cuda.init(); u0 = used()
+        def left(name, **kw):
+            time.sleep(2); a2 = used() - u0; r2 = torch.cuda.memory_reserved() / G; al = torch.cuda.memory_allocated() / G
+            time.sleep(13); a15 = used() - u0
+            gc.collect(); g = used() - u0; torch.cuda.empty_cache(); time.sleep(1)
+            say("left_" + name, after_2s = a2, reserved_2s = r2, alloc_2s = al, after_15s = a15, after_gc = g, after_gc_empty = used() - u0, ram_avail = avail(), **kw)
+        for i, name in enumerate(("plain", "after_image", "click_1s", "click_3s", "click_6s", "plain_again")):
+            load("load_" + name); time.sleep(12); err = []
+            if name == "after_image": image("img")
+            th = None
+            if name.startswith("click"):
+                def click():
+                    try: e.generate(prompt = "a boat", width = 1024, height = 1024, steps = 8, seed = 1); err.append("rendered")
+                    except BaseException as x: err.append(type(x).__name__)
+                th = threading.Thread(target = click); th.start(); time.sleep(float(name[6]))
+            t = time.perf_counter(); e.unload(); s = time.perf_counter() - t
+            if th: th.join(120)
+            left(name, s = s, ended = err)
     elif PART == "lora":
         L = [(LORA, 1.0)]
         load("load_lora", L)
