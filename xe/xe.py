@@ -30,8 +30,8 @@ ASSETS = {
                 "uvk": (REL + "app-b13171-mix-036ab38-windows-x64-vulkan.zip", "d2f37e8814f283af8f75ec906319995f8c0a18666cd93e35207f2776a6864280"),
                 "m": (UP + "llama-b13638-bin-win-rocm-10.0-x64.zip", "5e0fffdb6921c7ba9b1bcec13cb508ad5192d95775dac4c3c95f6fbd38e92a7c"),
                 "mv": (UP + "llama-b13638-bin-win-vulkan-x64.zip", "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05")}}
-REL15 = "https://github.com/unslothai/llama.cpp/releases/download/b13559-mix-79559e3/app-b13559-mix-79559e3-linux-x64-"
-ASSETS["linux"].update(u15=(REL15 + "rocm-gfx1151.tar.gz", "30f026116a2f76b92159c6e09b5cde1ee830d4b2e93b164937ea86eca6ec26c1"), u15vk=(REL15 + "vulkan.tar.gz", "562df61eb61a0bbf9162daa8256c2b8ac8720189deef0d67b3843818867e1280"))
+REL15 = "https://github.com/unslothai/llama.cpp/releases/download/b13656-mix-d67e382/app-b13656-mix-d67e382-linux-x64-"
+ASSETS["linux"].update(u15=(REL15 + "rocm-gfx1151.tar.gz", "e0e5afb80b05df52970c2e080f95197d1968491a727e238d0932f8cbdedd947b"), u15vk=(REL15 + "vulkan.tar.gz", "451c1e45dc5739a3c84e19d8def7249df939154a9749d0dbabba275c268a9d8a"))
 VK = ("uvk", "mv", "u15vk")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
@@ -514,7 +514,7 @@ def main():
         src = a.studio_src or os.path.join(W, "unsloth")
         if not a.studio_src:
             subprocess.run(["git", "clone", "-q", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
-            subprocess.run(["git", "-C", src, "checkout", "-q", "da89fd8071a045eeb56bf81d6f0ee1e91c70e353"], check=True, timeout=600)
+            subprocess.run(["git", "-C", src, "checkout", "-q", "4d97df7160a9f70bb2ac393bcfaf72f26cfdb159"], check=True, timeout=600)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); status["studio_commit"] = cl; status["torch_gpu"] = cap_gpu
         pb = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "backend_probe.py"), os.path.join(src, "studio")], capture_output=True,
