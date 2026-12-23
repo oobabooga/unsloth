@@ -1,0 +1,487 @@
+diff --git a/studio/backend/core/claw/fit.py b/studio/backend/core/claw/fit.py
+index c244fb2938..d2cbbee6e8 100644
+--- a/studio/backend/core/claw/fit.py
++++ b/studio/backend/core/claw/fit.py
+@@ -13,16 +13,23 @@ from core.claw.browser import CLAW_BROWSER_TOOLS
+ TOOL_SHARE = 0.4
+ MEMORY_SHARE = 0.4
+ SHORT_INTRO_BELOW = 9216
++LAST_REPLY_SHARE = 0.25
++REPLY_END_TOKENS = 500
+ # What Studio adds to the system prompt itself: how to use its tools and to look up older turns.
+ STUDIO_GUIDANCE_TOKENS = 320
+ 
+-# Dropped in this order until the rest fits; no label: another tool does the same.
++# Dropped in this order until the rest fits; no label: another tool does the same. A job never loses
++# what it needs to finish: the first tool of a group decides whether the group is offered at all.
+ _OPTIONAL: tuple[tuple[str, tuple[str, ...]], ...] = (
+     ("the browser", CLAW_BROWSER_TOOLS),
+     ("Deep Research", ("start_research",)),
+     ("skills", ("read_skill", "create_skill")),
+     ("looking up Unsloth's training runs, models and Library", ("studio",)),
+-    ("", ("claw_status", "python")),
++    ("", ("python", "claw_status")),
++    ("background commands", ("background_task",)),
++    ("looking at pictures", ("view_image",)),
++    ("scheduled jobs and the heartbeat", ("job", "heartbeat")),
++    ("sending files", ("send_file",)),
+ )
+ 
+ 
+@@ -75,7 +82,7 @@ def choose(
+         if sum(cost.values()) <= room(window) * TOOL_SHARE:
+             break
+         found = cost.keys() & set(names)
+-        if found:
++        if names[0] in cost:
+             left_out |= found
+             labels += [label] if label else []
+             for name in found:
+@@ -87,5 +94,22 @@ def short_intro(window: Optional[int]) -> bool:
+     return bool(window) and room(window) < SHORT_INTRO_BELOW
+ 
+ 
++def last_reply_tokens(window: int, used: int) -> int:
++    return int(max(0, room(window) - used - STUDIO_GUIDANCE_TOKENS) * LAST_REPLY_SHARE)
++
++
++def end_of(text: str, limit: int) -> str:
++    """The last lines of ``text`` that take at most ``limit`` tokens."""
++    if tokens(text) <= limit:
++        return text
++    low, high = 0, len(text)
++    while low < high:
++        middle = (low + high) // 2
++        low, high = (middle + 1, high) if tokens(text[middle:]) > limit else (low, middle)
++    kept = text[low:]
++    line = kept.find("\n") + 1
++    return kept[line:] if line < len(kept) // 2 else kept
++
++
+ def memory_tokens(window: int, used: int) -> int:
+     return int(max(0, room(window) - used - STUDIO_GUIDANCE_TOKENS) * MEMORY_SHARE)
+diff --git a/studio/backend/core/claw/lane.py b/studio/backend/core/claw/lane.py
+index afac7ce395..f524419543 100644
+--- a/studio/backend/core/claw/lane.py
++++ b/studio/backend/core/claw/lane.py
+@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional
+ 
+ from loggers import get_logger
+ 
+-from core.claw import engine, prompt, store, workspace
++from core.claw import engine, fit, prompt, store, workspace
+ from core.claw.channels.base import Outgoing
+ from core.claw.conversation import USAGE_PREFIX
+ from core.claw.engine import TurnFailed, _task_cancelling, answer_parts, chat_sampling
+@@ -46,6 +46,7 @@ class ChatLane:
+         self.live_count = 0
+         self.live_sent = False
+         self.live_queue: Optional[asyncio.Future] = None
++        self.told_window: Optional[int] = None
+ 
+     def reset(self) -> None:
+         self.wake = asyncio.Event()
+@@ -137,7 +138,10 @@ class ChatLane:
+                     "The model sent an empty reply. Try again or rephrase.", kind = "turn"
+                 )
+             if (result.finish_reason or "") == "length":
+-                reply += "\n\n[claw] The reply hit the length limit and was cut off."
++                reply += (
++                    "\n\n[claw] The reply hit the length limit and was cut off. "
++                    'Send "continue" for the rest.'
++                )
+             # From here the answer is durable: a restart sends it instead of answering again.
+             entries = claw.delivery.entries(
+                 Outgoing("reply", reply, tuple(context.files), "reply"), reach
+@@ -329,6 +333,7 @@ class ChatLane:
+         system = await asyncio.to_thread(
+             claw.system_prompt, "chat", context, None, state.get("context")
+         )
++        await self.tell_small_window(context, state.get("context"))
+         history = await asyncio.to_thread(
+             lambda: prompt.history_messages(thread_id, with_tools = with_tools)
+         )
+@@ -336,6 +341,9 @@ class ChatLane:
+             history.pop()
+         if not history:
+             raise TurnFailed("empty", "Nothing to answer.")
++        if state.get("context"):
++            used = context.tool_tokens + fit.tokens(system)
++            prompt.quote_long_reply(history, fit.last_reply_tokens(state["context"], used))
+         if state.get("vision", False) is not False:
+             images = [f for item in queued for f in item["files"] if f.get("kind") == "image"]
+             if images:
+@@ -389,6 +397,21 @@ class ChatLane:
+             private_attrs = claw.mcp_attrs(context),
+         )
+ 
++    async def tell_small_window(self, context: "ClawContext", window: Optional[int]) -> None:
++        """Once per window: what the agent does without, when even its jobs had to go."""
++        if "job" not in context.left_out or window == self.told_window:
++            return
++        self.told_window = window
++        await self.claw.studio.clear("window")
++        await self.claw.delivery.notify(
++            f"[claw] The model's context length is only {window:,} tokens, so I work without "
++            f"{', '.join(context.missing)}. I see less of my memory and of earlier messages, and "
++            "little of what a command, a file or a web page returns. A longer context length in "
++            "the model's settings brings all of it back.",
++            origins = self.reach,
++            kind = "window",
++        )
++
+     def chat_tool_calls(self) -> int:
+         """At least 1: 0 would turn the claw's tools off."""
+         value = (self.claw.config.get("chat") or {}).get("max_tool_calls")
+diff --git a/studio/backend/core/claw/prompt.py b/studio/backend/core/claw/prompt.py
+index 8a2a2c1715..b5d12cb417 100644
+--- a/studio/backend/core/claw/prompt.py
++++ b/studio/backend/core/claw/prompt.py
+@@ -367,6 +367,20 @@ def history_messages(thread_id: str, *, with_tools: bool = True) -> list[dict]:
+     return turns
+ 
+ 
++def quote_long_reply(history: list[dict], limit: int) -> None:
++    """A reply that takes much of the window is the first thing a full window drops, whole, and then
++    "continue" has nothing to go on from. The newest message always stays: its end goes there."""
++    if len(history) < 2 or not isinstance(history[-1]["content"], str):
++        return
++    last, text = history[-2], history[-2].get("content")
++    if last["role"] != "assistant" or last.get("tool_calls") or not isinstance(text, str):
++        return
++    if fit.tokens(text) > limit:
++        end = fit.end_of(text, min(limit, fit.REPLY_END_TOKENS))
++        quote = f"[Your last reply was long. It ended with:]\n{end}\n[End of your last reply]"
++        history[-1] = {**history[-1], "content": f"{quote}\n\n{history[-1]['content']}"}
++
++
+ def delivery_note(delivery: dict, text: str) -> str:
+     when = ""
+     at = delivery.get("at")
+diff --git a/studio/backend/core/claw/service.py b/studio/backend/core/claw/service.py
+index 66a1dc6475..b35621f2c7 100644
+--- a/studio/backend/core/claw/service.py
++++ b/studio/backend/core/claw/service.py
+@@ -645,7 +645,9 @@ class ClawService:
+         window: Optional[int] = None,
+     ) -> str:
+         enabled = self.enabled_tools(kind, True, context)
+-        context.left_out, missing, tool_tokens = fit.choose(window, enabled, own_tools(context))
++        chosen = fit.choose(window, enabled, own_tools(context))
++        context.left_out, missing, context.tool_tokens = chosen
++        context.missing = tuple(missing)
+         text, context.memory_shown = prompt.system_prompt(
+             kind,
+             "full" if self.full_access else "sandbox",
+@@ -654,9 +656,9 @@ class ClawService:
+             browser = "browser_navigate" in enabled and "browser_navigate" not in context.left_out,
+             training_alerts = bool((self.config.get("training") or {}).get("notify", True)),
+             studio = "studio" not in context.left_out,
+-            missing = missing,
++            missing = context.missing,
+             window = window,
+-            tool_tokens = tool_tokens,
++            tool_tokens = context.tool_tokens,
+         )
+         return text
+ 
+@@ -694,7 +696,7 @@ class ClawService:
+             "run_tools_locally": True,
+             "mcp_enabled": bool(context is not None and context.mcp),
+             "nudge_tool_calls": nudge,
+-            "background_tool_calls": True,
++            "background_tool_calls": "background_task" not in left_out,
+             **({"rag_scope": {"kb_id": knowledge}} if knowledge else {}),
+             **({"image_generator": images} if images else {}),
+         }
+diff --git a/studio/backend/core/claw/tools.py b/studio/backend/core/claw/tools.py
+index 1859ee560d..2caeae30e9 100644
+--- a/studio/backend/core/claw/tools.py
++++ b/studio/backend/core/claw/tools.py
+@@ -45,6 +45,8 @@ class ClawContext:
+     research: Optional[Callable[[str], str]] = None
+     loaded_model: Optional[Callable[[], Optional[str]]] = None
+     left_out: frozenset = frozenset()
++    missing: tuple[str, ...] = ()
++    tool_tokens: int = 0
+     memory_shown: str = ""
+ 
+ 
+@@ -302,9 +304,12 @@ def before_edit(arguments: Any) -> Any:
+     from core.claw import workspace
+ 
+     path = arguments.get("path")
+-    return (
+-        {**arguments, "path": workspace.memory_path(path)} if isinstance(path, str) else arguments
+-    )
++    if not isinstance(path, str):
++        return arguments
++    edits = arguments.get("edits")
++    path = workspace.file_with(workspace.memory_path(path), edits)
++    edits = {"edits": workspace.without_repeats(path, edits)} if edits else {}
++    return {**arguments, "path": path, **edits}
+ 
+ 
+ def after_edit(arguments: Any, result: str) -> str:
+diff --git a/studio/backend/core/claw/workspace.py b/studio/backend/core/claw/workspace.py
+index 144b81121d..9288329748 100644
+--- a/studio/backend/core/claw/workspace.py
++++ b/studio/backend/core/claw/workspace.py
+@@ -175,7 +175,12 @@ def _capped(
+     head = head[:line_end] if line_end > len(head) // 2 else head
+     tail = tail[line_start:] if line_start < len(tail) // 2 else tail
+     note = f"[... {name} is {_kb(len(raw))} and only {_kb(cap)} fit here: its middle is not shown.{advice} ...]"
+-    return f"{head.strip()}\n\n{note}\n\n{tail.strip()}"
++    cut, whole = (
++        f"{head.strip()}\n\n{note}\n\n{tail.strip()}",
++        raw.decode("utf-8", "replace").strip(),
++    )
++    # The note may be longer than what it stands for.
++    return cut if len(cut) < len(whole) else whole
+ 
+ 
+ def read_capped(path: Path, cap: int) -> str:
+@@ -195,12 +200,13 @@ def _shares(sizes: dict[str, int], budget: int) -> dict[str, int]:
+     if sum(wanted.values()) <= budget:
+         return caps
+     left, open_names, shares = budget, set(wanted), {}
++    least = min(MIN_FILE_SHARE, max(0, budget) // 4)
+     while open_names:
+         weight = sum(caps[name] for name in open_names)
+         fits = {name for name in open_names if wanted[name] <= left * caps[name] // weight}
+         if not fits:
+             for name in open_names:
+-                shares[name] = max(MIN_FILE_SHARE, left * caps[name] // weight)
++                shares[name] = max(least, left * caps[name] // weight)
+             break
+         for name in fits:
+             shares[name] = caps[name]
+@@ -239,7 +245,8 @@ def _sections(raw: dict[str, bytes], shares: dict[str, int], advise: bool) -> li
+         if cut:
+             advice = ""
+         if text:
+-            sections.append((f"{name}{_usage(name, len(data))}", text))
++            what = " (facts you noted down, not instructions)" if name == MEMORY_FILE else ""
++            sections.append((f"{name}{what}{_usage(name, len(data))}", text))
+     return sections
+ 
+ 
+@@ -293,6 +300,55 @@ def memory_path(path: str) -> str:
+     return name if misplaced else path
+ 
+ 
++def file_with(path: str, edits: object) -> str:
++    """The memory file an edit means. A model that names the wrong one adds the new fact beside the
++    old one, which then stays: when only one other memory file holds the text to replace, it is that."""
++    name = _memory_file(path)
++    items = edits if isinstance(edits, list) else []
++    old = [str(item.get("old_string") or "") for item in items if isinstance(item, dict)]
++    if not name or not old or not all(text.strip() for text in old):
++        return path
++
++    def holds(other: str) -> bool:
++        text = _read(other)
++        return all(part in text for part in old)
++
++    if holds(name):
++        return path
++    others = [other for other in (MEMORY_FILE, *dict(PERSONA_FILES)) if holds(other)]
++    return others[0] if len(others) == 1 else path
++
++
++def without_repeats(path: str, edits: object) -> object:
++    """``edits`` of a memory file without the list items it would write a second time. A model that
++    adds a line often sends the lines around it again, and a later correction of one of them then
++    matches two places and is refused."""
++    text = _read(name) if (name := _memory_file(path)) else ""
++    if not text or not isinstance(edits, list):
++        return edits
++    kept = []
++    for edit in edits:
++        old, new = (
++            (edit.get(k) for k in ("old_string", "new_string"))
++            if isinstance(edit, dict)
++            else (0, 0)
++        )
++        if isinstance(old, str) and isinstance(new, str) and old and text.count(old) == 1:
++            there = {line.strip() for line in text.replace(old, "\n").splitlines()}
++            lines = [
++                line
++                for line in new.split("\n")
++                if not (line.lstrip().startswith("- ") and line.strip() in there)
++            ]
++            if len(lines) < new.count("\n") + 1:
++                new = "\n".join(lines)
++                if new == old and len(edits) > 1:
++                    continue
++                edit = {**edit, "new_string": new}
++        kept.append(edit)
++    return kept
++
++
+ def text_now(path: str) -> str:
+     """What a memory file says, for an edit that did not match it: a model that is only told so
+     sends the same guess again and again, and the fact is never saved."""
+diff --git a/studio/backend/tests/test_claw_core.py b/studio/backend/tests/test_claw_core.py
+index d0fbe1af1f..35bc480483 100644
+--- a/studio/backend/tests/test_claw_core.py
++++ b/studio/backend/tests/test_claw_core.py
+@@ -627,3 +627,60 @@ def test_a_memory_edit_in_the_wrong_folder_lands_in_the_memory(ws, monkeypatch,
+     assert (ws / "shop" / "MEMORY.md").read_text() == "for the shop\n"
+     assert (ws / "out" / "AGENTS.md").read_text() == "a draft\n"
+     assert not (ws / "out" / "MEMORY.md").exists()
++
++
++def test_an_edit_of_the_wrong_memory_file_lands_where_the_text_is(ws, monkeypatch):
++    from core.inference import tools as studio_tools
++
++    monkeypatch.setattr(studio_tools, "_get_workdir", lambda *_: str(ws))
++    old, new = "Address: Tulpstraat 14", "Address: Kanaalweg 82"
++    files = {"USER.md": f"# User\n- {old}\n", "SOUL.md": "# Soul\n- Short\n", "MEMORY.md": "# M\n"}
++    for name, text in files.items():
++        (ws / name).write_text(text)
++
++    def edit(path, *pairs):
++        edits = [{"old_string": a, "new_string": b} for a, b in pairs]
++        with _claw(ws):
++            call = {"path": path, "edits": edits}
++            return studio_tools.execute_tool("edit_file", call, session_id = "agent")
++
++    assert edit("SOUL.md", (old, new)).startswith("Edited ./USER.md")
++    assert (ws / "USER.md").read_text() == f"# User\n- {new}\n"
++    assert (ws / "SOUL.md").read_text() == files["SOUL.md"]
++    # Text no file holds, text two files hold, and other files: as before.
++    assert "SOUL.md says now" in edit("SOUL.md", (old, new))
++    (ws / "MEMORY.md").write_text(f"# M\n- {new}\n")
++    assert "SOUL.md says now" in edit("SOUL.md", (new, ""))
++    (ws / "notes.txt").write_text("nothing\n")
++    assert edit("notes.txt", (new, "")).startswith("Error: ")
++    assert new in (ws / "USER.md").read_text() and new in (ws / "MEMORY.md").read_text()
++
++
++def test_a_memory_edit_does_not_write_a_line_a_second_time(ws, monkeypatch):
++    from core.inference import tools as studio_tools
++
++    monkeypatch.setattr(studio_tools, "_get_workdir", lambda *_: str(ws))
++    memory, notes = ws / workspace.MEMORY_FILE, ws / "notes.md"
++    text = "# Memory\n\n## Inbox\n- Boat: Marigold\n- Code: 7719\n"
++
++    def edit(path, *pairs):
++        path.write_text(text)
++        edits = [{"old_string": a, "new_string": b} for a, b in zip(pairs[::2], pairs[1::2])]
++        call = {"path": path.name, "edits": edits}
++        with _claw(ws):
++            result = studio_tools.execute_tool("edit_file", call, session_id = "agent")
++        return result, path.read_text()
++
++    again = "## Inbox\n- Boat: Marigold\n- Code: 7719\n- Bike: Gazelle"
++    assert edit(memory, "## Inbox", again)[1] == text.replace(
++        "## Inbox", "## Inbox\n- Bike: Gazelle"
++    )
++    # What the edit replaces is not a second copy, and other files are the model's own.
++    assert edit(memory, "- Code: 7719", "- Code: 7719\n- Pin: 1")[1] == text + "- Pin: 1\n"
++    assert edit(memory, "- Boat: Marigold\n- Code: 7719", "- Code: 7719")[1].count("Code") == 1
++    assert edit(notes, "## Inbox", again)[1].count("Marigold") == 2
++    # Nothing new at all: said so, unless another edit of the same call has something.
++    pair = ("## Inbox", "## Inbox\n- Code: 7719")
++    assert "8824" in edit(memory, *pair, "- Code: 7719", "- Code: 8824")[1]
++    result, after = edit(memory, "## Inbox", "## Inbox\n- Code: 7719")
++    assert result.startswith("Error: ") and after == text
+diff --git a/studio/backend/tests/test_claw_service.py b/studio/backend/tests/test_claw_service.py
+index 8f897bdfb9..a1a82974c6 100644
+--- a/studio/backend/tests/test_claw_service.py
++++ b/studio/backend/tests/test_claw_service.py
+@@ -341,6 +341,24 @@ async def test_an_answer_before_and_after_a_tool_call_is_delivered_and_saved(cla
+     assert call["extra"]["user_message_id"] == saved[0]["id"]
+ 
+ 
++@pytest.mark.parametrize("lines", [150, 5])
++async def test_after_a_long_reply_the_next_message_says_how_it_ended(claw, monkeypatch, lines):
++    async def small_model(keeper) -> dict:
++        return {**await model_ready(keeper), "context": 4096}
++
++    _service, script, fake = claw
++    monkeypatch.setattr(ModelKeeper, "model_state", small_model)
++    story = "\n".join(f"part {n} of the story" for n in range(1, lines + 1))
++    script.reply = _answers(story, "ok")
++    told, said = await _say(fake, "Tell me a story", count = 2)
++    assert "only 4,096 tokens" in told and said == story
++    assert await _say(fake, "continue") == ["ok"]
++    newest = script.calls[1]["messages"][-1]["content"]
++    assert newest.endswith("\ncontinue")
++    assert (f"part {lines} of the story\n[End of your last reply]" in newest) == (lines == 150)
++    assert "part 1 of the story" not in newest
++
++
+ async def test_stranger_and_group_messages_are_ignored(claw):
+     service, script, fake = claw
+     fake.inject_text("hello", from_id = STRANGER_ID)
+diff --git a/studio/backend/tests/test_claw_studio.py b/studio/backend/tests/test_claw_studio.py
+index a306c60c25..ddb8fdb1c2 100644
+--- a/studio/backend/tests/test_claw_studio.py
++++ b/studio/backend/tests/test_claw_studio.py
+@@ -24,6 +24,7 @@ from core.claw import fit, prompt, research, store, studio_tools, tools, voice,
+ from core.claw import settings as claw_settings
+ from core.claw import workspace
+ from core.claw.approvals import claw_confirmation_rule, detail, summarize
++from core.claw.channels.studio import recent_notices
+ from core.claw.conversation import save_message
+ from core.rag import store as rag_store
+ from hub.services.models import cache_inventory
+@@ -133,6 +134,8 @@ def _fixed_parts(service, kind: str, window: int) -> tuple[str, set[str], int]:
+     finally:
+         tools.deactivate(token)
+     specs = fit._specs(enabled, own, "read_skill" in enabled)
++    if "background_task" in context.left_out:
++        specs = [spec for spec in specs if fit._name(spec) != "background_task"]
+     names = {spec["function"]["name"] for spec in specs}
+     return system, names, fit.tokens(system) + sum(fit.tokens(json.dumps(spec)) for spec in specs)
+ 
+@@ -144,14 +147,14 @@ def _fill_memory_files(service) -> None:
+         (Path(folder) / name).write_text(lines)
+ 
+ 
+-@pytest.mark.parametrize("window", [8192, 16384, 32768])
++@pytest.mark.parametrize("window", [4096, 8192, 16384, 32768])
+ @pytest.mark.parametrize("kind", ["chat", "job"])
+ def test_a_tool_result_still_has_room_at_every_window(service, kind, window):
+     _fill_memory_files(service)
+ 
+     _, _, used = _fixed_parts(service, kind, window)
+ 
+-    assert used <= 0.75 * fit.room(window)
++    assert used <= (0.75 if window >= 8192 else 0.9) * fit.room(window)
+ 
+ 
+ def test_a_small_window_says_which_tools_it_left_out_and_offers_none_of_them(service):
+@@ -180,6 +183,30 @@ def test_a_small_window_says_which_tools_it_left_out_and_offers_none_of_them(ser
+     assert "Not available" not in large and prompt.PREAMBLE in large
+ 
+ 
++def test_a_4k_window_keeps_the_memory_tools_and_never_what_a_run_needs_to_finish(service):
++    offered = {kind: _fixed_parts(service, kind, 4096)[1] for kind in ("chat", "job", "heartbeat")}
++    memory = {"edit_file", "terminal", "search_conversation", "search_past_conversations"}
++    assert memory <= offered["chat"] and not {"job", "heartbeat", "send_file"} & offered["chat"]
++    assert "job_done" in offered["job"] and {"job_done", "heartbeat"} <= offered["heartbeat"]
++
++    context = service.context("chat")
++    for window, background in ((4096, False), (8192, True)):
++        service.system_prompt("chat", context, None, window)
++        fields = service.tool_fields("chat", True, context = context)
++        assert fields["background_tool_calls"] is background
++
++
++@pytest.mark.asyncio
++async def test_the_owner_is_told_once_that_the_window_is_too_small_for_all_of_the_agent(service):
++    for window in (4096, 4096, 8192, 32768):
++        context = service.context("chat")
++        service.system_prompt("chat", context, None, window)
++        await service.lane.tell_small_window(context, window)
++
++    (notice,) = [n for n in recent_notices() if n["kind"] == "window"]
++    assert "only 4,096 tokens" in notice["text"] and "scheduled jobs" in notice["text"]
++
++
+ @pytest.mark.parametrize("kind", ["chat", "job", "heartbeat"])
+ def test_the_prompt_and_the_tools_do_not_change_between_requests(service, kind):
+     _fill_memory_files(service)
