@@ -1,0 +1,554 @@
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 392aa00..60d8c64 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -614,6 +614,14 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
+     llama_build_and_test(test-rope-set-rows-large.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
++    llama_build_and_test(test-flash-attn-causal.cpp  LABEL "behavior backend"  LINK ggml)
++    add_executable(fa_ref fa_ref.cpp)
++    target_link_libraries(fa_ref PRIVATE llama ggml)
++    target_compile_options(fa_ref PRIVATE -mavx2 -mfma -mf16c)
++    add_executable(fa_cause fa_cause.cpp)
++    target_link_libraries(fa_cause PRIVATE ggml)
++    add_executable(a2_masked a2_masked.cpp)
++    target_link_libraries(a2_masked PRIVATE ggml)
+     llama_build_and_test(test-cuda-graph-oom.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+     llama_build_and_test(test-lm-grow-floor.cpp)
+diff --git a/tests/fa_ref.cpp b/tests/fa_ref.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/fa_ref.cpp
+@@ -0,0 +1,236 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// fa_ref: FLASH_ATTN_EXT on real tensors against an fp64 reference.
++//   dump MODEL TEXT KVTYPE OUT N_TOKENS HEAD TARGET[,TARGET]   capture the op's inputs and output from a prompt (n_kv == TARGET)
++//   run  DEVICE IN OUT                                          the op alone on the same inputs
++//   cmp  IN NAME=OUT [NAME=OUT...]                              errors of each output against fp64, plus emulated fp16 steps
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <immintrin.h>
++#include <set>
++#include <string>
++#include <thread>
++#include <vector>
++struct tns { int32_t type = 0; int64_t ne[4] = {0, 0, 0, 0}; std::vector<uint8_t> d; };
++struct rec { char name[64] = {0}; char op[GGML_MAX_OP_PARAMS] = {0}; tns t[5]; }; // q k v mask out
++static void die(const std::string & s) { fprintf(stderr, "fa_ref: %s\n", s.c_str()); exit(2); }
++static void put(FILE * f, const rec & r) {
++    fwrite(r.name, 1, 64, f); fwrite(r.op, 1, sizeof(r.op), f);
++    for (const tns & t : r.t) { const uint64_t n = t.d.size(); fwrite(&t.type, 4, 1, f); fwrite(t.ne, 8, 4, f); fwrite(&n, 8, 1, f); if (n && fwrite(t.d.data(), 1, n, f) != n) die("write"); }
++}
++static bool get(FILE * f, rec & r) {
++    if (fread(r.name, 1, 64, f) != 64) return false;
++    if (fread(r.op, 1, sizeof(r.op), f) != sizeof(r.op)) die("read");
++    for (tns & t : r.t) { uint64_t n = 0; if (fread(&t.type, 4, 1, f) != 1 || fread(t.ne, 8, 4, f) != 4 || fread(&n, 8, 1, f) != 1) die("read"); t.d.resize(n); if (n && fread(t.d.data(), 1, n, f) != n) die("read"); }
++    if (const char * e = getenv("FA_NQ")) { // only the last n queries of the captured op: the shape of a decode step
++        const int64_t n = std::min<int64_t>(atoll(e), r.t[0].ne[1]), nq = r.t[0].ne[1]; tns & q = r.t[0], & m = r.t[3], & o = r.t[4]; std::vector<uint8_t> x; const size_t qr = ggml_row_size((ggml_type) q.type, q.ne[0]), mr = ggml_row_size((ggml_type) m.type, m.ne[0]), oq = o.d.size() / nq;
++        for (int64_t h = 0; h < q.ne[2]; h++) x.insert(x.end(), q.d.begin() + (h * nq + nq - n) * qr, q.d.begin() + (h + 1) * nq * qr); q.d = x; q.ne[1] = n;
++        m.d = std::vector<uint8_t>(m.d.begin() + (nq - n) * mr, m.d.begin() + nq * mr); m.ne[1] = n; o.d = std::vector<uint8_t>(o.d.begin() + (nq - n) * oq, o.d.end()); if (o.ne[2] != nq) die("output shape"); o.ne[2] = n;
++    }
++    return true;
++}
++static tns grab(const ggml_tensor * t) { // rows packed in ne order
++    tns o; o.type = t->type; memcpy(o.ne, t->ne, sizeof(o.ne)); std::vector<uint8_t> raw(ggml_nbytes(t)); ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
++    const size_t rs = ggml_row_size(t->type, t->ne[0]); o.d.resize(rs * t->ne[1] * t->ne[2] * t->ne[3]); size_t w = 0;
++    for (int64_t c = 0; c < t->ne[3]; c++) for (int64_t b = 0; b < t->ne[2]; b++) for (int64_t a = 0; a < t->ne[1]; a++, w += rs) memcpy(&o.d[w], &raw[a * t->nb[1] + b * t->nb[2] + c * t->nb[3]], rs);
++    return o;
++}
++struct cbs { FILE * f; int64_t head; std::set<int64_t> targets; std::set<std::string> seen; int n = 0; };
++static bool cb(ggml_tensor * t, bool ask, void * u) {
++    cbs & c = *(cbs *) u;
++    if (t->op != GGML_OP_FLASH_ATTN_EXT || t->src[0]->ne[0] != c.head || !c.targets.count(t->src[1]->ne[1]) || t->src[0]->ne[1] <= 8) return !ask;
++    const std::string key = std::string(t->name) + "/" + std::to_string(t->src[1]->ne[1]);
++    if (c.seen.count(key)) return !ask;
++    if (ask) return true;
++    c.seen.insert(key); rec r; snprintf(r.name, 64, "%s", key.c_str()); memcpy(r.op, t->op_params, sizeof(r.op));
++    for (int i = 0; i < 4; i++) { if (!t->src[i]) die("no mask"); r.t[i] = grab(t->src[i]); }
++    for (int i = 4; i < GGML_MAX_SRC; i++) if (t->src[i]) die("unexpected source " + std::to_string(i));
++    r.t[4] = grab(t); put(c.f, r); c.n++; return true;
++}
++static int dump(char ** a) {
++    ggml_backend_load_all(); llama_backend_init(); llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = getenv("FA_NGL") ? atoi(getenv("FA_NGL")) : 99;
++    llama_model * m = llama_model_load_from_file(a[0], mp); if (!m) die("model");
++    FILE * tf = fopen(a[1], "rb"); if (!tf) die("text"); std::string s; char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof(buf), tf)) > 0) s.append(buf, k); fclose(tf);
++    const int N = atoi(a[4]); std::vector<llama_token> tk(s.size() + 16); const int nt = llama_tokenize(llama_model_get_vocab(m), s.data(), (int) s.size(), tk.data(), (int) tk.size(), true, true); if (nt < N) die("text too short: " + std::to_string(nt));
++    cbs c; c.f = fopen(a[3], "wb"); c.head = atoll(a[5]); for (char * p = strtok(a[6], ","); p; p = strtok(nullptr, ",")) c.targets.insert(atoll(p));
++    llama_context_params cp = llama_context_default_params(); cp.n_ctx = N; cp.n_batch = 2048; cp.n_ubatch = 512; cp.n_seq_max = 1; cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; cp.cb_eval = cb; cp.cb_eval_user_data = &c;
++    cp.type_k = cp.type_v = std::string(a[2]) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16; cp.n_threads = cp.n_threads_batch = 8;
++    llama_context * x = llama_init_from_model(m, cp); if (!x) die("context");
++    for (int i = 0; i < N; i += 2048) if (llama_decode(x, llama_batch_get_one(&tk[i], std::min(2048, N - i)))) die("decode");
++    fclose(c.f); printf("dumped %d ops\n", c.n); llama_free(x); llama_model_free(m); return c.n ? 0 : 3;
++}
++static int run(char ** a) {
++    ggml_backend_load_all(); ggml_backend_dev_t dev = ggml_backend_dev_by_name(a[0]); if (!dev) die("device"); ggml_backend_t be = ggml_backend_dev_init(dev, nullptr); FILE * f = fopen(a[1], "rb"), * o = fopen(a[2], "wb"); if (!f || !o) die("file"); rec r;
++    while (get(f, r)) {
++        ggml_init_params ip = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true}; ggml_context * c = ggml_init(ip); ggml_tensor * t[4];
++        for (int i = 0; i < 4; i++) t[i] = ggml_new_tensor(c, (ggml_type) r.t[i].type, 4, r.t[i].ne);
++        ggml_tensor * y = ggml_flash_attn_ext(c, t[0], t[1], t[2], t[3], 1.0f, 0.0f, 0.0f); memcpy(y->op_params, r.op, sizeof(r.op)); ggml_cgraph * g = ggml_new_graph(c); ggml_build_forward_expand(g, y);
++        if (!ggml_backend_dev_supports_op(dev, y)) die("not supported"); ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c, be); if (!b) die("alloc");
++        for (int i = 0; i < 4; i++) ggml_backend_tensor_set(t[i], r.t[i].d.data(), 0, r.t[i].d.size());
++        if (ggml_backend_graph_compute(be, g) != GGML_STATUS_SUCCESS) die("compute");
++        tns w = grab(y); const uint64_t n = w.d.size(); fwrite(&n, 8, 1, o); fwrite(w.d.data(), 1, n, o); ggml_backend_buffer_free(b); ggml_free(c);
++    }
++    fclose(o); ggml_backend_free(be); return 0;
++}
++static std::vector<float> f32(const tns & t) {
++    const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]; std::vector<float> o(n);
++    if (t.type == GGML_TYPE_F32) memcpy(o.data(), t.d.data(), n * 4); else if (t.type == GGML_TYPE_F16) ggml_fp16_to_fp32_row((const ggml_fp16_t *) t.d.data(), o.data(), n); else ggml_get_type_traits((ggml_type) t.type)->to_float(t.d.data(), o.data(), n);
++    return o;
++}
++static inline float h16(float x) { return _cvtsh_ss(_cvtss_sh(x, 0)); }
++static void h16v(float * x, int n) { for (int i = 0; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_loadu_ps(x + i), 0))); }
++// error statistics of out against ref; e = out - ref
++static void stats(const char * rn, const char * an, const std::vector<double> & ref, const std::vector<float> & out, const std::vector<float> * emu, int64_t D, int64_t H, int64_t nq) {
++    double rr = 0, rr1 = 0, or_ = 0, ee = 0, se = 0, sg = 0, mx = 0, xe = 0, xx = 0, bm = 0; const size_t n = ref.size(); if (out.size() != n) die("size");
++    std::vector<double> m(D * H, 0.0);
++    for (size_t i = 0; i < n; i++) { const double r = ref[i], e = out[i] - r; rr += r * r; rr1 += fabs(r); or_ += out[i] * r; ee += e * e; se += e; sg += r < 0 ? -e : e; mx = std::max(mx, fabs(e)); m[i % (D * H)] += e; if (emu) { const double x = (*emu)[i] - r; xe += x * e; xx += x * x; } }
++    for (double x : m) bm += x * x;
++    const double rms = sqrt(rr / n), noise = ee * nq / (double) nq; // |sum over q of e|^2 is about sum of e^2 for independent errors
++    printf("RESULT %s | %s | gain %+.3e | signed %+.3e | toward zero %+.3e | rms %.3e | max %.3e | mean-over-tokens ratio %.2f | cos with emulation %.3f\n", rn, an, or_ / rr - 1, se / n / rms, -sg / rr1, sqrt(ee / n) / rms, mx / rms, ee > 0 ? sqrt(bm / noise) : 0.0, emu && xx > 0 && ee > 0 ? xe / sqrt(xx * ee) : 0.0);
++}
++// keep every st-th query of a [row, H, nq] or [row, nq, H] array
++static void thin(std::vector<uint8_t> & d, size_t row, int64_t inner, int64_t nq, int64_t outer, int64_t st) {
++    std::vector<uint8_t> x; for (int64_t o = 0; o < outer; o++) for (int64_t q = 0; q < nq; q += st) x.insert(x.end(), d.begin() + (o * nq + q) * inner * row, d.begin() + (o * nq + q + 1) * inner * row); d = x;
++}
++static inline void axpy(float * y, const float * v, float p, int64_t n) { for (int64_t i = 0; i < n; i++) y[i] += p * v[i]; }
++static void axpy16(float * y, const float * v, float p, int64_t n) { const __m256 w = _mm256_set1_ps(p); for (int64_t i = 0; i + 8 <= n; i += 8) _mm256_storeu_ps(y + i, _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_fmadd_ps(w, _mm256_loadu_ps(v + i), _mm256_loadu_ps(y + i)), 0))); }
++// one fp16 step at a time, everything else fp32: E[0..], then all of them together, rounding after every product (tile kernel) or every 16 (matrix instruction)
++enum { E_Q, E_W, E_W8, E_RS, E_FIN, E_S1, E_S16, E_ALL1, E_ALL16, NE };
++static const char * EN[NE] = {"step: Q in fp16", "step: weights in fp16", "step: weights in fp16, exact 1/8", "step: running max rescale in fp16", "step: result stored in fp16 before the division", "step: sum in fp16, rounded every product", "step: sum in fp16, rounded every 16", "all steps, sum rounded every product", "all steps, sum rounded every 16"};
++static int cmp(int na, char ** a) {
++    FILE * f = fopen(a[0], "rb"); if (!f) die("in"); std::vector<std::pair<std::string, FILE *>> arms; rec r; const int64_t st = getenv("FA_STRIDE") ? atoll(getenv("FA_STRIDE")) : 1; const bool emu = !getenv("FA_NOEMU");
++    for (int i = 1; i < na; i++) { std::string s = a[i]; const size_t p = s.find('='); FILE * o = fopen(s.substr(p + 1).c_str(), "rb"); if (!o) die(s); arms.push_back({s.substr(0, p), o}); }
++    while (get(f, r)) {
++        const int64_t D = r.t[1].ne[0], DV = r.t[2].ne[0], nk = r.t[1].ne[1], Hk = r.t[1].ne[2], nq0 = r.t[0].ne[1], H = r.t[0].ne[2], gq = H / Hk, nm = r.t[3].ne[0], nq = (nq0 + st - 1) / st; float scale, cap; memcpy(&scale, r.op, 4); memcpy(&cap, r.op + 8, 4);
++        std::vector<std::vector<float>> outs; std::vector<std::string> nam; auto add = [&](const std::string & n, std::vector<uint8_t> d) { if ((int64_t) d.size() != DV * H * nq0 * 4) die("size of " + n); thin(d, 4, DV * H, nq0, 1, st); std::vector<float> o(d.size() / 4); memcpy(o.data(), d.data(), d.size()); outs.push_back(o); nam.push_back(n); };
++        add("in the model graph", r.t[4].d); for (auto & p : arms) { uint64_t n = 0; if (fread(&n, 8, 1, p.second) != 1) die("arm " + p.first); std::vector<uint8_t> d(n); if (fread(d.data(), 1, n, p.second) != n) die("arm"); add(p.first, d); }
++        thin(r.t[0].d, ggml_row_size((ggml_type) r.t[0].type, D), 1, nq0, H, st); r.t[0].ne[1] = nq; r.t[3].d.resize(ggml_row_size((ggml_type) r.t[3].type, nm) * nq0); thin(r.t[3].d, ggml_row_size((ggml_type) r.t[3].type, nm), 1, nq0, 1, st); r.t[3].ne[1] = nq;
++        const std::vector<float> Q = f32(r.t[0]), K = f32(r.t[1]), V = f32(r.t[2]), M = f32(r.t[3]); std::vector<double> ref(DV * H * nq); std::vector<std::vector<float>> E(NE, std::vector<float>(emu ? ref.size() : 0));
++        const int nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency())); std::vector<std::thread> th;
++        for (int it = 0; it < nt; it++) th.emplace_back([&, it] {
++            std::vector<double> kq(nk), y(DV); std::vector<float> kh(nk), qh(D); std::vector<char> on(nk); std::vector<std::vector<float>> A(NE, std::vector<float>(DV)); std::vector<float> s0(DV), s1(DV);
++            for (int64_t w = it; w < H * nq; w += nt) {
++                const int64_t h = w % H, q = w / H, hk = h / gq; const float * qv = &Q[(h * nq + q) * D], * mv = &M[q * nm], * k0 = &K[hk * nk * D], * v0 = &V[hk * nk * DV]; double mx = -1e300, mh = -1e300;
++                for (int64_t i = 0; i < D; i++) qh[i] = h16(h16(qv[i]) * h16(scale));
++                for (int64_t j = 0; j < nk; j++) {
++                    on[j] = mv[j] > -1e8f; if (!on[j]) continue; double z = 0; float zh = 0; const float * kv = k0 + j * D; for (int64_t i = 0; i < D; i++) z += (double) kv[i] * qv[i]; if (emu) for (int64_t i = 0; i < D; i++) zh += kv[i] * qh[i];
++                    z *= scale; if (cap != 0.0f) { z = cap * tanh(z / cap); zh = cap * tanhf(zh / cap); } kq[j] = z + mv[j]; kh[j] = zh + mv[j]; mx = std::max(mx, kq[j]); mh = std::max(mh, (double) kh[j]);
++                }
++                double sum = 0; std::fill(y.begin(), y.end(), 0.0); for (int64_t j = 0; j < nk; j++) if (on[j]) { const double P = exp(kq[j] - mx); sum += P; const float * v = v0 + j * DV; for (int64_t i = 0; i < DV; i++) y[i] += P * v[i]; }
++                const size_t o = (size_t) w * DV; for (int64_t i = 0; i < DV; i++) ref[o + i] = y[i] / sum;
++                if (!emu) continue;
++                for (auto & x : A) std::fill(x.begin(), x.end(), 0.0f); double rm = -1e30, sq = 0; const double off = 3.0 * 0.6931, l8 = log(8.0); float sr = 0; // rm: running maximum as the kernels keep it (top weight about 1/8)
++                for (int64_t j0 = 0; j0 < nk; j0 += 32) {
++                    double nm_ = rm; for (int64_t j = j0; j < std::min(nk, j0 + 32); j++) if (on[j]) nm_ = std::max(nm_, kq[j] + off); if (nm_ < -1e29) continue; const float sc = rm < -1e29 ? 0.0f : (float) exp(rm - nm_), sch = h16(sc); rm = nm_; sr *= sc;
++                    if (sc != 1.0f) { for (int e : {E_W, E_S1, E_S16}) for (float & x : A[e]) x *= sc; for (float & x : A[E_RS]) x = h16(x * sch); for (int e : {E_ALL1, E_ALL16}) for (float & x : A[e]) x = h16(x * sch); h16v(A[E_S1].data(), DV); h16v(A[E_S16].data(), DV); }
++                    for (int64_t j1 = j0; j1 < std::min(nk, j0 + 32); j1 += 16) {
++                        std::fill(s0.begin(), s0.end(), 0.0f); std::fill(s1.begin(), s1.end(), 0.0f);
++                        for (int64_t j = j1; j < std::min(nk, j1 + 16); j++) if (on[j]) {
++                            const float * v = v0 + j * DV; const float p = (float) exp(kq[j] - rm), ph = h16(p), p8 = h16((float) exp(kq[j] - mx - l8)), pq = (float) exp(kh[j] - mh); sr += p; sq += pq;
++                            axpy(A[E_Q].data(), v, pq, DV); axpy(A[E_W].data(), v, ph, DV); axpy(A[E_W8].data(), v, p8, DV); axpy(A[E_RS].data(), v, p, DV); axpy16(A[E_S1].data(), v, p, DV); axpy16(A[E_ALL1].data(), v, ph, DV); axpy(s0.data(), v, p, DV); axpy(s1.data(), v, ph, DV);
++                        }
++                        for (int64_t i = 0; i < DV; i++) { A[E_S16][i] += s0[i]; A[E_ALL16][i] += s1[i]; } h16v(A[E_S16].data(), DV); h16v(A[E_ALL16].data(), DV);
++                    }
++                }
++                const double top = exp(mx - rm); for (int64_t i = 0; i < DV; i++) { E[E_Q][o + i] = A[E_Q][i] / sq; E[E_W][o + i] = A[E_W][i] / sr; E[E_W8][o + i] = A[E_W8][i] / (sum / 8.0); E[E_RS][o + i] = A[E_RS][i] / sr; E[E_FIN][o + i] = h16((float) (y[i] * top)) / sr; for (int e : {E_S1, E_S16, E_ALL1, E_ALL16}) E[e][o + i] = A[e][i] / sr; }
++            }
++        });
++        for (auto & t : th) t.join();
++        printf("OP %s D=%lld heads=%lld/%lld nq=%lld nkv=%lld K=%s scale=%g softcap=%g\n", r.name, (long long) D, (long long) H, (long long) Hk, (long long) nq0, (long long) nk, ggml_type_name((ggml_type) r.t[1].type), scale, cap);
++        if (emu) for (int e = 0; e < NE; e++) stats(r.name, EN[e], ref, E[e], nullptr, DV, H, nq);
++        for (size_t i = 0; i < outs.size(); i++) { stats(r.name, nam[i].c_str(), ref, outs[i], emu ? &E[E_ALL1] : nullptr, DV, H, nq); if (emu) stats(r.name, (nam[i] + " (cos with every 16)").c_str(), ref, outs[i], &E[E_ALL16], DV, H, nq); }
++        fflush(stdout);
++    }
++    return 0;
++}
++// leak MODEL TEXT N CUT: the first CUT rows of an N token prompt, with two different endings
++static int leak(char ** a) {
++    ggml_backend_load_all(); llama_backend_init(); llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 99; llama_model * m = llama_model_load_from_file(a[0], mp); if (!m) die("model"); const llama_vocab * vo = llama_model_get_vocab(m); const int nv = llama_vocab_n_tokens(vo);
++    FILE * tf = fopen(a[1], "rb"); if (!tf) die("text"); std::string s(400000, 0); s.resize(fread(&s[0], 1, s.size(), tf)); fclose(tf); const int N = atoi(a[2]), cut = atoi(a[3]); std::vector<llama_token> tk(s.size() + 16); const int nt = llama_tokenize(vo, s.data(), (int) s.size(), tk.data(), (int) tk.size(), true, true); if (nt < 3 * N) die("text");
++    std::vector<std::vector<float>> L; for (int v = 0; v < 3; v++) { // 0 and 1: the same text, 2: another ending
++        llama_context_params cp = llama_context_default_params(); cp.n_ctx = N + 256; cp.n_batch = cp.n_ubatch = N; cp.n_seq_max = 1; cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; if (getenv("FA_Q8")) cp.type_k = cp.type_v = GGML_TYPE_Q8_0; llama_context * x = llama_init_from_model(m, cp); if (!x) die("context");
++        llama_batch b = llama_batch_init(N, 0, 1); b.n_tokens = N; for (int i = 0; i < N; i++) { b.token[i] = v == 2 && i >= cut ? tk[2 * N + i - cut] : tk[i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
++        if (llama_decode(x, b)) die("decode"); std::vector<float> o((size_t) cut * nv); for (int i = 0; i < cut; i++) memcpy(&o[(size_t) i * nv], llama_get_logits_ith(x, i), nv * 4); L.push_back(o); llama_batch_free(b); llama_free(x); }
++    for (int v = 1; v < 3; v++) { double mx = 0, kl = 0, km = 0; int rows = 0, top = 0; for (int i = 0; i < cut; i++) { const float * p = &L[0][(size_t) i * nv], * q = &L[v][(size_t) i * nv]; double d = 0, zp = 0, zq = 0, mp_ = -1e30, mq = -1e30; int ip = 0, iq = 0; for (int t = 0; t < nv; t++) { d = std::max(d, (double) fabsf(p[t] - q[t])); if (p[t] > mp_) { mp_ = p[t]; ip = t; } if (q[t] > mq) { mq = q[t]; iq = t; } }
++        for (int t = 0; t < nv; t++) { zp += exp(p[t] - mp_); zq += exp(q[t] - mq); } double k = 0; for (int t = 0; t < nv; t++) { const double lp = p[t] - mp_ - log(zp), lq = q[t] - mq - log(zq); k += exp(lp) * (lp - lq); } rows += d > 0; mx = std::max(mx, d); kl += k; km = std::max(km, k); top += ip != iq; }
++        printf("LEAK %s | %d of %d rows differ | largest logit difference %.4f | KLD mean %.3e max %.3e | other first choice %d\n", v == 1 ? "same text again" : "other ending", rows, cut, mx, kl / cut, km, top); }
++    llama_model_free(m); return 0;
++}
++// logits MODEL TEXT N LAST KVTYPE OUT: the logits of the last LAST tokens of an N token prompt, in batches of 512
++static int logits(char ** a) {
++    ggml_backend_load_all(); llama_backend_init(); llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 99; llama_model * m = llama_model_load_from_file(a[0], mp); if (!m) die("model"); const llama_vocab * vo = llama_model_get_vocab(m); const int nv = llama_vocab_n_tokens(vo);
++    FILE * tf = fopen(a[1], "rb"); if (!tf) die("text"); std::string s(900000, 0); s.resize(fread(&s[0], 1, s.size(), tf)); fclose(tf); const int N = atoi(a[2]), last = atoi(a[3]); std::vector<llama_token> tk(s.size() + 16); const int nt = llama_tokenize(vo, s.data(), (int) s.size(), tk.data(), (int) tk.size(), true, true); if (nt < N) die("text");
++    llama_context_params cp = llama_context_default_params(); cp.n_ctx = N + 256; cp.n_batch = cp.n_ubatch = 512; cp.n_seq_max = 1; cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; if (!strcmp(a[4], "q8_0")) cp.type_k = cp.type_v = GGML_TYPE_Q8_0; llama_context * x = llama_init_from_model(m, cp); if (!x) die("context");
++    FILE * o = fopen(a[5], "wb"); const int head[2] = { last, nv }; fwrite(head, 4, 2, o); llama_batch b = llama_batch_init(512, 0, 1);
++    for (int p = 0; p < N; p += 512) { b.n_tokens = std::min(512, N - p); for (int i = 0; i < b.n_tokens; i++) { b.token[i] = tk[p + i]; b.pos[i] = p + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = p + i >= N - last; } if (llama_decode(x, b)) die("decode"); for (int i = 0; i < b.n_tokens; i++) if (b.logits[i]) fwrite(llama_get_logits_ith(x, i), 4, nv, o); }
++    fclose(o); llama_batch_free(b); llama_free(x); llama_model_free(m); printf("LOGITS ok\n"); return 0;
++}
++// kld REF A [B ...]: mean KLD(REF || A) over the saved rows
++static int kld(int n, char ** a) {
++    FILE * r = fopen(a[0], "rb"); if (!r) die("ref"); int h[2], g[2]; if (fread(h, 4, 2, r) != 2) die("ref"); std::vector<float> p(h[1]), q(h[1]);
++    for (int k = 1; k < n; k++) { FILE * f = fopen(a[k], "rb"); if (!f || fread(g, 4, 2, f) != 2 || g[0] != h[0] || g[1] != h[1]) die("file"); fseek(r, 8, SEEK_SET); double kl = 0, km = 0, mx = 0; int top = 0;
++        for (int i = 0; i < h[0]; i++) { if (fread(p.data(), 4, h[1], r) != (size_t) h[1] || fread(q.data(), 4, h[1], f) != (size_t) h[1]) die("short"); double pm = -1e30, qm = -1e30, zp = 0, zq = 0, d = 0; int ip = 0, iq = 0; for (int t = 0; t < h[1]; t++) { if (p[t] > pm) { pm = p[t]; ip = t; } if (q[t] > qm) { qm = q[t]; iq = t; } d = std::max(d, (double) fabsf(p[t] - q[t])); }
++            for (int t = 0; t < h[1]; t++) { zp += exp(p[t] - pm); zq += exp(q[t] - qm); } double s = 0; for (int t = 0; t < h[1]; t++) { const double lp = p[t] - pm - log(zp), lq = q[t] - qm - log(zq); s += exp(lp) * (lp - lq); } kl += s; km = std::max(km, s); mx = std::max(mx, d); top += ip != iq; }
++        fclose(f); printf("KLD %s | mean %.3e max %.3e | largest logit difference %.3f | other first choice %d of %d\n", a[k], kl / h[0], km, mx, top, h[0]); }
++    fclose(r); return 0;
++}
++// reply MODEL TEXT cpu|gpu FA(0|1) KVTYPE OUT N[,N]: logits of the last 256 rows before each N, with the token that follows each row (Studio's sliding window setting)
++static int reply(char ** a) {
++    ggml_backend_load_all(); llama_backend_init(); llama_model_params mp = llama_model_default_params(); ggml_backend_dev_t none[1] = { nullptr }; const bool cpu = !strcmp(a[2], "cpu"); mp.n_gpu_layers = cpu ? 0 : 99; if (cpu) mp.devices = none;
++    llama_model * m = llama_model_load_from_file(a[0], mp); if (!m) die("model"); const llama_vocab * vo = llama_model_get_vocab(m); const int nv = llama_vocab_n_tokens(vo), last = 256; std::vector<int> stop; for (char * c = strtok(a[6], ","); c; c = strtok(nullptr, ",")) stop.push_back(atoi(c)); const int N = stop.back();
++    FILE * tf = fopen(a[1], "rb"); if (!tf) die("text"); std::string s(900000, 0); s.resize(fread(&s[0], 1, s.size(), tf)); fclose(tf); std::vector<llama_token> tk(s.size() + 16); const int nt = llama_tokenize(vo, s.data(), (int) s.size(), tk.data(), (int) tk.size(), true, true); if (nt <= N) die("text");
++    llama_context_params cp = llama_context_default_params(); cp.n_ctx = N + 256; cp.n_batch = cp.n_ubatch = 512; cp.n_seq_max = 1; cp.swa_full = false; cp.n_threads = cp.n_threads_batch = 16; cp.flash_attn_type = atoi(a[3]) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    cp.type_k = cp.type_v = !strcmp(a[4], "f32") ? GGML_TYPE_F32 : !strcmp(a[4], "q8_0") ? GGML_TYPE_Q8_0 : GGML_TYPE_F16; llama_context * x = llama_init_from_model(m, cp); if (!x) die("context");
++    llama_batch b = llama_batch_init(512, 0, 1); size_t k = 0; FILE * o = nullptr;
++    for (int p = 0; p < N; p += 512) { b.n_tokens = std::min(512, N - p); const int e = stop[k]; for (int i = 0; i < b.n_tokens; i++) { b.token[i] = tk[p + i]; b.pos[i] = p + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = p + i >= e - last && p + i < e; } if (llama_decode(x, b)) die("decode");
++        for (int i = 0; i < b.n_tokens; i++) if (b.logits[i]) { if (!o) { char nm[1000]; snprintf(nm, sizeof(nm), "%s.%d", a[5], e); o = fopen(nm, "wb"); const int h[2] = { last, nv }; fwrite(h, 4, 2, o); } const int nx = tk[p + i + 1]; fwrite(&nx, 4, 1, o); fwrite(llama_get_logits_ith(x, i), 4, nv, o); }
++        if (p + 512 >= e && o) { fclose(o); o = nullptr; if (k + 1 < stop.size()) k++; } }
++    llama_batch_free(b); llama_free(x); llama_model_free(m); printf("REPLY ok\n"); return 0;
++}
++// quality REF A [B ...]: KLD(REF || A), changed first choices, and the loss on the token that really follows
++static int quality(int n, char ** a) {
++    FILE * r = fopen(a[0], "rb"); if (!r) die("ref"); int h[2], g[2]; if (fread(h, 4, 2, r) != 2) die("ref"); std::vector<float> p(h[1]), q(h[1]); std::vector<double> lk(h[1]);
++    for (int k = 1; k < n; k++) { FILE * f = fopen(a[k], "rb"); if (!f || fread(g, 4, 2, f) != 2 || g[0] != h[0] || g[1] != h[1]) die("file"); fseek(r, 8, SEEK_SET); double kl = 0, km = 0, lp0 = 0, dl = 0, dl2 = 0; int top = 0;
++        for (int i = 0; i < h[0]; i++) { int x0 = 0, x1 = 0; if (fread(&x0, 4, 1, r) != 1 || fread(p.data(), 4, h[1], r) != (size_t) h[1] || fread(&x1, 4, 1, f) != 1 || fread(q.data(), 4, h[1], f) != (size_t) h[1] || x0 != x1) die("rows"); double pm = -1e30, qm = -1e30, zp = 0, zq = 0; int ip = 0, iq = 0;
++            for (int t = 0; t < h[1]; t++) { if (p[t] > pm) { pm = p[t]; ip = t; } if (q[t] > qm) { qm = q[t]; iq = t; } } for (int t = 0; t < h[1]; t++) { zp += exp(p[t] - pm); zq += exp(q[t] - qm); } zp = log(zp); zq = log(zq); double s = 0; for (int t = 0; t < h[1]; t++) { const double lp = p[t] - pm - zp, lq = q[t] - qm - zq; s += exp(lp) * (lp - lq); }
++            kl += s; km = std::max(km, s); top += ip != iq; const double a0 = -(p[x0] - pm - zp), a1 = -(q[x0] - qm - zq); lp0 += a0; dl += a1 - a0; dl2 += (a1 - a0) * (a1 - a0); }
++        const double c = h[0], md = dl / c, se = sqrt(std::max(0.0, dl2 / c - md * md) / c); fclose(f); printf("QUALITY %s | KLD mean %.3e max %.3e | other first choice %d of %d | loss on the real next token %.4f, change %+.4f +- %.4f\n", a[k], kl / c, km, top, h[0], lp0 / c, md, se); }
++    fclose(r); return 0;
++}
++// chat MODEL TEXT cpu|gpu FA(0|1) KVTYPE REPLY OUT N:OFFSET[,N:OFFSET]: a chat about N tokens of the text. Without REPLY.k the build writes the reply itself (greedy, 192 tokens),
++// with it the build is fed that reply token by token, as in real writing. OUT.k holds the logits behind every token of the reply.
++static int chat(char ** a) {
++    ggml_backend_load_all(); llama_backend_init(); llama_model_params mp = llama_model_default_params(); ggml_backend_dev_t none[1] = { nullptr }; const bool cpu = !strcmp(a[2], "cpu"); mp.n_gpu_layers = cpu ? 0 : 99; if (cpu) mp.devices = none;
++    llama_model * m = llama_model_load_from_file(a[0], mp); if (!m) die("model"); const llama_vocab * vo = llama_model_get_vocab(m); const int nv = llama_vocab_n_tokens(vo);
++    FILE * tf = fopen(a[1], "rb"); if (!tf) die("text"); std::string s(900000, 0); s.resize(fread(&s[0], 1, s.size(), tf)); fclose(tf);
++    const auto tok = [&](const std::string & t, bool bos, bool special) { std::vector<llama_token> r(t.size() + 16); const int n = llama_tokenize(vo, t.data(), (int) t.size(), r.data(), (int) r.size(), bos, special); if (n < 0) die("tokenize"); r.resize(n); return r; };
++    const std::vector<llama_token> all = tok(s, false, false), head = tok("<|turn>user\n", true, true), tail = tok("\n\nSummarize the text above and name its three most important points.<turn|>\n<|turn>model\n", false, true);
++    int k = 0; for (char * c = strtok(a[7], ","); c; c = strtok(nullptr, ","), k++) {
++        const int N = atoi(c), off = atoi(strchr(c, ':') + 1); std::vector<llama_token> tk = head; const int nd = N - (int) head.size() - (int) tail.size(); if (off + nd > (int) all.size()) die("text too short"); tk.insert(tk.end(), all.begin() + off, all.begin() + off + nd); tk.insert(tk.end(), tail.begin(), tail.end());
++        llama_context_params cp = llama_context_default_params(); cp.n_ctx = N + 512; cp.n_batch = cp.n_ubatch = 512; cp.n_seq_max = 1; cp.swa_full = false; cp.n_threads = cp.n_threads_batch = 16; cp.flash_attn_type = atoi(a[3]) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
++        cp.type_k = cp.type_v = !strcmp(a[4], "f32") ? GGML_TYPE_F32 : !strcmp(a[4], "q8_0") ? GGML_TYPE_Q8_0 : GGML_TYPE_F16; llama_context * x = llama_init_from_model(m, cp); if (!x) die("context");
++        llama_batch b = llama_batch_init(512, 0, 1); const auto feed = [&](const llama_token * t, int n, int pos) { b.n_tokens = n; for (int i = 0; i < n; i++) { b.token[i] = t[i]; b.pos[i] = pos + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = i == n - 1; } if (llama_decode(x, b)) die("decode"); return llama_get_logits_ith(x, n - 1); };
++        const float * l = nullptr; for (int p = 0; p < N; p += 512) l = feed(&tk[p], std::min(512, N - p), p);
++        char rn[1000], on[1000]; snprintf(rn, sizeof(rn), "%s.%d", a[5], k); snprintf(on, sizeof(on), "%s.%d", a[6], k); std::vector<llama_token> rep; FILE * rf = fopen(rn, "rb"); const bool replay = rf != nullptr; if (rf) { rep.resize(192); rep.resize(fread(rep.data(), 4, 192, rf)); fclose(rf); }
++        std::vector<std::vector<float>> rows; std::vector<llama_token> out; for (int i = 0; i < (replay ? (int) rep.size() : 192); i++) { rows.emplace_back(l, l + nv); const llama_token t = replay ? rep[i] : (llama_token) (std::max_element(l, l + nv) - l); out.push_back(t); if (!replay && llama_vocab_is_eog(vo, t)) break; l = feed(&t, 1, N + i); }
++        if (!replay) { rf = fopen(rn, "wb"); fwrite(out.data(), 4, out.size(), rf); fclose(rf); std::string txt; for (llama_token t : out) { char q[256]; const int n = llama_token_to_piece(vo, t, q, sizeof(q), 0, true); if (n > 0) txt.append(q, n); } for (char & c1 : txt) if (c1 == '\n' || c1 == '\r') c1 = ' '; printf("CHAT %d reply of %d tokens: %.200s\n", k, (int) out.size(), txt.c_str()); }
++        FILE * o = fopen(on, "wb"); const int h[2] = { (int) rows.size(), nv }; fwrite(h, 4, 2, o); for (size_t i = 0; i < rows.size(); i++) { const int nx = out[i]; fwrite(&nx, 4, 1, o); fwrite(rows[i].data(), 4, nv, o); } fclose(o); llama_batch_free(b); llama_free(x); }
++    llama_model_free(m); printf("CHAT ok\n"); return 0;
++}
++int main(int n, char ** v) {
++    if (n == 10 && !strcmp(v[1], "chat")) return chat(v + 2);
++    if (n == 9 && !strcmp(v[1], "reply")) return reply(v + 2);
++    if (n >= 4 && !strcmp(v[1], "quality")) return quality(n - 2, v + 2);
++    if (n == 8 && !strcmp(v[1], "logits")) return logits(v + 2);
++    if (n >= 4 && !strcmp(v[1], "kld")) return kld(n - 2, v + 2);
++    if (n == 6 && !strcmp(v[1], "leak")) return leak(v + 2);
++    if (n >= 9 && !strcmp(v[1], "dump")) return dump(v + 2);
++    if (n == 5 && !strcmp(v[1], "run")) return run(v + 2);
++    if (n >= 3 && !strcmp(v[1], "cmp")) return cmp(n - 2, v + 2);
++    die("usage"); return 2;
++}
+diff --git a/tests/test-flash-attn-causal.cpp b/tests/test-flash-attn-causal.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-flash-attn-causal.cpp
+@@ -0,0 +1,141 @@
++// flash attention with a causal mask: the value of a masked token must not change any bit of the rows that cannot see it
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static constexpr int64_t N_PAST = 100;
++static constexpr int64_t N_KV   = 256;
++
++// returns the number of tokens whose value changes an earlier row, -1 if the op is not supported
++static int count_leaks(ggml_backend_t backend, int64_t n_embd_head, int64_t n_head, int64_t n_head_kv, int64_t n_tokens, ggml_type type_kv) {
++    ggml_init_params params = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, true };
++    ggml_context_ptr ctx(ggml_init(params));
++
++    ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd_head, n_tokens, n_head);
++    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), type_kv, n_embd_head, N_KV, n_head_kv);
++    ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), type_kv, n_embd_head, N_KV, n_head_kv);
++    ggml_tensor * m = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, N_KV, n_tokens);
++
++    ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, 1.0f/std::sqrt(float(n_embd_head)), 0.0f, 0.0f);
++    if (!ggml_backend_supports_op(backend, out)) {
++        return -1;
++    }
++    ggml_cgraph * gf = ggml_new_graph(ctx.get());
++    ggml_build_forward_expand(gf, out);
++
++    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    GGML_ASSERT(buf);
++
++    std::mt19937 rng(1234);
++    std::normal_distribution<float> dist;
++
++    std::vector<float> q_data(ggml_nelements(q));
++    for (float & x : q_data) {
++        x = dist(rng);
++    }
++    ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
++
++    // random rows in the type of the KV cache
++    const auto random_rows = [&](int64_t n_rows) {
++        std::vector<float> x(n_embd_head*n_rows);
++        for (float & f : x) {
++            f = dist(rng);
++        }
++        std::vector<uint8_t> res(ggml_row_size(type_kv, n_embd_head)*n_rows);
++        ggml_quantize_chunk(type_kv, x.data(), res.data(), 0, n_rows, n_embd_head, nullptr);
++        return res;
++    };
++
++    std::vector<uint8_t> kv_data;
++    for (ggml_tensor * t : { k, v }) {
++        kv_data = random_rows(N_KV*n_head_kv);
++        ggml_backend_tensor_set(t, kv_data.data(), 0, ggml_nbytes(t));
++    }
++
++    std::vector<ggml_fp16_t> m_data(ggml_nelements(m));
++    for (int64_t i = 0; i < n_tokens; i++) {
++        for (int64_t j = 0; j < N_KV; j++) {
++            m_data[i*N_KV + j] = ggml_fp32_to_fp16(j <= N_PAST + i ? 0.0f : -INFINITY);
++        }
++    }
++    ggml_backend_tensor_set(m, m_data.data(), 0, ggml_nbytes(m));
++
++    const auto compute = [&]() {
++        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++        std::vector<uint8_t> res(ggml_nbytes(out));
++        ggml_backend_tensor_get(out, res.data(), 0, res.size());
++        return res;
++    };
++
++    const std::vector<uint8_t> ref = compute();
++    for (int i = 0; i < 3; i++) {
++        if (ref != compute()) {
++            printf("%s: head size %d, %d KV heads, %d tokens, %s: the same input gives another result\n", ggml_backend_name(backend),
++                    (int) n_embd_head, (int) n_head_kv, (int) n_tokens, ggml_type_name(type_kv));
++            return 1000;
++        }
++    }
++
++    int n_leaks = 0;
++    for (int64_t t = 1; t < n_tokens; t += 1 + n_tokens/33) {
++        for (int64_t h = 0; h < n_head_kv; h++) {
++            const std::vector<uint8_t> row = random_rows(1);
++            ggml_backend_tensor_set(v, row.data(), h*v->nb[2] + (N_PAST + t)*v->nb[1], v->nb[1]);
++        }
++        const std::vector<uint8_t> cur = compute();
++        n_leaks += memcmp(cur.data(), ref.data(), t*out->nb[2]) != 0;
++
++        for (int64_t h = 0; h < n_head_kv; h++) {
++            ggml_backend_tensor_set(v, kv_data.data() + (h*N_KV + N_PAST + t)*v->nb[1], h*v->nb[2] + (N_PAST + t)*v->nb[1], v->nb[1]);
++        }
++    }
++    return n_leaks;
++}
++
++int main() {
++    ggml_backend_load_all();
++
++    int n_run  = 0;
++    int n_fail = 0;
++
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
++        if (!backend) {
++            continue;
++        }
++        for (int64_t n_embd_head : { 64, 80, 112, 128, 256, 512 }) {
++            for (int64_t n_head_kv : { 2, 4 }) {
++                for (int64_t n_tokens : { 3, 9, 16, 32, 64, 128 }) {
++                    for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
++                        if (n_embd_head % ggml_blck_size(type_kv) != 0) {
++                            continue;
++                        }
++                        const int n_leaks = count_leaks(backend.get(), n_embd_head, 16, n_head_kv, n_tokens, type_kv);
++                        if (n_leaks < 0) {
++                            continue;
++                        }
++                        if (n_leaks > 0) {
++                            printf("%s: head size %d, %d KV heads, %d tokens, %s: %d later tokens change an earlier row\n", ggml_backend_dev_name(dev),
++                                    (int) n_embd_head, (int) n_head_kv, (int) n_tokens, ggml_type_name(type_kv), n_leaks);
++                        }
++                        n_run++;
++                        n_fail += n_leaks > 0;
++                    }
++                }
++            }
++        }
++    }
++
++    printf("%d run, %d failed\n", n_run, n_fail);
++    return n_fail ? 1 : 0;
++}
+diff --git a/tests/fa_cause.cpp b/tests/fa_cause.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/fa_cause.cpp
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// fa_cause: why does the V of a masked token change the rows that cannot see it?
++//   pair explanation: only a column whose neighbour (c ^ 1) is visible to the row matters, whatever the change of V
++//   zero explanation: only the sign of V matters (P = +0 times V < 0 gives -0), in every masked column
++// Causal mask, F16 K/V. For every later token t the V of column N_PAST + t is changed in four ways; the changed floats of the
++// earlier rows are counted apart for rows that see the neighbour column and rows that do not.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++static const int64_t N_PAST = 100, N_KV = 256;
++int main() {
++    ggml_backend_load_all();
++    const char * kinds[4] = { "same sign, half the size", "other sign, same size", "+0 against -0", "random value" };
++    long total[4][2][3] = {}; // kind, neighbour visible, { floats, changed floats, tokens with a change }
++    ggml_backend_ptr backend(ggml_backend_init_by_name(getenv("FA_DEV") ? getenv("FA_DEV") : "Vulkan0", nullptr));
++    if (!backend) { printf("no device\n"); return 2; }
++    for (int64_t D : { 64, 128, 256, 512 }) for (int64_t H_KV : { 2, 4 }) for (int64_t T : { 16, 32, 64, 128 }) {
++        const int64_t H = 16;
++        ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, true };
++        ggml_context_ptr ctx(ggml_init(ip));
++        ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D, T, H), * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, D, N_KV, H_KV), * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, D, N_KV, H_KV), * m = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, N_KV, T);
++        ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, 1.0f/std::sqrt(float(D)), 0.0f, 0.0f);
++        ggml_prec_set_acc(out, GGML_PREC_F32);
++        ggml_cgraph * gf = ggml_new_graph(ctx.get()); ggml_build_forward_expand(gf, out);
++        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
++        std::mt19937 rng(77); std::normal_distribution<float> dist;
++        std::vector<float> qd(ggml_nelements(q)); for (float & x : qd) x = dist(rng); ggml_backend_tensor_set(q, qd.data(), 0, ggml_nbytes(q));
++        std::vector<ggml_fp16_t> kd(ggml_nelements(k)), vd(ggml_nelements(v)), md(ggml_nelements(m)); for (auto & x : kd) x = ggml_fp32_to_fp16(dist(rng)); for (auto & x : vd) x = ggml_fp32_to_fp16(dist(rng));
++        for (int64_t i = 0; i < T; i++) for (int64_t j = 0; j < N_KV; j++) md[i*N_KV + j] = ggml_fp32_to_fp16(j <= N_PAST + i ? 0.0f : -INFINITY);
++        ggml_backend_tensor_set(k, kd.data(), 0, ggml_nbytes(k)); ggml_backend_tensor_set(v, vd.data(), 0, ggml_nbytes(v)); ggml_backend_tensor_set(m, md.data(), 0, ggml_nbytes(m));
++        const auto run = [&]() { if (ggml_backend_graph_compute(backend.get(), gf) != GGML_STATUS_SUCCESS) abort(); std::vector<float> r(ggml_nelements(out)); ggml_backend_tensor_get(out, r.data(), 0, ggml_nbytes(out)); return r; };
++        const auto put = [&](int64_t c, int kind, int side) { for (int64_t h = 0; h < H_KV; h++) { std::vector<ggml_fp16_t> row(D); for (int64_t d = 0; d < D; d++) { const float x = ggml_fp16_to_fp32(vd[(h*N_KV + c)*D + d]);
++            row[d] = side == 2 ? vd[(h*N_KV + c)*D + d] : kind == 0 ? ggml_fp32_to_fp16(side ? 0.5f*x : x) : kind == 1 ? ggml_fp32_to_fp16(side ? -x : x) : kind == 2 ? (side ? 0x8000 : 0x0000) : ggml_fp32_to_fp16(side ? dist(rng) : x); }
++            ggml_backend_tensor_set(v, row.data(), (h*N_KV + c)*v->nb[1], v->nb[1]); } };
++        for (int kind = 0; kind < 4; kind++) for (int64_t t = 1; t < T; t += T <= 32 ? 1 : 3) {
++            const int64_t c = N_PAST + t; put(c, kind, 0); const auto a = run(); put(c, kind, 1); const auto b = run(); put(c, 0, 2);
++            long ch[2] = {};
++            for (int64_t i = 0; i < t; i++) { const int vis = (c ^ 1) <= N_PAST + i; for (int64_t e = 0; e < D*H; e++) { total[kind][vis][0]++; if (memcmp(&a[i*D*H + e], &b[i*D*H + e], 4)) { total[kind][vis][1]++; ch[vis]++; } } }
++            total[kind][0][2] += ch[0] > 0; total[kind][1][2] += ch[1] > 0;
++        }
++    }
++    for (int kind = 0; kind < 4; kind++) for (int vis = 1; vis >= 0; vis--) printf("CAUSE %-26s | neighbour column %-7s | %8ld of %10ld floats change | %4ld later tokens\n", kinds[kind], vis ? "visible" : "hidden", total[kind][vis][1], total[kind][vis][0], total[kind][vis][2]);
++    return 0;
++}
+diff --git a/tests/a2_masked.cpp b/tests/a2_masked.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/a2_masked.cpp
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Metamorphic attention test. Compare only rows hidden from the changed V cell.
++// Default is CPU. A verification host can select Vulkan0 explicitly.
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-alloc.h"
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static int check(ggml_backend_t backend, int D, int T, int H, int K, int L, ggml_type type, bool mixed, int seeds) {
++    ggml_context *ctx=ggml_init({4<<20,nullptr,true});
++    auto q=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,D,T,H);
++    auto k=ggml_new_tensor_3d(ctx,type,D,L,K);
++    auto v=ggml_new_tensor_3d(ctx,type,D,L,K);
++    auto mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F16,L,T);
++    auto out=ggml_flash_attn_ext(ctx,q,k,v,mask,1.0f/std::sqrt(float(D)),0,0);
++    ggml_prec_set_acc(out,GGML_PREC_F32);
++    auto graph=ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph,out);
++    assert(ggml_backend_supports_op(backend,out));
++    auto buf=ggml_backend_alloc_ctx_tensors(ctx,backend);
++    assert(buf);
++    std::vector<ggml_fp16_t> m(T*L,0);
++    const int hidden=mixed?T/2:T;
++    const int change=L/2+hidden;
++    for(int t=0;t<T;t++) for(int i=0;i<L;i++)
++        if (mixed ? i>L/2+t : i==change) m[t*L+i]=0xfc00;
++    ggml_backend_tensor_set(mask,m.data(),0,ggml_nbytes(mask));
++    std::vector<float> Q(D*T*H), KV(D*L*K), a(D*T*H), b(a.size());
++    std::vector<unsigned char> pack(ggml_nbytes(v));
++    auto put=[&](ggml_tensor *x) {
++        if(type==GGML_TYPE_F16) ggml_fp32_to_fp16_row(KV.data(),(ggml_fp16_t*)pack.data(),KV.size());
++        else { size_t n=ggml_quantize_chunk(type,KV.data(),pack.data(),0,K*L,D,nullptr); assert(n==pack.size()); }
++        ggml_backend_tensor_set(x,pack.data(),0,pack.size());
++    };
++    int failed=0,visible=0;
++    for(int s=0;s<seeds;s++) {
++        std::mt19937 rng(1923+s);
++        auto randval=[&]{return (int(rng()%2049)-1024)/1024.0f;};
++        std::generate(Q.begin(),Q.end(),randval);
++        ggml_backend_tensor_set(q,Q.data(),0,ggml_nbytes(q));
++        std::generate(KV.begin(),KV.end(),randval); put(k);
++        std::generate(KV.begin(),KV.end(),randval);
++        auto run=[&](std::vector<float> &res, float val){
++            for(int h=0;h<K;h++) std::fill_n(KV.data()+D*(h*L+change),D,val);
++            put(v);
++            if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS) std::abort();
++            ggml_backend_tensor_get(out,res.data(),0,ggml_nbytes(out));
++        };
++        float x=type==GGML_TYPE_F16 && s%2==0 ? 0.f : 1.f;
++        run(a,x); run(b,-x);
++        for(size_t i=0;i<a.size();i++) {
++            assert(std::isfinite(a[i]) && std::isfinite(b[i]));
++            if(a[i]!=b[i]) (i<size_t(hidden*D*H)?failed:visible)++;
++        }
++    }
++    printf("%s D=%d T=%d H=%d/%d KV=%d type=%s mixed=%d seeds=%d hidden_diff=%d visible_diff=%d\n",
++            ggml_backend_name(backend),D,T,H,K,L,ggml_type_name(type),mixed,seeds,failed,visible);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return failed>0 || (mixed && !visible);
++}
++int main(int argc,char **argv) {
++    if(argc>2) ggml_backend_load_all_from_path(argv[2]);
++    auto b=ggml_backend_init_by_name(argc>1?argv[1]:"CPU",nullptr);
++    if(!b) return 2;
++    auto reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(b));
++    auto nt=(ggml_backend_set_n_threads_t)ggml_backend_reg_get_proc_address(reg,"ggml_backend_set_n_threads");
++    if(nt) nt(b,1);
++    int bad=0;
++    for(bool causal:{false,true}) {
++        bad+=check(b,128,16,1,1,256,GGML_TYPE_F16,causal,20);
++        bad+=check(b,128,64,3,1,256,GGML_TYPE_F16,causal,4);
++        bad+=check(b,128,3,3,1,256,GGML_TYPE_Q8_0,causal,8);
++        bad+=check(b,256,4,8,1,256,GGML_TYPE_F16,causal,4);
++    }
++    bad+=check(b,256,64,16,8,1024,GGML_TYPE_F16,true,2);
++    bad+=check(b,128,64,24,8,1024,GGML_TYPE_Q8_0,true,2);
++    bad+=check(b,512,64,16,2,1024,GGML_TYPE_F16,true,2);
++    ggml_backend_free(b);
++    return bad ? 1:0;
++}
