@@ -1,8 +1,54 @@
 diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
-index fa0f7aa41c..25efcef92c 100644
+index d5896cd274..d783b3c09e 100644
 --- a/studio/backend/core/inference/diffusion.py
 +++ b/studio/backend/core/inference/diffusion.py
-@@ -5530,7 +5530,8 @@ def _progress_latch_enabled() -> bool:
+@@ -700,6 +700,7 @@ from .diffusion_transformer_quant import (
+     rdna_w8a8_host_quant_device,
+     cuda_w8a8_host_quant_device,
+     fp16_card_w8a8_host_quant_device,
++    rdna_compiles_after_load,
+     turing_auto_int8_reason,
+     native_offload_host,
+     native_quant_host,
+@@ -1753,6 +1754,19 @@ def _is_source_sized(workflow: str, family: Any = None) -> bool:
+     return workflow in ("img2img", "inpaint", "upscale")
+ 
+ 
++def _encoder_layers(pipe: Any) -> list:
++    """The layers of the pipeline's text encoders, between which an idle render can stop."""
++    import torch
++    return [
++        layer
++        for name, part in (getattr(pipe, "components", None) or {}).items()
++        if name.startswith("text_encoder") and isinstance(part, torch.nn.Module)
++        for stack in part.modules()
++        if isinstance(stack, torch.nn.ModuleList)
++        for layer in stack
++    ]
++
++
+ def _release_prefix_kv(pipe: Any) -> None:
+     """Drop the denoiser's prefix KV caches (and a CFG-parallel replica's copies) before VAE decode."""
+     try:
+@@ -2352,6 +2366,8 @@ class _LoadState:
+     speed_deferred: bool = False
+     # That deferred engagement compiled the denoiser: LoRAs are off until a reload, which defers again.
+     speed_auto_compiled: bool = False
++    # The compile of the first image runs after the load, while the user still types (``after_load_pass``).
++    after_load: bool = False
+     # Auto static skip plan for that deferred `default` tier, installed when it engages.
+     deferred_static_plan: Optional[dict] = None
+     # Successful generations on this load; drives the deferred engagement above.
+@@ -2579,6 +2595,8 @@ class _GenState:
+     phase: str = "encode"
+     preview: Optional[str] = None
+     preview_seq: int = 0
++    # The compiling render of a fresh load (``after_load_pass``): nobody asked for it, so nobody sees it.
++    quiet: bool = False
+ 
+ 
+ def _estimate_eta(total_steps: int, step: int, first_step_at: float, now: float) -> Optional[float]:
+@@ -5538,7 +5556,8 @@ def _progress_latch_enabled() -> bool:
  def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> Any:
      """Wait for an in-flight bg compile, or (per-block) let it run one slice then park it; returns the paused
      compile for the caller to resume, else None. LoRA renders always wait (they would change the module mid-trace),
@@ -12,7 +58,7 @@ index fa0f7aa41c..25efcef92c 100644
      if bg is None or not bg.compiling():
          return None
      pipe = getattr(state, "pipe", None)
-@@ -5541,6 +5542,7 @@ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> A
+@@ -5549,6 +5568,7 @@ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> A
      if (
          (bg.yields() or (resident and callable(stoppable) and stoppable()))
          and not model_offload
@@ -20,7 +66,62 @@ index fa0f7aa41c..25efcef92c 100644
          and not _has_active_lora(loras)
          and not getattr(pipe, "_unsloth_loras", ())
      ):
-@@ -19793,6 +19795,7 @@ class DiffusionBackend:
+@@ -6495,11 +6515,13 @@ class DiffusionBackend:
+     @contextmanager
+     def _model_transition_slot(self):
+         """Sets the owner flag under the cancel lock before the teardown fence drops, so a queued cancel sees the reservation or owner."""
++        batch_idle_race.activity()  # an idle render ends now
+         self._generate_lock.acquire()
+         with self._generation_cancel_lock:
+             assert not self._transition_owns_slot, "two model transitions own one slot"
+             self._transition_owns_slot = True
+         try:
++            bg_compile.wait_after_load_pass()
+             yield
+         finally:
+             with self._generation_cancel_lock:
+@@ -6762,7 +6784,11 @@ class DiffusionBackend:
+                         force = bool(stance())
+                     except Exception:  # noqa: BLE001 - unknown: today's call
+                         force = False
+-                with media_generation_slot("diffusion"), dynamo_stance(force, no_compile = racing):
++                with (
++                    # No account's work: an eject or another load may stop it.
++                    nullcontext() if racing else media_generation_slot("diffusion"),
++                    dynamo_stance(force, no_compile = racing and not batch_idle_race.may_compile()),
++                ):
+                     yield
+             finally:
+                 with self._generation_cancel_lock:
+@@ -16215,6 +16241,7 @@ class DiffusionBackend:
+                             bg_module,
+                             logger = logger,
+                             seed_dir = getattr(compile_ctx, "dir", None),
++                            waits = getattr(target, "backend", None) == "rocm",
+                         )
+                         if bg_module is not None
+                         else None
+@@ -16285,6 +16312,11 @@ class DiffusionBackend:
+                         cache_threshold = transformer_cache_threshold,
+                         eager_patched = eager_patched,
+                         speed_deferred = speed_deferred,
++                        # Otherwise it would run inside the first image.
++                        after_load = bool(speed_applied.get("compiled"))
++                        and effective_policy == OFFLOAD_NONE
++                        and load_bg_compile is None
++                        and rdna_compiles_after_load(target, transformer_quant_engaged),
+                         deferred_static_plan = deferred_static_plan,
+                         compile_cache_ctx = compile_ctx,
+                         bg_compile = load_bg_compile,
+@@ -16397,6 +16429,7 @@ class DiffusionBackend:
+         diffusion_gc_settle.arm_after_load(logger)
+         if self._state is not None:
+             batch_idle_race.arm(self, self._state, logger)
++            self._arm_after_load(self._state)
+         # after the pins: their pageable sources are freed by now
+         trim_host_heap_after_load(logger)
+         return self.status()
+@@ -19844,6 +19877,7 @@ class DiffusionBackend:
                      bg_module,
                      logger = logger,
                      seed_dir = getattr(state.compile_cache_ctx, "dir", None),
@@ -28,7 +129,7 @@ index fa0f7aa41c..25efcef92c 100644
                  ),
              )
          logger.info(
-@@ -19804,6 +19807,30 @@ class DiffusionBackend:
+@@ -19855,6 +19889,39 @@ class DiffusionBackend:
              else "",
          )
  
@@ -46,12 +147,21 @@ index fa0f7aa41c..25efcef92c 100644
 +                return
 +            from . import diffusion_rocm_compile
 +
++            # weak: an unload during the idle wait must free the pipeline
++            ref = weakref.ref(state)
++
++            def wanted() -> bool:
++                current = ref()
++                return (
++                    current is not None and self._state is current and bool(current.speed_deferred)
++                )
++
 +            diffusion_rocm_compile.probe_when_idle(
 +                getattr(target, "ordinal", None),
 +                lock = self._generate_lock,
 +                busy = self._te_restore_busy,
-+                wanted = lambda: self._state is state and state.speed_deferred,
-+                mark = lambda: state.generation_count,
++                wanted = wanted,
++                mark = lambda: getattr(ref(), "generation_count", None),
 +            )
 +        except Exception as exc:  # noqa: BLE001 - the third image runs the check
 +            logger.debug("diffusion.speed: idle ROCm compile probe not started: %s", exc)
@@ -59,7 +169,46 @@ index fa0f7aa41c..25efcef92c 100644
      def _inline_float_seeds(self, state: Any) -> Any:
          """This load's seeder for a compile inside a render until it kept its names, else None. A load with a
          background compile seeds there; a load not compiled yet (deferred tier) is asked again on the next render."""
-@@ -21779,6 +21806,7 @@ class DiffusionBackend:
+@@ -20010,7 +20077,7 @@ class DiffusionBackend:
+                         raise DiffusionModelReplacedError(expected_load or loaded_id, loaded_id)
+                     require_pinned_checkpoint(loaded_id, getattr(state, "gguf_filename", None))
+                     # Publish active step-0 state before slow setup, so a reload's mount probe does not read idle.
+-                    self._gen = _GenState(total_steps = steps)
++                    self._gen = _GenState(total_steps = steps, quiet = batch_idle_race.may_compile())
+                     begin_attention_run(state)
+             except BaseException:
+                 if paused_bg is not None:
+@@ -20994,7 +21061,10 @@ class DiffusionBackend:
+                     if _hires_pass is not None and _hires_pass.refine
+                     else steps
+                 )
+-                gen = _GenState(total_steps = progress_steps * len(chunks))
++                gen = _GenState(
++                    total_steps = progress_steps * len(chunks),
++                    quiet = batch_idle_race.may_compile(),
++                )
+                 # A single-image render's step time sizes the idle batch race's budget (diffusion_batch_idle_race).
+                 note_rows = (
+                     stance_rows
+@@ -21142,6 +21212,7 @@ class DiffusionBackend:
+                             # A diffusers interrupt still decodes the race's batch while the request waits.
+                             raise batch_idle_race.Preempted()
+                         pipe._interrupt = True
++                    batch_idle_race.step_ended()
+                     cross_forward_step(pipe, step_index)
+                     # Last denoise step issued: the prefix KV cache (Qwen-Image-2.1) is dead weight through decode.
+                     num_steps = getattr(pipe, "_num_timesteps", None)
+@@ -21790,6 +21861,9 @@ class DiffusionBackend:
+                         )
+                 if restore_vae is not None:
+                     restore_vae()
++                if batch_idle_race.may_compile():
++                    # stopped between two steps; here, while no user's render can have begun its own
++                    _release_prefix_kv(getattr(state, "pipe", None))
+                 end_cfg_render(getattr(state, "pipe", None))
+                 end_cfg_batch_render(getattr(state, "pipe", None))
+                 from .diffusion_krea2_text_cache import end_render as end_krea2_text_render
+@@ -21831,6 +21905,7 @@ class DiffusionBackend:
                          busy = self._te_restore_busy,
                          logger = logger,
                      )
@@ -67,11 +216,229 @@ index fa0f7aa41c..25efcef92c 100644
                  if kick_bg and bg is not None:
                      try:
                          bg.kick()
+@@ -22357,6 +22432,85 @@ class DiffusionBackend:
+             "key": key,
+         }
+ 
++    def _arm_after_load(self, state: Any) -> None:
++        """The compile of a qualifying load starts while its user still types (``diffusion_bg_compile.after_load``)."""
++        if not getattr(state, "after_load", False):
++            return
++        try:
++            bg_compile.after_load(self, state, logger)
++        except Exception as exc:  # noqa: BLE001 - the first image compiles, as before
++            logger.warning("diffusion.bg_compile: no compile after the load: %s", exc)
++
++    def after_load_ready(self, state: Any) -> Optional[bool]:
++        """Whether ``after_load_pass`` may start now; None: this load is gone, or its first image did the work."""
++        if self._state is not state or state.generation_count:
++            return None
++        if self._generate_lock.locked() or self._loading is not None or self._teardown_waiters:
++            return False
++        # a timed kernel check beside a compile would measure the compile
++        if int8_defer.pending() or int8_defer.held() or int8_defer.status().get("running"):
++            return False
++        return not diffusion_gc_settle.work_in_flight()
++
++    def after_load_pass(self, state: Any) -> bool:
++        """Two steps of the default image, which compile what the first image needs; nothing of them is counted,
++        cached, shown or kept. False: a request came first, try again in a later idle spell. It stops the pass between
++        two blocks: what was compiled until then is kept."""
++        from .diffusion_batch_race import RACE_PROMPTS
++        from .diffusion_block_graph import repeated_blocks
++
++        transformer = getattr(state.pipe, "transformer", None)
++        if transformer is None:
++            return True
++        t0 = time.perf_counter()
++        left, done = [2], False
++        with batch_idle_race.idle_render(left) as stopped:
++            if stopped is None:
++                return False
++
++            # The request that stops this render may start its own before the hooks are gone: they are this thread's only.
++            def halt(*_args: Any) -> None:
++                if batch_idle_race.racing() and stopped():
++                    raise batch_idle_race.Preempted()
++
++            # a hook inside a compiled denoiser would change its graph
++            blocks = [
++                m
++                for m in repeated_blocks(transformer) or [transformer]
++                if getattr(m, "_compiled_call_impl", None) is not None
++            ]
++            restore = bg_compile.stop_between([*blocks, *_encoder_layers(state.pipe)], halt)
++            steps, guidance = self._idle_race_defaults(state)
++            try:
++                with prompt_cache.fresh_encodes():
++                    self.generate(
++                        prompt = RACE_PROMPTS[0],
++                        width = 1024,
++                        height = 1024,
++                        steps = steps,
++                        guidance = guidance,
++                        seed = 0,
++                        # without its baked adapters the pass would compile a graph that no image with them uses
++                        loras = [
++                            (spec["id"], spec["weight"]) for spec in _baked_lora_specs(state.pipe)
++                        ]
++                        or None,
++                        live_preview = False,
++                    )
++                done = True  # a model of one step ran to its end
++            except Exception as exc:  # noqa: BLE001 - stopped on purpose, or this load cannot be prepared
++                done = left[0] <= 0
++                if not done and not stopped():
++                    raise RuntimeError(f"its render failed: {type(exc).__name__}: {exc}") from exc
++            finally:
++                restore()
++        if done:
++            logger.info(
++                "diffusion.bg_compile: the first image's compile ran after the load (%.1f s)",
++                time.perf_counter() - t0,
++            )
++        return done
++
+     def idle_batch_race_release(self) -> bool:
+         """Hand the stopped idle race's cached CUDA blocks back; False while a graph capture holds the lock."""
+         from .diffusion_cuda_graph import hold_off_capture
+@@ -22435,7 +22589,7 @@ class DiffusionBackend:
+     def generate_progress(self) -> dict[str, Any]:
+         """Live per-step progress for an in-flight generation (lock-free read)."""
+         gen = self._gen
+-        if gen is None or gen.total_steps <= 0:
++        if gen is None or gen.quiet or gen.total_steps <= 0:
+             pool = getattr(self, "_card_replica_pool", None)
+             return {
+                 # A render on a card replica (or waiting in its line) has no step feed here but still runs.
+@@ -22464,7 +22618,16 @@ class DiffusionBackend:
+             # Stop ends this account's running generation and its batched requests; plain queued requests keep their place.
+             active = self._active_generate_cancel
+             hit = False
+-            if active is not None and (
++            if active is not None and batch_idle_race.tracked(active):
++                # Studio's own render: what the user sees running is the oldest request behind it.
++                for cancel, owner in self._queued_cancel_owners.items():
++                    if not batch_idle_race.tracked(cancel) and (
++                        expected_account is None or owner in (None, expected_account)
++                    ):
++                        cancel.set()
++                        hit = True
++                        break
++            elif active is not None and (
+                 expected_account is None
+                 or self._active_generate_account in (None, expected_account)
+             ):
+@@ -22552,6 +22715,7 @@ class DiffusionBackend:
+                         (
+                             self._active_generate_cancel is not None
+                             and self._active_generate_account != expected_account
++                            and not batch_idle_race.tracked(self._active_generate_cancel)
+                         )
+                         # Another account's request riding the running batch.
+                         or foreign_slot_holders("diffusion", expected_account)
+diff --git a/studio/backend/core/inference/diffusion_batch_idle_race.py b/studio/backend/core/inference/diffusion_batch_idle_race.py
+index 2b89f40363..c68bc1a8d7 100644
+--- a/studio/backend/core/inference/diffusion_batch_idle_race.py
++++ b/studio/backend/core/inference/diffusion_batch_idle_race.py
+@@ -24,6 +24,7 @@ released whenever it rests between idle spells.
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import contextvars
+ import os
+ import threading
+@@ -81,6 +82,63 @@ def idle_seconds() -> float:
+     return max(0.0, min(_IDLE_MAX_S, value))
+ 
+ 
++_COMPILES: contextvars.ContextVar[bool] = contextvars.ContextVar(
++    "unsloth_idle_render_compiles", default = False
++)
++
++
++def may_compile() -> bool:
++    """The idle render under way is there to compile (``idle_render``); the race's own renders never do."""
++    return bool(_COMPILES.get())
++
++
++_STEPS_LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
++    "unsloth_idle_render_steps", default = None
++)
++
++
++def step_ended() -> None:
++    """A denoise step of this thread's render ended: an idle render with a step limit stops here once it reached it."""
++    left = _STEPS_LEFT.get()
++    if left is not None:
++        left[0] -= 1
++        if left[0] <= 0:
++            raise Preempted()
++
++
++@contextlib.contextmanager
++def idle_render(steps: Optional[list] = None):
++    """One idle render that is not the race's (``diffusion_bg_compile.after_load``): it is stopped by a request, counts
++    as no user activity and may compile. Yields ``stopped()``, or None when a render, a request or the race is there.
++    ``steps``: a one-item list, the denoise steps to run, counted down in place."""
++    with _COND:
++        busy = bool(_STATE["active"] or _STATE["running"] or _work_in_flight())
++        if not busy:
++            _PREEMPT.clear()
++            _STATE["running"] = True
++            started = _clock()
++    if busy:
++        yield None
++        return
++
++    def stopped() -> bool:
++        last = _STATE["last_activity"]
++        return _PREEMPT.is_set() or (last is not None and last > started)
++
++    tokens = _RACING.set(True), _COMPILES.set(True), _STEPS_LEFT.set(steps)
++    try:
++        yield stopped
++    finally:
++        _STEPS_LEFT.reset(tokens[2])
++        _COMPILES.reset(tokens[1])
++        _RACING.reset(tokens[0])
++        with _COND:
++            _STATE["running"] = False
++            _PREEMPT.clear()
++            _RENDERS.clear()
++            _COND.notify_all()
++
++
+ def racing() -> bool:
+     """True on the idle race's own thread: its renders neither preempt it nor count as user activity."""
+     return bool(_RACING.get())
+@@ -390,6 +448,12 @@ def track(cancel: Any) -> None:
+             cancel.set()
+ 
+ 
++def tracked(cancel: Any) -> bool:
++    """Whether ``cancel`` belongs to a render Studio started by itself, not to a user's."""
++    with _COND:
++        return cancel in _RENDERS
++
++
+ def untrack(cancel: Any) -> None:
+     with _COND:
+         _RENDERS.discard(cancel)
 diff --git a/studio/backend/core/inference/diffusion_bg_compile.py b/studio/backend/core/inference/diffusion_bg_compile.py
-index 670f4080f7..d3001ab67d 100644
+index 5b34d65d74..f4c4df43e1 100644
 --- a/studio/backend/core/inference/diffusion_bg_compile.py
 +++ b/studio/backend/core/inference/diffusion_bg_compile.py
-@@ -24,6 +24,8 @@ from .diffusion_compiling import install as install_thread_compiling
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import contextvars
++import functools
+ import hashlib
+ import json
+ import os
+@@ -24,6 +25,8 @@ from .diffusion_compiling import install as install_thread_compiling
  
  _ENV = "UNSLOTH_DIFFUSION_BG_COMPILE"
  OFFLOADED_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_OFFLOADED"
@@ -80,7 +447,7 @@ index 670f4080f7..d3001ab67d 100644
  YIELD_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_YIELD"
  # Seconds of compile a render lets run before it pauses it; unset = this load's fastest eager render.
  SLICE_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_SLICE_S"
-@@ -70,6 +72,11 @@ def yield_enabled() -> bool:
+@@ -70,6 +73,11 @@ def yield_enabled() -> bool:
      return raw not in ("0", "false", "no", "off")
  
  
@@ -92,7 +459,7 @@ index 670f4080f7..d3001ab67d 100644
  WARM_POOL_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_WARM_POOL"
  _POOL_WARMED = False
  
-@@ -1299,6 +1306,8 @@ class BackgroundCompile:
+@@ -1319,6 +1327,8 @@ class BackgroundCompile:
          self._owe_graph = False
          # Idle-only: a pause stops the compile at once; it resumes idle_grace_seconds() after the last render.
          self.idle = idle_only_enabled()
@@ -100,8 +467,143 @@ index 670f4080f7..d3001ab67d 100644
 +        self.waits = False
          self._idle_grace_s = idle_grace_seconds()
          self._release_at = 0.0
-         self._tid: Optional[int] = None
-@@ -1941,14 +1950,15 @@ def select_module(
+         self.held_s = 0.0
+@@ -1981,6 +1991,134 @@ class BackgroundCompile:
+         }
+ 
+ 
++def stop_between(modules: Any, halt: Callable[..., None]) -> Callable[[], None]:
++    """Call ``halt()`` before each of ``modules`` runs; returns the restore. A compiled module gets it around its
++    compiled call: a hook would become part of the graph, and the next image would compile everything again. After the
++    restore ``halt`` never runs, also where someone wrapped the compiled call in between."""
++    undo: list = []
++    active = [True]
++    for module in modules or ():
++        inner = getattr(module, "_compiled_call_impl", None)
++        if inner is None:
++            undo.append(module.register_forward_pre_hook(halt).remove)
++            continue
++
++        @functools.wraps(inner)
++        def call(
++            *args: Any,
++            _inner: Any = inner,
++            **kwargs: Any,
++        ) -> Any:
++            if active:
++                halt()
++            return _inner(*args, **kwargs)
++
++        module._compiled_call_impl = call
++
++        def restore(
++            _module: Any = module,
++            _call: Any = call,
++            _inner: Any = inner,
++        ) -> None:
++            if _module._compiled_call_impl is _call:
++                _module._compiled_call_impl = _inner
++
++        undo.append(restore)
++
++    def restore_all() -> None:
++        active.clear()
++        while undo:
++            undo.pop()()
++
++    return restore_all
++
++
++# For models whose LoRAs are baked in at load (int8). A dense model that used this would reload for its first LoRA and
++# compile again a second later: give it another rule first.
++AFTER_LOAD_ENV = "UNSLOTH_DIFFUSION_COMPILE_AFTER_LOAD"
++# Idle time after the load before the pass: a request sent at once never meets it.
++_AFTER_LOAD_IDLE_S = 1.0
++_AFTER_LOAD_POLL_S = 0.25
++_AFTER_LOAD_TRIES = 3
++# Held while a pass, and with it its thread, uses the model.
++_AFTER_LOAD_PASS = threading.Lock()
++
++
++def wait_after_load_pass(timeout: float = 10.0) -> None:
++    """Stop the pass and wait until it has let go of its model: a teardown that collects before that frees nothing.
++    Stopped again on every turn: a render that the pass starts now would wait for the slot the teardown holds."""
++    from . import diffusion_batch_idle_race as batch_idle_race
++
++    deadline = time.monotonic() + timeout
++    while not _AFTER_LOAD_PASS.acquire(timeout = 0.05):
++        if time.monotonic() >= deadline:
++            return
++        batch_idle_race.activity()
++    _AFTER_LOAD_PASS.release()
++
++
++def after_load_enabled() -> bool:
++    raw = (os.environ.get(AFTER_LOAD_ENV) or "").strip().lower()
++    return raw not in ("0", "false", "no", "off")
++
++
++def after_load(
++    backend: Any,
++    state: Any,
++    logger: Any = None,
++) -> Optional[threading.Thread]:
++    """A model was loaded and the user is still typing: compile now what the first image would compile.
++
++    ``backend.after_load_ready(state)`` says True once Studio is idle, None when this load is gone or had its first
++    image; ``backend.after_load_pass(state)`` then runs that image's compile and says whether it is done. Every
++    request stops it."""
++    if not after_load_enabled() or not enabled():
++        return None
++    ref = weakref.ref(state)
++    del state
++
++    def one_pass() -> bool:
++        live = ref()
++        return live is None or bool(backend.after_load_pass(live))
++
++    def run() -> None:
++        quiet_since = time.monotonic()
++        tries = 0
++        while tries < _AFTER_LOAD_TRIES:
++            time.sleep(_AFTER_LOAD_POLL_S)
++            live = ref()
++            ready = None if live is None else backend.after_load_ready(live)
++            del live
++            if ready is None:
++                return
++            if not ready:
++                quiet_since = time.monotonic()
++            elif time.monotonic() - quiet_since >= _AFTER_LOAD_IDLE_S:
++                tries += 1
++                with _AFTER_LOAD_PASS:
++                    # Caught in here: the error's frames hold the model.
++                    try:
++                        done = one_pass()
++                    except Exception as exc:  # noqa: BLE001 - the images compile as they did
++                        done = True
++                        if logger is not None:
++                            logger.warning(
++                                "diffusion.bg_compile: the compile after the load stopped: %s: %s",
++                                type(exc).__name__,
++                                exc,
++                            )
++                if done:
++                    return
++                quiet_since = time.monotonic()
++
++    from utils.account_context import account_thread
++
++    # As the account that loaded the model: its LoRA files are looked up again for the pass.
++    thread = account_thread(target = run, name = "unsloth-compile-after-load", daemon = True)
++    thread.start()
++    return thread
++
++
+ def select_module(
+     pipe: Any,
+     *,
+@@ -1996,14 +2134,15 @@ def select_module(
      """The one dense default-tier CUDA denoiser whose compile may move off the render, or None.
  
      Not torchao (~30x slower eager), GGUF (compiles only its dequant), a step cache (toggles graphs per step) or
@@ -119,7 +621,7 @@ index 670f4080f7..d3001ab67d 100644
          return None
      try:
          from .diffusion_cuda_graph import _denoiser_modules
-@@ -1968,11 +1978,15 @@ def arm(
+@@ -2023,11 +2162,15 @@ def arm(
      *,
      logger: Any = None,
      seed_dir: Any = None,
@@ -203,270 +705,45 @@ index c5a7210d1b..4f2b5f5538 100644
  def _index(device: Any) -> Any:
      # A bare ordinal: torch.device(int) is not accepted by every supported torch.
      if isinstance(device, int) and not isinstance(device, bool):
-diff --git a/studio/backend/tests/test_diffusion_rocm_third_image.py b/studio/backend/tests/test_diffusion_rocm_third_image.py
-new file mode 100644
-index 0000000000..838b84bb49
---- /dev/null
-+++ b/studio/backend/tests/test_diffusion_rocm_third_image.py
-@@ -0,0 +1,261 @@
-+# SPDX-License-Identifier: AGPL-3.0-only
-+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
-+
-+"""A Radeon load compiles between two images, not inside its third one. Drives ``DiffusionBackend.generate`` on CPU
-+with a real module, a real ``torch.compile`` and a card that only says it is a Radeon."""
-+
-+from __future__ import annotations
-+
-+import threading
-+import time
-+import types
-+
-+import pytest
-+
-+torch = pytest.importorskip("torch")
-+
-+from core.inference import diffusion as dmod  # noqa: E402
-+from core.inference import diffusion_autoopt as autoopt  # noqa: E402
-+from core.inference import diffusion_bg_compile as bg  # noqa: E402
-+from core.inference import diffusion_rocm_compile as rc  # noqa: E402
-+from core.inference import diffusion_speed as ds  # noqa: E402
-+from core.inference.diffusion_families import detect_family  # noqa: E402
-+
-+RENDER = "MainThread"
-+COMPILE = "unsloth-diffusion-bg-compile"
-+PROBE = "unsloth-rocm-compile-probe"
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 80da0e6719..d13ea0ac1a 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1919,6 +1919,25 @@ def _rdna_explicit_w8a8_arch_measured(target: Any) -> bool:
+         return False
+ 
+ 
++# Cards where an int8 model compiles right after the load instead of inside its first image. Widen per measurement.
++RDNA_COMPILE_AFTER_LOAD_ARCHS = frozenset({"gfx1151"})
 +
 +
-+class _Block(torch.nn.Module):
-+    def __init__(self) -> None:
-+        super().__init__()
-+        self.lin = torch.nn.Linear(8, 8)
++def rdna_compiles_after_load(target: Any, engaged: Optional[str]) -> bool:
++    """An int8 denoiser on a ROCm card of ``RDNA_COMPILE_AFTER_LOAD_ARCHS``. Never raises."""
++    if engaged != TQ_INT8 or not _rocm_cuda(target):
++        return False
++    try:
++        import torch
 +
-+    def forward(self, x):
-+        return x + torch.tanh(self.lin(x))
++        from .rocm_bf16 import _device_gfx_arch
 +
-+
-+class _Net(torch.nn.Module):
-+    _repeated_blocks = ["_Block"]
-+
-+    def __init__(self) -> None:
-+        super().__init__()
-+        self.transformer_blocks = torch.nn.ModuleList([_Block(), _Block()])
-+
-+    def forward(self, x):
-+        for block in self.transformer_blocks:
-+            x = block(x)
-+        return x
++        arch = _device_gfx_arch(torch, getattr(target, "ordinal", None))
++        return arch in RDNA_COMPILE_AFTER_LOAD_ARCHS
++    except Exception:  # noqa: BLE001 - the first image compiles, as before
++        return False
 +
 +
-+class _Pipe:
-+    def __init__(self, log: list) -> None:
-+        self.transformer = _Net().eval()
-+        self.components = {"transformer": self.transformer}
-+        self.log = log
-+        self.latents = torch.linspace(-1, 1, 32).reshape(1, 4, 8)
-+        self.outputs: list = []
-+
-+    def __call__(
-+        self,
-+        *,
-+        prompt = None,
-+        num_inference_steps = 2,
-+        **kwargs,
-+    ):
-+        self.log.append(("render", threading.current_thread().name, bg.eager_forced()))
-+        x = self.latents.clone()  # made inside the render, as a pipeline makes its latents
-+        with torch.no_grad():
-+            for _ in range(int(num_inference_steps)):
-+                x = self.transformer(x)
-+        self.outputs.append(x.clone())
-+        return types.SimpleNamespace(images = [object()])
-+
-+
-+def _engine(
-+    monkeypatch,
-+    backend_name = "rocm",
-+    *,
-+    slow_compile = 0.0,
-+):
-+    """An engine whose loaded model defers its compile to the third image, on a card of ``backend_name``."""
-+    log: list = []
-+    for name in (bg._ENV, bg.IDLE_ENV, rc.ENV, "UNSLOTH_DIFFUSION_ROCM_BG_COMPILE"):
-+        monkeypatch.delenv(name, raising = False)
-+    target = types.SimpleNamespace(
-+        device = "cuda", backend = backend_name, dtype = torch.bfloat16, ordinal = 0, torch_device = "cuda:0"
-+    )
-+    rc._reset_for_tests()
-+    monkeypatch.setattr(rc, "_IDLE_S", 0.05, raising = False)
-+    monkeypatch.setattr(rc, "_slot", lambda torch, index: None)
-+    monkeypatch.setattr("core.inference.rocm_bf16.is_rocm_torch", lambda torch: True)
-+
-+    def probe(torch, index):
-+        log.append(("probe", threading.current_thread().name, index))
-+        return True, "ok"
-+
-+    monkeypatch.setattr(rc, "_probe", probe)
-+
-+    def compiler(gm, inputs):
-+        log.append(("compile", threading.current_thread().name, None))
-+        time.sleep(slow_compile)
-+
-+        def run(*args):
-+            log.append(("compiled", threading.current_thread().name, None))
-+            return gm(*args)
-+
-+        return run
-+
-+    def speed_layer(pipe, target, **kwargs):
-+        # compile_eligible's question, then the regional compile
-+        if not ds.rocm_compile_probe_passes(target):
-+            return {}
-+        for block in pipe.transformer.transformer_blocks:
-+            block.compile(backend = compiler)
-+            inner = block._compiled_call_impl
-+            block._compiled_call_impl = lambda *a, _b = block, _i = inner, **k: (
-+                _b._call_impl(*a, **k) if bg.eager_forced() else _i(*a, **k)
-+            )
-+        return {"compiled": True}
-+
-+    monkeypatch.setattr(autoopt, "install_patches", lambda *a, **k: None)
-+    monkeypatch.setattr(autoopt, "run_speed_layer", speed_layer)
-+    monkeypatch.setattr(dmod, "apply_attention_backend", lambda *a, **k: None)
-+    monkeypatch.setattr(dmod, "_compile_cache_wanted", lambda *a, **k: False)
-+    monkeypatch.setattr(dmod, "_deferred_profile_headroom_short", lambda state: None)
-+    monkeypatch.setattr(dmod.DiffusionBackend, "_state_device_target", lambda self, state: target)
-+    monkeypatch.setattr(bg, "start_deferred_prewarm", lambda logger = None: False)
-+
-+    engine = dmod.DiffusionBackend()
-+    family = detect_family("Tongyi-MAI/Z-Image-Turbo")
-+    engine._state = dmod._LoadState(
-+        _Pipe(log), family, "r", "b", "cpu", "bfloat16", False, kind = "pipeline", speed_deferred = True
-+    )
-+    return engine, log
-+
-+
-+def _render(engine) -> list:
-+    engine.generate(prompt = "a red fox", steps = 2, seed = 1)
-+    return engine._state.pipe.outputs[-1]
-+
-+
-+def _wait(check, seconds = 20.0) -> bool:
-+    end = time.monotonic() + seconds
-+    while time.monotonic() < end:
-+        if check():
-+            return True
-+        time.sleep(0.02)
-+    return False
-+
-+
-+def _threads(log, what) -> set:
-+    return {name for kind, name, _ in log if kind == what}
-+
-+
-+def test_the_third_image_neither_checks_nor_compiles(monkeypatch):
-+    engine, log = _engine(monkeypatch)
-+    first = _render(engine)
-+    _wait(lambda: _threads(log, "probe"), 3.0)  # the user looks at the first image
-+    _render(engine)
-+    before = len(log)
-+    third = _render(engine)
-+    in_third = [row for row in log[before:] if row[1] == RENDER]
-+    assert in_third == [("render", RENDER, True)]  # eager: nothing was compiled or checked in it
-+    assert _threads(log, "probe") == {PROBE}
-+    bg_job = engine._state.bg_compile
-+    assert bg_job is not None and _wait(lambda: bg_job.state == "done")
-+    assert _threads(log, "compile") == {COMPILE}
-+    before = len(log)
-+    fourth = _render(engine)
-+    assert ("compiled", RENDER, None) in log[before:]
-+    assert not [row for row in log[before:] if row[0] in ("compile", "probe")]
-+    assert torch.equal(first, third) and torch.equal(first, fourth)
-+
-+
-+def test_a_render_that_meets_the_compile_waits_for_it(monkeypatch):
-+    # Back-to-back requests: the fourth image is compiled, and nothing renders beside the compile.
-+    engine, log = _engine(monkeypatch, slow_compile = 0.3)
-+    for _ in range(4):
-+        _render(engine)
-+    assert engine._state.bg_compile.state == "done"
-+    assert _threads(log, "compile") == {COMPILE}
-+    last_compile = max(i for i, row in enumerate(log) if row[0] == "compile")
-+    renders = [i for i, row in enumerate(log) if row[0] == "render"]
-+    assert renders[2] < min(i for i, row in enumerate(log) if row[0] == "compile")
-+    assert renders[3] > last_compile
-+    assert ("compiled", RENDER, None) in log[renders[3] :]
-+
-+
-+def test_the_switch_restores_the_compile_inside_the_third_image(monkeypatch):
-+    engine, log = _engine(monkeypatch)
-+    monkeypatch.setenv("UNSLOTH_DIFFUSION_ROCM_BG_COMPILE", "0")
-+    for _ in range(3):
-+        _render(engine)
-+        time.sleep(0.2)
-+    assert engine._state.bg_compile is None
-+    assert _threads(log, "probe") == _threads(log, "compile") == {RENDER}
-+
-+
-+def test_an_nvidia_load_keeps_its_pausable_compile_and_never_asks(monkeypatch):
-+    engine, log = _engine(monkeypatch, "cuda")
-+    for _ in range(3):
-+        _render(engine)
-+    job = engine._state.bg_compile
-+    assert job is not None and getattr(job, "waits", False) is False and job.idle is True
-+    assert _threads(log, "probe") == set()
-+    engine._state.bg_compile.close()
-+
-+
-+def test_an_offloaded_radeon_denoiser_still_compiles_inline(monkeypatch):
-+    pipe = types.SimpleNamespace(transformer = _Net())
-+    kwargs = dict(
-+        speed_optims = ("compiled",),
-+        default_tier = True,
-+        quantized = False,
-+        gguf = False,
-+        step_cache = False,
-+        device = "cuda",
-+        backend = "rocm",
-+    )
-+    monkeypatch.delenv("UNSLOTH_DIFFUSION_ROCM_BG_COMPILE", raising = False)
-+    assert bg.select_module(pipe, denoiser_hooked = False, **kwargs) is pipe.transformer
-+    assert bg.select_module(pipe, denoiser_hooked = True, **kwargs) is None
-+
-+
-+def _ask(
-+    lock,
-+    wanted = lambda: True,
-+    mark = lambda: 0,
-+    busy = lambda: False,
-+) -> bool:
-+    return rc.probe_when_idle(0, lock = lock, busy = busy, wanted = wanted, mark = mark)
-+
-+
-+def test_the_idle_check_waits_for_the_render_lock_and_ends_with_its_load(monkeypatch):
-+    _engine_unused, log = _engine(monkeypatch)
-+    lock = threading.Lock()
-+    live = [True]
-+    with lock:
-+        assert _ask(lock, wanted = lambda: live[0]) is True
-+        assert _ask(lock) is False  # one thread per card
-+        time.sleep(0.3)
-+        assert _threads(log, "probe") == set()
-+        live[0] = False
-+        thread = rc._IDLE_THREADS[0]
-+        thread.join(5)
-+        assert not thread.is_alive()
-+    assert _ask(lock) is True
-+    assert _wait(lambda: rc.rocm_block_compile_known(0) is True)
-+    assert not lock.locked() or _wait(lambda: not lock.locked())
-+    assert _ask(lock) is False  # known: nothing to run
-+
-+
-+def test_an_out_of_memory_answer_leaves_the_check_to_the_third_image(monkeypatch):
-+    _engine_unused, log = _engine(monkeypatch)
-+    monkeypatch.setattr(
-+        rc, "_probe", lambda torch, index: (False, "OutOfMemoryError: HIP out of memory")
-+    )
-+    lock = threading.Lock()
-+    assert _ask(lock) is True
-+    rc._IDLE_THREADS[0].join(10)
-+    assert rc.rocm_block_compile_known(0) is None and not lock.locked()
+ def rdna_explicit_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+     """Measured reason an explicit int8 request runs W8A8 for ``family`` on ROCm RDNA, else None (weight-only).
+     Only on the measured archs (``RDNA_EXPLICIT_W8A8_ARCHS``)."""
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index cf4811edd5..0330bc4c88 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -15407,6 +15407,7 @@ class VideoBackend:
+                         quant = transformer_quant_engaged,
+                         attention_backend = attention_engaged,
+                     )[1],
++                    waits = getattr(target, "backend", None) == "rocm",
+                 )
+                 if bg_module is not None
+                 else None
