@@ -1,0 +1,822 @@
+diff --git a/studio/backend/core/inference/external_provider.py b/studio/backend/core/inference/external_provider.py
+index 840fc4bbd4..f91777887b 100644
+--- a/studio/backend/core/inference/external_provider.py
++++ b/studio/backend/core/inference/external_provider.py
+@@ -19,7 +19,7 @@ import time
+ import uuid
+ import weakref
+ import wave
+-from typing import Any, AsyncGenerator, Callable, Literal, NamedTuple, Optional, Union
++from typing import AbstractSet, Any, AsyncGenerator, Callable, Literal, NamedTuple, Optional, Union
+ from email.utils import parsedate_to_datetime
+ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
+ 
+@@ -1123,18 +1123,111 @@ def _served_as_kind(props: Any, owner: Any) -> Optional[str]:
+     return _SERVED_AS_OWNERS.get(owner) if isinstance(owner, str) else None
+ 
+ 
+-def _vllm_reasoning_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+-    """vLLM 0.17+ reads a past turn's thinking from `reasoning` alone, 0.12-0.14 from `reasoning_content`
+-    (chat_utils.py), so both go out and either server version keeps it."""
++def replays_thinking(
++    provider_type: Optional[str],
++    api_type: Optional[str] = None,
++    base_url: Optional[str] = None,
++) -> bool:
++    """Whether a tool round's thinking goes back as a message field. The native APIs carry theirs in `extra_content`."""
++    from core.inference.providers import get_provider_info, speaks_native_gemini
++
++    if (
++        provider_type in (None, "openai", "openai_codex", "github_copilot")
++        or api_type == "responses"
++    ):
++        return False
++    if provider_type == "gemini":
++        return not speaks_native_gemini(base_url or "")
++    return (get_provider_info(provider_type) or {}).get("openai_compatible", True)
++
++
++# Read a past turn's thinking from `reasoning_content` alone; DeepSeek refuses a second name beside it.
++_READS_REASONING_CONTENT = frozenset(
++    {
++        "llama_cpp",
++        "sglang",
++        "unsloth_studio",
++        "deepseek",
++        "kimi",
++        "minimax",
++        "zai",
++        "qwen",
++        "qwencloud",
++    }
++)
++# These read thinking back in the fields sent, so an unexplained 400 of theirs is about something else.
++_READS_THINKING = _READS_REASONING_CONTENT | {"vllm", "ollama", "openrouter"}
++_THINKING_FIELDS = ("reasoning_content", "reasoning_details", "reasoning")
++
++
++def _thinking_turns(
++    messages: list[dict[str, Any]],
++    served_kind: str,
++    refused: AbstractSet[str] = frozenset(),
++) -> list[dict[str, Any]]:
++    """Name each past turn's thinking as the endpoint reads it. Ollama and vLLM 0.17+ read `reasoning`, vLLM
++    0.12-0.14 `reasoning_content`, so an endpoint not known to read one name gets both."""
+     out = []
+     for message in messages:
+-        thought = message.get("reasoning_content") if isinstance(message, dict) else None
+-        if message.get("role") == "assistant" and isinstance(thought, str) and thought:
++        if not isinstance(message, dict) or message.get("role") != "assistant":
++            out.append(message)
++            continue
++        thought = message.get("reasoning_content")
++        if served_kind in _READS_REASONING_CONTENT:
++            message = {k: v for k, v in message.items() if k != "reasoning_details"}
++        elif isinstance(thought, str) and thought:
+             message = {**message, "reasoning": thought}
++            if served_kind in ("openrouter", "mistral"):
++                message.pop("reasoning_content")
++            if served_kind == "mistral" and refused:
++                message.pop("reasoning")
++            elif served_kind == "mistral":
++                # Its thinking is a content chunk both ways (docs.mistral.ai/capabilities/reasoning).
++                message.pop("reasoning")
++                content = message.get("content") or []
++                if isinstance(content, str):
++                    content = [{"type": "text", "text": content}]
++                chunk = {"type": "thinking", "thinking": [{"type": "text", "text": thought}]}
++                message["content"] = [chunk, *content]
++        if refused:
++            message = {k: v for k, v in message.items() if k not in refused}
+         out.append(message)
+     return out
+ 
+ 
++def _without_thinking(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """The messages with no thinking in any form; equal to ``messages`` when they carried none."""
++    out = []
++    for message in messages:
++        if isinstance(message, dict) and message.get("role") == "assistant":
++            message = {k: v for k, v in message.items() if k not in _THINKING_FIELDS}
++            content = message.get("content")
++            if isinstance(content, list):
++                rest = [
++                    p for p in content if not (isinstance(p, dict) and p.get("type") == "thinking")
++                ]
++                if len(rest) != len(content):
++                    message["content"] = rest or ""
++        out.append(message)
++    return out
++
++
++def _refused_thinking_fields(
++    status_code: int, error_text: str, messages: list[dict[str, Any]]
++) -> set[str]:
++    """The thinking fields we sent that a strict endpoint's 400 / 422 names."""
++    if status_code not in (400, 422):
++        return set()
++    return {
++        field
++        for field in _THINKING_FIELDS
++        if re.search(rf"\b{field}\b", error_text)
++        and any(
++            isinstance(m, dict) and m.get("role") == "assistant" and field in m for m in messages
++        )
++    }
++
++
+ def _apply_deepseek_reasoning_controls(
+     body: dict[str, Any], enable_thinking: Optional[bool], reasoning_effort: Optional[str]
+ ) -> None:
+@@ -1382,23 +1475,48 @@ def _bound_error_body(response: httpx.Response, seconds: float) -> None:
+ 
+ @contextlib.asynccontextmanager
+ async def _stream_post_with_compat_fallbacks(
+-    http: httpx.AsyncClient, url: str, body: dict[str, Any], **kwargs
++    http: httpx.AsyncClient,
++    url: str,
++    body: dict[str, Any],
++    refused_thinking: Optional[set[str]] = None,
++    reads_thinking: bool = True,
++    **kwargs,
+ ):
+-    """Resend on a refused `max_tokens` or `json_object` before yielding; each rewrite removes its own trigger,
+-    so each field changes at most once."""
++    """Resend on a refused `max_tokens`, `json_object` or thinking field before yielding; each rewrite removes its own
++    trigger, so each field changes at most once. ``refused_thinking`` collects the fields for later requests.
++    Unless the endpoint is known to read thinking, a refusal nothing else explains is asked once more without any."""
++    refused_thinking = set() if refused_thinking is None else refused_thinking
++    dropped_all = False
+     while True:
+         async with http.stream("POST", url, json = body, **kwargs) as response:
+-            if response.status_code != 400:
++            status = response.status_code
++            if status not in (400, 422):
++                if dropped_all and status < 400:
++                    refused_thinking.update(_THINKING_FIELDS)
+                 yield response
+                 return
+             _bound_error_body(response, _STREAM_STALL_TIMEOUT_S)
+             error_text = (await response.aread()).decode("utf-8", errors = "replace")
+-            if "max_tokens" in body and _rejects_max_tokens(400, error_text):
++            if "max_tokens" in body and _rejects_max_tokens(status, error_text):
+                 body = _with_max_completion_tokens(body)
+                 logger.info("Upstream rejected max_tokens; retrying with max_completion_tokens")
+-            elif _json_object_refused_for_schema(400, error_text, body.get("response_format")):
++            elif _json_object_refused_for_schema(status, error_text, body.get("response_format")):
+                 body = {**body, "response_format": _json_object_as_schema(body["response_format"])}
+                 logger.info("Upstream refused json_object; retrying as json_schema")
++            elif refused := _refused_thinking_fields(status, error_text, body["messages"]):
++                refused_thinking |= refused
++                messages = [
++                    {k: v for k, v in m.items() if k not in refused} for m in body["messages"]
++                ]
++                body = {**body, "messages": messages}
++                logger.info("Upstream refused %s; retrying without", ", ".join(sorted(refused)))
++            elif (
++                not reads_thinking
++                and (messages := _without_thinking(body["messages"])) != body["messages"]
++            ):
++                dropped_all = True
++                body = {**body, "messages": messages}
++                logger.info("Upstream returned %d with thinking sent; retrying without", status)
+             else:
+                 yield response
+                 return
+@@ -2158,6 +2276,7 @@ class ExternalProviderClient:
+         self.api_key = api_key
+         self._engine = None
+         self._served_as: Optional[str] = None
++        self._refused_thinking: set[str] = set()
+         self._timeout = httpx.Timeout(timeout, connect = 10.0)
+         # The remote-Unsloth relay's peer heartbeats its own wait, so it keeps the plain stall bound.
+         self._stream_timeout = httpx.Timeout(timeout, connect = 10.0, read = _STREAM_STALL_TIMEOUT_S)
+@@ -2487,7 +2606,7 @@ class ExternalProviderClient:
+             temperature = min(temperature, max_temperature)
+         body: dict[str, Any] = {
+             "model": model,
+-            "messages": _vllm_reasoning_turns(messages) if served_kind == "vllm" else messages,
++            "messages": _thinking_turns(messages, served_kind, self._refused_thinking),
+             "stream": stream,
+             "presence_penalty": presence_penalty,
+             **_continue_body,
+@@ -2695,6 +2814,8 @@ class ExternalProviderClient:
+                     else _client(),
+                     url,
+                     body,
++                    refused_thinking = self._refused_thinking,
++                    reads_thinking = served_kind in _READS_THINKING,
+                     headers = headers,
+                     timeout = bounds.timeout,
+                 )
+diff --git a/studio/backend/core/inference/external_tool_transport.py b/studio/backend/core/inference/external_tool_transport.py
+index 746f4333ad..6ef64502ca 100644
+--- a/studio/backend/core/inference/external_tool_transport.py
++++ b/studio/backend/core/inference/external_tool_transport.py
+@@ -20,7 +20,7 @@ from core.inference.cloud_compaction import (
+ from core.inference.external_provider import (
+     CONTINUATION_FLAG_PROVIDERS,
+     ExternalProviderClient,
+-    _is_kimi_k3,
++    replays_thinking,
+     with_studio_timings,
+ )
+ 
+@@ -95,13 +95,11 @@ class OAICompatTransport:
+         self.sent_messages: list[dict[str, Any]] | None = None
+         self._last_tools: list[dict[str, Any]] | None = None
+         # Always, as the local GGUF loop does: preserve_thinking hides earlier turns, never this turn's tool rounds.
+-        self.preserves_reasoning = client.provider_type in (
+-            "llama_cpp",
+-            "unsloth_studio",
+-            "vllm",
+-            "minimax",
+-            "deepseek",
+-        ) or _is_kimi_k3(client.provider_type, model)
++        self.preserves_reasoning = replays_thinking(
++            client.provider_type,
++            getattr(client, "api_type", None),
++            getattr(client, "base_url", None),
++        )
+ 
+     def stream(
+         self,
+diff --git a/studio/backend/core/inference/managed_engine.py b/studio/backend/core/inference/managed_engine.py
+index f7abf6487c..f099f7ae29 100644
+--- a/studio/backend/core/inference/managed_engine.py
++++ b/studio/backend/core/inference/managed_engine.py
+@@ -1701,21 +1701,31 @@ class ManagedEngine:
+         self,
+         messages,
+         preserve_thinking = None,
++        tool_rounds = False,
+     ):
+-        """vLLM reads a past turn's thinking from ``reasoning``; SGLang and Studio keep ``reasoning_content``."""
+-        if self.engine != "vllm" or not (self.reasoning_parser and preserve_thinking):
++        """vLLM reads a past turn's thinking from ``reasoning``; SGLang and Studio keep ``reasoning_content``.
++        Without preserve_thinking only the running turn's tool rounds keep theirs. The tool loop adds user messages
++        of its own, so it passes ``tool_rounds`` for a history already cut here."""
++        if self.engine != "vllm" or not self.reasoning_parser:
+             return messages
+-        # Moved, not copied: the context fit prices the whole message, so a copy charges the thought twice.
+-        return [
+-            {k: v for k, v in message.items() if k != "reasoning_content"}
+-            | {"reasoning": message["reasoning_content"]}
+-            if isinstance(message, dict)
+-            and message.get("role") == "assistant"
+-            and isinstance(message.get("reasoning_content"), str)
+-            and "reasoning" not in message
+-            else message
+-            for message in messages
+-        ]
++        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
++        start = 0 if tool_rounds or not users else users[-1] + 1
++        out = []
++        for index, message in enumerate(messages):
++            thought = message.get("reasoning_content")
++            tool_round = bool(message.get("tool_calls"))
++            if (
++                message.get("role") == "assistant"
++                and isinstance(thought, str)
++                and "reasoning" not in message
++                and (preserve_thinking or tool_round)
++            ):
++                # Moved, not copied: the context fit prices the whole message, so a copy charges the thought twice.
++                message = {k: v for k, v in message.items() if k != "reasoning_content"}
++                if preserve_thinking or index >= start:
++                    message["reasoning"] = thought
++            out.append(message)
++        return out
+ 
+     def _reply_cap_in_window(
+         self,
+diff --git a/studio/backend/core/inference/studio_tool_loop.py b/studio/backend/core/inference/studio_tool_loop.py
+index 24bbb23e1f..cfe108947d 100644
+--- a/studio/backend/core/inference/studio_tool_loop.py
++++ b/studio/backend/core/inference/studio_tool_loop.py
+@@ -414,6 +414,36 @@ def _delta_text(content: Any) -> str:
+     return ""
+ 
+ 
++def _delta_thinking(content: Any) -> str | None:
++    """Thinking streamed as a content part, as Mistral does."""
++    if not isinstance(content, list):
++        return None
++    parts = [
++        p.get("thinking") for p in content if isinstance(p, dict) and p.get("type") == "thinking"
++    ]
++    return "".join(_delta_text(part) for part in parts) or None
++
++
++def _add_reasoning_details(kept: list[dict[str, Any]], parts: Any) -> None:
++    """Join streamed `reasoning_details` fragments, order and signatures as sent: the endpoint checks both."""
++    for part in parts if isinstance(parts, list) else []:
++        if not isinstance(part, dict):
++            continue
++        last = kept[-1] if kept else {}
++        if (
++            part.get("type") not in ("reasoning.text", "reasoning.summary")
++            or any(last.get(key) != part.get(key) for key in ("type", "index"))
++            or (last.get("id") and part.get("id") and last["id"] != part["id"])
++        ):
++            kept.append(dict(part))
++            continue
++        for key, value in part.items():
++            if key in ("text", "summary") and isinstance(value, str):
++                last[key] = (last.get(key) or "") + value
++            elif value is not None:
++                last[key] = value
++
++
+ def _tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
+     return {
+         name
+@@ -677,6 +707,8 @@ class _Turn:
+     reasoning: list[str] = field(default_factory = list)
+     # Kept even when not replayed: a turn that only thought is nudged.
+     thought: list[str] = field(default_factory = list)
++    # OpenRouter's structured form: signed or encrypted thinking has no other.
++    reasoning_details: list[dict[str, Any]] = field(default_factory = list)
+     reasoning_extra: dict[str, Any] | None = None
+     finish_reason: str | None = None
+     # Provider-run tool results keyed by call id, so a repeated end event cannot record one twice.
+@@ -1832,6 +1864,8 @@ async def _stream_with_studio_tools(
+                 reasoning = delta.get("reasoning_content")
+                 if reasoning is None:
+                     reasoning = delta.get("reasoning")
++                if reasoning is None:
++                    reasoning = _delta_thinking(delta.get("content"))
+                 if healer is not None and isinstance(reasoning, str):
+                     healer.separate_reasoning_seen()
+                 if isinstance(reasoning, str):
+@@ -1840,6 +1874,8 @@ async def _stream_with_studio_tools(
+                         turn.reasoning.append(reasoning)
+                 content = delta.get("content")
+                 raw_calls = delta.get("tool_calls")
++                if getattr(transport, "preserves_reasoning", False):
++                    _add_reasoning_details(turn.reasoning_details, delta.get("reasoning_details"))
+                 extra = delta.get("extra_content")
+                 turn.note_reasoning_extra(extra)
+                 turn.note_hosted_tool_event(payload.get("_toolEvent"))
+@@ -2550,6 +2586,8 @@ async def _stream_with_studio_tools(
+         }
+         if turn.reasoning:
+             assistant_message["reasoning_content"] = "".join(turn.reasoning)
++        if turn.reasoning_details:
++            assistant_message["reasoning_details"] = turn.reasoning_details
+         if turn.reasoning_extra:
+             assistant_message["extra_content"] = turn.reasoning_extra
+         # Replay provider-hosted tool output as text, or the follow-up answers from local results alone; native shapes differ per provider.
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 3ea540f27b..eb460ce2a4 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -3094,6 +3094,10 @@ class ChatMessage(BaseModel):
+             "that consume the OpenAI-compatible reasoning_content field."
+         ),
+     )
++    reasoning_details: Optional[list[dict]] = Field(
++        None,
++        description = "Structured reasoning as OpenRouter streams it, sent back with its tool calls.",
++    )
+     tool_call_id: Optional[str] = Field(
+         None,
+         description = "OpenAI tool-result messages: id of the tool call this result belongs to.",
+@@ -3115,6 +3119,25 @@ class ChatMessage(BaseModel):
+         ),
+     )
+ 
++    @model_validator(mode = "before")
++    @classmethod
++    def _read_reasoning_alias(cls, data):
++        # vLLM, Ollama and OpenRouter stream it as `reasoning`, and clients send back what they read.
++        if (
++            isinstance(data, dict)
++            and isinstance(data.get("reasoning"), str)
++            and not data.get("reasoning_content")
++        ):
++            return {**data, "reasoning_content": data["reasoning"]}
++        return data
++
++    @field_validator("reasoning_details", mode = "before")
++    @classmethod
++    def _ignore_malformed_details(cls, value):
++        return (
++            value if isinstance(value, list) and all(isinstance(p, dict) for p in value) else None
++        )
++
+     @field_validator("reasoning_content", mode = "before")
+     @classmethod
+     def _ignore_non_string_reasoning(cls, value):
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 6f75a40a6a..31a4bc16b8 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -4330,6 +4330,7 @@ from core.inference.external_provider import (
+     _is_kimi_k3,
+     _is_openai_family_cloud,
+     _SERVED_WINDOW_PROVIDERS,
++    replays_thinking,
+     with_studio_timings,
+ )
+ from core.inference import connection_api, remote_unsloth
+@@ -33558,13 +33559,20 @@ def _build_external_messages(
+         # Tool turns need the thinking back (platform.minimax.io/docs/api-reference/text-openai-api).
+         or provider_type == "minimax"
+     )
++    # The running turn's tool rounds keep their thinking whatever the policy for earlier turns.
++    running_turn = len(messages)
++    if replays_thinking(provider_type, api_type, base_url):
++        users = [i for i, m in enumerate(messages) if m.role == "user"]
++        running_turn = users[-1] + 1 if users else 0
+     result = []
+-    for msg in messages:
+-        replay = (
+-            {"reasoning_content": msg.reasoning_content}
+-            if replays_reasoning and msg.role == "assistant" and msg.reasoning_content
+-            else {}
+-        )
++    for index, msg in enumerate(messages):
++        running_round = index >= running_turn and bool(msg.tool_calls)
++        replay = {}
++        if msg.role == "assistant" and (replays_reasoning or running_round):
++            if msg.reasoning_content:
++                replay["reasoning_content"] = msg.reasoning_content
++            if msg.reasoning_details and running_round:
++                replay["reasoning_details"] = msg.reasoning_details
+         has_message_extra_content = bool(
+             emit_message_extra_content and msg.role == "assistant" and msg.extra_content
+         )
+diff --git a/studio/backend/routes/managed_engine_chat.py b/studio/backend/routes/managed_engine_chat.py
+index eaa97bc6d0..3197fc9aa1 100644
+--- a/studio/backend/routes/managed_engine_chat.py
++++ b/studio/backend/routes/managed_engine_chat.py
+@@ -62,8 +62,8 @@ class ManagedToolTransport:
+         self._preserve_thinking = preserve_thinking
+         self._message_fitter = message_fitter
+         self._reply_cap = reply_cap
+-        # The tool loop keeps a turn's reasoning_content on the assistant message only when asked.
+-        self.preserves_reasoning = bool(engine.reasoning_parser and preserve_thinking)
++        # As on a connection: preserve_thinking hides earlier turns, never this turn's tool rounds.
++        self.preserves_reasoning = bool(engine.reasoning_parser)
+ 
+     def thought_closers(self, body, continuing):
+         if continuing:
+@@ -93,7 +93,7 @@ class ManagedToolTransport:
+         body = {
+             **self.body,
+             "messages": self.engine.replay_reasoning(
+-                engine_messages(messages), self._preserve_thinking
++                engine_messages(messages), self._preserve_thinking, tool_rounds = True
+             ),
+             "stream": True,
+             "stream_options": {"include_usage": True},
+diff --git a/studio/backend/tests/test_external_preserve_thinking.py b/studio/backend/tests/test_external_preserve_thinking.py
+index 9bbc1a2cd1..dd678bc574 100644
+--- a/studio/backend/tests/test_external_preserve_thinking.py
++++ b/studio/backend/tests/test_external_preserve_thinking.py
+@@ -70,7 +70,7 @@ def test_tool_transport_reasoning_policy(provider, value):
+         provider_type = provider, base_url = "http://localhost:8080/v1", api_key = ""
+     )
+     transport = OAICompatTransport(client, model = "test", preserve_thinking = value)
+-    assert transport.preserves_reasoning is (provider in ("llama_cpp", "vllm", "unsloth_studio"))
++    assert transport.preserves_reasoning is True
+ 
+ 
+ def _sse(delta = None, finish = None) -> bytes:
+@@ -149,9 +149,9 @@ def test_tool_round_thinking_reaches_the_next_request(monkeypatch, provider, pre
+     assert len(bodies) == 2
+     [replayed] = [m for m in bodies[1]["messages"] if m.get("role") == "assistant"]
+     assert replayed["tool_calls"][0]["function"]["name"] == "web_search"
+-    expected = None if provider == "custom" else "Search x first, then y."
++    expected = "Search x first, then y."
+     assert replayed.get("reasoning_content") == expected
+-    if provider == "vllm":
++    if provider in ("vllm", "custom"):
+         assert replayed["reasoning"] == expected
+ 
+ 
+diff --git a/studio/backend/tests/test_kimi_k3_provider.py b/studio/backend/tests/test_kimi_k3_provider.py
+index 74d875184d..60c7088881 100644
+--- a/studio/backend/tests/test_kimi_k3_provider.py
++++ b/studio/backend/tests/test_kimi_k3_provider.py
+@@ -204,15 +204,14 @@ def test_kimi_k3_history_keeps_prior_reasoning():
+     k3 = _build_external_messages(history, True, provider_type = "kimi", model = "kimi-k3")
+     assert [m.get("reasoning_content") for m in k3 if m["role"] == "assistant"] == ["plan", "done"]
+     k26 = _build_external_messages(history, True, provider_type = "kimi", model = "kimi-k2.6")
+-    assert all("reasoning_content" not in m for m in k26)
++    # Its running turn's tool round keeps the thought; the finished answer does not.
++    assert [m.get("reasoning_content") for m in k26 if m["role"] == "assistant"] == ["plan", None]
+ 
+ 
+-@pytest.mark.parametrize(
+-    ("model", "keeps"), [("kimi-k3", True), ("kimi-k3.1-pro", True), ("kimi-k2.6", False)]
+-)
+-def test_studio_tool_loop_replays_kimi_k3_reasoning(model, keeps):
++@pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k2.6"])
++def test_studio_tool_loop_replays_kimi_reasoning(model):
+     from core.inference.external_tool_transport import OAICompatTransport
+     client = ExternalProviderClient(
+         provider_type = "kimi", base_url = "http://kimi.example/v1", api_key = "sk-test"
+     )
+-    assert OAICompatTransport(client, model = model).preserves_reasoning is keeps
++    assert OAICompatTransport(client, model = model).preserves_reasoning is True
+diff --git a/studio/backend/tests/test_managed_engine_reasoning.py b/studio/backend/tests/test_managed_engine_reasoning.py
+index 8bf76313a7..851d2e1c88 100644
+--- a/studio/backend/tests/test_managed_engine_reasoning.py
++++ b/studio/backend/tests/test_managed_engine_reasoning.py
+@@ -133,6 +133,26 @@ def test_preserved_thinking_is_replayed_as_vllm_reads_it():
+     ]
+ 
+ 
++def test_a_running_turns_tool_round_keeps_its_thinking_without_preserve_thinking():
++    engine = ManagedEngine("vllm")
++    engine.reasoning_parser = "qwen3"
++    old, now = (
++        {
++            "role": "assistant",
++            "content": "",
++            "reasoning_content": thought,
++            "tool_calls": [{"id": "c"}],
++        }
++        for thought in ("old", "now")
++    )
++    user = {"role": "user", "content": "q"}
++    sent = engine.replay_reasoning([user, old, user, now], False)
++    assert [m.get("reasoning") for m in sent] == [None, None, None, "now"]
++    # Studio's loop adds user messages of its own mid-turn.
++    sent = engine.replay_reasoning([user, now, user], False, tool_rounds = True)
++    assert sent[1]["reasoning"] == "now" and "reasoning_content" not in sent[1]
++
++
+ def test_preserved_thinking_reaches_sglang_as_reasoning_content():
+     engine = ManagedEngine("sglang")
+     engine.reasoning_parser = "qwen3"
+@@ -504,7 +524,7 @@ def test_tool_loop_keeps_and_replays_reasoning_when_preserving():
+     asyncio.run(run(keep))
+     assert sent[-1]["messages"][1]["reasoning"] == "because"
+     drop = ManagedToolTransport(_Client(), engine, {"model": "m"}, preserve_thinking = False)
+-    assert drop.preserves_reasoning is False
++    assert drop.preserves_reasoning is True
+     asyncio.run(run(drop))
+     assert "reasoning" not in sent[-1]["messages"][1]
+ 
+diff --git a/studio/backend/tests/test_managed_engine_timings.py b/studio/backend/tests/test_managed_engine_timings.py
+index 1828551bef..c3f6857056 100644
+--- a/studio/backend/tests/test_managed_engine_timings.py
++++ b/studio/backend/tests/test_managed_engine_timings.py
+@@ -135,7 +135,7 @@ def _transport_lines(lines):
+         base_url = "http://engine",
+         headers = {},
+         reasoning_parser = None,
+-        replay_reasoning = lambda messages, preserve: messages,
++        replay_reasoning = lambda messages, preserve, tool_rounds = False: messages,
+     )
+     transport = ManagedToolTransport(_Client(lines), engine, {"model": "m"})
+ 
+diff --git a/studio/backend/tests/test_tool_round_thinking_replay.py b/studio/backend/tests/test_tool_round_thinking_replay.py
+new file mode 100644
+index 0000000000..0f21d74a7f
+--- /dev/null
++++ b/studio/backend/tests/test_tool_round_thinking_replay.py
+@@ -0,0 +1,240 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A tool round's own thinking goes back to a connected endpoint, in the field that endpoint reads."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import sys
++from pathlib import Path
++
++import pytest
++from starlette.requests import Request
++
++import routes.inference as ri
++from core.inference import studio_tool_loop as loop_mod
++from models.inference import ChatCompletionRequest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_external_provider_sampling_over_the_wire import _Handler, _run, _Server  # noqa: E402
++
++_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
++_DETAILS = [
++    {"type": "reasoning.text", "text": "plan x", "index": 0, "signature": "sig"},
++    {"type": "reasoning.encrypted", "data": "blob", "index": 1},
++]
++
++
++def _thought(style: str) -> list[dict]:
++    if style == "reasoning_details":
++        return [
++            {
++                "reasoning": "plan",
++                "reasoning_details": [{**_DETAILS[0], "text": "plan", "signature": None}],
++            },
++            {"reasoning": " x", "reasoning_details": [{**_DETAILS[0], "text": " x"}]},
++            {"reasoning_details": [_DETAILS[1]]},
++        ]
++    if style == "chunk":
++        return [
++            {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": text}]}]}
++            for text in ("plan", " x")
++        ]
++    return [{style: "plan"}, {style: " x"}]
++
++
++def _endpoint(
++    style: str,
++    rounds: int = 2,
++    refuses: tuple = (),
++    status: int = 400,
++    named: bool = True,
++    fails: bool = False,
++):
++    class Endpoint(_Handler):
++        def do_POST(self) -> None:  # noqa: N802
++            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
++            self.server.recorded.append(body)
++            sent = [f for f in refuses if any(f in m for m in body["messages"])]
++            if "thinking" in refuses and '"thinking"' in json.dumps(body["messages"]):
++                sent = ["thinking"]
++            done = sum(m["role"] == "tool" for m in body["messages"])
++            refused = sent or (fails and done)
++            if refused:
++                text = (
++                    f"messages.1: property '{sent[0]}' is unsupported" if named else "Bad request."
++                )
++                out = json.dumps({"error": {"message": text}})
++            else:
++                deltas, finish = [{"content": "done"}], "stop"
++                if done < rounds:
++                    function = {
++                        "name": "python",
++                        "arguments": json.dumps({"code": f"print({done})"}),
++                    }
++                    call = {"index": 0, "id": f"c{done}", "type": "function", "function": function}
++                    deltas, finish = [*_thought(style), {"tool_calls": [call]}], "tool_calls"
++                choices = [{"index": 0, "delta": delta} for delta in deltas]
++                choices.append({"index": 0, "delta": {}, "finish_reason": finish})
++                out = "".join(f"data: {json.dumps({'choices': [c]})}\n\n" for c in choices)
++                out += "data: [DONE]\n\n"
++            self.send_response(status if refused else 200)
++            self.send_header("Content-Type", "application/json" if refused else "text/event-stream")
++            self.send_header("Content-Length", str(len(out)))
++            self.end_headers()
++            self.wfile.write(out.encode())
++
++    return Endpoint
++
++
++def _chat(
++    provider: str,
++    handler,
++    messages = None,
++    lines = None,
++    **fields,
++) -> list[dict]:
++    """Bodies the endpoint got for one chat through the real route."""
++
++    async def receive() -> dict:
++        await asyncio.sleep(3600)
++        return {"type": "http.disconnect"}
++
++    with _Server(handler = handler) as server:
++        payload = ChatCompletionRequest(
++            provider_type = provider,
++            provider_base_url = server.base_url,
++            messages = messages or [{"role": "user", "content": "compare x and y"}],
++            model = "a-model",
++            stream = True,
++            **fields,
++        )
++        scope = {
++            "type": "http",
++            "method": "POST",
++            "path": "/v1/chat/completions",
++            "headers": [],
++            "query_string": b"",
++        }
++
++        async def go() -> None:
++            response = await ri._proxy_to_external_provider(payload, Request(scope, receive))
++            async for part in response.body_iterator:
++                if lines is not None:
++                    lines.append(part.decode() if isinstance(part, bytes) else part)
++
++        _run(go)
++        return [body for body in server.bodies if "messages" in body]
++
++
++def _thinking_sent(body: dict) -> list[dict]:
++    return [
++        {field: message[field] for field in _FIELDS if field in message}
++        for message in body["messages"]
++        if message["role"] == "assistant"
++    ]
++
++
++@pytest.fixture
++def studio_loop(monkeypatch):
++    monkeypatch.setattr(loop_mod, "execute_tool", lambda name, arguments, **kwargs: "result")
++    monkeypatch.setattr(loop_mod, "build_rag_autoinject", lambda *a, **k: None)
++    return {
++        "enable_tools": True,
++        "enabled_tools": ["python"],
++        "permission_mode": "off",
++        "session_id": "s",
++    }
++
++
++_BOTH = {"reasoning_content": "plan x", "reasoning": "plan x"}
++
++
++@pytest.mark.parametrize(
++    ("provider", "style", "sent"),
++    [
++        ("custom", "reasoning_content", _BOTH),
++        ("custom", "reasoning", _BOTH),
++        ("custom", "reasoning_details", {**_BOTH, "reasoning_details": _DETAILS}),
++        ("ollama", "reasoning", _BOTH),
++        ("huggingface", "reasoning", _BOTH),
++        ("vllm", "reasoning", _BOTH),
++        ("openrouter", "reasoning", {"reasoning": "plan x"}),
++        (
++            "openrouter",
++            "reasoning_details",
++            {"reasoning": "plan x", "reasoning_details": _DETAILS},
++        ),
++        ("deepseek", "reasoning_content", {"reasoning_content": "plan x"}),
++        ("zai", "reasoning_content", {"reasoning_content": "plan x"}),
++        ("kimi", "reasoning_content", {"reasoning_content": "plan x"}),
++    ],
++)
++def test_the_studio_tool_loop_sends_every_rounds_thinking_back(studio_loop, provider, style, sent):
++    bodies = _chat(provider, _endpoint(style), **studio_loop)
++    assert len(bodies) == 3
++    assert _thinking_sent(bodies[-1]) == [sent, sent]
++
++
++def test_mistral_gets_its_thinking_chunk_back(studio_loop):
++    bodies = _chat("mistral", _endpoint("chunk", rounds = 1), **studio_loop)
++    [turn] = [m for m in bodies[-1]["messages"] if m["role"] == "assistant"]
++    assert turn["content"] == [
++        {"type": "thinking", "thinking": [{"type": "text", "text": "plan x"}]}
++    ]
++    assert not set(_FIELDS) & set(turn)
++
++
++@pytest.mark.parametrize("status", [400, 422])
++def test_an_endpoint_that_refuses_a_field_is_asked_again_without_it_once(studio_loop, status):
++    handler = _endpoint("reasoning", refuses = ("reasoning_content",), status = status)
++    bodies = _chat("custom", handler, **studio_loop)
++    assert len(bodies) == 4
++    assert _thinking_sent(bodies[-1]) == [{"reasoning": "plan x"}] * 2
++
++
++@pytest.mark.parametrize("status", [400, 422])
++@pytest.mark.parametrize(
++    ("provider", "style", "refuses"),
++    [("custom", "reasoning", _FIELDS), ("mistral", "chunk", ("thinking",))],
++)
++def test_a_refusal_that_names_no_field_is_asked_again_without_thinking(
++    studio_loop, provider, style, refuses, status
++):
++    handler = _endpoint(style, refuses = refuses, status = status, named = False)
++    bodies = _chat(provider, handler, **studio_loop)
++    # Remembered: only the first follow-up is sent twice, and the chat reaches its answer.
++    assert len(bodies) == 4
++    assert _thinking_sent(bodies[-1]) == [{}, {}]
++    assert "thinking" not in json.dumps(bodies[-1]["messages"])
++    assert sum(m["role"] == "tool" for m in bodies[-1]["messages"]) == 2
++
++
++@pytest.mark.parametrize(
++    ("provider", "style", "requests"),
++    [("custom", "reasoning", 3), ("ollama", "reasoning", 2), ("deepseek", "reasoning_content", 2)],
++)
++def test_a_genuine_refusal_is_reported_after_at_most_one_more_request(
++    studio_loop, provider, style, requests
++):
++    lines = []
++    handler = _endpoint(style, named = False, fails = True)
++    bodies = _chat(provider, handler, lines = lines, **studio_loop)
++    assert len(bodies) == requests
++    assert "Bad request." in "".join(lines)
++
++
++@pytest.mark.parametrize("field", _FIELDS)
++def test_a_clients_own_tool_round_keeps_its_thinking(field):
++    value = {"reasoning_details": _DETAILS}.get(field, "plan x")
++    call = {"id": "c", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
++    turn = {"role": "assistant", "content": "", "tool_calls": [call], field: value}
++    result = {"role": "tool", "tool_call_id": "c", "content": "42"}
++    user = {"role": "user", "content": "q"}
++    history = [user, turn, result, {"role": "assistant", "content": "a"}, user, turn, result]
++    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
++    [body] = _chat("custom", _endpoint("reasoning", rounds = 0), history, tools = [tool])
++    kept = {field: value} if field == "reasoning_details" else _BOTH
++    assert _thinking_sent(body) == [{}, {}, kept]
