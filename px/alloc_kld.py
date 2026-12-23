@@ -38,6 +38,7 @@ CU = []
 if FL.startswith("cuda12"):
     sh([sys.executable, "-m", "pip", "install", "-q", "--target", T + "/cu12", "--no-deps", "nvidia-cuda-runtime-cu12==12.8.90", "nvidia-cublas-cu12==12.8.4.1"]); CU = sorted({os.path.dirname(p) for p in glob.glob(T + "/cu12/nvidia/**/*.so*", recursive=True)})
 os.environ["PATH"] = os.path.dirname(sys.executable) + ":" + os.environ["PATH"]
+if not (shutil.which("cmake") and shutil.which("ninja")): sh([sys.executable, "-m", "pip", "install", "-q", "cmake", "ninja"], must=False)
 if not (shutil.which("cmake") and shutil.which("ninja")): sh("python3 -m venv %s/vb && %s/vb/bin/python -m pip install -q cmake ninja" % (T, T)); os.environ["PATH"] = T + "/vb/bin:" + os.environ["PATH"]
 F = T + "/src/ggml/src/ggml-alloc.c"
 def edit(a, b): s = open(F).read(); (s.count(a) == 1) or stop("source line " + a[:60]); open(F, "w").write(s.replace(a, b))
@@ -56,7 +57,7 @@ H = "https://huggingface.co/"
 Q = get(H + "unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf", T + "/q.gguf", "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4")
 G = get(H + "unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-UD-Q4_K_XL.gguf", T + "/g.gguf", "3cf61de12daa015ee0f7b68e7b7c541405bf220e1e942bad8b47cab827d7df80")
 MM = get(H + "unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/mmproj-F16.gguf", T + "/mm.gguf", "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51")
-get(H + "datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", T + "/w.zip", "b28df100478bded493177f9226b11cd70414e3b60ae217270a1cbdf67fbca0b0"); z = zipfile.ZipFile(T + "/w.zip"); TXT = T + "/wiki.txt"; open(TXT, "wb").write(z.read([n for n in z.namelist() if n.endswith("wiki.test.raw")][0]))
+get(H + "datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", T + "/w.zip", "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11"); z = zipfile.ZipFile(T + "/w.zip"); TXT = T + "/wiki.txt"; open(TXT, "wb").write(z.read([n for n in z.namelist() if n.endswith("wiki.test.raw")][0]))
 cnt = lambda s: [s.count("R233_REPLAN"), s.count("R233_LAYOUT")]
 def fsha(p):
     h = hashlib.sha256()
