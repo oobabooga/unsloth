@@ -1,0 +1,118 @@
+name: "AMD CI: decoder attention call size on gfx1151 (Linux)"
+
+# Measurement only: public VAE weights, no secrets.
+
+on:
+  push:
+    branches: [amd-ci-dec23-r16d-lin]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: "https://github.com/unslothai/unsloth"
+  BASE_SHA: "4610adb4d86c007c061ae15e90d17e88eff9c066"
+
+jobs:
+
+  r16d:
+    name: "decoder attention call size (gfx1151)"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 120
+    # The shared GPU group: one GPU measurement at a time across all branches.
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "dbench-r16d"
+
+      - name: Hardware gate
+        run: |
+          set -euo pipefail
+          python3 amd_ci/lib/gate.py --no-torch --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 \
+            --out "$AMD_CI_WORK/out/host.json" || \
+          echo "note: gate ran before the venv exists; re-gated after install below"
+
+      - name: Disk, memory, cores
+        run: |
+          set +e
+          df -h "$RUNNER_TEMP"; free -g; nproc
+          exit 0
+
+      - name: Current main
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none "$UPSTREAM" "$AMD_CI_WORK/repo"
+          git -C "$AMD_CI_WORK/repo" worktree add -q --detach "$AMD_CI_WORK/states/head" "$BASE_SHA"
+
+      - name: Environment and real gate
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cd "$AMD_CI_WORK/states/head"
+          export UNSLOTH_STUDIO_HOME="$AMD_CI_WORK/studio"
+          echo "UNSLOTH_STUDIO_HOME=$UNSLOTH_STUDIO_HOME" >> "$GITHUB_ENV"
+          export UV_EXTRA_INDEX_URL="https://pypi.org/simple"
+          set +e
+          bash install.sh --local 2>&1 | tail -15
+          rc=${PIPESTATUS[0]}
+          set -e
+          [ "$rc" -eq 0 ] || exit "$rc"
+          V=""
+          for c in "$UNSLOTH_STUDIO_HOME"/unsloth_studio "$UNSLOTH_STUDIO_HOME"/.venv_t5_*; do
+            [ -x "$c/bin/python" ] && { V="$c"; break; }
+          done
+          [ -n "$V" ] || { echo "FATAL: no Studio venv"; exit 1; }
+          echo "AMD_CI_PY=$V/bin/python" >> "$GITHUB_ENV"
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 --out "$AMD_CI_WORK/out/host.json"
+          "$V/bin/python" -c "import torch, diffusers, transformers; print('studio torch', torch.__version__, 'hip', torch.version.hip, 'diffusers', diffusers.__version__, 'transformers', transformers.__version__)"
+
+      - name: Clean GPU pool preflight (fail loudly on a co-tenant)
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          "$AMD_CI_PY" "$GITHUB_WORKSPACE/diffusion_bench/amd/preflight_free.py" --min-free-gib 50 \
+            --timeout-s 1800 --out "$AMD_CI_WORK/out/preflight.json"
+
+      - name: Decoder attention call size, decode only
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          unset CI
+          export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 HF_HOME="$AMD_CI_WORK/hf_home" HF_HUB_DISABLE_TELEMETRY=1
+          "$AMD_CI_PY" -u r16d/vae_call_size.py --checkout "$AMD_CI_WORK/states/head" --image r16d/picture.png \
+            --out "$AMD_CI_WORK/out/r16d.json" 2>&1 | tee "$AMD_CI_WORK/out/r16d.log"
+
+      - name: Stop anything this job started (arms that never exited)
+        if: always()
+        run: |
+          set +e
+          # an unset / relative / root work dir would match every process: stop nothing then
+          W="${AMD_CI_WORK:-}"
+          case "$W" in /?*/?*) ;; *) echo "no usable AMD_CI_WORK root ('$W'): nothing to stop"; exit 0 ;; esac
+          [ -d "$W" ] || { echo "AMD_CI_WORK $W is not a directory: nothing to stop"; exit 0; }
+          W="${W%/}"
+          for sig in TERM KILL; do
+            for d in /proc/[0-9]*; do
+              pid=${d#/proc/}
+              [ "$pid" = "$$" ] && continue
+              cwd=$(readlink "$d/cwd" 2>/dev/null)
+              case "$cwd" in
+                "$W"|"$W"/*) echo "$sig pid $pid (cwd $cwd)"; kill -$sig "$pid" 2>/dev/null ;;
+              esac
+            done
+            sleep 5
+          done
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r16d
+          path: ${{ env.AMD_CI_WORK }}/out
+          retention-days: 14
+          if-no-files-found: warn
