@@ -1,0 +1,220 @@
+diff --git a/studio/backend/core/claw/fit.py b/studio/backend/core/claw/fit.py
+index c244fb2938..bdbdbd78cf 100644
+--- a/studio/backend/core/claw/fit.py
++++ b/studio/backend/core/claw/fit.py
+@@ -16,13 +16,18 @@ SHORT_INTRO_BELOW = 9216
+ # What Studio adds to the system prompt itself: how to use its tools and to look up older turns.
+ STUDIO_GUIDANCE_TOKENS = 320
+ 
+-# Dropped in this order until the rest fits; no label: another tool does the same.
++# Dropped in this order until the rest fits; no label: another tool does the same. A job never loses
++# what it needs to finish: the first tool of a group decides whether the group is offered at all.
+ _OPTIONAL: tuple[tuple[str, tuple[str, ...]], ...] = (
+     ("the browser", CLAW_BROWSER_TOOLS),
+     ("Deep Research", ("start_research",)),
+     ("skills", ("read_skill", "create_skill")),
+     ("looking up Unsloth's training runs, models and Library", ("studio",)),
+-    ("", ("claw_status", "python")),
++    ("", ("python", "claw_status")),
++    ("background commands", ("background_task",)),
++    ("looking at pictures", ("view_image",)),
++    ("scheduled jobs and the heartbeat", ("job", "heartbeat")),
++    ("sending files", ("send_file",)),
+ )
+ 
+ 
+@@ -75,7 +80,7 @@ def choose(
+         if sum(cost.values()) <= room(window) * TOOL_SHARE:
+             break
+         found = cost.keys() & set(names)
+-        if found:
++        if names[0] in cost:
+             left_out |= found
+             labels += [label] if label else []
+             for name in found:
+diff --git a/studio/backend/core/claw/lane.py b/studio/backend/core/claw/lane.py
+index afac7ce395..e803c727fd 100644
+--- a/studio/backend/core/claw/lane.py
++++ b/studio/backend/core/claw/lane.py
+@@ -46,6 +46,7 @@ class ChatLane:
+         self.live_count = 0
+         self.live_sent = False
+         self.live_queue: Optional[asyncio.Future] = None
++        self.told_window: Optional[int] = None
+ 
+     def reset(self) -> None:
+         self.wake = asyncio.Event()
+@@ -329,6 +330,7 @@ class ChatLane:
+         system = await asyncio.to_thread(
+             claw.system_prompt, "chat", context, None, state.get("context")
+         )
++        await self.tell_small_window(context, state.get("context"))
+         history = await asyncio.to_thread(
+             lambda: prompt.history_messages(thread_id, with_tools = with_tools)
+         )
+@@ -389,6 +391,21 @@ class ChatLane:
+             private_attrs = claw.mcp_attrs(context),
+         )
+ 
++    async def tell_small_window(self, context: "ClawContext", window: Optional[int]) -> None:
++        """Once per window: what the agent does without, when even its jobs had to go."""
++        if "job" not in context.left_out or window == self.told_window:
++            return
++        self.told_window = window
++        await self.claw.studio.clear("window")
++        await self.claw.delivery.notify(
++            f"[claw] The model's context length is only {window:,} tokens, so I work without "
++            f"{', '.join(context.missing)}. I see less of my memory and of earlier messages, and "
++            "little of what a command, a file or a web page returns. A longer context length in "
++            "the model's settings brings all of it back.",
++            origins = self.reach,
++            kind = "window",
++        )
++
+     def chat_tool_calls(self) -> int:
+         """At least 1: 0 would turn the claw's tools off."""
+         value = (self.claw.config.get("chat") or {}).get("max_tool_calls")
+diff --git a/studio/backend/core/claw/service.py b/studio/backend/core/claw/service.py
+index 66a1dc6475..b012b4e221 100644
+--- a/studio/backend/core/claw/service.py
++++ b/studio/backend/core/claw/service.py
+@@ -646,6 +646,7 @@ class ClawService:
+     ) -> str:
+         enabled = self.enabled_tools(kind, True, context)
+         context.left_out, missing, tool_tokens = fit.choose(window, enabled, own_tools(context))
++        context.missing = tuple(missing)
+         text, context.memory_shown = prompt.system_prompt(
+             kind,
+             "full" if self.full_access else "sandbox",
+@@ -654,7 +655,7 @@ class ClawService:
+             browser = "browser_navigate" in enabled and "browser_navigate" not in context.left_out,
+             training_alerts = bool((self.config.get("training") or {}).get("notify", True)),
+             studio = "studio" not in context.left_out,
+-            missing = missing,
++            missing = context.missing,
+             window = window,
+             tool_tokens = tool_tokens,
+         )
+@@ -694,7 +695,7 @@ class ClawService:
+             "run_tools_locally": True,
+             "mcp_enabled": bool(context is not None and context.mcp),
+             "nudge_tool_calls": nudge,
+-            "background_tool_calls": True,
++            "background_tool_calls": "background_task" not in left_out,
+             **({"rag_scope": {"kb_id": knowledge}} if knowledge else {}),
+             **({"image_generator": images} if images else {}),
+         }
+diff --git a/studio/backend/core/claw/tools.py b/studio/backend/core/claw/tools.py
+index 1859ee560d..6c3b8ec768 100644
+--- a/studio/backend/core/claw/tools.py
++++ b/studio/backend/core/claw/tools.py
+@@ -45,6 +45,7 @@ class ClawContext:
+     research: Optional[Callable[[str], str]] = None
+     loaded_model: Optional[Callable[[], Optional[str]]] = None
+     left_out: frozenset = frozenset()
++    missing: tuple[str, ...] = ()
+     memory_shown: str = ""
+ 
+ 
+diff --git a/studio/backend/core/claw/workspace.py b/studio/backend/core/claw/workspace.py
+index 144b81121d..94b019d7b7 100644
+--- a/studio/backend/core/claw/workspace.py
++++ b/studio/backend/core/claw/workspace.py
+@@ -175,7 +175,12 @@ def _capped(
+     head = head[:line_end] if line_end > len(head) // 2 else head
+     tail = tail[line_start:] if line_start < len(tail) // 2 else tail
+     note = f"[... {name} is {_kb(len(raw))} and only {_kb(cap)} fit here: its middle is not shown.{advice} ...]"
+-    return f"{head.strip()}\n\n{note}\n\n{tail.strip()}"
++    cut, whole = (
++        f"{head.strip()}\n\n{note}\n\n{tail.strip()}",
++        raw.decode("utf-8", "replace").strip(),
++    )
++    # The note may be longer than what it stands for.
++    return cut if len(cut) < len(whole) else whole
+ 
+ 
+ def read_capped(path: Path, cap: int) -> str:
+@@ -195,12 +200,13 @@ def _shares(sizes: dict[str, int], budget: int) -> dict[str, int]:
+     if sum(wanted.values()) <= budget:
+         return caps
+     left, open_names, shares = budget, set(wanted), {}
++    least = min(MIN_FILE_SHARE, max(0, budget) // 4)
+     while open_names:
+         weight = sum(caps[name] for name in open_names)
+         fits = {name for name in open_names if wanted[name] <= left * caps[name] // weight}
+         if not fits:
+             for name in open_names:
+-                shares[name] = max(MIN_FILE_SHARE, left * caps[name] // weight)
++                shares[name] = max(least, left * caps[name] // weight)
+             break
+         for name in fits:
+             shares[name] = caps[name]
+diff --git a/studio/backend/tests/test_claw_studio.py b/studio/backend/tests/test_claw_studio.py
+index a306c60c25..ddb8fdb1c2 100644
+--- a/studio/backend/tests/test_claw_studio.py
++++ b/studio/backend/tests/test_claw_studio.py
+@@ -24,6 +24,7 @@ from core.claw import fit, prompt, research, store, studio_tools, tools, voice,
+ from core.claw import settings as claw_settings
+ from core.claw import workspace
+ from core.claw.approvals import claw_confirmation_rule, detail, summarize
++from core.claw.channels.studio import recent_notices
+ from core.claw.conversation import save_message
+ from core.rag import store as rag_store
+ from hub.services.models import cache_inventory
+@@ -133,6 +134,8 @@ def _fixed_parts(service, kind: str, window: int) -> tuple[str, set[str], int]:
+     finally:
+         tools.deactivate(token)
+     specs = fit._specs(enabled, own, "read_skill" in enabled)
++    if "background_task" in context.left_out:
++        specs = [spec for spec in specs if fit._name(spec) != "background_task"]
+     names = {spec["function"]["name"] for spec in specs}
+     return system, names, fit.tokens(system) + sum(fit.tokens(json.dumps(spec)) for spec in specs)
+ 
+@@ -144,14 +147,14 @@ def _fill_memory_files(service) -> None:
+         (Path(folder) / name).write_text(lines)
+ 
+ 
+-@pytest.mark.parametrize("window", [8192, 16384, 32768])
++@pytest.mark.parametrize("window", [4096, 8192, 16384, 32768])
+ @pytest.mark.parametrize("kind", ["chat", "job"])
+ def test_a_tool_result_still_has_room_at_every_window(service, kind, window):
+     _fill_memory_files(service)
+ 
+     _, _, used = _fixed_parts(service, kind, window)
+ 
+-    assert used <= 0.75 * fit.room(window)
++    assert used <= (0.75 if window >= 8192 else 0.9) * fit.room(window)
+ 
+ 
+ def test_a_small_window_says_which_tools_it_left_out_and_offers_none_of_them(service):
+@@ -180,6 +183,30 @@ def test_a_small_window_says_which_tools_it_left_out_and_offers_none_of_them(ser
+     assert "Not available" not in large and prompt.PREAMBLE in large
+ 
+ 
++def test_a_4k_window_keeps_the_memory_tools_and_never_what_a_run_needs_to_finish(service):
++    offered = {kind: _fixed_parts(service, kind, 4096)[1] for kind in ("chat", "job", "heartbeat")}
++    memory = {"edit_file", "terminal", "search_conversation", "search_past_conversations"}
++    assert memory <= offered["chat"] and not {"job", "heartbeat", "send_file"} & offered["chat"]
++    assert "job_done" in offered["job"] and {"job_done", "heartbeat"} <= offered["heartbeat"]
++
++    context = service.context("chat")
++    for window, background in ((4096, False), (8192, True)):
++        service.system_prompt("chat", context, None, window)
++        fields = service.tool_fields("chat", True, context = context)
++        assert fields["background_tool_calls"] is background
++
++
++@pytest.mark.asyncio
++async def test_the_owner_is_told_once_that_the_window_is_too_small_for_all_of_the_agent(service):
++    for window in (4096, 4096, 8192, 32768):
++        context = service.context("chat")
++        service.system_prompt("chat", context, None, window)
++        await service.lane.tell_small_window(context, window)
++
++    (notice,) = [n for n in recent_notices() if n["kind"] == "window"]
++    assert "only 4,096 tokens" in notice["text"] and "scheduled jobs" in notice["text"]
++
++
+ @pytest.mark.parametrize("kind", ["chat", "job", "heartbeat"])
+ def test_the_prompt_and_the_tools_do_not_change_between_requests(service, kind):
+     _fill_memory_files(service)
