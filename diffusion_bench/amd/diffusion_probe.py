@@ -822,6 +822,14 @@ def main() -> int:
             (state_dir / "logs").mkdir(parents = True, exist_ok = True)
             (state_dir / "logs" / f"matrix_{tag}.log").write_text(proc.stdout + proc.stderr, encoding = "utf-8")
             say(f"cell {tag} done in {time.time() - t0:.0f}s (matrix rc {proc.returncode})")
+            if args.state == "head" and tag.startswith("trial__"):
+                seen = [l.strip() for f in run_dir.glob(f"{tag}*/**/*.log")
+                        for l in f.read_text(encoding = "utf-8", errors = "replace").splitlines() if "Windows counts" in l]
+                say(f"LOOK FIRST: {seen[:3] or 'no line Windows counts, stopping'}")
+                if not seen:
+                    obs["errors"].append("the patched reading never answered: later cells not started")
+                    spec["cells"] = spec["cells"][:1]
+                    break
 
         score_cmd = [sys.executable, str(TOOLKIT / "score.py"), str(run_dir)]
         if args.no_lpips or args.dry:
