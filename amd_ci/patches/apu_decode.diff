@@ -1,0 +1,194 @@
+diff --git a/studio/backend/core/inference/video_ltx2_vae_tiles.py b/studio/backend/core/inference/video_ltx2_vae_tiles.py
+index 8fe48ffd4fe..c65ac2a3a60 100644
+--- a/studio/backend/core/inference/video_ltx2_vae_tiles.py
++++ b/studio/backend/core/inference/video_ltx2_vae_tiles.py
+@@ -240,8 +240,8 @@ def choose_tiles(
+ 
+ 
+ def _free_bytes(device: Any) -> Optional[int]:
+-    from .video_vae_untiled import _free_bytes as free_bytes
+-    return free_bytes(device)
++    from .video_vae_untiled import decode_free_bytes
++    return decode_free_bytes(device)
+ 
+ 
+ def _itemsize(vae: Any) -> int:
+diff --git a/studio/backend/core/inference/video_vae_seamfree_tiles.py b/studio/backend/core/inference/video_vae_seamfree_tiles.py
+index 2d432db3cae..98b17842f5a 100644
+--- a/studio/backend/core/inference/video_vae_seamfree_tiles.py
++++ b/studio/backend/core/inference/video_vae_seamfree_tiles.py
+@@ -42,8 +42,8 @@ def _price_enabled() -> bool:
+ 
+ 
+ def _device_free_bytes(device: Any) -> Optional[int]:
+-    from .video_vae_untiled import _free_bytes
+-    return _free_bytes(device)
++    from .video_vae_untiled import decode_free_bytes
++    return decode_free_bytes(device)
+ 
+ 
+ def _hv15(vae: Any) -> bool:
+diff --git a/studio/backend/core/inference/video_vae_untiled.py b/studio/backend/core/inference/video_vae_untiled.py
+index a2e7d49eab2..d3afc078163 100644
+--- a/studio/backend/core/inference/video_vae_untiled.py
++++ b/studio/backend/core/inference/video_vae_untiled.py
+@@ -289,6 +289,40 @@ def _free_bytes(device: Any) -> Optional[int]:
+         return None
+ 
+ 
++def decode_free_bytes(device: Any, logger: Any = None) -> Optional[int]:
++    """``_free_bytes`` for a decode about to run. On a shared-memory AMD GPU under Windows the driver counts what is
++    in use twice and reads 0 with tens of GB left; there the Windows counters may raise the figure. Only decodes ask:
++    the request guard and the LTX-2.5 encoder's cache release keep the driver's reading."""
++    free = _free_bytes(device)
++    if getattr(device, "type", str(device).split(":")[0]) != "cuda":
++        return free
++    try:
++        from utils.hardware import rocm_windows_apu_free_bytes
++
++        counted = rocm_windows_apu_free_bytes(device)
++        if counted is None:
++            return free
++        import torch
++
++        from .diffusion_memory import cuda_reusable_cache_bytes, user_budget_reserve_bytes
++
++        total = torch.cuda.mem_get_info(device)[1]
++        room = (
++            counted + cuda_reusable_cache_bytes(device) - user_budget_reserve_bytes(device, total)
++        )
++    except Exception:  # noqa: BLE001 - the driver's reading stands
++        return free
++    if free is not None and room <= free:
++        return free
++    if logger is not None:
++        logger.info(
++            "video.vae_untiled: Windows counts %d MiB of room for this decode, the driver %s MiB",
++            room >> 20,
++            "?" if free is None else free >> 20,
++        )
++    return max(0, room)
++
++
+ # torch's CPU allocator refusals: ``not enough memory`` (Windows commit limit), ``can't allocate memory`` (POSIX ENOMEM).
+ _CPU_ALLOC_REFUSALS = ("not enough memory", "can't allocate memory")
+ 
+@@ -801,7 +835,7 @@ def install_untiled_decode(
+         itemsize = _decoder_itemsize(vae)
+         device = _decode_device(vae, z)
+         need = untiled_decode_bytes(family, shape, itemsize = itemsize)
+-        free = _free_bytes(device)
++        free = decode_free_bytes(device, logger)
+         latching = _latch_enabled()
+         key = _plan_key(family, shape, itemsize, device) if _sticky_enabled() else None
+         card_budget = None
+diff --git a/studio/backend/utils/hardware/__init__.py b/studio/backend/utils/hardware/__init__.py
+index 5e3ef852592..6a49e47e715 100644
+--- a/studio/backend/utils/hardware/__init__.py
++++ b/studio/backend/utils/hardware/__init__.py
+@@ -23,6 +23,7 @@ from .hardware import (
+     cpu_frequency_mhz,
+     npu_load_percent,
+     get_visible_gpu_utilization,
++    rocm_windows_apu_free_bytes,
+     rocm_windows_free_is_untrusted,
+     trusted_mem_get_info,
+     get_backend_visible_gpu_info,
+@@ -112,6 +113,7 @@ __all__ = [
+     "cpu_frequency_mhz",
+     "npu_load_percent",
+     "get_visible_gpu_utilization",
++    "rocm_windows_apu_free_bytes",
+     "rocm_windows_free_is_untrusted",
+     "trusted_mem_get_info",
+     "get_backend_visible_gpu_info",
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index e835792a5df..84dd7c11cc9 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -4079,6 +4079,85 @@ def _rocm_windows_adapter_engine_samples(luid: int) -> Optional[list[tuple[str,
+             return None
+ 
+ 
++def _rocm_windows_adapter_memory_bytes(luid: int) -> Optional[int]:
++    """Dedicated + Shared bytes in use on this adapter by every process, from one in-process PDH read (both are gauges: one collect answers). None unless both counters answer: past the carve-out the usage sits in Shared alone."""
++    from ctypes import byref, wintypes
++
++    query = None
++    pdh = None
++    try:
++        pdh = _rocm_windows_pdh()
++        handle = wintypes.HANDLE()
++        if pdh.PdhOpenQueryW(None, 0, byref(handle)):
++            return None
++        query = handle
++        instance = f"*luid_0x{luid >> 32:08x}_0x{luid & 0xFFFFFFFF:08x}*"
++        counters = []
++        for name in ("Dedicated Usage", "Shared Usage"):
++            counter = wintypes.HANDLE()
++            path = f"\\GPU Adapter Memory({instance})\\{name}"
++            if pdh.PdhAddEnglishCounterW(query, path, 0, byref(counter)):
++                return None
++            counters.append(counter)
++        if pdh.PdhCollectQueryData(query):
++            return None
++        used = 0.0
++        for counter in counters:
++            samples = _rocm_windows_pdh_samples(pdh, counter)
++            if not samples or any(value < 0.0 for _name, value in samples):
++                return None
++            used += sum(value for _name, value in samples)
++        return int(used)
++    except Exception as e:  # noqa: BLE001 - no counter, no reading
++        logger.debug("GPU Adapter Memory counters unreadable: %s", e)
++        return None
++    finally:
++        if query is not None:
++            try:
++                pdh.PdhCloseQuery(query)
++            except Exception:  # noqa: BLE001
++                pass
++
++
++# HIP before rocm-systems dc313808fe57 (#13193; Studio's Windows wheels are 7.14) charges what a shared-memory GPU
++# holds past its carve-out twice, so mem_get_info reads 0 with tens of GB left.
++# Held back from the counters' room: LTX-2.5's encoder process died allocating with 14 of 78.6 GB left by them (gfx1151).
++_ROCM_WIN_APU_GUARD_DIVISOR = 5
++# Shared GPU memory is system RAM (and commit): what the decode must leave to Windows.
++_ROCM_WIN_APU_RAM_FLOOR_BYTES = 8 * 1024**3
++
++
++def rocm_windows_apu_free_bytes(device: Any = None) -> Optional[int]:
++    """Room on a shared-memory AMD GPU under Windows by the OS counters, which see every process and count each byte once; less a guard, and never more than RAM and commit allow. None on every other machine and when a reading fails. Callers may only RAISE the driver's figure with it."""
++    if platform.system() != "Windows" or not IS_ROCM:
++        return None
++    try:
++        import torch
++        from utils import host_memory
++
++        ordinal = None if device is None else torch.device(device).index
++        if ordinal is None:
++            ordinal = torch.cuda.current_device()
++        props = torch.cuda.get_device_properties(ordinal)
++        if not _rocm_props_are_positively_unified(props):
++            return None
++        identities = _rocm_windows_hip_adapter_ids([ordinal], [str(props.name)])
++        used = _rocm_windows_adapter_memory_bytes(identities[0][0]) if identities else None
++        if used is None:
++            return None
++        total = int(torch.cuda.mem_get_info(ordinal)[1])
++        room = total - used - total // _ROCM_WIN_APU_GUARD_DIVISOR
++        commit = host_memory.windows_commit_mib()
++        for mib in (host_memory.system_available_mib(), commit[0] if commit else None):
++            if mib is None:
++                return None
++            room = min(room, int(mib) * 1024**2 - _ROCM_WIN_APU_RAM_FLOOR_BYTES)
++        return max(0, room)
++    except Exception as e:  # noqa: BLE001 - the driver's figure stands
++        logger.debug("Windows shared-memory GPU room unreadable: %s", e)
++        return None
++
++
+ def _rocm_windows_pdh_prune(live: set[int]) -> None:
+     # A driver restart moves every LUID.
+     with _rocm_win_pdh_lock:
