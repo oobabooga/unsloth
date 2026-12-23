@@ -183,6 +183,27 @@ try:
             time.sleep(2)
             say("late_unload", wait = wait, click = bool(th), pass_running = started, pass_running_at_unload = still, s = s, ended = err, state_gone = e._state is None, card_left = used() - u0)
         load("load_last"); wait_pass_end(); image("after_late")
+    elif PART == "left":
+        # what stays on the card after an unload; same steps on main and on the change
+        import gc
+        torch.cuda.init(); u0 = used()
+        def left(name, **kw):
+            time.sleep(2); a2 = used() - u0; r2 = torch.cuda.memory_reserved() / G; al = torch.cuda.memory_allocated() / G
+            time.sleep(13); a15 = used() - u0
+            gc.collect(); g = used() - u0; torch.cuda.empty_cache(); time.sleep(1)
+            say("left_" + name, after_2s = a2, reserved_2s = r2, alloc_2s = al, after_15s = a15, after_gc = g, after_gc_empty = used() - u0, ram_avail = avail(), **kw)
+        for i, name in enumerate(("plain", "after_image", "click_1s", "click_3s", "click_6s", "plain_again")):
+            load("load_" + name); time.sleep(12); err = []
+            if name == "after_image": image("img")
+            th = None
+            if name.startswith("click"):
+                def click():
+                    try: e.generate(prompt = "a boat", width = 1024, height = 1024, steps = 8, seed = 1); err.append("rendered")
+                    except BaseException as x: err.append(type(x).__name__)
+                th = threading.Thread(target = click); th.start(); time.sleep(float(name[6]))
+            t = time.perf_counter(); e.unload(); s = time.perf_counter() - t
+            if th: th.join(120)
+            left(name, s = s, ended = err)
     elif PART == "lora":
         L = [(LORA, 1.0)]
         load("load_lora", L)
