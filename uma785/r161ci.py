@@ -37,12 +37,12 @@ SRV_ARMS = [("C", {}), ("UK", dict(UMA, **KEEP)), ("F", dict(UMA))]
 EST_PPL_MIN, EST_ARM_MIN = 2.5, 9
 
 
-SRC = ("https://github.com/unslothai/llama.cpp/releases/download/b13559-mix-79559e3/llama.cpp-source-b13559-mix-79559e3.tar.gz", "6800cdf702e20f750820c6efc9139dcbd7baa1f7207671100162f43aa5646005")
+SRC = ("https://github.com/unslothai/llama.cpp/releases/download/b13656-mix-d67e382/llama.cpp-source-b13656-mix-d67e382.tar.gz", "cfea025f7e88da881fc86a366ec18ddb645881ec3cc0451b230df17de7674b9a")
 PATCH = ("785.patch", "551b7e5ae668a984fb3a0b2468d2ad63cb68f0445d0a937728ad8550ddf1b2b0")   # the change of the public pull request unslothai/llama.cpp#785
 
 
 def prepare_source(W, st):
-    """the published source archive of release b13559-mix-79559e3 + #785"""
+    """the published source archive of release b13656-mix-d67e382 + #785"""
     ok, msg = R.fetch(SRC[0], os.path.join(W, "dl", os.path.basename(SRC[0])), SRC[1])
     if not ok:
         st["void"].append("source: %s" % msg); return None
