@@ -1,0 +1,3125 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d5896cd274..0073aaf9c2 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -700,6 +700,7 @@ from .diffusion_transformer_quant import (
+     rdna_w8a8_host_quant_device,
+     cuda_w8a8_host_quant_device,
+     fp16_card_w8a8_host_quant_device,
++    rdna_compiles_after_load,
+     turing_auto_int8_reason,
+     native_offload_host,
+     native_quant_host,
+@@ -1753,6 +1754,19 @@ def _is_source_sized(workflow: str, family: Any = None) -> bool:
+     return workflow in ("img2img", "inpaint", "upscale")
+ 
+ 
++def _encoder_layers(pipe: Any) -> list:
++    """The layers of the pipeline's text encoders, between which an idle render can stop."""
++    import torch
++    return [
++        layer
++        for name, part in (getattr(pipe, "components", None) or {}).items()
++        if name.startswith("text_encoder") and isinstance(part, torch.nn.Module)
++        for stack in part.modules()
++        if isinstance(stack, torch.nn.ModuleList)
++        for layer in stack
++    ]
++
++
+ def _release_prefix_kv(pipe: Any) -> None:
+     """Drop the denoiser's prefix KV caches (and a CFG-parallel replica's copies) before VAE decode."""
+     try:
+@@ -2352,6 +2366,9 @@ class _LoadState:
+     speed_deferred: bool = False
+     # That deferred engagement compiled the denoiser: LoRAs are off until a reload, which defers again.
+     speed_auto_compiled: bool = False
++    # What runs after the load, before any image (``after_load_pass``): "compile" = the compile that the first image
++    # would do, "warm" = one step of an image, for the one-time work of a load that does not compile. None: nothing.
++    after_load: Optional[str] = None
+     # Auto static skip plan for that deferred `default` tier, installed when it engages.
+     deferred_static_plan: Optional[dict] = None
+     # Successful generations on this load; drives the deferred engagement above.
+@@ -2579,6 +2596,8 @@ class _GenState:
+     phase: str = "encode"
+     preview: Optional[str] = None
+     preview_seq: int = 0
++    # The render after a fresh load (``after_load_pass``): nobody asked for it, so nobody sees it.
++    quiet: bool = False
+ 
+ 
+ def _estimate_eta(total_steps: int, step: int, first_step_at: float, now: float) -> Optional[float]:
+@@ -5538,7 +5557,8 @@ def _progress_latch_enabled() -> bool:
+ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> Any:
+     """Wait for an in-flight bg compile, or (per-block) let it run one slice then park it; returns the paused
+     compile for the caller to resume, else None. LoRA renders always wait (they would change the module mid-trace),
+-    and so do model-offloaded ones: their offload hooks would move the weights of a parked trace to the host."""
++    and so do model-offloaded ones (their offload hooks would move the weights of a parked trace to the host) and
++    renders that meet a compile armed with ``waits``."""
+     if bg is None or not bg.compiling():
+         return None
+     pipe = getattr(state, "pipe", None)
+@@ -5549,6 +5569,7 @@ def _wait_or_pause_bg_compile(bg: Any, state: Any, loras: Any, cancel: Any) -> A
+     if (
+         (bg.yields() or (resident and callable(stoppable) and stoppable()))
+         and not model_offload
++        and not getattr(bg, "waits", False)
+         and not _has_active_lora(loras)
+         and not getattr(pipe, "_unsloth_loras", ())
+     ):
+@@ -5737,6 +5758,17 @@ def _image_cast_candidates(
+         return []
+ 
+ 
++def _after_load_mode(
++    target: Any, engaged: Optional[str], *, compiled: bool, resident: bool, background: bool
++) -> Optional[str]:
++    """``_LoadState.after_load``: which loads get an idle render, and for what. The render itself (``after_load_pass``)
++    knows no card or model. "compile": Strix Halo int8, which otherwise compiles inside its first image."""
++    # with the background compile switched off nothing compiles outside an image
++    if compiled and resident and not background and bg_compile.enabled():
++        return "compile" if rdna_compiles_after_load(target, engaged) else None
++    return None
++
++
+ def _rdna_w8a8_quantise_planned(fam: Any, kwargs: dict, target_fn: Callable[[], Any]) -> bool:
+     """A pipeline load that will build its denoiser as ROCm RDNA W8A8 from the dense shards: an explicit int8 pick with
+     a measured ``rdna_explicit_w8a8`` row, or AUTO with an ``rdna_auto_w8a8`` row; resident (no forced offload) and a
+@@ -6495,11 +6527,13 @@ class DiffusionBackend:
+     @contextmanager
+     def _model_transition_slot(self):
+         """Sets the owner flag under the cancel lock before the teardown fence drops, so a queued cancel sees the reservation or owner."""
++        batch_idle_race.activity()  # an idle render ends now
+         self._generate_lock.acquire()
+         with self._generation_cancel_lock:
+             assert not self._transition_owns_slot, "two model transitions own one slot"
+             self._transition_owns_slot = True
+         try:
++            bg_compile.wait_after_load_pass()
+             yield
+         finally:
+             with self._generation_cancel_lock:
+@@ -6762,7 +6796,11 @@ class DiffusionBackend:
+                         force = bool(stance())
+                     except Exception:  # noqa: BLE001 - unknown: today's call
+                         force = False
+-                with media_generation_slot("diffusion"), dynamo_stance(force, no_compile = racing):
++                with (
++                    # No account's work: an eject or another load may stop it.
++                    nullcontext() if racing else media_generation_slot("diffusion"),
++                    dynamo_stance(force, no_compile = racing and not batch_idle_race.may_compile()),
++                ):
+                     yield
+             finally:
+                 with self._generation_cancel_lock:
+@@ -16215,6 +16253,7 @@ class DiffusionBackend:
+                             bg_module,
+                             logger = logger,
+                             seed_dir = getattr(compile_ctx, "dir", None),
++                            waits = getattr(target, "backend", None) == "rocm",
+                         )
+                         if bg_module is not None
+                         else None
+@@ -16285,6 +16324,13 @@ class DiffusionBackend:
+                         cache_threshold = transformer_cache_threshold,
+                         eager_patched = eager_patched,
+                         speed_deferred = speed_deferred,
++                        after_load = _after_load_mode(
++                            target,
++                            transformer_quant_engaged,
++                            compiled = bool(speed_applied.get("compiled")),
++                            resident = effective_policy == OFFLOAD_NONE,
++                            background = load_bg_compile is not None,
++                        ),
+                         deferred_static_plan = deferred_static_plan,
+                         compile_cache_ctx = compile_ctx,
+                         bg_compile = load_bg_compile,
+@@ -16397,6 +16443,7 @@ class DiffusionBackend:
+         diffusion_gc_settle.arm_after_load(logger)
+         if self._state is not None:
+             batch_idle_race.arm(self, self._state, logger)
++            self._arm_after_load(self._state)
+         # after the pins: their pageable sources are freed by now
+         trim_host_heap_after_load(logger)
+         return self.status()
+@@ -19844,6 +19891,7 @@ class DiffusionBackend:
+                     bg_module,
+                     logger = logger,
+                     seed_dir = getattr(state.compile_cache_ctx, "dir", None),
++                    waits = getattr(target, "backend", None) == "rocm",
+                 ),
+             )
+         logger.info(
+@@ -19855,6 +19903,39 @@ class DiffusionBackend:
+             else "",
+         )
+ 
++    def _probe_rocm_compile_when_idle(self, state: Any) -> None:
++        """A Radeon load that will compile on its third image checks the compiler while its user looks at the first."""
++        if (
++            not getattr(state, "speed_deferred", False)
++            or not state.generation_count
++            or not bg_compile.rocm_enabled()
++        ):
++            return
++        try:
++            target = self._state_device_target(state)
++            if getattr(target, "backend", None) != "rocm":
++                return
++            from . import diffusion_rocm_compile
++
++            # weak: an unload during the idle wait must free the pipeline
++            ref = weakref.ref(state)
++
++            def wanted() -> bool:
++                current = ref()
++                return (
++                    current is not None and self._state is current and bool(current.speed_deferred)
++                )
++
++            diffusion_rocm_compile.probe_when_idle(
++                getattr(target, "ordinal", None),
++                lock = self._generate_lock,
++                busy = self._te_restore_busy,
++                wanted = wanted,
++                mark = lambda: getattr(ref(), "generation_count", None),
++            )
++        except Exception as exc:  # noqa: BLE001 - the third image runs the check
++            logger.debug("diffusion.speed: idle ROCm compile probe not started: %s", exc)
++
+     def _inline_float_seeds(self, state: Any) -> Any:
+         """This load's seeder for a compile inside a render until it kept its names, else None. A load with a
+         background compile seeds there; a load not compiled yet (deferred tier) is asked again on the next render."""
+@@ -20010,7 +20091,7 @@ class DiffusionBackend:
+                         raise DiffusionModelReplacedError(expected_load or loaded_id, loaded_id)
+                     require_pinned_checkpoint(loaded_id, getattr(state, "gguf_filename", None))
+                     # Publish active step-0 state before slow setup, so a reload's mount probe does not read idle.
+-                    self._gen = _GenState(total_steps = steps)
++                    self._gen = _GenState(total_steps = steps, quiet = batch_idle_race.may_compile())
+                     begin_attention_run(state)
+             except BaseException:
+                 if paused_bg is not None:
+@@ -20994,7 +21075,10 @@ class DiffusionBackend:
+                     if _hires_pass is not None and _hires_pass.refine
+                     else steps
+                 )
+-                gen = _GenState(total_steps = progress_steps * len(chunks))
++                gen = _GenState(
++                    total_steps = progress_steps * len(chunks),
++                    quiet = batch_idle_race.may_compile(),
++                )
+                 # A single-image render's step time sizes the idle batch race's budget (diffusion_batch_idle_race).
+                 note_rows = (
+                     stance_rows
+@@ -21142,6 +21226,7 @@ class DiffusionBackend:
+                             # A diffusers interrupt still decodes the race's batch while the request waits.
+                             raise batch_idle_race.Preempted()
+                         pipe._interrupt = True
++                    batch_idle_race.step_ended()
+                     cross_forward_step(pipe, step_index)
+                     # Last denoise step issued: the prefix KV cache (Qwen-Image-2.1) is dead weight through decode.
+                     num_steps = getattr(pipe, "_num_timesteps", None)
+@@ -21790,6 +21875,9 @@ class DiffusionBackend:
+                         )
+                 if restore_vae is not None:
+                     restore_vae()
++                if batch_idle_race.may_compile():
++                    # stopped between two steps; here, while no user's render can have begun its own
++                    _release_prefix_kv(getattr(state, "pipe", None))
+                 end_cfg_render(getattr(state, "pipe", None))
+                 end_cfg_batch_render(getattr(state, "pipe", None))
+                 from .diffusion_krea2_text_cache import end_render as end_krea2_text_render
+@@ -21831,6 +21919,7 @@ class DiffusionBackend:
+                         busy = self._te_restore_busy,
+                         logger = logger,
+                     )
++                    self._probe_rocm_compile_when_idle(state)
+                 if kick_bg and bg is not None:
+                     try:
+                         bg.kick()
+@@ -22357,6 +22446,90 @@ class DiffusionBackend:
+             "key": key,
+         }
+ 
++    def _arm_after_load(self, state: Any) -> None:
++        """The one-time work of a qualifying load starts while its user still types (``diffusion_bg_compile.after_load``)."""
++        if getattr(state, "after_load", None) is None:
++            return
++        try:
++            bg_compile.after_load(self, state, logger)
++        except Exception as exc:  # noqa: BLE001 - the first image does it, as before
++            logger.warning("diffusion.bg_compile: nothing runs after the load: %s", exc)
++
++    def after_load_ready(self, state: Any) -> Optional[bool]:
++        """Whether ``after_load_pass`` may start now; None: this load is gone, or its images already did the work."""
++        if self._state is not state or state.generation_count:
++            return None
++        if self._generate_lock.locked() or self._loading is not None or self._teardown_waiters:
++            return False
++        # a timed kernel check beside a render would measure the render
++        if int8_defer.pending() or int8_defer.held() or int8_defer.status().get("running"):
++            return False
++        return not diffusion_gc_settle.work_in_flight()
++
++    def after_load_pass(self, state: Any) -> bool:
++        """The start of the default image on a fresh load, then stopped; nothing of it is counted, cached, shown or kept.
++        False: a request came first, try again in a later idle spell.
++
++        One step does all one-time work of a model that does not compile, a compile needs two. A request stops it
++        between two blocks: what was compiled until then is kept, so its image does not compile it again."""
++        from .diffusion_batch_race import RACE_PROMPTS
++        from .diffusion_block_graph import repeated_blocks
++
++        transformer = getattr(state.pipe, "transformer", None)
++        if transformer is None:
++            return True
++        compiles = state.after_load == "compile"
++        left = [2 if compiles else 1]
++        complete = False
++        t0 = time.perf_counter()
++        with batch_idle_race.idle_render(left) as stopped:
++            if stopped is None:
++                return False
++
++            # The request that stops this render may start its own before the hooks are gone: they are this thread's only.
++            def halt(*_args: Any) -> None:
++                if batch_idle_race.racing() and stopped():
++                    raise batch_idle_race.Preempted()
++
++            blocks = repeated_blocks(transformer) or [transformer]
++            if compiles:
++                # a hook inside a compiled denoiser would change its graph
++                blocks = [m for m in blocks if getattr(m, "_compiled_call_impl", None) is not None]
++            restore = bg_compile.stop_between([*blocks, *_encoder_layers(state.pipe)], halt)
++            steps, guidance = self._idle_race_defaults(state)
++            try:
++                with prompt_cache.fresh_encodes():
++                    self.generate(
++                        prompt = RACE_PROMPTS[0],
++                        width = 1024,
++                        height = 1024,
++                        steps = steps,
++                        guidance = guidance,
++                        seed = 0,
++                        # without its baked adapters the pass would compile a graph that no image with them uses
++                        loras = [
++                            (spec["id"], spec["weight"]) for spec in _baked_lora_specs(state.pipe)
++                        ]
++                        or None,
++                        live_preview = False,
++                    )
++                complete = True  # a model of one or two steps ran to its end
++            except Exception as exc:  # noqa: BLE001 - stopped on purpose, or this load cannot be prepared
++                complete = left[0] <= 0
++                if not complete and not stopped():
++                    raise RuntimeError(
++                        f"the pass after the load failed: {type(exc).__name__}: {exc}"
++                    ) from exc
++            finally:
++                restore()
++        if complete:
++            logger.info(
++                "diffusion.bg_compile: the first image's %s ran after the load (%.1f s)",
++                "compile" if compiles else "one-time work",
++                time.perf_counter() - t0,
++            )
++        return complete
++
+     def idle_batch_race_release(self) -> bool:
+         """Hand the stopped idle race's cached CUDA blocks back; False while a graph capture holds the lock."""
+         from .diffusion_cuda_graph import hold_off_capture
+@@ -22435,7 +22608,7 @@ class DiffusionBackend:
+     def generate_progress(self) -> dict[str, Any]:
+         """Live per-step progress for an in-flight generation (lock-free read)."""
+         gen = self._gen
+-        if gen is None or gen.total_steps <= 0:
++        if gen is None or gen.quiet or gen.total_steps <= 0:
+             pool = getattr(self, "_card_replica_pool", None)
+             return {
+                 # A render on a card replica (or waiting in its line) has no step feed here but still runs.
+@@ -22464,7 +22637,16 @@ class DiffusionBackend:
+             # Stop ends this account's running generation and its batched requests; plain queued requests keep their place.
+             active = self._active_generate_cancel
+             hit = False
+-            if active is not None and (
++            if active is not None and batch_idle_race.tracked(active):
++                # Studio's own render: what the user sees running is the oldest request behind it.
++                for cancel, owner in self._queued_cancel_owners.items():
++                    if not batch_idle_race.tracked(cancel) and (
++                        expected_account is None or owner in (None, expected_account)
++                    ):
++                        cancel.set()
++                        hit = True
++                        break
++            elif active is not None and (
+                 expected_account is None
+                 or self._active_generate_account in (None, expected_account)
+             ):
+@@ -22552,6 +22734,7 @@ class DiffusionBackend:
+                         (
+                             self._active_generate_cancel is not None
+                             and self._active_generate_account != expected_account
++                            and not batch_idle_race.tracked(self._active_generate_cancel)
+                         )
+                         # Another account's request riding the running batch.
+                         or foreign_slot_holders("diffusion", expected_account)
+diff --git a/studio/backend/core/inference/diffusion_batch_idle_race.py b/studio/backend/core/inference/diffusion_batch_idle_race.py
+index 2b89f40363..c68bc1a8d7 100644
+--- a/studio/backend/core/inference/diffusion_batch_idle_race.py
++++ b/studio/backend/core/inference/diffusion_batch_idle_race.py
+@@ -24,6 +24,7 @@ released whenever it rests between idle spells.
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import contextvars
+ import os
+ import threading
+@@ -81,6 +82,63 @@ def idle_seconds() -> float:
+     return max(0.0, min(_IDLE_MAX_S, value))
+ 
+ 
++_COMPILES: contextvars.ContextVar[bool] = contextvars.ContextVar(
++    "unsloth_idle_render_compiles", default = False
++)
++
++
++def may_compile() -> bool:
++    """The idle render under way is there to compile (``idle_render``); the race's own renders never do."""
++    return bool(_COMPILES.get())
++
++
++_STEPS_LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
++    "unsloth_idle_render_steps", default = None
++)
++
++
++def step_ended() -> None:
++    """A denoise step of this thread's render ended: an idle render with a step limit stops here once it reached it."""
++    left = _STEPS_LEFT.get()
++    if left is not None:
++        left[0] -= 1
++        if left[0] <= 0:
++            raise Preempted()
++
++
++@contextlib.contextmanager
++def idle_render(steps: Optional[list] = None):
++    """One idle render that is not the race's (``diffusion_bg_compile.after_load``): it is stopped by a request, counts
++    as no user activity and may compile. Yields ``stopped()``, or None when a render, a request or the race is there.
++    ``steps``: a one-item list, the denoise steps to run, counted down in place."""
++    with _COND:
++        busy = bool(_STATE["active"] or _STATE["running"] or _work_in_flight())
++        if not busy:
++            _PREEMPT.clear()
++            _STATE["running"] = True
++            started = _clock()
++    if busy:
++        yield None
++        return
++
++    def stopped() -> bool:
++        last = _STATE["last_activity"]
++        return _PREEMPT.is_set() or (last is not None and last > started)
++
++    tokens = _RACING.set(True), _COMPILES.set(True), _STEPS_LEFT.set(steps)
++    try:
++        yield stopped
++    finally:
++        _STEPS_LEFT.reset(tokens[2])
++        _COMPILES.reset(tokens[1])
++        _RACING.reset(tokens[0])
++        with _COND:
++            _STATE["running"] = False
++            _PREEMPT.clear()
++            _RENDERS.clear()
++            _COND.notify_all()
++
++
+ def racing() -> bool:
+     """True on the idle race's own thread: its renders neither preempt it nor count as user activity."""
+     return bool(_RACING.get())
+@@ -390,6 +448,12 @@ def track(cancel: Any) -> None:
+             cancel.set()
+ 
+ 
++def tracked(cancel: Any) -> bool:
++    """Whether ``cancel`` belongs to a render Studio started by itself, not to a user's."""
++    with _COND:
++        return cancel in _RENDERS
++
++
+ def untrack(cancel: Any) -> None:
+     with _COND:
+         _RENDERS.discard(cancel)
+diff --git a/studio/backend/core/inference/diffusion_bg_compile.py b/studio/backend/core/inference/diffusion_bg_compile.py
+index 5b34d65d74..6678687d24 100644
+--- a/studio/backend/core/inference/diffusion_bg_compile.py
++++ b/studio/backend/core/inference/diffusion_bg_compile.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import contextvars
++import functools
+ import hashlib
+ import json
+ import os
+@@ -24,6 +25,8 @@ from .diffusion_compiling import install as install_thread_compiling
+ 
+ _ENV = "UNSLOTH_DIFFUSION_BG_COMPILE"
+ OFFLOADED_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_OFFLOADED"
++# ``0`` compiles a Radeon denoiser inside the third image again, its compile check included.
++ROCM_ENV = "UNSLOTH_DIFFUSION_ROCM_BG_COMPILE"
+ YIELD_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_YIELD"
+ # Seconds of compile a render lets run before it pauses it; unset = this load's fastest eager render.
+ SLICE_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_SLICE_S"
+@@ -70,6 +73,11 @@ def yield_enabled() -> bool:
+     return raw not in ("0", "false", "no", "off")
+ 
+ 
++def rocm_enabled() -> bool:
++    raw = (os.environ.get(ROCM_ENV) or "").strip().lower()
++    return enabled() and raw not in ("0", "false", "no", "off")
++
++
+ WARM_POOL_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_WARM_POOL"
+ _POOL_WARMED = False
+ 
+@@ -1319,6 +1327,8 @@ class BackgroundCompile:
+         self._owe_graph = False
+         # Idle-only: a pause stops the compile at once; it resumes idle_grace_seconds() after the last render.
+         self.idle = idle_only_enabled()
++        # A render that meets this compile waits for its end instead of pausing it (``arm(waits=True)``).
++        self.waits = False
+         self._idle_grace_s = idle_grace_seconds()
+         self._release_at = 0.0
+         self.held_s = 0.0
+@@ -1981,6 +1991,134 @@ class BackgroundCompile:
+         }
+ 
+ 
++def stop_between(modules: Any, halt: Callable[..., None]) -> Callable[[], None]:
++    """Call ``halt()`` before each of ``modules`` runs; returns the restore. A compiled module gets it around its
++    compiled call: a hook would become part of the graph, and the next image would compile everything again. After the
++    restore ``halt`` never runs, also where someone wrapped the compiled call in between."""
++    undo: list = []
++    active = [True]
++    for module in modules or ():
++        inner = getattr(module, "_compiled_call_impl", None)
++        if inner is None:
++            undo.append(module.register_forward_pre_hook(halt).remove)
++            continue
++
++        @functools.wraps(inner)
++        def call(
++            *args: Any,
++            _inner: Any = inner,
++            **kwargs: Any,
++        ) -> Any:
++            if active:
++                halt()
++            return _inner(*args, **kwargs)
++
++        module._compiled_call_impl = call
++
++        def restore(
++            _module: Any = module,
++            _call: Any = call,
++            _inner: Any = inner,
++        ) -> None:
++            if _module._compiled_call_impl is _call:
++                _module._compiled_call_impl = _inner
++
++        undo.append(restore)
++
++    def restore_all() -> None:
++        active.clear()
++        while undo:
++            undo.pop()()
++
++    return restore_all
++
++
++# For models whose LoRAs are baked in at load (int8). A dense model that used this would reload for its first LoRA and
++# do it all again a second later: give it another rule first.
++AFTER_LOAD_ENV = "UNSLOTH_DIFFUSION_COMPILE_AFTER_LOAD"
++# Idle time after the load before the pass: a request sent at once never meets it.
++_AFTER_LOAD_IDLE_S = 1.0
++_AFTER_LOAD_POLL_S = 0.25
++_AFTER_LOAD_TRIES = 3
++# Held while a pass, and with it its thread, uses the model.
++_AFTER_LOAD_PASS = threading.Lock()
++
++
++def wait_after_load_pass(timeout: float = 10.0) -> None:
++    """Stop the pass and wait until it has let go of its model: a teardown that collects before that frees nothing.
++    Stopped again on every turn: a render that the pass starts now would wait for the slot the teardown holds."""
++    from . import diffusion_batch_idle_race as batch_idle_race
++
++    deadline = time.monotonic() + timeout
++    while not _AFTER_LOAD_PASS.acquire(timeout = 0.05):
++        if time.monotonic() >= deadline:
++            return
++        batch_idle_race.activity()
++    _AFTER_LOAD_PASS.release()
++
++
++def after_load_enabled() -> bool:
++    raw = (os.environ.get(AFTER_LOAD_ENV) or "").strip().lower()
++    return raw not in ("0", "false", "no", "off")
++
++
++def after_load(
++    backend: Any,
++    state: Any,
++    logger: Any = None,
++) -> Optional[threading.Thread]:
++    """A model was loaded and the user is still typing: do now what the first image would do once.
++
++    ``backend.after_load_ready(state)`` says True once Studio is idle, None when this load is gone or needs nothing
++    more; ``backend.after_load_pass(state)`` then runs the start of the default image and says whether it is done.
++    Every request stops it."""
++    if not after_load_enabled():
++        return None
++    ref = weakref.ref(state)
++    del state
++
++    def one_pass() -> bool:
++        live = ref()
++        return live is None or bool(backend.after_load_pass(live))
++
++    def run() -> None:
++        quiet_since = time.monotonic()
++        tries = 0
++        while tries < _AFTER_LOAD_TRIES:
++            time.sleep(_AFTER_LOAD_POLL_S)
++            live = ref()
++            ready = None if live is None else backend.after_load_ready(live)
++            del live
++            if ready is None:
++                return
++            if not ready:
++                quiet_since = time.monotonic()
++            elif time.monotonic() - quiet_since >= _AFTER_LOAD_IDLE_S:
++                tries += 1
++                with _AFTER_LOAD_PASS:
++                    # Caught in here: the error's frames hold the model.
++                    try:
++                        done = one_pass()
++                    except Exception as exc:  # noqa: BLE001 - the images compile as they did
++                        done = True
++                        if logger is not None:
++                            logger.warning(
++                                "diffusion.bg_compile: the pass after the load stopped: %s: %s",
++                                type(exc).__name__,
++                                exc,
++                            )
++                if done:
++                    return
++                quiet_since = time.monotonic()
++
++    from utils.account_context import account_thread
++
++    # As the account that loaded the model: its LoRA files are looked up again for the pass.
++    thread = account_thread(target = run, name = "unsloth-compile-after-load", daemon = True)
++    thread.start()
++    return thread
++
++
+ def select_module(
+     pipe: Any,
+     *,
+@@ -1996,14 +2134,15 @@ def select_module(
+     """The one dense default-tier CUDA denoiser whose compile may move off the render, or None.
+ 
+     Not torchao (~30x slower eager), GGUF (compiles only its dequant), a step cache (toggles graphs per step) or
+-    max-autotune (an explicit request to pay the compile). An offloaded denoiser only with ``offloaded_enabled``."""
++    max-autotune (an explicit request to pay the compile). An offloaded denoiser only with ``offloaded_enabled``, on
++    ROCm never."""
+     if not enabled():
+         return None
+     if "compiled" not in tuple(speed_optims or ()) or not default_tier:
+         return None
+     if quantized or gguf or step_cache or (denoiser_hooked and not offloaded_enabled()):
+         return None
+-    if device != "cuda" or backend == "rocm":
++    if device != "cuda" or (backend == "rocm" and (denoiser_hooked or not rocm_enabled())):
+         return None
+     try:
+         from .diffusion_cuda_graph import _denoiser_modules
+@@ -2023,11 +2162,15 @@ def arm(
+     *,
+     logger: Any = None,
+     seed_dir: Any = None,
++    waits: bool = False,
+ ) -> Optional[BackgroundCompile]:
+-    """A recording ``BackgroundCompile`` on ``module``, or None (disabled / no hook)."""
++    """A recording ``BackgroundCompile`` on ``module``, or None (disabled / no hook). ``waits``: a render waits for the
++    whole compile, so the two never run at the same time and back-to-back renders cannot starve it."""
+     if module is None or not enabled():
+         return None
+     bg = BackgroundCompile(module, logger = logger, seed_dir = seed_dir)
++    if waits:
++        bg.waits, bg.idle = True, False
+     if not bg.install():
+         return None
+     return bg
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index c9c0847869..51de379498 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -7716,9 +7716,8 @@ def stage_minimax_h3_image_downloads(
+     te_primary: list[tuple[str, str]] = []
+     te_aux: list[tuple[str, str]] = []
+     if include_te:
+-        if not plan.te_kept_on_host:
+-            _announce(on_te_source, "deferred")
+-        elif te_scheme == "int8":
++        # also where RAM is short and each prompt loads the encoder: its first image must not download 27 GB
++        if te_scheme == "int8":
+             int8_te_repo = h3_te_quant_source("int8")
+             int8_te_file = h3_te_quant_filename("int8")
+             if int8_te_repo and int8_te_file:
+diff --git a/studio/backend/core/inference/diffusion_rocm_compile.py b/studio/backend/core/inference/diffusion_rocm_compile.py
+index c5a7210d1b..4f2b5f5538 100644
+--- a/studio/backend/core/inference/diffusion_rocm_compile.py
++++ b/studio/backend/core/inference/diffusion_rocm_compile.py
+@@ -32,6 +32,7 @@ logger = _module_logger()
+ ENV = "UNSLOTH_DIFFUSION_ROCM_COMPILE"
+ 
+ _lock = threading.Lock()
++_lock_idle = threading.Lock()
+ # Process-wide answers. Never an OOM: that says the card was busy, not that the compiler is broken.
+ _result: dict[Any, tuple[bool, str]] = {}
+ _SOURCES = ("diffusion_rocm_compile.py",)
+@@ -93,6 +94,54 @@ def rocm_block_compile_known(device: Any = None) -> Optional[bool]:
+     return None if hit is None else hit[0]
+ 
+ 
++_IDLE_S = 1.0
++_IDLE_THREADS: dict[Any, threading.Thread] = {}
++
++
++def probe_when_idle(
++    device: Any,
++    *,
++    lock: Any,
++    busy: Callable[[], bool],
++    wanted: Callable[[], bool],
++    mark: Callable[[], Any],
++) -> bool:
++    """Run the check on a side thread once no render ran for ``_IDLE_S``, so the image that needs its answer does not
++    pay for it (2.5 s on an R9700, up to 15 s on a slow CPU). Holds ``lock``, the engine's render lock, so nothing
++    renders beside it. True when a thread started; ``wanted()`` False ends it, ``mark()`` changes with every render."""
++    index = _index(device)
++    with _lock_idle:
++        running = _IDLE_THREADS.get(index)
++        if (
++            rocm_compile_setting() != "auto"
++            or index in _result
++            or (running is not None and running.is_alive())
++        ):
++            return False
++
++        def run() -> None:
++            while wanted() and index not in _result:
++                before = mark()
++                time.sleep(_IDLE_S)
++                if mark() != before or busy() or not lock.acquire(blocking = False):
++                    continue
++                try:
++                    from .diffusion_compiling import install as install_thread_compiling
++                    install_thread_compiling()
++                    if wanted():
++                        rocm_block_compile_probe(index)
++                except Exception as exc:  # noqa: BLE001 - the third image asks again
++                    logger.debug(f"diffusion.speed: idle ROCm compile probe skipped: {exc}")
++                finally:
++                    lock.release()
++                return
++
++        thread = threading.Thread(target = run, name = "unsloth-rocm-compile-probe", daemon = True)
++        _IDLE_THREADS[index] = thread
++        thread.start()
++    return True
++
++
+ def _index(device: Any) -> Any:
+     # A bare ordinal: torch.device(int) is not accepted by every supported torch.
+     if isinstance(device, int) and not isinstance(device, bool):
+diff --git a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+index a2fcf7cf03..b9525be3de 100644
+--- a/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
++++ b/studio/backend/core/inference/diffusion_rocm_hosted_int8.py
+@@ -31,9 +31,13 @@ ROCM_QWEN21_DISCRETE_HOSTED_INT8_ENV = "UNSLOTH_ROCM_QWEN21_DISCRETE_HOSTED_INT8
+ 
+ # Shared hosted W8A8 base arch (gfx1151); MiniMax-H3 video and FLUX.3 / Z-Image / Krea-2 read this directly.
+ ROCM_IMAGE_HOSTED_INT8_ARCHS = frozenset({"gfx1151"})
+-# Qwen-Image-2.1 / Turbo only: measured on RX 9060 XT and R9700.
+-ROCM_QWEN21_DISCRETE_ARCHS = frozenset({"gfx1200", "gfx1201"})
++# Families also measured on RDNA4 cards (gfx1200: RX 9060 XT, gfx1201: R9700).
+ _QWEN21_FAMILY_NAME = "qwen-image-2.1"
++ROCM_HOSTED_INT8_EXTRA_ARCHS: dict[str, frozenset[str]] = {
++    _QWEN21_FAMILY_NAME: frozenset({"gfx1200", "gfx1201"}),
++    # Not gfx1201: the first image after a start took 39.5 s there, 30.6 s with bf16.
++    "flux.3-klein": frozenset({"gfx1200"}),
++}
+ 
+ 
+ def rocm_image_hosted_int8_enabled() -> bool:
+@@ -52,12 +56,10 @@ def rocm_qwen21_discrete_hosted_int8_enabled() -> bool:
+ 
+ 
+ def rocm_hosted_int8_archs_for(family_name: Optional[str] = None) -> frozenset[str]:
+-    if (
+-        str(family_name or "").strip().lower() == _QWEN21_FAMILY_NAME
+-        and rocm_qwen21_discrete_hosted_int8_enabled()
+-    ):
+-        return ROCM_IMAGE_HOSTED_INT8_ARCHS | ROCM_QWEN21_DISCRETE_ARCHS
+-    return ROCM_IMAGE_HOSTED_INT8_ARCHS
++    name = str(family_name or "").strip().lower()
++    if name == _QWEN21_FAMILY_NAME and not rocm_qwen21_discrete_hosted_int8_enabled():
++        return ROCM_IMAGE_HOSTED_INT8_ARCHS
++    return ROCM_IMAGE_HOSTED_INT8_ARCHS | ROCM_HOSTED_INT8_EXTRA_ARCHS.get(name, frozenset())
+ 
+ 
+ def _target_arch_measured(target: Any, family_name: Optional[str] = None) -> bool:
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 80da0e6719..0d00bf410a 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1745,7 +1745,7 @@ def _rocm_cuda(target: Any) -> bool:
+ 
+ 
+ _FAMILY_RDNA_AUTO_W8A8: dict[str, str] = _profile_table("rdna_auto_w8a8", quant = True)
+-# AUTO W8A8 rows measured on gfx1151 only: other RDNA archs keep bf16 for these families (Qwen rows are arch-free).
++# AUTO W8A8 rows for measured archs only (gfx1151, FLUX.3 Klein also gfx1200): others keep bf16 (Qwen rows are arch-free).
+ # These read the hosted int8 ConvRot file, never a quantise at load.
+ RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY = frozenset({"flux.3-klein", "z-image"})
+ # =0 keeps that family's AUTO on bf16.
+@@ -1802,7 +1802,7 @@ def rdna_auto_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+         return None
+     if (
+         name in RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY or name in RDNA_AUTO_W8A8_CACHED_BUILD
+-    ) and not _rdna_explicit_w8a8_arch_measured(target):
++    ) and not _rdna_explicit_w8a8_arch_measured(target, name):
+         return None
+     if int8_act_disabled() or not rocm_rdna_w8a8_ready(getattr(target, "ordinal", None)):
+         return None
+@@ -1908,24 +1908,50 @@ def fp16_card_w8a8_host_quant_device(
+         return None
+ 
+ 
+-def _rdna_explicit_w8a8_arch_measured(target: Any) -> bool:
+-    """Whether ``target``'s own card (its ordinal, not the current device) is a measured arch. Never raises."""
++def _rdna_explicit_w8a8_arch_measured(target: Any, family: Optional[str] = None) -> bool:
++    """Whether ``target``'s own card (its ordinal, not the current device) is a measured arch, for ``family`` when
++    given. Never raises."""
+     try:
+         import torch
+ 
++        from .diffusion_rocm_hosted_int8 import rocm_hosted_int8_archs_for
+         from .rocm_bf16 import _device_gfx_arch
+-        return _device_gfx_arch(torch, getattr(target, "ordinal", None)) in RDNA_EXPLICIT_W8A8_ARCHS
++
++        archs = RDNA_EXPLICIT_W8A8_ARCHS | (
++            rocm_hosted_int8_archs_for(family) if family else frozenset()
++        )
++        return _device_gfx_arch(torch, getattr(target, "ordinal", None)) in archs
+     except Exception:  # noqa: BLE001 - an unreadable arch keeps the weight-only build
+         return False
+ 
+ 
++# Cards where an int8 model compiles right after the load instead of inside its first image. Widen per measurement.
++RDNA_COMPILE_AFTER_LOAD_ARCHS = frozenset({"gfx1151"})
++
++
++def rdna_compiles_after_load(target: Any, engaged: Optional[str]) -> bool:
++    """An int8 denoiser on a ROCm card of ``RDNA_COMPILE_AFTER_LOAD_ARCHS``. Never raises."""
++    if engaged != TQ_INT8 or not _rocm_cuda(target):
++        return False
++    try:
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch
++
++        arch = _device_gfx_arch(torch, getattr(target, "ordinal", None))
++        return arch in RDNA_COMPILE_AFTER_LOAD_ARCHS
++    except Exception:  # noqa: BLE001 - the first image compiles, as before
++        return False
++
++
+ def rdna_explicit_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+     """Measured reason an explicit int8 request runs W8A8 for ``family`` on ROCm RDNA, else None (weight-only).
+-    Only on the measured archs (``RDNA_EXPLICIT_W8A8_ARCHS``)."""
++    Only on the measured archs (``RDNA_EXPLICIT_W8A8_ARCHS``, plus the family's own in
++    ``ROCM_HOSTED_INT8_EXTRA_ARCHS``)."""
+     reason = _FAMILY_RDNA_EXPLICIT_W8A8.get(str(family or "").strip().lower())
+     if reason is None or rdna_explicit_int8_reason(target, family) is None:
+         return None
+-    if not _rdna_explicit_w8a8_arch_measured(target):
++    if not _rdna_explicit_w8a8_arch_measured(target, family):
+         return None
+     return reason
+ 
+@@ -1992,6 +2018,12 @@ def rdna_eager_w8a8_reason(target: Any, family: Optional[str]) -> Optional[str]:
+ 
+ # "0" keeps an explicit int8 video DiT on ROCm weight-only and quantised from the dense shards at load.
+ ROCM_VIDEO_HOSTED_INT8_ENV = "UNSLOTH_ROCM_VIDEO_HOSTED_INT8"
++# "0" restricts ROCm video hosted W8A8 back to RDNA_EXPLICIT_W8A8_ARCHS (gfx1151 only).
++ROCM_VIDEO_DISCRETE_W8A8_ENV = "UNSLOTH_ROCM_VIDEO_DISCRETE_W8A8"
++# "0" keeps an offloaded AUTO video load on ROCm on the dense shards / weight-only runtime build.
++ROCM_VIDEO_OFFLOAD_HOSTED_AUTO_ENV = "UNSLOTH_ROCM_VIDEO_OFFLOAD_HOSTED_AUTO"
++# Discrete RDNA3 / RDNA4 cards (RX 7900 XT/XTX / W7900 gfx1100, RX 9060 XT / 9070 gfx1200, R9700 gfx1201).
++ROCM_VIDEO_DISCRETE_W8A8_ARCHS = frozenset({"gfx1100", "gfx1200", "gfx1201"})
+ 
+ 
+ def rocm_video_hosted_int8_enabled() -> bool:
+@@ -1999,16 +2031,63 @@ def rocm_video_hosted_int8_enabled() -> bool:
+     return raw not in ("0", "off", "false", "no")
+ 
+ 
++def rocm_video_discrete_w8a8_enabled() -> bool:
++    raw = (_os.environ.get(ROCM_VIDEO_DISCRETE_W8A8_ENV) or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def rocm_video_offload_hosted_auto_enabled() -> bool:
++    raw = (_os.environ.get(ROCM_VIDEO_OFFLOAD_HOSTED_AUTO_ENV) or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def _rdna_video_w8a8_arch_measured(target: Any) -> bool:
++    """Whether ``target``'s own card (by its ordinal) is a measured ROCm RDNA video W8A8 arch. Never raises."""
++    archs = (
++        RDNA_EXPLICIT_W8A8_ARCHS | ROCM_VIDEO_DISCRETE_W8A8_ARCHS
++        if rocm_video_discrete_w8a8_enabled()
++        else RDNA_EXPLICIT_W8A8_ARCHS
++    )
++    try:
++        import torch
++
++        from .rocm_bf16 import _device_gfx_arch
++        return _device_gfx_arch(torch, getattr(target, "ordinal", None)) in archs
++    except Exception:  # noqa: BLE001 - an unreadable arch keeps the weight-only build
++        return False
++
++
++def rdna_video_w8a8_reason(
++    target: Any,
++    family: Optional[str],
++    requested: Optional[str],
++    *,
++    offload_auto: bool = False,
++) -> Optional[str]:
++    """Why a video request runs W8A8 on this ROCm RDNA card (explicit int8, or AUTO when the bf16 DiT offloads),
++    else None. Kill switches UNSLOTH_ROCM_VIDEO_HOSTED_INT8=0, UNSLOTH_ROCM_VIDEO_DISCRETE_W8A8=0,
++    UNSLOTH_ROCM_VIDEO_OFFLOAD_HOSTED_AUTO=0, UNSLOTH_NATIVE_INT8_ACT=0."""
++    norm = normalize_transformer_quant(requested)
++    if norm != TQ_INT8 and not (
++        offload_auto and norm == TQ_AUTO and rocm_video_offload_hosted_auto_enabled()
++    ):
++        return None
++    if not rocm_video_hosted_int8_enabled() or not _rocm_cuda(target):
++        return None
++    reason = _FAMILY_RDNA_EXPLICIT_W8A8.get(str(family or "").strip().lower())
++    if reason is None or rdna_explicit_int8_reason(target, family) is None:
++        return None
++    if not _rdna_video_w8a8_arch_measured(target):
++        return None
++    return reason
++
++
+ def rdna_video_explicit_w8a8_reason(
+     target: Any, family: Optional[str], requested: Optional[str]
+ ) -> Optional[str]:
+     """Why an EXPLICIT int8 video request runs W8A8 on this ROCm RDNA card (the family's ``rdna_explicit_w8a8``),
+-    else None. AUTO is never changed. Kill switches UNSLOTH_ROCM_VIDEO_HOSTED_INT8=0, UNSLOTH_NATIVE_INT8_ACT=0."""
+-    if normalize_transformer_quant(requested) != TQ_INT8 or not rocm_video_hosted_int8_enabled():
+-        return None
+-    if not _rocm_cuda(target):
+-        return None
+-    return rdna_explicit_w8a8_reason(target, family)
++    else None. AUTO is never changed here (offloaded AUTO asks ``rdna_video_w8a8_reason(..., offload_auto=True)``)."""
++    return rdna_video_w8a8_reason(target, family, requested, offload_auto = False)
+ 
+ 
+ def select_transformer_quant_scheme(
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index cf4811edd5..4492090beb 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -251,7 +251,7 @@ from .diffusion_transformer_quant import (
+     precision_target,
+     native_int8_act,
+     native_offload_host,
+-    rdna_video_explicit_w8a8_reason,
++    rdna_video_w8a8_reason,
+     native_quant_host,
+     native_quant_scheme as _tq_native_quant_scheme,
+     NATIVE_OFFLOAD_SCHEMES,
+@@ -5584,16 +5584,33 @@ def _finish_cast_writes(pipe: Any) -> None:
+         pass
+ 
+ 
+-def _video_int8_act(target: Any, fam: Any, transformer_quant: Optional[str]) -> bool:
+-    """W8A8 for the native int8 build: host default, explicit int8 on ROCm RDNA, or the fp16-only card's hosted int8
+-    read (``_video_fp16_card_hosted_int8``, whose pickle holds W8A8 codes). Never raises."""
++def _video_int8_act(
++    target: Any,
++    fam: Any,
++    transformer_quant: Optional[str],
++    *,
++    offload_auto: bool = False,
++) -> bool:
++    """W8A8 for the native int8 build: host default, explicit (or offloaded AUTO) int8 on ROCm RDNA, or the fp16-only
++    card's hosted int8 read (``_video_fp16_card_hosted_int8``, whose pickle holds W8A8 codes). Never raises."""
+     if native_int8_act(target):
+         return True
+     if _video_fp16_card_hosted_int8(fam, target):
+         return True
++    if (
++        offload_auto
++        and normalize_transformer_quant(transformer_quant) == TQ_AUTO
++        and not _offload_hosted_read_enabled()
++    ):
++        return False
+     try:
+         return (
+-            rdna_video_explicit_w8a8_reason(target, getattr(fam, "name", None), transformer_quant)
++            rdna_video_w8a8_reason(
++                target,
++                getattr(fam, "name", None),
++                transformer_quant,
++                offload_auto = offload_auto,
++            )
+             is not None
+         )
+     except Exception:  # noqa: BLE001 - unanswerable keeps the host default
+@@ -5601,9 +5618,13 @@ def _video_int8_act(target: Any, fam: Any, transformer_quant: Optional[str]) ->
+ 
+ 
+ def _video_rocm_hosted_scheme(
+-    fam: Any, transformer_quant: Optional[str], target: Any
++    fam: Any,
++    transformer_quant: Optional[str],
++    target: Any,
++    *,
++    offload_auto: bool = False,
+ ) -> Optional[str]:
+-    """``int8`` when an explicit int8 ROCm RDNA load can read the hosted W8A8 ConvRot file, else None."""
++    """``int8`` when an explicit (or offloaded AUTO) int8 ROCm RDNA load can read the hosted W8A8 ConvRot file."""
+     try:
+         from .diffusion_native_hosted import native_hosted_family, native_hosted_pickle
+         from .diffusion_native_quant import int8_rotation_group
+@@ -5612,9 +5633,20 @@ def _video_rocm_hosted_scheme(
+             return None
+         if getattr(target, "device", None) != "cuda":
+             return None
+-        # ROCm RDNA explicit int8 only: every other host keeps its existing routes (CUDA reads it when offloaded).
+         if (
+-            rdna_video_explicit_w8a8_reason(target, getattr(fam, "name", None), transformer_quant)
++            offload_auto
++            and normalize_transformer_quant(transformer_quant) == TQ_AUTO
++            and not _offload_hosted_read_enabled()
++        ):
++            return None
++        # ROCm RDNA explicit int8, or AUTO when the bf16 DiT offloads (CUDA reads the same file when offloaded).
++        if (
++            rdna_video_w8a8_reason(
++                target,
++                getattr(fam, "name", None),
++                transformer_quant,
++                offload_auto = offload_auto,
++            )
+             is None
+         ):
+             return None
+@@ -5637,6 +5669,7 @@ def _video_rocm_hosted_spec(
+     plan: Any,
+     kind: str,
+     source_dir: Optional[str],
++    offload_auto: bool = False,
+ ) -> Optional[dict]:
+     """Resident-only spec (offloaded uses ``_video_native_cache_spec``), else None. Never raises."""
+     try:
+@@ -5644,7 +5677,10 @@ def _video_rocm_hosted_spec(
+             return None
+         if not plan_keeps_transformer_resident(plan):
+             return None
+-        if _video_rocm_hosted_scheme(fam, transformer_quant, target) != TQ_INT8:
++        if (
++            _video_rocm_hosted_scheme(fam, transformer_quant, target, offload_auto = offload_auto)
++            != TQ_INT8
++        ):
+             return None
+         if stored_denoiser_precision(source_dir) is not None:
+             return None
+@@ -5731,15 +5767,19 @@ def _video_hosted_read_dit_gb(
+     kind: str,
+     native_hosted_planned: Optional[str],
+     source_dir: Optional[str],
++    offload_auto: bool = False,
+ ) -> Optional[float]:
+-    """Hosted int8 file size (decimal GB) when an explicit int8 ROCm load reads it as the native
++    """Hosted int8 file size (decimal GB) when an explicit (or offloaded AUTO) int8 ROCm load reads it as the native
+     W8A8 DiT, else None; no runtime quant follows, so it peaks at that size. Never raises."""
+     try:
+         if not _video_hosted_int8_fit_enabled() or native_hosted_planned != TQ_INT8:
+             return None
+         if kind != "pipeline" or getattr(fam, "modular_workflow", None):
+             return None
+-        if _video_rocm_hosted_scheme(fam, transformer_quant, target) != TQ_INT8:
++        if (
++            _video_rocm_hosted_scheme(fam, transformer_quant, target, offload_auto = offload_auto)
++            != TQ_INT8
++        ):
+             return None
+         if stored_denoiser_precision(source_dir) is not None:
+             return None
+@@ -5786,7 +5826,8 @@ def _video_native_cache_spec(
+         return native_spec(
+             scheme,
+             fam.name,
+-            act_int8 = scheme == TQ_INT8 and _video_int8_act(target, fam, transformer_quant),
++            act_int8 = scheme == TQ_INT8
++            and _video_int8_act(target, fam, transformer_quant, offload_auto = True),
+         )
+     except Exception:  # noqa: BLE001 -- unanswerable: no cache, the dense build runs
+         return None
+@@ -10894,16 +10935,54 @@ class VideoBackend:
+                     hf_token = hf_token,
+                 )
+                 if scheme is None:
+-                    # ROCm seeds no torchao checkpoint; an explicit int8 pick still reads the hosted int8 file.
+-                    hosted = _video_rocm_hosted_scheme(fam, transformer_quant, target)
++                    # ROCm seeds no torchao checkpoint; an explicit int8 pick (or AUTO when the bf16 DiT offloads)
++                    # reads the hosted int8 ConvRot file as native W8A8 Linears instead of quantising dense shards.
++                    effective_quant = video_transformer_quant_request(transformer_quant, speed_mode)
++                    hosted = _video_rocm_hosted_scheme(fam, effective_quant, target)
++                    offload_auto = False
++                    if (
++                        hosted is None
++                        and normalize_transformer_quant(effective_quant) == TQ_AUTO
++                        and _video_rocm_hosted_scheme(
++                            fam, effective_quant, target, offload_auto = True
++                        )
++                        == TQ_INT8
++                    ):
++                        reclaimable = _pipeline_device_mib(
++                            getattr(self._state, "pipe", None),
++                            ordinal = _target_ordinal(target),
++                        )
++                        bf16_seed_plan = _video_seed_plan(
++                            fam,
++                            target = target,
++                            scheme = None,
++                            memory_mode = memory_mode,
++                            text_encoder_quant = text_encoder_quant,
++                            base_repo = base,
++                            reclaimable_mib = reclaimable,
++                            hf_token = hf_token,
++                            ltx25_dev = ltx25_dev,
++                        )
++                        if bf16_seed_plan is not None and not plan_keeps_transformer_resident(
++                            bf16_seed_plan
++                        ):
++                            hosted = TQ_INT8
++                            offload_auto = True
+                     if native_hosted is not None and hosted is not None:
+                         native_hosted.append(hosted)
+-                        logger.info(
+-                            "video.denoiser_prequant: an explicit %s pick on this ROCm GPU reads the hosted "
+-                            "%s checkpoint as native W8A8 Linears instead of quantising the dense denoiser shards",
+-                            hosted,
+-                            hosted,
+-                        )
++                        if offload_auto:
++                            logger.info(
++                                "video.denoiser_prequant: auto on this ROCm GPU offloads the bf16 DiT, so the hosted "
++                                "%s checkpoint is read as native W8A8 Linears instead of quantising the dense shards",
++                                hosted,
++                            )
++                        else:
++                            logger.info(
++                                "video.denoiser_prequant: an explicit %s pick on this ROCm GPU reads the hosted "
++                                "%s checkpoint as native W8A8 Linears instead of quantising the dense denoiser shards",
++                                hosted,
++                                hosted,
++                            )
+                         return DENOISER_SEED_DECLINED
+                     return None
+                 resident = self._state
+@@ -11831,8 +11910,10 @@ class VideoBackend:
+         if baking_loras:
+             video_planned = None
+             native_hosted_out.clear()
++        native_hosted_planned = False
+         if video_planned == DENOISER_SEED_DECLINED:
+             # An offloaded int8 load reads the hosted file as native Linears: plan that file, not the dense shards.
++            native_hosted_planned = bool(native_hosted_out)
+             video_planned = native_hosted_out[0] if native_hosted_out else None
+         if kind == "pipeline" and not getattr(fam, "modular_workflow", None):
+             transformer_quant = video_planned
+@@ -11958,12 +12039,22 @@ class VideoBackend:
+                 if files:
+                     total += add(location, files)
+             # Denoiser replacement artifact: the base entry drops dense DiT shards only if this resolves.
++            from .diffusion_prequant import restricted_prequant_load_supported
++
++            dq_readable = (
++                _convrot_safetensors_name
++                if native_hosted_planned
++                and not restricted_prequant_load_supported(transformer_quant)
++                and _video_native_hosted_reads_without_torchao(fam, transformer_quant)
++                else None
++            )
+             dq_repo, dq_files = self._denoiser_prequant_hub_files(
+                 fam,
+                 transformer_quant,
+                 base,
+                 api,
+                 h3_task,
++                readable = dq_readable,
+                 gpu_ordinal = load_kwargs.get("gpu_ordinal"),
+             )
+             if dq_repo:
+@@ -13228,6 +13319,10 @@ class VideoBackend:
+             num_frames = fam.default_num_frames,
+         )
+ 
++        hosted_read_dit_gb: Optional[float] = (
++            None  # read by the planner below, also before it is priced
++        )
++
+         def _plan_for_te_scale(
+             scale: float,
+             *,
+@@ -13436,8 +13531,17 @@ class VideoBackend:
+             )
+             if not denoiser_seed_sources:
+                 denoiser_seed_scheme = None
++        # Unseeded bf16 DiT plan: tells an offloaded ROCm AUTO load (16-48 GB discrete RDNA) from a resident one.
++        unseeded_bf16_offloads = bool(
++            denoiser_seed_scheme is None
++            and modelopt_scan is None
++            and not baked_loras
++            and components is not None
++            and normalize_transformer_quant(transformer_quant) == TQ_AUTO
++            and not plan_keeps_transformer_resident(_plan_for_te_scale(te_scale, log = False)[1])
++        )
+         # The staged hosted int8 file replaces the dense shards: price that file, not the dense bf16 DiT.
+-        hosted_read_dit_gb: Optional[float] = (
++        hosted_read_dit_gb = (
+             _video_hosted_read_dit_gb(
+                 fam,
+                 target = target,
+@@ -13445,6 +13549,7 @@ class VideoBackend:
+                 kind = kind,
+                 native_hosted_planned = _video_native_hosted_planned,
+                 source_dir = _base_local_dir or repo_id,
++                offload_auto = unseeded_bf16_offloads,
+             )
+             if denoiser_seed_scheme is None
+             and modelopt_scan is None
+@@ -13809,7 +13914,8 @@ class VideoBackend:
+         )
+         self._raise_if_video_load_superseded(_load_token)
+         native_from_hosted = False
+-        # A resident explicit int8 DiT on ROCm: the hosted file is read as the same native W8A8 build (no cache write).
++        rocm_offload_auto = unseeded_bf16_offloads or not plan_keeps_transformer_resident(plan)
++        # A resident explicit (or 48 GB replanned-resident AUTO) int8 DiT on ROCm: read the hosted W8A8 build.
+         rocm_hosted_spec = (
+             _video_rocm_hosted_spec(
+                 fam,
+@@ -13818,6 +13924,7 @@ class VideoBackend:
+                 plan = plan,
+                 kind = kind,
+                 source_dir = _base_local_dir or repo_id,
++                offload_auto = rocm_offload_auto,
+             )
+             if native_cache_spec is None
+             and _video_native_hosted_planned is not None
+@@ -14319,7 +14426,8 @@ class VideoBackend:
+             native_quant_scheme(
+                 target,
+                 _auto_offload_scheme(transformer_quant)
+-                if video_offload and transformer_quant_pinned is None
++                if (video_offload or rocm_hosted_spec is not None)
++                and transformer_quant_pinned is None
+                 else transformer_quant_pinned,
+                 family = fam.name,
+                 offload = video_offload,
+@@ -14334,7 +14442,7 @@ class VideoBackend:
+             {
+                 "offload": video_offload,
+                 "act_int8": native_scheme == TQ_INT8
+-                and _video_int8_act(target, fam, transformer_quant),
++                and _video_int8_act(target, fam, transformer_quant, offload_auto = rocm_offload_auto),
+             }
+             if native_scheme is not None
+             else {}
+@@ -14368,6 +14476,7 @@ class VideoBackend:
+                 plan = plan,
+                 kind = kind,
+                 source_dir = _base_local_dir or repo_id,
++                offload_auto = rocm_offload_auto,
+             )
+             == rocm_hosted_spec
+         )
+@@ -15407,6 +15516,7 @@ class VideoBackend:
+                         quant = transformer_quant_engaged,
+                         attention_backend = attention_engaged,
+                     )[1],
++                    waits = getattr(target, "backend", None) == "rocm",
+                 )
+                 if bg_module is not None
+                 else None
+@@ -16855,15 +16965,18 @@ class VideoBackend:
+                 int8_auto
+                 and _enabled(STRIDED_ATTN_ENV)
+                 and h3_int8_gate.exact_steps >= 2
+-                and denoiser_pinned
+-                and not denoiser_streamed
+                 and denoiser_component == "transformer"
+                 and attention_engaged in (None, "native", "flash")
+                 and hasattr(getattr(pipe, "scheduler", None), "_step_index")
+             ):
+                 from .video_minimax_h3_attn import install_gfx1151_video_auto
+                 h3_int8_modules = install_gfx1151_video_auto(
+-                    h3_denoiser, h3_torch_device, dtype, h3_policy, logger
++                    h3_denoiser,
++                    h3_torch_device,
++                    dtype,
++                    h3_policy,
++                    logger,
++                    resident = bool(denoiser_pinned) and not denoiser_streamed,
+                 )
+                 if h3_int8_modules:
+                     h3_attn_levers += ("h3_strided_attn",)
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index a2d1d2fcfb..5f9879e6ba 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -556,6 +556,10 @@ _GFX1151_VIDEO_ROWS = 15431
+ GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
+ GFX1151_WIN_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_WIN_RACE"
+ GFX1151_WIN_PROBE_ATTR = "_unsloth_gfx1151_win_probe"
++# RDNA4 cards with a whole-clip measurement (gfx1201: Radeon AI PRO R9700) race the same way, streamed denoisers
++# included; Linux only.
++RDNA4_VIDEO_ARCHS = frozenset({"gfx1201"})
++RDNA4_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_RDNA4_RACE"
+ _GFX1151_VIDEO_RACES: dict = {}
+ 
+ 
+@@ -574,15 +578,22 @@ _GFX1151_STOCK_ATTR = "_unsloth_gfx1151_stock_processors"
+ 
+ 
+ def install_gfx1151_video_auto(
+-    transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
++    transformer: Any,
++    device: Any,
++    dtype: Any,
++    policy: Any,
++    logger: Any,
++    resident: bool = True,
+ ) -> int:
++    """INT8 attention for H3 video on the ROCm cards with a measured gain, raced on the video's own row count.
++    gfx1151 takes it over a ``resident`` RDNA W8A8 denoiser; RDNA4 also over one that streams block by block (the
++    processors sit below the offload hooks and hold no weights)."""
+     import sys
+     import torch
+ 
+     windows = sys.platform == "win32" and os.environ.get(GFX1151_WIN_RACE_ENV) == "1"
+     if (
+         (sys.platform != "linux" and not windows)
+-        or not _enabled(GFX1151_VIDEO_RACE_ENV)
+         or dtype != torch.bfloat16
+         or not is_rocm_torch(torch)
+         or _i8.mode(policy) != "auto"
+@@ -599,7 +610,10 @@ def install_gfx1151_video_auto(
+         if dev.type != "cuda":
+             return 0
+         index = _i8._device_index(dev)
+-        if _i8._gfx_arch(index) != "gfx1151" or _i8._secondary_cards(index, transformer):
++        arch = _i8._gfx_arch(index)
++        rdna4 = arch in RDNA4_VIDEO_ARCHS and not windows and _enabled(RDNA4_VIDEO_RACE_ENV)
++        apu = arch == "gfx1151" and resident and _enabled(GFX1151_VIDEO_RACE_ENV)
++        if not (rdna4 or apu) or _i8._secondary_cards(index, transformer):
+             return 0
+         modules = [block.attn for block in transformer.transformer_blocks]
+         if len(modules) != 50 or not all(
+@@ -607,9 +621,12 @@ def install_gfx1151_video_auto(
+             and m.head_dim == 128
+             and type(m.processor) is _diffusers_h3_processor()
+             and m.processor._parallel_config is None
+-            and all(
+-                rdna_native_rotated(p) and p.weight_q.device.index == index
+-                for p in (m.to_q, m.to_k, m.to_v)
++            and (
++                rdna4
++                or all(
++                    rdna_native_rotated(p) and p.weight_q.device.index == index
++                    for p in (m.to_q, m.to_k, m.to_v)
++                )
+             )
+             for m in modules
+         ):
+@@ -640,8 +657,11 @@ def install_gfx1151_video_auto(
+                     del q, k, v, arms
+                     _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
+                     logger.info(
+-                        "video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms
++                        "video.h3_attn: %s video %d rows, ms=%s", arch, _GFX1151_VIDEO_ROWS, ms
+                     )
++                if rdna4:
++                    # the resident block count is read from free VRAM after this
++                    torch.cuda.empty_cache()
+             if not _GFX1151_VIDEO_RACES[key]:
+                 return 0
+ 
+@@ -671,7 +691,7 @@ def install_gfx1151_video_auto(
+         installed = True
+         return count
+     except Exception as exc:  # noqa: BLE001 - an unavailable probe keeps the entire stock path
+-        logger.info("video.h3_attn: gfx1151 video race skipped: %s", exc)
++        logger.info("video.h3_attn: ROCm video race skipped: %s", exc)
+         return 0
+     finally:
+         if not installed:
+diff --git a/studio/backend/tests/test_diffusion_compile_after_load.py b/studio/backend/tests/test_diffusion_compile_after_load.py
+new file mode 100644
+index 0000000000..806ca89612
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_compile_after_load.py
+@@ -0,0 +1,619 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The one-time work of a fresh load's first image, a compile included, runs while its user still types."""
++
++from __future__ import annotations
++
++import logging
++import threading
++import time
++
++import pytest
++
++torch = pytest.importorskip("torch")
++from torch import nn
++
++import core.inference.diffusion_batch_idle_race as idle
++import core.inference.diffusion_bg_compile as bg
++
++
++class Block(nn.Module):
++    def __init__(self, dim = 16):
++        super().__init__()
++        self.a = nn.Linear(dim, dim)
++        self.b = nn.Linear(dim, dim)
++
++    def forward(self, x, t):
++        return x + self.b(torch.relu(self.a(x))) * t
++
++
++class Dit(nn.Module):
++    """A denoiser of equal blocks; it counts the blocks that ran."""
++
++    _repeated_blocks = ["Block"]
++
++    def __init__(self, n = 4):
++        super().__init__()
++        self.blocks = nn.ModuleList(Block() for _ in range(n))
++        self.ran = 0
++
++    def forward(self, x, t):
++        for b in self.blocks:
++            x = b(x, t)
++            self.ran += 1
++        return x
++
++
++@pytest.fixture
++def compiles(monkeypatch):
++    torch._dynamo.reset()
++    count = []
++
++    def backend(gm, _example):
++        count.append(1)
++        return gm.forward
++
++    count_backend = backend
++    monkeypatch.setenv(bg.IDLE_GRACE_ENV, "0")
++    monkeypatch.setattr(bg, "_seed_floats", lambda *a: (None, 0))
++    monkeypatch.setattr(bg, "_keep_floats", lambda *a: 0)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    yield count, count_backend
++    torch._dynamo.reset()
++
++
++def _x():
++    return torch.randn(2, 8, 16), torch.tensor([0.5])
++
++
++class _Backend:
++    def __init__(self, ready = True):
++        self.ready, self.passes, self.answers = ready, [], [True]
++
++    def after_load_ready(self, state):
++        return self.ready
++
++    def after_load_pass(self, state):
++        self.passes.append(time.monotonic())
++        return self.answers.pop(0)
++
++
++class _State:
++    pass
++
++
++@pytest.fixture
++def quick(monkeypatch):
++    monkeypatch.delenv(bg.AFTER_LOAD_ENV, raising = False)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.15)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.02)
++
++
++def test_the_pass_waits_for_an_idle_second(quick):
++    b, state, t0 = _Backend(), _State(), time.monotonic()
++    bg.after_load(b, state).join(5)
++    assert len(b.passes) == 1 and b.passes[0] - t0 >= 0.15
++
++
++def test_a_request_sent_at_once_never_meets_it(quick):
++    b, state = _Backend(ready = False), _State()
++    thread = bg.after_load(b, state)
++    time.sleep(0.3)
++    assert b.passes == []
++    b.ready = None  # that request's images did the work, or the load is gone
++    thread.join(5)
++    assert not thread.is_alive() and b.passes == []
++
++
++def test_a_stopped_pass_runs_again_later_but_not_for_ever(quick):
++    b, state = _Backend(), _State()
++    b.answers = [False] * 10
++    bg.after_load(b, state).join(5)
++    assert len(b.passes) == bg._AFTER_LOAD_TRIES
++
++
++def test_it_does_not_keep_an_unloaded_model_alive(quick):
++    b, state = _Backend(ready = False), _State()
++    thread = bg.after_load(b, state)
++    del state
++    thread.join(5)
++    assert not thread.is_alive()
++
++
++def test_switched_off(quick, monkeypatch):
++    monkeypatch.setenv(bg.AFTER_LOAD_ENV, "0")
++    assert bg.after_load(_Backend(), _State()) is None
++
++
++def test_an_idle_render_stops_for_a_request_and_leaves_no_trace():
++    idle._reset_for_tests()
++    with idle.idle_render() as stopped:
++        assert idle.racing() and idle.may_compile() and not stopped()
++        cancel = threading.Event()
++        idle.track(cancel)
++        thread = threading.Thread(target = idle.activity)  # another thread: a request
++        thread.start()
++        thread.join()
++        assert stopped() and cancel.is_set()
++        with idle.idle_render() as second:
++            assert second is None  # one at a time
++    assert not idle.racing() and not idle.may_compile() and not idle.preempted()
++    idle.render_begin()
++    with idle.idle_render() as stopped:
++        assert stopped is None  # a render is under way
++    idle.render_end()
++    idle._reset_for_tests()
++
++
++def test_a_teardown_waits_until_a_failed_pass_let_go_of_the_model(quick):
++    """Its error's frames hold the model: collected before that, 16 GiB stayed on the card after an unload."""
++    import gc
++    import weakref
++
++    started, go = threading.Event(), threading.Event()
++
++    class Backend(_Backend):
++        def after_load_pass(self, state):
++            started.set()
++            go.wait(10)
++            try:
++                raise RuntimeError("stopped")
++            except RuntimeError as exc:
++                self_ref = [exc, state]  # a cycle through the frame, as a real render's error has
++                self_ref.append(self_ref)
++                raise
++
++    state = _State()
++    gone = weakref.ref(state)
++    b = Backend()
++    thread = bg.after_load(b, state)
++    assert started.wait(10)
++    del state
++    threading.Timer(0.1, go.set).start()
++    bg.wait_after_load_pass()
++    gc.collect()
++    assert gone() is None
++    thread.join(10)
++
++
++def _slot_user(b, cancel, log, name):
++    def run():
++        try:
++            with b._generation_slot(cancel):
++                log.append(name)
++        except RuntimeError as exc:
++            log.append(f"{name}: {exc}")
++
++    thread = threading.Thread(target = run)
++    thread.start()
++    while cancel not in b._queued_generate_cancels:
++        time.sleep(0.005)
++    return thread
++
++
++def test_stop_reaches_the_request_that_waits_for_the_pass():
++    from core.inference.diffusion import DIFFUSION_CANCELLED_MSG, DiffusionBackend
++    from hub.services.models import account_access
++
++    idle._reset_for_tests()
++    b, log, threads = DiffusionBackend(), [], []
++    first, second = threading.Event(), threading.Event()
++    with idle.idle_render() as stopped:
++        with b._generation_slot(threading.Event()):
++            assert not account_access.foreign_slot_holders("diffusion", "someone")
++            assert b.cancel_generate() is False  # nothing of the user's runs
++            threads = [_slot_user(b, first, log, "first"), _slot_user(b, second, log, "second")]
++            assert stopped()
++            assert b.cancel_generate() is True
++            assert first.is_set() and not second.is_set()
++    for thread in threads:
++        thread.join(10)
++    assert log == [f"first: {DIFFUSION_CANCELLED_MSG}", "second"]
++    idle._reset_for_tests()
++
++
++def test_the_pass_runs_as_the_account_that_loaded(quick):
++    from utils.account_context import AccountContext, current_account_id, run_as
++
++    seen = []
++
++    class Backend(_Backend):
++        def after_load_pass(self, state):
++            seen.append(current_account_id())
++            return True
++
++    state = _State()
++    run_as(AccountContext("a2", "bob"), bg.after_load, Backend(), state).join(10)
++    assert seen == ["a2"]
++
++
++# ---- the image backend's side: what the pass does on a loaded model
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    from contextlib import contextmanager
++    from types import SimpleNamespace
++
++    import core.inference.diffusion as d
++
++    idle._reset_for_tests()
++    dit = Dit()
++    encoder = nn.Module()
++    encoder.layers = nn.ModuleList(nn.Identity() for _ in range(3))
++
++    class State(SimpleNamespace):  # a plain SimpleNamespace takes no weak reference
++        pass
++
++    state = State(
++        pipe = SimpleNamespace(transformer = dit, components = {"text_encoder": encoder}),
++        after_load = "warm",
++        generation_count = 0,
++    )
++    b = object.__new__(d.DiffusionBackend)
++    b._state = state
++    b._gen = None
++    b._generate_lock = threading.Lock()
++    b._loading = None
++    b._teardown_waiters = 0
++    b.log = []
++    x, t = _x()
++
++    @contextmanager
++    def slot(cancel, stance = None):
++        with b._generate_lock:
++            yield
++
++    def generate(**kw):
++        b.log.append(kw)
++        for layer in b._state.pipe.components["text_encoder"].layers:
++            b.log.append("layer")
++            layer(x)
++        assert idle.racing() and idle.may_compile()
++        b._gen = d._GenState(total_steps = kw["steps"], quiet = idle.may_compile())
++        assert b.generate_progress()["active"] is False
++        with torch.no_grad():
++            for step in range(kw["steps"]):
++                b.log.append(step)
++                dit(
++                    x, t if step else t[0]
++                )  # the first step has another layout, as a prefix cache's write has
++                idle.step_ended()
++
++    monkeypatch.setattr(b, "_generation_slot", slot, raising = False)
++    monkeypatch.setattr(b, "generate", generate, raising = False)
++    monkeypatch.setattr(b, "_idle_race_defaults", lambda st: (25, 1.0), raising = False)
++    yield SimpleNamespace(b = b, state = state, dit = dit, x = x, t = t)
++    idle._reset_for_tests()
++
++
++@pytest.fixture(params = ["compile", "warm"])
++def passing(request, monkeypatch):
++    """A real render slot and pass thread around a small denoiser, held inside the pass's render until ``go``.
++    The backend's ``_state`` is the only thing that keeps the model."""
++    from types import SimpleNamespace
++
++    import core.inference.diffusion as d
++
++    idle._reset_for_tests()
++    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.05)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.02)
++    monkeypatch.setattr(d.int8_defer, "pending", lambda: False)
++    monkeypatch.setattr(d.diffusion_gc_settle, "work_in_flight", lambda: 0)
++
++    class State(SimpleNamespace):  # a plain SimpleNamespace takes no weak reference
++        pass
++
++    b, inside, go = d.DiffusionBackend(), threading.Event(), threading.Event()
++    dit = Dit()
++    if request.param == "compile":
++        for block in dit.blocks:
++            block.compile(backend = "eager", dynamic = False)
++    b._state = State(
++        pipe = SimpleNamespace(transformer = dit, components = {}),
++        after_load = request.param,
++        generation_count = 0,
++    )
++
++    def generate(**kw):
++        cancel = threading.Event()
++        with b._generation_slot(cancel), torch.no_grad():
++            model = b._state.pipe.transformer
++            x, t = _x()
++            for step in range(kw["steps"]):
++                model(x, t if step else t[0])
++                inside.set()
++                go.wait(10)
++                if cancel.is_set():
++                    raise RuntimeError(d.DIFFUSION_CANCELLED_MSG)
++                idle.step_ended()
++
++    monkeypatch.setattr(b, "generate", generate)
++    monkeypatch.setattr(b, "_idle_race_defaults", lambda st: (25, 1.0))
++    dit = block = None
++    thread = bg.after_load(b, b._state)
++    assert inside.wait(10)
++    yield SimpleNamespace(b = b, go = go, thread = thread)
++    go.set()
++    b._state = None
++    thread.join(10)
++    idle._reset_for_tests()
++
++
++def test_stop_ends_the_users_image_that_waits_for_the_real_pass(passing):
++    from core.inference.diffusion import DIFFUSION_CANCELLED_MSG
++
++    b, log, mine = passing.b, [], threading.Event()
++    user = _slot_user(b, mine, log, "mine")
++    assert b._active_generate_cancel is not mine and not log  # still behind the pass
++    assert b.cancel_generate() is True
++    passing.go.set()
++    user.join(10)
++    assert log == [f"mine: {DIFFUSION_CANCELLED_MSG}"]
++
++
++def test_a_teardown_during_the_pass_frees_the_model(passing):
++    import gc
++    import weakref
++
++    b = passing.b
++    gone = [weakref.ref(b._state), weakref.ref(b._state.pipe.transformer.blocks[0])]
++    threading.Timer(0.2, passing.go.set).start()
++    with b._model_transition_slot():  # what an unload and another load go through
++        b._state = None
++        gc.collect()
++        assert [ref() is None for ref in gone] == [True, True]
++
++
++def test_a_teardown_stops_a_render_that_the_pass_starts_after_it_took_the_slot(monkeypatch):
++    """Between two of its renders the pass has nothing to stop; the next one then waited for the teardown's slot,
++    and the teardown for the pass."""
++    from core.inference.diffusion import DiffusionBackend
++
++    idle._reset_for_tests()
++    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.0)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.01)
++    b, between, ended = DiffusionBackend(), threading.Event(), []
++
++    class Pass(_Backend):
++        def after_load_pass(self, state):
++            between.set()
++            while not b._transition_owns_slot:
++                time.sleep(0.01)
++            time.sleep(0.05)  # the teardown has made its first stop
++            with idle.idle_render() as stopped:
++                try:
++                    if stopped is not None:
++                        with b._generation_slot(threading.Event()):
++                            pass
++                finally:
++                    ended.append(stopped is not None)
++            return True
++
++    state = _State()
++    thread = bg.after_load(Pass(), state)
++    assert between.wait(10)
++    t0 = time.monotonic()
++    with b._model_transition_slot():
++        took = time.monotonic() - t0
++        assert ended == [True]
++    thread.join(10)
++    idle._reset_for_tests()
++    assert took < 5
++
++
++def test_one_step_warms_a_model_that_does_not_compile(engine):
++    b, state = engine.b, engine.state
++    assert b.after_load_ready(state) is True
++    assert b.after_load_pass(state) is True
++    assert [e for e in b.log if e != "layer" and not isinstance(e, dict)] == [0]
++    assert engine.dit.ran == 4 and state.generation_count == 0
++    assert all(not m._forward_pre_hooks for m in engine.dit.blocks)
++
++
++def test_a_request_stops_the_pass_between_two_blocks(engine):
++    b, state = engine.b, engine.state
++
++    def request(*_a):
++        thread = threading.Thread(target = idle.activity)
++        thread.start()
++        thread.join()
++
++    handle = engine.dit.blocks[2].register_forward_pre_hook(request, prepend = True)
++    assert b.after_load_pass(state) is False
++    handle.remove()
++    assert engine.dit.ran == 2
++    assert b.after_load_pass(state) is True  # a later idle spell
++
++
++def test_the_request_that_stops_the_pass_renders_undisturbed(engine, monkeypatch):
++    """Its render may begin before the stopped pass has cleaned up: no hook, flag or release of the pass may reach it."""
++    import core.inference.diffusion as d
++
++    b, state = engine.b, engine.state
++    released, done, seen = [], [], []
++    monkeypatch.setattr(d, "_release_prefix_kv", lambda pipe: released.append(pipe))
++
++    def user():
++        idle.activity()
++        b._gen = d._GenState(total_steps = 8)
++        seen.append(b.generate_progress()["active"])
++        with torch.no_grad():
++            done.append(engine.dit(engine.x, engine.t))
++
++    def request(*_a):
++        handle.remove()
++        thread = threading.Thread(target = user)
++        thread.start()
++        thread.join()
++
++    handle = engine.dit.blocks[2].register_forward_pre_hook(request, prepend = True)
++    assert b.after_load_pass(state) is False
++    assert len(done) == 1 and seen == [True]
++    assert not released  # only inside the render, under its lock
++
++
++def test_a_request_stops_the_pass_inside_the_prompt_encode(engine):
++    b, state = engine.b, engine.state
++    layers = state.pipe.components["text_encoder"].layers
++
++    def request(*_a):
++        thread = threading.Thread(target = idle.activity)
++        thread.start()
++        thread.join()
++
++    handle = layers[0].register_forward_hook(request)
++    assert b.after_load_pass(state) is False
++    handle.remove()
++    assert b.log.count("layer") == 2 and engine.dit.ran == 0
++    assert all(not m._forward_pre_hooks for m in layers)
++
++
++def test_a_compile_in_the_pass_itself_sees_no_hook(engine, compiles):
++    """A hook on a block that compiles with ``Module.compile`` becomes part of its graph: the user's image would
++    compile everything again."""
++    b, state = engine.b, engine.state
++    state.after_load = "compile"
++    count, backend = compiles
++    for block in engine.dit.blocks:
++        block.compile(backend = backend, dynamic = False)
++    assert b.after_load_pass(state) is True
++    assert [e for e in b.log if e != "layer" and not isinstance(e, dict)] == [0, 1]  # two steps
++    done = len(count)
++    assert done
++    with torch.no_grad():
++        engine.dit(engine.x, engine.t[0])
++        engine.dit(engine.x, engine.t)
++    assert len(count) == done
++
++
++def test_a_request_stops_a_compiling_pass_between_two_blocks_and_keeps_what_it_compiled(
++    engine, compiles
++):
++    b, state = engine.b, engine.state
++    state.after_load = "compile"
++    count, backend = compiles
++
++    def request_while_compiling(gm, example):
++        if not count:
++            thread = threading.Thread(target = idle.activity)
++            thread.start()
++            thread.join()
++        return backend(gm, example)
++
++    blocks = engine.dit.blocks
++    for block in blocks:
++        block.compile(backend = request_while_compiling, dynamic = False)
++    calls = [m._compiled_call_impl for m in blocks]
++    assert b.after_load_pass(state) is False
++    assert len(count) == 1 and b.log[-1] == 0  # the second block of the first step never ran
++    assert [m._compiled_call_impl for m in blocks] == calls
++    assert all(not m._forward_pre_hooks for m in blocks)
++    with torch.no_grad():
++        blocks[0](engine.x, engine.t[0])
++    assert len(count) == 1
++    assert b.after_load_pass(state) is True  # a later idle spell does the rest
++
++
++@pytest.mark.parametrize("after_load", ["compile", "warm"])
++def test_the_pass_renders_with_the_adapters_baked_in_at_load(engine, after_load):
++    """Without them Studio switches the baked layers off, and the first image with its LoRA compiles again."""
++    import core.inference.diffusion as d
++
++    b, state = engine.b, engine.state
++    state.after_load = after_load
++    state.pipe._unsloth_loras_baked = True
++    d._record_baked_lora_specs(state.pipe, [("someone/style", 0.8)])
++    assert b.after_load_pass(state) is True
++    assert [e["loras"] for e in b.log if isinstance(e, dict)] == [[("someone/style", 0.8)]]
++
++
++@pytest.mark.parametrize("after_load", ["compile", "warm"])
++def test_a_baked_adapter_whose_file_is_gone_only_ends_the_pass(
++    engine, after_load, monkeypatch, caplog
++):
++    """The user sees no error, nothing of the pass stays behind, and the first image does the work as before."""
++    b, state = engine.b, engine.state
++    state.after_load = after_load
++
++    def gone(**_kwargs):
++        raise FileNotFoundError("someone/style is not on disk")
++
++    monkeypatch.setattr(b, "generate", gone)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_POLL_S", 0.01)
++    monkeypatch.setattr(bg, "_AFTER_LOAD_IDLE_S", 0.0)
++    thread = bg.after_load(b, state, logging.getLogger(__name__))
++    thread.join(30)
++    assert not thread.is_alive()
++    warned = [r for r in caplog.records if "the pass after the load stopped" in r.getMessage()]
++    assert (
++        len(warned) == 1 and "someone/style is not on disk" in warned[0].getMessage()
++    )  # not retried
++    assert not b._generate_lock.locked() and not idle.racing()
++    assert b.generate_progress()["active"] is False
++    assert all(not m._forward_pre_hooks for m in engine.dit.blocks)
++    assert not engine.dit._forward_pre_hooks
++
++
++def test_a_wrapped_compiled_call_never_stops_a_later_image():
++    """Someone who wraps the compiled call during the pass keeps the pass's wrapper inside: it must be inert then."""
++    from core.inference import diffusion_bg_compile as bg
++
++    module, calls, halts = torch.nn.Identity(), [], []
++    module._compiled_call_impl = lambda x: calls.append(x)
++    restore = bg.stop_between([module], lambda *a: halts.append(1))
++    during = module._compiled_call_impl
++    module._compiled_call_impl = lambda x: during(x)
++    module(1)
++    restore()
++    module(2)
++    assert calls == [1, 2] and halts == [1]
++
++
++def test_it_waits_for_renders_loads_and_kernel_checks(engine, monkeypatch):
++    import core.inference.diffusion as d
++
++    b, state = engine.b, engine.state
++    with b._generate_lock:
++        assert b.after_load_ready(state) is False
++    monkeypatch.setattr(d.int8_defer, "held", lambda *a: True)
++    assert b.after_load_ready(state) is False
++    b._state = None
++    assert b.after_load_ready(state) is None
++
++
++def test_a_users_image_makes_the_pass_needless(engine):
++    engine.state.generation_count = 1
++    assert engine.b.after_load_ready(engine.state) is None
++
++
++@pytest.mark.parametrize(
++    "arch, engaged, facts, mode",
++    [
++        ("gfx1151", "int8", {}, "compile"),
++        ("gfx1201", "int8", {}, None),  # not measured there
++        ("gfx1151", None, {}, None),  # bf16 compiles from its third image
++        ("gfx1151", "int8", {"compiled": False}, None),
++        ("gfx1151", "int8", {"resident": False}, None),
++        ("gfx1151", "int8", {"background": True}, None),
++    ],
++)
++def test_strix_halo_int8_compiles_after_the_load(monkeypatch, arch, engaged, facts, mode):
++    from types import SimpleNamespace
++
++    from core.inference import diffusion as d
++    from core.inference import diffusion_transformer_quant as tq
++    from core.inference import rocm_bf16
++
++    monkeypatch.setattr(tq, "_rocm_cuda", lambda target: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda t, i = None: arch)
++    target = SimpleNamespace(device = "cuda", ordinal = 0)
++    facts = {"compiled": True, "resident": True, "background": False, **facts}
++    asked = (target, engaged)
++    assert d._after_load_mode(*asked, **facts) == mode
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_BG_COMPILE", "0")
++    assert d._after_load_mode(*asked, **facts) is None
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_BG_COMPILE")
++    monkeypatch.setattr(tq, "_rocm_cuda", lambda target: False)
++    assert d._after_load_mode(*asked, **facts) is None
+diff --git a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+index 42ff2219ad..482d172c16 100644
+--- a/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
++++ b/studio/backend/tests/test_diffusion_flux3_rdna_shared_quant.py
+@@ -198,10 +198,17 @@ def _target(device = "cuda", dtype = None):
+ 
+ @pytest.mark.parametrize(
+     "arch, engaged",
+-    [("gfx1151", True), ("gfx1100", False), ("gfx1101", False), ("gfx1201", False), ("", False)],
++    [
++        ("gfx1151", True),
++        ("gfx1100", False),
++        ("gfx1101", False),
++        ("gfx1201", False),
++        ("gfx1200", True),
++        ("", False),
++    ],
+ )
+ def test_explicit_w8a8_runs_on_the_measured_archs_only(rocm, monkeypatch, arch, engaged):
+-    # The RDNA W8A8 kernels accept every gfx11xx / gfx12xx card; the explicit W8A8 rows were measured on gfx1151 only.
++    # The RDNA W8A8 kernels accept every gfx11xx / gfx12xx card; the explicit W8A8 rows only on measured ones.
+     asked: list = []
+ 
+     def gfx_arch(_torch, ordinal):
+@@ -232,7 +239,7 @@ def test_explicit_w8a8_ships_for_the_measured_families_only():
+         "krea-2",
+         "z-image",
+     }
+-    # Klein's AUTO row is gfx1151 only (test_diffusion_rdna_auto_w8a8_gfx1151.py)
++    # Klein's AUTO row is for measured archs only (test_diffusion_rdna_auto_w8a8_gfx1151.py)
+     assert "flux.3-klein" in tq.RDNA_AUTO_W8A8_MEASURED_ARCH_ONLY
+     assert "flux.3-klein-base" not in tq._FAMILY_RDNA_AUTO_W8A8
+     assert "ltx-2.5" not in tq._FAMILY_RDNA_AUTO_W8A8
+diff --git a/studio/backend/tests/test_diffusion_rdna_auto_w8a8_gfx1151.py b/studio/backend/tests/test_diffusion_rdna_auto_w8a8_gfx1151.py
+index 5d47b9828f..d59be78072 100644
+--- a/studio/backend/tests/test_diffusion_rdna_auto_w8a8_gfx1151.py
++++ b/studio/backend/tests/test_diffusion_rdna_auto_w8a8_gfx1151.py
+@@ -1,11 +1,11 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""AUTO picks the int8 W8A8 transformer for FLUX.3 Klein and Z-Image on gfx1151 only (rdna_auto_w8a8); Krea-2's row
+-also needs the resident build cache (test_diffusion_rdna_auto_w8a8_krea2_cached.py).
++"""AUTO picks the int8 W8A8 transformer for FLUX.3 Klein (also gfx1200) and Z-Image on gfx1151 (rdna_auto_w8a8); Krea-2's
++row also needs the resident build cache (test_diffusion_rdna_auto_w8a8_krea2_cached.py).
+ 
+ AMD CI measured the explicit int8 W8A8 build faster than AUTO's bf16 transformer on gfx1151 Linux and Windows for both
+-families. Every other arch, every other family and every non-ROCm host must resolve exactly as before. CPU only:
++families; FLUX.3 Klein also takes it on the RX 9060 XT. Every other arch, every other family and every non-ROCm host must resolve exactly as before. CPU only:
+ ROCm, the card's gfx arch and the kernel readiness are monkeypatched."""
+ 
+ from __future__ import annotations
+@@ -74,7 +74,13 @@ def test_family_names_are_normalised(monkeypatch, family):
+ @pytest.mark.parametrize("family", NEW)
+ def test_other_rocm_archs_keep_bf16_for_the_new_rows(monkeypatch, arch, family):
+     _rocm(monkeypatch, arch = arch)
+-    assert tq.rdna_auto_w8a8_reason(_target(), family) is None
++    # FLUX.3 Klein takes it on the RX 9060 XT too, on the compiled tier.
++    takes = family == "flux.3-klein" and arch == "gfx1200"
++    assert (tq.rdna_auto_w8a8_reason(_target(), family) is not None) is takes
++    assert (tq.rdna_explicit_w8a8_reason(_target(), family) is not None) is takes
++    monkeypatch.setattr(tq, "_rdna_triton_w8a8_ready", lambda _t: True)
++    monkeypatch.setattr(tq._sys, "platform", "win32")
++    assert tq.rdna_eager_w8a8_reason(_target(), family) is None
+ 
+ 
+ def test_unreadable_arch_keeps_bf16(monkeypatch):
+diff --git a/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+index ac6875d97e..02c1581a19 100644
+--- a/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
++++ b/studio/backend/tests/test_diffusion_rocm_auto_qwen21_seed.py
+@@ -96,7 +96,7 @@ def test_rocm_auto_route_admits_qwen21_and_turbo_on_gfx1151_with_kill_switch(mon
+ 
+ 
+ @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+-def test_rocm_discrete_rdna_seeds_qwen21_and_turbo_only_with_kill_switch(monkeypatch, arch):
++def test_rocm_discrete_rdna_seeds_the_measured_families_with_kill_switch(monkeypatch, arch):
+     _setup_rocm(monkeypatch, arch = arch)
+     args = dict(kind = "pipeline", speed_mode = None, memory_mode = None, cpu_offload = False)
+ 
+@@ -116,7 +116,10 @@ def test_rocm_discrete_rdna_seeds_qwen21_and_turbo_only_with_kill_switch(monkeyp
+         assert D._rdna_auto_w8a8_after_failed_seed(fam, GPU_BF16, tq.TQ_AUTO, **args) is not None
+ 
+     assert RH.ROCM_IMAGE_HOSTED_INT8_ARCHS == frozenset({"gfx1151"})
+-    for other in (FLUX3, ZIMAGE, QWEN):
++    klein = detect_family(FLUX3[0], override = FLUX3[1])
++    took = D._rocm_hosted_int8_route_reason(klein, GPU_BF16, None, **args) is not None
++    assert took is (arch == "gfx1200")
++    for other in (ZIMAGE, QWEN):
+         other_fam = detect_family(other[0], override = other[1])
+         assert D._rocm_hosted_int8_route_reason(other_fam, GPU_BF16, None, **args) is None
+         assert D._rocm_hosted_int8_route_reason(other_fam, GPU_BF16, "int8", **args) is None
+diff --git a/studio/backend/tests/test_diffusion_rocm_hosted_int8.py b/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
+index b75045bc60..a076f99792 100644
+--- a/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
++++ b/studio/backend/tests/test_diffusion_rocm_hosted_int8.py
+@@ -157,7 +157,7 @@ def test_rocm_without_the_compiled_rdna_tier_is_untouched(monkeypatch, ready, pr
+     [
+         (FLUX3, "gfx1151", True),
+         (FLUX3, "gfx1100", False),
+-        (FLUX3, "gfx1200", False),
++        (FLUX3, "gfx1200", True),
+         (FLUX3, "gfx1201", False),
+         (FLUX3, "gfx1101", False),
+         (FLUX3, "", False),
+@@ -167,6 +167,8 @@ def test_rocm_without_the_compiled_rdna_tier_is_untouched(monkeypatch, ready, pr
+         (QWEN21, "gfx1201", True),
+         (QWEN21, "gfx1101", False),
+         (QWEN21, "", False),
++        (ZIMAGE, "gfx1151", True),
++        (ZIMAGE, "gfx1201", False),
+     ],
+ )
+ def test_only_measured_archs_read_the_hosted_file(monkeypatch, pair, arch, engaged):
+@@ -358,8 +360,10 @@ def test_planner_seeds_auto_where_auto_picks_w8a8_on_gfx1151(planner_host):
+     assert planner.calls == ["int8"]
+ 
+ 
+-@pytest.mark.parametrize("arch", ["gfx1100", "gfx1201"])
+-def test_planner_keeps_auto_off_the_hosted_file_off_gfx1151(planner_host, monkeypatch, arch):
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1101"])
++def test_planner_keeps_auto_off_the_hosted_file_on_unmeasured_archs(
++    planner_host, monkeypatch, arch
++):
+     _host(monkeypatch, rocm = True, arch = arch)
+     planner = _Planner(types.SimpleNamespace(offload_policy = OFFLOAD_NONE))
+     assert _seed(planner, raw = None) is None
+diff --git a/studio/backend/tests/test_diffusion_rocm_third_image.py b/studio/backend/tests/test_diffusion_rocm_third_image.py
+new file mode 100644
+index 0000000000..a6a9096397
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rocm_third_image.py
+@@ -0,0 +1,320 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Radeon load compiles between two images, not inside its third one. Drives ``DiffusionBackend.generate`` on CPU
++with a real module, a real ``torch.compile`` and a card that only says it is a Radeon."""
++
++from __future__ import annotations
++
++import ast
++import gc
++import threading
++import time
++import types
++import weakref
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion as dmod  # noqa: E402
++from core.inference import diffusion_autoopt as autoopt  # noqa: E402
++from core.inference import diffusion_bg_compile as bg  # noqa: E402
++from core.inference import diffusion_rocm_compile as rc  # noqa: E402
++from core.inference import diffusion_speed as ds  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++RENDER = "MainThread"
++COMPILE = "unsloth-diffusion-bg-compile"
++PROBE = "unsloth-rocm-compile-probe"
++
++
++class _Block(torch.nn.Module):
++    def __init__(self) -> None:
++        super().__init__()
++        self.lin = torch.nn.Linear(8, 8)
++
++    def forward(self, x):
++        return x + torch.tanh(self.lin(x))
++
++
++class _Net(torch.nn.Module):
++    _repeated_blocks = ["_Block"]
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.transformer_blocks = torch.nn.ModuleList([_Block(), _Block()])
++
++    def forward(self, x):
++        for block in self.transformer_blocks:
++            x = block(x)
++        return x
++
++
++class _Pipe:
++    def __init__(self, log: list) -> None:
++        self.transformer = _Net().eval()
++        self.components = {"transformer": self.transformer}
++        self.log = log
++        self.latents = torch.linspace(-1, 1, 32).reshape(1, 4, 8)
++        self.outputs: list = []
++
++    def __call__(
++        self,
++        *,
++        prompt = None,
++        num_inference_steps = 2,
++        **kwargs,
++    ):
++        self.log.append(("render", threading.current_thread().name, bg.eager_forced()))
++        x = self.latents.clone()  # made inside the render, as a pipeline makes its latents
++        with torch.no_grad():
++            for _ in range(int(num_inference_steps)):
++                x = self.transformer(x)
++        self.outputs.append(x.clone())
++        return types.SimpleNamespace(images = [object()])
++
++
++def _engine(
++    monkeypatch,
++    backend_name = "rocm",
++    *,
++    slow_compile = 0.0,
++):
++    """An engine whose loaded model defers its compile to the third image, on a card of ``backend_name``."""
++    log: list = []
++    for name in (bg._ENV, bg.IDLE_ENV, rc.ENV, "UNSLOTH_DIFFUSION_ROCM_BG_COMPILE"):
++        monkeypatch.delenv(name, raising = False)
++    target = types.SimpleNamespace(
++        device = "cuda", backend = backend_name, dtype = torch.bfloat16, ordinal = 0, torch_device = "cuda:0"
++    )
++    rc._reset_for_tests()
++    monkeypatch.setattr(rc, "_IDLE_S", 0.05, raising = False)
++    monkeypatch.setattr(rc, "_slot", lambda torch, index: None)
++    monkeypatch.setattr("core.inference.rocm_bf16.is_rocm_torch", lambda torch: True)
++
++    def probe(torch, index):
++        log.append(("probe", threading.current_thread().name, index))
++        return True, "ok"
++
++    monkeypatch.setattr(rc, "_probe", probe)
++
++    def compiler(gm, inputs):
++        log.append(("compile", threading.current_thread().name, None))
++        time.sleep(slow_compile)
++
++        def run(*args):
++            log.append(("compiled", threading.current_thread().name, None))
++            return gm(*args)
++
++        return run
++
++    def speed_layer(pipe, target, **kwargs):
++        # compile_eligible's question, then the regional compile
++        if not ds.rocm_compile_probe_passes(target):
++            return {}
++        for block in pipe.transformer.transformer_blocks:
++            block.compile(backend = compiler)
++            inner = block._compiled_call_impl
++            block._compiled_call_impl = lambda *a, _b = block, _i = inner, **k: (
++                _b._call_impl(*a, **k) if bg.eager_forced() else _i(*a, **k)
++            )
++        return {"compiled": True}
++
++    monkeypatch.setattr(autoopt, "install_patches", lambda *a, **k: None)
++    monkeypatch.setattr(autoopt, "run_speed_layer", speed_layer)
++    monkeypatch.setattr(dmod, "apply_attention_backend", lambda *a, **k: None)
++    monkeypatch.setattr(dmod, "_compile_cache_wanted", lambda *a, **k: False)
++    monkeypatch.setattr(dmod, "_deferred_profile_headroom_short", lambda state: None)
++    monkeypatch.setattr(dmod.DiffusionBackend, "_state_device_target", lambda self, state: target)
++    monkeypatch.setattr(bg, "start_deferred_prewarm", lambda logger = None: False)
++
++    engine = dmod.DiffusionBackend()
++    family = detect_family("Tongyi-MAI/Z-Image-Turbo")
++    engine._state = dmod._LoadState(
++        _Pipe(log), family, "r", "b", "cpu", "bfloat16", False, kind = "pipeline", speed_deferred = True
++    )
++    return engine, log
++
++
++def _render(engine) -> list:
++    engine.generate(prompt = "a red fox", steps = 2, seed = 1)
++    return engine._state.pipe.outputs[-1]
++
++
++def _wait(check, seconds = 20.0) -> bool:
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        if check():
++            return True
++        time.sleep(0.02)
++    return False
++
++
++def _threads(log, what) -> set:
++    return {name for kind, name, _ in log if kind == what}
++
++
++def test_the_third_image_neither_checks_nor_compiles(monkeypatch):
++    engine, log = _engine(monkeypatch)
++    first = _render(engine)
++    _wait(lambda: _threads(log, "probe"), 3.0)  # the user looks at the first image
++    _render(engine)
++    before = len(log)
++    third = _render(engine)
++    in_third = [row for row in log[before:] if row[1] == RENDER]
++    assert in_third == [("render", RENDER, True)]  # eager: nothing was compiled or checked in it
++    assert _threads(log, "probe") == {PROBE}
++    bg_job = engine._state.bg_compile
++    assert bg_job is not None and _wait(lambda: bg_job.state == "done")
++    assert _threads(log, "compile") == {COMPILE}
++    before = len(log)
++    fourth = _render(engine)
++    assert ("compiled", RENDER, None) in log[before:]
++    assert not [row for row in log[before:] if row[0] in ("compile", "probe")]
++    assert torch.equal(first, third) and torch.equal(first, fourth)
++
++
++def test_a_render_that_meets_the_compile_waits_for_it(monkeypatch):
++    # Back-to-back requests: the fourth image is compiled, and nothing renders beside the compile.
++    engine, log = _engine(monkeypatch, slow_compile = 0.3)
++    for _ in range(4):
++        _render(engine)
++    assert engine._state.bg_compile.state == "done"
++    assert _threads(log, "compile") == {COMPILE}
++    last_compile = max(i for i, row in enumerate(log) if row[0] == "compile")
++    renders = [i for i, row in enumerate(log) if row[0] == "render"]
++    assert renders[2] < min(i for i, row in enumerate(log) if row[0] == "compile")
++    assert renders[3] > last_compile
++    assert ("compiled", RENDER, None) in log[renders[3] :]
++
++
++def test_the_switch_restores_the_compile_inside_the_third_image(monkeypatch):
++    engine, log = _engine(monkeypatch)
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_ROCM_BG_COMPILE", "0")
++    for _ in range(3):
++        _render(engine)
++        time.sleep(0.2)
++    assert engine._state.bg_compile is None
++    assert _threads(log, "probe") == _threads(log, "compile") == {RENDER}
++
++
++def test_an_nvidia_load_keeps_its_pausable_compile_and_never_asks(monkeypatch):
++    engine, log = _engine(monkeypatch, "cuda")
++    for _ in range(3):
++        _render(engine)
++    job = engine._state.bg_compile
++    assert job is not None and getattr(job, "waits", False) is False and job.idle is True
++    assert _threads(log, "probe") == set()
++    engine._state.bg_compile.close()
++
++
++def test_an_offloaded_radeon_denoiser_still_compiles_inline(monkeypatch):
++    pipe = types.SimpleNamespace(transformer = _Net())
++    kwargs = dict(
++        speed_optims = ("compiled",),
++        default_tier = True,
++        quantized = False,
++        gguf = False,
++        step_cache = False,
++        device = "cuda",
++        backend = "rocm",
++    )
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_ROCM_BG_COMPILE", raising = False)
++    assert bg.select_module(pipe, denoiser_hooked = False, **kwargs) is pipe.transformer
++    assert bg.select_module(pipe, denoiser_hooked = True, **kwargs) is None
++
++
++def _ask(
++    lock,
++    wanted = lambda: True,
++    mark = lambda: 0,
++    busy = lambda: False,
++) -> bool:
++    return rc.probe_when_idle(0, lock = lock, busy = busy, wanted = wanted, mark = mark)
++
++
++def test_the_idle_check_waits_for_the_render_lock_and_ends_with_its_load(monkeypatch):
++    _engine_unused, log = _engine(monkeypatch)
++    lock = threading.Lock()
++    live = [True]
++    with lock:
++        assert _ask(lock, wanted = lambda: live[0]) is True
++        assert _ask(lock) is False  # one thread per card
++        time.sleep(0.3)
++        assert _threads(log, "probe") == set()
++        live[0] = False
++        thread = rc._IDLE_THREADS[0]
++        thread.join(5)
++        assert not thread.is_alive()
++    assert _ask(lock) is True
++    assert _wait(lambda: rc.rocm_block_compile_known(0) is True)
++    assert not lock.locked() or _wait(lambda: not lock.locked())
++    assert _ask(lock) is False  # known: nothing to run
++
++
++def test_an_out_of_memory_answer_leaves_the_check_to_the_third_image(monkeypatch):
++    _engine_unused, log = _engine(monkeypatch)
++    monkeypatch.setattr(
++        rc, "_probe", lambda torch, index: (False, "OutOfMemoryError: HIP out of memory")
++    )
++    lock = threading.Lock()
++    assert _ask(lock) is True
++    rc._IDLE_THREADS[0].join(10)
++    assert rc.rocm_block_compile_known(0) is None and not lock.locked()
++
++
++def test_an_unload_right_after_an_image_frees_the_model(monkeypatch):
++    # The idle check still sleeps then: a pipeline it held would keep its memory reserved past the unload.
++    engine, _log = _engine(monkeypatch)
++    monkeypatch.setattr(rc, "_IDLE_S", 1.5)
++    _render(engine)
++    thread = rc._IDLE_THREADS[0]
++    pipe = weakref.ref(engine._state.pipe)
++    engine.unload()
++    assert thread.is_alive()
++    gc.collect()
++    assert pipe() is None
++    thread.join(10)
++    assert not thread.is_alive()
++
++
++def test_every_place_that_arms_a_compile_makes_a_radeon_wait():
++    for name in ("diffusion.py", "video.py"):
++        tree = ast.parse((Path(dmod.__file__).parent / name).read_text(encoding = "utf-8"))
++        calls = [
++            node
++            for node in ast.walk(tree)
++            if isinstance(node, ast.Call) and ast.unparse(node.func) == "bg_compile.arm"
++        ]
++        assert calls and all("waits" in {k.arg for k in call.keywords} for call in calls)
++
++
++def test_stop_and_unload_during_the_compile_end_cleanly(monkeypatch):
++    engine, log = _engine(monkeypatch, slow_compile = 1.0)
++    for _ in range(3):
++        _render(engine)
++    job = engine._state.bg_compile
++    assert job.compiling()
++    renders = len(engine._state.pipe.outputs)
++    errors: list = []
++
++    def fourth() -> None:
++        try:
++            _render(engine)
++        except RuntimeError as exc:
++            errors.append(str(exc))
++
++    waiting = threading.Thread(target = fourth)
++    waiting.start()
++    assert _wait(lambda: engine._active_generate_cancel is not None)
++    engine.cancel_generate()
++    waiting.join(10)
++    assert errors == [dmod.DIFFUSION_CANCELLED_MSG]
++    assert job.compiling() and len(engine._state.pipe.outputs) == renders
++    pipe = weakref.ref(engine._state.pipe)
++    engine.unload()
++    assert not job._thread.is_alive() and engine._state is None
++    gc.collect()
++    assert pipe() is None
+diff --git a/studio/backend/tests/test_h3_image_hosted_fetch_overlap.py b/studio/backend/tests/test_h3_image_hosted_fetch_overlap.py
+index 2990d13ab1..76ed8dff23 100644
+--- a/studio/backend/tests/test_h3_image_hosted_fetch_overlap.py
++++ b/studio/backend/tests/test_h3_image_hosted_fetch_overlap.py
+@@ -675,7 +675,7 @@ def test_h3_image_stop_between_reference_pictures(monkeypatch, stop_enabled):
+             assert set(resized) == {10, 20, 30}
+ 
+ 
+-def test_h3_image_short_host_ram_defers_conditioner_download_outside_lock(
++def test_h3_image_short_host_ram_downloads_the_conditioner_in_the_load(
+     monkeypatch, tmp_path, tiny_assets
+ ):
+     for env in (
+@@ -722,15 +722,16 @@ def test_h3_image_short_host_ram_defers_conditioner_download_outside_lock(
+     try:
+         names = [name for _r, name, _locked, _has_cancel in downloaded]
+         assert HOSTED_INT8 in names and VAE_WEIGHTS in names
+-        assert TE_INT8_FILE not in names
+-        assert h3i.H3_IMAGE_TE_CONFIG_FILE not in names
+-        assert not any(name.startswith("text_encoder/") for name in names)
++        assert TE_INT8_FILE in names and h3i.H3_IMAGE_TE_CONFIG_FILE in names
+         for _repo, name, locked, has_cancel in downloaded:
+-            if name in (HOSTED_INT8, VAE_WEIGHTS):
++            if name in (HOSTED_INT8, VAE_WEIGHTS, TE_INT8_FILE):
+                 assert not locked and has_cancel
+-        assert planned_during_dit and TE_INT8_REPO not in planned_during_dit[0]
++        assert planned_during_dit and TE_INT8_REPO in planned_during_dit[0]  # in the progress bar
+         pipe = backend._state.pipe
+         assert pipe.text_encoder is None and pipe._unsloth_h3_te_loader is not None
++        downloaded.clear()
++        encoder = pipe._unsloth_h3_te_loader()  # what the first image does
++        assert encoder is not None and not downloaded
+     finally:
+         backend.unload()
+ 
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+index 728b285287..3a36ec7c45 100644
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -754,14 +754,50 @@ def _gfx1151_video_load(monkeypatch, times):
+     monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
+     policy = I8.Int8Policy()
+ 
+-    def install():
++    def install(**kw):
+         return A.install_gfx1151_video_auto(
+-            model, device, torch.bfloat16, policy, logging.getLogger(__name__)
++            model, device, torch.bfloat16, policy, logging.getLogger(__name__), **kw
+         )
+ 
+     return model, install, saved, raced
+ 
+ 
++def test_rdna4_video_takes_int8_over_a_streamed_denoiser(monkeypatch):
++    """R9700: the torchao int8 denoiser streams block by block there, so neither residency nor the RDNA
++    W8A8 projections are asked for; the race and its rollback are gfx1151's."""
++    import sys
++
++    from core.inference import diffusion_int8_gemm as gemm
++
++    times = {"native": 100.0, "int8": 60.0}
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: "gfx1201")
++    monkeypatch.setattr(gemm, "rdna_native_rotated", lambda _: False)
++    monkeypatch.setenv(A.RDNA4_VIDEO_RACE_ENV, "0")
++    assert install(resident = False) == 0 and not raced  # kill switch
++    monkeypatch.delenv(A.RDNA4_VIDEO_RACE_ENV)
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setenv(A.GFX1151_WIN_RACE_ENV, "1")
++    assert install(resident = False) == 0 and not raced  # Linux only
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert install(resident = False) == 50 and len(raced) == 1
++    assert all(m.processor._unsloth_gfx1151_video for m in saved)
++    for m, proc in saved.items():
++        m.set_processor(proc)
++    A._GFX1151_VIDEO_RACES.clear()
++    times["int8"] = 90.0
++    assert install(resident = False) == 0  # a lost race keeps the stock processors
++    assert all(m.processor is old for m, old in saved.items())
++
++
++@pytest.mark.parametrize("arch", ["gfx1151", "gfx1100", "gfx1200"])
++def test_other_rocm_cards_keep_16_bit_attention_over_a_streamed_denoiser(monkeypatch, arch):
++    model, install, saved, raced = _gfx1151_video_load(monkeypatch, {"native": 100.0, "int8": 60.0})
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: arch)
++    assert install(resident = False) == 0 and not raced
++    assert install() == (50 if arch == "gfx1151" else 0)
++
++
+ def test_gfx1151_video_race_reruns_when_the_kernel_layout_changes(monkeypatch):
+     times = {"native": 100.0, "int8": 80.0}
+     model, install, saved, raced = _gfx1151_video_load(monkeypatch, times)
+diff --git a/studio/backend/tests/test_video_hosted_int8_fit.py b/studio/backend/tests/test_video_hosted_int8_fit.py
+index 0cde91a5b8..c701ad69c5 100644
+--- a/studio/backend/tests/test_video_hosted_int8_fit.py
++++ b/studio/backend/tests/test_video_hosted_int8_fit.py
+@@ -231,7 +231,9 @@ def test_convrot_off_takes_the_hosted_int8_read_off_rocm(monkeypatch):
+     """UNSLOTH_DIFFUSION_INT8_CONVROT=0 resolves the unrotated hosted file: neither the native read nor its torchao-free
+     commit applies, so the load keeps the dense shards and the runtime build, as before the hosted route."""
+     _host(monkeypatch, rocm = True)
+-    monkeypatch.setattr(tq, "_rdna_explicit_w8a8_arch_measured", lambda target: True, raising = False)
++    monkeypatch.setattr(
++        tq, "_rdna_explicit_w8a8_arch_measured", lambda target, family = None: True, raising = False
++    )
+     assert V._video_rocm_hosted_scheme(_fam(), "int8", GPU_BF16) == "int8"
+     assert V._video_native_hosted_reads_without_torchao(_fam(), "int8") is True
+     monkeypatch.setenv(tq.INT8_CONVROT_ENV, "0")
+diff --git a/studio/backend/tests/test_video_rocm_discrete_ltx25_hosted_int8.py b/studio/backend/tests/test_video_rocm_discrete_ltx25_hosted_int8.py
+new file mode 100644
+index 0000000000..4b61cb0326
+--- /dev/null
++++ b/studio/backend/tests/test_video_rocm_discrete_ltx25_hosted_int8.py
+@@ -0,0 +1,509 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Discrete RDNA3 / RDNA4 (gfx1100 / gfx1200 / gfx1201) and offloaded ROCm LTX-2.5 loads read the hosted
++LTX-2.5-INT8-ConvRot.safetensors DiT as native W8A8 Linears (act_int8=True, rot_group=256) under both AUTO (when the
++42 GB bf16 DiT offloads on 16-48 GB cards) and explicit int8, skipping the 42 GB dense shards and at-load weight-only
++build while keeping unified-memory / 64+ GB resident AUTO on bf16."""
++
++from __future__ import annotations
++
++import json
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++
++BACKEND = Path(__file__).resolve().parents[1]
++if str(BACKEND) not in sys.path:
++    sys.path.insert(0, str(BACKEND))
++
++from core.inference import diffusion_native_hosted as NH  # noqa: E402
++from core.inference import diffusion_prequant as PQ  # noqa: E402
++from core.inference import diffusion_transformer_quant as tq  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++from core.inference import video as V  # noqa: E402
++from core.inference.diffusion_device import DiffusionDeviceTarget  # noqa: E402
++from core.inference.diffusion_memory import (  # noqa: E402
++    DeviceMemory,
++    OFFLOAD_GROUP,
++    OFFLOAD_MODEL,
++    OFFLOAD_NONE,
++)
++from core.inference.diffusion_native_cache import native_spec  # noqa: E402
++from core.inference.diffusion_native_quant import (  # noqa: E402
++    apply_native_weight_quant,
++    is_native_linear,
++)
++from core.inference.video_families import detect_video_family  # noqa: E402
++
++LTX = ("Lightricks/LTX-2.5-Diffusers", "ltx-2.5")
++CONVROT = "LTX-2.5-INT8-ConvRot.safetensors"
++PLAIN = "LTX-2.5-INT8.safetensors"
++PICKLE = "LTX-2.5-INT8.pt"
++
++ENVS = (
++    "UNSLOTH_ROCM_VIDEO_HOSTED_INT8",
++    "UNSLOTH_ROCM_VIDEO_DISCRETE_W8A8",
++    "UNSLOTH_ROCM_VIDEO_OFFLOAD_HOSTED_AUTO",
++    "UNSLOTH_VIDEO_OFFLOAD_HOSTED_READ",
++    "UNSLOTH_VIDEO_HOSTED_INT8_FIT",
++    "UNSLOTH_VIDEO_NATIVE_HOSTED",
++    "UNSLOTH_NATIVE_INT8_ACT",
++    "UNSLOTH_NATIVE_INT8_ROT",
++    "UNSLOTH_DIFFUSION_INT8_CONVROT",
++)
++
++
++def _fam(pair = LTX):
++    fam = detect_video_family(pair[0], override = pair[1])
++    assert fam is not None
++    return fam
++
++
++def _rocm_target(ordinal: int = 0, unified: bool = False) -> DiffusionDeviceTarget:
++    return DiffusionDeviceTarget(
++        device = "cuda",
++        dtype = torch.bfloat16,
++        backend = "rocm",
++        vendor = "amd",
++        ordinal = ordinal,
++        supports_model_cpu_offload = not unified,
++        supports_default_torch_compile = True,
++        supports_pinned_transfer = not unified,
++    )
++
++
++def _setup_rocm(
++    monkeypatch,
++    *,
++    arch: str,
++    vram_gib: int,
++    unified: bool = False,
++):
++    for env in ENVS:
++        monkeypatch.delenv(env, raising = False)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: arch)
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda name: False)
++    monkeypatch.setattr(tq, "rocm_rdna_w8a8_ready", lambda ordinal = None: True)
++    monkeypatch.setattr(tq, "_rdna_compile_tier_proven", lambda target: True)
++    target = _rocm_target(unified = unified)
++    kind = "unified_memory" if unified else "discrete_vram"
++    mem = DeviceMemory(
++        "cuda",
++        "rocm",
++        kind,
++        free_mib = vram_gib * 1024 - 512,
++        total_mib = vram_gib * 1024,
++    )
++    monkeypatch.setattr(V, "resolve_diffusion_device_target", lambda **k: target)
++    monkeypatch.setattr(V, "settled_snapshot_device_memory", lambda _t: mem)
++    return target, mem
++
++
++@pytest.mark.parametrize(
++    "arch, vram_gib",
++    [
++        ("gfx1200", 16),  # RX 9060 XT / RX 9070 16 GB
++        ("gfx1100", 24),  # RX 7900 XTX 24 GB
++        ("gfx1201", 32),  # Radeon AI PRO R9700 32 GB
++        ("gfx1100", 48),  # Radeon PRO W7900 48 GB (bf16 offloads, hosted int8 stays resident)
++    ],
++)
++@pytest.mark.parametrize("requested", [None, "auto", "int8"])
++def test_discrete_rdna_planner_stages_hosted_convrot_under_auto_and_explicit_int8(
++    monkeypatch, arch, vram_gib, requested
++):
++    target, _ = _setup_rocm(monkeypatch, arch = arch, vram_gib = vram_gib)
++    backend = V.VideoBackend.__new__(V.VideoBackend)
++    backend._state = None
++    out: list = []
++    got = backend._video_planned_auto_denoiser_scheme(
++        _fam(),
++        base = LTX[0],
++        kind = "pipeline",
++        transformer_quant = requested,
++        speed_mode = None,
++        native_hosted = out,
++    )
++    assert got == V.DENOISER_SEED_DECLINED
++    assert out == ["int8"]
++    # Pricing uses the 25.11 GB hosted file rather than the 42.0 GB dense bf16 DiT.
++    assert V._video_hosted_read_dit_gb(
++        _fam(),
++        target = target,
++        transformer_quant = V.video_transformer_quant_request(requested, None),
++        kind = "pipeline",
++        native_hosted_planned = "int8",
++        source_dir = None,
++        offload_auto = True,
++    ) == pytest.approx(25.11)
++
++
++@pytest.mark.parametrize(
++    "arch, vram_gib, unified",
++    [
++        ("gfx1151", 96, True),  # Strix Halo Linux unified memory: bf16 stays resident
++        (
++            "gfx1151",
++            77,
++            True,
++        ),  # Strix Halo Windows unified memory: handled by unified guard / R10j, not offload
++        ("gfx1201", 64, False),  # 64 GB discrete card: bf16 DiT fits resident
++    ],
++)
++@pytest.mark.parametrize("requested", [None, "auto"])
++def test_resident_bf16_auto_stays_dense_on_unified_and_64gb_cards(
++    monkeypatch, arch, vram_gib, unified, requested
++):
++    _setup_rocm(monkeypatch, arch = arch, vram_gib = vram_gib, unified = unified)
++    backend = V.VideoBackend.__new__(V.VideoBackend)
++    backend._state = None
++    out: list = []
++    got = backend._video_planned_auto_denoiser_scheme(
++        _fam(),
++        base = LTX[0],
++        kind = "pipeline",
++        transformer_quant = requested,
++        speed_mode = None,
++        native_hosted = out,
++    )
++    assert (got, out) == (None, [])
++
++
++def test_speed_off_keeps_auto_dense_on_discrete_rdna(monkeypatch):
++    _setup_rocm(monkeypatch, arch = "gfx1201", vram_gib = 32)
++    backend = V.VideoBackend.__new__(V.VideoBackend)
++    backend._state = None
++    out: list = []
++    got = backend._video_planned_auto_denoiser_scheme(
++        _fam(),
++        base = LTX[0],
++        kind = "pipeline",
++        transformer_quant = None,
++        speed_mode = "off",
++        native_hosted = out,
++    )
++    assert (got, out) == (None, [])
++
++
++@pytest.mark.parametrize(
++    "arch, policy",
++    [
++        ("gfx1200", OFFLOAD_MODEL),
++        ("gfx1100", OFFLOAD_GROUP),
++        ("gfx1201", OFFLOAD_GROUP),
++        ("gfx1151", OFFLOAD_GROUP),
++    ],
++)
++@pytest.mark.parametrize("requested", ["auto", "int8"])
++def test_offloaded_native_cache_spec_matches_hosted_convrot_w8a8(
++    monkeypatch, arch, policy, requested
++):
++    from core.inference.diffusion_convrot import (
++        CONVROT_KIND,
++        ROTATION_FQNS_KEY,
++        ROTATION_GROUP_KEY,
++        ROTATION_KEY,
++    )
++
++    target, _ = _setup_rocm(monkeypatch, arch = arch, vram_gib = 32)
++    plan = types.SimpleNamespace(offload_policy = policy, stream_transformer = True)
++    spec = V._video_native_cache_spec(
++        _fam(),
++        target = target,
++        transformer_quant = requested,
++        plan = plan,
++        kind = "pipeline",
++        source_dir = None,
++    )
++    assert spec is not None
++    assert spec["scheme"] == "int8"
++    assert spec["act_int8"] is True
++    assert spec["rot_group"] == 256
++    meta = {
++        "scheme": "int8",
++        "quant_backend": "torchao",
++        "family": "ltx-2.5",
++        "component": "transformer",
++        "torch_dtype": "bfloat16",
++        ROTATION_KEY: CONVROT_KIND,
++        ROTATION_GROUP_KEY: 256,
++        ROTATION_FQNS_KEY: [],
++        "min_features": spec["min_features"],
++        "exclude_name_tokens": [t for t in spec["exclude_name_tokens"] if t != "lora_"],
++    }
++    assert NH.metadata_refusal(meta, spec, family = "ltx-2.5", component = "transformer") is None
++
++
++def test_48gb_replanned_resident_auto_gets_rocm_hosted_spec(monkeypatch):
++    target, _ = _setup_rocm(monkeypatch, arch = "gfx1100", vram_gib = 48)
++    resident_plan = types.SimpleNamespace(offload_policy = OFFLOAD_NONE)
++    spec = V._video_rocm_hosted_spec(
++        _fam(),
++        target = target,
++        transformer_quant = "auto",
++        plan = resident_plan,
++        kind = "pipeline",
++        source_dir = None,
++        offload_auto = True,
++    )
++    assert spec is not None
++    assert spec["scheme"] == "int8" and spec["act_int8"] is True and spec["rot_group"] == 256
++
++
++@pytest.mark.parametrize(
++    "env, keeps_explicit_on_gfx1151",
++    [
++        ("UNSLOTH_ROCM_VIDEO_DISCRETE_W8A8", True),
++        ("UNSLOTH_ROCM_VIDEO_OFFLOAD_HOSTED_AUTO", True),
++        ("UNSLOTH_VIDEO_OFFLOAD_HOSTED_READ", True),
++        ("UNSLOTH_ROCM_VIDEO_HOSTED_INT8", False),
++        ("UNSLOTH_NATIVE_INT8_ACT", False),
++    ],
++)
++def test_discrete_and_offload_auto_kill_switches(monkeypatch, env, keeps_explicit_on_gfx1151):
++    _setup_rocm(monkeypatch, arch = "gfx1201", vram_gib = 32)
++    monkeypatch.setenv(env, "0")
++    backend = V.VideoBackend.__new__(V.VideoBackend)
++    backend._state = None
++    out: list = []
++    got = backend._video_planned_auto_denoiser_scheme(
++        _fam(),
++        base = LTX[0],
++        kind = "pipeline",
++        transformer_quant = None,
++        speed_mode = None,
++        native_hosted = out,
++    )
++    assert (got, out) == (None, [])
++    _setup_rocm(monkeypatch, arch = "gfx1151", vram_gib = 96, unified = True)
++    monkeypatch.setenv(env, "0")
++    out_explicit: list = []
++    got_explicit = backend._video_planned_auto_denoiser_scheme(
++        _fam(),
++        base = LTX[0],
++        kind = "pipeline",
++        transformer_quant = "int8",
++        speed_mode = None,
++        native_hosted = out_explicit,
++    )
++    if keeps_explicit_on_gfx1151:
++        assert (got_explicit, out_explicit) == (V.DENOISER_SEED_DECLINED, ["int8"])
++    else:
++        assert (got_explicit, out_explicit) == (None, [])
++
++
++class _Sibling:
++    def __init__(self, name: str, size: int):
++        self.rfilename = name
++        self.size = size
++
++
++class _FakeHfApi:
++    def __init__(self, prequant_siblings: list[tuple[str, int]]):
++        self.token = None
++        self._prequant_siblings = prequant_siblings
++
++    def model_info(
++        self,
++        repo_id: str,
++        files_metadata: bool = True,
++    ):
++        base_siblings = [
++            _Sibling("model_index.json", 512),
++            _Sibling("transformer/config.json", 1024),
++            _Sibling(
++                "transformer/diffusion_pytorch_model-00001-of-00002.safetensors", 21_009_000_000
++            ),
++            _Sibling(
++                "transformer/diffusion_pytorch_model-00002-of-00002.safetensors", 21_009_000_000
++            ),
++            _Sibling("vae/config.json", 512),
++            _Sibling("vae/diffusion_pytorch_model.safetensors", 1_450_000_000),
++            _Sibling("connectors/config.json", 512),
++            _Sibling("connectors/diffusion_pytorch_model.safetensors", 6_340_000_000),
++        ]
++        if "ltx-2.5-fp8" in repo_id.lower():
++            prequant = [_Sibling(n, sz) for n, sz in self._prequant_siblings]
++            return types.SimpleNamespace(sha = "a" * 40, siblings = prequant + base_siblings)
++        return types.SimpleNamespace(sha = "b" * 40, siblings = base_siblings)
++
++
++def test_download_plan_on_windows_rocm_stubbed_torchao_drops_42gb_dense_shards_only_for_convrot(
++    monkeypatch, tmp_path
++):
++    """On Windows ROCm (torchao stubbed) + discrete RDNA4 (R9700 32 GB / RX 9060 XT 16 GB), download_plan under
++    default Auto stages LTX-2.5-INT8-ConvRot.safetensors (25.11 GB) and drops the 42.02 GB dense transformer shards,
++    while refusing unrotated / pickle fallbacks when ConvRot is absent."""
++    _setup_rocm(monkeypatch, arch = "gfx1201", vram_gib = 32)
++    monkeypatch.setattr(tq, "is_stubbed", lambda name: name == "torchao")
++    monkeypatch.setattr(PQ, "restricted_prequant_load_supported", lambda *a, **k: False)
++    monkeypatch.setattr(PQ, "hosted_prequant_refusal", lambda *a, **k: None)
++    monkeypatch.setattr(V, "hub_cache_dir", lambda: str(tmp_path))
++    monkeypatch.setattr(V.VideoBackend, "_te_prequant_sources", lambda *a, **k: {})
++    monkeypatch.setattr(V.VideoBackend, "_ltx25_plan_shards", lambda *a, **k: None)
++
++    backend = V.VideoBackend.__new__(V.VideoBackend)
++    backend._state = None
++
++    # 1) Hosted ConvRot present: stages 25.11 GB ConvRot file, skips 42 GB dense transformer shards.
++    monkeypatch.setattr(
++        "huggingface_hub.HfApi",
++        lambda token = None: _FakeHfApi([(PLAIN, 25_110_000_000), (CONVROT, 25_110_000_000)]),
++    )
++    plan_convrot = backend.download_plan(repo_id = LTX[0])
++    all_files = [
++        f
++        for item in plan_convrot["entries"]
++        for f in (item.get("files") or item.get("allow_patterns") or ())
++    ]
++    assert CONVROT in all_files
++    assert not any(str(f).startswith("transformer/diffusion_pytorch_model-") for f in all_files)
++
++    # 2) Only unrotated safetensors + pickle on Hub under stubbed torchao: refuses prequant and keeps dense shards.
++    monkeypatch.setattr(
++        "huggingface_hub.HfApi",
++        lambda token = None: _FakeHfApi([(PLAIN, 25_110_000_000), (PICKLE, 25_110_000_000)]),
++    )
++    plan_plain = backend.download_plan(repo_id = LTX[0])
++    plain_files = [
++        f
++        for item in plan_plain["entries"]
++        for f in (item.get("files") or item.get("allow_patterns") or ())
++    ]
++    assert CONVROT not in plain_files and PLAIN not in plain_files and PICKLE not in plain_files
++    assert any(str(f).startswith("transformer/diffusion_pytorch_model-") for f in plain_files)
++
++
++def test_load_native_from_hosted_builds_rotated_w8a8_ltx25_transformer(monkeypatch, tmp_path):
++    """End-to-end CPU check: a miniature LTX2VideoTransformer3DModel serialized in the hosted INT8-ConvRot safetensors
++    layout loads via load_native_from_hosted with the discrete-RDNA offloaded Auto spec (act_int8=True, rot_group=256)
++    into NativeWeightOnlyLinear(act_int8=True, rot_group=256) layers and matches the rotated W8A8 build bit-for-bit."""
++    from safetensors.torch import save_file
++
++    from core.inference.diffusion_convrot import (
++        CONVROT_KIND,
++        ROTATION_FQNS_KEY,
++        ROTATION_GROUP_KEY,
++        ROTATION_KEY,
++    )
++    from core.inference.diffusion_transformer_quant import make_filter_fn
++    from core.inference.prequant_safetensors import UNSLOTH_METADATA_KEY, UNSLOTH_ROOT_PREFIX
++
++    target, _ = _setup_rocm(monkeypatch, arch = "gfx1201", vram_gib = 32)
++    offload_plan = types.SimpleNamespace(offload_policy = OFFLOAD_GROUP, stream_transformer = True)
++    live_spec = V._video_native_cache_spec(
++        _fam(),
++        target = target,
++        transformer_quant = "auto",
++        plan = offload_plan,
++        kind = "pipeline",
++        source_dir = None,
++    )
++    assert live_spec is not None
++
++    torch.manual_seed(0)
++    cls = diffusers.LTX2VideoTransformer3DModel
++    dense = (
++        cls(
++            in_channels = 16,
++            out_channels = 16,
++            patch_size = 1,
++            patch_size_t = 1,
++            num_attention_heads = 4,
++            attention_head_dim = 128,  # inner_dim = 512 >= min_features 512, divisible by rot_group 256
++            cross_attention_dim = 512,
++            caption_channels = 512,
++            num_layers = 1,
++            audio_in_channels = 16,
++            audio_out_channels = 16,
++            audio_num_attention_heads = 4,
++            audio_attention_head_dim = 64,
++            audio_cross_attention_dim = 256,
++        )
++        .to(torch.bfloat16)
++        .eval()
++    )
++
++    cfg_dir = tmp_path / "base" / "transformer"
++    cfg_dir.mkdir(parents = True)
++    dense.save_config(cfg_dir)
++
++    build_spec = native_spec("int8", "ltx-2.5", act_int8 = True)
++    flt = make_filter_fn(int(build_spec["min_features"]), tuple(build_spec["exclude_name_tokens"]))
++
++    import copy
++
++    ref = copy.deepcopy(dense)
++    replaced = apply_native_weight_quant(
++        ref,
++        "int8",
++        filter_fn = flt,
++        act_int8 = True,
++    )
++    assert replaced > 0
++
++    tensors: dict[str, torch.Tensor] = {}
++    rotated_fqns: list[str] = []
++    for fqn, mod in ref.named_modules():
++        if is_native_linear(mod):
++            codes = mod.weight_q.detach().contiguous()
++            scale = mod.weight_scale.view(torch.float32).detach().contiguous()
++            tensors[fqn + "._weight_qdata"] = codes
++            tensors[fqn + "._weight_scale"] = scale
++            if mod.rot_group == 256:
++                rotated_fqns.append(fqn)
++            if mod.bias is not None:
++                tensors[fqn + ".bias"] = mod.bias.detach().contiguous()
++    for name, param in ref.named_parameters():
++        if name not in tensors and not any(name.startswith(f + ".") for f in rotated_fqns):
++            key = UNSLOTH_ROOT_PREFIX + name if "." not in name else name
++            tensors[key] = param.detach().contiguous()
++    for name, buf in ref.named_buffers():
++        if name.endswith(("weight_q", "weight_scale", "rot_h")):
++            continue
++        if not name.endswith("inv_freq"):
++            key = UNSLOTH_ROOT_PREFIX + name if "." not in name else name
++            tensors[key] = buf.detach().contiguous()
++
++    meta = {
++        "scheme": "int8",
++        "quant_backend": "torchao",
++        "family": "ltx-2.5",
++        "component": "transformer",
++        "base_model_id": LTX[0],
++        "torch_dtype": "bfloat16",
++        ROTATION_KEY: CONVROT_KIND,
++        ROTATION_GROUP_KEY: 256,
++        ROTATION_FQNS_KEY: sorted(rotated_fqns),
++        "min_features": build_spec["min_features"],
++        "exclude_name_tokens": [t for t in build_spec["exclude_name_tokens"] if t != "lora_"],
++    }
++    ckpt_path = tmp_path / CONVROT
++    save_file(tensors, str(ckpt_path), metadata = {UNSLOTH_METADATA_KEY: json.dumps(meta)})
++
++    loaded = NH.load_native_from_hosted(
++        str(ckpt_path),
++        cls,
++        str(tmp_path / "base"),
++        spec = live_spec,
++        family = "ltx-2.5",
++        component = "transformer",
++        base = LTX[0],
++    )
++    assert loaded is not None
++    native_layers = [m for m in loaded.modules() if is_native_linear(m)]
++    assert len(native_layers) == replaced
++    assert all(m.act_int8 is True and m.rot_group == 256 for m in native_layers)
++
++    for name, mod in loaded.named_modules():
++        if is_native_linear(mod):
++            x = torch.randn(2, 17, mod.in_features, dtype = torch.bfloat16)
++            ref_mod = ref.get_submodule(name)
++            assert torch.equal(mod(x), ref_mod(x))
+diff --git a/studio/backend/tests/test_video_rocm_hosted_int8.py b/studio/backend/tests/test_video_rocm_hosted_int8.py
+index 77d2fe4028..1b8178d237 100644
+--- a/studio/backend/tests/test_video_rocm_hosted_int8.py
++++ b/studio/backend/tests/test_video_rocm_hosted_int8.py
+@@ -34,6 +34,9 @@ RESIDENT = types.SimpleNamespace(offload_policy = OFFLOAD_NONE)
+ STREAMED = types.SimpleNamespace(offload_policy = OFFLOAD_GROUP, stream_transformer = True)
+ ENVS = (
+     tq.ROCM_VIDEO_HOSTED_INT8_ENV,
++    tq.ROCM_VIDEO_DISCRETE_W8A8_ENV,
++    tq.ROCM_VIDEO_OFFLOAD_HOSTED_AUTO_ENV,
++    V.OFFLOAD_HOSTED_READ_ENV,
+     NH.NATIVE_HOSTED_ENV,
+     "UNSLOTH_NATIVE_INT8_ACT",
+     "UNSLOTH_NATIVE_INT8_ROT",
+@@ -124,10 +127,19 @@ def test_rocm_without_the_measured_w8a8_tier_keeps_weight_only(monkeypatch, read
+ 
+ @pytest.mark.parametrize(
+     "arch, engaged",
+-    [("gfx1151", True), ("gfx1100", False), ("gfx1101", False), ("gfx1201", False), ("", False)],
++    [
++        ("gfx1151", True),
++        ("gfx1100", True),
++        ("gfx1200", True),
++        ("gfx1201", True),
++        ("gfx1101", False),
++        ("gfx1030", False),
++        ("gfx942", False),
++        ("", False),
++    ],
+ )
+ def test_rocm_only_measured_archs_run_explicit_w8a8(monkeypatch, arch, engaged):
+-    # W8A8 measured on gfx1151 only: other RDNA archs keep the weight-only build, resident and offloaded.
++    # Measured RDNA video archs (gfx1151 + discrete RDNA3/4 gfx1100/gfx1200/gfx1201); others keep weight-only.
+     asked = _host(monkeypatch, rocm = True, arch = arch)
+     card = types.SimpleNamespace(device = "cuda", dtype = torch.bfloat16, ordinal = 1)
+     assert (tq.rdna_video_explicit_w8a8_reason(card, "ltx-2.5", "int8") is not None) is engaged
