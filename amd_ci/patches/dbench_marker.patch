@@ -1,0 +1,431 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 09b0baf6df9..7dd05ce8dc2 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -15,7 +15,7 @@ import os
+ import re
+ import threading
+ import weakref
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ from .diffusion_compiling import is_compiling as _thread_compiling
+ 
+ ATTN_AUTO = "auto"
+@@ -1729,6 +1729,22 @@ def _time_rocm_flash_block(
+     }
+ 
+ 
++def _rocm_flash_verdicts_known(pipe: Any, target: Any) -> bool:
++    """Whether every geometry's flash verdict is already stored, so asking for it times nothing. Never raises."""
++    try:
++        device = _indexed_cuda_device(
++            str(getattr(target, "torch_device", None) or getattr(target, "device", None) or "")
++        )
++        dtype = getattr(target, "dtype", None)
++        geometries = _dit_attention_geometries(pipe)
++        return bool(geometries) and all(
++            _rocm_flash_geometry_admitted(device, dtype, geometry, stored_only = True) is not None
++            for geometry in geometries
++        )
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def _rocm_flash_block_admitted(
+     pipe: Any,
+     target: Any,
+@@ -4574,8 +4590,26 @@ def apply_attention_backend(
+     that could not engage.
+ 
+     ``strided_processors``: callers whose processors call SDPA themselves; ``auto`` names native's kernel instead."""
++
++    def int8_settles() -> bool:
++        if not _auto_request(requested):
++            return False
++        from .diffusion_int8_attention_dispatch import settles_without_flash
++        return settles_without_flash(
++            pipe,
++            target,
++            policy = int8_policy,
++            speed_active = speed_active,
++            speed_unset_only = speed_unset_only,
++        )
++
+     engaged = _apply_attention_backend(
+-        pipe, backend, logger = logger, target = target, strided_processors = strided_processors
++        pipe,
++        backend,
++        logger = logger,
++        target = target,
++        strided_processors = strided_processors,
++        int8_settles = int8_settles,
+     )
+     if fallback is not None and _status_name(engaged) == ATTN_NATIVE:
+         first = attention_decline(pipe)
+@@ -4663,13 +4697,19 @@ def _apply_attention_backend(
+     logger: Any = None,
+     target: Any = None,
+     strided_processors: bool = False,
++    int8_settles: Optional[Callable[[], bool]] = None,
+ ) -> Optional[str]:
+     """Sets ``backend`` (or native) on every DiT and returns what engaged; a decline is recorded in ``ATTENTION_DECLINE_ATTR``."""
+     _APPLY_NOTES.why = None
+     tried = None if backend in (None, ROCM_FLASH_CANDIDATE) else str(backend)
+     try:
+         engaged = _apply_attention_backend_impl(
+-            pipe, backend, logger = logger, target = target, strided_processors = strided_processors
++            pipe,
++            backend,
++            logger = logger,
++            target = target,
++            strided_processors = strided_processors,
++            int8_settles = int8_settles,
+         )
+     finally:
+         why = getattr(_APPLY_NOTES, "why", None)
+@@ -4688,6 +4728,7 @@ def _apply_attention_backend_impl(
+     logger: Any = None,
+     target: Any = None,
+     strided_processors: bool = False,
++    int8_settles: Optional[Callable[[], bool]] = None,
+ ) -> Optional[str]:
+     from .diffusion_sdpa_pin import install as install_sdpa_pin
+ 
+@@ -4733,7 +4774,19 @@ def _apply_attention_backend_impl(
+             pass
+     auto_pick = False
+     if backend == ROCM_FLASH_CANDIDATE:
+-        backend = "flash" if _rocm_flash_block_admitted(pipe, target, logger) else None
++        if (
++            int8_settles is not None
++            and _rocm_flash_mode() == "auto"
++            and not _rocm_flash_verdicts_known(pipe, target)
++            and int8_settles()
++        ):
++            backend = None
++            if logger is not None:
++                logger.info(
++                    "diffusion.attention: ROCm flash not timed; INT8 attention is far ahead of native on this card"
++                )
++        else:
++            backend = "flash" if _rocm_flash_block_admitted(pipe, target, logger) else None
+     if backend is not None:
+         _ensure_attention_backend_installed(backend, logger)
+         if backend == "sage":
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index aa73222c417..7fef61e9f22 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -98,6 +98,7 @@ AUTO_CUDA_ONLY = frozenset(
+ # there (11% faster but LPIPS 0.025 mean, 0.057 max). UNSLOTH_DIFFUSION_INT8_ATTENTION_ROCM_CONSUMER_KLEIN=0 keeps Klein
+ # on flash on these two cards.
+ # gfx1151, MOSS-Image on its hosted int8 file, against torch SDPA: 15 to 18% faster on Linux, 2.7% on Windows.
++# gfx1151 Linux, Krea-2-Turbo, against torch SDPA: 10% faster.
+ _ROCM_CONSUMER_ARCHS = frozenset({"gfx1100", "gfx1200"})
+ _ROCM_CONSUMER_KLEIN = "Flux3Transformer2DModel"
+ ROCM_CONSUMER_KLEIN_ENV = "UNSLOTH_DIFFUSION_INT8_ATTENTION_ROCM_CONSUMER_KLEIN"
+@@ -105,7 +106,12 @@ ROCM_AUTO_DITS: dict = {
+     ("gfx1100", "linux"): frozenset({"Flux3Transformer2DModel", "QwenImage21Transformer2DModel"}),
+     ("gfx1200", "linux"): frozenset({"Flux3Transformer2DModel", "QwenImage21Transformer2DModel"}),
+     ("gfx1151", "linux"): frozenset(
+-        {"MOSSImageTransformer", "QwenImage21Transformer2DModel", "WanTransformer3DModel"}
++        {
++            "Krea2Transformer2DModel",
++            "MOSSImageTransformer",
++            "QwenImage21Transformer2DModel",
++            "WanTransformer3DModel",
++        }
+     ),
+     ("gfx1151", "win32"): frozenset({"MOSSImageTransformer", "QwenImage21Transformer2DModel"}),
+     ("gfx1201", "linux"): frozenset(
+@@ -120,8 +126,13 @@ ROCM_AUTO_DITS: dict = {
+ # (heads, head dim) of the DiTs whose first start builds the check's kernels while the weights are read
+ FIRST_START_ATTENTION: dict = {
+     "Flux3Transformer2DModel": (24, 128),
++    "Krea2Transformer2DModel": (48, 128),
++    "MOSSImageTransformer": (24, 128),
+     "QwenImage21Transformer2DModel": (32, 128),
+ }
++# Cards where flash attention was timed next to native and never came near this share of native's time
++FLASH_SETTLED_ARCHS = frozenset({"gfx1151"})
++FLASH_SETTLED_RATIO = 0.6
+ # processors that already run the kernel themselves
+ _STRIDED_FLAG = "_unsloth_int8"
+ # Blocks kept native under Auto (forced or NATIVE_BLOCKS_ENV=0 routes them): Qwen-Image-2.1 block 0 INT8 rel L2 error
+@@ -796,6 +807,70 @@ def _card_floor(
+     return found, max(minimum, MIN_TOKENS)
+ 
+ 
++def settles_without_flash(
++    pipe: Any,
++    target: Any,
++    *,
++    policy: Any = None,
++    speed_active: bool = True,
++    speed_unset_only: bool = False,
++) -> bool:
++    """Whether Auto's INT8 race against native SDPA already decides this load, so flash attention need not be timed:
++    every DiT races here and the kernel takes at most ``FLASH_SETTLED_RATIO`` of native's time at each geometry. The
++    race's verdict is cached, so ``_install`` does not run it again. Never raises."""
++    try:
++        import torch
++
++        from . import diffusion_int8_attention as I8
++        from .diffusion_fp16_attention import wanted as fp16_attention_wanted
++
++        device = torch.device(_target_device(target))
++        if (
++            not speed_active
++            or not enabled()
++            or I8.mode(policy) != "auto"
++            or device.type != "cuda"
++            or not I8._is_rocm()
++        ):
++            return False
++        index = I8._device_index(device)
++        dtype = getattr(target, "dtype", None)
++        if I8._gfx_arch(index) not in FLASH_SETTLED_ARCHS or str(dtype) != "torch.bfloat16":
++            return False
++        dits, geometries = _dits(pipe), set()
++        for dit in dits:
++            half = fp16_attention_wanted(dit, device)
++            if _auto_skip_reason(dit, pipe, rocm_auto_dits(index), True, half, speed_unset_only):
++                return False
++            for m in routable_modules(dit):
++                head_dim = I8._head_dim(m)
++                if head_dim is None:
++                    return False
++                geometries.add((int(m.heads), int(head_dim)))
++        if not geometries or _secondary_cards(index, dits):
++            return False
++        I8.int8_attention_op()
++        original = original_dispatch()
++
++        def native(q: Any, k: Any, v: Any) -> Any:
++            return original(q, k, v, backend = "native")
++
++        for heads, head_dim in sorted(geometries):
++            if I8.implementation(index, head_dim) is None:
++                return False
++            found = I8.verdict(
++                torch.device("cuda", index), dtype, heads, head_dim, native, _race_name("native")
++            )
++            ms = (found.get("ms") or {}).get(int(I8.RACE_TOKENS[0])) or {}
++            if not found.get("ok") or not ms:
++                return False
++            if float(ms["int8"]) > FLASH_SETTLED_RATIO * float(ms["incumbent"]):
++                return False
++        return True
++    except Exception:  # noqa: BLE001 - flash is timed as before
++        return False
++
++
+ def rocm_consumer_klein_enabled() -> bool:
+     """``ROCM_CONSUMER_KLEIN_ENV`` unset or truthy: Auto races FLUX.3 Klein on the RX 9060 XT / RX 7900 XTX."""
+     raw = (os.environ.get(ROCM_CONSUMER_KLEIN_ENV) or "1").strip().lower()
+diff --git a/studio/backend/core/inference/diffusion_moss_image.py b/studio/backend/core/inference/diffusion_moss_image.py
+index e56b259d464..2c9eaa4f577 100644
+--- a/studio/backend/core/inference/diffusion_moss_image.py
++++ b/studio/backend/core/inference/diffusion_moss_image.py
+@@ -504,6 +504,8 @@ class MOSSImageTransformer(_ModelMixin, _ConfigMixin, _PeftAdapterMixin):
+     Each sample runs at its true text length, text refinement included, so padded tokens never reach attention."""
+ 
+     _repeated_blocks = ["_Block", "_TextBlock"]
++    # ``refine_text`` runs these once per prompt; compiling them delayed the first image by seconds.
++    _once_per_prompt_blocks = ("_TextBlock",)
+     _no_split_modules = ["_Block", "_TextBlock"]
+     _skip_layerwise_casting_patterns = ["rope", "norm"]
+     # Only LoRA training checkpoints; inference runs under no_grad.
+diff --git a/studio/backend/core/inference/diffusion_speed.py b/studio/backend/core/inference/diffusion_speed.py
+index bf872ea6007..4715db864ff 100644
+--- a/studio/backend/core/inference/diffusion_speed.py
++++ b/studio/backend/core/inference/diffusion_speed.py
+@@ -1416,6 +1416,33 @@ def _dits_merge_streams(dits: list) -> bool:
+     return False
+ 
+ 
++@contextmanager
++def _once_per_prompt_blocks_eager(transformer: Any, logger: Any, *, offloaded: bool) -> Any:
++    """Inside, ``_repeated_blocks`` leaves out the classes in ``_once_per_prompt_blocks``: a few text blocks whose output
++    is reused for every step take longer to compile than all their calls take. An offloaded denoiser runs them in
++    every step, so there they compile."""
++    once = set(getattr(transformer, "_once_per_prompt_blocks", None) or ())
++    names = list(getattr(transformer, "_repeated_blocks", None) or ())
++    kept = [name for name in names if name not in once]
++    if offloaded or not kept or len(kept) == len(names):
++        yield
++        return
++    own = "_repeated_blocks" in vars(transformer)
++    transformer._repeated_blocks = kept
++    try:
++        yield
++    finally:
++        if own:
++            transformer._repeated_blocks = names
++        else:
++            del transformer._repeated_blocks
++    if logger is not None:
++        logger.info(
++            "diffusion.speed: %s stays uncompiled (runs once per prompt)",
++            ", ".join(name for name in names if name in once),
++        )
++
++
+ def _compile_repeated_blocks(
+     pipe: Any,
+     logger: Any,
+@@ -1595,7 +1622,9 @@ def _compile_repeated_blocks(
+             denoiser_offloaded = denoiser_offloaded,
+         )
+         try:
+-            transformer.compile_repeated_blocks(**dit_kwargs)
++            offloaded = offload_active if denoiser_offloaded is None else denoiser_offloaded
++            with _once_per_prompt_blocks_eager(transformer, logger, offloaded = bool(offloaded)):
++                transformer.compile_repeated_blocks(**dit_kwargs)
+             from .diffusion_tp2 import stages_uncompiled
+ 
+             if stages_uncompiled(transformer):
+diff --git a/studio/backend/tests/test_diffusion_attention_rocm_flash.py b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+index 8ab36bfb6cf..ed7731cc4ad 100644
+--- a/studio/backend/tests/test_diffusion_attention_rocm_flash.py
++++ b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+@@ -488,6 +488,29 @@ def _apply_env(monkeypatch):
+     monkeypatch.setattr(att, "_install_rocm_flash_dispatch_guard", lambda: True, raising = False)
+ 
+ 
++@pytest.mark.parametrize("settles, requested", [(True, None), (False, None), (True, "flash")])
++def test_flash_is_timed_unless_int8_settles_an_auto_load(monkeypatch, settles, requested):
++    from core.inference import diffusion_int8_attention_dispatch as dispatch
++
++    _rocm(monkeypatch)
++    _apply_env(monkeypatch)
++    timed = []
++    monkeypatch.setattr(att, "_rocm_flash_block_admitted", lambda *a, **k: timed.append(1) or True)
++    monkeypatch.setattr(dispatch, "settles_without_flash", lambda *a, **k: settles)
++    pipe, set_to = _pipe_with_attention()
++    engaged = att.apply_attention_backend(
++        pipe, att.ROCM_FLASH_CANDIDATE, target = _target(), requested = requested
++    )
++    skipped = settles and requested is None
++    assert (engaged, len(timed)) == ((None, 0) if skipped else ("flash", 1))
++    # a verdict an earlier start stored is used as before: reading it times nothing
++    monkeypatch.setattr(att, "_rocm_flash_geometry_admitted", lambda *a, **k: True)
++    engaged = att.apply_attention_backend(
++        pipe, att.ROCM_FLASH_CANDIDATE, target = _target(), requested = requested
++    )
++    assert engaged == "flash"
++
++
+ @pytest.mark.parametrize(
+     "flash_ms, rel, engaged",
+     [(70.0, 1e-3, "flash"), (78.0, 1e-3, None), (90.0, 1e-3, None), (60.0, 0.5, None)],
+diff --git a/studio/backend/tests/test_diffusion_gpu_lever_matrix.py b/studio/backend/tests/test_diffusion_gpu_lever_matrix.py
+index 267a4b9978a..4b031cbd8d0 100644
+--- a/studio/backend/tests/test_diffusion_gpu_lever_matrix.py
++++ b/studio/backend/tests/test_diffusion_gpu_lever_matrix.py
+@@ -3050,7 +3050,12 @@ INT8_ATTENTION_AUTO_TABLES = {
+             {"Flux3Transformer2DModel", "QwenImage21Transformer2DModel"}
+         ),
+         ("gfx1151", "linux"): frozenset(
+-            {"MOSSImageTransformer", "QwenImage21Transformer2DModel", "WanTransformer3DModel"}
++            {
++                "Krea2Transformer2DModel",
++                "MOSSImageTransformer",
++                "QwenImage21Transformer2DModel",
++                "WanTransformer3DModel",
++            }
+         ),
+         ("gfx1151", "win32"): frozenset({"MOSSImageTransformer", "QwenImage21Transformer2DModel"}),
+         ("gfx1201", "linux"): frozenset(
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_auto.py b/studio/backend/tests/test_diffusion_int8_attention_auto.py
+index 1fc1d38c110..c3873a5a969 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_auto.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_auto.py
+@@ -232,7 +232,7 @@ _R9700_AUTO = ("Flux3Transformer2DModel", "Krea2Transformer2DModel", "ZImageTran
+         for dit in _R9700_AUTO
+         for arch, platform, races in (
+             ("gfx1201", "win32", False),
+-            ("gfx1151", "linux", False),
++            ("gfx1151", "linux", dit == "Krea2Transformer2DModel"),
+             ("gfx1151", "win32", False),
+             # the RX 7900 XTX / RX 9060 XT race FLUX.3 Klein only of these three
+             ("gfx1100", "linux", dit == "Flux3Transformer2DModel"),
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+index 774aade3bfb..172a17e015f 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+@@ -888,12 +888,44 @@ def test_rocm_shipped_table_routes_on_r9700_linux(monkeypatch, name, routes):
+     assert D.install(_Pipe(dits[1]), _TARGET) == 0 and not seen
+ 
+ 
++def test_a_clear_int8_win_settles_the_load_without_flash(monkeypatch):
++    """gfx1151 Auto: INT8 at 0.6 of native or less needs no flash timing, and the install reuses that verdict."""
++    pipe = _Pipe(_wan_dit())
++
++    def ms(int8):
++        return {"ok": True, "min_tokens": 1024, "ms": {4096: {"incumbent": 20.0, "int8": int8}}}
++
++    seen = _fake_cuda(monkeypatch, found = ms(9.0), impl = "triton")
++    _rocm_arch(monkeypatch, "gfx1151")
++    _rocm_table(monkeypatch, "WanTransformer3DModel")
++    assert D.settles_without_flash(pipe, _TARGET)
++    settled = {(s["heads"], s["head_dim"], s["name"], s["timed"]) for s in seen}
++    seen.clear()
++    assert D.install(pipe, _TARGET) == 4
++    assert {(s["heads"], s["head_dim"], s["name"], s["timed"]) for s in seen} == settled
++    D.remove(pipe)
++    for off in ({"policy": I.Int8Policy(request = "off")}, {"speed_active": False}):
++        assert not D.settles_without_flash(pipe, _TARGET, **off), off
++    _rocm_arch(monkeypatch, "gfx1201")
++    assert not D.settles_without_flash(pipe, _TARGET)
++    _rocm_arch(monkeypatch, "gfx1151")
++    for found in (ms(12.5), {**ms(9.0), "ok": False}, {"ok": True, "min_tokens": 0}):
++        _fake_cuda(monkeypatch, found = found, impl = "triton")
++        _rocm_arch(monkeypatch, "gfx1151")
++        assert not D.settles_without_flash(pipe, _TARGET), found
++    _fake_cuda(monkeypatch, found = ms(9.0), impl = "triton")
++    _rocm_arch(monkeypatch, "gfx1151")
++    _rocm_table(monkeypatch, "QwenImage21Transformer2DModel")
++    assert not D.settles_without_flash(pipe, _TARGET)
++
++
+ def test_rocm_auto_table_is_the_measured_one():
+     """ROCM_AUTO_DITS as measured per (gfx arch, OS)."""
+     assert D.ROCM_AUTO_DITS == {
+         ("gfx1100", "linux"): {"QwenImage21Transformer2DModel", "Flux3Transformer2DModel"},
+         ("gfx1200", "linux"): {"QwenImage21Transformer2DModel", "Flux3Transformer2DModel"},
+         ("gfx1151", "linux"): {
++            "Krea2Transformer2DModel",
+             "MOSSImageTransformer",
+             "QwenImage21Transformer2DModel",
+             "WanTransformer3DModel",
+diff --git a/studio/backend/tests/test_diffusion_moss_image.py b/studio/backend/tests/test_diffusion_moss_image.py
+index fcdc118ee8c..7596f77638d 100644
+--- a/studio/backend/tests/test_diffusion_moss_image.py
++++ b/studio/backend/tests/test_diffusion_moss_image.py
+@@ -522,6 +522,25 @@ def test_prompt_length_policy_arms_the_moss_blocks():
+     assert "L['x']" in dt._FAMILY_SOURCES["MOSSImageTransformer"]
+ 
+ 
++@pytest.mark.parametrize("offloaded", [False, True])
++def test_the_text_blocks_compile_only_when_every_step_runs_them(moss, offloaded):
++    import types
++
++    from core.inference import diffusion_speed as ds
++
++    model = moss.MOSSImageTransformer(**_TINY)
++    pipe = types.SimpleNamespace(transformer = model)
++    assert ds._compile_repeated_blocks(
++        pipe, None, offload_active = offloaded, denoiser_offloaded = offloaded
++    )
++    compiled = {
++        type(m).__name__ for m in model.modules() if getattr(m, "_compiled_call_impl", None)
++    }
++    assert compiled == ({"_Block", "_TextBlock"} if offloaded else {"_Block"})
++    assert model._repeated_blocks == ["_Block", "_TextBlock"]
++    assert "_repeated_blocks" not in vars(model)
++
++
+ def test_in_tree_classes_resolve(moss):
+     from core.inference.diffusion import _family_model_class
+ 
