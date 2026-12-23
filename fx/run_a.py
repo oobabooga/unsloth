@@ -5,7 +5,7 @@ Rule (written before the run): a fix PASSES only if its new test FAILS on the ba
 operators have no failure on the fixed build, and the speed cells lie inside max(1%, spread of the base against itself). Base not failing = VOID."""
 import argparse, concurrent.futures as cf, hashlib, json, os, re, shutil, statistics, subprocess, sys, time, urllib.request
 H = os.path.dirname(os.path.abspath(__file__)); ap = argparse.ArgumentParser(); ap.add_argument("--work", required=True); ap.add_argument("--rounds", type=int, default=4); a = ap.parse_args()
-W = a.work; O = W + "/out"; S = W + "/src"; B = W + "/b"; os.makedirs(O, exist_ok=True); R = {}; T0 = time.time()
+W = a.work; O = W + "/out"; S = W + "/fxsrc"; B = W + "/b"; os.makedirs(O, exist_ok=True); R = {}; T0 = time.time()
 for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"): os.environ.pop(k, None)
 def log(*x): print("%6.0f" % (time.time() - T0), *x, flush=True)
 def save(): json.dump(R, open(O + "/summary.json", "w"), indent=1)
@@ -31,7 +31,7 @@ def run(c, name, env=None, t=3000):
 def pick(o, *p): return [l.strip()[:260] for l in o.splitlines() if any(x in l for x in p)]
 def die(what, o): R["error"] = what + " " + ("\n".join(pick(o, "error:", "Error"))[:2500] or o[-1500:]); save(); log(R["error"]); sys.exit(3)
 ex = cf.ThreadPoolExecutor(3); f = [ex.submit(fetch, *SRC), ex.submit(fetch, *GGUF), ex.submit(fetch, *SDK)]
-os.makedirs(S); os.makedirs(W + "/vksdk")
+os.makedirs(S, exist_ok=True); os.makedirs(W + "/vksdk", exist_ok=True)
 rc, o = run("tar xzf %s -C %s --strip-components=1 && cd %s && git init -q && git apply %s/tests_79.patch" % (f[0].result(), S, S, H), "unpack")
 if rc: die("unpack", o)
 cm = open(S + "/tests/CMakeLists.txt").read()   # the release archive leaves some test sources out
