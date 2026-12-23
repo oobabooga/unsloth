@@ -1,0 +1,184 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1635,6 +1635,16 @@
+ 
+ // Separate cache key and SPIR-V. No staged loads exist in the direct variant.
+ static constexpr uint32_t FA_FLAG_DIRECT_512 = 2048u;
++static constexpr uint32_t FA_FLAG_MASKED_PV = 8192u;
++
++static bool ggml_vk_masked_pv(const vk_device & device, bool mask, ggml_type k, ggml_type v) {
++    static const bool enabled = [] {
++        const char * value = getenv("GGML_VK_RDNA3_MASKED_PV");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return enabled && mask && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 &&
++           k == v && (v == GGML_TYPE_F16 || v == GGML_TYPE_Q8_0);
++}
+ 
+ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
+                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
+@@ -1654,6 +1664,9 @@
+                      (use_kv_rows       ? 512 : 0) |
+                      (use_fp8           ? FA_FLAG_FP8 : 0);
+ 
++    if (params.path == FA_COOPMAT1 && !params.flip && !use_fp8 && ggml_vk_masked_pv(device, use_mask, k_type, v_type)) {
++        flags |= FA_FLAG_MASKED_PV;
++    }
+     if (params.direct_kv_512) {
+         flags |= FA_FLAG_DIRECT_512;
+     }
+@@ -2963,6 +2976,20 @@
+                 if (f32acc) { shader_data = flash_attn_f32_f16_cm1_intel_data;        shader_size = flash_attn_f32_f16_cm1_intel_len; }
+                 else        { shader_data = flash_attn_f32_f16_f16acc_cm1_intel_data; shader_size = flash_attn_f32_f16_f16acc_cm1_intel_len; }
+                 name = aligned ? "flash_attn_f32_f16_aligned_cm1_intel" : "flash_attn_f32_f16_cm1_intel";
++            } else if (fa.first.flags & FA_FLAG_MASKED_PV) {
++                if (fa.first.flags & FA_FLAG_DIRECT_512) {
++                    shader_data = flash_attn_f32_f16_direct512_cm1_masked_data;
++                    shader_size = flash_attn_f32_f16_direct512_cm1_masked_len;
++                    name = "flash_attn_f32_f16_direct512_cm1_masked";
++                } else if (f32acc) {
++                    shader_data = flash_attn_f32_f16_cm1_masked_data;
++                    shader_size = flash_attn_f32_f16_cm1_masked_len;
++                    name = "flash_attn_f32_f16_cm1_masked";
++                } else {
++                    shader_data = flash_attn_f32_f16_f16acc_cm1_masked_data;
++                    shader_size = flash_attn_f32_f16_f16acc_cm1_masked_len;
++                    name = "flash_attn_f32_f16_f16acc_cm1_masked";
++                }
+             } else if (fa.first.flags & FA_FLAG_DIRECT_512) {
+                 shader_data = flash_attn_f32_f16_direct512_cm1_data;
+                 shader_size = flash_attn_f32_f16_direct512_cm1_len;
+@@ -11869,7 +11896,9 @@
+         aligned = fa_aligned(tuning_params);
+     }
+ 
+-    if (tuning_params.flip && !flip_ok(tuning_params)) {
++    // The alternative P*V reduction uses the row layout of the non-flipped shader.
++    if (tuning_params.flip && (!flip_ok(tuning_params) ||
++            (fp8.mode == FA_FP8_NONE && ggml_vk_masked_pv(ctx->device, mask != nullptr, k_type_eff, v_type_eff)))) {
+         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, false);
+         alignment = tuning_params.block_cols;
+         aligned = fa_aligned(tuning_params);
+@@ -11909,6 +11938,14 @@
+     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
+                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
+                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
++    if (fa_pipeline_state.flags & FA_FLAG_MASKED_PV) {
++        static std::atomic<uint64_t> calls{0};
++        const uint64_t count = 1 + calls.fetch_add(1, std::memory_order_relaxed);
++        if ((count & (count - 1)) == 0) {
++            GGML_LOG_INFO("ggml_vulkan: RDNA3 masked PV selected %llu times, head %u, rows %u, KV %u\n",
++                    (unsigned long long) count, HSV, N, KV);
++        }
++    }
+     // GQA rows share one index row, the per-element bias is cheaper there
+     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 && fp8.mode != FA_FP8_CM2 &&
+         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -445,6 +445,14 @@
+                                                   {"COOPMAT", "1"}, {"FA_DIRECT_512", "1"}}), fp16, true, false, false);
+                 }
+ 
++                auto masked = merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"},
++                                                        {"COOPMAT", "1"}, {"FA_MASKED_PV", "1"}});
++                string_to_spv("flash_attn_f32_f16", "flash_attn_cm1.comp", masked, fp16, true, false, f16acc, "_masked");
++                if (!f16acc) {
++                    masked["FA_DIRECT_512"] = "1";
++                    string_to_spv("flash_attn_f32_f16_direct512", "flash_attn_cm1.comp", masked, fp16, true, false, false, "_masked");
++                }
++
+                 std::map<std::string, std::string> fa_flip_dict = fa_base_dict;
+                 fa_flip_dict.erase("DATA_A_IQ4_NL");
+                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+@@ -386,6 +386,9 @@
+             mask_cache[idx] = f16vec4(0);
+         }
+ 
++#ifdef FA_MASKED_PV
++        bool masked_pv = false;
++#endif
+         if (MASK_ENABLE) {
+             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
+                 mask_opt_idx = j / 16;
+@@ -493,13 +496,29 @@
+                 }
+                 // skip the block if the mask is entirely -inf
+                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
++#ifdef FA_MASKED_PV
++                // Reuse the skip vote. A negative sentinel means a dead subgroup,
++                // zero means entirely live, one means at least one masked entry.
++                bool hidden = false;
++                [[unroll]] for (uint k = 0; k < mask_cache.length(); ++k) {
++                    hidden = hidden || any(lessThanEqual(vec4(mask_cache[k]), vec4(NEG_FLT16_MAX)));
++                }
++                hidden = subgroupAny(hidden);
++#endif
+                 barrier();
+                 if (gl_SubgroupInvocationID == 0) {
++#ifdef FA_MASKED_PV
++                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : (hidden ? 1.0 : 0.0);
++#else
+                     tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
++#endif
+                 }
+                 barrier();
+                 [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                     max_mask = max(max_mask, tmpsh[s]);
++#ifdef FA_MASKED_PV
++                    masked_pv = masked_pv || (tmpsh[s] != 0.0);
++#endif
+                 }
+                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                     continue;
+@@ -912,6 +931,45 @@
+ #endif
+             barrier();
+ 
++#ifdef FA_MASKED_PV
++            // RDNA3 matrix accumulation can depend on the sign of zero products.
++            // Keep Q*K and softmax unchanged. On mixed tiles only, use the same
++            // P and V rows, excluding zero probabilities before accumulation.
++            if (masked_pv) {
++                [[unroll]] for (uint dl = 0; dl < d_per_thread; ++dl) {
++                    const uint d = dl * threads_per_rowgroup + col_tid;
++                    const uint local_d = d - hsv_tile * v_cols;
++                    if (d >= HSV / 4 || local_d >= v_cols) {
++                        continue;
++                    }
++                    [[unroll]] for (uint r = 0; r < rows_per_thread; ++r) {
++                        const uint row = tile_row(r);
++                        vec4 partial = vec4(0);
++                        [[dont_unroll]] for (uint c = 0; c < Bc; ++c) {
++                            const float prob = float(Psh[c * psh_stride + row / 4][row % 4]);
++                            if (prob != 0.0) {
++                                FLOAT_TYPEV4 value;
++#ifndef FA_DIRECT_512
++                                if (SHMEM_STAGING != 0) {
++                                    value = kvsh[c * kvsh_stride + d];
++                                } else if (USE_DECODE_V || KV_bounds_check || GATHER_KV) {
++                                    value = kvsh[c * vsh_stride + local_d];
++                                } else
++#endif
++                                {
++                                    value = data_vv4[(v_offset + (j * Bc + c) * v_stride) / 4 + d];
++                                }
++                                partial += prob * vec4(value);
++                            }
++                        }
++                        Of[r][dl] += O_TYPEV4(partial);
++                    }
++                }
++                // Finish reading the staged V tile before the next one replaces it.
++                barrier();
++                continue;
++            }
++#endif
+             const uint o_offset = sg_col * MatBr / 4;
+ 
+             if (hsv_offset < HSV_pad) {
