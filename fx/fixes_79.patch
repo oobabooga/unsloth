@@ -1,0 +1,312 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index d36694f..92cf62b 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -49,6 +49,21 @@ bool ggml_op_can_inplace(enum ggml_op op) {
+     }
+ }
+ 
++// ops whose result has the shape of src0 and that broadcast their other srcs over it
++static bool ggml_op_broadcasts_srcs(enum ggml_op op) {
++    switch (op) {
++        case GGML_OP_ADD:
++        case GGML_OP_ADD_ID:
++        case GGML_OP_SUB:
++        case GGML_OP_MUL:
++        case GGML_OP_DIV:
++            return true;
++
++        default:
++            return false;
++    }
++}
++
+ static size_t aligned_offset(const void * buffer, size_t offset, size_t alignment) {
+     assert(alignment && !(alignment & (alignment - 1))); // power of 2
+     size_t align = (alignment - (((uintptr_t)buffer + offset) % alignment)) % alignment;
+@@ -478,6 +493,7 @@ struct hash_node {
+     int buffer_id;
+     struct buffer_address addr;
+     bool allocated;
++    struct ggml_tensor * inplace_src; // the source whose memory the node reuses
+ };
+ 
+ struct tensor_alloc {
+@@ -493,6 +509,7 @@ struct leaf_alloc {
+ struct node_alloc {
+     struct tensor_alloc dst;
+     struct tensor_alloc src[GGML_MAX_SRC];
++    int inplace_src; // index of the source whose memory the node reuses, -1 if none
+ };
+ 
+ // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
+@@ -879,6 +896,13 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                     continue;
+                 }
+ 
++                // A later graph with the same number of nodes keeps this allocation (see ggml_gallocr_needs_realloc).
++                // There, a src that this op broadcasts may be smaller than the result, and the result would overwrite
++                // it while it is read. Only src0 always has the shape of the result.
++                if (i > 0 && ggml_op_broadcasts_srcs(node->op)) {
++                    continue;
++                }
++
+                 // if the node's data is external, then we cannot re-use it
+                 if (!ggml_gallocr_is_own(galloc, parent->view_src ? parent->view_src : parent)) {
+                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
+@@ -906,6 +930,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
+                             hn->buffer_id = view_src_hn->buffer_id;
+                             hn->addr = view_src_hn->addr;
++                            hn->inplace_src = parent;
+                             view_src_hn->allocated = false; // avoid freeing the parent
+                             ggml_gallocr_free_extra_space(galloc, node, view_src);
+                             return;
+@@ -914,6 +939,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
+                         hn->buffer_id = p_hn->buffer_id;
+                         hn->addr = p_hn->addr;
++                        hn->inplace_src = parent;
+                         p_hn->allocated = false; // avoid freeing the parent
+                         ggml_gallocr_free_extra_space(galloc, node, parent);
+                         return;
+@@ -1186,6 +1212,7 @@ static bool ggml_gallocr_reserve_n_impl(
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
++        node_alloc->inplace_src = -1;
+         if (node->view_src || node->data) {
+             node_alloc->dst.buffer_id = -1;
+             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -1195,6 +1222,12 @@ static bool ggml_gallocr_reserve_n_impl(
+             node_alloc->dst.buffer_id = hn->buffer_id;
+             node_alloc->dst.addr = hn->addr;
+             node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
++            for (int j = 0; hn->inplace_src != NULL && j < GGML_MAX_SRC; j++) {
++                if (node->src[j] == hn->inplace_src) {
++                    node_alloc->inplace_src = j;
++                    break;
++                }
++            }
+         }
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * src = node->src[j];
+@@ -1449,6 +1482,17 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+             return true;
+         }
+ 
++        // the plan writes the node over this source, which is only safe while the layouts still match
++        if (node_alloc->inplace_src >= 0) {
++            const struct ggml_tensor * src = node->src[node_alloc->inplace_src];
++            if (src == NULL || !ggml_are_same_layout(node, src) || (ggml_impl_is_view(src) && src->view_offs != 0)) {
++#ifndef NDEBUG
++                GGML_LOG_DEBUG("%s: node %s can no longer reuse the memory of src %d\n", __func__, node->name, node_alloc->inplace_src);
++#endif
++                return true;
++            }
++        }
++
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * src = node->src[j];
+             if (src == NULL) {
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 73ed01a..a8655d4 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -834,6 +834,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         }
+     }
+     float KQ_rowsum_add[cols_per_thread] = {0.0f};
++#ifdef RDNA3
++    // WMMA on RDNA3 rounds a sum depending on both factors of each product, even if one of them is zero. If the mask separates
++    //     the two columns of a pair for some row, the pair is multiplied as two passes to keep the masked V out of that row.
++    bool mask_splits_pair = false;
++#endif // RDNA3
+ 
+     if constexpr (cols_per_warp == 8) {
+         if (banded_ok && rel_f) {
+@@ -946,6 +951,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             }
+         }
+         if (ncols2 > 1 || mask_h) {
++#ifdef RDNA3
++            bool mixed = false;
++#endif // RDNA3
+ #pragma unroll
+             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+@@ -959,11 +967,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                     const int jc = (threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l);
+                     const int j  = jc / ncols2;
+ 
+-                    float tmp = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
++                    // The other half of the pair is the partner of this column in the VKQ dot product.
++                    const half2 mask_pair = ((const half2 *) tile_mask)[(j*(nbatch_fa + 8) + i)/2];
++                    float tmp = __half2float(i % 2 == 0 ? mask_pair.x : mask_pair.y);
+                     if constexpr (bias_indexed) {
+                         tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, k_VKQ_0, i, k_VKQ_sup);
+                     }
+                     KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*tmp;
++                    mixed = mixed || isinf(__half2float(mask_pair.x)) != isinf(__half2float(mask_pair.y));
+                 }
+ #else
+ #pragma unroll
+@@ -982,6 +993,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                 }
+ #endif // RDNA3
+             }
++#ifdef RDNA3
++            mask_splits_pair = __any(mixed);
++#endif // RDNA3
+         }
+ 
+         // Calculate softmax for each KQ column using the current max. value.
+@@ -1196,6 +1210,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                     // Wide version of VKQ_C is column-major.
+ #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                     // AMD matrix C is column-major.
++#ifdef RDNA3
++                    if (mask_splits_pair) {
++                        T_A_VKQ A_odd = A;
++#pragma unroll
++                        for (int l = 0; l < T_A_VKQ::ne; ++l) {
++                            *((uint32_t *) &A.x[l])     &= 0x0000FFFFu;
++                            *((uint32_t *) &A_odd.x[l]) &= 0xFFFF0000u;
++                        }
++                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A_odd, B[k00/(np*T_A_VKQ::J)]);
++                    }
++#endif // RDNA3
+                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+ #else
+                     // swap A and B for CUDA.
+diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
+index 6d285a6..21dc90c 100644
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -1564,8 +1564,9 @@ namespace ggml_cuda_mma {
+         halfx16_t       * xD = (halfx16_t       *) D.x;
+         const halfx16_t * xA = (const halfx16_t *) A.x;
+         const halfx16_t * xB = (const halfx16_t *) B.x;
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
++        // Each instruction writes one 16 bit half of D, only the tied variant keeps the other half.
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
+ #else
+         GGML_UNUSED_VARS(D, A, B);
+         NO_DEVICE_CODE;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
+index 8fcdb24..8a13a82 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
+@@ -1765,14 +1765,16 @@ int vk_epilogue_planner::first_hazard(int anchor, const placement & p, const std
+     return -1;
+ }
+ 
+-// graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
++// The views that the fused nodes read are placed with them, so that each view comes before the node that reads it.
++// graph_compute and the meta backend rely on this order. This includes views that come before the anchor in the
++// graph, since they may not have been placed yet.
+ std::vector<int> vk_epilogue_planner::nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
+     std::vector<int> pulled = fused;
+     for (int k : fused) {
+         for (int s = 0; s < GGML_MAX_SRC; ++s) {
+             for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
+                 auto it = node_index.find(v);
+-                if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
++                if (it == node_index.end() || p.used[it->second] || in_current_set(p, it->second)) {
+                     break;
+                 }
+                 pulled.push_back(it->second);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 15b3b84..d98467a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -20321,23 +20321,52 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
+         // The goal is to not interleave real and view nodes in a way that breaks fusion.
+         const int NUM_TO_CHECK = 20;
++        int add_epilogue_tail = -1;
++        auto const &feeds_next_rms_norm = [&](int tail) -> bool {
++            int next = tail + 1;
++            while (next < graph->n_nodes && used[next]) {
++                next++;
++            }
++            return next < graph->n_nodes && graph->nodes[next]->op == GGML_OP_RMS_NORM && graph->nodes[next]->src[0] == graph->nodes[tail];
++        };
+         // Returns false if the anchor should wait for a later set.
+         auto const &place_epilogue = [&](int anchor) {
+             const vk_epilogue_planner::result r = epilogue_planner.plan(anchor, { used, current_set, first_unused });
+             if (r.wait) {
+                 return false;
+             }
++            // Do not pull an ADD feeding RMS_NORM across unscheduled nodes, which would split them.
++            if (graph->nodes[anchor]->op == GGML_OP_ADD && anchor != first_unused) {
++                int tail = r.nodes.empty() ? anchor : r.nodes.back();
++                while (r.nodes.empty() && tail + 1 < graph->n_nodes && !used[tail + 1] && graph->nodes[tail + 1]->op == GGML_OP_ADD && is_src_of(graph->nodes[tail + 1], graph->nodes[tail])) {
++                    tail++;
++                }
++                for (int c = first_unused; feeds_next_rms_norm(tail) && c < anchor; ++c) {
++                    if (!used[c] && std::find(current_set.begin(), current_set.end(), c) == current_set.end()) {
++                        return false;
++                    }
++                }
++            }
+             for (int k : r.nodes) {
+                 current_set.push_back(k);
+                 used[k] = true;
+             }
++            if (graph->nodes[anchor]->op == GGML_OP_ADD) {
++                add_epilogue_tail = current_set.back();
++            }
+             for (ggml_tensor * input : r.inputs) {
+                 params->add_alloc_dep(params->user_data, input, r.last);
+             }
+             return true;
+         };
+         place_epilogue(first_unused);
++        auto const &at_add_before_rms_norm = [&]() -> bool {
++            return (graph->nodes[current_set.back()]->op == GGML_OP_ADD || current_set.back() == add_epilogue_tail) && feeds_next_rms_norm(current_set.back());
++        };
+         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
++            if (at_add_before_rms_norm()) {
++                break;
++            }
+             if (used[j]) {
+                 continue;
+             }
+@@ -20523,7 +20552,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+         // Second pass grabs view nodes.
+         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
+-        if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
++        if (graph->nodes[current_set.back()]->op != GGML_OP_ADD && !at_add_before_rms_norm()) {
+             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
+                 if (used[j]) {
+                     continue;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+index 69524f5..97d8347 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+@@ -36,7 +36,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+         }
+         barrier();
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+index 06efd7d..824b38a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+@@ -38,7 +38,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+             sumsh[tid] += sumsh[tid + s];
+         }
+         barrier();
