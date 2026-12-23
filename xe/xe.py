@@ -30,7 +30,9 @@ ASSETS = {
                 "uvk": (REL + "app-b13171-mix-036ab38-windows-x64-vulkan.zip", "d2f37e8814f283af8f75ec906319995f8c0a18666cd93e35207f2776a6864280"),
                 "m": (UP + "llama-b13638-bin-win-rocm-10.0-x64.zip", "5e0fffdb6921c7ba9b1bcec13cb508ad5192d95775dac4c3c95f6fbd38e92a7c"),
                 "mv": (UP + "llama-b13638-bin-win-vulkan-x64.zip", "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05")}}
-VK = ("uvk", "mv")
+REL15 = "https://github.com/unslothai/llama.cpp/releases/download/b13559-mix-79559e3/app-b13559-mix-79559e3-linux-x64-"
+ASSETS["linux"].update(u15=(REL15 + "rocm-gfx1151.tar.gz", "30f026116a2f76b92159c6e09b5cde1ee830d4b2e93b164937ea86eca6ec26c1"), u15vk=(REL15 + "vulkan.tar.gz", "562df61eb61a0bbf9162daa8256c2b8ac8720189deef0d67b3843818867e1280"))
+VK = ("uvk", "mv", "u15vk")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
 Q38 = "unsloth/Qwen3.8-27B-GGUF"; Q38R = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
@@ -512,17 +514,17 @@ def main():
         src = a.studio_src or os.path.join(W, "unsloth")
         if not a.studio_src:
             subprocess.run(["git", "clone", "-q", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
-            subprocess.run(["git", "-C", src, "checkout", "-q", "d079b3489125e1e88ba1e44f7bdd6508a41a6bd2"], check=True, timeout=600)
+            subprocess.run(["git", "-C", src, "checkout", "-q", "da89fd8071a045eeb56bf81d6f0ee1e91c70e353"], check=True, timeout=600)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); status["studio_commit"] = cl; status["torch_gpu"] = cap_gpu
         pb = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "backend_probe.py"), os.path.join(src, "studio")], capture_output=True,
                             text=True, timeout=900, encoding="utf-8", errors="replace")
         open(os.path.join(O, "studio_backend_probe.txt"), "w", encoding="utf-8").write(pb.stdout + pb.stderr)
         log("studio backend probe rc", pb.returncode, (pb.stdout + pb.stderr)[-3000:])
-        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk")}
+        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk"), "hip15": bins.get("u15"), "vk15": bins.get("u15vk")}
         for m in models:
             mp = os.path.join(W, "m", m, os.path.basename(MODELS[m][0][2]))
-            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk")):
+            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk"), ("st15", "auto", "hip15"), ("stvk15", "auto", "vk15")):
                 if not caps_by.get(fb):
                     continue
                 j = os.path.join(O, "sargv", "%s_%s.json" % (m, t)); os.makedirs(os.path.dirname(j), exist_ok=True)
@@ -600,6 +602,9 @@ def main():
         else:
             notes["%s/Uvk" % m] = ["NOT RUN: no Studio capture against the Vulkan asset"]
         mk("M", "m", st, mainline=True)
+        for n_, b_, t_ in (("U15", "u15", "st15"), ("U15vk", "u15vk", "stvk15")):
+            if t_ in S: mk(n_, b_, S[t_]["argv"], {k: v for k, v in S[t_]["env"].items() if k.startswith(keep)})
+            else: notes["%s/%s" % (m, n_)] = ["NOT RUN: no Studio capture against the r15 asset"]
         if m in sj and sj[m]:
             arms.append(strata_arm(W, O, m, sj[m]))
         mk("U_aa", "u", st, senv)
