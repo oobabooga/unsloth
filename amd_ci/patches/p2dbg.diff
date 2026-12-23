@@ -1,0 +1,2818 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 95f153094f..9d8921bace 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -40,6 +40,7 @@ from core.inference.context_window import (
+     _OMITTED_TOOL_EXCHANGE,
+     _calibrated_total,
+     _counted_overflow,
++    _reply_floor,
+     clamp_compaction_headroom_ratio,
+     compact_completed_tool_arguments,
+     context_length_for_prompt_budget,
+@@ -47,8 +48,10 @@ from core.inference.context_window import (
+     estimate_messages_tokens_conservative,
+     group_turns,
+     has_unpriced_media,
++    is_users_turn,
+     prompt_budget,
+     truncate_oldest_messages,
++    window_groups,
+ )
+ from core.inference.instruction_pin import _has_non_text_part, is_substantive
+ from core.inference.mcp_images import is_synthetic_image_turn
+@@ -445,17 +448,20 @@ def _append_to_system(messages: list[dict], block: str) -> list[dict]:
+ 
+ def _live_turn_groups(messages: list[dict]) -> list[list[dict]]:
+     """The tool exchanges of the turn in progress, oldest first: the groups after the newest user
+-    message, minus the last group, which `truncate_oldest_messages` always keeps."""
+-    groups = group_turns(messages)
++    message, minus the last group, which `truncate_oldest_messages` always keeps. Notes of a cut
++    thought go with the call after them, whose place in the turn record names them."""
++    groups = window_groups(messages)
+     newest = next(
+-        (
+-            index
+-            for index in range(len(groups) - 1, -1, -1)
+-            if any(message.get("role") == "user" for message in groups[index])
+-        ),
++        (index for index in range(len(groups) - 1, -1, -1) if is_users_turn(groups[index])),
+         None,
+     )
+-    return [] if newest is None else groups[newest + 1 : -1]
++    live: list[list[dict]] = []
++    for group in [] if newest is None else groups[newest + 1 : -1]:
++        if live and live[-1][-1].get("role") == "user":
++            live[-1] = live[-1] + group
++        else:
++            live.append(group)
++    return live
+ 
+ 
+ def _followup_index(messages: list[dict], source: Optional[list[dict]]) -> Optional[int]:
+@@ -991,6 +997,7 @@ def fit_checkpoint_context(
+     # developer, final and newest user groups; live turn goes oldest first until headroom is free.
+     # Newest first: the turn in progress outranks the recap turns, which take the room left.
+     draft = None
++    live: list = []
+     lost_tail = dropped and sticky_exchanges and not retained
+     if (current_tokens > prompt_target or force_reset or lost_tail) and _resolved(can_reset):
+         if on_evict is not None:
+@@ -1060,7 +1067,15 @@ def fit_checkpoint_context(
+             with_block = False,
+         )
+         measured = projected
+-    if current_tokens > prompt_target:
++    if current_tokens > prompt_target and not (
++        # The newest exchange of a tool turn can be over the line by itself. Dropping the older ones
++        # still leaves the reply more room than sending them all.
++        turn_record is not None
++        and live
++        and is_new_epoch
++        and current_tokens < initial_tokens
++        and current_tokens + _reply_floor(context_length) <= context_length
++    ):
+         # let the rolling fit retry from the originals; any projection made here would be discarded by `_fit_context`
+         from core.inference.context_window import turn_diagnosis  # noqa: PLC0415
+         return messages, {
+@@ -1087,7 +1102,10 @@ def fit_checkpoint_context(
+                 current_tokens,
+                 room = room_for(
+                     prompt_target,
+-                    left = receipt_limit - current_tokens,
++                    # Over the line by the newest exchange alone: a quarter of what the reply gets.
++                    left = receipt_limit - current_tokens
++                    if current_tokens <= prompt_target
++                    else (context_length - current_tokens) // 4,
+                     free = hold_target - current_tokens,
+                 ),
+                 count_tokens = count_tokens,
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index c52533a643..cd241ace4c 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -230,10 +230,56 @@ def group_turns(messages: list[dict]) -> list[list[dict]]:
+     return groups
+ 
+ 
++def goes_on_from_notes(message: dict) -> bool:
++    from core.inference.tool_call_parser import continue_after_length_message
++    return (
++        message.get("role") == "user" and message.get("content") == continue_after_length_message()
++    )
++
++
++def is_users_turn(group: list[dict]) -> bool:
++    return any(
++        message.get("role") == "user" and not goes_on_from_notes(message) for message in group
++    )
++
++
++def window_groups(messages: list[dict]) -> list[list[dict]]:
++    """``group_turns`` with the notes of a cut thought and the message that goes on from them as one
++    group: no turn of the user's, and no part of the call or the question before them."""
++    groups: list[list[dict]] = []
++    for group in group_turns(messages):
++        notes = groups[-1][-1] if groups else {}
++        if (
++            goes_on_from_notes(group[0])
++            and notes.get("role") == "assistant"
++            and not notes.get("tool_calls")
++        ):
++            groups[-1:] = [groups[-1][:-1]] if len(groups[-1]) > 1 else []
++            group = [notes, *group]
++        groups.append(group)
++    return groups
++
++
++class Shortened(dict):
++    """A message shown shorter than the model wrote it. ``source`` is that message: what tracks
++    messages by identity must not take it for dropped."""
++
++    def __init__(self, message: dict, **shown):
++        super().__init__(message, **shown)
++        self.source = source_of(message)
++
++    def __reduce__(self):
++        return dict, (dict(self),)
++
++
++def source_of(message: dict) -> dict:
++    return message.source if isinstance(message, Shortened) else message
++
++
+ def evicted_messages(before: list[dict], after: list[dict]) -> list[dict]:
+     """Messages in ``before`` but not ``after``, by identity: two turns can be byte-identical."""
+-    kept = {id(message) for message in after}
+-    return [message for message in before if id(message) not in kept]
++    kept = {id(source_of(message)) for message in after}
++    return [message for message in before if id(source_of(message)) not in kept]
+ 
+ 
+ def truncate_oldest_messages(
+@@ -249,7 +295,7 @@ def truncate_oldest_messages(
+     if not messages or (keep_ratio >= 1.0 and min_dropped <= 0):
+         return messages, 0
+ 
+-    groups = group_turns(messages)
++    groups = window_groups(messages)
+ 
+     if len(groups) <= 1:
+         return messages, 0
+@@ -260,18 +306,23 @@ def truncate_oldest_messages(
+     dropped = 0
+     protected_ids = protected_message_ids or set()
+     latest_user_group = next(
++        (index for index in range(len(groups) - 1, -1, -1) if is_users_turn(groups[index])),
++        None,
++    )
++    # The only copy of a thought, and what the model wrote of it last holds the notes before it.
++    newest_notes = max(
+         (
+             index
+-            for index in range(len(groups) - 1, -1, -1)
+-            if any(message.get("role") == "user" for message in groups[index])
++            for index in range(1 + (latest_user_group or 0), len(groups))
++            if any(map(goes_on_from_notes, groups[index]))
+         ),
+-        None,
++        default = None,
+     )
+     protected_groups = {
+         index
+         for index, group in enumerate(groups)
+         if index == len(groups) - 1
+-        or index == latest_user_group
++        or index in (latest_user_group, newest_notes)
+         or any(message.get("role") in ("system", "developer") for message in group)
+         or any(id(message) in protected_ids for message in group)
+     }
+@@ -625,6 +676,25 @@ def compact_executed_call_arguments(messages: list[dict], call_id: str) -> list[
+     return _compact_one_call(messages, call_id, None)
+ 
+ 
++# Of a thought that gives way to what its own call returned, how it ended stays.
++_THOUGHT_END_CHARS = 600
++
++
++def without_own_text(messages: list[dict], call_id: str) -> list[dict]:
++    """One just-run call with its arguments compacted, and of a long thought before it only the end:
++    both give way to its result, which is what the model asked for."""
++    shortened = compact_executed_call_arguments(messages, call_id)
++    at = _last_index_with_call(shortened, call_id) if call_id else -1
++    thought = shortened[at].get("reasoning_content") if at >= 0 else None
++    if not isinstance(thought, str) or len(thought) <= 2 * _THOUGHT_END_CHARS:
++        return shortened
++    end = thought[-_THOUGHT_END_CHARS:]
++    end = end.partition(" ")[2] or end
++    # Its own list of calls: later calls of the batch join the copy and its source.
++    cut = Shortened(shortened[at], reasoning_content = end, tool_calls = [*shortened[at]["tool_calls"]])
++    return [*shortened[:at], cut, *shortened[at + 1 :]]
++
++
+ def compact_refused_tool_arguments(messages: list[dict], call_id: str) -> list[dict]:
+     """Drop declined call's arguments, named as never sent; refusal replies still cost prompt."""
+     return _compact_one_call(messages, call_id, _REFUSED_PHRASE)
+@@ -688,7 +758,7 @@ def _compact_one_call(
+                 continue
+             new_calls.append({**call, "function": {**function, "arguments": replacement}})
+             changed = True
+-        out.append({**message, "tool_calls": new_calls} if changed else message)
++        out.append(Shortened(message, tool_calls = new_calls) if changed else message)
+     return out
+ 
+ 
+@@ -791,7 +861,7 @@ def _with_receipts(
+                 continue
+             function = call["function"]
+             new_calls.append({**call, "function": {**function, "arguments": replacement}})
+-        out.append({**message, "tool_calls": new_calls})
++        out.append(Shortened(message, tool_calls = new_calls))
+     return out, len(replacements)
+ 
+ 
+diff --git a/studio/backend/core/inference/cut_thought.py b/studio/backend/core/inference/cut_thought.py
+index 524be12779..7271562bf6 100644
+--- a/studio/backend/core/inference/cut_thought.py
++++ b/studio/backend/core/inference/cut_thought.py
+@@ -7,9 +7,12 @@ from __future__ import annotations
+ 
+ import dataclasses
+ import hashlib
++import json
++import re
+ import sys
+ import threading
+ import time
++from collections import deque
+ from typing import Callable, Optional
+ 
+ # Own role, so recall tells it from live-branch turns; the branch filter never sees thoughts.
+@@ -204,6 +207,240 @@ def window_budget(
+     return budget if requested is None or requested < 0 else min(budget, requested)
+ 
+ 
++# Of the room a thought had, a quarter goes to what the model writes down of it, up to these many
++# tokens, and a quarter to the last part of the thought itself.
++NOTES_TOKENS = 600
++_NOTES = (
++    "The context is almost full, so before I go on I write down where I am. What is established so "
++    "far (exact values and formulas), what I tried and ruled out, and what is left to do:\n\n"
++)
++_LAST_PART = "The last part of my reasoning before these notes:\n"
++# Of the request that was cut, what would shape or stop the notes.
++_NOT_FOR_NOTES = (
++    "grammar",
++    "json_schema",
++    "logit_bias",
++    "response_format",
++    "stop",
++    "stream_options",
++)
++
++
++def thought_tail(thought: str, limit: int) -> str:
++    """The end of a thought, from the start of a word."""
++    thought = thought.strip()
++    if len(thought) <= limit:
++        return thought
++    tail = thought[-limit:]
++    return tail[re.match(r"\S*\s*", tail).end() :] or tail
++
++
++def half_the_room(
++    carried: int, *, written: int, spent: int, prompt_tokens: int, window: int
++) -> int:
++    """Characters that fill half the room a cut reply had, for what stays of it. ``written``
++    characters took ``spent`` tokens, and ``carried`` more stood in the prompt already."""
++    per_token = max(1, written) / max(1, spent)
++    room = window - max(0, prompt_tokens - int(carried / per_token))
++    return int(max(room, window // 4) // 2 * per_token)
++
++
++class ReplyRoom:
++    """Tokens to keep free for the reply once the window has cut one off in this request.
++
++    The usual share is a quarter of the window. After a cut it follows the size of the last two
++    replies, up to half the window, and falls back when they get short again."""
++
++    def __init__(self, window: int):
++        self.window = window or 0
++        self._sizes: deque = deque(maxlen = 2)
++        self._cut = False
++
++    def replied(
++        self,
++        tokens: int,
++        cut: bool = False,
++    ) -> None:
++        self._cut = self._cut or cut
++        self._sizes.append(max(0, tokens) * (2 if cut else 1.25))
++
++    @property
++    def tokens(self) -> int:
++        usual = self.window // 4
++        if not self._cut or not self._sizes:
++            return usual
++        return max(usual, min(self.window // 2, int(max(self._sizes))))
++
++    def percent(self, asked: Optional[int]) -> Optional[int]:
++        """The share of the window a prompt may fill, as the "Auto-compact at" setting has it."""
++        if self.window <= 1 or self.tokens <= self.window // 4:
++            return asked
++        ours = 100 * (self.window - self.tokens) // self.window
++        return min(asked, ours) if asked else ours
++
++
++@dataclasses.dataclass(frozen = True)
++class CutThought:
++    """A thought the window cut. ``written`` characters of it took ``spent`` tokens, after a prompt
++    of ``prompt_tokens``; what stands before them came with the prompt."""
++
++    text: str
++    written: int
++    spent: int
++    prompt_tokens: int
++    window: int
++
++    @property
++    def _per_token(self) -> float:
++        return max(1, self.written) / max(1, self.spent)
++
++    @property
++    def _room(self) -> int:
++        """Tokens the whole thought had."""
++        carried = int((len(self.text) - self.written) / self._per_token)
++        return max(self.window - max(0, self.prompt_tokens - carried), 1)
++
++    @property
++    def notes_tokens(self) -> int:
++        return min(NOTES_TOKENS, self._room // 4)
++
++    def _last(self, tokens: int) -> str:
++        return thought_tail(self.text, int(max(0, tokens) * self._per_token))
++
++    def ask_for_notes(
++        self,
++        payload: dict,
++        before: list[dict],
++        shown: bool = True,
++    ) -> dict:
++        """The request in which the model writes them, at the end of its own reply. ``shown``: its
++        template keeps the thought of a message that also has text; without that it is text here."""
++        # The opening above, the end of the thought, and what the estimate of its size may miss.
++        spare = 64 + self._room // 32
++        asked = {key: value for key, value in payload.items() if key not in _NOT_FOR_NOTES}
++        asked.pop("thinking_budget_tokens", None)
++        thought = self._last(self._room - self.notes_tokens - spare)
++        asked.update(
++            messages = [
++                *before,
++                {"role": "assistant", "content": _NOTES, "reasoning_content": thought}
++                if shown
++                else {"role": "assistant", "content": f"{thought}\n\n{_NOTES}"},
++            ],
++            max_tokens = self.notes_tokens,
++            continue_final_message = True,
++            add_generation_prompt = False,
++        )
++        if "tools" in asked:
++            asked["tool_choice"] = "none"
++        return asked
++
++    def carried_on(self, notes: str) -> str:
++        """What stands for the thought in the next prompt."""
++        if not notes.strip():
++            return f"Where I had got to:\n{self._last(self._room // 2)}"
++        return f"{notes.strip()}\n\n{_LAST_PART}{self._last(self._room // 4)}"
++
++
++def notes_alone(text: str) -> str:
++    """Without the last part of the thought, which is there only to go on from."""
++    return text.partition(f"\n\n{_LAST_PART}")[0]
++
++
++def with_newest_notes_alone(messages: list[dict]) -> list[dict]:
++    """The same list when there is nothing to leave out."""
++    from core.inference.context_window import goes_on_from_notes
++
++    for at in range(len(messages) - 1, 0, -1):
++        if goes_on_from_notes(messages[at]):
++            notes = messages[at - 1]
++            text = notes.get("content")
++            short = notes_alone(text) if isinstance(text, str) else text
++            if short == text:
++                break
++            return [*messages[: at - 1], {**notes, "content": short}, *messages[at:]]
++    return messages
++
++
++_ENDS = re.compile(r'"finish_reason"\s*:\s*"')
++_THINKS = re.compile(r'"reasoning_content"\s*:\s*"[^"]')
++_NEXT_PART = 'data: {"choices": [{"index": 0, "delta": {"reasoning_content": "\\n\\n"}}]}'
++
++
++def _events(lines):
++    for line in lines:
++        if line.startswith("data: {"):
++            try:
++                yield json.loads(line[6:])
++            except ValueError:
++                continue
++
++
++def _with_earlier(line: str, tokens: int, timings: dict) -> str:
++    """The closing line of the last request, counting what the ones before it wrote."""
++    for event in _events([line]):
++        usage, own = event.get("usage"), event.get("timings")
++        if usage:
++            for key in {"completion_tokens", "total_tokens"} & set(usage):
++                usage[key] = (usage[key] or 0) + tokens
++        if own:
++            own.update({key: (own.get(key) or 0) + value for key, value in timings.items()})
++        if usage or own:
++            return f"data: {json.dumps(event, ensure_ascii = False)}"
++    return line
++
++
++def read_on(
++    chunks,
++    reopen: Callable,
++    *,
++    thoughts: bool = True,
++):
++    """The stream of one reply that goes on where the window cuts it: ``reopen(thought, said,
++    usage)`` gives the stream of the request that takes it up and the tokens spent on the way
++    there, or None. The caller reads one reply; the lines that end a cut stream are held back, and
++    the last ones count all of it."""
++    tokens, timings, begins = 0, {}, False
++    while True:
++        lines, ending, buffer = [], [], ""
++        for chunk in chunks:
++            *complete, buffer = (buffer + chunk).split("\n")
++            for line in complete:
++                if ending or _ENDS.search(line):
++                    ending.append(line)
++                    continue
++                lines.append(line)
++                if begins and _THINKS.search(line):
++                    begins = False
++                    yield f"{_NEXT_PART}\n"
++                yield f"{line}\n"
++        if buffer:
++            ending.append(buffer)
++        thought, said, finish, usage, own = "", "", None, {}, {}
++        cut = any('"length"' in line for line in ending)
++        for event in _events(lines + ending if cut else ()):
++            usage, own = event.get("usage") or usage, event.get("timings") or own
++            for choice in event.get("choices") or []:
++                delta = choice.get("delta") or {}
++                thought += delta.get("reasoning_content") or ""
++                said += delta.get("content") or ""
++                finish = choice.get("finish_reason") or finish
++        spent = usage.get("completion_tokens") or own.get("predicted_n") or 0
++        print("SEGMENT", json.dumps({"finish": finish, "spent": spent, "thought": [len(thought), thought[:200], thought[-200:]], "said": [len(said), said[:120], said[-120:]], "usage": usage, "lines": len(lines), "ending": ending[-4:]})[:1800], flush=True)
++        more = None
++        if finish == "length" and spent and (said.strip() or (thoughts and thought.strip())):
++            more = reopen(thought, said, {**usage, "completion_tokens": spent})
++        if more is None:
++            for line in ending:
++                yield f"{_with_earlier(line, tokens, timings) if tokens else line}\n"
++            return
++        begins = not said
++        chunks, notes = more
++        tokens += spent + notes
++        for key in ("predicted_n", "predicted_ms"):
++            timings[key] = timings.get(key, 0) + (own.get(key) or 0)
++
++
+ def _persisted(thread_id: str) -> bool:
+     try:
+         from core.rag import conversation_archive
+diff --git a/studio/backend/core/inference/instruction_pin.py b/studio/backend/core/inference/instruction_pin.py
+index bb549fbd51..9340f3f895 100644
+--- a/studio/backend/core/inference/instruction_pin.py
++++ b/studio/backend/core/inference/instruction_pin.py
+@@ -8,7 +8,12 @@ from __future__ import annotations
+ import os
+ import re
+ 
+-from core.inference.context_window import estimate_messages_tokens_dense, group_turns
++from core.inference.context_window import (
++    estimate_messages_tokens_dense,
++    goes_on_from_notes,
++    is_users_turn,
++    window_groups,
++)
+ from utils.current_date_prompt_settings import strip_current_date_update_note
+ 
+ # 80 chars: a typed paragraph is an instruction. No keyword heuristics users trip by accident.
+@@ -97,7 +102,7 @@ def _has_non_text_part(message: dict) -> bool:
+ 
+ def is_substantive(message: dict, *, min_chars: int = INSTRUCTION_MIN_CHARS) -> bool:
+     """Whether a user message is an instruction rather than a nudge to keep going."""
+-    if message.get("role") != "user":
++    if message.get("role") != "user" or goes_on_from_notes(message):
+         return False
+     if _has_non_text_part(message):
+         return True
+@@ -165,14 +170,10 @@ def pinned_instruction_ids(
+     if ceiling <= 0:
+         return set()
+ 
+-    turns = group_turns(messages)
++    turns = window_groups(messages)
+     # The window already protects the newest user group, and recall replaces that dict anyway.
+     newest_user = next(
+-        (
+-            index
+-            for index in range(len(turns) - 1, -1, -1)
+-            if any(m.get("role") == "user" for m in turns[index])
+-        ),
++        (index for index in range(len(turns) - 1, -1, -1) if is_users_turn(turns[index])),
+         None,
+     )
+ 
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 2437b47650..9da3858638 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -78,11 +78,12 @@ from core.inference.context_window import (
+     clamp_compaction_headroom_ratio,
+     local_fit_limits,
+     prompt_budget,
++    prompt_trigger,
+     compact_completed_tool_arguments,
+-    compact_executed_call_arguments,
+     compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
++    source_of,
+     estimate_message_tokens_with_priced_images,
+     _reply_floor,
+     estimate_messages_tokens_conservative,
+@@ -90,6 +91,7 @@ from core.inference.context_window import (
+     evicted_messages,
+     first_changed_message,
+     fit_rolling_context,
++    goes_on_from_notes,
+     has_unpriced_media,
+     image_dimensions,
+     messages_with_priced_images,
+@@ -99,6 +101,7 @@ from core.inference.context_window import (
+     tool_result_budget,
+     turn_is_servable,
+     turn_overflow_tokens,
++    without_own_text,
+ )
+ from core.inference.llama_tool_schema import llama_grammar_tools
+ from core.inference.llama_video_input import video_tools
+@@ -509,9 +512,11 @@ def _fit_with_instruction_pins(
+     anchor_ids = None,
+     on_compacting = None,
+     continue_final_message = False,
++    trims_reply = False,
+     **kwargs,
+ ):
+-    """Pins are recomputed each fit (inline recall swaps the user dict), dropped if they block a fit, and must never mutate the anchor set the caller passed."""
++    """Pins are recomputed each fit (inline recall swaps the user dict), dropped if they block a fit, and must never mutate the anchor set the caller passed.
++    ``trims_reply``: the reply to go on with is this run's own, so it may be shown in part in any chat."""
+     if on_compacting is not None:
+         kwargs["on_evict"] = _once(on_compacting)
+     percent = kwargs.pop("compaction_percent", None)
+@@ -527,9 +532,9 @@ def _fit_with_instruction_pins(
+     fitted, truncation = _fit_pinned(messages, anchor_ids, kwargs)
+     if (
+         continue_final_message
+-        and kwargs.get("keeps_boundary")
++        and (trims_reply or kwargs.get("keeps_boundary"))
+         and not kwargs.get("replay_only")
+-        and _window_exhausted(truncation, window)
++        and _window_exhausted(truncation, window - _reply_floor(window) if trims_reply else window)
+     ):
+         return _fit_visible_replay(fitted, truncation, anchor_ids, kwargs["count_tokens"])
+     return fitted, truncation
+@@ -2113,7 +2118,7 @@ def _live_test(conversation: list[dict], branch: list[dict]) -> Callable[[dict],
+     from core.inference.tools import _RECALL_BLOCK
+ 
+     opener, closer = _RECALL_BLOCK.split("{text}")
+-    live = {id(message) for message in conversation}
++    live = {id(source_of(message)) for message in conversation}
+     recalled = [
+         (message, text)
+         for message in conversation
+@@ -2133,7 +2138,7 @@ def _live_test(conversation: list[dict], branch: list[dict]) -> Callable[[dict],
+                 del recalled[index]
+                 break
+ 
+-    return lambda message: id(message) in live
++    return lambda message: id(source_of(message)) in live
+ 
+ 
+ def _with_transcript_link(messages: list[dict], thread_id: Optional[str]) -> list[dict]:
+@@ -2814,7 +2819,12 @@ def _archive_and_recall(
+             before, fitted = turn_record.originals(before), turn_record.originals(conversation)
+         # A refit can evict a turn still carrying a kept block: archive the client's wording.
+         prefixes = _stored_recall_prefixes(thread_id)
+-        gone = [_without_recall(message, prefixes) for message in evicted_messages(before, fitted)]
++        # A message shown in short is archived as the model wrote it.
++        gone = [
++            _without_recall(source_of(message), prefixes)
++            for message in evicted_messages(before, fitted)
++            if not goes_on_from_notes(message)
++        ]
+         if background:
+             # llama.cpp only: its streams gate the idle-gap worker (`inference_running`).
+             conversation_archive.note_branch(thread_id, before, cancel_check)
+@@ -3619,6 +3629,9 @@ _DEFAULT_STREAM_STALL_TIMEOUT_S = 120.0  # 2 min
+ _MAX_TOOL_CALLS_PER_TURN = 8
+ # The first retry already runs with thinking off; more attempts rarely help.
+ _MAX_LENGTH_CONTINUATIONS = 2
++# Cut replies go on past those two while what they wrote stays under this: in a small window two
++# replies are only a few thousand tokens. A large window passes it within the two.
++_CUT_REPLY_TOKENS = 32_768
+ _CONTINUE_AFTER_LENGTH_STATUS = "Continuing after a long thought..."
+ _CONTINUE_TRUNCATED_ANSWER_STATUS = "Continuing the answer..."
+ _FINAL_ANSWER_TOOL_LIMIT_MESSAGE = (
+@@ -3660,6 +3673,8 @@ _FINAL_ANSWER_RETRY_NUDGE = (
+ )
+ # Below this a tool result carries only the cut notice; the floor catches a collapse to zero.
+ _MIN_USEFUL_RESULT_TOKENS = 64
++# Below this a short error no longer fits, so the call that ran gives up its own text for the result.
++_SHORT_RESULT_TOKENS = 256
+ _LEAD_RAW_THINK_RE = re.compile(r"\A\s*(?:\[THINK\].*?\[/THINK\]|<think>.*?</think>)", re.DOTALL)
+ # llama.cpp's default per-image embedding cap plus mtmd's delimiters, when the admission figure is out of reach.
+ _FALLBACK_IMAGE_TOKENS = 4096 + 128
+@@ -63152,21 +63167,30 @@ class LlamaCppBackend:
+                     yield {"type": "context_truncated", **truncation}
+             except Exception as exc:
+                 logger.warning("Could not preflight the rolling context window: %s", exc)
+-        _budget = self._window_thinking_budget(
+-            openai_messages,
+-            None,
+-            max_tokens,
+-            thinking_budget_tokens,
+-            enable_thinking,
+-            _reasoning_kw,
+-            bool(payload.get("continue_final_message")),
+-            cancel_event,
+-            recoverable = (
+-                record_cut_thought
+-                and _request_uses_checkpoint(context_policy)
+-                and (_can_reset if retry_preflight_context_length is not None else _retry_can_reset)
+-            ),
+-        )
++
++        def _closing_budget(sent):
++            return self._window_thinking_budget(
++                sent["messages"],
++                None,
++                max_tokens,
++                thinking_budget_tokens,
++                enable_thinking,
++                _reasoning_kw,
++                bool(sent.get("continue_final_message")),
++                cancel_event,
++                recoverable = (
++                    record_cut_thought
++                    and _request_uses_checkpoint(context_policy)
++                    and (
++                        _can_reset
++                        if retry_preflight_context_length is not None
++                        else _retry_can_reset
++                    )
++                ),
++            )
++
++        _reopens_thoughts = self._reopens_thoughts(context_overflow)
++        _budget = thinking_budget_tokens if _reopens_thoughts else _closing_budget(payload)
+         if _budget is not None:
+             payload["thinking_budget_tokens"] = _budget
+         answer_stops = self._answer_stops(stop, enable_thinking, _reasoning_kw)
+@@ -63259,6 +63283,15 @@ class LlamaCppBackend:
+                     cancel_event,
+                     first_token_deadline = first_token_deadline,
+                 )
++                if self._reopens_replies(context_overflow):
++                    from core.inference.cut_thought import read_on
++                    chunks = read_on(
++                        chunks,
++                        self._reply_reader(
++                            payload, cancel_event, resumed_reasoning, _closing_budget, thread_id
++                        ),
++                        thoughts = _reopens_thoughts,
++                    )
+                 if repair_marco:
+                     chunks = repair_marco_reasoning_stream(
+                         chunks, expect_answer_boundary = expect_marco_answer_boundary
+@@ -63498,6 +63531,181 @@ class LlamaCppBackend:
+         count = len(tokens) if isinstance(tokens, list) else -(-len(reasoning) // 4)
+         return min(count, int(completion_tokens))
+ 
++    def _reopens_thoughts(self, context_overflow: Optional[str]) -> bool:
++        """Whether a thought the window cuts goes on in a new request, so that none has to be closed."""
++        return bool(
++            self._supports_reasoning
++            and self._reopens_replies(context_overflow)
++            and os.environ.get("UNSLOTH_CHECKPOINT_REASONING", "unlimited") == "unlimited"
++        )
++
++    def _reopens_replies(self, context_overflow: Optional[str]) -> bool:
++        return bool(
++            getattr(self, "_resumes_thoughts", False)
++            and not getattr(self, "_is_diffusion", False)
++            and context_overflow == "truncate_oldest"
++            and self._effective_context_length
++        )
++
++    def _carry_on(self, payload, thought, written, usage, cancel_event) -> tuple[str, int]:
++        """What stands for a thought the window cut in the next prompt: the model's own notes of it,
++        for which it is asked here, and its last part. With the tokens the notes took."""
++        from core.inference.chat_template_helpers import neutralize_control_markup_in_messages
++        from core.inference.cut_thought import CutThought
++
++        before = list(payload["messages"])
++        if payload.get("continue_final_message"):
++            before.pop()
++        cut = CutThought(
++            thought,
++            written,
++            int(usage.get("completion_tokens") or 0),
++            int(usage.get("prompt_tokens") or 0),
++            self._effective_context_length,
++        )
++        asked = cut.ask_for_notes(payload, before, shown = bool(self._thought_close()))
++        asked["messages"][-1:] = neutralize_control_markup_in_messages(
++            asked["messages"][-1:], None, self.markup_profile
++        )
++        notes, spent = "", 0
++        try:
++            url = f"{self.base_url}/v1/chat/completions"
++            with self._open_stream(url, asked, cancel_event) as (response, deadline):
++                text = "".join(
++                    self._iter_text_cancellable(
++                        response, cancel_event, first_token_deadline = deadline
++                    )
++                )
++            for line in text.split("\n"):
++                event = json.loads(line[6:]) if line.startswith("data: {") else {}
++                for choice in event.get("choices") or ():
++                    notes += (choice.get("delta") or {}).get("content") or ""
++                    spent += 1
++                spent = (
++                    _backfill_usage_from_timings(event.get("usage"), event.get("timings")) or {}
++                ).get("completion_tokens") or spent
++        except Exception:
++            # The last part of the thought is there without them.
++            logger.info("No notes of the cut thought", exc_info = True)
++        logger.info(
++            "Thought cut off after %d tokens; going on from %d characters of notes and its last part",
++            cut.spent,
++            len(notes),
++        )
++        return cut.carried_on(notes), spent
++
++    def _with_open_answer(self, payload: dict, said: str, thread_id) -> Optional[list[dict]]:
++        """The prompt in which a cut answer goes on, or None where no window holds it. An answer
++        longer than the window is shown by how it began and its last part."""
++        from core.inference.chat_template_helpers import (
++            neutralize_control_markup_in_messages,
++            trailing_assistant_text,
++        )
++
++        window = self._effective_context_length
++        messages = list(payload["messages"])
++        if payload.get("continue_final_message"):
++            said = (trailing_assistant_text(messages) or "") + said
++            messages.pop()
++        messages.append({"role": "assistant", "content": said})
++
++        def _count(fitted):
++            return self.count_chat_tokens(
++                neutralize_control_markup_in_messages(
++                    self._countable_messages(fitted), None, self.markup_profile
++                ),
++                None,
++                None,
++                strict = True,
++                chat_template_kwargs = payload.get("chat_template_kwargs"),
++                continue_final_message = True,
++            )
++
++        try:
++            fitted, _truncation = _fit_with_instruction_pins(
++                messages,
++                continue_final_message = True,
++                trims_reply = True,
++                keeps_boundary = _keeps_compaction_boundary(thread_id),
++                context_length = window,
++                max_tokens = _reply_floor(window),
++                count_tokens = _count,
++                estimate_message = self._estimate_countable_message,
++            )
++            if _count(fitted) + _reply_floor(window) > window:
++                return None
++        except Exception:
++            logger.debug("a cut answer could not be measured", exc_info = True)
++            return None
++        return neutralize_control_markup_in_messages(fitted, None, self.markup_profile)
++
++    def _reply_reader(self, payload, cancel_event, thought, closing_budget, thread_id):
++        """``reopen`` for `cut_thought.read_on`: the request that goes on after a cut reply."""
++        from core.inference.chat_template_helpers import neutralize_control_markup_in_messages
++
++        window = self._effective_context_length
++        url = f"{self.base_url}/v1/chat/completions"
++        before = payload["messages"][: -1 if thought else None]
++        cuts, last = [0, 0], [payload]
++
++        def _read(sent):
++            with self._open_stream(url, sent, cancel_event) as (response, deadline):
++                yield from self._iter_text_cancellable(
++                    response, cancel_event, first_token_deadline = deadline
++                )
++
++        def _stopped():
++            return cancel_event is not None and cancel_event.is_set()
++
++        def reopen(written, said, usage):
++            spent, notes = usage["completion_tokens"], 0
++            cap = payload.get("max_tokens")
++            left = cap - cuts[1] - spent if cap and cap < window else None
++            over = cuts[0] >= _MAX_LENGTH_CONTINUATIONS and cuts[1] >= _CUT_REPLY_TOKENS
++            if (
++                over
++                or (left is not None and left <= 0)
++                or _stopped()
++                or is_repetition_dominated(said or written)
++                # A grammar starts over with each request.
++                or (said and payload.get("grammar"))
++            ):
++                return None
++            sent = dict(payload)
++            if said:
++                sent["messages"] = self._with_open_answer(last[0], said, thread_id)
++                if sent["messages"] is None:
++                    return None
++                sent.update(continue_final_message = True, add_generation_prompt = False)
++            else:
++                begun = "" if cuts[0] else thought
++                text, notes = self._carry_on(
++                    last[0], begun + written, len(written), usage, cancel_event
++                )
++                if _stopped():
++                    return None
++                carried = [
++                    {"role": "assistant", "content": text},
++                    {"role": "user", "content": _continue_after_length_message()},
++                ]
++                sent["messages"] = [
++                    *before,
++                    *neutralize_control_markup_in_messages(carried, None, self.markup_profile),
++                ]
++                sent.pop("continue_final_message", None)
++                sent.pop("add_generation_prompt", None)
++            cuts[0], cuts[1] = cuts[0] + 1, cuts[1] + spent + notes
++            if left is not None:
++                sent["max_tokens"] = max(1, left - notes)
++            if not said and cuts[0] >= _MAX_LENGTH_CONTINUATIONS and cuts[1] >= _CUT_REPLY_TOKENS:
++                budget = closing_budget(sent)
++                if budget is not None:
++                    sent["thinking_budget_tokens"] = budget
++            last[0] = sent
++            return _read(sent), notes
++
++        return reopen
++
+     def _window_thinking_budget(
+         self,
+         messages: list[dict],
+@@ -63647,10 +63855,16 @@ class LlamaCppBackend:
+             ).get("content")
+             if isinstance(text, str) and text.strip():
+                 kept = text.strip()
++        return kept, self._thought_close()
++
++    def _thought_close(self) -> str:
++        """What the template writes between a thought and its answer; empty when it drops the thought."""
++        from core.inference import cut_thought
++
+         cache_key = getattr(self, "_model_identifier", None) or self.base_url
+         cached = getattr(self, "_thought_close_marker", None)
+         if cached is not None and cached[0] == cache_key:
+-            return kept, cached[1]
++            return cached[1]
+         close = cut_thought.close_marker_from_template(
+             lambda messages: (
+                 self._llama_post_json(
+@@ -63660,7 +63874,7 @@ class LlamaCppBackend:
+             ).get("prompt")
+         )
+         self._thought_close_marker = (cache_key, close)
+-        return kept, close
++        return close
+ 
+     # ── Tool-calling agentic loop ──────────────────────────────
+ 
+@@ -63832,7 +64046,7 @@ class LlamaCppBackend:
+         def _new_to_branch(current: list[dict]) -> list[dict]:
+             return [
+                 message
+-                for message in current
++                for message in map(source_of, current)
+                 if id(message) not in _live_branch_ids
+                 and id(message) not in _projected
+                 and not _turn_record.owns(message)
+@@ -64290,13 +64504,31 @@ class LlamaCppBackend:
+ 
+         def _recovery_turn(rows):
+             for i in range(len(rows) - 1, -1, -1):
+-                if (
+-                    rows[i].get("role") == "user"
+-                    and rows[i].get("content") != _continue_after_length_message()
+-                ):
++                if rows[i].get("role") == "user" and not goes_on_from_notes(rows[i]):
+                     return rows[i:]
+             return rows
+ 
++        def _shorten_notes(rows, tools, reasoning_kw):
++            """Once the model went on to a call, the last part of its cut thought is the first to
++            go from a prompt that gets full."""
++            short = with_newest_notes_alone(rows)
++            if short is rows or not self._effective_context_length:
++                return
++            target = prompt_budget(
++                *local_fit_limits(
++                    self._effective_context_length, _iteration_max_tokens, compaction_percent
++                )
++            )
++            try:
++                if _fit_count_tokens(rows, tools, reasoning_kw) <= target * 3 // 4:
++                    return
++            except Exception:
++                logger.debug("notes of a cut thought: prompt count failed", exc_info = True)
++                return
++            _extend_live_branch(rows)
++            _projected.update((id(new), new) for new, old in zip(short, rows) if new is not old)
++            rows[:] = short
++
+         def _evict_until_it_fits(
+             candidate,
+             tools,
+@@ -64311,6 +64543,7 @@ class LlamaCppBackend:
+                 _fitted, _truncation = _fit_with_instruction_pins(
+                     list(candidate),
+                     continue_final_message = continue_flag,
++                    trims_reply = continue_flag,
+                     keeps_boundary = continue_flag and _keeps_compaction_boundary(thread_id),
+                     context_length = self._effective_context_length,
+                     # Room the continuation needs, not the caller's cap (a small cap overstates room).
+@@ -64385,6 +64618,23 @@ class LlamaCppBackend:
+                 return None
+             return max(0, max_tokens - _accumulated_completion_tokens - spent_this_attempt)
+ 
++        _reopens_thoughts = self._reopens_thoughts(context_overflow)
++
++        def _cut_replies_go_on():
++            return (
++                _length_continuations < _MAX_LENGTH_CONTINUATIONS
++                or _cut_reply_tokens < _CUT_REPLY_TOKENS
++            )
++
++        def _thoughts_go_on():
++            """Whether a thought the window cuts is taken up where it stopped, so none is forced shut."""
++            return bool(
++                _reopens_thoughts
++                and requested_choice == "auto"
++                and _edit_draft is None
++                and _cut_replies_go_on()
++            )
++
+         # A forced function applies until the model produces it; execution or denial resolves it.
+         _forced_choice_resolved = _auto_satisfies_forced_choice
+         # Continuations get a credit so they don't consume the caller's tool budget.
+@@ -64397,9 +64647,13 @@ class LlamaCppBackend:
+         # Resent on the final pass with tool_choice "none": tools head the system prompt.
+         _last_sent_tools = None
+         _handoff_enabled = os.environ.get("UNSLOTH_WARM_HANDOFF") == "1"
++        from core.inference.cut_thought import ReplyRoom, with_newest_notes_alone
+         from core.inference.edit_draft import EditDraft, SUBMIT_LINES, pending_call_note
+ 
+         _edit_draft = None
++        _calls_go_on = self._reopens_replies(context_overflow)
++        _reply_room = ReplyRoom(self._effective_context_length)
++        _cut_reply_tokens = 0
+         _retry_pins = ()
+         iteration = -1
+         # Cap is across the whole conversation, seeded with already promoted images.
+@@ -64555,6 +64809,7 @@ class LlamaCppBackend:
+             _preflight_succeeded = False
+             _full_reply = None
+             _round_anchors = _rolling_anchor_ids
++            _fit_percent = _reply_room.percent(compaction_percent)
+             if _retry_pins:
+                 _round_anchors = _round_anchors.union(map(id, _retry_pins))
+                 _retry_pins = ()
+@@ -64601,6 +64856,7 @@ class LlamaCppBackend:
+                         turn_record = _turn_record,
+                         checkpoint_source = _request_branch,
+                         retain_tool_receipts = True,
++                        trims_reply = _length_continuations > 0,
+                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                         can_reset = _iteration_can_reset,
+                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
+@@ -64613,7 +64869,7 @@ class LlamaCppBackend:
+                         recovering_thought = recovering_thought,
+                         archive_health = _archive_health,
+                         **_compaction_fit_kwargs(
+-                            context_policy, compaction_headroom_ratio, compaction_percent
++                            context_policy, compaction_headroom_ratio, _fit_percent
+                         ),
+                     )
+                     if (
+@@ -64629,6 +64885,13 @@ class LlamaCppBackend:
+                     _loop_cut = _loop_cut or bool(truncation and truncation.get("dropped_messages"))
+                     _release_recalled(conversation, truncation)
+                     _fit_recall_cap = float("inf")
++                    if _fit_percent != compaction_percent and truncation:
++                        # Recall must not take back the room this fit kept for the reply.
++                        _fit_recall_cap = max(
++                            0,
++                            prompt_trigger(self._effective_context_length, _fit_percent)
++                            - int(truncation.get("prompt_tokens_after") or 0),
++                        )
+                     if (
+                         _retry_whole_document
+                         and not _initial_searches_sent
+@@ -64952,6 +65215,7 @@ class LlamaCppBackend:
+                         turn_record = _turn_record,
+                         checkpoint_source = _request_branch,
+                         retain_tool_receipts = True,
++                        trims_reply = _length_continuations > 0,
+                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                         can_reset = _can_reset_epoch(
+                             thread_id,
+@@ -64960,7 +65224,7 @@ class LlamaCppBackend:
+                         ),
+                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
+                         **_compaction_fit_kwargs(
+-                            context_policy, compaction_headroom_ratio, compaction_percent
++                            context_policy, compaction_headroom_ratio, _fit_percent
+                         ),
+                     )
+                     if (
+@@ -65111,25 +65375,29 @@ class LlamaCppBackend:
+                                     _reply_target,
+                                     _where,
+                                 )
+-                _budget = self._window_thinking_budget(
+-                    conversation,
+-                    safe_tools,
+-                    _iteration_max_tokens,
+-                    thinking_budget_tokens,
+-                    enable_thinking,
+-                    payload.get("chat_template_kwargs"),
+-                    bool(payload.get("continue_final_message")),
+-                    cancel_event,
+-                    recoverable = (
+-                        record_cut_thought
+-                        and _preflight_succeeded
+-                        and not _archive_health.get("degraded")
+-                        and _iteration_can_reset
+-                        and not _edit_draft
+-                        and _request_uses_checkpoint(context_policy)
+-                    ),
+-                    auto_resume = requested_choice == "auto"
+-                    and _length_continuations < _MAX_LENGTH_CONTINUATIONS,
++                _budget = (
++                    thinking_budget_tokens
++                    if _thoughts_go_on()
++                    else self._window_thinking_budget(
++                        conversation,
++                        safe_tools,
++                        _iteration_max_tokens,
++                        thinking_budget_tokens,
++                        enable_thinking,
++                        payload.get("chat_template_kwargs"),
++                        bool(payload.get("continue_final_message")),
++                        cancel_event,
++                        recoverable = (
++                            record_cut_thought
++                            and _preflight_succeeded
++                            and not _archive_health.get("degraded")
++                            and _iteration_can_reset
++                            and not _edit_draft
++                            and _request_uses_checkpoint(context_policy)
++                        ),
++                        auto_resume = requested_choice == "auto"
++                        and _length_continuations < _MAX_LENGTH_CONTINUATIONS,
++                    )
+                 )
+                 if _budget is not None:
+                     payload["thinking_budget_tokens"] = _budget
+@@ -65860,7 +66128,7 @@ class LlamaCppBackend:
+                             _iter_finish_reason == "length"
+                             and _partial_answer
+                             and not tool_calls_acc
+-                            and _length_continuations < _MAX_LENGTH_CONTINUATIONS
++                            and _cut_replies_go_on()
+                         ):
+                             # Refuse to continue repetitive output, or the echo is stitched into the answer.
+                             if is_repetition_dominated(_partial_answer):
+@@ -65872,10 +66140,9 @@ class LlamaCppBackend:
+                             else:
+                                 _length_continuations += 1
+                                 logger.info(
+-                                    "Answer cut off at %d chars; continuing %d/%d",
++                                    "Answer cut off at %d chars; continuing (%d)",
+                                     len(_partial_answer),
+                                     _length_continuations,
+-                                    _MAX_LENGTH_CONTINUATIONS,
+                                 )
+                                 # Candidate first: an unservable retry must not spend conversation or usage.
+                                 _cand_c = list(conversation)
+@@ -65896,7 +66163,11 @@ class LlamaCppBackend:
+                                 _fits_c = _cap_left_c != 0 and _loop_continuation_fits(
+                                     _cand_c, safe_tools, _reasoning_kw, True
+                                 )
+-                                pins = _recovery_turn(_cand_c) if _last_progress else ()
++                                pins = (
++                                    _recovery_turn(_cand_c)
++                                    if _last_progress and not _calls_go_on
++                                    else ()
++                                )
+                                 if _cap_left_c != 0 and not _fits_c:
+                                     _evicted_c = _evict_until_it_fits(
+                                         _cand_c, safe_tools, _reasoning_kw, True, set(map(id, pins))
+@@ -65924,6 +66195,7 @@ class LlamaCppBackend:
+                                     _accumulated_completion_tokens += _fu_c.get(
+                                         "completion_tokens", 0
+                                     )
++                                    _cut_reply_tokens += _spent_c
+                                     _it_c = _iter_timings or {}
+                                     _accumulated_predicted_ms += _it_c.get("predicted_ms", 0)
+                                     _accumulated_predicted_n += _it_c.get("predicted_n", 0)
+@@ -65936,24 +66208,53 @@ class LlamaCppBackend:
+                                     }
+                                     continue
+ 
++                        _goes_on = _thoughts_go_on() and not is_repetition_dominated(
++                            reasoning_accum
++                        )
+                         if (
+                             _iter_finish_reason == "length"
+                             and not content_accum.strip()
+                             and reasoning_accum.strip()
+-                            and _length_continuations < _MAX_LENGTH_CONTINUATIONS
+-                            and _last_progress != _unfinished_thought_progress(reasoning_accum)
+-                            and not (
+-                                _preflight_succeeded
+-                                and _iteration_can_reset
+-                                and not (tool_controller.history or _auto or _mcp_auto)
+-                                and _edit_draft is None
+-                                and record_cut_thought
+-                                and thread_id
+-                                and _loop_budget_left(0) is None
+-                                and _request_uses_checkpoint(context_policy)
+-                                and not _archive_is_degraded()
++                            and (
++                                _goes_on
++                                or _length_continuations < _MAX_LENGTH_CONTINUATIONS
++                                and _last_progress != _unfinished_thought_progress(reasoning_accum)
++                                and not (
++                                    _preflight_succeeded
++                                    and _iteration_can_reset
++                                    and not (tool_controller.history or _auto or _mcp_auto)
++                                    and _edit_draft is None
++                                    and record_cut_thought
++                                    and thread_id
++                                    and _loop_budget_left(0) is None
++                                    and _request_uses_checkpoint(context_policy)
++                                    and not _archive_is_degraded()
++                                )
+                             )
+                         ):
++                            _fu_l = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
++                            _spent_l = _fu_l.get("completion_tokens", 0) or int(
++                                payload.get("max_tokens") or 0
++                            )
++                            _progress, _notes_l = (
++                                # The stream holds only the resumed thought's tail.
++                                _unfinished_thought_progress(_resumed_reasoning + reasoning_accum),
++                                0,
++                            )
++                            if _goes_on and _loop_budget_left(_spent_l) != 0:
++                                yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
++                                _progress, _notes_l = self._carry_on(
++                                    payload,
++                                    _resumed_reasoning + reasoning_accum,
++                                    len(reasoning_accum),
++                                    {**_fu_l, "completion_tokens": _spent_l},
++                                    cancel_event,
++                                )
++                                if cancel_event is not None and cancel_event.is_set():
++                                    return
++                                _cut_reply_tokens += _spent_l + _notes_l
++                                _reply_room.replied(_spent_l, cut = True)
++                                _accumulated_completion_tokens += _notes_l
+                             _length_continuations += 1
+                             _cand_l = list(conversation)
+                             if (
+@@ -65963,16 +66264,10 @@ class LlamaCppBackend:
+                                 and _cand_l[-1].get("content") == _continue_after_length_message()
+                             ):
+                                 del _cand_l[-2:]
+-                            _last_progress = _unfinished_thought_progress(reasoning_accum)
++                            _last_progress = _progress
+                             append_assistant_turn(
+                                 _cand_l,
+-                                {
+-                                    "role": "assistant",
+-                                    # The stream holds only the resumed thought's tail.
+-                                    "content": _unfinished_thought_progress(
+-                                        _resumed_reasoning + reasoning_accum
+-                                    ),
+-                                },
++                                {"role": "assistant", "content": _progress},
+                                 continue_final_message = continue_final_message,
+                             )
+                             if _resumed_reasoning:
+@@ -65983,14 +66278,10 @@ class LlamaCppBackend:
+                                     "content": _continue_after_length_message(),
+                                 }
+                             )
+-                            _fu_l = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+-                            _spent_l = _fu_l.get("completion_tokens", 0) or int(
+-                                payload.get("max_tokens") or 0
+-                            )
+                             _cap_left_l = _loop_budget_left(_spent_l)
+                             pins = (
+                                 _recovery_turn(_cand_l)
+-                                if tool_controller.history or _auto or _mcp_auto
++                                if not _goes_on and (tool_controller.history or _auto or _mcp_auto)
+                                 else ()
+                             )
+                             _fits_l = _cap_left_l != 0 and _loop_continuation_fits(
+@@ -66003,7 +66294,8 @@ class LlamaCppBackend:
+                                 if _evicted_l is not None and _loop_continuation_fits(
+                                     _evicted_l, safe_tools, _reasoning_kw
+                                 ):
+-                                    _cand_l = _evicted_l
++                                    # The next round's fit makes the room, and leaves a record.
++                                    _cand_l = _cand_l if _goes_on else _evicted_l
+                                     _fits_l = True
+                             if _cap_left_l == 0 or not _fits_l:
+                                 logger.info(
+@@ -66514,15 +66806,17 @@ class LlamaCppBackend:
+                     return
+ 
+                 # Progress made: reset stall counters and restore thinking.
+-                _length_continuations = 0
++                _length_continuations = _cut_reply_tokens = 0
+                 _thought_before_retries = ""
+                 _last_progress = None
+                 # Captured before the reset: later records must merge into a resumed partial.
+                 _merge_into_partial = continue_final_message
+                 continue_final_message = _caller_continue_final_message
+-                _accumulated_completion_tokens += (
++                _replied_tokens = (
+                     _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+                 ).get("completion_tokens", 0)
++                _reply_room.replied(_replied_tokens)
++                _accumulated_completion_tokens += _replied_tokens
+                 _it = _iter_timings or {}
+                 _accumulated_predicted_ms += _it.get("predicted_ms", 0)
+                 _accumulated_predicted_n += _it.get("predicted_n", 0)
+@@ -66673,10 +66967,12 @@ class LlamaCppBackend:
+                             continue_final_message = _merge_into_partial,
+                         )
+                         assistant_appended = True
++                        _shorten_notes(conversation, safe_tools, _reasoning_kw)
+                     else:
+-                        assistant_msg.setdefault("tool_calls", []).append(
+-                            decision.as_assistant_tool_call()
+-                        )
++                        _next_call = decision.as_assistant_tool_call()
++                        assistant_msg.setdefault("tool_calls", []).append(_next_call)
++                        if source_of(assistant_msg) is not assistant_msg:
++                            source_of(assistant_msg)["tool_calls"].append(_next_call)
+ 
+                     # Bypass wins here too, so a direct internal caller with both
+                     # flags never prompts. "auto" pauses only high-risk calls; "off"
+@@ -66818,9 +67114,15 @@ class LlamaCppBackend:
+                     _compacted_turn_tokens: Optional[int] = None
+                     # Prompt ceiling the rescue priced this result against; set inside the worker-thread closure.
+                     _rescue_ceiling: list = [None]
+-                    _reset_price = []
+-
+-                    def _after_reset(probe, room = None):
++                    # What the result may cost with this call's own text kept, set when that is too little.
++                    _room_beside_call: list = [None]
++                    _reset_price: dict = {}
++
++                    def _after_reset(
++                        probe,
++                        room = None,
++                        shorten_call = False,
++                    ):
+                         if not (
+                             _preflight_succeeded
+                             and not forced_name
+@@ -66839,15 +67141,16 @@ class LlamaCppBackend:
+                             )
+                         ):
+                             return None
+-                        if not _reset_price:
++                        shorten_call = shorten_call or _compact_after_execution
++                        if shorten_call not in _reset_price:
++                            _reset_price[shorten_call] = None
+                             from core.inference.checkpoint import fit_checkpoint_context
+                             from core.inference.context_window import truncate_oldest_messages
++
+                             try:
+                                 pending = [*conversation, probe]
+-                                if _compact_after_execution:
+-                                    pending = compact_executed_call_arguments(
+-                                        pending, decision.tool_call_id
+-                                    )
++                                if shorten_call:
++                                    pending = without_own_text(pending, decision.tool_call_id)
+                                 if (
+                                     not _iteration_can_reset
+                                     or not _request_uses_checkpoint(context_policy)
+@@ -66889,8 +67192,8 @@ class LlamaCppBackend:
+                                         )
+                                     else:
+                                         price = None
+-                                    _reset_price.append(price)
+-                                    return _reset_price[0]
++                                    _reset_price[shorten_call] = price
++                                    return price
+                                 _, preview = fit_checkpoint_context(
+                                     pending,
+                                     context_length = self._effective_context_length,
+@@ -66908,15 +67211,36 @@ class LlamaCppBackend:
+                                     headroom_ratio = compaction_headroom_ratio,
+                                     force_reset = True,
+                                 )
+-                                _reset_price.append(
+-                                    preview["prompt_tokens_after"]
+-                                    if preview and preview.get("checkpoint_started")
+-                                    else None
+-                                )
++                                if preview and preview.get("checkpoint_started"):
++                                    _reset_price[shorten_call] = preview["prompt_tokens_after"]
+                             except Exception:
+                                 logger.debug("Tool result checkpoint preview failed", exc_info = True)
+-                                _reset_price.append(None)
+-                        return _reset_price[0]
++                        return _reset_price[shorten_call]
++
++                    def _room_without_own_text(probe, max_result_tokens, pending_tokens):
++                        """(tokens for the result, prompt tokens) with this call's text shortened, or None."""
++                        pending = [*conversation, probe]
++                        shortened = without_own_text(pending, decision.tool_call_id)
++                        if all(new is old for new, old in zip(shortened, pending)):
++                            return None
++                        try:
++                            price = _fit_count_tokens(shortened, safe_tools, _reasoning_kw)
++                        except Exception:
++                            logger.debug(
++                                "result budget: shortened call count failed", exc_info = True
++                            )
++                            return None
++                        reset = _after_reset(probe, 0, shorten_call = True)
++                        if reset is not None:
++                            price = min(price, reset)
++                        return (
++                            tool_result_budget(
++                                self._effective_context_length,
++                                max_result_tokens,
++                                price + pending_tokens,
++                            ),
++                            price,
++                        )
+ 
+                     if self._effective_context_length:
+                         # This iteration's cap, like every other sizing decision in it.
+@@ -67006,7 +67330,7 @@ class LlamaCppBackend:
+                                         continue
+                                 # The refusal renders the call arguments, so compact them too or the next generation overflows the window; nothing ran, so nothing on disk reflects them.
+                                 if decision.tool_call_id:
+-                                    _as_if_run = compact_executed_call_arguments(
++                                    _as_if_run = without_own_text(
+                                         [*conversation, _probe_message],
+                                         decision.tool_call_id,
+                                     )
+@@ -67383,6 +67707,32 @@ class LlamaCppBackend:
+                                             _result_budget = max(
+                                                 _result_budget, _freed // (len(_pending) + 1)
+                                             )
++                                if (
++                                    _result_budget < _SHORT_RESULT_TOKENS
++                                    and decision.tool_call_id
++                                    and _exact_prompt_tokens is not None
++                                ):
++                                    # The next fit shortens this call anyway once it is over the budget, so the result need not be lost first.
++                                    _own = _room_without_own_text(
++                                        _size_probe,
++                                        _result_max_tokens,
++                                        _pending_args,
++                                    )
++                                    if _own is not None:
++                                        _own_budget = _own[0] // (len(_pending) + 1)
++                                        if _own_budget > _result_budget:
++                                            logger.info(
++                                                "Result budget for %s was %d beside its own "
++                                                "text; it is %d with that text shortened",
++                                                decision.tool_name,
++                                                _result_budget,
++                                                _own_budget,
++                                            )
++                                            _room_beside_call[0] = (
++                                                _exact_prompt_tokens + _result_budget
++                                            )
++                                            _result_budget = _own_budget
++                                            _spent = min(_spent, _own[1])
+                                 kwargs["result_budget_tokens"] = _result_budget
+                                 _last_result_budget[0] = kwargs["result_budget_tokens"]
+                                 # Known before the tool runs; the repeat guard below would only reach it three calls later.
+@@ -67593,11 +67943,19 @@ class LlamaCppBackend:
+                     )
+                     if _completion_images:
+                         batch_mcp_images.append(_completion_images)
+-                    if _compact_after_execution and decision.tool_call_id:
++                    _shorten_call = _compact_after_execution
++                    if _room_beside_call[0] is not None and not _shorten_call:
++                        # A result that fits beside the call leaves the call as the model wrote it.
++                        try:
++                            _shorten_call = (
++                                _fit_count_tokens(conversation, safe_tools, _reasoning_kw)
++                                > _room_beside_call[0]
++                            )
++                        except Exception:
++                            _shorten_call = True
++                    if _shorten_call and decision.tool_call_id:
+                         _before_len = len(json.dumps(conversation, default = str))
+-                        conversation[:] = compact_executed_call_arguments(
+-                            conversation, decision.tool_call_id
+-                        )
++                        conversation[:] = without_own_text(conversation, decision.tool_call_id)
+                         logger.info(
+                             "Compacted %s arguments after running it: %d -> %d chars",
+                             decision.tool_name,
+@@ -67893,6 +68251,7 @@ class LlamaCppBackend:
+                     turn_record = _turn_record,
+                     checkpoint_source = _request_branch,
+                     retain_tool_receipts = True,
++                    trims_reply = _length_continuations > 0,
+                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                     can_reset = _final_can_reset,
+                     reserve_tokens = _conversation_recall_reserve(thread_id),
+@@ -67994,14 +68353,18 @@ class LlamaCppBackend:
+                 stream_payload["logit_bias"] = _with_banned_token(logit_bias, _final_opener_id)
+         if _reasoning_kw is not None:
+             stream_payload["chat_template_kwargs"] = _reasoning_kw
+-        _budget = self._window_thinking_budget(
+-            conversation,
+-            _final_tools,
+-            _final_max_tokens,
+-            thinking_budget_tokens,
+-            enable_thinking,
+-            _reasoning_kw,
+-            cancel_event = cancel_event,
++        _budget = (
++            thinking_budget_tokens
++            if _reopens_thoughts
++            else self._window_thinking_budget(
++                conversation,
++                _final_tools,
++                _final_max_tokens,
++                thinking_budget_tokens,
++                enable_thinking,
++                _reasoning_kw,
++                cancel_event = cancel_event,
++            )
+         )
+         if _budget is not None:
+             stream_payload["thinking_budget_tokens"] = _budget
+@@ -68078,6 +68441,7 @@ class LlamaCppBackend:
+                     turn_record = _turn_record,
+                     checkpoint_source = _request_branch,
+                     retain_tool_receipts = True,
++                    trims_reply = _length_continuations + _final_length_continuations > 0,
+                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                     can_reset = _can_reset_epoch(
+                         thread_id,
+@@ -68149,19 +68513,7 @@ class LlamaCppBackend:
+                             )
+                         )
+                     _final_respawn_truncations.append(truncation)
+-                stream_payload.pop("thinking_budget_tokens", None)
+-                budget = self._window_thinking_budget(
+-                    stream_payload["messages"],
+-                    _final_tools,
+-                    stream_payload["max_tokens"],
+-                    thinking_budget_tokens,
+-                    enable_thinking,
+-                    _reasoning_kw,
+-                    bool(stream_payload.get("continue_final_message")),
+-                    cancel_event,
+-                )
+-                if budget is not None:
+-                    stream_payload["thinking_budget_tokens"] = budget
++                _final_thinking_budget()
+             except Exception as exc:
+                 logger.warning("Could not refit rolling context after respawn: %s", exc)
+                 raise
+@@ -68183,7 +68535,7 @@ class LlamaCppBackend:
+ 
+         # A caller cap yields only its remainder, never a fresh one, so continuations cannot exceed the limit; None when unset or the whole window.
+         _final_length_continuations = 0
+-        _last_progress = None
++        _last_progress = _shown_progress = None
+         _continue_final = False
+         _final_replayed_chars = 0
+         _final_call_retried = False
+@@ -68249,6 +68601,32 @@ class LlamaCppBackend:
+             )
+             return False
+ 
++        _cut_reply_tokens = 0
++
++        def _final_replies_go_on():
++            return (
++                _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
++                or _cut_reply_tokens < _CUT_REPLY_TOKENS
++            )
++
++        def _final_thinking_budget():
++            """As in the loop: a thought is closed for the answer only once no cut one goes on."""
++            stream_payload.pop("thinking_budget_tokens", None)
++            budget = thinking_budget_tokens
++            if not (_reopens_thoughts and _final_replies_go_on()):
++                budget = self._window_thinking_budget(
++                    stream_payload["messages"],
++                    _final_tools,
++                    stream_payload["max_tokens"],
++                    thinking_budget_tokens,
++                    enable_thinking,
++                    _reasoning_kw,
++                    bool(stream_payload.get("continue_final_message")),
++                    cancel_event,
++                )
++            if budget is not None:
++                stream_payload["thinking_budget_tokens"] = budget
++
+         # Per-attempt mark: emitted state is cumulative across continuations.
+         _attempt_started_at = ""
+         while True:
+@@ -68454,7 +68832,7 @@ class LlamaCppBackend:
+                         _metadata_finish_reason == "length"
+                         and has_content_tokens
+                         and _shown_this_attempt.strip()
+-                        and _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
++                        and _final_replies_go_on()
+                         and not is_repetition_dominated(_last_emitted)
+                     ):
+                         from core.inference.chat_template_helpers import (  # noqa: PLC0415
+@@ -68463,10 +68841,9 @@ class LlamaCppBackend:
+ 
+                         _final_length_continuations += 1
+                         logger.info(
+-                            "Final answer cut off at %d chars; continuing %d/%d",
++                            "Final answer cut off at %d chars; continuing (%d)",
+                             len(_last_emitted),
+                             _final_length_continuations,
+-                            _MAX_LENGTH_CONTINUATIONS,
+                         )
+                         # Neutralize the replayed text before it is counted, so delimiters are not read back as chat structure and the count matches the payload.
+                         _candidate_messages = list(stream_payload["messages"])
+@@ -68494,7 +68871,7 @@ class LlamaCppBackend:
+                                 stream_payload.get("chat_template_kwargs"),
+                                 True,
+                                 set(map(id, _recovery_turn(_candidate_messages)))
+-                                if _last_progress
++                                if _last_progress and not _reopens_thoughts
+                                 else None,
+                             )
+                             if _evicted_f is not None and _continuation_would_be_served(
+@@ -68520,6 +68897,9 @@ class LlamaCppBackend:
+                                 or {}
+                             )
+                             _accumulated_completion_tokens += _fu_f.get("completion_tokens", 0)
++                            _cut_reply_tokens += _fu_f.get("completion_tokens", 0) or int(
++                                stream_payload.get("max_tokens") or 0
++                            )
+                             _it_f = _metadata_timings or {}
+                             _accumulated_predicted_ms += _it_f.get("predicted_ms", 0)
+                             _accumulated_predicted_n += _it_f.get("predicted_n", 0)
+@@ -68547,8 +68927,35 @@ class LlamaCppBackend:
+                         and not _shown_this_attempt.strip()
+                         and reasoning_text[_thought_start:].strip()
+                     ):
+-                        progress = _unfinished_thought_progress(reasoning_text[_thought_start:])
+-                        if (
++                        _written = reasoning_text[_thought_start:]
++                        progress, _notes_r = _unfinished_thought_progress(_written), 0
++                        _goes_on = (
++                            _reopens_thoughts
++                            and _final_replies_go_on()
++                            and _remaining_output_budget() != 0
++                            and not is_repetition_dominated(_written)
++                        )
++                        if _goes_on:
++                            _fu_o = (
++                                _backfill_usage_from_timings(_metadata_usage, _metadata_timings)
++                                or {}
++                            )
++                            _spent_o = _fu_o.get("completion_tokens", 0) or int(
++                                stream_payload.get("max_tokens") or 0
++                            )
++                            yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
++                            progress, _notes_r = self._carry_on(
++                                stream_payload,
++                                _written,
++                                len(_written),
++                                {**_fu_o, "completion_tokens": _spent_o},
++                                cancel_event,
++                            )
++                            if cancel_event is not None and cancel_event.is_set():
++                                return
++                            _cut_reply_tokens += _spent_o + _notes_r
++                            _accumulated_completion_tokens += _notes_r
++                        if _goes_on or (
+                             _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
+                             and _last_progress != progress
+                         ):
+@@ -68559,9 +68966,9 @@ class LlamaCppBackend:
+                             _final_length_continuations += 1
+                             _candidate_r = list(stream_payload["messages"])
+                             replacing = bool(
+-                                _last_progress
++                                _shown_progress
+                                 and len(_candidate_r) >= 2
+-                                and _candidate_r[-2].get("content") == _last_progress
++                                and _candidate_r[-2].get("content") == _shown_progress
+                                 and _candidate_r[-1].get("content")
+                                 == _continue_after_length_message()
+                             )
+@@ -68589,9 +68996,12 @@ class LlamaCppBackend:
+                             _candidate_r = neutralize_control_markup_in_messages(
+                                 _candidate_r, None, self.markup_profile
+                             )
++                            _shown_progress = _candidate_r[-2].get("content")
+                             _next_cap_r = _remaining_output_budget()
+                             _recovery_tail = _candidate_r[-2:]
+-                            _recovery_protect = set(map(id, _recovery_turn(_candidate_r)))
++                            _recovery_protect = (
++                                None if _goes_on else set(map(id, _recovery_turn(_candidate_r)))
++                            )
+                             _served_r = _next_cap_r != 0 and _continuation_would_be_served(
+                                 _candidate_r, False, _reasoning_kw
+                             )
+@@ -68620,6 +69030,7 @@ class LlamaCppBackend:
+                                 stream_payload.pop("add_generation_prompt", None)
+                                 if _next_cap_r is not None:
+                                     stream_payload["max_tokens"] = _next_cap_r
++                                _final_thinking_budget()
+                                 _fu_r = (
+                                     _backfill_usage_from_timings(_metadata_usage, _metadata_timings)
+                                     or {}
+diff --git a/studio/backend/core/inference/tool_call_parser.py b/studio/backend/core/inference/tool_call_parser.py
+index 8e3a35a0f4..182d1969d1 100644
+--- a/studio/backend/core/inference/tool_call_parser.py
++++ b/studio/backend/core/inference/tool_call_parser.py
+@@ -348,7 +348,7 @@ def thinking_exhausted_message(context_length: Optional[int] = None) -> str:
+     window = f"{context_length}-token " if context_length else ""
+     return (
+         f"The model spent the whole of its {window}window on reasoning and had none "
+-        "left for an answer, twice in a row.\n\n"
++        "left for an answer.\n\n"
+         "To get past this:\n"
+         "- Lower the reasoning effort, or turn thinking off\n"
+         "- Or raise the context length, so a thought and an answer both fit\n"
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index cc90f30527..e765403450 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -24262,8 +24262,12 @@ def _truncate(
+     if _request_result_room() is not None:
+         cost += _RESULT_NOTICE_RESERVE
+         limit = _dense_char_limit(text, cap, cost)
+-    if limit <= 0 and len(_zero_room_stub(size, None, True)) >= len(text):
+-        return text + hint
++    if limit <= 0:
++        from .tool_call_parser import starved_result_message  # noqa: PLC0415
++
++        # What is said instead takes as much room as the result itself.
++        if len(starved_result_message("", _zero_room_stub(size, None, True))) >= len(text):
++            return text + hint
+     if reader in _TOOL_TEXT_READERS:
+         spill, complete = _save_reader_output(text, session_id, None)
+         if limit > 0 and spill:
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index e1dbcf6b68..e6b0e19aa9 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -14,7 +14,12 @@ from collections.abc import Callable, Sequence
+ from itertools import zip_longest
+ from typing import NamedTuple, Optional
+ 
+-from core.inference.context_window import _reply_shows_execution, compact_completed_tool_arguments
++from core.inference.context_window import (
++    _reply_floor,
++    _reply_shows_execution,
++    compact_completed_tool_arguments,
++)
++from core.inference.cut_thought import notes_alone
+ 
+ MAX_TOKENS = int(os.environ.get("UNSLOTH_TURN_RECORD_MAX_TOKENS", "8192"))
+ MAX_FRACTION = float(os.environ.get("UNSLOTH_TURN_RECORD_MAX_FRACTION", "0.125"))
+@@ -123,10 +128,16 @@ def _exchanges(turn: list[dict]) -> list[_Exchange]:
+     """The turn's calls and results, oldest first; a rewritten copy replaces its original."""
+     calls: dict[str, tuple[dict, str]] = {}
+     found: list[_Exchange] = []
++    said = ""
+     at: dict[tuple[str, str], int] = {}
+     for message in turn:
+         if message.get("role") == "assistant":
+             note = _text_of(message).strip()
++            if not message.get("tool_calls"):
++                # The notes of a cut thought, when the model goes on from them to a call.
++                said = notes_alone(note)
++            elif said:
++                note, said = f"{said}\n\n{note}".strip(), ""
+             for call in message.get("tool_calls") or ():
+                 if isinstance(call, dict) and isinstance(call.get("id"), str):
+                     calls[call["id"]] = (call, note)
+@@ -786,7 +797,8 @@ class _Draft:
+         if at is None or room < _MIN_TOKENS or projected[at].get("role") == "tool":
+             return projected, tokens
+         lines, source_of = _progress(dropped, live)
+-        visible = _lines([m.body for m in live] + [m.note for m in live])
++        shown = [_text_of(message) for message in kept if message.get("role") == "assistant"]
++        visible = _lines([m.body for m in live] + [m.note for m in live] + shown)
+         ranked = _ranked(_units(dropped, source_of, self._wanted, visible), self._items)
+         host = self._host(dropped)
+         name = dropped[-1].name
+@@ -903,8 +915,14 @@ def fit_without_reset(
+             kept, tokens, high = trial[0], trial[1], middle
+         else:
+             low = middle + 1
+-    if tokens > prompt_target or len(kept) == len(messages):
++    if len(kept) == len(messages):
+         return None
++    if tokens > prompt_target:
++        # As at a reset, the newest exchange can be over the line by itself. The older ones go when
++        # that gives the reply a good part more room.
++        room = context_length - before
++        if before - tokens < room // 4 or tokens + _reply_floor(context_length) > context_length:
++            return None
+     if on_evict is not None:
+         on_evict()
+     projected, tokens = draft.attach(
+@@ -913,7 +931,9 @@ def fit_without_reset(
+         tokens,
+         room = room_for(
+             prompt_target,
+-            left = prompt_target - prompt_target // 16 - tokens,
++            left = prompt_target - prompt_target // 16 - tokens
++            if tokens <= prompt_target
++            else min(context_length - tokens, before - tokens) // 4,
+             free = hold_target - tokens,
+         ),
+         count_tokens = count_tokens,
+diff --git a/studio/backend/tests/test_cut_thoughts.py b/studio/backend/tests/test_cut_thoughts.py
+new file mode 100644
+index 0000000000..207c3846dd
+--- /dev/null
++++ b/studio/backend/tests/test_cut_thoughts.py
+@@ -0,0 +1,538 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A thought the window cut off: the model writes down where it is, and goes on from that and the
++last part of its reasoning. Nothing forces the thought shut."""
++
++import json
++import sys
++from pathlib import Path
++
++import pytest
++
++from core.inference import cut_thought, llama_cpp, tools
++from core.inference.cut_thought import NOTES_TOKENS
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_length_truncated_reasoning_continuation import _done, _finish, _make_backend, _sse, _usage
++
++_QUESTION = {"role": "user", "content": "Write page.html."}
++
++
++def _reply(
++    name,
++    arguments,
++    stop,
++    call_id = "call_1",
++    thought = "",
++    tokens = 1948,
++):
++    call = {
++        "index": 0,
++        "id": call_id,
++        "type": "function",
++        "function": {"name": name, "arguments": arguments},
++    }
++    thinking = [_sse({"reasoning_content": thought})] if thought else []
++    return [*thinking, _sse({"tool_calls": [call]}), _finish(stop), _usage(tokens), _done()]
++
++
++_ANSWER = [_sse({"content": "Finished."}), _finish("stop"), _done()]
++
++
++def _count(
++    messages,
++    _system = None,
++    tools = None,
++    **_kwargs,
++):
++    return len(json.dumps([messages, tools], ensure_ascii = False)) // 4
++
++
++def _run(
++    monkeypatch,
++    tmp_path,
++    streams,
++    *,
++    window = 4096,
++    offered = (tools.TERMINAL_TOOL,),
++    ran = None,
++    **kwargs,
++):
++    payloads = []
++    monkeypatch.setattr(tools, "_get_workdir", lambda *_: str(tmp_path))
++    if ran is not None:
++        monkeypatch.setattr(
++            tools, "execute_tool", lambda name, arguments, **_: ran.append(arguments) or "ok"
++        )
++    backend = _make_backend(monkeypatch, streams, payloads)
++    backend._effective_context_length = window
++    monkeypatch.setattr(backend, "count_chat_tokens", _count)
++    kwargs.setdefault("messages", [dict(_QUESTION)])
++    events = list(
++        backend.generate_chat_completion_with_tools(
++            tools = list(offered),
++            context_overflow = "truncate_oldest",
++            session_id = "cut",
++            max_tool_iterations = 8,
++            permission_mode = "off",
++            sandbox_level = "low",
++            **kwargs,
++        )
++    )
++    return payloads, events
++
++
++def _thought(name, steps):
++    return "".join(f"In part {name}, step {n} leads to {n * 7 + 3}. " for n in range(steps))
++
++
++def _cut(
++    name,
++    steps = 220,
++    tokens = None,
++    notes = True,
++):
++    """A cut thought, and the notes the model makes of it when asked."""
++    thought = _thought(name, steps)
++    usage = _usage(tokens or len(thought) // 4)
++    cut = [_sse({"reasoning_content": thought}), _finish("length"), usage, _done()]
++    written = [_sse({"content": f"In part {name} "}), _sse({"content": "seven is the step."})]
++    return [cut, [*written, _finish("stop"), _usage(9), _done()]] if notes else [cut]
++
++
++@pytest.fixture(autouse = True)
++def _resumes(monkeypatch):
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_resumes_thoughts", True, raising = False)
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_thought_close", lambda _self: "\n</think>\n\n")
++
++
++def _count_of_cut():
++    return len(_thought("one", 220)) // 4
++
++
++def _asks_for_notes(payload):
++    return payload["messages"][-1]["content"].startswith("The context is almost full")
++
++
++def _replies(payloads):
++    """The requests for the reply itself, and those for the notes."""
++    return (
++        [payload for payload in payloads if not _asks_for_notes(payload)],
++        [payload for payload in payloads if _asks_for_notes(payload)],
++    )
++
++
++def _goes_on(
++    payload,
++    name,
++    steps = 220,
++):
++    """The last part of the thought that stands in a request that goes on after ``name``."""
++    note, go_on = payload["messages"][-2:]
++    assert [note["role"], go_on["role"]] == ["assistant", "user"]
++    assert "continue_final_message" not in payload and "add_generation_prompt" not in payload
++    assert go_on["content"] == llama_cpp._continue_after_length_message()
++    notes, _, last = note["content"].partition(
++        "\n\nThe last part of my reasoning before these notes:\n"
++    )
++    assert notes == f"In part {name} seven is the step."
++    assert last and _thought(name, steps).strip().endswith(last)
++    return last
++
++
++@pytest.mark.parametrize("saved", [False, True], ids = ["temporary", "saved"])
++def test_the_model_writes_down_where_it_is_and_goes_on(monkeypatch, tmp_path, saved):
++    if saved:
++        monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    payloads, events = _run(
++        monkeypatch, tmp_path, [*_cut("one", 260, 3900), _ANSWER], thread_id = "t" if saved else None
++    )
++    first, asked, second = payloads
++    # At the end of its own reply, so no message stands between the thought and the notes.
++    own = asked["messages"][-1]
++    assert own["role"] == "assistant" and asked["continue_final_message"] is True
++    assert _thought("one", 260).strip().endswith(own["reasoning_content"])
++    assert 0.5 < len(own["reasoning_content"]) / len(_thought("one", 260)) <= 1
++    assert asked["messages"][:-1] == second["messages"][:-2] == first["messages"]
++    assert asked["tools"] == first["tools"] and asked["tool_choice"] == "none"
++    assert asked["max_tokens"] == NOTES_TOKENS
++    assert 0.15 < len(_goes_on(second, "one", 260)) / len(_thought("one", 260)) < 0.4
++    assert not any("thinking_budget_tokens" in payload for payload in payloads)
++    assert events[-1]["finish_reason"] == "stop" and "reasoning_checkpoint" not in events[-1]
++
++
++@pytest.mark.parametrize("wrong", ["refused", "nothing"])
++def test_without_notes_the_last_half_of_the_thought_is_there(monkeypatch, tmp_path, wrong):
++    class Refused:
++        def __iter__(self):
++            raise RuntimeError("llama-server returned 400")
++
++    asked = Refused() if wrong == "refused" else [_finish("stop"), _done()]
++    payloads, events = _run(
++        monkeypatch, tmp_path, [*_cut("one", 260, 3900, notes = False), asked, _ANSWER]
++    )
++    note = payloads[-1]["messages"][-2]["content"]
++    opening, _, last = note.partition("\n")
++    assert opening == "Where I had got to:" and _thought("one", 260).strip().endswith(last)
++    assert 0.35 < len(last) / len(_thought("one", 260)) < 0.7
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_a_thought_the_template_drops_is_text_for_the_notes(monkeypatch, tmp_path):
++    """DeepSeek, QwQ, SmolLM3 and others: the model would make notes of a thought it cannot see."""
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_thought_close", lambda _self: "")
++    payloads, _events = _run(monkeypatch, tmp_path, [*_cut("one", 260, 3900), _ANSWER])
++    own = payloads[1]["messages"][-1]
++    thought, _, asked = own["content"].partition("\n\nThe context is almost full")
++    assert asked and "reasoning_content" not in own
++    assert _thought("one", 260).strip().endswith(thought)
++    assert 0.5 < len(thought) / len(_thought("one", 260)) <= 1
++    _goes_on(payloads[-1], "one", 260)
++
++
++def test_it_goes_on_through_many_cuts_in_a_small_window(monkeypatch, tmp_path):
++    cuts = 12
++    streams = [stream for n in range(cuts) for stream in _cut(f"p{n}")]
++    payloads, events = _run(monkeypatch, tmp_path, [*streams, _ANSWER])
++    replies, asked = _replies(payloads)
++    assert len(replies) == cuts + 1 and len(asked) == cuts
++    for n, payload in enumerate(replies[1:]):
++        # Only the newest notes, and room left to go on in.
++        _goes_on(payload, f"p{n}")
++        assert payload["messages"][:-2] == replies[0]["messages"]
++        assert _count(payload["messages"], None, payload["tools"]) < 4096 * 3 // 4
++        assert "thinking_budget_tokens" not in payload
++    for before, payload in zip(replies, asked):
++        # They are made from the notes before them too.
++        assert payload["messages"][:-1] == before["messages"]
++        assert _count(payload["messages"], None, payload["tools"]) + payload["max_tokens"] <= 4096
++    assert events[-1]["finish_reason"] == "stop"
++
++
++@pytest.mark.parametrize("window", [4096, 131072])
++def test_a_thought_without_end_is_closed_once_for_the_answer(monkeypatch, tmp_path, window):
++    tokens = window - 600
++    streams = [stream for n in range(40) for stream in _cut(f"p{n}", 220, tokens)]
++    payloads, _ = _run(monkeypatch, tmp_path, streams, window = window)
++    budgets = [payload.get("thinking_budget_tokens") for payload in _replies(payloads)[0]]
++    assert budgets[-1] and not any(budgets[:-1])
++    # A small window gets as much thought as a larger one spends in the usual two continuations.
++    resumed = len(budgets) - 2
++    assert resumed == max(1, -(-llama_cpp._CUT_REPLY_TOKENS // (tokens + 9)) - 1)
++
++
++def test_a_thought_that_repeats_itself_is_not_taken_up_again(monkeypatch, tmp_path):
++    line = "Wait, I should check the gap once more. "
++    loop = [_sse({"reasoning_content": line * 300}), _finish("length"), _usage(3000), _done()]
++    payloads, _ = _run(monkeypatch, tmp_path, [loop, _ANSWER])
++    assert len(payloads) == 2 and not _asks_for_notes(payloads[1])
++    assert len(payloads[1]["messages"][-2]["content"]) < 700
++
++
++def test_a_call_after_it_runs_and_the_notes_stay(monkeypatch, tmp_path):
++    rest = "So the file has to be listed first."
++    call = _reply("terminal", '{"command":"ls"}', "tool_calls", thought = rest, tokens = 40)
++    ran = []
++    payloads, _ = _run(monkeypatch, tmp_path, [*_cut("one"), call, _ANSWER], ran = ran)
++    *before, turn, result = payloads[3]["messages"]
++    assert ran == [{"command": "ls"}] and before == payloads[2]["messages"]
++    assert [turn["role"], result["role"]] == ["assistant", "tool"]
++    assert turn["reasoning_content"] == rest
++
++
++def test_older_results_make_room_for_it(monkeypatch, tmp_path):
++    outputs = iter([" ".join(f"{name}{n}" for n in range(420)) for name in ("red", "blue")])
++    monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    from core.inference import tools
++
++    calls = [
++        _reply("terminal", f'{{"command":"cat {n}"}}', "tool_calls", f"c{n}", tokens = 30)
++        for n in range(2)
++    ]
++    monkeypatch.setattr(tools, "execute_tool", lambda *_a, **_k: next(outputs))
++    payloads, _ = _run(
++        monkeypatch, tmp_path, [*calls, *_cut("one", 150), _ANSWER], thread_id = "t", window = 4096
++    )
++    before, after = payloads[2]["messages"], payloads[4]["messages"]
++    assert _goes_on(payloads[4], "one", 150)
++    assert _count(after[:-2]) <= _count(before)
++    assert after[0]["content"] == before[0]["content"]
++
++
++def test_the_callers_output_limit_still_ends_it(monkeypatch, tmp_path):
++    payloads, events = _run(monkeypatch, tmp_path, _cut("one", 220, 2000), max_tokens = 2000)
++    assert len(payloads) == 1
++    assert "output allowance" in json.dumps(events)
++
++
++def _final_pass(monkeypatch, tmp_path, streams, **kwargs):
++    """No tool call left: the reply that has to be the answer."""
++    return _run(monkeypatch, tmp_path, streams, offered = (), **kwargs)
++
++
++def test_the_final_reply_thinks_on_too(monkeypatch, tmp_path):
++    cuts = 5
++    streams = [stream for n in range(cuts) for stream in _cut(f"p{n}")]
++    payloads, events = _final_pass(monkeypatch, tmp_path, [*streams, _ANSWER])
++    replies, asked = _replies(payloads)
++    assert len(replies) == cuts + 1 and len(asked) == cuts
++    for n, payload in enumerate(replies[1:]):
++        _goes_on(payload, f"p{n}")
++        assert payload["messages"][:-2] == replies[0]["messages"]
++        assert _count(payload["messages"]) < 4096 * 3 // 4
++    assert not any("thinking_budget_tokens" in payload for payload in payloads)
++    assert events[-1]["finish_reason"] == "stop"
++    text = [event["text"] for event in events if event.get("type") == "content"][-1]
++    assert text.endswith("Finished.") and "at the end of p4" not in text
++
++
++def test_a_final_thought_without_end_is_closed_once_for_the_answer(monkeypatch, tmp_path):
++    streams = [stream for n in range(40) for stream in _cut(f"p{n}", 220, 3500)]
++    payloads, _ = _final_pass(monkeypatch, tmp_path, streams)
++    budgets = [payload.get("thinking_budget_tokens") for payload in _replies(payloads)[0]]
++    assert len(budgets) > 5 and budgets[-1] and not any(budgets[:-1])
++
++
++def _plain(
++    monkeypatch,
++    streams,
++    *,
++    window = 4096,
++    **kwargs,
++):
++    """A chat without tools."""
++    payloads = []
++    backend = _make_backend(monkeypatch, streams, payloads)
++    backend._effective_context_length = window
++    monkeypatch.setattr(backend, "count_chat_tokens", _count)
++    kwargs.setdefault("messages", [dict(_QUESTION)])
++    out = list(backend.generate_chat_completion(context_overflow = "truncate_oldest", **kwargs))
++    texts = [part for part in out if isinstance(part, str)]
++    return payloads, texts, [part for part in out if isinstance(part, dict)][-1]
++
++
++def test_without_tools_the_reader_sees_one_thought(monkeypatch):
++    answer = [_sse({"content": "Fin"}), _sse({"content": "ished."}), _finish("stop"), _usage(5)]
++    cuts = [stream for n in range(6) for stream in _cut(f"p{n}", 220, 2500)]
++    payloads, texts, meta = _plain(monkeypatch, [*cuts, [*answer, _done()]])
++    replies, asked = _replies(payloads)
++    assert len(replies) == 7 and len(asked) == 6
++    whole = "\n\n".join(_thought(f"p{n}", 220) for n in range(6))
++    assert texts[-1] == f"<think>{whole}</think>Finished."
++    # Each step only adds to the one before it, which is how a caller finds what is new.
++    assert all(later.startswith(earlier) for earlier, later in zip(texts, texts[1:]))
++    for n, payload in enumerate(replies[1:]):
++        _goes_on(payload, f"p{n}")
++        assert payload["messages"][:-2] == replies[0]["messages"]
++        assert asked[n]["messages"][:-1] == replies[n]["messages"]
++        assert "thinking_budget_tokens" not in payload
++    assert meta["finish_reason"] == "stop" and "reasoning_checkpoint" not in meta
++    assert meta["usage"]["completion_tokens"] == 6 * (2500 + 9) + 5
++
++
++def test_without_tools_a_thought_without_end_is_closed_once(monkeypatch):
++    streams = [stream for n in range(40) for stream in _cut(f"p{n}", 220, 3500)]
++    payloads, texts, meta = _plain(monkeypatch, streams)
++    replies, asked = _replies(payloads)
++    budgets = [payload.get("thinking_budget_tokens") for payload in replies]
++    assert budgets[-1] and not any(budgets[:-1])
++    assert meta["finish_reason"] == "length"
++    assert meta["usage"]["completion_tokens"] == 3500 * len(replies) + 9 * len(asked)
++
++
++@pytest.mark.parametrize("stop", ["stop", "length"])
++def test_without_tools_a_reply_that_does_not_go_on_is_passed_on_as_it_came(stop):
++    lines = [
++        *(_sse({"reasoning_content": f"step {n} "}) for n in range(3)),
++        *(_sse({"content": f"word {n} "}) for n in range(3)),
++        _finish(stop),
++        _usage(9),
++        _done(),
++    ]
++    whole, asked = "".join(lines), []
++    from core.inference.cut_thought import read_on
++
++    for size in (1, 7, 200, len(whole)):
++        pieces = [whole[at : at + size] for at in range(0, len(whole), size)]
++        assert "".join(read_on(pieces, lambda *reply: asked.append(reply))) == whole
++    said = ("step 0 step 1 step 2 ", "word 0 word 1 word 2 ")
++    assert [reply[:2] for reply in asked] == ([said] * 4 if stop == "length" else [])
++
++
++def _told(
++    name,
++    tokens = 2500,
++    stop = "length",
++):
++    text = "".join(f"In part {name}, line {n} of the story.\n" for n in range(250))
++    return text, [_sse({"content": text}), _finish(stop), _usage(tokens), _done()]
++
++
++@pytest.mark.parametrize("thinks", [False, True], ids = ["answer", "thought and answer"])
++def test_without_tools_a_long_answer_is_finished(monkeypatch, thinks):
++    told = [_told(f"p{n}", stop = "length" if n < 6 else "stop") for n in range(7)]
++    thought = _cut("one") if thinks else []
++    payloads, texts, meta = _plain(monkeypatch, [*thought, *(stream for _, stream in told)])
++    whole = "".join(text for text, _ in told)
++    assert texts[-1].removeprefix(f"<think>{_thought('one', 220)}</think>") == whole
++    assert all(later.startswith(earlier) for earlier, later in zip(texts, texts[1:]))
++    assert _count([{"content": whole}]) > 3 * 4096
++    for payload, (text, _) in zip(payloads[2 * thinks + 1 :], told):
++        last = payload["messages"][-1]
++        assert payload["continue_final_message"] is True and last["role"] == "assistant"
++        assert last["content"].startswith("In part p0, line 0") and last["content"].endswith(
++            text[-1000:]
++        )
++        assert _count(payload["messages"]) <= 4096 - llama_cpp._reply_floor(4096)
++    assert meta["finish_reason"] == "stop"
++    assert meta["usage"]["completion_tokens"] == 7 * 2500 + thinks * (_count_of_cut() + 9)
++
++
++def test_without_tools_an_answer_without_end_stops(monkeypatch):
++    payloads, _, meta = _plain(monkeypatch, [_told(f"p{n}", 3000)[1] for n in range(40)])
++    assert meta["finish_reason"] == "length"
++    assert len(payloads) == 1 + -(-llama_cpp._CUT_REPLY_TOKENS // 3000)
++
++
++@pytest.mark.parametrize("cap, requests", [(2500, 1), (4000, 3)])
++def test_without_tools_the_callers_output_limit_still_ends_it(monkeypatch, cap, requests):
++    streams = [*_cut("one", 220, 2500), *_cut("two", 220, 1491), _ANSWER]
++    payloads, _, meta = _plain(monkeypatch, streams, max_tokens = cap)
++    assert len(payloads) == requests
++    assert meta["usage"]["completion_tokens"] <= cap
++    caps = [payload["max_tokens"] for payload in _replies(payloads)[0]]
++    assert caps == [cap, cap - 2500 - 9][: len(caps)]
++
++
++def test_the_thought_the_user_continues_is_part_of_it(monkeypatch):
++    begun = _thought("begun", 60)
++    messages = [dict(_QUESTION), {"role": "assistant", "content": "", "reasoning_content": begun}]
++    payloads, texts, _ = _plain(
++        monkeypatch, [*_cut("one"), _ANSWER], messages = messages, continue_final_message = True
++    )
++    first, asked, second = payloads
++    assert [message["role"] for message in asked["messages"]] == ["user", "assistant"]
++    assert (
++        (begun + _thought("one", 220)).strip().endswith(asked["messages"][-1]["reasoning_content"])
++    )
++    assert [message["role"] for message in second["messages"]] == ["user", "assistant", "user"]
++    _goes_on(second, "one")
++    assert texts[-1] == f"<think>{_thought('one', 220)}</think>Finished."
++
++
++def _asks_and_calls(
++    monkeypatch,
++    tmp_path,
++    streams,
++    output = None,
++    **kwargs,
++):
++    """A question of about 1,500 tokens, tools, and what each call returns."""
++    monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    from core.inference import tools
++    from core.rag import conversation_archive
++
++    monkeypatch.setattr(conversation_archive, "enabled", lambda: False)
++    if output is not None:
++        monkeypatch.setattr(tools, "execute_tool", lambda *_a, **_k: output)
++    monkeypatch.setattr(tools, "_get_workdir", lambda *_: str(tmp_path))
++    question = {"role": "user", "content": "Write words.py. " + _thought("the task", 125)}
++    return _run(monkeypatch, tmp_path, streams, messages = [question], **kwargs)
++
++
++def _calls(n, thought = "The file has to be read."):
++    return _reply("terminal", f'{{"command":"cat {n}"}}', "tool_calls", f"c{n}", thought, 30)
++
++
++def test_its_last_part_goes_first_once_the_model_went_on(monkeypatch, tmp_path):
++    """Else the prompt stays full for the rest of the run, and no result has room."""
++    result = "\n".join(f"line {n} of the listing" for n in range(60))
++    payloads, events = _asks_and_calls(
++        monkeypatch, tmp_path, [*_cut("one", 230), _calls(1), _ANSWER], result, thread_id = "t"
++    )
++    went_on, after = payloads[2]["messages"], payloads[3]["messages"]
++    assert _goes_on(payloads[2], "one", 230)
++    assert after[: len(went_on) - 2] == went_on[:-2]
++    note, go_on, _call, shown = after[-4:]
++    assert note == {"role": "assistant", "content": "In part one seven is the step."}
++    assert go_on == went_on[-1] and shown["content"].startswith(result[:600])
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_it_stays_while_the_window_has_room(monkeypatch, tmp_path):
++    payloads, _ = _asks_and_calls(
++        monkeypatch,
++        tmp_path,
++        [*_cut("one", 230), _calls(1), _ANSWER],
++        "ok",
++        thread_id = "t",
++        window = 32768,
++    )
++    assert payloads[3]["messages"][:-2] == payloads[2]["messages"]
++
++
++@pytest.mark.parametrize("saved", [False, True], ids = ["temporary", "saved"])
++def test_a_later_cut_thought_goes_on_in_a_prompt_that_was_full(monkeypatch, tmp_path, saved):
++    """Newer notes take the place of older ones, and the calls between make room like any other."""
++    result = "\n".join(f"line {n} of the listing" for n in range(60))
++    streams = [*_cut("one", 230)]
++    for n in range(3):
++        streams += [_calls(2 * n), _calls(2 * n + 1), *_cut(f"p{n}", 90)]
++    payloads, events = _asks_and_calls(
++        monkeypatch, tmp_path, [*streams, _ANSWER], result, thread_id = "t" if saved else None
++    )
++    assert events[-1]["finish_reason"] == "stop"
++    replies, asked = _replies(payloads)
++    assert len(asked) == 4 and len(payloads) == len(streams) + 1
++    for payload in replies:
++        # A quarter of the window is left for the thought and the answer.
++        assert _count(payload["messages"], None, payload["tools"]) <= 3072 + 64
++        assert payload["messages"][0]["content"].startswith("Write words.py.")
++    for n in range(3):
++        _goes_on(
++            [p for p in replies if f"In part p{n} seven" in json.dumps(p["messages"])][0],
++            f"p{n}",
++            90,
++        )
++
++
++@pytest.mark.parametrize("window", [4096, 131072])
++def test_room_for_a_reply_changes_only_after_a_cut(window):
++    room = cut_thought.ReplyRoom(window)
++    room.replied(window)
++    assert room.tokens == window // 4 and room.percent(None) is None and room.percent(85) == 85
++    room.replied(window // 3, cut = True)
++    assert room.tokens == window // 2 and room.percent(None) == room.percent(85) == 50
++    assert room.percent(40) == 40
++    room.replied(100)
++    room.replied(100)
++    assert room.tokens == window // 4 and room.percent(None) is None
++
++
++def test_the_newest_exchange_alone_over_the_line_still_drops_the_older_ones():
++    from core.inference.checkpoint import fit_checkpoint_context
++    from core.inference.turn_record import TurnRecord
++
++    def exchange(n, size):
++        call = {"name": "terminal", "arguments": json.dumps({"command": f"step {n}"})}
++        return [
++            {
++                "role": "assistant",
++                "content": "",
++                "tool_calls": [{"id": f"c{n}", "type": "function", "function": call}],
++            },
++            {"role": "tool", "tool_call_id": f"c{n}", "name": "terminal", "content": "x" * size},
++        ]
++
++    messages = [dict(_QUESTION), *exchange(0, 1200), *exchange(1, 1200), *exchange(2, 12400)]
++    fitted, report = fit_checkpoint_context(
++        messages,
++        context_length = 4096,
++        max_tokens = None,
++        count_tokens = _count,
++        can_reset = True,
++        turn_record = TurnRecord(lambda: messages),
++    )
++    assert report["fits"] and report["prompt_tokens_after"] < report["prompt_tokens_before"]
++    assert fitted[-1] is messages[-1] and _count(fitted) < _count(messages) - 200
+diff --git a/studio/backend/tests/test_elided_calls_stay.py b/studio/backend/tests/test_elided_calls_stay.py
+new file mode 100644
+index 0000000000..4c7f40cac4
+--- /dev/null
++++ b/studio/backend/tests/test_elided_calls_stay.py
+@@ -0,0 +1,172 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A call shown with its arguments elided is still in the prompt: not archived, not counted as dropped."""
++
++import json
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++import pytest
++
++from core.inference import llama_cpp, tools
++from core.inference.context_window import compact_completed_tool_arguments, evicted_messages
++from core.rag import conversation_archive
++from test_llama_cpp_tool_loop import _done, _finish, _make_backend, _sse, _tool_call_sse
++
++_CODE = "# inspect the records\n" * 200
++
++
++def _exchange(call_id, code, result):
++    function = {"name": "python", "arguments": json.dumps({"code": code})}
++    return [
++        {
++            "role": "assistant",
++            "tool_calls": [{"id": call_id, "type": "function", "function": function}],
++        },
++        {"role": "tool", "name": "python", "tool_call_id": call_id, "content": result},
++    ]
++
++
++def _history(old = "old "):
++    return [
++        {"role": "user", "content": old * 900},
++        {"role": "assistant", "content": "old answer"},
++        {"role": "user", "content": "Inspect the source."},
++        *_exchange("one", _CODE, "Three records."),
++        {"role": "assistant", "content": "There are three."},
++        {"role": "user", "content": "List them."},
++    ]
++
++
++def test_an_elided_call_is_not_taken_for_dropped():
++    branch = _history()
++    shown, count = compact_completed_tool_arguments(branch)
++    assert count == 1 and shown[3] is not branch[3]
++    assert evicted_messages(branch, shown) == [] == evicted_messages(shown, branch)
++    # The two oldest left, the elided call did not.
++    boundary = llama_cpp._boundary_metadata(shown[2:], branch)
++    assert boundary["boundary_messages"] == 2
++    assert boundary["boundary_anchor"] == llama_cpp._anchor_text(branch[2])
++
++
++def _count(messages, *_args, **_kwargs):
++    return 300 + sum(len(json.dumps(m)) // 4 for m in messages)
++
++
++def _loop(monkeypatch, streams, messages, window, result, **kwargs):
++    archived, payloads = [], []
++    monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    monkeypatch.setattr(llama_cpp, "_search_recall", lambda *_a, **_k: None)
++    answers = {"enabled": True, "can_archive": False, "reachable": True, "note_branch": None}
++    for name, answer in answers.items():
++        monkeypatch.setattr(conversation_archive, name, lambda *_a, answer = answer, **_k: answer)
++    monkeypatch.setattr(
++        conversation_archive,
++        "archive_turns",
++        lambda _id, gone, **_k: archived.append(list(gone)) or 1,
++    )
++    monkeypatch.setattr(tools, "execute_tool", lambda *_a, **_k: result)
++    backend = _make_backend(monkeypatch, streams, payloads)
++    backend._effective_context_length, backend._supports_tools = window, True
++    monkeypatch.setattr(backend, "count_chat_tokens", _count)
++    events = list(
++        backend.generate_chat_completion_with_tools(
++            messages = messages,
++            tools = [tools.PYTHON_TOOL],
++            context_overflow = "truncate_oldest",
++            thread_id = "t",
++            max_tool_iterations = 12,
++            **kwargs,
++        )
++    )
++    return archived, payloads, events
++
++
++def _code(messages):
++    calls = [c for m in messages for c in m.get("tool_calls") or ()]
++    return {c["id"]: json.loads(c["function"]["arguments"])["code"] for c in calls}
++
++
++def _round(*codes, thought = ""):
++    calls = [
++        _tool_call_sse("python", {"code": code}, call_id, index = index)
++        for index, (call_id, code) in enumerate(codes)
++    ]
++    thoughts = [_sse({"reasoning_content": thought})] if thought else []
++    return [*thoughts, *calls, _finish("tool_calls"), _done()]
++
++
++_ANSWER = [_sse({"content": "Done."}), _done()]
++
++
++@pytest.mark.parametrize("policy", ["rolling", "checkpoint"])
++def test_a_call_elided_in_an_earlier_turn_keeps_its_place(monkeypatch, policy):
++    streams = [_round((f"new-{n}", f"print({n})")) for n in range(9)] + [_ANSWER]
++    archived, payloads, _ = _loop(
++        monkeypatch, streams, _history(), 4096, "record\n" * 250, context_policy = policy
++    )
++    assert any(len(_code(p["messages"]).get("one", _CODE)) < 200 for p in payloads), "never elided"
++    assert next(_code(gone)["one"] for gone in archived if "one" in _code(gone)) == _CODE
++
++
++def test_the_saved_boundary_does_not_count_an_elided_call(monkeypatch):
++    streams = [_round((f"new-{n}", f"print({n})")) for n in range(9)] + [_ANSWER]
++    history = _history()
++    _, payloads, events = _loop(
++        monkeypatch, streams, history, 4096, "record\n" * 100, context_policy = "rolling"
++    )
++    assert len(_code(payloads[-1]["messages"])["one"]) < 200, "never elided"
++    (cut,) = [
++        e for e in events if e.get("type") == "context_truncated" and "boundary_messages" in e
++    ]
++    # One more, and the next message drops the whole turn of that call, four messages that fit.
++    assert cut["boundary_messages"] == cut["dropped_messages"] == 2
++    assert cut["boundary_anchor"] == llama_cpp._anchor_text(history[2])
++
++
++@pytest.mark.parametrize("policy", ["rolling", "checkpoint"])
++@pytest.mark.parametrize("window", [4608, 5120, 6144])
++def test_every_call_of_a_batch_is_archived_whole(monkeypatch, window, policy):
++    batch = [(f"new-{n}", f"{_CODE}# {n}") for n in range(3)]
++    streams = [_round(*batch), *(_round((f"last-{n}", f"print({n})")) for n in range(5)), _ANSWER]
++    archived, payloads, _ = _loop(
++        monkeypatch,
++        streams,
++        [{"role": "user", "content": "Extract all."}],
++        window,
++        "Records.\n" * 250,
++        context_policy = policy,
++    )
++    assert len(_code(payloads[1]["messages"])["new-0"]) < 200, "never elided"
++    saved = {}
++    for gone in archived:
++        for call_id, code in _code(gone).items():
++            saved.setdefault(call_id, code)
++    assert {call_id: saved.get(call_id) for call_id, _ in batch} == dict(batch)
++
++
++def test_a_batch_after_a_long_thought_is_archived_whole_and_once(monkeypatch):
++    thought = " ".join(f"step{n}" for n in range(1000))
++    batch = [(f"new-{n}", f"print({n})") for n in range(3)]
++    streams = [
++        _round(*batch, thought = thought),
++        *(_round((f"last-{n}", f"print({n})")) for n in range(5)),
++        _ANSWER,
++    ]
++    archived, payloads, _ = _loop(
++        monkeypatch,
++        streams,
++        [{"role": "user", "content": "Extract all."}],
++        4608,
++        "Records.\n" * 250,
++        context_policy = "checkpoint",
++    )
++    (shown,) = [m for m in payloads[1]["messages"] if m.get("tool_calls")]
++    assert len(shown.get("reasoning_content") or "") < 700, "never cut"
++    assert [call["id"] for call in shown["tool_calls"]] == [call_id for call_id, _ in batch]
++    whole = [m for gone in archived for m in gone if m.get("reasoning_content") == thought]
++    assert whole, "archived as cut"
++    assert [call["id"] for call in whole[0]["tool_calls"]] == [call_id for call_id, _ in batch]
+diff --git a/studio/backend/tests/test_large_call_keeps_its_result.py b/studio/backend/tests/test_large_call_keeps_its_result.py
+new file mode 100644
+index 0000000000..0b5963eda5
+--- /dev/null
++++ b/studio/backend/tests/test_large_call_keeps_its_result.py
+@@ -0,0 +1,177 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A call that fills most of the window still shows the model what it returned."""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from core.inference import tools as tools_module
++
++from .test_no_progress_tool_results import _WEB_SEARCH_TOOL, _done, _make_backend, _sse
++
++_CTX = 4096
++_ERROR = (
++    "Error: edit 1's 'old_string' was found 3 times in game.html. Add the lines around it, "
++    "or set replace_all. The matches are at lines 12, 48 and 90."
++)
++_LINE = "x = compute_step(12345)\n"
++
++
++def _count(messages, *_args, **_kwargs):
++    return sum(
++        20
++        + (
++            len(str(message.get("content") or ""))
++            + len(str(message.get("reasoning_content") or ""))
++            + len(json.dumps(message.get("tool_calls") or ""))
++        )
++        // 4
++        for message in messages
++    )
++
++
++def _call(
++    name,
++    arguments,
++    thought = "",
++):
++    function = {"name": name, "arguments": json.dumps(arguments)}
++    return [
++        *([_sse({"reasoning_content": thought})] if thought else []),
++        _sse({"tool_calls": [{"index": 0, "id": "c1", "function": function}]}),
++        _done(),
++    ]
++
++
++def _run(
++    monkeypatch,
++    lines,
++    result,
++    *,
++    tool = "terminal",
++    overflow = "truncate_oldest",
++    thought = "",
++):
++    rooms, payloads = [], []
++
++    def execute(_name, _arguments, **kwargs):
++        rooms.append(kwargs.get("result_budget_tokens"))
++        token = tools_module._REQUEST_RESULT_BUDGET.set(rooms[-1])
++        try:
++            return tools_module._fit_result_to_room(result, tool)
++        finally:
++            tools_module._REQUEST_RESULT_BUDGET.reset(token)
++
++    key = "command" if tool == "terminal" else "code"
++    backend = _make_backend(
++        monkeypatch,
++        [_call(tool, {key: _LINE * lines}, thought), [_sse({"content": "Done."}), _done()]],
++        payloads,
++    )
++    backend._effective_context_length = _CTX
++    monkeypatch.setattr(backend, "count_chat_tokens", _count)
++    monkeypatch.setattr("core.inference.tools.execute_tool", execute)
++    offered = {**_WEB_SEARCH_TOOL, "function": {**_WEB_SEARCH_TOOL["function"], "name": tool}}
++    events = list(
++        backend.generate_chat_completion_with_tools(
++            messages = [{"role": "user", "content": "Fix the game."}],
++            tools = [offered],
++            max_tool_iterations = 4,
++            context_overflow = overflow,
++        )
++    )
++    shown = next(event["result"] for event in events if event.get("type") == "tool_end")
++    sent = payloads[-1]["messages"]
++    call = next(message for message in sent if message.get("tool_calls"))["tool_calls"][0]
++    return rooms[0], shown, call["function"]["arguments"], sent
++
++
++@pytest.mark.parametrize("lines", [440, 480, 520])
++@pytest.mark.parametrize("tool", ["terminal", "python"])
++def test_a_short_error_reaches_the_model_after_a_large_call(monkeypatch, lines, tool):
++    room, shown, _, sent = _run(monkeypatch, lines, _ERROR, tool = tool)
++
++    assert room > 256
++    assert _ERROR in shown and "no context room left" not in shown
++    assert any(_ERROR in str(message.get("content")) for message in sent)
++
++
++def test_a_call_whose_result_fits_beside_it_keeps_its_text(monkeypatch):
++    _, shown, arguments, _ = _run(monkeypatch, 440, _ERROR)
++
++    assert _ERROR in shown
++    assert _LINE * 3 in json.loads(str(arguments))["command"]
++
++
++def test_a_call_gives_up_its_text_for_a_result_that_does_not_fit_beside_it(monkeypatch):
++    _, shown, arguments, sent = _run(monkeypatch, 480, _ERROR)
++
++    assert _ERROR in shown
++    assert "the call already ran" in str(arguments) and _LINE * 3 not in str(arguments)
++    assert _count(sent) < _CTX - _CTX // 4
++
++
++def test_a_call_with_room_for_a_short_result_is_priced_as_before(monkeypatch):
++    room, shown, arguments, _ = _run(monkeypatch, 380, "line of output\n" * 400)
++
++    assert 256 <= room < 600
++    assert len(shown) < 4 * room
++    assert _LINE * 3 in json.loads(str(arguments))["command"]
++
++
++def test_a_small_call_in_a_full_window_has_nothing_to_give_up(monkeypatch):
++    room, _, arguments, _ = _run(monkeypatch, 1, _ERROR)
++
++    assert room > 2000
++    assert json.loads(str(arguments))["command"] == _LINE
++
++
++def _thinks(words):
++    return " ".join(f"step{n}" for n in range(words)) + " so I run the tests."
++
++
++def _own_thought(sent):
++    return next(m for m in sent if m.get("tool_calls")).get("reasoning_content") or ""
++
++
++_LOG = "".join(f"FAILED test_{n}: expected {n * 7}, got {n * 7 + 1}\n" for n in range(24))
++
++
++def test_a_long_thought_gives_way_to_the_result_of_its_call(monkeypatch):
++    _, shown, arguments, sent = _run(monkeypatch, 2, _LOG, thought = _thinks(1350))
++
++    assert _LOG.strip() in shown
++    assert json.loads(str(arguments))["command"] == _LINE * 2
++    thought = _own_thought(sent)
++    assert thought.endswith("so I run the tests.") and 300 < len(thought) <= 600
++    assert _count(sent) < _CTX - _CTX // 4
++
++
++def test_a_thought_stays_whole_beside_a_result_that_fits(monkeypatch):
++    _, shown, _, sent = _run(monkeypatch, 2, "OK\n", thought = _thinks(1350))
++
++    assert "OK" in shown and _own_thought(sent) == _thinks(1350)
++
++
++def test_a_result_no_longer_than_what_would_be_said_instead_is_kept():
++    token = tools_module._REQUEST_RESULT_BUDGET.set(0)
++    try:
++        assert tools_module._fit_result_to_room(_ERROR, "terminal") == _ERROR
++        assert "no context room left" in tools_module._fit_result_to_room(_LOG, "terminal")
++    finally:
++        tools_module._REQUEST_RESULT_BUDGET.reset(token)
++
++
++def test_a_shortened_thought_knows_its_source_and_has_its_own_calls():
++    from core.inference.context_window import source_of, without_own_text
++
++    call = {"id": "c1", "function": {"name": "terminal", "arguments": "{}"}}
++    message = {"role": "assistant", "reasoning_content": _thinks(900), "tool_calls": [call]}
++    copy = without_own_text([message], "c1")[0]
++    assert copy is not message and source_of(copy) is message and source_of(message) is message
++    # The next call of a batch is added to both.
++    assert copy["tool_calls"] == [call] and copy["tool_calls"] is not message["tool_calls"]
+diff --git a/studio/backend/tests/test_truncated_answer_continuation.py b/studio/backend/tests/test_truncated_answer_continuation.py
+index f91a05b264..37dd867fff 100644
+--- a/studio/backend/tests/test_truncated_answer_continuation.py
++++ b/studio/backend/tests/test_truncated_answer_continuation.py
+@@ -49,7 +49,7 @@ def _shared_setup_3(monkeypatch):
+         monkeypatch,
+         [
+             [_sse({"content": _HALF_AN_ANSWER}), _finish("length"), _done()]
+-            for _ in range(_MAX_LENGTH_CONTINUATIONS + 3)
++            for _ in range(_CUT_REPLY_TOKENS // 4096 + 3)
+         ],
+         payloads,
+     )
+@@ -92,6 +92,7 @@ if _BACKEND_DIR not in sys.path:
+ from core.inference.context_window import _reply_floor
+ from core.inference.llama_cpp import (
+     _CONTINUE_TRUNCATED_ANSWER_STATUS,
++    _CUT_REPLY_TOKENS,
+     _MAX_LENGTH_CONTINUATIONS,
+     LlamaCppBackend,
+ )
+@@ -268,6 +269,41 @@ def test_full_window_reply_continues_without_echo(monkeypatch, window, path):
+         assert "".join(_texts(events, "content")) == (_HALF_AN_ANSWER if internal else "") + suffix
+ 
+ 
++@pytest.mark.parametrize("path", ["loop", "final"])
++@pytest.mark.parametrize("saved", [True, False], ids = ["saved", "temporary"])
++def test_an_answer_longer_than_the_window_is_finished(monkeypatch, saved, path):
++    from core.inference import llama_cpp
++
++    parts = ["\n".join(f"{n}. line {k} of part {n}" for k in range(110)) + "\n" for n in range(14)]
++    streams = [
++        [
++            _sse({"content": part}),
++            _finish("length" if part is not parts[-1] else "stop"),
++            _usage(len(part) // 4),
++            _done(),
++        ]
++        for part in parts
++    ]
++    payloads = []
++    backend = _make_backend(monkeypatch, streams, payloads)
++    monkeypatch.setattr(llama_cpp, "_keeps_compaction_boundary", lambda _: saved)
++
++    def count(messages, *_a, **_k):
++        return 300 + sum(len(str(m.get("content"))) for m in messages) // 4
++
++    monkeypatch.setattr(backend, "count_chat_tokens", count)
++    run = _run if path == "loop" else _run_no_tools
++    events = run(backend, context_overflow = "truncate_oldest", thread_id = "t")
++
++    whole = "".join(parts)
++    assert count([{"content": whole}]) > 2 * 4096
++    said = _texts(events, "content")
++    assert (said[-1] if path == "final" else "".join(said)) == whole
++    for payload, part in zip(payloads[1:], parts):
++        assert count(payload["messages"]) <= 4096 - _reply_floor(4096)
++        assert payload["messages"][-1]["content"].endswith(part[-1000:])
++
++
+ def test_the_continuation_is_announced(monkeypatch):
+     payloads: list[dict] = []
+     backend = _make_backend(
+@@ -299,12 +335,16 @@ def test_an_echo_is_kept_as_is_rather_than_continued(monkeypatch):
+     assert len(payloads) == 1, "an echo was continued instead of being left alone"
+ 
+ 
+-def test_continuation_is_capped(monkeypatch):
++@pytest.mark.parametrize("window", [4096, 131072])
++def test_continuation_is_capped(monkeypatch, window):
+     backend, payloads = _shared_setup_3(monkeypatch)
++    backend._effective_context_length = window
+ 
+     _run(backend)
+ 
+-    assert len(payloads) == _MAX_LENGTH_CONTINUATIONS + 1
++    # Two are only a few thousand tokens in a small window, so it gets as many tokens instead.
++    more = max(_MAX_LENGTH_CONTINUATIONS, _CUT_REPLY_TOKENS // window)
++    assert len(payloads) == more + 1
+ 
+ 
+ def test_a_clean_stop_is_never_continued(monkeypatch):
+@@ -659,12 +699,15 @@ def test_a_refit_eviction_keeps_the_turn_the_recovery_is_recovering(monkeypatch)
+     assert "ctx.arc(6, -5, 5, 0" in replayed, "the eviction dropped the partial being continued"
+ 
+ 
+-def test_the_final_continuation_is_capped(monkeypatch):
++@pytest.mark.parametrize("window", [4096, 131072])
++def test_the_final_continuation_is_capped(monkeypatch, window):
+     backend, payloads = _shared_setup_3(monkeypatch)
++    backend._effective_context_length = window
+ 
+     _run_no_tools(backend)
+ 
+-    assert len(payloads) == _MAX_LENGTH_CONTINUATIONS + 1
++    more = max(_MAX_LENGTH_CONTINUATIONS, _CUT_REPLY_TOKENS // window)
++    assert len(payloads) == more + 1
+ 
+ 
+ def test_a_final_echo_is_not_continued(monkeypatch):
+diff --git a/studio/backend/tests/test_turn_record.py b/studio/backend/tests/test_turn_record.py
+index e077e42f1d..f085842a12 100644
+--- a/studio/backend/tests/test_turn_record.py
++++ b/studio/backend/tests/test_turn_record.py
+@@ -683,6 +683,23 @@ def test_without_a_reset_the_record_replaces_the_results_that_went():
+     assert messages[-1] is branch[-1]
+ 
+ 
++@pytest.mark.parametrize("older, goes", [(1800, True), (20, False)], ids = ["much", "little"])
++def test_without_a_reset_a_newest_step_over_the_line_takes_the_older_ones_room(older, goes):
++    question = {"role": "user", "content": "What is the harbour fee?"}
++    old = call(0, body = "Harbour fee: 412 euros\n\n" + "y" * older, query = "fees")
++    messages = [question, *old, *call(1, body = "z" * 12_600, query = "all")]
++    assert 3072 < count([question, *messages[3:]]) < count(messages) < 4096
++    fitted = without_reset(messages, TurnRecord(lambda: messages))
++    if not goes:
++        # Next to nothing to win: the older step stays.
++        assert fitted is None
++        return
++    fitted, report = fitted
++    assert fitted[-2:] == messages[-2:] and old[1] not in fitted
++    assert report["fits"] and count(fitted) < count(messages)
++    assert "Harbour fee: 412 euros" in json.dumps(fitted)
++
++
+ def test_without_a_reset_a_long_history_is_never_counted_whole():
+     chat = [
+         {"role": role, "content": f"{role} {index} " + "y" * 2000}
