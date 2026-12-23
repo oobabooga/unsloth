@@ -1,0 +1,2462 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d5896cd274..a525b59a31 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -66,7 +66,7 @@ from .diffusion_init_buffers import install_single_file_fp32_buffers
+ from .diffusion_pickle_guard import install_diffusers_pickle_guard, torch_pickle_unsafe
+ from .diffusion_step_noise import edit_row_seeds, seeded_scheduler_step
+ from .image_color import condition_srgb
+-from . import hub_reachability, numpy_huge_pages
++from . import hub_reachability, hub_replay, numpy_huge_pages
+ from .diffusion_families import (
+     SMALL_DIT_BF16_WHEN_RESIDENT,
+     small_dit_rule_excludes,
+@@ -8566,6 +8566,7 @@ class DiffusionBackend:
+                 batch_idle_race.render_end()
+ 
+     # Outermost, so the resolved record reports the NVFP4 ask it replaced.
++    @hub_replay.ends_with_load
+     @with_route_scope
+     @scoped_allow_oversized_load
+     # The multi-GPU selection (begin_load's ``_gpu_ordinals``) is visible to this load's planner and placement only.
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 4963be8d1b..ea46ce1904 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -13,6 +13,8 @@ import sys
+ import threading
+ from typing import Any, Iterable, Iterator, Optional, Sequence
+ 
++from utils.mapped_release import hold_mappings, release_later
++
+ PREFETCH_ENV = "UNSLOTH_DIFFUSION_PREFETCH"
+ # "0": every slice is read whole, its page-cache-resident chunks included.
+ PREFETCH_SKIP_CACHED_ENV = "UNSLOTH_DIFFUSION_PREFETCH_SKIP_CACHED"
+@@ -760,6 +762,7 @@ def fast_upload(
+     """Inside the block, Tensor.to from CPU goes through a ring upload; placement itself is unchanged."""
+     staged: dict[int, tuple[Any, Any]] = {}
+     mode = None
++    mappings: list = []
+     try:
+         if fast_upload_enabled():
+             import torch
+@@ -800,6 +803,7 @@ def fast_upload(
+                     with torch.no_grad():
+                         copies = _ring_copy(sources, target)
+                     staged = {id(src): (src, dst) for src, dst in zip(sources, copies)}
++                    mappings = hold_mappings(sources)
+                     wrapped = {
+                         id(tensor): (tensor, names, ctx, inner)
+                         for tensor, names, ctx, inner in subclasses
+@@ -825,9 +829,12 @@ def fast_upload(
+     if mode is None:
+         yield 0
+         return
+-    with mode:
+-        yield len(staged)
+-    staged.clear()
++    try:
++        with mode:
++            yield len(staged)
++    finally:
++        staged.clear()
++        release_later(mappings)
+ 
+ 
+ def _staged_to_class():
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 385ee8097b..63d7a28d3b 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -25,6 +25,8 @@ import sys
+ import threading
+ from dataclasses import dataclass, field, replace
+ from typing import Any, Callable, Iterable, Iterator, Optional
++from utils.mapped_release import hold_mappings, release_later
++
+ from .host_pinning import consume_cuda_error, host_pinning_allowed
+ from .rocm_bf16 import is_rocm_torch
+ 
+@@ -10293,6 +10295,53 @@ def _encoder_background_pin_wanted(pipe: Any, device: Any = None) -> bool:
+     )
+ 
+ 
++# "0": native Windows page-locks the whole text encoder during the load again, also when all of it stays on the card.
++PLACE_ENCODER_FIRST_ENV = "UNSLOTH_DIFFUSION_PLACE_ENCODER_FIRST"
++
++
++def _place_encoder_first(pipe: Any, module: Any, room_mib: int, device: Any) -> bool:
++    """Native Windows has no registered pin, so an encoder that fits the card was page-locked whole (9.4 GB took
++    2-3.5 s on Qwen-Image-2.1) and then never streamed. Place it first; only what is left streaming gets pinned."""
++    return (
++        bool(getattr(pipe, _ENCODER_PIN_REQUEST_ATTR, False))
++        and not _env_off(PLACE_ENCODER_FIRST_ENV)
++        and not _env_off(PARTIAL_RESIDENT_ENV)
++        and _resident_host_drop_enabled()
++        and _background_pin_enabled(device)
++        and _background_slab_pins()
++        and not _pinned_memory_capped()
++        and not _torchao_weight_classes(module)
++        and 0 < _module_host_mib(module) <= int(room_mib)
++    )
++
++
++class _HostCopies:
++    """Module-shaped view of offload groups' host tensors, the shape ``fast_upload`` collects its sources from."""
++
++    def __init__(self, module: Any) -> None:
++        self._tensors = [
++            src
++            for group in _offload_groups(module)
++            for src in (getattr(group, "cpu_param_dict", None) or {}).values()
++        ]
++
++    def parameters(self) -> list:
++        return self._tensors
++
++    def buffers(self) -> list:
++        return []
++
++
++@contextlib.contextmanager
++def _staged_placement(module: Any, device: Any, logger: Any, wanted: bool) -> Iterator[None]:
++    if not wanted:
++        yield
++        return
++    from .diffusion_fast_load import fast_upload
++    with fast_upload([_HostCopies(module)], device, logger = logger):
++        yield
++
++
+ def note_cast_cache_writes(pipe: Any, writes: Any) -> None:
+     """Record the cast-cache writes a first load in a Studio home deferred; the pin plan reads them (``done()``)."""
+     try:
+@@ -11049,6 +11098,10 @@ class _GroupPinner:
+         failed = None
+         pool = None
+         dropper = None
++        # Taken before the first copy: the frame's last source tensor would unmap the whole file under the lock.
++        mappings = hold_mappings(
++            src for group in self.groups for src in group.cpu_param_dict.values()
++        )
+         try:
+             if (
+                 self.lazy_resident
+@@ -11178,6 +11231,7 @@ class _GroupPinner:
+                 event.set()
+             if failed is not None:
+                 _bump_placement_epoch()
++            release_later(mappings)
+         if self.logger is not None:
+             try:
+                 if failed is not None:
+@@ -11248,6 +11302,15 @@ def start_background_pins(pipe: Any) -> int:
+     return len(pinners)
+ 
+ 
++def background_pins_fit(pipe: Any, spare_mib: int) -> bool:
++    """Whether every deferred pin fits the pin budget with ``spare_mib`` left; False with none or an unread budget."""
++    pinners = list(getattr(pipe, _PENDING_PINS_ATTR, None) or ())
++    budget = _pin_budget_mib() if pinners else None
++    if budget is None:
++        return False
++    return sum(p.outstanding_bytes() for p in pinners) + (int(spare_mib) << 20) <= budget << 20
++
++
+ def finish_background_pins(
+     pipe: Any,
+     cancel: Any = None,
+@@ -12055,6 +12118,7 @@ def _apply_group_offload(
+         te_room = int(resident_text_encoder_mib or 0)
+         encoder_left_mib = encoder_cap_mib
+         for name, module in streamed_encoders.items():
++            place_first = False
+             try:
+                 whole = not ekwargs.get("low_cpu_mem_usage", False)
+                 if defer and whole:
+@@ -12070,6 +12134,11 @@ def _apply_group_offload(
+                         fast = True,
+                         byte_cap = _late_image_encoder_pin_cap(pipe, module, onload),
+                     )
++                elif whole and use_stream and _place_encoder_first(pipe, module, te_room, onload):
++                    apply_group_offloading(module, **{**ekwargs, "low_cpu_mem_usage": True})
++                    install_group_pin_wait()
++                    _defer_pinning(pipe, module, onload, logger, lazy_resident = True)
++                    place_first = True
+                 elif _encoder_defers(module) and (whole or late_image or encoder_left_mib > 0):
+                     apply_group_offloading(module, **{**ekwargs, "low_cpu_mem_usage": True})
+                     if whole:
+@@ -12094,9 +12163,10 @@ def _apply_group_offload(
+                 _pin_vision_embedding_device(module)
+                 if te_room > 0:
+                     # vision tower last, as on the streaming tier: a text prompt never runs it, an edit streams it once
+-                    te_room -= _keep_groups_resident(
+-                        module, te_room, onload, logger, last = _vision_group_test(module)
+-                    )
++                    with _staged_placement(module, onload, logger, place_first):
++                        te_room -= _keep_groups_resident(
++                            module, te_room, onload, logger, last = _vision_group_test(module)
++                        )
+                 if getattr(pipe, "_unsloth_small_host", None):
+                     from .diffusion_small_host import install_encoder_prefetch
+                     install_encoder_prefetch(module, onload, logger)
+diff --git a/studio/backend/core/inference/hub_replay.py b/studio/backend/core/inference/hub_replay.py
+new file mode 100644
+index 0000000000..36633f74fe
+--- /dev/null
++++ b/studio/backend/core/inference/hub_replay.py
+@@ -0,0 +1,423 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A repeated image / video load whose files are all on disk asks the Hub nothing.
++
++The first complete load with some settings records the Hub's metadata answers it used (repo listings and file HEADs).
++The same load later gets those answers back, byte for byte, as long as every repo revision and file it left in the Hub
++cache is still there: it takes the same decisions without waiting for a name lookup or a slow connection. A check on a
++side thread afterwards compares the revisions and forgets the record of a changed or no longer readable repo, so the
++next load goes online and fetches the update. Other settings, another token, cache folder or Studio version, a deleted
++file and an update from the Hub page all go online as before. ``UNSLOTH_STUDIO_HUB_REPLAY=0`` turns it off.
++"""
++
++from __future__ import annotations
++
++import base64
++import contextlib
++import contextvars
++import functools
++import hashlib
++import json
++import os
++import re
++import tempfile
++import threading
++import time
++from pathlib import Path
++from typing import Any, Awaitable, Callable, Iterator, Optional
++from urllib.parse import unquote, urlsplit
++
++from loggers import get_logger
++
++logger = get_logger(__name__)
++
++ENV = "UNSLOTH_STUDIO_HUB_REPLAY"
++# After the load, so the check shares nothing with it.
++CHECK_DELAY_SECONDS = 20.0
++_CHECK_TIMEOUT_SECONDS = 10.0
++_FORMAT = 1
++_MAX_RECORDS = 200
++_MAX_BODY_BYTES = 16 << 20
++# A session no load thread ever finished (another engine took the pick) stops answering.
++_SESSION_SECONDS = 3600.0
++_AGENT_PATH = "/api/agent-harnesses"
++_LISTING = re.compile(r"^/api/models/([^/]+/[^/]+)$")
++_RESOLVE = re.compile(r"^/([^/]+/[^/]+)/resolve/[^/]+/.+$")
++_RESOLVE_CACHE = re.compile(r"^/api/resolve-cache/models/([^/]+/[^/]+)/([0-9a-f]{40})/.+$")
++# The body is stored decoded; the rest names a connection or a session.
++_DROPPED_HEADERS = frozenset(
++    ("content-encoding", "transfer-encoding", "connection", "set-cookie", "authorization")
++)
++
++# The load in progress: its requests come from several threads. A download plan has its own session, seen by its request only.
++_active: Optional["_Session"] = None
++_plan: contextvars.ContextVar[Optional["_Session"]] = contextvars.ContextVar(
++    "hub_replay_plan", default = None
++)
++_bypass = threading.local()
++
++
++class _Session:
++    def __init__(self, key: str, token: Optional[str], record: Optional[dict]) -> None:
++        self.key, self.token = key, token
++        self.replaying = record is not None
++        self.answers: dict[str, dict] = dict(record["answers"]) if record else {}
++        self.asked = 0
++        self.started = time.monotonic()
++        self.lock = threading.Lock()
++
++    def note(self, key: str, answer: Optional[dict]) -> None:
++        with self.lock:
++            self.asked += 1
++            if answer is not None:
++                self.answers[key] = answer
++
++
++def enabled() -> bool:
++    return (os.environ.get(ENV) or "").strip().lower() not in ("0", "false", "no", "off")
++
++
++# ---------------------------------------------------------------------------------------------------------- requests
++def _repo_of(method: str, path: str) -> Optional[str]:
++    match = _LISTING.match(path) if method == "GET" else None
++    if match is None and method == "HEAD":
++        match = _RESOLVE.match(path) or _RESOLVE_CACHE.match(path)
++    return unquote(match.group(1)) if match else None
++
++
++def _endpoint_host() -> str:
++    from huggingface_hub import constants
++    return urlsplit(str(constants.ENDPOINT)).netloc
++
++
++def _request_key(request: Any) -> Optional[str]:
++    """The storage key of a metadata request to the Hub, None for anything else (downloads, searches, other hosts)."""
++    url = urlsplit(str(request.url))
++    if url.netloc != _endpoint_host():
++        return None
++    if _repo_of(request.method, url.path) is None:
++        return None
++    return f"{request.method} {request.url}"
++
++
++def _pack(response: Any) -> Optional[dict]:
++    if response.status_code not in (200, 302, 307):
++        return None
++    body = response.content if response.request.method == "GET" else b""
++    if len(body) > _MAX_BODY_BYTES:
++        return None
++    drop = _DROPPED_HEADERS | ({"content-length"} if body else set())
++    headers = [(k, v) for k, v in response.headers.items() if k.lower() not in drop]
++    return {
++        "status": response.status_code,
++        "headers": headers,
++        "body": base64.b64encode(body).decode("ascii"),
++    }
++
++
++def _install() -> bool:
++    """Put the replay in front of huggingface_hub's shared client. False with a hub that has no httpx client."""
++    from huggingface_hub.utils import get_session
++
++    client = get_session()
++    if getattr(client, "_studio_replay", False):
++        return True
++    make = getattr(client, "build_request", None)
++    if make is None:  # huggingface_hub 0.x runs on requests
++        return False
++    response_type = _response_type(client)
++    if response_type is None:
++        return False
++    send = client.send
++
++    def replayed(request: Any, **kwargs: Any) -> Any:
++        session = _plan.get() or _active
++        if (
++            session is None
++            or kwargs.get("stream")
++            or getattr(_bypass, "on", False)
++            or time.monotonic() - session.started > _SESSION_SECONDS
++        ):
++            return send(request, **kwargs)
++        if session.replaying and request.url.path == _AGENT_PATH:
++            # huggingface_hub's own daily telemetry refresh; it falls back to its cached copy.
++            return response_type(404, request = request)
++        key = _request_key(request)
++        if key is None:
++            return send(request, **kwargs)
++        answer = session.answers.get(key) if session.replaying else None
++        if answer is not None:
++            return response_type(
++                answer["status"],
++                headers = [tuple(h) for h in answer["headers"]],
++                content = base64.b64decode(answer["body"]),
++                request = request,
++            )
++        response = send(request, **kwargs)
++        session.note(key, _pack(response))
++        return response
++
++    client.send = replayed
++    client._studio_replay = True
++    return True
++
++
++def _response_type(client: Any) -> Any:
++    import importlib
++    for cls in type(client).__mro__:
++        root = cls.__module__.split(".")[0]
++        if root in ("httpx", "httpx2"):
++            return importlib.import_module(root).Response
++    return None
++
++
++# ----------------------------------------------------------------------------------------------------------- records
++def _records_dir() -> Path:
++    from utils.paths.storage_roots import cache_root
++    return cache_root() / "hub_answers"
++
++
++def _hub_cache() -> Path:
++    from utils.hf_cache_settings import active_hf_hub_cache
++    return Path(active_hf_hub_cache())
++
++
++@functools.lru_cache(maxsize = 1)
++def _build_stamp() -> str:
++    """Changes with any Studio update: a new version may want a file the old answers do not list."""
++    digest = hashlib.sha256()
++    for path in sorted(Path(__file__).parent.glob("*.py")):
++        stat = path.stat()
++        digest.update(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns};".encode())
++    return digest.hexdigest()
++
++
++def _key(kind: str, settings: dict, token: Optional[str]) -> str:
++    import huggingface_hub
++    parts = {
++        "format": _FORMAT,
++        "kind": kind,
++        "settings": settings,
++        "token": hashlib.sha256(token.encode()).hexdigest() if token else "",
++        "endpoint": _endpoint_host(),
++        "cache": str(_hub_cache()),
++        "hub": huggingface_hub.__version__,
++        "studio": _build_stamp(),
++    }
++    return hashlib.sha256(json.dumps(parts, sort_keys = True, default = str).encode()).hexdigest()
++
++
++def _repo_state(repo: str) -> dict:
++    """The cached revision of ``repo`` and every file present in its snapshots."""
++    root = _hub_cache() / ("models--" + repo.replace("/", "--"))
++    try:
++        ref = (root / "refs" / "main").read_text(encoding = "utf-8").strip()
++    except OSError:
++        ref = None
++    files = []
++    snapshots = root / "snapshots"
++    for folder, _dirs, names in os.walk(snapshots):
++        for name in names:
++            path = os.path.join(folder, name)
++            if os.path.exists(path):  # a pointer whose blob is gone is not present
++                files.append(os.path.relpath(path, snapshots))
++    return {"ref": ref, "files": sorted(files)}
++
++
++def _still_there(record: dict) -> bool:
++    for repo, then in record["repos"].items():
++        now = _repo_state(repo)
++        if now["ref"] != then["ref"] or not set(then["files"]) <= set(now["files"]):
++            return False
++    return True
++
++
++def _read(key: str) -> Optional[dict]:
++    try:
++        record = json.loads((_records_dir() / f"{key}.json").read_text(encoding = "utf-8"))
++        if record.get("format") == _FORMAT and record["answers"] and _still_there(record):
++            return record
++    except (OSError, ValueError, KeyError, TypeError, AttributeError):
++        pass
++    return None
++
++
++def _forget(key: str) -> None:
++    with contextlib.suppress(OSError):
++        (_records_dir() / f"{key}.json").unlink()
++
++
++def _write(session: _Session) -> None:
++    answers = dict(session.answers)
++    repos = {}
++    for key in answers:
++        method, url = key.split(" ", 1)
++        repo = _repo_of(method, urlsplit(url).path)
++        if repo and repo not in repos:
++            repos[repo] = _repo_state(repo)
++    folder = _records_dir()
++    folder.mkdir(parents = True, exist_ok = True)
++    # mkstemp keeps it private to the user: a listing may name a private repo's files.
++    fd, tmp = tempfile.mkstemp(dir = folder, suffix = ".tmp")
++    try:
++        with os.fdopen(fd, "w", encoding = "utf-8") as f:
++            json.dump({"format": _FORMAT, "repos": repos, "answers": answers}, f)
++        os.replace(tmp, folder / f"{session.key}.json")
++    except BaseException:
++        with contextlib.suppress(OSError):
++            os.unlink(tmp)
++        raise
++    kept = sorted(folder.glob("*.json"), key = lambda p: p.stat().st_mtime, reverse = True)
++    for old in kept[_MAX_RECORDS:]:
++        with contextlib.suppress(OSError):
++            old.unlink()
++
++
++# -------------------------------------------------------------------------------------------------------------- load
++@contextlib.contextmanager
++def load_request(kind: str, request: Any) -> Iterator[None]:
++    """Around the route of a load the user started; the load thread ends the session (``ends_with_load``)."""
++    global _active
++    session = _active = _open(kind, request)
++    try:
++        yield
++    except BaseException:
++        if session is not None and session is _active:
++            _active = None
++            _settle(session, False)
++        raise
++
++
++def replays_plan(
++    kind: str,
++) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
++    """For a download-plan route, which the page asks before each load: recorded once nothing is left to download."""
++
++    def decorate(route: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
++        @functools.wraps(route)
++        async def wrapper(*args: Any, **kwargs: Any) -> Any:
++            session = _open(f"{kind}-plan", kwargs.get("request"))
++            token = _plan.set(session)
++            ready = False
++            try:
++                plan = await route(*args, **kwargs)
++                ready = not (plan.entries or plan.plan_failed or plan.incompatible_reason)
++                return plan
++            finally:
++                _plan.reset(token)
++                if session is not None:
++                    _settle(session, ready)
++
++        return wrapper
++
++    return decorate
++
++
++def _open(kind: str, request: Any) -> Optional[_Session]:
++    try:
++        from . import hub_reachability
++        from hub.services.models import account_access
++
++        # A managed account's right to a repo is always asked anew.
++        if not enabled() or hub_reachability.offline_mode() or account_access.managed_account():
++            return None
++        from huggingface_hub import get_token
++
++        token = (getattr(request, "hf_token", None) or "").strip() or get_token() or None
++        settings = request.model_dump(
++            mode = "json", exclude = {"hf_token", "load_token"}, exclude_none = True
++        )
++        key = _key(kind, settings, token)
++        record = _read(key)
++        return _Session(key, token, record) if _install() else None
++    except Exception as exc:  # noqa: BLE001 -- the load asks the Hub itself, as before
++        logger.debug("diffusion.hub_replay: skipped (%r)", exc)
++        return None
++
++
++def _settle(session: _Session, complete: bool) -> None:
++    """Keep the answers of a request that found everything it needs; check a replayed one for updates."""
++    try:
++        if not complete:
++            # Never let a load that fails keep failing on old answers.
++            if session.replaying:
++                _forget(session.key)
++            return
++        if session.answers and (session.asked or not session.replaying):
++            _write(session)
++        if session.replaying:
++            logger.info(
++                "diffusion.hub_replay: every file is on disk; the Hub was asked %d time(s)",
++                session.asked,
++            )
++            threading.Thread(
++                target = _check_later, args = (session,), name = "hub-update-check", daemon = True
++            ).start()
++    except Exception as exc:  # noqa: BLE001 -- the next load goes online
++        logger.debug("diffusion.hub_replay: not recorded (%r)", exc)
++
++
++def ends_with_load(run: Callable[..., None]) -> Callable[..., None]:
++    """The backend's load thread body: its end is the end of the session its request opened."""
++
++    @functools.wraps(run)
++    def wrapper(self: Any, **kwargs: Any) -> None:
++        global _active
++        session = _active
++        try:
++            return run(self, **kwargs)
++        finally:
++            if session is not None and session is _active:
++                _active = None
++                _settle(session, self._loading is None and self._state is not None)
++
++    return wrapper
++
++
++# ------------------------------------------------------------------------------------------------------ update check
++def _recorded_commits(session: _Session) -> dict[str, str]:
++    commits: dict[str, str] = {}
++    for key, answer in session.answers.items():
++        method, url = key.split(" ", 1)
++        repo = _repo_of(method, urlsplit(url).path)
++        if method == "GET":
++            commit = json.loads(base64.b64decode(answer["body"])).get("sha")
++        else:
++            commit = dict(answer["headers"]).get("x-repo-commit")
++        if repo and commit and (method == "GET" or repo not in commits):
++            commits[repo] = commit
++    return commits
++
++
++def _check_later(session: _Session) -> None:
++    time.sleep(CHECK_DELAY_SECONDS)
++    try:
++        check_for_updates(session)
++    except Exception as exc:  # noqa: BLE001 -- no answer: the record stays
++        logger.debug("diffusion.hub_replay: update check got no answer (%r)", exc)
++
++
++def check_for_updates(session: _Session) -> None:
++    """Forget the record when a repo moved on or can no longer be read, so the next load goes online."""
++    from huggingface_hub import HfApi
++    from huggingface_hub.errors import HfHubHTTPError
++
++    api = HfApi(token = session.token or False)
++    _bypass.on = True
++    try:
++        for repo, commit in _recorded_commits(session).items():
++            try:
++                current = api.model_info(repo, timeout = _CHECK_TIMEOUT_SECONDS).sha
++            except HfHubHTTPError as exc:
++                if getattr(exc.response, "status_code", None) in (401, 403, 404):
++                    logger.info("diffusion.hub_replay: %s can no longer be read", repo)
++                    return _forget(session.key)
++                raise
++            if current != commit:
++                logger.info(
++                    "diffusion.hub_replay: %s has an update; the next load fetches it", repo
++                )
++                return _forget(session.key)
++    finally:
++        _bypass.on = False
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index cf4811edd5..31e40e7fdf 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -80,7 +80,7 @@ from .diffusion_flow_shift import (
+ from .diffusion_init_buffers import install_single_file_fp32_buffers
+ from .diffusion_pickle_guard import install_diffusers_pickle_guard
+ from .diffusion_component_sizes import video_family_has_no_text_encoder
+-from . import hub_reachability, numpy_huge_pages
++from . import hub_reachability, hub_replay, numpy_huge_pages
+ from .diffusion_comfy_quant import (
+     comfy_fp8_backend,
+     comfy_int8_backend,
+@@ -2626,6 +2626,10 @@ def _ltx25_dev_load(
+ def _stop_ltx25_encoder(client: Any) -> None:
+     if client is None:
+         return
++    from .video_ltx25 import stop_early_pins
++
++    # A load that ends before its commit: also when a step after the encoder wait failed, or on Stop.
++    stop_early_pins(client)
+     try:
+         client.close()
+     except Exception as exc:  # noqa: BLE001 -- cleanup is best-effort
+@@ -8967,6 +8971,7 @@ class VideoBackend:
+         return self.status()
+ 
+     # Outermost, so the resolved record reports the NVFP4 ask it replaced.
++    @hub_replay.ends_with_load
+     @with_route_scope
+     @scoped_allow_oversized_load
+     # The multi-GPU selection (begin_load's ``_gpu_ordinals``) is visible to this load's planner and placement only.
+@@ -15342,7 +15347,10 @@ class VideoBackend:
+             apply_scheduler_overrides(pipe, getattr(fam, "scheduler_overrides", ()), logger)
+             if ltx25_client is not None:
+                 # The worker loaded the Gemma 4 encoder while the DiT loaded; a failure there fails this load.
+-                ltx25_client.wait_ready(self._cancel_event if _load_token is not None else None)
++                from .video_ltx25 import wait_encoder_while_pinning
++                wait_encoder_while_pinning(
++                    ltx25_client, pipe, self._cancel_event if _load_token is not None else None
++                )
+             from . import diffusion_prompt_cache, video_t5_trim
+ 
+             # Before the prompt cache wraps encode_prompt: Wan's umT5 skips its padded positions on a CPU / MPS encoder.
+@@ -15416,6 +15424,7 @@ class VideoBackend:
+                     if load_bg_compile is not None:
+                         load_bg_compile.close()
+                         load_bg_compile = None
++                    stop_background_pins(pipe)
+                     del pipe
+                     clear_gpu_cache()
+                     raise RuntimeError("Video load was cancelled or superseded.")
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index 7a8d756c75..062a6eae84 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -11,6 +11,7 @@ import queue as _queue
+ import threading
+ import time
+ import uuid
++import weakref
+ from pathlib import Path
+ from typing import Any, Callable, Optional
+ 
+@@ -2160,6 +2161,51 @@ def close_encoder(pipe: Any) -> None:
+             logger.warning("video.ltx25_te: could not stop the encoder worker: %s", exc)
+ 
+ 
++# "0": the streamed host weights start pinning only after the load has committed, as before.
++PIN_BESIDE_WORKER_ENV = "UNSLOTH_LTX25_PIN_BESIDE_WORKER"
++# RAM the starting worker may still take (1.5 GiB when ready): without room for it the pins wait, as before.
++_WORKER_START_MIB = 2048
++
++
++def wait_encoder_while_pinning(
++    client: Any,
++    pipe: Any,
++    cancel: Optional[threading.Event] = None,
++) -> dict:
++    """``client.wait_ready``, with the pins the load deferred running meanwhile instead of after it: the first render
++    waits for both. A streamed encoder's worker only imports and maps its file here; one that moves its weights to the
++    card reads and copies them too, so its load pins afterwards. A load that ends before its commit stops the pins:
++    a failed wait here, anything later through ``stop_early_pins``."""
++    from .diffusion_memory import background_pins_fit, start_background_pins
++
++    off = str(os.environ.get(PIN_BESIDE_WORKER_ENV) or "").strip().lower()
++    streamed = not (getattr(client, "config", None) or {}).get("resident", True)
++    if (
++        off in ("0", "off", "false", "no")
++        or not streamed
++        or (cancel is not None and cancel.is_set())
++        or not background_pins_fit(pipe, _WORKER_START_MIB)
++    ):
++        return client.wait_ready(cancel)
++    client.early_pins = weakref.ref(pipe)
++    start_background_pins(pipe)
++    logger.info("video.ltx25_te: pinning the host weights while the encoder worker starts")
++    try:
++        return client.wait_ready(cancel)
++    except BaseException:
++        stop_early_pins(client)
++        raise
++
++
++def stop_early_pins(client: Any) -> None:
++    """Stop the pins started beside this worker by a load that never committed; harmless when there are none."""
++    ref, client.early_pins = getattr(client, "early_pins", None), None
++    pipe = ref() if ref is not None else None
++    if pipe is not None:
++        from .diffusion_memory import stop_background_pins
++        stop_background_pins(pipe)
++
++
+ def start_text_encoder(
+     *,
+     repo: str,
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index f0a68cf92b..b5b751f4bc 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -8,8 +8,9 @@ from __future__ import annotations
+ 
+ import os
+ import sys
++import time
+ import traceback
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ 
+ _BACKEND_PATH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ 
+@@ -126,6 +127,9 @@ def _cached_tokenizer_dir(repo: str, common: dict) -> Optional[str]:
+ 
+ 
+ def _load(config: dict) -> tuple[Any, Any]:
++    from utils.lean_media_imports import install_lean_media_imports
++
++    install_lean_media_imports()
+     import torch
+     import transformers
+ 
+@@ -1170,10 +1174,14 @@ def _stop_checks() -> Any:
+     return register_module_forward_pre_hook(_check_stop)
+ 
+ 
+-def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+-    """Copy host weights off the checkpoint's file mapping before the card encodes: kept mapped, the server's pins
+-    evict the pages and each onload re-reads 23 GB. A short host copies what fits above its pin reserve and later calls
+-    copy more; True once every host tensor is owned."""
++def _own_host_copy(
++    model: Any,
++    server_anon_mib: Optional[int] = None,
++    waiting: Optional[Callable[[], bool]] = None,
++) -> bool:
++    """Copy host weights off the checkpoint's file mapping: kept mapped, the server's pins evict the pages and each
++    onload re-reads 23 GB. A short host copies what fits above its pin reserve and later calls copy more; True once
++    every host tensor is owned. ``waiting``: asked before each tensor, True leaves the rest to a later call."""
+     import torch
+ 
+     from core.inference.diffusion_te_embed_host import is_host_embedding
+@@ -1194,9 +1202,13 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+         if not _own_partial_enabled() or room is None or room < _OWN_PARTIAL_MIN_BYTES:
+             return False
+         budget = int(room)
++    from utils.mapped_release import hold_mappings, release_later
++
++    mappings = hold_mappings(pending)
+     try:
+         done: dict = {}
+         spent = 0
++        halted = False
+         with torch.no_grad():
+             for module in model.modules():
+                 if is_host_embedding(module):
+@@ -1214,6 +1226,10 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+                         size = int(tensor.numel()) * int(tensor.element_size())
+                         if budget is not None and spent + size > budget:
+                             continue
++                        # Halted, the walk still runs to its end: it points the ties of a copied buffer at the copy.
++                        halted = halted or (waiting is not None and waiting())
++                        if halted:
++                            continue
+                         _check_stop()
+                         spent += size
+                         if isinstance(tensor, torch.nn.Parameter):
+@@ -1224,10 +1240,89 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+                         done[id(tensor)] = tensor.clone()
+                         owned[done[id(tensor)].data_ptr()] = size
+                         table[key] = done[id(tensor)]
+-        return budget is None or all(t.data_ptr() in owned for t in _owned_tensors(model))
++        return (budget is None and not halted) or all(
++            t.data_ptr() in owned for t in _owned_tensors(model)
++        )
+     except Exception as exc:  # noqa: BLE001
+         print(f"video.ltx25_te: host copy left mapped ({exc})", file = sys.stderr, flush = True)
+         return False
++    finally:
++        release_later(mappings)
++
++
++def _take_host_copy(
++    model: Any,
++    config: dict,
++    waiting: Optional[Callable[[], bool]] = None,
++) -> None:
++    owned_done = (
++        _own_host_copy(model) if waiting is None else _own_host_copy(model, waiting = waiting)
++    )
++    owned_bytes = _owned_bytes(model)
++    config["_owned_host"] = bool(owned_done and owned_bytes > 0)
++    config["_owned_host_bytes"] = owned_bytes
++    if owned_done and owned_bytes == 0:
++        config["_shared_host"] = True
++    if not config.get("_shared_logged") and _keep_shared_mappings():
++        config["_shared_logged"] = True
++        shared = _shared_bytes(model)
++        if shared:
++            print(
++                f"video.ltx25_te: {shared >> 20} MiB of host weights stay on read-only shared "
++                f"mappings, no anonymous copy ({owned_bytes >> 20} MiB owned)",
++                file = sys.stderr,
++                flush = True,
++            )
++
++
++# ``0``: the first prompt waits for the host copy (RTX 5090 PC, 12 GiB: first encode 10.6 s, later ones 2.7 s).
++OWN_AFTER_REPLY_ENV = "UNSLOTH_LTX25_TE_OWN_AFTER_REPLY"
++# The denoise runs beside the copy, so it gets two threads instead of every core.
++_OWN_AFTER_REPLY_THREADS = 2
++
++
++def _own_after_reply_wanted(device: Any) -> bool:
++    """NVIDIA only: ROCm's direct copy from file-backed pages stalls (``_rocm_bounce_wanted``), so it copies first."""
++    if (os.environ.get(OWN_AFTER_REPLY_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
++        return False
++    if str(device or "").split(":", 1)[0] != "cuda":
++        return False
++    try:
++        import torch
++
++        from .rocm_bf16 import is_rocm_torch
++        return not is_rocm_torch(torch)
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def _host_below_floor() -> bool:
++    headroom = _host_headroom(floor_only = True)
++    return headroom is None or headroom[0] < headroom[1]
++
++
++def _own_after_reply(model: Any, config: dict, request_waiting: Callable[[], bool]) -> None:
++    """The host copy the encode left for later. It stops for the next request and when the server, now denoising,
++    has taken the RAM it counted on; the encode after that goes on from the mapping and the rest is copied then."""
++    import torch
++
++    began, before = time.monotonic(), _owned_bytes(model)
++    threads = torch.get_num_threads()
++    try:
++        torch.set_num_threads(min(threads, _OWN_AFTER_REPLY_THREADS))
++        _take_host_copy(model, config, lambda: request_waiting() or _host_below_floor())
++    except Exception as exc:  # noqa: BLE001 -- the reply is out: a failed copy only leaves the mapping in use
++        print(f"video.ltx25_te: host copy left mapped ({exc})", file = sys.stderr, flush = True)
++    finally:
++        torch.set_num_threads(threads)
++    copied = _owned_bytes(model) - before
++    if copied > 0:
++        print(
++            f"video.ltx25_te: copied {copied >> 20} MiB of host weights in {time.monotonic() - began:.1f} s after "
++            f"the reply ({'complete' if config.get('_owned_host') else 'the rest follows the next prompt'})",
++            file = sys.stderr,
++            flush = True,
++        )
+ 
+ 
+ def _owned_tensors(model: Any) -> list:
+@@ -1848,22 +1943,10 @@ def _run_encode(model: Any, config: dict, inputs: Any, device: str, stream: Any)
+             and not config.get("_owned_host")
+             and not config.get("_shared_host")
+         ):
+-            owned_done = _own_host_copy(model)
+-            owned_bytes = _owned_bytes(model)
+-            config["_owned_host"] = bool(owned_done and owned_bytes > 0)
+-            config["_owned_host_bytes"] = owned_bytes
+-            if owned_done and owned_bytes == 0:
+-                config["_shared_host"] = True
+-            if not config.get("_shared_logged") and _keep_shared_mappings():
+-                config["_shared_logged"] = True
+-                shared = _shared_bytes(model)
+-                if shared:
+-                    print(
+-                        f"video.ltx25_te: {shared >> 20} MiB of host weights stay on read-only shared "
+-                        f"mappings, no anonymous copy ({owned_bytes >> 20} MiB owned)",
+-                        file = sys.stderr,
+-                        flush = True,
+-                    )
++            if config.get("_own_after_reply"):
++                config["_own_due"] = True
++            else:
++                _take_host_copy(model, config)
+     if config.get("_embed_host_bytes"):
+         from core.inference.diffusion_te_embed_host import set_device
+         set_device(model, device)
+@@ -2212,6 +2295,8 @@ def run_text_encoder_worker(*, cmd_queue: Any, resp_queue: Any, config: dict) ->
+             anon = msg.get("server_anon_mib")
+             _SERVER_ANON_MIB[0] = int(anon) if anon is not None else None
+             config["_compact"] = bool(msg.get("compact"))
++            config["_own_after_reply"] = _own_after_reply_wanted(config.get("device"))
++            config["_own_due"] = False
+             rows = bool(msg.get("rows"))
+             with _stop_checks():
+                 _check_stop()
+@@ -2268,3 +2353,7 @@ def run_text_encoder_worker(*, cmd_queue: Any, resp_queue: Any, config: dict) ->
+             # Outside the handler: its traceback held the stopped forward's card tensors.
+             _empty_accelerator_cache(config.get("device") or "")
+             resp_queue.put({"type": "stopped", "id": msg.get("id")})
++        if config.pop("_own_due", False):
++            # A Stop that crossed the reply is for that request, not for this copy.
++            _STOP["upto"] = None
++            _own_after_reply(model, config, lambda: not cmd_queue.empty())
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index ff216513c9..3fffba1d6a 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -142,7 +142,7 @@ from core.inference.audio_errors import (
+     sanitize_runtime_detail,
+ )
+ from core.inference.audio_cpp_outputs import NO_STEMS
+-from core.inference import context_refusal
++from core.inference import context_refusal, hub_replay
+ from core.inference.gen_stepper import ThreadStepper
+ from core.inference.context_window import (
+     _counted_overflow,
+@@ -58247,6 +58247,7 @@ def _refuse_sd_cpp_loras(request: DiffusionLoadRequest, fam: Any) -> None:
+ 
+ 
+ @studio_router.post("/images/download-plan", response_model = DiffusionDownloadPlanResponse)
++@hub_replay.replays_plan("image")
+ async def diffusion_download_plan(
+     request: DiffusionLoadRequest, current_subject: str = Depends(get_current_subject)
+ ):
+@@ -58489,7 +58490,7 @@ async def load_diffusion_model(
+     from core.inference.chat_swap_kv import preparing_load
+ 
+     try:
+-        with preparing_load("image", request.load_token):
++        with preparing_load("image", request.load_token), hub_replay.load_request("image", request):
+             loaded = await load_diffusion_model_gated(request, current_subject, user_initiated = True)
+     except HTTPException as exc:
+         # A raising load skips both wrappers, and the inner loader doesn't know inventory handles.
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 0506b1f81c..d07a0d5030 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -44,6 +44,7 @@ from auth.authentication import (
+     get_current_subject,
+     request_admitted_without_credential,
+ )
++from core.inference import hub_replay
+ from core.inference.model_ids import public_model_id
+ from hub.dependencies import get_hf_token
+ from hub.services.models import account_access
+@@ -184,6 +185,7 @@ def _loras_active(loras: Any) -> bool:
+ 
+ 
+ @router.post("/video/download-plan", response_model = DiffusionDownloadPlanResponse)
++@hub_replay.replays_plan("video")
+ async def video_download_plan(
+     request: VideoLoadRequest, current_subject: str = Depends(get_current_subject)
+ ):
+@@ -381,7 +383,7 @@ async def load_video_model(
+     from core.inference.chat_swap_kv import preparing_load
+ 
+     try:
+-        with preparing_load("video", request.load_token):
++        with preparing_load("video", request.load_token), hub_replay.load_request("video", request):
+             loaded = await load_video_model_gated(request, current_subject, user_initiated = True)
+     except HTTPException as exc:
+         # Raising loads skip the wrappers; the inner loader redacts native paths, not inventory handles.
+diff --git a/studio/backend/tests/test_hub_replay.py b/studio/backend/tests/test_hub_replay.py
+new file mode 100644
+index 0000000000..78caca0b9b
+--- /dev/null
++++ b/studio/backend/tests/test_hub_replay.py
+@@ -0,0 +1,273 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A repeated load with every file on disk asks the Hub nothing; anything that changed goes online again."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import types
++
++import pytest
++
++huggingface_hub = pytest.importorskip("huggingface_hub")
++if getattr(huggingface_hub, "set_client_factory", None) is None:  # pragma: no cover
++    pytest.skip("needs huggingface_hub's httpx client", allow_module_level = True)
++from huggingface_hub import HfApi, hf_hub_download  # noqa: E402
++from huggingface_hub.utils import _http as _hub_http  # noqa: E402
++
++from core.inference import hub_reachability, hub_replay  # noqa: E402
++from models.inference import DiffusionLoadRequest  # noqa: E402
++
++httpx = getattr(_hub_http, "httpx2", None) or getattr(_hub_http, "httpx")
++
++REPO, FILE = "org/model", "denoiser.safetensors"
++OLD, NEW = "a" * 40, "b" * 40
++
++
++@pytest.fixture
++def hub(monkeypatch, tmp_path):
++    """A Hub with one repo, a cache that holds its one file, and a log of what was asked."""
++    state = types.SimpleNamespace(
++        sha = OLD, etag = "e" * 64, status = 200, down = False, seen = [], cache = tmp_path / "hub"
++    )
++
++    def handler(request):
++        state.seen.append(f"{request.method} {request.url.path}")
++        if state.down:
++            raise httpx.ConnectError("name lookup failed", request = request)
++        if state.status != 200:
++            return httpx.Response(state.status, json = {}, request = request)
++        if request.method == "HEAD":
++            headers = {
++                "x-repo-commit": state.sha,
++                "etag": f'"{state.etag}"',
++                "content-length": "4",
++                "set-cookie": "session=1",
++            }
++            return httpx.Response(200, headers = headers, request = request)
++        body = {
++            "id": REPO,
++            "sha": state.sha,
++            "gated": False,
++            "siblings": [{"rfilename": FILE, "size": 4}],
++        }
++        return httpx.Response(200, json = body, request = request)
++
++    entry = state.cache / "models--org--model"
++    (entry / "refs").mkdir(parents = True)
++    (entry / "blobs").mkdir()
++    (entry / "refs" / "main").write_text(OLD)
++    (entry / "blobs" / state.etag).write_bytes(b"data")
++    state.file = entry / "snapshots" / OLD / FILE
++    state.file.parent.mkdir(parents = True)
++    state.file.write_bytes(b"data")
++    state.ref = entry / "refs" / "main"
++
++    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", hub_replay.ENV):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(huggingface_hub, "get_token", lambda: None)
++    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
++    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_DISABLE_TELEMETRY", True)
++    monkeypatch.setattr(hub_replay, "_records_dir", lambda: tmp_path / "records")
++    monkeypatch.setattr(hub_replay, "_hub_cache", lambda: state.cache)
++    monkeypatch.setattr(hub_replay, "_active", None)
++    # The check has its own tests; here it would race the counts.
++    monkeypatch.setattr(hub_replay, "_check_later", lambda session: state.checks.append(session))
++    state.checks = []
++    hub_reachability._UNREACHABLE.clear()
++    huggingface_hub.set_client_factory(lambda: httpx.Client(transport = httpx.MockTransport(handler)))
++    try:
++        yield state
++    finally:
++        huggingface_hub.set_client_factory(_hub_http.default_client_factory)
++        hub_reachability._UNREACHABLE.clear()
++
++
++class _Backend:
++    """The state the real backends publish at the end of ``_run_load``."""
++
++    def __init__(
++        self,
++        cache,
++        fails = False,
++    ):
++        self._loading, self._state = object(), None
++        self.cache, self.fails, self.listing, self.path = cache, fails, None, None
++
++    @hub_replay.ends_with_load
++    def _run_load(self, **kwargs):
++        self.listing = hub_reachability.model_info(HfApi(), REPO, files_metadata = True, token = None)
++        self.path = hf_hub_download(REPO, FILE, cache_dir = str(self.cache))
++        if self.fails:
++            return  # the backends keep the error in _loading
++        self._loading, self._state = None, object()
++
++
++def _load(
++    hub,
++    fails = False,
++    **settings,
++):
++    request = DiffusionLoadRequest(**{"model_path": REPO, "model_kind": "pipeline", **settings})
++    backend = _Backend(hub.cache, fails)
++    hub.seen.clear()
++    with hub_replay.load_request("image", request):
++        backend._run_load()
++    assert hub_replay._active is None
++    return backend, len(hub.seen)
++
++
++def test_the_second_load_asks_nothing_and_sees_the_same_answers(hub):
++    first, asked = _load(hub)
++    assert asked == 2
++    hub.down = True  # no connection at all
++    second, asked = _load(hub)
++    assert asked == 0
++    assert second.path == first.path
++    for name in ("sha", "gated"):
++        assert getattr(second.listing, name) == getattr(first.listing, name)
++    assert [(s.rfilename, s.size) for s in second.listing.siblings] == [(FILE, 4)]
++    assert len(hub.checks) == 1  # looked for an update afterwards, once, for the replayed load
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        {"transformer_quant": "fp8"},
++        {"hf_token": "hf_other"},
++    ],
++)
++def test_other_settings_or_another_token_go_online(hub, change):
++    _load(hub)
++    assert _load(hub, **change)[1] == 2
++
++
++def test_a_deleted_file_goes_online(hub):
++    _load(hub)
++    hub.file.unlink()
++    assert _load(hub)[1] >= 2
++
++
++def test_an_update_from_the_hub_page_goes_online(hub):
++    _load(hub)
++    hub.ref.write_text(NEW)
++    assert _load(hub)[1] == 2
++
++
++def test_a_new_studio_version_goes_online(hub, monkeypatch):
++    _load(hub)
++    monkeypatch.setattr(hub_replay, "_build_stamp", lambda: "another build")
++    assert _load(hub)[1] == 2
++
++
++def test_a_failed_load_is_not_recorded_and_drops_an_old_record(hub):
++    _load(hub, fails = True)
++    assert _load(hub)[1] == 2  # nothing was kept from the failed one
++    assert _load(hub)[1] == 0
++    _load(hub, fails = True)
++    assert _load(hub)[1] == 2
++
++
++def test_a_refused_request_ends_its_session(hub):
++    with pytest.raises(ValueError):
++        with hub_replay.load_request("image", DiffusionLoadRequest(model_path = REPO)):
++            raise ValueError("refused")
++    assert hub_replay._active is None
++
++
++def test_the_switch_and_a_managed_account_always_ask(hub, monkeypatch):
++    _load(hub)
++    monkeypatch.setenv(hub_replay.ENV, "0")
++    assert _load(hub)[1] == 2
++    monkeypatch.delenv(hub_replay.ENV)
++    from hub.services.models import account_access
++
++    monkeypatch.setattr(account_access, "managed_account", lambda: object())
++    assert _load(hub)[1] == 2
++
++
++def test_requests_outside_a_load_are_never_replayed(hub):
++    _load(hub)
++    hub.seen.clear()
++    assert HfApi().model_info(REPO).sha == OLD
++    assert len(hub.seen) == 1
++
++
++@pytest.mark.parametrize(
++    "sha, status, kept", [(OLD, 200, True), (NEW, 200, False), (OLD, 404, False), (OLD, 500, True)]
++)
++def test_the_check_after_a_load_forgets_a_changed_or_unreadable_repo(hub, sha, status, kept):
++    _load(hub)
++    _load(hub)
++    hub.sha, hub.status = sha, status
++    try:
++        hub_replay.check_for_updates(hub.checks[-1])
++    except Exception:  # noqa: BLE001 -- a server error is no answer; the thread body logs it
++        assert status == 500
++    hub.sha, hub.status = OLD, 200
++    assert (_load(hub)[1] == 0) is kept
++
++
++def test_a_record_holds_no_token_and_is_private(hub):
++    _load(hub, hf_token = "hf_secretsecret")
++    (record,) = (hub.cache.parent / "records").glob("*.json")
++    text = record.read_text()
++    assert "hf_secretsecret" not in text and "session=1" not in text
++    assert json.loads(text)["repos"][REPO]["ref"] == OLD
++    import os
++
++    if os.name == "posix":
++        assert record.stat().st_mode & 0o077 == 0
++
++
++def _plan(hub, entries = ()):
++    @hub_replay.replays_plan("image")
++    async def route(request, current_subject = None):
++        def work():
++            hub_reachability.model_info(HfApi(), REPO, token = None)
++
++        await asyncio.to_thread(work)
++        return types.SimpleNamespace(
++            entries = list(entries), plan_failed = False, incompatible_reason = None
++        )
++
++    hub.seen.clear()
++    asyncio.run(route(request = DiffusionLoadRequest(model_path = REPO)))
++    return len(hub.seen)
++
++
++def test_the_plan_before_a_load_is_replayed_once_nothing_is_left_to_download(hub):
++    assert _plan(hub, entries = ["missing file"]) == 1
++    assert _plan(hub) == 1
++    assert _plan(hub) == 0
++
++
++def test_a_plan_beside_a_load_leaves_the_load_alone(hub):
++    _load(hub)
++    request = DiffusionLoadRequest(model_path = REPO, model_kind = "pipeline")
++    backend = _Backend(hub.cache)
++    with hub_replay.load_request("image", request):
++        session = hub_replay._active
++        _plan(hub)
++        assert hub_replay._active is session
++        hub.seen.clear()
++        backend._run_load()
++    assert hub.seen == []
++
++
++def test_the_real_loads_and_routes_are_covered():
++    """Both load threads end a session and all four routes open one."""
++    import inspect
++
++    from core.inference.diffusion import DiffusionBackend
++    from core.inference.video import VideoBackend
++    from routes import inference, video
++
++    for backend in (DiffusionBackend, VideoBackend):
++        assert backend._run_load.__globals__["__name__"] == hub_replay.__name__
++    for route in (inference.diffusion_download_plan, video.video_download_plan):
++        assert route.__globals__["__name__"] == hub_replay.__name__
++    for route in (inference.load_diffusion_model, video.load_video_model):
++        assert "hub_replay.load_request(" in inspect.getsource(inspect.unwrap(route))
+diff --git a/studio/backend/tests/test_lean_media_imports.py b/studio/backend/tests/test_lean_media_imports.py
+new file mode 100644
+index 0000000000..ef74b6dee2
+--- /dev/null
++++ b/studio/backend/tests/test_lean_media_imports.py
+@@ -0,0 +1,165 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A first image or video load does not import scikit-learn, pandas or SciPy, and the functions still work when called."""
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++BACKEND = Path(__file__).resolve().parents[1]
++
++FILES = {
++    "sklearn/__init__.py": "import pandas",
++    "sklearn/metrics.py": "def roc_curve(a, b): return ('roc', a, b)",
++    "pandas/__init__.py": "",
++    "scipy/__init__.py": "__version__ = '1'",
++    "scipy/optimize.py": (
++        "def linear_sum_assignment(c): return ('lsa', c)\n"
++        "def milp(c, bounds): return ('milp', c, bounds.lo)\n"
++        "class Bounds:\n    def __init__(self, lo, hi): self.lo = lo\n"
++        "class LinearConstraint: pass"
++    ),
++    "scipy/integrate.py": "def quad(f): return ('quad', f)",
++    "scipy/stats.py": "class beta:\n    ppf = staticmethod(lambda t, a, b: ('ppf', t, a, b))",
++    "transformers/__init__.py": "",
++    "transformers/generation/__init__.py": "",
++    "transformers/generation/candidate_generator.py": (
++        "import json\nfrom sklearn.metrics import roc_curve\n"
++        "def update(a): return roc_curve(a, 1)\n"
++        "def builtin(): return len([1, 2])"
++    ),
++    "transformers/generation/other.py": "from sklearn.metrics import roc_curve",
++    "transformers/loss/__init__.py": "",
++    "transformers/loss/loss_x.py": (
++        "from scipy.optimize import linear_sum_assignment\ndef match(c): return linear_sum_assignment(c)"
++    ),
++    "xformers/__init__.py": "",
++    "xformers/checkpoint.py": (
++        "try:\n    from scipy.optimize import Bounds, LinearConstraint, milp\n    ok = True\n"
++        "except ImportError:\n    ok = False\n"
++        "def solve(): return milp(c = 3, bounds = Bounds(0, 1))"
++    ),
++    "diffusers/__init__.py": "",
++    "diffusers/schedulers/__init__.py": "",
++    "diffusers/schedulers/scheduling_x.py": (
++        "import scipy.stats\nfrom scipy import integrate\n"
++        "def beta(t): return scipy.stats.beta.ppf(t, 2, 3)\ndef area(f): return integrate.quad(f)"
++    ),
++}
++
++
++@pytest.fixture
++def run(tmp_path):
++    for name, text in FILES.items():
++        path = tmp_path / name
++        path.parent.mkdir(parents = True, exist_ok = True)
++        path.write_text(text, encoding = "utf-8")
++
++    def _run(body: str, **env):
++        code = (
++            f"import sys, json; sys.path[:0] = [{str(tmp_path)!r}, {str(BACKEND)!r}]\n"
++            "from utils.lean_media_imports import install_lean_media_imports as install\n"
++            "heavy = lambda: sorted({m.partition('.')[0] for m in sys.modules} & {'sklearn', 'pandas', 'scipy'})\n"
++            f"{body}"
++        )
++        out = subprocess.run(
++            [sys.executable, "-c", code],
++            capture_output = True,
++            text = True,
++            timeout = 120,
++            env = {**os.environ, "UNSLOTH_STUDIO_LEAN_IMPORTS": "", **env},
++        )
++        assert out.returncode == 0, out.stderr
++        return json.loads(out.stdout.splitlines()[-1])
++
++    return _run
++
++
++IMPORT_ALL = (
++    "import transformers.generation.candidate_generator as g, transformers.loss.loss_x as l\n"
++    "import xformers.checkpoint as x, diffusers.schedulers.scheduling_x as s\n"
++)
++
++
++def test_a_load_imports_none_of_them(run):
++    assert run("install()\n" + IMPORT_ALL + "print(json.dumps([heavy(), x.ok]))") == [[], True]
++
++
++def test_switch_keeps_the_stock_imports(run):
++    body = "assert not install()\n" + IMPORT_ALL + "print(json.dumps(heavy()))"
++    assert run(body, UNSLOTH_STUDIO_LEAN_IMPORTS = "0") == ["pandas", "scipy", "sklearn"]
++
++
++def test_the_functions_work_on_first_use(run):
++    body = (
++        "install()\n"
++        + IMPORT_ALL
++        + "print(json.dumps([g.update(5), l.match(6), x.solve(), s.beta(7), "
++        "s.area(8), s.scipy.__version__, g.builtin(), heavy()]))"
++    )
++    assert run(body) == [
++        ["roc", 5, 1], ["lsa", 6], ["milp", 3, 0], ["ppf", 7, 2, 3], ["quad", 8], "1", 2, ["pandas", "scipy", "sklearn"]
++    ]  # fmt: skip
++
++
++def test_other_modules_import_as_before(run):
++    body = "install()\nimport transformers.generation.other as o\nprint(json.dumps([heavy(), o.roc_curve.__module__]))"
++    assert run(body) == [["pandas", "sklearn"], "sklearn.metrics"]
++
++
++def test_a_missing_scipy_still_reads_as_missing(run):
++    body = "sys.modules['scipy'] = None\ninstall()\nimport xformers.checkpoint as x\nprint(json.dumps(x.ok))"
++    assert run(body) is False
++
++
++def test_an_imported_scipy_is_used_directly(run):
++    body = (
++        "import scipy.optimize as real\ninstall()\nimport transformers.loss.loss_x as l\n"
++        "print(json.dumps(l.linear_sum_assignment is real.linear_sum_assignment))"
++    )
++    assert run(body) is True
++
++
++def test_a_name_it_does_not_know_imports_the_real_module(run, tmp_path):
++    (tmp_path / "scipy/optimize.py").write_text("linear_sum_assignment = max\nCONST = 4")
++    (tmp_path / "transformers/loss/loss_x.py").write_text(
++        "from scipy.optimize import linear_sum_assignment, CONST"
++    )
++    body = "install()\nimport transformers.loss.loss_x as l\nprint(json.dumps([l.CONST, heavy()]))"
++    assert run(body) == [4, ["scipy"]]
++
++
++def test_repeated_installs_add_one_finder(run):
++    body = "install(); install()\nprint(json.dumps(sum(type(f).__name__ == '_LeanFinder' for f in sys.meta_path)))"
++    assert run(body) == 1
++
++
++def test_the_package_list_is_read_once(run, tmp_path):
++    folder = tmp_path / "unsloth"
++    folder.mkdir()
++    (folder / "__init__.py").write_text("raise RuntimeError('must not run')")
++    helper = BACKEND.parents[1] / "unsloth" / "_import_metadata_cache.py"
++    (folder / helper.name).write_text(helper.read_text(encoding = "utf-8"), encoding = "utf-8")
++    body = (
++        "import importlib.metadata as md\nreal = md.packages_distributions; calls = []\n"
++        "md.packages_distributions = lambda: calls.append(1) or real()\n"
++        "install()\nmd.packages_distributions(); md.packages_distributions()\nprint(json.dumps(len(calls)))"
++    )
++    assert run(body) == 1
++
++
++@pytest.mark.parametrize(
++    ("source", "call"),
++    [
++        ("utils/torch_warmup.py", "def gate_torch_stack_import"),
++        ("core/inference/video_ltx25_te_worker.py", "def _load(config"),
++    ],
++)
++def test_every_first_import_installs_it(source, call):
++    body = (BACKEND / source).read_text(encoding = "utf-8").split(call, 1)[1][:600]
++    assert "install_lean_media_imports()" in body
+diff --git a/studio/backend/tests/test_mapped_release.py b/studio/backend/tests/test_mapped_release.py
+new file mode 100644
+index 0000000000..2ca7734e16
+--- /dev/null
++++ b/studio/backend/tests/test_mapped_release.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A large mapped checkpoint is let go of on a side thread, only once nothing else reads it."""
++
++import os
++import sys
++import threading
++import time
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from utils import mapped_release as mr  # noqa: E402
++
++SIZE = 4 << 20
++
++
++@pytest.fixture
++def mapped(tmp_path, monkeypatch):
++    path = tmp_path / "weights.bin"
++    path.write_bytes(os.urandom(SIZE))
++    monkeypatch.setattr(mr, "_MIN_BYTES", SIZE)
++    if sys.platform != "win32":
++        monkeypatch.setattr(mr.sys, "platform", "win32")
++        monkeypatch.setattr(mr, "_is_file_mapping", lambda address: address in files)
++    files: set = set()
++
++    def open_file():
++        storage = torch.UntypedStorage.from_file(str(path), shared = False, nbytes = SIZE)
++        files.add(storage.data_ptr())
++        half = SIZE // 2
++        return [torch.empty(0, dtype = torch.uint8).set_(storage, at, (half,)) for at in (0, half)]
++
++    return open_file
++
++
++@pytest.fixture
++def trimmed(monkeypatch):
++    calls: list = []
++    real = mr._trim
++
++    def trim(address, nbytes):
++        calls.append((address, nbytes, threading.current_thread().name))
++        if os.name == "nt":
++            real(address, nbytes)
++
++    monkeypatch.setattr(mr, "_trim", trim)
++    return calls
++
++
++def _finish():
++    for thread in threading.enumerate():
++        if thread.name == "unsloth-mapped-release":
++            thread.join(30)
++
++
++def test_one_storage_per_file_is_trimmed_beside_the_caller_after_its_last_reader(mapped, trimmed):
++    tensors = mapped()
++    address = tensors[0].untyped_storage().data_ptr()
++    held = mr.hold_mappings(tensors)
++    assert len(held) == 1
++    mr.release_later(held)
++    assert held == []
++    time.sleep(0.1)
++    assert trimmed == []  # the caller still reads it
++    assert int(tensors[1].sum()) > 0
++    tensors.clear()
++    _finish()
++    assert trimmed == [(address, SIZE, "unsloth-mapped-release")]
++
++
++def test_a_file_something_else_still_reads_is_left_alone(mapped, trimmed, monkeypatch):
++    monkeypatch.setattr(mr, "_LAST_USER_WAIT_S", 0.05)
++    tensors = mapped()
++    want = tensors[0].clone()
++    mr.release_later(mr.hold_mappings(tensors))
++    _finish()
++    assert trimmed == [] and torch.equal(tensors[0], want)
++
++
++def test_heap_memory_small_files_and_wrappers_are_never_taken(mapped, monkeypatch):
++    class NoStorage:
++        def untyped_storage(self):
++            raise NotImplementedError
++
++    heap = torch.zeros(SIZE, dtype = torch.uint8)
++    assert mr.hold_mappings([heap, NoStorage()]) == []
++    assert len(mr.hold_mappings([heap, NoStorage(), *mapped()])) == 1
++    monkeypatch.setattr(mr, "_MIN_BYTES", SIZE + 1)
++    assert mr.hold_mappings(mapped()) == []
++
++
++def test_off_switch_and_other_systems_do_nothing(mapped, monkeypatch):
++    def never():
++        raise AssertionError("not even looked at")
++        yield
++
++    monkeypatch.setenv(mr.MAPPED_RELEASE_ENV_VAR, "0")
++    assert mr.hold_mappings(never()) == []
++    monkeypatch.delenv(mr.MAPPED_RELEASE_ENV_VAR)
++    monkeypatch.setattr(mr.sys, "platform", "linux")
++    assert mr.hold_mappings(never()) == []
++
++
++@pytest.mark.skipif(os.name != "nt", reason = "reads the Windows memory map")
++def test_windows_tells_a_mapped_file_from_the_heap(mapped):
++    tensors = mapped()
++    assert mr._is_file_mapping(tensors[0].untyped_storage().data_ptr())
++    assert not mr._is_file_mapping(torch.zeros(64 << 20, dtype = torch.uint8).data_ptr())
++    want = tensors[0].clone()
++    mr._trim(tensors[0].untyped_storage().data_ptr(), SIZE)
++    assert torch.equal(tensors[0], want)
++
++
++def test_the_pinner_hands_its_file_over(mapped, trimmed, monkeypatch):
++    from core.inference import diffusion_memory as dm
++
++    class Group:
++        def __init__(self, tensors):
++            self.cpu_param_dict = {torch.nn.Parameter(t, requires_grad = False): t for t in tensors}
++
++    groups = [Group([t]) for t in mapped()]
++    pinner = dm._GroupPinner(torch.nn.Module(), groups, torch.device("cpu"))
++    monkeypatch.setattr(dm, "_background_slab_pins", lambda: False)
++    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self.clone())
++    pinner.start()
++    assert pinner.join(60) and pinner.pinned == SIZE
++    groups.clear()
++    pinner.groups = []
++    _finish()
++    assert len(trimmed) == 1
+diff --git a/studio/backend/tests/test_video_ltx25_pin_beside_worker.py b/studio/backend/tests/test_video_ltx25_pin_beside_worker.py
+new file mode 100644
+index 0000000000..3dcec1ba30
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx25_pin_beside_worker.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""An LTX-2.5 load pins its streamed host weights while it waits for the Gemma 4 encoder worker, not after."""
++
++import sys
++import threading
++import time
++import weakref
++from pathlib import Path
++
++import pytest
++
++import core.inference.video as video_mod
++from core.inference import diffusion_memory
++from core.inference.video import VideoBackend
++
++# pytest inserts rootdir, not this package, on the path.
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++from test_video_backend import (  # noqa: E402, F401 - fixtures by name
++    _assume_the_restricted_load_is_available,
++    _pin_video_fetch_to_the_named_repo,
++    _roomy_host_ram,
++    _stub_apply_memory_plan,
++    fake_runtime,
++)
++
++PENDING = "_unsloth_background_pins"
++SWITCH = "UNSLOTH_LTX25_PIN_BESIDE_WORKER"
++
++
++class _Pinner:
++    module = None
++
++    def __init__(self, events):
++        self.events, self.started = events, False
++
++    def start(self):
++        if not self.started:
++            self.started = True
++            self.events.append("pin start")
++
++    def stop(self, timeout = None):
++        self.events.append("pin stop")
++
++    def join(self, timeout = None):
++        return True
++
++    def outstanding_bytes(self):
++        return 8 << 30
++
++
++class _Encoder:
++    def __init__(
++        self,
++        events,
++        *,
++        resident,
++        fail = None,
++        on_wait = None,
++    ):
++        self.config = {"resident": resident, "device": "cpu"}
++        self.events, self.fail, self.on_wait = events, fail, on_wait
++
++    def wait_ready(self, cancel = None):
++        self.events.append("wait")
++        if self.on_wait is not None:
++            self.on_wait()
++        if self.fail is not None:
++            raise self.fail
++        self.events.append("ready")
++        return {}
++
++    def close(self):
++        pass
++
++
++@pytest.fixture
++def load(fake_runtime, monkeypatch):  # noqa: F811
++    """Run a real ``load_pipeline`` of LTX-2.5 whose memory plan deferred one pin; returns the event order."""
++    monkeypatch.delenv(SWITCH, raising = False)
++    monkeypatch.setattr(diffusion_memory, "_pin_budget_mib", lambda: 64 << 10)
++    _stub_apply_memory_plan(monkeypatch, video_mod, policy = "group")
++    # The pin asks torch.compiler, which the stand-in torch lacks.
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
++    placed = video_mod.apply_memory_plan
++
++    def run(
++        *,
++        resident = False,
++        fail = None,
++        supersede = False,
++    ):
++        events: list = []
++        backend = VideoBackend()
++
++        def apply(pipe, *args, **kwargs):
++            setattr(pipe, PENDING, [_Pinner(events)])
++            return placed(pipe, *args, **kwargs)
++
++        def newer_load():
++            backend._load_token += 1
++
++        encoder = _Encoder(
++            events, resident = resident, fail = fail, on_wait = newer_load if supersede else None
++        )
++        monkeypatch.setattr(video_mod, "apply_memory_plan", apply)
++        monkeypatch.setattr("core.inference.video_ltx25.start_text_encoder", lambda **_kw: encoder)
++        error = None
++        try:
++            backend.load_pipeline(
++                "Lightricks/LTX-2.5-Diffusers",
++                model_kind = "pipeline",
++                **({"_load_token": backend._load_token} if supersede else {}),
++            )
++        except Exception as exc:  # noqa: BLE001 - asserted by the caller
++            error = exc
++        return events, error
++
++    yield run
++    # Built on the fixture's stand-in torch by the loads above; a later test needs the class on the real one.
++    from core.inference.video_ltx25_stg_gates import processor_class
++
++    processor_class.cache_clear()
++
++
++def test_the_pins_run_while_the_worker_starts(load):
++    events, error = load()
++    assert error is None
++    assert events == ["pin start", "wait", "ready"]
++
++
++def test_a_failed_worker_stops_the_pins_and_fails_the_load(load):
++    events, error = load(fail = RuntimeError("the worker died"))
++    assert "the worker died" in str(error)
++    assert events == ["pin start", "wait", "pin stop"]
++
++
++def test_a_superseded_load_stops_the_pins(load):
++    events, error = load(supersede = True)
++    assert "superseded" in str(error)
++    assert events == ["pin start", "wait", "ready", "pin stop"]
++
++
++def test_an_encoder_loading_onto_the_card_is_waited_for_first(load):
++    events, error = load(resident = True)
++    assert error is None
++    assert events == ["wait", "ready", "pin start"]
++
++
++def test_the_switch_pins_after_the_load(load, monkeypatch):
++    monkeypatch.setenv(SWITCH, "0")
++    events, error = load()
++    assert error is None
++    assert events == ["wait", "ready", "pin start"]
++
++
++def test_without_room_for_the_starting_worker_the_pins_wait(load, monkeypatch):
++    monkeypatch.setattr(diffusion_memory, "_pin_budget_mib", lambda: (8 << 10) + 1024)
++    events, error = load()
++    assert error is None
++    assert events == ["wait", "ready", "pin start"]
++
++
++class _Copies:
++    """Stands for the page-locked copies."""
++
++
++def _threaded_load(
++    monkeypatch,
++    on_wait,
++    after = None,
++):
++    """The load as the server runs it: ``begin_load`` and its thread. Returns the backend, the events and the copies."""
++    _stub_apply_memory_plan(monkeypatch, video_mod, policy = "group")
++    # The pin asks torch.compiler, which the stand-in torch lacks.
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
++    monkeypatch.setattr(diffusion_memory, "_pin_budget_mib", lambda: 64 << 10)
++    monkeypatch.delenv(SWITCH, raising = False)
++    placed = video_mod.apply_memory_plan
++    events, copies = [], []
++
++    def apply(pipe, *args, **kwargs):
++        pinner = _Pinner(events)
++        pinner.copies = _Copies()
++        copies.append(weakref.ref(pinner.copies))
++        setattr(pipe, PENDING, [pinner])
++        return placed(pipe, *args, **kwargs)
++
++    encoder = _Encoder(events, resident = False)
++
++    def wait_ready(cancel = None):
++        events.append("wait")
++        return on_wait(cancel)
++
++    encoder.wait_ready = wait_ready
++    monkeypatch.setattr(video_mod, "apply_memory_plan", apply)
++    monkeypatch.setattr("core.inference.video_ltx25.start_text_encoder", lambda **_kw: encoder)
++    if after is not None:
++        monkeypatch.setattr("core.inference.video_t5_trim.install", after)
++    backend = VideoBackend()
++    thread = threading.Thread(
++        target = backend._run_load,
++        kwargs = dict(
++            repo_id = "Lightricks/LTX-2.5-Diffusers",
++            model_kind = "pipeline",
++            _load_token = backend._load_token,
++            _cancel_event = backend._cancel_event,
++        ),
++    )
++    thread.start()
++    return backend, thread, events, copies
++
++
++def _freed(copies, seconds = 5.0):
++    # The thread's own cleanup must be enough: no gc.collect() here.
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        if copies and copies[0]() is None:
++            return True
++        time.sleep(0.05)
++    return False
++
++
++def test_stop_during_the_wait_stops_the_pins_and_returns_their_memory(fake_runtime, monkeypatch):  # noqa: F811
++    waiting = threading.Event()
++
++    def on_wait(cancel):
++        waiting.set()
++        assert cancel.wait(30)
++        raise RuntimeError("cancelled")
++
++    backend, thread, events, copies = _threaded_load(monkeypatch, on_wait)
++    assert waiting.wait(60), backend._loading
++    began = time.monotonic()
++    backend.unload()
++    assert "pin stop" in events  # before unload answers, so the next load plans without them
++    thread.join(30)
++    assert not thread.is_alive() and time.monotonic() - began < 10
++    assert events.count("pin start") == 1
++    assert _freed(copies)
++
++
++def test_a_step_that_fails_after_the_wait_stops_the_pins(fake_runtime, monkeypatch):  # noqa: F811
++    def broken(*_args, **_kwargs):
++        raise RuntimeError("a later step failed")
++
++    backend, thread, events, copies = _threaded_load(monkeypatch, lambda cancel: {}, after = broken)
++    thread.join(60)
++    assert events == ["pin start", "wait", "pin stop"]
++    assert backend._state is None
++    assert _freed(copies)
++
++
++def test_a_second_load_pins_its_own_weights_once(load):
++    assert load()[0] == ["pin start", "wait", "ready"]
++    assert load()[0] == ["pin start", "wait", "ready"]
+diff --git a/studio/backend/tests/test_video_ltx25_te_own_partial.py b/studio/backend/tests/test_video_ltx25_te_own_partial.py
+index cbc6e45bac..67ddb80877 100644
+--- a/studio/backend/tests/test_video_ltx25_te_own_partial.py
++++ b/studio/backend/tests/test_video_ltx25_te_own_partial.py
+@@ -339,3 +339,135 @@ def test_card_encode_owns_part_then_the_rest_and_reports_it(monkeypatch):
+     assert all(p.data_ptr() != params[id(p)] for p in model.parameters())
+     assert model.lm_head.weight is model.model.language_model.embed_tokens.weight
+     assert torch.equal(first, second) and torch.equal(first, third)
++
++
++class _Commands(queue.Queue):
++    """The worker's command queue: ``later`` arrives at the ``at``-th look during a copy, a shutdown once all is served."""
++
++    def __init__(
++        self,
++        first,
++        later = None,
++        at = 0,
++    ):
++        super().__init__()
++        self.later, self.at, self.looks = later, at, 0
++        self.put(first)
++
++    def empty(self):
++        self.looks += 1
++        if self.looks == self.at:
++            self.put(self.later)
++        return super().empty()
++
++    def get(self, *args, **kwargs):
++        return super().get(*args, **kwargs) if self.qsize() else {"type": "shutdown"}
++
++
++def _serve(
++    monkeypatch,
++    commands,
++    env = None,
++    stop_upto = None,
++):
++    """The worker's own loop over ``commands`` with a card-less encode; ``(model, replies, events)``, where events is
++    the order of the replies and of the tensors that left the checkpoint's storage."""
++    model = _stack_model(width = 512, layers = 4)
++    model.config = SimpleNamespace(
++        model_type = "gemma4_unified", text_config = SimpleNamespace(hidden_size = 512)
++    )
++    events: list = []
++    home = {id(p): p.data_ptr() for p in model.parameters()}
++    owned = lambda: sum(p.data_ptr() != home[id(p)] for p in model.parameters())  # noqa: E731
++
++    class _Replies(queue.Queue):
++        def put(self, item, *args, **kwargs):
++            events.append((item["type"], owned()))
++            super().put(item, *args, **kwargs)
++
++    if env is None:
++        monkeypatch.delenv("UNSLOTH_LTX25_TE_OWN_AFTER_REPLY", raising = False)
++    else:
++        monkeypatch.setenv("UNSLOTH_LTX25_TE_OWN_AFTER_REPLY", env)
++    monkeypatch.setattr(worker, "_SERVER_ANON_MIB", [None])
++    monkeypatch.setattr(worker, "_activate_sidecar", lambda venv: None)
++    monkeypatch.setattr(worker, "_load", lambda config: (_FakeTokenizer(), model))
++    monkeypatch.setattr(worker, "_encode_plan", lambda config, m, reserved = None: ("cpu:0", None))
++    monkeypatch.setattr(worker, "_discrete_card", lambda device: True)
++    monkeypatch.setattr(worker, "_memory_stats", lambda device: {})
++    replies = _Replies()
++    config = {"venv_dir": "", "device": "cuda:0", "resident": False, "_stop_upto": stop_upto}
++    worker.run_text_encoder_worker(cmd_queue = commands, resp_queue = replies, config = config)
++    out = []
++    while not replies.empty():
++        out.append(replies.get())
++    events.append(("end", owned()))
++    return model, out, events
++
++
++def _prompt(n):
++    return {"type": "encode", "id": n, "prompts": ["a fox"], "max_sequence_length": 6}
++
++
++def test_the_first_prompt_is_answered_before_the_host_copy(monkeypatch):
++    _host(monkeypatch, 4096)
++    model, replies, events = _serve(monkeypatch, _Commands(_prompt(1)))
++    total = len(list(model.parameters()))
++    assert [r["type"] for r in replies] == ["ready", "embeds"]
++    assert events == [("ready", 0), ("embeds", 0), ("end", total)]
++    assert model.lm_head.weight is model.model.language_model.embed_tokens.weight
++    with torch.inference_mode():
++        ones = torch.ones(1, 6, dtype = torch.long)
++        assert torch.equal(replies[1]["embeds"], worker._pack_hidden_states(model, ones, ones))
++
++
++def test_a_waiting_prompt_stops_the_copy_and_the_rest_follows_it(monkeypatch):
++    _host(monkeypatch, 4096)
++    model, replies, events = _serve(monkeypatch, _Commands(_prompt(1), later = _prompt(2), at = 6))
++    total = len(list(model.parameters()))
++    assert [e[0] for e in events] == ["ready", "embeds", "embeds", "end"]
++    assert events[1][1] == 0 and 0 < events[2][1] < total and events[3][1] == total
++    assert replies[2]["owned_host"] is False
++    assert torch.equal(replies[1]["embeds"], replies[2]["embeds"])
++
++
++def test_the_copy_stops_when_the_server_took_the_ram(monkeypatch):
++    room = iter([4096] * 5)  # then below the 4 MiB floor
++    _host(monkeypatch, 4096)
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: next(room, 3))
++    monkeypatch.setattr(dm, "_windows_commit_headroom_mib", lambda: 4096)
++    model, _replies, events = _serve(monkeypatch, _Commands(_prompt(1)))
++    assert events[1] == ("embeds", 0)
++    assert 0 < events[-1][1] < len(list(model.parameters()))
++
++
++def test_kill_switch_copies_before_the_reply(monkeypatch):
++    _host(monkeypatch, 4096)
++    model, _replies, events = _serve(monkeypatch, _Commands(_prompt(1)), env = "0")
++    total = len(list(model.parameters()))
++    assert events == [("ready", 0), ("embeds", total), ("end", total)]
++
++
++def test_rocm_copies_before_the_reply(monkeypatch):
++    from core.inference import rocm_bf16
++
++    _host(monkeypatch, 4096)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda torch: True)
++    model, _replies, events = _serve(monkeypatch, _Commands(_prompt(1)))
++    assert events[1] == ("embeds", len(list(model.parameters())))
++
++
++def test_a_stop_that_crossed_the_reply_does_not_end_the_worker(monkeypatch):
++    _host(monkeypatch, 4096)
++    stop = SimpleNamespace(value = 0)
++
++    class _Stopping(_Commands):
++        def empty(self):
++            stop.value = 1  # the server cancelled request 1 while its reply was on the way
++            return super().empty()
++
++    monkeypatch.setattr(worker, "_STOP", {"upto": None, "id": 0})
++    commands = _Stopping(_prompt(1))
++    model, replies, events = _serve(monkeypatch, commands, stop_upto = stop)
++    assert [r["type"] for r in replies] == ["ready", "embeds"]
++    assert events[-1] == ("end", len(list(model.parameters())))
+diff --git a/studio/backend/tests/test_windows_encoder_place_first.py b/studio/backend/tests/test_windows_encoder_place_first.py
+new file mode 100644
+index 0000000000..01b089f2fd
+--- /dev/null
++++ b/studio/backend/tests/test_windows_encoder_place_first.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Native Windows: a text encoder that fits the card is placed before anything is page-locked, so none of it is."""
++
++import inspect
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_fast_load as fast_load
++import core.inference.diffusion_memory as dm
++
++
++class _NoMove(torch.nn.Linear):
++    def to(self, *args, **kwargs):
++        return self
++
++
++@pytest.fixture
++def route(monkeypatch):
++    pytest.importorskip("diffusers")
++    import diffusers.hooks as hooks
++
++    for name in (
++        dm.PLACE_ENCODER_FIRST_ENV,
++        dm.PARTIAL_RESIDENT_ENV,
++        dm.RESIDENT_HOST_DROP_ENV,
++        dm.BACKGROUND_PIN_ENV,
++    ):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(dm, "host_pinning_allowed", lambda *a, **k: True)
++    monkeypatch.setattr(dm, "_pinned_memory_capped", lambda: False)
++    monkeypatch.setattr(dm, "_fast_pin_supported", lambda *a, **k: False)
++    monkeypatch.setattr(dm, "_background_slab_pins", lambda: True)
++    monkeypatch.setattr(dm, "install_group_pin_wait", lambda: True)
++    monkeypatch.setattr(dm, "_pin_vision_embedding_device", lambda module: None)
++    monkeypatch.setattr(dm, "_streamed_pin_plan", lambda *a, **k: (True, True))
++    seen = {"up_front": [], "deferred": [], "staged": [], "kept": []}
++
++    def fake_apply(module, **kw):
++        seen["up_front"].append(not kw.get("low_cpu_mem_usage"))
++
++    fake_apply.__signature__ = inspect.signature(hooks.apply_group_offloading)
++    monkeypatch.setattr(hooks, "apply_group_offloading", fake_apply)
++    monkeypatch.setattr(
++        dm, "_defer_pinning", lambda pipe, module, device, logger, **kw: seen["deferred"].append(kw)
++    )
++
++    def keep(module, room_mib, *a, **k):
++        seen["kept"].append(list(seen["staged"]))
++        return 1
++
++    monkeypatch.setattr(dm, "_keep_groups_resident", keep)
++    import contextlib
++
++    @contextlib.contextmanager
++    def fast_upload(
++        modules,
++        device,
++        logger = None,
++    ):
++        seen["staged"].append(modules)
++        yield 0
++
++    monkeypatch.setattr(fast_load, "fast_upload", fast_upload)
++
++    def run(room_mib, request = True):
++        pipe = types.SimpleNamespace()
++        pipe.transformer = _NoMove(4, 4)
++        pipe.text_encoder = torch.nn.Sequential(torch.nn.Linear(1024, 1024))  # 4 MiB
++        pipe.components = {"transformer": pipe.transformer, "text_encoder": pipe.text_encoder}
++        if request:
++            dm.request_background_encoder_pins(pipe)
++        assert dm._apply_group_offload(
++            pipe,
++            "cuda",
++            None,
++            stream_text_encoders = True,
++            stream_transformer = False,
++            resident_text_encoder_mib = room_mib,
++        )
++        return seen
++
++    return run
++
++
++def test_an_encoder_that_fits_is_placed_before_any_pin(route):
++    seen = route(room_mib = 64)
++    assert seen["up_front"] == [False]
++    assert seen["deferred"] == [{"lazy_resident": True}]
++    assert len(seen["staged"]) == 1 and seen["kept"] == [seen["staged"]]
++
++
++def test_an_encoder_that_streams_is_pinned_up_front_as_before(route):
++    seen = route(room_mib = 2)
++    assert seen["up_front"] == [True] and not seen["deferred"] and not seen["staged"]
++
++
++@pytest.mark.parametrize(
++    "name", ["PLACE_ENCODER_FIRST_ENV", "PARTIAL_RESIDENT_ENV", "RESIDENT_HOST_DROP_ENV"]
++)
++def test_the_switches_restore_the_up_front_pin(route, monkeypatch, name):
++    monkeypatch.setenv(getattr(dm, name), "0")
++    seen = route(room_mib = 64)
++    assert seen["up_front"] == [True] and not seen["deferred"]
++
++
++def test_other_hosts_and_other_loads_are_unchanged(route, monkeypatch):
++    seen = route(room_mib = 64, request = False)
++    assert seen["up_front"] == [True] and not seen["deferred"]
++    monkeypatch.setattr(dm, "_background_slab_pins", lambda: False)
++    seen = route(room_mib = 64)
++    assert seen["up_front"] == [True, True] and not seen["deferred"]
++
++
++def test_the_upload_reads_the_groups_host_tensors(monkeypatch):
++    host = [torch.zeros(3), torch.ones(2)]
++    groups = [types.SimpleNamespace(cpu_param_dict = {i: t}) for i, t in enumerate(host)]
++    monkeypatch.setattr(dm, "_offload_groups", lambda module: groups)
++    view = dm._HostCopies(None)
++    assert [id(t) for t in view.parameters()] == [id(t) for t in host] and view.buffers() == []
+diff --git a/studio/backend/utils/lean_media_imports.py b/studio/backend/utils/lean_media_imports.py
+new file mode 100644
+index 0000000000..f1ee6b7027
+--- /dev/null
++++ b/studio/backend/utils/lean_media_imports.py
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Keeps scikit-learn, pandas and SciPy (over 1,000 of the 3,800 modules of a first image or video load) out of the load.
++
++transformers, diffusers and xformers import them at module level for a few functions no render calls. Only the import
++statements of the modules listed here change: they get a stand-in that imports the real function on its first call.
++UNSLOTH_STUDIO_LEAN_IMPORTS=0 keeps the stock imports."""
++
++import builtins
++import importlib
++import importlib.abc
++import importlib.machinery
++import importlib.util
++import logging
++import os
++import sys
++import threading
++from types import ModuleType
++from typing import Any, Optional
++
++logger = logging.getLogger(__name__)
++
++LEAN_IMPORTS_ENV_VAR = "UNSLOTH_STUDIO_LEAN_IMPORTS"
++
++# importing module (a trailing dot matches a package's modules) -> package module -> names it only ever calls.
++# None: ``import scipy.stats``, the package itself behind a stand-in; names of a bare package are its submodules.
++_DEFERRED: dict[str, dict[str, Optional[frozenset[str]]]] = {
++    "transformers.generation.candidate_generator": {"sklearn.metrics": frozenset({"roc_curve"})},
++    "transformers.loss.": {"scipy.optimize": frozenset({"linear_sum_assignment"})},
++    "xformers.checkpoint": {"scipy.optimize": frozenset({"Bounds", "LinearConstraint", "milp"})},
++    "diffusers.schedulers.": {"scipy.stats": None, "scipy": frozenset({"integrate"})},
++}
++_lock = threading.Lock()
++_finder: Optional["_LeanFinder"] = None
++_scan_shared = False
++
++
++def _rules(name: str) -> Optional[dict[str, Optional[frozenset[str]]]]:
++    rules = _DEFERRED.get(name)
++    if rules is None and name.count(".") >= 2:
++        rules = _DEFERRED.get(name.rpartition(".")[0] + ".")
++    return rules
++
++
++def _deferred_call(module: str, attr: str) -> Any:
++    def call(*args: Any, **kwargs: Any) -> Any:
++        return getattr(importlib.import_module(module), attr)(*args, **kwargs)
++
++    call.__name__ = call.__qualname__ = attr
++    return call
++
++
++class _DeferredModule(ModuleType):
++    """``scipy`` as ``import scipy.stats`` binds it, or a submodule; the first attribute read imports the real one."""
++
++    def __getattr__(self, attr: str) -> Any:
++        if attr.startswith("__") and attr != "__version__":
++            raise AttributeError(attr)
++        real = importlib.import_module(self.__name__)
++        try:
++            return getattr(real, attr)
++        except AttributeError:
++            try:
++                return importlib.import_module(f"{self.__name__}.{attr}")
++            except ModuleNotFoundError:
++                raise AttributeError(attr) from None
++
++
++def _installed(package: str) -> bool:
++    try:
++        return importlib.util.find_spec(package) is not None
++    except (ImportError, ValueError):
++        return False
++
++
++def _import_with(rules: dict[str, Optional[frozenset[str]]]) -> Any:
++    def lean_import(
++        name: str,
++        globals: Any = None,
++        locals: Any = None,
++        fromlist: Any = (),
++        level: int = 0,
++    ) -> Any:
++        if level == 0 and name in rules and name not in sys.modules:
++            allowed = rules[name]
++            package = name.partition(".")[0]
++            if allowed is None and not fromlist and _installed(package):
++                return _DeferredModule(package)
++            if (
++                allowed is not None
++                and fromlist
++                and allowed.issuperset(fromlist)
++                and _installed(package)
++            ):
++                stand_in = ModuleType(name)
++                whole = name == package
++                for attr in fromlist:
++                    setattr(
++                        stand_in,
++                        attr,
++                        _DeferredModule(f"{name}.{attr}") if whole else _deferred_call(name, attr),
++                    )
++                return stand_in
++        return builtins.__import__(name, globals, locals, fromlist, level)
++
++    return lean_import
++
++
++class _LeanLoader(importlib.machinery.SourceFileLoader):
++    def exec_module(self, module: ModuleType) -> None:
++        namespace = module.__dict__
++        namespace["__builtins__"] = {
++            **vars(builtins),
++            "__import__": _import_with(_rules(module.__name__) or {}),
++        }
++        try:
++            super().exec_module(module)
++        finally:
++            namespace["__builtins__"] = vars(builtins)
++
++
++class _LeanFinder(importlib.abc.MetaPathFinder):
++    def find_spec(
++        self,
++        fullname: str,
++        path: Any = None,
++        target: Any = None,
++    ) -> Any:
++        if _rules(fullname) is None:
++            return None
++        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
++        if spec is None or type(spec.loader) is not importlib.machinery.SourceFileLoader:
++            return None
++        spec.loader = _LeanLoader(spec.loader.name, spec.loader.path)
++        return spec
++
++
++def _share_package_scan() -> None:
++    """transformers and diffusers each list every installed package at import; the second takes the first one's result.
++    unsloth's own cache (it sees an install or removal), loaded by path: the package would run unsloth's whole init."""
++    root = importlib.util.find_spec("unsloth")
++    for folder in list(getattr(root, "submodule_search_locations", None) or ()):
++        path = os.path.join(folder, "_import_metadata_cache.py")
++        if os.path.isfile(path):
++            spec = importlib.util.spec_from_file_location("_unsloth_studio_import_scan_cache", path)
++            module = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(module)
++            module.install()
++            return
++
++
++def install_lean_media_imports() -> bool:
++    """Call before the first transformers / diffusers import of a process. Repeats are free; never raises."""
++    global _finder, _scan_shared
++    if os.environ.get(LEAN_IMPORTS_ENV_VAR, "").strip().lower() in ("0", "false", "no", "off"):
++        return False
++    with _lock:
++        if _finder is None or _finder not in sys.meta_path:
++            _finder = _LeanFinder()
++            sys.meta_path.insert(0, _finder)
++        if not _scan_shared:
++            _scan_shared = True
++            try:
++                _share_package_scan()
++            except Exception as exc:  # noqa: BLE001 -- both packages scan for themselves, as before
++                logger.debug("shared package scan unavailable: %r", exc)
++    return True
+diff --git a/studio/backend/utils/mapped_release.py b/studio/backend/utils/mapped_release.py
+new file mode 100644
+index 0000000000..c69df6474d
+--- /dev/null
++++ b/studio/backend/utils/mapped_release.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Lets go of a large mapped checkpoint file on Windows without stopping the whole program.
++
++Windows takes about 0.14 s per GiB of read pages to unmap a file, and the last tensor of a checkpoint unmaps it while it
++holds the interpreter lock: 3 s in which no request is answered after a 22 GiB video model was page-locked. Here a side
++thread takes the read pages out of the process first, in calls that release the lock; the unmap itself is then quick.
++UNSLOTH_STUDIO_MAPPED_RELEASE=0 restores the plain release."""
++
++import ctypes
++import logging
++import os
++import sys
++import threading
++import time
++from typing import Any, Iterable
++
++logger = logging.getLogger(__name__)
++
++MAPPED_RELEASE_ENV_VAR = "UNSLOTH_STUDIO_MAPPED_RELEASE"
++_MIN_BYTES = 1 << 30
++_CHUNK_BYTES = 64 << 20
++_LAST_USER_WAIT_S = 10.0
++_MEM_MAPPED = 0x40000
++
++
++class _MemoryBasicInformation(ctypes.Structure):
++    _fields_ = [
++        ("BaseAddress", ctypes.c_void_p),
++        ("AllocationBase", ctypes.c_void_p),
++        ("AllocationProtect", ctypes.c_ulong),
++        ("PartitionId", ctypes.c_ushort),
++        ("RegionSize", ctypes.c_size_t),
++        ("State", ctypes.c_ulong),
++        ("Protect", ctypes.c_ulong),
++        ("Type", ctypes.c_ulong),
++    ]
++
++
++def _kernel32() -> Any:
++    lib = ctypes.WinDLL("kernel32", use_last_error = True)
++    lib.VirtualQuery.argtypes = (
++        ctypes.c_void_p,
++        ctypes.POINTER(_MemoryBasicInformation),
++        ctypes.c_size_t,
++    )
++    lib.VirtualQuery.restype = ctypes.c_size_t
++    lib.VirtualUnlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.VirtualUnlock.restype = ctypes.c_int
++    return lib
++
++
++def _enabled() -> bool:
++    value = os.environ.get(MAPPED_RELEASE_ENV_VAR, "").strip().lower()
++    return sys.platform == "win32" and value not in ("0", "false", "no", "off")
++
++
++def _is_file_mapping(address: int) -> bool:
++    """Heap memory must never be trimmed: its pages would be written to the page file."""
++    info = _MemoryBasicInformation()
++    size = ctypes.sizeof(info)
++    return bool(_kernel32().VirtualQuery(address, ctypes.byref(info), size)) and (
++        info.Type == _MEM_MAPPED
++    )
++
++
++def _trim(address: int, nbytes: int) -> None:
++    """VirtualUnlock on pages that are not locked takes them out of the working set (documented), and reports failure."""
++    lib = _kernel32()
++    for offset in range(0, nbytes, _CHUNK_BYTES):
++        lib.VirtualUnlock(address + offset, min(_CHUNK_BYTES, nbytes - offset))
++
++
++def _users(storage: Any) -> int:
++    import torch
++    return int(torch._C._storage_Use_Count(storage._cdata))
++
++
++def hold_mappings(tensors: Iterable[Any]) -> list:
++    """The storages of ``tensors`` that are large mapped files, one each. Empty off Windows; never raises."""
++    if not _enabled():
++        return []
++    held: dict = {}
++    seen: set = set()
++    for tensor in tensors:
++        try:
++            storage = tensor.untyped_storage()
++            address = storage.data_ptr()
++            if address in seen or storage.device.type != "cpu":
++                continue
++            seen.add(address)
++            if storage.nbytes() >= _MIN_BYTES and _is_file_mapping(address):
++                held[address] = storage
++        except Exception as exc:  # noqa: BLE001 -- a wrapper without a storage of its own: released as before
++            logger.debug("mapped_release: skipped a tensor (%s)", exc)
++    return list(held.values())
++
++
++def _release(held: list) -> None:
++    began = time.monotonic()
++    freed = 0
++    while held:
++        storage = held.pop()
++        try:
++            # The caller's frame drops the last tensors a moment later. One that something else still reads stays as it is.
++            while _users(storage) > 1 and time.monotonic() - began < _LAST_USER_WAIT_S:
++                time.sleep(0.01)
++            if _users(storage) <= 1:
++                _trim(storage.data_ptr(), storage.nbytes())
++                freed += storage.nbytes()
++        except Exception as exc:  # noqa: BLE001
++            logger.debug("mapped_release: plain release (%s)", exc)
++        del storage
++    if freed:
++        logger.info(
++            "mapped_release: let go of %.1f GiB of mapped weights in %.1f s beside the other work",
++            freed / 2**30,
++            time.monotonic() - began,
++        )
++
++
++def release_later(held: list) -> None:
++    """Takes over what ``hold_mappings`` returned (the list is emptied) and lets go of it on a side thread."""
++    if not held:
++        return
++    mine = list(held)
++    held.clear()
++    thread = threading.Thread(
++        target = _release, args = (mine,), name = "unsloth-mapped-release", daemon = True
++    )
++    del mine
++    thread.start()
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index 972595ec8b..bae9c2d8e5 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -264,6 +264,9 @@ def _dynamo_gate_timeout() -> float:
+ 
+ def gate_torch_stack_import(reason: str, log = None) -> bool:
+     """A racing torch._dynamo import can deadlock on package locks and leave a half-built module."""
++    from utils.lean_media_imports import install_lean_media_imports  # noqa: PLC0415
++
++    install_lean_media_imports()  # before the transformers / diffusers import every caller goes on to
+     if _dynamo_done:
+         _prime_cuda_driver()
+         return True
