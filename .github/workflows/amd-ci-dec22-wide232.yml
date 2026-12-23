@@ -1,0 +1,144 @@
+name: "AMD CI: validate PR 24433"
+
+# Generated from amd_ci/templates/workflow.yml. Edit the PROBE and CRITERIA env
+# values, and the tests/args, rather than the plumbing.
+#
+# Two jobs, because two jobs of this workflow may land on the SAME machine and
+# then share its one GPU:
+#   suites  masks the GPU, so it cannot perturb a measurement running beside it
+#   gpu     is the only job allowed to allocate, and is serialised against every
+#           other run of the same concurrency group
+#
+# They may equally land on different machines: the Linux pool is 28 GMKtec EVO-X2
+# Strix Halo boxes (Radeon 8060S, gfx1151), runner names
+# ephemeral-devlab-x2-la03-sNN-dNN-<id>: s01 d01-d08, s02 d01-d04, s03 d01-d08,
+# s04 d01-d08 (14-day audit, 2026-12). Runners are ephemeral: $HOME and $RUNNER_TEMP
+# start empty and jobs share no state across machines, including the Docker image
+# cache. The one exception is lib/host_cache.py, run by the preamble: pre-built ROCm torch
+# venvs per machine in a persistent root (uv / pip wheels only with AMD_CI_CACHE_INSTALL=1).
+#
+# This is the LINUX template. For the Windows boxes use
+# `scaffold.py --windows`, which emits templates/workflow_windows.yml.
+#
+# If your change needs no GPU measurement, delete the gpu job. If it needs no
+# test suites, delete suites. Do not delete the gate: it fails rather than
+# skipping, because a skip misreports missing hardware as nothing to see.
+
+on:
+  push:
+    branches: [amd-ci-dec22-wide232]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PR: "24433"
+  UPSTREAM: "https://github.com/unslothai/unsloth"
+  # Set to "1" for a PR already merged: compares the merge commit to its parent.
+  MERGED: "0"
+  # Set by scaffold.py --patch: base = PATCH_BASE, head = PATCH_BASE plus this diff (relative to the checkout).
+  PATCH_BASE: "d64a486088fc15be4835cb5f6fb33d7564972784"
+  PATCH_FILE: "amd_ci/patches/wide23.patch"
+  PATCH_SHA256: "0d6d9b317e5da70434a579e1af679822b3d1d03e4b5653ef0ae8b584a8788fee"
+
+jobs:
+
+  suites:
+    name: "PR 24433 suites, base vs head"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 120
+    # The GPU is masked on the Differential step only. Masking the whole job also
+    # masked the install, and install.sh reads an empty HIP_VISIBLE_DEVICES as "no
+    # GPU" and installs the CPU torch, so the suites ran on a torch no AMD user has.
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "wide232-suites"
+
+      - name: Resolve states
+        run: |
+          set -euo pipefail
+          ARGS=""
+          [ "$MERGED" = "1" ] && ARGS="--merged"
+          if [ -n "$PATCH_FILE" ]; then ARGS="--patch-base $PATCH_BASE --patch $GITHUB_WORKSPACE/$PATCH_FILE --patch-sha256 $PATCH_SHA256"; fi
+          python3 amd_ci/lib/states.py --repo "$UPSTREAM" --pr "$PR" $ARGS \
+            --root "$AMD_CI_WORK" --out "$AMD_CI_WORK/out/states.json"
+
+      - name: Environment
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          # Heavy, and only needed if the suites import torch. Delete otherwise.
+          cd "$AMD_CI_WORK/states/head"
+          export UNSLOTH_STUDIO_HOME="$AMD_CI_WORK/studio"
+          echo "UNSLOTH_STUDIO_HOME=$UNSLOTH_STUDIO_HOME" >> "$GITHUB_ENV"
+          # The runners' uv index (/etc/uv/uv.toml) is a PyPI mirror that lags new releases, so a
+          # tree pinning the newest unsloth fails to resolve. pip.conf already adds pypi.org as an
+          # extra index; give uv the same. A global UV_EXCLUDE_NEWER is NOT a substitute: it drops
+          # the ROCm torch index, whose wheels carry no upload time.
+          export UV_EXTRA_INDEX_URL="https://pypi.org/simple"
+          # install.sh writes a PATH line into ~/.bashrc / ~/.profile and can autostart Studio: a
+          # sandbox HOME keeps the runner's own profile untouched. UV_CACHE_DIR / PIP_CACHE_DIR stay
+          # the job's own (the runners' local PyPI mirror is as fast as the per-machine cache was, and
+          # a cold cache cost 30-40 s more; AMD_CI_CACHE_INSTALL=1 points them at the host cache again).
+          # install.sh keeps a caller's UV_CACHE_DIR. lint E113 fails a torch install without it.
+          export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}" PIP_CACHE_DIR="${PIP_CACHE_DIR:-$HOME/.cache/pip}"
+          export HOME="$AMD_CI_WORK/home" UNSLOTH_SKIP_AUTOSTART=1
+          mkdir -p "$HOME"
+          set +e
+          # phase_time.py: the whole output in install.log (each line stamped), and where the time went
+          # (total, uv's own timings, the slowest stretches) in this step's log.
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/phase_time.py" --log "$AMD_CI_WORK/out/install.log" \
+            --label install.sh -- bash install.sh --local
+          rc=$?
+          set -e
+          tail -15 "$AMD_CI_WORK/out/install.log"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          V=""
+          for c in "$UNSLOTH_STUDIO_HOME"/unsloth_studio "$UNSLOTH_STUDIO_HOME"/.venv_t5_*; do
+            [ -x "$c/bin/python" ] && { V="$c"; break; }
+          done
+          [ -n "$V" ] || { echo "FATAL: no Studio venv"; exit 1; }
+          echo "AMD_CI_PY=$V/bin/python" >> "$GITHUB_ENV"
+          # Pin the torch family the installer chose (exits 1 when there is no torch), so no later
+          # pip / uv install in this job can swap the ROCm wheels for PyPI's.
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/constraints.py" --out "$AMD_CI_WORK/constraints.txt" --github-env
+          export PIP_CONSTRAINT="$AMD_CI_WORK/constraints.txt" UV_CONSTRAINT="$AMD_CI_WORK/constraints.txt"
+          "$V/bin/python" -m pip install -q pytest pytest-asyncio pytest-timeout pytest-xdist
+
+      - name: Differential
+        env:
+          PYTEST_ADDOPTS: "-n 4 --dist loadfile --max-worker-restart 60"
+          PYTHONFAULTHANDLER: "1"
+          HIP_VISIBLE_DEVICES: ""
+          ROCR_VISIBLE_DEVICES: ""
+        run: |
+          set +e
+          "$AMD_CI_PY" amd_ci/lib/differential.py \
+            --states "$AMD_CI_WORK/out/states.json" \
+            --probe amd_ci/probes/pytest_probe.py \
+            --criteria amd_ci/criteria/pytest_no_regression.py \
+            --out-dir "$AMD_CI_WORK/out/suites" \
+            --python "$AMD_CI_PY" \
+            -- --tests tests/test_account_media_generation_slot.py tests/test_account_video_generation_owner.py tests/test_artifact_mirrors.py tests/test_chat_image_models.py tests/test_condition_color.py tests/test_dense_quant_capability.py tests/test_diffusion_adaln_precompute.py tests/test_diffusion_attention_rocm_flash.py tests/test_diffusion_auto_policy.py tests/test_diffusion_base_precision.py tests/test_diffusion_bg_compile_state_objects.py tests/test_diffusion_bnb_host_load.py tests/test_diffusion_cast_cache.py tests/test_diffusion_cfg_replica_default_request.py tests/test_diffusion_comfy_components.py tests/test_diffusion_compile_cache.py tests/test_diffusion_controlnet.py tests/test_diffusion_deferred_prewarm.py tests/test_diffusion_digest_gates.py tests/test_diffusion_early_probe_prewarm.py tests/test_diffusion_engine_load_contract.py tests/test_diffusion_fast_mode_route.py tests/test_diffusion_flux2_klein_fp8_keep.py tests/test_diffusion_flux3_coalesce_pairs.py tests/test_diffusion_flux3_manual_cast.py tests/test_diffusion_flux3_rows_pairs.py tests/test_diffusion_fp16_attention_images.py tests/test_diffusion_fp16_card_quant_storage.py tests/test_diffusion_fp16_small_host_hosted_int8.py tests/test_diffusion_fp8_triton_gemm_opaque.py tests/test_diffusion_generation_slot_release.py tests/test_diffusion_group_offload_pin_arena.py tests/test_diffusion_h3_fp16_store.py tests/test_diffusion_h3_image_trainer.py tests/test_diffusion_hosted_vae.py tests/test_diffusion_ideogram4_host_ram.py tests/test_diffusion_image_te_default.py tests/test_diffusion_inline_float_seeds.py tests/test_diffusion_int8_attention_dispatch.py tests/test_diffusion_int8_cutlass_native_served.py tests/test_diffusion_int8_runtime_convrot.py tests/test_diffusion_krea2.py tests/test_diffusion_layer_split_plan.py tests/test_diffusion_listed_gated_reuse.py tests/test_diffusion_lora_fuse.py tests/test_diffusion_measured_tiled_decode_guard.py tests/test_diffusion_minimax_h3_image_default_size.py tests/test_diffusion_mirror_size_table.py tests/test_diffusion_moss_layer_major.py tests/test_diffusion_multigpu_reference_headroom.py tests/test_diffusion_native_quant_fused.py tests/test_diffusion_nvfp4_install.py tests/test_diffusion_nvfp4_weight_quant.py tests/test_diffusion_offload_seed_balanced_behaviour.py tests/test_diffusion_patch_embed.py tests/test_diffusion_placement_quant_weight_count.py tests/test_diffusion_predownload_memory_guard.py tests/test_diffusion_prequant_cache_async.py tests/test_diffusion_probe_overlap.py tests/test_diffusion_quant_pad.py tests/test_diffusion_qwen_layered.py tests/test_diffusion_qwenimage_mod_int8.py tests/test_diffusion_rdna_auto_w8a8_zimage.py tests/test_diffusion_reduction_filter_arch.py tests/test_diffusion_release_before_tiling.py tests/test_diffusion_rocm_discrete_zimage_resident.py tests/test_diffusion_rocm_third_image.py tests/test_diffusion_sdpa_pin.py tests/test_diffusion_sequence_parallel.py tests/test_diffusion_small_host.py tests/test_diffusion_small_host_te_resident.py tests/test_diffusion_step_skip_defaults.py tests/test_diffusion_te_bf16_auto.py tests/test_diffusion_te_int8_missing_file.py tests/test_diffusion_tp2.py tests/test_diffusion_training.py tests/test_diffusion_unet_skips_scheme_probe.py tests/test_diffusion_vae_canvas.py tests/test_diffusion_vae_tiling_general.py tests/test_diffusion_workflow_unload.py tests/test_diffusion_zimage_rows_serial.py tests/test_generate_video_tool.py tests/test_h3_activation_lifetime.py tests/test_h3_encode_stop.py tests/test_h3_image_batched_forward.py tests/test_h3_image_hosted_fetch_overlap.py tests/test_h3_image_pageable_unwind.py tests/test_h3_image_rocm_rdna_strided.py tests/test_h3_image_te_tail_drop.py tests/test_h3_native_memory_fit.py tests/test_h3_native_resident.py tests/test_h3_qk_rope_exact.py tests/test_h3_reference_defaults.py tests/test_h3_row_mod_rocm.py tests/test_h3_te_device_resident.py tests/test_h3_vae_u8_sink.py tests/test_h3_video_rdna_planner_ordinal.py tests/test_hf_cache_settings.py tests/test_image_batch_foreign_unload_guard.py tests/test_image_batch_quality.py tests/test_image_concurrency_review.py tests/test_image_hub_metadata_unsloth.py tests/test_images_generate_during_load.py tests/test_job_accounts.py tests/test_lora_h3_kohya_keys.py tests/test_media_auto_gpu_ordinary_host.py tests/test_media_generation_partial_video_import.py tests/test_media_load_ids.py tests/test_native_cache_write_releases_offloaded_storage.py tests/test_openai_images_baked_loras.py tests/test_openai_images_output_format.py tests/test_openai_videos_queue.py tests/test_prefetch_depth_tight.py tests/test_prequant_native.py tests/test_qwen_image_flash.py tests/test_rocm_windows_ltx_te_h3img.py tests/test_safetensors_pread_integrated_cuda.py tests/test_sd_cpp_cudnn.py tests/test_sd_cpp_minimax_h3_image.py tests/test_sd_cpp_rocm_vulkan_fallback.py tests/test_sdxl_whole_pipeline_gguf.py tests/test_single_run_guard_video.py tests/test_tester_round_replays.py tests/test_video_applied_flow_shift.py tests/test_video_batch_decode_cancel.py tests/test_video_batch_resident_compile.py tests/test_video_chat_completions_behaviour.py tests/test_video_compile_prewarm.py tests/test_video_cpu_host_ram.py tests/test_video_dmd.py tests/test_video_encoder_exact_pin.py tests/test_video_families.py tests/test_video_fp8_stream.py tests/test_video_gallery_listing_cache.py tests/test_video_h3_portrait_canvas.py tests/test_video_hdr_to_sdr.py tests/test_video_hub_unreachable_cached_load.py tests/test_video_load_host_ram.py tests/test_video_lora_h3_diffsynth_qkv.py tests/test_video_lora_quant_cache_poison.py tests/test_video_ltx23_memory_plan.py tests/test_video_ltx25_batch_encode.py tests/test_video_ltx25_fused_guidance.py tests/test_video_ltx25_lowram_native_cache.py tests/test_video_ltx25_prequant.py tests/test_video_ltx25_stg_gates.py tests/test_video_ltx25_te_fit_host_table.py tests/test_video_ltx25_te_own_partial.py tests/test_video_ltx25_te_stream_fit.py tests/test_video_ltx2_full_mask.py tests/test_video_ltx2_vae_tiles.py tests/test_video_minimax_h3_attn.py tests/test_video_minimax_h3_reference_protocols.py tests/test_video_minimax_h3_vae_rocm_pitch.py tests/test_video_multigpu_wiring.py tests/test_video_native_quant_on_device.py tests/test_video_nvenc.py tests/test_video_parallel_base_downloads.py tests/test_video_quantised_offload.py tests/test_video_resident_cold_start.py tests/test_video_restyle.py tests/test_video_rocm_discrete_ltx25_hosted_int8.py tests/test_video_sample_reads_missing_columns.py tests/test_video_static_skip.py tests/test_video_stream_encode_identity.py tests/test_video_te_quant_default.py tests/test_video_two_card_floor.py tests/test_video_vae_mps_pertap.py tests/test_video_vae_seamfree_hv15_price.py tests/test_video_vae_wide_tiles.py tests/test_video_wan_fused.py tests/test_video_wan_hosted_prequant.py
+          cat "$AMD_CI_WORK/out/suites/VERDICT.md" >> "$GITHUB_STEP_SUMMARY"
+          # A finding keeps the job green; a NON-result (VOID / INCONCLUSIVE) does not.
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/announce.py" "$AMD_CI_WORK/out/suites"
+
+      - name: Stop leftover processes
+        if: always()
+        run: |
+          set +e
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/cleanup.py" --root "${AMD_CI_WORK:-}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide232-suites
+          path: ${{ env.AMD_CI_WORK }}/out
+          retention-days: 7
+          if-no-files-found: warn
