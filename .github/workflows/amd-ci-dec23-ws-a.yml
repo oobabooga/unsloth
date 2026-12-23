@@ -1,0 +1,133 @@
+name: "AMD CI: Wan 2.2 5B schedules, prompts fast,text, on gfx1151 (Linux)"
+
+# Measurement only: public VAE weights, no secrets.
+
+on:
+  push:
+    branches: [amd-ci-dec23-ws-a]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: "https://github.com/unslothai/unsloth"
+  BASE_SHA: "602ec4d56de4797b5637bd947c6489032a4c6f93"
+
+jobs:
+
+  ws:
+    name: "Wan 2.2 5B schedules fast,text (gfx1151)"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 235
+    # The shared GPU group: one GPU measurement at a time across all branches.
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "dbench-ws"
+
+      - name: Hardware gate
+        run: |
+          set -euo pipefail
+          python3 amd_ci/lib/gate.py --no-torch --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 \
+            --out "$AMD_CI_WORK/out/host.json" || \
+          echo "note: gate ran before the venv exists; re-gated after install below"
+
+      - name: Disk, memory, cores
+        run: |
+          set +e
+          df -h "$RUNNER_TEMP"; free -g; nproc
+          exit 0
+
+      - name: Current main
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none "$UPSTREAM" "$AMD_CI_WORK/repo"
+          git -C "$AMD_CI_WORK/repo" worktree add -q --detach "$AMD_CI_WORK/states/head" "$BASE_SHA"
+
+      - name: Environment and real gate
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cd "$AMD_CI_WORK/states/head"
+          export UNSLOTH_STUDIO_HOME="$AMD_CI_WORK/studio"
+          echo "UNSLOTH_STUDIO_HOME=$UNSLOTH_STUDIO_HOME" >> "$GITHUB_ENV"
+          export UV_EXTRA_INDEX_URL="https://pypi.org/simple"
+          set +e
+          bash install.sh --local 2>&1 | tail -15
+          rc=${PIPESTATUS[0]}
+          set -e
+          [ "$rc" -eq 0 ] || exit "$rc"
+          V=""
+          for c in "$UNSLOTH_STUDIO_HOME"/unsloth_studio "$UNSLOTH_STUDIO_HOME"/.venv_t5_*; do
+            [ -x "$c/bin/python" ] && { V="$c"; break; }
+          done
+          [ -n "$V" ] || { echo "FATAL: no Studio venv"; exit 1; }
+          echo "AMD_CI_PY=$V/bin/python" >> "$GITHUB_ENV"
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 --out "$AMD_CI_WORK/out/host.json"
+          "$V/bin/python" -c "import torch, diffusers, transformers; print('studio torch', torch.__version__, 'hip', torch.version.hip, 'diffusers', diffusers.__version__, 'transformers', transformers.__version__)"
+
+      - name: Clean GPU pool preflight (fail loudly on a co-tenant)
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          "$AMD_CI_PY" "$GITHUB_WORKSPACE/diffusion_bench/amd/preflight_free.py" --min-free-gib 50 \
+            --timeout-s 1800 --out "$AMD_CI_WORK/out/preflight.json"
+
+      - name: Model files (public, from the mirror, else from the hub itself)
+        timeout-minutes: 60
+        run: |
+          export HF_HOME="$AMD_CI_WORK/hf_home" HF_HUB_DISABLE_TELEMETRY=1
+          get() { "$AMD_CI_PY" -c "from huggingface_hub import snapshot_download as s; print(s('Wan-AI/Wan2.2-TI2V-5B-Diffusers'))"; }
+          get || { sleep 20; unset HF_ENDPOINT; get; } || exit 1
+          df -h "$RUNNER_TEMP"
+
+      - name: Wan 2.2 5B schedules
+        timeout-minutes: 190
+        run: |
+          set -o pipefail
+          unset CI
+          export JOB_T0=$(date +%s) ROOT="$AMD_CI_WORK" OUT="$AMD_CI_WORK/out" WS_SRC="$AMD_CI_WORK/states/head" BENCH_STUDIO_PY="$AMD_CI_PY"
+          export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 HF_HOME="$AMD_CI_WORK/hf_home" HF_HUB_DISABLE_TELEMETRY=1 LIMIT_MIN=165 WS_PROMPTS=fast,text
+          curl -sfIL -m 30 -o /dev/null https://huggingface.co/unsloth/Krea-2-Turbo/resolve/main/model_index.json && unset HF_ENDPOINT
+          git -C "$WS_SRC" apply --index "$GITHUB_WORKSPACE/ws/shift.diff" || exit 1
+          "$AMD_CI_PY" -m pip --version > /dev/null 2>&1 || "$AMD_CI_PY" -m ensurepip -q
+          "$AMD_CI_PY" -m pip install -q --target "$AMD_CI_WORK/lp" --no-deps lpips scipy tqdm imageio-ffmpeg requests || exit 1
+          command -v ffmpeg || { mkdir -p "$AMD_CI_WORK/bin"; ln -s "$(PYTHONPATH="$AMD_CI_WORK/lp" "$AMD_CI_PY" -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" "$AMD_CI_WORK/bin/ffmpeg"; export PATH="$AMD_CI_WORK/bin:$PATH"; }
+          ffmpeg -version | head -1 || exit 1
+          PYTHONPATH="$AMD_CI_WORK/lp" "$AMD_CI_PY" -c "import torchvision, lpips, PIL, numpy, requests, psutil; print('imports ok')" || exit 1
+          "$AMD_CI_PY" -u ws/wansched_run.py 2>&1 | tee "$AMD_CI_WORK/out/ws.log"
+
+      - name: Stop anything this job started (arms that never exited)
+        if: always()
+        run: |
+          set +e
+          # an unset / relative / root work dir would match every process: stop nothing then
+          W="${AMD_CI_WORK:-}"
+          case "$W" in /?*/?*) ;; *) echo "no usable AMD_CI_WORK root ('$W'): nothing to stop"; exit 0 ;; esac
+          [ -d "$W" ] || { echo "AMD_CI_WORK $W is not a directory: nothing to stop"; exit 0; }
+          W="${W%/}"
+          for sig in TERM KILL; do
+            for d in /proc/[0-9]*; do
+              pid=${d#/proc/}
+              [ "$pid" = "$$" ] && continue
+              cwd=$(readlink "$d/cwd" 2>/dev/null)
+              case "$cwd" in
+                "$W"|"$W"/*) echo "$sig pid $pid (cwd $cwd)"; kill -$sig "$pid" 2>/dev/null ;;
+              esac
+            done
+            sleep 5
+          done
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ws
+          path: ${{ env.AMD_CI_WORK }}/out
+          retention-days: 14
+          if-no-files-found: warn
