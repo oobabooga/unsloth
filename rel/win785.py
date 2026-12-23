@@ -69,15 +69,17 @@ def main():
         if not c.get("argv"): say("no Studio plan", lab, (r.stdout + r.stderr)[-700:]); continue
         plans[lab] = (["-m", mp] + xe.clean(c["argv"], ""), {k: v for k, v in (c.get("env_added") or {}).items() if k.startswith(("GGML_", "LLAMA_", "HIP_", "HSA_"))}); say("Studio plan", lab, "sets", plans[lab][1], "| ctx, ub", [plans[lab][0][i + 1] for i, y in enumerate(plans[lab][0]) if y in ("-c", "--ubatch-size", "--parallel")])
     argv, env = plans.get("optin") or plans["auto"]; base = {k: v for k, v in env.items() if k != UMA}; R = json.load(open(os.path.join(xe.HERE, "prompts785.json"), encoding="utf-8"))["rounds"][0]; A = {}
-    for name, x in (("C", {}), ("U", {UMA: "1"}), ("G", {UMA: "1", "GGML_CUDA_DISABLE_GRAPHS": "1"}), ("C2", {})):
-        A[name] = arm(name, d, argv, {**base, **x}, R); a = A[name]; json.dump(A, open(os.path.join(O, "arms.json"), "w", encoding="utf-8"), indent=1)
-        say(name, a.get("error") or {k: (v["md5"], v["degen"], "drafts %s / %s" % (v["acc"], v["n"])) for k, v in a["texts"].items()}, "managed %s, fell back %s, faults %s" % (a.get("managed"), a.get("fallback"), a.get("fault")))
+    # second run: are recorded graphs really replayed on Windows (GGML_CUDA_GRAPH_DEBUG at debug verbosity), and is the case that gave nan on Linux (micro-batch 8) clean?
+    def setv(v, k, x): v = list(v); i = v.index(k); v[i + 1] = x; return v
+    small = setv(argv, "--ubatch-size", "8"); DBG = {"GGML_CUDA_GRAPH_DEBUG": "1"}; dbg = setv(argv, "--verbosity", "5")
+    for name, av, x in (("C8", small, {}), ("U8", small, {UMA: "1"}), ("C8b", small, {}), ("CD", dbg, DBG), ("UD", dbg, {**DBG, UMA: "1"}), ("GD", dbg, {**DBG, UMA: "1", "GGML_CUDA_DISABLE_GRAPHS": "1"})):
+        A[name] = arm(name, d, av, {**base, **x}, R); a = A[name]; json.dump(A, open(os.path.join(O, "arms.json"), "w", encoding="utf-8"), indent=1)
+        L = open(os.path.join(O, "srv_%s.log" % name), encoding="utf-8", errors="replace").read(); g = {k: len(re.findall(k, L)) for k in ("CUDA graph warmup complete", "CUDA graph warmup reset", "CUDA Graph id", "disabling CUDA graphs", "failed to capture|not enough memory for")}
+        say(name, a.get("error") or {k: (v["md5"], v["degen"], "drafts %s / %s" % (v["acc"], v["n"])) for k, v in a["texts"].items()}, "managed %s, fell back %s, faults %s" % (a.get("managed"), a.get("fallback"), a.get("fault")), "graph lines", g)
+        if len(L) > 40000000: open(os.path.join(O, "srv_%s.log" % name), "w", encoding="utf-8").write(L[:20000000])
     if any("error" in a for a in A.values()): say("RESULT INCOMPLETE"); sys.exit(1)
-    T = {n: {k: v["md5"] for k, v in a["texts"].items()} for n, a in A.items()}; f = lambda n: [k for k in T["C"] if T[n].get(k) != T["C"][k]]  # noqa: E731
-    say("differs from off: on", f("U"), "| on without recorded graphs", f("G"), "| off again", f("C2"))
-    if f("C2"): say("RESULT VOID: the text without unified memory does not repeat")
-    elif not A["U"]["managed"] or A["U"]["fallback"]: say("RESULT NOT AFFECTED: Windows does not give managed memory, the variable changes nothing; differs %s" % f("U"))
-    else: say("RESULT", "BROKEN with unified memory on Windows" if f("U") else "SAME TEXT with unified memory on Windows", "| without recorded graphs:", "same as off" if not f("G") else "differs too")
+    T = {n: {k: v["md5"] for k, v in a["texts"].items()} for n, a in A.items()}; f = lambda n, b: [k for k in T[b] if T[n].get(k) != T[b][k]]  # noqa: E731
+    say("RESULT2 micro-batch 8: on differs from off", f("U8", "C8"), "| off again", f("C8b", "C8"), "|| Studio's sizes: on", f("UD", "CD"), "| on without graphs", f("GD", "CD"))
     sys.exit(0)
 
 
