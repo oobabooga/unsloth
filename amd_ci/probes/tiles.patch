@@ -1,0 +1,143 @@
+diff --git a/tests/test_flex_tuned_backward_kernel_options.py b/tests/test_flex_tuned_backward_kernel_options.py
+index bd75edd9d9..65dc751a1a 100644
+--- a/tests/test_flex_tuned_backward_kernel_options.py
++++ b/tests/test_flex_tuned_backward_kernel_options.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+-"""sm80 flex backward: tuned bwd_* kernel_options at 128 < head_dim <= 256."""
++"""sm80 and ROCm flex backward: tuned bwd_* kernel_options at 128 < head_dim <= 256."""
+ 
+ import pytest
+ 
+@@ -29,8 +29,10 @@ def test_tuned_backward_options_need_a_measured_device():
+     assert u._flex_tuned_bwd_kernel_options(256, False) is None
+ 
+ 
+-def test_tuned_backward_tiles_divide_the_default_sparse_block():
+-    o = u._FLEX_TUNED_BWD_KERNEL_OPTIONS
++@pytest.mark.parametrize(
++    "o", [u._FLEX_TUNED_BWD_KERNEL_OPTIONS, u._FLEX_ROCM_BWD_KERNEL_OPTIONS], ids = ["cuda", "rocm"]
++)
++def test_tuned_backward_tiles_divide_the_default_sparse_block(o):
+     for k in ("bwd_BLOCK_M1", "bwd_BLOCK_N1", "bwd_BLOCK_M2", "bwd_BLOCK_N2"):
+         assert 128 % o[k] == 0
+     assert o["bwd_BLOCK_N1"] % o["bwd_BLOCK_M1"] == 0
+@@ -55,8 +57,9 @@ def test_env_kill_switch(monkeypatch, value, expected):
+         (None, "2.14.0", [(9, 0)], "1", True),  # forced on any CUDA device
+         (None, "2.9.1", [(8, 0)], "", False),  # no bwd_ keys before 2.10
+         (None, "2.9.1", [(8, 0)], "1", False),
+-        ("7.2.0", "2.14.0", [(8, 0)], "", False),  # ROCm never
+-        ("7.2.0", "2.14.0", [(8, 0)], "1", False),
++        ("7.13.0", "2.11.0+rocm7.13.0", [(11, 5)], "", True),  # every ROCm card
++        ("7.13.0", "2.11.0+rocm7.13.0", [(11, 5)], "0", False),
++        ("7.2.0", "2.9.1", [(11, 5)], "", False),
+     ],
+ )
+ def test_device_gate(monkeypatch, hip, torch_version, caps, env, expected):
+@@ -96,6 +99,30 @@ def test_wrapper_passes_tuned_backward_options(monkeypatch):
+     assert seen["FORCE_USE_FLEX_ATTENTION"] is True
+ 
+ 
++def test_rocm_backward_takes_the_small_tiles(monkeypatch):
++    # The default 64 x 64 tile gave NaN gradients and an illegal memory access on gfx1151.
++    import torch
++
++    monkeypatch.setattr(torch.version, "hip", "7.13.99004", raising = False)
++    monkeypatch.setattr(torch, "__version__", "2.11.0+rocm7.13.0")
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = 0: (11, 5))
++    monkeypatch.delenv(u._FLEX_TUNED_BWD_ENV_VAR, raising = False)
++    seen = []
++    wrapped = u._wrap_flex_attention_forward(
++        lambda module, q, k, v, *args, **kwargs: seen.append(kwargs.get("kernel_options") or {})
++    )
++    module = torch.nn.Module()
++    module.is_causal = True
++    q, k, v = (torch.randn(1, 2, 8, 256) for _ in range(3))
++    for backward in (True, False):
++        monkeypatch.setattr(u, "_flex_call_needs_backward", lambda *a, _needed = backward: _needed)
++        wrapped(module, q, k, v, object())
++    assert seen[0] == {**u._FLEX_ROCM_BWD_KERNEL_OPTIONS, "FORCE_USE_FLEX_ATTENTION": True}
++    assert not any(key.startswith("bwd_") for key in seen[1])
++
++
+ def _wrapped_call(monkeypatch, mask, **kwargs):
+     import torch
+ 
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 6e35245065..568af1f653 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -1224,6 +1224,17 @@ _FLEX_TUNED_BWD_KERNEL_OPTIONS = {
+     "bwd_num_stages": 1,
+     "bwd_num_warps": 4,
+ }
++# ROCm: Inductor's 64 x 64 backward tile spills up to 14 KB of registers per work item at head_dim 256. On
++# gfx1151 (torch 2.11, ROCm 7.13) Gemma 3 4B then got NaN gradients and an illegal memory access within
++# 5 steps. 16 x 16 spills 2 KB, gives the SDPA gradients, and each new row length compiles 3x sooner.
++_FLEX_ROCM_BWD_KERNEL_OPTIONS = {
++    "bwd_BLOCK_M1": 16,
++    "bwd_BLOCK_N1": 16,
++    "bwd_BLOCK_M2": 16,
++    "bwd_BLOCK_N2": 16,
++    "bwd_num_stages": 1,
++    "bwd_num_warps": 4,
++}
+ _FLEX_TUNED_BWD_ENV_VAR = "UNSLOTH_FLEX_TUNED_BACKWARD"
+ # The flex templates read "bwd_"-prefixed kernel_options from torch 2.10 on; older releases have no
+ # per-direction keys, so the override is never passed there.
+@@ -1231,7 +1242,7 @@ _FLEX_TUNED_BWD_MIN_TORCH = "2.10"
+ 
+ 
+ def _flex_tuned_bwd_device_ok():
+-    """True when every visible CUDA device has a capability the tuned backward was measured on.
++    """True on ROCm, or when every visible CUDA device has a capability the tuned backward was measured on.
+ 
+     Read once when the flex forward is wrapped, at `import unsloth` (set the env var before it), never
+     inside a compiled region.
+@@ -1240,11 +1251,11 @@ def _flex_tuned_bwd_device_ok():
+     if override == "0":
+         return False
+     try:
+-        if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
++        if not torch.cuda.is_available():
+             return False
+         if Version(torch.__version__.split("+")[0]) < Version(_FLEX_TUNED_BWD_MIN_TORCH):
+             return False
+-        if override == "1":
++        if override == "1" or getattr(torch.version, "hip", None):
+             return True
+         return all(
+             tuple(torch.cuda.get_device_capability(index)) in _FLEX_TUNED_BWD_CAPABILITIES
+@@ -1254,12 +1265,18 @@ def _flex_tuned_bwd_device_ok():
+         return False
+ 
+ 
++def _flex_tuned_bwd_tiles():
++    if getattr(torch.version, "hip", None):
++        return _FLEX_ROCM_BWD_KERNEL_OPTIONS
++    return _FLEX_TUNED_BWD_KERNEL_OPTIONS
++
++
+ def _flex_tuned_bwd_kernel_options(head_dim, device_ok):
+     """bwd_* kernel_options for this head dim on a measured device, else None."""
+     low, high = _FLEX_TUNED_BWD_HEAD_DIM_RANGE
+     if not device_ok or not isinstance(head_dim, int) or not (low < head_dim <= high):
+         return None
+-    return dict(_FLEX_TUNED_BWD_KERNEL_OPTIONS)
++    return dict(_flex_tuned_bwd_tiles())
+ 
+ 
+ def _flex_tuned_bwd_fits(
+@@ -1272,7 +1289,7 @@ def _flex_tuned_bwd_fits(
+     its own tiles (a partial set merged with ours can break bwd_BLOCK_N1 % bwd_BLOCK_M1 == 0), nor when
+     the block mask's sparse blocks are not multiples of our tiles (Inductor's defaults shrink to fit)."""
+     if options is None:
+-        options = _FLEX_TUNED_BWD_KERNEL_OPTIONS
++        options = _flex_tuned_bwd_tiles()
+     requested = kwargs.get("kernel_options") or {}
+     if any(k.startswith(caller_prefixes) for k in requested):
+         return False
