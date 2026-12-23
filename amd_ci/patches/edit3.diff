@@ -1,0 +1,494 @@
+diff --git a/studio/backend/core/inference/nearest_text.py b/studio/backend/core/inference/nearest_text.py
+new file mode 100644
+index 0000000000..66577879cb
+--- /dev/null
++++ b/studio/backend/core/inference/nearest_text.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Where a file comes nearest to a text it does not hold, for an edit written from memory."""
++
++from __future__ import annotations
++
++import math
++import re
++from collections import Counter, defaultdict
++from typing import NamedTuple, Optional
++
++_TOKEN = re.compile(r"\w+|[^\w\s]")
++# A name says more about a place than a bracket does.
++_WORD, _SIGN = 3, 1
++# Below this likeness the nearest place is a chance hit.
++_ALIKE = 0.5
++_SEARCHED_CHARS = 1_000_000
++
++
++class Nearest(NamedTuple):
++    first: int
++    last: int
++    text: str
++
++
++def _weight(token: str) -> int:
++    return _WORD if token[0].isalnum() or token[0] == "_" else _SIGN
++
++
++def _likeness(shared: float, wanted: float, held: float) -> float:
++    """What is missing from a place counts more than what it has besides."""
++    return shared / (0.75 * wanted + 0.25 * held)
++
++
++def _place(lines: list[Counter], want: Counter, size: int) -> int:
++    """The first of the ``size`` lines most like ``want``. A token on few lines of the file tells its
++    places apart and one on many does not, so each counts by how rare it is."""
++    lines_with: Counter = Counter()
++    for line in lines:
++        lines_with.update(line.keys())
++    rare = {
++        token: _weight(token) * math.log(1 + len(lines) / count)
++        for token, count in lines_with.items()
++    }
++    wanted = sum(rare.get(token, 0) * count for token, count in want.items())
++    # One window slides over the file, and only the line that enters and the one that leaves count.
++    have: dict[str, int] = defaultdict(int)
++    shared = held = best = 0.0
++    at = 0
++    for end in range(len(lines)):
++        for line, step in ((end, 1), (end - size, -1)):
++            if line < 0:
++                continue
++            for token, count in lines[line].items():
++                before = min(want[token], have[token])
++                have[token] += step * count
++                shared += rare[token] * (min(want[token], have[token]) - before)
++                held += rare[token] * step * count
++        if end >= size - 1 and shared > 0 and (score := _likeness(shared, wanted, held)) > best:
++            best, at = score, end - size + 1
++    return at
++
++
++def nearest_text(
++    text: str,
++    wanted: str,
++    limit: int = 2000,
++) -> Optional[Nearest]:
++    """The lines of ``text`` most like ``wanted`` and one more on each side, counted from 1. Lines
++    that do not fit ``limit`` characters begin where they stop being what was wanted. None when
++    nothing is like it."""
++    want = Counter(_TOKEN.findall(wanted))
++    if not want or limit <= 0 or len(text) > _SEARCHED_CHARS:
++        return None
++    lines = text.split("\n")
++    wanted_lines = wanted.strip("\n").split("\n")
++    size = min(len(wanted_lines), len(lines))
++    tokens = [Counter(_TOKEN.findall(line)) for line in lines]
++    at = _place(tokens, want, size)
++    have = sum(tokens[at : at + size], Counter())
++    weights = [
++        sum(_weight(token) * count for token, count in each.items())
++        for each in (have & want, want, have)
++    ]
++    if _likeness(*weights) < _ALIKE:
++        return None
++    first, last = max(0, at - 1), min(len(lines), at + size + 1)
++    if len("\n".join(lines[first:last])) > limit:
++        known = set(wanted_lines)
++        first = max(0, next((n for n in range(at, last) if lines[n] not in known), at) - 1)
++        room, end = limit, first
++        while end < last and (room := room - len(lines[end]) - 1) >= 0:
++            end += 1
++        last = end
++    if first == last:
++        return None
++    return Nearest(first + 1, last, "\n".join(lines[first:last]))
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 22caed637d..7d9e03cc05 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -153,6 +153,7 @@ from core.inference.providers import _metadata_host as _provider_metadata_host
+ from utils import sandbox_file_size_limit, sandbox_memory_limit, tool_result_limit
+ from utils.child_stdio import console_output_encoding
+ from core.inference import tool_facts
++from core.inference.nearest_text import nearest_text
+ from core.inference.tool_confinement import ToolConfinementUnavailable, account_confinement
+ from integrations.blender import hosted as hosted_blender
+ from core.research.redaction import _sanitize_public_query
+@@ -13680,11 +13681,7 @@ def _edit_file_create(
+         st = None
+     # Refused: a FIFO reports size 0 and opening it with no writer blocks forever.
+     if st is None or not S_ISREG(st.st_mode) or st.st_size:
+-        return (
+-            f"Error: '{name}' already exists. An empty 'old_string' only "
+-            "creates a new file; to change this one, pass the exact text to "
+-            "replace."
+-        )
++        return _edit_already_exists(name)
+     # Guarded like any other edit, so a chat that filled it in is not clobbered.
+     error = _edit_file_write(target, new, newline, "", expect = b"", workdir = workdir)
+     if error:
+@@ -13695,6 +13692,14 @@ def _edit_file_create(
+ # Each entry is a full scan of up to 16 MiB; bounds a model-generated batch.
+ _MAX_EDITS_PER_CALL = 100
+ 
++# What a failed edit shows of the file, over all edits of the call that had no match.
++_NEAREST_CHARS = 2000
++_NEAREST_SHOWN = 3
++_NEAREST_FILE_BYTES = 1024 * 1024
++# And what it shows of a file that holds nothing like the text.
++_OUTLINE_CHARS = 1500
++_OUTLINE_LINE_CHARS = 100
++
+ # Bounds the matches one replace_all may expand into.
+ _MAX_MATCH_SPANS = 10_000
+ 
+@@ -13754,6 +13759,98 @@ def _edit_match_examples(text: str, old: str, start: int) -> str:
+     )
+ 
+ 
++def _edit_nearest(before: str, sent: str, what: str, room: int) -> str:
++    near = nearest_text(before, sent, room)
++    if near is None:
++        return ""
++    lines = f"lines {near.first}-{near.last}" if near.last > near.first else f"line {near.first}"
++    return f"\nNearest to {what} in the file, {lines}:\n{near.text}"
++
++
++def _edit_not_found(
++    before: str, edits: "list[tuple[str, str, bool]]", first: int, name: str
++) -> str:
++    """Names every edit of the call that has no match and shows the text each comes nearest to: one
++    written from memory is mostly a few words off, and is sent again as it was if only told so."""
++    missing = [n for n, (old, _, _) in enumerate(edits, 1) if n >= first and old not in before]
++    error = (
++        f"Error: edit {first}'s 'old_string' was not found in {name}. It must match the file byte "
++        "for byte, including indentation. Nothing was written."
++    )
++    if len(missing) > 1:
++        error += f" Not found either: {', '.join(f'edit {n}' for n in missing[1:])}."
++    shown = missing[:_NEAREST_SHOWN]
++    near = "".join(
++        _edit_nearest(before, edits[n - 1][0], f"edit {n}", _NEAREST_CHARS // len(shown))
++        for n in shown
++    )
++    if not near:
++        return f"{error} {_edit_outline(before, name)}"
++    return f"{error} Copy the text to replace out of the file.{near}"
++
++
++def _edit_outline(before: str, name: str) -> str:
++    """For an edit that is like nothing in the file: what is there, or the same call comes again."""
++    rows, room = [], _OUTLINE_CHARS
++    lines = before.split("\n")
++    for number, line in enumerate(lines, 1):
++        if not line[:1].strip() or not re.search(r"\w", line):
++            continue
++        row = f"{number}: {line[:_OUTLINE_LINE_CHARS]}"
++        room -= len(row) + 1
++        if room < 0:
++            rows.append("...")
++            break
++        rows.append(row)
++    if not rows:
++        return "Read the file and copy the text to replace out of it."
++    return (
++        f"Nothing in the file is like it. Read the part to change and copy the text to replace out "
++        f"of it. {name} has {len(lines)} lines; the ones that are not indented:\n" + "\n".join(rows)
++    )
++
++
++def _edit_already_exists(name: str) -> str:
++    return (
++        f"Error: '{name}' already exists. An empty 'old_string' only creates a new file; to change "
++        "this one, pass the exact text to replace."
++    )
++
++
++def _edit_instead_of_create(target: str, new: str, session_id: "str | None") -> str:
++    """What a create refused because the file is there goes on with. A text about as long as the file
++    is a new version of all of it, so it is kept for the model to put in place; a shorter one is a
++    new version of a part, so the part is shown."""
++    try:
++        with open(target, "rb") as fh:
++            data = fh.read(_NEAREST_FILE_BYTES + 1)
++    except OSError:
++        return ""
++    before, _, _, error = _edit_file_decode(data, target)
++    if error or len(data) > _NEAREST_FILE_BYTES:
++        return ""
++    if new.strip("\n") == before.strip("\n"):
++        return " It already holds exactly what you sent."
++    if len(new) * 2 < len(before):
++        return _edit_nearest(before, new, "what you sent", _NEAREST_CHARS)
++    workdir = _get_workdir(session_id) if session_id else None
++    kept, complete = _spill_full_output(new, workdir, _spill_scope(session_id, None))
++    if not kept or not complete:
++        return " To replace all of it, write the file with python."
++    place = os.path.realpath(target)
++    root = os.path.realpath(workdir)
++    if place.startswith(root + os.sep):
++        place = os.path.relpath(place, root)
++    how = (
++        f"run `cp {shlex.quote(kept)} {shlex.quote(place)}` in the terminal"
++        if _posix_tools_available()
++        else "copy that file over it"
++    )
++    return (
++        f" What you sent is saved in {kept}: to replace all of '{os.path.basename(target)}', {how}."
++    )
++
++
+ def _edit_file_apply_all(
+     before: str, edits: "list[tuple[str, str, bool]]", name: str
+ ) -> "tuple[str, int, str, str, int, str]":
+@@ -13775,18 +13872,7 @@ def _edit_file_apply_all(
+             )
+         start = before.find(old)
+         if start < 0:
+-            return (
+-                "",
+-                0,
+-                "",
+-                "",
+-                0,
+-                (
+-                    f"Error: edit {index}'s 'old_string' was not found in {name}. It must "
+-                    "match the file byte for byte, including indentation. Read the file and "
+-                    "copy the text to replace out of it."
+-                ),
+-            )
++            return "", 0, "", "", 0, _edit_not_found(before, edits, index, name)
+         # str.count misses overlapping candidates, e.g. two blank lines in a run of three.
+         if not replace_all and before.find(old, start + 1) >= 0:
+             return (
+@@ -13907,12 +13993,6 @@ def _edit_file_apply(
+     name = os.path.basename(target)
+     # Before the no-op check: both strings empty is how a zero-byte file is created.
+     if not edits[0][0]:
+-        if len(edits) > 1:
+-            return (
+-                "Error: an empty 'old_string' creates the file, so it cannot be "
+-                f"combined with the other {len(edits) - 1} edit(s). Create the file "
+-                "in one call, then edit it in the next."
+-            )
+         result = _edit_file_create(
+             target,
+             edits[0][1],
+@@ -13923,6 +14003,13 @@ def _edit_file_apply(
+         )
+         if result.startswith("Created "):
+             created.append(target)
++            if others := len(edits) - 1:
++                result += (
++                    f"\nThe other {others} edit(s) of this call were not made. If they are still "
++                    "needed, send them in a call of their own."
++                )
++        elif result == _edit_already_exists(name) and os.path.isfile(target):
++            result += _edit_instead_of_create(target, edits[0][1], session_id)
+         return result
+     for index, (old, new, _) in enumerate(edits, 1):
+         if not old:
+diff --git a/studio/backend/tests/test_edit_file_misses.py b/studio/backend/tests/test_edit_file_misses.py
+new file mode 100644
+index 0000000000..33f758e146
+--- /dev/null
++++ b/studio/backend/tests/test_edit_file_misses.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""An edit that fails shows the model what it needs for the next one."""
++
++import re
++import sys
++import time
++from pathlib import Path
++
++import pytest
++
++_BACKEND_ROOT = Path(__file__).resolve().parents[1]
++if str(_BACKEND_ROOT) not in sys.path:
++    sys.path.insert(0, str(_BACKEND_ROOT))
++
++from core.inference import tools
++from core.inference.nearest_text import nearest_text
++from core.inference.tools import execute_tool
++
++WORDS = '''"""Words."""
++
++
++def slugify(text: str) -> str:
++    """Lower case, one dash for every run of other characters."""
++    out = re.sub(r"[^a-z0-9]+", "-", text.lower())
++    return out.strip("-")
++
++
++def is_palindrome(text: str) -> bool:
++    """Case and everything that is not a letter or digit is ignored."""
++    kept = [c for c in text.lower() if c.isalnum()]
++    return kept == kept[::-1]
++''' + "".join(f"\n\ndef number_{n}() -> int:\n    return {n}\n" for n in range(60))
++
++
++@pytest.fixture
++def workdir(tmp_path, monkeypatch):
++    monkeypatch.setattr(tools, "_get_workdir", lambda session_id = None: str(tmp_path))
++    (tmp_path / "words.py").write_text(WORDS)
++    return tmp_path
++
++
++def _edit(
++    *edits,
++    path = "words.py",
++    session_id = "t",
++) -> str:
++    entries = [{"old_string": old, "new_string": new} for old, new in edits]
++    return execute_tool("edit_file", {"path": path, "edits": entries}, session_id = session_id)
++
++
++def test_a_miss_shows_the_nearest_text_so_the_next_edit_can_copy_it(workdir):
++    remembered = '    out = re.sub("[^a-z0-9]+", "-", text.lower())\n    return out.strip("-_")\n'
++    result = _edit((remembered, "    return text\n"))
++    assert result.startswith("Error: edit 1's 'old_string' was not found in words.py.")
++    assert "Nothing was written." in result and (workdir / "words.py").read_text() == WORDS
++    assert "Nearest to edit 1 in the file, lines 5-8:" in result
++    copied = '    out = re.sub(r"[^a-z0-9]+", "-", text.lower())\n    return out.strip("-")'
++    assert copied in result
++    assert "1 replacement" in _edit((copied, "    return text"))
++
++
++def test_a_new_file_is_kept_when_the_same_call_edits_it_too(workdir):
++    result = _edit(("", "a = 1\nb = 2\n"), ("b = 3", ""), path = "new.py")
++    assert (
++        result.startswith("Created new.py") and (workdir / "new.py").read_text() == "a = 1\nb = 2\n"
++    )
++    assert "The other 1 edit(s) of this call were not made." in result
++    # A file that is there already still stays as it is.
++    result = _edit(("", "c = 3\n"), ("b = 2", "b = 4"), path = "new.py")
++    assert "already exists" in result and (workdir / "new.py").read_text() == "a = 1\nb = 2\n"
++
++
++def test_every_edit_without_a_match_is_named_at_once(workdir):
++    result = _edit(
++        ("def slugify(text) -> str:", "x"),
++        ("    return kept == kept[::-1]", "y"),
++        ("def is_palindrome(text) -> bool:", "z"),
++    )
++    assert "edit 1's 'old_string' was not found" in result and "Not found either: edit 3." in result
++    assert "def slugify(text: str) -> str:" in result
++    assert "def is_palindrome(text: str) -> bool:" in result
++    assert "Nearest to edit 2" not in result
++
++
++def test_a_text_like_nothing_in_the_file_shows_what_the_file_holds(workdir):
++    result = _edit(("SELECT account FROM ledger WHERE owner = 7", "x"))
++    assert "Nothing in the file is like it." in result and "Nearest" not in result
++    number = WORDS.split("\n").index("def slugify(text: str) -> str:") + 1
++    assert f"\n{number}: def slugify(text: str) -> str:" in result
++    assert "    return" not in result
++
++
++def test_what_a_long_file_holds_stays_short(workdir):
++    from core.inference import tools
++
++    lines = "\n".join(f"value_{n} = {n}" for n in range(5000))
++    shown = tools._edit_outline(lines, "values.py")
++    assert shown.endswith("\n...") and len(shown) < 1800 and "5000 lines" in shown
++    assert tools._edit_outline("  a\n  b", "x.txt").startswith("Read the file and copy")
++
++
++def test_a_whole_new_version_is_kept_and_can_be_put_in_place(workdir):
++    sent = WORDS.replace("def slugify", "def slug")
++    result = _edit(("", sent))
++    assert "already exists" in result and (workdir / "words.py").read_text() == WORDS
++    command = re.search(r"`(cp [^`]+)`", result)
++    if command is None:
++        assert not tools._posix_tools_available()
++        return
++    ran = execute_tool("terminal", {"command": command.group(1)}, session_id = "t")
++    assert (workdir / "words.py").read_text() == sent, ran
++
++
++def test_the_command_names_a_file_in_a_folder_with_spaces(workdir):
++    folder = workdir / "my game"
++    folder.mkdir()
++    (folder / "words.py").write_text(WORDS)
++    result = _edit(("", WORDS + "\n# more\n"), path = "my game/words.py")
++    if tools._posix_tools_available():
++        assert "'my game/words.py'` in the terminal" in result
++
++
++def test_a_new_version_of_a_part_shows_the_part_and_no_way_to_lose_the_rest(workdir):
++    part = 'def is_palindrome(text):\n    """Ignores case."""\n    kept = [c for c in text.lower()]\n    return kept == kept[::-1]\n'
++    result = _edit(("", part))
++    assert "already exists" in result and "cp " not in result
++    assert "Nearest to what you sent in the file" in result
++    assert "def is_palindrome(text: str) -> bool:" in result
++
++
++def test_a_create_of_what_is_there_already_says_so(workdir):
++    result = _edit(("", WORDS))
++    assert "It already holds exactly what you sent." in result
++    assert not (workdir / tools._SPILL_DIR).exists()
++
++
++def test_a_project_gets_no_hidden_folder(workdir):
++    session = f"{tools._PROJECT_SESSION_PREFIX}abc"
++    result = _edit(("", WORDS + "\n# more\n"), session_id = session)
++    assert "write the file with python" in result
++    assert not (workdir / tools._SPILL_DIR).exists()
++
++
++def test_what_is_shown_stays_small(workdir):
++    long = WORDS.replace("return 41", "return 40 + 1")
++    result = _edit((long, "x"))
++    assert "return 41" in result
++    assert len(result) < 2600
++    (workdir / "one_line.js").write_text("var a=1;" * 5000)
++    result = _edit(("var a=1;" * 4000 + "var b=2;", "x"), path = "one_line.js")
++    assert len(result) < 2600
++
++
++def test_the_nearest_text_is_none_without_a_likeness():
++    assert nearest_text("alpha beta\n", "") is None
++    assert nearest_text("", "alpha") is None
++    assert nearest_text("alpha beta\n", "gamma delta") is None
++    assert nearest_text("alpha beta", "alpha beta gamma") == (1, 1, "alpha beta")
++
++
++def test_the_nearest_text_is_the_best_of_several():
++    text = "\n".join(f"value_{n} = compute(value_{n - 1}, step={n})" for n in range(1, 200))
++    near = nearest_text(text, "value_77 = compute(value_76, 77)")
++    assert near.first <= 77 <= near.last and near.last - near.first == 2
++
++
++def test_the_search_takes_no_time_on_a_large_file():
++    text = "\n".join(f"def f{n}(a, b):\n    return a + b * {n}\n" for n in range(20000))
++    started = time.perf_counter()
++    near = nearest_text(text, "def f777(a):\n    return a + b * 777")
++    assert "f777" in near.text
++    assert time.perf_counter() - started < 5
+diff --git a/studio/backend/tests/test_edit_file_tool.py b/studio/backend/tests/test_edit_file_tool.py
+index 65e3a5e926..0bb304e430 100644
+--- a/studio/backend/tests/test_edit_file_tool.py
++++ b/studio/backend/tests/test_edit_file_tool.py
+@@ -780,7 +780,7 @@ class TestBatchedEdits:
+         assert target.read_text() == "v = 2\nv = 2\nw = 2\n"
+         assert "3 replacements" in result
+ 
+-    def test_creation_cannot_be_batched_with_edits(self, workdir):
++    def test_edits_beside_a_creation_are_not_made(self, workdir):
+         """An empty old_string writes the whole file, so there is nothing to edit beside it."""
+         result = self._edits(
+             "new.py",
+@@ -789,8 +789,8 @@ class TestBatchedEdits:
+                 {"old_string": "x", "new_string": "y"},
+             ],
+         )
+-        assert result.startswith("Error:")
+-        assert not (workdir / "new.py").exists()
++        assert result.startswith("Created new.py") and "1 edit(s) of this call were not" in result
++        assert (workdir / "new.py").read_text() == "x = 1\n"
+ 
+     def test_an_empty_edits_array_says_what_to_send(self, workdir):
+         (workdir / "a.py").write_text("x = 1\n")
