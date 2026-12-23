@@ -1,0 +1,418 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 065cae8e27af..1172b588218e 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -147,10 +147,10 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
+ }
+ 
+ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_rdna(const int DKQ, const int DV, const int ncols,
+-        const bool is_rdna3_0 = false) {
++        const bool is_rdna3_0 = false, const bool is_rdna3_5 = false) {
+     // GGML_HIP_FA_WMMA_512 rows for DKQ == DV == 512, see fattn-wmma512.cuh (only reachable through that path).
+     {
+-        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(DKQ, DV, ncols, is_rdna3_0);
++        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(DKQ, DV, ncols, is_rdna3_0, is_rdna3_5);
+         if (r.nthreads != 0) {
+             return fattn_mma_config(r.nthreads, r.occupancy, r.nbatch_fa, r.nbatch_K2, r.nbatch_V2, r.nbatch_combine,
+                 r.nstages_target, r.Q_in_reg);
+@@ -290,7 +290,7 @@ static __host__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, c
+         return ggml_cuda_fattn_mma_get_config_cdna(DKQ, DV, ncols);
+     }
+     if (amd_wmma_available(cc)) {
+-        return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, GGML_CUDA_CC_IS_RDNA3_0(cc));
++        return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, GGML_CUDA_CC_IS_RDNA3_0(cc), GGML_CUDA_CC_IS_RDNA3_5(cc));
+     }
+     GGML_ASSERT(volta_mma_available(cc));
+     return ggml_cuda_fattn_mma_get_config_volta(DKQ, DV, ncols);
+@@ -308,6 +308,8 @@ static constexpr __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config(cons
+ #elif defined(AMD_WMMA_AVAILABLE)
+ #if defined(RDNA3_0)
+     return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, true);
++#elif defined(RDNA3_5)
++    return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, false, true);
+ #else
+     return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, false);
+ #endif // defined(RDNA3_0)
+@@ -1501,6 +1503,64 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         KQ_max[col] = -FLT_MAX/2.0f;
+     }
+ 
++#if defined(AMD_WMMA_AVAILABLE)
++    // Head size 512 (fattn-wmma512.cuh): one FP16 sum of the values has an error of up to 6% at 32K cells. The sum stays in FP16 for ggml_fa_wmma512_sum_cells K/V cells,
++    //     then it is added to an FP32 total. The total does not fit into registers (256 values per thread), so it lives in private memory, which is read
++    //     and written once per block of cells and not once per K/V tile. The total keeps the scale of KQ_max at its last update.
++    // Smaller head sizes keep one FP16 sum: blocks cost them up to 7% of the prompt speed at 32K cells.
++    constexpr bool vkq_blocks = DKQ == 512 && DV == 512 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
++    constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
++    float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
++    float * VKQ_T = VKQ_T_mem;
++    float   VKQ_T_KQ_max = 0.0f;
++    bool    VKQ_T_used   = false;
++    int     VKQ_cells    = 0;
++    if constexpr (vkq_blocks) {
++        __asm__ volatile("" : "+v"(VKQ_T)); // keeps the compiler from putting the total into registers, it would spill them for every K/V tile
++    }
++    // after a K/V tile that is not the last one
++    auto vkq_block_end = [&]() {
++        if constexpr (vkq_blocks) {
++            VKQ_cells += nbatch_fa;
++            if (VKQ_cells < ggml_fa_wmma512_sum_cells) {
++                return;
++            }
++            VKQ_cells = 0;
++            const float diff = VKQ_T_KQ_max - KQ_max[0];
++            const float s    = VKQ_T_used && diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
++            if (VKQ_T_used) {
++#pragma unroll
++                for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        const float2 v = __half22float2(VKQ_C[i].x[l]);
++                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                        t[0] = t[0]*s + v.x;
++                        t[1] = t[1]*s + v.y;
++                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        const float2 v = __half22float2(VKQ_C[i].x[l]);
++                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                        t[0] = v.x;
++                        t[1] = v.y;
++                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
++                    }
++                }
++            }
++            VKQ_T_KQ_max = KQ_max[0];
++            VKQ_T_used   = true;
++        }
++    };
++#else
++    auto vkq_block_end = [&]() {};
++#endif // defined(AMD_WMMA_AVAILABLE)
++
+     // Load Q data into tile_Q, either temporarily or permanently.
+     // Q in registers is faster, but register pressure is the biggest bottleneck.
+     // The loading is done with decreasing granularity for D for better memory bandwidth.
+@@ -1636,6 +1696,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0_next, k_VKQ_sup);
+             kb0 = kb0_next;
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -1656,6 +1717,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                 (Q_f2, K_h2, V_h2, mask_h, indices, rel_f, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+@@ -1685,6 +1747,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                 (Q_f2, K_h2, V_h2, mask_h, indices, rel_f, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
++            vkq_block_end();
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -1696,6 +1759,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
+     }
+ 
++#if defined(AMD_WMMA_AVAILABLE)
++    if constexpr (vkq_blocks) {
++        if (VKQ_T_used) {
++            const float diff = VKQ_T_KQ_max - KQ_max[0];
++            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
++#pragma unroll
++            for (int i = 0; i < vkq_tiles; ++i) {
++#pragma unroll
++                for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                    const float2  v = __half22float2(VKQ_C[i].x[l]);
++                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
++                    VKQ_C[i].x[l] = make_half2(t[0]*s + v.x, t[1]*s + v.y);
++                }
++            }
++        }
++    }
++#endif // defined(AMD_WMMA_AVAILABLE)
++
+     // With multi-stage loading there is no __syncthreads at the end of the iter,
+     //     there can be a race condition on shared memory access for combining/writing back results.
+     if constexpr (nstages > 1 && nwarps*cols_per_warp > nbatch_fa) {
+@@ -2201,11 +2282,11 @@ static __global__ void flash_attn_ext_f16(
+ #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
+ 
+ #if defined(AMD_WMMA_AVAILABLE)
+-#if defined(RDNA3_0) || defined(RDNA4)
++#if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
+     constexpr bool wmma512_arch = true;
+ #else
+     constexpr bool wmma512_arch = false;
+-#endif // defined(RDNA3_0) || defined(RDNA4)
++#endif // defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
+     // head 512 compiles only the 32-column GGML_HIP_FA_WMMA_512 prompt tile (fattn-wmma512.cuh)
+     if (ncols1*ncols2 < 16 || (DKQ > 256 && !ggml_fa_wmma512_device_body(DKQ, DV, ncols1*ncols2, wmma512_arch))) {
+         NO_DEVICE_CODE;
+diff --git a/ggml/src/ggml-cuda/fattn-wmma512.cuh b/ggml/src/ggml-cuda/fattn-wmma512.cuh
+index 8e63f951fc34..b564ee2fe833 100644
+--- a/ggml/src/ggml-cuda/fattn-wmma512.cuh
++++ b/ggml/src/ggml-cuda/fattn-wmma512.cuh
+@@ -1,13 +1,14 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ #pragma once
+ 
+-// HIP RDNA3_0 (gfx1100-1103) and RDNA4 (gfx1200/1201): WMMA flash attention for the DKQ == DV == 512 prompt
++// HIP RDNA3 (gfx1100-1103, gfx1150-1153) and RDNA4 (gfx1200/1201): WMMA flash attention for the DKQ == DV == 512 prompt
+ // tiles (Gemma 4 global-attention layers). GGML_HIP_FA_WMMA_512: unset = off, "1" = on for
+-// RDNA3_0 (gfx1100-1103) and RDNA4, any other value = off; when off, the tile kernel keeps head 512 exactly as before (the kernel
++// RDNA3 and RDNA4, any other value = off; when off, the tile kernel keeps head 512 exactly as before (the kernel
+ // guard and the config rows below are only reachable through this path).
+ //
+ // Scope, so decode stays bit-identical: prompt ubatches only (n_q > 8; Studio's MTP verify is 3 tokens and
+-// stays on the tile kernel like n_q = 1 decode), F16 K/V, the GQA-packed launch (ncols2 >= 2), which on AMD
++// stays on the tile kernel like n_q = 1 decode), at least 8 query heads per K/V head (Gemma 4 26B and 12B; with fewer the block
++// sum below makes it slower than the tile kernel on gfx1151: 0.85x to 0.96x with 4), the GQA-packed launch, which on AMD
+ // always lands on the 32-column tile for heads > 256 (ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1).
+ //
+ // The config rows are the ones llama-cpp-rdna-boosts ships (MIT License, Copyright (c) 2026 stew675;
+@@ -22,6 +23,9 @@
+ #define GGML_FA_WMMA512_HD
+ #endif
+ 
++// K/V cells per FP16 block of the value sum. Error of the output against fp64 at 32K cells: one FP16 sum 6%, blocks of 1024 cells 0.2%, 512 0.1%.
++static constexpr int ggml_fa_wmma512_sum_cells = 512;
++
+ struct ggml_fa_wmma512_row {
+     int  nthreads; // 0: no override, the generic RDNA table applies
+     int  occupancy;
+@@ -36,10 +40,13 @@ struct ggml_fa_wmma512_row {
+ // The only head-512 tile the AMD prompt path reaches is ncols = 32; the RDNA3_0 16/64 rows are kept consistent
+ // with it so a future ncols1 change cannot fall back to the spilling generic row.
+ static constexpr GGML_FA_WMMA512_HD ggml_fa_wmma512_row ggml_fa_wmma512_get_row(
+-        const int DKQ, const int DV, const int ncols, const bool is_rdna3_0) {
++        const int DKQ, const int DV, const int ncols, const bool is_rdna3_0, const bool is_rdna3_5 = false) {
+     if (DKQ != 512 || DV != 512) {
+         return ggml_fa_wmma512_row{0, 0, 0, 0, 0, 0, 0, false};
+     }
++    if (is_rdna3_5) {
++        return ncols == 32 ? ggml_fa_wmma512_row{128, 1, 32, 64, 32, 64, 1, false} : ggml_fa_wmma512_row{0, 0, 0, 0, 0, 0, 0, false};
++    }
+     if (is_rdna3_0) {
+         if (ncols == 16) {
+             return ggml_fa_wmma512_row{128, 1, 64, 64, 64, 64, 1, false};
+@@ -63,11 +70,10 @@ static constexpr GGML_FA_WMMA512_HD bool ggml_fa_wmma512_device_body(
+ 
+ // Host side: the dispatch predicate. Pure, so the CPU test can enumerate it.
+ static constexpr GGML_FA_WMMA512_HD bool ggml_fa_wmma512_dispatch(
+-        const bool enabled, const bool amd_wmma, const bool is_rdna3_0, const bool is_rdna4,
+-        const long long DKQ, const long long DV, const long long n_q, const bool gqa_opt_applies, const int ncols2,
+-        const bool kv_f16) {
+-    return enabled && amd_wmma && (is_rdna3_0 || is_rdna4) && DKQ == 512 && DV == 512 &&
+-        gqa_opt_applies && ncols2 >= 2 && n_q > 8 && n_q*ncols2 > 16 && kv_f16;
++        const bool enabled, const bool is_rdna3, const bool is_rdna4,
++        const long long DKQ, const long long DV, const long long n_q, const bool gqa_opt_applies, const int ncols2) {
++    return enabled && (is_rdna3 || is_rdna4) && DKQ == 512 && DV == 512 &&
++        gqa_opt_applies && ncols2 >= 8 && n_q > 8;
+ }
+ 
+ // Shared memory of one block, the same formula as ggml_cuda_flash_attn_ext_mma_f16_case (nstages == 1, no swizzle
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f276cac55723..e99510d19051 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1682,7 +1682,7 @@ enum best_fattn_kernel {
+ };
+ 
+ // GGML_HIP_FA_WMMA_512: HIP head-512 prompt tiles on the WMMA kernel (fattn-wmma512.cuh).
+-// Off by default (tile kernel). "1": on for all of RDNA3_0 (gfx1100-1103) and RDNA4.
++// Off by default (tile kernel). "1": on for RDNA3 and RDNA4.
+ // The variable is read once per process.
+ static bool ggml_cuda_fattn_wmma512_enabled() {
+     static const int mode = [] {
+@@ -1692,7 +1692,7 @@ static bool ggml_cuda_fattn_wmma512_enabled() {
+         }
+         const bool on = strcmp(env, "1") == 0;
+         if (on) {
+-            GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, F16 K/V) uses WMMA on RDNA3_0/RDNA4\n", __func__);
++            GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, 8+ query heads per K/V head) uses WMMA on RDNA3/RDNA4\n", __func__);
+         }
+         return on ? 1 : 0;
+     }();
+@@ -2103,11 +2103,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
+-    // Head 512 prompt tiles on WMMA (fattn-wmma512.cuh): off by default, GGML_HIP_FA_WMMA_512=1 turns it on for RDNA3_0 and RDNA4.
++    // Head 512 prompt tiles on WMMA (fattn-wmma512.cuh): off by default, GGML_HIP_FA_WMMA_512=1 turns it on for RDNA3 and RDNA4.
+     // Decode and MTP verify (n_q <= 8) keep the tile kernel, so their logits are unchanged.
+-    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), amd_wmma_available(cc), GGML_CUDA_CC_IS_RDNA3_0(cc),
+-            GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2,
+-            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)) {
++    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), GGML_CUDA_CC_IS_RDNA3(cc),
++            GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2)) {
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
+index 6d285a67b02b..71f29b3c6538 100644
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -1564,8 +1564,9 @@ namespace ggml_cuda_mma {
+         halfx16_t       * xD = (halfx16_t       *) D.x;
+         const halfx16_t * xA = (const halfx16_t *) A.x;
+         const halfx16_t * xB = (const halfx16_t *) B.x;
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
+-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
++        // each instruction writes one half of every register: the destination must be the register of the accumulator
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
++        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
+ #else
+         GGML_UNUSED_VARS(D, A, B);
+         NO_DEVICE_CODE;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 392aa00ee203..f370a033ec61 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -195,6 +195,9 @@ set(LLAMA_CONTEXT_TEST_SRC
+ )
+ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
++llama_build_and_test(test-fa-wmma512.cpp LABEL behavior)
++target_include_directories(test-fa-wmma512 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
++
+ llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
+ 
+ llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index f2cc700d8fb0..fe034b83e478 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -2988,6 +2988,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+             GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false));
+     }
++    // the same kernel with F16 and Q8_0 K/V, 4 (stays on the tile kernel), 8 and 16 query heads per K/V head, 9 = its first width,
++    // 75 = a partial tile; its value sum has blocks of 512 cells: none, one that ends with the cells, and several
++    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int kv : {256, 512, 544, 2048}) {
++            for (int nb : {9, 75, 512}) {
++                for (int gqa : {4, 8, 16}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
++                        type_KV, type_KV, {0, 2, 1, 3}, true, false));
++                }
++            }
++        }
++    }
+ 
+     // sparse mask with large batch size
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+diff --git a/tests/test-fa-wmma512.cpp b/tests/test-fa-wmma512.cpp
+index bb930798db4e..83c3d63a6745 100644
+--- a/tests/test-fa-wmma512.cpp
++++ b/tests/test-fa-wmma512.cpp
+@@ -38,21 +38,24 @@ int main() {
+ 
+     // 1. Off (the default): never true, so the kernel choice is the stock one for every shape and arch.
+     for (const long long D : heads) for (const long long n_q : n_qs) for (const int ncols2 : ncols2s)
+-    for (int a = 0; a < 16; ++a) {
+-        const bool amd = a & 1, r30 = a & 2, r4 = a & 4, f16 = a & 8;
+-        CHECK(!ggml_fa_wmma512_dispatch(false, amd, r30, r4, D, D, n_q, true, ncols2, f16),
++    for (int a = 0; a < 4; ++a) {
++        const bool r3 = a & 1, r4 = a & 2;
++        CHECK(!ggml_fa_wmma512_dispatch(false, r3, r4, D, D, n_q, true, ncols2),
+               "off but true: D=%lld n_q=%lld ncols2=%d", D, n_q, ncols2);
+     }
+ 
+-    // 2. On: exactly head 512 prompt tiles (n_q > 8) on RDNA3_0 / RDNA4 with F16 K/V and the GQA launch.
++    // 2. On: exactly head 512 prompt tiles (n_q > 8) on RDNA3 / RDNA4 with the GQA launch and 8+ query heads per K/V head.
+     int n_on = 0;
+     for (const long long D : heads) for (const long long n_q : n_qs) for (const int ncols2 : ncols2s)
+-    for (int a = 0; a < 32; ++a) {
+-        const bool amd = a & 1, r30 = a & 2, r4 = a & 4, f16 = a & 8, gqa = a & 16;
+-        const bool got  = ggml_fa_wmma512_dispatch(true, amd, r30, r4, D, D, n_q, gqa, ncols2, f16);
+-        const bool want = amd && (r30 || r4) && D == 512 && n_q > 8 && f16 && gqa && ncols2 >= 2;
+-        CHECK(got == want, "on: D=%lld n_q=%lld ncols2=%d amd=%d r30=%d r4=%d f16=%d gqa=%d got %d", D, n_q, ncols2,
+-              amd, r30, r4, f16, gqa, got);
++    for (int a = 0; a < 16; ++a) {
++        const bool r30 = a & 1, r35 = a & 2, r4 = a & 4, gqa = a & 8;
++        if (r30 + r35 + r4 > 1) {
++            continue; // one architecture at a time
++        }
++        const bool got  = ggml_fa_wmma512_dispatch(true, r30 || r35, r4, D, D, n_q, gqa, ncols2);
++        const bool want = (r30 || r35 || r4) && D == 512 && n_q > 8 && gqa && ncols2 >= 8;
++        CHECK(got == want, "on: D=%lld n_q=%lld ncols2=%d r30=%d r35=%d r4=%d gqa=%d got %d", D, n_q, ncols2,
++              r30, r35, r4, gqa, got);
+         n_on += got;
+         if (got) {
+             // decode (1) and MTP verify (2..4, Studio sends 3) never change kernel
+@@ -61,42 +64,50 @@ int main() {
+             const int ncols = amd_ncols(n_q, ncols2);
+             CHECK(ncols == 32, "n_q=%lld ncols2=%d reaches ncols %d", n_q, ncols2, ncols);
+             CHECK(ggml_fa_wmma512_device_body(512, 512, ncols, true), "no device body for ncols %d", ncols);
+-            CHECK(ggml_fa_wmma512_get_row(512, 512, ncols, r30).nthreads != 0, "no row for ncols %d r30=%d", ncols, r30);
++            CHECK(ggml_fa_wmma512_get_row(512, 512, ncols, r30, r35).nthreads != 0, "no row for ncols %d r30=%d r35=%d", ncols, r30, r35);
+         }
+     }
+     CHECK(n_on > 0, "never on");
+     // DKQ != DV (DeepSeek 576/512) is never switched
+-    CHECK(!ggml_fa_wmma512_dispatch(true, true, true, true, 576, 512, 512, true, 8, true), "576/512 switched");
+-    CHECK(!ggml_fa_wmma512_dispatch(true, true, true, true, 512, 256, 512, true, 8, true), "512/256 switched");
++    CHECK(!ggml_fa_wmma512_dispatch(true, true, true, 576, 512, 512, true, 8), "576/512 switched");
++    CHECK(!ggml_fa_wmma512_dispatch(true, true, true, 512, 256, 512, true, 8), "512/256 switched");
+ 
+     // 3. Rows: only DKQ == DV == 512 is overridden; every other head keeps the generic RDNA table.
+-    for (const long long D : heads) for (const int ncols : {8, 16, 32, 64}) for (const bool r30 : {false, true}) {
+-        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row((int) D, (int) D, ncols, r30);
++    for (const long long D : heads) for (const int ncols : {8, 16, 32, 64}) for (const int arch : {0, 1, 2}) {
++        const bool r30 = arch == 1, r35 = arch == 2;
++        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row((int) D, (int) D, ncols, r30, r35);
+         if (D != 512) {
+             CHECK(r.nthreads == 0, "D=%lld ncols=%d overridden", D, ncols);
+         } else if (r.nthreads != 0) {
+-            CHECK(row_valid(r, 512, 512), "invalid row ncols=%d r30=%d", ncols, r30);
++            CHECK(row_valid(r, 512, 512), "invalid row ncols=%d r30=%d r35=%d", ncols, r30, r35);
+         }
+     }
+     CHECK(ggml_fa_wmma512_get_row(576, 512, 32, true).nthreads == 0, "576/512 overridden");
+ 
+-    // 4. RDNA3_0 keeps Q in shared memory (the spill fix), RDNA4 keeps Q in registers.
++    // whole blocks of the value sum: every row must reach the block size exactly
++    for (const int arch : {0, 1, 2}) {
++        CHECK(ggml_fa_wmma512_sum_cells % ggml_fa_wmma512_get_row(512, 512, 32, arch == 1, arch == 2).nbatch_fa == 0, "sum block, arch %d", arch);
++    }
++
++    // 4. RDNA3 keeps Q in shared memory (the spill fix), RDNA4 keeps Q in registers.
+     CHECK(!ggml_fa_wmma512_get_row(512, 512, 32, true).Q_in_reg, "RDNA3_0 row keeps Q in registers");
++    CHECK(!ggml_fa_wmma512_get_row(512, 512, 32, false, true).Q_in_reg, "RDNA3_5 row keeps Q in registers");
+     CHECK(ggml_fa_wmma512_get_row(512, 512, 32, false).Q_in_reg, "RDNA4 row streams Q");
+ 
+     // 5. Shared memory of the launched tiles fits one workgroup's 64 KiB LDS.
+-    for (const bool r30 : {false, true}) for (const int ncols2 : {2, 4, 8}) {
+-        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(512, 512, 32, r30);
++    for (const int arch : {0, 1, 2}) for (const int ncols2 : {2, 4, 8}) {
++        const bool r30 = arch == 1, r35 = arch == 2;
++        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(512, 512, 32, r30, r35);
+         const long long b = ggml_fa_wmma512_lds_bytes(r, 32/ncols2, ncols2, 512, 16);
+         printf("row %-6s ncols1=%2d ncols2=%d: nthreads %d occ %d fa %d K2 %d V2 %d comb %d Q_in_reg %d -> LDS %lld B\n",
+-               r30 ? "RDNA30" : "RDNA4", 32/ncols2, ncols2, r.nthreads, r.occupancy, r.nbatch_fa, r.nbatch_K2, r.nbatch_V2,
++               r30 ? "RDNA30" : r35 ? "RDNA35" : "RDNA4", 32/ncols2, ncols2, r.nthreads, r.occupancy, r.nbatch_fa, r.nbatch_K2, r.nbatch_V2,
+                r.nbatch_combine, (int) r.Q_in_reg, b);
+-        CHECK(b <= 65536, "LDS %lld > 64 KiB (r30=%d ncols2=%d)", b, r30, ncols2);
++        CHECK(b <= 65536, "LDS %lld > 64 KiB (r30=%d r35=%d ncols2=%d)", b, r30, r35, ncols2);
+         // occupancy target is reachable on one 128 KiB WGP (two workgroups of the RDNA4 row)
+         CHECK(b * r.occupancy <= 131072, "occupancy %d needs %lld B", r.occupancy, b * r.occupancy);
+     }
+ 
+-    // 6. Device bodies: nothing above head 256 compiles except the 512 x 32-column tile, and only on RDNA3_0 / RDNA4.
++    // 6. Device bodies: nothing above head 256 compiles except the 512 x 32-column tile, and only on RDNA3 / RDNA4.
+     for (const long long D : heads) for (const int ncols : {16, 32, 64}) {
+         CHECK(!ggml_fa_wmma512_device_body((int) D, (int) D, ncols, false), "body without arch D=%lld", D);
+         CHECK(ggml_fa_wmma512_device_body((int) D, (int) D, ncols, true) == (D == 512 && ncols == 32),
