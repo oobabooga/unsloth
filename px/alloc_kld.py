@@ -4,6 +4,7 @@
 libggml-base is rebuilt from its published source, without the patch (base, base2) and with it (fix). pkg = the package as it is.
 Both rebuilt libraries print a line when the allocator plans again (REPLAN); the fixed one also when its new check asks for it (LAYOUT).
 Rule, written before the run. PASS needs all of:
+ 0 test-alloc on the same libraries: stops with base, passes with fix, and the new check fires (else the counters prove nothing: VOID);
  1 pkg, base and base2 give the same logit files (else the rebuild or the card is not deterministic: VOID);
  2 fix gives the same logit files as base on Qwen3.5-4B and Gemma-4-E4B. If not, LAYOUT must have fired there: then the fault is real on that model;
  3 llama-bench: fix not slower than base by more than max(1%, base against base2), step 512 and step 16, prompts and writing;
@@ -52,6 +53,13 @@ for n in ("base", "base2", "fix"):
     sh("ninja -C %s/b ggml-base" % T); lib = os.path.realpath(glob.glob(T + "/b/**/libggml-base.so", recursive=True)[0]); d = BIN[n] = "%s/arm_%s" % (T, n); sh("rm -rf %s && cp -al %s %s && rm %s/%s && cp %s %s/%s" % (d, APP, d, d, REAL, lib, d, REAL))
 marks = {n: [open(d + "/" + REAL, "rb").read().count(m) for m in (b"R233_REPLAN", b"R233_LAYOUT")] for n, d in BIN.items()}; log("marks", marks)
 if marks != {"pkg": [0, 0], "base": [1, 0], "base2": [1, 0], "fix": [1, 1]}: stop("libraries " + str(marks))
+# positive control: the allocator test, linked to each arm's own library, must stop on base and pass with the fix, and the new check must fire in it
+sh("cd %s/src && patch -p1 -F3 < %s" % (T, find("pub_alloc_tests.patch"))); d = BIN["fix"]
+sh("g++ -std=c++17 -O1 -I{0}/include -I{0}/ggml/include -I{0}/ggml/src -I{0}/src {0}/tests/test-alloc.cpp -o {1}/test-alloc {2}/libggml-base.so.1 {2}/libggml.so.1 -Wl,--allow-shlib-undefined".format(T + "/src", T, d))
+OUT["control"] = {}
+for n in ("base", "fix"): rc, o, e = sh([T + "/test-alloc"], {"LD_LIBRARY_PATH": ":".join([BIN[n]] + CU)}, 600, False); OUT["control"][n] = [rc, (o + e).count("R233_REPLAN"), (o + e).count("R233_LAYOUT")] + re.findall(r".*GGML_ASSERT.*", e)[-1:]
+log("CONTROL", OUT["control"]); save()
+if not (OUT["control"]["base"][0] != 0 and OUT["control"]["fix"][0] == 0 and OUT["control"]["fix"][2] > 0): stop("control " + str(OUT["control"]))
 def env(n): return {"LD_LIBRARY_PATH": ":".join([BIN[n]] + CU + [os.environ.get("LD_LIBRARY_PATH", "")]), "CUDA_VISIBLE_DEVICES": "0"} if CU else {"LD_LIBRARY_PATH": ":".join([BIN[n], os.environ.get("LD_LIBRARY_PATH", "")])}
 H = "https://huggingface.co/"
 Q = get(H + "unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf", T + "/q.gguf", "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4")
