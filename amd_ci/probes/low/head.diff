@@ -1,0 +1,513 @@
+diff --git a/studio/backend/core/inference/sd_cpp_args.py b/studio/backend/core/inference/sd_cpp_args.py
+index 38f4c4ac509..09947b562bb 100644
+--- a/studio/backend/core/inference/sd_cpp_args.py
++++ b/studio/backend/core/inference/sd_cpp_args.py
+@@ -814,15 +814,31 @@ def _cpu_mmap_repack_in_help(binary: str, size: int, mtime_ns: int) -> bool:
+     return text is not None and CPU_MMAP_REPACK_HELP in text
+ 
+ 
++def gpu_offload_maps_weights(binary: Optional[str], *, to_install: bool = False) -> bool:
++    """True when an offloaded GPU render on ``binary`` can keep its weights as file pages the system may drop
++    (--mmap), for a host whose free RAM cannot hold them. Not on macOS (``mac_mmap_flags`` decides there) and not under
++    ``UNSLOTH_DIFFUSION_SD_CPP_MMAP`` = 0. ``to_install``: with no binary yet, answer for the build Studio installs."""
++    import sys
++
++    if sys.platform == "darwin":
++        return False
++    if os.environ.get(SD_CPP_MMAP_ENV, "").strip().lower() in ("0", "false", "no", "off"):
++        return False
++    return (to_install and not binary) or sd_cpp_supports_flag(binary, "--mmap")
++
++
+ def mmap_flags(
+     binary: Optional[str],
+     extra_args: Optional[Sequence[str]] = None,
+     backend_args: Optional[Sequence[str]] = None,
+ ) -> list[str]:
+     """``--mmap`` on macOS Metal-mmap builds and on CPU renders whose --mmap still repacks CPU weights (keeps
+-    unrepacked weights file-backed: ~4.6 GB vs 13.3 GB anonymous, pixel-identical). GPU renders are left alone."""
++    unrepacked weights file-backed: ~4.6 GB vs 13.3 GB anonymous, pixel-identical). GPU renders are left alone: a load
++    short of RAM already carries the flag in ``backend_args``."""
+     import sys
+ 
++    if "--mmap" in (backend_args or ()):
++        return []
+     if sys.platform == "darwin":
+         return mac_mmap_flags(binary, extra_args)
+     if "--mmap" in (extra_args or ()):
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 07f889a76a2..d1756df3077 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -3405,6 +3405,25 @@ def _offload_host_spare_mib(files: Any) -> Optional[int]:
+         return None
+ 
+ 
++def _with_mmap_when_ram_short(
++    offload: Any, files: Any, binary: Optional[str], device: Optional[str]
++) -> tuple[str, ...]:
++    """``offload`` plus --mmap when free RAM cannot hold the offloaded weights and the host reserve: they then stay
++    file pages the system can drop, where a plain offload is killed. Read once the old model is gone; unread RAM and a
++    host with room keep the flags."""
++    flags = tuple(offload or ())
++    if device == "cpu" or "--offload-to-cpu" not in flags or "--mmap" in flags:
++        return flags
++    spare = _offload_host_spare_mib(files)
++    if spare is None or spare >= 0 or not sd_cpp_args_mod.gpu_offload_maps_weights(binary):
++        return flags
++    logger.info(
++        "sd_cpp.placement: free RAM is %s MiB short of the offloaded weights; mapping them from disk (--mmap)",
++        -spare,
++    )
++    return flags + ("--mmap",)
++
++
+ def _cpu_vae_tile_size(
+     files: Any,
+     binary: Optional[str],
+@@ -3523,8 +3542,9 @@ def _cpu_backend_offload(
+     family: Optional[str] = None,
+ ) -> list[str]:
+     """``flags`` without the device pin, for a restart onto the CPU backend. A GPU VAE's tile was sized from the
+-    card's free VRAM, so the decode there gets the CPU VAE flags and RAM-sized tile it had before that gate."""
+-    flags = without_device_backend_flags(flags)
++    card's free VRAM, so the decode there gets the CPU VAE flags and RAM-sized tile it had before that gate. A GPU
++    load's --mmap goes too: on the CPU ``mmap_flags`` decides by build."""
++    flags = [f for f in without_device_backend_flags(flags) if f != "--mmap"]
+     if "--offload-to-cpu" not in flags or "--vae-on-cpu" in flags or "--vae-tile-size" not in flags:
+         return flags
+     out: list[str] = []
+@@ -4603,6 +4623,7 @@ class SdCppDiffusionBackend:
+                     assert server is not None
+                     # Clear started, not server (None on fallback); a started server stays published until _state takes it, or installs overwrite the live binary.
+                     started_ok = False
++                    offload = _with_mmap_when_ram_short(offload, files, server_binary, device)
+                     try:
+                         server_offload = _offload_with_device_pin_impl(
+                             offload, server_binary, _pin_ordinal(), *_split_arg()
+@@ -4683,6 +4704,9 @@ class SdCppDiffusionBackend:
+                     )
+                 if mode == "oneshot":
+                     _refuse_off_torch_build_mismatch(off_torch, getattr(engine, "binary", None))
++                    offload = _with_mmap_when_ram_short(
++                        offload, files, getattr(engine, "binary", None), device
++                    )
+                 committed_offload_flags = tuple(
+                     _offload_with_device_pin_impl(
+                         offload,
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index c62c022e2a3..718e87582c2 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -1764,7 +1764,7 @@ def h3_gguf_host_shortfall(
+         from . import video_minimax_h3 as h3
+         from .diffusion_engine_router import _install_accelerator_for
+         from .gpu_residency import _cached_pick
+-        from .sd_cpp_args import forces_cpu_backend, offload_flags
++        from .sd_cpp_args import forces_cpu_backend, gpu_offload_maps_weights, offload_flags
+         from .sd_cpp_backend import (
+             h3_gpu_build_expected,
+             h3_install_accelerator,
+@@ -1836,6 +1836,8 @@ def h3_gguf_host_shortfall(
+                 accelerator = "cuda" if target.backend == "cuda" else "vulkan",
+                 pinned_free_bytes = None if target.backend == "cuda" else 1 << 62,
+                 pageable_offload = target.backend != "cuda",
++                mappable = target.backend == "cuda"
++                and gpu_offload_maps_weights(binary, to_install = True),
+                 memory_mode = mode,
+                 dit_bytes = dit,
+                 te_bytes = te_bytes,
+@@ -3478,8 +3480,10 @@ def _h3_launch_flags(
+     if fit.note:
+         logger.info("video.h3_native_memory_fit (launch): %s", fit.note)
+     if mode != "auto":
+-        # The placement is the mode's; only a UMA device's --max-vram reserve is applied.
++        # The placement is the mode's; only a UMA device's --max-vram reserve and --mmap are applied.
+         out = h3_native_with_max_vram(render_flags, fit.max_vram)
++        if "--mmap" in fit.flags and "--mmap" not in out:
++            out.append("--mmap")
+     else:
+         flags = tuple(fit.flags)
+         split = getattr(inputs, "split", None)
+@@ -10754,6 +10758,8 @@ class VideoBackend:
+                 uma = check_gtt
+                 and sd_cpp_vulkan_device_is_uma(binary, native_device_name, probe = False) is True,
+                 pageable_offload = check_gtt and vulkan_pageable_offload(binary),
++                mappable = fit_accelerator == "cuda"
++                and sd_cpp_args_mod.gpu_offload_maps_weights(binary),
+                 split = h3_split,
+             )
+             # The smallest clip's estimate: a load is refused only when even that is not expected to fit.
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index 0c333e21e6a..3bf88c00b42 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -379,14 +379,33 @@ def h3_gguf_host_room_bytes() -> Optional[int]:
+     return int(ram) + int(swap) + int(held)
+ 
+ 
+-def h3_gguf_host_advice(room_bytes: Optional[int]) -> str:
+-    """The GGUF hint for a Diffusers host-RAM refusal: the bare GGUF repo's default pair when it fits, else the Q2_K
+-    pair Auto never picks (named as a manual pick), else that no GGUF pair fits."""
++def _h3_gguf_maps_from_disk() -> bool:
++    """Whether the GGUF engine of this host's NVIDIA card may leave weights on disk that RAM cannot hold."""
++    try:
++        import torch
++
++        from .sd_cpp_args import gpu_offload_maps_weights
++        from .sd_cpp_engine import find_sd_cpp_binary
++
++        if not (torch.version.cuda and torch.cuda.is_available()):
++            return False
++        return gpu_offload_maps_weights(find_sd_cpp_binary(), to_install = True)
++    except Exception:  # noqa: BLE001 - unsure keeps the RAM-only advice
++        return False
++
++
++def h3_gguf_host_advice(room_bytes: Optional[int], maps_from_disk: Optional[bool] = None) -> str:
++    """The GGUF hint for a Diffusers host-RAM refusal: the bare GGUF repo's default pair when it fits or can be read
++    from disk, else the Q2_K pair Auto never picks (named as a manual pick), else that no GGUF pair fits."""
+     vae_overhead = H3_NATIVE_VAE_PAIR_BYTES + H3_NATIVE_HOST_OVERHEAD_BYTES
+     auto_need = sum(H3_NATIVE_AUTO_PAIR_BYTES) + vae_overhead
+     q2_need = sum(H3_NATIVE_Q2_PAIR_BYTES) + vae_overhead
+     if room_bytes is None or auto_need <= room_bytes:
+         return " Load the GGUF artifact instead."
++    if room_bytes >= H3_NATIVE_HOST_OVERHEAD_BYTES and (
++        _h3_gguf_maps_from_disk() if maps_from_disk is None else maps_from_disk
++    ):
++        return " Load the GGUF artifact instead: it reads the weights that RAM cannot hold from disk as needed."
+     if q2_need <= room_bytes:
+         return (
+             f" The GGUF artifact's default quant (UD-Q3_K_XL) needs about {_gib(auto_need)} of system RAM, so it does"
+@@ -2325,6 +2344,7 @@ def h3_native_memory_fit(
+     device_spill_bytes: int = 0,
+     reserve_pinned: bool = False,
+     pageable_offload: bool = False,
++    mappable: bool = False,
+     env: Optional[dict] = None,
+ ) -> H3NativeFit:
+     """Fit offloaded sd-cli flags to the host: pinned weights must fit RAM alone (swap covers only CPU-run modules)
+@@ -2334,7 +2354,8 @@ def h3_native_memory_fit(
+     build that keeps Vulkan-offloaded weights in pageable RAM, ``vulkan_pageable_offload``) charges GTT only for what
+     the GPU holds at once: on a UMA device the one module running (the denoiser with its activations, else the text
+     encoder or VAE when they run on the GPU), on a discrete card only the activation spill; the weights then count against RAM plus swap
+-    and no reserve is taken. ``auto`` may move the text encoder to the CPU; else refuse."""
++    and no reserve is taken. ``auto`` may move the text encoder to the CPU; else refuse. ``mappable`` (a CUDA build
++    with --mmap): weights that RAM cannot hold stay file pages the system can drop, instead of a refusal."""
+     flags = tuple(flags)
+     if not h3_native_fit_check_enabled(env):
+         return H3NativeFit(flags)
+@@ -2406,6 +2427,18 @@ def h3_native_memory_fit(
+     if ok(te_given):
+         return admit(flags, te_given)
+     ram = _gib(int(host_ram_bytes)) if host_ram_bytes is not None else "unknown"
++
++    def from_disk() -> Optional[H3NativeFit]:
++        # Only what the CPU runs still needs RAM of its own: its weights are repacked, so sd.cpp loads them.
++        loaded = (te_bytes if te_given else 0) + (vae_bytes if vae_on_cpu else 0)
++        if not mappable or vulkan_gtt or loaded + overhead > (host_ram_bytes or 0):
++            return None
++        note = (
++            f"weights read from disk as needed (--mmap): they take {_gib(total)} and {ram} of RAM is available, "
++            f"so steps depend on the disk's speed"
++        )
++        return H3NativeFit(flags if "--mmap" in flags else flags + ("--mmap",), note = note)
++
+     limit = _gib(int(pinned_free_bytes)) if vulkan_gtt else None
+     if (
+         pinned_used_unknown
+@@ -2448,12 +2481,20 @@ def h3_native_memory_fit(
+             )
+         if mode == "auto":
+             return admit(flags + ("--clip-on-cpu",), True, note)
+-        return H3NativeFit(flags, refusal = refusal)
++        return from_disk() or H3NativeFit(flags, refusal = refusal)
++    mapped_fit = from_disk()
++    if mapped_fit is not None:
++        return mapped_fit
+     q2_dit, q2_te = H3_NATIVE_Q2_PAIR_BYTES
+     q2_pinned = mapped_for(q2_dit, True)
+     gpu_copy = pinned(True) if pageable else spill
+     q2_total = (q2_pinned if pageable else spill) + q2_dit + q2_te + vae_bytes + overhead
+     problem = host_problem(True)
++    from_disk_hint = (
++        " Or set Memory mode to Auto, which reads the weights from disk as needed."
++        if te_given and mappable and not vulkan_gtt and overhead <= (host_ram_bytes or 0)
++        else ""
++    )
+     if problem == "total":
+         smaller = (
+             f" The Q2_K denoiser (with its Q2_K_M encoder) needs about {_gib(q2_total)}; Auto never picks it, as its"
+@@ -2466,7 +2507,7 @@ def h3_native_memory_fit(
+             refusal = (
+                 f"MiniMax-H3 GGUF keeps its denoiser, text encoder and VAEs in system RAM while it renders: about "
+                 f"{_gib(total + gpu_copy + overhead)} for this quant, and {ram} of RAM plus {_gib(swap)} of swap is "
+-                f"available. Close other applications or load a smaller quant.{smaller}{activations}"
++                f"available. Close other applications or load a smaller quant.{from_disk_hint}{smaller}{activations}"
+             ),
+         )
+     if problem == "pinned":
+@@ -2480,7 +2521,7 @@ def h3_native_memory_fit(
+             refusal = (
+                 f"MiniMax-H3 GGUF locks the {mapped} of its GPU-run parts in system RAM, which cannot be swapped: "
+                 f"about {_gib(pinned(True) + overhead)} even with the text encoder on the CPU, and {ram} of RAM "
+-                f"is available. Close other applications or load a smaller quant.{smaller}{activations}"
++                f"is available. Close other applications or load a smaller quant.{from_disk_hint}{smaller}{activations}"
+             ),
+         )
+     smaller = (
+@@ -2516,6 +2557,8 @@ class H3NativeFitInputs:
+     uma: bool = False
+     # The build keeps Vulkan-offloaded weights in pageable RAM (sd_cpp_args.vulkan_pageable_offload).
+     pageable_offload: bool = False
++    # The build can leave offloaded weights as file pages (sd_cpp_args.gpu_offload_maps_weights).
++    mappable: bool = False
+     split: Any = field(default = None, compare = False, hash = False)
+ 
+ 
+@@ -2585,6 +2628,7 @@ def h3_native_live_fit(
+         device_spill_bytes = spill,
+         reserve_pinned = inputs.check_gtt and inputs.uma,
+         pageable_offload = inputs.check_gtt and inputs.pageable_offload,
++        mappable = inputs.mappable,
+     )
+ 
+ 
+diff --git a/studio/backend/tests/test_h3_gguf_host_check_before_download.py b/studio/backend/tests/test_h3_gguf_host_check_before_download.py
+index a9ce8ae835e..7b6dffe707f 100644
+--- a/studio/backend/tests/test_h3_gguf_host_check_before_download.py
++++ b/studio/backend/tests/test_h3_gguf_host_check_before_download.py
+@@ -14,6 +14,7 @@ import core.inference.video as v
+ import utils.hardware as hardware
+ from core.inference import gpu_arbiter, gpu_residency, sd_cpp_backend, sd_cpp_engine
+ from core.inference import video_minimax_h3 as h3
++from core.inference.sd_cpp_args import SD_CPP_MMAP_ENV
+ from .test_video_backend import _plan_api, _PlanSibling
+ from .test_video_routes import (  # noqa: F401 -- fixtures
+     _healthy_diffusers,
+@@ -41,6 +42,8 @@ FILES = {
+ def host(monkeypatch):
+     """An 8 GB NVIDIA card in a 32 GB PC with nothing loaded; keyword arguments change it."""
+     monkeypatch.delenv(h3.H3_NATIVE_FIT_ENV, raising = False)
++    # The rule of a build that cannot leave weights on disk; the last test has one that can.
++    monkeypatch.setenv(SD_CPP_MMAP_ENV, "0")
+     _plan_api(monkeypatch, {REPO: [_PlanSibling(n, s) for n, s in FILES.items()]})
+     monkeypatch.setattr(gpu_residency, "_cached_pick", lambda repo, name: None)
+     monkeypatch.setattr(sd_cpp_backend, "preferred_accelerator", lambda a, card = None: a)
+@@ -227,3 +230,16 @@ def test_the_load_route_refuses_before_the_eviction(host, client, monkeypatch):
+     accepted = client.post("/api/inference/video/load", json = {**body, "gguf_filename": Q2})
+     assert accepted.status_code == 200, accepted.text
+     assert backend.last_load_kwargs["gguf_filename"] == Q2
++
++
++def test_a_build_that_maps_weights_from_disk_is_not_refused(host, monkeypatch):
++    monkeypatch.delenv(SD_CPP_MMAP_ENV)
++    monkeypatch.setattr("sys.platform", "linux")
++    host(total = 15.5, available = 11.0)
++    assert "incompatible_reason" not in _plan()
++    assert v.h3_gguf_host_shortfall(REPO, Q3) is None
++    # Too little even for the frames, and a card whose build is not CUDA: refused as before.
++    host(total = 15.5, available = 1.5)
++    assert v.h3_gguf_host_shortfall(REPO, Q3)
++    host(backend = "rocm", total = 15.5, available = 11.0)
++    assert v.h3_gguf_host_shortfall(REPO, Q3)
+diff --git a/studio/backend/tests/test_sd_cpp_mmap_low_ram.py b/studio/backend/tests/test_sd_cpp_mmap_low_ram.py
+new file mode 100644
+index 00000000000..44114c70210
+--- /dev/null
++++ b/studio/backend/tests/test_sd_cpp_mmap_low_ram.py
+@@ -0,0 +1,194 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A native GPU render whose offloaded weights do not fit free RAM maps them from disk (--mmap); a host with room for
++them keeps its flags."""
++
++import types
++
++import pytest
++
++from core.inference import diffusion_small_host, sd_cpp_args, sd_cpp_backend
++from core.inference import video as v
++from core.inference import video_minimax_h3 as h3
++
++GIB = 1024**3
++AUTO = ("--offload-to-cpu", "--diffusion-fa", "--max-vram", "-1")
++LOW_VRAM = (
++    "--offload-to-cpu",
++    "--clip-on-cpu",
++    "--diffusion-fa",
++    "--vae-tiling",
++    "--max-vram",
++    "-1",
++)
++# Published sizes: Q4_K denoiser, Q4_K_M encoder, video + audio VAE (33 GiB).
++Q4 = dict(dit_bytes = int(10.64 * GIB), te_bytes = int(16.97 * GIB), vae_bytes = int(5.41 * GIB))
++
++
++def _fit(
++    flags,
++    mode,
++    host,
++    *,
++    mappable = True,
++    accelerator = "cuda",
++    gtt = None,
++    swap = 0,
++):
++    return h3.h3_native_memory_fit(
++        flags,
++        accelerator = accelerator,
++        memory_mode = mode,
++        pinned_free_bytes = gtt,
++        host_ram_bytes = int(host * GIB),
++        host_swap_bytes = int(swap * GIB),
++        mappable = mappable,
++        env = {},
++        **Q4,
++    )
++
++
++@pytest.mark.parametrize("host", [3, 8, 16, 30])
++@pytest.mark.parametrize("mode", ["auto", "balanced"])
++def test_h3_weights_ram_cannot_hold_are_mapped(host, mode):
++    assert _fit(AUTO, mode, host, mappable = False).refusal
++    fit = _fit(AUTO, mode, host)
++    assert fit.refusal is None and fit.flags == AUTO + ("--mmap",)
++    assert "33.0 GiB" in fit.note and "disk" in fit.note
++
++
++@pytest.mark.parametrize(
++    "flags, mode, host, swap",
++    [
++        (AUTO, "auto", 40, 0),
++        (AUTO, "balanced", 40, 0),
++        (LOW_VRAM, "low_vram", 40, 0),
++        (AUTO, "auto", 25, 20),  # the encoder moves to the CPU, as before
++    ],
++)
++def test_h3_with_room_keeps_its_flags(flags, mode, host, swap):
++    fit = _fit(flags, mode, host, swap = swap)
++    assert fit == _fit(flags, mode, host, swap = swap, mappable = False)
++    assert "--mmap" not in fit.flags and fit.refusal is None
++
++
++def test_h3_below_the_render_overhead_is_still_refused():
++    assert _fit(AUTO, "auto", 2.9).refusal
++
++
++def test_h3_low_vram_counts_the_encoder_the_cpu_loads():
++    fit = _fit(LOW_VRAM, "low_vram", 16)
++    assert fit.flags == LOW_VRAM and "Memory mode to Auto" in fit.refusal
++    assert "Memory mode to Auto" not in _fit(LOW_VRAM, "low_vram", 16, mappable = False).refusal
++    assert _fit(LOW_VRAM, "low_vram", 22).flags == LOW_VRAM + ("--mmap",)
++
++
++def test_h3_gtt_shortage_is_not_answered_with_mmap():
++    fit = _fit(AUTO, "auto", 60, accelerator = "vulkan", gtt = 8 * GIB)
++    assert "GTT" in fit.refusal and "--mmap" not in fit.flags
++
++
++@pytest.mark.parametrize("mode", ["auto", "balanced"])
++def test_h3_launch_carries_the_flag_in_every_mode(monkeypatch, mode):
++    inputs = h3.H3NativeFitInputs(
++        base_flags = AUTO,
++        accelerator = "cuda",
++        check_gtt = False,
++        gtt_pci_slot = None,
++        device_name = "CUDA0",
++        mappable = True,
++        **Q4,
++    )
++    runtime = types.SimpleNamespace(fit_inputs = inputs)
++    render = [*AUTO, *sd_cpp_args.device_backend_flags("CUDA0", list(AUTO))]
++    monkeypatch.setattr(h3, "h3_native_host_budgets", lambda: (8 * GIB, 0))
++    flags = v._h3_launch_flags(runtime, render, mode)
++    assert flags.count("--mmap") == 1 and [f for f in flags if f != "--mmap"] == render
++    monkeypatch.setattr(h3, "h3_native_host_budgets", lambda: (64 * GIB, 0))
++    assert v._h3_launch_flags(runtime, render, mode) == render
++
++
++def test_h3_advice_names_the_gguf_that_reads_from_disk():
++    advice = h3.h3_gguf_host_advice(12 * GIB, True)
++    assert "Load the GGUF artifact instead" in advice and "disk" in advice
++    assert "does not fit" in h3.h3_gguf_host_advice(12 * GIB, False)
++    assert "does not fit" in h3.h3_gguf_host_advice(2 * GIB, True)
++    assert h3.h3_gguf_host_advice(64 * GIB, True) == " Load the GGUF artifact instead."
++
++
++@pytest.fixture
++def image_host(monkeypatch, tmp_path):
++    """12 GiB of image weights (sparse files) and a build with --mmap; ``free`` GiB of RAM."""
++    monkeypatch.delenv(sd_cpp_args.SD_CPP_MMAP_ENV, raising = False)
++    monkeypatch.setattr("sys.platform", "linux")
++    monkeypatch.setattr(sd_cpp_backend, "_sd_cpp_probe_output", lambda *a: "  --mmap   map weights")
++    paths = {}
++    for name, size in (("diffusion_model", 7), ("llm", 4), ("vae", 1)):
++        paths[name] = tmp_path / name
++        with open(paths[name], "wb") as f:
++            f.truncate(size * GIB)
++    binary = tmp_path / "sd-server"
++    binary.write_bytes(b"x")
++    files = sd_cpp_args.SdCppModelFiles(**{k: str(p) for k, p in paths.items()})
++
++    def run(
++        free,
++        offload = ("--offload-to-cpu", "--diffusion-fa"),
++        device = "cuda",
++        commit = None,
++    ):
++        monkeypatch.setattr(
++            diffusion_small_host,
++            "host_ram_mib",
++            lambda: (32 * 1024, None if free is None else free * 1024),
++        )
++        monkeypatch.setattr(
++            diffusion_small_host, "host_commit_mib", lambda: commit and commit * 1024
++        )
++        return sd_cpp_backend._with_mmap_when_ram_short(offload, files, str(binary), device)
++
++    return run
++
++
++def test_image_load_short_of_ram_maps_its_weights(image_host):
++    flags = image_host(8)
++    assert flags == ("--offload-to-cpu", "--diffusion-fa", "--mmap")
++    assert image_host(8, offload = flags) == flags
++    # Windows refuses the allocation at the commit limit, whatever RAM is free.
++    assert "--mmap" in image_host(30, commit = 8)
++
++
++def test_image_load_with_room_or_nothing_to_map_is_unchanged(image_host, monkeypatch):
++    plain = ("--offload-to-cpu", "--diffusion-fa")
++    assert image_host(24) == plain
++    assert image_host(None) == plain
++    assert image_host(8, device = "cpu") == plain
++    assert image_host(8, offload = ()) == ()
++    monkeypatch.setenv(sd_cpp_args.SD_CPP_MMAP_ENV, "0")
++    assert image_host(8) == plain
++    monkeypatch.delenv(sd_cpp_args.SD_CPP_MMAP_ENV)
++    monkeypatch.setattr("sys.platform", "darwin")
++    assert image_host(8) == plain
++
++
++def test_a_build_without_the_flag_is_never_sent_it(image_host, monkeypatch):
++    sd_cpp_args._flag_in_help.cache_clear()
++    monkeypatch.setattr(sd_cpp_backend, "_sd_cpp_probe_output", lambda *a: "  --offload-to-cpu")
++    assert "--mmap" not in image_host(8)
++    sd_cpp_args._flag_in_help.cache_clear()
++
++
++def test_the_flag_reaches_the_command_once(monkeypatch):
++    for forced in ("", "1"):
++        monkeypatch.setenv(sd_cpp_args.SD_CPP_MMAP_ENV, forced)
++        for platform in ("linux", "win32", "darwin"):
++            monkeypatch.setattr("sys.platform", platform)
++            assert sd_cpp_args.mmap_flags("/b/sd-cli", None, ["--offload-to-cpu", "--mmap"]) == []
++
++
++def test_a_restart_on_the_cpu_leaves_the_choice_to_the_build():
++    flags = sd_cpp_backend._cpu_backend_offload(
++        ["--offload-to-cpu", "--diffusion-fa", "--mmap", "--backend", "CUDA0"], None, None
++    )
++    assert flags == ["--offload-to-cpu", "--diffusion-fa"]
