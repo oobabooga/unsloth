@@ -30,7 +30,11 @@ ASSETS = {
                 "uvk": (REL + "app-b13171-mix-036ab38-windows-x64-vulkan.zip", "d2f37e8814f283af8f75ec906319995f8c0a18666cd93e35207f2776a6864280"),
                 "m": (UP + "llama-b13638-bin-win-rocm-10.0-x64.zip", "5e0fffdb6921c7ba9b1bcec13cb508ad5192d95775dac4c3c95f6fbd38e92a7c"),
                 "mv": (UP + "llama-b13638-bin-win-vulkan-x64.zip", "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05")}}
-VK = ("uvk", "mv")
+REL15 = "https://github.com/unslothai/llama.cpp/releases/download/b13559-mix-79559e3/app-b13559-mix-79559e3-windows-x64-"
+for _o in ("windows",):   # r15 run: our two releases only
+    ASSETS[_o] = {k: v for k, v in ASSETS[_o].items() if k in ("u", "uvk")}
+    ASSETS[_o].update(u15=(REL15 + "rocm-gfx1151.zip", "cfefe02e04707abe5997c48865e8fc7323bf55dc75e8cf5d91ee30068a9a9ac9"), u15vk=(REL15 + "vulkan.zip", "710038464206536bac70c6a4bbcf75fdcd93cb2eb29c0d9d25624a6d81b28407"))
+VK = ("uvk", "mv", "u15vk")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
 Q38 = "unsloth/Qwen3.8-27B-GGUF"; Q38R = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
@@ -519,10 +523,10 @@ def main():
                             text=True, timeout=900, encoding="utf-8", errors="replace")
         open(os.path.join(O, "studio_backend_probe.txt"), "w", encoding="utf-8").write(pb.stdout + pb.stderr)
         log("studio backend probe rc", pb.returncode, (pb.stdout + pb.stderr)[-3000:])
-        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk")}
+        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk"), "hip15": bins.get("u15"), "vk15": bins.get("u15vk")}
         for m in models:
             mp = os.path.join(W, "m", m, os.path.basename(MODELS[m][0][2]))
-            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk")):
+            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk"), ("st15", "auto", "hip15"), ("stvk15", "auto", "vk15")):
                 if not caps_by.get(fb):
                     continue
                 j = os.path.join(O, "sargv", "%s_%s.json" % (m, t)); os.makedirs(os.path.dirname(j), exist_ok=True)
@@ -596,10 +600,11 @@ def main():
         mk("U", "u", st, senv)
         if stv is not None:
             mk("Uvk", "uvk", stv, senvv)
-            mk("Mvk", "mv", stv, mainline=True)
         else:
             notes["%s/Uvk" % m] = ["NOT RUN: no Studio capture against the Vulkan asset"]
-        mk("M", "m", st, mainline=True)
+        for n_, b_, t_ in (("U15", "u15", "st15"), ("U15vk", "u15vk", "stvk15")):
+            if t_ in S: mk(n_, b_, S[t_]["argv"], {k: v for k, v in S[t_]["env"].items() if k.startswith(keep)}); log("r15 env", m, n_, S[t_]["env"])
+            else: notes["%s/%s" % (m, n_)] = ["NOT RUN: no Studio capture against the r15 asset"]
         if m in sj and sj[m]:
             arms.append(strata_arm(W, O, m, sj[m]))
         mk("U_aa", "u", st, senv)
@@ -610,7 +615,7 @@ def main():
             for c_, av_ in mlown.candidates(m, main_f, fl + ([] if "--threads" in fl else ["--threads", str(nt)]), md).items():
                 if c_ in ("M_c2", "M_c5", "M_c7"): continue
                 n0 = len(arms); mk("P" + b_ + c_[1:], k_, av_[6:], mainline=True); probes.setdefault(m, []).extend(arms[n0:]); del arms[n0:]
-        groups.append({"name": m, "arms": arms, "rounds": {"q4q4": 4, "g26": 4, "mg30": 4, "ink": 4}.get(m, a.rounds)})
+        groups.append({"name": m, "arms": arms, "rounds": a.rounds})
         for x in arms:
             log(m, x["name"], " ".join(x["cmd"]), ("DROPPED: %s" % x.get("dropped")) if x.get("dropped") else "")
     if DRY:
