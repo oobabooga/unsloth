@@ -1,0 +1,340 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index d044d30ebf0..d8e28c34000 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -16087,6 +16087,23 @@ class VideoBackend:
+                         )
+                 except Exception as exc:  # noqa: BLE001 -- the strided processors keep their backend
+                     logger.warning("video.h3_attn: INT8 attention skipped: %s", exc)
++            elif (
++                int8_auto
++                and _enabled(STRIDED_ATTN_ENV)
++                and h3_int8_gate.exact_steps >= 2
++                and denoiser_pinned
++                and not denoiser_streamed
++                and denoiser_component == "transformer"
++                and attention_engaged in (None, "native", "flash")
++                and hasattr(getattr(pipe, "scheduler", None), "_step_index")
++            ):
++                from .video_minimax_h3_attn import install_gfx1151_video_auto
++
++                h3_int8_modules = install_gfx1151_video_auto(
++                    h3_denoiser, h3_torch_device, dtype, h3_policy, logger
++                )
++                if h3_int8_modules:
++                    h3_attn_levers += ("h3_strided_attn",)
+             elif int8_forced and not strided_installed:
+                 # no strided processor: a forced kernel falls back to the stock dispatch
+                 try:
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 25ef3a0b761..153ceda6d9d 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -33,7 +33,7 @@ H3_FLASH_FASTER_ARCHS = frozenset({(8, 0), (8, 9)})
+ H3_INT8_AUTO_OFF_ARCHS: frozenset = frozenset()
+ 
+ # Wherever Auto engages INT8 attention for H3 video, the first N denoise steps of every render run the 16-bit kernel
+-# and INT8 runs after (device-generic; Auto engages it only on the CUDA kernel today, never on ROCm). INT8 on every
++# and INT8 runs after (device-generic; also used for the gfx1151 video race). INT8 on every
+ # step moved frames and audio past the fp32-reference gate on L4 and A100-40 alike (its drift from off is about the
+ # same on every card); teacher-forced on L4, step 0 carried 4.2x the kernel-swap floor's audio velocity error and
+ # later steps 0.8-1.6x. Regated against the fp32 reference with the bf16 kernel-swap floor as the margin (L4, A100-40,
+@@ -276,6 +276,7 @@ def _strided_processor_for(base: Any) -> Any:
+         # set by install_int8_attention: unmasked calls of at least this many tokens run the INT8 kernel
+         _unsloth_int8 = False
+         _unsloth_int8_min_tokens = 0
++        _unsloth_gfx1151_video = False
+         _unsloth_int8_image_2k = False
+         # {secondary card: its own race's floor} (diffusion_int8_attention.card_floor); replaced per install, never
+         # mutated in place
+@@ -376,6 +377,10 @@ def _strided_processor_for(base: Any) -> Any:
+                 # installed and at least the floor on this call's card (a secondary card that lost its own race keeps
+                 # this processor's 16-bit path below, the incumbent it raced against)
+                 _i8.takes_int8(self, query)
++                and (
++                    not self._unsloth_gfx1151_video
++                    or (query.shape[0] == 1 and query.shape[1] <= 20000)
++                )
+                 # The gfx1151 image race covers a single 4096-patch canvas plus a short prompt.
+                 and (
+                     not self._unsloth_int8_image_2k
+@@ -548,6 +553,117 @@ def install_strided_attention(
+     return swapped
+ 
+ 
++# 864x480x124 at 24 fps packs 14985 video + 414 stereo audio + prompt rows.
++# Use a ragged length so timing includes the last partial key tile.
++_GFX1151_VIDEO_ROWS = 15431
++GFX1151_VIDEO_RACE_ENV = "UNSLOTH_H3_VIDEO_GFX1151_RACE"
++# {(card index, flash load, native backend): INT8 won}
++_GFX1151_VIDEO_RACES: dict = {}
++
++
++def _video_race_won(ms: dict, flash: bool) -> bool:
++    # The ROCm flash guard can reroute a length to native. Beat both when it can.
++    incumbent = min(ms["native"], ms["flash"]) if flash else ms["native"]
++    return 0 < ms["int8"] < 0.85 * incumbent
++
++
++def install_gfx1151_video_auto(
++    transformer: Any, device: Any, dtype: Any, policy: Any, logger: Any
++) -> int:
++    """Race only the resident, hosted Linux H3 video blocks. Leave the refiner alone."""
++    import sys
++    import torch
++
++    if (
++        sys.platform != "linux"
++        or not _enabled(GFX1151_VIDEO_RACE_ENV)
++        or dtype != torch.bfloat16
++        or not is_rocm_torch(torch)
++        or _i8.mode(policy) != "auto"
++        or type(transformer).__name__ != "MiniMaxH3Transformer3DModel"
++    ):
++        return 0
++
++    from .diffusion_int8_gemm import rdna_native_rotated
++
++    saved = {}
++    installed = False
++    try:
++        dev = torch.device(device)
++        if dev.type != "cuda":
++            return 0
++        index = _i8._device_index(dev)
++        if _i8._gfx_arch(index) != "gfx1151" or _i8._secondary_cards(index, transformer):
++            return 0
++        modules = [block.attn for block in transformer.transformer_blocks]
++        if len(modules) != 50 or not all(
++            m.heads == 56 and m.head_dim == 128
++            and type(m.processor) is _diffusers_h3_processor()
++            and m.processor._parallel_config is None
++            and all(rdna_native_rotated(p) and p.weight_q.device.index == index
++                    for p in (m.to_q, m.to_k, m.to_v))
++            for m in modules
++        ):
++            return 0
++        backends = {_backend_value(m.processor._attention_backend) for m in modules}
++        if backends not in ({None}, {"native"}, {"flash"}):
++            return 0
++        flash = "flash" in backends
++        native = None if None in backends else "native"
++        with torch.no_grad(), torch.cuda.device(dev):
++            check = _i8.verdict(dev, dtype, 56, 128, timed = False, impl_only = "triton")
++            if not check.get("ok") or not (check.get("long") or {}).get("ok"):
++                return 0
++            # One race per card and incumbent per process: a reload reuses it
++            key = (index, flash, native)
++            if key not in _GFX1151_VIDEO_RACES:
++                q, k, v = _i8.probe_inputs(dev, dtype, _GFX1151_VIDEO_ROWS, 56, 128)
++                arms = {
++                    "native": lambda: _video_dispatch(q, k, v, native),
++                    "int8": lambda: _i8.int8_attention(q, k, v),
++                }
++                if flash:
++                    arms["flash"] = lambda: _video_dispatch(q, k, v, "flash")
++                ms = _i8._median_ms(arms)
++                del q, k, v, arms
++                _GFX1151_VIDEO_RACES[key] = _video_race_won(ms, flash)
++                logger.info("video.h3_attn: gfx1151 video %d rows, ms=%s", _GFX1151_VIDEO_ROWS, ms)
++            if not _GFX1151_VIDEO_RACES[key]:
++                return 0
++
++        # The speed and accuracy checks cover only the attention kernel. Keep
++        # stock QKV, normalization, RoPE and the original dispatch on exact steps.
++        saved = {m: m.processor for m in modules}
++        if install_strided_attention(
++            torch.nn.ModuleList(modules), qk_rope = True, shared_qkv = False, stock_dispatch = True
++        ) != len(modules):
++            return 0
++        count = _i8.install_int8_attention(
++            transformer, device = dev, dtype = dtype, modules = modules, policy = policy,
++            floor = lambda *_: (check, 15000), logger = logger,
++        )
++        if count != len(modules):
++            return 0
++        for m in modules:
++            m.processor._unsloth_gfx1151_video = True
++        installed = True
++        logger.info("video.h3_attn: fused q/k norm + rotary=%s", bool(modules[0].processor._unsloth_qk_rope))
++        return count
++    except Exception as exc:  # noqa: BLE001 - an unavailable probe keeps the entire stock path
++        logger.info("video.h3_attn: gfx1151 video race skipped: %s", exc)
++        return 0
++    finally:
++        if not installed:
++            for m, proc in saved.items():
++                m.set_processor(proc)
++
++
++def _video_dispatch(q: Any, k: Any, v: Any, backend: Optional[str]) -> Any:
++    from diffusers.models.transformers.transformer_minimax_h3 import dispatch_attention_fn
++
++    return dispatch_attention_fn(q, k, v, backend = backend).contiguous()
++
++
+ def strided_attention_count(transformer: Any) -> int:
+     count = 0
+     for m in _h3_attention_modules(transformer):
+@@ -564,7 +680,9 @@ def strided_attention_count(transformer: Any) -> int:
+ _EXACT_OP = "unsloth_h3::int8_attention_exact_start"
+ _TICK_OP = "unsloth_h3::int8_exact_start_tick"
+ # the processor's 16-bit kernel as an op argument: 0 = SDPA's own pick
+-_EXACT_KERNELS = (None, _CUDNN, _FLASH, "_native_efficient", "_native_math")
++_EXACT_KERNELS = (
++    None, _CUDNN, _FLASH, "_native_efficient", "_native_math", "rdna_native", "rdna_flash", "rdna_default",
++)
+ _EXACT_HOOK_ATTR = "_unsloth_h3_int8_exact_start"
+ # the denoiser attribute diffusion_cuda_graph reads to refuse graphs (block or whole forward) for this load
+ GRAPH_UNSAFE_ATTR = "_unsloth_cuda_graph_unsafe"
+@@ -588,6 +706,10 @@ def _exact_attention(q: Any, k: Any, v: Any, kernel: int) -> Any:
+     from torch.nn.attention import SDPBackend, sdpa_kernel
+ 
+     name = _EXACT_KERNELS[kernel] if 0 <= kernel < len(_EXACT_KERNELS) else None
++    if name == "rdna_default":
++        return _video_dispatch(q, k, v, None)
++    if name in ("rdna_native", "rdna_flash"):
++        return _video_dispatch(q, k, v, name.removeprefix("rdna_"))
+     backend = {
+         _CUDNN: SDPBackend.CUDNN_ATTENTION,
+         _FLASH: SDPBackend.FLASH_ATTENTION,
+@@ -758,6 +880,8 @@ def install_int8_exact_start(
+     weakref.finalize(transformer, _EXACT_REGISTRY.pop, key, None)
+     for proc in procs:
+         name = h3_int8_exact_kernel(getattr(proc, "_attention_backend", None))
++        if getattr(proc, "_unsloth_gfx1151_video", False):
++            name = "rdna_" + (_backend_value(proc._attention_backend) or "default")
+         proc._unsloth_int8_exact_kernel = (
+             _EXACT_KERNELS.index(name) if name in _EXACT_KERNELS else 0
+         )
+diff --git a/studio/backend/tests/test_h3_int8_exact_start.py b/studio/backend/tests/test_h3_int8_exact_start.py
+index 4c845dcd3c4..f7c7639068f 100644
+--- a/studio/backend/tests/test_h3_int8_exact_start.py
++++ b/studio/backend/tests/test_h3_int8_exact_start.py
+@@ -61,8 +61,7 @@ def test_sm89_is_off_the_auto_off_list():
+     assert A.h3_int8_auto_off_reason((8, 9)) is None
+ 
+ 
+-def test_rocm_auto_never_engages_int8_for_h3_so_no_exact_start_installs(monkeypatch):
+-    # Auto's H3 race is CUDA-kernel only: on ROCm it installs nothing, so the load never reaches the exact start
++def test_generic_family_race_stays_cuda_only(monkeypatch):
+     monkeypatch.setattr(I8, "_is_rocm", lambda: True)
+     model = _tiny_model()
+     A.install_strided_attention(model)
+@@ -569,6 +568,116 @@ def test_the_loader_step_takes_int8_off_when_the_exact_start_cannot_install(monk
+     assert _equal(_run(model), _run(off)) and not calls
+ 
+ 
++def test_gfx1151_video_install_is_all_or_none(monkeypatch):
++    import logging
++    import sys
++    from types import SimpleNamespace
++    from core.inference import diffusion_int8_gemm as gemm
++
++    model = _tiny_model()
++    blocks = model.transformer_blocks
++    blocks.extend(copy.deepcopy(blocks[0]) for _ in range(48))
++    saved = {b.attn: b.attn.processor for b in blocks}
++    device = torch.device("cuda:1")
++    for attn in saved:
++        attn.heads, attn.head_dim = 56, 128
++        attn.processor._attention_backend = "flash"
++        for proj in (attn.to_q, attn.to_k, attn.to_v):
++            proj.weight_q = SimpleNamespace(device = device)
++
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(A, "is_rocm_torch", lambda _: True)
++    monkeypatch.setattr(gemm, "rdna_native_rotated", lambda _: True)
++    monkeypatch.setattr(I8, "_gfx_arch", lambda idx: "gfx1151" if idx == 1 else "gfx1201")
++    monkeypatch.setattr(I8, "_secondary_cards", lambda *_: ())
++    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
++    check = {"ok": True, "long": {"ok": False}, "impl": "triton"}
++    monkeypatch.setattr(I8, "verdict", lambda *a, **kw: check)
++    monkeypatch.setattr(I8, "probe_inputs", lambda *_: (None,) * 3)
++    times = {"native": 100.0, "flash": 80.0, "int8": 78.0}
++    monkeypatch.setattr(I8, "_median_ms", lambda arms: {k: times[k] for k in arms})
++    policy = I8.Int8Policy()
++    monkeypatch.setenv(A.STRIDED_ATTN_ENV, "1")
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++
++    def install():
++        return A.install_gfx1151_video_auto(
++            model, device, torch.bfloat16, policy, logging.getLogger(__name__)
++        )
++
++    installed = []
++
++    def record_install(transformer, *, modules, floor, **kwargs):
++        installed.append((modules, floor()))
++        return 49 if len(installed) == 1 else 50
++
++    monkeypatch.setattr(I8, "install_int8_attention", record_install)
++    monkeypatch.setattr(A, "_GFX1151_VIDEO_RACES", {})
++    raced = []
++    real_median = I8._median_ms
++    monkeypatch.setattr(I8, "_median_ms", lambda arms: raced.append(1) or real_median(arms))
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "0")
++    assert install() == 0 and not raced  # kill switch
++    monkeypatch.setenv(A.GFX1151_VIDEO_RACE_ENV, "1")
++    monkeypatch.setattr(sys, "platform", "win32")
++    assert install() == 0 and not raced  # Linux only
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert install() == 0  # long check failed
++    check["long"]["ok"] = True
++    assert install() == 0 and not installed  # lost to flash
++    assert install() == 0 and len(raced) == 1  # the loss is cached per card
++    A._GFX1151_VIDEO_RACES.clear()
++    times["int8"] = 60.0
++    assert install() == 0 and all(m.processor is old for m, old in saved.items())
++    assert install() == 50 and installed == [(list(saved), (check, 15000))] * 2
++    assert A.strided_attention_count(model) == 50
++    assert all(m.processor._unsloth_gfx1151_video for m in saved)
++
++
++def test_video_race_must_beat_both_routes_on_a_flash_load():
++    ms = {"native": 100.0, "flash": 90.0, "int8": 80.0}
++    assert A._video_race_won(ms, False)
++    assert not A._video_race_won(ms, True)
++    assert A._video_race_won(dict(ms, int8 = 76.0), True)
++    assert not A._video_race_won(dict(ms, int8 = 85.0), False)
++
++
++@pytest.mark.parametrize("backend", [None, "native"])
++def test_video_gfx1151_preserves_exact_dispatch_and_refiner(monkeypatch, backend):
++    model = _tiny_model()
++    for block in model.transformer_blocks:
++        block.attn.processor._attention_backend = backend
++    reference = _run(model)
++    pipe = _Pipe()
++    blocks = torch.nn.ModuleList([b.attn for b in model.transformer_blocks])
++    assert A.install_strided_attention(
++        blocks, qk_rope = False, shared_qkv = False, stock_dispatch = True
++    ) == 2
++    for m in blocks:
++        m.processor._unsloth_int8 = True
++        m.processor._unsloth_gfx1151_video = True
++    calls = []
++    real = A._video_dispatch
++
++    def dispatch(q, k, v, backend):
++        calls.append(backend)
++        return real(q, k, v, backend)
++
++    monkeypatch.setattr(A, "_video_dispatch", dispatch)
++    assert A.install_int8_exact_start(model, pipe, 2) == 2
++    # CPU declines INT8 after step two. Both the exact and declined routes must
++    # use the processor's stock dispatch, including after a scheduler reset.
++    for index in (None, 1, 2, None):
++        pipe.scheduler._step_index = index
++        assert _equal(_run(model), reference)
++    assert calls == [backend] * 8
++    assert A.strided_attention_count(model) == 2
++    for m in blocks:
++        m.processor._unsloth_int8_min_tokens = 15000
++    assert _equal(_run(model), reference)
++    assert len(calls) == 8
++
++
+ def test_the_h3_load_uses_the_loader_step():
+     load = _load_fn()
+     calls = [
