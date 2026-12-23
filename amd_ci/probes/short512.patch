@@ -1,0 +1,210 @@
+diff --git a/tests/test_rocm_short_row_sdpa.py b/tests/test_rocm_short_row_sdpa.py
+new file mode 100644
+index 0000000000..1013dc7f8a
+--- /dev/null
++++ b/tests/test_rocm_short_row_sdpa.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""ROCm: flex_attention training calls over short rows run on SDPA with the same mask."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++import unsloth  # noqa: F401  (must precede transformers)
++import unsloth.models._utils as u
++
++
++class _Module(torch.nn.Module):
++    is_causal = True
++    num_key_value_groups = 2
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    def install(arch = "gfx1151", hip = "7.13.99004"):
++        monkeypatch.setattr(torch.version, "hip", hip, raising = False)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++        monkeypatch.setattr(
++            torch.cuda, "get_device_properties", lambda index = 0: SimpleNamespace(gcnArchName = arch)
++        )
++
++    for name in (u._ROCM_SHORT_ROW_ENV_VAR, u._FLEX_LARGE_HEAD_DIM_ENV_VAR):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(u, "_flex_tuned_bwd_device_ok", lambda: False)
++    monkeypatch.setattr(u, "_flex_small_smem_device_ok", lambda: False)
++    monkeypatch.setattr(u, "_flex_call_needs_backward", lambda *a: True)
++    return install
++
++
++def _mask(kind, length):
++    from torch.nn.attention.flex_attention import create_block_mask
++
++    row = torch.arange(length)
++    padding = torch.stack((row < length, row < length // 3))
++    document = (row >= length // 2).long()
++
++    def mask_mod(b, h, q, kv):
++        mask = q >= kv
++        if kind == "padded":
++            return mask & padding[b, kv]
++        if kind == "packed":
++            return mask & (document[q] == document[kv])
++        return mask & (q - kv < 40)
++
++    return create_block_mask(mask_mod, 2, None, length, length, device = "cpu")
++
++
++def _inputs(length, head_dim = 256):
++    torch.manual_seed(0)
++    return [torch.randn(2, heads, length, head_dim) for heads in (4, 2, 2)]
++
++
++def _count_flex(monkeypatch):
++    calls = []
++
++    def flex(module, query, key, value, *args, **kwargs):
++        calls.append(query.shape[2])
++        return query, None
++
++    return u._wrap_flex_attention_forward(flex), calls
++
++
++@pytest.mark.parametrize("kind", ["padded", "packed", "sliding"])
++def test_a_short_row_gives_the_flex_output(rocm, monkeypatch, kind):
++    from torch.nn.attention.flex_attention import flex_attention
++
++    rocm()
++    wrapped, calls = _count_flex(monkeypatch)
++    q, k, v = _inputs(150)
++    mask = _mask(kind, 150)
++    out = wrapped(_Module(), q, k, v, mask, scaling = 0.05)[0].transpose(1, 2)
++    expected = flex_attention(q, k, v, block_mask = mask, scale = 0.05, enable_gqa = True)
++    # A fully masked query row is NaN on some backends: compare the rows that attend to something.
++    rows = torch.isfinite(expected).all(-1) & (expected != 0).any(-1)
++    assert not calls and rows.float().mean() > 0.6
++    torch.testing.assert_close(out[rows], expected[rows], atol = 1e-5, rtol = 1e-4)
++
++
++def test_only_short_training_rows_leave_flex(rocm, monkeypatch):
++    rocm()
++    wrapped, calls = _count_flex(monkeypatch)
++    limit = u._ROCM_SHORT_ROW_TOKENS
++    wrapped(_Module(), *_inputs(limit), _mask("sliding", limit), scaling = 0.05)
++    assert calls == []
++    wrapped(_Module(), *_inputs(limit + 1), _mask("sliding", limit + 1), scaling = 0.05)
++    assert calls == [limit + 1]
++    wrapped(_Module(), *_inputs(150, 64), _mask("sliding", 150), scaling = 0.05)  # flash-sized head
++    wrapped(_Module(), *_inputs(150), _mask("sliding", 150), softcap = 30.0)
++    wrapped(_Module(), *_inputs(150), _mask("sliding", 150), kernel_options = {"num_warps": 8})
++    monkeypatch.setattr(u, "_flex_call_needs_backward", lambda *a: False)
++    wrapped(_Module(), *_inputs(150), _mask("sliding", 150), scaling = 0.05)
++    assert calls == [limit + 1] + [150] * 4
++
++
++@pytest.mark.parametrize("case", ["nvidia", "refused card", "switched off", "flex forced"])
++def test_flex_stays_where_the_rule_does_not_apply(rocm, monkeypatch, case):
++    rocm(
++        arch = "gfx1200" if case == "refused card" else "gfx1151",
++        hip = None if case == "nvidia" else "7.13",
++    )
++    if case == "switched off":
++        monkeypatch.setenv(u._ROCM_SHORT_ROW_ENV_VAR, "0")
++    if case == "flex forced":
++        monkeypatch.setenv(u._FLEX_LARGE_HEAD_DIM_ENV_VAR, "1")
++    wrapped, calls = _count_flex(monkeypatch)
++    wrapped(_Module(), *_inputs(150), _mask("sliding", 150), scaling = 0.05)
++    assert calls == [150]
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 749a8e4549..fd50f39aa7 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -1531,6 +1531,66 @@ def _maskless_causal_sdpa_forward(module, query, key, value, args, kwargs):
+     )
+ 
+ 
++# ROCm: Triton builds a new flex kernel for every row length, which takes seconds. Up to this many tokens SDPA
++# trains head_dim 256 faster even when flex has already run that length (gfx1151, Linux and Windows).
++_ROCM_SHORT_ROW_TOKENS = 512
++_ROCM_SHORT_ROW_ENV_VAR = "UNSLOTH_ROCM_SHORT_ROW_SDPA"
++
++
++def _rocm_short_rows_to_sdpa():
++    """Read at wrap time. UNSLOTH_ROCM_SHORT_ROW_SDPA=0, or flex forced for large head dims, turns it off."""
++    if not _is_hip_build() or os.environ.get(_ROCM_SHORT_ROW_ENV_VAR, "").strip() == "0":
++        return False
++    if _flex_large_head_dim_override() is True:
++        return False
++    try:
++        from ..utils.rocm_sdpa_check import _REFUSED_ARCHS
++        arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
++        return str(arch).split(":", 1)[0] not in _REFUSED_ARCHS
++    except Exception:
++        return False
++
++
++def _dense_block_mask(block_mask, batch_size, q_len, kv_len, device):
++    """The boolean [B or 1, 1, Q, KV] mask a BlockMask stands for."""
++    batch = torch.arange(batch_size, device = device)[:, None, None, None]
++    head = torch.zeros((1, 1, 1, 1), dtype = batch.dtype, device = device)
++    q_idx = torch.arange(q_len, device = device)[None, None, :, None]
++    kv_idx = torch.arange(kv_len, device = device)[None, None, None, :]
++    return block_mask.mask_mod(batch, head, q_idx, kv_idx)
++
++
++def _short_row_sdpa_forward(module, query, key, value, args, kwargs):
++    """SDPA output for a training call with a BlockMask over a short row, else None (the call stays on flex)."""
++    from torch.nn.attention.flex_attention import BlockMask
++
++    block_mask = args[0] if len(args) > 0 else kwargs.get("attention_mask", None)
++    if not isinstance(block_mask, BlockMask) or not (_is_4d(query) and _is_4d(key)):
++        return None
++    low, high = _FLEX_TUNED_BWD_HEAD_DIM_RANGE
++    if not low < query.shape[-1] <= high or not _flex_call_needs_backward(query, key, value):
++        return None
++    # flex positional order: attention_mask, scaling, softcap, s_aux.
++    if any(arg is not None for arg in args[2:]) or kwargs.get("kernel_options"):
++        return None
++    if any(kwargs.get(name) is not None for name in ("softcap", "s_aux", "position_bias")):
++        return None
++    if query.shape[2] != key.shape[2] or query.shape[2] > _ROCM_SHORT_ROW_TOKENS:
++        return None
++    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++
++    mask = _dense_block_mask(block_mask, query.shape[0], query.shape[2], key.shape[2], query.device)
++    return ALL_ATTENTION_FUNCTIONS["sdpa"](
++        module,
++        query,
++        key,
++        value,
++        mask,
++        dropout = kwargs.get("dropout", 0.0),
++        scaling = args[1] if len(args) > 1 else kwargs.get("scaling", None),
++    )
++
++
+ _CAUSAL_BLOCK_MASKS = {}
+ _CAUSAL_BLOCK_SIZE = 128  # create_block_mask's default tile
+ 
+@@ -1628,6 +1688,7 @@ def _wrap_flex_attention_forward(flex_attention_forward):
+     if getattr(flex_attention_forward, "_unsloth_flex_kernel_options", False):
+         return flex_attention_forward
+ 
++    short_rows_to_sdpa = _rocm_short_rows_to_sdpa()
+     tuned_bwd_device_ok = _flex_tuned_bwd_device_ok()
+     small_smem_device_ok = _flex_small_smem_device_ok()
+     small_smem_autocasts = small_smem_device_ok and _flex_autocasts_cuda_inputs()
+@@ -1650,6 +1711,10 @@ def _wrap_flex_attention_forward(flex_attention_forward):
+                 kwargs["attention_mask"] = _causal_block_mask(query, key)
+         elif _FLEX_MASKLESS_SDPA_ENABLED:
+             _count_flex_reroute("flex")
++        if short_rows_to_sdpa:
++            output = _short_row_sdpa_forward(module, query, key, value, args, kwargs)
++            if output is not None:
++                return output
+         requested = kwargs.get("kernel_options") or {}
+         if not isinstance(requested, dict):
+             requested = dict(requested)
