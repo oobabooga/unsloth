@@ -1,0 +1,175 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 701c3f1583..4fef0139d3 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -338,6 +338,20 @@ def _request_uses_checkpoint(requested_policy: Optional[str] = None) -> bool:
+ 
+ 
+ def _fit_context(messages, **kwargs):
++    """Searches with prices; the prompt it settles on is counted, and too long a one is searched for with counts."""
++    record, count = kwargs.get("turn_record"), kwargs.get("count_tokens")
++    if record is not None and record.count_text is not None:
++        priced = {**kwargs, "count_tokens": record.priced(count)}
++        fitted, truncation = _fit_context_counted(messages, **priced)
++        if truncation is None or truncation.get("fits"):
++            with contextlib.suppress(RuntimeError, ValueError):  # a template can refuse what fits
++                tokens = count(fitted)
++                if tokens <= prompt_budget(kwargs["context_length"], kwargs.get("max_tokens")):
++                    return fitted, truncation and {**truncation, "prompt_tokens_after": tokens}
++    return _fit_context_counted(messages, **kwargs)
++
++
++def _fit_context_counted(messages, **kwargs):
+     """Requests that may not reset silently keep rolling; UNSLOTH_CONTEXT_POLICY=rolling is the escape."""
+     can_reset = bool(kwargs.pop("can_reset", False))
+     archive_health = kwargs.pop("archive_health", None)
+@@ -68142,6 +68156,11 @@ class LlamaCppBackend:
+         except Exception:
+             return None
+ 
++    def _count_text(self, text: str) -> Optional[int]:
++        body = {"content": text, "add_special": False, "parse_special": False}
++        tokens = (self._llama_post_json("/tokenize", body) or {}).get("tokens")
++        return len(tokens) if isinstance(tokens, list) else None
++
+     def reasoning_tokens(self, reasoning: str, completion_tokens) -> int:
+         if not reasoning or not completion_tokens:
+             return 0
+@@ -68494,7 +68513,9 @@ class LlamaCppBackend:
+             return _live_branch
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+-        _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _turn_record = TurnRecord(
++            lambda: [*_live_branch, *_new_to_branch(conversation)], self._count_text
++        )
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -71432,6 +71453,9 @@ class LlamaCppBackend:
+                     # What the result may cost with this call's own text kept, set when that is too little.
+                     _room_beside_call: list = [None]
+                     _reset_price: dict = {}
++                    _preview_price = _turn_record.priced(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw)
++                    )
+ 
+                     def _next_fit_drops() -> bool:
+                         return (
+@@ -71447,9 +71471,7 @@ class LlamaCppBackend:
+                             source = _request_branch,
+                             context_length = self._effective_context_length,
+                             max_tokens = _iteration_max_tokens,
+-                            count_tokens = lambda fitted: _fit_count_tokens(
+-                                fitted, safe_tools, _reasoning_kw
+-                            ),
++                            count_tokens = _preview_price,
+                             protected_message_ids = _rolling_anchor_ids,
+                             estimate_message = self._estimate_countable_message,
+                             headroom_ratio = headroom,
+@@ -71491,6 +71513,7 @@ class LlamaCppBackend:
+ 
+                             try:
+                                 pending = [*conversation, probe]
++                                _preview_price(pending)
+                                 if shorten_call:
+                                     pending = without_own_text(pending, decision.tool_call_id)
+                                 if _next_fit_drops():
+@@ -71517,9 +71540,7 @@ class LlamaCppBackend:
+                                     pending,
+                                     context_length = self._effective_context_length,
+                                     max_tokens = _iteration_max_tokens,
+-                                    count_tokens = lambda fitted: _fit_count_tokens(
+-                                        fitted, safe_tools, _reasoning_kw
+-                                    ),
++                                    count_tokens = _preview_price,
+                                     protected_message_ids = _rolling_anchor_ids,
+                                     recalled_message_ids = _epoch_recall_ids,
+                                     turn_record = _turn_record.preview(),
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 041e3173c5..05a40c14f6 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -25,7 +25,7 @@ from core.inference.context_window import (
+     compact_completed_tool_arguments,
+     compact_refused_tool_arguments,
+ )
+-from core.inference.instruction_pin import _FUNCTION_WORDS, LATIN, UNSPACED
++from core.inference.instruction_pin import LATIN, UNSPACED, _FUNCTION_WORDS, _has_non_text_part
+ from core.inference.message_content import is_injected
+ from core.inference.tool_loop_controller import is_tool_error
+ 
+@@ -46,6 +46,8 @@ _UNIT_CHARS = 320
+ _SCAN_CHARS = 2_000_000
+ # Passages a request remembers: with fewer than _SCAN_CHARS can hold, none is found again.
+ _PASSAGES = 32768
++# Past this many changed messages one count of the whole prompt is cheaper.
++_FEW_PIECES = 64
+ _LEAD_CHARS = 4000
+ _CHARS_PER_TOKEN = 3.2
+ _BRIEF_LINE_CHARS = 40
+@@ -1021,8 +1023,15 @@ class _Notes:
+ 
+ 
+ class TurnRecord:
+-    def __init__(self, branch: Callable[[], list[dict]]):
++    def __init__(
++        self,
++        branch: Callable[[], list[dict]],
++        count_text: Optional[Callable[[str], Optional[int]]] = None,
++    ):
+         self._branch = branch
++        self.count_text = count_text and lru_cache(maxsize = None)(count_text)
++        # The last prompt that was counted, and what the template puts around a message.
++        self._counted, self._around = ({}, 0), 0.0
+         self._made: dict[int, dict] = {}
+         self._current: Optional[dict] = None
+         # Each compaction goes through all the removed results again: what a passage says stays.
+@@ -1033,10 +1042,46 @@ class TurnRecord:
+ 
+     def preview(self) -> "TurnRecord":
+         """For pricing a reset that does not happen: knows the stand-ins, leaves this one alone."""
+-        copy = TurnRecord(self._branch)
++        copy = TurnRecord(self._branch, self.count_text)
+         copy._made, copy.once = dict(self._made), self.once
+         return copy
+ 
++    def priced(self, count_tokens: Callable[[list[dict]], int]) -> Callable[[list[dict]], int]:
++        """For a search over many prompts: the first is counted, and each other one costs what the
++        last counted one did, give or take the messages they differ in. Whoever sends one counts it."""
++        fresh = True
++
++        def price(messages: list[dict]) -> int:
++            nonlocal fresh
++            asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default = -1)
++            ours = {id(m): (m, i > asked) for i, m in enumerate(messages)}
++            theirs, total = self._counted
++            new = [ours[key] for key in ours.keys() - theirs.keys()]
++            gone = [theirs[key] for key in theirs.keys() - ours.keys()]
++            few = len(new) + len(gone) <= _FEW_PIECES
++            sizes = [self._text_tokens(*piece) for piece in new + gone] if few else [None]
++            known = None not in sizes
++            if known:
++                total += sum(sizes[: len(new)]) - sum(sizes[len(new) :])
++                if not fresh:
++                    return total + round((len(new) - len(gone)) * self._around)
++            exact, fresh = count_tokens(messages), False
++            if known and new and not gone and all(m["role"] != "user" for m, _ in new):
++                self._around = (exact - total) / len(new)
++            self._counted = ours, exact
++            return exact
++
++        return price if self.count_text else count_tokens
++
++    def _text_tokens(self, message: dict, thinks: bool) -> Optional[int]:
++        """Templates leave out the thoughts from before the last user message."""
++        if _has_non_text_part(message):
++            return None
++        calls = [call.get("function") or {} for call in message.get("tool_calls") or ()]
++        texts = [message.get("reasoning_content") if thinks else "", _text_of(message)]
++        texts += [f"{call.get('name')} {call.get('arguments')}" for call in calls]
++        return self.count_text("\n".join(filter(None, texts)))
++
+     def owns(self, message: dict) -> bool:
+         return id(message) in self._made
+ 
