@@ -34,7 +34,7 @@ class Srv:
 def prompts(S):   # the same construction as kldl3.py of the CUDA runs
     p = S["part"]; c = S["ncode"] * 34000 * 5; w = S["nprose"] * 34000 * 5; code = lzma.open(K + "/" + S["code_file"]).read().decode()[p * c:(p + 1) * c]; wiki = lzma.open(K + "/prose36.txt.xz").read().decode()[p * w:(p + 1) * w]
     C = http("tokenize", {"content": code})["tokens"]; Q = http("tokenize", {"content": wiki, "add_special": True})["tokens"][1:]; out = []
-    for j, t in enumerate(S["texts"]):
+    for j, t in zip(S.get("pick") or range(99), S["texts"]):
         L = S["plen"] + 211 * ((j + 5 * p) % 12); src, k = (Q, j) if j < S["nprose"] else (C, j - S["nprose"]); part = src[k * 32500 + 100:k * 32500 + 100 + L]; assert len(part) == L
         q = http("detokenize", {"tokens": part})["content"] + "\n\n" + ASK[(j + p) % 4]; x = http("apply-template", {"messages": [{"role": "user", "content": q}], "chat_template_kwargs": {"enable_thinking": False}})["prompt"]
         ids = http("tokenize", {"content": x, "add_special": not x.startswith("<bos>"), "parse_special": True})["tokens"]; assert len(ids) == t["n"], "%s text %d has %d tokens, the CUDA run had %d" % (S["name"], j, len(ids), t["n"]); out.append(ids)
