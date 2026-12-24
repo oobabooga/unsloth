@@ -14,7 +14,7 @@ LIMITS, written before the first run (o2 r21, 2026-12-24 04:12 PST):
 Forecast: A lowest free 10 to 150 MiB, B 20 to 180 MiB (one logged load at 11,264 tokens took 67 to 140 MiB more than its plan on one card and 133 MiB less on the other)."""
 import base64, concurrent.futures as cf, glob, json, os, re, statistics as st, subprocess, sys, threading, time, urllib.request
 H = os.path.dirname(os.path.abspath(__file__)); PORT = 18121; OUT = os.environ.get("LEAN_OUT", "out/run"); A = json.load(open(H + "/plans21.json"))
-CARD = os.environ.get("CARD_DIR")
+CARD = os.environ.get("CARD_DIR"); CUR = None; SRV = 0
 for d in glob.glob("/sys/class/drm/card*/device"):
     try:
         if int(open(d + "/mem_info_vram_total").read()) > 20 << 30: CARD = d
@@ -46,14 +46,14 @@ def session(BIN, MD, cell, r):
             with open(a, "rb", 0) as h:
                 while h.read(1 << 24): pass
     T = json.load(open(H + "/prompts.json"))["rounds"]; I = json.load(open(H + "/images.json")); X = {"cell": cell, "round": r, "plan": {k: p[k] for k in ("free", "ctx", "mm_cpu", "card", "tree")}, "err": "", "req": {}}
-    X["free0"] = (rd("vram_total") - rd("vram_used")) >> 20; X["gtt0"] = rd("gtt_used") >> 20; W = Watch(); W.start()
+    X["free0"] = (rd("vram_total") - rd("vram_used")) >> 20; X["gtt0"] = rd("gtt_used") >> 20; W = Watch(); globals()["CUR"] = W; W.start()
     pieces = [t[k] for t in T for k in ("pp8k", "d16k")]; k0 = (3 * r + ord(cell[0])) % len(pieces); pieces = pieces[k0:] + pieces[:k0]; long = "\n\n".join("Section %d%s%d.\n%s" % (r, cell, i, x[97 * r:]) for i, x in enumerate(pieces * 5))
     U = lambda s: [{"role": "user", "content": s}]
     def cut(n, off): # n tokens of the text from token off on
         return post("/detokenize", {"tokens": TK[off:off + n]})["content"]
     def pic(i): j = (3 * (r - 1) + i) % 6; b = base64.b64encode(open(H + "/img%d.jpg" % j, "rb").read()).decode(); v = ask([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b}}, {"type": "text", "text": ["Which number is written in this picture, and which shape and colour do you see?", "Read the number in the white box and name the large coloured shape.", "What is drawn here? Give the shape, its colour and the number."][i % 3] + " (%s%d)" % (cell, r)}]}], 400, True); v["number_ok"] = I["num"][j] in v["text"]; v["want"] = I["num"][j]; return v
     with open(lf, "w") as h:
-        P = subprocess.Popen([BIN + "/llama-server", *argv, "--host", "127.0.0.1", "--port", str(PORT)], stdout=h, stderr=subprocess.STDOUT, env=env)
+        P = subprocess.Popen([BIN + "/llama-server", *argv, "--host", "127.0.0.1", "--port", str(PORT)], stdout=h, stderr=subprocess.STDOUT, env=env); globals()["SRV"] = P.pid
         try:
             for _ in range(1200):
                 if P.poll() is not None: raise RuntimeError("server ended, rc %s" % P.returncode)
@@ -71,7 +71,7 @@ def session(BIN, MD, cell, r):
                 W.ph = "4 long chats"; n = int(0.238 * ctx)
                 with cf.ThreadPoolExecutor(4) as ex: X["req"]["4 long chats"] = list(ex.map(lambda i: ask(U("Long chat %d of start %d.\n\n" % (i, r) + cut(n, i * n // 2 + 333 * r) + "\n\nWrite about the text."), 200), range(4)))
             W.ph = "2 pictures"; X["req"]["2 pictures"] = [pic(1), pic(2)]; time.sleep(1)
-            if cell in ("S", "T"): # rule of 12-24 06:43: about 60 ordinary prompts of 3,000 to 9,000 tokens, then repeated texts, lowest free memory at the END
+            if cell != "P": # rule of 12-24 06:43: about 60 ordinary prompts of 3,000 to 9,000 tokens, then repeated texts, lowest free memory at the END
                 W.ph = "60 prompts"; X["req"]["60 prompts"] = [ask(U("Paper %d of start %d.\n\n" % (i, r) + cut(3000 + (1709 * i) % 5900, (5231 * i + 911 * r) % (len(TK) - 9000)) + "\n\nWhat is it about?"), 24) for i in range(60)]
             if cell != "P": # added 05:20 PST after the runs on pod 10003: guessed text (n-gram drafts of up to 64 tokens) needs buffers for many output rows, one draft of 25 tokens took 42 MiB there
                 rep = lambda i, n: ask(U("Repeat the following text word for word, without any comment.\n\n" + cut(n, 9000 * i + 555 * r)), 1500, True)
@@ -84,7 +84,7 @@ def session(BIN, MD, cell, r):
             W.ph = "end"; P.terminate()
             try: P.wait(60)
             except Exception: P.kill()
-            W.stop.set()
+            W.stop.set(); globals()["CUR"] = None; globals()["SRV"] = 0
     G = open(lf, errors="replace").read(); el = time.time() - W.t; X.update(phases=W.d, samples_per_s=round(W.n / el, 1), gap=round(W.gap, 3), low=min(v[0] for k, v in W.d.items() if k != "end"), trace=W.tr[:4000])
     X["n_ctx"] = [int(x) for x in re.findall(r"llama_context: n_ctx\s*= (\d+)", G)[:2]]; X["n_seq"] = [int(x) for x in re.findall(r"llama_context: n_seq_max\s*= (\d+)", G)[:1]]; X["buffers"] = sorted(set(re.sub(r"\s+", " ", x) for x in re.findall(r"((?:ROCm0|ROCm_Host|CPU[A-Za-z_]*)\s+(?:model|KV|RS|compute|output)\s+buffer size\s*=\s*[\d.]+ MiB)", G)))
     X["clip"] = re.findall(r"[^\n]*(?:mtmd_backends: using|mtmd_context: )[^\n]*", G)[:4]; X["encode_ms"] = [int(x) for x in re.findall(r"(?:image|slice)[^\n]*?encoded in (\d+) ms", G)]; X["seen_free"] = re.findall(r"ROCm0\s*: [^\n]*?(\d+) MiB free", G)[:1]
