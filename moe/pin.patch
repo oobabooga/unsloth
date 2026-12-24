@@ -1,0 +1,972 @@
+diff --git a/ggml/src/ggml-cuda/fattn-banded.cu b/ggml/src/ggml-cuda/fattn-banded.cu
+index 587fd1ec3dd7..34e297b35bbe 100644
+--- a/ggml/src/ggml-cuda/fattn-banded.cu
++++ b/ggml/src/ggml-cuda/fattn-banded.cu
+@@ -2089,6 +2089,12 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
+         return;
+     }
+ 
++#ifdef GGML_USE_HIP
++    if (ggml_cuda_flash_attn_ext_banded_rdna_128(ctx, dst)) {
++        return;
++    }
++#endif // GGML_USE_HIP
++
+     if (sinks && fattn_banded_mma_usable(ctx.device, dst)) {
+         fattn_banded_mma_launch(ctx, dst, scale, rel_extent);
+         return;
+diff --git a/ggml/src/ggml-cuda/fattn-banded.cuh b/ggml/src/ggml-cuda/fattn-banded.cuh
+index 9743c1015511..0b6211085934 100644
+--- a/ggml/src/ggml-cuda/fattn-banded.cuh
++++ b/ggml/src/ggml-cuda/fattn-banded.cuh
+@@ -5,3 +5,10 @@
+ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * dst);
++
++#ifdef GGML_USE_HIP
++// prompts of heads of size 128 on RDNA3 and RDNA4 (fattn-rdna-128.cu, GGML_HIP_FA_128_BANDED=1); false: not handled, use the kernels of fattn-banded.cu
++bool ggml_cuda_flash_attn_ext_banded_rdna_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// whether it runs the prompts of a model with such heads and K/V
++bool ggml_cuda_flash_attn_ext_rdna_128_prompts(int device, ggml_type type_k, ggml_type type_v, int64_t n_embd_head);
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-128.cu b/ggml/src/ggml-cuda/fattn-rdna-128.cu
+new file mode 100644
+index 000000000000..d9d85b0c0e03
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-128.cu
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// GGML_HIP_FA_128_BANDED=1 (default off): prompt attention of heads of size 128 with a relative bias (Inkling 2) on RDNA3, RDNA3.5 and RDNA4 with
++// fattn-rdna-128.cuh. The model then takes the banded attention for its prompts, which needs no bias index per query and cell, and with the
++// positions no mask either. Batches of 9 queries and more with F16 K/V; smaller ones and other types keep their kernels.
++#include "common.cuh"
++#include "fattn-banded.cuh"
++
++#include "ggml-impl.h"
++
++#include <atomic>
++#include <cinttypes>
++#include <cstdlib>
++
++#ifdef GGML_USE_HIP
++#include "fattn-rdna-128.cuh"
++
++static bool fa128_enabled(const int device) {
++    static const bool enabled = getenv("GGML_HIP_FA_128_BANDED") && atoi(getenv("GGML_HIP_FA_128_BANDED")) != 0;
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return enabled && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
++}
++
++bool ggml_cuda_flash_attn_ext_rdna_128_prompts(const int device, const ggml_type type_k, const ggml_type type_v, const int64_t n_embd_head) {
++    return fa128_enabled(device) && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 && n_embd_head == FA128_D;
++}
++
++static bool fa128_applies(const int device, const ggml_tensor * dst) {
++    if (!fa128_enabled(device) || dst->op != GGML_OP_FLASH_ATTN_EXT_BANDED) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * sinks = dst->src[4], * rel = dst->src[6];
++    const ggml_tensor * k_pos = dst->src[7], * q_seq = dst->src[9];
++    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || rel->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            q->ne[0] != FA128_D || k->ne[0] != FA128_D || v->ne[0] != FA128_D || q->ne[1] < 9 || k->ne[1] > (int64_t) FA128_MW*32*FA128_NB ||
++            q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || rel->ne[3] != 1 || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] ||
++            q->ne[2] % k->ne[2] != 0 || q->ne[2]/k->ne[2] > FA128_NC || !ggml_is_contiguous(dst) || rel->nb[0] != sizeof(float)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { q, k, v }) {
++        if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || (uintptr_t) t->data % 16 != 0) {
++            return false;
++        }
++    }
++    if ((uintptr_t) dst->data % 16 != 0 || (k_pos && !q_seq && k_pos->ne[1] != 1) || (sinks && sinks->type != GGML_TYPE_F32)) {
++        return false;
++    }
++    return !m || (m->type == GGML_TYPE_F16 && m->nb[0] == 2 && m->nb[1] % 16 == 0 && (uintptr_t) m->data % 16 == 0 &&
++        m->ne[0] >= k->ne[1] && m->ne[1] >= q->ne[1] && m->ne[2] == 1 && m->ne[3] == 1);
++}
++
++template <bool MASK, bool POS>
++static void fa128_launch(fa128_args & a, uint4 * map, const int n_head_kv, cudaStream_t stream) {
++    const int nqb = FA128_NC/a.gqa, n_qb = (a.n_q + nqb - 1)/nqb;
++    fa128_map<MASK, POS><<<dim3(a.nw, n_qb, 1), 256, 0, stream>>>(a, map);
++    a.map = map;
++    fa128_kernel<MASK, POS><<<dim3(n_qb, n_head_kv, 1), FA128_NT, 0, stream>>>(a);
++}
++
++bool ggml_cuda_flash_attn_ext_banded_rdna_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (!fa128_applies(ctx.device, dst)) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * sinks = dst->src[4], * rel = dst->src[6];
++    const ggml_tensor * k_pos = dst->src[7], * q_pos = dst->src[8], * q_seq = dst->src[9];
++
++    fa128_args a;
++    a.q      = (const float *)    q->data;
++    a.k      = (const _Float16 *) k->data;
++    a.v      = (const _Float16 *) v->data;
++    a.mask   = m     ? (const _Float16 *) m->data     : nullptr;
++    a.rel    = (const float *)    rel->data;
++    a.sinks  = sinks ? (const float *)    sinks->data : nullptr;
++    a.k_pos  = k_pos ? (const int32_t *)  k_pos->data : nullptr;
++    a.q_pos  = k_pos ? (const int32_t *)  q_pos->data : nullptr;
++    a.q_seq  = q_seq ? (const int32_t *)  q_seq->data : nullptr;
++    a.map    = nullptr;
++    a.dst    = (float *) dst->data;
++    a.n_q    = q->ne[1];
++    a.n_kv   = k->ne[1];
++    a.gqa    = q->ne[2]/k->ne[2];
++    a.n_head = q->ne[2];
++    a.extent = rel->ne[0];
++    a.causal = ggml_flash_attn_ext_banded_is_causal(dst);
++    a.nw     = (a.n_kv + 32*FA128_NB - 1)/(32*FA128_NB);
++    a.scale  = ggml_get_op_params_f32(dst, 0);
++    a.sq1    = q->nb[1]/4;
++    a.sq2    = q->nb[2]/4;
++    a.sk1    = k->nb[1]/2;
++    a.sk2    = k->nb[2]/2;
++    a.sv1    = v->nb[1]/2;
++    a.sv2    = v->nb[2]/2;
++    a.sm1    = m ? m->nb[1]/2 : 0;
++    a.sr1    = rel->nb[1]/4;
++    a.sr2    = rel->nb[2]/4;
++    a.ss1    = sinks && sinks->ne[1] > 1 ? sinks->nb[1]/4 : 0;
++    a.sp1    = k_pos ? k_pos->ne[0] : 0;
++
++    static std::atomic<int64_t> n_launch{0};
++    const int64_t n = ++n_launch;
++    if ((n & (n - 1)) == 0) {
++        GGML_LOG_INFO("%s: grouped head-128 prompt attention with a relative bias, launch %" PRId64 " (n_q=%d, n_kv=%d, %s%s)\n", __func__, n, a.n_q, a.n_kv,
++            m ? "mask" : a.causal ? "causal" : "no mask", k_pos ? ", positions" : "");
++    }
++
++    const int64_t nqb = FA128_NC/a.gqa;
++    ggml_cuda_pool_alloc<uint4> map(ctx.pool(), a.nw*((a.n_q + nqb - 1)/nqb));
++    if (m) {
++        k_pos ? fa128_launch<true,  true>(a, map.get(), k->ne[2], ctx.stream()) : fa128_launch<true,  false>(a, map.get(), k->ne[2], ctx.stream());
++    } else {
++        k_pos ? fa128_launch<false, true>(a, map.get(), k->ne[2], ctx.stream()) : fa128_launch<false, false>(a, map.get(), k->ne[2], ctx.stream());
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-128.cuh b/ggml/src/ggml-cuda/fattn-rdna-128.cuh
+new file mode 100644
+index 000000000000..9e261f313ed7
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-128.cuh
+@@ -0,0 +1,347 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// RDNA3, RDNA3.5 and RDNA4: prompt attention with a relative bias (GGML_OP_FLASH_ATTN_EXT_BANDED), heads of size 128, F16 K/V, fp16 matrix
++// instructions, every sum in fp32.
++//
++// One block owns up to 128 Q columns: all heads of one K/V head x 128/heads queries. It works on tiles of 64 cells and skips the tiles that
++// none of its queries reads, so a sliding window costs its own length and not the length of the cache. Tiles that every query reads and that
++// are past the bias of every query need neither the mask nor the bias (fa128_map finds both kinds).
++// 16 waves = 8 groups of 16 columns x 2:
++//   K*Q:  each wave has 32 of the 64 cells and the whole head (Q: 32 registers),
++//   V*KQ: each wave has all 64 cells and half of the head (fp32 sum: 32 registers).
++#pragma once
++
++#include "wmma-weights.cuh"
++
++#define FA128_NT 512  // threads per block
++#define FA128_NC 128  // Q columns per block
++#define FA128_NB 64   // cells per tile
++#define FA128_D  128
++#define FA128_MW 512  // most words of the tile map: 32 tiles each, 1M cells
++#define FA128_ONE 16384.0f // 2^14, the weight of the largest value: the normal range of fp16 then reaches down to 2^-28 of it
++
++// at most 192 vector registers: two blocks (32 waves) then fit on the 4 x 1,536 registers of a workgroup processor
++#ifdef __AMDGCN__
++#define FA128_VGPRS __attribute__((amdgpu_num_vgpr(192)))
++#else
++#define FA128_VGPRS
++#endif
++
++struct fa128_args {
++    const float    * q;     // [128, n_q, n_head]
++    const _Float16 * k;     // [128, n_kv, n_head_kv]
++    const _Float16 * v;
++    const _Float16 * mask;  // [n_kv, n_q] or null
++    const float    * rel;   // [extent, n_head, n_q]: bias of query q at distance d
++    const float    * sinks; // [n_head, n_q] or null: logit of an entry with the value 0
++    const int32_t  * k_pos; // [n_kv, rows] or null: position of each cell, negative = none
++    const int32_t  * q_pos; // [n_q]
++    const int32_t  * q_seq; // [n_q] or null: row of k_pos of each query
++    const uint4    * map;   // [nw, blocks of queries], see fa128_map
++    float          * dst;   // [128, n_head, n_q]
++    int     n_q, n_kv, gqa, n_head, extent, causal, nw;
++    float   scale;
++    int64_t sq1, sq2, sk1, sk2, sv1, sv2, sm1, sr1, sr2, ss1, sp1; // strides in values
++};
++
++// distance of query iq to cell c, -1 for a cell without a position
++template <bool POS>
++static __device__ __forceinline__ int fa128_dist(const fa128_args & a, const int32_t * kp, const int qp, const int iq, const int c) {
++    if constexpr (POS) {
++        const int key = kp[c];
++        return key < 0 ? -1 : qp - key;
++    } else {
++        return iq + a.n_kv - a.n_q - c;
++    }
++}
++
++// The tiles of each block of queries, one bit per tile:
++//   x: some query reads a cell of it
++//   y: it needs the mask or the bias: some query does not read all of its cells, or is within the extent of the bias
++//   z: it is read cell by cell: past the end of the cache, or the distance does not fall by one from cell to cell
++// blockIdx.x: word (32 tiles), blockIdx.y: block of queries; a thread has 8 cells
++template <bool MASK, bool POS>
++static __global__ void __launch_bounds__(256) fa128_map(const fa128_args a, uint4 * __restrict__ map) {
++    __shared__ uint32_t bits[3];
++    const int tid = threadIdx.x, c0 = 32*FA128_NB*blockIdx.x + 8*tid, c1 = c0 & ~(FA128_NB - 1);
++    const int nqb = FA128_NC/a.gqa, iq0 = blockIdx.y*nqb, n = min(nqb, a.n_q - iq0);
++    if (tid < 3) {
++        bits[tid] = 0;
++    }
++    __syncthreads();
++    bool x = false, y = c0 + 8 > a.n_kv, z = y;
++    for (int i = 0; i < n && c0 < a.n_kv; ++i) {
++        const int iq = iq0 + i;
++        const int32_t * kp = POS ? a.k_pos + (a.q_seq ? a.q_seq[iq]*a.sp1 : 0) : nullptr;
++        const int       qp = POS ? a.q_pos[iq] : 0;
++        const int     d0 = fa128_dist<POS>(a, kp, qp, iq, c1) - (c0 - c1);
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            if (c0 + c < a.n_kv) {
++                const int dist = fa128_dist<POS>(a, kp, qp, iq, c0 + c);
++                const uint16_t h = MASK ? ((const uint16_t *) a.mask)[iq*a.sm1 + c0 + c] : 0;
++                const bool vis = MASK ? h != 0xFC00 : !a.causal || dist >= 0;
++                x |= vis;
++                y |= !vis || h != 0 || (dist >= 0 && dist < a.extent);
++                z |= dist != d0 - c;
++            }
++        }
++    }
++    if (x) {
++        atomicOr(&bits[0], 1u << (tid >> 3));
++    }
++    if (y) {
++        atomicOr(&bits[1], 1u << (tid >> 3));
++    }
++    if (z) {
++        atomicOr(&bits[2], 1u << (tid >> 3));
++    }
++    __syncthreads();
++    if (tid == 0) {
++        map[(int64_t) blockIdx.y*a.nw + blockIdx.x] = make_uint4(bits[0], bits[1], bits[2], 0);
++    }
++}
++
++#ifdef MOE_FFN_WMMA_DEVICE
++// low 3 bits of the lane that holds row r of a tile: the chunks of 8 values of a row are mixed with it, so that the lanes of one access hit
++// different banks
++static __device__ __forceinline__ constexpr int fa128_swz(const int r) {
++#ifdef MOE_FFN_WMMA_GFX11
++    return (((r & 7) << 1) | (r >> 3)) & 7;
++#else
++    return r & 7;
++#endif
++}
++static __device__ __forceinline__ float fa128_exp2(const float x) { return __builtin_amdgcn_exp2f(x); } // 0 for -inf
++// sum + the 8 values
++static __device__ __forceinline__ float fa128_sum(const moe_h8 v, float sum) {
++    const uint4 p = __builtin_bit_cast(uint4, v);
++    const uint32_t w[4] = { p.x, p.y, p.z, p.w };
++    const moe_h2 one = { (_Float16) 1.0f, (_Float16) 1.0f };
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        sum = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_h2, w[i]), one, sum, false);
++    }
++    return sum;
++}
++#endif // MOE_FFN_WMMA_DEVICE
++
++// blockIdx.x: block of queries, blockIdx.y: K/V head
++template <bool MASK, bool POS>
++static __global__ void __launch_bounds__(FA128_NT, 2) FA128_VGPRS fa128_kernel(const fa128_args a) {
++#ifdef MOE_FFN_WMMA_DEVICE
++    __shared__ __align__(16) _Float16 tk[FA128_NB*FA128_D];   // [cell][dim]
++    __shared__ __align__(16) _Float16 tv[FA128_D*FA128_NB];   // [dim][cell]
++    __shared__ __align__(16) _Float16 wgt[FA128_NC*FA128_NB]; // [column][cell]
++    __shared__ __align__(16) float    red[FA128_NC][4];
++    __shared__ __align__(16) uint4    map[FA128_MW];
++
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
++    const int cg = wave & 7, s = wave >> 3;
++    const int col = 16*cg + l16, nqb = FA128_NC/a.gqa, jq = col/a.gqa;
++    const int iq0 = blockIdx.x*nqb, ih = blockIdx.y*a.gqa + col % a.gqa;
++    const bool on = jq < nqb && iq0 + jq < a.n_q;
++    const int iq = on ? iq0 + jq : iq0;
++    const _Float16 * kh = a.k + blockIdx.y*a.sk2, * vh = a.v + blockIdx.y*a.sv2;
++    const float    * rp = a.rel + ih*a.sr1 + iq*a.sr2;
++    const int32_t  * kp = POS ? a.k_pos + (a.q_seq ? a.q_seq[iq]*a.sp1 : 0) : nullptr;
++    const int        qp = POS ? a.q_pos[iq] : 0;
++    const int n_kt = (a.n_kv + FA128_NB - 1)/FA128_NB;
++
++    // addresses in the tiles
++    const int ra = moe_row(l16), rs = fa128_swz(ra), cs = l16 & 7;
++    moe_adr ka[4], va[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        ka[i] = moe_chunk((32*s + ra)*FA128_D,  2*i, rs, hi);
++        va[i] = moe_chunk((64*s + ra)*FA128_NB, 2*i, rs, hi);
++    }
++    // K/V tile loads: a wave has 8 cells x 64 dims, a thread 16 dims
++    const int lc = 8*(wave & 7) + (lane & 7), ld = 64*(wave >> 3) + 16*(lane >> 3), ks = fa128_swz(lc & 15);
++    const auto load = [&](const _Float16 * h, const int64_t s1, const int t, uint4 & x0, uint4 & x1) {
++        const _Float16 * p = h + min(t*FA128_NB + lc, a.n_kv - 1)*s1 + ld;
++        x0 = ((const uint4 *) p)[0];
++        x1 = ((const uint4 *) p)[1];
++    };
++    const auto store_k = [&](const uint4 x0, const uint4 x1) {
++        *(uint4 *) &tk[lc*FA128_D + (((ld >> 3) + 0) ^ ks)*8] = x0;
++        *(uint4 *) &tk[lc*FA128_D + (((ld >> 3) + 1) ^ ks)*8] = x1;
++    };
++
++    moe_h8 Q[8]; // values 8*hi .. 8*hi + 7 of each group of 16: the other half comes from the other half of the wave at each use
++    {
++        const float * p = a.q + ih*a.sq2 + iq*a.sq1 + 8*hi;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const float4 x = ((const float4 *) (p + 16*i))[0], y = ((const float4 *) (p + 16*i))[1];
++            Q[i] = moe_h8{ (_Float16) (x.x*a.scale), (_Float16) (x.y*a.scale), (_Float16) (x.z*a.scale), (_Float16) (x.w*a.scale),
++                           (_Float16) (y.x*a.scale), (_Float16) (y.y*a.scale), (_Float16) (y.z*a.scale), (_Float16) (y.w*a.scale) };
++        }
++    }
++    moe_f8 acc[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        acc[i] = moe_f8{0, 0, 0, 0, 0, 0, 0, 0};
++    }
++    // the sink has the value 0: it only counts in the sum of the weights
++    float kq_max = a.sinks ? a.sinks[iq*a.ss1 + ih] : -1e30f;
++    float sum    = a.sinks && s == 0 && hi == 0 ? FA128_ONE : 0.0f;
++
++    for (int i = tid; i < a.nw; i += FA128_NT) {
++        map[i] = a.map[(int64_t) blockIdx.x*a.nw + i];
++    }
++    __syncthreads();
++    const auto next = [&](int t) { // the first tile from t on that a query of the block reads
++        while (t < n_kt) {
++            const uint32_t b = map[t >> 5].x >> (t & 31);
++            if (b) {
++                return t + __ffs(b) - 1;
++            }
++            t = (t | 31) + 1;
++        }
++        return n_kt;
++    };
++
++    int t = next(0);
++    uint4 k0 = make_uint4(0, 0, 0, 0), k1 = k0;
++    if (t < n_kt) {
++        load(kh, a.sk1, t, k0, k1);
++        store_k(k0, k1);
++    }
++#pragma unroll 1
++    while (t < n_kt) {
++        const int tn = next(t + 1);
++        uint4 v0, v1;
++        load(vh, a.sv1, t, v0, v1);
++        if (tn < n_kt) {
++            load(kh, a.sk1, tn, k0, k1);
++        }
++        __syncthreads(); // tk is this tile, tv is free
++
++        moe_f8 d[2] = { {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0} };
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const moe_hv b = moe_from_halves(moe_here(Q[i]), hi);
++#pragma unroll
++            for (int g = 0; g < 2; ++g) {
++                d[g] = moe_here(moe_wmma(moe_ldk(&tk[16*g*FA128_D + 64*(i >> 2)], ka[i & 3]), b, d[g]));
++            }
++        }
++        // d[g][c]: cell 32*s + 16*g + 8*hi + c of the tile
++        const uint32_t tb = 1u << (t & 31);
++        if (map[t >> 5].z & tb & map[t >> 5].y) {
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const int g = j >> 3, c = j & 7, cell = t*FA128_NB + 32*s + 16*g + 8*hi + c;
++                float x = -INFINITY;
++                if (cell < a.n_kv) {
++                    const int dist = fa128_dist<POS>(a, kp, qp, iq, cell);
++                    x = MASK ? (float) a.mask[iq*a.sm1 + cell] : a.causal && dist < 0 ? -INFINITY : 0.0f;
++                    if (dist >= 0 && dist < a.extent) {
++                        x += rp[dist];
++                    }
++                }
++                d[g][c] = moe_here(d[g][c] + x);
++            }
++        } else if (map[t >> 5].y & tb) {
++            const int d0 = fa128_dist<POS>(a, kp, qp, iq, t*FA128_NB) - 32*s - 8*hi;
++#pragma unroll
++            for (int g = 0; g < 2; ++g) {
++                const int dg = d0 - 16*g; // distance of c = 0
++                if (dg >= 7 && dg < a.extent) {
++                    float r[8];
++                    memcpy(r, rp + dg - 7, sizeof(r));
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] += r[7 - c];
++                    }
++                } else if (dg >= 0 && dg < a.extent + 7) {
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        if (dg - c >= 0 && dg - c < a.extent) {
++                            d[g][c] += rp[dg - c];
++                        }
++                    }
++                }
++                if constexpr (MASK) {
++                    const moe_h8 m = moe_ld8(a.mask + iq*a.sm1 + t*FA128_NB + 32*s + 16*g + 8*hi);
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] += (float) m[c];
++                    }
++                } else if (a.causal) {
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] = c <= dg ? d[g][c] : -INFINITY;
++                    }
++                }
++            }
++        }
++        float mx = -INFINITY;
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            mx = fmaxf(mx, fmaxf(d[0][c], d[1][c]));
++        }
++        red[col][2*s + hi] = mx;
++        {   // V, transposed: [dim][cell]
++            const uint32_t w[8] = { v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w };
++#pragma unroll
++            for (int i = 0; i < 16; ++i) {
++                ((uint16_t *) tv)[(ld + i)*FA128_NB + ((lc >> 3) ^ fa128_swz(i))*8 + (lc & 7)] = (uint16_t) (w[i >> 1] >> (16*(i & 1)));
++            }
++        }
++        __syncthreads();
++
++        const float4 r = *(const float4 *) red[col];
++        mx = fmaxf(kq_max, fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w)));
++        if (mx != kq_max) {
++            const float f = fa128_exp2((kq_max - mx)*1.44269504f);
++            kq_max = mx;
++            sum *= f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                acc[i] *= f;
++            }
++        }
++#pragma unroll
++        for (int g = 0; g < 2; ++g) {
++            moe_h8 wh;
++#pragma unroll
++            for (int c = 0; c < 8; ++c) {
++                wh[c] = (_Float16) fa128_exp2((d[g][c] - kq_max)*1.44269504f + 14.0f);
++            }
++            sum = fa128_sum(wh, sum);
++            *(uint4 *) &wgt[col*FA128_NB + ((4*s + 2*g + hi) ^ cs)*8] = __builtin_bit_cast(uint4, wh);
++        }
++        if (tn < n_kt) {
++            store_k(k0, k1);
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const moe_hv b = moe_here(moe_ldk(&wgt[col*FA128_NB], 2*j, cs, hi));
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                acc[i] = moe_here(moe_wmma(moe_ldk(&tv[16*FA128_NB*i], va[j]), b, acc[i]));
++            }
++        }
++        t = tn;
++    }
++
++    red[col][2*s + hi] = sum;
++    __syncthreads();
++    const float4 r = *(const float4 *) red[col];
++    const float  n = r.x + r.y + r.z + r.w, f = n > 0.0f ? 1.0f/n : 0.0f;
++    if (on) {
++        float * o = a.dst + ((int64_t) iq*a.n_head + ih)*FA128_D + 64*s + 8*hi;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const moe_f8 x = acc[i]*f;
++            ((float4 *) (o + 16*i))[0] = make_float4(x[0], x[1], x[2], x[3]);
++            ((float4 *) (o + 16*i))[1] = make_float4(x[4], x[5], x[6], x[7]);
++        }
++    }
++#else
++    (void) a;
++#endif // MOE_FFN_WMMA_DEVICE
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 44424f7f1f0b..00f216044a56 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6761,6 +6761,17 @@ static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
+ }
+ #endif
+ 
++// whether a prompt batch of the banded attention runs on a matrix kernel of an AMD device: the model then prefers it to the dense attention
++static bool ggml_backend_cuda_banded_prompts(ggml_backend_dev_t dev, enum ggml_type type_k, enum ggml_type type_v, int64_t n_embd_head) {
++#ifdef GGML_USE_HIP
++    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
++    return ggml_cuda_flash_attn_ext_rdna_128_prompts(dev_ctx->device, type_k, type_v, n_embd_head);
++#else
++    GGML_UNUSED(dev); GGML_UNUSED(type_k); GGML_UNUSED(type_v); GGML_UNUSED(n_embd_head);
++    return false;
++#endif // GGML_USE_HIP
++}
++
+ // many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
+ // Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
+ // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
+@@ -7004,6 +7015,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
+         return (void *)ggml_backend_cuda_copy_regions_async;
+     }
++    if (strcmp(name, "ggml_backend_banded_prompts") == 0) {
++        return (void *)ggml_backend_cuda_banded_prompts;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/ggml/src/ggml-cuda/moe-ffn-wmma-fuse.cuh b/ggml/src/ggml-cuda/moe-ffn-wmma-fuse.cuh
+index 77e04080894c..91b5343d4abd 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-wmma-fuse.cuh
++++ b/ggml/src/ggml-cuda/moe-ffn-wmma-fuse.cuh
+@@ -8,6 +8,9 @@ struct ggml_cuda_moe_ffn_wmma {
+     const ggml_tensor * up   = nullptr;
+     const ggml_tensor * down = nullptr;
+     int                 next = 0; // index of the node after down, the weighted sum has to start there
++    bool                situ = false; // Inkling 2: gate == up is one product with the rows of gate, then those of up, and the activation below
++    float               s[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    float               b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ };
+ 
+ // node i starts a routed SwiGLU block that the RDNA4 kernels can take (GGML_HIP_MOE_FFN_WMMA=1), see moe-ffn-wmma.cu
+diff --git a/ggml/src/ggml-cuda/moe-ffn-wmma.cu b/ggml/src/ggml-cuda/moe-ffn-wmma.cu
+index 374ef0d31079..505125970296 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-wmma.cu
++++ b/ggml/src/ggml-cuda/moe-ffn-wmma.cu
+@@ -2,6 +2,7 @@
+ // GGML_HIP_MOE_FFN_WMMA=1 (default off): the routed feed-forward block of a MoE model in prompts on RDNA4,
+ //
+ //   MUL_MAT_ID (gate), MUL_MAT_ID (up), GLU (SwiGLU), MUL_MAT_ID (down), then the weighted sum over the used experts
++//   MUL_MAT_ID (gate and up in one matrix), the 11 nodes of the SiTU activation, MUL_MAT_ID (down), then the weighted sum (Inkling 2)
+ //
+ // in three launches after one sort of the routed ids: gate, up and their product, down, sum. The int8 path sorts the ids and quantizes its
+ // input once per product. The products use fp16 cooperative matrix instructions on dequantized weights and unquantized activations, so the
+@@ -33,20 +34,86 @@ static int64_t moe_ffn_wmma_min_tokens() {
+ }
+ 
+ static bool moe_ffn_type_ok(const ggml_type t) {
+-    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0;
++    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_NVFP4;
+ }
+ 
+ static bool moe_ffn_weights_ok(const ggml_tensor * w) {
+-    return moe_ffn_type_ok(w->type) && ggml_is_contiguous(w) && w->ne[3] == 1 && w->ne[0] % (w->type == GGML_TYPE_Q8_0 ? 64 : 256) == 0 &&
++    return moe_ffn_type_ok(w->type) && ggml_is_contiguous(w) && w->ne[3] == 1 && w->ne[0] % (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_NVFP4 ? 64 : 256) == 0 &&
+         (uintptr_t) w->data % 16 == 0;
+ }
+ 
++// no factor for the weights, or one per expert
++static bool moe_ffn_scale_ok(const ggml_tensor * mm) {
++    const ggml_tensor * s = ggml_get_src_scale(mm, 0);
++    return ggml_get_src_scale(mm, 1) == nullptr && (!s || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == mm->src[0]->ne[2]));
++}
++
++static bool moe_ffn_situ_match(const ggml_cgraph * cgraph, const int i, ggml_cuda_moe_ffn_wmma & m) {
++    static constexpr ggml_op ops[] = {
++        GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_VIEW,
++        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_MUL_MAT_ID,
++    };
++    constexpr int n = sizeof(ops)/sizeof(ops[0]);
++    if (i + n > cgraph->n_nodes) {
++        return false;
++    }
++    int idx[n];
++    for (int k = 0; k < n; ++k) {
++        if (cgraph->nodes[i + k]->op != ops[k] || cgraph->nodes[i + k]->type != GGML_TYPE_F32) {
++            return false;
++        }
++        idx[k] = i + k;
++    }
++    ggml_tensor ** nd = cgraph->nodes + i;
++    const ggml_tensor * gu = nd[0], * gate = nd[1], * up = nd[7], * down = nd[12];
++    const int64_t n_ff = gate->ne[0];
++    const auto is_mul_of = [](const ggml_tensor * t, const ggml_tensor * x, const ggml_tensor * y) {
++        return (t->src[0] == x && t->src[1] == y) || (t->src[0] == y && t->src[1] == x);
++    };
++    if (gate->view_src != gu || gate->view_offs != 0 || up->view_src != gu || up->view_offs != n_ff*sizeof(float) || gu->ne[0] != 2*n_ff ||
++            !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, nd[11]) || gate->nb[1] != gu->nb[1] || gate->nb[2] != gu->nb[2] ||
++            up->nb[1] != gu->nb[1] || up->nb[2] != gu->nb[2] || gate->ne[1] != gu->ne[1] || gate->ne[2] != gu->ne[2] ||
++            ggml_get_unary_op(nd[3]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH ||
++            nd[2]->src[0] != gate || nd[3]->src[0] != nd[2] || nd[4]->src[0] != nd[3] || nd[5]->src[0] != gate || !is_mul_of(nd[6], nd[4], nd[5]) ||
++            nd[8]->src[0] != up || nd[9]->src[0] != nd[8] || nd[10]->src[0] != nd[9] || !is_mul_of(nd[11], nd[6], nd[10]) || down->src[1] != nd[11]) {
++        return false;
++    }
++    const int out = i + n - 1;
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &out, 1) || !ggml_node_has_n_uses(cgraph, out, 1) || (down->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++    const ggml_tensor * x = gu->src[1], * ids = gu->src[2], * wg = gu->src[0], * wd = down->src[0];
++    const int64_t n_embd = x->ne[0], n_tokens = x->ne[2], n_used = ids->ne[0];
++    if (down->src[2] != ids || !ggml_is_contiguous(gu) || !ggml_is_contiguous(down) || !moe_ffn_weights_ok(wg) || !moe_ffn_weights_ok(wd) ||
++            !moe_ffn_scale_ok(gu) || !moe_ffn_scale_ok(down) || wd->ne[2] != wg->ne[2] || wg->ne[1] != 2*n_ff || wd->ne[0] != n_ff ||
++            x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[1] != 1 || x->ne[3] != 1 || (uintptr_t) x->data % 16 != 0 ||
++            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 || ids->ne[1] != n_tokens ||
++            n_ff % (MOE_FFN_BM/2) != 0 || down->ne[0] % MOE_FFN_BM != 0 || n_embd % 4 != 0 ||
++            wg->ne[2] + n_tokens*n_used/MOE_FFN_BN + 1 > 65535) { // grid
++        return false;
++    }
++    m.gate = gu;
++    m.up   = gu;
++    m.down = down;
++    m.next = i + n;
++    m.situ = true;
++    const int k[4] = { 2, 4, 8, 10 };
++    for (int j = 0; j < 4; ++j) {
++        m.s[j] = ggml_get_op_params_f32(nd[k[j]], 0);
++        m.b[j] = ggml_get_op_params_f32(nd[k[j]], 1);
++    }
++    return true;
++}
++
+ bool ggml_cuda_moe_ffn_wmma_match(const ggml_cgraph * cgraph, const int i, ggml_cuda_moe_ffn_wmma & m) {
+     const ggml_tensor * a = cgraph->nodes[i];
+     if (a->op != GGML_OP_MUL_MAT_ID || !moe_ffn_wmma_enabled() || a->src[1]->ne[2] < moe_ffn_wmma_min_tokens() ||
+             !MOE_FFN_WMMA_CC(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+         return false;
+     }
++    if (moe_ffn_situ_match(cgraph, i, m)) {
++        return true;
++    }
+     int idx[4];
+     int n = 0;
+     for (int j = i; j < cgraph->n_nodes && n < 4; ++j) {
+@@ -101,18 +168,19 @@ bool ggml_cuda_moe_ffn_wmma_match(const ggml_cgraph * cgraph, const int i, ggml_
+     return true;
+ }
+ 
+-template <bool GU>
++template <int GU>
+ static void moe_ffn_launch(const ggml_type type, const dim3 grid, cudaStream_t stream,
+         const void * w0, const void * w1, const int64_t expert_bytes, const int64_t row_bytes, const ggml_cuda_mm_id_tile_spec * tiles,
+-        const int32_t * rows_in, const _Float16 * act, _Float16 * out, const int K, const int M) {
++        const int32_t * rows_in, const _Float16 * act, _Float16 * out, const int K, const int M, const ggml_tensor * w_scale, const moe_ffn_situ & situ) {
+ #define MOE_FFN_CASE(T) case T: \
+         moe_ffn_wmma_kernel<T, GU><<<grid, MOE_FFN_NTHREADS, 0, stream>>>((const uint8_t *) w0, (const uint8_t *) w1, expert_bytes, row_bytes, \
+-            tiles, rows_in, act, out, K, M); break
++            tiles, rows_in, act, out, K, M, w_scale ? (const float *) w_scale->data : nullptr, situ); break
+     switch (type) {
+         MOE_FFN_CASE(GGML_TYPE_Q4_K);
+         MOE_FFN_CASE(GGML_TYPE_Q5_K);
+         MOE_FFN_CASE(GGML_TYPE_Q6_K);
+         MOE_FFN_CASE(GGML_TYPE_Q8_0);
++        MOE_FFN_CASE(GGML_TYPE_NVFP4);
+         default: GGML_ABORT("fatal error");
+     }
+ #undef MOE_FFN_CASE
+@@ -122,7 +190,7 @@ static void moe_ffn_launch(const ggml_type type, const dim3 grid, cudaStream_t s
+ void ggml_cuda_op_moe_ffn_wmma(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_ffn_wmma & m, const ggml_tensor * weights, ggml_tensor * dst) {
+     const ggml_tensor * x   = m.gate->src[1];
+     const ggml_tensor * ids = m.gate->src[2];
+-    const int64_t n_embd = x->ne[0], n_ff = m.gate->ne[0], n_out = m.down->ne[0], n_tokens = x->ne[2], n_used = ids->ne[0], n_rows = n_tokens*n_used;
++    const int64_t n_embd = x->ne[0], n_ff = m.situ ? m.gate->ne[0]/2 : m.gate->ne[0], n_out = m.down->ne[0], n_tokens = x->ne[2], n_used = ids->ne[0], n_rows = n_tokens*n_used;
+     const int64_t n_experts = m.gate->src[0]->ne[2];
+     const int si1 = ids->nb[1]/sizeof(int32_t);
+     cudaStream_t stream = ctx.stream();
+@@ -158,10 +226,21 @@ void ggml_cuda_op_moe_ffn_wmma(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     CUDA_CHECK(cudaGetLastError());
+ 
+     const ggml_tensor * wg = m.gate->src[0], * wu = m.up->src[0], * wd = m.down->src[0];
+-    moe_ffn_launch<true>(wg->type, dim3(2*n_ff/MOE_FFN_BM, n_tiles, 1), stream, wg->data, wu->data, wg->nb[2], wg->nb[1], tiles.ptr, rows_in.ptr,
+-        x16.ptr, h16.ptr, n_embd, n_ff);
+-    moe_ffn_launch<false>(wd->type, dim3(n_out/MOE_FFN_BM, n_tiles, 1), stream, wd->data, nullptr, wd->nb[2], wd->nb[1], tiles.ptr, nullptr,
+-        h16.ptr, d16, n_ff, n_out);
++    const dim3 grid_gu(2*n_ff/MOE_FFN_BM, n_tiles, 1);
++    moe_ffn_situ situ;
++    for (int j = 0; j < 4; ++j) {
++        situ.s[j] = m.s[j];
++        situ.b[j] = m.b[j];
++    }
++    if (m.situ) {
++        moe_ffn_launch<MOE_FFN_SITU>(wg->type, grid_gu, stream, wg->data, (const char *) wg->data + n_ff*wg->nb[1], wg->nb[2], wg->nb[1], tiles.ptr, rows_in.ptr,
++            x16.ptr, h16.ptr, n_embd, n_ff, ggml_get_src_scale(m.gate, 0), situ);
++    } else {
++        moe_ffn_launch<MOE_FFN_SWIGLU>(wg->type, grid_gu, stream, wg->data, wu->data, wg->nb[2], wg->nb[1], tiles.ptr, rows_in.ptr,
++            x16.ptr, h16.ptr, n_embd, n_ff, nullptr, situ);
++    }
++    moe_ffn_launch<MOE_FFN_DOWN>(wd->type, dim3(n_out/MOE_FFN_BM, n_tiles, 1), stream, wd->data, nullptr, wd->nb[2], wd->nb[1], tiles.ptr, nullptr,
++        h16.ptr, d16, n_ff, n_out, ggml_get_src_scale(m.down, 0), situ);
+     const float * wt = (const float *) weights->data;
+     ggml_cuda_pool_alloc<float> wt_copy(ctx.pool());
+     if ((const char *) wt < d1 && d0 < (const char *) wt + ggml_nbytes(weights)) {
+@@ -174,8 +253,8 @@ void ggml_cuda_op_moe_ffn_wmma(ggml_backend_cuda_context & ctx, const ggml_cuda_
+ 
+     static std::atomic<int64_t> calls{0};
+     if (calls.fetch_add(1) == 0) {
+-        GGML_LOG_INFO("%s: fused fp16 expert kernels on (GGML_HIP_MOE_FFN_WMMA, %s / %s, %d tokens)\n", __func__,
+-            ggml_type_name(wg->type), ggml_type_name(wd->type), (int) n_tokens);
++        GGML_LOG_INFO("%s: fused fp16 expert kernels on (GGML_HIP_MOE_FFN_WMMA, %s / %s%s, %d tokens)\n", __func__,
++            ggml_type_name(wg->type), ggml_type_name(wd->type), m.situ ? ", joint gate and up" : "", (int) n_tokens);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/moe-ffn-wmma.cuh b/ggml/src/ggml-cuda/moe-ffn-wmma.cuh
+index 683429efa3e3..03b7a2acb73f 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-wmma.cuh
++++ b/ggml/src/ggml-cuda/moe-ffn-wmma.cuh
+@@ -33,14 +33,24 @@
+ #define MOE_FFN_BN 128 // token rows per block
+ #define MOE_FFN_NTHREADS 256
+ 
++#define MOE_FFN_DOWN   0
++#define MOE_FFN_SWIGLU 1 // silu(gate)*up
++#define MOE_FFN_SITU   2 // (s1*tanh(s0*gate + b0) + b1)*sigmoid(gate)*(s3*tanh(s2*up + b2) + b3), the activation of Inkling 2
++
++struct moe_ffn_situ {
++    float s[4], b[4];
++};
++
+ // One block: up to 128 token rows of one expert x 128 weight rows.
+-// GU: gate and up at once, 64 output columns, out[row][64*blockIdx.x + c] = silu(gate)*up; else down, 128 output columns.
++// GU: gate and up at once, 64 output columns, out[row][64*blockIdx.x + c] = the activation of both; else down, 128 output columns.
++// w_scale: one factor per expert or null.
+ // act: fp16 [K] rows, read through rows_in (GU) or in the compact order of the tiles (down); out: fp16 [M] rows in the compact order.
+-template <ggml_type T, bool GU>
++template <ggml_type T, int GU>
+ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kernel(
+         const uint8_t * __restrict__ w0, const uint8_t * __restrict__ w1, const int64_t expert_bytes, const int64_t row_bytes,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, const int32_t * __restrict__ rows_in,
+-        const _Float16 * __restrict__ act, _Float16 * __restrict__ out, const int K, const int M) {
++        const _Float16 * __restrict__ act, _Float16 * __restrict__ out, const int K, const int M,
++        const float * __restrict__ w_scale, const moe_ffn_situ situ) {
+ #ifdef MOE_FFN_WMMA_DEVICE
+     __shared__ __align__(16) _Float16 wt[MOE_FFN_BM][64];
+     __shared__ __align__(16) _Float16 bt[MOE_FFN_BN][32];
+@@ -139,6 +149,7 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
+         }
+     }
+ 
++    const float f_out = (1.0f/(T == GGML_TYPE_NVFP4 ? MOE_FFN_WSCALE_FP4 : MOE_FFN_WSCALE))*(w_scale ? w_scale[tile.expert] : 1.0f);
+     // acc[i][j][v]: weight row 32*wm + 16*i + 8*hi + v, token row 64*wn + 16*j + l16
+ #pragma unroll
+     for (int i = 0; i < 2; ++i) {
+@@ -148,13 +159,18 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
+             if (j >= n_nt || t >= nrows) {
+                 continue;
+             }
+-            const moe_f8 a = acc[i][j] * (1.0f/MOE_FFN_WSCALE);
++            const moe_f8 a = acc[i][j] * f_out;
+             _Float16 * o = out + int64_t(tile.col_low + t)*M;
+             if constexpr (GU) {
+                 float v[4];
+ #pragma unroll
+                 for (int c = 0; c < 4; ++c) {
+-                    v[c] = moe_clamp16(a[2*c]/(1.0f + expf(-a[2*c]))*a[2*c + 1]);
++                    if constexpr (GU == MOE_FFN_SITU) {
++                        const float g = (situ.s[1]*tanhf(situ.s[0]*a[2*c] + situ.b[0]) + situ.b[1])/(1.0f + expf(-a[2*c]));
++                        v[c] = moe_clamp16(g*(situ.s[3]*tanhf(situ.s[2]*a[2*c + 1] + situ.b[2]) + situ.b[3]));
++                    } else {
++                        v[c] = moe_clamp16(a[2*c]/(1.0f + expf(-a[2*c]))*a[2*c + 1]);
++                    }
+                 }
+                 *(uint2 *) (o + 64*fb + 16*wm + 8*i + 4*hi) = make_uint2(moe_pack(v[0], v[1]), moe_pack(v[2], v[3]));
+             } else {
+@@ -166,6 +182,7 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
+     }
+ #else
+     (void) w0; (void) w1; (void) expert_bytes; (void) row_bytes; (void) tiles; (void) rows_in; (void) act; (void) out; (void) K; (void) M;
++    (void) w_scale; (void) situ;
+ #endif // MOE_FFN_WMMA_DEVICE
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/wmma-weights.cuh b/ggml/src/ggml-cuda/wmma-weights.cuh
+index e4d798dd0d91..eaf3d04358cb 100644
+--- a/ggml/src/ggml-cuda/wmma-weights.cuh
++++ b/ggml/src/ggml-cuda/wmma-weights.cuh
+@@ -191,3 +191,39 @@ template <> struct moe_unit<GGML_TYPE_Q8_0> {
+         }
+     }
+ };
++
++// 4 codes of E2M1 (bytes) -> 4 fp16 values: twice the value of the code times s. The high byte of the fp16 number comes from a table, the low one is 0
++static __device__ __forceinline__ void moe_fp4(const uint32_t codes, const moe_h2 s, uint32_t & lo, uint32_t & hi) {
++    const uint32_t h = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, codes & 0x07070707u) | ((codes & 0x08080808u) << 4);
++    lo = __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_h2, (uint32_t) __builtin_amdgcn_perm(0u, h, 0x010C000Cu))*s);
++    hi = __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_h2, (uint32_t) __builtin_amdgcn_perm(0u, h, 0x030C020Cu))*s);
++}
++
++// the scales reach 224 and the codes 12: staged times MOE_FFN_WSCALE_FP4 to stay below 65504
++#define MOE_FFN_WSCALE_FP4 16.0f
++
++template <> struct moe_unit<GGML_TYPE_NVFP4> {
++    uint32_t c[4];
++    uint32_t d;
++    __device__ __forceinline__ void load(const uint8_t * row, const int b) {
++        const uint32_t * bl = (const uint32_t *) (row + size_t(b >> 1)*36);
++        d = bl[0] >> (16*(b & 1));
++        memcpy(c, bl + 1 + 4*(b & 1), 16);
++    }
++    static __device__ __forceinline__ float scale(const uint32_t x) { // half of the unsigned E4M3 number
++        const float v = (x >> 3) ? __builtin_bit_cast(float, (x + (119u << 3)) << 20) : (float) x*(1.0f/1024.0f);
++        return x == 0x7Fu ? 0.0f : v;
++    }
++    __device__ __forceinline__ void decode(const int, uint32_t (&o)[16]) const {
++#pragma unroll
++        for (int q = 0; q < 2; ++q) {
++            const float fs = scale((d >> (8*q)) & 0xFFu)*MOE_FFN_WSCALE_FP4;
++            const moe_h2 s = { (_Float16) fs, (_Float16) fs };
++#pragma unroll
++            for (int i = 0; i < 2; ++i) { // values 0 to 7 of 16 in the low halves of the bytes, 8 to 15 in the high ones
++                moe_fp4( c[2*q + i]       & 0x0F0F0F0Fu, s, o[8*q + 2*i],     o[8*q + 2*i + 1]);
++                moe_fp4((c[2*q + i] >> 4) & 0x0F0F0F0Fu, s, o[8*q + 2*i + 4], o[8*q + 2*i + 5]);
++            }
++        }
++    }
++};
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 8b30eb944cd5..b8a27567329e 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -77,6 +77,17 @@ static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
+         strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+ }
+ 
++// ROCm on RDNA3 and RDNA4 with GGML_HIP_FA_128_BANDED=1: the banded attention has a matrix kernel for prompts with these heads and K/V types, so
++// prompts take it instead of the dense attention, and the full-attention layers need no mask, as on CUDA
++static bool inkling2_rocm_banded(ggml_backend_dev_t dev, ggml_type type_k, ggml_type type_v, int64_t n_embd_head) {
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
++        return false;
++    }
++    auto fn = (bool (*)(ggml_backend_dev_t, ggml_type, ggml_type, int64_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_banded_prompts");
++    return fn && fn(dev, type_k, type_v, n_embd_head);
++}
++
+ static int inkling2_banded_pos_mode() {
+     static const int mode = [] {
+         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
+@@ -419,7 +430,7 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
+     if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+         return false;
+     }
+-    if (inkling2_rocm_dense(dev, n_tokens)) {
++    if (inkling2_rocm_dense(dev, n_tokens) && !inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), hd)) {
+         return false;
+     }
+     for (const auto & [key, ok] : banded_dev_ok) {
+@@ -495,7 +506,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
+         }
+         ggml_backend_dev_t dev = model.dev_layer(il);
+         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+-        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
++        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 || inkling2_rocm_banded(dev, tk, tv, hparams.n_embd_head_k(il));
+     }
+     // several sequences in a unified cache: the keys of each sequence take the place of the mask, with the positions
+     const bool causal_seqs = inp->banded && cparams.n_seq_max > 1 && cparams.kv_unified && inp->banded_pos != 0 &&
+@@ -707,7 +718,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             // the causal attention without a mask runs on the CUDA and CPU kernels only
+             ggml_backend_dev_t dev = model.dev_layer(il);
+             const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+-            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0);
++            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 ||
++                inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), n_embd_head));
+             ggml_tensor * m = nullptr;
+             if (!causal) {
+                 ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 712dd6490b51..4e1cd6b6a49f 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -4081,6 +4081,69 @@ struct test_moe_down_sum : public test_case {
+     }
+ };
+ 
++// The routed experts of Inkling 2 as llama-graph builds them: gate and up in one matrix, the SiTU activation, down, the weighted sum
++struct test_moe_ffn_situ : public test_case {
++    const ggml_type type;
++    const int64_t n_embd, n_ff, n_mats, n_used, n_tokens;
++    const bool scaled; // one factor per expert for both matrices
++
++    std::string vars() override {
++        return VARS_TO_STR7(type, n_embd, n_ff, n_mats, n_used, n_tokens, scaled);
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MOE_FFN_SITU";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-3; // the CPU rounds the input of both products to 8 bits
++    }
++
++    test_moe_ffn_situ(ggml_type type, int64_t n_embd, int64_t n_ff, int64_t n_mats, int64_t n_used, int64_t n_tokens, bool scaled)
++        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used), n_tokens(n_tokens), scaled(scaled) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * gu   = ggml_new_tensor_3d(ctx, type, n_embd, 2*n_ff, n_mats);
++        ggml_tensor * down = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
++        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
++        ggml_tensor * w    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
++        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
++        ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
++        ggml_tensor * s_gu   = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
++        ggml_tensor * s_down = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
++
++        ggml_tensor * h = ggml_mul_mat_id_ext(ctx, gu, x, ids, s_gu, nullptr);
++        ggml_tensor * g = ggml_view_3d(ctx, h, n_ff, n_used, n_tokens, h->nb[1], h->nb[2], 0);
++        ggml_tensor * u = ggml_view_3d(ctx, h, n_ff, n_used, n_tokens, h->nb[1], h->nb[2], n_ff*h->nb[0]);
++        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/4.0f)), 4.0f);
++        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
++        u   = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/25.0f)), 25.0f);
++        ggml_tensor * experts = ggml_mul(ctx, ggml_mul_mat_id_ext(ctx, down, ggml_mul(ctx, act, u), ids, s_down, nullptr), w);
++        std::vector<ggml_tensor *> views(n_used);
++        for (int e = 0; e < n_used; ++e) {
++            views[e] = ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], e*experts->nb[1]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, views[e]);
++            }
++        }
++        ggml_tensor * out = views[0];
++        for (int e = 1; e < n_used; ++e) {
++            out = ggml_add(ctx, out, views[e]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, out);
++            }
++        }
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        init_mul_mat_id_tensors(ctx, n_mats);
++    }
++};
++
+ enum mul_mat_add_mode {
+     MUL_MAT_ADD_MM_RES,     // mm + res
+     MUL_MAT_ADD_RES_MM,     // res + mm
+@@ -7129,6 +7192,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
+     }
+     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
++    for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0 }) {
++        for (int64_t n_tokens : { 3, 64, 200, 1024 }) {
++            test_cases.emplace_back(new test_moe_ffn_situ(type, 256, 128, 16, 4, n_tokens, type == GGML_TYPE_NVFP4));
++        }
++        test_cases.emplace_back(new test_moe_ffn_situ(type, 2304, 1152, 16, 8, 256, type == GGML_TYPE_NVFP4));
++    }
+     for (bool with_w : { false, true }) {
+         for (bool with_f : { false, true }) {
+             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
