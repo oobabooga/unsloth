@@ -1,0 +1,319 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 701c3f1583..6c293bec27 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -338,6 +338,20 @@ def _request_uses_checkpoint(requested_policy: Optional[str] = None) -> bool:
+ 
+ 
+ def _fit_context(messages, **kwargs):
++    """Searches with prices; the prompt it settles on is counted, and too long a one is searched for with counts."""
++    record, count = kwargs.get("turn_record"), kwargs.get("count_tokens")
++    if record is not None and record.count_text is not None:
++        priced = {**kwargs, "count_tokens": record.priced(count, fresh = True)}
++        fitted, truncation = _fit_context_counted(messages, **priced)
++        if truncation is None or truncation.get("fits"):
++            with contextlib.suppress(RuntimeError, ValueError):  # a template can refuse what fits
++                tokens = count(fitted)
++                if tokens <= prompt_budget(kwargs["context_length"], kwargs.get("max_tokens")):
++                    return fitted, truncation and {**truncation, "prompt_tokens_after": tokens}
++    return _fit_context_counted(messages, **kwargs)
++
++
++def _fit_context_counted(messages, **kwargs):
+     """Requests that may not reset silently keep rolling; UNSLOTH_CONTEXT_POLICY=rolling is the escape."""
+     can_reset = bool(kwargs.pop("can_reset", False))
+     archive_health = kwargs.pop("archive_health", None)
+@@ -68142,6 +68156,11 @@ class LlamaCppBackend:
+         except Exception:
+             return None
+ 
++    def _count_text(self, text: str) -> Optional[int]:
++        body = {"content": text, "add_special": False, "parse_special": False}
++        tokens = (self._llama_post_json("/tokenize", body) or {}).get("tokens")
++        return len(tokens) if isinstance(tokens, list) else None
++
+     def reasoning_tokens(self, reasoning: str, completion_tokens) -> int:
+         if not reasoning or not completion_tokens:
+             return 0
+@@ -68494,7 +68513,9 @@ class LlamaCppBackend:
+             return _live_branch
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+-        _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _turn_record = TurnRecord(
++            lambda: [*_live_branch, *_new_to_branch(conversation)], self._count_text
++        )
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -71432,6 +71453,9 @@ class LlamaCppBackend:
+                     # What the result may cost with this call's own text kept, set when that is too little.
+                     _room_beside_call: list = [None]
+                     _reset_price: dict = {}
++                    _preview_price = _turn_record.priced(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw)
++                    )
+ 
+                     def _next_fit_drops() -> bool:
+                         return (
+@@ -71447,9 +71471,7 @@ class LlamaCppBackend:
+                             source = _request_branch,
+                             context_length = self._effective_context_length,
+                             max_tokens = _iteration_max_tokens,
+-                            count_tokens = lambda fitted: _fit_count_tokens(
+-                                fitted, safe_tools, _reasoning_kw
+-                            ),
++                            count_tokens = _preview_price,
+                             protected_message_ids = _rolling_anchor_ids,
+                             estimate_message = self._estimate_countable_message,
+                             headroom_ratio = headroom,
+@@ -71517,9 +71539,7 @@ class LlamaCppBackend:
+                                     pending,
+                                     context_length = self._effective_context_length,
+                                     max_tokens = _iteration_max_tokens,
+-                                    count_tokens = lambda fitted: _fit_count_tokens(
+-                                        fitted, safe_tools, _reasoning_kw
+-                                    ),
++                                    count_tokens = _preview_price,
+                                     protected_message_ids = _rolling_anchor_ids,
+                                     recalled_message_ids = _epoch_recall_ids,
+                                     turn_record = _turn_record.preview(),
+@@ -71842,9 +71862,7 @@ class LlamaCppBackend:
+                             if decision.tool_call_id:
+                                 _size_probe["tool_call_id"] = decision.tool_call_id
+                             try:
+-                                _exact_prompt_tokens = self._count_prompt(
+-                                    [*conversation, _size_probe], safe_tools, _reasoning_kw
+-                                )
++                                _exact_prompt_tokens = _preview_price([*conversation, _size_probe])
+                             except Exception:
+                                 logger.debug(
+                                     "recall budget: exact prompt count failed",
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 041e3173c5..3b139e015a 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -19,7 +19,7 @@ from itertools import accumulate, groupby, islice, zip_longest
+ from typing import NamedTuple, Optional
+ 
+ from core.inference import instruction_pin
+-from core.inference.checkpoint import _followup_index, _text_of
++from core.inference.checkpoint import _followup_index, _has_non_text_part, _text_of
+ from core.inference.context_window import (
+     _reply_shows_execution,
+     compact_completed_tool_arguments,
+@@ -46,6 +46,8 @@ _UNIT_CHARS = 320
+ _SCAN_CHARS = 2_000_000
+ # Passages a request remembers: with fewer than _SCAN_CHARS can hold, none is found again.
+ _PASSAGES = 32768
++# Past this many changed messages one count of the whole prompt is cheaper.
++_FEW_PIECES = 64
+ _LEAD_CHARS = 4000
+ _CHARS_PER_TOKEN = 3.2
+ _BRIEF_LINE_CHARS = 40
+@@ -1021,8 +1023,20 @@ class _Notes:
+ 
+ 
+ class TurnRecord:
+-    def __init__(self, branch: Callable[[], list[dict]]):
++    def __init__(
++        self,
++        branch: Callable[[], list[dict]],
++        count_text: Optional[Callable[[str], Optional[int]]] = None,
++    ):
+         self._branch = branch
++        self.count_text = count_text and lru_cache(maxsize = None)(count_text)
++        # Shares the notes of this request took up whole: later ones have more to tell.
++        self.filled: set[int] = set()
++        # What part of their room the last notes took. A preview needs no more of them than that.
++        self.took: Optional[float] = None
++        self.previews = False
++        # The last prompt that was counted, and what the template puts around messages, by their kinds.
++        self._counted, self._around = ({}, 0), {frozenset(): 0}
+         self._made: dict[int, dict] = {}
+         self._current: Optional[dict] = None
+         # Each compaction goes through all the removed results again: what a passage says stays.
+@@ -1033,10 +1047,51 @@ class TurnRecord:
+ 
+     def preview(self) -> "TurnRecord":
+         """For pricing a reset that does not happen: knows the stand-ins, leaves this one alone."""
+-        copy = TurnRecord(self._branch)
+-        copy._made, copy.once = dict(self._made), self.once
++        copy = TurnRecord(self._branch, self.count_text)
++        copy._made, copy.once, copy.filled = dict(self._made), self.once, self.filled
++        copy.took, copy.previews = self.took, True
+         return copy
+ 
++    def priced(self, count_tokens: Callable, fresh: bool = False) -> Callable[[list[dict]], int]:
++        """For a search over many prompts, the first of them counted if ``fresh``: each costs what the
++        last counted one did, give or take the messages they differ in. Whoever sends one counts it."""
++
++        def price(messages: list[dict]) -> int:
++            nonlocal fresh
++            asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default = -1)
++            ours = {id(m): (m, i > asked) for i, m in enumerate(messages)}
++            theirs, total = self._counted
++            change = [(*ours[key], 1) for key in ours.keys() - theirs.keys()]
++            change += [(*theirs[key], -1) for key in theirs.keys() - ours.keys()]
++            sizes, kinds = [None], Counter()
++            if theirs and not fresh and len(change) <= _FEW_PIECES:
++                sizes = [self._text_tokens(m, live) for m, live, _ in change]
++            for m, live, sign in change:
++                kinds[m.get("role"), bool(m.get("tool_calls")), live] += sign
++            # Three calls with their results cost three times what the template adds to one.
++            times = math.gcd(*kinds.values()) * (-1 if sum(kinds.values()) < 0 else 1) or 1
++            unit = frozenset((kind, n // times) for kind, n in kinds.items() if n)
++            if None not in sizes:
++                total += sum(size * sign for size, (_, _, sign) in zip(sizes, change))
++                if unit in self._around:
++                    return total + round(times * self._around[unit])
++            exact, fresh = count_tokens(messages), False
++            if None not in sizes:
++                self._around[unit] = (exact - total) / times
++            self._counted = ours, exact
++            return exact
++
++        return price if self.count_text else count_tokens
++
++    def _text_tokens(self, message: dict, thinks: bool) -> Optional[int]:
++        """Templates leave out the thoughts from before the last user message."""
++        if _has_non_text_part(message):
++            return None
++        calls = [call.get("function") or {} for call in message.get("tool_calls") or ()]
++        texts = [message.get("reasoning_content") if thinks else "", _text_of(message)]
++        texts += [f"{call.get('name')} {call.get('arguments')}" for call in calls]
++        return self.count_text("\n".join(filter(None, texts)))
++
+     def owns(self, message: dict) -> bool:
+         return id(message) in self._made
+ 
+@@ -1096,7 +1151,7 @@ class _Draft:
+         if not self._split(kept)[0]:
+             return 0
+         share = token_budget(prompt_target)
+-        if share <= _FREE_TOKENS:
++        if share <= _FREE_TOKENS or share in self.record.filled:
+             return share
+         if self.most is None:
+             notes = _Notes(self.exchanges, [], True)
+@@ -1105,6 +1160,8 @@ class _Draft:
+             ranked, _ = _ranked(units, self.items, once[_extra_words])
+             chars = _size(notes.texts(notes.listed(share * _CHARS_PER_TOKEN), _Parts(ranked)))
+             self.most = _FREE_TOKENS // 4 + int(chars / _CHARS_PER_TOKEN)
++            if self.most >= share:
++                self.record.filled.add(share)
+         return min(share, self.most)
+ 
+     def _position(self, kept: list[dict], projected: list[dict]) -> Optional[int]:
+@@ -1136,6 +1193,8 @@ class _Draft:
+         at = self._position(kept, projected) if dropped else None
+         if at is None or room < _MIN_TOKENS or projected[at].get("role") == "tool":
+             return projected, tokens
++        if self.record.previews and self.record.took is not None:
++            return projected, tokens + round(room * self.record.took)
+         notes = _Notes(dropped, live, searchable)
+         lines, source_of = notes.lines, notes.source_of
+         visible = Counter(line for m in live for line in _lines([m.body, m.note]))
+@@ -1233,6 +1292,7 @@ class _Draft:
+         if best is None:
+             return projected, tokens
+         self.record._keep(best.made)
++        self.record.took = (best.cost - tokens) / room
+         return best.prompt, best.cost
+ 
+ 
+diff --git a/studio/backend/tests/test_turn_record.py b/studio/backend/tests/test_turn_record.py
+index 7a5b21c984..d25d76c44e 100644
+--- a/studio/backend/tests/test_turn_record.py
++++ b/studio/backend/tests/test_turn_record.py
+@@ -8,7 +8,7 @@ import time
+ 
+ import pytest
+ 
+-from core.inference import checkpoint, turn_record
++from core.inference import checkpoint, llama_cpp, turn_record
+ from core.inference.checkpoint import fit_checkpoint_context
+ from core.inference.tools import _PAGE_MATCHES, _PAGE_READ_ON_NOTICE
+ from core.inference.turn_record import TurnRecord
+@@ -1494,3 +1494,81 @@ def test_a_request_reads_a_passage_once_and_leaves_nothing_behind(monkeypatch):
+     assert reset(record) < first / 3
+     # Another chat finds nothing of it.
+     assert reset(TurnRecord(lambda: messages)) == first
++
++
++def framed(messages):
++    """A template's count: each kind of message has its own frame, old thoughts are left out."""
++    asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
++    frames = {"system": 5, "user": 4, "assistant": 7, "tool": 9}
++    return sum(
++        frames[m["role"]]
++        + len(m["content"])
++        + (len(m.get("reasoning_content", "")) if i > asked else 0)
++        + sum(20 + len(" ".join(c["function"].values())) for c in m.get("tool_calls") or ())
++        for i, m in enumerate(messages)
++    )
++
++
++def test_a_search_prices_prompts_from_the_texts_they_differ_in():
++    asked, texts = [], []
++    record = TurnRecord(list, lambda text: texts.append(text) or len(text))
++    price = record.priced(lambda messages: asked.append(1) or framed(messages))
++    turns = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
++    turns[1]["reasoning_content"] = "A greeting."
++    question = {"role": "user", "content": "Which shelf holds the ledger?"}
++    pairs = [call(k, body = "x" * 50 * k, query = f"shelf {k}") for k in range(9)]
++    start = [*turns, question]
++    # Newlines between a message's texts are ours, two at most.
++    for calls in ([], pairs[:1], pairs[:4], pairs[3:9], pairs[8:]):
++        prompt = [*start, *(m for pair in calls for m in pair)]
++        assert abs(price(prompt) - framed(prompt)) <= 2 * len(prompt)
++    assert len(asked) == 2 and len(texts) == len(set(texts))
++    # Another kind of difference is counted before it is priced.
++    prompt = [question, *pairs[8]]
++    assert price(prompt) == framed(prompt) and len(asked) == 3
++    picture = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}
++    record.priced(lambda messages: asked.append(1) or 7)([picture, *pairs[8]])
++    assert len(asked) == 4
++
++
++@pytest.mark.parametrize("tokenizer", [len, lambda text: len(text) // 9, lambda text: None])
++def test_the_prompt_a_fit_returns_was_counted(tokenizer):
++    request = [{"role": "user", "content": "Which shelf holds the ledger?"}]
++    turn = [m for k in range(30) for m in call(k, body = f"Shelf {k} holds box {k}. " * 30)]
++    counted = {}
++
++    def exact(messages):
++        counted[json.dumps(messages)] = tokens = count(messages)
++        return tokens
++
++    fitted, truncation = llama_cpp._fit_context(
++        [*request, *turn],
++        context_length = 4096,
++        max_tokens = None,
++        count_tokens = exact,
++        estimate_message = lambda message: count([message]),
++        can_reset = True,
++        checkpoint_source = request,
++        turn_record = TurnRecord(lambda: [*request, *turn], tokenizer),
++    )
++    assert truncation["fits"]
++    assert truncation["prompt_tokens_after"] == counted[json.dumps(fitted)] <= 4096
++
++
++def test_a_preview_takes_the_size_of_the_notes_from_the_last_reset(monkeypatch):
++    request = [{"role": "user", "content": "Which shelf holds the ledger?"}]
++    turn = [m for k in range(12) for m in call(k, body = f"Shelf {k} holds box {k}. " * 30)]
++    record = TurnRecord(lambda: [*request, *turn])
++
++    def tokens(using):
++        kept = [*request, *turn[-2:]]
++        draft = using.open([*request, *turn], request)
++        return draft.attach(
++            kept, kept, 500, room = 700, count_tokens = count, searchable = False
++        )[1]
++
++    # Nothing to go by yet: built, and the real one finds what the preview found.
++    first = tokens(record.preview())
++    assert first == tokens(record) > 500
++    monkeypatch.setattr(turn_record, "_Notes", None)
++    assert tokens(record.preview()) == first
