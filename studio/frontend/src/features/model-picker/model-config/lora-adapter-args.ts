@@ -208,3 +208,26 @@ export function loraAdapterChoices(
   }
   return choices;
 }
+
+export function withLoraScale(
+  tokens: readonly string[] | null | undefined,
+  path: string,
+  scale: number,
+): string[] {
+  const trimmed = path.trim();
+  if (!trimmed) {
+    return [...(tokens ?? [])];
+  }
+  const rest = withoutLoraAdapter(tokens, trimmed) ?? [];
+  if (scale === 1) {
+    return withLoraAdapter(rest, trimmed);
+  }
+  return [...rest, "--lora-scaled", `${trimmed}:${scale}`];
+}
+
+export function loraArgsSignature(tokens: readonly string[] | null | undefined): string {
+  return attachedLoraAdapters(tokens)
+    .map((a) => `${a.path}\u0000${a.scale ?? 1}`)
+    .sort()
+    .join("\n");
+}
