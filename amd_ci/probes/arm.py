@@ -1,0 +1,188 @@
+"""One scenario in one process: python arm.py SCENARIO ARM OUT.json [k=v ...]. ARM: real | ours (stand-in, 8-bit layers) | auto (stand-in, load_in_8bit = True as shipped on Windows)."""
+import json, os, sys, time, gc, traceback
+scenario, arm, out = sys.argv[1:4]
+opt = dict(kv.split("=", 1) for kv in sys.argv[4:])
+if scenario == "diffusers":
+    import subprocess; sys.exit(subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "diff.py"), arm, out, os.environ.get("WBN_CORE") or os.path.abspath("core")]).returncode)
+if arm == "win":  # as shipped: no switch set
+    for k in ("UNSLOTH_BNB_SHIM", "UNSLOTH_BNB_SHIM_INT8", "UNSLOTH_LOAD_IN_8BIT_AUTO"): os.environ.pop(k, None)
+else:
+    os.environ["UNSLOTH_BNB_SHIM"] = os.environ["UNSLOTH_BNB_SHIM_INT8"] = "0" if arm == "real" else "1"
+    if arm != "auto": os.environ["UNSLOTH_LOAD_IN_8BIT_AUTO"] = "0"
+os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
+os.environ["WANDB_MODE"] = "disabled"; os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+R = {"scenario": scenario, "arm": arm, "opt": opt}
+T0 = time.time()
+if opt.get("refuse") == "1":  # Windows refuses libtriton: only _triton_off.py is told it runs on Windows
+    import importlib.machinery as MC, types
+    class Refused:
+        def create_module(self, spec): raise ImportError("DLL load failed while importing libtriton: An Application Control policy has blocked this file.", name = spec.name)
+        def exec_module(self, module): pass
+    _find = MC.PathFinder.find_spec.__func__
+    MC.PathFinder.find_spec = classmethod(lambda cls, name, path = None, target = None: MC.ModuleSpec(name, Refused(), origin = "libtriton.pyd") if name == "triton._C.libtriton" else _find(cls, name, path, target))
+    win = types.ModuleType("windows_sys"); win.__dict__.update({k: v for k, v in vars(sys).items() if not k.startswith("__")}); win.platform = "win32"
+    _load = MC.SourceFileLoader.exec_module
+    def _exec(self, module):
+        _load(self, module)
+        if module.__name__ == "unsloth._triton_off": module.sys = win
+    MC.SourceFileLoader.exec_module = _exec
+import unsloth
+from unsloth import FastLanguageModel, FastModel
+import torch, bitsandbytes as bnb, transformers, trl, peft
+R["env"] = dict(torch = torch.__version__, transformers = transformers.__version__, trl = trl.__version__, peft = peft.__version__, bnb = bnb.__version__, gpu = torch.cuda.get_device_name(0), platform = sys.platform)
+R["shim"] = bool(getattr(bnb, "__unsloth_shim__", False))
+assert R["shim"] == (arm != "real") or arm == "win", "wrong arm"; R["bnb_file"] = bnb.__file__
+R["unsloth"] = unsloth.__file__
+if arm == "real":  # its own library has to be loaded and to work: a policy of the PC may refuse it, and then this arm says nothing
+    try:
+        from bitsandbytes.cextension import lib
+        R["native"] = [type(lib).__name__, str(getattr(getattr(lib, "_lib", None), "_name", "")), str(getattr(lib, "error_msg", ""))[:600]]
+        assert "Mock" not in R["native"][0] and R["native"][1], "its library did not load"
+        x = torch.randn(4096, device = "cuda"); q, st = bnb.functional.quantize_4bit(x, quant_type = "nf4"); y = bnb.functional.dequantize_4bit(q, st); assert float((y - x).norm() / x.norm()) < .2, "wrong numbers"
+        R["native_ok"] = True
+    except BaseException as e:
+        R["VOID"] = f"the installed package cannot run here: {type(e).__name__}: {e}"[:900]; json.dump(R, open(out, "w"), indent = 1, default = str); print("RESULT VOID", json.dumps(R)[:1500], flush = True); sys.exit(3)
+MODEL = opt.get("model", "unsloth/Qwen3-1.7B"); STEPS = int(opt.get("steps", 40)); SEED = int(opt.get("seed", 3407)); BS = int(opt.get("bs", 2)); LEN = int(opt.get("len", 512)); OPTIM = opt.get("optim", "adamw_8bit")
+WORK = os.path.join(os.path.dirname(os.path.abspath(out)), "work", os.path.basename(out)[:-5]); os.makedirs(WORK, exist_ok = True)
+
+def texts(n, skip = 0):
+    from datasets import load_dataset
+    ds = load_dataset("yahma/alpaca-cleaned", split = f"train[{skip}:{skip + n}]")
+    return [f"### Instruction:\n{r['instruction']}\n{r['input']}\n### Response:\n{r['output']}" for r in ds]
+
+def lora(model, FM, **kw):
+    return FM.get_peft_model(model, r = 16, lora_alpha = 16, lora_dropout = 0, bias = "none", use_gradient_checkpointing = opt.get("gc", "unsloth"), random_state = SEED,
+        target_modules = opt.get("targets", "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj").split(","), **kw)
+
+@torch.no_grad()
+def evaluate(model, tok, n = 48):
+    model.eval(); tot = cnt = 0
+    for t in texts(n, 20000):
+        ids = tok(t, return_tensors = "pt", truncation = True, max_length = LEN).input_ids.cuda()
+        l = model(input_ids = ids, labels = ids).loss
+        k = ids.shape[1] - 1; tot += float(l) * k; cnt += k
+    model.train(); return tot / cnt
+
+def layer_kinds(model):
+    from collections import Counter
+    return dict(Counter(type(m).__module__.split(".")[0] + "." + type(m).__name__ for m in model.modules() if "inear" in type(m).__name__))
+
+def train(model, tok, steps, resume = None, save_at = None, name = "run"):
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
+    times = []
+    class CB(transformers.TrainerCallback):
+        def on_step_begin(self, *a, **k): torch.cuda.synchronize(); self.t = time.time()
+        def on_step_end(self, *a, **k): torch.cuda.synchronize(); times.append(time.time() - self.t)
+    cfg = SFTConfig(output_dir = f"{WORK}/{name}", per_device_train_batch_size = BS, max_steps = steps, learning_rate = 2e-4, lr_scheduler_type = "constant", warmup_steps = 0, logging_steps = 1, optim = OPTIM,
+        seed = SEED, report_to = "none", save_strategy = "steps" if save_at else "no", save_steps = save_at or 500, dataset_text_field = "text", max_length = LEN, dataset_num_proc = 1, weight_decay = 0.01,
+        fp16 = not torch.cuda.is_bf16_supported(including_emulation = False), bf16 = torch.cuda.is_bf16_supported(including_emulation = False))
+    tr = SFTTrainer(model = model, processing_class = tok, train_dataset = Dataset.from_dict({"text": texts(BS * steps + 8)}), args = cfg, callbacks = [CB()])
+    torch.cuda.reset_peak_memory_stats()
+    tr.train(resume_from_checkpoint = resume)
+    losses = [h["loss"] for h in tr.state.log_history if "loss" in h]
+    s = sorted(times[5:] or times)
+    return dict(losses = losses, sec_per_step = s[len(s) // 2], first_step = times[0], peak_gb = torch.cuda.max_memory_allocated() / 2**30, optimizer = type(getattr(tr.optimizer, "optimizer", tr.optimizer)).__module__ + "." + type(getattr(tr.optimizer, "optimizer", tr.optimizer)).__name__)
+
+def load(FM = FastLanguageModel, name = None, **kw):
+    t = time.time(); torch.cuda.reset_peak_memory_stats()
+    m, tok = FM.from_pretrained(name or MODEL, max_seq_length = LEN, **kw)
+    R.setdefault("loads", []).append(dict(sec = time.time() - t, alloc_gb = torch.cuda.memory_allocated() / 2**30, peak_gb = torch.cuda.max_memory_allocated() / 2**30, kinds = layer_kinds(m)))
+    return m, tok
+
+@torch.no_grad()
+def logits(model, tok):
+    model.eval()
+    ids = tok("The capital of France is Paris, and the capital of Germany is", return_tensors = "pt").input_ids.cuda()
+    return model(input_ids = ids).logits.float().cpu()
+
+def rel(a, b): return float((a - b).norm() / b.norm())
+
+def free(*_):
+    gc.collect(); torch.cuda.empty_cache()
+
+def run():
+    bits = {"8": dict(load_in_8bit = True, load_in_4bit = False), "16": dict(load_in_4bit = False)}.get(opt.get("bits", "4"), dict(load_in_4bit = True))
+    if scenario == "sft":
+        m, tok = load(**bits); base = logits(m, tok); torch.save(base, out + ".logits.pt")
+        m = lora(m, FastLanguageModel); R["eval_before"] = evaluate(m, tok)
+        R["train"] = train(m, tok, STEPS); R["eval_after"] = evaluate(m, tok); R["kinds_after"] = layer_kinds(m)
+        FastLanguageModel.for_inference(m)
+        ids = tok("### Instruction:\nName three primary colours.\n\n### Response:\n", return_tensors = "pt").to("cuda"); t = time.time()
+        g = m.generate(**ids, max_new_tokens = 48, do_sample = False); R["gen_sec"] = time.time() - t; R["gen"] = tok.decode(g[0][ids.input_ids.shape[1]:])
+        tuned = logits(m, tok)
+        if opt.get("save", "1") == "1":
+            m.save_pretrained(f"{WORK}/lora"); tok.save_pretrained(f"{WORK}/lora")
+            m.save_pretrained_merged(f"{WORK}/merged", tok, save_method = "merged_16bit")
+            if opt.get("gguf"): 
+                t = time.time(); m.save_pretrained_gguf(f"{WORK}/gguf", tok, quantization_method = opt["gguf"]); R["gguf"] = dict(sec = time.time() - t, files = [f for d, _, fs in os.walk(WORK) for f in fs if f.endswith(".gguf")])
+            del m; free()
+            r, rt = load(name = f"{WORK}/lora", **bits); R["reload_lora_rel"] = rel(logits(r, rt), tuned); del r; free()
+            r, rt = load(name = f"{WORK}/merged", load_in_4bit = False); R["merged_rel"] = rel(logits(r, rt), tuned); R["merged_eval"] = evaluate(r, rt)
+    elif scenario == "ckpt8":   # LLM.int8 checkpoint: write; read the other arm's
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        tok = AutoTokenizer.from_pretrained(MODEL)
+        m = AutoModelForCausalLM.from_pretrained(MODEL, quantization_config = BitsAndBytesConfig(load_in_8bit = True), device_map = {"": 0}, dtype = torch.float16)
+        sd = m.state_dict(); R["codes_sum"] = int(sum(v.long().sum() for v in sd.values() if v.dtype == torch.int8)); R["scb_sum"] = float(sum(v.double().sum() for k, v in sd.items() if k.endswith("SCB")))
+        import hashlib; h = hashlib.sha256(); [h.update(v.cpu().numpy().tobytes()) for k, v in sorted(sd.items()) if v.dtype == torch.int8 or k.endswith("SCB")]; R["sha"] = h.hexdigest()
+        own = logits(m, tok); path = f"{WORK}/int8"; m.save_pretrained(path); tok.save_pretrained(path); del m; free()
+        r, rt = load(name = path, load_in_4bit = False); R["reload_kinds"] = R["loads"][-1]["kinds"]; R["reload_rel"] = rel(logits(r, rt), own)
+        r = lora(r, FastLanguageModel); R["eval_before"] = evaluate(r, rt); R["train"] = train(r, rt, 6); r.save_pretrained_merged(f"{WORK}/merged", rt, save_method = "merged_16bit"); R["merged_files"] = sorted(os.listdir(f"{WORK}/merged"))[:12]
+        if opt.get("other") and os.path.isdir(opt["other"]):
+            del r; free(); r, rt = load(name = opt["other"], load_in_4bit = False); R["other_rel"] = rel(logits(r, rt), own)
+    elif scenario == "int8err":  # distance of 8-bit loads from the 16-bit model: LLM.int8 with / without its outlier rule, ours
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        import torch.nn.functional as TF
+        tok = AutoTokenizer.from_pretrained(MODEL); bf = torch.cuda.is_bf16_supported(including_emulation = False); dt = torch.bfloat16 if bf else torch.float16
+        ts = [tok(t, return_tensors = "pt", truncation = True, max_length = LEN).input_ids.cuda() for t in texts(48, 20000)]
+        @torch.no_grad()
+        def outs(m):
+            m.eval(); return [m(input_ids = i).logits[0].float().cpu() for i in ts]
+        def loss(ls): return sum(float(TF.cross_entropy(l[:-1], i[0, 1:].cpu(), reduction = "sum")) for l, i in zip(ls, ts)) / sum(i.shape[1] - 1 for i in ts)
+        m = AutoModelForCausalLM.from_pretrained(MODEL, dtype = dt, device_map = {"": 0}); ref = outs(m); R["loss16"] = loss(ref); del m; free()
+        for thr in ((6.0, 0.0) if arm == "real" else (6.0,)):
+            m = AutoModelForCausalLM.from_pretrained(MODEL, dtype = dt, device_map = {"": 0}, quantization_config = BitsAndBytesConfig(load_in_8bit = True, llm_int8_threshold = thr)); t = time.time(); o = outs(m); sec = time.time() - t
+            kl = sum(float(TF.kl_div(a.log_softmax(-1), b.log_softmax(-1), log_target = True, reduction = "sum")) for a, b in zip(o, ref)) / sum(i.shape[1] for i in ts)
+            R[f"thr{thr:g}"] = dict(loss = loss(o), logits_rel = float(sum((a - b).norm() ** 2 for a, b in zip(o, ref)) ** .5 / sum(b.norm() ** 2 for b in ref) ** .5), kl = kl, top1 = float(sum((a.argmax(-1) == b.argmax(-1)).sum() for a, b in zip(o, ref)) / sum(i.shape[1] for i in ts)), eval_sec = sec); del m; free()
+    elif scenario == "optim":
+        m, tok = load(load_in_4bit = True); m = lora(m, FastLanguageModel)
+        R["train"] = train(m, tok, 12, resume = opt.get("resume") or None, save_at = 6, name = "opt")
+    elif scenario == "vision":
+        from unsloth import FastVisionModel
+        from unsloth.trainer import UnslothVisionDataCollator
+        from trl import SFTConfig, SFTTrainer
+        from PIL import Image, ImageDraw
+        m, tok = load(FastVisionModel, **bits); m = FastVisionModel.get_peft_model(m, r = 16, random_state = SEED); FastVisionModel.for_training(m)
+        def row(i):
+            im = Image.new("RGB", (224, 224), (i * 37 % 255, i * 91 % 255, i * 53 % 255)); ImageDraw.Draw(im).rectangle([40, 40, 40 + i * 9 % 150 + 8, 180], fill = (255, 255, 0))
+            return {"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe the image."}, {"type": "image", "image": im}]}, {"role": "assistant", "content": [{"type": "text", "text": f"A yellow box {i} on a flat background."}]}]}
+        times = []
+        class CB(transformers.TrainerCallback):
+            def on_step_begin(self, *a, **k): torch.cuda.synchronize(); self.t = time.time()
+            def on_step_end(self, *a, **k): torch.cuda.synchronize(); times.append(time.time() - self.t)
+        bf = torch.cuda.is_bf16_supported(including_emulation = False)
+        tr = SFTTrainer(model = m, processing_class = tok, data_collator = UnslothVisionDataCollator(m, tok), train_dataset = [row(i) for i in range(32)], callbacks = [CB()], args = SFTConfig(output_dir = WORK, per_device_train_batch_size = 2, max_steps = 12, learning_rate = 2e-4, lr_scheduler_type = "constant", logging_steps = 1, optim = "adamw_8bit", seed = SEED, report_to = "none", fp16 = not bf, bf16 = bf, remove_unused_columns = False, dataset_text_field = "", dataset_kwargs = {"skip_prepare_dataset": True}, max_length = 1024))
+        torch.cuda.reset_peak_memory_stats(); tr.train(); times = sorted(times[3:])
+        R["train"] = dict(losses = [h["loss"] for h in tr.state.log_history if "loss" in h], sec_per_step = times[len(times) // 2], peak_gb = torch.cuda.max_memory_allocated() / 2**30)
+    elif scenario == "embed":
+        from unsloth import FastSentenceTransformer
+        import torch.nn.functional as TF
+        m = FastSentenceTransformer.from_pretrained(MODEL, max_seq_length = 256, **bits)
+        m = FastSentenceTransformer.get_peft_model(m, r = 16, target_modules = opt["targets"].split(","), random_state = SEED, task_type = "FEATURE_EXTRACTION")
+        R["kinds"] = layer_kinds(m); t = texts(16); ps = [p for p in m.parameters() if p.requires_grad]; o = bnb.optim.AdamW8bit(ps, lr = 1e-4); L = []
+        for i in range(10):
+            with torch.autocast("cuda", dtype = torch.float16 if not torch.cuda.is_bf16_supported(including_emulation = False) else torch.bfloat16):
+                e = m({k: v.cuda() for k, v in m.tokenize(t).items() if hasattr(v, "cuda")})["sentence_embedding"].float()
+                e = TF.normalize(e, dim = -1); l = TF.cross_entropy(e @ e.roll(1, 0).T * 20, torch.arange(16).cuda())
+            l.backward(); o.step(); o.zero_grad(); L.append(l.item())
+        R["train"] = dict(losses = L, peak_gb = torch.cuda.max_memory_allocated() / 2**30)
+    else: raise SystemExit("unknown scenario")
+
+try:
+    run(); R["ok"] = True
+except BaseException as e:
+    R["ok"] = False; R["error"] = f"{type(e).__name__}: {e}"[:1500]; R["tb"] = traceback.format_exc()[-3500:]
+R["total_sec"] = time.time() - T0
+json.dump(R, open(out, "w"), indent = 1, default = str)
+print("RESULT", json.dumps({k: v for k, v in R.items() if k not in ("tb", "loads", "env")}, default = str)[:1500], flush = True)
+if not R["ok"]: print(R["tb"], flush = True); sys.exit(1)
