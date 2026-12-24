@@ -1,85 +1,132 @@
 diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
-index 74c548fd2c7..1b6ffcf277c 100644
+index 74c548f..ef85772 100644
 --- a/studio/backend/core/inference/diffusion_native_quant.py
 +++ b/studio/backend/core/inference/diffusion_native_quant.py
-@@ -989,6 +989,10 @@ def native_linear_class():
+@@ -989,6 +989,9 @@ def native_linear_class():
              return out.reshape(*x.shape[:-1], self.out_features)
  
          def _forward_rdna(self, x: Any) -> Any:
-+            ref = getattr(self, "_ref16", None)
-+            if ref is not None:
-+                out = torch.ops.h3ref16.mul(x, ref, self.out_features)
-+                return out if self.bias is None else (out.float() + self.bias.float()).to(x.dtype)
++            idx = getattr(self, "_probe", None)
++            if idx is not None:
++                return torch.ops.h3probe.mul(x, idx, self.out_features)
              # [..., K] in, [..., N] out: no reshape around the ops (a compiled reshape fed them an unbound size symbol)
              xq, xs = rdna.rotq(x, self.rot_group)
              return rdna.w8a8_mm(
-diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
-index 04a0908075b..c8243ef7dde 100644
---- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
-+++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
-@@ -612,6 +612,10 @@ def _card_arch(device: Any) -> str:
- 
- 
- def _launch_mm(xq, xs, wq, ws, bias, out, m, n, k) -> None:
-+    import sys as _sys
-+    _r = _sys.modules.get(f"{__package__}.h3_ref16")
-+    if _r is not None:
-+        _r.S["w8a8"] += 1
-     from . import diffusion_rdna_int8_tile_race as race
- 
-     import torch
-diff --git a/studio/backend/core/inference/h3_ref16.py b/studio/backend/core/inference/h3_ref16.py
+diff --git a/studio/backend/core/inference/h3_probe.py b/studio/backend/core/inference/h3_probe.py
 new file mode 100644
-index 00000000000..aaee495457f
+index 0000000..da8e1fd
 --- /dev/null
-+++ b/studio/backend/core/inference/h3_ref16.py
-@@ -0,0 +1,44 @@
-+"""Test only: every INT8 Linear of the MiniMax-H3 video denoiser multiplies with the released 16-bit weight of the same name (H3_REF16_DIR), read from the file for each call. An opaque op, so compiled blocks can call it."""
-+import json, os, threading
++++ b/studio/backend/core/inference/h3_probe.py
+@@ -0,0 +1,107 @@
++"""Test only: what the INT8 layers of the MiniMax-H3 video denoiser cost, layer by layer and for one whole pass, apart for video, sound and text rows.
++H3_REF16_DIR = released 16-bit weights, H3_PROBE_OUT = result file (JSON lines)."""
++import json, os, threading, time
 +import torch
 +from safetensors import safe_open
-+D, NAMES, FILES, S = os.environ.get("H3_REF16_DIR"), [], threading.local(), {"n": 0, "w8a8": 0, "checked": set()}
++from . import diffusion_native_w8a8_rdna as rdna
++D, OUT = os.environ.get("H3_REF16_DIR"), os.environ.get("H3_PROBE_OUT")
 +IX = json.load(open(os.path.join(D, "diffusion_pytorch_model.safetensors.index.json")))["weight_map"] if D else {}
++BLOCKS = tuple(int(b) for b in os.environ.get("H3_PROBE_BLOCKS", "0,16,33,49").split(","))
++WARM, STEPS = int(os.environ.get("H3_PROBE_WARM", "2")), int(os.environ.get("H3_PROBE_STEPS", "8"))
++NAMES, MODS, FILES, S = [], [], threading.local(), {"mode": "ours", "probe": False, "call": 0, "n": 0, "w8a8": 0, "ref": 0, "t": 0.0}
 +
-+def graphs():
-+    from torch._dynamo.utils import counters
-+    return counters["stats"]["unique_graphs"]
++def say(**k):
++    print("H3_PROBE " + json.dumps(k), flush=True)
++    if OUT:
++        with open(OUT, "a") as f: f.write(json.dumps(k) + "\n")
 +
-+def weight(i):
++def weight(i, dev):
 +    f = IX[NAMES[i]]; m = FILES.__dict__.setdefault("m", {})
 +    if f not in m: m[f] = safe_open(os.path.join(D, f), framework="pt", device="cpu")
-+    return m[f].get_tensor(NAMES[i])
++    return m[f].get_tensor(NAMES[i]).to(dev)
 +
-+@torch.library.custom_op("h3ref16::mul", mutates_args=(), schema="(Tensor x, Tensor i, int n) -> Tensor")
++def had(m, dev, dt):
++    from .diffusion_convrot import build_convrot_hadamard
++    return build_convrot_hadamard(int(m.rot_group), device=dev, dtype=dt)
++
++def ws_of(m): return m.weight_scale.view(torch.float32).reshape(-1)
++
++def rot(x, m, dt): return (x.reshape(x.shape[0], -1, int(m.rot_group)) @ had(m, x.device, dt)).reshape(x.shape)
++
++def today(x, m):
++    """The R9700's current path: Studio's rotation, then torchao's own Int8Tensor (its input rounding and product)."""
++    from .prequant_legacy_int8 import _int8_tensor_api, _to_int8_tensor
++    w = S.setdefault("ao", {}).get(id(m))
++    if w is None: w = _to_int8_tensor(m.weight_q, ws_of(m).to(torch.bfloat16), torch.bfloat16, _int8_tensor_api()); S["ao"][id(m)] = w
++    return torch.nn.functional.linear(rot(x, m, x.dtype), w, m.bias)
++
++def codes(x, m, dt, top=127.0):
++    """Our kernel's input rounding, written plainly: rotate, one scale per row = largest value / 127, round half to even."""
++    z = rot(x.to(dt), m, dt).float(); s = z.abs().amax(1, keepdim=True).clamp(min=1e-12) * (1.0 / 127.0)
++    return torch.round(z * (1.0 / s.double()).float()).clamp(-127, 127), s
++
++def fin(y, m): return y if m.bias is None else y + m.bias.to(y.dtype)
++
++def plain(x, m, dt=None):
++    q, s = codes(x, m, dt or x.dtype); y = (q.double() @ m.weight_q.double().t()).float() * s * ws_of(m)  # sums exact in fp64
++    return fin(y, m).to(x.dtype)
++
++def exact(x, m, w): return fin(x.float() @ w.float().t(), m)
++
++def layer_probe(i, m, x, out):
++    t0 = time.time(); kind = NAMES[i].split(".", 2)[2].replace(".weight", ""); block = int(NAMES[i].split(".")[1]); x, out = x.reshape(-1, x.shape[-1]), out.reshape(-1, out.shape[-1])
++    w = weight(i, x.device)
++    for tag, idx in S["rows"].items():
++        a, o = x[idx], out[idx]; e = exact(a, m, w); z = rot(a.float(), m, torch.float32); top = z.abs().amax(1); rms = z.pow(2).mean(1).sqrt().clamp(min=1e-12); q, s = codes(a, m, a.dtype)
++        wq = m.weight_q.float() * ws_of(m)[:, None]; arms = {"16-bit": fin(torch.nn.functional.linear(a, w), m).to(a.dtype), "today": today(a, m), "ours": o, "plain": plain(a, m), "plain, rotation in fp32": plain(a, m, torch.float32)}
++        arms["only the weights INT8"] = fin(z @ wq.t(), m); arms["only the inputs INT8"] = fin((q * s) @ rot(w.float(), m, torch.float32).t(), m)
++        n = e.norm().double(); rn = e.norm(dim=1).clamp(min=1e-12); r = {k: [round(float((v.float() - e).norm().double() / n), 6), round(float(((v.float() - e).norm(dim=1) / rn).median()), 6)] for k, v in arms.items()}
++        say(what="layer", render=S["render"], step=S["step"], block=block, kind=kind, rows=tag, n=len(idx), err=r, ours_is_plain=round(float((arms["ours"] == arms["plain"]).float().mean()), 6), row_top_to_rms=round(float((top / rms).median()), 3), row_rms=[round(float(v), 4) for v in rms.quantile(torch.tensor([.05, .5, .95], device=rms.device))], sec=round(time.time() - t0, 2))
++
++def body(i, x, n):
++    m, mode = MODS[i], S["mode"]
++    if mode == "ref16": S["ref"] += 1; return fin(torch.nn.functional.linear(x, weight(i, x.device)).float(), m).to(x.dtype)
++    if mode == "exact": S["ref"] += 1; return exact(x, m, weight(i, x.device)).to(x.dtype)
++    if mode == "today": return today(x.reshape(-1, x.shape[-1]), m).reshape(*x.shape[:-1], n).to(x.dtype)
++    xq, xs = rdna.rotq(x, m.rot_group); out = rdna.w8a8_mm(xq, xs, m.weight_q, m.weight_scale.view(torch.float32), m.bias, x.dtype); S["w8a8"] += 1
++    if S["probe"] and NAMES[i].startswith("transformer_blocks.") and int(NAMES[i].split(".")[1]) in BLOCKS: layer_probe(i, m, x, out)
++    return out
++
++@torch.library.custom_op("h3probe::mul", mutates_args=(), schema="(Tensor x, Tensor i, int n) -> Tensor")
 +def mul(x, i, n):
-+    i = int(i)  # a tensor: a plain number is a constant to the compiler, one recompile per block, and it stops at 64
-+    w = weight(i); assert w.dtype == torch.bfloat16 and tuple(w.shape) == (n, x.shape[-1]), (NAMES[i], w.shape, w.dtype)
-+    S["n"] += 1
-+    if S["n"] == 1: S["g0"], S["k0"] = graphs(), S["w8a8"]
-+    if S["n"] in (313, 626, 2000):
-+        print(f"H3_REF16 {S['n']} multiplies: {graphs() - S['g0']} graphs, {S['w8a8'] - S['k0']} INT8 kernel calls since the first, output {x.dtype}", flush=True)
-+        if graphs() - S["g0"] > 12 or S["w8a8"] > S["k0"] and S["n"] == 313: print("H3_REF16 FAULT", flush=True)
-+    if S["n"] in (1, 313, 5000) or S["n"] % 20000 == 0: print(f"H3_REF16 {S['n']} multiplies used a 16-bit weight, {S['w8a8']} INT8 kernel calls", flush=True)
-+    return torch.nn.functional.linear(x.to(torch.bfloat16), w.to(x.device)).to(x.dtype)
++    try: return body(int(i), x, n).contiguous()
++    except Exception as e:
++        print(f"H3_PROBE FAULT {type(e).__name__}: {str(e)[:300]} layer {NAMES[int(i)]} mode {S['mode']}", flush=True); raise
 +
 +@mul.register_fake
 +def _(x, i, n): return x.new_empty((*x.shape[:-1], n))
 +
++def pre(model, args, kwargs):
++    c = S["call"]; S["call"] += 1; S["render"], S["step"] = ("warm", c) if c < WARM else (f"r{(c - WARM) // STEPS}", (c - WARM) % STEPS)
++    S["probe"] = c >= WARM and S["step"] in (0, STEPS // 2, STEPS - 1); S["t0"] = time.time()
++    if S["probe"]:
++        v = kwargs["video_indices"]; g = torch.Generator().manual_seed(0); pick = torch.randperm(len(v), generator=g)[:2048].sort().values.to(v.device)
++        S["rows"] = {"video": v[pick], "sound": kwargs["audio_indices"], "text": kwargs["text_indices"]}
++
++def parts(o): return (o[0], o[1]) if isinstance(o, tuple) else (o.sample, o.audio_sample)
++
++def post(model, args, kwargs, output):
++    from torch._dynamo.utils import counters
++    ran = S["probe"]; S["probe"] = False; print(f"H3_PROBE call {S['call']} {S['render']} step {S['step']} {time.time() - S['t0']:.1f} s, {counters['stats']['unique_graphs']} graphs, {S['w8a8']} INT8 and {S['ref']} 16-bit multiplies", flush=True)
++    if not ran: return
++    got = {"ours": [p.detach().float().clone() for p in parts(output)]}
++    for mode in ("ref16", "today") + (("exact",) if S["step"] == STEPS // 2 else ()):
++        S["mode"] = mode
++        try: got[mode] = [p.detach().float().clone() for p in parts(model.forward(*args, **kwargs))]
++        finally: S["mode"] = "ours"
++    rel = lambda a, b: [round(float((p - q).norm() / q.norm()), 6) for p, q in zip(a, b)]
++    say(what="pass", render=S["render"], step=S["step"], t=[round(float(v), 4) for v in kwargs["timestep"].reshape(-1)[:4]], rows={k: int(kwargs[k + "_indices"].numel()) for k in ("video", "audio", "text")}, video_sound_to_ref16={k: rel(got[k], got["ref16"]) for k in got if k != "ref16"}, ours_to_today=rel(got["ours"], got["today"]), **({"video_sound_to_exact": {k: rel(got[k], got["exact"]) for k in got if k != "exact"}} if "exact" in got else {}))
++
 +def attach(model):
-+    """Gives every native INT8 Linear its 16-bit weight; checks on the CPU that the first two and the last are the same layer."""
-+    from .diffusion_convrot import build_convrot_hadamard
-+    os.environ["UNSLOTH_H3_VIDEO_GFX1151_RACE"] = "0"  # 16-bit attention too
++    os.environ["UNSLOTH_H3_VIDEO_GFX1151_RACE"] = "0"  # 16-bit attention in every pass
 +    todo = [(k, m) for k, m in model.named_modules() if getattr(m, "act_int8", False) and hasattr(m, "weight_q")]
-+    for j, (k, m) in enumerate(todo):
++    for k, m in todo:
 +        assert k + ".weight" in IX, k
-+        NAMES.append(k + ".weight"); m._ref16 = torch.tensor(len(NAMES) - 1)
-+        if j in (0, 1, len(todo) - 1):
-+            w = weight(len(NAMES) - 1)[:16].double(); h = build_convrot_hadamard(256, device=torch.device("cpu"), dtype=torch.float64)
-+            q = m.weight_q[:16].cpu().double() * m.weight_scale.view(torch.float32)[:16].cpu().double().reshape(-1, 1); r = (w.view(16, -1, 256) @ h).view(16, -1)
-+            e = float((r - q).norm() / r.norm()); print(f"H3_REF16 check {k}: INT8 weight is {e:.4f} from the 16-bit one", flush=True); assert e < 0.05, (k, e)
-+    print(f"H3_REF16 {len(todo)} linears read 16-bit weights from {D}", flush=True); assert len(todo) > 300, len(todo)
++        NAMES.append(k + ".weight"); MODS.append(m); m._probe = torch.tensor(len(NAMES) - 1)
++    model.register_forward_pre_hook(pre, with_kwargs=True); model.register_forward_hook(post, with_kwargs=True)
++    print(f"H3_PROBE {len(todo)} INT8 layers, blocks {BLOCKS}, biases {sum(m.bias is not None for _, m in todo)}, other weights {sorted({str(p.dtype) for n, p in model.named_parameters()})}", flush=True); assert len(todo) > 300 or os.environ.get("H3_PROBE_TEST")
 diff --git a/studio/backend/core/inference/video_minimax_h3_rdna.py b/studio/backend/core/inference/video_minimax_h3_rdna.py
-index 578732f657e..ca6df742b5b 100644
+index 578732f..52e7bdb 100644
 --- a/studio/backend/core/inference/video_minimax_h3_rdna.py
 +++ b/studio/backend/core/inference/video_minimax_h3_rdna.py
 @@ -195,6 +195,9 @@ def load_h3_video_rdna_transformer(
@@ -87,7 +134,7 @@ index 578732f657e..ca6df742b5b 100644
              return None
          model, native_count, _quantised = built
 +        if os.environ.get("H3_REF16_DIR"):
-+            from .h3_ref16 import attach
++            from .h3_probe import attach
 +            attach(model)
          _log(
              logger,
