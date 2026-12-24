@@ -45,6 +45,9 @@ def run(arm, bits, drop):
     with torch.no_grad():
         for n, p in P.items():
             if "lora_B" in n: p.copy_(torch.randn(p.shape, generator=g).to(p) * 1e-3)
+    # Warm first: the switch to compiled blocks is timed, and compiled blocks draw their dropout in another order (seen 12-24: the same code gave two results).
+    for i in range(12): step(bs[i % 3], 50 + i)
+    for p in P.values(): p.grad = None
     l0 = step(bs[0], 7); grads = {n: p.grad.detach().float().cpu() for n, p in P.items()}
     for n, p in P.items():
         p.grad = None
@@ -52,21 +55,23 @@ def run(arm, bits, drop):
     opt = torch.optim.AdamW(P.values(), lr=2e-4); losses = []; FL.LORA_FIRST_PEFT_STATS.clear()
     for i in range(30): losses.append(step(bs[i % 3], 100 + i)); opt.step(); opt.zero_grad(set_to_none=True)
     torch.save(dict(l0=l0, grads=grads, losses=losses), f"eq_{bits}_{drop}_{arm}.pt"); print("EQ", json.dumps(dict(arm=arm, bits=bits, dropout=drop, marked=marked, calls=dict(FL.LORA_FIRST_PEFT_STATS), l0=l0, first=losses[0], last=losses[-1])), flush=True)
+    sys.stderr.flush(); os._exit(0)  # one run aborted while the process shut down (std::bad_alloc after the result was saved, 12-24)
 
 
 def judge():
-    ok = True
-    a, b = torch.load("unit_v1.pt"), torch.load("unit_v2.pt")
-    for c in a: r = max(rel(y, x) for x, y in zip(a[c], b[c])); ok &= r <= 1e-5; print("UNIT32", c, "largest relative change %.2e" % r)
+    ok = True; only = a[2:4]
+    u, w = torch.load("unit_v1.pt"), torch.load("unit_v2.pt")
+    for c in u: r = max(rel(y, x) for x, y in zip(u[c], w[c])); ok &= r <= 1e-5; print("UNIT32", c, "largest relative change %.2e" % r)
     for bits in ("bf16", "4bit"):
         for drop in (0, 1):
+            if only and only != [bits, str(drop)]: continue
             R = {x: torch.load(f"eq_{bits}_{drop}_{x}.pt") for x in ("v1", "v1b", "split2", "split3", "v2")}; o = R["v1"]; m = {}
             for x in ("v1b", "split2", "split3", "v2"):
                 n = R[x]; num = {s: math.sqrt(sum((n["grads"][k].double() - o["grads"][k].double()).square().sum().item() for k in o["grads"] if s in k) / sum(o["grads"][k].double().square().sum().item() for k in o["grads"] if s in k)) for s in ("lora_A", "lora_B")}
                 m[x] = dict(grad_A=num["lora_A"], grad_B=num["lora_B"], loss_rms=math.sqrt(sum((p - q) ** 2 for p, q in zip(n["losses"], o["losses"])) / 30), loss_max=max(abs(p - q) for p, q in zip(n["losses"], o["losses"])))
                 print("EQ_DIFF", bits, "dropout" if drop else "no dropout", x, " ".join(f"{k} {v:.2e}" for k, v in m[x].items()), flush=True)
             good = {k: m["v2"][k] <= max(m["split2"][k], m["split3"][k]) for k in m["v2"]}; ok &= all(good.values()); print("EQ_RULE", bits, "dropout" if drop else "no dropout", good)
-    print("EQ_VERDICT", "PASS" if ok else "LARGER")
+    print("EQ_VERDICT", *only, "PASS" if ok else "LARGER")
 
 
 a = sys.argv
