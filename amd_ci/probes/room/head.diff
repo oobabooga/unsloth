@@ -1,0 +1,373 @@
+diff --git a/studio/backend/core/inference/sd_cpp_args.py b/studio/backend/core/inference/sd_cpp_args.py
+index 38f4c4ac509..4b133af54a2 100644
+--- a/studio/backend/core/inference/sd_cpp_args.py
++++ b/studio/backend/core/inference/sd_cpp_args.py
+@@ -1131,10 +1131,16 @@ VAE_TILE_PIXELS_HELP = "tile size for vae encode and decode in image pixels"
+ # of one whole decode on an L4; FLUX VAEs grow faster than area past 1536 px, so nothing past 2048 is extrapolated.
+ _FLUX2_VAE_WHOLE_MIB = ((2048, 17040), (1536, 6336))
+ _FLUX1_VAE_WHOLE_MIB = ((2048, 17028), (1536, 6336))
++# Up to 1024 px the ladder below prices Qwen-Image 2.1's decoder; the FLUX ones need at most 3315 MiB per 1024 px tile on
++# a card and 2818 MiB on the CPU, so a card or PC with that much room decodes 1024 px whole. Metal needs up to 6656 MiB.
++_FLUX_VAE_SMALL_MIB = ((1024, 3315), (768, 1865), (512, 829))
++_FLUX_VAE_SMALL_MIB_CPU = ((1024, 2818), (768, 1586), (512, 705))
+ _QWEN21_VAE_WHOLE_MIB = ((2048, 15552), (1536, 8748))
+ WHOLE_VAE_DECODE_MIB: dict[str, tuple[tuple[int, int], ...]] = {
+     "flux.2-klein": _FLUX2_VAE_WHOLE_MIB,
+     "flux.2-dev": _FLUX2_VAE_WHOLE_MIB,
++    "flux.3-klein": _FLUX2_VAE_WHOLE_MIB,
++    "flux.3-klein-base": _FLUX2_VAE_WHOLE_MIB,
+     "z-image": _FLUX1_VAE_WHOLE_MIB,
+     "flux.1": _FLUX1_VAE_WHOLE_MIB,
+     "flux.1-kontext": _FLUX1_VAE_WHOLE_MIB,
+@@ -1158,6 +1164,8 @@ WHOLE_VAE_DECODE_MIB_CHUNKED: dict[str, tuple[tuple[int, int], ...]] = {
+     **WHOLE_VAE_DECODE_MIB,
+     "flux.2-klein": _FLUX2_VAE_WHOLE_MIB_CHUNKED,
+     "flux.2-dev": _FLUX2_VAE_WHOLE_MIB_CHUNKED,
++    "flux.3-klein": _FLUX2_VAE_WHOLE_MIB_CHUNKED,
++    "flux.3-klein-base": _FLUX2_VAE_WHOLE_MIB_CHUNKED,
+     "z-image": _FLUX1_VAE_WHOLE_MIB_CHUNKED,
+     "flux.1": _FLUX1_VAE_WHOLE_MIB_CHUNKED,
+     "flux.1-kontext": _FLUX1_VAE_WHOLE_MIB_CHUNKED,
+@@ -1167,7 +1175,11 @@ _VULKAN_FLUX2_VAE_WHOLE_MIB = {
+     "linux": ((2048, 18440), (1536, 8181)),
+     "win32": ((2048, 18440), (1536, 11061)),
+ }
+-VULKAN_WHOLE_VAE_FAMILIES = frozenset({"flux.2-klein", "flux.2-dev"})
++VULKAN_WHOLE_VAE_FAMILIES = frozenset(
++    {"flux.2-klein", "flux.2-dev", "flux.3-klein", "flux.3-klein-base"}
++)
++# Decoders with group normalization: the FLUX.1 and FLUX.2 VAEs.
++GROUP_NORM_VAE_FAMILIES = frozenset(WHOLE_VAE_DECODE_MIB) - {"qwen-image-2.1"}
+ # Margin on the measured buffer: the card retries a failed allocation with halved tiles, the CPU has no retry.
+ GPU_WHOLE_VAE_MARGIN = 1.15
+ CPU_WHOLE_VAE_MARGIN = 1.3
+@@ -1185,16 +1197,20 @@ def whole_vae_tiles(
+     binary: Optional[str] = None,
+     platform: Optional[str] = None,
+ ) -> tuple[tuple[int, int], ...]:
+-    """(tile edge px, measured MiB) pairs above the per-tile ladder for ``family``, largest first; () if unmeasured."""
++    """(tile edge px, MiB) pairs to try before the per-tile ladder for ``family``, largest first; () if unmeasured."""
+     import sys
+ 
+     name = (family or "").strip().lower()
+     chunked = vae_attn_chunked(binary)
+-    if (backend or "").strip().lower() == "vulkan":
++    where = (backend or "").strip().lower()
++    small: tuple[tuple[int, int], ...] = ()
++    if name in GROUP_NORM_VAE_FAMILIES and where != "metal":
++        small = _FLUX_VAE_SMALL_MIB_CPU if where == "cpu" else _FLUX_VAE_SMALL_MIB
++    if where == "vulkan":
+         if not chunked or name not in VULKAN_WHOLE_VAE_FAMILIES:
+-            return ()
+-        return _VULKAN_FLUX2_VAE_WHOLE_MIB.get(platform or sys.platform, ())
+-    return (WHOLE_VAE_DECODE_MIB_CHUNKED if chunked else WHOLE_VAE_DECODE_MIB).get(name, ())
++            return small
++        return _VULKAN_FLUX2_VAE_WHOLE_MIB.get(platform or sys.platform, ()) + small
++    return (WHOLE_VAE_DECODE_MIB_CHUNKED if chunked else WHOLE_VAE_DECODE_MIB).get(name, ()) + small
+ 
+ 
+ def cpu_vae_tile_size(
+@@ -1328,6 +1344,41 @@ def _vae_tile_pixels_in_help(binary: str, size: int, mtime_ns: int) -> bool:
+     return text is not None and VAE_TILE_PIXELS_HELP in " ".join(text.split())
+ 
+ 
++def vae_tile_for_picture(
++    flags: Sequence[str], family: Optional[str], binary: Optional[str], width: int, height: int
++) -> Optional[tuple[int, int]]:
++    """(w, h) px of the VAE tile for one picture, None = the tile of the load's ``flags``. That tile is a square, so
++    what it says is how many pixels fit at once: a picture with no more of them (1536x640 in a 1024 px tile) is decoded
++    whole."""
++    flags, name = list(flags or ()), (family or "").strip().lower()
++    if "--vae-tiling" not in flags or name not in WHOLE_VAE_DECODE_MIB:
++        return None
++    if not sd_cpp_vae_tile_size_in_pixels(binary):
++        return None
++    try:
++        tile = int(flags[flags.index("--vae-tile-size") + 1]) if "--vae-tile-size" in flags else 0
++    except (ValueError, IndexError):
++        return None
++    tile = tile or 256
++    width, height = int(width), int(height)
++    if width <= tile and height <= tile:
++        return None
++    # The engine rounds a tile down to whole latents (8 or 16 px).
++    width, height = -(-width // 16) * 16, -(-height // 16) * 16
++    return (width, height) if width * height <= tile * tile else None
++
++
++def with_vae_tile(flags: Sequence[str], tile: Optional[tuple[int, int]]) -> list[str]:
++    """``flags`` with their VAE tile replaced by ``tile`` (``vae_tile_for_picture``)."""
++    out = list(flags or ())
++    if tile is None:
++        return out
++    if "--vae-tile-size" in out:
++        at = out.index("--vae-tile-size")
++        del out[at : at + 2]
++    return out + ["--vae-tile-size", f"{tile[0]}x{tile[1]}"]
++
++
+ def offload_flags(
+     policy: str,
+     *,
+@@ -1739,6 +1790,7 @@ def build_img_gen_request(
+     hires: Optional[dict] = None,
+     extra_sample_args: Optional[str] = None,
+     ref_image_args: Optional[str] = None,
++    vae_tile: Optional[tuple[int, int]] = None,
+ ) -> dict:
+     """Guidance is split: FLUX distilled values go to distilled_guidance, real CFG scales to txt_cfg."""
+     if not str(prompt).strip():
+@@ -1791,6 +1843,12 @@ def build_img_gen_request(
+         req["qwen_image_layers"] = int(qwen_image_layers)
+     if hires:
+         req["hires"] = dict(hires)
++    if vae_tile:
++        req["vae_tiling_params"] = {
++            "enabled": True,
++            "tile_size_w": int(vae_tile[0]),
++            "tile_size_h": int(vae_tile[1]),
++        }
+     return req
+ 
+ 
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index c210d79cb74..8797a562060 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -3637,6 +3637,20 @@ def _request_extra_sample_args(state: Any) -> Optional[str]:
+     )
+ 
+ 
++def _vae_tile(state: Any, engine: Any, width: int, height: int) -> Optional[tuple[int, int]]:
++    """``vae_tile_for_picture`` for the engine that renders this picture. None after a move to the CPU backend, whose
++    server got a tile of its own."""
++    if state.device == "cpu":
++        return None
++    return sd_cpp_args_mod.vae_tile_for_picture(
++        state.offload_flags,
++        getattr(state.family, "name", None),
++        getattr(engine, "binary", None),
++        width,
++        height,
++    )
++
++
+ def _request_ref_image_args(state: Any, has_refs: bool) -> Optional[str]:
+     return sd_cpp_args_mod.ref_image_args_for_family(
+         getattr(getattr(state, "family", None), "name", None), has_refs
+@@ -5916,6 +5930,7 @@ class SdCppDiffusionBackend:
+                     hires = hires_payload,
+                     extra_sample_args = _request_extra_sample_args(state),
+                     ref_image_args = _request_ref_image_args(state, bool(ref_pngs)),
++                    vae_tile = _vae_tile(state, state.server, out_w, out_h),
+                 )
+                 try:
+                     rendered = _render(state.server, payload, max(deadline - time.monotonic(), 1.0))
+@@ -5968,6 +5983,7 @@ class SdCppDiffusionBackend:
+                                 multi_gpu = None,
+                                 split_physical_gpu_id = None,
+                             )
++                            payload.pop("vae_tiling_params", None)
+                         self._hand_over_replacement(state, server, old_server)
+                         # The old server's stop removed its scratch dir, and the staged adapters with it.
+                         if lora_payload is not None:
+@@ -6382,7 +6398,10 @@ class SdCppDiffusionBackend:
+                         state.files,
+                         params,
+                         output_path = out_path,
+-                        offload = list(state.offload_flags) or None,
++                        offload = sd_cpp_args_mod.with_vae_tile(
++                            state.offload_flags, _vae_tile(state, engine, int(width), int(height))
++                        )
++                        or None,
+                         native_speed = state.native_speed,
+                         threads = state.threads,
+                         extra_args = extra_args or None,
+diff --git a/studio/backend/tests/test_sd_cpp_whole_vae_tile.py b/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
+index a8b906c93c6..cbcdc7dd2c1 100644
+--- a/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
++++ b/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
+@@ -34,19 +34,20 @@ VAE_MIB = 320
+ MEASURED = (
+     "flux.2-klein",
+     "flux.2-dev",
++    "flux.3-klein",
++    "flux.3-klein-base",
+     "z-image",
+     "flux.1",
+     "flux.1-kontext",
+     "chroma",
+     "qwen-image-2.1",
+ )
+-# Unmeasured VAEs (Wan-style Qwen-Image, SDXL, FLUX.3, ...) and MiniMax-H3's own tiler.
++# Unmeasured VAEs (Wan-style Qwen-Image, SDXL, ...) and MiniMax-H3's own tiler.
+ UNMEASURED = (
+     "minimax-h3-image",
+     "qwen-image",
+     "qwen-image-edit",
+     "sdxl",
+-    "flux.3-klein",
+     "krea-2",
+     None,
+     "",
+@@ -70,9 +71,15 @@ def _cpu_need(family: str, side: int) -> int:
+     return _price(family, side, CPU_WHOLE_VAE_MARGIN)
+ 
+ 
++FLUX_VAE = tuple(f for f in MEASURED if f != "qwen-image-2.1")
++SMALL = {1024: 3315, 768: 1865, 512: 829}
++
++
+ @pytest.mark.parametrize("family", MEASURED)
+ def test_measured_families_try_the_whole_image_tiles(family):
+-    assert [side for side, _ in whole_vae_tiles(family)] == [2048, 1536]
++    small = [1024, 768, 512] if family in FLUX_VAE else []
++    assert [side for side, _ in whole_vae_tiles(family)] == [2048, 1536, *small]
++    assert [side for side, _ in whole_vae_tiles(family, "metal")] == [2048, 1536]
+     assert whole_vae_tiles(family.upper()) == whole_vae_tiles(family)
+ 
+ 
+@@ -83,12 +90,12 @@ def test_other_families_keep_the_ladder(family):
+ 
+ def test_prices_are_the_measured_buffers():
+     """ggml VAE compute buffer of one whole decode on the pinned build (L4): FLUX.2 / FLUX.1 / Qwen-Image 2.1."""
+-    assert dict(whole_vae_tiles("flux.2-klein")) == {2048: 17040, 1536: 6336}
+-    assert dict(whole_vae_tiles("z-image")) == {2048: 17028, 1536: 6336}
++    assert dict(whole_vae_tiles("flux.2-klein")) == {2048: 17040, 1536: 6336, **SMALL}
++    assert dict(whole_vae_tiles("z-image")) == {2048: 17028, 1536: 6336, **SMALL}
+     assert dict(whole_vae_tiles("qwen-image-2.1")) == {2048: 15552, 1536: 8748}
+     # Every whole tile costs more than the ladder's own 1024 px tile, so a budget that only held 1024 still gets it.
+     for family in MEASURED:
+-        for side, _ in whole_vae_tiles(family):
++        for side in (2048, 1536):
+             assert _price(family, side, GPU_WHOLE_VAE_MARGIN) > args_mod.GPU_VAE_DECODE_MIB_PER_MPX
+             assert _price(family, side, CPU_WHOLE_VAE_MARGIN) > args_mod.CPU_VAE_DECODE_MIB_PER_MPX
+ 
+@@ -125,7 +132,86 @@ def test_cpu_whole_tile_follows_spare_ram(family, spare, want):
+     assert cpu_vae_tile_size(spare, env = {}, whole_tiles = whole_vae_tiles(family)) == want
+ 
+ 
+-@pytest.mark.parametrize("family", MEASURED)
++@pytest.mark.parametrize("family", FLUX_VAE)
++def test_a_card_or_pc_with_room_for_1024_px_does_not_tile_it(family):
++    """The room one 1024 px decode of the FLUX VAEs needs, not the larger one of Qwen-Image 2.1."""
++    need = int(3315 * GPU_WHOLE_VAE_MARGIN) + 2 * VAE_MIB
++    pick = lambda free, where = "cuda": gpu_vae_tile_size(  # noqa: E731
++        free, VAE_MIB, env = {}, whole_tiles = whole_vae_tiles(family, where)
++    )
++    assert need < 5632 and [pick(need), pick(need - 1)] == [1024, 768]
++    assert pick(need, "metal") == gpu_vae_tile_size(need, VAE_MIB, env = {}) == 768
++    cpu, need = whole_vae_tiles(family, "cpu"), int(2818 * CPU_WHOLE_VAE_MARGIN)
++    assert cpu_vae_tile_size(need, env = {}, whole_tiles = cpu) == 1024
++    assert cpu_vae_tile_size(need - 1, env = {}, whole_tiles = cpu) == 768
++    # Never a smaller tile than the plain ladder gives.
++    for room in range(0, 9000, 250):
++        assert (pick(room) or 0) >= (gpu_vae_tile_size(room, VAE_MIB, env = {}) or 0)
++        assert (cpu_vae_tile_size(room, env = {}, whole_tiles = cpu) or 0) >= (
++            cpu_vae_tile_size(room, env = {}) or 0
++        )
++
++
++FLAGS = ("--offload-to-cpu", "--diffusion-fa", "--vae-tiling", "--vae-tile-size")
++
++
++@pytest.fixture
++def pixel_tiles(monkeypatch):
++    monkeypatch.setattr(args_mod, "sd_cpp_vae_tile_size_in_pixels", lambda binary: binary != "old")
++
++
++@pytest.mark.parametrize(
++    "family, tile, size, want",
++    [
++        ("flux.3-klein", 1024, (1024, 1024), None),  # the load's tile already covers it
++        ("flux.3-klein", 1024, (1536, 640), (1536, 640)),  # no more pixels than the tile: whole
++        ("z-image", 1024, (768, 1360), (768, 1360)),
++        ("z-image", 768, (1001, 500), (1008, 512)),
++        ("qwen-image-2.1", 1024, (1360, 768), (1360, 768)),
++        ("flux.3-klein", 1024, (1536, 1024), None),
++        ("flux.3-klein", 1536, (2048, 1024), (2048, 1024)),
++        # Not priced per family: their tile stays what it was.
++        ("minimax-h3-image", 512, (640, 384), None),
++        ("sdxl", 1024, (1536, 640), None),
++        (None, 1024, (1536, 640), None),
++    ],
++)
++def test_a_wide_or_tall_picture_that_fits_is_decoded_whole(pixel_tiles, family, tile, size, want):
++    flags = (*FLAGS, str(tile))
++    got = args_mod.vae_tile_for_picture(flags, family, "new", *size)
++    assert got == want
++    if got:
++        assert got[0] >= size[0] and got[1] >= size[1] and got[0] * got[1] <= tile * tile
++    argv = args_mod.with_vae_tile(flags, got)
++    assert argv.count("--vae-tile-size") == 1 and argv[:3] == list(FLAGS[:3])
++    assert argv[argv.index("--vae-tile-size") + 1] == (f"{got[0]}x{got[1]}" if got else str(tile))
++    assert args_mod.vae_tile_for_picture(flags, family, "old", *size) is None
++
++
++def test_untiled_loads_are_left_alone(pixel_tiles):
++    for flags in ((), None, ("--offload-to-cpu",), FLAGS[:3], (*FLAGS, "x"), FLAGS):
++        assert args_mod.vae_tile_for_picture(flags, "z-image", "new", 1536, 640) is None
++    assert args_mod.with_vae_tile(None, None) == []
++
++
++def test_the_request_carries_the_tile():
++    req = args_mod.build_img_gen_request(prompt = "x", vae_tile = (1536, 640))
++    assert req["vae_tiling_params"] == {"enabled": True, "tile_size_w": 1536, "tile_size_h": 640}
++    assert "vae_tiling_params" not in args_mod.build_img_gen_request(prompt = "x")
++
++
++def test_the_cpu_backend_keeps_its_own_tile(pixel_tiles):
++    """After a move to the CPU the server runs with a tile sized from RAM; the state still has the card's flags."""
++    state = SimpleNamespace(
++        device = "cuda", offload_flags = (*FLAGS, "1024"), family = SimpleNamespace(name = "z-image")
++    )
++    engine = SimpleNamespace(binary = "new")
++    assert backend_mod._vae_tile(state, engine, 1536, 640) == (1536, 640)
++    state.device = "cpu"
++    assert backend_mod._vae_tile(state, engine, 1536, 640) is None
++
++
++@pytest.mark.parametrize("family", ["qwen-image-2.1"])
+ def test_tight_budgets_are_unchanged(family):
+     """Below the 1536 px whole decode both choosers give exactly what they gave without whole tiles."""
+     tiles = whole_vae_tiles(family)
+@@ -334,8 +420,12 @@ def test_chunked_build_prices_the_flux_2048_decode_lower(tmp_path, backend):
+     new = _installed(tmp_path, CHUNKED_TAG, "cuda")
+     old = _installed(tmp_path, PREVIOUS_PIN, "cuda")
+     for family in ("flux.2-klein", "flux.2-dev", "z-image", "flux.1", "flux.1-kontext", "chroma"):
+-        assert dict(whole_vae_tiles(family, backend, new)) == {2048: 11264, 1536: 6336}
+-        assert whole_vae_tiles(family, backend, old) == whole_vae_tiles(family)
++        assert dict(whole_vae_tiles(family, backend, new)) == {
++            2048: 11264,
++            1536: 6336,
++            **(SMALL if backend != "cpu" else {1024: 2818, 768: 1586, 512: 705}),
++        }
++        assert whole_vae_tiles(family, backend, old) == whole_vae_tiles(family, backend)
+     assert whole_vae_tiles("qwen-image-2.1", backend, new) == whole_vae_tiles("qwen-image-2.1")
+     for family in UNMEASURED:
+         assert whole_vae_tiles(family, backend, new) == ()
+@@ -344,13 +434,17 @@ def test_chunked_build_prices_the_flux_2048_decode_lower(tmp_path, backend):
+ def test_vulkan_whole_rows_need_the_chunked_build(tmp_path):
+     new = _installed(tmp_path, CHUNKED_TAG)
+     old = _installed(tmp_path, PREVIOUS_PIN)
+-    for family in ("flux.2-klein", "flux.2-dev"):
+-        assert dict(whole_vae_tiles(family, "vulkan", new, "linux")) == {2048: 18440, 1536: 8181}
+-        assert dict(whole_vae_tiles(family, "vulkan", new, "win32")) == {2048: 18440, 1536: 11061}
+-        assert whole_vae_tiles(family, "vulkan", new, "darwin") == ()
+-        assert whole_vae_tiles(family, "vulkan", old, "linux") == ()
+-        assert whole_vae_tiles(family, "vulkan", None, "linux") == ()
+-    for family in ("z-image", "flux.1", "chroma", "qwen-image-2.1", *UNMEASURED):
++    small = tuple(SMALL.items())
++    for family in ("flux.2-klein", "flux.2-dev", "flux.3-klein", "flux.3-klein-base"):
++        linux, win = ((2048, 18440), (1536, 8181)), ((2048, 18440), (1536, 11061))
++        assert whole_vae_tiles(family, "vulkan", new, "linux") == linux + small
++        assert whole_vae_tiles(family, "vulkan", new, "win32") == win + small
++        assert whole_vae_tiles(family, "vulkan", new, "darwin") == small
++        assert whole_vae_tiles(family, "vulkan", old, "linux") == small
++        assert whole_vae_tiles(family, "vulkan", None, "linux") == small
++    for family in ("z-image", "flux.1", "chroma"):
++        assert whole_vae_tiles(family, "vulkan", new, "linux") == small
++    for family in ("qwen-image-2.1", *UNMEASURED):
+         assert whole_vae_tiles(family, "vulkan", new, "linux") == ()
+ 
+ 
