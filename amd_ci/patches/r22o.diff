@@ -1,0 +1,684 @@
+diff --git a/studio/backend/core/inference/video_minimax_h3_vae.py b/studio/backend/core/inference/video_minimax_h3_vae.py
+index afd49eec583..15db53d190b 100644
+--- a/studio/backend/core/inference/video_minimax_h3_vae.py
++++ b/studio/backend/core/inference/video_minimax_h3_vae.py
+@@ -50,6 +50,10 @@ _HIP_SKIPPED_LEVERS = frozenset(
+ # ROCm: T = 1 causal Conv3d runs as Conv2d of its last tap (other taps see only zero pad; exact, not bitwise).
+ LEVER_ROCM_SINGLE_FRAME_ENCODER = "rocm_single_frame_encoder"
+ H3_ROCM_SINGLE_FRAME_ENV = "UNSLOTH_H3_ROCM_SINGLE_FRAME_ENCODER"
++# ROCm: T > 1 causal Conv3d runs as chunked per-tap Conv2d (avoids MIOpen's 14.3 GiB fp32 3D im2col and temporal pad).
++LEVER_ROCM_PERTAP_ENCODER = "rocm_pertap_encoder"
++H3_ROCM_PERTAP_ENV = "UNSLOTH_H3_ROCM_PERTAP_ENCODER"
++H3_ROCM_PERTAP_CHUNK_BYTES = 640 * 2**20
+ # Apple Silicon: the same lowering on MPS, where a T = 1 Conv3d pays for its two zero-pad taps.
+ LEVER_MPS_SINGLE_FRAME_ENCODER = "mps_single_frame_encoder"
+ H3_MPS_SINGLE_FRAME_ENV = "UNSLOTH_H3_MPS_SINGLE_FRAME_ENCODER"
+@@ -1934,6 +1938,7 @@ def _single_frame_conv_forward(
+             return out.unsqueeze(2)
+         return stock(hidden_states)
+ 
++    forward._unsloth_single_frame = True
+     return forward
+ 
+ 
+@@ -1957,6 +1962,217 @@ def _install_rocm_single_frame_encoder(vae: Any) -> int:
+     return _install_single_frame_encoder(vae)[1]
+ 
+ 
++def _autocast_on(torch: Any, device_type: str) -> bool:
++    try:
++        return bool(torch.is_autocast_enabled(device_type))
++    except TypeError:
++        return bool(torch.is_autocast_enabled())
++
++
++def _rocm_pertap_chunk_frames(
++    *,
++    batch: int,
++    in_channels: int,
++    out_channels: int,
++    groups: int,
++    kh: int,
++    kw: int,
++    hp: int,
++    wp: int,
++    ho: int,
++    wo: int,
++    tout: int,
++    itemsize: int,
++    acc_itemsize: int,
++    recheck: bool,
++    chunk_bytes: int,
++) -> int:
++    frame_bytes = max(
++        batch * (in_channels // max(1, groups)) * kh * kw * ho * wo * itemsize,
++        batch * in_channels * hp * wp * (4 if recheck else itemsize),
++        batch * out_channels * ho * wo * acc_itemsize,
++        1,
++    )
++    return max(1, min(tout, max(1, int(chunk_bytes)) // frame_bytes))
++
++
++def _rocm_pertap_conv_forward(
++    conv: Any,
++    calls: Optional[dict] = None,
++    *,
++    chunk_bytes: Optional[int] = None,
++) -> Any:
++    """``conv.forward`` with T > 1 causal Conv3d lowered to chunked per-tap Conv2d (fp32+ sum, bias once)."""
++    import torch
++    import torch.nn.functional as F
++
++    stock = conv.forward
++    conv._unsloth_rocm_pertap_calls = 0
++
++    def forward(hidden_states: Any) -> Any:
++        if (
++            _thread_compiling()
++            or _env(H3_ROCM_PERTAP_ENV) in _FALSE
++            or hidden_states.dim() != 5
++            or hidden_states.shape[2] <= 1
++            or tuple(conv.padding) != (0, 0, 0)
++            or hidden_states.dtype
++            not in (torch.float32, torch.bfloat16, torch.float16, torch.float64)
++            or conv.weight.dtype != hidden_states.dtype
++            or (conv.bias is not None and conv.bias.dtype != hidden_states.dtype)
++            or _autocast_on(torch, hidden_states.device.type)
++            or (
++                torch.is_grad_enabled()
++                and (
++                    hidden_states.requires_grad
++                    or conv.weight.requires_grad
++                    or (conv.bias is not None and conv.bias.requires_grad)
++                )
++            )
++        ):
++            return stock(hidden_states)
++        B, C, T, H, W = (int(v) for v in hidden_states.shape)
++        kt, kh, kw = (int(v) for v in conv.kernel_size)
++        st, sh, sw = (int(v) for v in conv.stride)
++        dt, dh, dw = (int(v) for v in conv.dilation)
++        pad = int(getattr(conv, "spatial_padding", 0) or 0)
++        front = int(getattr(conv, "temporal_padding", 0) or 0)
++        groups = int(conv.groups)
++        if (
++            pad < 0
++            or front < 0
++            or min(kt, kh, kw, st, sh, sw, dt, dh, dw) <= 0
++            or (pad > 0 and conv.spatial_padding_mode == "reflect" and (pad >= H or pad >= W))
++        ):
++            return stock(hidden_states)
++        hp, wp, tp = H + 2 * pad, W + 2 * pad, T + front
++        tout = (tp - dt * (kt - 1) - 1) // st + 1
++        ho = (hp - dh * (kh - 1) - 1) // sh + 1
++        wo = (wp - dw * (kw - 1) - 1) // sw + 1
++        if tout <= 0 or ho <= 0 or wo <= 0:
++            return stock(hidden_states)
++        O = int(conv.weight.shape[0])
++        out = torch.empty(
++            (B, O, tout, ho, wo), device = hidden_states.device, dtype = hidden_states.dtype
++        )
++        acc_dtype = torch.promote_types(hidden_states.dtype, torch.float32)
++        recheck = hidden_states.dtype is torch.float16
++        budget = H3_ROCM_PERTAP_CHUNK_BYTES if chunk_bytes is None else int(chunk_bytes)
++        chunk = _rocm_pertap_chunk_frames(
++            batch = B,
++            in_channels = C,
++            out_channels = O,
++            groups = groups,
++            kh = kh,
++            kw = kw,
++            hp = hp,
++            wp = wp,
++            ho = ho,
++            wo = wo,
++            tout = tout,
++            itemsize = hidden_states.element_size(),
++            acc_itemsize = torch.empty((), dtype = acc_dtype).element_size(),
++            recheck = recheck,
++            chunk_bytes = budget,
++        )
++        taps = [conv.weight[:, :, k].contiguous() for k in range(kt)]
++        taps32 = None
++        bias32 = None if conv.bias is None else conv.bias.to(acc_dtype).view(1, 1, -1, 1, 1)
++
++        def _chunk(t0: int, n: int, tap_weights: list, compute_dtype: Any) -> Any:
++            acc = None
++            for k in range(kt - 1, -1, -1):
++                offset = k * dt - front
++                j_lo = max(t0, -(offset // st) if offset < 0 else 0)
++                j_hi = min(t0 + n, (T - 1 - offset) // st + 1) if T - 1 - offset >= 0 else t0
++                m = j_hi - j_lo
++                if m <= 0:
++                    continue
++                i_lo = j_lo * st + offset
++                frames = hidden_states[:, :, i_lo : i_lo + st * (m - 1) + 1 : st].transpose(1, 2)
++                if frames.dtype != compute_dtype:
++                    frames = frames.to(compute_dtype, memory_format = torch.contiguous_format)
++                else:
++                    frames = frames.contiguous()
++                frames = frames.view(B * m, C, H, W)
++                if pad > 0:
++                    frames = F.pad(frames, (pad, pad, pad, pad), mode = conv.spatial_padding_mode)
++                y = F.conv2d(frames, tap_weights[k], None, (sh, sw), 0, (dh, dw), groups)
++                del frames
++                y = y.view(B, m, O, ho, wo)
++                if acc is None and m == n:
++                    acc = y if y.dtype == acc_dtype else y.to(acc_dtype)
++                else:
++                    if acc is None:
++                        acc = torch.zeros(
++                            (B, n, O, ho, wo), device = hidden_states.device, dtype = acc_dtype
++                        )
++                    acc[:, j_lo - t0 : j_hi - t0].add_(y)
++                del y
++            if acc is None:
++                acc = torch.zeros(
++                    (B, n, O, ho, wo), device = hidden_states.device, dtype = acc_dtype
++                )
++            return acc
++
++        def _store(t0: int, n: int, acc: Any) -> None:
++            if bias32 is not None:
++                acc.add_(bias32)
++            out[:, :, t0 : t0 + n] = acc.transpose(1, 2)
++
++        spans, finite = [], []
++        for t0 in range(0, tout, chunk):
++            n = min(tout, t0 + chunk) - t0
++            acc = _chunk(t0, n, taps, hidden_states.dtype)
++            _store(t0, n, acc)
++            del acc
++            if recheck:
++                spans.append((t0, n))
++                finite.append(torch.isfinite(out[:, :, t0 : t0 + n]).all())
++        redo = (
++            [span for span, ok in zip(spans, torch.stack(finite).tolist()) if not ok]
++            if finite
++            else []
++        )
++        for t0, n in redo:
++            if taps32 is None:
++                taps32 = [t.to(acc_dtype) for t in taps]
++            _store(t0, n, _chunk(t0, n, taps32, acc_dtype))
++        conv._unsloth_rocm_pertap_calls += 1
++        if calls is not None:
++            calls[LEVER_ROCM_PERTAP_ENCODER] = calls.get(LEVER_ROCM_PERTAP_ENCODER, 0) + 1
++        return out
++
++    forward._unsloth_rocm_pertap = True
++    return forward
++
++
++def _install_rocm_pertap_encoder(vae: Any) -> int:
++    if not _on_rocm() or _env(H3_ROCM_PERTAP_ENV) in _FALSE:
++        return 0
++    if type(vae).__name__ != "AutoencoderKLMiniMaxH3":
++        return 0
++    encoder = getattr(vae, "encoder", None)
++    if encoder is None or not hasattr(encoder, "down_blocks"):
++        return 0
++    calls = getattr(vae, H3_VAE_LEVER_CALLS_ATTR, None)
++    if not isinstance(calls, dict):
++        calls = {}
++    n = 0
++    for module in encoder.modules():
++        if type(module).__name__ != "MiniMaxH3VideoCausalConv3d":
++            continue
++        existing = module.__dict__.get("forward")
++        if existing is not None and not getattr(existing, "_unsloth_single_frame", False):
++            continue
++        module.forward = _rocm_pertap_conv_forward(module, calls)
++        n += 1
++    if n > 0:
++        calls.setdefault(LEVER_ROCM_PERTAP_ENCODER, 0)
++        setattr(vae, H3_VAE_LEVER_CALLS_ATTR, calls)
++    return n
++
++
+ def _rocm_pitch_decoder(vae: Any) -> Any:
+     """ViT decoder only: the Image VAE's ROCm tile graphs could capture contiguous weights.
+     Windows is opt-in: HIP stages ~4 GiB of host pages."""
+@@ -2101,6 +2317,7 @@ def apply_h3_vae_speedups(
+     engaged: list[str] = []
+     on_rocm = _on_rocm()
+     if planned and on_rocm:
++        encoder_planned = LEVER_FUSED_ENCODER in planned
+         planned = tuple(l for l in planned if l not in _HIP_SKIPPED_LEVERS)
+         try:
+             lever, wrapped = _install_single_frame_encoder(vae)
+@@ -2112,6 +2329,16 @@ def apply_h3_vae_speedups(
+                     "video.h3_vae_fast: single_frame_encoder failed, keeping the stock path: %s",
+                     exc,
+                 )
++        if encoder_planned:
++            try:
++                if _install_rocm_pertap_encoder(vae) > 0:
++                    engaged.append(LEVER_ROCM_PERTAP_ENCODER)
++            except Exception as exc:  # noqa: BLE001 - optimisation only
++                if logger is not None:
++                    logger.warning(
++                        "video.h3_vae_fast: rocm_pertap_encoder failed, keeping the stock path: %s",
++                        exc,
++                    )
+         try:
+             if _install_rocm_decoder_pitch(vae, logger):
+                 engaged.append(LEVER_ROCM_WEIGHT_PITCH)
+diff --git a/studio/backend/tests/test_video_minimax_h3_vae_rocm_pertap.py b/studio/backend/tests/test_video_minimax_h3_vae_rocm_pertap.py
+new file mode 100644
+index 00000000000..2a3035f684b
+--- /dev/null
++++ b/studio/backend/tests/test_video_minimax_h3_vae_rocm_pertap.py
+@@ -0,0 +1,412 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm multi-frame H3 causal VAE encoder lowering (chunked per-tap Conv2d, no 3D im2col or temporal zero-pad)."""
++
++from __future__ import annotations
++
++import base64
++import copy
++from pathlib import Path
++import sys
++import pytest
++import torch
++import torch.nn.functional as F
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++from core.inference import video_minimax_h3_ref_cache as ref_cache
++from core.inference import video_minimax_h3_ref_encode as ref_encode
++from core.inference import video_minimax_h3_vae as H
++
++H3_MOD = pytest.importorskip("diffusers.models.autoencoders.autoencoder_kl_minimax_h3")
++AutoencoderKLMiniMaxH3 = H3_MOD.AutoencoderKLMiniMaxH3
++CausalConv = H3_MOD.MiniMaxH3VideoCausalConv3d
++
++
++def _tiny_vae() -> AutoencoderKLMiniMaxH3:
++    torch.manual_seed(0)
++    vae = AutoencoderKLMiniMaxH3(
++        block_out_channels = (16, 32),
++        layers_per_block = 2,
++        spatial_downsample_factors = (2, 2),
++        temporal_downsample_factors = (2, 1),
++        norm_num_groups = 8,
++        latent_channels = 8,
++        decoder_num_layers = 1,
++        decoder_num_attention_heads = 2,
++        decoder_attention_head_dim = 16,
++        decoder_num_register_tokens = 2,
++        decoder_ffn_mult = 2,
++        decoder_rope_dim_ratio = 0.75,
++        clip_length = 9,
++        token_drop = 1,
++        latents_mean = (0.0,) * 8,
++        latents_std = (1.0,) * 8,
++    ).eval()
++    vae.tile_sample_min_height = vae.tile_sample_min_width = 16
++    vae.tile_sample_min_overlap_height = vae.tile_sample_min_overlap_width = 4
++    return vae
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    for name in (
++        H.H3_VAE_FAST_ENV,
++        H.H3_ROCM_SINGLE_FRAME_ENV,
++        "UNSLOTH_H3_ROCM_PERTAP_ENCODER",
++    ):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(H, "is_rocm_torch", lambda _torch: True)
++
++
++def test_video_backend_ref2va_reference_video_avoids_encoder_conv3d_on_rocm(
++    rocm, monkeypatch, tmp_path
++):
++    """End-to-end VideoBackend Ref2VA render with a multi-frame reference video on ROCm lowers every encoder
++    causal Conv3d to chunked per-tap Conv2d, matches stock latents, and hits the condition latent cache on repeat."""
++    pytest.importorskip("av")
++    from _minimax_h3_video_tiny import make_tiny_h3_video_release, write_clip
++    from diffusers import ModularPipeline
++    from core.inference import video as video_mod
++    from core.inference import video_families as vf
++    from core.inference.video import VideoBackend
++
++    try:
++        from diffusers.modular_pipelines.minimax_h3.before_denoise import MiniMaxH3Scheduler
++    except ImportError:
++        pytest.skip("diffusers has no MiniMax-H3 modular pipeline")
++
++    root = make_tiny_h3_video_release(tmp_path / "release")
++    pipe = ModularPipeline.from_pretrained(str(root))
++    pipe.load_components(torch_dtype = torch.float32)
++    if not hasattr(getattr(pipe, "processor", None), "create_mm_token_type_ids"):
++        pytest.skip("this transformers' Qwen3VLProcessor has no create_mm_token_type_ids")
++    pipe.update_components(
++        transformer_ref = pipe.transformer,
++        scheduler = MiniMaxH3Scheduler(),
++        audio_scheduler = MiniMaxH3Scheduler(),
++    )
++    pipe.vae.tile_sample_min_height = pipe.vae.tile_sample_min_width = 32
++    pipe.vae.tile_sample_min_overlap_height = pipe.vae.tile_sample_min_overlap_width = 16
++
++    stock_vae = copy.deepcopy(pipe.vae)
++    ref_cache.clear("test_init")
++    ref_encode.install_h3_chunked_reference_encode()
++
++    clip_path = write_clip(tmp_path / "ref.mp4", seed = 3, seconds = 2.2, width = 64, height = 64)
++    ref_video = {"video": base64.b64encode(clip_path.read_bytes()).decode("ascii")}
++
++    engaged = H.apply_h3_vae_speedups(
++        pipe.vae, speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++    # Restore CPU host visibility for VideoBackend.generate's render thread on a GPU-less test runner.
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++
++    encoder_convs = {
++        m.weight.data_ptr()
++        for m in pipe.vae.encoder.modules()
++        if isinstance(m, torch.nn.Conv3d) and m.weight is not None
++    }
++    encoder_conv3d_calls = []
++    encoder_conv2d_calls = []
++    real_conv3d = F.conv3d
++    real_conv2d = F.conv2d
++
++    def spy_conv3d(input, weight, *args, **kwargs):
++        if weight.data_ptr() in encoder_convs:
++            encoder_conv3d_calls.append(tuple(input.shape))
++        return real_conv3d(input, weight, *args, **kwargs)
++
++    def spy_conv2d(input, weight, *args, **kwargs):
++        encoder_conv2d_calls.append(tuple(input.shape))
++        return real_conv2d(input, weight, *args, **kwargs)
++
++    monkeypatch.setattr(F, "conv3d", spy_conv3d)
++    monkeypatch.setattr(F, "conv2d", spy_conv2d)
++
++    fam = next(f for f in vf._FAMILIES if f.name == "minimax-h3")
++    backend = VideoBackend()
++    backend._state = video_mod._VideoLoadState(
++        pipe = pipe,
++        family = fam,
++        repo_id = "MiniMaxAI/MiniMax-H3",
++        base_repo = fam.base_repo,
++        device = "cpu",
++        dtype = "float32",
++        kind = "pipeline",
++        h3_task = "ref2va",
++    )
++
++    hits_before = ref_cache.stats()["hits"]
++    result1 = backend.generate(
++        prompt = "a dog runs like <Video 1>",
++        width = 64,
++        height = 64,
++        num_frames = 124,
++        steps = 1,
++        seed = 7,
++        reference_videos = [ref_video],
++        live_preview = False,
++    )
++    assert result1["mp4_bytes"]
++    assert encoder_conv3d_calls == [], (
++        f"encoder still ran 3D F.conv3d on ROCm ({len(encoder_conv3d_calls)} calls): {encoder_conv3d_calls[:4]}"
++    )
++    assert "rocm_pertap_encoder" in engaged
++    assert len(encoder_conv2d_calls) > 0
++    calls_after_first = H.h3_vae_lever_calls(pipe.vae)
++    assert calls_after_first.get("rocm_pertap_encoder", 0) > 0
++
++    # Second render with the same reference video must hit the condition latent cache (fingerprint invariant).
++    conv2d_before_second = len(encoder_conv2d_calls)
++    result2 = backend.generate(
++        prompt = "a cat runs like <Video 1>",
++        width = 64,
++        height = 64,
++        num_frames = 124,
++        steps = 1,
++        seed = 11,
++        reference_videos = [ref_video],
++        live_preview = False,
++    )
++    assert result2["mp4_bytes"]
++    assert ref_cache.stats()["hits"] == hits_before + 1
++    assert len(encoder_conv2d_calls) == conv2d_before_second
++
++    # Direct latent comparison against the unpatched stock float32 VAE encoder on the same 22-frame clip.
++    from diffusers.modular_pipelines.minimax_h3 import encoders as h3_enc
++
++    torch.manual_seed(42)
++    pixels = torch.randint(0, 256, (1, 3, 22, 64, 64), dtype = torch.uint8)
++    mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
++    ref_cache.clear("parity_check")
++    got_latents = h3_enc.encode_vae_condition(pipe.vae, pixels, mean, std)
++    want_latents = h3_enc.encode_vae_condition(stock_vae, pixels, mean, std)
++    torch.testing.assert_close(got_latents, want_latents, rtol = 1e-5, atol = 1e-5)
++
++
++@pytest.mark.parametrize("frames", [1, 2, 5, 9, 17])
++def test_float64_exactness_and_no_temporal_zero_pad_allocation(rocm, monkeypatch, frames):
++    vae = _tiny_vae().double()
++    stock = copy.deepcopy(vae)
++    # Force tiny chunks so every multi-frame call crosses multiple chunk and causal-pad boundaries.
++    monkeypatch.setattr(H, "H3_ROCM_PERTAP_CHUNK_BYTES", 2048, raising = False)
++    engaged = H.apply_h3_vae_speedups(
++        vae, speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++    assert "rocm_pertap_encoder" in engaged
++    assert H.LEVER_ROCM_SINGLE_FRAME_ENCODER in engaged
++
++    temporal_pads = []
++    real_pad = F.pad
++
++    def spy_pad(input, pad, mode = "constant", value = None):
++        if len(pad) == 6 and (pad[4] or pad[5]):
++            temporal_pads.append((tuple(input.shape), tuple(pad)))
++        return real_pad(input, pad, mode = mode, value = value)
++
++    x = torch.randn(1, 3, frames, 20, 28, dtype = torch.float64)
++    with torch.no_grad():
++        want = stock.encoder(x)
++        monkeypatch.setattr(F, "pad", spy_pad)
++        got = vae.encoder(x)
++    assert temporal_pads == [], f"allocated temporal zero-pad tensors: {temporal_pads}"
++    torch.testing.assert_close(got, want, rtol = 1e-12, atol = 1e-12)
++    lever_calls = H.h3_vae_lever_calls(vae)
++    if frames == 1:
++        assert lever_calls.get(H.LEVER_ROCM_SINGLE_FRAME_ENCODER, 0) > 0
++        assert lever_calls.get("rocm_pertap_encoder", 0) == 0
++    elif frames == 2:
++        # Before temporal_stride=2: T=2 -> rocm_pertap_encoder; after temporal_stride=2: T=1 -> single_frame.
++        assert lever_calls.get("rocm_pertap_encoder", 0) > 0
++        assert lever_calls.get(H.LEVER_ROCM_SINGLE_FRAME_ENCODER, 0) > 0
++    else:
++        assert lever_calls.get("rocm_pertap_encoder", 0) > 0
++
++
++def test_dilated_and_shortcut_causal_convs_match_stock_in_float64(rocm):
++    torch.manual_seed(1)
++    convs = [
++        CausalConv(4, 8, (1, 1, 1), stride = 1, spatial_padding = 0, temporal_padding = 0).double(),
++        CausalConv(4, 6, (3, 3, 3), stride = (2, 2, 2), spatial_padding = 0, temporal_padding = 2).double(),
++        CausalConv(4, 6, (3, 3, 3), stride = 1, spatial_padding = 1, temporal_padding = 4).double(),
++    ]
++    convs[2].dilation = (2, 1, 1)
++    for conv in convs:
++        stock = copy.deepcopy(conv)
++        calls: dict = {}
++        conv.forward = H._rocm_pertap_conv_forward(conv, calls)
++        x = torch.randn(2, 4, 7, 12, 14, dtype = torch.float64)
++        with torch.no_grad():
++            torch.testing.assert_close(conv(x), stock(x), rtol = 1e-12, atol = 1e-12)
++    assert calls["rocm_pertap_encoder"] == 1
++
++
++def test_workspace_chunk_cap_bounds_hd_tile_conv2d_batch(rocm, monkeypatch):
++    """At the released level-0 tile shape (1, 128, 17, 256, 256) in float32, each Conv2d batch stays <= 2 frames
++    (<= 576 MiB 2D neighbourhood workspace instead of 14.34 GiB 3D im2col)."""
++    conv = CausalConv(128, 128, (3, 3, 3), stride = 1, spatial_padding = 1, temporal_padding = 2)
++    # Use a small synthetic spatial input after checking the chunk-size formula directly on 256x256,
++    # plus verify actual batch slicing under a scaled chunk cap.
++    batches = []
++    real_conv2d = F.conv2d
++
++    def spy_conv2d(input, weight, *args, **kwargs):
++        batches.append(int(input.shape[0]))
++        return real_conv2d(input, weight, *args, **kwargs)
++
++    monkeypatch.setattr(F, "conv2d", spy_conv2d)
++    assert H._rocm_pertap_chunk_frames(
++        batch = 1,
++        in_channels = 128,
++        out_channels = 128,
++        groups = 1,
++        kh = 3,
++        kw = 3,
++        hp = 258,
++        wp = 258,
++        ho = 256,
++        wo = 256,
++        tout = 17,
++        itemsize = 4,
++        acc_itemsize = 4,
++        recheck = False,
++        chunk_bytes = H.H3_ROCM_PERTAP_CHUNK_BYTES,
++    ) == 2
++    # Deeper block (512 ch at 32x32, T=5): all 5 frames run in one Conv2d launch per tap.
++    assert H._rocm_pertap_chunk_frames(
++        batch = 1,
++        in_channels = 512,
++        out_channels = 512,
++        groups = 1,
++        kh = 3,
++        kw = 3,
++        hp = 34,
++        wp = 34,
++        ho = 32,
++        wo = 32,
++        tout = 5,
++        itemsize = 4,
++        acc_itemsize = 4,
++        recheck = False,
++        chunk_bytes = H.H3_ROCM_PERTAP_CHUNK_BYTES,
++    ) == 5
++
++    small = CausalConv(8, 8, (3, 3, 3), stride = 1, spatial_padding = 1, temporal_padding = 2)
++    small.forward = H._rocm_pertap_conv_forward(small, {}, chunk_bytes = 9 * 8 * 16 * 16 * 4 * 2)
++    with torch.no_grad():
++        small(torch.randn(1, 8, 7, 16, 16))
++    assert max(batches) == 2
++
++
++def test_fp16_overflow_chunk_reruns_with_fp32_taps(rocm):
++    conv = CausalConv(2, 2, (3, 1, 1), stride = 1, spatial_padding = 0, temporal_padding = 2).half()
++    with torch.no_grad():
++        conv.weight.zero_()
++        conv.bias.zero_()
++        # Frame 2: tap 0 gives +81920 (+Inf in fp16) and tap 2 gives -81920 (-Inf in fp16) -> NaN without fp32 redo,
++        # while every frame's true fp32 sum fits in fp16 (0.0).
++        conv.weight[0, 0, 0, 0, 0] = 40.0
++        conv.weight[0, 1, 0, 0, 0] = -40.0
++        conv.weight[0, 0, 2, 0, 0] = -40.0
++        conv.weight[0, 1, 2, 0, 0] = -40.0
++        conv32 = copy.deepcopy(conv).float()
++        x = torch.zeros(1, 2, 4, 4, 4, dtype = torch.float16)
++        x[:, 0, 0] = 1024.0
++        x[:, 1, 0] = -1024.0
++        x[:, 0, 2] = 1024.0
++        x[:, 1, 2] = 1024.0
++        conv.forward = H._rocm_pertap_conv_forward(conv, {}, chunk_bytes = 1)
++        got = conv(x)
++        want = conv32(x.float()).half()
++    assert torch.isfinite(got).all()
++    torch.testing.assert_close(got, want, rtol = 1e-3, atol = 1e-3)
++
++
++def test_autograd_keeps_stock_backward(rocm):
++    conv = CausalConv(3, 4, (3, 3, 3), stride = 1, spatial_padding = 1, temporal_padding = 2).double()
++    stock = copy.deepcopy(conv)
++    calls: dict = {}
++    conv.forward = H._rocm_pertap_conv_forward(conv, calls)
++    x1 = torch.randn(1, 3, 4, 8, 8, dtype = torch.float64, requires_grad = True)
++    x2 = x1.detach().clone().requires_grad_(True)
++    conv(x1).sum().backward()
++    stock(x2).sum().backward()
++    assert calls == {}
++    torch.testing.assert_close(x1.grad, x2.grad, rtol = 1e-12, atol = 1e-12)
++    torch.testing.assert_close(conv.weight.grad, stock.weight.grad, rtol = 1e-12, atol = 1e-12)
++
++
++def test_kill_switches_workflows_off_rocm_and_compile(rocm, monkeypatch):
++    from torch._dynamo.testing import CompileCounter
++
++    # Kill switch at install time: rocm_pertap_encoder stays off, single_frame stays on.
++    monkeypatch.setenv("UNSLOTH_H3_ROCM_PERTAP_ENCODER", "0")
++    vae_killed = _tiny_vae()
++    got_killed = H.apply_h3_vae_speedups(
++        vae_killed, speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++    assert "rocm_pertap_encoder" not in got_killed
++    assert H.LEVER_ROCM_SINGLE_FRAME_ENCODER in got_killed
++
++    # Dynamic kill switch after install: setting env=0 falls back to stock Conv3d per call.
++    monkeypatch.delenv("UNSLOTH_H3_ROCM_PERTAP_ENCODER", raising = False)
++    vae_dyn = _tiny_vae()
++    assert "rocm_pertap_encoder" in H.apply_h3_vae_speedups(
++        vae_dyn, speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++    monkeypatch.setenv("UNSLOTH_H3_ROCM_PERTAP_ENCODER", "0")
++    with torch.no_grad():
++        vae_dyn.encoder(torch.randn(1, 3, 5, 16, 16))
++    assert H.h3_vae_lever_calls(vae_dyn).get("rocm_pertap_encoder", 0) == 0
++    monkeypatch.delenv("UNSLOTH_H3_ROCM_PERTAP_ENCODER", raising = False)
++    with torch.no_grad():
++        vae_dyn.encoder(torch.randn(1, 3, 5, 16, 16))
++    assert H.h3_vae_lever_calls(vae_dyn).get("rocm_pertap_encoder", 0) > 0
++
++    # Single-frame kill switch off leaves rocm_pertap_encoder active for T > 1.
++    monkeypatch.setenv(H.H3_ROCM_SINGLE_FRAME_ENV, "0")
++    vae_pertap_only = _tiny_vae()
++    got_pertap = H.apply_h3_vae_speedups(
++        vae_pertap_only, speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++    assert H.LEVER_ROCM_SINGLE_FRAME_ENCODER not in got_pertap
++    assert "rocm_pertap_encoder" in got_pertap
++    with torch.no_grad():
++        vae_pertap_only.encoder(torch.randn(1, 3, 5, 16, 16))
++    assert H.h3_vae_lever_calls(vae_pertap_only).get("rocm_pertap_encoder", 0) > 0
++    monkeypatch.delenv(H.H3_ROCM_SINGLE_FRAME_ENV, raising = False)
++
++    # t2va skips encoder levers; speed_mode="off" engages nothing.
++    assert "rocm_pertap_encoder" not in H.apply_h3_vae_speedups(
++        _tiny_vae(), speed_mode = "default", workflow = "t2va", consumer_gpu = True
++    )
++    assert H.apply_h3_vae_speedups(
++        _tiny_vae(), speed_mode = "off", workflow = "ref2va", consumer_gpu = True
++    ) == ()
++
++    # Off ROCm (NVIDIA CUDA): never engages rocm_pertap_encoder.
++    monkeypatch.setattr(H, "is_rocm_torch", lambda _torch: False)
++    monkeypatch.setattr(H, "cuda_fast_path_available", lambda vae = None: False)
++    assert "rocm_pertap_encoder" not in H.apply_h3_vae_speedups(
++        _tiny_vae(), speed_mode = "default", workflow = "ref2va", consumer_gpu = True
++    )
++
++    # Under torch.compile, falls back cleanly to stock with 1 compile frame and 0 counter mutations.
++    monkeypatch.setattr(H, "is_rocm_torch", lambda _torch: True)
++    torch._dynamo.reset()
++    vae_comp = _tiny_vae()
++    H.apply_h3_vae_speedups(vae_comp, speed_mode = "default", workflow = "ref2va")
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    counter = CompileCounter()
++    compiled = torch.compile(vae_comp.encoder, backend = counter, fullgraph = True, dynamic = False)
++    x = torch.randn(1, 3, 5, 16, 16)
++    with torch.no_grad():
++        want = copy.deepcopy(_tiny_vae()).encoder(x)
++        for _ in range(3):
++            torch.testing.assert_close(compiled(x), want, rtol = 1e-5, atol = 1e-5)
++    assert counter.frame_count == 1
++    assert H.h3_vae_lever_calls(vae_comp).get("rocm_pertap_encoder", 0) == 0
++    torch._dynamo.reset()
