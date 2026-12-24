@@ -1,0 +1,830 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 7ea77e710d2..013230986e0 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -8242,6 +8242,8 @@ def _ltx25_denoise_price_mib(
+ VIDEO_WAN_TI2V_DENOISE_PRICE_ENV = "UNSLOTH_VIDEO_WAN_TI2V_DENOISE_PRICE"
+ # Measured on a T4 at 1280x704x121 (27,280 tokens), above the floor: one branch per call 2,859 MiB, a paired CFG step 5,456 MiB.
+ _WAN_TI2V_BRANCH_KIB_PER_TOKEN = 98.0
++# Of those, the timestep table and embedding (7 x 3072 numbers a token), gone with video_wan_time_rows.
++_WAN_TI2V_TIMESTEP_KIB_PER_TOKEN = 42.0
+ _WAN_TI2V_FIXED_MIB = 256
+ _WAN_TI2V_PRICE_MARGIN = 1.15
+ 
+@@ -8267,11 +8269,15 @@ def wan_ti2v_denoise_mib(
+     tokens: int,
+     branches: str = "plain",
+     compute_bytes: int = 2,
++    frame_rows: bool = False,
+ ) -> int:
+     import math
+ 
+     held = 1 if branches == "plain" else 2
+-    per_branch = _WAN_TI2V_BRANCH_KIB_PER_TOKEN * int(tokens) / 1024.0
++    per_token = _WAN_TI2V_BRANCH_KIB_PER_TOKEN
++    if frame_rows:
++        per_token -= _WAN_TI2V_TIMESTEP_KIB_PER_TOKEN
++    per_branch = per_token * int(tokens) / 1024.0
+     widen = max(1.0, int(compute_bytes or 2) / 2.0)
+     return int(math.ceil(held * per_branch * widen * _WAN_TI2V_PRICE_MARGIN)) + _WAN_TI2V_FIXED_MIB
+ 
+@@ -8316,10 +8322,11 @@ def _wan_ti2v_request_plan(
+             if armed
+             else "plain"
+         )
+-        plain_mib = wan_ti2v_denoise_mib(tokens = tokens, compute_bytes = compute_bytes)
+-        guided_mib = wan_ti2v_denoise_mib(
+-            tokens = tokens, branches = guided, compute_bytes = compute_bytes
+-        )
++        from .video_wan_time_rows import holds_frame_rows
++
++        price = dict(tokens = tokens, compute_bytes = compute_bytes, frame_rows = holds_frame_rows(pipe))
++        plain_mib = wan_ti2v_denoise_mib(**price)
++        guided_mib = wan_ti2v_denoise_mib(branches = guided, **price)
+         # Not the recorded peak: a plain render's one-branch peak under this key would wave the next pair through.
+         plain_cfg = guided != "plain" and int(floor_mib) + guided_mib > int(available_mib)
+         return {
+@@ -16086,6 +16093,9 @@ class VideoBackend:
+                 logger = logger,
+             ).get("wan_fused")
+         )
++        from .video_wan_time_rows import install_for_pipe as install_wan_time_rows
++
++        wan_frame_rows = install_wan_time_rows(pipe, logger)
+         # "off"/"fbcache" pinned; unset/"auto" only on max, by FBCACHE_MIN_STEPS. Run per expert.
+         cache_request = normalize_transformer_cache(transformer_cache)
+         cache_auto = transformer_cache is None or cache_request == TC_AUTO
+@@ -16301,6 +16311,9 @@ class VideoBackend:
+                     speed_optims += ("gguf_fp16",)
+                 if wan_fused_engaged:
+                     speed_optims += ("wan_fused_adaln",)
++                if wan_frame_rows:
++                    # Also keys the recorded request peaks: those with one row per token are up to 2 GiB higher.
++                    speed_optims += ("wan_frame_rows",)
+                 if lowram_target is not None:
+                     # Status shows the route runs eager (no compile on the per-layer cast hooks).
+                     speed_optims += ("ltx25_lowram_eager",)
+diff --git a/studio/backend/core/inference/video_wan_fused.py b/studio/backend/core/inference/video_wan_fused.py
+index ac943d1b8f9..c989aae4f8d 100644
+--- a/studio/backend/core/inference/video_wan_fused.py
++++ b/studio/backend/core/inference/video_wan_fused.py
+@@ -232,18 +232,23 @@ def _kernels() -> Optional[dict]:
+     def _grid(rows: int, d: int) -> tuple:
+         return (rows, triton.cdiv(d, block))
+ 
+-    def _temb_strides(temb: Any) -> tuple:
+-        # [B, L, 6, D] (Wan2.2-TI2V per-token) or [B, 6, D] (one modulation per sample: L stride 0)
+-        if temb.dim() == 4:
+-            return temb.stride(0), temb.stride(1), temb.stride(2)
+-        return temb.stride(0), 0, temb.stride(1)
++    def _temb_strides(temb: Any, L: int) -> tuple:
++        """The kernels' (L, stb, stl, stk)."""
++        # [B, 6, D]: one modulation per sample (L stride 0)
++        if temb.dim() == 3:
++            return L, temb.stride(0), 0, temb.stride(1)
++        # Wan2.2-TI2V: [B, L, 6, D], or [B, frames, 6, D] read as B * frames samples (contiguous, see _eligible)
++        rows, D = temb.shape[1], temb.shape[3]
++        if rows == L:
++            return L, temb.stride(0), temb.stride(1), temb.stride(2)
++        return L // rows, 6 * D, 0, D
+ 
+     def modnorm(x, mean, rstd, temb, table, k_shift: int, k_scale: int):
+         import torch
+ 
+         B, L, D = x.shape
+         out = torch.empty_like(x)
+-        stb, stl, stk = _temb_strides(temb)
++        span, stb, stl, stk = _temb_strides(temb, L)
+         _modnorm[_grid(B * L, D)](
+             x,
+             mean,
+@@ -252,7 +257,7 @@ def _kernels() -> Optional[dict]:
+             table,
+             out,
+             D,
+-            L,
++            span,
+             stb,
+             stl,
+             stk,
+@@ -270,7 +275,7 @@ def _kernels() -> Optional[dict]:
+ 
+         B, L, D = x.shape
+         out = torch.empty_like(x)
+-        stb, stl, stk = _temb_strides(temb)
++        span, stb, stl, stk = _temb_strides(temb, L)
+         _gate_residual[_grid(B * L, D)](
+             x,
+             a,
+@@ -278,7 +283,7 @@ def _kernels() -> Optional[dict]:
+             table,
+             out,
+             D,
+-            L,
++            span,
+             stb,
+             stl,
+             stk,
+@@ -514,7 +519,10 @@ def _eligible(block: Any, x: Any, enc: Any, temb: Any) -> bool:
+     if temb.dtype not in (x.dtype, torch.float32):
+         return False
+     if temb.dim() == 4:
+-        if tuple(temb.shape) != (B, L, 6, D):
++        rows = temb.shape[1]
++        if tuple(temb.shape) != (B, rows, 6, D):
++            return False
++        if rows != L and (not rows or L % rows or not temb.is_contiguous()):
+             return False
+     elif temb.dim() == 3:
+         if tuple(temb.shape) != (B, 6, D):
+@@ -764,42 +772,65 @@ def _lean_ok(block: Any, temb: Any) -> bool:
+     )
+ 
+ 
+-def _modulation(table: Any, temb: Any, k: int) -> Any:
+-    return table[:, k].unsqueeze(1) + temb[:, :, k].float()
++def _short_table(temb: Any, hidden_states: Any) -> bool:
++    """[B, frames, 6, D] (video_wan_time_rows): each row covers the tokens of one latent frame."""
++    return getattr(temb, "ndim", 0) == 4 and temb.shape[1] != hidden_states.shape[1]
+ 
+ 
+ def _lean_block(
+     block: Any, hidden_states: Any, encoder_hidden_states: Any, temb: Any, rotary_emb: Any
+ ) -> Any:
+-    _LEAN_COUNTS["lean"] += 1
+     table = block.scale_shift_table
+     x = hidden_states
+-    scale, shift = _modulation(table, temb, 1), _modulation(table, temb, 0)
+-    n = (block.norm1(x.float()) * (1 + scale) + shift).type_as(x)
++    short = _short_table(temb, x)
++
++    def by_row(value: Any) -> Any:
++        return value.unflatten(1, (temb.shape[1], -1)) if short else value
++
++    def modulation(k: int) -> Any:
++        value = table[:, k].unsqueeze(1) + temb[:, :, k].float()
++        return value.unsqueeze(2) if short else value
++
++    def tokens(value: Any) -> Any:
++        return value.flatten(1, 2) if short else value
++
++    scale, shift = modulation(1), modulation(0)
++    n = tokens((by_row(block.norm1(x.float())) * (1 + scale) + shift).type_as(x))
+     del scale, shift
+     attn = block.attn1(n, None, None, rotary_emb)
+     del n
+-    gate = _modulation(table, temb, 2)
+-    x = (x.float() + attn * gate).type_as(x)
++    gate = modulation(2)
++    x = tokens((by_row(x.float()) + by_row(attn) * gate).type_as(x))
+     del attn, gate
+     n = block.norm2(x.float()).type_as(x)
+     attn = block.attn2(n, encoder_hidden_states, None, None)
+     del n
+     x = x + attn
+     del attn
+-    scale, shift = _modulation(table, temb, 4), _modulation(table, temb, 3)
+-    n = (block.norm3(x.float()) * (1 + scale) + shift).type_as(x)
++    scale, shift = modulation(4), modulation(3)
++    n = tokens((by_row(block.norm3(x.float())) * (1 + scale) + shift).type_as(x))
+     del scale, shift
+     ff = block.ffn(n)
+     del n
+-    gate = _modulation(table, temb, 5)
+-    return (x.float() + ff.float() * gate).type_as(x)
++    gate = modulation(5)
++    return tokens((by_row(x.float()) + by_row(ff.float()) * gate).type_as(x))
++
++
++def _takes_short_tables(stock: Callable) -> Callable:
++    def call(
++        block: Any, hidden_states: Any, encoder_hidden_states: Any, temb: Any, rotary_emb: Any
++    ) -> Any:
++        run = _lean_block if _short_table(temb, hidden_states) else stock
++        return run(block, hidden_states, encoder_hidden_states, temb, rotary_emb)
++
++    return call
+ 
+ 
+ def _stock_call(stock: Callable, block: Any, *args: Any) -> Any:
+     # ROCm: every fallback is the exact diffusers forward ROCm ran before (the lean variant reads the modulation
+     # after attention, which a hook could observe)
+     if _lean_ok(block, args[2]) and not _is_rocm():
++        _LEAN_COUNTS["lean"] += 1
+         return _lean_block(block, *args)
+     return stock(block, *args)
+ 
+@@ -812,6 +843,12 @@ def _verify_slice(args: tuple) -> tuple:
+     if L <= _VERIFY_TOKENS:
+         return args
+     n = _VERIFY_TOKENS
++    short = _short_table(temb, x)
++    if short:
++        # whole rows: at least the start frame's and the next one's
++        span = L // temb.shape[1]
++        kept = min(temb.shape[1], max(2, n // span))
++        n, temb = kept * span, temb[:, :kept].contiguous()
+     if isinstance(rotary, (tuple, list)):
+         if len(rotary) != 2 or not all(
+             torch.is_tensor(f) and f.dim() == 4 and f.shape[0] == 1 and f.shape[1] == L
+@@ -821,9 +858,7 @@ def _verify_slice(args: tuple) -> tuple:
+         rotary = tuple(f[:, :n].contiguous() for f in rotary)
+     elif rotary is not None:
+         return args
+-    if torch.is_tensor(temb) and temb.dim() == 4:
+-        if temb.shape[1] != L:
+-            return args
++    if torch.is_tensor(temb) and temb.dim() == 4 and not short:
+         temb = temb[:, :n].contiguous()
+     return x[:, :n].contiguous(), enc, temb, rotary
+ 
+@@ -845,7 +880,10 @@ def _verify(block: Any, args: tuple, stock: Callable) -> Optional[bool]:
+         return False
+ 
+ 
+-def _make_forward(stock: Callable) -> Callable:
++def _make_forward(original: Callable) -> Callable:
++    # The source of ``forward`` is part of the built-in float seeds' key (diffusion_bg_compile): kept as it is.
++    stock = _takes_short_tables(original)
++
+     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+         import torch
+ 
+@@ -925,7 +963,7 @@ def _make_forward(stock: Callable) -> Callable:
+         return out
+ 
+     forward._unsloth_wan_fused = True  # type: ignore[attr-defined]
+-    forward.__wrapped__ = stock  # type: ignore[attr-defined]
++    forward.__wrapped__ = original  # type: ignore[attr-defined]
+     return forward
+ 
+ 
+diff --git a/studio/backend/core/inference/video_wan_time_rows.py b/studio/backend/core/inference/video_wan_time_rows.py
+new file mode 100644
+index 00000000000..c158d06b54e
+--- /dev/null
++++ b/studio/backend/core/inference/video_wan_time_rows.py
+@@ -0,0 +1,176 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Wan 2.2 5B: one timestep row per latent frame instead of one per video token.
++
++diffusers gives this model a timestep per token so that a start frame can stay clean, and each becomes a row of 6 x 3072
++numbers that stays on the card for the whole step: 959 MiB per guidance branch at 1280x704x121, 1.1 GiB with the time
++embedding. All tokens of a latent frame share their timestep, start frame or not."""
++
++from __future__ import annotations
++
++import os
++import types
++import weakref
++from typing import Any, Optional
++
++WAN_TIME_ROWS_ENV = "UNSLOTH_VIDEO_WAN_TIME_ROWS"  # "0": one row per token again
++_PIPE = "_unsloth_wan_pipe"
++_FRAMES = "_unsloth_wan_frames"  # a scalar on the denoiser, as diffusion_multigpu mirrors onto a second card's copy
++_COUNTS = {"frame": 0, "token": 0}
++
++
++def enabled() -> bool:
++    return (os.environ.get(WAN_TIME_ROWS_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
++def counts() -> dict:
++    return dict(_COUNTS)
++
++
++class FrameRows:
++    """[clips, frames, ...] values that diffusers' model and blocks use as if they were [clips, tokens, ...]."""
++
++    __slots__ = ("rows",)
++
++    def __init__(self, rows: Any) -> None:
++        self.rows = rows
++
++    ndim = property(lambda self: self.rows.ndim)
++    device = property(lambda self: self.rows.device)
++
++    def chunk(self, chunks: int, dim: int) -> tuple:
++        return tuple(FrameRows(part) for part in self.rows.chunk(chunks, dim = dim))
++
++    def _onto(self, other: Any, op: str) -> Any:
++        if (
++            isinstance(other, (int, float)) or other.shape[1] == 1
++        ):  # ``1 + scale``, or the block's own table
++            return FrameRows(getattr(self.rows, op)(other))
++        grid = other.unflatten(1, (self.rows.shape[1], -1))
++        return getattr(grid, op)(self.rows.unsqueeze(2)).flatten(1, 2)
++
++    def __radd__(self, other: Any) -> Any:
++        return self._onto(other, "add")
++
++    def __rmul__(self, other: Any) -> Any:
++        return self._onto(other, "mul")
++
++
++def _same_op(name: str) -> Any:
++    return lambda self, *args, **kwargs: FrameRows(getattr(self.rows, name)(*args, **kwargs))
++
++
++for _name in ("to", "float", "squeeze", "unsqueeze", "unflatten"):
++    setattr(FrameRows, _name, _same_op(_name))
++
++
++def _note_frames(dit: Any, _args: tuple, kwargs: dict) -> None:
++    """Forward pre-hook: the number of latent frames when all tokens of each share their timestep, else 0. Read here
++    because a CUDA graph may hold the embedder, and a graph cannot wait for the card."""
++    latents, timestep = kwargs.get("hidden_states"), kwargs.get("timestep")
++    frames = 0
++    if enabled() and getattr(latents, "ndim", 0) == 5 and getattr(timestep, "ndim", 0) == 2:
++        frames, tokens = latents.shape[2] // dit.config.patch_size[0], timestep.shape[1]
++        if not frames or tokens % frames or tokens == frames:
++            frames = 0
++        else:
++            grid = timestep.unflatten(1, (frames, -1))
++            frames *= bool((grid == grid[:, :, :1]).all())
++    dit.__dict__[_FRAMES] = frames
++
++
++def _blocks_take(pipe: Any) -> str:
++    """How this load's blocks take one row per frame: "tensor", "object" (FrameRows), or "" for one row per token."""
++    from .video_wan_fused import is_installed
++
++    if is_installed():
++        return "tensor"
++    # diffusers' own block takes a FrameRows, but a compiled block, a CUDA graph or a second card take tensors only.
++    from .diffusion_cfg_batch import compiled_denoiser
++    from .diffusion_layer_split import is_layer_split
++
++    dit = pipe.transformer
++    tensors_only = (
++        getattr(pipe, "_unsloth_cuda_graphs", None)
++        or is_layer_split(dit)
++        or compiled_denoiser(dit) is not None
++    )
++    return "" if tensors_only else "object"
++
++
++def holds_frame_rows(pipe: Any) -> bool:
++    """For the memory price of a request."""
++    embedder = getattr(getattr(pipe, "transformer", None), "condition_embedder", None)
++    return enabled() and _PIPE in getattr(embedder, "__dict__", {}) and bool(_blocks_take(pipe))
++
++
++def _frames(embedder: Any) -> tuple:
++    """(latent frames to hold one row each for, or 0 for one row per token, how the blocks take them)."""
++    from .diffusion_compiling import is_compiling
++
++    pipe = embedder.__dict__[_PIPE]()
++    dit = getattr(pipe, "transformer", None)
++    # Forward hooks on the embedder: a step split over two cards cuts the table by tokens.
++    if dit is None or is_compiling() or embedder._forward_hooks:
++        return 0, ""
++    frames = dit.__dict__.get(_FRAMES, 0)
++    form = _blocks_take(pipe) if frames else ""
++    return (frames if form else 0), form
++
++
++def _embed(
++    self: Any,
++    timestep: Any,
++    encoder_hidden_states: Any,
++    encoder_hidden_states_image: Any = None,
++    timestep_seq_len: Optional[int] = None,
++) -> tuple:
++    """``WanTimeTextImageEmbedding.forward``, its timestep outputs cut to one row per latent frame. The layers still run
++    per token: on a card, a product over few rows rounds differently than one over all of them. That moment, before the
++    first block, stays below the blocks' own peak."""
++    temb, projected, *text = type(self).forward(
++        self,
++        timestep,
++        encoder_hidden_states,
++        encoder_hidden_states_image,
++        timestep_seq_len,
++    )
++    if not timestep_seq_len:
++        return (temb, projected, *text)
++    frames, form = _frames(self)
++    if not frames or timestep_seq_len % frames:
++        _COUNTS["token"] += 1
++        return (temb, projected, *text)
++    _COUNTS["frame"] += 1
++    # cloned: a view would keep the whole table
++    each = timestep_seq_len // frames
++    temb, projected = temb[:, ::each].clone(), projected[:, ::each].clone()
++    return (FrameRows(temb), projected if form == "tensor" else FrameRows(projected), *text)
++
++
++def install_for_pipe(pipe: Any, logger: Any = None) -> bool:
++    """Per load, before offload hooks attach (they capture the embedder's forward)."""
++    dit = getattr(pipe, "transformer", None)
++    embedder = getattr(dit, "condition_embedder", None)
++    if (
++        not enabled()
++        or not bool(getattr(getattr(pipe, "config", None), "expand_timesteps", False))
++        or type(dit).__name__ != "WanTransformer3DModel"
++        or type(embedder).__name__ != "WanTimeTextImageEmbedding"
++    ):
++        return False
++    if _PIPE not in embedder.__dict__:
++        if "forward" in embedder.__dict__:
++            return False
++        embedder.__dict__[_PIPE] = weakref.ref(pipe)
++        embedder.forward = types.MethodType(_embed, embedder)
++        dit.register_forward_pre_hook(_note_frames, with_kwargs = True)
++        if logger is not None:
++            logger.info("video.wan_time_rows: one timestep row per latent frame, not per token")
++    return True
+diff --git a/studio/backend/tests/test_video_wan_8g_oom.py b/studio/backend/tests/test_video_wan_8g_oom.py
+index 47415b295a8..9fe9237133d 100644
+--- a/studio/backend/tests/test_video_wan_8g_oom.py
++++ b/studio/backend/tests/test_video_wan_8g_oom.py
+@@ -311,6 +311,22 @@ def test_price_scales_with_branches_and_compute_width():
+     assert V.wan_ti2v_denoise_mib(tokens = 0) == V._WAN_TI2V_FIXED_MIB
+ 
+ 
++def test_one_timestep_row_per_frame_lowers_the_price_by_the_table(monkeypatch):
++    t = 27_280
++    table_mib = t * 7 * 3072 * 2 / 2**20
++    for branches, held in (("plain", 1), ("paired", 2)):
++        full = V.wan_ti2v_denoise_mib(tokens = t, branches = branches)
++        rows = V.wan_ti2v_denoise_mib(tokens = t, branches = branches, frame_rows = True)
++        assert full - rows == pytest.approx(held * table_mib * V._WAN_TI2V_PRICE_MARGIN, abs = 2)
++    from core.inference import video_wan_time_rows
++
++    state = _state()
++    _with_router(monkeypatch, state)
++    for held, branches in ((False, "plain"), (True, "paired")):
++        monkeypatch.setattr(video_wan_time_rows, "holds_frame_rows", lambda pipe, held = held: held)
++        assert _plan(state, floor = _FLOOR, available = 9_400)["branches"] == branches
++
++
+ def test_c8_8gb_fp16_runs_the_branches_one_call_each(monkeypatch):
+     state = _state()
+     _with_router(monkeypatch, state)
+diff --git a/studio/backend/tests/test_video_wan_time_rows.py b/studio/backend/tests/test_video_wan_time_rows.py
+new file mode 100644
+index 00000000000..5690c5d9339
+--- /dev/null
++++ b/studio/backend/tests/test_video_wan_time_rows.py
+@@ -0,0 +1,354 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Wan 2.2 5B holds one timestep row per latent frame, not one per video token, and renders the same clip.
++
++A tiny real pipeline is saved to disk, then loaded and rendered by the real VideoBackend on the CPU."""
++
++from __future__ import annotations
++
++import base64
++import copy
++import io
++import types
++import weakref
++
++import numpy as np
++import pytest
++from . import test_video_batch as base
++
++torch = pytest.importorskip("torch")
++ENV = "UNSLOTH_VIDEO_WAN_TIME_ROWS"
++SHAPE = dict(width = 64, height = 64, num_frames = 9, steps = 2, guidance = 5.0)
++FRAMES, TOKENS = 3, 3 * 4 * 4
++
++
++@pytest.fixture(autouse = True)
++def _threads():
++    """A real CPU load sets torch's thread count for the process; other files compare bits at the count they start with."""
++    before = torch.get_num_threads()
++    yield
++    torch.set_num_threads(before)
++
++
++@pytest.fixture(scope = "module")
++def model_dir(tmp_path_factory):
++    tokenizers = pytest.importorskip("tokenizers")
++    from transformers import PreTrainedTokenizerFast
++
++    vocab = {w: i for i, w in enumerate("<pad> </s> <unk> a cat on the sofa".split())}
++    words = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token = "<unk>"))
++    words.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
++    pipe = base._tiny_wan()
++    pipe.tokenizer = PreTrainedTokenizerFast(
++        tokenizer_object = words,
++        pad_token = "<pad>",
++        eos_token = "</s>",
++        unk_token = "<unk>",
++        model_max_length = 512,
++    )
++    # Wan 2.2 TI2V-5B's model_index sets it.
++    pipe.register_to_config(expand_timesteps = True)
++    path = tmp_path_factory.mktemp("wan") / "Wan2.2-TI2V-5B-Diffusers"
++    pipe.save_pretrained(str(path))
++    return str(path)
++
++
++def _held(temb):
++    """Shape of the tensor behind the blocks' timestep argument."""
++    return tuple(getattr(temb, "rows", temb).shape)
++
++
++def _render(model_dir, monkeypatch, **request):
++    """(shapes of the timestep table the blocks got, the clip's frames)."""
++    from core.inference import diffusion_attention
++    from core.inference import video as video_module
++
++    monkeypatch.setattr(diffusion_attention, "_SDPA_PROBE_CACHE", {})
++    monkeypatch.setattr(video_module, "validate_video_request_shape", lambda *a, **k: None)
++    backend = video_module.VideoBackend()
++    frames, shapes = [], set()
++    backend._encode_mp4 = lambda clip, *a, **k: frames.append(np.asarray(clip)) or b""
++    monkeypatch.setattr(base.video_gallery, "save", lambda *a, **k: {"id": "v"})
++    monkeypatch.setattr(base.video_gallery, "record_job_outcome", lambda *a, **k: None)
++    backend.load_pipeline(model_dir, family_override = "wan2.2-ti2v-5b")
++    try:
++        for block in backend._state.pipe.transformer.blocks:
++            block.register_forward_pre_hook(lambda m, args: shapes.add(_held(args[2])))
++        backend.begin_generate(
++            prompt = "a cat on the sofa", seed = 5, video_id = "v", **{**SHAPE, **request}
++        )
++        base._wait_idle(backend)
++        assert backend._gen.get("error") is None, backend._gen
++    finally:
++        backend.unload()
++    return shapes, frames[0]
++
++
++def _picture():
++    from PIL import Image
++
++    out = io.BytesIO()
++    Image.new("RGB", (64, 64), "red").save(out, "PNG")
++    return base64.b64encode(out.getvalue()).decode()
++
++
++@pytest.mark.parametrize(
++    "request_, rows",
++    [
++        ({}, FRAMES),
++        ({"guidance": 1.0}, FRAMES),
++        ({"num_frames": 17}, 5),
++        ({"width": 128}, FRAMES),
++        ({"first_frame": True}, FRAMES),
++        ({"first_frame": True, "guidance": 1.0, "num_frames": 17}, 5),
++    ],
++)
++def test_a_clip_holds_one_row_per_frame(model_dir, monkeypatch, request_, rows):
++    request_ = {**request_, **({"first_frame": _picture()} if "first_frame" in request_ else {})}
++    shapes, clip = _render(model_dir, monkeypatch, **request_)
++    assert shapes == {
++        (1, rows, 6, 24)
++    }, "a row per video token stays on the card for the whole step"
++    monkeypatch.setenv(ENV, "0")
++    shapes, before = _render(model_dir, monkeypatch, **request_)
++    assert min(s[1] for s in shapes) >= TOKENS
++    assert np.array_equal(clip, before)
++
++
++def _module():
++    from core.inference import video_wan_time_rows
++    return video_wan_time_rows
++
++
++def _installed(expand = True):
++    pipe = base._tiny_wan()
++    pipe.register_to_config(expand_timesteps = expand)
++    on = _module().install_for_pipe(pipe)
++    pipe.transformer._pipe = [pipe]  # the module holds it weakly, as Studio's load state keeps it
++    return pipe.transformer, on
++
++
++def _call(dit, timestep):
++    """(output, shape of the table the first block got)."""
++    torch.manual_seed(0)
++    clips, seen = timestep.shape[0], []
++    handle = dit.blocks[0].register_forward_pre_hook(lambda m, args: seen.append(_held(args[2])))
++    with torch.no_grad():
++        out = dit(
++            hidden_states = torch.randn(clips, 16, 3, 8, 8),
++            timestep = timestep,
++            encoder_hidden_states = torch.randn(clips, 6, 32),
++            return_dict = False,
++        )[0]
++    handle.remove()
++    return out, seen[0]
++
++
++def _start_frame(clips = 1):
++    timestep = torch.full((clips, TOKENS), 900.0)
++    timestep[:, : TOKENS // FRAMES] = 0.0
++    return timestep
++
++
++def _stock(timestep):
++    out, held = _call(base._tiny_wan().transformer, timestep)
++    assert held == (timestep.shape[0], TOKENS, 6, 24)
++    return out
++
++
++@pytest.mark.parametrize(
++    "timestep",
++    [
++        torch.tensor([[900.0], [300.0]]).expand(2, TOKENS),
++        _start_frame(),
++        _start_frame(2) * torch.tensor([[1.0], [0.5]]),
++        # a start frame in one clip of the batch only
++        torch.cat([_start_frame(), torch.full((1, TOKENS), 900.0)]),
++    ],
++)
++def test_batches_and_start_frames_match_the_stock_model(timestep, monkeypatch):
++    dit, on = _installed()
++    assert on
++    got, held = _call(dit, timestep)
++    assert held == (timestep.shape[0], FRAMES, 6, 24)
++    assert torch.equal(got, _stock(timestep))
++    # Studio's own block (fp16 / bf16 loads on a GPU) takes the short table as a tensor.
++    _own_blocks(monkeypatch)
++    got, held = _call(dit, timestep)
++    assert held == (timestep.shape[0], FRAMES, 6, 24)
++    assert torch.equal(got, _stock(timestep))
++
++
++def _own_blocks(monkeypatch):
++    from core.inference import video_wan_fused as wf
++    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
++
++    monkeypatch.setitem(wf._STATE, "forward", WanTransformerBlock.forward)
++    monkeypatch.setattr(
++        WanTransformerBlock, "forward", wf._make_forward(WanTransformerBlock.forward)
++    )
++
++
++@pytest.mark.parametrize("token", [0, 5, TOKENS - 1])
++def test_a_token_at_another_time_inside_a_frame_keeps_the_table(token):
++    dit, _ = _installed()
++    timestep = torch.full((1, TOKENS), 900.0)
++    timestep[0, token] = 0.0
++    got, held = _call(dit, timestep)
++    assert held == (1, TOKENS, 6, 24)
++    assert torch.equal(got, _stock(timestep))
++
++
++def test_a_step_split_by_tokens_keeps_the_table():
++    dit, _ = _installed()
++    handle = dit.condition_embedder.register_forward_hook(lambda m, args, out: None)
++    assert _call(dit, _start_frame())[1] == (1, TOKENS, 6, 24)
++    handle.remove()
++    assert _call(dit, _start_frame())[1] == (1, FRAMES, 6, 24)
++
++
++@pytest.mark.parametrize("why", ["compiled", "two cards", "CUDA graphs"])
++def test_stock_blocks_that_take_tensors_only_keep_the_table(monkeypatch, why):
++    from core.inference import diffusion_layer_split
++
++    dit, _ = _installed()
++    if why == "compiled":
++        dit._unsloth_regional_compile_kwargs = {}
++    elif why == "CUDA graphs":
++        dit._pipe[0]._unsloth_cuda_graphs = (object(),)
++    else:
++        monkeypatch.setattr(diffusion_layer_split, "is_layer_split", lambda module: module is dit)
++    assert _call(dit, _start_frame())[1] == (1, TOKENS, 6, 24)
++    _own_blocks(monkeypatch)
++    assert _call(dit, _start_frame())[1] == (1, FRAMES, 6, 24)
++
++
++def test_the_price_knows_which_loads_hold_a_row_per_frame(monkeypatch):
++    holds = _module().holds_frame_rows
++    dit, _ = _installed()
++    pipe = dit._pipe[0]
++    assert holds(pipe) and not holds(base._tiny_wan()) and not holds(types.SimpleNamespace())
++    dit._unsloth_regional_compile_kwargs = {}
++    assert not holds(pipe)
++    _own_blocks(monkeypatch)
++    assert holds(pipe)
++    monkeypatch.setenv(ENV, "0")
++    assert not holds(pipe)
++
++
++def test_compiled_blocks_take_text_and_start_frames_with_one_graph(monkeypatch):
++    _own_blocks(monkeypatch)
++    dit, _ = _installed()
++    graphs = []
++
++    def backend(graph, _example):
++        graphs.append(graph)
++        return graph.forward
++
++    for block in dit.blocks:
++        block.compile(backend = backend, fullgraph = True, dynamic = True)
++    dit._unsloth_regional_compile_kwargs = {}
++    clip = torch.full((1, TOKENS), 900.0)
++    counts = []
++    for timestep in (clip, _start_frame(), clip):
++        got, held = _call(dit, timestep)
++        assert held == (1, FRAMES, 6, 24)
++        assert torch.allclose(got, _stock(timestep), atol = 1e-6)
++        counts.append(len(graphs))
++    assert counts[0] and len(set(counts)) == 1, "a start frame compiled the block again"
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_the_rows_have_the_bits_of_the_full_table_at_the_models_width(dtype):
++    from diffusers.models.transformers.transformer_wan import WanTimeTextImageEmbedding
++
++    torch.manual_seed(0)
++    embedder = WanTimeTextImageEmbedding(3072, 256, 6 * 3072, 32).to(dtype)
++    embedder.time_embedder.float()
++    text = torch.zeros(1, 4, 32, dtype = dtype)
++    clip = torch.full((2048,), 937.5)
++    start = clip.clone()
++    start[:128] = 0.0
++    owner = types.new_class("Pipe")()
++    owner.transformer = torch.nn.Module()
++    owner.transformer.__dict__[_module()._FRAMES] = 16
++    with torch.no_grad():
++        full = [embedder(t, text, None, 2048)[:2] for t in (clip, start)]
++        embedder.__dict__[_module()._PIPE] = weakref.ref(owner)
++        embedder.forward = types.MethodType(_module()._embed, embedder)
++        short = [embedder(t, text, None, 2048)[:2] for t in (clip, start)]
++    for tables, held in zip(full, short):
++        for table, value in zip(tables, (h.rows for h in held)):
++            assert value.shape == (1, 16, table.shape[-1])
++            assert torch.equal(table, value.repeat_interleave(128, dim = 1))
++            assert value.untyped_storage().nbytes() == value.numel() * value.element_size()
++
++
++def test_a_copy_for_a_second_card_embeds_with_its_own_weights():
++    dit, _ = _installed()
++    other = copy.deepcopy(dit)
++    _call(
++        dit, _start_frame()
++    )  # the source's hook notes the frames, as for both cards' halves of a step
++    with torch.no_grad():
++        dit.condition_embedder.time_proj.weight.zero_()
++    got, held = _call(other, _start_frame())
++    assert held == (1, FRAMES, 6, 24)
++    assert torch.equal(got, _stock(_start_frame()))
++
++
++def test_a_copy_for_a_second_card_is_not_refused():
++    from core.inference.diffusion_multigpu import _hooks_present, build_replica
++
++    dit, _ = _installed()
++    assert _hooks_present(dit) is None
++    replica = build_replica(dit, "cpu")
++    _call(dit, _start_frame())
++    got, held = _call(replica, _start_frame())
++    assert held == (1, FRAMES, 6, 24) and torch.equal(got, _stock(_start_frame()))
++
++
++def test_a_model_with_one_timestep_per_clip_is_left_alone(monkeypatch):
++    dit, on = _installed(expand = False)
++    assert not on and "forward" not in vars(dit.condition_embedder)
++    monkeypatch.setenv(ENV, "0")
++    assert _installed()[1] is False
++
++
++def _wan_block(device, dtype):
++    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
++
++    torch.manual_seed(0)
++    block = WanTransformerBlock(96, 192, 2, "rms_norm_across_heads", cross_attn_norm = True)
++    block = block.to(device, dtype).eval()
++    block.scale_shift_table.data = block.scale_shift_table.data.float()
++    block.norm2.float()
++    return block
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++@pytest.mark.parametrize("clips", [1, 2])
++@pytest.mark.parametrize("rows", [1, 6])
++def test_the_fused_kernels_read_short_tables_like_the_full_one(dtype, clips, rows):
++    from core.inference import video_wan_fused as wf
++    if not wf.install(dtype, "cuda"):
++        pytest.skip("the fused block does not run on this card")
++    try:
++        block = _wan_block("cuda", dtype)
++        tokens = 6 * 1024  # above the self-check's slice
++        x = torch.randn(clips, tokens, 96, device = "cuda", dtype = dtype)
++        text = torch.randn(clips, 8, 96, device = "cuda", dtype = dtype)
++        rope = tuple(torch.randn(1, tokens, 1, 48, device = "cuda") for _ in range(2))
++        short = torch.randn(clips, rows, 6, 96, device = "cuda", dtype = dtype)
++        full = short.repeat_interleave(tokens // rows, dim = 1)
++        with torch.no_grad():
++            want = block(x, text, full, rope)
++            before = wf.counts()
++            got = block(x, text, short, rope)
++        assert torch.equal(want, got)
++        assert wf.counts() == {"fused": before["fused"] + 1, "stock": before["stock"]}
++        assert set(wf._VERIFIED.values()) == {True}
++    finally:
++        wf.uninstall()
