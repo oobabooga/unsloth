@@ -1,0 +1,194 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 7aa2402332..082cd1f67a 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -3069,6 +3069,8 @@ def _search_recall(
+         if attempt_k <= 1:
+             break
+         attempt_k = max(1, attempt_k // 2)
++    # What the room was sized for comes back as it is, a turn beyond that only if it fits the question.
++    attempts = sorted({*attempts, top_k}, reverse = True)
+ 
+     recall_kwargs = {"branch_messages": branch_messages}
+     if query_messages is not None:
+@@ -3080,6 +3082,7 @@ def _search_recall(
+                 thread_id,
+                 style = style,
+                 top_k = k,
++                **({"sure": top_k} if k > top_k else {}),
+                 **recall_kwargs,
+             )
+             if not recall:
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 0c02235010..b41bb2c2dc 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -17678,6 +17678,7 @@ def build_conversation_recall(
+     top_k: int | None = None,
+     branch_messages: list[dict] | None = None,
+     query_messages: list[dict] | None = None,
++    sure: int | None = None,
+ ) -> dict | None:
+     """Not gated on rag_scope, since compaction happens with or without document RAG; style=inline avoids forged tool_calls, which break strict templates.
+     ``query_messages`` (the client's transcript) supplies the query when the branch carries a loop's own user-role notices."""
+@@ -17727,6 +17728,7 @@ def build_conversation_recall(
+             extra_queries = [anchor] if anchor else None,
+             # This is the automatic lookup, so it is the one the quality floor applies to.
+             forced = True,
++            **({} if sure is None else {"sure": sure}),
+         )
+     except Exception:
+         logger.warning("Conversation recall failed", exc_info = True)
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index 2bc895c813..8e70126b4a 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -15,6 +15,7 @@ import logging
+ import json
+ import os
+ import re
++import statistics
+ import threading
+ import time
+ from collections import OrderedDict
+@@ -2593,6 +2594,27 @@ def _above_floor(hits: list, min_dense_score: float) -> list:
+     return [hit for hit in hits if hit.dense_score is None or hit.dense_score >= min_dense_score]
+ 
+ 
++def _fitting(conn, scope: str, query: str, model, hits: list, sure: int) -> list:
++    """The first ``sure`` hits, and of the rest those that score nearer to the best turn than to the turns that were not found: a line relative to the chat holds for every embedder. Without vectors all stay."""
++    if len(hits) <= sure:
++        return hits
++    try:
++        near = {
++            hit.chunk_id: hit.dense_score
++            for hit in retrieval.retrieve_dense(
++                conn, scope, query, store._MAX_DENSE_FETCH, model_name = model
++            )
++        }
++    except Exception:  # noqa: BLE001 -- no embedder: keep what the words found
++        return hits
++    found = {hit.chunk_id for hit in hits}
++    others = [score for chunk_id, score in near.items() if chunk_id not in found]
++    if not others:
++        return hits
++    line = (max(near.values()) + statistics.median(others)) / 2
++    return hits[:sure] + [hit for hit in hits[sure:] if near.get(hit.chunk_id, line) >= line]
++
++
+ def _ends_first_within_ties(conn, hits: list) -> list:
+     """Alternates newest and oldest within ties; newest-first alone loses the original value."""
+     if not config.CONVERSATION_QUERY_FOCUS:
+@@ -2972,6 +2994,7 @@ def recall(
+     branch_messages: Optional[list[dict]] = None,
+     extra_queries: Optional[list[str]] = None,
+     forced: bool = False,
++    sure: Optional[int] = None,
+ ) -> Optional[tuple[str, list[dict]]]:
+     """Lexical first, since recall is mostly exact match; no relevance floor, as weak matches beat none."""
+     with retrieval.query_vector_memo(), recall_session():
+@@ -2982,6 +3005,7 @@ def recall(
+             branch_messages = branch_messages,
+             extra_queries = extra_queries,
+             forced = forced,
++            sure = sure,
+         )
+     if not found:
+         return None
+@@ -3001,6 +3025,7 @@ def _recall(
+     extra_queries: Optional[list[str]] = None,
+     forced: bool = False,
+     merge_rows: Optional[dict] = None,
++    sure: Optional[int] = None,
+ ) -> Optional[tuple[str, list[dict]]]:
+     query = (query or "").strip()
+     if not thread_id or not query or not enabled():
+@@ -3111,6 +3136,8 @@ def _recall(
+             fetch = min(_BRANCH_FILTER_MAX_CANDIDATES, fetch * _BRANCH_FILTER_OVERFETCH)
+         if not hits:
+             return None
++        if sure is not None:
++            hits = _fitting(conn, scope, query, model, hits, sure)
+         if config.CONVERSATION_RECALL_ORDER == "chronological":
+             # Keep rank: rounded scores tie, so the merge refill would take the oldest.
+             rank_of = {hit.chunk_id: rank for rank, hit in enumerate(hits)}
+diff --git a/studio/backend/tests/test_conversation_recall_injection.py b/studio/backend/tests/test_conversation_recall_injection.py
+index 88b65e652b..801e51a1ba 100644
+--- a/studio/backend/tests/test_conversation_recall_injection.py
++++ b/studio/backend/tests/test_conversation_recall_injection.py
+@@ -2304,3 +2304,75 @@ def test_sent_recall_is_priced_with_the_transcript_link_it_is_sent_with(monkeypa
+     assert resent[0]["content"].endswith(link)
+     assert resent[1]["content"] == "[recalled] first"
+     assert resent[3] is chat[3]
++
++
++def _hits(*names):
++    from core.rag.retrieval import Hit
++    return [Hit(name, 1.0, lexical_score = 1.0) for name in names]
++
++
++@pytest.mark.parametrize("scale", [1.0, 0.4])
++def test_a_turn_beyond_the_room_must_fit_the_question(monkeypatch, scale):
++    scores = {"best": 0.8, "far": 0.42, "close": 0.65, "x": 0.4, "y": 0.44, "z": 0.3}
++
++    def dense(*_a, **_k):
++        return [
++            conversation_archive.retrieval.Hit(name, s * scale, dense_score = s * scale)
++            for name, s in scores.items()
++        ]
++
++    monkeypatch.setattr(conversation_archive.retrieval, "retrieve_dense", dense)
++
++    def kept(names, sure):
++        hits = conversation_archive._fitting(None, "s", "q", "m", _hits(*names), sure)
++        return [hit.chunk_id for hit in hits]
++
++    assert kept(["far", "best", "x", "close"], 1) == ["far", "best", "close"]
++    assert kept(["far", "x"], 2) == ["far", "x"]
++    # Nothing else in the chat to compare with.
++    assert kept(list(scores), 1) == list(scores)
++
++
++def test_without_an_embedder_every_found_turn_stays(monkeypatch):
++    def missing(*_a, **_k):
++        raise RuntimeError("no embedder")
++
++    for dense in (missing, lambda *_a, **_k: []):
++        monkeypatch.setattr(conversation_archive.retrieval, "retrieve_dense", dense)
++        hits = _hits("a", "b", "c")
++        assert conversation_archive._fitting(None, "s", "q", "m", hits, 1) == hits
++
++
++@pytest.mark.parametrize(
++    "room, asked",
++    [
++        (600, [(4, 1), (2, 1), (1, None)]),
++        (1600, [(4, 3), (3, None), (2, None), (1, None)]),
++        (4000, [(4, None), (2, None), (1, None)]),
++    ],
++)
++def test_only_turns_beyond_the_room_are_judged_and_none_is_lost(monkeypatch, room, asked):
++    seen = []
++
++    def build(
++        _conversation,
++        _thread,
++        *,
++        top_k,
++        sure = None,
++        **_kwargs,
++    ):
++        seen.append((top_k, sure))
++        return {"events": [], "messages": [], "prefix": "x " * 9, "sources": 1}
++
++    monkeypatch.setattr(tools_mod, "build_conversation_recall", build)
++    llama_cpp._search_recall(
++        _conversation(),
++        THREAD,
++        style = "inline",
++        budget_tokens = room,
++        count_tokens = lambda messages: 10**6 * ("x x" in str(messages)),
++        branch_messages = None,
++        query_messages = None,
++    )
++    assert seen == asked
