@@ -1,0 +1,417 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_rotq_triton.py b/studio/backend/core/inference/diffusion_gguf_rotq_triton.py
+index 288868e1b0e..b514c236157 100644
+--- a/studio/backend/core/inference/diffusion_gguf_rotq_triton.py
++++ b/studio/backend/core/inference/diffusion_gguf_rotq_triton.py
+@@ -13,6 +13,7 @@ import types
+ from functools import lru_cache
+ from typing import Any, Optional
+ 
++from .rocm_bf16 import is_rocm_torch
+ from .triton_closure_globals import publishes_closure_globals
+ 
+ _GROUP = 256
+@@ -185,7 +186,8 @@ def _kernels() -> Optional[types.SimpleNamespace]:
+     @triton.jit
+     def _store_codes(z, inv, q_ptr, g, live, SB: tl.constexpr, ROWS: tl.constexpr):
+         q = tl.reshape(tl.reshape(z, (ROWS, SB // ROWS * 256)) * inv[:, None], (SB, 256))
+-        q = tl.minimum(tl.maximum(libdevice.rint(q), -127.0), 127.0).to(tl.int8)
++        # not libdevice.rint, which Triton 3.6 for ROCm lacks; the NVIDIA code is the same
++        q = tl.minimum(tl.maximum(libdevice.nearbyint(q), -127.0), 127.0).to(tl.int8)
+         tl.store(
+             q_ptr + (g * 256 + 255)[:, None] - tl.arange(0, 256)[None, :], q, mask = live[:, None]
+         )
+@@ -296,6 +298,9 @@ def _launch_or_drop(raw: Any, fmt: int, nbytes: int, k: int, name: str) -> Optio
+     except torch.cuda.OutOfMemoryError:
+         raise
+     except Exception as exc:  # noqa: BLE001 - the caller takes the older kernels
++        if is_rocm_torch(torch):
++            from .diffusion_native_w8a8_rdna import _raise_if_oom
++            _raise_if_oom(exc)
+         index = raw.device.index
+         _READY[index] = frozenset(_READY.get(index, ())) - {(name, k)}
+         from .diffusion_native_w8a8_cuda import _log
+@@ -322,15 +327,25 @@ def convert(raw: Any, quant_type: Any) -> Optional[tuple]:
+     return _launch_or_drop(raw, fmt, nbytes, k, name)
+ 
+ 
+-def convert_rows(x: Any) -> tuple:
+-    """(int8 [rows, k], fp32 [rows, 1]) of bf16 rows, as ``diffusion_native_w8a8_cuda._launch`` returns them."""
+-    from . import diffusion_native_w8a8_cuda as cuda_rotq
++def dense_rows(x: Any) -> tuple:
++    """(int8 [rows, k], fp32 [rows, 1]) of bf16 rows from the kernels of the card's INT8 Linears."""
++    import torch
++
++    if is_rocm_torch(torch):
++        from .diffusion_native_w8a8_rdna import rotq
++        return rotq(x, _GROUP)
++    from .diffusion_native_w8a8_cuda import _launch as cuda_rows
+ 
++    return cuda_rows(x, _GROUP)
++
++
++def convert_rows(x: Any) -> tuple:
++    """``dense_rows`` from this module's kernel where the card passed it."""
+     if ("bf16", int(x.shape[1])) not in _READY.get(x.device.index, ()):
+-        return cuda_rotq._launch(x, _GROUP)
++        return dense_rows(x)
+     x = x if x.is_contiguous() else x.contiguous()
+     out = _launch_or_drop(x, _BF16, 2 * _GROUP, int(x.shape[1]), "bf16")
+-    return cuda_rotq._launch(x, _GROUP) if out is None else (out[0], out[1].view(-1, 1))
++    return dense_rows(x) if out is None else (out[0], out[1].view(-1, 1))
+ 
+ 
+ def _check_input(name: str, k: int, device: Any) -> tuple:
+diff --git a/studio/backend/core/inference/diffusion_gguf_w8a8.py b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+index ddf9cb02ef6..73c074528af 100644
+--- a/studio/backend/core/inference/diffusion_gguf_w8a8.py
++++ b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+@@ -1,11 +1,12 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""A GGUF denoiser on an NVIDIA bf16 card multiplies in INT8: one kernel turns a ``GGUFLinear``'s packed weight into
+-rotated INT8 rows right before the multiply (``diffusion_gguf_rotq_triton``), the activation gets the same rotation, and
+-both go through the fused INT8 GEMM. The packed weight stays the only stored copy, so a streamed load keeps its host
+-RAM, transfers and LoRA support. Taken only by the Linears the family's hosted INT8 build quantises.
+-UNSLOTH_DIFFUSION_GGUF_W8A8=0 keeps the bf16 multiply; so does Precision "Off"."""
++"""A GGUF denoiser on an NVIDIA bf16 or a Radeon RDNA4 card multiplies in INT8: one kernel turns a ``GGUFLinear``'s
++packed weight into rotated INT8 rows right before the multiply (``diffusion_gguf_rotq_triton``), the activation gets the
++same rotation, and both go through the fused INT8 GEMM. The packed weight stays the only stored copy, so a streamed load
++keeps its host RAM, transfers and LoRA support. Taken only by the Linears the family's hosted INT8 build quantises.
++UNSLOTH_DIFFUSION_GGUF_W8A8=0 keeps the bf16 multiply; so does Precision "Off". =1 also takes the Radeon chips that
++were not measured."""
+ 
+ from __future__ import annotations
+ 
+@@ -20,6 +21,9 @@ GGUF_W8A8_ENV = "UNSLOTH_DIFFUSION_GGUF_W8A8"
+ SPEED_OPTIM = "gguf_int8_matmul"
+ # Families that take it by default: the whole renders were measured against bf16. A caller may pass its own set.
+ FAMILIES = frozenset({"ltx-2.5"})
++# RX 9060 XT; RX 9070 / 9070 XT / R9700. The multiply alone on an RX 9060 XT, 14080 rows, bf16 against INT8 with both
++# conversions: 4096 -> 16384 wide 53.1 / 19.8 ms, 16384 -> 4096 46.3 / 25.4 ms, 4096 -> 4096 8.6 / 5.2 ms.
++ROCM_ARCHS = frozenset({"gfx1200", "gfx1201"})
+ _GROUP = 256
+ # Fewer rows than this cost as much in the conversions as the INT8 multiply saves.
+ MIN_ROWS = 256
+@@ -78,13 +82,20 @@ def _refusal(
+         return f"{GGUF_W8A8_ENV}=0"
+     if str(requested or "").strip().lower() in ("none", "off"):
+         return "Precision is off"
+-    if getattr(target, "device", None) != "cuda" or getattr(target, "backend", "cuda") != "cuda":
+-        return "not an NVIDIA card"
++    backend = getattr(target, "backend", "cuda")
++    if getattr(target, "device", None) != "cuda" or backend not in ("cuda", "rocm"):
++        return "not an NVIDIA or Radeon card"
+     if getattr(target, "dtype", None) != torch.bfloat16:
+         return "no bf16 compute"
+     if not (is_forward_patched() if patched is None else patched):
+         return "the compiled dequant is off"
+     index = _card_index(target)
++    if backend == "rocm":
++        from .rocm_bf16 import _device_gfx_arch
++
++        arch = _device_gfx_arch(torch, index)
++        forced = (os.environ.get(GGUF_W8A8_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
++        return None if arch in ROCM_ARCHS or forced else f"not measured on {arch or 'this Radeon'}"
+     return auto_bf16_when_resident_cap_reason(
+         getattr(family, "name", None), tuple(torch.cuda.get_device_capability(index))
+     )
+@@ -96,11 +107,28 @@ def _timed_checks(index: int) -> bool:
+ 
+     from . import diffusion_int8_gemm
+ 
+-    return diffusion_int8_gemm.unlisted_arch(tuple(torch.cuda.get_device_capability(index)))
++    return not _rocm() and diffusion_int8_gemm.unlisted_arch(
++        tuple(torch.cuda.get_device_capability(index))
++    )
++
++
++def _rocm() -> bool:
++    import torch
++
++    from .rocm_bf16 import is_rocm_torch
++    return is_rocm_torch(torch)
+ 
+ 
+ def _multiply_refusal(index: int) -> Optional[str]:
+     """Checks the card's INT8 multiply (slow on the first start of an install); None once this route has one."""
++    if _rocm():
++        import torch
++
++        from . import diffusion_native_w8a8_rdna as rdna
++
++        with torch.inference_mode(False):
++            ready = rdna.prepare(torch.device("cuda", index))
++        return None if ready else "no INT8 kernels on this card"
+     from . import diffusion_native_w8a8_cuda as cuda_rotq
+ 
+     if cuda_rotq.eager_route_ready(index):
+@@ -280,6 +308,9 @@ def _fold_gelu(module: Any) -> None:
+ 
+ 
+ def _card_ready(device: Any, shape: tuple) -> bool:
++    if _rocm():
++        from . import diffusion_native_w8a8_rdna as rdna
++        return rdna.enabled_for(device.index) and not rdna._STATE.get("broken")
+     from . import diffusion_native_w8a8_cuda as cuda_rotq
+     return (
+         device.type == "cuda"
+@@ -318,9 +349,9 @@ def packed_codes(weight: Any, quant_type: Any) -> Optional[tuple]:
+ 
+ def dense_codes(dense: Any) -> tuple:
+     """``packed_codes`` of an unpacked bf16 weight; the caller drops ``dense`` before the GEMM."""
+-    from . import diffusion_native_w8a8_cuda as cuda_rotq
++    from .diffusion_gguf_rotq_triton import dense_rows
+ 
+-    codes, scale = cuda_rotq._launch(dense, _GROUP)
++    codes, scale = dense_rows(dense)
+     return codes, scale.reshape(-1)
+ 
+ 
+@@ -348,6 +379,10 @@ def multiply(module: Any, inputs: Any, codes: tuple, bias: Any) -> Any:
+     _STATE["calls"] += 1
+     weight, weight_scale = codes
+     xq, xs = _input_codes(module, inputs)
++    if _rocm():  # its multiply has no GELU: ``Int8GELU`` applies it after
++        from . import diffusion_native_w8a8_rdna as rdna
++        out = rdna.w8a8_mm(xq, xs, weight, weight_scale, bias, inputs.dtype)
++        return out.reshape(*inputs.shape[:-1], weight.shape[0])
+     index = inputs.device.index
+     tile, gelu = _TILES.get(index, _NO_TILE)
+     act = 0
+diff --git a/studio/backend/tests/test_diffusion_gguf_w8a8.py b/studio/backend/tests/test_diffusion_gguf_w8a8.py
+index 06712d52076..c3c5245b9e4 100644
+--- a/studio/backend/tests/test_diffusion_gguf_w8a8.py
++++ b/studio/backend/tests/test_diffusion_gguf_w8a8.py
+@@ -327,7 +327,7 @@ _INTERPRETED = """
+ import types
+ import torch, triton.language as tl
+ from triton.language.extra import libdevice
+-libdevice.rint = lambda x: tl.floor(x + 0.5)
++libdevice.nearbyint = lambda x: tl.floor(x + 0.5)
+ from core.inference import diffusion_gguf_rotq_triton as rq
+ torch.cuda.device = lambda *_a: __import__("contextlib").nullcontext()
+ for name in ("bf16", *rq._FORMATS):
+@@ -416,7 +416,7 @@ def test_install_marks_the_linears_of_the_int8_build_only(w8, monkeypatch):
+     [
+         dict(requested = "off"),
+         dict(requested = "none"),
+-        dict(backend = "rocm"),
++        dict(backend = "rocm"),  # no chip name: test_diffusion_gguf_w8a8_radeon has the measured ones
+         dict(device = "mps"),
+         dict(dtype = torch.float16),
+         dict(cap = (10, 0)),  # B200: INT8 measured slower than bf16
+diff --git a/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+new file mode 100644
+index 00000000000..453d03764b0
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+@@ -0,0 +1,208 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The INT8 multiply of GGUF denoisers on RDNA4 Radeon cards. The CPU stands in for the card: the RDNA kernels are
++replaced by their own reference maths."""
++
++from __future__ import annotations
++
++import inspect
++import re
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("gguf")
++pytest.importorskip("diffusers.quantizers.gguf.utils")
++
++from .test_diffusion_gguf_w8a8 import (  # noqa: F401
++    T,
++    _dit,
++    _packed,
++    _x,
++    gguf,
++    gguf_utils,
++    pytestmark,
++    w8,
++)
++from .test_video_batch_ltx25 import _SHAPE, _clip, _solo, saved  # noqa: F401
++from . import test_video_batch_ltx25 as ltx
++
++from core.inference import diffusion_gguf_rotq_triton as rotq
++from core.inference import diffusion_native_w8a8_cuda as cuda_rotq
++from core.inference import diffusion_native_w8a8_rdna as rdna
++from core.inference import rocm_bf16
++
++LTX = types.SimpleNamespace(name = "ltx-2.5")
++
++
++@pytest.fixture
++def radeon(w8, monkeypatch):  # noqa: F811
++    from core.inference import diffusion_gguf_w8a8 as mod
++
++    card = types.SimpleNamespace(arch = "gfx1201", ready = True, probed = [])
++    monkeypatch.undo()  # the real _card_ready
++    monkeypatch.delenv(mod.GGUF_W8A8_ENV, raising = False)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda t: True)
++    monkeypatch.setattr(rotq, "is_rocm_torch", lambda t: True, raising = False)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda t, i: card.arch)
++    monkeypatch.setattr(rdna, "prepare", lambda d: card.probed.append(d.index) or card.ready)
++    state = dict(
++        rdna._STATE,
++        on = {None: True},
++        rotq = rdna.reference_rotq,
++        mm = rdna.reference_mm_stock,
++        broken = None,
++    )
++    monkeypatch.setattr(rdna, "_STATE", state)
++    monkeypatch.setattr(rotq, "start_builds", lambda linears, index: None)
++    monkeypatch.setattr(rotq, "prepare", lambda linears, index, builds = None: ())
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (12, 0))
++
++    def nvidia(*_a, **_k):
++        raise AssertionError("an NVIDIA kernel was asked for")
++
++    for name in ("_launch", "_gemm_launch", "eager_route_ready", "eager_gemm_tile", "eager_ready"):
++        monkeypatch.setattr(cuda_rotq, name, nvidia)
++    card.target = types.SimpleNamespace(
++        device = "cuda", backend = "rocm", dtype = torch.bfloat16, torch_device = "cuda:0"
++    )
++    return card
++
++
++@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
++def test_rx_9000_cards_take_the_int8_multiply(w8, radeon, arch):  # noqa: F811
++    radeon.arch, dit = arch, _dit()
++    assert w8.install(dit, LTX, radeon.target) == 2
++    assert radeon.probed == [0] and len(w8._marked(dit)) == 2
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        dict(arch = "gfx1151"),
++        dict(arch = "gfx1100"),
++        dict(arch = ""),
++        dict(ready = False),
++        dict(requested = "off"),
++        dict(env = "0"),
++    ],
++)
++def test_other_radeon_loads_keep_the_bf16_multiply(w8, radeon, monkeypatch, case):  # noqa: F811
++    vars(radeon).update({k: v for k, v in case.items() if k in ("arch", "ready")})
++    if "env" in case:
++        monkeypatch.setenv(w8.GGUF_W8A8_ENV, case["env"])
++    dit = _dit()
++    assert w8.install(dit, LTX, radeon.target, requested = case.get("requested")) == 0
++    assert w8._marked(dit) == []
++
++
++def test_the_switch_tries_a_chip_that_was_not_measured(w8, radeon, monkeypatch):  # noqa: F811
++    radeon.arch = "gfx1151"
++    monkeypatch.setenv(w8.GGUF_W8A8_ENV, "1")
++    assert w8.install(_dit(), LTX, radeon.target) == 2
++
++
++@pytest.mark.parametrize("bias", [True, False])
++def test_the_forward_equals_the_radeon_int8_linear_of_the_unpacked_weight(w8, radeon, bias):  # noqa: F811
++    lin, dense = _packed(1024, 512, bias)
++    x = _x(1100, 512, batch = 2)
++    with torch.no_grad():
++        stock = lin(x)
++        setattr(lin, w8._MARK, w8.MIN_ROWS)
++        out = lin(x)
++        assert w8.call_count() == 1
++        wq, ws = rdna.reference_rotq(dense, 256)
++        xq, xs = rdna.reference_rotq(x.reshape(-1, 512), 256)
++        b = lin.bias.to(torch.bfloat16) if bias else None
++        want = rdna.reference_mm_stock(xq, xs, wq, ws, b, torch.bfloat16)
++        assert out.dtype == torch.bfloat16 and torch.equal(out.reshape(-1, 1024), want)
++        assert 0 < float((out.float() - stock.float()).norm() / stock.float().norm()) < 0.02
++        rdna._STATE["broken"] = "a launch failed"  # the slow stock INT8 maths is never used here
++        assert torch.equal(lin(x), stock) and w8.call_count() == 1
++
++
++def test_the_gelu_runs_after_the_multiply(w8, radeon):  # noqa: F811
++    from diffusers.models.activations import GELU
++
++    act, x = GELU(8, 8, approximate = "tanh"), _x(1100, 512)
++    act.proj = _packed(1024, 512)[0]
++    setattr(act.proj, w8._MARK, w8.MIN_ROWS)
++    with torch.no_grad():
++        want = act(x)
++        w8._fold_gelu(act)
++        assert type(act) is not GELU and torch.equal(act(x), want)
++    assert w8._STATE["gelu"] == 0
++
++
++def test_a_full_card_is_not_a_broken_kernel(w8, radeon, monkeypatch):  # noqa: F811
++    lin, _ = _packed(1024, 512)
++    setattr(lin, w8._MARK, w8.MIN_ROWS)
++
++    def full(*_a):
++        raise RuntimeError("HIP error: hipErrorOutOfMemory")
++
++    monkeypatch.setattr(rotq, "_READY", {None: frozenset({("Q8_0", 512)})})
++    monkeypatch.setattr(rotq, "_launch", full)
++    with torch.no_grad(), pytest.raises(torch.cuda.OutOfMemoryError):
++        lin(_x(300, 512))
++    assert rotq._READY[None]
++
++
++def test_the_kernel_calls_only_what_tritons_rocm_builds_have():
++    # Triton 3.6 for ROCm 7.13, the one Studio installs on Linux, has no libdevice.rint
++    used = set(re.findall(r"\blibdevice\.(\w+)\(", inspect.getsource(rotq)))
++    assert used == {"nearbyint"}
++
++
++def test_a_small_ltx25_clip_rendered_by_the_backend_multiplies_in_int8(
++    w8,  # noqa: F811
++    radeon,
++    monkeypatch,
++    saved,  # noqa: F811
++):
++    import numpy as np
++    from core.inference import video_ltx25
++
++    monkeypatch.setenv(video_ltx25.TWO_STAGE_ENV, "1")
++    real = ltx._ltx2_modules()
++    wide = dict(attention_head_dim = 256, cross_attention_dim = 512)
++
++    def modules():
++        got = types.SimpleNamespace(**vars(real))
++        got.transformer = lambda **k: real.transformer(**{**k, **wide})
++        return got
++
++    monkeypatch.setattr(ltx, "_ltx2_modules", modules)
++    backend = ltx._backend(monkeypatch, [])
++    pipe = backend._state.pipe
++    dit = pipe.transformer.to(torch.bfloat16)
++    # the tiny pipe around it stays float32
++    half = lambda k, v: v.to(torch.bfloat16) if k.endswith("hidden_states") else v  # noqa: E731
++    dit.register_forward_pre_hook(
++        lambda _m, args, kwargs: (args, {k: half(k, v) for k, v in kwargs.items()}),
++        with_kwargs = True,
++    )
++    for name, lin in list(dit.transformer_blocks.named_modules()):
++        if type(lin) is not torch.nn.Linear or lin.in_features % 32:
++            continue
++        raw = gguf.quants.quantize(lin.weight.detach().float().numpy(), T.Q8_0)
++        packed = gguf_utils.GGUFLinear(
++            lin.in_features,
++            lin.out_features,
++            bias = lin.bias is not None,
++            compute_dtype = torch.bfloat16,
++        )
++        packed.weight = gguf_utils.GGUFParameter(torch.from_numpy(raw.copy()), quant_type = T.Q8_0)
++        packed.bias = lin.bias
++        parent, _, leaf = name.rpartition(".")
++        setattr(dit.transformer_blocks.get_submodule(parent), leaf, packed)
++    _solo(backend, "a cat on a sofa", 11, "stored")
++    assert w8.call_count() == 0
++    assert w8.install(dit, LTX, radeon.target, min_rows = 1) == 20
++    _solo(backend, "a cat on a sofa", 11, "int8")
++    assert w8.call_count() == 20 * 11  # 8 steps, then 3 at the full size
++    (before, _), (after, _) = _clip(saved, "stored"), _clip(saved, "int8")
++    apart = np.abs(before.astype(np.int16) - after.astype(np.int16))
++    assert before.shape == after.shape and apart.max() > 0 and apart.mean() < 3
