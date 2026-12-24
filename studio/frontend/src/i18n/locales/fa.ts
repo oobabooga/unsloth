@@ -9302,6 +9302,7 @@ export const fa = {
     },
     filter: {
       format: "قالب",
+      modality: "مدالیته",
       ariaLabel: "فیلتر: {format}",
       ariaLabelFit: "فیلتر: {format}، فقط مدل‌هایی که جا می‌شوند",
       fitOnly: "فقط نمایش مدل‌هایی که جا می‌شوند",

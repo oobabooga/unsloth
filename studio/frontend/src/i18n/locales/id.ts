@@ -9339,6 +9339,7 @@ export const id = {
     },
     filter: {
       format: "Format",
+      modality: "Modalitas",
       ariaLabel: "Filter: {format}",
       ariaLabelFit: "Filter: {format}, hanya model yang muat",
       fitOnly: "Hanya tampilkan model yang muat",

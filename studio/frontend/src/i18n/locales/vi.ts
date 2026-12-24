@@ -9335,6 +9335,7 @@ export const vi = {
     },
     filter: {
       format: "Định dạng",
+      modality: "Phương thức",
       ariaLabel: "Bộ lọc: {format}",
       ariaLabelFit: "Bộ lọc: {format}, chỉ mô hình vừa",
       fitOnly: "Chỉ hiện mô hình vừa",
