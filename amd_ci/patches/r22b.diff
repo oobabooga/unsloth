@@ -1,0 +1,410 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index f16dd019d27..8cc0a736d1c 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -20221,6 +20221,13 @@ class VideoBackend:
+                     continuation = _resolved_inputs.continuation
+                     shift = _resolved_inputs.flow_shift
+                     audio_shift = _resolved_inputs.audio_flow_shift
++                from .video_ltx2_frame_rows import frame_rows, frame_rows_enabled
++
++                ltx2_rows = (
++                    first_pil is not None
++                    and fam.name in ("ltx-2", "ltx-2.5")
++                    and frame_rows_enabled()
++                )
+                 frames = snap_num_frames(fam, num_frames or fam.default_num_frames)
+                 validate_video_fps(fam, fps)
+                 out_fps = (
+@@ -20525,7 +20532,8 @@ class VideoBackend:
+                         text_encoder_quant = getattr(state, "text_encoder_quant", None),
+                         fps = out_fps if getattr(fam, "has_audio", False) else None,
+                         conditioning = conditioning,
+-                        first_frame = first_pil is not None,
++                        # "rows": the peaks recorded with one row per token are up to 2 GiB higher
++                        first_frame = "rows" if ltx2_rows else first_pil is not None,
+                         last_frame = last_pil is not None,
+                         references = len(references or ()),
+                         cfg = bool(getattr(fam, "supports_cfg", True))
+@@ -20819,6 +20827,8 @@ class VideoBackend:
+                     if bg_eager:
+                         # LTX-2 i2v passes a per-token timestep (t2v: per sample), so it must not seed the compile.
+                         i2v_swap.enter_context(bg_compile.no_record())
++                if ltx2_rows:
++                    i2v_swap.enter_context(frame_rows(getattr(state.pipe, "transformer", None)))
+                 if fam.name in COSMOS3_FAMILIES:
+                     from .video_cosmos3 import seam_safe_tile_strides
+                     from .video_i2v import offload_vae_after_encode
+diff --git a/studio/backend/core/inference/video_ltx2_frame_rows.py b/studio/backend/core/inference/video_ltx2_frame_rows.py
+new file mode 100644
+index 00000000000..4788ea0834c
+--- /dev/null
++++ b/studio/backend/core/inference/video_ltx2_frame_rows.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LTX-2.x with a start frame: one modulation row per latent frame instead of one per token.
++
++A start frame gives its own tokens another timestep, so diffusers hands the DiT a timestep per token, and the DiT and
++every block write out a [batch, tokens, 9 x width] table. All tokens of one latent frame share their timestep: at
++1280x704 and 121 frames that is 16 different rows stored 14,080 times, twice 990 MiB in bf16 and double in float32."""
++
++from __future__ import annotations
++
++import contextlib
++import os
++from typing import Any, Iterator
++
++FRAME_ROWS_ENV = "UNSLOTH_LTX2_FRAME_ROWS"  # "0": one row per token again
++
++
++def frame_rows_enabled() -> bool:
++    return (os.environ.get(FRAME_ROWS_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++
++
++class FrameRows:
++    """A [batch, frames, width] modulation value a block uses as if it were [batch, tokens, width]."""
++
++    __slots__ = ("rows",)
++
++    def __init__(self, rows: Any) -> None:
++        self.rows = rows
++
++    def _onto(self, x: Any, op: str) -> Any:
++        grid = x.unflatten(1, (self.rows.shape[1], -1))
++        return getattr(grid, op)(self.rows.unsqueeze(2)).flatten(1, 2)
++
++    def __radd__(self, other: Any) -> Any:
++        if isinstance(other, (int, float)):  # the block's ``1 + scale``
++            return FrameRows(other + self.rows)
++        return self._onto(other, "add")
++
++    def __mul__(self, other: Any) -> Any:
++        return self._onto(other, "mul")
++
++    __rmul__ = __mul__
++
++    def squeeze(self, dim: int) -> "FrameRows":
++        return self
++
++
++def frame_rows_apply(transformer: Any) -> bool:
++    """Not for compiled blocks (they would compile again for the new input), nor beside a second card's replica (it
++    takes the same inputs without these hooks, and refuses a denoiser that carries any)."""
++    if type(transformer).__name__ != "LTX2VideoTransformer3DModel":
++        return False
++    return not hasattr(transformer.__dict__.get("forward"), "_unsloth_cfg_router_layer") and all(
++        getattr(m, "_compiled_call_impl", None) is None
++        for m in (transformer, *transformer.transformer_blocks)
++    )
++
++
++@contextlib.contextmanager
++def frame_rows(transformer: Any) -> Iterator[None]:
++    """Around the denoise of a clip with a start frame. A call whose timesteps differ inside a frame stays per token."""
++    if not frame_rows_apply(transformer):
++        yield
++        return
++    now = {"frames": 0, "per_frame": 0}
++    shared: dict = {}
++
++    def before_model(_module: Any, args: tuple, kwargs: dict) -> Any:
++        now["frames"] = 0
++        timestep, frames = kwargs.get("timestep"), int(kwargs.get("num_frames") or 0)
++        if getattr(timestep, "ndim", 0) != 2 or frames < 2 or timestep.shape[1] % frames:
++            return None
++        key = (*timestep.shape, frames)
++        if key not in shared:
++            # Once per size: reading the answer waits for the card, and the start frame covers the same tokens at every step.
++            grid = timestep.unflatten(1, (frames, -1))
++            shared[key] = bool((grid == grid[:, :, :1]).all())
++        if not shared[key]:
++            return None
++        now.update(frames = frames, per_frame = timestep.shape[1] // frames)
++        return args, {**kwargs, "timestep": timestep[:, :: now["per_frame"]]}
++
++    def after_time_embed(_module: Any, _args: tuple, output: Any) -> Any:
++        if not now["frames"]:
++            return None
++        # The output layer after the last block reads the second value per token.
++        return output[0], output[1].repeat_interleave(now["per_frame"], dim = 0)
++
++    blocks = list(transformer.transformer_blocks)
++    stock = blocks[0].get_mod_params
++
++    def get_mod_params(table: Any, temb: Any, batch_size: int) -> tuple:
++        values = stock(table, temb, batch_size)
++        if not now["frames"] or temb.shape[1] != now["frames"]:
++            return values
++        return tuple(FrameRows(v) for v in values)
++
++    handles = [
++        transformer.register_forward_pre_hook(before_model, with_kwargs = True),
++        transformer.time_embed.register_forward_hook(after_time_embed),
++    ]
++    try:
++        for block in blocks:
++            block.__dict__["get_mod_params"] = get_mod_params
++        yield
++    finally:
++        for block in blocks:
++            block.__dict__.pop("get_mod_params", None)
++        for handle in handles:
++            handle.remove()
+diff --git a/studio/backend/tests/test_video_ltx2_frame_rows.py b/studio/backend/tests/test_video_ltx2_frame_rows.py
+new file mode 100644
+index 00000000000..6da60423253
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx2_frame_rows.py
+@@ -0,0 +1,250 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""An LTX-2.x clip with a start frame keeps one modulation row per latent frame, not one per token: the same clip in
++about the memory of a clip without a start frame (2 GiB less at 1280x704 and 121 frames)."""
++
++from __future__ import annotations
++
++import sys
++import weakref
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import test_video_batch_ltx25 as base  # noqa: E402
++import test_video_batch_ltx25_i2v as i2v  # noqa: E402
++
++saved = base.saved
++stages = base.stages
++backend = i2v.backend
++_ENV = "UNSLOTH_LTX2_FRAME_ROWS"
++_FRAMES = 5  # latent frames of the tiny 9-frame clip
++
++
++def _block_rows(pipe) -> list:
++    """(modulation rows, video tokens) of every block call."""
++    seen: list = []
++    for block in pipe.transformer.transformer_blocks:
++        block.register_forward_pre_hook(
++            lambda _m, _a, kw: seen.append((kw["temb"].shape[1], kw["hidden_states"].shape[1])),
++            with_kwargs = True,
++        )
++    return seen
++
++
++def _clip(backend, video_id, first_frame):
++    i2v._solo(backend, "a cat on a sofa", 11, video_id, first_frame)
++    assert not backend._gen.get("error"), backend._gen
++
++
++def test_a_start_frame_clip_holds_one_row_per_frame(backend, saved, stages, monkeypatch):
++    import numpy as np
++
++    seen = _block_rows(backend._state.pipe)
++    _clip(backend, "rows", i2v.RED)
++    layers = len(backend._state.pipe.transformer.transformer_blocks)
++    assert len(seen) == layers * (8 + (3 if stages == "two_stage" else 0))
++    assert {rows for rows, _ in seen} == {_FRAMES}
++    assert all(tokens > _FRAMES for _, tokens in seen)
++    for block in backend._state.pipe.transformer.transformer_blocks:
++        assert "get_mod_params" not in block.__dict__
++
++    monkeypatch.setenv(_ENV, "0")
++    seen.clear()
++    _clip(backend, "per-token", i2v.RED)
++    assert all(rows == tokens for rows, tokens in seen)
++    (frames, audio), (old_frames, old_audio) = (base._clip(saved, v) for v in ("rows", "per-token"))
++    # Only the row count of the small timestep layers differs.
++    assert np.abs(frames.astype(np.int16) - old_frames.astype(np.int16)).max() <= 1
++    assert np.abs(audio - old_audio).max() < 1e-4
++
++
++def test_a_clip_without_a_start_frame_is_untouched(backend, saved, stages):
++    seen = _block_rows(backend._state.pipe)
++    _clip(backend, "text", None)
++    assert {rows for rows, _ in seen} == {1}
++
++
++def test_ltx2_start_frames_take_it_too(backend, saved):
++    import dataclasses
++
++    from core.inference.video_families import detect_video_family
++
++    ltx2 = detect_video_family("Lightricks/LTX-2")
++    backend._state = dataclasses.replace(backend._state, family = ltx2, repo_id = "tiny/ltx2")
++    seen = _block_rows(backend._state.pipe)
++    _clip(backend, "ltx2", i2v.RED)
++    assert seen and {rows for rows, _ in seen} == {_FRAMES}
++
++
++def _dit(dtype):
++    return base._tiny_ltx25([]).transformer.to(dtype)
++
++
++def _call(dit, timestep, batch, cross):
++    g = torch.Generator().manual_seed(3)
++    dtype = dit.dtype
++    frames, height, width = 3, 2, 4
++    draw = lambda *shape: torch.randn(*shape, generator = g).to(dtype)  # noqa: E731
++    sigma = torch.full((batch,), 700.0)
++    with torch.inference_mode():
++        return dit(
++            hidden_states = draw(batch, 24, 4),
++            audio_hidden_states = draw(batch, 5, 4),
++            encoder_hidden_states = draw(batch, 6, base._CAPTION),
++            audio_encoder_hidden_states = draw(batch, 6, base._CAPTION),
++            timestep = timestep,
++            audio_timestep = sigma,
++            sigma = sigma,
++            audio_sigma = sigma,
++            num_frames = frames,
++            height = height,
++            width = width,
++            audio_num_frames = 5,
++            use_cross_timestep = cross,
++            return_dict = False,
++        )
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("batch", [1, 2])
++@pytest.mark.parametrize(
++    "cross", [True, False]
++)  # False: LTX-2.0 also modulates the sound attention per token
++def test_one_forward_gives_the_same_result(dtype, batch, cross):
++    from core.inference import video_ltx2_frame_rows as rows
++
++    dit = _dit(dtype)
++    timestep = torch.full((batch, 24), 700.0)
++    timestep[:, :8] = 35.0
++    old = _call(dit, timestep, batch, cross)
++    with rows.frame_rows(dit):
++        new = _call(dit, timestep, batch, cross)
++    for a, b in zip(old, new):
++        assert torch.allclose(a, b, atol = 2e-2 if dtype is torch.bfloat16 else 1e-5)
++
++
++def test_timesteps_that_differ_inside_a_frame_stay_per_token():
++    from core.inference import video_ltx2_frame_rows as rows
++
++    dit = _dit(torch.float32)
++    timestep = torch.full((1, 24), 700.0)
++    timestep[:, 3] = 35.0
++    old = _call(dit, timestep, 1, True)
++    with rows.frame_rows(dit):
++        new = _call(dit, timestep, 1, True)
++    assert all(torch.equal(a, b) for a, b in zip(old, new))
++
++
++def test_compiled_blocks_keep_their_input():
++    from core.inference import video_ltx2_frame_rows as rows
++
++    dit = _dit(torch.float32)
++    dit.transformer_blocks[0]._compiled_call_impl = dit.transformer_blocks[0]._call_impl
++    assert not rows.frame_rows_apply(dit)
++    with rows.frame_rows(dit):
++        assert "get_mod_params" not in dit.transformer_blocks[0].__dict__
++
++
++def test_a_denoiser_with_a_second_card_replica_keeps_its_input():
++    """The replica gets the same inputs without the hooks, and declines a denoiser that carries any."""
++    import types
++
++    from core.inference import video_ltx2_frame_rows as rows
++
++    dit = _dit(torch.float32)
++    assert rows.frame_rows_apply(dit)
++    dit.__dict__["forward"] = types.SimpleNamespace(_unsloth_cfg_router_layer = True)
++    assert not rows.frame_rows_apply(dit)
++
++
++def _peak_mib(dit, start: bool) -> float:
++    """Highest live bytes of one forward at LTX-2.5's real widths, on meta tensors (sizes only)."""
++    from torch.utils._python_dispatch import TorchDispatchMode
++    from torch.utils._pytree import tree_leaves
++
++    frames, height, width, sound, text = 16, 22, 40, 126, 1024
++    tokens = frames * height * width
++    new = lambda *shape, dtype = torch.bfloat16: torch.zeros(*shape, dtype = dtype, device = "meta")  # noqa: E731
++    call = dict(
++        hidden_states = new(1, tokens, 128),
++        audio_hidden_states = new(1, sound, 128),
++        encoder_hidden_states = new(1, text, 4096),
++        audio_encoder_hidden_states = new(1, text, 2048),
++        timestep = new(*((1, tokens) if start else (1,)), dtype = torch.float32),
++        audio_timestep = new(1, dtype = torch.float32),
++        sigma = new(1, dtype = torch.float32),
++        audio_sigma = new(1, dtype = torch.float32),
++        video_coords = new(1, 3, tokens, 2, dtype = torch.float32),
++        audio_coords = new(1, 1, sound, 2, dtype = torch.float32),
++    )
++    held = [*dit.parameters(), *dit.buffers(), *call.values()]
++    known = {t.untyped_storage()._cdata: 0 for t in held}
++    live = [0, 0]
++
++    class Count(TorchDispatchMode):
++        def __torch_dispatch__(
++            self,
++            func,
++            types,
++            args = (),
++            kwargs = None,
++        ):
++            out = func(*args, **(kwargs or {}))
++            for t in tree_leaves(out):
++                if not isinstance(t, torch.Tensor) or t.untyped_storage()._cdata in known:
++                    continue
++                storage = t.untyped_storage()
++                known[storage._cdata] = storage.nbytes()
++                live[0] += storage.nbytes()
++                live[1] = max(live)
++                weakref.finalize(storage, drop, storage._cdata)
++            return out
++
++    def drop(key):
++        live[0] -= known.pop(key, 0)
++
++    with torch.inference_mode(), Count():
++        dit(
++            **call,
++            num_frames = frames,
++            height = height,
++            width = width,
++            audio_num_frames = sound,
++            use_cross_timestep = True,
++            return_dict = False,
++        )
++    return live[1] / 2**20
++
++
++def test_a_start_frame_costs_little_memory_at_the_default_size(monkeypatch):
++    base._ltx2_modules()
++    from core.inference import video_ltx25
++
++    config = {k: v for k, v in video_ltx25.LTX25_TRANSFORMER_CONFIG.items() if k[0] != "_"}
++    from diffusers import LTX2VideoTransformer3DModel
++
++    with torch.device("meta"):
++        dit = LTX2VideoTransformer3DModel(**{**config, "num_layers": 2}).to(torch.bfloat16).eval()
++    plain = _peak_mib(dit, start = False)
++    # Meta tensors hold no values, so the per-frame check cannot read them: its answer is the real one.
++    real = torch.Tensor.__bool__
++    monkeypatch.setattr(
++        torch.Tensor, "__bool__", lambda t: True if t.device.type == "meta" else real(t)
++    )
++    pipe = type("Pipe", (), {"transformer": dit})()
++    try:
++        from core.inference.video_ltx2_frame_rows import frame_rows
++    except ImportError:
++        import contextlib
++        frame_rows = contextlib.nullcontext
++    with frame_rows(pipe.transformer):
++        start = _peak_mib(dit, start = True)
++    assert start - plain < 200, f"{plain:.0f} MiB without, {start:.0f} MiB with a start frame"
