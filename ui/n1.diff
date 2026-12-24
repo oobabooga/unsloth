@@ -1,0 +1,383 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index b78467cc46..bcab609eeb 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -10,6 +10,7 @@ import functools
+ import hashlib
+ import inspect
+ import json
++import operator
+ import logging
+ import re
+ import string
+@@ -3181,6 +3182,77 @@ def coalesce_consecutive_user_turns(
+     return out
+ 
+ 
++def _with_joined_replies(messages: list) -> list:
++    """Adjacent replies as one, and an empty question before a chat that opens with a reply. A reply whose
++    calls wait for their results stays."""
++    out: list = []
++    for message in messages:
++        assistant = message.get("role") == "assistant"
++        last = out[-1] if out else {}
++        if assistant and last.get("role") == "assistant" and not last.get("tool_calls"):
++            joined = {**last, **message}
++            before, after = last.get("content"), message.get("content")
++            joined["content"] = (
++                merge_user_content(before, after, join_text_seam = True)
++                if before and after
++                else before or after or ""
++            )
++            thoughts = [
++                m["reasoning_content"] for m in (last, message) if m.get("reasoning_content")
++            ]
++            if thoughts:
++                joined["reasoning_content"] = "\n\n".join(thoughts)
++            if last.get("name") != message.get("name"):
++                joined.pop("name", None)
++            out[-1] = joined
++            continue
++        if assistant and all(m.get("role") in ("system", "developer") for m in out):
++            out.append({"role": "user", "content": ""})
++        out.append(message)
++    return out
++
++
++@functools.lru_cache(maxsize = 256)
++def _template_takes(template: str, turns: tuple) -> bool:
++    for content, arguments in (("x", {}), ("x", "{}"), ([{"type": "text", "text": "x"}], {})):
++        call = {"name": "probe", "arguments": arguments}
++        messages = [{"role": role, "content": content} for role, _calls in turns]
++        for message, (role, calls) in zip(messages, turns):
++            if calls:
++                message["tool_calls"] = [{"id": "probecall", "type": "function", "function": call}]
++            elif role == "tool":
++                message.update(tool_call_id = "probecall", name = "probe")
++        try:
++            compile_runtime_chat_template(template, trim_blocks = True).render(
++                messages = messages, bos_token = "", eos_token = "", add_generation_prompt = True
++            )
++            return True
++        except Exception:
++            continue
++    return False
++
++
++def turns_the_template_takes(messages: list, template: Optional[str]) -> list:
++    """The turns as ``template`` wants them. Replies in a row and a reply at the start, as in an imported
++    chat, change only where it refuses them, so no other prompt does."""
++    from core.inference.mcp_images import prepare_image_turn_boundaries
++    from utils.current_date_prompt_settings import date_as_own_turns
++
++    messages = date_as_own_turns(prepare_image_turn_boundaries(messages, template), template)
++    if not isinstance(template, str) or not all(isinstance(m, dict) for m in messages):
++        return messages
++    joined = _with_joined_replies(messages)
++    if len(joined) == len(messages) and all(map(operator.is_, joined, messages)):
++        return messages
++
++    def takes(chat):
++        return _template_takes(
++            template, tuple((m.get("role"), bool(m.get("tool_calls"))) for m in chat)
++        )
++
++    return joined if not takes(messages) and takes(joined) else messages
++
++
+ def messages_with_attached_image(
+     messages: list,
+     system_prompt: str = "",
+@@ -3362,12 +3434,8 @@ def render_prompt_with_boundary(
+     tools: Optional[list] = None,
+ ) -> str:
+     """Processors lacking the kwarg get a manual splice, using the already-swept partial from messages."""
+-    from core.inference.mcp_images import prepare_image_turn_boundaries
+-    from utils.current_date_prompt_settings import date_as_own_turns
+-
+     for template in _selected_chat_template_strings(processor, tools):
+-        messages = prepare_image_turn_boundaries(messages, template)
+-        messages = date_as_own_turns(messages, template)
++        messages = turns_the_template_takes(messages, template)
+     extra = {"tools": tools} if tools else {}
+     partial = trailing_assistant_text(messages) if continue_final_message else None
+     if not partial:
+@@ -3441,12 +3509,8 @@ def apply_chat_template_for_generation(
+ ) -> str:
+     """Richest kwargs first, one group dropped per TypeError; continue_final_message resumes partial turn.
+     A template that cannot take part lists is retried on flattened content, media as the markers."""
+-    from core.inference.mcp_images import prepare_image_turn_boundaries
+-    from utils.current_date_prompt_settings import date_as_own_turns
+-
+     for template in _selected_chat_template_strings(tokenizer, tools):
+-        messages = prepare_image_turn_boundaries(messages, template)
+-        messages = date_as_own_turns(messages, template)
++        messages = turns_the_template_takes(messages, template)
+     messages, tools, _markup = neutralize_for_render(tokenizer, messages, tools)
+     reasoning_kwargs: dict = {}
+     if enable_thinking is not None:
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 837c8f79df..efb049c0ce 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -36,7 +36,6 @@ from core.inference.inference_gate import holds_inference
+ from core.inference.answer_stops import AnswerStops, usage_at_answer_stop
+ from core.inference.http_stream import SSE_LINE_END
+ from loggers import get_logger
+-from utils.current_date_prompt_settings import date_as_own_turns
+ from utils.gpu_memory_events import invalidate_gpu_memory as _invalidate_gpu_memory
+ from utils import host_memory as _host_memory
+ from utils.gpu_memory_events import invalidates_gpu_memory as _invalidates_gpu_memory
+@@ -20535,14 +20534,13 @@ class LlamaCppBackend:
+ 
+     def _countable_messages(self, messages: list[dict]) -> list[dict]:
+         """The counting copy for fitting and size probes, with priced media as text stand-ins."""
+-        from core.inference.mcp_images import prepare_image_turn_boundaries
++        from core.inference.chat_template_helpers import turns_the_template_takes
+ 
+         # Before pricing: a stand-in hides an image turn from Ministral's alternation fix-up.
+         template = getattr(self, "_chat_template_override", None) or getattr(
+             self, "_chat_template", None
+         )
+-        messages = prepare_image_turn_boundaries(messages, template)
+-        messages = date_as_own_turns(messages, template)
++        messages = turns_the_template_takes(messages, template)
+         return messages_with_priced_images(messages, self._price_image)
+ 
+     def _estimate_countable_message(self, message: dict) -> int:
+@@ -66671,7 +66669,7 @@ class LlamaCppBackend:
+     @contextlib.contextmanager
+     def _open_stream(self, url: str, payload: dict, cancel_event):
+         """Polls cancel_event between short reads (Windows will not wake a blocked recv); re-reads the live read timeout per call; httpcore snapshots it at body start"""
+-        from core.inference.mcp_images import prepare_image_turn_boundaries
++        from core.inference.chat_template_helpers import turns_the_template_takes
+ 
+         if "messages" in payload:
+             template = getattr(self, "_chat_template_override", None) or getattr(
+@@ -66679,9 +66677,7 @@ class LlamaCppBackend:
+             )
+             payload = {
+                 **payload,
+-                "messages": date_as_own_turns(
+-                    prepare_image_turn_boundaries(payload["messages"], template), template
+-                ),
++                "messages": turns_the_template_takes(payload["messages"], template),
+             }
+         from core.rag.conversation_archive import inference_running
+ 
+@@ -73897,6 +73893,7 @@ class LlamaCppBackend:
+             neutralize_control_markup,
+             neutralize_control_markup_in_messages,
+             neutralize_tool_descriptions,
++            turns_the_template_takes,
+         )
+ 
+         _profile = self.markup_profile
+@@ -73910,17 +73907,13 @@ class LlamaCppBackend:
+         tools = neutralize_tool_descriptions(tools, None, _profile)
+ 
+         try:
+-            from core.inference.mcp_images import prepare_image_turn_boundaries
+-
+             template = getattr(self, "_chat_template_override", None) or getattr(
+                 self, "_chat_template", None
+             )
+-            template_messages = prepare_image_turn_boundaries(
+-                list(messages) if messages else [], template
+-            )
++            template_messages = list(messages or [])
+             if system_text:
+                 template_messages = [{"role": "system", "content": system_text}] + template_messages
+-            template_messages = date_as_own_turns(template_messages, template)
++            template_messages = turns_the_template_takes(template_messages, template)
+             # Memo skipped with prefer_native or on_prompt; a hit has no text for on_prompt.
+             memo_key = (
+                 None
+diff --git a/studio/backend/tests/test_current_date_prompt_settings.py b/studio/backend/tests/test_current_date_prompt_settings.py
+index 9b5a3fd622..0980756269 100644
+--- a/studio/backend/tests/test_current_date_prompt_settings.py
++++ b/studio/backend/tests/test_current_date_prompt_settings.py
+@@ -966,9 +966,9 @@ class TestDateLineWithRealTemplates:
+             raise _Stop
+ 
+         monkeypatch.setattr(llama_cpp.httpx, "Timeout", _client)
+-        real = llama_cpp.date_as_own_turns
++        real = current_date_settings.date_as_own_turns
+         monkeypatch.setattr(
+-            llama_cpp,
++            current_date_settings,
+             "date_as_own_turns",
+             lambda messages, template: sent.setdefault("messages", real(messages, template)),
+         )
+diff --git a/studio/backend/tests/test_replies_in_a_row.py b/studio/backend/tests/test_replies_in_a_row.py
+new file mode 100644
+index 0000000000..53bdb43c75
+--- /dev/null
++++ b/studio/backend/tests/test_replies_in_a_row.py
+@@ -0,0 +1,166 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A chat with two replies in a row, or one that opens with a reply, works with a template that wants
++user and assistant to alternate, and is not touched for any other."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++
++from core.inference import llama_cpp
++from core.inference.chat_template_helpers import (
++    apply_chat_template_for_generation,
++    compile_runtime_chat_template,
++    turns_the_template_takes,
++)
++
++_FAMILIES = {
++    name.split("/")[-1]: family["chat_template"]
++    for name, family in json.loads(
++        (Path(__file__).parent / "fixtures" / "chat_template_families.json").read_text("utf-8")
++    ).items()
++    if isinstance(family.get("chat_template"), str)
++}
++_STRICT = ("Ministral-3-3B-Instruct-2512", "gemma-3-270m-it", "mistral-7b-instruct-v0.3")
++_CALLS = [
++    {"id": "callcalla", "type": "function", "function": {"name": "look", "arguments": {"q": "x"}}}
++]
++_RESULT = {"role": "tool", "tool_call_id": "callcalla", "name": "look", "content": "RESULT"}
++
++
++def _user(text):
++    return {"role": "user", "content": text}
++
++
++def _reply(text, **more):
++    return {"role": "assistant", "content": text, **more}
++
++
++_SYSTEM = {"role": "system", "content": "SYS"}
++_CHATS = {
++    "in a row": [_user("Q1"), _reply("A1"), _reply("A2"), _reply("A3"), _user("Q2")],
++    "after a system turn": [_SYSTEM, _user("Q1"), _reply("A1"), _reply("A2"), _user("Q2")],
++    "opens with a reply": [_SYSTEM, _reply("A1"), _user("Q1")],
++    "opens with two": [_reply("A1"), _reply("A2"), _user("Q1")],
++}
++
++
++def _render(template, messages):
++    return compile_runtime_chat_template(template, trim_blocks = True).render(
++        messages = messages, bos_token = "<s>", eos_token = "</s>", add_generation_prompt = True
++    )
++
++
++@pytest.mark.parametrize("chat", _CHATS)
++@pytest.mark.parametrize("family", _FAMILIES)
++def test_every_family_renders_the_chat(family, chat):
++    template, messages = _FAMILIES[family], _CHATS[chat]
++    sent = turns_the_template_takes(messages, template)
++    if family in _STRICT:
++        with pytest.raises(ValueError, match = "(?i)alternate"):
++            _render(template, messages)
++        assert turns_the_template_takes(sent, template) is sent
++    else:
++        assert sent is messages
++    prompt = _render(template, sent)
++    places = [prompt.index(m["content"]) for m in messages if m["role"] != "system"]
++    assert places == sorted(places)
++
++
++@pytest.mark.parametrize("family", _FAMILIES)
++def test_a_chat_that_alternates_is_the_same_object(family):
++    messages = [_SYSTEM, _user("Q1"), _reply("A1"), _user("Q2")]
++    assert turns_the_template_takes(messages, _FAMILIES[family]) is messages
++
++
++@pytest.mark.parametrize("template", [None, "", "{% if %}", "{{ raise_exception('no') }}"])
++def test_a_template_that_takes_neither_form_changes_nothing(template):
++    messages = _CHATS["in a row"]
++    assert turns_the_template_takes(messages, template) is messages
++
++
++def test_thoughts_calls_and_results_stay():
++    messages = [
++        _user("Q1"),
++        _reply("A1", reasoning_content = "T1"),
++        _reply("A2", reasoning_content = "T2", tool_calls = _CALLS),
++        _RESULT,
++        _reply(None, reasoning_content = "T3"),
++        _reply("A4"),
++        _user("Q2"),
++    ]
++    before = json.dumps(messages)
++    assert turns_the_template_takes(messages, _FAMILIES[_STRICT[0]]) == [
++        _user("Q1"),
++        _reply("A1\n\nA2", reasoning_content = "T1\n\nT2", tool_calls = _CALLS),
++        _RESULT,
++        _reply("A4", reasoning_content = "T3"),
++        _user("Q2"),
++    ]
++    assert json.dumps(messages) == before
++
++
++def test_a_shape_the_template_takes_today_is_left_alone():
++    """Ministral skips a turn with calls when it checks the order."""
++    messages = [_user("Q1"), _reply("A1"), _reply("", tool_calls = _CALLS), _RESULT]
++    assert turns_the_template_takes(messages, _FAMILIES[_STRICT[0]]) is messages
++
++
++@pytest.mark.parametrize("family", _STRICT)
++def test_the_prompt_of_the_next_turn_begins_with_this_one(family):
++    template, chat = _FAMILIES[family], _CHATS["in a row"]
++    first = _render(template, turns_the_template_takes(chat, template))
++    grown = [*chat, _reply("A4"), _user("Q3")]
++    assert _render(template, turns_the_template_takes(grown, template)).startswith(first)
++
++
++def test_the_gguf_request_and_its_count_send_the_same_turns(monkeypatch):
++    backend = llama_cpp.LlamaCppBackend.__new__(llama_cpp.LlamaCppBackend)
++    backend._chat_template, backend._chat_template_override = _FAMILIES[_STRICT[0]], None
++    backend._api_key = None
++    messages = _CHATS["in a row"]
++    joined = [_user("Q1"), _reply("A1\n\nA2\n\nA3"), _user("Q2")]
++    assert backend._countable_messages(messages) == joined
++
++    class _Sent(Exception):
++        pass
++
++    class _Client:
++        def __init__(self, **_kwargs):
++            pass
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *_exc):
++            return False
++
++        def stream(self, _method, _url, *, json, **_kwargs):
++            raise _Sent(json["messages"])
++
++    monkeypatch.setattr(llama_cpp.httpx, "Client", _Client)
++    monkeypatch.setattr(llama_cpp, "_local_ssl_context", lambda: None)
++    with pytest.raises(_Sent) as sent:
++        with backend._open_stream("http://x", {"messages": messages}, None):
++            pass
++    assert sent.value.args[0] == joined
++
++
++def test_the_transformers_and_mlx_render_takes_the_chat():
++    class _Tokenizer:
++        chat_template = _FAMILIES["gemma-3-270m-it"]
++
++        def apply_chat_template(
++            self,
++            messages,
++            tokenize = False,
++            add_generation_prompt = True,
++        ):
++            return _render(self.chat_template, messages)
++
++    prompt = apply_chat_template_for_generation(_Tokenizer(), _CHATS["opens with two"])
++    assert "A1\n\nA2" in prompt and prompt.index("A2") < prompt.index("Q1")
