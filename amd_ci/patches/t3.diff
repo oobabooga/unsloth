@@ -1,0 +1,169 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index dec449ad2cb..cbd97058d2c 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -319,6 +319,7 @@ from .diffusion_memory import (
+     start_background_pins,
+     stop_background_pins,
+     refine_balanced_plan_for_components,
++    offload_after_failed_render,
+     refine_memory_plan_for_components,
+     stream_two_tower_plan,
+     refine_plan_from_loaded_weights,
+@@ -22479,6 +22480,8 @@ class DiffusionBackend:
+                             if gen.phase in ("encode", "denoise"):
+                                 _flip_to_decode()
+                         except Exception as exc:  # noqa: BLE001 - reraised unless a splittable OOM
++                            if not isinstance(exc, StopRequested):  # a stop has done it already
++                                offload_after_failed_render(pipe, state.offload_policy, logger)
+                             oom = is_oom_error(exc)
+                             graphs_held = oom and cuda_graph.holds_any_graph(state.cuda_graphs)
+                             if oom:
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 59316b03561..26d1a982ee0 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -151,6 +151,23 @@ def keep_cpu_weights_on_offload(pipe: Any, logger: Any = None) -> int:
+     return _wrap_cpu_offload_hooks(pipe, CpuOffload, logger)
+ 
+ 
++def offload_after_failed_render(
++    pipe: Any,
++    offload_policy: Any,
++    logger: Any = None,
++) -> None:
++    """Whole-module offload sends the last module back to RAM at the end of the pipeline call, which an exception skips:
++    the denoiser would stay on the card beside the next render's text encoder, and that render fails too."""
++    free = getattr(pipe, "maybe_free_model_hooks", None)
++    if offload_policy != OFFLOAD_MODEL or not callable(free):
++        return
++    try:
++        free()
++    except Exception as exc:  # noqa: BLE001 - the render's own error is the one to report
++        if logger is not None:
++            logger.warning("diffusion.memory: offloading after a failed render failed (%s)", exc)
++
++
+ def _offload_through_kept_hooks(
+     pipe: Any,
+     hook_cls: type,
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index d04936934b0..0cebdb7a9a2 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -197,6 +197,7 @@ from .diffusion_memory import (
+     _unified_oversize_override,
+     reclaim_host_memory,
+     reclaim_offload_host_memory,
++    offload_after_failed_render,
+     refine_memory_plan_for_components,
+     applied_plan,
+     defer_late_expert_pins,
+@@ -21360,6 +21361,7 @@ class VideoBackend:
+                         return pipe_call()
+ 
+                 def _restart_render() -> None:
++                    offload_after_failed_render(pipe, state.offload_policy, logger)
+                     from .diffusion_nvfp4_protect import restart_protect_generation
+ 
+                     restart_protect_generation(pipe)
+@@ -21460,6 +21462,9 @@ class VideoBackend:
+                         except Exception:  # noqa: BLE001 -- cleanup is best-effort
+                             pass
+                     raise RuntimeError(VIDEO_CANCELLED_MSG) from None
++                except Exception:
++                    offload_after_failed_render(pipe, state.offload_policy, logger)
++                    raise
+                 finally:
+                     # A guarded block that failed to compile runs eager; status must stop reporting it compiled.
+                     if previewer is not None:
+diff --git a/studio/backend/tests/test_diffusion_backend.py b/studio/backend/tests/test_diffusion_backend.py
+index e1134e5fef9..2dee9442769 100644
+--- a/studio/backend/tests/test_diffusion_backend.py
++++ b/studio/backend/tests/test_diffusion_backend.py
+@@ -8297,6 +8297,55 @@ class _OomOncePipe(_CountingPipe):
+         return super().__call__(prompt = prompt, **kwargs)
+ 
+ 
++class _OffloadedPipe(_CountingPipe):
++    """Whole-module offload as diffusers does it: a call ends by sending the last module back to RAM."""
++
++    on_card = False
++    error = None
++
++    def __call__(
++        self,
++        *,
++        prompt = None,
++        **kwargs,
++    ):
++        assert not self.on_card, "the last render's module is still on the card"
++        self.on_card = True
++        if self.error is not None:
++            raise self.error
++        out = super().__call__(prompt = prompt, **kwargs)
++        self.maybe_free_model_hooks()
++        return out
++
++    def maybe_free_model_hooks(self):
++        self.on_card = False
++
++
++@pytest.mark.parametrize(
++    "error", [_FakeOutOfMemoryError("CUDA out of memory"), RuntimeError("shape mismatch")]
++)
++def test_a_failed_image_leaves_nothing_on_the_card_for_the_next_one(fake_runtime, tmp_path, error):
++    backend = _load_zimage_backend(tmp_path)
++    pipe = _OffloadedPipe()
++    object.__setattr__(backend._state, "pipe", pipe)
++    object.__setattr__(backend._state, "offload_policy", "model")
++    pipe.error = error
++    with pytest.raises(RuntimeError):
++        backend.generate(prompt = "p", seed = 1)
++    assert not pipe.on_card
++    pipe.error = None
++    assert len(backend.generate(prompt = "p", seed = 1)["images"]) == 1
++
++
++def test_a_batch_that_runs_out_of_memory_offloads_before_the_smaller_one(fake_runtime, tmp_path):
++    backend = _load_zimage_backend(tmp_path)
++    pipe = _OffloadedPipe(max_images = 1)
++    object.__setattr__(backend._state, "pipe", pipe)
++    object.__setattr__(backend._state, "offload_policy", "model")
++    assert len(backend.generate(prompt = "p", seeds = [1, 2])["images"]) == 2
++    assert pipe.batch_attempts == [2, 1, 1]
++
++
+ def test_generate_single_image_oom_with_graphs_retries_once_eager(fake_runtime, tmp_path):
+     """Graphs held: the reset gave their pools back, so the one image retries once, with the graphs bypassed (a
+     recapture would take the freed pools back); the next render captures again."""
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index dc93cd6d08f..70433de1e80 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -1839,6 +1839,25 @@ def test_hv15_cancel_unwinds_scheduler_loop(fake_runtime):
+     assert pipe.hooks_freed == 1
+ 
+ 
++@pytest.mark.parametrize("offload_policy, freed", [("model", 1), ("group", 0), ("none", 0)])
++def test_a_failed_clip_leaves_no_offloaded_part_on_the_card(fake_runtime, offload_policy, freed):
++    backend = VideoBackend()
++    backend.load_pipeline(
++        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
++        model_kind = "pipeline",
++    )
++    backend._state = replace(backend._state, offload_policy = offload_policy)
++    pipe = _FakeHV15Pipeline.instance
++
++    def fail(n):
++        raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
++
++    pipe.scheduler.on_step = fail
++    with pytest.raises(RuntimeError, match = "out of memory"):
++        backend.generate(prompt = "a fox", steps = 4)
++    assert pipe.hooks_freed == freed
++
++
+ def test_cancel_during_export_discards_clip(fake_runtime, monkeypatch):
+     # A cancel during the blocking export/mux must still discard the clip: cancel_generate() already reported success.
+     backend = VideoBackend()
