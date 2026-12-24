@@ -103,6 +103,18 @@ def syncs():
             finally: torch.cuda.set_sync_debug_mode(0)
         out("D_SYNC", bits=bits, dropout=drop, arm=a, total=sum(where.values()), reads_saved=NS.saved - n0, lines=where.most_common(12))
 
+def same():
+    """Loss and every gradient with one read of the lengths against main's three per layer, same weights; off / off first."""
+    if drop: return
+    got = {}
+    for a in ("off", "off", "offN", "new", "newN"):
+        arm(a); torch.manual_seed(0); opt.zero_grad(set_to_none=True)
+        with torch.autocast(DEV, DT): loss = model(**batches["images"]).loss
+        loss.backward(); g = [loss.detach().clone()] + [p.grad.clone() for p in model.parameters() if p.grad is not None]; opt.zero_grad(set_to_none=True)
+        ref = got.get({"off": "off", "offN": "off", "newN": "new"}.get(a))
+        if ref is not None: out("D_SAME", bits=bits, arm=a, against={"off": "off", "offN": "off", "newN": "new"}[a], loss=float(g[0]), tensors=len(g), different=sum(not torch.equal(x, y) for x, y in zip(ref, g)))
+        got.setdefault(a, g)
+
 def prof_one(a, b, tag):
     from torch.profiler import profile, ProfilerActivity as A
     with profile(activities=[A.CPU] + ([A.CUDA] if cuda else [])) as p: ms = step(b)[0]
@@ -146,7 +158,7 @@ SPLIT = (["attn", "mlp"] + (["text"] if bits == "4bit" else [])) if "split" in a
 if "textstep" in argv: go("textstep", textstep)
 if "textonly" in argv: out("D_OK", bits=bits, dropout=drop); sys.stdout.flush(); os._exit(0)
 go("images", steps, "images", ["off", "new"] + SPLIT + ["offN", "newN", "off2"], 2 if TINY else 4)
-go("syncs", syncs)
+go("syncs", syncs); go("same", same)
 go("profile", prof, "images")
 if "micro" in argv: go("micro", micro)
 if "notext" not in argv: go("text", steps, "text", ["off", "new", "off2"], 2 if TINY else 3)

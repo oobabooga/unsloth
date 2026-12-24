@@ -33,18 +33,17 @@ def move(b): return {k: (v.to(DEV) if hasattr(v, "to") else v) for k, v in b.ite
 
 
 # The vision attention reads the image lengths back from the card (`lengths.tolist()`, three times per attention call): each read
-# waits until the card has done everything queued. NOSYNC answers a repeated read of the same lengths from memory: the batch
-# never changes here, and a read that would answer differently from the first one ends the run while it learns.
+# waits until the card has done everything queued. lengths.patch (unsloth-zoo) reads them once per forward; on = False is main's way.
 class NoSync:
-    def __init__(self): self.seen, self.on, self.saved = {}, False, 0
-    def install(self):
-        real = torch.Tensor.tolist
-        def tolist(t):
-            if not (t.is_cuda and t.dim() == 1 and any("Vision" in f.f_code.co_name for f in (sys._getframe(1), sys._getframe(2)))): return real(t)
-            q = (t.numel(), t.dtype)
-            if self.on and q in self.seen: self.saved += 1; return list(self.seen[q])
-            v = real(t); assert self.seen.setdefault(q, tuple(v)) == tuple(v), "two different lists of one size"; return v
-        torch.Tensor.tolist = tolist
+    def __init__(self):
+        from unsloth_zoo import vision_lengths; self.m = vision_lengths; self.on = False
+    def install(self): pass
+    @property
+    def on(self): return self.m.ENABLED
+    @on.setter
+    def on(self, v): self.m.ENABLED = bool(v)
+    @property
+    def saved(self): return self.m.STATS["kept"]
 
 
 def timing(bits, dropout):

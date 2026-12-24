@@ -8,7 +8,7 @@ set -uo pipefail; H=$(cd "$(dirname "$0")" && pwd); R=${R:-/root/r19c}; O=${LEAN
 fail() { echo "R19C2_FAILED $*"; exit 5; }
 trees() { for t in unsloth zoo; do B=de432dd994a707488bc016882bd898c159127a6e; N=unsloth; [ $t = zoo ] && { B=2fe9fd9c95099e22f18044f69296d349bc2f43ee; N=unsloth-zoo; }
   [ -e "$R/$t/.patched" ] && continue
-  git init -q "$R/$t" && git -C "$R/$t" fetch -q --depth 1 "https://github.com/unslothai/$N" $B && git -C "$R/$t" checkout -q -f FETCH_HEAD && git -C "$R/$t" apply "$H/$t.patch" && touch "$R/$t/.patched" || fail "source $t"; done; }
+  git init -q "$R/$t" && git -C "$R/$t" fetch -q --depth 1 "https://github.com/unslothai/$N" $B && git -C "$R/$t" checkout -q -f FETCH_HEAD && git -C "$R/$t" apply "$H/$t.patch" && { [ $t = unsloth ] || git -C "$R/$t" apply "$H/lengths.patch"; } && touch "$R/$t/.patched" || fail "source $t"; done; }
 case ${1:-} in
 setup)
   export HF_HOME=$R/hf UV_CACHE_DIR=$R/uv PATH="$R/bin:$HOME/.local/bin:$PATH"; PY=$R/venv/bin/python
