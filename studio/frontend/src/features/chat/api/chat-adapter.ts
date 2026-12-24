@@ -687,6 +687,7 @@ function resolveAutoInject(mode: RagAutoInject, checkpoint: string): boolean {
 }
 
 interface ServerUsage {
+  reasoning_cache_ref?: string;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
@@ -3119,6 +3120,7 @@ const VISIBLE_MODEL_RUNTIME_KEYS = [
   "reasoningStyle",
   "supportsReasoningOff",
   "reasoningEffortLevels",
+  "reasoningPrefixGroups",
   "reasoningEffortDefault",
   "supportsPreserveThinking",
   "preserveThinking",
@@ -6701,6 +6703,8 @@ export function createOpenAIStreamAdapter(
       // Provisional reason per yield since aborts skip terminal yields; a reported window outranks it.
       const liveCustom = () => ({
         modelStamp,
+        // A stopped reply never gets contextUsage, which carries this otherwise.
+        reasoningKey: contextReasoningKey,
         ...reasoningDurationTracker.metadata(),
         resumeTiming: passSoFar ? addPass(priorTiming, passSoFar()) : priorTiming,
         openaiCodexReasoning: codexReasoningLedger,
@@ -9974,6 +9978,9 @@ export function createOpenAIStreamAdapter(
                     cachedTokens,
                     cacheWriteTokens,
                     modelId: params.checkpoint,
+                    ...(!isExternalRequest && meta.usage.reasoning_cache_ref
+                      ? { reasoningCacheRef: meta.usage.reasoning_cache_ref }
+                      : {}),
                     ...(contextReasoningKey ? { reasoningKey: contextReasoningKey } : {}),
                     ...contextUsageMarkers([
                       ...threadBranchRecords(rawMessages),

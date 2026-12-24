@@ -8392,6 +8392,18 @@ export const de = {
     },
   },
   chatPage: {
+    reasoningPrefix: {
+      effort: "Die Stufe „{effort}“ kann die nächste Antwort verzögern",
+      thinkingOn: "Das Einschalten von „Denken“ kann die nächste Antwort verzögern",
+      thinkingOff: "Das Ausschalten von „Denken“ kann die nächste Antwort verzögern",
+      preserve: "Das Ändern von „Denkprozess beibehalten“ kann die nächste Antwort verzögern",
+      body: "Das Modell muss möglicherweise den gesamten Chat erneut verarbeiten ({tokens} Tokens).",
+      bodyPartial: "Das Modell muss möglicherweise etwa {tokens} Tokens dieses Chats erneut verarbeiten.",
+      restore: "„{effort}“ wiederherstellen",
+      restoreOn: "Denken wieder einschalten",
+      restoreOff: "Denken wieder ausschalten",
+      restorePreserve: "Änderung rückgängig machen",
+    },
     newChat: "Neuer Chat",
     projectLocation: "Projektspeicherort",
     projectFallback: "Projekt",
