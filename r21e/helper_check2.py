@@ -56,11 +56,6 @@ def arm(name):
         nested[(1,)](q, (torch.zeros(64), (2.5, 3)), None, N=64); H["cpu_tensor"] = "no error"
     except Exception as e:
         H["cpu_tensor"] = type(e).__name__
-    try:
-        nested[(10**6, 10**6, 4)](q, (a, (2.5, 3)), None, N=64); H["too_big"] = "no error"
-    except Exception as e:
-        H["too_big"] = f"{type(e).__name__}: {e}"
-
     @triton.jit
     def matmul(o, a, b, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
         i = tl.program_id(0) * BM + tl.arange(0, BM); j = tl.program_id(1) * BN + tl.arange(0, BN); k = tl.arange(0, BK)
@@ -126,6 +121,10 @@ def arm(name):
     T["launch_matmul_wall_us"] = host(lambda: mm(C), 100)
     from triton.runtime.jit import JITFunction  # noqa
     T["torch_add_us"] = host(lambda: torch.add(a, a))
+    try:
+        nested[(10**6, 10**6, 4)](q, (a, (2.5, 3)), None, N=64); H["too_big"] = "no error"
+    except Exception as e:
+        H["too_big"] = f"{type(e).__name__}: {e}"
     out["us"] = T
     print("RESULT " + json.dumps(out), flush=True)
 
