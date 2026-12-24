@@ -610,7 +610,7 @@ def main():
             for c_, av_ in mlown.candidates(m, main_f, fl + ([] if "--threads" in fl else ["--threads", str(nt)]), md).items():
                 if c_ in ("M_c2", "M_c5", "M_c7"): continue
                 n0 = len(arms); mk("P" + b_ + c_[1:], k_, av_[6:], mainline=True); probes.setdefault(m, []).extend(arms[n0:]); del arms[n0:]
-        groups.append({"name": m, "arms": arms, "rounds": {"q4q4": 4, "g26": 4, "mg30": 4, "ink": 4}.get(m, a.rounds)})
+        groups.append({"name": m, "arms": arms, "rounds": a.rounds})
         for x in arms:
             log(m, x["name"], " ".join(x["cmd"]), ("DROPPED: %s" % x.get("dropped")) if x.get("dropped") else "")
     if DRY:
