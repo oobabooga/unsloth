@@ -1,0 +1,186 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index 1ab6f2fbde..b90cd834ce 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -3672,6 +3672,7 @@ def resolve_native_chat_template(
+     trust_remote_code = bool(model_info.get("trust_remote_code", False))
+     pin_kwargs = reviewed_code_pin(model_info, template_source) if trust_remote_code else {}
+     try:
++        from core.inference.template_capabilities import show_tools
+         from transformers import AutoTokenizer
+         nt = AutoTokenizer.from_pretrained(
+             template_source,
+@@ -3679,7 +3680,7 @@ def resolve_native_chat_template(
+             trust_remote_code = trust_remote_code,
+             **pin_kwargs,
+         )
+-        native_tpl = nt.chat_template or False
++        native_tpl = show_tools(nt.chat_template) or nt.chat_template or False
+     except Exception as exc:
+         logger.warning("Could not load native chat template for '%s': %s", template_source, exc)
+         # Do not cache False on a failed fetch: it would pin the tool-dropping override.
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index fa5eeccc3e..242465f575 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -20769,7 +20769,10 @@ class LlamaCppBackend:
+             or _extra_args_set_any_flag(extra_args, {"--no-jinja"})
+         ):
+             return repaired
+-        return open_inkling_answer_without_thinking(repaired or self._chat_template) or repaired
++        from core.inference.template_capabilities import show_tools
++
++        current = repaired or self._chat_template
++        return open_inkling_answer_without_thinking(current) or show_tools(current) or repaired
+ 
+     @property
+     def supports_reasoning(self) -> bool:
+diff --git a/studio/backend/core/inference/template_capabilities.py b/studio/backend/core/inference/template_capabilities.py
+index 0ba070a648..5ae011976d 100644
+--- a/studio/backend/core/inference/template_capabilities.py
++++ b/studio/backend/core/inference/template_capabilities.py
+@@ -4,8 +4,9 @@
+ """Does a chat template ever put tools in the prompt; errs toward yes, never by substring matching."""
+ 
+ from functools import lru_cache
++from typing import Optional
+ 
+-from jinja2 import nodes
++from jinja2 import meta, nodes
+ from jinja2.ext import Extension
+ from jinja2.sandbox import ImmutableSandboxedEnvironment
+ 
+@@ -246,3 +247,50 @@ def _analyse_template(template: str) -> bool:
+ 
+ template_supports_tools.cache_clear = _analyse_template.cache_clear
+ template_supports_tools.cache_info = _analyse_template.cache_info
++
++
++_PROBE_TOOL = {
++    "type": "function",
++    "function": {
++        "name": "tool_shown_probe",
++        "description": "",
++        "parameters": {"type": "object", "properties": {}},
++    },
++}
++
++
++def show_tools(template) -> Optional[str]:
++    """The template with `tools` handed to the name it lists its tools under, else None: one that never reads `tools` drops them without a word."""
++    return _show_tools(str.__str__(template)) if isinstance(template, str) else None
++
++
++@lru_cache(maxsize = 128)
++def _show_tools(template: str) -> Optional[str]:
++    if "tools" not in template:
++        return None
++    try:
++        from core.inference.chat_template_helpers import compile_runtime_chat_template
++
++        tree = _ENVIRONMENT.parse(template)
++        names = [node.name for node in tree.find_all(nodes.Name)]
++        if "tools" in names:
++            return None
++        unset = meta.find_undeclared_variables(tree)
++        for name in dict.fromkeys(names):
++            if name not in unset or "tools" not in name:
++                continue
++            # The empty print keeps a newline the template opens with.
++            shown = (
++                f"{{% if tools and {name} is not defined %}}{{% set {name} = tools %}}"
++                f'{{% endif %}}{{{{ "" }}}}{template}'
++            )
++            prompt = compile_runtime_chat_template(shown).render(
++                messages = [{"role": "user", "content": "x"}],
++                tools = [_PROBE_TOOL],
++                add_generation_prompt = True,
++            )
++            if _PROBE_TOOL["function"]["name"] in prompt:
++                return shown
++    except Exception:
++        pass
++    return None
+diff --git a/studio/backend/tests/test_tool_template_detection.py b/studio/backend/tests/test_tool_template_detection.py
+index 6027a24b32..95ceef6ec0 100644
+--- a/studio/backend/tests/test_tool_template_detection.py
++++ b/studio/backend/tests/test_tool_template_detection.py
+@@ -16,6 +16,7 @@ if str(_backend_root) not in sys.path:
+     sys.path.insert(0, str(_backend_root))
+ 
+ from core.inference.template_capabilities import (  # noqa: E402
++    show_tools,
+     template_supports_tools,
+ )
+ 
+@@ -343,3 +344,70 @@ def test_the_cache_is_keyed_on_the_template_text():
+     assert template_supports_tools(template) is True
+     assert template_supports_tools("".join([template])) is True
+     assert template_supports_tools.cache_info().hits >= 1
++
++
++# Lists its tools under names of its own and never reads `tools`; a newline opens it.
++OWN_NAMES = (
++    "\n{% generation %}{% if code_tools is defined or json_tools is defined %}<tools>"
++    "{% for t in json_tools %}{{ t | string }}{% endfor %}{% endif %}{% endgeneration %}"
++    "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"
++    "{% if add_generation_prompt %}[assistant]{% endif %}"
++)
++
++
++def _render(template, **context):
++    from core.inference.chat_template_helpers import compile_runtime_chat_template
++
++    asked = [{"role": "user", "content": "hi"}]
++    return compile_runtime_chat_template(template, trim_blocks = True).render(
++        messages = asked, add_generation_prompt = True, **context
++    )
++
++
++def test_a_template_with_its_own_name_for_tools_gets_them():
++    shown = show_tools(OWN_NAMES)
++    assert "get_weather" not in _render(OWN_NAMES, tools = TOOLS)
++    assert "get_weather" in _render(shown, tools = TOOLS)
++    assert _render(shown) == _render(OWN_NAMES)
++    own = [{"name": "mine"}]
++    assert _render(shown, tools = TOOLS, json_tools = own) == _render(OWN_NAMES, json_tools = own)
++
++
++@pytest.mark.parametrize(
++    "template",
++    [
++        *(_published(name) for name in ("granite-3.3", "lfm2-tool")),
++        "{% if tools %}{{ tools }}{% endif %}{{ json_tools }}",
++        "{% if tools and not xml_tools %}{% set xml_tools = tools %}{% endif %}{{ xml_tools }}",
++        "{% set my_tools = [] %}{{ my_tools }}{{ messages }}",
++        "{% if show_tools_hint %}hint{% endif %}{{ messages }}",
++        "{{ messages[0].content }}",
++        "{% if json_tools %}",
++        {"default": OWN_NAMES},
++        None,
++    ],
++)
++def test_every_other_template_stays_as_it_is(template):
++    assert show_tools(template) is None
++
++
++def test_the_template_the_model_runs_with_shows_the_tools(monkeypatch):
++    import transformers
++
++    from core.inference import llama_cpp
++    from core.inference.chat_template_helpers import resolve_native_chat_template
++
++    backend = llama_cpp.LlamaCppBackend.__new__(llama_cpp.LlamaCppBackend)
++    backend._chat_template, backend._model_identifier = OWN_NAMES, "m"
++    assert backend._effective_chat_template(None) == show_tools(OWN_NAMES)
++    assert backend._effective_chat_template(OWN_NAMES) == OWN_NAMES
++
++    class Loaded:
++        chat_template = OWN_NAMES
++
++        @classmethod
++        def from_pretrained(cls, *args, **kwargs):
++            return cls()
++
++    monkeypatch.setattr(transformers, "AutoTokenizer", Loaded)
++    assert resolve_native_chat_template({}, "org/model") == show_tools(OWN_NAMES)
