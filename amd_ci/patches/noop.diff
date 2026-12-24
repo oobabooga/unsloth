@@ -1,0 +1,497 @@
+diff --git a/studio/backend/core/inference/card_room_ahead.py b/studio/backend/core/inference/card_room_ahead.py
+new file mode 100644
+index 00000000000..ae9762cb465
+--- /dev/null
++++ b/studio/backend/core/inference/card_room_ahead.py
+@@ -0,0 +1,159 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Take the card's memory for a model while its pipeline is still being built.
++
++A Radeon that shares the PC's memory gets it from Windows page by page, about 5.5 GiB/s in every new process: 2.4 s for
++the 13.3 GiB of Z-Image-Turbo on gfx1151, against 1.3 s for the copy that follows. One side thread takes it in large
++blocks (each block needs the interpreter lock once; one block per tensor took 8 s beside a busy load) and leaves them
++to PyTorch's cache when the upload starts. Every other system hands the memory out fast enough."""
++
++from __future__ import annotations
++
++import json
++import os
++import struct
++import sys
++import threading
++import time
++from typing import Any, Iterable, Optional
++
++ENV = "R22D_ROOM"
++_BLOCK_BYTES = 1 << 30
++_MIN_BLOCKS = 2
++# Smaller tensors come out of PyTorch's shared blocks (fast_upload leaves them out too).
++_MIN_TENSOR_BYTES = 1 << 20
++_MAX_HEADER_BYTES = 100 << 20
++# Loads run in 16 bits: a wider tensor of the file is halved on its way.
++_WIDE = {"F32": 2, "F64": 4}
++
++
++def enabled() -> bool:
++    raw = (os.environ.get(ENV) or "").strip().lower()
++    return raw not in ("0", "false", "no", "off")
++
++
++class _Room:
++    def __init__(self, blocks: int, device: Any, logger: Any) -> None:
++        self.wanted = blocks
++        self.device = device
++        self.logger = logger
++        self.blocks: list[Any] = []
++        self.stopped = threading.Event()
++        self.thread = threading.Thread(target = self._run, name = "unsloth-card-room", daemon = True)
++
++    def _run(self) -> None:
++        import torch
++
++        started = time.perf_counter()
++        try:
++            while len(self.blocks) < self.wanted and not self.stopped.is_set():
++                self.blocks.append(torch.empty(_BLOCK_BYTES, dtype = torch.uint8, device = self.device))
++        except Exception as exc:  # noqa: BLE001 - the upload takes the rest itself
++            if self.logger is not None:
++                self.logger.debug("diffusion.card_room: stopped early (%r)", exc)
++        if self.logger is not None:
++            self.logger.info(
++                "diffusion.card_room: %d of %d GiB taken in %.1f s while the pipeline was built",
++                len(self.blocks),
++                self.wanted,
++                time.perf_counter() - started,
++            )
++
++
++_lock = threading.Lock()
++_room: Optional[_Room] = None
++
++
++def weight_bytes(paths: Iterable[Any]) -> int:
++    """Bytes the large tensors of these safetensors files take on the card in a 16-bit load."""
++    total = 0
++    for path in paths:
++        if not str(path).endswith(".safetensors"):
++            continue
++        with open(path, "rb") as handle:
++            (size,) = struct.unpack("<Q", handle.read(8))
++            if size > _MAX_HEADER_BYTES:
++                raise ValueError("safetensors header too large")
++            header = json.loads(handle.read(size))
++        for name, entry in header.items():
++            if name == "__metadata__":
++                continue
++            start, end = entry["data_offsets"]
++            held = (end - start) // _WIDE.get(entry.get("dtype"), 1)
++            if held >= _MIN_TENSOR_BYTES:
++                total += held
++    return total
++
++
++def start(
++    paths: Iterable[Any],
++    device: Any,
++    logger: Any = None,
++) -> bool:
++    """Take the room for the weights of ``paths`` on ``device`` in the background. Never raises."""
++    global _room
++    try:
++        if not enabled():
++            return False
++        from .diffusion_fast_load import (
++            _host_room_for,
++            _windows_rocm_igpu_ring,
++            fast_upload_enabled,
++        )
++
++        if not (fast_upload_enabled() and _windows_rocm_igpu_ring(device)):
++            return False
++        total = weight_bytes(paths)
++        blocks = total // _BLOCK_BYTES  # the upload takes the last part, so nothing is left over
++        # Twice: the choices the load still makes from the RAM that is left must not come out differently.
++        if blocks < _MIN_BLOCKS or not _host_room_for(2 * total)[0]:
++            return False
++        drop()
++        room = _Room(blocks, device, logger)
++        with _lock:
++            _room = room
++        room.thread.start()
++        return True
++    except Exception as exc:  # noqa: BLE001 - only a head start
++        if logger is not None:
++            logger.debug("diffusion.card_room: skipped (%r)", exc)
++        return False
++
++
++def held_bytes() -> int:
++    """What is held for the running load: memory readings count it as free, as it is until the upload."""
++    room = _room
++    return 0 if room is None else len(room.blocks) * _BLOCK_BYTES
++
++
++def settle() -> None:
++    """Wait for the side threads that keep the card busy (this one, MIOpen's warm-up): before a timing that decides."""
++    room = _room
++    if room is not None and room.thread.ident is not None:
++        room.thread.join()
++    miopen = sys.modules.get(f"{__package__}.diffusion_rocm_miopen_db")
++    if miopen is not None:
++        miopen.join_conv_warmup()
++
++
++def hand_over() -> int:
++    """Stop, and leave what was taken to PyTorch's cache for the next allocations. Returns its bytes."""
++    global _room
++    with _lock:
++        room, _room = _room, None
++    if room is None:
++        return 0
++    room.stopped.set()
++    if room.thread.ident is not None:
++        room.thread.join()
++    held = len(room.blocks) * _BLOCK_BYTES
++    room.blocks.clear()
++    return held
++
++
++def drop() -> None:
++    """Give it back to the PC: the load failed, was stopped, or places its model in another way."""
++    if hand_over():
++        import torch
++        torch.cuda.empty_cache()
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 29f8cd6831b..06b8e5703b9 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -551,7 +551,7 @@ from . import diffusion_lora_files as lora_files
+ from .diffusion_lora import LORA_RELOAD_REMEDY, LoraReloadRequiredError, LoraSelectionError
+ from .diffusion_lora_memory import price_attached_loras
+ from . import diffusion_lora_quant_merge as lora_quant_merge
+-from . import page_read_ahead
++from . import card_room_ahead, page_read_ahead
+ from .diffusion_fast_load import _snapshot_dir as _load_snapshot_dir
+ from .diffusion_fast_load import (
+     start_load_prefetch,
+@@ -9096,6 +9096,12 @@ class DiffusionBackend:
+             gate_torch_stack_import("image load", logger)
+         except Exception as exc:  # noqa: BLE001 - a safety net, never a new failure
+             logger.debug("dynamo import gate skipped: %r", exc)
++        speed_mode = kwargs.get("speed_mode")
++        # Unset is Auto. Speed off by hand keeps MIOpen's own solver tables, so nothing opens Studio's before it.
++        if speed_mode is None or str(speed_mode).strip().lower() != SPEED_OFF:
++            from .diffusion_rocm_miopen_db import warm_ahead
++
++            warm_ahead(logger = logger)
+         # An image load: a CUTLASS race no earlier load stored runs after the first image (diffusion_int8_cutlass_defer)
+         defer_token = int8_defer.arm()
+         load_failed = False
+@@ -14381,6 +14387,17 @@ class DiffusionBackend:
+                                     )
+                                     else ()
+                                 )
++                                _te_files = (
++                                    te_precast_files(
++                                        fam,
++                                        fetch_base,
++                                        text_encoder_quant,
++                                        target,
++                                        cache_dir = hub_cache_dir(),
++                                    )
++                                    if _te_replaced
++                                    else ()
++                                )
+                                 self._load_prefetch = start_load_prefetch(
+                                     fam,
+                                     _base_local_dir or fetch_base,
+@@ -14400,17 +14417,10 @@ class DiffusionBackend:
+                                     cache_dir = hub_cache_dir(),
+                                     logger = logger,
+                                     variant = _fp16_variant,
+-                                )
+-                                _te_files = (
+-                                    te_precast_files(
+-                                        fam,
+-                                        fetch_base,
+-                                        text_encoder_quant,
+-                                        target,
+-                                        cache_dir = hub_cache_dir(),
+-                                    )
+-                                    if _te_replaced
+-                                    else ()
++                                    target = target,
++                                    resident_with = (
++                                        _te_files if plan.offload_policy == OFFLOAD_NONE else None
++                                    ),
+                                 )
+                                 page_read_ahead.note(_te_files)
+                                 self._load_te_prefetch = start_te_prefetch(
+@@ -14558,6 +14568,7 @@ class DiffusionBackend:
+                                             seed_source, next(iter(seeded.values()), None)
+                                         )
+                                     else:
++                                        card_room_ahead.drop()  # taken for the file that was not read
+                                         # The plan was priced on the seed landing, so re-plan at bf16 without it.
+                                         from utils.native_path_leases import redact_native_paths
+ 
+@@ -16745,6 +16756,8 @@ class DiffusionBackend:
+                     plan = _tp2_engage(pipe, plan, logger, loras = loras)
+                     # streamed text encoders pin after the load returns, before or during the first encode
+                     request_background_encoder_pins(pipe)
++                    if plan.offload_policy != OFFLOAD_NONE:
++                        card_room_ahead.drop()
+                     # TP placement is atomic: a placement that cannot keep the shards resident uninstalls TP and
+                     # places the unsplit denoiser with the plan it had before TP
+                     (effective_policy, effective_tiling), plan = _tp2_place(
+@@ -17150,6 +17163,7 @@ class DiffusionBackend:
+                 finally:
+                     self._stop_load_prefetch()
+                     self._stop_te_prefetch()
++                    card_room_ahead.drop()
+                     if pending_cache_write is not None:
+                         try:
+                             if state_committed:
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index d48e59321b3..aeb7c4f205e 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -14,7 +14,7 @@ import threading
+ import time
+ from typing import Any, Iterable, Iterator, Optional, Sequence
+ 
+-from . import page_read_ahead
++from . import card_room_ahead, page_read_ahead
+ 
+ PREFETCH_ENV = "UNSLOTH_DIFFUSION_PREFETCH"
+ # "0": every slice is read whole, its page-cache-resident chunks included.
+@@ -612,8 +612,13 @@ def start_load_prefetch(
+     cache_dir: Optional[str] = None,
+     logger: Any = None,
+     variant: Optional[str] = None,
++    target: Any = None,
++    resident_with: Optional[Iterable[str]] = None,
+ ) -> Optional[LoadPrefetch]:
+-    """Prefetch what a diffusers pipeline load of ``base`` will read. Never raises."""
++    """Prefetch what a diffusers pipeline load of ``base`` will read. Never raises.
++
++    ``resident_with``: the text encoder files read beside it when the whole model stays on the card (None: it does not);
++    the card's memory for a hosted denoiser and these files is then taken ahead (``card_room_ahead``)."""
+     if not prefetch_enabled():
+         return None
+     try:
+@@ -623,21 +628,27 @@ def start_load_prefetch(
+         seeded = False
+         if prequant_scheme:
+             from .diffusion_denoiser_prequant import denoiser_prequant_source
+-            source = denoiser_prequant_source(
+-                fam,
+-                prequant_scheme,
+-                base_repo = prequant_base_repo or base,
+-                path_override = prequant_path_override,
+-                # Only a cached file is prefetched, so its header is judged from the cache, never the Hub.
+-                local_files_only = True,
+-                cache_dir = cache_dir,
+-            )
+-            if source is not None:
+-                location = None
++            from .diffusion_prequant import _NATIVE_CONVROT_READ, cached_checkpoint_path
++            from .diffusion_rocm_hosted_int8 import rocm_convrot_source, rocm_native_read_scope
++
++            location = None
++            # A Radeon reads the hosted ConvRot file itself; outside its scope only the dense shards are found.
++            with rocm_native_read_scope(target, prequant_scheme):
++                source = denoiser_prequant_source(
++                    fam,
++                    prequant_scheme,
++                    base_repo = prequant_base_repo or base,
++                    path_override = prequant_path_override,
++                    # Only a cached file is prefetched, so its header is judged from the cache, never the Hub.
++                    local_files_only = True,
++                    cache_dir = cache_dir,
++                )
+                 if getattr(source, "kind", None) == "repo":
+-                    from .diffusion_prequant import cached_checkpoint_path
++                    if _NATIVE_CONVROT_READ.get():
++                        source = rocm_convrot_source(source) or source
+                     location = cached_checkpoint_path(source, cache_dir = cache_dir)
+-                else:
++            if source is not None:
++                if getattr(source, "kind", None) != "repo":
+                     location = getattr(source, "location", None)
+                 if location and os.path.isfile(str(location)):
+                     paths.append(str(location))
+@@ -660,6 +671,10 @@ def start_load_prefetch(
+         )
+         if native:
+             paths.append(native)
++        if seeded and native is None and resident_with is not None:
++            card_room_ahead.start(
++                [*paths, *resident_with], getattr(target, "torch_device", None), logger
++            )
+         return start_prefetch(paths, logger = logger)
+     except Exception as exc:  # noqa: BLE001 - a prefetch is only a hint
+         if logger is not None:
+@@ -972,7 +987,10 @@ def fast_upload(
+                             known.add(id(part))
+                             sources.append(part)
+                 total = sum(t.numel() * t.element_size() for t in sources)
+-                room, room_reason = (True, "") if not windows_igpu else _host_room_for(total)
++                ahead = card_room_ahead.hand_over()
++                room, room_reason = (
++                    (True, "") if not windows_igpu else _host_room_for(max(0, total - ahead))
++                )
+                 if not room:
+                     sources = []
+                     if logger is not None:
+@@ -994,6 +1012,8 @@ def fast_upload(
+                     finally:
+                         if reader is not None:
+                             reader.close()
++                    if ahead:
++                        torch.cuda.empty_cache()  # blocks no weight went into
+                     staged = {id(src): (src, dst) for src, dst in zip(sources, copies)}
+                     wrapped = {
+                         id(tensor): (tensor, names, ctx, inner)
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 7eb2a5cd71b..35c0eaa9e44 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -26,6 +26,7 @@ import threading
+ import weakref
+ from dataclasses import dataclass, field, replace
+ from typing import Any, Callable, Iterable, Iterator, Optional
++from . import card_room_ahead
+ from .host_pinning import consume_cuda_error, host_pinning_allowed
+ from .rocm_bf16 import is_rocm_torch
+ 
+@@ -1856,6 +1857,8 @@ def _cuda_memory_reading(
+                 kind = "unified_memory"  # e.g. Jetson / integrated SoC
+         except Exception:
+             pass
++        # Taken early for the load that asks: it fills it itself.
++        free = min(total, free + card_room_ahead.held_bytes())
+         free_mib, total_mib = int(free // (1024 * 1024)), int(total // (1024 * 1024))
+         # ROCm APUs over-report free (free == total on Windows HIP): never credit host memory.
+         if kind == "unified_memory" and not _torch_is_rocm(torch):
+diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
+index a2a81a004a4..9c200ba53e9 100644
+--- a/studio/backend/core/inference/diffusion_native_quant.py
++++ b/studio/backend/core/inference/diffusion_native_quant.py
+@@ -131,6 +131,9 @@ def _median_call_s(
+ ) -> float:
+     import time
+ 
++    from . import card_room_ahead
++
++    card_room_ahead.settle()
+     times = []
+     for _ in range(reps):
+         sync()
+diff --git a/studio/backend/core/inference/diffusion_race_timing.py b/studio/backend/core/inference/diffusion_race_timing.py
+index ad0d6126e5b..fcbded1fc8b 100644
+--- a/studio/backend/core/inference/diffusion_race_timing.py
++++ b/studio/backend/core/inference/diffusion_race_timing.py
+@@ -74,6 +74,9 @@ def time_arms(
+     """Best CUDA-event ms per callable over ``rounds`` rounds in alternating order (A B, B A, ...), once the card has
+     worked for ``burst_s`` without a break. ``stream``: the arms' stream (default: the current one). ``check`` runs
+     before every sample and may raise to give up the race."""
++    from . import card_room_ahead
++
++    card_room_ahead.settle()
+     import torch
+ 
+     card = _card()
+diff --git a/studio/backend/core/inference/diffusion_rocm_miopen_db.py b/studio/backend/core/inference/diffusion_rocm_miopen_db.py
+index ab0d4966059..ed6ac197360 100644
+--- a/studio/backend/core/inference/diffusion_rocm_miopen_db.py
++++ b/studio/backend/core/inference/diffusion_rocm_miopen_db.py
+@@ -328,7 +328,7 @@ def is_active() -> bool:
+ # MIOPEN_USER_DB_PATH on the process's first conv, so a warm-up before the db would lock it out for the process.
+ WARM_ENV = "UNSLOTH_DIFFUSION_ROCM_MIOPEN_WARM"
+ WARM_THREAD = "unsloth-miopen-warm"
+-_WARM: dict = {"started": False}
++_WARM: dict = {"started": False, "thread": None}
+ 
+ 
+ def _warm_conv(device: Any) -> None:
+@@ -340,6 +340,31 @@ def _warm_conv(device: Any) -> None:
+         torch.cuda.synchronize(device)
+ 
+ 
++def warm_ahead(device: Any = None, logger: Any = None) -> bool:
++    """The same warm-up before a load needs the card: when the Images page has done its imports, else as a load begins
++    its own.
++
++    HIP lets no other card work start while the libraries load: a warm-up beside the end of the load held the upload of
++    its weights back for up to 3 s (gfx1151). ``UNSLOTH_DIFFUSION_ROCM_MIOPEN_WARM=late`` keeps it there. Never raises."""
++    try:
++        if (
++            sys.platform != "win32"
++            or _WARM["started"]
++            or (os.environ.get("R22D_WARM") or "").strip().lower() == "late"
++        ):
++            return False
++        if not seed_process(device, logger):
++            return False
++        # Without it the conv takes MIOpen's Find path, which leaves the library to the first image.
++        from .diffusion_speed import _enable_miopen_immediate
++
++        if not _enable_miopen_immediate(logger):
++            return False
++        return start_conv_warmup(device, logger)
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def start_conv_warmup(device: Any = None, logger: Any = None) -> bool:
+     """Start the once-per-process background conv on Windows when Studio's MIOpen db is active. Never raises."""
+     try:
+@@ -374,7 +399,15 @@ def start_conv_warmup(device: Any = None, logger: Any = None) -> bool:
+                     time.perf_counter() - t0,
+                 )
+ 
+-        threading.Thread(target = _run, name = WARM_THREAD, daemon = True).start()
++        thread = threading.Thread(target = _run, name = WARM_THREAD, daemon = True)
++        thread.start()
++        _WARM["thread"] = thread
+         return True
+     except Exception:  # noqa: BLE001
+         return False
++
++
++def join_conv_warmup() -> None:
++    thread = _WARM.get("thread")
++    if thread is not None and thread is not threading.current_thread():
++        thread.join()
+diff --git a/studio/backend/core/inference/safetensors_pread.py b/studio/backend/core/inference/safetensors_pread.py
+index 4bbd174e39c..851642cb40b 100644
+--- a/studio/backend/core/inference/safetensors_pread.py
++++ b/studio/backend/core/inference/safetensors_pread.py
+@@ -132,6 +132,9 @@ def pressure_decision(
+     if memory is None:
+         return False, "host memory unreadable"
+     available, total = memory
++    from . import card_room_ahead
++
++    available += card_room_ahead.held_bytes()  # taken early for this very load
+     headroom = max(PRESSURE_FLOOR_BYTES, int(total * PRESSURE_FRACTION))
+     left = available - int(load_bytes)
+     numbers = f"available {available / GiB:.1f} GiB - load {load_bytes / GiB:.1f} GiB = {left / GiB:.1f} GiB"
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index f408f06b2b4..ad4451022ff 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -954,6 +954,10 @@ def _warm_media_page() -> None:
+             return
+         if not _media_load_started:
+             prewarm_diffusers_if_image_models_exist(warm_quantization = False)
++        if not _media_load_started:
++            from core.inference.diffusion_rocm_miopen_db import warm_ahead  # noqa: PLC0415
++
++            warm_ahead(logger = logger)  # Windows Radeon only; on its own thread
+     except Exception as exc:  # noqa: BLE001 -- the load imports the same modules and reports
+         logger.debug("media page warm skipped: %r", exc)
+ 
