@@ -1,0 +1,710 @@
+From bc2782ecfe9af0aca5a9d1ead3c0de656f7a57a1 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Wed, 23 Dec 2026 21:23:27 -0800
+Subject: [PATCH] Vision models and FastModel: small LoRA updates are no longer
+ rounded away
+
+---
+ tests/test_lora_first_peft_forward.py | 378 ++++++++++++++++++++++++++
+ tests/test_lora_fused_passes.py       |   4 +-
+ unsloth/kernels/fast_lora.py          | 175 +++++++++++-
+ unsloth/models/llama.py               |   9 +-
+ unsloth/models/vision.py              |   3 +
+ 5 files changed, 564 insertions(+), 5 deletions(-)
+ create mode 100644 tests/test_lora_first_peft_forward.py
+
+diff --git a/tests/test_lora_first_peft_forward.py b/tests/test_lora_first_peft_forward.py
+new file mode 100644
+index 00000000000..c72989514a5
+--- /dev/null
++++ b/tests/test_lora_first_peft_forward.py
+@@ -0,0 +1,378 @@
++# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#     http://www.apache.org/licenses/LICENSE-2.0
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""LoRA layers on PEFT's forward (vision models, FastModel) add the LoRA before the base output is rounded to bfloat16:
++a small LoRA keeps its effect in the output and in the input gradient."""
++
++from __future__ import annotations
++
++import copy
++import pickle
++
++import pytest
++import torch
++import unsloth  # noqa: F401
++
++peft = pytest.importorskip("peft")
++
++from unsloth.kernels import fast_lora as FL  # noqa: E402
++from unsloth_zoo import compiler  # noqa: E402
++
++IN, OUT, RANK = 256, 192, 8
++SMALL = 0.0002  # LoRA size over weight size
++
++
++@pytest.fixture(autouse = True)
++def _unsloth_peft_forwards(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
++    saved = [(cls, cls.__dict__.get("forward")) for cls, _, _ in compiler.get_lora_layer_modules()]
++    compiler.patch_lora_forwards({})
++    FL.LORA_FIRST_PEFT_STATS.clear()
++    yield
++    for cls, forward in saved:
++        if forward is not None:
++            cls.forward = forward
++
++
++class _Net(torch.nn.Module):
++    def __init__(self, bias = True):
++        super().__init__()
++        self.proj = torch.nn.Linear(IN, OUT, bias = bias)
++
++    def forward(self, x):
++        return self.proj(x)
++
++
++def _model(
++    size = SMALL,
++    dtype = torch.bfloat16,
++    bias = True,
++    enable = True,
++    **config,
++):
++    torch.manual_seed(0)
++    net = _Net(bias).to(dtype).requires_grad_(False)
++    config = {"r": RANK, "lora_alpha": RANK, "target_modules": ["proj"], **config}
++    model = peft.get_peft_model(net, peft.LoraConfig(**config))
++    layer = model.base_model.model.proj
++    a, b = layer.lora_A["default"].weight, layer.lora_B["default"].weight
++    with torch.no_grad():
++        b.normal_()
++        b.mul_(size * layer.base_layer.weight.float().norm() / (b @ a).norm())
++    if enable:
++        assert FL.enable_lora_first_peft_forward(model) == 1
++    return model, layer
++
++
++def _x(*shape, dtype = torch.bfloat16):
++    return torch.randn(*(shape or (8, 512)), IN, generator = torch.Generator().manual_seed(1)).to(
++        dtype
++    )
++
++
++def _run(
++    layer,
++    x,
++    autocast = False,
++    seed = 3,
++):
++    for p in layer.parameters():
++        p.grad = None
++    x = x.clone().requires_grad_(True)
++    torch.manual_seed(seed)
++    with torch.autocast("cpu", torch.bfloat16, enabled = autocast):
++        y = layer(x)
++    dy = torch.randn(y.shape, generator = torch.Generator().manual_seed(2))
++    y.backward(dy.to(y.dtype))
++    return (
++        y.detach(),
++        x.grad,
++        {n: p.grad for n, p in layer.named_parameters() if p.grad is not None},
++    )
++
++
++def _share(change, exact):
++    return float((change.double() * exact.double()).sum() / exact.double().square().sum())
++
++
++def _kept(layer, x, **kw):
++    """Shares of the exact LoRA term left in the output and in the input gradient."""
++    b = layer.lora_B["default"].weight
++    y1, g1, grads = _run(layer, x, **kw)
++    saved = b.detach().clone()
++    with torch.no_grad():
++        b.zero_()
++    y0, g0, _ = _run(layer, x, **kw)
++    with torch.no_grad():
++        b.copy_(saved)
++    a, b, s = layer.lora_A["default"].weight.double(), saved.double(), layer.scaling["default"]
++    dy = torch.randn(y1.shape, generator = torch.Generator().manual_seed(2)).to(y1.dtype).double()
++    out = _share(y1.double() - y0.double(), s * (x.double() @ a.T) @ b.T)
++    return out, _share(g1.double() - g0.double(), s * (dy @ b) @ a), grads, dy
++
++
++@pytest.mark.parametrize("base_bias", [False, True])
++@pytest.mark.parametrize("shape", [(4096,), (8, 512), (4, 8, 128)])
++def test_a_small_lora_keeps_its_effect(base_bias, shape):
++    _, layer = _model(bias = base_bias)
++    out, dx, grads, dy = _kept(layer, _x(*shape))
++    assert FL.LORA_FIRST_PEFT_STATS == {"fused": 2}
++    if base_bias:
++        # The base's own bias is one more rounding, after the sum.
++        assert out > 0.9
++    else:
++        assert out == pytest.approx(1, abs = 0.02)
++    assert dx == pytest.approx(1, abs = 0.02)
++    a, b = layer.lora_A["default"].weight.double(), layer.lora_B["default"].weight.double()
++    x, dy = _x(*shape).double().flatten(0, -2), dy.flatten(0, -2)
++    for name, exact in (("lora_A", (dy @ b).T @ x), ("lora_B", dy.T @ (x @ a.T))):
++        grad = grads[f"{name}.default.weight"].double()
++        assert float((grad - exact).norm() / exact.norm()) < 0.01
++
++
++def test_peft_order_drops_most_of_it():
++    """What the marked layer replaces, so the test above can fail."""
++    _, layer = _model(enable = False)
++    out, dx, _, _ = _kept(layer, _x())
++    assert out < 0.6 and dx < 0.6
++    assert not FL.LORA_FIRST_PEFT_STATS
++
++
++def test_float32_input_and_weight_under_autocast():
++    for dtype in (torch.bfloat16, torch.float32):
++        FL.LORA_FIRST_PEFT_STATS.clear()
++        _, layer = _model(dtype = dtype, bias = False)
++        x = _x(dtype = torch.float32)
++        y, gx, _ = _run(layer, x, autocast = True)
++        assert y.dtype is torch.bfloat16 and gx.dtype is torch.float32
++        # x itself is rounded to bfloat16 by autocast: compare against that x.
++        out, _, _, _ = _kept(layer, _x().float(), autocast = True)
++        assert out == pytest.approx(1, abs = 0.02)
++        assert set(FL.LORA_FIRST_PEFT_STATS) == {"fused"}
++
++
++@pytest.mark.parametrize("dropout,lora_bias", [(0.25, False), (0.0, True), (0.25, True)])
++def test_dropout_and_lora_bias(dropout, lora_bias):
++    _, layer = _model(bias = False, lora_dropout = dropout, lora_bias = lora_bias)
++    layer.train()
++    x = _x()
++    y1, g1, grads = _run(layer, x)
++    b = layer.lora_B["default"].weight
++    saved = b.detach().clone()
++    with torch.no_grad():
++        b.zero_()
++    y0, g0, _ = _run(layer, x)
++    with torch.no_grad():
++        b.copy_(saved)
++    assert FL.LORA_FIRST_PEFT_STATS == {"fused": 2}
++    a = layer.lora_A["default"].weight.double()
++    torch.manual_seed(3)
++    dropped = torch.nn.functional.dropout(x, dropout, True).double()
++    dy = torch.randn(y1.shape, generator = torch.Generator().manual_seed(2)).to(x.dtype).double()
++    exact = (dropped @ a.T) @ saved.double().T
++    assert _share(y1.double() - y0.double(), exact) == pytest.approx(1, abs = 0.03)
++    mask = (dropped != 0) / (1 - dropout) if dropout else 1.0
++    exact = (dy @ saved.double()) @ a * mask
++    assert _share(g1.double() - g0.double(), exact) == pytest.approx(1, abs = 0.03)
++    exact = (dy @ saved.double()).flatten(0, 1).T @ dropped.flatten(0, 1)
++    grad = grads["lora_A.default.weight"].double()
++    assert float((grad - exact).norm() / exact.norm()) < 0.01
++    if lora_bias:
++        assert torch.allclose(grads["lora_B.default.bias"].double(), dy.sum((0, 1)), rtol = 0.02)
++
++
++def _hook(module):
++    module.register_forward_hook(lambda *_: None)
++
++
++def _pre_hook(module):
++    module.register_forward_pre_hook(lambda *_: None)
++
++
++def _replaced_forward(module):
++    forward = module.forward
++    module.forward = lambda x: forward(x)
++
++
++def _accelerate_hook(module):
++    # Offload for the base only: the compiled PEFT forward reads lora_A / lora_B without calling them.
++    hooks = pytest.importorskip("accelerate.hooks")
++    offload = module.weight.shape == (OUT, IN) if hasattr(module, "weight") else False
++    hooks.add_hook_to_module(
++        module, hooks.AlignDevicesHook(execution_device = "cpu", offload = offload)
++    )
++
++
++@pytest.mark.parametrize("which", ["base_layer", "lora_A", "lora_B", "lora_dropout"])
++@pytest.mark.parametrize("install", [_hook, _pre_hook, _replaced_forward, _accelerate_hook])
++def test_hooks_and_replaced_forwards_keep_peft(which, install):
++    results = []
++    for enable in (False, True):
++        _, layer = _model(enable = enable)
++        target = getattr(layer, which)
++        install(target if which == "base_layer" else target["default"])
++        FL.LORA_FIRST_PEFT_STATS.clear()
++        x = _x()
++        results.append(layer(x).detach())
++    assert torch.equal(*results)
++    assert "fused" not in FL.LORA_FIRST_PEFT_STATS and sum(FL.LORA_FIRST_PEFT_STATS.values()) == 1
++
++
++def _second_adapter(model, layer):
++    model.add_adapter("other", peft.LoraConfig(r = 4, target_modules = ["proj"]))
++    model.base_model.set_adapter(["default", "other"])
++
++
++CASES = {
++    "disabled": (lambda model, layer: model.base_model.disable_adapter_layers(), {}),
++    "merged": (lambda model, layer: layer.merge(), {}),
++    "two adapters": (_second_adapter, {}),
++    "dora": (lambda model, layer: None, {"use_dora": True}),
++    "trainable base": (lambda model, layer: layer.base_layer.weight.requires_grad_(True), {}),
++    "global hook": (lambda model, layer: None, {}),
++}
++
++
++@pytest.mark.parametrize("case", CASES)
++def test_everything_else_keeps_peft_bit_for_bit(case):
++    change, config = CASES[case]
++    results = []
++    for enable in (False, True):
++        model, layer = _model(size = 0.05, enable = enable, **config)
++        change(model, layer)
++        FL.LORA_FIRST_PEFT_STATS.clear()
++        handle = None
++        if case == "global hook":
++            handle = torch.nn.modules.module.register_module_forward_hook(lambda *_: None)
++        try:
++            results.append(layer(_x()).detach())
++        finally:
++            if handle is not None:
++                handle.remove()
++    assert torch.equal(*results)
++    assert "fused" not in FL.LORA_FIRST_PEFT_STATS and FL.LORA_FIRST_PEFT_STATS
++
++
++def test_other_dtypes_arguments_and_one_token_keep_peft():
++    _, layer = _model(dtype = torch.float32)
++    layer(_x(dtype = torch.float32))
++    _, layer = _model()
++    layer(_x(), adapter_names = ["default", "default"])
++    with torch.no_grad():
++        layer(_x(1, 1))
++    assert "fused" not in FL.LORA_FIRST_PEFT_STATS
++    layer(_x(1, 1))
++    assert FL.LORA_FIRST_PEFT_STATS["fused"] == 1
++
++
++def test_the_vllm_rounding_scope_keeps_peft():
++    from unsloth.kernels.utils import vllm_lora_rounding
++
++    _, layer = _model()
++    with vllm_lora_rounding():
++        layer(_x())
++    assert dict(FL.LORA_FIRST_PEFT_STATS) == {"weight format": 1}
++
++
++def test_switch_and_fsdp_mark_nothing(monkeypatch):
++    model, layer = _model()
++    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
++    assert FL.enable_lora_first_peft_forward(model) == 0
++    assert "_unsloth_fused_lora_forward" not in layer.base_layer.__dict__
++    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT")
++    monkeypatch.setenv("ACCELERATE_USE_FSDP", "true")
++    assert FL.enable_lora_first_peft_forward(model) == 0
++
++
++def test_an_fp8_base_keeps_its_own_forward():
++    model, layer = _model(enable = False)
++    layer.base_layer.__dict__.update(_unsloth_fp8_lora = object(), _unsloth_fused_lora_forward = "own")
++    assert FL.enable_lora_first_peft_forward(model) == 0
++    assert layer.base_layer.__dict__["_unsloth_fused_lora_forward"] == "own"
++
++
++def test_the_output_can_be_changed_in_place():
++    _, layer = _model(size = 0.05, bias = False)
++    for shape in ((64,), (2, 32), (2, 4, 8)):
++        y = layer(_x(*shape))
++        y += 1
++        y.sum().backward()
++    assert FL.LORA_FIRST_PEFT_STATS == {"fused": 3}
++
++
++@pytest.mark.parametrize("reentrant", [False, True])
++def test_checkpointing_with_dropout(reentrant):
++    from torch.utils.checkpoint import checkpoint
++
++    _, layer = _model(size = 0.05, lora_dropout = 0.25)
++    layer.train()
++    plain = _run(layer, _x())
++    forward = layer.forward
++    for p in layer.parameters():
++        p.grad = None
++    x = _x().requires_grad_(True)
++    torch.manual_seed(3)
++    y = checkpoint(forward, x, use_reentrant = reentrant)
++    y.backward(torch.randn(y.shape, generator = torch.Generator().manual_seed(2)).to(y.dtype))
++    assert torch.equal(y, plain[0]) and torch.equal(x.grad, plain[1])
++    assert torch.equal(layer.lora_A["default"].weight.grad, plain[2]["lora_A.default.weight"])
++
++
++def test_a_layer_called_twice_keeps_both_gradients():
++    """Tied modules: the op keeps nothing on the module."""
++    _, layer = _model(size = 0.05, bias = False)
++    x1, x2 = _x(), _x() * 2
++    parts = [_run(layer, x)[2]["lora_A.default.weight"] for x in (x1, x2)]
++    for p in layer.parameters():
++        p.grad = None
++    ys = [layer(x) for x in (x1, x2)]
++    for y in ys:
++        y.backward(torch.randn(y.shape, generator = torch.Generator().manual_seed(2)).to(y.dtype))
++    assert torch.allclose(
++        layer.lora_A["default"].weight.grad, parts[0] + parts[1], rtol = 1e-2, atol = 1e-4
++    )
++
++
++@pytest.mark.parametrize("config", [{}, {"lora_dropout": 0.25}, {"lora_bias": True}])
++def test_compiled(config):
++    _, layer = _model(size = 0.05, **config)
++    layer.train()
++    eager = _run(layer, _x())
++    compiled = _run_compiled(layer)
++    # Before torch 2.11 the compiled layer runs PEFT's order, as without the mark.
++    assert torch.allclose(compiled[0], eager[0], rtol = 0.05, atol = 0.05)
++    if config.get("lora_dropout"):
++        return  # a compiled dropout draws another mask on the CPU
++    assert float((compiled[1] - eager[1]).norm() / eager[1].norm()) < 0.02
++    for name, grad in eager[2].items():
++        assert float((compiled[2][name] - grad).norm() / grad.norm()) < 0.02
++
++
++def _run_compiled(layer):
++    for p in layer.parameters():
++        p.grad = None
++    x = _x().requires_grad_(True)
++    torch.manual_seed(3)
++    y = torch.compile(layer, backend = "aot_eager")(x)
++    y.backward(torch.randn(y.shape, generator = torch.Generator().manual_seed(2)).to(y.dtype))
++    grads = {n: p.grad for n, p in layer.named_parameters() if p.grad is not None}
++    return y.detach(), x.grad, grads
++
++
++def test_merge_copy_and_state_dict_are_as_before():
++    marked, plain = _model(size = 0.05)[0], _model(size = 0.05, enable = False)[0]
++    assert list(marked.state_dict()) == list(plain.state_dict())
++    copied = copy.deepcopy(marked)
++    assert torch.equal(copied(_x()), marked(_x()))
++    pickle.dumps(marked.base_model.model.proj.base_layer)
++    merged = [m.merge_and_unload().state_dict() for m in (marked, plain)]
++    assert all(torch.equal(merged[0][k], merged[1][k]) for k in merged[1])
+diff --git a/tests/test_lora_fused_passes.py b/tests/test_lora_fused_passes.py
+index 0a94d7cc63b..230d1f4062e 100644
+--- a/tests/test_lora_fused_passes.py
++++ b/tests/test_lora_fused_passes.py
+@@ -213,7 +213,7 @@ def _drop_lora_bias(block, keep):
+ @pytest.mark.parametrize("path", ["qkv", "o", "mlp"])
+ @pytest.mark.parametrize("config", ["plain", "dropout", "lora_bias", "down_bias"])
+ def test_exclusions_keep_the_base_then_lora_order(device, dtype, path, config, monkeypatch):
+-    # Every configuration the fused order excludes (fp16 at all, dropout, lora_bias anywhere in the
++    # Every configuration the fused order excludes (fp16 at all, dropout, lora_bias anywhere in a QKV or MLP
+     # module) gives the kill switch's outputs and gradients bit for bit, forward and backward.
+     if device == "cpu" and path == "mlp":
+         pytest.skip("the SwiGLU kernels are Triton")
+@@ -221,6 +221,8 @@ def test_exclusions_keep_the_base_then_lora_order(device, dtype, path, config, m
+         pytest.skip("a down-only bias is an MLP case")
+     if config == "plain" and dtype is not torch.float16:
+         pytest.skip("plain bf16 / fp32 take the fused order")
++    if path == "o" and dtype is not torch.float16:
++        pytest.skip("one projection takes the fused order with dropout and lora_bias too")
+     _skip_without_native_bf16(device, dtype)
+     kwargs = {"dropout": 0.1} if config == "dropout" else {}
+     kwargs["lora_bias"] = config in ("lora_bias", "down_bias")
+diff --git a/unsloth/kernels/fast_lora.py b/unsloth/kernels/fast_lora.py
+index d0ee023b178..f5f89f32470 100644
+--- a/unsloth/kernels/fast_lora.py
++++ b/unsloth/kernels/fast_lora.py
+@@ -20,7 +20,11 @@ from .utils import (
+     _has_active_dora_adapter,
+     _has_active_lora_bias,
+     _has_multiple_active_adapters,
++    _is_packed_state,
++    _functorch_active,
++    _forward_ad_active,
+     addmm_,
++    bnb as _bnb,
+     fast_dequantize,
+     _base_quant_state,
+     get_lora_parameters,
+@@ -363,6 +367,24 @@ def _dropout_replay(
+     return torch.ops.aten.native_dropout_backward(T, mask, S / (1.0 - p))
+ 
+ 
++def _lora_first_ext(X, X_lora, W, W_quant, A, B, S, bias):
++    # LoRA_W with dropout or a lora_B bias, LoRA term first: one rounding of base + LoRA, as without them.
++    dtype = X.dtype
++    XA = torch.matmul(X_lora.reshape(-1, X_lora.shape[-1]), A.to(dtype).t())
++    if bias is None:
++        return matmul_lora(
++            X, W, W_quant, A, B, S, use_global_buffer = False, XA = XA, fused_checked = dtype
++        )
++    # PEFT's order for the bias: (lora_B(x) + bias) * scaling. No add(alpha = S), see _matmul_lora_ext.
++    out = torch.addmm(bias.to(dtype), XA, B.to(dtype).t()).mul_(S)
++    if W_quant is not None:
++        W = _dq.dequantize(W, W_quant, use_global_buffer = False, dtype = dtype, rows = XA.shape[0])
++    X2d = X.reshape(-1, X.shape[-1])
++    # Traced: functional, as in matmul_lora. It follows an autocast, the in-place one keeps X's dtype.
++    out = torch.addmm(out, X2d, W.t()).to(dtype) if _is_compiling() else out.addmm_(X2d, W.t())
++    return out if X.dim() == 2 else out.view(*X.shape[:-1], out.shape[-1])
++
++
+ def _matmul_lora_ext(X, X_lora, W, W_quant, A, B, S, bias):
+     # matmul_lora: LoRA branch reads X_lora and lora_B's bias; no global dequant scratch.
+     if A is None or (X_lora is X and bias is None):
+@@ -2263,7 +2285,16 @@ class LoRA_W(torch.autograd.Function):
+             mask = None
+         else:
+             Xd, mask = _dropout_forward(X, dropout_p or 0.0)
+-            XW = _matmul_lora_ext(X, Xd, W, W_quant, A, B, S, bias)
++            # A lora_B bias on a packed (fp8 / int8) base keeps the base-then-LoRA order.
++            fused = (
++                _lora_traced_ok(A, B, X = X)
++                and (bias is None or not _is_packed_state(W_quant))
++                and not (_functorch_active() or _forward_ad_active())
++                and _lora_fused_ok(W, W_quant, dtype)
++            )
++            fused_w = fused
++            ext = _lora_first_ext if fused else _matmul_lora_ext
++            XW = ext(X, Xd, W, W_quant, A, B, S, bias)
+             del Xd
+         ctx.custom_saved_tensors = (
+             W,
+@@ -2306,10 +2337,12 @@ class LoRA_W(torch.autograd.Function):
+             _fused_reused(ctx, dY.dtype) or _lora_fused_ok(W, W_quant, dY.dtype)
+         ):
+             # dX starts as the rank-r term; the base GEMM accumulates onto it in its epilogue.
+-            if _has_dgrad_lora(W_quant):
++            if mask is None and _has_dgrad_lora(W_quant):
+                 dX = _dgrad_lora_first((y_dB, A.t()), W_quant, W, dY, S, None)
+             else:
+-                if _is_compiling():
++                if mask is not None:
++                    dX = _dropout_replay(y_dB @ A.t(), mask, ctx.dropout_p, S)
++                elif _is_compiling():
+                     dX = torch.addmm(y_dB.new_zeros(1), y_dB, A.t(), beta = 0, alpha = S)
+                 else:
+                     dX = y_dB.new_empty((y_dB.shape[0], A.shape[0])).addmm_(
+@@ -2411,6 +2444,142 @@ def frozen_base_lora_forward(proj, x, args, kwargs):
+     return out if x.dim() == 3 else out.reshape(*shape[:-1], out.shape[-1])
+ 
+ 
++# fused: calls that ran LoRA_W; every other key counts calls left to PEFT's forward, by reason.
++LORA_FIRST_PEFT_STATS = collections.Counter()
++_HOOK_DICTS = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
++_has_global_module_hook = torch.nn.modules.module._has_any_global_hook
++
++
++def _only_forward_runs(module):
++    # LoRA_W reads the weights and calls no submodule: a hook or a replaced forward (accelerate offload, a clipping
++    # layer, a user's probe) would be skipped.
++    state = module.__dict__
++    if "forward" in state or "_hf_hook" in state:
++        return False
++    for name in _HOOK_DICTS:
++        if state.get(name):
++            return False
++    return True
++
++
++def _is_bnb_4bit(base):
++    # _bnb is None where bitsandbytes has no kernels for this device: our 4-bit decode cannot run.
++    return _bnb is not None and type(base) is _bnb.nn.Linear4bit
++
++
++def _lora_first_declined(proj, x, args, kwargs):
++    """Why this call needs PEFT's forward, or None."""
++    if args or kwargs:
++        return "call arguments"
++    if _is_compiling():
++        if not TRACE_LORA_FUNCTIONS:
++            return "compiling before torch 2.11"
++    elif _functorch_active() or _forward_ad_active():
++        return "function transforms"
++    if not torch.is_grad_enabled() and x.shape[-2:-1] == (1,):
++        return "one token"  # generation: the 4-bit base has its own one-token kernel
++    if _has_multiple_active_adapters(proj) or _has_active_dora_adapter(proj):
++        return "several adapters or DoRA"
++    adapter = _active_lora_adapter(proj)
++    if adapter is None:
++        return "no active adapter"
++    base = proj.base_layer
++    if type(base) is not torch.nn.Linear and not _is_bnb_4bit(base):
++        return "base layer class"
++    lora_A, lora_B = proj.lora_A[adapter], proj.lora_B[adapter]
++    if type(lora_A) is not torch.nn.Linear or type(lora_B) is not torch.nn.Linear:
++        return "LoRA layer class"
++    if proj.__dict__.get("_unsloth_tp_local") is not None:
++        return "tensor parallel"
++    if _has_global_module_hook():
++        return "hooks"
++    for module in (base, lora_A, lora_B, proj.lora_dropout[adapter]):
++        if not _only_forward_runs(module):
++            return "hooks"
++    device = x.device
++    for weight in (base.weight, lora_A.weight, lora_B.weight):
++        if weight.device != device:
++            return "devices"
++    return None
++
++
++def lora_first_peft_forward(proj, x, args, kwargs):
++    """PEFT Linear / Linear4bit forward as one LoRA_W op: base + LoRA is rounded to bf16 once, not the base alone
++    and then the sum, which drops LoRA updates under half a bf16 step (and the same in the input gradient).
++    unsloth_zoo's compiled PEFT forward calls it first; None means PEFT's forward runs."""
++    reason = _lora_first_declined(proj, x, args, kwargs)
++    if reason is not None:
++        return _lora_first_skip(reason)
++    base = proj.base_layer
++    in_dtype = x.dtype
++    dense = type(base) is torch.nn.Linear
++    device_type = "cuda" if x.is_cuda else x.device.type
++    if torch.is_autocast_enabled(device_type):
++        dtype = torch.get_autocast_dtype(device_type)
++    else:
++        # A 4-bit base computes in x's dtype and returns it: a float32 x already adds the LoRA in float32.
++        dtype = base.weight.dtype if dense else in_dtype
++    if dtype is not torch.bfloat16 or not in_dtype.is_floating_point:
++        return _lora_first_skip("not bfloat16")
++    X = x if in_dtype is dtype else x.to(dtype)
++    extras = _lora_dropout_and_bias((proj,), X)
++    if extras is None:
++        return _lora_first_skip("dropout, variant or trainable base")
++    dropout_p, (bias,) = extras
++    W, W_quant, A, B, S = get_lora_parameters(proj)
++    if dense and W.dtype is torch.float32:
++        W = W.to(dtype)
++    if not _lora_traced_ok(A, B, X = X) or not _lora_fused_ok(W, W_quant, dtype):
++        return _lora_first_skip("weight format")
++    if not _is_compiling():
++        LORA_FIRST_PEFT_STATS["fused"] += 1
++    # Rows only: a view made inside LoRA_W (its 3-D output) could not be changed in place by the model afterwards.
++    shape = X.shape
++    X = X.reshape(-1, shape[-1])
++    if dropout_p is None and bias is None:
++        out = _apply(LoRA_W, X, W, W_quant, A, B, S)
++    else:
++        out = _apply(LoRA_W, X, W, W_quant, A, B, S, dropout_p and dropout_p[0], bias)
++    if len(shape) != 2:
++        out = out.view(*shape[:-1], out.shape[-1])
++    base_bias = base.bias
++    if base_bias is not None:
++        out = out + base_bias.to(dtype)
++    # A 4-bit base returns x's dtype, a dense one the dtype it computed in.
++    return out if dense or in_dtype is dtype else out.to(in_dtype)
++
++
++def _lora_first_skip(reason):
++    if not _is_compiling():
++        LORA_FIRST_PEFT_STATS[reason] += 1
++    return None
++
++
++def enable_lora_first_peft_forward(model):
++    """Mark the frozen bases of PEFT Linear / Linear4bit layers so that they run lora_first_peft_forward. Block swapped
++    layers, FSDP launches and bases on the fp8 / int8 GEMMs keep their own. UNSLOTH_LORA_FIRST_PEFT=0 marks nothing."""
++    from ..models.float8_training import _block_swapped_modules
++    from ..models.loader_utils import fsdp_will_wrap
++
++    enabled = os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0" and not fsdp_will_wrap()
++    swapped = _block_swapped_modules(model) if enabled else ()
++    marked = 0
++    for module in model.modules():
++        base = module._modules.get("base_layer")
++        if base is None or "lora_A" not in module._modules or "_unsloth_fp8_lora" in base.__dict__:
++            continue
++        if (
++            enabled
++            and id(base) not in swapped
++            and (type(base) is torch.nn.Linear or _is_bnb_4bit(base))
++        ):
++            base.__dict__["_unsloth_fused_lora_forward"] = lora_first_peft_forward
++            marked += 1
++        else:
++            base.__dict__.pop("_unsloth_fused_lora_forward", None)
++    return marked
++
++
+ IDENTITY_DROPOUT = torch.nn.Identity
+ 
+ 
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index 75d43361de3..dc759137f29 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -201,7 +201,11 @@ from ..kernels.fused_add_rms_layernorm import (
+     fast_add_rms_layernorm_inference_ok,
+ )
+ from ..kernels import fast_lora as _fast_lora
+-from ..kernels.fast_lora import arm_mlp_output_unread, disarm_mlp_output_unread
++from ..kernels.fast_lora import (
++    arm_mlp_output_unread,
++    disarm_mlp_output_unread,
++    enable_lora_first_peft_forward,
++)
+ from . import _decode_graphs
+ from ._lora_fold_generate import lora_fold_generate as _lora_fold_generate
+ from ..kernels.bnb_override import install_bnb_nf4_override as _install_bnb_nf4_override
+@@ -6178,6 +6182,7 @@ class FastLlamaModel:
+             use_gradient_checkpointing = use_gradient_checkpointing,
+         )
+         enable_fp8_lora(model)
++        enable_lora_first_peft_forward(model)
+         skip_checkpointing(model, checkpoint_skip_layers)
+ 
+         if ensure_weight_tying:
+@@ -6530,6 +6535,7 @@ class FastLlamaModel:
+             m = m.model
+         if not _defer_fp8_lora:
+             enable_fp8_lora(model)
++            enable_lora_first_peft_forward(model)
+         _unsloth_install_pretrain_detector(model)
+         install_frozen_prefix_skip(model)
+         _legacy_block_compile(model)
+@@ -6622,6 +6628,7 @@ class FastLlamaModel:
+         _for_training(m)
+         apply_training_mode()
+         enable_fp8_lora(model)
++        enable_lora_first_peft_forward(model)
+         # Since transformers 4.53, this must be turned on explicitly.
+         for module in checkpointing:
+             set_module_gradient_checkpointing(module, use_gradient_checkpointing)
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index bcec6f86ca8..0934ebdcd77 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -218,6 +218,7 @@ from ..kernels import (
+     post_patch_loss_function,
+ )
+ from ..kernels.bnb_override import install_bnb_nf4_override as _install_bnb_nf4_override
++from ..kernels.fast_lora import enable_lora_first_peft_forward
+ from ..kernels.rope_embedding import register_split_model
+ from ._cache_kwarg import get_cache_kwarg
+ from ..utils.per_layer_config import kv_heads_and_head_dim
+@@ -7713,6 +7714,7 @@ class FastBaseModel:
+             m.for_inference = functools.partial(FastBaseModel.for_inference, m)
+             m = m.model
+         enable_fp8_lora(model)
++        enable_lora_first_peft_forward(model)
+         # Detect a stray pre-train forward so train() can drop the torch.compile graph cache it would otherwise poison (see prepare_for_training_mode).
+         _unsloth_install_pretrain_detector(model)
+         install_frozen_prefix_skip(model)
+@@ -7974,6 +7976,7 @@ class FastBaseModel:
+         _for_training(m)
+         apply_training_mode()
+         enable_fp8_lora(model)
++        enable_lora_first_peft_forward(model)
+         # Since transformers 4.53, this must be turned on explicitly.
+         for module in checkpointing:
+             set_module_gradient_checkpointing(module, use_gradient_checkpointing)
+-- 
+2.98.0
+
