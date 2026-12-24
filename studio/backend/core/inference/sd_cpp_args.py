@@ -871,6 +871,8 @@ GRAPH_CUT_AUTO_FLAGS: tuple[str, ...] = GRAPH_CUT_VRAM_FLAGS + GRAPH_CUT_STREAM_
 # launch; 2 GiB reserve covers the child's CUDA context and cuBLAS; other negatives pass through.
 GRAPH_CUT_BUDGET_RESERVE_BYTES = 2 << 30
 GRAPH_CUT_MIN_BUDGET_BYTES = 1 << 30
+# What an image render holds beyond --max-vram (CUDA context, cuBLAS): 300-530 MiB on an RTX 3090.
+LOWERED_BUDGET_OVERHEAD_BYTES = 768 << 20
 GRAPH_CUT_RETRY_SCALE = 0.75
 GRAPH_CUT_EXPLICIT_BUDGET_ENV = "UNSLOTH_SD_CPP_EXPLICIT_VRAM_BUDGET"
 
@@ -901,6 +903,16 @@ def graph_cut_budget_gib(
     if budget < GRAPH_CUT_MIN_BUDGET_BYTES:
         return None
     return int(budget / float(1 << 30) * 100) / 100.0
+
+
+def lowered_vram_budget_gib(free_bytes: int, total_bytes: int, fraction: float) -> float:
+    """``--max-vram`` GiB that leaves a lowered VRAM Budget's share of the card free, and never less than an auto cap
+    does. A budget with too little left gets the 1 GiB minimum, never no cap."""
+    reserve = int(total_bytes * (1.0 - fraction)) + LOWERED_BUDGET_OVERHEAD_BYTES
+    budget = graph_cut_budget_gib(
+        free_bytes, reserve_bytes = max(reserve, GRAPH_CUT_BUDGET_RESERVE_BYTES)
+    )
+    return GRAPH_CUT_MIN_BUDGET_BYTES / float(1 << 30) if budget is None else budget
 
 
 def _format_gib(value: float) -> str:
@@ -1054,16 +1066,19 @@ def is_vram_refusal_text(text: Optional[str]) -> bool:
 
 
 def image_vram_retry_budget(
-    planned_free_mib: Optional[Mapping[str, int]], render_devices: Iterable[str] = ()
+    planned_free_mib: Optional[Mapping[str, int]],
+    render_devices: Iterable[str] = (),
+    cap_gib: Optional[float] = None,
 ) -> Optional[str]:
     """``--max-vram`` for the image retry: half of each planned card's free VRAM (``CUDA0=..,CUDA1=..`` for several),
-    skipping cards under the floor. None if none qualifies or a ``render_devices`` card does not."""
+    never above ``cap_gib``, skipping cards under the floor. None if none qualifies or a ``render_devices`` card does
+    not."""
     planned = dict(planned_free_mib or {})
     budgets: dict[str, float] = {}
     for name, mib in planned.items():
         gib = graph_cut_budget_gib(int(mib) << 20, reserve_bytes = 0, scale = IMAGE_VRAM_RETRY_SCALE)
         if gib is not None:
-            budgets[name] = gib
+            budgets[name] = gib if cap_gib is None else min(gib, cap_gib)
     if not budgets:
         return None
     known = {name.lower() for name in budgets}
