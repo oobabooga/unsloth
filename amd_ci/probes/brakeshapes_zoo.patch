@@ -1,0 +1,1022 @@
+diff --git a/tests/test_bnb_expert_stack_merge_keeps_lora.py b/tests/test_bnb_expert_stack_merge_keeps_lora.py
+new file mode 100644
+index 000000000..420088abc
+--- /dev/null
++++ b/tests/test_bnb_expert_stack_merge_keeps_lora.py
+@@ -0,0 +1,77 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""merge_and_unload into a 4-bit expert stack keeps a LoRA smaller than half a 4-bit step."""
++
++import pytest
++import torch
++import torch.nn as nn
++
++bnb = pytest.importorskip("bitsandbytes")
++peft = pytest.importorskip("peft")
++
++from unsloth_zoo.temporary_patches import moe_utils_bnb4bit as M  # noqa: E402
++
++SHAPE = (4, 96, 64)
++
++
++class _Experts(nn.Module):
++    def __init__(self, stack):
++        super().__init__()
++        self.gate_up_proj = stack
++
++
++class _Moe(nn.Module):
++    def __init__(self, stack):
++        super().__init__()
++        self.experts = _Experts(stack)
++
++
++def _dense(param):
++    return M._dequantize_bnb4bit_expert_weights(param, torch.float32).float()
++
++
++@pytest.mark.parametrize("mode", ["auto", "nearest"])
++def test_merge_and_unload_keeps_a_small_expert_lora(monkeypatch, mode):
++    lora_merge = pytest.importorskip("unsloth.models.lora_merge")
++    if not hasattr(lora_merge, "merge_nf4_stack"):
++        pytest.skip("this unsloth quantizes merged expert stacks again")
++    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
++    M.patch_peft_param_wrapper_4bit_expert_shape()
++    M.patch_peft_param_wrapper_merge_4bit()
++    device = "cuda" if torch.cuda.is_available() else "cpu"
++    torch.manual_seed(0)
++    stack = M._make_expert_params4bit(
++        (torch.randn(SHAPE) * 0.02).to(device), requires_grad = False, quant_type = "nf4"
++    )
++    if getattr(stack, "quant_state", None) is None:
++        stack = stack._quantize(device)
++    stack._original_shape = torch.Size(SHAPE)
++    try:
++        config = peft.LoraConfig(r = 4, target_modules = [], target_parameters = ["experts.gate_up_proj"])
++        model = peft.get_peft_model(_Moe(stack), config)
++    except (TypeError, ValueError) as error:
++        pytest.skip(f"this PEFT has no LoRA for parameters: {error}")
++    layer = next(m for m in model.modules() if getattr(m, "parameter_name", None) == "gate_up_proj")
++    base = _dense(stack)
++    with torch.no_grad():
++        layer.lora_B["default"].weight.normal_()
++        layer.lora_B["default"].weight *= 0.01 * base.norm() / layer.get_delta_weight("default").norm()
++    delta = layer.get_delta_weight("default").detach().float()
++    merged = _dense(model.merge_and_unload().experts.gate_up_proj)
++    share = float(((merged - base) * delta).sum() / delta.square().sum())
++    assert merged.shape == SHAPE
++    assert share < 0.5 if mode == "nearest" else 0.85 < share < 1.15
+diff --git a/tests/test_cpu_4bit_expert_stacks.py b/tests/test_cpu_4bit_expert_stacks.py
+index ff4176902..8513cf2fa 100644
+--- a/tests/test_cpu_4bit_expert_stacks.py
++++ b/tests/test_cpu_4bit_expert_stacks.py
+@@ -202,12 +202,12 @@ def _expert_bytes(model):
+                if ".experts." in n and ".lora_" not in n and p.dim() == 2)
+ 
+ 
+-def _randomize(model):
++def _randomize(model, std = 0.02):
+     torch.manual_seed(1)
+     with torch.no_grad():
+         for name, p in model.named_parameters():
+             if ".lora_" in name:
+-                p.normal_(std = 0.02)
++                p.normal_(std = std)
+ 
+ 
+ @_plain
+@@ -306,6 +306,19 @@ def test_training_lowers_the_loss_and_the_adapter_reloads(checkpoint, tmp_path):
+     assert torch.allclose(base, _logits(_load(packed)), atol = 1e-5) and not torch.allclose(base, want, atol = 1e-3)
+ 
+ 
++@_plain
++def test_a_16bit_model_reloads_its_expert_adapter(tmp_path):
++    from peft import PeftModel
++    _, dense = _write("per_expert", tmp_path)
++    model = _peft(_load(dense, load_in_4bit = False), target_modules = ["gate_proj", "up_proj", "down_proj"])
++    _randomize(model, std = 0.2)
++    want = _logits(model)
++    model.save_pretrained(str(tmp_path / "adapter"))
++    base = _load(dense, load_in_4bit = False)
++    assert not torch.allclose(_logits(base), want, atol = 1e-3)
++    assert torch.allclose(_logits(PeftModel.from_pretrained(base, str(tmp_path / "adapter"))), want, atol = 1e-5)
++
++
+ @_plain
+ def test_decodes_straight_to_the_dtype_of_the_model(checkpoint, monkeypatch):
+     """The checkpoints here decode to float32, as an older one might; the cast after every decode takes about 20 times as long as the decode."""
+diff --git a/tests/test_cpu_lora_layer_targets.py b/tests/test_cpu_lora_layer_targets.py
+index cb26e6349..d9f09d91a 100644
+--- a/tests/test_cpu_lora_layer_targets.py
++++ b/tests/test_cpu_lora_layer_targets.py
+@@ -95,3 +95,27 @@ def test_layers_to_transform_wins_over_finetune_last_n_layers():
+     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = "all-linear", layers_to_transform = [0],
+                                              finetune_last_n_layers = 1, use_gradient_checkpointing = False)
+     assert _lora_modules(peft_model) == _layer(0, ATTENTION | MLP)
++
++
++def _with_numbered_experts(model):
++    import torch
++    for layer in model.model.layers:
++        layer.mlp.experts = torch.nn.ModuleList(
++            torch.nn.ModuleDict({"up_proj": torch.nn.Linear(32, 32)}) for _ in range(3))
++    return model
++
++
++@pytest.mark.parametrize("request_, layers", [
++    ({"layers_to_transform": [1]}, [1]),
++    ({"layers_to_transform": 0}, [0]),
++    ({"layers_to_transform": []}, [0, 1, 2]),
++    ({"finetune_last_n_layers": 2}, [1, 2]),
++])
++def test_layer_filter_is_not_read_as_the_expert_index(request_, layers):
++    from unsloth_zoo.cpu.loader import FastCPUModel
++    peft_model = FastCPUModel.get_peft_model(_with_numbered_experts(_qwen3()), r = 4,
++                                             target_modules = ["q_proj", "up_proj"],
++                                             use_gradient_checkpointing = False, **request_)
++    assert _lora_modules(peft_model) == set().union(*(
++        _layer(i, {"q_proj", "up_proj"}) | {f"model.layers.{i}.mlp.experts.{e}.up_proj" for e in range(3)}
++        for i in layers))
+diff --git a/tests/test_evaluation_shape_limit.py b/tests/test_evaluation_shape_limit.py
+new file mode 100644
+index 000000000..caec562cb
+--- /dev/null
++++ b/tests/test_evaluation_shape_limit.py
+@@ -0,0 +1,148 @@
++"""A compiled block whose graph depends on the data stops compiling in evaluation after a few shapes, gives the same
++numbers, and trains compiled as before. The case: a compiled function that gets the
++tokens per expert as a list of ints. Dynamo specializes the sizes 0 and 1, so every new set of experts with no token or
++one token is a new graph; short texts and many experts give a new set each time."""
++
++import torch
++import torch._dynamo.utils as dynamo_utils
++
++from unsloth_zoo.temporary_patches import utils
++
++LENGTHS = [40, 49, 56, 76, 55, 62, 41, 33, 44, 71, 38, 52, 66, 47, 59, 35, 43, 68, 54, 39, 61, 46, 73, 57]
++
++
++def graphs():
++    return dynamo_utils.counters["stats"].get("unique_graphs", 0)
++
++
++class Routed(torch.nn.Module):
++    """Tokens per expert as Python ints, then a split: the experts of Granite MoE and JetMoe."""
++
++    def __init__(self, experts = 32, dim = 8):
++        super().__init__()
++        self.router = torch.nn.Linear(dim, experts, bias = False)
++        self.weight = torch.nn.Parameter(torch.randn(experts, dim, dim))
++
++
++def experts_forward(self, x, order, sizes):
++    parts = x[order].split(sizes)
++    out = torch.cat([part @ w for part, w in zip(parts, self.weight)])
++    return torch.zeros_like(x).index_add(0, order, out)
++
++
++def call(forward, block, x):
++    expert = block.router(x).argmax(-1)
++    sizes = torch.nn.functional.one_hot(expert, block.weight.shape[0]).sum(0).tolist()
++    return forward(block, x, expert.argsort(stable = True), sizes)
++
++
++def make(monkeypatch, limit = None):
++    if limit is None:
++        monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
++    else:
++        monkeypatch.setenv("UNSLOTH_EVAL_SHAPE_LIMIT", str(limit))
++    monkeypatch.setattr(utils, "UNSLOTH_COMPILE_DISABLE", False)
++    torch.compiler.reset()
++    torch.manual_seed(0)
++    block = Routed()
++    return block, utils.torch_compile_with_fallback(fullgraph = False, dynamic = True, backend = "aot_eager")(experts_forward)
++
++
++def rows():
++    generator = torch.Generator().manual_seed(1)
++    return [torch.randn(n, 8, generator = generator) for n in LENGTHS]
++
++
++def evaluate(block, forward):
++    block.eval()
++    start = graphs()
++    with torch.no_grad():
++        out = [call(forward, block, x) for x in rows()]
++    return out, graphs() - start
++
++
++# Unsloth's settings (patching_utils.patch_torch_compile): counts go into the graph, the limit is out of reach.
++# torch's own patcher: monkeypatch does not give the config back on torch 2.15.
++@torch._dynamo.config.patch(
++    capture_scalar_outputs = True, capture_dynamic_output_shape_ops = True, recompile_limit = 1024
++)
++def test_evaluation_stops_compiling(monkeypatch):
++    block, forward = make(monkeypatch, 0)
++    unlimited, many = evaluate(block, forward)
++    assert many > 20, many  # the fault: about one graph per text
++    block, forward = make(monkeypatch)
++    limited, few = evaluate(block, forward)
++    again, none = evaluate(block, forward)
++    assert few <= 20 and none == 0, (many, few, none)
++    for a, b, c in zip(unlimited, limited, again):
++        torch.testing.assert_close(a, b)
++        torch.testing.assert_close(a, c)
++
++
++class Counted:
++    """A stand-in for a compiled function: builds `graphs` graphs where `builds(layer, x)` says so."""
++
++    def __init__(self, monkeypatch, builds, graphs = 1):
++        monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
++        self.compiled = self.eager = 0
++
++        def body(layer, x):
++            self.eager += 1
++            return x
++
++        def compiled(layer, x):
++            self.compiled += 1
++            if builds(layer, x):
++                dynamo_utils.counters["stats"]["unique_graphs"] += graphs
++            return x
++
++        self.forward = utils._eager_during_decode(body, compiled)
++
++
++def layer():
++    return torch.nn.Linear(1, 1).eval()
++
++
++def test_training_and_its_no_grad_pass_stay_compiled(monkeypatch):
++    c = Counted(monkeypatch, lambda layer, x: True)
++    block = layer().train()
++    for n in range(40):
++        c.forward(block, torch.ones(n))
++        with torch.no_grad():  # reentrant checkpointing's first pass
++            c.forward(block, torch.ones(n))
++    assert (c.compiled, c.eager) == (80, 0)
++    block.eval()
++    with torch.no_grad():
++        for n in range(40):
++            c.forward(block, torch.ones(n))
++    assert (c.compiled, c.eager) == (97, 23)  # 17 shapes, then without torch.compile
++    c.forward(block.train(), torch.ones(3))
++    assert c.compiled == 98  # training afterwards is compiled again
++
++
++@torch.no_grad()
++def test_runs_and_graph_breaks_do_not_count(monkeypatch):
++    seen = set()
++
++    def first_time(block, x):
++        new = tuple(x.shape) not in seen
++        seen.add(tuple(x.shape))
++        return new
++
++    # 48 layers share the graphs of each shape; a new shape builds 5 graphs (4 breaks); 4 evaluations of 3 shapes
++    c = Counted(monkeypatch, first_time, graphs = 5)
++    layers = [layer() for _ in range(48)]
++    for _ in range(4):
++        for n in (8, 9, 10):
++            for block in layers:
++                c.forward(block, torch.ones(n))
++    assert (c.compiled, c.eager) == (48 * 3 * 4, 0)
++
++
++@torch.no_grad()
++def test_a_shape_hidden_inside_stops_within_one_text(monkeypatch):
++    # Granite MoE on Windows: one text, the same input shape in 24 layers, new tokens per expert in each of them.
++    c = Counted(monkeypatch, lambda layer, x: True, graphs = 2)
++    for block in [layer() for _ in range(24)]:
++        c.forward(block, torch.ones(8))
++    assert (c.compiled, c.eager) == (17, 7)
+diff --git a/tests/test_fused_linear.py b/tests/test_fused_linear.py
+index 4983b4c72..081f9e334 100644
+--- a/tests/test_fused_linear.py
++++ b/tests/test_fused_linear.py
+@@ -1475,3 +1475,58 @@ def test_recompute_backward_reuses_forward_index(monkeypatch, device, case):
+                 torch.cuda.set_sync_debug_mode(0)
+         syncs = [r for r in rec if "called a synchronizing" in str(r.message)]
+         assert len(syncs) == 1, [str(r.message) for r in syncs]
++
++
++@pytest.mark.parametrize("device", DEVICES)
++@pytest.mark.parametrize("logprobs", [False, True])
++def test_without_triton_few_logits_at_a_time_give_the_same(monkeypatch, device, logprobs):
++    monkeypatch.setattr(fl, "_TRITON", False)
++    N, H, V = 61, 32, 4099
++    seen = []
++    for name in ("_torch_forward", "_torch_dz"):
++        real = getattr(fl, name)
++        monkeypatch.setattr(fl, name, lambda x, *a, real = real, **k: (seen.append(x.numel()), real(x, *a, **k))[1])
++
++    def run(dtype):
++        h, w, b, t = _make(device, dtype, N, H, V, train_head = True, with_bias = True)
++        t[::4] = -100
++        if not logprobs:
++            loss = fused_linear_cross_entropy(h, w, b, t, divisor = 17.0, logit_softcapping = 30.0)
++            return [loss, *torch.autograd.grad(loss, (h, w, b))]
++        out = fused_linear_logprobs(h, w, t, bias = b, mask = t >= 0, return_entropy = True, return_mean_logits = True,
++                                    return_log_sum_sq_probs = True, return_is_top1 = True, entropy_requires_grad = True)
++        return [*out, *torch.autograd.grad((out[0] + out[1]).sum(), (h, w, b))]
++
++    for dtype in _dtypes(device):
++        whole = run(dtype)
++        seen.clear()
++        with monkeypatch.context() as m:
++            m.setattr(fl, "_TORCH_LOGITS", 7 * V)
++            parts = run(dtype)
++        assert max(seen) <= 7 * V and len(seen) > 8
++        for a, b in zip(whole, parts):
++            # Not bit for bit: how a long sum is split over threads or a GPU's groups follows the shape of its input.
++            _close(a, b, 1e-5 if dtype == torch.float32 else _tol(dtype), f"{dtype}")
++
++
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++@pytest.mark.parametrize("with_entropy", [False, True])
++def test_without_triton_gradient_over_its_own_logits(monkeypatch, dtype, with_entropy):
++    monkeypatch.setattr(fl, "_TRITON", False)
++    N, V, cpu = 23, 33, torch.device("cpu")
++    g = torch.Generator().manual_seed(0)
++    logits, bias = torch.randn(N, V, generator = g) * 4, torch.randn(V, generator = g)
++    tgt = torch.randint(0, V, (N,), generator = g)
++    tgt[::4] = -100
++    coef, ge = torch.randn(N, generator = g), torch.randn(N, generator = g) if with_entropy else None
++    st = fl._torch_forward(logits, bias, tgt, 1.0, 1.0, 30.0, None, (True, False, False, False))[0]
++
++    def run(x, dz_out):
++        return fl._row_backward(cpu, x, dz_out, tgt, bias, st["lse"], st["lpt"], st["ent"], coef, ge, (1.0, 1.0, 30.0), 0, V)
++
++    want = run(logits, torch.empty(N, V, dtype = dtype))
++    buf = fl._Buffers(N, V, cpu, True, dtype)
++    x = buf.logits(N)
++    x.copy_(logits)
++    monkeypatch.setattr(fl, "_TORCH_LOGITS", 3 * V)
++    _close(run(x, buf.grad_view(N, dtype)), want, 2 * torch.finfo(dtype).eps, f"{dtype}")
+diff --git a/tests/test_merged_save_stacks_experts.py b/tests/test_merged_save_stacks_experts.py
+index f7907a6d6..92d5909a3 100644
+--- a/tests/test_merged_save_stacks_experts.py
++++ b/tests/test_merged_save_stacks_experts.py
+@@ -17,6 +17,7 @@
+ """A 16-bit merged save of a MoE repository that stores one tensor per expert in FP8 or NVFP4. Plain Transformers must
+ load it with every weight in place. Gemma 4 has no converter for per-expert names, so its save must hold stacks."""
+ 
++import copy
+ import json
+ import os
+ import re
+@@ -163,8 +164,9 @@ import sys, torch, transformers
+ folder, name, ids = sys.argv[1], sys.argv[2], eval(sys.argv[3])
+ model, report = getattr(transformers, name).from_pretrained(folder, dtype = torch.bfloat16, output_loading_info = True)
+ assert not {"unsloth", "unsloth_zoo"} & set(sys.modules)
+-with torch.no_grad(): logits = model.eval()(input_ids = torch.tensor(ids)).logits.float()
+-torch.save({"logits": logits, "weights": {n: p.data for n, p in model.named_parameters()}, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
++weights = {n: p.data for n, p in model.named_parameters()}
++with torch.no_grad(): logits = model.eval().float()(input_ids = torch.tensor(ids)).logits
++torch.save({"logits": logits, "weights": weights, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
+ """
+ 
+ 
+@@ -197,9 +199,12 @@ def _case(family, kind, shards, scenario, tmp_path):
+         for name, param in peft_model.named_parameters():
+             if ".lora_" in name:
+                 param.normal_(std = 0.05)
+-        want = peft_model.eval()(input_ids = torch.tensor(IDS)).logits.float()
+-        with peft_model.disable_adapter():
+-            base = peft_model(input_ids = torch.tensor(IDS)).logits.float()
++        # float32: in bf16 a CPU without AVX512 rounds enough to send a token to other experts of this tiny model.
++        twin = copy.deepcopy(peft_model).eval().float()
++        want = twin(input_ids = torch.tensor(IDS)).logits
++        with twin.disable_adapter():
++            base = twin(input_ids = torch.tensor(IDS)).logits
++        del twin
+     out = str(tmp_path / "merged")
+     H.run_merge(peft_model, str(tmp_path / "quantized"), out, save_dtype = torch.bfloat16)
+     written, index = set(H.read_safetensors_dir(out)), H.read_index(out)
+@@ -301,3 +306,52 @@ def test_models_that_read_per_expert_names_keep_them(tmp_path):
+     keys = set(load_file(str(tmp_path / "model.safetensors")))
+     assert any(".experts.0." in key for key in keys)
+     assert stack_per_expert_weights(str(tmp_path), ["model.safetensors"], model) == {}
++
++
++@needs_v5
++def test_a_save_that_would_load_random_experts_stops(tmp_path, monkeypatch):
++    from unsloth_zoo import saving_utils
++
++    monkeypatch.setattr(saving_utils, "stack_per_expert_weights", lambda *args: {})
++    with pytest.raises(RuntimeError, match = r"random numbers, for example .*experts\.down_proj.*Save the LoRA adapter"):
++        _case("gemma4", "nvfp4", 1, "experts", tmp_path)
++
++
++def test_a_part_the_checkpoint_never_had_is_no_reason_to_stop():
++    from unsloth_zoo.saved_names import names_transformers_cannot_read
++
++    H.set_offline_cpu_env()
++    model = _build("qwen3_moe")
++    names = set(model.state_dict())
++    assert names_transformers_cannot_read(names, model) == ([], [])
++    assert names_transformers_cannot_read({n for n in names if not n.startswith("lm_head")}, model) == ([], [])
++
++
++@needs_v5
++def test_doubtful_names_do_not_stop_a_save(monkeypatch):
++    from transformers import conversion_mapping
++    from transformers.core_model_loading import Chunk, WeightConverter
++    from unsloth_zoo.saved_names import names_transformers_cannot_read as check
++
++    H.set_offline_cpu_env()
++    model = _build("qwen3_moe")
++    names = set(model.state_dict())
++    norm, attention = "model.layers.0.input_layernorm.weight", "model.layers.0.self_attn"
++    # absent, beside leftovers of other weights
++    assert check(names - {norm} | {f"{attention}.rotary_emb.inv_freq", "model.layers.0.input_layernorm.kv_scale"}, model) == ([], [])
++    # the same weight under another name
++    assert check(names - {norm} | {f"{norm}_packed"}, model) == ([norm], [f"{norm}_packed"])
++    # what the model itself says may be absent
++    with monkeypatch.context() as m:
++        m.setattr(type(model), "_keys_to_ignore_on_load_missing", ["input_layernorm"])
++        assert check(names - {norm} | {f"{norm}_packed"}, model) == ([], [])
++    # one tensor that is split into several weights
++    with monkeypatch.context() as m:
++        split = WeightConverter("self_attn.kv.weight", ["self_attn.k_proj.weight", "self_attn.v_proj.weight"], [Chunk(dim = 0)])
++        m.setattr(conversion_mapping, "get_model_conversion_mapping", lambda *args, **kwargs: [split])
++        stored = {f"{attention}.kv.weight", f"{attention}.v_proj.weight_scale"}
++        own = names - {f"{attention}.k_proj.weight", f"{attention}.v_proj.weight"}
++        assert not check(own | stored, model)[0]
++    # remote code
++    monkeypatch.setattr(type(model), "is_custom_code", lambda self: True)
++    assert check(names - {norm} | {f"{norm}_packed"}, model) == ([], [])
+diff --git a/tests/test_moe_frozen_experts.py b/tests/test_moe_frozen_experts.py
+index 06d47324b..2fa252bb6 100644
+--- a/tests/test_moe_frozen_experts.py
++++ b/tests/test_moe_frozen_experts.py
+@@ -224,15 +224,30 @@ def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, o
+     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+     layers, x = _model(2)
+     now, sets = [0.0], []
+-    for _ in range(14):
++    for _ in range(17):
+         KO.step_begin(1000, clock = lambda: now[0])
+         before = dict(KO.KEPT_OUTPUT_STATS)
+         _run(layers, x)
+         sets.append(tuple(k for k in KO._KINDS if KO.KEPT_OUTPUT_STATS["taken_" + k] > before.get("taken_" + k, 0)))
+         now[0] += {0: 10, 1: one_ms, 2: both_ms}[len(sets[-1])] / 1000
+-    assert sets[:7] == [()] * 4 + [("experts", "expert_gate_up")] * 3
+-    assert sets[7:10] == [("experts",)] * 3
+-    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[11:]) == {kinds or ()}
++    assert sets[:9] == [()] * 5 + [("experts", "expert_gate_up")] * 4
++    assert sets[9:13] == [("experts",)] * 4
++    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[14:]) == {kinds or ()}
++
++
++@pytest.mark.parametrize("gain, phase", [(0.0, "off"), (0.3, "on")])
++def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatch, gain, phase):
++    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
++    layers, x = _model(2)
++    # Two quick steps right after two slow ones looked like a gain of 23%.
++    times = [370, 340, 370, 350, 360, 270, 275, 365, 340, 350, 330] + [370, 270, 275, 370, 340, 360, 350, 330, 345] * 3
++    now = [0.0]
++    for ms in times:
++        KO.step_begin(1000, clock = lambda: now[0])
++        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
++        _run(layers, x)
++        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
++    assert KO._STATE.phase == phase
+ 
+ 
+ def test_little_vram_turns_it_off(host):
+@@ -410,7 +425,7 @@ def test_without_room_nothing_is_timed(host, monkeypatch):
+     host.ram = 0
+     layers, x = _model(2)
+     now = [0.0]
+-    for _ in range(6):
++    for _ in range(7):
+         KO.step_begin(1000, clock = lambda: now[0])
+         _run(layers, x)
+         now[0] += 1
+diff --git a/tests/test_triton_fp_fusion.py b/tests/test_triton_fp_fusion.py
+index fe16305d7..0b5d7266b 100644
+--- a/tests/test_triton_fp_fusion.py
++++ b/tests/test_triton_fp_fusion.py
+@@ -66,6 +66,8 @@ _DELIBERATE_FALSE = {
+     "temporary_patches/moe_triton_kernels.py:fwd",
+     "temporary_patches/moe_triton_kernels.py:bwd_dy",
+     "temporary_patches/moe_triton_kernels.py:bwd_dw",
++    # The same kernel as in moe_triton_kernels.py, launched for a frozen expert stack.
++    "temporary_patches/moe_frozen_experts.py:kernel",
+     # aten rounds every multiply before the add that follows it (_NO_FMA in that module).
+     "gpt_oss_decode_fused.py:_add_rms_norm_kernel",
+     "gpt_oss_decode_fused.py:_sink_scale_kernel",
+diff --git a/unsloth_zoo/cpu/loader.py b/unsloth_zoo/cpu/loader.py
+index c3eefadd9..104e1589c 100644
+--- a/unsloth_zoo/cpu/loader.py
++++ b/unsloth_zoo/cpu/loader.py
+@@ -50,7 +50,7 @@ from unsloth_zoo.quantization_skip_names import (
+ )
+ from .ops import (
+     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
+-    patch_cpu_router_aux_ga,
++    patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
+     store_frozen_linears_in_bf16,
+ )
+ 
+@@ -1624,6 +1624,7 @@ class FastCPUModel:
+ 
+         # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
+         patch_should_convert_module()
++        patch_weight_converter_kwargs()
+         quantization_config = caller_quantization if ao_int8 else None
+         extra_skip = []
+         head_config_built = False
+@@ -2162,6 +2163,7 @@ class FastCPUModel:
+             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
+                                                 allow_empty = bool(kwargs.get("target_parameters")))
+             layers_to_transform = layers_pattern = None
++        layers_pattern = _outer_layers_pattern(model, layers_to_transform, layers_pattern)
+         # FastModel.get_peft_model(task_type = ...) is the caller's, as on GPU; omitted or None picks it from the model.
+         task = kwargs.pop("task_type", None) or ("SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM")
+         config = LoraConfig(
+@@ -2388,6 +2390,23 @@ def _total_transformer_layers(model):
+     return None
+ 
+ 
++def _outer_layers_pattern(model, layers_to_transform, layers_pattern = None):
++    """PEFT < 0.20 reads a name's last number as the layer, so name the outer stack ("layers") as the pattern."""
++    if not layers_to_transform or layers_pattern:
++        return layers_pattern
++    from peft import LoraConfig
++    from peft.tuners.tuners_utils import check_target_module_exists
++
++    probe = LoraConfig(target_modules = ["proj"], layers_to_transform = [1])
++    if check_target_module_exists(probe, "model.layers.1.experts.0.proj"):
++        return layers_pattern
++    names = [name.split(".") for name, _ in model.named_modules()]
++    numbered = [(name, [i for i in range(2, len(name) - 1) if name[i].isdigit()]) for name in names]
++    if not any(len(at) > 1 for _, at in numbered):
++        return layers_pattern
++    return sorted({name[at[0] - 1] for name, at in numbered if at})
++
++
+ def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
+     if targets.lower() == "all-linear":
+         from peft import LoraConfig
+diff --git a/unsloth_zoo/cpu/ops.py b/unsloth_zoo/cpu/ops.py
+index c59ae9cba..e3bb5e9cb 100644
+--- a/unsloth_zoo/cpu/ops.py
++++ b/unsloth_zoo/cpu/ops.py
+@@ -1669,6 +1669,25 @@ def cpu_causal_conv1d(hidden_states, weight, bias = None, activation = None, **k
+     return out.to(hidden_states.dtype)
+ 
+ 
++def patch_weight_converter_kwargs():
++    """The CPU twin of patch_transformers_weight_converter_kwargs: drops the arguments only peft 0.19 passes."""
++    try:
++        from transformers.core_model_loading import WeightConverter
++    except ImportError:
++        return
++    original = WeightConverter.__init__
++    if getattr(original, "_unsloth_kwargs_patched", False):
++        return
++    known = set(inspect.signature(original).parameters)
++
++    @functools.wraps(original)
++    def init(self, *args, **kwargs):
++        return original(self, *args, **{k: v for k, v in kwargs.items() if k in known})
++
++    init._unsloth_kwargs_patched = True
++    WeightConverter.__init__ = init
++
++
+ def patch_cpu_router_aux_ga(model):
+     """Weight the MoE router aux loss a stock transformers forward adds in full (router_aux_loss_coef x aux_loss)
+     by each micro-batch's token share, local / num_items_in_batch, as zoo's GPU forwards do
+diff --git a/unsloth_zoo/fused_losses/fused_linear.py b/unsloth_zoo/fused_losses/fused_linear.py
+index 712cd6743..2a0dcc15d 100644
+--- a/unsloth_zoo/fused_losses/fused_linear.py
++++ b/unsloth_zoo/fused_losses/fused_linear.py
+@@ -1094,6 +1094,21 @@ def _top1_round(x_dtype, compute_dtype):
+     return 1 if compute_dtype == torch.bfloat16 else 2
+ 
+ 
++# Without Triton: logits per pass, as every pass holds about 7 fp32 buffers of its logits.
++_TORCH_LOGITS = 1 << 23
++
++
++def _row_slices(x):
++    """Slices of whole rows with at most _TORCH_LOGITS logits each; one for an empty x."""
++    n, V = x.shape
++    step = max(_TORCH_LOGITS // max(V, 1), 1)
++    return [slice(a, min(a + step, n)) for a in range(0, max(n, 1), step)]
++
++
++def _part(t, rows):
++    return t if t is None or t.dim() == 0 else t[rows]
++
++
+ def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype = None):
+     """Row statistics of raw logits x [R, V] (any dtype). want = (ent, sum, lssp, top1)."""
+     sd = _stat_dtype(x.dtype)
+@@ -1345,7 +1360,9 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
+         return out, dz
+     CALLS["torch"] += 1
+     top1_dtype = (None, torch.bfloat16, torch.float16)[top1_round]
+-    out, z, lse, valid = _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype)
++    parts = [_torch_forward(x[r], bias, tgt[r], inv_t, scale, cap, _part(exact, r), want, top1_dtype)[0]
++             for r in _row_slices(x)]
++    out = parts[0] if len(parts) == 1 else {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
+     for key, dst in outs.items():
+         if dst is not None and key in out:
+             dst.copy_(out[key])
+@@ -1491,9 +1508,10 @@ def _row_backward(device, x, dz_out, tgt, bias_slice, lse, lpt, ent, g, ge, scal
+         return dz_out
+     assert block_top is None, "exact-top backward needs the Triton kernel"
+     CALLS["torch"] += 1
+-    dz = _torch_dz(x, bias_slice, tgt, lse, lpt, inv_t, scale, cap, -g, smooth_keep, smooth_each, col0 = col0, ge = ge,
+-                   ent = ent, n_total = n_total)
+-    dz_out.copy_(dz.to(dz_out.dtype))
++    for r in _row_slices(x):
++        # dz_out may be a half view of x: each row lies in the bytes of its own logits.
++        dz_out[r] = _torch_dz(x[r], bias_slice, tgt[r], lse[r], lpt[r], inv_t, scale, cap, -_part(g, r), smooth_keep,
++                              smooth_each, col0 = col0, ge = _part(ge, r), ent = _part(ent, r), n_total = n_total)
+     return dz_out
+ 
+ 
+diff --git a/unsloth_zoo/kept_outputs.py b/unsloth_zoo/kept_outputs.py
+index 7fdf84688..09e1eebb4 100644
+--- a/unsloth_zoo/kept_outputs.py
++++ b/unsloth_zoo/kept_outputs.py
+@@ -40,7 +40,8 @@ LINEARS = [False]
+ LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
+ _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
+ _VRAM_MARGIN = 256 << 20
+-_TIMED_STEPS = 2
++_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET
++_QUIET = 0.05
+ 
+ 
+ @functools.lru_cache(maxsize = None)
+@@ -54,6 +55,27 @@ def measured_platform():
+     return not is_rocm_torch(torch) and torch.cuda.device_count() == 1
+ 
+ 
++def _trimmed(seconds):
++    """Without the slowest quarter: pauses of the system."""
++    return sorted(seconds)[:len(seconds) - len(seconds) // 4]
++
++
++def _enough(seconds):
++    if len(seconds) < _TIMED_STEPS:
++        return False
++    return max(seconds) <= (1 + _QUIET) * min(seconds) or len(seconds) >= _NOISY_STEPS
++
++
++def _gain(before, after):
++    """(share of a step saved, how much of that chance alone can explain)."""
++    before, after = _trimmed(before), _trimmed(after)
++    means, share = [], 0.0
++    for seconds in (before, after):
++        means.append(sum(seconds) / len(seconds))
++        share += sum((s / means[-1] - 1) ** 2 for s in seconds) / (len(seconds) - 1) / len(seconds)
++    return 1 - means[1] / means[0], 2.5 * share ** 0.5
++
++
+ def _setting():
+     value = os.environ.get("UNSLOTH_GC_KEEP_OUTPUTS", "auto").strip().lower()
+     if value in ("0", "false", "no", "off"):
+@@ -227,7 +249,7 @@ class _State:
+     def __init__(self):
+         self.phase, self.steps, self.last = "off", 0, None
+         self.plain_s, self.kept_s = [], []
+-        self.allowed, self.best = _KINDS, None   # best: (seconds per token, kinds) of the sets timed so far
++        self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
+         self.want, self.limit, self.used = {}, {}, collections.Counter()
+         self.layer = collections.Counter()   # most bytes of each kind in one layer
+         self.kinds = None                # those the card has room for, once sized
+@@ -291,7 +313,7 @@ class _State:
+         elif self.phase == "plain":
+             if seconds is not None:
+                 self.plain_s.append(seconds)
+-            if len(self.plain_s) >= _TIMED_STEPS:
++            if _enough(self.plain_s):
+                 self.phase = "fill"
+             elif self.steps > 12:
+                 self.phase = "off"   # no token counts to time steps by
+@@ -300,24 +322,29 @@ class _State:
+         elif self.phase == "kept":
+             if seconds is not None and self.limit:
+                 self.kept_s.append(seconds)
+-            if len(self.kept_s) >= _TIMED_STEPS:
+-                self._timed(min(self.plain_s), min(self.kept_s))
++            if _enough(self.kept_s):
++                self._timed()
+         if self.kinds == () and self.phase != "off":
+             self.phase = "off"
+             _free_pool()
+ 
+-    def _timed(self, before, after):
+-        if self.best is None or after < 0.995 * self.best[0]:
+-            self.best, self.kept_s = (after, self.kinds), []
++    def _timed(self):
++        better = self.best is None
++        if not better:
++            gain, chance = _gain(self.best[0], self.kept_s)
++            better = gain > max(0.005, chance)
++        if better:
++            self.best, self.kept_s = (self.kept_s, self.kinds), []
+             if len(self.kinds) > 1:
+                 self.kinds = self.kinds[:-1]
+                 self.phase = "fill"
+                 return
+-        after, self.kinds = self.best
++        seconds, self.kinds = self.best
+         self.allowed = self.kinds
+-        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(before * 1e9)
+-        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(after * 1e9)
+-        self.phase = "on" if after < 0.99 * before else "off"
++        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(min(self.plain_s) * 1e9)
++        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(min(seconds) * 1e9)
++        gain, chance = _gain(self.plain_s, seconds)
++        self.phase = "on" if gain > max(0.01, chance) else "off"
+         if self.phase == "off":
+             _free_pool()
+ 
+diff --git a/unsloth_zoo/offloaded_experts.py b/unsloth_zoo/offloaded_experts.py
+index e66dbb134..3cab96630 100644
+--- a/unsloth_zoo/offloaded_experts.py
++++ b/unsloth_zoo/offloaded_experts.py
+@@ -178,7 +178,7 @@ class OffloadedExperts:
+         self.spare = left.get
+         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
+         scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(2)] for d, n in whole.items()}
+-        self.following, turn = {}, 0   # layer with experts -> the next one
++        self.following, turn, last = {}, 0, None   # layer with experts -> the next one
+         for i, (b, s) in enumerate(zip(blocks, stacks)):
+             if s:
+                 if turn:
+diff --git a/unsloth_zoo/saved_names.py b/unsloth_zoo/saved_names.py
+new file mode 100644
+index 000000000..41dc0a38c
+--- /dev/null
++++ b/unsloth_zoo/saved_names.py
+@@ -0,0 +1,101 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Does Transformers find every weight of a merged 16-bit save? It only warns about a missing one and leaves it random."""
++
++import copy
++from types import SimpleNamespace
++
++import torch
++
++from .temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
++
++__all__ = ["names_transformers_cannot_read"]
++
++
++def _fresh(model):
++    config = copy.deepcopy(model.config)
++    for part in (config, getattr(config, "text_config", None)):
++        if part is not None and getattr(part, "quantization_config", None) is not None:
++            del part.quantization_config
++    with torch.device("meta"):
++        return type(model)(config)
++
++
++def _missing_and_unread(names, fresh):
++    """from_pretrained's missing keys, and its unexpected ones as {name as loaded: name in the file}."""
++    from transformers.conversion_mapping import get_model_conversion_mapping
++    from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
++
++    transforms = get_model_conversion_mapping(fresh)
++    renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
++    converters = [t for t in transforms if isinstance(t, WeightConverter)]
++    by_pattern = {pattern: c for c in converters for pattern in c.source_patterns}
++    meta, loaded, unread = fresh.state_dict(), set(), {}
++    for name in sorted(names):
++        renamed, pattern = rename_source_key(name, renamings, converters, fresh.base_model_prefix, meta)
++        if renamed not in meta and name in meta:
++            renamed, pattern = name, None
++        if renamed not in meta:
++            unread[renamed] = name
++            continue
++        loaded.add(renamed)
++        if pattern is not None:  # one tensor may be split into several weights
++            first, *others = by_pattern[pattern].target_patterns
++            loaded.update(renamed.replace(first, other) for other in others)
++    for target, source in fresh.all_tied_weights_keys.items():
++        if target in loaded or source in loaded:
++            loaded.update((target, source))
++    own = tuple(name + "." for name, module in fresh.named_modules()
++                if type(module).__module__.split(".")[0] in ("unsloth", "unsloth_zoo"))
++    missing = {name for name, _ in fresh.named_parameters() if name not in loaded and not name.startswith(own)}
++    report = SimpleNamespace(missing_keys = missing, unexpected_keys = set(unread))
++    fresh._adjust_missing_and_unexpected_keys(report)
++    return report.missing_keys, {name: unread[name] for name in report.unexpected_keys}
++
++
++def _same_weight(missing, unread):
++    """experts.gate_up_proj and experts.0.gate_proj.weight, or proj.weight and proj.weight_packed; not proj.bias and
++    proj.weight_scale."""
++    parent, _, leaf = missing.rpartition(".")
++    if not unread.startswith(parent + "."):
++        return False
++    first, _, rest = unread[len(parent) + 1:].partition(".")
++    return first.isdigit() if rest else first.startswith(leaf)
++
++
++def names_transformers_cannot_read(names, model):
++    """(weights that would be random, their unknown names in the save), or ([], []) when it cannot be told."""
++    try:
++        if model.is_custom_code():
++            return [], []
++        missing, unread = _missing_and_unread(names, _fresh(model))
++    except Exception as error:  # Transformers 4, or a loader that changed: no check
++        if UNSLOTH_ENABLE_LOGGING:
++            logger.info(f"Unsloth: the names of the merged save were not checked ({type(error).__name__}: {error}).")
++        return [], []
++    by_parent = {}
++    for name in missing:
++        by_parent.setdefault(name.rpartition(".")[0], []).append(name)
++    random, unknown = set(), set()
++    for name, in_file in unread.items():
++        parts = name.split(".")
++        for i in range(1, len(parts)):
++            for weight in by_parent.get(".".join(parts[:i]), ()):
++                if _same_weight(weight, name):
++                    random.add(weight)
++                    unknown.add(in_file)
++    return sorted(random), sorted(unknown)
+diff --git a/unsloth_zoo/saving_utils.py b/unsloth_zoo/saving_utils.py
+index 4a5a6a388..fe5c8cafb 100644
+--- a/unsloth_zoo/saving_utils.py
++++ b/unsloth_zoo/saving_utils.py
+@@ -32,6 +32,7 @@ from .hf_utils import dtype_from_config
+ from .private_staging import keep_mode, precreate_private_temp
+ from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
+ from .expert_stacks import stack_per_expert_weights
++from .saved_names import names_transformers_cannot_read
+ from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
+ from collections import defaultdict
+ 
+@@ -7442,6 +7443,20 @@ def merge_and_overwrite_lora(
+         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
+             weight_map = {key: name for key, name in weight_map.items() if name != filename}
+             weight_map.update(dict.fromkeys(_stacked_keys, filename))
++    _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
++    if save_method == "merged_16bit" and all(os.path.exists(f) for f in _written_files):
++        _written_names = set()
++        for _file in _written_files:
++            with safe_open(_file, framework = "pt", device = "cpu") as f:
++                _written_names.update(f.keys())
++        _random, _unread = names_transformers_cannot_read(_written_names, _merge_base_model)
++        if _random:
++            raise RuntimeError(
++                f"Unsloth: do not use the merged model in `{save_directory}`. Transformers would load {len(_random)} of its "
++                f"weights as random numbers, for example {_random[0]}, because the files name them differently, for example "
++                f"{_unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
++                "https://github.com/unslothai/unsloth/issues."
++            )
+     if _fp8_post_cleanup:
+         if regenerate_index:
+             for filename in final_safetensors_list:
+diff --git a/unsloth_zoo/temporary_patches/moe_utils_bnb4bit.py b/unsloth_zoo/temporary_patches/moe_utils_bnb4bit.py
+index a30a97f42..8f0c3ca11 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils_bnb4bit.py
++++ b/unsloth_zoo/temporary_patches/moe_utils_bnb4bit.py
+@@ -951,6 +951,23 @@ def patch_peft_param_wrapper_merge_4bit():
+         new_param._original_shape = torch.Size(original_shape)
+         return new_param
+ 
++    def _merge_on_own_grid(layer, param, shape, adapter):
++        """Requantizing the sum rounds away an update below half a 4-bit step, so write it into the codes."""
++        try:
++            from unsloth.models.lora_merge import merge_nf4_stack
++        except ImportError:
++            return False
++        if getattr(param, "quant_state", None) is None:
++            return False
++        delta = layer.get_delta_weight(adapter)
++        if tuple(delta.shape) != tuple(shape):
++            return False
++        merged = merge_nf4_stack(param, delta, layer)
++        if merged is None:
++            return False
++        param.data = merged
++        return True
++
+     def _patched_merge(self, safe_merge=False, adapter_names=None):
+         adapter_names = check_adapters_to_merge(self, adapter_names)
+         if not adapter_names:
+@@ -967,6 +984,9 @@ def patch_peft_param_wrapper_merge_4bit():
+                 continue
+             param = getattr(base_layer, self.parameter_name)
+             original_shape = torch.Size(getattr(param, "_original_shape"))
++            if len(adapter_names) == 1 and _merge_on_own_grid(self, param, original_shape, active_adapter):
++                self.merged_adapters.append(active_adapter)
++                continue
+             dequant, compute_dtype = _dequant_param_for_merge(param, self.parameter_name)
+             delta_weight = self.get_delta_weight(active_adapter).to(
+                 device=dequant.device, dtype=compute_dtype
+diff --git a/unsloth_zoo/temporary_patches/utils.py b/unsloth_zoo/temporary_patches/utils.py
+index 430d62b92..46339c202 100644
+--- a/unsloth_zoo/temporary_patches/utils.py
++++ b/unsloth_zoo/temporary_patches/utils.py
+@@ -54,6 +54,7 @@ __all__ = [
+     "torch_compile_with_fallback",
+ ]
+ import contextlib
++import os
+ import functools
+ import inspect
+ import threading
+@@ -2307,15 +2308,60 @@ def eager_under_zero3(func, compiled):
+     return zero3_dispatch
+ 
+ 
++def _evaluation_shape_limit():
++    """New shapes one compiled function may meet in evaluation (calls that had to build graphs) before evaluation runs it
++    without torch.compile (UNSLOTH_EVAL_SHAPE_LIMIT, 0 = no limit). Training raises recompile_limit to 1024, far above
++    what an evaluation can wait for: a routed MoE block whose graph holds the token count of each expert built a
++    graph per layer and text."""
++    try:
++        return max(0, int(os.environ.get("UNSLOTH_EVAL_SHAPE_LIMIT", "16")))
++    except ValueError:
++        return 16
++
++
++def _in_evaluation(args):
++    # training = False too: the no-grad first pass of a checkpointed training step must run like its recompute.
++    return not torch.is_grad_enabled() and bool(args) and getattr(args[0], "training", True) is False
++
++
++def _graphs_built():
++    from torch._dynamo.utils import counters
++    return counters["stats"].get("unique_graphs", 0)
++
++
++def _evaluate_with_shape_limit(func, compiled, state, args, kwargs):
++    if state["eager"]:
++        return func(*args, **kwargs)
++    before = _graphs_built()
++    out = compiled(*args, **kwargs)
++    # One new shape per call that had to build, however many graphs its breaks make; a call an existing graph served does
++    # not count. Input shapes are no help: the tokens per expert change inside the function, in every layer of one text.
++    if _graphs_built() > before:
++        state["count"] += 1
++    if state["count"] > state["limit"]:
++        state["eager"] = True
++        logger.warning(
++            f"Unsloth: {getattr(func, '__qualname__', func)} was compiled for {state['count']} new shapes in evaluation. "
++            "Evaluation runs it without torch.compile from here on; training is unchanged. "
++            "UNSLOTH_EVAL_SHAPE_LIMIT sets the limit (0 = none)."
++        )
++    return out
++
++
+ def _eager_during_decode(func, compiled):
+     """`compiled`, except inside `unsloth_eager_decode()` where `func` runs directly. Carries
+     the compiled markers so "is this compiled?" checks and `unwrap_already_compiled` behave
+     exactly as they did on `compiled`. An enclosing compile traces `func`, so its graph-break
+     policy governs: a nested fullgraph region made accelerate >= 1.13's disabled hooks fatal."""
++    limit = _evaluation_shape_limit()
++    state = {"count": 0, "eager": False, "limit": limit}
++
+     @functools.wraps(compiled)
+     def dispatch(*args, **kwargs):
+         if torch.compiler.is_compiling() or eager_decode_active() or zero3_partitioned_training():
+             return func(*args, **kwargs)
++        if limit and _in_evaluation(args):
++            return _evaluate_with_shape_limit(func, compiled, state, args, kwargs)
+         return compiled(*args, **kwargs)
+     dispatch.__wrapped__ = func
+     dispatch._unsloth_compiled_func = compiled
