@@ -1,0 +1,522 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index dec449ad2cb..4abbf487b6b 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -4073,6 +4073,60 @@ def _controlnet_streams(state: Any) -> bool:
+     )
+ 
+ 
++def _controlnet_fits_beside(state: Any, target: Any, size_mib: int, request: tuple) -> bool:
++    """Whether ``size_mib`` of ControlNet weights stay on the card beside the resident model and this request's working
++    memory. Unknown memory and unified memory (nothing to stream to) answer yes."""
++    try:
++        memory = reclaimable_snapshot_device_memory(target)
++        if memory.is_unified or memory.device != "cuda" or memory.free_mib is None:
++            return True
++        width, height, batch = request
++        vae = getattr(state.pipe, "vae", None)
++        plan = image_activation_verdict(
++            device_memory = replace(memory, free_mib = max(0, memory.free_mib - size_mib)),
++            width = width,
++            height = height,
++            batch_size = batch,
++            family = getattr(state, "variant_hint", None),
++            vae_tile_side = vae_tile_side(vae),
++            vae_sliced = vae_can_slice(vae),
++            controlnet = True,
++        )
++        needs = [n for n in (plan.needed_mib, plan.tiled_needed_mib) if n is not None]
++        if not needs or plan.budget_mib is None:
++            return True
++        return min(needs) <= plan.budget_mib
++    except Exception:  # noqa: BLE001 - a failed reading keeps the placement of the base model
++        return True
++
++
++def _controlnet_window_mib(pipe: Any) -> int:
++    """Card memory a streamed ControlNet holds at once: its two largest neighbouring blocks (one runs, one arrives)."""
++    try:
++        sizes = [
++            sum(p.nbytes for p in block.parameters())
++            for name, blocks in pipe.controlnet.named_children()
++            if name.endswith("transformer_blocks")
++            for block in blocks
++        ]
++        return max((sum(sizes[i : i + 2]) for i in range(len(sizes))), default = 0) >> 20
++    except Exception:  # noqa: BLE001 - a U-Net ControlNet has no such list
++        return 0
++
++
++def _refuse_controlnet_without_ram(name: str, size_mib: Optional[int]) -> None:
++    """ValueError before the download when the system memory cannot hold the ControlNet the card streams from it."""
++    from .diffusion_memory import _available_system_memory_mib
++
++    free = _available_system_memory_mib() if size_mib else None
++    if free is not None and size_mib + 1024 > free:
++        raise ValueError(
++            f"The ControlNet {name} needs about {(size_mib + 1024) / 1024:.1f} GB of free system memory "
++            f"beside this model, and {free / 1024:.1f} GB is free. Close other applications, pick a "
++            "smaller ControlNet, or generate without it."
++        )
++
++
+ def _measured_target(target: Any) -> bool:
+     """Whether ``target`` is where the activation tables were measured: NVIDIA CUDA with a sub-quadratic SDPA kernel seen
+     to run. Math-only attention, ROCm and an unanswered probe are not."""
+@@ -6750,6 +6804,7 @@ class DiffusionBackend:
+         # Loaded ControlNets and their from_pipe pipelines, reusing resident modules
+         self._cn_models: dict[str, Any] = {}
+         self._cn_pipes: dict[tuple[str, str], Any] = {}
++        self._cn_streams = False  # the loaded ControlNet streams from system memory
+ 
+     @property
+     def is_loaded(self) -> bool:
+@@ -19791,8 +19846,15 @@ class DiffusionBackend:
+                 self._aux_pipes[class_name] = pipe
+         return pipe
+ 
+-    def _controlnet_pipe(self, state: _LoadState, resolved_cn: Any, cancel: threading.Event) -> Any:
+-        """Built from resident pipe, no recast; ValueError if family lacks ControlNet classes."""
++    def _controlnet_pipe(
++        self,
++        state: _LoadState,
++        resolved_cn: Any,
++        cancel: threading.Event,
++        request: Optional[tuple] = None,
++    ) -> Any:
++        """Built from resident pipe, no recast; ValueError if family lacks ControlNet classes. ``request``: (width,
++        height, images), which decides whether the ControlNet stays on the card beside a resident model."""
+         fam = state.family
+         pipe_cls_name = getattr(fam, "controlnet_pipeline_class", None)
+         model_cls_name = getattr(fam, "controlnet_model_class", None)
+@@ -19800,7 +19862,25 @@ class DiffusionBackend:
+             raise ValueError(f"ControlNet is not supported for the '{fam.name}' model family.")
+         import diffusers
+ 
++        from . import diffusion_controlnet
++
+         cn_model = self._cn_models.get(resolved_cn.id)
++        streams = _controlnet_streams(state)
++        size_mib, no_room = None, False
++        if request is not None and not (cn_model is not None and self._cn_streams):
++            target = self._state_device_target(state)
++            if cn_model is None:
++                size_mib = diffusion_controlnet.weights_mib(resolved_cn, state.hf_token or None)
++            if not streams and (cn_model is not None or size_mib):
++                # one that is loaded already is part of the memory in use
++                streams = no_room = not _controlnet_fits_beside(
++                    state, target, size_mib or 0, request
++                )
++                if streams and cn_model is not None:
++                    logger.info("diffusion.controlnet: no room beside this request, streaming it")
++                    cn_model = None
++            if cn_model is None and (streams or snapshot_device_memory(target).is_unified):
++                _refuse_controlnet_without_ram(resolved_cn.id, size_mib)
+         if cn_model is None:
+             if cancel.is_set():
+                 raise RuntimeError(DIFFUSION_CANCELLED_MSG)
+@@ -19837,14 +19917,13 @@ class DiffusionBackend:
+             calibrated = bool(getattr(state, "calibrated_placement", False))
+             from .diffusion_multigpu import is_split
+ 
+-            streams = _controlnet_streams(state)
+             if streams:
+                 # the ControlNet's pin limit reads the free RAM: what the denoiser still locks must be gone from it
+                 finish_background_pins(state.pipe, cancel)
+             # A split's resident fit also priced the base pipeline alone (one card would have offloaded it).
+             if streams and _offload_controlnet_module(cn_model, state.device, logger):
+                 pass
+-            elif calibrated or is_split(state.pipe):
++            elif calibrated or no_room or is_split(state.pipe):
+                 del cn_model
+                 clear_gpu_cache()
+                 raise ValueError(
+@@ -19858,6 +19937,7 @@ class DiffusionBackend:
+                 del cn_model
+                 raise RuntimeError(DIFFUSION_CANCELLED_MSG)
+             self._cn_models[resolved_cn.id] = cn_model
++            self._cn_streams = streams
+         key = (pipe_cls_name, resolved_cn.id)
+         pipe = self._cn_pipes.get(key)
+         if pipe is None:
+@@ -21192,9 +21272,9 @@ class DiffusionBackend:
+                             transformer_quant = state.transformer_quant,
+                         ):
+                             raise ValueError(
+-                                "ControlNet is not supported for this model/quantisation on the "
+-                                "diffusers engine (needs a bf16 or bnb-4bit load of a family with a "
+-                                "ControlNet pipeline; not GGUF-via-diffusers or torchao fp8/int8)."
++                                "ControlNet is not supported for this model on this load. It runs on "
++                                "FLUX.1 and Qwen-Image (16-bit, FP8, INT8, bitsandbytes 4-bit and GGUF on "
++                                "the Diffusers engine) and on SDXL checkpoints that are not a GGUF."
+                             )
+                         # Decode the control image first so a bad one 400s before any CN download, at the OUTPUT size.
+                         src = decode_b64_image(cn_image_b64, mode = "RGB")
+@@ -21208,7 +21288,9 @@ class DiffusionBackend:
+                         except FileNotFoundError as exc:
+                             # An unknown CN id -> 400, not 500 (the route maps ValueError).
+                             raise ValueError(str(exc)) from exc
+-                        pipe = self._controlnet_pipe(state, resolved_cn, cancel)
++                        pipe = self._controlnet_pipe(
++                            state, resolved_cn, cancel, (width, height, len(jobs))
++                        )
+                         workflow = "controlnet"
+                         cn_scale, cn_gstart, cn_gend = cn_strength, cn_gs, cn_ge
+                         # Flux Union CN selects its head by an integer control_mode; map the type.
+@@ -21633,6 +21715,11 @@ class DiffusionBackend:
+                         ),
+                         step_cache = auto_step_cache_on,
+                     )
++                    if workflow == "controlnet" and getattr(
++                        state.pipe, "_unsloth_measured_reserve", None
++                    ):
++                        # the measured reserve never saw the ControlNet blocks that stream beside the denoiser
++                        extra_mib = int(extra_mib) + _controlnet_window_mib(pipe)
+                     if guard_kv_mib and getattr(state.pipe, "_unsloth_measured_reserve", None):
+                         # the measured reserve never saw the cache: stream that much more of the denoiser
+                         extra_mib = int(extra_mib) + guard_kv_mib
+diff --git a/studio/backend/core/inference/diffusion_controlnet.py b/studio/backend/core/inference/diffusion_controlnet.py
+index 30d0c2a1b1a..644e3230ae4 100644
+--- a/studio/backend/core/inference/diffusion_controlnet.py
++++ b/studio/backend/core/inference/diffusion_controlnet.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import re
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -16,8 +17,13 @@ from utils.paths.path_utils import is_appledouble_metadata
+ # Control map types. "passthrough": the supplied image IS the control map. "canny": derive an edge map here.
+ CONTROL_TYPES = ("passthrough", "canny")
+ 
+-# Torchao tensor subclasses can't host ControlNet; gated off like LoRA and GGUF-via-diffusers.
+-_DIFFUSERS_BLOCKED_QUANT = ("int8", "fp8", "nvfp4", "mxfp8")
++# =0: ControlNet only on 16-bit and bitsandbytes 4-bit loads, as before.
++QUANTIZED_ENV = "UNSLOTH_DIFFUSION_QUANT_CONTROLNET"
++# A ControlNet is a 16-bit model of its own; its outputs are added between the blocks, whatever the layers hold.
++_QUANTIZED_FAMILIES = ("flux.1", "qwen-image")
++# Not tested with a ControlNet yet.
++_DIFFUSERS_BLOCKED_QUANT = ("nvfp4", "mxfp8")
++_WEIGHT_FILE = re.compile(r"diffusion_pytorch_model(-\d+-of-\d+)?\.(safetensors|bin)")
+ 
+ 
+ @dataclass(frozen = True)
+@@ -32,6 +38,7 @@ class ControlNetCatalogEntry:
+     local_path: Optional[str] = None
+     control_types: tuple[str, ...] = ("passthrough",)
+     is_union: bool = False
++    size_bytes: Optional[int] = None  # the weights of a hub entry
+ 
+ 
+ @dataclass(frozen = True)
+@@ -41,6 +48,7 @@ class ResolvedControlNet:
+     id: str
+     path: str
+     is_local: bool
++    size_bytes: Optional[int] = None
+ 
+ 
+ # Key naming mirrors the adaLN curve contract (adaln_form, curve_dim, curve_grid): a form tag plus the parameters needed to reproduce the form
+@@ -53,6 +61,7 @@ _CURATED: tuple[ControlNetCatalogEntry, ...] = (
+         repo_id = "Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro",
+         control_types = ("canny", "depth", "pose", "passthrough"),
+         is_union = True,
++        size_bytes = 6_603_953_920,
+     ),
+     ControlNetCatalogEntry(
+         id = "qwen-union",
+@@ -62,6 +71,7 @@ _CURATED: tuple[ControlNetCatalogEntry, ...] = (
+         repo_id = "InstantX/Qwen-Image-ControlNet-Union",
+         control_types = ("canny", "depth", "pose", "passthrough"),
+         is_union = True,
++        size_bytes = 3_536_027_816,
+     ),
+ )
+ 
+@@ -160,7 +170,9 @@ def resolve_controlnet(spec_id: str, *, family: Optional[str] = None) -> Resolve
+             return ResolvedControlNet(spec_id, path, is_local = True)
+         if not entry.repo_id:
+             raise ValueError(f"ControlNet '{spec_id}' has no repo")
+-        return ResolvedControlNet(spec_id, entry.repo_id, is_local = False)
++        return ResolvedControlNet(
++            spec_id, entry.repo_id, is_local = False, size_bytes = entry.size_bytes
++        )
+ 
+     # A bare HF repo id (owner/name). STRICT shape so a filesystem-looking id can never reach from_pretrained.
+     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", spec_id):
+@@ -171,6 +183,36 @@ def resolve_controlnet(spec_id: str, *, family: Optional[str] = None) -> Resolve
+     )
+ 
+ 
++def is_downloaded(entry: ControlNetCatalogEntry) -> bool:
++    if entry.source == "local" or not entry.repo_id:
++        return True
++    from .diffusion_families import cache_holds_files
++    return cache_holds_files(entry.repo_id, ("config.json", "diffusion_pytorch_model.safetensors"))
++
++
++def weights_mib(resolved: ResolvedControlNet, hf_token: Optional[str] = None) -> Optional[int]:
++    """Size of the weights a load reads, asked before any download; None when it cannot be told."""
++    size = resolved.size_bytes
++    try:
++        if size is None and resolved.is_local:
++            size = sum(
++                f.stat().st_size
++                for f in Path(resolved.path).iterdir()
++                if _WEIGHT_FILE.fullmatch(f.name)
++            )
++        elif size is None:
++            from huggingface_hub import HfApi
++            info = HfApi(token = hf_token).model_info(resolved.path, files_metadata = True, timeout = 10)
++            size = sum(
++                s.size or 0
++                for s in info.siblings or ()
++                if _WEIGHT_FILE.fullmatch(s.rfilename) and s.rfilename.endswith(".safetensors")
++            )
++    except Exception:  # noqa: BLE001 - an unknown size plans as before
++        return None
++    return size // (1024 * 1024) or None
++
++
+ # Union ControlNet mode indices: a union model selects its head via an integer ``control_mode``.
+ _UNION_CONTROL_MODES: dict[str, int] = {
+     "canny": 0,
+@@ -230,13 +272,17 @@ def supports_controlnet(
+     model_kind: Optional[str],
+     transformer_quant: Optional[str],
+ ) -> bool:
+-    """Blocked for GGUF and torchao fp8/int8 dense, which cannot host the extra conditioning cleanly."""
++    """GGUF, INT8 and FP8 only for the families compared with 16 bits (an SDXL GGUF is a whole pipeline)."""
+     if not family or not has_controlnet_pipeline:
+         return False
+     if engine != "diffusers":
+         return False
+-    if model_kind == "gguf":
+-        return False
+-    if transformer_quant and str(transformer_quant).strip().lower() in _DIFFUSERS_BLOCKED_QUANT:
++    quant = str(transformer_quant or "").strip().lower()
++    if quant in _DIFFUSERS_BLOCKED_QUANT:
+         return False
++    if model_kind == "gguf" or quant in ("int8", "fp8"):
++        return (
++            family.strip().lower() in _QUANTIZED_FAMILIES
++            and (os.environ.get(QUANTIZED_ENV) or "").strip() != "0"
++        )
+     return True
+diff --git a/studio/backend/routes/models.py b/studio/backend/routes/models.py
+index 3c0bbba3b1f..7a73907b989 100644
+--- a/studio/backend/routes/models.py
++++ b/studio/backend/routes/models.py
+@@ -2706,6 +2706,8 @@ async def scan_diffusion_controlnets(
+                 "families": list(e.families),
+                 "control_types": list(e.control_types),
+                 "is_union": e.is_union,
++                "size_bytes": e.size_bytes,
++                "downloaded": diffusion_controlnet.is_downloaded(e),
+             }
+             for e in entries
+         ],
+diff --git a/studio/backend/tests/test_diffusion_controlnet.py b/studio/backend/tests/test_diffusion_controlnet.py
+index b020bd34f57..465cf19eec9 100644
+--- a/studio/backend/tests/test_diffusion_controlnet.py
++++ b/studio/backend/tests/test_diffusion_controlnet.py
+@@ -131,13 +131,22 @@ def test_preprocess_control_passthrough_and_canny():
+     assert np.asarray(edged).max() == 255
+ 
+ 
+-def test_supports_controlnet_matrix():
++def test_supports_controlnet_matrix(monkeypatch):
+     ok = dict(engine = "diffusers", family = "flux.1", has_controlnet_pipeline = True)
+     assert dc.supports_controlnet(**ok, model_kind = "pipeline", transformer_quant = None)
+     assert dc.supports_controlnet(**ok, model_kind = "single_file", transformer_quant = None)
+-    assert not dc.supports_controlnet(**ok, model_kind = "gguf", transformer_quant = None)
+-    assert not dc.supports_controlnet(**ok, model_kind = "single_file", transformer_quant = "fp8")
+-    assert not dc.supports_controlnet(**ok, model_kind = "single_file", transformer_quant = "int8")
++    monkeypatch.delenv(dc.QUANTIZED_ENV, raising = False)
++    quantized = (("gguf", None), ("gguf", "int8"), ("pipeline", "int8"), ("single_file", "fp8"))
++    for family in ("flux.1", "qwen-image"):
++        for kind, quant in quantized:
++            load = dict(ok, family = family, model_kind = kind, transformer_quant = quant)
++            assert dc.supports_controlnet(**load)
++            assert not dc.supports_controlnet(**dict(load, family = "sdxl"))
++            monkeypatch.setenv(dc.QUANTIZED_ENV, "0")
++            assert not dc.supports_controlnet(**load)
++            monkeypatch.delenv(dc.QUANTIZED_ENV)
++    for quant in ("nvfp4", "mxfp8"):
++        assert not dc.supports_controlnet(**ok, model_kind = "pipeline", transformer_quant = quant)
+     assert not dc.supports_controlnet(
+         engine = "sd_cpp",
+         family = "flux.1",
+@@ -524,3 +533,145 @@ def test_controlnet_offload_unchanged_without_a_cuda_stream_path(
+     assert kwargs["use_stream"] is (device == "cuda")
+     assert not kwargs.get("record_stream") and not kwargs.get("non_blocking")
+     assert calls["helpers"] == []
++
++
++def _cn_backend(
++    monkeypatch,
++    *,
++    free_mib,
++    ram_mib,
++    needed_mib = 3000,
++):
++    """A model resident on a CUDA card with ``free_mib`` left; returns the backend, its state and the streamed list."""
++    from core.inference import diffusion as d
++    from core.inference import diffusion_memory as dm
++
++    monkeypatch.setitem(sys.modules, "diffusers", _fake_diffusers())
++    _allow_cn_security(monkeypatch)
++    card = {"free": free_mib}
++    snapshot = lambda *a, **k: dm.DeviceMemory("cuda", "cuda", "discrete_vram", card["free"], 24576)  # noqa: E731
++    monkeypatch.setattr(d, "snapshot_device_memory", snapshot)
++    monkeypatch.setattr(d, "reclaimable_snapshot_device_memory", snapshot)
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: ram_mib)
++    monkeypatch.setattr(dm, "estimate_image_runtime_mib", lambda **k: needed_mib)
++    streamed = []
++    monkeypatch.setattr(
++        d, "_offload_controlnet_module", lambda m, device, logger: streamed.append(m) or True
++    )
++    b = d.DiffusionBackend()
++    st = _state()
++    st.offload_policy, st.calibrated_placement, st.variant_hint = "none", False, "flux.1"
++    b._state = st
++    monkeypatch.setattr(b, "_state_device_target", lambda state: object())
++    return b, st, streamed, card
++
++
++def test_a_controlnet_streams_when_a_resident_model_leaves_no_room(monkeypatch):
++    import threading
++
++    b, st, streamed, card = _cn_backend(monkeypatch, free_mib = 16000, ram_mib = 32000)
++    cn = dc.resolve_controlnet("flux-union-pro", family = "flux.1")
++    go = lambda: b._controlnet_pipe(st, cn, threading.Event(), (1024, 1024, 1))  # noqa: E731
++    first = go()
++    assert streamed == [] and first.controlnet.device == "cpu"
++    assert go() is first
++    card["free"] = 1500  # resident already, and now too little is left for the request
++    second = go()
++    assert streamed == [second.controlnet] and second is not first
++    assert go() is second and len(streamed) == 1
++    b, st, streamed, _ = _cn_backend(monkeypatch, free_mib = 8000, ram_mib = 32000)
++    b._controlnet_pipe(st, cn, threading.Event(), (1024, 1024, 1))
++    assert len(streamed) == 1
++
++
++def test_a_controlnet_the_ram_cannot_hold_is_refused_before_the_download(monkeypatch):
++    import threading
++
++    b, st, streamed, _ = _cn_backend(monkeypatch, free_mib = 3000, ram_mib = 4000)
++    cn = dc.resolve_controlnet("flux-union-pro", family = "flux.1")
++    monkeypatch.setattr(
++        _FakeCNModel, "from_pretrained", lambda *a, **k: pytest.fail("loaded anyway"), raising = True
++    )
++    with pytest.raises(
++        ValueError, match = r"needs about 7\.\d GB of free system memory.*3\.9 GB is free"
++    ):
++        b._controlnet_pipe(st, cn, threading.Event(), (1024, 1024, 1))
++    assert streamed == [] and b._cn_models == {}
++
++
++def test_the_size_of_a_controlnet_is_known_before_the_download(tmp_path, monkeypatch):
++    for spec, gb in (("flux-union-pro", 6.6), ("qwen-union", 3.5)):
++        cn = dc.resolve_controlnet(spec)
++        assert abs(cn.size_bytes / 1e9 - gb) < 0.05
++        assert dc.weights_mib(cn) == cn.size_bytes >> 20
++    (tmp_path / "diffusion_pytorch_model.safetensors").write_bytes(b"x" * (3 << 20))
++    (tmp_path / "diffusion_pytorch_model.fp16.safetensors").write_bytes(b"x" * (2 << 20))
++    assert dc.weights_mib(dc.ResolvedControlNet("mine", str(tmp_path), is_local = True)) == 3
++    import huggingface_hub
++
++    def offline(*a, **k):
++        raise OSError("offline")
++
++    monkeypatch.setattr(huggingface_hub.HfApi, "model_info", offline)
++    assert dc.weights_mib(dc.ResolvedControlNet("a/b", "a/b", is_local = False)) is None
++
++
++def test_the_streamed_window_is_the_two_largest_neighbouring_blocks():
++    torch = pytest.importorskip("torch")
++    from core.inference.diffusion import _controlnet_window_mib
++
++    layer = lambda mib: torch.nn.Linear(1024, mib * 256, bias = False)  # noqa: E731
++    net = torch.nn.Module()
++    net.transformer_blocks = torch.nn.ModuleList([layer(1), layer(4), layer(3)])
++    net.controlnet_blocks = torch.nn.ModuleList([layer(9)])
++    assert _controlnet_window_mib(types.SimpleNamespace(controlnet = net)) == 7
++    assert _controlnet_window_mib(object()) == 0
++
++
++@pytest.mark.parametrize("family", ["qwen-image", "flux.1"])
++def test_a_packed_gguf_transformer_adds_the_control_as_the_16_bit_one(family, tmp_path):
++    torch = pytest.importorskip("torch")
++    diffusers = pytest.importorskip("diffusers")
++    gguf = pytest.importorskip("gguf")
++    pytest.importorskip("accelerate")
++    np = pytest.importorskip("numpy")
++    from diffusers.quantizers.gguf.utils import GGUFLinear, GGUFParameter, _replace_with_gguf_linear
++
++    torch.manual_seed(0)
++    size = dict(attention_head_dim = 32, num_attention_heads = 8, num_layers = 2, joint_attention_dim = 32)
++    rows = dict(hidden_states = torch.randn(1, 16, 64), encoder_hidden_states = torch.randn(1, 4, 32))
++    if family == "flux.1":
++        make = lambda: diffusers.FluxTransformer2DModel(  # noqa: E731
++            num_single_layers = 2, pooled_projection_dim = 32, axes_dims_rope = (8, 12, 12), **size
++        )
++        ids = dict(img_ids = torch.zeros(16, 3), txt_ids = torch.zeros(4, 3))
++        rows.update(ids, pooled_projections = torch.randn(1, 32), timestep = torch.tensor([0.5]))
++    else:
++        make = lambda: diffusers.QwenImageTransformer2DModel(axes_dims_rope = (8, 12, 12), **size)  # noqa: E731
++        rows.update(img_shapes = [[(1, 4, 4)]], timestep = torch.tensor([0.5]))
++        rows.update(encoder_hidden_states_mask = torch.ones(1, 4, dtype = torch.bool))
++    dense, packed, q4 = make().eval(), make().eval(), gguf.GGMLQuantizationType.Q4_0
++    state, files = {}, {}
++    for name, value in dense.state_dict().items():
++        value = torch.randn_like(value) * 0.03
++        if value.ndim == 2 and value.shape[1] % 32 == 0 and "transformer_blocks" in name:
++            data = gguf.quants.quantize(value.numpy(), q4)
++            files[name] = GGUFParameter(torch.from_numpy(np.array(data)), quant_type = q4)
++            value = torch.from_numpy(np.array(gguf.quants.dequantize(data, q4)))
++        state[name] = value
++    dense.load_state_dict(state)
++    _replace_with_gguf_linear(packed, torch.float32, files)
++    for name, value in state.items():
++        owner, _, leaf = name.rpartition(".")
++        value = files.get(name, torch.nn.Parameter(value, requires_grad = False))
++        packed.get_submodule(owner)._parameters[leaf] = value
++    assert sum(isinstance(m, GGUFLinear) for m in packed.modules()) >= len(files) > 20
++    control = dict(controlnet_block_samples = [torch.randn(1, 16, 256) * 0.1 for _ in range(2)])
++    if family == "flux.1":
++        control["controlnet_single_block_samples"] = [torch.randn(1, 16, 256) * 0.1]
++    with torch.no_grad():
++        run = lambda m, **k: m(**rows, **k, return_dict = False)[0]  # noqa: E731
++        plain, steered = run(dense), run(dense, **control)
++        assert not torch.allclose(plain, steered, atol = 1e-3)
++        assert torch.allclose(run(packed), plain, atol = 2e-4)
++        assert torch.allclose(run(packed, **control), steered, atol = 2e-4)
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index 19cc2213668..1a8724ab3c3 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -345,6 +345,8 @@ export interface DiffusionControlNetInfo {
+   families: string[];
+   control_types: string[];
+   is_union: boolean;
++  size_bytes?: number | null;
++  downloaded?: boolean;
+ }
+ 
+ export interface DiffusionLoraInfo {
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index 9b2ba65c834..93e987e36b7 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -7868,6 +7868,7 @@ export function ImagesPage({
+                       {availableControlNets.map((c) => (
+                         <SelectItem key={c.id} value={c.id}>
+                           {c.display_name}
++                          {c.downloaded === false && c.size_bytes ? ` (${formatBytes(c.size_bytes)} download)` : ""}
+                         </SelectItem>
+                       ))}
+                     </SelectContent>
