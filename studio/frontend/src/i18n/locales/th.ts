@@ -9039,6 +9039,7 @@ export const th = {
     },
     filter: {
       format: "รูปแบบ",
+      modality: "โมดาลิตี",
       ariaLabel: "ตัวกรอง: {format}",
       ariaLabelFit: "ตัวกรอง: {format}, เฉพาะโมเดลที่ใส่ได้พอดี",
       fitOnly: "แสดงเฉพาะโมเดลที่ใส่ได้พอดี",
