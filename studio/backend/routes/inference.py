@@ -19559,6 +19559,12 @@ def _native_audio_post_handoff_free_gb(
                         return None
                     memory_reserved = getattr(device_module, "memory_reserved", None)
                     device_count = int(device_module.device_count())
+                    # The image worker's pipeline is in that process' allocator, not this one's.
+                    in_worker = getattr(type(media_backend), "device_memory_reserved", None)
+                    if in_worker is not None:
+                        worker_reserved = in_worker(media_backend)
+                        memory_reserved = worker_reserved.__getitem__
+                        device_count = len(worker_reserved)
                     if not callable(memory_reserved) or device_count <= 0:
                         return None
                     physical_ids = hardware.get_parent_visible_gpu_ids()
@@ -62004,10 +62010,10 @@ async def diffusion_generate_progress(
     ):
         return _hidden()
 
-    progress = get_active_diffusion_engine().generate_progress()
     if preview is True:  # a direct call gets the Query default object
         from core.inference.diffusion_preview import note_preview_watch
         note_preview_watch("image")
+    progress = get_active_diffusion_engine().generate_progress()
     log_media_generation_progress("image", progress)
     if not progress["active"]:
         from core.inference.flux3_prompt_upsampler import progress as upsampler_progress
