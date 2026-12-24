@@ -1,0 +1,452 @@
+diff --git a/studio/backend/core/inference/incremental_streamer.py b/studio/backend/core/inference/incremental_streamer.py
+index 37dd1e8deb..60a8dc81cb 100644
+--- a/studio/backend/core/inference/incremental_streamer.py
++++ b/studio/backend/core/inference/incremental_streamer.py
+@@ -28,6 +28,8 @@ def _line_decoder(tokenizer, decode_kwargs):
+ 
+ 
+ class IncrementalTextIteratorStreamer(TextIteratorStreamer):
++    # The reply goes on inside a text of the prompt, so the space it starts with belongs to it.
++    continued = False
+     _decoder = False  # False = unresolved, None = never splits
+     _line_ids = None  # token_cache list _decoder consumed; upstream rebinds it on every flush
+ 
+@@ -52,6 +54,10 @@ class IncrementalTextIteratorStreamer(TextIteratorStreamer):
+ 
+         if self.skip_prompt and self.next_tokens_are_prompt:
+             self.next_tokens_are_prompt = False
++            if self.continued:
++                # As after a newline: the first piece decodes after the last id before it.
++                self.token_cache = value.tolist()[-1:]
++                self.print_len = len(self.tokenizer.decode(self.token_cache, **self.decode_kwargs))
+             return
+ 
+         new_ids = value.tolist()
+diff --git a/studio/backend/core/inference/inference.py b/studio/backend/core/inference/inference.py
+index 978d374e18..c0e1d159cd 100644
+--- a/studio/backend/core/inference/inference.py
++++ b/studio/backend/core/inference/inference.py
+@@ -525,6 +525,7 @@ class ReasoningTextIteratorStreamer(IncrementalTextIteratorStreamer):
+         self._normalizer = make_reasoning_normalizer(
+             markers, in_reasoning = in_reasoning, continued = continued
+         )
++        self.continued = continued
+         # The raw decode keeps the markers, so a stop filter over it can skip the thought.
+         self.reply_thought = _mlx_reply_thought(markers = markers, opened = in_reasoning)
+         self._cancel_event = cancel_event
+@@ -2734,7 +2735,7 @@ class InferenceBackend:
+                         if not thread.is_alive():
+                             generation_complete = True
+                             output = yield from self._drain_streamer_tail(
+-                                stop_streamer, output, active_stop_token_ids
++                                stop_streamer, output, active_stop_token_ids, bool(continue_partial)
+                             )
+                             break
+                         if cancel_deadline is not None:
+@@ -2746,13 +2747,13 @@ class InferenceBackend:
+                                 break
+                             generation_complete = True
+                             output = yield from self._drain_streamer_tail(
+-                                stop_streamer, output, active_stop_token_ids
++                                stop_streamer, output, active_stop_token_ids, bool(continue_partial)
+                             )
+                             break
+                         continue
+                     if new_token:
+                         output, cleaned = self._append_stream_delta(
+-                            output, new_token, active_stop_token_ids
++                            output, new_token, active_stop_token_ids, bool(continue_partial)
+                         )
+                         yield cleaned
+             finally:
+@@ -3210,28 +3211,36 @@ class InferenceBackend:
+                 continued = continued,
+             )
+         stream_tokenizer = NativeToolTokenDecoder(tokenizer) if preserve_tool_tokens else tokenizer
+-        return IncrementalTextIteratorStreamer(
++        streamer = IncrementalTextIteratorStreamer(
+             stream_tokenizer,
+             skip_prompt = skip_prompt,
+             skip_special_tokens = not preserve_tool_tokens,
+             timeout = timeout,
+         )
++        streamer.continued = continued
++        return streamer
+ 
+     def _append_stream_delta(
+         self,
+         output: str,
+         new_token: str,
+         stop_token_ids = None,
++        continued: bool = False,
+     ):
+         """Append a streamer delta and apply response-boundary cleanup."""
+         output += new_token
+-        return output, self._clean_generated_text(output, stop_token_ids = stop_token_ids)
++        cleaned = self._clean_generated_text(output, stop_token_ids = stop_token_ids)
++        if continued and cleaned:
++            # "for" goes on with " word": stripped, the joined reply reads "forword".
++            cleaned = output[: len(output) - len(output.lstrip())] + cleaned
++        return output, cleaned
+ 
+     def _drain_streamer_tail(
+         self,
+         streamer,
+         output: str,
+         stop_token_ids = None,
++        continued: bool = False,
+     ):
+         """Drain queued streamer text after the producer exits."""
+         while True:
+@@ -3243,7 +3252,7 @@ class InferenceBackend:
+                 return output
+             if new_token:
+                 output, cleaned = self._append_stream_delta(
+-                    output, new_token, stop_token_ids = stop_token_ids
++                    output, new_token, stop_token_ids = stop_token_ids, continued = continued
+                 )
+                 yield cleaned
+ 
+@@ -3491,7 +3500,7 @@ class InferenceBackend:
+                         if not thread.is_alive():
+                             generation_complete = True
+                             output = yield from self._drain_streamer_tail(
+-                                stop_streamer, output, active_stop_token_ids
++                                stop_streamer, output, active_stop_token_ids, continued
+                             )
+                             break
+                         if cancel_deadline is not None:
+@@ -3503,13 +3512,13 @@ class InferenceBackend:
+                                 break
+                             generation_complete = True
+                             output = yield from self._drain_streamer_tail(
+-                                stop_streamer, output, active_stop_token_ids
++                                stop_streamer, output, active_stop_token_ids, continued
+                             )
+                             break
+                         continue
+                     if new_token:
+                         output, cleaned = self._append_stream_delta(
+-                            output, new_token, active_stop_token_ids
++                            output, new_token, active_stop_token_ids, continued
+                         )
+                         yield cleaned
+             finally:
+diff --git a/studio/backend/core/inference/mlx_inference.py b/studio/backend/core/inference/mlx_inference.py
+index 769026550f..7b3b089010 100644
+--- a/studio/backend/core/inference/mlx_inference.py
++++ b/studio/backend/core/inference/mlx_inference.py
+@@ -2998,6 +2998,26 @@ def _mlx_stream_detokenizer(source):
+     return independent
+ 
+ 
++def _id_before(tokenizer) -> Optional[int]:
++    """An id of a letter, to decode the first piece of a continued reply after."""
++    try:
++        return int(tokenizer.encode("a", add_special_tokens = False)[-1])
++    except Exception as exc:  # noqa: BLE001 -- third-party tokenizers vary; the space is lost as before
++        logger.debug("MLX: no id to decode a continued reply after (%s)", exc)
++        return None
++
++
++def _begin_inside_a_text(detokenizer, tokenizer) -> None:
++    """These drop the space their text begins with. A reply that goes on after "for" needs it."""
++    before = _id_before(tokenizer) if detokenizer is not None else None
++    if before is None:
++        return
++    detokenizer.add_token(before)
++    if not detokenizer.last_segment.endswith("a"):
++        # Held until the next word starts, where it would be shown.
++        detokenizer.reset()
++
++
+ @functools.cache
+ def _eager_spm_detokenizer_class():
+     from mlx_lm.tokenizer_utils import SPMStreamingDetokenizer
+@@ -3081,7 +3101,9 @@ class _MlxStreamedText:
+     Neither a denoised block, which names one id for many, nor a missing detokenizer leaves ids to
+     rebuild from; the runtime's own text stands and the allowlist cannot speak for it."""
+ 
+-    def __init__(self, detokenizer, decoder, tokenizer, stop_ids):
++    def __init__(self, detokenizer, decoder, tokenizer, stop_ids, continued = False):
++        if continued:
++            _begin_inside_a_text(detokenizer, tokenizer)
+         self._detokenizer = detokenizer
+         self._decoder = decoder
+         self._tokenizer = tokenizer
+@@ -3173,7 +3195,10 @@ class _ReplyText:
+         decoder = None,
+         stop_ids = (),
+         prefix = "",
++        after: Optional[int] = None,
+     ):
++        # The id before a continued reply: SentencePiece drops the space of a decode's first piece.
++        self._after = after
+         self._tokenizer = tokenizer
+         self._decode_kwargs = decode_kwargs
+         self._decoder = decoder
+@@ -3190,12 +3215,13 @@ class _ReplyText:
+         else:
+             self._text = IncrementalDecode(None, fallback = decoder.decode)
+         self._count = 0
++        self._lead = 0 if self._after is None else len(self._text.feed(self._after))
+         self.text = ""
+ 
+     def feed(self, token_id) -> str:
+         self._count += 1
+-        before = self._text.text
+-        whole = self._text.feed(token_id)
++        before = self._text.text[self._lead :]
++        whole = self._text.feed(token_id)[self._lead :]
+         if self._decoder is not None and token_id in self._stop_ids:
+             if not closes_an_open_envelope(self._prefix + whole, whole[len(before) :]):
+                 whole = before
+@@ -3204,7 +3230,7 @@ class _ReplyText:
+ 
+     @property
+     def stable_text(self):
+-        return getattr(self._text, "stable_text", "")
++        return getattr(self._text, "stable_text", "")[self._lead :]
+ 
+     def __call__(self, ids) -> str:
+         if len(ids) == self._count + 1:
+@@ -9282,6 +9308,7 @@ class MLXInferenceBackend:
+                 native_token_decoder,
+                 self._tokenizer,
+                 stop_token_ids,
++                continued = _resumed_partial,
+             )
+             if preserve_native_channels
+             else None
+@@ -9291,6 +9318,7 @@ class MLXInferenceBackend:
+             reply_text = None
+         elif native_token_decoder is not None:
+             reply_text = _ReplyText(
++                after = _id_before(self._tokenizer) if _resumed_partial else None,
+                 decoder = native_token_decoder,
+                 stop_ids = stop_token_ids,
+                 prefix = think_prefix,
+@@ -9311,6 +9339,7 @@ class MLXInferenceBackend:
+                         else {}
+                     ),
+                 ),
++                after = _id_before(self._tokenizer) if _resumed_partial else None,
+             )
+         normalizer = (
+             make_reasoning_normalizer(
+@@ -9669,6 +9698,7 @@ class MLXInferenceBackend:
+                 native_token_decoder,
+                 self._tokenizer,
+                 stop_token_ids,
++                continued = _resumed_partial,
+             )
+             if preserve_native_channels
+             else None
+@@ -9678,6 +9708,7 @@ class MLXInferenceBackend:
+             decode = None
+         elif native_token_decoder is not None:
+             decode = _ReplyText(
++                after = _id_before(self._tokenizer) if _resumed_partial else None,
+                 decoder = native_token_decoder,
+                 stop_ids = stop_token_ids,
+                 prefix = think_prefix,
+@@ -9696,6 +9727,7 @@ class MLXInferenceBackend:
+                         else {}
+                     ),
+                 ),
++                after = _id_before(self._tokenizer) if _resumed_partial else None,
+             )
+         if max_new_tokens is None:
+             max_tokens = self._unset_generation_budget(prompt, prompt_ids)
+@@ -10181,8 +10213,11 @@ class MLXInferenceBackend:
+                 token_decoder,
+                 self._tokenizer,
+                 _mlx_stop_token_ids(self._tokenizer, self._model),
++                continued = _continued,
+             )
+             _require_row_detokenizer(streamed)
++        elif _continued:
++            raise RowRefused("the batch drops the space a continued reply begins with")
+ 
+         return _VLMRowPlan(
+             prompt = batch_ids if batch_ids is not None else prompt,
+@@ -10425,7 +10460,13 @@ class MLXInferenceBackend:
+             else None
+         )
+         vlm_streamed_text = (
+-            _MlxStreamedText(vlm_detokenizer, vlm_token_decoder, self._tokenizer, vlm_stop_ids)
++            _MlxStreamedText(
++                vlm_detokenizer,
++                vlm_token_decoder,
++                self._tokenizer,
++                vlm_stop_ids,
++                continued = vlm_continued,
++            )
+             if vlm_token_decoder is not None
+             else None
+         )
+@@ -10563,11 +10604,13 @@ class MLXInferenceBackend:
+                         ) as responses,
+                         _vlm_prefill_scope(live, session),
+                     ):
+-                        raw_ids = [] if prompt_ids is not None else None
++                        decodes = prompt_ids is not None or (vlm_continued and vlm_streamed_text is None)
++                        raw_ids = [] if decodes else None
+                         raw_text = (
+                             _ReplyText(
+                                 self._tokenizer,
+                                 dict(skip_special_tokens = True, clean_up_tokenization_spaces = False),
++                                after = _id_before(self._tokenizer) if vlm_continued else None,
+                             )
+                             if raw_ids is not None
+                             else None
+diff --git a/studio/backend/tests/test_incremental_streamer.py b/studio/backend/tests/test_incremental_streamer.py
+index 3e9a3c243d..3dfd17cad6 100644
+--- a/studio/backend/tests/test_incremental_streamer.py
++++ b/studio/backend/tests/test_incremental_streamer.py
+@@ -309,3 +309,19 @@ def test_streamed_text_keeps_indentation(real_tokenizer, mode):
+             assert source.decode(ids[:index], skip_special_tokens = True).startswith(printed)
+         streamer.end()
+         assert "".join(text for text, _ in streamer.chunks) == full
++
++
++@pytest.mark.parametrize("name", sorted(_TOKENIZERS))
++@pytest.mark.parametrize("cut", [1, 2, 5])
++def test_a_continued_reply_decodes_after_the_end_of_the_prompt(name, cut):
++    """SentencePiece decoders drop the space of a first piece, which here is not a first piece."""
++    source = _TOKENIZERS[name]()
++    ids = source.encode("for cell in rows: print(cell)")
++    before, after = ids[:cut], ids[cut:]
++    streamer = _Incremental(source, skip_prompt = True)
++    streamer.continued = True
++    streamer.put(torch.tensor([before]))
++    for token_id in after:
++        streamer.put(torch.tensor([token_id]))
++    streamer.end()
++    assert source.decode(before) + "".join(text for text, _ in streamer.chunks) == source.decode(ids)
+diff --git a/studio/backend/tests/test_mlx_incremental_decode.py b/studio/backend/tests/test_mlx_incremental_decode.py
+index 7d42ff4173..7a4661499d 100644
+--- a/studio/backend/tests/test_mlx_incremental_decode.py
++++ b/studio/backend/tests/test_mlx_incremental_decode.py
+@@ -422,3 +422,70 @@ def test_a_cached_profile_does_not_keep_its_tokenizer_alive():
+     del tokenizer, profile
+     gc.collect()
+     assert ref() is None
++
++
++class _RuntimeDetokenizer:
++    """As mlx-lm's for byte-level tokenizers: the space its text begins with is dropped. ``holds`` keeps
++    each piece back until the next word starts, as mlx-vlm's for SentencePiece does."""
++
++    def __init__(self, tokenizer, holds = False):
++        self._tokenizer, self._holds = tokenizer, holds
++        self.reset()
++
++    def reset(self):
++        self.text, self._held, self._ids, self.offset = "", "", [], 0
++
++    def add_token(self, token_id):
++        whole = self._tokenizer.decode([*self._ids, token_id])
++        piece = whole[len(self._tokenizer.decode(self._ids)) :]
++        self._ids.append(token_id)
++        if self._holds and not piece.startswith(" "):
++            self._held += piece
++            return
++        piece, self._held = (self._held, piece) if self._holds else (piece, "")
++        self.text += piece if self.text else piece.removeprefix(" ")
++
++    def finalize(self):
++        self.text, self._held = self.text + self._held, ""
++
++    @property
++    def last_segment(self):
++        segment, self.offset = self.text[self.offset :], len(self.text)
++        return segment
++
++
++@pytest.mark.parametrize("holds", [False, True])
++def test_a_continued_mlx_reply_keeps_its_first_space(holds):
++    from core.inference import mlx_inference
++
++    source = _byte_level()
++    after = source.encode("for cell in rows")[len(source.encode("for cell")) :]
++    assert source.decode(after) == " in rows"
++
++    def reply(continued):
++        text = mlx_inference._MlxStreamedText(
++            _RuntimeDetokenizer(source, holds), NativeToolTokenDecoder(source), source, (), continued
++        )
++        return "".join(map(text.feed_token, after)) + text.finish("")
++
++    assert reply(False) == "in rows"
++    # One that holds its pieces back cannot be put inside a text: the reply is as before, no more.
++    assert reply(True) == ("in rows" if holds else " in rows")
++
++
++@pytest.mark.parametrize("name", sorted(_TOKENIZERS))
++def test_a_continued_mlx_reply_is_decoded_after_a_letter(name):
++    from core.inference import mlx_inference
++
++    source = _TOKENIZERS[name]()
++    cut = len(source.encode("for cell"))
++    before, after = (part for ids in [source.encode("for cell in rows")] for part in (ids[:cut], ids[cut:]))
++    text = mlx_inference._ReplyText(
++        source, {"skip_special_tokens": True}, after = mlx_inference._id_before(source)
++    )
++    for token_id in after:
++        text.feed(token_id)
++    kwargs = {"skip_special_tokens": True}
++    assert source.decode(before, **kwargs) + text.text == source.decode([*before, *after], **kwargs)
++    assert text.text.startswith(text.stable_text)
++    assert text([*after, *after]) == text.text and text.text.startswith(" in rows")
+diff --git a/studio/backend/tests/test_mlx_inference_backend.py b/studio/backend/tests/test_mlx_inference_backend.py
+index 996499ebda..dca95548da 100644
+--- a/studio/backend/tests/test_mlx_inference_backend.py
++++ b/studio/backend/tests/test_mlx_inference_backend.py
+@@ -4768,7 +4768,7 @@ def test_mlx_batch_rows_plan_a_raw_completion_prompt_untemplated(monkeypatch):
+     backend._make_row_cache = lambda: None
+     assert backend._batch_prompt_row(plan.prompt, None)[1] == [1, 2, 3]
+     kwargs = []
+-    monkeypatch.setattr(type(backend._tokenizer), "decode", lambda _t, _i, **kw: kwargs.append(kw))
++    monkeypatch.setattr(type(backend._tokenizer), "decode", lambda _t, _i, **kw: kwargs.append(kw) or "")
+     plan.stream._decode([7])
+     assert kwargs[-1]["clean_up_tokenization_spaces"] is False
+     monkeypatch.setattr(backend, "_render_vlm_prompt", lambda *_a, **_k: pytest.fail("templated"))
+diff --git a/studio/backend/tests/test_transformers_stop_sequences.py b/studio/backend/tests/test_transformers_stop_sequences.py
+index 45d0f05b70..59e1e2b4cc 100644
+--- a/studio/backend/tests/test_transformers_stop_sequences.py
++++ b/studio/backend/tests/test_transformers_stop_sequences.py
+@@ -610,3 +610,33 @@ def test_a_stop_quoted_in_a_native_reasoning_channel_does_not_end_the_reply(kind
+     output = "".join(wrapped)
+     assert wrapped.matched.is_set()
+     assert "Leo: hi" in output and output.rstrip().endswith("Sure.")
++
++
++@pytest.mark.parametrize("vision", [False, True])
++@pytest.mark.parametrize("start", [" in rows", "\n    in rows"])
++def test_a_continued_reply_keeps_the_space_or_line_break_it_goes_on_with(vision, start):
++    """ "for cell" goes on with " in rows". Stripped, the file the model writes reads "for cellin"."""
++    messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "for cell"}]
++    whole = {}
++    for continued in (False, True):
++        backend, _ = _backend([start, ":", " \n"], _Processor() if vision else _Tokenizer())
++        backend.format_chat_prompt = lambda *_args, **_kwargs: "PROMPT for cell"
++        reply = (
++            backend._generate_vision_response(
++                messages = messages,
++                system_prompt = "",
++                image = None,
++                temperature = 0.0,
++                top_p = 1.0,
++                top_k = 0,
++                min_p = 0.0,
++                max_new_tokens = 8,
++                repetition_penalty = 1.0,
++                continue_final_message = continued,
++            )
++            if vision
++            else backend.generate_stream("PROMPT for cell", max_new_tokens = 8, continued = continued)
++        )
++        whole[continued] = list(reply)[-1]
++    # A reply of its own is trimmed as before; the end of either is, as the model writes it again.
++    assert whole == {False: "in rows:", True: f"{start}:"}
