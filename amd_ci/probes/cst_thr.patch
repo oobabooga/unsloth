@@ -1,0 +1,380 @@
+diff --git a/tests/test_inductor_thread_compile.py b/tests/test_inductor_thread_compile.py
+new file mode 100644
+index 000000000..afe207bda
+--- /dev/null
++++ b/tests/test_inductor_thread_compile.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""unsloth_zoo/inductor_thread_compile.py: with one Inductor compile worker (Windows, a container pinned to one GPU) a
++graph's Triton kernels are compiled on threads first; Inductor's own path runs unchanged afterwards."""
++
++import os
++import subprocess
++import sys
++import threading
++
++import pytest
++import torch
++
++import unsloth_zoo.inductor_thread_compile as thread_compile
++
++inductor_config = pytest.importorskip("torch._inductor.config")
++_SWITCHES = (
++    "UNSLOTH_THREADED_KERNEL_COMPILE", "UNSLOTH_COMPILE_THREADS", "TORCHINDUCTOR_COMPILE_THREADS",
++    "UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "TRITON_INTERPRET",
++)
++
++
++@pytest.fixture(autouse = True)
++def _one_worker(monkeypatch):
++    import unsloth_zoo.temporary_patches.common as common
++
++    for name in _SWITCHES:
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(common, "_USER_COMPILE_THREADS", (None, None))
++    before = inductor_config.compile_threads
++    inductor_config.compile_threads = 1
++    monkeypatch.setattr(thread_compile, "_cpu_count", lambda: 6)
++    yield
++    inductor_config.compile_threads = before
++
++
++def _fake_class(log, fail = ()):
++    class AsyncCompile:
++        def triton(self, kernel_name, source_code, device_str = "cuda"):
++            log.append(("build", kernel_name, threading.current_thread() is threading.main_thread()))
++            if kernel_name in fail:
++                raise ValueError(kernel_name)
++            return f"kernel {kernel_name}"
++
++        def wait(self, scope):
++            log.append(("wait", sorted(k for k, v in scope.items() if isinstance(v, str))))
++
++    assert thread_compile._patch_class(AsyncCompile)
++    return AsyncCompile
++
++
++def test_kernels_are_compiled_together_and_then_built_by_inductor(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "3")
++    log, together = [], threading.Barrier(3, timeout = 30)
++
++    def fill(name, source, device):
++        together.wait()   # raises unless three run at the same time
++        log.append(("fill", name))
++
++    monkeypatch.setattr(thread_compile, "_fill_cache", fill)
++    compiler, before = _fake_class(log)(), thread_compile.threaded_kernel_count()
++    scope = {n: compiler.triton(n, f"source {n}") for n in ("a", "b", "c")}
++    scope["again"] = compiler.triton("a", "source a", device_str = "cuda")
++    scope["other"] = 5
++    compiler.wait(scope)
++    assert scope == {"a": "kernel a", "b": "kernel b", "c": "kernel c", "again": "kernel a", "other": 5}
++    assert thread_compile.threaded_kernel_count() - before == 3   # one per source
++    assert [x for x in log if x[0] == "build"] == [("build", n, True) for n in ("a", "b", "c", "a")]
++    assert log[-1] == ("wait", ["a", "again", "b", "c"])
++
++
++def test_a_failing_thread_leaves_the_kernel_to_inductor(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "2")
++    monkeypatch.setattr(thread_compile, "_load_kernel", lambda *a: 1 / 0)
++    compiler = _fake_class([], fail = ("bad",))()
++    scope = {"good": compiler.triton("good", "source good")}
++    compiler.wait(scope)
++    assert scope == {"good": "kernel good"}
++    scope = {"bad": compiler.triton("bad", "source bad")}
++    with pytest.raises(ValueError, match = "bad"):
++        compiler.wait(scope)
++
++
++def test_threads_see_the_callers_inductor_config(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "2")
++    seen = []
++    monkeypatch.setattr(thread_compile, "_fill_cache", lambda *a: seen.append(inductor_config.max_autotune_gemm_backends))
++    compiler = _fake_class([])()
++    with inductor_config.patch({"max_autotune_gemm_backends": "ATEN"}):
++        scope = {"a": compiler.triton("a", "source config")}
++        compiler.wait(scope)
++    assert seen == ["ATEN"]
++
++
++@pytest.mark.parametrize(
++    "platform, env, workers, expected",
++    [
++        ("win32", {}, 1, 6),
++        ("win32", {"UNSLOTH_THREADED_KERNEL_COMPILE": "0"}, 1, 1),
++        ("win32", {"UNSLOTH_THREADED_KERNEL_COMPILE": "9"}, 1, 9),
++        ("win32", {"user": 1}, 1, 1),
++        ("win32", {"user": 3}, 1, 3),
++        ("win32", {"TRITON_INTERPRET": "1"}, 1, 1),
++        ("win32", {}, 8, 1),   # a worker pool is on
++        ("linux", {}, 1, 1),
++        ("linux", {"UNSLOTH_FORCE_SINGLE_COMPILE_WORKER": "1", "TORCHINDUCTOR_COMPILE_THREADS": "1"}, 1, 6),
++        ("linux", {"UNSLOTH_FORCE_SINGLE_COMPILE_WORKER": "1", "UNSLOTH_COMPILE_THREADS": "1"}, 1, 1),
++        ("linux", {"UNSLOTH_FORCE_SINGLE_COMPILE_WORKER": "1", "UNSLOTH_COMPILE_THREADS": "2"}, 1, 2),
++    ],
++)
++def test_when_threads_are_used(monkeypatch, platform, env, workers, expected):
++    import unsloth_zoo.temporary_patches.common as common
++
++    env = dict(env)
++    monkeypatch.setattr(common, "_USER_COMPILE_THREADS", (env.pop("user", None), None))
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    monkeypatch.setattr(sys, "platform", platform)
++    inductor_config.compile_threads = workers
++    assert thread_compile._thread_count() == expected
++
++
++def test_off_keeps_inductors_own_result(monkeypatch):
++    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "0")
++    log = []
++    assert _fake_class(log)().triton("a", "source a") == "kernel a"
++    assert log == [("build", "a", True)]
++
++
++def test_installed_on_import_once():
++    from torch._inductor.async_compile import AsyncCompile
++
++    first = AsyncCompile.triton
++    assert getattr(first, thread_compile._FLAG)
++    assert thread_compile.patch_inductor_threaded_kernels()
++    assert AsyncCompile.triton is first
++
++
++_GPU_RUN = """
++import os, sys, torch
++import unsloth_zoo.inductor_thread_compile as t, torch._inductor.config as c
++c.compile_threads = 1
++def f(x, w):
++    y = torch.nn.functional.gelu(x * w).softmax(-1); z = (x + 1).pow(2).mean(-1, keepdim = True)
++    return (y * z).sum(0), y.cumsum(1).amax(1)
++torch.manual_seed(0); x = torch.randn(64, 96, device = "cuda", requires_grad = True); w = torch.randn(96, device = "cuda", requires_grad = True)
++def run(g):
++    a, b = g(x, w); return [a, b, *torch.autograd.grad(a.sum() + (b * b).sum(), (x, w))]
++got, want = run(torch.compile(f)), run(f)
++assert all(torch.allclose(p, q, atol = 1e-5) for p, q in zip(got, want))
++torch.save([p.detach().cpu() for p in got], sys.argv[1]); print("THREADED", t.threaded_kernel_count())
++"""
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA GPU")
++def test_compiled_results_are_the_same_on_a_gpu(tmp_path):
++    pytest.importorskip("triton")
++    outputs = []
++    for value in ("0", "4"):
++        out = tmp_path / f"{value}.pt"
++        env = dict(
++            os.environ, UNSLOTH_THREADED_KERNEL_COMPILE = value, UNSLOTH_IS_PRESENT = "1",
++            TORCHINDUCTOR_CACHE_DIR = str(tmp_path / f"i{value}"), TRITON_CACHE_DIR = str(tmp_path / f"t{value}"),
++        )
++        run = subprocess.run([sys.executable, "-c", _GPU_RUN, str(out)], env = env, capture_output = True, text = True)
++        assert run.returncode == 0, run.stderr[-3000:]
++        count = int(run.stdout.rsplit("THREADED", 1)[1])
++        assert (count == 0) if value == "0" else (count > 1)
++        outputs.append(torch.load(out))
++    assert all(torch.equal(a, b) for a, b in zip(*outputs))
+diff --git a/unsloth_zoo/inductor_thread_compile.py b/unsloth_zoo/inductor_thread_compile.py
+new file mode 100644
+index 000000000..62ad8f38d
+--- /dev/null
++++ b/unsloth_zoo/inductor_thread_compile.py
+@@ -0,0 +1,185 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Lesser General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Compile a graph's Triton kernels on threads where Inductor has one compile worker (Windows, whose worker pool needs
++fork; a container pinned to one GPU, whose workers cannot find it).
++
++Inductor then builds the kernels of a graph one after the other in this process. Triton releases the GIL in LLVM and
++ptxas, so threads can fill Triton's disk cache for all of them first; Inductor's own code runs unchanged afterwards and
++finds every binary there. A thread that fails changes nothing: Inductor compiles that kernel and raises its own error.
++
++UNSLOTH_THREADED_KERNEL_COMPILE=0 turns it off, a number above 1 sets the thread count (and turns it on wherever
++Inductor has one worker). UNSLOTH_COMPILE_THREADS=1 / TORCHINDUCTOR_COMPILE_THREADS=1 set by the user turn it off."""
++
++__all__ = ["patch_inductor_threaded_kernels", "threaded_kernel_count"]
++
++import contextvars
++import functools
++import os
++import sys
++import types
++from concurrent.futures import ThreadPoolExecutor
++
++_FLAG = "_unsloth_threaded_kernels"
++_MAX_THREADS = 16
++_COUNT = [0]
++
++
++def threaded_kernel_count():
++    """Kernels handed to threads so far in this process."""
++    return _COUNT[0]
++
++
++def _cpu_count():
++    try:
++        return len(os.sched_getaffinity(0))
++    except (AttributeError, OSError):
++        return getattr(os, "process_cpu_count", os.cpu_count)() or 1
++
++
++def _thread_count():
++    """Threads to use now; 1 = leave the compile to Inductor."""
++    value = os.environ.get("UNSLOTH_THREADED_KERNEL_COMPILE", "").strip().lower()
++    if value in ("0", "off", "false", "no") or os.environ.get("TRITON_INTERPRET", "0") == "1":
++        return 1
++    import torch._inductor.config as inductor_config
++
++    if (getattr(inductor_config, "compile_threads", 1) or 2) > 1:
++        return 1  # Inductor's worker pool is on
++    if getattr(inductor_config.triton, "proton_profiling", False):
++        return 1
++    if value.isdigit() and int(value) > 1:
++        return int(value)
++    if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1":
++        # unsloth sets TORCHINDUCTOR_COMPILE_THREADS=1 itself here, so only Unsloth's own variable is the user's word.
++        requested = os.environ.get("UNSLOTH_COMPILE_THREADS", "").strip()
++        requested = int(requested) if requested.isdigit() and int(requested) > 0 else None
++    elif sys.platform == "win32":
++        from unsloth_zoo.temporary_patches.common import requested_compile_threads
++
++        requested = requested_compile_threads()
++    else:
++        return 1
++    return min(_MAX_THREADS, _cpu_count() if requested is None else requested)
++
++
++@functools.lru_cache(1)
++def _pool(threads):
++    return ThreadPoolExecutor(threads, thread_name_prefix = "unsloth_kernel_compile")
++
++
++def _load_kernel(kernel_name, source_code):
++    """The generated kernel from a module object of our own: Inductor keeps and later uses the one it loads itself."""
++    from torch._inductor.codecache import PyCodeCache
++
++    key, path = PyCodeCache.write(source_code)
++    with open(path) as file:
++        code = compile(file.read(), path, "exec", dont_inherit = True)
++    module = types.ModuleType(f"unsloth_kernel_compile.{key}")
++    module.__file__ = path
++    exec(code, module.__dict__, module.__dict__)
++    return getattr(module, kernel_name)
++
++
++def _fill_cache(kernel_name, source_code, device):
++    try:
++        import torch
++
++        if device is not None and torch.cuda.current_device() != device:
++            torch.cuda.set_device(device)
++        _load_kernel(kernel_name, source_code).precompile(warm_cache_only = True)
++        return True
++    except Exception:
++        return False
++
++
++class _Pending:
++    """Stands in the generated module's globals until async_compile.wait()."""
++
++    def __init__(self, future, build):
++        self.future, self.build = future, build
++
++    def result(self, *args, **kwargs):
++        self.future.result()
++        return self.build()
++
++
++def patch_inductor_threaded_kernels():
++    """Idempotent. False when this torch has no AsyncCompile to patch."""
++    try:
++        from torch._inductor import async_compile
++        from torch._inductor.codecache import PyCodeCache
++    except Exception:
++        return False
++    return hasattr(PyCodeCache, "write") and _patch_class(getattr(async_compile, "AsyncCompile", None))
++
++
++def _patch_class(cls):
++    triton, wait = getattr(cls, "triton", None), getattr(cls, "wait", None)
++    if triton is None or wait is None:
++        return False
++    if getattr(triton, _FLAG, False):
++        return True
++
++    @functools.wraps(triton)
++    def threaded_triton(self, kernel_name, source_code, *args, **kwargs):
++        def build():
++            return triton(self, kernel_name, source_code, *args, **kwargs)
++
++        try:
++            threads = _thread_count()
++            device = kwargs.get("device_str", args[0] if args else "cuda")
++            if threads <= 1 or not str(device).startswith("cuda"):
++                return build()
++            submitted = self.__dict__.setdefault("_unsloth_kernels", {})
++            future = submitted.get(source_code)
++            if future is None:
++                import torch
++                from torch._inductor import async_compile
++
++                # Inductor names Triton's ptxas and libdevice in the environment first; both are part of the cache key.
++                for name in ("_set_triton_ptxas_path", "_set_triton_libdevice_path"):
++                    getattr(async_compile, name, lambda: None)()
++                index = torch.cuda.current_device() if torch.cuda.is_available() else None
++                # The caller's context carries Inductor's per thread config (torch 2.12+).
++                future = submitted[source_code] = _pool(threads).submit(
++                    contextvars.copy_context().run, _fill_cache, kernel_name, source_code, index
++                )
++                _COUNT[0] += 1
++        except Exception:
++            return build()
++        return _Pending(future, build)
++
++    @functools.wraps(wait)
++    def threaded_wait(self, scope):
++        for name, value in list(scope.items()):
++            if type(value) is _Pending:
++                scope[name] = value.result()
++        self.__dict__.pop("_unsloth_kernels", None)
++        return wait(self, scope)
++
++    setattr(threaded_triton, _FLAG, True)
++    cls.triton, cls.wait = threaded_triton, threaded_wait
++    return True
++
++
++try:
++    patch_inductor_threaded_kernels()
++except Exception as error:
++    if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
++        from unsloth_zoo.log import logger
++
++        logger.warning(f"Unsloth: Could not compile Triton kernels on threads: {error}")
+diff --git a/unsloth_zoo/temporary_patches/__init__.py b/unsloth_zoo/temporary_patches/__init__.py
+index 696e43553..d3d2967dd 100644
+--- a/unsloth_zoo/temporary_patches/__init__.py
++++ b/unsloth_zoo/temporary_patches/__init__.py
+@@ -82,6 +82,7 @@ from .flex_attention_bwd import *
+ from .inductor_stride_guard import *
+ from .grouped_mm_fallback_backward import *
+ from .inductor_nonowning_inplace import *
++from ..inductor_thread_compile import patch_inductor_threaded_kernels
+ from .remote_code_vlm import *
+ from .vl_video_rope_index import *
+ # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
