@@ -1,0 +1,321 @@
+diff --git a/tests/test_bnb_shim.py b/tests/test_bnb_shim.py
+index ee278d17d4..edf45187a5 100644
+--- a/tests/test_bnb_shim.py
++++ b/tests/test_bnb_shim.py
+@@ -448,6 +448,85 @@ def test_torch_adam_path_matches_float64_oracle():
+     assert out["worst_rel"] < 1e-5, out
+ 
+ 
++def test_torch_adam_steps_small_weights_together_with_the_same_bits():
++    """Without Triton, step() handles many weights in one go; the search for the nearest code is a lookup now."""
++    out = run(
++        """
++        shim.install()
++        import io, torch, bitsandbytes as bnb
++        from bitsandbytes.optim import _adam_torch as A, optimizer as O
++
++        def search(code, x, signed):  # bitsandbytes' quantize_2D, step by step
++            pivot = torch.full(x.shape, 127); high = torch.full_like(pivot, 255); low = torch.zeros_like(pivot)
++            lower = torch.full_like(x, -1.0 if signed else 0.0); upper = torch.ones_like(x); val = code[pivot]
++            for k in range(7):
++                up = x > val
++                low = torch.where(up, pivot, low); lower = torch.where(up, val, lower)
++                high = torch.where(up, high, pivot); upper = torch.where(up, upper, val)
++                pivot = torch.where(up, pivot + (64 >> k), pivot - (64 >> k)); val = code[pivot]
++            return torch.where(x > val, torch.where(x > (upper + val) * 0.5, high, pivot),
++                               torch.where(x < (lower + val) * 0.5, low, pivot))
++
++        torch.manual_seed(0)
++        codes = []
++        for signed in (True, False):
++            code = bnb.functional.create_dynamic_map(signed = signed)
++            middle = (code[1:] + code[:-1]) * 0.5
++            x = [middle, code, torch.tensor([float("nan"), 0.0, -0.0, 1.0, -1.0, (code[254] + 1) / 2])]
++            for way in (float("inf"), -float("inf")):
++                x.append(torch.nextafter(middle, torch.tensor(way)))
++            x = torch.cat([*x, torch.rand(100000) * 2 - 1, torch.randn(100000) * 1e-4])
++            codes.append(torch.equal(search(code, x, signed), A.quantize_2d_torch(code, x, signed)))
++
++        def train(together, resume = False):
++            O._steps_together = (lambda *a: False) if not together else real
++            torch.manual_seed(0)
++            shapes = [(16, 1024), (1024, 16), (16, 1023), (77, 77), (33,), (1100, 1000)] * 3
++            ps = [torch.nn.Parameter(torch.randn(s) * 0.1) for s in shapes]
++            make = lambda: bnb.optim.AdamW8bit([dict(params = ps[:9], lr = 1e-2), dict(params = ps[9:])], lr = 1e-3)
++            opt = make()
++            for i in range(4):
++                if resume and i == 2:
++                    file = io.BytesIO(); torch.save(opt.state_dict(), file); file.seek(0)
++                    opt = make(); opt.load_state_dict(torch.load(file, weights_only = False))
++                for j, p in enumerate(ps):
++                    p.grad = torch.randn(p.shape) * 10.0 ** -(j % 7) if (i, j) != (1, 2) else None
++                opt.step()
++            maps = {id(opt.state[p]["qmap1"]) for p in ps if "qmap1" in opt.state[p]}
++            state = [opt.state[p][k] for p in ps for k in ("state1", "state2", "absmax1", "absmax2") if k in opt.state[p]]
++            return [p.detach() for p in ps] + state, len(maps)
++
++        real, launches, one = O._steps_together, [], A.adam_8bit_blockwise_torch
++        A.adam_8bit_blockwise_torch = lambda *a, **k: (launches.append(1), one(*a, **k))[1]
++        alone, _ = train(False)
++        launches.clear()
++        many, maps = train(True)
++        count = len(launches)
++        again, maps_again = train(True, resume = True)
++        same = lambda a, b: len(a) == len(b) and all(torch.equal(x, y) for x, y in zip(a, b))
++
++        def shared(together):  # one weight twice, two weights over the same memory: one after the other
++            O._steps_together = real if together else (lambda *a: False)
++            memory = torch.linspace(-1, 1, 10000)
++            twice = torch.nn.Parameter(torch.ones(5000))
++            for ps in ([twice, twice], [torch.nn.Parameter(memory[:6000]), torch.nn.Parameter(memory[4000:])]):
++                opt = bnb.optim.AdamW8bit([dict(params = ps)], lr = 1e-2)
++                for p in ps:
++                    p.grad = torch.linspace(-1, 1, p.numel())
++                opt.step()
++            return [memory, twice.detach()]
++        print("OUT " + json.dumps(dict(codes = codes, many = same(alone, many), again = same(alone, again),
++                                       shared = same(shared(False), shared(True)),
++                                       maps = [maps, maps_again], count = count)))
++        """
++    )
++    assert out["codes"] == [True, True], out
++    assert out["many"] and out["again"] and out["shared"], out
++    assert out["maps"] == [1, 1], out
++    # 4 steps of 15 weights with 8-bit state
++    assert out["count"] <= 4 * 8, out
++
++
+ def test_auto_without_gpu_does_nothing():
+     out = run(
+         """
+diff --git a/unsloth/bnb_shim/bitsandbytes/optim/_adam_torch.py b/unsloth/bnb_shim/bitsandbytes/optim/_adam_torch.py
+index cf64d82439..e9e6681e5a 100644
+--- a/unsloth/bnb_shim/bitsandbytes/optim/_adam_torch.py
++++ b/unsloth/bnb_shim/bitsandbytes/optim/_adam_torch.py
+@@ -13,11 +13,18 @@ import os
+ 
+ import torch
+ 
+-__all__ = ["adam_8bit_blockwise_torch", "adam_32bit_torch", "quantize_2d_torch"]
++__all__ = [
++    "adam_8bit_blockwise_torch",
++    "adam_8bit_many_torch",
++    "adam_32bit_torch",
++    "quantize_2d_torch",
++]
+ 
+ BLOCKSIZE = 256
+ # Blocks per chunk, bounding the float temporaries on large weights.
+ _CHUNK_BLOCKS = 1 << 14
++# Weights stepped as one, up to this many elements: a launch per weight and operation costs more than the maths.
++_MANY = 1 << 20
+ 
+ 
+ def _scalars(step, lr, beta1, beta2, weight_decay, dtype, device):
+@@ -32,29 +39,20 @@ def _scalars(step, lr, beta1, beta2, weight_decay, dtype, device):
+     return beta1, beta2, correction2, step_size, decay
+ 
+ 
++def _boundaries(code, signed):
++    """x takes the code number of boundaries below it. They are the midpoints of bitsandbytes' search, which ends
++    on an even code and moves off it only strictly past a midpoint: an exact midpoint goes to the even code."""
++    upper = torch.cat((code[1:-1], code.new_ones(1)))  # its search starts with 1.0 as the upper end
++    middle = (code[:-1] + upper) * 0.5
++    below = torch.nextafter(middle, middle.new_full((), -float("inf")))
++    odd = torch.arange(middle.numel(), device = code.device) % 2 == 1
++    return torch.where(odd, below, middle)
++
++
+ def quantize_2d_torch(code, x, signed):
+-    """bitsandbytes' quantize_2D: binary search over the sorted 256-entry code, nearer side by
+-    midpoint. Returns int64 codes."""
+-    pivot = torch.full(x.shape, 127, dtype = torch.long, device = x.device)
+-    upper_pivot = torch.full_like(pivot, 255)
+-    lower_pivot = torch.zeros_like(pivot)
+-    lower = torch.full_like(x, -1.0 if signed else 0.0)
+-    upper = torch.ones_like(x)
+-    val = code[pivot]
+-    for k in range(7):
+-        up = x > val
+-        lower_pivot = torch.where(up, pivot, lower_pivot)
+-        lower = torch.where(up, val, lower)
+-        upper_pivot = torch.where(up, upper_pivot, pivot)
+-        upper = torch.where(up, upper, val)
+-        pivot = torch.where(up, pivot + (64 >> k), pivot - (64 >> k))
+-        val = code[pivot]
+-    up = x > val
+-    return torch.where(
+-        up,
+-        torch.where(x > (upper + val) * 0.5, upper_pivot, pivot),
+-        torch.where(x < (lower + val) * 0.5, lower_pivot, pivot),
+-    )
++    """bitsandbytes' quantize_2D: the nearer of the sorted 256-entry code by midpoint. Returns int64 codes."""
++    q = torch.bucketize(x.contiguous(), _boundaries(code, signed))
++    return q.masked_fill_(torch.isnan(x), 0)
+ 
+ 
+ def decay_first():
+@@ -169,6 +167,55 @@ def adam_8bit_blockwise_torch(
+         flat_2[lo:hi] = q2.reshape(-1)[:valid].to(torch.uint8)
+ 
+ 
++def _side_by_side(tensors, pads, value):
++    """One flat copy, every tensor padded to whole blocks as adam_8bit_blockwise_torch pads one."""
++    first = tensors[0]
++    fill = first.new_full((BLOCKSIZE,), value)
++    parts = []
++    for t, pad in zip(tensors, pads):
++        parts.append(t.reshape(-1))
++        if pad:
++            parts.append(fill[:pad])
++    return torch.cat(parts)
++
++
++@torch.no_grad()
++def adam_8bit_many_torch(
++    members,
++    *scalars,
++    v_floor = False,
++):
++    """adam_8bit_blockwise_torch for many small weights of one device, dtype, code and hyperparameters, with the same
++    bits. members: (p, g, state1, state2, qmap1, qmap2, absmax1, absmax2); scalars: step ... weight_decay."""
++    while members:
++        count = total = 0
++        while count < len(members) and (not count or total + members[count][0].numel() <= _MANY):
++            total += members[count][0].numel()
++            count += 1
++        part, members = members[:count], members[count:]
++        if count == 1:
++            adam_8bit_blockwise_torch(*part[0], *scalars, v_floor = v_floor)
++            continue
++        p, g, state1, state2, qmap1, qmap2, absmax1, absmax2 = zip(*part)
++        pads = [-t.numel() % BLOCKSIZE for t in p]
++        flat = [
++            _side_by_side(p, pads, 0),
++            _side_by_side(g, pads, 0),
++            _side_by_side(state1, pads, 128),
++            _side_by_side(state2, pads, 0),
++        ]
++        absmaxes = [torch.cat([a.reshape(-1) for a in absmax]) for absmax in (absmax1, absmax2)]
++        adam_8bit_blockwise_torch(*flat, qmap1[0], qmap2[0], *absmaxes, *scalars, v_floor = v_floor)
++        sizes = [n for t, pad in zip(p, pads) for n in ((t.numel(), pad) if pad else (t.numel(),))]
++        keep = [k for pad in pads for k in ((True, False) if pad else (True,))]
++        for home, new in ((p, flat[0]), (state1, flat[2]), (state2, flat[3])):
++            new = [t for t, k in zip(new.split(sizes), keep) if k]
++            torch._foreach_copy_([t.view(-1) for t in home], new)
++        blocks = [a.numel() for a in absmax1]
++        for home, new in ((absmax1, absmaxes[0]), (absmax2, absmaxes[1])):
++            torch._foreach_copy_([t.view(-1) for t in home], new.split(blocks))
++
++
+ @torch.no_grad()
+ def adam_32bit_torch(
+     p,
+diff --git a/unsloth/bnb_shim/bitsandbytes/optim/optimizer.py b/unsloth/bnb_shim/bitsandbytes/optim/optimizer.py
+index df54ce20a3..b14fb662d8 100644
+--- a/unsloth/bnb_shim/bitsandbytes/optim/optimizer.py
++++ b/unsloth/bnb_shim/bitsandbytes/optim/optimizer.py
+@@ -28,7 +28,7 @@ import torch
+ 
+ from .. import functional as F
+ from ..cextension import _is_rocm_torch
+-from ._adam_torch import adam_8bit_blockwise_torch, adam_32bit_torch
++from ._adam_torch import adam_8bit_blockwise_torch, adam_8bit_many_torch, adam_32bit_torch
+ from ._lion_ademamix_torch import (
+     ademamix_8bit_blockwise_torch,
+     ademamix_32bit_torch,
+@@ -1033,6 +1033,50 @@ def _active_ids(members):
+     return tuple(id(p) for _, p, _ in members)
+ 
+ 
++_TOGETHER = "_unsloth_steps_together"
++
++
++def _steps_together(optimizer, step):
++    """Whether nobody can look at a weight between its update_step and the end of step()."""
++    return (
++        not torch.is_tensor(step)
++        and type(optimizer).update_step is Optimizer2State.update_step
++        and "update_step" not in vars(optimizer)
++    )
++
++
++def _step_together(optimizer, members):
++    """The 8-bit Adam steps update_step left for the end of step(), without Triton: same bits as one by one."""
++    if not members:
++        return
++    # A loaded checkpoint holds one copy of the codes per weight.
++    for key, name in (("qmap1", "dynamic"), ("qmap2", "udynamic")):
++        for _, _, state, *_ in members:
++            own = optimizer.name2qmap.get(name)
++            if own is not None and state[key] is not own:
++                own = optimizer.name2qmap[name] = own.to(state[key].device)
++                if torch.equal(state[key], own):
++                    state[key] = own
++    apart = _overlapping([m[0] for m in members])
++    groups = {}
++    for i, (p, grad, state, *scalars) in enumerate(members):
++        maps = state["qmap1"], state["qmap2"]
++        key = (i if apart else 0, p.device, p.dtype, id(maps[0]), id(maps[1]), *scalars)
++        tensors = (
++            p,
++            grad,
++            state["state1"],
++            state["state2"],
++            *maps,
++            state["absmax1"],
++            state["absmax2"],
++        )
++        groups.setdefault(key, []).append(tensors)
++    for key, tensors in groups.items():
++        *scalars, floor = key[5:]
++        adam_8bit_many_torch(tensors, *scalars, v_floor = floor)
++
++
+ def _overlapping(params):
+     """Any weight listed twice, or two weights whose memory overlaps."""
+     if len({id(p) for p in params}) != len(params):
+@@ -1314,15 +1358,20 @@ class Optimizer8bit(torch.optim.Optimizer):
+         self._unsloth_preflight_overrides()
+         if _multi_tensor_step(self):
+             return loss
+-        for gindex, group in enumerate(self.param_groups):
+-            for pindex, p in enumerate(group["params"]):
+-                if p.grad is None:
+-                    continue
+-                state = self.state[p]
+-                if len(state) == 0:
+-                    self.init_state(group, p, gindex, pindex)
+-                self.prefetch_state(p)
+-                self.update_step(group, p, gindex, pindex)
++        self.__dict__[_TOGETHER] = []
++        try:
++            for gindex, group in enumerate(self.param_groups):
++                for pindex, p in enumerate(group["params"]):
++                    if p.grad is None:
++                        continue
++                    state = self.state[p]
++                    if len(state) == 0:
++                        self.init_state(group, p, gindex, pindex)
++                    self.prefetch_state(p)
++                    self.update_step(group, p, gindex, pindex)
++        finally:
++            # also after an error: the weights before it have their step counted
++            _step_together(self, self.__dict__.pop(_TOGETHER))
+         # No per-parameter device sync: the kernels run on the current stream (nothing is paged).
+         return loss
+ 
+@@ -1600,7 +1649,12 @@ class Optimizer2State(Optimizer8bit):
+                 # a dtype / layout the kernels do not take steps this weight with torch ops
+                 if type(error).__name__ != "Adam8bitUnsupported" and not _triton_failed(error):
+                     raise
+-        if eight:
++        together = self.__dict__.get(_TOGETHER)
++        if eight and together is not None and _steps_together(self, step):
++            together.append(
++                (p, grad, state, step, lr, beta1, beta2, eps, weight_decay, _v_floor_of(p))
++            )
++        elif eight:
+             adam_8bit_blockwise_torch(
+                 p,
+                 grad,
