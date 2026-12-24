@@ -1,0 +1,1732 @@
+diff --git a/studio/backend/core/inference/diffusion_flux3_step_kernels.py b/studio/backend/core/inference/diffusion_flux3_step_kernels.py
+index 7e9ceb9a2cd..9a88a84858a 100644
+--- a/studio/backend/core/inference/diffusion_flux3_step_kernels.py
++++ b/studio/backend/core/inference/diffusion_flux3_step_kernels.py
+@@ -280,10 +280,12 @@ def _layers(block: Any) -> tuple:
+     return attn.to_q, attn.to_k, attn.to_v, ff.linear_in, ff.linear_out, attn.to_out[0]
+ 
+ 
+-def _plain_rec(linear: Any) -> Optional[tuple]:
++def _plain_rec(linear: Any, off: bool = False) -> Optional[tuple]:
++    """The swap record of ``linear`` or of a LoRA layer's base (``off``: only while its adapters are off)."""
+     from . import diffusion_int8_gemm as gemm
+ 
+-    rec = gemm._swapped_rec(linear)
++    linear = gemm.lora_base(linear, off)
++    rec = None if linear is None else gemm._swapped_rec(linear)
+     if rec is None or rec[0] != "v2" or rec[1] != GROUP or not rec[2] or linear.bias is not None:
+         return None
+     return rec
+@@ -326,7 +328,7 @@ def run(block: Any, ctx: Any, x: Any, cmod: Any, mod: Any, rope: Any) -> Optiona
+         return None
+     if torch.is_grad_enabled() and x.requires_grad:
+         return None
+-    attn, recs = block.attn, [_plain_rec(m) for m in _layers(block)]
++    attn, recs = block.attn, [_plain_rec(m, off = True) for m in _layers(block)]
+     if any(r is None for r in recs) or gemm._hooked(attn) or gemm._hooked(block.ff):
+         return None
+     proc = attn.processor
+@@ -424,9 +426,8 @@ def install(transformer: Any, logger: Any = None) -> int:
+         mine = active
+         if "qkv" in mine:
+             held = attn.__dict__.get(_QKV_ATTR)
+-            merged = (
+-                held[3] if held else gemm.merge_payloads((attn.to_q, attn.to_k, attn.to_v), logger)
+-            )
++            bases = tuple(gemm.lora_base(m) for m in (attn.to_q, attn.to_k, attn.to_v))
++            merged = held[3] if held else gemm.merge_payloads(bases, logger)
+             if merged is None:
+                 mine = tuple(v for v in mine if v != "qkv")
+             else:
+diff --git a/studio/backend/core/inference/diffusion_flux_convrot_fused.py b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+index 29e105c01d4..8a57e8325dc 100644
+--- a/studio/backend/core/inference/diffusion_flux_convrot_fused.py
++++ b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+@@ -162,7 +162,7 @@ def fused_qkv_disabled() -> bool:
+ 
+ 
+ def _merged_qkv(attn: Any) -> Any:
+-    """Merged Q / K / V rows while the projections are still the merged modules (LoRA / replaced: three GEMMs)."""
++    """Merged Q / K / V rows while the projections are still the merged modules (replaced: three GEMMs)."""
+     rec = attn.__dict__.get(_QKV_ATTR)
+     if rec is None:
+         return None
+@@ -208,7 +208,8 @@ def merge_qkv(transformer: Any, logger: Any = None) -> int:
+             count += 1
+             continue
+         parts = (m.to_q, m.to_k, m.to_v)
+-        merged = _gemm.merge_payloads(parts, logger)
++        bases = tuple(_gemm.lora_base(p) for p in parts)
++        merged = None if None in bases else _gemm.merge_payloads(bases, logger)
+         if merged is not None:
+             m.__dict__[_QKV_ATTR] = (*parts, merged)
+             count += 1
+@@ -290,8 +291,11 @@ def _has(fn: Any, key: str) -> bool:
+ 
+ 
+ def _rotated(lin: Any) -> bool:
+-    """``lin`` is a swapped rotated int8 Linear whose act quant the fused rotation covers, or a native int8 Linear on
+-    the ROCm RDNA or eager NVIDIA W8A8 kernels (``shared_rotq_linears`` shares its rotation + act quant)."""
++    """``lin`` (a LoRA layer: its base) is a swapped rotated int8 Linear whose act quant the fused rotation covers, or a
++    native int8 Linear on the ROCm RDNA or eager NVIDIA W8A8 kernels (``shared_rotq_linears`` shares its quant)."""
++    lin = _gemm.lora_base(lin)
++    if lin is None:
++        return False
+     if _gemm.rdna_native_rotated(lin):
+         return True
+     if (
+@@ -1254,6 +1258,7 @@ def install(transformer: Any, logger: Any = None) -> dict:
+     ):
+         return result
+     try:
++        _gemm.resolve_peft_forward()  # before any trace: the gates look through LoRA layers
+         result["rotated"] = _rotated_linears(transformer)
+         if not result["rotated"]:
+             if type(transformer).__name__ == "Flux3Transformer2DModel" and _merged_candidates(
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index e13d2997d1a..93596a7f41b 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4369,11 +4369,23 @@ def lora_split(module: Any) -> Optional[tuple]:
+     return base, names
+ 
+ 
++def lora_base(module: Any, off: bool = False) -> Any:
++    """The base Linear of a LoRA layer (``module`` itself when it is none), None for a layer ``lora_split`` refuses and,
++    with ``off``, for one with an active adapter."""
++    split = lora_split(module)
++    return None if split is None or (off and split[1]) else split[0]
++
++
+ def lora_output(module: Any, adapters: tuple, x: Any, result: Any) -> Any:
+-    """PEFT's ``lora.Linear.forward`` after its ``base_layer(x)`` call, op for op: the shared paths run the base GEMM
+-    themselves and then add the adapters exactly as the wrapper would."""
++    """``lora.Linear.forward`` after its ``base_layer(x)`` call, op for op: the shared paths run the base GEMM themselves
++    and then add the adapters exactly as the wrapper would (PEFT's sum, or Studio's addmm epilogue once installed)."""
+     if not adapters:
+         return result
++    if getattr(type(module).forward, "_unsloth_original", None) is not None:
++        from .diffusion_lora_addmm import add_adapters
++        y = add_adapters(module, x, result)
++        if y is not None:
++            return y
+     torch_result_dtype = result.dtype
+     for name in adapters:
+         lora_A = module.lora_A[name]
+@@ -4500,6 +4512,26 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+     ]
+ 
+ 
++def _rdna_lora_sums(x: Any, linears: tuple, splits: list) -> Optional[list]:
++    """The layers' outputs with their adapters added inside the RDNA GEMMs (``diffusion_rdna_lora``), or None."""
++    if not all(rdna_native_rotated(sp[0]) for sp in splits):
++        return None
++    if any(
++        sp[1] and not hasattr(type(m).forward, "_unsloth_original")
++        for m, sp in zip(linears, splits)
++    ):
++        return None
++    from . import diffusion_lora_addmm, diffusion_rdna_lora
++
++    actives = []
++    for m, sp in zip(linears, splits):
++        active = diffusion_lora_addmm._active(m, x) if sp[1] else []
++        if active is None:
++            return None
++        actives.append(active)
++    return diffusion_rdna_lora.sums(x, tuple(sp[0] for sp in splits), linears, actives)
++
++
+ class _MergedWeight:
+     """Merged rows as a weight for the CUTLASS race; other attributes come from the first part."""
+ 
+@@ -4610,9 +4642,10 @@ def shared_rotq_linears(
+     if any(sp is None for sp in splits):
+         return None
+     if any(sp[0] is not m for sp, m in zip(splits, linears)):
+-        if merged is not None:
+-            return None
+-        outs = shared_rotq_linears(x, tuple(sp[0] for sp in splits))
++        outs = _rdna_lora_sums(x, linears, splits)
++        if outs is not None:
++            return outs
++        outs = shared_rotq_linears(x, tuple(sp[0] for sp in splits), merged)
+         if outs is None:
+             return None
+         return [lora_output(m, sp[1], x, y) for m, sp, y in zip(linears, splits, outs)]
+@@ -4686,11 +4719,8 @@ def _swiglu_down(down: Any, gate: Any, value: Any) -> Optional[Any]:
+     adapter on: its input product is needed; one with its adapters off runs its base Linear)."""
+     import torch
+ 
+-    split = lora_split(down)
+-    if split is None or split[1]:
+-        return None
+-    down = split[0]
+-    rec = _swapped_rec(down)
++    down = lora_base(down, off = True)
++    rec = None if down is None else _swapped_rec(down)
+     if rec is None:
+         return None
+     kind, group, rotq, weight, fused = rec
+@@ -4728,7 +4758,8 @@ def producer_linear(down: Any, prefix: Any, gate: Any, value: Any) -> Optional[A
+     ``[B, S, H, D]`` as the attention backend returned it."""
+     import torch
+ 
+-    rec = _swapped_rec(down)
++    down = lora_base(down, off = True)
++    rec = None if down is None else _swapped_rec(down)
+     if rec is None:
+         return None
+     kind, group, rotq, weight, fused = rec
+@@ -4771,7 +4802,8 @@ def gelu_linear(down: Any, prefix: Any, gate: Any) -> Optional[Any]:
+     (caller: stock). ``gate``: ``[..., F]`` projection output; ``prefix``: the attention output ``[B, S, H, D]``."""
+     import torch
+ 
+-    rec = _swapped_rec(down)
++    down = lora_base(down, off = True)
++    rec = None if down is None else _swapped_rec(down)
+     if rec is None:
+         return None
+     kind, group, rotq, weight, fused = rec
+diff --git a/studio/backend/core/inference/diffusion_lora_addmm.py b/studio/backend/core/inference/diffusion_lora_addmm.py
+index 64c302fb977..adb4c98621c 100644
+--- a/studio/backend/core/inference/diffusion_lora_addmm.py
++++ b/studio/backend/core/inference/diffusion_lora_addmm.py
+@@ -114,71 +114,92 @@ def _plain_adapters(layer: Any, x: Any) -> Any:
+     return active
+ 
+ 
++def _active(layer: Any, x: Any) -> Any:
++    """The active adapters when the epilogue path takes this call, else None (PEFT's forward)."""
++    import torch
++
++    # autograd (training, or a grad-mode call) keeps PEFT's graph
++    if not _enabled_now() or x.dim() < 2 or torch.is_grad_enabled():
++        return None
++    device_type = x.device.type
++    if _autocast_on(device_type) and torch.get_autocast_dtype(device_type) != x.dtype:
++        # autocast would also recast the base output (a bf16 base overflows under fp16); defer to PEFT
++        return None
++    return _plain_adapters(layer, x)
++
++
++def _add(layer: Any, x: Any, result: Any, active: list) -> Any:
++    """``result`` (the base layer's output) plus the ``active`` adapters."""
++    import torch
++
++    if not active:
++        return result
++    if (
++        type(result) is not torch.Tensor
++        or result.dtype != x.dtype
++        or result.requires_grad
++        or result.shape[:-1] != x.shape[:-1]
++    ):
++        # Rare base layers (a subclass output, another dtype): PEFT's own sum on the output already computed.
++        # PEFT casts its sum back to the base output's dtype.
++        _count(1)
++        result_dtype = result.dtype
++        for a in active:
++            result = result + layer.lora_B[a](layer.lora_A[a](x)) * layer.scaling[a]
++        return result.to(result_dtype)
++    _count(0)
++    x2 = x.reshape(-1, x.shape[-1])
++    out = result.reshape(-1, result.shape[-1])
++    first = active[0]
++    if len(active) == 1 and not isinstance(layer.scaling[first], torch.Tensor):
++        h = x2 @ layer.lora_A[first].weight.t()
++        out = torch.addmm(out, h, layer.lora_B[first].weight.t(), alpha = float(layer.scaling[first]))
++        return out.view(result.shape)
++    # a tensor scale is read at run time, so a weight change neither recompiles nor recaptures
++    if len(active) == 1:
++        a_cat, b_cat = layer.lora_A[first].weight, layer.lora_B[first].weight
++    else:
++        a_cat = torch.cat([layer.lora_A[a].weight for a in active])
++        b_cat = torch.cat([layer.lora_B[a].weight for a in active], dim = 1)
++    scales = []
++    for a in active:
++        s = layer.scaling[a]
++        rank = layer.lora_A[a].weight.shape[0]
++        if isinstance(s, torch.Tensor):
++            scales.append(s.to(torch.float32).reshape(1).expand(rank))
++        else:
++            scales.append(torch.full((rank,), float(s), dtype = torch.float32, device = x.device))
++    scale = scales[0] if len(scales) == 1 else torch.cat(scales)
++    h = x2 @ a_cat.t()
++    if h.dtype == torch.float16:
++        # h * scale can pass fp16's 65504 where PEFT's scaled delta does not: fold the scale into B instead
++        out = torch.addmm(out, h, (b_cat.float() * scale).to(h.dtype).t())
++    else:
++        out = torch.addmm(out, (h.float() * scale).to(h.dtype), b_cat.t())
++    return out.view(result.shape)
++
++
++def add_adapters(layer: Any, x: Any, result: Any) -> Any:
++    """What the patched forward returns for ``x`` when its base layer gave ``result``; None: PEFT's own sum."""
++    active = _active(layer, x)
++    return None if active is None else _add(layer, x, result, active)
++
++
+ def _forward(original: Any) -> Any:
+     def forward(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+-        import torch
+-
+-        # autograd (training, or a grad-mode call) keeps PEFT's graph
+-        if args or kwargs or not _enabled_now() or x.dim() < 2 or torch.is_grad_enabled():
+-            _count(1)
+-            return original(self, x, *args, **kwargs)
+-        device_type = x.device.type
+-        if _autocast_on(device_type) and torch.get_autocast_dtype(device_type) != x.dtype:
+-            # autocast would also recast the base output (a bf16 base overflows under fp16); defer to PEFT
+-            _count(1)
+-            return original(self, x, *args, **kwargs)
+-        active = _plain_adapters(self, x)
++        active = None if args or kwargs else _active(self, x)
+         if active is None:
+             _count(1)
+             return original(self, x, *args, **kwargs)
+-        result = self.base_layer(x)
+-        if not active:
+-            return result
+-        if (
+-            type(result) is not torch.Tensor
+-            or result.dtype != x.dtype
+-            or result.requires_grad
+-            or result.shape[:-1] != x.shape[:-1]
+-        ):
+-            # Rare base layers (a subclass output, another dtype): PEFT's own sum on the output already computed.
+-            # PEFT casts its sum back to the base output's dtype.
+-            _count(1)
+-            result_dtype = result.dtype
+-            for a in active:
+-                result = result + self.lora_B[a](self.lora_A[a](x)) * self.scaling[a]
+-            return result.to(result_dtype)
+-        _count(0)
+-        x2 = x.reshape(-1, x.shape[-1])
+-        out = result.reshape(-1, result.shape[-1])
+-        first = active[0]
+-        if len(active) == 1 and not isinstance(self.scaling[first], torch.Tensor):
+-            h = x2 @ self.lora_A[first].weight.t()
+-            out = torch.addmm(
+-                out, h, self.lora_B[first].weight.t(), alpha = float(self.scaling[first])
+-            )
+-            return out.view(result.shape)
+-        # a tensor scale is read at run time, so a weight change neither recompiles nor recaptures
+-        if len(active) == 1:
+-            a_cat, b_cat = self.lora_A[first].weight, self.lora_B[first].weight
+-        else:
+-            a_cat = torch.cat([self.lora_A[a].weight for a in active])
+-            b_cat = torch.cat([self.lora_B[a].weight for a in active], dim = 1)
+-        scales = []
+-        for a in active:
+-            s = self.scaling[a]
+-            rank = self.lora_A[a].weight.shape[0]
+-            if isinstance(s, torch.Tensor):
+-                scales.append(s.to(torch.float32).reshape(1).expand(rank))
+-            else:
+-                scales.append(torch.full((rank,), float(s), dtype = torch.float32, device = x.device))
+-        scale = scales[0] if len(scales) == 1 else torch.cat(scales)
+-        h = x2 @ a_cat.t()
+-        if h.dtype == torch.float16:
+-            # h * scale can pass fp16's 65504 where PEFT's scaled delta does not: fold the scale into B instead
+-            out = torch.addmm(out, h, (b_cat.float() * scale).to(h.dtype).t())
+-        else:
+-            out = torch.addmm(out, (h.float() * scale).to(h.dtype), b_cat.t())
+-        return out.view(result.shape)
++        if active and not _hooked(self.base_layer):
++            from .diffusion_rdna_lora import sums
++
++            # Radeon's native int8 layers add them inside the GEMM
++            outs = sums(x, (self.base_layer,), (self,), [active])
++            if outs is not None:
++                _count(0)
++                return outs[0]
++        return _add(self, x, self.base_layer(x), active)
+ 
+     setattr(forward, _PATCHED, True)
+     forward._unsloth_original = original
+@@ -200,3 +221,9 @@ def install() -> bool:
+         return True
+     linear.forward = _forward(original)
+     return True
++
++
++def prepare() -> None:
++    """Per adapter load, before anything compiles: the cards whose int8 GEMM adds adapters itself."""
++    from .diffusion_rdna_lora import prepare_cards
++    prepare_cards()
+diff --git a/studio/backend/core/inference/diffusion_lora_files.py b/studio/backend/core/inference/diffusion_lora_files.py
+index fc4b4f26249..ae35f393aed 100644
+--- a/studio/backend/core/inference/diffusion_lora_files.py
++++ b/studio/backend/core/inference/diffusion_lora_files.py
+@@ -1353,8 +1353,10 @@ def _load_flux3(pipe: Any, path: str, name: str) -> None:
+ def load_adapter(pipe: Any, path: str, name: str, family: Optional[str]) -> None:
+     """One file under ``name``: plain LoRA via ``pipe.load_lora_weights``, LoKR modules as ``KronLinear`` slots."""
+     from .diffusion_lora_addmm import install as _install_lora_addmm
++    from .diffusion_lora_addmm import prepare as _prepare_lora_sum
+ 
+     _install_lora_addmm()  # unfolded adapters add their delta in the B GEMM's epilogue
++    _prepare_lora_sum()
+     _remember_requires_grad(pipe)
+     if family not in NORMALIZED_FAMILIES:
+         check_alphas(path, name)  # the normalised families fold alpha themselves
+diff --git a/studio/backend/core/inference/diffusion_rdna_lora.py b/studio/backend/core/inference/diffusion_rdna_lora.py
+new file mode 100644
+index 00000000000..9cfca8013a2
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_rdna_lora.py
+@@ -0,0 +1,569 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LoRA sum inside the RDNA W8A8 GEMM (``diffusion_native_w8a8_rdna``) for native int8 layers whose adapters stay
++unfolded: ``base(x) + (x @ A^T * scale) @ B^T`` with no pass of its own over the [rows, out] output.
++
++Two kernels. ``down`` gives ``x @ A^T * scale`` for every adapter of every layer that reads ``x`` (Q / K / V, or a
++parallel block's feed forward too) in one read of ``x``; ``mm_lora`` is ``w8a8_mm`` whose epilogue adds ``h @ B^T`` in
++fp32 before its one rounding to the output dtype. Scales are read at run time, so a strength change compiles nothing.
++
++Only what ``diffusion_lora_addmm`` takes (plain adapters in the activation's dtype), bf16, and only on a card whose
++check (``prepare``) passed; everything else keeps the addmm. UNSLOTH_NATIVE_INT8_RDNA_LORA=0 disables."""
++
++from __future__ import annotations
++
++import os
++import threading
++import types
++from functools import lru_cache
++from typing import Any, Optional
++
++from . import diffusion_native_w8a8_rdna as rdna
++from .diffusion_compiling import is_compiling as _thread_compiling
++from .triton_closure_globals import publishes_closure_globals
++
++RDNA_LORA_ENV = "UNSLOTH_NATIVE_INT8_RDNA_LORA"
++_NS = "unsloth_studio"
++_DOWN_OP = "native_rdna_lora_down"
++_MM_OP = "native_rdna_w8a8_mm_lora"
++# down: (BLOCK_M, BLOCK_K, warps, stages); its BLOCK_R is the summed rank's next power of two in [16, 128].
++_DOWN = (64, 128, 4, 2)
++_BLOCK_R = 32  # rank step of the epilogue's product
++_LOCK = threading.Lock()
++# "on": card index -> whether its check passed; compiled graphs read it, eager code writes it. "calls": GEMMs that added
++# an adapter (every launch, compiled or not).
++_STATE: dict = {"on": {}, "why": {}, "broken": None, "down": None, "mm": None, "calls": [0]}
++
++
++def disabled() -> bool:
++    return (os.environ.get(RDNA_LORA_ENV) or "").strip().lower() in ("0", "off", "false", "no")
++
++
++@lru_cache(maxsize = 1)
++@publishes_closure_globals
++def _kernels() -> Optional[types.SimpleNamespace]:
++    try:
++        import triton
++        import triton.language as tl
++    except Exception:  # noqa: BLE001 - no Triton means the addmm
++        return None
++
++    @triton.jit(do_not_specialize = ["M", "R"])
++    def lora_down(
++        x_ptr,
++        a_ptr,
++        s_ptr,
++        h_ptr,
++        M,
++        R,
++        K,
++        EVEN_K: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_R: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++    ):
++        pid = tl.program_id(0)
++        num_pid_r = tl.cdiv(R, BLOCK_R)
++        offs_m = (pid // num_pid_r).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_r = (pid % num_pid_r) * BLOCK_R + tl.arange(0, BLOCK_R)
++        rm = tl.where(offs_m < M, offs_m, 0)
++        rr = tl.where(offs_r < R, offs_r, 0)
++        offs_k = tl.arange(0, BLOCK_K)
++        x_ptrs = x_ptr + rm[:, None] * K + offs_k[None, :]
++        a_ptrs = a_ptr + rr[None, :] * K + offs_k[:, None]
++        acc = tl.zeros((BLOCK_M, BLOCK_R), dtype = tl.float32)
++        for k in range(0, tl.cdiv(K, BLOCK_K)):
++            if EVEN_K:
++                x = tl.load(x_ptrs)
++                a = tl.load(a_ptrs)
++            else:
++                kmask = offs_k < K - k * BLOCK_K
++                x = tl.load(x_ptrs, mask = kmask[None, :], other = 0.0)
++                a = tl.load(a_ptrs, mask = kmask[:, None], other = 0.0)
++            acc = tl.dot(x, a, acc, out_dtype = tl.float32)
++            x_ptrs += BLOCK_K
++            a_ptrs += BLOCK_K
++        acc = acc * tl.load(s_ptr + rr)[None, :]
++        tl.store(
++            h_ptr + offs_m[:, None] * R + offs_r[None, :],
++            acc.to(h_ptr.dtype.element_ty),
++            mask = (offs_m[:, None] < M) & (offs_r[None, :] < R),
++        )
++
++    @triton.jit(do_not_specialize = ["M", "R", "HS"])
++    def mm_lora(
++        a_ptr,
++        w_ptr,
++        xs_ptr,
++        ws_ptr,
++        b_ptr,
++        h_ptr,
++        up_ptr,
++        c_ptr,
++        M,
++        N,
++        K,
++        R,
++        HS,  # row stride of h: a slice of the block's ``down`` output
++        HAS_BIAS: tl.constexpr,
++        EVEN_K: tl.constexpr,
++        ZERO_TAIL: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++        BLOCK_R: tl.constexpr,
++        GROUP_M: tl.constexpr,
++    ):
++        # ``w8a8_mm`` line for line up to the epilogue
++        pid = tl.program_id(0)
++        num_pid_m = tl.cdiv(M, BLOCK_M)
++        num_pid_n = tl.cdiv(N, BLOCK_N)
++        num_pid_in_group = GROUP_M * num_pid_n
++        first_pid_m = (pid // num_pid_in_group) * GROUP_M
++        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
++        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
++        pid_n = (pid % num_pid_in_group) // group_size_m
++        offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
++        if ZERO_TAIL:
++            rm = tl.where(offs_m < M, offs_m, 0)
++            rn = tl.where(offs_n < N, offs_n, 0)
++        else:
++            rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)
++            rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)
++        offs_k = tl.arange(0, BLOCK_K)
++        a_ptrs = a_ptr + rm[:, None] * K + offs_k[None, :]
++        w_ptrs = w_ptr + rn[None, :] * K + offs_k[:, None]
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.int32)
++        for k in range(0, tl.cdiv(K, BLOCK_K)):
++            if EVEN_K:
++                a = tl.load(a_ptrs)
++                w = tl.load(w_ptrs)
++            else:
++                kmask = offs_k < K - k * BLOCK_K
++                a = tl.load(a_ptrs, mask = kmask[None, :], other = 0)
++                w = tl.load(w_ptrs, mask = kmask[:, None], other = 0)
++            acc = tl.dot(a, w, acc, out_dtype = tl.int32)
++            a_ptrs += BLOCK_K
++            w_ptrs += BLOCK_K
++        y = acc.to(tl.float32) * tl.load(xs_ptr + rm)[:, None]
++        y = y * tl.load(ws_ptr + rn)[None, :]
++        if HAS_BIAS:
++            y = y + tl.load(b_ptr + rn).to(tl.float32)[None, :]
++        offs_r = tl.arange(0, BLOCK_R)
++        h_ptrs = h_ptr + rm[:, None] * HS + offs_r[None, :]
++        up_ptrs = up_ptr + rn[None, :] * R + offs_r[:, None]
++        delta = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
++        for r in range(0, tl.cdiv(R, BLOCK_R)):
++            rmask = offs_r < R - r * BLOCK_R
++            h = tl.load(h_ptrs, mask = rmask[None, :], other = 0.0)
++            up = tl.load(up_ptrs, mask = rmask[:, None], other = 0.0)
++            delta = tl.dot(h, up, delta, out_dtype = tl.float32)
++            h_ptrs += BLOCK_R
++            up_ptrs += BLOCK_R
++        y = y + delta
++        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++        tl.store(
++            c_ptr + offs_m[:, None] * N + offs_n[None, :], y.to(c_ptr.dtype.element_ty), mask = mask
++        )
++
++    return types.SimpleNamespace(lora_down = lora_down, mm_lora = mm_lora, triton = triton)
++
++
++def _rank_block(rank: int) -> int:
++    """Columns per ``down`` program: the summed rank's next power of two in [16, 128]."""
++    return min(128, max(16, 1 << (max(int(rank), 1) - 1).bit_length()))
++
++
++def _launch_down(x2, a, s, h, m, r, k) -> None:
++    import torch
++
++    kern = _kernels()
++    cdiv = kern.triton.cdiv
++    bm, bk, warps, stages = _DOWN
++    br = _rank_block(r)
++    with torch.cuda.device(x2.device):
++        rdna._run(
++            kern.lora_down,
++            (cdiv(m, bm) * cdiv(r, br),),
++            x2,
++            a,
++            s,
++            h,
++            m,
++            r,
++            k,
++            EVEN_K = k % bk == 0,
++            BLOCK_M = bm,
++            BLOCK_R = br,
++            BLOCK_K = bk,
++            num_warps = warps,
++            num_stages = stages,
++        )
++
++
++def _launch_mm(tile, xq, xs, wq, ws, bias, h, up, out) -> None:
++    import torch
++
++    kern = _kernels()
++    cdiv = kern.triton.cdiv
++    bm, bn, bk, gm, warps, stages = tile
++    (m, k), n = xq.shape, wq.shape[0]
++    with torch.cuda.device(xq.device):
++        rdna._run(
++            kern.mm_lora,
++            (cdiv(m, bm) * cdiv(n, bn),),
++            xq,
++            wq,
++            xs,
++            ws,
++            bias if bias is not None else ws,
++            h,
++            up,
++            out,
++            m,
++            n,
++            k,
++            up.shape[1],
++            h.stride(0),
++            HAS_BIAS = bias is not None,
++            EVEN_K = k % bk == 0,
++            ZERO_TAIL = rdna.zero_tail(tile),
++            BLOCK_M = bm,
++            BLOCK_N = bn,
++            BLOCK_K = bk,
++            BLOCK_R = _BLOCK_R,
++            GROUP_M = gm,
++            num_warps = warps,
++            num_stages = stages,
++            enable_fp_fusion = False,
++        )
++
++
++def _tile(xq, xs, wq, ws, bias, out) -> tuple:
++    """The plain GEMM's tile for these shapes: the shipped one, or its race's winner (``race.pick``)."""
++    from . import diffusion_rdna_int8_tile_race as race
++
++    m, k = xq.shape
++    n = wq.shape[0]
++    cfg = rdna._mm_cfg(m, k, rdna._card_arch(xq.device))
++    return (
++        race.pick(xq.device.index, rdna._launch_tile, cfg, xq, xs, wq, ws, bias, out, m, n, k)
++        or cfg
++    )
++
++
++def reference_down(x2: Any, a: Any, s: Any) -> Any:
++    return ((x2 @ a.t()).float() * s).to(x2.dtype)
++
++
++def reference_mm(xq, xs, wq, ws, bias, h, up, out_dtype) -> Any:
++    """``w8a8_mm`` plus ``h @ up^T`` as today's addmm gives it."""
++    import torch
++
++    out = rdna.reference_mm(xq, xs, wq, ws, bias, out_dtype)
++    return torch.addmm(out, h.to(out_dtype), up.t())
++
++
++def _guarded(what: str, run: Any) -> bool:
++    """Whether the launch went through; the first failure turns the kernels off for the process (OOM is raised)."""
++    import torch
++
++    if _STATE["broken"]:
++        return False
++    try:
++        run()
++        return True
++    except torch.cuda.OutOfMemoryError:
++        raise
++    except Exception as exc:  # noqa: BLE001
++        rdna._raise_if_oom(exc)
++        _STATE["broken"] = f"{what}: {type(exc).__name__}: {str(exc)[:200]}"
++        _log().warning("diffusion.rdna_lora: %s; adapters go back to the addmm", _STATE["broken"])
++        return False
++
++
++def _down(x: Any, downs: list, scales: list) -> Any:
++    """[rows, summed rank] = ``x @ A^T * scale``, the adapters' columns side by side."""
++    import torch
++
++    k = x.shape[-1]
++    x2 = x.reshape(-1, k).contiguous()
++    a = downs[0].contiguous() if len(downs) == 1 else torch.cat(list(downs))
++    s = torch.cat([t.reshape(1).float().expand(d.shape[0]) for t, d in zip(scales, downs)])
++    h = torch.empty((x2.shape[0], a.shape[0]), device = x.device, dtype = x.dtype)
++    if x2.shape[0] and not _guarded(
++        "down", lambda: _launch_down(x2, a, s, h, x2.shape[0], a.shape[0], k)
++    ):
++        return reference_down(x2, a, s)
++    return h
++
++
++def _mm(xq, xs, wq, ws, bias, h, at, ups, out_dtype) -> Any:
++    import torch
++
++    up = (ups[0] if len(ups) == 1 else torch.cat(list(ups), dim = 1)).contiguous()
++    xq, xs, wq, ws = xq.contiguous(), xs.contiguous(), wq.contiguous(), ws.contiguous()
++    bias = bias.contiguous() if bias is not None else None
++    if xq.shape[1] != wq.shape[1] or up.shape[0] != wq.shape[0]:
++        raise ValueError(f"int8 GEMM with an adapter: {xq.shape}, {wq.shape}, {up.shape}")
++    h = h[:, at : at + up.shape[1]]
++    out = torch.empty((xq.shape[0], wq.shape[0]), device = xq.device, dtype = out_dtype)
++    if xq.shape[0] == 0:
++        return out
++
++    def run():
++        _launch_mm(_tile(xq, xs, wq, ws, bias, out), xq, xs, wq, ws, bias, h, up, out)
++
++    if _guarded("GEMM", run):
++        _STATE["calls"][0] += 1
++        return out
++    out = rdna._mm_launch(xq, xs, wq, ws, bias, out_dtype)
++    return out.addmm_(h, up.t())
++
++
++@lru_cache(maxsize = 1)
++def _ops() -> Optional[types.SimpleNamespace]:
++    """Opaque custom ops, as the plain GEMM's: a compiled block keeps them whole."""
++    try:
++        import torch
++        custom_op = torch.library.custom_op
++    except Exception:  # noqa: BLE001
++        return None
++    ns = getattr(torch.ops, _NS, None)
++    if ns is not None and hasattr(ns, _DOWN_OP) and hasattr(ns, _MM_OP):
++        return types.SimpleNamespace(down = getattr(ns, _DOWN_OP), mm = getattr(ns, _MM_OP))
++    try:
++
++        @custom_op(
++            f"{_NS}::{_DOWN_OP}",
++            mutates_args = (),
++            schema = "(Tensor x, Tensor[] downs, Tensor[] scales) -> Tensor",
++        )
++        def down(x, downs, scales):
++            return _down(x, downs, scales).view(*x.shape[:-1], -1)
++
++        @down.register_fake
++        def _(x, downs, scales):
++            return x.new_empty((*x.shape[:-1], sum(d.shape[0] for d in downs)))
++
++        @custom_op(
++            f"{_NS}::{_MM_OP}",
++            mutates_args = (),
++            schema = "(Tensor xq, Tensor xs, Tensor wq, Tensor ws, Tensor? bias, Tensor h, int at, Tensor[] ups, "
++            "ScalarType out_dtype) -> Tensor",
++        )
++        def mm(xq, xs, wq, ws, bias, h, at, ups, out_dtype):
++            rows = xq.reshape(-1, xq.shape[-1])
++            h2 = h.reshape(-1, h.shape[-1])
++            out = _mm(rows, xs.reshape(-1, 1), wq, ws, bias, h2, at, ups, out_dtype)
++            return out.view(*xq.shape[:-1], wq.shape[0])
++
++        @mm.register_fake
++        def _(xq, xs, wq, ws, bias, h, at, ups, out_dtype):
++            return xq.new_empty((*xq.shape[:-1], wq.shape[0]), dtype = out_dtype)
++    except Exception:  # noqa: BLE001
++        return None
++    return types.SimpleNamespace(
++        down = getattr(getattr(torch.ops, _NS), _DOWN_OP), mm = getattr(getattr(torch.ops, _NS), _MM_OP)
++    )
++
++
++# (K, rows, adapter ranks): one per GEMM tile, and a block's four layers on one input
++_CASES = ((3072, 1040, (32,)), (9216, 1040, (32,)), (3072, 64, (32, 32, 32, 32)))
++_CASE_N = 48
++
++
++def _case(k: int, rows: int, ranks: tuple, device: Any) -> tuple:
++    import torch
++
++    gen = torch.Generator().manual_seed(k + rows)
++    rnd = lambda *s: torch.randn(*s, generator = gen)  # noqa: E731
++    x = (rnd(rows, k) * 3).to(torch.bfloat16).to(device)
++    wq = torch.randint(-127, 128, (_CASE_N, k), generator = gen, dtype = torch.int8).to(device)
++    ws = (torch.rand(_CASE_N, generator = gen) * 1e-3 + 1e-4).to(device)
++    downs = [(rnd(r, k) * 0.05).to(torch.bfloat16).to(device) for r in ranks]
++    ups = [(rnd(_CASE_N, r) * 0.5).to(torch.bfloat16).to(device) for r in ranks]
++    scales = [torch.tensor(0.5 + 0.25 * i, device = device) for i in range(len(ranks))]
++    return x, wq, ws, downs, ups, scales
++
++
++def _build(device: Any) -> None:
++    """Triton builds of ``_check``'s kernels, on threads (Triton compiles outside the GIL)."""
++    from concurrent.futures import ThreadPoolExecutor
++
++    import torch
++
++    def one(job: tuple) -> None:
++        kind, k, rows, ranks = job
++        rdna._WARM.on = True
++        try:
++            empty = lambda *s, dt = torch.bfloat16: torch.empty(s, device = device, dtype = dt)  # noqa: E731
++            r = sum(ranks) if kind == "down" else ranks[0]
++            h = empty(1, sum(ranks))
++            if kind == "down":
++                s = empty(r, dt = torch.float32)
++                _launch_down(empty(1, k), empty(r, k), s, h, rows, r, k)
++                return
++            tile = rdna._mm_cfg(rows, k, rdna._card_arch(device))
++            xs, ws = empty(1, 1, dt = torch.float32), empty(_CASE_N, dt = torch.float32)
++            xq, wq = empty(1, k, dt = torch.int8), empty(_CASE_N, k, dt = torch.int8)
++            _launch_mm(tile, xq, xs, wq, ws, None, h, empty(_CASE_N, r), empty(1, _CASE_N))
++        except Exception:  # noqa: BLE001 - the check builds it again and judges the failure
++            pass
++        finally:
++            rdna._WARM.on = False
++
++    jobs = [(kind, *case) for case in _CASES for kind in ("mm", "down")]
++    workers = min(rdna.parallel_build_workers(), len(jobs))
++    if workers > 1:
++        with ThreadPoolExecutor(workers, thread_name_prefix = "unsloth-rdna-build") as pool:
++            list(pool.map(one, jobs))
++
++
++def _check(device: Any) -> Optional[str]:
++    """None when the kernels give today's sum on ``device`` (within a rounding), else why not."""
++    import torch
++
++    ops = _ops()
++    for k, rows, ranks in _CASES:
++        x, wq, ws, downs, ups, scales = _case(k, rows, ranks, device)
++        xq, xs = rdna.reference_rotq(x, 256)
++        h = ops.down(x, downs, scales)
++        a, s = torch.cat(downs).float(), torch.stack(scales).repeat_interleave(ranks[0])
++        want = (x.float() @ a.t()) * s
++        if not torch.allclose(h.float(), want, rtol = 2e-2, atol = 2e-2):
++            return f"x @ A differs (K {k}, {rows} rows)"
++        for i, up in enumerate(ups):
++            got = ops.mm(xq, xs, wq, ws, None, h, i * ranks[0], [up], x.dtype)
++            cols = want[:, i * ranks[0] : (i + 1) * ranks[0]]
++            ref = rdna.reference_mm(xq, xs, wq, ws, None, torch.float32) + cols @ up.float().t()
++            if not torch.allclose(got.float(), ref, rtol = 2e-2, atol = 5e-2):
++                return f"sum differs (K {k}, {rows} rows)"
++        if _STATE["broken"]:
++            why, _STATE["broken"] = _STATE["broken"], None
++            return why
++    return None
++
++
++def _log() -> Any:
++    try:
++        from loggers import get_logger
++        return get_logger(__name__)
++    except Exception:  # noqa: BLE001
++        import logging
++        return logging.getLogger(__name__)
++
++
++def prepare(index: int) -> bool:
++    """Whether adapters are summed inside the GEMM on card ``index``: built and checked once per process."""
++    index = int(index)
++    if index in _STATE["on"]:
++        return _STATE["on"][index]
++    if not rdna.enabled_for(index):
++        return False
++    with _LOCK:
++        if index in _STATE["on"]:
++            return _STATE["on"][index]
++        import time
++
++        import torch
++
++        from .diffusion_rdna_int8_tile_race import suspended
++
++        t0 = time.perf_counter()
++        device = torch.device("cuda", index)
++        try:
++            if disabled():
++                why = f"{RDNA_LORA_ENV}=0"
++            elif _kernels() is None or _ops() is None:
++                why = "no Triton or no custom ops"
++            else:
++                with torch.no_grad(), suspended():
++                    _build(device)
++                    why = _check(device)
++        except Exception as exc:  # noqa: BLE001
++            if rdna._probe_oom(torch, exc):
++                return False  # a full card is transient: the next load checks again
++            why = f"{type(exc).__name__}: {str(exc)[:200]}"
++        if why is None:
++            _STATE["down"], _STATE["mm"] = _ops().down, _ops().mm
++        _STATE["why"][index] = why
++        _STATE["on"][index] = why is None
++    _log().info(
++        "diffusion.rdna_lora: cuda:%d %s (%.1f s)",
++        index,
++        "adds adapters inside the int8 GEMM" if why is None else f"keeps the addmm: {why}",
++        time.perf_counter() - t0,
++    )
++    return why is None
++
++
++def prepare_cards() -> None:
++    """Every card that already runs the RDNA GEMM; an adapter load calls it, before anything compiles."""
++    for index, on in list(rdna._STATE["on"].items()):
++        if on and index is not None:
++            prepare(index)
++
++
++def _takes(x: Any, base: Any) -> bool:
++    """Traced: plain attribute and dict reads only."""
++    return (
++        type(base).__name__ == "NativeWeightOnlyLinear"
++        and bool(getattr(base, "act_int8", False))
++        and x.dtype.is_floating_point
++        and bool(base._rdna_on(x))
++        and base.weight_q.device == x.device
++    )
++
++
++def _on(x: Any) -> bool:
++    import torch
++
++    if x.dtype != torch.bfloat16 or _STATE["broken"]:
++        return False
++    index = x.device.index
++    if not _thread_compiling() and index not in _STATE["on"]:
++        prepare(index)
++    return bool(_STATE["on"].get(index, False))
++
++
++def sums(x: Any, bases: tuple, wrappers: tuple, actives: list) -> Optional[list]:
++    """What each wrapper gives for ``x``: its int8 ``base``'s GEMM with its active adapters added in the epilogue, all
++    on one rotation + act quant and one ``down``. None: not these layers, or not on this card."""
++    import torch
++
++    from .diffusion_int8_gemm import _hooked
++
++    b0 = bases[0]
++    if not all(
++        _takes(x, b)
++        and not _hooked(b)
++        and b.rot_group == b0.rot_group
++        and b.in_features == b0.in_features
++        for b in bases
++    ):
++        return None
++    if not _on(x) or not any(actives):
++        return None
++    downs, scales = [], []
++    for w, names in zip(wrappers, actives):
++        for name in names:
++            s = w.scaling[name]
++            downs.append(w.lora_A[name].weight)
++            scales.append(
++                s if isinstance(s, torch.Tensor) else torch.full((), float(s), device = x.device)
++            )
++    xq, xs = rdna.rotq(x, b0.rot_group)
++    h = _STATE["down"](x, downs, scales)
++    outs, at = [], 0
++    for b, w, names in zip(bases, wrappers, actives):
++        ws = b.weight_scale.view(torch.float32)
++        if not names:
++            outs.append(rdna.w8a8_mm(xq, xs, b.weight_q, ws, b.bias, x.dtype))
++            continue
++        ups = [w.lora_B[name].weight for name in names]
++        outs.append(_STATE["mm"](xq, xs, b.weight_q, ws, b.bias, h, at, ups, x.dtype))
++        at += sum(u.shape[1] for u in ups)
++    return outs
+diff --git a/studio/backend/tests/test_diffusion_flux_convrot_lora_shared.py b/studio/backend/tests/test_diffusion_flux_convrot_lora_shared.py
+new file mode 100644
+index 00000000000..5ef36655872
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_flux_convrot_lora_shared.py
+@@ -0,0 +1,427 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""FLUX.1 / FLUX.2 / FLUX.3 int8 ConvRot blocks with a baked LoRA: one shared rotation + act quant per block while the
++LoRA is on, and every kernel of a load without a LoRA while its strength is 0. CPU: native int8 Linears on the RDNA
++kernels' reference math, or swapped Linears with the CUDA kernel bodies stubbed."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("peft")
++
++import torch.nn.functional as F  # noqa: E402
++
++from core.inference import diffusion_flux3_step_kernels as step  # noqa: E402
++from core.inference import diffusion_flux_convrot_fused as fused  # noqa: E402
++from core.inference import diffusion_int8_fused as i8f  # noqa: E402
++from core.inference import diffusion_int8_gemm as gemm  # noqa: E402
++from core.inference import diffusion_lora_addmm as addmm  # noqa: E402
++
++QKV = ("to_q", "to_k", "to_v")
++ALL_F3 = (*QKV, "to_out.0", "linear_in", "linear_out")
++MERGED = (torch.zeros(1), torch.zeros(1), 3, True)
++
++
++@pytest.fixture(autouse = True)
++def clean(monkeypatch):
++    from peft.tuners.lora.layer import Linear
++
++    fused.uninstall()
++    for env in (
++        fused.FLUX_CONVROT_FUSED_ENV,
++        fused.FLUX3_FUSED_QKV_ENV,
++        "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED",
++        "UNSLOTH_DIFFUSION_PATCH_FLUX_CONVROT_FUSED_LOAD",
++    ):
++        monkeypatch.delenv(env, raising = False)
++    monkeypatch.setattr(Linear, "forward", Linear.forward)  # undone after the test
++    assert addmm.install()  # every Studio LoRA load runs PEFT's layers with this epilogue
++    gemm.resolve_peft_forward()
++    monkeypatch.setattr(i8f, "resident_cuda_cards", lambda _t: (0,))
++    yield
++    fused.uninstall()
++    torch._dynamo.reset()
++
++
++def _lora(
++    module,
++    targets,
++    names = ("style",),
++    dtype = None,
++):
++    """``names`` adapters on ``targets``, their strengths pinned as tensors as a Studio load leaves them."""
++    from core.inference.diffusion_lora_files import _native_layers_as_linears
++    from peft import LoraConfig, inject_adapter_in_model
++
++    for name in names:
++        cfg = LoraConfig(r = 4, lora_alpha = 4, target_modules = list(targets), init_lora_weights = False)
++        with _native_layers_as_linears(module):
++            inject_adapter_in_model(cfg, module, adapter_name = name)
++    for m in _layers(module):
++        m.set_adapter(list(names))
++        for name in names:
++            m.scaling[name] = torch.tensor(0.8)
++            if dtype is not None:
++                m.lora_A[name].to(dtype)
++                m.lora_B[name].to(dtype)
++    return module
++
++
++def _layers(module):
++    return [m for m in module.modules() if isinstance(m.__dict__.get("scaling"), dict)]
++
++
++def _switch(module, off):
++    for m in _layers(module):
++        m.__dict__["_disable_adapters"] = off
++
++
++def _swap(module):
++    """Every Linear that is not an adapter counts as a swapped rotated int8 Linear."""
++    for name, sub in module.named_modules():
++        if isinstance(sub, torch.nn.Linear) and "lora_" not in name:
++            fwd = types.MethodType(gemm._linear_forward, sub)
++            sub.__dict__.update(
++                {
++                    gemm._REC: ("v2", 256, True, sub.weight, True),
++                    gemm._MARK: None,
++                    gemm._FWD: fwd,
++                    "forward": fwd,
++                }
++            )
++    return module
++
++
++def _swapped(m):
++    return gemm._swapped_rec(m) is not None
++
++
++@pytest.fixture()
++def calls(monkeypatch):
++    """Kernel launches: the bodies are stubbed, the checks in front of them are the real ones."""
++    n = {"shared": 0, "merged": 0, "producer": 0, "gelu": 0}
++    real = gemm.shared_rotq_linears
++
++    def count(key, by = 1):
++        if n:  # emptied by a test that counts graphs: a traced read of a count is a guard
++            n[key] += by
++
++    def shared(
++        x,
++        linears,
++        merged = None,
++    ):
++        if not all(_swapped(m) for m in linears):
++            return real(x, linears, merged)
++        count("shared")
++        count("merged", merged is not None)
++        return [F.linear(x, m.weight, m.bias) for m in linears]
++
++    def body(key, act):
++        def run(down, prefix, *halves):
++            split = gemm.lora_split(down)
++            if split is None or split[1] or not _swapped(split[0]):
++                return None
++            count(key)
++            h = act(*halves)
++            if prefix is not None:
++                h = torch.cat([prefix.flatten(2, 3), h], dim = -1)
++            return F.linear(h, split[0].weight, split[0].bias)
++
++        return run
++
++    monkeypatch.setattr(gemm, "shared_rotq_linears", shared)
++    monkeypatch.setattr(gemm, "producer_linear", body("producer", lambda g, v: F.silu(g) * v))
++    monkeypatch.setattr(gemm, "gelu_linear", body("gelu", lambda g: F.gelu(g, approximate = "tanh")))
++    monkeypatch.setattr(
++        gemm, "merge_payloads", lambda ls, logger = None: MERGED if all(map(_swapped, ls)) else None
++    )
++    return n
++
++
++def _rope(seq, dim):
++    ang = torch.rand(seq, dim, generator = torch.Generator().manual_seed(1)) * 3
++    return ang.cos(), ang.sin()
++
++
++def _f3_block(
++    kind,
++    dtype = torch.float32,
++    dim = 64,
++    heads = 2,
++):
++    f3 = pytest.importorskip("diffusers.models.transformers.transformer_flux3")
++    torch.manual_seed(0)
++    hd = dim // heads
++    x, ctx = torch.randn(2, 12, dim, dtype = dtype), torch.randn(2, 5, dim, dtype = dtype)
++    mod, cmod = (torch.randn(2, 1, 3 * dim, dtype = dtype) * 0.1 for _ in range(2))
++    if kind == "mode":
++        block = f3.Flux3ModeTransformerBlock(dim, heads, hd)
++        return block.eval().to(dtype), lambda m: (m(x, mod, _rope(12, hd)),)
++    block = f3.Flux3SingleTransformerBlock(dim, heads, hd)
++    return block.eval().to(dtype), lambda m: m(x, ctx, mod, cmod, _rope(17, hd))
++
++
++def _install_f3(block):
++    class Flux3Transformer2DModel(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.block = block
++
++    assert all(fused._install_patches().values())
++    return fused.merge_qkv(Flux3Transformer2DModel())
++
++
++def _compiled(block, graphs):
++    return torch.compile(block, backend = lambda gm, _x: graphs.append(gm) or gm, fullgraph = True)
++
++
++def _same(a, b):
++    return all(torch.equal(x, y) for x, y in zip(a, b))
++
++
++@pytest.mark.parametrize("kind", ["mode", "single"])
++@pytest.mark.parametrize("names", [("style",), ("style", "detail")])
++def test_flux3_native_int8_with_a_lora_quantizes_the_block_input_once(monkeypatch, kind, names):
++    """The real shared path on Radeon's Linears: same bits as the layers one by one."""
++    from core.inference import diffusion_native_quant as nq
++    from core.inference import diffusion_native_w8a8_rdna as rdna
++
++    quants = []
++    state = {
++        "devices": {},
++        "on": {None: True},
++        "broken": None,
++        "rotq": lambda x, g: quants.append(1) or rdna.reference_rotq(x, g),
++        "mm": rdna.reference_mm,
++    }
++    monkeypatch.setattr(rdna, "_STATE", state)
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    native = nq.native_linear_class()
++    monkeypatch.setattr(native, "_rdna_on", lambda self, x: bool(self._rdna))
++    block, run = _f3_block(kind, torch.bfloat16, dim = 512, heads = 4)
++    for owner, name in (
++        *((block.attn, n) for n in QKV),
++        (block.ff, "linear_in"),
++        (block.ff, "linear_out"),
++        (block.attn.to_out, "0"),
++    ):
++        layer = native(getattr(owner, name), nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
++        layer._rdna = True
++        setattr(owner, name, layer)
++
++    def once():
++        quants.clear()
++        with torch.no_grad():
++            return run(block), len(quants)
++
++    plain, n = once()
++    assert n == 6
++    _lora(block, ALL_F3, names, torch.bfloat16)
++    want, n = once()
++    assert n == 6 and not _same(want, plain)
++    _install_f3(block)
++    got, n = once()
++    assert n == 3 and _same(got, want)
++    _switch(block, True)
++    got, n = once()
++    assert n == 3 and _same(got, plain)
++
++
++@pytest.mark.parametrize("compiled", [False, True])
++@pytest.mark.parametrize("kind", ["mode", "single"])
++@pytest.mark.parametrize("targets", [ALL_F3, QKV, ("linear_in", "linear_out")])
++def test_flux3_swapped_int8_with_a_lora(calls, kind, targets, compiled):
++    """On, off and on again through one compiled block: no stale path, and one Q / K / V GEMM throughout."""
++    block, run = _f3_block(kind)
++    _swap(_lora(block, targets))
++    want = {}
++    for off in (True, False):
++        _switch(block, off)
++        with torch.no_grad():
++            want[off] = run(block)
++    assert _install_f3(block) == 1
++    target = _compiled(block, []) if compiled else block
++    for off in (False, True, False):
++        _switch(block, off)
++        before = dict(calls)
++        with torch.no_grad():
++            got = run(target)
++        assert _same(got, want[off])
++        new = {k: calls[k] - before[k] for k in calls}
++        fused_down = off or "linear_out" not in targets
++        assert new == {"shared": 1, "merged": 1, "producer": int(fused_down), "gelu": 0}
++
++
++def test_a_strength_change_compiles_nothing_and_a_switch_compiles_once(calls):
++    calls.clear()
++    block, run = _f3_block("mode")
++    _swap(_lora(block, ALL_F3))
++    _install_f3(block)
++    graphs = []
++    target = _compiled(block, graphs)
++    with torch.no_grad():
++        first = run(target)
++        for m in _layers(block):
++            m.scaling["style"].fill_(0.3)
++        got = run(target)
++        assert len(graphs) == 1
++        assert not _same(got, first) and _same(got, run(block))
++        for off in (True, False, True):
++            _switch(block, off)
++            assert _same(run(target), run(block)) and len(graphs) == 2
++
++
++@pytest.mark.parametrize("change", ["merged", "hook", "dora"])
++def test_a_lora_layer_the_shared_path_cannot_reproduce_keeps_its_own_forward(calls, change):
++    block, run = _f3_block("mode")
++    _swap(_lora(block, ALL_F3))
++    q = block.attn.to_q
++    if change == "merged":
++        q.merge()
++    elif change == "hook":
++        q.register_forward_hook(lambda m, a, out: out * 2)
++    else:
++        q.use_dora["style"] = True
++        q.lora_variant = {"style": object()}
++        q.__class__ = type("Dora", (type(q),), {"forward": lambda self, x: self.base_layer(x) * 3})
++    with torch.no_grad():
++        want = run(block)
++        assert _install_f3(block) == 0
++        assert _same(run(block), want) and calls["shared"] == 0
++
++
++@pytest.mark.parametrize("compiled", [False, True])
++@pytest.mark.parametrize("model", ["flux2-double", "flux2-single", "flux1-mlp", "flux1-single"])
++def test_flux2_and_flux1_blocks_with_a_lora(calls, model, compiled):
++    f1 = pytest.importorskip("diffusers.models.transformers.transformer_flux")
++    f2 = pytest.importorskip("diffusers.models.transformers.transformer_flux2")
++    from diffusers.models.attention import FeedForward
++
++    torch.manual_seed(0)
++    dim, rope = 64, _rope(17, 32)
++    x, ctx, temb = torch.randn(1, 12, dim), torch.randn(1, 5, dim), torch.randn(1, dim)
++    mod = torch.randn(1, 6 * dim) * 0.1
++    block, run, key, shares = {
++        "flux2-double": lambda: (
++            f2.Flux2TransformerBlock(dim, 2, 32),
++            lambda m: m(x, ctx, mod, mod, image_rotary_emb = rope),
++            "producer",
++            2,
++        ),
++        "flux2-single": lambda: (
++            f2.Flux2SingleTransformerBlock(dim, 2, 32),
++            lambda m: m(x, ctx, mod[:, : 3 * dim], image_rotary_emb = rope, split_hidden_states = True),
++            "producer",
++            0,
++        ),
++        "flux1-mlp": lambda: (
++            FeedForward(dim, activation_fn = "gelu-approximate"),
++            lambda m: (m(x),),
++            "gelu",
++            0,
++        ),
++        "flux1-single": lambda: (
++            f1.FluxSingleTransformerBlock(dim, 2, 32),
++            lambda m: m(x, ctx, temb, rope),
++            "gelu",
++            1,
++        ),
++    }[model]()
++    names = {
++        n
++        for n, m in block.named_modules()
++        if isinstance(m, torch.nn.Linear) and not n.startswith("norm")
++    }
++    _swap(_lora(block.eval(), names))
++    root = torch.nn.ModuleList([block])
++    want = {}
++    for off in (True, False):
++        _switch(block, off)
++        with torch.no_grad():
++            want[off] = run(block)
++    assert all(fused._install_patches().values()) and all(fused._install_f1_patches().values())
++    fused._mark_f1(root)
++    target = _compiled(block, []) if compiled else block
++    for off in (False, True):
++        _switch(block, off)
++        before = dict(calls)
++        with torch.no_grad():
++            assert _same(run(target), want[off])
++        assert calls["shared"] - before["shared"] == shares
++        assert calls[key] - before[key] == (off and (2 if model == "flux2-double" else 1))
++
++
++def test_the_fused_down_projections_read_the_base_of_a_switched_off_lora(monkeypatch):
++    root = _lora(torch.nn.Sequential(torch.nn.Linear(16, 16, bias = False)), ("0",))
++    seen = []
++    monkeypatch.setattr(gemm, "_swapped_rec", lambda m: seen.append(m))
++    h = torch.randn(2, 16)
++    for run in (
++        lambda: gemm.producer_linear(root[0], None, h, h),
++        lambda: gemm.gelu_linear(root[0], None, h),
++    ):
++        _switch(root, False)
++        assert run() is None and seen == []
++        _switch(root, True)
++        assert run() is None and seen == [root[0].base_layer]
++        seen.clear()
++
++
++def test_flux3_step_kernels_take_a_block_only_while_its_lora_is_off(calls, monkeypatch):
++    """Their install reads the base layers; per call they need every adapter of the block off."""
++    from core.inference import diffusion_int8_attention as i8a
++
++    lin = lambda i, o: torch.nn.Linear(i, o, bias = False, dtype = torch.bfloat16)  # noqa: E731
++
++    class Flux3SingleTransformerBlock(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.norm = torch.nn.LayerNorm(step.DIM, elementwise_affine = False, eps = 1e-6)
++            self.attn, self.ff = torch.nn.Module(), torch.nn.Module()
++            for name in QKV:
++                setattr(self.attn, name, lin(step.DIM, step.DIM))
++            self.attn.to_out = torch.nn.ModuleList([lin(step.DIM, step.DIM)])
++            self.attn.norm_q, self.attn.norm_k = (torch.nn.RMSNorm(128, eps = 1e-6) for _ in "qk")
++            self.attn.heads = step.DIM // step.HEAD
++            self.attn.processor = types.SimpleNamespace(
++                _unsloth_route = lambda tokens, device = None: ("int8", True),
++                _unsloth_int8_sinks = False,
++            )
++            self.ff.linear_in, self.ff.linear_out = lin(step.DIM, 512), lin(256, step.DIM)
++
++    class Flux3Transformer2DModel(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.block = _swap(
++                _lora(Flux3SingleTransformerBlock(), ("to_k",), dtype = torch.bfloat16)
++            )
++
++    model = Flux3Transformer2DModel()
++    monkeypatch.setattr(step, "levers", lambda _i: step.LEVERS)
++    monkeypatch.setattr(step, "_check", lambda *_a: True)
++    monkeypatch.setattr(step, "_card", lambda _x: True)
++    monkeypatch.setattr(
++        gemm, "_payload", lambda _k, w: (w.to(torch.int8), torch.ones(w.shape[0], 1))
++    )
++    assert step.install(model) == 1
++    reached = []
++    monkeypatch.setattr(
++        i8a, "int8_attention_call", lambda *_a: reached.append(1) or (_ for _ in ()).throw(KeyError)
++    )
++    monkeypatch.setattr(step, "_PRE_OP", lambda c, x, *_a: (torch.zeros(17, step.DIM), None))
++    monkeypatch.setattr(step, "_QKV_OP", lambda c, *_a: torch.zeros(c.shape[0], 3 * step.DIM))
++    x, ctx = (torch.zeros(1, n, step.DIM, dtype = torch.bfloat16) for n in (12, 5))
++    mod = torch.zeros(1, 1, 3 * step.DIM, dtype = torch.bfloat16)
++    with torch.no_grad():
++        assert step.run(model.block, ctx, x, mod, mod, (None, None)) is None and not reached
++        _switch(model, True)
++        with pytest.raises(KeyError):
++            step.run(model.block, ctx, x, mod, mod, (None, None))
++    assert reached
+diff --git a/studio/backend/tests/test_diffusion_int8_lora_shared.py b/studio/backend/tests/test_diffusion_int8_lora_shared.py
+index 09e752ea322..52ea6e816cb 100644
+--- a/studio/backend/tests/test_diffusion_int8_lora_shared.py
++++ b/studio/backend/tests/test_diffusion_int8_lora_shared.py
+@@ -65,20 +65,28 @@ def test_lora_split_refuses_a_hooked_wrapper():
+     assert gemm.lora_split(root.a) is None
+ 
+ 
++@pytest.mark.parametrize("epilogue", [False, True])
+ @pytest.mark.parametrize("adapters", [("one",), ("one", "two")])
+-def test_lora_output_is_the_wrapper_forward_bit_for_bit(adapters):
++def test_lora_output_is_the_wrapper_forward_bit_for_bit(monkeypatch, adapters, epilogue):
++    from core.inference import diffusion_lora_addmm as addmm
++    from peft.tuners.lora.layer import Linear
++
++    # an earlier test may have left Studio's epilogue installed: start from PEFT's own forward, undone afterwards
++    monkeypatch.setattr(
++        Linear, "forward", getattr(Linear.forward, "_unsloth_original", Linear.forward)
++    )
++    if epilogue:
++        assert addmm.install()
+     root = _wrapped(adapters = adapters)
+     x = torch.randn(3, 5, 16)
+     for m in (root.a, root.b):
+         base, names = gemm.lora_split(m)
+         assert names == adapters
+-        # PEFT's own forward, even if diffusion_lora_addmm.install() patched the class earlier in this process.
+-        forward = type(m).forward
+-        forward = getattr(forward, "_unsloth_original", forward)
+         with torch.no_grad():
+-            want = forward(m, x)
++            want = m(x)
++            before = addmm.CALLS[0]
+             got = gemm.lora_output(m, names, x, base(x))
+-        assert torch.equal(want, got)
++        assert torch.equal(want, got) and addmm.CALLS[0] - before == epilogue
+ 
+ 
+ def _stub_shared(monkeypatch, root):
+diff --git a/studio/backend/tests/test_diffusion_rdna_lora.py b/studio/backend/tests/test_diffusion_rdna_lora.py
+new file mode 100644
+index 00000000000..392aaebb066
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_lora.py
+@@ -0,0 +1,307 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A LoRA on native int8 layers on Radeon: added inside the int8 GEMM (``diffusion_rdna_lora``), one read of the input
++for every layer that shares it, and today's addmm wherever that does not apply. CPU: the launches run as reference
++math; the kernels themselves run in Triton's interpreter."""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("peft")
++
++from core.inference import diffusion_int8_gemm as gemm  # noqa: E402
++from core.inference import diffusion_lora_addmm as addmm  # noqa: E402
++from core.inference import diffusion_native_quant as nq  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import diffusion_rdna_lora as rl  # noqa: E402
++
++BACKEND = Path(__file__).resolve().parents[1]
++K, NAMES = 512, ("to_q", "to_k", "to_v", "ff")
++
++
++@pytest.fixture()
++def card(monkeypatch):
++    """A card whose check passed; ``seen`` lists the launches."""
++    from peft.tuners.lora.layer import Linear
++
++    seen: list = []
++    real_addmm = torch.addmm
++
++    def down(x2, a, s, h, m, r, k):
++        seen.append(("down", r))
++        h.copy_((x2.float() @ a.float().t()) * s)
++
++    def mm(tile, xq, xs, wq, ws, bias, h, up, out):
++        seen.append(("mm", up.shape[1]))
++        out.copy_(
++            rdna.reference_mm(xq, xs, wq, ws, bias, torch.float32) + h.float() @ up.float().t()
++        )
++
++    monkeypatch.setattr(Linear, "forward", Linear.forward)  # undone after the test
++    assert addmm.install()
++    gemm.resolve_peft_forward()
++    monkeypatch.setattr(rl, "_launch_down", down)
++    monkeypatch.setattr(rl, "_launch_mm", mm)
++    monkeypatch.setattr(rl, "_tile", lambda *a: (64, 128, 128, 8, 4, 2))
++    ops = rl._ops()
++    state = {
++        "on": {None: True},
++        "why": {},
++        "broken": None,
++        "down": ops.down,
++        "mm": ops.mm,
++        "calls": [0],
++    }
++    monkeypatch.setattr(rl, "_STATE", state)
++    rstate = {"devices": {}, "on": {None: True}, "broken": None}
++    rstate.update(rotq = rdna.reference_rotq, mm = rdna.reference_mm)
++    monkeypatch.setattr(rdna, "_STATE", rstate)
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    monkeypatch.setattr(nq.native_linear_class(), "_rdna_on", lambda self, x: bool(self._rdna))
++    monkeypatch.setattr(
++        torch, "addmm", lambda *a, **k: seen.append(("addmm", 0)) or real_addmm(*a, **k)
++    )
++    yield seen
++    torch._dynamo.reset()
++
++
++class _Block(torch.nn.Module):
++    def __init__(self, bias, adapters, targets):
++        super().__init__()
++        from core.inference.diffusion_lora_files import _native_layers_as_linears
++        from peft import LoraConfig, inject_adapter_in_model
++
++        torch.manual_seed(0)
++        for i, name in enumerate(NAMES):
++            lin = torch.nn.Linear(K, 256 * (i + 1), bias = bias, dtype = torch.bfloat16)
++            layer = nq.native_linear_class()(lin, nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
++            layer._rdna = True
++            setattr(self, name, layer)
++        for name, rank in adapters:
++            cfg = LoraConfig(
++                r = rank, lora_alpha = rank, target_modules = targets, init_lora_weights = False
++            )
++            with _native_layers_as_linears(self):
++                inject_adapter_in_model(cfg, self, adapter_name = name)
++        for m in self.wrappers():
++            m.set_adapter([name for name, _ in adapters])
++            for name, _ in adapters:
++                m.lora_A[name].to(torch.bfloat16)
++                m.lora_B[name].to(torch.bfloat16)
++                m.scaling[name] = torch.tensor(0.8)
++
++    def wrappers(self):
++        return [m for m in self.modules() if isinstance(m.__dict__.get("scaling"), dict)]
++
++    def forward(self, x):
++        layers = tuple(getattr(self, n) for n in NAMES)
++        return tuple(gemm.shared_rotq_linears(x, layers) or [m(x) for m in layers])
++
++
++def _block(
++    bias = False,
++    adapters = (("style", 4),),
++    targets = NAMES,
++):
++    return _Block(bias, adapters, list(targets)).eval().requires_grad_(False)
++
++
++def _x(rows = 20):
++    return torch.randn(1, rows, K, generator = torch.Generator().manual_seed(1)).to(torch.bfloat16)
++
++
++def _exact(block, x):
++    out = []
++    for m in (getattr(block, n) for n in NAMES):
++        base = getattr(m, "base_layer", m)
++        q, s = rdna.reference_rotq(x, base.rot_group)
++        ws = base.weight_scale.view(torch.float32)
++        y = rdna.reference_mm(q, s, base.weight_q, ws, base.bias, torch.float32)
++        for a in getattr(m, "active_adapters", ()) if m is not base else ():
++            y = (
++                y
++                + x.float()
++                @ m.lora_A[a].weight.float().t()
++                @ m.lora_B[a].weight.float().t()
++                * m.scaling[a]
++            )
++        out.append(y)
++    return out
++
++
++def _run(block, x):
++    with torch.no_grad():
++        return block(x)
++
++
++def _err(got, want):
++    return max(float((g.float() - w).norm() / w.norm()) for g, w in zip(got, want))
++
++
++@pytest.mark.parametrize("bias", [False, True])
++@pytest.mark.parametrize("adapters", [(("style", 4),), (("style", 4), ("detail", 20))])
++def test_layers_on_one_input_read_it_once_and_add_inside_the_gemm(
++    card, monkeypatch, bias, adapters
++):
++    block, x = _block(bias, adapters), _x()
++    rank = sum(r for _, r in adapters)
++    got = _run(block, x)
++    assert card == [("down", 4 * rank)] + [("mm", rank)] * 4
++    assert rl._STATE["calls"] == [4]
++    card.clear()
++    monkeypatch.setitem(rl._STATE, "on", {None: False})
++    old = _run(block, x)
++    assert card == [("addmm", 0)] * 4
++    want = _exact(block, x)
++    assert _err(got, want) <= _err(old, want) < 0.01
++
++
++def test_a_layer_alone_and_a_layer_without_an_adapter(card):
++    block, x = _block(targets = ("to_q", "to_v")), _x()
++    got = _run(block, x)
++    assert card == [("down", 8), ("mm", 4), ("mm", 4)]
++    assert _err(got, _exact(block, x)) < 0.01
++    card.clear()
++    with torch.no_grad():
++        assert torch.equal(block.to_q(x), got[0]) and torch.equal(block.to_k(x), got[1])
++    assert card == [("down", 4), ("mm", 4)]
++
++
++def test_strength_zero_runs_the_plain_gemm(card):
++    block, x = _block(), _x()
++    for m in block.wrappers():
++        m.__dict__["_disable_adapters"] = True
++    assert _err(_run(block, x), [y.float() for y in _run(_block(adapters = ()), x)]) == 0
++    assert card == []
++
++
++def test_a_strength_change_compiles_nothing(card):
++    block, x, graphs = _block(), _x(), []
++    target = torch.compile(block, backend = lambda gm, _x: graphs.append(gm) or gm, fullgraph = True)
++    first = _run(target, x)
++    assert all(map(torch.equal, first, _run(block, x)))
++    for m in block.wrappers():
++        m.scaling["style"].fill_(0.3)
++    card.clear()
++    got = _run(target, x)
++    assert len(graphs) == 1 and card == [("down", 16)] + [("mm", 4)] * 4
++    assert all(map(torch.equal, got, _run(block, x))) and not torch.equal(got[0], first[0])
++
++
++@pytest.mark.parametrize("fails", ["down", "mm"])
++def test_a_failed_launch_gives_the_sum_of_the_addmm(card, monkeypatch, fails):
++    def boom(*a, **k):
++        raise RuntimeError("no kernel")
++
++    block, x = _block(), _x()
++    monkeypatch.setattr(rl, "_launch_" + fails, boom)
++    monkeypatch.setattr(rdna, "_mm_launch", rdna.reference_mm)
++    for _ in range(2):  # the second call goes straight to the addmm
++        assert _err(_run(block, x), _exact(block, x)) < 0.01
++    assert "no kernel" in rl._STATE["broken"]
++
++
++@pytest.mark.parametrize("case", ["dropout", "fp32 adapter", "epilogue off", "hooked base"])
++def test_other_adapters_keep_their_own_path(card, monkeypatch, case):
++    block, x = _block(), _x()
++    if case == "dropout":
++        block.to_q.lora_dropout["style"] = torch.nn.Dropout(0.1).eval()
++    elif case == "fp32 adapter":
++        block.to_q.lora_A["style"].float()
++        block.to_q.lora_B["style"].float()
++    elif case == "epilogue off":
++        monkeypatch.setenv(addmm.LORA_ADDMM_ENV, "0")
++    else:
++        block.to_q.base_layer.register_forward_hook(lambda *_: None)
++    assert _err(_run(block, x), _exact(block, x)) < 0.01
++    assert ("down", 16) not in card
++
++
++def test_the_check_runs_once_per_card_and_a_kill_switch_keeps_the_addmm(monkeypatch):
++    checks = []
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setattr(rdna, "enabled_for", lambda index: index == 0)
++    monkeypatch.setattr(rl, "_kernels", lambda: object())
++    monkeypatch.setattr(rl, "_build", lambda device: None)
++    monkeypatch.setattr(rl, "_check", lambda device: checks.append(device))
++    monkeypatch.setitem(rdna._STATE, "on", {0: True, 1: False})
++    rl.prepare_cards()
++    rl.prepare_cards()
++    assert rl._STATE["on"] == {0: True} and len(checks) == 1
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setenv(rl.RDNA_LORA_ENV, "0")
++    assert rl.prepare(0) is False and len(checks) == 1
++    monkeypatch.delenv(rl.RDNA_LORA_ENV)
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setattr(rl, "_check", lambda device: "sum differs")
++    assert rl.prepare(0) is False and rl._STATE["why"] == {0: "sum differs"}
++
++
++@pytest.mark.parametrize(
++    "rank, block", [(1, 16), (16, 16), (17, 32), (96, 128), (128, 128), (300, 128)]
++)
++def test_rank_blocks_hold_the_summed_rank_or_step_through_it(rank, block):
++    assert rl._rank_block(rank) == block
++
++
++_INTERP = textwrap.dedent(
++    """
++    import contextlib, os, sys
++    os.environ["TRITON_INTERPRET"] = "1"
++    sys.path.insert(0, sys.argv[1])
++    import torch
++    from core.inference import diffusion_native_w8a8_rdna as r
++    from core.inference import diffusion_rdna_lora as rl
++    torch.cuda.device = lambda d: contextlib.nullcontext()
++    torch.manual_seed(0)
++    HF = torch.float16  # the interpreter has no bf16
++    err = lambda got, want: float((got.double() - want).norm() / want.norm())
++    for k, m, ranks, bias in ((768, 70, (32,), False), (3072, 33, (8, 20, 4), True), (200, 20, (130, 16), False)):
++        x = (torch.randn(m, k) * 3).to(HF)
++        downs = [(torch.randn(q, k) * 0.05).to(HF) for q in ranks]
++        ups = [(torch.randn(48, q) * 0.5).to(HF) for q in ranks]
++        scales = [torch.tensor(0.5 + i) for i in range(len(ranks))]
++        h = rl._down(x, downs, scales)
++        want = torch.cat([x.double() @ d.double().t() * float(s) for d, s in zip(downs, scales)], 1)
++        assert err(h, want) < 4e-4, (k, m)
++        xq, xs = r.reference_rotq(x, 0)
++        wq = torch.randint(-127, 128, (48, k), dtype = torch.int8)
++        ws = torch.rand(48) * 1e-3 + 1e-4
++        b = torch.randn(48).to(HF) if bias else None
++        base = xq.double() @ wq.double().t() * xs.double() * ws.double() + (b.double() if bias else 0)
++        at = 0
++        for up, q in zip(ups, ranks):
++            got = rl._mm(xq, xs, wq, ws, b, h, at, [up], HF)
++            exact = base + want[:, at : at + q] @ up.double().t()
++            old = rl.reference_mm(xq, xs, wq, ws, b, h[:, at : at + q], up, HF)
++            assert err(got, exact) < 4e-4 and err(got, exact) <= err(old, exact) * 1.02, (k, m, q)
++            at += q
++        got = rl._mm(xq, xs, wq, ws, b, h, 0, ups, HF)
++        assert err(got, base + want @ torch.cat(ups, 1).double().t()) < 4e-4
++    assert not rl._STATE["broken"], rl._STATE["broken"]
++    print("INTERP_OK")
++    """
++)
++
++
++def test_kernels_in_the_interpreter_are_no_further_from_the_exact_sum(tmp_path):
++    pytest.importorskip("triton")
++    script = tmp_path / "interp.py"
++    script.write_text(_INTERP, encoding = "utf-8")
++    proc = subprocess.run(
++        [sys.executable, str(script), str(BACKEND)],
++        capture_output = True,
++        text = True,
++        timeout = 600,
++        env = dict(os.environ, CUDA_VISIBLE_DEVICES = ""),
++    )
++    assert "INTERP_OK" in proc.stdout, proc.stderr[-3000:]
