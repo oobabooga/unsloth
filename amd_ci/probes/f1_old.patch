@@ -1,0 +1,2477 @@
+diff --git a/studio/backend/core/inference/cut_calls.py b/studio/backend/core/inference/cut_calls.py
+new file mode 100644
+index 0000000000..9d1c96c9f4
+--- /dev/null
++++ b/studio/backend/core/inference/cut_calls.py
+@@ -0,0 +1,536 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A tool call the window cut off: it never runs half-written, and nothing written in it is lost.
++
++The model goes on where it stopped (``open_call``). Where it cannot, the call keeps how it began and
++its result says that it did not run and where the whole text is saved (``cut_turn``).
++"""
++
++from __future__ import annotations
++
++import ast
++import json
++import re
++from contextlib import ExitStack, contextmanager
++from typing import Callable, NamedTuple, Optional
++
++_HEAD_CHARS = 240
++_TAIL_CHARS = 480
++_TAIL_LINES = 8
++_LINES_AGAIN = 3
++# How much text has to stand there again, to be a circle and no table or list.
++_CIRCLE_CHARS = 2_400
++# Cut between two values, a call is taken back over at most this many quotes: `", "key": "`.
++_QUOTES_BACK = 6
++# A save is worth a file only when the two ends shown do not already cover it.
++_WHOLE_CHARS = 640
++_NOT_RUN = (
++    "This call did not run: the context window was full before it was completely written, so it "
++    "was cut off."
++)
++_BEGAN_AGAIN = (
++    "This call did not run: its text had begun again from the top when the context window was full."
++)
++_WENT_ROUND = (
++    "This call did not run: it was writing the same part over and over when the context window was "
++    "full."
++)
++_SIBLING = (
++    "This call did not run: another call in the same reply was cut off when the context window "
++    "was full."
++)
++_FOLDED = "  […{} lines…]"
++_FOLD_WRITTEN = re.compile(r"\s\s\[(?:…|\\u2026)\d+ lines(?:…|\\u2026)\]")
++# A function without a body before the next one, as an outline has them and no program does.
++_HEAD_ALONE = re.compile(r'(?<=\\n)(?:def|class) (?:[^\\"]|\\[^n])*:\\n(?=(?:def|class) )')
++# A line of a command that opens a file or script of its own: `cat > a.py <<'EOF'`.
++_HEREDOC = re.compile(r"(?!.* = )\S.*<<-?\s*['\"\\]?[A-Za-z_]")
++# Two parts of one program can share these, unlike the lines that define something.
++_FLOW = re.compile(
++    r"(?:async |\}\s*)?"
++    r"(?:for|if|elif|else|while|until|with|try|except|catch|finally|switch|case|match|select)\b"
++)
++# Where a line starts in the text of a JSON string: behind a break, or with the string.
++_LINE_START = re.compile(r'(?<!\\)(?:\\\\)*(?:\\n|")')
++_DANGLING_ESCAPE = re.compile(r"\\(?:u[0-9a-fA-F]{0,3})?\Z")
++# White space, or the first half of a character pair, as the end of a JSON string has it.
++_LOOSE_END = re.compile(r"(?:\s|\\(?:[nrt]|u[dD][89abAB][0-9a-fA-F]{2}))\Z")
++_TEXT_HERE = "@@cut-reply-text@@"
++_CUT_HERE = "@@cut-reply-ends@@"
++
++
++class CutTurn(NamedTuple):
++    calls: list[dict]
++    results: list[dict]
++
++
++class BeforeRepeat(NamedTuple):
++    """What a call wrote before it wrote the same again, and what its result says about that."""
++
++    text: str
++    what: str
++    then: str
++
++
++class OpenReply(NamedTuple):
++    """A cut reply the next request goes on with, and what the cards in the chat show of it."""
++
++    message: dict
++    calls: list[dict]
++    text: str
++    thought: str
++    cards: dict[str, str]
++    streamed: set[str]
++    shown_ahead: str
++
++    @property
++    def size(self) -> int:
++        """Characters of it that stand in the prompt."""
++        return sum(len(self.message.get(key) or "") for key in ("content", "reasoning_content"))
++
++
++def _without_dangling_escape(raw: str) -> str:
++    end = _DANGLING_ESCAPE.search(raw)
++    if end and (end.start() - len(raw[: end.start()].rstrip("\\"))) % 2 == 0:
++        return raw[: end.start()]
++    return raw
++
++
++def _parsed(raw: str) -> Optional[dict]:
++    from core.inference.tool_loop_controller import _repair_json_value
++    value = _repair_json_value(_without_dangling_escape(raw))
++    return value if isinstance(value, dict) else None
++
++
++def _strings(value) -> list[str]:
++    if isinstance(value, str):
++        return [value]
++    if isinstance(value, dict):
++        value = list(value.values())
++    return [text for item in value for text in _strings(item)] if isinstance(value, list) else []
++
++
++def _at_rest(raw: str) -> str:
++    """Arguments up to the last thing written in them: what a server still holds back of a value,
++    and what the model writes again with its next word, is left out."""
++    raw = _without_dangling_escape(raw)
++    while end := _LOOSE_END.search(raw):
++        kept = raw[: end.start()]
++        if end[0][0] == "\\" and (len(kept) - len(kept.rstrip("\\"))) % 2:
++            break
++        raw = kept
++    return raw
++
++
++def _inside_a_value(raw: str) -> Optional[str]:
++    """Arguments up to the last value something is written in. Of a call cut between two values, that
++    leaves the end of the last one for the model to write again."""
++    ends = [len(raw)]
++    for quote in re.finditer(r'(?<!\\)(?:\\\\)*(")', raw):
++        ends.append(quote.start(1))
++    for end in sorted(set(ends[:1] + ends[-_QUOTES_BACK:]), reverse = True):
++        body = next(reversed(_strings(_parsed(_at_rest(raw[:end]) + _CUT_HERE))), "")
++        if body.endswith(_CUT_HERE) and body != _CUT_HERE:
++            return raw[:end]
++    return None
++
++
++def _up_to_its_break(raw: str) -> str:
++    """Arguments that end in line breaks and spaces, up to the last break, the others at rest."""
++    kept = _at_rest(raw)
++    return raw[: max(len(kept), raw.rfind("\\n", len(kept)) + 2)]
++
++
++def _in_brief(value, limit: int, outlined: bool):
++    """The same value with every long text in it in short."""
++    if isinstance(value, str):
++        return _in_short(value, limit, outlined)
++    if isinstance(value, dict):
++        return {key: _in_brief(item, limit, outlined) for key, item in value.items()}
++    if isinstance(value, list):
++        return [_in_brief(item, limit, outlined) for item in value]
++    return value
++
++
++def _with_last_string(value, text: str):
++    if isinstance(value, str):
++        return text
++    key = list(value)[-1] if isinstance(value, dict) else -1
++    changed = dict(value) if isinstance(value, dict) else list(value)
++    changed[key] = _with_last_string(changed[key], text)
++    return changed
++
++
++def _from_line(text: str, limit: int) -> str:
++    """The end of a text, from the start of a line, or of a word where one line is all there is."""
++    if len(text) <= limit:
++        return text
++    tail = text[-limit:]
++    line = tail.find("\n") + 1
++    return (
++        tail[line:] if 0 < line <= limit // 2 else tail[re.match(r"\S*\s?", tail).end() :] or tail
++    )
++
++
++def _outline(text: str, limit: int) -> str:
++    """The lines that open a text's blocks, outermost first: each level that fits ``limit`` as a whole.
++    The first line is always there, since it can open what the last one has to close (``<<'EOF'``).
++    Without the count of what follows, a model takes the blocks for empty and writes them again."""
++    lines = text.split("\n")
++    indents = [len(line) - len(line.lstrip()) if line.strip() else None for line in lines]
++    levels: dict[tuple[int, bool], list[int]] = {}
++    below = 0
++    for at in range(len(lines) - 1, -1, -1):
++        if indents[at] is None:
++            continue
++        # A closing bracket opens nothing.
++        if len(lines[at].strip()) > 2 and (not indents[at] or below > indents[at]):
++            levels.setdefault((indents[at], below <= indents[at]), []).append(at)
++        below = indents[at]
++    first = next((at for at, indent in enumerate(indents) if indent is not None), 0)
++    shown = [first] if len(lines[first]) + len(_FOLDED) + 4 <= limit // 2 else []
++    limit -= sum(len(lines[at]) + len(_FOLDED) + 4 for at in shown)
++    levels = {key: [at for at in level if at not in shown] for key, level in levels.items()}
++    for _, level in sorted(levels.items()):
++        size = sum(len(lines[at]) + 1 + len(_FOLDED.format(999)) for at in level)
++        if size <= limit:
++            limit -= size
++            shown += level
++    shown.sort()
++    folded = [after - at - 1 for at, after in zip(shown, [*shown[1:], len(lines)])]
++    return "\n".join(
++        lines[at] + (_FOLDED.format(count) if count > 1 else "") for at, count in zip(shown, folded)
++    )
++
++
++def _in_short(
++    text: str,
++    limit: int,
++    outlined: bool = True,
++) -> str:
++    """The end of a text that goes on, and before it an outline of the rest: a model that sees only
++    the end writes again what stood before."""
++    if len(text) <= limit:
++        return text
++    if not outlined:
++        return _from_line(text, limit)
++    end = _from_line(text, limit - limit // 4)
++    outline = _outline(text[: -len(end)], limit // 4)
++    if outline and "\n" not in outline:
++        # Nothing but the first line: its room goes to the end.
++        end = _from_line(text, limit - len(outline) - 1)
++        outline = _outline(text[: -len(end)], limit // 4)
++    return f"{outline}\n{end}" if outline else _from_line(text, limit)
++
++
++def open_call(
++    calls: list[dict],
++    text: str,
++    *,
++    render: Callable[[Optional[dict]], Optional[str]],
++    limit: int,
++    outlined: bool = True,
++) -> Optional[tuple[str, list[dict]]]:
++    """A cut reply in the model's own words, in ``limit`` characters, for it to go on with, and its
++    calls as far as they count; None where nothing is written in the last one yet. ``render`` gives
++    the prompt that ends in one assistant message, or that asks for one. A call that is ``asked`` for
++    the value it ends in goes on in that. Not ``outlined``, only the end of that value is shown."""
++    *whole, last = [{**call, "function": dict(call["function"])} for call in calls]
++    # A value it is asked for may be empty. One the window cut there is begun again.
++    asked = last.pop("asked", False)
++    written_in = (
++        last["function"]["arguments"] if asked else _inside_a_value(last["function"]["arguments"])
++    )
++    arguments = [_parsed(call["function"]["arguments"]) for call in whole]
++    if None in arguments or written_in is None:
++        return None
++
++    def _as_written(raw: str, size: int, values: int) -> Optional[str]:
++        """The reply with the value being written in ``size`` characters, and the finished ones in
++        ``values`` each, 0 for as they are."""
++        parsed = [*arguments, _parsed(raw + _CUT_HERE)]
++        end = next(reversed(_strings(parsed[-1])))[: -len(_CUT_HERE)]
++        end = _in_short(end, size, outlined) if size else ""
++        if values:
++            parsed = _in_brief(parsed, values, outlined)
++        parsed[-1] = _with_last_string(parsed[-1], end + _CUT_HERE)
++        message = {
++            "role": "assistant",
++            "content": _TEXT_HERE,
++            "tool_calls": [
++                {
++                    **call,
++                    "function": {
++                        **call["function"],
++                        "arguments": json.dumps(entry, ensure_ascii = False),
++                    },
++                }
++                for call, entry in zip([*whole, last], parsed)
++            ],
++        }
++        prompt = render(message) or ""
++        _, found, rest = prompt.rpartition(_TEXT_HERE)
++        shown, ends, _ = rest.partition(_CUT_HERE)
++        if not (found and ends):
++            # Some templates put the text after the calls, or leave it out.
++            start = render(None)
++            shown, ends, _ = prompt.partition(_CUT_HERE)
++            if not (start and ends and shown.startswith(start)):
++                return None
++            shown = shown[len(start) :]
++        return text.rstrip() + shown if text.strip() else shown.lstrip()
++
++    raw = _at_rest(written_in)
++    for values in (0, *(limit // part for part in (4, 8, 16, 32))):
++        opening = _as_written(raw, 0, values)
++        if opening is None or 2 * len(opening) <= limit:
++            break
++    if opening is None or 2 * len(opening) > limit:
++        return None
++    size = limit - len(opening)
++    shown = _as_written(raw, size, values)
++    if shown and len(shown) > limit:
++        # The format spells some characters with more than one.
++        body = _strings(_parsed(raw + _CUT_HERE))[-1][: -len(_CUT_HERE)]
++        size = size * len(_in_short(body, size, outlined)) // (len(shown) - len(opening))
++        shown = _as_written(raw, size, values)
++    broken = _up_to_its_break(written_in)
++    if shown and broken != raw:
++        # A break the format spells out shares a word with what stands before it, so a text that
++        # ends before the break reads as if the line went on.
++        after = _as_written(broken, size, values)
++        if after and after.endswith("\\n"):
++            raw, shown = broken, after
++    last["function"]["arguments"] = raw
++    return (shown, [*whole, last]) if shown else None
++
++
++def before_the_outline(raw: str, shown: int) -> str:
++    """Arguments up to where a call that was taken up again after ``shown`` characters goes on like
++    the outline it saw of itself: with "[…12 lines…]" for lines, or with functions without a body."""
++    copied = [
++        found.start() for sign in (_FOLD_WRITTEN, _HEAD_ALONE) if (found := sign.search(raw, shown))
++    ]
++    if not copied:
++        return raw
++    *_, line = _LINE_START.finditer(raw, 0, min(copied))
++    return raw[: max(line.end(), shown)]
++
++
++class Refusal:
++    """The answer of a server that does not go on with a call, as the stream of its rest."""
++
++    def __init__(self, message: str):
++        self._message = message
++
++    def events(self):
++        yield f"data: {json.dumps({'error': {'message': self._message}})}\n"
++
++
++@contextmanager
++def refusal_as_event(stream):
++    """The opened ``stream``, or a ``Refusal`` where the server turned the request down."""
++    with ExitStack() as stack:
++        try:
++            opened = stack.enter_context(stream)
++        except RuntimeError as exc:
++            if not re.match(r"llama-server returned (400|500)\b", str(exc)):
++                raise
++            opened = Refusal(str(exc)), None
++        yield opened
++
++
++def is_whole(call: dict) -> bool:
++    """Whether the model wrote this call to its end, as nothing repaired."""
++    try:
++        return isinstance(json.loads(call["function"]["arguments"], strict = False), dict)
++    except (TypeError, ValueError):
++        return False
++
++
++def written(raw: str) -> str:
++    """What the model was writing: its last value when that makes up the call, as a command or a file's
++    content does, else the arguments as they stand, so what replaces a longer text is kept with it."""
++    last = next(reversed(_strings(_parsed(raw))), "")
++    return last if 2 * len(last) >= len(raw) else raw
++
++
++def _before_a_new_start(text: str) -> Optional[str]:
++    """Up to where a text began once more: three of its opening lines in a row that stood there
++    before tell. Two files a command writes may open alike, so each has lines of its own."""
++    lines = text.splitlines(keepends = True)
++    seen: set[str] = set()
++    files: dict[str, set[str]] = {}
++    again: list[str] = []
++    opening: set[str] = {""}
++    at = began = 0
++    for position, line in enumerate(lines):
++        if _HEREDOC.match(line):
++            seen, again = files.setdefault(line, set()), []
++        inside = ""
++        if len(line.strip()) >= 8 and not line[0].isspace() and not _FLOW.match(line):
++            inside = next((after for after in lines[position + 1 :] if after.strip()), "")
++        if inside[:1].isspace():
++            if line not in seen:
++                again = []
++            elif line not in again:
++                began = began if again else at
++                again.append(line)
++            if len(again) == _LINES_AGAIN:
++                # What a file opens with, as its imports, is written again with the rest.
++                once = text[:began].rstrip().split("\n")
++                while once[-1] in opening:
++                    once.pop()
++                return "\n".join(once).rstrip()
++            seen.add(line)
++        elif not seen:
++            opening.add(line.rstrip("\n"))
++        at += len(line)
++    return None
++
++
++def _after_one_round(text: str) -> Optional[str]:
++    """A text that ends in a circle, going round for the third time, with the circle in it once.
++    White space does not count: where a part goes on, it can differ."""
++    places = [at for at, sign in enumerate(text) if not sign.isspace()]
++    dense = "".join(text.split())
++    end = dense[-_CIRCLE_CHARS // 4 :]
++    before = dense.rfind(end, 0, -1)
++    if before < 0:
++        return None
++    circle = len(dense) - len(end) - before
++    at = len(dense)
++    while at > circle and dense[at - 1] == dense[at - 1 - circle]:
++        at -= 1
++    again = len(dense) - at
++    return text[: places[at]].rstrip() if again >= max(2 * circle, _CIRCLE_CHARS) else None
++
++
++def before_it_repeated(raw: str) -> Optional[BeforeRepeat]:
++    """What the model was writing up to where it wrote the same text once more, or None. Seeing a
++    long call in short, a model can write all of it again, or one part of it, without an end."""
++    text = written(raw)
++    once = _before_a_new_start(text)
++    if once is not None:
++        return BeforeRepeat(
++            once, _BEGAN_AGAIN, "Run, move or edit that file instead of writing the text once more."
++        )
++    once = _after_one_round(text)
++    if once is not None:
++        return BeforeRepeat(once, _WENT_ROUND, "Add only what is still missing to that file.")
++    return None
++
++
++def _lacks(value, schema) -> list[str]:
++    """What a call may not go without and its arguments do not have yet, at any depth."""
++    schema = schema if isinstance(schema, dict) else {}
++    if isinstance(value, list):
++        return [key for item in value for key in _lacks(item, schema.get("items"))]
++    if not isinstance(value, dict):
++        return []
++    parts = schema.get("properties") or {}
++    inside = [key for name, item in value.items() for key in _lacks(item, parts.get(name))]
++    return inside + [key for key in schema.get("required") or () if key not in value]
++
++
++def ended_where_it_began_again(call: dict, schema: dict) -> Optional[tuple[str, bool]]:
++    """The arguments of a call whose text begins again from the top, as they stood when it had been
++    written once: its text ended there, only the call did not. With whether that is the whole call;
++    if not, they end in the one short value that is missing, for the model to write. None where
++    more is missing, or the text is no program as it stands."""
++    value = _parsed(call["function"]["arguments"] + _CUT_HERE)
++    text = next(reversed(_strings(value)), "")
++    once = _before_a_new_start(text[: -len(_CUT_HERE)]) if text.endswith(_CUT_HERE) else None
++    if once is None:
++        return None
++    if call["function"]["name"] == "python":
++        try:
++            ast.parse(once)
++        except (SyntaxError, ValueError, RecursionError, MemoryError):
++            return None
++    value, missing = _with_last_string(value, once + "\n"), _lacks(value, schema)
++    if not missing:
++        return json.dumps(value, ensure_ascii = False), True
++    kind = (schema.get("properties") or {}).get(missing[0]) or {}
++    if len(missing) > 1 or kind.get("type") != "string":
++        return None
++    return json.dumps({**value, missing[0]: ""}, ensure_ascii = False)[: -len('"}')], False
++
++
++def _opening(raw: str) -> str:
++    """How the call began, as arguments that parse: a template cannot render any others."""
++    from core.inference.tool_loop_controller import _unreadable_arguments_summary
++
++    for size in range(_HEAD_CHARS, 0, -8):
++        value = _parsed(raw[:size])
++        if value is not None:
++            return json.dumps(value, ensure_ascii = False)
++    return json.dumps(_unreadable_arguments_summary(raw))
++
++
++def _tail(text: str) -> str:
++    lines = text[-_TAIL_CHARS:].split("\n")
++    if len(text) > _TAIL_CHARS and len(lines) > 1:
++        lines = lines[1:]
++    return "\n".join(lines[-_TAIL_LINES:])
++
++
++def _result(raw: str, save, room_chars: int) -> str:
++    repeat = before_it_repeated(raw)
++    text = repeat.text if repeat else written(raw)
++    parts = [repeat.what if repeat else _NOT_RUN]
++    if len(text) > _WHOLE_CHARS:
++        path, complete = save(text)
++        lines = text.count("\n") + 1
++        size = f"{len(text):,} characters" + (f", {lines:,} lines" if lines > 1 else "")
++        saved = f" is saved to {path}. It" if path and complete else ""
++        which = "up to there" if repeat else "written so far"
++        parts.append(f"The text {which} ({size}){saved} ends with:\n{_tail(text)}")
++        if repeat and saved and complete:
++            parts.append(repeat.then)
++    else:
++        parts.append(f"The text written so far:\n{text}")
++    if room_chars > 0:
++        parts.append(
++            f"The conversation is compacted now: one reply has room for about {room_chars:,} "
++            "characters, reasoning included."
++        )
++    return "\n\n".join(parts)
++
++
++def cut_turn(
++    calls: list[dict],
++    *,
++    save,
++    room_chars: int = 0,
++) -> CutTurn:
++    """The calls of a cut reply and their results. Only the last one was still being written, but
++    none of them ran."""
++    from core.inference.tool_loop_controller import redact_studio_credentials
++
++    kept, results = [], []
++    for position, call in enumerate(calls, 1):
++        function = call.get("function") or {}
++        name = str(function.get("name") or "")
++        raw = function.get("arguments")
++        raw = raw if isinstance(raw, str) else json.dumps(raw or {}, ensure_ascii = False)
++        last = position == len(calls)
++        whole = None if last else _parsed(raw)
++        shown = _opening(raw) if whole is None else json.dumps(whole, ensure_ascii = False)
++        entry = {
++            "type": "function",
++            "function": {"name": name, "arguments": redact_studio_credentials(shown)},
++        }
++        result = {
++            "role": "tool",
++            "name": name,
++            "content": redact_studio_credentials(
++                _result(raw, save, room_chars) if last else _SIBLING
++            ),
++        }
++        if call.get("id"):
++            entry["id"] = result["tool_call_id"] = call["id"]
++        kept.append(entry)
++        results.append(result)
++    return CutTurn(kept, results)
+diff --git a/studio/backend/core/inference/edit_draft.py b/studio/backend/core/inference/edit_draft.py
+index 93517aa12e..f20f8de9ed 100644
+--- a/studio/backend/core/inference/edit_draft.py
++++ b/studio/backend/core/inference/edit_draft.py
+@@ -14,22 +14,6 @@ from dataclasses import dataclass, replace
+ _MAX_DRAFT_BYTES = 1 << 20
+ 
+ 
+-def pending_call_note(calls, enabled):
+-    from .tool_loop_controller import redact_studio_credentials
+-
+-    if len(calls) > 4:
+-        return None
+-    rows = []
+-    for call in calls:
+-        fn = call["function"]
+-        name = fn["name"]
+-        if name not in enabled or name == "edit_file":
+-            return None
+-        rows.append([str(call.get("id") or "")[:128], name, fn.get("arguments", "")[:192]])
+-    text = redact_studio_credentials(json.dumps(rows, ensure_ascii = False))
+-    return "Interrupted calls. None ran. Argument prefixes only:\n" + text[:768]
+-
+-
+ SUBMIT_LINES = {
+     "type": "function",
+     "function": {
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 9099669323..da59a9c643 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -3686,8 +3686,13 @@ _MAX_LENGTH_CONTINUATIONS = 2
+ # Cut replies go on past the continuation limit while they have written under this: in a small
+ # window two replies are only a few thousand tokens.
+ _CUT_REPLY_TOKENS = 32_768
++# Cut tool calls in a row with no call completed between them. Each one leaves its text saved.
++_MAX_CUT_CALLS_IN_A_ROW = 6
++# Tools whose call is a program or a file: what is written once, before it is written again, is whole.
++_CALLS_THAT_WRITE = frozenset({"python", "terminal", "edit_file"})
+ _CONTINUE_AFTER_LENGTH_STATUS = "Continuing after a long thought..."
+ _CONTINUE_TRUNCATED_ANSWER_STATUS = "Continuing the answer..."
++_CONTINUE_CUT_CALL_STATUS = "Continuing the tool call..."
+ _FINAL_ANSWER_TOOL_LIMIT_MESSAGE = (
+     "The model asked for another tool after its tools ran out, so it gave no answer. "
+     "Ask again, or raise Max Tool Calls Per Message if it hit that limit."
+@@ -68013,6 +68018,29 @@ class LlamaCppBackend:
+             and self._effective_context_length
+         )
+ 
++    def _prompt_ending_in(self, message: Optional[dict], payload: dict, **resumed) -> Optional[str]:
++        """The prompt llama-server makes of a question and this reply, None where it refuses it.
++        Without a reply, the prompt that asks for one."""
++        body = {key: payload[key] for key in ("tools", "chat_template_kwargs") if key in payload}
++        body["messages"] = [{"role": "user", "content": "x"}]
++        if message is None:
++            return (self._llama_post_json("/apply-template", body) or {}).get("prompt")
++        # The server renders no prompt that ends in a call, and some templates none without results.
++        results = [
++            {
++                "role": "tool",
++                "tool_call_id": call.get("id"),
++                "name": call["function"]["name"],
++                "content": "ok",
++            }
++            for call in message.get("tool_calls") or ()
++        ]
++        body["messages"] += [message, *results]
++        reply = self._llama_post_json(
++            "/apply-template", {**body, "add_generation_prompt": False, **resumed}
++        )
++        return (reply or {}).get("prompt")
++
+     def _carry_on(
+         self,
+         payload,
+@@ -68528,6 +68556,8 @@ class LlamaCppBackend:
+         _live_branch: list[dict] = list(conversation)
+         _live_branch_ids: set[int] = {id(message) for message in conversation}
+         _projected = {}
++        _open_reply: Optional[OpenReply] = None
++        _outlined = True
+ 
+         def _new_to_branch(current: list[dict]) -> list[dict]:
+             return [
+@@ -68536,6 +68566,8 @@ class LlamaCppBackend:
+                 if id(message) not in _live_branch_ids
+                 and id(message) not in _projected
+                 and not _turn_record.owns(message)
++                # A half-written reply joins once it is whole.
++                and not (_open_reply and message is _open_reply.message)
+             ]
+ 
+         def _extend_live_branch(current: list[dict]) -> list[dict]:
+@@ -68984,9 +69016,14 @@ class LlamaCppBackend:
+         def _sendable(messages, markup_cache):
+             if _live_turn is not None:
+                 _live_turn["sent"] = list(messages)
+-            return neutralize_control_markup_in_messages(
++            sent = neutralize_control_markup_in_messages(
+                 tool_controller.messages_to_send(messages), markup_cache, self.markup_profile
+             )
++            if _open_reply is not None and messages[-1] is _open_reply.message:
++                # Swept before the template wrote it; its own markup has to stay.
++                kept = "content" if _open_reply.message["content"] else "reasoning_content"
++                sent = [*sent[:-1], {**sent[-1], kept: _open_reply.message[kept]}]
++            return sent
+ 
+         def _recovery_turn(rows):
+             for i in range(len(rows) - 1, -1, -1):
+@@ -69120,6 +69157,112 @@ class LlamaCppBackend:
+                 and _cut_replies_go_on()
+             )
+ 
++        def _with_open_calls(calls, text, thought, carried, written, spent, prompt_tokens):
++            """The conversation ending in the cut reply, still open in its last call, and that reply,
++            or None when the server cannot go on with it or no window holds it."""
++            from core.inference.tool_loop_controller import redact_studio_credentials
++
++            window = self._effective_context_length
++            base = list(conversation)
++            if _resume_kind is not None and _open_reply is None:
++                partial = base.pop()
++                text = (trailing_assistant_text([partial]) or "") + text
++                thought = (partial.get("reasoning_content") or "") + thought
++
++            def _swept(message):
++                return neutralize_control_markup_in_messages([message], None, self.markup_profile)[
++                    0
++                ]
++
++            opened = open_call(
++                calls,
++                _swept({"role": "assistant", "content": text})["content"],
++                render = lambda message: self._prompt_ending_in(message and _swept(message), payload),
++                limit = half_the_room(
++                    carried,
++                    written = written,
++                    spent = spent,
++                    prompt_tokens = prompt_tokens,
++                    window = window,
++                ),
++                outlined = _outlined,
++            )
++            if opened is None:
++                return None
++            shown, kept_calls = opened
++            shown = redact_studio_credentials(shown)
++            thought = thought_tail(thought, window // 4)
++            message = {"role": "assistant", "content": shown}
++            if thought:
++                message["reasoning_content"] = thought
++            opening = (self._prompt_ending_in(None, payload) or "").rpartition("x")[2]
++            if opening.strip() and opening in shown:
++                # The call is a message of its own, which here can only follow the thought.
++                before = _swept({**message, "content": ""}).get("reasoning_content", "")
++                message.update(content = "", reasoning_content = f"{before}\n{shown}".lstrip("\n"))
++            prompt = self._prompt_ending_in(message, payload, continue_final_message = True)
++            if not prompt or not prompt.endswith(shown):
++                return None
++            kept, last = kept_calls[-1]["function"]["arguments"], calls[-1]
++            ahead = last["function"]["arguments"][len(kept) :]
++            grown = [*base, message]
++            if not _loop_continuation_fits(grown, safe_tools, _reasoning_kw, True):
++                grown = _evict_until_it_fits(grown, safe_tools, _reasoning_kw, True)
++                if (
++                    grown is None
++                    or grown[-1] is not message
++                    or not _loop_continuation_fits(grown, safe_tools, _reasoning_kw, True)
++                ):
++                    return None
++            return grown, OpenReply(
++                message,
++                kept_calls,
++                text,
++                thought,
++                dict(provisional_started_tool_calls),
++                set(arg_streamed_tool_call_ids),
++                ahead if last["id"] in arg_streamed_tool_call_ids else "",
++            )
++
++        def _after_cut_calls(calls, text, thought, written, spent):
++            """The conversation with the cut calls and their results, or None when no window holds it."""
++            from core.inference.tools import save_cut_call
++
++            window = self._effective_context_length or 0
++            reads_files = bool({"terminal", "python", "edit_file"} & set(_enabled_tool_names))
++
++            def _turn(room):
++                turn = cut_turn(
++                    calls,
++                    save = lambda body: (
++                        save_cut_call(body, session_id) if reads_files else (None, True)
++                    ),
++                    room_chars = int(float(f"{room * written / spent:.2g}")) if spent else 0,
++                )
++                message = {"role": "assistant", "content": text, "tool_calls": turn.calls}
++                # The rest of a long thought would fill the room the next reply needs.
++                if thought.strip():
++                    message["reasoning_content"] = thought_tail(thought, window // 4)
++                return [message, *turn.results]
++
++            opening = [m for m in conversation if m.get("role") in ("system", "developer")]
++            opening += [m for m in conversation if m.get("role") == "user"][-1:]
++            try:
++                least = _fit_count_tokens(
++                    [*opening, *_turn(_reply_room.tokens)], safe_tools, _round_reasoning_kw()
++                )
++            except Exception:
++                logger.debug("cut call: prompt count failed", exc_info = True)
++                return None, None
++            if least + _reply_floor(window) > window:
++                return None, None
++            turn = _turn(min(_reply_room.tokens, window - least))
++            grown = list(conversation)
++            append_assistant_turn(grown, turn[0], continue_final_message = continue_final_message)
++            return [*grown, *turn[1:]], {
++                m["tool_call_id"]: m["content"] for m in turn[1:] if m.get("tool_call_id")
++            }
++
+         # A forced function applies until the model produces it; execution or denial resolves it.
+         _forced_choice_resolved = _auto_satisfies_forced_choice
+         # Continuations get a credit so they don't consume the caller's tool budget.
+@@ -69132,13 +69275,30 @@ class LlamaCppBackend:
+         # Resent on the final pass with tool_choice "none": tools head the system prompt.
+         _last_sent_tools = None
+         _handoff_enabled = os.environ.get("UNSLOTH_WARM_HANDOFF") == "1"
+-        from core.inference.cut_thought import ReplyRoom, with_newest_notes_alone
+-        from core.inference.edit_draft import EditDraft, SUBMIT_LINES, pending_call_note
++        from core.inference.chat_template_helpers import trailing_assistant_text
++        from core.inference.cut_calls import (
++            OpenReply,
++            Refusal,
++            before_it_repeated,
++            before_the_outline,
++            cut_turn,
++            ended_where_it_began_again,
++            is_whole,
++            open_call,
++            refusal_as_event,
++        )
++        from core.inference.cut_thought import (
++            ReplyRoom,
++            half_the_room,
++            thought_tail,
++            with_newest_notes_alone,
++        )
++        from core.inference.edit_draft import EditDraft, SUBMIT_LINES
+ 
+         _edit_draft = None
+         _calls_go_on = self._reopens_replies(context_overflow)
+         _reply_room = ReplyRoom(self._effective_context_length)
+-        _cut_reply_tokens = 0
++        _cut_calls_in_a_row = _cut_reply_tokens = 0
+         _retry_pins = ()
+         iteration = -1
+         # Cap is across the whole conversation, seeded with already promoted images.
+@@ -69328,7 +69488,7 @@ class LlamaCppBackend:
+                         _fit_count_prefetch.join()
+                     conversation, truncation = _fit_with_instruction_pins(
+                         conversation,
+-                        continue_final_message = continue_final_message,
++                        continue_final_message = continue_final_message and _open_reply is None,
+                         on_compacting = _compaction_reporter(perf_callback),
+                         context_length = self._effective_context_length,
+                         max_tokens = _iteration_max_tokens,
+@@ -69485,8 +69645,12 @@ class LlamaCppBackend:
+                             turn_record = _turn_record,
+                             thread_id = thread_id,
+                             # Forge a tool exchange only when search_conversation is advertised.
++                            # Nothing may stand behind a reply that goes on.
+                             style = (
+-                                "tool" if "search_conversation" in _enabled_tool_names else "inline"
++                                "tool"
++                                if "search_conversation" in _enabled_tool_names
++                                and _open_reply is None
++                                else "inline"
+                             ),
+                             # Checkpoint recalls once on reset; rolling recalls per eviction.
+                             force_recall = bool(truncation.get("checkpoint_started", True)),
+@@ -69637,7 +69801,9 @@ class LlamaCppBackend:
+                 payload["continue_final_message"] = True
+                 payload["add_generation_prompt"] = False
+             _resumed_reasoning = (
+-                conversation[-1]["reasoning_content"] if _resume_kind == "reasoning_content" else ""
++                conversation[-1]["reasoning_content"]
++                if _resume_kind == "reasoning_content" and _open_reply is None
++                else ""
+             )
+             payload["max_tokens"] = (
+                 max_tokens
+@@ -69676,7 +69842,7 @@ class LlamaCppBackend:
+                 try:
+                     conversation, truncation = _fit_with_instruction_pins(
+                         conversation,
+-                        continue_final_message = continue_final_message,
++                        continue_final_message = continue_final_message and _open_reply is None,
+                         on_compacting = _compaction_reporter(perf_callback),
+                         context_length = self._effective_context_length,
+                         max_tokens = _iteration_max_tokens,
+@@ -69772,7 +69938,7 @@ class LlamaCppBackend:
+                 _S_STREAMING = 1
+                 _S_DRAINING = 2
+ 
+-                detect_state = _S_BUFFERING
++                detect_state = _S_DRAINING if _open_reply else _S_BUFFERING
+                 content_buffer = ""  # Raw content held during BUFFERING
+                 _buffer_in_display = False
+                 content_accum = ""  # All content tokens (for tool parsing)
+@@ -69787,21 +69953,30 @@ class LlamaCppBackend:
+                 _streaming_stripper.reset()
+                 in_thinking = False
+                 has_content_tokens = False
+-                tool_calls_acc = {}  # Structured delta.tool_calls fragments
++                # Structured delta.tool_calls fragments, after those of the reply it goes on with
++                tool_calls_acc = dict(enumerate(_open_reply.calls)) if _open_reply else {}
+                 # accumulator key each index maps to now, (index, call_id) after a fork
+                 tool_calls_open_key: dict[Any, Any] = {}
+                 tool_calls_synthetic_ids: set[Any] = set()  # slots still on a placeholder id
+-                has_structured_tc = False
++                has_structured_tc = bool(_open_reply)
++                _carried_args = sum(
++                    len(c["function"]["arguments"]) for c in tool_calls_acc.values()
++                )
+                 _iter_usage = None
+                 _iter_timings = None
+                 _iter_finish_reason = None
+                 _stream_done = False
+                 _last_emitted = ""
+-                provisional_started_tool_calls: dict[str, str] = {}
++                provisional_started_tool_calls: dict[str, str] = (
++                    _open_reply.cards if _open_reply else {}
++                )
+                 resolved_provisional_tool_call_ids: set[str] = set()
+                 _suppress_visible_output = _forced_tool_call_pending
+                 # Same reply-room remainder as the preflight; whole-cap pricing would compact turns with room.
+-                arg_streamed_tool_call_ids: set[str] = set()
++                arg_streamed_tool_call_ids: set[str] = (
++                    _open_reply.streamed if _open_reply else set()
++                )
++                _shown_ahead = _open_reply.shown_ahead if _open_reply else ""
+                 # Provisional card uses the parser's first-call id ('call_0') so tool_start reconciles.
+                 _text_args_call_start = -1
+                 _text_args_streamed_upto = -1
+@@ -69898,13 +70073,14 @@ class LlamaCppBackend:
+                 if _budget is not None:
+                     payload["thinking_budget_tokens"] = _budget
+ 
+-                with self._open_chat_stream_with_respawn_retry(
+-                    payload,
+-                    cancel_event,
+-                    on_respawn = _refit_iteration_after_respawn,
+-                ) as (
+-                    response,
+-                    first_token_deadline,
++                _opening = self._open_chat_stream_with_respawn_retry(
++                    payload, cancel_event, on_respawn = _refit_iteration_after_respawn
++                )
++                with (
++                    refusal_as_event(_opening) if _open_reply else _opening as (
++                        response,
++                        first_token_deadline,
++                    )
+                 ):
+                     if _full_reply is not None:
+                         conversation = [*conversation[:-1], _full_reply]
+@@ -69916,14 +70092,22 @@ class LlamaCppBackend:
+                     # A thoughts-only Marco round must not turn promotion off for later turns.
+                     if not payload.get("continue_final_message"):
+                         promote_reasoning_only = _caller_promote_reasoning_only
+-                    chunks = self._iter_tool_round_text(
+-                        response,
+-                        payload,
+-                        cancel_event,
+-                        first_token_deadline,
+-                        on_respawn = _refit_iteration_after_respawn,
+-                        active_response = _active_response,
+-                    )
++                    if isinstance(response, Refusal):
++                        chunks = response.events()
++                    elif _open_reply:
++                        # With the parser off, the rest of a call would come back as bare text.
++                        chunks = self._iter_text_cancellable(
++                            response, cancel_event, first_token_deadline = first_token_deadline
++                        )
++                    else:
++                        chunks = self._iter_tool_round_text(
++                            response,
++                            payload,
++                            cancel_event,
++                            first_token_deadline,
++                            on_respawn = _refit_iteration_after_respawn,
++                            active_response = _active_response,
++                        )
+                     if self._repair_marco_reasoning(payload):
+                         chunks = repair_marco_reasoning_stream(chunks)
+                     for raw_chunk in chunks:
+@@ -70023,6 +70207,15 @@ class LlamaCppBackend:
+                                         )
+                                         _stream_done = True
+                                         break
++                                    if _open_reply and (
++                                        isinstance(response, Refusal)
++                                        or is_tool_parse_rejection(chunk_data)
++                                    ):
++                                        # Not a format it can go on in: the note about a cut call is left.
++                                        _calls_go_on = False
++                                        _iter_finish_reason = "length"
++                                        raw_buf = "data: [DONE]\n"
++                                        continue
+                                     raise _stream_error
+                                 choices = chunk_data.get("choices", [])
+                                 if not choices:
+@@ -70051,6 +70244,15 @@ class LlamaCppBackend:
+                                     for tc_d in tc_deltas:
+                                         idx = tc_d.get("index", 0)
+                                         tc_id = tc_d.get("id")
++                                        if _open_reply and idx < len(_open_reply.calls):
++                                            # The server names a call it goes on with anew.
++                                            tc_id = None
++                                            tc_d = {
++                                                "function": {
++                                                    **(tc_d.get("function") or {}),
++                                                    "name": "",
++                                                }
++                                            }
+                                         # a second call at a reused index forks its own slot; bare fragments follow whichever call owns the index now
+                                         acc_key = tool_calls_open_key.get(idx, idx)
+                                         if isinstance(tc_id, str) and tc_id:
+@@ -70178,12 +70380,23 @@ class LlamaCppBackend:
+                                                         "text": _args_backlog,
+                                                     }
+                                             elif func.get("arguments"):
+-                                                yield {
+-                                                    "type": "tool_args",
+-                                                    "tool_call_id": current_id,
+-                                                    "tool_name": current_name,
+-                                                    "text": func["arguments"],
+-                                                }
++                                                _piece = func["arguments"]
++                                                if _shown_ahead:
++                                                    # Written again after the cut, on the card already.
++                                                    _same = os.path.commonprefix(
++                                                        [_shown_ahead, _piece]
++                                                    )
++                                                    _piece = _piece[len(_same) :]
++                                                    _shown_ahead = (
++                                                        "" if _piece else _shown_ahead[len(_same) :]
++                                                    )
++                                                if _piece:
++                                                    yield {
++                                                        "type": "tool_args",
++                                                        "tool_call_id": current_id,
++                                                        "tool_name": current_name,
++                                                        "text": _piece,
++                                                    }
+                                     continue
+ 
+                                 # ── Reasoning tokens ──
+@@ -71007,6 +71220,66 @@ class LlamaCppBackend:
+                 else:
+                     # ── DRAINING path: assemble tool_calls ──
+                     tool_calls = None
++                    _written_thought = reasoning_accum
++                    _written = (
++                        sum(len(c["function"]["arguments"]) for c in tool_calls_acc.values())
++                        - _carried_args
++                        + len(content_accum)
++                    )
++                    _carried, _copied_alone = 0, False
++                    if _open_reply:
++                        # One reply again: what it said before the calls, and the calls as a whole.
++                        _carried = _open_reply.size
++                        content_accum = _open_reply.text + content_accum
++                        reasoning_accum = _open_reply.thought + reasoning_accum
++                        conversation[:] = conversation[:-1]
++                        continue_final_message, _resume_kind = _caller_continue_final_message, None
++                        _before = len(_open_reply.calls) - 1
++                        _written_now = list(tool_calls_acc.items())[_before:]
++                        _shown_of_it = _carried_args - sum(
++                            len(c["function"]["arguments"])
++                            for c in list(tool_calls_acc.values())[:_before]
++                        )
++                        for _at, (_, _call) in enumerate(_written_now):
++                            _raw = _call["function"]["arguments"]
++                            _own_words = before_the_outline(_raw, _shown_of_it)
++                            if _own_words != _raw:
++                                break
++                            # Of a call it began after that one, nothing was shown.
++                            _shown_of_it = 0
++                        if _own_words != _raw:
++                            # It goes on from before the copy, once without an outline to copy.
++                            _call["function"]["arguments"] = _own_words
++                            _iter_finish_reason = "length"
++                            _new_words = _own_words[_shown_of_it:].replace("\\n", "").strip()
++                            _copied_alone = not (_outlined or _new_words)
++                            _outlined = _copied_alone
++                            # What it called after the copy is for it to call again.
++                            for _key, _call in _written_now[_at + 1 :]:
++                                del tool_calls_acc[_key]
++                                _pid = _call.get("id")
++                                _pname = provisional_started_tool_calls.pop(_pid, None)
++                                if _pname:
++                                    yield {
++                                        "type": "tool_end",
++                                        "tool_name": _pname,
++                                        "tool_call_id": _pid,
++                                        "result": TRUNCATED_TOOL_TURN_MESSAGE,
++                                        "provenance": provisional_tool_provenance(_pname),
++                                    }
++                        elif _iter_finish_reason != "length" and not all(
++                            is_whole(_call)
++                            for _at, (_, _call) in enumerate(_written_now)
++                            # A later call may have no arguments at all.
++                            if not _at or _call["function"]["arguments"].strip()
++                        ):
++                            # Taken up again, and still not written to its end.
++                            _iter_finish_reason, _calls_go_on = "length", False
++                        else:
++                            _outlined = True
++                        _open_reply = None
++                    elif _resume_kind is not None:
++                        _carried = len(_resumed_reasoning or trailing_assistant_text(conversation))
+                     content_text = content_accum
+                     if has_structured_tc:
+                         # Drop incomplete fragments. First-seen order so forked calls run last.
+@@ -71067,42 +71340,137 @@ class LlamaCppBackend:
+                             yield _meta
+                         return
+ 
++                if (
++                    _iter_finish_reason == "length"
++                    and context_overflow == "truncate_oldest"
++                    and not client_tool_names
++                    and requested_choice == "auto"
++                    and has_structured_tc
++                    and _edit_draft is None
++                    and tool_calls[-1]["function"]["name"] in _CALLS_THAT_WRITE
++                    and all(call["function"]["name"] in _enabled_tool_names for call in tool_calls)
++                    and all(map(is_whole, tool_calls[:-1]))
++                    and not (cancel_event and cancel_event.is_set())
++                    and _loop_budget_left(
++                        (_backfill_usage_from_timings(_iter_usage, _iter_timings) or {}).get(
++                            "completion_tokens"
++                        )
++                        or 0
++                    )
++                    != 0
++                ):
++                    _last_call = tool_calls[-1]
++                    _schemas = [
++                        tool["function"].get("parameters") or {}
++                        for tool in safe_tools
++                        if tool["function"]["name"] == _last_call["function"]["name"]
++                    ]
++                    _once = _schemas and ended_where_it_began_again(_last_call, _schemas[0])
++                    if _once:
++                        logger.info("Tool call began again from the top; it ends where it did")
++                        _arguments, _is_whole = _once
++                        _last_call["function"] = {
++                            **_last_call["function"],
++                            "arguments": _arguments,
++                        }
++                        if _is_whole:
++                            _iter_finish_reason = "tool_calls"
++                        else:
++                            _last_call["asked"] = True
++
+                 # A cut turn runs no call, siblings included: a healed tail may be half a rewrite.
+                 if _iter_finish_reason in ("length", "content_filter"):
+-                    for _pid, _pname in provisional_started_tool_calls.items():
+-                        if _pid not in resolved_provisional_tool_call_ids:
+-                            resolved_provisional_tool_call_ids.add(_pid)
+-                            yield {
+-                                "type": "tool_end",
+-                                "tool_name": _pname,
+-                                "tool_call_id": _pid,
+-                                "result": TRUNCATED_TOOL_TURN_MESSAGE,
+-                                "provenance": provisional_tool_provenance(_pname),
+-                            }
++
++                    def _close_cut_cards(results = None):
++                        for _pid, _pname in provisional_started_tool_calls.items():
++                            if _pid not in resolved_provisional_tool_call_ids:
++                                resolved_provisional_tool_call_ids.add(_pid)
++                                yield {
++                                    "type": "tool_end",
++                                    "tool_name": _pname,
++                                    "tool_call_id": _pid,
++                                    "result": (results or {}).get(
++                                        _pid, TRUNCATED_TOOL_TURN_MESSAGE
++                                    ),
++                                    "provenance": provisional_tool_provenance(_pname),
++                                }
++
+                     if (
+                         _iter_finish_reason == "length"
+                         and context_overflow == "truncate_oldest"
+-                        and has_structured_tc
+-                        and (_edit_draft or "submit_lines" not in _enabled_tool_names)
+                         and not client_tool_names
+                         and requested_choice == "auto"
+-                        and (
+-                            _edit_draft is not None
+-                            or _length_continuations < _MAX_LENGTH_CONTINUATIONS
+-                        )
+-                        and _continuation_credits < _MAX_CONTINUATION_CREDITS
+                         and not (cancel_event and cancel_event.is_set())
+                     ):
+                         usage = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+-                        spent = usage.get("completion_tokens") or int(
+-                            payload.get("max_tokens") or 0
++                        spent = usage.get("completion_tokens") or (
++                            int(payload.get("max_tokens") or 0)
++                            if _written > 0 or _written_thought
++                            else 0
+                         )
+                         left = _loop_budget_left(spent)
+-                        draft = pending = None
++                        known = all(
++                            call["function"]["name"] in _enabled_tool_names for call in tool_calls
++                        )
++                        opened = None
++                        if (
++                            left != 0
++                            and _calls_go_on
++                            and not _copied_alone
++                            and (_written > 0 or _written_thought)
++                            and has_structured_tc
++                            and known
++                            and _edit_draft is None
++                            and _cut_replies_go_on()
++                            and not is_repetition_dominated(
++                                tool_calls[-1]["function"]["arguments"][-_written:]
++                            )
++                            and before_it_repeated(tool_calls[-1]["function"]["arguments"]) is None
++                        ):
++                            opened = _with_open_calls(
++                                tool_calls,
++                                content_text,
++                                reasoning_accum,
++                                _carried,
++                                _written,
++                                # Code takes more tokens than the words of a thought.
++                                spent - self.reasoning_tokens(_written_thought, spent),
++                                int(usage.get("prompt_tokens") or 0),
++                            )
++                        _reply_room.replied(spent, cut = True)
++                        if opened:
++                            conversation[:], _open_reply = opened
++                            logger.info(
++                                "Tool call cut off after %d tokens; going on from its last %d characters",
++                                spent,
++                                _open_reply.size,
++                            )
++                            continue_final_message = True
++                            _length_continuations += 1
++                            # A reply had at least this room: a few words each time end the run too.
++                            _cut_reply_tokens += max(
++                                spent, _reply_floor(self._effective_context_length)
++                            )
++                            _continuation_max_tokens = left
++                            _continuation_credits += 1
++                            # Their tokens bound these; a cut call can still leave its note.
++                            _MAX_CONTINUATION_CREDITS += 1
++                            _accumulated_completion_tokens += spent
++                            timings = _iter_timings or {}
++                            _accumulated_predicted_ms += timings.get("predicted_ms", 0)
++                            _accumulated_predicted_n += timings.get("predicted_n", 0)
++                            yield {"type": "status", "text": ""}
++                            yield {"type": "status", "text": _CONTINUE_CUT_CALL_STATUS}
++                            continue
++                        draft = None
++                        if _continuation_credits >= _MAX_CONTINUATION_CREDITS:
++                            left = 0
+                         if (
+                             left != 0
++                            and has_structured_tc
+                             and len(tool_calls_acc) == 1
+                             and "edit_file" in _enabled_tool_names
++                            and (_edit_draft or "submit_lines" not in _enabled_tool_names)
+                         ):
+                             draft = EditDraft.capture(
+                                 tool_calls[0]["function"],
+@@ -71110,21 +71478,10 @@ class LlamaCppBackend:
+                                 bypass_permissions,
+                                 _edit_draft,
+                             )
+-                        if (
+-                            left != 0
+-                            and not draft
+-                            and not _length_continuations
+-                            and thread_id
+-                            and _preflight_succeeded
+-                            and len(tool_calls) == len(tool_calls_acc)
+-                        ):
+-                            pending = pending_call_note(tool_calls, _enabled_tool_names)
+-                        if draft or pending:
+-                            retry_tools = (
+-                                [*safe_tools, SUBMIT_LINES]
+-                                if draft and not _edit_draft
+-                                else safe_tools
+-                            )
++                        _cut_calls_in_a_row += 1
++                        retry, cut_results, status = None, None, ""
++                        if draft:
++                            retry_tools = safe_tools if _edit_draft else [*safe_tools, SUBMIT_LINES]
+                             retry = list(conversation)
+                             if (
+                                 _edit_draft
+@@ -71135,17 +71492,12 @@ class LlamaCppBackend:
+                             task = next(
+                                 (m for m in reversed(retry) if m.get("role") == "user"), None
+                             )
+-                            note = {
+-                                "role": "assistant",
+-                                "content": draft.note if draft else pending,
+-                            }
++                            note = {"role": "assistant", "content": draft.note}
+                             retry.append(note)
+                             retry.append(
+                                 {
+                                     "role": "user",
+-                                    "content": "Continue the task from the saved draft."
+-                                    if draft
+-                                    else "Continue work. Check the unfinished calls and issue complete calls as needed.",
++                                    "content": "Continue the task from the saved draft.",
+                                 }
+                             )
+                             if not _loop_continuation_fits(retry, retry_tools, _reasoning_kw):
+@@ -71158,23 +71510,34 @@ class LlamaCppBackend:
+                                     retry = None
+                             if retry and note in retry and (not task or task in retry):
+                                 _retry_pins = (task, note)
+-                                _edit_draft = draft
+-                                conversation[:] = retry
+-                                continue_final_message = False
+-                                _continuation_max_tokens = left
+-                                _length_continuations += 1
+-                                _continuation_credits += 1
+-                                _accumulated_completion_tokens += spent
+-                                timings = _iter_timings or {}
+-                                _accumulated_predicted_ms += timings.get("predicted_ms", 0)
+-                                _accumulated_predicted_n += timings.get("predicted_n", 0)
+-                                yield {
+-                                    "type": "status",
+-                                    "text": "Continuing the unfinished edit..."
+-                                    if draft
+-                                    else "Continuing after an interrupted tool call...",
+-                                }
+-                                continue
++                                status = "Continuing the unfinished edit..."
++                            else:
++                                retry = draft = None
++                        elif left != 0 and _cut_calls_in_a_row <= _MAX_CUT_CALLS_IN_A_ROW and known:
++                            retry, cut_results = _after_cut_calls(
++                                tool_calls,
++                                content_text,
++                                reasoning_accum,
++                                _written + len(_written_thought),
++                                spent,
++                            )
++                            status = "Continuing after an interrupted tool call..."
++                        if retry:
++                            yield from _close_cut_cards(cut_results)
++                            _edit_draft = draft
++                            conversation[:] = retry
++                            continue_final_message = (
++                                False if draft else _caller_continue_final_message
++                            )
++                            _continuation_max_tokens = left
++                            _continuation_credits += 1
++                            _accumulated_completion_tokens += spent
++                            timings = _iter_timings or {}
++                            _accumulated_predicted_ms += timings.get("predicted_ms", 0)
++                            _accumulated_predicted_n += timings.get("predicted_n", 0)
++                            yield {"type": "status", "text": status}
++                            continue
++                    yield from _close_cut_cards()
+                     # Empty status resets the route cursor; send only text not already streamed.
+                     display = _strip_tool_markup(cumulative_display, final = True, force = True)
+                     notice = display[len(_last_emitted) :] + ("\n\n" if display else "")
+@@ -71302,7 +71665,7 @@ class LlamaCppBackend:
+                     return
+ 
+                 # Progress made: reset stall counters and restore thinking.
+-                _length_continuations = _cut_reply_tokens = 0
++                _length_continuations = _cut_calls_in_a_row = _cut_reply_tokens = 0
+                 _thought_before_retries = ""
+                 _last_progress = None
+                 # Captured before the reset: later records must merge into a resumed partial.
+diff --git a/studio/backend/core/inference/stream_errors.py b/studio/backend/core/inference/stream_errors.py
+index b47a2b28cc..ab2e469a3c 100644
+--- a/studio/backend/core/inference/stream_errors.py
++++ b/studio/backend/core/inference/stream_errors.py
+@@ -32,6 +32,7 @@ _TOOL_PARSE_REJECTIONS = (
+     "the model produced output that does not match the expected",
+     "failed to parse input at pos",
+     "failed to parse tool call arguments as json",
++    "invalid diff: now finding less tool calls",
+ )
+ 
+ # llama-server failing on an attached image or audio clip.
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index fbd0b0a6ec..d5505a5f47 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -25189,6 +25189,26 @@ def _save_reader_output(text, session_id, thread_id):
+         return _spill_full_output(redact_studio_credentials(text), workdir, scope)
+ 
+ 
++def save_cut_call(text: str, session_id: "str | None") -> "tuple[str | None, bool]":
++    """Keeps what the model wrote in a call that was cut off, beside the saved tool output.
++
++    In a project too, where output is not saved: this is text the chat was writing there itself."""
++    from .tool_loop_controller import redact_studio_credentials
++
++    if not session_id:
++        return None, True
++    with _session_in_flight(session_id):
++        try:
++            workdir = _get_workdir(session_id)
++        except Exception:
++            logger.debug("cut call: no workdir", exc_info = True)
++            return None, True
++        saved = _spill_full_output(redact_studio_credentials(text), workdir)
++        if saved[0] and _is_user_project_folder(session_id, workdir):
++            _git_ignore_dir(os.path.join(workdir, _SPILL_DIR))
++        return saved
++
++
+ def cap_tool_text(
+     text: str,
+     *,
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 04a0c4b7dd..f70e12b165 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -89,7 +89,7 @@ _CUT_NOTICE = re.compile(
+     r"\n\n\.\.\. \((?:truncated to \d|tool result truncated to |\d+ chars total\. )"
+ )
+ _CUT_LINES = re.compile(r"showing lines 1-(\d+) of (\d+)")
+-_CUT_FILE = re.compile(r"[Ff]ull output saved to (\S+?\.txt)")
++_CUT_FILE = re.compile(r"(?:[Ff]ull output|\) is) saved to (\S+?\.txt)")
+ _CUT_NOTICE_CHARS = 2000
+ _HIT = re.compile(r"^Title: [^\n]*\nURL: \S", re.MULTILINE)
+ _IMAGE = re.compile(r"^(?:[^\n]+:\n)?- \[\[img:[^\n]+", re.MULTILINE)
+diff --git a/studio/backend/tests/test_cut_calls.py b/studio/backend/tests/test_cut_calls.py
+new file mode 100644
+index 0000000000..26ef74c5f3
+--- /dev/null
++++ b/studio/backend/tests/test_cut_calls.py
+@@ -0,0 +1,183 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A tool call the window cut off: the run goes on and what was written is kept."""
++
++import json
++import re
++import sys
++from pathlib import Path
++
++import pytest
++
++from core.inference import cut_calls, tools
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_cut_thoughts import _ANSWER, _QUESTION, _count, _reply, _run
++
++_BODY = "".join(f'<p>row {n} \u2600 "quoted" \\ done</p>\n' for n in range(120))
++_COMMAND = "cat > page.html <<'EOF'\n" + _BODY
++
++
++def _saved(tmp_path, content):
++    return (tmp_path / re.search(r"is saved to (\S+\.txt)", content)[1]).read_text(encoding = "utf-8")
++
++
++def test_the_run_goes_on_with_the_text_saved(monkeypatch, tmp_path):
++    raw = json.dumps({"command": _COMMAND})
++    ran = []
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [
++            _reply("terminal", raw[:3000], "length"),
++            _reply("terminal", '{"command":"ls"}', "tool_calls", "call_2"),
++            _ANSWER,
++        ],
++        ran = ran,
++    )
++    assert len(payloads) == 3 and ran == [{"command": "ls"}]
++    question, call, result = payloads[1]["messages"][-3:]
++    assert question["content"] == _QUESTION["content"]
++    # An ordinary exchange: no message in the user's name, and arguments every template can render.
++    shown = json.loads(call["tool_calls"][0]["function"]["arguments"])["command"]
++    assert _COMMAND.startswith(shown) and len(shown) < 260
++    assert result["role"] == "tool" and result["tool_call_id"] == call["tool_calls"][0]["id"]
++    assert result["content"].startswith("This call did not run")
++    saved = _saved(tmp_path, result["content"])
++    assert _COMMAND.startswith(saved) and len(saved) > 2200
++    assert saved.rstrip("\n").splitlines()[-1] in result["content"]
++    assert not (tmp_path / "page.html").exists()
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_every_cut_is_continued_until_a_call_completes(monkeypatch, tmp_path):
++    cuts = cut_limit()
++    raw = json.dumps({"command": _COMMAND})
++    streams = [_reply("terminal", raw[: 2000 + 40 * n], "length", f"call_{n}") for n in range(cuts)]
++    done = _reply("terminal", '{"command":"ls"}', "tool_calls", "call_ok")
++    ran = []
++    payloads, events = _run(monkeypatch, tmp_path, [*streams, done, *streams, _ANSWER], ran = ran)
++    assert len(payloads) == 2 * cuts + 2 and len(ran) == 1
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def cut_limit():
++    from core.inference.llama_cpp import _MAX_CUT_CALLS_IN_A_ROW
++    return _MAX_CUT_CALLS_IN_A_ROW
++
++
++def test_a_call_that_never_fits_ends_the_run(monkeypatch, tmp_path):
++    raw = json.dumps({"command": _COMMAND})[:3000]
++    streams = [_reply("terminal", raw, "length") for _ in range(cut_limit() + 1)]
++    payloads, events = _run(monkeypatch, tmp_path, streams, ran = [])
++    assert len(payloads) == cut_limit() + 1
++    assert events[-1]["finish_reason"] == "length"
++
++
++def test_the_next_reply_gets_half_the_window(monkeypatch, tmp_path):
++    turns = []
++    for n in range(4):
++        call = {"name": "terminal", "arguments": json.dumps({"command": f"cat {n}"})}
++        turns += [
++            {
++                "role": "assistant",
++                "content": "",
++                "tool_calls": [{"id": f"old_{n}", "type": "function", "function": call}],
++            },
++            {"role": "tool", "tool_call_id": f"old_{n}", "content": f"{n} result " * 230},
++        ]
++    messages = [{"role": "user", "content": "Read them."}, *turns, dict(_QUESTION)]
++    raw = json.dumps({"command": _COMMAND})[:3000]
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("terminal", raw, "length"), _ANSWER],
++        messages = messages,
++    )
++    before, after = (_count(p["messages"], tools = p["tools"]) for p in payloads)
++    assert before > 2048 >= after
++    room = int(re.search(r"about ([\d,]+) characters", str(payloads[1]))[1].replace(",", ""))
++    assert 0 < room
++
++
++def test_the_end_of_a_long_thought_stays_with_the_cut_call(monkeypatch, tmp_path):
++    thought = " ".join(f"idea{n}" for n in range(1200))
++    raw = json.dumps({"command": _COMMAND})[:900]
++    payloads, _ = _run(
++        monkeypatch, tmp_path, [_reply("terminal", raw, "length", thought = thought), _ANSWER]
++    )
++    kept = payloads[1]["messages"][-2]["reasoning_content"]
++    assert thought.endswith(kept) and kept.startswith("idea") and 900 < len(kept) <= 1024
++
++
++def test_a_short_cut_call_is_shown_whole_and_not_saved(monkeypatch, tmp_path):
++    raw = '{"command":"ls -la /data && echo \\u26'
++    payloads, _ = _run(monkeypatch, tmp_path, [_reply("terminal", raw, "length"), _ANSWER])
++    content = payloads[1]["messages"][-1]["content"]
++    assert "ls -la /data && echo " in content and "saved" not in content
++    assert not list(tmp_path.iterdir())
++
++
++def test_nothing_is_saved_when_no_tool_can_read_it(monkeypatch, tmp_path):
++    raw = json.dumps({"query": "word " * 900})[:3000]
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("web_search", raw, "length"), _ANSWER],
++        offered = (tools.WEB_SEARCH_TOOL,),
++    )
++    content = payloads[1]["messages"][-1]["content"]
++    assert "ends with:" in content and "saved" not in content and not list(tmp_path.iterdir())
++
++
++@pytest.mark.parametrize("name", ["", "no_such_tool"])
++def test_a_reply_cut_inside_the_name_is_not_continued_as_a_call(monkeypatch, tmp_path, name):
++    payloads, _ = _run(monkeypatch, tmp_path, [_reply(name, "", "length"), _ANSWER])
++    assert not any(m.get("tool_calls") for p in payloads[1:] for m in p["messages"])
++
++
++def test_written_is_the_long_value_or_the_arguments_as_they_stand():
++    raw = json.dumps({"command": _COMMAND})
++    for end in range(400, 700):
++        text = cut_calls.written(raw[:end])
++        assert _COMMAND.startswith(text) and len(text) > 300
++        assert _COMMAND.startswith(json.loads(cut_calls._opening(raw[:end]))["command"])
++    edit = json.dumps({"path": "a.py", "edits": [{"old_string": "", "new_string": _BODY}]})
++    assert _BODY.startswith(cut_calls.written(edit[:2000]))
++    many = json.dumps({"rows": [f"value {n}" for n in range(200)]})[:900]
++    assert cut_calls.written(many) == many
++
++
++def test_what_replaces_a_longer_text_is_kept_with_it():
++    edits = [{"old_string": "old " * 300, "new_string": "new " * 200}]
++    raw = json.dumps({"path": "a.txt", "edits": edits})[:-4]
++    assert cut_calls.written(raw) == raw
++
++
++def test_calls_before_the_cut_one_keep_their_arguments():
++    calls = [
++        {"id": "a", "function": {"name": "terminal", "arguments": '{"command":"make"}'}},
++        {"id": "b", "function": {"name": "terminal", "arguments": '{"command":"make te'}},
++    ]
++    turn = cut_calls.cut_turn(calls, save = lambda _text: (None, True))
++    assert json.loads(turn.calls[0]["function"]["arguments"]) == {"command": "make"}
++    assert [r["tool_call_id"] for r in turn.results] == ["a", "b"]
++    assert all("did not run" in r["content"] for r in turn.results)
++    assert "make te" in turn.results[1]["content"]
++
++
++def test_keys_are_not_shown_or_saved(monkeypatch, tmp_path):
++    key = "sk-unsloth-" + "b" * 32
++    raw = json.dumps({"command": f"export KEY={key}\n" + _BODY + key + "\n"})[:-2]
++    payloads, _ = _run(monkeypatch, tmp_path, [_reply("terminal", raw, "length"), _ANSWER])
++    result = payloads[1]["messages"][-1]["content"]
++    assert key not in str(payloads[1]["messages"]) and key not in _saved(tmp_path, result)
++
++
++def test_a_project_folder_keeps_the_saved_text_out_of_git(monkeypatch, tmp_path):
++    monkeypatch.setattr(tools, "_is_user_project_folder", lambda *_: True)
++    raw = json.dumps({"command": _COMMAND})[:3000]
++    _run(monkeypatch, tmp_path, [_reply("terminal", raw, "length"), _ANSWER])
++    folder = tmp_path / tools._SPILL_DIR
++    assert (folder / ".gitignore").read_text() == "*\n" and len(list(folder.glob("*.txt"))) == 1
+diff --git a/studio/backend/tests/test_cut_calls_in_place.py b/studio/backend/tests/test_cut_calls_in_place.py
+new file mode 100644
+index 0000000000..5f664dfc48
+--- /dev/null
++++ b/studio/backend/tests/test_cut_calls_in_place.py
+@@ -0,0 +1,849 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A tool call the window cut off goes on where it stopped, in the model's own words."""
++
++import json
++import sys
++from contextlib import contextmanager
++from pathlib import Path
++
++import pytest
++
++from core.inference import cut_calls, llama_cpp, tools
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_cut_calls import _saved
++from test_cut_thoughts import _ANSWER, _QUESTION, _count, _reply, _run
++from test_length_truncated_reasoning_continuation import _done, _finish, _sse, _usage
++
++_PAGE = "".join(f'<p class="n{n}">row {n} \u2600 \\ done</p>\n' for n in range(600))
++_EDIT = {"path": "page.html", "edits": [{"old_string": "", "new_string": _PAGE}]}
++
++
++def _tagged(calls):
++    return "".join(
++        f"\n\n<tool_call>\n<function={call['function']['name']}>\n"
++        + "".join(
++            f"<parameter={key}>\n"
++            f"{value if isinstance(value, str) else json.dumps(value, ensure_ascii = False)}"
++            "\n</parameter>\n"
++            for key, value in json.loads(call["function"]["arguments"]).items()
++        )
++        + "</function>\n</tool_call>"
++        for call in calls
++    )
++
++
++def _json_block(calls):
++    return "".join(
++        '\n<tool_call>\n{"name": "%s", "arguments": %s}\n</tool_call>'
++        % (
++            call["function"]["name"],
++            json.dumps(json.loads(call["function"]["arguments"]), ensure_ascii = False),
++        )
++        for call in calls
++    )
++
++
++def _gemma(calls):
++    def _value(value):
++        if isinstance(value, str):
++            return f'<|"|>{value}<|"|>'
++        if isinstance(value, list):
++            return "[" + ",".join(map(_value, value)) + "]"
++        return "{" + ",".join(f"{key}:{_value(item)}" for key, item in value.items()) + "}"
++
++    return "".join(
++        f"<|tool_call>call:{call['function']['name']}"
++        f"{_value(json.loads(call['function']['arguments']))}<tool_call|>"
++        for call in calls
++    )
++
++
++def _own_message(calls):
++    return "".join(
++        f"<|end|><|assistant|> to=functions.{call['function']['name']}<|message|>"
++        + json.dumps(json.loads(call["function"]["arguments"]), ensure_ascii = False)
++        for call in calls
++    )
++
++
++def _bare_json(calls):
++    return "".join(
++        '{"name": "%s", "parameters": %s}'
++        % (
++            call["function"]["name"],
++            json.dumps(json.loads(call["function"]["arguments"]), ensure_ascii = False),
++        )
++        for call in calls
++    )
++
++
++_FORMATS = {
++    "tagged": _tagged,
++    "json": _json_block,
++    "gemma": _gemma,
++    "own message": _own_message,
++    "bare json": _bare_json,
++}
++
++
++def _server(write, refuses = False):
++    """The template of one model, as llama-server's /apply-template renders it."""
++
++    def _post(_self, path, body):
++        if path != "/apply-template" or (refuses and body.get("continue_final_message")):
++            return None
++        _question, *reply = body["messages"]
++        if not reply:
++            return {"prompt": "<|user|>x<|end|><|assistant|>"}
++        last, *results = reply
++        calls = last.get("tool_calls") or []
++        assert body["add_generation_prompt"] is False
++        # The server answers 400 to a prompt that would end in an assistant message with calls.
++        assert [result["tool_call_id"] for result in results] == [call["id"] for call in calls]
++        assert not calls or not body.get("continue_final_message")
++        text, asked = last["content"], "<|user|>x<|end|><|assistant|>"
++        if write is _own_message and body.get("continue_final_message"):
++            asked += f"<|thought|>{last.get('reasoning_content', '')}"
++        answered = "<|end|><|tool|>ok<|end|>" * len(results)
++        if write is _gemma:
++            return {"prompt": asked + write(calls) + answered + text}
++        if write is _bare_json and calls:
++            text = ""
++        return {"prompt": asked + text + write(calls) + answered}
++
++    return _post
++
++
++@pytest.fixture(autouse = True)
++def _one_format(monkeypatch):
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_resumes_thoughts", True, raising = False)
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_llama_post_json", _server(_tagged))
++
++
++def _pieces(
++    name,
++    arguments,
++    cuts,
++    *,
++    tokens = 1800,
++    thought = "",
++    text = "",
++    size = 97,
++    kept = cut_calls._at_rest,
++):
++    """The replies that write one call, cut at these places, as the server streams them."""
++    streams, start = [], 0
++    for end in [*cuts, len(arguments)]:
++        lines = [_sse({"reasoning_content": thought})] if thought and not start else []
++        lines += [_sse({"content": text})] if text and not start else []
++        # A request that goes on with a call names it once more, under an id of its own.
++        head = {"index": 0, "id": f"srv{start}", "type": "function"}
++        lines.append(_sse({"tool_calls": [{**head, "function": {"name": name, "arguments": ""}}]}))
++        for at in range(start, end, size):
++            piece = {"index": 0, "function": {"arguments": arguments[at : min(at + size, end)]}}
++            lines.append(_sse({"tool_calls": [piece]}))
++        done = end == len(arguments)
++        lines += [_finish("tool_calls" if done else "length"), _usage(tokens), _done()]
++        streams.append(lines)
++        start = len(kept(arguments[:end]))
++    return streams
++
++
++def _open_text(payload):
++    last = payload["messages"][-1]
++    assert payload["continue_final_message"] is True and payload["add_generation_prompt"] is False
++    assert last["role"] == "assistant" and not last.get("tool_calls")
++    return last["content"] or last["reasoning_content"]
++
++
++@pytest.mark.parametrize("name", _FORMATS)
++@pytest.mark.parametrize("saved", [False, True], ids = ["temporary", "saved"])
++def test_the_call_goes_on_where_it_stopped(monkeypatch, tmp_path, name, saved):
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_llama_post_json", _server(_FORMATS[name]))
++    if saved:
++        monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    raw = json.dumps(_EDIT, ensure_ascii = False)
++    cuts = [5000, 9001, 13002, 17003]
++    ran = []
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [*_pieces("edit_file", raw, cuts), _ANSWER],
++        offered = (tools.EDIT_FILE_TOOL, tools.TERMINAL_TOOL),
++        ran = ran,
++        thread_id = "t" if saved else None,
++    )
++    # Written once, whole, and the model was told nothing at all.
++    assert ran == [_EDIT]
++    for payload, cut in zip(payloads[1:], cuts):
++        shown = _open_text(payload)
++        assert payload["messages"][:-1] == payloads[0]["messages"]
++        opening = _FORMATS[name](
++            [{"function": {"name": "edit_file", "arguments": json.dumps({**_EDIT, "edits": []})}}]
++        )
++        assert shown.startswith(opening.lstrip()[:20]) and "page.html" in shown
++        # A call that is its own message follows the thought, not an answer.
++        assert bool(payload["messages"][-1]["content"]) is (name != "own message")
++        # It ends exactly where the arguments kept so far end.
++        kept = json.loads(cut_calls._up_to_its_break(raw[:cut]) + '"}]}')["edits"][0]["new_string"]
++        kept = kept.rstrip() if name == "gemma" else kept
++        end = kept[-60:] if name == "gemma" else json.dumps(kept[-60:], ensure_ascii = False)[1:-1]
++        assert shown.endswith(end)
++        assert _count(payload["messages"], None, payload["tools"]) < 4096 * 3 // 4
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_the_chat_shows_one_card_that_keeps_filling(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    streams = [*_pieces("terminal", raw, [4000, 9000]), _ANSWER]
++    _, events = _run(monkeypatch, tmp_path, streams, ran = [])
++    cards = [event for event in events if event["type"] in ("tool_start", "tool_end")]
++    assert {event["tool_call_id"] for event in cards} == {"srv0"}
++    assert [event["type"] for event in cards].count("tool_end") == 1
++    assert cards[-1]["result"] == "ok"
++    shown = "".join(event["text"] for event in events if event["type"] == "tool_args")
++    assert shown == raw
++    starts = [event["arguments"] for event in cards if event["type"] == "tool_start"]
++    assert starts == [{}, json.loads(raw)]
++
++
++def test_what_stood_before_the_call_stays_with_it(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    thought = "The page needs six hundred rows. " * 3
++    streams = _pieces("terminal", raw, [4000, 9000], thought = thought, text = "Writing it now.")
++    payloads, _ = _run(monkeypatch, tmp_path, [*streams, _ANSWER], ran = [], window = 32768)
++    for payload in payloads[1:3]:
++        assert _open_text(payload).startswith("Writing it now.\n\n<tool_call>")
++        assert payload["messages"][-1]["reasoning_content"] == thought.strip()
++    question, turn, result = payloads[3]["messages"][-3:]
++    assert "continue_final_message" not in payloads[3]
++    assert (question["role"], turn["role"], result["role"]) == ("user", "assistant", "tool")
++    assert turn["content"] == "Writing it now." and turn["reasoning_content"] == thought.strip()
++    assert [json.loads(c["function"]["arguments"]) for c in turn["tool_calls"]] == [json.loads(raw)]
++
++
++def test_a_finished_call_before_it_runs_once_with_it(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    first, second = _pieces("terminal", raw, [4000])
++
++    def _second(lines):
++        return [line.replace('"index": 0', '"index": 1') for line in lines]
++
++    listing = {
++        "index": 0,
++        "id": "ls",
++        "type": "function",
++        "function": {"name": "terminal", "arguments": '{"command":"ls"}'},
++    }
++    again = {**listing, "id": "other", "function": {"name": "terminal", "arguments": ""}}
++    ran = []
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [
++            [_sse({"tool_calls": [listing]}), *_second(first)],
++            [_sse({"tool_calls": [again]}), *_second(second)],
++            _ANSWER,
++        ],
++        ran = ran,
++    )
++    assert _open_text(payloads[1]).count("<tool_call>") == 2
++    assert ran == [{"command": "ls"}, json.loads(raw)]
++
++
++def test_a_thought_stays_before_a_call_with_a_message_of_its_own(monkeypatch, tmp_path):
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_llama_post_json", _server(_own_message))
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    thought = "The page needs six hundred rows."
++    streams = [*_pieces("terminal", raw, [4000, 9000], thought = thought), _ANSWER]
++    payloads, _ = _run(monkeypatch, tmp_path, streams, ran = [], window = 32768)
++    for payload in payloads[1:3]:
++        assert _open_text(payload).startswith(f"{thought}\n<|end|><|assistant|> to=functions.")
++    turn = payloads[3]["messages"][-2]
++    assert turn["reasoning_content"] == thought and not turn["content"]
++    assert [json.loads(c["function"]["arguments"]) for c in turn["tool_calls"]] == [json.loads(raw)]
++
++
++@pytest.mark.parametrize("brings", ["nothing", "text", "thought", "no arguments"])
++def test_a_call_still_half_written_never_runs(monkeypatch, tmp_path, brings):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    first = _pieces("terminal", raw, [4000])[0]
++    again = {"index": 0, "id": "new", "type": "function"}
++    again["function"] = {"name": "terminal", "arguments": ""}
++    delta = {
++        "nothing": {},
++        "text": {"content": "The page is fine."},
++        "thought": {"reasoning_content": "The page is fine."},
++        "no arguments": {"tool_calls": [again]},
++    }[brings]
++    second = [_sse(delta), _finish("stop"), _usage(9), _done()]
++    ran = []
++    payloads, _ = _run(monkeypatch, tmp_path, [first, second, _ANSWER], ran = ran)
++    assert len(payloads) == 3 and ran == []
++    assert payloads[2]["messages"][-1]["content"].startswith("This call did not run")
++    assert "continue_final_message" not in payloads[2]
++
++
++@pytest.mark.parametrize("problem", ["no template", "refused", "key", "rejected", "turned down"])
++def test_the_note_is_left_where_the_server_cannot_go_on(monkeypatch, tmp_path, problem):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    post = {"no template": lambda *_: None, "refused": _server(_tagged, refuses = True)}
++    if problem in post:
++        monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_llama_post_json", post[problem])
++    cut = '{"comm' if problem == "key" else raw[:5000]
++    streams = [_reply("terminal", cut, "length")]
++    if problem == "turned down":
++        opens = llama_cpp.LlamaCppBackend._open_chat_stream_with_respawn_retry
++
++        @contextmanager
++        def _open(self, payload, *args, **kwargs):
++            if payload.get("continue_final_message"):
++                raise RuntimeError('llama-server returned 400: {"error": "no such grammar"}')
++            with opens(self, payload, *args, **kwargs) as opened:
++                yield opened
++
++        monkeypatch.setattr(
++            llama_cpp.LlamaCppBackend, "_open_chat_stream_with_respawn_retry", _open
++        )
++    if problem == "rejected":
++        error = {
++            "error": {
++                "code": 500,
++                "message": "The model produced output that does not match the expected peg format",
++                "type": "server_error",
++            }
++        }
++        streams.append([f"data: {json.dumps(error)}\n"])
++    done = _reply("terminal", '{"command":"ls"}', "tool_calls", "call_2")
++    ran = []
++    payloads, events = _run(
++        monkeypatch, tmp_path, [*streams, done, _ANSWER], ran = ran, max_tokens = 3900
++    )
++    assert ran == [{"command": "ls"}] and events[-1]["finish_reason"] == "stop"
++    noted = payloads[len(streams)]
++    assert "continue_final_message" not in noted
++    assert noted["messages"][-1]["content"].startswith("This call did not run")
++    assert not any(message.get("content") == _QUESTION for message in noted["messages"][1:])
++
++
++def test_a_call_that_repeats_itself_is_not_taken_up_again(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "echo start\n" + "echo the same line again\n" * 400})
++    payloads, _ = _run(
++        monkeypatch, tmp_path, [_reply("terminal", raw[:9000], "length"), _ANSWER], ran = []
++    )
++    assert payloads[1]["messages"][-1]["role"] == "tool"
++
++
++@pytest.mark.parametrize(
++    "text, kept",
++    [
++        ('{"a": "x\\n  \\n', '{"a": "x'),
++        ('{"a": "x\\\\n', '{"a": "x\\\\n'),
++        ('{"a": "x\\\\\\n', '{"a": "x\\\\'),
++        ('{"a": "x\\ud83d', '{"a": "x'),
++        ('{"a": "x\\ud83d\\ude00', '{"a": "x\\ud83d\\ude00'),
++        ('{"a": "x\\u26', '{"a": "x'),
++        ('{"a": "x\\', '{"a": "x'),
++    ],
++)
++def test_arguments_end_at_the_last_thing_written(text, kept):
++    assert cut_calls._at_rest(text) == kept
++
++
++def _game(functions):
++    parts = ["<!doctype html>", "<script>", "const birds = [];"]
++    for n in range(functions):
++        parts += [
++            f"function step{n}(bird) {{",
++            *[f"  bird.y += {n} * {k};" for k in range(12)],
++            "}",
++        ]
++    return "\n".join(parts)
++
++
++@pytest.mark.parametrize("opens", ["cat > test_ledger.py <<'EOF'", "code = r'''"])
++@pytest.mark.parametrize("limit", [600, 4000])
++def test_the_line_that_opens_a_value_is_always_in_its_outline(opens, limit):
++    """Without it the model does not know that a heredoc or a quoted text is left to close."""
++    checks = [f"check_{n} = run({n})  # one of many lines at the left edge" for n in range(300)]
++    tests = [f"def test_{n}():\n    assert check_{n} == {n}\n" for n in range(60)]
++    text = "\n".join([opens, *checks, *tests])
++
++    first, _, rest = cut_calls._in_short(text, limit).partition("\n")
++
++    assert first.startswith(f"{opens}  […") and first.endswith(" lines…]")
++    assert text.endswith(rest[-limit // 2 :])
++
++
++def test_a_long_value_keeps_an_outline_of_its_start():
++    text = _game(30) + "\nfunction last(bird) {\n  bird.x"
++    short = cut_calls._in_short(text, 4000)
++    assert len(short) <= 4000 and text.endswith(short[-2500:])
++    # Every function written so far is there once, in order.
++    names = [line for line in short.split("\n") if line.startswith("function ")]
++    whole = [line for line in text.split("\n") if line.startswith("function ")]
++    assert [name.split("  […")[0] for name in names] == whole
++    # What is left out below one is said, and nowhere in the part that is there word for word.
++    folded = [name for name in names if name.endswith(" lines…]")]
++    assert len(folded) > 15 and "lines…]" not in short[-2500:]
++    lines = text.split("\n")
++    below = lines.index(whole[1]) - lines.index(whole[0]) - 1
++    assert names[0] == f"{whole[0]}  […{below} lines…]"
++
++
++@pytest.mark.parametrize(
++    "text",
++    ["\n".join(f"line {n} of a letter" for n in range(900)), "word " * 4000],
++    ids = ["lines", "one line"],
++)
++def test_a_text_without_blocks_keeps_its_first_line_and_its_end(text):
++    short = cut_calls._in_short(text, 4000)
++    first, _, end = short.rpartition(" lines…]\n")
++    assert text.endswith(end) and 3500 < len(short) <= 4000
++    assert bool(first) == ("\n" in text) and text.startswith(first.partition("  […")[0])
++
++
++def test_the_saved_history_holds_the_call_once_and_whole(monkeypatch, tmp_path):
++    from core.inference import compaction_transcript
++    from core.rag import conversation_archive
++
++    archived, written = [], []
++    monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    monkeypatch.setattr(llama_cpp, "_search_recall", lambda *_a, **_k: None)
++    answers = {"enabled": True, "can_archive": True, "reachable": True, "note_branch": None}
++    for name, answer in answers.items():
++        monkeypatch.setattr(conversation_archive, name, lambda *_a, answer = answer, **_k: answer)
++    monkeypatch.setattr(
++        conversation_archive, "archive_turns", lambda _id, gone, **_k: archived.extend(gone) or 1
++    )
++    monkeypatch.setattr(
++        compaction_transcript, "write", lambda _id, branch, **_k: written.append(list(branch))
++    )
++    monkeypatch.setattr(tools, "execute_tool", lambda *_a, **_k: "a file\n" * 500)
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    looks = [f"ls {n}" for n in range(6)]
++    listings = [_pieces("terminal", json.dumps({"command": look}), [], tokens = 20) for look in looks]
++    for index, (reply,) in enumerate(listings):
++        reply[0] = reply[0].replace("srv0", f"look{index}")
++    page = _pieces("terminal", raw, [4000, 9000, 14000])
++    _run(
++        monkeypatch,
++        tmp_path,
++        [*sum(listings[:2], []), *page, *sum(listings[2:], []), _ANSWER],
++        thread_id = "t",
++    )
++
++    def _commands(messages):
++        calls = (call for message in messages for call in message.get("tool_calls") or ())
++        return [json.loads(call["function"]["arguments"])["command"] for call in calls]
++
++    wanted = [*looks[:2], json.loads(raw)["command"], *looks[2:]]
++    # Not the shortened copy the model is shown, and no half-written reply as something it said.
++    for messages in (written[-1], archived):
++        assert _commands(messages) == wanted[: len(_commands(messages))]
++        assert len(_commands(messages)) > 3
++        assert not any("row 1" in str(m["content"]) for m in messages if m["role"] == "assistant")
++
++
++def _module(part, functions = 9):
++    """A module of functions, each a few lines long, worded a little differently each time."""
++    return "import re\n\n" + "".join(
++        f"def step_{n}(value: int) -> int:\n    # {part} pass\n    if value < {n}:\n"
++        f"        raise ValueError('step {n}')\n    return value + {n}\n\n\n"
++        for n in range(functions)
++    )
++
++
++# Few functions, each long enough for an outline of them all to be short.
++_LONG = "".join(
++    f"def step_{n}(value):\n"
++    + "".join(f"    value = value + {n} * {k}  # one more line\n" for k in range(26))
++    + "    return value\n\n\n"
++    for n in range(14)
++)
++_TESTED = _module("first") + "def test_all():\n    assert step_1(1) == 2\n\n\ntest_all()\n"
++
++
++@pytest.mark.parametrize("name, field", [("python", "code"), ("terminal", "command")])
++def test_a_call_that_begins_again_runs_as_it_was_written_once(monkeypatch, tmp_path, name, field):
++    raw = json.dumps({field: _TESTED + "\n" + _module("second")})
++    tool = {"python": tools.PYTHON_TOOL, "terminal": tools.TERMINAL_TOOL}[name]
++    ran = []
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply(name, raw[:-40], "length"), _ANSWER],
++        offered = (tool,),
++        ran = ran,
++    )
++    assert ran == [{field: _TESTED}]
++    call, result = payloads[1]["messages"][-2:]
++    assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == ran[0]
++    assert result["content"] == "ok" and events[-1]["finish_reason"] == "stop"
++
++
++@pytest.mark.parametrize("name", _FORMATS)
++@pytest.mark.parametrize("order", ["path first", "path last"])
++def test_a_file_that_begins_again_is_created_as_it_was_written_once(
++    monkeypatch, tmp_path, name, order
++):
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "_llama_post_json", _server(_FORMATS[name]))
++    edits = [{"old_string": "", "new_string": _TESTED + "\n" + _module("second")}]
++    known = {"path": "a.py"} if order == "path first" else {}
++    raw = json.dumps({**known, "edits": edits})[:-40]
++    # Without its path the model is asked for that alone.
++    path = [] if known else [_reply("edit_file", 'a.py"}', "tool_calls", "call_2")]
++    ran = []
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("edit_file", raw, "length"), *path, _ANSWER],
++        offered = (tools.EDIT_FILE_TOOL, tools.TERMINAL_TOOL),
++        ran = ran,
++    )
++    assert ran == [{"path": "a.py", "edits": [{"old_string": "", "new_string": _TESTED}]}]
++    if path:
++        shown = _open_text(payloads[1])
++        assert shown.endswith(("<parameter=path>\n", '"path": "', 'path:<|"|>'))
++        assert "asked" not in json.dumps(payloads[2]["messages"][-2])
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_a_file_that_begins_again_without_what_it_replaces_is_kept(monkeypatch, tmp_path):
++    raw = json.dumps({"edits": [{"new_string": _TESTED + "\n" + _module("second")}]})
++    ran = []
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("edit_file", raw[:-40], "length"), _ANSWER],
++        offered = (tools.EDIT_FILE_TOOL, tools.TERMINAL_TOOL),
++        ran = ran,
++    )
++    noted = payloads[1]["messages"][-1]["content"]
++    assert not ran and "begun again from the top" in noted
++    assert _saved(tmp_path, noted) == _TESTED.rstrip()
++
++
++def test_a_text_that_is_no_program_when_it_begins_again_is_kept(monkeypatch, tmp_path):
++    once = "content = '''" + _module("first")
++    raw = json.dumps({"code": once + "\n" + _module("second")})
++    ran = []
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("python", raw[:-40], "length"), _ANSWER],
++        offered = (tools.PYTHON_TOOL,),
++        ran = ran,
++    )
++    noted = payloads[1]["messages"][-1]
++    assert not ran and "begun again from the top" in noted["content"]
++    assert _saved(tmp_path, noted["content"]).startswith(once.rstrip())
++    assert events[-1]["finish_reason"] == "stop"
++
++
++def test_a_call_that_goes_round_in_a_circle_keeps_one_round(monkeypatch, tmp_path):
++    ahead = "<script>\n    const canvas = document.getElementById('game');\n"
++    circle = "".join(
++        f"    function handle{name}(event) {{\n        event.preventDefault();\n"
++        f"        jump('{name}', event.touches[0].clientX, event.touches[0].clientY);\n    }}\n\n"
++        for name in ("TouchStart", "TouchMove", "TouchEnd", "Wheel", "KeyUp")
++    )
++    parts = [ahead + circle, circle * 2, circle * 2, circle[:300]]
++    raw = json.dumps({"code": "".join(parts)})[:-2]
++    assert not any(
++        cut_calls.before_it_repeated(json.dumps({"code": "".join(parts[:n])})[:-2]) for n in (1, 2)
++    )
++    payloads, events = _run(
++        monkeypatch,
++        tmp_path,
++        [_reply("python", raw, "length"), _ANSWER],
++        offered = (tools.PYTHON_TOOL,),
++        ran = [],
++    )
++    noted = payloads[1]["messages"][-1]
++    assert noted["role"] == "tool" and "the same part over and over" in noted["content"]
++    assert _saved(tmp_path, noted["content"]) == (ahead + circle).rstrip()
++    assert "still missing" in noted["content"]
++    assert events[-1]["finish_reason"] == "stop"
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        _module("first", 30),
++        # The same few openings again and again, as pages and scripts have them.
++        '<div class="row">\n  <p>text</p>\n</div>\n<section class="card">\n  <p>text</p>\n</section>\n'
++        * 30,
++        "".join(
++            f"with open('{n}') as f:\n    f.read()\nfor row in rows:\n    pass\n" for n in range(40)
++        ),
++        "a sentence of a long text\n" * 90,
++        "",
++    ],
++)
++def test_a_call_that_only_goes_on_is_left_alone(text):
++    assert cut_calls.before_it_repeated(json.dumps({"code": text})[:-2]) is None
++
++
++def test_an_edit_that_repeats_the_lines_it_replaces_is_left_alone():
++    edits = [{"old_string": _module("first"), "new_string": _module("second")}]
++    raw = json.dumps({"path": "a.py", "edits": edits})
++    assert cut_calls.before_it_repeated(raw[:-20]) is None
++
++
++def _opened(
++    arguments,
++    end,
++    write,
++    limit = 3000,
++):
++    """The end of the arguments a call goes on from, and what the model is shown of it."""
++    raw = arguments if isinstance(arguments, str) else json.dumps(arguments)
++    raw = raw[: len(raw) - end]
++    render = _server(write)
++    call = {"id": "c", "function": {"name": "edit_file", "arguments": raw}}
++
++    def _prompt(message):
++        body = {"messages": [{"role": "user", "content": "x"}], "add_generation_prompt": False}
++        if message:
++            result = {"role": "tool", "tool_call_id": "c", "name": "edit_file", "content": "ok"}
++            body["messages"] += [message, result]
++        return render(None, "/apply-template", body)["prompt"]
++
++    opened = cut_calls.open_call([call], "", render = _prompt, limit = limit)
++    if opened is None:
++        return None
++    shown, [kept] = opened
++    assert raw.startswith(kept["function"]["arguments"]) and len(shown) <= limit
++    return kept["function"]["arguments"], shown
++
++
++@pytest.mark.parametrize("name", _FORMATS)
++def test_a_line_break_that_was_written_is_not_asked_for_again(name):
++    text = '    """Whole numbers only."""\n    '
++    raw = json.dumps({"path": "a.py", "edits": [{"old_string": "", "new_string": text}]})
++    kept, shown = _opened(raw, 4, _FORMATS[name])
++    if name == "gemma":
++        # Written as it is, a break at the end of a message is cut off by templates and servers.
++        assert kept.endswith('only.\\"\\"\\"') and shown.endswith('only."""')
++    else:
++        # The model reads `"""\\n` as other words than `"""`: left there, it goes on in that line.
++        assert kept.endswith('\\"\\"\\"\\n') and shown.endswith('\\"\\"\\"\\n')
++
++
++@pytest.mark.parametrize("name", _FORMATS)
++def test_a_long_value_that_is_finished_does_not_end_the_call(name):
++    edits = [{"new_string": _module("first", 60), "old_string": "def step_1(value: int)"}]
++    raw = json.dumps({"edits": edits, "path": "a.py"})
++    kept, shown = _opened(raw, len(raw) - raw.index('(value: int)"}'), _FORMATS[name])
++    assert kept == raw[: raw.index('(value: int)"}')]
++    assert shown.endswith("def step_1") and "return value + 59" in shown
++
++
++@pytest.mark.parametrize(
++    "cut, end",
++    [
++        ('"}], "path": "a.py"}', '"}], "path": "a.py'),
++        ('"}], "path": "a.py"', '"}], "path": "a.py'),
++        ('"}], "path": "', ""),
++        ('"}], "pa', ""),
++        ('"', ""),
++    ],
++)
++def test_a_call_cut_between_two_values_goes_on_from_the_last_one(cut, end):
++    text = '{"edits": [{"old_string": "", "new_string": "x = \\"1\\"\\ny = 2'
++    kept, shown = _opened(text + cut, 0, _tagged)
++    assert kept == text + end and shown.endswith("a.py" if end else "y = 2")
++
++
++@pytest.mark.parametrize("finish", ["length", "tool_calls"])
++def test_an_outline_the_model_copies_gets_into_no_file(monkeypatch, tmp_path, finish):
++    code = _module("first", 60)
++    raw = json.dumps({"path": "a.py", "edits": [{"old_string": "", "new_string": code}]})
++    cut = raw.index("def step_40")
++    copied = "def step_0(value: int) -> int:  […6 lines…]\n" * (finish == "length") + (
++        "def step_41(value: int) -> int:  […6 lines…]\ndef step_42(value: int) -> int:  […6 lines…]\n"
++    )
++    rest = json.dumps(code[code.index("def step_40") : code.index("def step_41")] + copied)[1:-1]
++    begun = raw[raw.index("def step_40") : raw.index("def step_41")]
++    first = _pieces("edit_file", raw, [cut])[0]
++    last = _pieces("edit_file", raw, [cut + len(begun)], kept = cut_calls._up_to_its_break)[1]
++    head = {"index": 0, "id": "srv1", "type": "function"}
++    second = [
++        _sse({"tool_calls": [{**head, "function": {"name": "edit_file", "arguments": ""}}]}),
++        _sse({"tool_calls": [{"index": 0, "function": {"arguments": rest}}]}),
++        _sse(
++            {"tool_calls": [{"index": 0, "function": {"arguments": '"}]}' * (finish != "length")}}]}
++        ),
++        _finish(finish),
++        _usage(900),
++        _done(),
++    ]
++    ran = []
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [first, second, last, _ANSWER],
++        offered = (tools.EDIT_FILE_TOOL, tools.TERMINAL_TOOL),
++        ran = ran,
++    )
++    # The lines that stand for others are gone, and the model goes on from before them.
++    assert ran == [json.loads(raw)]
++    shown = _open_text(payloads[2])
++    assert shown.endswith("return value + 40\\n\\n\\n") and "lines…]" not in shown
++
++
++def test_a_reply_that_only_copies_the_outline_is_asked_once_more_without_it(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > a.py <<'EOF'\n" + _LONG})
++    cut = raw.index("def step_10")
++    first = _pieces("terminal", raw, [cut], tokens = 6000)[0]
++    head = {"index": 0, "id": "srv1", "type": "function"}
++    copy = "\\n\\n\\ndef step_0(value):  [\\u202628 lines\\u2026]\\n" + '"}'
++    second = [
++        _sse({"tool_calls": [{**head, "function": {"name": "terminal", "arguments": copy}}]}),
++        _finish("tool_calls"),
++        _usage(20),
++        _done(),
++    ]
++    for again in (False, True):
++        ran = []
++        last = second if again else _pieces("terminal", raw, [cut])[1]
++        payloads, _ = _run(
++            monkeypatch, tmp_path, [first, second, last, _ANSWER], ran = ran, window = 8192
++        )
++        shown = [_open_text(payload) for payload in payloads[1:3]]
++        assert ["lines…]" in text for text in shown] == [True, False]
++        if not again:
++            assert ran == [json.loads(raw)]
++            continue
++        noted = payloads[3]["messages"][-1]["content"]
++        assert not ran and noted.startswith("This call did not run")
++        assert _saved(tmp_path, noted).rstrip() == json.loads(raw[:cut] + '"}')["command"].rstrip()
++
++
++@pytest.mark.parametrize("ends", ["def step_1(value):\\n    return", '"}]}'])
++def test_functions_without_a_body_are_not_taken_for_code(ends):
++    raw = json.dumps({"edits": [{"old_string": "", "new_string": _module("first", 5)}]})[:-4]
++    whole = "def step_5(value):\\n    return value\\n\\n\\n"
++    heads = "def step_6(value):\\ndef step_7(value: int) -> int:\\n"
++    assert cut_calls.before_the_outline(raw + whole + heads + ends, len(raw)) == raw + whole
++    assert cut_calls.before_the_outline(raw + whole + ends, len(raw)) == raw + whole + ends
++    # What stood in the call before it was cut is the model's own.
++    text = raw + whole + heads
++    assert cut_calls.before_the_outline(text + ends, len(text)) == text + ends
++
++
++def _call_at(index, call_id, arguments):
++    function = {"name": "terminal", "arguments": arguments}
++    call = {"index": index, "id": call_id, "type": "function", "function": function}
++    return _sse({"tool_calls": [call]})
++
++
++def test_a_copied_outline_does_not_run_when_another_call_follows(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > a.py <<'EOF'\n" + _module("first", 60)})
++    cut = raw.index("def step_40")
++    later = '{"command":"' + "echo later;" * 30 + '"}'
++    copied = '\\n\\n\\ndef step_41(value: int) -> int:  […6 lines…]\\nEOF"}'
++    # The word that ends before the line breaks is written again after the copy is dropped.
++    first, last = _pieces("terminal", raw, [cut], kept = cut_calls._up_to_its_break)
++    second = [_call_at(0, "n0", copied), _call_at(1, "n1", later)]
++    second += [_finish("tool_calls"), _usage(900), _done()]
++    ran = []
++    payloads, events = _run(monkeypatch, tmp_path, [first, second, last, _ANSWER], ran = ran)
++    assert len(payloads) == 4 and "lines…]" not in str(ran)
++    assert [command["command"].partition("\n")[0] for command in ran] == ["cat > a.py <<'EOF'"]
++    ended = [event["tool_call_id"] for event in events if event["type"] == "tool_end"]
++    assert sorted(ended) == ["n1", "srv0"]
++
++
++def test_a_call_begun_after_the_resumed_one_runs_with_it(monkeypatch, tmp_path):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    first, second = _pieces("terminal", raw, [4000])
++    second.insert(-3, _call_at(1, "n1", '{"command":"ls"}'))
++    ran = []
++    _run(monkeypatch, tmp_path, [first, second, _ANSWER], ran = ran)
++    assert ran == [json.loads(raw), {"command": "ls"}]
++
++
++def test_a_command_that_writes_two_files_alike_goes_on(monkeypatch, tmp_path):
++    style = "".join(
++        f".{name} {{\n    color: red;\n}}\n" for name in ("container", "header", "footer", "button")
++    )
++    files = [
++        f"cat > {name}.html <<'EOF'\n<style>\n{style}</style>\n<p>{name}</p>\nEOF\n"
++        for name in ("index", "about")
++    ]
++    command = "".join(files)
++    raw = json.dumps({"command": command})
++    ran = []
++    streams = [*_pieces("terminal", raw, [raw.index("about</p>")]), _ANSWER]
++    _run(monkeypatch, tmp_path, streams, ran = ran)
++    assert ran == [{"command": command}]
++    # All of it once more is still a new start.
++    again = cut_calls.before_it_repeated(json.dumps({"command": command * 2})[:-20])
++    assert again.text == command.rstrip()
++
++
++def test_a_recall_does_not_stand_behind_the_open_call(monkeypatch, tmp_path):
++    from core.inference import compaction_transcript
++    from core.rag import conversation_archive
++
++    def _recall(conversation, _thread, *, style, **_):
++        found = {"prefix": "RECALLED ", "events": [], "sources": 1}
++        found["messages"] = [{"role": "assistant", "content": "RECALLED"}]
++        return llama_cpp._inject_recall(conversation, found, style), found, 10, False
++
++    monkeypatch.setattr(llama_cpp, "_can_reset_epoch", lambda *_a, **_k: True)
++    monkeypatch.setattr(llama_cpp, "_search_recall", _recall)
++    answers = {"enabled": True, "can_archive": True, "reachable": True, "note_branch": None}
++    for name, answer in {**answers, "archive_turns": 1}.items():
++        monkeypatch.setattr(conversation_archive, name, lambda *_a, answer = answer, **_k: answer)
++    monkeypatch.setattr(compaction_transcript, "write", lambda *_a, **_k: None)
++    turn = [
++        {"role": "user", "content": "And this? " + "word " * 150},
++        {"role": "assistant", "content": "answer " * 100},
++    ]
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    ran = []
++    payloads, _ = _run(
++        monkeypatch,
++        tmp_path,
++        [*_pieces("terminal", raw, [2500, 5000, 9000]), _ANSWER],
++        messages = [*turn * 12, dict(_QUESTION)],
++        offered = (tools.TERMINAL_TOOL, tools.SEARCH_CONVERSATION_TOOL),
++        thread_id = "t",
++        window = 8192,
++        ran = ran,
++    )
++    assert "RECALLED" in str(payloads[1]["messages"])
++    assert all("<tool_call>" in _open_text(payload) for payload in payloads[1:4])
++    assert ran == [json.loads(raw)]
++
++
++@pytest.mark.parametrize("brings, requests", [("", 1), ("x", 130)])
++def test_a_call_that_hardly_grows_ends_the_run(monkeypatch, tmp_path, brings, requests):
++    raw = json.dumps({"command": "cat > page.html <<'EOF'\n" + _PAGE})
++    first = _pieces("terminal", raw, [4000])[0]
++    more = [_call_at(0, "new", brings), _finish("length"), _usage(1), _done()]
++    ran = []
++    streams = [first, *(list(more) for _ in range(requests)), _ANSWER]
++    payloads, _ = _run(monkeypatch, tmp_path, streams, ran = ran)
++    noted = [p for p in payloads if "This call did not run" in str(p["messages"][-1]["content"])]
++    # However long it went on, its text is kept.
++    assert noted and not ran and "row 1 " in _saved(tmp_path, noted[0]["messages"][-1]["content"])
++
++
++def test_a_second_part_with_the_same_loops_is_no_new_start(monkeypatch, tmp_path):
++    code = "".join(
++        f"for row in rows:\n    {part}(row)\nif errors:\n    print('{part}', errors)\n"
++        f"while warnings:\n    print('{part}', warnings.pop())\n"
++        for part in ("load", "check")
++    )
++    raw = json.dumps({"code": code + "print('all done')\n"})
++    ran = []
++    streams = [*_pieces("python", raw, [raw.index("all done")]), _ANSWER]
++    _run(monkeypatch, tmp_path, streams, offered = (tools.PYTHON_TOOL,), ran = ran)
++    assert ran == [json.loads(raw)]
+diff --git a/studio/backend/tests/test_edit_draft.py b/studio/backend/tests/test_edit_draft.py
+index 20ae6eb513..c2bc2c10b3 100644
+--- a/studio/backend/tests/test_edit_draft.py
++++ b/studio/backend/tests/test_edit_draft.py
+@@ -115,7 +115,7 @@ def test_interrupted_batch_is_only_a_reminder(monkeypatch, tmp_path):
+     ]
+     cut = [_sse(dict(tool_calls = calls)), _finish("length"), _usage(1948), _done()]
+     payloads = []
+-    backend = _make_backend(monkeypatch, [cut, cut], payloads)
++    backend = _make_backend(monkeypatch, [cut, cut, _ANSWER], payloads)
+     backend._effective_context_length = 2048
+     monkeypatch.setattr(backend, "count_chat_tokens", lambda *a, **kw: 100)
+     events = list(
+@@ -127,10 +127,11 @@ def test_interrupted_batch_is_only_a_reminder(monkeypatch, tmp_path):
+             max_tool_iterations = 2,
+         )
+     )
+-    assert len(payloads) == 2
+-    note = payloads[1]["messages"][-2]["content"]
+-    assert all(s in note for s in ("None ran", "Grammy 2026", "Album win", "call_0", "call_1"))
+-    assert events[-1]["finish_reason"] == "length"
++    assert len(payloads) == 3 and events[-1]["finish_reason"] == "stop"
++    call, *results = payloads[1]["messages"][-3:]
++    assert "Grammy 2026" in str(call["tool_calls"]) and "Album win" in results[1]["content"]
++    assert [r["tool_call_id"] for r in results] == ["call_0", "call_1"]
++    assert all("did not run" in r["content"] for r in results)
+ 
+ 
+ @pytest.mark.parametrize("window", [2048, 4096, 8192])
+@@ -235,13 +236,12 @@ def test_oversized_draft_falls_back_without_saving(monkeypatch, tmp_path):
+ 
+ 
+ def test_private_work_does_not_echo_studio_keys(monkeypatch, tmp_path):
+-    from core.inference.edit_draft import EditDraft, pending_call_note
++    from core.inference.edit_draft import EditDraft
+ 
+     monkeypatch.setattr(tools, "_get_workdir", lambda *_: str(tmp_path))
+     key = "sk-unsloth-" + "b" * 32
+     draft = EditDraft.capture(dict(name = "edit_file", arguments = _cut(key + "\ncut")), None, False)
+-    call = dict(id = "read", function = dict(name = "terminal", arguments = key))
+-    assert key not in draft.note and key not in pending_call_note([call], {"terminal"})
++    assert key not in draft.note
+ 
+ 
+ def test_draft_never_survives_into_another_request(monkeypatch, tmp_path):
