@@ -22,8 +22,14 @@ import {
   resolveInitialConfig,
   resolvePickConfig,
   resolveResidentInitialConfig,
-  SidebarFailedLoadConfig,
-  SidebarModelConfig,
+  failedLoadInitialConfig,
+  SidebarRunSettingsRow,
+  type ModelConfigHandoffRequest,
+  type ModelPickTarget,
+  createModelConfigHandoffRequestId,
+  modelConfigTarget,
+  residentModelConfigTarget,
+  settingsKeyedPick,
   ModelInfo,
   hubRepoIdFor,
   useActiveModelConfig,
@@ -4995,13 +5001,20 @@ export function ChatPage({
   }, [active, chatModelRequest, handleCheckpointChange, search.new, settingsHydrated]);
 
   const handleReloadActiveModel = useCallback(
-    (config: PerModelConfig) => {
+    (
+      config: PerModelConfig,
+      // Read when the picker opened: the resident model can change before Reload is clicked.
+      {
+        activeLoadId,
+        activeNativePathToken: nativeToken,
+        activeNativePathExpiresAtMs: nativeExpiry,
+      }: Pick<
+        ReturnType<typeof useChatRuntimeStore.getState>,
+        "activeLoadId" | "activeNativePathToken" | "activeNativePathExpiresAtMs"
+      >,
+    ) => {
       const checkpoint = inferenceCheckpoint;
       if (!checkpoint) return;
-      const runtime = useChatRuntimeStore.getState();
-      const activeLoadId = runtime.activeLoadId;
-      const nativeToken = runtime.activeNativePathToken;
-      const nativeExpiry = runtime.activeNativePathExpiresAtMs;
       // Native path tokens expire on the desktop host; an expired one fails opaquely, so re-select.
       if (nativeToken && nativeExpiry != null && Date.now() >= nativeExpiry) {
         toast.error(translate("chatPage.toast.modelAccessExpired"), {
@@ -5046,6 +5059,105 @@ export function ChatPage({
     [failedModelLoad, handleModelPickerChange],
   );
   const runSettingsOpen = active && modelConfigRequest === null && settingsOpen;
+  const residentRunSettingsTarget = useMemo(
+    () =>
+      inferenceCheckpoint
+        ? residentModelConfigTarget({
+            modelId: inferenceCheckpoint,
+            ggufVariant: activeGgufVariant ?? null,
+            isGguf: activeModelIsGguf,
+            isLora: activeModelIsLora,
+            contextLength: nativeContextLength,
+          })
+        : null,
+    [
+      inferenceCheckpoint,
+      activeGgufVariant,
+      activeModelIsGguf,
+      activeModelIsLora,
+      nativeContextLength,
+    ],
+  );
+  const failedRunSettingsTarget = useMemo(() => {
+    if (!failedModelLoad) return null;
+    const keyed = settingsKeyedPick(failedModelLoad.id, failedModelLoad.meta);
+    return modelConfigTarget(
+      keyed.id,
+      keyed.meta,
+      failedModelLoad.displayName,
+    );
+  }, [failedModelLoad]);
+  const handOffRunSettings = useCallback(
+    (
+      target: ModelPickTarget,
+      onRun: (config: PerModelConfig, isDiffusion?: boolean) => void,
+      seed: Pick<
+        ModelConfigHandoffRequest,
+        "isDiffusion" | "initialConfig" | "loadedConfig"
+      >,
+    ) => {
+      if (!composerModelChipShown()) {
+        toast.info(translate("runSettings.modelRow.pickerHidden"));
+        return;
+      }
+      setOwnedConfigRequest({
+        requestId: createModelConfigHandoffRequestId(),
+        id: target.configId ?? target.id,
+        displayName: target.displayName,
+        meta: target.meta,
+        standalone: true,
+        target,
+        onRun,
+        ...seed,
+      });
+      setSettingsOpen(false);
+      setModelSelectorLocked(false);
+      setModelSelectorOpen(true);
+    },
+    [setSettingsOpen],
+  );
+  const editResidentRunSettings = useCallback(() => {
+    if (residentRunSettingsTarget) {
+      const resident = useChatRuntimeStore.getState();
+      handOffRunSettings(
+        {
+          ...residentRunSettingsTarget,
+          // A desktop-picked file stays readable here only through its own token.
+          meta: {
+            ...residentRunSettingsTarget.meta,
+            nativePathToken: resident.activeNativePathToken ?? undefined,
+            nativePathExpiresAtMs: resident.activeNativePathExpiresAtMs,
+          },
+        },
+        (config) => handleReloadActiveModel(config, resident),
+        { isDiffusion: activeModelIsDiffusion, loadedConfig: activeModelConfig },
+      );
+    }
+  }, [
+    handOffRunSettings,
+    residentRunSettingsTarget,
+    handleReloadActiveModel,
+    activeModelIsDiffusion,
+    activeModelConfig,
+  ]);
+  const editFailedRunSettings = useCallback(() => {
+    if (failedRunSettingsTarget) {
+      handOffRunSettings(failedRunSettingsTarget, handleLoadFailedModel, {
+        isDiffusion: failedModelLoad?.meta.isDiffusion,
+        initialConfig: failedModelLoad
+          ? failedLoadInitialConfig(
+              failedModelLoad.id,
+              failedModelLoad.meta.ggufVariant,
+            )
+          : null,
+      });
+    }
+  }, [
+    handOffRunSettings,
+    failedRunSettingsTarget,
+    handleLoadFailedModel,
+    failedModelLoad,
+  ]);
   const handleEject = useCallback(
     (modelId?: string) => {
       void ejectModel(modelId);
@@ -6154,27 +6266,19 @@ export function ChatPage({
         }}
         modelConfig={
           view.mode !== "compare" && activeModelConfig && !modelLoading ? (
-            <SidebarModelConfig
-              modelId={inferenceCheckpoint}
-              ggufVariant={activeGgufVariant ?? null}
-              isGguf={activeModelIsGguf}
-              isLora={activeModelIsLora}
-              isDiffusion={activeModelIsDiffusion}
-              nativeContextLength={nativeContextLength}
-              loadedContextLength={loadedContextLength}
-              loadedConfig={activeModelConfig}
-              onReload={handleReloadActiveModel}
+            <SidebarRunSettingsRow
+              displayName={residentRunSettingsTarget?.displayName ?? ""}
+              onEdit={editResidentRunSettings}
             />
           ) : view.mode !== "compare" &&
             runSettingsOpen &&
             failedModelLoad &&
             !modelLoading &&
             !isExternalModel ? (
-            <SidebarFailedLoadConfig
-              id={failedModelLoad.id}
-              displayName={failedModelLoad.displayName}
-              meta={failedModelLoad.meta}
-              onLoad={handleLoadFailedModel}
+            <SidebarRunSettingsRow
+              displayName={failedRunSettingsTarget?.displayName ?? ""}
+              failed={true}
+              onEdit={editFailedRunSettings}
             />
           ) : null
         }
