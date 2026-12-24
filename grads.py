@@ -26,17 +26,18 @@ def conv_ops(f):  # which aten ops really ran
     return r, {e.key: e.count for e in p.key_averages() if "conv" in e.key and e.key.startswith("aten::")}
 TARGETS = ["q_proj", "v_proj", "qkv", "linear_fc1", "linear_fc2", "proj"]
 if cmd == "run":
-    full = sys.argv[2] == "full"; dt = torch.float32 if full else torch.bfloat16
-    model, tok = FastVisionModel.from_pretrained("unsloth/Qwen3-VL-2B-Instruct", load_in_4bit=not full, full_finetuning=full, dtype=dt, max_seq_length=2048, use_gradient_checkpointing="unsloth")
+    full = sys.argv[2] == "full"; f32 = full or sys.argv[2].startswith("lora32"); dt = torch.float32 if f32 else torch.bfloat16
+    model, tok = FastVisionModel.from_pretrained("unsloth/Qwen3-VL-2B-Instruct", load_in_4bit=sys.argv[2] in ("lora", "lora32"), full_finetuning=full, dtype=dt, max_seq_length=2048, use_gradient_checkpointing="unsloth")
     if not full:
         model = FastVisionModel.get_peft_model(model, r=16, lora_alpha=16, lora_dropout=0, bias="none", random_state=0, target_modules=TARGETS, use_gradient_checkpointing="unsloth")
         torch.manual_seed(1)
         with torch.no_grad(): [p.normal_(0, 0.01) for n, p in model.named_parameters() if "lora_B" in n]  # else lora_A has no gradient
     FastVisionModel.for_training(model); b = batch(model, tok)
     def step():
-        with torch.autocast("cuda", dt, enabled=not full): l = loss_of(model, b)
+        with torch.autocast("cuda", dt, enabled=not f32): l = loss_of(model, b)
         l.backward(); return l.item()
-    loss, ops = conv_ops(step)
+    seen = {}; [m.register_forward_hook(lambda m, a, o, n=n: seen.setdefault(n[-45:], [0, str(a[0].dtype)[6:], str(m.weight.dtype)[6:], str(o.dtype)[6:]]).__setitem__(0, seen[n[-45:]][0] + 1)) for n, m in model.named_modules() if isinstance(m, CONV)]
+    loss, ops = conv_ops(step); print("DTYPES calls, input, weight, output", json.dumps(seen), flush=True)
     g = {n: p.grad.detach().cpu() for n, p in model.named_parameters() if p.grad is not None and ("visual" in n or "layers.0." in n or "layers.27." in n)}
     print("GRADRUN", json.dumps(dict(kind=sys.argv[2], matmul=info(model), conv_ops=ops, loss=loss, grads=len(g), patch_grads=[n[-60:] for n in g if "patch_embed" in n], card=torch.cuda.get_device_name(0), torch=torch.__version__)), flush=True)
     torch.save(dict(loss=loss, g=g), sys.argv[3]); sys.exit()

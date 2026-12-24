@@ -2,7 +2,7 @@
 import os, re, subprocess, sys, time
 base, head, out = (os.path.abspath(p) for p in sys.argv[1:4]); here = os.path.dirname(os.path.abspath(__file__)); rc = 0
 steps = os.environ.get("STEPS", "20")
-keep = re.compile(r"^(SETUP|STEP|SFT|GEN|FAMILY|G2|SAVE)|Error|error:|Traceback|File \"")
+keep = re.compile(r"^(SETUP|STEP|SFT|GEN|FAMILY|G2|SAVE|GRAD|DTYPES)|Error|error:|Traceback|File \"")
 def arm(tag, tree, *cmd, **env):
     global rc
     e = dict(os.environ, PYTHONUTF8="1", HF_HUB_DISABLE_PROGRESS_BARS="1", **env); [e.pop(k, None) for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")]
@@ -16,6 +16,10 @@ def arm(tag, tree, *cmd, **env):
             f.write(line); f.flush()
             if keep.search(line): print(line.rstrip()[:400], flush=True)
     r = p.wait(); rc = rc or r; print("== %s rc=%d %.0f s" % (tag, r, time.time() - t), flush=True)
+for kind in ("lora32", "lora32_16bit", "lora"):  # the case that differed: 4-bit, random LoRA weights on the patch embedding too, same batch; first in fp32
+    f = lambda w: os.path.join(out, "..", "k_%s_%s.pt" % (kind, w))
+    for w, v in (("conv", "0"), ("conv2", "0"), ("matmul", "1")): arm("k_%s_%s" % (kind, w), head, "grads.py", "run", kind, f(w), UNSLOTH_PATCH_EMBED_LINEAR=v, CACHE="g")
+    for w in ("conv2", "matmul"): arm("kcmp_%s_%s" % (kind, w), head, "grads.py", "cmp", f("conv"), f(w), "%s: conv against %s" % (kind, w))
 arm("lorab", head, "grads2.py", "lorab")
 for std in ("0", "0.01"):
     f = lambda w: os.path.join(out, "..", "g_%s_%s.pt" % (w, std))
