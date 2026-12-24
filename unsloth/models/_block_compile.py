@@ -529,6 +529,20 @@ def _install_cpp_wrapper_param_fix():
     return True
 
 
+# Gemma-2 softcapped attention grows allocated memory every step under the C++ wrapper until OOM.
+def _softcapped_attention(layer):
+    cached = layer.__dict__.get("_unsloth_softcapped")
+    if cached is not None:
+        return cached
+    attn = getattr(layer, "self_attn", None)
+    cap = getattr(attn, "attn_logit_softcapping", None)
+    if cap is None:
+        config = getattr(attn, "config", None) or getattr(layer, "config", None)
+        cap = getattr(config, "attn_logit_softcapping", None)
+    layer.__dict__["_unsloth_softcapped"] = cap is not None
+    return cap is not None
+
+
 def _cpp_wrapper_probe_fn(x, w):
     return (torch.nn.functional.silu(x @ w) * x).float().square().sum()
 
@@ -6181,6 +6195,13 @@ def _wrap(
         """Counts this class's calls per layer and builds the C++ region once past the threshold."""
         if not cpp_wanted(kwargs):
             return False
+        if _softcapped_attention(self):
+            _rank0_note(
+                "cpp_wrapper_softcap",
+                f"Unsloth: {cls.__name__} blocks keep Inductor's Python wrapper (softcapped attention leaks "
+                "memory under the C++ wrapper).",
+            )
+            return False
         if cpp["region"] is None:
             if cpp["warm"] is None:
                 cpp["marker"] = _cpp_wrapper_marker(
@@ -6264,8 +6285,8 @@ def _wrap(
                     grad_fn.register_hook(mark)
         return out
 
-    def fast(kwargs):
-        if cpp["region"] is None or not cpp_wanted(kwargs):
+    def fast(self, kwargs):
+        if cpp["region"] is None or not cpp_wanted(kwargs) or _softcapped_attention(self):
             return compiled
         return cpp["region"] if cpp["marked"] else cpp_marked
 
@@ -6392,7 +6413,7 @@ def _wrap(
                 use_graphs = graphs
                 if _AUTO_QUIET[0]:
                     # A setup check (tiny packed rows no bucket covers): compiled, no graphs, no verdict.
-                    region = fast(kwargs) if plain is compiled else plain
+                    region = fast(self, kwargs) if plain is compiled else plain
                     return region(self, hidden_states, *args, **kwargs)
                 if auto and _CUDAGRAPH_STATE["auto"]["phase"] != "off":
                     verdict = _auto_observe(self, hidden_states, args, kwargs)
@@ -6402,7 +6423,7 @@ def _wrap(
                                 self,
                                 hidden_states,
                                 # What the run uses without graphs: nothing extra compiles for the timing.
-                                lambda: (fast(kwargs) if _quiet_probe() else compiled)(
+                                lambda: (fast(self, kwargs) if _quiet_probe() else compiled)(
                                     self, hidden_states, *args, **kwargs
                                 ),
                             ),
@@ -6456,7 +6477,7 @@ def _wrap(
                     or (_MIXED_GRAPHS != "off" and _mixed_keep_plain(self))
                 ):
                     _after_graphs_off(self)
-                    region = fast(kwargs) if plain is compiled else plain
+                    region = fast(self, kwargs) if plain is compiled else plain
                     return region(self, hidden_states, *args, **kwargs)
                 if ddp_run:
                     # DDP: a veto can leave every later call plain; release the pool on those too.
@@ -6493,9 +6514,9 @@ def _wrap(
                     return _measure_saved(
                         self,
                         hidden_states,
-                        lambda: fast(kwargs)(self, hidden_states, *args, **kwargs),
+                        lambda: fast(self, kwargs)(self, hidden_states, *args, **kwargs),
                     )
-                return fast(kwargs)(self, hidden_states, *args, **kwargs)
+                return fast(self, kwargs)(self, hidden_states, *args, **kwargs)
         finally:
             inline_flag[0] = previous
             _IN_BLOCK[0] = _OFF
