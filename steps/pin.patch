@@ -1,0 +1,1211 @@
+diff --git a/ggml/src/ggml-cuda/fattn-banded.cu b/ggml/src/ggml-cuda/fattn-banded.cu
+index 587fd1ec3dd7..34e297b35bbe 100644
+--- a/ggml/src/ggml-cuda/fattn-banded.cu
++++ b/ggml/src/ggml-cuda/fattn-banded.cu
+@@ -2089,6 +2089,12 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
+         return;
+     }
+ 
++#ifdef GGML_USE_HIP
++    if (ggml_cuda_flash_attn_ext_banded_rdna_128(ctx, dst)) {
++        return;
++    }
++#endif // GGML_USE_HIP
++
+     if (sinks && fattn_banded_mma_usable(ctx.device, dst)) {
+         fattn_banded_mma_launch(ctx, dst, scale, rel_extent);
+         return;
+diff --git a/ggml/src/ggml-cuda/fattn-banded.cuh b/ggml/src/ggml-cuda/fattn-banded.cuh
+index 9743c1015511..0b6211085934 100644
+--- a/ggml/src/ggml-cuda/fattn-banded.cuh
++++ b/ggml/src/ggml-cuda/fattn-banded.cuh
+@@ -5,3 +5,10 @@
+ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * dst);
++
++#ifdef GGML_USE_HIP
++// prompts of heads of size 128 on RDNA3 and RDNA4 (fattn-rdna-128.cu, GGML_HIP_FA_128_BANDED=1); false: not handled, use the kernels of fattn-banded.cu
++bool ggml_cuda_flash_attn_ext_banded_rdna_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// whether it runs the prompts of a model with such heads and K/V
++bool ggml_cuda_flash_attn_ext_rdna_128_prompts(int device, ggml_type type_k, ggml_type type_v, int64_t n_embd_head);
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index ff07222b546d..9e1ad2f53412 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -884,6 +884,14 @@ static __global__ void flash_attn_stream_k_fixup_general(
+ template <int ncols1>
+ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
+ 
++#ifdef GGML_USE_HIP
++// GGML_HIP_FA_SKIP_MASKED=1 (default off): the matrix and tile kernels skip the batches of K/V cells that all queries of a tile mask out.
++// The layers with a sliding window see n_swa cells of a cache that holds the windows of all slots, everything else in it is masked.
++bool ggml_cuda_fattn_skip_masked_enabled();
++// one bit per tile of ncols1 queries and batch of nbatch_fa cells, see fattn_bit_mask_n_occ
++void ggml_cuda_fattn_f16_mask_batches(const ggml_tensor * mask, uint32_t * occ, int64_t n_q, int ncols1, int64_t n_kv, int nbatch_fa, cudaStream_t stream);
++#endif // GGML_USE_HIP
++
+ template <int DV>
+ void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
+ 
+@@ -895,6 +903,7 @@ void launch_fattn(
+     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+ #ifdef GGML_USE_HIP
+     , const uint32_t n_head_log2_flags = 0 // or-ed into the n_head_log2 of the kernel
++    , const bool tile_kernel = false       // reads the batch bits of GGML_HIP_FA_SKIP_MASKED like the matrix kernels (stream_k)
+ #endif // GGML_USE_HIP
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+@@ -1144,6 +1153,16 @@ void launch_fattn(
+             (const uint32_t *) mask->data, batch_bits.ptr, int(mask->ne[0]), int(Q->ne[1]), ntiles_x, n_occ, nbatch_fa/32);
+         CUDA_CHECK(cudaGetLastError());
+     }
++    // the same bits from an F16 mask. Steps of up to 16 tokens are left to the sparse kernels, which LLAMA_SWA_KV_MAX gives the bound of the window:
++    // a list per query is shorter than a tile there. For more queries one list for all of them would hold the cells of all windows together.
++    const bool skip_masked = (stream_k || tile_kernel) && mask && mask->type == GGML_TYPE_F16 && !use_sparse && !kv_rows && !rel &&
++        Q->ne[1] > 16 && Q->ne[3] == 1 && n_kv_cols >= 2048 && n_kv_cols % nbatch_fa == 0 && nbatch_fa % 4 == 0 &&
++        mask->ne[0] == n_kv_cols && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
++        mask->nb[1] % 8 == 0 && (uintptr_t) mask->data % 8 == 0 && ggml_cuda_fattn_skip_masked_enabled();
++    if (skip_masked) {
++        batch_bits.alloc(size_t(ntiles_x)*fattn_bit_mask_n_occ(n_kv_cols, nbatch_fa));
++        ggml_cuda_fattn_f16_mask_batches(mask, batch_bits.ptr, Q->ne[1], ncols1, n_kv_cols, nbatch_fa, main_stream);
++    }
+ #endif // GGML_USE_HIP
+ 
+     // K/V are shared by all slices when read through kv_rows
+@@ -1313,7 +1332,7 @@ void launch_fattn(
+         sinks ? ((const float *) sinks->data) : nullptr,
+         KV_max.ptr,
+ #ifdef GGML_USE_HIP
+-        kv_rows ? (const int *) kv_rows->data : bit_mask ? (const int *) batch_bits.ptr : nullptr,
++        kv_rows ? (const int *) kv_rows->data : bit_mask || skip_masked ? (const int *) batch_bits.ptr : nullptr,
+ #else
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+ #endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 065cae8e27af..3ce9c2d31d7d 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1648,6 +1648,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     } else if constexpr (ncols2 == 1 || use_sparse) {
+         constexpr bool oob_check = true;
+         for (; kb0 < kb0_stop-1; ++kb0) {
++#ifdef GGML_USE_HIP
++            // as below: nothing to add from a batch that all queries of the tile mask out
++            if (!use_sparse && indices && !((indices[kb0/32] >> (kb0 % 32)) & 1)) {
++                continue;
++            }
++#endif // GGML_USE_HIP
+             constexpr bool last_iter = false;
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+@@ -1668,7 +1674,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     } else {
+         constexpr bool oob_check = false;
+ #ifdef GGML_USE_HIP
+-        const int32_t * const __restrict__ batch_bits = stride_mask >= FATTN_BIT_MASK_FLAG ? indices : nullptr;
++        const int32_t * const __restrict__ batch_bits = indices; // from the bit mask or from the F16 mask (GGML_HIP_FA_SKIP_MASKED)
+ #endif // GGML_USE_HIP
+         for (; kb0 < kb0_stop-1; ++kb0) {
+ #ifdef GGML_USE_HIP
+@@ -2105,6 +2111,16 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
+            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
+ }
+ 
++#ifdef GGML_USE_HIP
++// The last batch of a tile writes the result and always runs: end with the last batch that a query of the tile reads.
++static __device__ __forceinline__ int flash_attn_ext_f16_last_batch(const int32_t * const __restrict__ batch_bits, const int kb0_start, int kb0_stop) {
++    while (kb0_stop - 1 > kb0_start && !((batch_bits[(kb0_stop - 1)/32] >> ((kb0_stop - 1) % 32)) & 1)) {
++        --kb0_stop;
++    }
++    return kb0_stop;
++}
++#endif // GGML_USE_HIP
++
+ template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V>
+ __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
+ static __global__ void flash_attn_ext_f16(
+@@ -2181,7 +2197,7 @@ static __global__ void flash_attn_ext_f16(
+     }
+ #elif defined(RDNA3)
+     // with an indexed bias the Q heads are not grouped on RDNA3
+-    if (bias_indexed && ncols2 > 1) {
++    if (bias_indexed && ncols2 > 1 && !(DKQ == 128 && ncols1 == 16 && ncols2 == 4)) { // the exception: control arm of a test
+         NO_DEVICE_CODE;
+         return;
+     }
+@@ -2293,8 +2309,10 @@ static __global__ void flash_attn_ext_f16(
+             sinks + int64_t(sequence)*ne01.z*ne02*rel_extent : nullptr;
+ #ifdef GGML_USE_HIP
+         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+-                                  s31 >= FATTN_BIT_MASK_FLAG ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) :
+-                                  KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++                                  KV_rows_ptr ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) : nullptr; // on AMD always the batches that the tile reads
++        if (!use_sparse && indices) {
++            kb0_stop = flash_attn_ext_f16_last_batch(indices, kb0_start, kb0_stop);
++        }
+ #else
+         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+@@ -2361,8 +2379,10 @@ static __global__ void flash_attn_ext_f16(
+         sinks + int64_t(sequence)*ne01.z*ne02*rel_extent : nullptr;
+ #ifdef GGML_USE_HIP
+     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+-                              s31 >= FATTN_BIT_MASK_FLAG ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) :
+-                              KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++                              KV_rows_ptr ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) : nullptr; // on AMD always the batches that the tile reads
++    if (!use_sparse && indices) {
++        kb0_stop = flash_attn_ext_f16_last_batch(indices, kb0_start, kb0_stop);
++    }
+ #else
+     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-128.cu b/ggml/src/ggml-cuda/fattn-rdna-128.cu
+new file mode 100644
+index 000000000000..305101ee1b52
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-128.cu
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// GGML_HIP_FA_128_BANDED=1 (default off): prompt attention of heads of size 128 with a relative bias (Inkling 2) on RDNA3, RDNA3.5 and RDNA4 with
++// fattn-rdna-128.cuh. The model then takes the banded attention for its prompts, which needs no bias index per query and cell, and with the
++// positions no mask either. GGML_HIP_FA_128_GROUP=1 too: the Q heads of a K/V head share a block (3 heads x 42 queries instead of 1 x 128) and
++// with it the K/V tiles that it loads. Batches of 9 queries and more with F16 K/V; smaller ones and other types keep their kernels.
++#include "common.cuh"
++#include "fattn-banded.cuh"
++
++#include "ggml-impl.h"
++
++#include <atomic>
++#include <cinttypes>
++#include <cstdlib>
++
++#ifdef GGML_USE_HIP
++#include "fattn-rdna-128.cuh"
++
++static bool fa128_enabled(const int device) {
++    static const bool enabled = getenv("GGML_HIP_FA_128_BANDED") && atoi(getenv("GGML_HIP_FA_128_BANDED")) != 0;
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return enabled && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
++}
++
++bool ggml_cuda_flash_attn_ext_rdna_128_prompts(const int device, const ggml_type type_k, const ggml_type type_v, const int64_t n_embd_head) {
++    return fa128_enabled(device) && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 && n_embd_head == FA128_D;
++}
++
++static bool fa128_applies(const int device, const ggml_tensor * dst) {
++    if (!fa128_enabled(device) || dst->op != GGML_OP_FLASH_ATTN_EXT_BANDED) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * sinks = dst->src[4], * rel = dst->src[6];
++    const ggml_tensor * k_pos = dst->src[7], * q_seq = dst->src[9];
++    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || rel->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            q->ne[0] != FA128_D || k->ne[0] != FA128_D || v->ne[0] != FA128_D || q->ne[1] < 9 || k->ne[1] > (int64_t) FA128_MW*32*FA128_NB ||
++            q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || rel->ne[3] != 1 || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] ||
++            q->ne[2] % k->ne[2] != 0 || q->ne[2]/k->ne[2] > FA128_NC || !ggml_is_contiguous(dst) || rel->nb[0] != sizeof(float)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { q, k, v }) {
++        if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || (uintptr_t) t->data % 16 != 0) {
++            return false;
++        }
++    }
++    if ((uintptr_t) dst->data % 16 != 0 || (k_pos && !q_seq && k_pos->ne[1] != 1) || (sinks && sinks->type != GGML_TYPE_F32)) {
++        return false;
++    }
++    return !m || (m->type == GGML_TYPE_F16 && m->nb[0] == 2 && m->nb[1] % 16 == 0 && (uintptr_t) m->data % 16 == 0 &&
++        m->ne[0] >= k->ne[1] && m->ne[1] >= q->ne[1] && m->ne[2] == 1 && m->ne[3] == 1);
++}
++
++template <bool MASK, bool POS>
++static void fa128_launch(fa128_args & a, uint4 * map, cudaStream_t stream) {
++    const int nqb = FA128_NC/a.gqa, n_qb = (a.n_q + nqb - 1)/nqb;
++    fa128_map<MASK, POS><<<dim3(a.nw, n_qb, 1), 256, 0, stream>>>(a, map);
++    a.map = map;
++    fa128_kernel<MASK, POS><<<dim3(n_qb, a.n_head/a.gqa, 1), FA128_NT, 0, stream>>>(a);
++}
++
++bool ggml_cuda_flash_attn_ext_banded_rdna_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (!fa128_applies(ctx.device, dst)) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * sinks = dst->src[4], * rel = dst->src[6];
++    const ggml_tensor * k_pos = dst->src[7], * q_pos = dst->src[8], * q_seq = dst->src[9];
++
++    fa128_args a;
++    a.q      = (const float *)    q->data;
++    a.k      = (const _Float16 *) k->data;
++    a.v      = (const _Float16 *) v->data;
++    a.mask   = m     ? (const _Float16 *) m->data     : nullptr;
++    a.rel    = (const float *)    rel->data;
++    a.sinks  = sinks ? (const float *)    sinks->data : nullptr;
++    a.k_pos  = k_pos ? (const int32_t *)  k_pos->data : nullptr;
++    a.q_pos  = k_pos ? (const int32_t *)  q_pos->data : nullptr;
++    a.q_seq  = q_seq ? (const int32_t *)  q_seq->data : nullptr;
++    a.map    = nullptr;
++    a.dst    = (float *) dst->data;
++    a.n_q    = q->ne[1];
++    a.n_kv   = k->ne[1];
++    static const bool group = getenv("GGML_HIP_FA_128_GROUP") && atoi(getenv("GGML_HIP_FA_128_GROUP")) != 0;
++    a.ratio  = q->ne[2]/k->ne[2];
++    a.gqa    = group ? a.ratio : 1;
++    a.n_head = q->ne[2];
++    a.extent = rel->ne[0];
++    a.causal = ggml_flash_attn_ext_banded_is_causal(dst);
++    a.nw     = (a.n_kv + 32*FA128_NB - 1)/(32*FA128_NB);
++    a.scale  = ggml_get_op_params_f32(dst, 0);
++    a.sq1    = q->nb[1]/4;
++    a.sq2    = q->nb[2]/4;
++    a.sk1    = k->nb[1]/2;
++    a.sk2    = k->nb[2]/2;
++    a.sv1    = v->nb[1]/2;
++    a.sv2    = v->nb[2]/2;
++    a.sm1    = m ? m->nb[1]/2 : 0;
++    a.sr1    = rel->nb[1]/4;
++    a.sr2    = rel->nb[2]/4;
++    a.ss1    = sinks && sinks->ne[1] > 1 ? sinks->nb[1]/4 : 0;
++    a.sp1    = k_pos ? k_pos->ne[0] : 0;
++
++    static std::atomic<int64_t> n_launch{0};
++    const int64_t n = ++n_launch;
++    if ((n & (n - 1)) == 0) {
++        GGML_LOG_INFO("%s: head-128 prompt attention with a relative bias, %d heads per block, launch %" PRId64 " (n_q=%d, n_kv=%d, %s%s)\n", __func__, a.gqa, n, a.n_q, a.n_kv,
++            m ? "mask" : a.causal ? "causal" : "no mask", k_pos ? ", positions" : "");
++    }
++
++    const int64_t nqb = FA128_NC/a.gqa;
++    ggml_cuda_pool_alloc<uint4> map(ctx.pool(), a.nw*((a.n_q + nqb - 1)/nqb));
++    if (m) {
++        k_pos ? fa128_launch<true,  true>(a, map.get(), ctx.stream()) : fa128_launch<true,  false>(a, map.get(), ctx.stream());
++    } else {
++        k_pos ? fa128_launch<false, true>(a, map.get(), ctx.stream()) : fa128_launch<false, false>(a, map.get(), ctx.stream());
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-128.cuh b/ggml/src/ggml-cuda/fattn-rdna-128.cuh
+new file mode 100644
+index 000000000000..31a85f6b41d1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-128.cuh
+@@ -0,0 +1,347 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// RDNA3, RDNA3.5 and RDNA4: prompt attention with a relative bias (GGML_OP_FLASH_ATTN_EXT_BANDED), heads of size 128, F16 K/V, fp16 matrix
++// instructions, every sum in fp32.
++//
++// One block owns up to 128 Q columns: one Q head x 128 queries, or all Q heads of one K/V head x 128/heads queries. It works on tiles of 64 cells and skips the tiles that
++// none of its queries reads, so a sliding window costs its own length and not the length of the cache. Tiles that every query reads and that
++// are past the bias of every query need neither the mask nor the bias (fa128_map finds both kinds).
++// 16 waves = 8 groups of 16 columns x 2:
++//   K*Q:  each wave has 32 of the 64 cells and the whole head (Q: 32 registers),
++//   V*KQ: each wave has all 64 cells and half of the head (fp32 sum: 32 registers).
++#pragma once
++
++#include "wmma-weights.cuh"
++
++#define FA128_NT 512  // threads per block
++#define FA128_NC 128  // Q columns per block
++#define FA128_NB 64   // cells per tile
++#define FA128_D  128
++#define FA128_MW 512  // most words of the tile map: 32 tiles each, 1M cells
++#define FA128_ONE 16384.0f // 2^14, the weight of the largest value: the normal range of fp16 then reaches down to 2^-28 of it
++
++// at most 192 vector registers: two blocks (32 waves) then fit on the 4 x 1,536 registers of a workgroup processor
++#ifdef __AMDGCN__
++#define FA128_VGPRS __attribute__((amdgpu_num_vgpr(192)))
++#else
++#define FA128_VGPRS
++#endif
++
++struct fa128_args {
++    const float    * q;     // [128, n_q, n_head]
++    const _Float16 * k;     // [128, n_kv, n_head_kv]
++    const _Float16 * v;
++    const _Float16 * mask;  // [n_kv, n_q] or null
++    const float    * rel;   // [extent, n_head, n_q]: bias of query q at distance d
++    const float    * sinks; // [n_head, n_q] or null: logit of an entry with the value 0
++    const int32_t  * k_pos; // [n_kv, rows] or null: position of each cell, negative = none
++    const int32_t  * q_pos; // [n_q]
++    const int32_t  * q_seq; // [n_q] or null: row of k_pos of each query
++    const uint4    * map;   // [nw, blocks of queries], see fa128_map
++    float          * dst;   // [128, n_head, n_q]
++    int     n_q, n_kv, gqa, ratio, n_head, extent, causal, nw;
++    float   scale;     // gqa: Q heads per block, ratio: Q heads per K/V head
++    int64_t sq1, sq2, sk1, sk2, sv1, sv2, sm1, sr1, sr2, ss1, sp1; // strides in values
++};
++
++// distance of query iq to cell c, -1 for a cell without a position
++template <bool POS>
++static __device__ __forceinline__ int fa128_dist(const fa128_args & a, const int32_t * kp, const int qp, const int iq, const int c) {
++    if constexpr (POS) {
++        const int key = kp[c];
++        return key < 0 ? -1 : qp - key;
++    } else {
++        return iq + a.n_kv - a.n_q - c;
++    }
++}
++
++// The tiles of each block of queries, one bit per tile:
++//   x: some query reads a cell of it
++//   y: it needs the mask or the bias: some query does not read all of its cells, or is within the extent of the bias
++//   z: it is read cell by cell: past the end of the cache, or the distance does not fall by one from cell to cell
++// blockIdx.x: word (32 tiles), blockIdx.y: block of queries; a thread has 8 cells
++template <bool MASK, bool POS>
++static __global__ void __launch_bounds__(256) fa128_map(const fa128_args a, uint4 * __restrict__ map) {
++    __shared__ uint32_t bits[3];
++    const int tid = threadIdx.x, c0 = 32*FA128_NB*blockIdx.x + 8*tid, c1 = c0 & ~(FA128_NB - 1);
++    const int nqb = FA128_NC/a.gqa, iq0 = blockIdx.y*nqb, n = min(nqb, a.n_q - iq0);
++    if (tid < 3) {
++        bits[tid] = 0;
++    }
++    __syncthreads();
++    bool x = false, y = c0 + 8 > a.n_kv, z = y;
++    for (int i = 0; i < n && c0 < a.n_kv; ++i) {
++        const int iq = iq0 + i;
++        const int32_t * kp = POS ? a.k_pos + (a.q_seq ? a.q_seq[iq]*a.sp1 : 0) : nullptr;
++        const int       qp = POS ? a.q_pos[iq] : 0;
++        const int     d0 = fa128_dist<POS>(a, kp, qp, iq, c1) - (c0 - c1);
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            if (c0 + c < a.n_kv) {
++                const int dist = fa128_dist<POS>(a, kp, qp, iq, c0 + c);
++                const uint16_t h = MASK ? ((const uint16_t *) a.mask)[iq*a.sm1 + c0 + c] : 0;
++                const bool vis = MASK ? h != 0xFC00 : !a.causal || dist >= 0;
++                x |= vis;
++                y |= !vis || h != 0 || (dist >= 0 && dist < a.extent);
++                z |= dist != d0 - c;
++            }
++        }
++    }
++    if (x) {
++        atomicOr(&bits[0], 1u << (tid >> 3));
++    }
++    if (y) {
++        atomicOr(&bits[1], 1u << (tid >> 3));
++    }
++    if (z) {
++        atomicOr(&bits[2], 1u << (tid >> 3));
++    }
++    __syncthreads();
++    if (tid == 0) {
++        map[(int64_t) blockIdx.y*a.nw + blockIdx.x] = make_uint4(bits[0], bits[1], bits[2], 0);
++    }
++}
++
++#ifdef MOE_FFN_WMMA_DEVICE
++// low 3 bits of the lane that holds row r of a tile: the chunks of 8 values of a row are mixed with it, so that the lanes of one access hit
++// different banks
++static __device__ __forceinline__ constexpr int fa128_swz(const int r) {
++#ifdef MOE_FFN_WMMA_GFX11
++    return (((r & 7) << 1) | (r >> 3)) & 7;
++#else
++    return r & 7;
++#endif
++}
++static __device__ __forceinline__ float fa128_exp2(const float x) { return __builtin_amdgcn_exp2f(x); } // 0 for -inf
++// sum + the 8 values
++static __device__ __forceinline__ float fa128_sum(const moe_h8 v, float sum) {
++    const uint4 p = __builtin_bit_cast(uint4, v);
++    const uint32_t w[4] = { p.x, p.y, p.z, p.w };
++    const moe_h2 one = { (_Float16) 1.0f, (_Float16) 1.0f };
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        sum = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_h2, w[i]), one, sum, false);
++    }
++    return sum;
++}
++#endif // MOE_FFN_WMMA_DEVICE
++
++// blockIdx.x: block of queries, blockIdx.y: group of Q heads
++template <bool MASK, bool POS>
++static __global__ void __launch_bounds__(FA128_NT, 2) FA128_VGPRS fa128_kernel(const fa128_args a) {
++#ifdef MOE_FFN_WMMA_DEVICE
++    __shared__ __align__(16) _Float16 tk[FA128_NB*FA128_D];   // [cell][dim]
++    __shared__ __align__(16) _Float16 tv[FA128_D*FA128_NB];   // [dim][cell]
++    __shared__ __align__(16) _Float16 wgt[FA128_NC*FA128_NB]; // [column][cell]
++    __shared__ __align__(16) float    red[FA128_NC][4];
++    __shared__ __align__(16) uint4    map[FA128_MW];
++
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
++    const int cg = wave & 7, s = wave >> 3;
++    const int col = 16*cg + l16, nqb = FA128_NC/a.gqa, jq = col/a.gqa;
++    const int iq0 = blockIdx.x*nqb, ih = blockIdx.y*a.gqa + col % a.gqa, ihk = blockIdx.y*a.gqa/a.ratio;
++    const bool on = jq < nqb && iq0 + jq < a.n_q;
++    const int iq = on ? iq0 + jq : iq0;
++    const _Float16 * kh = a.k + ihk*a.sk2, * vh = a.v + ihk*a.sv2;
++    const float    * rp = a.rel + ih*a.sr1 + iq*a.sr2;
++    const int32_t  * kp = POS ? a.k_pos + (a.q_seq ? a.q_seq[iq]*a.sp1 : 0) : nullptr;
++    const int        qp = POS ? a.q_pos[iq] : 0;
++    const int n_kt = (a.n_kv + FA128_NB - 1)/FA128_NB;
++
++    // addresses in the tiles
++    const int ra = moe_row(l16), rs = fa128_swz(ra), cs = l16 & 7;
++    moe_adr ka[4], va[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        ka[i] = moe_chunk((32*s + ra)*FA128_D,  2*i, rs, hi);
++        va[i] = moe_chunk((64*s + ra)*FA128_NB, 2*i, rs, hi);
++    }
++    // K/V tile loads: a wave has 8 cells x 64 dims, a thread 16 dims
++    const int lc = 8*(wave & 7) + (lane & 7), ld = 64*(wave >> 3) + 16*(lane >> 3), ks = fa128_swz(lc & 15);
++    const auto load = [&](const _Float16 * h, const int64_t s1, const int t, uint4 & x0, uint4 & x1) {
++        const _Float16 * p = h + min(t*FA128_NB + lc, a.n_kv - 1)*s1 + ld;
++        x0 = ((const uint4 *) p)[0];
++        x1 = ((const uint4 *) p)[1];
++    };
++    const auto store_k = [&](const uint4 x0, const uint4 x1) {
++        *(uint4 *) &tk[lc*FA128_D + (((ld >> 3) + 0) ^ ks)*8] = x0;
++        *(uint4 *) &tk[lc*FA128_D + (((ld >> 3) + 1) ^ ks)*8] = x1;
++    };
++
++    moe_h8 Q[8]; // values 8*hi .. 8*hi + 7 of each group of 16: the other half comes from the other half of the wave at each use
++    {
++        const float * p = a.q + ih*a.sq2 + iq*a.sq1 + 8*hi;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const float4 x = ((const float4 *) (p + 16*i))[0], y = ((const float4 *) (p + 16*i))[1];
++            Q[i] = moe_h8{ (_Float16) (x.x*a.scale), (_Float16) (x.y*a.scale), (_Float16) (x.z*a.scale), (_Float16) (x.w*a.scale),
++                           (_Float16) (y.x*a.scale), (_Float16) (y.y*a.scale), (_Float16) (y.z*a.scale), (_Float16) (y.w*a.scale) };
++        }
++    }
++    moe_f8 acc[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        acc[i] = moe_f8{0, 0, 0, 0, 0, 0, 0, 0};
++    }
++    // the sink has the value 0: it only counts in the sum of the weights
++    float kq_max = a.sinks ? a.sinks[iq*a.ss1 + ih] : -1e30f;
++    float sum    = a.sinks && s == 0 && hi == 0 ? FA128_ONE : 0.0f;
++
++    for (int i = tid; i < a.nw; i += FA128_NT) {
++        map[i] = a.map[(int64_t) blockIdx.x*a.nw + i];
++    }
++    __syncthreads();
++    const auto next = [&](int t) { // the first tile from t on that a query of the block reads
++        while (t < n_kt) {
++            const uint32_t b = map[t >> 5].x >> (t & 31);
++            if (b) {
++                return t + __ffs(b) - 1;
++            }
++            t = (t | 31) + 1;
++        }
++        return n_kt;
++    };
++
++    int t = next(0);
++    uint4 k0 = make_uint4(0, 0, 0, 0), k1 = k0;
++    if (t < n_kt) {
++        load(kh, a.sk1, t, k0, k1);
++        store_k(k0, k1);
++    }
++#pragma unroll 1
++    while (t < n_kt) {
++        const int tn = next(t + 1);
++        uint4 v0, v1;
++        load(vh, a.sv1, t, v0, v1);
++        if (tn < n_kt) {
++            load(kh, a.sk1, tn, k0, k1);
++        }
++        __syncthreads(); // tk is this tile, tv is free
++
++        moe_f8 d[2] = { {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0} };
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const moe_hv b = moe_from_halves(moe_here(Q[i]), hi);
++#pragma unroll
++            for (int g = 0; g < 2; ++g) {
++                d[g] = moe_here(moe_wmma(moe_ldk(&tk[16*g*FA128_D + 64*(i >> 2)], ka[i & 3]), b, d[g]));
++            }
++        }
++        // d[g][c]: cell 32*s + 16*g + 8*hi + c of the tile
++        const uint32_t tb = 1u << (t & 31);
++        if (map[t >> 5].z & tb & map[t >> 5].y) {
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const int g = j >> 3, c = j & 7, cell = t*FA128_NB + 32*s + 16*g + 8*hi + c;
++                float x = -INFINITY;
++                if (cell < a.n_kv) {
++                    const int dist = fa128_dist<POS>(a, kp, qp, iq, cell);
++                    x = MASK ? (float) a.mask[iq*a.sm1 + cell] : a.causal && dist < 0 ? -INFINITY : 0.0f;
++                    if (dist >= 0 && dist < a.extent) {
++                        x += rp[dist];
++                    }
++                }
++                d[g][c] = moe_here(d[g][c] + x);
++            }
++        } else if (map[t >> 5].y & tb) {
++            const int d0 = fa128_dist<POS>(a, kp, qp, iq, t*FA128_NB) - 32*s - 8*hi;
++#pragma unroll
++            for (int g = 0; g < 2; ++g) {
++                const int dg = d0 - 16*g; // distance of c = 0
++                if (dg >= 7 && dg < a.extent) {
++                    float r[8];
++                    memcpy(r, rp + dg - 7, sizeof(r));
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] += r[7 - c];
++                    }
++                } else if (dg >= 0 && dg < a.extent + 7) {
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        if (dg - c >= 0 && dg - c < a.extent) {
++                            d[g][c] += rp[dg - c];
++                        }
++                    }
++                }
++                if constexpr (MASK) {
++                    const moe_h8 m = moe_ld8(a.mask + iq*a.sm1 + t*FA128_NB + 32*s + 16*g + 8*hi);
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] += (float) m[c];
++                    }
++                } else if (a.causal) {
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) {
++                        d[g][c] = c <= dg ? d[g][c] : -INFINITY;
++                    }
++                }
++            }
++        }
++        float mx = -INFINITY;
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            mx = fmaxf(mx, fmaxf(d[0][c], d[1][c]));
++        }
++        red[col][2*s + hi] = mx;
++        {   // V, transposed: [dim][cell]
++            const uint32_t w[8] = { v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w };
++#pragma unroll
++            for (int i = 0; i < 16; ++i) {
++                ((uint16_t *) tv)[(ld + i)*FA128_NB + ((lc >> 3) ^ fa128_swz(i))*8 + (lc & 7)] = (uint16_t) (w[i >> 1] >> (16*(i & 1)));
++            }
++        }
++        __syncthreads();
++
++        const float4 r = *(const float4 *) red[col];
++        mx = fmaxf(kq_max, fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w)));
++        if (mx != kq_max) {
++            const float f = fa128_exp2((kq_max - mx)*1.44269504f);
++            kq_max = mx;
++            sum *= f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                acc[i] *= f;
++            }
++        }
++#pragma unroll
++        for (int g = 0; g < 2; ++g) {
++            moe_h8 wh;
++#pragma unroll
++            for (int c = 0; c < 8; ++c) {
++                wh[c] = (_Float16) fa128_exp2((d[g][c] - kq_max)*1.44269504f + 14.0f);
++            }
++            sum = fa128_sum(wh, sum);
++            *(uint4 *) &wgt[col*FA128_NB + ((4*s + 2*g + hi) ^ cs)*8] = __builtin_bit_cast(uint4, wh);
++        }
++        if (tn < n_kt) {
++            store_k(k0, k1);
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const moe_hv b = moe_here(moe_ldk(&wgt[col*FA128_NB], 2*j, cs, hi));
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                acc[i] = moe_here(moe_wmma(moe_ldk(&tv[16*FA128_NB*i], va[j]), b, acc[i]));
++            }
++        }
++        t = tn;
++    }
++
++    red[col][2*s + hi] = sum;
++    __syncthreads();
++    const float4 r = *(const float4 *) red[col];
++    const float  n = r.x + r.y + r.z + r.w, f = n > 0.0f ? 1.0f/n : 0.0f;
++    if (on) {
++        float * o = a.dst + ((int64_t) iq*a.n_head + ih)*FA128_D + 64*s + 8*hi;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const moe_f8 x = acc[i]*f;
++            ((float4 *) (o + 16*i))[0] = make_float4(x[0], x[1], x[2], x[3]);
++            ((float4 *) (o + 16*i))[1] = make_float4(x[4], x[5], x[6], x[7]);
++        }
++    }
++#else
++    (void) a;
++#endif // MOE_FFN_WMMA_DEVICE
++}
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 226bd07e7a36..524fd550dce6 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -16,7 +16,7 @@ static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_fp32_sum(const in
+ #define FATTN_TILE_N_HEAD_LOG2 (n_head_log2 & ~FATTN_FP16_SUM_BIT)
+ #define FATTN_TILE_VKQ_ARGS    VKQ_acc, fp16_sum
+ #define FATTN_TILE_VKQ_ITER    VKQ_h2 // the sum of one KV tile
+-#define FATTN_TILE_LAUNCH_ARGS , false, fp16_sum
++#define FATTN_TILE_LAUNCH_ARGS , false, fp16_sum, true
+ #else
+ #define FATTN_TILE_N_HEAD_LOG2 n_head_log2
+ #define FATTN_TILE_VKQ_ARGS    VKQ
+@@ -949,6 +949,10 @@ static __global__ void flash_attn_tile(
+     const int32_t * rows = use_sparse ? KV_max + list*ne11 :
+         use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+     __builtin_assume(!use_kv_rows || rows != nullptr);
++#ifdef GGML_USE_HIP
++    // GGML_HIP_FA_SKIP_MASKED=1: one bit per batch of cells that a query of the tile reads, else null
++    const int32_t * batch_bits = !use_sparse && !use_kv_rows && KV_rows_ptr ? KV_rows_ptr + blockIdx.x*fattn_bit_mask_n_occ(ne11, nbatch_fa) : nullptr;
++#endif // GGML_USE_HIP
+     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
+     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
+@@ -1067,6 +1071,12 @@ static __global__ void flash_attn_tile(
+         // Branch with out-of-bounds checks.
+         int k_VKQ_0 = blockIdx.y*nbatch_fa;
+         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
++#ifdef GGML_USE_HIP
++            if (batch_bits && !((batch_bits[k_VKQ_0/nbatch_fa/32] >> (k_VKQ_0/nbatch_fa % 32)) & 1)) {
++                k_VKQ_0 += gridDim.y*nbatch_fa;
++                continue;
++            }
++#endif // GGML_USE_HIP
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+             // A split can contain both live and empty tiles. Vote over all
+             // real verify rows before the first load from K, V or bias_idxs.
+@@ -1104,6 +1114,11 @@ static __global__ void flash_attn_tile(
+     } else {
+         // Branch without out-of-bounds checks.
+         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
++#ifdef GGML_USE_HIP
++            if (batch_bits && !((batch_bits[k_VKQ_0/nbatch_fa/32] >> (k_VKQ_0/nbatch_fa % 32)) & 1)) {
++                continue;
++            }
++#endif // GGML_USE_HIP
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f276cac55723..9361b0ef9a0f 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -92,6 +92,66 @@ DECL_FATTN_MASK(64);
+ 
+ #undef DECL_FATTN_MASK
+ 
++#ifdef GGML_USE_HIP
++// One block per output word = 32 batches of cells: thread x looks at batch x % 32 in every 8th query of the tile.
++static __global__ void fattn_f16_mask_batches(
++        const uint64_t * __restrict__ mask, uint32_t * __restrict__ occ,
++        const int64_t stride, const int n_q, const int ncols1, const int n_occ, const int n_batches, const int words_per_batch) {
++    const int jt = blockIdx.x / n_occ;
++    const int o  = blockIdx.x % n_occ;
++    const int b  = o*32 + threadIdx.x % 32;
++
++    __shared__ uint32_t word;
++    if (threadIdx.x == 0) {
++        word = 0;
++    }
++    __syncthreads();
++
++    if (b < n_batches) {
++        for (int j = threadIdx.x/32; j < ncols1 && jt*ncols1 + j < n_q; j += 8) {
++            const uint64_t * row = mask + int64_t(jt*ncols1 + j)*stride + int64_t(b)*words_per_batch;
++            uint64_t diff = 0; // to four times -inf
++            for (int w = 0; w < words_per_batch; ++w) {
++                diff |= row[w] ^ 0xFC00FC00FC00FC00ull;
++            }
++            if (diff != 0) {
++                atomicOr(&word, 1u << (b % 32));
++                break;
++            }
++        }
++    }
++    __syncthreads();
++
++    if (threadIdx.x == 0) {
++        occ[blockIdx.x] = word;
++    }
++}
++
++bool ggml_cuda_fattn_skip_masked_enabled() {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_HIP_FA_SKIP_MASKED");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++void ggml_cuda_fattn_f16_mask_batches(
++        const ggml_tensor * mask, uint32_t * occ, int64_t n_q, int ncols1, int64_t n_kv, int nbatch_fa, cudaStream_t stream) {
++    const int n_occ  = fattn_bit_mask_n_occ(n_kv, nbatch_fa);
++    const int ntiles = (n_q + ncols1 - 1)/ncols1;
++    ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(ntiles*n_occ, 1, 1), dim3(256, 1, 1), 0, stream);
++    ggml_cuda_kernel_launch(fattn_f16_mask_batches, launch_params,
++        (const uint64_t *) mask->data, occ, int64_t(mask->nb[1]/sizeof(uint64_t)), int(n_q), ncols1, n_occ, int(n_kv/nbatch_fa), nbatch_fa/4);
++    CUDA_CHECK(cudaGetLastError());
++
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        GGML_LOG_INFO("%s: GGML_HIP_FA_SKIP_MASKED=1: prompt attention skips masked K/V tiles (%d queries, %d cells)\n", __func__, int(n_q), int(n_kv));
++    }
++}
++#endif // GGML_USE_HIP
++
+ template<int D> // D == head size
+ __launch_bounds__(D, 1)
+ static __global__ void flash_attn_combine_results(
+@@ -944,7 +1004,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+     //     are put into the template specialization without GQA optimizations.
+     // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
+     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+-        !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
++        !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc) && !(getenv("GGML_HIP_FA_GROUP_INDEXED") && Q->ne[0] == 128 && Q->ne[1] > 32)); // control arm of a test
+     for (const ggml_tensor * t : {Q, K, V, mask}) {
+         if (t == nullptr || ggml_is_quantized(t->type)) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ed54d8184427..455eca74803c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6649,6 +6649,17 @@ static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
+ }
+ #endif
+ 
++// whether a prompt batch of the banded attention runs on a matrix kernel of an AMD device: the model then prefers it to the dense attention
++static bool ggml_backend_cuda_banded_prompts(ggml_backend_dev_t dev, enum ggml_type type_k, enum ggml_type type_v, int64_t n_embd_head) {
++#ifdef GGML_USE_HIP
++    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
++    return ggml_cuda_flash_attn_ext_rdna_128_prompts(dev_ctx->device, type_k, type_v, n_embd_head);
++#else
++    GGML_UNUSED(dev); GGML_UNUSED(type_k); GGML_UNUSED(type_v); GGML_UNUSED(n_embd_head);
++    return false;
++#endif // GGML_USE_HIP
++}
++
+ // many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
+ // Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
+ // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
+@@ -6800,6 +6811,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
+         return (void *)ggml_backend_cuda_copy_regions_async;
+     }
++    if (strcmp(name, "ggml_backend_banded_prompts") == 0) {
++        return (void *)ggml_backend_cuda_banded_prompts;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 8b30eb944cd5..b8a27567329e 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -77,6 +77,17 @@ static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
+         strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+ }
+ 
++// ROCm on RDNA3 and RDNA4 with GGML_HIP_FA_128_BANDED=1: the banded attention has a matrix kernel for prompts with these heads and K/V types, so
++// prompts take it instead of the dense attention, and the full-attention layers need no mask, as on CUDA
++static bool inkling2_rocm_banded(ggml_backend_dev_t dev, ggml_type type_k, ggml_type type_v, int64_t n_embd_head) {
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
++        return false;
++    }
++    auto fn = (bool (*)(ggml_backend_dev_t, ggml_type, ggml_type, int64_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_banded_prompts");
++    return fn && fn(dev, type_k, type_v, n_embd_head);
++}
++
+ static int inkling2_banded_pos_mode() {
+     static const int mode = [] {
+         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
+@@ -419,7 +430,7 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
+     if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+         return false;
+     }
+-    if (inkling2_rocm_dense(dev, n_tokens)) {
++    if (inkling2_rocm_dense(dev, n_tokens) && !inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), hd)) {
+         return false;
+     }
+     for (const auto & [key, ok] : banded_dev_ok) {
+@@ -495,7 +506,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
+         }
+         ggml_backend_dev_t dev = model.dev_layer(il);
+         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+-        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
++        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 || inkling2_rocm_banded(dev, tk, tv, hparams.n_embd_head_k(il));
+     }
+     // several sequences in a unified cache: the keys of each sequence take the place of the mask, with the positions
+     const bool causal_seqs = inp->banded && cparams.n_seq_max > 1 && cparams.kv_unified && inp->banded_pos != 0 &&
+@@ -707,7 +718,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             // the causal attention without a mask runs on the CUDA and CPU kernels only
+             ggml_backend_dev_t dev = model.dev_layer(il);
+             const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+-            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0);
++            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 ||
++                inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), n_embd_head));
+             ggml_tensor * m = nullptr;
+             if (!causal) {
+                 ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 392aa00ee203..46de93394411 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -615,6 +615,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-rope-set-rows-large.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-cuda-graph-oom.cpp  LABEL "behavior backend"  LINK ggml)
++    llama_build_and_test(test-flash-attn-window.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+     llama_build_and_test(test-lm-grow-floor.cpp)
+     llama_build_and_test(test-lm-reserve.cpp)
+diff --git a/tests/test-flash-attn-window.cpp b/tests/test-flash-attn-window.cpp
+new file mode 100644
+index 000000000000..fcacc7b69916
+--- /dev/null
++++ b/tests/test-flash-attn-window.cpp
+@@ -0,0 +1,342 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Prompt attention over caches in which most cells are masked (sliding windows of several slots in one ring, chats beside each other),
++// against the same sums in double precision.
++//
++//   test-flash-attn-window [--device NAME] [--out FILE]
++//
++// The hash of the result bits is printed for each case and --out FILE writes them: two runs with and without a switch can be compared bit for bit,
++// e.g. GGML_HIP_FA_SKIP_MASKED=1.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct test_case {
++    const char * name;
++    int64_t n_embd_head, n_head, n_head_kv;
++    int64_t n_kv, n_tokens;
++    int64_t window;   // 0: all earlier cells of the sequence
++    int64_t n_past;   // positions before the batch
++    int     n_slots;  // chats in the cache, the batch belongs to the first one
++    int     bias;     // 0: none, 1: indexed table, 2: banded op with positions
++};
++
++static constexpr int64_t N_EXTENT = 1024; // range of the relative bias
++
++// largest root mean square error relative to the result: some kernels sum in half precision, so it grows with the cells a query reads
++static double max_error(const test_case & tc) {
++    return tc.window > 0 ? 0.02 : 0.1*std::max(1.0, tc.n_kv/8192.0);
++}
++
++struct cells {
++    std::vector<int32_t> pos, slot;
++};
++
++// The cells as a prompt leaves them. A window: a ring that is filled in order, the other slots hold their last windows in it.
++// No window: runs of 256 cells of every slot in turn.
++static cells fill_cells(const test_case & tc) {
++    cells c;
++    c.pos.assign(tc.n_kv, -1);
++    c.slot.assign(tc.n_kv, -1);
++    const int64_t n_all = tc.n_past + tc.n_tokens;
++    if (tc.window > 0) {
++        std::vector<int64_t> ring;
++        for (int64_t i = 0; i < tc.n_kv; ++i) {
++            const bool other = tc.n_slots > 1 && i < (tc.n_slots - 1)*tc.window && i + tc.window + tc.n_tokens < tc.n_kv;
++            if (other) {
++                c.pos[i]  = 100 + i % tc.window;
++                c.slot[i] = 1 + i/tc.window;
++            } else {
++                ring.push_back(i);
++            }
++        }
++        const int64_t n = ring.size();
++        for (int64_t p = std::max<int64_t>(0, n_all - n); p < n_all; ++p) {
++            c.pos[ring[p % n]]  = p;
++            c.slot[ring[p % n]] = 0;
++        }
++        return c;
++    }
++    int64_t p = 0;
++    int64_t i = 0;
++    for (int s = 0; p < n_all && i < tc.n_kv; ++s) {
++        const int slot = s % tc.n_slots;
++        for (int64_t j = 0; j < 256 && i < tc.n_kv && (slot != 0 || p < n_all); ++j, ++i) {
++            c.slot[i] = slot;
++            c.pos[i]  = slot == 0 ? p++ : (s/tc.n_slots)*256 + j;
++        }
++    }
++    GGML_ASSERT(p == n_all);
++    return c;
++}
++
++// returns false if the device does not support the op
++static bool run(ggml_backend_t backend, const test_case & tc, FILE * out_file, double & error, double & error_row, uint64_t & bits) {
++    ggml_init_params params = { ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true };
++    ggml_context_ptr ctx(ggml_init(params));
++
++    const int64_t D  = tc.n_embd_head;
++    const int64_t nq = tc.n_tokens;
++    const int64_t nh = tc.n_head;
++    const float   scale = 1.0f/std::sqrt(float(D));
++
++    ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D, nq, nh);
++    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, D, tc.n_kv, tc.n_head_kv);
++    ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, D, tc.n_kv, tc.n_head_kv);
++    ggml_tensor * m = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, tc.n_kv, nq);
++
++    ggml_tensor * rel = nullptr, * sinks = nullptr, * idxs = nullptr, * k_pos = nullptr, * q_pos = nullptr;
++    ggml_tensor * out;
++    if (tc.bias == 2) {
++        rel   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, N_EXTENT, nh, nq);
++        sinks = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, nh, nq, 1);
++        k_pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, tc.n_kv);
++        q_pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, nq);
++        out   = ggml_flash_attn_ext_banded(ctx.get(), q, k, v, m, rel, scale, N_EXTENT);
++        ggml_flash_attn_ext_set_sinks(out, sinks);
++        ggml_flash_attn_ext_banded_set_pos(out, k_pos, q_pos);
++    } else {
++        out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, scale, 0.0f, 0.0f);
++        ggml_prec_set_acc(out, GGML_PREC_F32);
++        if (tc.bias == 1) {
++            rel   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, N_EXTENT + 1, nh, nq);
++            sinks = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, nh);
++            idxs  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, tc.n_kv, nq);
++            ggml_flash_attn_ext_set_sinks(out, sinks);
++            ggml_flash_attn_ext_set_bias(out, rel, idxs);
++        }
++    }
++    if (!ggml_backend_supports_op(backend, out)) {
++        return false;
++    }
++    ggml_cgraph * gf = ggml_new_graph(ctx.get());
++    ggml_build_forward_expand(gf, out);
++    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    GGML_ASSERT(buf);
++
++    std::mt19937 rng(4321);
++    std::normal_distribution<float> dist;
++
++    std::vector<float> q_data(ggml_nelements(q));
++    for (float & x : q_data) {
++        x = 1.5f*dist(rng);
++    }
++    std::vector<ggml_fp16_t> k_data(ggml_nelements(k)), v_data(ggml_nelements(v));
++    for (ggml_fp16_t & x : k_data) {
++        x = ggml_fp32_to_fp16(dist(rng));
++    }
++    // the values have a mean that is not zero, as in a real model: sums over many cells do not cancel
++    for (size_t i = 0; i < v_data.size(); ++i) {
++        v_data[i] = ggml_fp32_to_fp16(0.3f*float(int64_t(i % D) % 5 - 2) + dist(rng));
++    }
++    // bias of a query and head by distance, and the score of the sink (an extra key with a value of zero)
++    std::vector<float> r_data(nq*nh*N_EXTENT), t_data(nq*nh);
++    if (tc.bias) {
++        for (float & x : r_data) {
++            x = dist(rng);
++        }
++        for (float & x : t_data) {
++            x = 2.0f + dist(rng);
++        }
++    }
++
++    const cells c = fill_cells(tc);
++    std::vector<ggml_fp16_t> m_data(tc.n_kv*nq);
++    std::vector<int32_t>     i_data(tc.n_kv*nq);
++    std::vector<int32_t>     q_pos_data(nq);
++    for (int64_t i = 0; i < nq; ++i) {
++        const int64_t p = tc.n_past + i;
++        q_pos_data[i] = p;
++        for (int64_t j = 0; j < tc.n_kv; ++j) {
++            const int64_t d   = c.pos[j] < 0 ? -1 : p - c.pos[j];
++            const bool    see = c.slot[j] == 0 && d >= 0 && (tc.window == 0 || d < tc.window);
++            m_data[i*tc.n_kv + j] = ggml_fp32_to_fp16(see ? 0.0f : -INFINITY);
++            i_data[i*tc.n_kv + j] = d >= 0 && d < N_EXTENT ? d : N_EXTENT;
++        }
++    }
++    ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
++    ggml_backend_tensor_set(k, k_data.data(), 0, ggml_nbytes(k));
++    ggml_backend_tensor_set(v, v_data.data(), 0, ggml_nbytes(v));
++    ggml_backend_tensor_set(m, m_data.data(), 0, ggml_nbytes(m));
++    if (tc.bias == 1) {
++        // the sink is taken into the table, as the model does
++        std::vector<float> table(ggml_nelements(rel));
++        for (int64_t i = 0; i < nq*nh; ++i) {
++            for (int64_t d = 0; d <= N_EXTENT; ++d) {
++                table[i*(N_EXTENT + 1) + d] = (d < N_EXTENT ? r_data[i*N_EXTENT + d] : 0.0f) - t_data[i];
++            }
++        }
++        const std::vector<float> zero(nh, 0.0f);
++        ggml_backend_tensor_set(rel,   table.data(),  0, ggml_nbytes(rel));
++        ggml_backend_tensor_set(sinks, zero.data(),   0, ggml_nbytes(sinks));
++        ggml_backend_tensor_set(idxs,  i_data.data(), 0, ggml_nbytes(idxs));
++    } else if (tc.bias == 2) {
++        ggml_backend_tensor_set(rel,   r_data.data(),     0, ggml_nbytes(rel));
++        ggml_backend_tensor_set(sinks, t_data.data(),     0, ggml_nbytes(sinks));
++        ggml_backend_tensor_set(k_pos, c.pos.data(),      0, ggml_nbytes(k_pos));
++        ggml_backend_tensor_set(q_pos, q_pos_data.data(), 0, ggml_nbytes(q_pos));
++    }
++
++    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++    std::vector<float> res(ggml_nelements(out));
++    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
++    bits = 14695981039346656037ull;
++    for (const float x : res) {
++        uint32_t u;
++        memcpy(&u, &x, sizeof(u));
++        bits = (bits ^ u)*1099511628211ull;
++    }
++    if (out_file) {
++        GGML_ASSERT(fwrite(res.data(), sizeof(float), res.size(), out_file) == res.size());
++    }
++
++    // double precision, for every 7th query
++    std::vector<float> k_f32(k_data.size()), v_f32(v_data.size());
++    ggml_fp16_to_fp32_row(k_data.data(), k_f32.data(), k_data.size());
++    ggml_fp16_to_fp32_row(v_data.data(), v_f32.data(), v_data.size());
++    std::vector<int64_t> rows;
++    for (int64_t i = 0; i < nq; i += 7) {
++        rows.push_back(i);
++    }
++    rows.push_back(nq - 1);
++    std::vector<double> e2(rows.size()*nh), s2(rows.size()*nh);
++    std::atomic<size_t> next{0};
++    const auto work = [&]() {
++        std::vector<double> sum(D);
++        std::vector<double> score(tc.n_kv);
++        for (size_t u; (u = next++) < e2.size();) {
++            const int64_t iq = rows[u/nh], h = u % nh, hk = h/(nh/tc.n_head_kv);
++            const float * qr = q_data.data() + (h*nq + iq)*D;
++            double top = tc.bias ? double(t_data[iq*nh + h]) : -INFINITY;
++            for (int64_t j = 0; j < tc.n_kv; ++j) {
++                score[j] = -INFINITY;
++                if (ggml_fp16_to_fp32(m_data[iq*tc.n_kv + j]) != 0.0f) {
++                    continue;
++                }
++                const float * kr = k_f32.data() + (hk*tc.n_kv + j)*D;
++                double s = 0.0;
++                for (int64_t i = 0; i < D; ++i) {
++                    s += double(qr[i])*double(kr[i]);
++                }
++                s *= double(scale);
++                const int32_t d = i_data[iq*tc.n_kv + j];
++                if (tc.bias && d < N_EXTENT) {
++                    s += double(r_data[(iq*nh + h)*N_EXTENT + d]);
++                }
++                score[j] = s;
++                top = std::max(top, s);
++            }
++            double div = tc.bias ? std::exp(double(t_data[iq*nh + h]) - top) : 0.0;
++            std::fill(sum.begin(), sum.end(), 0.0);
++            for (int64_t j = 0; j < tc.n_kv; ++j) {
++                if (score[j] == -INFINITY) {
++                    continue;
++                }
++                const double w = std::exp(score[j] - top);
++                const float * vr = v_f32.data() + (hk*tc.n_kv + j)*D;
++                for (int64_t i = 0; i < D; ++i) {
++                    sum[i] += w*double(vr[i]);
++                }
++                div += w;
++            }
++            const float * r = res.data() + (iq*nh + h)*D;
++            for (int64_t i = 0; i < D; ++i) {
++                const double ref = sum[i]/div;
++                e2[u] += (double(r[i]) - ref)*(double(r[i]) - ref);
++                s2[u] += ref*ref;
++            }
++        }
++    };
++    std::vector<std::thread> threads;
++    for (unsigned i = 0; i < std::max(1u, std::min(16u, std::thread::hardware_concurrency())); ++i) {
++        threads.emplace_back(work);
++    }
++    for (auto & t : threads) {
++        t.join();
++    }
++    double e = 0.0, s = 0.0;
++    error_row = 0.0;
++    for (size_t u = 0; u < e2.size(); ++u) {
++        e += e2[u];
++        s += s2[u];
++        error_row = std::max(error_row, std::isnan(e2[u]) ? INFINITY : std::sqrt(e2[u]/s2[u]));
++    }
++    error = std::isnan(e) ? INFINITY : std::sqrt(e/s);
++    return true;
++}
++
++int main(int argc, char ** argv) {
++    std::string device, out_path;
++    for (int i = 1; i + 1 < argc; i += 2) {
++        (strcmp(argv[i], "--out") == 0 ? out_path : device) = argv[i + 1];
++    }
++    ggml_backend_load_all();
++
++    const std::vector<test_case> cases = {
++        // name                                      head  heads   cells  batch window  past   slots bias
++        { "window ring, first batch",                 128, 24, 8,  1024, 1024, 1024,     0, 1, 1 },
++        { "window ring of 4 slots, one chat",         128, 24, 8,  5120, 1024, 1024,  8192, 1, 1 },
++        { "window ring of 4 slots, wrapped",          128, 24, 8,  5120, 1024, 1024, 10600, 1, 1 },
++        { "window ring of 4 slots, 3 chats",          128, 24, 8,  5120, 1024, 1024,  9000, 3, 1 },
++        { "window ring of 4 slots, 1000 queries",     128, 24, 8,  5120, 1000, 1024,  7301, 1, 1 },
++        { "window ring of 4 slots, 100 queries",      128, 24, 8,  5120,  100, 1024, 10200, 1, 1 },
++        { "all cells of a chat, 8K",                  128, 24, 8,  8192, 1024,    0,  7168, 1, 1 },
++        { "all cells of a chat, 32K",                 128, 24, 8, 32768, 1024,    0, 31744, 1, 1 },
++        { "all cells of one of 2 chats",              128, 24, 8, 16384, 1024,    0,  6912, 2, 1 },
++        { "banded: window ring, one chat",            128, 24, 8,  5120, 1024, 1024,  8192, 1, 2 },
++        { "banded: window ring, wrapped",             128, 24, 8,  5120, 1024, 1024, 10600, 1, 2 },
++        { "banded: all cells of a chat, 8K",          128, 24, 8,  8192, 1024,    0,  7168, 1, 2 },
++        { "banded: all cells of a chat, 32K",         128, 24, 8, 32768, 1024,    0, 31744, 1, 2 },
++        { "banded: all cells of one of 2 chats",      128, 24, 8, 16384, 1024,    0,  6912, 2, 2 },
++        { "head 256, ring of 4 slots, wrapped",       256, 16, 8,  5376, 1120, 1024, 10900, 1, 0 },
++        { "head 256, ring of 4 slots, 3 chats",       256, 16, 8,  5376,  512, 1024,  9000, 3, 0 },
++        { "head 256, ring of 4 slots, 40 queries",    256, 16, 8,  5376,   40, 1024, 10740, 1, 0 },
++        { "head 256, all cells of one of 2 chats",    256, 16, 8, 16384, 1024,    0,  6912, 2, 0 },
++        { "head 128, 16 query heads per K/V head",    128, 32, 2,  2560,  512, 2048, 11000, 1, 0 },
++    };
++
++    FILE * f = out_path.empty() ? nullptr : fopen(out_path.c_str(), "wb");
++    GGML_ASSERT(out_path.empty() || f);
++    int n_run  = 0;
++    int n_fail = 0;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        if (device.empty() ? ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU : device != ggml_backend_dev_name(dev)) {
++            continue; // the CPU only when it is asked for: slow
++        }
++        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
++        if (!backend) {
++            continue;
++        }
++        for (const test_case & tc : cases) {
++            double error = 0.0, error_row = 0.0;
++            uint64_t bits = 0;
++            if (!run(backend.get(), tc, f, error, error_row, bits)) {
++                printf("%s: %-42s not supported\n", ggml_backend_dev_name(dev), tc.name);
++                continue;
++            }
++            const bool ok = error <= max_error(tc);
++            printf("%s: %-42s error %.3e, worst query and head %.3e, bits %016llx%s\n", ggml_backend_dev_name(dev), tc.name, error, error_row, (unsigned long long) bits, ok ? "" : " FAIL");
++            fflush(stdout);
++            n_run++;
++            n_fail += !ok;
++        }
++    }
++    if (f) {
++        fclose(f);
++    }
++    printf("%d run, %d failed\n", n_run, n_fail);
++    return n_fail ? 1 : 0;
++}
