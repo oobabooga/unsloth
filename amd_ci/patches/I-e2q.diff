@@ -1,0 +1,661 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index e53d70b0ff..288a127538 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -9,15 +9,14 @@ does not restore: a standing instruction recalled as four passages was still not
+ while the same instruction in plain view was obeyed every time.
+ 
+ So compaction is an EVENT, not a slope. When the next turn will not fit, context resets to
+-``[system prompt + X] + [recap turns] + [newest user turn]``, with everything earlier reachable
++``[system prompt] + X + [recap turns] + [newest user turn]``, with everything earlier reachable
+ through `search_conversation`. X is a bounded verbatim record of standing instructions from the
+ dropped turns, built deterministically so there is no summariser to fail. The recap turns are
+ what search cannot bring back: the turn a follow-up points at, and the newest image turn.
+ 
+-X lives in the SYSTEM message: unevictable by construction, needs no chat-template support,
+-and standing rules are exactly what compaction folds away. It labels itself a lossy record
+-rather than new policy, and delimiters in quoted text are escaped, because promoting user
+-words into the system role is an authority-confusion risk.
++X stands in front of the first user turn that is kept. The system prompt and the tool list, which
++the server's prompt cache holds, are the same before and after a reset. X labels itself a lossy
++record rather than new policy, and delimiters in quoted text are escaped.
+ 
+ NOTHING IS STORED: the client re-sends the whole branch, so X and the recap turns are recomputed.
+ 
+@@ -38,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Optional
+ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
+     _IMAGE_PART_TYPES,
++    Shortened,
+     _OMITTED_TOOL_EXCHANGE,
+     _calibrated_total,
+     _counted_overflow,
+@@ -49,6 +49,7 @@ from core.inference.context_window import (
+     group_turns,
+     has_unpriced_media,
+     prompt_budget,
++    source_of,
+     truncate_oldest_messages,
+ )
+ from core.inference.instruction_pin import _FUNCTION_WORDS, _has_non_text_part, is_substantive
+@@ -154,7 +155,7 @@ def _text_of(message: dict) -> str:
+ 
+ def _neutralise(text: str) -> str:
+     """Defang the block's own delimiters inside quoted user text, so a pasted
+-    `</carried_forward>` cannot close the block early and turn the rest into system text.
++    `</carried_forward>` cannot close the block early.
+     """
+     return _DELIMITERS.sub(lambda match: match.group(0).replace("<", "‹"), text)
+ 
+@@ -362,7 +363,7 @@ def _select_items(
+     """The instruction turns out of `evicted`, oldest first, under both caps."""
+ 
+     def _entry(group: list[dict]) -> Optional[tuple[str, int]]:
+-        head = group[0]
++        head = _unblocked(group[0])
+         if not is_substantive(head, min_chars = min_chars):
+             return None
+         text = strip_current_date_update_note(_text_of(head))
+@@ -429,7 +430,7 @@ def render_checkpoint(
+ 
+ # Match the header too: a caller's own system prompt may use the same tag.
+ _BLOCK = re.compile(
+-    re.escape(_OPEN) + r"\n" + re.escape(_HEADER) + r"(.*?)" + re.escape(_CLOSE) + r"\s*",
++    re.escape(_OPEN) + r"\n" + re.escape(_HEADER) + r"(.*?)" + re.escape(_CLOSE) + r"(?:\n\n)?",
+     re.IGNORECASE | re.DOTALL,
+ )
+ 
+@@ -482,30 +483,56 @@ def _recap(
+     )
+ 
+ 
+-def _without_block(messages: list[dict]) -> list[dict]:
+-    """Removes any block already in the system turn, so a refit stops counting it."""
+-    out = list(messages)
+-    for index, message in enumerate(out):
+-        if message.get("role") in ("system", "developer"):
+-            text = _BLOCK.sub("", _text_of(message)).rstrip()
+-            out[index] = {**message, "content": text}
+-            return out
+-    return out
++def _has_block(message: dict) -> bool:
++    # In the user's turn, or in the system turn of a chat compacted by an older version.
++    return message.get("role") in ("system", "developer", "user") and bool(
++        _BLOCK.search(_text_of(message))
++    )
++
++
++def _unblocked(message: dict) -> dict:
++    if not _has_block(message):
++        return message
++    content = message["content"]
++    if isinstance(content, str):
++        text = _BLOCK.sub("", content)
++        return Shortened(message, content = text if message["role"] == "user" else text.rstrip())
++    parts = [
++        {**part, "text": _BLOCK.sub("", part["text"])}
++        if isinstance(part, dict) and isinstance(part.get("text"), str)
++        else part
++        for part in content
++    ]
++    return Shortened(message, content = [part for part in parts if part != _EMPTY_PART])
++
++
++_EMPTY_PART = {"type": "text", "text": ""}
+ 
+ 
+-def _append_to_system(messages: list[dict], block: str) -> list[dict]:
+-    """Builds a new system dict, never mutating: _branch_boundary counts messages by identity."""
+-    if not block:
+-        return messages
+-    out = list(messages)
+-    for index, message in enumerate(out):
+-        if message.get("role") in ("system", "developer"):
+-            text = _BLOCK.sub("", _text_of(message)).rstrip()
+-            joined = f"{text}\n\n{block}" if text else block
+-            out[index] = {**message, "content": joined}
+-            return out
+-    # No system message: prepend one rather than dropping X on the floor.
+-    return [{"role": "system", "content": block}, *out]
++def _with_block(messages: list[dict], block: str, pinned = ()) -> list[dict]:
++    """``block`` in front of the first user turn, in place of an older one. The system prompt and the
++    tools stay as they were, so the server's prompt cache keeps them. A copy that knows its
++    original: _branch_boundary counts messages by identity."""
++    out = [message if id(message) in pinned else _unblocked(message) for message in messages]
++    at = next(
++        (
++            index
++            for index, message in enumerate(out)
++            if message.get("role") == "user"
++            and not is_synthetic_image_turn(message)
++            and id(messages[index]) not in pinned
++        ),
++        None,
++    )
++    if at is None or not block:
++        return out
++    content = out[at].get("content")
++    if isinstance(content, list):
++        content = [{"type": "text", "text": f"{block}\n\n"}, *content]
++    else:
++        content = f"{block}\n\n{content or ''}"
++    out[at] = Shortened(out[at], content = content)
++    return out
+ 
+ 
+ def _live_turn_groups(messages: list[dict]) -> list[list[dict]]:
+@@ -533,7 +560,7 @@ def _followup_index(messages: list[dict], source: Optional[list[dict]]) -> Optio
+     if target is None:
+         return users[-1] if users and not source else None
+     for index in reversed(users):
+-        if messages[index] is target:
++        if source_of(messages[index]) is target:
+             return index
+     text = _text_of(target)
+     parts = target.get("content")
+@@ -825,14 +852,6 @@ def fit_checkpoint_context(
+         prompt_target * (_COMPACTION_HEADROOM_RATIO if ratio is None else ratio)
+     )
+ 
+-    # Both adding and stripping a block would rewrite a pinned instruction.
+-    pinned_instruction = (
+-        client_history
+-        and protected_message_ids
+-        and next((id(m) for m in messages if m.get("role") in ("system", "developer")), None)
+-        in protected_message_ids
+-    )
+-
+     def _project(
+         kept: list[dict],
+         spans: list[tuple[int, ...]] = (),
+@@ -845,10 +864,8 @@ def fit_checkpoint_context(
+                 else _OMITTED_TOOL_EXCHANGE
+             )
+             kept = _with_turns(messages, kept, spans, gap)
+-        if pinned_instruction:
+-            return kept, ""
+         if not with_block:
+-            return _without_block(kept), ""
++            return _with_block(kept, ""), ""
+         alive = {id(message) for message in kept}
+         restated = {id(messages[index]) for span in spans for index in span}
+         evicted = [
+@@ -857,14 +874,8 @@ def fit_checkpoint_context(
+             if id(message) not in alive and id(message) not in restated
+         ]
+         items = carried_forward_items(evicted, max_tokens = budget, estimate_message = estimate_message)
+-        # Merge into ONE block so the cap bounds the system turn; keep merged, not dropped: the only copy.
+-        prior = _block_items(
+-            "".join(
+-                _text_of(message)
+-                for message in kept
+-                if message.get("role") in ("system", "developer")
+-            )
+-        )
++        # Merge into ONE block so the cap bounds it; keep merged, not dropped: the only copy.
++        prior = _block_items("".join(_text_of(m) for m in messages if _has_block(m)))
+         if prior:
+             # Client resubmissions can span many epochs. Rank their updates alongside fresh ones.
+             items = _recap(
+@@ -875,13 +886,11 @@ def fit_checkpoint_context(
+                 client_history = client_history,
+                 estimate_message = estimate_message,
+             )
+-        if not items:
+-            # The old block must still go: `_append_to_system` returns early on an empty block.
+-            return _without_block(kept), ""
+         text = render_checkpoint(
+             items, searchable = _resolved(searchable), client_history = client_history
+         )
+-        return _append_to_system(kept, text), text
++        projected = _with_block(kept, text, protected_message_ids if client_history else ())
++        return projected, text
+ 
+     def _settle(
+         kept: list[dict],
+@@ -988,7 +997,7 @@ def fit_checkpoint_context(
+             return True
+         opening = kept[: next(i for i, message in enumerate(kept) if message is first) + 1]
+         try:
+-            return count_tokens(_append_to_system(opening, block)) > prompt_target
++            return count_tokens(_with_block(opening, block)) > prompt_target
+         except (RuntimeError, ValueError):
+             return True
+ 
+@@ -1037,6 +1046,8 @@ def fit_checkpoint_context(
+             projected, current_tokens = with_tool_receipts(
+                 messages, projected, current_tokens, prompt_target, count_tokens
+             )
++            if block:
++                projected = _with_block(projected, block)
+         return projected, {
+             "dropped_messages": dropped,
+             "prompt_tokens_before": initial_tokens,
+@@ -1165,6 +1176,8 @@ def fit_checkpoint_context(
+         projected, current_tokens = with_tool_receipts(
+             messages, projected, current_tokens, receipt_limit, count_tokens
+         )
++        if block:
++            projected = _with_block(projected, block)
+     return projected, {
+         "dropped_messages": dropped,
+         "prompt_tokens_before": initial_tokens,
+diff --git a/studio/backend/core/inference/compaction_transcript.py b/studio/backend/core/inference/compaction_transcript.py
+index 618db9df1e..97a344f653 100644
+--- a/studio/backend/core/inference/compaction_transcript.py
++++ b/studio/backend/core/inference/compaction_transcript.py
+@@ -16,10 +16,9 @@ import re
+ import tempfile
+ from typing import Optional
+ 
++from core.inference.context_window import Shortened
+ from core.inference.message_content import is_injected
+ 
+-_OPEN = "<carried_forward>"
+-
+ 
+ def file_name(thread_id: str) -> str:
+     return "transcript-" + re.sub(r"[^A-Za-z0-9_.-]", "_", thread_id)[:120] + ".md"
+@@ -120,23 +119,34 @@ def link_in_block(messages: list[dict], path: str) -> list[dict]:
+     """Adds the transcript's path to the block's opening paragraph (not a quoted bullet, so it is
+     never carried into the next epoch as one of the user's instructions). Idempotent; the same list
+     when nothing changes."""
++    from core.inference.checkpoint import _BLOCK, _has_block
++
+     sentence = mention(path)
++
++    def linked(text: str) -> str:
++        block = _BLOCK.search(text)
++        if block is None or sentence in block.group():
++            return text
++        end = text.index("\n\n", block.start())
++        return f"{text[:end]} {sentence}{text[end:]}"
++
+     for index, message in enumerate(messages):
+-        content = message.get("content")
+-        if message.get("role") not in ("system", "developer") or not isinstance(content, str):
+-            continue
+-        start = content.find(_OPEN)
+-        if start == -1:
++        if not _has_block(message):
+             continue
+-        if sentence in content:
+-            return messages
+-        end = content.find("\n\n", start)
+-        if end == -1:
+-            end = content.find("\n</carried_forward>", start)
+-        if end == -1:
++        content = message["content"]
++        if isinstance(content, str):
++            new = linked(content)
++        else:
++            new = [
++                {**part, "text": linked(part["text"])}
++                if isinstance(part, dict) and isinstance(part.get("text"), str)
++                else part
++                for part in content
++            ]
++        if new == content:
+             return messages
+         out = list(messages)
+-        out[index] = {**message, "content": content[:end] + " " + sentence + content[end:]}
++        out[index] = Shortened(message, content = new)
+         return out
+     return messages
+ 
+diff --git a/studio/backend/core/inference/completed_tools.py b/studio/backend/core/inference/completed_tools.py
+index a4229f3c56..d4c69339ad 100644
+--- a/studio/backend/core/inference/completed_tools.py
++++ b/studio/backend/core/inference/completed_tools.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-from core.inference.context_window import compact_completed_tool_arguments
++from core.inference.context_window import compact_completed_tool_arguments, source_of
+ 
+ 
+ def with_tool_receipts(messages, fitted, tokens, limit, count_tokens):
+@@ -47,12 +47,13 @@ def with_tool_receipts(messages, fitted, tokens, limit, count_tokens):
+     if insert is None:
+         return fitted, tokens
+     # Never move a receipt ahead of a retained question that originally preceded it.
+-    edge = next((i for i, m in enumerate(messages) if m is fitted[insert]), None)
++    first = source_of(fitted[insert])
++    edge = next((i for i, m in enumerate(messages) if source_of(m) is first), None)
+     if edge is None:
+-        remaining = fitted.count(fitted[insert])
++        remaining = sum(source_of(m) == first for m in fitted)
+         edge = 0
+         for i in reversed(range(len(messages))):
+-            if messages[i] == fitted[insert]:
++            if messages[i] == first:
+                 remaining -= 1
+                 if not remaining:
+                     edge = i
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index d085a7ba81..6592069b1d 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -77,6 +77,7 @@ import httpx
+ from core.inference.chat_template_helpers import build_dac_tts_prompt
+ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
++    Shortened,
+     clamp_compaction_headroom_ratio,
+     local_fit_limits,
+     prompt_budget,
+@@ -2775,15 +2776,20 @@ def _prefix_user_text(message: dict, prefix: str) -> dict:
+     """Copy of ``message`` with ``prefix`` in front of its text. Never mutates."""
+     content = message.get("content")
+     if isinstance(content, str) or content is None:
+-        return {**message, "content": prefix + (content or "")}
+-    if isinstance(content, list):
+-        parts = list(content)
+-        for index, part in enumerate(parts):
++        content = prefix + (content or "")
++    elif isinstance(content, list):
++        content = list(content)
++        for index, part in enumerate(content):
+             if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+-                parts[index] = {**part, "text": prefix + str(part.get("text") or "")}
+-                return {**message, "content": parts}
+-        return {**message, "content": [{"type": "text", "text": prefix}] + parts}
+-    return message
++                content[index] = {**part, "text": prefix + str(part.get("text") or "")}
++                break
++        else:
++            content.insert(0, {"type": "text", "text": prefix})
++    else:
++        return message
++    if isinstance(message, Shortened):
++        return Shortened(message, content = content)
++    return {**message, "content": content}
+ 
+ 
+ # A readable local name for the shared `context_window` policy, not a second implementation.
+@@ -3447,7 +3453,12 @@ def _tool_result_ids(messages: list) -> Optional[collections.Counter]:
+ 
+ 
+ def _open_live_tool_turn(
+-    thread_id: Optional[str], incoming: Optional[list[str]], conversation: list, model_key: Any
++    thread_id: Optional[str],
++    incoming: Optional[list[str]],
++    conversation: list,
++    model_key: Any,
++    record: TurnRecord,
++    scope: tuple,
+ ) -> Optional[dict]:
+     """Registers this request's turn; the loop stores each prompt it sends in ``sent``."""
+     if not thread_id or incoming is None:
+@@ -3457,11 +3468,22 @@ def _open_live_tool_turn(
+         "start": tuple(_message_digest(message) for message in conversation),
+         "model": model_key,
+         "sent": None,
++        # For `_resume_compacted`, once the chat was cut.
++        "scope": scope,
++        "branch": list(conversation),
++        "record": record,
++        "first": None,
++        "shown": {},
++        "truncation": None,
+     }
+     with _LIVE_TOOL_TURNS_LOCK:
+         turns = _LIVE_TOOL_TURNS.pop(thread_id, None) or {}
+         # Same prefix length: a retry or an edit of this turn replaces it.
+-        turns.pop(len(incoming), None)
++        replaced = turns.pop(len(incoming), None) or {}
++        earlier = [size for size in turns if size < len(incoming)]
++        before = replaced.get("before") or (turns[max(earlier)] if earlier else {})
++        turn["before"] = {**before, "before": None} if before.get("sent") else None
++        turn["resumed"] = _resume_compacted(replaced, turn)
+         # Earlier turns keep only their tail: a whole prompt per turn grows quadratically.
+         for key, other in list(turns.items()):
+             if "sent" in other:
+@@ -3469,8 +3491,7 @@ def _open_live_tool_turn(
+                 if tail is None:
+                     del turns[key]
+                     continue
+-                other["tail"] = tail
+-                del other["sent"], other["start"]
++                turns[key] = {"prefix": other["prefix"], "model": other["model"], "tail": tail}
+         turns[len(incoming)] = turn
+         while len(turns) > _LIVE_TOOL_TURNS_PER_THREAD:
+             turns.pop(next(iter(turns)))
+@@ -3480,6 +3501,87 @@ def _open_live_tool_turn(
+     return turn
+ 
+ 
++# Not told again of a prompt that goes on under the same cut.
++_OF_ONE_FIT = ("archived_messages", "recalled_chunks")
++
++
++def _note_sent(turn: dict, messages: list[dict]) -> None:
++    turn["sent"] = messages
++    turn["shown"].update((id(message), message) for message in messages)
++    if turn["first"] is None:
++        turn["first"] = messages, turn["truncation"]
++
++
++def _resume_compacted(replaced: dict, turn: dict) -> Optional[tuple[list[dict], dict]]:
++    """The prompt a compacted chat last sent with what the client added since, and its cut. To cut the
++    client's copy again gives another text, which the server would have to process again. None when
++    nothing was cut, or when the client's copy is not of that chat."""
++    branch, before = turn["branch"], turn["before"]
++    if replaced.get("first") and _goes_on(replaced, turn):
++        # The same turn is asked for again.
++        old, (sent, truncation), added = replaced, replaced["first"], len(branch)
++    elif before and _goes_on(before, turn):
++        old, sent, truncation = before, before["sent"], before["truncation"]
++        added = _answer_index(before, branch)
++    else:
++        return None
++    if not truncation or added is None:
++        return None
++    copies = {id(message): branch[index] for index, message in enumerate(old["branch"])}
++    calls = {_call_key(message): message for message in branch[len(old["branch"]) : added]}
++
++    def current(message: dict) -> dict:
++        # What tracks messages by identity has to find this request's copy of each.
++        source = copies.get(id(source_of(message))) or calls.get(_call_key(message) or "")
++        if source is None or old["record"].owns(message):
++            return message
++        shown = Shortened(message)
++        shown.source = source_of(source)
++        return shown
++
++    turn["record"].adopt(old["record"])
++    return [*map(current, sent), *branch[added:]], truncation
++
++
++def _goes_on(old: dict, turn: dict) -> bool:
++    return (
++        (old["model"], old["scope"]) == (turn["model"], turn["scope"])
++        and turn["prefix"][: len(old["prefix"])] == old["prefix"]
++        and turn["start"][: len(old["start"])] == old["start"]
++    )
++
++
++def _call_key(message: dict) -> Optional[tuple]:
++    if message.get("role") == "tool":
++        return "result", message.get("tool_call_id")
++    calls = message.get("tool_calls")
++    return ("call", calls[0].get("id")) if calls else None
++
++
++def _answer_index(old: dict, branch: list[dict]) -> Optional[int]:
++    """Where the answer of the turn ``old`` is in ``branch``, if the client kept the turn as it was."""
++    start = len(old["branch"])
++    end = next((i for i in range(start, len(branch)) if branch[i].get("role") == "user"), start)
++    last, answer = old["sent"][-1], branch[end - 1]
++    if end == start or answer.get("role") != "assistant" or answer.get("tool_calls"):
++        return None
++    if last.get("role") == "assistant" and not last.get("tool_calls"):
++        return None  # a continued answer, which the client has as its final message
++    given = set(map(id, old["branch"]))
++    made = [
++        message
++        for message in old["shown"].values()
++        if id(source_of(message)) not in given and not old["record"].owns(message)
++    ]
++    replayed = branch[start : end - 1]
++    # A compaction can show an exchange of an earlier turn again.
++    earlier = set(_tool_result_ids(old["branch"]) or ())
++    if set(_tool_result_ids(made) or ()) - earlier != set(_tool_result_ids(replayed) or ()):
++        return None
++    said = "\n".join(_assistant_texts(made))
++    return end - 1 if all(text in said for text in _assistant_texts(replayed)) else None
++
++
+ def _live_tool_turn_tail(turn: dict) -> Optional[list]:
+     """What the turn's last prompt added after the request's own messages, or None if unknown."""
+     if "sent" not in turn:
+@@ -68271,7 +68373,6 @@ class LlamaCppBackend:
+                 messages, mcp_image_targets(_gguf_active_tool_names(tools))
+             )
+         conversation = restore_replayed_tool_results(messages)
+-        _live_turn = _open_live_tool_turn(thread_id, _incoming_digests, conversation, _model_key)
+         # Seeded with tool results an explicit skill load relies on, so fitting keeps them.
+         _rolling_anchor_ids: set[int] = set(instruction_anchor_ids or ())
+         # Recall once per request, or refits stack more; a reset drops the last, so it may recall again.
+@@ -68314,6 +68415,40 @@ class LlamaCppBackend:
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+         _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _live_turn = _open_live_tool_turn(
++            thread_id,
++            _incoming_digests,
++            conversation,
++            _model_key,
++            _turn_record,
++            (
++                self._effective_context_length,
++                context_policy,
++                compaction_headroom_ratio,
++                compaction_percent,
++            ),
++        )
++
++        def _resumed_prompt(count_tokens, reply_tokens) -> tuple[Optional[tuple], bool]:
++            """The prompt that goes on from the last one of a compacted chat, if it still fits, and
++            whether there is one."""
++            if _sticky_boundary_applied or compact_context:
++                return None, False
++            if _live_turn is None or _live_turn["resumed"] is None:
++                return None, False
++            messages, truncation = _live_turn["resumed"]
++            messages = [*messages, *conversation[len(_request_branch) :]]
++            window = self._effective_context_length
++            if compaction_percent:
++                window, reply_tokens = local_fit_limits(window, reply_tokens, compaction_percent)
++            tokens = count_tokens(messages)
++            if tokens > prompt_budget(window, reply_tokens):
++                return None, True
++            cut = {k: v for k, v in truncation.items() if k not in _OF_ONE_FIT}
++            cut |= {"prompt_tokens_before": tokens, "prompt_tokens_after": tokens}
++            if "checkpoint_started" in cut:
++                cut["checkpoint_started"] = False
++            return (messages, cut), True
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -68749,11 +68884,16 @@ class LlamaCppBackend:
+ 
+         _markup_cache = _sweep_cache()
+ 
++        def _note_cut(truncation):
++            if _live_turn is not None and truncation and truncation.get("dropped_messages"):
++                _live_turn["truncation"] = truncation if truncation.get("fits") else None
++
+         def _sendable(messages, markup_cache):
++            messages = tool_controller.messages_to_send(messages)
+             if _live_turn is not None:
+-                _live_turn["sent"] = list(messages)
++                _note_sent(_live_turn, list(messages))
+             return neutralize_control_markup_in_messages(
+-                tool_controller.messages_to_send(messages), markup_cache, self.markup_profile
++                messages, markup_cache, self.markup_profile
+             )
+ 
+         def _recovery_turn(rows):
+@@ -69054,7 +69194,14 @@ class LlamaCppBackend:
+                     # Join before the fit: it cuts oversized attachments in place.
+                     if _fit_count_prefetch is not None:
+                         _fit_count_prefetch.join()
+-                    conversation, truncation = _fit_with_instruction_pins(
++                    _resumed, _was_cut = _resumed_prompt(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw),
++                        _iteration_max_tokens,
++                    )
++                    if _was_cut and _iteration_sticky_is_checkpoint:
++                        # The old cut again would leave no more room, only another text.
++                        _iteration_sticky, _recap = 0, {}
++                    conversation, truncation = _resumed or _fit_with_instruction_pins(
+                         conversation,
+                         continue_final_message = continue_final_message,
+                         on_compacting = _compaction_reporter(perf_callback),
+@@ -69213,7 +69360,8 @@ class LlamaCppBackend:
+                             # A rescued refusal may evict messages; archive them without recall.
+                             recall_done = _conversation_recall_done
+                             or not truncation["fits"]
+-                            or _full_reply is not None,
++                            or _full_reply is not None
++                            or _resumed is not None,
+                             # Leave room for the answer appended on the next iteration.
+                             recall_budget_tokens = min(
+                                 _retrieval_budget(
+@@ -69293,6 +69441,7 @@ class LlamaCppBackend:
+                                 conversation, _request_branch, compaction_headroom_ratio
+                             ),
+                         }
++                    _note_cut(truncation)
+                     # `fits` False too: it carries the does-not-fit diagnosis.
+                     if truncation:
+                         yield {"type": "context_truncated", **truncation}
+@@ -72533,7 +72682,12 @@ class LlamaCppBackend:
+                         context_policy, compaction_headroom_ratio, compaction_percent
+                     ),
+                 )
+-                conversation, truncation = _fit_with_instruction_pins(conversation, **final_fit)
++                _resumed, _was_cut = _resumed_prompt(final_fit["count_tokens"], _final_max_tokens)
++                if _was_cut and _final_sticky_is_checkpoint:
++                    final_fit |= {"sticky_dropped": 0, "sticky_exchanges": None}
++                conversation, truncation = _resumed or _fit_with_instruction_pins(
++                    conversation, **final_fit
++                )
+                 # The final pass keeps schemas only for prefix reuse.
+                 if _final_tools and _window_exhausted(truncation, self._effective_context_length):
+                     _final_tools = None
+@@ -72556,7 +72710,9 @@ class LlamaCppBackend:
+                         # Checkpoint mode recalls once, on the reset turn; rolling mode recalls on every turn that evicted.
+                         force_recall = bool(truncation.get("checkpoint_started", True)),
+                         # A rescued refusal may evict messages; archive them without recall.
+-                        recall_done = _conversation_recall_done or not truncation["fits"],
++                        recall_done = _conversation_recall_done
++                        or not truncation["fits"]
++                        or _resumed is not None,
+                         # The synthesized final answer never returns to the prompt.
+                         recall_budget_tokens = _retrieval_budget(
+                             self._effective_context_length,
+@@ -72590,6 +72746,7 @@ class LlamaCppBackend:
+                             conversation, _request_branch, compaction_headroom_ratio
+                         ),
+                     }
++                _note_cut(truncation)
+                 # Re-cost here, not at the breaks: results and nudges appended after the last re-cost left the pool unaware of this final pass, the largest request.
+                 if truncation:
+                     yield {"type": "context_truncated", **truncation}
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 1b34c5ae35..1aa62112f7 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -1087,6 +1087,9 @@ class TurnRecord:
+         copy._made = dict(self._made)
+         return copy
+ 
++    def adopt(self, other: "TurnRecord") -> None:
++        self._made.update(other._made)
++
+     def owns(self, message: dict) -> bool:
+         return id(message) in self._made
+ 
