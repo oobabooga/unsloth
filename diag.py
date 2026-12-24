@@ -1,4 +1,4 @@
-"""Where the extra step time of the LoRA-first route comes from. python diag.py 4bit|bf16 [dropout] [micro] [split] [textstep] [notext]
+"""Where the extra step time of the LoRA-first route comes from. python diag.py 4bit|bf16 [dropout] [micro] [split] [textstep] [notext] [textonly]
 split = attention, MLP and text layers switched apart; textstep = main's text step, many steps in a row, with the card's clocks and kernels.
 Every section is skipped once DIAG_S seconds are over (D_SKIPPED). lines: D_ROWS, D_TEXTSTEP, D_CLOCKS, D_LAUNCH, D_GEMM, D_LAYER, D_STEP (arms by layer group), D_PROF_SUM, D_PROF, D_OK"""
 import os, sys, time, json, statistics as st, collections, subprocess
@@ -108,7 +108,7 @@ def textstep():
     try:
         for tag, shape, m in (("text first", "text", n), ("images between", "images", 3 if TINY else 8), ("text again", "text", n)):
             before = dict(torch._dynamo.utils.counters["stats"]); t0 = time.perf_counter(); got = [step(batches[shape]) for _ in range(m)]
-            out("D_TEXTSTEP", bits=bits, dropout=drop, part=tag, median_ms=round(1e3 * st.median(t for t, _ in got), 1), last5_ms=round(1e3 * st.median(t for t, _ in got[-5:]), 1), cpu_ms=round(1e3 * st.median(c for _, c in got), 1), steps=[round(1e3 * t) for t, _ in got], seconds=round(time.perf_counter() - t0, 1), graphs=[before.get("unique_graphs"), torch._dynamo.utils.counters["stats"].get("unique_graphs")], reserved_mib=torch.cuda.memory_reserved() >> 20 if cuda else 0, free_mib=torch.cuda.mem_get_info()[0] >> 20 if cuda else 0)
+            out("D_TEXTSTEP", int8=os.environ.get("UNSLOTH_LORA_BASE_INT8", "default"), keep_gb=os.environ.get("UNSLOTH_GC_KEEP_MAX_GB", "default"), bits=bits, dropout=drop, part=tag, median_ms=round(1e3 * st.median(t for t, _ in got), 1), last5_ms=round(1e3 * st.median(t for t, _ in got[-5:]), 1), cpu_ms=round(1e3 * st.median(c for _, c in got), 1), steps=[round(1e3 * t) for t, _ in got], seconds=round(time.perf_counter() - t0, 1), graphs=[before.get("unique_graphs"), torch._dynamo.utils.counters["stats"].get("unique_graphs")], reserved_mib=torch.cuda.memory_reserved() >> 20 if cuda else 0, free_mib=torch.cuda.mem_get_info()[0] >> 20 if cuda else 0)
     finally:
         if smi: smi.terminate(); smi.wait()
     try:
@@ -125,6 +125,7 @@ def go(name, f, *a):
     f(*a); out("D_TIME", section=name, at_s=round(time.time() - T0))
 SPLIT = (["attn", "mlp"] + (["text"] if bits == "4bit" else [])) if "split" in argv else []
 if "textstep" in argv: go("textstep", textstep)
+if "textonly" in argv: out("D_OK", bits=bits, dropout=drop); sys.stdout.flush(); os._exit(0)
 go("images", steps, "images", ["off", "new"] + SPLIT + ["off2"], 2 if TINY else 4)
 go("profile", prof, "images")
 if "micro" in argv: go("micro", micro)

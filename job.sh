@@ -35,4 +35,6 @@ for a in "4bit split micro" "bf16 textstep split micro" "bf16 dropout textstep n
   DIAG_S=$((left > ${EACH:-200} ? ${EACH:-200} : left)) timeout "${RUN_MAX:-420}" "$PY" -u diag.py $a > "$f" 2>&1 || { rc=5; echo "RUN_FAILED $a"; tail -30 "$f"; }
   grep -aE '^(TREES|D_)' "$f" | grep -av '^D_PROF ' || true
 done
+if [ "$1" = pc ]; then for e in UNSLOTH_LORA_BASE_INT8=0 UNSLOTH_GC_KEEP_MAX_GB=0; do echo "== text step with $e"; f="diag_text_${e%%=*}.log"
+  env "$e" timeout "${RUN_MAX:-420}" "$PY" -u diag.py bf16 textstep textonly > "$f" 2>&1 || { rc=5; echo "RUN_FAILED $e"; tail -30 "$f"; }; grep -aE '^D_' "$f" | grep -av '^D_PROF ' || true; done; fi
 gzip -f trace_*.json 2>/dev/null; echo "R19C2_DONE rc=$rc seconds=$((SECONDS - S0))"; exit $rc
