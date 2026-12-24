@@ -1,0 +1,894 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 09da9c4ac73..78b3becd887 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -423,6 +423,7 @@ from .diffusion_vae_finite import install_finite_decode, prefers_fp32_decode
+ from .diffusion_vae_upcast import pipeline_upcasts_keep_storage
+ from .diffusion_vae_tiling import install as install_wide_vae_tiles
+ from .video_minimax_h3_qknorm_log import log_choice as log_h3_qknorm_choice
++from .windows_free_pages import make_room_for_load
+ from .diffusion_gguf_exact import install_exact_dequant
+ from . import diffusion_gguf_int8 as gguf_int8
+ from .diffusion_gguf_lowbit import install_lowbit_iq
+@@ -12860,6 +12861,13 @@ class DiffusionBackend:
+                     family = getattr(fam, "name", None),
+                     logger = logger,
+                 )
++                make_room_for_load(
++                    plan,
++                    target,
++                    (repo_id, base, fetch_base),
++                    logger,
++                    check = lambda: self._raise_if_load_cancelled(_load_token),
++                )
+ 
+                 # Raw caller request, saved before the tri-state rewrite so status still shows a declined fp8 ask.
+                 transformer_quant_requested = transformer_quant
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index 0fe9cc3f01e..14280bd7cbd 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -40,6 +40,7 @@ from loggers import get_logger
+ 
+ from . import diffusion_minimax_h3_image_batch as h3_batch
+ from . import diffusion_minimax_h3_image_shared_encode as h3_shared_encode
++from .windows_free_pages import make_room_for_load
+ from .diffusion_compiling import is_compiling as _thread_compiling
+ from .stop_pacing import image_stop_enabled, stop_before_calls
+ 
+@@ -8450,6 +8451,13 @@ def load_minimax_h3_image_pipeline(
+     if text_encoder is None and rdna_reason is None:
+         from .diffusion_minimax_h3_image_cards import plan_with_encoder_card
+         plan = plan_with_encoder_card(plan, te_gb_for(te_scheme), plan_args, device)
++    make_room_for_load(
++        (plan.dit_gb + plan.te_gb + plan.vae_gb) * 1e9 / 2**20,
++        device,
++        (repo_id, te_repo),
++        logger,
++        check = check,
++    )
+     logger.info(
+         "diffusion.minimax_h3_image: dit=%s (%s) te=%s placement=%s reasons=%s",
+         scheme or "bf16",
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index f5ce27e4964..b1cf8a141e3 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -413,6 +413,7 @@ from .stop_pacing import record_device_event as _record_device_event
+ from .stop_pacing import StopRequested, stop_before_calls
+ from .video_encode import encode_x264
+ from .video_nvenc import encode_nvenc, nvenc_gpu, nvenc_requested
++from .windows_free_pages import make_room_for_load
+ from .video_stream_encode import (
+     claim_stream,
+     offer_stream,
+@@ -6080,20 +6081,27 @@ def _video_hosted_read_dit_gb(
+ 
+ # "0" restores the refusal: auto on unified memory never switches to the hosted int8 DiT.
+ VIDEO_UNIFIED_AUTO_INT8_ENV = "UNSLOTH_VIDEO_UNIFIED_AUTO_INT8"
+-# Linux chips where auto takes the hosted int8 DiT although bf16 fits: measured faster and as close to bf16 (LPIPS) as
+-# bf16 is to its own eager maths.
++# Chips where auto takes the hosted int8 DiT although the bf16 weights fit. Linux: measured faster and as close to bf16
++# (LPIPS) as bf16 is to its own eager maths. Windows: the bf16 weights pass the memory check, then the clip needs more
++# than Windows gives the card (68 of the 77 GiB HIP reports on a 128 GB PC) and the driver error ends the process.
+ VIDEO_UNIFIED_INT8_FIRST: dict[str, frozenset] = {"ltx-2.5": frozenset({"gfx1151"})}
++VIDEO_UNIFIED_INT8_FIRST_WHY = {
++    "linux": "measured faster than bf16 on this chip",
++    "win32": "a bf16 clip needs more memory than Windows gives this chip",
++}
+ 
+ 
+-def _video_unified_int8_first(fam: Any, target: Any) -> bool:
++def _video_unified_int8_first(fam: Any, target: Any) -> Optional[str]:
++    """Why auto prefers the hosted int8 DiT to a bf16 one that fits, or None."""
+     archs = VIDEO_UNIFIED_INT8_FIRST.get(str(getattr(fam, "name", "") or ""))
+-    if not archs or not sys.platform.startswith("linux"):
+-        return False
++    why = VIDEO_UNIFIED_INT8_FIRST_WHY.get(sys.platform)
++    if not archs or why is None:
++        return None
+     import torch
+ 
+     from .rocm_bf16 import _device_gfx_arch
+ 
+-    return _device_gfx_arch(torch, _target_ordinal(target)) in archs
++    return why if _device_gfx_arch(torch, _target_ordinal(target)) in archs else None
+ 
+ 
+ def _video_encoder_worker_mib(pipe: Any, ordinal: Optional[int] = None) -> int:
+@@ -6154,8 +6162,8 @@ def _video_unified_auto_int8(
+     hosted_ready: Callable[[], bool] = lambda: False,
+ ) -> bool:
+     """Whether an auto load runs as an explicit int8 one: on unified memory, where the hosted int8 file fits, read
+-    without its dense shards, and the dense bf16 DiT would be refused (no offload to fall back on) or is measured
+-    slower (``VIDEO_UNIFIED_INT8_FIRST``; ``hosted_ready``: this load can read the file). Never raises."""
++    without its dense shards, and the dense bf16 DiT would be refused (no offload to fall back on) or is the worse
++    pick there (``VIDEO_UNIFIED_INT8_FIRST``; ``hosted_ready``: this load can read the file). Never raises."""
+     try:
+         raw = (os.environ.get(VIDEO_UNIFIED_AUTO_INT8_ENV) or "").strip().lower()
+         if raw in ("0", "off", "false", "no") or kind != "pipeline":
+@@ -6200,28 +6208,24 @@ def _video_unified_auto_int8(
+             return unified_memory_shortfall_message(plan, family = getattr(fam, "name", None))
+ 
+         # "Load anyway" asks for bf16.
+-        faster = (
+-            not _unified_oversize_override()
+-            and _video_unified_int8_first(fam, target)
+-            and hosted_ready()
+-        )
++        first = None if _unified_oversize_override() else _video_unified_int8_first(fam, target)
++        if first and not hosted_ready():
++            first = None
+         # An allowed oversized load reports no shortfall, so it keeps bf16.
+-        if not faster and _shortfall(None) is None:
++        if not first and _shortfall(None) is None:
+             return False
+-        if not faster or _shortfall(TQ_INT8) is not None:
++        if not first or _shortfall(TQ_INT8) is not None:
+             memory = settled_snapshot_device_memory(
+                 target
+             )  # the last load's memory may still be coming back
+-            if not faster and _shortfall(None) is None:
++            if not first and _shortfall(None) is None:
+                 return False
+             if _shortfall(TQ_INT8) is not None:
+                 return False
+         logger.info(
+             "video.transformer_quant: auto takes the hosted int8 DiT for %s: %s",
+             getattr(fam, "name", None),
+-            "measured faster than bf16 on this chip"
+-            if faster
+-            else "the bf16 DiT does not fit this unified-memory device",
++            first or "the bf16 DiT does not fit this unified-memory device",
+         )
+         return True
+     except Exception as exc:  # noqa: BLE001 -- unanswerable: the bf16 load and its guard, as before
+@@ -14567,6 +14571,13 @@ class VideoBackend:
+ 
+         # Unified memory has no offload: oversize is an OS kill; refuse after eviction, before weights load.
+         raise_on_unified_memory_shortfall(plan, family = getattr(fam, "name", None), logger = logger)
++        make_room_for_load(
++            plan,
++            target,
++            (repo_id, base),
++            logger,
++            check = lambda: self._raise_if_video_load_superseded(_load_token),
++        )
+ 
+         # A first start compiles its INT8 check kernels beside the encoder start and the file reads below.
+         if (
+@@ -16801,12 +16812,14 @@ class VideoBackend:
+         device_memory: Optional[DeviceMemory] = None,
+         pipe: Any = None,
+         te_in_memory: bool = False,
++        check_before_load: Optional[Callable[[], None]] = None,
+     ) -> bool:
+         """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device.
+ 
+         True when the whole set does not fit but everything except the conditioner does, so the conditioner has to
+         be read from its file for each prompt; False keeps the normal placement. ``te_in_memory``: it is already
+-        loaded, so that way out is gone."""
++        loaded, so that way out is gone. ``check_before_load``: no weights are read yet; raises once the load is
++        stopped."""
+         components = getattr(fam, "bf16_components_gb", None)
+         if not components:
+             return False
+@@ -16863,6 +16876,8 @@ class VideoBackend:
+             # The least this load can hold, so also the number a refusal names.
+             plan = _plan(transformer_gb + H3_TE_FILE_STREAM_GB + min(vae_gb, H3_VAE_BUILT_GB))
+         raise_on_unified_memory_shortfall(plan, family = family, logger = logger)
++        if check_before_load is not None:
++            make_room_for_load(plan, target, (fam.base_repo,), logger, check = check_before_load)
+         return bool(from_file)
+ 
+     def _load_h3_modular_pipeline(
+@@ -17057,6 +17072,7 @@ class VideoBackend:
+             te_scheme = te_scheme,
+             device_memory = preseed_memory,
+             pipe = pipe,
++            check_before_load = lambda: self._raise_if_video_load_superseded(_load_token),
+         )
+         if comfy_scan is not None:
+             from .video_minimax_h3_comfy import load_h3_comfy_transformer
+diff --git a/studio/backend/core/inference/windows_free_pages.py b/studio/backend/core/inference/windows_free_pages.py
+new file mode 100644
+index 00000000000..cd57fc5fdf3
+--- /dev/null
++++ b/studio/backend/core/inference/windows_free_pages.py
+@@ -0,0 +1,354 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Free pages for a model on a Windows PC whose Radeon shares the PC's memory (Strix Halo).
++
++Windows keeps file pages in RAM after a download until something else needs them. A load that starts then gets its card
++memory out of that cache, and the card runs slower on it for as long as the model is loaded: Krea-2 took 57 to 62 s per
++picture instead of 31 to 35 s with less than 0.1 GB free, and the usual time with 50 GB free. A card test shows the same
++without Studio (int8-size matmul 20 to 50 ms instead of 10). Memory another program gave back is fast again.
++
++So a load first makes sure that enough pages are really free: it drops model files the load does not read from the file
++cache (Windows does that when a file is opened unbuffered: 0.07 s per GB, no rights needed, nothing on disk changes), and
++takes and gives back the rest (0.3 s per GB, cached pages only)."""
++
++from __future__ import annotations
++
++import os
++import stat
++import sys
++import threading
++import time
++from typing import Any, Callable, Iterable, Optional
++
++FREE_PAGES_ENV = "UNSLOTH_DIFFUSION_WINDOWS_FREE_PAGES"
++_COUNTER = r"\Memory\Free & Zero Page List Bytes"
++_MIB = 1024 * 1024
++_MIN_FILE_BYTES = 64 * _MIB
++# Left for everything else on the PC: pages are only taken from the file cache, never from other programs.
++_RESERVE_MIB = 8 * 1024
++# A load also reads its files and compiles: Krea-2 used 32 GB of free pages for 18 GB on the card.
++_LOAD_FACTOR = 1.25
++_BLOCK_BYTES = 256 * _MIB
++_THREADS = 8
++# One load at a time: two would each take what is available.
++_ROOM_LOCK = threading.Lock()
++
++
++def enabled() -> bool:
++    raw = (os.environ.get(FREE_PAGES_ENV) or "1").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def free_pages_mib() -> Optional[int]:
++    """MiB on Windows' free and zeroed page lists (the "available" number also counts the file cache), None if unread."""
++    try:
++        import ctypes
++        from ctypes import wintypes
++
++        class Value(ctypes.Structure):
++            _fields_ = [("status", wintypes.DWORD), ("large", ctypes.c_longlong)]
++
++        pdh = ctypes.WinDLL("pdh")
++        query, counter = ctypes.c_void_p(), ctypes.c_void_p()
++        if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)):
++            return None
++        try:
++            if pdh.PdhAddEnglishCounterW(query, _COUNTER, None, ctypes.byref(counter)):
++                return None
++            value = Value()
++            if pdh.PdhCollectQueryData(query) or pdh.PdhGetFormattedCounterValue(
++                counter, 0x400, None, ctypes.byref(value)
++            ):
++                return None
++            return int(value.large) // _MIB if value.status in (0, 1) else None
++        finally:
++            pdh.PdhCloseQuery(query)
++    except Exception:  # noqa: BLE001 - no reading: the load goes on as before
++        return None
++
++
++def _memory_status_mib() -> tuple[int, int]:
++    """(available RAM, available commit) in MiB."""
++    import ctypes
++    from ctypes import wintypes
++
++    class Status(ctypes.Structure):
++        _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
++            (name, ctypes.c_ulonglong)
++            for name in (
++                "total",
++                "avail",
++                "page_total",
++                "page_avail",
++                "v_total",
++                "v_avail",
++                "v_ext",
++            )
++        ]
++
++    status = Status()
++    status.length = ctypes.sizeof(Status)
++    if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
++        raise OSError("GlobalMemoryStatusEx failed")
++    return int(status.avail) // _MIB, int(status.page_avail) // _MIB
++
++
++def drop_from_file_cache(path: str) -> bool:
++    """Opens ``path`` unbuffered and closes it: Windows then takes its pages out of the file cache. A file some program
++    has mapped keeps them."""
++    import ctypes
++    from ctypes import wintypes
++
++    k32 = ctypes.WinDLL("kernel32")
++    k32.CreateFileW.restype = ctypes.c_void_p
++    k32.CreateFileW.argtypes = [
++        wintypes.LPCWSTR,
++        wintypes.DWORD,
++        wintypes.DWORD,
++        ctypes.c_void_p,
++        wintypes.DWORD,
++        wintypes.DWORD,
++        ctypes.c_void_p,
++    ]
++    k32.CloseHandle.argtypes = [ctypes.c_void_p]
++    # GENERIC_READ, share read / write / delete, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING
++    handle = k32.CreateFileW(path, 0x80000000, 7, None, 3, 0x20000000, None)
++    if handle in (None, ctypes.c_void_p(-1).value):
++        return False
++    k32.CloseHandle(handle)
++    return True
++
++
++def _take_and_give_back(mib: int, stopped: Callable[[], bool] = lambda: False) -> int:
++    """Touches one byte per page of ``mib`` MiB and frees it; MiB taken. Free pages go first, then the file cache.
++    ``stopped`` is asked four times a second and ends it after the blocks being touched, as does another program that
++    needs the reserve meanwhile."""
++    import ctypes
++    from ctypes import wintypes
++
++    import numpy as np
++
++    k32 = ctypes.WinDLL("kernel32")
++    k32.VirtualAlloc.restype = ctypes.c_void_p
++    k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
++    k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
++    blocks: list[int] = []
++    touched: list[int] = []
++    running: list[threading.Thread] = []
++    stop = threading.Event()
++
++    def touch(part: list[int]) -> None:
++        for address in part:
++            if stop.is_set():
++                return
++            view = (ctypes.c_ubyte * _BLOCK_BYTES).from_address(address)
++            np.frombuffer(view, np.uint8)[::4096] = 1
++            touched.append(address)
++
++    try:
++        for _ in range(mib * _MIB // _BLOCK_BYTES):
++            address = k32.VirtualAlloc(
++                None, _BLOCK_BYTES, 0x3000, 4
++            )  # commit + reserve, read-write
++            if not address:
++                break
++            blocks.append(address)
++        for i in range(_THREADS):
++            thread = threading.Thread(target = touch, args = (blocks[i::_THREADS],), daemon = True)
++            thread.start()
++            running.append(thread)
++        for thread in running:
++            while thread.is_alive():
++                thread.join(0.25)
++                if not stop.is_set() and (
++                    stopped() or min(_memory_status_mib()) < _RESERVE_MIB // 2
++                ):
++                    stop.set()
++    finally:
++        # A thread still touching a freed block would crash Studio.
++        stop.set()
++        for thread in running:
++            thread.join()
++        for address in blocks:
++            k32.VirtualFree(address, 0, 0x8000)
++    return len(touched) * _BLOCK_BYTES // _MIB
++
++
++def _repo_folder(repo: Any) -> str:
++    """The Hub cache folder of a repo id, or of a path inside that cache."""
++    name = str(repo).replace("\\", "/").lower()
++    inside = [part for part in name.split("/") if part.startswith("models--")]
++    return inside[0] if inside else "models--" + name.replace("/", "--")
++
++
++def models_in_use() -> list[str]:
++    """Repo ids and files of the models Studio holds or loads now: each llama-server, the Transformers chat model, the
++    native image engine and the image and video pipelines (a load names its mirror and hosted files here). Reads loaded
++    modules only, starts nothing."""
++    found: list[Any] = []
++
++    def ask(module: str, read: Callable[[Any], Iterable[Any]]) -> None:
++        loaded = sys.modules.get("core.inference." + module)
++        if loaded is None:
++            return
++        try:
++            found.extend(read(loaded))
++        except Exception:  # noqa: BLE001 - Windows keeps the pages of a mapped file anyway
++            pass
++
++    def pipeline(attr: str) -> Callable[[Any], Iterable[Any]]:
++        def read(module: Any) -> Iterable[Any]:
++            backend = getattr(module, attr)
++            state = getattr(backend, "_state", None)
++            return (
++                getattr(state, "repo_id", None),
++                getattr(state, "base_repo", None),
++                *getattr(backend, "loading_repo_ids", tuple)(),
++                *getattr(backend, "loaded_repo_ids", tuple)(),
++            )
++
++        return read
++
++    ask("llama_cpp", lambda m: [b.gguf_path for b in m._serving_backends_snapshot() if b.is_active])
++    ask("orchestrator", lambda m: [getattr(m._inference_backend, "active_model_name", None)])
++    ask("model_slots", lambda m: [slot.orchestrator.active_model_name for slot in m.resident()])
++    ask("sd_cpp_backend", pipeline("_sd_cpp_backend"))
++    ask("diffusion", pipeline("_diffusion_backend"))
++    ask("video", pipeline("_backend"))
++    return [str(name) for name in found if name]
++
++
++def cached_model_files(keep_repos: Iterable[Any]) -> list[str]:
++    """Large files of the models in the Hub cache, without the repos this load reads, largest first."""
++    from utils.hf_cache_settings import active_hf_hub_cache
++
++    keep = {_repo_folder(repo) for repo in keep_repos if repo}
++    found: list[tuple[int, str]] = []
++    try:
++        folders = [entry for entry in os.scandir(active_hf_hub_cache()) if entry.is_dir()]
++    except OSError:
++        return []
++    for folder in folders:
++        name = folder.name.lower()
++        # a companion repo (Krea-2-Turbo-FP8 beside Krea-2-Turbo) belongs to the same load
++        if not name.startswith("models--") or any(name.startswith(repo) for repo in keep):
++            continue
++        # Without the right to make symlinks (the Windows default) the files are in snapshots, not in blobs.
++        for part in ("blobs", "snapshots"):
++            for root, _dirs, names in os.walk(os.path.join(folder.path, part)):
++                for file in names:
++                    path = os.path.join(root, file)
++                    try:
++                        info = os.lstat(path)
++                    except OSError:
++                        continue
++                    if (
++                        stat.S_ISREG(info.st_mode)
++                        and info.st_size >= _MIN_FILE_BYTES
++                        and not file.endswith(".incomplete")
++                    ):
++                        found.append((info.st_size, path))
++    return [path for _size, path in sorted(found, reverse = True)]
++
++
++def make_room(
++    need_mib: Optional[int],
++    keep_repos: Iterable[Any],
++    logger: Any = None,
++    stopped: Callable[[], bool] = lambda: False,
++) -> Optional[dict]:
++    """Frees pages until ``need_mib`` (times ``_LOAD_FACTOR``) are really free or ``stopped()``; what was done, or None
++    for nothing. Files of a model in use stay cached. Never raises."""
++    if sys.platform != "win32" or not enabled() or not need_mib or int(need_mib) <= 0:
++        return None
++    while not _ROOM_LOCK.acquire(timeout = 0.25):
++        if stopped():
++            return None
++    try:
++        before = free_pages_mib()
++        if before is None:
++            return None
++        needed = int(int(need_mib) * _LOAD_FACTOR)
++        want = min(needed, min(_memory_status_mib()) - _RESERVE_MIB)
++        if before >= want:
++            return None
++        started = time.perf_counter()
++        free, dropped, taken = before, 0, 0
++        for path in cached_model_files((*keep_repos, *models_in_use())):
++            if stopped():
++                break
++            if drop_from_file_cache(path):
++                dropped += 1
++            reading = free_pages_mib()
++            free = free if reading is None else reading
++            if free >= want:
++                break
++        if free < want and not stopped():
++            # Read again: other programs may have grown while the files were dropped.
++            want = min(want, min(_memory_status_mib()) - _RESERVE_MIB)
++            if free < want:
++                taken = _take_and_give_back(want, stopped)
++                reading = free_pages_mib()
++                free = free if reading is None else reading
++        done = {
++            "want_mib": want,
++            "free_before_mib": before,
++            "free_after_mib": free,
++            "dropped_files": dropped,
++            "taken_mib": taken,
++            "seconds": round(time.perf_counter() - started, 2),
++        }
++        if logger is not None:
++            logger.info(
++                "diffusion.free_pages: %d MiB of RAM were really free and this load wants %d: opened %d cached model "
++                "file(s) to drop them from the file cache, took and gave back %d MiB, %d MiB free now (%.2f s)",
++                before,
++                want,
++                dropped,
++                taken,
++                free,
++                done["seconds"],
++            )
++        return done
++    except Exception as exc:  # noqa: BLE001 - a slower card at worst
++        if logger is not None:
++            logger.debug("diffusion.free_pages: skipped (%r)", exc)
++        return None
++    finally:
++        _ROOM_LOCK.release()
++
++
++def make_room_for_load(
++    need_mib: Any,
++    target: Any,
++    keep_repos: Iterable[Any],
++    logger: Any = None,
++    check: Optional[Callable[[], None]] = None,
++) -> Optional[dict]:
++    """``make_room`` on a Radeon that shares the PC's memory. ``need_mib``: MiB on the card, or the memory plan;
++    ``target``: a device or a load's device target. ``check`` raises once the load is stopped: the step then ends early
++    and the error goes to the caller."""
++    if sys.platform != "win32" or not enabled():
++        return None
++
++    def stopped() -> bool:
++        try:
++            if check is not None:
++                check()
++        except Exception:  # noqa: BLE001 - raised again below, after the memory is given back
++            return True
++        return False
++
++    done = None
++    try:
++        from .host_pinning import rocm_is_integrated
++        if rocm_is_integrated(getattr(target, "torch_device", target)):
++            if not isinstance(need_mib, (int, float)):
++                need_mib = (getattr(need_mib, "estimates", None) or {}).get("resident_required_mib")
++            done = make_room(need_mib, tuple(keep_repos), logger, stopped)
++    except Exception:  # noqa: BLE001 - a slower card at worst
++        pass
++    if done is not None and check is not None:
++        check()
++    return done
+diff --git a/studio/backend/tests/test_video_hosted_int8_fit.py b/studio/backend/tests/test_video_hosted_int8_fit.py
+index 43f0481db78..37574c06e55 100644
+--- a/studio/backend/tests/test_video_hosted_int8_fit.py
++++ b/studio/backend/tests/test_video_hosted_int8_fit.py
+@@ -754,10 +754,20 @@ def test_int8_first_yields_to_load_anyway_the_kill_switch_and_other_chips(monkey
+     assert _planned_quant(monkeypatch) is None
+ 
+ 
+-@pytest.mark.parametrize("platform", ["win32", "darwin"])
+-def test_int8_first_is_linux_only(monkeypatch, platform):
++def test_int8_first_on_windows_too_where_a_bf16_clip_ends_the_server(monkeypatch):
++    """A 128 GB PC: the bf16 weights pass the check, then the first denoise step needs more than Windows gives the card."""
+     _unified_host(monkeypatch, free_gib = 118, total_gib = 120, int8_first = True)
+-    monkeypatch.setattr(sys, "platform", platform)
++    monkeypatch.setattr(sys, "platform", "win32")
++    assert _planned_quant(monkeypatch) == "int8"
++    why = V._video_unified_int8_first(_fam(), V.resolve_diffusion_device_target())
++    assert "more memory than Windows gives this chip" in why
++    # an explicit 16-bit pick stays one
++    assert _planned_quant(monkeypatch, "none") == "none"
++
++
++def test_int8_first_is_for_linux_and_windows_only(monkeypatch):
++    _unified_host(monkeypatch, free_gib = 118, total_gib = 120, int8_first = True)
++    monkeypatch.setattr(sys, "platform", "darwin")
+     assert _planned_quant(monkeypatch) is None
+ 
+ 
+diff --git a/studio/backend/tests/test_windows_free_pages.py b/studio/backend/tests/test_windows_free_pages.py
+new file mode 100644
+index 00000000000..c3cf94a6546
+--- /dev/null
++++ b/studio/backend/tests/test_windows_free_pages.py
+@@ -0,0 +1,308 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A load on a Windows PC whose Radeon shares the RAM frees file cache pages first, and only then and only as needed."""
++
++from __future__ import annotations
++
++import inspect
++import os
++import sys
++import threading
++import time
++import types
++
++import pytest
++
++from core.inference import windows_free_pages as W
++
++
++@pytest.fixture
++def pc(monkeypatch, tmp_path):
++    """A faked PC: free pages rise when a cached file is dropped or memory is taken and given back."""
++    state = types.SimpleNamespace(free = 100, available = 100_000, commit = 120_000, dropped = [], taken = [])
++    monkeypatch.setattr(W.sys, "platform", "win32")
++    monkeypatch.delenv(W.FREE_PAGES_ENV, raising = False)
++    monkeypatch.setattr(W, "free_pages_mib", lambda: state.free)
++    monkeypatch.setattr(W, "_memory_status_mib", lambda: (state.available, state.commit))
++    monkeypatch.setattr(W, "_MIN_FILE_BYTES", 10)
++
++    def drop(path):
++        state.dropped.append(os.path.basename(path))
++        state.free += 10_000
++        return True
++
++    def take(mib, stopped = lambda: False):
++        state.taken.append(mib)
++        state.free = max(state.free, mib)
++        return mib
++
++    monkeypatch.setattr(W, "drop_from_file_cache", drop)
++    monkeypatch.setattr(W, "_take_and_give_back", take)
++    import utils.hf_cache_settings as H
++
++    monkeypatch.setattr(H, "active_hf_hub_cache", lambda: str(tmp_path))
++
++    def add(
++        repo,
++        name,
++        size = 20,
++    ):
++        blobs = tmp_path / ("models--" + repo.replace("/", "--")) / "blobs"
++        blobs.mkdir(parents = True, exist_ok = True)
++        (blobs / name).write_bytes(b"x" * size)
++
++    state.add = add
++    return state
++
++
++def test_enough_free_pages_change_nothing(pc):
++    pc.free = 30_000
++    pc.add("other/model", "a")
++    assert W.make_room(20_000, ("my/model",)) is None
++    assert not pc.dropped and not pc.taken
++
++
++def test_files_of_other_models_go_first_and_only_as_many_as_needed(pc):
++    pc.add("other/model", "big", 40)
++    pc.add("other/model", "small", 30)
++    pc.add("third/model", "smaller", 20)
++    pc.add("my/model", "mine", 50)
++    pc.add("my/model-FP8", "mine_too", 50)
++    pc.add("other/model", "tiny", 5)
++    pc.add("other/model", "half.incomplete", 60)
++    done = W.make_room(12_000, ("My/Model",))
++    assert pc.dropped == ["big", "small"] and not pc.taken
++    assert done["free_after_mib"] >= done["want_mib"] == 15_000
++
++
++def test_the_rest_is_taken_from_the_file_cache_and_given_back(pc):
++    pc.add("other/model", "a")
++    done = W.make_room(40_000, ())
++    assert pc.dropped == ["a"] and pc.taken == [50_000] == [done["want_mib"]]
++
++
++@pytest.mark.parametrize("field", ["available", "commit"])
++def test_other_programs_keep_their_memory(pc, field):
++    """Never more than what is available, less the reserve: beyond that Windows would page other programs out."""
++    setattr(pc, field, 20_000)
++    W.make_room(40_000, ())
++    assert pc.taken == [20_000 - W._RESERVE_MIB]
++    pc.taken.clear()
++    pc.free = 100
++    setattr(pc, field, W._RESERVE_MIB)
++    assert W.make_room(40_000, ()) is None and not pc.taken
++
++
++@pytest.mark.parametrize("why", ["linux", "switch", "no reading", "no need", "error"])
++def test_nothing_happens(pc, monkeypatch, why):
++    need = 40_000
++    if why == "linux":
++        monkeypatch.setattr(W.sys, "platform", "linux")
++    elif why == "switch":
++        monkeypatch.setenv(W.FREE_PAGES_ENV, "0")
++    elif why == "no reading":
++        monkeypatch.setattr(W, "free_pages_mib", lambda: None)
++    elif why == "no need":
++        need = None
++    else:
++        monkeypatch.setattr(W, "_memory_status_mib", lambda: 1 / 0)
++    assert W.make_room(need, ()) is None and not pc.taken
++
++
++def test_only_a_radeon_that_shares_the_ram(pc, monkeypatch):
++    from core.inference import host_pinning
++
++    plan = types.SimpleNamespace(estimates = {"resident_required_mib": 8_000})
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: False)
++    assert W.make_room_for_load(plan, "cuda:0", ()) is None
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++    assert W.make_room_for_load(plan, "cuda:0", ())["want_mib"] == 10_000
++    pc.free = 100
++    assert W.make_room_for_load(16_000.0, "cuda:0", ())["want_mib"] == 20_000
++    assert W.make_room_for_load(types.SimpleNamespace(), "cuda:0", ()) is None
++
++
++def test_files_of_a_model_in_use_stay_cached(pc, monkeypatch):
++    """The chat server, a second slot, the Transformers chat model and the other image and video engines."""
++    ns = types.SimpleNamespace
++    llama = ns(is_active = True, gguf_path = "C:\\hub\\models--Chat--GGUF\\snapshots\\1\\m-Q4.gguf")
++    idle = ns(is_active = False, gguf_path = "C:\\hub\\models--Old--GGUF\\snapshots\\1\\m.gguf")
++    engines = {
++        "llama_cpp": ns(_serving_backends_snapshot = lambda: [llama, idle]),
++        "orchestrator": ns(_inference_backend = ns(active_model_name = "chat/transformers")),
++        "model_slots": ns(resident = lambda: [ns(orchestrator = ns(active_model_name = "chat/second"))]),
++        "sd_cpp_backend": ns(
++            _sd_cpp_backend = ns(
++                _state = ns(repo_id = "sd/dit", base_repo = None), loaded_repo_ids = lambda: ("sd/vae",)
++            )
++        ),
++        "diffusion": ns(
++            _diffusion_backend = ns(_state = ns(repo_id = "image/dit", base_repo = "image/base"))
++        ),
++        "video": ns(_backend = ns(_state = None, loaded_repo_ids = lambda: 1 / 0)),
++    }
++    for name, module in engines.items():
++        monkeypatch.setitem(sys.modules, "core.inference." + name, module)
++    held = [
++        "Chat/GGUF",
++        "chat/transformers",
++        "chat/second",
++        "sd/dit",
++        "sd/vae",
++        "image/dit",
++        "image/base",
++    ]
++    for index, repo in enumerate(held):
++        pc.add(repo, f"held{index}", 40)
++    pc.add("old/gguf", "idle", 30)
++    pc.add("other/model", "other", 20)
++    W.make_room(40_000, ("my/model",))
++    assert pc.dropped == ["idle", "other"]
++    monkeypatch.setitem(
++        sys.modules, "core.inference.video", ns()
++    )  # an engine that cannot be read hides no other
++    assert len(W.models_in_use()) == len(held)
++
++
++def test_the_loads_own_mirror_and_hosted_files_stay_cached(pc, monkeypatch):
++    """MiniMax-H3 is asked for by its upstream name and read from the mirror and the hosted INT8 repo."""
++    from core.inference import video
++
++    backend = video.VideoBackend()
++    backend._loading = types.SimpleNamespace(
++        repo_id = "MiniMaxAI/MiniMax-H3",
++        base_repo = "MiniMaxAI/MiniMax-H3",
++        asset_repos = ("hosted/encoder",),
++        error = None,
++    )
++    monkeypatch.setattr(video, "_backend", backend)
++    pc.add("unsloth/MiniMax-H3", "mirror", 40)
++    pc.add("hosted/encoder", "encoder", 30)
++    pc.add("other/model", "other", 20)
++    W.make_room(40_000, ("MiniMaxAI/MiniMax-H3",))
++    assert pc.dropped == ["other"]
++
++
++def test_files_of_a_cache_without_symlinks_are_found(pc, tmp_path):
++    pc.add("other/model", "blob", 40)
++    snapshot = tmp_path / "models--other--model" / "snapshots" / "1" / "transformer"
++    snapshot.mkdir(parents = True)
++    (snapshot / "copied").write_bytes(b"x" * 30)
++    (snapshot / "linked").symlink_to(tmp_path / "models--other--model" / "blobs" / "blob")
++    W.make_room(40_000, ())
++    assert pc.dropped == ["blob", "copied"]
++
++
++def test_what_other_programs_took_meanwhile_is_left_to_them(pc, monkeypatch):
++    pc.add("other/model", "a")
++    readings = iter([(100_000, 100_000), (30_000, 100_000)])
++    monkeypatch.setattr(W, "_memory_status_mib", lambda: next(readings))
++    W.make_room(40_000, ())
++    assert pc.taken == [30_000 - W._RESERVE_MIB]
++
++
++def test_a_second_load_waits_for_the_first_and_can_be_stopped(pc):
++    asked = []
++    with W._ROOM_LOCK:
++        assert W.make_room(40_000, (), None, lambda: asked.append(1) or len(asked) > 1) is None
++    assert len(asked) == 2 and not pc.taken
++    assert W.make_room(40_000, ())["taken_mib"] == 50_000 and not W._ROOM_LOCK.locked()
++
++
++@pytest.fixture
++def ram(monkeypatch):
++    """VirtualAlloc and VirtualFree over ctypes buffers."""
++    import ctypes
++
++    state = types.SimpleNamespace(held = {}, freed = [], alive = [], threads = [], refuse_after = None)
++
++    def alloc(_address, size, _kind, _protect):
++        buffer = (ctypes.c_ubyte * size)()
++        state.held[ctypes.addressof(buffer)] = buffer
++        return ctypes.addressof(buffer)
++
++    def free(address, _size, _kind):
++        state.alive.append(any(t.is_alive() for t in state.threads))
++        state.freed.append(state.held.pop(address))
++
++    real = threading.Thread
++
++    def refuse():
++        raise RuntimeError("can't start new thread")
++
++    def thread(target, args, daemon):
++        late = real(target = lambda: (time.sleep(0.2), target(*args)), daemon = daemon)
++        if len(state.threads) == state.refuse_after:
++            late.start = refuse
++        else:
++            state.threads.append(late)
++        return late
++
++    kernel32 = types.SimpleNamespace(VirtualAlloc = alloc, VirtualFree = free)
++    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: kernel32, raising = False)
++    monkeypatch.setattr(W, "_BLOCK_BYTES", 1 << 20)
++    monkeypatch.setattr(W, "_memory_status_mib", lambda: (100_000, 100_000))
++    monkeypatch.setattr(W.threading, "Thread", thread)
++    return state
++
++
++def test_taken_memory_is_given_back(ram):
++    assert W._take_and_give_back(32) == 32
++    assert len(ram.freed) == 32 and not ram.held and not any(ram.alive)
++
++
++def test_memory_is_given_back_only_after_every_thread_ended(ram):
++    """No new thread to be had: the ones already touching the memory finish before it is freed."""
++    ram.refuse_after = 3
++    with pytest.raises(RuntimeError, match = "new thread"):
++        W._take_and_give_back(64)
++    assert len(ram.freed) == 64 and not ram.held and not any(ram.alive)
++
++
++def test_a_stopped_load_ends_the_step(pc, monkeypatch):
++    from core.inference import host_pinning
++
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++    for index in range(4):
++        pc.add("other/model", f"f{index}", 40 - index)
++
++    def check():
++        if len(pc.dropped) >= 2:
++            raise RuntimeError("Diffusion load was cancelled.")
++
++    with pytest.raises(RuntimeError, match = "cancelled"):
++        W.make_room_for_load(60_000, "cuda:0", (), None, check = check)
++    assert pc.dropped == ["f0", "f1"] and not pc.taken
++    pc.free = 90_000
++    assert W.make_room_for_load(60_000, "cuda:0", (), None, check = check) is None
++
++
++def test_every_load_asks_before_it_reads_weights():
++    from core.inference import diffusion, diffusion_minimax_h3_image, video
++
++    source = inspect.getsource(diffusion.DiffusionBackend.load_pipeline)
++    assert source.index("make_room_for_load(") < source.index("start_load_prefetch(")
++    assert "make_room_for_load(" in inspect.getsource(video.VideoBackend.load_pipeline)
++    assert "make_room_for_load(" in inspect.getsource(
++        video.VideoBackend._raise_on_modular_unified_shortfall
++    )
++    h3 = inspect.getsource(diffusion_minimax_h3_image.load_minimax_h3_image_pipeline)
++    assert h3.index("make_room_for_load(") < h3.index("load_h3_image_text_encoder(")
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason = "Windows")
++def test_on_windows(tmp_path, monkeypatch):
++    before = W.free_pages_mib()
++    assert before is not None and before >= 0
++    available, commit = W._memory_status_mib()
++    assert 0 < available and 0 < commit
++    path = tmp_path / "weights.bin"
++    data = os.urandom(1 << 20) * 80
++    path.write_bytes(data)
++    assert W.drop_from_file_cache(str(path)) and path.read_bytes() == data
++    assert not W.drop_from_file_cache(str(tmp_path / "missing"))
++    monkeypatch.setattr(W, "_RESERVE_MIB", 0)
++    assert W._take_and_give_back(512) == 512
++    calls = []
++    assert W._take_and_give_back(8192, lambda: calls.append(1) or True) < 8192 and len(calls) == 1
