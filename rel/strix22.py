@@ -4,7 +4,7 @@
 Published llama.cpp package, public model files (sha256 checked), no token. The rest of the GPU pool is held by ballast.py. Rule and limits: run22.py."""
 import concurrent.futures as cf, json, os, re, signal, subprocess, sys, time, urllib.request
 import xe
-W = os.path.abspath(sys.argv[1]); O = W + "/out"; H = os.path.dirname(os.path.abspath(__file__)); os.makedirs(O, exist_ok=True); T = "b13656-mix-852f67f"; REL = "https://github.com/unslothai/llama.cpp/releases/download/%s/" % T; FREE = 31438
+W = os.path.abspath(sys.argv[1]); O = W + "/out"; H = os.path.dirname(os.path.abspath(__file__)); os.makedirs(O, exist_ok=True); T = "b13656-mix-852f67f"; REL = "https://github.com/unslothai/llama.cpp/releases/download/%s/" % T; FREE = 31438; SEEN = 147  # the server sees 147 MiB less than --list-devices (first run)
 def say(*a): l = time.strftime("%H:%M:%S ") + " ".join(map(str, a)); print(l, flush=True); open(O + "/REPORT.txt", "a").write(l + "\n")
 s = json.load(urllib.request.urlopen(REL + "llama-prebuilt-sha256.json", timeout=120))["artifacts"]; n = "app-%s-linux-x64-rocm-gfx1151.tar.gz" % T; M = json.load(open(H + "/model_sha.json")); jobs = [(REL + n, W + "/dl/" + n, s[n]["sha256"])]
 for k, (sha, _size) in M.items():
@@ -21,8 +21,7 @@ def hold(target):
         if "READY" in open(lf).read() or p.poll() is not None: break
         time.sleep(1)
     say(open(lf).read().strip().replace("\n", " | ")[-300:]); return p
-say("pool before (total, free)", dev(), "RAM", open("/proc/meminfo").read().split("\n")[2]); p = hold(FREE); f = dev()[1]
-if abs(f - FREE) > 24: p.send_signal(signal.SIGTERM); p.wait(); time.sleep(3); p = hold(FREE + FREE - f)
+say("pool before (total, free)", dev(), "RAM", open("/proc/meminfo").read().split("\n")[2]); p = hold(FREE + SEEN)
 say("pool held (total, free)", dev()); env = dict(E, LEAN_OUT=O + "/run"); env.pop("LD_LIBRARY_PATH")
-r = subprocess.run([sys.executable, "-u", H + "/run22.py", "run", "strix", B, W + "/m", "3"], env=env, stdout=open(O + "/run22.txt", "w"), stderr=subprocess.STDOUT); say("ballast alive to the end:", p.poll() is None); p.send_signal(signal.SIGTERM); p.wait()
+r = subprocess.run([sys.executable, "-u", H + "/run22.py", "run", "strix", B, W + "/m", "4"], env=env, stdout=open(O + "/run22.txt", "w"), stderr=subprocess.STDOUT); say("ballast alive to the end:", p.poll() is None); p.send_signal(signal.SIGTERM); p.wait()
 o = subprocess.run([sys.executable, H + "/run22.py", "judge", "strix", O + "/run"], capture_output=True, text=True); say(o.stdout + o.stderr[-800:]); say("DONE" if "VERDICT" in o.stdout and r.returncode == 0 else "INCOMPLETE rc %s" % r.returncode)

@@ -3,9 +3,9 @@
 """run22.py run CELL BIN MODELS ROUNDS | judge CELL DIR : Qwen4 at the edge where the file just fits, on cards without the expert cache: is Studio's plan with the MTP drafter or main's longer plan without it faster?
 Launch lines and environment word for word from Studio's planner (plans22.json), published llama.cpp b13656-mix-852f67f, the card held to the free memory of the plan.
 vk9060  RX 9060 XT 16 GB, Vulkan, UD-IQ2_M, 15,600 MiB free:  M = main, 181,248 tokens, 4 slots, no drafter;  O = v0.1.941 and the fix, 116,736, 2 slots, MTP;  N = the plan both versions make at 15,550 MiB: 164,608, 2 slots, MTP, 8-bit K/V (for information)
-strix   Radeon 8060S, ROCm, UD-Q3_K_XL, 31,438 MiB free:  M = 244,736 tokens, 4 slots, no drafter;  O = 208,384, 4 slots, MTP
-ink20   Radeon held to 18,300 MiB (a 20 GB card in use), ROCm, Inkling-2-Mini UD-Q4_K_XL with its DSpark drafter on disk:  M = main, 14,336 tokens, 1 slot, no drafter, whole model on the card;  O = v0.1.941, 185,600, 2 slots, DSpark, experts in RAM with the expert cache. No 32K prompts (M holds 14K). It only tells which plan is faster, nothing changes by it.
-M2 = M again (noise). Arms in turns, order rotates. Each start: 5 replies to new questions, a chat over an 8K text (first reply and a second turn), 2 other 8K prompts, 2 x 32K. Studio's sampling for Qwen4 (temperature 1.0, top_p 0.95, top_k 20). The same questions for all arms of a round, others in every round.
+strix   Radeon 8060S, ROCm, UD-Q3_K_XL, 31,438 MiB free:  M = 244,736 tokens, 4 slots, no drafter;  O = 208,384, 4 slots, MTP;  N = 244,736, 4 slots, MTP (no plan of Studio: does everything fit together?)
+ink20   Radeon held to 18,500 MiB (a 20 GB card in use), ROCm, Inkling-2-Mini UD-Q4_K_XL with its DSpark drafter on disk:  M = main, 36,352 tokens, 2 slots, no drafter, whole model on the card;  O = v0.1.941, 187,648, 2 slots, DSpark, experts in RAM with the expert cache. Also 6 short prompts, 3 second turns, 2 x 4K with a reply, and in O two chats that read 40K tokens each at once. It tells main which plan is faster; row 664 (ab527173c84b24fc5) judges it by its own limits: writing >= 0.64, 4K and 8K prompts >= 0.50, lowest free >= 256 MiB.
+M2 = M again (noise). Arms in turns, order rotates. Each start: 5 replies to new questions, a chat over an 8K text (first reply and a second turn), 4 other 8K prompts, 2 x 32K (8,150 and 32,700 tokens of text; the first Strix run had 5,400 to 7,800 and 24,000 to 26,000, so its cost per prompt weighed more). Studio's sampling for Qwen4 (temperature 1.0, top_p 0.95, top_k 20). The same questions for all arms of a round, others in every round.
 RULE, written before the first run (o2 r21, 2026-12-24 04:50 PST, from main):
   O comes back on a backend only if it writes at least 5% faster than M (geometric mean over all paired replies, new text and chat after 8K) and neither 8K nor 32K prompts are more than 5% slower. Otherwise main stays as it is.
   VOID: M2 / M off by more than 3% in writing or on a prompt size; context, slots or drafter of a server are not the plan's; free memory at the start more than 32 MiB off the plan; an arm not run in a round.
@@ -14,9 +14,12 @@ import glob, json, os, re, statistics as st, subprocess, sys, threading, time, u
 H = os.path.dirname(os.path.abspath(__file__)); PORT = int(os.environ.get("RPORT", "18122")); OUT = os.environ.get("LEAN_OUT", "out/run"); A = json.load(open(H + "/plans22.json"))
 WR = ["Explain how a jet engine works.", "Write a story about a lighthouse keeper who finds a letter.", "Compare merge sort, quick sort and heap sort.", "Describe the water cycle for a school book.", "Plan a three day trip to Lisbon with a small budget.", "Write a Python class for a bounded queue with tests.", "How does a refrigerator move heat? Go into detail.", "Write a cover letter for a museum guide.", "Explain the causes of the First World War.", "What changes when bread dough rests over night?",
       "Design a REST interface for a library, with examples.", "Explain inflation to a teenager.", "Write a dialogue between two chess players after a draw.", "How do vaccines train the immune system?", "Give a training plan for a first ten kilometre run.", "Explain how a compiler turns source text into machine code.", "Write a scene in a night train.", "How is paper made, from tree to sheet?", "Compare three ways to store energy from solar panels.", "Explain the rules of cricket to a football fan."]
-Q8 = ["What are the main points of this text?", "Which claims in this text would you check first, and why?", "Write a short review of this text."]; T2 = ["Now write the same as a letter to a friend.", "Continue with an example from daily life.", "Which question does this leave open? Discuss it."]
+Q8 = ["What are the main points of this text?", "Which claims in this text would you check first, and why?", "Write a short review of this text."]; SH = ["Rewrite this sentence in a friendly tone: the parcel is late and the customer is waiting for an answer.", "What is the difference between a lease and a loan when you buy a car? Answer with one example.", "Give me five names for a small bakery near a river and say why each one fits.", "Translate into German: we would like to move the meeting from Tuesday to Thursday at ten.", "My plant has yellow leaves and wet soil. What should I check first, and what should I not do?", "Write a SQL query that returns the three newest orders of every customer from a table called orders."]
+T2 = ["Now write the same as a letter to a friend.", "Continue with an example from daily life.", "Which question does this leave open? Discuss it."]
 INK = len(sys.argv) > 2 and sys.argv[2] == "ink20"; SAMP = json.load(open(H + "/samp_ink.json"))
 def log(*a): print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+def post(p, b):
+    q = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, p), data=json.dumps(b).encode(), headers={"Content-Type": "application/json"}); return json.load(urllib.request.urlopen(q, timeout=300))
 def used():
     v = g = 0
     for d in glob.glob(os.environ.get("CARDS", "/sys/class/drm/card*/device")):
@@ -53,13 +56,23 @@ def session(cell, BIN, MD, arm, r):
                     if json.load(urllib.request.urlopen("http://127.0.0.1:%d/health" % PORT, timeout=2))["status"] == "ok": break
                 except Exception: time.sleep(0.5)
             else: raise RuntimeError("no start")
+            TK = post("/tokenize", {"content": L * 2})["tokens"]
+            def cut(n, off): # exactly n tokens of the text from token off on
+                return post("/detokenize", {"tokens": TK[off:off + n]})["content"]
             def cell_(kind, nm, *a, **k): v = ask(*a, **k); v.update(kind=kind, cell=nm); X["req"].append(v); return v
             ask(U("Warm up. " + L[-12000:]), 48, 1); ask(U("Say hello."), 48, 1)
+            if cell == "ink20":
+                for i in range(6): cell_("short", "s%d" % i, U("Note %d%d. " % (r, i) + SH[i]), 1, 300 + r)
+                for i in range(3): a = U("Case %d%d. " % (r, i) + SH[i]); v = ask(a, 96, 310 + r); cell_("turn 2", "t%d" % i, a + [{"role": "assistant", "content": v["text"] or "Yes."}] + U("Thanks. " + SH[i + 3]), 64, 320 + r)
+                for i in range(2): v = cell_("4K", "f%d" % i, U("Page %d-%d.\n\n%s\n\nContinue the text." % (r, i, cut(4050, 6000 * i + 1900 * r))), 256, 330 + r); X["req"].append(dict(v, kind="after 4K"))
             for i in range(5): cell_("write", "w%d" % i, U(WR[(5 * (r - 1) + i) % len(WR)]), 384, 100 * r + i)
-            a = U("Text %d.\n\n%s\n\n%s" % (r, L[3000 * r:3000 * r + C8], Q8[r % 3])); v = cell_("chat 8K", "c0", a, 384, 200 + r); X["req"].append(dict(v, kind="8K", cell="p0"))
+            a = U("Text %d.\n\n%s\n\n%s" % (r, cut(8150, 700 * r), Q8[r % 3])); v = cell_("chat 8K", "c0", a, 384, 200 + r); X["req"].append(dict(v, kind="8K", cell="p0"))
             cell_("chat 8K", "c1", a + [{"role": "assistant", "content": (v["text"] or "I read it.")[:1500]}] + U(T2[r % 3]), 384, 210 + r)
-            for i in (1, 2): cell_("8K", "p%d" % i, U("Paper %d-%d.\n\n%s\n\nWhat is it about?" % (r, i, L[40000 * i + 3000 * r:40000 * i + 3000 * r + C8])), 2, 220 + r)
-            for i in range(2 if cell != "ink20" else 0): cell_("32K", "q%d" % i, U("Book %d-%d.\n\n%s\n\nWhat is it about?" % (r, i, (L * 2)[60000 * i + 5000 * r:60000 * i + 5000 * r + 4 * C8])), 2, 230 + r)
+            for i in range(1, 5): cell_("8K", "p%d" % i, U("Paper %d-%d.\n\n%s\n\nWhat is it about?" % (r, i, cut(8150, 11000 * i + 700 * r))), 2, 220 + r)
+            for i in range(2): cell_("32K", "q%d" % i, U("Book %d-%d.\n\n%s\n\nWhat is it about?" % (r, i, cut(32700, 40000 * i + 1300 * r))), 2, 230 + r)
+            if cell == "ink20" and ctx > 100000: # a filled context
+                import concurrent.futures as cf
+                with cf.ThreadPoolExecutor(2) as ex: X["req"] += [dict(v, kind="two long", cell="z%d" % i) for i, v in enumerate(ex.map(lambda i: ask(U("Twin %d-%d.\n\n" % (r, i) + cut(40000, 45000 * i + 500 * r)), 64, 340 + r), range(2)))]
         except Exception as z: X["err"] = repr(z)[:300]
         finally:
             stop.set(); p.terminate()
@@ -81,12 +94,13 @@ def judge(cell, d):
                 b = {(q["kind"], q["cell"]): q for q in S["M", r]["req"]}
                 for q in S[arm, r]["req"]:
                     y = b.get((q["kind"], q["cell"]))
-                    if q["kind"] in kinds and y: v.append(q["dec"] / y["dec"] if kinds[0] not in ("8K", "32K") else y["pp_ms"] / y["n"] * q["n"] / q["pp_ms"])
+                    if q["kind"] in kinds and y: v.append(q["dec"] / y["dec"] if kinds[0] not in ("short", "turn 2", "4K", "8K", "32K") else y["pp_ms"] / y["n"] * q["n"] / q["pp_ms"])
         return round(st.geometric_mean(v), 3) if v else None
     for arm in sorted({a for a, _ in S}):
         x = [s for (a, _), s in S.items() if a == arm]; m = lambda k, y: round(st.median([q[y] for s in x for q in s["req"] if q["kind"] == k] or [0]), 1); ds = [(q["dr"], q["acc"]) for s in x for q in s["req"] if q.get("dr")]
         out[arm] = dict(starts=len(x), write=m("write", "dec"), chat8K=m("chat 8K", "dec"), ms8K=m("8K", "pp_ms"), ms32K=m("32K", "pp_ms"), lowest_free=min(s["free"][0] - s["took"][0 if cell != "strix" else 1] for s in x if s["free"]) if any(s["free"] for s in x) else None, accepted=round(sum(b for _, b in ds) / max(1, sum(a for a, _ in ds)), 3), ctx=x[0]["ctx"], slots=x[0]["seq"], buffers=x[0]["buf"][:12])
-        if arm != "M": out[arm]["against_M"] = {k: ratio(arm, v) for k, v in (("writing, all", ("write", "chat 8K")), ("new text", ("write",)), ("chat after 8K", ("chat 8K",)), ("8K", ("8K",)), ("32K", ("32K",)))}
+        if arm != "M": out[arm]["against_M"] = {k: ratio(arm, v) for k, v in (("writing, all", ("write", "chat 8K")), ("new text", ("write",)), ("chat after 8K", ("chat 8K",)), ("8K", ("8K",)), ("32K", ("32K",)), ("after 4K", ("after 4K",)), ("4K", ("4K",)), ("short", ("short",)), ("turn 2", ("turn 2",))) if ratio(arm, v)}
+        out[arm]["ms"] = {k: m(k, "pp_ms") for k in ("short", "turn 2", "4K", "two long") if m(k, "pp_ms")}; out[arm]["after4K"] = m("after 4K", "dec")
         P = A[cell]["arms"][arm.rstrip("2")]["argv"]; want = int(P[P.index("-c") + 1]), int(P[P.index("--parallel") + 1])
         for s in x:
             w = "%s r%d " % (arm, s["round"])
@@ -98,8 +112,8 @@ def judge(cell, d):
     for a in ("M", "M2", "O"):
         if out.get(a, {}).get("starts") != len(rounds): void.append("%s has %s of %d starts" % (a, out.get(a, {}).get("starts"), len(rounds)))
     n = out.get("M2", {}).get("against_M", {}); o = out.get("O", {}).get("against_M", {})
-    if any(abs((n.get(k) or 9) - 1) > 0.03 for k in ("writing, all", "8K", "32K") if k != "32K" or cell != "ink20"): void.append("noise %s" % n)
-    v = "VOID" if void else "DRAFTER BACK" if o["writing, all"] >= 1.05 and min(o["8K"], o["32K"] or 9) >= 0.95 else "MAIN STAYS"
+    if any(abs((n.get(k) or 9) - 1) > 0.03 for k in ("writing, all", "8K", "32K") if n.get(k) or k != "32K"): void.append("noise %s" % n)
+    v = "VOID" if void else "DRAFTER BACK" if o["writing, all"] >= 1.05 and min(o["8K"], o.get("32K") or 9) >= 0.95 else "MAIN STAYS"
     json.dump(dict(verdict=v, void=void, arms=out), open("%s/VERDICT_%s.json" % (d, cell), "w"), indent=1); print("VERDICT", cell, v, "| O against M", o, "| noise", n, "| N against M", out.get("N", {}).get("against_M"), "|", "; ".join(void))
     for a, x in out.items(): print("  ", a, json.dumps(x))
 if __name__ == "__main__":
