@@ -1,0 +1,406 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index ee671ca3268..89b13dbf264 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1636,6 +1636,11 @@ def _cuda_memory_reading(
+         except Exception:
+             pass
+         free_mib, total_mib = int(free // (1024 * 1024)), int(total // (1024 * 1024))
++        if kind == "unified_memory" and sys.platform == "win32":
++            from utils.hardware import rocm_windows_apu_card_bytes
++            card = rocm_windows_apu_card_bytes(ordinal)
++            if card is not None:
++                return card[0] >> 20, card[1] >> 20, kind, WINDOWS_CARD_LIMIT
+         # ROCm APUs over-report free (free == total on Windows HIP): never credit host memory.
+         if kind == "unified_memory" and not _torch_is_rocm(torch):
+             commit = _windows_integrated_commit_credit_mib(free_mib, total_mib)
+@@ -1648,6 +1653,8 @@ def _cuda_memory_reading(
+ 
+ 
+ WINDOWS_COMMIT_CREDIT = "windows_commit"
++# A shared-memory AMD GPU under Windows, read by ``rocm_windows_apu_card_bytes``.
++WINDOWS_CARD_LIMIT = "windows_card_limit"
+ _WIN_IGPU_COMMIT_CAP_ENV = "UNSLOTH_DIFFUSION_WIN_IGPU_COMMIT_CAP"
+ 
+ 
+@@ -2136,13 +2143,17 @@ def _reserve_mib(memory_kind: str, base: int) -> int:
+     return discrete_reserve_mib(base)
+ 
+ 
+-def _rocm_linux_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
+-    """Linux ROCm APU whose RAM outside the pool covers the OS reserve (amdgpu GTT cap is below RAM,
+-    so 20% reserves twice); not Windows (HIP over-reports free, #7072); unknown is False."""
++def _rocm_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
++    """ROCm APU whose RAM outside the pool covers the OS reserve (the pool is below RAM, so 20% reserves twice): Linux
++    (amdgpu GTT cap), and Windows where the pool was read as ``WINDOWS_CARD_LIMIT`` (HIP itself over-reports free, #7072);
++    unknown is False."""
+     if (
+         memory.memory_kind != "unified_memory"
+         or str(getattr(memory, "device", None) or "").split(":")[0] != "cuda"
+-        or not sys.platform.startswith("linux")
++        or not (
++            sys.platform.startswith("linux")
++            or getattr(memory, "credit_basis", None) == WINDOWS_CARD_LIMIT
++        )
+         or memory.free_mib is None
+     ):
+         return False
+@@ -2159,7 +2170,7 @@ def _rocm_linux_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
+ def _budget_reserve_kind(memory: DeviceMemory) -> str:
+     if getattr(memory, "metal_working_set_mib", None) is not None:
+         return METAL_WORKING_SET
+-    return _ROCM_APU_POOL if _rocm_linux_apu_os_room_outside_pool(memory) else memory.memory_kind
++    return _ROCM_APU_POOL if _rocm_apu_os_room_outside_pool(memory) else memory.memory_kind
+ 
+ 
+ _LOAD_BUDGET_FRACTIONS: dict[str, float] = {}
+@@ -3359,6 +3370,11 @@ def _unified_memory_shortfall_text(plan: Any, family: Optional[str]) -> Optional
+             f"under this container's {int(memory.total_mib) / 1024:.0f} GB memory limit (cgroup), after "
+             "reserving room for the operating system"
+         )
++    elif getattr(memory, "credit_basis", None) == WINDOWS_CARD_LIMIT:
++        free_note = (
++            f"Windows lets the graphics card use about {int(memory.total_mib) / 1024:.0f} GB, "
++            f"{int(free or 0) / 1024:.0f} GB of it free; past that the driver ends the process"
++        )
+     elif free is None:
+         free_note = "after reserving room for the operating system"
+     elif getattr(memory, "metal_working_set_mib", None) is not None:
+@@ -13474,7 +13490,11 @@ def image_activation_verdict(
+     override = bool(allow_oversized) or (env_override and _oversized_generate_override())
+     try:
+         # Unified memory skips the check: 'free' moves with the OS, and load-time refusal already owns it.
+-        if getattr(device_memory, "is_unified", False):
++        # Not where the pool has a hard limit that ends the process.
++        if (
++            getattr(device_memory, "is_unified", False)
++            and getattr(device_memory, "credit_basis", None) != WINDOWS_CARD_LIMIT
++        ):
+             return ImageActivationVerdict(ACTIVATION_RUN)
+         # CUDA / ROCm only (ROCm reports "cuda"); the estimate was measured on discrete VRAM.
+         if getattr(device_memory, "device", None) != "cuda":
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 8b2874c8632..cf3737a080e 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -17939,9 +17939,11 @@ def _report_live_llama_timings(callback, chunk) -> None:
+ _IGPU_HOST_RESERVE_MIB = 1024
+ _WINDOWS_APU_CARVE_OUT_TTL_S = 5.0
+ _LISTED_ROCM_FREE_TIMEOUT_S = 10.0
+-# WDDM fails HIP past ~2/3 of an APU's SharedSystemMemory (gfx1151: 67819 MiB ran, 69262 failed).
+-_WINDOWS_HIP_SHARED_CAP_ENV = "UNSLOTH_WINDOWS_HIP_SHARED_CAP"
+-_WINDOWS_HIP_SHARED_CAP_SHARE = 0.64
++from utils.hardware.hardware import (  # noqa: E402 - shared with the image / video planner
++    WINDOWS_HIP_SHARED_CAP_ENV as _WINDOWS_HIP_SHARED_CAP_ENV,
++    WINDOWS_HIP_SHARED_CAP_SHARE as _WINDOWS_HIP_SHARED_CAP_SHARE,
++    windows_hip_shared_cap_share as _windows_hip_shared_cap_share,
++)
+ 
+ 
+ # Pinned buffers sit outside the share cap, so Auto needs its own ceiling (262144 ran, 1048576 failed).
+@@ -17985,24 +17987,6 @@ def _windows_hip_apu_auto_ctx_cap(
+     return cap
+ 
+ 
+-def _windows_hip_shared_cap_share(env: Optional[Mapping[str, str]] = None) -> Optional[float]:
+-    raw = (
+-        ((os.environ if env is None else env).get(_WINDOWS_HIP_SHARED_CAP_ENV) or "")
+-        .strip()
+-        .lower()
+-    )
+-    if raw in {"0", "off", "false", "no", "disabled"}:
+-        return None
+-    if raw:
+-        try:
+-            share = float(raw)
+-        except ValueError:
+-            share = 0.0
+-        if 0.0 < share <= 1.0:
+-            return share
+-    return _WINDOWS_HIP_SHARED_CAP_SHARE
+-
+-
+ _HOST_RAM_HEADROOM_MIB = 2048
+ # The host keeps the larger of a GB floor or a RAM share, else the desktop becomes unusable.
+ _CARVEOUT_ADVICE_MIN_HOST_GB = 8
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index f5ce27e4964..4f6fb6b9882 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -4701,6 +4701,14 @@ def _request_available_bytes(device_obj: Any, module: Any) -> int:
+     from utils.hardware import trusted_mem_get_info
+ 
+     free_bytes, total_bytes = trusted_mem_get_info(device_obj, module = module)
++    if getattr(device_obj, "type", None) == "cuda":
++        from utils.hardware import rocm_windows_apu_card_bytes
++
++        # HIP charges shared memory twice there: it reads 0 free at 40 of 65 GiB.
++        free_bytes, total_bytes = rocm_windows_apu_card_bytes(device_obj) or (
++            free_bytes,
++            total_bytes,
++        )
+     reserved_bytes = module.memory_reserved(device_obj) if hasattr(module, "memory_reserved") else 0
+     return int(free_bytes) + int(reserved_bytes) - _user_reserve_bytes(device_obj, total_bytes)
+ 
+diff --git a/studio/backend/tests/test_diffusion_auto_placement.py b/studio/backend/tests/test_diffusion_auto_placement.py
+index 9d3001c2b54..48aaa197eb4 100644
+--- a/studio/backend/tests/test_diffusion_auto_placement.py
++++ b/studio/backend/tests/test_diffusion_auto_placement.py
+@@ -549,7 +549,7 @@ def test_partly_used_big_card_places_the_companion_split_with_the_fixed_reserve(
+ 
+ def test_the_apu_pool_keeps_the_uncapped_reserve(monkeypatch):
+     memory = dm.DeviceMemory("cuda", "cuda:0", "unified_memory", 31 * GIB, 96 * GIB)
+-    monkeypatch.setattr(dm, "_rocm_linux_apu_os_room_outside_pool", lambda m: True)
++    monkeypatch.setattr(dm, "_rocm_apu_os_room_outside_pool", lambda m: True)
+     assert dm._safe_device_budget_mib(memory) == 31 * GIB - int(96 * GIB * 0.10)
+ 
+ 
+diff --git a/studio/backend/tests/test_windows_radeon_card_limit.py b/studio/backend/tests/test_windows_radeon_card_limit.py
+new file mode 100644
+index 00000000000..4567ba3db06
+--- /dev/null
++++ b/studio/backend/tests/test_windows_radeon_card_limit.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Radeon that shares the PC's memory, Windows: about two thirds of the shared memory can be used, all programs together.
++Past that the first write ends the process. Numbers: Radeon 8060S, 128 GB (HIP says 76.8 GiB, 67 GiB ran, 68 failed)."""
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion_memory as dm
++import core.inference.video as V
++from core.inference.diffusion_memory import plan_diffusion_memory, unified_memory_shortfall_message
++from utils import host_memory
++from utils.hardware import hardware as hw
++
++MIB = 2**20
++LUID = 0xB061
++HIP_TOTAL = 78631 * MIB
++SHARED = 104159 * MIB
++DEDICATED = 512 * MIB
++USABLE = DEDICATED + int(SHARED * 0.64)
++LTX25_BF16, LTX25_INT8 = (
++    62274,
++    46167,
++)  # MiB of weights with the int8 encoder, as the planner prices them
++
++
++@pytest.fixture
++def card(monkeypatch):
++    box = types.SimpleNamespace(
++        used = 300 * MIB, ram_mib = 117000, commit_mib = 136000, hip_free = HIP_TOTAL
++    )
++    monkeypatch.delenv(hw.WINDOWS_HIP_SHARED_CAP_ENV, raising = False)
++    monkeypatch.setattr(hw.platform, "system", lambda: "Windows")
++    monkeypatch.setattr(dm.sys, "platform", "win32")
++    monkeypatch.setattr(hw, "IS_ROCM", True)
++    monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda props: True)
++    monkeypatch.setattr(hw, "_rocm_windows_hip_adapter_ids", lambda ordinals, names: [(LUID, 1)])
++    monkeypatch.setattr(hw, "_rocm_windows_adapter_memory_bytes", lambda luid: box.used)
++    monkeypatch.setattr(
++        hw,
++        "_windows_amd_adapter_records_by_luid",
++        lambda *a, **k: {
++            LUID: {"dedicated_memory_bytes": DEDICATED, "shared_memory_bytes": SHARED}
++        },
++    )
++    monkeypatch.setattr(host_memory, "system_available_mib", lambda: box.ram_mib)
++    monkeypatch.setattr(host_memory, "windows_commit_mib", lambda: (box.commit_mib, 148631))
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: box.ram_mib)
++    monkeypatch.setattr(dm, "_torch_is_rocm", lambda _torch: True)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (box.hip_free, HIP_TOTAL))
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device = None: 0)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda i: types.SimpleNamespace(name = "Radeon 8060S", integrated = True),
++    )
++    return box
++
++
++TARGET = types.SimpleNamespace(device = "cuda", backend = "cuda", supports_model_cpu_offload = True)
++
++
++def _refusal(weights_mib):
++    plan = plan_diffusion_memory(
++        target = TARGET,
++        device_memory = dm.snapshot_device_memory(TARGET),
++        model_dense_mib = weights_mib,
++        runtime_headroom_mib = 7839,
++        base_overhead_mib = 2048,
++    )
++    return unified_memory_shortfall_message(plan, family = "ltx-2.5")
++
++
++def test_the_planner_sees_the_limit_and_not_hips_total(card):
++    memory = dm.snapshot_device_memory(TARGET)
++    assert memory.credit_basis == dm.WINDOWS_CARD_LIMIT
++    assert memory.total_mib == USABLE // MIB == 67173
++    assert memory.free_mib == memory.total_mib - 300
++
++
++def test_16_bit_ltx25_is_refused_with_the_reason_and_int8_loads(card):
++    message = _refusal(LTX25_BF16)
++    assert message is not None and "Windows lets the graphics card use about 66 GB" in message
++    assert _refusal(LTX25_INT8) is None
++
++
++def test_load_anyway_still_loads_it(card, monkeypatch):
++    monkeypatch.setenv(dm.UNIFIED_OVERSIZE_ENV, "1")
++    assert _refusal(LTX25_BF16) is None
++
++
++def test_memory_of_other_programs_counts(card):
++    """A chat model in the llama-server process: HIP in this process does not see it."""
++    card.used = 4 * 1024 * MIB
++    assert dm.snapshot_device_memory(TARGET).free_mib == USABLE // MIB - 4 * 1024
++    assert _refusal(LTX25_INT8) is None
++    card.used = 16 * 1024 * MIB
++    assert _refusal(LTX25_INT8) is not None
++
++
++def test_ram_taken_by_other_programs_counts(card):
++    card.ram_mib = 30000
++    assert dm.snapshot_device_memory(TARGET).free_mib == 30000 + (DEDICATED - card.used) // MIB
++
++
++@pytest.mark.parametrize("case", ["linux", "discrete", "off", "no_counter", "no_record", "no_luid"])
++def test_every_other_case_keeps_the_drivers_reading(card, monkeypatch, case):
++    if case == "linux":
++        monkeypatch.setattr(hw.platform, "system", lambda: "Linux")
++        monkeypatch.setattr(dm.sys, "platform", "linux")
++    elif case == "discrete":
++        monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda props: False)
++    elif case == "off":
++        monkeypatch.setenv(hw.WINDOWS_HIP_SHARED_CAP_ENV, "off")
++    elif case == "no_counter":
++        card.used = None
++    elif case == "no_record":
++        monkeypatch.setattr(hw, "_windows_amd_adapter_records_by_luid", lambda *a, **k: None)
++    elif case == "no_luid":
++        monkeypatch.setattr(hw, "_rocm_windows_hip_adapter_ids", lambda ordinals, names: None)
++    assert hw.rocm_windows_apu_card_bytes(0) is None
++    memory = dm.snapshot_device_memory(TARGET)
++    assert memory.total_mib == HIP_TOTAL // MIB and memory.credit_basis is None
++
++
++def test_a_clip_request_reads_the_real_room(card):
++    """HIP charges shared memory twice: it read 0 free with 40 GiB in use."""
++    card.used, card.hip_free = 46 * 1024 * MIB, 0
++    device = torch.device("cuda", 0)
++    assert V._request_available_bytes(device, torch.cuda) == USABLE - card.used
++    # a card already past the limit is full, not unreadable
++    card.used = USABLE + 1
++    assert V._request_available_bytes(device, torch.cuda) == 0
++
++
++def _picture(side, **kwargs):
++    return dm.image_activation_verdict(
++        device_memory = dm.snapshot_device_memory(TARGET), width = side, height = side, **kwargs
++    ).action
++
++
++def test_a_picture_too_large_for_the_rest_of_the_card_is_refused_before_it_ends_the_server(card):
++    card.used = 55 * 1024 * MIB
++    assert _picture(1024) == dm.ACTIVATION_RUN
++    assert _picture(4096, batch_size = 4) == dm.ACTIVATION_REFUSE
++    assert _picture(4096, batch_size = 4, allow_oversized = True) == dm.ACTIVATION_RUN
+diff --git a/studio/backend/utils/hardware/__init__.py b/studio/backend/utils/hardware/__init__.py
+index 6a49e47e715..5112ec207bb 100644
+--- a/studio/backend/utils/hardware/__init__.py
++++ b/studio/backend/utils/hardware/__init__.py
+@@ -23,6 +23,7 @@ from .hardware import (
+     cpu_frequency_mhz,
+     npu_load_percent,
+     get_visible_gpu_utilization,
++    rocm_windows_apu_card_bytes,
+     rocm_windows_apu_free_bytes,
+     rocm_windows_free_is_untrusted,
+     trusted_mem_get_info,
+@@ -113,6 +114,7 @@ __all__ = [
+     "cpu_frequency_mhz",
+     "npu_load_percent",
+     "get_visible_gpu_utilization",
++    "rocm_windows_apu_card_bytes",
+     "rocm_windows_apu_free_bytes",
+     "rocm_windows_free_is_untrusted",
+     "trusted_mem_get_info",
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index 886716cf58e..e1ef74590a9 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -4168,6 +4168,67 @@ def rocm_windows_apu_free_bytes(device: Any = None) -> Optional[int]:
+         return None
+ 
+ 
++# WDDM keeps about two thirds of an APU's shared memory resident for HIP, all processes together, whatever HIP or DXGI
++# report. Past that the allocation succeeds, the first write fails with "unspecified launch failure" and the process
++# loses the GPU. gfx1151, 128 GB, 101.7 GiB shared: 67819 MiB ran, 69262 failed (llama.cpp and torch alike).
++WINDOWS_HIP_SHARED_CAP_ENV = "UNSLOTH_WINDOWS_HIP_SHARED_CAP"
++WINDOWS_HIP_SHARED_CAP_SHARE = 0.64
++
++
++def windows_hip_shared_cap_share(env: Any = None) -> Optional[float]:
++    """The share of an APU's shared memory planned for; None when switched off."""
++    raw = (
++        ((os.environ if env is None else env).get(WINDOWS_HIP_SHARED_CAP_ENV) or "").strip().lower()
++    )
++    if raw in {"0", "off", "false", "no", "disabled"}:
++        return None
++    if raw:
++        try:
++            share = float(raw)
++        except ValueError:
++            share = 0.0
++        if 0.0 < share <= 1.0:
++            return share
++    return WINDOWS_HIP_SHARED_CAP_SHARE
++
++
++def rocm_windows_apu_card_bytes(device: Any = None) -> Optional[tuple[int, int]]:
++    """(free, usable size) of a shared-memory AMD GPU under Windows: its own memory plus the share of the shared memory that stays resident, less what every process holds by the OS counters, and never more than RAM and commit allow. None on every other machine, when switched off and when a reading fails."""
++    share = windows_hip_shared_cap_share()
++    if share is None or platform.system() != "Windows" or not rocm_windows_free_is_untrusted():
++        return None
++    try:
++        import torch
++        from utils import host_memory
++
++        ordinal = None if device is None else torch.device(device).index
++        if ordinal is None:
++            ordinal = torch.cuda.current_device()
++        props = torch.cuda.get_device_properties(ordinal)
++        if not _rocm_props_are_positively_unified(props):
++            return None
++        identities = _rocm_windows_hip_adapter_ids([ordinal], [str(props.name)])
++        if not identities:
++            return None
++        luid = identities[0][0]
++        record = (_windows_amd_adapter_records_by_luid(distinguish_failure = True) or {}).get(luid)
++        shared = int((record or {}).get("shared_memory_bytes") or 0)
++        used = _rocm_windows_adapter_memory_bytes(luid)
++        if shared <= 0 or used is None:
++            return None
++        dedicated = int(record.get("dedicated_memory_bytes") or 0)
++        usable = min(dedicated + int(shared * share), int(torch.cuda.mem_get_info(ordinal)[1]))
++        free = usable - used
++        commit = host_memory.windows_commit_mib()
++        for mib in (host_memory.system_available_mib(), commit[0] if commit else None):
++            if mib is not None:
++                free = min(free, int(mib) * 1024**2 + max(0, dedicated - used))
++        return max(0, free), usable
++    except Exception as e:  # noqa: BLE001 - the driver's figure stands
++        logger.debug("Windows shared-memory GPU limit unreadable: %s", e)
++        return None
++
++
+ def _rocm_windows_pdh_prune(live: set[int]) -> None:
+     # A driver restart moves every LUID.
+     with _rocm_win_pdh_lock:
