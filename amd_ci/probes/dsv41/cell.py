@@ -48,6 +48,8 @@ def load():
     if a.fmt == "gguf":
         f = sorted(x for x in os.listdir(p) if x.endswith(".gguf"))[0]; kw["gguf_file"] = f
     M["model"], M["tok"] = FastLanguageModel.from_pretrained(p, **kw)
+    h = getattr(getattr(M["model"], "model", None), "ngram_hash", None); V = M["model"].config.get_text_config().vocab_size
+    if h is not None and h.bound and len(h._token_map) < V: h.bind_token_map([*h._token_map.tolist(), *[0] * (V - len(h._token_map))]); print("TOKEN MAP padded to", V, flush=True)  # the tiny tokenizer has 508 of 512 ids; a sampled 510 would fault
     m = M["model"]; c = collections.Counter()
     for n, q in m.named_parameters():
         n2 = ".".join("N" if s.isdigit() else s for s in n.split("."))

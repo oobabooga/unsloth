@@ -26,7 +26,7 @@ try:
     FastLanguageModel.for_inference(m); b = m.get_base_model(); cnt = [0]
     ex = [p for n, p in b.named_parameters() if n.endswith("gate_up_proj") or ".gate_up_proj." in n and "lora" not in n][0]
     R["experts"] = f"{type(ex).__name__} {ex.dtype}"; R["norm_dtype"] = str(b.dtype); R["swap"] = type(getattr(m, "_unsloth_block_swap", None) or getattr(b, "_unsloth_block_swap", None)).__name__
-    print("MODEL", R["core"], R["experts"], R["norm_dtype"], "swap", R["swap"], flush=True)
+    dump(); print("MODEL", R["core"], R["experts"], R["norm_dtype"], "swap", R["swap"], flush=True)
     b.model.register_forward_pre_hook(lambda mod, ar, k: cnt.__setitem__(0, cnt[0] + (k.get("input_ids") if k.get("input_ids") is not None else ar[0]).shape[1]), with_kwargs=True)
     V = min(100000, b.config.get_text_config().vocab_size - 20); pad = t.pad_token_id if t.pad_token_id is not None else 0
     G = torch.Generator().manual_seed(1); ids = torch.randint(5, V, (4, 160), generator=G); mask = torch.ones_like(ids)
