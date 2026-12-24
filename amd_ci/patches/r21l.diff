@@ -1,0 +1,623 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index dec449ad2cb..9d9904f4263 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -448,6 +448,7 @@ from .diffusion_attention import (
+ from . import diffusion_compile_cache as compile_cache
+ from .diffusion_compile_config import family_filters_reductions
+ from . import diffusion_cond_cache as cond_cache
++from . import diffusion_first_session as first_session
+ from . import diffusion_prompt_cache as prompt_cache
+ from . import diffusion_embeddings
+ from . import diffusion_minimax_h3_image_shared_encode as h3_shared_encode
+@@ -4425,6 +4426,71 @@ def _deferred_peak_now(dev: Any) -> int:
+     return int(torch.cuda.max_memory_allocated(dev)) + int(peak_mapped_bytes(dev.index))
+ 
+ 
++def _set_measured_reserve(pipe: Any, plan: Any, *, family: str, speed_mode: Optional[str]) -> None:
++    """What the request guard reads of a placement that keeps groups on the card: the reserve it was sized from."""
++    streamed_headroom = plan.estimates.get("measured_streamed_headroom_mib")
++    headroom = streamed_headroom or plan.estimates.get("measured_runtime_headroom_mib")
++    if headroom and (
++        plan.resident_transformer_mib
++        or plan.resident_text_encoder_mib
++        or plan.estimates.get("measured_reference_te_cut_mib")
++    ):
++        pipe._unsloth_measured_reserve = (
++            int(headroom),
++            family,
++            speed_mode,
++            plan.estimates.get("measured_dense_transformer_mib"),
++            plan.estimates.get("measured_compute_bytes"),
++            plan.estimates.get("measured_learned_peak_mib"),
++            plan.estimates.get("measured_learned_peak_pixels"),
++            plan.estimates.get("measured_learned_peak_quadratic"),
++            plan.estimates.get("measured_static_seed", True),
++            plan.estimates.get("measured_learned_cfg_off", False),
++            plan.estimates.get("measured_dense_bf16", False),
++            plan.estimates.get("measured_small_host_int8", False),
++            bool(streamed_headroom),
++            # MEASURED_RESERVE_DENOISE_PHASE_INDEX: the blocks sized from the denoise phase
++            plan.estimates.get("measured_denoise_phase_headroom_mib"),
++            # MEASURED_RESERVE_REFERENCE_INDEX: the edit the placement priced, if any
++            (
++                int(plan.estimates["measured_reference_phase_mib"]),
++                int(plan.estimates["measured_reference_reserve_mib"]),
++            )
++            if plan.estimates.get("measured_reference_reserve_mib")
++            else None,
++            # MEASURED_RESERVE_SMALL_HOST_DENSE_INDEX
++            plan.estimates.get("measured_small_host_dense", False),
++            # MEASURED_RESERVE_ROCM_NATIVE_INT8_INDEX
++            plan.estimates.get("measured_rocm_native_int8", False),
++        )
++        setattr(pipe, DECODE_LEND_ATTR, decode_lend_from_plan(plan))
++
++
++def _first_session_sized(
++    workflow: Any,
++    init_pil: Any,
++    width: Any,
++    height: Any,
++    fam: Any,
++    chunks: Any,
++    condition_pixels: int,
++    layer_count: Any,
++) -> bool:
++    """A request the placement is sized for: one picture up to 1024x1024, input pictures priced under half of one. Any
++    other would stream the blocks again at once."""
++    try:
++        w, h = _compile_shape_dims(workflow, init_pil, width, height, fam)
++        pixels = diffusion_memory.DEFAULT_IMAGE_WIDTH * diffusion_memory.DEFAULT_IMAGE_HEIGHT
++        return (
++            int(w) * int(h) <= pixels
++            and max((len(chunk) for chunk in chunks), default = 1) == 1
++            and 2 * int(condition_pixels) <= pixels
++            and not layer_count
++        )
++    except Exception:  # noqa: BLE001 - unknown size: the next request decides
++        return False
++
++
+ def _cuda_device_of(state: Any) -> Any:
+     import torch
+ 
+@@ -16466,6 +16532,7 @@ class DiffusionBackend:
+                     except Exception:  # noqa: BLE001 - recording is optional
+                         pass
+                     # not under the legacy cpu_offload flag alone: that request asked for offload
++                    streamed_plan = plan
+                     if not cpu_offload or normalize_memory_mode(memory_mode) is not None:
+                         plan = refine_plan_from_loaded_weights(
+                             pipe,
+@@ -16494,44 +16561,9 @@ class DiffusionBackend:
+                         plan = prefer_whole_module_offload(
+                             pipe, plan, logger = logger, steps = plan_steps, family = fam.name
+                         )
+-                        streamed_headroom = plan.estimates.get("measured_streamed_headroom_mib")
+-                        headroom = streamed_headroom or plan.estimates.get(
+-                            "measured_runtime_headroom_mib"
++                        _set_measured_reserve(
++                            pipe, plan, family = fam.name, speed_mode = effective_speed
+                         )
+-                        if headroom and (
+-                            plan.resident_transformer_mib
+-                            or plan.resident_text_encoder_mib
+-                            or plan.estimates.get("measured_reference_te_cut_mib")
+-                        ):
+-                            pipe._unsloth_measured_reserve = (
+-                                int(headroom),
+-                                fam.name,
+-                                effective_speed,
+-                                plan.estimates.get("measured_dense_transformer_mib"),
+-                                plan.estimates.get("measured_compute_bytes"),
+-                                plan.estimates.get("measured_learned_peak_mib"),
+-                                plan.estimates.get("measured_learned_peak_pixels"),
+-                                plan.estimates.get("measured_learned_peak_quadratic"),
+-                                plan.estimates.get("measured_static_seed", True),
+-                                plan.estimates.get("measured_learned_cfg_off", False),
+-                                plan.estimates.get("measured_dense_bf16", False),
+-                                plan.estimates.get("measured_small_host_int8", False),
+-                                bool(streamed_headroom),
+-                                # MEASURED_RESERVE_DENOISE_PHASE_INDEX: the blocks sized from the denoise phase
+-                                plan.estimates.get("measured_denoise_phase_headroom_mib"),
+-                                # MEASURED_RESERVE_REFERENCE_INDEX: the edit the placement priced, if any
+-                                (
+-                                    int(plan.estimates["measured_reference_phase_mib"]),
+-                                    int(plan.estimates["measured_reference_reserve_mib"]),
+-                                )
+-                                if plan.estimates.get("measured_reference_reserve_mib")
+-                                else None,
+-                                # MEASURED_RESERVE_SMALL_HOST_DENSE_INDEX
+-                                plan.estimates.get("measured_small_host_dense", False),
+-                                # MEASURED_RESERVE_ROCM_NATIVE_INT8_INDEX
+-                                plan.estimates.get("measured_rocm_native_int8", False),
+-                            )
+-                            setattr(pipe, DECODE_LEND_ATTR, decode_lend_from_plan(plan))
+ 
+                     from .diffusion_qwenimage21_vision import configure_vision_attention
+ 
+@@ -16636,6 +16668,9 @@ class DiffusionBackend:
+                             )
+                     # streams the whole-resident denoiser back to the flat room while the encoders run
+                     install_encode_release(pipe, plan, logger)
++                    first_session.remember(
++                        pipe, streamed_plan, plan, family = fam.name, speed_mode = effective_speed
++                    )
+                     _engage_streamed_expandable(pipe)
+                     from .diffusion_fp8_unit_scale import shift_weights_for_short_sums
+ 
+@@ -21558,6 +21593,28 @@ class DiffusionBackend:
+                 guard_vae_park_mib = 0
+                 # a VAE return that failed after the last edit: back on the card before anything prices or runs
+                 vae_park.finish_pending(getattr(state.pipe, "vae", None))
++                if first_session.waiting(state.pipe) and not batch_idle_race.racing():
++                    # the first picture's peak is known now: keep the blocks on the card that fit beside it
++                    first_session.settle(
++                        state.pipe,
++                        self._state_device_target(state),
++                        _live_peak_identity(state)[1],
++                        ordinary = _first_session_sized(
++                            workflow,
++                            init_pil,
++                            width,
++                            height,
++                            fam,
++                            chunks,
++                            _guard_condition_pixels(
++                                fam, init_pil is not None, len(ref_extra), ref_resolution
++                            ),
++                            layer_count,
++                        ),
++                        graphs = _guard_graph_handles(state),
++                        reserve = _set_measured_reserve,
++                        logger = logger,
++                    )
+ 
+                 try:
+                     # Forward dims, not sliders: conditioned workflows size from the input image; same derivation as the compile-cache registration below.
+diff --git a/studio/backend/core/inference/diffusion_first_session.py b/studio/backend/core/inference/diffusion_first_session.py
+new file mode 100644
+index 00000000000..933726e5625
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_first_session.py
+@@ -0,0 +1,194 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Blocks on the card from the second picture on, not from the second load on.
++
++A GGUF (or unseeded 16-bit) denoiser is placed from the peak recorded for its exact build on this PC. The first load has
++none and streams every block, for the whole session. The first picture records the peak, so the next picture's start
++keeps the blocks that fit, as a later load would."""
++
++from __future__ import annotations
++
++import os
++from dataclasses import replace
++from typing import Any, Callable, NamedTuple, Optional
++
++from . import diffusion_memory as dm
++
++FIRST_SESSION_ENV = "UNSLOTH_DIFFUSION_FIRST_SESSION_RESIDENT"
++_ATTR = "_unsloth_first_session"
++_LABEL_PARTS = {
++    "attn": "attention",
++    "model": "model",
++    "vae": "vae",
++    "te": "te",
++    "cache": "cache",
++    "graphs": "graphs",
++}
++_POLICIES = (dm.OFFLOAD_GROUP, dm.OFFLOAD_STREAMING)
++
++
++class _Waiting(NamedTuple):
++    plan: Any  # the streamed plan before any measured refinement
++    family: str
++    speed_mode: Optional[str]
++
++
++def enabled() -> bool:
++    value = (os.environ.get(FIRST_SESSION_ENV) or "").strip().lower()
++    return value not in ("0", "off", "false", "no")
++
++
++def remember(pipe: Any, plan: Any, placed: Any, *, family: str, speed_mode: Optional[str]) -> bool:
++    """At the end of a load: note a placement that streams its whole denoiser for want of a recorded peak."""
++    try:
++        from .diffusion_multigpu import current_selection
++
++        memory = plan.device_memory
++        estimates = placed.estimates or {}
++        if (
++            not enabled()
++            or plan.requested_mode != dm.MEMORY_MODE_AUTO
++            or plan.offload_policy not in _POLICIES
++            or placed.offload_policy != plan.offload_policy
++            or bool(placed.stream_text_encoders) != bool(plan.stream_text_encoders)
++            or not placed.stream_transformer
++            or placed.resident_transformer_mib
++            or placed.resident_text_encoder_mib
++            or estimates.get("measured_learned_peak_mib")
++            or "explicit_cpu_offload" in estimates
++            or memory.is_unified
++            or memory.device != "cuda"
++            or current_selection() is not None
++            or getattr(placed, "secondary_ordinal", None) is not None
++            or getattr(placed, "parked_ordinal", None) is not None
++            or getattr(placed, "layer_split", None) is not None
++            or getattr(pipe, "_unsloth_small_host", None)
++            or getattr(pipe, "_unsloth_measured_reserve", None)
++            or getattr(
++                pipe, dm.WHOLE_TIER_ATTR, None
++            )  # this load brings the whole denoiser per picture
++        ):
++            return False
++        setattr(pipe, _ATTR, _Waiting(plan, family, speed_mode))
++        return True
++    except Exception:  # noqa: BLE001 - the streamed placement stands
++        return False
++
++
++def waiting(pipe: Any) -> bool:
++    return getattr(pipe, _ATTR, None) is not None
++
++
++def _with_live_memory(plan: Any, target: Any) -> Optional[Any]:
++    """``plan`` with at most the memory free now; what this process holds counts as free, as it did at the load."""
++    import torch
++
++    now = dm.reclaimable_snapshot_device_memory(target)
++    if now.free_mib is None or plan.device_memory.free_mib is None:
++        return None
++    free = int(now.free_mib) + (int(torch.cuda.memory_allocated(target.torch_device)) >> 20)
++    memory = replace(plan.device_memory, free_mib = min(free, int(plan.device_memory.free_mib)))
++    budget = dm._safe_device_budget_mib(memory)
++    if budget is None:
++        return None
++    planned = plan.estimates.get("safe_device_budget_mib")
++    budget = min(int(budget), int(planned)) if planned is not None else int(budget)
++    return replace(
++        plan,
++        device_memory = memory,
++        estimates = {**plan.estimates, "safe_device_budget_mib": budget},
++    )
++
++
++def settle(
++    pipe: Any,
++    target: Any,
++    label: str,
++    *,
++    ordinary: bool,
++    reserve: Callable[..., None],
++    graphs: tuple = (),
++    logger: Any = None,
++) -> int:
++    """Before a picture: once a peak is recorded, keep the denoiser blocks that fit on the card. Returns the MiB kept.
++    ``reserve`` notes on the pipe what the request guard reads. ``label``: the key this session records under. ``ordinary``: a request the placement is sized for; any other one
++    streams as before and leaves the step to the next. LoRAs keep the streamed placement: their peak has another key."""
++    note = getattr(pipe, _ATTR, None)
++    if note is None or not ordinary or getattr(pipe, "_unsloth_loras", None):
++        return 0
++    identity = getattr(pipe, "_unsloth_peak_identity", None)
++    try:
++        parts = dict(p.split(":", 1) for p in str(label).split("|") if ":" in p)
++        labels = {name: parts[key] for key, name in _LABEL_PARTS.items() if key in parts}
++        plan = _with_live_memory(note.plan, target)
++        if plan is None:
++            return 0
++        # not refine_plan_from_loaded_weights: it may choose to stream encoders this placement holds
++        fresh = dm._refine_plan_from_loaded_weights(
++            pipe, plan, family = note.family, speed_mode = note.speed_mode, **labels
++        )
++        if not (fresh.estimates or {}).get("measured_learned_peak_mib"):
++            return 0  # nothing recorded yet, or no room: asked again before the next picture
++        room = int(fresh.resident_transformer_mib or 0)
++        setattr(pipe, _ATTR, None)
++        if room <= 0:
++            return 0
++        return _keep_blocks(
++            pipe,
++            replace(fresh, resident_text_encoder_mib = None),
++            note,
++            room,
++            target,
++            reserve,
++            graphs,
++            logger,
++        )
++    except Exception as exc:  # noqa: BLE001 - every block keeps streaming
++        setattr(pipe, _ATTR, None)
++        if logger is not None:
++            logger.warning("diffusion.memory: the first session keeps streaming (%s)", exc)
++        return 0
++    finally:
++        # the refinement names the build again, without what this session engaged since
++        if identity is not None:
++            pipe._unsloth_peak_identity = identity
++
++
++def _keep_blocks(
++    pipe: Any,
++    plan: Any,
++    note: _Waiting,
++    room: int,
++    target: Any,
++    reserve: Any,
++    graphs: tuple,
++    logger: Any,
++) -> int:
++    import torch
++
++    from . import diffusion_cuda_graph as cuda_graph
++    from .diffusion_multigpu import DENOISER_ATTRS
++
++    device = torch.device(target.torch_device)
++    if cuda_graph.holds_any_graph(graphs):
++        # a graph recorded the copies of streamed blocks
++        cuda_graph.reset_all(graphs, strict = True)
++    kept = 0
++    for name in DENOISER_ATTRS:
++        module = getattr(pipe, name, None)
++        if module is not None and dm._offload_groups(module):
++            kept += dm._keep_groups_resident(
++                module, room - kept, device, logger, last = dm._cond_blocks_last(module, device)
++            )
++    if kept:
++        reserve(pipe, plan, family = note.family, speed_mode = note.speed_mode)
++        dm.install_encode_release(pipe, plan, logger)
++        if logger is not None:
++            logger.info(
++                "diffusion.memory: %d MiB of the denoiser stay on the card from this picture on (the first picture "
++                "peaked at %d MiB)",
++                kept,
++                int(plan.estimates["measured_learned_peak_mib"]),
++            )
++    return kept
+diff --git a/studio/backend/tests/test_diffusion_first_session.py b/studio/backend/tests/test_diffusion_first_session.py
+new file mode 100644
+index 00000000000..3e5a011b929
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_first_session.py
+@@ -0,0 +1,239 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A GGUF image model keeps denoiser blocks on the card from its second picture on, as a later load does, and not only
++after the model is loaded again. Sizes: Qwen-Image-Edit-2511 Q4_K_M as a card loads it."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++import core.inference.diffusion as diff
++import core.inference.diffusion_first_session as fs
++import core.inference.diffusion_measured_peaks as mp
++import core.inference.diffusion_memory as dm
++from core.inference.diffusion_families import detect_family
++
++from .test_diffusion_learned_peaks import store  # noqa: F401
++
++LOADED = {
++    "transformer": (8_348, "dit"),
++    "text_encoder": (8_572, "text_encoder"),
++    "vae": (242, "other"),
++}
++FILE_SIZES = dict(model_dense_mib = 21_021, companion_dense_mib = 8_814, text_encoder_dense_mib = 8_572)
++PEAK = 4_377  # MiB, the first picture's
++LABELS = dict(
++    attention = "flash", model = "m:1@rev", vae = "sliced", te = "int8", cache = "off", graphs = "off"
++)
++FAMILY = "qwen-image-edit"
++TARGET = types.SimpleNamespace(device = "cuda", backend = "cuda", torch_device = "cuda:0")
++
++
++def _memory(total, taken = 900):
++    return dm.DeviceMemory("cuda", "cuda", "discrete_vram", total - taken, total)
++
++
++@pytest.fixture
++def card(monkeypatch, store):  # noqa: F811
++    """A load on a card of ``total`` MiB up to the point where the first picture may start."""
++    import torch
++
++    monkeypatch.setattr(dm, "_loaded_component_mib", lambda pipe: dict(LOADED))
++    monkeypatch.setattr(dm, "_pipe_denoisers_hold_torchao", lambda pipe: False)
++    monkeypatch.setattr(dm, "_pipe_denoisers_hold_packed", lambda pipe: True)
++    monkeypatch.setattr(dm, "denoiser_quant_label", lambda pipe: "gguf")
++    monkeypatch.setattr(dm, "_offload_groups", lambda module: [1])
++    monkeypatch.setattr(dm, "install_encode_release", lambda *a: 0)
++    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: 0)
++    kept = []
++
++    def keep(
++        module,
++        room,
++        device,
++        logger = None,
++        only = None,
++        last = None,
++    ):
++        kept.append(room)
++        return room
++
++    monkeypatch.setattr(dm, "_keep_groups_resident", keep)
++
++    def load(
++        total,
++        mode = None,
++        taken_later = 900,
++    ):
++        pipe = types.SimpleNamespace(
++            transformer = object(), _unsloth_peak_expects_cfg = True, _unsloth_loras = None
++        )
++        plan = dm.plan_diffusion_memory(
++            target = types.SimpleNamespace(supports_model_cpu_offload = True),
++            device_memory = _memory(total),
++            runtime_headroom_mib = dm.estimate_image_runtime_mib(
++                width = None, height = None, family = FAMILY
++            ),
++            requested_mode = mode,
++            **FILE_SIZES,
++        )
++        if (
++            total < 10_000
++        ):  # a part larger than the card: streamed, as refine_memory_plan_for_components decides
++            plan = dm.replace(plan, offload_policy = dm.OFFLOAD_STREAMING)
++        placed = dm.refine_plan_from_loaded_weights(
++            pipe, plan, family = FAMILY, speed_mode = "default", **LABELS
++        )
++        fs.remember(pipe, plan, placed, family = FAMILY, speed_mode = "default")
++        monkeypatch.setattr(
++            dm, "reclaimable_snapshot_device_memory", lambda target: _memory(total, taken_later)
++        )
++        return pipe, placed
++
++    return types.SimpleNamespace(load = load, kept = kept)
++
++
++def _picture(pipe, peak = PEAK):
++    family, label, speed = pipe._unsloth_peak_identity
++    mp.record(family = family, quant = label, speed_mode = speed, width = 1024, height = 1024, peak_mib = peak)
++
++
++def _settle(pipe, **kwargs):
++    return fs.settle(
++        pipe,
++        TARGET,
++        pipe._unsloth_peak_identity[1],
++        **{"ordinary": True, "reserve": diff._set_measured_reserve, **kwargs},
++    )
++
++
++@pytest.mark.parametrize("total", [16_376, 20_470, 24_564])
++def test_the_second_picture_has_the_blocks_a_later_load_has(card, total):
++    pipe, placed = card.load(total)
++    assert not placed.resident_transformer_mib and fs.waiting(pipe)
++    _picture(pipe)
++    kept = _settle(pipe)
++    _, later = card.load(total)
++    assert kept == card.kept[0] == later.resident_transformer_mib > 5_000
++    assert not fs.waiting(pipe)
++    assert _settle(pipe) == 0 and len(card.kept) == 1  # once per load
++
++
++def test_nothing_moves_before_a_peak_is_recorded(card):
++    pipe, _ = card.load(16_376)
++    assert _settle(pipe) == 0 and fs.waiting(pipe) and not card.kept
++    _picture(pipe)
++    assert _settle(pipe) > 0
++
++
++def test_memory_another_program_took_since_the_load_is_left_to_it(card):
++    pipe, _ = card.load(16_376, taken_later = 900 + 3_000)
++    _picture(pipe)
++    kept = _settle(pipe)
++    _, later = card.load(16_376)
++    assert kept == later.resident_transformer_mib - 3_000
++
++
++def test_a_card_without_room_keeps_streaming(card):
++    pipe, _ = card.load(8_188)
++    _picture(pipe)
++    assert _settle(pipe) == 0 and not card.kept
++
++
++def test_a_larger_request_and_loras_leave_it_to_a_later_picture(card):
++    pipe, _ = card.load(16_376)
++    _picture(pipe)
++    assert _settle(pipe, ordinary = False) == 0 and fs.waiting(pipe)
++    pipe._unsloth_loras = [("a", 1.0)]
++    assert _settle(pipe) == 0 and fs.waiting(pipe)
++    pipe._unsloth_loras = None
++    assert _settle(pipe) > 0
++
++
++def test_a_larger_picture_afterwards_streams_the_blocks_again(card):
++    pipe, _ = card.load(16_376)
++    assert dm.measured_request_extra_mib(pipe, width = 2048, height = 2048, cfg = True) == 0
++    _picture(pipe)
++    _settle(pipe)
++    assert dm.measured_request_extra_mib(pipe, width = 1024, height = 1024, cfg = True) == 0
++    assert dm.measured_request_extra_mib(pipe, width = 2048, height = 2048, cfg = True) > 5_000
++
++
++def test_recorded_step_graphs_are_dropped_before_the_blocks_move(card, monkeypatch):
++    from core.inference import diffusion_cuda_graph as graph
++
++    order = []
++    monkeypatch.setattr(graph, "holds_any_graph", lambda handles: bool(handles))
++    monkeypatch.setattr(graph, "reset_all", lambda handles, strict = False: order.append("reset"))
++    keep = dm._keep_groups_resident
++    monkeypatch.setattr(
++        dm, "_keep_groups_resident", lambda *a, **k: (order.append("keep"), keep(*a, **k))[1]
++    )
++    pipe, _ = card.load(16_376)
++    _picture(pipe)
++    assert _settle(pipe, graphs = (object(),)) > 0
++    assert order == ["reset", "keep"]
++
++
++def test_a_failure_leaves_the_model_streaming_and_is_not_tried_again(card, monkeypatch):
++    pipe, _ = card.load(16_376)
++    _picture(pipe)
++
++    def broken(*args, **kwargs):
++        raise RuntimeError("no")
++
++    monkeypatch.setattr(dm, "_keep_groups_resident", broken)
++    identity = pipe._unsloth_peak_identity
++    assert _settle(pipe) == 0 and not fs.waiting(pipe)
++    assert pipe._unsloth_peak_identity == identity
++    assert getattr(pipe, "_unsloth_measured_reserve", None) is None
++
++
++@pytest.mark.parametrize("mode", ["balanced", "low_vram"])
++def test_a_memory_mode_the_user_picked_stays_as_it_is(card, mode):
++    pipe, _ = card.load(16_376, mode)
++    assert not fs.waiting(pipe)
++
++
++def test_a_card_that_swaps_whole_parts_stays_as_it_is(card):
++    pipe, placed = card.load(16_376)
++    whole = dm.replace(placed, offload_policy = dm.OFFLOAD_MODEL)
++    pipe._unsloth_first_session = None
++    assert not fs.remember(pipe, whole, whole, family = FAMILY, speed_mode = "default")
++
++
++def test_two_cards_and_the_switch(card, monkeypatch):
++    from core.inference import diffusion_multigpu as multi
++
++    monkeypatch.setenv(fs.FIRST_SESSION_ENV, "0")
++    pipe, placed = card.load(16_376)
++    assert not fs.waiting(pipe)
++    monkeypatch.delenv(fs.FIRST_SESSION_ENV)
++    names = dict(family = FAMILY, speed_mode = "default")
++    monkeypatch.setattr(multi, "current_selection", lambda: object())
++    assert not fs.remember(pipe, placed, placed, **names)
++    monkeypatch.setattr(multi, "current_selection", lambda: None)
++    assert fs.remember(pipe, placed, placed, **names)
++
++
++@pytest.mark.parametrize(
++    "size, pictures, chunks, expected",
++    [
++        ((1024, 1024), 0, 1, True),
++        ((768, 512), 0, 1, True),
++        ((1536, 1024), 0, 1, False),
++        ((1024, 1024), 0, 2, False),
++        ((1024, 1024), 1024 * 1024, 1, False),
++        ((1024, 1024), 200_000, 1, True),
++    ],
++)
++def test_only_a_picture_the_placement_is_sized_for_moves_the_blocks(
++    monkeypatch, size, pictures, chunks, expected
++):
++    fam = detect_family("unsloth/Qwen-Image-2512-GGUF")
++    rows = [[("p", i) for i in range(chunks)]]
++    sized = diff._first_session_sized("txt2img", None, *size, fam, rows, pictures, None)
++    assert sized is expected
