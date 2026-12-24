@@ -9400,6 +9400,7 @@ export const en = {
     },
     filter: {
       format: "Format",
+      modality: "Modality",
       ariaLabel: "Filter: {format}",
       ariaLabelFit: "Filter: {format}, only models that fit",
       fitOnly: "Only show models that fit",

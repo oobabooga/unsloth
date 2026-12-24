@@ -9001,6 +9001,7 @@ export const ru = {
     },
     filter: {
       format: "Формат",
+      modality: "Модальность",
       ariaLabel: "Фильтр: {format}",
       ariaLabelFit: "Фильтр: {format}, только подходящие по памяти модели",
       fitOnly: "Показывать только подходящие по памяти модели",

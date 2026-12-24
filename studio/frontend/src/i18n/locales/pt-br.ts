@@ -9006,6 +9006,7 @@ export const ptBR = {
     },
     filter: {
       format: "Formato",
+      modality: "Modalidade",
       ariaLabel: "Filtro: {format}",
       ariaLabelFit: "Filtro: {format}, só modelos que cabem",
       fitOnly: "Mostrar só modelos que cabem",

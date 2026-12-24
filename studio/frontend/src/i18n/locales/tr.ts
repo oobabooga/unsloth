@@ -9363,6 +9363,7 @@ export const tr = {
     },
     filter: {
       format: "Biçim",
+      modality: "Modalite",
       ariaLabel: "Filtre: {format}",
       ariaLabelFit: "Filtre: {format}, yalnızca sığan modeller",
       fitOnly: "Yalnızca sığan modelleri göster",

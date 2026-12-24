@@ -9414,6 +9414,7 @@ export const uk = {
     },
     filter: {
       format: "Формат",
+      modality: "Модальність",
       ariaLabel: "Фільтр: {format}",
       ariaLabelFit: "Фільтр: {format}, лише моделі, що вміщуються",
       fitOnly: "Показувати лише моделі, що вміщуються",
