@@ -32,7 +32,7 @@ import time
 import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from core.inference.inference_gate import holds_inference, pauses_background_embedding
 from core.inference.diffusion_auto_policy import build_resolved_record, format_generation_for_log
@@ -92,6 +92,9 @@ from core.inference.diffusion_memory import (
     OFFLOAD_MODEL,
     OFFLOAD_NONE,
     OFFLOAD_SEQUENTIAL,
+    carry_load_budget,
+    _vram_budget_fraction,
+    vram_budget_scope,
 )
 from core.inference import sd_cpp_args as sd_cpp_args_mod
 from core.inference.sd_cpp_args import (
@@ -2293,6 +2296,20 @@ _REPEATED_DEVICE_LOSS_HINT = (
 )
 
 
+# Must match no failure marker.
+_LOW_VRAM_BUDGET_HINT = (
+    "The VRAM Budget setting leaves this render too little memory. Raise the VRAM Budget and load the model again, "
+    "or lower the resolution."
+)
+
+
+def _with_low_vram_budget_hint(state: Any, exc: Exception) -> Exception:
+    """``exc``, naming the VRAM Budget when sd.cpp declined the render under a cap that setting imposed."""
+    if state.vram_budget_flags and sd_cpp_args_mod.is_vram_refusal_text(str(exc)):
+        return RuntimeError(f"{exc} {_LOW_VRAM_BUDGET_HINT}")
+    return exc
+
+
 def _device_loss_cpu_fallback_applies(state: Any) -> bool:
     """Repeated device loss: CPU-torch Vulkan route only, fallback enabled, no user-picked GPU."""
     if getattr(state, "device", None) != "vulkan" or getattr(state, "off_torch_device", None):
@@ -3158,6 +3175,10 @@ class _SdState:
     vae_format: Optional[str] = None
     native_speed: str = "off"
     offload_flags: tuple[str, ...] = ()
+    # ``--max-vram`` from a lowered VRAM Budget, kept apart so status still reports only real offload.
+    vram_budget_flags: tuple[str, ...] = ()
+    # ``_image_vram_budget_flags`` bound to the budget this load began with; replicas start later, on plain threads.
+    load_vram_budget_flags: Optional[Callable[..., list[str]]] = None
     threads: Optional[int] = None
     sampling_method: Optional[str] = None
     flow_shift: Optional[float] = None
@@ -3314,6 +3335,64 @@ def _resolved_server_physical_gpu_id(
         if not any(device_name in spec for spec in specs):
             return None
     return visible[local_ordinal]
+
+
+def _image_card_memory_bytes(
+    device: str, ordinal: Optional[int], pinned: bool
+) -> tuple[Optional[int], Optional[int]]:
+    """(free, total) of the card this load renders on, read with no CUDA context; (None, None) when it is not one
+    known card (an unpinned multi-GPU box lets sd.cpp pick)."""
+    from .video import _h3_card_memory_bytes, _h3_visible_card_count
+
+    if not pinned and _h3_visible_card_count(device) != 1:
+        return None, None
+    return _h3_card_memory_bytes(device, ordinal if pinned else None, allow_context = False)
+
+
+def _image_vram_budget_flags(
+    binary: Optional[str],
+    device: str,
+    ordinal: Optional[int],
+    flags: Sequence[str],
+    off_torch: Any = None,
+    *,
+    masked: bool = False,
+) -> list[str]:
+    """``--max-vram`` for a VRAM Budget the user lowered below the default, else nothing (the argv is unchanged).
+    ``masked``: the child sees only ``ordinal``'s card, so its argv carries no pin.
+
+    Gated on the lowered budget, not applied in auto: a budget under the model's size makes sd.cpp segment the graph
+    and move weights per segment, which is slower than a resident render. CUDA / ROCm only, where the card is read."""
+    if device != "cuda" or off_torch is not None:
+        return []
+    try:
+        from utils.vram_budget_settings import VRAM_FRACTION_DEFAULT
+
+        # Without this load's scope, both reads answer with the budget a retained video pipeline loaded under.
+        in_scope = vram_budget_scope("image", load = True)
+        fraction = in_scope(_vram_budget_fraction)()
+    except Exception:  # noqa: BLE001 -- an unreadable setting keeps the base argv
+        return []
+    if fraction >= VRAM_FRACTION_DEFAULT:
+        return []
+    pinned = ordinal is not None and (masked or "--backend" in flags)
+    free, total = in_scope(_image_card_memory_bytes)(device, ordinal, pinned)
+    out = sd_cpp_args_mod.lowered_vram_budget_flags(
+        flags,
+        free_bytes = free,
+        total_bytes = total,
+        fraction = fraction,
+        default = VRAM_FRACTION_DEFAULT,
+        options = sd_cpp_graph_cut_options(binary),
+    )
+    logger.info(
+        "sd_cpp.vram_budget: %s (budget %.3f, free %s, total %s)",
+        " ".join(out) or "no --max-vram",
+        fraction,
+        free,
+        total,
+    )
+    return out
 
 
 def _memory_policy(memory_mode: Optional[str], cpu_offload: bool) -> str:
@@ -4302,7 +4381,7 @@ class SdCppDiffusionBackend:
             )
 
         account_thread(
-            target = hub_replay.carry(self._run_load),
+            target = carry_load_budget(hub_replay.carry(self._run_load)),
             kwargs = dict(
                 repo_id = repo_id,
                 display_repo_id = display_repo_id,
@@ -4650,6 +4729,10 @@ class SdCppDiffusionBackend:
                 # A new checkpoint gets a fresh GPU try: the old abort says nothing about it.
                 self._cpu_backend_forced = False
                 server: Optional[SdCppServer] = None
+                vram_budget_flags: tuple[str, ...] = ()
+                load_vram_budget_flags = vram_budget_scope("image", load = True)(carry_load_budget)(
+                    _image_vram_budget_flags
+                )
                 if mode == "server":
                     assert server_binary is not None
                     # Re-resolve under the reader claim, held until _pending_server is published; an install may have swept this path during the download.
@@ -4706,6 +4789,18 @@ class SdCppDiffusionBackend:
                         server_offload = _offload_with_device_pin_impl(
                             offload, server_binary, _pin_ordinal(), *_split_arg()
                         )
+                        # Read after the old server stopped, so its weights are not counted as used.
+                        masked = _masked_primary()
+                        vram_budget_flags = tuple(
+                            load_vram_budget_flags(
+                                server_binary,
+                                device,
+                                _pin_ordinal() if masked is None else masked,
+                                server_offload,
+                                off_torch,
+                                masked = masked is not None,
+                            )
+                        )
                         spawn_env = _with_mask(
                             _sd_cpp_spawn_env(
                                 off_torch,
@@ -4719,7 +4814,7 @@ class SdCppDiffusionBackend:
                         server.start(
                             files,
                             vae_format = fam.sd_cpp_vae_format,
-                            offload = server_offload,
+                            offload = [*server_offload, *vram_budget_flags],
                             native_speed = native_speed,
                             threads = _default_threads(),
                             env = spawn_env,
@@ -4793,6 +4888,16 @@ class SdCppDiffusionBackend:
                         *_split_arg(),
                     )
                 )
+                if mode == "oneshot":
+                    vram_budget_flags = tuple(
+                        load_vram_budget_flags(
+                            getattr(engine, "binary", None),
+                            device,
+                            _pin_ordinal(),
+                            committed_offload_flags,
+                            off_torch,
+                        )
+                    )
                 # Recomputed for what is committed: a deferred install or the one-shot fallback can move placement.
                 spawn_env = _sd_cpp_spawn_env(
                     off_torch,
@@ -4818,6 +4923,8 @@ class SdCppDiffusionBackend:
                     native_speed = native_speed,
                     # Pinned to the binary this load committed to, since a deferred install or fallback may change it.
                     offload_flags = committed_offload_flags,
+                    vram_budget_flags = vram_budget_flags,
+                    load_vram_budget_flags = load_vram_budget_flags,
                     threads = _default_threads(),
                     sampling_method = fam.sd_cpp_sampling_method,
                     flow_shift = fam.sd_cpp_flow_shift,
@@ -4901,7 +5008,7 @@ class SdCppDiffusionBackend:
                     return
                 page_read_ahead.loaded("images")
                 logger.info(
-                    "sd_cpp.loaded: repo=%s gguf=%s device=%s mode=%s speed=%s offload_flags=%s",
+                    "sd_cpp.loaded: repo=%s gguf=%s device=%s mode=%s speed=%s offload_flags=%s%s",
                     state.repo_id,
                     state.gguf_filename,
                     f"{state.device} ({state.off_torch_device}, outside torch)"
@@ -4910,6 +5017,9 @@ class SdCppDiffusionBackend:
                     state.mode,
                     state.native_speed,
                     without_device_backend_flags(state.offload_flags) or "none",
+                    f" vram_budget={' '.join(state.vram_budget_flags)}"
+                    if state.vram_budget_flags
+                    else "",
                 )
         except SdCppCancelled:
             return
@@ -5849,11 +5959,16 @@ class SdCppDiffusionBackend:
             raise SdCppCancelled("the load was unloaded before the replica started")
         env = dict(state.child_env)
         env["CUDA_VISIBLE_DEVICES"] = sd_cpp_replicas.cuda_mask_entry(lane.ordinal)
+        offload = list(without_device_backend_flags(state.offload_flags))
+        # The primary's cap was read from its own card.
+        vram_budget_flags = state.load_vram_budget_flags(
+            binary, state.device, lane.ordinal, offload, masked = True
+        )
         server.start(
             state.files,
             vae_format = state.vae_format,
             # No --backend pin: inside the mask the card is the child's only device (the one-card argv).
-            offload = list(without_device_backend_flags(state.offload_flags)),
+            offload = [*offload, *vram_budget_flags],
             native_speed = state.native_speed,
             threads = state.threads,
             env = env,
@@ -5867,6 +5982,7 @@ class SdCppDiffusionBackend:
             physical_gpu_id = _split_physical_gpu_id(lane.ordinal),
             multi_gpu = None,
             split_physical_gpu_id = None,
+            vram_budget_flags = tuple(vram_budget_flags),
             child_env = tuple(sorted(env.items())),
         )
         return _SdCppReplicaLane(lane_state)
@@ -6086,7 +6202,7 @@ class SdCppDiffusionBackend:
                             )
                             vram_restarted = server is not None
                         if server is None:
-                            raise exc
+                            raise _with_low_vram_budget_hint(state, exc)
                         old_server = state.server
                         state = replace(state, server = server)
                         if vram_budget is not None:
@@ -6277,14 +6393,16 @@ class SdCppDiffusionBackend:
             return None, None
         planned = dict(getattr(state.server, "planned_free_vram_mib", None) or {})
         budget = state.vram_budget or sd_cpp_args_mod.image_vram_retry_budget(
-            planned, _backend_devices(state.offload_flags)
+            planned,
+            _backend_devices(state.offload_flags),
+            cap_gib = sd_cpp_args_mod.explicit_max_vram_gib(state.vram_budget_flags),
         )
         if budget is None or ("=" in budget and not _layer_split_supported(binary)):
             return None, None
         if not self._begin_replacement(state):
             return None, None
         logger.warning(
-            "sd-server refused the render for VRAM; restarting it with --max-vram %s (half the free VRAM this "
+            "sd-server refused the render for VRAM; restarting it with --max-vram %s (at most half the free VRAM this "
             "load first planned with; the refusing server planned with, in MiB: %s) and retrying once. "
             "Details: %s",
             budget,
@@ -6521,7 +6639,7 @@ class SdCppDiffusionBackend:
                         state.files,
                         params,
                         output_path = out_path,
-                        offload = list(state.offload_flags) or None,
+                        offload = [*state.offload_flags, *state.vram_budget_flags] or None,
                         native_speed = state.native_speed,
                         threads = state.threads,
                         extra_args = extra_args or None,
@@ -6544,7 +6662,7 @@ class SdCppDiffusionBackend:
                             and not cancel.is_set()
                             and sd_cpp_args_mod.latch_metal_te_on_cpu()
                         ):
-                            raise
+                            raise _with_low_vram_budget_hint(state, exc)
                         logger.warning(
                             "sd-cli aborted on an op Metal cannot run; retrying with the text encoder on the CPU. "
                             "Details: %s",
