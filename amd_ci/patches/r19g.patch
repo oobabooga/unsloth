@@ -1,0 +1,419 @@
+diff --git a/studio/backend/core/inference/video_minimax_h3_te.py b/studio/backend/core/inference/video_minimax_h3_te.py
+index a4f2e7241a5..40cb01f1615 100644
+--- a/studio/backend/core/inference/video_minimax_h3_te.py
++++ b/studio/backend/core/inference/video_minimax_h3_te.py
+@@ -1293,6 +1293,9 @@ def stream_h3_text_encoder(
+ H3_TE_RESIDENT_ENV = "UNSLOTH_H3_TE_RESIDENT"
+ _H3_TE_RESIDENT_MIN_MIB = 1024
+ _H3_TE_COPY_THREADS = 4
++# Windows charges the copy to its commit limit beside the mapping (128 GB PC: 21 of the last 36 GiB, and long clips
++# failed), and freeing it later did not bring that back. "0" copies there as elsewhere.
++H3_TE_WINDOWS_MAPPED_ENV = "UNSLOTH_H3_TE_WINDOWS_MAPPED"
+ 
+ 
+ def h3_te_resident_enabled() -> bool:
+@@ -1306,6 +1309,26 @@ def h3_te_resident_enabled() -> bool:
+     )
+ 
+ 
++def _stays_mapped_on_windows(
++    need_mib: int, total_mib: Optional[int], available_mib: Optional[int], commit_mib: Optional[int]
++) -> bool:
++    """Whether Windows (the only host with a ``commit_mib``) has free RAM for all ``need_mib`` above the load's
++    reserve: its file cache then keeps the conditioner between prompts, without a copy."""
++    import os
++
++    from .diffusion_small_host import encoder_resident_keep_mib
++
++    if commit_mib is None or available_mib is None:
++        return False
++    if os.environ.get(H3_TE_WINDOWS_MAPPED_ENV, "").strip().lower() in ("0", "off", "false", "no"):
++        return False
++    return 0 < need_mib <= int(available_mib) - encoder_resident_keep_mib(total_mib)
++
++
++def _host_mib(hosts: list) -> int:
++    return -(-sum(h.numel() * h.element_size() for h in hosts) // (1 << 20))
++
++
+ def _streamed_host_tensors(target: Any, groups: Optional[list] = None) -> list:
+     """(group, tensor, host) pageable CPU tensors, language model first: vision is only read for image prompts."""
+     import torch
+@@ -1357,16 +1380,6 @@ def keep_h3_te_resident(
+         target = getattr(text_encoder, "model", None)
+         if target is None:
+             return 0
+-        # the copy reads the rest itself; two readers would split the disk queue
+-        prefetched = _stop_h3_te_prefetch(target)
+-        if not h3_te_resident_enabled():
+-            return 0
+-        undo = _undo_list(target)  # marks the share as managed: later calls top it up
+-        copied_ids = {id(e[3]) for e in undo}
+-        entries = [e for e in _streamed_host_tensors(target, groups) if id(e[2]) not in copied_ids]
+-        need = -(-sum(h.numel() * h.element_size() for _g, _t, h in entries) // (1 << 20))
+-        if need <= 0:
+-            return 0
+         from .diffusion_small_host import (
+             encoder_resident_share_mib,
+             host_commit_mib,
+@@ -1378,6 +1391,31 @@ def keep_h3_te_resident(
+             commit = host_commit_mib()
+         else:
+             total, available, commit = host_ram
++        copied_ids = {id(e[3]) for e in getattr(target, _TE_RESIDENT_UNDO_ATTR, None) or ()}
++        entries = [e for e in _streamed_host_tensors(target, groups) if id(e[2]) not in copied_ids]
++        need = _host_mib([e[2] for e in entries])
++        if (
++            h3_te_resident_enabled()
++            and not copied_ids
++            and _stays_mapped_on_windows(need, total, available, commit)
++        ):
++            # Not marked as managed, so no top-up before a clip copies it; a running read-ahead goes on.
++            if logger is not None:
++                logger.info(
++                    "video.h3_te_resident: the conditioner stays memory-mapped (%d MiB available host RAM hold its "
++                    "%d MiB in the file cache, %d MiB of Windows commit left)",
++                    available,
++                    need,
++                    commit,
++                )
++            return 0
++        # the copy reads the rest itself; two readers would split the disk queue
++        prefetched = _stop_h3_te_prefetch(target)
++        if not h3_te_resident_enabled():
++            return 0
++        undo = _undo_list(target)  # marks the share as managed: later calls top it up
++        if need <= 0:
++            return 0
+         share, why = encoder_resident_share_mib(
+             need,
+             host_total_mib = total,
+@@ -1623,6 +1661,7 @@ class _TEPrefetch:
+         after: Any = None,
+         budget: Optional[int] = None,
+         logger: Any = None,
++        hold: Optional[list] = None,
+     ):
+         import threading
+ 
+@@ -1630,6 +1669,7 @@ class _TEPrefetch:
+         self.after = after
+         self.budget = budget
+         self.logger = logger
++        self.hold = hold  # Windows: the storages whose addresses are read (ranges without a path)
+         self.read = 0
+         self.started_at: Optional[float] = None
+         self.seconds = 0.0
+@@ -1656,7 +1696,7 @@ class _TEPrefetch:
+             try:
+                 for path, offset, nbytes in self.ranges:
+                     fd = fds.get(path)
+-                    if fd is None:
++                    if fd is None and path is not None:
+                         fd = fds[path] = os.open(path, os.O_RDONLY)
+                     end = offset + nbytes
+                     pos = offset
+@@ -1665,6 +1705,12 @@ class _TEPrefetch:
+                             self.budget is not None and self.read >= self.budget
+                         ):
+                             return
++                        if path is None:
++                            n = min(_TE_PREFETCH_CHUNK, end - pos)
++                            _prefetch_virtual_memory(pos, n)
++                            pos += n
++                            self.read += n
++                            continue
+                         n = os.preadv(fd, [view[: min(_TE_PREFETCH_CHUNK, end - pos)]], pos)
+                         if n <= 0:
+                             break
+@@ -1679,21 +1725,44 @@ class _TEPrefetch:
+         except Exception as exc:  # noqa: BLE001 -- read-ahead only: the copy faults the pages itself
+             if self.logger is not None:
+                 self.logger.warning("video.h3_te_prefetch: stopped: %s", exc)
++        finally:
++            if self.hold is not None:
++                self.hold = None
++                if not self._stop.is_set():
++                    self._report()
+ 
+     def stop(self, timeout: float = 5.0) -> None:
+         self.stopped = self._thread.is_alive()
+         self._stop.set()
+         if self._thread.is_alive():
+             self._thread.join(timeout)
++        self._report(" (stopped by the resident copy)" if self.stopped else "")
++
++    def _report(self, how: str = "") -> None:
+         if self.logger is not None:
+             self.logger.info(
+                 "video.h3_te_prefetch: %d MiB of the conditioner read ahead in %.1f s%s",
+                 self.read >> 20,
+                 self.seconds,
+-                " (stopped by the resident copy)" if self.stopped else "",
++                how,
+             )
+ 
+ 
++def _prefetch_virtual_memory(address: int, nbytes: int) -> None:
++    """Windows: read mapped file pages into the file cache with large requests; charged to no commit."""
++    import ctypes
++
++    class _Range(ctypes.Structure):
++        _fields_ = [("address", ctypes.c_void_p), ("nbytes", ctypes.c_size_t)]
++
++    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
++    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
++    prefetch = kernel32.PrefetchVirtualMemory
++    prefetch.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_ulong]
++    if not prefetch(kernel32.GetCurrentProcess(), 1, ctypes.byref(_Range(address, nbytes)), 0):
++        raise OSError(f"PrefetchVirtualMemory: Windows error {ctypes.get_last_error()}")
++
++
+ def start_h3_te_prefetch(
+     text_encoder: Any,
+     *,
+@@ -1706,21 +1775,33 @@ def start_h3_te_prefetch(
+         if target is None or not h3_te_prefetch_enabled() or not h3_te_resident_enabled():
+             return None
+         _stop_h3_te_prefetch(target)
+-        ranges = _host_file_ranges(
+-            [h for _g, _t, h in _streamed_host_tensors(target)], _file_mappings()
+-        )
+-        total = sum(r[2] for r in ranges)
+-        if total <= 0:
+-            return None
+-        from .diffusion_small_host import encoder_resident_keep_mib, host_ram_mib
++        from .diffusion_small_host import encoder_resident_keep_mib, host_commit_mib, host_ram_mib
+ 
++        hosts = [h for _g, _t, h in _streamed_host_tensors(target)]
+         host_total, available = host_ram_mib()
+-        if available is None:
++        # No copy will read the file there: without this a first prompt on cold files faults it in page by page.
++        windows = _stays_mapped_on_windows(
++            _host_mib(hosts), host_total, available, host_commit_mib()
++        )
++        ranges = _host_file_ranges(hosts, [(0, 1 << 64, 0, None)] if windows else _file_mappings())
++        total = sum(r[2] for r in ranges)
++        if total <= 0 or available is None:
+             return None
+         budget = min(total, max(0, available - encoder_resident_keep_mib(host_total)) << 20)
+         if budget < (_H3_TE_RESIDENT_MIN_MIB << 20):
+             return None
+-        prefetch = _TEPrefetch(ranges, after = after, budget = budget, logger = logger)
++        prefetch = _TEPrefetch(
++            ranges,
++            after = after,
++            budget = budget,
++            logger = logger,
++            hold = [h.untyped_storage() for h in hosts] if windows else None,
++        )
++        if windows:
++            import weakref
++
++            # nothing else stops it: an unload or a stopped load must not wait for the disk to let go of the file
++            weakref.finalize(target, prefetch._stop.set)
+         setattr(target, _TE_PREFETCH_ATTR, prefetch)
+         prefetch.start()
+         if logger is not None:
+diff --git a/studio/backend/tests/test_h3_te_windows_mapped.py b/studio/backend/tests/test_h3_te_windows_mapped.py
+new file mode 100644
+index 00000000000..6ea7ecfe23a
+--- /dev/null
++++ b/studio/backend/tests/test_h3_te_windows_mapped.py
+@@ -0,0 +1,196 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Windows: the streamed MiniMax-H3 conditioner stays on its file when free RAM can hold it, and the file is read ahead.
++Host readings are those of a 128 GB PC. On Windows the read-ahead tests make the real system call."""
++
++from __future__ import annotations
++
++import ctypes
++import gc
++import sys
++import threading
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++import core.inference.diffusion_small_host as sh  # noqa: E402
++import core.inference.video_minimax_h3_te as te  # noqa: E402
++from test_video_h3_te_resident import SPECS, _fake_encoder, _mmap_tensors  # noqa: E402
++
++TOTAL, AVAILABLE, COMMIT = 130_750, 88_032, 36_934
++WINDOWS = sys.platform == "win32"
++
++
++@pytest.fixture(autouse = True)
++def _pc(monkeypatch):
++    for name in (
++        te.H3_TE_RESIDENT_ENV,
++        te.H3_TE_PREFETCH_ENV,
++        "UNSLOTH_H3_TE_WINDOWS_MAPPED",
++        sh.HOST_RAM_LIMIT_ENV,
++    ):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(te, "_H3_TE_RESIDENT_MIN_MIB", 1)
++    monkeypatch.setattr(sh, "host_ram_mib", lambda: (TOTAL, AVAILABLE))
++    monkeypatch.setattr(sh, "host_commit_mib", lambda: COMMIT)
++
++
++@pytest.fixture
++def encoder(tmp_path, monkeypatch):
++    model, groups = _fake_encoder(_mmap_tensors(tmp_path, SPECS)[1])
++    monkeypatch.setattr("core.inference.diffusion_memory._offload_groups", lambda _m: groups)
++    return model, groups
++
++
++def _hosts(groups):
++    return [next(iter(g.cpu_param_dict.values())).data_ptr() for g in groups]
++
++
++def test_neither_the_load_nor_a_clip_copies_what_free_ram_holds(encoder):
++    model, groups = encoder
++    before = _hosts(groups)
++    assert te.keep_h3_te_resident(model) == 0
++    assert te.top_up_h3_te_resident(model) == 0  # what H3Residency.fit calls before a clip
++    assert _hosts(groups) == before
++
++
++@pytest.mark.parametrize("case", ["linux", "short RAM", "switch"])
++def test_every_other_host_copies_as_before(encoder, monkeypatch, case):
++    model, groups = encoder
++    available = sh.encoder_resident_keep_mib(TOTAL) + 2 if case == "short RAM" else AVAILABLE
++    commit = None if case == "linux" else COMMIT
++    if case == "switch":
++        monkeypatch.setenv("UNSLOTH_H3_TE_WINDOWS_MAPPED", "0")
++    before = _hosts(groups)
++    copied = te.keep_h3_te_resident(model, host_ram = (TOTAL, available, commit))
++    assert copied == (2 if case == "short RAM" else 3)
++    assert sum(a != b for a, b in zip(before, _hosts(groups))) == copied
++
++
++def test_a_share_copied_at_the_load_is_still_topped_up(encoder):
++    model, groups = encoder
++    short = sh.encoder_resident_keep_mib(TOTAL) + 2
++    assert te.keep_h3_te_resident(model, host_ram = (TOTAL, short, COMMIT)) == 2
++    before = _hosts(groups)
++    assert te.top_up_h3_te_resident(model) == 1
++    assert sum(a != b for a, b in zip(before, _hosts(groups))) == 1
++
++
++def test_the_weights_read_from_the_file_are_the_same(tmp_path, monkeypatch):
++    pytest.importorskip("diffusers")
++    from diffusers.hooks import apply_group_offloading
++    from safetensors.torch import load_file, save_file
++
++    torch.manual_seed(0)
++    model = torch.nn.Sequential(torch.nn.Linear(512, 1024), torch.nn.Linear(1024, 512))
++    path = tmp_path / "m.safetensors"
++    save_file(model.state_dict(), str(path))
++    model.load_state_dict(load_file(str(path)), assign = True)
++    x = torch.randn(3, 512)
++    ref = model(x)
++    cpu = torch.device("cpu")
++    apply_group_offloading(model, onload_device = cpu, offload_device = cpu, offload_type = "leaf_level")
++    before = [p.data_ptr() for p in model.parameters()]
++    assert te.keep_h3_te_resident(SimpleNamespace(model = model)) == 0
++    assert [p.data_ptr() for p in model.parameters()] == before
++    assert torch.equal(model(x), ref)
++
++
++class _Kernel32:
++    """Records what PrefetchVirtualMemory is asked for; on Windows it asks the system too."""
++
++    def __init__(self, ok = 1):
++        self.spans = []
++        real = ctypes.WinDLL("kernel32", use_last_error = True) if WINDOWS else None
++
++        def prefetch(process, count, ranges, flags):
++            entry = ranges._obj
++            self.spans.append((entry.address, entry.nbytes))
++            if real is None or not ok:
++                return ok
++            call = real.PrefetchVirtualMemory
++            call.argtypes = prefetch.argtypes
++            return call(process, count, ranges, flags)
++
++        def current_process():
++            return ctypes.c_void_p(-1).value
++
++        self.PrefetchVirtualMemory = prefetch
++        self.GetCurrentProcess = current_process
++
++
++@pytest.fixture
++def kernel32(monkeypatch):
++    fake = _Kernel32()
++    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: fake, raising = False)
++    if not WINDOWS:
++        monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising = False)
++    return fake
++
++
++def _logger(lines):
++    say = lambda m, *a: lines.append(m % a)  # noqa: E731
++    return SimpleNamespace(info = say, warning = say)
++
++
++def test_the_file_is_read_ahead_after_the_pins_and_the_load_lets_it_finish(
++    encoder, monkeypatch, kernel32
++):
++    model, groups = encoder
++    monkeypatch.setattr(te, "_TE_PREFETCH_CHUNK", 1 << 20)
++    pinned, lines = threading.Event(), []
++    reader = te.start_h3_te_prefetch(
++        model, after = SimpleNamespace(join = lambda: pinned.wait(10)), logger = _logger(lines)
++    )
++    assert te.keep_h3_te_resident(model) == 0
++    assert kernel32.spans == []
++    pinned.set()
++    reader._thread.join(10)
++    assert sorted(kernel32.spans) == sorted((ptr, 1 << 20) for ptr in _hosts(groups))
++    assert reader.read == 3 << 20 and reader.hold is None
++    assert "3 MiB of the conditioner read ahead" in lines[-1]
++
++
++def test_an_unload_ends_the_reading_and_lets_go_of_the_file(encoder, monkeypatch, kernel32):
++    model, _groups = encoder
++    pinned = threading.Event()
++    reader = te.start_h3_te_prefetch(model, after = SimpleNamespace(join = lambda: pinned.wait(10)))
++    model.model = None
++    gc.collect()
++    assert reader._stop.is_set()
++    pinned.set()
++    reader._thread.join(10)
++    assert kernel32.spans == [] and reader.hold is None
++
++
++def test_the_reading_ends_when_the_load_copies_after_all(encoder, kernel32):
++    model, _groups = encoder
++    pinned = threading.Event()
++    reader = te.start_h3_te_prefetch(model, after = SimpleNamespace(join = pinned.wait))
++    threading.Timer(0.2, pinned.set).start()
++    short = sh.encoder_resident_keep_mib(TOTAL) + 2
++    assert te.keep_h3_te_resident(model, host_ram = (TOTAL, short, COMMIT)) == 2
++    assert not reader._thread.is_alive() and kernel32.spans == []
++
++
++def test_a_refused_call_only_warns(encoder, monkeypatch):
++    fake, lines = _Kernel32(ok = 0), []
++    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: fake, raising = False)
++    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising = False)
++    te.start_h3_te_prefetch(encoder[0], logger = _logger(lines))._thread.join(10)
++    assert len(fake.spans) == 1
++    assert any("PrefetchVirtualMemory: Windows error 87" in line for line in lines)
++
++
++def test_no_windows_reading_where_the_copy_reads_the_file(encoder, monkeypatch, kernel32):
++    monkeypatch.setenv("UNSLOTH_H3_TE_WINDOWS_MAPPED", "0")
++    reader = te.start_h3_te_prefetch(encoder[0])
++    if reader is not None:  # Linux: the same file through /proc/self/maps
++        reader._thread.join(10)
++        assert all(path for path, _at, _n in reader.ranges)
++    assert kernel32.spans == []
