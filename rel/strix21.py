@@ -4,6 +4,7 @@
 S UD-IQ3_XXS, 1 slot, MTP, picture model on the GPU (today 55,552 tokens)      T UD-Q3_K_XL, 4 slots, MTP, picture model on the GPU (today 244,736 tokens without the drafter)
 U UD-Q4_K_XL, 4 slots, MTP, 208,384 tokens: the plan of today, which row 670 keeps (some experts and the picture model in system RAM)
 THIS RUN (lc) asks one question: does a 64 GB PC swap? The first run left the load only 53,700 MiB of RAM, because the ballast that holds the pool to 31,438 MiB takes 70,800 of the runner's 128 GB. A 64 GB PC has 61,412. So the ballast holds 7,717 MiB less here; the launch lines of S and T are fixed, U's --fit-target is raised by the same amount, so the loads take what they take on the PC. S and T are the final plans (the pinned input tables count as GPU memory).
+S and T also read 60 ordinary prompts before the repeated texts (rule of 06:43): the value that counts is the lowest free GPU memory of the last part, at least 256 MiB.
 LIMIT for this run, written before it (06:50 PST): the pages swapped out while a load runs stay under 25,600 (100 MiB), MemAvailable stays above 1,024 MiB.
 RAM: MemAvailable, swap used and pages swapped out 5 times a second. The runner has 128 GB, so the result is what the load TAKES (+ the lookup table, which is a mapped file and counts as available), to compare with the 61,412 MiB of a 64 GB PC.
 Each start as in run21.py: a prompt that fills 95% of the context, 4 chats at once, a picture, 4 long chats, two pictures, a repeated text, 4 repeated texts.

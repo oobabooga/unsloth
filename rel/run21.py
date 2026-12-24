@@ -71,6 +71,8 @@ def session(BIN, MD, cell, r):
                 W.ph = "4 long chats"; n = int(0.238 * ctx)
                 with cf.ThreadPoolExecutor(4) as ex: X["req"]["4 long chats"] = list(ex.map(lambda i: ask(U("Long chat %d of start %d.\n\n" % (i, r) + cut(n, i * n // 2 + 333 * r) + "\n\nWrite about the text."), 200), range(4)))
             W.ph = "2 pictures"; X["req"]["2 pictures"] = [pic(1), pic(2)]; time.sleep(1)
+            if cell in ("S", "T"): # rule of 12-24 06:43: about 60 ordinary prompts of 3,000 to 9,000 tokens, then repeated texts, lowest free memory at the END
+                W.ph = "60 prompts"; X["req"]["60 prompts"] = [ask(U("Paper %d of start %d.\n\n" % (i, r) + cut(3000 + (1709 * i) % 5900, (5231 * i + 911 * r) % (len(TK) - 9000)) + "\n\nWhat is it about?"), 24) for i in range(60)]
             if cell != "P": # added 05:20 PST after the runs on pod 10003: guessed text (n-gram drafts of up to 64 tokens) needs buffers for many output rows, one draft of 25 tokens took 42 MiB there
                 rep = lambda i, n: ask(U("Repeat the following text word for word, without any comment.\n\n" + cut(n, 9000 * i + 555 * r)), 1500, True)
                 W.ph = "repeat"; X["req"]["repeat"] = [rep(1, 900)]; W.ph = "4 repeats"
