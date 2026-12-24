@@ -114,4 +114,7 @@ def sft(bits, seed):
 out("TREES", unsloth=os.path.dirname(unsloth.__file__), zoo=os.path.dirname(unsloth_zoo.__file__), hook4bit="_unsloth_fused_lora_forward" in open(os.path.join(os.path.dirname(unsloth_zoo.__file__), "compiler.py")).read() and '("Linear", "Linear4bit")' in open(os.path.join(os.path.dirname(unsloth_zoo.__file__), "compiler.py")).read())
 a = sys.argv
 if a[1] == "time": timing(a[2], 0.05 if "dropout" in a else 0.0)
+if a[1:] == ["time", "4bit", "dropout"] and not TINY:  # the seventh case, in a process of its own
+    import subprocess; sys.stdout.flush(); sys.exit(subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "time", "bf16", "dropout"]).returncode)
+if a[1] == "time": pass
 else: sft(a[2], int(a[3]))
