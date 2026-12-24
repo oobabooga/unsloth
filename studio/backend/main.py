@@ -3148,6 +3148,67 @@ def _get_cached_system_gpu_info(
         return combined_info
 
 
+def _dedicated_inference_gpu_count() -> int:
+    """Dedicated cards llama.cpp or torch can load on, APUs and iGPUs not counted: decides the Keep multiple models loaded default."""
+    import logging
+    from collections import Counter
+
+    from core.inference.flux3_prompt_upsampler import _vulkan_row_vendor
+    from core.inference.host_pinning import xpu_is_integrated
+
+    # Any age: loads read this, and a stale count beats re-running nvidia-smi under the cache lock. Cold, it probes once.
+    cached = _system_gpu_cache
+    if cached is not None:
+        infos = cached[1]
+    else:
+        infos = _get_cached_system_gpu_info(logging.getLogger(__name__))
+
+    def vendors(info: dict) -> Counter:
+        backend = {"cuda": "nvidia", "rocm": "amd", "xpu": "intel"}.get(info.get("backend"))
+        found = Counter()
+        for dev in info.get("devices") or []:
+            # A Linux ROCm APU is unified_memory without shared_memory; an unread type may be an iGPU.
+            if (
+                dev.get("shared_memory")
+                or dev.get("unified_memory")
+                or dev.get("type_known") is False
+            ):
+                continue
+            # A CUDA list can also carry Vulkan rows.
+            own = None if dev.get("index_kind") == "vulkan" else backend
+            if own == "intel" and xpu_is_integrated(dev.get("visible_ordinal")):
+                continue
+            found[_vulkan_row_vendor(dev.get("name")) or own] += 1
+        found.pop("software", None)
+        return found
+
+    # Either list can miss another vendor's card, so take each vendor's larger count. Never the sum:
+    # torch and Vulkan can name one card differently ("AMD Radeon Graphics", "AMD Radeon RX 7900 XTX").
+    torch_cards, llama_cards = map(vendors, infos)
+    by_vendor = torch_cards | llama_cards
+    by_vendor.pop(None, None)
+    # Vulkan cards whose PCI ids prove torch lists none of them, as when the two are masked to different cards.
+    elsewhere = vendors(
+        {
+            "devices": [
+                d for d in infos[1].get("devices") or [] if d.get("is_displayed_gpu") is False
+            ]
+        }
+    )
+    return max(
+        sum(cards.values())
+        for cards in (by_vendor, torch_cards, llama_cards, torch_cards + elsewhere)
+    )
+
+
+def _register_multi_model_gpu_count() -> None:
+    from utils.multi_model_settings import set_gpu_count_provider
+    set_gpu_count_provider(_dedicated_inference_gpu_count)
+
+
+_register_multi_model_gpu_count()
+
+
 def _probe_dense_quant_supported() -> bool:
     """Imports the ML stack; callers are the post-warm worker or a request with both modules loaded. Never memoised: the answer sharpens."""
     try:
