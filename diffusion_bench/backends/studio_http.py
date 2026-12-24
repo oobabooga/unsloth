@@ -273,7 +273,7 @@ class StudioHttpBackend(Backend):
         self.client = connect(self.server)
         self.hf_token_set = self._settings_hf_token()
         body = load_body(self.opts, self.kind)
-        timeout = float(self.opts.get("load_timeout_s", 3600))
+        timeout = float(self.opts.get("load_timeout_s", 7800))
         t1 = time.perf_counter()
         # a gated repo: the token goes in the load request too, as Studio's images page sends the Settings token
         # (images-page.tsx: hf_token: getHfToken()); Studio's loaders read it from the request, not from Settings.
