@@ -36,8 +36,11 @@ if cmd == "run":
     def step():
         with torch.autocast("cuda", dt, enabled=not f32): l = loss_of(model, b)
         l.backward(); return l.item()
-    seen = {}; [m.register_forward_hook(lambda m, a, o, n=n: seen.setdefault(n[-45:], [0, str(a[0].dtype)[6:], str(m.weight.dtype)[6:], str(o.dtype)[6:]]).__setitem__(0, seen[n[-45:]][0] + 1)) for n, m in model.named_modules() if isinstance(m, CONV)]
-    loss, ops = conv_ops(step); print("DTYPES calls, input, weight, output", json.dumps(seen), flush=True)
+    loss, ops = conv_ops(step)
+    seen = {}; hooks = [m.register_forward_hook(lambda m, a, o, n=n: seen.__setitem__(n[-45:], [str(a[0].dtype)[6:], str(m.weight.dtype)[6:], None if m.bias is None else str(m.bias.dtype)[6:], str(o.dtype)[6:]])) for n, m in model.named_modules() if isinstance(m, CONV)]
+    proj = [m for n, m in model.named_modules() if n.endswith("patch_embed.proj")][0]  # called on its own, outside torch.compile, as the model does: pixels in the weight's dtype
+    with torch.no_grad(), torch.autocast("cuda", dt, enabled=not f32): o = proj(torch.randn(560, 3, 2, 16, 16, device="cuda", dtype=proj.weight.dtype))
+    [h.remove() for h in hooks]; print("DTYPES input, weight, bias, output", json.dumps(seen), "layer output", str(o.dtype)[6:], flush=True)
     g = {n: p.grad.detach().cpu() for n, p in model.named_parameters() if p.grad is not None and ("visual" in n or "layers.0." in n or "layers.27." in n)}
     print("GRADRUN", json.dumps(dict(kind=sys.argv[2], matmul=info(model), conv_ops=ops, loss=loss, grads=len(g), patch_grads=[n[-60:] for n in g if "patch_embed" in n], card=torch.cuda.get_device_name(0), torch=torch.__version__)), flush=True)
     torch.save(dict(loss=loss, g=g), sys.argv[3]); sys.exit()

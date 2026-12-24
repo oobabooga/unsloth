@@ -35,7 +35,7 @@ b = UnslothVisionDataCollator(model, tok)([{"messages": [{"role": "user", "conte
 b = {k: v.to("cuda") if hasattr(v, "to") else v for k, v in b.items()}
 got = []; proj = [m for n, m in model.named_modules() if n.endswith("patch_embed.proj")][0]; proj.register_forward_hook(lambda m, a, o: got.append(o.detach().float().cpu()))
 if way == "conv_noise":  # the convolution with its output moved by one rounding step at random places
-    def shake(m, a, o): g = torch.Generator(device="cuda").manual_seed(0); return o * (1 + (torch.rand(o.shape, device="cuda", generator=g) < 0.5).to(o.dtype) * 2.0 ** -8 * (torch.randint(0, 2, o.shape, device="cuda", generator=g) * 2 - 1).to(o.dtype))
+    def shake(m, a, o): r = (torch.arange(o.numel(), device=o.device).view(o.shape) * 2654435761 // 1024) % 4; return (o.float() * (1 + ((r == 0).float() - (r == 1).float()) * 2.0 ** -8)).to(o.dtype)
     proj.base_layer.register_forward_hook(shake)
 with torch.autocast("cuda", dt, enabled=not ref): loss = model(**b).loss
 loss.backward()
