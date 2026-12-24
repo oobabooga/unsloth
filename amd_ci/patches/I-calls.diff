@@ -1,0 +1,180 @@
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index e4fbedff55..5b09b67837 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -453,15 +453,6 @@ def turn_is_servable(
+     return prompt_tokens + _RESULT_NOTICE_RESERVE + _reply_floor(context_length) <= context_length
+ 
+ 
+-def turn_overflow_tokens(context_length: int, prompt_tokens: int) -> int:
+-    if context_length <= 1:
+-        return 0
+-    return max(
+-        0,
+-        prompt_tokens + _RESULT_NOTICE_RESERVE + _reply_floor(context_length) - context_length,
+-    )
+-
+-
+ def _reply_floor(context_length: int) -> int:
+     """Least reply room a turn must leave to be worth running. Not `prompt_budget`, which reserves
+     all of `max_tokens` and refused 3,504-token turns at a 4096 window; llama-server admits on
+@@ -800,17 +791,6 @@ def _compactable_calls(messages: list[dict], protect_last: int) -> list[tuple[in
+     return found
+ 
+ 
+-def _newest_freeing(calls: list[tuple[int, int, str, int]], free_chars: int) -> int:
+-    """How many of the newest calls it takes to save `free_chars` characters."""
+-    freed = taken = 0
+-    for *_, saved in reversed(calls):
+-        if freed >= free_chars:
+-            break
+-        freed += saved
+-        taken += 1
+-    return taken
+-
+-
+ def _with_receipts(
+     messages: list[dict], calls: list[tuple[int, int, str, int]]
+ ) -> tuple[list[dict], int]:
+@@ -835,61 +815,12 @@ def _with_receipts(
+ 
+ 
+ def compact_completed_tool_arguments(
+-    messages: list[dict],
+-    *,
+-    protect_last: int = 0,
+-    free_chars: Optional[int] = None,
++    messages: list[dict], *, protect_last: int = 0
+ ) -> tuple[list[dict], int]:
+-    """Rewrites only the replayed copy, leaving the stored thread and tool arguments byte-identical;
+-    `free_chars` compacts newest first, so the cached prefix survives longest (#21522)."""
+-    calls = _compactable_calls(messages, protect_last)
+-    if free_chars is not None:
+-        calls = calls[len(calls) - _newest_freeing(calls, free_chars) :]
+-    return _with_receipts(messages, calls)
+-
+-
+-# Chars per token, roughly 3-4 for code and prose; the exact recount catches any shortfall.
+-_ARG_CHARS_PER_TOKEN = 4
+-
+-
+-def compact_newest_tool_arguments(
+-    messages: list[dict],
+-    *,
+-    tokens_to_free: int,
+-    fits: Callable[[list[dict]], bool],
+-    protect_last: int = 0,
+-) -> tuple[list[dict], int]:
+-    """Fewest newest calls that `fits` accepts, from the character estimate up; every call when none
+-    does or no larger count was verified before a recount raised. No headroom: it moved the change
+-    back past the checkpoints a hybrid model resumes from."""
+-    calls = _compactable_calls(messages, protect_last)
+-    if not calls:
+-        return messages, 0
+-
+-    def newest(count: int) -> tuple[list[dict], int]:
+-        return _with_receipts(messages, calls[len(calls) - count :])
+-
+-    def accepted(count: int) -> Optional[bool]:
+-        """None when the recount raised: a failing tokenizer would fail every probe after it, slowly."""
+-        try:
+-            return bool(fits(newest(count)[0]))
+-        except Exception:
+-            return None
+-
+-    estimate = _newest_freeing(calls, max(1, int(tokens_to_free)) * _ARG_CHARS_PER_TOKEN)
+-    verdict = accepted(estimate) if estimate < len(calls) else False
+-    if verdict:
+-        return newest(estimate)
+-    # Bisect above a short estimate; `enough` stays verified or every call, so a raising recount stops there.
+-    short, enough = estimate, len(calls)
+-    while verdict is not None and enough - short > 1:
+-        middle = (short + enough) // 2
+-        verdict = accepted(middle)
+-        if verdict:
+-            enough = middle
+-        elif verdict is not None:
+-            short = middle
+-    return newest(enough)
++    """Rewrites only the replayed copy, leaving the stored thread and tool arguments byte-identical.
++    Every call that ran, in one step: the next steps then only add text. To shorten just enough
++    changed the prompt again at each step, and the server read the newest call again each time."""
++    return _with_receipts(messages, _compactable_calls(messages, protect_last))
+ 
+ 
+ def first_changed_message(before: list[dict], after: list[dict]) -> Optional[int]:
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index fa5eeccc3e..b35dd4211e 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -81,7 +81,6 @@ from core.inference.context_window import (
+     local_fit_limits,
+     prompt_budget,
+     compact_completed_tool_arguments,
+-    compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
+     source_of,
+@@ -100,7 +99,6 @@ from core.inference.context_window import (
+     fit_oversized_attachments,
+     tool_result_budget,
+     turn_is_servable,
+-    turn_overflow_tokens,
+     without_own_text,
+ )
+ from core.inference.llama_tool_schema import llama_grammar_tools
+@@ -69561,14 +69559,8 @@ class LlamaCppBackend:
+                             logger.debug("reply-room fit: prompt count failed", exc_info = True)
+                             _prompt_now = None
+                         if _prompt_now is not None and _prompt_now > _receipts_past:
+-                            _roomy, _n_roomy = compact_newest_tool_arguments(
+-                                conversation,
+-                                protect_last = 1,
+-                                tokens_to_free = _prompt_now - _reply_target,
+-                                fits = lambda fitted: _fit_count_tokens(
+-                                    fitted, safe_tools, _reasoning_kw
+-                                )
+-                                <= _reply_target,
++                            _roomy, _n_roomy = compact_completed_tool_arguments(
++                                conversation, protect_last = 1
+                             )
+                             if _n_roomy:
+                                 _where = _compaction_change_note(
+@@ -71505,21 +71497,8 @@ class LlamaCppBackend:
+                                         break
+                                     _reset_price.clear()
+                                     # Compact history first, then re-price against the real tokenizer instead of trusting the saving.
+-                                    _compacted, _n = compact_newest_tool_arguments(
+-                                        conversation,
+-                                        protect_last = 1,
+-                                        tokens_to_free = turn_overflow_tokens(
+-                                            self._effective_context_length, _turn_tokens
+-                                        ),
+-                                        fits = lambda fitted: turn_is_servable(
+-                                            self._effective_context_length,
+-                                            max_tokens,
+-                                            _fit_count_tokens(
+-                                                [*fitted, _probe_message],
+-                                                safe_tools,
+-                                                _reasoning_kw,
+-                                            ),
+-                                        ),
++                                    _compacted, _n = compact_completed_tool_arguments(
++                                        conversation, protect_last = 1
+                                     )
+                                     if _n:
+                                         _where = _compaction_change_note(
+@@ -72148,11 +72127,8 @@ class LlamaCppBackend:
+                             )
+                             _why = "its prompt could not be counted"
+                         elif _with_result_tokens > _result_ceiling:
+-                            _fitted, _n_fitted = compact_newest_tool_arguments(
+-                                conversation,
+-                                protect_last = 1,
+-                                tokens_to_free = _with_result_tokens - _result_ceiling,
+-                                fits = lambda fitted: _with_result(fitted) <= _result_ceiling,
++                            _fitted, _n_fitted = compact_completed_tool_arguments(
++                                conversation, protect_last = 1
+                             )
+                             _why = (
+                                 f"prompt was {_with_result_tokens} tokens against a "
