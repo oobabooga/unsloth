@@ -868,6 +868,31 @@ def _shared(strings: list[str], index: int, seen: set[int], budget: _Budget) -> 
     return strings[index]
 
 
+_ODF_HIDEABLE = frozenset(_q("text", tag) for tag in ("section", "p", "h"))
+
+
+def _odf_hidden_fields(node: ET.Element):
+    """Whether each hidden-paragraph field hides, for this paragraph and not the ones nested in it."""
+    for child in node:
+        if child.tag == _q("text", "hidden-paragraph"):
+            yield child.get(_q("text", "is-hidden")) == "true"
+        elif child.tag not in _ODF_HIDEABLE:
+            yield from _odf_hidden_fields(child)
+
+
+def _odf_hidden(node: ET.Element) -> bool:
+    """Whether this is a section or paragraph that is hidden in the saved document."""
+    if node.tag not in _ODF_HIDEABLE:
+        return False
+    if node.tag == _q("text", "section"):
+        # A conditional section records its state in is-hidden, and only while it is hidden.
+        display, hidden = node.get(_q("text", "display")), node.get(_q("text", "is-hidden"))
+        return display == "none" or hidden == "true"
+    # One field that does not hide the paragraph keeps it visible.
+    fields = list(_odf_hidden_fields(node))
+    return bool(fields) and all(fields)
+
+
 def _odf_inline(node: ET.Element, budget: _Budget) -> str:
     parts = [node.text or ""]
     for child in node:
@@ -880,9 +905,14 @@ def _odf_inline(node: ET.Element, budget: _Budget) -> str:
             parts.append("\n")
         elif tag == _q("text", "note"):
             body = child.find(_q("text", "note-body"))
-            if body is not None:
-                parts.append(" [" + " ".join(_odf_blocks(body, budget)) + "]")
-        elif tag in (
+            lines = _odf_blocks(body, budget) if body is not None else []
+            if lines:
+                parts.append(" [" + " ".join(lines) + "]")
+        elif tag == _q("text", "hidden-text"):
+            if child.get(_q("text", "is-hidden")) != "true":
+                shown = child.get(_q("text", "string-value"))
+                parts.append(_odf_inline(child, budget) if shown is None else shown)
+        elif _odf_hidden(child) or tag in (
             _q("office", "annotation"),
             _q("office", "binary-data"),
             _q("text", "ruby-text"),
@@ -997,6 +1027,8 @@ _ODF_SKIP = frozenset(
 def _odf_blocks(node: ET.Element, budget: _Budget) -> list[str]:
     lines: list[str] = []
     for child in node:
+        if _odf_hidden(child):
+            continue
         if child.tag in (_q("text", "p"), _q("text", "h")):
             text = _odf_inline(child, budget)
             if text.strip():
@@ -1162,7 +1194,8 @@ _RTF_SKIP = frozenset(
     fonttbl colortbl stylesheet info pict object header headerl headerr headerf footer footerl
     footerr footerf listtable listoverridetable rsidtbl generator filetbl revtbl themedata
     colorschememapping latentstyles datastore xmlnstbl mmathpr pgdsctbl fldinst bkmkstart
-    bkmkend picprop shppict nonshppict userprops docvar xform template
+    bkmkend picprop shppict nonshppict userprops docvar xform template objdata sn sv pn annotation
+    xe tc
     """.split()
 )
 _RTF_BREAKS = {
@@ -1173,6 +1206,7 @@ _RTF_BREAKS = {
     "row": "\n",
     "tab": "\t",
     "cell": " | ",
+    "nestcell": " | ",
     "emdash": "\u2014",
     "endash": "\u2013",
     "bullet": "\u2022",
@@ -1187,8 +1221,9 @@ _RTF_BREAKS = {
 
 
 _RTF_MAX_DEPTH = 1000
-# Font \fcharset -> code page. 0 (ANSI) and 1 (default) follow the document's \ansicpg.
+# Font \fcharset -> code page. 1 (default) follows the document's \ansicpg.
 _RTF_CHARSETS = {
+    0: "cp1252",
     77: "mac_roman",
     128: "cp932",
     129: "cp949",
@@ -1263,15 +1298,20 @@ def _rtf_text(data: str) -> str:
     fonts = _rtf_font_codecs(data)
     document_codepage, default_font = "cp1252", None
     codepage = document_codepage
-    stack: list[tuple[bool, int, bool, str]] = []
+    stack: list[tuple[bool, int, bool, str, bool, list[str]]] = []
     skip, uc, to_skip = False, 1, 0
+    in_table = False
+    # Footnote bodies are collected apart from the text and listed after it.
+    sink = out
+    notes: list[list[str]] = []
+    note_refs: list[tuple[int, int]] = []
     deleted = False  # tracked deletion
     ignorable = False
     upr = False  # the next group is \upr's ANSI branch
 
     def flush():
         if pending:
-            out.append(pending.decode(codepage, "replace"))
+            sink.append(pending.decode(codepage, "replace"))
             pending.clear()
 
     pos = 0
@@ -1282,8 +1322,10 @@ def _rtf_text(data: str) -> str:
             continue
         pos = m.end()
         word, arg, hex_byte, symbol, brace, text = m.groups()
-        if to_skip and (hex_byte or text or symbol):
-            # Fallback characters after \uN.
+        if brace:
+            to_skip = 0
+        elif to_skip > 0 and (hex_byte or text or symbol or (word and word != "bin")):
+            # Fallback characters after \uN; a control word counts as one.
             if text and len(text) > to_skip:
                 text, to_skip = text[to_skip:], 0
             else:
@@ -1293,21 +1335,28 @@ def _rtf_text(data: str) -> str:
             flush()
             if len(stack) >= _RTF_MAX_DEPTH:
                 raise ValueError("RTF groups are nested too deeply")
-            stack.append((skip, uc, deleted, codepage))
+            stack.append((skip, uc, deleted, codepage, in_table, sink))
             ignorable = False
             if upr:
                 # \upr{ANSI}{\*\ud{Unicode}}: the Unicode branch follows.
                 skip, upr = True, False
         elif brace == "}":
             flush()
-            skip, uc, deleted, codepage = stack.pop() if stack else (False, 1, False, codepage)
-            to_skip, upr = 0, False
+            skip, uc, deleted, codepage, in_table, sink = (
+                stack.pop() if stack else (False, 1, False, codepage, False, out)
+            )
+            upr = False
         elif symbol is not None:
             if symbol == "*":
                 ignorable = True
-            elif not (skip or deleted):
+            elif skip or deleted:
+                pass
+            elif symbol in "\\{}":
+                # Kept with the bytes before it: it can end a double-byte character.
+                pending.append(ord(symbol))
+            else:
                 flush()
-                out.append(
+                sink.append(
                     {"~": "\u00a0", "_": "-", "-": "", "\n": "\n", "\r": "\n"}.get(symbol, symbol)
                 )
         elif word is not None:
@@ -1336,6 +1385,12 @@ def _rtf_text(data: str) -> str:
                 flush()
                 deleted = False
                 codepage = fonts.get(default_font, document_codepage)
+            elif word == "footnote" and not skip:
+                # Also {\*\footnote, as LibreOffice writes it.
+                flush()
+                ignorable, sink = False, []
+                notes.append(sink)
+                continue
             if ignorable or word in _RTF_SKIP:
                 skip, ignorable = True, False
                 continue
@@ -1348,11 +1403,19 @@ def _rtf_text(data: str) -> str:
                 flush()
                 code = int(arg)
                 if not deleted:
-                    out.append(chr(code + 65536 if code < 0 else code))
+                    sink.append(chr(code + 65536 if code < 0 else code))
                 to_skip = uc
+            elif word in ("intbl", "pard"):
+                in_table = word == "intbl"
+            elif word == "chftn" and sink is out and not deleted:
+                flush()
+                note_refs.append((len(out), len(notes)))
+                out.append("")
             elif word in _RTF_BREAKS:
                 flush()
-                out.append(_RTF_BREAKS[word])
+                if word in ("cell", "nestcell") and sink[-1:] == [" "]:
+                    sink.pop()  # the \par that ended the cell's last paragraph
+                sink.append(" " if word == "par" and in_table else _RTF_BREAKS[word])
         elif hex_byte is not None:
             if not (skip or deleted):
                 pending.append(int(hex_byte, 16))
@@ -1360,6 +1423,13 @@ def _rtf_text(data: str) -> str:
             # Literal 8-bit text is in the document code page, like \'hh escapes.
             pending += text.encode("latin-1")
     flush()
+    bodies = [" ".join("".join(note).split()) for note in notes]
+    for at, note in note_refs:
+        if note < len(bodies) and bodies[note]:
+            out[at] = f"[{note + 1}]"
+    listed = [f"[{number}] {body}" for number, body in enumerate(bodies, 1) if body]
+    if listed:
+        out = ["".join(out).rstrip(), "\n\nFootnotes\n" + "\n".join(listed)]
     # \uN gives astral characters as two surrogates; pair them, and replace any left alone.
     text = "".join(out).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
     # A run is tried from its first character only: one long run would take quadratic time.
