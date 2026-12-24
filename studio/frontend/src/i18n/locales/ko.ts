@@ -8873,6 +8873,7 @@ export const ko = {
     },
     filter: {
       format: "형식",
+      modality: "모달리티",
       ariaLabel: "필터: {format}",
       ariaLabelFit: "필터: {format}, 맞는 모델만",
       fitOnly: "맞는 모델만 표시",
