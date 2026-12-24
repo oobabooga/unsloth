@@ -67593,6 +67593,13 @@ class LlamaCppBackend:
             runs_without_os_sandbox,
             tool_call_may_prompt,
         )
+        from state.tool_hooks import (
+            asking_rule as asking_tool_rule,
+            denial as tool_hook_denial,
+            held_without_card,
+        )
+
+        hook_model = getattr(self, "_model_identifier", None)
 
         permission_mode, bypass_permissions = normalize_tool_permissions(
             permission_mode, bypass_permissions
@@ -67693,6 +67700,12 @@ class LlamaCppBackend:
                 confirm_tool_calls
                 and not bypass_permissions
                 and permission_mode not in ("auto", "off")
+            )
+            or held_without_card(
+                "search_knowledge_base",
+                model = hook_model,
+                session_id = session_id,
+                thread_id = thread_id,
             )
         ) or bool(
             continue_final_message and trailing_assistant_resume_kind(conversation) is not None
@@ -70358,6 +70371,7 @@ class LlamaCppBackend:
                             sandbox_level = sandbox_level,
                             session_id = session_id,
                             thread_id = thread_id,
+                            model = hook_model,
                         ) or requires_os_isolation(
                             confirm_tool_calls = bool(confirm_tool_calls),
                             bypass_permissions = _bypass,
@@ -70461,6 +70475,14 @@ class LlamaCppBackend:
                     python_analyses = (
                         PythonCallAnalyses() if decision.tool_name == "python" else None
                     )
+                    hook_refusal = tool_hook_denial(
+                        decision.tool_name,
+                        decision.arguments,
+                        confirm_tool_calls = bool(confirm_tool_calls),
+                        model = hook_model,
+                        session_id = session_id,
+                        thread_id = thread_id,
+                    )
                     needs_confirm = needs_tool_confirmation(
                         confirm_tool_calls = bool(confirm_tool_calls),
                         bypass_permissions = bypass_permissions,
@@ -70473,8 +70495,10 @@ class LlamaCppBackend:
                         session_id = session_id,
                         thread_id = thread_id,
                         python_analyses = python_analyses,
+                        model = hook_model,
                     )
                     needs_confirm = needs_confirm or image_share is not None
+                    needs_confirm = needs_confirm and hook_refusal is None
                     strict_isolation = requires_os_isolation(
                         confirm_tool_calls = bool(confirm_tool_calls),
                         bypass_permissions = bypass_permissions,
@@ -70485,6 +70509,9 @@ class LlamaCppBackend:
                         is_high_risk = is_high_risk_tool_call,
                         sandbox_level = sandbox_level,
                         python_analyses = python_analyses,
+                        session_id = session_id,
+                        thread_id = thread_id,
+                        model = hook_model,
                     )
                     approval_id = new_approval_id() if needs_confirm else ""
                     decision_slot = (
@@ -70504,6 +70531,15 @@ class LlamaCppBackend:
                     if image_share is not None:
                         start_event["image_disclosure"] = image_share["disclosure"]
                     if needs_confirm:
+                        rule = asking_tool_rule(
+                            decision.tool_name,
+                            decision.arguments,
+                            model = hook_model,
+                            session_id = session_id,
+                            thread_id = thread_id,
+                        )
+                        if rule is not None:
+                            start_event["tool_rule"] = rule
                         sandbox_paths = sandbox_paths_for_card(
                             decision.tool_name, decision.arguments, session_id, sandbox_level
                         )
@@ -70535,6 +70571,8 @@ class LlamaCppBackend:
                             if decision_slot is not None
                             else None
                         )
+                        if hook_refusal is not None:
+                            _decision = "deny"
                         # Read before decision_slot is dropped in the deny branch.
                         _decision_reason = decision_reason(decision_slot)
                         permission_mode, bypass_permissions = live_permissions.apply(
@@ -70550,7 +70588,7 @@ class LlamaCppBackend:
                             decision_slot = None
                             _forced_choice_resolved = True
                             resolved_provisional_tool_call_ids.add(decision.tool_call_id)
-                            denial = decision.tool_denied_event(_decision_reason)
+                            denial = decision.tool_denied_event(_decision_reason, hook_refusal)
                             yield denial
                             denied_message = {
                                 "role": "tool",
@@ -71254,6 +71292,9 @@ class LlamaCppBackend:
                             execute_tool, "background_tasks"
                         ):
                             kwargs["background_tasks"] = True
+                        # A Block saved while the approval card was open still stops the call.
+                        if accepts_kwarg(execute_tool, "rules_model"):
+                            kwargs["rules_model"] = hook_model
                         return execute_tool(
                             _decision.tool_name,
                             _decision.arguments,

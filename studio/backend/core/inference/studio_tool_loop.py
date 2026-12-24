@@ -1593,6 +1593,11 @@ async def _stream_with_studio_tools(
     tool_choice = run.tool_choice if run.tool_choice is not None else "auto"
     allowed_tool_names = _tool_names(tools)
     tool_call_timeout = policy.timeout
+    from state.tool_hooks import (
+        asking_rule as asking_tool_rule,
+        denial as tool_hook_denial,
+        held_without_card,
+    )
     from state.tool_policy import (
         account_tool_stream,
         needs_tool_confirmation,
@@ -1654,8 +1659,17 @@ async def _stream_with_studio_tools(
     )
     transport_sanitizes = bool(getattr(transport, "sanitizes_provider_frames", False))
 
-    skip_autoinject = run.continue_final_message or (
-        confirm_tool_calls and not bypass_permissions and permission_mode not in ("auto", "off")
+    skip_autoinject = (
+        run.continue_final_message
+        or (
+            confirm_tool_calls and not bypass_permissions and permission_mode not in ("auto", "off")
+        )
+        or held_without_card(
+            "search_knowledge_base",
+            model = run.model,
+            session_id = session_id,
+            thread_id = thread_id,
+        )
     )
     autoinject = (
         None
@@ -2207,6 +2221,14 @@ async def _stream_with_studio_tools(
                 permission_mode, bypass_permissions
             )
             python_analyses = PythonCallAnalyses() if name == "python" else None
+            hook_refusal = tool_hook_denial(
+                name,
+                arguments,
+                confirm_tool_calls = bool(confirm_tool_calls),
+                model = run.model,
+                session_id = session_id,
+                thread_id = thread_id,
+            )
             needs_confirmation = needs_tool_confirmation(
                 confirm_tool_calls = confirm_tool_calls,
                 bypass_permissions = bypass_permissions,
@@ -2219,9 +2241,12 @@ async def _stream_with_studio_tools(
                 session_id = session_id,
                 thread_id = thread_id,
                 python_analyses = python_analyses,
+                model = run.model,
             )
             # Sending the user's image always asks, whatever the permission mode.
-            needs_confirmation = needs_confirmation or image_share is not None
+            needs_confirmation = (
+                needs_confirmation or image_share is not None
+            ) and hook_refusal is None
             strict_isolation = requires_os_isolation(
                 confirm_tool_calls = confirm_tool_calls,
                 bypass_permissions = bypass_permissions,
@@ -2232,6 +2257,9 @@ async def _stream_with_studio_tools(
                 is_high_risk = is_high_risk_tool_call,
                 sandbox_level = sandbox_level,
                 python_analyses = python_analyses,
+                session_id = session_id,
+                thread_id = thread_id,
+                model = run.model,
             )
             approval_id = new_approval_id() if needs_confirmation else ""
             decision_slot = (
@@ -2250,6 +2278,11 @@ async def _stream_with_studio_tools(
             if image_share is not None:
                 start_event["image_disclosure"] = image_share["disclosure"]
             if needs_confirmation:
+                rule = asking_tool_rule(
+                    name, arguments, model = run.model, session_id = session_id, thread_id = thread_id
+                )
+                if rule is not None:
+                    start_event["tool_rule"] = rule
                 sandbox_paths = sandbox_paths_for_card(name, arguments, session_id, sandbox_level)
                 if sandbox_paths is not None:
                     start_event["sandbox_paths"] = sandbox_paths
@@ -2287,7 +2320,9 @@ async def _stream_with_studio_tools(
                 )
                 if bypass_permissions:
                     strict_isolation = False
-                if verdict == "deny":
+                if hook_refusal is not None:
+                    denied = True
+                elif verdict == "deny":
                     # Read decision_slot before it is dropped: it tells a user's refusal from an unanswered approval.
                     denied_reason = decision_reason(decision_slot)
                     decision_slot = None
@@ -2302,7 +2337,7 @@ async def _stream_with_studio_tools(
                     abort_tool_decision(decision_slot, approval_id)
 
             if denied:
-                denial = decision.tool_denied_event(denied_reason)
+                denial = decision.tool_denied_event(denied_reason, hook_refusal)
                 yield _sse(denial)
                 denied_message: dict[str, Any] = {
                     "role": "tool",
@@ -2392,6 +2427,9 @@ async def _stream_with_studio_tools(
                     execute_tool, "background_tasks"
                 ):
                     kwargs["background_tasks"] = True
+                # A Block saved while the approval card was open still stops the call.
+                if accepts_kwarg(execute_tool, "rules_model"):
+                    kwargs["rules_model"] = run.model
                 return execute_tool(call.tool_name, call.arguments, **kwargs)
 
             tool_stream: Any = started_fetches.pop(call_index, None)
@@ -2455,6 +2493,7 @@ async def _stream_with_studio_tools(
                         sandbox_level = sandbox_level,
                         session_id = session_id,
                         thread_id = thread_id,
+                        model = run.model,
                     ) or requires_os_isolation(
                         confirm_tool_calls = confirm_tool_calls,
                         bypass_permissions = follower_bypass,
