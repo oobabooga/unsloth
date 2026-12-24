@@ -1,0 +1,945 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_w8a8.py b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+index ddf9cb02ef6..79b5b2d31ee 100644
+--- a/studio/backend/core/inference/diffusion_gguf_w8a8.py
++++ b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+@@ -240,6 +240,8 @@ def _packed(module: Any, types: Any) -> bool:
+ def _mark_shared(attn: Any) -> None:
+     """Q, K and V of one attention read one tensor: all but the last one called keep its INT8 rows for the next."""
+     qkv = [getattr(attn, n, None) for n in ("to_q", "to_k", "to_v")]
++    # A LoRA hands its input to the packed layer first, so the three still read one tensor.
++    qkv = [getattr(m, "base_layer", m) for m in qkv]
+     if not all(getattr(m, _MARK, 0) for m in qkv):
+         return
+     # the perturbed-attention processors call V first, K last
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 2b238f42d28..d18f7b0c115 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -8052,10 +8052,16 @@ _LTX25_OUTSIDE_TORCH_MIB = 640
+ 
+ def _memory_levers_key(state: Any) -> dict[str, str]:
+     from .video_ltx2 import ltx2_memory_levers
++
+     levers = ltx2_memory_levers(
+         getattr(state, "pipe", None), getattr(state, "offload_policy", None)
+     )
+-    return {"memory_levers": levers} if levers else {}
++    key = {"memory_levers": levers} if levers else {}
++    if getattr(state, "kind", None) == "gguf" and video_lora.baked_lora_names(
++        getattr(state, "pipe", None)
++    ):
++        key["loras"] = "beside"
++    return key
+ 
+ 
+ _LTX25_MEASURED_FPS = 24
+@@ -9647,6 +9653,8 @@ class VideoBackend:
+                 )
+                 if lora_refusal:
+                     raise ValueError(lora_refusal)
++                if not local_files_only:
++                    video_lora.refuse_other_model(fam, kwargs.get("loras"), kwargs.get("hf_token"))
+                 # Planned as the load will run: the dense denoiser the adapters merge into.
+                 kwargs["transformer_quant"] = video_lora.dense_transformer_quant(
+                     fam, kwargs.get("transformer_quant"), kwargs.get("loras")
+@@ -12657,6 +12665,7 @@ class VideoBackend:
+             lora_refusal = video_lora.load_refusal(fam, kind, transformer_quant, loras)
+             if lora_refusal:
+                 raise ValueError(lora_refusal)
++            video_lora.refuse_other_model(fam, loras, hf_token)
+             transformer_quant = video_lora.dense_transformer_quant(fam, transformer_quant, loras)
+             # From the adapters' headers on the Hub: a plan downloads nothing.
+             transformer_quant = video_lora.planned_side_branch_quant(
+@@ -14148,6 +14157,12 @@ class VideoBackend:
+                 return mib, scan
+ 
+             transformer_mib, comfy_scan = _price_checkpoint(checkpoint_path)
++            if baked_loras and transformer_mib is not None:
++                from .video_gguf_lora import resident_mib
++                from .video_ltx25_lowram import gguf_dit_dtype
++
++                lora_dtype = gguf_dit_dtype(kind, dtype, lowram_target is not None)
++                transformer_mib += resident_mib([e[1] for e in baked_loras], lora_dtype)
+             if getattr(fam, "is_moe", False):
+                 # Both experts stay loaded, so price the pair; the planner splits the total per expert.
+                 partner_path = self._resolve_moe_partner_path(
+@@ -15420,7 +15435,9 @@ class VideoBackend:
+             raise RuntimeError("Video load was cancelled or superseded.")
+ 
+         if baked_loras:
+-            self._bake_video_loras(pipe, baked_loras, lora_specs, fam = fam, target = target)
++            self._bake_video_loras(
++                pipe, baked_loras, lora_specs, fam = fam, target = target, packed = kind == "gguf"
++            )
+ 
+         # Dual-DiT MoE: sites cover BOTH experts (``views`` = pipe, _SecondDiTView(pipe)); single: (pipe,).
+         views = _views_for(pipe, fam)
+@@ -16769,9 +16786,11 @@ class VideoBackend:
+         fam: Any,
+         target: Any = None,
+         component: str = "transformer",
++        packed: bool = False,
+     ) -> int:
+         """Merge the resolved adapters into the dense denoiser in place and record them on ``pipe``. A two-expert
+-        pair's second file (``path_2``) merges into ``transformer_2``, the low-noise expert."""
++        pair's second file (``path_2``) merges into ``transformer_2``, the low-noise expert. ``packed``: a GGUF
++        denoiser keeps them beside its weights instead."""
+         name = getattr(fam, "label", None) or getattr(fam, "name", "video")
+         device = (
+             getattr(target, "torch_device", None)
+@@ -16805,6 +16824,7 @@ class VideoBackend:
+                 family = getattr(fam, "name", None),
+                 connectors = connectors if attr == component else None,
+                 connectors_label = f"{name} text connectors",
++                packed = packed,
+             )
+             for attr, label, files in targets
+         )
+@@ -16818,9 +16838,10 @@ class VideoBackend:
+         if sampler:
+             apply_scheduler_overrides(pipe, sampler, logger)
+         logger.info(
+-            "video.lora_bake: %d adapter(s), %d layer(s) merged into the bf16 %s",
++            "video.lora_bake: %d adapter(s), %d layer(s) %s %s",
+             len(baked),
+             merged,
++            "beside the packed weights of the" if packed else "merged into the bf16",
+             " + ".join(labels),
+         )
+         return merged
+diff --git a/studio/backend/core/inference/video_gguf_lora.py b/studio/backend/core/inference/video_gguf_lora.py
+new file mode 100644
+index 00000000000..935675a9b1c
+--- /dev/null
++++ b/studio/backend/core/inference/video_gguf_lora.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LoRAs on the packed (GGUF) denoiser of LTX-2.x. Packed weights cannot take a merge, so each adapted layer computes
++``base(x) + (x @ A.T) @ B.T``: the packed weights, their INT8 multiply and their file mapping stay as they are.
++``UNSLOTH_VIDEO_GGUF_LORA=0`` refuses LoRAs on a GGUF as before."""
++
++from __future__ import annotations
++
++import os
++from functools import lru_cache
++from typing import Any, Iterable, Optional
++
++GGUF_LORA_ENV = "UNSLOTH_VIDEO_GGUF_LORA"
++FAMILIES = frozenset({"ltx-2", "ltx-2.5"})
++
++
++def supported(fam: Any, kind: Optional[str]) -> bool:
++    return (
++        kind == "gguf"
++        and getattr(fam, "name", None) in FAMILIES
++        and (os.environ.get(GGUF_LORA_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++    )
++
++
++@lru_cache(maxsize = 1)
++def layer_class() -> Any:
++    import torch
++    from peft.tuners.lora.layer import Linear as LoraLinear
++
++    from .diffusion_compiling import is_compiling
++    from .video_lora import SIDE_BRANCH_ADAPTER as adapter
++
++    class SideBranchLinear(LoraLinear):
++        """PEFT's plain LoRA Linear, whose multiply adds into the output the packed layer just made: no second
++        full-size tensor, and the sum is rounded once."""
++
++        def forward(self, x: Any, *args: Any, **kwargs: Any) -> Any:
++            # An offload or cast hook on a factor (its own ``forward``) only runs when the factor is called.
++            if (
++                is_compiling()
++                or torch.is_grad_enabled()
++                or self.active_adapters != [adapter]
++                or self.merged
++                or any("forward" in vars(m[adapter]) for m in (self.lora_A, self.lora_B))
++            ):
++                return super().forward(x, *args, **kwargs)
++            out = self.base_layer(x, *args, **kwargs)
++            a, b = self.lora_A[adapter].weight, self.lora_B[adapter].weight
++            low = x.reshape(-1, x.shape[-1]).to(a.dtype) @ a.T
++            if out.dtype == b.dtype and out.is_contiguous():
++                out.view(-1, out.shape[-1]).addmm_(low, b.T)
++                return out
++            return out + (low @ b.T).reshape(out.shape).to(out.dtype)
++
++    return SideBranchLinear
++
++
++def check(module: Any, deltas: dict, label: str) -> None:
++    """Raises ValueError unless every delta fits a Linear of ``module``; nothing has changed by then."""
++    import torch
++
++    layers = dict(module.named_modules())
++    absent = sorted(m for m in deltas if m not in layers)
++    if absent:
++        shown = ", ".join(absent[:4]) + (" ..." if len(absent) > 4 else "")
++        raise ValueError(
++            f"This LoRA adapts layers the {label} does not have ({shown}); it was trained for a different model."
++        )
++    for name, terms in deltas.items():
++        layer = layers[name]
++        if not isinstance(layer, torch.nn.Linear):
++            raise ValueError(f"The {label} layer {name} is a {type(layer).__name__}, not a Linear.")
++        want = (int(layer.out_features), int(layer.in_features))
++        for a, b, _scale in terms:
++            got = (int(b.shape[0]), *map(int, a.shape[1:]))
++            if a.ndim != 2 or b.ndim != 2 or got != want or b.shape[1] != a.shape[0]:
++                raise ValueError(f"LoRA for {name} is {got}, the {label} layer is {want}")
++
++
++def attach_(module: Any, deltas: dict) -> None:
++    """Puts the checked ``deltas`` beside ``module``'s layers, one branch per layer; empties ``deltas`` on the way."""
++    import torch
++    from peft import LoraConfig, inject_adapter_in_model
++
++    from . import video_lora
++
++    if not deltas:
++        return
++    adapter, count = video_lora.SIDE_BRANCH_ADAPTER, len(deltas)
++    # Rank 1 everywhere, then each layer's own factors: PEFT searches a ``rank_pattern`` by regex for every layer,
++    # 150 s for the 1660 layers of an LTX-2.5 LoRA.
++    config = LoraConfig(
++        r = 1, lora_alpha = 1, target_modules = sorted(deltas), lora_dropout = 0.0, bias = "none"
++    )
++    config._register_custom_module({torch.nn.Linear: layer_class()})
++    inject_adapter_in_model(config, module, adapter_name = adapter, low_cpu_mem_usage = True)
++    layers = dict(module.named_modules())
++    for name in list(deltas):
++        layer, terms = layers[name], deltas.pop(name)
++        base = layer.get_base_layer()
++        dtype = getattr(base, "compute_dtype", None) or base.weight.dtype
++        a = torch.cat([t[0].to(dtype) for t in terms], dim = 0)
++        b = torch.cat([(t[1].float() * float(t[2])).to(dtype) for t in terms], dim = 1)
++        for held, value in ((layer.lora_A[adapter], a), (layer.lora_B[adapter], b)):
++            value = value.to(base.weight.device).contiguous()
++            held.weight = torch.nn.Parameter(value, requires_grad = False)
++            held.out_features, held.in_features = value.shape
++        layer.r[adapter] = layer.lora_alpha[adapter] = int(a.shape[0])
++    module.requires_grad_(False)
++    setattr(module, video_lora.SIDE_BRANCH_ATTR, count)
++    # Read by every cache writer keyed on the base's files: an adapted denoiser is never served as the base.
++    setattr(module, video_lora.LORAS_BAKED_ATTR, True)
++
++
++def resident_mib(paths: Iterable[str], dtype: Any) -> int:
++    """What the LoRAs' factors weigh in ``dtype``, from the file headers; 0 when a file is unreadable."""
++    from safetensors import safe_open
++
++    total = 0
++    try:
++        for path in paths:
++            with safe_open(str(path), framework = "pt") as handle:
++                for key in handle.keys():
++                    shape = handle.get_slice(key).get_shape()
++                    if len(shape) == 2:
++                        total += int(shape[0]) * int(shape[1]) * dtype.itemsize
++    except Exception:  # noqa: BLE001 - a price only
++        return 0
++    return total >> 20
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 1ecd3db3670..35398a9f0dc 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -361,7 +361,9 @@ def load_refusal(
+     if fam is None:
+         return None
+     label = getattr(fam, "label", None) or getattr(fam, "name", None) or "this model"
+-    if kind != "pipeline":
++    from . import video_gguf_lora
++
++    if kind != "pipeline" and not video_gguf_lora.supported(fam, kind):
+         what = "GGUF" if kind == "gguf" else "single-file"
+         return (
+             f"LoRAs are baked into the bfloat16 denoiser of a full diffusers pipeline, and a {what} {label} "
+@@ -435,7 +437,8 @@ def h3_curve_replaced_target(files: Iterable[str]) -> Optional[str]:
+     return None
+ 
+ 
+-def _curve_replaced_module(keys: Iterable[str]) -> Optional[str]:
++def _adapted_modules(keys: Iterable[str]) -> Iterable[str]:
++    """The module names behind a LoRA file's tensor names, as the file spells them."""
+     known = _A_SUFFIXES + _B_SUFFIXES
+     for key in keys:
+         hit = next((s for s in known if key.endswith(s)), None)
+@@ -446,8 +449,24 @@ def _curve_replaced_module(keys: Iterable[str]) -> Optional[str]:
+             if name.startswith(prefix):
+                 name = name[len(prefix) :]
+                 break
+-        name = h3_kohya_module(name) or name
+-        if _H3_CURVE_REPLACED.search(name):
++        yield name
++
++
++def _curve_replaced_module(keys: Iterable[str]) -> Optional[str]:
++    names = (h3_kohya_module(name) or name for name in _adapted_modules(keys))
++    return next((name for name in names if _H3_CURVE_REPLACED.search(name)), None)
++
++
++_LTX2_BLOCK = re.compile(rf"transformer_blocks\.\d+\.(?:{_LTX2_ATTN}|ff|audio_ff)\.")
++
++
++def _not_ltx2_module(keys: Iterable[str]) -> Optional[str]:
++    """The first adapted layer that belongs to another model's blocks, else None."""
++    for name in _adapted_modules(keys):
++        module = ltx2_module_name(name)
++        if module.startswith(LTX2_CONNECTORS) or _LTX2_BLOCK.match(module):
++            continue
++        if "blocks." in module or module.startswith("lora_"):
+             return name
+     return None
+ 
+@@ -458,10 +477,13 @@ _HUB_PLAN_READERS = threading.BoundedSemaphore(8)
+ 
+ 
+ def _hub_curve_replaced_target(
+-    loras: Any, family: Optional[str], hf_token: Optional[str]
++    loras: Any,
++    family: Optional[str],
++    hf_token: Optional[str],
++    find: Any = _curve_replaced_module,
+ ) -> Optional[str]:
+-    """``h3_curve_replaced_target`` of the files the load will fetch, read from their headers on the Hub (a cached copy
+-    may be older). Raises when a header cannot be read, or not in time."""
++    """``h3_curve_replaced_target`` (``find``) of the files the load will fetch, read from their headers on the Hub (a
++    cached copy may be older). Raises when a header cannot be read, or not in time."""
+     from .diffusion_lora import lora_file_keys, lora_sources
+ 
+     slots = _HUB_PLAN_READERS
+@@ -470,7 +492,7 @@ def _hub_curve_replaced_target(
+     def read() -> None:
+         try:
+             names = (
+-                _curve_replaced_module(lora_file_keys(source, hf_token))
++                find(lora_file_keys(source, hf_token))
+                 for source in lora_sources(loras, family = family, hf_token = hf_token)
+             )
+             out["target"] = next(filter(None, names), None)
+@@ -499,6 +521,24 @@ def _hub_curve_replaced_target(
+     return out["target"]
+ 
+ 
++def refuse_other_model(fam: Any, loras: Any, hf_token: Optional[str]) -> None:
++    """LTX-2.x: a LoRA whose header names another model's layers ends the load before anything is downloaded. A header
++    that cannot be read is left to the load, which checks every layer again."""
++    family = getattr(fam, "name", None)
++    if not ltx2_lora_keys_enabled(family):
++        return
++    try:
++        layer = _hub_curve_replaced_target(active_specs(loras), family, hf_token, _not_ltx2_module)
++    except Exception:  # noqa: BLE001
++        return
++    if layer is not None:
++        label = getattr(fam, "label", None) or family
++        raise ValueError(
++            f"This LoRA was trained for a different model: it changes {layer}, which {label} does not have. "
++            f"Pick a LoRA made for {label}."
++        )
++
++
+ def side_branch_transformer_quant(
+     fam: Any, transformer_quant: Optional[str], resolved: Iterable[tuple]
+ ) -> Optional[str]:
+@@ -954,10 +994,12 @@ def bake_into_module_(
+     family: Optional[str] = None,
+     connectors: Any = None,
+     connectors_label: str = "text connectors",
++    packed: bool = False,
+ ) -> int:
+     """Merges LoRA deltas into dense Linear weights in place and returns the layer count; a missing
+     or non-float layer raises ValueError with nothing merged (no silent partial bake). ``connectors``: the LTX-2
+-    ``pipe.connectors``, which takes the ``connectors.`` deltas (without it they are refused as missing layers)."""
++    ``pipe.connectors``, which takes the ``connectors.`` deltas (without it they are refused as missing layers).
++    ``packed``: ``module`` holds GGUF weights, so its part stays beside them (``video_gguf_lora``)."""
+     import torch
+ 
+     from .lora_rounding import round_merged
+@@ -965,6 +1007,7 @@ def bake_into_module_(
+     # 16-bit factors as stored (the merge casts per layer): an fp32 copy of a multi-GB distilled LoRA would
+     # double its host footprint.
+     deltas = read_deltas(files, family = family, as_stored = True)
++    adapted = len(deltas)
+     if connectors is None and any(m.startswith(LTX2_CONNECTORS) for m in deltas):
+         raise ValueError(
+             "This LoRA also adapts the LTX-2 text connectors, which this load does not have to bake into."
+@@ -981,7 +1024,15 @@ def bake_into_module_(
+             ),
+         ]
+     # Every target is checked before any weight changes.
++    if packed:
++        from . import video_gguf_lora
++
++        beside = targets.pop(0)[2]
++        video_gguf_lora.check(module, beside, label)
++        del deltas  # attach_ frees each layer's factors as it goes
+     checked = [(mod, part, _checked_params(mod, part, lab)) for mod, lab, part in targets]
++    if packed:
++        video_gguf_lora.attach_(module, beside)
+     fresh = bake_fresh_host_weights_enabled()
+     with torch.no_grad():
+         for mod, part, params in checked:
+@@ -1003,7 +1054,7 @@ def bake_into_module_(
+             if part:
+                 # Read by every cache writer keyed on the base's shards: a merged build must never be served as the base.
+                 setattr(mod, LORAS_BAKED_ATTR, True)
+-    return len(deltas)
++    return adapted
+ 
+ 
+ SIDE_BRANCH_ENV = "UNSLOTH_VIDEO_LORA_SIDE_BRANCH"
+diff --git a/studio/backend/tests/test_video_gguf_lora.py b/studio/backend/tests/test_video_gguf_lora.py
+new file mode 100644
+index 00000000000..8465d833bad
+--- /dev/null
++++ b/studio/backend/tests/test_video_gguf_lora.py
+@@ -0,0 +1,423 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LoRAs on a GGUF of LTX-2.x: refused before, now kept beside the packed layers. The clip test renders a tiny real
++LTX-2.5 pipeline through the real VideoBackend; the load test runs the real ``load_pipeline`` with stand-in files."""
++
++from __future__ import annotations
++
++import sys
++import types
++
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++gguf = pytest.importorskip("gguf")
++pytest.importorskip("peft")
++gguf_utils = pytest.importorskip("diffusers.quantizers.gguf.utils")
++from safetensors.torch import save_file  # noqa: E402
++
++import core.inference.video as video_mod  # noqa: E402
++from core.inference import video_lora  # noqa: E402
++from core.inference.video_families import detect_video_family  # noqa: E402
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import test_video_batch_ltx25 as ltx  # noqa: E402
++from test_video_backend import (  # noqa: E402, F401 - fixtures by name
++    _FakePipe,
++    _FakeTransformer,
++    _pin_video_fetch_to_the_named_repo,
++    fake_runtime,
++)
++from test_video_batch_ltx25 import saved  # noqa: E402, F401
++import test_video_lora_ltx2_layouts as layouts  # noqa: E402
++from test_video_lora_ltx2_layouts import (  # noqa: E402
++    _FAMILY,
++    PUBLISHED,
++    _linear_shapes,
++    _models,
++    _published,
++    _write_lora,
++)
++
++T = gguf.GGMLQuantizationType
++SWITCH = "UNSLOTH_VIDEO_GGUF_LORA"
++
++
++@pytest.fixture(autouse = True)
++def _defaults(monkeypatch):
++    monkeypatch.delenv(SWITCH, raising = False)
++    # Q8_0 packs 32 values to a block, so the denoiser is wider than the merge tests' one.
++    for name, value in (
++        ("attention_head_dim", 32),
++        ("cross_attention_dim", 64),
++        ("audio_attention_head_dim", 16),
++        ("audio_cross_attention_dim", 32),
++    ):
++        monkeypatch.setitem(layouts._SMALL_T, name, value)
++
++
++def _pack(module, dtype = torch.float32):
++    """``module`` as a GGUF load holds it: every Linear a GGUFLinear, Q8_0 where the width allows it, else plain."""
++    for name, lin in list(module.named_modules()):
++        if type(lin) is not torch.nn.Linear:
++            continue
++        packed = gguf_utils.GGUFLinear(
++            lin.in_features, lin.out_features, bias = lin.bias is not None, compute_dtype = dtype
++        )
++        packed.weight, packed.bias = lin.weight, lin.bias
++        if lin.in_features % 32 == 0:
++            raw = gguf.quants.quantize(lin.weight.detach().float().numpy(), T.Q8_0)
++            packed.weight = gguf_utils.GGUFParameter(
++                torch.from_numpy(raw.copy()), requires_grad = False, quant_type = T.Q8_0
++            )
++        parent, _, leaf = name.rpartition(".")
++        setattr(module.get_submodule(parent), leaf, packed)
++    return module
++
++
++def _dense(layer):
++    w = layer.weight
++    if isinstance(w, gguf_utils.GGUFParameter):
++        return torch.from_numpy(gguf.quants.dequantize(w.as_tensor().numpy(), T.Q8_0))
++    return w.float()
++
++
++def _family(name):
++    return detect_video_family("", override = name)
++
++
++def _attach(*args, **kwargs):
++    return video_lora.bake_into_module_(*args, packed = True, **kwargs)
++
++
++class _Planned(Exception):
++    """The plan got past the LoRA checks."""
++
++
++def _plan(monkeypatch):
++    def planned(*_a, **_k):
++        raise _Planned
++
++    monkeypatch.setattr(video_mod, "_detect_load_family", lambda *a, **k: _family("ltx-2.5"))
++    monkeypatch.setattr(video_mod, "_assert_pick_is_not_speech", lambda *a, **k: None)
++    monkeypatch.setattr("core.inference.video_minimax_h3.is_h3_native", planned)
++    video_mod.VideoBackend().download_plan(
++        "unsloth/LTX-2.5-GGUF",
++        gguf_filename = "distilled/ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf",
++        model_kind = "gguf",
++        loras = [{"id": "some/repo", "weight": 1}],
++    )
++
++
++# ---- who may load what -------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("name", ["ltx-2.5", "ltx-2"])
++def test_an_ltx_gguf_takes_loras(name):
++    assert video_lora.load_refusal(_family(name), "gguf", None, [("a", 1.0)]) is None
++
++
++def test_other_loads_refuse_as_before(monkeypatch):
++    ltx25 = _family("ltx-2.5")
++    assert "single-file" in video_lora.load_refusal(ltx25, "single_file", None)
++    for name in ("wan2.2-ti2v-5b", "minimax-h3"):
++        assert "GGUF" in video_lora.load_refusal(_family(name), "gguf", None)
++    monkeypatch.setenv(SWITCH, "0")
++    assert "GGUF" in video_lora.load_refusal(ltx25, "gguf", None)
++
++
++# ---- the branch itself -------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("source", PUBLISHED)
++def test_every_published_layout_lands_on_the_packed_layers(tmp_path, source):
++    """Base output plus the LoRA's own delta on each denoiser layer; connector parts merge as in the dense build."""
++    entry = _published()[source]
++    family = _FAMILY[entry["version"]]
++    dit, connectors = _models(entry["version"])
++    shapes, ref = _linear_shapes(dit, connectors, entry["modules"])
++    path = tmp_path / "published.safetensors"
++    st = _write_lora(path, entry["modules"], shapes, metadata = entry["metadata"] or None)
++    dense_dit, dense_connectors = _models(entry["version"])
++    files = [(str(path), 0.5)]
++    video_lora.bake_into_module_(dense_dit, files, family = family, connectors = dense_connectors)
++    _pack(dit)
++    layers = dict(dit.named_modules())
++    assert (
++        sum(
++            isinstance(m.weight, gguf_utils.GGUFParameter)
++            for m in layers.values()
++            if hasattr(m, "weight")
++        )
++        > 20
++    )
++    assert _attach(dit, files, family = family, connectors = connectors) == len(entry["modules"])
++    for k, v in connectors.state_dict().items():
++        assert torch.equal(v, dense_connectors.state_dict()[k]), k
++    now = dict(dit.named_modules())
++    for m in entry["modules"]:
++        comp, name = ref[f"{m}.lora_A.weight"]
++        if comp != "transformer":
++            continue
++        base, layer = layers[name], now[name]
++        assert layer.base_layer is base  # still packed
++        delta = 0.5 * st[f"{m}.lora_B.weight"] @ st[f"{m}.lora_A.weight"]
++        x = torch.randn(2, 3, base.in_features)
++        with torch.no_grad():
++            want = base(x) + torch.nn.functional.linear(x, delta)
++            torch.testing.assert_close(layer(x), want, rtol = 1e-4, atol = 1e-5)
++
++
++def test_the_sum_is_added_into_the_packed_layers_output(tmp_path):
++    dit, connectors = _models("2.5")
++    name = "transformer_blocks.0.attn1.to_q"
++    layer = dit.get_submodule(name)
++    st = {
++        f"transformer.{name}.lora_A.weight": torch.randn(2, layer.in_features),
++        f"transformer.{name}.lora_B.weight": torch.randn(layer.out_features, 2),
++    }
++    save_file(st, str(tmp_path / "a.safetensors"))
++    _pack(dit, torch.bfloat16)
++    _attach(dit, [(str(tmp_path / "a.safetensors"), 1.0)], family = "ltx-2.5")
++    adapted, made = dit.get_submodule(name), []
++    real = adapted.base_layer.forward
++    adapted.base_layer.forward = lambda x: made.append(real(x)) or made[-1]
++    x = torch.randn(4, layer.in_features, dtype = torch.bfloat16)
++    with torch.no_grad():
++        assert adapted(x) is made[0]
++    assert adapted.lora_A[video_lora.SIDE_BRANCH_ADAPTER].weight.dtype == torch.bfloat16
++    # an offload hook on a factor runs only when the factor is called
++    factor, seen = adapted.lora_B[video_lora.SIDE_BRANCH_ADAPTER], []
++    plain = factor.forward
++    factor.forward = lambda h: seen.append(1) or plain(h)
++    with torch.no_grad():
++        adapted(x)
++    assert seen == [1]
++
++
++def test_adapters_of_different_ranks_add_up(tmp_path):
++    from core.inference import diffusion_lora_memory
++
++    dit, _connectors = _models("2.5")
++    names = [f"transformer_blocks.0.attn1.{n}" for n in ("to_q", "to_k")]
++    files, delta = [], {n: 0 for n in names}
++    for i, (rank, weight, adapted) in enumerate(((2, 1.0, names), (5, -0.5, names[1:]))):
++        st = {}
++        for name in adapted:
++            layer = dit.get_submodule(name)
++            a, b = torch.randn(rank, layer.in_features), torch.randn(layer.out_features, rank)
++            st[f"transformer.{name}.lora_A.weight"], st[f"transformer.{name}.lora_B.weight"] = a, b
++            delta[name] = delta[name] + weight * b @ a
++        files.append((str(tmp_path / f"{i}.safetensors"), weight))
++        save_file(st, files[-1][0])
++    _pack(dit)
++    assert _attach(dit, files, family = "ltx-2.5") == 2
++    assert not any(p.is_meta for p in dit.parameters())
++    for name, rank in zip(names, (2, 7)):
++        layer = dit.get_submodule(name)
++        assert layer.r == {video_lora.SIDE_BRANCH_ADAPTER: rank}
++        x = torch.randn(3, layer.in_features)
++        with torch.no_grad():
++            want = layer.base_layer(x) + torch.nn.functional.linear(x, delta[name])
++            torch.testing.assert_close(layer(x), want, rtol = 1e-4, atol = 1e-4)
++            torch.testing.assert_close(
++                super(type(layer), layer).forward(x), want, rtol = 1e-4, atol = 1e-4
++            )
++    # the forward's working memory is priced from the real ranks
++    out = dit.get_submodule(names[1]).out_features
++    assert diffusion_lora_memory._widest_layer_bytes_per_token(dit, 4) == (2 * out + 7) * 4
++
++
++@pytest.mark.parametrize("broken", ["shape", "layer"])
++def test_a_lora_of_another_model_changes_nothing(tmp_path, broken):
++    dit, connectors = _models("2.5")
++    entry = _published()[
++        "Lightricks/LTX-2.5-Diffusers:ltx-2.5-22b-distilled-lora-450-bf16.safetensors"
++    ]
++    shapes, _ref = _linear_shapes(dit, connectors, entry["modules"])
++    path = tmp_path / "bad.safetensors"
++    if broken == "shape":
++        first = next(m for m in entry["modules"] if "connector" not in m)
++        shapes[first] = (shapes[first][0] + 1, shapes[first][1])
++    st = _write_lora(path, entry["modules"], shapes)
++    if broken == "layer":
++        st["transformer_blocks.0.nope.lora_A.weight"] = torch.zeros(2, 8)
++        st["transformer_blocks.0.nope.lora_B.weight"] = torch.zeros(8, 2)
++        save_file(st, str(path))
++    _pack(dit)
++    names = [n for n, _ in dit.named_modules()]
++    before = {k: v.clone() for k, v in connectors.state_dict().items()}
++    with pytest.raises(ValueError, match = "LoRA"):
++        _attach(dit, [(str(path), 1.0)], family = "ltx-2.5", connectors = connectors)
++    assert [n for n, _ in dit.named_modules()] == names
++    assert all(torch.equal(v, before[k]) for k, v in connectors.state_dict().items())
++
++
++def test_q_k_v_with_a_lora_still_share_their_int8_input():
++    from core.inference import diffusion_gguf_w8a8 as w8
++
++    attn = torch.nn.Module()
++    for name in ("to_q", "to_k", "to_v"):
++        wrapped = torch.nn.Module()
++        wrapped.base_layer = torch.nn.Linear(4, 4)
++        setattr(wrapped.base_layer, w8._MARK, 1)
++        attn.add_module(name, wrapped)
++    w8._mark_shared(attn)
++    kept = [getattr(getattr(attn, n).base_layer, w8._KEEP) for n in ("to_q", "to_k", "to_v")]
++    assert kept == [True, True, False]
++
++
++def test_the_factors_are_priced_in_the_dtype_they_run_in(tmp_path):
++    from core.inference.video_gguf_lora import resident_mib
++
++    path = str(tmp_path / "a.safetensors")
++    factors = {f"x.lora_{side}.weight": torch.zeros(1024, 1024) for side in "AB"}
++    save_file({**factors, "x.alpha": torch.tensor(1.0)}, path)
++    assert resident_mib([path], torch.bfloat16) == 4
++    assert resident_mib([path, path], torch.float32) == 16  # a card without bf16
++    assert resident_mib([str(tmp_path / "missing.safetensors")], torch.bfloat16) == 0
++
++
++# ---- a LoRA of another model -------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "layer, fits",
++    [
++        ("diffusion_model.transformer_blocks.3.audio_attn1.to_q", True),
++        ("transformer.transformer_blocks.3.ff.net.0.proj", True),
++        ("diffusion_model.video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q", True),
++        ("lora_unet_transformer_blocks_0_attn1_to_k", True),
++        ("diffusion_model.blocks.0.self_attn.q", False),  # Wan
++        ("transformer.transformer_blocks.0.attn.to_q", False),  # FLUX, Qwen-Image
++        ("transformer.single_transformer_blocks.0.attn.to_q", False),
++        ("lora_unet_double_blocks_0_img_attn_proj", False),
++    ],
++)
++def test_a_lora_of_another_model_ends_the_plan(monkeypatch, layer, fits):
++    """The page plans before it downloads: the header alone refuses it."""
++    from core.inference import diffusion_lora
++
++    keys = [f"{layer}.lora_{side}.weight" for side in ("down", "up")]
++    monkeypatch.setattr(diffusion_lora, "lora_sources", lambda *a, **k: [("some/repo", "x")])
++    monkeypatch.setattr(diffusion_lora, "lora_file_keys", lambda *a, **k: keys)
++    with pytest.raises(_Planned if fits else ValueError, match = None if fits else "different model"):
++        _plan(monkeypatch)
++
++
++@pytest.mark.parametrize("source", PUBLISHED)
++def test_no_published_ltx_lora_reads_as_another_models(source):
++    keys = [f"{m}.lora_A.weight" for m in _published()[source]["modules"]]
++    assert video_lora._not_ltx2_module(keys) is None
++
++
++def test_an_unreadable_header_is_left_to_the_load(monkeypatch):
++    from core.inference import diffusion_lora
++
++    def offline(*_a, **_k):
++        raise OSError("no network")
++
++    monkeypatch.setattr(diffusion_lora, "lora_sources", offline)
++    with pytest.raises(_Planned):
++        _plan(monkeypatch)
++
++
++# ---- the backend -------------------------------------------------------------------------------
++
++
++def _ltx_lora(tmp_path, dit, scale):
++    g = torch.Generator().manual_seed(3)
++    st = {}
++    for name, lin in dit.named_modules():
++        if name.startswith("transformer_blocks.") and isinstance(lin, torch.nn.Linear):
++            key = f"diffusion_model.{name}"
++            st[f"{key}.lora_A.weight"] = torch.randn(4, lin.in_features, generator = g) * scale
++            st[f"{key}.lora_B.weight"] = torch.randn(lin.out_features, 4, generator = g) * scale
++    path = tmp_path / "style.safetensors"
++    save_file(st, str(path))
++    return str(path)
++
++
++def test_a_clip_of_the_packed_model_shows_the_lora(monkeypatch, saved, tmp_path):  # noqa: F811
++    """The clip with the LoRA beside the packed layers is the clip of the same weights with the LoRA merged."""
++    import numpy as np
++    from core.inference import video_ltx25
++
++    monkeypatch.setenv(video_ltx25.TWO_STAGE_ENV, "1")
++    real = ltx._ltx2_modules()
++    wide = dict(attention_head_dim = 32, cross_attention_dim = 64)
++
++    def modules():
++        got = types.SimpleNamespace(**vars(real))
++        got.transformer = lambda **k: real.transformer(**{**k, **wide})
++        return got
++
++    monkeypatch.setattr(ltx, "_ltx2_modules", modules)
++    fam = _family("ltx-2.5")
++    backend = ltx._backend(monkeypatch, [])
++    pipe = backend._state.pipe
++    path = _ltx_lora(tmp_path, pipe.transformer, 0.2)
++    baked = (("style", path, 1.0, None),)
++    _pack(pipe.transformer.transformer_blocks)
++    merged = ltx._backend(monkeypatch, [])
++    with torch.no_grad():  # the packed values, dense
++        for name, layer in pipe.transformer.transformer_blocks.named_modules():
++            if isinstance(layer, gguf_utils.GGUFLinear):
++                block = merged._state.pipe.transformer.transformer_blocks.get_submodule(name)
++                block.weight.copy_(_dense(layer))
++    ltx._solo(backend, "a cat on a sofa", 11, "plain")
++    specs = [("style", 1.0)]
++    video_mod.VideoBackend._bake_video_loras(pipe, baked, specs, fam = fam, packed = True)
++    video_mod.VideoBackend._bake_video_loras(merged._state.pipe, baked, specs, fam = fam)
++    ltx._solo(backend, "a cat on a sofa", 11, "beside")
++    ltx._solo(merged, "a cat on a sofa", 11, "merged")
++    clips = {k: ltx._clip(saved, k)[0].astype(np.int16) for k in ("plain", "beside", "merged")}
++    apart = lambda a, b: float(np.abs(clips[a] - clips[b]).mean())  # noqa: E731
++    assert apart("plain", "merged") > 1
++    assert apart("beside", "merged") < 0.05
++    status = backend.status()
++    assert status["baked_loras"] == ["style"] and status["lora_fuse"] == "side_branch"
++    assert status["baked_lora_specs"] == [{"id": "style", "weight": 1.0}]
++
++
++@pytest.mark.parametrize("loras", [None, [("style", 0.8)]])
++def test_a_real_gguf_load_attaches_them(fake_runtime, monkeypatch, tmp_path, loras):  # noqa: F811
++    from core.inference import video_ltx25, video_ltx25_qk_rope, video_ltx25_stg_gates
++
++    monkeypatch.setattr(video_ltx25_qk_rope, "install_ltx2_fused_qk_rope", lambda *a, **k: 0)
++    monkeypatch.setattr(video_ltx25_stg_gates, "install_ltx2_stg_gates", lambda *a, **k: 0)
++    monkeypatch.setattr(video_mod, "apply_memory_plan", lambda *a, **k: ("none", False))
++    dit = _FakeTransformer()
++    monkeypatch.setattr(_FakePipe, "transformer", dit, raising = False)
++    monkeypatch.setattr(video_ltx25, "load_ltx25_transformer", lambda *a, **k: dit)
++    monkeypatch.setattr(video_ltx25, "load_latent_upsampler", lambda *a, **k: None)
++    path = str(tmp_path / "style.safetensors")
++    monkeypatch.setattr(video_lora, "resolve", lambda specs, **k: (("style", path, 0.8, None),))
++    asked = []
++
++    def attach(module, files, **kwargs):
++        asked.append((module is dit, list(files), kwargs["family"], kwargs["packed"]))
++        return 1
++
++    monkeypatch.setattr(video_lora, "bake_into_module_", attach)
++    (tmp_path / "ltx-2.5-22b-distilled-Q4_K_M.gguf").write_bytes(b"weights")
++    backend = video_mod.VideoBackend()
++    status = backend.load_pipeline(
++        str(tmp_path),
++        gguf_filename = "ltx-2.5-22b-distilled-Q4_K_M.gguf",
++        base_repo = "Lightricks/LTX-2.5-Diffusers",
++        family_override = "ltx-2.5",
++        loras = loras,
++    )
++    assert status["loaded"] and status["model_kind"] == "gguf" and status["lora_refusal"] is None
++    assert asked == ([(True, [(path, 0.8)], "ltx-2.5", True)] if loras else [])
++    assert status["baked_loras"] == (["style"] if loras else [])
++    # a memory peak measured without the LoRA is not read for a load with it
++    assert ("loras" in video_mod._memory_levers_key(backend._state)) is bool(loras)
+diff --git a/studio/backend/tests/test_video_lora_load.py b/studio/backend/tests/test_video_lora_load.py
+index d6afa87dfa0..2fdd45fc217 100644
+--- a/studio/backend/tests/test_video_lora_load.py
++++ b/studio/backend/tests/test_video_lora_load.py
+@@ -270,9 +270,9 @@ def test_load_refusal_by_family_and_path(monkeypatch):
+     for fam in (ltx2, wan):
+         assert video_lora.load_refusal(fam, "pipeline", None) is None
+         assert video_lora.load_refusal(fam, "pipeline", "int8") is None
+-        assert "GGUF" in video_lora.load_refusal(fam, "gguf", None)
+         assert "single-file" in video_lora.load_refusal(fam, "single_file", None)
+         assert video_lora.dense_transformer_quant(fam, None, [("x", 1.0)]) is None
++    assert "GGUF" in video_lora.load_refusal(wan, "gguf", None)  # LTX-2.x: test_video_gguf_lora
+     # MiniMax-H3 keeps LoRAs as an unmerged side branch: the hosted quantized denoiser stays a valid pick.
+     assert video_lora.load_refusal(h3, "pipeline", None) is None
+     assert video_lora.load_refusal(h3, "pipeline", "none") is None
+diff --git a/studio/frontend/src/features/video/video-lora.ts b/studio/frontend/src/features/video/video-lora.ts
+index 77df831e4cf..db648b40f7e 100644
+--- a/studio/frontend/src/features/video/video-lora.ts
++++ b/studio/frontend/src/features/video/video-lora.ts
+@@ -49,9 +49,14 @@ export function videoLoraReloadNeeded(
+   return specKey(videoLoraSpecs(selection)) !== specKey(bakedVideoLoraSpecs(status));
+ }
+ 
+-/** Only a loaded pipeline with no lora_refusal; GGUF, single-file and two-expert refuse. */
++/** The load kinds that take LoRAs; a GGUF only where the backend says so (`lora_refusal`). */
++export function videoLoraKind(kind: string | null | undefined): boolean {
++  return kind === "pipeline" || kind === "gguf";
++}
++
++/** Only a loaded pipeline or GGUF with no lora_refusal; single-file and two-expert refuse. */
+ export function videoLoraCapable(status: VideoStatus | null | undefined): boolean {
+-  return Boolean(status?.loaded && status.model_kind === "pipeline" && !status.lora_refusal);
++  return Boolean(status?.loaded && videoLoraKind(status.model_kind) && !status.lora_refusal);
+ }
+ 
+ /** The catalog id of a trained adapter: its file stem, as the LoRA scan keys a local file. */
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 7eee41e5039..d707b1b9196 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -327,6 +327,7 @@ import {
+   bakedVideoLoraSpecs,
+   trainedLoraId,
+   videoLoraCapable,
++  videoLoraKind,
+   videoLoraReloadNeeded,
+   videoLoraSpecs,
+ } from "./video-lora";
+@@ -3482,7 +3483,7 @@ function VideoGenerator({
+           // Not an Advanced control: the partition is chosen per pick.
+           h3_task: opts.h3Task,
+           // Absent unless a pipeline load names an adapter, so a plain load sends what it did before.
+-          ...(opts.kind === "pipeline" && videoLoraSpecs(opts.loras) ? { loras: videoLoraSpecs(opts.loras) } : {}),
++          ...(videoLoraKind(opts.kind) && videoLoraSpecs(opts.loras) ? { loras: videoLoraSpecs(opts.loras) } : {}),
+           gpu_ids: advanced.gpu_ids,
+           allow_oversized_load: advanced.allow_oversized_load,
+         });
+@@ -3653,7 +3654,7 @@ function VideoGenerator({
+           // A Load anyway retry sends it on the plan too, or the plan refuses the pick again.
+           allow_oversized_load: advanced.allow_oversized_load,
+           // A LoRA load bakes into the dense denoiser, so the plan must not stage a hosted quantized one.
+-          ...(opts.kind === "pipeline" && videoLoraSpecs(opts.loras) ? { loras: videoLoraSpecs(opts.loras) } : {}),
++          ...(videoLoraKind(opts.kind) && videoLoraSpecs(opts.loras) ? { loras: videoLoraSpecs(opts.loras) } : {}),
+         });
+         // Superseded; report started so this pick's `.then` leaves the newer label alone.
+         if (pick !== pickSeq.current || !owns()) {
+@@ -3958,7 +3959,7 @@ function VideoGenerator({
+         h3Task: l.h3Task,
+         displayRepoId: l.displayRepoId,
+         // The picker's current selection: adapters merge at load, so Reapply is how a new set takes.
+-        loras: l.kind === "pipeline" ? videoLoraSpecs(loraSelection) : undefined,
++        loras: videoLoraKind(l.kind) ? videoLoraSpecs(loraSelection) : undefined,
+       });
+     }
+   }, [handleLoad, loraSelection]);
+diff --git a/studio/frontend/tests/video-lora-load.test.ts b/studio/frontend/tests/video-lora-load.test.ts
+index 9c2baf52d4f..c47460cedc4 100644
+--- a/studio/frontend/tests/video-lora-load.test.ts
++++ b/studio/frontend/tests/video-lora-load.test.ts
+@@ -90,7 +90,9 @@ test("the picker needs a reload exactly when it differs from what the resident b
+ 
+ test("only a full pipeline load offers LoRAs; an older backend reads as none baked", () => {
+   assert.equal(videoLoraCapable(status({})), true);
+-  assert.equal(videoLoraCapable(status({ model_kind: "gguf" })), false);
++  // A GGUF takes them where the backend has no refusal (LTX-2.x); an older one always sends its reason.
++  assert.equal(videoLoraCapable(status({ model_kind: "gguf" })), true);
++  assert.equal(videoLoraCapable(status({ model_kind: "gguf", lora_refusal: "baked at load" })), false);
+   assert.equal(videoLoraCapable(status({ model_kind: "single_file" })), false);
+   assert.equal(videoLoraCapable(status({ loaded: false })), false);
+   // A two-expert family refuses LoRAs at load, so the picker stays hidden.
+@@ -106,7 +108,7 @@ test("a trained adapter deploys under its catalog stem", () => {
+   assert.equal(trainedLoraId("plain"), "plain");
+ });
+ 
+-test("the video load and Reapply carry the selection; GGUF and single-file loads never do", () => {
++test("the video load and Reapply carry the selection; single-file loads never do", () => {
+   const api = readSrc("features/video/api.ts");
+   assert.match(api, /export interface VideoLoadRequest \{[\s\S]*?\n  loras\?: LoraSpecInput\[\];\n\}/);
+   assert.match(api, /baked_loras\?: string\[\];\n  baked_lora_specs\?: LoraSpecInput\[\];/);
+@@ -116,18 +118,18 @@ test("the video load and Reapply carry the selection; GGUF and single-file loads
+   const load = page.slice(page.indexOf("const startRequest = loadVideoModel({"));
+   assert.match(
+     load.slice(0, 1500),
+-    /\.\.\.\(opts\.kind === "pipeline" && videoLoraSpecs\(opts\.loras\) \? \{ loras: videoLoraSpecs\(opts\.loras\) \} : \{\}\),/,
++    /\.\.\.\(videoLoraKind\(opts\.kind\) && videoLoraSpecs\(opts\.loras\) \? \{ loras: videoLoraSpecs\(opts\.loras\) \} : \{\}\),/,
+   );
+   // The hub pick's download plan sees the same selection, so a LoRA load never stages a hosted quantized denoiser.
+   const plan = page.slice(page.indexOf("const plan = await getVideoDownloadPlan({\n          model_path: opts.displayRepoId ?? repoId,"));
+   assert.match(
+     plan.slice(0, 1400),
+-    /\.\.\.\(opts\.kind === "pipeline" && videoLoraSpecs\(opts\.loras\) \? \{ loras: videoLoraSpecs\(opts\.loras\) \} : \{\}\),\n        \}\);/,
++    /\.\.\.\(videoLoraKind\(opts\.kind\) && videoLoraSpecs\(opts\.loras\) \? \{ loras: videoLoraSpecs\(opts\.loras\) \} : \{\}\),\n        \}\);/,
+   );
+   const reapply = page.slice(page.indexOf("const handleReapply = useCallback("));
+   assert.match(
+     reapply.slice(0, 900),
+-    /loras: l\.kind === "pipeline" \? videoLoraSpecs\(loraSelection\) : undefined,[\s\S]*?\}, \[handleLoad, loraSelection\]\);/,
++    /loras: videoLoraKind\(l\.kind\) \? videoLoraSpecs\(loraSelection\) : undefined,[\s\S]*?\}, \[handleLoad, loraSelection\]\);/,
+   );
+ });
+ 
