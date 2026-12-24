@@ -28,7 +28,7 @@ def arm(name):
     def digest(key, *ts):
         H[key] = hashlib.sha256(b"".join(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes() for t in ts)).hexdigest()[:16]
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["i8", "i16", "i32", "i64", "b", "f"])
     def scalars(o, i8, i16, i32, i64, b, f, N: tl.constexpr):
         x = tl.arange(0, N)
         tl.store(o + x, (i8.to(tl.float64) + i16.to(tl.float64) * 3 + i32.to(tl.float64) * 5 + i64.to(tl.float64) * 7 + b.to(tl.float64) * 11 + f.to(tl.float64) * 13) * (x + 1))
