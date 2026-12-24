@@ -1,0 +1,67 @@
+"""Studio's own server (run.py) on a machine that reads like a Ryzen AI PC with R22V_RAM MiB of RAM under Windows: the driver reports R22V_POOL MiB for the GPU. What the driver
+calls free moves as the real one does (it counts shared memory twice). R22V_POOL=0: the machine as it is. The free RAM is always the real one."""
+import json, os, runpy, sys, time
+OUT, POOL, RAM = os.environ["R22V_METER"], int(os.environ.get("R22V_POOL") or 0), int(os.environ.get("R22V_RAM") or 0); MIB = 1 << 20
+def put(row):
+    with open(OUT, "a", encoding = "utf-8") as f: f.write(json.dumps(row) + "\n")
+
+
+def small_ram():
+    import psutil
+    real = psutil.virtual_memory; psutil.virtual_memory = lambda: (lambda v: v._replace(total = min(v.total, RAM * MIB)))(real())
+
+
+def patch(D):
+    import torch
+    from core.inference import diffusion_memory as dm
+    on = torch.cuda.is_available()
+    if POOL and on:
+        real = torch.cuda.mem_get_info
+        def info(*a, **k): f, t = real(*a, **k); return max(0, POOL * MIB - (t - f)), POOL * MIB
+        torch.cuda.mem_get_info = info
+    text = dm._unified_memory_shortfall_text; seen = set()
+    def shortfall(plan, family):
+        m = text(plan, family)
+        try:
+            row = {"check": {"refused": m is not None, "family": family, "estimates": {k: v for k, v in plan.estimates.items() if isinstance(v, (int, float))}, "memory": str(plan.device_memory), "policy": getattr(plan, "offload_policy", None), "ram_available": dm._available_system_memory_mib()}}
+            if str(row) not in seen: seen.add(str(row)); put(row)
+        except Exception as e: put({"check_error": repr(e)[:200]})
+        return m
+    dm._unified_memory_shortfall_text = shortfall
+    latents = []
+    def watch_decode(vae):
+        if vae is None or getattr(vae, "_r22v", False): return
+        vae._r22v = True; f0 = vae.decode
+        def decode(z, *a, **k):
+            import hashlib; latents.append(hashlib.sha256(z.detach().float().cpu().numpy().tobytes()).hexdigest()[:16]); return f0(z, *a, **k)
+        vae.decode = decode
+    real_gen = D.DiffusionBackend.generate
+    def generate(self, *a, **k):
+        row = {"error": None}; t0 = time.time(); latents.clear(); watch_decode(getattr(getattr(self._state, "pipe", None), "vae", None))
+        if on: torch.cuda.reset_peak_memory_stats()
+        try: return real_gen(self, *a, **k)
+        except BaseException as e: row["error"] = f"{type(e).__name__}: {str(e)[:700]}"; raise
+        finally:
+            pipe = getattr(self._state, "pipe", None); where = {}
+            for n in ("transformer", "text_encoder", "vae"):
+                try: where[n] = sorted({f"{x.device.type}/{x.dtype}".replace("torch.", "") for x in getattr(pipe, n).parameters()})[:6]
+                except Exception: pass
+            if on: row.update(reserved_now = torch.cuda.memory_reserved() // MIB, alloc_now = torch.cuda.memory_allocated() // MIB, alloc_peak = torch.cuda.max_memory_allocated() // MIB, reserved_peak = torch.cuda.max_memory_reserved() // MIB)
+            row.update(latents = list(latents), s = round(time.time() - t0, 2), where = where, tiled = bool(getattr(getattr(pipe, "vae", None), "use_tiling", False))); put(row)
+    D.DiffusionBackend.generate = generate
+    print("r22v meter on, pool", POOL or "as it is", flush = True)
+
+
+class Hook:
+    """Patches core.inference.diffusion right after its import."""
+    def find_spec(self, name, path = None, target = None):
+        if name != "core.inference.diffusion": return None
+        sys.meta_path.remove(self); import importlib.util
+        spec = importlib.util.find_spec(name); run = spec.loader.exec_module
+        def exec_module(module): run(module); patch(module)
+        spec.loader.exec_module = exec_module; return spec
+
+
+if __name__ == "__main__":
+    if RAM: small_ram()
+    sys.meta_path.insert(0, Hook()); sys.argv = sys.argv[1:]; sys.path.insert(0, os.getcwd()); runpy.run_path(sys.argv[0], run_name = "__main__")
