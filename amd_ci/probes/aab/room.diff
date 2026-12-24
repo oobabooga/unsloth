@@ -1,0 +1,258 @@
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 899a04dd7c..7dc0fc2257 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -227,6 +227,10 @@ try:
+     from unsloth_zoo.block_swap import auto_swap_indices, estimate_training_reserve_bytes
+ except ImportError:  # unsloth_zoo predates offload_layers = "auto"
+     auto_swap_indices = estimate_training_reserve_bytes = None
++try:
++    from unsloth_zoo.block_swap import lora_param_count
++except ImportError:
++    lora_param_count = None
+ try:
+     from unsloth_zoo.block_swap import training_step_bytes
+ except ImportError:  # unsloth_zoo predates growing an "auto" plan for the trainer's batch
+@@ -16261,6 +16265,141 @@ def raise_if_expert_lora_shortfall(model, error):
+     ) from error
+ 
+ 
++def _expert_lora_params(model, lora_config):
++    """LoRA weights PEFT will create on the expert stacks: rank x experts x (in + out) for each stack."""
++    targets = _expert_stack_targets(model, getattr(lora_config, "target_parameters", None) or ())
++    if not targets:
++        return 0
++    patterns, total = getattr(lora_config, "rank_pattern", None) or {}, 0
++    # A layer in host RAM shows its real shape only inside this context.
++    with block_swap_shaped(model):
++        for name, p in model.named_parameters():
++            if "lora_" in name or not any(name == t or name.endswith("." + t) for t in targets):
++                continue
++            dims = getattr(p, "packed_dims", None)
++            dims = tuple(dims()) if callable(dims) else tuple(p.shape)
++            if len(dims) != 3:
++                continue
++            rank = next(
++                (r for key, r in patterns.items() if _pattern_names({key: r}, name)), lora_config.r
++            )
++            total += int(rank) * dims[0] * (dims[1] + dims[2])
++    return total
++
++
++# get_peft_model(lora_dtype = ...) as the caller passed it, for the call in progress.
++LORA_DTYPE_ASKED = contextvars.ContextVar("unsloth_lora_dtype_asked", default = None)
++
++
++def _expert_lora_may_be_bf16(model):
++    """Where the trainer switches crowding expert adapters to bfloat16 (loader._auto_lora_dtype), or the caller asked."""
++    asked = LORA_DTYPE_ASKED.get()
++    if asked is not None:
++        from ..optimizers.bf16_stochastic_rounding import resolve_lora_dtype
++        if resolve_lora_dtype(asked) is None:
++            return False
++    from .loader import _auto_bf16_lora_state
++
++    return bool(_auto_bf16_lora_state(model)[0]) and torch.cuda.is_bf16_supported()
++
++
++def make_room_for_expert_lora(model, lora_config):
++    """offload_layers = "auto" planned without expert-stack adapters because none of its counts fit them in float32.
++    get_peft_model now knows the adapters: move the layers they need to host RAM before PEFT creates them, and create
++    them in bfloat16 where the trainer would switch to it anyway. Returns PEFT's extra arguments. Raises when no count
++    fits, naming the largest rank that does; adapters without the expert stacks keep the load's plan."""
++    if (
++        not _load_plan_left_out_expert_lora(model)
++        or os.environ.get("UNSLOTH_OFFLOAD_EXPERT_LORA_ROOM", "1").strip().lower()
++        in ("0", "false", "no", "off")
++        or getattr(model, "_unsloth_offload_layers_auto_ddp", False)
++        or not torch.cuda.is_available()
++        or estimate_training_reserve_bytes is None
++        or training_step_bytes is None
++    ):
++        return {}
++    from .loader_utils import is_distributed
++
++    if is_distributed():
++        return {}
++    experts = _expert_lora_params(model, lora_config)
++    if not experts:
++        return {}
++    bf16 = _expert_lora_may_be_bf16(model)
++    # Per adapter weight under adamw_8bit: the weight, its gradient, two 8-bit moments.
++    per = 2 + 2 + 2 if bf16 else 4 + 4 + 2
++    layers = find_decoder_layers(model)
++    dense = 0
++    if lora_param_count is not None:
++        with block_swap_shaped(model):
++            dense = lora_param_count(layers, lora_config.r, expert_stacks = False)
++    seq_len = getattr(model, "max_seq_length", None) or 2048
++
++    def bytes_for(estimate, expert_params):
++        return estimate(model.config, seq_len, extra_bytes = (dense + expert_params) * per)
++
++    reserve, step = (
++        bytes_for(f, experts) for f in (estimate_training_reserve_bytes, training_step_bytes)
++    )
++    devices = _layer_devices(layers)
++    free = _offload_free_bytes(model, devices)
++    extra = {"autocast_adapter_dtype": False} if bf16 else {}
++    if not free or min(free.values()) >= reserve:
++        return extra
++    if _offload_embedding_for_room(model):
++        free = _offload_free_bytes(model, devices)
++    swapper = getattr(model, "_unsloth_block_swap", None)
++    grows = hasattr(swapper, "can_extend") and swapper.can_extend()
++    picks, room, before = [], dict(free), len(getattr(swapper, "indices", None) or ())
++    if grows:
++        with _gguf_planner_view(model):
++            picks, room = swapper.more_layers(layers, reserve, free)
++            host = _auto_offload_host_bytes(layers, picks)
++        budget = host_offload_budget_bytes() if host_offload_budget_bytes is not None else None
++        if budget is not None and host > budget:
++            picks, room = [], dict(free)
++    left = min(room.values())
++    if left < _STEP_SURELY_TAKES * step:
++        spare = left / _STEP_SURELY_TAKES - bytes_for(training_step_bytes, 0)
++        rank = int(lora_config.r * spare / max(1, step - bytes_for(training_step_bytes, 0)))
++        raise torch.OutOfMemoryError(
++            f"Unsloth: LoRA rank {lora_config.r} on the expert stacks does not fit this GPU: a {seq_len}-token training "
++            f"step with them needs about {step / 2**30:.2f} GiB, and {max(0, left) / 2**30:.2f} GiB is free with "
++            f"{before + len(picks)} of {len(layers)} decoder layers in host RAM. "
++            + (f"r = {rank} fits. Otherwise lower" if 0 < rank < lora_config.r else "Lower")
++            + ' max_seq_length, or train the other layers only: target_modules = ["q_proj", "k_proj", "v_proj", "o_proj"].'
++        )
++    if picks:
++        # As _grow_auto_swap: int8 codes go before their blocks return, merged QAT masters follow their layers.
++        _drop_layer_int8(layers, picks)
++        picks = swapper.extend(layers, picks)
++        from ._qat_lora_merged_experts import place_masters_for_offload
++
++        place_masters_for_offload(model)
++    print(
++        f"Unsloth: offload_layers = 'auto' keeps {before + len(picks)} of {len(layers)} decoder layers in host RAM "
++        f"({before} before) to train LoRA rank {lora_config.r} on the expert stacks"
++        + (
++            ", with bfloat16 adapters (stepped with stochastic rounding by Unsloth's trainer)."
++            if bf16
++            else "."
++        )
++        + " Without them (target_modules of the attention only) fewer layers leave the GPU, so steps are faster."
++    )
++    return extra
++
++
++def mark_bf16_expert_lora(model, extra):
++    """The trainer's own mark: an optimizer that cannot round bfloat16 gets float32 adapters back."""
++    if not extra or LORA_DTYPE_ASKED.get() is not None:
++        return
++    from ..optimizers.bf16_stochastic_rounding import _ADAPTER_KEYS
++
++    for name, p in model.named_parameters():
++        if p.requires_grad and p.is_floating_point() and any(k in name for k in _ADAPTER_KEYS):
++            p._unsloth_auto_bf16_lora = True
++
++
+ def _promote_disk_layers_to_spare_vram(
+     swapper,
+     reserve,
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index 75d43361de..e95e630d35 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -82,6 +82,8 @@ from ._utils import (
+     EXPERT_LORA_NOTE_ATTR,
+     EXPERT_LORA_RANK_ATTR,
+     cap_expert_lora_rank,
++    make_room_for_expert_lora,
++    mark_bf16_expert_lora,
+     raise_if_expert_lora_shortfall,
+ )
+ from .loader_utils import (
+@@ -6111,6 +6113,7 @@ class FastLlamaModel:
+ 
+         fp8_checkpoint_before_peft(model, lora_config, qat_scheme)
+         _patch_peft_for_native_fp8(model)  # DoRA on native fp8 linears reads the dense weight
++        _expert_lora_kwargs = make_room_for_expert_lora(model, lora_config)
+         with (
+             fast_lora_init() as fast,
+             block_swap_shaped(
+@@ -6121,7 +6124,8 @@ class FastLlamaModel:
+             adapters_on_execution_device(model),
+         ):
+             try:
+-                model = _get_peft_model(model, lora_config)
++                model = _get_peft_model(model, lora_config, **_expert_lora_kwargs)
++                mark_bf16_expert_lora(model, _expert_lora_kwargs)
+             except torch.OutOfMemoryError as error:
+                 raise_if_expert_lora_shortfall(model, error)
+                 raise
+diff --git a/unsloth/models/loader.py b/unsloth/models/loader.py
+index a2beaf6596..097117f040 100644
+--- a/unsloth/models/loader.py
++++ b/unsloth/models/loader.py
+@@ -1842,7 +1842,13 @@ def _lora_dtype_peft(fn):
+         from ..optimizers.bf16_stochastic_rounding import cast_lora_adapters_, resolve_lora_dtype
+ 
+         dtype = resolve_lora_dtype(lora_dtype)  # a bad value raises before PEFT changes the model
+-        out = fn(model, *args, **kwargs)
++        from ._utils import LORA_DTYPE_ASKED
++
++        asked = LORA_DTYPE_ASKED.set(lora_dtype)
++        try:
++            out = fn(model, *args, **kwargs)
++        finally:
++            LORA_DTYPE_ASKED.reset(asked)
+         model_out = out[0] if isinstance(out, (tuple, list)) and out else out
+         if dtype is None and lora_dtype is None and isinstance(model_out, torch.nn.Module):
+             # Only tagged here: Unsloth's trainer casts them once it knows its optimizer rounds them.
+diff --git a/unsloth/models/loader_utils.py b/unsloth/models/loader_utils.py
+index 9e9dc14442..605aa64b12 100644
+--- a/unsloth/models/loader_utils.py
++++ b/unsloth/models/loader_utils.py
+@@ -1550,7 +1550,14 @@ def resolve_auto_block_swap(
+     note = expert_lora_shortfall_note(plan)
+     if note is not None:
+         _LAST_AUTO_PLAN["expert_lora_note"] = note
+-        print(f"Unsloth: offload_layers = 'auto': {note}")
++        # Planned with float32 adapters: get_peft_model knows the real ones and may move more layers (_utils.make_room_for_expert_lora).
++        shown = re.sub(
++            r"Adapters on the expert stacks as well will not fit at this sequence length\.",
++            "With the expert stacks in target_modules, get_peft_model plans again for your rank: it moves more layers "
++            "to host RAM, or names the rank that fits.",
++            note,
++        )
++        print(f"Unsloth: offload_layers = 'auto': {shown}")
+     rank = expert_lora_rank_cap(plan)
+     if rank is not None:
+         _LAST_AUTO_PLAN["expert_lora_rank"] = rank
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index bcec6f86ca..ac8e15c37c 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -302,6 +302,8 @@ from ._utils import (
+     EXPERT_LORA_NOTE_ATTR,
+     EXPERT_LORA_RANK_ATTR,
+     cap_expert_lora_rank,
++    make_room_for_expert_lora,
++    mark_bf16_expert_lora,
+     raise_if_expert_lora_shortfall,
+ )
+ from ._fp8_experts_sm80 import keep_fp8_experts_below_sm89
+@@ -7628,6 +7630,7 @@ class FastBaseModel:
+ 
+         fp8_checkpoint_before_peft(model, lora_config, qat_scheme)
+         _patch_peft_for_native_fp8(model)  # DoRA on native fp8 linears reads the dense weight
++        _expert_lora_kwargs = make_room_for_expert_lora(model, lora_config)
+         with (
+             fast_lora_init() as fast,
+             block_swap_shaped(
+@@ -7638,7 +7641,8 @@ class FastBaseModel:
+             adapters_on_execution_device(model),
+         ):
+             try:
+-                model = _get_peft_model(model, lora_config)
++                model = _get_peft_model(model, lora_config, **_expert_lora_kwargs)
++                mark_bf16_expert_lora(model, _expert_lora_kwargs)
+             except torch.OutOfMemoryError as error:
+                 raise_if_expert_lora_shortfall(model, error)
+                 raise
