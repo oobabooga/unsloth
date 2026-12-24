@@ -140,7 +140,6 @@ import {
   ggufVariantLookupTableBytes,
   requiredGgufMemoryGb,
 } from "@/lib/gguf-fit";
-import { formatGiB } from "@/lib/memory/format";
 import { extractParamLabel } from "@/lib/model-size";
 import { toast } from "@/lib/toast";
 import { cn, formatCompact } from "@/lib/utils";
@@ -246,7 +245,7 @@ import {
   mediaGgufPickerStatus,
   type PickerFitStatus,
 } from "./media-picker-fit";
-import { AMBER, fitVerdict, isOverBudget } from "./fit-verdict";
+import { AMBER, fitMemoryText, fitVerdict, isOverBudget } from "./fit-verdict";
 import { ModelDeleteAction } from "./model-delete-action";
 import { ModelLoadSettingsAction } from "./model-load-settings-action";
 import { ModelRowMenu } from "./model-row-menu";
@@ -1328,6 +1327,7 @@ export function ModelRow({
   memory?: ModelMemorySource;
   className?: string;
 }) {
+  const t = useT();
   const exceeds = isOverBudget(vramStatus);
   // With no GPU every load runs from RAM: `ram` keeps its warning but is not an overage to dim.
   const dimmed = exceeds && !(vramStatus === "ram" && !(gpuGb && gpuGb > 0));
@@ -1335,16 +1335,9 @@ export function ModelRow({
     vramEst != null && vramEst > 0 && gpuGb != null && gpuGb > 0;
   const vramTooltipText =
     showVramTooltip && vramStatus
-      ? exceeds
-        // "memory", not "VRAM": a `partial` GGUF splits across VRAM and RAM.
-        ? vramBudget
-          ? curatedBudgetText(vramEst, gpuGb, vramBudget)
-          : `Needs ~${formatGiB(vramEst)} memory (GPU: ${formatGiB(gpuGb)})`
-        : vramStatus === "offload"
-          ? `${offloadRamGb ? `Needs ~${formatGiB(offloadRamGb)} of free RAM` : `~${formatGiB(vramEst)} memory`}. Might be slower with RAM offloading.`
-          : vramStatus === "tight" || vramStatus === "marginal"
-            ? `~${formatGiB(vramEst)} VRAM (tight fit on ${formatGiB(gpuGb)})`
-            : `~${formatGiB(vramEst)} VRAM`
+      ? exceeds && vramBudget
+        ? curatedBudgetText(vramEst, gpuGb, vramBudget)
+        : fitMemoryText(t, vramStatus, vramEst, gpuGb, offloadRamGb)
       : null;
 
   const { owner, name } = splitRepoLabel(label);
