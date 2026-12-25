@@ -1,0 +1,381 @@
+diff --git a/studio/backend/core/inference/diffusion_checked_move.py b/studio/backend/core/inference/diffusion_checked_move.py
+new file mode 100644
+index 00000000000..07d8ffdf8bd
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_checked_move.py
+@@ -0,0 +1,135 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Weights that go to RAM and back are compared with what left, page by page.
++
++On a Ryzen AI Max under Linux, whole 4 KiB pages of a model came back with other data after a move to RAM and back
++while the PC was swapping. Nothing reported it, and every later picture or clip was wrong. The cause is not known, so
++the copy itself is checked: a tensor that differs is copied again through a pinned buffer, and one that stays wrong
++raises instead of being used. ``UNSLOTH_CHECK_MOVED_WEIGHTS=0`` turns the check off, ``=1`` forces it (tests)."""
++
++from __future__ import annotations
++
++import os
++import sys
++from typing import Any
++
++CHECK_ENV = "UNSLOTH_CHECK_MOVED_WEIGHTS"
++SUMS_ATTR = "_unsloth_moved_sums"
++_WORDS = 512  # 4 KiB of int64
++_BOUNCE = 8 << 20
++_AGAIN = 2
++
++
++class MovedWeightsError(RuntimeError):
++    pass
++
++
++def wanted(device: Any) -> bool:
++    """AMD chips under Linux whose GPU shares the RAM."""
++    raw = (os.environ.get(CHECK_ENV) or "").strip().lower()
++    if raw in ("0", "off", "false", "no"):
++        return False
++    if raw in ("1", "on", "true", "yes"):
++        return True
++    try:
++        from .host_pinning import rocm_is_integrated
++        return sys.platform.startswith("linux") and bool(rocm_is_integrated(device))
++    except Exception:  # noqa: BLE001 - unknown hardware moves as before
++        return False
++
++
++def page_sums(tensor: Any) -> Any:
++    """One sum per 4 KiB on the CPU, plus one for the rest; computed where the tensor is."""
++    import torch
++
++    flat = tensor.contiguous().view(-1).view(torch.uint8)
++    whole = flat.numel() // 4096 * 4096
++    rest = flat[whole:].sum(dtype = torch.int64).view(1)
++    if not whole:
++        return rest.cpu()
++    try:
++        pages = flat[:whole].view(torch.int64).view(-1, _WORDS)
++    except RuntimeError:  # a view that does not start on 8 bytes
++        pages = flat[:whole].view(-1, 4096)
++    return torch.cat([pages.sum(1, dtype = torch.int64), rest]).cpu()
++
++
++def _is_there(tensor: Any, device: Any) -> bool:
++    return tensor.device == device or tensor.device.type == device.type == "cpu"
++
++
++def _copy(tensor: Any, device: Any) -> Any:
++    return tensor.to(device)
++
++
++def _copy_again(tensor: Any, device: Any) -> Any:
++    """Through a small pinned buffer, so the driver never touches ordinary memory."""
++    import torch
++
++    source = tensor.contiguous().view(-1).view(torch.uint8)
++    out = torch.empty_like(tensor, device = device, memory_format = torch.contiguous_format)
++    target = out.view(-1).view(torch.uint8)
++    buffer = torch.empty(
++        min(_BOUNCE, source.numel()), dtype = torch.uint8, pin_memory = torch.cuda.is_available()
++    )
++    for at in range(0, source.numel(), buffer.numel()):
++        part = buffer[: min(buffer.numel(), source.numel() - at)]
++        part.copy_(source[at : at + part.numel()])
++        target[at : at + part.numel()].copy_(part)
++    return out
++
++
++def move(
++    module: Any,
++    device: Any,
++    logger: Any = None,
++) -> None:
++    """``module.to(device)`` for a plain module, with every tensor compared. The sums taken on the way out are kept, so
++    the way back is compared with what left the card."""
++    import torch
++
++    device = torch.device(device)
++    if device.type == "cuda" and device.index is None:
++        device = torch.device("cuda", torch.cuda.current_device())
++    sums = module.__dict__.setdefault(
++        SUMS_ATTR, {}
++    )  # by position: ``Module._apply`` always walks the same way
++    place = -1
++
++    def one(tensor: Any) -> Any:
++        nonlocal place
++        place += 1
++        if _is_there(tensor, device):
++            return tensor
++        source = tensor.detach().as_subclass(torch.Tensor)
++        if not source.numel():
++            return _copy(source, device)
++        want = sums.get(place)
++        if want is None:
++            want = sums[place] = page_sums(source)
++        moved = _copy(source, device)
++        for again in range(_AGAIN + 1):
++            wrong = int((page_sums(moved) != want).sum())
++            if not wrong:
++                break
++            if logger is not None:
++                logger.warning(
++                    "diffusion.checked_move: %d of %d pages of a %s weight arrived wrong on %s", wrong, want.numel(),
++                    tuple(source.shape), device,
++                )  # fmt: skip
++            if again == _AGAIN:
++                raise MovedWeightsError(
++                    "A model weight changed while it was moved between GPU memory and RAM. Load the model again."
++                )
++            moved = _copy_again(source, device)
++        return moved
++
++    module._apply(one)
++    if device.type != "cpu":
++        forget(module)
++
++
++def forget(module: Any) -> None:
++    """Its weights may change before the next move."""
++    module.__dict__.pop(SUMS_ATTR, None)
+diff --git a/studio/backend/core/inference/diffusion_vae_oom.py b/studio/backend/core/inference/diffusion_vae_oom.py
+index cf7cff8237e..885874bb32d 100644
+--- a/studio/backend/core/inference/diffusion_vae_oom.py
++++ b/studio/backend/core/inference/diffusion_vae_oom.py
+@@ -7,12 +7,14 @@ from __future__ import annotations
+ 
+ import functools
+ import gc
++import logging
+ import os
+ import time
+ import weakref
+ from typing import Any, Callable, Optional
+ 
+ from . import decode_layers
++from . import diffusion_checked_move
+ from . import diffusion_vae_rows as vae_rows
+ from .diffusion_decode_segments import expandable_decode
+ from .diffusion_compiling import is_compiling as _thread_compiling
+@@ -23,6 +25,7 @@ HOST_MARGIN_MIB = 2048
+ BATCH_RETRY_MIB = 256
+ _SESSION_ATTR = "_unsloth_vae_oom_session"
+ _PIPE_ATTR = "_unsloth_vae_oom_pipe"
++_LOG = logging.getLogger(__name__)
+ 
+ 
+ def oom_retry_disabled() -> bool:
+@@ -251,6 +254,9 @@ def _holds_torchao(module: Any) -> bool:
+ 
+ 
+ def _return_to(module: Any, device: Any) -> None:
++    if _checked(module, device):
++        diffusion_checked_move.move(module, device, _LOG)
++        return
+     try:
+         module.to(device)
+     except Exception:  # noqa: BLE001 - a weight Module.to cannot move: tensor by tensor, as the offload path does
+@@ -259,7 +265,15 @@ def _return_to(module: Any, device: Any) -> None:
+ 
+ 
+ def _to_host(module: Any) -> None:
+-    module.to("cpu")
++    source = next((t.device for t in _module_tensors(module) if t.device.type == "cuda"), None)
++    if source is not None and _checked(module, source):
++        diffusion_checked_move.move(module, "cpu", _LOG)
++    else:
++        module.to("cpu")
++
++
++def _checked(module: Any, card: Any) -> bool:
++    return diffusion_checked_move.wanted(card) and not _holds_torchao(module)
+ 
+ 
+ def _placement(module: Any, device: Any) -> str:
+@@ -675,6 +689,8 @@ class DecodeSession:
+                 "diffusion.vae_oom: %s could not return to the card after the decode (%s); it returns before its "
+                 "next forward", name, exc,
+             )  # fmt: skip
++            if not isinstance(exc, diffusion_checked_move.MovedWeightsError):
++                diffusion_checked_move.forget(comp)
+             _defer(comp, device, f"moved:{name}", retry, True, self.vae)
+ 
+         return Change(f"moved:{name}", lambda: _return_to(comp, device), settle, defer)
+diff --git a/studio/backend/tests/test_diffusion_checked_move.py b/studio/backend/tests/test_diffusion_checked_move.py
+new file mode 100644
+index 00000000000..d08311c625a
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_checked_move.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Weights that go to RAM and back after an out-of-memory decode: a page that arrives wrong is copied again, and what
++cannot be repaired is refused, never used. CPU only: both sides of the copy are RAM here."""
++
++from __future__ import annotations
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_checked_move as M  # noqa: E402
++from core.inference import diffusion_vae_oom as O  # noqa: E402
++
++CARD = "cuda:0"
++
++
++def _model():
++    torch.manual_seed(0)
++    model = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.Conv2d(3, 5, 3))
++    model.register_buffer("steps", torch.arange(3000, dtype = torch.float64))
++    model.register_buffer("empty", torch.empty(0))
++    weight = torch.randn(70, 90).to(torch.bfloat16)
++    model.scale = torch.nn.Parameter(weight, requires_grad = False)
++    return model
++
++
++def _state(model):
++    return {k: v.clone() for k, v in model.state_dict().items()}
++
++
++def _same(model, state):
++    return all(torch.equal(v, state[k]) for k, v in model.state_dict().items())
++
++
++class _Copies:
++    """The copies of a move; ``wrong`` says which of them lose a page."""
++
++    def __init__(
++        self,
++        monkeypatch,
++        wrong = (),
++        again_wrong = False,
++    ):
++        self.first = self.again = 0
++        real = M._copy_again
++
++        def copy(tensor, device):
++            self.first += 1
++            return self._spoil(tensor.clone()) if self.first in wrong else tensor.clone()
++
++        def copy_again(tensor, device):
++            self.again += 1
++            out = real(tensor, "cpu")
++            return self._spoil(out) if again_wrong else out
++
++        monkeypatch.setattr(M, "_is_there", lambda tensor, device: False)
++        monkeypatch.setattr(M, "_copy", copy)
++        monkeypatch.setattr(M, "_copy_again", copy_again)
++        monkeypatch.setenv(M.CHECK_ENV, "1")
++
++    @staticmethod
++    def _spoil(tensor):
++        tensor.view(-1).view(torch.uint8)[4096:4200] ^= 255
++        return tensor
++
++
++# Copies in the module's order: Linear weight (16 KiB) and bias, Conv2d weight and bias, scale (12.6 KB), steps (24 KB), empty.
++@pytest.mark.parametrize("wrong", [1, 5, 6])
++@pytest.mark.parametrize("way", ["out", "back"])
++def test_a_page_that_arrives_wrong_is_copied_again(monkeypatch, wrong, way):
++    model = _model()
++    before = _state(model)
++    copies = _Copies(monkeypatch, wrong = {wrong + (7 if way == "back" else 0)})
++    M.move(model, "cpu")
++    M.move(model, CARD)
++    assert (copies.first, copies.again) == (14, 1)
++    assert _same(model, before)
++    assert M.SUMS_ATTR not in model.__dict__
++
++
++def test_right_copies_are_not_made_twice(monkeypatch):
++    model = _model()
++    before = _state(model)
++    copies = _Copies(monkeypatch)
++    M.move(model, "cpu")
++    M.move(model, CARD)
++    assert (copies.first, copies.again) == (14, 0)
++    assert _same(model, before)
++
++
++def test_a_copy_that_stays_wrong_is_refused(monkeypatch):
++    _Copies(monkeypatch, wrong = {1}, again_wrong = True)
++    with pytest.raises(M.MovedWeightsError, match = "Load the model again"):
++        M.move(_model(), "cpu")
++
++
++def test_weights_that_changed_while_they_lay_in_ram_are_refused(monkeypatch):
++    model = _model()
++    _Copies(monkeypatch)
++    M.move(model, "cpu")
++    _Copies._spoil(model.steps)
++    for _ in range(2):  # and again at the next try
++        with pytest.raises(M.MovedWeightsError):
++            M.move(model, CARD)
++
++
++def test_the_recovery_keeps_refusing_and_says_what_to_do(monkeypatch):
++    """The return after the decode fails, and so does the one before the next clip."""
++    model = _model()
++    _Copies(monkeypatch)
++    monkeypatch.setattr(O, "_empty_cache", lambda device: None)
++    session = O.DecodeSession(torch.nn.Identity(), torch.device(CARD))
++    change = session._component_change("transformer", model)
++    assert session.apply(lambda: M.move(model, "cpu"), change)
++    _Copies._spoil(model.steps)
++    session.restore()
++    with pytest.raises(RuntimeError, match = "Load the model again"):
++        model(torch.zeros(1, 64))
++
++
++def test_swapped_pages_of_one_tensor_are_seen():
++    tensor = torch.arange(4096, dtype = torch.int64)
++    other = torch.cat([tensor[512:1024], tensor[:512], tensor[1024:]])
++    assert int((M.page_sums(tensor) != M.page_sums(other)).sum()) == 2
++
++
++@pytest.mark.parametrize("shape", [(3,), (5000,), (64, 33)])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.float32, torch.int64])
++def test_the_second_copy_holds_every_byte(monkeypatch, shape, dtype):
++    monkeypatch.setattr(M, "_BOUNCE", 4096)
++    tensor = (torch.rand(shape) * 200).to(dtype)
++    moved = M._copy_again(tensor.t() if len(shape) == 2 else tensor, "cpu")
++    assert torch.equal(moved, tensor.t() if len(shape) == 2 else tensor)
++
++
++def test_gguf_weights_stay_gguf_weights(monkeypatch):
++    utils = pytest.importorskip("diffusers.quantizers.gguf.utils")
++    model = torch.nn.Linear(4, 4, bias = False)
++    raw = torch.randint(0, 255, (32, 272), dtype = torch.uint8)
++    model.weight = utils.GGUFParameter(raw.clone(), quant_type = 8)
++    _Copies(monkeypatch, wrong = {1, 2})
++    M.move(model, "cpu")
++    M.move(model, CARD)
++    assert isinstance(model.weight, utils.GGUFParameter) and model.weight.quant_type == 8
++    assert torch.equal(model.weight.as_subclass(torch.Tensor), raw)
++
++
++@pytest.mark.parametrize("linux, integrated, env, checked", [
++    (True, True, None, True), (True, False, None, False), (False, True, None, False), (True, True, "0", False)])  # fmt: skip
++def test_only_amd_chips_that_share_the_ram(monkeypatch, linux, integrated, env, checked):
++    monkeypatch.setattr(M.sys, "platform", "linux" if linux else "win32")
++    monkeypatch.setattr("core.inference.host_pinning.rocm_is_integrated", lambda device: integrated)
++    monkeypatch.delenv(M.CHECK_ENV, raising = False)
++    if env:
++        monkeypatch.setenv(M.CHECK_ENV, env)
++    assert M.wanted(CARD) is checked
++
++
++def test_the_recovery_uses_the_checked_move(monkeypatch):
++    seen = []
++    monkeypatch.setattr(M, "wanted", lambda card: True)
++    monkeypatch.setattr(M, "move", lambda module, device, logger = None: seen.append(str(device)))
++    monkeypatch.setattr(
++        O, "_module_tensors", lambda m: [type("T", (), {"device": torch.device(CARD)})()]
++    )
++    model = _model()
++    O._to_host(model)
++    O._return_to(model, CARD)
++    assert seen == ["cpu", CARD]
