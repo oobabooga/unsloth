@@ -1,0 +1,300 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 381ddf409c1..2f72a642816 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -283,7 +283,26 @@ def _sdpa_child_store() -> Any:
+     return _SDPA_CHILD_STORE[0]
+ 
+ 
++# One set of children per card and dtype: a load that comes while the open page runs them waits for their answer.
++_SDPA_CHILD_TURNS: dict = {}
++
++
++def rocm_sdpa_answer_ahead(device: str, dtype: Any) -> bool:
++    """Have the children's answer stored before a load asks; no flag of this process changes. Never raises."""
++    try:
++        return bool(_rocm_sdpa_children_stored(device, dtype))
++    except Exception:  # noqa: BLE001 - the load asks for itself
++        return False
++
++
+ def _rocm_sdpa_children_stored(device: str, dtype: Any) -> tuple[str, ...]:
++    with _SDPA_CHILD_STORE_LOCK:
++        turn = _SDPA_CHILD_TURNS.setdefault((str(device), str(dtype)), threading.Lock())
++    with turn:
++        return _rocm_sdpa_children_answer(device, dtype)
++
++
++def _rocm_sdpa_children_answer(device: str, dtype: Any) -> tuple[str, ...]:
+     """``_run_rocm_sdpa_children``, answered from the probe cache when this card, arch, driver, torch, env and probe
+     source already gave a complete answer; an incomplete one (a child timed out or crashed) is never stored."""
+     arch = _rocm_device_arch(device)
+diff --git a/studio/backend/core/inference/diffusion_rocm_tunableop.py b/studio/backend/core/inference/diffusion_rocm_tunableop.py
+index 05f34d59e9e..58ded5be8c6 100644
+--- a/studio/backend/core/inference/diffusion_rocm_tunableop.py
++++ b/studio/backend/core/inference/diffusion_rocm_tunableop.py
+@@ -360,6 +360,32 @@ def _prime(torch: Any) -> None:
+         pass
+ 
+ 
++def prime_ahead() -> bool:
++    """The same tiny GEMM before a load needs it (0.6 s on gfx1151 Windows: the GEMM library loads); torch's TunableOp
++    settings are put back. Never raises."""
++    try:
++        if not eligible()[0]:
++            return False
++        import torch
++
++        tunable = torch.cuda.tunable
++        with _LOCK:
++            if _STATE["active"]:
++                return False
++            snap = _snapshot(tunable)
++            try:
++                tunable.tuning_enable(False)
++                tunable.enable(True)
++                _prime(torch)
++                # torch picks its default filename on the first tunable GEMM
++                snap["filename"] = tunable.get_filename()
++            finally:
++                _apply_snapshot(tunable, snap)
++        return True
++    except Exception:  # noqa: BLE001 - only a head start
++        return False
++
++
+ def _read(path: Path) -> str:
+     try:
+         return path.read_text(encoding = "utf-8")
+diff --git a/studio/backend/core/inference/page_checks_ahead.py b/studio/backend/core/inference/page_checks_ahead.py
+new file mode 100644
+index 00000000000..99144b875f6
+--- /dev/null
++++ b/studio/backend/core/inference/page_checks_ahead.py
+@@ -0,0 +1,201 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Radeon: work of the first INT8 image load that needs no model, done while the Images or Video page is open.
++
++Two parts, both only what the load would do itself a moment later:
++
++* the start checks (INT8 kernels, compiled blocks, attention kernels). They run once per card, driver and Studio
++  version and are stored; a load that comes meanwhile waits for the running check instead of starting its own.
++* first use of libraries (the patch helpers, the compile stack, the GEMM library), once per process and only when this
++  account has loaded a model before.
++
++``UNSLOTH_DIFFUSION_PAGE_CHECKS=0`` leaves all of it to the load. Nothing here raises.
++"""
++
++from __future__ import annotations
++
++import os
++import sys
++import threading
++import time
++from typing import Any, Callable, Optional
++
++ENV = "R24T_AHEAD"
++_lock = threading.Lock()
++_started: set = set()
++
++
++def enabled() -> bool:
++    raw = (os.environ.get(ENV) or "").strip().lower()
++    return sys.platform in ("win32", "linux") and raw not in ("0", "false", "no", "off")
++
++
++def _once(name: str) -> bool:
++    with _lock:
++        if name in _started:
++            return False
++        _started.add(name)
++        return True
++
++
++def _busy() -> bool:
++    from . import page_read_ahead
++    return bool(page_read_ahead._busy())
++
++
++def _int8_plan() -> Optional[tuple]:
++    """(family or None, device target) when an Auto load runs as INT8 on this Radeon, else None. The family is that of
++    a local image model with such a row; a model whose INT8 files come from another repo is not found by its folder, so
++    any family with a row on this card is enough for the checks: they belong to the card, not to the model."""
++    from utils.torch_warmup import _MEDIA_PREWARM_TASKS
++
++    from .diffusion_device import resolve_diffusion_device_target
++    from .diffusion_transformer_quant import _FAMILY_RDNA_AUTO_W8A8, rdna_auto_w8a8_row
++    from .media_locality import detected_image_family
++    from .media_model_index import available_media_model_ids, resolve_local_media_model
++
++    target = resolve_diffusion_device_target()
++    if getattr(target, "device", None) != "cuda":
++        return None
++    rows = {name for name in _FAMILY_RDNA_AUTO_W8A8 if rdna_auto_w8a8_row(target, name) is not None}
++    if not rows:
++        return None
++    task = _MEDIA_PREWARM_TASKS[0]
++    for model_id in available_media_model_ids(task):
++        pick = resolve_local_media_model(model_id, task = task)
++        if pick is None or pick.gguf_filename:
++            continue
++        fam = detected_image_family(pick)
++        if getattr(fam, "name", None) in rows:
++            return fam, target
++    return None, target
++
++
++def _is_radeon() -> bool:
++    import torch
++
++    from .rocm_bf16 import is_rocm_torch
++    return is_rocm_torch(torch) and torch.cuda.is_available()
++
++
++def start_checks(logger: Any = None, stop: Callable[[], bool] = lambda: False) -> Optional[Callable]:
++    """Start the checks that run beside the page's imports; returns the one that has to wait for them, or None."""
++    try:
++        if not enabled() or not _is_radeon() or _busy():
++            return None
++        from . import page_read_ahead
++
++        # Speed off by hand compiles nothing
++        if page_read_ahead.last_speed_off() or not _once("checks"):
++            return None
++        plan = _int8_plan()
++        if plan is None or stop():
++            if plan is None and logger is not None:
++                logger.info("media page: no Radeon start checks: no INT8 image load on this card")
++            return None
++        fam, target = plan
++        import torch
++
++        from . import diffusion_int8_gemm
++        from .diffusion import _first_start_attention
++        from .diffusion_attention import rocm_sdpa_answer_ahead
++        from .diffusion_native_w8a8_rdna import first_start
++
++        ordinal = getattr(target, "ordinal", None)
++        index = int(ordinal) if ordinal is not None else torch.cuda.current_device()
++        started = time.perf_counter()
++        # child processes: they share nothing with the imports of this one
++        attention = threading.Thread(
++            target = rocm_sdpa_answer_ahead,
++            args = (f"cuda:{index}", getattr(target, "dtype", None) or torch.bfloat16),
++            name = "unsloth-page-attention-check",
++            daemon = True,
++        )
++        attention.start()
++        if first_start(torch.device("cuda", index)) and not stop():
++            diffusion_int8_gemm.start_early_probe_prewarm(
++                index,
++                rotated = False,
++                producer = False,
++                logger = logger,
++                attention = None if fam is None else _first_start_attention(fam, index),
++            )
++
++        def finish() -> None:
++            try:
++                if stop():
++                    return
++                from .diffusion_rocm_compile import rocm_block_compile_probe
++                from .diffusion_speed import rocm_compile_probe_passes  # noqa: F401 - the load's own imports
++
++                rocm_block_compile_probe(index)
++                if logger is not None:
++                    logger.info(
++                        "media page: Radeon start checks answered %.1f s after they began",
++                        time.perf_counter() - started,
++                    )
++            except Exception as exc:  # noqa: BLE001 - the load checks for itself
++                if logger is not None:
++                    logger.info("media page: Radeon start checks skipped: %r", exc)
++
++        return finish
++    except Exception as exc:  # noqa: BLE001 - only a head start
++        if logger is not None:
++            logger.info("media page: Radeon start checks skipped: %r", exc)
++        return None
++
++
++def warm_first_use(logger: Any = None, stop: Callable[[], bool] = lambda: False) -> int:
++    """Libraries every compiled INT8 load uses first; returns how many steps ran."""
++    try:
++        if not enabled() or not _is_radeon() or _busy():
++            return 0
++        from . import page_read_ahead
++
++        if page_read_ahead.last_speed_off() or not any(
++            page_read_ahead.recorded_files(kind) for kind in ("images", "video")
++        ):
++            return 0
++        if not _once("first use"):
++            return 0
++    except Exception:  # noqa: BLE001 - only a head start
++        return 0
++
++    def helpers() -> None:
++        from .diffusion_patch_backend import _helpers
++        _helpers()
++
++    def patches() -> None:
++        from . import diffusion_arch_patches, diffusion_eager_patches  # noqa: F401
++
++    def compiler() -> None:
++        from .._msvc_env import crt_headers_reachable
++        crt_headers_reachable()
++
++    def compile_stack() -> None:
++        from . import diffusion_bg_compile
++        diffusion_bg_compile.start_deferred_prewarm(logger)
++        diffusion_bg_compile.wait_prewarm()
++
++    def gemm() -> None:
++        from .diffusion_rocm_tunableop import prime_ahead
++        prime_ahead()
++
++    done, t0 = 0, time.perf_counter()
++    for step in (helpers, patches, compiler, compile_stack, gemm):
++        if stop():
++            break
++        try:
++            step()
++            done += 1
++        except Exception as exc:  # noqa: BLE001 - the load does it itself
++            if logger is not None:
++                logger.debug("media page: first-use step skipped: %r", exc)
++    if logger is not None:
++        logger.info(
++            "media page: %d first-use step(s) of a compiled load done in %.2f s",
++            done,
++            time.perf_counter() - t0,
++        )
++    return done
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index b66cd0f1263..c07124384fa 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -952,6 +952,10 @@ def _warm_media_page() -> None:
+         install_lean_media_imports()
+         if _media_load_started or not gate_torch_stack_import("media page", logger):
+             return
++        finish_checks = None
++        if not _media_load_started:
++            from core.inference import page_checks_ahead  # noqa: PLC0415
++            finish_checks = page_checks_ahead.start_checks(logger, lambda: _media_load_started)
+         if not _media_load_started:
+             prewarm_diffusers_if_image_models_exist(warm_quantization = False)
+         if not _media_load_started:
+@@ -961,6 +965,9 @@ def _warm_media_page() -> None:
+             # Speed off by hand keeps MIOpen's own solver tables; the first conv fixes them for the process.
+             if not page_read_ahead.last_speed_off():
+                 warm_ahead(logger = logger)  # Windows Radeon only; on its own thread
++            if finish_checks is not None:
++                finish_checks()
++            page_checks_ahead.warm_first_use(logger, lambda: _media_load_started)
+     except Exception as exc:  # noqa: BLE001 -- the load imports the same modules and reports
+         logger.debug("media page warm skipped: %r", exc)
+ 
