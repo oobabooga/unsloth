@@ -1,0 +1,122 @@
+diff --git a/tests/test_rocm_skinny_linear.py b/tests/test_rocm_skinny_linear.py
+index a25174e539..768af5a3af 100644
+--- a/tests/test_rocm_skinny_linear.py
++++ b/tests/test_rocm_skinny_linear.py
+@@ -203,7 +203,7 @@ def test_pick_config_measured_rule():
+ 
+ def test_routing_rule_matches_measurements():
+     mod = _load()
+-    # (N, K) -> routed, from the gfx1151 sweep (Linux and Windows agree)
++    # (N, K) -> routed, from the gfx1151 sweep
+     measured = {
+         (2048, 1024): True,
+         (1024, 1024): True,
+@@ -214,8 +214,11 @@ def test_routing_rule_matches_measurements():
+         (1024, 2560): True,
+         (9728, 2560): True,
+         (1024, 4096): True,
+-        (2560, 4096): False,
+-        (4096, 4096): False,
++        (2560, 4096): True,
++        (4096, 4096): True,
++        (2560, 9728): True,
++        (15360, 3840): True,
++        (4096, 14336): True,
+         (14336, 4096): False,
+     }
+     for (N, K), want in measured.items():
+@@ -237,6 +240,13 @@ def test_rdna4_settings_and_who_gets_them(monkeypatch):
+         (14336, 4096): 1,
+     }.items():
+         assert mod.pick_config(N, K, rdna4 = True) == (64, 64, 2, split, 2), (N, K)
++    for (N, K), split in {
++        (2560, 2560): 4,
++        (2560, 9728): 4,
++        (3840, 3840): 1,
++        (4096, 4096): 1,
++    }.items():
++        assert mod.pick_config(N, K) == (64, 64, 2, split, 2), (N, K)
+     for arch, want in (("gfx1200", True), ("gfx1201:xnack-", True), ("gfx1151", False)):
+         monkeypatch.setattr(mod, "_RDNA4", {})
+         props = type("P", (), {"gcnArchName": arch})()
+@@ -389,16 +399,14 @@ _INTERP = textwrap.dedent(
+ )
+ 
+ 
+-def _gfx1151():
+-    if torch.version.hip is None or not torch.cuda.is_available():
+-        return False
+-    return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx1151"
++def _radeon():
++    return torch.version.hip is not None and torch.cuda.is_available()
+ 
+ 
+ def _interpreter_ok():
+     # Triton 3.6's interpreter cannot run the split-K loop bound (InterpreterError on a 1-element array);
+     # 3.8 can. GPU hosts run the compiled kernel tests below instead.
+-    if not _have_triton() or _gfx1151():
++    if not _have_triton() or _radeon():
+         return False
+     import triton
+     return tuple(int(x) for x in triton.__version__.split("+")[0].split(".")[:2]) >= (3, 8)
+@@ -480,10 +488,13 @@ def test_split_k_adds_the_scaled_lora_term_after_the_reduction(tmp_path):
+ 
+ 
+ def _rocm_skinny_gpu():
+-    # The GPU tests import the real module: UNSLOTH_ROCM_SKINNY_LINEAR=0 leaves it without Triton.
+-    return (
+-        os.environ.get("UNSLOTH_ROCM_SKINNY_LINEAR", "1") != "0" and _gfx1151() and _have_triton()
++    # The production gate on the current card, under the ambient UNSLOTH_ROCM_SKINNY_LINEAR (=0: none, =all: more).
++    if not _radeon() or not _have_triton():
++        return False
++    mod = _load(
++        env = {"UNSLOTH_ROCM_SKINNY_LINEAR": os.environ.get("UNSLOTH_ROCM_SKINNY_LINEAR", "1")}
+     )
++    return mod.skinny_linear_supported(torch.device("cuda", 0))
+ 
+ 
+ def _cuda_skinny_gpu():
+diff --git a/unsloth/kernels/rocm_skinny_linear.py b/unsloth/kernels/rocm_skinny_linear.py
+index 9274d9df13..b04fa26cc8 100644
+--- a/unsloth/kernels/rocm_skinny_linear.py
++++ b/unsloth/kernels/rocm_skinny_linear.py
+@@ -257,7 +257,8 @@ def pick_config(
+     """(BLOCK_N, BLOCK_K, num_warps, SPLIT_K, num_stages) for an [M <= 16, K] x [N, K]^T decode linear.
+     Measured on gfx1151 (Radeon 8060S): 64 x 64 tiles, 2 warps and about 256 of K per split were the best or
+     within 5% of it for every Qwen3-0.6B projection; the split is capped so wide outputs keep one pass.
+-    RDNA 4 (RX 9060 XT, R9700) is faster with fewer splits for large weights, and with one pass from N = 8192 on."""
++    RDNA 4 (RX 9060 XT, R9700) is faster with fewer splits for large weights, and with one pass from N = 8192 on;
++    gfx1151 with one pass from N = 3840 on."""
+     if _FORCED is not None:
+         return _FORCED
+     if not _HIP:
+@@ -268,8 +269,8 @@ def pick_config(
+     tiles = -(-N // 64)
+     while split > 1 and tiles * split > 512:
+         split //= 2
+-    if rdna4 and N * K > 2**22:
+-        split = 1 if N >= 8192 else min(split, 4)
++    if N * K > 2**22:
++        split = 1 if N >= (8192 if rdna4 else 3840) else min(split, 4)
+     return 64, 64, 2, split, 2
+ 
+ 
+@@ -278,15 +279,14 @@ def routed(
+     K,
+     rdna4 = False,
+ ):
+-    """Shapes the kernel takes. Measured on gfx1151 (Linux and Windows, M = 1 to 16, LoRA r32): faster than
+-    rocBLAS for every Qwen3-0.6B / Qwen3-4B projection with K <= 3072 and for Llama-3-8B k / v (N = 1024);
+-    slower for K = 4096 with N >= 2560 (Qwen3-4B o_proj, Llama-3-8B q / gate_up), which keep rocBLAS.
++    """Shapes the kernel takes. Measured on gfx1151 (Linux and Windows, M = 1 to 16, base + LoRA): less time than
++    rocBLAS for all of 17 shapes but the widest at K >= 4096 (14336 x 4096 takes 41% more), which keep rocBLAS.
+     RDNA 4 takes every shape, also the slightly slower 14336 x 4096: rocBLAS drops small LoRAs there.
+     L4 (LoRA r32, M = 8 / 16): 0.50-0.99x the cuBLAS base + LoRA time below 48M weight elements (median 0.84x),
+     even from there (8B gate / up / down), which keep cuBLAS; one row is CUDA_MIN_ROWS."""
+     if not _HIP:
+         return N * K < 48 * 2**20
+-    return rdna4 or K <= 3072 or N <= 1024
++    return rdna4 or N <= 8192 or K < 4096
+ 
+ 
+ # L4, one row: at most 17% faster for small weights and up to 12% slower for 8B ones, so cuBLAS keeps it.
