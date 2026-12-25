@@ -86,7 +86,10 @@ class Chat:
         if how != "drop":
             n = call(f"{self.base}/api/inference/cancel", {"cancel_id": self.cancel_id}, self.token).get("cancelled")
         if how != "button":
-            self.sock.shutdown(socket.SHUT_RDWR)
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:  # the server closed it first
+                pass
         return n
 
     def wait(self, timeout=900):
@@ -210,14 +213,32 @@ def run_arm(name, out, argv, home, port, lines_file, short_run=False):
             time.sleep(after)
             return c, c.stop(how)
 
+        # Compare mode sends both sides at once: the second waits in the worker while both are stopped.
+        for i in range(2):
+            pair = {"use_adapter": False}
+            x = chat(STORY, 900, **pair)
+            while x.deltas < 6 and x.thread.is_alive():
+                time.sleep(0.05)
+            y = chat(long_prompt(lines), 500, **pair)
+            time.sleep(1.5)
+            x.stop("direct"), y.stop("direct")
+            z = chat(SHORT, 64, **(pair if i else {})).wait()
+            note(f"compare_stopped_behind_running_{i}", x=x.wait(90), y=y.wait(90), next=z, next_same=z.text == short.text)
+        # Stop pressed right after Send.
+        for ms in (0, 15, 60):
+            a = chat(long_prompt(lines), 500)
+            time.sleep(ms / 1000)
+            a.stop("button")
+            b = chat(SHORT, 64).wait()
+            note(f"stop_right_after_send_{ms}ms", stopped=a.wait(90), next=b, next_same=b.text == short.text)
+        if short_run or os.environ.get("AB_NARROW"):
+            return res
+
         for i in ("button", "direct", "drop", "direct_2"):
             a, n = stopped_long(i.split("_")[0])
             b = chat(SHORT, 64).wait()
             a.wait(60)
             note(f"stop_in_prompt_{i}", cancelled=n, stopped=a, next=b, next_same=b.text == short.text)
-        if short_run:
-            return res
-
         a, _ = stopped_long()
         b = chat(long_prompt(lines), 48).wait()
         a.wait(60)
