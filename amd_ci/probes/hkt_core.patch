@@ -1,0 +1,1151 @@
+diff --git a/tests/test_radeon_generic_decode.py b/tests/test_radeon_generic_decode.py
+new file mode 100644
+index 0000000000..d92e74dda4
+--- /dev/null
++++ b/tests/test_radeon_generic_decode.py
+@@ -0,0 +1,203 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""One-token steps of PEFT's LoRA layers on Radeon (FastModel): which layers get a one-launch kernel (anywhere), and
++whole layers against float32 (on a Radeon it supports)."""
++
++import pytest
++import torch
++from peft import LoraConfig, get_peft_model
++
++import unsloth  # noqa: F401
++from unsloth.kernels import hip_runtime as H
++from unsloth.kernels import nf4_generic_decode as D
++from unsloth.kernels import nf4_lora_rows_hip as NF4
++from unsloth.kernels import radeon_generic_decode as R
++
++IN, OUT = 256, 128
++
++
++class _Block(torch.nn.Module):
++    def __init__(self, layer):
++        super().__init__()
++        self.proj = layer
++
++    def forward(self, x):
++        return self.proj(x)
++
++
++def _gguf(
++    ggml_type = 12,
++    N = OUT,
++    K_ = IN,
++):
++    from unsloth.models import gguf_packed as P
++
++    testing = pytest.importorskip("unsloth_zoo.gguf_kernels.testing")
++    packed = testing.random_packed(ggml_type, N, K_, seed = 1, special = False)
++    return P.UnslothGGUFLinear.from_packed(packed, ggml_type, K_, N)
++
++
++def _peft(base, dropout = 0.0):
++    model = get_peft_model(
++        _Block(base), LoraConfig(r = 8, target_modules = ["proj"], lora_dropout = dropout)
++    )
++    layer = model.base_model.model.proj
++    with torch.no_grad():
++        layer.lora_B["default"].weight.normal_(std = 0.02)
++    return model.eval(), layer
++
++
++@pytest.fixture
++def kernels(monkeypatch):
++    calls = []
++
++    def kernel(name):
++        def run(x, *args):
++            calls.append((name, x.shape[0]))
++            return torch.zeros(x.shape[0], 1, OUT, dtype = x.dtype)
++
++        return run
++
++    monkeypatch.setattr(R.K, "_gguf_lora_linear", kernel("gguf"), raising = False)
++    monkeypatch.setattr(R.K, "_fp8_lora_linear", kernel("fp8"), raising = False)
++    monkeypatch.setattr(R.K, "_rocm_skinny_decode_linear", kernel("16bit"), raising = False)
++    monkeypatch.setattr(R.K, "_rocm_skinny_supported", lambda device: True, raising = False)
++    monkeypatch.setattr(R.K, "_ROCM_SKINNY_LINEAR", True)
++    monkeypatch.setattr(R.K, "_fast_lora_weights", lambda A, B, dtype: (A.to(dtype), B.to(dtype)))
++    # A CPU tensor stands for a Radeon's.
++    monkeypatch.setattr(
++        D,
++        "lora_step",
++        lambda layer, x: (
++            layer.base_layer,
++            layer.lora_A["default"].weight,
++            layer.lora_B["default"].weight,
++            layer.scaling["default"],
++        ),
++    )
++    return calls
++
++
++def _fp8(scale = "weight_scale"):
++    layer = torch.nn.Linear(IN, OUT, bias = False)
++    layer.weight = torch.nn.Parameter(
++        torch.zeros(OUT, IN, dtype = torch.float8_e4m3fn), requires_grad = False
++    )
++    setattr(layer, scale, torch.nn.Parameter(torch.ones(OUT, 1), requires_grad = False))
++    return layer
++
++
++def test_each_kind_of_layer_takes_its_kernel(kernels):
++    x = torch.zeros(4, 1, IN, dtype = torch.bfloat16)
++    plain = torch.nn.Linear(IN, OUT).to(torch.bfloat16)
++    plain.bias.data.fill_(2.0)
++    layers = {"16bit": plain, "gguf": _gguf(), "fp8": _fp8("weight_scale_inv")}
++    for kind, base in layers.items():
++        assert R._kind(base) == kind
++        _, layer = _peft(base)
++        out = R._with_lora(layer, x)
++        assert out.shape == (4, 1, OUT) and (out == (2 if kind == "16bit" else 0)).all()
++        assert (
++            R._with_lora(layer, x[:1].expand(17, 1, IN)) is None
++        )  # more rows than the kernels take
++        assert R._with_lora(layer, x.expand(4, 2, IN)) is None  # a prompt
++    assert kernels == [("16bit", 4), ("gguf", 4), ("fp8", 4)]
++
++
++def test_a_step_that_trains_keeps_pefts_forward(monkeypatch):
++    monkeypatch.setattr(torch.Tensor, "is_cuda", True, raising = False)
++    monkeypatch.setattr(D, "_PLAIN_EAGER", [lambda x: True])
++    x = torch.zeros(4, 1, IN, dtype = torch.bfloat16)
++    for bias in (True, False):
++        _, layer = _peft(torch.nn.Linear(IN, OUT, bias = bias).to(torch.bfloat16))
++        for p in layer.parameters():
++            p.requires_grad_(False)
++        weights = [layer.lora_A["default"].weight, layer.lora_B["default"].weight]
++        with torch.enable_grad():
++            base, A, B, scale = D.lora_step(layer, x)  # gradients on, but nothing to train
++            assert base is layer.base_layer and A is weights[0] and B is weights[1] and scale == 1
++            for t in weights + ([base.bias] if bias else []):
++                t.requires_grad_(True)
++                assert D.lora_step(layer, x) is None
++                with torch.no_grad():
++                    assert D.lora_step(layer, x) is not None
++                t.requires_grad_(False)
++
++
++def test_other_layers_keep_pefts_forward(kernels):
++    x = torch.zeros(4, 1, IN, dtype = torch.bfloat16)
++    for base in (torch.nn.Linear(IN, OUT), torch.nn.Conv1d(IN, OUT, 1)):
++        assert R._kind(base) is None
++    _, layer = _peft(torch.nn.Linear(IN, OUT).to(torch.float16))
++    assert R._with_lora(layer, x) is None  # the input has another dtype
++    assert kernels == []
++
++
++def test_compiled_blocks_step_aside_for_one_token_only(kernels, monkeypatch):
++    monkeypatch.setattr(D, "_on_cuda", lambda x: True)
++    monkeypatch.setattr(R, "_on_a_measured_card", lambda index: True)
++    model, _ = _peft(torch.nn.Linear(IN, OUT, bias = False).to(torch.bfloat16))
++    block, x = model.base_model.model, torch.zeros(4, 1, IN, dtype = torch.bfloat16)
++    aside = R._compiled_forward_steps_aside
++    assert not aside((block, x), {})  # training
++    with torch.no_grad():
++        assert aside((block, x), {}) and aside((block,), {"hidden_states": x, "mask": None})
++        assert not aside((block, x.expand(4, 3, IN)), {})
++        assert not aside((block, x[:1].expand(32, 1, IN)), {})
++        assert not aside((_Block(torch.nn.Linear(IN, OUT)), x), {})  # no LoRA
++        monkeypatch.setattr(R, "_on_a_measured_card", lambda index: False)
++        assert not aside((block, x), {})
++
++
++def test_only_a_radeon_installs_it(monkeypatch):
++    monkeypatch.setattr(R.K, "_is_rocm_torch", lambda torch_: False)
++    assert R.install_radeon_lora_decode() is False
++    monkeypatch.setattr(R.K, "_is_rocm_torch", lambda torch_: True)
++    monkeypatch.setenv("UNSLOTH_GENERIC_NF4_DECODE", "0")
++    assert R.install_radeon_lora_decode() is False
++
++
++def _radeon():
++    return torch.version.hip is not None and torch.cuda.is_available() and NF4.runs_on(0)
++
++
++gpu = pytest.mark.skipif(not _radeon(), reason = "needs a Radeon the kernels were timed on")
++
++
++@gpu
++@pytest.mark.parametrize("rows", [1, 4, 16])
++@pytest.mark.parametrize("kind", ["16bit", "gguf", "nf4"])
++def test_layers_are_closer_to_float32_than_pefts(kind, rows):
++    torch.manual_seed(0)
++    if kind == "nf4":
++        bnb = pytest.importorskip("bitsandbytes")
++        base = bnb.nn.Linear4bit(
++            1024, 512, bias = False, compute_dtype = torch.bfloat16, quant_type = "nf4"
++        )
++    else:
++        base = _gguf(N = 512, K_ = 1024) if kind == "gguf" else torch.nn.Linear(1024, 512)
++    if kind == "16bit":
++        base = base.to(torch.bfloat16)
++    model, layer = _peft(base)
++    model = model.cuda()
++    x = torch.randn(rows, 1, 1024, device = "cuda", dtype = torch.bfloat16)
++    if kind == "gguf":
++        weight = base.dequantize_weight(torch.float32)
++    elif kind == "nf4":
++        weight = bnb.functional.dequantize_4bit(base.weight.data, base.weight.quant_state)
++    else:
++        weight = base.weight
++    A, B = (m["default"].weight.float() for m in (layer.lora_A, layer.lora_B))
++    want = x.float() @ (weight.float() + layer.scaling["default"] * B @ A).t()
++    if base.bias is not None:
++        want = want + base.bias.float()
++    assert R.install_radeon_lora_decode() and D.install_lora_decode()
++    stats = D.GENERIC_NF4_DECODE_STATS if kind == "nf4" else R.RADEON_GENERIC_DECODE_STATS
++    before = stats["lora"]
++    with torch.no_grad():
++        ours = layer(x)
++        assert stats["lora"] == before + 1
++        stats["lora"], peft = before, type(layer).forward.__wrapped__(layer, x)
++    off = lambda y: ((y.float() - want).norm() / want.norm()).item()
++    assert ours.shape == want.shape and off(ours) <= 1.05 * off(peft)
+diff --git a/tests/test_rocm_token_attention.py b/tests/test_rocm_token_attention.py
+new file mode 100644
+index 0000000000..f8d0a1f1ad
+--- /dev/null
++++ b/tests/test_rocm_token_attention.py
+@@ -0,0 +1,314 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Attention of one new token on Radeon: the kernel against float64, and which calls take it.
++
++The kernel test runs in Triton's interpreter, so it needs no card. With a Radeon the last test runs the real one."""
++
++import importlib.util
++import pathlib
++import subprocess
++import sys
++import textwrap
++import types
++
++import pytest
++import torch
++
++from unsloth.kernels import rocm_token_attention as ta
++
++
++def _decode_tests():
++    path = pathlib.Path(__file__).with_name("test_decode_gqa_in_place.py")
++    spec = importlib.util.spec_from_file_location("_decode_gqa_in_place", path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def _call(
++    batch = 2,
++    heads = 4,
++    kv_heads = 2,
++    rows = 70,
++    dim = 16,
++    dtype = torch.bfloat16,
++    device = "cpu",
++    masked = True,
++):
++    q = torch.randn(batch, heads, 1, dim, dtype = dtype, device = device)
++    k, v = (
++        torch.randn(batch, kv_heads, rows + 6, dim, dtype = dtype, device = device)[:, :, :rows]
++        for _ in range(2)
++    )
++    mask = None
++    if masked:
++        mask = torch.ones(batch, 1, 1, rows + 6, dtype = torch.bool, device = device)
++        mask[0, ..., :33] = False
++    return q, k, v, mask
++
++
++def _want(q, k, v, mask, scale):
++    k, v = (x.double().repeat_interleave(q.shape[1] // k.shape[1], 1) for x in (k, v))
++    scores = (q.double() @ k.transpose(-1, -2)) * scale
++    if mask is not None:
++        scores = scores.masked_fill(~mask[..., : k.shape[2]], float("-inf"))
++    return scores.softmax(-1) @ v
++
++
++def _interpreter():
++    if ta.triton is None:
++        return False
++    return tuple(int(x) for x in ta.triton.__version__.split("+")[0].split(".")[:2]) >= (3, 8)
++
++
++@pytest.mark.skipif(not _interpreter(), reason = "needs the interpreter of Triton 3.8 or newer")
++def test_kernel_equals_float64():
++    code = """
++        import os
++        os.environ["TRITON_INTERPRET"] = "1"
++        import torch
++        from test_rocm_token_attention import _call, _want, ta
++        torch.manual_seed(0)
++        for shape in ((2, 4, 2, 70), (1, 4, 4, 33), (3, 2, 1, 1), (2, 6, 2, 64)):
++            for masked in (False, shape[0] == 2):
++                q, k, v, mask = _call(*shape, dtype = torch.float32, masked = masked)
++                keep = None if mask is None else mask[:, 0, 0, :shape[3]]
++                for block in (16, 32):
++                    error = (ta.token_attention(q, k, v, keep, 0.3, block, 1).double() - _want(q, k, v, mask, 0.3)).abs().max()
++                    assert error < 2e-6, (shape, masked, block, error)
++        print("kernel ok", ta.STATS["calls"])
++    """
++    run = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], cwd = __file__.rsplit("/", 1)[0],
++                         capture_output = True, text = True)  # fmt: skip
++    assert "kernel ok 16" in run.stdout, run.stderr[-2000:]
++
++
++@pytest.fixture
++def card(monkeypatch):
++    """attend as on a Radeon: tensors that say cuda, and the kernel replaced by float math."""
++    ran = []
++
++    def kernel(q, k, v, keep, scale):
++        ran.append(scale)
++        return _want(q, k, v, None if keep is None else keep[:, None, None], scale).to(q.dtype)
++
++    monkeypatch.setattr(ta, "_runs_on", lambda _index: True)
++    monkeypatch.setattr(ta, "_check", lambda *_: True)
++    monkeypatch.setattr(ta, "token_attention", kernel)
++    return ran
++
++
++class _Cuda(torch.Tensor):
++    device = types.SimpleNamespace(type = "cuda", index = 0)
++
++
++def _cuda(*tensors):
++    return [t if t is None else t.as_subclass(_Cuda) for t in tensors]
++
++
++def test_attend_takes_one_token(card):
++    q, k, v, mask = _call()
++    with torch.no_grad():
++        out = ta.attend(*_cuda(q, k, v, mask), 0.25)
++        assert card == [0.25] and torch.equal(
++            out.as_subclass(torch.Tensor), _want(q, k, v, mask, 0.25).bfloat16()
++        )
++        ta.attend(*_cuda(q, k, v, None))
++    assert card == [0.25, 16**-0.5]
++
++
++@pytest.mark.parametrize("why", ["grad", "cpu", "two tokens", "float mask", "mask per head", "float32", "head size", "short mask", "strides"])  # fmt: skip
++def test_attend_leaves_the_rest(card, why):
++    q, k, v, mask = _call(
++        dim = 24 if why == "head size" else 16,
++        dtype = torch.float32 if why == "float32" else torch.bfloat16,
++    )
++    if why == "two tokens":
++        q = q.expand(-1, -1, 2, -1)
++    if why == "float mask":
++        mask = torch.zeros(mask.shape)
++    if why == "mask per head":
++        mask = mask.expand(-1, 4, -1, -1)
++    if why == "short mask":
++        mask = mask[..., :9]
++    if why == "strides":
++        v = v.contiguous()
++    args = (q, k, v, mask) if why == "cpu" else _cuda(q, k, v, mask)
++    with torch.set_grad_enabled(why == "grad"):
++        assert ta.attend(*args) is None and card == []
++
++
++def test_other_cards_and_the_switch(monkeypatch):
++    props = types.SimpleNamespace(gcnArchName = "gfx1201:sramecc-")
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _i: props)
++    monkeypatch.setattr(ta, "triton", object())
++    asked = lambda: (ta._runs_on.cache_clear(), ta._runs_on(0))[1]
++    monkeypatch.setattr(ta, "is_rocm_torch", lambda _t: False)
++    assert not asked()  # NVIDIA
++    monkeypatch.setattr(ta, "is_rocm_torch", lambda _t: True)
++    assert asked()
++    monkeypatch.setenv(ta.ENV, "0")
++    assert not asked()
++    monkeypatch.setenv(ta.ENV, "1")
++    props.gcnArchName = "gfx942"
++    assert not asked()
++    monkeypatch.setenv(ta.ENV, "all")
++    assert asked()
++    ta._runs_on.cache_clear()
++
++
++def test_router(monkeypatch):
++    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as table
++
++    before, seen = table["sdpa"], []
++    plain = lambda module, q, k, v, mask, **kw: (seen.append(kw), None)
++    plain._unsloth_mark = 1
++    monkeypatch.setattr(ta, "triton", object())
++    monkeypatch.setattr(ta, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
++    monkeypatch.setattr(ta, "_runs_on", lambda _i: True)
++    monkeypatch.setattr(ta, "attend", lambda q, k, v, mask, scale: q * scale)
++    try:
++        table["sdpa"] = plain
++        assert ta.install_token_attention() and ta.install_token_attention()
++        route, module = table["sdpa"], types.SimpleNamespace(training = False)
++        assert route is not plain and route._unsloth_mark == 1 and route.__wrapped__ is plain
++        q, k, v, _ = _call()
++        out, weights = route(module, q, k, v, None, dropout = 0.0, scaling = 2.0, is_causal = None)
++        assert weights is None and seen == [] and torch.equal(out, (q * 2).transpose(1, 2))
++        route(module, q.expand(-1, -1, 2, -1), k, v, None, scaling = 2.0)
++        route(module, q, k, v, None, scaling = 2.0, softcap = 30.0)
++        module.training = True
++        route(module, q, k, v, None, scaling = 2.0, dropout = 0.1, is_causal = True)
++        assert (
++            [s["dropout"] for s in seen] == [0.0, 0.0, 0.1]
++            and seen[1]["softcap"] == 30.0
++            and seen[2]["is_causal"]
++        )
++    finally:
++        table["sdpa"] = before
++
++
++@pytest.mark.skipif(not (torch.version.hip and torch.cuda.is_available() and ta._runs_on(0)), reason = "needs a Radeon the kernel is on for")  # fmt: skip
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_on_the_card(dtype):
++    torch.manual_seed(0)
++    for batch, heads, kv_heads, rows, dim in ((4, 8, 1, 376, 256), (8, 16, 8, 1024, 64), (1, 32, 8, 150, 128), (2, 4, 4, 1, 32)):  # fmt: skip
++        for masked in (False, batch > 1 and rows > 40):
++            q, k, v, mask = _call(batch, heads, kv_heads, rows, dim, dtype, "cuda", masked)
++            calls = ta.STATS["calls"]
++            with torch.no_grad():
++                out = ta.attend(q, k, v, mask)
++            assert ta.STATS["calls"] > calls
++            want = _want(q, k, v, mask, dim**-0.5)
++            assert (out.double() - want).abs().max() <= 1.01 * (
++                want.to(dtype).double() - want
++            ).abs().max() + 1e-5
++
++
++def test_head_sizes_pick_their_own_blocks(monkeypatch):
++    asked = []
++
++    class Kernel:
++        def __getitem__(self, grid):
++            return lambda *_a, **kw: asked.append((grid, kw["D"], kw["BLOCK"], kw["num_warps"]))
++
++    monkeypatch.setattr(ta, "_token_attention_kernel", Kernel(), raising = False)
++    for dim in (32, 64, 128, 256):
++        q, k, v, _ = _call(batch = 2, heads = 4, dim = dim, masked = False)
++        ta.token_attention(q, k, v, None, 1.0)
++    assert asked == [((8,), 32, 32, 2), ((8,), 64, 32, 4), ((8,), 128, 64, 2), ((8,), 256, 32, 2)]
++
++
++@pytest.mark.parametrize("batch", [1, 3])
++@pytest.mark.parametrize("padded", [False, True])
++def test_llama_decode_asks_the_kernel_first(monkeypatch, batch, padded):
++    HIDDEN, _attention = _decode_tests().HIDDEN, _decode_tests()._attention
++
++    from unsloth.models import llama
++
++    asked = []
++
++    def attend(
++        q,
++        k,
++        v,
++        mask,
++        scale = None,
++    ):
++        asked.append(k.shape[2])
++        return _want(q, k, v, mask, q.shape[-1] ** -0.5 if scale is None else scale).to(q.dtype)
++
++    def run():
++        torch.manual_seed(1)
++        attn, past = _attention(batch, torch.float32), None
++        x, outs = torch.randn(batch, 6, HIDDEN), []
++        mask = torch.ones(batch, 6, dtype = torch.bool)
++        if padded and batch > 1:
++            mask[0, :2] = False
++        with torch.no_grad():
++            k, v = (
++                p(x[:, :5]).view(batch, 5, -1, attn.head_dim).transpose(1, 2)
++                for p in (attn.k_proj, attn.v_proj)
++            )
++            out, _ = llama.LlamaAttention_fast_forward_inference(
++                attn, x[:, 5:], (k, v), torch.full((batch, 1), 5), do_prefill = True,
++                attention_mask = mask if padded and batch > 1 else None,
++            )  # fmt: skip
++        return out
++
++    plain = run()
++    monkeypatch.setattr(llama, "attend_on_radeon", attend)
++    ours = run()
++    assert asked == [6]
++    torch.testing.assert_close(ours, plain, atol = 1e-5, rtol = 1e-4)
++    monkeypatch.setattr(llama, "attend_on_radeon", lambda *_a: None)  # refused: the usual way
++    assert torch.equal(run(), plain)
++
++
++def test_graphed_decode_asks_it_too(monkeypatch):
++    """Radeon records the layers of Llama and Qwen3 as graphs; their attention runs between two of them."""
++    N_KV, _attention = _decode_tests().N_KV, _decode_tests()._attention
++
++    from unsloth.models import llama
++
++    torch.manual_seed(2)
++    attn = _attention(3, torch.float32)
++    attn.paged_attention = torch.randn(32, 2, 3, N_KV, attn.head_dim)
++    attn.paged_attention_K, attn.paged_attention_V = (
++        attn.paged_attention[:, 0],
++        attn.paged_attention[:, 1],
++    )
++    attn.scalar = attn.head_dim**-0.5
++    q = torch.randn(3, 8, 1, attn.head_dim)
++    mask = torch.ones(3, 13, dtype = torch.bool)
++    mask[0, :4] = False
++    for gqa in (True, False):  # Llama, Qwen3
++        monkeypatch.setattr(llama, "attend_on_radeon", None)
++        plain = llama._decode_attention_core(attn, q.clone(), 13, mask, 3, gqa)
++        monkeypatch.setattr(
++            llama,
++            "attend_on_radeon",
++            lambda q, k, v, mask: _want(q, k, v, mask, 16**-0.5).to(q.dtype),
++        )
++        ours = llama._decode_attention_core(attn, q.clone(), 13, mask, 3, gqa)
++        assert len(ours) == len(plain) == 3 and ours[0].shape == plain[0].shape
++        torch.testing.assert_close(ours[0], plain[0], atol = 1e-5, rtol = 1e-4)
++
++
++@pytest.mark.parametrize("name", ["llama", "qwen3", "granite", "falcon_h1"])
++def test_every_decode_function_asks_before_it_changes_the_query(name):
++    import inspect
++
++    module = importlib.import_module(f"unsloth.models.{name}")
++    function = {"llama": "Llama", "qwen3": "Qwen3", "granite": "Granite", "falcon_h1": "FalconH1"}[
++        name
++    ]
++    source = inspect.getsource(getattr(module, f"{function}Attention_fast_forward_inference"))
++    ask = source.index("attend_on_radeon(Qn, ")
++    assert ask < source.index("Qn *= self.scal") and ask < source.index(
++        ".expand(bsz, n_kv_heads", ask
++    )
++    if torch.version.hip is None:
++        assert module.attend_on_radeon is None
+diff --git a/unsloth/kernels/nf4_generic_decode.py b/unsloth/kernels/nf4_generic_decode.py
+index 67b4edcc70..8d9a92df38 100644
+--- a/unsloth/kernels/nf4_generic_decode.py
++++ b/unsloth/kernels/nf4_generic_decode.py
+@@ -94,29 +94,22 @@ def _own_kernel(module, x, quant_state, plain_eager, on_current_cuda):
+     return out.squeeze(1) if flat else out
+ 
+ 
+-def _with_lora(layer, x):
+-    """One token per row through PEFT's 4-bit LoRA layer with one rounding, or None: PEFT's forward runs."""
++def lora_step(layer, x):
++    """(base layer, A, B, scale) of PEFT's LoRA layer for a step of one token per row [rows, 1, in_features] that one
++    kernel can run with its LoRA, or None: no such step, or a layer that needs PEFT's forward."""
+     if x.dim() != 3 or x.shape[1] != 1 or not x.is_cuda or x.dtype not in _DTYPES:
+         return None
+-    rows = x.shape[0]
+-    one_launch = K._nf4_lora_linear is not None and K._nf4_lora_takes(rows, x.device.index)
+-    least_rows, least_elements = _own_from(x.device)
+-    if not one_launch and not least_rows <= rows <= K._gemv_rows_cap(x.device):
+-        return None
+     adapters = layer.active_adapters
+     if len(adapters) != 1 or layer.disable_adapters or layer.merged:
+         return None
+-    adapter, base = adapters[0], layer.base_layer
++    adapter = adapters[0]
+     if adapter not in layer.lora_A or adapter in layer.lora_variant or type(x) is not torch.Tensor:
+         return None
+-    weight = base._parameters.get("weight")
+-    quant_state = getattr(weight, "quant_state", None)
+-    lora_A, lora_B, bias = layer.lora_A[adapter], layer.lora_B[adapter], base.bias
++    lora_A, lora_B = layer.lora_A[adapter], layer.lora_B[adapter]
+     dropout = layer.lora_dropout[adapter]
++    bias = getattr(layer.base_layer, "bias", None)
+     if (
+-        getattr(quant_state, "quant_type", None) != "nf4"
+-        or base.compute_dtype is not x.dtype
+-        or lora_A.bias is not None
++        lora_A.bias is not None
+         or lora_B.bias is not None
+         or (dropout.training and type(dropout) is not torch.nn.Identity)
+         or (
+@@ -128,8 +121,28 @@ def _with_lora(layer, x):
+         or not _PLAIN_EAGER[0](x)
+     ):
+         return None
+-    A, B = K._fast_lora_weights(lora_A.weight, lora_B.weight, x.dtype)
+-    args = (x, weight, quant_state, A, B, layer.scaling[adapter], bias)
++    return layer.base_layer, lora_A.weight, lora_B.weight, layer.scaling[adapter]
++
++
++def _with_lora(layer, x):
++    """One token per row through PEFT's 4-bit LoRA layer with one rounding, or None: PEFT's forward runs."""
++    if x.dim() != 3 or x.shape[1] != 1 or not x.is_cuda or x.dtype not in _DTYPES:
++        return None
++    rows = x.shape[0]
++    one_launch = K._nf4_lora_linear is not None and K._nf4_lora_takes(rows, x.device.index)
++    least_rows, least_elements = _own_from(x.device)
++    if not one_launch and not least_rows <= rows <= K._gemv_rows_cap(x.device):
++        return None
++    step = lora_step(layer, x)
++    if step is None:
++        return None
++    base, A, B, scale = step
++    weight = base._parameters.get("weight")
++    quant_state = getattr(weight, "quant_state", None)
++    if getattr(quant_state, "quant_type", None) != "nf4" or base.compute_dtype is not x.dtype:
++        return None
++    A, B = K._fast_lora_weights(A, B, x.dtype)
++    args = (x, weight, quant_state, A, B, scale, base.bias)
+     out = K._nf4_lora_linear(*args) if one_launch else None
+     # On a card with the one launch kernel, our kernel for few rows is what beats it there.
+     if out is None and (
+diff --git a/unsloth/kernels/radeon_generic_decode.py b/unsloth/kernels/radeon_generic_decode.py
+new file mode 100644
+index 0000000000..fd15403450
+--- /dev/null
++++ b/unsloth/kernels/radeon_generic_decode.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""One-token steps of PEFT's LoRA layers in one launch per layer on AMD Radeon, for models without a fast inference
++forward of their own (FastModel: Gemma 3 and 4, Qwen4, vision models). nf4_generic_decode.py does it for 4-bit layers;
++this file adds 16-bit, packed GGUF and FP8 ones and lets compiled blocks step aside for such a step.
++UNSLOTH_GENERIC_NF4_DECODE=0 turns it off, as do the switches of the kernels themselves."""
++
++import functools
++import os
++
++import torch
++
++from . import nf4_generic_decode as D
++from . import utils as K
++
++__all__ = ["install_radeon_lora_decode", "RADEON_GENERIC_DECODE_STATS"]
++
++RADEON_GENERIC_DECODE_STATS = {"lora": 0}
++MAX_ROWS = 16
++
++
++def _kind(base):
++    """Which one-launch kernel a base layer has: "nf4", "gguf", "fp8", "16bit" or None."""
++    if getattr(type(base), "_unsloth_gguf_packed_linear", False):
++        return "gguf" if K._gguf_lora_linear is not None else None
++    # The Parameter itself: `.weight` of a packed layer decodes the whole matrix.
++    weight = base._parameters.get("weight")
++    if weight is None or weight.dim() != 2:
++        return None
++    if getattr(getattr(weight, "quant_state", None), "quant_type", None) == "nf4":
++        return "nf4" if K._nf4_lora_linear is not None else None
++    if weight.dtype is torch.float8_e4m3fn:
++        return "fp8" if _fp8_scale(base) is not None else None
++    if type(base) is torch.nn.Linear and weight.dtype in D._DTYPES:
++        return "16bit" if K._ROCM_SKINNY_LINEAR else None
++    return None
++
++
++def _fp8_scale(base):
++    if getattr(K, "_fp8_lora_linear", None) is None:
++        return None
++    scale = getattr(base, "weight_scale_inv", None)
++    return getattr(base, "weight_scale", None) if scale is None else scale
++
++
++def _with_lora(layer, x):
++    """One token per row through PEFT's LoRA layer with one rounding, or None: PEFT's forward runs."""
++    if x.dim() != 3 or x.shape[1] != 1 or x.shape[0] > MAX_ROWS:
++        return None
++    step = D.lora_step(layer, x)
++    if step is None:
++        return None
++    base, A, B, scale = step
++    kind = _kind(base)
++    if kind is None:
++        return None
++    if kind == "nf4":  # PEFT's plain class around a 4-bit layer: a model it was not told is 4-bit
++        return D._with_lora(layer, x)
++    bias, dtype = base.bias, x.dtype
++    A, B = K._fast_lora_weights(A, B, dtype)
++    if kind == "gguf":
++        if base.compute_dtype is not dtype:
++            return None
++        out = K._gguf_lora_linear(x, base.mxfp4_quant_state(), A, B, scale, bias, None)
++    elif kind == "fp8":
++        out = K._fp8_lora_linear(x, base.weight, _fp8_scale(base), A, B, scale, bias, None)
++    else:
++        if base.weight.dtype is not dtype or not K._rocm_skinny_supported(x.device):
++            return None
++        out = K._rocm_skinny_decode_linear(x, base.weight, A, B, scale, None)
++        if out is not None and bias is not None:
++            out += bias
++    if out is not None:
++        RADEON_GENERIC_DECODE_STATS["lora"] += 1
++    return out
++
++
++def _compiled_forward_steps_aside(args, kwargs):
++    """True for a one-token step of a compiled block that holds LoRA layers with a one-launch kernel."""
++    if not args or torch.is_grad_enabled() or not isinstance(args[0], torch.nn.Module):
++        return False
++    x = next((v for v in (*args[1:], *kwargs.values()) if type(v) is torch.Tensor), None)
++    if (
++        x is None
++        or not D._on_cuda(x)
++        or x.dtype not in D._DTYPES
++        or x.dim() != 3
++        or x.shape[1] != 1
++        or x.shape[0] > MAX_ROWS
++        or not _on_a_measured_card(x.device.index)
++    ):
++        return False
++    return any(
++        base is not None and _kind(base) is not None
++        for base in (
++            child._modules.get("base_layer")
++            for child in args[0]._modules.values()
++            if child is not None
++        )
++    )
++
++
++@functools.lru_cache(maxsize = None)
++def _on_a_measured_card(index):
++    from . import nf4_lora_rows_hip
++    return nf4_lora_rows_hip.runs_on(index)
++
++
++def install_radeon_lora_decode():
++    """PEFT's plain LoRA layer (as unsloth_zoo last left it) asks _with_lora first. True when installed."""
++    if os.environ.get("UNSLOTH_GENERIC_NF4_DECODE", "1") == "0" or not K._is_rocm_torch(torch):
++        return False
++    try:
++        from peft.tuners.lora.layer import Linear
++        from unsloth_zoo.temporary_patches import utils as zoo_utils
++        from unsloth_zoo.temporary_patches.bitsandbytes import _plain_eager
++    except (ImportError, AttributeError):
++        return False
++    D._PLAIN_EAGER[0] = _plain_eager
++    # Older unsloth_zoo has no hook.
++    if hasattr(zoo_utils, "EAGER_FORWARD_HOOK"):
++        zoo_utils.EAGER_FORWARD_HOOK[0] = _compiled_forward_steps_aside
++    forward = Linear.forward
++    if getattr(forward, "_unsloth_lora_decode", False):
++        return True
++
++    @functools.wraps(forward)
++    def one_launch_or_peft(self, x, *args, **kwargs):
++        if not torch.compiler.is_compiling() and not args and not kwargs:
++            out = _with_lora(self, x)
++            if out is not None:
++                return out
++        return forward(self, x, *args, **kwargs)
++
++    one_launch_or_peft._unsloth_lora_decode = True
++    Linear.forward = one_launch_or_peft
++    return True
+diff --git a/unsloth/kernels/rocm_token_attention.py b/unsloth/kernels/rocm_token_attention.py
+new file mode 100644
+index 0000000000..954fea9fcd
+--- /dev/null
++++ b/unsloth/kernels/rocm_token_attention.py
+@@ -0,0 +1,257 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""softmax(Q K^T) V for one new token per row on Radeon cards, with K and V read in place.
++
++torch's attention on Radeon is built for many query rows: for a single one it repeats K / V for grouped heads and leaves
++most of the card idle. Here each query head is one program that streams its K and V once and keeps the running softmax in
++float32. UNSLOTH_ROCM_TOKEN_ATTENTION=0 turns this off, "all" tries every Radeon."""
++
++import functools
++import os
++
++import torch
++
++from ..rocm_build import is_rocm_torch
++
++try:
++    import triton
++    import triton.language as tl
++    if getattr(triton, "__name__", None) != "triton":
++        triton = None
++except Exception:
++    triton = None
++
++__all__ = ["attend", "attend_on_radeon", "install_token_attention", "token_attention", "STATS"]
++
++ENV = "UNSLOTH_ROCM_TOKEN_ATTENTION"
++STATS = {"calls": 0, "padded": 0}
++_ARCHS = ("gfx1151", "gfx1200", "gfx1201")
++# Head size: cache rows one step reads, warps of a program (timed on gfx1151, 1 to 8 rows, 150 to 1,024 cached tokens).
++_CONFIG = {64: (32, 4), 128: (64, 2)}
++_OTHER = (32, 2)
++_CHECKED = {}
++
++
++if triton is not None:
++
++    @triton.jit(do_not_specialize = ["length", "heads"])
++    def _token_attention_kernel(
++        q_ptr,  # [batch, heads, D]
++        k_ptr,
++        v_ptr,
++        keep_ptr,  # [batch or 1, length], 0 for padding
++        out_ptr,  # [batch, heads, D]
++        scale,
++        length,
++        heads,
++        stride_batch,  # of K and V
++        stride_head,
++        stride_row,
++        stride_keep,
++        GROUPS: tl.constexpr,  # query heads that share one K / V head
++        D: tl.constexpr,  # head dimension
++        BLOCK: tl.constexpr,
++        MASKED: tl.constexpr,
++    ):
++        batch, head = tl.program_id(0) // heads, tl.program_id(0) % heads
++        dims, rows = tl.arange(0, D), tl.arange(0, BLOCK)
++        at_q = tl.program_id(0) * D + dims
++        # Q * scale before the product: it overflows later than (Q K^T) * scale.
++        q = tl.load(q_ptr + at_q).to(tl.float32) * scale
++        kv = batch.to(tl.int64) * stride_batch + (head // GROUPS) * stride_head
++        top = float("-inf")
++        total = 0.0
++        acc = tl.zeros((D,), tl.float32)
++        for start in range(0, length, BLOCK):
++            at = start + rows
++            on = at < length
++            if MASKED:
++                on = on & (tl.load(keep_ptr + batch * stride_keep + at, mask = on, other = 0) != 0)
++            cell = kv + at.to(tl.int64)[:, None] * stride_row + dims[None, :]
++            k = tl.load(k_ptr + cell, mask = on[:, None], other = 0).to(tl.float32)
++            v = tl.load(v_ptr + cell, mask = on[:, None], other = 0).to(tl.float32)
++            s = tl.where(on, tl.sum(k * q[None, :], 1), float("-inf"))
++            now = tl.maximum(top, tl.max(s, 0))
++            base = tl.where(now > float("-inf"), now, 0.0)
++            p = tl.where(on, tl.exp(s - base), 0.0)
++            fade = tl.where(top > float("-inf"), tl.exp(top - base), 0.0)
++            acc = acc * fade + tl.sum(p[:, None] * v, 0)
++            total = total * fade + tl.sum(p, 0)
++            top = now
++        tl.store(out_ptr + at_q, (acc / total).to(out_ptr.dtype.element_ty))
++
++
++def token_attention(
++    query,
++    key,
++    value,
++    keep,
++    scale,
++    block = None,
++    warps = None,
++):
++    """query [batch, heads, 1, D]; key, value [batch, kv_heads, rows, D] with the same strides; keep None or bool
++    [batch or 1, rows]. Returns [batch, heads, 1, D]."""
++    batch, heads, _, dim = query.shape
++    if block is None:
++        block, warps = _CONFIG.get(dim, _OTHER)
++    q = query.reshape(batch, heads, dim).contiguous()
++    out = torch.empty_like(q)
++    masked = keep is not None
++    _token_attention_kernel[(batch * heads,)](
++        q, key, value, keep.contiguous().view(torch.uint8) if masked else q, out, scale, key.shape[2], heads,
++        key.stride(0), key.stride(1), key.stride(2), keep.shape[1] if masked and keep.shape[0] > 1 else 0,
++        GROUPS = heads // key.shape[1], D = dim, BLOCK = block, MASKED = masked, num_warps = warps,
++    )  # fmt: skip
++    STATS["calls"] += 1
++    STATS["padded"] += masked
++    return out.view(batch, heads, 1, dim)
++
++
++@functools.lru_cache(maxsize = None)
++def _runs_on(index):
++    setting = os.environ.get(ENV, "1").strip().lower()
++    if triton is None or setting in ("0", "false", "no", "off") or not is_rocm_torch(torch):
++        return False
++    try:
++        arch = (
++            str(torch.cuda.get_device_properties(index).gcnArchName)
++            .split(":", 1)[0]
++            .strip()
++            .lower()
++        )
++    except Exception:
++        return False
++    return arch in _ARCHS or setting == "all"
++
++
++def _check(device, dtype, dim):
++    """The kernel against float32 math on two small padded rows, once per card, dtype and head size."""
++    key = (device, dtype, dim)
++    if key not in _CHECKED:
++        gen = torch.Generator(device = device).manual_seed(0)
++        q, k, v = (
++            torch.randn(2, h, n, dim, device = device, dtype = dtype, generator = gen)
++            for h, n in ((4, 1), (2, 75), (2, 75))
++        )
++        keep = torch.arange(75, device = device)[None] >= torch.tensor([[0], [40]], device = device)
++        try:
++            out = token_attention(q, k, v, keep, dim**-0.5).float()
++            K, V = (x.float().repeat_interleave(2, 1) for x in (k, v))
++            scores = (q.float() @ K.transpose(-1, -2)) * dim**-0.5
++            want = torch.softmax(scores.masked_fill(~keep[:, None, None], float("-inf")), -1) @ V
++            _CHECKED[key] = bool(
++                (out - want).abs().max() <= 0.02 * want.abs().max()
++            )  # False for NaN
++            if not _CHECKED[key]:
++                print(
++                    "Unsloth: the Radeon attention kernel for single tokens failed its check; using torch's."
++                )
++        except torch.cuda.OutOfMemoryError:
++            return False  # says nothing about the kernel: check again on a later call
++        except Exception as error:
++            print(
++                f"Unsloth: the Radeon attention kernel for single tokens is off ({error}); using torch's."
++            )
++            _CHECKED[key] = False
++    return _CHECKED[key]
++
++
++def attend(
++    query,
++    key,
++    value,
++    mask,
++    scale = None,
++):
++    """token_attention for one new token per row, or None where torch's attention has to run. mask: None or a bool mask
++    [batch or 1, 1, 1, rows or more], True = attend."""
++    if (
++        query.dim() != 4
++        or query.shape[2] != 1
++        or query.device.type != "cuda"
++        or query.dtype not in (torch.bfloat16, torch.float16)
++        or torch.compiler.is_compiling()
++        or torch.is_grad_enabled()
++        or not _runs_on(query.device.index)
++    ):
++        return None
++    batch, heads, _, dim = query.shape
++    _, kv_heads, rows, _ = key.shape
++    if (
++        not key.dtype == value.dtype == query.dtype
++        or not key.device == value.device == query.device
++        or key.shape != value.shape
++        or key.shape[0] != batch
++        or key.shape[3] != dim
++        or heads % kv_heads
++        or rows == 0
++        or not 16 <= dim <= 512
++        or dim & (dim - 1)
++        or key.stride() != value.stride()
++        or key.stride(3) != 1
++    ):
++        return None
++    keep = None
++    if mask is not None:
++        if mask.dtype != torch.bool or mask.dim() != 4 or mask.shape[1:3] != (1, 1):
++            return None
++        if mask.shape[0] not in (1, batch) or mask.shape[3] < rows:
++            return None
++        keep = mask[:, 0, 0, :rows]
++    if not _check(query.device, query.dtype, dim):
++        return None
++    return token_attention(query, key, value, keep, dim**-0.5 if scale is None else scale)
++
++
++# For the decode functions of our own: nothing to call on other cards.
++attend_on_radeon = attend if triton is not None and is_rocm_torch(torch) else None
++
++
++def install_token_attention():
++    """transformers' sdpa attention asks attend first. True when installed."""
++    if (
++        triton is None
++        or not is_rocm_torch(torch)
++        or not any(_runs_on(i) for i in range(torch.cuda.device_count()))
++    ):
++        return False
++    try:
++        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
++    except (ImportError, KeyError):
++        return False
++    if getattr(original, "_unsloth_token_attention", False):
++        return True
++
++    @functools.wraps(original)  # keeps the marks other routers look for
++    def one_token_or_sdpa(
++        module,
++        query,
++        key,
++        value,
++        attention_mask,
++        dropout = 0.0,
++        scaling = None,
++        **kwargs,
++    ):
++        if (
++            query.shape[2] == 1
++            and not torch.compiler.is_compiling()
++            and not (dropout and module.training)
++            and all(
++                kwargs.get(name) is None for name in ("softcap", "position_bias", "cache", "s_aux")
++            )
++            and not kwargs.get("output_attentions")
++        ):
++            out = attend(query, key, value, attention_mask, scaling)
++            if out is not None:
++                return out.transpose(1, 2).contiguous(), None
++        return original(
++            module, query, key, value, attention_mask, dropout = dropout, scaling = scaling, **kwargs
++        )
++
++    one_token_or_sdpa._unsloth_token_attention = True
++    ALL_ATTENTION_FUNCTIONS["sdpa"] = one_token_or_sdpa
++    return True
+diff --git a/unsloth/models/falcon_h1.py b/unsloth/models/falcon_h1.py
+index ea68e42d71..d26554ff6d 100644
+--- a/unsloth/models/falcon_h1.py
++++ b/unsloth/models/falcon_h1.py
+@@ -18,6 +18,7 @@ from ._utils import __version__
+ from unsloth_zoo.utils import Version, _get_dtype
+ from unsloth_zoo.hf_utils import dtype_from_config
+ from ..utils.packing import get_packed_info_from_kwargs
++from ..kernels.rocm_token_attention import attend_on_radeon
+ from ..utils.attention_dispatch import (
+     AttentionConfig,
+     AttentionContext,
+@@ -336,6 +337,12 @@ def FalconH1Attention_fast_forward_inference(
+     else:
+         Knn, Vnn = Kn, Vn
+ 
++    if attend_on_radeon is not None:
++        A = attend_on_radeon(Qn, Knn, Vnn, attention_mask if bsz != 1 else None)
++        if A is not None:
++            A = A.transpose(1, 2).reshape(bsz, 1, attention_size)
++            return fast_linear_forward(self.o_proj, A, out = self.temp_O), (Kn, Vn)
++
+     # Grouped query attention; bsz == 1 reads the KV heads in place below.
+     _, _, cached_len, _ = Knn.shape
+     if bsz != 1 and (not SDPA_HAS_GQA) and n_groups != 1:
+diff --git a/unsloth/models/granite.py b/unsloth/models/granite.py
+index 5985d8091f..36fec96ca1 100644
+--- a/unsloth/models/granite.py
++++ b/unsloth/models/granite.py
+@@ -20,6 +20,7 @@ from unsloth_zoo.utils import _get_dtype, Version
+ from unsloth_zoo.hf_utils import dtype_from_config
+ from ..utils.packing import get_packed_info_from_kwargs
+ from ..context_parallel import get_cp_manager
++from ..kernels.rocm_token_attention import attend_on_radeon
+ from ..utils.attention_dispatch import (
+     AttentionConfig,
+     AttentionContext,
+@@ -390,6 +391,12 @@ def GraniteAttention_fast_forward_inference(
+     Kn = self.paged_attention_K[:kv_seq_len].permute(1, 2, 0, 3)
+     Vn = self.paged_attention_V[:kv_seq_len].permute(1, 2, 0, 3)
+ 
++    if attend_on_radeon is not None:
++        A = attend_on_radeon(Qn, Kn, Vn, attention_mask if bsz != 1 else None, self.scaling)
++        if A is not None:
++            A = A.transpose(1, 2).reshape(bsz, 1, attention_size)
++            return fast_linear_forward(self.o_proj, A, out = self.temp_O), (Kn, Vn)
++
+     # Grouped query attention; bsz == 1 reads the KV heads in place below.
+     _, _, cached_len, _ = Kn.shape
+     if bsz != 1 and (not SDPA_HAS_GQA) and n_groups != 1:
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index f319620bac..26670b4d23 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -199,6 +199,7 @@ from transformers.cache_utils import DynamicCache, Cache
+ from ..kernels import *
+ from ..kernels.utils import has_mxfp4_base, is_llm_int8_linear
+ from ..kernels.rope_embedding import decode_rope_inplace
++from ..kernels.rocm_token_attention import attend_on_radeon
+ from ..kernels.fused_add_rms_layernorm import (
+     fast_add_rms_layernorm_inference,
+     fast_add_rms_layernorm_inference_ok,
+@@ -1107,6 +1108,12 @@ def LlamaAttention_fast_forward_inference(
+         # Decode is more stable with boolean keep masks than additive bf16 masks.
+         attention_mask = attention_mask.eq(0)
+ 
++    if attend_on_radeon is not None:
++        A = attend_on_radeon(Qn, Knn, Vnn, attention_mask)
++        if A is not None:
++            A = A.transpose(1, 2).reshape(bsz, 1, attention_size)
++            return fast_linear_forward(self.o_proj, A, out = self.temp_O), (Kn, Vn)
++
+     # Grouped query attention at bsz == 1 or past the card's crossover: KV heads read in place.
+     _, _, cached_len, _ = Knn.shape
+     grouped = bsz == 1 or (
+@@ -1200,6 +1207,11 @@ def _decode_attention_core(self, Qn, kv_seq_len, attention_mask, bsz, sdpa_gqa_w
+         # Avoid SDPA GQA drift for batched masked decode.
+         use_sdpa_gqa = False
+ 
++    if attend_on_radeon is not None:
++        A = attend_on_radeon(Qn, Knn, Vnn, attention_mask)
++        if A is not None:
++            return A, Kn, Vn
++
+     # Grouped query attention at bsz == 1 or past the card's crossover: KV heads read in place.
+     _, _, cached_len, _ = Knn.shape
+     grouped = bsz == 1 or (
+diff --git a/unsloth/models/qwen3.py b/unsloth/models/qwen3.py
+index aa980690f4..5dc080b2b1 100644
+--- a/unsloth/models/qwen3.py
++++ b/unsloth/models/qwen3.py
+@@ -17,6 +17,7 @@ from unsloth_zoo.utils import Version, _get_dtype
+ from ..utils.packing import get_packed_info_from_kwargs
+ from ..context_parallel import get_cp_manager
+ from ..kernels import qk_norm_rope as _qk_norm_rope
++from ..kernels.rocm_token_attention import attend_on_radeon
+ from ..kernels.qk_norm_rope import fast_qk_norm_rope, decode_qk_norm_rope
+ from . import _decode_graphs
+ from .llama import _decode_attention_core, _decode_attention_span
+@@ -322,6 +323,12 @@ def Qwen3Attention_fast_forward_inference(
+         is_causal = True
+     else:
+         is_causal = False
++    if attend_on_radeon is not None:
++        A = attend_on_radeon(Qn, Knn, Vnn, attention_mask)
++        if A is not None:
++            A = A.transpose(1, 2).reshape(bsz, 1, attention_size)
++            return fast_linear_forward(self.o_proj, A, out = self.temp_O), (Kn, Vn)
++
+     use_sdpa_gqa = SDPA_HAS_GQA
+     if (
+         use_sdpa_gqa
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index a0557463e6..5d1d99dab8 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -214,6 +214,7 @@ def _generation_padding_side(config):
+     return "right" if _is_text_seq2seq_config(config) else "left"
+ 
+ 
++from ..kernels.rocm_token_attention import install_token_attention
+ from ..kernels import (
+     post_patch_loss_function,
+ )
+@@ -7264,6 +7265,7 @@ class FastBaseModel:
+                 )
+         _install_bnb_nf4_override()
+         _patch_large_head_attention(model)
++        install_token_attention()
+         return _mark_requested_float32(model, user_float32), tokenizer
+ 
+     @staticmethod
+@@ -8133,8 +8135,10 @@ class FastBaseModel:
+ 
+         clear_dequant_cache()
+         from ..kernels.nf4_generic_decode import install_lora_decode
++        from ..kernels.radeon_generic_decode import install_radeon_lora_decode
+ 
+         install_lora_decode()
++        install_radeon_lora_decode()
+ 
+         def _for_inference(m):
+             if hasattr(m, "gradient_checkpointing"):
