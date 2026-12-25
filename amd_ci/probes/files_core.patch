@@ -1,0 +1,152 @@
+diff --git a/tests/test_open_file_limit.py b/tests/test_open_file_limit.py
+new file mode 100644
+index 0000000000..16ad553e86
+--- /dev/null
++++ b/tests/test_open_file_limit.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Radeon on Linux: `import unsloth` raises the soft limit on open files (import_fixes.raise_open_file_limit)."""
++
++import subprocess
++import sys
++
++import pytest
++
++import unsloth  # noqa: F401
++from unsloth import import_fixes as F
++
++resource = pytest.importorskip("resource")
++
++
++@pytest.fixture
++def limits(monkeypatch):
++    """(soft, hard) as the system would keep them."""
++    now = {"limit": (1024, 4096), "set": []}
++
++    def setrlimit(kind, value):
++        now["set"].append(value)
++        now["limit"] = value
++
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(F, "_torch_is_rocm", lambda: True)
++    monkeypatch.delenv("UNSLOTH_RAISE_FILE_LIMIT", raising = False)
++    monkeypatch.setattr(resource, "getrlimit", lambda kind: now["limit"])
++    monkeypatch.setattr(resource, "setrlimit", setrlimit)
++    return now
++
++
++@pytest.mark.parametrize(
++    "limit,want",
++    [
++        ((1024, 4096), (4096, 4096)),
++        ((1024, 524288), (65536, 524288)),
++        ((1024, resource.RLIM_INFINITY), (65536, resource.RLIM_INFINITY)),
++        ((100000, 524288), None),  # never lowered
++        ((resource.RLIM_INFINITY, resource.RLIM_INFINITY), None),
++        ((1024, 1024), None),
++    ],
++)
++def test_only_the_soft_limit_rises(limits, limit, want):
++    limits["limit"] = limit
++    F.raise_open_file_limit()
++    assert limits["set"] == ([] if want is None else [want])
++
++
++def test_other_systems_and_the_switch(limits, monkeypatch):
++    with monkeypatch.context() as m:
++        m.setattr(F, "_torch_is_rocm", lambda: False)  # NVIDIA, CPU
++        F.raise_open_file_limit()
++    with monkeypatch.context() as m:
++        m.setattr(sys, "platform", "win32")
++        F.raise_open_file_limit()
++    monkeypatch.setenv("UNSLOTH_RAISE_FILE_LIMIT", "0")
++    F.raise_open_file_limit()
++    assert limits["set"] == []
++
++
++def test_a_refusal_is_no_error(limits, monkeypatch):
++    def refuse(kind, value):
++        raise ValueError("not allowed to raise maximum limit")
++
++    monkeypatch.setattr(resource, "setrlimit", refuse)
++    F.raise_open_file_limit()
++
++
++@pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "Linux")
++def test_more_files_can_be_open_afterwards():
++    code = (
++        "import resource as r, tempfile\n"
++        "import unsloth\n"
++        "from unsloth import import_fixes as F\n"
++        "hard = r.getrlimit(r.RLIMIT_NOFILE)[1]\n"
++        "r.setrlimit(r.RLIMIT_NOFILE, (200, hard))\n"
++        "F._torch_is_rocm = lambda: True\n"
++        "F.raise_open_file_limit()\n"
++        "kept = [tempfile.TemporaryFile() for _ in range(400)] if hard < 0 or hard > 800 else []\n"
++        "print('OPEN', len(kept))\n"
++    )
++    out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True)
++    assert "OPEN" in out.stdout, out.stderr[-2000:]
+diff --git a/unsloth/_gpu_init.py b/unsloth/_gpu_init.py
+index 2b8a3ae948..b3338164b1 100644
+--- a/unsloth/_gpu_init.py
++++ b/unsloth/_gpu_init.py
+@@ -540,6 +540,7 @@ from .import_fixes import (
+     fix_cudnn_sdpa_known_bad_shapes,
+     fix_rocm_windows_fused_sdpa,
+     fix_rocm_wide_head_sdpa,
++    raise_open_file_limit,
+     fix_triton_compiled_kernel_missing_attrs,
+     fix_dynamo_config_thread_visibility,
+     fix_inductor_reduction_readback_race,
+@@ -650,6 +651,8 @@ fix_cudnn_sdpa_known_bad_shapes()
+ fix_rocm_windows_fused_sdpa()
+ # Windows ROCm, and gfx11 cards on Linux: fused SDPA miscomputes heads wider than 256 (Gemma 4 global layers).
+ fix_rocm_wide_head_sdpa()
++# Radeon on Linux: one open file per compiled kernel, and 1024 is the usual limit.
++raise_open_file_limit()
+ fix_triton_compiled_kernel_missing_attrs()
+ from .torch_native_fallback import fix_torch_native_triton_fallback
+ 
+@@ -738,6 +741,7 @@ del fix_cudnn_sdpa_backward_grad_layout
+ del fix_cudnn_sdpa_known_bad_shapes
+ del fix_rocm_windows_fused_sdpa
+ del fix_rocm_wide_head_sdpa
++del raise_open_file_limit
+ del fix_triton_compiled_kernel_missing_attrs
+ del fix_dynamo_config_thread_visibility
+ del fix_inductor_reduction_readback_race
+diff --git a/unsloth/import_fixes.py b/unsloth/import_fixes.py
+index d4525f998a..ac8520633b 100644
+--- a/unsloth/import_fixes.py
++++ b/unsloth/import_fixes.py
+@@ -10307,6 +10307,27 @@ def _torch_is_rocm():
+     return _is_rocm_torch(torch)
+ 
+ 
++def raise_open_file_limit(want = 65536):
++    """Radeon on Linux: PyTorch keeps the file of every kernel torch.compile built open for as long as the program runs,
++    and most shells allow 1024 open files. Past that, the next compile, checkpoint or dataset read fails with "Too many
++    open files". Raises the soft limit as far as the system lets any program do. UNSLOTH_RAISE_FILE_LIMIT=0: leave it."""
++    if (
++        sys.platform != "linux"
++        or os.environ.get("UNSLOTH_RAISE_FILE_LIMIT", "1") == "0"
++        or not _torch_is_rocm()
++    ):
++        return
++    try:
++        import resource
++
++        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
++        want = want if hard == resource.RLIM_INFINITY else min(want, hard)
++        if soft != resource.RLIM_INFINITY and soft < want:
++            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
++    except (ImportError, OSError, ValueError):
++        pass
++
++
+ def _sdpa_has_flag(fn, flag):
+     """``flag`` on ``fn`` or anything it wraps (later SDPA wrappers keep ``__wrapped__``)."""
+     for _ in range(32):
