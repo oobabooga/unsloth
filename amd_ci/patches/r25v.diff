@@ -1,0 +1,842 @@
+diff --git a/studio/backend/core/inference/diffusion_lora_addmm.py b/studio/backend/core/inference/diffusion_lora_addmm.py
+index 1ee8ce5985e..12af9a095fa 100644
+--- a/studio/backend/core/inference/diffusion_lora_addmm.py
++++ b/studio/backend/core/inference/diffusion_lora_addmm.py
+@@ -295,6 +295,9 @@ def install() -> bool:
+     enabled()  # refresh the flag traced forwards read
+     if _OP[0] is None and is_rocm_torch(torch):
+         _OP[0] = _register_op()
++    from .diffusion_int8_gemm import resolve_peft_forward
++
++    resolve_peft_forward()
+     if getattr(original, _PATCHED, False):
+         return True
+     linear.forward = _forward(original)
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+index f4516056c6b..72faffacd8f 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+@@ -376,6 +376,7 @@ def read_hosted_rdna_linears(
+     share_upload: bool = False,
+     keep_on_device: bool = True,
+     lora_deltas: Optional[dict] = None,
++    probe_device: Any = None,
+ ) -> Optional[tuple]:
+     """Fill the empty (meta) ``model`` from the hosted INT8-ConvRot safetensors at ``path`` with plain ``safetensors``:
+     each quantised Linear becomes a native W8A8 Linear over the stored codes and float32 row scales (no copy, nothing
+@@ -460,8 +461,9 @@ def read_hosted_rdna_linears(
+             device = "meta",
+             dtype = torch.bfloat16,
+         )
+-        # The stand-in is meta, so the Linear probes the RDNA kernels on the current card: make that ``device``.
+-        with _on_card(torch, dev):
++        # The stand-in is meta, so the Linear probes the RDNA kernels on the current card: make that ``probe_dev``.
++        probe_dev = torch.device(probe_device) if probe_device is not None else dev
++        with _on_card(torch, probe_dev):
+             linear = native(
+                 stand_in,
+                 "int8",
+@@ -510,11 +512,12 @@ def _on_card(torch: Any, dev: Any) -> Any:
+ def rdna_native_qkv(transformer: Any) -> bool:
+     """Whether any DiT block's Q / K / V are native W8A8 Linears on the RDNA kernels (the shared QKV quant serves)."""
+     try:
+-        from .diffusion_int8_gemm import rdna_native_rotated
++        from .diffusion_int8_gemm import lora_base, rdna_native_rotated
+         for block in getattr(transformer, "transformer_blocks", None) or ():
+             attn = getattr(block, "attn", None)
+             if attn is not None and all(
+-                rdna_native_rotated(getattr(attn, n, None)) for n in ("to_q", "to_k", "to_v")
++                rdna_native_rotated(lora_base(getattr(attn, n, None)))
++                for n in ("to_q", "to_k", "to_v")
+             ):
+                 return True
+     except Exception:  # noqa: BLE001
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 5e8d5201651..3c7daa3a715 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -17772,7 +17772,7 @@ class VideoBackend:
+                     f"no hosted pre-quantized {scheme} checkpoint for {fam.name}"
+                 )
+             elif rdna_reason is not None:
+-                from .video_minimax_h3_rdna import load_h3_video_rdna_transformer
++                from .video_minimax_h3_rdna import _target_device, load_h3_video_rdna_transformer
+                 transformer = load_h3_video_rdna_transformer(
+                     getattr(diffusers, fam.transformer_class),
+                     base,
+@@ -17782,6 +17782,7 @@ class VideoBackend:
+                     # As the torchao seed: built on the host, so the placement below (resident, pinned or
+                     # streamed block by block) moves it once; the RDNA kernels follow the operand's card.
+                     device = "cpu",
++                    probe_device = _target_device(umem_target),
+                     hf_token = hf_token,
+                     cache_dir = hub_cache_dir(),
+                     local_files_only = local_files_only,
+@@ -18792,6 +18793,22 @@ class VideoBackend:
+             if h3_int8_modules:
+                 h3_attn_levers += ("h3_int8_attention",)
+                 attention_engaged = int8_attention.BACKEND
++            if (
++                effective_speed != SPEED_OFF
++                and getattr(umem_target, "backend", None) == "rocm"
++                and _enabled(STRIDED_ATTN_ENV)
++                and getattr(h3_denoiser, video_lora.SIDE_BRANCH_ATTR, 0)
++            ):
++                from .diffusion_minimax_h3_image_rdna import rdna_native_qkv
++                if rdna_native_qkv(h3_denoiser) and install_strided_attention(
++                    h3_denoiser,
++                    logger = logger,
++                    qk_rope = False,
++                    shared_qkv = True,
++                    stock_dispatch = True,
++                ):
++                    if "h3_strided_attn" not in h3_attn_levers:
++                        h3_attn_levers += ("h3_strided_attn",)
+             logger.info(
+                 "video.h3_attn: INT8 attention %s (policy %s from %s, %s): %d attention modules",
+                 "engaged" if h3_int8_modules else "not engaged",
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index e8c1a9b75d9..16fc0884ac5 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -1157,10 +1157,17 @@ def attach_side_branch_(
+     from .diffusion_int8_gemm import resolve_peft_forward
+     from .diffusion_lora_files import _native_layers_as_linears
+     from .diffusion_native_quant import is_native_linear
++    from .rocm_bf16 import is_rocm_torch
+ 
+     factors = _side_branch_factors(module, files, label = label, family = family)
+     if not factors:
+         return 0
++    if is_rocm_torch(torch):
++        from .diffusion_lora_addmm import install as _install_lora_addmm
++        from .diffusion_lora_addmm import prepare as _prepare_lora_sum
++
++        _install_lora_addmm()
++        _prepare_lora_sum()
+     ranks = {m: int(a.shape[0]) for m, (a, _b) in factors.items()}
+     first = next(iter(ranks.values()))
+     config = LoraConfig(
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 3157c52ce59..997056d3e08 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -771,12 +771,15 @@ def install_gfx1151_video_auto(
+                 return 0
+ 
+         # The checks cover only the attention kernel: stock normalization, RoPE and, on exact steps, original dispatch.
+-        # RDNA4's shared Q / K / V rotation + rounding gives the same bytes.
++        # RDNA4's shared Q / K / V rotation + rounding gives the same bytes; with a side-branch LoRA on any RDNA card
++        # (gfx1151 included) it also shares one lora_down across Q / K / V before the epilogue GEMMs.
+         saved = {m: m.processor for m in modules}
++        qkv = [q for m in modules for q in (m.to_q, m.to_k, m.to_v)]
++        adapted = any(hasattr(q, "base_layer") for q in qkv)
+         shared = (
+-            rdna4
++            (rdna4 or adapted)
+             and _enabled(SHARED_QKV_ENV)
+-            and all(rdna_native_rotated(p) for m in modules for p in (m.to_q, m.to_k, m.to_v))
++            and all(rdna_native_rotated(getattr(q, "base_layer", q)) for q in qkv)
+         )
+         if install_strided_attention(
+             torch.nn.ModuleList(modules), qk_rope = False, shared_qkv = shared, stock_dispatch = True
+@@ -1162,6 +1165,7 @@ def shared_qkv_count(transformer: Any) -> int:
+         _swapped_rec,
+         cuda_native_rotated,
+         cuda_native_shared_rotq_on,
++        lora_base,
+         rdna_native_rotated,
+     )
+ 
+@@ -1171,7 +1175,10 @@ def shared_qkv_count(transformer: Any) -> int:
+             continue
+         if not getattr(getattr(m, "processor", None), "_unsloth_shared_qkv", False):
+             continue
+-        parts = [getattr(m, n, None) for n in ("to_q", "to_k", "to_v")]
++        parts = [
++            None if p is None else lora_base(p)
++            for p in (getattr(m, n, None) for n in ("to_q", "to_k", "to_v"))
++        ]
+         if all(rdna_native_rotated(p) for p in parts) or (
+             cuda_native_shared_rotq_on() and all(cuda_native_rotated(p) for p in parts)
+         ):
+diff --git a/studio/backend/core/inference/video_minimax_h3_rdna.py b/studio/backend/core/inference/video_minimax_h3_rdna.py
+index 74bd781a1cb..62561d81a20 100644
+--- a/studio/backend/core/inference/video_minimax_h3_rdna.py
++++ b/studio/backend/core/inference/video_minimax_h3_rdna.py
+@@ -132,6 +132,7 @@ def load_h3_video_rdna_transformer(
+     cache_dir: Optional[str],
+     local_files_only: bool,
+     logger: Any = None,
++    probe_device: Any = None,
+ ) -> Optional[Any]:
+     """The MiniMax-H3 denoiser ``subfolder`` from ``source``'s hosted INT8-ConvRot safetensors, every quantised Linear
+     native W8A8 on ``device``, or None (the caller keeps its released bf16 denoiser). ``config_source``: where the
+@@ -203,6 +204,7 @@ def load_h3_video_rdna_transformer(
+             dense_prefixes = (),
+             log = lambda level, message: _log(logger, level, message.replace("DiT", "denoiser")),
+             logger = logger,
++            probe_device = probe_device,
+         )
+         if built is None:
+             return None
+diff --git a/studio/backend/tests/test_h3_video_rdna_lora.py b/studio/backend/tests/test_h3_video_rdna_lora.py
+new file mode 100644
+index 00000000000..99bb16ca1d5
+--- /dev/null
++++ b/studio/backend/tests/test_h3_video_rdna_lora.py
+@@ -0,0 +1,654 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3 video with a side-branch LoRA on ROCm RDNA (gfx1151 Linux + Windows, gfx1201 Linux):
++adapters run inside the RDNA W8A8 int8 GEMM (``diffusion_rdna_lora``), Q / K / V share one ConvRot
++rotation + activation quant and one ``lora_down``, multi-GPU ROCm hosts probe the load's own RDNA
++ordinal while building on CPU, and NVIDIA stays on its existing path."""
++
++from __future__ import annotations
++
++import json
++import logging
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++for p in (_BACKEND, Path(__file__).resolve().parent):
++    if str(p) not in sys.path:
++        sys.path.append(str(p))
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++pytest.importorskip("transformers")
++pytest.importorskip("accelerate")
++pytest.importorskip("safetensors")
++pytest.importorskip("peft")
++
++from peft.tuners.lora import layer as lora_layer  # noqa: E402
++from safetensors.torch import save_file  # noqa: E402
++
++import test_h3_int8_exact_start as E  # noqa: E402
++from core.inference import diffusion_int8_attention as I8  # noqa: E402
++from core.inference import diffusion_int8_gemm as gemm  # noqa: E402
++from core.inference import diffusion_lora_addmm as addmm  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_rdna as IR  # noqa: E402
++from core.inference import diffusion_native_quant as nq  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import diffusion_prequant as prequant  # noqa: E402
++from core.inference import diffusion_rdna_lora as rl  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++from core.inference import video as V  # noqa: E402
++from core.inference import video_lora  # noqa: E402
++from core.inference import video_minimax_h3_attn as A  # noqa: E402
++from core.inference import video_minimax_h3_rdna as R  # noqa: E402
++
++BASE = "MiniMaxAI/MiniMax-H3"
++GROUP = 256
++CFG_256 = {
++    "num_attention_heads": 2,
++    "attention_head_dim": 128,
++    "hidden_size": 256,
++    "num_layers": 2,
++    "num_refiner_layers": 1,
++    "ffn_dim": 256,
++    "in_channels": 24,
++    "audio_in_channels": 32,
++    "patch_size": [1, 2, 2],
++    "text_dim": 256,
++    "freq_dim": 16,
++    "time_embed_hidden_dim": 64,
++    "time_embed_dim": 32,
++    "rope_freq_dim": 4,
++}
++
++
++@pytest.fixture(autouse = True)
++def _clean_peft_and_compile(monkeypatch):
++    monkeypatch.setattr(lora_layer.Linear, "forward", lora_layer.Linear.forward)
++    monkeypatch.setattr(gemm, "_PEFT_FWD", [None, False])
++    monkeypatch.delenv(addmm.LORA_ADDMM_ENV, raising = False)
++    monkeypatch.delenv(rl.RDNA_LORA_ENV, raising = False)
++    monkeypatch.delenv(A.SHARED_QKV_ENV, raising = False)
++    monkeypatch.delenv(A.STRIDED_ATTN_ENV, raising = False)
++    torch._dynamo.reset()
++    yield
++    torch._dynamo.reset()
++
++
++def _write_hosted_256(
++    path: Path,
++    config_dir: Path,
++    seed: int = 0,
++) -> None:
++    import _minimax_h3_image_tiny as itiny
++
++    from core.inference.diffusion_convrot import (
++        CONVROT_KIND,
++        ROTATION_FQNS_KEY,
++        ROTATION_GROUP_KEY,
++        ROTATION_KEY,
++        build_convrot_hadamard,
++    )
++    from core.inference.video_minimax_h3_adaln import h3_prepare_prequant_model
++
++    torch.manual_seed(seed)
++    raw = diffusers.MiniMaxH3Transformer3DModel(**CFG_256).eval()
++    (config_dir / "transformer").mkdir(parents = True, exist_ok = True)
++    raw.save_config(str(config_dir / "transformer"))
++
++    meta = {
++        "base_model_id": BASE,
++        "family": "minimax-h3",
++        "scheme": "int8",
++        "quant_backend": "torchao",
++        "adaln_form": "curve",
++        "curve_dim": 8,
++        "curve_grid": 17,
++        "adaln_dtype": "float32",
++        "adaln_out_dtype": "bfloat16",
++        "torch_dtype": "bfloat16",
++        "transformer_class": "MiniMaxH3Transformer3DModel",
++        ROTATION_KEY: CONVROT_KIND,
++        ROTATION_GROUP_KEY: GROUP,
++    }
++    h3_prepare_prequant_model()(raw, meta)
++    itiny.randomize(raw, seed + 1, std = 0.05)
++    fp32 = (
++        "proj_in.",
++        "proj_out.",
++        "audio_proj_in.",
++        "audio_proj_out.",
++        "time_embedder.",
++        "norm_out.linear.",
++    )
++    state = {}
++    for k, v in raw.state_dict().items():
++        keep32 = k.startswith(fp32) or ".adaln_proj.linear." in k
++        state[k] = v.detach().to(torch.float32 if keep32 else torch.bfloat16).contiguous()
++    h = build_convrot_hadamard(GROUP, device = "cpu", dtype = torch.float32)
++    rotated = []
++    for fqn, mod in raw.named_modules():
++        if (
++            isinstance(mod, torch.nn.Linear)
++            and fqn.startswith(("context_embedder", "token_refiner.", "transformer_blocks."))
++            and "adaln_proj" not in fqn
++        ):
++            w = state.pop(fqn + ".weight").float()
++            out_f, in_f = w.shape
++            if in_f % GROUP == 0:
++                w = (w.reshape(out_f, -1, GROUP) @ h.T).reshape(out_f, -1)
++                rotated.append(fqn)
++            scale = (w.abs().amax(dim = 1, keepdim = True).clamp(min = 1e-12) / 127.0).to(torch.bfloat16)
++            codes = (w / scale.float()).round().clamp(-127, 127).to(torch.int8)
++            state[fqn + "._weight_qdata"] = codes.contiguous()
++            state[fqn + "._weight_scale"] = scale.contiguous()
++    meta[ROTATION_FQNS_KEY] = rotated
++    save_file(state, str(path), metadata = {"unsloth_metadata": json.dumps(meta)})
++
++
++def _write_full_community_lora(
++    path: Path,
++    rank: int = 4,
++    seed: int = 7,
++) -> dict:
++    gen = torch.Generator().manual_seed(seed)
++    st = {}
++    for prefix, count in (("blocks", 2), ("token_refiner.blocks", 1)):
++        for idx in range(count):
++            stem = f"diffusion_model.{prefix}.{idx}"
++            st[f"{stem}.attn.qkv_proj.lora_A.weight"] = torch.randn(rank, 256, generator = gen) * 0.1
++            st[f"{stem}.attn.qkv_proj.lora_B.weight"] = (
++                torch.randn(3 * 256, rank, generator = gen) * 0.1
++            )
++            st[f"{stem}.attn.out_proj.lora_A.weight"] = torch.randn(rank, 256, generator = gen) * 0.1
++            st[f"{stem}.attn.out_proj.lora_B.weight"] = torch.randn(256, rank, generator = gen) * 0.1
++            st[f"{stem}.mlp.fc1.lora_A.weight"] = torch.randn(rank, 256, generator = gen) * 0.1
++            st[f"{stem}.mlp.fc1.lora_B.weight"] = torch.randn(2 * 256, rank, generator = gen) * 0.1
++            st[f"{stem}.mlp.fc2.lora_A.weight"] = torch.randn(rank, 256, generator = gen) * 0.1
++            st[f"{stem}.mlp.fc2.lora_B.weight"] = torch.randn(256, rank, generator = gen) * 0.1
++    save_file(st, str(path))
++    return st
++
++
++def _inputs_256(
++    n_text: int = 6,
++    n_video: int = 8,
++    n_audio: int = 4,
++) -> dict:
++    g = torch.Generator().manual_seed(11)
++    seq = n_text + n_video + n_audio
++    text_idx = torch.arange(0, n_text)
++    video_idx = torch.arange(n_text, n_text + n_video)
++    audio_idx = torch.arange(n_text + n_video, seq)
++    tags = torch.zeros(seq, dtype = torch.long)
++    tags[text_idx] = 1
++    tags[audio_idx] = 2
++    return dict(
++        hidden_states = torch.randn(1, n_video, 24 * 4, generator = g).to(torch.bfloat16),
++        audio_hidden_states = torch.randn(1, n_audio, 32, generator = g).to(torch.bfloat16),
++        encoder_hidden_states = torch.randn(1, n_text, 256, generator = g).to(torch.bfloat16),
++        timestep = torch.tensor([0.7, 0.2]),
++        timestep_indices = torch.randint(0, 2, (seq,), generator = g),
++        token_tags = tags,
++        position_ids = torch.randint(0, 6, (seq, 3), generator = g),
++        video_indices = video_idx,
++        audio_indices = audio_idx,
++        text_indices = text_idx,
++        return_dict = False,
++    )
++
++
++def _source() -> prequant.PrequantSource:
++    return prequant.PrequantSource(
++        kind = "repo",
++        location = "unsloth/MiniMax-H3-FP8",
++        filename = "MiniMax-H3-INT8-ConvRot.safetensors",
++    )
++
++
++def test_rocm_side_branch_installs_and_prepares_rdna_lora_leaving_nvidia_untouched(
++    monkeypatch, tmp_path
++):
++    ckpt = tmp_path / "MiniMax-H3-INT8-ConvRot.safetensors"
++    _write_hosted_256(ckpt, tmp_path)
++    lora_path = tmp_path / "style.safetensors"
++    _write_full_community_lora(lora_path)
++    monkeypatch.setattr(prequant, "_resolve_checkpoint_path", lambda *a, **k: str(ckpt))
++
++    # 1. NVIDIA: attach_side_branch_ never patches PEFT Linear.forward or prepares RDNA LoRA kernels
++    real_prepare_cards = rl.prepare_cards
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: False)
++    monkeypatch.setattr(addmm, "is_rocm_torch", lambda _t: False)
++    prepared_nv: list = []
++    monkeypatch.setattr(rl, "prepare_cards", lambda: prepared_nv.append(1))
++    model_nv = R.load_h3_video_rdna_transformer(
++        diffusers.MiniMaxH3Transformer3DModel,
++        BASE,
++        _source(),
++        config_source = str(tmp_path),
++        subfolder = "transformer",
++        device = "cpu",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++    )
++    assert (
++        video_lora.attach_side_branch_(model_nv, [(str(lora_path), 0.8)], family = "minimax-h3") == 18
++    )
++    assert not getattr(lora_layer.Linear.forward, addmm._PATCHED, False)
++    assert prepared_nv == []
++
++    # 2. ROCm: attach_side_branch_ installs diffusion_lora_addmm, resolves _PEFT_FWD eagerly, and prepares RDNA cards
++    monkeypatch.setattr(rl, "prepare_cards", real_prepare_cards)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(addmm, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setitem(rdna._STATE, "on", {0: True})
++    prepared_rocm: list = []
++    monkeypatch.setattr(rl, "prepare", lambda index: prepared_rocm.append(index) or True)
++    model_rocm = R.load_h3_video_rdna_transformer(
++        diffusers.MiniMaxH3Transformer3DModel,
++        BASE,
++        _source(),
++        config_source = str(tmp_path),
++        subfolder = "transformer",
++        device = "cpu",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++    )
++    assert (
++        video_lora.attach_side_branch_(model_rocm, [(str(lora_path), 0.8)], family = "minimax-h3")
++        == 18
++    )
++    assert getattr(lora_layer.Linear.forward, addmm._PATCHED, False)
++    assert gemm._PEFT_FWD[1] is True and gemm._PEFT_FWD[0] is not None
++    assert prepared_rocm == [0]
++
++
++def test_compiled_h3_video_runs_rdna_lora_inside_gemm_shares_qkv_and_rescales_without_recompile(
++    monkeypatch, tmp_path
++):
++    ckpt = tmp_path / "MiniMax-H3-INT8-ConvRot.safetensors"
++    _write_hosted_256(ckpt, tmp_path)
++    lora_path = tmp_path / "style.safetensors"
++    _write_full_community_lora(lora_path)
++    monkeypatch.setattr(prequant, "_resolve_checkpoint_path", lambda *a, **k: str(ckpt))
++
++    # Reference model on stock PEFT + reference W8A8 (no RDNA LoRA kernels)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: False)
++    monkeypatch.setattr(addmm, "is_rocm_torch", lambda _t: False)
++    ref_model = R.load_h3_video_rdna_transformer(
++        diffusers.MiniMaxH3Transformer3DModel,
++        BASE,
++        _source(),
++        config_source = str(tmp_path),
++        subfolder = "transformer",
++        device = "cpu",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++    )
++    video_lora.attach_side_branch_(ref_model, [(str(lora_path), 0.75)], family = "minimax-h3")
++    inp = _inputs_256()
++    with torch.no_grad():
++        ref_out_075 = ref_model(**inp)
++
++    # ROCm RDNA model: built on CPU with probe_device="cuda:1" (simulating cuda:0 = gfx1036 iGPU, cuda:1 = gfx1201)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(addmm, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    import contextlib
++
++    current_card = [0]
++
++    @contextlib.contextmanager
++    def fake_cuda_device(dev):
++        idx = torch.device(dev).index
++        prev = current_card[0]
++        current_card[0] = prev if idx is None else int(idx)
++        try:
++            yield
++        finally:
++            current_card[0] = prev
++
++    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
++
++    def fake_rdna_prepare(device = None, stop = None):
++        idx = current_card[0] if device is None else torch.device(device).index
++        idx = current_card[0] if idx is None else int(idx)
++        if idx == 1:
++            rdna._STATE["on"][1] = True
++            return True
++        return False  # card 0 is a non-RDNA iGPU
++
++    seen: list = []
++    real_addmm = torch.addmm
++
++    def rotq_launch(x2, group):
++        seen.append(("rotq", int(x2.shape[0])))
++        return rdna.reference_rotq(x2, group)
++
++    def down_launch(x2, a, s, h, m, r, k):
++        seen.append(("down", int(r)))
++        h.copy_((x2.float() @ a.float().t()) * s)
++
++    def mm_launch(tile, xq, xs, wq, ws, bias, h, up, out):
++        seen.append(("mm_lora", int(up.shape[1])))
++        out.copy_(
++            rdna.reference_mm(xq, xs, wq, ws, bias, torch.float32) + h.float() @ up.float().t()
++        )
++
++    ops = rl._ops()
++    rops = rdna._ops()
++    rl_state = {
++        "on": {},
++        "why": {},
++        "broken": None,
++        "down": ops.down,
++        "mm": ops.mm,
++        "calls": [0],
++    }
++    monkeypatch.setattr(rl, "_STATE", rl_state)
++    monkeypatch.setattr(rl, "_launch_down", down_launch)
++    monkeypatch.setattr(rl, "_launch_mm", mm_launch)
++    monkeypatch.setattr(rl, "_tile", lambda *a: (64, 128, 128, 8, 4, 2))
++    monkeypatch.setattr(
++        rl,
++        "prepare",
++        lambda index: rl_state["on"].__setitem__(int(index), int(index) == 1) or (int(index) == 1),
++    )
++
++    monkeypatch.setattr(rdna, "_rotq_launch", rotq_launch)
++    rstate = {
++        "devices": {},
++        "on": {1: True},
++        "broken": None,
++        "rotq": rops.rotq,
++        "mm": rdna.reference_mm,
++    }
++    monkeypatch.setattr(rdna, "_STATE", rstate)
++    monkeypatch.setattr(rdna, "prepare", fake_rdna_prepare)
++    monkeypatch.setattr(
++        nq.native_linear_class(),
++        "_rdna_on",
++        lambda self, x: bool(self._rdna) and rl_state["on"].get(1, False),
++    )
++    monkeypatch.setattr(
++        torch, "addmm", lambda *a, **k: seen.append(("addmm", 0)) or real_addmm(*a, **k)
++    )
++
++    model = R.load_h3_video_rdna_transformer(
++        diffusers.MiniMaxH3Transformer3DModel,
++        BASE,
++        _source(),
++        config_source = str(tmp_path),
++        subfolder = "transformer",
++        device = "cpu",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++    )
++    assert model is not None
++    for m in model.modules():
++        if type(m).__name__ == "NativeWeightOnlyLinear" and m.rot_group == GROUP:
++            m._rdna = True
++
++    assert (
++        video_lora.attach_side_branch_(model, [(str(lora_path), 0.75)], family = "minimax-h3") == 18
++    )
++    assert rl_state["on"].get(1) is True
++    assert IR.rdna_native_qkv(model) is True
++
++    assert (
++        A.install_strided_attention(model, qk_rope = False, shared_qkv = True, stock_dispatch = True) == 3
++    )
++    assert A.shared_qkv_count(model) == 3
++
++    # Compile blocks BEFORE any eager forward runs (mirrors _load_h3_modular_pipeline's regional compile)
++    graphs: list = []
++
++    def counting_backend(gm, example_inputs):
++        graphs.append(gm)
++        return gm
++
++    # Compile on CPU where the tensors live in this CPU test (x.device.index is None on CPU)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    rl_state["on"][None] = bool(rl_state["on"].get(1, False))
++    for blk in model.transformer_blocks:
++        blk.compile(backend = counting_backend, dynamic = True)
++    for rblk in model.token_refiner.refiner_blocks:
++        rblk.compile(backend = counting_backend, dynamic = True)
++
++    with torch.no_grad():
++        got_075 = model(**inp)
++
++    # 3 blocks (2 main + 1 refiner):
++    # - each block's (to_q, to_k, to_v) runs 1 shared rotq + 1 stacked down(rank=12) + 3 mm_lora(rank=4)
++    # - each block's to_out.0, ff.net.0.proj, ff.net.2 runs 1 rotq + 1 down(rank=4) + 1 mm_lora(rank=4)
++    # - context_embedder (unadapted) runs 1 rotq
++    assert ("addmm", 0) not in seen
++    downs = [r for kind, r in seen if kind == "down"]
++    mms = [r for kind, r in seen if kind == "mm_lora"]
++    rotqs = [r for kind, r in seen if kind == "rotq"]
++    assert downs.count(12) == 3  # 3 shared QKV lora_down launches (rank 4 * 3 = 12)
++    assert downs.count(4) == 9  # 3 blocks * 3 single projections
++    assert len(mms) == 18 and all(r == 4 for r in mms)
++    assert (
++        len(rotqs) == 13
++    )  # 1 context_embedder + 3 blocks * (1 shared QKV + 3 single) = 13 (was 19!)
++    for got_t, ref_t in zip(got_075, ref_out_075):
++        err = float((got_t.float() - ref_t.float()).norm() / ref_t.float().norm().clamp_min(1e-6))
++        assert err < 2e-2
++
++    # In-place strength change via rescale_side_branch_ compiles NOTHING and updates outputs
++    graphs_before = len(graphs)
++    seen.clear()
++    video_lora.rescale_side_branch_(ref_model, [(str(lora_path), -0.4)], family = "minimax-h3")
++    video_lora.rescale_side_branch_(model, [(str(lora_path), -0.4)], family = "minimax-h3")
++    with torch.no_grad():
++        ref_out_neg = ref_model(**inp)
++        got_neg = model(**inp)
++    assert len(graphs) == graphs_before
++    assert [r for kind, r in seen if kind == "down"].count(12) == 3
++    assert len([r for kind, r in seen if kind == "mm_lora"]) == 18
++    for got_t, ref_t, old_t in zip(got_neg, ref_out_neg, got_075):
++        err = float((got_t.float() - ref_t.float()).norm() / ref_t.float().norm().clamp_min(1e-6))
++        assert err < 2e-2
++        assert not torch.allclose(got_t.float(), old_t.float(), atol = 1e-4, rtol = 1e-4)
++
++
++def test_gfx1151_and_gfx1201_share_qkv_with_side_branch_lora_and_keep_plain_gfx1151_unchanged(
++    monkeypatch,
++):
++    model, install, saved, _ = E._gfx1151_video_load(monkeypatch, {"native": 100.0, "int8": 55.0})
++    monkeypatch.setattr(
++        gemm,
++        "rdna_native_rotated",
++        lambda p: p is not None and not hasattr(p, "base_layer") and hasattr(p, "weight_q"),
++    )
++    monkeypatch.setattr(
++        gemm,
++        "lora_base",
++        lambda p, off = False: getattr(p, "base_layer", p),
++    )
++
++    # Plain projections (no LoRA): gfx1201 shares QKV, gfx1151 keeps _unsloth_shared_qkv False
++    for arch, want in (("gfx1201", True), ("gfx1151", False)):
++        for m, old in saved.items():
++            m.set_processor(old)
++        monkeypatch.setattr(I8, "_gfx_arch", lambda _idx, a = arch: a)
++        assert install() == 50
++        assert all(m.processor._unsloth_shared_qkv is want for m in saved)
++        assert A.shared_qkv_count(model) == (50 if want else 0)
++
++    # Side-branch LoRA wrapping Q / K / V: BOTH gfx1151 and gfx1201 share QKV rotation + lora_down
++    for attn in saved:
++        for name in ("to_q", "to_k", "to_v"):
++            setattr(attn, name, E._SideBranch(getattr(attn, name)))
++    for arch in ("gfx1151", "gfx1201"):
++        for m, old in saved.items():
++            m.set_processor(old)
++        monkeypatch.setattr(I8, "_gfx_arch", lambda _idx, a = arch: a)
++        assert install() == 50
++        assert all(m.processor._unsloth_shared_qkv is True for m in saved)
++        assert A.shared_qkv_count(model) == 50
++
++
++def test_windows_gfx1151_h3_modular_load_with_lora_installs_shared_qkv_strided_attention(
++    monkeypatch, tmp_path
++):
++    """End-to-end through VideoBackend._load_h3_modular_pipeline on Windows gfx1151 (where
++    install_gfx1151_video_auto is off): a side-branch LoRA over the hosted RDNA W8A8 denoiser
++    installs shared-QKV strided processors across transformer_blocks and token_refiner and reports
++    h3_strided_attn + h3_shared_qkv_quant in speed_optims."""
++    from _minimax_h3_image_tiny import SPECIAL, make_text_encoder, randomize
++
++    ckpt = tmp_path / "MiniMax-H3-INT8-ConvRot.safetensors"
++    _write_hosted_256(ckpt, tmp_path)
++    lora_path = tmp_path / "win_style.safetensors"
++    _write_full_community_lora(lora_path)
++
++    # Build a matching 256-dim tiny modular release on disk
++    import _minimax_h3_video_tiny as tiny
++
++    rel = tmp_path / "release"
++    rel.mkdir(parents = True, exist_ok = True)
++    tok = tiny.make_tokenizer_and_processor(rel)
++    te = make_text_encoder(tok, text_dim = 256, layers = tiny.TE_LAYERS, seed = 3)
++    te.to(torch.bfloat16).save_pretrained(str(rel / "text_encoder"))
++    vae = diffusers.AutoencoderKLMiniMaxH3(**tiny.TINY_VAE).eval()
++    randomize(vae, 1, std = 0.05)
++    vae.save_pretrained(str(rel / "vae"))
++    audio_vae = diffusers.AutoencoderKLMiniMaxH3Audio(**tiny.TINY_AUDIO_VAE).eval()
++    randomize(audio_vae, 2, std = 0.05)
++    audio_vae.save_pretrained(str(rel / "audio_vae"))
++    tr = diffusers.MiniMaxH3Transformer3DModel(**CFG_256).eval()
++    randomize(tr, 4, std = 0.05)
++    tr.to(torch.bfloat16).save_pretrained(str(rel / "transformer"))
++    index = {
++        "_class_name": "MiniMaxH3ModularPipeline",
++        "_blocks_class_name": "MiniMaxH3Blocks",
++        "text_encoder": tiny._spec(
++            "transformers", "Qwen3VLForConditionalGeneration", rel, "text_encoder"
++        ),
++        "tokenizer": tiny._spec("transformers", "Qwen2TokenizerFast", rel, "tokenizer"),
++        "processor": tiny._spec("transformers", "Qwen3VLProcessor", rel, "processor"),
++        "vae": tiny._spec("diffusers", "AutoencoderKLMiniMaxH3", rel, "vae"),
++        "audio_vae": tiny._spec("diffusers", "AutoencoderKLMiniMaxH3Audio", rel, "audio_vae"),
++        "transformer": tiny._spec("diffusers", "MiniMaxH3Transformer3DModel", rel, "transformer"),
++    }
++    (rel / "modular_model_index.json").write_text(json.dumps(index, indent = 2))
++
++    # Simulate Windows ROCm on ordinal 1 (cuda:0 = gfx1036 iGPU, cuda:1 = gfx1151 / gfx1201 RDNA)
++    import contextlib
++    import core._torchao_stub as stub
++
++    current_card = [0]
++
++    @contextlib.contextmanager
++    def fake_cuda_device(dev):
++        idx = torch.device(dev).index
++        prev = current_card[0]
++        current_card[0] = prev if idx is None else int(idx)
++        try:
++            yield
++        finally:
++            current_card[0] = prev
++
++    def fake_rdna_prepare(device = None, stop = None):
++        idx = current_card[0] if device is None else torch.device(device).index
++        idx = current_card[0] if idx is None else int(idx)
++        if idx == 1:
++            rdna._STATE["on"][1] = True
++            return True
++        return False
++
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setattr(torch.version, "hip", "7.14.0", raising = False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: current_card[0])
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
++    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
++    monkeypatch.setattr(stub, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(addmm, "is_rocm_torch", lambda _t: True)
++    monkeypatch.setattr(
++        rocm_bf16,
++        "_device_gfx_arch",
++        lambda _t, ordinal: "gfx1151"
++        if (current_card[0] if ordinal is None else int(ordinal)) == 1
++        else "gfx1036",
++    )
++    monkeypatch.setitem(rdna._STATE, "on", {})
++    monkeypatch.setattr(rdna, "prepare", fake_rdna_prepare)
++    monkeypatch.setattr(
++        rl,
++        "prepare",
++        lambda index: rl._STATE["on"].__setitem__(int(index), int(index) == 1) or (int(index) == 1),
++    )
++    monkeypatch.setattr(prequant, "resolve_prequant_source", lambda *a, **k: _source())
++    monkeypatch.setattr(prequant, "_resolve_checkpoint_path", lambda *a, **k: str(ckpt))
++    monkeypatch.setattr(
++        video_lora,
++        "resolve",
++        lambda specs: (("win_style", str(lora_path), 0.8, None),) if specs else (),
++    )
++    monkeypatch.setattr(V, "_h3_place_whole_set", lambda pipe, device, logger = None: None)
++    monkeypatch.setattr(V, "_h3_free_device_bytes", lambda device: 120 * 1024**3)
++    monkeypatch.setattr(
++        V,
++        "snapshot_device_memory",
++        lambda target, *a, **k: V.DeviceMemory(
++            "rocm", "cuda", "unified_memory", 120 * 1024, 128 * 1024
++        ),
++    )
++
++    from core.inference.video_families import detect_video_family
++
++    fam = detect_video_family(BASE)
++    target = V.DiffusionDeviceTarget(
++        device = "cuda",
++        dtype = torch.bfloat16,
++        backend = "rocm",
++        vendor = "amd",
++        supports_model_cpu_offload = True,
++        supports_default_torch_compile = False,
++        supports_pinned_transfer = False,
++        ordinal = 1,
++    )
++    backend = V.VideoBackend()
++    status = backend._load_h3_modular_pipeline(
++        diffusers = diffusers,
++        torch = torch,
++        fam = fam,
++        target = target,
++        repo_id = str(rel),
++        base = BASE,
++        _base_fetch_repo = str(rel),
++        _base_local_dir = str(rel),
++        kind = "pipeline",
++        dtype = torch.bfloat16,
++        device = "cpu",
++        hf_token = None,
++        memory_mode = None,
++        transformer_quant = "int8",
++        text_encoder_quant = "none",
++        speed_mode = "eager",
++        baked_loras = (("win_style", str(lora_path), 0.8, None),),
++        lora_specs = [{"id": "win_style", "weight": 0.8}],
++        local_files_only = True,
++    )
++    loaded = backend._state.pipe.transformer
++    assert status["transformer_quant"] == "int8"
++    assert status["lora_fuse"] == "side_branch"
++    assert loaded.transformer_blocks[0].attn.to_q.get_base_layer()._rdna is True
++    assert "h3_strided_attn" in backend._state.speed_optims
++    assert "h3_shared_qkv_quant" in backend._state.speed_optims
++    assert A.shared_qkv_count(loaded) == 3  # 2 transformer_blocks + 1 token_refiner block
++    assert getattr(lora_layer.Linear.forward, addmm._PATCHED, False)
++    assert rl._STATE["on"].get(1) is True
