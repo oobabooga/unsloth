@@ -1,0 +1,68 @@
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 350be01611..c627c08c3a 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -13,6 +13,7 @@ import copy
+ import importlib
+ import contextlib
+ import os
++import weakref
+ import sys
+ import triton
+ import ctypes
+@@ -2503,6 +2504,36 @@ def _refresh_lora_cast(cache, lora_A, lora_B, dtype):
+     return True
+ 
+ 
++# Experiment (UNSLOTH_ROCM_DECODE_DENSE=1): a decode step reads a 16-bit copy of each frozen 4-bit base weight,
++# so the fused base + LoRA kernel can take it. Copies stay for later generates while memory is plentiful.
++_DECODE_DENSE = os.environ.get("UNSLOTH_ROCM_DECODE_DENSE", "0") == "1"
++_DECODE_DENSE_WEIGHTS = {}
++DECODE_DENSE_STATS = {"hits": 0, "kept": 0, "refused": 0, "bytes": 0}
++
++
++def _decode_dense_weight(W, W_quant, dtype):
++    if not _dequant_cache._is_bnb_nf4(W_quant) or W_quant.dtype != dtype or not W.is_cuda:
++        return None
++    key = (W.data_ptr(), W_quant.absmax.data_ptr())
++    entry = _DECODE_DENSE_WEIGHTS.get(key)
++    if entry is not None and entry[0]() is not None and entry[1] == W._version:
++        DECODE_DENSE_STATS["hits"] += 1
++        return entry[2]
++    _DECODE_DENSE_WEIGHTS.pop(key, None)
++    with torch.inference_mode(False), torch.no_grad():
++        nbytes = W_quant.shape[0] * W_quant.shape[1] * 2
++        free = torch.cuda.mem_get_info(W.device)[0]
++        if free < 4 * nbytes + (4 << 30):
++            DECODE_DENSE_STATS["refused"] += 1
++            return None
++        dense = fast_dequantize(W, W_quant, use_global_buffer = False, dtype = dtype)
++        dense = torch.empty(tuple(W_quant.shape), dtype = dtype, device = W.device).copy_(dense)
++    _DECODE_DENSE_WEIGHTS[key] = (weakref.ref(W), W._version, dense)
++    DECODE_DENSE_STATS["kept"] += 1
++    DECODE_DENSE_STATS["bytes"] += nbytes
++    return dense
++
++
+ def fast_linear_forward(
+     proj,
+     X,
+@@ -2552,6 +2583,18 @@ def fast_linear_forward(
+             if bias is not None:
+                 fused += bias
+             return fused
++    if (
++        _DECODE_DENSE
++        and W_quant is not None
++        and temp_lora is None
++        and _ROCM_SKINNY_LINEAR
++        and bsz <= 16
++        and not _is_compiling()
++        and _rocm_skinny_supported(X.device)
++    ):
++        dense = _decode_dense_weight(W, W_quant, X.dtype)
++        if dense is not None:
++            W, W_quant = dense, None
+     if W_quant is None and temp_lora is None and _ROCM_SKINNY_LINEAR and not _is_compiling():
+         # gfx11 ROCm / L4: base GEMM + LoRA in one launch (rocBLAS skinny GEMMs, cuBLAS rank-r GEMMs are slow
+         # there). Decided before the LoRA cast: other devices cast once below, and trainable adapters under grad
