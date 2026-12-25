@@ -1,0 +1,293 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 9b7b786925..7084587f36 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -73482,6 +73482,7 @@ class LlamaCppBackend:
+                                         if forced_name
+                                         else _enabled_tool_names,
+                                         client_tool_names,
++                                        _decision.tool_name,
+                                     )
+                                 _pending = list(tool_calls or [])[_call_index + 1 :]
+                                 # One message: llama-server refuses two trailing assistant turns.
+diff --git a/studio/backend/core/inference/safetensors_agentic.py b/studio/backend/core/inference/safetensors_agentic.py
+index af4d8855a5..871aa51d37 100644
+--- a/studio/backend/core/inference/safetensors_agentic.py
++++ b/studio/backend/core/inference/safetensors_agentic.py
+@@ -2074,6 +2074,7 @@ def run_safetensors_tool_loop(
+                             if _forced_turn
+                             else _enabled_tool_names,
+                             client_tool_names,
++                            _decision.tool_name,
+                         )
+                     from core.inference.context_window import (
+                         estimate_messages_tokens_conservative as _spent_tokens,
+diff --git a/studio/backend/core/inference/studio_tool_loop.py b/studio/backend/core/inference/studio_tool_loop.py
+index 78c568cafc..23a0c2b16d 100644
+--- a/studio/backend/core/inference/studio_tool_loop.py
++++ b/studio/backend/core/inference/studio_tool_loop.py
+@@ -2382,7 +2382,9 @@ async def _stream_with_studio_tools(
+                     kwargs["request_text"] = request
+                 if window and accepts_kwarg(execute_tool, "result_budget_tokens"):
+                     if accepts_kwarg(execute_tool, "result_reader"):
+-                        kwargs["result_reader"] = result_reader_for(allowed_tool_names)
++                        kwargs["result_reader"] = result_reader_for(
++                            allowed_tool_names, tool = call.tool_name
++                        )
+                     kwargs["result_budget_tokens"] = _result_budget_tokens(
+                         window,
+                         run.max_tokens,
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 0b88282943..063d87e788 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -13888,6 +13888,12 @@ def _edit_file_parent(
+     return file_history.open_dir_below(root, parts[:-1], create_dirs), parts[-1]
+ 
+ 
++# What an edit is refused for when the model needs the text of the file to go on.
++_NEEDS_THE_TEXT = re.compile(
++    r"Error: (?:'.*' already exists|edit \d+(?:'s 'old_string' was not found| has identical))"
++)
++
++
+ def _edit_file_create(
+     target: str,
+     new: str,
+@@ -13940,7 +13946,7 @@ def _edit_file_create(
+     # Refused: a FIFO reports size 0 and opening it with no writer blocks forever.
+     if st is None or not S_ISREG(st.st_mode) or st.st_size:
+         return (
+-            f"Error: '{name}' already exists. An empty 'old_string' only "
++            f"Error: '{name}' already exists, so nothing was written. An empty 'old_string' only "
+             "creates a new file; to change this one, pass the exact text to "
+             "replace."
+         )
+@@ -17223,6 +17229,11 @@ def execute_tool(
+                 disable_sandbox = disable_sandbox,
+                 edit_version = edit_version,
+             )
++            if _NEEDS_THE_TEXT.match(result):
++                path = str(arguments.get("path") or "")
++                read_it = _own_file(path, session_id, result_reader, is_url = True)[1]
++                if read_it:
++                    result += ("\n" if "\n" in result else " ") + read_it
+             return _fit_result_to_room(_with_folder(result, folder), name)
+     if name in MEDIA_CHAT_TOOLS:
+         if name == "generate_image":
+@@ -25573,8 +25584,14 @@ def _tool_text_search_hint(path: str, readers: "frozenset[str]") -> str:
+     return "Search it instead of re-running the call, e.g. " + ", or ".join(ways)
+ 
+ 
+-def result_reader_for(tools, client_tools = ()):
+-    for reader in ("python", "terminal"):
++def result_reader_for(
++    tools,
++    client_tools = (),
++    tool = None,
++):
++    # After a refused edit small models follow the shell command more often than the code.
++    readers = ("terminal", "python") if tool == "edit_file" else ("python", "terminal")
++    for reader in readers:
+         if reader in (tools or ()) and reader not in (client_tools or ()):
+             return reader
+     return None
+diff --git a/studio/backend/tests/test_edit_file_misses.py b/studio/backend/tests/test_edit_file_misses.py
+index 19195cdbd5..9a25daac48 100644
+--- a/studio/backend/tests/test_edit_file_misses.py
++++ b/studio/backend/tests/test_edit_file_misses.py
+@@ -75,6 +75,48 @@ def test_a_new_file_is_kept_when_the_same_call_edits_it_too(workdir):
+     assert "already exists" in result and (workdir / "new.py").read_text() == "a = 1\nb = 2\n"
+ 
+ 
++_CAT, _OPEN = '{"command": "cat %s"}', """{"code": "print(open('%s').read())"}"""
++
++
++@pytest.mark.parametrize(
++    ("old", "new", "said"),
++    [
++        ("", "b = 2\n", "already exists, so nothing was written."),
++        ("nothing like it", "b", "was not found in"),
++        ("    out = re.sub('[^a-z0-9]+', '-', text.lower())\n", "b", "Nearest to edit 1"),
++        ("def", "def", "has identical"),
++    ],
++)
++@pytest.mark.parametrize(
++    ("reader", "path", "way"),
++    [("terminal", "words.py", _CAT), ("python", "src/words.py", _OPEN), (None, "words.py", "")],
++)
++def test_a_refused_edit_says_how_to_read_the_file(
++    workdir, monkeypatch, reader, path, way, old, new, said
++):
++    monkeypatch.setattr(tools, "resolve_sandbox_workdir", lambda session_id = None: str(workdir))
++    monkeypatch.setattr(tools, "_posix_tools_available", lambda: True)
++    (workdir / "src").mkdir()
++    (workdir / "src" / "words.py").write_text(WORDS)
++    arguments = {"path": path, "edits": [{"old_string": old, "new_string": new}]}
++    result = execute_tool("edit_file", arguments, session_id = "t", result_reader = reader)
++    assert said in result and (workdir / path).read_text() == WORDS
++    if reader:
++        assert result.endswith(f"To read it, call {reader} with {way % path}.")
++    else:
++        assert "To read it" not in result
++
++
++@pytest.mark.parametrize("path", ["src", "missing.py"])
++def test_what_cannot_be_read_gets_no_way_to_read_it(workdir, monkeypatch, path):
++    monkeypatch.setattr(tools, "resolve_sandbox_workdir", lambda session_id = None: str(workdir))
++    (workdir / "src").mkdir()
++    old = "" if path == "src" else "a"
++    arguments = {"path": path, "edits": [{"old_string": old, "new_string": "b"}]}
++    result = execute_tool("edit_file", arguments, session_id = "t", result_reader = "terminal")
++    assert result.startswith("Error:") and "To read it" not in result
++
++
+ def test_every_edit_without_a_match_is_named_at_once(workdir):
+     result = _edit(
+         ("def slugify(text) -> str:", "x"),
+diff --git a/studio/backend/tests/test_external_tool_result_fits_window.py b/studio/backend/tests/test_external_tool_result_fits_window.py
+index cec8582033..1784dc09a7 100644
+--- a/studio/backend/tests/test_external_tool_result_fits_window.py
++++ b/studio/backend/tests/test_external_tool_result_fits_window.py
+@@ -49,6 +49,7 @@ def _call_turn(
+     *call_ids,
+     escaped = False,
+     name = "web_search",
++    arguments = None,
+ ):
+     return [
+         _sse(
+@@ -59,7 +60,9 @@ def _call_turn(
+                         "id": call_id,
+                         "function": {
+                             "name": name,
+-                            "arguments": json.dumps({"query": call_id}, ensure_ascii = escaped),
++                            "arguments": json.dumps(
++                                arguments or {"query": call_id}, ensure_ascii = escaped
++                            ),
+                         },
+                     }
+                     for index, call_id in enumerate(call_ids)
+diff --git a/studio/backend/tests/test_file_history.py b/studio/backend/tests/test_file_history.py
+index 790b512a37..9a8a425510 100644
+--- a/studio/backend/tests/test_file_history.py
++++ b/studio/backend/tests/test_file_history.py
+@@ -78,6 +78,21 @@ def test_edit_file_turns_rewind_in_order(chat):
+     assert (workdir / "keep.txt").read_text(encoding = "utf-8") == "original\n"
+ 
+ 
++def test_a_refused_edit_leaves_no_entry(chat):
++    workdir, history = chat
++    (workdir / "keep.txt").write_text("one\ntwo\n", encoding = "utf-8")
++    file_history.set_turn("chat-1", "u1")
++    for old, new in (("", "three\n"), ("four", "five"), ("one", "one")):
++        assert _edit("keep.txt", old, new).startswith("Error:")
++    count = "SELECT COUNT(*) FROM checkpoints WHERE kind='tool'"
++    assert history._db.execute(count).fetchone()[0] == 0
++    report = _rewind(history, ["u1"])
++    assert not (report.restored or report.deleted or report.recreated)
++    _edit("keep.txt", "one", "1")
++    assert history._db.execute(count).fetchone()[0] == 1
++    assert _rewind(history, ["u1"]).restored == ["keep.txt"]
++
++
+ @pytest.mark.skipif(os.name != "posix", reason = "uses a POSIX shell")
+ def test_terminal_and_python_writes_and_deletes_are_restored(chat):
+     workdir, history = chat
+diff --git a/studio/backend/tests/test_recover_output_references.py b/studio/backend/tests/test_recover_output_references.py
+index 751d9800d9..be6576ab1e 100644
+--- a/studio/backend/tests/test_recover_output_references.py
++++ b/studio/backend/tests/test_recover_output_references.py
+@@ -1,12 +1,15 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import json
+ import re
+ 
+ import pytest
+ 
+ from core.inference import tools
+ from . import test_external_tool_result_fits_window as loop
++from . import test_llama_cpp_tool_loop as gguf
++from . import test_safetensors_tool_loop as native
+ 
+ 
+ @pytest.fixture
+@@ -47,6 +50,76 @@ def test_saved_mcp_text_excludes_studio_keys_and_image_envelope(monkeypatch, san
+     assert (sandbox / path).read_text(encoding = "utf-8") == loop._LONG + "[redacted]"
+ 
+ 
++_CALLS = (("edit_file", {"path": "a.py", "edits": []}), ("web_search", {"query": "a.py"}))
++_TOOLS = [
++    {"type": "function", "function": {"name": name}}
++    for name in ("edit_file", "web_search", "python", "terminal")
++]
++
++
++def _llama_cpp(monkeypatch, execute):
++    streams = [[gguf._tool_call_sse(*call, f"c{n}"), gguf._done()] for n, call in enumerate(_CALLS)]
++    streams.append([gguf._sse({"content": "Answer."}), gguf._done()])
++    backend = gguf._make_backend(monkeypatch, streams, [])
++    backend._effective_context_length = 8192
++    monkeypatch.setattr(backend, "count_chat_tokens", lambda *_, **__: 100)
++    monkeypatch.setattr(tools, "execute_tool", execute)
++    messages = [{"role": "user", "content": "go"}]
++    gguf._run_tool_loop(backend, messages, _TOOLS, max_tool_iterations = 9)
++
++
++def _transformers(_monkeypatch, execute):
++    replies = [
++        f"<tool_call>{json.dumps({'name': n, 'arguments': a})}</tool_call>" for n, a in _CALLS
++    ]
++    replies.append("Answer.")
++    list(
++        native.run_safetensors_tool_loop(
++            single_turn = lambda *_, **__: iter([replies.pop(0)]),
++            messages = [{"role": "user", "content": "go"}],
++            tools = _TOOLS,
++            execute_tool = execute,
++            context_length = 8192,
++        )
++    )
++
++
++def _connected(monkeypatch, execute):
++    monkeypatch.setattr(loop.loop_mod, "execute_tool", execute)
++    monkeypatch.setattr(loop.loop_mod, "build_rag_autoinject", lambda *_, **__: None)
++    turns = [
++        loop._call_turn(f"c{n}", name = name, arguments = call) for n, (name, call) in enumerate(_CALLS)
++    ]
++    loop._forwarded([*turns, loop._ANSWER_TURN], catalog = _TOOLS, served_window = loop._serves(8192))
++
++
++@pytest.mark.parametrize("run", [_llama_cpp, _transformers, _connected])
++def test_only_an_edit_is_told_of_the_terminal_first(monkeypatch, run):
++    read_with = {}
++
++    def execute(
++        name,
++        _arguments,
++        result_reader = None,
++        **_,
++    ):
++        read_with[name] = result_reader
++        return "Error: nothing was written."
++
++    run(monkeypatch, execute)
++    assert read_with == {"edit_file": "terminal", "web_search": "python"}
++
++
++@pytest.mark.parametrize("tool", ["edit_file", "web_search", "python", "terminal", None])
++def test_only_a_refused_edit_names_the_terminal_first(tool):
++    first = "terminal" if tool == "edit_file" else "python"
++    both = {"python", "terminal", "edit_file"}
++    assert tools.result_reader_for(both, (), tool) == first
++    for reader in ("python", "terminal"):
++        assert tools.result_reader_for(both - {reader}, (), tool) != reader
++        assert tools.result_reader_for(both, {reader}, tool) != reader
++
++
+ def test_no_storage_for_shared_or_unreadable_results(monkeypatch, sandbox):
+     monkeypatch.setattr(tools, "_request_result_room", lambda *_: 768)
+     monkeypatch.setattr(tools, "_window_context_tokens", lambda: None)
