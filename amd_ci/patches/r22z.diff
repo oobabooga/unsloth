@@ -1,0 +1,1341 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index 549029a8363..93596a7f41b 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -4512,6 +4512,26 @@ def _rdna_shared(x: Any, linears: tuple) -> Optional[list]:
+     ]
+ 
+ 
++def _rdna_lora_sums(x: Any, linears: tuple, splits: list) -> Optional[list]:
++    """The layers' outputs with their adapters added inside the RDNA GEMMs (``diffusion_rdna_lora``), or None."""
++    if not all(rdna_native_rotated(sp[0]) for sp in splits):
++        return None
++    if any(
++        sp[1] and not hasattr(type(m).forward, "_unsloth_original")
++        for m, sp in zip(linears, splits)
++    ):
++        return None
++    from . import diffusion_lora_addmm, diffusion_rdna_lora
++
++    actives = []
++    for m, sp in zip(linears, splits):
++        active = diffusion_lora_addmm._active(m, x) if sp[1] else []
++        if active is None:
++            return None
++        actives.append(active)
++    return diffusion_rdna_lora.sums(x, tuple(sp[0] for sp in splits), linears, actives)
++
++
+ class _MergedWeight:
+     """Merged rows as a weight for the CUTLASS race; other attributes come from the first part."""
+ 
+@@ -4622,6 +4642,9 @@ def shared_rotq_linears(
+     if any(sp is None for sp in splits):
+         return None
+     if any(sp[0] is not m for sp, m in zip(splits, linears)):
++        outs = _rdna_lora_sums(x, linears, splits)
++        if outs is not None:
++            return outs
+         outs = shared_rotq_linears(x, tuple(sp[0] for sp in splits), merged)
+         if outs is None:
+             return None
+diff --git a/studio/backend/core/inference/diffusion_lora_addmm.py b/studio/backend/core/inference/diffusion_lora_addmm.py
+index 1608b853c01..1c99181e5ad 100644
+--- a/studio/backend/core/inference/diffusion_lora_addmm.py
++++ b/studio/backend/core/inference/diffusion_lora_addmm.py
+@@ -6,9 +6,9 @@
+ PEFT's ``Linear.forward`` runs ``result + lora_B(lora_A(x)) * scaling``: the full-width B output, a scaled copy and
+ the sum are three [rows, out] passes per adapted layer. When the adapters stay unfolded (GGUF, a group-offloaded
+ pipe, the first render after a change) that is every step. Here the sum and the scale ride in the B GEMM's epilogue
+-(fp32, one rounding), out of place so a base output that something else holds is never written. L4, FLUX.2 klein 4B
+-at 1024 px, rank-32 adapter on 100 layers, s/step over no adapter: Q8_0 GGUF +20.9% -> +10.4%, bf16 resident
+-(group policy, unfolded) +23.6% -> +9.9%, bf16 streamed (low_vram) +70% -> +51%.
++(fp32, one rounding). L4, FLUX.2 klein 4B at 1024 px, rank-32 adapter on 100 layers, s/step over no adapter: Q8_0
++GGUF +20.9% -> +10.4%, bf16 resident (group policy, unfolded) +23.6% -> +9.9%, bf16 streamed (low_vram) +70% -> +51%.
++On Radeon the sum also runs in the base output's own memory where nothing else can read it (``_addmm``).
+ 
+ A stack, or a 0-d tensor scale (baked LoRAs pin theirs so a weight change keeps the compiled graphs), runs as one
+ adapter of the summed rank: scales applied in fp32 on the [rows, rank] intermediate, one ``addmm`` with ``B_cat``.
+@@ -23,6 +23,7 @@ from __future__ import annotations
+ import os
+ from typing import Any
+ from .diffusion_compiling import is_compiling as _thread_compiling
++from .rocm_bf16 import is_rocm_torch
+ 
+ LORA_ADDMM_ENV = "UNSLOTH_DIFFUSION_LORA_ADDMM"
+ _PATCHED = "_unsloth_lora_addmm"
+@@ -30,6 +31,31 @@ CALLS = [0, 0]  # [epilogue path, PEFT path], eager calls only
+ # Kill switch cached by eager calls; traced code reads it since os.environ graph-breaks dynamo on torch 2.4.
+ _ENABLED = [True]
+ 
++_ALLOCATING = ("GGUFLinear", "NativeWeightOnlyLinear")
++_OP: list = [None]  # the mutating op of compiled blocks, registered on ROCm builds only
++
++
++def _register_op() -> Any:
++    """``out += alpha * h @ up^T`` as an op that writes its first argument. Autograd-free callers only."""
++    try:
++        import torch
++
++        if hasattr(torch.ops.unsloth_studio, "lora_addmm_"):
++            return torch.ops.unsloth_studio.lora_addmm_
++
++        @torch.library.custom_op(
++            "unsloth_studio::lora_addmm_",
++            mutates_args = ("out",),
++            schema = "(Tensor(a!) out, Tensor h, Tensor up, float alpha) -> ()",
++        )
++        def op(out, h, up, alpha):
++            out.addmm_(h, up.t(), alpha = alpha)
++
++        op.register_fake(lambda out, h, up, alpha: None)
++        return torch.ops.unsloth_studio.lora_addmm_
++    except Exception:  # noqa: BLE001
++        return None
++
+ 
+ def _count(path: int) -> None:
+     # a traced write to a global is guarded on its value: every compiled call would recompile
+@@ -128,8 +154,51 @@ def _active(layer: Any, x: Any) -> Any:
+     return _plain_adapters(layer, x)
+ 
+ 
+-def _add(layer: Any, x: Any, result: Any, active: list) -> Any:
+-    """``result`` (the base layer's output) plus the ``active`` adapters."""
++def _owns_output(base: Any) -> bool:
++    """Whether ``base`` allocates every output it returns and nothing can have kept it: a Linear class whose forward we
++    know, with no hook and no forward of its own (either may hold, share or return a view of a buffer)."""
++    import torch
++
++    known = type(base) is torch.nn.Linear or type(base).__name__ in _ALLOCATING
++    return known and "forward" not in base.__dict__ and not _hooked(base)
++
++
++def _in_place(out: Any) -> bool:
++    """Radeon only: its addmm spends most of its time on the copy (gfx1151). An RTX 4080 Super gains nothing in compiled
++    layers and loses 8% in eager ones, so NVIDIA, CPU and MPS keep ``torch.addmm``."""
++    return _OP[0] is not None and out.device.type == "cuda"
++
++
++def _addmm(
++    out: Any,
++    h: Any,
++    up: Any,
++    own: bool,
++    alpha: float = 1,
++) -> Any:
++    """``out + alpha * h @ up^T`` with ``torch.addmm``'s bits. Out of place, addmm first copies ``out`` (its GEMM reads
++    and writes the result), so on Radeon the GEMM runs on ``out`` directly where nothing else can read it. Eager: only
++    with ``own``. Compiled: the copy is written down and Inductor drops it when it can prove that."""
++    import torch
++
++    compiling = _thread_compiling()
++    if not _in_place(out) or not (own or compiling):
++        return torch.addmm(out, h, up.t(), alpha = alpha)
++    if not compiling:
++        return out.addmm_(h, up.t(), alpha = alpha)
++    out = out.clone()
++    _OP[0](out, h, up, alpha)
++    return out
++
++
++def _add(
++    layer: Any,
++    x: Any,
++    result: Any,
++    active: list,
++    own: bool = False,
++) -> Any:
++    """``result`` (the base layer's output) plus the ``active`` adapters; ``own``: nothing else reads ``result``."""
+     import torch
+ 
+     if not active:
+@@ -153,7 +222,7 @@ def _add(layer: Any, x: Any, result: Any, active: list) -> Any:
+     first = active[0]
+     if len(active) == 1 and not isinstance(layer.scaling[first], torch.Tensor):
+         h = x2 @ layer.lora_A[first].weight.t()
+-        out = torch.addmm(out, h, layer.lora_B[first].weight.t(), alpha = float(layer.scaling[first]))
++        out = _addmm(out, h, layer.lora_B[first].weight, own, float(layer.scaling[first]))
+         return out.view(result.shape)
+     # a tensor scale is read at run time, so a weight change neither recompiles nor recaptures
+     if len(active) == 1:
+@@ -173,9 +242,9 @@ def _add(layer: Any, x: Any, result: Any, active: list) -> Any:
+     h = x2 @ a_cat.t()
+     if h.dtype == torch.float16:
+         # h * scale can pass fp16's 65504 where PEFT's scaled delta does not: fold the scale into B instead
+-        out = torch.addmm(out, h, (b_cat.float() * scale).to(h.dtype).t())
++        out = _addmm(out, h, (b_cat.float() * scale).to(h.dtype), own)
+     else:
+-        out = torch.addmm(out, (h.float() * scale).to(h.dtype), b_cat.t())
++        out = _addmm(out, (h.float() * scale).to(h.dtype), b_cat, own)
+     return out.view(result.shape)
+ 
+ 
+@@ -191,7 +260,15 @@ def _forward(original: Any) -> Any:
+         if active is None:
+             _count(1)
+             return original(self, x, *args, **kwargs)
+-        return _add(self, x, self.base_layer(x), active)
++        if active and not _hooked(self.base_layer):
++            from .diffusion_rdna_lora import sums
++
++            # Radeon's native int8 layers add them inside the GEMM
++            outs = sums(x, (self.base_layer,), (self,), [active])
++            if outs is not None:
++                _count(0)
++                return outs[0]
++        return _add(self, x, self.base_layer(x), active, _owns_output(self.base_layer))
+ 
+     setattr(forward, _PATCHED, True)
+     forward._unsloth_original = original
+@@ -204,12 +281,22 @@ def install() -> bool:
+         from peft.tuners.lora import layer as lora_layer
+     except Exception:  # noqa: BLE001 -- no PEFT, no adapters
+         return False
++    import torch
++
+     linear = getattr(lora_layer, "Linear", None)
+     original = getattr(linear, "forward", None) if linear is not None else None
+     if original is None:
+         return False
+     enabled()  # refresh the flag traced forwards read
++    if _OP[0] is None and is_rocm_torch(torch):
++        _OP[0] = _register_op()
+     if getattr(original, _PATCHED, False):
+         return True
+     linear.forward = _forward(original)
+     return True
++
++
++def prepare() -> None:
++    """Per adapter load, before anything compiles: the cards whose int8 GEMM adds adapters itself."""
++    from .diffusion_rdna_lora import prepare_cards
++    prepare_cards()
+diff --git a/studio/backend/core/inference/diffusion_lora_files.py b/studio/backend/core/inference/diffusion_lora_files.py
+index fc4b4f26249..ae35f393aed 100644
+--- a/studio/backend/core/inference/diffusion_lora_files.py
++++ b/studio/backend/core/inference/diffusion_lora_files.py
+@@ -1353,8 +1353,10 @@ def _load_flux3(pipe: Any, path: str, name: str) -> None:
+ def load_adapter(pipe: Any, path: str, name: str, family: Optional[str]) -> None:
+     """One file under ``name``: plain LoRA via ``pipe.load_lora_weights``, LoKR modules as ``KronLinear`` slots."""
+     from .diffusion_lora_addmm import install as _install_lora_addmm
++    from .diffusion_lora_addmm import prepare as _prepare_lora_sum
+ 
+     _install_lora_addmm()  # unfolded adapters add their delta in the B GEMM's epilogue
++    _prepare_lora_sum()
+     _remember_requires_grad(pipe)
+     if family not in NORMALIZED_FAMILIES:
+         check_alphas(path, name)  # the normalised families fold alpha themselves
+diff --git a/studio/backend/core/inference/diffusion_rdna_lora.py b/studio/backend/core/inference/diffusion_rdna_lora.py
+new file mode 100644
+index 00000000000..0c46fe8962d
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_rdna_lora.py
+@@ -0,0 +1,577 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LoRA sum inside the RDNA W8A8 GEMM (``diffusion_native_w8a8_rdna``) for native int8 layers whose adapters stay
++unfolded: ``base(x) + (x @ A^T * scale) @ B^T`` with no pass of its own over the [rows, out] output.
++
++Two kernels. ``down`` gives ``x @ A^T * scale`` for every adapter of every layer that reads ``x`` (Q / K / V, or a
++parallel block's feed forward too) in one read of ``x``; ``mm_lora`` is ``w8a8_mm`` whose epilogue adds ``h @ B^T`` in
++fp32 before its one rounding to the output dtype. Scales are read at run time, so a strength change compiles nothing.
++
++Only what ``diffusion_lora_addmm`` takes (plain adapters in the activation's dtype), bf16, and only on a card whose
++check (``prepare``) passed; everything else keeps the addmm. UNSLOTH_NATIVE_INT8_RDNA_LORA=0 disables."""
++
++from __future__ import annotations
++
++import os
++import threading
++import types
++from functools import lru_cache
++from typing import Any, Optional
++
++from . import diffusion_native_w8a8_rdna as rdna
++from .diffusion_compiling import is_compiling as _thread_compiling
++from .triton_closure_globals import publishes_closure_globals
++
++RDNA_LORA_ENV = "UNSLOTH_NATIVE_INT8_RDNA_LORA"
++_NS = "unsloth_studio"
++_DOWN_OP = "native_rdna_lora_down"
++_MM_OP = "native_rdna_w8a8_mm_lora"
++# down: (BLOCK_M, BLOCK_K, warps, stages); its BLOCK_R is the summed rank's next power of two in [16, 128].
++_DOWN = (64, 128, 4, 2)
++_BLOCK_R = 32  # rank step of the epilogue's product
++# mm_lora from 1024 rows: the fastest or within 0.3 ms of it in a sweep of 12 tiles at 12 layer sizes of FLUX.3 / FLUX.2
++# klein, Z-Image, Qwen-Image-2.1 and Krea-2 (4176 rows, rank 32; Triton 3.6 Linux, 3.8 Windows), ranks 8 to 128 too.
++_TILE = (64, 128, 128, 8, 4, 2)
++_TILE_ARCHS = frozenset({"gfx1151"})
++_LOCK = threading.Lock()
++# "on": card index -> whether its check passed; compiled graphs read it, eager code writes it. "calls": GEMMs that added
++# an adapter (every launch, compiled or not).
++_STATE: dict = {"on": {}, "why": {}, "broken": None, "down": None, "mm": None, "calls": [0]}
++
++
++def disabled() -> bool:
++    return (os.environ.get(RDNA_LORA_ENV) or "").strip().lower() in ("0", "off", "false", "no")
++
++
++@lru_cache(maxsize = 1)
++@publishes_closure_globals
++def _kernels() -> Optional[types.SimpleNamespace]:
++    try:
++        import triton
++        import triton.language as tl
++    except Exception:  # noqa: BLE001 - no Triton means the addmm
++        return None
++
++    @triton.jit(do_not_specialize = ["M", "R"])
++    def lora_down(
++        x_ptr,
++        a_ptr,
++        s_ptr,
++        h_ptr,
++        M,
++        R,
++        K,
++        EVEN_K: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_R: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++    ):
++        pid = tl.program_id(0)
++        num_pid_r = tl.cdiv(R, BLOCK_R)
++        offs_m = (pid // num_pid_r).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_r = (pid % num_pid_r) * BLOCK_R + tl.arange(0, BLOCK_R)
++        rm = tl.where(offs_m < M, offs_m, 0)
++        rr = tl.where(offs_r < R, offs_r, 0)
++        offs_k = tl.arange(0, BLOCK_K)
++        x_ptrs = x_ptr + rm[:, None] * K + offs_k[None, :]
++        a_ptrs = a_ptr + rr[None, :] * K + offs_k[:, None]
++        acc = tl.zeros((BLOCK_M, BLOCK_R), dtype = tl.float32)
++        for k in range(0, tl.cdiv(K, BLOCK_K)):
++            if EVEN_K:
++                x = tl.load(x_ptrs)
++                a = tl.load(a_ptrs)
++            else:
++                kmask = offs_k < K - k * BLOCK_K
++                x = tl.load(x_ptrs, mask = kmask[None, :], other = 0.0)
++                a = tl.load(a_ptrs, mask = kmask[:, None], other = 0.0)
++            acc = tl.dot(x, a, acc, out_dtype = tl.float32)
++            x_ptrs += BLOCK_K
++            a_ptrs += BLOCK_K
++        acc = acc * tl.load(s_ptr + rr)[None, :]
++        tl.store(
++            h_ptr + offs_m[:, None] * R + offs_r[None, :],
++            acc.to(h_ptr.dtype.element_ty),
++            mask = (offs_m[:, None] < M) & (offs_r[None, :] < R),
++        )
++
++    @triton.jit(do_not_specialize = ["M", "R", "HS"])
++    def mm_lora(
++        a_ptr,
++        w_ptr,
++        xs_ptr,
++        ws_ptr,
++        b_ptr,
++        h_ptr,
++        up_ptr,
++        c_ptr,
++        M,
++        N,
++        K,
++        R,
++        HS,  # row stride of h: a slice of the block's ``down`` output
++        HAS_BIAS: tl.constexpr,
++        EVEN_K: tl.constexpr,
++        ZERO_TAIL: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++        BLOCK_R: tl.constexpr,
++        GROUP_M: tl.constexpr,
++    ):
++        # ``w8a8_mm`` line for line up to the epilogue
++        pid = tl.program_id(0)
++        num_pid_m = tl.cdiv(M, BLOCK_M)
++        num_pid_n = tl.cdiv(N, BLOCK_N)
++        num_pid_in_group = GROUP_M * num_pid_n
++        first_pid_m = (pid // num_pid_in_group) * GROUP_M
++        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
++        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
++        pid_n = (pid % num_pid_in_group) // group_size_m
++        offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
++        if ZERO_TAIL:
++            rm = tl.where(offs_m < M, offs_m, 0)
++            rn = tl.where(offs_n < N, offs_n, 0)
++        else:
++            rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)
++            rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)
++        offs_k = tl.arange(0, BLOCK_K)
++        a_ptrs = a_ptr + rm[:, None] * K + offs_k[None, :]
++        w_ptrs = w_ptr + rn[None, :] * K + offs_k[:, None]
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.int32)
++        for k in range(0, tl.cdiv(K, BLOCK_K)):
++            if EVEN_K:
++                a = tl.load(a_ptrs)
++                w = tl.load(w_ptrs)
++            else:
++                kmask = offs_k < K - k * BLOCK_K
++                a = tl.load(a_ptrs, mask = kmask[None, :], other = 0)
++                w = tl.load(w_ptrs, mask = kmask[:, None], other = 0)
++            acc = tl.dot(a, w, acc, out_dtype = tl.int32)
++            a_ptrs += BLOCK_K
++            w_ptrs += BLOCK_K
++        y = acc.to(tl.float32) * tl.load(xs_ptr + rm)[:, None]
++        y = y * tl.load(ws_ptr + rn)[None, :]
++        if HAS_BIAS:
++            y = y + tl.load(b_ptr + rn).to(tl.float32)[None, :]
++        offs_r = tl.arange(0, BLOCK_R)
++        h_ptrs = h_ptr + rm[:, None] * HS + offs_r[None, :]
++        up_ptrs = up_ptr + rn[None, :] * R + offs_r[:, None]
++        delta = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
++        for r in range(0, tl.cdiv(R, BLOCK_R)):
++            rmask = offs_r < R - r * BLOCK_R
++            h = tl.load(h_ptrs, mask = rmask[None, :], other = 0.0)
++            up = tl.load(up_ptrs, mask = rmask[:, None], other = 0.0)
++            delta = tl.dot(h, up, delta, out_dtype = tl.float32)
++            h_ptrs += BLOCK_R
++            up_ptrs += BLOCK_R
++        y = y + delta
++        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++        tl.store(
++            c_ptr + offs_m[:, None] * N + offs_n[None, :], y.to(c_ptr.dtype.element_ty), mask = mask
++        )
++
++    return types.SimpleNamespace(lora_down = lora_down, mm_lora = mm_lora, triton = triton)
++
++
++def _rank_block(rank: int) -> int:
++    """Columns per ``down`` program: the summed rank's next power of two in [16, 128]."""
++    return min(128, max(16, 1 << (max(int(rank), 1) - 1).bit_length()))
++
++
++def _launch_down(x2, a, s, h, m, r, k) -> None:
++    import torch
++
++    kern = _kernels()
++    cdiv = kern.triton.cdiv
++    bm, bk, warps, stages = _DOWN
++    br = _rank_block(r)
++    with torch.cuda.device(x2.device):
++        rdna._run(
++            kern.lora_down,
++            (cdiv(m, bm) * cdiv(r, br),),
++            x2,
++            a,
++            s,
++            h,
++            m,
++            r,
++            k,
++            EVEN_K = k % bk == 0,
++            BLOCK_M = bm,
++            BLOCK_R = br,
++            BLOCK_K = bk,
++            num_warps = warps,
++            num_stages = stages,
++        )
++
++
++def _launch_mm(tile, xq, xs, wq, ws, bias, h, up, out) -> None:
++    import torch
++
++    kern = _kernels()
++    cdiv = kern.triton.cdiv
++    bm, bn, bk, gm, warps, stages = tile
++    (m, k), n = xq.shape, wq.shape[0]
++    with torch.cuda.device(xq.device):
++        rdna._run(
++            kern.mm_lora,
++            (cdiv(m, bm) * cdiv(n, bn),),
++            xq,
++            wq,
++            xs,
++            ws,
++            bias if bias is not None else ws,
++            h,
++            up,
++            out,
++            m,
++            n,
++            k,
++            up.shape[1],
++            h.stride(0),
++            HAS_BIAS = bias is not None,
++            EVEN_K = k % bk == 0,
++            ZERO_TAIL = rdna.zero_tail(tile),
++            BLOCK_M = bm,
++            BLOCK_N = bn,
++            BLOCK_K = bk,
++            BLOCK_R = _BLOCK_R,
++            GROUP_M = gm,
++            num_warps = warps,
++            num_stages = stages,
++            enable_fp_fusion = False,
++        )
++
++
++def _tile(rows: int, k: int, device: Any) -> tuple:
++    """Not the plain GEMM's tile everywhere: with the adapter in its epilogue its 128-row, 8-warp tile (K > 4096)
++    loses 1.0 to 4.2 ms per layer on Linux, more than main's own sum, and 0.2 to 1.0 ms on Windows."""
++    arch = rdna._card_arch(device)
++    if arch in _TILE_ARCHS and rows >= 1024:
++        return _TILE
++    return rdna._mm_cfg(rows, k, arch)
++
++
++def reference_down(x2: Any, a: Any, s: Any) -> Any:
++    return ((x2 @ a.t()).float() * s).to(x2.dtype)
++
++
++def reference_mm(xq, xs, wq, ws, bias, h, up, out_dtype) -> Any:
++    """``w8a8_mm`` plus ``h @ up^T`` as today's addmm gives it."""
++    import torch
++
++    out = rdna.reference_mm(xq, xs, wq, ws, bias, out_dtype)
++    return torch.addmm(out, h.to(out_dtype), up.t())
++
++
++def _guarded(what: str, run: Any) -> bool:
++    """Whether the launch went through; the first failure turns the kernels off for the process (OOM is raised)."""
++    import torch
++
++    if _STATE["broken"]:
++        return False
++    try:
++        run()
++        return True
++    except torch.cuda.OutOfMemoryError:
++        raise
++    except Exception as exc:  # noqa: BLE001
++        rdna._raise_if_oom(exc)
++        _STATE["broken"] = f"{what}: {type(exc).__name__}: {str(exc)[:200]}"
++        _log().warning("diffusion.rdna_lora: %s; adapters go back to the addmm", _STATE["broken"])
++        return False
++
++
++def _down(x: Any, downs: list, scales: list) -> Any:
++    """[rows, summed rank] = ``x @ A^T * scale``, the adapters' columns side by side."""
++    import torch
++
++    k = x.shape[-1]
++    x2 = x.reshape(-1, k).contiguous()
++    a = downs[0].contiguous() if len(downs) == 1 else torch.cat(list(downs))
++    s = torch.cat([t.reshape(1).float().expand(d.shape[0]) for t, d in zip(scales, downs)])
++    h = torch.empty((x2.shape[0], a.shape[0]), device = x.device, dtype = x.dtype)
++    if x2.shape[0] and not _guarded(
++        "down", lambda: _launch_down(x2, a, s, h, x2.shape[0], a.shape[0], k)
++    ):
++        return reference_down(x2, a, s)
++    return h
++
++
++def _mm(xq, xs, wq, ws, bias, h, at, ups, out_dtype) -> Any:
++    import torch
++
++    up = (ups[0] if len(ups) == 1 else torch.cat(list(ups), dim = 1)).contiguous()
++    xq, xs, wq, ws = xq.contiguous(), xs.contiguous(), wq.contiguous(), ws.contiguous()
++    bias = bias.contiguous() if bias is not None else None
++    if xq.shape[1] != wq.shape[1] or up.shape[0] != wq.shape[0]:
++        raise ValueError(f"int8 GEMM with an adapter: {xq.shape}, {wq.shape}, {up.shape}")
++    h = h[:, at : at + up.shape[1]]
++    out = torch.empty((xq.shape[0], wq.shape[0]), device = xq.device, dtype = out_dtype)
++    if xq.shape[0] == 0:
++        return out
++
++    def run():
++        _launch_mm(_tile(*xq.shape, xq.device), xq, xs, wq, ws, bias, h, up, out)
++
++    if _guarded("GEMM", run):
++        _STATE["calls"][0] += 1
++        return out
++    out = rdna._mm_launch(xq, xs, wq, ws, bias, out_dtype)
++    return out.addmm_(h, up.t())
++
++
++@lru_cache(maxsize = 1)
++def _ops() -> Optional[types.SimpleNamespace]:
++    """Opaque custom ops, as the plain GEMM's: a compiled block keeps them whole."""
++    try:
++        import torch
++        custom_op = torch.library.custom_op
++    except Exception:  # noqa: BLE001
++        return None
++    ns = getattr(torch.ops, _NS, None)
++    if ns is not None and hasattr(ns, _DOWN_OP) and hasattr(ns, _MM_OP):
++        return types.SimpleNamespace(down = getattr(ns, _DOWN_OP), mm = getattr(ns, _MM_OP))
++    try:
++
++        @custom_op(
++            f"{_NS}::{_DOWN_OP}",
++            mutates_args = (),
++            schema = "(Tensor x, Tensor[] downs, Tensor[] scales) -> Tensor",
++        )
++        def down(x, downs, scales):
++            return _down(x, downs, scales).view(*x.shape[:-1], -1)
++
++        @down.register_fake
++        def _(x, downs, scales):
++            return x.new_empty((*x.shape[:-1], sum(d.shape[0] for d in downs)))
++
++        @custom_op(
++            f"{_NS}::{_MM_OP}",
++            mutates_args = (),
++            schema = "(Tensor xq, Tensor xs, Tensor wq, Tensor ws, Tensor? bias, Tensor h, int at, Tensor[] ups, "
++            "ScalarType out_dtype) -> Tensor",
++        )
++        def mm(xq, xs, wq, ws, bias, h, at, ups, out_dtype):
++            rows = xq.reshape(-1, xq.shape[-1])
++            h2 = h.reshape(-1, h.shape[-1])
++            out = _mm(rows, xs.reshape(-1, 1), wq, ws, bias, h2, at, ups, out_dtype)
++            return out.view(*xq.shape[:-1], wq.shape[0])
++
++        @mm.register_fake
++        def _(xq, xs, wq, ws, bias, h, at, ups, out_dtype):
++            return xq.new_empty((*xq.shape[:-1], wq.shape[0]), dtype = out_dtype)
++    except Exception:  # noqa: BLE001
++        return None
++    return types.SimpleNamespace(
++        down = getattr(getattr(torch.ops, _NS), _DOWN_OP), mm = getattr(getattr(torch.ops, _NS), _MM_OP)
++    )
++
++
++# (K, rows, adapter ranks): one per GEMM tile, and a block's four layers on one input
++_CASES = ((3072, 1040, (32,)), (9216, 1040, (32,)), (3072, 64, (32, 32, 32, 32)))
++_CASE_N = 48
++
++
++def _case(k: int, rows: int, ranks: tuple, device: Any) -> tuple:
++    import torch
++
++    gen = torch.Generator().manual_seed(k + rows)
++    rnd = lambda *s: torch.randn(*s, generator = gen)  # noqa: E731
++    x = (rnd(rows, k) * 3).to(torch.bfloat16).to(device)
++    wq = torch.randint(-127, 128, (_CASE_N, k), generator = gen, dtype = torch.int8).to(device)
++    ws = (torch.rand(_CASE_N, generator = gen) * 1e-3 + 1e-4).to(device)
++    downs = [(rnd(r, k) * 0.05).to(torch.bfloat16).to(device) for r in ranks]
++    ups = [(rnd(_CASE_N, r) * 0.5).to(torch.bfloat16).to(device) for r in ranks]
++    scales = [torch.tensor(0.5 + 0.25 * i, device = device) for i in range(len(ranks))]
++    return x, wq, ws, downs, ups, scales
++
++
++def _build(device: Any) -> None:
++    """Triton builds of ``_check``'s kernels, on threads (Triton compiles outside the GIL)."""
++    from concurrent.futures import ThreadPoolExecutor
++
++    import torch
++
++    def one(job: tuple) -> None:
++        kind, k, rows, ranks = job
++        rdna._WARM.on = True
++        try:
++            empty = lambda *s, dt = torch.bfloat16: torch.empty(s, device = device, dtype = dt)  # noqa: E731
++            r = sum(ranks) if kind == "down" else ranks[0]
++            h = empty(1, sum(ranks))
++            if kind == "down":
++                s = empty(r, dt = torch.float32)
++                _launch_down(empty(1, k), empty(r, k), s, h, rows, r, k)
++                return
++            tile = _tile(rows, k, device)
++            xs, ws = empty(1, 1, dt = torch.float32), empty(_CASE_N, dt = torch.float32)
++            xq, wq = empty(1, k, dt = torch.int8), empty(_CASE_N, k, dt = torch.int8)
++            _launch_mm(tile, xq, xs, wq, ws, None, h, empty(_CASE_N, r), empty(1, _CASE_N))
++        except Exception:  # noqa: BLE001 - the check builds it again and judges the failure
++            pass
++        finally:
++            rdna._WARM.on = False
++
++    jobs = [(kind, *case) for case in _CASES for kind in ("mm", "down")]
++    workers = min(rdna.parallel_build_workers(), len(jobs))
++    if workers > 1:
++        with ThreadPoolExecutor(workers, thread_name_prefix = "unsloth-rdna-build") as pool:
++            list(pool.map(one, jobs))
++
++
++def _far(got: Any, want: Any) -> bool:
++    """Whether ``got`` is further from the fp32 ``want`` than bf16 roundings put it. Judged against the whole output: an
++    element near zero is a difference of large terms, so its own relative error says nothing."""
++    d = got.float() - want
++    norm, top = d.norm() / want.norm(), d.abs().max() / want.abs().max()
++    return not (float(norm) < 5e-3 and float(top) < 1e-2)  # NaN is far
++
++
++def _check(device: Any) -> Optional[str]:
++    """None when the kernels give the exact sum on ``device`` within bf16's roundings, else why not."""
++    import torch
++
++    ops = _ops()
++    for k, rows, ranks in _CASES:
++        x, wq, ws, downs, ups, scales = _case(k, rows, ranks, device)
++        xq, xs = rdna.reference_rotq(x, 256)
++        h = ops.down(x, downs, scales)
++        a, s = torch.cat(downs).float(), torch.stack(scales).repeat_interleave(ranks[0])
++        want = (x.float() @ a.t()) * s
++        if _far(h, want):
++            return f"x @ A differs (K {k}, {rows} rows)"
++        for i, up in enumerate(ups):
++            got = ops.mm(xq, xs, wq, ws, None, h, i * ranks[0], [up], x.dtype)
++            cols = want[:, i * ranks[0] : (i + 1) * ranks[0]]
++            ref = rdna.reference_mm(xq, xs, wq, ws, None, torch.float32) + cols @ up.float().t()
++            if _far(got, ref):
++                return f"sum differs (K {k}, {rows} rows)"
++        if _STATE["broken"]:
++            why, _STATE["broken"] = _STATE["broken"], None
++            return why
++    return None
++
++
++def _log() -> Any:
++    try:
++        from loggers import get_logger
++        return get_logger(__name__)
++    except Exception:  # noqa: BLE001
++        import logging
++        return logging.getLogger(__name__)
++
++
++def prepare(index: int) -> bool:
++    """Whether adapters are summed inside the GEMM on card ``index``: built and checked once per process."""
++    index = int(index)
++    if index in _STATE["on"]:
++        return _STATE["on"][index]
++    if not rdna.enabled_for(index):
++        return False
++    with _LOCK:
++        if index in _STATE["on"]:
++            return _STATE["on"][index]
++        import time
++
++        import torch
++
++        from .diffusion_rdna_int8_tile_race import suspended
++
++        t0 = time.perf_counter()
++        device = torch.device("cuda", index)
++        try:
++            if disabled():
++                why = f"{RDNA_LORA_ENV}=0"
++            elif _kernels() is None or _ops() is None:
++                why = "no Triton or no custom ops"
++            else:
++                with torch.no_grad(), suspended():
++                    _build(device)
++                    why = _check(device)
++        except Exception as exc:  # noqa: BLE001
++            if rdna._probe_oom(torch, exc):
++                return False  # a full card is transient: the next load checks again
++            why = f"{type(exc).__name__}: {str(exc)[:200]}"
++        if why is None:
++            _STATE["down"], _STATE["mm"] = _ops().down, _ops().mm
++        _STATE["why"][index] = why
++        _STATE["on"][index] = why is None
++    _log().info(
++        "diffusion.rdna_lora: cuda:%d %s (%.1f s)",
++        index,
++        "adds adapters inside the int8 GEMM" if why is None else f"keeps the addmm: {why}",
++        time.perf_counter() - t0,
++    )
++    return why is None
++
++
++def prepare_cards() -> None:
++    """Every card that already runs the RDNA GEMM; an adapter load calls it, before anything compiles."""
++    for index, on in list(rdna._STATE["on"].items()):
++        if on and index is not None:
++            prepare(index)
++
++
++def _takes(x: Any, base: Any) -> bool:
++    """Traced: plain attribute and dict reads only."""
++    return (
++        type(base).__name__ == "NativeWeightOnlyLinear"
++        and bool(getattr(base, "act_int8", False))
++        and x.dtype.is_floating_point
++        and bool(base._rdna_on(x))
++        and base.weight_q.device == x.device
++    )
++
++
++def _on(x: Any) -> bool:
++    import torch
++
++    if x.dtype != torch.bfloat16 or _STATE["broken"]:
++        return False
++    index = x.device.index
++    if not _thread_compiling() and index is not None and index not in _STATE["on"]:
++        prepare(index)
++    return bool(_STATE["on"].get(index, False))
++
++
++def sums(x: Any, bases: tuple, wrappers: tuple, actives: list) -> Optional[list]:
++    """What each wrapper gives for ``x``: its int8 ``base``'s GEMM with its active adapters added in the epilogue, all
++    on one rotation + act quant and one ``down``. None: not these layers, or not on this card."""
++    import torch
++
++    from .diffusion_int8_gemm import _hooked
++
++    b0 = bases[0]
++    if not all(
++        _takes(x, b)
++        and not _hooked(b)
++        and b.rot_group == b0.rot_group
++        and b.in_features == b0.in_features
++        for b in bases
++    ):
++        return None
++    if not _on(x) or not any(actives):
++        return None
++    downs, scales = [], []
++    for w, names in zip(wrappers, actives):
++        for name in names:
++            s = w.scaling[name]
++            downs.append(w.lora_A[name].weight)
++            scales.append(
++                s if isinstance(s, torch.Tensor) else torch.full((), float(s), device = x.device)
++            )
++    xq, xs = rdna.rotq(x, b0.rot_group)
++    h = _STATE["down"](x, downs, scales)
++    outs, at = [], 0
++    for b, w, names in zip(bases, wrappers, actives):
++        ws = b.weight_scale.view(torch.float32)
++        if not names:
++            outs.append(rdna.w8a8_mm(xq, xs, b.weight_q, ws, b.bias, x.dtype))
++            continue
++        ups = [w.lora_B[name].weight for name in names]
++        outs.append(_STATE["mm"](xq, xs, b.weight_q, ws, b.bias, h, at, ups, x.dtype))
++        at += sum(u.shape[1] for u in ups)
++    return outs
+diff --git a/studio/backend/tests/test_diffusion_lora_addmm.py b/studio/backend/tests/test_diffusion_lora_addmm.py
+index e56184e3516..39af0c7c1d2 100644
+--- a/studio/backend/tests/test_diffusion_lora_addmm.py
++++ b/studio/backend/tests/test_diffusion_lora_addmm.py
+@@ -5,6 +5,9 @@
+ 
+ from __future__ import annotations
+ 
++import os
++import types
++
+ import pytest
+ 
+ torch = pytest.importorskip("torch")
+@@ -53,6 +56,7 @@ def _installed(monkeypatch):
+     from peft.tuners.lora import layer as lora_layer
+ 
+     monkeypatch.delenv(la.LORA_ADDMM_ENV, raising = False)
++    torch._dynamo.reset()  # past the recompile limit a compiled test silently runs eager
+     # install() patches the PEFT class for the process; undo it so later files in this worker get PEFT's forward.
+     monkeypatch.setattr(lora_layer.Linear, "forward", lora_layer.Linear.forward)
+     assert la.install()
+@@ -354,3 +358,144 @@ def test_meta_tensors_run_peft_not_an_autocast_error():
+     with torch.no_grad():
+         y = m(x)
+     assert y.shape == (2, 96) and y.device.type == "meta"
++
++
++# Inductor's CPU code needs a C++ compiler, which Windows runners lack; the functionalised graph runs either way
++_BACKEND = "aot_eager" if os.name == "nt" else "inductor"
++
++
++def _radeon(monkeypatch):
++    """The in-place sum as on Radeon, on this machine's CPU."""
++    monkeypatch.setattr(la, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.setattr(la, "_OP", [None])
++    assert la.install() and la._OP[0] is not None
++    assert not la._in_place(torch.zeros(1))  # CPU layers of a ROCm build keep addmm
++    monkeypatch.setattr(la, "_in_place", lambda out: True)
++
++
++def _keeps(base, kind):
++    """Make ``base`` hand out a tensor something else still reads; what it reads."""
++    kept = []
++    if kind == "hook":
++        base.register_forward_hook(lambda _m, _a, out: kept.append(out))
++    elif kind == "own forward":  # a shared buffer, returned as a view
++        buf = base(torch.randn(6, 64)).detach()
++        kept.append(buf)
++        base.forward = lambda x: buf[: x.shape[0]]
++    else:
++
++        class Cached(type(base)):
++            def forward(self, x):
++                if not kept:
++                    kept.append(super().forward(x))
++                return kept[0]
++
++        base.__class__ = Cached
++    return kept
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("adapters", [("a",), ("a", "b")])
++@pytest.mark.parametrize("pinned", [False, True])
++@pytest.mark.parametrize("compiled", [False, True])
++def test_the_sum_runs_in_the_base_outputs_memory_with_the_same_bits(
++    monkeypatch, dtype, adapters, pinned, compiled
++):
++    m = _model(dtype = dtype, adapters = adapters)
++    if pinned:
++        _pin(m)
++    x = torch.randn(6, 64, dtype = dtype)
++    with torch.no_grad():
++        want = m(x)
++    _radeon(monkeypatch)
++    if compiled:
++        writes = []
++        real = torch.Tensor.addmm_
++        spy = lambda out, *a, **k: writes.append(out.data_ptr()) or real(out, *a, **k)  # noqa: E731
++        run = torch.compile(m, backend = _BACKEND)
++        with torch.no_grad():
++            run(x)
++            monkeypatch.setattr(torch.Tensor, "addmm_", spy)
++            got = run(x)
++        assert writes == [got.data_ptr()]
++    else:
++        out = []
++        linear = torch.nn.functional.linear
++        monkeypatch.setattr(
++            torch.nn.functional, "linear", lambda *a, **k: out.append(linear(*a, **k)) or out[-1]
++        )
++        with torch.no_grad():
++            got = m(x)
++        assert got.data_ptr() == out[0].data_ptr()
++    assert torch.equal(got, want)
++
++
++@pytest.mark.parametrize("kind", ["hook", "own forward", "subclass"])
++def test_a_base_output_with_another_reader_is_not_written(monkeypatch, kind):
++    _radeon(monkeypatch)
++    m = _model()
++    x = torch.randn(6, 64)
++    want_kept = _keeps(m[0].base_layer, kind)
++    with torch.no_grad():
++        first = m(x)
++        before = want_kept[0].clone()
++        assert torch.equal(m(x), first)
++    assert torch.equal(want_kept[0], before) and not torch.equal(before[:6], first)
++
++
++def test_a_compiled_sum_copies_a_base_output_that_is_read_again_or_is_a_view(monkeypatch):
++    _radeon(monkeypatch)
++
++    class Reads(torch.nn.Module):
++        def __init__(self, view):
++            super().__init__()
++            self.m, self.view = _model(), view
++            self.register_buffer("buf", torch.randn(6, 96))
++
++        def forward(self, x):
++            layer = self.m[0]
++            base = self.buf[: x.shape[0]] if self.view else layer.base_layer(x)
++            return la.add_adapters(layer, x, base), base * 2
++
++    for view in (False, True):
++        mod, x = Reads(view), torch.randn(6, 64)
++        buf = mod.buf.clone()
++        with torch.no_grad():
++            want = mod(x)
++            got = torch.compile(mod, backend = _BACKEND)(x)
++        assert all(torch.allclose(a, b, atol = 1e-5) for a, b in zip(got, want))
++        assert torch.equal(mod.buf, buf)
++
++
++@pytest.mark.parametrize("rocm", [False, True])
++def test_only_a_radeon_card_adds_in_place(monkeypatch, rocm):
++    monkeypatch.setattr(la, "is_rocm_torch", lambda _torch: rocm)
++    monkeypatch.setattr(la, "_OP", [None])
++    assert la.install()
++    on = lambda device: la._in_place(types.SimpleNamespace(device = torch.device(device)))  # noqa: E731
++    assert [on(d) for d in ("cuda", "cpu", "mps")] == [rocm, False, False]
++
++
++@pytest.mark.parametrize("adapters", [("a",), ("a", "b")])
++@pytest.mark.parametrize("compiled", [False, True])
++def test_an_nvidia_or_cpu_layer_keeps_the_addmm(monkeypatch, adapters, compiled):
++    monkeypatch.setattr(la, "is_rocm_torch", lambda _torch: False)
++    monkeypatch.setattr(la, "_OP", [None])
++    assert la.install()
++    m, x, nodes, sums = _model(adapters = adapters), torch.randn(6, 64), [], []
++
++    def graph(gm, _inputs):
++        nodes.extend(str(n.target) for n in gm.graph.nodes)
++        return gm
++
++    real = torch.addmm
++    monkeypatch.setattr(torch.Tensor, "addmm_", lambda *a, **k: pytest.fail("written in place"))
++    if not compiled:
++        monkeypatch.setattr(torch, "addmm", lambda *a, **k: sums.append(1) or real(*a, **k))
++    with torch.no_grad():
++        (torch.compile(m, backend = graph) if compiled else m)(x)
++    if compiled:
++        assert sum("addmm" in n for n in nodes) == 1, nodes
++        assert not any("clone" in n or "lora_addmm_" in n for n in nodes)
++    else:
++        assert sums == [1]
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+index f665f7f3581..1e740a1824d 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+@@ -354,7 +354,8 @@ def test_nvidia_dispatch_does_not_reach_the_race():
+         if "diffusion_rdna_int8_tile_race" in p.read_text(encoding = "utf-8")
+         and p.name != "diffusion_rdna_int8_tile_race.py"
+     )
+-    assert users == ["diffusion_native_w8a8_rdna.py"]
++    # the GEMM with an adapter only suspends it around its card check
++    assert users == ["diffusion_native_w8a8_rdna.py", "diffusion_rdna_lora.py"]
+ 
+ 
+ _INTERP = textwrap.dedent(
+diff --git a/studio/backend/tests/test_diffusion_rdna_lora.py b/studio/backend/tests/test_diffusion_rdna_lora.py
+new file mode 100644
+index 00000000000..bb064df9230
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_rdna_lora.py
+@@ -0,0 +1,343 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A LoRA on native int8 layers on Radeon: added inside the int8 GEMM (``diffusion_rdna_lora``), one read of the input
++for every layer that shares it, and today's addmm wherever that does not apply. CPU: the launches run as reference
++math; the kernels themselves run in Triton's interpreter."""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("peft")
++
++from core.inference import diffusion_int8_gemm as gemm  # noqa: E402
++from core.inference import diffusion_lora_addmm as addmm  # noqa: E402
++from core.inference import diffusion_native_quant as nq  # noqa: E402
++from core.inference import diffusion_native_w8a8_rdna as rdna  # noqa: E402
++from core.inference import diffusion_rdna_lora as rl  # noqa: E402
++
++BACKEND = Path(__file__).resolve().parents[1]
++K, NAMES = 512, ("to_q", "to_k", "to_v", "ff")
++
++
++@pytest.fixture()
++def card(monkeypatch):
++    """A card whose check passed; ``seen`` lists the launches."""
++    from peft.tuners.lora.layer import Linear
++
++    seen: list = []
++    real_addmm = torch.addmm
++
++    def down(x2, a, s, h, m, r, k):
++        seen.append(("down", r))
++        h.copy_((x2.float() @ a.float().t()) * s)
++
++    def mm(tile, xq, xs, wq, ws, bias, h, up, out):
++        seen.append(("mm", up.shape[1]))
++        out.copy_(
++            rdna.reference_mm(xq, xs, wq, ws, bias, torch.float32) + h.float() @ up.float().t()
++        )
++
++    monkeypatch.setattr(Linear, "forward", Linear.forward)  # undone after the test
++    assert addmm.install()
++    gemm.resolve_peft_forward()
++    monkeypatch.setattr(rl, "_launch_down", down)
++    monkeypatch.setattr(rl, "_launch_mm", mm)
++    monkeypatch.setattr(rl, "_tile", lambda *a: (64, 128, 128, 8, 4, 2))
++    ops = rl._ops()
++    state = {
++        "on": {None: True},
++        "why": {},
++        "broken": None,
++        "down": ops.down,
++        "mm": ops.mm,
++        "calls": [0],
++    }
++    monkeypatch.setattr(rl, "_STATE", state)
++    rstate = {"devices": {}, "on": {None: True}, "broken": None}
++    rstate.update(rotq = rdna.reference_rotq, mm = rdna.reference_mm)
++    monkeypatch.setattr(rdna, "_STATE", rstate)
++    monkeypatch.setattr(rdna, "prepare", lambda device = None: True)
++    monkeypatch.setattr(nq.native_linear_class(), "_rdna_on", lambda self, x: bool(self._rdna))
++    monkeypatch.setattr(
++        torch, "addmm", lambda *a, **k: seen.append(("addmm", 0)) or real_addmm(*a, **k)
++    )
++    yield seen
++    torch._dynamo.reset()
++
++
++class _Block(torch.nn.Module):
++    def __init__(self, bias, adapters, targets):
++        super().__init__()
++        from core.inference.diffusion_lora_files import _native_layers_as_linears
++        from peft import LoraConfig, inject_adapter_in_model
++
++        torch.manual_seed(0)
++        for i, name in enumerate(NAMES):
++            lin = torch.nn.Linear(K, 256 * (i + 1), bias = bias, dtype = torch.bfloat16)
++            layer = nq.native_linear_class()(lin, nq.NATIVE_INT8, act_int8 = True, rot_group = 256)
++            layer._rdna = True
++            setattr(self, name, layer)
++        for name, rank in adapters:
++            cfg = LoraConfig(
++                r = rank, lora_alpha = rank, target_modules = targets, init_lora_weights = False
++            )
++            with _native_layers_as_linears(self):
++                inject_adapter_in_model(cfg, self, adapter_name = name)
++        for m in self.wrappers():
++            m.set_adapter([name for name, _ in adapters])
++            for name, _ in adapters:
++                m.lora_A[name].to(torch.bfloat16)
++                m.lora_B[name].to(torch.bfloat16)
++                m.scaling[name] = torch.tensor(0.8)
++
++    def wrappers(self):
++        return [m for m in self.modules() if isinstance(m.__dict__.get("scaling"), dict)]
++
++    def forward(self, x):
++        layers = tuple(getattr(self, n) for n in NAMES)
++        return tuple(gemm.shared_rotq_linears(x, layers) or [m(x) for m in layers])
++
++
++def _block(
++    bias = False,
++    adapters = (("style", 4),),
++    targets = NAMES,
++):
++    return _Block(bias, adapters, list(targets)).eval().requires_grad_(False)
++
++
++def _x(rows = 20):
++    return torch.randn(1, rows, K, generator = torch.Generator().manual_seed(1)).to(torch.bfloat16)
++
++
++def _exact(block, x):
++    out = []
++    for m in (getattr(block, n) for n in NAMES):
++        base = getattr(m, "base_layer", m)
++        q, s = rdna.reference_rotq(x, base.rot_group)
++        ws = base.weight_scale.view(torch.float32)
++        y = rdna.reference_mm(q, s, base.weight_q, ws, base.bias, torch.float32)
++        for a in getattr(m, "active_adapters", ()) if m is not base else ():
++            y = (
++                y
++                + x.float()
++                @ m.lora_A[a].weight.float().t()
++                @ m.lora_B[a].weight.float().t()
++                * m.scaling[a]
++            )
++        out.append(y)
++    return out
++
++
++def _run(block, x):
++    with torch.no_grad():
++        return block(x)
++
++
++def _err(got, want):
++    return max(float((g.float() - w).norm() / w.norm()) for g, w in zip(got, want))
++
++
++@pytest.mark.parametrize("bias", [False, True])
++@pytest.mark.parametrize("adapters", [(("style", 4),), (("style", 4), ("detail", 20))])
++def test_layers_on_one_input_read_it_once_and_add_inside_the_gemm(
++    card, monkeypatch, bias, adapters
++):
++    block, x = _block(bias, adapters), _x()
++    rank = sum(r for _, r in adapters)
++    got = _run(block, x)
++    assert card == [("down", 4 * rank)] + [("mm", rank)] * 4
++    assert rl._STATE["calls"] == [4]
++    card.clear()
++    monkeypatch.setitem(rl._STATE, "on", {None: False})
++    old = _run(block, x)
++    assert card == [("addmm", 0)] * 4
++    want = _exact(block, x)
++    assert _err(got, want) <= _err(old, want) < 0.01
++
++
++def test_a_layer_alone_and_a_layer_without_an_adapter(card):
++    block, x = _block(targets = ("to_q", "to_v")), _x()
++    got = _run(block, x)
++    assert card == [("down", 8), ("mm", 4), ("mm", 4)]
++    assert _err(got, _exact(block, x)) < 0.01
++    card.clear()
++    with torch.no_grad():
++        alone = (block.to_q(x), block.to_k(x))
++    # not bit for bit: a CPU product may round by the width of the stacked A
++    assert _err(alone, [y.float() for y in got[:2]]) < 0.01
++    assert card == [("down", 4), ("mm", 4)]
++
++
++def test_strength_zero_runs_the_plain_gemm(card):
++    block, x = _block(), _x()
++    for m in block.wrappers():
++        m.__dict__["_disable_adapters"] = True
++    assert _err(_run(block, x), [y.float() for y in _run(_block(adapters = ()), x)]) == 0
++    assert card == []
++
++
++def test_a_strength_change_compiles_nothing(card):
++    block, x, graphs = _block(), _x(), []
++    target = torch.compile(block, backend = lambda gm, _x: graphs.append(gm) or gm, fullgraph = True)
++    first = _run(target, x)
++    assert all(map(torch.equal, first, _run(block, x)))
++    for m in block.wrappers():
++        m.scaling["style"].fill_(0.3)
++    card.clear()
++    got = _run(target, x)
++    assert len(graphs) == 1 and card == [("down", 16)] + [("mm", 4)] * 4
++    assert all(map(torch.equal, got, _run(block, x))) and not torch.equal(got[0], first[0])
++
++
++@pytest.mark.parametrize("fails", ["down", "mm"])
++def test_a_failed_launch_gives_the_sum_of_the_addmm(card, monkeypatch, fails):
++    def boom(*a, **k):
++        raise RuntimeError("no kernel")
++
++    block, x = _block(), _x()
++    monkeypatch.setattr(rl, "_launch_" + fails, boom)
++    monkeypatch.setattr(rdna, "_mm_launch", rdna.reference_mm)
++    for _ in range(2):  # the second call goes straight to the addmm
++        assert _err(_run(block, x), _exact(block, x)) < 0.01
++    assert "no kernel" in rl._STATE["broken"]
++
++
++@pytest.mark.parametrize("case", ["dropout", "fp32 adapter", "epilogue off", "hooked base"])
++def test_other_adapters_keep_their_own_path(card, monkeypatch, case):
++    block, x = _block(), _x()
++    if case == "dropout":
++        block.to_q.lora_dropout["style"] = torch.nn.Dropout(0.1).eval()
++    elif case == "fp32 adapter":
++        block.to_q.lora_A["style"].float()
++        block.to_q.lora_B["style"].float()
++    elif case == "epilogue off":
++        monkeypatch.setenv(addmm.LORA_ADDMM_ENV, "0")
++    else:
++        block.to_q.base_layer.register_forward_hook(lambda *_: None)
++    assert _err(_run(block, x), _exact(block, x)) < 0.01
++    assert ("down", 16) not in card
++
++
++def test_the_check_runs_once_per_card_and_a_kill_switch_keeps_the_addmm(monkeypatch):
++    checks = []
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setattr(rdna, "enabled_for", lambda index: index == 0)
++    monkeypatch.setattr(rl, "_kernels", lambda: object())
++    monkeypatch.setattr(rl, "_build", lambda device: None)
++    monkeypatch.setattr(rl, "_check", lambda device: checks.append(device))
++    monkeypatch.setitem(rdna._STATE, "on", {0: True, 1: False})
++    rl.prepare_cards()
++    rl.prepare_cards()
++    assert rl._STATE["on"] == {0: True} and len(checks) == 1
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setenv(rl.RDNA_LORA_ENV, "0")
++    assert rl.prepare(0) is False and len(checks) == 1
++    monkeypatch.delenv(rl.RDNA_LORA_ENV)
++    monkeypatch.setattr(rl, "_STATE", {**rl._STATE, "on": {}, "why": {}})
++    monkeypatch.setattr(rl, "_check", lambda device: "sum differs")
++    assert rl.prepare(0) is False and rl._STATE["why"] == {0: "sum differs"}
++
++
++@pytest.mark.parametrize(
++    "rank, block", [(1, 16), (16, 16), (17, 32), (96, 128), (128, 128), (300, 128)]
++)
++def test_rank_blocks_hold_the_summed_rank_or_step_through_it(rank, block):
++    assert rl._rank_block(rank) == block
++
++
++def test_the_measured_card_uses_one_tile_for_large_calls(monkeypatch):
++    """The plain GEMM's K > 4096 tile was slower with an adapter than main's separate sum on Linux."""
++    arch = ["gfx1151"]
++    monkeypatch.setattr(rdna, "_card_arch", lambda device: arch[0])
++    for k in (3072, 9216, 12288):
++        assert rl._tile(4176, k, None) == (64, 128, 128, 8, 4, 2)
++        assert rl._tile(80, k, None) == rdna._mm_cfg(80, k, "gfx1151")
++    arch[0] = "gfx1201"  # not measured with an adapter: its plain tiles
++    assert rl._tile(4176, 9216, None) == rdna._mm_cfg(4176, 9216, "gfx1201")
++
++
++@pytest.mark.parametrize("fault", [None, "scale", "adapter column", "one row", "nan"])
++def test_the_check_takes_bf16_roundings_and_refuses_a_wrong_kernel(card, monkeypatch, fault):
++    """The launches as bf16 math with one rounding each, as the kernels do it: a check that refuses those turns the
++    whole path off on every card."""
++    good_down, good_mm = rl._launch_down, rl._launch_mm
++
++    def down(x2, a, s, h, m, r, k):
++        good_down(x2, a, torch.ones_like(s) if fault == "scale" else s, h, m, r, k)
++
++    def mm(tile, xq, xs, wq, ws, bias, h, up, out):
++        up = up.roll(1, dims = 1) if fault == "adapter column" else up
++        good_mm(tile, xq, xs, wq, ws, bias, h, up, out)
++        if fault == "one row":
++            out[-1] = out[-2]
++        elif fault == "nan":
++            out[0, 0] = float("nan")
++
++    monkeypatch.setattr(rl, "_launch_down", down)
++    monkeypatch.setattr(rl, "_launch_mm", mm)
++    why = rl._check(torch.device("cpu"))
++    assert (why is None) == (fault is None), why
++
++
++_INTERP = textwrap.dedent(
++    """
++    import contextlib, os, sys
++    os.environ["TRITON_INTERPRET"] = "1"
++    sys.path.insert(0, sys.argv[1])
++    import torch
++    from core.inference import diffusion_native_w8a8_rdna as r
++    from core.inference import diffusion_rdna_lora as rl
++    torch.cuda.device = lambda d: contextlib.nullcontext()
++    torch.manual_seed(0)
++    HF = torch.float16  # the interpreter has no bf16
++    err = lambda got, want: float((got.double() - want).norm() / want.norm())
++    for k, m, ranks, bias in ((768, 70, (32,), False), (3072, 33, (8, 20, 4), True), (200, 20, (130, 16), False)):
++        x = (torch.randn(m, k) * 3).to(HF)
++        downs = [(torch.randn(q, k) * 0.05).to(HF) for q in ranks]
++        ups = [(torch.randn(48, q) * 0.5).to(HF) for q in ranks]
++        scales = [torch.tensor(0.5 + i) for i in range(len(ranks))]
++        h = rl._down(x, downs, scales)
++        want = torch.cat([x.double() @ d.double().t() * float(s) for d, s in zip(downs, scales)], 1)
++        assert err(h, want) < 4e-4, (k, m)
++        xq, xs = r.reference_rotq(x, 0)
++        wq = torch.randint(-127, 128, (48, k), dtype = torch.int8)
++        ws = torch.rand(48) * 1e-3 + 1e-4
++        b = torch.randn(48).to(HF) if bias else None
++        base = xq.double() @ wq.double().t() * xs.double() * ws.double() + (b.double() if bias else 0)
++        at = 0
++        for up, q in zip(ups, ranks):
++            got = rl._mm(xq, xs, wq, ws, b, h, at, [up], HF)
++            exact = base + want[:, at : at + q] @ up.double().t()
++            old = rl.reference_mm(xq, xs, wq, ws, b, h[:, at : at + q], up, HF)
++            assert err(got, exact) < 4e-4 and err(got, exact) <= err(old, exact) * 1.02, (k, m, q)
++            at += q
++        got = rl._mm(xq, xs, wq, ws, b, h, 0, ups, HF)
++        assert err(got, base + want @ torch.cat(ups, 1).double().t()) < 4e-4
++    assert not rl._STATE["broken"], rl._STATE["broken"]
++    print("INTERP_OK")
++    """
++)
++
++
++def test_kernels_in_the_interpreter_are_no_further_from_the_exact_sum(tmp_path):
++    pytest.importorskip("triton")
++    script = tmp_path / "interp.py"
++    script.write_text(_INTERP, encoding = "utf-8")
++    proc = subprocess.run(
++        [sys.executable, str(script), str(BACKEND)],
++        capture_output = True,
++        text = True,
++        timeout = 600,
++        env = dict(os.environ, CUDA_VISIBLE_DEVICES = ""),
++    )
++    assert "INTERP_OK" in proc.stdout, proc.stderr[-3000:]
