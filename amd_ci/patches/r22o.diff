@@ -1,0 +1,304 @@
+diff --git a/studio/backend/core/inference/video_minimax_h3_vae.py b/studio/backend/core/inference/video_minimax_h3_vae.py
+index afd49eec583..fe366eccb3d 100644
+--- a/studio/backend/core/inference/video_minimax_h3_vae.py
++++ b/studio/backend/core/inference/video_minimax_h3_vae.py
+@@ -50,6 +50,11 @@ _HIP_SKIPPED_LEVERS = frozenset(
+ # ROCm: T = 1 causal Conv3d runs as Conv2d of its last tap (other taps see only zero pad; exact, not bitwise).
+ LEVER_ROCM_SINGLE_FRAME_ENCODER = "rocm_single_frame_encoder"
+ H3_ROCM_SINGLE_FRAME_ENV = "UNSLOTH_H3_ROCM_SINGLE_FRAME_ENCODER"
++# ROCm: a Conv3d over several frames of a reference video runs as one Conv2d with the kernel's frames as channels.
++LEVER_ROCM_STACKED_ENCODER = "rocm_stacked_encoder"
++H3_ROCM_STACKED_ENV = "UNSLOTH_H3_ROCM_STACKED_ENCODER"
++# Stacked input of one Conv2d call.
++_ROCM_STACK_BYTES = 512 * 2**20
+ # Apple Silicon: the same lowering on MPS, where a T = 1 Conv3d pays for its two zero-pad taps.
+ LEVER_MPS_SINGLE_FRAME_ENCODER = "mps_single_frame_encoder"
+ H3_MPS_SINGLE_FRAME_ENV = "UNSLOTH_H3_MPS_SINGLE_FRAME_ENCODER"
+@@ -1957,6 +1962,90 @@ def _install_rocm_single_frame_encoder(vae: Any) -> int:
+     return _install_single_frame_encoder(vae)[1]
+ 
+ 
++def _stacked_conv3d(conv: Any, x: Any, stack_bytes: int) -> Any:
++    """The causal ``conv`` over ``x``: each output frame is one Conv2d over the ``kt`` input frames it reads, laid side
++    by side as channels. The same products and sum as the Conv3d, for which MIOpen has fast float32 kernels; its
++    float32 Conv3d unfolds the input first, 14.3 GiB for one 256 x 256 tile. Float16 stays out: its latents are at
++    70 dB, and the finished clip then shows another framing."""
++    import torch
++    import torch.nn.functional as F
++
++    B, C, T, H, W = x.shape
++    kt, kh, kw = conv.kernel_size
++    st = conv.stride[0]
++    front, pad = int(conv.temporal_padding), int(conv.spatial_padding)
++    frames = (T + front - kt) // st + 1
++    weight = conv.weight.transpose(1, 2).reshape(-1, kt * C, kh, kw)
++    chunk = B * kt * C * (H + 2 * pad) * (W + 2 * pad) * x.element_size()
++    chunk = max(1, stack_bytes // chunk)
++    out = None
++    for t0 in range(0, frames, chunk):
++        n = min(chunk, frames - t0)
++        stack = x.new_zeros((B, n, kt, C, H, W))
++        for k in range(kt):
++            # output frame j reads input frame j * st + k - front; the ones before the clip stay zero
++            j = max(t0, -((k - front) // st))
++            if j < t0 + n:
++                first = j * st + k - front
++                last = (t0 + n - 1) * st + k - front
++                stack[:, j - t0 :, k] = x[:, :, first : last + 1 : st].transpose(1, 2)
++        stack = stack.view(B * n, kt * C, H, W)
++        if pad:
++            stack = F.pad(stack, (pad,) * 4, mode = conv.spatial_padding_mode)
++        y = F.conv2d(stack, weight, conv.bias, stride = conv.stride[1:])
++        del stack
++        if out is None:
++            out = y.new_empty((B, y.shape[1], frames, *y.shape[2:]))
++        out[:, :, t0 : t0 + n] = y.view(B, n, *y.shape[1:]).transpose(1, 2)
++        del y
++    return out
++
++
++def _stacked_conv_forward(conv: Any, calls: dict) -> Any:
++    """``conv.forward`` with T > 1 calls run by :func:`_stacked_conv3d`; one frame keeps the path it had."""
++    import torch
++
++    before = conv.forward
++
++    def forward(hidden_states: Any) -> Any:
++        if (
++            hidden_states.dim() != 5
++            or hidden_states.shape[2] <= 1
++            or hidden_states.dtype != conv.weight.dtype
++            or tuple(conv.padding) != (0, 0, 0)
++            or tuple(conv.dilation) != (1, 1, 1)
++            or conv.groups != 1
++            or hidden_states.shape[2] + conv.temporal_padding < conv.kernel_size[0]
++            or _thread_compiling()
++            or torch.is_grad_enabled()
++            and (hidden_states.requires_grad or conv.weight.requires_grad)
++        ):
++            return before(hidden_states)
++        out = _stacked_conv3d(conv, hidden_states, _ROCM_STACK_BYTES)
++        calls[LEVER_ROCM_STACKED_ENCODER] = calls.get(LEVER_ROCM_STACKED_ENCODER, 0) + 1
++        return out
++
++    return forward
++
++
++def _install_rocm_stacked_encoder(vae: Any) -> int:
++    """How many encoder convolutions run stacked."""
++    encoder = getattr(vae, "encoder", None)
++    if type(vae).__name__ != "AutoencoderKLMiniMaxH3" or _env(H3_ROCM_STACKED_ENV) in _FALSE:
++        return 0
++    if not hasattr(encoder, "down_blocks"):
++        return 0
++    calls = getattr(vae, H3_VAE_LEVER_CALLS_ATTR, None)
++    if not isinstance(calls, dict):
++        calls = {}
++    calls.setdefault(LEVER_ROCM_STACKED_ENCODER, 0)
++    setattr(vae, H3_VAE_LEVER_CALLS_ATTR, calls)
++    convs = [m for m in encoder.modules() if type(m).__name__ == "MiniMaxH3VideoCausalConv3d"]
++    for conv in convs:
++        conv.forward = _stacked_conv_forward(conv, calls)
++    return len(convs)
++
++
+ def _rocm_pitch_decoder(vae: Any) -> Any:
+     """ViT decoder only: the Image VAE's ROCm tile graphs could capture contiguous weights.
+     Windows is opt-in: HIP stages ~4 GiB of host pages."""
+@@ -2101,6 +2190,7 @@ def apply_h3_vae_speedups(
+     engaged: list[str] = []
+     on_rocm = _on_rocm()
+     if planned and on_rocm:
++        encodes_references = LEVER_FUSED_ENCODER in planned
+         planned = tuple(l for l in planned if l not in _HIP_SKIPPED_LEVERS)
+         try:
+             lever, wrapped = _install_single_frame_encoder(vae)
+@@ -2112,6 +2202,14 @@ def apply_h3_vae_speedups(
+                     "video.h3_vae_fast: single_frame_encoder failed, keeping the stock path: %s",
+                     exc,
+                 )
++        try:
++            if encodes_references and _install_rocm_stacked_encoder(vae):
++                engaged.append(LEVER_ROCM_STACKED_ENCODER)
++        except Exception as exc:  # noqa: BLE001 - optimisation only
++            if logger is not None:
++                logger.warning(
++                    "video.h3_vae_fast: stacked encoder failed, keeping the stock path: %s", exc
++                )
+         try:
+             if _install_rocm_decoder_pitch(vae, logger):
+                 engaged.append(LEVER_ROCM_WEIGHT_PITCH)
+diff --git a/studio/backend/tests/test_video_minimax_h3_vae_rocm_stacked.py b/studio/backend/tests/test_video_minimax_h3_vae_rocm_stacked.py
+new file mode 100644
+index 00000000000..0104006714c
+--- /dev/null
++++ b/studio/backend/tests/test_video_minimax_h3_vae_rocm_stacked.py
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""ROCm: the MiniMax-H3 encoder reads a reference video through Conv2d, never through a Conv3d over several frames.
++CPU only; ROCm is mocked."""
++
++from __future__ import annotations
++
++import copy
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from core.inference import video_minimax_h3_ref_encode as ref_encode
++from core.inference import video_minimax_h3_vae as H
++
++H3 = pytest.importorskip("diffusers.models.autoencoders.autoencoder_kl_minimax_h3")
++CausalConv = H3.MiniMaxH3VideoCausalConv3d
++STACKED = "rocm_stacked_encoder"
++MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
++
++
++def _vae():
++    torch.manual_seed(0)
++    vae = H3.AutoencoderKLMiniMaxH3(
++        block_out_channels = (16, 32),
++        layers_per_block = 2,
++        spatial_downsample_factors = (2, 2),
++        temporal_downsample_factors = (2, 1),
++        norm_num_groups = 8,
++        latent_channels = 8,
++        decoder_num_layers = 1,
++        decoder_num_attention_heads = 2,
++        decoder_attention_head_dim = 16,
++        decoder_num_register_tokens = 2,
++        decoder_ffn_mult = 2,
++        decoder_rope_dim_ratio = 0.75,
++        clip_length = 9,
++        token_drop = 1,
++        latents_mean = (0.0,) * 8,
++        latents_std = (1.0,) * 8,
++    ).eval()
++    vae.requires_grad_(False)
++    vae.tile_sample_min_height = vae.tile_sample_min_width = 16
++    vae.tile_sample_min_overlap_height = vae.tile_sample_min_overlap_width = 4
++    return vae
++
++
++@pytest.fixture
++def rocm(monkeypatch):
++    for name in (H.H3_VAE_FAST_ENV, H.H3_ROCM_SINGLE_FRAME_ENV, "UNSLOTH_H3_ROCM_STACKED_ENCODER"):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(H, "is_rocm_torch", lambda _torch: True)
++
++
++@pytest.fixture
++def conv3d_frames(monkeypatch):
++    """Frames each Conv3d call reads; the 1x1x1 quant_conv behind the encoder needs no work buffer."""
++    seen, real = [], F.conv3d
++
++    def spy(x, weight, *args, **kwargs):
++        if weight.shape[2] > 1:
++            seen.append(x.shape[2])
++        return real(x, weight, *args, **kwargs)
++
++    monkeypatch.setattr(F, "conv3d", spy)
++    return seen
++
++
++def _apply(vae, **kwargs):
++    kwargs = {"speed_mode": "default", "workflow": "ref2va", "consumer_gpu": True, **kwargs}
++    return H.apply_h3_vae_speedups(vae, **kwargs)
++
++
++def test_a_reference_video_never_reaches_conv3d(rocm, conv3d_frames):
++    from diffusers.modular_pipelines.minimax_h3 import encoders
++
++    vae, stock = _vae(), _vae()
++    engaged = _apply(vae)
++    ref_encode.install_h3_chunked_reference_encode()
++    pixels = torch.randint(0, 256, (1, 3, 22, 24, 40), dtype = torch.uint8)
++    got = encoders.encode_vae_condition(vae, pixels, MEAN, STD)
++    assert [t for t in conv3d_frames if t > 1] == []
++    assert STACKED in engaged
++    assert H.h3_vae_lever_calls(vae)[STACKED] > 0
++    want = encoders.encode_vae_condition(stock, pixels, MEAN, STD)
++    assert conv3d_frames
++    torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-5)
++
++
++@pytest.mark.parametrize("stack_bytes", [1, 2**20, 2**40])
++@pytest.mark.parametrize(
++    "args, frames",
++    [
++        ((4, 6, 3, 1, 1, 2), 7),
++        ((4, 6, 3, (2, 2, 2), 0, 2), 9),
++        ((4, 6, 3, (2, 2, 2), 0, 2), 2),
++        ((4, 6, 3, (1, 2, 2), 0, 2), 5),
++        ((4, 6, (2, 1, 1), (2, 1, 1), 0, 1), 4),
++        ((4, 6, 1), 5),
++    ],
++)
++def test_equals_the_conv3d_in_float64(args, frames, stack_bytes):
++    torch.manual_seed(1)
++    conv = CausalConv(*args).double().requires_grad_(False)
++    x = torch.randn(2, 4, frames, 11, 14, dtype = torch.float64)
++    got = H._stacked_conv3d(conv, x, stack_bytes)
++    torch.testing.assert_close(got, conv(x), rtol = 1e-12, atol = 1e-12)
++
++
++def test_the_stack_stays_below_its_limit(monkeypatch):
++    conv = CausalConv(8, 8, 3, 1, 1, 2).requires_grad_(False)
++    sizes, real = [], F.conv2d
++    monkeypatch.setattr(
++        F,
++        "conv2d",
++        lambda x, *a, **k: sizes.append(x.numel() * x.element_size()) or real(x, *a, **k),
++    )
++    limit = 3 * 8 * 18 * 18 * 4 * 4
++    H._stacked_conv3d(conv, torch.randn(1, 8, 17, 16, 16), limit)
++    assert len(sizes) == 5 and max(sizes) == limit
++
++
++def test_pictures_and_weights_are_untouched(rocm):
++    vae, stock = _vae(), _vae()
++    _apply(vae)
++    assert {p.dtype for p in vae.encoder.parameters()} == {torch.float32}
++    single = copy.deepcopy(stock)
++    H._install_rocm_single_frame_encoder(single)
++    picture = torch.randn(1, 3, 1, 24, 40)
++    assert torch.equal(
++        vae.encode(picture).latent_dist.mean, single.encode(picture).latent_dist.mean
++    )
++    assert H.h3_vae_lever_calls(vae)[STACKED] == 0
++
++
++@pytest.mark.parametrize("speed_mode", ["default", "eager", "max"])
++def test_every_speed_mode_keeps_the_latents(rocm, speed_mode):
++    vae, stock = _vae(), _vae()
++    engaged = _apply(vae, speed_mode = speed_mode)
++    assert STACKED in engaged
++    video = torch.randn(1, 3, 9, 24, 40)
++    got, want = (v.encode(video).latent_dist.mean for v in (vae, stock))
++    torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-5)
++
++
++@pytest.mark.parametrize("case", ["switch", "off", "t2va", "nvidia", "mps", "cpu"])
++def test_every_other_load_keeps_its_path(rocm, monkeypatch, conv3d_frames, case):
++    if case == "switch":
++        monkeypatch.setenv("UNSLOTH_H3_ROCM_STACKED_ENCODER", "0")
++    if case in ("nvidia", "mps", "cpu"):
++        monkeypatch.setattr(H, "is_rocm_torch", lambda _torch: False)
++        monkeypatch.setattr(H, "cuda_fast_path_available", lambda vae = None: False)
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: case == "nvidia")
++        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: case == "mps")
++    vae, stock = _vae(), _vae()
++    engaged = _apply(
++        vae,
++        speed_mode = "off" if case == "off" else "default",
++        workflow = "t2va" if case == "t2va" else "ref2va",
++    )
++    assert STACKED not in engaged
++    video = torch.randn(1, 3, 9, 24, 40)
++    got = vae.encoder(video)
++    assert max(conv3d_frames) > 1
++    assert torch.equal(got, stock.encoder(video))
