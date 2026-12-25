@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -76,7 +77,16 @@ def _put_settings(session: Session, body: dict) -> None:
 
 def _load(session: Session, model: dict) -> str:
     body = {"model_path": _file(model), "max_seq_length": 4096, "load_in_4bit": False, "gguf_variant": model["variant"]}
-    _post(f"{session.base_url}/api/inference/load", body, session.access_token, timeout=1800)
+    for waited in range(0, 300, 5):
+        try:
+            _post(f"{session.base_url}/api/inference/load", body, session.access_token, timeout=1800)
+            break
+        except urllib.error.HTTPError as e:  # 409: a reply of the model before is still being written
+            detail = e.read().decode()[:400]
+            if e.code != 409 or waited >= 290:
+                raise RuntimeError(f"{model['name']}: load answered {e.code} {detail}") from None
+            print("load waits:", detail, flush=True)
+            time.sleep(5)
     for _ in range(300):
         st = api_get(session, "/api/inference/status")
         if st.get("active_model") and not st.get("loading"):
@@ -107,7 +117,7 @@ def _titled(shot: Path, title: str, under: str) -> None:
         except OSError:
             return ImageFont.load_default(n)
 
-    out = Image.new("RGB", (max(im.width, 780), im.height + 110), "white")
+    out = Image.new("RGB", (max(im.width, 600), im.height + 110), "white")
     d = ImageDraw.Draw(out)
     d.text((16, 14), title, fill="black", font=face(30, "-Bold"))
     d.text((16, 62), under, fill=(90, 90, 90), font=face(21))
@@ -150,7 +160,13 @@ async def drive(session: Session, out_dir: Path, label: str, *, models: list[dic
                 if sent:
                     break
                 await page.wait_for_timeout(500)
-            await page.wait_for_timeout(6000)
+            stop = page.locator('button[aria-label*="Stop"]')
+            for _ in range(20):
+                await page.wait_for_timeout(1000)
+                if await stop.count() and await stop.first.is_visible():
+                    await stop.first.click()
+                    break
+            await page.wait_for_timeout(3000)
             await browser.close()
         if not sent:
             raise RuntimeError(f"{name}: nothing was sent")
