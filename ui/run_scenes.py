@@ -1,0 +1,498 @@
+"""Before and after in the real Studio page: for every pair of refs, type the turns of each scene into two builds and keep the answers.
+
+One install serves every ref: it is editable, so a side is `git checkout REF` in the installed tree, a frontend build where the
+frontend differs (kept per tree hash), an empty chat database and a fresh Studio process. Ends with OUT/result.json and one folder
+of pictures per run. Plan format: README.md."""
+import argparse, asyncio, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, time, traceback, urllib.error, urllib.request
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--plan", required=True)
+ap.add_argument("--tree", required=True, help="the checkout Studio was installed from with install.sh --local")
+ap.add_argument("--home", required=True, help="UNSLOTH_STUDIO_HOME of that install")
+ap.add_argument("--out", required=True)
+ap.add_argument("--budget-min", type=float, default=150)
+a = ap.parse_args()
+T0, PLAN = time.time(), json.loads(Path(a.plan).read_text())
+TREE, HOME, OUT = Path(a.tree).resolve(), Path(a.home).resolve(), Path(a.out).resolve()
+VENV = HOME / "unsloth_studio" / "bin"
+PASSWORD = "Ui-scenes-evidence"
+SKILLS = OUT.parent / "skills_home"
+OUT.mkdir(parents=True, exist_ok=True)
+
+
+def log(*x):
+    print(time.strftime("%H:%M:%S"), *x, flush=True)
+
+
+def sh(*cmd, cwd=TREE, env=None, check=True):
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, capture_output=True, text=True)
+    if check and p.returncode:
+        raise RuntimeError(f"{cmd}: {p.stdout[-1500:]} {p.stderr[-1500:]}")
+    return p.stdout.strip()
+
+
+def http(base, method, path, body=None, tok=None, timeout=1800):
+    h = {"Content-Type": "application/json", **({"Authorization": f"Bearer {tok}"} if tok else {})}
+    req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as f:
+            return json.loads(f.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{method} {path}: {e.code} {e.read()[:600]!r}") from None
+
+
+def frontend(sha):
+    """dist of this ref, built once per frontend tree."""
+    tree = sh("git", "rev-parse", f"{sha}:studio/frontend")
+    fe, kept = TREE / "studio/frontend", OUT.parent / "dists" / tree
+    if not (kept / "index.html").exists():
+        node = next((p for p in (HOME / "node/bin", HOME.parent / "node/bin", Path(os.environ.get("HOME", "/")) / ".unsloth/studio/node/bin") if (p / "npm").exists()), None)
+        env = {**os.environ, "PATH": f"{node}:{os.environ['PATH']}" if node else os.environ["PATH"]}
+        t = time.time()
+        lock = sh("git", "rev-parse", f"{sha}:studio/frontend/package.json")
+        mark = OUT.parent / "npm_for"
+        if mark.exists() and mark.read_text() != lock:
+            sh("npm", "ci" if (fe / "package-lock.json").exists() else "install", "--no-fund", "--no-audit", "--loglevel=error", cwd=fe, env=env)
+        mark.write_text(lock)
+        shutil.rmtree(fe / "dist", ignore_errors=True)
+        sh("npm", "run", "build", cwd=fe, env=env)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(fe / "dist", kept)
+        log("frontend", tree[:10], "built in", round(time.time() - t), "s")
+    shutil.rmtree(fe / "dist", ignore_errors=True)
+    shutil.copytree(kept, fe / "dist")
+    return tree
+
+
+class Studio:
+    def __init__(self, label, sha):
+        self.label, self.sha = label, sha
+
+    def __enter__(self):
+        ref, _, patch = self.sha.partition("+")
+        sh("git", "checkout", "-q", "--force", "--detach", ref)
+        self.frontend = frontend(ref)
+        self.sha = sh("git", "rev-parse", "HEAD")
+        if patch:  # a commit that is not on GitHub: a public one plus a diff (backend files only)
+            sh("git", "apply", "--index", Path(a.plan).resolve().parent / "patches" / patch)
+            assert not sh("git", "diff", "--cached", "--name-only", "--", "studio/frontend"), "a patch of the frontend is not built"
+            self.sha += "+" + patch
+        for f in [*HOME.glob("studio.db*"), *HOME.glob("rag/rag.db*")]:
+            f.unlink()
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        self.base = f"http://127.0.0.1:{port}"
+        self.log = open(OUT / f"{self.label}_studio.log", "a")
+        env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+        self.p = subprocess.Popen([VENV / "unsloth", "studio", "-p", str(port)], stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+                                  env={**env, "UNSLOTH_STUDIO_HOME": str(HOME), "PYTHONPATH": "", "UNSLOTH_STUDIO_SKILLS_HOME": str(SKILLS)})
+        try:
+            for _ in range(300):
+                try:
+                    http(self.base, "GET", "/api/health", timeout=3); break
+                except Exception:
+                    if self.p.poll() is not None:
+                        raise RuntimeError(f"Studio exited, see {self.log.name}")
+                    time.sleep(1)
+            boot = HOME / "auth/.bootstrap_password"
+            if boot.exists():
+                old = boot.read_text().strip()
+                t = http(self.base, "POST", "/api/auth/login", {"username": "unsloth", "password": old})
+                t = http(self.base, "POST", "/api/auth/change-password", {"current_password": old, "new_password": PASSWORD}, t["access_token"])
+            else:
+                t = http(self.base, "POST", "/api/auth/login", {"username": "unsloth", "password": PASSWORD})
+        except BaseException:
+            self.__exit__()
+            raise
+        self.tok, self.refresh, self.loaded = t["access_token"], t.get("refresh_token", ""), None
+        log(self.label, self.sha[:10], "up, frontend", self.frontend[:10])
+        return self
+
+    def load(self, name, ctx):
+        if self.loaded == (name, ctx):
+            return self.status
+        m = PLAN["models"][name]
+        body = {"model_path": m["repo"], "max_seq_length": ctx, "load_in_4bit": False, **({"gguf_variant": m["variant"]} if m.get("variant") else {}), **m.get("load", {})}
+        r = http(self.base, "POST", "/api/inference/load", body, self.tok)
+        idle, st = 0, {}
+        while idle < 15:
+            st = http(self.base, "GET", "/api/inference/status", tok=self.tok)
+            if st.get("active_model") and not st.get("loading"):
+                break
+            idle = 0 if st.get("loading") else idle + 1
+            time.sleep(2)
+        else:
+            raise RuntimeError(f"model did not load: {json.dumps(r)[:600]}")
+        self.loaded = (name, ctx)
+        self.status = {k: st.get(k) for k in ("active_model", "is_gguf", "gguf_variant", "context_length", "supports_tools", "inference_backend", "speculative_type")}
+        log(self.label, "loaded", self.status)
+        return self.status
+
+    def __exit__(self, *x):
+        for sig, wait in ((signal.SIGTERM, 6), (signal.SIGKILL, 1)):
+            try:
+                os.killpg(self.p.pid, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(wait)
+        self.log.close()
+
+
+# The reply as shown: all of it, what stands after the last card or divider, and how many of each there are.
+READ = """el => { const c = el.querySelector('.aui-assistant-message-content') || el;
+ const cards = [...c.querySelectorAll('[data-slot="tool-fallback-root"],[data-slot="tool-group-root"],[data-slot="reasoning-root"],[data-testid="compaction-divider"]')];
+ let answer = c.innerText; if (cards.length) { const last = cards.filter(x => !cards.some(y => y !== x && y.contains(x))).pop(); const r = document.createRange(); r.setStartAfter(last); r.setEndAfter(c.lastChild); const d = document.createElement('div'); d.style.cssText='position:absolute;left:-9999px;width:900px'; d.append(r.cloneContents()); document.body.append(d); answer = d.innerText; d.querySelectorAll('pre, textarea').forEach(x => { if (!answer.includes(x.textContent.trim())) answer += '\\n' + x.textContent }); d.remove(); }
+ const box = el.getBoundingClientRect(); const y = x => { const b = x.getBoundingClientRect(); return [Math.round(b.top - box.top), Math.round(b.bottom - box.top)] };
+ return { text: c.innerText, answer: answer.trim(), cards: c.querySelectorAll('[data-slot="tool-fallback-root"]').length, dividers: c.querySelectorAll('[data-testid="compaction-divider"]').length,
+          card_boxes: cards.filter(x => !cards.some(y => y !== x && y.contains(x))).map(y), footer: (f => f ? y(f) : null)(el.querySelector('.aui-assistant-message-footer')), height: Math.round(box.height) } }"""
+
+
+def judge(scene, replies, files=None):
+    """Which of the wanted values the last answer has; `never` values make it wrong. {reply: i} wants what the model itself said in turn i."""
+    answer = replies[-1]["answer"]
+    flat = re.sub(r"[*`_]", "", answer).replace(",", "")
+    hits = []
+    for w in scene["right"]:
+        want = w["want"]
+        if w.get("file"):  # looked for in a file the chat has written
+            hits.append(bool(re.search(want, (files or {}).get(w["file"], ""), re.S)))
+            continue
+        if isinstance(want, dict):
+            said = re.sub(r"[*`_\"“”.]", "", replies[want["reply"]]["answer"]).strip().splitlines()
+            want = re.escape(said[-1].strip()) if said else r"(?!)"
+        hits.append(bool(re.search(want, flat, re.I | re.S)))
+    never = [n for n in scene.get("never", []) if re.search(n, flat, re.I)]
+    return {"right": 0 if never else sum(hits), "of": len(hits), "missing": [w["name"] for w, h in zip(scene["right"], hits) if not h], "never": never}
+
+
+def sent(r):
+    """What a request to the model really carried."""
+    keys = ("enable_tools", "enabled_tools", "permission_mode", "enable_thinking", "reasoning_effort", "preserve_thinking", "context_overflow", "context_policy", "temperature", "top_p", "top_k", "min_p", "max_tokens", "auto_compact_percent", "max_tool_calls_per_message")
+    return {**{q: r.get(q) for q in keys if q in r}, "has_thread": bool(r.get("thread_id")), "messages": len(r.get("messages") or [])}
+
+
+def wrong_settings(scene, reqs, stored, saved):
+    """The settings that did not reach the model as the scene wants them; a run with any does not count."""
+    bad, tools = [], scene.get("tools", [])
+    for i, r in enumerate(reqs):
+        on = set(r.get("enabled_tools") or []) if r.get("enable_tools") is not False else set()
+        for kind, names in (("code", {"python", "terminal"}), ("web", {"web_search"})):
+            if bool(on & names) != (kind in tools):
+                bad.append(f"request {i}: {kind} tools {'on' if on & names else 'off'}")
+        if tools and r.get("permission_mode") != "off":
+            bad.append(f"request {i}: permission mode {r.get('permission_mode')}")
+        if "enable_thinking" in r and bool(r["enable_thinking"]) != bool(scene.get("thinking")):
+            bad.append(f"request {i}: thinking {r['enable_thinking']}")
+    if not reqs:
+        bad.append("no request was seen")
+    if stored != saved:
+        bad.append(f"chat stored on the server: {stored}, wanted {saved}")
+    return bad
+
+
+def public_turns(spec):
+    """A chat put together on this machine from a public dataset: {repo, file, turns: [[question, session, turn] or a message], sha}."""
+    import hashlib
+    code = f"from huggingface_hub import hf_hub_download as d; print(d({spec['repo']!r}, {spec['file']!r}, repo_type='dataset'))"
+    rows = json.loads(Path(sh(VENV / "python", "-c", code).splitlines()[-1]).read_text())
+    out = [t if isinstance(t, dict) else {k: rows[t[0]]["haystack_sessions"][t[1]][t[2]][k] for k in ("role", "content")} for t in spec["turns"]]
+    sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()[:16]
+    if sha != spec["sha"]:
+        raise RuntimeError(f"the chat from the dataset is another one: {sha}")
+    return out
+
+
+def threads(s):
+    return [t.get("id") for t in (http(s.base, "GET", "/api/chat/threads", tok=s.tok) or {}).get("threads", [])]
+
+
+def search_model(s):
+    """Whether the model for the search by meaning is in memory."""
+    m = http(s.base, "GET", "/api/settings/embedding-model", tok=s.tok)
+    return {k: m.get(k) for k in ("embedding_model", "loaded", "backend_loaded")}
+
+
+async def import_chat(page, s, chat, folder):
+    """Settings, Import & export, Import chats, Import, Files: the way a user takes. Returns the new chat's id and what the page said."""
+    file = folder / "import.json"; file.write_text(json.dumps({"title": chat["title"], "messages": chat["messages"]}, ensure_ascii=False))
+    old, said = set(threads(s)), ""
+    try:
+        await page.goto(f"{s.base}/chat", wait_until="domcontentloaded")
+        await page.get_by_role("textbox", name="Message input").first.wait_for(state="visible", timeout=90_000)
+        await page.wait_for_timeout(3500)
+        for b in ("Skip", "Got it", "Close"):
+            x = page.get_by_role("dialog").get_by_role("button", name=b)
+            if await x.count():
+                await x.first.click()
+        await page.goto(f"{s.base}/settings", wait_until="domcontentloaded")
+        dialog = page.get_by_role("dialog").filter(has_text="Import & export").first
+        await dialog.wait_for(state="visible", timeout=60_000)
+        await dialog.get_by_role("button", name="Import & export", exact=True).first.click()
+        row = dialog.get_by_text("Import chats", exact=True).first
+        await row.scroll_into_view_if_needed(timeout=20_000)
+        await dialog.locator("button", has_text=re.compile(r"^\s*Import\s*$")).last.click()
+        async with page.expect_file_chooser(timeout=20_000) as chosen:
+            await page.get_by_role("menuitem", name=re.compile("^Files")).click()
+        await (await chosen.value).set_files(str(file))
+        for _ in range(60):
+            toast = page.locator("[data-sonner-toast]")
+            said = " | ".join(await toast.all_inner_texts()) if await toast.count() else said
+            if set(threads(s)) - old and "mporting" not in said:
+                break
+            await page.wait_for_timeout(500)
+        await page.screenshot(path=str(folder / "import.png"))
+    except Exception as e:
+        said = f"FAILED {e!r}"[:600]
+        await page.screenshot(path=str(folder / "import_failed.png"))
+    new = sorted(set(threads(s)) - old)
+    return (new[0] if len(new) == 1 else None), said
+
+
+async def one_run(pw, s, name, scene, run, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = scene.get("chat", "saved") == "saved"
+    now, tid = int(time.time() * 1000), f"scene-{name}-{s.label}-{run}-{int(time.time())}".lower().replace("_", "-")
+    if saved and not scene.get("import"):
+        http(s.base, "POST", "/api/chat/threads", {"id": tid, "title": "New chat", "modelType": "base", "modelId": "", "createdAt": now, "updatedAt": now}, s.tok)
+        before = None
+        for i, m in enumerate(scene.get("history", [])):  # an earlier chat, as an import would leave it
+            mid = f"{tid}-h{i}"
+            http(s.base, "PUT", f"/api/chat/threads/{tid}/messages/{mid}", {"id": mid, "threadId": tid, "parentId": before, "role": m["role"], "content": [{"type": "text", "text": m["content"]}], "createdAt": now - 10_000_000 + i * 1000}, s.tok)
+            before = mid
+        if scene.get("files"):
+            wd = HOME / "sandbox" / tid
+            for rel, text in scene["files"].items():
+                (wd / rel).parent.mkdir(parents=True, exist_ok=True)
+                (wd / rel).write_text(text)
+            (wd / ".unsloth_sandbox").write_text(tid)
+            got = http(s.base, "GET", f"/api/inference/sandbox/{tid}", tok=s.tok)["path"]
+            assert os.path.realpath(got) == os.path.realpath(wd), (got, wd)
+    elif scene.get("files"):
+        raise RuntimeError("a temporary chat has no folder to put files in beforehand")
+    tools = scene.get("tools", [])
+    seed = {"unsloth_auth_token": s.tok, "unsloth_auth_refresh_token": s.refresh, "unsloth_chat_permission_mode": "off", "unsloth_chat_code_tools_enabled": str("code" in tools).lower(),
+            "unsloth_chat_tools_enabled": str("web" in tools).lower(), "unsloth_chat_reasoning_enabled": str(bool(scene.get("thinking"))).lower(), **scene.get("local_storage", {})}
+    # From the second chat on, the server's copy of these settings wins over the browser's: write both, and check below what was really sent.
+    chosen = {"codeToolsEnabled": "code" in tools, "toolsEnabled": "web" in tools, "reasoningEnabled": bool(scene.get("thinking")), "permissionMode": "off", "autoTitle": False, **scene.get("settings", {})}
+    http(s.base, "PUT", "/api/chat/settings", chosen, s.tok)
+    kept = http(s.base, "GET", "/api/chat/settings", tok=s.tok)
+    kept = kept.get("settings", kept)
+    wrong = {q: kept.get(q) for q, v in chosen.items() if kept.get(q) != v}
+    if wrong:
+        raise RuntimeError(f"the server did not take the chat settings: {wrong}")
+    br = await pw.chromium.launch()
+    try:
+        ctx = await br.new_context(viewport={"width": scene.get("width", 900), "height": 1400}, device_scale_factor=2)
+        await ctx.add_init_script(f"(()=>{{const s={json.dumps(seed)};for(const k in s)localStorage.setItem(k,s[k])}})()")
+        page = await ctx.new_page()
+        bodies = []
+        page.on("request", lambda r: bodies.append(r.post_data) if r.method == "POST" and r.url.split("?")[0].endswith(("/chat/completions", "/inference/chat-runs")) else None)
+        about = {}
+        if scene.get("import"):
+            chat = dict(scene["import"])
+            if chat.get("public"):
+                chat["messages"] = public_turns(chat["public"])
+            tid, about["import"] = await import_chat(page, s, chat, folder)
+            if not tid:  # the answers still count, the import does not: the chat goes into the store as the dialog would leave it
+                log("the chat was not imported", about["import"]); about["import"] = "NOT IMPORTED, stored directly. " + about["import"]
+                tid = f"scene-{name}-{s.label}-{run}-{int(time.time())}".lower().replace("_", "-"); before = None
+                http(s.base, "POST", "/api/chat/threads", {"id": tid, "title": chat["title"], "modelType": "base", "modelId": "", "createdAt": now - 10_000_000, "updatedAt": now}, s.tok)
+                for i, m in enumerate(chat["messages"]):
+                    http(s.base, "PUT", f"/api/chat/threads/{tid}/messages/{tid}-h{i}", {"id": f"{tid}-h{i}", "threadId": tid, "parentId": before, "role": m["role"], "content": [{"type": "text", "text": m["content"]}], "createdAt": now - 10_000_000 + i * 1000}, s.tok)
+                    before = f"{tid}-h{i}"
+            got = http(s.base, "GET", f"/api/chat/threads/{tid}/messages", tok=s.tok)["messages"]
+            about["import_whole"] = [(m["role"], "".join(p.get("text", "") for p in m["content"])) for m in got] == [(m["role"], m["content"]) for m in chat["messages"]]
+            about["search_model_before"] = search_model(s)
+        await page.goto(f"{s.base}/chat" + (f"?thread={tid}" if saved else ""), wait_until="domcontentloaded")
+        box = page.get_by_role("textbox", name="Message input").first
+        await box.wait_for(state="visible", timeout=90_000)
+        await page.wait_for_timeout(10_000 if scene.get("history") or scene.get("import") else 3500)
+        for b in ("Skip", "Got it", "Close"):
+            x = page.get_by_role("dialog").get_by_role("button", name=b)
+            if await x.count():
+                await x.first.click()
+        if not saved:
+            await page.get_by_role("button", name="Turn on temporary chat").first.click()
+            await page.get_by_role("button", name="Turn off temporary chat").first.wait_for(state="visible", timeout=10_000)
+        stop, asked, replies, shots = page.locator('button[aria-label*="Stop"]'), page.locator("[data-role=user]"), [], []
+        t_run, done, allowed = time.time(), True, 0
+        for k, say in enumerate(scene["turns"]):
+            await box.click()
+            await box.fill(say)
+            await box.press("Enter")
+            t0, quiet, need = time.time(), 0, 8 if tools else 3
+            while time.time() - t0 < scene.get("turn_s", 600) and quiet < need:
+                await page.wait_for_timeout(700)
+                busy = await stop.count() and await stop.first.is_visible()
+                # Some calls ask in every permission mode (a shell inside a shell). A user would allow them: so does this, and counts it.
+                allow = page.locator("[data-role=assistant]").get_by_role("button", name="Allow", exact=True)
+                if await allow.count():
+                    await allow.first.click(); allowed += 1; quiet = 0; continue
+                quiet = quiet + 1 if await page.locator("[data-role=assistant]").count() and await asked.count() and not busy else 0
+            done = done and quiet >= need
+            await page.wait_for_timeout(700)
+            last = page.locator("[data-role=assistant]").last
+            got = await last.evaluate(READ)
+            replies.append({"asked": say, "seconds": round(time.time() - t0, 1), **got})
+            if k in scene.get("shots", []) or k == len(scene["turns"]) - 1:
+                await page.mouse.move(2, 2)
+                for _ in range(20):  # a notice in the corner would cover the request
+                    if not await page.locator("[data-sonner-toast]").count():
+                        break
+                    await page.wait_for_timeout(1000)
+                bub = asked.last.locator(".aui-user-message-content").first
+                for what, loc in (("asked", bub), ("reply", last)):
+                    bb = await loc.bounding_box() or {"height": 1400}
+                    await page.set_viewport_size({"width": scene.get("width", 900), "height": int(min(9000, max(1400, bb["height"] + 900)))})
+                    await page.wait_for_timeout(600)
+                    if what == "reply":
+                        replies[-1].update({q: v for q, v in (await loc.evaluate(READ)).items() if q in ("card_boxes", "footer", "height")})
+                    # In the middle of the view, else the bar at the top of the page covers its first lines.
+                    await loc.evaluate("el => el.scrollIntoView({block: 'center'})")
+                    await page.wait_for_timeout(300)
+                    await loc.screenshot(path=str(folder / f"{k:02d}_{what}.png"))
+                await page.set_viewport_size({"width": scene.get("width", 900), "height": 1400})
+        if not done and await stop.count():  # still at work when its time is over: a user would stop it, and the next run needs the model
+            await stop.first.click(); await page.wait_for_timeout(8000)
+        if scene.get("stats"):  # the thought opened, and the card with tokens and seconds that the figure under a reply shows
+            try:
+                await page.set_viewport_size({"width": scene.get("width", 900), "height": 4200})
+                head = last.locator('[data-slot="reasoning-trigger"]').first
+                if await head.count():
+                    if await head.get_attribute("data-state") != "open":
+                        await head.click()
+                    await page.wait_for_timeout(1500)
+                    await last.evaluate("el => el.scrollIntoView({block: 'center'})")
+                    await page.wait_for_timeout(300)
+                    replies[-1]["opened"] = await last.evaluate(READ)
+                await last.screenshot(path=str(folder / "opened.png"))
+                await last.locator('[data-slot="message-timing-trigger"]').first.hover()
+                card = page.locator('[data-slot="tooltip-content"]').last
+                await card.wait_for(state="visible", timeout=8000)
+                await page.wait_for_timeout(600)
+                replies[-1]["stats"] = await card.inner_text()
+                await card.screenshot(path=str(folder / "stats.png"))
+            except Exception as e:
+                log("no statistics", repr(e)[:300])
+            await page.mouse.move(2, 2)
+        if scene.get("open"):  # the first cards opened, each at the end of its text
+            try:
+                for g in await last.locator('[data-slot="tool-group-trigger"]').all():
+                    await g.click(); await page.wait_for_timeout(300)
+                for i, card in enumerate((await last.locator('[data-slot="tool-fallback-root"]').all())[:scene["open"]]):
+                    await card.locator('[data-slot="tool-fallback-trigger"]').first.click()
+                    await page.wait_for_timeout(700)
+                    await card.evaluate("el => { for (const x of el.querySelectorAll('*')) if (x.scrollHeight > x.clientHeight + 4) x.scrollTop = x.scrollHeight; el.scrollIntoView({block: 'center'}) }")
+                    await page.wait_for_timeout(300)
+                    await card.screenshot(path=str(folder / f"open_{i}.png"))
+            except Exception as e:
+                log("cards not opened", repr(e)[:200])
+        if saved:  # judged by the stored message: the page's text leaves out code blocks that are not drawn yet
+            msgs = http(s.base, "GET", f"/api/chat/threads/{tid}/messages", tok=s.tok)
+            (folder / "messages.json").write_text(json.dumps(msgs, indent=1, ensure_ascii=False))
+            timings = [((m.get("metadata") or {}).get("serverTimings") or {}) for m in msgs["messages"] if m["role"] == "assistant"]
+            about["written"] = [{"tokens": t.get("predicted_n"), "seconds": round((t.get("predicted_ms") or 0) / 1000, 1), "read": t.get("prompt_n")} for t in timings]
+            told, last_one = [], ([m for m in msgs["messages"] if m["role"] == "assistant"] or [{}])[-1]
+            for part in last_one.get("content") or []:
+                told = [] if part.get("type") == "tool-call" else told + [part["text"]] if part.get("type") == "text" else told
+            shown = replies[-1]["answer"]
+            text = "\n".join(told)  # an error on the page is not in the stored text: keep it
+            extra = any(re.search(n, shown, re.I) and not re.search(n, text, re.I) for n in scene.get("never", []))
+            replies[-1]["answer"] = text + ("\n" + shown if extra else "") or shown
+        files = {}
+        for rel in scene.get("keep", []):  # files of the chat's folder as they are at the end
+            src = HOME / "sandbox" / tid / rel
+            if src.is_file():
+                files[rel] = src.read_text(errors="replace"); (folder / Path(rel).name).write_text(files[rel])
+        facts = {"run": run, "finished": done, "seconds": round(time.time() - t_run, 1), **judge(scene, replies, files), "cards": sum(r["cards"] for r in replies), "allowed": allowed,
+                 "dividers": sum(r["dividers"] for r in replies), "answer": replies[-1]["answer"][:1500]}
+        if "search_model_before" in about:
+            about["search_model_after"] = search_model(s)
+        facts.update(about)
+        reqs = [q.get("requestPayload") or q for q in (json.loads(x) for x in bodies if x)]  # a saved chat starts a run, with the request inside
+        facts["requests"] = [sent(r) for r in reqs]
+        stored = [t.get("id") for t in (http(s.base, "GET", "/api/chat/threads", tok=s.tok) or {}).get("threads", [])]
+        facts["chat_stored"] = tid in stored if saved else bool(stored)
+        facts["settings_wrong"] = wrong_settings(scene, facts["requests"], facts["chat_stored"], saved)
+        (folder / "replies.json").write_text(json.dumps(replies, indent=1, ensure_ascii=False))
+        return facts
+    finally:
+        await br.close()
+        if saved:
+            try:
+                http(s.base, "DELETE", "/api/chat/threads", {"ids": [tid]}, s.tok)
+            except Exception as e:
+                log("could not delete the chat", str(e)[:200])
+
+
+async def side(label, sha, pair, res):
+    """Scenes of one side in one Studio; one marked "fresh" gets a new Studio and empty databases for every run (background work of a run would help the next)."""
+    from playwright.async_api import async_playwright
+    names = sorted(pair["scenes"], key=lambda n: (PLAN["scenes"][n]["model"], PLAN["scenes"][n].get("ctx", 4096)))
+    runs = range(1, pair.get("runs", PLAN.get("runs", 5)) + 1)
+    together = [(n, k) for n in names if not PLAN["scenes"][n].get("fresh") for k in runs]
+    groups = ([together] if together else []) + [[(n, k)] for n in names if PLAN["scenes"][n].get("fresh") for k in runs]
+    async with async_playwright() as pw:
+        for group in groups:
+            with Studio(label, sha) as s:
+                out = res.setdefault(label, {"sha": s.sha, "frontend": s.frontend, "scenes": {}})
+                for name, run in group:
+                    if (time.time() - T0) / 60 > a.budget_min:
+                        log("time budget is used up"); return
+                    scene = PLAN["scenes"][name]
+                    kept = out["scenes"].setdefault(name, {"runs": []})
+                    if kept.get("error"):
+                        continue
+                    if run == 1 or scene.get("fresh"):
+                        shutil.rmtree(SKILLS, ignore_errors=True)
+                        SKILLS.mkdir(parents=True)
+                        for rel, text in scene.get("skills", {}).items():
+                            (SKILLS / rel).parent.mkdir(parents=True, exist_ok=True)
+                            (SKILLS / rel).write_text(text)
+                    try:
+                        kept["status"] = s.load(scene["model"], scene.get("ctx", 4096))
+                    except Exception as e:
+                        log(label, name, "LOAD FAILED", repr(e)[:600]); kept["error"] = repr(e)[:600]
+                        continue
+                    if scene.get("warm") and not getattr(s, "warmed", None):  # one run that does not count loads the model for the search by meaning, as in an install that has been used
+                        try:
+                            await one_run(pw, s, name, scene, 0, OUT / str(pair["pr"]) / name / label / "0")
+                        except Exception as e:
+                            log("the run before the first failed", repr(e)[:600])
+                        t = time.time()
+                        while not search_model(s)["loaded"] and time.time() - t < 420:
+                            time.sleep(5)
+                        s.warmed = search_model(s); log(label, "search by meaning", s.warmed, round(time.time() - t), "s")
+                    try:
+                        f = await one_run(pw, s, name, scene, run, OUT / str(pair["pr"]) / name / label / str(run))
+                    except Exception as e:
+                        traceback.print_exc(); f = {"run": run, "error": repr(e)[:800]}
+                    kept["runs"].append(f)
+                    log(pair["pr"], label, name, run, json.dumps({q: f.get(q) for q in ("right", "of", "never", "missing", "cards", "dividers", "seconds", "finished", "settings_wrong", "error", "import", "import_whole", "search_model_before")}), repr((f.get("answer") or "")[:220]))
+                    (OUT / "result.json").write_text(json.dumps(RESULT, indent=1, ensure_ascii=False))
+
+
+RESULT = {"scenes": PLAN["scenes"], "models": PLAN["models"], "pairs": []}
+
+
+def main():
+    bad = 0
+    for pair in PLAN["pairs"]:
+        res = {"pr": pair["pr"]}
+        RESULT["pairs"].append(res)
+        for label in ("BEFORE", "AFTER"):
+            try:
+                asyncio.run(side(label, pair[label.lower()], pair, res))
+            except Exception as e:
+                traceback.print_exc(); res.setdefault(label, {})["error"] = repr(e)[:800]; bad += 1
+        (OUT / "result.json").write_text(json.dumps(RESULT, indent=1, ensure_ascii=False))
+    for p in RESULT["pairs"]:
+        for n in PLAN["scenes"]:
+            c = {l: [f"{r.get('right')}/{r.get('of')}" if "error" not in r else "ERR" for r in p.get(l, {}).get("scenes", {}).get(n, {}).get("runs", [])] for l in ("BEFORE", "AFTER")}
+            if any(c.values()):
+                log("SUMMARY", p["pr"], n, "BEFORE", " ".join(c["BEFORE"]), "| AFTER", " ".join(c["AFTER"]))
+    log("DONE")
+    return 1 if bad else 0
+
+
+raise SystemExit(main())
