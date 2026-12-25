@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """xe.py (xengine_1220, AMD CI gfx1151): r14.2 cross-engine speed cells on one runner (Linux ROCm or Windows 11). Stdlib only, no token.
 
-Bins (published release assets only, sha256 = GitHub digest; no CI build): u = unslothai/llama.cpp r14.2 b13171-mix-036ab38 rocm-gfx1151,
+Bins (published release assets only, sha256 = GitHub digest; no CI build): u = unslothai/llama.cpp r14.2 b13683-mix-ca6b126 rocm-gfx1151,
 uvk = its Vulkan asset, m = ggml-org b13638 HIP (Windows rocm-10.0 asset; b13638 publishes no Linux ROCm asset), mv = ggml-org b13638 Vulkan.
 Arms per model: U = Studio main Auto argv (captured plan-only here, ROCm torch) on u; U_aa = A/A repeat; U0 = Studio spec-off argv on u;
 Uvk = Studio Auto argv captured against uvk; M / Mvk = the U / Uvk argv with fork-only flags (absent from its --help) dropped;
@@ -19,15 +19,15 @@ for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 EX = {"chat_template_kwargs": {"enable_thinking": False}}
-REL = "https://github.com/unslothai/llama.cpp/releases/download/b13171-mix-036ab38/"
+REL = "https://github.com/unslothai/llama.cpp/releases/download/b13683-mix-ca6b126/"
 UP = "https://github.com/ggml-org/llama.cpp/releases/download/b13638/"
 ASSETS = {
-    "linux": {"u": (REL + "app-b13171-mix-036ab38-linux-x64-rocm-gfx1151.tar.gz", "b65c9a99c0a77f83ad789ae38098bce6f7d6ac43f029234974482fe2fd7ceb4b"),
-              "uvk": (REL + "app-b13171-mix-036ab38-linux-x64-vulkan.tar.gz", "92d24cc46f558e7c51b5233b97bea71b9a736ba904e91cf7114f34022b48e586"),
+    "linux": {"u": (REL + "app-b13683-mix-ca6b126-linux-x64-rocm-gfx1151.tar.gz", "4c7122ac6ef56267201a2665cddcc64281482f2fda4aceac1af5b63056a8e1bd"),
+              "uvk": (REL + "app-b13683-mix-ca6b126-linux-x64-vulkan.tar.gz", "a6a4a9c41b97e326defdb0fef4356e54dc13294553537a2586470d61d6400861"),
               "m": ("https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-rocm-10.0-x64.tar.gz", "edc8af6129f54553980025ff7c65c05a00298c6328b9cc5c8d794b13c5f66dda"),  # last release with a Linux ROCm asset
               "mv": (UP + "llama-b13638-bin-ubuntu-vulkan-x64.tar.gz", "e5cccb60b9e434a8a45cd838684c584ea2aa761d6d855e194241283645d9095d")},
-    "windows": {"u": (REL + "app-b13171-mix-036ab38-windows-x64-rocm-gfx1151.zip", "f38f73d4694f337200eb9eeb9203dc3e11d55cbb143e81c57155334e3e385def"),
-                "uvk": (REL + "app-b13171-mix-036ab38-windows-x64-vulkan.zip", "d2f37e8814f283af8f75ec906319995f8c0a18666cd93e35207f2776a6864280"),
+    "windows": {"u": (REL + "app-b13683-mix-ca6b126-windows-x64-rocm-gfx1151.zip", "3965f6cd1ff95744f2354066e9b1338c356a9229b9e05888846713413f5e61e8"),
+                "uvk": (REL + "app-b13683-mix-ca6b126-windows-x64-vulkan.zip", "78c7df687b7634347babce5e1c45aac8e5fde89291307b7099eeaf89025a93b1"),
                 "m": (UP + "llama-b13638-bin-win-rocm-10.0-x64.zip", "5e0fffdb6921c7ba9b1bcec13cb508ad5192d95775dac4c3c95f6fbd38e92a7c"),
                 "mv": (UP + "llama-b13638-bin-win-vulkan-x64.zip", "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05")}}
 VK = ("uvk", "mv")
@@ -57,8 +57,8 @@ NSHARD = {"q4q4": 2, "nemo": 2}
 # Strata's own table pins Qwen4 shard 1 at the older revision (setup.sh phase strata)
 STRATA_OLD = {"q4q4": (Q4, OLD, "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")}
 STRATA_FAM = {"q4q4": ("qwen4-35b-a3b", "UD-Q4_K_XL"), "ink": ("inkling-2-mini", "UD-Q4_K_XL")}
-STRATA_ARGS = {"q4q4": ["--mtp", "on", "--draft-vocab", "en"], "ink": ["--drafting", "dflash2", "--draft-vocab", "en"]}   # S_best
-STRATA_VER = "v0.2.39"
+STRATA_ARGS = {"q4q4": ["--mtp", "on", "--set", "spec=4"], "ink": ["--draft", "off"]}   # S_best; user 12-25: OUR drafter (Qwen4 MTP, 3 drafts) or none on both sides
+STRATA_VER = "v0.2.42"
 ROCM_VER = "10.0.0"
 ROCM_IDX = "https://stable.repo.amd.com/rocm/whl-next/"
 TORCH_IDX = ["https://repo.amd.com/rocm/whl/gfx1151/", "https://repo.amd.com/rocm/whl-multi-arch/"]
@@ -512,7 +512,7 @@ def main():
         src = a.studio_src or os.path.join(W, "unsloth")
         if not a.studio_src:
             subprocess.run(["git", "clone", "-q", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
-            subprocess.run(["git", "-C", src, "checkout", "-q", "d079b3489125e1e88ba1e44f7bdd6508a41a6bd2"], check=True, timeout=600)
+            subprocess.run(["git", "-C", src, "checkout", "-q", "e00b16d8448f5d59d38f89aa881253b53db34790"], check=True, timeout=600)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); status["studio_commit"] = cl; status["torch_gpu"] = cap_gpu
         pb = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "backend_probe.py"), os.path.join(src, "studio")], capture_output=True,
@@ -603,6 +603,13 @@ def main():
         if m in sj and sj[m]:
             arms.append(strata_arm(W, O, m, sj[m]))
         mk("U_aa", "u", st, senv)
+        if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
+            n_, j_ = [], 0
+            while j_ < len(st):
+                if st[j_] == "--spec-default": j_ += 1; continue
+                if st[j_] == "--model-draft" or st[j_].startswith("--spec-"): j_ += 2; continue
+                n_.append(st[j_]); j_ += 1
+            mk("U_nd", "u", n_, senv)
         import mlown
         for b_, k_, a_ in (("hip", "m", st), ("vk", "mv", stv)):   # mainline's own launches: probed once below, the fastest runs as M_own
             if k_ not in bins or a_ is None: continue
@@ -610,7 +617,7 @@ def main():
             for c_, av_ in mlown.candidates(m, main_f, fl + ([] if "--threads" in fl else ["--threads", str(nt)]), md).items():
                 if c_ in ("M_c2", "M_c5", "M_c7"): continue
                 n0 = len(arms); mk("P" + b_ + c_[1:], k_, av_[6:], mainline=True); probes.setdefault(m, []).extend(arms[n0:]); del arms[n0:]
-        groups.append({"name": m, "arms": arms, "rounds": a.rounds})
+        groups.append({"name": m, "arms": arms, "rounds": a.rounds if a.rounds < 3 else {"q4q4": 4, "g26": 4, "mg30": 4, "ink": 4}.get(m, a.rounds)})
         for x in arms:
             log(m, x["name"], " ".join(x["cmd"]), ("DROPPED: %s" % x.get("dropped")) if x.get("dropped") else "")
     if DRY:
@@ -637,7 +644,7 @@ def main():
         if own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == own][0], name="M_own"))
         else: notes["%s/M_own" % g["name"]] = ["NOT RUN: no mainline launch of its own answered the probe"]
     json.dump(pick, open(os.path.join(O, "pick.json"), "w", encoding="utf-8"), indent=1); log("mainline pick", json.dumps(pick)[:1500])
-    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp8k", "pp32k", "d0", "d16k", "chat"],
+    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp8k", "d0"] if a.rounds < 3 else ["pp8k", "pp32k", "d0", "d16k", "chat"],
             "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}
     pp = os.path.join(O, "plan.json"); json.dump(plan, open(pp, "w", encoding="utf-8"), indent=1)
     status["drops"] = notes; status["ref"] = "U"; status["release_u"] = REL; status["release_m"] = UP; status["strata"] = STRATA_VER

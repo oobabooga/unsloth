@@ -164,7 +164,7 @@ def plan(cfg_path, out_path):
         for a in arms:
             print(g, a["name"], " ".join(a["cmd"]), ("DROPPED: %s" % a["dropped"]) if a.get("dropped") else "", flush=True)
     json.dump({"prompts": os.path.join(HERE, "prompts.json"), "rounds": int(c.get("rounds", 3)), "groups": groups,
-               "scens": c.get("scens", ["pp8k", "d0", "d16k", "chat", "copy"]), "mem": c.get("mem", "nvidia"),
+               "scens": c.get("scens", ["pp8k", "d0", "d16k", "chat", "copy", "many"]), "mem": c.get("mem", "nvidia"),
                "idle_mib": int(c.get("idle_mib", 1500))}, open(out_path, "w", encoding="utf-8"), indent=1)
 
 
@@ -241,6 +241,7 @@ def kill_tree(p):
 
 
 def launch(arm, out, rnd, P, scens, rf, mode, idle_mib):
+    arm = qbench.same_prompt(arm)   # kit: the same text for every engine
     log = os.path.join(out, "srv_%s_r%d.log" % (arm["name"], rnd))
     env = dict(os.environ); env.update({k: str(v) for k, v in (arm.get("env") or {}).items()})
     port = arm.get("port", 18431)
@@ -293,9 +294,10 @@ def launch(arm, out, rnd, P, scens, rf, mode, idle_mib):
     if not ok:
         rf.write(json.dumps(dict(base, status="no_server", rc=p.poll(), load_s=load_s)) + "\n"); rf.flush()
     else:
-        R = P["rounds"][rnd % len(P["rounds"])]
+        R = dict(P["rounds"][rnd % len(P["rounds"])], _r=rnd)
         extra = arm.get("extra_body") or {}
         qbench.warmups(arm, port, extra, lf)   # xengine_1220: fair_r142 warm-ups (Studio's own request for U arms + Strata standard-v1), not recorded
+        rf.write(json.dumps(dict(base, **qbench.prompt_seen(arm, port, extra))) + "\n"); rf.flush()
         for s in scens:
             try:
                 for row in qbench.scenario(port, s, R, extra):
