@@ -19,9 +19,10 @@ try:
     for side, nm in ((0, "whole prompt read again"), (1, "prompt kept")):
         T = collections.Counter(r[1] for r in R if r[0] == side); H = collections.Counter(r[2] for r in R if r[0] == side); n = sum(T.values())
         print("REPLIES", nm, "replies", n, "text differs", n - T.most_common(1)[0][1], "probabilities differ", n - H.most_common(1)[0][1], "kinds", len(T), len(H), flush=True)
-    common = collections.Counter(r[2] for r in R).most_common(1)[0][0]; ref = P[[r[2] for r in R].index(common)]
+    best = {q: collections.Counter(r[2] for r in R if r[0] == q).most_common(1)[0][0] for q in (0, 1)}; refs = {q: P[[r[2] for r in R].index(best[q])] for q in best}
     for i, r in enumerate(R):
-        if r[2] != common:
+        ref = refs[r[0]]
+        if r[2] != best[r[0]]:
             j = next((j for j, (x, y) in enumerate(zip(P[i], ref)) if x != y), -1); print("  ODD reply", i, "prompt kept" if r[0] else "read again", "first other token", j, "logprob", P[i][j][0], "instead of", ref[j][0], "top", P[i][j][1][:2], ref[j][1][:2], flush=True)
 finally:
     p.terminate()
