@@ -601,7 +601,16 @@ def main():
             notes["%s/Uvk" % m] = ["NOT RUN: no Studio capture against the Vulkan asset"]
         mk("M", "m", st, mainline=True)
         if m in sj and sj[m]:
-            arms.append(strata_arm(W, O, m, sj[m]))
+            s_ = strata_arm(W, O, m, sj[m]); arms.append(s_); p_ = s_["cmd"][s_["cmd"].index("--config") + 1]; c_ = json.load(open(p_, encoding="utf-8")); a_ = list(map(str, c_.get("args") or []))
+            cx_ = st[st.index("-c") + 1] if "-c" in st else None; kv_ = {"q8_0": "int8", "q4_0": "q4_0"}.get(st[st.index("--cache-type-k") + 1] if "--cache-type-k" in st else "f16", "fp16"); cf_ = next((f for f in ("--max-context", "--max-ctx", "--context") if f in a_), None)
+            if cx_ and cf_:   # S_ctx: the same launch with our context and K/V type (12-25)
+                a_[a_.index(cf_) + 1] = str(cx_)
+                if "--kv" in a_: a_[a_.index("--kv") + 1] = kv_
+                else: a_ += ["--kv", "k8v8" if kv_ == "int8" else kv_]
+                if "--kv-resident" in a_ and int(a_[a_.index("--kv-resident") + 1]) > int(cx_): a_[a_.index("--kv-resident") + 1] = str(cx_)
+                for k_ in ("args", "args_written", "args_derived"):
+                    if isinstance(c_.get(k_), list): c_[k_] = a_
+                c_["log"] = c_["log"].replace("S_best", "S_ctx"); q_ = p_.replace(".json", "_ctx.json"); json.dump(c_, open(q_, "w", encoding="utf-8"), indent=1); arms.append(dict(s_, name="S_ctx", cmd=[q_ if x == p_ else x for x in s_["cmd"]]))
         mk("U_aa", "u", st, senv)
         if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
             n_, j_ = [], 0
