@@ -107,7 +107,7 @@ int main(int argc, char ** argv) {
     if (!pic && S.mode != "whole") { done = 9; S.gap = 0; llama_memory_clear(llama_get_memory(ctx), true); step(tok.data(), np, -1); learn(need_p); step(tok.data() + np, 1, 0); learn(need_d); S.learn = false; S.gap = gap; done = 0;
         fprintf(stderr, "nodes with a pause: prompt %d, one token %d\n", (int) (need_p.size() - std::count(need_p.begin(), need_p.end(), 0)), (int) (need_d.size() - std::count(need_d.begin(), need_d.end(), 0))); }
     if (!pic) for (; done < passes && std::chrono::duration<double>(clk::now() - t0).count() < limit; done++) {
-        k = 0; S.done = 0; llama_memory_clear(llama_get_memory(ctx), true); S.need = need_p; step(tok.data(), np, -1); S.need = need_d;
+        k = 0; S.done = 0; llama_memory_clear(llama_get_memory(ctx), !getenv("KEEPDATA")); S.need = need_p; step(tok.data(), np, -1); S.need = need_d;
         for (int i = 0; i < nd; i++) step(tok.data() + np + i, 1, i);
         if (S.broken) { printf("BROKEN: the graph changed between passes\n"); return 6; }
     }

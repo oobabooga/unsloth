@@ -11,12 +11,14 @@ try:
         except Exception: pass
         if p.poll() is not None: print("REPLIES server ended", p.returncode); sys.exit(4)
         time.sleep(1)
-    prompt = "Write a short story about a lighthouse keeper who finds a map. " * 12 + "\nStory:"; R = []; P = []; random.seed(1)
+    prompt = "Write a short story about a lighthouse keeper who finds a map. " * int(os.environ.get("REP", 12)) + "\nStory:"; R = []; P = []; random.seed(1)
     if os.environ.get("HELLO"): call("/completion", {"prompt": os.environ["HELLO"], "n_predict": 4, "temperature": 0, "cache_prompt": False})   # another prompt first
     for i in range(N):
-        time.sleep(random.choice([0, 0.005, 0.02, 0.1])); a = call("/completion", {"prompt": prompt, "n_predict": 48, "temperature": 0, "seed": 1, "cache_prompt": i % 2 == 1 and not os.environ.get("FRESH"), "n_probs": 5, "ignore_eos": True})
+        if os.environ.get("MIX") and i % 2 == 0: call("/completion", {"prompt": "".join(f"Item {k * (i + 3)} costs {k + i} coins. " for k in range(10 + 7 * i)), "n_predict": 3 + i, "temperature": 0, "cache_prompt": False})   # other cells behind the prompt each time
+        time.sleep(random.choice([0, 0.005, 0.02, 0.1])); a = call("/completion", {"prompt": prompt, "n_predict": int(os.environ.get("PRED", 48)), "temperature": 0, "seed": 1, "cache_prompt": i % 2 == 1 and not os.environ.get("FRESH"), "n_probs": 5, "ignore_eos": True})
         pr = [[round(t.get("logprob", 0), 7), [(q.get("id"), round(q.get("logprob", 0), 7)) for q in t.get("top_logprobs", [])]] for t in a.get("completion_probabilities", [])]
         P.append(pr); R.append((i % 2, a["content"], hashlib.md5(json.dumps(pr).encode()).hexdigest()))
+    print("  FIRST read again", [p[0][0] if p else None for p in P[0::2]], "kept", [p[0][0] if p else None for p in P[1::2]], flush=True)
     for side, nm in ((0, "whole prompt read again"), (1, "prompt kept")):
         T = collections.Counter(r[1] for r in R if r[0] == side); H = collections.Counter(r[2] for r in R if r[0] == side); n = sum(T.values())
         print("REPLIES", nm, "replies", n, "text differs", n - T.most_common(1)[0][1], "probabilities differ", n - H.most_common(1)[0][1], "kinds", len(T), len(H), flush=True)
