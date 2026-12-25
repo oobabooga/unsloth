@@ -1,0 +1,100 @@
+diff --git a/unsloth_zoo/fused_losses/cross_entropy_loss.py b/unsloth_zoo/fused_losses/cross_entropy_loss.py
+index 1ea0b6cb9..439aa0d59 100644
+--- a/unsloth_zoo/fused_losses/cross_entropy_loss.py
++++ b/unsloth_zoo/fused_losses/cross_entropy_loss.py
+@@ -950,11 +950,17 @@ def _forward_quantized_head(lm_head):
+     return False
+ 
+ 
++def _offloaded_head(lm_head):
++    """accelerate keeps the weight in RAM or on disk: empty here, loaded by its hook for the module's own call only."""
++    weight = getattr(lm_head, "_parameters", {}).get("weight")
++    return weight is not None and weight.device.type == "meta"
++
++
+ def lm_head_needs_module_forward(lm_head):
+     # A packed head has no dense weight for the fused paths to read.
+     if packed_lm_head(lm_head) is not None:
+         return True
+-    if quantized_head_weight(lm_head):
++    if quantized_head_weight(lm_head) or _offloaded_head(lm_head):
+         return True
+     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
+     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
+@@ -1431,7 +1437,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
+         dtype = hidden_states.dtype
+         if (weight.is_floating_point() and weight.element_size() >= 2
+                 and type(weight) in (torch.Tensor, torch.nn.Parameter)
+-                and not _autocast_enabled(weight.device.type)):
++                and not _autocast_enabled((hidden_states if weight.device.type == "meta" else weight).device.type)):
+             dtype = weight.dtype
+         # An Accelerate hook places the input itself (the weight may be offloaded).
+         device = hidden_states.device
+diff --git a/unsloth_zoo/patching_utils.py b/unsloth_zoo/patching_utils.py
+index da45b5488..8f9b474c0 100644
+--- a/unsloth_zoo/patching_utils.py
++++ b/unsloth_zoo/patching_utils.py
+@@ -992,7 +992,9 @@ def patch_model_and_tokenizer(
+         pass
+     pass
+ 
+-    if is_torch_embedding and not partitioned:
++    # accelerate keeps weights that do not fit the card in RAM or on disk (meta here), and only the module's own hook
++    # can load them: a module rebuilt around the empty weight could never run.
++    if is_torch_embedding and not partitioned and old_input_embedding.device.type != "meta":
+         model.set_input_embeddings(
+             torch.nn.Embedding.from_pretrained(
+                 old_input_embedding,
+@@ -1002,7 +1004,7 @@ def patch_model_and_tokenizer(
+     pass
+ 
+     # We also do this for the lm_head
+-    if old_output_embedding.numel() != 0 and not partitioned:
++    if old_output_embedding.numel() != 0 and not partitioned and old_output_embedding.device.type != "meta":
+ 
+         requires_grad = old_output_embedding.requires_grad
+         lm_head = torch.nn.Linear(1, 1, bias = None)
+diff --git a/unsloth_zoo/tokenizer_utils.py b/unsloth_zoo/tokenizer_utils.py
+index 171fa75d2..e410027e5 100644
+--- a/unsloth_zoo/tokenizer_utils.py
++++ b/unsloth_zoo/tokenizer_utils.py
+@@ -626,6 +626,22 @@ def _and_over_ranks(mask, split):
+     return out.to(device = mask.device, dtype = torch.bool)
+ 
+ 
++def _undecorated(module):
++    while getattr(module, "base_layer", None) is not None: module = module.base_layer
++    return module
++
++
++@contextlib.contextmanager
++def _loaded_offloaded_weights(modules):
++    """The modules hold their real weights in RAM inside, and accelerate's empty ones again after; yields False if not."""
++    from accelerate.utils import align_module_device, has_offloaded_params
++    # Outside inference mode: the parameters put back afterwards take part in training.
++    with torch.inference_mode(False), contextlib.ExitStack() as stack:
++        for module in modules:
++            if has_offloaded_params(module): stack.enter_context(align_module_device(module, "cpu"))
++        yield all(module.weight.device.type != "meta" for module in modules)
++
++
+ @_maybe_inference_mode
+ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
+     """
+@@ -676,6 +692,16 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
+     if sharded:
+         with _gathered_dtensor_weights(model, sharded):
+             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
++    offloaded = [_undecorated(m) for m in (embeddings, lm_head) if not getattr(m, "_unsloth_packed_lm_head", False)
++                 and m.weight.device.type == "meta"]
++    if offloaded:
++        # accelerate keeps them in RAM or on disk and leaves an empty weight in the module.
++        with _loaded_offloaded_weights(offloaded) as loaded:
++            if loaded:
++                with torch.inference_mode():
++                    return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
++        logger.warning("Unsloth: Skipping the untrained token fix: the embedding or lm_head has no weights to read.")
++        return
+     embedding_matrix = embeddings.weight
+     if packed_head:
+         meta = lm_head.unsloth_weight_meta()
