@@ -1,12 +1,12 @@
 """stdin: AMD_LOG_LEVEL output of one program. Prints which kernels started with scratch memory and how often. Reads line by line, keeps nothing."""
 import collections, re, shutil, subprocess, sys
-B = collections.Counter(); name, n, C, total, sizes = "?", 0, collections.Counter(), 0, collections.Counter(); last = 0; up = 0
+A = collections.Counter(); B = collections.Counter(); name, n, C, total, sizes = "?", 0, collections.Counter(), 0, collections.Counter(); last = 0; up = 0
 for l in sys.stdin.buffer:
     l = l.decode(errors="replace")
     if "ShaderName" in l:
         m = re.search(r"ShaderName\s*:\s*(\S+)", l); name = m[1] if m else "?"
     elif "Dispatch Header" in l:
-        m = re.search(r"private_seg_size=(\d+)", l); total += 1; s = int(m[1]) if m else -1
+        m = re.search(r"private_seg_size=(\d+)", l); total += 1; A[name] += 1; s = int(m[1]) if m else -1
         if s > 0: C[(s, name)] += 1
         if re.search(r"Cijk_|Contraction|rocblas|gemm", name, re.I): B[name] += 1
         if s > last: up += 1; last = s
@@ -17,3 +17,4 @@ print("LAUNCHES", total, "with scratch", sum(C.values()), "kinds", len(C), "larg
 for (s, k), c in sorted(C.items(), key=lambda x: -x[0][0])[:40]: print("  SCRATCH %5d bytes  %6d launches  %s" % (s, c, d[k][:150]))
 print("BLAS launches", sum(B.values()), "kinds", len(B))
 for k, c in B.most_common(25): m = re.search(r"(Cijk_\w+?_BH).*?(MT\d+x\d+x\d+)", k); print("  BLAS %6d launches  %s" % (c, " ".join(m.groups()) if m else k[:120]))
+if len(sys.argv) > 1: open(sys.argv[1], "w").write("".join("%d %s\n" % (c, k) for k, c in A.most_common()))   # every kernel that started
