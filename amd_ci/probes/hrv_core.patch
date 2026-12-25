@@ -1,0 +1,217 @@
+diff --git a/unsloth/models/lora_merge.py b/unsloth/models/lora_merge.py
+index 18d66d9984..b9128bf4e3 100644
+--- a/unsloth/models/lora_merge.py
++++ b/unsloth/models/lora_merge.py
+@@ -215,6 +215,22 @@ def _merge_int8(base, delta_rows, key):
+     return merged
+ 
+ 
++def _keep_4bit_dtype(call):
++    """PEFT quantizes a float32 sum, and the new 4-bit weight then decodes to float32 in a bf16 or fp16 model."""
++
++    @functools.wraps(call)
++    def wrapper(self, *args, **kwargs):
++        base = self.get_base_layer()
++        dtype = getattr(getattr(base.weight, "quant_state", None), "dtype", None)
++        out = call(self, *args, **kwargs)
++        state = getattr(base.weight, "quant_state", None)
++        if dtype is not None and state is not None:
++            state.dtype = dtype
++        return out
++
++    return wrapper
++
++
+ def _patch_bnb_merge():
+     try:
+         from peft.tuners.lora import bnb as peft_bnb
+@@ -239,6 +255,8 @@ def _patch_bnb_merge():
+                 return None
+             return _original(self, safe_merge = safe_merge, adapter_names = adapter_names)
+ 
++        if name == "Linear4bit":
++            merge, cls.unmerge = _keep_4bit_dtype(merge), _keep_4bit_dtype(cls.unmerge)
+         merge._unsloth_lora_merge_patched = True
+         cls.merge = merge
+ 
+diff --git a/unsloth/models/quantized_base_export.py b/unsloth/models/quantized_base_export.py
+index dac5d66a99..314f6fe848 100644
+--- a/unsloth/models/quantized_base_export.py
++++ b/unsloth/models/quantized_base_export.py
+@@ -11,6 +11,7 @@ import torch
+ 
+ __all__ = [
+     "quantized_base_format",
++    "has_bnb_weights",
+     "write_base_checkpoint_16bit",
+     "dense_state_dict",
+     "saved_as_dense",
+@@ -52,6 +53,55 @@ def _method(quant):
+     return str(getattr(method, "value", method)).lower().replace("_", "-")
+ 
+ 
++def _bnb_weights(model):
++    """(name, param, scale) of every weight bitsandbytes holds as codes, also after merge_and_unload(). `scale` is the
++    row scale of an 8-bit weight, which its first forward moves from the weight to the module's state; None in 4-bit."""
++    if _method(_quantization_config(model)) != "bitsandbytes":
++        return
++    # Every alias: the state dict names each of them.
++    for prefix, module in model.named_modules(remove_duplicate = False):
++        for name, param in module.named_parameters(recurse = False, remove_duplicate = False):
++            if param.is_floating_point():
++                continue
++            scale = getattr(param, "SCB", None)
++            if scale is None and param.dtype == torch.int8:
++                scale = getattr(getattr(module, "state", None), "SCB", None)
++            if scale is not None or getattr(param, "quant_state", None) is not None:
++                yield f"{prefix}.{name}" if prefix else name, param, scale
++
++
++def has_bnb_weights(model):
++    return next(_bnb_weights(model), None) is not None
++
++
++def _dense_bnb_state_dict(model, dtype):
++    import bitsandbytes.functional as bnb_F
++
++    print(
++        "Unsloth: this model's weights are in bitsandbytes 4-bit or 8-bit, so they are written as the 16-bit values "
++        "they decode to. To merge a LoRA into the original 16-bit weights instead, call save_pretrained_merged or "
++        "save_pretrained_gguf on the LoRA model, without merge_and_unload()."
++    )
++    out = model.state_dict()
++    weights = {name: (param, scale) for name, param, scale in _bnb_weights(model) if name in out}
++    for key in list(out):
++        # weight.absmax, weight.quant_state.bitsandbytes__nf4
++        if key.rpartition(".")[0] in weights or key.rsplit(".", 2)[0] in weights:
++            del out[key]
++    for name, (param, scale) in weights.items():
++        base, _, _ = name.rpartition(".")
++        if scale is None:
++            dense = bnb_F.dequantize_4bit(param.data, param.quant_state)
++            # A fused expert stack keeps its 3D shape beside the quant state.
++            dense = dense.reshape(getattr(param, "_original_shape", None) or dense.shape)
++        else:
++            dense = param.data.float() * (scale.to(param.device).view(-1, 1) / 127.0)
++        out.pop(f"{base}.SCB", None)
++        out.pop(f"{base}.weight_format", None)
++        out[name] = dense.to(device = "cpu", dtype = dtype)
++    return out
++
++
+ def quantized_base_format(model):
+     quant = _quantization_config(model)
+     if quant is None:
+@@ -176,6 +226,10 @@ def write_base_checkpoint_16bit(
+     folder = _unchanged_checkpoint_folder(model, token)
+     if folder is None or not _zoo_decodes(folder):
+         return False
++    from .loader_utils import checkpoint_folder_quant_method
++
++    if checkpoint_folder_quant_method(folder) == "bitsandbytes":
++        return False  # already 4-bit or 8-bit on disk: decoded from the loaded weights instead
+     from ..save import _merge_base_resolver
+     from .modelopt_nvfp4 import _source_is_modelopt_nvfp4
+ 
+@@ -253,6 +307,8 @@ def dense_state_dict(
+     dtype = None,
+ ):
+     dtype = dtype or _export_dtype(model)
++    if state_dict is None and has_bnb_weights(model):
++        return _dense_bnb_state_dict(model, dtype)
+     state_dict = model.state_dict() if state_dict is None else state_dict
+     return _dense_state_dict(state_dict, _quantization_config(model), dtype)
+ 
+diff --git a/unsloth/save.py b/unsloth/save.py
+index bd5cea0acb..1318ac79e5 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -5040,10 +5040,18 @@ def _gguf_reused_checkpoint_dir(model, state_dict = None):
+             folder = _offloaded_hub_snapshot(model, name_or_path)
+         if folder is None or _vocab_resized_since_load(model, folder):
+             return None
++        from unsloth.models.loader_utils import checkpoint_folder_quant_method
+         from unsloth.models.quantized_base_export import quantized_base_format
+ 
+-        # llama.cpp's converter reads FP8 but not compressed-tensors NVFP4 weights: those are written as 16-bit first.
+-        if quantized_base_format(model) in ("nvfp4-pack-quantized", "mixed-precision"):
++        # llama.cpp's converter reads FP8 but not compressed-tensors NVFP4 or bitsandbytes files: those are written as 16-bit first.
++        if (
++            quantized_base_format(model)
++            in (
++                "nvfp4-pack-quantized",
++                "mixed-precision",
++            )
++            or checkpoint_folder_quant_method(folder) == "bitsandbytes"
++        ):
+             return None
+         return folder
+     except Exception:
+@@ -6119,12 +6127,14 @@ def unsloth_save_pretrained_gguf(
+             from unsloth.models.gguf_packed import is_gguf_packed_model, write_gguf_dense_base
+             from unsloth.models.quantized_base_export import (
+                 dense_state_dict,
++                has_bnb_weights,
+                 quantized_base_format,
+                 saved_as_dense,
+                 write_base_checkpoint_16bit,
+             )
+ 
+             quantized_format = quantized_base_format(self)
++            bnb_weights = state_dict is None and has_bnb_weights(self)
+             if is_gguf_packed_model(self):
+                 # Packed GGUF linears are uint8 blocks to save_pretrained: the converter reads the dequantized
+                 # (and any merged) weights instead.
+@@ -6174,11 +6184,11 @@ def unsloth_save_pretrained_gguf(
+                 os.makedirs(save_directory, exist_ok = True)
+                 # `gguf_directory` can point anywhere, and freeing bytes on one filesystem does nothing for a quantize pass writing to another: without this the merge could be deleted for a destination it cannot help, data gone and the export still out of space.
+                 try:
+-                    if quantized_format is not None:
++                    if quantized_format is not None or bnb_weights:
+                         state_dict = dense_state_dict(self, state_dict)
+                     _dense = (
+                         saved_as_dense(self, state_dict, save_directory)
+-                        if quantized_format is not None
++                        if quantized_format is not None or bnb_weights
+                         else nullcontext()
+                     )
+                     with _internal_mtp_save(), _gguf_dense_load_saveable(self), _dense:
+@@ -9324,14 +9334,16 @@ def unsloth_generic_save(
+ 
+         from unsloth.models.quantized_base_export import (
+             dense_state_dict,
++            has_bnb_weights,
+             quantized_base_format,
+             saved_as_dense,
+             write_base_checkpoint_16bit,
+         )
+ 
+         _dense_base = "16bit" in save_method and quantized_base_format(model) is not None
++        _bnb_weights = "16bit" in save_method and state_dict is None and has_bnb_weights(model)
+         if (
+-            _dense_base
++            (_dense_base or _bnb_weights)
+             and state_dict is None
+             and variant is None
+             and safe_serialization is not False
+@@ -9361,7 +9373,7 @@ def unsloth_generic_save(
+                 "`safe_serialization = False` was not applied and the export is not a pickle."
+             )
+         is_qwen3_5_vlm = _is_qwen3_5_vlm(model)
+-        if _dense_base:
++        if _dense_base or _bnb_weights:
+             state_dict = dense_state_dict(
+                 model, state_dict, dtype = torch.float32 if _requests_float32(dtype) else None
+             )
+@@ -10505,7 +10517,10 @@ def _unsloth_save_torchao_with_given_config(
+     staging = tempfile.mkdtemp(prefix = ".unsloth-torchao-", dir = staging_parent)
+     try:
+         arguments["save_directory"] = staging
+-        if not isinstance(model, PeftModelForCausalLM) and not isinstance(model, PeftModel):
++        from unsloth.models.quantized_base_export import has_bnb_weights
++
++        # A merged and unloaded 4-bit / 8-bit model still holds codes, which torchao cannot quantize: write 16-bit.
++        if not isinstance(model, PeftModel) and not has_bnb_weights(model):
+             model.save_pretrained(staging)
+             tokenizer.save_pretrained(staging)
+         else:
