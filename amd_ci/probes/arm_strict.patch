@@ -1,0 +1,225 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index e0048884ae..1bfe66d403 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -3216,6 +3216,17 @@ def _with_joined_replies(messages: list, into_calls: bool = True) -> list:
+     return out
+ 
+ 
++def _with_parted_users(messages: list) -> list:
++    """A short reply between a tool result and a user turn (a notice of the tool loop, or the next question
++    after a run that was stopped or failed), and two user turns in a row as one."""
++    out: list = []
++    for message in messages:
++        if message.get("role") == "user" and out and out[-1].get("role") == "tool":
++            out.append({"role": "assistant", "content": "I have the result."})
++        out.append(message)
++    return coalesce_consecutive_user_turns(out, join_text_seam = True)
++
++
+ @functools.lru_cache(maxsize = 256)
+ def _template_takes(template: str, turns: tuple) -> Optional[bool]:
+     """None when ``template`` refuses the turns, else whether it shows the text beside every call."""
+@@ -3244,9 +3255,16 @@ def _template_takes(template: str, turns: tuple) -> Optional[bool]:
+     return None
+ 
+ 
++_BEFORE_A_USER_TURN = {
++    ("tool", "user"): (("user", None), ("assistant", 1), ("tool", None), ("user", None)),
++    ("user", "user"): (("user", None), ("user", None)),
++}
++
++
+ def turns_the_template_takes(messages: list, template: Optional[str]) -> list:
+-    """The turns as ``template`` wants them. Replies in a row and a reply at the start, as in an imported
+-    chat, change only where it refuses them, so no other prompt does."""
++    """The turns as ``template`` wants them. Replies in a row, a reply at the start, as in an imported
++    chat, and a user turn after a tool result or another user turn change only where it refuses them, so
++    no other prompt does."""
+     from core.inference.mcp_images import prepare_image_turn_boundaries
+     from utils.current_date_prompt_settings import date_as_own_turns
+ 
+@@ -3254,7 +3272,13 @@ def turns_the_template_takes(messages: list, template: Optional[str]) -> list:
+     if not isinstance(template, str) or not all(isinstance(m, dict) for m in messages):
+         return messages
+     joined = _with_joined_replies(messages)
+-    if len(joined) == len(messages) and all(map(operator.is_, joined, messages)):
++    # Asked of a short chat, once per template: the probe below renders the whole one.
++    refused = any(
++        _template_takes(template, turns) is None
++        for pair, turns in _BEFORE_A_USER_TURN.items()
++        if pair in {(a.get("role"), b.get("role")) for a, b in zip(messages, messages[1:])}
++    )
++    if not refused and len(joined) == len(messages) and all(map(operator.is_, joined, messages)):
+         return messages
+ 
+     def takes(chat):
+@@ -3272,7 +3296,11 @@ def turns_the_template_takes(messages: list, template: Optional[str]) -> list:
+     if takes(joined):
+         return joined
+     parted = _with_joined_replies(messages, into_calls = False)
+-    return next((chat for chat in (parted, joined) if takes(chat) is not None), messages)
++    for chats in (parted, joined), map(_with_parted_users, (parted, joined)):
++        chat = next((chat for chat in chats if takes(chat) is not None), None)
++        if chat is not None:
++            return chat
++    return messages
+ 
+ 
+ def messages_with_attached_image(
+diff --git a/studio/backend/core/inference/instruction_pin.py b/studio/backend/core/inference/instruction_pin.py
+index 68b94987ad..06fc9d1199 100644
+--- a/studio/backend/core/inference/instruction_pin.py
++++ b/studio/backend/core/inference/instruction_pin.py
+@@ -109,19 +109,6 @@ def _has_non_text_part(message: dict) -> bool:
+     )
+ 
+ 
+-# How the user turns begin that Studio itself adds in a tool run. Never the user's words, so a
+-# compaction must not carry them on as a request.
+-_STUDIO_NOTICE = re.compile(
+-    r"One earlier request to call tool '|The call to tool '[^']*' was not executed"
+-    r"|\d+ more tool call\(s\) in this batch were not executed"
+-    r"|You have access to enabled tools\. If a tool is needed"
+-    r"|You have used all available tool calls\. Based on"
+-    r"|The previous turn reached the context limit during reasoning\."
+-    r"|render_html completed successfully earlier|ask_user already asked the user a question"
+-    r"|Continue the task from the saved draft\.$|Continue work\. Check the unfinished calls"
+-)
+-
+-
+ def is_substantive(message: dict, *, min_chars: int = INSTRUCTION_MIN_CHARS) -> bool:
+     """Whether a user message is an instruction rather than a nudge to keep going."""
+     if message.get("role") != "user" or goes_on_from_notes(message):
+@@ -129,7 +116,7 @@ def is_substantive(message: dict, *, min_chars: int = INSTRUCTION_MIN_CHARS) ->
+     if _has_non_text_part(message):
+         return True
+     text = _text_of(message).strip()
+-    if len(text) < min_chars or _STUDIO_NOTICE.match(text):
++    if len(text) < min_chars:
+         return False
+     normalised = _PUNCTUATION.sub(" ", text.lower()).strip()
+     return normalised not in _CONTINUATIONS
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 12fdf2b756..7aa2402332 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -69170,26 +69170,6 @@ class LlamaCppBackend:
+                 )
+             return True
+ 
+-        def _user_turn_rewrites_run() -> bool:
+-            """Whether the template renders this tool run anew once a user turn follows it (Qwen drops the
+-            thoughts, Mistral moves the tools), so that the server would read the run again, or refuses
+-            a user turn there."""
+-            if not conversation or conversation[-1].get("role") != "tool":
+-                return False
+-
+-            def _render(messages):
+-                body = {
+-                    "messages": self._countable_messages(messages),
+-                    "tools": llama_grammar_tools(safe_tools or []),
+-                    "chat_template_kwargs": _reasoning_kw or {},
+-                    "add_generation_prompt": False,
+-                }
+-                return (self._llama_post_json("/apply-template", body) or {}).get("prompt")
+-
+-            before = _render(conversation)
+-            after = _render([*conversation, {"role": "user", "content": "."}])
+-            return bool(before) and not (after or "").startswith(before.rstrip())
+-
+         # Forced first-pass RAG so doc questions do not lose to web_search; skipped only in ask mode, where retrieval would prompt.
+         from core.inference.chat_template_helpers import (
+             forced_tool_name,
+@@ -71753,6 +71733,12 @@ class LlamaCppBackend:
+                                 f"model responded without calling tools "
+                                 f"({len(_stripped)} chars)"
+                             )
++                            # Merge into a resumed partial to keep role alternation.
++                            append_assistant_turn(
++                                conversation,
++                                {"role": "assistant", "content": _stripped},
++                                continue_final_message = continue_final_message,
++                            )
+                             available_tool_names = [
+                                 (tool.get("function") or {}).get("name")
+                                 for tool in active_tools
+@@ -71761,24 +71747,12 @@ class LlamaCppBackend:
+                             available_tool_names = [name for name in available_tool_names if name]
+                             tool_hint = " or ".join(available_tool_names) or "an available tool"
+                             _forced_tool_call_pending = True
+-                            if not (
+-                                _user_turn_rewrites_run()
+-                                and _attach_internal_feedback_to_tool_result(
+-                                    _reprompt_to_act_message(tool_hint)
+-                                )
+-                            ):
+-                                # Merge into a resumed partial to keep role alternation.
+-                                append_assistant_turn(
+-                                    conversation,
+-                                    {"role": "assistant", "content": _stripped},
+-                                    continue_final_message = continue_final_message,
+-                                )
+-                                conversation.append(
+-                                    {
+-                                        "role": "user",
+-                                        "content": _reprompt_to_act_message(tool_hint),
+-                                    }
+-                                )
++                            conversation.append(
++                                {
++                                    "role": "user",
++                                    "content": _reprompt_to_act_message(tool_hint),
++                                }
++                            )
+                             _fu_r = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+                             _accumulated_completion_tokens += _fu_r.get("completion_tokens", 0)
+                             _it_r = _iter_timings or {}
+@@ -73508,23 +73482,22 @@ class LlamaCppBackend:
+                             },
+                         )
+                     )
+-                # A notice goes to the end of the newest result when that is of the SAME tool (gemma-4.jinja
+-                # labels a result by its tool), or when a user turn would change the run before it. A step
+-                # of which nothing ran is then taken back. The retry notice for skipped calls keeps its
+-                # turn: read as the tail of a result, the calls were not made again.
+-                if (
+-                    deferred_noop_msgs
+-                    and not _over_cap
+-                    and (
+-                        assistant_appended
+-                        and deferred_noop_tools == {conversation[-1].get("name")}
+-                        or _user_turn_rewrites_run()
+-                    )
+-                    and _attach_internal_feedback_to_tool_result(
++                # Mixed batch: fold feedback into the real tool result, not a new user turn
++                # (templates hide this turn's reasoning), only if SAME tool (gemma-4.jinja labels
++                # result by tool name); retry notice for skipped calls never folded: read as result
++                # tail, calls not re-issued.
++                _fold_target_matches = (
++                    not _over_cap
++                    and len(deferred_noop_tools) == 1
++                    and bool(conversation)
++                    and conversation[-1].get("role") == "tool"
++                    and conversation[-1].get("name") in deferred_noop_tools
++                )
++                if deferred_noop_msgs and assistant_appended and _fold_target_matches:
++                    if not _attach_internal_feedback_to_tool_result(
+                         deferred_nudge_text(deferred_noop_msgs)
+-                    )
+-                ):
+-                    pass
++                    ):
++                        append_deferred_nudges(conversation, deferred_noop_msgs)
+                 elif deferred_noop_msgs and assistant_appended:
+                     append_deferred_nudges(conversation, deferred_noop_msgs)
+                 else:
+@@ -73561,7 +73534,7 @@ class LlamaCppBackend:
+                     _limit_text = tool_call_limit_nudge(
+                         _final_over_cap, _MAX_TOOL_CALLS_PER_TURN, final = True
+                     )["content"]
+-                    # Same rule: only into a result of the same tool.
++                    # Same rule as _fold_target_matches.
+                     _limit_names = {
+                         (_tc.get("function") or {}).get("name") for _tc in _final_over_cap
+                     }
