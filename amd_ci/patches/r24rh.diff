@@ -1,0 +1,116 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index b927f2c47bb..ea42123484f 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -5522,8 +5522,9 @@ def _rdna_parity_run(
+     try:
+         import torch
+ 
+-        from .diffusion_native_w8a8_rdna import first_start, prepare
++        from .diffusion_native_w8a8_rdna import first_start, load_card_libraries, prepare
+ 
++        load_card_libraries()  # this thread and its builds launch beside the pipeline's imports
+         device = torch.device("cuda", int(index))
+         if attention is not None and first_start(device):
+             from .diffusion_int8_attention import prebuild_check_kernels
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 1b959bd80f8..426e0f2b89d 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -920,6 +920,16 @@ def _build_one(job: tuple, device: Any) -> None:
+     _launch_rotq(kern, x2, h, q, s, 1, ng, g, bm, bk, per, group, _rotq_warps_for(device), stages)
+ 
+ 
++def load_card_libraries() -> None:
++    """Load bitsandbytes' library before this process launches kernels from several threads. It registers its own
++    kernels with HIP while it loads: beside the first launches of the build threads both waited for each other for good
++    (gfx1151 Linux, an INT8 load whose files were on disk, before diffusers was imported). Never raises."""
++    try:
++        import bitsandbytes  # noqa: F401 - needs only torch; an import running on another thread is waited for
++    except Exception:  # noqa: BLE001 - missing or broken: diffusers goes on without it as well
++        pass
++
++
+ def _build_probe_kernels(device: Any, stop: Any = None) -> Optional[dict]:
+     """Build the probe's kernels on ``parallel_build_workers()`` threads; the probe's own launches then hit Triton's
+     cache. Stats ``{"built", "jobs", "threads", "s"}``, or None when off. Never raises (a build that fails here is
+@@ -934,6 +944,7 @@ def _build_probe_kernels(device: Any, stop: Any = None) -> Optional[dict]:
+         jobs = _probe_build_jobs(device)
+         if not jobs:
+             return None
++        load_card_libraries()
+         t0 = time.perf_counter()
+ 
+         def one(job: tuple) -> bool:
+diff --git a/studio/backend/tests/test_diffusion_early_probe_prewarm.py b/studio/backend/tests/test_diffusion_early_probe_prewarm.py
+index 6f4d8a15d35..a1f81860876 100644
+--- a/studio/backend/tests/test_diffusion_early_probe_prewarm.py
++++ b/studio/backend/tests/test_diffusion_early_probe_prewarm.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import ast
++import sys
+ import threading
+ import time
+ import types
+@@ -166,6 +167,34 @@ def test_rocm_first_start_builds_the_attention_check_beside_the_parity_probe(mon
+     assert len(built) == 1 and len(seen) == 2
+ 
+ 
++def test_no_thread_uses_the_card_before_the_bitsandbytes_library_is_loaded(monkeypatch, tmp_path):
++    """Loaded beside the first launches, bitsandbytes' library and those launches waited for each other for good."""
++    import core.inference.diffusion_int8_attention as attention
++    import core.inference.diffusion_native_w8a8_rdna as rdna
++
++    order = []
++    monkeypatch.setattr(gemm, "_test_order", order, raising = False)
++    (tmp_path / "bitsandbytes.py").write_text(
++        "import time\n"
++        "from core.inference import diffusion_int8_gemm as gemm\n"
++        "time.sleep(0.2)\n"
++        "gemm._test_order.append('library')\n"
++    )
++    monkeypatch.syspath_prepend(str(tmp_path))
++    for name in [n for n in sys.modules if n.split(".")[0] == "bitsandbytes"]:
++        monkeypatch.delitem(sys.modules, name)
++    _rdna(monkeypatch)
++    monkeypatch.setattr(rdna, "first_start", lambda device: True)
++    monkeypatch.setattr(rdna, "prepare", lambda *a: order.append("probe"))
++    monkeypatch.setattr(attention, "prebuild_check_kernels", lambda *a: order.append("builds"))
++    try:
++        assert gemm.start_early_probe_prewarm(0, rotated = True, producer = False, attention = (32, 128))
++        gemm.join_early_probe_prewarm(0)
++    finally:
++        sys.modules.pop("bitsandbytes", None)
++    assert order[0] == "library" and sorted(order[1:]) == ["builds", "probe"]
++
++
+ def test_the_join_waits_for_the_attention_builds(monkeypatch):
+     import core.inference.diffusion_int8_attention as attention
+     import core.inference.diffusion_native_w8a8_rdna as rdna
+diff --git a/studio/backend/tests/test_diffusion_rdna_parallel_build.py b/studio/backend/tests/test_diffusion_rdna_parallel_build.py
+index 1dbd3e7327b..76a38a53566 100644
+--- a/studio/backend/tests/test_diffusion_rdna_parallel_build.py
++++ b/studio/backend/tests/test_diffusion_rdna_parallel_build.py
+@@ -181,6 +181,20 @@ def test_a_stop_during_the_builds_decides_nothing(fake_card, monkeypatch):
+     assert rdna.prepare() is True and order[-1][0] == "probe"
+ 
+ 
++def test_the_card_libraries_load_before_the_pool_starts(fake_card, monkeypatch):
++    order, build_one = [], rdna._build_one
++
++    def build(job, device):
++        order.append("build")
++        build_one(job, device)
++
++    monkeypatch.setattr(rdna, "load_card_libraries", lambda: order.append("library"))
++    monkeypatch.setattr(rdna, "_build_one", build)
++    monkeypatch.setenv(rdna.PARALLEL_BUILD_ENV, "4")
++    assert rdna._build_probe_kernels(torch.device("cpu"))["built"]
++    assert order.count("library") == 1 and order[0] == "library"
++
++
+ def test_builds_run_on_the_pool_threads(fake_card, monkeypatch):
+     names = set()
+     kern = rdna._kernels()
