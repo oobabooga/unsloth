@@ -1,0 +1,200 @@
+diff --git a/studio/backend/core/inference/chat_templates.py b/studio/backend/core/inference/chat_templates.py
+index 070efa9e62..58bbef0b62 100644
+--- a/studio/backend/core/inference/chat_templates.py
++++ b/studio/backend/core/inference/chat_templates.py
+@@ -67,6 +67,14 @@ def load_bundled_chat_template(name: str) -> str:
+     return (_ASSETS_DIR / name).read_text(encoding = "utf-8")
+ 
+ 
++def is_bundled_chat_template(template: str) -> bool:
++    """Studio's own replacement for a GGUF's template, not a text the user chose."""
++    return any(
++        template == load_bundled_chat_template(name)
++        for name in (_GEMMA4_TEMPLATE_FILE, _GEMMA4_EDGE_TEMPLATE_FILE)
++    )
++
++
+ def resolve_effective_chat_template_override(
+     *,
+     model_identifier: Optional[str],
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index ce59b0a3fc..7d233195e6 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -3611,9 +3611,13 @@ def _single_text(content: Any) -> Optional[str]:
+     return None
+ 
+ 
+-@functools.lru_cache(maxsize = 8)
+-def _template_replays_past_thought(template: str, preserve_thinking: bool) -> bool:
+-    """Whether a past non-tool turn's reasoning reaches the render; Gemma 4 keeps only tool-call turns'."""
++@functools.lru_cache(maxsize = 32)
++def _template_replays_past_thought(
++    template: str,
++    preserve_thinking: bool,
++    tool_turn: bool = False,
++) -> bool:
++    """Whether a past turn's reasoning reaches the render; Gemma 4 keeps only tool-call turns'."""
+     from core.inference.chat_template_helpers import compile_runtime_chat_template
+ 
+     marker = "unsloth-promoted-thought-probe"
+@@ -3622,6 +3626,13 @@ def _template_replays_past_thought(template: str, preserve_thinking: bool) -> bo
+         {"role": "assistant", "content": "", "reasoning_content": marker},
+         {"role": "user", "content": "q2"},
+     ]
++    if tool_turn:
++        call = {"name": "probe", "arguments": {"arg": "value"}}
++        messages[1]["tool_calls"] = [{"id": "probe0001", "type": "function", "function": call}]
++        messages[2:2] = [
++            {"role": "tool", "tool_call_id": "probe0001", "name": "probe", "content": "r"},
++            {"role": "assistant", "content": "a"},
++        ]
+     try:
+         rendered = compile_runtime_chat_template(template, trim_blocks = True).render(
+             messages = messages,
+@@ -3634,6 +3645,15 @@ def _template_replays_past_thought(template: str, preserve_thinking: bool) -> bo
+     return marker in rendered
+ 
+ 
++def _preserve_thinking_works(template: str) -> bool:
++    """Whether preserve_thinking brings back an earlier thought that the template otherwise drops."""
++    return any(
++        _template_replays_past_thought(template, True, tool_turn)
++        and not _template_replays_past_thought(template, False, tool_turn)
++        for tool_turn in (False, True)
++    )
++
++
+ # Below this a real answer can equal its thought by chance ("4", "Yes."), and the copy costs little.
+ _PROMOTED_THOUGHT_MIN_CHARS = 64
+ 
+@@ -4499,7 +4519,7 @@ def _extract_model_size_b(model_id: str):
+ _REASONING_EFFORT_SCALE = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+ _TEMPLATE_OFF_EFFORT_ALIASES = ("off", "no_think")
+ 
+-# Anchored so Qwen40, Qwen3.80 and Qwen4.1 don't inherit the preserve_thinking default.
++# Anchored so Qwen40, Qwen3.80 and Qwen4.1 don't inherit the high effort default.
+ _QWEN38_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])qwen(?:3\.8|4)(?:$|[-_/\\])", re.IGNORECASE)
+ _QWEN38_NAME_RE = re.compile(r"(?:^|[^a-z0-9])qwen3\.8(?:$|[-_/\\\s])", re.IGNORECASE)
+ 
+@@ -4849,10 +4869,10 @@ def detect_reasoning_flags(
+             flags["reasoning_always_on"] = True
+             _log(f"{prefix}model always reasons (<think> tags in template)")
+ 
+-    # preserve_thinking is an independent kwarg on some Qwen templates that keeps prior <think> blocks.
++    # On wherever it works: a model that no longer sees its earlier thoughts works them out again.
+     if "preserve_thinking" in tpl:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = bool(_QWEN38_MODEL_RE.search(model_identifier or ""))
++        flags["preserve_thinking_default"] = isinstance(tpl, str) and _preserve_thinking_works(tpl)
+         _log(f"{prefix}model supports preserve_thinking")
+ 
+     from core.inference.template_capabilities import template_supports_tools
+@@ -57116,6 +57136,7 @@ class LlamaCppBackend:
+                     logger.info(f"Using custom chat template file: {self._chat_template_file.name}")
+ 
+                 # Qwen3.5 Small tier (<=9B) defaults reasoning off, and the templates match so it is a launch flag; always-on templates ignore the kwarg, so skip them
++                reasoning_kw = None
+                 if self._supports_reasoning and not self._reasoning_always_on:
+                     thinking_default = _default_thinking_for_identifier(model_identifier)
+                     # argv beats the env `unsloth start` pins these through, so repeat it.
+@@ -57129,24 +57150,24 @@ class LlamaCppBackend:
+                         "enable_thinking",
+                         not reasoning_effort_is_off(reasoning_kw.get("reasoning_effort")),
+                     )
+-                    # preserve_thinking is independent of the thinking gate.
+-                    # Qwen3.8 defaults it on; Qwen3.6, Gemma 4, and every other
+-                    # supporting family keep the existing off default. The
+-                    # frontend receives the same resolved value via load/status.
+-                    # An override takes the default its own text renders, and an explicit
+-                    # --[no-]reasoning-preserve beats both: llama.cpp applies this kwarg
+-                    # after that flag, so it would otherwise undo it (#15115).
+-                    if self._supports_preserve_thinking:
+-                        if chat_template_override:
+-                            self._preserve_thinking_default = (
+-                                _template_preserves_thinking_by_default(
+-                                    chat_template_override, reasoning_kw
+-                                )
+-                            )
+-                        _preserve = _reasoning_preserve_from_args_or_env(extra_args, env)
+-                        if _preserve is not None:
+-                            self._preserve_thinking_default = _preserve
+-                        reasoning_kw["preserve_thinking"] = self._preserve_thinking_default
++                # A user's own template takes the default its text renders, and an explicit
++                # --[no-]reasoning-preserve beats both: llama.cpp applies this kwarg
++                # after that flag, so it would otherwise undo it (#15115).
++                if self._supports_preserve_thinking:
++                    from core.inference.chat_templates import is_bundled_chat_template
++
++                    reasoning_kw = dict(reasoning_kw or {})
++                    if chat_template_override and not is_bundled_chat_template(
++                        chat_template_override
++                    ):
++                        self._preserve_thinking_default = _template_preserves_thinking_by_default(
++                            chat_template_override, reasoning_kw
++                        )
++                    _preserve = _reasoning_preserve_from_args_or_env(extra_args, env)
++                    if _preserve is not None:
++                        self._preserve_thinking_default = _preserve
++                    reasoning_kw["preserve_thinking"] = self._preserve_thinking_default
++                if reasoning_kw is not None:
+                     _reasoning_args = _build_launch_reasoning_args(server_caps, reasoning_kw)
+                     cmd.extend(_reasoning_args)
+                     logger.info(
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 27f4d5c46e..57bf95ab20 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -4940,6 +4940,13 @@ def _sf_rendered_features(
+     ):
+         return _detect_safetensors_features(backend, shipped, **kwargs), shipped
+     features = _detect_safetensors_features(backend, override, **kwargs)
++    # As for a GGUF, a user's own template takes the default its text renders.
++    if features.get("preserve_thinking_default"):
++        from core.inference.llama_cpp import _template_preserves_thinking_by_default
++
++        features["preserve_thinking_default"] = _template_preserves_thinking_by_default(
++            override, {"enable_thinking": True}
++        )
+     if features.get("supports_tools") or model_info.get("is_vision"):
+         return features, override
+     fallback = _detect_safetensors_features(backend, shipped, **kwargs)
+@@ -4950,6 +4957,12 @@ def _sf_rendered_features(
+     return dict(features, supports_tools = True), override
+ 
+ 
++def _fill_preserve_thinking(payload, flags) -> None:
++    """A request without the field renders with the default that load and status report."""
++    if payload.preserve_thinking is None and (flags or {}).get("preserve_thinking_default"):
++        payload.preserve_thinking = True
++
++
+ def _detect_safetensors_features(
+     backend,
+     chat_template: Optional[str],
+@@ -42290,6 +42303,8 @@ async def produce_openai_chat_completions(
+             )
+         from routes.managed_engine_chat import managed_tool_chat
+ 
++        _fill_preserve_thinking(payload, _sf_model_info.get("reasoning_flags"))
++
+         response = await managed_tool_chat(
+             payload,
+             request,
+@@ -42479,6 +42494,7 @@ async def produce_openai_chat_completions(
+             prefer_tool_use = False,
+         )
+ 
++    _fill_preserve_thinking(payload, _sf_features)
+     # The safetensors thinking mode is only known from the template classified above.
+     if _sf_features.get("supports_reasoning"):
+         _fill_recommended_sampling_openai(
+@@ -51573,6 +51589,8 @@ async def _mlx_count_chat_tokens(
+         return None
+     _refuse_resident_count(entry)
+     managed = is_managed_engine(entry.get("engine"))
++    if not managed:
++        _fill_preserve_thinking(payload, _sf_rendered_features(backend, entry)[0])
+     if entry.get("engine") == "sglang":
+         raise HTTPException(
+             status_code = 503,
