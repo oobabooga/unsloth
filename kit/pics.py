@@ -6,6 +6,7 @@ shapes  a portrait and a landscape picture with as many tokens in ONE request, b
 RULE (fixed 12-25 07:50 PST, before any run of the hotfix), the same for all parts: WRONG = the answer misses what the reference names, or its probabilities are others: over the tokens that both replies share, plus the first one that
 differs, the share of probability that moved (half the sum of |p - q| over the 20 best tokens) is above 0.3 somewhere. Measured on the first token: the fault 0.93 to 0.97, healthy runs at most 0.10 (two slots, T4 and CPU; the largest
 log probability of a tail token can differ by 1.4 there, in b13656-mix-4a00bd3 and b13683-mix-ca6b126 alike: another split of the prompt). A picture that the reference itself misreads counts only by the probabilities (NOTE).
+Tokens are compared by their number, not their text (the version 6121dde3 did it by text and was wrong at the end of a reply). shapes proves something only if the CONTROL lines differ: Gemma 4 yes, Qwen3.5 no (it places pictures by width and height).
 NOISE lines (no verdict): the slots part again with another text beside the pictures.
 The card must hold the model: every server log needs a "CUDA0 / Vulkan0 / ROCm0 / MTL0 model buffer size" of more than 100 MiB, else the run is VOID (exit 2). WANT=CUDA (Vulkan, ROCm, MTL) asks for that one, WANT=cpu switches it off.
 The last line of a run is "VERDICT PICS NAME ALL PASS" or "... ALL NOT GREEN"; exit 0 / 1 (2 = VOID: server did not start, or no card)."""
@@ -30,7 +31,7 @@ def http(p, b=None, t=900): return json.load(urllib.request.urlopen(urllib.reque
 def ask(g, q=None, n=48):
     ps = g if isinstance(g, (list, tuple)) else [g] if g else []; m = [dict(type="image_url", image_url=dict(url="data:image/png;base64," + x)) for x in ps] + [dict(type="text", text=q or (Q if ps else "Name three colours."))]
     j = http("/v1/chat/completions", dict(messages=[dict(role="user", content=m)], max_tokens=n, temperature=0, seed=42, cache_prompt=False, logprobs=True, top_logprobs=20, chat_template_kwargs=dict(enable_thinking=False)))["choices"][0]
-    L = j["logprobs"]["content"]; return {"text": ((j["message"].get("reasoning_content") or "") + " " + (j["message"].get("content") or "")).strip(), "tok": [x.get("token") for x in L], "top": [{t["token"]: t["logprob"] for t in x["top_logprobs"]} for x in L]}
+    L = j["logprobs"]["content"]; return {"text": ((j["message"].get("reasoning_content") or "") + " " + (j["message"].get("content") or "")).strip(), "tok": [x["id"] for x in L], "top": [{str(t["id"]): t["logprob"] for t in x["top_logprobs"]} for x in L], "twice": sum(len({t["id"] for t in x["top_logprobs"]}) != len(x["top_logprobs"]) for x in L)}   # by number: several special tokens have the same empty text
 def free():
     with socket.socket() as x: x.bind(("127.0.0.1", 0)); return x.getsockname()[1]
 def server(name, run, more=(), env=""):
@@ -58,7 +59,7 @@ def tv(p, q): f = lambda d, t: math.exp(d[t]) if t in d else 0.0; return 0.5 * s
 def far(a, b):   # (largest share of probability that moved over the common start of both replies and the first token after it, number of tokens compared)
     n = 0
     while n < min(len(a["tok"]), len(b["tok"])) and a["tok"][n] == b["tok"][n]: n += 1
-    k = min(n + 1, len(a["top"]), len(b["top"])); return max([tv(a["top"][i], b["top"][i]) for i in range(k)] or [1.0]), k
+    k = min(n + 1, len(a["top"]), len(b["top"])); assert k and not a["twice"] and not b["twice"], "no scores, or one token twice in a list"; return max([tv(a["top"][i], b["top"][i]) for i in range(k)] or [1.0]), k
 GOOD = []
 def one(part, what, a, b, w, bad):
     d, k = far(a, b); good = right(a["text"], w); GOOD.append(good); ok = d <= 0.3 and (right(b["text"], w) or not good); print("PICS %s %s, %s: %s, moved %.3f (%d tokens)%s | reference: %s | here: %s" % (N, part, what, "ok" if ok else "WRONG", d, k, "" if good else " NOTE: the reference misreads it too", short(a["text"], 150), short(b["text"], 150)), flush=True)
