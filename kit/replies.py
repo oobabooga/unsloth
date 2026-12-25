@@ -1,0 +1,29 @@
+"""Same prompt again and again through llama-server at temperature 0, pauses between replies; compares text and probabilities. argv: SERVER MODEL REPLIES PORT OUT"""
+import collections, hashlib, json, random, subprocess, sys, time, urllib.request
+srv, model, N, port, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]; log = open(out + ".server.log", "w")
+p = subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "4096", "-np", "1", "--port", str(port), "--host", "127.0.0.1", "--no-webui"], stdout=log, stderr=log)
+def call(path, body=None, t=120):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode() if body else None, headers={"Content-Type": "application/json"}); return json.loads(urllib.request.urlopen(r, timeout=t).read())
+try:
+    for _ in range(300):
+        try:
+            if call("/health", t=3).get("status") == "ok": break
+        except Exception: pass
+        if p.poll() is not None: print("REPLIES server ended", p.returncode); sys.exit(4)
+        time.sleep(1)
+    prompt = "Write a short story about a lighthouse keeper who finds a map. " * 12 + "\nStory:"; R = []; P = []; random.seed(1)
+    for i in range(N):
+        time.sleep(random.choice([0, 0.005, 0.02, 0.1])); a = call("/completion", {"prompt": prompt, "n_predict": 48, "temperature": 0, "seed": 1, "cache_prompt": i % 2 == 1, "n_probs": 5, "ignore_eos": True})
+        pr = [[round(t.get("logprob", 0), 7), [(q.get("id"), round(q.get("logprob", 0), 7)) for q in t.get("top_logprobs", [])]] for t in a.get("completion_probabilities", [])]
+        P.append(pr); R.append((i % 2, a["content"], hashlib.md5(json.dumps(pr).encode()).hexdigest()))
+    for side, nm in ((0, "whole prompt read again"), (1, "prompt kept")):
+        T = collections.Counter(r[1] for r in R if r[0] == side); H = collections.Counter(r[2] for r in R if r[0] == side); n = sum(T.values())
+        print("REPLIES", nm, "replies", n, "text differs", n - T.most_common(1)[0][1], "probabilities differ", n - H.most_common(1)[0][1], "kinds", len(T), len(H), flush=True)
+    common = collections.Counter(r[2] for r in R).most_common(1)[0][0]; ref = P[[r[2] for r in R].index(common)]
+    for i, r in enumerate(R):
+        if r[2] != common:
+            j = next((j for j, (x, y) in enumerate(zip(P[i], ref)) if x != y), -1); print("  ODD reply", i, "prompt kept" if r[0] else "read again", "first other token", j, "logprob", P[i][j][0], "instead of", ref[j][0], "top", P[i][j][1][:2], ref[j][1][:2], flush=True)
+finally:
+    p.terminate()
+    try: p.wait(20)
+    except Exception: p.kill()
