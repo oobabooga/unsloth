@@ -1,0 +1,749 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index 2ab05ca929..10f35e0ff8 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -1418,9 +1418,7 @@ def renderer_reasoning_flags(target) -> Optional[dict]:
+     dropped = render(_RENDERER_PROBE_HISTORY, enable_thinking = True, preserve_thinking = False)
+     if kept is not None and dropped is not None and kept != dropped:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = (
+-            render(_RENDERER_PROBE_HISTORY, enable_thinking = True) == kept
+-        )
++        flags["preserve_thinking_default"] = True
+     return flags
+ 
+ 
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 08d96eed4a..96bab88f1d 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -43,6 +43,9 @@ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
+     _IMAGE_PART_TYPES,
+     _OMITTED_TOOL_EXCHANGE,
++    WithoutThought,
++    counted_without_thoughts,
++    source_of,
+     _calibrated_total,
+     _counted_overflow,
+     _reply_floor,
+@@ -875,6 +878,132 @@ def fit_keeping_requests(fit: Callable, messages: list[dict], **kwargs):
+     return fitted
+ 
+ 
++def _thought_can_go(message: dict) -> bool:
++    """A thought without an answer or call is one that was cut and has to go on."""
++    return bool(
++        message.get("role") == "assistant"
++        and message.get("reasoning_content")
++        and (message.get("tool_calls") or _text_of(message).strip())
++    )
++
++
++def fit_old_thoughts_first(
++    fit: Callable,
++    messages: list[dict],
++    *,
++    sticky_thoughts: int = 0,
++    **kwargs,
++):
++    """``fit`` drops turns as if the prompt never held the thoughts of earlier questions, so keeping them
++    costs no turn. Those that have no room left leave, the oldest first, and stay out."""
++    count_tokens = kwargs["count_tokens"]
++    window = kwargs["context_length"]
++    target = prompt_budget(window, kwargs.get("max_tokens"))
++    protected = kwargs.get("protected_message_ids")
++    estimate = kwargs.get("estimate_message", estimate_message_tokens)
++    stays = (protected or set()) | (kwargs.get("recalled_message_ids") or set())
++    asked = _followup_index(messages, kwargs.get("checkpoint_source"))
++    bare, thoughts, turns = list(messages), {}, []
++    seen, answered, pending = 0, False, False
++    for index, message in enumerate(messages[: 0 if asked is None else asked + 1]):
++        if message.get("role") == "user" and pending:
++            turns.append(seen)
++            pending = False
++        seen += message.get("role") not in ("system", "developer")
++        answered = answered or message.get("role") == "assistant"
++        if _thought_can_go(message) and id(message) not in stays:
++            bare[index] = WithoutThought(message)
++            thoughts[id(bare[index])] = seen, message
++            pending = True
++    if not answered:
++        return fit(messages, **kwargs)
++    before = None
++    if not (
++        sticky_thoughts
++        or kwargs.get("sticky_dropped")
++        or kwargs.get("force_reset")
++        or _counted_overflow(messages, target, count_tokens, estimate, protected)
++    ):
++        before = count_tokens(messages)
++        if before <= target:
++            return messages, None
++
++    def count_bare(rows: list[dict]) -> int:
++        token = counted_without_thoughts.set(True)
++        try:
++            return count_tokens(rows)
++        finally:
++            counted_without_thoughts.reset(token)
++
++    fitted, truncation = fit(
++        bare,
++        **{
++            **kwargs,
++            "count_tokens": count_bare,
++            "estimate_message": lambda message: estimate(
++                source_of(message) if isinstance(message, WithoutThought) else message
++            ),
++        },
++    ) or (bare, None)
++    if truncation and not truncation["fits"]:
++        return (messages if fitted is bare else fitted), truncation
++
++    def leaving_out(upto: int) -> list[dict]:
++        return [
++            thoughts[id(message)][1] if thoughts.get(id(message), (0,))[0] > upto else message
++            for message in fitted
++        ]
++
++    best = None
++    if kwargs.get("can_reset") and not (truncation and truncation.get("checkpoint_started", True)):
++        kept = leaving_out(sticky_thoughts)
++        if any(message is not given for message, given in zip(kept, fitted)):
++            size = count_tokens(kept)
++            before = size if before is None else before
++            if size <= target:
++                best = kept, size
++            else:
++                ratio = clamp_compaction_headroom_ratio(kwargs.get("headroom_ratio"))
++                ratio = _COMPACTION_HEADROOM_RATIO if ratio is None else ratio
++                cuts = [turn for turn in turns if turn > sticky_thoughts]
++                low, high = 0, len(cuts)
++                while low < high:
++                    middle = (low + high) // 2
++                    kept = leaving_out(cuts[middle])
++                    size = count_tokens(kept)
++                    if size <= target - int(target * ratio):
++                        best, high = (kept, size), middle
++                    else:
++                        low = middle + 1
++    if best is None:
++        # A thought that has to stay is not in the count above.
++        held = any(
++            message.get("reasoning_content") and not isinstance(bare[index], WithoutThought)
++            for index, message in enumerate(messages[:asked])
++        )
++        if truncation and not held:
++            return fitted, truncation
++        best = fitted, count_tokens(fitted)
++        if best[1] > target + (window - target) // 4:
++            # A cut thought that has to stay; empty tags for the missing ones take less.
++            shown, truncation = fit(bare, **kwargs) or (bare, None)
++            best = shown, count_tokens(shown)
++    shown, tokens = best
++    if truncation:
++        return shown, {**truncation, "prompt_tokens_after": tokens}
++    if all(message is given for message, given in zip(shown, messages)):
++        return messages, None
++    return shown, {
++        "dropped_messages": 0,
++        "prompt_tokens_before": tokens if before is None else before,
++        "prompt_tokens_after": tokens,
++        "context_length": window,
++        "fits": True,
++        "checkpoint": True,
++        "checkpoint_started": False,
++    }
++
++
+ def fit_checkpoint_context(
+     messages: list[dict],
+     *,
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index 366e679b27..f7222dafa5 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -10,6 +10,7 @@ import os
+ import bisect
+ import re
+ from collections.abc import Callable
++from contextvars import ContextVar
+ from typing import Any, Optional
+ 
+ _OMITTED_TOOL_EXCHANGE = "[Earlier tool exchange omitted from the rolling context window.]"
+@@ -266,6 +267,18 @@ class Shortened(dict):
+         return dict, (dict(self),)
+ 
+ 
++class WithoutThought(Shortened):
++    """An answer of an earlier turn whose thought a compaction left out."""
++
++    def __init__(self, message: dict):
++        super().__init__(message)
++        self.pop("reasoning_content", None)
++
++
++# Set while a prompt is counted as if the template did not keep the thoughts of earlier turns.
++counted_without_thoughts: ContextVar[bool] = ContextVar("counted_without_thoughts", default = False)
++
++
+ def source_of(message: dict) -> dict:
+     return message.source if isinstance(message, Shortened) else message
+ 
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 64214cc41b..73ec0fc759 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -87,6 +87,8 @@ from core.inference.context_window import (
+     compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
++    WithoutThought,
++    counted_without_thoughts,
+     source_of,
+     estimate_message_tokens_with_priced_images,
+     _reply_floor,
+@@ -356,6 +358,13 @@ def _request_uses_checkpoint(requested_policy: Optional[str] = None) -> bool:
+ 
+ def _fit_context(messages, **kwargs):
+     """Requests that may not reset silently keep rolling; UNSLOTH_CONTEXT_POLICY=rolling is the escape."""
++    thoughts_first = kwargs.pop("thoughts_first", False)
++    sticky_thoughts = int(kwargs.pop("sticky_thoughts", None) or 0)
++    if thoughts_first and not kwargs.get("recovering_thought"):
++        from core.inference.checkpoint import fit_old_thoughts_first
++        return fit_old_thoughts_first(
++            _fit_context, messages, sticky_thoughts = sticky_thoughts, **kwargs
++        )
+     can_reset = bool(kwargs.pop("can_reset", False))
+     archive_health = kwargs.pop("archive_health", None)
+     sticky_is_checkpoint = bool(kwargs.pop("sticky_is_checkpoint", True))
+@@ -2277,6 +2286,22 @@ def _boundary_metadata(
+         "boundary_messages": _branch_boundary(fitted, before),
+         "boundary_anchor": _branch_boundary_anchor(fitted, before),
+         "boundary_headroom_ratio": _effective_headroom_ratio(compaction_headroom_ratio),
++        **_thoughts_boundary(fitted, before),
++    }
++
++
++def _thoughts_boundary(fitted: list[dict], branch: Optional[list[dict]]) -> dict:
++    """Up to which message of the branch, not counting system ones, the prompt has no thoughts."""
++    gone = {id(source_of(message)) for message in fitted if isinstance(message, WithoutThought)}
++    messages = _branch_non_system(branch)
++    count = max((at for at, message in enumerate(messages, 1) if id(message) in gone), default = 0)
++    while 0 < count < len(messages) and messages[count].get("role") != "user":
++        count += 1
++    if not 0 < count < len(messages):
++        return {"boundary_thoughts": 0}
++    return {
++        "boundary_thoughts": count,
++        "boundary_thoughts_anchor": _anchor_text(messages[count]),
+     }
+ 
+ 
+@@ -2676,6 +2701,7 @@ def _sticky_compaction_details(
+         origins = []
+         manual = []
+         exchanges = []
++        thoughts = []
+         branch_wire = _archive_as_wire(branch_messages)
+         for state in states:
+             truncation = state.truncation
+@@ -2735,16 +2761,25 @@ def _sticky_compaction_details(
+                         return 0, False, False
+                 except (TypeError, ValueError):
+                     return 0, False, False
++
+             # A count only holds for the transcript it was counted on, so re-derive it from the
+             # anchor's position on this branch, only ever downward; deleting an evicted turn
+             # shortens the front, so replay evicts live messages, and a moved-back anchor (repeated
+             # text, edited turn) must not deepen the cut.
+-            anchor = truncation.get("boundary_anchor")
+-            if isinstance(anchor, str) and anchor:
+-                for index, branch_message in enumerate(_branch_non_system(branch_wire)):
+-                    if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
+-                        recorded = min(recorded, index)
+-                        break
++            def rebased(count: int, anchor) -> int:
++                if isinstance(anchor, str) and anchor:
++                    for index, branch_message in enumerate(_branch_non_system(branch_wire)):
++                        if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
++                            return min(count, index)
++                return count
++
++            recorded = rebased(recorded, truncation.get("boundary_anchor"))
++            count = truncation.get("boundary_thoughts")
++            thoughts.append(
++                rebased(count, truncation.get("boundary_thoughts_anchor"))
++                if type(count) is int and count > 0
++                else 0
++            )
+             boundaries.append(recorded)
+             origins.append(recorded_checkpoint)
+             manual.append(recorded_checkpoint and truncation.get("manual") is True)
+@@ -2754,6 +2789,8 @@ def _sticky_compaction_details(
+             return 0, False, False
+         if recap is not None and all(origins):
+             recap["sticky_exchanges"] = min(exchanges)
++            if min(thoughts):
++                recap["sticky_thoughts"] = min(thoughts)
+         return min(boundaries), all(origins), all(manual)
+     except Exception:
+         return 0, False, False
+@@ -2874,6 +2911,9 @@ def _archive_and_recall(
+             for message in evicted_messages(before, fitted)
+             if not goes_on_from_notes(message)
+         ]
++        if not gone and not force_recall:
++            # Only thoughts went: every message can still be read.
++            return result
+         if background:
+             # llama.cpp only: its streams gate the idle-gap worker (`inference_running`).
+             conversation_archive.note_branch(thread_id, before, cancel_check)
+@@ -3612,9 +3652,9 @@ def _template_replays_past_thought(
+     template: str,
+     preserve_thinking: Optional[bool],
+     tool_turn: bool = False,
+-) -> bool:
+-    """Whether a past turn's reasoning reaches the render (None: the argument is left out); Gemma 4
+-    keeps only tool-call turns'."""
++) -> Optional[bool]:
++    """Whether a past turn's reasoning reaches the render (``preserve_thinking`` None: the argument is
++    left out), or None when it cannot be rendered. Gemma 4 keeps only tool-call turns'."""
+     from core.inference.chat_template_helpers import render_template_probe
+ 
+     marker = "unsloth-promoted-thought-probe"
+@@ -3641,19 +3681,37 @@ def _template_replays_past_thought(
+             **({} if preserve_thinking is None else {"preserve_thinking": preserve_thinking}),
+         )
+     except Exception:
+-        return False
++        return None
+     return marker in rendered
+ 
+ 
+-def _template_preserve_thinking_default(template: str) -> bool:
+-    """Whether ``template`` keeps earlier thoughts unless preserve_thinking is off."""
+-    return any(
+-        _template_replays_past_thought(template, None, tool_turn)
+-        and not _template_replays_past_thought(template, False, tool_turn)
++def _may_show_earlier_thoughts(backend, preserve_thinking: Optional[bool]) -> bool:
++    """False when the template surely shows none, so that a fit need not count for them."""
++    template = _rendered_chat_template(backend)
++    if not getattr(backend, "_supports_preserve_thinking", False):
++        preserve_thinking = None
++    elif preserve_thinking is None:
++        preserve_thinking = getattr(backend, "_preserve_thinking_default", False)
++    return not template or any(
++        _template_replays_past_thought(template, preserve_thinking, tool_turn) is not False
+         for tool_turn in (False, True)
+     )
+ 
+ 
++def _template_preserve_thinking_default(template: str, own: bool = False) -> bool:
++    """Whether ``template`` keeps earlier thoughts unless preserve_thinking is off or, without ``own``,
++    keeps those of every turn once it is on. Where only the thoughts of tool calls come back that has
++    not proven better, so such a template stays as it is."""
++
++    def keeps(asked: Optional[bool], tool_turn: bool) -> bool:
++        return bool(
++            _template_replays_past_thought(template, asked, tool_turn)
++            and not _template_replays_past_thought(template, False, tool_turn)
++        )
++
++    return keeps(None, False) or keeps(None, True) or (not own and keeps(True, False))
++
++
+ # Below this a real answer can equal its thought by chance ("4", "Yes."), and the copy costs little.
+ _PROMOTED_THOUGHT_MIN_CHARS = 64
+ 
+@@ -4869,12 +4927,13 @@ def detect_reasoning_flags(
+             flags["reasoning_always_on"] = True
+             _log(f"{prefix}model always reasons (<think> tags in template)")
+ 
+-    # An independent kwarg that keeps prior thoughts; its default is the template's own.
++    # On wherever it works: a model that cannot see its earlier thoughts works them out again.
+     if "preserve_thinking" in tpl:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = isinstance(
+-            tpl, str
+-        ) and _template_preserve_thinking_default(tpl)
++        on = isinstance(tpl, str) and _template_preserve_thinking_default(tpl)
++        flags["preserve_thinking_default"] = on
++        if on and not _template_preserve_thinking_default(tpl, own = True):
++            flags["adds_earlier_thoughts"] = True
+         _log(f"{prefix}model supports preserve_thinking")
+ 
+     from core.inference.template_capabilities import template_supports_tools
+@@ -20310,6 +20369,8 @@ class LlamaCppBackend:
+         self._reasoning_effort_levels: list = []
+         self._supports_preserve_thinking: bool = False
+         self._preserve_thinking_default: bool = False
++        # On by Studio alone: neither the user, the template nor llama.cpp would keep them.
++        self._adds_earlier_thoughts: bool = False
+         self._reasoning_effort_default: Optional[str] = None
+         self._supports_tools: bool = False
+         self._cache_type_kv: Optional[str] = None
+@@ -21460,6 +21521,9 @@ class LlamaCppBackend:
+         )
+         if not (getattr(self, "_supports_preserve_thinking", False) and replays):
+             return messages
++        if preserve_thinking is None and getattr(self, "_adds_earlier_thoughts", False):
++            # Not known before _with_thoughts_that_fit.
++            return messages
+         template = getattr(self, "_chat_template_override", None) or getattr(
+             self, "_chat_template", None
+         )
+@@ -21508,6 +21572,28 @@ class LlamaCppBackend:
+             return preserve_thinking
+         return True if self._empty_think_replays_with_preserve() else preserve_thinking
+ 
++    def _with_thoughts_that_fit(self, payload: dict) -> dict:
++        """What Studio adds may not make a prompt too long. A request that says nothing about earlier
++        thoughts and went through no fit keeps them while half of the window stays free, then goes out as
++        if they were off."""
++        kwargs = payload.get("chat_template_kwargs") or {}
++        if not getattr(self, "_adds_earlier_thoughts", False) or "preserve_thinking" in kwargs:
++            return payload
++        window, messages = self._effective_context_length, payload["messages"]
++        if not window or not any(message.get("reasoning_content") for message in messages):
++            return payload
++        kept, tools = {**kwargs, "preserve_thinking": True}, payload.get("tools")
++        # No token is shorter than a character of this, so a short request is not counted.
++        fits = len(json.dumps([messages, tools])) <= window // 2
++        try:
++            fits = fits or self._count_prompt(messages, tools, kept) <= window // 2
++        except Exception:
++            logger.debug("Counting a prompt with its earlier thoughts failed", exc_info = True)
++        if fits:
++            messages = self._without_promoted_thought_echo(messages, True)
++            return {**payload, "messages": messages, "chat_template_kwargs": kept}
++        return {**payload, "chat_template_kwargs": {**kwargs, "preserve_thinking": False}}
++
+     def _empty_think_probe_key(self) -> tuple:
+         return (
+             getattr(self, "base_url", None),
+@@ -57447,22 +57533,39 @@ class LlamaCppBackend:
+                         "enable_thinking",
+                         not reasoning_effort_is_off(reasoning_kw.get("reasoning_effort")),
+                     )
+-                # An explicit --[no-]reasoning-preserve beats the template's default: llama.cpp
+-                # applies this kwarg after that flag, so it would otherwise undo it (#15115).
++                self._adds_earlier_thoughts = False
++                # A user's own template takes the default its text renders, and an explicit
++                # --[no-]reasoning-preserve beats both: llama.cpp applies this kwarg
++                # after that flag, so it would otherwise undo it (#15115).
+                 if self._supports_preserve_thinking:
+                     # Studio's own --chat-template-file beats the env, the extras beat both.
+                     _user_template = _user_chat_template(
+                         extra_args, {} if _effective_template else env
+                     )
++                    if _user_template is None:
++                        _user_template = chat_template_override
+                     if _user_template is not None:
+                         self._preserve_thinking_default = _template_preserve_thinking_default(
+-                            _user_template
++                            _user_template, own = True
+                         )
+                     _preserve = _reasoning_preserve_from_args_or_env(extra_args, env)
+                     if _preserve is not None:
+                         self._preserve_thinking_default = _preserve
+-                    # An always-on model is never told "off": left alone, llama.cpp keeps its thoughts.
+-                    if reasoning_kw is not None or self._preserve_thinking_default:
++                    self._adds_earlier_thoughts = (
++                        self._preserve_thinking_default
++                        and reasoning_kw is not None
++                        and _user_template is None
++                        and _preserve is None
++                        and not _template_preserve_thinking_default(
++                            _rendered_chat_template(self) or "", own = True
++                        )
++                    )
++                    # An always-on model is told "off" only by the user: left alone, llama.cpp keeps its thoughts.
++                    if (
++                        reasoning_kw is not None
++                        or self._preserve_thinking_default
++                        or _user_template is not None
++                    ):
+                         reasoning_kw = {
+                             **(reasoning_kw or {}),
+                             "preserve_thinking": self._preserve_thinking_default,
+@@ -67492,6 +67595,7 @@ class LlamaCppBackend:
+         from core.inference.chat_template_helpers import turns_the_template_takes
+ 
+         if "messages" in payload:
++            payload = self._with_thoughts_that_fit(payload)
+             template = getattr(self, "_chat_template_override", None) or getattr(
+                 self, "_chat_template", None
+             )
+@@ -68831,6 +68935,13 @@ class LlamaCppBackend:
+         """Streams a chat completion via /v1/chat/completions (llama-server applies template and vision); yields cumulative text like InferenceBackend."""
+         if not self.is_loaded:
+             raise RuntimeError("llama-server is not loaded")
++        if (
++            preserve_thinking is None
++            and context_overflow == "truncate_oldest"
++            and getattr(self, "_adds_earlier_thoughts", False)
++        ):
++            # The fit below makes room for them.
++            preserve_thinking = True
+         if replay_preserve_thinking:
+             preserve_thinking = self._replay_preserve_thinking(
+                 preserve_thinking, messages, enable_thinking, reasoning_effort
+@@ -68932,6 +69043,7 @@ class LlamaCppBackend:
+                 )
+                 openai_messages, truncation = _fit_with_instruction_pins(
+                     openai_messages,
++                    thoughts_first = _may_show_earlier_thoughts(self, preserve_thinking),
+                     continue_final_message = continue_final_message,
+                     on_compacting = _compaction_reporter(perf_callback),
+                     context_length = self._effective_context_length,
+@@ -69797,6 +69909,13 @@ class LlamaCppBackend:
+         if _incoming_digests is not None:
+             messages = _splice_live_tool_turns(thread_id, messages, _incoming_digests, _model_key)
+         _caller_promote_reasoning_only = promote_reasoning_only
++        if (
++            preserve_thinking is None
++            and context_overflow == "truncate_oldest"
++            and getattr(self, "_adds_earlier_thoughts", False)
++        ):
++            # The fit below makes room for them.
++            preserve_thinking = True
+         if replay_preserve_thinking:
+             preserve_thinking = self._replay_preserve_thinking(
+                 preserve_thinking, messages, enable_thinking, reasoning_effort
+@@ -70115,6 +70234,7 @@ class LlamaCppBackend:
+             # By id: the final pass fits copies.
+             copy = next((m for m in messages if call_id and m.get("tool_call_id") == call_id), None)
+             trims_reply = copy is not None and fit.pop("trims_reply", False)
++            fit["thoughts_first"] = _may_show_earlier_thoughts(self, preserve_thinking)
+             fitted, truncation = _fit_with_instruction_pins(messages, **fit)
+             kept = any(m.get("tool_call_id") == call_id for m in fitted)
+             if copy is None or (kept and (not truncation or truncation.get("fits"))):
+@@ -75432,6 +75552,9 @@ class LlamaCppBackend:
+         cancel_event = None,
+     ) -> int:
+         """The prompt size every fit, recall and size probe uses; raises when it cannot be counted."""
++        reasoning_kw = self._with_thoughts_that_fit(
++            {"messages": messages, "tools": tools, "chat_template_kwargs": reasoning_kw}
++        )["chat_template_kwargs"]
+         return self.count_chat_tokens(
+             self._countable_messages(messages),
+             None,
+@@ -75457,6 +75580,8 @@ class LlamaCppBackend:
+     ) -> int:
+         """Strict callers raise: the text-only fallback is an approximation, not a count; others get 0.
+         ``on_prompt`` receives the rendered prompt the count priced."""
++        if counted_without_thoughts.get() and getattr(self, "_supports_preserve_thinking", False):
++            chat_template_kwargs = {**(chat_template_kwargs or {}), "preserve_thinking": False}
+         if not self.is_loaded:
+             if strict:
+                 raise RuntimeError("llama-server is not loaded")
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index c07de57e54..22ec004360 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -3237,6 +3237,10 @@ class InferenceOrchestrator:
+     ) -> tuple[int, Optional[str]]:
+         """Reads through an addressed mailbox: in compare mode a dispatcher owns the response queue
+         instead."""
++        from core.inference.context_window import counted_without_thoughts
++
++        if preserve_thinking and counted_without_thoughts.get():
++            preserve_thinking = False
+         managed = getattr(self, "_managed_engine", None)
+         if managed is not None:
+             if tools:
+@@ -3539,6 +3543,8 @@ class InferenceOrchestrator:
+                 recalled_message_ids = recalled_message_ids,
+                 turn_record = turn_record,
+                 estimate_message = estimate_message_tokens,
++                # The estimate counts thoughts the engine may not render.
++                thoughts_first = not estimated,
+                 **_compaction_fit_kwargs(
+                     context_policy, compaction_headroom_ratio, compaction_percent
+                 ),
+diff --git a/studio/backend/core/inference/prefix_boundary.py b/studio/backend/core/inference/prefix_boundary.py
+index 9209501f67..ef3399e2d7 100644
+--- a/studio/backend/core/inference/prefix_boundary.py
++++ b/studio/backend/core/inference/prefix_boundary.py
+@@ -12,6 +12,8 @@ import time
+ from collections import OrderedDict
+ from typing import Optional
+ 
++from core.inference.context_window import WithoutThought
++
+ _MAX_ENTRIES = 256
+ _IDLE_EXPIRY_S = 6 * 3600
+ # Turns that identify a conversation: they never change as it grows.
+@@ -22,6 +24,13 @@ _entries: "OrderedDict[str, tuple[int, int, str, float]]" = OrderedDict()
+ 
+ 
+ def _digest(*parts) -> str:
++    # A thought left out later must not make it another conversation.
++    parts = [
++        [message.source if isinstance(message, WithoutThought) else message for message in part]
++        if isinstance(part, list)
++        else part
++        for part in parts
++    ]
+     payload = json.dumps(parts, sort_keys = True, default = str, ensure_ascii = False)
+     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+ 
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 2f901d9598..c1e184b879 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -2760,6 +2760,14 @@ def _replay_preserve_thinking(llama_backend, payload, messages):
+     )
+ 
+ 
++def _with_thoughts_that_fit(llama_backend, payload, body: dict) -> dict:
++    """``body`` as generation sends it when no fit has made room for the earlier thoughts."""
++    rule = getattr(llama_backend, "_with_thoughts_that_fit", None)
++    if rule is None or payload.preserve_thinking is not None:
++        return body
++    return rule(body)
++
++
+ def _without_promoted_thought_echo(llama_backend, payload, messages):
+     """Before admission counts it, so the duplicate is neither reserved for nor forwarded."""
+     strip = getattr(llama_backend, "_without_promoted_thought_echo", None)
+@@ -2803,6 +2811,16 @@ def _count_gguf_admission_prompt(
+                 _continue_final_message(payload, thought = True)
+                 and trailing_assistant_resume_kind(messages) is not None
+             )
++            if _rolling_context_policy(payload) is None:
++                template_kwargs = _with_thoughts_that_fit(
++                    llama_backend,
++                    payload,
++                    {
++                        "messages": text_messages,
++                        "tools": tools,
++                        "chat_template_kwargs": template_kwargs,
++                    },
++                )["chat_template_kwargs"]
+         else:
+             template_kwargs = prepared_body.get("chat_template_kwargs")
+             continue_final = bool(prepared_body.get("continue_final_message"))
+@@ -4946,6 +4964,12 @@ def _sf_rendered_features(
+     ):
+         return _detect_safetensors_features(backend, shipped, **kwargs), shipped
+     features = _detect_safetensors_features(backend, override, **kwargs)
++    # As for a GGUF, a user's own template takes the default its text renders.
++    if features.get("preserve_thinking_default"):
++        from core.inference.llama_cpp import _template_preserve_thinking_default
++        features["preserve_thinking_default"] = _template_preserve_thinking_default(
++            override, own = True
++        )
+     if features.get("supports_tools") or model_info.get("is_vision"):
+         return features, override
+     fallback = _detect_safetensors_features(backend, shipped, **kwargs)
+@@ -5826,6 +5850,10 @@ async def _anthropic_studio_prompt(llama_backend, payload, request, messages, se
+     return await asyncio.to_thread(restore_replayed_tool_results, messages), server_tools
+ 
+ 
++# What the last requests with earlier thoughts were counted at.
++_anthropic_counts: collections.deque[tuple[int, str]] = collections.deque(maxlen = 8)
++
++
+ async def _anthropic_messages_that_fit(
+     llama_backend, payload, request, messages, client_tools, server_tools, translate
+ ):
+@@ -5848,8 +5876,15 @@ async def _anthropic_messages_that_fit(
+             llama_backend, payload, request, messages, server_tools
+         )
+     images = _anthropic_image_allowance(llama_backend, messages)
+-    # No token is shorter than a character of this, so a short request is not counted.
+-    if len(json.dumps([prompt, tools])) + images <= room:
++    # No token is shorter than a character of this, so a short request is not counted, nor one that
++    # adds little to a request counted before.
++    model = [getattr(llama_backend, "model_identifier", None), _anthropic_reasoning_args(payload)]
++    text = json.dumps([*model, tools, prompt])[:-2]
++    most = len(text)
++    for counted, before in list(_anthropic_counts):
++        if text.startswith(before):
++            most = min(most, counted + len(text) - len(before))
++    if most + 2 + images <= room:
+         return messages
+     try:
+         args = await _resolved_anthropic_reasoning_args_async(llama_backend, payload, prompt)
+@@ -5862,6 +5897,7 @@ async def _anthropic_messages_that_fit(
+                 chat_template_kwargs = _anthropic_count_template_kwargs(llama_backend, args),
+             )
+         )
++        _anthropic_counts.append((count, text))
+         if count + images <= room:
+             return messages
+     except Exception:
+@@ -42704,7 +42740,10 @@ async def produce_openai_chat_completions(
+             )
+         from routes.managed_engine_chat import managed_tool_chat
+ 
+-        _fill_preserve_thinking(payload, _sf_model_info.get("reasoning_flags"))
++        flags = _sf_model_info.get("reasoning_flags") or {}
++        # The engine refuses a prompt over its window, so without a fit none grows by Studio's default.
++        if _rolling_context_policy(payload) or not flags.get("adds_earlier_thoughts"):
++            _fill_preserve_thinking(payload, flags)
+ 
+         response = await managed_tool_chat(
+             payload,
+@@ -52500,6 +52539,7 @@ def _count_chat_context_tokens(
+         _compaction_fit_kwargs,
+         _conversation_recall_reserve,
+         _fit_with_instruction_pins,
++        _may_show_earlier_thoughts,
+         _memory_tool_withheld,
+         _sticky_compaction_details,
+     )
+@@ -52544,7 +52584,7 @@ def _count_chat_context_tokens(
+             can_reset = can_reset,
+             compaction_headroom_ratio = ratio,
+         )
+-        if sticky > 0:
++        if sticky > 0 or recap.get("sticky_thoughts"):
+             fitted, truncation = _fit_with_instruction_pins(
+                 messages,
+                 context_length = context_length,
+@@ -52554,6 +52594,9 @@ def _count_chat_context_tokens(
+                 sticky_is_checkpoint = checkpoint,
+                 sticky_manual = manual,
+                 **recap,
++                thoughts_first = _may_show_earlier_thoughts(
++                    backend, (template_kwargs or {}).get("preserve_thinking")
++                ),
+                 thread_id = thread_id,
+                 reserve_tokens = _conversation_recall_reserve(thread_id),
+                 can_reset = can_reset,
+@@ -52913,6 +52956,14 @@ async def chat_count_tokens(
+         await asyncio.to_thread(_replay_preserve_thinking, llama_backend, payload, openai_messages),
+     )
+     _template_kwargs = _with_extra_chat_template_kwargs(payload, _template_kwargs)
++    if _takes_passthrough or _rolling_context_policy(payload) is None:
++        _priced = {
++            "messages": openai_messages,
++            "tools": openai_tools,
++            "chat_template_kwargs": _template_kwargs,
++        }
++        _priced = await asyncio.to_thread(_with_thoughts_that_fit, llama_backend, payload, _priced)
++        _template_kwargs = _priced["chat_template_kwargs"]
+ 
+     # Another tab's load can swap the tokenizer unseen by the caller's guard, so report the id.
+     _tokenizer_model = _llama_status_checkpoint_id(llama_backend)
+@@ -57503,7 +57554,7 @@ def _build_openai_passthrough_body(
+         # llama-server rejects both flags set true.
+         body["continue_final_message"] = True
+         body["add_generation_prompt"] = False
+-    return body
++    return _with_thoughts_that_fit(llama_backend, payload, body)
+ 
+ 
+ def _thought_budget_applies(body: dict, llama_backend) -> bool:
+@@ -57602,6 +57653,7 @@ async def _build_openai_passthrough_body_async(
+     if (
+         _request_has_image(payload)
+         or _preserve_probe_pending(llama_backend)
++        or getattr(llama_backend, "_adds_earlier_thoughts", False)
+         or _has_late_system_turn(payload.messages)
+         or is_ollama_manifest_ref(getattr(llama_backend, "model_identifier", None) or "")
+     ):
