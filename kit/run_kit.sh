@@ -10,6 +10,7 @@ run() { # name env.. -- mode gap prompt decode seconds ops
   cut -c1-330 "$O/$N.$n.txt"; [ $rc = 0 ] || { echo "rc $rc"; tail -5 "$O/$N.$n.err"; }; }
 echo "== kernels of one prompt and 3 tokens"
 AMD_LOG_LEVEL=5 timeout 600 "$B" "$P" "$M" whole 0 1 512 3 "$NGL" 100 2>&1 >/dev/null | python3 -I "$K/logkernels.py" "$O/$N.started.txt" | tee "$O/$N.kernels.txt"
+echo "== self test, one planted bit (must count 1)"; PLANT=1 timeout 600 "$B" "$P" "$M" ops 0 5 64 1 "$NGL" 60 MUL_MAT 2>/dev/null | grep -E '^RES|first_wrong [1-9]|wrong 1 of' | sed 's/^RESULT/PLANTED/' | cut -c1-200
 MM=MUL_MAT,MUL_MAT_ID; OFF=ROCBLAS_USE_HIPBLASLT=0
 if [ -n "${MMPROJ:-}" ] && [ -f "$MMPROJ" ]; then export MMPROJ   # picture encoder
   echo "== kernels of three pictures"; AMD_LOG_LEVEL=5 timeout 600 "$B" "$P" "$M" picwhole 0 1 512 1 "$NGL" 100 2>&1 >/dev/null | python3 -I "$K/logkernels.py" "$O/$N.picstarted.txt" | tee "$O/$N.pickernels.txt"
@@ -23,6 +24,11 @@ case $N in
   run whole_pause -- whole 5000 512 2 $T; run mm_nopause -- ops 0 512 1 $((T/2)) $MM
   for e in A=1 $OFF $OFF A=1; do echo "== speed $e"; env $e timeout 400 "$P/llama-bench" -m "$M" -ngl "$NGL" -p 512 -n 32 -r 5 -o jsonl 2>/dev/null | python3 -c 'import json,sys; [print("SPEED", d["n_prompt"], d["n_gen"], round(d["avg_ts"],1), "+-", round(d["stddev_ts"],1)) for d in map(json.loads, sys.stdin)]'; done
   echo "== $(date -u +%T) $N done"; exit 0;;
+esac
+case $N in *Qwen4*)   # with the prompt kernels Studio switches on for Qwen4
+  export GGML_HIP_HC_PROMPT_FUSE=1 GGML_HIP_MOE_FFN_WMMA=1 GGML_HIP_GDN_CHUNK16=1 GGML_HIP_LI_WMMA=1 GGML_HIP_MM_F32_WMMA=1 GGML_HIP_HC_UPMIX=1 GGML_HIP_FA_256_GROUP=1
+  AMD_LOG_LEVEL=5 timeout 600 "$B" "$P" "$M" whole 0 1 512 1 "$NGL" 100 2>&1 >/dev/null | python3 -I "$K/logkernels.py" "$O/$N.started_studio.txt" | head -3
+  run whole_pause -- whole 5000 512 1 $((T*3)); run whole_nopause -- whole 0 512 1 $T; run fa_pause -- ops 5000 512 1 $T FLASH_ATTN_EXT; echo "== $(date -u +%T) $N done"; exit 0;;
 esac
 run mm_pause -- ops 5000 512 1 $((T*2)) $MM
 run fa_pause -- ops 5000 512 2 $T FLASH_ATTN_EXT

@@ -49,7 +49,10 @@ static std::string describe(const Node & n, const uint8_t * p, size_t sz) {
 static void keep(size_t k, const std::string & cls, const char * name, ggml_type type, const uint8_t * p, size_t sz) {
     if (k == S.nodes.size()) S.nodes.push_back({cls, name, type, {}, {}, {}});
     if (k > S.nodes.size() || S.nodes[k].name != name) { S.broken = true; return; }
-    Node & n = S.nodes[k]; const uint64_t h = hash(p, sz);
+    Node & n = S.nodes[k];
+    static const int plant = getenv("PLANT") ? atoi(getenv("PLANT")) : -1;   // self test: one wrong bit in node PLANT of the third pass must be found
+    if (plant == (int) k && n.h.size() == 2) ((uint8_t *) p)[sz/2] ^= 4;
+    const uint64_t h = hash(p, sz);
     if (n.h.empty() && S.ref_bytes + sz < (size_t) 3 << 30) { n.ref.assign(p, p + sz); S.ref_bytes += sz; }
     if (!n.h.empty() && h != n.h[0] && n.diff.size() < 6) n.diff.push_back(describe(n, p, sz));
     n.h.push_back(h);
