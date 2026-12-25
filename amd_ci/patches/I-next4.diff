@@ -1,0 +1,422 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index fee2db76b9..b6821774c0 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -76,6 +76,7 @@ import httpx
+ from core.inference.chat_template_helpers import build_dac_tts_prompt
+ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
++    Shortened,
+     clamp_compaction_headroom_ratio,
+     local_fit_limits,
+     prompt_budget,
+@@ -422,7 +423,9 @@ def _fit_context(messages, **kwargs):
+                 return fitted, truncation
+             # Rolling cannot rebuild a checkpoint boundary, so drop it and recompute; skipped when sticky_is_checkpoint is false, which keeps the count.
+             kwargs.pop("sticky_dropped", None)
+-        if can_reset and use_checkpoint:
++        # A cut made while nothing could be archived is replayed as it was made.
++        replays_cut = not sticky_is_checkpoint and int(kwargs.get("sticky_dropped") or 0) > 0
++        if can_reset and use_checkpoint and not (replays_cut and _archive_write_failed()):
+             # A degraded archive downgrades reset to replay and refuses only new epochs; searchable must be cleared so unindexed turns are not claimed.
+             health = archive_health if archive_health is not None else {}
+ 
+@@ -697,6 +700,7 @@ from core.inference.tool_call_parser import (
+ )
+ from core.inference.passthrough_healing import nudge_enabled as _nudge_enabled
+ from core.inference.repetition_guard import is_repetition_dominated
++from core.inference.message_content import is_injected
+ from core.inference.mcp_images import (
+     DETACHED_IMAGE_TURN_TEXT as MCP_DETACHED_IMAGE_TURN_TEXT,
+     IMAGE_TURN_TEXT as MCP_IMAGE_TURN_TEXT,
+@@ -2710,7 +2714,13 @@ def _sticky_compaction_details(
+             effective_checkpoint = _request_uses_checkpoint(context_policy)
+             if recorded_checkpoint and not effective_checkpoint:
+                 return 0, False, False
+-            if not recorded_checkpoint and effective_checkpoint and can_reset:
++            # Nor while the archive takes nothing: no reset can come, and to cut anew each turn moves the window.
++            if (
++                not recorded_checkpoint
++                and effective_checkpoint
++                and can_reset
++                and not _archive_write_failed()
++            ):
+                 return 0, False, False
+             # Changing the extra trim has to change something. Phase one of
+             # `fit_rolling_context` re-applies this count before anything else and stops
+@@ -3464,7 +3474,12 @@ def _tool_result_ids(messages: list) -> Optional[collections.Counter]:
+ 
+ 
+ def _open_live_tool_turn(
+-    thread_id: Optional[str], incoming: Optional[list[str]], conversation: list, model_key: Any
++    thread_id: Optional[str],
++    incoming: Optional[list[str]],
++    conversation: list,
++    model_key: Any,
++    record: TurnRecord,
++    scope: tuple,
+ ) -> Optional[dict]:
+     """Registers this request's turn; the loop stores each prompt it sends in ``sent``."""
+     if not thread_id or incoming is None:
+@@ -3474,11 +3489,22 @@ def _open_live_tool_turn(
+         "start": tuple(_message_digest(message) for message in conversation),
+         "model": model_key,
+         "sent": None,
++        # For `_resume_compacted`, once the chat was cut.
++        "scope": scope,
++        "branch": list(conversation),
++        "record": record,
++        "first": None,
++        "shown": {},
++        "truncation": None,
+     }
+     with _LIVE_TOOL_TURNS_LOCK:
+         turns = _LIVE_TOOL_TURNS.pop(thread_id, None) or {}
+         # Same prefix length: a retry or an edit of this turn replaces it.
+-        turns.pop(len(incoming), None)
++        replaced = turns.pop(len(incoming), None) or {}
++        earlier = [size for size in turns if size < len(incoming)]
++        before = replaced.get("before") or (turns[max(earlier)] if earlier else {})
++        turn["before"] = {**before, "before": None} if before.get("sent") else None
++        turn["resumed"] = _resume_compacted(replaced, turn)
+         # Earlier turns keep only their tail: a whole prompt per turn grows quadratically.
+         for key, other in list(turns.items()):
+             if "sent" in other:
+@@ -3486,8 +3512,7 @@ def _open_live_tool_turn(
+                 if tail is None:
+                     del turns[key]
+                     continue
+-                other["tail"] = tail
+-                del other["sent"], other["start"]
++                turns[key] = {"prefix": other["prefix"], "model": other["model"], "tail": tail}
+         turns[len(incoming)] = turn
+         while len(turns) > _LIVE_TOOL_TURNS_PER_THREAD:
+             turns.pop(next(iter(turns)))
+@@ -3497,6 +3522,100 @@ def _open_live_tool_turn(
+     return turn
+ 
+ 
++# Not told again of a prompt that goes on under the same cut.
++_OF_ONE_FIT = ("archived_messages", "recalled_chunks")
++
++
++def _note_sent(turn: dict, messages: list[dict], step: int) -> None:
++    turn["sent"] = messages
++    turn["shown"].update((id(message), message) for message in messages)
++    # A step can make room again before it is sent.
++    if turn["first"] is None or turn["first"][2] == step:
++        turn["first"] = messages, turn["truncation"], step
++
++
++def _extends(turn: dict, messages: list[dict]) -> bool:
++    start = turn["start"]
++    return tuple(map(_message_digest, messages[: len(start)])) == start
++
++
++def _resume_compacted(
++    replaced: dict, turn: dict
++) -> Optional[tuple[list[dict], Optional[dict], list[dict]]]:
++    """The prompt a compacted chat last sent with what the client added since, its cut, and what the
++    server read and wrote last. To cut the client's copy again gives another text, which the server
++    would have to process again. None when nothing was cut, or when the client's copy is not of that
++    chat."""
++    branch, before = turn["branch"], turn["before"]
++    if replaced.get("first") and _goes_on(replaced, turn):
++        # The same turn is asked for again; what a search put behind the question is made anew.
++        old, (sent, truncation, _), added = replaced, replaced["first"], len(branch)
++        asked = [i for i, message in enumerate(sent) if message.get("role") == "user"][-1:]
++        after = sent[asked[0] + 1 :] if asked else []
++        sent = [m for m in sent if m not in after or is_injected(m, ("conv_recall_",))]
++    elif before and _goes_on(before, turn):
++        old, sent, truncation = before, before["sent"], before["truncation"]
++        added = _answer_index(before, branch)
++    else:
++        return None
++    if added is None or not truncation and _extends(old, sent):
++        return None
++    copies = {id(message): branch[index] for index, message in enumerate(old["branch"])}
++    calls = {_call_key(message): message for message in branch[len(old["branch"]) : added]}
++
++    def current(message: dict) -> dict:
++        # What tracks messages by identity has to find this request's copy of each.
++        source = copies.get(id(source_of(message))) or calls.get(_call_key(message) or "")
++        if source is None or old["record"].owns(message):
++            return message
++        shown = Shortened(message)
++        shown.source = source_of(source)
++        return shown
++
++    turn["record"].adopt(old["record"])
++    held = [*old["sent"], *branch[added : added + 1]]
++    return [*map(current, sent), *branch[added:]], truncation, held
++
++
++def _goes_on(old: dict, turn: dict) -> bool:
++    return (
++        (old["model"], old["scope"]) == (turn["model"], turn["scope"])
++        and turn["prefix"][: len(old["prefix"])] == old["prefix"]
++        and turn["start"][: len(old["start"])] == old["start"]
++    )
++
++
++def _call_key(message: dict) -> Optional[tuple]:
++    if message.get("role") == "tool":
++        return "result", message.get("tool_call_id")
++    calls = message.get("tool_calls")
++    return ("call", calls[0].get("id")) if calls else None
++
++
++def _answer_index(old: dict, branch: list[dict]) -> Optional[int]:
++    """Where the answer of the turn ``old`` is in ``branch``, if the client kept the turn as it was."""
++    start = len(old["branch"])
++    end = next((i for i in range(start, len(branch)) if branch[i].get("role") == "user"), start)
++    last, answer = old["sent"][-1], branch[end - 1]
++    if end == start or answer.get("role") != "assistant" or answer.get("tool_calls"):
++        return None
++    if last.get("role") == "assistant" and not last.get("tool_calls"):
++        return None  # a continued answer, which the client has as its final message
++    given = set(map(id, old["branch"]))
++    made = [
++        message
++        for message in old["shown"].values()
++        if id(source_of(message)) not in given and not old["record"].owns(message)
++    ]
++    replayed = branch[start : end - 1]
++    # A compaction can show an exchange of an earlier turn again.
++    earlier = set(_tool_result_ids(old["branch"]) or ())
++    if set(_tool_result_ids(made) or ()) - earlier != set(_tool_result_ids(replayed) or ()):
++        return None
++    said = "\n".join(_assistant_texts(made))
++    return end - 1 if all(text in said for text in _assistant_texts(replayed)) else None
++
++
+ def _live_tool_turn_tail(turn: dict) -> Optional[list]:
+     """What the turn's last prompt added after the request's own messages, or None if unknown."""
+     if "sent" not in turn:
+@@ -3504,7 +3623,7 @@ def _live_tool_turn_tail(turn: dict) -> Optional[list]:
+     sent, start = turn["sent"], turn["start"]
+     if not sent or len(sent) <= len(start):
+         return None
+-    if tuple(_message_digest(message) for message in sent[: len(start)]) != start:
++    if not _extends(turn, sent):
+         return None  # compacted or fitted: the sent prompt no longer extends the request
+     tail = sent[len(start) :]
+     last = tail[-1]
+@@ -69050,7 +69169,6 @@ class LlamaCppBackend:
+             dict(message) if message.get("name") == "search_knowledge_base" else message
+             for message in restore_replayed_tool_results(messages)
+         ]
+-        _live_turn = _open_live_tool_turn(thread_id, _incoming_digests, conversation, _model_key)
+         # Seeded with tool results an explicit skill load relies on, so fitting keeps them.
+         _rolling_anchor_ids: set[int] = set(instruction_anchor_ids or ())
+         # Once, or refits stack more; a reset drops it, so it may recall again.
+@@ -69118,6 +69236,74 @@ class LlamaCppBackend:
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+         _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _live_turn = _open_live_tool_turn(
++            thread_id,
++            _incoming_digests,
++            conversation,
++            _model_key,
++            _turn_record,
++            (
++                self._effective_context_length,
++                context_policy,
++                compaction_headroom_ratio,
++                compaction_percent,
++            ),
++        )
++
++        def _reads_most_again(held, messages) -> bool:
++            """Whether going on from ``held`` makes the server read more of ``messages`` again than it keeps:
++            some templates write the last run anew behind a new question. A new cut is cheaper then."""
++            safe = llama_grammar_tools(safe_tools or [])
++
++            def _size(chat):
++                return len(json.dumps([self._countable_messages(chat), safe], default = str))
++
++            def _render(chat):
++                body = {
++                    "messages": self._countable_messages(chat),
++                    "tools": safe,
++                    "chat_template_kwargs": _reasoning_kw or {},
++                    "add_generation_prompt": False,
++                }
++                return (self._llama_post_json("/apply-template", body) or {}).get("prompt") or ""
++
++            asked = max((i for i, m in enumerate(held) if m.get("role") == "user"), default = 0)
++            calls = [i for i in range(asked, len(held)) if held[i].get("tool_calls")]
++            if not calls or 2 * _size(held[:asked]) >= _size(messages):
++                return False
++            # One step tells it: a long run takes some templates seconds to write.
++            call = next((i for i in calls if held[i].get("reasoning_content")), calls[0])
++            end = next(
++                (i for i in range(call + 1, len(held)) if held[i].get("role") != "tool"), call
++            )
++            step = [held[asked], *held[call:end], {"role": "assistant", "content": "Done."}]
++            before, after = _render(step), _render([*step, {"role": "user", "content": "Next."}])
++            return bool(after) and not after.startswith(before.rstrip())
++
++        def _resumed_prompt(count_tokens, reply_tokens) -> tuple[Optional[tuple], bool]:
++            """The prompt that goes on from the last one of a compacted chat, if it still fits, and
++            whether there is one."""
++            if _sticky_boundary_applied or compact_context:
++                return None, False
++            if _live_turn is None or _live_turn["resumed"] is None:
++                return None, False
++            messages, truncation, held = _live_turn["resumed"]
++            messages = [*messages, *conversation[len(_request_branch) :]]
++            if _reads_most_again(held, messages):
++                return None, False
++            window = self._effective_context_length
++            if compaction_percent:
++                window, reply_tokens = local_fit_limits(window, reply_tokens, compaction_percent)
++            tokens = count_tokens(messages)
++            if tokens > prompt_budget(window, reply_tokens):
++                return None, True
++            if truncation is None:
++                return (messages, None), True
++            cut = {k: v for k, v in truncation.items() if k not in _OF_ONE_FIT}
++            cut |= {"prompt_tokens_before": tokens, "prompt_tokens_after": tokens}
++            if "checkpoint_started" in cut:
++                cut["checkpoint_started"] = False
++            return (messages, cut), True
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -69665,11 +69851,16 @@ class LlamaCppBackend:
+ 
+         _markup_cache = _sweep_cache()
+ 
++        def _note_cut(truncation):
++            if _live_turn is not None and truncation and truncation.get("dropped_messages"):
++                _live_turn["truncation"] = truncation if truncation.get("fits") else None
++
+         def _sendable(messages, markup_cache):
++            messages = tool_controller.messages_to_send(messages)
+             if _live_turn is not None:
+-                _live_turn["sent"] = list(messages)
++                _note_sent(_live_turn, list(messages), iteration)
+             sent = neutralize_control_markup_in_messages(
+-                tool_controller.messages_to_send(messages), markup_cache, self.markup_profile
++                messages, markup_cache, self.markup_profile
+             )
+             if _open_reply and messages[-1] is _open_reply.message:
+                 # Swept before the template wrote it; its own markup has to stay.
+@@ -70067,6 +70258,16 @@ class LlamaCppBackend:
+             if _retry_pins:
+                 _round_anchors = _round_anchors.union(map(id, _retry_pins))
+                 _retry_pins = ()
++            if context_overflow != "truncate_oldest" and not _sticky_boundary_applied:
++                # Auto-compaction is off, but a full window had calls shortened.
++                try:
++                    _resumed, _ = _resumed_prompt(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw), 1
++                    )
++                    conversation = _resumed[0] if _resumed else conversation
++                except Exception:
++                    logger.debug("resuming the compacted prompt failed", exc_info = True)
++                _sticky_boundary_applied = True
+             if context_overflow == "truncate_oldest" and self._effective_context_length:
+                 _preflight_context_length = self._effective_context_length
+                 try:
+@@ -70082,19 +70283,29 @@ class LlamaCppBackend:
+                     # Join before the fit: it cuts oversized attachments in place.
+                     if _fit_count_prefetch is not None:
+                         _fit_count_prefetch.join()
++                    _resumed, _was_cut = _resumed_prompt(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw),
++                        _iteration_max_tokens,
++                    )
++                    if _was_cut and _boundary.get("sticky_is_checkpoint"):
++                        # The old cut again would leave no more room, only another text.
++                        _boundary = {}
+                     _short = with_newest_notes_alone(conversation)
+-                    if _short is not conversation and _fit_count_tokens(
+-                        conversation, safe_tools, _reasoning_kw
+-                    ) > prompt_budget(
+-                        *local_fit_limits(
+-                            self._effective_context_length, _iteration_max_tokens, _fit_percent
++                    if (
++                        not _resumed
++                        and _short is not conversation
++                        and _fit_count_tokens(conversation, safe_tools, _reasoning_kw)
++                        > prompt_budget(
++                            *local_fit_limits(
++                                self._effective_context_length, _iteration_max_tokens, _fit_percent
++                            )
+                         )
+                     ):
+                         logger.info(
+                             "Compaction: the last part of a cut thought goes, its notes stay"
+                         )
+                         conversation = _short
+-                    conversation, truncation = _fit_with_document(
++                    conversation, truncation = _resumed or _fit_with_document(
+                         conversation,
+                         continue_final_message = continue_final_message and not _open_reply,
+                         on_compacting = _compaction_reporter(perf_callback),
+@@ -70279,7 +70490,8 @@ class LlamaCppBackend:
+                             # A rescued refusal may evict messages; archive them without recall.
+                             recall_done = _conversation_recall_done
+                             or not truncation["fits"]
+-                            or _full_reply is not None,
++                            or _full_reply is not None
++                            or _resumed is not None,
+                             # Leave room for the answer appended on the next iteration.
+                             recall_budget_tokens = min(
+                                 _retrieval_budget(
+@@ -70351,6 +70563,7 @@ class LlamaCppBackend:
+                                 conversation, _request_branch, compaction_headroom_ratio
+                             ),
+                         }
++                    _note_cut(truncation)
+                     # `fits` False too: it carries the does-not-fit diagnosis.
+                     if truncation:
+                         yield {"type": "context_truncated", **truncation}
+@@ -73725,7 +73938,10 @@ class LlamaCppBackend:
+                         context_policy, compaction_headroom_ratio, compaction_percent
+                     ),
+                 )
+-                conversation, truncation = _fit_with_document(conversation, **final_fit)
++                _resumed, _was_cut = _resumed_prompt(final_fit["count_tokens"], _final_max_tokens)
++                if _was_cut and final_fit.get("sticky_is_checkpoint"):
++                    final_fit |= {"sticky_dropped": 0, "sticky_exchanges": None}
++                conversation, truncation = _resumed or _fit_with_document(conversation, **final_fit)
+                 # The final pass keeps schemas only for prefix reuse.
+                 if _final_tools and _window_exhausted(truncation, self._effective_context_length):
+                     _final_tools = None
+@@ -73746,7 +73962,9 @@ class LlamaCppBackend:
+                         # Checkpoint mode recalls once, on the reset turn; rolling mode recalls on every turn that evicted.
+                         force_recall = bool(truncation.get("checkpoint_started", True)),
+                         # A rescued refusal may evict messages; archive them without recall.
+-                        recall_done = _conversation_recall_done or not truncation["fits"],
++                        recall_done = _conversation_recall_done
++                        or not truncation["fits"]
++                        or _resumed is not None,
+                         # The synthesized final answer never returns to the prompt.
+                         recall_budget_tokens = _retrieval_budget(
+                             self._effective_context_length,
+@@ -73770,6 +73988,7 @@ class LlamaCppBackend:
+                             conversation, _request_branch, compaction_headroom_ratio
+                         ),
+                     }
++                _note_cut(truncation)
+                 # Re-cost here, not at the breaks: results and nudges appended after the last re-cost left the pool unaware of this final pass, the largest request.
+                 if truncation:
+                     yield {"type": "context_truncated", **truncation}
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index beb423807c..07f5ad0689 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -1104,6 +1104,9 @@ class TurnRecord:
+         copy._made, copy.once = dict(self._made), self.once
+         return copy
+ 
++    def adopt(self, other: "TurnRecord") -> None:
++        self._made.update(other._made)
++
+     def owns(self, message: dict) -> bool:
+         return id(message) in self._made
+ 
