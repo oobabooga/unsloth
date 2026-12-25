@@ -1,0 +1,900 @@
+diff --git a/tests/test_bnb_shim.py b/tests/test_bnb_shim.py
+index 0bde437050..e8a1528301 100644
+--- a/tests/test_bnb_shim.py
++++ b/tests/test_bnb_shim.py
+@@ -684,3 +684,125 @@ def test_paged_optimizers_still_offload_their_state():
+     assert out["PagedAdamW"] == [True, True]
+     assert out["AdamW8bit"] == [False, True]
+     assert out["real_paged"] is True
++
++
++@pytest.mark.parametrize("route", ["checkpoint", "one step", "one step with room"])
++def test_torch_compile_does_not_keep_the_decoded_weights(route):
++    """A traced step saved every layer's 16-bit weight from the forward to the backward: 2.4 GB more for a 2B model.
++    One step: the route on a GPU, here without a kernel. It keeps them only while the GPU has room."""
++    out = run(
++        """
++        assert shim.install()
++        import os, torch, bitsandbytes as bnb
++        from bitsandbytes.autograd import _functions as M
++        ran, decode = [], M.F._dequantize_4bit_impl
++        route = os.environ["ROUTE"]
++        if route != "checkpoint":
++            M._room_to_keep = lambda W: route.endswith("room")
++            M._one_step = lambda A, quant_state: torch.compiler.is_compiling()
++            M.F._dequantize_4bit_impl = lambda *a: (ran.append(1), decode(*a))[1]
++        layers = []
++        for _ in range(3):
++            w = torch.randn(256, 192) * 0.02
++            l = bnb.nn.Linear4bit(192, 256, bias = True, compute_dtype = torch.float32, quant_type = "nf4")
++            l.weight = bnb.nn.Params4bit(w, requires_grad = False, quant_type = "nf4", module = l).to("cpu")
++            layers.append(torch.nn.Sequential(torch.nn.Linear(100, 192), l, torch.nn.Linear(256, 100)))
++        model = torch.nn.Sequential(*layers)
++        x = torch.randn(4, 100)
++        want = model(x).sum()
++        want.backward()
++        grad = model[0][0].weight.grad.clone()
++        model.zero_grad()
++        ran.clear()
++        traced, saved = torch.compile(model, backend = "aot_eager_decomp_partition"), []
++        keep = lambda t: (saved.append((t.is_floating_point(), t.untyped_storage().nbytes())), t)[1]
++        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
++            y = traced(x).sum()
++        forward = len(ran)
++        y.backward()
++        got = [
++            len(saved) > 0,
++            sum(1 for floating, size in saved if floating and size == 256 * 192 * 4),
++            torch.allclose(y, want, rtol = 1e-5),
++            torch.allclose(model[0][0].weight.grad, grad, rtol = 1e-4, atol = 1e-6),
++            [forward, len(ran) - forward],
++        ]
++        print("OUT " + json.dumps(got))
++        """,
++        extra_env = {"ROUTE": route},
++    )
++    decoded = {"checkpoint": [0, 0], "one step": [3, 3], "one step with room": [3, 0]}[route]
++    assert out == [True, 0, True, True, decoded]
++
++
++def test_a_compiled_gpu_model_keeps_its_decoded_weights_while_there_is_room():
++    out = run(
++        """
++        assert shim.install()
++        import torch
++        from bitsandbytes.autograd import _functions as M
++        free, held = [0], [0]
++        torch.cuda.mem_get_info = lambda index: (free[0], 100)
++        torch.cuda.memory_reserved = torch.cuda.memory_allocated = lambda index: held[0]
++        got = []
++        for free[0], held[0] in ((95, 5), (71, 5), (69, 5), (60, 20)):
++            got.append(M._compiled_route(0))
++        class Kernel:
++            most_rows = staticmethod(lambda index: 512)
++        torch.version.hip, M._radeon_kernels = "7.2", lambda: Kernel
++        got.append(M._compiled_route(0))
++        print("OUT " + json.dumps(got))
++        """
++    )
++    assert out == ["keep", "keep", "twice", "twice", "one step"]
++
++
++@pytest.mark.parametrize("route", ["room", "no room", "kernel"])
++def test_the_compiled_4bit_step_returns_the_layout_it_announces(route):
++    """torch.compile refuses a tensor of another shape or stride at run time."""
++    out = run(
++        """
++        assert shim.install()
++        import os, torch, bitsandbytes.functional as F
++        from bitsandbytes.autograd import _functions as M
++        w, x = torch.randn(64, 128), torch.randn(2, 3, 128)
++        packed, state = F.quantize_4bit(w, quant_type = "nf4", compress_statistics = True)
++        W = F.dequantize_4bit(packed, state)
++        M._room_to_keep = lambda W: os.environ["ROUTE"] == "room"
++        class Kernel:
++            applies = staticmethod(lambda A, state: True)
++            nf4_linear = staticmethod(lambda A, B, state, bias: A @ W.T)
++        M._radeon_kernels = lambda: Kernel if os.environ["ROUTE"] == "kernel" else None
++        tensors, sizes = M._operands(state)
++        out, kept = M._nf4_matmul(x, packed, *tensors, None, *sizes)
++        fake = M._nf4_matmul_fake(x, packed, *tensors, None, *sizes)
++        G = torch.randn_like(out)
++        back = M._nf4_matmul_backward(G, kept, packed, *tensors, *sizes)
++        print("OUT " + json.dumps([
++            [(a.shape, a.stride()) == (b.shape, b.stride()) for a, b in zip((out, kept), fake)],
++            kept.untyped_storage().nbytes(), torch.allclose(out, x @ W.T, atol = 1e-5), torch.allclose(back, G @ W, atol = 1e-5)]))
++        """,
++        extra_env = {"ROUTE": route},
++    )
++    assert out == [[True, True], 64 * 128 * 4 if route == "room" else 0, True, True]
++
++
++def test_decoded_weights_stay_only_while_half_of_the_gpu_is_free():
++    out = run(
++        """
++        assert shim.install()
++        import torch
++        from bitsandbytes.autograd import _functions as M
++        W, clock, free, asked = torch.zeros(5, 2, dtype = torch.float16), [100.0], [75], []  # 20 bytes
++        M.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0])})
++        torch.cuda.mem_get_info = lambda device: (asked.append(1), (free[0], 100))[1]
++        torch.cuda.memory_reserved, torch.cuda.memory_allocated = lambda device: 30, lambda device: 10
++        got = [M._room_to_keep(W) for _ in range(4)]  # 95 of 100 free: 45 above the half, two weights
++        clock[0], free[0] = 101.0, 40
++        got.append(M._room_to_keep(W))
++        clock[0], free[0] = 102.0, 50
++        got.append(M._room_to_keep(W))
++        print("OUT " + json.dumps([got, len(asked)]))
++        """
++    )
++    assert out == [[True, True, False, False, False, True], 3]
+diff --git a/tests/test_nf4_rows_hip.py b/tests/test_nf4_rows_hip.py
+new file mode 100644
+index 0000000000..595742fe59
+--- /dev/null
++++ b/tests/test_nf4_rows_hip.py
+@@ -0,0 +1,164 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""The one pass 4-bit kernel for AMD Radeon (unsloth/kernels/nf4_rows_hip.py): which calls it takes (anywhere), and
++its products against a float64 reference (on a Radeon it supports)."""
++
++import importlib
++import os
++import sys
++import types
++
++import pytest
++import torch
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++
++
++def _load():
++    """Fresh copies in a package of their own: importing unsloth patches transformers."""
++    package = types.ModuleType("_nf4_rows_hip_under_test")
++    package.__path__ = [os.path.join(ROOT, "unsloth", "kernels")]
++    for name in [n for n in sys.modules if n.startswith(package.__name__)]:
++        del sys.modules[name]
++    sys.modules[package.__name__] = package
++    return importlib.import_module(f"{package.__name__}.nf4_rows_hip")
++
++
++def _state(
++    N,
++    K,
++    nested = True,
++    **changes,
++):
++    device = torch.device("cuda", 0)
++    state = types.SimpleNamespace(
++        quant_type = "nf4",
++        blocksize = 64,
++        shape = (N, K),
++        nested = nested,
++        absmax = types.SimpleNamespace(device = device),
++        state2 = types.SimpleNamespace(blocksize = 256) if nested else None,
++    )
++    for name, value in changes.items():
++        setattr(state, name, value)
++    return state
++
++
++def _input(
++    rows,
++    K,
++    dtype = torch.bfloat16,
++):
++    return types.SimpleNamespace(
++        dtype = dtype, device = torch.device("cuda", 0), shape = (rows, K), numel = lambda: rows * K
++    )
++
++
++@pytest.mark.parametrize(
++    "rows, N, K, dtype, changes, takes",
++    [
++        (1, 1024, 2560, torch.bfloat16, {}, True),
++        (512, 1024, 2560, torch.float16, {}, True),
++        (513, 1024, 2560, torch.bfloat16, {}, False),
++        (512, 8192, 2048, torch.bfloat16, {}, True),
++        (4, 1024, 2560, torch.float32, {}, False),
++        (4, 1024, 2592, torch.bfloat16, {}, False),
++        (4, 1024, 2560, torch.bfloat16, {"quant_type": "fp4"}, False),
++        (4, 1024, 2560, torch.bfloat16, {"blocksize": 128}, False),
++        (4, 1024, 2560, torch.bfloat16, {"state2": types.SimpleNamespace(blocksize = 128)}, False),
++    ],
++)
++def test_which_calls_it_takes(monkeypatch, rows, N, K, dtype, changes, takes):
++    H = _load()
++    monkeypatch.setattr(H.H, "arch", lambda index: "gfx1151")
++    monkeypatch.setattr(torch.version, "hip", "7.14", raising = False)
++    assert H.applies(_input(rows, K, dtype), _state(N, K, **changes)) is takes
++
++
++def test_other_cards_keep_dequantize(monkeypatch):
++    H = _load()
++    monkeypatch.setattr(torch.version, "hip", "7.14", raising = False)
++    for arch in ("gfx1030", "gfx90a", "gfx1100", "gfx1201"):
++        monkeypatch.setattr(H.H, "arch", lambda index, arch = arch: arch)
++        assert not H.applies(_input(4, 2560), _state(1024, 2560))
++    monkeypatch.setattr(H.H, "arch", lambda index: "gfx1151")
++    monkeypatch.setattr(torch.version, "hip", None, raising = False)
++    assert not H.applies(_input(4, 2560), _state(1024, 2560))
++
++
++def test_work_groups_fit_the_weight():
++    H = _load()
++    for gfx in (11, 12):
++        for bf16 in (True, False):
++            for rows in (1, 8, 9, 32, 33, 128, 129, 512):
++                for N, K in ((32, 64), (896, 1536), (1024, 2560), (9728, 2560)):
++                    row_tiles, column_tiles, split = H._config(rows, N, K, gfx, bf16)
++                    assert split * 2 <= max(2, K // 64) or split == 1
++                    # More than 8 accumulators do not fit the registers.
++                    assert row_tiles * column_tiles <= (8 if bf16 else 4)
++
++
++def _radeon():
++    if torch.version.hip is None or not torch.cuda.is_available():
++        return False
++    name = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
++    return name.split(":")[0].startswith(("gfx110", "gfx115", "gfx120"))
++
++
++@pytest.mark.gpu
++@pytest.mark.skipif(not _radeon(), reason = "needs a Radeon of the RDNA 3 family or newer")
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("nested", [True, False])
++@pytest.mark.parametrize("N, K", [(32, 64), (1000, 448), (1024, 2560), (2560, 1024)])
++def test_products_match_float64(monkeypatch, N, K, nested, dtype):
++    H = _load()
++    monkeypatch.setattr(H, "_ENV", "all")
++    g = torch.Generator().manual_seed(N + K)
++    levels = torch.linspace(-1, 1, 16)
++    levels[7] = 0.0
++    packed = torch.randint(0, 256, (N * K // 2,), dtype = torch.uint8, generator = g)
++    codes = torch.stack([packed >> 4, packed & 15], 1).reshape(-1, 64).long()
++    blocks = N * K // 64
++    if nested:
++        absmax = torch.randint(0, 256, (blocks,), dtype = torch.uint8, generator = g)
++        code2 = torch.linspace(-1, 1, 256)
++        absmax2 = torch.rand(-(blocks // -256), generator = g) * 0.01
++        offset = torch.tensor(0.05)
++        scales = code2[absmax.long()] * absmax2.repeat_interleave(256)[:blocks] + offset
++        parts = (absmax, code2, absmax2, offset)
++    else:
++        scales = torch.rand(blocks, generator = g) * 0.05
++        parts = (scales, None, None, None)
++    W = (levels[codes].double() * scales.double()[:, None]).reshape(N, K).cuda()
++    parts = [None if t is None else t.cuda() for t in parts]
++    bias = torch.randn(N, generator = g).to(dtype).cuda()
++    for rows in (1, 2, 7, 8, 9, 31, 33, 100, 129, 512):
++        X = torch.randn(rows, K, generator = g).to(dtype).cuda()
++        want = X.double() @ W.t()
++        got = H.nf4_rows(X, packed.cuda(), *parts, levels.cuda(), N)
++        # One rounding of the levels to 16 bit and one of the result.
++        limit = 4e-3 if dtype is torch.bfloat16 else 6e-4
++        error = (got.double() - want).norm(dim = 1) / want.norm(dim = 1)
++        assert error.max() < limit, (rows, error.max())
++        with_bias = H.nf4_rows(X, packed.cuda(), *parts, levels.cuda(), N, bias = bias)
++        want = want + bias.double()
++        assert ((with_bias.double() - want).norm() / want.norm()) < limit
++
++
++def test_a_failed_compile_leaves_todays_path_with_one_line(monkeypatch, capsys):
++    H = _load()
++    monkeypatch.setattr(H.H, "arch", lambda index: "gfx1151")
++    monkeypatch.setattr(torch.version, "hip", "7.14", raising = False)
++
++    def refused(*args, **kwargs):
++        raise OSError("no hiprtc library")
++
++    monkeypatch.setattr(H, "nf4_rows", refused)
++    x = torch.zeros(2, 128, dtype = torch.bfloat16)
++    state = _state(64, 128, nested = False, absmax = torch.zeros(128), code = torch.zeros(16))
++    assert H.applies(_input(2, 128), _state(64, 128))
++    assert H.nf4_linear(x, torch.zeros(4096, dtype = torch.uint8), state) is None
++    printed = capsys.readouterr().out
++    assert printed.count("\n") == 1 and "no hiprtc library" in printed
++    assert not H.applies(_input(2, 128), _state(64, 128))  # not tried again
+diff --git a/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py b/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
+index b8d3dbc441..040531704b 100644
+--- a/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
++++ b/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
+@@ -5,7 +5,8 @@
+ each dequantize it (Triton on GPUs), so only the packed bytes are kept for the backward pass."""
+ 
+ import threading
+-from typing import Optional
++import time
++from typing import Optional, Tuple
+ 
+ import torch
+ import torch.nn.functional as F_nn
+@@ -70,6 +71,187 @@ def _in_checkpoint_saved_tensors_hooks():
+     return getattr(_CHECKPOINT_DEPTH, "n", 0) > 0
+ 
+ 
++# torch 2.6 and 2.7 cannot trace into a Params4bit: MatMul4Bit runs between their graphs and keeps nothing.
++_TRACES_4BIT = tuple(int(x) for x in torch.__version__.split(".")[:2]) >= (2, 8)
++
++
++def _traced_linear(A, decode, weight, bias):
++    """The decoded weight as a checkpoint: torch.compile would save it from the forward to the backward, for every
++    layer at once, which is the whole model in 16 bit."""
++    import torch.utils.checkpoint
++
++    # Looked up at call time: Unsloth's gradient checkpointing replaces this object.
++    W = torch.utils.checkpoint.checkpoint(decode, weight, use_reentrant = False)
++    return F_nn.linear(A, W, bias)
++
++
++class _State:
++    """What the kernels read off a QuantState, from the operands of _nf4_matmul."""
++
++    quant_type = "nf4"
++    nested = False
++    state2 = offset = None
++    dtype = torch.float32
++
++    def __init__(self, absmax, code, blocksize):
++        self.absmax, self.code, self.blocksize = absmax, code, blocksize
++
++
++def _packed_state(dtype, absmax, code, code2, absmax2, offset, N, K, blocksize, blocksize2):
++    state = _State(absmax, code, blocksize)
++    state.shape, state.dtype = (N, K), dtype
++    if code2 is not None:
++        state.nested, state.offset, state.state2 = True, offset, _State(absmax2, code2, blocksize2)
++    return state
++
++
++def _without_memory(W):
++    """Compiled graphs check the shape and strides of what an op returns."""
++    W.untyped_storage().resize_(0)
++    return W
++
++
++@torch.library.custom_op("unsloth_bnb_shim::nf4_matmul", mutates_args = ())
++def _nf4_matmul(
++    A: torch.Tensor,
++    B: torch.Tensor,
++    absmax: torch.Tensor,
++    code: torch.Tensor,
++    code2: Optional[torch.Tensor],
++    absmax2: Optional[torch.Tensor],
++    offset: Optional[torch.Tensor],
++    bias: Optional[torch.Tensor],
++    N: int,
++    K: int,
++    blocksize: int,
++    blocksize2: int,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """A @ W.T (+ bias) as one step of a compiled graph, and what the backward needs of W: the decoded weight while the
++    GPU has room for it, else the same tensor with its memory given back, and the backward decodes again."""
++    state = _packed_state(
++        A.dtype, absmax, code, code2, absmax2, offset, N, K, blocksize, blocksize2
++    )
++    if A.numel() <= K * _ONE_PASS_ROWS:
++        kernels = _radeon_kernels()
++        if kernels is not None and kernels.applies(A, state):
++            out = kernels.nf4_linear(A.reshape(-1, K), B, state, bias)
++            if out is not None:
++                return out.reshape(*A.shape[:-1], N), _without_memory(A.new_empty((N, K)))
++    W = F._dequantize_4bit_impl(B.reshape(-1, 1), state)
++    out = F_nn.linear(A, W, bias)
++    return out, W if _room_to_keep(W) else _without_memory(W)
++
++
++@_nf4_matmul.register_fake
++def _nf4_matmul_fake(A, B, absmax, code, code2, absmax2, offset, bias, N, K, blocksize, blocksize2):
++    return A.new_empty((*A.shape[:-1], N)), A.new_empty((N, K))
++
++
++@torch.library.custom_op("unsloth_bnb_shim::nf4_matmul_backward", mutates_args = ())
++def _nf4_matmul_backward(
++    G: torch.Tensor,
++    W: torch.Tensor,
++    B: torch.Tensor,
++    absmax: torch.Tensor,
++    code: torch.Tensor,
++    code2: Optional[torch.Tensor],
++    absmax2: Optional[torch.Tensor],
++    offset: Optional[torch.Tensor],
++    N: int,
++    K: int,
++    blocksize: int,
++    blocksize2: int,
++) -> torch.Tensor:
++    if W.untyped_storage().nbytes() == 0:
++        state = _packed_state(
++            G.dtype, absmax, code, code2, absmax2, offset, N, K, blocksize, blocksize2
++        )
++        W = F._dequantize_4bit_impl(B.reshape(-1, 1), state)
++    return torch.matmul(G, W)
++
++
++@_nf4_matmul_backward.register_fake
++def _nf4_matmul_backward_fake(
++    G, W, B, absmax, code, code2, absmax2, offset, N, K, blocksize, blocksize2
++):
++    return G.new_empty((*G.shape[:-1], K))
++
++
++# Rows up to which reading the packed weight in one pass beats keeping the decoded one for the backward.
++_ONE_PASS_ROWS = 256
++_ROOM = {}
++
++
++def _room_to_keep(W):
++    """Whether this decoded weight may stay until the backward: only while more than half of the GPU is free, asked
++    every half second and counted down in between."""
++    now, (until, left) = time.monotonic(), _ROOM.get(W.device, (0.0, 0))
++    if now >= until:
++        free, total = torch.cuda.mem_get_info(W.device)
++        free += torch.cuda.memory_reserved(W.device) - torch.cuda.memory_allocated(W.device)
++        until, left = now + 0.5, free - total // 2
++    size = W.numel() * W.element_size()
++    _ROOM[W.device] = (until, left - size if left >= size else left)
++    return left >= size
++
++
++_RADEON = []
++
++
++def _radeon_kernels():
++    if not _RADEON:
++        try:
++            from unsloth.kernels import nf4_rows_hip
++        except Exception:
++            nf4_rows_hip = None
++        _RADEON.append(nf4_rows_hip)
++    return _RADEON[0]
++
++
++@torch._dynamo.assume_constant_result
++def _compiled_route(index):
++    """How torch.compile runs the 4-bit layers of this GPU. "one step": the kernel of _nf4_matmul is fast here. "keep":
++    decoded once, the weights stay until the backward. "twice": they do not, where the GPU has no room for them."""
++    kernels = _radeon_kernels() if torch.version.hip is not None else None
++    if kernels is not None and kernels.most_rows(index) > 0:
++        return "one step"
++    free, total = torch.cuda.mem_get_info(index)
++    held = torch.cuda.memory_allocated(index)
++    free += torch.cuda.memory_reserved(index) - held
++    # A model holds about 4 times its packed size in 16 bit.
++    return "keep" if free - 4 * held > total // 2 else "twice"
++
++
++def _one_step(A, quant_state):
++    return (
++        torch.compiler.is_compiling()
++        and A.device.type == "cuda"
++        and A.dtype in (torch.bfloat16, torch.float16)
++        and quant_state.quant_type == "nf4"
++        and quant_state.code is not None
++        and (not quant_state.nested or isinstance(quant_state.offset, torch.Tensor))
++        and _compiled_route(A.device.index) == "one step"
++    )
++
++
++def _decode_twice(A):
++    return A.device.type != "cuda" or _compiled_route(A.device.index) == "twice"
++
++
++def _operands(quant_state):
++    nested = quant_state.nested
++    state2 = quant_state.state2 if nested else None
++    tensors = (
++        quant_state.absmax,
++        quant_state.code,
++        state2.code if nested else None,
++        state2.absmax if nested else None,
++        quant_state.offset if nested else None,
++    )
++    N, K = (int(x) for x in quant_state.shape)
++    return tensors, (N, K, quant_state.blocksize, state2.blocksize if nested else 0)
++
++
+ class MatMul4Bit(torch.autograd.Function):
+     @staticmethod
+     def forward(
+@@ -89,6 +271,11 @@ class MatMul4Bit(torch.autograd.Function):
+             ctx.B = B
+         ctx.has_bias = bias is not None
+         ctx.dtype_bias = None if bias is None else bias.dtype
++        if out is None and _one_step(A, quant_state):
++            tensors, sizes = _operands(quant_state)
++            bias = None if bias is None else bias.to(A.dtype)
++            output, ctx.W = _nf4_matmul(A, B, *tensors, bias, *sizes)
++            return output
+         W = F._dequantize_4bit_impl(B.reshape(-1, 1), quant_state).to(A.dtype)
+         output = F_nn.linear(A, W, bias)
+         if out is not None:
+@@ -109,8 +296,12 @@ class MatMul4Bit(torch.autograd.Function):
+             grad_bias = grad_bias.to(ctx.dtype_bias)
+         if req_A:
+             B = ctx.saved_tensors[0] if ctx.B is None else ctx.B
+-            W = F._dequantize_4bit_impl(B.reshape(-1, 1), ctx.state).to(grad_output.dtype)
+-            grad_A = torch.matmul(grad_output, W)
++            if _one_step(grad_output, ctx.state):
++                tensors, sizes = _operands(ctx.state)
++                grad_A = _nf4_matmul_backward(grad_output, ctx.W, B, *tensors, *sizes)
++            else:
++                W = F._dequantize_4bit_impl(B.reshape(-1, 1), ctx.state).to(grad_output.dtype)
++                grad_A = torch.matmul(grad_output, W)
+         return grad_A, None, None, grad_bias, None
+ 
+ 
+@@ -187,6 +378,19 @@ def matmul_4bit(
+         return F_nn.linear(A, A.new_zeros(N, K), bias)
+     if A.requires_grad or (bias is not None and bias.requires_grad):
+         if torch.is_grad_enabled():
++            if (
++                _TRACES_4BIT
++                and out is None
++                and torch.compiler.is_compiling()
++                and not _one_step(A, quant_state)
++                and _decode_twice(A)
++            ):
++                return _traced_linear(
++                    A,
++                    lambda B: F._dequantize_4bit_impl(B.reshape(-1, 1), quant_state).to(A.dtype),
++                    B,
++                    bias,
++                )
+             return MatMul4Bit.apply(A, B, out, bias, quant_state)
+     result = _decode_rows(A, B, quant_state, bias)
+     if result is not None:
+diff --git a/unsloth/kernels/nf4_rows_hip.py b/unsloth/kernels/nf4_rows_hip.py
+new file mode 100644
+index 0000000000..f232aa5268
+--- /dev/null
++++ b/unsloth/kernels/nf4_rows_hip.py
+@@ -0,0 +1,345 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""4-bit linear on AMD Radeon (RDNA 3, 3.5 and 4) in one pass over the packed weight: out[M, N] = X[M, K] @ dequant(W).T,
++for the few rows of a decode step up to a few hundred. Unsloth's bitsandbytes stand-in uses it, where the alternative
++writes the whole weight in 16 bit first.
++
++The 16-bit NF4 levels go into the matrix instructions unscaled, and each block's scale multiplies its fp32 sum, so the
++weight is never rounded after scaling: a little nearer to an fp32 product than dequantize + matmul."""
++
++import ctypes
++import os
++
++import torch
++
++from . import hip_runtime as H
++
++__all__ = ["applies", "nf4_linear", "nf4_rows", "supported", "MAX_ROWS"]
++
++_BODY = r"""
++// out[M, N] = X[M, K] @ dequant(W).T (+ bias), one pass over the packed NF4 weight. The 16-bit NF4 levels enter the
++// products unscaled; each block's scale multiplies its fp32 sum, so no weight is rounded to 16 bit after scaling.
++struct Loaded { FRAG a[WM][STEPS]; u4v b[WN]; float s[WN]; u32 q[WN]; };
++
++extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_rows(
++    const unsigned short* __restrict__ X, const unsigned char* __restrict__ W, const void* __restrict__ absmax,
++    const float* __restrict__ code2, const float* __restrict__ absmax2, const float* __restrict__ offset,
++    const float* __restrict__ levels, const unsigned short* __restrict__ bias, unsigned short* __restrict__ Y,
++    int M, int N, int K, int nested) {
++  __shared__ u32 lut[256];
++  __shared__ float scale2[256];
++#if SPLIT > 1
++  __shared__ float part[SPLIT][WM * ROWS][WN * 16];
++#endif
++  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half = lane >> 4, col = lane & 15;
++  for (int i = threadIdx.x; i < 256; i += SPLIT * 32) {
++    lut[i] = (u32)round16(levels[i >> 4]) | ((u32)round16(levels[i & 15]) << 16);
++    if (nested) scale2[i] = code2[i];
++  }
++  const float off = nested ? *offset : 0.0f;
++  // Row tiles of the same columns follow each other, so they share the weight they stream.
++  const int bm = blockIdx.x * WM * ROWS, bn = blockIdx.y * WN * 16;
++  const int units = K / 64, rounds = (units + SPLIT - 1) / SPLIT, first = blockIdx.y % units;
++#if GFX == 11
++  const int row = col >> 1;
++#else
++  const int row = col;
++#endif
++  __syncthreads();
++
++  auto load = [&](int i, Loaded& t) {
++    int u = i * SPLIT + wave + first;
++    while (u >= units) u -= units;
++    const int k = 64 * u + 32 * half;
++#pragma unroll
++    for (int n = 0; n < WN; n++) {
++      const int c = min(bn + 16 * n + col, N - 1);
++      t.b[n] = *(const u4v*)(W + (size_t)c * (K / 2) + k / 2);
++      const int block = c * units + u;
++      if (nested) { t.q[n] = ((const unsigned char*)absmax)[block]; t.s[n] = absmax2[block >> 8]; }
++      else t.s[n] = ((const float*)absmax)[block];
++    }
++#pragma unroll
++    for (int m = 0; m < WM; m++) {
++      const unsigned short* x = X + (size_t)min(bm + m * ROWS + row, M - 1) * K + k;
++#pragma unroll
++      for (int s = 0; s < STEPS; s++) t.a[m][s] = *(const FRAG*)(x + s * (32 / STEPS));
++    }
++  };
++
++  f8v acc[WM][WN];
++#pragma unroll
++  for (int m = 0; m < WM; m++)
++#pragma unroll
++    for (int n = 0; n < WN; n++) acc[m][n] = f8v{};
++  Loaded now, next;
++  load(0, now);
++  for (int i = 0; i < rounds; i++) {
++    if (i + 1 < rounds) load(i + 1, next);
++    if (i * SPLIT + wave < units) {
++#pragma unroll
++      for (int n = 0; n < WN; n++) {
++        FRAG b[STEPS];
++#pragma unroll
++        for (int s = 0; s < STEPS; s++)
++#pragma unroll
++          for (int p = 0; p < PAIRS; p++) {
++            const int byte = s * PAIRS + p;
++            b[s][p] = lut[(now.b[n][byte >> 2] >> (8 * (byte & 3))) & 255];
++          }
++        const float scale = nested ? scale2[now.q[n]] * now.s[n] + off : now.s[n];
++#pragma unroll
++        for (int m = 0; m < WM; m++) {
++          f8v sum = f8v{};
++#pragma unroll
++          for (int s = 0; s < STEPS; s++) sum = product(now.a[m][s], b[s], sum);
++          acc[m][n] += sum * scale;
++        }
++      }
++    }
++    now = next;
++  }
++
++#if GFX == 11
++  // Each half wave holds the sum over its own half of K.
++#pragma unroll
++  for (int m = 0; m < WM; m++)
++#pragma unroll
++    for (int n = 0; n < WN; n++)
++#pragma unroll
++      for (int j = 0; j < 8; j++) {
++        const float mine = acc[m][n][j];  // by value: a bit cast of the vector's element would read element 0
++        const u32 v = __builtin_bit_cast(u32, mine);
++        const u32 w = __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
++        acc[m][n][j] = mine + __builtin_bit_cast(float, w);
++      }
++  const bool stores = half == 0;
++  const int row0 = 0;
++#else
++  const bool stores = true;
++  const int row0 = 8 * half;
++#endif
++#if SPLIT == 1
++  if (stores)
++#pragma unroll
++    for (int n = 0; n < WN; n++) {
++      const int c = bn + 16 * n + col;
++      if (c >= N) continue;
++      const float b = bias ? widen(bias[c]) : 0.0f;
++#pragma unroll
++      for (int m = 0; m < WM; m++)
++#pragma unroll
++        for (int j = 0; j < 8; j++) {
++          const int r = bm + m * ROWS + row0 + j;
++          if (r < M) Y[(size_t)r * N + c] = round16(acc[m][n][j] + b);
++        }
++    }
++#else
++  if (stores)
++#pragma unroll
++    for (int m = 0; m < WM; m++)
++#pragma unroll
++      for (int n = 0; n < WN; n++)
++#pragma unroll
++        for (int j = 0; j < 8; j++) part[wave][m * ROWS + row0 + j][16 * n + col] = acc[m][n][j];
++  __syncthreads();
++  for (int o = threadIdx.x; o < WM * ROWS * WN * 16; o += SPLIT * 32) {
++    const int r = o / (WN * 16), n = o % (WN * 16), c = bn + n;
++    if (bm + r >= M || c >= N) continue;
++    float sum = 0.0f;
++#pragma unroll
++    for (int g = 0; g < SPLIT; g++) sum += part[g][r][n];
++    if (bias) sum += widen(bias[c]);
++    Y[(size_t)(bm + r) * N + c] = round16(sum);
++  }
++#endif
++}
++"""
++
++# gfx name -> most rows the fused pass takes; measured, others keep dequantize + matmul (UNSLOTH_NF4_ROWS_HIP=all: 512).
++_MOST_ROWS = {"gfx1151": 512}
++MAX_ROWS = 512
++_ENV = os.environ.get("UNSLOTH_NF4_ROWS_HIP", "1")
++_FAMILIES = ("gfx110", "gfx115", "gfx120")
++_KERNELS = {}
++STATS = {"calls": 0}
++
++
++def most_rows(index):
++    if _ENV == "0":
++        return 0
++    arch = H.arch(index)
++    if _ENV == "all":
++        return MAX_ROWS if arch.startswith(_FAMILIES) else 0
++    return _MOST_ROWS.get(arch, 0)
++
++
++def supported(device):
++    return device.type == "cuda" and torch.version.hip is not None and most_rows(device.index) > 0
++
++
++def _config(
++    M,
++    N,
++    K,
++    gfx,
++    bf16 = True,
++):
++    """(row tiles, column tiles, splits of K) of one work group; the fastest on gfx1151 for 1 to 512 rows and weights of
++    1.4 to 25 million values."""
++    if _FORCED is not None:
++        return _FORCED
++    units = K // 64
++    split = 8
++    while split > 1 and units < 2 * split:
++        split //= 2
++    if gfx == 12:
++        return (1, 2, split)
++    if M <= 8:
++        return (1, 2, split)
++    if M <= 32:
++        return (2, 2, split)
++    if M <= 128 and N * K < 8_000_000:
++        return (4, 1, split)
++    return (2, 4 if bf16 else 2, min(split, 4))
++
++
++_FORCED = None
++_ARGUMENTS = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 4
++
++
++def nf4_rows(
++    X,
++    W,
++    absmax,
++    code2,
++    absmax2,
++    offset,
++    levels,
++    N,
++    bias = None,
++):
++    """X [M, K] (bf16 / fp16, contiguous), W the packed bytes, absmax fp32 or, with code2 / absmax2 / offset, its 8-bit
++    codes; blocks of 64. bias: [N] in X's dtype. None where the kernel does not apply."""
++    M, K = X.shape
++    index = X.device.index
++    if not 0 < M <= most_rows(index) or K % 64 or N < 1:
++        return None
++    gfx = 12 if H.arch(index).startswith("gfx12") else 11
++    config = _config(M, N, K, gfx, X.dtype is torch.bfloat16)
++    with torch.cuda.device(index):
++        bf16 = X.dtype is torch.bfloat16
++        defines = {"BF16": bf16, **dict(zip(("WM", "WN", "SPLIT"), config))}
++        function = H.function(
++            _KERNELS, (index, bf16, config), index, "nf4_rows", H.MATRIX_OPS + _BODY, defines
++        )
++        out = torch.empty((M, N), dtype = X.dtype, device = X.device)
++        nested = code2 is not None
++        pointer = lambda t: None if t is None else t.data_ptr()
++        values = (
++            pointer(X),
++            pointer(W),
++            pointer(absmax),
++            pointer(code2),
++            pointer(absmax2),
++            pointer(offset),
++            pointer(levels),
++            pointer(bias),
++            pointer(out),
++            M,
++            N,
++            K,
++            int(nested),
++        )
++        arguments = [kind(value) for kind, value in zip(_ARGUMENTS, values)]
++        pointers = (ctypes.c_void_p * len(arguments))(
++            *(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in arguments)
++        )
++        rows = (8 if gfx == 11 else 16) * config[0]
++        launch = H.library("amdhip64").hipModuleLaunchKernel
++        launch.argtypes = [ctypes.c_void_p, *([ctypes.c_uint] * 7), *([ctypes.c_void_p] * 3)]
++        H.check(
++            launch(
++                function,
++                -(M // -rows),
++                -(N // -(16 * config[1])),
++                1,
++                32 * config[2],
++                1,
++                1,
++                0,
++                torch.cuda.current_stream().cuda_stream,
++                pointers,
++                None,
++            ),
++            "hipModuleLaunchKernel",
++        )
++    STATS["calls"] += 1
++    return out
++
++
++def applies(X, quant_state):
++    """Whether nf4_linear takes X @ this weight, from sizes and types only."""
++    if (
++        _FAILED
++        or X.dtype not in (torch.bfloat16, torch.float16)
++        or not supported(X.device)
++        or type(quant_state) is list
++        or quant_state.quant_type != "nf4"
++        or quant_state.blocksize != 64
++        or len(quant_state.shape) != 2
++        or quant_state.absmax.device != X.device
++    ):
++        return False
++    K = int(quant_state.shape[1])
++    if quant_state.nested and quant_state.state2.blocksize != 256:
++        return False
++    # Up to the cap even where decoding a large weight once is as fast: for a power of two size (Llama's 2048 x 8192) the
++    # plain matmul after it takes three times as long.
++    return K % 64 == 0 and X.shape[-1] == K and 0 < X.numel() // K <= most_rows(X.device.index)
++
++
++def nf4_linear(
++    X,
++    W,
++    quant_state,
++    bias = None,
++):
++    """X [M, K] @ dequant(W).T from bitsandbytes' QuantState, or None: the caller dequantizes instead."""
++    nested = quant_state.nested
++    state2 = quant_state.state2 if nested else None
++    offset = quant_state.offset if nested else None
++    levels = quant_state.code
++    if levels is None or (nested and not isinstance(offset, torch.Tensor)):
++        return None
++    tensors = [
++        quant_state.absmax,
++        levels,
++        *((state2.code, state2.absmax, offset) if nested else ()),
++    ]
++    if any(t.device != X.device for t in tensors):
++        return None
++    try:
++        return nf4_rows(
++            X.contiguous(),
++            W,
++            quant_state.absmax,
++            state2.code if nested else None,
++            state2.absmax if nested else None,
++            offset,
++            levels,
++            int(quant_state.shape[0]),
++            bias,
++        )
++    except torch.OutOfMemoryError:
++        raise
++    except Exception as error:
++        _FAILED.append(error)
++        print(
++            f"Unsloth: the one pass 4-bit kernel for Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
++            "4-bit layers decode the whole weight instead, which is slower for small batches."
++        )
++        return None
++
++
++_FAILED = []
