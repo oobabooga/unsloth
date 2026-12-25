@@ -1,0 +1,270 @@
+diff --git a/studio/backend/core/training/diffusion_training_service.py b/studio/backend/core/training/diffusion_training_service.py
+index aa42674026..23dd2d7346 100644
+--- a/studio/backend/core/training/diffusion_training_service.py
++++ b/studio/backend/core/training/diffusion_training_service.py
+@@ -92,9 +92,12 @@ def _run_diffusion_child(
+     # Fresh spawned interpreter: re-apply network injections inside the secret scrub and before the trainer imports diffusers.
+     from utils.native_tls import activate_native_tls
+     from utils.happy_eyeballs import activate_happy_eyeballs
++    from utils.subprocess_compat import survive_refused_windows_libraries
+ 
+     activate_native_tls()
+     activate_happy_eyeballs()
++    # The trainer never imports unsloth, which does this: Triton takes its signed helper with Smart App Control on.
++    survive_refused_windows_libraries()
+ 
+     # Restore only Unsloth's own quiet default before Hub caches it at import.
+     try:
+diff --git a/studio/backend/tests/test_diffusion_training.py b/studio/backend/tests/test_diffusion_training.py
+index 1b31ef1c66..2be303ac46 100644
+--- a/studio/backend/tests/test_diffusion_training.py
++++ b/studio/backend/tests/test_diffusion_training.py
+@@ -156,6 +156,10 @@ def test_default_target_activates_native_tls_before_diffusion_trainer(monkeypatc
+         assert leases.LEASE_SECRET_ENV not in os.environ
+ 
+     monkeypatch.setattr("utils.native_tls.activate_native_tls", _activate)
++    monkeypatch.setattr(
++        "utils.subprocess_compat.survive_refused_windows_libraries",
++        lambda: calls.append("refused_libraries"),
++    )
+ 
+     trainer = types.ModuleType("core.training.diffusion_lora_trainer")
+     trainer.run_diffusion_training_process = lambda **kwargs: calls.append("trainer")
+@@ -181,7 +185,7 @@ def test_default_target_activates_native_tls_before_diffusion_trainer(monkeypatc
+         event_queue = "events", stop_queue = "stop", config = {"base_model": "example/model"}
+     )
+ 
+-    assert calls == ["native_path_secret", "native_tls", "trainer"]
++    assert calls == ["native_path_secret", "native_tls", "refused_libraries", "trainer"]
+ 
+ 
+ _CFG = {"base_model": "b", "data_dir": "d", "output_dir": "/tmp/out", "train_steps": 2}
+diff --git a/studio/backend/utils/subprocess_compat.py b/studio/backend/utils/subprocess_compat.py
+index d54e668416..52bcf98fb6 100644
+--- a/studio/backend/utils/subprocess_compat.py
++++ b/studio/backend/utils/subprocess_compat.py
+@@ -162,6 +162,7 @@ def survive_refused_windows_libraries() -> None:
+                 "_windows_refused_libraries",
+                 "_windows_without_scipy",
+                 "_onednn_amx_env",
++                "_windows_clean_exit",
+             ):
+                 path = os.path.join(folder, f"{name}.py")
+                 if os.path.isfile(path):
+diff --git a/tests/test_nccl_default_env.py b/tests/test_nccl_default_env.py
+index a74d704829..01284b37b5 100644
+--- a/tests/test_nccl_default_env.py
++++ b/tests/test_nccl_default_env.py
+@@ -85,6 +85,7 @@ def test_init_applies_it_before_anything_can_create_a_process_group():
+                     "_windows_without_scipy",
+                     "_cpu_allocator_env",
+                     "_onednn_amx_env",
++                    "_windows_clean_exit",
+                     "distributed_debug",
+                     "nccl_env",
+                 ), mod
+diff --git a/tests/test_windows_clean_exit.py b/tests/test_windows_clean_exit.py
+new file mode 100644
+index 0000000000..20aaea8b20
+--- /dev/null
++++ b/tests/test_windows_clean_exit.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""unsloth/_windows_clean_exit.py: the guard option behind the crash at the end of Python is off, once it loads."""
++
++import json
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++MODULE = ROOT / "unsloth" / "_windows_clean_exit.py"
++
++RUN = """
++import importlib.util, json, sys
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, sys.argv[1])
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++def finders():
++    return sum(bool(getattr(f, "_unsloth_clean_exit", False)) for f in sys.meta_path)
++real, sys.platform = sys.platform, sys.argv[2]
++out = {}
++"""
++
++
++def run(
++    code,
++    platform = "win32",
++    folder = None,
++):
++    done = subprocess.run(
++        [sys.executable, "-c", RUN + code, str(MODULE), platform],
++        capture_output = True,
++        text = True,
++        cwd = folder,
++        timeout = 600,
++    )
++    lines = [line[4:] for line in done.stdout.splitlines() if line.startswith("OUT ")]
++    assert lines, done.stderr[-3000:]
++    return json.loads(lines[-1])
++
++
++@pytest.fixture
++def old_torch(tmp_path):
++    folder = tmp_path / "torch" / "_dynamo"
++    folder.mkdir(parents = True)
++    (tmp_path / "torch" / "__init__.py").write_text("")
++    (folder / "__init__.py").write_text("from . import config\n")
++    (folder / "config.py").write_text("use_recursive_dict_tags_for_guards = True\nother = True\n")
++    return tmp_path
++
++
++LATER = """
++out["installed"] = [load("one").install(), load("two").install()]
++out["loaded"] = "torch" in sys.modules
++out["finders"] = finders()
++import torch._dynamo
++config = torch._dynamo.config
++out["option"], out["other"] = config.use_recursive_dict_tags_for_guards, config.other
++out["left"] = finders()
++print("OUT " + json.dumps(out))
++"""
++
++
++@pytest.mark.parametrize("platform", ["win32", "linux"])
++def test_the_option_is_off_once_the_compiler_loads(old_torch, platform):
++    windows = platform == "win32"
++    assert run(LATER, platform, old_torch) == {
++        "installed": [windows, windows],
++        "loaded": False,
++        "finders": int(windows),
++        "option": not windows,
++        "other": True,
++        "left": 0,
++    }
++
++
++def test_it_also_works_after_the_compiler_loaded(old_torch):
++    code = """
++import torch._dynamo.config as config
++out["before"] = config.use_recursive_dict_tags_for_guards
++load("one").install()
++print("OUT " + json.dumps([out["before"], config.use_recursive_dict_tags_for_guards, finders()]))
++"""
++    assert run(code, folder = old_torch) == [True, False, 0]
++
++
++def test_the_real_torch_still_compiles():
++    torch = pytest.importorskip("torch")
++    if not hasattr(torch, "compile"):
++        pytest.skip("no torch.compile")
++    code = """
++load("one").install()
++sys.platform = real
++import torch
++f = torch.compile(lambda x: x * 2 + 1, backend = "eager")
++y = f(torch.ones(3)).tolist()
++config = sys.modules["torch._dynamo.config"]
++print("OUT " + json.dumps([y, getattr(config, "use_recursive_dict_tags_for_guards", False), finders()]))
++"""
++    assert run(code) == [[3.0, 3.0, 3.0], False, 0]
++
++
++def test_unsloth_and_studio_install_it_before_torch():
++    init = (ROOT / "unsloth" / "__init__.py").read_text(encoding = "utf-8")
++    assert init.index("_close_python_cleanly()") < init.index("_configure_amdgpu_ids()")
++    compat = (ROOT / "studio" / "backend" / "utils" / "subprocess_compat.py").read_text(
++        encoding = "utf-8"
++    )
++    body = compat[compat.index("def survive_refused_windows_libraries") :]
++    assert '"_windows_clean_exit"' in body
+diff --git a/unsloth/__init__.py b/unsloth/__init__.py
+index 6574e96b51..c5aaf359b4 100644
+--- a/unsloth/__init__.py
++++ b/unsloth/__init__.py
+@@ -47,6 +47,11 @@ from ._onednn_amx_env import install as _keep_onednn_off_broken_amx
+ _keep_onednn_off_broken_amx()
+ del _keep_onednn_off_broken_amx
+ 
++from ._windows_clean_exit import install as _close_python_cleanly
++
++_close_python_cleanly()
++del _close_python_cleanly
++
+ # Opt into ROCm AOTriton kernels torch still gates as experimental; setdefault keeps an explicit "0".
+ os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+ 
+diff --git a/unsloth/_windows_clean_exit.py b/unsloth/_windows_clean_exit.py
+new file mode 100644
+index 0000000000..a5731a5527
+--- /dev/null
++++ b/unsloth/_windows_clean_exit.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Windows, PyTorch 2.9 to 2.11: Python crashed with 0xC0000005 while it closed, in about one of seven runs that had
++trained with torch.compile. The place is the callback of one guard option, which PyTorch 2.12 turned off again."""
++
++import importlib.util
++import sys
++
++CONFIG = "torch._dynamo.config"
++OPTION = "use_recursive_dict_tags_for_guards"
++
++
++def turn_option_off(config):
++    if getattr(config, OPTION, False) is True:
++        setattr(config, OPTION, False)
++
++
++class _Loader:
++    def __init__(self, loader):
++        self.loader = loader
++
++    def __getattr__(self, name):
++        return getattr(self.loader, name)
++
++    def create_module(self, spec):
++        return self.loader.create_module(spec)
++
++    def exec_module(self, module):
++        self.loader.exec_module(module)
++        turn_option_off(module)
++
++
++class _Finder:
++    """Waits for the first torch.compile: importing the options here would load most of the compiler."""
++
++    _unsloth_clean_exit = True
++
++    def find_spec(
++        self,
++        name,
++        path = None,
++        target = None,
++    ):
++        if name != CONFIG or self not in sys.meta_path:
++            return None
++        sys.meta_path.remove(self)
++        spec = importlib.util.find_spec(name)
++        if spec is not None and hasattr(spec.loader, "exec_module"):
++            spec.loader = _Loader(spec.loader)
++        return spec
++
++
++def install():
++    """Safe to call again, also from a second copy of this file. Loads nothing."""
++    if sys.platform != "win32":
++        return False
++    config = sys.modules.get(CONFIG)
++    if config is not None:
++        turn_option_off(config)
++    elif not any(getattr(finder, "_unsloth_clean_exit", False) for finder in sys.meta_path):
++        sys.meta_path.insert(0, _Finder())
++    return True
