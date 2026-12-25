@@ -1,0 +1,137 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 560282cf00..38e9a2ff38 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -17371,12 +17371,15 @@ def _search_conversation(arguments: dict, rag_scope: dict | None) -> str:
+ 
+     # This request's branch, so a response replaced by Retry is not searchable.
+     def _recall(k):
+-        return conversation_archive.recall(
++        found = conversation_archive.recall(
+             str(thread_id),
+             str(query),
+             top_k = k,
+             branch_messages = scope.get("branch_messages"),
+         )
++        if not found:
++            return None
++        return conversation_archive.whole_chat_note(arguments, found[1]) + found[0], found[1]
+ 
+     found = _recall(top_k)
+     if not found:
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index 0743071896..20507c2e7b 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -2898,6 +2898,7 @@ def _transcript_records(messages):
+                 yield turn, record, role, call.get("id"), redact_studio_credentials(text)
+ 
+ 
++_LAST_TURN = 1 << 60
+ NO_TURNS_MATCHED = "No earlier turns of this conversation matched that query."
+ _CURSOR = re.compile(
+     r"(?<![\w.])[1-9][0-9]{0,12}\.[1-9][0-9]{0,12}\.[0-9]{1,13}(?!\w|\.\w)", re.ASCII
+@@ -2930,6 +2931,41 @@ def _without_the_question(messages: list[dict]) -> list[dict]:
+     return messages
+ 
+ 
++def _asked_part(arguments: dict) -> tuple[Optional[str], int, int]:
++    """The role and the first and last turn a search asks for."""
++    # A model that spells out every optional argument sends "", 0 or null, not nothing.
++    role = arguments.get("role")
++    if role not in ("user", "assistant", "tool"):
++        role = None
++
++    def number(name, least):
++        n = arguments.get(name)
++        return n if type(n) is int and n >= least else None
++
++    turn = number("turn", 1)
++    first = turn or 1
++    return role, first, number("end_turn", first) or turn or _LAST_TURN
++
++
++def whole_chat_note(arguments: dict, sources: list[dict]) -> str:
++    """Says that no passage is from the part a search asked for; "" when one is, or no part was named."""
++    role, first, last = _asked_part(arguments)
++    if any(
++        source.get("turn") is None
++        or (first <= source["turn"] <= last and (role or "") in source.get("filename", ""))
++        for source in sources
++    ):
++        return ""
++    if last == _LAST_TURN:
++        turns = f"turns {first} and later" if first > 1 else ""
++    elif first == last:
++        turns = f"turn {first}"
++    else:
++        turns = f"turns {first} to {last}"
++    part = " of ".join(p for p in (f"the {role} messages" if role else "", turns) if p)
++    return f"[These passages are from the whole conversation, not from {part}:]\n\n" if part else ""
++
++
+ def transcript_page(thread_id, branch, arguments, *, top_k, fits):
+     if branch is None:
+         from storage import studio_db
+@@ -2945,18 +2981,7 @@ def transcript_page(thread_id, branch, arguments, *, top_k, fits):
+                     if isinstance(part, dict) and part.get("type") == "tool-call"
+                 ]
+     query = arguments["query"]
+-    # A model that spells out every optional argument sends "", 0 or null, not nothing.
+-    role = arguments.get("role")
+-    if role not in ("user", "assistant", "tool"):
+-        role = None
+-
+-    def number(name, least):
+-        n = arguments.get(name)
+-        return n if type(n) is int and n >= least else None
+-
+-    turn = number("turn", 1)
+-    first = turn or 1
+-    last = number("end_turn", first) or turn or 1 << 60
++    role, first, last = _asked_part(arguments)
+     context = arguments.get("context")
+     context = min(max(context, 0), 1024) if type(context) is int else 96
+     # Only a result hands out a cursor: any other text is the model filling in an option it does not need.
+diff --git a/studio/backend/tests/test_conversation_recall_injection.py b/studio/backend/tests/test_conversation_recall_injection.py
+index 3d31dbd1d0..bc1cdbfd05 100644
+--- a/studio/backend/tests/test_conversation_recall_injection.py
++++ b/studio/backend/tests/test_conversation_recall_injection.py
+@@ -2371,6 +2371,37 @@ def test_a_role_that_is_none_is_left_out(archived):
+             )
+ 
+ 
++@pytest.mark.parametrize(
++    ("asked", "part"),
++    [
++        ({"turn": 2}, "turn 2"),
++        ({"turn": 2, "end_turn": 3}, "turns 2 to 3"),
++        ({"turn": 2, "end_turn": 1, "role": "any"}, "turn 2"),
++        ({"end_turn": 1, "role": "tool"}, "the tool messages of turn 1"),
++        # The passages are from turn 1, which the user and the assistant wrote.
++        ({"turn": 1}, ""),
++        ({"end_turn": 3, "role": "assistant"}, ""),
++        ({"context": 5}, ""),
++        ({"turn": 0, "role": ""}, ""),
++    ],
++)
++def test_passages_from_another_part_than_asked_for_say_so(archived, asked, part):
++    question = {"query": "which limerick about pelicans was it"}
++    scope = {"thread_id": THREAD}
++    plain = tools_mod._search_conversation(question, scope)
++    note = f"[These passages are from the whole conversation, not from {part}:]\n\n" if part else ""
++    assert 'turn="1"' in plain
++    assert tools_mod._search_conversation({**question, **asked}, scope) == note + plain
++    # Counted: with room for the passages alone there is no result that is too long.
++    cost = tools_mod._conversation_search_cost
++    tight = {**scope, "token_counter": len, "budget_tokens": 10_000}
++    asked = {**question, **asked, "top_k": 1}
++    found = tools_mod._search_conversation(asked, tight).split(tools_mod.RAG_SOURCES_SENTINEL)[0]
++    assert found.startswith(note + "<chunk")
++    tight["budget_tokens"] = cost(found, len) - 1
++    assert "<chunk" not in tools_mod._search_conversation(asked, tight)
++
++
+ def test_a_copied_question_does_not_find_itself(archived):
+     asked = "what was the limerick about?"
+     call = {"id": "c1", "function": {"name": "terminal", "arguments": "{}"}}
