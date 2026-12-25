@@ -1,0 +1,556 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index d2e09a815bd..5e8d5201651 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -17418,7 +17418,7 @@ class VideoBackend:
+         return bool(from_file)
+ 
+     def _keeps_loras(self, loras: Any) -> bool:
+-        """A load without a LoRA above 0 is a plain one, unless it sets the resident build's to 0."""
++        """A load without a LoRA above 0 is a plain one, unless it switches off those the resident build holds."""
+         return video_lora.has_active(loras) or video_lora.names_side_branch(
+             getattr(self._state, "pipe", None), loras
+         )
+@@ -17430,7 +17430,8 @@ class VideoBackend:
+         token: Optional[int],
+         cancel_event: Any = None,
+     ) -> bool:
+-        """Apply a load that only changes LoRA strengths to the resident MiniMax-H3 build. False: load as usual."""
++        """Apply a load that only changes LoRA strengths, or leaves LoRAs out, to the resident MiniMax-H3 build.
++        False: load as usual."""
+         state = self._state
+         loras = asked.get("loras")
+         if state is None or not video_lora.names_side_branch(state.pipe, loras):
+@@ -17463,11 +17464,15 @@ class VideoBackend:
+                         return False
+                 start = time.monotonic()
+                 try:
++                    denoiser = getattr(state.pipe, h3_denoiser_component(state.h3_task))
+                     layers = video_lora.rescale_side_branch_(
+-                        getattr(state.pipe, h3_denoiser_component(state.h3_task)),
+-                        files,
+-                        family = state.family.name,
++                        denoiser, files, family = state.family.name
+                     )
++                    if video_lora.lora_off_in_place() and video_lora.skip_side_branch_(
++                        denoiser, off = not any(w for _path, w in files)
++                    ):
++                        from .diffusion_cuda_graph import reset_all
++                        reset_all(getattr(state.pipe, "_unsloth_cuda_graphs", ()))
+                 except Exception as exc:  # noqa: BLE001 -- the reload builds the branch anew
+                     logger.warning("video.lora_strength: loading the model instead: %s", exc)
+                     return False
+@@ -23437,6 +23442,7 @@ class VideoBackend:
+                 "transformer_quant": None,
+                 "baked_loras": [],
+                 "baked_lora_specs": [],
++                "switchable_loras": [],
+                 "lora_refusal": None,
+                 "transformer_quant_backend": None,
+                 "transformer_quant_backend_reason": None,
+@@ -23533,6 +23539,7 @@ class VideoBackend:
+             "baked_lora_specs": video_lora.baked_lora_specs(getattr(state, "pipe", None)),
+             "lora_fuse": video_lora.lora_fuse_status(getattr(state, "pipe", None)),
+             "lora_strength_in_place": video_lora.strength_in_place(getattr(state, "pipe", None)),
++            "switchable_loras": video_lora.switchable_loras(getattr(state, "pipe", None)),
+             # Structural refusal only (kind, two experts); the transformer_quant refusal depends on the next load.
+             "lora_refusal": video_lora.load_refusal(fam, state.kind, None),
+             **_nvfp4_backend_fields(_video_transformer_quant_backend(state), owner = self),
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 2ed42022222..e8c1a9b75d9 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -1154,6 +1154,7 @@ def attach_side_branch_(
+     import torch
+     from peft import LoraConfig, inject_adapter_in_model
+ 
++    from .diffusion_int8_gemm import resolve_peft_forward
+     from .diffusion_lora_files import _native_layers_as_linears
+     from .diffusion_native_quant import is_native_linear
+ 
+@@ -1198,6 +1199,8 @@ def attach_side_branch_(
+                 )
+             la.weight = torch.nn.Parameter(a.to(target).contiguous(), requires_grad = False)
+             lb.weight = torch.nn.Parameter(b.to(target).contiguous(), requires_grad = False)
++    # Before any trace, which cannot import PEFT: unresolved, compiled code never looks through a LoRA that is off.
++    resolve_peft_forward()
+     module.requires_grad_(False)
+     setattr(module, SIDE_BRANCH_ATTR, len(factors))
+     # Read by every cache writer keyed on the base's shards: an adapted denoiser must never be served as the base.
+@@ -1206,8 +1209,11 @@ def attach_side_branch_(
+ 
+ 
+ STRENGTH_IN_PLACE_ENV = "UNSLOTH_VIDEO_LORA_STRENGTH_IN_PLACE"
++# 0: taking a LoRA out loads the model again, and one at 0 is still computed
++OFF_IN_PLACE_ENV = "UNSLOTH_VIDEO_LORA_OFF_IN_PLACE"
+ # (what the load asked for, ((id, path, size, time), ...) in stacking order)
+ SIDE_BRANCH_SOURCE_ATTR = "_unsloth_side_branch_source"
++SWITCHABLE_ATTR = "_unsloth_switchable_loras"
+ 
+ 
+ def side_branch_source(request: tuple, specs: Any, paths: Iterable[str]) -> tuple:
+@@ -1231,30 +1237,69 @@ def strength_in_place(pipe: Any) -> bool:
+     )
+ 
+ 
++def lora_off_in_place() -> bool:
++    import os
++    switch = (os.environ.get(OFF_IN_PLACE_ENV) or "").strip().lower()
++    return switch not in ("0", "off", "false", "no")
++
++
++def side_branch_strengths(pipe: Any, loras: Any) -> Optional[list[float]]:
++    """The strength of every LoRA the resident build holds, 0 for one ``loras`` leaves out; None when it names another
++    one or another order."""
++    if not strength_in_place(pipe):
++        return None
++    held = [mark[0] for mark in getattr(pipe, SIDE_BRANCH_SOURCE_ATTR)[1]]
++    specs = normalize_specs(loras)
++    if held == [i for i, _w in specs]:
++        return [w for _i, w in specs]
++    if not lora_off_in_place():
++        return None
++    out = []
++    for lora_id in held:
++        out.append(specs.pop(0)[1] if specs and specs[0][0] == lora_id else 0.0)
++    return None if specs else out
++
++
++def switchable_loras(pipe: Any) -> list[str]:
++    """The LoRAs, in stacking order, that a load may leave out and bring back without a reload."""
++    if not (strength_in_place(pipe) and lora_off_in_place()):
++        return []
++    held = getattr(pipe, SWITCHABLE_ATTR, None)
++    if held is None:
++        marks = getattr(pipe, SIDE_BRANCH_SOURCE_ATTR)[1]
++        pinned = h3_curve_replaced_target(m[1] for m in marks) is not None
++        held = [] if pinned else [m[0] for m in marks]
++        setattr(pipe, SWITCHABLE_ATTR, held)  # the files are read once, not per status call
++    return list(held)
++
++
+ def names_side_branch(pipe: Any, loras: Any) -> bool:
+-    return strength_in_place(pipe) and [
+-        mark[0] for mark in getattr(pipe, SIDE_BRANCH_SOURCE_ATTR)[1]
+-    ] == [i for i, _w in normalize_specs(loras)]
++    return side_branch_strengths(pipe, loras) is not None
+ 
+ 
+ def strength_change_files(
+     pipe: Any, request: Optional[tuple], loras: Any, baked: tuple
+ ) -> Optional[list[tuple[str, float]]]:
+-    """``[(path, new strength), ...]`` when only strengths differ from the resident build, else None. ``baked``: the
++    """``[(path, new strength), ...]`` when the resident build only needs other strengths, else None. ``baked``: the
+     adapters above 0 as this load resolved them."""
++    strengths = side_branch_strengths(pipe, loras)
+     specs = normalize_specs(loras)
+-    if not names_side_branch(pipe, loras) or specs == getattr(pipe, SIDE_BRANCH_SPECS_ATTR, None):
++    if strengths is None or specs == getattr(pipe, SIDE_BRANCH_SPECS_ATTR, None):
+         return None
+     source = getattr(pipe, SIDE_BRANCH_SOURCE_ATTR)
+     paths = [mark[1] for mark in source[1]]
+-    if [str(e[1]) for e in baked] != [p for p, (_i, w) in zip(paths, specs) if w != 0]:
++    if [str(e[1]) for e in baked] != [p for p, w in zip(paths, strengths) if w != 0]:
++        return None
++    named = {i for i, _w in specs}
++    # A LoRA on the modulation runs on the released 16-bit denoiser; without it a load takes the hosted INT8 one.
++    if h3_curve_replaced_target(m[1] for m in source[1] if m[0] not in named) is not None:
+         return None
+     try:
+-        if source != side_branch_source(request, [(i, 1.0) for i, _w in specs], paths):
++        if source != side_branch_source(request, [(m[0], 1.0) for m in source[1]], paths):
+             return None
+     except OSError:
+         return None
+-    return [(path, w) for path, (_i, w) in zip(paths, specs)]
++    return list(zip(paths, strengths))
+ 
+ 
+ def rescale_side_branch_(
+@@ -1305,6 +1350,20 @@ def rescale_side_branch_(
+     return len(writes)
+ 
+ 
++def skip_side_branch_(module: Any, *, off: bool) -> bool:
++    """Skip the branch (PEFT's ``_disable_adapters``) or compute it again; True when that changed. Dynamo guards on the
++    flag, so each of the two is compiled once."""
++    changed = False
++    for layer in module.modules():
++        # Its own flag: a padding wrapper (PadToMinM) hands out the attributes of the LoRA layer inside it.
++        if "_disable_adapters" in layer.__dict__ and SIDE_BRANCH_ADAPTER in getattr(
++            layer, "lora_B", ()
++        ):
++            changed |= bool(layer.__dict__["_disable_adapters"]) != off
++            layer.__dict__["_disable_adapters"] = off
++    return changed
++
++
+ def mark_baked(pipe: Any, baked: tuple, specs: Any) -> None:
+     setattr(pipe, SIDE_BRANCH_SPECS_ATTR, normalize_specs(specs))
+     setattr(pipe, LORAS_ATTR, tuple(baked))
+diff --git a/studio/backend/core/inference/video_minimax_h3_ffn.py b/studio/backend/core/inference/video_minimax_h3_ffn.py
+index 49692aeae9c..48327107f2e 100644
+--- a/studio/backend/core/inference/video_minimax_h3_ffn.py
++++ b/studio/backend/core/inference/video_minimax_h3_ffn.py
+@@ -63,7 +63,8 @@ def _ready(ff: Any) -> bool:
+             return False
+         if gemm._hooked(drop):
+             return False
+-    rec = gemm._swapped_rec(net[2])
++    down = gemm.lora_base(net[2], off = True)
++    rec = None if down is None else gemm._swapped_rec(down)
+     return rec is not None and bool(rec[2]) and rec[1] == 256
+ 
+ 
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 83eb980c561..9d9f5676f76 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -9085,6 +9085,11 @@ class VideoStatusResponse(BaseModel):
+         False,
+         description = "Whether a load that only changes LoRA weights is applied to this build without a reload",
+     )
++    switchable_loras: list[str] = Field(
++        default_factory = list,
++        description = "Ids of the LoRAs in this build that a load can leave out or bring back, in this order, without a "
++        "reload; empty when it cannot",
++    )
+     lora_refusal: Optional[str] = Field(
+         None,
+         description = "Why a reload of this model with VideoLoadRequest.loras would be refused (GGUF or "
+diff --git a/studio/backend/tests/test_h3_fused_swiglu.py b/studio/backend/tests/test_h3_fused_swiglu.py
+index dc2fa31b897..eba7e1f398e 100644
+--- a/studio/backend/tests/test_h3_fused_swiglu.py
++++ b/studio/backend/tests/test_h3_fused_swiglu.py
+@@ -128,6 +128,42 @@ def test_per_call_gates_run_stock(env):
+     assert calls["producer"] == 0
+ 
+ 
++@pytest.mark.parametrize("mode", ["eager", "compiled"])
++def test_a_lora_that_is_off_keeps_the_fused_path(env, mode, monkeypatch):
++    torch, ffn, build, calls = env
++    pytest.importorskip("peft")
++    from core.inference import diffusion_int8_gemm as gemm
++    from core.inference import video_lora
++
++    # A new process: nothing has looked PEFT's forward up yet, and a trace cannot.
++    monkeypatch.setattr(gemm, "_PEFT_FWD", [None, False])
++    factors = {"ff.net.2": (torch.randn(4, 96), torch.randn(64, 4))}
++    monkeypatch.setattr(video_lora, "_side_branch_factors", lambda *_a, **_k: factors)
++    h = build()
++    x = _x(torch)
++    with torch.no_grad():
++        ref = h(x)
++        ffn.install(h)
++        down = h.ff.net[2]
++        assert video_lora.attach_side_branch_(h, []) == 1
++        assert h.ff.net[2].base_layer is down
++        run = h
++        if mode == "compiled":
++            torch._dynamo.reset()
++            run = torch.compile(h, backend = "eager")
++        with_lora = run(x)
++        # The LoRA needs the layer's own input, which the fused kernel never makes.
++        assert calls["producer"] == 0 and not torch.equal(with_lora, ref)
++        assert video_lora.skip_side_branch_(h, off = True)
++        assert torch.equal(run(x), ref)
++        fused = calls["producer"]
++        assert fused >= 1
++        assert video_lora.skip_side_branch_(h, off = False)
++        assert torch.equal(run(x), with_lora)
++    assert calls["producer"] == fused
++    torch._dynamo.reset()
++
++
+ def test_h3_blocks_are_eligible(env):
+     torch, ffn, _build, _calls = env
+     h3 = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
+diff --git a/studio/backend/tests/test_video_lora_strength_in_place.py b/studio/backend/tests/test_video_lora_strength_in_place.py
+index d0e22386f5c..8903a59baf2 100644
+--- a/studio/backend/tests/test_video_lora_strength_in_place.py
++++ b/studio/backend/tests/test_video_lora_strength_in_place.py
+@@ -158,11 +158,10 @@ def test_only_a_strength_counts_as_a_strength_change(files, monkeypatch):
+ 
+     new = [(files[0], 0.5), (files[1], 0.0)]
+     assert change(new) == new
+-    # An unchanged load is a real reload; so is another setting, set, order or file.
++    # An unchanged load is a real reload; so is another setting, LoRA, order or file.
+     assert change(held) is None
+     assert change(new, ("MiniMaxAI/MiniMax-H3", "low_vram")) is None
+-    assert change(new[:1]) is None
+-    assert change([]) is None
++    assert change([*new, (files[0], 0.4)]) is None
+     specs, baked = _asked([(files[0], 0.5), (files[1], 0.7)])
+     assert video_lora.strength_change_files(pipe, REQUEST, specs[::-1], baked[::-1]) is None
+     assert video_lora.strength_change_files(pipe, REQUEST, specs, baked[::-1]) is None
+@@ -248,8 +247,10 @@ def test_the_status_keeps_a_lora_at_0(files, ask):
+     # Only the build that has the LoRA attached takes a load with nothing above 0.
+     assert backend._keeps_loras([{"id": "id0", "weight": 0}])
+     assert not backend._keeps_loras([{"id": "other", "weight": 0}])
+-    assert not backend._keeps_loras([])
+     assert not vid.VideoBackend()._keeps_loras([{"id": "id0", "weight": 0}])
++    # Leaving it out switches it off there; without such a build it is a plain load.
++    assert backend._keeps_loras([]) and backend._keeps_loras(None)
++    assert not vid.VideoBackend()._keeps_loras([])
+     assert ask(backend, [(files[0], 0.0)])
+     assert video_lora.baked_lora_specs(pipe) == [{"id": "id0", "weight": 0.0}]
+     assert video_lora.lora_fuse_status(pipe) == video_lora.LORA_FUSE_SIDE_BRANCH
+@@ -283,6 +284,127 @@ def test_a_superseded_load_changes_nothing(files, ask):
+     assert backend._teardown_waiters == 0
+ 
+ 
++def _off(net):
++    return [layer.disable_adapters for layer in _layers(net)]
++
++
++def test_a_lora_left_out_is_a_strength_of_0(files, monkeypatch):
++    held = [(files[0], 1.0), (files[1], 0.8)]
++    pipe = _pipe(_fresh(held), held)
++
++    def change(picked):
++        """``picked``: {position: strength}; the others are not in the request at all."""
++        specs = [(f"id{i}", w) for i, w in picked.items()]
++        baked = tuple((f"l{i}", files[i], w, None) for i, w in picked.items() if w)
++        return video_lora.strength_change_files(pipe, REQUEST, specs, baked)
++
++    assert change({}) == [(files[0], 0.0), (files[1], 0.0)]
++    assert change({1: 0.5}) == [(files[0], 0.0), (files[1], 0.5)]
++    assert change({0: 0.5}) == [(files[0], 0.5), (files[1], 0.0)]
++    assert change({1: 0.5, 0: 0.5}) is None
++    # Off already and asked for again: the user wants the model without its LoRA layers.
++    video_lora.mark_baked(pipe, (), [])
++    assert change({}) is None
++    video_lora.mark_baked(pipe, (), _asked(held)[0])
++    with monkeypatch.context() as m:
++        m.setenv(video_lora.OFF_IN_PLACE_ENV, "0")
++        assert change({}) is None and change({1: 0.5}) is None
++        assert change({0: 0.0, 1: 0.5}) == [(files[0], 0.0), (files[1], 0.5)]
++    # The first one adapts the modulation, so its load took the released denoiser; one without it takes the INT8 one.
++    monkeypatch.setattr(
++        video_lora,
++        "h3_curve_replaced_target",
++        lambda paths: "norm_out.linear" if files[0] in list(paths) else None,
++    )
++    assert change({}) is None and change({1: 0.5}) is None
++    assert change({0: 0.5}) == [(files[0], 0.5), (files[1], 0.0)]
++    # What the page is told, read once per build.
++    assert video_lora.switchable_loras(pipe) == []
++    monkeypatch.setattr(video_lora, "h3_curve_replaced_target", lambda paths: None)
++    assert video_lora.switchable_loras(pipe) == []
++    other = _pipe(_fresh(held), held)
++    assert video_lora.switchable_loras(other) == ["id0", "id1"]
++    assert video_lora.switchable_loras(None) == []
++    monkeypatch.setenv(video_lora.OFF_IN_PLACE_ENV, "0")
++    assert video_lora.switchable_loras(other) == []
++
++
++def test_a_lora_at_0_is_not_computed_and_compiles_once(files, ask):
++    held = [(files[0], 1.0)]
++    pipe = _pipe(_fresh(held), held)
++    backend = _backend(pipe)
++    net = pipe.transformer
++    graphs = []
++
++    def record(gm, _inputs):
++        graphs.append(sum(n.op == "call_function" for n in gm.graph.nodes))
++        return gm.forward
++
++    def run(module):
++        x = torch.randn(5, D, dtype = torch.bfloat16, generator = torch.Generator().manual_seed(3))
++        with torch.no_grad():
++            return module(x)
++
++    torch._dynamo.reset()
++    try:
++        layer = _layers(net)[0]
++        compiled = torch.compile(layer, backend = record)
++        with_lora = run(compiled)
++        plain = _layers(_net())[0]
++        for _ in range(2):
++            assert ask(backend, [(files[0], 0.0)]) and all(_off(net))
++            assert torch.equal(run(compiled), run(plain))
++            assert ask(backend, held) and not any(_off(net))
++            assert torch.equal(run(compiled), with_lora)
++        # One graph with the LoRA and a smaller one without it, each compiled once.
++        assert len(graphs) == 2 and graphs[1] < graphs[0]
++    finally:
++        torch._dynamo.reset()
++
++
++def test_a_padded_layer_switches_too(files, ask):
++    """On NVIDIA cards small INT8 layers sit in a wrapper that hands out the attributes of the layer inside it."""
++    from core.inference.diffusion_quant_pad import PadToMinM
++
++    def padded():
++        net = _net()
++        net.transformer_blocks[0].attn.to_q = PadToMinM(net.transformer_blocks[0].attn.to_q)
++        return net
++
++    held = [(files[0], 1.0)]
++    net = padded()
++    video_lora.attach_side_branch_(net, held, family = H3)
++    with_lora = _out(net)
++    pipe = _pipe(net, held)
++    backend = _backend(pipe)
++    assert ask(backend, [(files[0], 0.4)]) and not any(_off(net))
++    assert ask(backend, []) and all(_off(net))
++    assert all(torch.equal(a, b) for a, b in zip(_out(net), _out(padded())))
++    assert ask(backend, held) and not any(_off(net))
++    assert all(torch.equal(a, b) for a, b in zip(_out(net), with_lora))
++
++
++def test_the_reference_model_switches_its_own_denoiser(files, ask):
++    held = [(files[0], 1.0)]
++    pipe = _pipe(_fresh(held), held)
++    pipe.transformer_ref, pipe.transformer = pipe.transformer, None
++    backend = _backend(pipe)
++    backend._state.h3_task = "ref2va"
++    assert ask(backend, [(files[0], 0.0)]) and all(_off(pipe.transformer_ref))
++    assert ask(backend, held) and not any(_off(pipe.transformer_ref))
++
++
++def test_captured_graphs_are_dropped_when_the_lora_goes_or_comes(files, ask):
++    held = [(files[0], 1.0)]
++    pipe = _pipe(_fresh(held), held)
++    resets = []
++    pipe._unsloth_cuda_graphs = (types.SimpleNamespace(reset = lambda: resets.append(1)),)
++    backend = _backend(pipe)
++    for strength, dropped in ((0.5, 0), (0.0, 1), (0.7, 2)):
++        assert ask(backend, [(files[0], strength)])
++        assert len(resets) == dropped
++
++
+ def test_a_load_from_the_start(files, ask, monkeypatch):
+     """``begin_load`` and its worker, with the resident build they ask for again."""
+     backend = vid.VideoBackend()
+@@ -341,3 +463,20 @@ def test_a_load_from_the_start(files, ask, monkeypatch):
+     assert not in_place([(files[0], 0.2)], memory_mode = "low_vram")
+     assert not in_place([(files[0], 0.7)])
+     assert video_lora.baked_lora_specs(pipe) == [{"id": "id0", "weight": 0.7}]
++    # Taken out of the picker: no load, no LoRA layer computed, and the page sees a model without one.
++    for back in (0.7, 0.2):
++        assert in_place([])
++        assert all(_off(pipe.transformer))
++        assert video_lora.baked_lora_specs(pipe) == [] and video_lora.baked_lora_names(pipe) == []
++        assert all(torch.equal(a, b) for a, b in zip(_out(pipe.transformer), _out(_net())))
++        assert in_place([(files[0], back)])
++        assert not any(_off(pipe.transformer))
++        assert all(
++            torch.equal(a, b)
++            for a, b in zip(_out(pipe.transformer), _out(_fresh([(files[0], back)])))
++        )
++    # Asked for once more without it, or with other settings: a real load.
++    assert in_place([])
++    assert not in_place([])
++    assert in_place([(files[0], 0.7)])
++    assert not in_place([], memory_mode = "low_vram")
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 0a94f42f6f7..8821ca64665 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -131,6 +131,8 @@ export interface VideoStatus {
+   lora_refusal?: string | null;
+   lora_fuse?: string | null;
+   lora_strength_in_place?: boolean;
++  // LoRAs the loaded model can drop and take back without a reload.
++  switchable_loras?: string[];
+   // Multi-card placement and why; null for a one-card load.
+   multi_gpu?: MultiGpuStatus | null;
+ }
+diff --git a/studio/frontend/src/features/video/video-lora-field.tsx b/studio/frontend/src/features/video/video-lora-field.tsx
+index 5bd192c6011..7aaa44a0e96 100644
+--- a/studio/frontend/src/features/video/video-lora-field.tsx
++++ b/studio/frontend/src/features/video/video-lora-field.tsx
+@@ -50,8 +50,8 @@ export function VideoLoraField({
+       <div className="flex items-center gap-1">
+         <span className="text-xs font-medium text-muted-foreground">LoRAs</span>
+         <InfoHint>
+-          Adapters trained for this model, merged into its weights when it loads. Changing the
+-          set or a weight reloads the model; 1.0 is the full effect, 0 leaves it out.
++          Adapters trained for this model. Most models merge them into their weights when they load,
++          so a change loads the model again. 1.0 is the full effect, 0 leaves it out.
+         </InfoHint>
+       </div>
+       <div className="space-y-2">
+@@ -128,7 +128,7 @@ export function VideoLoraField({
+           <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
+             <span>
+               {strengthOnly
+-                ? "The new strength is not applied yet."
++                ? "This change is not applied yet. The model stays loaded."
+                 : "LoRAs are merged at load. Reload to apply this selection."}
+             </span>
+             <Button
+@@ -140,7 +140,7 @@ export function VideoLoraField({
+               onClick={onReload}
+             >
+               <HugeiconsIcon icon={Refresh01Icon} className="size-3.5" />
+-              {strengthOnly ? "Apply strength" : "Reload to apply"}
++              {strengthOnly ? "Apply" : "Reload to apply"}
+             </Button>
+           </div>
+         )}
+diff --git a/studio/frontend/src/features/video/video-lora.ts b/studio/frontend/src/features/video/video-lora.ts
+index 033b9ff32ac..c3332902481 100644
+--- a/studio/frontend/src/features/video/video-lora.ts
++++ b/studio/frontend/src/features/video/video-lora.ts
+@@ -52,20 +52,28 @@ export function videoLoraReloadNeeded(
+   status: VideoStatus | null | undefined,
+ ): boolean {
+   if (!status?.loaded) return false;
+-  // A held LoRA still slows the model at 0, so taking it out of the picker is a reload.
+-  const picked = new Set((videoLoraSpecs(selection, true) ?? []).map((s) => s.id));
+-  if (heldVideoLoraSpecs(status).some((s) => !picked.has(s.id))) return true;
++  // Where a held LoRA still slows the model at 0, taking it out of the picker is a reload.
++  const free = new Set([
++    ...(videoLoraSpecs(selection, true) ?? []).map((s) => s.id),
++    ...(status.switchable_loras ?? []),
++  ]);
++  if (heldVideoLoraSpecs(status).some((s) => !free.has(s.id))) return true;
+   return specKey(videoLoraSpecs(selection)) !== specKey(bakedVideoLoraSpecs(status));
+ }
+ 
+-/** True when the backend can apply the picker to the loaded model: same LoRAs, other strengths. */
++/** True when the backend can apply the picker to the loaded model: the same LoRAs at other strengths, or some of its
++ * switchable ones, in their order. */
+ export function videoLoraStrengthOnly(
+   selection: readonly LoraSpecInput[],
+   status: VideoStatus | null | undefined,
+ ): boolean {
+   if (!status?.lora_strength_in_place || !videoLoraReloadNeeded(selection, status)) return false;
+-  const ids = (specs: readonly LoraSpecInput[]) => JSON.stringify(specs.map((s) => s.id));
+-  return ids(videoLoraSpecs(selection, true) ?? []) === ids(heldVideoLoraSpecs(status));
++  const picked = (videoLoraSpecs(selection, true) ?? []).map((s) => s.id);
++  const held = heldVideoLoraSpecs(status).map((s) => s.id);
++  if (JSON.stringify(picked) === JSON.stringify(held)) return true;
++  const switchable = status.switchable_loras ?? [];
++  const kept = switchable.filter((id) => picked.includes(id));
++  return switchable.length > 0 && JSON.stringify(picked) === JSON.stringify(kept);
+ }
+ 
+ /** The load kinds that take LoRAs; a GGUF only where the backend says so (`lora_refusal`). */
+diff --git a/studio/frontend/tests/video-lora-load.test.ts b/studio/frontend/tests/video-lora-load.test.ts
+index 7273f59c6a6..105d4055283 100644
+--- a/studio/frontend/tests/video-lora-load.test.ts
++++ b/studio/frontend/tests/video-lora-load.test.ts
+@@ -115,6 +115,20 @@ test("only another strength of an unmerged LoRA is applied without a reload", ()
+   assert.equal(videoLoraStrengthOnly([], off), false);
+   assert.equal(videoLoraStrengthOnly(held, off), true);
+   assert.equal(videoLoraStrengthOnly([{ id: "a", weight: 0.7 }], side), false);
++  // A build that names them switchable drops and takes back its LoRAs without a reload, in their order.
++  const both = { lora_strength_in_place: true, switchable_loras: ["a", "b"] };
++  const on = status({ baked_lora_specs: held, ...both });
++  for (const some of [[], held.slice(0, 1), held.slice(1), [{ id: "b", weight: 0.2 }]]) {
++    assert.equal(videoLoraReloadNeeded(some, on), true);
++    assert.equal(videoLoraStrengthOnly(some, on), true);
++  }
++  const out = status({ baked_lora_specs: [], ...both });
++  assert.equal(videoLoraReloadNeeded([], out), false);
++  assert.equal(videoLoraStrengthOnly(held, out), true);
++  assert.equal(videoLoraStrengthOnly([...held].reverse(), out), false);
++  assert.equal(videoLoraStrengthOnly([...held, { id: "c", weight: 1 }], out), false);
++  // One at 0 is not computed there, so taking it out changes nothing.
++  assert.equal(videoLoraReloadNeeded([], status({ baked_lora_specs: pick(0, 0), ...both })), false);
+   // A GGUF keeps its LoRAs beside the weights too, but only a load changes them.
+   const gguf = status({ model_kind: "gguf", baked_lora_specs: held, lora_fuse: "side_branch" });
+   assert.equal(videoLoraReloadNeeded(pick(0.7), gguf), true);
