@@ -1,0 +1,1223 @@
+diff --git a/studio/backend/core/inference/cut_replies.py b/studio/backend/core/inference/cut_replies.py
+new file mode 100644
+index 0000000000..1a1d46190d
+--- /dev/null
++++ b/studio/backend/core/inference/cut_replies.py
+@@ -0,0 +1,438 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MLX and transformers: a reply that filled the window goes on where it stopped.
++
++A call or an answer goes on in one more request whose prompt ends in that text, a thought from the
++model's own notes of it. The tool loop reads all parts as the one reply they are.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from typing import Callable, Container, Iterable, Iterator, Optional
++
++from core.inference.context_refusal import ContextBudgetExceeded
++from core.inference.context_window import _reply_floor
++from core.inference.cut_calls import (
++    _CUT_HERE,
++    CutTurn,
++    _in_short,
++    _parsed,
++    _strings,
++    _without_dangling_escape,
++    before_it_repeated,
++    before_the_outline,
++    cut_turn,
++    ended_where_it_began_again,
++)
++from core.inference.cut_thought import CutThought, ReplyRoom, half_the_room, thought_tail
++from core.inference.repetition_guard import is_repetition_dominated
++from core.inference.tool_call_parser import TOOL_XML_SIGNALS, continue_after_length_message
++
++_OPEN, _CLOSE = "<think>", "</think>"
++_THOUGHTS = re.compile(r"(?:\s*<think>.*?</think>)+", re.S)
++_QUOTE = '<|"|>'
++_IN_A_TAG = re.compile(r"<[a-z][\w:]*(?:[= ][^<>\n]*)?\Z")
++_VALUE = re.compile(r'"\w+"\s*:\s*\[?\s*"')
++_JSON = re.compile(r"\[\s*\{|\{|(?<=\w)\(")
++_SIGNS = re.compile(r"\\.|[\"'()\[\]{}]", re.DOTALL)
++_ENDS = {"(": ")", "[": "]", "{": "}"}
++# How a format can spell a text: as it is, or as in a JSON string, which some leave their quotes bare in.
++_SPELLED = (
++    lambda text: text,
++    lambda text: json.dumps(text, ensure_ascii = False)[1:-1],
++    lambda text: json.dumps(text)[1:-1],
++    lambda text: json.dumps(text, ensure_ascii = False)[1:-1].replace('\\"', '"'),
++)
++# More cuts only while the parts are together no longer than this, as on llama-server.
++_CUTS = 2
++_TOKENS = 32_768
++_STOPPED = 6
++
++
++def _last_call(said: str) -> Optional[int]:
++    found = max(map(said.rfind, TOOL_XML_SIGNALS))
++    return found if found >= 0 else 0 if said[:1] == "{" else None
++
++
++def _closed(said: str) -> str:
++    """``said`` with its last call ended: the parser reads an open value in one format only."""
++    from core.inference.tool_loop_controller import _repair_json_value
++
++    begins = _last_call(said)
++    if begins is None:
++        return said
++    *structure, _ = parts = said[begins:].split(_QUOTE)
++    if structure:
++        ends = []
++        for sign in "".join(parts[::2]):
++            if sign in "{[":
++                ends.append("}" if sign == "{" else "]")
++            elif sign in "}]" and ends:
++                ends.pop()
++        return said + _QUOTE * (len(structure) % 2) + "".join(reversed(ends))
++    opened = _JSON.search(said, begins)
++    if opened is None:
++        return said
++    if opened[0] == "(":
++        said, quote, ends = _without_dangling_escape(said), "", []
++        for sign in _SIGNS.findall(said, begins):
++            if quote:
++                quote = "" if sign == quote else quote
++            elif sign in "\"'":
++                quote = sign
++            elif sign in _ENDS:
++                ends.append(_ENDS[sign])
++            elif ends:
++                ends.pop()
++        return said + quote + "".join(reversed(ends))
++    value = _repair_json_value(_without_dangling_escape(said[opened.start() :]))
++    return said[: opened.start()] + json.dumps(value, ensure_ascii = False) if value else said
++
++
++def _half_written(said: str, calls_in: Callable[[str], list[dict]]) -> bool:
++    """The parser reads a call with an open value in a tagged format, and leaves it out in others."""
++    calls = calls_in(said)
++    if calls:
++        open_ended = calls_in(said + _CUT_HERE)[-1:]
++        if _IN_A_TAG.search(said) or _CUT_HERE in json.dumps(open_ended):
++            return True
++    return len(calls_in(_closed(said))) > len(calls)
++
++
++def _own_words(text: str, shown: int) -> str:
++    """A reply taken up again after ``shown`` characters, up to where it copies the outline it saw."""
++    raw = json.dumps(text, ensure_ascii = False)
++    own = before_the_outline(raw, len(json.dumps(text[:shown], ensure_ascii = False)) - 1)
++    return text if own == raw else json.loads(own + '"')
++
++
++def _texts_begin(said: str, begins: int, calls: list[dict]) -> list[int]:
++    """Where the texts of the last call begin: read from the call, so that no format has to be known.
++    JSON with bare quotes is no call until it is whole."""
++    found = [value.end() for value in _VALUE.finditer(said, begins)]
++    for text in _strings(_parsed(calls[-1]["function"]["arguments"])) if calls else ():
++        if text.strip():
++            places = (said.find(spell(text), begins) for spell in _SPELLED)
++            found += (place for place in places if place >= 0)
++    return found
++
++
++def _written_once(said: str, call: dict, schema: dict) -> Optional[tuple[str, dict, bool]]:
++    """``said`` up to where the text of its last ``call`` begins again from the top, with the call
++    ended there or open in the value it lacks; its arguments, and whether it is whole."""
++    function = call["function"]
++    # The parser closed the value that was being written.
++    arguments = function["arguments"].rstrip("]} ").removesuffix('"')
++    once = ended_where_it_began_again({"function": {**function, "arguments": arguments}}, schema)
++    if once is None:
++        return None
++    arguments, whole = once
++    parsed = _parsed(arguments)
++    text = _strings(parsed)[-1 if whole else -2]
++    begins = _last_call(said) or 0
++    for spelled in (spell(text) for spell in _SPELLED):
++        at = said.find(spelled, begins)
++        if at >= 0:
++            break
++    else:
++        return None
++    # What follows the text in JSON, `"}], "path": "` or `"}]}`, spelled as this format has it.
++    rest = arguments.rpartition(json.dumps(text, ensure_ascii = False)[:-1])[2]
++    lists, _, key = rest[1:].partition(', "')
++    key, opening = key.partition('"')[0], said[begins:at]
++    if _QUOTE in opening:
++        rest = _QUOTE + lists + (f",{key}:{_QUOTE}" if key else "")
++    elif "<parameter=" in opening:
++        rest = "" if spelled == text else '"' + (lists[:-1] if whole else lists)
++        rest += "\n</parameter>\n" + (f"<parameter={key}>" if key else "</function>")
++    return said[:at] + spelled + rest, parsed, whole
++
++
++class CutReplies:
++    def __init__(
++        self,
++        window: Optional[int],
++        max_tokens: Optional[int] = None,
++        prefilled: bool = False,
++    ):
++        self.room = ReplyRoom(window)
++        self._window = self.room.window
++        # As much as the window is the UI's "no cap".
++        self._max_tokens = None if max_tokens == window else max_tokens
++        self._prefilled = prefilled
++        self.was_cut = False
++        # How many replies in a row were cut inside a call that does not go on.
++        self.stopped = 0
++        # A reply that does not go on, with its cut call ended as the parser reads it.
++        self.closed: Optional[str] = None
++        self._per_token = 0.0
++        self._refused = False
++        self._schemas: dict = {}
++        self._begin()
++
++    def _begin(self) -> None:
++        self.text = ""
++        self.message: Optional[dict] = None
++        self.thought: Optional[CutThought] = None
++        self._notes: list[dict] = []
++        # How much of the text the newest notes stand for.
++        self._noted = self._cuts = self._tokens = 0
++        # Not where the model has just copied the outline it saw.
++        self._outlined = True
++
++    @property
++    def takes_up_thoughts(self) -> bool:
++        """Whether a thought the window cuts now goes on, so nothing has to close it before."""
++        return bool(self._window) and self._more(self._cuts + 1)
++
++    @property
++    def left(self) -> Optional[int]:
++        """What is left of the caller's output cap, which the parts of a reply share."""
++        return None if self._max_tokens is None else self._max_tokens - self._tokens
++
++    def cap(self, asked: Optional[int]) -> Optional[int]:
++        if not self.text:
++            return asked
++        return None if self.left is None else max(1, self.left)
++
++    def _more(self, cuts: int) -> bool:
++        # A few words each time end the run too.
++        return cuts <= _CUTS or max(self._tokens, cuts * _reply_floor(self._window)) < _TOKENS
++
++    def steps(self, count: int) -> Iterator[int]:
++        """The rest of a cut reply is no step of its own."""
++        step = -1
++        while step + 1 < count:
++            step += not (self.text or self.stopped)
++            yield step
++
++    def joined(self, stream: Iterable) -> Iterator:
++        try:
++            for part in stream:
++                yield self._after_the_rest(part) if self.text and isinstance(part, str) else part
++        except ContextBudgetExceeded:
++            if not self.text:
++                raise
++            # What is there already is the reply, not an error.
++            self._refused = True
++            yield self.text
++
++    def _after_the_rest(self, part: str) -> str:
++        if self.message is not None:
++            return self.text + part
++        # A new reply that goes on with the thought.
++        part = part.lstrip()
++        if part != _OPEN and _OPEN.startswith(part):
++            return self.text
++        closed = self.text.endswith(_CLOSE)
++        if part.startswith(_OPEN):
++            part = part[len(_OPEN) :].lstrip()
++        elif not self._prefilled:
++            return self.text + ("" if closed else f"\n{_CLOSE}") + f"\n\n{part}"
++        return self.text + (_OPEN if closed else "") + f"\n\n{part}"
++
++    def _ended(
++        self,
++        tokens: int,
++        cut: bool = False,
++    ) -> bool:
++        self.room.replied(tokens, cut = cut)
++        # The part of the reply the notes stood for.
++        self._told = self.text[: self._noted].replace(_OPEN, "").replace(_CLOSE, "").strip()
++        self._begin()
++        return False
++
++    def goes_on(
++        self,
++        text: str,
++        stats: dict,
++        *,
++        calls_in: Callable[[str], list[dict]],
++        schemas: dict,
++        ends: Container[str] = (),
++    ) -> bool:
++        """Whether the next request takes up the reply ``text``, with ``thought`` set only after its
++        notes. A call of a tool in ``ends`` may run ended where its text begins again. ``stats`` say
++        afterwards whether the reply counts as cut."""
++        if self._refused:
++            stats["finish_reason"], self._refused, self._per_token = "length", False, 0.0
++            return self._ended(0)
++        self.was_cut, self.closed, self._schemas = bool(self.text), None, schemas
++        usage = stats.get("usage") or {}
++        spent = int(usage.get("completion_tokens") or 0)
++        prompt_tokens = int(usage.get("prompt_tokens") or 0)
++        written = text[len(self.text) :]
++        cut = stats.get("truncated") or stats.get("finish_reason") == "length"
++        # The model writes the white space at the end again.
++        text, copied_alone, unfinished = text.rstrip(), False, False
++        if self.message and _last_call(self.message["content"]) is not None:
++            own = _own_words(text, len(self.text))
++            if own != text:
++                # It goes on from before the copy, once without an outline to copy.
++                cut, stats["finish_reason"], self.closed = True, "length", own
++                copied_alone = not (self._outlined or own[len(self.text) :].strip())
++                self._outlined, text = copied_alone, own.rstrip()
++            else:
++                self._outlined = True
++                if not cut and _half_written(self._parts(text)[1], calls_in):
++                    cut = unfinished = True
++                    stats["finish_reason"] = "length"
++        if not self._window or not cut or not (spent or unfinished):
++            self.stopped = 0
++            return self._ended(spent)
++        self._cuts += 1
++        self._tokens += spent
++        thought, said = self._parts(text)
++        ahead = text[: len(text) - len(said)]
++
++        def read(said: str) -> tuple[list[dict], str]:
++            for closed in (said, _closed(said)):
++                calls = calls_in(closed) if said else []
++                if calls:
++                    return self._typed(calls), closed
++            return [], said
++
++        calls, closed = read(said)
++        if closed != said:
++            self.closed = ahead + closed
++        has_room = self.left is None or self.left > 0
++        name = calls[-1]["function"]["name"] if calls else None
++        once = None
++        if has_room and name in ends and name in schemas:
++            once = _written_once(said, calls[-1], schemas[name])
++        if once:
++            begun, arguments, whole = once
++            again, closed = read(begun)
++            # A format it is not spelled right for goes on as it is.
++            if again and _parsed(again[-1]["function"]["arguments"]) == arguments:
++                calls, said, text, self.closed = again, begun, ahead + begun, ahead + closed
++                if whole:
++                    stats.update(truncated = False, finish_reason = "tool_calls")
++                    self.was_cut, self.stopped = True, 0
++                    return self._ended(spent)
++        if not has_room:
++            self._per_token = 0.0
++        elif written.strip() or not unfinished:
++            self._per_token = len(written) / max(1, spent)
++        message = None
++        if (
++            has_room
++            and not copied_alone
++            and not unfinished
++            and self._more(self._cuts)
++            and written.strip()
++            and not is_repetition_dominated(text[-len(written) :])
++            and not (calls and before_it_repeated(calls[-1]["function"]["arguments"]))
++        ):
++            if said:
++                limit = half_the_room(
++                    len(self.message["content"]) if self.message else 0,
++                    written = len(written),
++                    spent = spent,
++                    prompt_tokens = prompt_tokens,
++                    window = self._window,
++                )
++                message = self._ending(said, limit, calls)
++        else:
++            thought = ""
++        if message is None and not thought:
++            return self._ended(spent, cut = True)
++        self.room.replied(spent, cut = True)
++        self.text, self.message = text, message
++        if message is None:
++            self.thought = CutThought(
++                thought, min(len(written), len(thought)), spent, prompt_tokens, self._window
++            )
++        return True
++
++    def _parts(self, text: str) -> tuple[str, str]:
++        """The thought a reply is still in, and what it says after its thoughts: one is empty."""
++        own = text[self._noted :]
++        goes_on = self._noted and not text[: self._noted].endswith(_CLOSE)
++        if goes_on or self._prefilled and not own.lstrip().startswith(_OPEN):
++            own = _OPEN + own
++        thoughts = _THOUGHTS.match(own)
++        rest = own[thoughts.end() if thoughts else 0 :].strip()
++        if rest.startswith(_OPEN):
++            return rest[len(_OPEN) :].strip(), ""
++        if not rest and thoughts:
++            # A native reasoning channel is closed where the window cuts it.
++            return own.removesuffix(_CLOSE).rpartition(_OPEN)[2].strip(), ""
++        return "", rest
++
++    def _typed(self, calls: list[dict]) -> list[dict]:
++        """A tagged call has a list as text."""
++        from core.inference.tool_loop_controller import coerce_arguments_by_schema
++
++        typed = []
++        for call in calls:
++            function = call["function"]
++            given = _parsed(function["arguments"])
++            declared = (self._schemas.get(function["name"]) or {}).get("properties")
++            value = coerce_arguments_by_schema(given, declared, repair = True) if given else given
++            if value != given:
++                call = {**call, "function": {**function, "arguments": json.dumps(value)}}
++            typed.append(call)
++        return typed
++
++    def stands_for(self, calls: list[dict], *, save: Callable) -> Optional[CutTurn]:
++        """What later prompts hold for the ``calls`` of a cut reply that does not go on; None where
++        the turn ends there. ``save`` keeps what the last one wrote."""
++        if not self._per_token or self.stopped >= _STOPPED:
++            return None
++        self.stopped += 1
++        self.was_cut = True
++        room = int(float(f"{self.room.tokens * self._per_token:.2g}"))
++        return cut_turn(self._typed(calls), save = save, room_chars = room)
++
++    def noted(self, conversation: list[dict], notes: str, spent: int) -> list[dict]:
++        """``conversation`` with the ``notes`` of the cut thought in place of the ones before."""
++        if self._notes and conversation[-2:] == self._notes:
++            conversation = conversation[:-2]
++        self._notes = [
++            {"role": "assistant", "content": self.thought.carried_on(notes)},
++            {"role": "user", "content": continue_after_length_message()},
++        ]
++        self._tokens += spent
++        self._noted = len(self.text)
++        self.thought = None
++        return [*conversation, *self._notes]
++
++    def shortened(self, message: dict) -> dict:
++        """``message`` for later prompts, which a cut thought would fill: what the notes stand for
++        goes, and of a long rest only the end stays."""
++        if not self.was_cut:
++            return message
++
++        def rest(thought: str) -> str:
++            return thought_tail(thought.strip().removeprefix(self._told), self._window // 4)
++
++        if message.get("reasoning_content"):
++            return {**message, "reasoning_content": rest(message["reasoning_content"])}
++        thought, close, said = message["content"].rpartition(_CLOSE)
++        if not close:
++            return message
++        opener = _OPEN if thought.lstrip().startswith(_OPEN) else ""
++        thought = rest(thought.replace(_OPEN, "").replace(_CLOSE, ""))
++        return {**message, "content": opener + thought + close + said}
++
++    def _ending(self, said: str, limit: int, calls: list[dict]) -> Optional[dict]:
++        """The message the next prompt ends in: the last part of ``said`` that fits ``limit``
++        characters, and of a tool call also how it begins; None where the model cannot go on."""
++        if len(said) > limit:
++            begins = _last_call(said)
++            ahead = start = 0
++            if begins is not None:
++                # The call has to be whole up to a text. A later one may begin too far down.
++                texts = _texts_begin(said, begins, calls)
++                start = max((at for at in texts if 2 * (at - begins) <= limit), default = None)
++                if start is None:
++                    return None
++                ahead = 0 if 2 * start <= limit else begins
++            said = said[ahead:start] + _in_short(
++                said[start:], limit - (start - ahead), self._outlined
++            )
++        return {"role": "assistant", "content": said}
+diff --git a/studio/backend/core/inference/mlx_inference.py b/studio/backend/core/inference/mlx_inference.py
+index 74d8d1a05d..e3a1e05fe0 100644
+--- a/studio/backend/core/inference/mlx_inference.py
++++ b/studio/backend/core/inference/mlx_inference.py
+@@ -5969,6 +5969,7 @@ def _row_kwargs(request):
+         stop = request.get("stop"),
+         prompt_ids = request.get("prompt_ids"),
+         penalty_window = request.get("penalty_window"),
++        thought_goes_on = request.get("thought_goes_on", False),
+     )
+ 
+ 
+@@ -7447,8 +7448,10 @@ class MLXInferenceBackend:
+         limit = None,
+         enable_thinking = None,
+         resumes_thought = False,
++        goes_on = False,
+     ):
+-        """Reasoning budget for templated replies; a thinking reply is also capped to the window's room."""
++        """Reasoning budget for templated replies; a thinking reply is also capped to the window's
++        room, unless the next request ``goes_on`` with a thought the window cuts."""
+         if not isinstance(prompt, str):
+             return None
+         if constraint is not None and not constraint.allows_reasoning:
+@@ -7460,6 +7463,7 @@ class MLXInferenceBackend:
+         closed = (getattr(self, "_thought_close", "") or "").strip()
+         if (
+             prompt_n is not None
++            and not goes_on
+             and enable_thinking is not False
+             and getattr(self, "_template_reasons", False)
+             and not (closed and prompt.rstrip().endswith(closed))
+@@ -8933,6 +8937,7 @@ class MLXInferenceBackend:
+         computer_use = False,
+         forced_tools = None,
+         audios = None,
++        thought_goes_on = False,
+     ) -> Generator[str, None, None]:
+         """``audios`` are 16 kHz clips for the messages' ``{"type": "audio"}`` parts, in order."""
+         if self._model is None:
+@@ -9030,6 +9035,7 @@ class MLXInferenceBackend:
+                 _adapter_state = _adapter_state,
+                 stop = stop,
+                 tool_protocol_active = tool_protocol_active,
++                thought_goes_on = thought_goes_on,
+                 response_format = response_format,
+                 reasoning_is_extracted = reasoning_is_extracted,
+                 videos = videos,
+@@ -9058,6 +9064,7 @@ class MLXInferenceBackend:
+                 _adapter_state = _adapter_state,
+                 stop = stop,
+                 tool_protocol_active = tool_protocol_active,
++                thought_goes_on = thought_goes_on,
+                 response_format = response_format,
+                 reasoning_is_extracted = reasoning_is_extracted,
+             )
+@@ -9185,6 +9192,7 @@ class MLXInferenceBackend:
+         logit_bias = None,
+         _adapter_state = None,
+         tool_protocol_active = None,
++        thought_goes_on = False,
+         stop = None,
+         response_format = None,
+         reasoning_is_extracted = False,
+@@ -9396,6 +9404,7 @@ class MLXInferenceBackend:
+                 max_tokens = max_new_tokens,
+                 enable_thinking = enable_thinking,
+                 resumes_thought = _resumes_thought(messages, continue_final_message),
++                goes_on = thought_goes_on,
+             )
+             max_new_tokens, prompt_n = self._sized_generation(prompt, max_new_tokens, prompt_tokens)
+             budget = self._reasoning_budget_processor(
+@@ -9581,6 +9590,7 @@ class MLXInferenceBackend:
+         logit_bias = None,
+         stop = None,
+         tool_protocol_active = None,
++        thought_goes_on = False,
+         prompt_ids = None,
+         penalty_window = None,
+         response_format = None,
+@@ -9768,6 +9778,7 @@ class MLXInferenceBackend:
+                 max_tokens = max_new_tokens,
+                 enable_thinking = enable_thinking,
+                 resumes_thought = _resumes_thought(messages, continue_final_message),
++                goes_on = thought_goes_on,
+             ),
+         )
+ 
+@@ -10066,6 +10077,7 @@ class MLXInferenceBackend:
+         prompt_ids = None,
+         penalty_window = None,
+         tool_protocol_active = None,
++        thought_goes_on = False,
+         response_format = None,
+         reasoning_is_extracted = False,
+         decodes_ids = False,
+@@ -10153,6 +10165,7 @@ class MLXInferenceBackend:
+             max_tokens = max_new_tokens,
+             enable_thinking = enable_thinking,
+             resumes_thought = _resumes_thought(messages, continue_final_message),
++            goes_on = thought_goes_on,
+         )
+         batch_ids = prompt if prompt_ids is not None else None
+         if (
+@@ -10264,6 +10277,7 @@ class MLXInferenceBackend:
+         logit_bias = None,
+         _adapter_state = None,
+         tool_protocol_active = None,
++        thought_goes_on = False,
+         stop = None,
+         videos = None,
+         response_format = None,
+@@ -10318,6 +10332,7 @@ class MLXInferenceBackend:
+             max_tokens = max_new_tokens,
+             enable_thinking = enable_thinking,
+             resumes_thought = _resumes_thought(messages, continue_final_message),
++            goes_on = thought_goes_on,
+         )
+         prepared_image_inputs = None
+         sizing_ids = prompt_ids
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index c0906daaed..54886d8bc7 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -1692,6 +1692,7 @@ class InferenceOrchestrator:
+         grammar: Optional[str] = None,
+         forced_tools: Optional[dict] = None,
+         n_probs: int = 0,
++        thought_goes_on: bool = False,
+     ) -> dict:
+         """Build the 'generate' command shared by the locked and dispatched paths."""
+         cmd = {
+@@ -1752,6 +1753,8 @@ class InferenceOrchestrator:
+             cmd["grammar"] = grammar
+         if forced_tools:
+             cmd["forced_tools"] = forced_tools
++        if thought_goes_on:
++            cmd["thought_goes_on"] = True
+         if n_probs:
+             cmd["n_probs"] = int(n_probs)
+         return cmd
+@@ -2040,6 +2043,7 @@ class InferenceOrchestrator:
+         grammar: Optional[str] = None,
+         forced_tools: Optional[dict] = None,
+         n_probs: int = 0,
++        thought_goes_on: bool = False,
+     ) -> Generator[Any, None, None]:
+         """Skips _gen_lock so compare-mode requests can queue; the subprocess still serializes GPU work."""
+         if not self._ensure_subprocess_alive():
+@@ -2098,6 +2102,7 @@ class InferenceOrchestrator:
+             penalty_window = penalty_window,
+             grammar = grammar,
+             forced_tools = forced_tools,
++            thought_goes_on = thought_goes_on,
+             n_probs = n_probs,
+         )
+ 
+@@ -3807,6 +3812,7 @@ class InferenceOrchestrator:
+         diffusion_frames: bool = False,
+         perf_callback: Optional[Callable[[dict], None]] = None,
+         forced_tools: Optional[dict] = None,
++        thought_goes_on: bool = False,
+     ) -> Generator[str, None, None]:
+         """stats_holder is per request so concurrent streams never read each other stats; presence_penalty 0 disables it."""
+         stream = self._generate_inner(
+@@ -3842,6 +3848,7 @@ class InferenceOrchestrator:
+             diffusion_frames = diffusion_frames,
+             perf_callback = perf_callback,
+             forced_tools = forced_tools,
++            thought_goes_on = thought_goes_on,
+         )
+         yield from joined_to_partial(stream, messages, continue_final_message)
+ 
+@@ -3991,8 +3998,12 @@ class InferenceOrchestrator:
+             active_tools: Optional[list[dict]] = None,
+             tool_protocol_active: Optional[bool] = None,
+             forced_tools: Optional[dict] = None,
++            notes_tokens: Optional[int] = None,
+         ):
++            """``notes_tokens``: ``conv`` ends in notes for the model to write in at most as many."""
+             # conv already holds any system message; active_tools drops one-shot tools like render_html later.
++            goes_on = bool(notes_tokens or cut_replies.message)
++            continues = continue_final_message or goes_on
+             turn_tools = active_tools if active_tools is not None else tools
+             turn_stats.clear()
+             common_kwargs = dict(
+@@ -4005,7 +4016,7 @@ class InferenceOrchestrator:
+                 top_p = top_p,
+                 top_k = top_k,
+                 min_p = min_p,
+-                max_new_tokens = max_new_tokens,
++                max_new_tokens = notes_tokens or cut_replies.cap(max_new_tokens),
+                 repetition_penalty = repetition_penalty,
+                 cancel_event = cancel_event,
+                 tools = turn_tools,
+@@ -4013,7 +4024,7 @@ class InferenceOrchestrator:
+                 reasoning_effort = reasoning_effort,
+                 preserve_thinking = preserve_thinking,
+                 # Self-limiting: a tool call leaves a tool result last, so later turns render as ordinary turns.
+-                continue_final_message = continue_final_message,
++                continue_final_message = continues,
+                 tool_protocol_active = tool_protocol_active,
+                 # Reported per turn and summed below, since the whole loop answers one request.
+                 stats_holder = turn_stats,
+@@ -4023,7 +4034,15 @@ class InferenceOrchestrator:
+                 logit_bias = logit_bias,
+                 stop = stop,
+                 perf_callback = perf_callback,
+-                forced_tools = forced_tools,
++                # A grammar would begin a call that goes on once more.
++                forced_tools = None if goes_on else forced_tools,
++                # The loop does not take up the caller's own partial.
++                thought_goes_on = cut_replies.takes_up_thoughts
++                and not (
++                    continue_final_message
++                    and not cut_replies.text
++                    and trailing_assistant_resume_kind(conv) is not None
++                ),
+             )
+             if use_adapter is not None:
+                 stream = self.generate_with_adapter_control(
+@@ -4060,12 +4079,14 @@ class InferenceOrchestrator:
+                             reasoning_prefilled
+                             and getattr(last, "thought_spans", None) is None
+                             and not (
+-                                continue_final_message
+-                                and trailing_assistant_resume_kind(conv) == "content"
++                                continues and trailing_assistant_resume_kind(conv) == "content"
+                             )
+                         ):
+                             last = "<think>" + last
+                         turn = {**turn, "thought_cut": _thought_left_open(last)}
++                        if notes_tokens:
++                            # The reply they are for is still a thought the window cut.
++                            turn.update(finish_reason = "length", thought_cut = True)
+                     stats_holder["stats"] = _summed_tool_loop_stats(stats_holder.get("stats"), turn)
+ 
+         initial = list(messages)
+@@ -4084,6 +4105,23 @@ class InferenceOrchestrator:
+         # Resolved BEFORE the profile: the mapper installs its template during the render.
+         _mapped_tpl = mapped_chat_template(_model_info, self.active_model_name)
+ 
++        from core.inference.context_window import (
++            goes_on_from_notes,
++            local_fit_limits,
++            prompt_budget,
++        )
++        from core.inference.cut_replies import CutReplies
++        from core.inference.cut_thought import with_newest_notes_alone
++
++        _fits = context_overflow == "truncate_oldest" and fits_prompts(_model_info, tool_loop = True)
++        cut_replies = CutReplies(
++            # An engine of its own renders prompts itself.
++            _model_info.get("context_length")
++            if _fits and getattr(self, "_managed_engine", None) is None
++            else None,
++            max_new_tokens,
++            reasoning_prefilled,
++        )
+         _request_branch = list(initial)
+         _request_ids = {id(message) for message in initial}
+         _sticky_boundary_applied = False
+@@ -4112,11 +4150,25 @@ class InferenceOrchestrator:
+         def _fit_iteration(conversation: list, active_tools: list, live_branch: list) -> dict:
+             nonlocal _sticky_boundary_applied, _conversation_recall_done, _loop_cut
+             nonlocal _live, _current, _recall_released
++            percent = compaction_percent
++            if cut_replies.text or cut_replies.stopped:
++                percent = cut_replies.room.percent(percent)
++            short = with_newest_notes_alone(conversation) if _fits else conversation
++            if short is not conversation:
++                # Only where the fit would compact: until then a prompt grows at its end alone.
++                line = prompt_budget(
++                    *local_fit_limits(_model_info["context_length"], max_new_tokens, percent)
++                )
++                if (_count_prompt(conversation, active_tools) or 0) > line:
++                    conversation = short
+             _live, _current = live_branch, conversation
+             # Pin the newest tool result and its user turn for this fit only, or results fill the window.
+             pinned = _rolling_anchor_ids
+             for index in range(len(conversation) - 1, -1, -1):
+                 message = conversation[index]
++                if goes_on_from_notes(message):
++                    # The model has thought about the results before this, and its notes are here.
++                    break
+                 if message.get("role") == "tool" and id(message) not in _request_ids | pinned:
+                     asked = [id(m) for m in conversation[:index] if m.get("role") == "user"]
+                     pinned = pinned | {id(message), *asked[-1:]}
+@@ -4127,7 +4179,7 @@ class InferenceOrchestrator:
+                 context_overflow = context_overflow,
+                 context_policy = context_policy,
+                 compaction_headroom_ratio = compaction_headroom_ratio,
+-                compaction_percent = compaction_percent,
++                compaction_percent = percent,
+                 max_tokens = max_new_tokens,
+                 thread_id = thread_id,
+                 cancel_event = cancel_event,
+@@ -4215,7 +4267,7 @@ class InferenceOrchestrator:
+                 or messages_without_unpriced_media(conversation) is not conversation
+             ):
+                 return None
+-            _current = conversation
++            _current = conversation = with_newest_notes_alone(conversation)
+ 
+             def _shown(fitted):
+                 kept = {id(part) for part in image_marker_parts(fitted)}
+@@ -4317,13 +4369,13 @@ class InferenceOrchestrator:
+             # Sink indexes of the caller's own images, never evicted by the loop cap; empty without vision.
+             caller_image_indexes = tuple(caller_image_indexes) if loop_images else (),
+             context_fitter = _fit_iteration,
++            cut_replies = cut_replies,
+             tool_choice = tool_choice,
+             disable_parallel_tool_use = disable_parallel_tool_use,
+             mcp_match_exchange = mcp_match_exchange,
+             client_tool_names = client_tool_names,
+-            reset_preview = _reset_preview
+-            if context_overflow == "truncate_oldest" and _counts
+-            else None,
++            # Only a fit that drops old results gives a new one their room.
++            reset_preview = _reset_preview if _fits else None,
+             count_prompt = _count_prompt if _counts else None,
+             count_text = _count_text if _counts else None,
+         )
+@@ -4400,6 +4452,7 @@ class InferenceOrchestrator:
+         grammar: Optional[str] = None,
+         forced_tools: Optional[dict] = None,
+         n_probs: int = 0,
++        thought_goes_on: bool = False,
+     ) -> Generator[Any, None, None]:
+         """Inner generation logic: sends the command to the subprocess and yields tokens. Serialized
+         by _gen_lock (one generation at a time) so concurrent readers don't consume each other's
+@@ -4413,6 +4466,7 @@ class InferenceOrchestrator:
+                 "kwargs",
+                 "diffusion_frames",
+                 "n_probs",
++                "thought_goes_on",
+             ):
+                 kwargs.pop(key, None)
+             from .engine_transport import EngineHTTPError
+@@ -4477,6 +4531,7 @@ class InferenceOrchestrator:
+                 penalty_window = penalty_window,
+                 grammar = grammar,
+                 forced_tools = forced_tools,
++                thought_goes_on = thought_goes_on,
+                 n_probs = n_probs,
+             )
+             return
+@@ -4526,6 +4581,7 @@ class InferenceOrchestrator:
+                 penalty_window = penalty_window,
+                 grammar = grammar,
+                 forced_tools = forced_tools,
++                thought_goes_on = thought_goes_on,
+                 n_probs = n_probs,
+             )
+ 
+diff --git a/studio/backend/core/inference/safetensors_agentic.py b/studio/backend/core/inference/safetensors_agentic.py
+index de6d8a6b30..ce40ec54c2 100644
+--- a/studio/backend/core/inference/safetensors_agentic.py
++++ b/studio/backend/core/inference/safetensors_agentic.py
+@@ -22,6 +22,8 @@ from typing import Callable, Generator, Optional
+ from loggers import get_logger
+ 
+ from core.inference.llama_cpp import (
++    _CALLS_THAT_WRITE,
++    _CONTINUE_AFTER_LENGTH_STATUS,
+     _FINAL_ANSWER_TOOL_LIMIT_MESSAGE,
+     _has_answer_artifact,
+     client_tool_calls_in,
+@@ -66,6 +68,8 @@ from core.inference.mcp_images import (
+     picture_not_shown_text,
+     trim_image_turns,
+ )
++from core.inference.context_window import _last_index_with_call, _reply_floor, source_of
++from core.inference.cut_replies import CutReplies
+ from core.inference.tool_facts import STEPWISE, repeatable
+ from core.inference.tool_tasks import offers_background_tasks
+ from core.inference.turn_record import request_text
+@@ -606,6 +610,8 @@ def _spent_prompt_tokens(
+     return _dense_message_tokens(conversation) + _dense_message_tokens(tools or [])
+ 
+ 
++# Less room than this hides what a result says.
++_SHORT_RESULT_TOKENS = 256
+ # Tools whose results the next fit can trade for older ones, as on llama-server.
+ _RESULTS_THAT_MAKE_ROOM = frozenset(
+     {
+@@ -656,6 +662,7 @@ def run_safetensors_tool_loop(
+     mcp_match_exchange: Optional[dict] = None,
+     client_tool_names: frozenset = frozenset(),
+     reset_preview: Optional[Callable[[list, list], Optional[int]]] = None,
++    cut_replies: Optional[CutReplies] = None,
+     count_prompt: Optional[Callable[[list, list], Optional[int]]] = None,
+     # Raises while the model is busy.
+     count_text: Optional[Callable[[str], int]] = None,
+@@ -691,12 +698,18 @@ def run_safetensors_tool_loop(
+     _live_branch_ids = {id(message) for message in _live_branch}
+ 
+     def _extend_live_branch(current: list) -> list:
+-        for message in current:
++        for message in map(source_of, current):
+             if id(message) not in _live_branch_ids and message.get("role") != "user":
+                 _live_branch_ids.add(id(message))
+                 _live_branch.append(message)
+         return _live_branch
+ 
++    def _least_prompt_tokens(current: list, tools: list, resets: bool) -> Optional[int]:
++        """The next prompt once everything that may go is gone; None if it cannot be counted."""
++        prices = (reset_preview if resets else None, count_prompt)
++        counts = [price(current, tools) for price in prices if price]
++        return min((count for count in counts if count is not None), default = None)
++
+     def _waiting_tokens(calls: list) -> int:
+         from core.inference.context_window import estimate_messages_tokens_dense
+         if calls and count_text is not None:
+@@ -708,7 +721,11 @@ def run_safetensors_tool_loop(
+         return 2 * estimate_messages_tokens_dense(calls)
+ 
+     # Mirrors GGUF: full == bypass, unset -> auto, unknown -> ask, off keeps sandbox but never prompts; confirm_tool_calls=True alone is resolved to ask upstream.
+-    from core.inference.context_window import compaction_receipt_field
++    from core.inference.context_window import (
++        without_own_text,
++        compaction_receipt_field,
++        prompt_budget,
++    )
+     from core.inference.studio_tool_loop import _WEB_FETCH_CONCURRENCY, _web_fetch_host
+     from core.inference.tool_stream_exec import stream_tool_execution
+     from core.inference.tools import (
+@@ -844,7 +861,9 @@ def run_safetensors_tool_loop(
+         if max_tool_iterations > 0
+         else 0
+     )
+-    for iteration in range(max_tool_iterations + _extra_iters + 1):
++    cut_replies = cut_replies or CutReplies(None)
++    _calls_freely = not client_tool_names and tool_choice in (None, "auto")
++    for iteration in cut_replies.steps(max_tool_iterations + _extra_iters + 1):
+         if cancel_event is not None and cancel_event.is_set():
+             return
+         # Whether this turn ran a tool; a no-op-only turn stays False and doesn't consume budget.
+@@ -930,12 +949,15 @@ def run_safetensors_tool_loop(
+         buffer_in_display = False
+         content_accum = ""
+         cumulative_display = ""
+-        last_emitted = ""
+-        provisional_render_html_started = False
+-        provisional_resolved = False
+-        provisional_render_html_id = f"call_{next_call_id}"
+-        # Live-args offset for the provisional render_html card, streaming drained call text as tool_args.
+-        _live_args_streamed_upto = -1
++        if not cut_replies.text:
++            last_emitted = ""
++            provisional_render_html_started = False
++            provisional_resolved = False
++            provisional_render_html_id = f"call_{next_call_id}"
++            # Live-args offset for the provisional render_html card, streaming drained call text as tool_args.
++            _live_args_streamed_upto = -1
++        else:
++            _live_args_streamed_upto = min(_live_args_streamed_upto, len(cut_replies.text))
+         # Suppress the early render_html card when confirmation can prompt, since a provisional card would show it running before approval (auto mode keeps it).
+         _provisional_confirm_gated = tool_call_may_prompt(
+             confirm_tool_calls = bool(confirm_tool_calls),
+@@ -959,10 +981,11 @@ def run_safetensors_tool_loop(
+             return _first_detected_tool_name(content) == "render_html"
+ 
+         # Conversation as the prompt renders it, so later appends are charged alone against the count.
+-        prompt_dense_tokens = _dense_message_tokens(conversation)
++        _reply_so_far = [cut_replies.message] if cut_replies.message else []
++        prompt_dense_tokens = _dense_message_tokens(conversation + _reply_so_far)
+         gen = _call_single_turn(
+             single_turn,
+-            tool_controller.messages_to_send(conversation),
++            tool_controller.messages_to_send(conversation) + _reply_so_far,
+             active_tools,
+             tool_protocol_active,
+             {"names": _forced_names, "parallel": not disable_parallel_tool_use}
+@@ -971,7 +994,36 @@ def run_safetensors_tool_loop(
+         )
+         prev_cumulative = ""
+ 
+-        _gen_iter = iter(gen)
++        def _notes_of_the_thought() -> tuple[str, int]:
++            """The model's own notes of the thought that was cut, and the tokens they took."""
++            # Whether the template keeps the thought of a message that also has text.
++            pair = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "x"}]
++            plain = count_prompt(pair, [])
++            pair[1]["reasoning_content"] = "word " * 64
++            asked = cut_replies.thought.ask_for_notes(
++                {},
++                tool_controller.messages_to_send(conversation),
++                shown = plain is not None and (count_prompt(pair, []) or 0) > plain + 32,
++            )
++            notes, room = "", asked["max_tokens"]
++            if cut_replies.left is not None:
++                room = max(1, min(room, cut_replies.left // 2))
++            try:
++                for part in single_turn(
++                    asked["messages"],
++                    active_tools = active_tools,
++                    tool_protocol_active = tool_protocol_active,
++                    notes_tokens = room,
++                ):
++                    notes = part if isinstance(part, str) else notes
++            except Exception:
++                # The last part of the thought is there without them.
++                logger.info("No notes of the cut thought", exc_info = True)
++            usage = ((generation_stats_holder or {}).get("stats") or {}).get("usage") or {}
++            notes = strip_tool_markup(notes, final = True, enabled_tool_names = _enabled_tool_names)
++            return notes, int(usage.get("completion_tokens") or 0)
++
++        _gen_iter = cut_replies.joined(gen)
+         while True:
+             try:
+                 cumulative = next(_gen_iter)
+@@ -1254,6 +1306,36 @@ def run_safetensors_tool_loop(
+                 yield {"type": "content", "text": emit}
+             return
+ 
++        turn_stats = (generation_stats_holder or {}).get("stats") or {}
++        # Text shown so far stays: the next part extends it. The caller's own partial is not joined.
++        if not (
++            continue_final_message and trailing_assistant_resume_kind(conversation) is not None
++        ) and cut_replies.goes_on(
++            content_accum,
++            turn_stats,
++            calls_in = lambda text: parse_tool_calls_from_text(
++                text,
++                allow_incomplete = auto_heal_tool_calls,
++                enabled_tool_names = _enabled_names_gate,
++            )
++            if tool_protocol_active
++            else [],
++            schemas = _tool_schemas_by_name(active_tools),
++            ends = _CALLS_THAT_WRITE if _calls_freely else (),
++        ):
++            logger.info(
++                "Safetensors: the window cut the reply after %d characters; going on from it",
++                len(content_accum),
++            )
++            if cut_replies.thought is not None:
++                yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
++                notes, spent = _notes_of_the_thought()
++                if cancel_event is not None and cancel_event.is_set():
++                    return
++                conversation = cut_replies.noted(conversation, notes, spent)
++            continue
++        content_accum = cut_replies.closed or content_accum
++
+         if detect_state == _state_buffering:
+             # [ARGS] is name-gated so prose with a literal foo[ARGS]{...} is not parsed.
+             stripped = content_buffer.lstrip()
+@@ -1458,20 +1540,58 @@ def run_safetensors_tool_loop(
+                 )
+ 
+         # Transformers/MLX report the finished turn here; never run a healed, token-cut call.
+-        turn_stats = (generation_stats_holder or {}).get("stats") or {}
+         if tool_calls and (
+             turn_stats.get("truncated")
+             or turn_stats.get("finish_reason") in ("length", "content_filter")
+         ):
++            turn = None
++            if (
++                turn_stats.get("finish_reason") != "content_filter"
++                and not final_attempt_done
++                and _calls_freely
++            ):
++                from core.inference.tools import _save_reader_output
++                _names = {"terminal", "python", "edit_file"} & set(_active_tool_names(active_tools))
++                turn = cut_replies.stands_for(
++                    tool_calls,
++                    # Where a long tool output is kept: in a project nowhere, its other chats read there.
++                    save = lambda body: (
++                        _save_reader_output(body, session_id, thread_id) if _names else (None, True)
++                    ),
++                )
++            if turn:
++                logger.info("Safetensors: the window cut a tool call that does not go on")
++                stopped = cut_replies.shortened(
++                    _assistant_turn_msg(
++                        content_text if replay_text is None else replay_text,
++                        split = split_reasoning_content,
++                    )
++                )
++                stopped["tool_calls"] = turn.calls
++                asked = [m for m in conversation if m.get("role") == "user"][-1:]
++                least = [m for m in conversation if m.get("role") == "system"] + asked
++                needed = count_prompt([*least, stopped, *turn.results], active_tools) or 0
++                if needed + _reply_floor(context_length) > context_length:
++                    # The calls that were whole beside it leave no room.
++                    turn = None
++            if turn:
++                _append_raw_turn(
++                    conversation, stopped, continue_final_message = continue_final_message
++                )
++                conversation.extend(turn.results)
+             if provisional_render_html_started and not provisional_resolved:
+                 provisional_resolved = True
+                 yield {
+                     "type": "tool_end",
+                     "tool_name": "render_html",
+                     "tool_call_id": provisional_render_html_id,
+-                    "result": TRUNCATED_TOOL_TURN_MESSAGE,
++                    "result": turn.results[-1]["content"] if turn else TRUNCATED_TOOL_TURN_MESSAGE,
+                     "provenance": _tool_event_provenance(provisional = True),
+                 }
++            if turn:
++                yield {"type": "status", "text": ""}
++                yield {"type": "status", "text": "Continuing after an interrupted tool call..."}
++                continue
+             # Empty status resets the route cursor; send only text not already streamed.
+             display = _strip_streaming_display(cumulative_display)
+             notice = display[len(last_emitted) :] + ("\n\n" if display else "")
+@@ -1602,8 +1722,11 @@ def run_safetensors_tool_loop(
+             }
+             return
+ 
+-        assistant_msg = _assistant_turn_msg(
+-            content_text if replay_text is None else replay_text, split = split_reasoning_content
++        assistant_msg = cut_replies.shortened(
++            _assistant_turn_msg(
++                content_text if replay_text is None else replay_text,
++                split = split_reasoning_content,
++            )
+         )
+         assistant_appended = False
+         # Defer no-op nudges so one no-op does not abort the rest of the batch.
+@@ -1677,6 +1800,8 @@ def run_safetensors_tool_loop(
+ 
+         # A forced turn runs only its tool; a dropped forced tool forces nothing.
+         _forced = {forced_tool_name(tool_choice)} & _offered if _forced_turn else set()
++        # The last tool turn's next fit has no tools, so it cannot reset.
++        _resets_next = not _forced and _executed_tool_iters + 1 < max_tool_iterations
+         _turn_allowed = (_forced or None) if client_tool_names else None
+         tool_controller.begin_batch(tool_calls)
+         for _call_index, tc in enumerate(tool_calls or []):
+@@ -1739,7 +1864,10 @@ def run_safetensors_tool_loop(
+                 )
+                 assistant_appended = True
+             else:
+-                assistant_msg.setdefault("tool_calls", []).append(decision.as_assistant_tool_call())
++                next_call = decision.as_assistant_tool_call()
++                assistant_msg.setdefault("tool_calls", []).append(next_call)
++                if source_of(assistant_msg) is not assistant_msg:
++                    source_of(assistant_msg)["tool_calls"].append(next_call)
+ 
+             # Bypass wins here too, so a direct internal caller with both flags
+             # never prompts. "auto" pauses only high-risk calls; "off" pauses only a
+@@ -1977,9 +2105,7 @@ def run_safetensors_tool_loop(
+                         and _decision.tool_name in _RESULTS_THAT_MAKE_ROOM
+                         and not batch_mcp_images
+                         and not deferred_noop_msgs
+-                        and not _forced
+-                        # The last tool turn's next fit has no tools, so it cannot reset.
+-                        and _executed_tool_iters + 1 < max_tool_iterations
++                        and _resets_next
+                         and kwargs["result_budget_tokens"]
+                         < int(int(context_length) * _PAGE_CONTEXT_SHARE)
+                     ):
+@@ -1994,6 +2120,29 @@ def run_safetensors_tool_loop(
+                                 )
+                                 // (len(pending) + 1),
+                             )
++                    if (
++                        reset_preview is not None
++                        and _decision.tool_call_id
++                        and kwargs["result_budget_tokens"] < _SHORT_RESULT_TOKENS
++                    ):
++                        # The call itself fills the window: its text makes way for its result.
++                        whole = [*conversation, probe]
++                        own = without_own_text(whole, _decision.tool_call_id)
++                        after = (
++                            _least_prompt_tokens(own, active_tools, _resets_next)
++                            if any(a is not b for a, b in zip(own, whole))
++                            else None
++                        )
++                        if after is not None:
++                            kwargs["result_budget_tokens"] = max(
++                                kwargs["result_budget_tokens"],
++                                tool_result_budget(
++                                    int(context_length),
++                                    max_tokens,
++                                    after + waiting,
++                                )
++                                // (len(pending) + 1),
++                            )
+                 if _accepts_output_callback(execute_tool):
+                     kwargs["output_callback"] = _output_callback
+                 kwargs.update(_search_images_kwargs(execute_tool, _decision.tool_name))
+@@ -2033,6 +2182,21 @@ def run_safetensors_tool_loop(
+             forced_resolved = True
+             yield completion.tool_end_event()
+             conversation.append(completion.tool_message())
++            if (
++                reset_preview is not None
++                and context_length
++                and decision.tool_call_id
++                and len(json.dumps(decision.arguments, default = str)) > int(context_length) // 2
++            ):
++                needed = _least_prompt_tokens(conversation, active_tools, _resets_next)
++                if needed is not None and needed > prompt_budget(int(context_length), max_tokens):
++                    # The branch keeps the call as the model wrote it.
++                    _extend_live_branch(conversation)
++                    conversation = without_own_text(conversation, decision.tool_call_id)
++                    # Later calls of the batch join the message the prompt holds.
++                    assistant_msg = conversation[
++                        _last_index_with_call(conversation, decision.tool_call_id)
++                    ]
+             _completion_images = completion.mcp_images() if images_sink is not None else []
+             if _completion_images:
+                 batch_mcp_images.append(_completion_images)
+diff --git a/studio/backend/core/inference/worker.py b/studio/backend/core/inference/worker.py
+index c1cd9f0a82..531645c4d1 100644
+--- a/studio/backend/core/inference/worker.py
++++ b/studio/backend/core/inference/worker.py
+@@ -1333,6 +1333,7 @@ def _generation_kwargs(backend, cmd: dict, cancel_event) -> dict:
+         "response_format",
+         "reasoning_is_extracted",
+         "forced_tools",
++        "thought_goes_on",
+     ):
+         if gated in cmd and _backend_declares(backend, gated):
+             gen_kwargs[gated] = cmd[gated]
+diff --git a/studio/frontend/src/features/chat/api/chat-adapter.ts b/studio/frontend/src/features/chat/api/chat-adapter.ts
+index f0599177b9..911b8d71b3 100644
+--- a/studio/frontend/src/features/chat/api/chat-adapter.ts
++++ b/studio/frontend/src/features/chat/api/chat-adapter.ts
+@@ -6734,7 +6734,7 @@ export function createOpenAIStreamAdapter(
+         ...roleplayCustom,
+       });
+       let incompleteReason: IncompleteReason | null = null;
+-      // MLX reports finish_reason "stop" even at the cap, so an exhausted budget is its only truncation signal.
++      // Where MLX gave no finish_reason, an exhausted budget is the only truncation signal.
+       let requestedMaxTokens: number | undefined;
+       // Served window: null if unknown, Infinity if only the output cap can bind.
+       let servedContextLength: number | null = null;
+@@ -9786,6 +9786,7 @@ export function createOpenAIStreamAdapter(
+             isMlx: isMlxRequest,
+             maxTokens: requestedMaxTokens,
+             completionTokens: meta?.usage?.completion_tokens,
++            finishReason: lastFinishReason,
+           })
+         ) {
+           incompleteReason = "length";
+diff --git a/studio/frontend/src/features/chat/runtime-provider.tsx b/studio/frontend/src/features/chat/runtime-provider.tsx
+index f531d3ab49..4fb6f82642 100644
+--- a/studio/frontend/src/features/chat/runtime-provider.tsx
++++ b/studio/frontend/src/features/chat/runtime-provider.tsx
+@@ -1640,6 +1640,7 @@ function scheduleGenerationRecovery(
+           isMlx: runModel?.isMlx === true,
+           maxTokens: run.requestPayload.max_tokens,
+           completionTokens,
++          finishReason: run.finishReason,
+         });
+       let nextMetadata = generationRecoveryMetadata({
+         current: currentMetadata,
+diff --git a/studio/frontend/src/features/chat/utils/continuation.ts b/studio/frontend/src/features/chat/utils/continuation.ts
+index e6821fba1e..fcf132bf2b 100644
+--- a/studio/frontend/src/features/chat/utils/continuation.ts
++++ b/studio/frontend/src/features/chat/utils/continuation.ts
+@@ -241,17 +241,19 @@ export function createContinuationMerger(
+   };
+ }
+ 
+-/** MLX reports finish_reason "stop" at the token cap, so infer truncation from the budget. */
++/** Infers a cut from the budget where no finish_reason came: a turn's count sums all its requests. */
+ export function budgetImpliesTruncation({
+   isMlx,
+   maxTokens,
+   completionTokens,
++  finishReason,
+ }: {
+   isMlx: boolean;
+   maxTokens: number | undefined;
+   completionTokens: number | undefined;
++  finishReason?: string | null;
+ }): boolean {
+-  if (!isMlx) {
++  if (!isMlx || finishReason) {
+     return false;
+   }
+   return (
