@@ -1,0 +1,554 @@
+diff --git a/studio/backend/core/inference/card_room_ahead.py b/studio/backend/core/inference/card_room_ahead.py
+index ae9762cb465..05423957e2c 100644
+--- a/studio/backend/core/inference/card_room_ahead.py
++++ b/studio/backend/core/inference/card_room_ahead.py
+@@ -107,7 +107,7 @@ def start(
+         total = weight_bytes(paths)
+         blocks = total // _BLOCK_BYTES  # the upload takes the last part, so nothing is left over
+         # Twice: the choices the load still makes from the RAM that is left must not come out differently.
+-        if blocks < _MIN_BLOCKS or not _host_room_for(2 * total)[0]:
++        if blocks < _MIN_BLOCKS or not _host_room_for(2 * total, device)[0]:
+             return False
+         drop()
+         room = _Room(blocks, device, logger)
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index ca7ac067a3f..9344e5de265 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -829,11 +829,17 @@ def mapped_upload(
+     return fast_upload(modules, device, logger = logger) if wanted else contextlib.nullcontext(0)
+ 
+ 
+-def _host_room_for(nbytes: int) -> tuple[bool, str]:
++def _host_room_for(nbytes: int, device: Any = None) -> tuple[bool, str]:
+     """The ring holds every device copy before the stock swap frees the host side: on an integrated GPU both come out
+-    of the same RAM, so it steps aside under the safetensors reader's memory-pressure rule."""
++    of the same RAM, so it steps aside under the safetensors reader's memory-pressure rule. Not where the copies fit
++    the memory that the firmware set aside for the GPU: they take no RAM there."""
++    from utils.hardware import rocm_windows_apu_own_free_bytes
++
+     from .safetensors_pread import pressure_decision
+ 
++    own = rocm_windows_apu_own_free_bytes(device)
++    if own is not None and nbytes <= own:
++        return True, f"{own / 1024**3:.1f} GiB of the GPU's own memory are free"
+     pressure, reason = pressure_decision(nbytes)
+     return not pressure, reason
+ 
+@@ -1037,7 +1043,9 @@ def fast_upload(
+                 total = sum(t.numel() * t.element_size() for t in sources)
+                 ahead = card_room_ahead.hand_over()
+                 room, room_reason = (
+-                    (True, "") if not windows_igpu else _host_room_for(max(0, total - ahead))
++                    (True, "")
++                    if not windows_igpu
++                    else _host_room_for(max(0, total - ahead), target)
+                 )
+                 if not room:
+                     sources = []
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 55959e01a19..61c0ba59365 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1888,9 +1888,12 @@ def _cuda_memory_reading(
+         import torch
+ 
+         # Not torch.cuda.mem_get_info: ROCm over-reports free memory on Linux and Windows.
+-        from utils.hardware import trusted_mem_get_info
++        from utils.hardware import rocm_windows_apu_own_memory, trusted_mem_get_info
+ 
+         free, total = trusted_mem_get_info() if ordinal is None else trusted_mem_get_info(ordinal)
++        own = rocm_windows_apu_own_memory(None if ordinal is None else f"cuda:{ordinal}")
++        if own is not None:
++            free, total = min(free, own[0]), own[1]
+         kind = "discrete_vram"
+         try:
+             # Current device, not 0: mem_get_info reports the current one.
+@@ -1925,8 +1928,13 @@ def windows_apu_share_mib(ordinal: Optional[int] = None) -> Optional[tuple[int,
+         return None
+     try:
+         from core.inference.llama_cpp import _windows_hip_shared_cap_share
+-        from utils.hardware import rocm_windows_apu_card_bytes
+-        card = rocm_windows_apu_card_bytes(_windows_hip_shared_cap_share(), ordinal)
++        from utils.hardware import rocm_windows_apu_card_bytes, rocm_windows_apu_own_memory
++
++        device = None if ordinal is None else f"cuda:{ordinal}"
++        card = rocm_windows_apu_card_bytes(_windows_hip_shared_cap_share(), device)
++        own = rocm_windows_apu_own_memory(device)
++        if card is not None and own is not None:
++            card = (min(card[0], own[0]), min(card[1], own[1]))
+     except Exception:  # noqa: BLE001 - an optional reading
+         return None
+     return None if card is None else (card[0] >> 20, card[1] >> 20)
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index 9d242f8d8fb..a39178ad2e4 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -177,11 +177,16 @@ def over_limit_bytes(device: Any = None) -> int:
+ 
+ 
+ def mem_get_info(device: Any = None) -> tuple[int, int]:
+-    """``torch.cuda.mem_get_info`` for a choice that depends on free memory: ``free`` within the limit."""
++    """``torch.cuda.mem_get_info`` for a choice that depends on free memory: ``free`` within the limit, and within
++    the GPU's own memory where that is what a model may use (``rocm_windows_apu_own_memory``)."""
+     import torch
+ 
++    from utils.hardware import rocm_windows_apu_own_memory
++
+     free, total = torch.cuda.mem_get_info(device)
+-    return free - over_limit_bytes(device), total
++    free -= over_limit_bytes(device)
++    own = rocm_windows_apu_own_memory(device)
++    return (free, total) if own is None else (min(free, own[0]), own[1])
+ 
+ 
+ def _follow(index: int, entry: list) -> None:
+@@ -282,6 +287,7 @@ def _windows_room_mib(state: Any, index: int, available: int) -> Optional[int]:
+     if sys.platform != "win32":
+         return None
+     import torch
++    from utils.hardware import rocm_windows_apu_own_free_bytes
+ 
+     from .diffusion_memory import (
+         OFFLOAD_MODEL,
+@@ -302,7 +308,10 @@ def _windows_room_mib(state: Any, index: int, available: int) -> Optional[int]:
+     if held:
+         # Weights the picture still reads from their files: Windows counts that RAM as free. The server itself: 1 GB.
+         available -= max(0, held + 1024 - _server_ram_mib())
+-    room = available - system_ram_reserve_mib(available)
++    reserve = system_ram_reserve_mib(available)
++    # Memory that the firmware set aside for the GPU is no RAM: a picture may fill it.
++    available += (rocm_windows_apu_own_free_bytes(f"cuda:{index}") or 0) >> 20
++    room = available - reserve
+     if getattr(state, "offload_policy", None) == OFFLOAD_MODEL:
+         # A part goes to the GPU whole, tiles do not help: rather leave 3 GB than fail (klein 4B in 16-bit).
+         part = largest + 1024 - (torch.cuda.memory_reserved(index) >> 20)
+@@ -318,10 +327,15 @@ def ram_is_limited() -> bool:
+ def shared_ram_room(state: Any) -> Iterator[None]:
+     """Around one picture of a model that an integrated GPU keeps in the RAM beside its pool (``apu_pool_offload_fits``).
+     The pool is RAM too, and PyTorch's cache would fill it: Z-Image-Turbo held 14 GB for a need of 10 GB. At this limit
+-    PyTorch gives the cache back first, then the decode tiles, instead of the PC swapping."""
++    PyTorch gives the cache back first, then the decode tiles, instead of the PC swapping. Under Windows on a PC whose
++    GPU has more memory of its own than the PC has RAM: every picture and clip stays inside that memory."""
+     before = index = None
+     try:
+-        if getattr(state, "offload_policy", None) not in (None, "none") and not _off():
++        from utils.hardware import rocm_windows_apu_own_memory
++
++        own = None if _off() else rocm_windows_apu_own_memory(_state_device(state))
++        offloaded = getattr(state, "offload_policy", None) not in (None, "none")
++        if (offloaded or own is not None) and not _off():
+             import torch
+ 
+             from .diffusion_memory import _available_system_memory_mib, system_ram_reserve_mib
+@@ -332,7 +346,7 @@ def shared_ram_room(state: Any) -> Iterator[None]:
+             if available is not None and rocm_is_integrated(device):
+                 index = torch.device(device).index
+                 index = torch.cuda.current_device() if index is None else index
+-                room = _windows_room_mib(state, index, available)
++                room = own[0] >> 20 if own else _windows_room_mib(state, index, available)
+                 if room is None:
+                     room = max(0, available - system_ram_reserve_mib(available))
+                 room <<= 20
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index f87f8509a7e..4ff77f69f04 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -4849,9 +4849,12 @@ def _planned_free_less_user_reserve_mib(memory: Any) -> Optional[int]:
+ 
+ def _request_available_bytes(device_obj: Any, module: Any) -> int:
+     """A request guard's available VRAM on ``device_obj``."""
+-    from utils.hardware import trusted_mem_get_info
++    from utils.hardware import rocm_windows_apu_own_memory, trusted_mem_get_info
+ 
+     free_bytes, total_bytes = trusted_mem_get_info(device_obj, module = module)
++    own = rocm_windows_apu_own_memory(device_obj)
++    if own is not None:
++        free_bytes, total_bytes = min(free_bytes, own[0]), own[1]
+     reserved_bytes = module.memory_reserved(device_obj) if hasattr(module, "memory_reserved") else 0
+     return int(free_bytes) + int(reserved_bytes) - _user_reserve_bytes(device_obj, total_bytes)
+ 
+@@ -4878,12 +4881,15 @@ def _h3_signed_free_device_bytes(device: str) -> Optional[int]:
+     if device != "cuda":
+         return None
+     try:
+-        from utils.hardware import trusted_mem_get_info
++        from utils.hardware import rocm_windows_apu_own_memory, trusted_mem_get_info
+ 
+         from .diffusion_memory import _user_budget_reserve_mib
+ 
+         # Windows ROCm over-reports free (#8403); pinning the denoiser on that reading is how a card that is already
+         free, total = trusted_mem_get_info()
++        own = rocm_windows_apu_own_memory()
++        if own is not None:
++            free, total = min(free, own[0]), own[1]
+         return int(free) - (_user_budget_reserve_mib(int(total) >> 20) << 20)
+     except Exception:  # noqa: BLE001 -- an unreadable card decides nothing
+         return None
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index cfff00590e2..a90d8c510cd 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -387,6 +387,19 @@ def h3_gguf_host_room_bytes() -> Optional[int]:
+     return int(ram) + int(swap) + int(held)
+ 
+ 
++def _h3_gguf_fits_a_gpu() -> bool:
++    """Whether one GPU holds every file of the default GGUF pair: Auto renders from there and needs no RAM for them (the
++    rule of ``h3_gguf_host_fit``)."""
++    try:
++        from utils.hardware import get_visible_gpu_utilization
++
++        devices = get_visible_gpu_utilization(no_context = True).get("devices", [])
++        need = sum(H3_NATIVE_AUTO_PAIR_BYTES) + H3_NATIVE_VAE_PAIR_BYTES
++        return any(float(d.get("vram_total_gb") or 0) * 1024**3 >= need for d in devices)
++    except Exception:  # noqa: BLE001 - unreadable: judge by RAM alone
++        return False
++
++
+ def _h3_gguf_maps_from_disk(room_bytes: Optional[int] = None) -> bool:
+     try:
+         import torch
+@@ -408,7 +421,7 @@ def h3_gguf_host_advice(room_bytes: Optional[int], maps_from_disk: Optional[bool
+     vae_overhead = H3_NATIVE_VAE_PAIR_BYTES + H3_NATIVE_HOST_OVERHEAD_BYTES
+     auto_need = sum(H3_NATIVE_AUTO_PAIR_BYTES) + vae_overhead
+     q2_need = sum(H3_NATIVE_Q2_PAIR_BYTES) + vae_overhead
+-    if room_bytes is None or auto_need <= room_bytes:
++    if room_bytes is None or auto_need <= room_bytes or _h3_gguf_fits_a_gpu():
+         return " Load the GGUF artifact instead."
+     if room_bytes >= H3_NATIVE_HOST_OVERHEAD_BYTES and (
+         _h3_gguf_maps_from_disk(room_bytes) if maps_from_disk is None else maps_from_disk
+diff --git a/studio/backend/core/inference/video_vae_untiled.py b/studio/backend/core/inference/video_vae_untiled.py
+index 22f1d0221f8..f9bf774db18 100644
+--- a/studio/backend/core/inference/video_vae_untiled.py
++++ b/studio/backend/core/inference/video_vae_untiled.py
+@@ -363,10 +363,14 @@ def _free_bytes(device: Any) -> Optional[int]:
+         return _mps_free_bytes()
+     try:
+         import torch
++        from utils.hardware import rocm_windows_apu_own_memory
+ 
+         from .diffusion_memory import cuda_reusable_cache_bytes, user_budget_reserve_bytes
+ 
+         free, total = torch.cuda.mem_get_info(device)
++        own = rocm_windows_apu_own_memory(device)
++        if own is not None:
++            free, total = min(free, own[0]), own[1]
+         cached = cuda_reusable_cache_bytes(device)
+         return max(0, int(free) + cached - user_budget_reserve_bytes(device, total))
+     except Exception:  # noqa: BLE001
+diff --git a/studio/backend/tests/test_card_room_ahead.py b/studio/backend/tests/test_card_room_ahead.py
+index e1ac314bfc5..8eecaa343b5 100644
+--- a/studio/backend/tests/test_card_room_ahead.py
++++ b/studio/backend/tests/test_card_room_ahead.py
+@@ -48,7 +48,7 @@ def radeon(monkeypatch):
+     monkeypatch.setattr(cr, "_BLOCK_BYTES", BLOCK)
+     monkeypatch.setattr(torch, "empty", empty)
+     monkeypatch.setattr(fl, "_windows_rocm_igpu_ring", lambda device: True)
+-    monkeypatch.setattr(fl, "_host_room_for", lambda n: (True, ""))
++    monkeypatch.setattr(fl, "_host_room_for", lambda n, *_device: (True, ""))
+     monkeypatch.delenv(cr.ENV, raising = False)
+     emptied = []
+     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
+@@ -89,10 +89,12 @@ def test_a_small_model_a_full_pc_and_the_switch_take_nothing(tmp_path, radeon, m
+     assert cr.start([small], "cuda:0") is False
+     path = _file(tmp_path / "a.safetensors", {"w": ("I8", 4 * BLOCK)})
+     asked = []
+-    monkeypatch.setattr(fl, "_host_room_for", lambda n: (asked.append(n), (False, "full"))[1])
++    monkeypatch.setattr(
++        fl, "_host_room_for", lambda n, *_device: (asked.append(n), (False, "full"))[1]
++    )
+     assert cr.start([path], "cuda:0") is False
+     assert asked == [8 * BLOCK]
+-    monkeypatch.setattr(fl, "_host_room_for", lambda n: (True, ""))
++    monkeypatch.setattr(fl, "_host_room_for", lambda n, *_device: (True, ""))
+     monkeypatch.setenv(cr.ENV, "0")
+     assert cr.start([path], "cuda:0") is False
+     monkeypatch.delenv(cr.ENV)
+@@ -214,7 +216,7 @@ def test_the_upload_takes_over_the_room_and_drops_the_rest(radeon, monkeypatch):
+     monkeypatch.setattr(fl, "_UPLOAD_MIN_TOTAL_BYTES", 1)
+     order = []
+     monkeypatch.setattr(cr, "hand_over", lambda: (order.append("room"), 5)[1])
+-    monkeypatch.setattr(fl, "_host_room_for", lambda n: (order.append(n), (True, ""))[1])
++    monkeypatch.setattr(fl, "_host_room_for", lambda n, *_device: (order.append(n), (True, ""))[1])
+     monkeypatch.setattr(
+         fl,
+         "_ring_copy",
+@@ -234,7 +236,7 @@ def test_a_stock_copy_gives_back_what_it_did_not_use(radeon, monkeypatch):
+     import core.inference.host_pinning as hp
+ 
+     monkeypatch.setattr(hp, "host_pinning_allowed", lambda device = None: False)
+-    monkeypatch.setattr(fl, "_host_room_for", lambda n: (False, "full"))
++    monkeypatch.setattr(fl, "_host_room_for", lambda n, *_device: (False, "full"))
+     monkeypatch.setattr(cr, "hand_over", lambda: 5)
+     with fl.fast_upload([torch.nn.Linear(1024, 1024, bias = False)], "cuda") as staged:
+         assert staged == 0 and not radeon.emptied
+diff --git a/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py b/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py
+new file mode 100644
+index 00000000000..5f843689a21
+--- /dev/null
++++ b/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py
+@@ -0,0 +1,182 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Ryzen AI Max PC with 128 GB whose firmware gives 96 GB to the GPU: Windows shows 31.8 GB of RAM, about 19 of them
++free. Weights that go to the GPU take none of that RAM."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import utils.hardware as uh  # noqa: E402
++from core.inference import video_minimax_h3 as h3  # noqa: E402
++from utils.hardware import hardware as hw  # noqa: E402
++
++from .test_windows_rocm_igpu_cold_load import device, ring, _upload  # noqa: E402, F401 - fixtures
++
++GIB = 1 << 30
++
++
++@pytest.fixture
++def pc(device, ring, monkeypatch):  # noqa: F811 - the fixtures above
++    def make(
++        set_aside_gib,
++        used_gib = 0.2,
++        readable = True,
++    ):
++        device("win32", integrated = True)
++        monkeypatch.setattr(hw.platform, "system", lambda: "Windows")
++        monkeypatch.setattr(hw, "IS_ROCM", True)
++        monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda _p: True)
++        monkeypatch.setattr(hw, "_rocm_windows_hip_adapter_ids", lambda *_a: [(7, 0)])
++        record = {
++            7: {
++                "dedicated_memory_bytes": int(set_aside_gib * GIB),
++                "shared_memory_bytes": int(15.9 * GIB),  # half of the RAM that Windows shows
++            }
++        }
++        monkeypatch.setattr(hw, "_windows_amd_adapter_records_by_luid", lambda **_k: record)
++        used = int(used_gib * GIB) if readable else None
++        monkeypatch.setattr("utils.host_memory.system_total_mib", lambda: int(31.8 * 1024))
++        monkeypatch.setattr("utils.host_memory.system_available_mib", lambda: 19 * 1024)
++        monkeypatch.setattr("utils.host_memory.windows_commit_mib", lambda: (32 * 1024, 34 * 1024))
++        monkeypatch.setattr(hw, "_rocm_windows_adapter_memory_bytes", lambda _luid: used)
++        monkeypatch.setattr(
++            "core.inference.safetensors_pread.host_memory",
++            lambda: (int(19 * GIB), int(31.8 * GIB)),
++        )
++        return ring
++
++    return make
++
++
++def _weights(monkeypatch, gib):
++    from core.inference import safetensors_pread
++
++    real = safetensors_pread.pressure_decision
++    monkeypatch.setattr(safetensors_pread, "pressure_decision", lambda _n: real(int(gib * GIB)))
++    from core.inference import diffusion_fast_load as fl
++
++    room = fl._host_room_for
++    monkeypatch.setattr(fl, "_host_room_for", lambda _n, *a: room(int(gib * GIB), *a))
++    return torch.nn.Linear(8, 8)
++
++
++@pytest.mark.parametrize(
++    "set_aside, used, readable, fast",
++    [
++        (96, 0.2, True, True),
++        (96, 90, True, False),  # another program's model is there: what is left goes to the RAM
++        (0.5, 0.2, True, False),  # the usual setting: GPU memory is RAM
++        (96, 0.2, False, False),
++    ],
++)
++def test_weights_for_the_gpus_own_memory_upload_fast(
++    pc, monkeypatch, set_aside, used, readable, fast
++):
++    calls = pc(set_aside, used, readable)
++    _upload(_weights(monkeypatch, 13.3))
++    assert bool(calls) is fast
++
++
++@pytest.mark.parametrize("set_aside, early", [(96, True), (0.5, False)])
++def test_that_memory_is_taken_while_the_pipeline_is_built(pc, monkeypatch, set_aside, early):
++    from core.inference import card_room_ahead
++
++    pc(set_aside)
++    monkeypatch.setattr(card_room_ahead, "weight_bytes", lambda _paths: 13 * GIB)
++    monkeypatch.setattr(torch, "empty", lambda *_a, **_k: object())
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
++    try:
++        assert card_room_ahead.start([], "cuda") is early
++    finally:
++        card_room_ahead.hand_over()
++
++
++def test_the_refused_int8_video_model_names_the_gguf_that_runs_there(monkeypatch):
++    room = 20 * GIB
++    cards = [{"vram_total_gb": 107.9}]
++    monkeypatch.setattr(uh, "get_visible_gpu_utilization", lambda **_k: {"devices": cards})
++    assert h3.h3_gguf_host_advice(room, False) == " Load the GGUF artifact instead."
++    cards[0]["vram_total_gb"] = 16
++    assert "does not fit" in h3.h3_gguf_host_advice(room, False)
++
++
++def _renders(monkeypatch, policy):
++    """The limit in GiB that PyTorch has during a picture, None without one."""
++    from core.inference import diffusion_memory as dm
++    from core.inference import rocm_card_room
++
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: 19 * 1024)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a: 0)
++    monkeypatch.setattr(
++        torch.cuda, "get_per_process_memory_fraction", lambda *_a: 1000.0, raising = False
++    )
++    seen = []
++    monkeypatch.setattr(
++        torch.cuda, "set_per_process_memory_fraction", lambda f, *_a: seen.append(f)
++    )
++    with rocm_card_room.render_room(types.SimpleNamespace(offload_policy = policy, device = "cuda")):
++        pass
++    return seen[0] * torch.cuda.get_device_properties(0).total_memory / GIB if seen else None
++
++
++@pytest.mark.parametrize(
++    "set_aside, policy, limit_gib",
++    [
++        (96, "none", 95.8),  # more than the RAM: a picture stays inside the GPU's own memory
++        (96, "group", 95.8),
++        (16, "group", 26.0),  # less than the RAM: its own and 0.64 of the 15.9 that Windows shares
++        (0.5, "group", 10.5),
++        (16, "none", None),
++    ],
++)
++def test_a_picture_stays_inside_the_gpus_own_memory(pc, monkeypatch, set_aside, policy, limit_gib):
++    pc(set_aside)
++    hip = (int(107.7 * GIB), int(107.9 * GIB))
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: hip)
++    assert _renders(monkeypatch, policy) == (limit_gib and pytest.approx(limit_gib, abs = 0.05))
++
++
++@pytest.mark.parametrize(
++    "set_aside, used, readable, free_gib, total_gib",
++    [
++        (96, 0.2, True, 95.8, 96),
++        (96, 40, True, 56, 96),
++        (24, 0.2, True, 107.7, 107.9),  # not more than the RAM: HIP's own reading, as before
++        (0.5, 0.2, True, 107.7, 107.9),
++        (96, 0.2, False, 107.7, 107.9),
++    ],
++)
++def test_loads_and_clips_are_planned_inside_it(
++    pc, monkeypatch, set_aside, used, readable, free_gib, total_gib
++):
++    from core.inference import diffusion_memory as dm
++    from core.inference import rocm_card_room, video, video_vae_untiled
++
++    pc(set_aside, used, readable)
++    hip = (int(107.7 * GIB), int(107.9 * GIB))
++    monkeypatch.setattr(uh, "trusted_mem_get_info", lambda *_a, **_k: hip)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: hip)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a: 0)
++    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a: 0)
++    for name in ("user_budget_reserve_bytes", "_user_budget_reserve_mib"):
++        monkeypatch.setattr(dm, name, lambda *_a: 0)
++    monkeypatch.setattr(video, "_user_reserve_bytes", lambda *_a: 0)
++    target = types.SimpleNamespace(device = "cuda", backend = "rocm", ordinal = None)
++    memory = dm.snapshot_device_memory(target)
++    assert (memory.free_mib / 1024, memory.total_mib / 1024) == pytest.approx(
++        (free_gib, total_gib), abs = 0.05
++    )
++    card = torch.device("cuda:0")
++    for free in (
++        video._request_available_bytes(card, torch.cuda),
++        video._h3_signed_free_device_bytes("cuda"),
++        video_vae_untiled._free_bytes(card),
++        rocm_card_room.mem_get_info(card)[0],
++    ):
++        assert free / GIB == pytest.approx(free_gib, abs = 0.05)
+diff --git a/studio/backend/utils/hardware/__init__.py b/studio/backend/utils/hardware/__init__.py
+index 5112ec207bb..44c82acaeda 100644
+--- a/studio/backend/utils/hardware/__init__.py
++++ b/studio/backend/utils/hardware/__init__.py
+@@ -25,6 +25,8 @@ from .hardware import (
+     get_visible_gpu_utilization,
+     rocm_windows_apu_card_bytes,
+     rocm_windows_apu_free_bytes,
++    rocm_windows_apu_own_free_bytes,
++    rocm_windows_apu_own_memory,
+     rocm_windows_free_is_untrusted,
+     trusted_mem_get_info,
+     get_backend_visible_gpu_info,
+@@ -116,6 +118,8 @@ __all__ = [
+     "get_visible_gpu_utilization",
+     "rocm_windows_apu_card_bytes",
+     "rocm_windows_apu_free_bytes",
++    "rocm_windows_apu_own_free_bytes",
++    "rocm_windows_apu_own_memory",
+     "rocm_windows_free_is_untrusted",
+     "trusted_mem_get_info",
+     "get_backend_visible_gpu_info",
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index 4e78af071bc..f2e2240910e 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -4207,6 +4207,54 @@ def rocm_windows_apu_card_bytes(
+         return None
+ 
+ 
++def _rocm_windows_apu_own_bytes(
++    device: Any = None, more_than: int = 0
++) -> Optional[tuple[int, int]]:
++    """(free, size) of the memory that the firmware set aside for a shared-memory AMD GPU under Windows (96 of 128 GB on
++    many Ryzen AI Max PCs), apart from the RAM that Windows shows. What spilled into RAM counts as used, so free is
++    never too high. None on every other machine, when it is not larger than ``more_than`` (the counters are not asked
++    then) and when a reading is missing."""
++    if platform.system() != "Windows" or not IS_ROCM:
++        return None
++    try:
++        import torch
++
++        ordinal = None if device is None else torch.device(device).index
++        if ordinal is None:
++            ordinal = torch.cuda.current_device()
++        props = torch.cuda.get_device_properties(ordinal)
++        if not _rocm_props_are_positively_unified(props):
++            return None
++        identities = _rocm_windows_hip_adapter_ids([ordinal], [str(props.name)])
++        if not identities:
++            return None
++        luid = identities[0][0]
++        record = (_windows_amd_adapter_records_by_luid(distinguish_failure = True) or {}).get(luid)
++        size = int((record or {}).get("dedicated_memory_bytes") or 0)
++        used = _rocm_windows_adapter_memory_bytes(luid) if size > more_than else None
++        return None if used is None else (max(0, size - used), size)
++    except Exception as e:  # noqa: BLE001 - the RAM rule stands
++        logger.debug("Windows GPU memory set aside by the firmware unreadable: %s", e)
++        return None
++
++
++def rocm_windows_apu_own_free_bytes(device: Any = None) -> Optional[int]:
++    own = _rocm_windows_apu_own_bytes(device)
++    return None if own is None else own[0]
++
++
++def rocm_windows_apu_own_memory(device: Any = None) -> Optional[tuple[int, int]]:
++    """(free, size) in bytes to plan image and video models with, where that own memory is larger than the RAM: they
++    stay inside it. HIP's total adds a part of the RAM, which such a PC has little of, and past what Windows really
++    lends the GPU no allocation fails, the process loses the GPU. None elsewhere."""
++    if platform.system() != "Windows" or not IS_ROCM:
++        return None
++    from utils import host_memory
++
++    ram_mib = host_memory.system_total_mib()
++    return None if ram_mib is None else _rocm_windows_apu_own_bytes(device, int(ram_mib) * 1024**2)
++
++
+ def _rocm_windows_pdh_prune(live: set[int]) -> None:
+     # A driver restart moves every LUID.
+     with _rocm_win_pdh_lock:
