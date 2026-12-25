@@ -1,0 +1,282 @@
+diff --git a/studio/backend/core/inference/diffusion_code_digest.py b/studio/backend/core/inference/diffusion_code_digest.py
+new file mode 100644
+index 00000000000..ca48a1e37d8
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_code_digest.py
+@@ -0,0 +1,54 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Identity of a function's code that is the same in every process of one Python version, for keys kept on disk.
++
++Neither ``marshal.dumps(code)`` nor ``repr`` of its constants is: marshal marks each object that happens to have more
++than one reference at that moment, the repr of a nested code object holds its address, and a set of strings is ordered
++by the per-process string hash. File name and line numbers are left out: they change nothing the code does."""
++
++from __future__ import annotations
++
++import hashlib
++import types
++from typing import Any
++
++# What a compiled constant can be besides code, tuple, frozenset and slice: each has an exact, process-free repr.
++_PLAIN = (bool, int, float, complex, str, bytes, type(None), type(Ellipsis))
++
++
++def _constant(value: Any) -> tuple:
++    if isinstance(value, types.CodeType):
++        return ("code", _parts(value))
++    kind = type(value)
++    if kind is tuple:
++        return ("tuple", tuple(_constant(v) for v in value))
++    if kind is frozenset:
++        return ("frozenset", tuple(sorted(repr(_constant(v)) for v in value)))
++    if kind is slice:  # a constant since Python 3.14
++        return ("slice", tuple(_constant(v) for v in (value.start, value.stop, value.step)))
++    if kind in _PLAIN:
++        return (kind.__name__, repr(value))
++    raise TypeError(f"constant of type {kind.__name__} has no stable identity")
++
++
++def _parts(code: types.CodeType) -> tuple:
++    return (
++        code.co_name,
++        code.co_argcount,
++        code.co_posonlyargcount,
++        code.co_kwonlyargcount,
++        code.co_flags,
++        code.co_code,  # as compiled: the interpreter's own specialisations are not in it
++        getattr(code, "co_exceptiontable", b""),  # Python 3.11+
++        code.co_names,
++        code.co_varnames,
++        code.co_freevars,
++        code.co_cellvars,
++        tuple(_constant(c) for c in code.co_consts),
++    )
++
++
++def code_digest(code: types.CodeType) -> str:
++    """Hex digest of what ``code`` does. ``TypeError`` for a constant without a stable identity."""
++    return hashlib.sha256(repr(_parts(code)).encode("utf-8")).hexdigest()
+diff --git a/studio/backend/core/inference/diffusion_te_truncate_cache.py b/studio/backend/core/inference/diffusion_te_truncate_cache.py
+index 0c8dd455df5..63bfb34d938 100644
+--- a/studio/backend/core/inference/diffusion_te_truncate_cache.py
++++ b/studio/backend/core/inference/diffusion_te_truncate_cache.py
+@@ -13,9 +13,9 @@ UNSLOTH_DIFFUSION_TE_TRUNCATE_CACHE=0 turns it off."""
+ 
+ from __future__ import annotations
+ 
++import functools
+ import hashlib
+ import json
+-import marshal
+ import os
+ import sys
+ import threading
+@@ -32,6 +32,7 @@ _MAX_ENTRIES = 64
+ _SOURCES = (
+     "diffusion_te_truncate.py",
+     "diffusion_te_truncate_cache.py",
++    "diffusion_code_digest.py",
+     "diffusion_text_encoder_trim.py",
+     "diffusion_te_preload.py",
+ )
+@@ -82,8 +83,10 @@ class _Unkeyable(Exception):
+ 
+ 
+ def _code_digest(code: types.CodeType, h: Any) -> None:
+-    # marshal covers bytecode, constants (nested code included), names and the file / line table.
+-    h.update(marshal.dumps(code))
++    # Not marshal.dumps: its bytes follow the reference counts, so the next process got another key and probed again.
++    # A constant it cannot identify raises TypeError: no fingerprint at all (see fingerprint), never a guess.
++    from .diffusion_code_digest import code_digest
++    h.update(code_digest(code).encode())
+ 
+ 
+ def _callable_digest(
+@@ -104,6 +107,13 @@ def _callable_digest(
+     if isinstance(fn, types.MethodType):
+         _callable_digest(fn.__func__, h, depth + 1)
+         return
++    if isinstance(fn, functools.partial):  # transformers' GELUTanh, in the vision part of Qwen3-VL
++        bound = [list(fn.args), sorted(fn.keywords.items())]
++        if not _simple(bound):
++            raise _Unkeyable("partial over an object")
++        h.update(f"partial:{bound!r}".encode())
++        _callable_digest(fn.func, h, depth + 1)
++        return
+     if isinstance(fn, types.FunctionType):
+         h.update(f"{fn.__module__}.{fn.__qualname__}".encode())
+         _code_digest(fn.__code__, h)
+@@ -127,7 +137,13 @@ def _callable_digest(
+     if isinstance(
+         fn, (types.BuiltinFunctionType, types.MethodWrapperType, types.WrapperDescriptorType)
+     ):
+-        h.update(repr(fn).encode())
++        # Not repr: a bound builtin's holds the address of its object.
++        owner = getattr(fn, "__self__", None)
++        if not isinstance(owner, (type(None), types.ModuleType, type)):
++            raise _Unkeyable(f"builtin bound to a {type(owner).__name__}")
++        h.update(
++            f"{type(fn).__name__}:{getattr(fn, '__module__', None)}:{fn.__qualname__}".encode()
++        )
+         return
+     if isinstance(fn, type):
+         h.update(f"{fn.__module__}.{fn.__qualname__}".encode())
+diff --git a/studio/backend/tests/test_diffusion_code_digest.py b/studio/backend/tests/test_diffusion_code_digest.py
+new file mode 100644
+index 00000000000..23fe4ea131f
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_code_digest.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The digest of a function's code follows what the code does and nothing else."""
++
++from __future__ import annotations
++
++import pytest
++
++from core.inference.diffusion_code_digest import code_digest
++
++
++def _function(source: str, filename: str = "a.py"):
++    space: dict = {"__name__": "somewhere"}
++    exec(compile(source, filename, "exec"), space)  # noqa: S102 - fixed test sources
++    return space["f"].__code__
++
++
++_BASE = "def f(x, n = 1):\n    try:\n        return [x.a + 2 for _ in (1, 2)]\n    except KeyError:\n        return None\n"
++
++
++def test_the_place_of_the_code_is_not_part_of_its_digest():
++    assert code_digest(_function(_BASE)) == code_digest(_function("\n\n\n" + _BASE, "b.py"))
++
++
++@pytest.mark.parametrize(
++    "old, new",
++    [
++        ("x.a", "x.b"),
++        ("+ 2", "+ 3"),
++        ("+ 2", "+ 2.0"),
++        ("+ 2", "- 2"),
++        ("(1, 2)", "(1, True)"),
++        ("KeyError", "IndexError"),
++        ("return None", "return 0"),
++        ("def f(x, n", "def f(x, *, n"),
++        ("(x, n", "(x, m"),
++    ],
++)
++def test_any_other_code_is_another_digest(old, new):
++    assert old in _BASE
++    assert code_digest(_function(_BASE)) != code_digest(_function(_BASE.replace(old, new, 1)))
++
++
++def test_code_with_an_unknown_constant_is_never_cached():
++    code = _function(_BASE)
++    with pytest.raises(TypeError):
++        code_digest(code.replace(co_consts = (*code.co_consts, object())))
+diff --git a/studio/backend/tests/test_diffusion_te_truncate_cache.py b/studio/backend/tests/test_diffusion_te_truncate_cache.py
+index 2fb2a14515c..083f7f09922 100644
+--- a/studio/backend/tests/test_diffusion_te_truncate_cache.py
++++ b/studio/backend/tests/test_diffusion_te_truncate_cache.py
+@@ -6,7 +6,12 @@
+ from __future__ import annotations
+ 
+ import copy
++import functools
+ import json
++import os
++import subprocess
++import sys
++from pathlib import Path
+ 
+ import pytest
+ 
+@@ -223,3 +228,85 @@ def test_meta_weights_are_unkeyable():
+     with torch.device("meta"):
+         encoder = transformers.Qwen3ForCausalLM(_qwen3().config)
+     assert cache.fingerprint(_Pipe(encoder), encoder_attrs = ("text_encoder",)) is None
++
++
++# Two processes of one install: the same pipeline class, but the second one also holds on to pieces of its code (as an
++# import in another order, a debugger or a compiler does), and strings hash differently.
++_NEW_PROCESS = """
++import sys, types
++sys.path.insert(0, sys.argv[1])
++import torch
++from core.inference import diffusion_te_truncate_cache as cache
++
++class Encoder(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.weight = torch.nn.Parameter(torch.arange(8.0))
++    def forward(self, x, mode = "hidden"):
++        if mode in {"hidden", "pooled", "last", "first"}:
++            return [(lambda v: v * 1234.5)(x), "a constant of its own", 987654321]
++        raise ValueError(f"unknown mode {mode!r}")
++
++class Pipe:
++    def __init__(self):
++        self.text_encoder = Encoder()
++    def encode_prompt(self, prompt, scale = 2.5):
++        return self.text_encoder(torch.ones(1) * 77.125, "hidden"), ("not", "interned here", 123456789)
++
++held = []
++def hold(code):
++    held.extend((code.co_code, code.co_consts, code.co_names, code.co_varnames, code.co_linetable))
++    for const in code.co_consts:
++        held.append(const)
++        if isinstance(const, types.CodeType):
++            hold(const)
++if sys.argv[2] == "hold":
++    for fn in (Encoder.__init__, Encoder.forward, Pipe.__init__, Pipe.encode_prompt):
++        hold(fn.__code__)
++fp = cache.fingerprint(Pipe(), family = "f", encoder_attrs = ("text_encoder",))
++assert fp is not None
++print("KEY", cache._key(fp))
++"""
++
++
++def _key_in_a_new_process(how: str, seed: str) -> str:
++    env = {k: v for k, v in os.environ.items() if not k.startswith("UNSLOTH_DIFFUSION_TE")}
++    env.update(PYTHONHASHSEED = seed, CUDA_VISIBLE_DEVICES = "")
++    backend = str(Path(cache.__file__).resolve().parents[2])
++    done = subprocess.run(
++        [sys.executable, "-c", _NEW_PROCESS, backend, how],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 300,
++    )
++    assert done.returncode == 0, done.stderr[-2000:]
++    return done.stdout.split("KEY ")[1].strip()
++
++
++def test_a_second_process_gets_the_same_key_whatever_holds_its_code():
++    assert _key_in_a_new_process("plain", "1") == _key_in_a_new_process("hold", "2")
++
++
++def test_a_builtin_bound_to_an_object_is_never_keyed_by_its_address():
++    pipe = _Pipe(_qwen3())
++    pipe.lookup = {}.get
++    assert cache.fingerprint(pipe, encoder_attrs = ("text_encoder",)) is None
++
++
++def test_an_encoder_with_a_partial_activation_is_stored_too(probes):
++    """Qwen-Image-2.1's Qwen3-VL holds functools.partial(gelu, approximate = "tanh"): it was probed on every load."""
++    gelu = torch.nn.functional.gelu
++
++    def pipe(**bound):
++        encoder = _qwen3()
++        encoder.model.layers[0].mlp.act_fn.act = functools.partial(gelu, **bound)
++        return _Pipe(encoder)
++
++    tt.truncate_text_encoders(pipe(approximate = "tanh"), family = "f")
++    assert tt.truncate_text_encoders(pipe(approximate = "tanh"), family = "f").get("cached") is True
++    assert len(probes) == 1
++    tt.truncate_text_encoders(pipe(approximate = "none"), family = "f")
++    assert len(probes) == 2, "another bound argument reused a stale verdict"
++    odd = cache.fingerprint(pipe(approximate = object()), encoder_attrs = ("text_encoder",))
++    assert odd is None
