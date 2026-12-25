@@ -1,0 +1,1171 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 7c91d965ff..c26ec4590b 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -2827,6 +2827,49 @@ def _recall_top_k(budget_tokens: int) -> int:
+     return max(0, min(cap, fits))
+ 
+ 
++class _LastCount:
++    """A ``count_tokens`` that keeps its last answer: the whole prompt's, after a fit that dropped nothing."""
++
++    def __init__(self, count: Callable[[list[dict]], int]):
++        self._count = count
++        self.tokens = 0
++
++    def __call__(self, messages: list[dict]) -> int:
++        self.tokens = self._count(messages)
++        return self.tokens
++
++
++def _note_before_compaction(
++    thread_id: Optional[str],
++    messages: list[dict],
++    prompt_tokens: int,
++    *,
++    context_length: int,
++    max_tokens: Optional[int],
++    compaction_percent: Optional[int] = None,
++    turn_record: Optional[TurnRecord] = None,
++    cancel_check: Optional[Callable[[], bool]] = None,
++) -> None:
++    if not thread_id:
++        return
++    window, reply = local_fit_limits(context_length, max_tokens, compaction_percent)
++    line = prompt_budget(window, reply)
++    if prompt_tokens <= line - line // 4:
++        return
++    try:
++        from core.rag import conversation_archive
++
++        if not conversation_archive.can_archive(thread_id):
++            return
++        if turn_record is not None:
++            messages = turn_record.originals(messages)
++        conversation_archive.note_branch(
++            thread_id, [source_of(message) for message in messages], cancel_check, early = True
++        )
++    except Exception:  # noqa: BLE001 -- a cache warm-up must never cost a chat
++        logger.debug("early archive note failed", exc_info = True)
++
++
+ def _archive_and_recall(
+     conversation: list[dict],
+     before: list[dict],
+@@ -68827,6 +68870,7 @@ class LlamaCppBackend:
+             try:
+                 _before_fit = openai_messages
+ 
++                @_LastCount
+                 def _count_fitted(fitted):
+                     return self._count_prompt(
+                         fitted, None, _reasoning_kw, continue_final_message, cancel_event
+@@ -68872,6 +68916,16 @@ class LlamaCppBackend:
+                         context_policy, compaction_headroom_ratio, compaction_percent
+                     ),
+                 )
++                if truncation is None:
++                    _note_before_compaction(
++                        thread_id,
++                        _before_fit,
++                        _count_fitted.tokens,
++                        context_length = self._effective_context_length,
++                        max_tokens = payload["max_tokens"],
++                        compaction_percent = compaction_percent,
++                        cancel_check = lambda: bool(cancel_event and cancel_event.is_set()),
++                    )
+                 if truncation and _needs_archive(truncation):
+                     _recalled = _archive_and_recall(
+                         openai_messages,
+@@ -70830,15 +70884,16 @@ class LlamaCppBackend:
+                             "Compaction: the last part of a cut thought goes, its notes stay"
+                         )
+                         conversation = _short
++                    _count_round = _LastCount(
++                        lambda fitted: _fit_count_tokens(fitted, safe_tools, _reasoning_kw)
++                    )
+                     conversation, truncation = _fit_with_document(
+                         conversation,
+                         continue_final_message = continue_final_message and not _open_reply,
+                         on_compacting = _compaction_reporter(perf_callback),
+                         context_length = self._effective_context_length,
+                         max_tokens = _iteration_max_tokens,
+-                        count_tokens = lambda fitted: _fit_count_tokens(
+-                            fitted, safe_tools, _reasoning_kw
+-                        ),
++                        count_tokens = _count_round,
+                         estimate_message = self._estimate_countable_message,
+                         anchor_ids = _round_anchors,
+                         recalled_message_ids = _epoch_recall_ids,
+@@ -70991,6 +71046,17 @@ class LlamaCppBackend:
+                         ) - sum(self._estimate_countable_message(m) for m in conversation)
+                     if truncation and truncation.get("continuation_trimmed"):
+                         _full_reply = _before_fit[-1]
++                    if truncation is None:
++                        _note_before_compaction(
++                            thread_id,
++                            _before_fit,
++                            _count_round.tokens,
++                            context_length = self._effective_context_length,
++                            max_tokens = _iteration_max_tokens,
++                            compaction_percent = _fit_percent,
++                            turn_record = _turn_record,
++                            cancel_check = lambda: bool(cancel_event and cancel_event.is_set()),
++                        )
+                     if truncation and _needs_archive(truncation):
+                         _extend_live_branch(_before_fit)
+                         _projected = {
+@@ -74435,6 +74501,7 @@ class LlamaCppBackend:
+         _final_preflight_context_length = None
+         _final_preflight_succeeded = False
+ 
++        @_LastCount
+         def _count_final(fitted):
+             return self._count_prompt(
+                 fitted, _final_tools, _reasoning_kw, cancel_event = cancel_event
+@@ -74474,6 +74541,17 @@ class LlamaCppBackend:
+                     conversation, truncation = _fit_with_document(_before_final_fit, **final_fit)
+                 _sticky_boundary_applied = True
+                 _release_recalled(conversation, truncation)
++                if truncation is None:
++                    _note_before_compaction(
++                        thread_id,
++                        _before_final_fit,
++                        _count_final.tokens,
++                        context_length = self._effective_context_length,
++                        max_tokens = _final_max_tokens,
++                        compaction_percent = compaction_percent,
++                        turn_record = _turn_record,
++                        cancel_check = lambda: bool(cancel_event and cancel_event.is_set()),
++                    )
+                 if truncation:
+                     _recalled = _archive_and_recall(
+                         conversation,
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index aee628e67c..4c2f8bec83 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -33,12 +33,18 @@ logger = logging.getLogger(__name__)
+ 
+ _ARCHIVE_EMBED_BATCH = 64
+ _ARCHIVE_EMBED_MAX_CHUNKS_DEFAULT = 256
+-# Background embedding waits for idle inference; small batches bound a new generation's wait.
+-_PREWARM_BATCH = 16
++# Background embedding waits for idle inference. A new generation waits for the batch in flight, so a
++# batch takes the chunks the embedder does in about this long: one at first, never more than the cap.
++_PREWARM_BATCH = 4
++_PREWARM_BATCH_S = 0.2
++# Before a chat's first compaction, an embedder this slow for a chunk, twice in a row, is left alone.
++_EARLY_MAX_CHUNK_S = 0.3
+ _PREWARM_MAX_CHUNKS = 2048
+ _VECTOR_CACHE_MAX = 8192
+ _NOTED_MAX = 8
+ _PAUSE_JOIN_S = 10.0
++# An early note waits this long into a gap: a quick tool call is not an idle gap.
++_EARLY_SETTLE_S = 2.0
+ # How long this module leaves the embedder alone after a timeout, doubling until a batch succeeds.
+ _REST_S = 15 * 60.0
+ _REST_MAX_S = 4 * 3600.0
+@@ -550,6 +556,8 @@ _inference_depth = 0
+ _noted_branches: dict = {}
+ _prewarm_worker: Optional[threading.Thread] = None
+ _prewarm_stop = threading.Event()
++_early_loading = threading.Event()
++_gap_missed = False
+ _rest_s = 0.0
+ _rest_until = 0.0
+ _rested_embedder: Optional[tuple] = None
+@@ -588,8 +596,9 @@ def note_branch(
+     thread_id: Optional[str],
+     messages: list[dict],
+     cancel_check: Optional[Callable[[], bool]] = None,
++    early: bool = False,
+ ) -> None:
+-    """Remember a thread's latest transcript for the next idle gap; replaces the previous snapshot."""
++    """Remember a thread's transcript for the next idle gap. ``early``: nothing evicted yet, so the gap must last a moment and the embedder must be cheap to load."""
+     if not thread_id or not messages or not enabled():
+         return
+     from utils.account_context import current_account
+@@ -602,6 +611,9 @@ def note_branch(
+             if job[3] is not None and job[3]():
+                 _noted_branches.pop(key, None)
+         key = (account.account_id, thread_id)
++        if early and key in _noted_branches and not _noted_branches[key][4]:
++            # The turns a compaction evicted are wanted first.
++            return
+         _noted_branches.pop(key, None)
+         while len(_noted_branches) >= _NOTED_MAX:
+             _noted_branches.pop(next(iter(_noted_branches), None), None)
+@@ -610,6 +622,7 @@ def note_branch(
+             thread_id,
+             list(messages),
+             cancel_check,
++            early,
+         )
+ 
+ 
+@@ -664,28 +677,46 @@ def _pause_prewarm() -> None:
+     """Stops gap worker; bounded wait for its batch so wedged embedder cannot hold generation."""
+     _prewarm_stop.set()
+     worker = _prewarm_worker
+-    if worker is not None and worker is not threading.current_thread():
+-        worker.join(_PAUSE_JOIN_S)
++    if worker is not None and worker.is_alive() and worker is not threading.current_thread():
++        deadline = time.monotonic() + _PAUSE_JOIN_S
++        while worker.is_alive() and time.monotonic() < deadline:
++            if _early_loading.is_set():
++                return
++            worker.join(0.05)
+         if worker.is_alive():
+             logger.warning("conversation_archive.prewarm_pause_timed_out after=%ss", _PAUSE_JOIN_S)
+ 
+ 
+ def _start_prewarm() -> None:
+-    global _prewarm_worker
++    global _prewarm_worker, _gap_missed
+     with _gap:
+-        if _inference_depth or not _noted_branches:
++        if _inference_depth:
+             return
+-        if _prewarm_worker is not None and _prewarm_worker.is_alive():
++        if _prewarm_worker not in (None, threading.current_thread()) and _prewarm_worker.is_alive():
++            # A stopped worker may still be loading the embedder: it starts this gap's worker as it ends.
++            _gap_missed = _prewarm_stop.is_set()
++            return
++        _gap_missed = False
++        if not _noted_branches:
+             return
+         jobs = list(_noted_branches.values())
+         _noted_branches.clear()
+         _prewarm_stop.clear()
+         _prewarm_worker = threading.Thread(
+-            target = _prewarm_jobs, args = (jobs,), daemon = True, name = "archive-prewarm"
++            target = _run_prewarm, args = (jobs,), daemon = True, name = "archive-prewarm"
+         )
+         _prewarm_worker.start()
+ 
+ 
++def _run_prewarm(jobs: list) -> None:
++    try:
++        _prewarm_jobs(jobs)
++    finally:
++        with _gap:
++            if _gap_missed:
++                _start_prewarm()
++
++
+ def _other_work_busy() -> bool:
+     """Image / video generation or a training run holds the accelerator. Read only from modules already
+     imported (never constructs a service), and an unreadable probe counts as busy."""
+@@ -728,7 +759,9 @@ def _requeue(jobs: list) -> None:
+ 
+ def _prewarm_jobs(jobs: list) -> None:
+     from utils.account_context import run_as
+-    for index, (account, thread_id, messages, cancel_check) in enumerate(jobs):
++    for index, (account, thread_id, messages, cancel_check, early) in enumerate(jobs):
++        if early:
++            _prewarm_stop.wait(_EARLY_SETTLE_S)
+         if _gap_closed():
+             _requeue(jobs[index:])
+             return
+@@ -736,8 +769,9 @@ def _prewarm_jobs(jobs: list) -> None:
+         stopped = cancel_check or (lambda: False)
+         if stopped():
+             continue
++        warm = functools.partial(_prewarm_thread, early = True) if early else _prewarm_thread
+         try:
+-            run_as(account, _prewarm_thread, thread_id, messages, stopped)
++            run_as(account, warm, thread_id, messages, stopped)
+         except Exception:  # noqa: BLE001 -- a cache warm-up is never worth a log storm
+             logger.debug(
+                 "conversation_archive.prewarm_failed thread_id=%s", thread_id, exc_info = True
+@@ -752,21 +786,36 @@ def _prewarm_thread(
+     thread_id: str,
+     messages: list[dict],
+     stopped: Callable[[], bool] = lambda: False,
++    early: bool = False,
+ ) -> None:
+     if _resting() or not can_archive(thread_id):
+         return
+     model = config.effective_embedding_model()
+     try:
+-        _prewarm_turns(thread_id, messages, stopped, model)
++        if early:
++            _early_loading.set()
++            try:
++                if not embeddings.warm_if_cheap(model, lambda: _gap_closed() or stopped()):
++                    return
++            finally:
++                _early_loading.clear()
++        _prewarm_turns(thread_id, messages, stopped, model, early)
+     except embeddings.EmbedderTimeoutError as exc:
+         _rest_embedder(exc, model)
+ 
+ 
+ def _prewarm_turns(
+-    thread_id: str, messages: list[dict], stopped: Callable[[], bool], model: str
++    thread_id: str,
++    messages: list[dict],
++    stopped: Callable[[], bool],
++    model: str,
++    early: bool = False,
+ ) -> None:
+     from core.inference.context_window import group_turns
+ 
++    def wanted() -> bool:
++        return not (_gap_closed() or stopped()) and can_archive(thread_id)
++
+     if not _embedder_free():
+         return
+     identity = embeddings.embedding_identity(model)
+@@ -775,7 +824,20 @@ def _prewarm_turns(
+     chunk_limit = embeddings.chunk_tokens(model)
+     conn = rag_db.get_connection()
+     try:
+-        budget, todo, done = _PREWARM_MAX_CHUNKS, [], 0
++        budget, todo, done, size, slow = _PREWARM_MAX_CHUNKS, [], 0, 1, 0
++
++        def embed(least: int) -> None:
++            nonlocal todo, done, size, slow
++            while len(todo) >= least and wanted() and _embedder_free():
++                batch, todo = todo[:size], todo[size:]
++                began = time.monotonic()
++                done += _prewarm_batch(model, identity, batch)
++                each = max(time.monotonic() - began, 1e-3) / len(batch)
++                slow = slow + 1 if each > _EARLY_MAX_CHUNK_S else 0
++                if early and slow == 2:
++                    raise _GapClosed
++                size = min(_PREWARM_BATCH, max(1, int(_PREWARM_BATCH_S / each)))
++
+         for group in group_turns(messages):
+             if _gap_closed() or stopped() or budget <= 0:
+                 break
+@@ -790,12 +852,8 @@ def _prewarm_turns(
+             misses = [t for t, v in zip(texts, _cached_vectors(identity, texts)) if v is None]
+             todo += misses[:budget]
+             budget -= len(misses)
+-            while len(todo) >= _PREWARM_BATCH and not (_gap_closed() or stopped()):
+-                done += _prewarm_batch(model, identity, todo[:_PREWARM_BATCH])
+-                todo = todo[_PREWARM_BATCH:]
+-        while todo and not (_gap_closed() or stopped()):
+-            done += _prewarm_batch(model, identity, todo[:_PREWARM_BATCH])
+-            todo = todo[_PREWARM_BATCH:]
++            embed(_PREWARM_BATCH)
++        embed(1)
+     except _GapClosed:
+         pass
+     finally:
+@@ -844,8 +902,6 @@ def _embedder_free() -> bool:
+ 
+ 
+ def _prewarm_batch(model: str, identity: str, texts: list[str]) -> int:
+-    if not _embedder_free():
+-        return 0
+     vectors, got = embeddings.encode_with_identity(texts, model_name = model, normalize = True)
+     if got != identity:
+         # The embedder changed under us; the next request's archive re-embeds in the new space.
+diff --git a/studio/backend/core/rag/embed_llama_server.py b/studio/backend/core/rag/embed_llama_server.py
+index 41ea1e9e44..e58fc43457 100644
+--- a/studio/backend/core/rag/embed_llama_server.py
++++ b/studio/backend/core/rag/embed_llama_server.py
+@@ -480,16 +480,21 @@ class LlamaServerBackend:
+             files = [p for p in files if p != pick]
+         return None
+ 
++    @staticmethod
++    def cached_model_path(model: str) -> str | None:
++        desired = config.effective_gguf_repo_for_embedding_model(model)
++        path = LlamaServerBackend._resolve_local_gguf(model)
++        path = path or LlamaServerBackend._planned_family_path(model, desired)
++        return path or LlamaServerBackend._resolve_cached_gguf(desired)
++
+     @staticmethod
+     def cached_pooling(model: str) -> str | None:
+         """Pooling of the cached GGUF, found offline; None until the file is known. Lookup follows
+         the loader's local, planned, variant order so identity never reads another family."""
+         try:
+-            desired = config.effective_gguf_repo_for_embedding_model(model)
+-            path = LlamaServerBackend._resolve_local_gguf(model)
+-            path = path or LlamaServerBackend._planned_family_path(model, desired)
+-            path = path or LlamaServerBackend._resolve_cached_gguf(desired)
++            path = LlamaServerBackend.cached_model_path(model)
+             if path is None:
++                desired = config.effective_gguf_repo_for_embedding_model(model)
+                 try:
+                     from utils.embedding_model_settings import get_stored_download_pending
+                     download_pending = get_stored_download_pending(model)
+diff --git a/studio/backend/core/rag/embeddings.py b/studio/backend/core/rag/embeddings.py
+index a1aad1b2df..4b02a0e4fe 100644
+--- a/studio/backend/core/rag/embeddings.py
++++ b/studio/backend/core/rag/embeddings.py
+@@ -19,9 +19,16 @@ from concurrent.futures import Future
+ from contextlib import contextmanager
+ from contextvars import ContextVar, copy_context
+ from functools import lru_cache, wraps
++from importlib import import_module
++from importlib.util import find_spec
++from pathlib import Path
+ from typing import Any, Callable
+ 
+-from utils.cpu_threads import fit_threads_to_affinity, runtime_capped_openblas_loaded
++from utils.cpu_threads import (
++    fit_threads_to_affinity,
++    fit_torch_to_physical_cores,
++    runtime_capped_openblas_loaded,
++)
+ from utils.hardware.hardware import DeviceType, get_device
+ from utils.process_lifetime import forks_wait, let_waiting_forks_in
+ from utils.transformers_dtype import dtype_kwargs
+@@ -753,6 +760,7 @@ def _load(name: str):
+                         _model = SentenceTransformer(load_target, **st_kwargs)
+                 finally:
+                     _emit_load_reports(report)
++            fit_torch_to_physical_cores()
+             _route_linears_through_onednn(_model)
+             _let_forks_wait(_model)
+             _name = name
+@@ -1639,11 +1647,114 @@ def encode_media_with_identity(images: list[bytes], *, model_name: str | None =
+     return vectors, _identity(True, name, backend, backend.served_embedding_identity())
+ 
+ 
++_CHEAP_LOAD_FREE_MIB = 4096
++
++
++def _cheap_to_load(name: str, in_process: bool) -> bool:
++    from utils import host_memory
++
++    device = config.embed_device_preference()
++    if not in_process:
++        from utils.hardware import is_apple_silicon
++        from utils.models.model_config import colocated_split_shards
++
++        from .embed_llama_server import LlamaServerBackend
++
++        weights = LlamaServerBackend.cached_model_path(name)
++        if weights is None:
++            return False
++        # Apple's GPU shares the RAM checked below.
++        if device != "cpu" and not is_apple_silicon():
++            if device == "gpu" or LlamaServerBackend._gpu_available():
++                return False
++        files, complete = colocated_split_shards(Path(weights))
++        if not complete:
++            return False
++    else:
++        if device == "gpu":
++            return False
++        from utils.paths import is_local_path
++        from utils.utils import cached_st_source, is_st_weight_name
++
++        source = (name, name) if is_local_path(name) else cached_st_source(name)
++        if source is None:
++            return False
++        folder = Path(source[1]).expanduser()
++        files = [path for path in folder.rglob("*") if is_st_weight_name(path.name)]
++        if not files:
++            return False
++    # Twice the files: a half-precision checkpoint is widened to float32 on CPU.
++    needed = _CHEAP_LOAD_FREE_MIB + 2 * (sum(path.stat().st_size for path in files) >> 20)
++    readings = [host_memory.system_available_mib(), host_memory.usable_host_ram_mib()]
++    if sys.platform == "win32":
++        # Windows refuses an allocation past the commit limit, whatever RAM is free.
++        commit = host_memory.windows_commit_mib()
++        readings.append(commit[0] if commit else None)
++    return all(free is not None and free >= needed for free in readings)
++
++
++def _import_st_in_background(cancelled: Callable[[], bool]) -> bool:
++    """Imports sentence-transformers in the media window, so media loads wait only for the step in flight. A lost import race ends here instead of pinning the llama-server fallback."""
++    from utils import torch_warmup
++
++    torch_warmup.join_background_warm()
++    if not torch_warmup.gate_torch_stack_import("embedder warm-up", logger):
++        return False
++    with torch_warmup.background_media_import() as window_open:
++        if not window_open and "sentence_transformers" not in sys.modules:
++            return False
++        try:
++            _install_torchao_stub_once()
++            if cancelled():
++                return False
++            import_module("transformers.modeling_utils")
++            if cancelled():
++                return False
++            import_module("sentence_transformers")
++        except Exception as exc:  # noqa: BLE001 - the embedder's own load reports it
++            logger.debug("sentence-transformers warm-up import failed: %r", exc)
++            return False
++    return not cancelled()
++
++
+ def warm(model_name: str | None = None) -> None:
+     """Eagerly load the embedder so the first real request isn't slow."""
+     _get_backend(model_name).warm(model_name = model_name)
+ 
+ 
++def warm_if_cheap(
++    model_name: str | None = None, cancelled: Callable[[], bool] = lambda: False
++) -> bool:
++    """Never a remote embedder: it is billed and is sent the text."""
++    name = model_name or config.effective_embedding_model()
++    if config.is_connection_model(name):
++        return False
++    if backend_is_loaded(name):
++        return True
++    try:
++        # Looked up, not imported: the import alone takes seconds.
++        in_process = (
++            not _identity_backend_is_llama(name) and find_spec("sentence_transformers") is not None
++        )
++        if not _cheap_to_load(name, in_process):
++            return False
++        if in_process and not _import_st_in_background(cancelled):
++            return False
++        if cancelled():
++            return False
++        if in_process:
++            # Not `warm`: on a failure it falls back to llama-server, which may download or take VRAM.
++            _st_encode(["x"], model_name = name)
++        else:
++            warm(name)
++    except EmbedderTimeoutError:
++        raise
++    except Exception:  # noqa: BLE001 - unknown is not cheap
++        logger.debug("early embedder load failed for %s", name, exc_info = True)
++        return False
++    return True
++
++
+ def encode(
+     texts: list[str],
+     *,
+diff --git a/studio/backend/tests/test_archive_before_first_compaction.py b/studio/backend/tests/test_archive_before_first_compaction.py
+new file mode 100644
+index 0000000000..fe827dbadf
+--- /dev/null
++++ b/studio/backend/tests/test_archive_before_first_compaction.py
+@@ -0,0 +1,550 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import sys
++import threading
++import time
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_conversation_archive import _save_thread, _turn  # noqa: E402
++from test_length_truncated_reasoning_continuation import (  # noqa: E402
++    _WEB_SEARCH_TOOL,
++    _done,
++    _finish,
++    _make_backend,
++    _sse,
++)
++
++from core.rag import conversation_archive as archive  # noqa: E402
++from core.rag import embeddings, store  # noqa: E402
++
++WINDOW = 4096
++LINE = WINDOW * 3 // 4
++
++
++def _words(messages) -> int:
++    return sum(len(str(m.get("content") or "").split()) for m in messages)
++
++
++@pytest.fixture
++def conn(rag_home, rag_conn, stub_embeddings, monkeypatch):
++    monkeypatch.setattr(archive, "_EARLY_SETTLE_S", 0.0, raising = False)
++    monkeypatch.setattr(embeddings, "warm_if_cheap", lambda *_args: True, raising = False)
++    archive._noted_branches.clear()
++    archive._vector_cache.clear()
++    yield rag_conn
++    archive._noted_branches.clear()
++    _end_gap()
++    archive._vector_cache.clear()
++
++
++@pytest.fixture
++def encoded(monkeypatch):
++    seen: list[tuple[str, str]] = []
++    real = embeddings.encode_with_identity
++
++    def encode(texts, **kwargs):
++        seen.extend((threading.current_thread().name, text) for text in texts)
++        return real(texts, **kwargs)
++
++    monkeypatch.setattr(embeddings, "encode_with_identity", encode)
++    return seen
++
++
++def _end_gap():
++    worker = archive._prewarm_worker
++    if worker is not None:
++        worker.join(20)
++        assert not worker.is_alive()
++
++
++def _chat(words: int) -> list[dict]:
++    turns = []
++    for index in range(words // 200):
++        answer = " ".join(f"fact{index}x{n}" for n in range(190))
++        turns += _turn(f"question {index} about part {index} of the plan", answer)
++    return turns
++
++
++def _ask(
++    monkeypatch,
++    thread_id,
++    messages,
++    tools = False,
++    posted = None,
++    **kwargs,
++):
++    stream = [_sse({"content": "Noted."}), _finish("stop"), _done()]
++    backend = _make_backend(monkeypatch, [stream], [])
++    backend._effective_context_length = WINDOW
++    monkeypatch.setattr(
++        backend, "_count_prompt", lambda messages, *_args, **_kwargs: _words(messages)
++    )
++    inner = backend._stream_with_retry
++
++    def stream_with_retry(*args, **kw):
++        if posted is not None:
++            posted()
++        return inner(*args, **kw)
++
++    monkeypatch.setattr(backend, "_stream_with_retry", stream_with_retry)
++    kwargs = {"context_overflow": "truncate_oldest", "thread_id": thread_id, **kwargs}
++    if tools:
++        run = backend.generate_chat_completion_with_tools(
++            messages = messages, tools = [_WEB_SEARCH_TOOL], max_tool_iterations = 3, **kwargs
++        )
++    else:
++        run = backend.generate_chat_completion(messages = messages, **kwargs)
++    events = list(run)
++    return [e for e in events if isinstance(e, dict) and e.get("type") == "context_truncated"]
++
++
++def _next_question(turns, text = "And what comes after all of that?"):
++    return [*turns, {"role": "user", "content": text}]
++
++
++def _rows(conn, thread_id):
++    scope = store.conversation_archive_scope(thread_id)
++    documents = conn.execute(
++        "SELECT sha256, archive_ordinal, archive_messages, embedding_model FROM documents"
++        " WHERE scope = ? ORDER BY archive_ordinal, sha256",
++        (scope,),
++    ).fetchall()
++    chunks = conn.execute(
++        "SELECT chunk_index, text FROM chunks WHERE document_id IN"
++        " (SELECT id FROM documents WHERE scope = ?) ORDER BY text, chunk_index",
++        (scope,),
++    ).fetchall()
++    return [tuple(row) for row in documents], [tuple(row) for row in chunks]
++
++
++@pytest.mark.parametrize("tools", [False, True])
++def test_the_first_compaction_embeds_almost_nothing_after_an_idle_gap(
++    conn, encoded, monkeypatch, tools
++):
++    thread_id = f"near-{tools}"
++    turns = _chat(LINE)
++    near = turns[: -2 * 3]
++    _save_thread(thread_id, turns)
++    assert LINE * 3 // 4 < _words(_next_question(near)) < LINE
++
++    assert _ask(monkeypatch, thread_id, _next_question(near), tools) == []
++    _end_gap()
++    assert encoded and {name for name, _ in encoded} == {"archive-prewarm"}
++    encoded.clear()
++
++    before_post: list = []
++    cut = _ask(
++        monkeypatch,
++        thread_id,
++        _next_question(turns + _chat(400)),
++        tools,
++        posted = lambda: before_post.extend(encoded),
++    )
++    assert cut and cut[0]["archived_messages"] > 0
++    ahead = {f"fact{index}x0" for index in range(len(near) // 2)}
++    late = [text for _, text in before_post if any(word in text.split() for word in ahead)]
++    assert late == []
++
++
++def test_a_warmed_first_compaction_archives_and_recalls_the_same(conn, encoded, monkeypatch):
++    turns = _chat(LINE)
++    question = _next_question(turns + _chat(400), "What was fact3x7 about?")
++    for thread_id, warmed in (("cold", False), ("warm", True)):
++        _save_thread(thread_id, turns)
++        archive._vector_cache.clear()
++        if warmed:
++            assert _ask(monkeypatch, thread_id, _next_question(turns[:-6])) == []
++            _end_gap()
++        encoded.clear()
++        _ask(monkeypatch, thread_id, question)
++        assert any(name != "archive-prewarm" for name, _ in encoded)
++        _end_gap()
++    assert _rows(conn, "cold") == _rows(conn, "warm")
++    assert _rows(conn, "cold")[0]
++    cold, warm = (
++        archive.recall(thread_id, "fact3x7", branch_messages = question)
++        for thread_id in ("cold", "warm")
++    )
++    assert cold[0] and cold[0] == warm[0]
++
++
++@pytest.mark.parametrize("tools", [False, True])
++@pytest.mark.parametrize("case", ["far", "unsaved", "no thread", "no compaction"])
++def test_other_chats_never_touch_the_embedder(conn, monkeypatch, tools, case):
++    touched = []
++    for name in (
++        "encode_with_identity",
++        "encode",
++        "token_counter",
++        "chunk_tokens",
++        "warm",
++        "warm_if_cheap",
++    ):
++        monkeypatch.setattr(
++            embeddings, name, lambda *_a, _n = name, **_k: touched.append(_n), raising = False
++        )
++    turns = _chat(LINE // 2 if case == "far" else LINE - 600)
++    if case != "unsaved":
++        _save_thread("other", turns)
++    kwargs = {"context_overflow": None} if case == "no compaction" else {}
++    thread_id = None if case == "no thread" else "other"
++    assert _ask(monkeypatch, thread_id, _next_question(turns), tools, **kwargs) == []
++    assert not archive._noted_branches
++    _end_gap()
++    assert touched == []
++
++
++def test_the_note_follows_the_users_own_compaction_point(conn, monkeypatch):
++    turns = _chat(LINE // 2)
++    _save_thread("percent", turns)
++    noted = []
++    monkeypatch.setattr(archive, "note_branch", lambda *args, **_k: noted.append(args[0]))
++    assert _ask(monkeypatch, "percent", _next_question(turns)) == []
++    assert noted == []
++    assert _ask(monkeypatch, "percent", _next_question(turns), compaction_percent = 45) == []
++    assert noted == ["percent"]
++
++
++def test_a_quick_tool_call_is_not_an_idle_gap(conn, encoded, monkeypatch):
++    monkeypatch.setattr(archive, "_EARLY_SETTLE_S", 5.0)
++    turns = _chat(LINE - 600)
++    _save_thread("loop", turns)
++    archive.note_branch("loop", turns, early = True)
++    with archive.inference_running():
++        pass
++    started = time.monotonic()
++    with archive.inference_running():
++        assert time.monotonic() - started < 2.0
++        assert encoded == []
++        assert [key[1] for key in archive._noted_branches] == ["loop"]
++        archive._noted_branches.clear()
++
++
++def test_nobody_waits_for_the_embedder_to_load(conn, encoded, monkeypatch):
++    loading, loaded = threading.Event(), threading.Event()
++
++    def slow_load(*_args):
++        loading.set()
++        return loaded.wait(20)
++
++    monkeypatch.setattr(embeddings, "warm_if_cheap", slow_load)
++    turns = _chat(LINE - 600)
++    _save_thread("loads", turns)
++    archive.note_branch("loads", turns, early = True)
++    archive._start_prewarm()
++    assert loading.wait(20)
++    started = time.monotonic()
++    with archive.inference_running():
++        waited = time.monotonic() - started
++        loaded.set()
++        _end_gap()
++        assert encoded == []
++        archive._noted_branches.clear()
++    assert waited < 5.0
++
++
++def test_a_gap_that_opens_while_the_stopped_worker_still_loads_is_used(conn, encoded, monkeypatch):
++    loading, loaded = threading.Event(), threading.Event()
++
++    def slow_load(*_args):
++        loading.set()
++        return loaded.wait(20)
++
++    monkeypatch.setattr(embeddings, "warm_if_cheap", slow_load)
++    turns = _chat(LINE - 600)
++    _save_thread("quick", turns)
++    archive.note_branch("quick", turns, early = True)
++    archive._start_prewarm()
++    assert loading.wait(20)
++    first = archive._prewarm_worker
++    with archive.inference_running():
++        pass
++    assert archive._prewarm_worker is first
++    loaded.set()
++    first.join(20)
++    _end_gap()
++    assert archive._prewarm_worker is not first
++    assert encoded and not archive._noted_branches
++
++
++@pytest.mark.parametrize("when", ["settle", "load", "batch"])
++def test_a_chat_deleted_before_its_batch_is_not_embedded(conn, encoded, monkeypatch, when):
++    from storage import studio_db
++
++    turns = _chat(LINE - 600)
++    _save_thread("deleted", turns)
++
++    def delete(*_args):
++        studio_db.delete_chat_threads(["deleted"])
++        return True
++
++    if when == "settle":
++        archive.note_branch("deleted", turns, early = True)
++        delete()
++    elif when == "load":
++        monkeypatch.setattr(embeddings, "warm_if_cheap", delete)
++    else:
++        encode = embeddings.encode_with_identity
++        monkeypatch.setattr(
++            embeddings, "encode_with_identity", lambda *a, **k: (encode(*a, **k), delete())[0]
++        )
++    archive.note_branch("deleted", turns, early = True)
++    archive._start_prewarm()
++    _end_gap()
++    assert len(encoded) == (1 if when == "batch" else 0)
++    assert not archive._noted_branches
++    assert _rows(conn, "deleted") == ([], [])
++
++
++@pytest.mark.parametrize(
++    "seconds, early, most",
++    [(0.001, True, 4), (0.06, True, 3), (0.15, True, 1), (0.5, False, 1), (0.5, True, 0)],
++)
++def test_a_batch_takes_what_the_embedder_does_in_time(conn, monkeypatch, seconds, early, most):
++    """A new message waits for the batch in flight. Too slow for that: as without the early start."""
++    spent, batches = [0.0], []
++    clock = SimpleNamespace(monotonic = lambda: time.monotonic() + spent[0], sleep = time.sleep)
++    real = embeddings.encode_with_identity
++
++    def encode(texts, **kwargs):
++        batches.append(len(texts))
++        spent[0] += seconds * len(texts)
++        return real(texts, **kwargs)
++
++    monkeypatch.setattr(embeddings, "encode_with_identity", encode)
++    monkeypatch.setattr(archive, "time", clock)
++    turns = _chat(LINE - 600)
++    _save_thread("sized", turns)
++    archive.note_branch("sized", turns, early = early)
++    archive._start_prewarm()
++    _end_gap()
++    assert batches[0] == 1 and max(batches) == max(most, 1)
++    assert sum(batches) == (len(turns) // 2 if most else 2)
++
++
++def test_the_chat_belongs_to_the_account_that_noted_it(conn, monkeypatch):
++    """The worker's thread has no account of its own, and another one may be signed in by then."""
++    from utils.account_context import AccountContext, current_account, run_as
++
++    asked = []
++    monkeypatch.setattr(archive, "can_archive", lambda _thread: asked.append(current_account()))
++    other = AccountContext(account_id = "other", username = "other")
++    run_as(other, archive.note_branch, "shared-id", _chat(400), early = True)
++    archive._start_prewarm()
++    _end_gap()
++    assert asked == [other]
++
++
++def test_an_embedder_that_costs_the_user_something_waits_for_the_compaction(
++    conn, encoded, monkeypatch
++):
++    monkeypatch.setattr(embeddings, "warm_if_cheap", lambda *_args: False)
++    turns = _chat(LINE - 600)
++    _save_thread("costly", turns)
++    archive.note_branch("costly", turns, early = True)
++    archive._start_prewarm()
++    _end_gap()
++    assert encoded == [] and not archive._noted_branches
++    archive.note_branch("costly", turns)
++    archive._start_prewarm()
++    _end_gap()
++    assert encoded
++
++
++def test_an_early_note_does_not_replace_the_note_of_a_compaction(conn):
++    turns = _chat(LINE - 600)
++    archive.note_branch("both", turns)
++    archive.note_branch("both", turns[-2:], early = True)
++    assert [len(job[2]) for job in archive._noted_branches.values()] == [len(turns)]
++    archive.note_branch("both", turns[-4:])
++    assert [len(job[2]) for job in archive._noted_branches.values()] == [4]
++
++
++@pytest.fixture
++def cold_embedder(tmp_path, monkeypatch):
++    from core.rag import config
++    from utils import host_memory
++
++    folder = tmp_path / "embedder"
++    folder.mkdir()
++    (folder / "model.safetensors").write_bytes(b"x")
++    loads = []
++    monkeypatch.setattr(config, "effective_embedding_model", lambda: str(folder))
++    monkeypatch.setattr(config, "embed_device_preference", lambda: "auto")
++    monkeypatch.setattr(host_memory, "usable_host_ram_mib", lambda: 8192)
++    monkeypatch.setattr(host_memory, "system_available_mib", lambda: 8192)
++    monkeypatch.setattr(host_memory, "windows_commit_mib", lambda: (8192, 16384))
++    monkeypatch.setattr(embeddings, "backend_is_loaded", lambda model_name = None: False)
++    monkeypatch.setattr(embeddings, "_identity_backend_is_llama", lambda name: False)
++    monkeypatch.setattr(embeddings, "find_spec", lambda name: object())
++    monkeypatch.setattr(embeddings, "_import_st_in_background", lambda _cancelled: True)
++    monkeypatch.setattr(embeddings, "warm", loads.append)
++    monkeypatch.setattr(
++        embeddings, "_st_encode", lambda _texts, *, model_name: loads.append(model_name)
++    )
++    return loads
++
++
++def test_a_cold_embedder_is_loaded_early_when_it_is_cheap(cold_embedder):
++    from core.rag import config
++    assert embeddings.warm_if_cheap() is True
++    assert cold_embedder == [config.effective_embedding_model()]
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        "little RAM",
++        "unknown RAM",
++        "only the container's RAM known",
++        "Windows commit limit",
++        "Windows commit unknown",
++        "on the GPU",
++        "not downloaded",
++        "remote",
++        "lost import",
++        "failed load",
++        "llama GPU",
++    ],
++)
++def test_a_cold_embedder_is_left_alone_when_it_is_not(cold_embedder, monkeypatch, case):
++    from core.rag import config
++    from core.rag.embed_llama_server import LlamaServerBackend
++    from utils import hardware, host_memory
++
++    if case in ("little RAM", "unknown RAM"):
++        free = 3000 if case == "little RAM" else None
++        monkeypatch.setattr(host_memory, "usable_host_ram_mib", lambda: free)
++    elif case == "only the container's RAM known":
++        monkeypatch.setattr(host_memory, "system_available_mib", lambda: None)
++    elif case.startswith("Windows"):
++        commit = (3000, 16384) if case.endswith("limit") else None
++        monkeypatch.setattr(host_memory, "windows_commit_mib", lambda: commit)
++        monkeypatch.setattr(embeddings, "sys", SimpleNamespace(platform = "win32"))
++    elif case == "failed load":
++
++        def fail(_texts, *, model_name):
++            raise RuntimeError("broken weights")
++
++        monkeypatch.setattr(embeddings, "_st_encode", fail)
++    elif case == "on the GPU":
++        monkeypatch.setattr(config, "embed_device_preference", lambda: "gpu")
++    elif case == "not downloaded":
++        monkeypatch.setattr(config, "effective_embedding_model", lambda: "unsloth/never-downloaded")
++    elif case == "remote":
++        remote = f"{config.CONNECTION_MODEL_PREFIX}openai/embedder"
++        monkeypatch.setattr(config, "effective_embedding_model", lambda: remote)
++        monkeypatch.setattr(embeddings, "backend_is_loaded", lambda model_name = None: True)
++    elif case == "lost import":
++        monkeypatch.setattr(embeddings, "_import_st_in_background", lambda _cancelled: False)
++    else:
++        weights = config.effective_embedding_model() + "/model.safetensors"
++        monkeypatch.setattr(embeddings, "_identity_backend_is_llama", lambda name: True)
++        monkeypatch.setattr(
++            LlamaServerBackend, "cached_model_path", staticmethod(lambda m: weights)
++        )
++        monkeypatch.setattr(LlamaServerBackend, "_gpu_available", staticmethod(lambda: False))
++        monkeypatch.setattr(hardware, "is_apple_silicon", lambda: False)
++        assert embeddings.warm_if_cheap() is True
++        cold_embedder.clear()
++        monkeypatch.setattr(LlamaServerBackend, "_gpu_available", staticmethod(lambda: True))
++    assert embeddings.warm_if_cheap() is False
++    assert cold_embedder == []
++
++
++def test_every_part_of_a_split_gguf_counts(cold_embedder, monkeypatch, tmp_path):
++    from core.rag import config
++    from core.rag.embed_llama_server import LlamaServerBackend
++
++    from utils import host_memory
++
++    parts = [tmp_path / f"model-0000{index}-of-00002.gguf" for index in (1, 2)]
++    parts[0].write_bytes(b"x")
++    parts[1].write_bytes(bytes(4 << 20))
++    room = embeddings._CHEAP_LOAD_FREE_MIB + 4
++    monkeypatch.setattr(host_memory, "usable_host_ram_mib", lambda: room)
++    monkeypatch.setattr(config, "embed_device_preference", lambda: "cpu")
++    monkeypatch.setattr(embeddings, "_identity_backend_is_llama", lambda name: True)
++    monkeypatch.setattr(
++        LlamaServerBackend, "cached_model_path", staticmethod(lambda m: str(parts[0]))
++    )
++    assert embeddings.warm_if_cheap() is False
++    parts[1].write_bytes(b"x")
++    assert embeddings.warm_if_cheap() is True
++    parts[1].unlink()
++    assert embeddings.warm_if_cheap() is False
++
++
++@pytest.mark.parametrize("llama", [False, True])
++def test_nothing_is_loaded_after_the_stop(cold_embedder, monkeypatch, llama):
++    from core.rag import config
++    from core.rag.embed_llama_server import LlamaServerBackend
++
++    if llama:
++        weights = config.effective_embedding_model() + "/model.safetensors"
++        monkeypatch.setattr(config, "embed_device_preference", lambda: "cpu")
++        monkeypatch.setattr(embeddings, "_identity_backend_is_llama", lambda name: True)
++        monkeypatch.setattr(
++            LlamaServerBackend, "cached_model_path", staticmethod(lambda m: weights)
++        )
++    assert embeddings.warm_if_cheap(None, lambda: True) is False
++    assert cold_embedder == []
++    assert embeddings.warm_if_cheap() is True
++
++
++@pytest.mark.parametrize("policy", ["checkpoint", "rolling"])
++@pytest.mark.parametrize("percent", [None, 45, 90])
++@pytest.mark.parametrize("sticky", [0, 4])
++def test_the_last_count_of_a_fit_that_drops_nothing_is_the_whole_prompt(policy, percent, sticky):
++    from core.inference import llama_cpp
++
++    kept = 0
++    for words in range(400, WINDOW, 200):
++        messages = _next_question(_chat(words))
++        count = llama_cpp._LastCount(_words)
++        fitted, truncation = llama_cpp._fit_with_instruction_pins(
++            messages,
++            context_length = WINDOW,
++            max_tokens = None,
++            count_tokens = count,
++            can_reset = True,
++            archive_health = {"degraded": False},
++            sticky_dropped = sticky,
++            keeps_boundary = True,
++            context_policy = policy,
++            compaction_percent = percent,
++        )
++        if truncation is None:
++            kept += 1
++            assert fitted == messages
++            assert count.tokens == _words(messages)
++    assert kept
++
++
++@pytest.mark.parametrize("stop_at", [None, "transformers.modeling_utils"])
++def test_the_early_import_ends_at_the_next_step(monkeypatch, stop_at):
++    from utils import torch_warmup
++
++    monkeypatch.setattr(torch_warmup, "_media_import_claimed", False)
++    monkeypatch.setattr(torch_warmup, "_heal_kernels_conflict", lambda _log: None)
++    monkeypatch.setattr(torch_warmup, "join_background_warm", lambda timeout = None: True)
++    monkeypatch.setattr(torch_warmup, "gate_torch_stack_import", lambda *_args: True)
++    monkeypatch.setattr(embeddings, "_install_torchao_stub_once", lambda: None)
++    imported = []
++
++    def import_module(name):
++        assert torch_warmup._media_import_lock.locked()
++        imported.append(name)
++
++    monkeypatch.setattr(embeddings, "import_module", import_module)
++    done = embeddings._import_st_in_background(lambda: stop_at in imported)
++    assert done is (stop_at is None)
++    assert len(imported) == (2 if stop_at is None else 1)
++    assert not torch_warmup._media_import_lock.locked()
+diff --git a/studio/backend/tests/test_conversation_archive.py b/studio/backend/tests/test_conversation_archive.py
+index ef036b86c0..45442e456d 100644
+--- a/studio/backend/tests/test_conversation_archive.py
++++ b/studio/backend/tests/test_conversation_archive.py
+@@ -2207,7 +2207,7 @@ def _timing_out_embedder(monkeypatch, stopped = True):
+ 
+ def test_a_background_timeout_is_not_repeated_after_every_reply(conn, monkeypatch, caplog):
+     calls, hung = _timing_out_embedder(monkeypatch)
+-    chats = {name: _gap_thread(name, 2, tag = name) for name in ("rest-a", "rest-b")}
++    chats = {name: _gap_thread(name, 1, tag = name) for name in ("rest-a", "rest-b")}
+ 
+     def reply():
+         for name, turns in chats.items():
+diff --git a/studio/backend/tests/test_embedding_onednn_linear.py b/studio/backend/tests/test_embedding_onednn_linear.py
+index 39ec640704..2876169d0f 100644
+--- a/studio/backend/tests/test_embedding_onednn_linear.py
++++ b/studio/backend/tests/test_embedding_onednn_linear.py
+@@ -123,3 +123,30 @@ def test_every_load_routes_the_model():
+         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+     ]
+     assert "_route_linears_through_onednn" in called
++    assert "fit_torch_to_physical_cores" in called
++
++
++@pytest.mark.parametrize(
++    "threads, cores, env, want",
++    [
++        (32, 16, None, [16]),
++        (32, 16, "24", []),
++        (16, 16, None, []),
++        (4, 16, None, []),
++        (8, None, None, []),
++    ],
++    ids = ["hyperthreads", "user's value", "MKL's own default", "a smaller pool", "unknown cores"],
++)
++def test_the_embedder_takes_physical_cores(monkeypatch, threads, cores, env, want):
++    from utils import cpu_threads
++
++    if env is None:
++        monkeypatch.delenv("OMP_NUM_THREADS", raising = False)
++    else:
++        monkeypatch.setenv("OMP_NUM_THREADS", env)
++    monkeypatch.setattr(cpu_threads, "_linux_physical_cores", lambda: cores)
++    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
++    taken = []
++    monkeypatch.setattr(torch, "set_num_threads", taken.append)
++    cpu_threads.fit_torch_to_physical_cores()
++    assert taken == want
+diff --git a/studio/backend/utils/cpu_threads.py b/studio/backend/utils/cpu_threads.py
+index 99f3b8a090..4e4ebfa00a 100644
+--- a/studio/backend/utils/cpu_threads.py
++++ b/studio/backend/utils/cpu_threads.py
+@@ -550,6 +550,21 @@ def fit_threads_to_affinity() -> None:
+             apply_openblas_runtime_cap()
+ 
+ 
++def fit_torch_to_physical_cores() -> None:
++    """One thread per physical core for the calling thread's torch pool, as torch takes with MKL. Without MKL
++    (AMD's Linux wheels) it takes every logical CPU, and the hyperthreads spin at each barrier: 0.9 s instead of
++    0.04 s for one embedded chunk on 16 cores. A set OMP_NUM_THREADS stays."""
++    torch = sys.modules.get("torch")
++    if torch is None or os.environ.get("OMP_NUM_THREADS", "").strip():
++        return
++    try:
++        cores = _linux_physical_cores()
++        if cores and cores < torch.get_num_threads():
++            torch.set_num_threads(cores)
++    except Exception:  # noqa: BLE001 -- a thread cap must never break a load
++        return
++
++
+ class _TorchLoader(importlib.abc.Loader):
+     __slots__ = ("_loader",)
+ 
