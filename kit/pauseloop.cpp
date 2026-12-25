@@ -69,7 +69,8 @@ static bool cb(ggml_tensor * t, bool ask, void *) {
         snprintf(c, sizeof c, "%s %s d%lld %s", ggml_op_name(t->op), a ? ggml_type_name(t->op == GGML_OP_FLASH_ATTN_EXT ? t->src[1]->type : a->type) : "-", t->op == GGML_OP_FLASH_ATTN_EXT ? (long long) t->src[0]->ne[0] : 0ll, rows > 8 ? "prompt" : "writing");
         keep(S.done++, c, t->name, t->type, S.buf.data(), sz);
     }
-    nap(); return true;
+    if (S.learn || S.mode == "all" || (S.ask - 1 < S.need.size() && S.need[S.ask - 1] == 2)) nap();
+    return true;
 }
 int main(int argc, char ** argv) {
     if (argc < 10) { fprintf(stderr, "args\n"); return 2; }
@@ -97,10 +98,10 @@ int main(int argc, char ** argv) {
         out.assign(S.kinds.size(), 0);
         for (size_t i = 0; i < S.kinds.size(); i++) { const bool run = !S.kinds[i].empty();
             if (S.mode == "all") { out[i] = run; continue; }
-            if (run && want(S.kinds[i])) { out[i] = 1; for (size_t j = i; j-- > 0;) if (!S.kinds[j].empty()) { out[j] = 1; break; } } }
+            if (run && want(S.kinds[i])) { if (!out[i]) out[i] = 1; for (size_t j = i; j-- > 0;) if (!S.kinds[j].empty()) { out[j] = 2; break; } } }
         S.kinds.clear(); };
     if (!pic && S.mode != "whole") { S.gap = 0; llama_memory_clear(llama_get_memory(ctx), true); step(tok.data(), np, -1); learn(need_p); step(tok.data() + np, 1, 0); learn(need_d); S.learn = false; S.gap = gap;
-        fprintf(stderr, "nodes with a pause: prompt %d, one token %d\n", (int) std::count(need_p.begin(), need_p.end(), 1), (int) std::count(need_d.begin(), need_d.end(), 1)); }
+        fprintf(stderr, "nodes with a pause: prompt %d, one token %d\n", (int) (need_p.size() - std::count(need_p.begin(), need_p.end(), 0)), (int) (need_d.size() - std::count(need_d.begin(), need_d.end(), 0))); }
     if (!pic) for (; done < passes && std::chrono::duration<double>(clk::now() - t0).count() < limit; done++) {
         k = 0; S.done = 0; llama_memory_clear(llama_get_memory(ctx), true); S.need = need_p; step(tok.data(), np, -1); S.need = need_d;
         for (int i = 0; i < nd; i++) step(tok.data() + np + i, 1, i);
@@ -118,7 +119,7 @@ int main(int argc, char ** argv) {
             if (!p.c) return 9; pics.push_back(p); mtmd_bitmap_free(bm);
         }
         auto enc = [&](Pic & p) { S.ask = 0; if (S.mode == "whole") nap(); if (mtmd_encode_chunk(mc, p.c)) { fprintf(stderr, "encode failed\n"); exit(10); } };
-        if (S.mode != "whole") { S.learn = true; S.gap = 0; for (auto & p : pics) { enc(p); learn(p.need); } S.learn = false; S.gap = gap; fprintf(stderr, "picture nodes with a pause: %d\n", (int) std::count(pics[0].need.begin(), pics[0].need.end(), 1)); }
+        if (S.mode != "whole") { S.learn = true; S.gap = 0; for (auto & p : pics) { enc(p); learn(p.need); } S.learn = false; S.gap = gap; fprintf(stderr, "picture nodes with a pause: %d\n", (int) (pics[0].need.size() - std::count(pics[0].need.begin(), pics[0].need.end(), 0))); }
         const auto t1 = clk::now();
         for (; done < passes && std::chrono::duration<double>(clk::now() - t1).count() < limit; done++) {
             k = 0; S.done = 0; int j = 0;

@@ -10,15 +10,14 @@ run() { # name env.. -- mode gap prompt decode seconds ops
   cut -c1-330 "$O/$N.$n.txt"; [ $rc = 0 ] || { echo "rc $rc"; tail -5 "$O/$N.$n.err"; }; }
 echo "== kernels of one prompt and 3 tokens"
 AMD_LOG_LEVEL=5 timeout 600 "$B" "$P" "$M" whole 0 1 512 3 "$NGL" 100 2>&1 >/dev/null | python3 -I "$K/logkernels.py" | tee "$O/$N.kernels.txt"
-F=FLASH_ATTN_EXT; case $N in *BF16*|*F16*) F=MUL_MAT;; esac   # 16-bit weights: the matrix multiplications go through rocBLAS / hipBLASLt
+MM=MUL_MAT,MUL_MAT_ID
 run whole_pause -- whole 5000 512 16 $T
 run whole_nopause -- whole 0 512 16 $((T/2))
-run fa_pause -- ops 5000 512 4 $T $F
-run fa_nopause -- ops 0 512 4 $((T/2)) $F
-run fa_pause_noreclaim HSA_NO_SCRATCH_RECLAIM=1 -- ops 5000 512 4 $T $F
-run fa_pause_alwaysreclaim HSA_SCRATCH_SINGLE_LIMIT=65536 -- ops 5000 512 4 $T $F
-case $N in *BF16*|*F16*) run fa_pause_nohipblaslt ROCBLAS_USE_HIPBLASLT=0 -- ops 5000 512 4 $T $F;; esac
-run all_pause -- all 5000 512 2 $((T*2))
+run fa_pause -- ops 5000 512 4 $T FLASH_ATTN_EXT
+run mm_pause -- ops 5000 512 2 $((T*2)) $MM
+run mm_nopause -- ops 0 512 2 $((T/2)) $MM
+case $N in *BF16*|*F16*) run mm_pause_nohipblaslt ROCBLAS_USE_HIPBLASLT=0 -- ops 5000 512 2 $T $MM;; esac   # 16-bit weights go through rocBLAS / hipBLASLt
+case $N in Qwen3-0.6B-Q4*) A=$((T*7));; *) A=$((T*2));; esac; run all_pause -- all 5000 512 1 $A
 if [ -n "${MMPROJ:-}" ] && [ -f "$MMPROJ" ]; then export MMPROJ   # picture encoder
   echo "== kernels of three pictures"; AMD_LOG_LEVEL=5 timeout 600 "$B" "$P" "$M" picwhole 0 1 512 1 "$NGL" 100 2>&1 >/dev/null | python3 -I "$K/logkernels.py" | tee "$O/$N.pickernels.txt"
   run pic_pause -- picwhole 5000 512 1 $T; run pic_nopause -- picwhole 0 512 1 $T
