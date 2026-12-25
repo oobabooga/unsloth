@@ -1,0 +1,296 @@
+diff --git a/studio/backend/core/inference/__init__.py b/studio/backend/core/inference/__init__.py
+index b1c38c4807a..e1f191e331e 100644
+--- a/studio/backend/core/inference/__init__.py
++++ b/studio/backend/core/inference/__init__.py
+@@ -29,12 +29,14 @@ try:
+ except Exception:  # noqa: BLE001
+     pass
+ 
+-# Same Windows ROCm runtime defaults as main.py, for entries that skip it; must precede HIP init.
++# Same ROCm runtime defaults as main.py, for entries that skip it; must precede HIP init.
+ try:
+     from utils.rocm_pal_env import (
++        apply_linux_shared_ram_copy_default as _apply_linux_shared_ram_copy_default,
+         apply_windows_rocm_runtime_defaults as _apply_windows_rocm_runtime_defaults,
+     )
+     _apply_windows_rocm_runtime_defaults()
++    _apply_linux_shared_ram_copy_default()
+ except Exception:  # noqa: BLE001
+     pass
+ 
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 573bff89a06..c9cac6108b9 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -63,6 +63,20 @@ try:
+ except Exception:
+     pass
+ 
++# Ryzen AI under Linux: before HIP initialises, so that copies stay right when the PC is short of memory.
++try:
++    from utils.rocm_pal_env import (
++        apply_linux_shared_ram_copy_default as _apply_linux_shared_ram_copy_default,
++    )
++    if _apply_linux_shared_ram_copy_default():
++        print(
++            "Unsloth: GPU_PINNED_MIN_XFER_SIZE=4194304, so that ROCm does not pin ordinary memory for copies on "
++            "this chip, which shares the RAM (UNSLOTH_ROCM_PIN_COPIES=1 keeps ROCm's default).",
++            file = sys.stderr,
++        )
++except Exception:
++    pass
++
+ # normalize allocator booleans before torch parses them; spawned workers inherit the environment.
+ from utils.allocator_conf import normalize_allocator_conf as _normalize_allocator_conf
+ 
+diff --git a/studio/backend/utils/desktop_shell_env.py b/studio/backend/utils/desktop_shell_env.py
+index 7681e0e9c78..8720c752a16 100644
+--- a/studio/backend/utils/desktop_shell_env.py
++++ b/studio/backend/utils/desktop_shell_env.py
+@@ -56,6 +56,8 @@ ROCM_SHELL_ENV_ALLOWLIST: tuple[str, ...] = (
+     "AMD_SERIALIZE_KERNEL",
+     # Windows ROCm: main.py defaults it to 3; a shell value (including 0) wins.
+     "AMD_SERIALIZE_COPY",
++    # Linux, Ryzen AI: main.py defaults it; a shell value wins.
++    "GPU_PINNED_MIN_XFER_SIZE",
+     "GPU_MAX_HW_QUEUES",
+ )
+ # Not HSA_TOOLS_LIB: HSA dlopens it, so it loads a library rather than tuning one.
+diff --git a/studio/backend/utils/rocm_pal_env.py b/studio/backend/utils/rocm_pal_env.py
+index 56639520825..0e3a0536b0d 100644
+--- a/studio/backend/utils/rocm_pal_env.py
++++ b/studio/backend/utils/rocm_pal_env.py
+@@ -119,6 +119,28 @@ def apply_windows_rocm_copy_serialize_default(
+         return None
+ 
+ 
++def apply_linux_shared_ram_copy_default() -> bool:
++    """The default of ``unsloth/_rocm_shared_ram_copies.py`` (Ryzen AI under Linux) for this process and its children.
++    Loaded by path: importing unsloth loads torch. Never raises."""
++    if not sys.platform.startswith("linux"):
++        return False
++    try:
++        import importlib.util
++        spec = importlib.util.find_spec("unsloth")
++        for folder in list(getattr(spec, "submodule_search_locations", None) or ()):
++            path = os.path.join(folder, "_rocm_shared_ram_copies.py")
++            if os.path.isfile(path):
++                file_spec = importlib.util.spec_from_file_location(
++                    "_unsloth_rocm_shared_ram_copies", path
++                )
++                module = importlib.util.module_from_spec(file_spec)
++                file_spec.loader.exec_module(module)
++                return module.install()
++    except Exception:  # noqa: BLE001 - a startup default must never stop the server
++        pass
++    return False
++
++
+ def apply_windows_rocm_runtime_defaults(
+     environ: Optional[MutableMapping[str, str]] = None,
+     *,
+diff --git a/tests/test_rocm_shared_ram_copies.py b/tests/test_rocm_shared_ram_copies.py
+new file mode 100644
+index 00000000000..a9a075580ea
+--- /dev/null
++++ b/tests/test_rocm_shared_ram_copies.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Ryzen AI under Linux: HIP is told not to pin ordinary memory for copies, before torch loads. CPU only."""
++
++import importlib.util
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++MODULE = ROOT / "unsloth" / "_rocm_shared_ram_copies.py"
++ENV = "GPU_PINNED_MIN_XFER_SIZE"
++
++
++def _module():
++    spec = importlib.util.spec_from_file_location("_rocm_shared_ram_copies_under_test", MODULE)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def _nodes(tmp_path, *chips):
++    for i, chip in enumerate((0, *chips)):  # node 0 is the processor
++        node = tmp_path / str(i)
++        node.mkdir()
++        (node / "properties").write_text(
++            f"simd_count 80\ngfx_target_version {chip}\nvendor_id 4098\n"
++        )
++    return str(tmp_path)
++
++
++@pytest.mark.parametrize(
++    "platform, chips, torch_version, expected",
++    [
++        ("linux", [110501], "2.11.0+rocm7.13.0", True),
++        ("linux", [110500], "2.11.0+rocm7.2", True),
++        ("linux", [110501], "2.13.0+rocm10.1.0", True),
++        ("linux", [110501], "2.14.0+rocm10.2.0", False),  # HIP does it by itself
++        ("linux", [110501], "2.11.0+cu130", False),
++        ("linux", [110001], "2.11.0+rocm7.13.0", False),  # a Radeon card
++        ("linux", [110501, 120001], "2.11.0+rocm7.13.0", False),  # beside a Radeon card
++        ("linux", [], "2.11.0+rocm7.13.0", False),
++        ("win32", [110501], "2.11.0+rocm7.13.0", False),
++    ],
++)
++def test_only_where_hip_pins_on_a_chip_that_shares_the_ram(
++    tmp_path, platform, chips, torch_version, expected
++):
++    env = {}
++    done = _module().install(env, platform, _nodes(tmp_path, *chips), lambda: torch_version)
++    assert done is expected
++    assert env == ({ENV: "4194304"} if expected else {})
++
++
++@pytest.mark.parametrize("env", [{ENV: "1"}, {ENV: ""}, {"UNSLOTH_ROCM_PIN_COPIES": "1"}])
++def test_the_users_choice_wins(tmp_path, env):
++    before = dict(env)
++    assert not _module().install(
++        env, "linux", _nodes(tmp_path, 110501), lambda: "2.11.0+rocm7.13.0"
++    )
++    assert env == before
++
++
++def test_a_machine_without_the_kernel_list_is_left_alone(tmp_path):
++    env = {}
++    assert not _module().install(env, "linux", str(tmp_path / "none"), lambda: "2.11.0+rocm7.13.0")
++    assert env == {}
++
++
++def test_import_unsloth_runs_it_before_torch():
++    body = (ROOT / "unsloth" / "__init__.py").read_text(encoding = "utf-8")
++    call = body.index("_do_not_pin_copies_on_shared_ram()")
++    assert call < body.index("import_fixes")  # the first module that imports torch
++
++
++@pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "Linux default")
++@pytest.mark.parametrize("entry", ["main.py", "core/inference/__init__.py"])
++def test_studio_runs_it_before_torch(tmp_path, entry):
++    """Runs the entry's own first lines with the kernel's list and torch's version replaced."""
++    backend = ROOT / "studio" / "backend"
++    code = f"""
++import builtins, importlib.metadata as m, os, re, sys
++nodes = {_nodes(tmp_path, 110501)!r}; real_open, real_list, real_version = builtins.open, os.listdir, m.version
++KFD = "/sys/class/kfd/kfd/topology/nodes"
++os.listdir = lambda p = ".": real_list(nodes if p == KFD else p)
++builtins.open = lambda f, *a, **k: real_open(f.replace(KFD, nodes) if isinstance(f, str) else f, *a, **k)
++m.version = lambda n: "2.11.0+rocm7.13.0" if n == "torch" else real_version(n)
++sys.path[:0] = [{str(backend)!r}, {str(ROOT)!r}]
++text = real_open({str(backend / entry)!r}, encoding = "utf-8").read()
++text = text[: re.search(r"# normalize allocator booleans|__all__ = ", text).start()]
++exec(compile(text, {str(backend / entry)!r}, "exec"), {{"__name__": "entry", "__file__": {str(backend / entry)!r}}})
++print(os.environ.get({ENV!r}), "torch" in sys.modules)
++"""
++    env = {k: v for k, v in os.environ.items() if k not in (ENV, "UNSLOTH_ROCM_PIN_COPIES")}
++    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True)
++    assert out.stdout.split()[-2:] == ["4194304", "False"], out.stderr[-2000:]
++    assert out.stderr.count(f"{ENV}=4194304") == (entry == "main.py")  # said once, by the server
+diff --git a/unsloth/__init__.py b/unsloth/__init__.py
+index 6574e96b51d..902d8547139 100644
+--- a/unsloth/__init__.py
++++ b/unsloth/__init__.py
+@@ -47,6 +47,13 @@ from ._onednn_amx_env import install as _keep_onednn_off_broken_amx
+ _keep_onednn_off_broken_amx()
+ del _keep_onednn_off_broken_amx
+ 
++# Before torch loads: HIP reads it at its first call. Ryzen AI under Linux: copies between RAM and GPU memory stay right
++# when the PC is short of memory. UNSLOTH_ROCM_PIN_COPIES=1 opts out.
++from ._rocm_shared_ram_copies import install as _do_not_pin_copies_on_shared_ram
++
++_do_not_pin_copies_on_shared_ram()
++del _do_not_pin_copies_on_shared_ram
++
+ # Opt into ROCm AOTriton kernels torch still gates as experimental; setdefault keeps an explicit "0".
+ os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+ 
+diff --git a/unsloth/_rocm_shared_ram_copies.py b/unsloth/_rocm_shared_ram_copies.py
+new file mode 100644
+index 00000000000..46fda93df0b
+--- /dev/null
++++ b/unsloth/_rocm_shared_ram_copies.py
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Linux on Ryzen AI and other AMD chips whose GPU shares the RAM: copies must not pin ordinary memory in place.
++
++To copy a tensor between RAM and GPU memory, AMD's HIP runtime pins the tensor's own pages when it is larger than
++1 MiB (ROCm 7.x) or 64 KiB (10.0, 10.1). On a Ryzen AI Max (HIP 7.13) that was short of memory, a model moved to RAM
++and back then held whole 4 KiB pages of other data, without any error: in 15 of 21 runs, and in 0 of 10 with this
++setting. From ROCm 10.2 on, HIP no longer pins on chips that share the RAM (ROCm/rocm-systems#10962).
++``GPU_PINNED_MIN_XFER_SIZE`` (in MiB) gives older releases the same behaviour: copies go through HIP's own buffer.
++
++HIP reads it once, at its first call, so this runs before torch loads. Child processes inherit it. A value set by the
++user wins; ``UNSLOTH_ROCM_PIN_COPIES=1`` keeps HIP's default. Machines that also have a Radeon card are left alone,
++since the setting covers every GPU of the process. Standard library only: Studio loads this file by its path."""
++
++import logging
++import os
++import re
++import sys
++
++ENV = "GPU_PINNED_MIN_XFER_SIZE"
++KEEP_ENV = "UNSLOTH_ROCM_PIN_COPIES"
++NEVER = "4194304"  # MiB
++MESSAGE = (
++    f"ROCm on a chip that shares the RAM: {ENV}={NEVER}, so that copies do not pin ordinary memory "
++    f"({KEEP_ENV}=1 keeps ROCm's default)"
++)
++FIXED_IN = (10, 2)
++KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
++# gfx1103, gfx1150, gfx1151, gfx1152, gfx1153 as the kernel writes them
++SHARED_RAM_CHIPS = frozenset({110003, 110500, 110501, 110502, 110503})
++
++
++def _only_shared_ram_gpus(nodes):
++    """Whether the kernel lists at least one GPU and every one of them shares the RAM."""
++    found = False
++    for entry in os.listdir(nodes):
++        with open(os.path.join(nodes, entry, "properties"), encoding = "utf-8") as f:
++            version = re.search(r"\bgfx_target_version\s+(\d+)\b", f.read())
++        chip = int(version.group(1)) if version else 0
++        if chip and chip not in SHARED_RAM_CHIPS:
++            return False
++        found = found or bool(chip)
++    return found
++
++
++def _torch_version():
++    from importlib.metadata import version
++    return version("torch")
++
++
++def install(
++    environ = None,
++    platform = None,
++    nodes = KFD_NODES,
++    torch_version = _torch_version,
++):
++    """Sets the variable where it is needed; returns whether it did. Never raises."""
++    environ = os.environ if environ is None else environ
++    try:
++        if not (platform or sys.platform).startswith("linux") or ENV in environ:
++            return False
++        if environ.get(KEEP_ENV, "").strip().lower() in ("1", "on", "true", "yes"):
++            return False
++        if not _only_shared_ram_gpus(nodes):
++            return False
++        rocm = re.search(r"rocm(\d+)\.(\d+)", torch_version())
++        if rocm is None or tuple(map(int, rocm.groups())) >= FIXED_IN:
++            return False
++        environ[ENV] = NEVER
++        logging.getLogger(__name__).info(MESSAGE)
++        return True
++    except Exception:  # noqa: BLE001 - a default must never stop an import
++        return False
