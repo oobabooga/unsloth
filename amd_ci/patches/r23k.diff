@@ -1,0 +1,218 @@
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 245748e99f3..822a8606f6d 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -814,11 +814,17 @@ def mapped_upload(
+     return fast_upload(modules, device, logger = logger) if wanted else contextlib.nullcontext(0)
+ 
+ 
+-def _host_room_for(nbytes: int) -> tuple[bool, str]:
++def _host_room_for(nbytes: int, device: Any = None) -> tuple[bool, str]:
+     """The ring holds every device copy before the stock swap frees the host side: on an integrated GPU both come out
+-    of the same RAM, so it steps aside under the safetensors reader's memory-pressure rule."""
++    of the same RAM, so it steps aside under the safetensors reader's memory-pressure rule. Not where the copies fit
++    the memory that the firmware set aside for the GPU: they take no RAM there."""
++    from utils.hardware import rocm_windows_apu_own_free_bytes
++
+     from .safetensors_pread import pressure_decision
+ 
++    own = rocm_windows_apu_own_free_bytes(device)
++    if own is not None and nbytes <= own:
++        return True, f"{own / 1024**3:.1f} GiB of the GPU's own memory are free"
+     pressure, reason = pressure_decision(nbytes)
+     return not pressure, reason
+ 
+@@ -1019,7 +1025,9 @@ def fast_upload(
+                 if mapped_only:
+                     sources = _with_mapped_weights(sources, [parts[3] for parts in subclasses])
+                 total = sum(t.numel() * t.element_size() for t in sources)
+-                room, room_reason = (True, "") if not windows_igpu else _host_room_for(total)
++                room, room_reason = (
++                    (True, "") if not windows_igpu else _host_room_for(total, target)
++                )
+                 if not room:
+                     sources = []
+                     if logger is not None:
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index eb56aa786ec..9044c8c4a56 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -385,6 +385,19 @@ def h3_gguf_host_room_bytes() -> Optional[int]:
+     return int(ram) + int(swap) + int(held)
+ 
+ 
++def _h3_gguf_fits_a_gpu() -> bool:
++    """Whether one GPU holds every file of the default GGUF pair: Auto renders from there and needs no RAM for them (the
++    rule of ``h3_gguf_host_fit``)."""
++    try:
++        from utils.hardware import get_visible_gpu_utilization
++
++        devices = get_visible_gpu_utilization(no_context = True).get("devices", [])
++        need = sum(H3_NATIVE_AUTO_PAIR_BYTES) + H3_NATIVE_VAE_PAIR_BYTES
++        return any(float(d.get("vram_total_gb") or 0) * 1024**3 >= need for d in devices)
++    except Exception:  # noqa: BLE001 - unreadable: judge by RAM alone
++        return False
++
++
+ def _h3_gguf_maps_from_disk(room_bytes: Optional[int] = None) -> bool:
+     try:
+         import torch
+@@ -406,7 +419,7 @@ def h3_gguf_host_advice(room_bytes: Optional[int], maps_from_disk: Optional[bool
+     vae_overhead = H3_NATIVE_VAE_PAIR_BYTES + H3_NATIVE_HOST_OVERHEAD_BYTES
+     auto_need = sum(H3_NATIVE_AUTO_PAIR_BYTES) + vae_overhead
+     q2_need = sum(H3_NATIVE_Q2_PAIR_BYTES) + vae_overhead
+-    if room_bytes is None or auto_need <= room_bytes:
++    if room_bytes is None or auto_need <= room_bytes or _h3_gguf_fits_a_gpu():
+         return " Load the GGUF artifact instead."
+     if room_bytes >= H3_NATIVE_HOST_OVERHEAD_BYTES and (
+         _h3_gguf_maps_from_disk(room_bytes) if maps_from_disk is None else maps_from_disk
+diff --git a/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py b/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py
+new file mode 100644
+index 00000000000..555d67bcb80
+--- /dev/null
++++ b/studio/backend/tests/test_windows_ryzen_own_gpu_memory.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Ryzen AI Max PC with 128 GB whose firmware gives 96 GB to the GPU: Windows shows 31.8 GB of RAM, about 19 of them
++free. Weights that go to the GPU take none of that RAM."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import utils.hardware as uh  # noqa: E402
++from core.inference import video_minimax_h3 as h3  # noqa: E402
++from utils.hardware import hardware as hw  # noqa: E402
++
++from .test_windows_rocm_igpu_cold_load import device, ring, _upload  # noqa: E402, F401 - fixtures
++
++GIB = 1 << 30
++
++
++@pytest.fixture
++def pc(device, ring, monkeypatch):  # noqa: F811 - the fixtures above
++    def make(
++        set_aside_gib,
++        used_gib = 0.2,
++        readable = True,
++    ):
++        device("win32", integrated = True)
++        monkeypatch.setattr(hw.platform, "system", lambda: "Windows")
++        monkeypatch.setattr(hw, "IS_ROCM", True)
++        monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda _p: True)
++        monkeypatch.setattr(hw, "_rocm_windows_hip_adapter_ids", lambda *_a: [(7, 0)])
++        record = {7: {"dedicated_memory_bytes": int(set_aside_gib * GIB)}}
++        monkeypatch.setattr(hw, "_windows_amd_adapter_records_by_luid", lambda **_k: record)
++        used = int(used_gib * GIB) if readable else None
++        monkeypatch.setattr(hw, "_rocm_windows_adapter_memory_bytes", lambda _luid: used)
++        monkeypatch.setattr(
++            "core.inference.safetensors_pread.host_memory",
++            lambda: (int(19 * GIB), int(31.8 * GIB)),
++        )
++        return ring
++
++    return make
++
++
++def _weights(monkeypatch, gib):
++    from core.inference import safetensors_pread
++
++    real = safetensors_pread.pressure_decision
++    monkeypatch.setattr(safetensors_pread, "pressure_decision", lambda _n: real(int(gib * GIB)))
++    from core.inference import diffusion_fast_load as fl
++
++    room = fl._host_room_for
++    monkeypatch.setattr(fl, "_host_room_for", lambda _n, *a: room(int(gib * GIB), *a))
++    return torch.nn.Linear(8, 8)
++
++
++@pytest.mark.parametrize(
++    "set_aside, used, readable, fast",
++    [
++        (96, 0.2, True, True),
++        (96, 90, True, False),  # another program's model is there: what is left goes to the RAM
++        (0.5, 0.2, True, False),  # the usual setting: GPU memory is RAM
++        (96, 0.2, False, False),
++    ],
++)
++def test_weights_for_the_gpus_own_memory_upload_fast(
++    pc, monkeypatch, set_aside, used, readable, fast
++):
++    calls = pc(set_aside, used, readable)
++    _upload(_weights(monkeypatch, 13.3))
++    assert bool(calls) is fast
++
++
++def test_the_refused_int8_video_model_names_the_gguf_that_runs_there(monkeypatch):
++    room = 20 * GIB
++    cards = [{"vram_total_gb": 107.9}]
++    monkeypatch.setattr(uh, "get_visible_gpu_utilization", lambda **_k: {"devices": cards})
++    assert h3.h3_gguf_host_advice(room, False) == " Load the GGUF artifact instead."
++    cards[0]["vram_total_gb"] = 16
++    assert "does not fit" in h3.h3_gguf_host_advice(room, False)
+diff --git a/studio/backend/utils/hardware/__init__.py b/studio/backend/utils/hardware/__init__.py
+index 6a49e47e715..8e18b6460db 100644
+--- a/studio/backend/utils/hardware/__init__.py
++++ b/studio/backend/utils/hardware/__init__.py
+@@ -24,6 +24,7 @@ from .hardware import (
+     npu_load_percent,
+     get_visible_gpu_utilization,
+     rocm_windows_apu_free_bytes,
++    rocm_windows_apu_own_free_bytes,
+     rocm_windows_free_is_untrusted,
+     trusted_mem_get_info,
+     get_backend_visible_gpu_info,
+@@ -114,6 +115,7 @@ __all__ = [
+     "npu_load_percent",
+     "get_visible_gpu_utilization",
+     "rocm_windows_apu_free_bytes",
++    "rocm_windows_apu_own_free_bytes",
+     "rocm_windows_free_is_untrusted",
+     "trusted_mem_get_info",
+     "get_backend_visible_gpu_info",
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index 886716cf58e..c07e2128a0e 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -4168,6 +4168,35 @@ def rocm_windows_apu_free_bytes(device: Any = None) -> Optional[int]:
+         return None
+ 
+ 
++def rocm_windows_apu_own_free_bytes(device: Any = None) -> Optional[int]:
++    """Free bytes of the memory that the firmware set aside for a shared-memory AMD GPU under Windows (96 of 128 GB on
++    many Ryzen AI Max PCs): apart from the RAM that Windows shows. What spilled into RAM counts as used, so it is never
++    too high. None on every other machine and when a reading is missing."""
++    if platform.system() != "Windows" or not IS_ROCM:
++        return None
++    try:
++        import torch
++
++        ordinal = None if device is None else torch.device(device).index
++        if ordinal is None:
++            ordinal = torch.cuda.current_device()
++        props = torch.cuda.get_device_properties(ordinal)
++        if not _rocm_props_are_positively_unified(props):
++            return None
++        identities = _rocm_windows_hip_adapter_ids([ordinal], [str(props.name)])
++        if not identities:
++            return None
++        luid = identities[0][0]
++        record = (_windows_amd_adapter_records_by_luid(distinguish_failure = True) or {}).get(luid)
++        used = _rocm_windows_adapter_memory_bytes(luid)
++        if not record or used is None:
++            return None
++        return max(0, int(record.get("dedicated_memory_bytes") or 0) - used)
++    except Exception as e:  # noqa: BLE001 - the RAM rule stands
++        logger.debug("Windows GPU memory set aside by the firmware unreadable: %s", e)
++        return None
++
++
+ def _rocm_windows_pdh_prune(live: set[int]) -> None:
+     # A driver restart moves every LUID.
+     with _rocm_win_pdh_lock:
