@@ -309,6 +309,9 @@ def main() -> int:
             return 0
 
     obs: dict[str, dict] = {}
+    stopped = None      # why the base arm already decides the run: the head arm is not started then
+    informs = bool(getattr(crit, "DIAGNOSTIC", False)) or os.environ.get("AMD_CI_DIAGNOSTIC") == "1"
+    hook = getattr(crit, "stop_before_head", None)
     # Audited in every state: a package only the head ships must not be importable in the base.
     watched = sorted({p for c in states["paths"].values() for p in top_level_packages(c)})
     try:
@@ -316,6 +319,9 @@ def main() -> int:
             print(f"== probing {name}", flush = True)
             obs[name] = run_probe(args.probe, name, path, args.out_dir, args.python, extra,
                                   watched = watched, checkouts = states["paths"])
+            if name == "base" and "head" not in obs and callable(hook) and not informs and (stopped := hook(obs[name])):
+                print(f"== stopped before the head arm: {stopped}", flush = True)
+                break
     finally:
         if fixture is not None:
             stop_fixture(fixture)
@@ -334,14 +340,16 @@ def main() -> int:
     # A state with no fresh, parseable observation is no evidence: say so before any criteria callback
     # reads it (a callback could otherwise judge an empty dict, or raise and leave no verdict at all).
     unusable = missing_observations(obs)
-    gates = [] if unusable else list(getattr(crit, "gates", lambda o: [])(obs))
+    gates = [] if unusable or stopped else list(getattr(crit, "gates", lambda o: [])(obs))
     if gates:
         lines += ["| gate | ok | evidence |", "|---|---|---|"]
         for name, ok, ev in gates:
             lines.append(f"| {name} | {'yes' if ok else 'NO'} | {ev} |")
         lines.append("")
 
-    if unusable:
+    if stopped:
+        verdict, why, table = "INCONCLUSIVE", f"stopped before the head arm: {stopped}", ""
+    elif unusable:
         verdict, why, table = "INCONCLUSIVE", "no fresh observation for " + ", ".join(unusable), ""
     else:
         verdict, why = _decide(crit, obs, gates)
@@ -373,7 +381,7 @@ def main() -> int:
     (args.out_dir / "verdict.json").write_text(json.dumps(
         {"verdict": verdict, "why": why, "mode": crit.MODE,
          # a criteria module (or scaffold.py --diagnostic) can say its run only informs: announce.py reads it
-         "diagnostic": bool(getattr(crit, "DIAGNOSTIC", False)) or os.environ.get("AMD_CI_DIAGNOSTIC") == "1"},
+         "diagnostic": informs},
         indent = 2), encoding = "utf-8")
     print(report)
     return 0
@@ -413,6 +421,15 @@ def judge_extra_state(crit, name: str, o: dict) -> tuple[bool | None, str]:
     return _truth(got), _reason(got)
 
 
+def failed_gates(gates: list) -> str:
+    """The failed gates by name, the first with its evidence on one line: this text is the run's annotation, and
+    "a gate failed" there sent every reader to the artifact."""
+    bad = [(str(name), " ".join(str(ev or "").split())) for name, ok, ev in gates if not ok]
+    name, ev = bad[0]
+    text = f"gate failed: {name}" + (f" ({ev[:240]}{'...' if len(ev) > 240 else ''})" if ev else "")
+    return text + (f"; also failed: {', '.join(n for n, _ in bad[1:6])}" if bad[1:] else "")
+
+
 def _decide(crit, obs: dict, gates: list) -> tuple[str, str]:
     failed = [n for n, o in obs.items() if not n.startswith("_") and isinstance(o, dict) and o.get("_origin_check_failed")]
     if failed:
@@ -425,7 +442,7 @@ def _decide(crit, obs: dict, gates: list) -> tuple[str, str]:
             f"`{n}` resolved {', '.join(v)} outside its checkout" for n, v in leaked.items())
             + ", so its observation is not of that state")
     if any(not ok for _, ok, _ in gates):
-        return "INCONCLUSIVE", "a gate failed"
+        return "INCONCLUSIVE", failed_gates(gates)
 
     base, head = obs.get("base"), obs.get("head")
     if base is None or head is None:
