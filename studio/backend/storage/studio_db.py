@@ -1477,6 +1477,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         END
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS activation_snapshots (
+            run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
+            step INTEGER NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            PRIMARY KEY (run_id, step)
+        )
+        """
+    )
     _ensure_character_schema(conn)
     inventory_state = conn.execute(
         """
@@ -7599,6 +7609,31 @@ def get_external_import_mark(source: str, session_id: str) -> Optional[tuple[int
             (source, session_id),
         ).fetchone()
         return None if row is None else (row["turns_imported"], row["revision"])
+    finally:
+        conn.close()
+
+
+def insert_activation_snapshot(run_id: str, step: int, snapshot: dict) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO activation_snapshots (run_id, step, snapshot_json) VALUES (?, ?, ?)",
+            (run_id, step, json.dumps(snapshot, allow_nan = False)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_activation_snapshots(run_id: str, since_step: int = -1) -> list[dict]:
+    """The run's snapshots after *since_step*, oldest first."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT step, snapshot_json FROM activation_snapshots WHERE run_id = ? AND step > ? ORDER BY step",
+            (run_id, since_step),
+        ).fetchall()
+        return [{"step": row["step"], **json.loads(row["snapshot_json"])} for row in rows]
     finally:
         conn.close()
 
