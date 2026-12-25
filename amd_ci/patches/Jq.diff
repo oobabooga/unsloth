@@ -1,0 +1,118 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index b50bba6c85..de1d9adea9 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -17677,6 +17677,17 @@ _RECALL_BLOCK = (
+ )
+ 
+ 
++def _work_behind_question(conversation: list[dict], question: str) -> bool:
++    """Whether the request is in the middle of its run: a question repeated there would start it again."""
++    for message in reversed(conversation):
++        role = message.get("role")
++        if role == "user" and _last_user_text([message]) == question:
++            return False
++        if role in ("assistant", "tool"):
++            return True
++    return True
++
++
+ def build_conversation_recall(
+     conversation: list[dict],
+     thread_id: str | None,
+@@ -17750,6 +17761,9 @@ def build_conversation_recall(
+             "prefix": _RECALL_BLOCK.format(text = text),
+             "sources": len(sources),
+         }
++    if not _work_behind_question(conversation, query):
++        from core.rag.tool import question_last
++        text = question_last(text, query)
+     built = build_synthetic_search_exchange(
+         tool_name = "search_conversation",
+         call_prefix = "conv_recall_",
+diff --git a/studio/backend/core/rag/tool.py b/studio/backend/core/rag/tool.py
+index d0618a215c..11d21ba710 100644
+--- a/studio/backend/core/rag/tool.py
++++ b/studio/backend/core/rag/tool.py
+@@ -110,12 +110,29 @@ def _format(rows, hits) -> tuple[str, list[dict]]:
+     return "\n\n".join(blocks), sources
+ 
+ 
+-CONVERSATION_RECALL_HEADER = (
++_CONVERSATION_RECALL_INTRO = (
+     "These are earlier turns of THIS conversation, quoted verbatim and listed oldest "
+     "first. The turn number is each one's position in the conversation; they are not "
+-    "consecutive. Where two turns state different things about the same subject, the one "
++    "consecutive."
++)
++_LATER_TURN_WINS = (
++    "Where two turns state different things about the same subject, the one "
+     "with the HIGHER turn number was said later and supersedes the earlier one."
+ )
++CONVERSATION_RECALL_HEADER = f"{_CONVERSATION_RECALL_INTRO} {_LATER_TURN_WINS}"
++# A longer message is not repeated: it takes the room of what was looked up for it.
++_REPEATED_QUESTION_CHARS = 1000
++
++
++def question_last(text: str, question: str) -> str:
++    """The rule for changed facts and the question behind the quoted turns: a small model answers what it read
++    last, and that was an old turn."""
++    if text.startswith(CONVERSATION_RECALL_HEADER):
++        body = text[len(CONVERSATION_RECALL_HEADER) :]
++        text = f"{_CONVERSATION_RECALL_INTRO}{body}\n\n{_LATER_TURN_WINS}"
++    if len(question) <= _REPEATED_QUESTION_CHARS:
++        text += f"\n\nThe user's message, for which these turns were looked up: {question}"
++    return text
+ 
+ 
+ def format_conversation_recall(
+diff --git a/studio/backend/tests/test_conversation_recall_injection.py b/studio/backend/tests/test_conversation_recall_injection.py
+index a722716828..6b97eaa18d 100644
+--- a/studio/backend/tests/test_conversation_recall_injection.py
++++ b/studio/backend/tests/test_conversation_recall_injection.py
+@@ -2398,3 +2398,45 @@ def test_a_quoted_text_cannot_end_its_own_quote(closing):
+ def test_text_without_the_tags_is_quoted_as_it_is(text):
+     from core.rag import tool
+     assert tool._quoted(text) == text
++
++
++def _looked_up(
++    monkeypatch,
++    conversation,
++    question,
++    found = None,
++):
++    from core.rag import conversation_archive
++    from core.rag.tool import CONVERSATION_RECALL_HEADER
++
++    text = found or f"{CONVERSATION_RECALL_HEADER}\n\n<chunk>\nuser: old\n</chunk>"
++    monkeypatch.setattr(conversation_archive, "enabled", lambda: True)
++    monkeypatch.setattr(conversation_archive, "recall", lambda *_args, **_kwargs: (text, [{}, {}]))
++    client = [{"role": "user", "content": question}]
++    return text, tools_mod.build_conversation_recall(conversation, "t", query_messages = client)
++
++
++def test_the_question_stands_last_in_what_was_looked_up_for_it(monkeypatch):
++    question = {"role": "user", "content": "Which locker is mine?"}
++    text, built = _looked_up(monkeypatch, [question], question["content"])
++    sent = built["messages"][-1]["content"]
++    assert sent.endswith("Which locker is mine?")
++    assert sent.count("HIGHER turn number") == 1
++    assert sent.index("user: old") < sent.index("HIGHER turn number") < sent.index("Which locker")
++    # The page sends back what the model read, so the next request only adds to the prompt.
++    end = next(event for event in built["events"] if event["type"] == "tool_end")
++    assert end["result"].split(tools_mod.RAG_SOURCES_SENTINEL)[0] == sent
++    # A long message is not sent twice.
++    long = {"role": "user", "content": "word " * 400}
++    _, built = _looked_up(monkeypatch, [long], long["content"].strip())
++    assert built["messages"][-1]["content"].endswith("supersedes the earlier one.")
++
++
++def test_a_look_up_in_the_middle_of_a_run_is_sent_as_before(monkeypatch):
++    question = {"role": "user", "content": "Read all ten files."}
++    call = {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}
++    result = {"role": "tool", "tool_call_id": "1", "content": "page"}
++    notice = {"role": "user", "content": "Go on."}
++    for run in ([question, call, result], [question, call, result, notice], [notice]):
++        text, built = _looked_up(monkeypatch, run, question["content"])
++        assert built["messages"][-1]["content"] == text
