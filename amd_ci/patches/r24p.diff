@@ -1,0 +1,367 @@
+diff --git a/studio/backend/core/inference/card_room_ahead.py b/studio/backend/core/inference/card_room_ahead.py
+index ae9762cb465..8be876685ff 100644
+--- a/studio/backend/core/inference/card_room_ahead.py
++++ b/studio/backend/core/inference/card_room_ahead.py
+@@ -16,7 +16,7 @@ import struct
+ import sys
+ import threading
+ import time
+-from typing import Any, Iterable, Optional
++from typing import Any, Callable, Iterable, Optional
+ 
+ ENV = "UNSLOTH_DIFFUSION_CARD_ROOM_AHEAD"
+ _BLOCK_BYTES = 1 << 30
+@@ -92,6 +92,20 @@ def start(
+     logger: Any = None,
+ ) -> bool:
+     """Take the room for the weights of ``paths`` on ``device`` in the background. Never raises."""
++    # Twice: the choices the load still makes from the RAM that is left must not come out differently.
++    return _start(lambda: weight_bytes(paths), 2, device, logger)
++
++
++def start_bytes(
++    total: int,
++    device: Any,
++    logger: Any = None,
++) -> bool:
++    """The same for a load that knows its size and has made its choices. Never raises."""
++    return _start(lambda: int(total), 1, device, logger)
++
++
++def _start(size: Callable[[], int], margin: int, device: Any, logger: Any) -> bool:
+     global _room
+     try:
+         if not enabled():
+@@ -104,10 +118,9 @@ def start(
+ 
+         if not (fast_upload_enabled() and _windows_rocm_igpu_ring(device)):
+             return False
+-        total = weight_bytes(paths)
++        total = size()
+         blocks = total // _BLOCK_BYTES  # the upload takes the last part, so nothing is left over
+-        # Twice: the choices the load still makes from the RAM that is left must not come out differently.
+-        if blocks < _MIN_BLOCKS or not _host_room_for(2 * total)[0]:
++        if blocks < _MIN_BLOCKS or not _host_room_for(margin * total)[0]:
+             return False
+         drop()
+         room = _Room(blocks, device, logger)
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 53ea7c0ba29..b65518ceb5d 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -221,6 +221,7 @@ from .diffusion_memory import (
+ from .diffusion_torchao_patches import install_torchao_int_mm_patch
+ from .media_decode_phase import decode_phase as _decode_phase
+ from .media_decode_phase import denoise_phase as _denoise_phase
++from . import card_room_ahead
+ from . import diffusion_bg_compile
+ from . import video_lora
+ from . import diffusion_render_thread as render_thread
+@@ -10537,7 +10538,11 @@ class VideoBackend:
+                         kwargs.get("_base_fetch_repo"), kwargs.get("_base_fetch_revision")
+                     ):
+                         take_damaged_file_notice()  # one left by a failed attempt
+-                        self.load_pipeline(**kwargs)
++                        try:
++                            self.load_pipeline(**kwargs)
++                        finally:
++                            if fam.modular_workflow:
++                                card_room_ahead.drop()  # left by a load that failed or was stopped
+ 
+             if forced_offline:
+                 logger.info(
+@@ -17102,12 +17107,13 @@ class VideoBackend:
+         device_memory: Optional[DeviceMemory] = None,
+         pipe: Any = None,
+         te_in_memory: bool = False,
++        before_weights: Optional[Callable[[Any], Any]] = None,
+     ) -> bool:
+         """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device.
+ 
+         True when the whole set does not fit but everything except the conditioner does, so the conditioner has to
+         be read from its file for each prompt; False keeps the normal placement. ``te_in_memory``: it is already
+-        loaded, so that way out is gone."""
++        loaded, so that way out is gone. ``before_weights``: called with the plan of an admitted load."""
+         components = getattr(fam, "bf16_components_gb", None)
+         if not components:
+             return False
+@@ -17164,6 +17170,8 @@ class VideoBackend:
+             # The least this load can hold, so also the number a refusal names.
+             plan = _plan(transformer_gb + H3_TE_FILE_STREAM_GB + min(vae_gb, H3_VAE_BUILT_GB))
+         raise_on_unified_memory_shortfall(plan, family = family, logger = logger)
++        if before_weights is not None:
++            before_weights(plan)
+         return bool(from_file)
+ 
+     def _keeps_loras(self, loras: Any) -> bool:
+@@ -17415,6 +17423,9 @@ class VideoBackend:
+                 te_index_declined = True
+         # Keep the pre-seed free pool: re-reading after seeding double-counts hosted components.
+         preseed_memory = settled_snapshot_device_memory(umem_target)
++        from .video_minimax_h3_card_room import H3CardRoom
++
++        card_room = H3CardRoom(logger)
+         te_from_file = self._raise_on_modular_unified_shortfall(
+             fam,
+             target = umem_target,
+@@ -17425,6 +17436,13 @@ class VideoBackend:
+             te_scheme = te_scheme,
+             device_memory = preseed_memory,
+             pipe = pipe,
++            before_weights = lambda plan: card_room.take(
++                plan,
++                umem_target,
++                (repo_id, base, fetch_base),
++                free_bytes = lambda: _h3_free_device_bytes(device),
++                check = lambda: self._raise_if_video_load_superseded(_load_token),
++            ),
+         )
+         if comfy_scan is not None:
+             from .video_minimax_h3_comfy import load_h3_comfy_transformer
+@@ -17895,11 +17913,12 @@ class VideoBackend:
+                 dtype = dtype,
+                 pipe = pipe,
+             )
+-            free_before_placement = _h3_free_device_bytes(device)
++            free_before_placement = card_room.ready(lambda: _h3_free_device_bytes(device))
+             # Headroom is for the default frame count; speed "off" keeps the rotation.
+             whole_set_resident = effective_speed != SPEED_OFF and _h3_dense_denoiser_fits(
+                 whole_set_sizes, free_before_placement
+             )
++            card_room.hand_over(bool(te_from_file or whole_set_resident))
+             if te_from_file or whole_set_resident:
+                 from .video_minimax_h3_vae import place_rocm_decoder_pitch
+ 
+@@ -17917,6 +17936,7 @@ class VideoBackend:
+                     te_streamed = "file"
+                 # If it fits, skip enable_auto_cpu_offload (host RAM); pipe.to is safe at load, not mid-block.
+                 _h3_place_whole_set(pipe, device, logger)
++                card_room.placed()
+                 offload_policy = "none"
+                 # Resident and hookless, which is the condition the regional compile needs.
+                 denoiser_pinned = denoiser is not None
+diff --git a/studio/backend/core/inference/video_minimax_h3_card_room.py b/studio/backend/core/inference/video_minimax_h3_card_room.py
+new file mode 100644
+index 00000000000..3aa6b763230
+--- /dev/null
++++ b/studio/backend/core/inference/video_minimax_h3_card_room.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3 on a Windows PC whose Radeon shares the PC's memory: the card gets its memory before the files are read.
++
++The card is slow on memory that comes out of Windows' file cache, for as long as the model stays loaded
++(``windows_free_pages``). Free pages alone do not help this model: its files are as large as what it puts on the card, so
++reading them uses the free pages up while the weights move, and the last part comes out of the file cache again. So the
++load first makes room and takes the card's memory in one piece; the weights then go into that."""
++
++from __future__ import annotations
++
++import sys
++from typing import Any, Callable, Iterable, Optional
++
++from . import card_room_ahead, windows_free_pages
++
++
++class H3CardRoom:
++    """One load's memory on the card. Does nothing on every other system."""
++
++    def __init__(self, logger: Any = None) -> None:
++        self.logger = logger
++        self.free_before: Optional[int] = None
++        self.handed = 0
++
++    def take(
++        self,
++        plan: Any,
++        target: Any,
++        keep_repos: Iterable[Any],
++        free_bytes: Callable[[], Optional[int]],
++        check: Optional[Callable[[], None]] = None,
++    ) -> bool:
++        """Free pages for the weights of an admitted ``plan``, then the card's memory for them in the background."""
++        if sys.platform != "win32" or not windows_free_pages.enabled():
++            return False
++        weights = int((getattr(plan, "estimates", None) or {}).get("model_dense_mib") or 0)
++        windows_free_pages.make_room_for_load(weights, target, keep_repos, self.logger, check)
++        self.free_before = free_bytes()
++        device = getattr(target, "torch_device", None) or getattr(target, "device", None)
++        return card_room_ahead.start_bytes(weights << 20, device, self.logger)
++
++    def ready(self, free_bytes: Callable[[], Optional[int]]) -> Optional[int]:
++        """The card's free bytes for the placement; what is held for this load counts as free."""
++        if not card_room_ahead.held_bytes():
++            return free_bytes()
++        card_room_ahead.settle()
++        return self.free_before
++
++    def hand_over(self, resident: bool) -> None:
++        """Before the placement: the weights take what is held, or it goes back when they stay in RAM."""
++        if resident:
++            self.handed = card_room_ahead.hand_over()
++        else:
++            card_room_ahead.drop()
++
++    def placed(self) -> None:
++        if self.handed:
++            import torch
++            torch.cuda.empty_cache()  # blocks no weight went into: free pages again, a clip takes them first
++            self.handed = 0
+diff --git a/studio/backend/tests/test_card_room_ahead.py b/studio/backend/tests/test_card_room_ahead.py
+index e1ac314bfc5..fa60013411b 100644
+--- a/studio/backend/tests/test_card_room_ahead.py
++++ b/studio/backend/tests/test_card_room_ahead.py
+@@ -239,3 +239,57 @@ def test_a_stock_copy_gives_back_what_it_did_not_use(radeon, monkeypatch):
+     with fl.fast_upload([torch.nn.Linear(1024, 1024, bias = False)], "cuda") as staged:
+         assert staged == 0 and not radeon.emptied
+     assert radeon.emptied == [1]
++
++
++@pytest.fixture
++def h3(radeon, monkeypatch):
++    """A MiniMax-H3 load of 3 blocks on that PC; the card reads 10 blocks free less what this process holds."""
++    import core.inference.video_minimax_h3_card_room as hr
++
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setattr(hr.windows_free_pages, "make_room_for_load", lambda *a: None)
++    monkeypatch.delenv(hr.windows_free_pages.FREE_PAGES_ENV, raising = False)
++    plan = types.SimpleNamespace(estimates = {"model_dense_mib": 3 * BLOCK >> 20})
++    target = types.SimpleNamespace(device = "cuda", torch_device = "cuda:0")
++
++    def free():
++        return 10 * BLOCK - cr.held_bytes()
++
++    room = hr.H3CardRoom()
++    return types.SimpleNamespace(
++        room = room, free = free, take = lambda: room.take(plan, target, ("a/b",), free)
++    )
++
++
++def test_a_minimax_h3_load_moves_its_weights_into_what_was_taken(h3, radeon):
++    assert h3.take() is True
++    _wait()
++    # The placement decides on the card as it was: what is held is this load's own.
++    assert h3.room.ready(h3.free) == 10 * BLOCK and cr.held_bytes() == 3 * BLOCK
++    h3.room.hand_over(True)
++    assert radeon.taken == ["cuda:0"] * 3 and cr.held_bytes() == 0 and not radeon.emptied
++    h3.room.placed()
++    h3.room.placed()
++    assert radeon.emptied == [1]  # what no weight went into, once
++
++
++def test_a_minimax_h3_load_that_keeps_weights_in_ram_gives_the_room_back(h3, radeon):
++    h3.take()
++    _wait()
++    h3.room.hand_over(False)
++    assert cr.held_bytes() == 0 and radeon.emptied == [1]
++    h3.room.placed()
++    assert radeon.emptied == [1]
++
++
++@pytest.mark.parametrize("off", ["system", "switch"])
++def test_a_minimax_h3_load_elsewhere_takes_nothing(h3, radeon, monkeypatch, off):
++    if off == "system":
++        monkeypatch.setattr(sys, "platform", "linux")
++    else:
++        monkeypatch.setenv("UNSLOTH_DIFFUSION_WINDOWS_FREE_PAGES", "0")
++    assert h3.take() is False
++    assert h3.room.ready(lambda: 7) == 7
++    h3.room.hand_over(True)
++    h3.room.placed()
++    assert not radeon.taken and not radeon.emptied
+diff --git a/studio/backend/tests/test_windows_free_pages.py b/studio/backend/tests/test_windows_free_pages.py
+index 2d2d9b78d72..dda212cbab3 100644
+--- a/studio/backend/tests/test_windows_free_pages.py
++++ b/studio/backend/tests/test_windows_free_pages.py
+@@ -301,12 +301,89 @@ def test_a_stopped_load_ends_the_step(pc, monkeypatch):
+     assert W.make_room_for_load(60_000, "cuda:0", (), None, check = check) is None
+ 
+ 
++@pytest.mark.parametrize("shared", [True, False])
++def test_a_minimax_h3_clip_load_takes_the_cards_memory_before_it_reads_weights(
++    pc, monkeypatch, shared
++):
++    """The real load, up to its first weights. Free pages alone would be used up by the model's own files."""
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("diffusers")
++    from core.inference import card_room_ahead, diffusion_prequant, host_pinning, video
++    from core.inference.diffusion_memory import DeviceMemory
++
++    class FirstWeights(Exception):
++        pass
++
++    def read(*_args, **_kwargs):
++        raise FirstWeights
++
++    pipe = types.SimpleNamespace(
++        get_component_spec = lambda name: types.SimpleNamespace(
++            pretrained_model_name_or_path = "MiniMaxAI/MiniMax-H3"
++        ),
++        update_components = lambda **kwargs: None,
++        load_components = read,
++    )
++    diffusers = types.SimpleNamespace(
++        ComponentsManager = object,
++        ModularPipeline = types.SimpleNamespace(from_pretrained = lambda *a, **k: pipe),
++        MiniMaxH3Transformer3DModel = object,
++    )
++    # The PC of the measured clips: 76.8 GiB for the card, 111 GiB of RAM available, most of it cached files.
++    memory = DeviceMemory("rocm", "cuda", "unified_memory", 76_800, 78_600)
++    monkeypatch.setattr(video, "settled_snapshot_device_memory", lambda target: memory)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: shared)
++    monkeypatch.setattr(
++        diffusion_prequant,
++        "resolve_prequant_source",
++        lambda *a, **k: types.SimpleNamespace(location = "unsloth/MiniMax-H3-FP8"),
++    )
++    monkeypatch.setattr(diffusion_prequant, "load_prequantized_transformer", read)
++    ahead = []
++    real = card_room_ahead.start_bytes
++    monkeypatch.setattr(
++        card_room_ahead,
++        "start_bytes",
++        lambda total, device, logger = None: ahead.append((total >> 20, pc.free, str(device))),
++    )
++    pc.available = 113_000
++    pc.add("other/model", "other")
++    pc.add("unsloth/MiniMax-H3", "mine")
++    pc.add("unsloth/MiniMax-H3-FP8", "mine_too")
++    fam = video.detect_video_family("MiniMaxAI/MiniMax-H3")
++    with pytest.raises(FirstWeights):
++        video.VideoBackend()._load_h3_modular_pipeline(
++            diffusers = diffusers,
++            torch = torch,
++            fam = fam,
++            repo_id = fam.base_repo,
++            base = fam.base_repo,
++            kind = "pipeline",
++            dtype = torch.bfloat16,
++            device = "cuda",
++            hf_token = None,
++            memory_mode = None,
++            transformer_quant = "int8",
++            text_encoder_quant = "int8",
++            target = types.SimpleNamespace(device = "cuda", supports_model_cpu_offload = True),
++            _base_fetch_repo = "unsloth/MiniMax-H3",
++        )
++    if not shared:
++        assert not pc.dropped and not pc.taken and pc.free == 100
++        assert real(60_000 << 20, "cuda") is False  # asked, and refused by the card's kind
++        return
++    assert pc.dropped == ["other"] and pc.free == pc.taken[0]
++    # The 58 GB of weights, taken once a quarter more than that is free.
++    ((weights, free, device),) = ahead
++    assert device == "cuda" and 50_000 < weights < 60_000 and free == int(weights * 1.25)
++
++
+ def test_every_image_load_asks_before_it_reads_weights():
+     from core.inference import diffusion, diffusion_minimax_h3_image, video
+ 
+     source = inspect.getsource(diffusion.DiffusionBackend.load_pipeline)
+     assert source.index("make_room_for_load(") < source.index("start_load_prefetch(")
+-    # Not for video: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
++    # Not for the other video models: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
+     assert "make_room_for_load" not in inspect.getsource(video)
+     h3 = inspect.getsource(diffusion_minimax_h3_image.load_minimax_h3_image_pipeline)
+     assert h3.index("make_room_for_load(") < h3.index("load_h3_image_text_encoder(")
