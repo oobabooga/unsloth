@@ -1,0 +1,805 @@
+diff --git a/tests/test_decode_cuda_graphs_default.py b/tests/test_decode_cuda_graphs_default.py
+index ae4290c0a4..a0120a0835 100644
+--- a/tests/test_decode_cuda_graphs_default.py
++++ b/tests/test_decode_cuda_graphs_default.py
+@@ -507,6 +507,35 @@ def test_rocm_default_follows_the_one_launch_kernels(runtime):
+     assert G.default_covers(model("fp4")) is True
+ 
+ 
++def test_rocm_default_takes_fp8_models(runtime):
++    from unsloth.kernels import hip_runtime
++
++    def model(*dtypes):
++        m = torch.nn.Module()
++        for name, dtype in zip(("q_proj", "o_proj"), dtypes):
++            layer = torch.nn.Linear(8, 8, bias = False)
++            layer.weight = torch.nn.Parameter(torch.zeros(8, 8, dtype = dtype), requires_grad = False)
++            setattr(m, name, layer)
++        return m
++
++    fp8 = torch.float8_e4m3fn
++    runtime.setattr(torch.version, "hip", "7.1.0", raising = False)
++    runtime.setattr(G, "_card", lambda proj: 0)
++    for arch, want in (
++        ("gfx1201", True),
++        ("gfx1151", True),
++        ("gfx1100", False),
++        ("gfx1036", False),
++    ):
++        runtime.setattr(hip_runtime, "arch", lambda index, name = arch: name)
++        assert G.default_covers(model(fp8, fp8)) is want
++    runtime.setattr(hip_runtime, "arch", lambda index: "gfx1201")
++    experts = model(fp8, fp8)
++    experts.experts = torch.nn.Parameter(torch.zeros(2, 8, 8, dtype = fp8), requires_grad = False)
++    assert G.default_covers(experts) is False
++    assert G.default_covers(model(fp8, torch.bfloat16)) is False  # not measured
++
++
+ def test_the_default_asks_the_cards_the_model_is_on(runtime):
+     """A Ryzen's own graphics beside a Radeon card changes nothing for a model on the Radeon card."""
+     from unsloth.kernels import nf4_lora_rows_hip as L
+diff --git a/tests/test_gguf_lora_rows_hip.py b/tests/test_gguf_lora_rows_hip.py
+index 1116d67373..b09d42068d 100644
+--- a/tests/test_gguf_lora_rows_hip.py
++++ b/tests/test_gguf_lora_rows_hip.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+-"""A packed GGUF weight (+ LoRA) in one launch on Radeon (unsloth/kernels/gguf_lora_rows_hip.py): which calls it takes
++"""A packed GGUF or FP8 weight (+ LoRA) in one launch on Radeon (unsloth/kernels/gguf_lora_rows_hip.py): which calls it takes
+ (anywhere), its products against the reference decoder in float64 and whole layers and models (on a Radeon it supports)."""
+ 
+ import types
+@@ -54,7 +54,18 @@ def taken(monkeypatch):
+     monkeypatch.setattr(L, "_FAILED", {})
+     monkeypatch.setattr(L, "STATS", {"calls": 0, "refused": 0})
+ 
+-    def launch(X, W, ggml_type, N, A, B, scale, bias, out):
++    def launch(
++        X,
++        W,
++        ggml_type,
++        N,
++        A,
++        B,
++        scale,
++        bias,
++        out,
++        weight_scale = None,
++    ):
+         calls.append((tuple(X.shape), ggml_type, None if A is None else A.shape[0], scale))
+         return torch.zeros(X.shape[0], N, dtype = X.dtype) if out is None else out.fill_(1)
+ 
+@@ -100,7 +111,7 @@ def test_which_calls_it_takes(taken):
+     assert no(A = A.t().contiguous().t())  # rows are not side by side
+     assert no(B = B[:, :8])
+     assert no(X = X.float())
+-    assert no(X = _tensors(64, 256, 16, 17)[0])
++    assert no(X = _tensors(64, 256, 16, 129)[0])
+     assert no(bias = torch.zeros(64))
+     assert no(out = torch.zeros(4, 1, 64))  # fp32
+     assert no(out = X[:, :, :64])  # read while written
+@@ -108,7 +119,7 @@ def test_which_calls_it_takes(taken):
+         state = types.SimpleNamespace(**{**vars(state), "input_permutation": torch.arange(256)})
+     )
+     assert no(state = types.SimpleNamespace(**{**vars(state), "ggml_type": 16}))
+-    assert len(taken) == 2 and L.STATS["refused"] == 11  # 17 rows are not counted
++    assert len(taken) == 2 and L.STATS["refused"] == 11  # too many rows are not counted
+ 
+ 
+ def test_a_failure_turns_it_off(monkeypatch, taken, capsys):
+@@ -150,6 +161,35 @@ def test_the_decode_route_calls_it(monkeypatch):
+     assert P.GgufPackedState._unsloth_gguf_blocks and not P.GgufInt8PackedState._unsloth_gguf_blocks
+ 
+ 
++def test_a_short_prompt_takes_it_too(monkeypatch, taken):
++    """matmul_lora, a prompt's route in generation: not in training, under grad, for a backward or for many rows."""
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 64, 256), 12, 256, 64).eval()
++    X, A, B = _tensors(64, 256, 16, 24)
++    X, W, state, seen = X.view(2, 12, 256), layer.weight_packed, layer.mxfp4_quant_state(), []
++
++    def kernel(X, state, A, B, scale, out):
++        ok = 1 < X.shape[0] <= L.MAX_ROWS and not state.module.training
++        seen.append((tuple(X.shape), A is not None, ok))
++        return torch.zeros(X.shape[0], 64, dtype = X.dtype) if ok else None
++
++    monkeypatch.setattr(U, "_gguf_lora_prompt", kernel)
++    with torch.no_grad():
++        for a, b in ((A, B), (None, None)):
++            out = U.matmul_lora(X, W, state, a, b, 1.0, fused = False)
++            assert out.shape == (2, 12, 64) and (out == 0).all()
++        assert seen == [((24, 256), True, True), ((24, 256), False, True)]
++        U.matmul_lora(torch.randn(3, 64, dtype = X.dtype), W.t(), state, None, None, None)  # dX
++        assert len(seen) == 2
++        layer.train()
++        assert not (U.matmul_lora(X, W, state, A, B, 1.0) == 0).all() and not seen[-1][2]
++    count = len(seen)
++    U.matmul_lora(X, W, state, A, B, 1.0)
++    assert len(seen) == count
++
++
+ def test_decode_graphs_know_these_models(monkeypatch):
+     import unsloth.models._decode_graphs as G
+     from unsloth.models import gguf_packed as P
+@@ -231,6 +271,69 @@ def test_every_layer_of_a_chain_takes_it(monkeypatch, taken, rows):
+     assert [call[2] for call in taken] == [None, 16, 16] * 2 and not L._FAILED
+ 
+ 
++def _fp8(
++    N,
++    K,
++    kind,
++    dtype = torch.bfloat16,
++):
++    """FP8 weights with every code but NaN in them, and their scales."""
++    g = torch.Generator().manual_seed(N + K)
++    codes = torch.randint(0, 254, (N, K), dtype = torch.uint8, generator = g)
++    codes += (codes >= 127).to(torch.uint8)  # 0x7f and 0xff are NaN
++    shape = {"block": (-(N // -128), -(K // -128)), "row": (N, 1), "tensor": (1,)}[kind]
++    return codes.view(torch.float8_e4m3fn), (torch.rand(shape, generator = g) * 1e-4 + 1e-5).to(dtype)
++
++
++def _full_scale(S, N, K):
++    if S.numel() == 1:
++        return S.double().expand(N, K)
++    if S.shape[0] == N:
++        return S.double().view(N, 1).expand(N, K)
++    return S.double().repeat_interleave(128, 0)[:N].repeat_interleave(128, 1)[:, :K]
++
++
++def test_fp8_scales(taken):
++    for kind, layout in (("block", (128, 3)), ("row", (1, 1)), ("tensor", (300, 1))):
++        W, S = _fp8(300, 320, kind)
++        assert L._fp8_scales(W, S)[1:] == layout
++        X, A, B = _tensors(300, 320, 16, 4)
++        W, S, X, A, B = map(_on_card, (W, S, X, A, B))
++        assert L.fp8_lora_linear(X, W, S, A, B, 2.0).shape == (4, 1, 300)
++        assert L.fp8_lora_linear(X, W, S, None, None, None).shape == (4, 1, 300)
++    assert taken == [((4, 320), L.FP8, r, a) for _ in range(3) for r, a in ((16, 2.0), (None, 0.0))]
++    W, S = _fp8(300, 320, "block")
++    S.block_size = [64, 128]
++    assert L._fp8_scales(W, S) is None  # a grid of other blocks can have the same shape
++    del S.block_size
++    assert L._fp8_scales(W, S[:, :2].contiguous()) is None
++    assert L._fp8_scales(W, S.to(torch.float16)) is None
++    assert L._fp8_scales(W.t(), S) is None
++    assert L._fp8_scales(W[:, :300].contiguous(), S) is None  # K is no multiple of 64
++
++
++def test_the_decode_route_calls_it_for_fp8(monkeypatch):
++    from unsloth.kernels import utils as U
++
++    seen, now = [], {}
++
++    def kernel(X, W, weight_scale, A, B, scale, bias, out):
++        seen.append((W.dtype, weight_scale.shape, A is not None))
++        return torch.zeros(X.shape[0], 1, W.shape[0], dtype = X.dtype)
++
++    monkeypatch.setattr(U, "_gguf_lora_linear", lambda *a: pytest.fail("no GGUF weight"))
++    monkeypatch.setattr(U, "_fp8_lora_linear", kernel)
++    monkeypatch.setattr(U, "_has_active_dora_adapter", lambda proj: False)
++    monkeypatch.setattr(U, "get_lora_parameters_bias", lambda proj: now["p"])
++    W, S = _fp8(64, 256, "row")
++    X, A, B = _tensors(64, 256, 16, 4)
++    with torch.no_grad():
++        for a, b in ((A, B), (None, None)):
++            now["p"] = (W, torch.nn.Parameter(S), a, b, None if a is None else 1.0, None)
++            assert (U.fast_linear_forward(torch.nn.Linear(256, 64), X) == 0).all()
++    assert seen == [(W.dtype, (64, 1), True), (W.dtype, (64, 1), False)]
++
++
+ def _radeon():
+     if torch.version.hip is None or not torch.cuda.is_available():
+         return False
+@@ -254,7 +357,7 @@ def test_products_match_float64(monkeypatch, ggml_type, N, K, R, dtype):
+     # Random blocks have scales of any size: bring the products to about 1.
+     size = 1 / (W.norm(dim = 1).median() + 1e-30)
+     packed, g = packed.cuda(), torch.Generator().manual_seed(N + K)
+-    for rows in (1, 4, 8, 9, 16):
++    for rows in (1, 4, 8, 9, 16, 37, 128):
+         X, A, B = _tensors(N, K, max(R, 1), rows, dtype, "cuda")
+         X = X[:, 0]
+         if dtype is torch.float16:
+@@ -279,6 +382,31 @@ def test_products_match_float64(monkeypatch, ggml_type, N, K, R, dtype):
+             assert torch.equal(again, got)
+ 
+ 
++@gpu
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float32])
++@pytest.mark.parametrize("R", [0, 16, 20])
++@pytest.mark.parametrize("kind", ["block", "row", "tensor"])
++@pytest.mark.parametrize("N, K", [(32, 64), (1000, 832), (3072, 1024), (1024, 3072)])
++def test_fp8_products_match_float64(monkeypatch, N, K, kind, R, scale_dtype, dtype):
++    monkeypatch.setattr(L, "_ENV", "all")
++    codes, S = _fp8(N, K, kind, scale_dtype)
++    W = codes.float().double() * _full_scale(S, N, K)
++    scales, codes, W = (L._fp8_scales(codes, S)), codes.cuda(), W.cuda()
++    scales = (scales[0].cuda(), *scales[1:])
++    for rows in (1, 4, 9, 16):
++        X, A, B = _tensors(N, K, max(R, 1), rows, dtype, "cuda")
++        X = X[:, 0]
++        A, B = (None, None) if R == 0 else (A, B)
++        want = X.double() @ W.t()
++        if R:
++            want = want + 0.5 * (X.double() @ A.double().t()) @ B.double().t()
++        got = L.gguf_lora_rows(X, codes, L.FP8, N, A, B, 0.5, weight_scale = scales)
++        norm = want.norm(dim = 1)
++        error, best = ((t.double() - want).norm(dim = 1) / norm for t in (got, want.to(dtype)))
++        assert (error <= 1.01 * best + 1e-5).all(), (rows, error.max(), best.max())
++
++
+ @gpu
+ @pytest.mark.parametrize("rows", [1, 4])
+ @pytest.mark.parametrize("ggml_type", [12, 14], ids = ["Q4_K", "Q6_K"])
+@@ -332,3 +460,26 @@ def test_a_layer_is_closer_to_float32_than_the_old_route(monkeypatch, lora):
+             assert L.STATS["calls"] - before == (kernel is not None)
+             errors.append(((out.double() - want).norm() / want.norm()).item())
+     assert errors[0] <= 1.1 * errors[1], errors
++
++
++@gpu
++@pytest.mark.parametrize("rows", [2, 24, 128, 129])
++def test_a_prompt_is_as_close_to_float32_as_one_rounding(monkeypatch, rows):
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    monkeypatch.setattr(L, "_ENV", "all")
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 512, 1024).cuda(), 12, 1024, 512).eval()
++    X, A, B = _tensors(512, 1024, 16, rows, device = "cuda")
++    X = X.view(1, rows, 1024)
++    want = X.double() @ layer.dequantize_weight(torch.float32).double().t()
++    want = want + (X.double() @ A.double().t()) @ B.double().t()
++    before = L.STATS["calls"]
++    with torch.no_grad():
++        got = U.matmul_lora(
++            X, layer.weight_packed, layer.mxfp4_quant_state(), A.float(), B.float(), 1.0
++        )
++    assert L.STATS["calls"] - before == (rows <= L.MAX_ROWS)
++    if rows <= L.MAX_ROWS:
++        once = (want.to(torch.bfloat16).double() - want).norm()
++        assert (got.double() - want).norm() <= 1.01 * once
+diff --git a/unsloth/kernels/gguf_lora_rows_hip.py b/unsloth/kernels/gguf_lora_rows_hip.py
+index 245968ee51..617b1f727f 100644
+--- a/unsloth/kernels/gguf_lora_rows_hip.py
++++ b/unsloth/kernels/gguf_lora_rows_hip.py
+@@ -1,12 +1,15 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ """One decode step of a layer whose weight stays packed as GGUF blocks on AMD Radeon, with or without LoRA, in a single
+-launch: out[M, N] = X[M, K] @ decode(W).T + scale * (X @ A[R, K].T) @ B[N, R].T (+ bias) for 1 to 16 rows.
++launch: out[M, N] = X[M, K] @ decode(W).T + scale * (X @ A[R, K].T) @ B[N, R].T (+ bias) for 1 to 128 rows, which are
++one token of as many answers or a short prompt.
+ 
+ The design is nf4_lora_rows_hip.py's: one pass over K, matrix instructions, fp32 sums, one rounding at the end. The
+ integer codes enter the products as exact 16-bit floats; a group of 16 or 32 codes shares a scale and an offset, and those
+ multiply the group's fp32 sums, so the weight is never rounded to 16 bits. UNSLOTH_GGUF_LORA_ROWS_HIP=0 turns it off, =all
+-takes every RDNA 3 to 4 card."""
++takes every RDNA 3 to 4 card.
++
++FP8 (e4m3) weights with a scale per block, row or tensor run through it as one more type (fp8_lora_linear)."""
+ 
+ import ctypes
+ import os
+@@ -18,9 +21,11 @@ from ..rocm_build import is_rocm_torch
+ from . import hip_runtime as H
+ from . import nf4_lora_rows_hip as NF4
+ 
+-__all__ = ["gguf_lora_rows", "gguf_lora_linear", "MAX_ROWS", "STATS", "TYPES"]
++__all__ = ["gguf_lora_rows", "gguf_lora_linear", "fp8_lora_linear", "MAX_ROWS", "STATS", "TYPES"]
+ 
+-MAX_ROWS = 16
++MAX_ROWS = (
++    128  # one launch too: more workgroups; beyond, unpacking the weight once and rocBLAS wins
++)
+ MAX_RANK = 64
+ STATS = {
+     "calls": 0,
+@@ -42,6 +47,7 @@ TYPES = {
+     20: (32, 18),  # IQ4_NL
+     23: (256, 136),  # IQ4_XS
+ }
++FP8 = 1000  # no ggml type: one byte per value, the scales in a tensor of their own
+ 
+ # A lane covers 32 of a unit's 64 values of K in STEPS products. Product s takes the group (S, P) of 16 values: on gfx11 a
+ # lane has all 16 and P is its half wave; on gfx12 the two half waves share them, 8 each. A type says where a group's codes,
+@@ -56,6 +62,7 @@ _DECODE = r"""
+ #define Q6_K (TYPE == 14)
+ #define IQ4_NL (TYPE == 20)
+ #define IQ4_XS (TYPE == 23)
++#define FP8 (TYPE == 1000)
+ #if GFX == 11
+ #define GROUP_S(s) (s)
+ #define GROUP_P(s) half
+@@ -72,7 +79,7 @@ _DECODE = r"""
+ #define PART (8 * half)
+ #endif
+ #define BY_BLOCK32 (Q4_0 || Q8_0 || IQ4_NL)
+-#define SMALL_CODES (!(Q5_K || Q6_K || Q8_0))    // up to 4 bits: two codes index a table of pairs
++#define SMALL_CODES (!(Q5_K || Q6_K || Q8_0 || FP8))    // up to 4 bits: two codes index a table of pairs
+ #define OFFSETS (Q2_K || Q4_K || Q5_K || Q6_K || Q8_0)
+ #if BY_BLOCK32
+ #define BLOCK_BYTES (Q8_0 ? 34 : 18)
+@@ -81,7 +88,7 @@ _DECODE = r"""
+ #endif
+ 
+ struct Packed {
+-#if Q8_0
++#if Q8_0 || FP8
+   u32 low[2][PLACES][CODES];
+ #else
+   u32 low[1][PLACES][CODES];
+@@ -100,7 +107,7 @@ __device__ __forceinline__ float half_float(u32 v) { return (float)__builtin_bit
+ 
+ // First of the 16 values of group s in the row, u counts units of 64.
+ __device__ __forceinline__ int start(int u, int half, int s) {
+-#if Q4_K || Q5_K || Q8_0
++#if Q4_K || Q5_K || Q8_0 || FP8
+   return 64 * u + 32 * GROUP_S(s) + 16 * GROUP_P(s) + PART;
+ #elif Q2_K || Q3_K || Q6_K
+   return 128 * (u >> 1) + 64 * GROUP_S(s) + 32 * (u & 1) + 16 * GROUP_P(s) + PART;
+@@ -110,7 +117,9 @@ __device__ __forceinline__ int start(int u, int half, int s) {
+ }
+ 
+ __device__ __forceinline__ void fetch(const unsigned char* row, int u, int half, Packed& t) {
+-#if BY_BLOCK32
++#if FP8
++  const unsigned char* b = row + (size_t)64 * u;
++#elif BY_BLOCK32
+   const unsigned char* b = row + (size_t)(2 * u) * BLOCK_BYTES;
+ #else
+   const unsigned char* b = row + (size_t)(u >> 2) * BLOCK_BYTES;
+@@ -125,6 +134,9 @@ __device__ __forceinline__ void fetch(const unsigned char* row, int u, int half,
+ #if Q8_0
+       t.low[0][q][i] = word(b + 2 + 16 * P + at);
+       t.low[1][q][i] = word(b + 36 + 16 * P + at);
++#elif FP8
++      t.low[0][q][i] = word(b + 16 * P + at);
++      t.low[1][q][i] = word(b + 32 + 16 * P + at);
+ #elif Q4_0 || IQ4_NL
+       t.low[0][q][i] = word(b + 18 * P + 2 + at);
+ #elif IQ4_XS
+@@ -170,6 +182,8 @@ __device__ __forceinline__ void scales(const Packed& t, int u, int half, int s,
+   offset = 0.0f;
+ #if Q8_0
+   scale = half_float(t.head[S]), offset = -128.0f * scale;
++#elif FP8
++  scale = 256.0f * __builtin_bit_cast(float, t.head[0]);
+ #elif Q4_0 || IQ4_NL
+   scale = half_float(t.head[AT(s)]);
+ #elif Q4_K || Q5_K
+@@ -200,6 +214,8 @@ __device__ __forceinline__ u32 codes(const Packed& t, int u, int half, int s, in
+   const int v = u & 3, S = GROUP_S(s), q = AT(s);
+ #if Q8_0
+   return t.low[S][q][i] ^ 0x80808080u;
++#elif FP8
++  return t.low[S][q][i];
+ #elif Q2_K
+   return (t.low[0][q][i] >> (4 * S + 2 * (v & 1))) & 0x03030303u;
+ #elif Q3_K
+@@ -214,6 +230,14 @@ __device__ __forceinline__ u32 codes(const Packed& t, int u, int half, int s, in
+ #endif
+ }
+ 
++#if FP8
++// Two e4m3 values, each a byte of the low half of q, as fp16 numbers 2^-8 as large: exact, also for the subnormal ones.
++__device__ __forceinline__ u32 halves(u32 q) {
++  const u32 v = (q & 255) | ((q & 0xff00) << 8);
++  return ((v & 0x00800080u) << 8) | ((v & 0x007f007fu) << 7);
++}
++#endif
++
+ // What a small code stands for; the bigger ones are taken as they are.
+ __device__ __forceinline__ float value(int code) {
+ #if IQ4_NL || IQ4_XS
+@@ -223,6 +247,8 @@ __device__ __forceinline__ float value(int code) {
+   return (float)(code - 8);
+ #elif Q3_K
+   return (float)(code - 4);
++#elif FP8
++  return half_float(halves(code));
+ #else
+   return (float)code;
+ #endif
+@@ -241,13 +267,25 @@ __device__ __forceinline__ u32 two(u32 a, u32 b) {  // two codes as 16-bit float
+          ((u32)__builtin_bit_cast(unsigned short, (_Float16)(float)b) << 16);
+ #endif
+ }
++"""
++    + r"""
++#if FP8
++__device__ __forceinline__ u32 two8(u32 q) {  // the same for two FP8 codes
++#if BF16
++  const u32 h = halves(q);
++  return (__builtin_bit_cast(u32, half_float(h & 65535)) >> 16) | (__builtin_bit_cast(u32, half_float(h >> 16)) & 0xffff0000u);
++#else
++  return halves(q);
++#endif
++}
++#endif
+ """
+     + NF4._BOTH_HALVES
+     + r"""
+ extern "C" __global__ void __launch_bounds__(SPLIT * 32) gguf_lora_rows(
+     const unsigned short* __restrict__ X, const unsigned char* __restrict__ W, const unsigned short* __restrict__ bias,
+     unsigned short* __restrict__ Y, const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
+-    float alpha, int M, int N, int K, int R, int stride, int step, int row_bytes) {
++    float alpha, int M, int N, int K, int R, int stride, int step, int row_bytes, const void* __restrict__ S, int every, int across) {
+ #if SMALL_CODES
+   __shared__ u32 lut[256];
+ #endif
+@@ -275,7 +313,14 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) gguf_lora_rows(
+   auto load = [&](int i, Loaded& t) {
+     const int u = unit(i);
+ #pragma unroll
+-    for (int n = 0; n < WN; n++) fetch(W + (size_t)min(bn + 16 * n + col, N - 1) * row_bytes, u, half, t.w[n]);
++    for (int n = 0; n < WN; n++) {
++      const int at = min(bn + 16 * n + col, N - 1);
++      fetch(W + (size_t)at * row_bytes, u, half, t.w[n]);
++#if FP8
++      const int g = at / every * across + (across > 1 ? u >> 1 : 0);  // blocks of 128 along K, else one scale per row
++      t.w[n].head[0] = SCALE16 ? (u32)((const unsigned short*)S)[g] << 16 : ((const u32*)S)[g];
++#endif
++    }
+ #pragma unroll
+     for (int m = 0; m < WM; m++) {
+       const unsigned short* x = X + (size_t)min(bm + m * ROWS + row, M - 1) * step;
+@@ -326,6 +371,8 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) gguf_lora_rows(
+ #if SMALL_CODES
+             const u32 near = q | (q >> 4);
+             b[2 * c] = lut[near & 255], b[2 * c + 1] = lut[(near >> 16) & 255];
++#elif FP8
++            b[2 * c] = two8(q & 65535), b[2 * c + 1] = two8(q >> 16);
+ #else
+             b[2 * c] = two(q & 255, (q >> 8) & 255), b[2 * c + 1] = two((q >> 16) & 255, q >> 24);
+ #endif
+@@ -380,15 +427,23 @@ def _config(K):
+     return 1, 2, split
+ 
+ 
+-def _kernel(index, bf16, ggml_type, config, rank_tiles):
++def _kernel(index, bf16, ggml_type, config, rank_tiles, scale16):
+     wm, wn, split = config
+     return H.function(
+         _KERNELS,
+-        (index, bf16, ggml_type, config, rank_tiles),
++        (index, bf16, ggml_type, config, rank_tiles, scale16),
+         index,
+         "gguf_lora_rows",
+         H.MATRIX_OPS + _DECODE + _BODY,
+-        {"BF16": bf16, "TYPE": ggml_type, "WM": wm, "WN": wn, "SPLIT": split, "RT": rank_tiles},
++        {
++            "BF16": bf16,
++            "TYPE": ggml_type,
++            "WM": wm,
++            "WN": wn,
++            "SPLIT": split,
++            "RT": rank_tiles,
++            "SCALE16": scale16,
++        },
+     )
+ 
+ 
+@@ -398,6 +453,7 @@ def _arguments():
+     if kept is None:
+         values = [ctypes.c_void_p() for _ in range(6)] + [ctypes.c_float()]
+         values += [ctypes.c_int() for _ in range(7)]
++        values += [ctypes.c_void_p(), ctypes.c_int(), ctypes.c_int()]
+         pointers = (ctypes.c_void_p * len(values))(
+             *(ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in values)
+         )
+@@ -417,13 +473,15 @@ def gguf_lora_rows(
+     scale = 1.0,
+     bias = None,
+     out = None,
++    weight_scale = None,
+ ):
+     """X [M, K], W the packed rows [N, bytes], A [R, K] and B [N, R] or None, bias [N] or None; one 16-bit dtype. X and
+-    out [M, N] may have a row stride (X a multiple of 64), the rest is contiguous. None where the kernel does not apply."""
++    out [M, N] may have a row stride (X a multiple of 64), the rest is contiguous. For FP8, W [N, K] and weight_scale (scales, rows per scale, scales per row). None where the
++    kernel does not apply."""
+     M, K = X.shape
+     R = 0 if A is None else A.shape[0]
+     index = X.device.index
+-    block = TYPES.get(ggml_type)
++    block = (64, 64) if ggml_type == FP8 else TYPES.get(ggml_type)
+     if (
+         block is None
+         or not 0 < M <= MAX_ROWS
+@@ -437,7 +495,10 @@ def gguf_lora_rows(
+     gfx = 12 if H.arch(index).startswith("gfx12") else 11
+     config = _config(K)
+     with torch.cuda.device(index):
+-        function = _kernel(index, X.dtype is torch.bfloat16, ggml_type, config, max(1, -(R // -16)))
++        S, every, across = weight_scale or (None, 1, 1)
++        half = S is not None and S.dtype is torch.bfloat16
++        ranks = max(1, -(R // -16))
++        function = _kernel(index, X.dtype is torch.bfloat16, ggml_type, config, ranks, half)
+         if out is None:
+             out = torch.empty((M, N), dtype = X.dtype, device = X.device)
+         stride = out.stride(0) if M > 1 else N
+@@ -446,6 +507,7 @@ def gguf_lora_rows(
+         for slot, tensor in zip(values, (X, W, bias, out, A, B)):
+             slot.value = None if tensor is None else tensor.data_ptr()
+         numbers = (scale, M, N, K, R, stride, step, K // block[0] * block[1])
++        numbers += (None if S is None else S.data_ptr(), every, across)
+         for slot, value in zip(values[6:], numbers):
+             slot.value = value
+         code = launch(
+@@ -477,23 +539,92 @@ def gguf_lora_linear(
+ ):
+     """X [M, 1, K] through a packed GGUF weight (models/gguf_packed.GgufPackedState) with LoRA A [R, K], B [N, R] if given,
+     or None: the caller runs base and LoRA one by one. Written to `out` [M, 1, N] if given. No gradient flows through it."""
+-    device = X.device
+-    if (
+-        X.shape[0] > MAX_ROWS
+-        or X.shape[1] != 1
+-        or device.type != "cuda"
+-        or not runs_on(device.index)
+-    ):
++    if not _asked(X):
+         return None
+-    W, dtype, ggml_type = state.packed, X.dtype, int(state.ggml_type)
+     N, K = (int(n) for n in state.shape)
++    ggml_type = int(state.ggml_type)
++    W = state.packed
+     if (
+         ggml_type not in TYPES
+-        or dtype not in (torch.bfloat16, torch.float16)
+         or state.input_permutation is not None
+-        or W.device != device
++        or W.device != X.device
+         or not W.is_contiguous()
+         or K % max(64, TYPES[ggml_type][0])
++    ):
++        STATS["refused"] += 1
++        return None
++    return _one_launch(X, W, ggml_type, N, K, A, B, scale, bias, out)
++
++
++def fp8_lora_linear(
++    X,
++    W,
++    weight_scale,
++    A = None,
++    B = None,
++    scale = 1.0,
++    bias = None,
++    out = None,
++):
++    """gguf_lora_linear for an FP8 weight W [N, K] with one scale per block of 128 by 128, per row, or for all of it."""
++    if not _asked(X):
++        return None
++    scales = _fp8_scales(W, weight_scale)
++    if scales is None:
++        STATS["refused"] += 1
++        return None
++    return _one_launch(X, W, FP8, *W.shape, A, B, scale, bias, out, scales)
++
++
++def _fp8_scales(W, S):
++    """(scales, rows of W per scale, scales per row), None for a layout the kernel does not take."""
++    if not (
++        isinstance(S, torch.Tensor)
++        and S.dtype in (torch.bfloat16, torch.float32)
++        and S.device == W.device
++        and S.is_contiguous()
++        and W.dim() == 2
++        and W.is_contiguous()
++        and W.shape[1] % 64 == 0
++    ):
++        return None
++    N, K = W.shape
++    if S.numel() == 1:
++        return S, N, 1
++    if S.shape in ((N,), (N, 1)):
++        return S, 1, 1
++    block = getattr(S, "block_size", None) or getattr(W, "block_size", None)
++    if list(block or (128, 128)) == [128, 128] and S.shape == (-(N // -128), -(K // -128)):
++        return S, 128, S.shape[1]
++    return None
++
++
++def _asked(X):
++    device = X.device
++    return (
++        X.shape[0] <= MAX_ROWS
++        and X.shape[1] == 1
++        and device.type == "cuda"
++        and runs_on(device.index)
++    )
++
++
++def _one_launch(
++    X,
++    W,
++    ggml_type,
++    N,
++    K,
++    A,
++    B,
++    scale,
++    bias,
++    out,
++    weight_scale = None,
++):
++    device, dtype = X.device, X.dtype
++    if (
++        dtype not in (torch.bfloat16, torch.float16)
+         or not NF4._rows(X, K)
+         or (bias is not None and not NF4._plain(bias, dtype, device))
+         or (out is not None and not NF4._writable(out, X, N))
+@@ -526,13 +657,14 @@ def gguf_lora_linear(
+             0.0 if A is None else float(scale),  # None without an active adapter
+             bias,
+             None if out is None else out[:, 0],
++            weight_scale,
+         )
+     except torch.OutOfMemoryError:
+         raise
+     except Exception as error:
+         _FAILED[device.index] = error
+         print(
+-            f"Unsloth: the one launch GGUF kernel for Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
++            f"Unsloth: the one launch kernel for packed GGUF and FP8 weights on Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
+             "generation uses the slower one."
+         )
+         return None
+@@ -544,3 +676,23 @@ def gguf_lora_linear(
+     if not out.is_inference():
+         torch.autograd.graph.increment_version(out)  # autograd does not see the kernel's write
+     return out
++
++
++def gguf_lora_prompt(
++    X,
++    state,
++    A,
++    B,
++    scale,
++    out = None,
++):
++    """The same for a prompt's rows X [M, K] in generation. None: too many rows, a layer in training, or as above."""
++    if not 1 < X.shape[0] <= MAX_ROWS or X.device.type != "cuda" or state.module.training:
++        return None
++    if A is not None and (A.dtype is not X.dtype or B.dtype is not X.dtype):
++        from .utils import _fast_lora_weights
++        A, B = _fast_lora_weights(A, B, X.dtype)
++    done = gguf_lora_linear(
++        X[:, None], state, A, B, scale, None, None if out is None else out[:, None]
++    )
++    return None if done is None else done[:, 0]
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 798ed5690c..4672ff18d0 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -843,11 +843,13 @@ if (
+             _ROCM_SKINNY_LINEAR = True
+     except Exception:
+         pass
+-_nf4_lora_linear = _gguf_lora_linear = None
++_nf4_lora_linear = _gguf_lora_linear = _gguf_lora_prompt = _fp8_lora_linear = None
+ if _is_rocm_torch(torch):
+     try:
+         from .nf4_lora_rows_hip import nf4_lora_linear as _nf4_lora_linear
++        from .gguf_lora_rows_hip import fp8_lora_linear as _fp8_lora_linear
+         from .gguf_lora_rows_hip import gguf_lora_linear as _gguf_lora_linear
++        from .gguf_lora_rows_hip import gguf_lora_prompt as _gguf_lora_prompt
+     except Exception:
+         pass
+ _INT8_DECODE = False
+@@ -2580,8 +2582,15 @@ def fast_linear_forward(
+     if (
+         _gguf_lora_linear is not None
+         and temp_lora is None
+-        and bsz <= 16
+-        and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++        and bsz <= 128
++        and (
++            getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++            or (
++                bsz <= 16
++                and W.dtype is torch.float8_e4m3fn
++                and isinstance(W_quant, torch_Tensor)
++            )
++        )
+         and (lora_A is None) == (lora_B is None)
+         and not _is_compiling()
+         and not (
+@@ -2592,11 +2601,14 @@ def fast_linear_forward(
+             )
+         )
+     ):
+-        # Radeon: the same for a weight that stays packed as GGUF blocks, with or without LoRA.
++        # Radeon: the same for a weight that stays packed as GGUF blocks or is FP8, with or without LoRA.
+         A = B = None
+         if lora_A is not None:
+             A, B = lora_cast = _fast_lora_weights(lora_A, lora_B, X.dtype)
+-        fused = _gguf_lora_linear(X, W_quant, A, B, lora_S, bias, out)
++        if W.dtype is torch.float8_e4m3fn:
++            fused = _fp8_lora_linear(X, W, W_quant, A, B, lora_S, bias, out)
++        else:
++            fused = _gguf_lora_linear(X, W_quant, A, B, lora_S, bias, out)
+         if fused is not None:
+             return fused
+     if W_quant is None and temp_lora is None and _ROCM_SKINNY_LINEAR and not _is_compiling():
+@@ -3034,6 +3046,18 @@ def matmul_lora(
+         reshape = True
+     else:
+         reshape = False
++    if (
++        _gguf_lora_prompt is not None
++        and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++        and not torch.is_grad_enabled()
++        and not _is_compiling()
++        and W.stride(-1) == 1  # the blocks, not their transposed view for a backward
++        and (A is None) == (B is None)
++    ):
++        # Radeon: a short prompt goes through a packed GGUF layer in one launch, the LoRA before the one rounding.
++        done = _gguf_lora_prompt(X, W_quant, A, B, s, out)
++        if done is not None:
++            return done.view(batch, seq_len, -1) if reshape else done
+     if XA is not None and XA.dim() == 3:
+         XA = XA.reshape(-1, XA.shape[-1])
+     # Every branch below writes `out` before the LoRA term reads XA: recompute a caller's XA that shares it.
+diff --git a/unsloth/models/_decode_graphs.py b/unsloth/models/_decode_graphs.py
+index ed706ba6f4..bcc9e0aaf0 100644
+--- a/unsloth/models/_decode_graphs.py
++++ b/unsloth/models/_decode_graphs.py
+@@ -196,8 +196,8 @@ def _fma_gguf_experts(model):
+ def default_covers(model):
+     """Whether graph decode chosen by the unset default was measured for this model. On ROCm that is a model whose
+     projections run as one launch each: 16-bit weights (rocm_skinny_linear), NF4 weights with LoRA, where a few layers
+-    may be 16-bit (nf4_lora_rows_hip), or packed GGUF ones without expert stacks (gguf_lora_rows_hip). The rest decodes
+-    eagerly there unless UNSLOTH_DECODE_CUDA_GRAPHS=1.
++    may be 16-bit (nf4_lora_rows_hip), or packed GGUF ones without expert stacks (gguf_lora_rows_hip); and one with FP8
++    weights and no expert stacks. The rest decodes eagerly there unless UNSLOTH_DECODE_CUDA_GRAPHS=1.
+     On NVIDIA CUDA a packed GGUF MoE below sm80 decodes eagerly too (_fma_gguf_experts)."""
+     if ENABLED is not None:
+         return True
+@@ -215,7 +215,12 @@ def default_covers(model):
+             _projection_kind(model),
+             {_card(m) for m in _projections(model)} - {None},
+         )
+-    ok = {"16bit": _rocm_16bit_ok, "nf4": _rocm_nf4_ok, "gguf": _rocm_gguf_ok}.get(kind)
++    ok = {
++        "16bit": _rocm_16bit_ok,
++        "nf4": _rocm_nf4_ok,
++        "gguf": _rocm_gguf_ok,
++        "fp8": _rocm_gguf_ok,
++    }.get(kind)
+     if ok is None or (kind == "nf4" and not hasattr(first, "base_layer")):
+         return False
+     return bool(cards) and all(ok(index) for index in cards)
+@@ -235,7 +240,8 @@ def _projections(model):
+ 
+ def _projection_kind(model):
+     """ "16bit": all projections hold plain 16-bit weights, "nf4": bitsandbytes NF4 ones too, "gguf": all are packed GGUF
+-    ones of a type with a one-launch kernel on Radeon and no experts are packed, "other": anything else."""
++    ones of a type with a one-launch kernel on Radeon, "fp8": all are FP8 (both without expert stacks), "other":
++    anything else."""
+     kinds = {_weight_kind(base) for base in _projections(model)} or {"16bit"}
+     if kinds == {"16bit", "nf4"}:
+         return "nf4"
+@@ -244,6 +250,8 @@ def _projection_kind(model):
+         getattr(p, "packed_format", None) == "gguf" and p.dim() == 3 for p in model.parameters()
+     ):
+         return "other"
++    if kinds == {"fp8"} and any(p.dim() == 3 for p in model.parameters()):
++        return "other"
+     return kinds.pop() if len(kinds) == 1 else "other"
+ 
+ 
+@@ -263,6 +271,8 @@ def _weight_kind(base):
+     if state is not None and getattr(state, "quant_type", None) == "nf4":
+         return "nf4"
+     plain = type(weight) in (torch.Tensor, torch.nn.Parameter) and state is None
++    if plain and weight.dtype is torch.float8_e4m3fn:
++        return "fp8"
+     return "16bit" if plain and weight.dtype in (torch.float16, torch.bfloat16) else "other"
+ 
+ 
