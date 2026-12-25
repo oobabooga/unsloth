@@ -1,0 +1,321 @@
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 381ddf409c1..24d6ae03c78 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -1826,8 +1826,6 @@ def _sync_rocm_flash_baseline() -> None:
+         ROCM_FLASH_ADMISSIONS.clear()
+         _ROCM_FLASH_BUCKETS.clear()
+         _ROCM_FLASH_STORED_MISSES.clear()
+-        _ROCM_FLASH_SEGMENTS_MEMO.clear()
+-        _ROCM_FLASH_TRACED_KEYS.clear()
+         _ROCM_FLASH_BASELINE[0] = current
+ 
+ 
+@@ -1945,7 +1943,30 @@ def _rocm_flash_length_reason(query: Any, key: Any) -> Optional[str]:
+     )
+ 
+ 
+-def _rocm_flash_traced_reason(
++def _once_per_trace(fn: Any, *args: Any) -> Any:
++    """``fn(*args)``, answered once per compile. After a graph break Dynamo traces the frame again and every call must
++    answer as before (else SpeculationLogDivergence), though the trace itself, or another thread, has found new
++    verdicts since. The answers live on torch's compile context: one object for all attempts, gone after the last."""
++    try:
++        from torch._guards import CompileContext
++
++        context = CompileContext.try_get()
++        if context is None:
++            return fn(*args)
++        answers = context.__dict__.setdefault("_unsloth_trace_answers", {})
++    except Exception:  # noqa: BLE001 - torch moved it: ask every time
++        return fn(*args)
++    key = (fn, args)
++    if key not in answers:
++        answers[key] = fn(*args)
++    return answers[key]
++
++
++def _rocm_flash_traced_reason(*args: Any) -> Optional[str]:
++    return _once_per_trace(_rocm_flash_traced_reason_now, *args)
++
++
++def _rocm_flash_traced_reason_now(
+     raw_device: str,
+     dtype_name: str,
+     heads: int,
+@@ -1968,30 +1989,11 @@ def _rocm_flash_traced_reason(
+         dtype = getattr(torch, dtype_name.rpartition(".")[2], None)
+         if not isinstance(dtype, torch.dtype):
+             return "compiled or captured"
+-        before = set(_ROCM_FLASH_BUCKETS)
+-        try:
+-            return _rocm_flash_bucket_reason(
+-                device, dtype, geometries, q_bucket, kv_bucket, b_bucket
+-            )
+-        finally:
+-            _ROCM_FLASH_TRACED_KEYS.update(set(_ROCM_FLASH_BUCKETS) - before)
++        return _rocm_flash_bucket_reason(device, dtype, geometries, q_bucket, kv_bucket, b_bucket)
+     except Exception:  # noqa: BLE001
+         return "compiled or captured"
+ 
+ 
+-# Dynamo replays a frame after a graph break, so segments must answer as on the first pass (else
+-# SpeculationLogDivergence, Wan2.2 on gfx1151). Key excludes verdicts added by traced calls.
+-_ROCM_FLASH_TRACED_KEYS: set = set()
+-_ROCM_FLASH_SEGMENTS_MEMO: dict = {}
+-
+-
+-def _rocm_flash_segments_key(args: tuple) -> tuple:
+-    known = frozenset(
+-        (k, v) for k, v in _ROCM_FLASH_BUCKETS.items() if k not in _ROCM_FLASH_TRACED_KEYS
+-    )
+-    return (*args, id(_active_rocm_flash_gate()), known)
+-
+-
+ # Traced query lengths are routed by segments up to this many tokens; longer ones guard on their own bucket.
+ _ROCM_FLASH_SEGMENT_LIMIT = 1 << 22
+ # Admission keys with no stored verdict at first stored-only lookup (later verdicts reach the per-bucket route).
+@@ -2028,7 +2030,11 @@ def _rocm_flash_bucket_known(
+     return verdict
+ 
+ 
+-def _rocm_flash_traced_segments(
++def _rocm_flash_traced_segments(*args: Any) -> tuple:
++    return _once_per_trace(_rocm_flash_traced_segments_now, *args)
++
++
++def _rocm_flash_traced_segments_now(
+     raw_device: str,
+     dtype_name: str,
+     heads: int,
+@@ -2042,30 +2048,6 @@ def _rocm_flash_traced_segments(
+     own (``known`` False). ``kv_bucket`` None means keys are as long as queries. Run in plain Python while Dynamo
+     traces (constant-marked like ``_rocm_flash_traced_reason``); ``()`` when anything is odd (the caller falls back
+     to the per-bucket route)."""
+-    args = (raw_device, dtype_name, heads, head_dim, geometries, kv_bucket, b_bucket)
+-    try:
+-        key = _rocm_flash_segments_key(args)
+-        if key in _ROCM_FLASH_SEGMENTS_MEMO:
+-            return _ROCM_FLASH_SEGMENTS_MEMO[key]
+-        segments = _rocm_flash_traced_segments_uncached(*args)
+-        # Under both keys: reading stored verdicts while building the segments moves the key itself.
+-        _ROCM_FLASH_SEGMENTS_MEMO[key] = _ROCM_FLASH_SEGMENTS_MEMO[
+-            _rocm_flash_segments_key(args)
+-        ] = segments
+-        return segments
+-    except Exception:  # noqa: BLE001
+-        return ()
+-
+-
+-def _rocm_flash_traced_segments_uncached(
+-    raw_device: str,
+-    dtype_name: str,
+-    heads: int,
+-    head_dim: int,
+-    geometries: tuple,
+-    kv_bucket: Optional[int],
+-    b_bucket: int,
+-) -> tuple:
+     try:
+         import torch
+ 
+diff --git a/studio/backend/core/inference/diffusion_speed.py b/studio/backend/core/inference/diffusion_speed.py
+index e11c97a070b..ed181c78f3d 100644
+--- a/studio/backend/core/inference/diffusion_speed.py
++++ b/studio/backend/core/inference/diffusion_speed.py
+@@ -1924,6 +1924,12 @@ def is_compile_failure(exc: BaseException) -> bool:
+         kinds.append(InductorError)
+     except Exception:  # noqa: BLE001
+         pass
++    try:
++        # An AssertionError, which dynamo passes on unwrapped: its second trace of a frame took another path.
++        from torch._dynamo.symbolic_convert import SpeculationLogDivergence
++        kinds.append(SpeculationLogDivergence)
++    except Exception:  # noqa: BLE001 - torch before 2.7
++        pass
+     return bool(kinds) and isinstance(exc, tuple(kinds))
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_attention_rocm_flash.py b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+index fed75b1f366..859680c3c71 100644
+--- a/studio/backend/tests/test_diffusion_attention_rocm_flash.py
++++ b/studio/backend/tests/test_diffusion_attention_rocm_flash.py
+@@ -44,8 +44,6 @@ def _clean(monkeypatch, tmp_path):
+     monkeypatch.setattr(att, "_ROCM_FLASH_LOCAL", __import__("threading").local(), raising = False)
+     monkeypatch.setattr(att, "_ROCM_FLASH_BUCKETS", {}, raising = False)
+     monkeypatch.setattr(att, "_ROCM_FLASH_STORED_MISSES", set(), raising = False)
+-    monkeypatch.setattr(att, "_ROCM_FLASH_SEGMENTS_MEMO", {}, raising = False)
+-    monkeypatch.setattr(att, "_ROCM_FLASH_TRACED_KEYS", set(), raising = False)
+     monkeypatch.setattr(att, "_ROCM_FLASH_BASELINE", [None], raising = False)
+     monkeypatch.setattr(att, "_rocm_flash_probe_fits", lambda device, need: True, raising = False)
+     monkeypatch.setattr(att, "_ROCM_FLASH_ROUTED", {})
+@@ -2644,37 +2642,103 @@ def test_traced_probe_survives_a_dynamo_restart_of_the_frame(monkeypatch):
+     q8 = torch.zeros(1, 9000, 2, 16, dtype = torch.bfloat16)
+     assert float(compiled(q8).flatten()[0]) == 1.0
+     assert timed == [4096, 8192]
+-    # A later trace after an eager verdict sees it: the key moves with verdicts the traced calls did not add.
++    # A later trace times its own bucket.
+     q16 = torch.zeros(1, 17000, 2, 16, dtype = torch.bfloat16)
+     assert float(compiled(q16).flatten()[0]) == -1.0
+     torch._dynamo.reset()
+ 
+ 
+-def test_a_new_sdpa_baseline_drops_the_memoized_segments(monkeypatch):
+-    # A load that changes the enabled native SDPA kernels clears the verdicts; the traced segments built from the old
+-    # verdicts must go with them, or a later trace would bake the old baseline's route into its graph.
+-    att._ROCM_FLASH_BUCKETS[("cuda:0", "torch.bfloat16", 32, 2, 16, 4096, 4096, 1)] = True
+-    monkeypatch.setattr(att, "_native_sdpa_baseline", lambda: "sdpa-A")
+-    att._sync_rocm_flash_baseline()
+-    att._ROCM_FLASH_SEGMENTS_MEMO[("stale",)] = ((8192, 4096, True, None),)
+-    att._ROCM_FLASH_TRACED_KEYS.add(("cuda:0", "torch.bfloat16", 32, 2, 16, 8192, 8192, 1))
+-    monkeypatch.setattr(att, "_native_sdpa_baseline", lambda: "sdpa-B")
+-    att._sync_rocm_flash_baseline()
+-    assert att._ROCM_FLASH_SEGMENTS_MEMO == {} and att._ROCM_FLASH_TRACED_KEYS == set()
+-    assert att._ROCM_FLASH_BUCKETS == {}
+-
+-
+-def test_segments_memo_key_follows_eager_verdicts_not_traced_ones(monkeypatch):
+-    args = ("cuda:0", "torch.bfloat16", 2, 16, ((32, 2, 16),), None, 1)
+-    k0 = att._rocm_flash_segments_key(args)
+-    traced = ("cuda:0", "torch.bfloat16", 32, 2, 16, 8192, 8192, 1)
+-    att._ROCM_FLASH_BUCKETS[traced] = True
+-    att._ROCM_FLASH_TRACED_KEYS.add(traced)
+-    assert (
+-        att._rocm_flash_segments_key(args) == k0
+-    )  # a traced call's verdict keeps the key (Dynamo restart)
+-    att._ROCM_FLASH_BUCKETS[("cuda:0", "torch.bfloat16", 32, 2, 16, 16384, 16384, 1)] = False
+-    assert att._rocm_flash_segments_key(args) != k0  # an eager / stored verdict moves it
++class _CompiledCrossDitWithBreak(_CompiledDit):
++    """Self attention, then attention to a text of its own length, then a graph break (a Wan block)."""
++
++    def forward(self, q, text):
++        import torch
++
++        out = self._guarded(q, q, q, None)
++        out = self._guarded(out, text, text, None)
++        torch._dynamo.graph_break()
++        return out * 1
++
++
++def _cross_env(monkeypatch):
++    env = _compiled_env(
++        monkeypatch, True, {4096: 70.0, 8192: 70.0, 16384: 90.0}, _CompiledCrossDitWithBreak
++    )
++    # Short queries against the 512 text tokens stay native untimed, as in Wan 14B.
++    monkeypatch.setattr(att, "_native_sdpa_fused_serves", lambda *a: True)
++    monkeypatch.setattr(
++        att,
++        "_rocm_flash_attention_share",
++        lambda geometry, tokens, kv: 0.02 if (tokens, kv) == (256, 512) else 0.5,
++    )
++    return env
++
++
++@pytest.mark.parametrize("length", [9000, 17000])
++def test_a_verdict_of_the_text_attention_keeps_the_self_attention_route(monkeypatch, length):
++    # The text attention's own route finds a verdict while the block is traced. After the graph break Dynamo traces the
++    # block again, and the self attention must get its first answer (Wan2.2 A14B on gfx1151: SpeculationLogDivergence).
++    torch, dit, timed = _cross_env(monkeypatch)
++    torch._dynamo.reset()
++    compiled = torch.compile(dit, backend = "eager")
++    q = torch.zeros(1, length, 2, 16, dtype = torch.bfloat16)
++    text = torch.zeros(1, 512, 2, 16, dtype = torch.bfloat16)
++    bucket = 8192 if length == 9000 else 16384
++    expected = 2.0 if bucket == 8192 else -2.0
++    assert float(compiled(q, text).flatten()[0]) == expected
++    assert timed == [4096, bucket, bucket]  # at the load, self attention, text attention
++    # The next size is a new trace: it knows what the first one found, and times only its own.
++    other = 17000 if length == 9000 else 9000
++    q = torch.zeros(1, other, 2, 16, dtype = torch.bfloat16)
++    assert float(compiled(q, text).flatten()[0]) == -expected
++    assert len(timed) == 5
++    torch._dynamo.reset()
++
++
++def test_verdicts_of_another_thread_keep_the_routes_of_a_running_trace(monkeypatch):
++    # An eager call elsewhere (a second card's replica) may settle a size while this block is traced.
++    class _Dit(_CompiledDitWithBreak):
++        def forward(self, q):
++            out = self._guarded(q, q, q, None)
++            _settle_elsewhere()
++            __import__("torch")._dynamo.graph_break()
++            return out * 1
++
++    torch, dit, timed = _compiled_env(monkeypatch, True, {4096: 70.0, 8192: 70.0}, _Dit)
++    torch._dynamo.reset()
++    compiled = torch.compile(dit, backend = "eager")
++    q = torch.zeros(1, 9000, 2, 16, dtype = torch.bfloat16)
++    assert float(compiled(q).flatten()[0]) == 1.0
++    assert att._ROCM_FLASH_BUCKETS[_ELSEWHERE] is False
++    torch._dynamo.reset()
++
++
++_ELSEWHERE = ("cuda:0", "torch.bfloat16", 32, 2, 16, 16384, 16384, 1)
++
++
++@__import__("torch").compiler.assume_constant_result
++def _settle_elsewhere():
++    att._ROCM_FLASH_BUCKETS[_ELSEWHERE] = False
++
++
++def test_a_trace_keeps_its_answers_and_the_next_one_asks_again():
++    guards = pytest.importorskip("torch._guards")
++    asked = []
++
++    def ask(*args):
++        asked.append(args)
++        return len(asked)
++
++    with guards.compile_context(guards.CompileContext(None)):
++        assert [att._once_per_trace(ask, 1), att._once_per_trace(ask, 1)] == [1, 1]
++        with guards.compile_context(guards.CompileContext(None)):  # a compile inside the probe
++            assert att._once_per_trace(ask, 1) == 2
++        assert att._once_per_trace(ask, 1) == 1
++        assert att._once_per_trace(ask, 2) == 3
++    with guards.compile_context(guards.CompileContext(None)):
++        assert att._once_per_trace(ask, 1) == 4
++    # outside a trace nothing is kept
++    assert [att._once_per_trace(ask, 1), att._once_per_trace(ask, 1)] == [5, 6]
+ 
+ 
+ _KLEIN = (3072, 24, 128)
+diff --git a/studio/backend/tests/test_diffusion_regional_compile.py b/studio/backend/tests/test_diffusion_regional_compile.py
+index 96f4c1696f6..c425a8231a6 100644
+--- a/studio/backend/tests/test_diffusion_regional_compile.py
++++ b/studio/backend/tests/test_diffusion_regional_compile.py
+@@ -288,3 +288,35 @@ def test_anima_keeps_its_bf16_auto_default_once_it_compiles():
+     reason = _auto_keeps_bf16_reason(anima, "pipeline", anima.base_repo)
+     assert reason and ANIMA_BF16_WHEN_RESIDENT in reason
+     assert SMALL_DIT_BF16_WHEN_RESIDENT not in reason
++
++
++_FLIPS = [0]
++
++
++@torch.compiler.assume_constant_result
++def _flipping():
++    _FLIPS[0] += 1
++    return _FLIPS[0] % 2 == 1
++
++
++class _FlippingBlock(torch.nn.Module):
++    """Answers differently when Dynamo traces it again after the graph break."""
++
++    def forward(self, x):
++        x = torch.sin(x) if _flipping() else x.cos().tan()
++        torch._dynamo.graph_break()
++        return x + 1
++
++
++def test_a_trace_that_takes_another_path_falls_back_to_eager():
++    net = torch.nn.Sequential(_FlippingBlock())
++    net[0].compile(backend = "eager")
++    if ds.guard_compiled_blocks(net) != 1:
++        pytest.fail("the block is not guarded")
++    _FLIPS[0] = 0
++    out = net(torch.zeros(2))
++    assert out.shape == (2,) and torch.isfinite(out).all()
++    if hasattr(torch._dynamo.symbolic_convert, "SpeculationLogDivergence"):
++        assert "SpeculationLogDivergence" in net._unsloth_compile_guard.error
++    # an assertion of the model itself still reaches the user
++    assert not ds.is_compile_failure(AssertionError("shape"))
