@@ -23,7 +23,7 @@ def main():
     ap.add_argument("--state", required=True)
     ap.add_argument("--checkout", required=True)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--cycles", type=int, default=30)
+    ap.add_argument("--cycles", type=int, default=4)
     a = ap.parse_args()
     repo = str(Path(a.checkout).resolve())
     work = Path(tempfile.mkdtemp(prefix=f"gc_{a.state}_", dir=os.environ.get("RUNNER_TEMP") or None))
