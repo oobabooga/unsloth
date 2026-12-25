@@ -1,0 +1,174 @@
+diff --git a/studio/backend/core/inference/diffusion_comfy_quant.py b/studio/backend/core/inference/diffusion_comfy_quant.py
+index 8a813b0eec2..ad4d6de8333 100644
+--- a/studio/backend/core/inference/diffusion_comfy_quant.py
++++ b/studio/backend/core/inference/diffusion_comfy_quant.py
+@@ -2313,6 +2313,9 @@ def load_comfy_quant_transformer(
+                 warm_rotation_cache(model, device, dtype)
+             except Exception:  # noqa: BLE001 -- only saves one recompile
+                 pass
++    if built[TQ_INT8]:
++        from .diffusion_int8_text_input import unpack_float_inputs
++        unpack_float_inputs(model, TQ_INT8, family, logger = logger)
+     native_schemes = {v[3] for v in native.values()} | {
+         schemes[v[0]] for v in block_native.values()
+     }
+diff --git a/studio/backend/core/inference/diffusion_int8_text_input.py b/studio/backend/core/inference/diffusion_int8_text_input.py
+index 9d094c3907a..e7abea9c3b8 100644
+--- a/studio/backend/core/inference/diffusion_int8_text_input.py
++++ b/studio/backend/core/inference/diffusion_int8_text_input.py
+@@ -4,7 +4,8 @@
+ """Keep an int8 denoiser's text projection in floating point (``FamilyProfile.int8_float_input``).
+ 
+ FLUX.2 klein reads Qwen3 hidden states whose few massive channels set the int8 scale of the whole token, so the other
+-channels share a handful of the 255 steps. torchao builds only: the native W8A8 of Turing and ROCm keeps the layer int8."""
++channels share a handful of the 255 steps. Holds for the torchao builds and for the native W8A8 ones (fp16-only cards,
++streamed denoisers, ROCm); a weight-only build never rounds its inputs and keeps the layer int8."""
+ 
+ from __future__ import annotations
+ 
+@@ -51,21 +52,40 @@ def without_float_inputs(filter_fn: Any, scheme: str, family: Optional[str]) ->
+     return wanted
+ 
+ 
++def _rounds_its_input(module: Any) -> bool:
++    from .diffusion_int8_fused import _plain_int8_weight
++    from .diffusion_native_quant import is_native_linear
++
++    # a native Linear's ``weight`` is a dequantised copy: ask the class first
++    if is_native_linear(module):
++        return module.scheme == "int8" and bool(module.act_int8)
++    return _plain_int8_weight(module.weight)
++
++
+ def _unpacked_weight(module: Any) -> Any:
++    import torch
++
+     from .diffusion_convrot import (
+         build_convrot_hadamard,
+         is_rotated_linear,
+         rotate_convrot_activation,
+     )
+-
+-    stored = module.weight
+-    weight = stored.qdata.float().mul_(stored.scale.float())
+-    if is_rotated_linear(module):
++    from .diffusion_native_quant import is_native_linear
++
++    if is_native_linear(module):
++        codes, dtype = module.weight_q, module.compute_dtype
++        scale = module.weight_scale.view(torch.float32).unsqueeze(1)
++        group = int(module.rot_group)
++    else:
++        stored = module.weight
++        codes, scale, dtype = stored.qdata, stored.scale, stored.dtype
++        group = int(module.convrot_groupsize) if is_rotated_linear(module) else 0
++    weight = codes.float().mul_(scale.float())
++    if group:
+         # the Hadamard is symmetric and orthogonal: rotating a second time undoes it
+-        group = int(module.convrot_groupsize)
+         h = build_convrot_hadamard(group, device = weight.device, dtype = weight.dtype)
+         weight = rotate_convrot_activation(weight, h, group)
+-    return weight.to(stored.dtype)
++    return weight.to(dtype)
+ 
+ 
+ def unpack_float_inputs(
+@@ -74,17 +94,15 @@ def unpack_float_inputs(
+     family: Optional[str],
+     logger: Any = None,
+ ) -> int:
+-    """Turn those Linears of a loaded int8 file into plain bf16 ones and return their count. Hosted and cached files
++    """Turn those Linears of a loaded int8 file into plain 16-bit ones and return their count. Hosted and cached files
+     quantise them and stay valid. Call before padding, pinning and kernels."""
+     import torch
+ 
+-    from .diffusion_int8_fused import _plain_int8_weight
+-
+     done = 0
+     for name, width in _float_inputs(scheme, family).items():
+         try:
+             module = transformer.get_submodule(name)
+-            if module.in_features != width or not _plain_int8_weight(module.weight):
++            if module.in_features != width or not _rounds_its_input(module):
+                 continue
+             with torch.no_grad():
+                 weight = _unpacked_weight(module)
+diff --git a/studio/backend/core/inference/diffusion_native_cache.py b/studio/backend/core/inference/diffusion_native_cache.py
+index 4c4fe576e43..2b1c7484132 100644
+--- a/studio/backend/core/inference/diffusion_native_cache.py
++++ b/studio/backend/core/inference/diffusion_native_cache.py
+@@ -42,6 +42,10 @@ def native_spec(
+     from .diffusion_transformer_quant import DEFAULT_MIN_LINEAR_FEATURES, exclude_tokens_for_scheme
+ 
+     act = bool(act_int8) and scheme == NATIVE_INT8
++    text_input = {}
++    if act:
++        from .diffusion_int8_text_input import cache_key_parts
++        text_input = cache_key_parts(scheme, family)
+     return {
+         "layout": NATIVE_LAYOUT_VERSION,
+         "scheme": scheme,
+@@ -53,6 +57,7 @@ def native_spec(
+             set(exclude_tokens_for_scheme(scheme, family, baked = True)) | {"lora_"}
+         ),
+         "require_bf16": True,
++        **text_input,
+     }
+ 
+ 
+@@ -783,6 +788,9 @@ def build_from_shards(
+             exclude_name_tokens = exclude_tokens_for_scheme(scheme, family, baked = True) + ("lora_",),
+             require_bf16 = True,
+         )
++        if spec["act_int8"]:
++            from .diffusion_int8_text_input import without_float_inputs
++            filter_fn = without_float_inputs(filter_fn, scheme, family)
+         quant = {name for name, mod in model.named_modules() if name and filter_fn(mod, name)}
+         act_int8 = scheme == NATIVE_INT8 and bool(spec["act_int8"])
+         rot_group = int(spec["rot_group"]) if act_int8 else 0
+@@ -1056,7 +1064,7 @@ def read_for_load(
+     )
+     if path is None:
+         return None
+-    return load(
++    module = load(
+         path,
+         transformer_cls,
+         str(source_base or base_repo),
+@@ -1067,3 +1075,8 @@ def read_for_load(
+         cancel_check = cancel_check,
+         on_host_memory_error = on_host_memory_error,
+     )
++    if module is not None and spec.get("act_int8"):
++        from .diffusion_int8_text_input import unpack_float_inputs
++        # entries written before a family kept this layer hold it in int8
++        unpack_float_inputs(module, spec["scheme"], getattr(fam, "name", fam), logger = logger)
++    return module
+diff --git a/studio/backend/core/inference/diffusion_native_hosted.py b/studio/backend/core/inference/diffusion_native_hosted.py
+index 300f01f2fa3..528c40144c6 100644
+--- a/studio/backend/core/inference/diffusion_native_hosted.py
++++ b/studio/backend/core/inference/diffusion_native_hosted.py
+@@ -291,6 +291,9 @@ def load_native_from_hosted(
+             return None
+         if compute_dtype is not None:
+             _hold_in_compute_dtype(model, compute_dtype, kept)
++        from .diffusion_int8_text_input import unpack_float_inputs
++
++        unpack_float_inputs(model, "int8", family, logger = logger)
+         model.eval()
+         try:
+             model._unsloth_runtime_quant = "int8"
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index 6cf2232d5f4..c0f2f2c5995 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -3153,6 +3153,9 @@ def _quantize_native(
+             require_bf16 = compute_dtype is None,
+             require_dtype = compute_dtype,
+         )
++        if act_int8:
++            from .diffusion_int8_text_input import without_float_inputs
++            filter_fn = without_float_inputs(filter_fn, scheme, family)
+         if not apply_native_weight_quant(
+             transformer,
+             scheme,
