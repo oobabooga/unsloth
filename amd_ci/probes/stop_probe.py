@@ -86,7 +86,10 @@ class Chat:
         if how != "drop":
             n = call(f"{self.base}/api/inference/cancel", {"cancel_id": self.cancel_id}, self.token).get("cancelled")
         if how != "button":
-            self.sock.shutdown(socket.SHUT_RDWR)
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:  # the server closed it first
+                pass
         return n
 
     def wait(self, timeout=900):
