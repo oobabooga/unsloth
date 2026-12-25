@@ -1,0 +1,474 @@
+diff --git a/studio/backend/core/inference/media_fit_rows.py b/studio/backend/core/inference/media_fit_rows.py
+index 02f9108efe2..0c9ac9e9479 100644
+--- a/studio/backend/core/inference/media_fit_rows.py
++++ b/studio/backend/core/inference/media_fit_rows.py
+@@ -9,10 +9,12 @@ from __future__ import annotations
+ 
+ import os
+ import sys
++from typing import Iterable
+ 
+ _H3_IMAGE = "minimaxai/minimax-h3-image"
+ _QWEN_TURBO = "qwen/qwen-image-2.1-turbo"
+ _LTX25 = "lightricks/ltx-2.5-diffusers"
++_H3_VIDEO = "minimaxai/minimax-h3"
+ 
+ # repo id (lower case) -> (card GiB, free system RAM GiB). All with an int8 DiT.
+ _NVIDIA = {
+@@ -31,7 +33,10 @@ _RADEON = {
+     # R9700 32 GB: H3-Image in a PC with 30 GB (#25309), LTX-2.5 only in one with 121 GB (#25273).
+     "gfx1201": {_H3_IMAGE: ((31.0, 29.0),), _LTX25: ((31.0, 110.0),)},
+ }
+-# Integrated GPUs that sit beside a card; the picker never offers these rows on shared memory.
++# Radeon chips on the PC's own memory: GiB the driver gives the GPU. Ryzen AI Max with 128 GB, INT8 on Auto: the load
++# keeps every part there and asks for 62.9 GiB free; run with 75.6 GiB free on Windows and 99.7 on Linux, peak 55.0.
++_RADEON_SHARED = {"gfx1151": {_H3_VIDEO: 76.0}}
++# Integrated GPUs that sit beside a card; the picker never offers the rows above on shared memory.
+ _INTEGRATED = frozenset("gfx90c gfx1035 gfx1036 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153".split())
+ 
+ 
+@@ -46,6 +51,32 @@ def _radeon_rows() -> dict:
+     return _RADEON.get(chips.pop(), {}) if len(chips) == 1 else {}
+ 
+ 
++def shared_memory_fit_tiers(names: Iterable[str] = ()) -> dict[str, list[dict]]:
++    """Rows for a PC whose only GPU is one of ``_RADEON_SHARED``. ``names``: the GPUs' names, for Windows, where no
++    file gives the chip."""
++    from utils.hardware import hardware
++    from utils.hardware.amd import amd_kfd_gpu_gfx_targets
++
++    from .video_minimax_h3 import H3_DIFFUSERS_FIT_TIERS_ENV
++
++    flag = os.environ.get(H3_DIFFUSERS_FIT_TIERS_ENV, "1").strip().lower()
++    if not hardware.IS_ROCM or flag in ("0", "false", "no", "off"):
++        return {}
++    chips = set(amd_kfd_gpu_gfx_targets() or map(hardware._rocm_supported_gfx_from_gpu_name, names))
++    rows = _RADEON_SHARED.get(chips.pop(), {}) if len(chips) == 1 else {}
++    return {
++        repo: [
++            {
++                "gpu_gb": pool,
++                "system_ram_gb": 0.0,
++                "requires_quantised_streaming": False,
++                "shared_memory": True,
++            }
++        ]
++        for repo, pool in rows.items()
++    }
++
++
+ def measured_fit_tiers(nvidia: bool = False) -> dict[str, list[dict]]:
+     """Extra picker tiers per repo. Only where they were measured: Linux, not WSL2 and not Windows, which counts a
+     mapped file as used memory."""
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 573bff89a06..8176679c259 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -3309,11 +3309,10 @@ def _diffusers_offload_tiers(gpu_info = None) -> dict:
+     Torch-free; the picker unions them with the catalog's own tiers, so they can only widen."""
+     nvidia = _nvidia_backend()
+     found: dict = {}
++    names = [str(d.get("name") or "") for d in (gpu_info or {}).get("devices") or []]
+     # Each on its own: a picker hint must never break the polled route, nor take the other one along.
+     try:
+         from core.inference.video_minimax_h3 import h3_diffusers_fit_tiers
+-
+-        names = [str(d.get("name") or "") for d in (gpu_info or {}).get("devices") or []]
+         tiers = h3_diffusers_fit_tiers(
+             nvidia = nvidia, laptop = any("laptop" in name.lower() for name in names)
+         )
+@@ -3326,6 +3325,12 @@ def _diffusers_offload_tiers(gpu_info = None) -> dict:
+         found.update(measured_fit_tiers(nvidia = nvidia))
+     except Exception:  # noqa: BLE001
+         pass
++    try:
++        from core.inference.media_fit_rows import shared_memory_fit_tiers
++        for repo, rows in shared_memory_fit_tiers(names).items():
++            found[repo] = [*found.get(repo, ()), *rows]
++    except Exception:  # noqa: BLE001
++        pass
+     return found
+ 
+ 
+diff --git a/studio/backend/tests/test_media_fit_rows.py b/studio/backend/tests/test_media_fit_rows.py
+index 60f46c26ae7..c73128df5cc 100644
+--- a/studio/backend/tests/test_media_fit_rows.py
++++ b/studio/backend/tests/test_media_fit_rows.py
+@@ -20,7 +20,7 @@ _LTX = "lightricks/ltx-2.5-diffusers"
+ _TURBO = "qwen/qwen-image-2.1-turbo"
+ 
+ 
+-def _route(nvidia: bool = True) -> dict:
++def _route(nvidia: bool = True, *names: str) -> dict:
+     node = next(
+         n
+         for n in ast.walk(ast.parse(_MAIN))
+@@ -28,7 +28,7 @@ def _route(nvidia: bool = True) -> dict:
+     )
+     namespace: dict = {"_nvidia_backend": lambda: nvidia}
+     exec(ast.get_source_segment(_MAIN, node), namespace)  # noqa: S102 -- the real body
+-    return namespace["_diffusers_offload_tiers"]()
++    return namespace["_diffusers_offload_tiers"]({"devices": [{"name": n} for n in names]})
+ 
+ 
+ @pytest.fixture(autouse = True)
+@@ -112,6 +112,38 @@ def test_radeon_cards_get_the_rows_of_their_own_chip(monkeypatch):
+             assert tier["requires_quantised_streaming"] is False
+ 
+ 
++def _shared(*names: str) -> list:
++    rows = _route(False, *names).get("minimaxai/minimax-h3") or []
++    return [(t["gpu_gb"], t["system_ram_gb"]) for t in rows if t.get("shared_memory")]
++
++
++def test_a_ryzen_ai_max_gets_the_video_row_it_was_run_on(monkeypatch):
++    import utils.hardware.amd as amd
++    from utils.hardware import hardware
++
++    monkeypatch.setattr(hardware, "IS_ROCM", True)
++    chips: list = []
++    monkeypatch.setattr(amd, "amd_kfd_gpu_gfx_targets", lambda: chips or None)
++    for found, rows in (
++        (["gfx1151"], [(76.0, 0.0)]),
++        (["gfx1150"], []),
++        (["gfx1151", "gfx1201"], []),  # a card beside it: the load goes there
++        (["gfx1201"], []),
++    ):
++        chips[:] = found
++        assert _shared() == rows
++    chips.clear()
++    monkeypatch.setattr(sys, "platform", "win32")  # no chip file there, only the names
++    assert _shared("AMD Radeon(TM) 8060S Graphics") == [(76.0, 0.0)]
++    assert _shared("AMD Radeon(TM) 8060S Graphics", "AMD Radeon RX 9070 XT") == []
++    assert _shared("AMD Radeon(TM) 890M Graphics") == [] and _shared() == []
++    monkeypatch.setenv("UNSLOTH_H3_DIFFUSERS_WIDE_TIERS", "0")
++    assert _shared("AMD Radeon(TM) 8060S Graphics") == []
++    monkeypatch.delenv("UNSLOTH_H3_DIFFUSERS_WIDE_TIERS")
++    monkeypatch.setattr(hardware, "IS_ROCM", False)
++    assert _shared("AMD Radeon(TM) 8060S Graphics") == []
++
++
+ def test_a_failing_row_reader_keeps_the_video_rows(monkeypatch):
+     import core.inference.media_fit_rows as rows
+ 
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts b/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
+index bc54536be4b..eb2f2e24fc0 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
+@@ -7,6 +7,7 @@ import {
+   artifactForRepoId,
+   curatedArtifactFit,
+   metOffloadTierRamGb,
++  metSharedMemoryTier,
+   type CatalogGroup,
+   type DeviceBudget,
+ } from "./model-catalog.ts";
+@@ -17,7 +18,7 @@ export type PickerFitStatus = GgufFitClass | VramFitStatus | "offload";
+ export function curatedPickerFit(
+   repoId: string,
+   catalog: CatalogGroup[],
+-  budget: DeviceBudget & { hostPooledMemory?: boolean },
++  budget: DeviceBudget,
+ ) {
+   const fit = curatedArtifactFit(repoId, catalog, budget);
+   if (!fit) return undefined;
+@@ -37,7 +38,8 @@ export function curatedPickerFit(
+   const withinPool = fit.sizeGb <= allowanceGb;
+   const measuredRamGb = hit ? metOffloadTierRamGb(hit.artifact, budget) : undefined;
+   const fits = tiered
+-    ? fit.fits && (!budget.hostPooledMemory || withinPool)
++    ? fit.fits &&
++      (!budget.hostPooledMemory || withinPool || (hit != null && metSharedMemoryTier(hit.artifact, budget)))
+     : (!budget.hostPooledMemory && (fit.fits || measuredRamGb != null)) || withinPool;
+   const offloads = fits && ramGb > 0 && fit.sizeGb > budget.gpuGb * 0.7;
+   const status = !fits ? ("exceeds" as const) : offloads ? ("offload" as const) : null;
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+index 419a16efebd..627fb9f30b1 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+@@ -1389,6 +1389,8 @@ export interface OffloadFitTier {
+   requiresQuantisedStreaming?: boolean;
+   /** Measured with a runtime dense quant (int8 / fp8) DiT: only offered where the host runs one. */
+   requiresDenseQuant?: boolean;
++  /** Measured on a GPU that uses the PC's memory: ``gpuGb`` is what the driver gives it. Only offered there. */
++  sharedMemory?: boolean;
+ }
+ 
+ // Cards report slightly under their nominal size: 23.99 GiB on an RTX 4090, 47.99 on an RTX 6000 Ada.
+@@ -1397,6 +1399,7 @@ const CARD_SIZE_SLACK_GB = 0.1;
+ function offloadTierMet(tier: OffloadFitTier, budget: DeviceBudget): boolean {
+   if (tier.requiresQuantisedStreaming && budget.quantisedStreaming !== true) return false;
+   if (tier.requiresDenseQuant && !budget.denseQuantSchemes?.length) return false;
++  if (tier.sharedMemory && !budget.hostPooledMemory) return false;
+   return budget.gpuGb + CARD_SIZE_SLACK_GB >= tier.gpuGb && budget.systemRamGb >= tier.systemRamGb;
+ }
+ 
+@@ -1404,6 +1407,8 @@ export interface DeviceBudget {
+   /** Total GPU memory in GB (0/undefined = unknown or none). */
+   gpuGb: number;
+   systemRamGb: number;
++  /** The GPU's memory is a window into the PC's. */
++  hostPooledMemory?: boolean;
+   /** The user's saved VRAM Budget. Absent falls back to the loader's default. */
+   budgetFraction?: number;
+   /** GPUs gpuGb sums, for the loader's per-card VRAM reserve. Absent means one. */
+@@ -1427,6 +1432,13 @@ function artifactOffloadTiers(
+   return extra?.length ? [...own, ...extra] : own;
+ }
+ 
++/** Whether the artifact was measured on a shared-memory GPU like this one. */
++export function metSharedMemoryTier(artifact: ModelArtifact, budget: DeviceBudget): boolean {
++  return artifactOffloadTiers(artifact, budget).some(
++    (tier) => tier.sharedMemory === true && offloadTierMet(tier, budget),
++  );
++}
++
+ /** Least free RAM among the measured tiers this device meets; undefined when it meets none. */
+ export function metOffloadTierRamGb(
+   artifact: ModelArtifact,
+diff --git a/studio/frontend/src/lib/offload-fit-tiers.ts b/studio/frontend/src/lib/offload-fit-tiers.ts
+index 6638e3062a3..470aa4bc8ea 100644
+--- a/studio/frontend/src/lib/offload-fit-tiers.ts
++++ b/studio/frontend/src/lib/offload-fit-tiers.ts
+@@ -7,6 +7,7 @@ export interface ReportedOffloadFitTier {
+   systemRamGb: number;
+   requiresQuantisedStreaming?: boolean;
+   requiresDenseQuant?: boolean;
++  sharedMemory?: boolean;
+ }
+ 
+ /** Malformed tiers are dropped, never coerced; missing streaming flag means required. */
+@@ -39,6 +40,7 @@ export function normalizeReportedOffloadFitTiers(
+         systemRamGb,
+         requiresQuantisedStreaming: t.requires_quantised_streaming !== false,
+         ...(t.requires_dense_quant === true && { requiresDenseQuant: true }),
++        ...(t.shared_memory === true && { sharedMemory: true }),
+       });
+     }
+     if (kept.length) out[repoId.trim().toLowerCase()] = kept;
+diff --git a/studio/frontend/tests/media-fit-rows-shared-memory.test.ts b/studio/frontend/tests/media-fit-rows-shared-memory.test.ts
+new file mode 100644
+index 00000000000..d8117c7ce7f
+--- /dev/null
++++ b/studio/frontend/tests/media-fit-rows-shared-memory.test.ts
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { curatedPickerFit } from "../src/features/model-picker/components/model-selector/media-picker-fit.ts";
++import {
++  IMAGE_CATALOG,
++  VIDEO_CATALOG,
++} from "../src/features/model-picker/components/model-selector/model-catalog.ts";
++import { normalizeReportedOffloadFitTiers } from "../src/lib/offload-fit-tiers.ts";
++
++const H3 = "MiniMaxAI/MiniMax-H3";
++// What /api/system reports on a Ryzen AI Max (media_fit_rows.py).
++const EXTRA = normalizeReportedOffloadFitTiers({
++  "minimaxai/minimax-h3": [
++    { gpu_gb: 32, system_ram_gb: 48, requires_quantised_streaming: true },
++    { gpu_gb: 76, system_ram_gb: 0, requires_quantised_streaming: false, shared_memory: true },
++  ],
++});
++const budget = (gpuGb: number, more = {}) => ({
++  gpuGb,
++  systemRamGb: 10,
++  denseQuantSchemes: [],
++  quantisedStreaming: false,
++  hostPooledMemory: true,
++  extraOffloadFitTiers: EXTRA,
++  ...more,
++});
++const status = (b: ReturnType<typeof budget>) => curatedPickerFit(H3, VIDEO_CATALOG, b)?.status;
++
++test("a Ryzen AI Max with 128 GB is offered the MiniMax-H3 row it was run on", () => {
++  assert.equal(status(budget(76.8)), null); // Windows
++  assert.equal(status(budget(108)), null); // Linux
++});
++
++test("less shared memory, a card of its own or an unmeasured chip still says no", () => {
++  assert.equal(status(budget(62)), "exceeds");
++  assert.equal(status(budget(31)), "exceeds");
++  assert.equal(status(budget(80, { hostPooledMemory: false })), "exceeds");
++  assert.equal(status(budget(108, { extraOffloadFitTiers: {} })), "exceeds");
++});
++
++test("the other rows of that PC stay as they were", () => {
++  for (const [id, catalog] of [
++    ["MiniMaxAI/MiniMax-H3-Image", IMAGE_CATALOG],
++    ["Lightricks/LTX-2.5-Diffusers", VIDEO_CATALOG],
++  ] as const) {
++    assert.equal(curatedPickerFit(id, catalog, budget(108))?.status, "exceeds", id);
++  }
++});
+diff --git a/studio/backend/core/inference/diffusion_attention.py b/studio/backend/core/inference/diffusion_attention.py
+index 1d4271bb51d..89cbd817b09 100644
+--- a/studio/backend/core/inference/diffusion_attention.py
++++ b/studio/backend/core/inference/diffusion_attention.py
+@@ -275,7 +275,9 @@ def _sdpa_child_store() -> Any:
+     if not _SDPA_CHILD_STORE:
+         try:
+             from .diffusion_probe_cache import Namespace
+-            _SDPA_CHILD_STORE.append(Namespace("rocm_sdpa_children", _SDPA_CHILD_SOURCES))
++            _SDPA_CHILD_STORE.append(
++                Namespace("rocm_sdpa_children", _SDPA_CHILD_SOURCES, quant_sources = False)
++            )
+         except Exception:  # noqa: BLE001
+             _SDPA_CHILD_STORE.append(None)
+     return _SDPA_CHILD_STORE[0]
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index 325c1900f45..1b959bd80f8 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -1027,7 +1027,9 @@ def _parity_store() -> Any:
+     if not _PARITY_STORE:
+         try:
+             from .diffusion_probe_cache import Namespace
+-            _PARITY_STORE.append(Namespace("rdna_w8a8_parity", _PARITY_SOURCES))
++            _PARITY_STORE.append(
++                Namespace("rdna_w8a8_parity", _PARITY_SOURCES, quant_sources = False)
++            )
+         except Exception:  # noqa: BLE001
+             _PARITY_STORE.append(None)
+     return _PARITY_STORE[0]
+diff --git a/studio/backend/core/inference/diffusion_probe_cache.py b/studio/backend/core/inference/diffusion_probe_cache.py
+index d67ef88d7df..81faff6fd08 100644
+--- a/studio/backend/core/inference/diffusion_probe_cache.py
++++ b/studio/backend/core/inference/diffusion_probe_cache.py
+@@ -494,8 +494,11 @@ class Namespace:
+         sources: tuple,
+         max_cards: int = _MAX_ENTRIES,
+         extra: Optional[Any] = None,
++        quant_sources: bool = True,
+     ) -> None:
+         self.name = str(name)
++        # False: the check runs none of _PROBE_SOURCES, so an update that edits only those keeps its result.
++        self.quant_sources = bool(quant_sources)
+         self.sources = tuple(sources)
+         self.max_cards = int(max_cards)
+         self.extra = extra  # () -> dict of extra key components
+@@ -532,6 +535,8 @@ class Namespace:
+         if fp is None:
+             return None
+         fp = dict(fp, namespace = self.name, source = self._source_digest())
++        if not self.quant_sources:
++            fp.pop("probe_source", None)
+         if self.extra is not None:
+             try:
+                 more = self.extra()
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index bbed95bc1a5..c48e7395f8f 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -135,7 +135,7 @@ def row_bucket(m: int) -> int:
+ def _store() -> Any:
+     if _STORE[0] is None:
+         from .diffusion_probe_cache import Namespace
+-        _STORE[0] = Namespace("rdna_int8_tiles", _SOURCES)
++        _STORE[0] = Namespace("rdna_int8_tiles", _SOURCES, quant_sources = False)
+     return _STORE[0]
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_rocm_compile.py b/studio/backend/core/inference/diffusion_rocm_compile.py
+index 3f199048e44..1fd0a0e38ef 100644
+--- a/studio/backend/core/inference/diffusion_rocm_compile.py
++++ b/studio/backend/core/inference/diffusion_rocm_compile.py
+@@ -215,7 +215,7 @@ def _namespace() -> Any:
+     if not _STORE:
+         try:
+             from .diffusion_probe_cache import Namespace
+-            _STORE.append(Namespace("rocm_block_compile", _SOURCES))
++            _STORE.append(Namespace("rocm_block_compile", _SOURCES, quant_sources = False))
+         except Exception:  # noqa: BLE001
+             _STORE.append(None)
+     return _STORE[0]
+diff --git a/studio/backend/tests/test_diffusion_probe_cache_update.py b/studio/backend/tests/test_diffusion_probe_cache_update.py
+new file mode 100644
+index 00000000000..5af3d0bf042
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_probe_cache_update.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Which stored kernel checks a Studio update throws away."""
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_attention as attention
++from core.inference import diffusion_native_w8a8_rdna as rdna
++from core.inference import diffusion_probe_cache as pc
++from core.inference import diffusion_rdna_int8_tile_race as tiles
++from core.inference import diffusion_rocm_compile as block
++
++RADEON = {
++    "rdna_w8a8_parity": rdna._parity_store,
++    "rocm_block_compile": block._namespace,
++    "rocm_sdpa_children": attention._sdpa_child_store,
++    "rdna_int8_tiles": tiles._store,
++}
++
++
++@pytest.fixture
++def studio(monkeypatch, tmp_path):
++    version = types.SimpleNamespace(quant = "1", torch = "2.11.0")
++    monkeypatch.setattr(pc, "_cache_file", lambda: tmp_path / pc._FILE_NAME)
++    monkeypatch.setattr(
++        pc,
++        "fingerprint",
++        lambda card: {"torch": version.torch, "card": card, "probe_source": version.quant},
++    )
++
++    def restart(**changed):
++        """A new process, after an update that ``changed`` something."""
++        vars(version).update(changed)
++        for store in (rdna._PARITY_STORE, block._STORE, attention._SDPA_CHILD_STORE):
++            store.clear()
++        monkeypatch.setattr(tiles, "_STORE", [None])
++
++    monkeypatch.setattr(rdna, "_PARITY_STORE", [])
++    monkeypatch.setattr(block, "_STORE", [])
++    monkeypatch.setattr(attention, "_SDPA_CHILD_STORE", [])
++    restart()
++    return restart
++
++
++@pytest.mark.parametrize("name", RADEON)
++def test_a_radeon_check_survives_an_update_of_the_quant_tables(studio, name):
++    store = RADEON[name]
++    assert store().name == name and store().put("cuda:0", "slot", {"ok": True})
++    studio()
++    assert store().get("cuda:0", "slot") == {"ok": True}
++    studio(quant = "2")
++    assert store().get("cuda:0", "slot") == {"ok": True}
++    studio(torch = "2.12.0")  # another PyTorch is another answer
++    assert store().get("cuda:0", "slot") is None
++
++
++@pytest.mark.parametrize("name", RADEON)
++def test_an_edit_of_the_checks_own_code_repeats_it(studio, monkeypatch, name):
++    store = RADEON[name]
++    store().put("cuda:0", "slot", True)
++    studio()
++    monkeypatch.setattr(pc.Namespace, "_source_digest", lambda self: "edited")
++    assert store().get("cuda:0", "slot") is None
++
++
++def test_the_kernel_check_reads_its_stored_answer_after_the_update(studio):
++    card = types.SimpleNamespace(index = 0)
++    rdna._store_parity(card, "parity:gfx1151", None)
++    studio(quant = "2")
++    assert rdna._stored_parity(card, "parity:gfx1151") == (None, None)
++
++
++def test_the_other_stores_still_follow_the_quant_tables(studio):
++    pc.Namespace("int8_gemm_cfg", ()).put("cuda:0", "slot", 1)
++    assert pc.Namespace("int8_gemm_cfg", ()).get("cuda:0", "slot") == 1
++    studio(quant = "2")
++    assert pc.Namespace("int8_gemm_cfg", ()).get("cuda:0", "slot") is None
