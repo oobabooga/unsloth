@@ -612,6 +612,7 @@ def main():
                     if isinstance(c_.get(k_), list): c_[k_] = a_
                 c_["log"] = c_["log"].replace("S_best", "S_ctx"); q_ = p_.replace(".json", "_ctx.json"); json.dump(c_, open(q_, "w", encoding="utf-8"), indent=1); arms.append(dict(s_, name="S_ctx", cmd=[q_ if x == p_ else x for x in s_["cmd"]]))
         mk("U_aa", "u", st, senv)
+        if m == "q4q4" and "--cache-type-k" not in st: mk("Uq8", "u", list(st) + ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"], senv)   # beside Strata's own 8-bit launch
         if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
             n_, j_ = [], 0
             while j_ < len(st):
