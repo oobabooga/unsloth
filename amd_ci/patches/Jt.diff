@@ -1,0 +1,126 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 7c91d965ff..f5f78a7335 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -2827,6 +2827,11 @@ def _recall_top_k(budget_tokens: int) -> int:
+     return max(0, min(cap, fits))
+ 
+ 
++def conversation_archive_later_match(thread_id, query_messages) -> bool:
++    from core.rag import conversation_archive
++    return conversation_archive.later_match(thread_id, query_messages)
++
++
+ def _archive_and_recall(
+     conversation: list[dict],
+     before: list[dict],
+@@ -71011,7 +71016,13 @@ class LlamaCppBackend:
+                                 else "inline"
+                             ),
+                             # Checkpoint recalls once on reset; rolling recalls per eviction.
+-                            force_recall = bool(truncation.get("checkpoint_started", True)),
++                            force_recall = bool(truncation.get("checkpoint_started", True))
++                            or (
++                                iteration == 0
++                                and not _conversation_recall_done
++                                and bool(truncation.get("fits"))
++                                and conversation_archive_later_match(thread_id, _request_branch)
++                            ),
+                             # A rescued refusal may evict messages; archive them without recall.
+                             recall_done = _conversation_recall_done
+                             or not truncation["fits"]
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index 66a34759fb..8a8b477a7f 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -2868,6 +2868,90 @@ def _candidates(conn, scope: str, query: str, model, fetch: int, thread_id: str)
+     return hits
+ 
+ 
++LATER_LOG: list = []  # prototype: what the rule saw, for the probe
++
++
++def later_match(thread_id: str, query_messages: list[dict]) -> bool:
++    """Prototype: is what the look-up would find good enough for a later question of a compacted chat?"""
++    import math
++    import os
++    import statistics
++    import time
++
++    rule = os.environ.get("J_RULE", "0")
++    if rule == "0" or not thread_id or not enabled():
++        return False
++    from core.inference import instruction_pin
++    from core.inference.tools import _last_user_text
++
++    query = _last_user_text(query_messages)
++    if not query or instruction_pin.is_thin_query(query):
++        return False
++    started, conn, seen = time.perf_counter(), None, {}
++    try:
++        conn = rag_db.get_connection()
++        scope, model = (
++            store.conversation_archive_scope(thread_id),
++            config.effective_embedding_model(),
++        )
++        rows = {
++            r["id"]: r["text"]
++            for r in conn.execute("SELECT id, text FROM chunks WHERE scope=?", (scope,))
++        }
++        if not rows:
++            return False
++
++        def stem(word):
++            return word[:-1] if len(word) > 3 and word.endswith("s") else word
++
++        held = {i: {stem(w) for w in store._TOKEN.findall(t.lower())} for i, t in rows.items()}
++        asked = dict.fromkeys(store._TOKEN.findall(query.lower()))
++        asked = [stem(w) for w in asked if w not in store._ARCHIVE_STOPWORDS]
++        weight = {
++            w: math.log((len(rows) + 1) / (sum(w in h for h in held.values()) + 0.5)) for w in asked
++        }
++        total = sum(weight.values()) or 1
++        best = [
++            i
++            for i in (h.chunk_id for h in _candidates(conn, scope, query, model, 64, thread_id))
++            if i in held
++        ][:4]
++        cover, words = max(
++            (
++                (
++                    sum(weight[w] for w in asked if w in held[i]) / total,
++                    sum(w in held[i] for w in asked),
++                )
++                for i in best
++            ),
++            default = (0, 0),
++        )
++        seen = dict(cover = round(cover, 3), words = words)
++        if rule == "1":
++            good = cover >= 0.6 and words >= 2
++        else:
++            scores = [
++                h.dense_score
++                for h in retrieval.retrieve_dense(conn, scope, query, 400, model_name = model)
++            ]
++            spread = statistics.pstdev(scores) if len(scores) > 2 else 1
++            z = (scores[0] - statistics.median(scores)) / (spread or 1) if scores else 0
++            seen["z"] = round(z, 2)
++            good = (cover >= 0.999 and z >= 2.5) or z >= 4.5
++        seen["good"] = good
++        return good
++    except Exception as exc:
++        seen["error"] = repr(exc)[:200]
++        logger.warning("conversation_archive.later_match_failed", exc_info = True)
++        return False
++    finally:
++        if conn is not None:
++            conn.close()
++        LATER_LOG.append(
++            dict(seen, q = query[:80], ms = round((time.perf_counter() - started) * 1000, 1))
++        )
++
++
+ def _transcript_records(messages):
+     from core.inference.context_window import group_turns
+     from core.inference.tool_loop_controller import redact_studio_credentials
