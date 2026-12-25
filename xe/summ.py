@@ -14,6 +14,7 @@ for r in rows:
         arms.append(a)
     if r["status"] == "peak":
         peak[a] = max(peak[a], r.get("vram_mib") or 0); continue
+    if r["status"] == "prompt": continue   # the text the engine read, logged once per start
     if r["status"] != "ok":
         errs[a] += 1; continue
     s = r["scen"]
