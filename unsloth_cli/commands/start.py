@@ -2538,6 +2538,7 @@ _RESIDENT_ENGINE_FIELDS = (
     "engine_gpu_memory_utilization",
     "engine_mtp",
     "engine_parallel_requests",
+    "engine_vram_reserve_mib",
 )
 
 
