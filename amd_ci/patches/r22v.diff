@@ -1,0 +1,1376 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index c24d1bec0fb..8599ef74fe4 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -303,6 +303,11 @@ from .diffusion_memory import (
+     graph_release_fits,
+     guard_release_graphs_enabled,
+     raise_on_unified_memory_shortfall,
++    apu_pool_takes,
++    shared_pool_memory,
++    replans_on_apu_pool,
++    request_device_memory,
++    ApuPoolReplan,
+     scoped_allow_oversized_load,
+     UNIFIED_OVERSIZE_REFUSAL_CODE,
+     UnifiedMemoryShortfallError,
+@@ -9077,6 +9082,7 @@ class DiffusionBackend:
+     # Outermost, so the resolved record reports the NVFP4 ask it replaced.
+     @with_route_scope
+     @scoped_allow_oversized_load
++    @replans_on_apu_pool
+     # The multi-GPU selection (begin_load's ``_gpu_ordinals``) is visible to this load's planner and placement only.
+     @with_load_selection
+     @scoped_local_files_only
+@@ -9735,6 +9741,12 @@ class DiffusionBackend:
+                 # Only clear the marker if this load is still current (a superseder has its own token).
+                 if self._load_token == token:
+                     self._loading = None
++        except ApuPoolReplan as exc:
++            # Not a failure: replans_on_apu_pool runs this load once more, on the memory this run gives back.
++            load_failed = True
++            failed_load_cleanup.forget_exception_frames(exc)
++            _release_failed_load_memory()
++            raise
+         except Exception as exc:  # noqa: BLE001 - surfaced to the client via load_progress
+             load_failed = True
+             # ROCm: the error first, then the memory (diffusion_failed_load_cleanup); the next load waits for it.
+@@ -11312,6 +11324,18 @@ class DiffusionBackend:
+                 base_bytes += s.size or 0
+                 base_sizes[s.rfilename] = int(s.size or 0)
+             total += base_bytes
++            if resident_file_sizes_out is not None and kind == "gguf" and gguf_filename:
++                gguf_bytes = (file_sizes_out or {}).get(repo_id, {}).get(gguf_filename, 0)
++                resident_file_sizes_out.extend(
++                    [
++                        (gguf_filename, gguf_bytes),
++                        *(
++                            (n, size)
++                            for n, size in base_sizes.items()
++                            if _pipeline_resident_weight(n)
++                        ),
++                    ]
++                )
+             # Accumulate, never assign: on a combined repo both branches key the same repo id, and assignment drops the checkpoint's size and file map.
+             if sizes_out is not None:
+                 sizes_out[base_repo] = sizes_out.get(base_repo, 0) + base_bytes
+@@ -11324,6 +11348,7 @@ class DiffusionBackend:
+                 failures_out.append(exc)
+         return total, base_files
+ 
++    @replans_on_apu_pool
+     @vram_budget_scope("image", load = True)
+     def download_plan(
+         self,
+@@ -12695,6 +12720,7 @@ class DiffusionBackend:
+ 
+     @_invalidates_gpu_memory("diffusion load")
+     @scoped_allow_oversized_load
++    @replans_on_apu_pool
+     @rocm_probe_load_scoped
+     @_account_owned_load
+     @_plans_at_requested_speed
+@@ -19060,6 +19086,28 @@ class DiffusionBackend:
+         except Exception:  # noqa: BLE001 - sizing aid only; refuse on the plan as built
+             return plan
+ 
++    @staticmethod
++    def _declared_gguf_bytes(
++        fam: DiffusionFamily,
++        base: str,
++        gguf_filename: Optional[str],
++        declared_files: Any,
++        prequant_bytes: int,
++        dtype_scale: float = 1.0,
++    ) -> tuple[Optional[int], Optional[int]]:
++        """(all, companions) as the load prices a GGUF: packed plus 5%, companions at the load's dtype. (None, None) for
++        a family the size table does not know, where a repo stored in 32-bit would read as too large."""
++        table = family_bf16_components_gb(fam, base)
++        gguf_bytes = int(dict(declared_files).get(gguf_filename) or 0)
++        if table is None or not gguf_bytes or getattr(fam, "single_file_is_pipeline", False):
++            return None, None
++        others = [(name, size) for name, size in declared_files if name != gguf_filename]
++        companions = min(
++            companion_bytes_from_declared(base, others, dtype_scale = dtype_scale) or 0,
++            int(sum(table[1:]) * 1000**3 * dtype_scale),
++        ) + int(prequant_bytes or 0)
++        return int(gguf_bytes * 1.05) + companions, companions
++
+     def declared_footprint_shortfall(
+         self,
+         fam: Optional[DiffusionFamily],
+@@ -19075,8 +19123,8 @@ class DiffusionBackend:
+         memory_mode: Optional[str] = None,
+         cpu_offload: bool = False,
+     ) -> Optional[str]:
+-        """Pre-download unified-memory refusal for pipeline picks only, from Hub sizes, against total capacity so a resident model is ignored."""
+-        if fam is None or kind != "pipeline":
++        """Pre-download unified-memory refusal for pipelines and GGUF picks, from Hub sizes, against total capacity so a resident model is ignored."""
++        if fam is None or kind not in ("pipeline", "gguf"):
+             return None
+         declared_files = list(declared_files or ())
+         if (
+@@ -19088,27 +19136,32 @@ class DiffusionBackend:
+         try:
+             target = self._target_for_ordinal(fam, gpu_ordinal)
+             with diffusion_device_scope(target.ordinal if target.is_cuda_torch_device else None):
+-                device_memory = snapshot_device_memory(target)
++                device_memory = shared_pool_memory(snapshot_device_memory(target))
+             if device_memory.memory_kind != "unified_memory" or device_memory.total_mib is None:
+                 return None
+             dtype_scale = 2.0 if "float32" in str(getattr(target, "dtype", "")).lower() else 1.0
+-            resident_bytes = resident_bytes_from_declared(
+-                base,
+-                declared_files,
+-                prequant_bytes = prequant_bytes,
+-                extra_bf16_bytes = extra_bf16_bytes,
+-                dtype_scale = dtype_scale,
+-            )
++            capacity = unified_capacity_memory(device_memory)
++            if kind == "gguf":
++                resident_bytes, companion_bytes = self._declared_gguf_bytes(
++                    fam, base, gguf_filename, declared_files, prequant_bytes, dtype_scale
++                )
++            else:
++                resident_bytes = resident_bytes_from_declared(
++                    base,
++                    declared_files,
++                    prequant_bytes = prequant_bytes,
++                    extra_bf16_bytes = extra_bf16_bytes,
++                    dtype_scale = dtype_scale,
++                )
++                # Plain pipelines only: pre-cast or separately hosted parts are not split by file here.
++                companion_bytes = (
++                    companion_bytes_from_declared(base, declared_files, dtype_scale = dtype_scale)
++                    if not prequant_bytes and not extra_bf16_bytes
++                    else None
++                )
+             if not resident_bytes:
+                 return None
+-            capacity = unified_capacity_memory(device_memory)
+             resident_mib = int(resident_bytes) // (1024 * 1024)
+-            # Plain pipelines only: pre-cast or separately hosted parts are not split by file here.
+-            companion_bytes = (
+-                companion_bytes_from_declared(base, declared_files, dtype_scale = dtype_scale)
+-                if not prequant_bytes and not extra_bf16_bytes
+-                else None
+-            )
+             variant_hint = _image_variant_hint(fam.name, gguf_filename, repo_id, base)
+             plan = plan_diffusion_memory(
+                 target = target,
+@@ -19126,7 +19179,10 @@ class DiffusionBackend:
+             plan = replace(plan, device_memory = replace(capacity, free_mib = None))
+         except Exception:  # noqa: BLE001 -- failed sizing must not refuse a load
+             return None
+-        return unified_memory_shortfall_message(plan, family = fam.name)
++        message = unified_memory_shortfall_message(plan, family = fam.name)
++        if message is not None and apu_pool_takes(plan, family = fam.name, logger = logger):
++            return None
++        return message
+ 
+     def _ideogram4_fp8_storage(
+         self,
+@@ -21930,7 +21986,11 @@ class DiffusionBackend:
+                         return dict(
+                             # Not the settled snapshot: its empty_cache() is wrong per generation (re-mallocs activations).
+                             device_memory = vae_park.credited_memory(
+-                                reclaimable_snapshot_device_memory(guard_target), guard_vae_park_mib
++                                request_device_memory(
++                                    reclaimable_snapshot_device_memory(guard_target),
++                                    state.offload_policy,
++                                ),
++                                guard_vae_park_mib,
+                             ),
+                             width = guard_width,
+                             height = guard_height,
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 8e99f7b02a2..7589b8fad9b 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1864,11 +1864,28 @@ def _cuda_memory_reading(
+             if commit is not None:
+                 return commit[0], commit[1], kind, WINDOWS_COMMIT_CREDIT
+             free_mib, total_mib = _unified_reclaimable_memory_mib(free_mib, total_mib)
++        if kind == "unified_memory" and apu_pool_is_card():
++            free_mib, total_mib = windows_apu_share_mib(ordinal) or (free_mib, total_mib)
++            kind = "discrete_vram"
+         return free_mib, total_mib, kind, None
+     except Exception:
+         return None, None, "discrete_vram", None
+ 
+ 
++def windows_apu_share_mib(ordinal: Optional[int] = None) -> Optional[tuple[int, int]]:
++    """(free, usable size) in MiB of the memory a Radeon that shares the RAM can really use under Windows. The driver
++    names more: past this limit it hands memory out, and the first use of it ends the process (#24653). None elsewhere."""
++    if sys.platform != "win32":
++        return None
++    try:
++        from core.inference.llama_cpp import _windows_hip_shared_cap_share
++        from utils.hardware import rocm_windows_apu_card_bytes
++        card = rocm_windows_apu_card_bytes(_windows_hip_shared_cap_share(), ordinal)
++    except Exception:  # noqa: BLE001 - an optional reading
++        return None
++    return None if card is None else (card[0] >> 20, card[1] >> 20)
++
++
+ WINDOWS_COMMIT_CREDIT = "windows_commit"
+ _WIN_IGPU_COMMIT_CAP_ENV = "UNSLOTH_DIFFUSION_WIN_IGPU_COMMIT_CAP"
+ 
+@@ -2397,9 +2414,12 @@ def _reserve_mib(memory_kind: str, base: int) -> int:
+     return discrete_reserve_mib(base)
+ 
+ 
+-def _rocm_linux_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
++def _rocm_linux_apu_os_room_outside_pool(
++    memory: DeviceMemory, available_mib: Optional[int] = None
++) -> bool:
+     """Linux ROCm APU whose RAM outside the pool covers the OS reserve (amdgpu GTT cap is below RAM,
+-    so 20% reserves twice); not Windows (HIP over-reports free, #7072); unknown is False."""
++    so 20% reserves twice); not Windows (HIP over-reports free, #7072); unknown is False.
++    ``available_mib``: the RAM to judge by, instead of what is available now."""
+     if (
+         memory.memory_kind != "unified_memory"
+         or str(getattr(memory, "device", None) or "").split(":")[0] != "cuda"
+@@ -2410,7 +2430,7 @@ def _rocm_linux_apu_os_room_outside_pool(memory: DeviceMemory) -> bool:
+     torch = sys.modules.get("torch")
+     if torch is None or not _torch_is_rocm(torch):
+         return False
+-    available = _available_system_memory_mib()
++    available = _available_system_memory_mib() if available_mib is None else available_mib
+     if available is None:
+         return False
+     os_reserve = _reserve_mib("unified_memory", memory.total_mib or memory.free_mib)
+@@ -3668,6 +3688,158 @@ def _unified_memory_shortfall_text(plan: Any, family: Optional[str]) -> Optional
+     )
+ 
+ 
++# "0" refuses such a load, as on every other unified-memory device.
++APU_POOL_OFFLOAD_ENV = "UNSLOTH_DIFFUSION_APU_POOL_OFFLOAD"
++# None outside a load, False in its first run, True in the second one, which plans the GPU's pool as a card.
++_APU_POOL_CARD: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
++    "unsloth_diffusion_apu_pool_card", default = None
++)
++
++
++class ApuPoolReplan(UnifiedMemoryShortfallError):
++    """Ends the first run of ``replans_on_apu_pool``; never reaches a caller."""
++
++
++def apu_pool_is_card() -> bool:
++    return bool(_APU_POOL_CARD.get())
++
++
++def replans_on_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
++    """Run a refused load or download plan once more with the GPU's pool as a card, when ``apu_pool_offload_fits``.
++    The outermost wrapped call does it; a load that is not refused runs once, as before."""
++
++    @functools.wraps(fn)
++    def _wrapper(*args: Any, **kwargs: Any) -> Any:
++        if _APU_POOL_CARD.get() is not None:
++            return fn(*args, **kwargs)
++        for as_card in (False, True):
++            token = _APU_POOL_CARD.set(as_card)
++            try:
++                return fn(*args, **kwargs)
++            except ApuPoolReplan:
++                pass
++            finally:
++                _APU_POOL_CARD.reset(token)
++
++    return _wrapper
++
++
++def system_ram_reserve_mib(available_mib: int) -> int:
++    """RAM that such a load and its pictures leave to the desktop and other programs."""
++    return max(4096, int(available_mib * 0.10))
++
++
++def _server_ram_mib() -> int:
++    """Ordinary RAM this server holds. Windows counts the GPU memory it uses there too."""
++    if sys.platform != "win32":
++        return int(_rss_anon_mib() or 0)
++    import psutil
++    import torch
++
++    held = psutil.Process().memory_info().rss - torch.cuda.memory_reserved()
++    return max(0, held // (1024 * 1024))
++
++
++def apu_pool_offload_fits(plan: Any, family: Optional[str] = None) -> bool:
++    """Whether the RAM of a Linux Ryzen AI PC holds a load that its GPU's pool does not.
++
++    The GPU may use half of the RAM by default (ttm.pages_limit). Ordinary memory does not count against that pool,
++    so weights kept there free room for the GPU, as on a discrete card."""
++    if _env_off(APU_POOL_OFFLOAD_ENV):
++        return False
++    try:
++        memory = plan.device_memory
++        weights = plan.estimates.get("model_dense_mib")
++        if weights is None or memory.total_mib is None:
++            return False
++        # free unset: the check before a download, which asks what the PC can hold, not what is free now.
++        ram = (
++            _host_ram_capacity_mib() if memory.free_mib is None else _available_system_memory_mib()
++        )
++        if ram is None or not (
++            _rocm_linux_apu_os_room_outside_pool(
++                replace(memory, free_mib = memory.total_mib) if memory.free_mib is None else memory,
++                ram,
++            )
++            or windows_apu_share_mib() is not None
++        ):
++            return False
++        # The measured need with a tiled decode where the family has one; the flat estimate starts at 8 GiB.
++        measured = calibrated_image_activation(family, max_speed = False)
++        working = (
++            measured.headroom(True)
++            if measured is not None
++            else plan.estimates.get("runtime_headroom_mib")
++        )
++        # What the server itself grows by; after a first model it holds that already, and ``ram`` is lower by it.
++        overhead = int(plan.estimates.get("base_overhead_mib") or 0) - _server_ram_mib()
++        needed = int(weights) + int(working or 0) + max(0, overhead)
++        return needed + system_ram_reserve_mib(ram) <= int(ram)
++    except Exception:  # noqa: BLE001 - unreadable: the refusal stands
++        return False
++
++
++def apu_pool_takes(
++    plan: Any,
++    *,
++    family: Optional[str] = None,
++    logger: Any = None,
++) -> bool:
++    """Whether a load that unified memory refuses runs from the RAM beside the pool: asked in the first run, it starts
++    the second one; asked there, it judges the files that run picked."""
++    as_card = _APU_POOL_CARD.get()
++    if as_card is None or _unified_oversize_override() or not apu_pool_offload_fits(plan, family):
++        return False
++    if as_card:
++        return True
++    if logger is not None:
++        logger.info(
++            "diffusion.memory: the weights (%s MiB) do not fit the GPU's share of the RAM (%s MiB usable); they stay in "
++            "ordinary RAM and stream from there",
++            plan.estimates.get("model_dense_mib"),
++            plan.estimates.get("safe_device_budget_mib"),
++        )
++    raise ApuPoolReplan("planned again with the GPU's pool as a card")
++
++
++def windows_apu_picture_does_not_fit(plan: Any, family: Optional[str] = None) -> bool:
++    """Whether a load that main memory's check lets through would pass Windows' real limit in its first picture."""
++    if _APU_POOL_CARD.get() is not False:
++        return False
++    share = windows_apu_share_mib()
++    if share is None:
++        return False
++    try:
++        estimates = plan.estimates
++        measured = calibrated_image_activation(family, max_speed = False)
++        working = (
++            measured.headroom(False)
++            if measured is not None
++            else estimates.get("runtime_headroom_mib")
++        )
++        return int(estimates["model_dense_mib"]) + int(working or 0) + 2048 > share[0]
++    except Exception:  # noqa: BLE001 - unreadable: load as before
++        return False
++
++
++def shared_pool_memory(memory: DeviceMemory) -> DeviceMemory:
++    """``memory`` as the unified memory it is, for the checks of the second run."""
++    if apu_pool_is_card() and memory.memory_kind == "discrete_vram":
++        return replace(memory, memory_kind = "unified_memory")
++    return memory
++
++
++def request_device_memory(memory: DeviceMemory, offload_policy: Optional[str]) -> DeviceMemory:
++    """``memory`` as the loaded model was planned: only the second run offloads on unified memory."""
++    if memory.memory_kind == "unified_memory" and offload_policy not in (None, OFFLOAD_NONE):
++        share = windows_apu_share_mib()
++        if share is not None:
++            free = min(share[1], share[0] + (cuda_reclaimable_bytes() or 0) // (1024 * 1024))
++            memory = replace(memory, free_mib = free, total_mib = share[1])
++        return replace(memory, memory_kind = "discrete_vram")
++    return memory
++
++
+ def unified_memory_shortfall(plan: Any) -> bool:
+     """Whether ``plan``'s weights are past the unified-memory budget, whatever override would load them anyway."""
+     return _unified_memory_shortfall_text(plan, None) is not None
+@@ -3717,8 +3889,14 @@ def raise_on_unified_memory_shortfall(
+     the loader has committed to, after the previous pipeline has been evicted so the free
+     reading is the memory the load actually gets. Under an override the
+     load proceeds with a warning."""
++    if apu_pool_is_card():  # plan may be a stand-in elsewhere
++        plan = replace(plan, device_memory = shared_pool_memory(plan.device_memory))
+     message = _unified_memory_shortfall_text(plan, family)
+     if message is None:
++        if windows_apu_picture_does_not_fit(plan, family):
++            apu_pool_takes(plan, family = family, logger = logger)
++        return
++    if apu_pool_takes(plan, family = family, logger = logger):
+         return
+     if _unified_oversize_override():
+         if logger is not None:
+@@ -6494,6 +6672,10 @@ def _refine_plan_from_loaded_weights(
+         except Exception:  # noqa: BLE001 - a pipe refusing attributes only skips recording
+             pass
+         read_quant, cfg_off_only = _learned_read_label(pipe, family, quant, speed_mode)
++        if apu_pool_is_card():
++            # A learned peak keeps more weights on the GPU and streams them out for the decode, into the same RAM: no
++            # peak is recorded under this label, so a second load is placed like the first one.
++            read_quant, cfg_off_only = f"{read_quant}|apu_pool", False
+         headroom = measured_image_runtime_mib(
+             family,
+             speed_mode,
+@@ -12549,6 +12731,21 @@ def _keep_quant_states_onloaded(group: Any) -> None:
+             state.to(group.onload_device)
+ 
+ 
++def _host_copies_to_keep(group: Any) -> list:
++    """(tensor, host data) of a group about to go to an integrated ROCm GPU, which has no copy stream. diffusers copies
++    such weights back from the GPU after every use, into new memory: slower, and a weight read from its file then takes
++    RAM of its own. They do not change while a picture renders, so the host copy they came from can stay."""
++    if getattr(group, "stream", None) is not None or getattr(group, "offload_to_disk_path", None):
++        return []
++    from .host_pinning import rocm_is_integrated
++
++    if not rocm_is_integrated(group.onload_device):
++        return []
++    tensors = [t for m in group.modules for t in (*m.parameters(), *m.buffers())]
++    tensors += [*group.parameters, *group.buffers]
++    return [(t, t.data) for t in tensors if t.device.type == "cpu" and _top_group_tensor_ok(t)]
++
++
+ def install_group_offload_buffer_restore() -> bool:
+     """Fix buffer restoration, torchao host-copy aliasing and bitsandbytes 4-bit scales in diffusers group offload."""
+     try:
+@@ -12563,8 +12760,23 @@ def install_group_offload_buffer_restore() -> bool:
+     if original is None or getattr(original, "_unsloth_buffer_restore", False):
+         return False
+ 
++    onload = getattr(group_cls, "_onload_from_memory", None)
++    if onload is not None:
++
++        @functools.wraps(onload)
++        def _onload_from_memory(self, *args: Any, **kwargs: Any) -> Any:
++            # already on the GPU (a second onload): the copies of the first one stay
++            self._unsloth_kept = _host_copies_to_keep(self) or getattr(self, "_unsloth_kept", [])
++            return onload(self, *args, **kwargs)
++
++        group_cls._onload_from_memory = _onload_from_memory
++
+     @functools.wraps(original)
+     def _offload_to_memory(self, *args: Any, **kwargs: Any) -> Any:
++        kept, self._unsloth_kept = getattr(self, "_unsloth_kept", []), []
++        for tensor, host in kept:
++            if tensor.dtype == host.dtype and tensor.shape == host.shape:
++                tensor.data = host
+         out = original(self, *args, **kwargs)
+         _keep_quant_states_onloaded(self)
+         cpu_copies = getattr(self, "cpu_param_dict", None)
+diff --git a/studio/backend/core/inference/diffusion_rocm_discrete.py b/studio/backend/core/inference/diffusion_rocm_discrete.py
+index 419d1759b17..d1874017f91 100644
+--- a/studio/backend/core/inference/diffusion_rocm_discrete.py
++++ b/studio/backend/core/inference/diffusion_rocm_discrete.py
+@@ -58,8 +58,13 @@ def _rocm_target(target: Any) -> bool:
+ 
+ 
+ def _card_discrete(target: Any) -> bool:
+-    """True only for a card positively classified discrete (not an APU); unreadable is False."""
++    """True only for a card positively classified discrete (not an APU), or an APU whose pool this load treats as a
++    card; unreadable is False."""
+     try:
++        from .diffusion_memory import apu_pool_is_card
++
++        if apu_pool_is_card():
++            return True
+         from .diffusion_layer_split_plan import _rocm_card_unified
+ 
+         ordinal = getattr(target, "ordinal", None)
+diff --git a/studio/backend/core/inference/diffusion_vae_oom.py b/studio/backend/core/inference/diffusion_vae_oom.py
+index d09156be941..cf7cff8237e 100644
+--- a/studio/backend/core/inference/diffusion_vae_oom.py
++++ b/studio/backend/core/inference/diffusion_vae_oom.py
+@@ -503,6 +503,10 @@ class DecodeSession:
+             return int(release_kept("the video decode ran out of memory") > 0)
+         if self.freed or pipe is None or getattr(self.device, "type", None) != "cuda":
+             return 0
++        from .rocm_card_room import ram_is_limited
++
++        if ram_is_limited():
++            return 0  # the weights would take the RAM that the limit keeps free
+         self.freed = True
+         released = 0
+         # Captured graphs pin their pool and the weights' addresses: drop them before any weight moves (the image and
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index 0933a4486fe..950dc13b3c3 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""Discrete Radeon cards: PyTorch leaves room on the card for the kernels a render loads.
++"""Discrete Radeon cards: PyTorch leaves room on the card for the kernels a render loads. Ryzen AI PCs with an offloaded
++image model: it leaves RAM for the system (``shared_ram_room``).
+ 
+ hipBLASLt, Triton and MIOpen load each kernel onto the card at its first use, outside PyTorch: about 390 MiB at Krea-2's
+ first picture on an R9700, 70 MiB at its third, which turns on TF32 and the compiled blocks. PyTorch keeps freed memory
+@@ -28,6 +29,8 @@ _DONE_ATTR = "_unsloth_card_room_done"
+ _LOCK = threading.Lock()
+ # card -> [renders inside, limit still set, lifted for a clip's decode]
+ _LIMITED: dict[int, list] = {}
++# Pictures inside ``shared_ram_room`` with its limit set.
++_RAM_LIMITED: list = []
+ # The driver counts memory PyTorch gave back as used for about 10 ms more (R9700, up to 8 GB at once): a limit from such
+ # a reading refuses requests on a card with room. So a jump over the last settled reading is read again until it falls.
+ _OUTSIDE: dict[int, int] = {}  # card -> bytes in use outside this PyTorch, last settled reading
+@@ -38,10 +41,14 @@ _SETTLE_S = 0.2
+ _GIVEN_BACK_S = 1.0
+ 
+ 
++def _off() -> bool:
++    return os.environ.get(ROOM_ENV, "").strip().lower() in ("0", "false", "no", "off")
++
++
+ def _card(device: Any) -> Optional[int]:
+     """The index of a card known to be a discrete ROCm one, else None. Not on Windows and WSL2: a full card spills to
+     system memory there, and a limit older PyTorch cannot take off again would end that."""
+-    if os.environ.get(ROOM_ENV, "").strip().lower() in ("0", "false", "no", "off"):
++    if _off():
+         return None
+     try:
+         import torch
+@@ -191,15 +198,69 @@ def _done(state: Any) -> dict:
+         return new
+ 
+ 
+-def _state_card(state: Any) -> Optional[int]:
+-    """The model's card: ``state.device`` has no index, and a pooled thread may still be on another card."""
++def _state_device(state: Any) -> Any:
++    """The model's device: ``state.device`` has no index, and a pooled thread may still be on another card."""
+     device = getattr(state, "device", None)
+-    if device is None:
+-        return None
+     placed = getattr(state, "placed_ordinal", None)
+     if placed is None:
+         placed = getattr(state, "gpu_ordinal", None)
+-    return _card(f"cuda:{placed}" if placed is not None and str(device) == "cuda" else device)
++    return f"cuda:{placed}" if placed is not None and str(device) == "cuda" else device
++
++
++def _state_card(state: Any) -> Optional[int]:
++    device = _state_device(state)
++    return None if device is None else _card(device)
++
++
++def ram_is_limited() -> bool:
++    return bool(_RAM_LIMITED)
++
++
++@contextlib.contextmanager
++def shared_ram_room(state: Any) -> Iterator[None]:
++    """Around one picture of a model that an integrated GPU keeps in the RAM beside its pool (``apu_pool_offload_fits``).
++    The pool is RAM too, and PyTorch's cache would fill it: Z-Image-Turbo held 14 GB for a need of 10 GB. At this limit
++    PyTorch gives the cache back first, then the decode tiles, instead of the PC swapping."""
++    before = index = None
++    try:
++        if getattr(state, "offload_policy", None) not in (None, "none") and not _off():
++            import torch
++
++            from .diffusion_memory import (
++                _available_system_memory_mib,
++                system_ram_reserve_mib,
++                windows_apu_share_mib,
++            )
++            from .host_pinning import rocm_is_integrated
++
++            available = _available_system_memory_mib()
++            device = _state_device(state)
++            if available is not None and rocm_is_integrated(device):
++                index = torch.device(device).index
++                index = torch.cuda.current_device() if index is None else index
++                room = available - system_ram_reserve_mib(available)
++                share = windows_apu_share_mib(index)
++                if (
++                    share is not None
++                ):  # and what Windows lets the GPU use, for all programs together
++                    room = min(room, share[0])
++                room = max(0, room) << 20
++                read = getattr(torch.cuda, "get_per_process_memory_fraction", None)
++                old = float(read(index)) if callable(read) else 1.0
++                total = torch.cuda.get_device_properties(index).total_memory
++                limit = (torch.cuda.memory_reserved(index) + room) / int(total)
++                torch.cuda.set_per_process_memory_fraction(min(old, limit), index)
++                before = old
++                _RAM_LIMITED.append(1)
++    except Exception as exc:  # noqa: BLE001 - render without it
++        logging.getLogger(__name__).debug("diffusion.rocm_room: RAM limit not set (%s)", exc)
++    try:
++        yield
++    finally:
++        if before is not None:
++            _RAM_LIMITED.pop()
++            with contextlib.suppress(Exception):
++                torch.cuda.set_per_process_memory_fraction(before, index)
+ 
+ 
+ @contextlib.contextmanager
+@@ -215,7 +276,8 @@ def render_room(
+     a pass inside a picture (Hires fix, Detailer). ``clip``: wait until the driver has an emptied cache back."""
+     index = _state_card(state)
+     if index is None:
+-        yield
++        with shared_ram_room(state):
++            yield
+         return
+     done = _done(state)
+     names = tuple(str(entry[0]) for entry in loras or ())
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 573bff89a06..111f91a8457 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -63,6 +63,15 @@ try:
+ except Exception:
+     pass
+ 
++# Ryzen AI PCs with little RAM under Windows: HIP gives freed memory back; before HIP initialises.
++try:
++    from utils.rocm_pal_env import (
++        apply_windows_rocm_small_ram_default as _apply_windows_rocm_small_ram_default,
++    )
++    _apply_windows_rocm_small_ram_default()
++except Exception:
++    pass
++
+ # normalize allocator booleans before torch parses them; spawned workers inherit the environment.
+ from utils.allocator_conf import normalize_allocator_conf as _normalize_allocator_conf
+ 
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_offload.py b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+new file mode 100644
+index 00000000000..df95823ceb0
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+@@ -0,0 +1,549 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Linux Ryzen AI PCs: the GPU may use half of the RAM. An image model too large for that half keeps its weights in
++the other half instead of being refused."""
++
++from __future__ import annotations
++
++import types
++from dataclasses import replace
++
++import pytest
++
++import core.inference.diffusion_memory as dm
++from core.inference import diffusion as D
++from core.inference.diffusion_memory import DeviceMemory, UnifiedMemoryShortfallError
++from .test_diffusion_backend import (  # noqa: F401 - fixture
++    _fake_hf_api,
++    _FakeSibling,
++    _load_into,
++    _run_te_load,
++    _stub_te_run_load,
++    fake_runtime,
++)
++from .test_diffusion_predownload_guard_platforms import _plan_probe
++
++GIB = 1024
++SWITCH = "UNSLOTH_DIFFUSION_APU_POOL_OFFLOAD"
++OVERRIDE = "UNSLOTH_DIFFUSION_ALLOW_OVERSIZED_LOAD"
++
++
++def _pc(
++    monkeypatch,
++    *,
++    ram_gib = 32,
++    pool_gib = None,
++    rocm = True,
++    integrated = True,
++    platform = "linux",
++    ram_free_gib = None,
++):
++    """A PC as Studio reads it: ``pool_gib`` for the GPU (half of the RAM by default), the rest beside it."""
++    import torch
++
++    import utils.hardware as hardware
++
++    pool = int((pool_gib or ram_gib / 2) * GIB)
++    props = types.SimpleNamespace(is_integrated = integrated, total_memory = pool << 20)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0, raising = False)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _i = 0: props, raising = False)
++    monkeypatch.setattr(
++        hardware, "trusted_mem_get_info", lambda *_a: ((pool - 300) << 20, pool << 20)
++    )
++    free = int((ram_free_gib if ram_free_gib is not None else ram_gib - 3) * GIB)
++    monkeypatch.setattr(dm.sys, "platform", platform)
++    monkeypatch.setattr(dm, "_torch_is_rocm", lambda torch: rocm)
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: free)
++    monkeypatch.setattr(dm, "_host_ram_capacity_mib", lambda: ram_gib * GIB)
++    monkeypatch.setattr(dm, "_cgroup_memory_limit_mib", lambda: None)  # the test runner's own
++    monkeypatch.setattr(dm, "_rss_anon_mib", lambda: 500)
++    for name in (SWITCH, OVERRIDE):
++        monkeypatch.delenv(name, raising = False)
++
++
++def _backend(monkeypatch, tmp_path, *, denoiser_gib, encoder_gib):
++    """A real ``load_pipeline`` of a stub checkpoint, priced at the given sizes."""
++    (tmp_path / "model.gguf").write_bytes(b"weights")
++    backend = D.DiffusionBackend()
++    import torch
++
++    monkeypatch.setattr(backend, "_pick_device_and_dtype", lambda: ("cuda", torch.bfloat16))
++    monkeypatch.setattr(D, "estimate_gguf_resident_mib", lambda storage: int(denoiser_gib * GIB))
++    encoder = int(encoder_gib * GIB) << 20
++    monkeypatch.setattr(D.DiffusionBackend, "_companion_cache_bytes", lambda *a, **k: encoder)
++    monkeypatch.setattr(D.DiffusionBackend, "_text_encoder_cache_bytes", lambda *a, **k: encoder)
++    seen = []
++    real = D.apply_memory_plan
++
++    def spy(pipe, plan, *a, **k):
++        seen.append(plan)
++        return real(pipe, plan, *a, **k)
++
++    monkeypatch.setattr(D, "apply_memory_plan", spy)
++    return backend, seen
++
++
++def test_a_model_past_the_gpu_half_loads_from_the_other_half(fake_runtime, monkeypatch, tmp_path):
++    _pc(monkeypatch)
++    backend, plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    status = _load_into(backend, tmp_path, transformer_quant = "none")
++    assert status["loaded"] is True and status["cpu_offload"] is True
++    assert plans[-1].offload_policy != dm.OFFLOAD_NONE
++    assert plans[-1].device_memory.memory_kind == "discrete_vram"
++
++
++def test_a_model_that_fits_the_gpu_half_is_planned_once_and_stays_there(
++    fake_runtime, monkeypatch, tmp_path
++):
++    _pc(monkeypatch, ram_gib = 64)
++    backend, plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    status = _load_into(backend, tmp_path, transformer_quant = "none")
++    assert status["loaded"] is True and status["offload_policy"] == "none"
++    assert len(plans) == 1 and plans[0].device_memory.memory_kind == "unified_memory"
++
++
++REFUSED = {
++    "too little RAM for all of it": dict(ram_free_gib = 18),
++    "the whole RAM is the GPU's": dict(ram_gib = 16, pool_gib = 15.5),
++    "Windows": dict(platform = "win32"),
++    "an NVIDIA chip that shares its memory": dict(rocm = False),
++}
++
++
++@pytest.mark.parametrize("why", REFUSED)
++def test_the_refusal_stands(fake_runtime, monkeypatch, tmp_path, why):
++    _pc(monkeypatch, **REFUSED[why])
++    backend, plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    with pytest.raises(UnifiedMemoryShortfallError, match = "unified memory"):
++        _load_into(backend, tmp_path, transformer_quant = "none")
++    assert backend.status()["loaded"] is False and not plans
++
++
++def test_the_switch_restores_the_refusal(fake_runtime, monkeypatch, tmp_path):
++    _pc(monkeypatch)
++    monkeypatch.setenv(SWITCH, "0")
++    backend, _plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    with pytest.raises(UnifiedMemoryShortfallError):
++        _load_into(backend, tmp_path, transformer_quant = "none")
++
++
++def test_load_anyway_keeps_todays_way(fake_runtime, monkeypatch, tmp_path):
++    _pc(monkeypatch)
++    monkeypatch.setenv(OVERRIDE, "1")
++    backend, plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    status = _load_into(backend, tmp_path, transformer_quant = "none")
++    assert status["offload_policy"] == "none"
++    assert plans[-1].device_memory.memory_kind == "unified_memory"
++
++
++def test_the_next_load_does_not_inherit_the_card_view(fake_runtime, monkeypatch, tmp_path):
++    _pc(monkeypatch)
++    backend, _plans = _backend(monkeypatch, tmp_path, denoiser_gib = 6, encoder_gib = 8.5)
++    _load_into(backend, tmp_path, transformer_quant = "none")
++    assert _plan_now(4).device_memory.is_unified
++
++
++def _plan_now(weights_gib):
++    memory = dm.snapshot_device_memory(
++        types.SimpleNamespace(device = "cuda", backend = "cuda", ordinal = None)
++    )
++    return dm.plan_diffusion_memory(
++        target = types.SimpleNamespace(supports_model_cpu_offload = True),
++        device_memory = memory,
++        model_dense_mib = int(weights_gib * GIB),
++        companion_dense_mib = 8 * GIB,
++        runtime_headroom_mib = 3 * GIB,
++    )
++
++
++def test_a_model_that_loaded_once_loads_again(monkeypatch):
++    # klein 4B in 16-bit, measured: 28.4 GB free at first; 23.2 GB in the second load, the server then holds 3.2 GB
++    plan = replace(
++        _plan_now_on(monkeypatch, 28448),
++        estimates = dict(model_dense_mib = 15224, base_overhead_mib = 2048),
++    )
++    assert dm.apu_pool_offload_fits(plan, "flux.2-klein")
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: 23758)
++    assert not dm.apu_pool_offload_fits(plan, "flux.2-klein")
++    monkeypatch.setattr(dm, "_rss_anon_mib", lambda: 3272)
++    assert dm.apu_pool_offload_fits(plan, "flux.2-klein")
++
++
++def _plan_now_on(monkeypatch, ram_free_mib):
++    _pc(monkeypatch, ram_free_gib = ram_free_mib / GIB)
++    return _plan_now(15)
++
++
++def _worker(monkeypatch, second_run_gib):
++    """The page's load (``_run_load``) of a model of 15 GB whose second run picks files of ``second_run_gib``."""
++    _pc(monkeypatch)
++    _stub_te_run_load(
++        monkeypatch, base = "Qwen/Qwen-Image-2.1", base_bytes = 0, cache = {}, file_bytes = {}
++    )
++    monkeypatch.setattr(D.DiffusionBackend, "_prefetch_files", lambda self, *a, **k: None)
++    kinds = []
++
++    def load(backend):
++        plan = _plan_now(second_run_gib if kinds else 15)
++        kinds.append(plan.device_memory.memory_kind)
++        dm.raise_on_unified_memory_shortfall(plan, family = "qwen-image-2.1")
++
++    backend = _run_te_load(monkeypatch, load, repo_id = "Qwen/Qwen-Image-2.1", model_kind = "pipeline")
++    return backend, kinds
++
++
++def test_the_pages_load_runs_a_second_time_without_an_error(monkeypatch):
++    released = []
++    monkeypatch.setattr(D, "_release_failed_load_memory", lambda: released.append(1))
++    backend, kinds = _worker(monkeypatch, 15)
++    assert kinds == ["unified_memory", "discrete_vram"]
++    assert released == [1]
++    assert backend._loading is None
++
++
++def test_a_second_run_with_larger_files_is_judged_by_the_ram_again(monkeypatch):
++    backend, kinds = _worker(monkeypatch, 24)
++    assert kinds == ["unified_memory", "discrete_vram"]
++    assert backend._loading.error_code == "unified-memory-load"
++    assert "unified memory" in backend._loading.error
++
++
++@pytest.mark.parametrize("ram_gib, refused", [(64, True), (256, False)])
++def test_the_check_before_the_download_agrees(monkeypatch, ram_gib, refused):
++    # FLUX.2-dev in 16-bit: about 105 GB of weights
++    _pc(monkeypatch, ram_gib = ram_gib, pool_gib = 96 if ram_gib == 256 else None)
++    calls: list = []
++    backend = _plan_probe(monkeypatch, calls)
++    monkeypatch.setattr(D, "snapshot_device_memory", dm.snapshot_device_memory)
++    plan = backend.download_plan("unsloth/FLUX.2-dev", model_kind = "pipeline")
++    assert (plan["incompatible_reason"] is not None) is refused
++
++
++def _gguf_plan(
++    monkeypatch,
++    gguf_gb,
++    dtype = "bfloat16",
++):
++    """``download_plan`` of a Qwen-Image GGUF (16.9 GB of encoder and VAE) over a canned Hub listing."""
++    gb = 10**9
++    repo, base, name = "unsloth/Qwen-Image-GGUF", "Qwen/Qwen-Image", "qwen-image-Q4_K_M.gguf"
++    _fake_hf_api(
++        monkeypatch,
++        {
++            repo: [_FakeSibling(name, int(gguf_gb * gb))],
++            base: [
++                _FakeSibling("model_index.json", 500),
++                _FakeSibling("text_encoder/model.safetensors", int(16.6 * gb)),
++                _FakeSibling("vae/diffusion_pytorch_model.safetensors", int(0.3 * gb)),
++                _FakeSibling("transformer/diffusion_pytorch_model.safetensors", 41 * gb),
++            ],
++        },
++    )
++    monkeypatch.setattr(D, "_assert_base_repo_accessible", lambda *a, **k: None)
++    monkeypatch.setattr(D.DiffusionBackend, "_te_prequant_plan_files", lambda *a, **k: {})
++    monkeypatch.setattr(D.DiffusionBackend, "_dit_prequant_plan_source", lambda *a, **k: None)
++    monkeypatch.setattr(
++        D.DiffusionBackend, "_dense_quant_prefetch_needed", lambda self, *a, **k: False
++    )
++    backend = D.DiffusionBackend()
++    target = types.SimpleNamespace(
++        device = "cuda",
++        backend = "rocm",
++        vendor = "amd",
++        dtype = dtype,
++        ordinal = None,
++        is_cuda_torch_device = False,
++        supports_model_cpu_offload = True,
++    )
++    monkeypatch.setattr(backend, "_target_for_ordinal", lambda *a, **k: target)
++    return backend.download_plan(repo, gguf_filename = name, base_repo = base, model_kind = "gguf")
++
++
++@pytest.mark.parametrize(
++    "gguf_gb, pc, refused",
++    [
++        (13, dict(ram_gib = 32), True),  # more than the RAM holds
++        (13, dict(ram_gib = 32, platform = "win32"), True),
++        (13, dict(ram_gib = 64), False),  # fits the GPU's half
++        (4, dict(ram_gib = 36), False),  # past that half, fits the RAM
++        (4, dict(ram_gib = 36, platform = "win32"), True),
++        (13, dict(ram_gib = 32, integrated = False), False),
++    ],
++)
++def test_a_gguf_gets_its_answer_before_the_download(monkeypatch, gguf_gb, pc, refused):
++    _pc(monkeypatch, **pc)
++    plan = _gguf_plan(monkeypatch, gguf_gb)
++    assert plan["entries"] and plan["plan_failed"] is False
++    assert (plan["incompatible_reason"] is not None) is refused
++    assert (plan["incompatible_code"] == dm.UNIFIED_OVERSIZE_REFUSAL_CODE) is refused
++
++
++@pytest.mark.parametrize("dtype, refused", [("bfloat16", False), ("float32", True)])
++def test_a_gguf_is_priced_at_the_dtype_its_encoders_load_in(monkeypatch, dtype, refused):
++    _pc(monkeypatch, ram_gib = 64, platform = "win32")
++    plan = _gguf_plan(monkeypatch, 4, dtype)
++    assert (plan["incompatible_reason"] is not None) is refused
++
++
++def test_a_gguf_whose_family_has_no_size_table_is_not_judged_early(monkeypatch):
++    _pc(monkeypatch)
++    monkeypatch.setattr(D, "family_bf16_components_gb", lambda *a, **k: None)
++    assert _gguf_plan(monkeypatch, 13)["incompatible_reason"] is None
++
++
++def test_a_request_is_checked_against_the_pool_of_an_offloaded_model():
++    memory = DeviceMemory("rocm", "cuda", "unified_memory", 9_000, 16_000)
++    call = dict(width = 2048, height = 2048, batch_size = 4, family = "z-image")
++    assert dm.image_activation_verdict(device_memory = memory, **call).action == "run"
++    assert dm.request_device_memory(memory, "none") is memory
++    card = dm.request_device_memory(memory, "group")
++    assert card.memory_kind == "discrete_vram" and card.free_mib == 9_000
++    assert dm.image_activation_verdict(device_memory = card, **call).action == "refuse"
++
++
++@pytest.mark.parametrize(
++    "policy, integrated, ram_free_gib, off, limits",
++    [
++        ("group", True, 14, False, [0.75, 1.0]),  # 2 held + 14 free - 4 for the system, of 16 GB
++        ("group", True, 40, False, [1.0, 1.0]),
++        ("none", True, 14, False, []),
++        ("group", False, 14, False, []),
++        ("group", True, 14, True, []),
++    ],
++)
++def test_a_picture_leaves_ram_to_the_system(
++    monkeypatch, policy, integrated, ram_free_gib, off, limits
++):
++    import torch
++
++    from core.inference import host_pinning, rocm_card_room
++
++    _pc(monkeypatch, ram_free_gib = ram_free_gib)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: integrated)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 2 << 30)
++    monkeypatch.setattr(
++        torch.cuda, "get_per_process_memory_fraction", lambda *a: 1.0, raising = False
++    )
++    seen = []
++    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda f, *a: seen.append(f))
++    if off:
++        monkeypatch.setenv(rocm_card_room.ROOM_ENV, "0")
++    state = types.SimpleNamespace(offload_policy = policy, device = "cuda")
++    with rocm_card_room.render_room(state):
++        assert rocm_card_room.ram_is_limited() is bool(limits)
++    assert seen == limits and not rocm_card_room.ram_is_limited()
++
++
++def test_the_limit_is_set_on_the_models_own_gpu(monkeypatch):
++    import torch
++
++    from core.inference import host_pinning, rocm_card_room
++
++    _pc(monkeypatch, ram_free_gib = 14)  # the thread is on card 0, the model on the integrated GPU
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: device == "cuda:1")
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda index: (2 << 30) * index)
++    monkeypatch.setattr(
++        torch.cuda, "get_per_process_memory_fraction", lambda index: 1.0, raising = False
++    )
++    seen = []
++    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *a: seen.append(a))
++    state = types.SimpleNamespace(offload_policy = "group", device = "cuda", placed_ordinal = 1)
++    with rocm_card_room.render_room(state):
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
++    assert seen == [(0.75, 1), (1.0, 1)]
++
++
++def test_a_stopped_picture_gives_the_limit_back(monkeypatch):
++    import torch
++
++    from core.inference import host_pinning, rocm_card_room
++
++    _pc(monkeypatch, ram_free_gib = 14)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 2 << 30)
++    limit = [1.0]
++    monkeypatch.setattr(
++        torch.cuda, "get_per_process_memory_fraction", lambda *a: limit[-1], raising = False
++    )
++    monkeypatch.setattr(
++        torch.cuda, "set_per_process_memory_fraction", lambda f, *a: limit.append(f)
++    )
++    state = types.SimpleNamespace(offload_policy = "group", device = "cuda")
++    with pytest.raises(KeyboardInterrupt):
++        with rocm_card_room.render_room(state):
++            with rocm_card_room.render_room(state, counts = False):  # Hires fix inside a picture
++                raise KeyboardInterrupt
++    assert limit == [1.0, 0.75, 0.75, 0.75, 1.0]
++    assert not rocm_card_room.ram_is_limited()
++
++
++@pytest.mark.parametrize("limited", [True, False])
++def test_a_decode_short_of_memory_moves_no_weights_into_limited_ram(monkeypatch, limited):
++    import torch
++
++    from core.inference import diffusion_vae_oom, rocm_card_room
++
++    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [1] if limited else [])
++    session = diffusion_vae_oom.DecodeSession.__new__(diffusion_vae_oom.DecodeSession)
++    session.device, session.freed, session.log = torch.device("cuda"), False, []
++    for name in ("_hook_torchao_resident", "_release_groups"):
++        monkeypatch.setattr(session, name, lambda pipe: 0)
++    monkeypatch.setattr(session, "_move_components", lambda pipe: 1)
++    assert session.free_others(types.SimpleNamespace()) == (0 if limited else 1)
++
++
++@pytest.mark.parametrize("second_run", [True, False])
++def test_the_second_run_reads_no_learned_peak(monkeypatch, second_run):
++    labels = []
++    monkeypatch.setattr(dm, "_loaded_component_mib", lambda pipe: {"transformer": (5000, "dit")})
++    monkeypatch.setattr(dm, "_learned_read_label", lambda *a: ("exact build", False))
++    monkeypatch.setattr(
++        dm, "measured_image_runtime_mib", lambda *a, quant, **k: labels.append(quant)
++    )
++    token = dm._APU_POOL_CARD.set(second_run)
++    try:
++        dm._refine_plan_from_loaded_weights(
++            types.SimpleNamespace(),
++            types.SimpleNamespace(
++                requested_mode = "auto",
++                offload_policy = "group",
++                device_memory = DeviceMemory("rocm", "cuda", "discrete_vram", 15_000, 16_000),
++                estimates = dict(safe_device_budget_mib = 13_000),
++            ),
++            family = "z-image",
++            speed_mode = "default",
++        )
++    finally:
++        dm._APU_POOL_CARD.reset(token)
++    assert labels == (["exact build|apu_pool"] if second_run else ["exact build"])
++
++
++@pytest.fixture
++def group_offload(monkeypatch):
++    """diffusers' group offload with Studio's patch; a second CPU copy stands in for the weights on the GPU."""
++    import torch
++
++    go = pytest.importorskip("diffusers.hooks.group_offloading")
++    for name in ("_onload_from_memory", "_offload_to_memory", "_pinned_memory_tensors", "_to_cpu"):
++        if name in go.ModuleGroup.__dict__:
++            monkeypatch.setattr(go.ModuleGroup, name, go.ModuleGroup.__dict__[name])
++    dm.install_group_offload_buffer_restore()
++
++    def copy_to_gpu(self, *a, **k):
++        for module in self.modules:
++            for t in (*module.parameters(), *module.buffers()):
++                t.data = t.data.clone()
++
++    monkeypatch.setattr(go.ModuleGroup, "_process_tensors_from_modules", copy_to_gpu)
++    return types.SimpleNamespace(go = go, cpu = torch.device("cpu"))
++
++
++@pytest.mark.parametrize("integrated", [True, False])
++def test_offloaded_weights_keep_the_ram_they_came_from(monkeypatch, group_offload, integrated):
++    import torch
++
++    from core.inference import host_pinning
++
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: integrated)
++    layer = torch.nn.Linear(4, 4)
++    layer.register_buffer("scale", torch.ones(2))
++    before = [t.data_ptr() for t in (layer.weight, layer.bias, layer.scale)]
++    cpu = group_offload.cpu
++    group = group_offload.go.ModuleGroup(
++        modules = [layer], onload_device = cpu, offload_device = cpu, offload_leader = layer
++    )
++    for _ in range(2):
++        group.onload_()
++        assert layer.weight.data_ptr() != before[0]
++        group.offload_()
++        after = [t.data_ptr() for t in (layer.weight, layer.bias, layer.scale)]
++        assert (after == before) is integrated
++        if not integrated:
++            break
++
++
++@pytest.mark.parametrize("packed", [False, True], ids = ["16-bit", "gguf"])
++def test_loras_change_between_pictures_of_offloaded_weights(monkeypatch, group_offload, packed):
++    import torch
++
++    peft = pytest.importorskip("peft")
++    from core.inference import host_pinning
++
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++
++    class Dit(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.blocks = torch.nn.ModuleList(self._block() for _ in range(2))
++
++        def _block(self):
++            block = torch.nn.Module()
++            block.to_q = torch.nn.Linear(32, 32, bias = False)
++            if packed:
++                gguf = pytest.importorskip("gguf")
++                from diffusers.quantizers.gguf.utils import GGUFLinear, GGUFParameter
++
++                q8 = gguf.GGMLQuantizationType.Q8_0
++                data = gguf.quants.quantize(block.to_q.weight.detach().numpy(), q8)
++                block.to_q = GGUFLinear(32, 32, bias = False, compute_dtype = torch.float32)
++                block.to_q.weight = GGUFParameter(torch.from_numpy(data), quant_type = q8)
++            block.forward = lambda x: x + block.to_q(x)
++            return block
++
++        def forward(self, x):
++            for block in self.blocks:
++                x = block(x)
++            return x
++
++    torch.manual_seed(0)
++    plain = Dit()
++    torch.manual_seed(0)
++    streamed = Dit()
++    group_offload.go.apply_group_offloading(
++        streamed,
++        onload_device = group_offload.cpu,
++        offload_device = group_offload.cpu,
++        offload_type = "block_level",
++        num_blocks_per_group = 1,
++    )
++    x = torch.randn(1, 32)
++    host = [b.to_q.weight.data_ptr() for b in streamed.blocks]
++    pictures = []
++
++    def picture():
++        out = plain(x)
++        for _ in range(2):
++            assert torch.equal(streamed(x), out)
++        assert all(not torch.equal(out, other) for other in pictures)
++        pictures.append(out)
++
++    def each(change):
++        for dit in (plain, streamed):
++            change(dit)
++
++    def layers(dit):
++        return [m for m in dit.modules() if isinstance(m, peft.tuners.lora.LoraLayer)]
++
++    def attach(dit):
++        config = peft.LoraConfig(r = 2, lora_alpha = 2, target_modules = ["to_q"])
++        peft.inject_adapter_in_model(config, dit)
++        with torch.no_grad():
++            for i, layer in enumerate(layers(dit)):
++                layer.lora_A["default"].weight.fill_(0.1 + i)
++                layer.lora_B["default"].weight.fill_(0.2)
++
++    with torch.no_grad():
++        picture()
++        each(attach)
++        picture()
++        assert [m.base_layer.weight.data_ptr() for m in layers(streamed)] == host
++        each(lambda dit: [m.set_scale("default", 0.5) for m in layers(dit)])
++        picture()
++        if packed:
++            return  # packed weights are never merged into
++        each(lambda dit: [m.merge() for m in layers(dit)])
++        each(lambda dit: [m.lora_B["default"].weight.zero_() for m in layers(dit)])
++        out = plain(x)
++        assert torch.equal(streamed(x), out) and torch.equal(streamed(x), out)
++        assert torch.allclose(out, pictures[-1], atol = 1e-4)
+diff --git a/studio/backend/tests/test_diffusion_edit_vae_park.py b/studio/backend/tests/test_diffusion_edit_vae_park.py
+index 6f5a9c25399..189b0703c3b 100644
+--- a/studio/backend/tests/test_diffusion_edit_vae_park.py
++++ b/studio/backend/tests/test_diffusion_edit_vae_park.py
+@@ -281,8 +281,8 @@ def test_generate_guard_parks_before_hooking_and_restores_in_finally():
+     body = ast.unparse(gen)
+     assert body.index("_edit_vae_park_credit(") < body.index("hook_resident_denoiser(")
+     assert (
+-        "vae_park.credited_memory(reclaimable_snapshot_device_memory(guard_target), guard_vae_park_mib)"
+-        in body
++        "vae_park.credited_memory(request_device_memory(reclaimable_snapshot_device_memory(guard_target), "
++        "state.offload_policy), guard_vae_park_mib)" in body
+     )
+     finals = [n for n in ast.walk(gen) if isinstance(n, ast.Try) and n.finalbody]
+     assert any("restore_vae_park()" in ast.unparse(f.finalbody) for f in finals)
+diff --git a/studio/backend/utils/hardware/__init__.py b/studio/backend/utils/hardware/__init__.py
+index 6a49e47e715..5112ec207bb 100644
+--- a/studio/backend/utils/hardware/__init__.py
++++ b/studio/backend/utils/hardware/__init__.py
+@@ -23,6 +23,7 @@ from .hardware import (
+     cpu_frequency_mhz,
+     npu_load_percent,
+     get_visible_gpu_utilization,
++    rocm_windows_apu_card_bytes,
+     rocm_windows_apu_free_bytes,
+     rocm_windows_free_is_untrusted,
+     trusted_mem_get_info,
+@@ -113,6 +114,7 @@ __all__ = [
+     "cpu_frequency_mhz",
+     "npu_load_percent",
+     "get_visible_gpu_utilization",
++    "rocm_windows_apu_card_bytes",
+     "rocm_windows_apu_free_bytes",
+     "rocm_windows_free_is_untrusted",
+     "trusted_mem_get_info",
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index 886716cf58e..1ecf17319a9 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -4168,6 +4168,44 @@ def rocm_windows_apu_free_bytes(device: Any = None) -> Optional[int]:
+         return None
+ 
+ 
++def rocm_windows_apu_card_bytes(
++    share: Optional[float], device: Any = None
++) -> Optional[tuple[int, int]]:
++    """(free, usable size) of a shared-memory AMD GPU under Windows: its own memory plus the ``share`` of the shared memory that stays resident, less what every process holds by the OS counters, and never more than RAM and commit allow. None on every other machine, when switched off and when a reading fails."""
++    if share is None or platform.system() != "Windows" or not rocm_windows_free_is_untrusted():
++        return None
++    try:
++        import torch
++        from utils import host_memory
++
++        ordinal = None if device is None else torch.device(device).index
++        if ordinal is None:
++            ordinal = torch.cuda.current_device()
++        props = torch.cuda.get_device_properties(ordinal)
++        if not _rocm_props_are_positively_unified(props):
++            return None
++        identities = _rocm_windows_hip_adapter_ids([ordinal], [str(props.name)])
++        if not identities:
++            return None
++        luid = identities[0][0]
++        record = (_windows_amd_adapter_records_by_luid(distinguish_failure = True) or {}).get(luid)
++        shared = int((record or {}).get("shared_memory_bytes") or 0)
++        used = _rocm_windows_adapter_memory_bytes(luid)
++        if shared <= 0 or used is None:
++            return None
++        dedicated = int(record.get("dedicated_memory_bytes") or 0)
++        usable = min(dedicated + int(shared * share), int(torch.cuda.mem_get_info(ordinal)[1]))
++        free = usable - used
++        commit = host_memory.windows_commit_mib()
++        for mib in (host_memory.system_available_mib(), commit[0] if commit else None):
++            if mib is not None:
++                free = min(free, int(mib) * 1024**2 + max(0, dedicated - used))
++        return max(0, free), usable
++    except Exception as e:  # noqa: BLE001 - the driver's figure stands
++        logger.debug("Windows shared-memory GPU limit unreadable: %s", e)
++        return None
++
++
+ def _rocm_windows_pdh_prune(live: set[int]) -> None:
+     # A driver restart moves every LUID.
+     with _rocm_win_pdh_lock:
+diff --git a/studio/backend/utils/rocm_pal_env.py b/studio/backend/utils/rocm_pal_env.py
+index 56639520825..bb956ca0d6d 100644
+--- a/studio/backend/utils/rocm_pal_env.py
++++ b/studio/backend/utils/rocm_pal_env.py
+@@ -29,9 +29,20 @@ AMD_SERIALIZE_COPY_DEFAULT = "3"
+ # Inherited with Studio's default, so a spawned worker that sees the value as preset still strips it (#20432).
+ AMD_SERIALIZE_COPY_MARKER_ENV = "UNSLOTH_AMD_SERIALIZE_COPY_DEFAULTED"
+ 
++# HIP keeps freed GPU memory up to an eighth of what Windows shares with the GPU: 3 GB of a 32 GB PC, which neither
++# torch.cuda.empty_cache() nor another program gets back. In MiB.
++GPU_RESOURCE_CACHE_ENV = "GPU_RESOURCE_CACHE_SIZE"
++GPU_RESOURCE_CACHE_DEFAULT = "64"
++GPU_RESOURCE_CACHE_MARKER_ENV = "UNSLOTH_GPU_RESOURCE_CACHE_DEFAULTED"
++_SMALL_RAM_BYTES = 40 * 1024**3
++# Radeon GPUs inside a processor that Studio's Windows PyTorch runs on; never sold as a card.
++_APU_ARCHES = frozenset({"gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"})
++
+ 
+ def strip_copy_serialize_default(env: MutableMapping[str, str]) -> bool:
+     """Drop Studio's own ``AMD_SERIALIZE_COPY`` default from a llama-server env; a user's value stays."""
++    if env.pop(GPU_RESOURCE_CACHE_MARKER_ENV, None) == "1":
++        env.pop(GPU_RESOURCE_CACHE_ENV, None)
+     if env.pop(AMD_SERIALIZE_COPY_MARKER_ENV, None) != "1":
+         return False
+     if env.get(AMD_SERIALIZE_COPY_ENV) != AMD_SERIALIZE_COPY_DEFAULT:
+@@ -119,13 +130,49 @@ def apply_windows_rocm_copy_serialize_default(
+         return None
+ 
+ 
++def _small_ram_apu_only() -> bool:
++    """A PC with at most 40 GB of RAM whose only AMD GPUs are part of the processor."""
++    import psutil
++
++    if psutil.virtual_memory().total > _SMALL_RAM_BYTES:
++        return False
++    from utils.hardware.hardware import _windows_amd_adapter_records_by_luid
++
++    cards = _windows_amd_adapter_records_by_luid()
++    return bool(cards) and all(card.get("gfx") in _APU_ARCHES for card in cards.values())
++
++
++def apply_windows_rocm_small_ram_default(
++    environ: Optional[MutableMapping[str, str]] = None,
++    *,
++    platform: Optional[str] = None,
++    torch_version: Optional[Callable[[], Optional[str]]] = None,
++) -> Optional[str]:
++    """Ryzen AI PCs with little RAM under Windows: HIP gives freed memory back (``GPU_RESOURCE_CACHE_SIZE=64``).
++    Same contract as :func:`apply_windows_rocm_pal_defaults`."""
++    env = os.environ if environ is None else environ
++    try:
++        if (platform or sys.platform) != "win32" or GPU_RESOURCE_CACHE_ENV in env:
++            return None
++        if not _is_rocm_torch((torch_version or _installed_torch_version)()):
++            return None
++        if not _small_ram_apu_only():
++            return None
++        env[GPU_RESOURCE_CACHE_ENV] = GPU_RESOURCE_CACHE_DEFAULT
++        if env is os.environ:
++            env[GPU_RESOURCE_CACHE_MARKER_ENV] = "1"
++        return GPU_RESOURCE_CACHE_ENV
++    except Exception:  # noqa: BLE001 - a startup default must never stop the server
++        return None
++
++
+ def apply_windows_rocm_runtime_defaults(
+     environ: Optional[MutableMapping[str, str]] = None,
+     *,
+     platform: Optional[str] = None,
+     torch_version: Optional[Callable[[], Optional[str]]] = None,
+ ) -> list:
+-    """Both defaults above, for processes that skip main.py (``core.inference`` calls this on import). Without them
++    """The defaults above, for processes that skip main.py (``core.inference`` calls this on import). Without them
+     a Windows gfx1151 Qwen-Image-2.1 render gave NaN latents on 3 of 4 renders. Returns the names it set; warns on
+     stderr if HIP already started (read once). Never raises."""
+     env = os.environ if environ is None else environ
+@@ -136,6 +183,9 @@ def apply_windows_rocm_runtime_defaults(
+             apply_windows_rocm_copy_serialize_default(
+                 env, platform = platform, torch_version = torch_version
+             ),
++            apply_windows_rocm_small_ram_default(
++                env, platform = platform, torch_version = torch_version
++            ),
+         )
+         if name
+     ]
