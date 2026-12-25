@@ -1,0 +1,1220 @@
+diff --git a/tests/test_gguf_lora_rows_hip.py b/tests/test_gguf_lora_rows_hip.py
+new file mode 100644
+index 0000000000..10a8ee0c5d
+--- /dev/null
++++ b/tests/test_gguf_lora_rows_hip.py
+@@ -0,0 +1,322 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""A packed GGUF weight (+ LoRA) in one launch on Radeon (unsloth/kernels/gguf_lora_rows_hip.py): which calls it takes
++(anywhere), its products against the reference decoder in float64 and whole layers and models (on a Radeon it supports)."""
++
++import types
++
++import pytest
++import torch
++
++import unsloth  # noqa: F401
++from unsloth.kernels import gguf_lora_rows_hip as L
++from unsloth.kernels import hip_runtime as H
++from unsloth.kernels import nf4_lora_rows_hip as NF4
++
++formats = pytest.importorskip("unsloth_zoo.gguf_kernels.formats")
++NAMES = {t: formats.GGML_TYPE_NAMES[t] for t in L.TYPES}
++
++
++def _tensors(
++    N,
++    K,
++    R,
++    rows,
++    dtype = torch.bfloat16,
++    device = "cpu",
++):
++    g = torch.Generator().manual_seed(N + K + R + rows)
++    make = lambda *shape: torch.randn(*shape, generator = g).to(device, dtype)
++    return make(rows, 1, K), make(R, K) * 0.1, make(N, R) * 0.1
++
++
++def _packed(ggml_type, N, K):
++    from unsloth_zoo.gguf_kernels.testing import random_packed
++    return random_packed(ggml_type, N, K, seed = ggml_type, special = False)
++
++
++def _state(ggml_type, N, K):
++    return types.SimpleNamespace(
++        packed = _packed(ggml_type, N, K), ggml_type = ggml_type, shape = (N, K), input_permutation = None
++    )
++
++
++def test_block_sizes():
++    assert {t: formats.GGML_BLOCK[t] for t in L.TYPES} == L.TYPES
++
++
++@pytest.fixture
++def taken(monkeypatch):
++    """CPU tensors stand for a Radeon's: records what would be launched."""
++    calls = []
++    monkeypatch.setattr(L, "runs_on", lambda index: 0 not in L._FAILED)
++    monkeypatch.setattr(L, "_FAILED", {})
++    monkeypatch.setattr(L, "STATS", {"calls": 0, "refused": 0})
++
++    def launch(X, W, ggml_type, N, A, B, scale, bias, out):
++        calls.append((tuple(X.shape), ggml_type, None if A is None else A.shape[0], scale))
++        return torch.zeros(X.shape[0], N, dtype = X.dtype) if out is None else out.fill_(1)
++
++    monkeypatch.setattr(L, "gguf_lora_rows", launch)
++    return calls
++
++
++class _Card(torch.Tensor):
++    """Says it is on card 0."""
++
++    device = property(lambda self: torch.device("cuda", 0))
++
++
++def _on_card(t):
++    return None if t is None else t.as_subclass(_Card)
++
++
++def _call(
++    state,
++    X,
++    A = None,
++    B = None,
++    scale = 2.0,
++    bias = None,
++    out = None,
++):
++    card = types.SimpleNamespace(**{**vars(state), "packed": _on_card(state.packed)})
++    return L.gguf_lora_linear(
++        _on_card(X), card, _on_card(A), _on_card(B), scale, _on_card(bias), _on_card(out)
++    )
++
++
++def test_which_calls_it_takes(taken):
++    state = _state(12, 64, 256)
++    X, A, B = _tensors(64, 256, 16, 4)
++    assert _call(state, X, A, B).shape == (4, 1, 64)
++    assert _call(state, X).shape == (4, 1, 64)  # no LoRA
++    assert taken == [((4, 256), 12, 16, 2.0), ((4, 256), 12, None, 2.0)]
++    no = lambda **kw: _call(**{**dict(state = state, X = X, A = A, B = B), **kw}) is None
++    assert no(scale = 0)  # BLAS never reads the adapters then
++    assert no(scale = torch.tensor(2.0))
++    assert no(A = A.float())
++    assert no(A = A.t().contiguous().t())  # rows are not side by side
++    assert no(B = B[:, :8])
++    assert no(X = X.float())
++    assert no(X = _tensors(64, 256, 16, 129)[0])
++    assert no(bias = torch.zeros(64))
++    assert no(out = torch.zeros(4, 1, 64))  # fp32
++    assert no(out = X[:, :, :64])  # read while written
++    assert no(
++        state = types.SimpleNamespace(**{**vars(state), "input_permutation": torch.arange(256)})
++    )
++    assert no(state = types.SimpleNamespace(**{**vars(state), "ggml_type": 16}))
++    assert len(taken) == 2 and L.STATS["refused"] == 11  # too many rows are not counted
++
++
++def test_a_failure_turns_it_off(monkeypatch, taken, capsys):
++    def broken(*args):
++        raise RuntimeError("HIP error 98")
++
++    monkeypatch.setattr(L, "gguf_lora_rows", broken)
++    for _ in range(2):
++        assert _call(_state(12, 64, 256), *_tensors(64, 256, 16, 4)) is None
++    assert capsys.readouterr().out.count("is off") == 1
++
++
++def test_the_decode_route_calls_it(monkeypatch):
++    """fast_linear_forward hands over a GGUF layer with and without LoRA, not under grad and not an int8 one."""
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 64, 256), 12, 256, 64)
++    X, A, B = _tensors(64, 256, 16, 2)
++    seen = []
++
++    def kernel(X, state, A, B, scale, bias, out):
++        seen.append((state.packed is layer.weight_packed, A is not None))
++        return torch.zeros(X.shape[0], 1, 64, dtype = X.dtype)
++
++    now = {}
++    monkeypatch.setattr(U, "_gguf_lora_linear", kernel)
++    monkeypatch.setattr(U, "get_lora_parameters_bias", lambda proj: now["p"])
++    monkeypatch.setattr(U, "_has_active_dora_adapter", lambda proj: False)
++    state = layer.mxfp4_quant_state()
++    with torch.no_grad():
++        for a, b in ((A, B), (None, None)):
++            now["p"] = (layer.weight_packed, state, a, b, 1.0, None)
++            assert (U.fast_linear_forward(layer, X) == 0).all()
++    assert seen == [(True, True), (True, False)]
++    now["p"] = (layer.weight_packed, state, A.clone().requires_grad_(), B, 1.0, None)
++    U.fast_linear_forward(layer, X)
++    assert len(seen) == 2
++    assert P.GgufPackedState._unsloth_gguf_blocks and not P.GgufInt8PackedState._unsloth_gguf_blocks
++
++
++def test_a_short_prompt_takes_it_too(monkeypatch, taken):
++    """matmul_lora, a prompt's route in generation: not in training, under grad, for a backward or for many rows."""
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 64, 256), 12, 256, 64).eval()
++    X, A, B = _tensors(64, 256, 16, 24)
++    X, W, state, seen = X.view(2, 12, 256), layer.weight_packed, layer.mxfp4_quant_state(), []
++
++    def kernel(X, state, A, B, scale, out):
++        ok = 1 < X.shape[0] <= L.MAX_ROWS and not state.module.training
++        seen.append((tuple(X.shape), A is not None, ok))
++        return torch.zeros(X.shape[0], 64, dtype = X.dtype) if ok else None
++
++    monkeypatch.setattr(U, "_gguf_lora_prompt", kernel)
++    with torch.no_grad():
++        for a, b in ((A, B), (None, None)):
++            out = U.matmul_lora(X, W, state, a, b, 1.0, fused = False)
++            assert out.shape == (2, 12, 64) and (out == 0).all()
++        assert seen == [((24, 256), True, True), ((24, 256), False, True)]
++        U.matmul_lora(torch.randn(3, 64, dtype = X.dtype), W.t(), state, None, None, None)  # dX
++        assert len(seen) == 2
++        layer.train()
++        assert not (U.matmul_lora(X, W, state, A, B, 1.0) == 0).all() and not seen[-1][2]
++    count = len(seen)
++    U.matmul_lora(X, W, state, A, B, 1.0)
++    assert len(seen) == count
++
++
++def test_decode_graphs_know_these_models(monkeypatch):
++    import unsloth.models._decode_graphs as G
++    from unsloth.models import gguf_packed as P
++
++    def model(*ggml_types):
++        layers = torch.nn.ModuleDict()
++        for i, t in enumerate(ggml_types):
++            layer = P.UnslothGGUFLinear.from_packed(_packed(t, 8, 256), t, 256, 8)
++            layers[str(i)] = torch.nn.ModuleDict({"q_proj": layer})
++        return layers
++
++    assert G._projection_kind(model(12, 14)) == "gguf"
++    assert G._projection_kind(model(12, 16)) == "other"  # IQ2_XXS has no such kernel
++    mixed = model(12)
++    mixed["1"] = torch.nn.ModuleDict({"o_proj": torch.nn.Linear(8, 8).to(torch.bfloat16)})
++    assert G._projection_kind(mixed) == "other"
++
++
++def _radeon():
++    if torch.version.hip is None or not torch.cuda.is_available():
++        return False
++    return H.arch(0).startswith(NF4._FAMILIES)
++
++
++gpu = pytest.mark.skipif(not _radeon(), reason = "needs a Radeon of the RDNA 3 family or newer")
++
++
++@gpu
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("R", [0, 1, 16, 20, 64])
++@pytest.mark.parametrize("N, K", [(32, 256), (1000, 768), (3072, 1024), (1024, 3072)])
++@pytest.mark.parametrize("ggml_type", NAMES, ids = NAMES.values())
++def test_products_match_float64(monkeypatch, ggml_type, N, K, R, dtype):
++    from unsloth_zoo.gguf_kernels.reference import dequantize_reference
++
++    monkeypatch.setattr(L, "_ENV", "all")
++    packed = _packed(ggml_type, N, K)
++    W = dequantize_reference(packed, ggml_type, (N, K)).double().cuda()
++    # Random blocks have scales of any size: bring the products to about 1.
++    size = 1 / (W.norm(dim = 1).median() + 1e-30)
++    packed, g = packed.cuda(), torch.Generator().manual_seed(N + K)
++    for rows in (1, 4, 8, 9, 16, 37, 128):
++        X, A, B = _tensors(N, K, max(R, 1), rows, dtype, "cuda")
++        X = X[:, 0]
++        if dtype is torch.float16:
++            X = (X * min(size.item(), 1.0)).to(dtype)
++        A, B = (None, None) if R == 0 else (A, B)
++        for bias in (None, torch.randn(N, generator = g).to(dtype).cuda()):
++            want = X.double() @ W.t()
++            if R:
++                want = want + 0.5 * (X.double() @ A.double().t()) @ B.double().t()
++            want = want if bias is None else want + bias.double()
++            got = L.gguf_lora_rows(X, packed, ggml_type, N, A, B, 0.5, bias)
++            # One rounding, of the result: as close as the exact product rounded to 16 bits.
++            norm = want.norm(dim = 1)
++            error, best = ((t.double() - want).norm(dim = 1) / norm for t in (got, want.to(dtype)))
++            assert (error <= 1.01 * best + 1e-5).all(), (rows, error.max(), best.max())
++            wide = torch.full((rows, N + 24), 7.0, dtype = dtype, device = "cuda")
++            L.gguf_lora_rows(X, packed, ggml_type, N, A, B, 0.5, bias, wide[:, :N])
++            assert torch.equal(wide[:, :N], got) and (wide[:, N:] == 7).all()
++            apart = torch.full((rows, K + 64), 7.0, dtype = dtype, device = "cuda")
++            apart[:, :K] = X
++            again = L.gguf_lora_rows(apart[:, :K], packed, ggml_type, N, A, B, 0.5, bias)
++            assert torch.equal(again, got)
++
++
++@gpu
++@pytest.mark.parametrize("rows", [1, 4])
++@pytest.mark.parametrize("ggml_type", [12, 14], ids = ["Q4_K", "Q6_K"])
++def test_a_small_lora_keeps_its_effect(monkeypatch, ggml_type, rows):
++    """A LoRA of 0.02% of the weight, half a rounding step or less: as much of it arrives as after rounding the exact
++    product once, which is about all of it."""
++    from unsloth_zoo.gguf_kernels.reference import dequantize_reference
++
++    monkeypatch.setattr(L, "_ENV", "all")
++    packed = _packed(ggml_type, 512, 1024)
++    W = dequantize_reference(packed, ggml_type, (512, 1024)).double()
++    size, W, packed = W.square().mean().sqrt().item(), W.cuda(), packed.cuda()
++    got = exact = want = 0.0
++    for seed in range(24):
++        g = torch.Generator().manual_seed(seed)
++        X = torch.randn(rows, 1024, generator = g).to(torch.bfloat16).cuda()
++        A = torch.randn(16, 1024, generator = g).to(torch.bfloat16).cuda()
++        B = (torch.randn(512, 16, generator = g) * 2e-4 * size / 4).to(torch.bfloat16).cuda()
++        lora, base = (X.double() @ A.double().t()) @ B.double().t(), X.double() @ W.t()
++        call = lambda b: L.gguf_lora_rows(X, packed, ggml_type, 512, A, b, 1.0).double()
++        once = lambda t: t.to(torch.bfloat16).double()
++        got += ((call(B) - call(B * 0)) * lora).sum().item()
++        exact += ((once(base + lora) - once(base)) * lora).sum().item()
++        want += lora.square().sum().item()
++    assert got / want == pytest.approx(exact / want, abs = 0.02) and got / want > 0.85
++
++
++@gpu
++@pytest.mark.parametrize("lora", [True, False])
++def test_a_layer_is_closer_to_float32_than_the_old_route(monkeypatch, lora):
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    layer = P.UnslothGGUFLinear.from_packed(_packed(14, 1024, 1024).cuda(), 14, 1024, 1024)
++    X, A, B = _tensors(1024, 1024, 16, 4, device = "cuda")
++    A, B = (A, B) if lora else (None, None)
++    monkeypatch.setattr(L, "_ENV", "all")
++    params = (layer.weight_packed, layer.mxfp4_quant_state(), A, B, 1.0, None)
++    monkeypatch.setattr(U, "get_lora_parameters_bias", lambda proj: params)
++    monkeypatch.setattr(U, "_has_active_dora_adapter", lambda proj: False)
++    want = X.double() @ layer.dequantize_weight(torch.float32).double().t()
++    if lora:
++        want = want + (X.double() @ A.double().t()) @ B.double().t()
++    errors = []
++    with torch.no_grad():
++        for kernel in (U._gguf_lora_linear, None):
++            monkeypatch.setattr(U, "_gguf_lora_linear", kernel)
++            before = L.STATS["calls"]
++            out = U.fast_linear_forward(layer, X)
++            assert L.STATS["calls"] - before == (kernel is not None)
++            errors.append(((out.double() - want).norm() / want.norm()).item())
++    assert errors[0] <= 1.1 * errors[1], errors
++
++
++@gpu
++@pytest.mark.parametrize("rows", [2, 24, 128, 129])
++def test_a_prompt_is_as_close_to_float32_as_one_rounding(monkeypatch, rows):
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    monkeypatch.setattr(L, "_ENV", "all")
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 512, 1024).cuda(), 12, 1024, 512).eval()
++    X, A, B = _tensors(512, 1024, 16, rows, device = "cuda")
++    X = X.view(1, rows, 1024)
++    want = X.double() @ layer.dequantize_weight(torch.float32).double().t()
++    want = want + (X.double() @ A.double().t()) @ B.double().t()
++    before = L.STATS["calls"]
++    with torch.no_grad():
++        got = U.matmul_lora(
++            X, layer.weight_packed, layer.mxfp4_quant_state(), A.float(), B.float(), 1.0
++        )
++    assert L.STATS["calls"] - before == (rows <= L.MAX_ROWS)
++    if rows <= L.MAX_ROWS:
++        once = (want.to(torch.bfloat16).double() - want).norm()
++        assert (got.double() - want).norm() <= 1.01 * once
+diff --git a/unsloth/kernels/gguf_lora_rows_hip.py b/unsloth/kernels/gguf_lora_rows_hip.py
+new file mode 100644
+index 0000000000..590cf712b9
+--- /dev/null
++++ b/unsloth/kernels/gguf_lora_rows_hip.py
+@@ -0,0 +1,569 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""One decode step of a layer whose weight stays packed as GGUF blocks on AMD Radeon, with or without LoRA, in a single
++launch: out[M, N] = X[M, K] @ decode(W).T + scale * (X @ A[R, K].T) @ B[N, R].T (+ bias) for 1 to 128 rows, which are
++one token of as many answers or a short prompt.
++
++The design is nf4_lora_rows_hip.py's: one pass over K, matrix instructions, fp32 sums, one rounding at the end. The
++integer codes enter the products as exact 16-bit floats; a group of 16 or 32 codes shares a scale and an offset, and those
++multiply the group's fp32 sums, so the weight is never rounded to 16 bits. UNSLOTH_GGUF_LORA_ROWS_HIP=0 turns it off, =all
++takes every RDNA 3 to 4 card."""
++
++import ctypes
++import os
++import threading
++
++import torch
++
++from ..rocm_build import is_rocm_torch
++from . import hip_runtime as H
++from . import nf4_lora_rows_hip as NF4
++
++__all__ = ["gguf_lora_rows", "gguf_lora_linear", "MAX_ROWS", "STATS", "TYPES"]
++
++MAX_ROWS = (
++    128  # one launch too: more workgroups; beyond, unpacking the weight once and rocBLAS wins
++)
++MAX_RANK = 64
++STATS = {
++    "calls": 0,
++    "refused": 0,
++}  # refused: one-token calls of a packed layer left to the slower route
++_ENV = os.environ.get("UNSLOTH_GGUF_LORA_ROWS_HIP", "1")
++_FAILED = {}  # device index -> error: off on that card, another one keeps it
++_KERNELS = {}
++_LOCAL = threading.local()
++# ggml type id: (values per block, bytes per block)
++TYPES = {
++    2: (32, 18),  # Q4_0
++    8: (32, 34),  # Q8_0
++    10: (256, 84),  # Q2_K
++    11: (256, 110),  # Q3_K
++    12: (256, 144),  # Q4_K
++    13: (256, 176),  # Q5_K
++    14: (256, 210),  # Q6_K
++    20: (32, 18),  # IQ4_NL
++    23: (256, 136),  # IQ4_XS
++}
++
++# A lane covers 32 of a unit's 64 values of K in STEPS products. Product s takes the group (S, P) of 16 values: on gfx11 a
++# lane has all 16 and P is its half wave; on gfx12 the two half waves share them, 8 each. A type says where a group's codes,
++# scale and offset are in the block, and where its 16 values are in the row (`start`).
++_DECODE = r"""
++#define Q4_0 (TYPE == 2)
++#define Q8_0 (TYPE == 8)
++#define Q2_K (TYPE == 10)
++#define Q3_K (TYPE == 11)
++#define Q4_K (TYPE == 12)
++#define Q5_K (TYPE == 13)
++#define Q6_K (TYPE == 14)
++#define IQ4_NL (TYPE == 20)
++#define IQ4_XS (TYPE == 23)
++#if GFX == 11
++#define GROUP_S(s) (s)
++#define GROUP_P(s) half
++#define PLACES 1                  // values of P one lane sees
++#define AT(s) 0
++#define CODES 4                   // words of four codes per group
++#define PART 0
++#else
++#define GROUP_S(s) ((s) >> 1)
++#define GROUP_P(s) ((s) & 1)
++#define PLACES 2
++#define AT(s) ((s) & 1)
++#define CODES 2
++#define PART (8 * half)
++#endif
++#define BY_BLOCK32 (Q4_0 || Q8_0 || IQ4_NL)
++#define SMALL_CODES (!(Q5_K || Q6_K || Q8_0))    // up to 4 bits: two codes index a table of pairs
++#define OFFSETS (Q2_K || Q4_K || Q5_K || Q6_K || Q8_0)
++#if BY_BLOCK32
++#define BLOCK_BYTES (Q8_0 ? 34 : 18)
++#else
++#define BLOCK_BYTES (Q2_K ? 84 : Q3_K ? 110 : Q4_K ? 144 : Q5_K ? 176 : Q6_K ? 210 : 136)
++#endif
++
++struct Packed {
++#if Q8_0
++  u32 low[2][PLACES][CODES];
++#else
++  u32 low[1][PLACES][CODES];
++#endif
++#if Q3_K || Q5_K || Q6_K
++  u32 high[PLACES][CODES];
++#endif
++  u32 head[4];
++};
++
++typedef u32 loose32 __attribute__((aligned(1)));
++typedef unsigned short loose16 __attribute__((aligned(1)));
++__device__ __forceinline__ u32 word(const unsigned char* p) { return *(const loose32*)p; }
++__device__ __forceinline__ u32 word16(const unsigned char* p) { return *(const loose16*)p; }
++__device__ __forceinline__ float half_float(u32 v) { return (float)__builtin_bit_cast(_Float16, (unsigned short)v); }
++
++// First of the 16 values of group s in the row, u counts units of 64.
++__device__ __forceinline__ int start(int u, int half, int s) {
++#if Q4_K || Q5_K || Q8_0
++  return 64 * u + 32 * GROUP_S(s) + 16 * GROUP_P(s) + PART;
++#elif Q2_K || Q3_K || Q6_K
++  return 128 * (u >> 1) + 64 * GROUP_S(s) + 32 * (u & 1) + 16 * GROUP_P(s) + PART;
++#else
++  return 64 * u + 32 * GROUP_P(s) + 16 * GROUP_S(s) + PART;
++#endif
++}
++
++__device__ __forceinline__ void fetch(const unsigned char* row, int u, int half, Packed& t) {
++#if BY_BLOCK32
++  const unsigned char* b = row + (size_t)(2 * u) * BLOCK_BYTES;
++#else
++  const unsigned char* b = row + (size_t)(u >> 2) * BLOCK_BYTES;
++#endif
++  const int v = u & 3;
++#pragma unroll
++  for (int q = 0; q < PLACES; q++) {
++    const int P = GROUP_P(q);
++#pragma unroll
++    for (int i = 0; i < CODES; i++) {
++      const int at = PART + 4 * i;
++#if Q8_0
++      t.low[0][q][i] = word(b + 2 + 16 * P + at);
++      t.low[1][q][i] = word(b + 36 + 16 * P + at);
++#elif Q4_0 || IQ4_NL
++      t.low[0][q][i] = word(b + 18 * P + 2 + at);
++#elif IQ4_XS
++      t.low[0][q][i] = word(b + 8 + 32 * v + 16 * P + at);
++#elif Q4_K
++      t.low[0][q][i] = word(b + 16 + 32 * v + 16 * P + at);
++#elif Q5_K
++      t.low[0][q][i] = word(b + 48 + 32 * v + 16 * P + at);
++      t.high[q][i] = word(b + 16 + 16 * P + at);
++#elif Q6_K
++      t.low[0][q][i] = word(b + 32 * v + 16 * P + at);
++      t.high[q][i] = word(b + 128 + 32 * (v >> 1) + 16 * P + at);
++#elif Q3_K
++      t.low[0][q][i] = word(b + 32 + 32 * (v >> 1) + 16 * P + at);
++      t.high[q][i] = word(b + 16 * P + at);
++#elif Q2_K
++      t.low[0][q][i] = word(b + 16 + 32 * (v >> 1) + 16 * P + at);
++#endif
++    }
++#if Q4_0 || IQ4_NL
++    t.head[q] = word16(b + 18 * P);
++#endif
++  }
++#if Q8_0
++  t.head[0] = word16(b), t.head[1] = word16(b + 34);
++#elif Q4_K || Q5_K
++#pragma unroll
++  for (int i = 0; i < 4; i++) t.head[i] = word(b + 4 * i);
++#elif Q6_K
++  t.head[0] = word(b + 192 + 8 * (v >> 1)), t.head[1] = word(b + 196 + 8 * (v >> 1)), t.head[2] = word16(b + 208);
++#elif Q3_K
++  t.head[0] = word(b + 96), t.head[1] = word(b + 100), t.head[2] = word(b + 104), t.head[3] = word16(b + 108);
++#elif Q2_K
++  t.head[0] = word(b + 8 * (v >> 1)), t.head[1] = word(b + 4 + 8 * (v >> 1)), t.head[2] = word(b + 80);
++#elif IQ4_XS
++  t.head[0] = word(b), t.head[1] = word(b + 4);
++#endif
++}
++
++// Values of group s: scale * code + offset, code as value() of the integer in the block.
++__device__ __forceinline__ void scales(const Packed& t, int u, int half, int s, float& scale, float& offset) {
++  const int v = u & 3, S = GROUP_S(s), P = GROUP_P(s);
++  offset = 0.0f;
++#if Q8_0
++  scale = half_float(t.head[S]), offset = -128.0f * scale;
++#elif Q4_0 || IQ4_NL
++  scale = half_float(t.head[AT(s)]);
++#elif Q4_K || Q5_K
++  const int sub = 2 * v + S, at = 8 * (sub & 3);
++  const u32 a = (t.head[1] >> at) & 255, m = (t.head[2] >> at) & 255, both = (t.head[3] >> at) & 255;
++  const u32 sc = sub < 4 ? a & 63 : (both & 15) | ((a >> 2) & 48), mn = sub < 4 ? m & 63 : (both >> 4) | ((m >> 2) & 48);
++  scale = half_float(t.head[0] & 65535) * (float)sc, offset = -(half_float(t.head[0] >> 16) * (float)mn);
++#elif Q6_K
++  const int byte = 2 * (v & 1) + P;
++  scale = half_float(t.head[2]) * (float)((int)(t.head[S] << (24 - 8 * byte)) >> 24), offset = -32.0f * scale;
++#elif Q3_K
++  const int sub = 8 * (v >> 1) + 4 * S + 2 * (v & 1) + P;
++  const u32 lo = (t.head[(sub & 7) >> 2] >> (8 * (sub & 3) + 4 * (sub >> 3))) & 15;
++  const u32 hi = (t.head[2] >> (8 * (sub & 3) + 2 * (sub >> 2))) & 3;
++  scale = half_float(t.head[3]) * (float)((int)(lo | (hi << 4)) - 32);
++#elif Q2_K
++  const u32 sc = (t.head[S] >> (8 * (2 * (v & 1) + P))) & 255;
++  scale = half_float(t.head[2] & 65535) * (float)(sc & 15), offset = -(half_float(t.head[2] >> 16) * (float)(sc >> 4));
++#elif IQ4_XS
++  const int sub = 2 * v + P;
++  const u32 lo = (t.head[1] >> (4 * sub)) & 15, hi = (t.head[0] >> (16 + 2 * sub)) & 3;
++  scale = half_float(t.head[0] & 65535) * (float)((int)(lo | (hi << 4)) - 32);
++#endif
++}
++
++// Codes 4 i to 4 i + 3 of a lane's part of group s, one per byte.
++__device__ __forceinline__ u32 codes(const Packed& t, int u, int half, int s, int i) {
++  const int v = u & 3, S = GROUP_S(s), q = AT(s);
++#if Q8_0
++  return t.low[S][q][i] ^ 0x80808080u;
++#elif Q2_K
++  return (t.low[0][q][i] >> (4 * S + 2 * (v & 1))) & 0x03030303u;
++#elif Q3_K
++  return ((t.low[0][q][i] >> (4 * S + 2 * (v & 1))) & 0x03030303u) |
++         (((t.high[q][i] >> (4 * (v >> 1) + 2 * S + (v & 1))) & 0x01010101u) << 2);
++#elif Q5_K
++  return ((t.low[0][q][i] >> (4 * S)) & 0x0f0f0f0fu) | (((t.high[q][i] >> (2 * v + S)) & 0x01010101u) << 4);
++#elif Q6_K
++  return ((t.low[0][q][i] >> (4 * S)) & 0x0f0f0f0fu) | (((t.high[q][i] >> (4 * S + 2 * (v & 1))) & 0x03030303u) << 4);
++#else
++  return (t.low[0][q][i] >> (4 * S)) & 0x0f0f0f0fu;
++#endif
++}
++
++// What a small code stands for; the bigger ones are taken as they are.
++__device__ __forceinline__ float value(int code) {
++#if IQ4_NL || IQ4_XS
++  const signed char levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
++  return (float)levels[code];
++#elif Q4_0
++  return (float)(code - 8);
++#elif Q3_K
++  return (float)(code - 4);
++#else
++  return (float)code;
++#endif
++}
++"""
++
++_BODY = (
++    r"""
++struct Loaded { FRAG a[WM][STEPS]; Packed w[WN]; FRAG l[RT][STEPS]; };
++
++__device__ __forceinline__ u32 two(u32 a, u32 b) {  // two codes as 16-bit floats: exact up to 255
++#if BF16
++  return (__builtin_bit_cast(u32, (float)a) >> 16) | (__builtin_bit_cast(u32, (float)b) & 0xffff0000u);
++#else
++  return (u32)__builtin_bit_cast(unsigned short, (_Float16)(float)a) |
++         ((u32)__builtin_bit_cast(unsigned short, (_Float16)(float)b) << 16);
++#endif
++}
++"""
++    + NF4._BOTH_HALVES
++    + r"""
++extern "C" __global__ void __launch_bounds__(SPLIT * 32) gguf_lora_rows(
++    const unsigned short* __restrict__ X, const unsigned char* __restrict__ W, const unsigned short* __restrict__ bias,
++    unsigned short* __restrict__ Y, const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
++    float alpha, int M, int N, int K, int R, int stride, int step, int row_bytes) {
++#if SMALL_CODES
++  __shared__ u32 lut[256];
++#endif
++  __shared__ float part[SPLIT][WM * ROWS][WN * 16];
++  __shared__ float rank[SPLIT][WM * ROWS][RT * 16];
++  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, half = lane >> 4, col = lane & 15;
++#if SMALL_CODES
++  for (int i = threadIdx.x; i < 256; i += SPLIT * 32)
++    lut[i] = (u32)round16(value(i & 15)) | ((u32)round16(value(i >> 4)) << 16);
++#endif
++  const int bm = blockIdx.x * WM * ROWS, bn = blockIdx.y * WN * 16;
++  const int units = K / 64, rounds = (units + SPLIT - 1) / SPLIT, first = blockIdx.y % units;
++#if GFX == 11
++  const int row = col >> 1;
++#else
++  const int row = col;
++#endif
++  __syncthreads();
++
++  auto unit = [&](int i) {
++    int u = i * SPLIT + wave + first;
++    while (u >= units) u -= units;
++    return u;
++  };
++  auto load = [&](int i, Loaded& t) {
++    const int u = unit(i);
++#pragma unroll
++    for (int n = 0; n < WN; n++) fetch(W + (size_t)min(bn + 16 * n + col, N - 1) * row_bytes, u, half, t.w[n]);
++#pragma unroll
++    for (int m = 0; m < WM; m++) {
++      const unsigned short* x = X + (size_t)min(bm + m * ROWS + row, M - 1) * step;
++#pragma unroll
++      for (int s = 0; s < STEPS; s++) t.a[m][s] = *(const FRAG*)(x + start(u, half, s));
++    }
++    if (R > 0)
++#pragma unroll
++      for (int r = 0; r < RT; r++) {
++        const unsigned short* l = A + (size_t)min(16 * r + col, R - 1) * K;
++#pragma unroll
++        for (int s = 0; s < STEPS; s++) t.l[r][s] = *(const FRAG*)(l + start(u, half, s));
++      }
++  };
++
++  f8v acc[WM][WN], low[WM][RT];
++#pragma unroll
++  for (int m = 0; m < WM; m++) {
++#pragma unroll
++    for (int n = 0; n < WN; n++) acc[m][n] = f8v{};
++#pragma unroll
++    for (int r = 0; r < RT; r++) low[m][r] = f8v{};
++  }
++  Loaded now, next;
++  load(0, now);
++  for (int i = 0; i < rounds; i++) {
++    if (i + 1 < rounds) load(i + 1, next);
++    if (i * SPLIT + wave < units) {
++      const int u = unit(i);
++#if OFFSETS
++      f8v all[WM][STEPS];  // the sum of the group's inputs, shared by all columns
++      FRAG ones;
++#pragma unroll
++      for (int p = 0; p < PAIRS; p++) ones[p] = two(1, 1);
++#pragma unroll
++      for (int m = 0; m < WM; m++)
++#pragma unroll
++        for (int s = 0; s < STEPS; s++) all[m][s] = product(now.a[m][s], ones, f8v{});
++#endif
++#pragma unroll
++      for (int n = 0; n < WN; n++)
++#pragma unroll
++        for (int s = 0; s < STEPS; s++) {
++          FRAG b;
++#pragma unroll
++          for (int c = 0; c < CODES; c++) {
++            const u32 q = codes(now.w[n], u, half, s, c);
++#if SMALL_CODES
++            const u32 near = q | (q >> 4);
++            b[2 * c] = lut[near & 255], b[2 * c + 1] = lut[(near >> 16) & 255];
++#else
++            b[2 * c] = two(q & 255, (q >> 8) & 255), b[2 * c + 1] = two((q >> 16) & 255, q >> 24);
++#endif
++          }
++          float scale, offset;
++          scales(now.w[n], u, half, s, scale, offset);
++#pragma unroll
++          for (int m = 0; m < WM; m++) {
++            acc[m][n] += product(now.a[m][s], b, f8v{}) * scale;
++#if OFFSETS
++            acc[m][n] += all[m][s] * offset;
++#endif
++          }
++        }
++      if (R > 0)
++#pragma unroll
++        for (int r = 0; r < RT; r++)
++#pragma unroll
++          for (int m = 0; m < WM; m++)
++#pragma unroll
++            for (int s = 0; s < STEPS; s++) low[m][r] = product(now.a[m][s], now.l[r][s], low[m][r]);
++    }
++    now = next;
++  }
++
++"""
++    + NF4._FINISH
++)
++
++
++def _takes(index):
++    if _ENV == "0" or not is_rocm_torch(torch):
++        return False
++    return H.arch(index).startswith(NF4._FAMILIES if _ENV == "all" else NF4._MEASURED)
++
++
++def runs_on(index):
++    """Whether this card runs the kernel."""
++    return index not in _FAILED and _takes(index)
++
++
++_FORCED = None
++
++
++def _config(K):
++    """(row tiles, column tiles, splits of K). One row tile also for 9 to 16 rows on gfx11: two are 10 to 30% slower."""
++    if _FORCED is not None:
++        return _FORCED
++    units, split = K // 64, 8
++    while split > 1 and units < 2 * split:
++        split //= 2
++    return 1, 2, split
++
++
++def _kernel(index, bf16, ggml_type, config, rank_tiles):
++    wm, wn, split = config
++    return H.function(
++        _KERNELS,
++        (index, bf16, ggml_type, config, rank_tiles),
++        index,
++        "gguf_lora_rows",
++        H.MATRIX_OPS + _DECODE + _BODY,
++        {"BF16": bf16, "TYPE": ggml_type, "WM": wm, "WN": wn, "SPLIT": split, "RT": rank_tiles},
++    )
++
++
++def _arguments():
++    """One set of launch arguments per thread: HIP copies their values at the launch."""
++    kept = getattr(_LOCAL, "arguments", None)
++    if kept is None:
++        values = [ctypes.c_void_p() for _ in range(6)] + [ctypes.c_float()]
++        values += [ctypes.c_int() for _ in range(7)]
++        pointers = (ctypes.c_void_p * len(values))(
++            *(ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in values)
++        )
++        launch = H.library("amdhip64").hipModuleLaunchKernel
++        launch.argtypes = [ctypes.c_void_p, *([ctypes.c_uint] * 7), *([ctypes.c_void_p] * 3)]
++        kept = _LOCAL.arguments = values, pointers, launch
++    return kept
++
++
++def gguf_lora_rows(
++    X,
++    W,
++    ggml_type,
++    N,
++    A = None,
++    B = None,
++    scale = 1.0,
++    bias = None,
++    out = None,
++):
++    """X [M, K], W the packed rows [N, bytes], A [R, K] and B [N, R] or None, bias [N] or None; one 16-bit dtype. X and
++    out [M, N] may have a row stride (X a multiple of 64), the rest is contiguous. None where the kernel does not apply."""
++    M, K = X.shape
++    R = 0 if A is None else A.shape[0]
++    index = X.device.index
++    block = TYPES.get(ggml_type)
++    if (
++        block is None
++        or not 0 < M <= MAX_ROWS
++        or not _takes(index)
++        or K < 64
++        or K % max(64, block[0])
++        or N < 1
++        or R > MAX_RANK
++    ):
++        return None
++    gfx = 12 if H.arch(index).startswith("gfx12") else 11
++    config = _config(K)
++    with torch.cuda.device(index):
++        function = _kernel(index, X.dtype is torch.bfloat16, ggml_type, config, max(1, -(R // -16)))
++        if out is None:
++            out = torch.empty((M, N), dtype = X.dtype, device = X.device)
++        stride = out.stride(0) if M > 1 else N
++        step = X.stride(0) if M > 1 else K
++        values, pointers, launch = _arguments()
++        for slot, tensor in zip(values, (X, W, bias, out, A, B)):
++            slot.value = None if tensor is None else tensor.data_ptr()
++        numbers = (scale, M, N, K, R, stride, step, K // block[0] * block[1])
++        for slot, value in zip(values[6:], numbers):
++            slot.value = value
++        code = launch(
++            function,
++            -(M // -((8 if gfx == 11 else 16) * config[0])),
++            -(N // -(16 * config[1])),
++            1,
++            32 * config[2],
++            1,
++            1,
++            0,
++            torch.cuda.current_stream().cuda_stream,
++            pointers,
++            None,
++        )
++    H.check(code, "hipModuleLaunchKernel")
++    STATS["calls"] += 1
++    return out
++
++
++def gguf_lora_linear(
++    X,
++    state,
++    A = None,
++    B = None,
++    scale = 1.0,
++    bias = None,
++    out = None,
++):
++    """X [M, 1, K] through a packed GGUF weight (models/gguf_packed.GgufPackedState) with LoRA A [R, K], B [N, R] if given,
++    or None: the caller runs base and LoRA one by one. Written to `out` [M, 1, N] if given. No gradient flows through it."""
++    device = X.device
++    if (
++        X.shape[0] > MAX_ROWS
++        or X.shape[1] != 1
++        or device.type != "cuda"
++        or not runs_on(device.index)
++    ):
++        return None
++    W, dtype, ggml_type = state.packed, X.dtype, int(state.ggml_type)
++    N, K = (int(n) for n in state.shape)
++    if (
++        ggml_type not in TYPES
++        or dtype not in (torch.bfloat16, torch.float16)
++        or state.input_permutation is not None
++        or W.device != device
++        or not W.is_contiguous()
++        or K % max(64, TYPES[ggml_type][0])
++        or not NF4._rows(X, K)
++        or (bias is not None and not NF4._plain(bias, dtype, device))
++        or (out is not None and not NF4._writable(out, X, N))
++        or (
++            A is not None
++            and (
++                type(scale) not in (int, float)
++                or scale == 0  # BLAS never reads the adapters then: 0 * NaN
++                or A.dim() != 2
++                or B.dim() != 2
++                or not 0 < A.shape[0] <= MAX_RANK
++                or A.shape[1] != K
++                or B.shape != (N, A.shape[0])
++                or not (NF4._plain(A, dtype, device) and NF4._plain(B, dtype, device))
++            )
++        )
++    ):
++        STATS["refused"] += 1
++        return None
++    if X.shape[0] > 1 and X.stride(0) % 64:
++        X = X.contiguous()
++    try:
++        fused = gguf_lora_rows(
++            X[:, 0],
++            W,
++            ggml_type,
++            N,
++            A,
++            B,
++            float(scale),
++            bias,
++            None if out is None else out[:, 0],
++        )
++    except torch.OutOfMemoryError:
++        raise
++    except Exception as error:
++        _FAILED[device.index] = error
++        print(
++            f"Unsloth: the one launch GGUF kernel for Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
++            "generation uses the slower one."
++        )
++        return None
++    if fused is None:
++        STATS["refused"] += 1
++        return None
++    if out is None:
++        return fused.view(X.shape[0], 1, N)
++    if not out.is_inference():
++        torch.autograd.graph.increment_version(out)  # autograd does not see the kernel's write
++    return out
++
++
++def gguf_lora_prompt(
++    X,
++    state,
++    A,
++    B,
++    scale,
++    out = None,
++):
++    """The same for a prompt's rows X [M, K] in generation. None: too many rows, a layer in training, or as above."""
++    if not 1 < X.shape[0] <= MAX_ROWS or X.device.type != "cuda" or state.module.training:
++        return None
++    if A is not None and (A.dtype is not X.dtype or B.dtype is not X.dtype):
++        from .utils import _fast_lora_weights
++        A, B = _fast_lora_weights(A, B, X.dtype)
++    done = gguf_lora_linear(
++        X[:, None], state, A, B, scale, None, None if out is None else out[:, None]
++    )
++    return None if done is None else done[:, 0]
+diff --git a/unsloth/kernels/nf4_lora_rows_hip.py b/unsloth/kernels/nf4_lora_rows_hip.py
+index 0a09176736..51c7e44fac 100644
+--- a/unsloth/kernels/nf4_lora_rows_hip.py
++++ b/unsloth/kernels/nf4_lora_rows_hip.py
+@@ -29,10 +29,8 @@ _FAILED = {}  # device index -> error: off on that card, another one keeps it
+ _KERNELS = {}
+ _LOCAL = threading.local()
+ 
+-_BODY = r"""
+-struct Loaded { FRAG a[WM][STEPS]; u4v b[WN]; float s[WN]; u32 q[WN]; FRAG l[RT][STEPS]; };
+-
+-__device__ __forceinline__ f8v both_halves(f8v v) {
++# Both used by the packed GGUF kernel too.
++_BOTH_HALVES = r"""__device__ __forceinline__ f8v both_halves(f8v v) {
+ #if GFX == 11
+   // Each half wave holds the sum over its own half of K.
+ #pragma unroll
+@@ -45,7 +43,63 @@ __device__ __forceinline__ f8v both_halves(f8v v) {
+   return v;
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_lora_rows(
++"""
++# From the sums per wave (acc: base, low: X @ A) to Y: add the waves, the LoRA, the bias, round once.
++_FINISH = r"""#if GFX == 11
++  const bool stores = half == 0;
++  const int row0 = 0;
++#else
++  const bool stores = true;
++  const int row0 = 8 * half;
++#endif
++#pragma unroll
++  for (int m = 0; m < WM; m++) {
++#pragma unroll
++    for (int n = 0; n < WN; n++) {
++      const f8v v = both_halves(acc[m][n]);
++      if (stores)
++#pragma unroll
++        for (int j = 0; j < 8; j++) part[wave][m * ROWS + row0 + j][16 * n + col] = v[j];
++    }
++#pragma unroll
++    for (int r = 0; r < RT; r++) {
++      const f8v v = both_halves(low[m][r]);
++      if (stores)
++#pragma unroll
++        for (int j = 0; j < 8; j++) rank[wave][m * ROWS + row0 + j][16 * r + col] = v[j];
++    }
++  }
++  __syncthreads();
++  // X @ A over all of K, into the first wave's copy.
++  for (int o = threadIdx.x; o < WM * ROWS * RT * 16; o += SPLIT * 32) {
++    const int r = o / (RT * 16), n = o % (RT * 16);
++    float sum = 0.0f;
++#pragma unroll
++    for (int g = 0; g < SPLIT; g++) sum += rank[g][r][n];
++    rank[0][r][n] = sum;
++  }
++  __syncthreads();
++  for (int o = threadIdx.x; o < WM * ROWS * WN * 16; o += SPLIT * 32) {
++    const int r = o / (WN * 16), n = o % (WN * 16), c = bn + n;
++    if (bm + r >= M || c >= N) continue;
++    float sum = 0.0f, lora = 0.0f;
++#pragma unroll
++    for (int g = 0; g < SPLIT; g++) sum += part[g][r][n];
++    const unsigned short* b = B + (size_t)c * R;
++    for (int q = 0; q < R; q++) lora += rank[0][r][q] * widen(b[q]);
++    sum += alpha * lora;
++    if (bias) sum += widen(bias[c]);
++    Y[(size_t)(bm + r) * stride + c] = round16(sum);
++  }
++}
++"""
++_BODY = (
++    r"""
++struct Loaded { FRAG a[WM][STEPS]; u4v b[WN]; float s[WN]; u32 q[WN]; FRAG l[RT][STEPS]; };
++
++"""
++    + _BOTH_HALVES
++    + r"""extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_lora_rows(
+     const unsigned short* __restrict__ X, const unsigned char* __restrict__ W, const void* __restrict__ absmax,
+     const float* __restrict__ code2, const float* __restrict__ absmax2, const float* __restrict__ offset,
+     const float* __restrict__ levels, const unsigned short* __restrict__ bias, unsigned short* __restrict__ Y,
+@@ -138,54 +192,9 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_lora_rows(
+     now = next;
+   }
+ 
+-#if GFX == 11
+-  const bool stores = half == 0;
+-  const int row0 = 0;
+-#else
+-  const bool stores = true;
+-  const int row0 = 8 * half;
+-#endif
+-#pragma unroll
+-  for (int m = 0; m < WM; m++) {
+-#pragma unroll
+-    for (int n = 0; n < WN; n++) {
+-      const f8v v = both_halves(acc[m][n]);
+-      if (stores)
+-#pragma unroll
+-        for (int j = 0; j < 8; j++) part[wave][m * ROWS + row0 + j][16 * n + col] = v[j];
+-    }
+-#pragma unroll
+-    for (int r = 0; r < RT; r++) {
+-      const f8v v = both_halves(low[m][r]);
+-      if (stores)
+-#pragma unroll
+-        for (int j = 0; j < 8; j++) rank[wave][m * ROWS + row0 + j][16 * r + col] = v[j];
+-    }
+-  }
+-  __syncthreads();
+-  // X @ A over all of K, into the first wave's copy.
+-  for (int o = threadIdx.x; o < WM * ROWS * RT * 16; o += SPLIT * 32) {
+-    const int r = o / (RT * 16), n = o % (RT * 16);
+-    float sum = 0.0f;
+-#pragma unroll
+-    for (int g = 0; g < SPLIT; g++) sum += rank[g][r][n];
+-    rank[0][r][n] = sum;
+-  }
+-  __syncthreads();
+-  for (int o = threadIdx.x; o < WM * ROWS * WN * 16; o += SPLIT * 32) {
+-    const int r = o / (WN * 16), n = o % (WN * 16), c = bn + n;
+-    if (bm + r >= M || c >= N) continue;
+-    float sum = 0.0f, lora = 0.0f;
+-#pragma unroll
+-    for (int g = 0; g < SPLIT; g++) sum += part[g][r][n];
+-    const unsigned short* b = B + (size_t)c * R;
+-    for (int q = 0; q < R; q++) lora += rank[0][r][q] * widen(b[q]);
+-    sum += alpha * lora;
+-    if (bias) sum += widen(bias[c]);
+-    Y[(size_t)(bm + r) * stride + c] = round16(sum);
+-  }
+-}
+ """
++    + _FINISH
++)
+ 
+ 
+ def _takes(index):
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 3fcd87db47..e07ca6a6fb 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -843,10 +843,12 @@ if (
+             _ROCM_SKINNY_LINEAR = True
+     except Exception:
+         pass
+-_nf4_lora_linear = None
++_nf4_lora_linear = _gguf_lora_linear = _gguf_lora_prompt = None
+ if _is_rocm_torch(torch):
+     try:
+         from .nf4_lora_rows_hip import nf4_lora_linear as _nf4_lora_linear
++        from .gguf_lora_rows_hip import gguf_lora_linear as _gguf_lora_linear
++        from .gguf_lora_rows_hip import gguf_lora_prompt as _gguf_lora_prompt
+     except Exception:
+         pass
+ _INT8_DECODE = False
+@@ -2576,6 +2578,28 @@ def fast_linear_forward(
+         fused = _nf4_lora_linear(X, W, W_quant, A, B, lora_S, bias, out)
+         if fused is not None:
+             return fused
++    if (
++        _gguf_lora_linear is not None
++        and temp_lora is None
++        and bsz <= 128
++        and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++        and (lora_A is None) == (lora_B is None)
++        and not _is_compiling()
++        and not (
++            torch.is_grad_enabled()
++            and (
++                X.requires_grad
++                or (lora_A is not None and (lora_A.requires_grad or lora_B.requires_grad))
++            )
++        )
++    ):
++        # Radeon: the same for a weight that stays packed as GGUF blocks, with or without LoRA.
++        A = B = None
++        if lora_A is not None:
++            A, B = lora_cast = _fast_lora_weights(lora_A, lora_B, X.dtype)
++        fused = _gguf_lora_linear(X, W_quant, A, B, lora_S, bias, out)
++        if fused is not None:
++            return fused
+     if W_quant is None and temp_lora is None and _ROCM_SKINNY_LINEAR and not _is_compiling():
+         # gfx11 ROCm / L4: base GEMM + LoRA in one launch (rocBLAS skinny GEMMs, cuBLAS rank-r GEMMs are slow
+         # there). Decided before the LoRA cast: other devices cast once below, and trainable adapters under grad
+@@ -3011,6 +3035,18 @@ def matmul_lora(
+         reshape = True
+     else:
+         reshape = False
++    if (
++        _gguf_lora_prompt is not None
++        and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++        and not torch.is_grad_enabled()
++        and not _is_compiling()
++        and W.stride(-1) == 1  # the blocks, not their transposed view for a backward
++        and (A is None) == (B is None)
++    ):
++        # Radeon: a short prompt goes through a packed GGUF layer in one launch, the LoRA before the one rounding.
++        done = _gguf_lora_prompt(X, W_quant, A, B, s, out)
++        if done is not None:
++            return done.view(batch, seq_len, -1) if reshape else done
+     if XA is not None and XA.dim() == 3:
+         XA = XA.reshape(-1, XA.shape[-1])
+     # Every branch below writes `out` before the LoRA term reads XA: recompute a caller's XA that shares it.
+diff --git a/unsloth/models/_decode_graphs.py b/unsloth/models/_decode_graphs.py
+index 4d43641e23..42f724c86c 100644
+--- a/unsloth/models/_decode_graphs.py
++++ b/unsloth/models/_decode_graphs.py
+@@ -136,6 +136,14 @@ def _rocm_nf4_ok(index):
+         return False
+ 
+ 
++def _rocm_gguf_ok(index):
++    try:
++        from ..kernels import gguf_lora_rows_hip
++        return gguf_lora_rows_hip.runs_on(index)
++    except Exception:
++        return False
++
++
+ def _rocm_16bit_ok(index):
+     if os.environ.get("UNSLOTH_ROCM_SKINNY_LINEAR", "1") == "0":
+         return False
+@@ -187,8 +195,8 @@ def _fma_gguf_experts(model):
+ 
+ def default_covers(model):
+     """Whether graph decode chosen by the unset default was measured for this model. On ROCm that is a model whose
+-    projections run as one launch each: 16-bit weights (rocm_skinny_linear), or NF4 weights with LoRA, where a few
+-    layers may be 16-bit (nf4_lora_rows_hip). The rest decodes eagerly there unless UNSLOTH_DECODE_CUDA_GRAPHS=1.
++    projections run as one launch each: 16-bit weights (rocm_skinny_linear), NF4 weights with LoRA, where a few layers
++    may be 16-bit (nf4_lora_rows_hip), or packed GGUF ones (gguf_lora_rows_hip). The rest decodes eagerly there unless UNSLOTH_DECODE_CUDA_GRAPHS=1.
+     On NVIDIA CUDA a packed GGUF MoE below sm80 decodes eagerly too (_fma_gguf_experts)."""
+     if ENABLED is not None:
+         return True
+@@ -206,7 +214,7 @@ def default_covers(model):
+             _projection_kind(model),
+             {_card(m) for m in _projections(model)} - {None},
+         )
+-    ok = {"16bit": _rocm_16bit_ok, "nf4": _rocm_nf4_ok}.get(kind)
++    ok = {"16bit": _rocm_16bit_ok, "nf4": _rocm_nf4_ok, "gguf": _rocm_gguf_ok}.get(kind)
+     if ok is None or (kind == "nf4" and not hasattr(first, "base_layer")):
+         return False
+     return bool(cards) and all(ok(index) for index in cards)
+@@ -225,27 +233,31 @@ def _projections(model):
+ 
+ 
+ def _projection_kind(model):
+-    """ "16bit": all projections hold plain 16-bit weights, "nf4": bitsandbytes NF4 ones too, "other": anything else."""
+-    kind = "16bit"
+-    for base in _projections(model):
+-        while hasattr(base, "base_layer"):
+-            base = base.base_layer
+-        # Packed / computed `weight` decodes the whole matrix per read into a plain 16-bit tensor: classify by class.
+-        if getattr(type(base), "_unsloth_mxfp4_packed_linear", False) or isinstance(
+-            getattr(type(base), "weight", None), property
+-        ):
+-            return "other"
+-        weight = getattr(base, "weight", None)
+-        state = getattr(weight, "quant_state", None)
+-        if state is not None and getattr(state, "quant_type", None) == "nf4":
+-            kind = "nf4"
+-        elif (
+-            type(weight) not in (torch.Tensor, torch.nn.Parameter)
+-            or weight.dtype not in (torch.float16, torch.bfloat16)
+-            or state is not None
+-        ):
+-            return "other"
+-    return kind
++    """ "16bit": all projections hold plain 16-bit weights, "nf4": bitsandbytes NF4 ones too, "gguf": all are packed GGUF
++    ones of a type with a one-launch kernel on Radeon, "other": anything else."""
++    kinds = {_weight_kind(base) for base in _projections(model)} or {"16bit"}
++    if kinds == {"16bit", "nf4"}:
++        return "nf4"
++    return kinds.pop() if len(kinds) == 1 else "other"
++
++
++def _weight_kind(base):
++    while hasattr(base, "base_layer"):
++        base = base.base_layer
++    # Packed / computed `weight` decodes the whole matrix per read into a plain 16-bit tensor: classify by class.
++    if getattr(type(base), "_unsloth_gguf_packed_linear", False):
++        from ..kernels.gguf_lora_rows_hip import TYPES
++        return "gguf" if base.ggml_type in TYPES and base.input_permutation is None else "other"
++    if getattr(type(base), "_unsloth_mxfp4_packed_linear", False) or isinstance(
++        getattr(type(base), "weight", None), property
++    ):
++        return "other"
++    weight = getattr(base, "weight", None)
++    state = getattr(weight, "quant_state", None)
++    if state is not None and getattr(state, "quant_type", None) == "nf4":
++        return "nf4"
++    plain = type(weight) in (torch.Tensor, torch.nn.Parameter) and state is None
++    return "16bit" if plain and weight.dtype in (torch.float16, torch.bfloat16) else "other"
+ 
+ 
+ class rl_generation:
+diff --git a/unsloth/models/gguf_packed.py b/unsloth/models/gguf_packed.py
+index 3dd565f1ca..c3bdb21c0d 100644
+--- a/unsloth/models/gguf_packed.py
++++ b/unsloth/models/gguf_packed.py
+@@ -1024,6 +1024,7 @@ class GgufPackedState:
+     """Quant state for a packed GGUF base in Unsloth's LoRA kernels: `W` is `weight_packed` (or its `.t()`)."""
+ 
+     _unsloth_packed_weight_state = True
++    _unsloth_gguf_blocks = True  # `packed` is what the GEMMs read
+ 
+     def __init__(self, module):
+         self.module = module
+@@ -1893,6 +1894,7 @@ class GgufInt8PackedState(GgufPackedState):
+     dgrad_accum); anything the int8 kernels do not take falls back to the packed path."""
+ 
+     _unsloth_fp8_dgrad = True
++    _unsloth_gguf_blocks = False
+ 
+     def __init__(self, module):
+         super().__init__(module)

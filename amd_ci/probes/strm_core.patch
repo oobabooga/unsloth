@@ -1,0 +1,116 @@
+diff --git a/tests/test_decode_graphs_capture_streams.py b/tests/test_decode_graphs_capture_streams.py
+index cd83fcee51..e39c426c11 100644
+--- a/tests/test_decode_graphs_capture_streams.py
++++ b/tests/test_decode_graphs_capture_streams.py
+@@ -147,3 +147,63 @@ def test_a_dropped_capture_stream_releases_its_claim_without_gc():
+         assert len(G._CLAIMS) == before
+     finally:
+         gc.enable()
++
++
++def test_a_dropped_capture_stream_is_used_again(monkeypatch):
++    """torch keeps the BLAS workspaces of every stream used once: a capture takes a stream whose graph is gone
++    before it takes a new one, and never one that a live graph holds."""
++
++    class Pool:
++        made = 0
++
++        def __init__(
++            self,
++            device = None,
++            priority = 0,
++            stream_id = None,
++            device_index = None,
++            device_type = None,
++        ):
++            if stream_id is None:
++                Pool.made += 1
++                stream_id, device_index, device_type = Pool.made, device, 1
++            self.stream_id, self.device_index, self.device_type = (
++                stream_id,
++                device_index,
++                device_type,
++            )
++            self.cuda_stream = 1000 * device_index + stream_id
++
++    monkeypatch.setattr(torch.cuda, "Stream", Pool)
++    monkeypatch.setattr(
++        torch.cuda._utils, "_get_device_index", lambda device, optional: device or 0
++    )
++    monkeypatch.setattr(G, "_CLAIMS", type(G._CLAIMS)())
++    monkeypatch.setattr(G, "_CAPTURED_ON", {})
++    first, second = G.StreamClaim(), G.StreamClaim()
++    a, b = G.capture_stream(first), G.capture_stream(second)
++    assert a.cuda_stream != b.cuda_stream and first.ids == [a.cuda_stream]
++    del first
++    for _ in range(100):
++        again = G.StreamClaim()
++        stream = G.capture_stream(again)
++        assert (stream.cuda_stream, stream.stream_id) == (a.cuda_stream, a.stream_id)
++        del again
++    assert Pool.made == 2
++    other = G.StreamClaim()
++    assert G.capture_stream(other, 1).device_index == 1 and Pool.made == 3
++
++
++@cuda
++def test_captures_of_changing_batches_keep_no_memory(monkeypatch):
++    model, tok = FastLanguageModel.from_pretrained(TINY, max_seq_length = 2048, load_in_4bit = False)
++    FastLanguageModel.for_inference(model)
++    tok.padding_side = "left"
++    tok.pad_token = tok.pad_token or tok.eos_token
++    kept = []
++    for _ in range(6):
++        for bsz in (2, 4, 1):
++            _generate(model, tok, bsz, True, monkeypatch)
++        kept.append(torch.cuda.memory_allocated())
++    assert G.stats(model)["captures"] >= 12, G.stats(model)
++    assert kept[-1] <= kept[1] + 2**20, kept
+diff --git a/unsloth/models/_decode_graphs.py b/unsloth/models/_decode_graphs.py
+index 90c1a0b81b..c831701456 100644
+--- a/unsloth/models/_decode_graphs.py
++++ b/unsloth/models/_decode_graphs.py
+@@ -441,14 +441,31 @@ _CLAIM_LOCK = threading.Lock()
+ _STREAM_POOL_TRIES = 64
+ 
+ 
++# Per device, the streams captured on so far, as torch.cuda.Stream arguments (not objects: a stream may hold its claim).
++_CAPTURED_ON = {}
++
++
+ def capture_stream(claim, device = None):
+-    """A stream no other live claim holds; high priority first (torch.cuda.graph() uses the default pool)."""
++    """A stream no other live claim holds, if possible one whose graph is gone: torch keeps the BLAS workspaces of
++    every stream used once (8 MB on NVIDIA, 32 MB and more on ROCm), so a new stream per capture adds up.
++    New ones: high priority first (torch.cuda.graph() uses the default pool)."""
++    index = torch.cuda._utils._get_device_index(device, optional = True)
+     with _CLAIM_LOCK:
+         used = {i for other in list(_CLAIMS) for i in other.ids}
++        known = _CAPTURED_ON.setdefault(index, {})
++        for pointer, arguments in known.items():
++            if pointer not in used:
++                claim.ids.append(pointer)
++                _CLAIMS.add(claim)
++                return torch.cuda.Stream(**arguments)
+         for priority in (-1, 0):
+             for _ in range(_STREAM_POOL_TRIES):
+-                stream = torch.cuda.Stream(device = device, priority = priority)
++                stream = torch.cuda.Stream(device = index, priority = priority)
+                 if stream.cuda_stream not in used:
++                    known[stream.cuda_stream] = {
++                        name: getattr(stream, name)
++                        for name in ("stream_id", "device_index", "device_type")
++                    }
+                     claim.ids.append(stream.cuda_stream)
+                     _CLAIMS.add(claim)
+                     return stream
+@@ -1903,7 +1920,8 @@ def _reset_rng_capture_flag(device):
+         try:
+             with torch.cuda.device(device):
+                 x = torch.zeros(1, device = device)
+-                stream = capture_stream(StreamClaim())
++                claim = StreamClaim()  # held while the graph below lives
++                stream = capture_stream(claim)
+                 stream.wait_stream(torch.cuda.current_stream())
+                 graph = torch.cuda.CUDAGraph()
+                 with torch.inference_mode(inference), torch.cuda.stream(stream):
