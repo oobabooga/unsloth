@@ -1,0 +1,189 @@
+diff --git a/tests/test_gguf_lora_rows_hip.py b/tests/test_gguf_lora_rows_hip.py
+index 1116d67373..3f75687aa8 100644
+--- a/tests/test_gguf_lora_rows_hip.py
++++ b/tests/test_gguf_lora_rows_hip.py
+@@ -100,7 +100,7 @@ def test_which_calls_it_takes(taken):
+     assert no(A = A.t().contiguous().t())  # rows are not side by side
+     assert no(B = B[:, :8])
+     assert no(X = X.float())
+-    assert no(X = _tensors(64, 256, 16, 17)[0])
++    assert no(X = _tensors(64, 256, 16, 129)[0])
+     assert no(bias = torch.zeros(64))
+     assert no(out = torch.zeros(4, 1, 64))  # fp32
+     assert no(out = X[:, :, :64])  # read while written
+@@ -108,7 +108,7 @@ def test_which_calls_it_takes(taken):
+         state = types.SimpleNamespace(**{**vars(state), "input_permutation": torch.arange(256)})
+     )
+     assert no(state = types.SimpleNamespace(**{**vars(state), "ggml_type": 16}))
+-    assert len(taken) == 2 and L.STATS["refused"] == 11  # 17 rows are not counted
++    assert len(taken) == 2 and L.STATS["refused"] == 11  # too many rows are not counted
+ 
+ 
+ def test_a_failure_turns_it_off(monkeypatch, taken, capsys):
+@@ -150,6 +150,35 @@ def test_the_decode_route_calls_it(monkeypatch):
+     assert P.GgufPackedState._unsloth_gguf_blocks and not P.GgufInt8PackedState._unsloth_gguf_blocks
+ 
+ 
++def test_a_short_prompt_takes_it_too(monkeypatch, taken):
++    """matmul_lora, a prompt's route in generation: not in training, under grad, for a backward or for many rows."""
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 64, 256), 12, 256, 64).eval()
++    X, A, B = _tensors(64, 256, 16, 24)
++    X, W, state, seen = X.view(2, 12, 256), layer.weight_packed, layer.mxfp4_quant_state(), []
++
++    def kernel(X, state, A, B, scale, out):
++        ok = 1 < X.shape[0] <= L.MAX_ROWS and not state.module.training
++        seen.append((tuple(X.shape), A is not None, ok))
++        return torch.zeros(X.shape[0], 64, dtype = X.dtype) if ok else None
++
++    monkeypatch.setattr(U, "_gguf_lora_prompt", kernel)
++    with torch.no_grad():
++        for a, b in ((A, B), (None, None)):
++            out = U.matmul_lora(X, W, state, a, b, 1.0, fused = False)
++            assert out.shape == (2, 12, 64) and (out == 0).all()
++        assert seen == [((24, 256), True, True), ((24, 256), False, True)]
++        U.matmul_lora(torch.randn(3, 64, dtype = X.dtype), W.t(), state, None, None, None)  # dX
++        assert len(seen) == 2
++        layer.train()
++        assert not (U.matmul_lora(X, W, state, A, B, 1.0) == 0).all() and not seen[-1][2]
++    count = len(seen)
++    U.matmul_lora(X, W, state, A, B, 1.0)
++    assert len(seen) == count
++
++
+ def test_decode_graphs_know_these_models(monkeypatch):
+     import unsloth.models._decode_graphs as G
+     from unsloth.models import gguf_packed as P
+@@ -254,7 +283,7 @@ def test_products_match_float64(monkeypatch, ggml_type, N, K, R, dtype):
+     # Random blocks have scales of any size: bring the products to about 1.
+     size = 1 / (W.norm(dim = 1).median() + 1e-30)
+     packed, g = packed.cuda(), torch.Generator().manual_seed(N + K)
+-    for rows in (1, 4, 8, 9, 16):
++    for rows in (1, 4, 8, 9, 16, 37, 128):
+         X, A, B = _tensors(N, K, max(R, 1), rows, dtype, "cuda")
+         X = X[:, 0]
+         if dtype is torch.float16:
+@@ -332,3 +361,26 @@ def test_a_layer_is_closer_to_float32_than_the_old_route(monkeypatch, lora):
+             assert L.STATS["calls"] - before == (kernel is not None)
+             errors.append(((out.double() - want).norm() / want.norm()).item())
+     assert errors[0] <= 1.1 * errors[1], errors
++
++
++@gpu
++@pytest.mark.parametrize("rows", [2, 24, 128, 129])
++def test_a_prompt_is_as_close_to_float32_as_one_rounding(monkeypatch, rows):
++    from unsloth.kernels import utils as U
++    from unsloth.models import gguf_packed as P
++
++    monkeypatch.setattr(L, "_ENV", "all")
++    layer = P.UnslothGGUFLinear.from_packed(_packed(12, 512, 1024).cuda(), 12, 1024, 512).eval()
++    X, A, B = _tensors(512, 1024, 16, rows, device = "cuda")
++    X = X.view(1, rows, 1024)
++    want = X.double() @ layer.dequantize_weight(torch.float32).double().t()
++    want = want + (X.double() @ A.double().t()) @ B.double().t()
++    before = L.STATS["calls"]
++    with torch.no_grad():
++        got = U.matmul_lora(
++            X, layer.weight_packed, layer.mxfp4_quant_state(), A.float(), B.float(), 1.0
++        )
++    assert L.STATS["calls"] - before == (rows <= L.MAX_ROWS)
++    if rows <= L.MAX_ROWS:
++        once = (want.to(torch.bfloat16).double() - want).norm()
++        assert (got.double() - want).norm() <= 1.01 * once
+diff --git a/unsloth/kernels/gguf_lora_rows_hip.py b/unsloth/kernels/gguf_lora_rows_hip.py
+index 245968ee51..ed88a76a72 100644
+--- a/unsloth/kernels/gguf_lora_rows_hip.py
++++ b/unsloth/kernels/gguf_lora_rows_hip.py
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ """One decode step of a layer whose weight stays packed as GGUF blocks on AMD Radeon, with or without LoRA, in a single
+-launch: out[M, N] = X[M, K] @ decode(W).T + scale * (X @ A[R, K].T) @ B[N, R].T (+ bias) for 1 to 16 rows.
++launch: out[M, N] = X[M, K] @ decode(W).T + scale * (X @ A[R, K].T) @ B[N, R].T (+ bias) for 1 to 128 rows, which are
++one token of as many answers or a short prompt.
+ 
+ The design is nf4_lora_rows_hip.py's: one pass over K, matrix instructions, fp32 sums, one rounding at the end. The
+ integer codes enter the products as exact 16-bit floats; a group of 16 or 32 codes shares a scale and an offset, and those
+@@ -20,7 +21,9 @@ from . import nf4_lora_rows_hip as NF4
+ 
+ __all__ = ["gguf_lora_rows", "gguf_lora_linear", "MAX_ROWS", "STATS", "TYPES"]
+ 
+-MAX_ROWS = 16
++MAX_ROWS = (
++    128  # one launch too: more workgroups; beyond, unpacking the weight once and rocBLAS wins
++)
+ MAX_RANK = 64
+ STATS = {
+     "calls": 0,
+@@ -544,3 +547,23 @@ def gguf_lora_linear(
+     if not out.is_inference():
+         torch.autograd.graph.increment_version(out)  # autograd does not see the kernel's write
+     return out
++
++
++def gguf_lora_prompt(
++    X,
++    state,
++    A,
++    B,
++    scale,
++    out = None,
++):
++    """The same for a prompt's rows X [M, K] in generation. None: too many rows, a layer in training, or as above."""
++    if not 1 < X.shape[0] <= MAX_ROWS or X.device.type != "cuda" or state.module.training:
++        return None
++    if A is not None and (A.dtype is not X.dtype or B.dtype is not X.dtype):
++        from .utils import _fast_lora_weights
++        A, B = _fast_lora_weights(A, B, X.dtype)
++    done = gguf_lora_linear(
++        X[:, None], state, A, B, scale, None, None if out is None else out[:, None]
++    )
++    return None if done is None else done[:, 0]
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 798ed5690c..e07ca6a6fb 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -843,11 +843,12 @@ if (
+             _ROCM_SKINNY_LINEAR = True
+     except Exception:
+         pass
+-_nf4_lora_linear = _gguf_lora_linear = None
++_nf4_lora_linear = _gguf_lora_linear = _gguf_lora_prompt = None
+ if _is_rocm_torch(torch):
+     try:
+         from .nf4_lora_rows_hip import nf4_lora_linear as _nf4_lora_linear
+         from .gguf_lora_rows_hip import gguf_lora_linear as _gguf_lora_linear
++        from .gguf_lora_rows_hip import gguf_lora_prompt as _gguf_lora_prompt
+     except Exception:
+         pass
+ _INT8_DECODE = False
+@@ -2580,7 +2581,7 @@ def fast_linear_forward(
+     if (
+         _gguf_lora_linear is not None
+         and temp_lora is None
+-        and bsz <= 16
++        and bsz <= 128
+         and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
+         and (lora_A is None) == (lora_B is None)
+         and not _is_compiling()
+@@ -3034,6 +3035,18 @@ def matmul_lora(
+         reshape = True
+     else:
+         reshape = False
++    if (
++        _gguf_lora_prompt is not None
++        and getattr(type(W_quant), "_unsloth_gguf_blocks", False)
++        and not torch.is_grad_enabled()
++        and not _is_compiling()
++        and W.stride(-1) == 1  # the blocks, not their transposed view for a backward
++        and (A is None) == (B is None)
++    ):
++        # Radeon: a short prompt goes through a packed GGUF layer in one launch, the LoRA before the one rounding.
++        done = _gguf_lora_prompt(X, W_quant, A, B, s, out)
++        if done is not None:
++            return done.view(batch, seq_len, -1) if reshape else done
+     if XA is not None and XA.dim() == 3:
+         XA = XA.reshape(-1, XA.shape[-1])
+     # Every branch below writes `out` before the LoRA term reads XA: recompute a caller's XA that shares it.
