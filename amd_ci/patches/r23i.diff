@@ -1,0 +1,265 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_int8.py b/studio/backend/core/inference/diffusion_gguf_int8.py
+index 1ef6f0f5f02..bf3fb08d78a 100644
+--- a/studio/backend/core/inference/diffusion_gguf_int8.py
++++ b/studio/backend/core/inference/diffusion_gguf_int8.py
+@@ -1,8 +1,8 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""Auto runs 4-bit or narrower GGUF image denoisers as INT8 on NVIDIA bf16 cards when the hosted INT8 file is not
+-on disk. The packed weights stay the only stored copy."""
++"""Auto runs 4-bit or narrower GGUF image denoisers as INT8 on NVIDIA bf16 cards, when the hosted INT8 file is not on
++disk, and on the Radeon chips of ``diffusion_gguf_w8a8.ROCM_ARCHS``. The packed weights stay the only stored copy."""
+ 
+ from __future__ import annotations
+ 
+@@ -50,6 +50,16 @@ def narrow_enough(gguf_filename: Optional[str]) -> bool:
+     return match is not None and int(match.group(1)) <= MAX_GGUF_BITS
+ 
+ 
++def _card_takes(target: Any) -> bool:
++    if getattr(target, "backend", "cuda") != "rocm":
++        return getattr(target, "backend", "cuda") == "cuda"
++    from . import diffusion_gguf_w8a8 as w8a8
++    try:
++        return w8a8.radeon_refusal(w8a8._card_index(target)) is None
++    except Exception:  # noqa: BLE001 - an unreadable card keeps the GGUF
++        return False
++
++
+ def takes(fam: Any, target: Any, gguf_filename: Optional[str], base_repo: Optional[str]) -> bool:
+     import torch
+ 
+@@ -60,7 +70,6 @@ def takes(fam: Any, target: Any, gguf_filename: Optional[str], base_repo: Option
+     return bool(
+         enabled()
+         and getattr(target, "device", None) == "cuda"
+-        and getattr(target, "backend", "cuda") == "cuda"
+         and getattr(target, "dtype", None) == torch.bfloat16
+         and not getattr(fam, "single_file_is_pipeline", False)
+         and family in FAMILIES
+@@ -69,6 +78,7 @@ def takes(fam: Any, target: Any, gguf_filename: Optional[str], base_repo: Option
+         and int8_convrot_enabled(family)
+         and convrot_spec_for_scheme(TQ_INT8, family)[0]
+         and narrow_enough(gguf_filename)
++        and _card_takes(target)
+     )
+ 
+ 
+@@ -130,7 +140,8 @@ def multiply_in_int8(
+     from . import diffusion_gguf_w8a8 as w8a8
+ 
+     transformer, name = getattr(pipe, "transformer", None), getattr(family, "name", None)
+-    if checked(target):
++    # A Radeon's check is the short one its INT8 loads run; the idle one below builds NVIDIA kernels.
++    if w8a8._rdna() is not None or checked(target):
+         marked = w8a8.install(transformer, family, target, families = (name,), logger = logger)
+         if marked:
+             speed_applied[w8a8.SPEED_OPTIM] = True
+diff --git a/studio/backend/core/inference/diffusion_gguf_w8a8.py b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+index 64d8972b54c..3bddf127bb6 100644
+--- a/studio/backend/core/inference/diffusion_gguf_w8a8.py
++++ b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+@@ -93,20 +93,25 @@ def _refusal(
+         return "the compiled dequant is off"
+     index = _card_index(target)
+     if backend == "rocm":
+-        from .rocm_bf16 import _device_gfx_arch
+-
+-        arch = _device_gfx_arch(torch, index)
+-        forced = (os.environ.get(GGUF_W8A8_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
+-        return (
+-            None
+-            if arch in ROCM_ARCHS or forced
+-            else f"not on by default on {arch or 'this Radeon'}"
+-        )
++        return radeon_refusal(index)
+     return auto_bf16_when_resident_cap_reason(
+         getattr(family, "name", None), tuple(torch.cuda.get_device_capability(index))
+     )
+ 
+ 
++def radeon_refusal(index: int) -> Optional[str]:
++    """Why this Radeon keeps the bf16 multiply by default, or None. Reads the chip's name only."""
++    import torch
++
++    from .rocm_bf16 import _device_gfx_arch
++
++    arch = _device_gfx_arch(torch, index)
++    forced = (os.environ.get(GGUF_W8A8_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
++    if arch in ROCM_ARCHS or forced:
++        return None
++    return f"not on by default on {arch or 'this Radeon'}"
++
++
+ def _timed_checks(index: int) -> bool:
+     """The multiply's checks include a latency race on this card (an arch without its own tile, RTX 30)."""
+     import torch
+diff --git a/studio/backend/tests/test_diffusion_gguf_int8_radeon.py b/studio/backend/tests/test_diffusion_gguf_int8_radeon.py
+new file mode 100644
+index 00000000000..337f4c1e7a9
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_gguf_int8_radeon.py
+@@ -0,0 +1,162 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""4-bit GGUF image models on a Radeon multiply in INT8. The CPU stands in for the card: the RDNA kernels are replaced
++by their own reference maths, and a tiny real Z-Image is loaded and rendered by the backend."""
++
++import dataclasses
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++np = pytest.importorskip("numpy")
++
++from . import test_diffusion_gguf_int8_real_load as real
++from .test_diffusion_gguf_int8 import _BY_NAME, _target
++
++from core.inference import diffusion as d
++from core.inference import diffusion_autoopt as autoopt
++from core.inference import diffusion_gguf_compile as gc
++from core.inference import diffusion_gguf_int8 as gi8
++from core.inference import diffusion_gguf_rotq_triton as rotq
++from core.inference import diffusion_gguf_w8a8 as w8
++from core.inference import diffusion_native_w8a8_cuda as cuda_rotq
++from core.inference import diffusion_native_w8a8_rdna as rdna
++from core.inference import rocm_bf16
++
++NAME = "m-Q4_K_M.gguf"
++
++
++@pytest.fixture
++def radeon(monkeypatch):
++    card = types.SimpleNamespace(arch = "gfx1201", probed = 0)
++    for env in (gi8.GGUF_INT8_ENV, w8.GGUF_W8A8_ENV):
++        monkeypatch.delenv(env, raising = False)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda t: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda t, i: card.arch)
++    monkeypatch.setattr(w8, "_card_index", lambda *a: 0)
++    return card
++
++
++@pytest.mark.parametrize(
++    "arch, taken", [("gfx1201", True), ("gfx1151", True), ("gfx1200", False), ("", False)]
++)
++def test_the_measured_chips_take_every_compared_model(radeon, arch, taken):
++    radeon.arch = arch
++    for family in gi8.FAMILIES:
++        assert gi8.takes(_BY_NAME[family], _target(backend = "rocm"), NAME, None) is taken
++
++
++def test_the_other_rules_hold_on_a_radeon(radeon, monkeypatch):
++    fam, target = _BY_NAME["flux.3-klein"], _target(backend = "rocm")
++    assert gi8.takes(fam, target, NAME, None)
++    assert not gi8.takes(fam, target, "m-Q6_K.gguf", None)
++    assert not gi8.takes(_BY_NAME["flux.1"], target, NAME, None)
++    assert not gi8.takes(fam, _target(backend = "rocm", dtype = torch.float16), NAME, None)
++    assert not gi8.takes(fam, _target(backend = "xpu"), NAME, None)
++
++    def unreadable(*_a):
++        raise RuntimeError("no card")
++
++    with monkeypatch.context() as m:
++        m.setattr(w8, "_card_index", unreadable)
++        assert not gi8.takes(fam, target, NAME, None)
++    radeon.arch = "gfx1200"
++    monkeypatch.setenv(w8.GGUF_W8A8_ENV, "1")
++    assert gi8.takes(fam, target, NAME, None)
++    monkeypatch.setenv(gi8.GGUF_INT8_ENV, "0")
++    assert not gi8.takes(fam, target, NAME, None)
++
++
++@pytest.mark.parametrize("arch, ready", [("gfx1151", True), ("gfx1200", True), ("gfx1201", False)])
++def test_a_tiny_gguf_loaded_on_a_radeon(tmp_path, monkeypatch, radeon, arch, ready):
++    """The first load of an install: no check on idle time, whose kernels are NVIDIA's."""
++    base, picks = tmp_path / "base", tmp_path / "picks"
++    picks.mkdir()
++    model = real._transformer()
++    real._write_base(base, model)
++    real._write_gguf(picks / "tiny-Q4_0.gguf", model)
++    real._write_lora(tmp_path / "style.safetensors")
++    radeon.arch = arch
++
++    def prepare(_device, *_a):
++        radeon.probed += 1
++        return ready
++
++    monkeypatch.setattr(rdna, "prepare", prepare)
++    monkeypatch.setattr(
++        rdna,
++        "_STATE",
++        dict(
++            rdna._STATE,
++            on = {None: True},
++            rotq = rdna.reference_rotq,
++            mm = rdna.reference_mm_stock,
++            broken = None,
++        ),
++    )
++
++    def nvidia(*_a, **_k):
++        raise AssertionError("an NVIDIA kernel was asked for")
++
++    for name in ("_launch", "_gemm_launch", "eager_route_ready", "eager_gemm_tile", "eager_ready"):
++        monkeypatch.setattr(cuda_rotq, name, nvidia)
++    for name in ("start_builds", "prepare", "_launch"):
++        monkeypatch.setattr(rotq, name, nvidia)
++    monkeypatch.setattr(gi8, "check_on_idle", nvidia)
++    monkeypatch.setattr(gi8, "_CHECKED", set())
++    monkeypatch.setattr(gc, "_guard", lambda compiled, eager, logger: eager)
++    gc.uninstall_all()
++    speed = lambda *a, **k: {"compiled_dequant": k["is_gguf"] and gc.install_compiled_dequant()}  # noqa: E731
++    monkeypatch.setattr(autoopt, "run_speed_layer", speed)
++    # only these two questions see the Radeon, the rest of the load runs on the CPU
++    card = types.SimpleNamespace(device = "cuda", backend = "rocm", dtype = torch.bfloat16)
++    takes, refusal = gi8.takes, w8._refusal
++    monkeypatch.setattr(gi8, "takes", lambda fam, _target, *a: takes(fam, card, *a))
++    monkeypatch.setattr(w8, "_refusal", lambda fam, _target, *a: refusal(fam, card, *a))
++    target = d.resolve_diffusion_device_target
++    monkeypatch.setattr(
++        d,
++        "resolve_diffusion_device_target",
++        lambda *a, **k: dataclasses.replace(target(*a, **k), dtype = torch.bfloat16),
++    )
++    monkeypatch.setattr(
++        d.DiffusionBackend,
++        "_resolve_lora_set",
++        lambda self, specs, **k: tuple(
++            ("style", str(tmp_path / "style.safetensors"), w) for _i, w in specs
++        ),
++    )
++
++    backend = d.DiffusionBackend()
++    load = dict(gguf_filename = "tiny-Q4_0.gguf", base_repo = str(base), family_override = "z-image")
++
++    def picture(**k):
++        before = w8.call_count()
++        render = dict(prompt = "a cat", width = 256, height = 256, steps = 2, seed = 0)
++        out = np.asarray(backend.generate(**render, **k)["images"][0]).astype(int)
++        return out, w8.call_count() - before
++
++    try:
++        backend.load_pipeline(str(picks), transformer_quant = "off", **load)
++        stored, calls = picture()
++        assert calls == 0 and radeon.probed == 0
++        backend.load_pipeline(str(picks), **load)
++        out, calls = picture()
++        if arch == "gfx1200" or not ready:
++            assert calls == 0 and np.array_equal(out, stored)
++            assert w8.SPEED_OPTIM not in backend.status()["speed_optims"]
++            return
++        status = backend.status()
++        assert calls > 0 and radeon.probed == 1
++        assert w8.SPEED_OPTIM in status["speed_optims"] and status["transformer_quant"] is None
++        assert "turned into INT8 as it is used" in status["resolved"]["transformer_quant"]["reason"]
++        assert 0 < np.abs(out - stored).mean() < 8
++        styled, lora_calls = picture(loras = [("style", 1.0)])
++        assert lora_calls == calls and not np.array_equal(styled, out)
++        assert np.array_equal(picture()[0], out)
++        backend.load_pipeline(str(picks), loras = [("style", 1.0)], **load)
++        assert np.array_equal(picture(loras = [("style", 1.0)])[0], styled)
++    finally:
++        gc.uninstall_all()
