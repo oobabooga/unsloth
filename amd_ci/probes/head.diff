@@ -1,0 +1,133 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 55a19812b1..a1f2ee100b 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -80,8 +80,12 @@ _INTERRUPTED_THOUGHT = "[Reasoning interrupted by the context limit.]"
+ # Oversized instructions are excluded whole: half an instruction reads as complete.
+ MAX_TOKENS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_TOKENS", "1024"))
+ MAX_FRACTION = float(os.environ.get("UNSLOTH_CHECKPOINT_MAX_FRACTION", "0.10"))
+-# bounded so an epoch that dropped 200 turns cannot yield 40 long-superseded instructions
+-MAX_ITEMS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_ITEMS", "8"))
++# The token limit decides: with eight, a chat of short messages lost corrections while half the room was free.
++MAX_ITEMS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_ITEMS", "64"))
++# Past this many, a message also pays for the words around it, which are half of a short line.
++_FREE_LINES = 8
++_LINE_TOKENS = 8
++_MAX_OLDER_EXCHANGES = 8
+ 
+ _CALENDAR_SERIES = {
+     name.casefold(): kind
+@@ -240,6 +244,8 @@ def _pick(
+             item, cost = found
+             if item in seen:
+                 continue
++            if len(picked) >= _FREE_LINES:
++                cost += _LINE_TOKENS
+             if spent + cost > max_tokens:
+                 continue
+             picked.append((newest_position[item], item))
+@@ -615,7 +621,7 @@ def _older_exchanges(messages: list[dict], span: tuple[int, ...]) -> list[int]:
+         return []
+     starts = []
+     end = span[1]
+-    while end > span[0] + 1 and len(starts) < MAX_ITEMS:
++    while end > span[0] + 1 and len(starts) < _MAX_OLDER_EXCHANGES:
+         start = end
+         while start > span[0] + 1 and messages[start - 1].get("role") == "tool":
+             start -= 1
+diff --git a/studio/backend/tests/test_checkpoint_compaction.py b/studio/backend/tests/test_checkpoint_compaction.py
+index 087d6fd286..a15a86c796 100644
+--- a/studio/backend/tests/test_checkpoint_compaction.py
++++ b/studio/backend/tests/test_checkpoint_compaction.py
+@@ -1086,14 +1086,11 @@ def test_the_merged_block_is_re_capped_not_just_concatenated():
+     """The caps apply to the block that ends up in the prompt, not to each contribution."""
+     from core.inference import checkpoint
+ 
+-    items = [f"standing instruction number {n}" for n in range(checkpoint.MAX_ITEMS + 6)]
++    items = [f"standing instruction number {n}" for n in range(14)]
+ 
+-    recapped = checkpoint._recap(
+-        items, max_tokens = checkpoint.MAX_TOKENS, max_items = checkpoint.MAX_ITEMS
+-    )
++    recapped = checkpoint._recap(items, max_tokens = checkpoint.MAX_TOKENS, max_items = 8)
+ 
+-    assert len(recapped) == checkpoint.MAX_ITEMS
+-    assert recapped == items[-checkpoint.MAX_ITEMS :]
++    assert recapped == items[-8:]
+     assert checkpoint._recap(["same thing", "same thing"], max_tokens = 1024, max_items = 8) == [
+         "same thing"
+     ]
+@@ -1214,6 +1211,44 @@ def test_the_task_statement_of_a_real_coding_session_survives_the_reset():
+     # 'Continue work' is deliberately not treated as thin; one wasted slot is cheaper.
+ 
+ 
++def test_short_messages_stay_until_the_room_for_them_is_used():
++    facts = [f"Fact {word}." for word in "ant bee cat dog elk fox gnu hen ibis jay".split()]
++    changes = [f"Not {fact[5:-1]} any more, since {n} days." for n, fact in enumerate(facts, 3)]
++    messages = _thread(pad = 0) + _user_turns(*facts, *changes)
++    for reply in messages[2::2]:
++        reply["content"] = "Good to know. " * 60
++    question = {"role": "user", "content": "And now?"}
++
++    def cut(messages, **kwargs):
++        fitted, meta = _fit(messages, context_length = 4096, max_tokens = 512, **kwargs)
++        return fitted[0]["content"], meta
++
++    block, meta = cut([*messages, question])
++    assert meta["checkpoint_started"] and meta["fits"]
++    items = checkpoint._block_items(block)
++    said = [m["content"] for m in messages[1::2]]
++    alive = (
++        sum(
++            m["role"] == "user"
++            for m in _fit([*messages, question], context_length = 4096, max_tokens = 512)[0]
++        )
++        - 1
++    )
++    # Oldest first, and what is missing is older than every change.
++    assert items == [text for text in said if text in items] and len(items) > 8
++    assert set(changes[: len(changes) - alive]) <= set(items)
++    # Between two cuts the block does not change.
++    later = [*messages, question, {"role": "assistant", "content": "Yes."}, dict(question)]
++    assert cut(later, sticky_dropped = meta["dropped_messages"])[0] == block
++
++
++def test_many_short_messages_stay_within_the_token_limit():
++    messages = _user_turns(*(f"Fact {n} is new." for n in range(300)))
++    items = carried_forward_items(messages, max_tokens = 600)
++    lines = render_checkpoint(items).split("\n\n", 1)[1]
++    assert 300 < estimate_message_tokens({"role": "user", "content": lines}) < 600
++
++
+ def test_at_most_max_items_instructions_are_carried():
+     """An epoch that dropped two hundred turns must not carry forty stale instructions; newest wins,
+     as the budget belongs to what the user said last."""
+@@ -3500,7 +3535,7 @@ def test_checkpoint_keeps_a_change_of_plan_across_repeated_resets(position):
+         assert meta["checkpoint_started"] and meta["fits"]
+         dropped = meta["dropped_messages"]
+         items = checkpoint._block_items(fitted[0]["content"])
+-        assert len(items) <= 8
++        assert len(items) <= checkpoint.MAX_ITEMS
+         if position == turn - 1:
+             # The last complete turn is still in the live history.
+             assert fitted[1]["content"] == change
+@@ -3832,7 +3867,8 @@ def test_independent_constraints_in_the_same_sentence_pattern_survive(old, new):
+         "Use blue for the report.",
+         "Generate the report.",
+     ]
+-    assert carried_forward_items(_user_turns(*opening, *recent)) == opening + recent[-6:]
++    items = carried_forward_items(_user_turns(*opening, *recent), max_items = 8)
++    assert items == opening + recent[-6:]
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -3854,7 +3890,8 @@ def test_independent_constraints_in_the_same_sentence_pattern_survive(old, new):
+ def test_cumulative_rules_keep_their_priority_over_older_requests(rules):
+     opening = ["Include all invoices.", "Use a table."]
+     recent = ["Check spelling.", "Fix pagination.", "Sort rows.", *rules, "Generate the report."]
+-    assert carried_forward_items(_user_turns(*opening, *recent)) == opening + recent[1:]
++    items = carried_forward_items(_user_turns(*opening, *recent), max_items = 8)
++    assert items == opening + recent[1:]
+ 
+ 
+ def test_repeated_followups_do_not_displace_multiple_changes():
