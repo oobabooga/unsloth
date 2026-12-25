@@ -1,0 +1,488 @@
+diff --git a/tests/test_decode_cuda_graphs_default.py b/tests/test_decode_cuda_graphs_default.py
+index b3b8cc2219..d38f2b33c7 100644
+--- a/tests/test_decode_cuda_graphs_default.py
++++ b/tests/test_decode_cuda_graphs_default.py
+@@ -70,6 +70,7 @@ def test_rl_default_rocm_only_gfx1151_with_skinny_linear(runtime):
+     from unsloth.kernels import rocm_skinny_linear as S
+ 
+     runtime.delenv("UNSLOTH_ROCM_SKINNY_LINEAR", raising = False)
++    runtime.setattr(G, "_rocm_nf4_ok", lambda: False)  # 4-bit has its own rule
+     runtime.setattr(torch.version, "hip", "7.1.0", raising = False)
+     runtime.setattr(torch.cuda, "is_available", lambda: True)
+     runtime.setattr(torch.cuda, "current_device", lambda: 0)
+@@ -107,6 +108,7 @@ def test_rl_default_rocm_needs_every_visible_gpu_measured(runtime):
+     from unsloth.kernels import rocm_skinny_linear as S
+ 
+     runtime.delenv("UNSLOTH_ROCM_SKINNY_LINEAR", raising = False)
++    runtime.setattr(G, "_rocm_nf4_ok", lambda: False)  # 4-bit has its own rule
+     runtime.setattr(torch.version, "hip", "7.1.0", raising = False)
+     runtime.setattr(torch.cuda, "is_available", lambda: True)
+     runtime.setattr(torch.cuda, "current_device", lambda: 0)
+@@ -452,38 +454,72 @@ def test_short_calls_decode_eagerly_and_keep_the_kept_graph(runtime):
+     assert _Stats(model)()["captures"] == before["captures"], (before, _Stats(model)())
+ 
+ 
+-def test_rocm_default_skips_unmeasured_quantized_models(runtime):
+-    """gfx1151 graph replay was measured with 16-bit projections only: under the unset default a quantized model
+-    there decodes eagerly (UNSLOTH_DECODE_CUDA_GRAPHS=1 or ENABLED still force graphs); NVIDIA is unchanged."""
++def test_rocm_default_follows_the_one_launch_kernels(runtime):
++    """Under the unset default a ROCm model decodes with graphs where its projections run as one launch each: 16-bit
++    weights with the skinny linear, NF4 weights with LoRA with their own kernel; =1 or ENABLED force graphs, NVIDIA is
++    unchanged."""
+ 
+     class Params4bit(torch.nn.Parameter):
+         pass
+ 
+-    def model(quantized):
++    def model(quantized, lora = True):
+         m = torch.nn.Module()
+-        m.config = type("C", (), {"model_type": "qwen3"})()
+-        lora = torch.nn.Module()
+-        lora.base_layer = torch.nn.Linear(8, 8, bias = False).to(torch.bfloat16)
++        base = torch.nn.Linear(8, 8, bias = False).to(torch.bfloat16)
+         if quantized:
+             w = Params4bit(torch.zeros(32, 1, dtype = torch.uint8), requires_grad = False)
+-            w.quant_state = object()
+-            lora.base_layer.weight = w
++            w.quant_state = type("Q", (), {"quant_type": quantized})()
++            base.weight = w
++        if lora:
++            wrapper = torch.nn.Module()
++            wrapper.base_layer = base
++            base = wrapper
+         m.layers = torch.nn.ModuleList([torch.nn.Module()])
+-        m.layers[0].q_proj = lora
++        m.layers[0].q_proj = base
+         m.layers[0].o_proj = torch.nn.Linear(8, 8, bias = False).to(torch.float16)
+         return m
+ 
+     runtime.setattr(torch.version, "hip", "7.1.0", raising = False)
+-    assert G.default_covers(model(False)) is True
+-    assert G.default_covers(model(True)) is False
++    for skinny, nf4 in ((True, True), (True, False), (False, True), (False, False)):
++        runtime.setattr(G, "_rocm_16bit_ok", lambda on = skinny: on)
++        runtime.setattr(G, "_rocm_nf4_ok", lambda on = nf4: on)
++        assert G._rocm_default_ok() is (skinny or nf4)
++        assert G.default_covers(model(None)) is skinny
++        assert G.default_covers(model("nf4")) is nf4
++        assert G.default_covers(model("nf4", lora = False)) is False
++        assert G.default_covers(model("fp4")) is False
+     runtime.setenv(ENV, "1")
+-    assert G.default_covers(model(True)) is True
++    assert G.default_covers(model("fp4")) is True
+     runtime.delenv(ENV)
+     runtime.setattr(G, "ENABLED", True)
+-    assert G.default_covers(model(True)) is True
++    assert G.default_covers(model("fp4")) is True
+     runtime.setattr(G, "ENABLED", None)
+     runtime.setattr(torch.version, "hip", None, raising = False)
+-    assert G.default_covers(model(True)) is True
++    assert G.default_covers(model("fp4")) is True
++
++
++def test_nf4_default_needs_the_kernel_on_every_card(runtime):
++    from unsloth.kernels import nf4_lora_rows_hip as L
++
++    runtime.setattr(L, "_ENV", "1")
++    runtime.setattr(L, "_FAILED", [])
++    runtime.setattr(L, "is_rocm_torch", lambda torch: True)
++    for archs, want in (
++        (("gfx1151",), True),
++        (("gfx1201", "gfx1151"), True),
++        (("gfx1201", "gfx1030"), False),
++        ((), False),
++    ):
++        runtime.setattr(torch.cuda, "device_count", lambda n = len(archs): n)
++        runtime.setattr(L.H, "arch", lambda i, a = archs: a[i])
++        assert G._rocm_nf4_ok() is want, archs
++    runtime.setattr(torch.cuda, "device_count", lambda: 1)
++    runtime.setattr(L.H, "arch", lambda i: "gfx1201")
++    assert G._rocm_nf4_ok() is True
++    runtime.setattr(L, "_FAILED", ["no compiler"])
++    assert G._rocm_nf4_ok() is False
++    runtime.setattr(L, "_FAILED", [])
++    runtime.setattr(L, "_ENV", "0")
++    assert G._rocm_nf4_ok() is False
+ 
+ 
+ def test_generate_applies_the_rocm_default_coverage_before_planning():
+diff --git a/tests/test_decode_graphs_packed_classifier.py b/tests/test_decode_graphs_packed_classifier.py
+index 75f24e3e7b..5cd72fb9d6 100644
+--- a/tests/test_decode_graphs_packed_classifier.py
++++ b/tests/test_decode_graphs_packed_classifier.py
+@@ -35,6 +35,8 @@ def rocm(monkeypatch):
+     monkeypatch.setattr(G, "ENABLED", None)
+     monkeypatch.delenv("UNSLOTH_DECODE_CUDA_GRAPHS", raising = False)
+     monkeypatch.setattr(torch.version, "hip", "7.1.0", raising = False)
++    monkeypatch.setattr(G, "_rocm_16bit_ok", lambda: True)
++    monkeypatch.setattr(G, "_rocm_nf4_ok", lambda: True)
+     return monkeypatch
+ 
+ 
+diff --git a/tests/test_nf4_lora_rows_hip.py b/tests/test_nf4_lora_rows_hip.py
+index 301ed92ec2..a9b77fd379 100644
+--- a/tests/test_nf4_lora_rows_hip.py
++++ b/tests/test_nf4_lora_rows_hip.py
+@@ -83,7 +83,9 @@ def test_which_calls_it_takes(taken):
+     assert refused(out = torch.zeros(4, 1, 64, dtype = X.dtype))
+     assert refused(out = torch.zeros(1, 1, 128, dtype = X.dtype).expand(4, 1, 128))
+     assert refused(out = torch.zeros(4, 1, 256, dtype = X.dtype)[:, :, ::2])
++    count = L.STATS["refused"]
+     assert refused(out = X[:, :, :128])  # read while written
++    assert L.STATS["refused"] == count + 1
+     assert len(taken) == 1
+ 
+ 
+@@ -99,6 +101,19 @@ def test_the_result_lands_in_the_callers_buffer(taken, rows):
+     assert (out == 1).all() and (buffer[:, :, 128:] == 0).all()
+ 
+ 
++def test_a_result_in_a_wider_buffer_is_the_next_input(taken):
++    """The MLP leaves its result in a wider buffer, so from two rows on the next layer's rows lie apart."""
++    W = torch.zeros(1, dtype = torch.uint8)
++    X, A, B = _tensors(256, 256, 16, 4)
++    for width in (512, 300):
++        out = torch.zeros(4, 1, width, dtype = X.dtype)[:, :, :256]
++        assert L.nf4_lora_linear(X, W, _state(256, 256), A, B, 1.0, None, out) is out
++        assert not out.is_contiguous()
++        assert L.nf4_lora_linear(out, W, _state(256, 256), A, B, 1.0) is not None
++    assert len(taken) == 4
++    assert L.nf4_lora_linear(X[:1].expand(4, 1, 256), W, _state(256, 256), A, B, 1.0) is None
++
++
+ def test_a_failure_turns_it_off(monkeypatch, taken, capsys):
+     def broken(*args):
+         raise RuntimeError("HIP error 98")
+@@ -181,6 +196,12 @@ def test_products_match_float64(monkeypatch, N, K, R, nested, dtype):
+                 X, packed.cuda(), *parts, levels.cuda(), N, A, B, 0.5, bias, wide[:, :N]
+             )
+             assert torch.equal(wide[:, :N], got) and (wide[:, N:] == 7).all()
++            apart = torch.full((rows, K + 64), 7.0, dtype = dtype, device = "cuda")
++            apart[:, :K] = X
++            again = L.nf4_lora_rows(
++                apart[:, :K], packed.cuda(), *parts, levels.cuda(), N, A, B, 0.5, bias
++            )
++            assert torch.equal(again, got)
+ 
+ 
+ @gpu
+@@ -210,3 +231,39 @@ def test_a_layer_is_as_close_to_float32_as_one_by_one(monkeypatch):
+             assert L.STATS["calls"] - before == (kernel is not None)
+             errors.append(((out.double() - want).norm() / want.norm()).item())
+     assert errors[0] <= 1.1 * errors[1], errors
++
++
++@gpu
++@pytest.mark.parametrize("rows", [1, 2, 4])
++def test_every_layer_of_a_decode_step_takes_it(monkeypatch, tmp_path, rows):
++    pytest.importorskip("bitsandbytes")
++    from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
++
++    import unsloth.models._decode_graphs as G
++    from unsloth import FastLanguageModel
++
++    config = Qwen2Config(
++        vocab_size = 1000, hidden_size = 512, intermediate_size = 1536, num_hidden_layers = 3,
++        num_attention_heads = 8, num_key_value_heads = 2, tie_word_embeddings = True,
++    )  # fmt: skip
++    torch.manual_seed(0)
++    Qwen2ForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
++    AutoTokenizer.from_pretrained(
++        "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5-Coder"
++    ).save_pretrained(tmp_path)
++    model, _ = FastLanguageModel.from_pretrained(
++        str(tmp_path), max_seq_length = 128, load_in_4bit = True, dtype = torch.bfloat16
++    )
++    names = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
++    model = FastLanguageModel.get_peft_model(model, r = 16, target_modules = names)
++    FastLanguageModel.for_inference(model)
++    monkeypatch.setattr(L, "_ENV", "all")
++    monkeypatch.setattr(G, "ENABLED", False)
++    ids = torch.randint(5, 900, (rows, 9), device = "cuda")
++    monkeypatch.setattr(L, "STATS", {"calls": 0, "refused": 0})
++    with torch.no_grad():
++        model.generate(
++            input_ids = ids, attention_mask = torch.ones_like(ids), max_new_tokens = 9,
++            min_new_tokens = 9, do_sample = False, pad_token_id = 0,
++        )  # fmt: skip
++    assert L.STATS == {"calls": 8 * 3 * len(names), "refused": 0}
+diff --git a/unsloth/kernels/nf4_lora_rows_hip.py b/unsloth/kernels/nf4_lora_rows_hip.py
+index 21594d81d2..ac038b4138 100644
+--- a/unsloth/kernels/nf4_lora_rows_hip.py
++++ b/unsloth/kernels/nf4_lora_rows_hip.py
+@@ -21,7 +21,7 @@ __all__ = ["nf4_lora_rows", "nf4_lora_linear", "MAX_ROWS", "STATS"]
+ 
+ MAX_ROWS = 16
+ MAX_RANK = 64
+-STATS = {"calls": 0}
++STATS = {"calls": 0, "refused": 0}  # refused: 4-bit decode calls with LoRA left to the slower route
+ _ENV = os.environ.get("UNSLOTH_NF4_LORA_ROWS_HIP", "1")
+ _MEASURED = ("gfx1151", "gfx1201")  # the default is on only where it was timed
+ _FAMILIES = ("gfx110", "gfx115", "gfx120")
+@@ -50,7 +50,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_lora_rows(
+     const float* __restrict__ code2, const float* __restrict__ absmax2, const float* __restrict__ offset,
+     const float* __restrict__ levels, const unsigned short* __restrict__ bias, unsigned short* __restrict__ Y,
+     const unsigned short* __restrict__ A, const unsigned short* __restrict__ B, float alpha,
+-    int M, int N, int K, int nested, int R, int stride) {
++    int M, int N, int K, int nested, int R, int stride, int step) {
+   __shared__ u32 lut[256];
+   __shared__ float scale2[256];
+   __shared__ float part[SPLIT][WM * ROWS][WN * 16];
+@@ -84,7 +84,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_lora_rows(
+     }
+ #pragma unroll
+     for (int m = 0; m < WM; m++) {
+-      const unsigned short* x = X + (size_t)min(bm + m * ROWS + row, M - 1) * K + k;
++      const unsigned short* x = X + (size_t)min(bm + m * ROWS + row, M - 1) * step + k;
+ #pragma unroll
+       for (int s = 0; s < STEPS; s++) t.a[m][s] = *(const FRAG*)(x + s * (32 / STEPS));
+     }
+@@ -194,6 +194,12 @@ def _takes(index):
+     return H.arch(index).startswith(_FAMILIES if _ENV == "all" else _MEASURED)
+ 
+ 
++def on_every_card():
++    """Whether every visible card runs the kernel: generation may use any of them."""
++    count = 0 if _FAILED or _ENV == "0" or not is_rocm_torch(torch) else torch.cuda.device_count()
++    return count > 0 and all(_takes(index) for index in range(count))
++
++
+ def _on_this_card(device):
+     return device.type == "cuda" and _takes(device.index)
+ 
+@@ -228,7 +234,7 @@ def _arguments():
+     kept = getattr(_LOCAL, "arguments", None)
+     if kept is None:
+         values = [ctypes.c_void_p() for _ in range(11)] + [ctypes.c_float()]
+-        values += [ctypes.c_int() for _ in range(6)]
++        values += [ctypes.c_int() for _ in range(7)]
+         pointers = (ctypes.c_void_p * len(values))(
+             *(ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in values)
+         )
+@@ -253,9 +259,9 @@ def nf4_lora_rows(
+     bias = None,
+     out = None,
+ ):
+-    """X [M, K], A [R, K], B [N, R] (and bias [N]) in one 16-bit dtype, contiguous. W the
+-    packed bytes, absmax fp32 or, with code2 / absmax2 / offset, its 8-bit codes; blocks of 64. out [M, N] may
+-    have a row stride. None where the kernel does not apply."""
++    """X [M, K], A [R, K], B [N, R] (and bias [N]) in one 16-bit dtype. X and out [M, N] may have a row stride (X a
++    multiple of 64), the rest is contiguous. W the packed bytes, absmax fp32 or, with code2 / absmax2 / offset, its
++    8-bit codes; blocks of 64. None where the kernel does not apply."""
+     M, K = X.shape
+     R = A.shape[0]
+     index = X.device.index
+@@ -268,11 +274,13 @@ def nf4_lora_rows(
+         if out is None:
+             out = torch.empty((M, N), dtype = X.dtype, device = X.device)
+         stride = out.stride(0) if M > 1 else N
++        step = X.stride(0) if M > 1 else K
+         values, pointers, launch = _arguments()
+         tensors = (X, W, absmax, code2, absmax2, offset, levels, bias, out, A, B)
+         for slot, tensor in zip(values, tensors):
+             slot.value = None if tensor is None else tensor.data_ptr()
+-        for slot, value in zip(values[11:], (scale, M, N, K, int(code2 is not None), R, stride)):
++        numbers = (scale, M, N, K, int(code2 is not None), R, stride, step)
++        for slot, value in zip(values[11:], numbers):
+             slot.value = value
+         code = launch(
+             function,
+@@ -296,21 +304,31 @@ def _plain(t, dtype, device):
+     return t.dtype is dtype and t.device == device and t.is_contiguous() and not t.is_neg()
+ 
+ 
++def _rows(t, K):
++    """[M, 1, K] whose rows are dense; the rows themselves may lie apart (a view of a wider decode buffer)."""
++    return (
++        t.shape[1:] == (1, K)
++        and not t.is_neg()
++        and (K == 1 or t.stride(2) == 1)
++        and (t.shape[0] == 1 or K <= t.stride(0) < 2**31)
++    )
++
++
++def _end(t):
++    return t.data_ptr() + 2 * ((t.shape[0] - 1) * t.stride(0) + t.shape[2])
++
++
+ def _writable(out, X, N):
+-    M = X.shape[0]
+     if (
+         out.dtype is not X.dtype
+         or out.device != X.device
+-        or out.shape != (M, 1, N)
+-        or out.is_neg()
+-        or (N > 1 and out.stride(2) != 1)
+-        or (M > 1 and not N <= out.stride(0) < 2**31)
++        or out.shape[0] != X.shape[0]
++        or not _rows(out, N)
+         or (out.is_inference() and not torch.is_inference_mode_enabled())
+     ):
+         return False
+     # The kernel reads X while it writes out.
+-    start, x = out.data_ptr(), X.data_ptr()
+-    return x >= start + 2 * ((M - 1) * out.stride(0) + N) or start >= x + 2 * X.numel()
++    return X.data_ptr() >= _end(out) or out.data_ptr() >= _end(X)
+ 
+ 
+ def nf4_lora_linear(
+@@ -328,17 +346,20 @@ def nf4_lora_linear(
+     if (
+         _FAILED
+         or X.shape[0] > MAX_ROWS
+-        or X.dtype not in (torch.bfloat16, torch.float16)
++        or X.shape[1] != 1
+         or not _on_this_card(X.device)
+         or type(quant_state) is list
+         or quant_state.quant_type != "nf4"
++    ):
++        return None
++    if (
++        X.dtype not in (torch.bfloat16, torch.float16)
+         or quant_state.blocksize != 64
+         or len(quant_state.shape) != 2
+         or quant_state.shape[1] % 64
+-        or X.shape[-1] != quant_state.shape[1]
+-        or X.numel() != X.shape[0] * X.shape[-1]
+         or (quant_state.nested and quant_state.state2.blocksize != 256)
+     ):
++        STATS["refused"] += 1
+         return None
+     dtype, device = X.dtype, X.device
+     N, K = (int(n) for n in quant_state.shape)
+@@ -352,7 +373,7 @@ def nf4_lora_linear(
+         or B.dim() != 2
+         or A.shape[1] != K
+         or B.shape != (N, A.shape[0])
+-        or not (_plain(X, dtype, device) and _plain(A, dtype, device) and _plain(B, dtype, device))
++        or not (_rows(X, K) and _plain(A, dtype, device) and _plain(B, dtype, device))
+         or (bias is not None and not _plain(bias, dtype, device))
+         or (out is not None and not _writable(out, X, N))
+         or code is None
+@@ -365,10 +386,13 @@ def nf4_lora_linear(
+             and any(t.device != device for t in (state2.code, state2.absmax, offset))
+         )
+     ):
++        STATS["refused"] += 1
+         return None
++    if X.shape[0] > 1 and X.stride(0) % 64:
++        X = X.contiguous()
+     try:
+         fused = nf4_lora_rows(
+-            X.reshape(-1, K),
++            X[:, 0],
+             W,
+             quant_state.absmax,
+             None if state2 is None else state2.code,
+@@ -392,6 +416,7 @@ def nf4_lora_linear(
+         )
+         return None
+     if fused is None:
++        STATS["refused"] += 1
+         return None
+     if out is None:
+         return fused.view(X.shape[0], 1, N)
+diff --git a/unsloth/models/_decode_graphs.py b/unsloth/models/_decode_graphs.py
+index 90c1a0b81b..6daa433929 100644
+--- a/unsloth/models/_decode_graphs.py
++++ b/unsloth/models/_decode_graphs.py
+@@ -108,8 +108,8 @@ def enabled():
+ 
+ 
+ def _default_ok():
+-    # RL default is NVIDIA CUDA and gfx1151 ROCm with skinny linear on (measured token-equal and
+-    # faster); other HIP archs unverified (=1 still forces); XPU, MPS, CPU never use graphs.
++    # RL default is NVIDIA CUDA and the ROCm cards where a one-launch decode linear is on (measured
++    # token-equal and faster); others unverified (=1 still forces); XPU, MPS, CPU never use graphs.
+     try:
+         if not torch.cuda.is_available():
+             return False
+@@ -121,6 +121,18 @@ def _default_ok():
+ 
+ 
+ def _rocm_default_ok():
++    return _rocm_16bit_ok() or _rocm_nf4_ok()
++
++
++def _rocm_nf4_ok():
++    try:
++        from ..kernels import nf4_lora_rows_hip
++    except Exception:
++        return False
++    return nf4_lora_rows_hip.on_every_card()
++
++
++def _rocm_16bit_ok():
+     if os.environ.get("UNSLOTH_ROCM_SKINNY_LINEAR", "1") == "0":
+         return False
+     from ..kernels import rocm_skinny_linear
+@@ -173,10 +185,10 @@ def _fma_gguf_experts(model):
+ 
+ 
+ def default_covers(model):
+-    """Whether graph decode chosen by the unset default was measured for this model. On ROCm (gfx1151) it was
+-    measured with 16-bit projection weights only, the ones the skinny decode linear takes: a 4-bit / 8-bit /
+-    fp8 model there decodes eagerly unless UNSLOTH_DECODE_CUDA_GRAPHS=1. On NVIDIA CUDA a packed GGUF MoE below
+-    sm80 decodes eagerly too (_fma_gguf_experts)."""
++    """Whether graph decode chosen by the unset default was measured for this model. On ROCm that is a model whose
++    projections run as one launch each: 16-bit weights (rocm_skinny_linear), or NF4 weights with LoRA, where a few
++    layers may be 16-bit (nf4_lora_rows_hip). The rest decodes eagerly there unless UNSLOTH_DECODE_CUDA_GRAPHS=1.
++    On NVIDIA CUDA a packed GGUF MoE below sm80 decodes eagerly too (_fma_gguf_experts)."""
+     if ENABLED is not None:
+         return True
+     if os.environ.get("UNSLOTH_DECODE_CUDA_GRAPHS", "") == "1":
+@@ -186,32 +198,40 @@ def default_covers(model):
+     d = getattr(model, "__dict__", None)
+     if d is None:
+         return True
+-    ok = d.get(_MEASURED_WEIGHTS)
+-    if ok is None:
+-        ok = d[_MEASURED_WEIGHTS] = _plain_16bit_projections(model)
+-    return ok
++    kind = d.get(_MEASURED_WEIGHTS)
++    if kind is None:
++        kind = d[_MEASURED_WEIGHTS] = _projection_kind(model)
++    if kind == "nf4":
++        return _rocm_nf4_ok() and hasattr(next(_projections(model)), "base_layer")
++    return kind == "16bit" and _rocm_16bit_ok()
+ 
+ 
+-def _plain_16bit_projections(model):
+-    for name, module in model.named_modules():
+-        if name.rsplit(".", 1)[-1] not in _PROJ_NAMES:
+-            continue
+-        base = module
++def _projections(model):
++    return (m for name, m in model.named_modules() if name.rsplit(".", 1)[-1] in _PROJ_NAMES)
++
++
++def _projection_kind(model):
++    """ "16bit": all projections hold plain 16-bit weights, "nf4": bitsandbytes NF4 ones too, "other": anything else."""
++    kind = "16bit"
++    for base in _projections(model):
+         while hasattr(base, "base_layer"):
+             base = base.base_layer
+         # Packed / computed `weight` decodes the whole matrix per read into a plain 16-bit tensor: classify by class.
+         if getattr(type(base), "_unsloth_mxfp4_packed_linear", False) or isinstance(
+             getattr(type(base), "weight", None), property
+         ):
+-            return False
++            return "other"
+         weight = getattr(base, "weight", None)
+-        if (
++        state = getattr(weight, "quant_state", None)
++        if state is not None and getattr(state, "quant_type", None) == "nf4":
++            kind = "nf4"
++        elif (
+             type(weight) not in (torch.Tensor, torch.nn.Parameter)
+             or weight.dtype not in (torch.float16, torch.bfloat16)
+-            or getattr(weight, "quant_state", None) is not None
++            or state is not None
+         ):
+-            return False
+-    return True
++            return "other"
++    return kind
+ 
+ 
+ class rl_generation:
