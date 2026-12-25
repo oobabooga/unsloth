@@ -2,9 +2,11 @@
 // args: LIBDIR MODEL MODE(whole|ops|all) GAP_US PASSES N_PROMPT N_DECODE NGL SECONDS [OPS,comma]
 //  whole: normal graphs (fusions and all), pause before every llama_decode, compares the logits
 //  ops:   pause directly before every node whose op is in OPS, compares that node's own output (and the output of what ran before it)
+//  picwhole / picops: the same for the picture encoder in $MMPROJ, three picture sizes in turns; whole compares the embeddings
 //  all:   pause before every node, compares every node
 #include "llama.h"
 #include "ggml-backend.h"
+#include "mtmd.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -71,14 +73,14 @@ static bool cb(ggml_tensor * t, bool ask, void *) {
 }
 int main(int argc, char ** argv) {
     if (argc < 10) { fprintf(stderr, "args\n"); return 2; }
-    const char * dir = argv[1]; S.mode = argv[3]; const int gap = S.gap = atoi(argv[4]); const int passes = atoi(argv[5]), np = atoi(argv[6]), nd = atoi(argv[7]), ngl = atoi(argv[8]); const double limit = atof(argv[9]);
+    const char * dir = argv[1]; S.mode = argv[3]; const bool pic = S.mode.rfind("pic", 0) == 0; if (pic) S.mode = S.mode.substr(3); const int gap = S.gap = atoi(argv[4]); const int passes = atoi(argv[5]), np = atoi(argv[6]), nd = atoi(argv[7]), ngl = atoi(argv[8]); const double limit = atof(argv[9]);
     if (argc > 10) { std::string s = argv[10]; size_t p; while ((p = s.find(',')) != std::string::npos) { S.ops.push_back(s.substr(0, p)); s.erase(0, p + 1); } S.ops.push_back(s); }
     llama_log_set([](ggml_log_level l, const char * m, void *) { if (l >= GGML_LOG_LEVEL_WARN || strstr(m, "offloaded") || strstr(m, "ROCm") || strstr(m, "HIP")) fputs(m, stderr); }, nullptr);
     ggml_backend_load_all_from_path(dir); llama_backend_init();
-    llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = ngl;
+    llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = pic ? 0 : ngl;
     llama_model * model = llama_model_load_from_file(argv[2], mp); if (!model) return 3;
     llama_context_params cp = llama_context_default_params(); cp.n_ctx = std::max(1024, np + nd + 64); cp.n_batch = cp.n_ubatch = 512; cp.n_threads = cp.n_threads_batch = 4;
-    if (S.mode != "whole") { cp.cb_eval = cb; }
+    if (!pic && S.mode != "whole") { cp.cb_eval = cb; }
     llama_context * ctx = llama_init_from_model(model, cp); if (!ctx) return 4;
     const llama_vocab * vocab = llama_model_get_vocab(model); const int nv = llama_vocab_n_tokens(vocab);
     std::vector<llama_token> tok; const char * text = "The river rises in the hills above the town and turns south past the old mill, where three roads meet. In spring the water covers the meadow; by autumn a child can cross it on foot. ";
@@ -97,12 +99,33 @@ int main(int argc, char ** argv) {
             if (S.mode == "all") { out[i] = run; continue; }
             if (run && want(S.kinds[i])) { out[i] = 1; for (size_t j = i; j-- > 0;) if (!S.kinds[j].empty()) { out[j] = 1; break; } } }
         S.kinds.clear(); };
-    if (S.mode != "whole") { S.gap = 0; llama_memory_clear(llama_get_memory(ctx), true); step(tok.data(), np, -1); learn(need_p); step(tok.data() + np, 1, 0); learn(need_d); S.learn = false; S.gap = gap;
+    if (!pic && S.mode != "whole") { S.gap = 0; llama_memory_clear(llama_get_memory(ctx), true); step(tok.data(), np, -1); learn(need_p); step(tok.data() + np, 1, 0); learn(need_d); S.learn = false; S.gap = gap;
         fprintf(stderr, "nodes with a pause: prompt %d, one token %d\n", (int) std::count(need_p.begin(), need_p.end(), 1), (int) std::count(need_d.begin(), need_d.end(), 1)); }
-    for (; done < passes && std::chrono::duration<double>(clk::now() - t0).count() < limit; done++) {
+    if (!pic) for (; done < passes && std::chrono::duration<double>(clk::now() - t0).count() < limit; done++) {
         k = 0; S.done = 0; llama_memory_clear(llama_get_memory(ctx), true); S.need = need_p; step(tok.data(), np, -1); S.need = need_d;
         for (int i = 0; i < nd; i++) step(tok.data() + np + i, 1, i);
         if (S.broken) { printf("BROKEN: the graph changed between passes\n"); return 6; }
+    }
+    if (pic) {
+        mtmd_context_params vp = mtmd_context_params_default(); vp.use_gpu = ngl > 0; vp.warmup = false; vp.print_timings = false; if (S.mode != "whole") { vp.cb_eval = cb; }
+        mtmd_context * mc = mtmd_init_from_file(getenv("MMPROJ"), model, vp); if (!mc) return 7;
+        struct Pic { mtmd_input_chunks * ch; const mtmd_input_chunk * c; std::vector<char> need; }; std::vector<Pic> pics;
+        for (auto wh : std::vector<std::pair<int,int>>{{768, 768}, {960, 640}, {448, 672}}) {
+            std::vector<unsigned char> px((size_t) wh.first*wh.second*3); uint32_t r = 7; for (int y = 0; y < wh.second; y++) for (int x = 0; x < wh.first; x++) for (int c = 0; c < 3; c++) { r = r*1664525 + 1013904223; px[((size_t) y*wh.first + x)*3 + c] = (unsigned char) (((x*(c + 1)/3 + y*2/(c + 2)) & 191) + (r >> 26)); }
+            mtmd_bitmap * bm = mtmd_bitmap_init(wh.first, wh.second, px.data()); std::string t = std::string(mtmd_default_marker()) + "x"; mtmd_input_text it = {t.c_str(), t.size(), true, true}; const mtmd_bitmap * one[1] = {bm};
+            Pic p{mtmd_input_chunks_init(), nullptr, {}}; if (mtmd_tokenize(mc, p.ch, &it, one, 1)) return 8;
+            for (size_t i = 0; i < mtmd_input_chunks_size(p.ch); i++) { auto * c = mtmd_input_chunks_get(p.ch, i); if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) { p.c = c; break; } }
+            if (!p.c) return 9; pics.push_back(p); mtmd_bitmap_free(bm);
+        }
+        auto enc = [&](Pic & p) { S.ask = 0; if (S.mode == "whole") nap(); if (mtmd_encode_chunk(mc, p.c)) { fprintf(stderr, "encode failed\n"); exit(10); } };
+        if (S.mode != "whole") { S.learn = true; S.gap = 0; for (auto & p : pics) { enc(p); learn(p.need); } S.learn = false; S.gap = gap; fprintf(stderr, "picture nodes with a pause: %d\n", (int) std::count(pics[0].need.begin(), pics[0].need.end(), 1)); }
+        const auto t1 = clk::now();
+        for (; done < passes && std::chrono::duration<double>(clk::now() - t1).count() < limit; done++) {
+            k = 0; S.done = 0; int j = 0;
+            for (auto & p : pics) { S.need = p.need; enc(p); if (S.mode == "whole") { std::string nm = "picture " + std::to_string(j++); keep(k++, "picture embeddings", nm.c_str(), GGML_TYPE_F32, (const uint8_t *) mtmd_get_output_embd(mc), mtmd_input_chunk_get_n_tokens(p.c)*(size_t) llama_model_n_embd_inp(model)*4); } }
+            if (S.broken) { printf("BROKEN: the graph changed between passes\n"); return 6; }
+        }
+        mtmd_free(mc);
     }
     // most common result per node; only the FIRST wrong node of a pass is counted as a fault, later ones inherit it
     struct C { long rounds = 0, wrong = 0; std::vector<std::string> ex; }; std::map<std::string, C> by; std::vector<int> firstbad(done, -1); std::vector<uint64_t> ref; long refbad = 0;
@@ -111,7 +134,7 @@ int main(int argc, char ** argv) {
     for (int p = 0; p < done; p++) for (size_t i = 0; i < S.nodes.size(); i++) if (S.nodes[i].h[p] != ref[i]) { any++; if (firstbad[p] < 0) { firstbad[p] = (int) i; bad++; } }
     for (size_t i = 0; i < S.nodes.size(); i++) { auto & c = by[S.nodes[i].cls]; c.rounds += done; }
     for (int p = 0; p < done; p++) if (firstbad[p] >= 0) { auto & n = S.nodes[firstbad[p]]; auto & c = by[n.cls]; c.wrong++; if (c.ex.size() < 5) c.ex.push_back("pass " + std::to_string(p) + " node " + std::to_string(firstbad[p]) + " " + n.name + ": " + (n.diff.empty() ? "" : n.diff[0])); }
-    printf("RESULT mode %s gap_us %d passes %d nodes %zu seconds %.0f wrong_passes %d wrong_nodes %ld reference_replaced %ld\n", S.mode.c_str(), gap, done, S.nodes.size(), std::chrono::duration<double>(clk::now() - t0).count(), bad, any, refbad);
+    printf("RESULT mode %s gap_us %d passes %d nodes %zu seconds %.0f wrong_passes %d wrong_nodes %ld reference_replaced %ld\n", argv[3], gap, done, S.nodes.size(), std::chrono::duration<double>(clk::now() - t0).count(), bad, any, refbad);
     for (auto & c : by) { printf("  CLASS %-55s rounds %8ld first_wrong %ld\n", c.first.c_str(), c.second.rounds, c.second.wrong); for (auto & e : c.second.ex) printf("      %s\n", e.c_str()); }
     fflush(stdout); llama_free(ctx); llama_model_free(model); return 0;
 }
