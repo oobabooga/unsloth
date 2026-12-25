@@ -1,0 +1,1253 @@
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index 2ab05ca929..10f35e0ff8 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -1418,9 +1418,7 @@ def renderer_reasoning_flags(target) -> Optional[dict]:
+     dropped = render(_RENDERER_PROBE_HISTORY, enable_thinking = True, preserve_thinking = False)
+     if kept is not None and dropped is not None and kept != dropped:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = (
+-            render(_RENDERER_PROBE_HISTORY, enable_thinking = True) == kept
+-        )
++        flags["preserve_thinking_default"] = True
+     return flags
+ 
+ 
+diff --git a/studio/backend/core/inference/chat_templates.py b/studio/backend/core/inference/chat_templates.py
+index 070efa9e62..865935e507 100644
+--- a/studio/backend/core/inference/chat_templates.py
++++ b/studio/backend/core/inference/chat_templates.py
+@@ -67,6 +67,14 @@ def load_bundled_chat_template(name: str) -> str:
+     return (_ASSETS_DIR / name).read_text(encoding = "utf-8")
+ 
+ 
++def is_bundled_chat_template(template: Optional[str]) -> bool:
++    """Studio's own replacement for a GGUF's template, not a text the user chose."""
++    return any(
++        template == load_bundled_chat_template(name)
++        for name in (_GEMMA4_TEMPLATE_FILE, _GEMMA4_EDGE_TEMPLATE_FILE)
++    )
++
++
+ def resolve_effective_chat_template_override(
+     *,
+     model_identifier: Optional[str],
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index f75f81a96e..5f0f37b4fa 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -43,6 +43,9 @@ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
+     _IMAGE_PART_TYPES,
+     _OMITTED_TOOL_EXCHANGE,
++    WithoutThought,
++    source_of,
++    counted_without_thoughts,
+     _calibrated_total,
+     _counted_overflow,
+     _reply_floor,
+@@ -875,6 +878,133 @@ def fit_keeping_requests(fit: Callable, messages: list[dict], **kwargs):
+     return fitted
+ 
+ 
++def _thought_can_go(message: dict) -> bool:
++    """A thought without an answer or call is one that was cut and has to go on."""
++    return bool(
++        message.get("role") == "assistant"
++        and message.get("reasoning_content")
++        and (message.get("tool_calls") or _text_of(message).strip())
++    )
++
++
++def fit_old_thoughts_first(
++    fit: Callable,
++    messages: list[dict],
++    *,
++    sticky_thoughts: int = 0,
++    **kwargs,
++):
++    """``fit`` drops turns as if the prompt never held the thoughts of earlier questions, so keeping them
++    costs no turn. Those that have no room left leave, the oldest first, and stay out."""
++    count_tokens = kwargs["count_tokens"]
++    window = kwargs["context_length"]
++    target = prompt_budget(window, kwargs.get("max_tokens"))
++    protected = kwargs.get("protected_message_ids")
++    estimate = kwargs.get("estimate_message", estimate_message_tokens)
++    stays = (protected or set()) | (kwargs.get("recalled_message_ids") or set())
++    asked = _followup_index(messages, kwargs.get("checkpoint_source"))
++    bare, thoughts, turns = list(messages), {}, []
++    seen, answered, pending = 0, False, False
++    for index, message in enumerate(messages[: 0 if asked is None else asked + 1]):
++        if message.get("role") == "user" and pending:
++            turns.append(seen)
++            pending = False
++        seen += message.get("role") not in ("system", "developer")
++        answered = answered or message.get("role") == "assistant"
++        if _thought_can_go(message) and id(message) not in stays:
++            bare[index] = WithoutThought(message)
++            thoughts[id(bare[index])] = seen, message
++            pending = True
++    if not answered:
++        return fit(messages, **kwargs)
++    before = None
++    if not (
++        sticky_thoughts
++        or kwargs.get("sticky_dropped")
++        or kwargs.get("force_reset")
++        or _counted_overflow(messages, target, count_tokens, estimate, protected)
++    ):
++        before = count_tokens(messages)
++        if before <= target:
++            return messages, None
++
++    def count_bare(rows: list[dict]) -> int:
++        token = counted_without_thoughts.set(True)
++        try:
++            return count_tokens(rows)
++        finally:
++            counted_without_thoughts.reset(token)
++
++    fitted, truncation = fit(
++        bare,
++        **{
++            **kwargs,
++            "count_tokens": count_bare,
++            # What a message weighs must not change with its thought either.
++            "estimate_message": lambda message: estimate(
++                source_of(message) if isinstance(message, WithoutThought) else message
++            ),
++        },
++    ) or (bare, None)
++    if truncation and not truncation["fits"]:
++        return (messages if fitted is bare else fitted), truncation
++
++    def leaving_out(upto: int) -> list[dict]:
++        return [
++            thoughts[id(message)][1] if thoughts.get(id(message), (0,))[0] > upto else message
++            for message in fitted
++        ]
++
++    best = None
++    if kwargs.get("can_reset") and not (truncation and truncation.get("checkpoint_started", True)):
++        kept = leaving_out(sticky_thoughts)
++        if any(message is not given for message, given in zip(kept, fitted)):
++            size = count_tokens(kept)
++            before = size if before is None else before
++            if size <= target:
++                best = kept, size
++            else:
++                ratio = clamp_compaction_headroom_ratio(kwargs.get("headroom_ratio"))
++                ratio = _COMPACTION_HEADROOM_RATIO if ratio is None else ratio
++                cuts = [turn for turn in turns if turn > sticky_thoughts]
++                low, high = 0, len(cuts)
++                while low < high:
++                    middle = (low + high) // 2
++                    kept = leaving_out(cuts[middle])
++                    size = count_tokens(kept)
++                    if size <= target - int(target * ratio):
++                        best, high = (kept, size), middle
++                    else:
++                        low = middle + 1
++    if best is None:
++        # A thought that has to stay is not in the count above.
++        held = any(
++            message.get("reasoning_content") and not isinstance(bare[index], WithoutThought)
++            for index, message in enumerate(messages[:asked])
++        )
++        if truncation and not held:
++            return fitted, truncation
++        best = fitted, count_tokens(fitted)
++        if best[1] > target + (window - target) // 4:
++            # More than the empty tags some templates write for a missing thought: one that was cut has to stay.
++            shown, truncation = fit(bare, **kwargs) or (bare, None)
++            best = shown, count_tokens(shown)
++    shown, tokens = best
++    if truncation:
++        return shown, {**truncation, "prompt_tokens_after": tokens}
++    if all(message is given for message, given in zip(shown, messages)):
++        return messages, None
++    return shown, {
++        "dropped_messages": 0,
++        "prompt_tokens_before": tokens if before is None else before,
++        "prompt_tokens_after": tokens,
++        "context_length": window,
++        "fits": True,
++        "checkpoint": True,
++        "checkpoint_started": False,
++    }
++
++
+ def fit_checkpoint_context(
+     messages: list[dict],
+     *,
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index 0bd3cf83f6..3551661b05 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -10,6 +10,7 @@ import os
+ import bisect
+ import re
+ from collections.abc import Callable
++from contextvars import ContextVar
+ from typing import Any, Optional
+ 
+ _OMITTED_TOOL_EXCHANGE = "[Earlier tool exchange omitted from the rolling context window.]"
+@@ -270,6 +271,18 @@ class Shortened(dict):
+         return dict, (dict(self),)
+ 
+ 
++class WithoutThought(Shortened):
++    """An answer of an earlier turn whose thought a compaction left out."""
++
++    def __init__(self, message: dict):
++        super().__init__(message)
++        self.pop("reasoning_content", None)
++
++
++# Set while a prompt is counted as if the template did not keep the thoughts of earlier turns.
++counted_without_thoughts: ContextVar[bool] = ContextVar("counted_without_thoughts", default = False)
++
++
+ def source_of(message: dict) -> dict:
+     return message.source if isinstance(message, Shortened) else message
+ 
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 8d60501684..a173c2a991 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -85,6 +85,8 @@ from core.inference.context_window import (
+     compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
++    WithoutThought,
++    counted_without_thoughts,
+     source_of,
+     estimate_message_tokens_with_priced_images,
+     _reply_floor,
+@@ -351,6 +353,13 @@ def _request_uses_checkpoint(requested_policy: Optional[str] = None) -> bool:
+ 
+ def _fit_context(messages, **kwargs):
+     """Requests that may not reset silently keep rolling; UNSLOTH_CONTEXT_POLICY=rolling is the escape."""
++    thoughts_first = kwargs.pop("thoughts_first", False)
++    sticky_thoughts = int(kwargs.pop("sticky_thoughts", None) or 0)
++    if thoughts_first and not kwargs.get("recovering_thought"):
++        from core.inference.checkpoint import fit_old_thoughts_first
++        return fit_old_thoughts_first(
++            _fit_context, messages, sticky_thoughts = sticky_thoughts, **kwargs
++        )
+     can_reset = bool(kwargs.pop("can_reset", False))
+     archive_health = kwargs.pop("archive_health", None)
+     sticky_is_checkpoint = bool(kwargs.pop("sticky_is_checkpoint", True))
+@@ -2282,6 +2291,22 @@ def _boundary_metadata(
+         "boundary_messages": _branch_boundary(fitted, before),
+         "boundary_anchor": _branch_boundary_anchor(fitted, before),
+         "boundary_headroom_ratio": _effective_headroom_ratio(compaction_headroom_ratio),
++        **_thoughts_boundary(fitted, before),
++    }
++
++
++def _thoughts_boundary(fitted: list[dict], branch: Optional[list[dict]]) -> dict:
++    """Up to which message of the branch, not counting system ones, the prompt has no thoughts."""
++    gone = {id(source_of(message)) for message in fitted if isinstance(message, WithoutThought)}
++    messages = _branch_non_system(branch)
++    count = max((at for at, message in enumerate(messages, 1) if id(message) in gone), default = 0)
++    while 0 < count < len(messages) and messages[count].get("role") != "user":
++        count += 1
++    if not 0 < count < len(messages):
++        return {"boundary_thoughts": 0}
++    return {
++        "boundary_thoughts": count,
++        "boundary_thoughts_anchor": _anchor_text(messages[count]),
+     }
+ 
+ 
+@@ -2681,6 +2706,7 @@ def _sticky_compaction_details(
+         origins = []
+         manual = []
+         exchanges = []
++        thoughts = []
+         branch_wire = _archive_as_wire(branch_messages)
+         for state in states:
+             truncation = state.truncation
+@@ -2740,16 +2766,25 @@ def _sticky_compaction_details(
+                         return 0, False, False
+                 except (TypeError, ValueError):
+                     return 0, False, False
++
+             # A count only holds for the transcript it was counted on, so re-derive it from the
+             # anchor's position on this branch, only ever downward; deleting an evicted turn
+             # shortens the front, so replay evicts live messages, and a moved-back anchor (repeated
+             # text, edited turn) must not deepen the cut.
+-            anchor = truncation.get("boundary_anchor")
+-            if isinstance(anchor, str) and anchor:
+-                for index, branch_message in enumerate(_branch_non_system(branch_wire)):
+-                    if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
+-                        recorded = min(recorded, index)
+-                        break
++            def rebased(count: int, anchor) -> int:
++                if isinstance(anchor, str) and anchor:
++                    for index, branch_message in enumerate(_branch_non_system(branch_wire)):
++                        if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
++                            return min(count, index)
++                return count
++
++            recorded = rebased(recorded, truncation.get("boundary_anchor"))
++            count = truncation.get("boundary_thoughts")
++            thoughts.append(
++                rebased(count, truncation.get("boundary_thoughts_anchor"))
++                if type(count) is int and count > 0
++                else 0
++            )
+             boundaries.append(recorded)
+             origins.append(recorded_checkpoint)
+             manual.append(recorded_checkpoint and truncation.get("manual") is True)
+@@ -2759,6 +2794,8 @@ def _sticky_compaction_details(
+             return 0, False, False
+         if recap is not None and all(origins):
+             recap["sticky_exchanges"] = min(exchanges)
++            if min(thoughts):
++                recap["sticky_thoughts"] = min(thoughts)
+         return min(boundaries), all(origins), all(manual)
+     except Exception:
+         return 0, False, False
+@@ -2879,6 +2916,9 @@ def _archive_and_recall(
+             for message in evicted_messages(before, fitted)
+             if not goes_on_from_notes(message)
+         ]
++        if not gone and not force_recall:
++            # Only thoughts went: every message can still be read.
++            return result
+         if background:
+             # llama.cpp only: its streams gate the idle-gap worker (`inference_running`).
+             conversation_archive.note_branch(thread_id, before, cancel_check)
+@@ -3650,10 +3690,11 @@ def _template_replays_past_thought(
+     return marker in rendered
+ 
+ 
+-def _template_preserve_thinking_default(template: str) -> bool:
+-    """Whether ``template`` keeps earlier thoughts unless preserve_thinking is off."""
++def _template_preserve_thinking_default(template: str, own: bool = False) -> bool:
++    """Whether preserve_thinking brings back earlier thoughts that ``template`` else drops; with
++    ``own``, whether it does so without being asked."""
+     return any(
+-        _template_replays_past_thought(template, None, tool_turn)
++        _template_replays_past_thought(template, None if own else True, tool_turn)
+         and not _template_replays_past_thought(template, False, tool_turn)
+         for tool_turn in (False, True)
+     )
+@@ -4874,7 +4915,7 @@ def detect_reasoning_flags(
+             flags["reasoning_always_on"] = True
+             _log(f"{prefix}model always reasons (<think> tags in template)")
+ 
+-    # An independent kwarg that keeps prior thoughts; its default is the template's own.
++    # On wherever it works: a model that cannot see its earlier thoughts works them out again.
+     if "preserve_thinking" in tpl:
+         flags["supports_preserve_thinking"] = True
+         flags["preserve_thinking_default"] = isinstance(
+@@ -57338,22 +57379,33 @@ class LlamaCppBackend:
+                         "enable_thinking",
+                         not reasoning_effort_is_off(reasoning_kw.get("reasoning_effort")),
+                     )
+-                # An explicit --[no-]reasoning-preserve beats the template's default: llama.cpp
+-                # applies this kwarg after that flag, so it would otherwise undo it (#15115).
++                # A user's own template takes the default its text renders, and an explicit
++                # --[no-]reasoning-preserve beats both: llama.cpp applies this kwarg
++                # after that flag, so it would otherwise undo it (#15115).
+                 if self._supports_preserve_thinking:
++                    from core.inference.chat_templates import is_bundled_chat_template
++
+                     # Studio's own --chat-template-file beats the env, the extras beat both.
+                     _user_template = _user_chat_template(
+                         extra_args, {} if _effective_template else env
+                     )
++                    if _user_template is None and not is_bundled_chat_template(
++                        chat_template_override
++                    ):
++                        _user_template = chat_template_override
+                     if _user_template is not None:
+                         self._preserve_thinking_default = _template_preserve_thinking_default(
+-                            _user_template
++                            _user_template, own = True
+                         )
+                     _preserve = _reasoning_preserve_from_args_or_env(extra_args, env)
+                     if _preserve is not None:
+                         self._preserve_thinking_default = _preserve
+-                    # An always-on model is never told "off": left alone, llama.cpp keeps its thoughts.
+-                    if reasoning_kw is not None or self._preserve_thinking_default:
++                    # An always-on model is told "off" only by the user: left alone, llama.cpp keeps its thoughts.
++                    if (
++                        reasoning_kw is not None
++                        or self._preserve_thinking_default
++                        or _user_template is not None
++                    ):
+                         reasoning_kw = {
+                             **(reasoning_kw or {}),
+                             "preserve_thinking": self._preserve_thinking_default,
+@@ -68803,6 +68855,7 @@ class LlamaCppBackend:
+                 )
+                 openai_messages, truncation = _fit_with_instruction_pins(
+                     openai_messages,
++                    thoughts_first = True,
+                     continue_final_message = continue_final_message,
+                     on_compacting = _compaction_reporter(perf_callback),
+                     context_length = self._effective_context_length,
+@@ -69986,6 +70039,7 @@ class LlamaCppBackend:
+             # By id: the final pass fits copies.
+             copy = next((m for m in messages if call_id and m.get("tool_call_id") == call_id), None)
+             trims_reply = copy is not None and fit.pop("trims_reply", False)
++            fit["thoughts_first"] = True
+             fitted, truncation = _fit_with_instruction_pins(messages, **fit)
+             kept = any(m.get("tool_call_id") == call_id for m in fitted)
+             if copy is None or (kept and (not truncation or truncation.get("fits"))):
+@@ -75337,6 +75391,8 @@ class LlamaCppBackend:
+     ) -> int:
+         """Strict callers raise: the text-only fallback is an approximation, not a count; others get 0.
+         ``on_prompt`` receives the rendered prompt the count priced."""
++        if counted_without_thoughts.get() and getattr(self, "_supports_preserve_thinking", False):
++            chat_template_kwargs = {**(chat_template_kwargs or {}), "preserve_thinking": False}
+         if not self.is_loaded:
+             if strict:
+                 raise RuntimeError("llama-server is not loaded")
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index 150b084c24..5d73267d55 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -3208,6 +3208,10 @@ class InferenceOrchestrator:
+     ) -> tuple[int, Optional[str]]:
+         """Reads through an addressed mailbox: in compare mode a dispatcher owns the response queue
+         instead."""
++        from core.inference.context_window import counted_without_thoughts
++
++        if preserve_thinking and counted_without_thoughts.get():
++            preserve_thinking = False
+         managed = getattr(self, "_managed_engine", None)
+         if managed is not None:
+             if tools:
+@@ -3510,6 +3514,8 @@ class InferenceOrchestrator:
+                 recalled_message_ids = recalled_message_ids,
+                 turn_record = turn_record,
+                 estimate_message = estimate_message_tokens,
++                # The estimate counts thoughts the engine may not render.
++                thoughts_first = not estimated,
+                 **_compaction_fit_kwargs(
+                     context_policy, compaction_headroom_ratio, compaction_percent
+                 ),
+diff --git a/studio/backend/core/inference/prefix_boundary.py b/studio/backend/core/inference/prefix_boundary.py
+index 9209501f67..ef3399e2d7 100644
+--- a/studio/backend/core/inference/prefix_boundary.py
++++ b/studio/backend/core/inference/prefix_boundary.py
+@@ -12,6 +12,8 @@ import time
+ from collections import OrderedDict
+ from typing import Optional
+ 
++from core.inference.context_window import WithoutThought
++
+ _MAX_ENTRIES = 256
+ _IDLE_EXPIRY_S = 6 * 3600
+ # Turns that identify a conversation: they never change as it grows.
+@@ -22,6 +24,13 @@ _entries: "OrderedDict[str, tuple[int, int, str, float]]" = OrderedDict()
+ 
+ 
+ def _digest(*parts) -> str:
++    # A thought left out later must not make it another conversation.
++    parts = [
++        [message.source if isinstance(message, WithoutThought) else message for message in part]
++        if isinstance(part, list)
++        else part
++        for part in parts
++    ]
+     payload = json.dumps(parts, sort_keys = True, default = str, ensure_ascii = False)
+     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+ 
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index d6e2176aa8..743120ae88 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -4940,6 +4940,12 @@ def _sf_rendered_features(
+     ):
+         return _detect_safetensors_features(backend, shipped, **kwargs), shipped
+     features = _detect_safetensors_features(backend, override, **kwargs)
++    # As for a GGUF, a user's own template takes the default its text renders.
++    if features.get("preserve_thinking_default"):
++        from core.inference.llama_cpp import _template_preserve_thinking_default
++        features["preserve_thinking_default"] = _template_preserve_thinking_default(
++            override, own = True
++        )
+     if features.get("supports_tools") or model_info.get("is_vision"):
+         return features, override
+     fallback = _detect_safetensors_features(backend, shipped, **kwargs)
+@@ -5770,11 +5776,9 @@ def _anthropic_reasoning_args(payload) -> dict:
+     return args
+ 
+ 
+-def _anthropic_preserve_thinking(llama_backend, payload) -> bool:
+-    """None means unset: keep the launch preserve mode; coercing to False would strip replayed reasoning."""
+-    if payload.preserve_thinking is not None:
+-        return bool(payload.preserve_thinking)
+-    return bool(getattr(llama_backend, "preserve_thinking_default", False))
++def _anthropic_preserve_thinking(payload) -> bool:
++    """Unset leaves it to the template, as for a chat caller: some keep every thought without a switch."""
++    return payload.preserve_thinking is not False
+ 
+ 
+ def _resolved_kwargs_think(llama_backend, resolved) -> bool:
+@@ -52235,7 +52239,7 @@ def _count_chat_context_tokens(
+             can_reset = can_reset,
+             compaction_headroom_ratio = ratio,
+         )
+-        if sticky > 0:
++        if sticky > 0 or recap.get("sticky_thoughts"):
+             fitted, truncation = _fit_with_instruction_pins(
+                 messages,
+                 context_length = context_length,
+@@ -52245,6 +52249,7 @@ def _count_chat_context_tokens(
+                 sticky_is_checkpoint = checkpoint,
+                 sticky_manual = manual,
+                 **recap,
++                thoughts_first = True,
+                 thread_id = thread_id,
+                 reserve_tokens = _conversation_recall_reserve(thread_id),
+                 can_reset = can_reset,
+@@ -53413,7 +53418,7 @@ async def anthropic_count_tokens(
+     openai_messages = anthropic_messages_to_openai(
+         [m.model_dump() for m in payload.messages],
+         payload.system,
+-        preserve_thinking = _anthropic_preserve_thinking(llama_backend, payload),
++        preserve_thinking = _anthropic_preserve_thinking(payload),
+         tool_result_images = llama_backend.is_vision,
+         tools = payload.tools,
+     )
+@@ -54298,7 +54303,7 @@ async def anthropic_messages(
+     openai_messages = anthropic_messages_to_openai(
+         [m.model_dump() for m in payload.messages],
+         payload.system,
+-        preserve_thinking = _anthropic_preserve_thinking(llama_backend, payload),
++        preserve_thinking = _anthropic_preserve_thinking(payload),
+         tool_result_images = llama_backend.is_vision,
+         tools = payload.tools,
+     )
+diff --git a/studio/backend/tests/test_anthropic_messages.py b/studio/backend/tests/test_anthropic_messages.py
+index 81f07cd2a5..7f69a1e19b 100644
+--- a/studio/backend/tests/test_anthropic_messages.py
++++ b/studio/backend/tests/test_anthropic_messages.py
+@@ -6418,7 +6418,7 @@ class TestALiteralTagAfterBlankSpaceIsNotDuplicated:
+ 
+ 
+ class TestPreserveThinkingHonoursTheBackendDefault:
+-    """An omitted preserve_thinking must keep the loaded template's default, not coerce to False."""
++    """An omitted preserve_thinking leaves the thought in, so the template and launch value decide."""
+ 
+     TRACE = "The user prefers metric units."
+ 
+@@ -6440,60 +6440,18 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+         base.update(fields)
+         return AnthropicMessagesRequest(**base)
+ 
+-    @staticmethod
+-    def _backend(default):
+-        from types import SimpleNamespace
+-        return SimpleNamespace(
+-            supports_preserve_thinking = True,
+-            preserve_thinking_default = default,
+-        )
+-
+-    @pytest.mark.parametrize(
+-        "default, override, expected",
+-        [
+-            # Omitted on a preserve-by-default model must keep the block.
+-            (True, None, True),
+-            (False, None, False),
+-            (True, True, True),
+-            (True, False, False),
+-            (False, True, True),
+-            (False, False, False),
+-        ],
+-    )
+-    def test_resolver_is_three_valued(self, default, override, expected):
++    @pytest.mark.parametrize("override, kept", [(None, True), (True, True), (False, False)])
++    def test_only_an_explicit_off_takes_the_thought_out(self, override, kept):
+         from routes.inference import _anthropic_preserve_thinking
+-        resolved = _anthropic_preserve_thinking(
+-            self._backend(default), self._payload(preserve_thinking = override)
+-        )
+-        assert resolved is expected
+-
+-    def test_none_and_explicit_false_are_distinguishable(self):
+-        """bool() made None and False identical; on a default-true backend they must differ."""
+-        from routes.inference import _anthropic_preserve_thinking
+-
+-        backend = self._backend(True)
+-        assert _anthropic_preserve_thinking(backend, self._payload()) is True
+-        assert (
+-            _anthropic_preserve_thinking(backend, self._payload(preserve_thinking = False)) is False
+-        )
+-
+-    def test_a_backend_without_the_attribute_stays_off(self):
+-        """Test doubles and non-reasoning backends lack the property."""
+-        from types import SimpleNamespace
+-
+-        from routes.inference import _anthropic_preserve_thinking
+-
+-        assert _anthropic_preserve_thinking(SimpleNamespace(), self._payload()) is False
++        assert _anthropic_preserve_thinking(self._payload(preserve_thinking = override)) is kept
+ 
+-    @pytest.mark.parametrize("default", [True, False])
+     @pytest.mark.parametrize("override", [None, True, False])
+-    def test_conversion_and_counting_cannot_drift(self, default, override):
++    def test_conversion_and_counting_cannot_drift(self, override):
+         """Both routes share one helper, so the counted prompt is the one generation renders."""
+         from routes.inference import _anthropic_preserve_thinking
+ 
+         payload = self._payload(preserve_thinking = override)
+-        backend = self._backend(default)
+-        resolved = _anthropic_preserve_thinking(backend, payload)
++        resolved = _anthropic_preserve_thinking(payload)
+ 
+         converted = anthropic_messages_to_openai(
+             [m.model_dump() for m in payload.messages],
+@@ -6503,12 +6461,12 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+         counted = anthropic_messages_to_openai(
+             [m.model_dump() for m in payload.messages],
+             payload.system,
+-            preserve_thinking = _anthropic_preserve_thinking(backend, payload),
++            preserve_thinking = _anthropic_preserve_thinking(payload),
+         )
+         assert converted == counted
+ 
+         assistant = next(m for m in converted if m["role"] == "assistant")
+-        expected_kept = override if override is not None else default
++        expected_kept = override is not False
+         assert ("reasoning_content" in assistant) is expected_kept
+         if expected_kept:
+             assert assistant["reasoning_content"] == self.TRACE
+@@ -6516,7 +6474,7 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+ 
+     @pytest.mark.parametrize(
+         "default, override, expect_block",
+-        [(True, None, True), (False, None, False), (True, False, False), (False, True, True)],
++        [(True, None, True), (False, None, True), (True, False, False), (False, True, True)],
+     )
+     def test_the_route_hands_the_block_to_the_generator(
+         self, monkeypatch, default, override, expect_block
+diff --git a/studio/backend/tests/test_kept_thoughts_routes.py b/studio/backend/tests/test_kept_thoughts_routes.py
+new file mode 100644
+index 0000000000..eb0583c6ea
+--- /dev/null
++++ b/studio/backend/tests/test_kept_thoughts_routes.py
+@@ -0,0 +1,128 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A request without preserve_thinking still has the earlier thought in its prompt, on every route."""
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from core.inference.chat_template_helpers import render_template_probe
++from core.inference.llama_cpp import detect_reasoning_flags
++from routes import inference as inf
++from studio.backend.tests.test_anthropic_messages import _mock_backend
++
++THOUGHT = "the fault is in line 41"
++_TURNS = (
++    "{% for m in messages %}{% if m.reasoning_content and KEEP %}<think>{{ m.reasoning_content }}"
++    "</think>{% endif %}{{ m.content }}{% endfor %}"
++)
++_SWITCH = _TURNS.replace("KEEP", "preserve_thinking | default(false)")
++# "always keeps" as NemoChonk's, Kimi-K3's or MiniMax-M3's: there is no switch.
++TEMPLATES = {
++    "switch": _SWITCH + "{% if enable_thinking %}<think>{% endif %}",
++    "always thinks": _SWITCH + "<think>",
++    "always keeps": _TURNS.replace("KEEP", "true") + "{% if enable_thinking %}<think>{% endif %}",
++}
++_USER = [{"role": "user", "content": "q1"}, {"role": "user", "content": "q2"}]
++REQUESTS = {
++    "/v1/chat/completions": {
++        "messages": [
++            _USER[0],
++            {"role": "assistant", "content": "a1", "reasoning_content": THOUGHT},
++            _USER[1],
++        ]
++    },
++    "/v1/messages": {
++        "max_tokens": 16,
++        "messages": [
++            _USER[0],
++            {
++                "role": "assistant",
++                "content": [
++                    {"type": "thinking", "thinking": THOUGHT, "signature": "s"},
++                    {"type": "text", "text": "a1"},
++                ],
++            },
++            _USER[1],
++        ],
++    },
++    "/v1/responses": {
++        "input": [
++            _USER[0],
++            {
++                "type": "reasoning",
++                "id": "rs_1",
++                "summary": [],
++                "content": [{"type": "reasoning_text", "text": THOUGHT}],
++            },
++            {"role": "assistant", "content": "a1"},
++            _USER[1],
++        ]
++    },
++}
++
++
++def _prompt(
++    monkeypatch,
++    route,
++    request,
++    template = TEMPLATES["always keeps"],
++):
++    flags = detect_reasoning_flags(template, "org/model")
++    seen = {}
++
++    def generate(messages = None, **kwargs):
++        seen.update(messages = messages, preserve = kwargs.get("preserve_thinking"))
++        yield "done"
++
++    async def switch(*args, **kwargs):
++        return None
++
++    _mock_backend(
++        monkeypatch,
++        generate_chat_completion = generate,
++        preserve_thinking_default = flags["preserve_thinking_default"],
++        **{k: flags[k] for k in ("supports_reasoning", "reasoning_always_on")},
++    )
++    monkeypatch.setattr(inf, "_maybe_auto_switch_model", switch)
++    app = FastAPI()
++    app.include_router(inf.router, prefix = "/v1")
++    app.dependency_overrides[inf.get_current_subject] = lambda: "test"
++    with TestClient(app) as client:
++        response = client.post(route, json = {"model": "m", **request})
++    assert response.status_code == 200, response.text
++
++    # As llama-server renders it: the launch value unless the request says otherwise.
++    preserve = seen["preserve"]
++    return render_template_probe(
++        template,
++        messages = seen["messages"],
++        enable_thinking = True,
++        preserve_thinking = flags["preserve_thinking_default"] if preserve is None else preserve,
++    )
++
++
++@pytest.mark.parametrize("kind", list(TEMPLATES))
++@pytest.mark.parametrize("route", list(REQUESTS))
++@pytest.mark.parametrize("sent", [None, False])
++def test_an_earlier_thought_reaches_the_prompt(monkeypatch, route, kind, sent):
++    field = {} if sent is None else {"preserve_thinking": sent}
++    if route == "/v1/responses":
++        field = {"chat_template_kwargs": field}
++    prompt = _prompt(monkeypatch, route, {**REQUESTS[route], **field}, TEMPLATES[kind])
++    kept = sent is None or (kind == "always keeps" and route != "/v1/messages")
++    assert (THOUGHT in prompt) is kept
++
++
++@pytest.mark.parametrize("signature", [{"signature": "from another server"}, {"signature": ""}, {}])
++@pytest.mark.parametrize("cut", [False, True])
++def test_messages_take_any_signature_and_a_reply_cut_in_its_thought(monkeypatch, signature, cut):
++    answer = [
++        {"type": "redacted_thinking", "data": "opaque"},
++        {"type": "thinking", "thinking": THOUGHT, **signature},
++        *([] if cut else [{"type": "text", "text": "a1"}]),
++    ]
++    messages = [_USER[0], {"role": "assistant", "content": answer}, _USER[1]]
++    prompt = _prompt(monkeypatch, "/v1/messages", {"max_tokens": 16, "messages": messages})
++    assert THOUGHT in prompt and "opaque" not in prompt
+diff --git a/studio/backend/tests/test_launch_reasoning_flag.py b/studio/backend/tests/test_launch_reasoning_flag.py
+index 2dcbf7972d..15c06b8f95 100644
+--- a/studio/backend/tests/test_launch_reasoning_flag.py
++++ b/studio/backend/tests/test_launch_reasoning_flag.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import subprocess
+ import sys
+ import threading
+@@ -246,6 +247,9 @@ def _launched(
+     platform, is_wsl = OSES[os_label]
+     monkeypatch.setattr(llama_cpp.sys, "platform", platform, raising = False)
+     monkeypatch.setattr(llama_cpp, "_is_wsl", lambda: is_wsl, raising = False)
++    if not hasattr(os, "uname"):  # A Windows host acting as another system.
++        machine = types.SimpleNamespace(machine = "x86_64")
++        monkeypatch.setattr(os, "uname", lambda: machine, raising = False)
+     monkeypatch.setitem(
+         sys.modules,
+         "torch",
+@@ -515,18 +519,22 @@ class TestThePreserveThinkingLaunchDefault:
+ 
+     def _preserve(self, tmp_path, monkeypatch, **kwargs):
+         kwargs.setdefault("model_identifier", QWEN38)
+-        backend, cmd = _launched(
+-            tmp_path, monkeypatch, os_label = "linux", vendor = "nvidia", modern = True, **kwargs
+-        )
++        kwargs.setdefault("os_label", "linux")
++        backend, cmd = _launched(tmp_path, monkeypatch, vendor = "nvidia", modern = True, **kwargs)
+         kwargs_json = json.loads(_reasoning_slice(cmd)[3])
+         assert kwargs_json["preserve_thinking"] is backend.preserve_thinking_default
+         return backend.preserve_thinking_default
+ 
++    @pytest.mark.parametrize("os_label", list(OSES))
+     @pytest.mark.parametrize("model_identifier", [QWEN38, "test"])
+     def test_a_models_own_template_decides_whatever_its_name(
+-        self, tmp_path, monkeypatch, model_identifier
++        self, tmp_path, monkeypatch, model_identifier, os_label
+     ):
+-        for template, kept in ((KEEPS_TEMPLATE, True), (DROPS_TEMPLATE, False)):
++        for template, kept in (
++            (KEEPS_TEMPLATE, True),
++            (DROPS_TEMPLATE, True),
++            (THINKING_TEMPLATE, False),
++        ):
+             assert (
+                 self._preserve(
+                     tmp_path,
+@@ -534,10 +542,21 @@ class TestThePreserveThinkingLaunchDefault:
+                     template = None,
+                     gguf_template = template,
+                     model_identifier = model_identifier,
++                    os_label = os_label,
+                 )
+                 is kept
+             )
+ 
++    @pytest.mark.parametrize("name", ["gemma-4.jinja", "gemma-4-edge.jinja"])
++    def test_studios_own_gemma_template_is_not_a_users_choice(self, tmp_path, monkeypatch, name):
++        from core.inference.chat_templates import load_bundled_chat_template
++        assert self._preserve(
++            tmp_path,
++            monkeypatch,
++            template = load_bundled_chat_template(name),
++            model_identifier = "unsloth/gemma-4-E2B-it-GGUF",
++        )
++
+     def test_a_template_that_always_thinks_is_launched_with_it_too(self, tmp_path, monkeypatch):
+         backend, cmd = _launched(
+             tmp_path,
+@@ -565,11 +584,24 @@ class TestThePreserveThinkingLaunchDefault:
+             vendor = "nvidia",
+             modern = True,
+             template = None,
+-            gguf_template = "<think></think>" + DROPS_TEMPLATE.replace("enable_thinking", "false"),
++            gguf_template = "<think></think>" + THINKING_TEMPLATE.replace("enable_thinking", "false"),
+         )
+         assert backend.reasoning_always_on and not backend.preserve_thinking_default
+         assert _reasoning_slice(cmd) == []
+ 
++    def test_a_users_own_template_decides_for_a_model_that_always_thinks(
++        self, tmp_path, monkeypatch
++    ):
++        _, cmd = _launched(
++            tmp_path,
++            monkeypatch,
++            os_label = "linux",
++            vendor = "nvidia",
++            modern = True,
++            template = "<think></think>" + DROPS_TEMPLATE.replace("enable_thinking", "false"),
++        )
++        assert json.loads(_reasoning_slice(cmd)[1]) == {"preserve_thinking": False}
++
+     def test_an_override_defaulting_off_turns_the_qwen38_default_off(self, tmp_path, monkeypatch):
+         assert not self._preserve(tmp_path, monkeypatch, template = DROPS_TEMPLATE)
+ 
+diff --git a/studio/backend/tests/test_old_thoughts_first.py b/studio/backend/tests/test_old_thoughts_first.py
+new file mode 100644
+index 0000000000..b45bfecd7b
+--- /dev/null
++++ b/studio/backend/tests/test_old_thoughts_first.py
+@@ -0,0 +1,293 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A compaction leaves out the thoughts of earlier turns before it drops the turns themselves."""
++
++import json
++
++import pytest
++
++from core.inference import llama_cpp, prefix_boundary
++from core.inference.context_window import counted_without_thoughts, evicted_messages
++
++SYSTEM = {"role": "system", "content": "Be brief."}
++
++
++def _turn(
++    n,
++    thought = 400,
++    answer = 40,
++):
++    return [
++        {"role": "user", "content": f"question {n} " + "q" * 40},
++        {
++            "role": "assistant",
++            "content": f"answer {n} " + "a" * answer,
++            "reasoning_content": f"thought {n} " + "t" * thought,
++        },
++    ]
++
++
++def _chat(turns, **sizes):
++    rows = [SYSTEM]
++    for n in range(turns):
++        rows += _turn(n, **sizes)
++    return [*rows, {"role": "user", "content": f"question {turns}"}]
++
++
++def _render(messages):
++    """A template that keeps every thought."""
++    return "".join(
++        f"<{m['role']}>{m.get('reasoning_content') or ''}|{m.get('content') or ''}"
++        + (json.dumps(m["tool_calls"]) if m.get("tool_calls") else "")
++        for m in messages
++    )
++
++
++def _render_without(messages):
++    return _render([{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages])
++
++
++def _fit(
++    messages,
++    window,
++    render = _render,
++    **kwargs,
++):
++    kwargs.setdefault("thoughts_first", True)
++    return llama_cpp._fit_context(
++        messages,
++        archive_health = {"degraded": False},
++        context_length = window,
++        max_tokens = None,
++        count_tokens = lambda rows: len(render(rows)),
++        **{"can_reset": True, **kwargs},
++    )
++
++
++def _thoughts(messages):
++    return [m["reasoning_content"].split()[1] for m in messages if m.get("reasoning_content")]
++
++
++def _window(messages, over = 0.95):
++    return int(len(_render(messages)) * over / 0.75)
++
++
++def test_the_oldest_thoughts_go_first_and_no_message_goes():
++    chat = _chat(6)
++    before = json.dumps(chat)
++    fitted, truncation = _fit(chat, _window(chat))
++    kept = _thoughts(fitted)
++    assert kept and kept == [str(n) for n in range(6)][-len(kept) :]
++    assert [m["content"] for m in fitted] == [m["content"] for m in chat]
++    assert truncation["fits"] and truncation["dropped_messages"] == 0
++    assert truncation["checkpoint_started"] is False
++    assert len(_render(fitted)) <= truncation["context_length"] * 0.75 * 0.75 + 1
++    assert evicted_messages(chat, fitted) == []
++    assert json.dumps(chat) == before
++
++
++def test_a_reset_chooses_as_if_the_thoughts_of_earlier_turns_were_gone():
++    chat = _chat(6, thought = 200, answer = 400)
++    window = _window(chat, 0.55)
++    fitted, truncation = _fit(chat, window)
++    bare = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in chat]
++    assert truncation["dropped_messages"] > 0 and truncation["kept_turns"] == 1
++    assert _thoughts(fitted) == []
++    assert _render(fitted) == _render(_fit(bare, window)[0])
++    assert _render(_fit(chat, window, **_saved(fitted, chat, truncation))[0]) == _render(fitted)
++
++
++def _render_switch(messages, keeps = True):
++    """Qwen3.6: the switch keeps earlier thoughts and writes empty tags where there is none."""
++    keeps = keeps and not counted_without_thoughts.get()
++    asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
++    return "".join(
++        f"<{m['role']}>"
++        + (
++            f"(({m.get('reasoning_content') or ''}))"
++            if m["role"] == "assistant" and (keeps or i > asked)
++            else ""
++        )
++        + (m.get("content") or "")
++        + (json.dumps(m["tool_calls"]) if m.get("tool_calls") else "")
++        for i, m in enumerate(messages)
++    )
++
++
++@pytest.mark.parametrize("can_reset", [True, False])
++@pytest.mark.parametrize("window", range(1500, 9000, 500))
++def test_keeping_thoughts_never_costs_a_message(window, can_reset):
++    def run(keeps):
++        """Every request of a chat with tool runs, as the messages it holds."""
++        prefix_boundary.clear()
++        chat, state, sent = [SYSTEM], {}, []
++        for n in range(24):
++            question, answer = _turn(n, thought = 150 + 90 * (n % 4), answer = 60 * (n % 5))
++            chat = [*chat, question]
++            rows, first, saved = chat, state, {}
++            for step in range(1 + 2 * (n % 3)):
++                if step:
++                    call = {
++                        "id": f"{n}-{step}",
++                        "type": "function",
++                        "function": {"name": "terminal", "arguments": "{}"},
++                    }
++                    run = [
++                        {**answer, "content": "", "tool_calls": [call]},
++                        {"role": "tool", "tool_call_id": call["id"], "content": f"r{step} " * 40},
++                    ]
++                    rows, chat = [*rows, *run], [*chat, *run]
++                rows, truncation = _fit(
++                    rows,
++                    window,
++                    lambda shown: _render_switch(shown, keeps),
++                    thoughts_first = keeps,
++                    can_reset = can_reset,
++                    **first,
++                )
++                first = {}
++                sent.append([(m["role"], m.get("content")) for m in rows])
++                saved.update(truncation or {})
++                if truncation:
++                    asked = next(i for i, m in enumerate(chat) if m is question)
++                    saved.update(llama_cpp._boundary_metadata(rows, chat[: asked + 1]))
++            state = _sticky(saved) if saved and can_reset else {}
++            chat = [*chat, answer]
++        return sent
++
++    assert run(True) == run(False)
++
++
++def test_a_template_that_keeps_only_the_thoughts_of_calls():
++    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
++
++    def render(messages):
++        return _render(
++            [m if m.get("tool_calls") else {**m, "reasoning_content": ""} for m in messages]
++        )
++
++    chat = _chat(6)
++    chat[2:2] = [
++        {**chat[2], "content": "", "tool_calls": [call]},
++        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
++    ]
++    window = int(len(render(chat)) * 0.95 / 0.75)
++    fitted, truncation = _fit(chat, window, render)
++    assert truncation["dropped_messages"] == 0
++    assert len(render(fitted)) < len(render(chat))
++
++
++@pytest.mark.parametrize("over", [0.5, 0.95, 1.2])
++def test_a_template_without_earlier_thoughts_and_a_chat_that_fits_change_nothing(over):
++    chat = _chat(6)
++    window = int(len(_render_without(chat)) * over / 0.75)
++    new = _fit(chat, window, _render_without)
++    old = _fit(chat, window, _render_without, thoughts_first = False)
++    assert new[1] == old[1] and _render_without(new[0]) == _render_without(old[0])
++    if over > 1:
++        assert new == (chat, None) and new[0] is chat
++
++
++def _saved(fitted, chat, truncation):
++    """What the page stores with the reply, as the next request reads it."""
++    return _sticky({**truncation, **llama_cpp._boundary_metadata(fitted, chat)})
++
++
++def _sticky(saved):
++    return dict(
++        sticky_dropped = saved["boundary_messages"],
++        sticky_exchanges = saved.get("boundary_exchanges"),
++        sticky_thoughts = saved["boundary_thoughts"],
++    )
++
++
++def test_between_two_compactions_the_prompt_only_grows_at_its_end():
++    chat = _chat(5)
++    window = _window(chat)
++    state, last, starts = {}, None, 0
++    for n in range(5, 40):
++        fitted, truncation = _fit(chat, window, **state)
++        prompt = _render(fitted)
++        assert len(prompt) <= window * 0.75
++        if last is not None and not prompt.startswith(last):
++            starts += 1
++            # Room again, or no earlier thought left to leave out.
++            assert len(prompt) <= window * 0.75 * 0.75 + 1 or not _thoughts(fitted)
++        if truncation:
++            state = _saved(fitted, chat, truncation)
++        else:
++            state = {}
++        last = prompt
++        chat = [*chat, *_turn(n)[1:], {"role": "user", "content": f"question {n + 1} " + "q" * 40}]
++    assert 0 < starts < 18
++
++
++def test_a_running_tool_turn_and_a_cut_thought_keep_theirs():
++    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
++    run = [
++        {
++            "role": "assistant",
++            "content": "",
++            "reasoning_content": "thought run " + "r" * 300,
++            "tool_calls": [call],
++        },
++        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
++        {"role": "user", "content": "a notice of Studio's own"},
++    ]
++    chat = _chat(5)
++    cut = {"role": "assistant", "content": "", "reasoning_content": "thought cut " + "c" * 100}
++    chat[2:2] = [cut, {"role": "user", "content": "go on"}]
++    source = list(chat)
++    chat += run
++    fitted, truncation = _fit(chat, _window(chat), checkpoint_source = source)
++    kept = _thoughts(fitted)
++    assert truncation["dropped_messages"] == 0
++    assert "cut" in kept and "run" in kept and "0" not in kept
++
++
++def test_the_saved_cut_is_read_back(monkeypatch):
++    from storage import studio_db
++
++    chat = _chat(6)
++    fitted, truncation = _fit(chat, _window(chat))
++    saved = {**truncation, **llama_cpp._boundary_metadata(fitted, chat)}
++    assert saved["boundary_messages"] == 0
++    assert saved["boundary_thoughts"] == 2 * (6 - len(_thoughts(fitted)))
++    rows = [
++        {"id": str(i), "role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
++        for i, m in enumerate(chat[1:])
++    ]
++    rows[-2]["metadata"] = {"contextTruncation": saved}
++    monkeypatch.setattr(studio_db, "chat_thread_has_context_truncation", lambda _: True)
++    monkeypatch.setattr(studio_db, "list_chat_messages", lambda _: rows)
++
++    def read(branch):
++        recap = {}
++        state = llama_cpp._sticky_compaction_details("t", branch, recap = recap)
++        return state[0], recap["sticky_thoughts"]
++
++    assert read(chat) == (0, saved["boundary_thoughts"])
++    # A deleted early turn moves the cut with it, never past it.
++    assert read([chat[0], *chat[3:]]) == (0, saved["boundary_thoughts"] - 2)
++
++
++@pytest.mark.parametrize("supports", [True, False])
++def test_the_count_can_leave_the_switch_off(monkeypatch, supports):
++    sent = []
++    backend = llama_cpp.LlamaCppBackend.__new__(llama_cpp.LlamaCppBackend)
++    backend._supports_preserve_thinking = supports
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "is_loaded", True)
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "markup_profile", None)
++    monkeypatch.setattr(
++        llama_cpp, "_count_memo_key", lambda *args, **kwargs: sent.append(args) or 1 / 0
++    )
++    for off in (False, True):
++        token = counted_without_thoughts.set(off)
++        with pytest.raises(Exception):
++            backend.count_chat_tokens(
++                [SYSTEM], strict = True, chat_template_kwargs = {"preserve_thinking": True}
++            )
++        counted_without_thoughts.reset(token)
++    switched = ["'preserve_thinking': False" in str(args) for args in sent]
++    assert switched == [False, supports]
+diff --git a/studio/backend/tests/test_qwen4_sampling_defaults.py b/studio/backend/tests/test_qwen4_sampling_defaults.py
+index deb2c74366..f763b29147 100644
+--- a/studio/backend/tests/test_qwen4_sampling_defaults.py
++++ b/studio/backend/tests/test_qwen4_sampling_defaults.py
+@@ -116,7 +116,7 @@ def test_preserve_thinking_default_follows_the_template_not_the_name():
+         for template, on in (
+             (PRESERVE_TEMPLATE, True),
+             ("{{ bos_token + 'x' + eos_token }}" + PRESERVE_TEMPLATE, True),
+-            (drops, False),
++            (drops, True),
+             (fixed, False),
+         ):
+             flags = detect_reasoning_flags(template, model_id)
+@@ -289,3 +289,14 @@ def test_nested_template_aliases_do_not_change_request_reasoning():
+     assert (request.enable_thinking, request.reasoning_effort) == (False, "none")
+     with pytest.raises(ValidationError, match = "reasoning_effort"):
+         ChatCompletionRequest(**body, reasoning_effort = "off")
++
++
++def test_preserve_thinking_counts_when_only_tool_turns_keep_their_thought():
++    from core.inference.chat_templates import load_bundled_chat_template
++    from core.inference.llama_cpp import _template_replays_past_thought, detect_reasoning_flags
++
++    template = load_bundled_chat_template("gemma-4.jinja")
++    assert not _template_replays_past_thought(template, True)
++    assert _template_replays_past_thought(template, True, tool_turn = True)
++    flags = detect_reasoning_flags(template, "unsloth/gemma-4-31B-it-GGUF")
++    assert flags["preserve_thinking_default"] is True
+diff --git a/studio/backend/tests/test_safetensors_capability_advertise.py b/studio/backend/tests/test_safetensors_capability_advertise.py
+index 3b8c66080e..098f73f50f 100644
+--- a/studio/backend/tests/test_safetensors_capability_advertise.py
++++ b/studio/backend/tests/test_safetensors_capability_advertise.py
+@@ -79,7 +79,7 @@ def test_detect_reasoning_flags_qwen3_supports_tools_and_reasoning():
+     assert flags["supports_reasoning"] is True
+     assert flags["reasoning_style"] == "enable_thinking"
+     assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
++    assert flags["preserve_thinking_default"] is True
+     assert flags["reasoning_always_on"] is False
+ 
+ 
+@@ -91,22 +91,6 @@ def test_detect_reasoning_flags_qwen38_defaults_preserve_thinking_on():
+     assert flags["preserve_thinking_default"] is True
+ 
+ 
+-@pytest.mark.parametrize(
+-    "model_id",
+-    [
+-        "unsloth/Qwen3.6-27B-GGUF",
+-        "unsloth/Qwen3.80-27B-GGUF",
+-        "custom/myQwen3.8-27B",
+-    ],
+-)
+-def test_preserve_thinking_default_does_not_leak_to_other_model_families(model_id):
+-    from core.inference.llama_cpp import detect_reasoning_flags
+-
+-    flags = detect_reasoning_flags(QWEN3_TEMPLATE, model_id)
+-    assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
+-
+-
+ def test_qwen38_without_the_kwarg_does_not_invent_preserve_support():
+     from core.inference.llama_cpp import detect_reasoning_flags
+ 
+@@ -1130,7 +1114,7 @@ def test_renderer_reasoning_flags_needs_preserve_thinking_to_change_the_render()
+     assert flags["preserve_thinking_default"] is False
+ 
+ 
+-def test_renderer_reasoning_flags_reads_a_preserve_default_of_off():
++def test_renderer_reasoning_flags_turns_on_what_the_renderer_leaves_off():
+     from core.inference.chat_template_helpers import renderer_reasoning_flags
+ 
+     class _DropsByDefault(_ValidatingRenderer):
+@@ -1146,7 +1130,7 @@ def test_renderer_reasoning_flags_reads_a_preserve_default_of_off():
+ 
+     flags = renderer_reasoning_flags(_DropsByDefault())
+     assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
++    assert flags["preserve_thinking_default"] is True
+ 
+ 
+ def test_renderer_reasoning_flags_none_without_a_thinking_switch():
+@@ -1318,7 +1302,7 @@ def test_a_safetensors_override_keeps_the_default_its_text_renders():
+     from routes.inference import _sf_rendered_features
+ 
+     backend = SimpleNamespace(active_model_name = "org/m", models = {})
+-    info = {"chat_template_info": {"template": KEEPS_TEMPLATE}, "is_vision": False}
++    info = {"chat_template_info": {"template": QWEN3_TEMPLATE}, "is_vision": False}
+     assert _sf_rendered_features(backend, info)[0]["preserve_thinking_default"] is True
+     info["chat_template_override_requested"] = QWEN3_TEMPLATE
+     assert _sf_rendered_features(backend, info)[0]["preserve_thinking_default"] is False
