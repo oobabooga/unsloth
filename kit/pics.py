@@ -1,0 +1,88 @@
+"""pics.py NAME BIN MODEL MMPROJ OUT [server arguments]: does a llama-server read every picture? ONE file, plain Python 3, any system.
+For CUDA on Linux LD_LIBRARY_PATH must hold the CUDA 13 runtime. Environment: PARTS=seq,slots,shapes (default all), PICS_ENV="A=1 B=2" (for the server), PIC_PORT, CONTROL=0 (shapes without the run with the check off).
+seq     four pictures of the same size, one after the other in one server with a text chat in between, the first one again; against each one alone in a fresh server. The fault of b13683-mix-ca6b126: only the first is right.
+slots   the same pictures while a long text is written in the other slot.
+shapes  a portrait and a landscape picture with as many tokens in ONE request, both orders; against the same request with every picture encoded by itself (--mtmd-batch-max-tokens 0). Control: MTMD_BATCH_CHECK_SHAPE=0 (row 757).
+WRONG: the answer misses what the reference names, or a log probability of the 20 best first tokens is more than 0.5 off (slots: 1.0, because the text beside it changes how the prompt is split; b13656-mix-4a00bd3 reaches 0.416 there on a T4, the fault shares not one of the 20 tokens). A picture that the reference itself misreads counts only by the probabilities (NOTE).
+The card must hold the model: every server log needs a "CUDA0 / Vulkan0 / ROCm0 / MTL0 model buffer size" of more than 100 MiB, else the run is VOID (exit 2). WANT=CUDA (Vulkan, ROCm, MTL) asks for that one, WANT=cpu switches it off.
+The last line of a run is "VERDICT PICS NAME ALL PASS" or "... ALL NOT GREEN"; exit 0 / 1 (2 = VOID: server did not start, or no card)."""
+import base64, json, math, os, re, socket, struct, subprocess, sys, threading, time, urllib.request, zlib
+sys.stdout.reconfigure(encoding="utf-8", errors="replace"); N, D, M, MP, O = sys.argv[1:6]; X = sys.argv[6:]; O = O + "/pics_" + N; os.makedirs(O, exist_ok=True); PORT = 0; W, H = 768, 512
+c = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+def png(items, bg=(255, 255, 255), W=W, H=H):
+    raw = bytearray()
+    for y in range(H):
+        r = bytearray(bytes(bg) * W)
+        for k, cx, cy, s, col in items:
+            d = abs(y - cy)
+            if d > s: continue
+            h = s if k == "square" else int(math.sqrt(s * s - d * d)) if k == "circle" else max(0, (y - (cy - s)) // 2); a, b = max(0, cx - h), min(W, cx + h); r[3 * a:3 * b] = bytes(col) * (b - a)
+        raw.append(0); raw += r
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + c(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) + c(b"IDAT", zlib.compress(bytes(raw), 6)) + c(b"IEND", b"")).decode()
+R, G, B, Y, K = (220, 30, 30), (30, 160, 60), (40, 60, 220), (240, 200, 20), (20, 20, 20)
+P = [("red circle", png([("circle", 384, 256, 170, R)]), ("red", "circle|round|ball|disc|dot")), ("blue square", png([("square", 384, 256, 150, B)]), ("blue", "square|rectangle|box")),
+     ("green triangle", png([("triangle", 384, 256, 190, G)]), ("green", "triang")), ("two yellow circles", png([("circle", 200, 256, 120, Y), ("circle", 568, 256, 120, Y)], K), ("yellow", "circle|round|ball|disc|dot"))]
+Q = "Which shape is in this picture, and which colour does it have? Answer in one short sentence."
+def http(p, b=None, t=900): return json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, p), None if b is None else json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=t))
+def ask(g, q=None, n=48):
+    ps = g if isinstance(g, (list, tuple)) else [g] if g else []; m = [dict(type="image_url", image_url=dict(url="data:image/png;base64," + x)) for x in ps] + [dict(type="text", text=q or (Q if ps else "Name three colours."))]
+    j = http("/v1/chat/completions", dict(messages=[dict(role="user", content=m)], max_tokens=n, temperature=0, seed=42, cache_prompt=False, logprobs=True, top_logprobs=20, chat_template_kwargs=dict(enable_thinking=False)))["choices"][0]
+    L = j["logprobs"]["content"]; return {"text": ((j["message"].get("reasoning_content") or "") + " " + (j["message"].get("content") or "")).strip(), "first": {t["token"]: t["logprob"] for t in L[0]["top_logprobs"]}}
+def free():
+    with socket.socket() as x: x.bind(("127.0.0.1", 0)); return x.getsockname()[1]
+def server(name, run, more=(), env=""):
+    global PORT; PORT = int(os.environ.get("PIC_PORT") or free())   # a fixed port can belong to somebody else's server on a shared machine
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("LLAMA_", "GGML_", "MTMD_"))}; e.update(x.split("=", 1) for x in (os.environ.get("PICS_ENV", "") + " " + env).split()); e["LD_LIBRARY_PATH"] = D + os.pathsep + e.get("LD_LIBRARY_PATH", ""); lp = "%s/%s.log" % (O, name)
+    x = D + "/llama-server" + (".exe" if os.name == "nt" else ""); a = [] if "--parallel" in more else ["--parallel", "1"]
+    p = subprocess.Popen([x, "-m", M, "--mmproj", MP, "--jinja", "-c", "8192", *a, "-ngl", "99", "-lv", "4", *X, *more, "--host", "127.0.0.1", "--port", str(PORT)], stdout=open(lp, "wb"), stderr=subprocess.STDOUT, env=e, cwd=D)
+    try:
+        t0 = time.time()
+        while True:
+            if p.poll() is not None or time.time() - t0 > 600: print("VERDICT PICS %s ALL VOID: server %s did not start: %s" % (N, name, open(lp, errors="replace").read()[-600:]), flush=True); sys.exit(2)
+            try: http("/health", t=3); time.sleep(0.3)
+            except Exception: time.sleep(0.5); continue
+            if p.poll() is None: break
+        r = run()
+    finally:
+        p.terminate()
+        try: p.wait(60)
+        except Exception: p.kill(); p.wait()
+    want = os.environ.get("WANT", ""); g = [(n, float(m)) for n, m in re.findall(r"(CUDA|Vulkan|ROCm|MTL)\d*(?:_Mapped)? model buffer size\s*=\s*([\d.]+) MiB", open(lp, errors="replace").read())]
+    if want.lower() != "cpu" and sum(m for n, m in g if want in ("", n)) <= 100: print("VERDICT PICS %s ALL VOID: server %s did not put the model on the card (%s)" % (N, name, g), flush=True); sys.exit(2)
+    return r
+right = lambda t, w: all(re.search(x, t.lower().replace("\n", " ")) for x in w); PARTS = os.environ.get("PARTS", "seq,slots,shapes").split(","); ALL = []; short = lambda t, n=90: t[:n].replace("\n", " ")
+def far(a, b): q = [t for t in a["first"] if t in b["first"]]; return max([abs(a["first"][t] - b["first"][t]) for t in q] or [99])
+GOOD = []
+def one(part, what, a, b, w, bad):
+    d = far(a, b); good = right(a["text"], w); GOOD.append(good); ok = d <= (1.0 if part == "slots" else 0.5) and (right(b["text"], w) or not good); print("PICS %s %s, %s: %s, difference %.3f%s | reference: %s | here: %s" % (N, part, what, "ok" if ok else "WRONG", d, "" if good else " NOTE: the reference misreads it too", short(a["text"], 150), short(b["text"], 150)), flush=True)
+    if not ok: bad.append(what)
+def end(part, bad): ALL.append("FAIL: " + ", ".join(bad) if bad else "PASS" if any(GOOD) else "VOID: the reference misreads every picture"); GOOD.clear(); print("VERDICT PICS %s %s %s" % (N, part, ALL[-1]), flush=True)
+def slots():
+    stop = []; seen = []; err = []
+    def text():
+        try:
+            while not stop: seen.append(ask(None, "Tell a long story about a lighthouse, part %d." % (len(seen) + 1), 300)["text"])
+        except Exception as x: err.append(repr(x)[:200])
+    t = threading.Thread(target=text, daemon=True); t.start(); time.sleep(2); r = [ask(P[i][1]) for i in (0, 1, 2, 3, 0)]; stop.append(1); t.join(300); return r, seen, err
+if {"seq", "slots"} & set(PARTS): ref = [server("fresh_%d" % i, lambda g=g: ask(g)) for i, (n, g, w) in enumerate(P)]
+if "seq" in PARTS:
+    order = [0, None, 1, 2, 3, 0]; got = server("all", lambda: [ask(P[i][1] if i is not None else None) for i in order]); json.dump([ref, got], open(O + "/seq.json", "w"), indent=1); bad = []
+    for k, i in enumerate(order):
+        if i is not None: one("seq", "%s (request %d)" % (P[i][0], k + 1), ref[i], got[k], P[i][2], bad)
+    end("seq", bad)
+if "slots" in PARTS:
+    got, seen, err = server("slots", slots, ("--parallel", "2", "--kv-unified")); json.dump([got, seen, err], open(O + "/slots.json", "w"), indent=1); bad = []
+    for k, i in enumerate((0, 1, 2, 3, 0)): one("slots", "%s (%d)" % (P[i][0], k + 1), ref[i], got[k], P[i][2], bad)
+    odd = [t for t in seen if len(t.split()) > 60 and len(set(t.lower().split())) < 0.25 * len(t.split())]; print("PICS %s slots: %d texts ran beside the pictures, %d repeat themselves, errors %s | %s" % (N, len(seen), len(odd), err, short(seen[0] if seen else "")))
+    if err or odd or not seen: bad.append("the text beside the pictures")
+    end("slots", bad)
+if "shapes" in PARTS:
+    F = lambda land: [("circle", 160, 240, 90, R), ("square", 480, 240, 90, B), ("triangle", 800, 240, 100, G)] if land else [("circle", 240, 160, 90, R), ("square", 240, 480, 90, B), ("triangle", 240, 800, 100, G)]
+    land, port = png(F(True), W=960, H=480), png(F(False), W=480, H=960); ask2 = "Look at the SECOND picture only. List its three shapes from %s, each with its colour."
+    todo = [("landscape, then portrait", [land, port], ask2 % "top to bottom"), ("portrait, then landscape", [port, land], ask2 % "left to right")]; run = lambda: [ask(ps, q, 60) for _, ps, q in todo]; bad = []
+    a = server("shapes_single", run, ("--mtmd-batch-max-tokens", "0")); b = server("shapes", run); json.dump([a, b], open(O + "/shapes.json", "w"), indent=1)
+    for (what, _, _), x, y in zip(todo, a, b): one("shapes", what, x, y, ("red.*blue.*green",), bad)
+    if os.environ.get("CONTROL", "1") != "0":
+        for (what, _, _), x, y in zip(todo, a, server("shapes_off", run, (), "MTMD_BATCH_CHECK_SHAPE=0")): print("CONTROL %s shapes, %s, check off: difference %.3f | %s" % (N, what, far(x, y), short(y["text"], 150)))
+    end("shapes", bad)
+g = bool(ALL) and all(v == "PASS" for v in ALL); print("VERDICT PICS %s ALL %s" % (N, "PASS" if g else "NOT GREEN: " + " | ".join(v[:80] for v in ALL)), flush=True); sys.exit(0 if g else 1)
