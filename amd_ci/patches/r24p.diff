@@ -1,0 +1,412 @@
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index ca7ac067a3f..f8ee817408a 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -816,17 +816,43 @@ def _with_mapped_weights(sources: list[Any], groups: list[list[Any]]) -> list[An
+     return [t for t in sources if id(t) in wanted]
+ 
+ 
++def _windows_commit_holds(modules: Sequence[Any]) -> bool:
++    """Whether Windows can promise the card's copy of these weights beside their mapped files, with 8 GiB to spare: past
++    its limit it grows the page file. The tensor by tensor copy needs less at once."""
++    from .windows_free_pages import _RESERVE_MIB, _memory_status_mib
++
++    tensors = {
++        id(t): t.numel() * t.element_size()
++        for module in modules
++        if hasattr(module, "parameters")
++        for t in (*module.parameters(), *module.buffers())
++        if t.device.type == "cpu"
++    }
++    return _memory_status_mib()[1] - (sum(tensors.values()) >> 20) >= _RESERVE_MIB
++
++
+ def mapped_upload(
+     modules: Sequence[Any],
+     device: Any,
+     logger: Any = None,
++    shared_radeon: bool = False,
+ ) -> Any:
++    """The ring where it is the better way for a placed module. ``shared_radeon``: also on a Windows Radeon that shares
++    the PC's memory, where it takes all of the card's memory before it reads the files."""
+     try:
+         import torch
+-        wanted = torch.device(device).type == "cuda" and _mapped_only_ring(device)
++        wanted = torch.device(device).type == "cuda" and (
++            _mapped_only_ring(device)
++            or (
++                shared_radeon and _windows_rocm_igpu_ring(device) and _windows_commit_holds(modules)
++            )
++        )
+     except Exception:  # noqa: BLE001
+         wanted = False
+-    return fast_upload(modules, device, logger = logger) if wanted else contextlib.nullcontext(0)
++    if not wanted:
++        return contextlib.nullcontext(0)
++    direct = shared_radeon and os.environ.get("R24P_SHAPE") == "direct"
++    return fast_upload(modules, device, logger = logger, unbuffered = direct)
+ 
+ 
+ def _host_room_for(nbytes: int) -> tuple[bool, str]:
+@@ -994,6 +1020,7 @@ def fast_upload(
+     device: Any,
+     *,
+     logger: Any = None,
++    unbuffered: bool = False,
+ ) -> Iterator[int]:
+     """Inside the block, Tensor.to from CPU goes through a ring upload; placement itself is unchanged."""
+     staged: dict[int, tuple[Any, Any]] = {}
+@@ -1049,7 +1076,11 @@ def fast_upload(
+                 if sources and total >= _UPLOAD_MIN_TOTAL_BYTES:
+                     from .mapped_file_read import mapped_file_reader
+ 
+-                    reader = mapped_file_reader(sources)
++                    reader = (
++                        mapped_file_reader(sources, unbuffered = True)
++                        if unbuffered
++                        else mapped_file_reader(sources)
++                    )
+                     try:
+                         with torch.no_grad():
+                             copies = (
+diff --git a/studio/backend/core/inference/mapped_file_read.py b/studio/backend/core/inference/mapped_file_read.py
+index 7d15be21f84..9651e844bc5 100644
+--- a/studio/backend/core/inference/mapped_file_read.py
++++ b/studio/backend/core/inference/mapped_file_read.py
+@@ -99,11 +99,68 @@ def _windows_mapping(address: int) -> Optional[Mapping]:
+     return Mapping(base, at - base, "\\\\?\\GLOBALROOT" + name.value, written)
+ 
+ 
++class UnbufferedFile:
++    """Reads that leave nothing in Windows' file cache (FILE_FLAG_NO_BUFFERING: whole sectors into aligned memory). One
++    thread's own."""
++
++    def __init__(self, path: str) -> None:
++        import ctypes
++        import msvcrt
++
++        lib = ctypes.WinDLL("kernel32", use_last_error = True)
++        lib.CreateFileW.argtypes = (
++            ctypes.c_wchar_p,
++            ctypes.c_ulong,
++            ctypes.c_ulong,
++            ctypes.c_void_p,
++            ctypes.c_ulong,
++            ctypes.c_ulong,
++            ctypes.c_void_p,
++        )
++        lib.CreateFileW.restype = ctypes.c_void_p
++        # GENERIC_READ, share read / write / delete, OPEN_EXISTING
++        handle = lib.CreateFileW(path, 0x80000000, 7, None, 3, 0x20000000, None)
++        if handle in (None, ctypes.c_void_p(-1).value):
++            raise OSError(ctypes.get_last_error(), "CreateFileW", path)
++        self._file = os.fdopen(
++            msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb", buffering = 0
++        )
++        self._block: Any = None
++
++    def fileno(self) -> int:
++        return self._file.fileno()
++
++    def read_into(self, offset: int, view: memoryview) -> None:
++        import mmap
++
++        start = offset // _PAGE * _PAGE
++        length = -(-(offset + len(view)) // _PAGE) * _PAGE - start
++        if self._block is None or len(self._block) < length:
++            self._block = mmap.mmap(-1, length)  # page aligned
++        block = memoryview(self._block)
++        self._file.seek(start)
++        done, wanted = 0, offset - start + len(view)
++        while done < wanted:
++            got = self._file.readinto(block[done:length])
++            if not got or (got % _PAGE and done + got < wanted):
++                raise EOFError("short read")
++            done += got
++        view[:] = block[offset - start : wanted]
++
++    def close(self) -> None:
++        self._file.close()
++
++
+ class MappedFileReader:
+     """``fill(view, address, size)`` puts the file's bytes behind ``address`` into ``view``; False: copy them as before.
+     The mappings are looked at once, so make one right before the copies and close it after them."""
+ 
+-    def __init__(self, sources: Iterable[Any]) -> None:
++    def __init__(
++        self,
++        sources: Iterable[Any],
++        unbuffered: bool = False,
++    ) -> None:
++        self._unbuffered = unbuffered
+         self._maps: list[Mapping] = []
+         self._local = threading.local()
+         self._lock = threading.Lock()
+@@ -132,7 +189,11 @@ class MappedFileReader:
+         # One handle per thread: reads on one synchronous handle wait for each other.
+         mine = self._local.__dict__.setdefault("files", {})
+         if mapping.path not in mine:
+-            handle = open(mapping.path, "rb", buffering = 0)  # noqa: SIM115 - closed in close()
++            handle = (
++                UnbufferedFile(mapping.path)
++                if self._unbuffered
++                else open(mapping.path, "rb", buffering = 0)  # noqa: SIM115 - closed in close()
++            )
+             with self._lock:
+                 self._files.append(handle)
+             # Mapped as a whole, so an address is a file offset.
+@@ -155,7 +216,10 @@ class MappedFileReader:
+             handle = self._file(mapping)
+             if handle is None:
+                 return False
+-            read_exactly(handle, address - mapping.base, view[:size])
++            if self._unbuffered:
++                handle.read_into(address - mapping.base, view[:size])
++            else:
++                read_exactly(handle, address - mapping.base, view[:size])
+             # The path may lead to another file by now: the mapping has the last word.
+             edge = min(_SAMPLE_BYTES, size)
+             for at in (0, size - edge):
+@@ -175,11 +239,14 @@ class MappedFileReader:
+             handle.close()
+ 
+ 
+-def mapped_file_reader(sources: Iterable[Any]) -> Optional[MappedFileReader]:
+-    """A reader when one of ``sources`` lies in a mapped file, else None (also when off, or not on Windows)."""
++def mapped_file_reader(
++    sources: Iterable[Any], unbuffered: bool = False
++) -> Optional[MappedFileReader]:
++    """A reader when one of ``sources`` lies in a mapped file, else None (also when off, or not on Windows).
++    ``unbuffered``: what it reads stays out of the file cache."""
+     if not mapped_file_read_enabled():
+         return None
+     try:
+-        return MappedFileReader(sources) or None
++        return MappedFileReader(sources, unbuffered) or None
+     except Exception:  # noqa: BLE001 - the copies work without it
+         return None
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 53ea7c0ba29..4ce1e557f5d 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -423,6 +423,7 @@ from .stop_pacing import record_device_event as _record_device_event
+ from .stop_pacing import StopRequested, stop_before_calls, stop_between_blocks, stoppable_export
+ from .video_encode import encode_x264
+ from .video_nvenc import encode_nvenc, nvenc_gpu, nvenc_requested
++from .windows_free_pages import make_room_for_load
+ from .video_stream_encode import (
+     claim_stream,
+     h3_decode_streams_to_host,
+@@ -5138,7 +5139,11 @@ def _h3_place_whole_set(
+ 
+     components = getattr(pipe, "components", None)
+     modules = list(components.values()) if isinstance(components, dict) else []
+-    with mapped_upload(modules, device, logger = log if log is not None else logger):
++    # Tensor by tensor the files, as large as what goes onto the card, use up the pages make_room_for_load freed, and the
++    # last weights land in the file cache's memory again: 43 s per step with free pages alone.
++    with mapped_upload(
++        modules, device, logger = log if log is not None else logger, shared_radeon = True
++    ):
+         pipe.to(device)
+ 
+ 
+@@ -17102,12 +17107,13 @@ class VideoBackend:
+         device_memory: Optional[DeviceMemory] = None,
+         pipe: Any = None,
+         te_in_memory: bool = False,
++        before_weights: Optional[Callable[[Any], Any]] = None,
+     ) -> bool:
+         """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device.
+ 
+         True when the whole set does not fit but everything except the conditioner does, so the conditioner has to
+         be read from its file for each prompt; False keeps the normal placement. ``te_in_memory``: it is already
+-        loaded, so that way out is gone."""
++        loaded, so that way out is gone. ``before_weights``: called with the plan of an admitted load."""
+         components = getattr(fam, "bf16_components_gb", None)
+         if not components:
+             return False
+@@ -17164,6 +17170,8 @@ class VideoBackend:
+             # The least this load can hold, so also the number a refusal names.
+             plan = _plan(transformer_gb + H3_TE_FILE_STREAM_GB + min(vae_gb, H3_VAE_BUILT_GB))
+         raise_on_unified_memory_shortfall(plan, family = family, logger = logger)
++        if before_weights is not None:
++            before_weights(plan)
+         return bool(from_file)
+ 
+     def _keeps_loras(self, loras: Any) -> bool:
+@@ -17415,6 +17423,22 @@ class VideoBackend:
+                 te_index_declined = True
+         # Keep the pre-seed free pool: re-reading after seeding double-counts hosted components.
+         preseed_memory = settled_snapshot_device_memory(umem_target)
++        admitted: list[Any] = []
++
++        def make_room(plan: Any = None) -> None:
++            """Ryzen AI Max, Windows: a clip takes up to 1.4 times as long when any of the card's memory comes out of a
++            full file cache. So pages are freed for the weights, and once the files are read, which uses up what is left
++            of them, for the clip's own memory. LTX-2.5 wins only 6 s per clip and pays 22 s for this: not there."""
++            part = "model_dense_mib" if plan is not None else "runtime_headroom_mib"
++            admitted.extend([plan] if plan is not None else [])
++            make_room_for_load(
++                (getattr(admitted[0], "estimates", None) or {}).get(part) if admitted else None,
++                umem_target,
++                (repo_id, base, fetch_base),
++                logger,
++                check = lambda: self._raise_if_video_load_superseded(_load_token),
++            )
++
+         te_from_file = self._raise_on_modular_unified_shortfall(
+             fam,
+             target = umem_target,
+@@ -17425,6 +17449,7 @@ class VideoBackend:
+             te_scheme = te_scheme,
+             device_memory = preseed_memory,
+             pipe = pipe,
++            before_weights = make_room,
+         )
+         if comfy_scan is not None:
+             from .video_minimax_h3_comfy import load_h3_comfy_transformer
+@@ -17917,6 +17942,8 @@ class VideoBackend:
+                     te_streamed = "file"
+                 # If it fits, skip enable_auto_cpu_offload (host RAM); pipe.to is safe at load, not mid-block.
+                 _h3_place_whole_set(pipe, device, logger)
++                if os.environ.get("R24P_SHAPE") != "direct":
++                    make_room()
+                 offload_policy = "none"
+                 # Resident and hookless, which is the condition the regional compile needs.
+                 denoiser_pinned = denoiser is not None
+diff --git a/studio/backend/tests/test_mapped_file_read.py b/studio/backend/tests/test_mapped_file_read.py
+index 63fdcc16993..86dbf8a0268 100644
+--- a/studio/backend/tests/test_mapped_file_read.py
++++ b/studio/backend/tests/test_mapped_file_read.py
+@@ -533,3 +533,39 @@ def test_the_resident_ltx25_encoder_goes_up_through_the_ring_on_an_rtx_spark(
+     monkeypatch.setattr(worker, "_widen_shared_table", lambda *_a: None)
+     worker._load({"repo": "tiny", "device": "cuda", "resident": True, "min_transformers": "4.0"})
+     assert seen == [("cuda", int(integrated))]
++
++
++@pytest.mark.parametrize("commit_mib, staged_tensors", [(200_000, 2), (4_000, 0)])
++def test_the_h3_video_placement_takes_the_ring_on_a_radeon_that_shares_the_ram(
++    mapped, spark, monkeypatch, commit_mib, staged_tensors
++):
++    """All of the card's memory before the files are read; short of commit the plain copy, as before."""
++    from core.inference import windows_free_pages
++
++    module = _module(*mapped[1])
++    monkeypatch.setattr(fl, "_mapped_only_ring", lambda device: False)
++    monkeypatch.setattr(fl, "_windows_rocm_igpu_ring", lambda device: True)
++    monkeypatch.setattr(fl, "_host_room_for", lambda nbytes: (True, ""))
++    monkeypatch.setattr(windows_free_pages, "_memory_status_mib", lambda: (100_000, commit_mib))
++    with fl.mapped_upload([module], "cuda") as staged:
++        assert staged == 0  # the other loaders keep their copy
++    with fl.mapped_upload([module], "cuda", shared_radeon = True) as staged:
++        assert staged == staged_tensors
++
++
++@pytest.mark.skipif(not WINDOWS, reason = "a Windows file flag")
++def test_windows_unbuffered_reads_give_the_same_bytes_at_any_offset(tmp_path):
++    path = tmp_path / "odd.bin"
++    want = os.urandom(5 * MIB + 1234)  # the last sector is not whole
++    path.write_bytes(want)
++    tensors = _open(path, len(want))
++    address = tensors[0].data_ptr() - 256
++    reader = mf.mapped_file_reader(tensors, unbuffered = True)
++    done = 0
++    for offset, size in ((256, 4096), (4097, MIB + 3), (MIB, 2 * MIB), (len(want) - 777, 777)):
++        view = memoryview(bytearray(size))
++        assert reader.fill(view, address + offset, size)
++        assert bytes(view) == want[offset : offset + size]
++        done += size
++    assert reader.read_bytes == done
++    reader.close()
+diff --git a/studio/backend/tests/test_windows_free_pages.py b/studio/backend/tests/test_windows_free_pages.py
+index 2d2d9b78d72..0834e6fca41 100644
+--- a/studio/backend/tests/test_windows_free_pages.py
++++ b/studio/backend/tests/test_windows_free_pages.py
+@@ -301,13 +301,84 @@ def test_a_stopped_load_ends_the_step(pc, monkeypatch):
+     assert W.make_room_for_load(60_000, "cuda:0", (), None, check = check) is None
+ 
+ 
++@pytest.mark.parametrize("shared", [True, False])
++def test_a_minimax_h3_clip_load_makes_room_before_it_reads_weights(pc, monkeypatch, shared):
++    """The real load, up to its first weights: 31 against 39 s per step for as long as the model stays loaded."""
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("diffusers")
++    from core.inference import diffusion_prequant, host_pinning, video
++    from core.inference.diffusion_memory import DeviceMemory
++
++    class FirstWeights(Exception):
++        pass
++
++    def read(*_args, **_kwargs):
++        raise FirstWeights
++
++    pipe = types.SimpleNamespace(
++        get_component_spec = lambda name: types.SimpleNamespace(
++            pretrained_model_name_or_path = "MiniMaxAI/MiniMax-H3"
++        ),
++        update_components = lambda **kwargs: None,
++        load_components = read,
++    )
++    diffusers = types.SimpleNamespace(
++        ComponentsManager = object,
++        ModularPipeline = types.SimpleNamespace(from_pretrained = lambda *a, **k: pipe),
++        MiniMaxH3Transformer3DModel = object,
++    )
++    # The PC of the measured clips: 76.8 GiB for the card, 111 GiB of RAM available, most of it cached files.
++    memory = DeviceMemory("rocm", "cuda", "unified_memory", 76_800, 78_600)
++    monkeypatch.setattr(video, "settled_snapshot_device_memory", lambda target: memory)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: shared)
++    monkeypatch.setattr(
++        diffusion_prequant,
++        "resolve_prequant_source",
++        lambda *a, **k: types.SimpleNamespace(location = "unsloth/MiniMax-H3-FP8"),
++    )
++    monkeypatch.setattr(diffusion_prequant, "load_prequantized_transformer", read)
++    pc.available = 113_000
++    pc.add("other/model", "other")
++    pc.add("unsloth/MiniMax-H3", "mine")
++    pc.add("unsloth/MiniMax-H3-FP8", "mine_too")
++    fam = video.detect_video_family("MiniMaxAI/MiniMax-H3")
++    with pytest.raises(FirstWeights):
++        video.VideoBackend()._load_h3_modular_pipeline(
++            diffusers = diffusers,
++            torch = torch,
++            fam = fam,
++            repo_id = fam.base_repo,
++            base = fam.base_repo,
++            kind = "pipeline",
++            dtype = torch.bfloat16,
++            device = "cuda",
++            hf_token = None,
++            memory_mode = None,
++            transformer_quant = "int8",
++            text_encoder_quant = "int8",
++            target = types.SimpleNamespace(device = "cuda", supports_model_cpu_offload = True),
++            _base_fetch_repo = "unsloth/MiniMax-H3",
++        )
++    if not shared:
++        assert not pc.dropped and not pc.taken and pc.free == 100
++        return
++    assert pc.dropped == ["other"]
++    # The card's 58.6 GB of weights, times the step's factor.
++    assert pc.free == pc.taken[0] and 65_000 < pc.free < 75_000
++
++
+ def test_every_image_load_asks_before_it_reads_weights():
+     from core.inference import diffusion, diffusion_minimax_h3_image, video
+ 
+     source = inspect.getsource(diffusion.DiffusionBackend.load_pipeline)
+     assert source.index("make_room_for_load(") < source.index("start_load_prefetch(")
+-    # Not for video: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
+-    assert "make_room_for_load" not in inspect.getsource(video)
++    # Not for the other video models: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
++    assert "make_room_for_load" not in inspect.getsource(video.VideoBackend.load_pipeline)
++    # MiniMax-H3 video: again for the clip's own memory, once no file is left to read.
++    h3_video = inspect.getsource(video.VideoBackend._load_h3_modular_pipeline)
++    assert h3_video.index("_h3_place_whole_set(pipe, device, logger)") < h3_video.index(
++        "make_room()\n"
++    )
+     h3 = inspect.getsource(diffusion_minimax_h3_image.load_minimax_h3_image_pipeline)
+     assert h3.index("make_room_for_load(") < h3.index("load_h3_image_text_encoder(")
+ 
