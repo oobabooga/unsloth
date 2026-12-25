@@ -1,5 +1,5 @@
 """Studio A/B over HTTP: stop, regenerate and two chats at once with a transformers model."""
-import json, os, signal, subprocess, sys, threading, time, urllib.request, uuid
+import http.client, json, os, signal, socket, subprocess, sys, threading, time, urllib.request, uuid
 from pathlib import Path
 
 MODEL = os.environ.get("AB_MODEL", "unsloth/DeepSeek-R1-Distill-Qwen-7B")
@@ -7,6 +7,7 @@ CTX = int(os.environ.get("AB_CTX", "32768"))
 PREFILL_S = float(os.environ.get("AB_PREFILL_S", "24"))
 PW = "Stop-ab-pass-1234"
 T0 = time.time()
+STOP = os.environ.get("AB_STOP", "direct")
 
 
 def log(*a):
@@ -43,12 +44,15 @@ class Chat:
 
     def _run(self):
         try:
-            req = urllib.request.Request(f"{self.base}/api/inference/chat/completions",
-                                         data=json.dumps(self.body).encode(), method="POST")
-            req.add_header("Content-Type", "application/json")
-            req.add_header("Authorization", f"Bearer {self.token}")
-            self.resp = urllib.request.urlopen(req, timeout=900)
-            for raw in self.resp:
+            conn = http.client.HTTPConnection("127.0.0.1", int(self.base.rsplit(":", 1)[1]), timeout=900)
+            conn.connect()
+            self.sock = conn.sock
+            conn.request("POST", "/api/inference/chat/completions", json.dumps(self.body).encode(),
+                         {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError(f"{resp.status} {resp.read()[:400]!r}")
+            for raw in resp:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -72,14 +76,18 @@ class Chat:
                     self.finish = choice.get("finish_reason") or self.finish
         except Exception as exc:
             if not self.stopped:
-                self.error = f"{type(exc).__name__}: {exc}" + (
-                    f" {exc.read()[:400]!r}" if isinstance(exc, urllib.error.HTTPError) else "")
+                self.error = f"{type(exc).__name__}: {exc}"
         self.end = time.monotonic() - self.t0
 
-    def stop(self):
-        self.stopped = True
-        out = call(f"{self.base}/api/inference/cancel", {"cancel_id": self.cancel_id}, self.token)
-        return out.get("cancelled")
+    def stop(self, how=None):
+        """button: a saved chat's Stop (the server is told). direct: a temporary or image chat's (told, and the
+        page drops the stream). drop: an API client that hangs up."""
+        how, self.stopped, n = how or STOP, True, None
+        if how != "drop":
+            n = call(f"{self.base}/api/inference/cancel", {"cancel_id": self.cancel_id}, self.token).get("cancelled")
+        if how != "button":
+            self.sock.shutdown(socket.SHUT_RDWR)
+        return n
 
     def wait(self, timeout=900):
         self.thread.join(timeout)
@@ -197,13 +205,13 @@ def run_arm(name, out, argv, home, port, lines_file, short_run=False):
         ref = keep("long", chat(long_prompt(lines), 48).wait())
         note("long_ref", lines=lines, reply=ref, usage=ref.usage)
 
-        def stopped_long(after=2.0):
+        def stopped_long(how=None, after=2.0):
             c = chat(long_prompt(lines), 500)
             time.sleep(after)
-            return c, c.stop()
+            return c, c.stop(how)
 
-        for i in range(2):
-            a, n = stopped_long()
+        for i in ("button", "direct", "drop", "direct_2"):
+            a, n = stopped_long(i.split("_")[0])
             b = chat(SHORT, 64).wait()
             a.wait(60)
             note(f"stop_in_prompt_{i}", cancelled=n, stopped=a, next=b, next_same=b.text == short.text)
@@ -253,7 +261,7 @@ def run_arm(name, out, argv, home, port, lines_file, short_run=False):
 
         a, _ = stopped_long()
         t = time.monotonic()
-        un = call(f"{base}/api/inference/unload", {"model_path": MODEL}, tok, timeout=300)
+        un = call(f"{base}/api/inference/unload", {"model_path": MODEL, "force_cancel_active": True}, tok, timeout=300)
         note("unload_after_stop", unload_s=round(time.monotonic() - t, 2), status=un.get("status"), stopped=a.wait(60))
     except Exception as exc:
         res["fatal"] = f"{type(exc).__name__}: {exc}"

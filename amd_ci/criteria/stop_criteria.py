@@ -4,7 +4,7 @@ and stops, regenerate and two chats at once must leave every other reply whole."
 TITLE = "Studio, transformers 7B: stop during a long prompt, regenerate, two chats at once"
 MODE = "differential"
 NEEDS = ["rocm", "gpu", "windows", "nvidia", "multi_gpu"]
-WAIT = ("stop_in_prompt_0", "stop_in_prompt_1")
+WAIT = ("stop_in_prompt_direct", "stop_in_prompt_drop", "stop_in_prompt_direct_2")
 
 
 def _states(obs):
@@ -60,7 +60,8 @@ def _wrong(head):
         late = _late(head, s)
         if late is None or late > 8:
             bad.append(f"{s}: next message {late} s late")
-    flags = {"stop_mid_reply": "next_same", "stop_in_prompt_0": "next_same", "stop_in_prompt_1": "next_same",
+    flags = {"stop_mid_reply": "next_same", "stop_in_prompt_button": "next_same", "stop_in_prompt_direct": "next_same",
+             "stop_in_prompt_drop": "next_same", "stop_in_prompt_direct_2": "next_same",
              "regenerate_after_stop_in_prompt": "same", "two_stopped_then_third": "third_same", "two_chats": "same",
              "compare_two": "same", "two_chats_stop_running": "other_whole", "two_chats_stop_waiting": "other_whole",
              "compare_two_chats_stop_running": "other_whole", "compare_two_chats_stop_waiting": "other_whole"}
