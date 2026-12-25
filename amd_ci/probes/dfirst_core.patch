@@ -1,0 +1,232 @@
+diff --git a/tests/test_decode_lora_before_rounding.py b/tests/test_decode_lora_before_rounding.py
+new file mode 100644
+index 0000000000..5275ff2e09
+--- /dev/null
++++ b/tests/test_decode_lora_before_rounding.py
+@@ -0,0 +1,122 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""One decode step of a 16-bit layer adds the LoRA before the bf16 rounding (kernels/utils.py fast_linear_forward), so
++generation sees a small adapter as the training forward does."""
++
++import pytest
++import torch
++
++import unsloth  # noqa: F401
++from unsloth.kernels import utils as U
++
++DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
++if DEVICE == "cuda" and not torch.cuda.is_bf16_supported(including_emulation = False):
++    DEVICE = "cpu"
++
++
++@pytest.fixture
++def layer(monkeypatch):
++    """call(X, lora=True, **kw) -> the layer's output; a LoRA of 0.02% of the weight, half a rounding step or less."""
++    g = torch.Generator().manual_seed(0)
++    make = lambda *shape: torch.randn(*shape, generator = g)
++    W, A = (make(256, 512) * 0.02).to(DEVICE, torch.bfloat16), make(16, 512).to(DEVICE)
++    B = (make(256, 16) * 2e-4 * 0.02 / 4).to(DEVICE)
++    now = {}
++    monkeypatch.setattr(U, "get_lora_parameters_bias", lambda proj: now["p"])
++    monkeypatch.setattr(U, "_has_active_dora_adapter", lambda proj: False)
++    # The one launch kernels of some cards round once by themselves.
++    monkeypatch.setattr(U, "_ROCM_SKINNY_LINEAR", False)
++
++    def call(
++        X,
++        lora = True,
++        bias = None,
++        **kw,
++    ):
++        now["p"] = (W, None, A, B if lora else B * 0, 2.0, bias)
++        with torch.no_grad():
++            return U.fast_linear_forward(torch.nn.Linear(1, 1), X, **kw)
++
++    exact = lambda X: 2.0 * (X.double() @ A.bfloat16().double().t()) @ B.bfloat16().double().t()
++    return call, exact
++
++
++def _inputs(rows, n = 24):
++    g = torch.Generator().manual_seed(rows)
++    return [torch.randn(rows, 1, 512, generator = g).to(DEVICE, torch.bfloat16) for _ in range(n)]
++
++
++def _share(call, exact, rows, **kw):
++    got = want = 0.0
++    for X in _inputs(rows):
++        e = exact(X)
++        got += ((call(X, **kw).double() - call(X, lora = False, **kw).double()) * e).sum().item()
++        want += e.square().sum().item()
++    return got / want
++
++
++@pytest.mark.parametrize("rows", [1, 2, 4, 8])
++def test_a_small_lora_keeps_its_effect(layer, rows):
++    assert _share(*layer, rows) == pytest.approx(1, abs = 0.05)
++
++
++def test_the_old_order_drops_most_of_it(layer, monkeypatch):
++    monkeypatch.setattr(U, "_DECODE_LORA_FIRST", False)
++    assert _share(*layer, 4) < 0.3
++
++
++@pytest.mark.parametrize("rows", [1, 4])
++def test_the_callers_buffers_are_filled(layer, rows):
++    call, exact = layer
++    X = _inputs(rows, 1)[0]
++    bias = torch.randn(256, device = DEVICE, dtype = torch.bfloat16)
++    out = torch.full((rows, 1, 256), float("nan"), device = DEVICE, dtype = torch.bfloat16)
++    temp = torch.empty((16,) if rows == 1 else (rows, 16), device = DEVICE, dtype = torch.bfloat16)
++    got = call(X, out = out, temp_lora = temp, bias = bias)
++    assert got.data_ptr() == out.data_ptr() and torch.equal(got, call(X, bias = bias))
++
++
++def test_only_memory_that_overlaps_keeps_the_old_order(layer):
++    call, _ = layer
++    call(_inputs(4, 1)[0])
++    W, _, A, B = U.get_lora_parameters_bias(None)[:4]
++    block = torch.empty((2, 4, 1, 512), device = DEVICE, dtype = torch.bfloat16)
++    X = block[0]
++    assert U._decode_lora_first_ok(X, W, A, B, None)
++    # The MLP: input and output are two halves of one block.
++    assert U._decode_lora_first_ok(X, W, A, B, block[1][:, :, :256])
++    assert not U._decode_lora_first_ok(X, W, A, B, X[:, :, 256:])
++
++
++def test_a_gradient_keeps_the_old_order(layer):
++    call, _ = layer
++    X = _inputs(4, 1)[0]
++    call(X)
++    W, _, A, B = U.get_lora_parameters_bias(None)[:4]
++    with torch.enable_grad():
++        assert not U._decode_lora_first_ok(X, W, A.clone().requires_grad_(), B, None)
++        assert U._decode_lora_first_ok(X, W, A, B, None)
++
++
++def test_fp16_keeps_the_old_order(layer):
++    call, _ = layer
++    call(_inputs(1, 1)[0])
++    W, _, A, B = U.get_lora_parameters_bias(None)[:4]
++    assert not U._decode_lora_first_ok(_inputs(1, 1)[0].half(), W.half(), A, B, None)
++
++
++def test_the_reduction_switch_comes_back(monkeypatch):
++    flags = torch.backends.cuda.matmul
++    monkeypatch.setattr(torch.version, "cuda", "13.0")
++    before = flags.allow_bf16_reduced_precision_reduction
++    try:
++        flags.allow_bf16_reduced_precision_reduction = True
++        with U._full_bf16_reduction(4):
++            assert flags.allow_bf16_reduced_precision_reduction
++        with pytest.raises(ZeroDivisionError), U._full_bf16_reduction(8):
++            assert not flags.allow_bf16_reduced_precision_reduction
++            1 / 0
++        assert flags.allow_bf16_reduced_precision_reduction
++    finally:
++        flags.allow_bf16_reduced_precision_reduction = before
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 350be01611..8955b7eec4 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -2503,6 +2503,56 @@ def _refresh_lora_cast(cache, lora_A, lora_B, dtype):
+     return True
+ 
+ 
++_DECODE_LORA_FIRST = os.environ.get("UNSLOTH_DECODE_LORA_FIRST", "1") != "0"
++
++
++@contextlib.contextmanager
++def _full_bf16_reduction(rows):
++    """PyTorch lets cuBLAS add partial sums in bf16. On an RTX 5090 a product added onto a buffer is then off by up to 3
++    rounding steps for some layers from 6 rows on; up to 4 rows cuBLAS never splits, so those skip the switch."""
++    flags = torch.backends.cuda.matmul
++    if rows <= 4 or torch.version.cuda is None or not flags.allow_bf16_reduced_precision_reduction:
++        yield
++        return
++    flags.allow_bf16_reduced_precision_reduction = False
++    try:
++        yield
++    finally:
++        flags.allow_bf16_reduced_precision_reduction = True
++
++
++def _memory_overlaps(a, b):
++    """Whether the address ranges of two strided tensors meet. The MLP's input and output are two halves of one block."""
++    if a.device != b.device or not a.numel() or not b.numel():
++        return False
++    span = lambda t: (sum((n - 1) * s for n, s in zip(t.shape, t.stride())) + 1) * t.element_size()
++    return a.data_ptr() < b.data_ptr() + span(b) and b.data_ptr() < a.data_ptr() + span(a)
++
++
++def _decode_lora_first_ok(X, W, A, B, out):
++    """One token of a plain 16-bit layer, no gradient: the order below may write the LoRA before the base product."""
++    return (
++        _DECODE_LORA_FIRST
++        and not _is_compiling()
++        and not (
++            torch.is_grad_enabled() and (X.requires_grad or A.requires_grad or B.requires_grad)
++        )
++        and _lora_fused_ok(W, None, X.dtype)
++        and not _shim_autocast_mismatch(X)
++        and not _functorch_active()
++        and not _lora_subclass(X, W, A, B, out)
++        and X.is_contiguous()
++        and (
++            out is None
++            or (
++                out.dtype is X.dtype
++                and out.shape == (X.shape[0], 1, W.shape[0])
++                and not any(_memory_overlaps(out, t) for t in (X, W, A, B))
++            )
++        )
++    )
++
++
+ def fast_linear_forward(
+     proj,
+     X,
+@@ -2572,8 +2622,32 @@ def fast_linear_forward(
+                 fused += bias
+             return fused
+ 
++    lora_added = False
+     if W_quant is None:
+-        out = torch_matmul(X, W.t(), out = out)
++        if (
++            lora_A is not None
++            and lora_B is not None
++            and _decode_lora_first_ok(X, W, lora_A, lora_B, out)
++        ):
++            # The LoRA first, the base GEMM adds onto it: one rounding. Added to a rounded base product, most of a young
++            # adapter is lost, and GRPO samples from nearly the base model.
++            if lora_cast is None:
++                lora_cast = _fast_lora_weights(lora_A, lora_B, X.dtype)
++            A, B = lora_cast
++            if out is None:
++                out = torch.empty((bsz, 1, W.shape[0]), dtype = X.dtype, device = X.device)
++            flat, rows = out.view(bsz, -1), X.view(bsz, in_dim)
++            if bsz == 1:
++                temp_lora = torch_mv(A, rows[0], out = temp_lora)
++                flat[0].addmv_(B, temp_lora, alpha = lora_S, beta = 0)
++            else:
++                temp_lora = torch_mm(rows, A.t(), out = temp_lora)
++                flat.addmm_(temp_lora, B.t(), alpha = lora_S, beta = 0)
++            with _full_bf16_reduction(bsz):
++                flat.addmm_(rows, W.t())
++            lora_added = True
++        else:
++            out = torch_matmul(X, W.t(), out = out)
+     elif type(W_quant) is NVFP4QuantState:
+         # Bias is added once below.
+         out = nvfp4_linear(X, W, W_quant.scale, W_quant.global_scale)
+@@ -2635,7 +2709,7 @@ def fast_linear_forward(
+         # Matmul under another autocast returns that dtype; LoRA and buffers need X.dtype.
+         out = out.to(X.dtype)
+ 
+-    if lora_A is not None:
++    if lora_A is not None and not lora_added:
+         out_dim = out.shape[2]
+         dtype = X.dtype
+ 
