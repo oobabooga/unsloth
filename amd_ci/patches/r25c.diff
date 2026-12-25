@@ -1,0 +1,148 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index a07056ff485..3c4c21b22be 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -3824,7 +3824,8 @@ def _release_for_untiled(
+     if short <= 0:
+         return True, None
+     resident = resident_group_mib(state_pipe)
+-    if short > resident:
++    # On a Ryzen AI PC the streamed weights would take the RAM that the limit keeps free.
++    if short > resident or rocm_card_room.ram_is_limited():
+         return False, None
+     restore: Optional[Callable[[], None]] = None
+     try:
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index 9d242f8d8fb..b88e41e4199 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -30,7 +30,7 @@ _DONE_ATTR = "_unsloth_card_room_done"
+ _LOCK = threading.Lock()
+ # card -> [renders inside, limit still set, lifted for a clip's decode, the limit]
+ _LIMITED: dict[int, list] = {}
+-# Pictures inside ``shared_ram_room`` with its limit set.
++# Pictures inside ``shared_ram_room`` with its limit set: (card, bytes PyTorch may hold).
+ _RAM_LIMITED: list = []
+ # The driver counts memory PyTorch gave back as used for about 10 ms more (R9700, up to 8 GB at once): a limit from such
+ # a reading refuses requests on a card with room. So a jump over the last settled reading is read again until it falls.
+@@ -160,7 +160,7 @@ def over_limit_bytes(device: Any = None) -> int:
+     """Bytes the driver reports free that a limit set here keeps from PyTorch; 0 without one. A tile size or a batch
+     picked from free memory alone does not fit the limit. More than what is free when PyTorch holds more than the
+     limit: its unused cache, which callers count as free, is then not all usable."""
+-    if not _LIMITED:
++    if not _LIMITED and not _RAM_LIMITED:
+         return 0
+     import torch
+ 
+@@ -169,10 +169,14 @@ def over_limit_bytes(device: Any = None) -> int:
+         return 0
+     index = torch.cuda.current_device() if dev.index is None else dev.index
+     entry = _LIMITED.get(index)
+-    if entry is None or not entry[1]:
++    limits = [limit for card, limit in _RAM_LIMITED if card == index]
++    on_card = entry is not None and entry[1]
++    if not limits and not on_card:
+         return 0
+     free, total = torch.cuda.mem_get_info(device)
+-    left = int(entry[3] * int(total)) - int(torch.cuda.memory_reserved(index))
++    if on_card:
++        limits.append(int(entry[3] * int(total)))
++    left = min(limits) - int(torch.cuda.memory_reserved(index))
+     return max(0, int(free) - left)
+ 
+ 
+@@ -319,7 +323,7 @@ def shared_ram_room(state: Any) -> Iterator[None]:
+     """Around one picture of a model that an integrated GPU keeps in the RAM beside its pool (``apu_pool_offload_fits``).
+     The pool is RAM too, and PyTorch's cache would fill it: Z-Image-Turbo held 14 GB for a need of 10 GB. At this limit
+     PyTorch gives the cache back first, then the decode tiles, instead of the PC swapping."""
+-    before = index = None
++    before = index = entry = None
+     try:
+         if getattr(state, "offload_policy", None) not in (None, "none") and not _off():
+             import torch
+@@ -339,17 +343,18 @@ def shared_ram_room(state: Any) -> Iterator[None]:
+                 read = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+                 old = float(read(index)) if callable(read) else 1.0
+                 total = torch.cuda.get_device_properties(index).total_memory
+-                limit = (torch.cuda.memory_reserved(index) + room) / int(total)
+-                torch.cuda.set_per_process_memory_fraction(min(old, limit), index)
++                limit = min(old, (torch.cuda.memory_reserved(index) + room) / int(total))
++                torch.cuda.set_per_process_memory_fraction(limit, index)
+                 before = old
+-                _RAM_LIMITED.append(1)
++                entry = (index, int(limit * int(total)))
++                _RAM_LIMITED.append(entry)
+     except Exception as exc:  # noqa: BLE001 - render without it
+         logging.getLogger(__name__).debug("diffusion.rocm_room: RAM limit not set (%s)", exc)
+     try:
+         yield
+     finally:
+         if before is not None:
+-            _RAM_LIMITED.pop()
++            _RAM_LIMITED.remove(entry)
+             with contextlib.suppress(Exception):
+                 torch.cuda.set_per_process_memory_fraction(before, index)
+ 
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_offload.py b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+index 76ae7bb8e1c..226c008321b 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_offload.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+@@ -378,13 +378,57 @@ def test_a_stopped_picture_gives_the_limit_back(monkeypatch):
+     assert not rocm_card_room.ram_is_limited()
+ 
+ 
++def test_the_decode_plans_with_the_limit(monkeypatch):
++    import torch
++
++    from core.inference import host_pinning, rocm_card_room
++
++    _pc(monkeypatch, ram_free_gib = 14)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++    held = [2 << 30]
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: held[0])
++    monkeypatch.setattr(
++        torch.cuda, "get_per_process_memory_fraction", lambda *a: 1.0, raising = False
++    )
++    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *a: None)
++    total = torch.cuda.get_device_properties(0).total_memory
++    driver = lambda *a: (total - held[0], total)  # noqa: E731
++    monkeypatch.setattr(torch.cuda, "mem_get_info", driver)
++    state = types.SimpleNamespace(offload_policy = "group", device = "cuda")
++    with rocm_card_room.render_room(state):
++        for held[0] in (2 << 30, 5 << 30):  # 14 free - 4 for the system = 10 more than the 2 held
++            for device in ("cuda", "cuda:0", 0, None):
++                assert rocm_card_room.mem_get_info(device) == ((12 << 30) - held[0], total)
++        assert rocm_card_room.mem_get_info("cuda:1") == driver()
++        with rocm_card_room.render_room(state, counts = False):  # Hires fix inside a picture
++            pass
++        assert rocm_card_room.mem_get_info("cuda")[0] == (12 << 30) - held[0]
++    assert rocm_card_room.mem_get_info("cuda") == driver()
++
++
++@pytest.mark.parametrize("limited", [True, False])
++def test_an_untiled_decode_moves_no_weights_into_limited_ram(monkeypatch, limited):
++    from core.inference import diffusion, rocm_card_room
++
++    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [(0, 8 << 30)] if limited else [])
++    monkeypatch.setattr(diffusion, "resident_group_mib", lambda pipe: 6000)
++    moved = []
++    monkeypatch.setattr(
++        diffusion, "release_resident_groups", lambda *a, **k: moved.append(1) or (lambda: None)
++    )
++    short = lambda: 0 if moved else 1000  # noqa: E731
++    untiled, _restore = diffusion._release_for_untiled(None, short, "cuda", None, "a decode")
++    assert untiled is bool(moved) is not limited
++
++
+ @pytest.mark.parametrize("limited", [True, False])
+ def test_a_decode_short_of_memory_moves_no_weights_into_limited_ram(monkeypatch, limited):
+     import torch
+ 
+     from core.inference import diffusion_vae_oom, rocm_card_room
+ 
+-    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [1] if limited else [])
++    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [(0, 8 << 30)] if limited else [])
+     session = diffusion_vae_oom.DecodeSession.__new__(diffusion_vae_oom.DecodeSession)
+     session.device, session.freed, session.log = torch.device("cuda"), False, []
+     for name in ("_hook_torchao_resident", "_release_groups"):
