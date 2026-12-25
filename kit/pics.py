@@ -3,7 +3,10 @@ For CUDA on Linux LD_LIBRARY_PATH must hold the CUDA 13 runtime. Environment: PA
 seq     four pictures of the same size, one after the other in one server with a text chat in between, the first one again; against each one alone in a fresh server. The fault of b13683-mix-ca6b126: only the first is right.
 slots   the same pictures while a long text is written in the other slot.
 shapes  a portrait and a landscape picture with as many tokens in ONE request, both orders; against the same request with every picture encoded by itself (--mtmd-batch-max-tokens 0). Control: MTMD_BATCH_CHECK_SHAPE=0 (row 757).
-WRONG: the answer misses what the reference names, or a log probability of the 20 best first tokens is more than 0.5 off (slots: 1.0, because the text beside it changes how the prompt is split; b13656-mix-4a00bd3 reaches 0.416 there on a T4, the fault shares not one of the 20 tokens). A picture that the reference itself misreads counts only by the probabilities (NOTE).
+RULE (fixed 12-25 07:50 PST, before any run of the hotfix), the same for all parts: WRONG = the answer misses what the reference names, or its probabilities are others: over the tokens that both replies share, plus the first one that
+differs, the share of probability that moved (half the sum of |p - q| over the 20 best tokens) is above 0.3 somewhere. Measured on the first token: the fault 0.93 to 0.97, healthy runs at most 0.10 (two slots, T4 and CPU; the largest
+log probability of a tail token can differ by 1.4 there, in b13656-mix-4a00bd3 and b13683-mix-ca6b126 alike: another split of the prompt). A picture that the reference itself misreads counts only by the probabilities (NOTE).
+NOISE lines (no verdict): the slots part again with another text beside the pictures.
 The card must hold the model: every server log needs a "CUDA0 / Vulkan0 / ROCm0 / MTL0 model buffer size" of more than 100 MiB, else the run is VOID (exit 2). WANT=CUDA (Vulkan, ROCm, MTL) asks for that one, WANT=cpu switches it off.
 The last line of a run is "VERDICT PICS NAME ALL PASS" or "... ALL NOT GREEN"; exit 0 / 1 (2 = VOID: server did not start, or no card)."""
 import base64, json, math, os, re, socket, struct, subprocess, sys, threading, time, urllib.request, zlib
@@ -27,7 +30,7 @@ def http(p, b=None, t=900): return json.load(urllib.request.urlopen(urllib.reque
 def ask(g, q=None, n=48):
     ps = g if isinstance(g, (list, tuple)) else [g] if g else []; m = [dict(type="image_url", image_url=dict(url="data:image/png;base64," + x)) for x in ps] + [dict(type="text", text=q or (Q if ps else "Name three colours."))]
     j = http("/v1/chat/completions", dict(messages=[dict(role="user", content=m)], max_tokens=n, temperature=0, seed=42, cache_prompt=False, logprobs=True, top_logprobs=20, chat_template_kwargs=dict(enable_thinking=False)))["choices"][0]
-    L = j["logprobs"]["content"]; return {"text": ((j["message"].get("reasoning_content") or "") + " " + (j["message"].get("content") or "")).strip(), "first": {t["token"]: t["logprob"] for t in L[0]["top_logprobs"]}}
+    L = j["logprobs"]["content"]; return {"text": ((j["message"].get("reasoning_content") or "") + " " + (j["message"].get("content") or "")).strip(), "tok": [x.get("token") for x in L], "top": [{t["token"]: t["logprob"] for t in x["top_logprobs"]} for x in L]}
 def free():
     with socket.socket() as x: x.bind(("127.0.0.1", 0)); return x.getsockname()[1]
 def server(name, run, more=(), env=""):
@@ -51,17 +54,21 @@ def server(name, run, more=(), env=""):
     if want.lower() != "cpu" and sum(m for n, m in g if want in ("", n)) <= 100: print("VERDICT PICS %s ALL VOID: server %s did not put the model on the card (%s)" % (N, name, g), flush=True); sys.exit(2)
     return r
 right = lambda t, w: all(re.search(x, t.lower().replace("\n", " ")) for x in w); PARTS = os.environ.get("PARTS", "seq,slots,shapes").split(","); ALL = []; short = lambda t, n=90: t[:n].replace("\n", " ")
-def far(a, b): q = [t for t in a["first"] if t in b["first"]]; return max([abs(a["first"][t] - b["first"][t]) for t in q] or [99])
+def tv(p, q): f = lambda d, t: math.exp(d[t]) if t in d else 0.0; return 0.5 * sum(abs(f(p, t) - f(q, t)) for t in set(p) | set(q))
+def far(a, b):   # (largest share of probability that moved over the common start of both replies and the first token after it, number of tokens compared)
+    n = 0
+    while n < min(len(a["tok"]), len(b["tok"])) and a["tok"][n] == b["tok"][n]: n += 1
+    k = min(n + 1, len(a["top"]), len(b["top"])); return max([tv(a["top"][i], b["top"][i]) for i in range(k)] or [1.0]), k
 GOOD = []
 def one(part, what, a, b, w, bad):
-    d = far(a, b); good = right(a["text"], w); GOOD.append(good); ok = d <= (1.0 if part == "slots" else 0.5) and (right(b["text"], w) or not good); print("PICS %s %s, %s: %s, difference %.3f%s | reference: %s | here: %s" % (N, part, what, "ok" if ok else "WRONG", d, "" if good else " NOTE: the reference misreads it too", short(a["text"], 150), short(b["text"], 150)), flush=True)
+    d, k = far(a, b); good = right(a["text"], w); GOOD.append(good); ok = d <= 0.3 and (right(b["text"], w) or not good); print("PICS %s %s, %s: %s, moved %.3f (%d tokens)%s | reference: %s | here: %s" % (N, part, what, "ok" if ok else "WRONG", d, k, "" if good else " NOTE: the reference misreads it too", short(a["text"], 150), short(b["text"], 150)), flush=True)
     if not ok: bad.append(what)
 def end(part, bad): ALL.append("FAIL: " + ", ".join(bad) if bad else "PASS" if any(GOOD) else "VOID: the reference misreads every picture"); GOOD.clear(); print("VERDICT PICS %s %s %s" % (N, part, ALL[-1]), flush=True)
-def slots():
+def slots(ask1="Tell a long story about a lighthouse, part %d."):
     stop = []; seen = []; err = []
     def text():
         try:
-            while not stop: seen.append(ask(None, "Tell a long story about a lighthouse, part %d." % (len(seen) + 1), 300)["text"])
+            while not stop: seen.append(ask(None, ask1 % (len(seen) + 1), 300)["text"])
         except Exception as x: err.append(repr(x)[:200])
     t = threading.Thread(target=text, daemon=True); t.start(); time.sleep(2); r = [ask(P[i][1]) for i in (0, 1, 2, 3, 0)]; stop.append(1); t.join(300); return r, seen, err
 if {"seq", "slots"} & set(PARTS): ref = [server("fresh_%d" % i, lambda g=g: ask(g)) for i, (n, g, w) in enumerate(P)]
@@ -75,6 +82,9 @@ if "slots" in PARTS:
     for k, i in enumerate((0, 1, 2, 3, 0)): one("slots", "%s (%d)" % (P[i][0], k + 1), ref[i], got[k], P[i][2], bad)
     odd = [t for t in seen if len(t.split()) > 60 and len(set(t.lower().split())) < 0.25 * len(t.split())]; print("PICS %s slots: %d texts ran beside the pictures, %d repeat themselves, errors %s | %s" % (N, len(seen), len(odd), err, short(seen[0] if seen else "")))
     if err or odd or not seen: bad.append("the text beside the pictures")
+    if os.environ.get("CONTROL", "1") != "0":
+        x = server("slots_other", lambda: slots("List many facts about the planet Jupiter, part %d."), ("--parallel", "2", "--kv-unified"))[0]
+        for k, i in enumerate((0, 1, 2, 3, 0)): print("NOISE %s slots, %s (%d): other text beside it: moved %.3f against the reference, %.3f against the first text | %s" % (N, P[i][0], k + 1, far(ref[i], x[k])[0], far(got[k], x[k])[0], short(x[k]["text"])))
     end("slots", bad)
 if "shapes" in PARTS:
     F = lambda land: [("circle", 160, 240, 90, R), ("square", 480, 240, 90, B), ("triangle", 800, 240, 100, G)] if land else [("circle", 240, 160, 90, R), ("square", 240, 480, 90, B), ("triangle", 240, 800, 100, G)]
@@ -83,6 +93,6 @@ if "shapes" in PARTS:
     a = server("shapes_single", run, ("--mtmd-batch-max-tokens", "0")); b = server("shapes", run); json.dump([a, b], open(O + "/shapes.json", "w"), indent=1)
     for (what, _, _), x, y in zip(todo, a, b): one("shapes", what, x, y, ("red.*blue.*green",), bad)
     if os.environ.get("CONTROL", "1") != "0":
-        for (what, _, _), x, y in zip(todo, a, server("shapes_off", run, (), "MTMD_BATCH_CHECK_SHAPE=0")): print("CONTROL %s shapes, %s, check off: difference %.3f | %s" % (N, what, far(x, y), short(y["text"], 150)))
+        for (what, _, _), x, y in zip(todo, a, server("shapes_off", run, (), "MTMD_BATCH_CHECK_SHAPE=0")): print("CONTROL %s shapes, %s, check off: moved %.3f | %s" % (N, what, far(x, y)[0], short(y["text"], 150)))
     end("shapes", bad)
 g = bool(ALL) and all(v == "PASS" for v in ALL); print("VERDICT PICS %s ALL %s" % (N, "PASS" if g else "NOT GREEN: " + " | ".join(v[:80] for v in ALL)), flush=True); sys.exit(0 if g else 1)
