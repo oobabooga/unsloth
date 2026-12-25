@@ -67,14 +67,14 @@ def main():
     with cf.ThreadPoolExecutor(5) as e: R = list(e.map(lambda f: V.fetch(f[0], F.P(f[1]), f[2]), L))
     [log(*x) for x in R]; assert all(x[0] for x in R), "download"; M = F.P("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"); vd = os.path.join(W, "bins", "vk"); tarfile.open(F.P("v.tgz")).extractall(vd); vd = os.path.dirname(glob.glob(vd + "/**/llama-server", recursive=True)[0]); n = a1 - a0 + 1
     e = {k: v for k, v in os.environ.items() if not k.startswith(("GGML_", "LLAMA_"))}; e.update(LD_LIBRARY_PATH=vd, VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/radeon_icd.json"); lf = O + "/srv_vulkan.log"
-    p = subprocess.Popen([vd + "/llama-server", "-m", M, "--parallel", str(n), "-c", str(n * (T + 4096)), "--flash-attn", "on", "--no-context-shift", "-ngl", "99", "--fit", "off", "--jinja", "--cache-ram", "0", "--host", "127.0.0.1", "--port", str(PORT)], stdout=open(lf, "w"), stderr=subprocess.STDOUT, env=e)
+    dv = subprocess.run([vd + "/llama-server", "--list-devices"], capture_output=True, text=True, errors="replace", env=e, timeout=120); dv = dv.stdout + dv.stderr; log("devices", dv[-600:]); assert "Vulkan0" in dv and "llvmpipe" not in dv, "no Radeon under Vulkan"
+    p = subprocess.Popen([vd + "/llama-server", "--verbosity", "4", "-m", M, "--parallel", str(n), "-c", str(n * (T + 4096)), "--flash-attn", "on", "--no-context-shift", "-ngl", "99", "--fit", "off", "--jinja", "--cache-ram", "0", "--host", "127.0.0.1", "--port", str(PORT)], stdout=open(lf, "w"), stderr=subprocess.STDOUT, env=e)
     try:
         for _ in range(600):
             assert p.poll() is None, open(lf, errors="replace").read()[-600:]
             try:
                 if http("/health", t=3).get("status") == "ok": break
             except Exception: time.sleep(0.5)  # noqa: BLE001
-        s = open(lf, errors="replace").read(); assert "Vulkan0" in s and "llvmpipe" not in s, "no Radeon under Vulkan: " + s[:800]
         with cf.ThreadPoolExecutor(n) as ex: Q = list(ex.map(lambda k: history(k, O), range(a0, a1 + 1)))
         [log("history", os.path.basename(f), "turns", t, "scored reply tokens", c) for f, t, c in Q]
     finally: p.kill(); p.wait()
