@@ -1,0 +1,415 @@
+diff --git a/studio/backend/core/inference/diffusion_lora_quant_merge.py b/studio/backend/core/inference/diffusion_lora_quant_merge.py
+index abaef553a8b..3d54ef07234 100644
+--- a/studio/backend/core/inference/diffusion_lora_quant_merge.py
++++ b/studio/backend/core/inference/diffusion_lora_quant_merge.py
+@@ -10,2 +10,3 @@ import os
+ from dataclasses import dataclass, field
++from types import SimpleNamespace
+ from typing import Any, Optional
+@@ -23,2 +24,6 @@ INCREMENTAL_ENV = "UNSLOTH_DIFFUSION_LORA_INCREMENTAL_REMERGE"
+ 
++class LoraMergeError(ValueError):
++    """The LoRA does not fit the quantized model it is merged into."""
++
++
+ def enabled() -> bool:
+@@ -65,3 +70,3 @@ def _weight_kind(weight: Any) -> Optional[str]:
+     name = type(weight).__name__
+-    if name in ("Float8Tensor", "Int8Tensor"):
++    if name in ("Float8Tensor", "Int8Tensor", "HostedInt8Parts"):
+         qdata, scale = getattr(weight, "qdata", None), getattr(weight, "scale", None)
+@@ -379,2 +384,45 @@ def merge(
+ 
++def _check_terms(name: str, terms: list, shape: tuple) -> None:
++    """Raises LoraMergeError unless every (A, B, scale) of ``terms`` multiplies to a weight of ``shape``."""
++    for a, b, _scale in terms:
++        if a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[1]:
++            raise LoraMergeError(
++                f"LoRA for {name} has factors {tuple(a.shape)} and {tuple(b.shape)} that do not multiply"
++            )
++        if (b.shape[0], a.shape[1]) != tuple(shape):
++            raise LoraMergeError(
++                f"LoRA for {name} is {(b.shape[0], a.shape[1])}, the layer is {tuple(shape)}"
++            )
++
++
++def merge_parts_(parts: dict, deltas: dict, groups: dict, device: Any, home: Any) -> int:
++    """``merge_deltas_`` for a hosted int8 file read without torchao: ``parts`` maps ``<module>.weight`` to its
++    HostedInt8Parts, ``groups`` a rotated module to its ConvRot group. One layer at a time on ``device``; a merged layer
++    gets its own memory on ``home``, every other one stays a view of the file."""
++    import torch
++
++    layers = []
++    for name, terms in deltas.items():
++        part = parts.get(name + ".weight")
++        if part is None:
++            raise LoraMergeError(f"LoRA layer {name} names no quantized Linear of this model")
++        _check_terms(name, terms, part.qdata.shape)
++        layers.append(
++            _Layer(
++                SimpleNamespace(weight = part),
++                groups.get(name, 0),
++                name,
++                terms = [_Term("", "lora", a, b, s) for a, b, s in terms],
++            )
++        )
++    for index, entry in enumerate(layers):
++        part = entry.module.weight
++        # clone first: a card copy straight from the private file mapping turns its pages into process memory
++        part.qdata = part.qdata.clone().to(device)
++        part.scale = part.scale.clone().to(device, torch.float32).reshape(-1, 1)
++        _apply(layers, {"": 1.0}, device, only = {index})
++        part.qdata, part.scale = part.qdata.to(home), part.scale.to(home)
++    return len(layers)
++
++
+ def merge_deltas_(root: Any, deltas: dict, device: Any) -> int:
+@@ -392,13 +440,4 @@ def merge_deltas_(root: Any, deltas: dict, device: Any) -> int:
+         ):
+-            raise ValueError(f"LoRA layer {name} names no quantized Linear of this model")
+-        for a, b, _scale in terms:
+-            if a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[1]:
+-                raise ValueError(
+-                    f"LoRA for {name} has factors {tuple(a.shape)} and {tuple(b.shape)} that do not multiply"
+-                )
+-            if (b.shape[0], a.shape[1]) != (module.out_features, module.in_features):
+-                raise ValueError(
+-                    f"LoRA for {name} is {(b.shape[0], a.shape[1])}, the layer is "
+-                    f"{(module.out_features, module.in_features)}"
+-                )
++            raise LoraMergeError(f"LoRA layer {name} names no quantized Linear of this model")
++        _check_terms(name, terms, (module.out_features, module.in_features))
+         layers.append(
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index aee2164872b..6f2fd54d551 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -5210,5 +5210,7 @@ def explicit_scheme_refusal(
+     """Why an explicit ``scheme`` cannot run as asked (resolve_dit_scheme would silently downgrade), or None.
+-    ``repo_id`` / ``has_lora``: the RDNA route reads only the hosted file, never a local folder or a LoRA load."""
++    ``repo_id`` / ``has_lora``: the RDNA route reads only the hosted file, never a local folder, and merges a LoRA only
++    while ``UNSLOTH_DIFFUSION_HOSTED_INT8_LORA`` is on."""
+     import torch
+ 
++    from .diffusion_denoiser_prequant import hosted_int8_loras_enabled
+     from .diffusion_precision import torchao_quantize_importable
+@@ -5222,3 +5224,3 @@ def explicit_scheme_refusal(
+         scheme == "int8"
+-        and not has_lora
++        and (not has_lora or hosted_int8_loras_enabled())
+         and not (repo_id and os.path.isdir(str(repo_id)))
+@@ -6213,4 +6215,2 @@ def hosted_dit_lora_refusal(keys: Sequence[str]) -> Optional[str]:
+ def hosted_dit_takes_loras(sources: Sequence[Any], hf_token: Optional[str] = None) -> bool:
+-    from core._torchao_stub import torch_is_rocm
+-
+     from .diffusion_denoiser_prequant import hosted_int8_loras_enabled
+@@ -6220,3 +6220,3 @@ def hosted_dit_takes_loras(sources: Sequence[Any], hf_token: Optional[str] = Non
+         return True
+-    if not hosted_int8_loras_enabled() or torch_is_rocm():
++    if not hosted_int8_loras_enabled():
+         return False
+@@ -8119,2 +8119,4 @@ def stage_minimax_h3_image_downloads(
+     if include_dit and not dit_entries:
++        if loras and scheme in QUANT_SCHEMES and not torchao_quantize_importable():
++            return None  # the load refuses this LoRA here: do not fetch 66 GB first
+         _announce(on_dit_source, None)
+@@ -8518,2 +8520,3 @@ def load_minimax_h3_image_pipeline(
+                 cancel_event = cancel_event,
++                lora_deltas = lora_deltas,
+                 logger = logger,
+@@ -8521,2 +8524,9 @@ def load_minimax_h3_image_pipeline(
+             if transformer is not None:
++                merged = int(getattr(transformer, "_unsloth_lora_merged_layers", 0))
++                if merged:
++                    logger.info(
++                        "diffusion.minimax_h3_image: %d LoRA(s) merged into %d int8 Linears of the hosted DiT",
++                        len(loras),
++                        merged,
++                    )
+                 follow_compute_dtype(transformer, dtype)
+@@ -8528,2 +8538,3 @@ def load_minimax_h3_image_pipeline(
+                     "bytes_read": 0,
++                    "lora_merged_layers": merged,
+                 }
+@@ -8616,2 +8627,7 @@ def load_minimax_h3_image_pipeline(
+                 )
++            if loras and not hosted_reachable:
++                raise RuntimeError(
++                    "MiniMax-H3-Image: this LoRA trains layers that the int8 model file does not hold as int8, and "
++                    "this install has no torchao to quantize the release with. Load it as bf16 instead."
++                )
+             raise RuntimeError(
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+index a9740212699..f4516056c6b 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_rdna.py
+@@ -265,2 +265,3 @@ def load_h3_image_rdna_transformer(
+     cancel_event: Optional[Any] = None,
++    lora_deltas: Optional[dict] = None,
+     logger: Any = None,
+@@ -269,3 +270,5 @@ def load_h3_image_rdna_transformer(
+     (placed on ``device`` when ``keep_on_device`` is True, else left on CPU for ``PLACE_STREAM`` / ``PLACE_SEQUENTIAL``),
+-    or None (the caller keeps its torchao / dense load). Raises only an allocation failure."""
++    or None (the caller keeps its torchao / dense load). ``lora_deltas`` (``read_lora_deltas``) are merged into the
++    codes. Raises only an allocation failure or a LoRA that does not fit the model."""
++    from .diffusion_lora_quant_merge import LoraMergeError
+     try:
+@@ -279,2 +282,3 @@ def load_h3_image_rdna_transformer(
+             native_config_transformer_class,
++            native_lora_deltas,
+         )
+@@ -308,2 +312,11 @@ def load_h3_image_rdna_transformer(
+         h3_image_prepare_prequant_model(logger)(model, meta)
++        if lora_deltas:
++            try:
++                lora_deltas = native_lora_deltas(
++                    lora_deltas,
++                    int(model.config.num_attention_heads),
++                    int(model.config.attention_head_dim),
++                )
++            except ValueError as exc:
++                raise LoraMergeError(str(exc)) from exc
+         keep_conditioning_quant = os.environ.get(QUANT_CONDITIONING_ENV, "").strip() == "1"
+@@ -320,2 +333,3 @@ def load_h3_image_rdna_transformer(
+             keep_on_device = keep_on_device,
++            lora_deltas = lora_deltas,
+         )
+@@ -331,2 +345,4 @@ def load_h3_image_rdna_transformer(
+         return model
++    except LoraMergeError:
++        raise  # the released shards would refuse it too, after a 66 GB download
+     except Exception as exc:  # noqa: BLE001 - an unusable file keeps the caller's load
+@@ -361,2 +377,3 @@ def read_hosted_rdna_linears(
+     keep_on_device: bool = True,
++    lora_deltas: Optional[dict] = None,
+ ) -> Optional[tuple]:
+@@ -367,4 +384,4 @@ def read_hosted_rdna_linears(
+     native Linears probed for ``device`` so the DiT streamers move its buffers per block. Returns ``(model, native,
+-    quantised)``, or None with the reason passed to ``log(level, message)``. Shared by MiniMax-H3-Image and MiniMax-H3
+-    video."""
++    quantised)``, or None with the reason passed to ``log(level, message)``. ``lora_deltas`` ({module: [(A, B, scale)]})
++    are merged into the codes first. Shared by MiniMax-H3-Image and MiniMax-H3 video."""
+     import torch
+@@ -410,5 +427,14 @@ def read_hosted_rdna_linears(
+         return None
++    dev = torch.device(device)
++    merged = 0
++    if lora_deltas:
++        from .diffusion_lora_quant_merge import merge_parts_
++        merged = merge_parts_(
++            parts, lora_deltas, dict.fromkeys(rotated, group), dev, dev if keep_on_device else "cpu"
++        )
++        for fqn in lora_deltas:
++            part = parts[fqn + ".weight"]
++            state[fqn + _QDATA], state[fqn + _SCALE] = part.qdata, part.scale
+     del parts
+     native = native_linear_class()
+-    dev = torch.device(device)
+     dense_rotated: list = []
+@@ -470,2 +496,3 @@ def read_hosted_rdna_linears(
+         model._unsloth_prequant_path = path
++        model._unsloth_lora_merged_layers = merged
+     except Exception:  # noqa: BLE001 - labels only
+diff --git a/studio/backend/tests/test_h3_image_radeon_lora.py b/studio/backend/tests/test_h3_image_radeon_lora.py
+new file mode 100644
+index 00000000000..e1274d5463b
+--- /dev/null
++++ b/studio/backend/tests/test_h3_image_radeon_lora.py
+@@ -0,0 +1,187 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3-Image with a LoRA on Radeon: merged into the hosted int8 DiT, on Linux and with Windows' torchao stub."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("accelerate")
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import test_h3_image_hosted_int8_lora as L  # noqa: E402
++from test_h3_image_rdna_w8a8 import (  # noqa: E402
++    GROUP,
++    KILL_ENVS,
++    REPO,
++    _fake_rocm,
++    _hadamard,
++    _stub_torchao,
++    _write_hosted,
++)
++
++from core.inference import diffusion_minimax_h3_image as h3i  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_rdna as R  # noqa: E402
++from core.inference import diffusion_prequant as prequant  # noqa: E402
++from core.inference.diffusion import DiffusionBackend  # noqa: E402
++
++release = L.release
++HEADS, HEAD_DIM = int(L.CFG["num_attention_heads"]), int(L.CFG["attention_head_dim"])
++on_both = pytest.mark.parametrize("stubbed", [False, True], ids = ["linux", "windows_stub"])
++
++
++@pytest.fixture(autouse = True)
++def _env(monkeypatch):
++    for env in (*KILL_ENVS, "UNSLOTH_DIFFUSION_HOSTED_INT8_LORA"):
++        monkeypatch.delenv(env, raising = False)
++
++
++@on_both
++@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
++@pytest.mark.parametrize("make, planned", [(L._studio, "int8"), (L._modulation, None)])
++def test_the_plan_with_a_lora_reads_the_int8_file(
++    tmp_path, monkeypatch, arch, stubbed, make, planned
++):
++    _fake_rocm(monkeypatch, arch = arch)
++    _stub_torchao(monkeypatch, stubbed)
++    L._hub(monkeypatch, make(tmp_path / "x.safetensors"))
++    plan = DiffusionBackend.__new__(DiffusionBackend)._h3_image_plan_with_loras
++    assert plan(L.FAM, "int8", [("me/style", 0.8)], "tok") == planned
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_HOSTED_INT8_LORA", "0")
++    assert plan(L.FAM, "int8", [("me/style", 0.8)], "tok") is None
++
++
++@pytest.fixture
++def radeon(release, monkeypatch, tmp_path):
++    """``load(lora path or None, quant)`` through the RDNA route on the CPU; ``fetched`` lists the patterns asked for."""
++    root, te = release
++    hosted = tmp_path / "MiniMax-H3-Image-INT8-ConvRot.safetensors"
++    ref, rotated = _write_hosted(hosted, REPO)
++    fetched = []
++    monkeypatch.setenv(h3i.ALLOW_ANY_DEVICE_ENV, "1")
++    monkeypatch.setattr("core.inference.diffusion_convrot.DEFAULT_CONVROT_GROUPSIZE", GROUP)
++    monkeypatch.setattr(R, "_resolve_hosted_path", lambda *_a, **_k: str(hosted))
++    monkeypatch.setattr(
++        prequant,
++        "_load_transformer_config",
++        lambda cls, *_a, **_k: cls.load_config(str(root), subfolder = "transformer"),
++    )
++    monkeypatch.setattr(h3i, "_rdna_reason", lambda *_a, **_k: R.RDNA_H3_IMAGE_W8A8_REASON)
++    monkeypatch.setattr(h3i, "resolve_dit_scheme", lambda *_a, **_k: ("int8", "int8 requested"))
++    monkeypatch.setattr(h3i, "_hub_files", lambda _r, p, **_k: fetched.append(tuple(p)) or root)
++
++    def released(*_a, **_k):
++        raise RuntimeError("released DiT")
++
++    monkeypatch.setattr(h3i, "load_h3_image_transformer", released)
++
++    def load(path):
++        return h3i.load_minimax_h3_image_pipeline(
++            REPO,
++            device = "cpu",
++            dtype = torch.bfloat16,
++            text_encoder = te.to(torch.bfloat16),
++            loras = [(path, 0.5)] if path else [],
++            _pre_staged = True,
++        )
++
++    load.ref, load.rotated, load.fetched = ref, set(rotated), fetched
++    return load
++
++
++@on_both
++@pytest.mark.parametrize("make", [L._studio, L._ai_toolkit, L._kohya])
++def test_a_load_merges_the_lora_into_the_native_linears(
++    radeon, monkeypatch, tmp_path, make, stubbed
++):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, stubbed)
++    path = make(tmp_path / "x.safetensors")
++    pipe = radeon(path)
++    assert tuple(h3i.H3_IMAGE_DENSE_DIT_PATTERNS) not in radeon.fetched
++    assert pipe._unsloth_h3_report.layout == "hosted_native_w8a8_rdna"
++    deltas = h3i.native_lora_deltas(h3i.read_lora_deltas([(path, 0.5)]), HEADS, HEAD_DIM)
++    assert pipe._unsloth_h3_lora_layers == len(deltas) > 0
++
++    def dense(w, name):
++        if name not in radeon.rotated:
++            return w
++        return (w.reshape(w.shape[0], -1, GROUP) @ _hadamard(GROUP)).reshape(w.shape)
++
++    for name, (codes, scale, _bias) in radeon.ref.items():
++        module = pipe.transformer.get_submodule(name)
++        native = hasattr(module, "weight_q")
++        if name not in deltas:
++            if native:
++                assert torch.equal(module.weight_q, codes), name
++                assert torch.equal(module.weight_scale.view(torch.float32), scale.reshape(-1)), name
++            continue
++        got = (
++            module.weight_q.float() * module.weight_scale.view(torch.float32).reshape(-1, 1)
++            if native
++            else module.weight.detach().float()
++        )
++        want = dense(codes.float() * scale.reshape(-1, 1), name)
++        want = want + sum(s * b @ a for a, b, s in deltas[name])
++        assert (dense(got, name) - want).norm() / want.norm() < 0.025, name
++
++
++@on_both
++def test_a_lora_that_does_not_fit_is_named_before_any_released_file(
++    radeon, monkeypatch, tmp_path, stubbed
++):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, stubbed)
++    bad = L._factors("transformer_blocks.0.attn.to_q", L.ATTN, L.HIDDEN // 2, 9)
++    with pytest.raises(ValueError, match = "transformer_blocks.0.attn.to_q"):
++        radeon(L._file(tmp_path / "x.safetensors", bad))
++    assert tuple(h3i.H3_IMAGE_DENSE_DIT_PATTERNS) not in radeon.fetched
++
++
++def test_int8_without_torchao_refuses_a_lora_the_file_cannot_take(radeon, monkeypatch, tmp_path):
++    _fake_rocm(monkeypatch)
++    _stub_torchao(monkeypatch, True)
++    path = L._modulation(tmp_path / "x.safetensors")
++    with pytest.raises(RuntimeError, match = "this LoRA trains layers"):
++        radeon(path)
++    # the stage before it fetches nothing: no 66 GB for a load that is refused
++    from utils import hf_xet_fallback
++
++    fetched, said = [], []
++    monkeypatch.setattr(
++        hf_xet_fallback,
++        "hf_hub_download_with_xet_fallback",
++        lambda _r, name, *_a, **_k: fetched.append(name),
++    )
++    h3i.stage_minimax_h3_image_downloads(
++        REPO,
++        device = "cpu",
++        transformer_quant = "int8",
++        loras = [(path, 0.5)],
++        include_te = False,
++        listings = {REPO: {"transformer/model-00001.safetensors": 1}},
++        on_dit_source = said.append,
++    )
++    assert fetched == said == []
++
++
++def test_the_merge_leaves_the_mapped_file_alone():
++    from core.inference import diffusion_lora_quant_merge as merge
++
++    gen = torch.Generator().manual_seed(3)
++    codes = torch.randint(-127, 128, (8, 16), dtype = torch.int8, generator = gen)
++    scale = torch.rand(8, 1, generator = gen) / 100
++    kept = codes.clone(), scale.clone()
++    parts = {n + ".weight": prequant.HostedInt8Parts(codes, scale) for n in ("a", "b")}
++    term = (torch.randn(2, 16, generator = gen), torch.randn(8, 2, generator = gen), 0.5)
++    assert merge.merge_parts_(parts, {"b": [term]}, {"b": GROUP}, "cpu", "cpu") == 1
++    assert parts["a.weight"].qdata is codes
++    assert torch.equal(codes, kept[0]) and torch.equal(scale, kept[1])
++    assert parts["b.weight"].scale.shape == (8, 1)
++    assert not torch.equal(parts["b.weight"].qdata, codes)
+diff --git a/studio/backend/tests/test_h3_image_rdna_w8a8.py b/studio/backend/tests/test_h3_image_rdna_w8a8.py
+index 209001c9a83..db4f0877756 100644
+--- a/studio/backend/tests/test_h3_image_rdna_w8a8.py
++++ b/studio/backend/tests/test_h3_image_rdna_w8a8.py
+@@ -761,2 +761,5 @@ def test_preflight_refuses_what_the_rdna_route_cannot_read_under_the_stub(
+     repo = str(tmp_path) if local else REPO
++    if lora:  # merged into the hosted file, unless that is switched off
++        assert h3i.explicit_scheme_refusal("int8", "cuda", repo_id = REPO, has_lora = True) is None
++        monkeypatch.setenv("UNSLOTH_DIFFUSION_HOSTED_INT8_LORA", "0")
+     assert "torchao" in h3i.explicit_scheme_refusal("int8", "cuda", repo_id = repo, has_lora = lora)
