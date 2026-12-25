@@ -1,0 +1,648 @@
+diff --git a/tests/test_rocm_tiled_attention.py b/tests/test_rocm_tiled_attention.py
+new file mode 100644
+index 0000000000..fd1cc894b7
+--- /dev/null
++++ b/tests/test_rocm_tiled_attention.py
+@@ -0,0 +1,316 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Radeon: causal attention through Unsloth's tiled kernels (unsloth/kernels/rocm_attention.py)."""
++
++import pytest
++import torch
++
++import unsloth  # noqa: F401
++from unsloth.utils import attention_dispatch as ad
++
++ra = pytest.importorskip("unsloth.kernels.rocm_attention")
++
++
++def _keep(lengths, window = None):
++    total = sum(lengths)
++    rows = torch.arange(total)
++    document = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
++    keep = (document[:, None] == document[None, :]) & (rows[None, :] <= rows[:, None])
++    return keep if window is None else keep & (rows[None, :] > rows[:, None] - window)
++
++
++def _reference(
++    q,
++    k,
++    v,
++    keep,
++    scale = None,
++):
++    groups = q.shape[1] // k.shape[1]
++    scores = q @ k.repeat_interleave(groups, 1).transpose(-1, -2)
++    scores = scores * (q.shape[-1] ** -0.5 if scale is None else scale)
++    weights = scores.masked_fill(~keep, float("-inf")).softmax(-1)
++    return (weights @ v.repeat_interleave(groups, 1)).transpose(1, 2)
++
++
++@pytest.mark.parametrize("lengths", [(40,), (5, 1, 34), (7, 0, 33)])
++@pytest.mark.parametrize("window", [None, 1, 6])
++def test_packed_intervals_are_the_block_mask(lengths, window):
++    cu = torch.tensor([0, *lengths], dtype = torch.int32).cumsum(0).to(torch.int32)
++    lo, hi = ra._packed_intervals(cu, 40, window)
++    cols = torch.arange(40)
++    got = (cols[None, :] >= lo[0][:, None]) & (cols[None, :] <= hi[0][:, None])
++    assert torch.equal(got, _keep(lengths, window))
++    assert (lo[0].diff() >= 0).all()  # the kernels need non-decreasing ends
++    again = ra._packed_intervals(cu, 40, window)
++    assert again[0] is lo
++    cu[1:-1] += 1  # changed in place: not the kept answer
++    assert ra._packed_intervals(cu, 40, window)[0] is not lo
++
++
++@pytest.mark.parametrize("window", [None, 6])
++def test_dense_intervals_are_the_causal_mask(window):
++    lo, hi = ra._dense_intervals(2, 40, window, "cpu")
++    cols = torch.arange(40)
++    for row in range(2):
++        got = (cols[None, :] >= lo[row][:, None]) & (cols[None, :] <= hi[row][:, None])
++        assert torch.equal(got, _keep((40,), window))
++
++
++def _padding(kinds, total = 40):
++    """Rows of a 2D padding mask: (left pads, right pads)."""
++    mask = torch.ones(len(kinds), total, dtype = torch.long)
++    for row, (left, right) in enumerate(kinds):
++        mask[row, :left] = 0
++        mask[row, total - right :] = 0
++    return mask
++
++
++def _padded_keep(mask, window = None):
++    """What the SDPA route builds: causal, real keys only, and a row that would see nothing sees itself."""
++    total = mask.shape[-1]
++    keep = _keep((total,), window)[None] & (mask != 0)[:, None, :]
++    return keep | (~keep.any(-1, keepdim = True) & torch.eye(total, dtype = torch.bool))
++
++
++@pytest.mark.parametrize("window", [None, 6])
++def test_padding_mask_intervals_are_the_sdpa_mask(window):
++    mask = _padding([(0, 0), (9, 0), (0, 13), (4, 21)])
++    want = _padded_keep(mask, window)
++    lo, hi = ra._mask_intervals(mask, 4, 40, window)
++    cols = torch.arange(40)
++    got = (cols >= lo[..., None]) & (cols <= hi[..., None])
++    assert torch.equal(got, want)
++    assert (lo.diff() >= 0).all() and (hi.diff() >= 0).all()
++    assert ra._mask_intervals(mask, 4, 40, window)[0] is lo
++    lo4, hi4 = ra._mask_intervals(want[:, None], 4, 40, window)
++    assert torch.equal(lo4, lo) and torch.equal(hi4, hi)
++
++
++def test_a_mask_with_a_hole_is_refused():
++    mask = _padding([(0, 0), (3, 0)])
++    mask[0, 17] = 0
++    assert ra._mask_intervals(mask, 2, 40, None) is None
++
++
++def _call(Q, K, V, **changes):
++    config = {"backend": ad.SDPA, "n_kv_heads": K.shape[1], "n_groups": Q.shape[1] // K.shape[1]}
++    config.update({k: changes.pop(k) for k in ("sdpa_kwargs",) if k in changes})
++    context = dict(
++        bsz = Q.shape[0],
++        q_len = Q.shape[2],
++        kv_seq_len = K.shape[2],
++        n_heads = Q.shape[1],
++        head_dim = Q.shape[3],
++        requires_grad = Q.requires_grad,
++        seq_info = None,
++        attention_mask = None,
++        causal_mask = None,
++        training = True,
++    )
++    context.update(changes)
++    return ad.run_attention(
++        config = ad.AttentionConfig(**config), context = ad.AttentionContext(**context), Q = Q, K = K, V = V
++    )
++
++
++def _seq_info(lengths, device = "cpu"):
++    lengths = torch.tensor(lengths, dtype = torch.int32, device = device)
++    cu = torch.cat([lengths.new_zeros(1), lengths.cumsum(0).to(torch.int32)])
++    return lengths, cu, int(lengths.max())
++
++
++def _qkv(
++    total = 40,
++    batch = 1,
++    dtype = torch.float32,
++    device = "cpu",
++    head_dim = 64,
++    heads = (4, 2),
++):
++    gen = torch.Generator().manual_seed(0)
++    return [
++        torch.randn(batch, h, total, head_dim, generator = gen).to(device, dtype).requires_grad_()
++        for h in (heads[0], heads[1], heads[1])
++    ]
++
++
++def test_route_is_rocm_only_and_only_for_calls_it_can_serve(monkeypatch):
++    seen = []
++
++    def fake(Q, K, V, *, cu_seqlens, attention_mask, sliding_window, scale):
++        seen.append((cu_seqlens, sliding_window, scale))
++        return "tiled"
++
++    monkeypatch.setattr(ra, "rocm_tiled_attention", fake)
++    q, k, v = _qkv()
++    monkeypatch.setattr(ad, "_ROCM_SDPA_GUARD", False)
++    _call(q, k, v)
++    assert seen == []  # not a ROCm torch: never asked
++
++    monkeypatch.setattr(ad, "_ROCM_SDPA_GUARD", True)
++    assert _call(q, k, v) == "tiled"
++    assert _call(q, k, v, seq_info = _seq_info((25, 15)), sliding_window = 8) == "tiled"
++    assert seen[-1][0].tolist() == [0, 25, 40] and seen[-1][1] == 8
++    assert _call(q, k, v, seq_info = _seq_info((25, 10))) == "tiled"
++    assert seen[-1][0].tolist() == [0, 25, 35, 40]  # the pad tail is its own document
++    assert _call(q, k, v, sdpa_kwargs = {"scale": 0.5}) == "tiled" and seen[-1][2] == 0.5
++
++    count = len(seen)
++    assert _call(q, k, v, is_causal = False) != "tiled"
++    assert _call(q, k, v, sdpa_kwargs = {"dropout_p": 0.1}) != "tiled"
++    monkeypatch.setattr(ad, "_compiling", lambda: True)
++    assert _call(q, k, v) != "tiled"
++    assert len(seen) == count
++
++
++def test_a_refused_call_runs_as_before(monkeypatch):
++    q, k, v = _qkv()
++    want = _call(q, k, v, seq_info = _seq_info((25, 15)))
++    monkeypatch.setattr(ad, "_ROCM_SDPA_GUARD", True)  # CPU tensors: the kernel declines
++    assert torch.equal(_call(q, k, v, seq_info = _seq_info((25, 15))), want)
++
++
++@pytest.mark.parametrize(
++    "setting, arch, want",
++    [
++        (None, "gfx1151", True),
++        (None, "gfx1201", False),
++        ("all", "gfx1201", True),
++        ("all", "gfx90a", False),
++        ("0", "gfx1151", False),
++    ],
++)
++def test_arch_gate(monkeypatch, setting, arch, want):
++    monkeypatch.setattr(ra, "_ARCH_OK", {})
++    props = type("P", (), {"gcnArchName": arch + ":sramecc+"})()
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: props)
++    monkeypatch.delenv(ra._ENV, raising = False)
++    if setting is not None:
++        monkeypatch.setenv(ra._ENV, setting)
++    assert ra._arch_ok(0) is want
++
++
++def _attend(q, k, v, cu, window):
++    """What a compiled block does: the ranges from the document offsets, then the kernel's op."""
++    from unsloth.kernels.large_head_attention import large_head_attention
++
++    rows = torch.arange(q.shape[2], device = q.device, dtype = torch.int32)
++    lo = cu[torch.searchsorted(cu, rows, right = True) - 1]
++    lo = torch.maximum(lo, rows - (window - 1))
++    return large_head_attention(q, k, v, lo[None], rows[None])
++
++
++# First row: no size in it equals another one, or torch assumes the two stay equal (one more graph).
++_LAYOUTS = ((3, 4, 5, 6, 7, 8), (20, 21), (5, 6, 7, 8), (33, 4), (50, 9), (77, 5))
++
++
++def _check_one_graph(backend, device, dtype, tolerance):
++    from torch._dynamo.testing import CompileCounterWithBackend
++
++    counter = CompileCounterWithBackend(backend)
++    compiled = torch.compile(_attend, backend = counter, dynamic = True, fullgraph = True)
++    for lengths in _LAYOUTS:
++        q, k, v = _qkv(sum(lengths), 1, dtype, device)
++        cu = torch.tensor([0, *lengths], dtype = torch.int32).cumsum(0).to(device, torch.int32)
++        out = compiled(q, k, v, cu, 6)
++        grad = torch.randn_like(out)
++        got = (out, *torch.autograd.grad(out, (q, k, v), grad))
++        x = [t.detach().float().requires_grad_() for t in (q, k, v)]
++        ref = _reference(*x, _keep(lengths, 6).to(device))
++        for a, b in zip(got, (ref, *torch.autograd.grad(ref, x, grad.float()))):
++            assert (a.float() - b).norm() <= tolerance * b.norm()
++    assert counter.frame_count == 1
++
++
++def test_one_graph_serves_every_row_length(monkeypatch):
++    """The op traces without a graph break and with symbolic lengths (a CPU stand-in for the kernels)."""
++    lh = pytest.importorskip("unsloth.kernels.large_head_attention")
++
++    def keep(lo, hi, total):
++        cols = torch.arange(total)
++        return (cols[None, :] >= lo[0][:, None]) & (cols[None, :] <= hi[0][:, None])
++
++    def fwd(q, k, v, lo, hi, scale):
++        out = _reference(q, k, v, keep(lo, hi, q.shape[2]), scale)
++        return out.contiguous().transpose(1, 2), q.new_zeros(q.shape[:3])
++
++    def bwd(do, q, k, v, o, lse, lo, hi, scale):  # by hand: autograd does not record inside an op
++        groups = q.shape[1] // k.shape[1]
++        kk, vv = (x.repeat_interleave(groups, 1) for x in (k, v))
++        scores = (q @ kk.transpose(-1, -2)) * scale
++        p = scores.masked_fill(~keep(lo, hi, q.shape[2]), float("-inf")).softmax(-1)
++        dp = do @ vv.transpose(-1, -2)
++        ds = p * (dp - (p * dp).sum(-1, keepdim = True)) * scale
++        dk, dv = ds.transpose(-1, -2) @ q, p.transpose(-1, -2) @ do
++        dk, dv = (x.unflatten(1, (-1, groups)).sum(2) for x in (dk, dv))
++        return ds @ kk, dk, dv
++
++    monkeypatch.setattr(lh, "_fwd_impl", fwd)
++    monkeypatch.setattr(lh, "_bwd_impl", bwd)
++    _check_one_graph("aot_eager", "cpu", torch.float32, 1e-5)
++
++
++gpu = pytest.mark.skipif(
++    not (torch.cuda.is_available() and torch.version.hip and ra._arch_ok(0)),
++    reason = "needs a Radeon card this kernel is on for",
++)
++
++
++@gpu
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("head_dim, heads", [(64, (32, 8)), (128, (16, 8)), (128, (4, 4))])
++@pytest.mark.parametrize("lengths", [(300,), (173, 5, 122, 33), (64, 64, 64), (1100, 950)])
++@pytest.mark.parametrize("window", [None, 50])
++def test_output_and_gradients_match_fp32(dtype, head_dim, heads, lengths, window):
++    total = sum(lengths)
++    q, k, v = _qkv(total, 1, dtype, "cuda", head_dim, heads)
++    grad = torch.randn(1, total, heads[0], head_dim, device = "cuda", dtype = dtype)
++    before = dict(ra.ROCM_TILED_STATS)
++    out = _call(q, k, v, seq_info = _seq_info(lengths, "cuda"), sliding_window = window)
++    got = (out, *torch.autograd.grad(out, (q, k, v), grad))
++    assert ra.ROCM_TILED_STATS["calls"] == before["calls"] + 1
++    assert ra.ROCM_TILED_STATS["fallback"] == before["fallback"]
++    qf, kf, vf = (x.detach().float().requires_grad_() for x in (q, k, v))
++    ref = _reference(qf, kf, vf, _keep(lengths, window).cuda())
++    want = (ref, *torch.autograd.grad(ref, (qf, kf, vf), grad.float()))
++    for a, b in zip(got, want):
++        assert torch.isfinite(a).all()
++        assert (a.float() - b).norm() <= 0.01 * b.norm()
++
++
++@gpu
++@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
++def test_the_compiled_kernel_matches_fp32_at_every_length(backend):
++    _check_one_graph(backend, "cuda", torch.bfloat16, 0.01)
++
++
++@gpu
++@pytest.mark.parametrize("window", [None, 50])
++@pytest.mark.parametrize("kinds", [[(0, 0), (90, 0)], [(0, 170), (0, 0)], [(33, 40), (0, 299)]])
++def test_padded_batches_match_fp32(kinds, window):
++    q, k, v = _qkv(300, 2, torch.bfloat16, "cuda", 128, (16, 8))
++    mask = _padding(kinds, 300)
++    grad = torch.randn(2, 300, 16, 128, device = "cuda", dtype = torch.bfloat16)
++    before = ra.ROCM_TILED_STATS["calls"]
++    out = _call(q, k, v, attention_mask = mask.cuda(), sliding_window = window)
++    got = (out, *torch.autograd.grad(out, (q, k, v), grad))
++    assert ra.ROCM_TILED_STATS["calls"] == before + 1
++    x = [t.detach().float().requires_grad_() for t in (q, k, v)]
++    ref = _reference(*x, _padded_keep(mask, window)[:, None].cuda())
++    for a, b in zip(got, (ref, *torch.autograd.grad(ref, x, grad.float()))):
++        assert (a.float() - b).norm() <= 0.01 * b.norm()
++
++
++@gpu
++def test_batched_dense_rows_and_the_switch(monkeypatch):
++    q, k, v = _qkv(500, 3, torch.bfloat16, "cuda", 128, (16, 8))
++    before = ra.ROCM_TILED_STATS["calls"]
++    out = _call(q, k, v)
++    assert ra.ROCM_TILED_STATS["calls"] == before + 1
++    ref = _reference(q.float(), k.float(), v.float(), _keep((500,)).cuda())
++    assert (out.float() - ref).norm() <= 0.01 * ref.norm()
++    monkeypatch.setenv(ra._ENV, "0")
++    _call(q, k, v)
++    assert ra.ROCM_TILED_STATS["calls"] == before + 1
+diff --git a/unsloth/kernels/large_head_attention.py b/unsloth/kernels/large_head_attention.py
+index e80a936558..42619fda83 100644
+--- a/unsloth/kernels/large_head_attention.py
++++ b/unsloth/kernels/large_head_attention.py
+@@ -744,6 +744,10 @@ _TILES = {
+         "sm80": {"fwd": (64, 32, 4, 2), "dq": (64, 64, 4, 2), "dkdv": (64, 64, 8, 1)},
+         "sm12x": {"fwd": (32, 32, 4, 3), "dq": (32, 32, 4, 3), "dkdv": (16, 64, 8, 3)},
+     },
++    # Radeon 8060S at Qwen3 / Llama shapes, 800 and 2048 tokens (rocm_attention.py). dense: the backward reads
++    # copies with each head's rows side by side, not the model's [B, S, H, D] views.
++    128: {"rdna": {"dense": True, "fwd": (64, 64, 4, 1), "dq": (32, 32, 4, 1), "dkdv": (64, 32, 4, 1)}},
++    64: {"rdna": {"dense": True, "fwd": (64, 32, 4, 2), "dq": (64, 32, 4, 1), "dkdv": (64, 32, 4, 1)}},
+ }  # fmt: skip
+ _TILE_CLASS = {}
+ 
+@@ -757,7 +761,10 @@ def _tiles(device, head_dim = 512):
+         props = torch.cuda.get_device_properties(index)
+         smem = getattr(props, "shared_memory_per_block_optin", 0)
+         name = None
+-        if props.major == 8:
++        if _is_rocm_torch(torch):
++            # HIP reports the gfx major here: 12 is an RX 9000 card, not sm12x.
++            name = "rdna" if props.major in (10, 11, 12) else None
++        elif props.major == 8:
+             name = "sm80" if smem >= 160 * 1024 else ("sm8x_101k" if smem >= 99 * 1024 else None)
+         elif props.major == 12 and smem >= 99 * 1024:
+             name = "sm12x"
+@@ -918,10 +925,12 @@ def _bwd_impl(do, q, k, v, o, lse, lo, hi, scale):
+     G = H // HKV
+     if do.stride(-1) != 1 or _row_span(do) > _INT32_MAX:
+         do = do.contiguous()
++    tiles = _tiles(q.device, D)
++    if tiles is not None and tiles.get("dense"):
++        q, k, v, do = q.contiguous(), k.contiguous(), v.contiguous(), do.contiguous()
+     dq = torch.empty_like(q)
+     dk = torch.empty_like(k)
+     dv = torch.empty_like(v)
+-    tiles = _tiles(q.device, D)
+     if tiles is None or os.environ.get("UNSLOTH_LH_SPLIT_DKDV", "1") == "0":
+         passes = [(None, True, True)]
+     elif "dkdv" in tiles:
+diff --git a/unsloth/kernels/rocm_attention.py b/unsloth/kernels/rocm_attention.py
+new file mode 100644
+index 0000000000..8fe7168361
+--- /dev/null
++++ b/unsloth/kernels/rocm_attention.py
+@@ -0,0 +1,224 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Causal attention on Radeon cards through Unsloth's own tiled kernels (large_head_attention.py).
++
++torch's flash attention on RDNA is slow for the calls training makes: K / V are repeated for grouped
++heads and each packed document is its own call. The tiled kernels read the kv heads in place and take
++a whole packed row at once. Only cards and head sizes that were timed use them; every other call,
++and every call on NVIDIA, runs as before. One small forward + backward is compared with fp32 math
++before the first use. UNSLOTH_ROCM_TILED_ATTENTION=0 turns this off, "all" tries every RDNA card.
++"""
++
++import os
++import weakref
++
++import torch
++import torch.nn.functional as F
++
++__all__ = ["rocm_tiled_attention", "ROCM_TILED_STATS"]
++
++ROCM_TILED_STATS = {"calls": 0, "fallback": 0}
++_ENV = "UNSLOTH_ROCM_TILED_ATTENTION"
++_ARCHS = ("gfx1151",)
++_RDNA = ("gfx103", "gfx110", "gfx115", "gfx120")
++_HEAD_DIMS = (64, 128)
++_MIN_LENGTH = 32
++_ARCH_OK = {}
++_CHECKED = {}
++_INTERVALS = [None]
++
++
++def _arch_ok(index):
++    setting = os.environ.get(_ENV, "1").strip().lower()
++    if setting in ("0", "false", "no", "off"):
++        return False
++    key = (index, setting)
++    if key not in _ARCH_OK:
++        try:
++            arch = str(torch.cuda.get_device_properties(index).gcnArchName)
++            arch = arch.split(":", 1)[0].strip().lower()
++        except Exception:
++            arch = ""
++        _ARCH_OK[key] = arch in _ARCHS or (setting == "all" and arch.startswith(_RDNA))
++    return _ARCH_OK[key]
++
++
++def _packed_intervals(cu_seqlens, total, sliding_window):
++    """First and last key of every row, int32 [1, total]; one entry is kept, layers share a batch."""
++    mode = torch.is_inference_mode_enabled()
++    entry = _INTERVALS[0]
++    if entry is not None and cu_seqlens is not None and not cu_seqlens.is_inference():
++        ref, version, *rest = entry
++        if ref() is cu_seqlens and version == cu_seqlens._version:
++            if rest[0] == (total, sliding_window, mode):
++                return rest[1]
++    rows = torch.arange(total, device = cu_seqlens.device, dtype = torch.int32)
++    document = torch.searchsorted(cu_seqlens, rows, right = True) - 1
++    lo = cu_seqlens[document].to(torch.int32)
++    if sliding_window is not None:
++        lo = torch.maximum(lo, rows - (sliding_window - 1))
++    result = lo[None], rows[None]
++    if not cu_seqlens.is_inference():
++        _INTERVALS[0] = (
++            weakref.ref(cu_seqlens),
++            cu_seqlens._version,
++            (total, sliding_window, mode),
++            result,
++        )
++    return result
++
++
++def _dense_intervals(batch, total, sliding_window, device):
++    hi = torch.arange(total, device = device, dtype = torch.int32)
++    lo = torch.zeros_like(hi)
++    if sliding_window is not None:
++        lo = (hi - (sliding_window - 1)).clamp_(min = 0)
++    return lo.expand(batch, total).contiguous(), hi.expand(batch, total).contiguous()
++
++
++def _mask_intervals(mask, batch, total, sliding_window):
++    """The keys each row of a padded causal batch may see as one range [lo, hi], int32 [batch, total],
++    or None where they are not one. 2D: a padding mask [batch, total] (1 = real token); 4D: a boolean
++    or additive mask. As the SDPA route does, a row that may see nothing sees itself."""
++    if mask.dim() == 4:
++        from .large_head_attention import intervals_from_mask
++
++        # The window is part of a 4D mask already.
++        return intervals_from_mask(mask, batch, total)
++    if mask.dim() != 2 or mask.shape != (batch, total):
++        return None
++    keep = mask != 0
++    kept = None if mask.is_inference() else getattr(mask, "_unsloth_rocm_intervals", None)
++    key = None if mask.is_inference() else (mask._version, sliding_window)
++    if kept is not None and kept[0] == key:
++        return kept[1]
++    rows = torch.arange(total, device = mask.device, dtype = torch.int32)
++    first = torch.where(keep, rows, total).amin(-1, keepdim = True)
++    last = torch.where(keep, rows, -1).amax(-1, keepdim = True)
++    lo, hi = first.expand(batch, total), torch.minimum(rows, last)
++    if sliding_window is not None:
++        lo = torch.maximum(lo, rows - (sliding_window - 1))
++    alone = lo > hi
++    lo, hi = (torch.where(alone, rows, x).to(torch.int32).contiguous() for x in (lo, hi))
++    # One host read per batch: the layers share the mask.
++    result = (lo, hi) if bool((keep.sum(-1) == (last - first)[:, 0] + 1).all()) else None
++    if key is not None:
++        try:
++            mask._unsloth_rocm_intervals = (key, result)
++        except Exception:
++            pass
++    return result
++
++
++def _self_check(device, dtype, head_dim):
++    """Two packed documents with grouped heads, output and Q / K / V gradients against fp32 math."""
++    key = (device.index, dtype, head_dim)
++    if key in _CHECKED:
++        return _CHECKED[key]
++    from . import large_head_attention as lh
++
++    passed = False
++    lengths = (150, 87)
++    total = sum(lengths)
++    try:
++        gen = torch.Generator(device = device).manual_seed(0)
++        # Detached saves: a first call inside a checkpoint must not pack these tensors into its frame.
++        hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
++        with torch.inference_mode(False), torch.enable_grad(), hooks:
++            q, k, v = (
++                torch.randn(1, total, h, head_dim, device = device, dtype = dtype, generator = gen)
++                .transpose(1, 2)
++                .detach()
++                .requires_grad_()
++                for h in (4, 2, 2)
++            )
++            g = torch.randn(1, total, 4, head_dim, device = device, dtype = dtype, generator = gen)
++            cu = torch.tensor([0, lengths[0], total], device = device, dtype = torch.int32)
++            rows = torch.arange(total, device = device, dtype = torch.int32)
++            lo = cu[torch.searchsorted(cu, rows, right = True) - 1][None]
++            out = lh.large_head_attention(q, k, v, lo, rows[None])
++            grads = torch.autograd.grad(out, (q, k, v), g)
++            qf, kf, vf = (x.detach().float().requires_grad_() for x in (q, k, v))
++            keep = (rows[None, :] <= rows[:, None]) & (rows[None, :] >= lo[0][:, None])
++            scores = qf @ kf.repeat_interleave(2, 1).transpose(-1, -2) * head_dim**-0.5
++            weights = F.softmax(scores.masked_fill(~keep, float("-inf")), dim = -1)
++            ref = (weights @ vf.repeat_interleave(2, 1)).transpose(1, 2)
++            ref_grads = torch.autograd.grad(ref, (qf, kf, vf), g.float())
++        passed = all(
++            bool(torch.isfinite(a).all())
++            and bool((a.detach().float() - b.detach()).abs().max() <= 0.02 * b.abs().max() + 1e-3)
++            for a, b in zip((out, *grads), (ref, *ref_grads))
++        )
++        if not passed:
++            lh._warn_once("Unsloth: the Radeon attention kernel failed its check; using torch's.")
++    except torch.cuda.OutOfMemoryError:
++        return False  # says nothing about the kernel: check again on a later call
++    except Exception as exc:
++        lh._warn_once(f"Unsloth: the Radeon attention kernel is off ({exc}); using torch's.")
++    _CHECKED[key] = passed
++    return passed
++
++
++def rocm_tiled_attention(
++    Q,
++    K,
++    V,
++    *,
++    cu_seqlens = None,
++    attention_mask = None,
++    sliding_window = None,
++    scale = None,
++):
++    """Causal attention, Q [B, H, T, D], K / V [B, H_kv, T, D] -> [B, T, H, D]; cu_seqlens packs one
++    row into documents, attention_mask pads a batch. None when this call has to run through torch's attention."""
++    if not (Q.is_cuda and Q.dim() == 4 and Q.shape[-1] in _HEAD_DIMS and _arch_ok(Q.device.index)):
++        return None
++    B, H, T, D = Q.shape
++    if (
++        T < _MIN_LENGTH
++        or Q.dtype not in (torch.float16, torch.bfloat16)
++        or K.dtype != Q.dtype
++        or V.dtype != Q.dtype
++        or K.shape != V.shape
++        or K.shape[0] != B
++        or K.shape[2:] != Q.shape[2:]
++        or H % K.shape[1]
++        or (cu_seqlens is not None and B != 1)
++        # sdpa_kernel(MATH) / enable_flash_sdp(False) ask for torch's own math.
++        or not torch.backends.cuda.flash_sdp_enabled()
++    ):
++        return None
++    from . import large_head_attention as lh
++
++    if (
++        lh._autocast_dtype_differs(Q)
++        or max(lh._row_span(x) for x in (Q, K, V)) > lh._INT32_MAX
++        or not _self_check(Q.device, Q.dtype, D)
++    ):
++        return None
++    if sliding_window is not None and not 0 < sliding_window < T:
++        sliding_window = None
++    try:
++        if attention_mask is not None:
++            intervals = _mask_intervals(attention_mask.to(Q.device), B, T, sliding_window)
++            if intervals is None:
++                return None
++            lo, hi = intervals
++        elif cu_seqlens is None:
++            lo, hi = _dense_intervals(B, T, sliding_window, Q.device)
++        else:
++            lo, hi = _packed_intervals(cu_seqlens, T, sliding_window)
++        out = lh.large_head_attention(Q, K, V, lo, hi, scale)
++        ROCM_TILED_STATS["calls"] += 1
++        return out
++    except torch.cuda.OutOfMemoryError:
++        ROCM_TILED_STATS["fallback"] += 1
++    except Exception as exc:
++        # Non-reentrant checkpointing ends a recompute by raising through the forward.
++        if type(exc).__name__ in ("_StopRecomputationError", "CheckpointError"):
++            raise
++        ROCM_TILED_STATS["fallback"] += 1
++        _CHECKED[(Q.device.index, Q.dtype, D)] = False
++        lh._warn_once(f"Unsloth: the Radeon attention kernel failed ({exc}); using torch's.")
++    return None
+diff --git a/unsloth/utils/attention_dispatch.py b/unsloth/utils/attention_dispatch.py
+index 3dbd1c03cb..35e21eaae3 100644
+--- a/unsloth/utils/attention_dispatch.py
++++ b/unsloth/utils/attention_dispatch.py
+@@ -2592,9 +2592,50 @@ def run_attention(
+             K,
+             V,
+         )
++    if _ROCM_SDPA_GUARD and manager is None:
++        out = _rocm_tiled(config, context, Q, K, V)
++        if out is not None:
++            return out
+     return _run_attention(config = config, context = context, Q = Q, K = K, V = V)
+ 
+ 
++def _rocm_tiled(config, context, Q, K, V):
++    """Eager causal calls on Radeon cards: Unsloth's own kernel, or None for the usual route."""
++    sdpa_kwargs = config.sdpa_kwargs or {}
++    if (
++        config.backend != SDPA
++        or _compiling()
++        or not context.is_causal
++        or context.prefix_seg_info is not None
++        or isinstance(context.seq_info, PackedVarlen)
++        or context.kv_seq_len != context.q_len
++        or set(sdpa_kwargs) - {"scale", "dropout_p"}
++        or sdpa_kwargs.get("dropout_p")
++        or _configured_softcap(config)
++    ):
++        return None
++    from ..kernels.rocm_attention import rocm_tiled_attention
++
++    cu_seqlens, mask = None, context.attention_mask
++    if mask is not None and (
++        not isinstance(mask, Tensor) or mask.requires_grad or context.seq_info is not None
++    ):
++        return None
++    if context.seq_info is not None:
++        if Q.shape[0] != 1:
++            return None
++        cu_seqlens = cover_padded_cu_seqlens(context.seq_info, Q.shape[-2])[0].to(Q.device)
++    return rocm_tiled_attention(
++        Q,
++        K,
++        V,
++        cu_seqlens = cu_seqlens,
++        attention_mask = mask,
++        sliding_window = context.sliding_window,
++        scale = sdpa_kwargs.get("scale"),
++    )
++
++
+ def _run_attention_as(traced, config, context, Q, K, V):
+     previous = _AS_TRACED[0]
+     _AS_TRACED[0] = traced or previous
