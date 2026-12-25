@@ -1,0 +1,138 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 53ea7c0ba29..f799c716d0a 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -423,6 +423,7 @@ from .stop_pacing import record_device_event as _record_device_event
+ from .stop_pacing import StopRequested, stop_before_calls, stop_between_blocks, stoppable_export
+ from .video_encode import encode_x264
+ from .video_nvenc import encode_nvenc, nvenc_gpu, nvenc_requested
++from .windows_free_pages import make_room_for_load
+ from .video_stream_encode import (
+     claim_stream,
+     h3_decode_streams_to_host,
+@@ -17102,12 +17103,13 @@ class VideoBackend:
+         device_memory: Optional[DeviceMemory] = None,
+         pipe: Any = None,
+         te_in_memory: bool = False,
++        before_weights: Optional[Callable[[Any], Any]] = None,
+     ) -> bool:
+         """Refuse H3 modular loads that cannot fit unified memory; best-effort, skipped if no table/device.
+ 
+         True when the whole set does not fit but everything except the conditioner does, so the conditioner has to
+         be read from its file for each prompt; False keeps the normal placement. ``te_in_memory``: it is already
+-        loaded, so that way out is gone."""
++        loaded, so that way out is gone. ``before_weights``: called with the plan of an admitted load."""
+         components = getattr(fam, "bf16_components_gb", None)
+         if not components:
+             return False
+@@ -17164,6 +17166,8 @@ class VideoBackend:
+             # The least this load can hold, so also the number a refusal names.
+             plan = _plan(transformer_gb + H3_TE_FILE_STREAM_GB + min(vae_gb, H3_VAE_BUILT_GB))
+         raise_on_unified_memory_shortfall(plan, family = family, logger = logger)
++        if before_weights is not None:
++            before_weights(plan)
+         return bool(from_file)
+ 
+     def _keeps_loras(self, loras: Any) -> bool:
+@@ -17425,6 +17429,15 @@ class VideoBackend:
+             te_scheme = te_scheme,
+             device_memory = preseed_memory,
+             pipe = pipe,
++            # Ryzen AI Max, Windows: a clip took 885 to 1,024 s instead of 682 to 713 s when the card got its memory
++            # out of a full file cache. LTX-2.5 wins only 6 s per clip and pays 22 s for the step, so it stays off there.
++            before_weights = lambda plan: make_room_for_load(
++                plan,
++                umem_target,
++                (repo_id, base, fetch_base),
++                logger,
++                check = lambda: self._raise_if_video_load_superseded(_load_token),
++            ),
+         )
+         if comfy_scan is not None:
+             from .video_minimax_h3_comfy import load_h3_comfy_transformer
+diff --git a/studio/backend/tests/test_windows_free_pages.py b/studio/backend/tests/test_windows_free_pages.py
+index 2d2d9b78d72..bf0bbced62a 100644
+--- a/studio/backend/tests/test_windows_free_pages.py
++++ b/studio/backend/tests/test_windows_free_pages.py
+@@ -301,13 +301,79 @@ def test_a_stopped_load_ends_the_step(pc, monkeypatch):
+     assert W.make_room_for_load(60_000, "cuda:0", (), None, check = check) is None
+ 
+ 
++@pytest.mark.parametrize("shared", [True, False])
++def test_a_minimax_h3_clip_load_makes_room_before_it_reads_weights(pc, monkeypatch, shared):
++    """The real load, up to its first weights: 31 against 39 s per step for as long as the model stays loaded."""
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("diffusers")
++    from core.inference import diffusion_prequant, host_pinning, video
++    from core.inference.diffusion_memory import DeviceMemory
++
++    class FirstWeights(Exception):
++        pass
++
++    def read(*_args, **_kwargs):
++        raise FirstWeights
++
++    pipe = types.SimpleNamespace(
++        get_component_spec = lambda name: types.SimpleNamespace(
++            pretrained_model_name_or_path = "MiniMaxAI/MiniMax-H3"
++        ),
++        update_components = lambda **kwargs: None,
++        load_components = read,
++    )
++    diffusers = types.SimpleNamespace(
++        ComponentsManager = object,
++        ModularPipeline = types.SimpleNamespace(from_pretrained = lambda *a, **k: pipe),
++        MiniMaxH3Transformer3DModel = object,
++    )
++    # The PC of the measured clips: 76.8 GiB for the card, 111 GiB of RAM available, most of it cached files.
++    memory = DeviceMemory("rocm", "cuda", "unified_memory", 76_800, 78_600)
++    monkeypatch.setattr(video, "settled_snapshot_device_memory", lambda target: memory)
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: shared)
++    monkeypatch.setattr(
++        diffusion_prequant,
++        "resolve_prequant_source",
++        lambda *a, **k: types.SimpleNamespace(location = "unsloth/MiniMax-H3-FP8"),
++    )
++    monkeypatch.setattr(diffusion_prequant, "load_prequantized_transformer", read)
++    pc.available = 113_000
++    pc.add("other/model", "other")
++    pc.add("unsloth/MiniMax-H3", "mine")
++    pc.add("unsloth/MiniMax-H3-FP8", "mine_too")
++    fam = video.detect_video_family("MiniMaxAI/MiniMax-H3")
++    with pytest.raises(FirstWeights):
++        video.VideoBackend()._load_h3_modular_pipeline(
++            diffusers = diffusers,
++            torch = torch,
++            fam = fam,
++            repo_id = fam.base_repo,
++            base = fam.base_repo,
++            kind = "pipeline",
++            dtype = torch.bfloat16,
++            device = "cuda",
++            hf_token = None,
++            memory_mode = None,
++            transformer_quant = "int8",
++            text_encoder_quant = "int8",
++            target = types.SimpleNamespace(device = "cuda", supports_model_cpu_offload = True),
++            _base_fetch_repo = "unsloth/MiniMax-H3",
++        )
++    if not shared:
++        assert not pc.dropped and not pc.taken and pc.free == 100
++        return
++    assert pc.dropped == ["other"]
++    # The card's 58.6 GB of weights and what a clip needs beside them, times the step's factor.
++    assert pc.free == pc.taken[0] and 70_000 < pc.free < 90_000
++
++
+ def test_every_image_load_asks_before_it_reads_weights():
+     from core.inference import diffusion, diffusion_minimax_h3_image, video
+ 
+     source = inspect.getsource(diffusion.DiffusionBackend.load_pipeline)
+     assert source.index("make_room_for_load(") < source.index("start_load_prefetch(")
+-    # Not for video: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
+-    assert "make_room_for_load" not in inspect.getsource(video)
++    # Not for the other video models: LTX-2.5 loads took 26 s longer and each clip only about 6 s less.
++    assert "make_room_for_load" not in inspect.getsource(video.VideoBackend.load_pipeline)
+     h3 = inspect.getsource(diffusion_minimax_h3_image.load_minimax_h3_image_pipeline)
+     assert h3.index("make_room_for_load(") < h3.index("load_h3_image_text_encoder(")
+ 
