@@ -1,0 +1,335 @@
+diff --git a/studio/backend/core/inference/video_gguf_lora.py b/studio/backend/core/inference/video_gguf_lora.py
+index 350ba59ded5..2f13bccca06 100644
+--- a/studio/backend/core/inference/video_gguf_lora.py
++++ b/studio/backend/core/inference/video_gguf_lora.py
+@@ -80,6 +80,24 @@ def check(module: Any, deltas: dict, label: str) -> None:
+                 raise ValueError(f"LoRA for {name} is {got}, the {label} layer is {want}")
+ 
+ 
++def unpack_(module: Any, names: Iterable[str]) -> None:
++    """Makes the packed layers of ``names`` plain Linears in their compute dtype: a merge needs dense weights."""
++    import torch
++    from diffusers.quantizers.gguf.utils import GGUFLinear, dequantize_gguf_tensor
++
++    layers = dict(module.named_modules())
++    for name in names:
++        layer = layers.get(name)
++        if not isinstance(layer, GGUFLinear):
++            continue
++        plain = torch.nn.Linear(layer.in_features, layer.out_features, device = "meta")
++        dense = dequantize_gguf_tensor(layer.weight).to(layer.compute_dtype)
++        plain.weight = torch.nn.Parameter(dense, requires_grad = False)
++        plain.bias = layer.bias
++        parent, _, leaf = name.rpartition(".")
++        setattr(layers[parent], leaf, plain)
++
++
+ def attach_(module: Any, deltas: dict) -> None:
+     """Puts the checked ``deltas`` beside ``module``'s layers, one branch per layer; empties ``deltas`` on the way."""
+     import torch
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 9f00ce2e4c4..fdf3807a62d 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -1031,6 +1031,8 @@ def bake_into_module_(
+         beside = targets.pop(0)[2]
+         video_gguf_lora.check(module, beside, label)
+         del deltas  # attach_ frees each layer's factors as it goes
++        for mod, _label, part in targets:
++            video_gguf_lora.unpack_(mod, part)  # a GGUF's text connectors
+     checked = [(mod, part, _checked_params(mod, part, lab)) for mod, lab, part in targets]
+     if packed:
+         video_gguf_lora.attach_(module, beside)
+diff --git a/studio/backend/core/inference/video_ltx2.py b/studio/backend/core/inference/video_ltx2.py
+index 2d4f3749137..aca97340265 100644
+--- a/studio/backend/core/inference/video_ltx2.py
++++ b/studio/backend/core/inference/video_ltx2.py
+@@ -1707,6 +1707,36 @@ def ltx23_verbatim_sigmas(pipe: Any) -> Any:
+     return _ctx()
+ 
+ 
++def _keep_packed_linears(model: Any, state: dict[str, Any], torch_dtype: Any) -> dict[str, Any]:
++    """Gives ``model``'s Linears whose weight is packed in ``state`` (a GGUF) the denoiser's layer class, which unpacks
++    per call. Takes those weights out of ``state`` and returns them; one of another shape stays for the strict load."""
++    import torch
++
++    from .diffusion_weight_only_quant import gguf_weight_only_linear
++
++    packed: dict[str, Any] = {}
++    for name, module in list(model.named_modules()):
++        key = f"{name}.weight"
++        shape = getattr(state.get(key), "quant_shape", None)
++        if type(module) is not torch.nn.Linear or shape is None:
++            continue
++        if tuple(shape) != (module.out_features, module.in_features):
++            continue
++        value = state.pop(key)
++        layer = gguf_weight_only_linear(
++            value.as_tensor(),
++            value.quant_type,
++            in_features = module.in_features,
++            out_features = module.out_features,
++            compute_dtype = torch_dtype,
++        )
++        layer.bias = module.bias
++        parent, _, leaf = name.rpartition(".")
++        setattr(model.get_submodule(parent), leaf, layer)
++        packed[key] = layer.weight
++    return packed
++
++
+ def _build_from_config(
+     model_cls: Any,
+     config: dict[str, Any],
+@@ -1714,14 +1744,17 @@ def _build_from_config(
+     rename: dict[str, str],
+     torch_dtype: Any,
+     remove_suffixes: tuple[str, ...] = (),
++    keep_packed: bool = False,
+ ) -> Any:
+     from accelerate import init_empty_weights
+ 
+-    state = _apply_rename(_to_plain_dtype(state, torch_dtype), rename)
++    state = _apply_rename(state, rename)
+     for key in [k for k in state if k.endswith(remove_suffixes)] if remove_suffixes else []:
+         state.pop(key)
+     with init_empty_weights():
+         model = model_cls.from_config(config)
++    packed = _keep_packed_linears(model, state, torch_dtype) if keep_packed else {}
++    state = {**_to_plain_dtype(state, torch_dtype), **packed}
+     model.load_state_dict(state, strict = True, assign = True)
+     return model.to(torch_dtype)
+ 
+@@ -1867,6 +1900,8 @@ def load_ltx23_connectors(
+         connector_state,
+         _CONNECTORS_RENAME,
+         torch_dtype,
++        # 2 of their 3.2 billion values are packed in a GGUF and run once per prompt: the card unpacks them per call.
++        keep_packed = True,
+     )
+ 
+ 
+diff --git a/studio/backend/tests/test_ltx23_packed_connectors.py b/studio/backend/tests/test_ltx23_packed_connectors.py
+new file mode 100644
+index 00000000000..308d362fd68
+--- /dev/null
++++ b/studio/backend/tests/test_ltx23_packed_connectors.py
+@@ -0,0 +1,218 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""An LTX-2.3 GGUF packs its text connectors (2 of their 3.2 billion values): the load keeps them packed, as the
++denoiser, instead of making them dense on the CPU. Same outputs; a LoRA for the connectors is merged as before."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++np = pytest.importorskip("numpy")
++gguf = pytest.importorskip("gguf")
++gguf_utils = pytest.importorskip("diffusers.quantizers.gguf.utils")
++connectors_mod = pytest.importorskip("diffusers.pipelines.ltx2.connectors")
++
++from core.inference import diffusion_gguf_exact as ex  # noqa: E402
++from core.inference import video_lora  # noqa: E402
++from core.inference import video_ltx2 as L  # noqa: E402
++
++T = gguf.GGMLQuantizationType
++CONFIG = {
++    **L._CONNECTORS_CONFIG,
++    "caption_channels": 256,
++    "text_proj_in_factor": 2,
++    "video_connector_num_attention_heads": 2,
++    "video_connector_num_layers": 1,
++    "video_connector_num_learnable_registers": 4,
++    "audio_connector_num_attention_heads": 4,
++    "audio_connector_num_layers": 1,
++    "audio_connector_num_learnable_registers": 4,
++    "connector_rope_base_seq_len": 64,
++    "video_hidden_dim": 256,
++    "audio_hidden_dim": 256,
++}
++
++
++@pytest.fixture(autouse = True)
++def _exact_dequant():
++    ex.install_exact_dequant()
++    yield
++    ex.uninstall_exact_dequant()
++
++
++def _packed(qtype, rows, cols, seed):
++    """Random codes with small, finite scales."""
++    block, size = gguf.GGML_QUANT_SIZES[qtype]
++    raw = np.random.default_rng(seed).integers(0, 256, (rows * cols // block, size), dtype = np.uint8)
++    for at in {T.Q4_K: (0, 2), T.Q6_K: (208,), T.Q8_0: (0,), T.Q2_K: (80, 82), T.Q5_K: (0, 2)}[
++        qtype
++    ]:
++        raw[:, at + 1] = (raw[:, at + 1] & 0x83) | 0x20
++    return raw.reshape(rows, -1)
++
++
++def _file_name(key):
++    """The checkpoint's name of a connector weight: the loader's renames, backwards."""
++    for old, new in (
++        ("video_connector.", "video_embeddings_connector."),
++        ("audio_connector.", "audio_embeddings_connector."),
++        ("transformer_blocks", "transformer_1d_blocks"),
++        ("audio_text_proj_in", "text_embedding_projection.audio_aggregate_embed"),
++        ("video_text_proj_in", "text_embedding_projection.video_aggregate_embed"),
++        ("norm_q", "q_norm"),
++        ("norm_k", "k_norm"),
++    ):
++        key = key.replace(old, new)
++    return key
++
++
++def _write_gguf(path):
++    """A small LTX-2.3 GGUF: attention weights Q4_K, feed-forward weights Q6_K, the rest F32, as published."""
++    writer = gguf.GGUFWriter(str(path), "ltxv")
++    packed = {}
++    shapes = connectors_mod.LTX2TextConnectors.from_config(CONFIG).state_dict()
++    for i, (key, value) in enumerate(sorted(shapes.items())):
++        name = _file_name(key)
++        if "transformer_blocks" in key and value.dim() == 2:
++            qtype = T.Q6_K if ".ff." in key else T.Q4_K
++            packed[key] = (qtype, _packed(qtype, *value.shape, seed = i))
++            writer.add_tensor(name, packed[key][1], raw_dtype = qtype)
++        else:
++            writer.add_tensor(name, value.float().numpy())
++    writer.add_tensor("transformer_blocks.0.attn1.to_q.weight", np.zeros((4, 4), np.float32))
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++    return packed
++
++
++def _load(
++    monkeypatch,
++    path,
++    dtype = torch.bfloat16,
++    dense = False,
++):
++    """Studio's own LTX-2.3 load; only the parts beside the connectors are stand-ins. ``dense``: all weights unpacked."""
++    import diffusers
++    import transformers
++
++    monkeypatch.setattr(L, "_CONNECTORS_CONFIG", CONFIG)
++    monkeypatch.setattr(L, "load_ltx23_transformer", lambda *a, **k: "dit")
++    monkeypatch.setattr(L, "load_ltx23_vae", lambda *a, **k: "vae")
++    monkeypatch.setattr(L, "load_ltx23_audio_vae_and_vocoder", lambda *a, **k: ("a", "v"))
++    part = types.SimpleNamespace(from_pretrained = lambda *a, **k: "part")
++
++    class _Pipeline:
++        def __init__(self, **parts):
++            self.__dict__.update(parts)
++
++        @staticmethod
++        def load_config(*_a, **_k):
++            return {"scheduler": ("diffusers", "Part"), "tokenizer": ("transformers", "Part")}
++
++    monkeypatch.setattr(diffusers, "LTX2Pipeline", _Pipeline)
++    monkeypatch.setattr(diffusers, "Part", part, raising = False)
++    monkeypatch.setattr(transformers, "Part", part, raising = False)
++    with monkeypatch.context() as patch:
++        if dense:
++            patch.setattr(L, "_keep_packed_linears", lambda *a: {}, raising = False)
++        pipe = L.load_ltx23_pipeline(
++            path,
++            base_repo = "Lightricks/LTX-2",
++            torch_dtype = dtype,
++            is_gguf = True,
++            text_encoder = "encoder",
++            local_files_only = True,
++        )
++    return pipe.connectors
++
++
++def _bytes(module):
++    return sum(p.numel() * p.element_size() for p in module.parameters())
++
++
++def _run(module, dtype):
++    g = torch.Generator().manual_seed(1)
++    hidden = torch.randn(1, 12, CONFIG["caption_channels"] * 2, generator = g).to(dtype)
++    with torch.no_grad():
++        return module(hidden, torch.ones(1, 12, dtype = torch.int64), padding_side = "left")
++
++
++@pytest.fixture
++def path(tmp_path):
++    file = tmp_path / "ltx-2.3-22b-distilled-Q4_K_M.gguf"
++    _write_gguf(file)
++    return file
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = str)
++def test_the_load_keeps_the_connectors_packed_with_the_same_outputs(monkeypatch, path, dtype):
++    packed = _load(monkeypatch, path, dtype)
++    dense = _load(monkeypatch, path, dtype, dense = True)
++    kinds = [type(m) for m in packed.modules() if isinstance(m, torch.nn.Linear)]
++    # video + audio: 6 attention and 2 feed-forward layers each; the two text projections are not in the GGUF
++    assert kinds.count(gguf_utils.GGUFLinear) >= 12
++    assert not any(isinstance(m, gguf_utils.GGUFLinear) for m in dense.modules())
++    assert _bytes(packed) < 0.7 * _bytes(dense)
++    assert packed.state_dict().keys() == dense.state_dict().keys()
++    for module in (packed, dense):
++        module.eval()
++    want, got = _run(dense, dtype), _run(packed, dtype)
++    assert want[0].isfinite().all() and want[0].abs().sum() > 0
++    assert all(torch.equal(a, b) for a, b in zip(want, got))
++
++
++def test_the_packed_connectors_stream_layer_by_layer(monkeypatch, path):
++    from diffusers.hooks import apply_group_offloading
++
++    module = _load(monkeypatch, path).eval()
++    want = _run(module, torch.bfloat16)
++    cpu = torch.device("cpu")
++    apply_group_offloading(module, onload_device = cpu, offload_device = cpu, offload_type = "leaf_level")
++    assert all(torch.equal(a, b) for a, b in zip(want, _run(module, torch.bfloat16)))
++
++
++def test_a_lora_for_the_connectors_is_merged_as_into_dense_ones(monkeypatch, path):
++    layer = "video_connector.transformer_blocks.0.attn1.to_q"
++    g = torch.Generator().manual_seed(2)
++    deltas = {
++        video_lora.LTX2_CONNECTORS + layer: [
++            (torch.randn(4, 256, generator = g), torch.randn(256, 4, generator = g), 0.5)
++        ]
++    }
++    monkeypatch.setattr(video_lora, "read_deltas", lambda *a, **k: dict(deltas))
++    merged = {}
++    for dense in (False, True):
++        module = _load(monkeypatch, path, dense = dense)
++        before = _run(module, torch.bfloat16)
++        video_lora.bake_into_module_(torch.nn.Linear(2, 2), [], connectors = module, packed = True)
++        assert type(module.get_submodule(layer)) is torch.nn.Linear
++        merged[dense] = _run(module, torch.bfloat16)
++        assert not torch.equal(before[0], merged[dense][0])
++    assert all(torch.equal(a, b) for a, b in zip(merged[False], merged[True]))
++
++
++@pytest.mark.parametrize("change", ["missing", "unknown", "shape"])
++def test_a_file_of_another_model_is_still_refused(monkeypatch, path, change):
++    from diffusers.loaders.single_file_utils import load_single_file_checkpoint
++
++    monkeypatch.setattr(L, "_CONNECTORS_CONFIG", CONFIG)
++    state = L._split_checkpoint(load_single_file_checkpoint(str(path)))["connectors"]
++    name = "video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight"
++    value = state.pop(name)
++    if change == "unknown":
++        state[name] = value
++        state["video_embeddings_connector.other.weight"] = torch.zeros(2)
++    elif change == "shape":
++        state[name] = gguf_utils.GGUFParameter(value.as_tensor()[:128], quant_type = T.Q4_K)
++    with pytest.raises(
++        RuntimeError, match = "other.weight" if change == "unknown" else "to_q.weight"
++    ):
++        L.load_ltx23_connectors(
++            state, variant = "distilled", torch_dtype = torch.bfloat16, hf_token = None
++        )
