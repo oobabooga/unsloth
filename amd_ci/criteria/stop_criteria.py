@@ -1,10 +1,10 @@
-"""Criteria for probes/stop_probe.py: a reply stopped while it reads a long prompt must not hold up the next message,
+"""Criteria for probes/stop_probe.py: a compare reply stopped while it reads a long prompt must not hold up the next message,
 and stops, regenerate and two chats at once must leave every other reply whole."""
 
 TITLE = "Studio, transformers 7B: stop during a long prompt, regenerate, two chats at once"
 MODE = "differential"
 NEEDS = ["rocm", "gpu", "windows", "nvidia", "multi_gpu"]
-WAIT = ("stop_in_prompt_direct", "stop_in_prompt_drop", "stop_in_prompt_direct_2")
+WAIT = ("compare_stopped_behind_running_0", "compare_stopped_behind_running_1")
 
 
 def _states(obs):
@@ -45,9 +45,9 @@ def table(obs):
 
 
 def _late(o, step):
-    """Seconds the next message waited beyond the rest of the stopped prompt (stopped 2 s in)."""
+    """Seconds the next message waited beyond the reading of the stopped prompt."""
     got = _first(o, step)
-    return None if got is None else got - max(0.0, _prefill(o) - 2.0)
+    return None if got is None else got - _prefill(o)
 
 
 def base_shows_defect(base):
@@ -60,7 +60,8 @@ def _wrong(head):
         late = _late(head, s)
         if late is None or late > 8:
             bad.append(f"{s}: next message {late} s late")
-    flags = {"stop_mid_reply": "next_same", "stop_in_prompt_button": "next_same", "stop_in_prompt_direct": "next_same",
+    flags = {"stop_mid_reply": "next_same", "compare_stopped_behind_running_0": "next_same",
+             "compare_stopped_behind_running_1": "next_same", "stop_in_prompt_button": "next_same", "stop_in_prompt_direct": "next_same",
              "stop_in_prompt_drop": "next_same", "stop_in_prompt_direct_2": "next_same",
              "regenerate_after_stop_in_prompt": "same", "two_stopped_then_third": "third_same", "two_chats": "same",
              "compare_two": "same", "two_chats_stop_running": "other_whole", "two_chats_stop_waiting": "other_whole",
