@@ -1,0 +1,347 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 55959e01a..6ea73bb3b 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -3747,8 +3747,9 @@ def _unified_memory_shortfall_text(plan: Any, family: Optional[str]) -> Optional
+ 
+ # "0" refuses such a load, as on every other unified-memory device.
+ APU_POOL_OFFLOAD_ENV = "UNSLOTH_DIFFUSION_APU_POOL_OFFLOAD"
+-# None outside a load, False in its first run, True in the second one, which plans the GPU's pool as a card.
+-_APU_POOL_CARD: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
++# None outside a load, False in its first run, True in the second one, which plans the GPU's pool as a card ("video"
++# for a video model).
++_APU_POOL_CARD: contextvars.ContextVar[Any] = contextvars.ContextVar(
+     "unsloth_diffusion_apu_pool_card", default = None
+ )
+ 
+@@ -3761,7 +3762,7 @@ def apu_pool_is_card() -> bool:
+     return bool(_APU_POOL_CARD.get())
+ 
+ 
+-def replans_on_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
++def replans_on_apu_pool(fn: Callable[..., Any], as_pool: Any = True) -> Callable[..., Any]:
+     """Run a refused load or download plan once more with the GPU's pool as a card, when ``apu_pool_offload_fits``.
+     The outermost wrapped call does it; a load that is not refused runs once, as before."""
+ 
+@@ -3769,7 +3770,7 @@ def replans_on_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
+     def _wrapper(*args: Any, **kwargs: Any) -> Any:
+         if _APU_POOL_CARD.get() is not None:
+             return fn(*args, **kwargs)
+-        for as_card in (False, True):
++        for as_card in (False, as_pool):
+             token = _APU_POOL_CARD.set(as_card)
+             try:
+                 return fn(*args, **kwargs)
+@@ -3782,8 +3783,8 @@ def replans_on_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
+ 
+ 
+ def replans_on_linux_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
+-    """``replans_on_apu_pool`` for loads that were measured under Linux only: elsewhere their refusal stands."""
+-    replanned = replans_on_apu_pool(fn)
++    """``replans_on_apu_pool`` for video loads, measured under Linux only: elsewhere their refusal stands."""
++    replanned = replans_on_apu_pool(fn, "video")
+ 
+     @functools.wraps(fn)
+     def _wrapper(*args: Any, **kwargs: Any) -> Any:
+@@ -3792,6 +3793,29 @@ def replans_on_linux_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
+     return _wrapper
+ 
+ 
++# Set by the planner in the second run: the denoiser streams because it does not fit the GPU's pool in one piece.
++_POOL_STREAMS_DENOISER = "apu_pool_streams_denoiser"
++
++
++def _pool_too_small_for_denoiser(
++    model_dense_mib: Optional[int],
++    companion_dense_mib: Optional[int],
++    base_overhead_mib: int,
++    budget_mib: Optional[int],
++) -> bool:
++    """Whether whole-module offload, which copies the denoiser to the GPU in one piece, leaves no room for the steps.
++    FLUX.2 klein 4B in 16-bit (7,393 MiB) on a 32 GB PC under Windows: pictures of 1536 and 2048 px ran out of memory.
++    Not for video, where the size given here can be two denoisers that go to the GPU one at a time."""
++    if _APU_POOL_CARD.get() is not True or None in (
++        model_dense_mib,
++        companion_dense_mib,
++        budget_mib,
++    ):
++        return False
++    denoiser = int(model_dense_mib) - int(companion_dense_mib)
++    return denoiser > 0 and denoiser + int(base_overhead_mib) > int(budget_mib)
++
++
+ def system_ram_reserve_mib(available_mib: int) -> int:
+     """RAM that such a load and its pictures leave to the desktop and other programs."""
+     return max(4096, int(available_mib * 0.10))
+@@ -4239,6 +4263,15 @@ def _plan_diffusion_memory_one(
+         policy = OFFLOAD_GROUP
+         stream_text_encoders = True
+         reasons.append(_STREAMED_TE_REASON)
++    elif _pool_too_small_for_denoiser(
++        model_dense_mib, companion_dense_mib, base_overhead_mib, budget
++    ):
++        policy = OFFLOAD_GROUP
++        stream_text_encoders = True
++        estimates[_POOL_STREAMS_DENOISER] = 1
++        reasons.append(
++            "the GPU's pool cannot hold the whole transformer and room to work; it streams, and so do the text encoders"
++        )
+     else:
+         policy = OFFLOAD_MODEL
+         # An UNKNOWN companion split fails the group tiers too; don't report it as 'exceeds budget'.
+@@ -6386,6 +6419,8 @@ def prefer_whole_module_offload(
+         ):
+             return refined
+         est = refined.estimates
++        if est.get(_POOL_STREAMS_DENOISER):
++            return refined
+         calibrated = bool(
+             str(family or "") in _CALIBRATED_KEEPS_WHOLE_MODULE
+             and est.get("calibrated_over_streamed_transformer")
+diff --git a/studio/backend/core/inference/diffusion_vae_oom.py b/studio/backend/core/inference/diffusion_vae_oom.py
+index cf7cff823..116d4d5d5 100644
+--- a/studio/backend/core/inference/diffusion_vae_oom.py
++++ b/studio/backend/core/inference/diffusion_vae_oom.py
+@@ -1135,6 +1135,11 @@ def install(
+ 
+         def _retrying(z: Any, args: tuple, kwargs: dict, holder: dict) -> Any:
+             stats["calls"] += 1
++            from .rocm_card_room import ram_is_limited
++
++            if ram_is_limited() and (z.dim() == 4 or z.shape[2] == 1):  # a picture
++                # The steps leave PyTorch's cache cut up, and under this limit a 4.5 GiB block did not fit beside it.
++                _empty_cache(_device_of(z))
+             tiled_now = bool(getattr(vae, "use_tiling", False))
+             one_tile = _one_tile(vae, z)
+             steps = _ladder_steps(tiled_now, can_tile, one_tile = one_tile)
+diff --git a/studio/backend/core/inference/diffusion_vae_tiling.py b/studio/backend/core/inference/diffusion_vae_tiling.py
+index e28a4bed6..43d7daeca 100644
+--- a/studio/backend/core/inference/diffusion_vae_tiling.py
++++ b/studio/backend/core/inference/diffusion_vae_tiling.py
+@@ -887,12 +887,20 @@ def _stock_whole(vae: Any, z: Any) -> Any:
+     return rows[0] if len(rows) == 1 else torch.cat(rows)
+ 
+ 
++def _full_map_fraction() -> float:
++    """The share of free memory the whole map may take. All of it for a picture whose weights stay in a Ryzen AI PC's
++    RAM: a stock tile of 1024 px takes as much there (a 4.5 GiB convolution workspace in one piece, on top of its maps)
++    and can fail where the whole 2048 px map in row strips (3.8 GB in use) fits."""
++    from .rocm_card_room import ram_is_limited
++    return 1.0 if ram_is_limited() else FREE_FRACTION
++
++
+ def full_map_decode(
+     vae: Any,
+     z: Any,
+     return_dict: bool = True,
+ ) -> Any:
+-    """Whole-map decode of a VAE ``strips.full_map_ok`` reproduces, when its peak fits ``FREE_FRACTION`` of free
++    """Whole-map decode of a VAE ``strips.full_map_ok`` reproduces, when its peak fits ``_full_map_fraction`` of free
+     memory (per-tile GroupNorm stats shift colour); None to tile."""
+     try:
+         from . import diffusion_vae_strips as strips
+@@ -911,11 +919,12 @@ def full_map_decode(
+             return None
+         stock_need = stock_whole_mib(vae, z, free[1]) if _stock_whole_first(z) else None
+         stock = stock_need is not None and stock_need <= FREE_FRACTION * free[0]
+-        if not stock and need > FREE_FRACTION * free[0]:
++        fraction = _full_map_fraction()
++        if not stock and need > fraction * free[0]:
+             _log_full_map_once(
+                 vae,
+                 False,
+-                f"its peak ~{need:.0f} MiB exceeds {FREE_FRACTION:.0%} of the {free[0]:.0f} MiB free",
++                f"its peak ~{need:.0f} MiB exceeds {fraction:.0%} of the {free[0]:.0f} MiB free",
+             )
+             return None
+     except Exception:  # noqa: BLE001 - unknown figures: the tiles
+@@ -951,7 +960,7 @@ def full_map_decode(
+         vae,
+         True,
+         ("in one stock forward, " if stock else "")
+-        + f"peak ~{need:.0f} MiB fits {FREE_FRACTION:.0%} of the {free[0]:.0f} MiB free",
++        + f"peak ~{need:.0f} MiB fits {fraction:.0%} of the {free[0]:.0f} MiB free",
+     )
+     if not return_dict:
+         return (dec,)
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index 9d242f8d8..f43f25df5 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -333,13 +333,16 @@ def shared_ram_room(state: Any) -> Iterator[None]:
+                 index = torch.device(device).index
+                 index = torch.cuda.current_device() if index is None else index
+                 room = _windows_room_mib(state, index, available)
++                held = int(torch.cuda.memory_reserved(index))
+                 if room is None:
+-                    room = max(0, available - system_ram_reserve_mib(available))
++                    room = available - system_ram_reserve_mib(available)
++                    if room < 0:
++                        torch.cuda.empty_cache()  # what the reserve lacks comes out of the last picture's cache
+                 room <<= 20
+                 read = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+                 old = float(read(index)) if callable(read) else 1.0
+                 total = torch.cuda.get_device_properties(index).total_memory
+-                limit = (torch.cuda.memory_reserved(index) + room) / int(total)
++                limit = max(0, held + room) / int(total)
+                 torch.cuda.set_per_process_memory_fraction(min(old, limit), index)
+                 before = old
+                 _RAM_LIMITED.append(1)
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_offload.py b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+index 76ae7bb8e..3965d13ce 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_offload.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+@@ -307,6 +307,7 @@ def test_a_request_is_checked_against_the_pool_of_an_offloaded_model():
+     [
+         ("group", True, 14, False, [0.75, 1.0]),  # 2 held + 14 free - 4 for the system, of 16 GB
+         ("group", True, 40, False, [1.0, 1.0]),
++        ("group", True, 3, False, [1 / 16, 1.0]),  # 1 short of the 4: out of what PyTorch holds
+         ("none", True, 14, False, []),
+         ("group", False, 14, False, []),
+         ("group", True, 14, True, []),
+@@ -325,7 +326,8 @@ def test_a_picture_leaves_ram_to_the_system(
+     monkeypatch.setattr(
+         torch.cuda, "get_per_process_memory_fraction", lambda *a: 1.0, raising = False
+     )
+-    seen = []
++    seen, given_back = [], []
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: given_back.append(1))
+     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda f, *a: seen.append(f))
+     if off:
+         monkeypatch.setenv(rocm_card_room.ROOM_ENV, "0")
+@@ -333,6 +335,7 @@ def test_a_picture_leaves_ram_to_the_system(
+     with rocm_card_room.render_room(state):
+         assert rocm_card_room.ram_is_limited() is bool(limits)
+     assert seen == limits and not rocm_card_room.ram_is_limited()
++    assert bool(given_back) is (ram_free_gib == 3)
+ 
+ 
+ def test_the_limit_is_set_on_the_models_own_gpu(monkeypatch):
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_windows.py b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+index 28815903e..95bc7753d 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_windows.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+@@ -56,6 +56,57 @@ def test_a_refused_model_loads_from_ordinary_ram(fake_runtime, monkeypatch, tmp_
+     )
+ 
+ 
++KLEIN = (7393 / GIB, 7820 / GIB)  # FLUX.2 klein 4B in 16-bit: transformer, the rest
++
++
++@pytest.mark.parametrize("sizes, policy", [(KLEIN, "group"), ((2607 / GIB, 7820 / GIB), "model")])
++def test_a_transformer_that_fills_the_share_streams(
++    fake_runtime, monkeypatch, tmp_path, sizes, policy
++):
++    # Measured with the whole transformer on the GPU: 1536 and 2048 px ran out of memory at 7.7 to 8.7 GB in use, under
++    # limits of 8.2 to 8.9 GB. The Q4 file made all sizes.
++    _windows_pc(monkeypatch)
++    _status, plans = _load(monkeypatch, tmp_path, *sizes)
++    plan = plans[-1]
++    assert plan.offload_policy == policy
++    assert plan.stream_transformer and plan.stream_text_encoders is (policy == "group")
++
++
++def test_a_streamed_transformer_is_not_put_back_in_one_piece(monkeypatch):
++    # 26.5 GB of RAM free: enough to pin both parts, which would pick whole-module offload again
++    _windows_pc(monkeypatch, ram_free_gib = 26563 / GIB)
++    monkeypatch.setattr(dm, "_denoiser_is_dense_bf16", lambda pipe: True)
++    monkeypatch.setattr(dm, "_offload_cost_measurements", lambda: None)
++    pipe = types.SimpleNamespace(transformer = object())
++
++    def plan():
++        return dm.plan_diffusion_memory(
++            target = types.SimpleNamespace(supports_model_cpu_offload = True),
++            device_memory = DeviceMemory("rocm", "cuda", "discrete_vram", 10371, 10560),
++            model_dense_mib = 15258,
++            companion_dense_mib = 7820,
++            text_encoder_dense_mib = 7629,
++            runtime_headroom_mib = 8192,
++        )
++
++    token = dm._APU_POOL_CARD.set(True)
++    try:
++        streamed = plan()
++        assert streamed.offload_policy == "group"
++        assert dm.prefer_whole_module_offload(pipe, streamed, steps = 4) is streamed
++    finally:
++        dm._APU_POOL_CARD.reset(token)
++    assert plan().offload_policy == "model"  # a graphics card of that size keeps its way
++
++    def load():
++        if not dm.apu_pool_is_card():
++            raise dm.ApuPoolReplan
++        return plan().offload_policy
++
++    assert dm.replans_on_apu_pool(load)() == "group"
++    assert dm.replans_on_apu_pool(load, "video")() == "model"
++
++
+ STILL_REFUSED = {
+     "too little RAM": dict(ram_free_gib = 18),
+     "limit not readable": dict(share = None),
+diff --git a/studio/backend/tests/test_diffusion_vae_full_map.py b/studio/backend/tests/test_diffusion_vae_full_map.py
+index 7f1724f5a..6b554d4fe 100644
+--- a/studio/backend/tests/test_diffusion_vae_full_map.py
++++ b/studio/backend/tests/test_diffusion_vae_full_map.py
+@@ -9,6 +9,8 @@ random VAEs."""
+ 
+ from __future__ import annotations
+ 
++import types
++
+ import pytest
+ 
+ torch = pytest.importorskip("torch")
+@@ -554,6 +556,52 @@ def test_a_peak_just_over_the_budget_keeps_main_s_tiles_and_says_so_once(monkeyp
+     assert len([m for lvl, m in log.lines if "decodes the whole map" in m]) == 1
+ 
+ 
++@pytest.mark.parametrize("limited", [True, False])
++def test_a_small_ryzen_ai_pc_decodes_the_whole_map_when_it_fits_at_all(monkeypatch, limited):
++    """2048 px on a 32 GB PC: 4,682 MiB needed, 5,994 free. The tiles asked for 4.5 GiB in one piece and ran out."""
++    from core.inference import diffusion_vae_oom as oom
++    from core.inference import rocm_card_room
++
++    monkeypatch.delenv(FULL_MAP_ENV, raising = False)
++    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [1] if limited else [])
++    released = []
++    monkeypatch.setattr(oom, "_empty_cache", lambda *a: released.append(1))
++    vae = _flux2()
++    vt.install(vae)
++    assert oom.install(vae)
++    z = _latent()
++    need = strips.full_map_decode_mib(vae, z)
++    monkeypatch.setattr(vt, "_host_free_mib", lambda vae, z: (need * 5994 / 4682, 1.0))
++    _decode(vae, z, tiled = True)
++    assert vae.__dict__.get("_unsloth_vae_full_map_calls", 0) == int(limited)
++    assert bool(released) is limited  # before the decode
++    monkeypatch.setattr(vt, "_host_free_mib", lambda vae, z: (need - 1.0, 1.0))
++    _decode(vae, z, tiled = True)
++    assert vae.__dict__.get("_unsloth_vae_full_map_calls", 0) == int(limited)  # tiles
++
++    def full(vae, z):
++        raise torch.OutOfMemoryError("full")
++
++    tiles = _decode(vae, z, tiled = True)
++    monkeypatch.setattr(vt, "_host_free_mib", lambda vae, z: (need * 5994 / 4682, 1.0))
++    monkeypatch.setattr(strips, "full_map_decode", full)
++    assert torch.equal(_decode(vae, z, tiled = True), tiles)
++
++
++@pytest.mark.parametrize("frames, gives_back", [(None, True), (1, True), (9, False)])
++def test_only_a_picture_gives_the_cache_back_before_its_decode(monkeypatch, frames, gives_back):
++    from core.inference import diffusion_vae_oom as oom
++    from core.inference import rocm_card_room
++
++    monkeypatch.setattr(rocm_card_room, "_RAM_LIMITED", [1])
++    released = []
++    monkeypatch.setattr(oom, "_empty_cache", lambda *a: released.append(1))
++    vae = types.SimpleNamespace(_decode = lambda z: z, decode = lambda z: vae._decode(z))
++    assert oom.install(vae)
++    vae.decode(torch.zeros(1, 4, *([] if frames is None else [frames]), 2, 2))
++    assert bool(released) is gives_back
++
++
+ def test_the_mid_block_attention_is_chunked_where_no_fused_kernel_takes_it(roomy, monkeypatch):
+     """No fused SDPA for VAE head dim on ROCm/MPS: whole-map decode runs chunked, still exact."""
+     from core.inference import diffusion_vae_attn_chunked as chunked
