@@ -1,0 +1,266 @@
+diff --git a/studio/backend/core/training/multi_lora_trainer.py b/studio/backend/core/training/multi_lora_trainer.py
+index a39266cf8e..72563ee324 100644
+--- a/studio/backend/core/training/multi_lora_trainer.py
++++ b/studio/backend/core/training/multi_lora_trainer.py
+@@ -418,6 +418,16 @@ def _enable_training(model, gradient_checkpointing, max_seq_length: int) -> None
+         model.train()
+ 
+ 
++def _model_device(model):
++    """Where the layers run. On a full card the input embedding stays in host RAM (offload_embedding = "auto")."""
++    device = model.get_input_embeddings().weight.device
++    if device.type != "cpu":
++        return device
++    return next(
++        (p.device for p in model.parameters() if p.device.type not in ("cpu", "meta")), device
++    )
++
++
+ def _check_routed(model, device) -> None:
+     """One tiny forward must reach every injected layer, else the patched forwards bypass them."""
+     import torch
+@@ -804,7 +814,7 @@ def _packed_forward_isolated(model) -> bool:
+     import torch
+ 
+     embeddings = model.get_input_embeddings()
+-    device, vocab = embeddings.weight.device, embeddings.num_embeddings
++    device, vocab = _model_device(model), embeddings.num_embeddings
+     generator = torch.Generator().manual_seed(0)
+     first = torch.randint(0, vocab, (48,), generator = generator).to(device)
+     second = torch.randint(0, vocab, (32,), generator = generator).to(device)
+@@ -1395,7 +1405,7 @@ def _run(
+         normalize_gradient_checkpointing(config.get("gradient_checkpointing", "unsloth")),
+         max_length,
+     )
+-    device = model.get_input_embeddings().weight.device
++    device = _model_device(model)
+     _check_routed(model, device)
+ 
+     layers = _multi_lora_layers(model)
+diff --git a/unsloth/kernels/multi_lora.py b/unsloth/kernels/multi_lora.py
+index df611b686a..a88b81acab 100644
+--- a/unsloth/kernels/multi_lora.py
++++ b/unsloth/kernels/multi_lora.py
+@@ -697,7 +697,12 @@ class MultiLoraLinear(nn.Module):
+             raise ValueError("Need one rank and one alpha per adapter.")
+         self.ranks = ranks
+         out_features, in_features = base.out_features, base.in_features
+-        device = base.weight.device
++        # A packed base's `weight` is on "meta" while offload_layers keeps its bytes in host RAM, and its blocks are in
++        # host RAM while a GGUF layer trains on int8 codes.
++        packed = base._parameters.get("weight_packed")
++        device = base.__dict__.get("_unsloth_gguf_packed_home")
++        if device is None:
++            device = (base.weight if packed is None else packed).device
+         kw = dict(dtype = dtype, device = device)
+         self.lora_A = nn.ParameterList(
+             [nn.Parameter(torch.zeros(k, in_features, **kw)) for k in ranks]
+diff --git a/unsloth/models/mxfp4_compressed_linear.py b/unsloth/models/mxfp4_compressed_linear.py
+index ac1937fc7e..920543c901 100644
+--- a/unsloth/models/mxfp4_compressed_linear.py
++++ b/unsloth/models/mxfp4_compressed_linear.py
+@@ -498,6 +498,11 @@ class Mxfp4PackedLinear(nn.Linear):
+         metadata = weight_metadata(
+             self.weight_packed, (self.out_features, self.in_features), self.compute_dtype
+         )
++        if metadata is None and self.weight_packed.dim() != 2:
++            # offload_layers holds the bytes in host RAM.
++            return torch.empty(
++                (self.out_features, self.in_features), dtype = self.compute_dtype, device = "meta"
++            )
+         return self.dequantize_weight() if metadata is None else metadata
+ 
+     def reset_parameters(self):
+diff --git a/unsloth/models/quantized_base_export.py b/unsloth/models/quantized_base_export.py
+index dac5d66a99..4407f21288 100644
+--- a/unsloth/models/quantized_base_export.py
++++ b/unsloth/models/quantized_base_export.py
+@@ -11,6 +11,7 @@ import torch
+ 
+ __all__ = [
+     "quantized_base_format",
++    "has_bnb_weights",
+     "write_base_checkpoint_16bit",
+     "dense_state_dict",
+     "saved_as_dense",
+@@ -52,6 +53,48 @@ def _method(quant):
+     return str(getattr(method, "value", method)).lower().replace("_", "-")
+ 
+ 
++def _bnb_params(model):
++    """(name, param) of every weight bitsandbytes holds as 4-bit or 8-bit codes, also after merge_and_unload()."""
++    if _method(_quantization_config(model)) != "bitsandbytes":
++        return
++    for name, param in model.named_parameters():
++        if (
++            getattr(param, "quant_state", None) is not None
++            or getattr(param, "SCB", None) is not None
++        ) and not param.is_floating_point():
++            yield name, param
++
++
++def has_bnb_weights(model):
++    return next(_bnb_params(model), None) is not None
++
++
++def _dense_bnb_state_dict(model, dtype):
++    """The model's state dict on the CPU with each bitsandbytes weight decoded, one at a time, and its scales left out."""
++    import bitsandbytes.functional as bnb_F
++
++    print(
++        "Unsloth: this model's weights are in bitsandbytes 4-bit or 8-bit, so they are written as the 16-bit values "
++        "they decode to. To merge a LoRA into the original 16-bit weights instead, call save_pretrained_merged or "
++        "save_pretrained_gguf on the LoRA model, without merge_and_unload()."
++    )
++    out = model.state_dict()
++    for name, param in _bnb_params(model):
++        base, _, _ = name.rpartition(".")
++        if getattr(param, "quant_state", None) is not None:
++            dense = bnb_F.dequantize_4bit(param.data, param.quant_state)
++            # A fused expert stack keeps its 3D shape beside the quant state.
++            dense = dense.reshape(getattr(param, "_original_shape", None) or dense.shape)
++        else:
++            dense = param.data.float() * (param.SCB.to(param.device).view(-1, 1) / 127.0)
++        for key in [k for k in out if k.startswith(name + ".")]:
++            del out[key]
++        out.pop(f"{base}.SCB", None)
++        out.pop(f"{base}.weight_format", None)
++        out[name] = dense.to(device = "cpu", dtype = dtype)
++    return out
++
++
+ def quantized_base_format(model):
+     quant = _quantization_config(model)
+     if quant is None:
+@@ -176,6 +219,12 @@ def write_base_checkpoint_16bit(
+     folder = _unchanged_checkpoint_folder(model, token)
+     if folder is None or not _zoo_decodes(folder):
+         return False
++    from .loader_utils import checkpoint_folder_quant_method
++
++    if checkpoint_folder_quant_method(folder) == "bitsandbytes":
++        return (
++            False  # a 16-bit checkpoint quantized while loading is copied, a 4-bit one is decoded
++        )
+     from ..save import _merge_base_resolver
+     from .modelopt_nvfp4 import _source_is_modelopt_nvfp4
+ 
+@@ -253,6 +302,8 @@ def dense_state_dict(
+     dtype = None,
+ ):
+     dtype = dtype or _export_dtype(model)
++    if state_dict is None and has_bnb_weights(model):
++        return _dense_bnb_state_dict(model, dtype)
+     state_dict = model.state_dict() if state_dict is None else state_dict
+     return _dense_state_dict(state_dict, _quantization_config(model), dtype)
+ 
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index 855816afec..7d6eb6ed29 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -4928,6 +4928,13 @@ def _patch_large_head_attention(model):
+     return patch_large_head_attention(model)
+ 
+ 
++def _give_loading_attributes(config_class):
++    """BitsAndBytesConfig lacks a method transformers may ask for. On the class, not on the config: what a config
++    holds is written to config.json, and a function there makes every save of the model fail."""
++    if not hasattr(config_class, "get_loading_attributes"):
++        config_class.get_loading_attributes = lambda self: {}
++
++
+ class FastBaseModel:
+     @staticmethod
+     @_offline_aware_load
+@@ -5949,8 +5956,8 @@ class FastBaseModel:
+             os.environ["UNSLOTH_ENABLE_FULL_FINETUNING"] = "0"
+ 
+         # Fix AttributeError: 'BitsAndBytesConfig' object has no attribute 'get_loading_attributes'.
+-        if bnb_config is not None and not hasattr(bnb_config, "get_loading_attributes"):
+-            bnb_config.get_loading_attributes = lambda *args, **kwargs: {}
++        if bnb_config is not None:
++            _give_loading_attributes(type(bnb_config))
+ 
+         # Cannot be None, since HF now checks for the config.
+         if load_in_4bit or load_in_8bit:
+diff --git a/unsloth/save.py b/unsloth/save.py
+index e872535842..307af44efa 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -4978,10 +4978,18 @@ def _gguf_reused_checkpoint_dir(model, state_dict = None):
+             folder = _offloaded_hub_snapshot(model, name_or_path)
+         if folder is None or _vocab_resized_since_load(model, folder):
+             return None
++        from unsloth.models.loader_utils import checkpoint_folder_quant_method
+         from unsloth.models.quantized_base_export import quantized_base_format
+ 
+-        # llama.cpp's converter reads FP8 but not compressed-tensors NVFP4 weights: those are written as 16-bit first.
+-        if quantized_base_format(model) in ("nvfp4-pack-quantized", "mixed-precision"):
++        # llama.cpp's converter reads FP8 but not compressed-tensors NVFP4 or bitsandbytes files: those are written as 16-bit first.
++        if (
++            quantized_base_format(model)
++            in (
++                "nvfp4-pack-quantized",
++                "mixed-precision",
++            )
++            or checkpoint_folder_quant_method(folder) == "bitsandbytes"
++        ):
+             return None
+         return folder
+     except Exception:
+@@ -6057,12 +6065,14 @@ def unsloth_save_pretrained_gguf(
+             from unsloth.models.gguf_packed import is_gguf_packed_model, write_gguf_dense_base
+             from unsloth.models.quantized_base_export import (
+                 dense_state_dict,
++                has_bnb_weights,
+                 quantized_base_format,
+                 saved_as_dense,
+                 write_base_checkpoint_16bit,
+             )
+ 
+             quantized_format = quantized_base_format(self)
++            bnb_weights = state_dict is None and has_bnb_weights(self)
+             if is_gguf_packed_model(self):
+                 # Packed GGUF linears are uint8 blocks to save_pretrained: the converter reads the dequantized
+                 # (and any merged) weights instead.
+@@ -6112,11 +6122,11 @@ def unsloth_save_pretrained_gguf(
+                 os.makedirs(save_directory, exist_ok = True)
+                 # `gguf_directory` can point anywhere, and freeing bytes on one filesystem does nothing for a quantize pass writing to another: without this the merge could be deleted for a destination it cannot help, data gone and the export still out of space.
+                 try:
+-                    if quantized_format is not None:
++                    if quantized_format is not None or bnb_weights:
+                         state_dict = dense_state_dict(self, state_dict)
+                     _dense = (
+                         saved_as_dense(self, state_dict, save_directory)
+-                        if quantized_format is not None
++                        if quantized_format is not None or bnb_weights
+                         else nullcontext()
+                     )
+                     with _internal_mtp_save(), _gguf_dense_load_saveable(self), _dense:
+@@ -9258,14 +9268,16 @@ def unsloth_generic_save(
+ 
+         from unsloth.models.quantized_base_export import (
+             dense_state_dict,
++            has_bnb_weights,
+             quantized_base_format,
+             saved_as_dense,
+             write_base_checkpoint_16bit,
+         )
+ 
+         _dense_base = "16bit" in save_method and quantized_base_format(model) is not None
++        _bnb_weights = "16bit" in save_method and state_dict is None and has_bnb_weights(model)
+         if (
+-            _dense_base
++            (_dense_base or _bnb_weights)
+             and state_dict is None
+             and variant is None
+             and safe_serialization is not False
+@@ -9295,7 +9307,7 @@ def unsloth_generic_save(
+                 "`safe_serialization = False` was not applied and the export is not a pickle."
+             )
+         is_qwen3_5_vlm = _is_qwen3_5_vlm(model)
+-        if _dense_base:
++        if _dense_base or _bnb_weights:
+             state_dict = dense_state_dict(
+                 model, state_dict, dtype = torch.float32 if _requests_float32(dtype) else None
+             )
