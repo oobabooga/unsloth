@@ -1,0 +1,622 @@
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 447d24f5bb..9d59eabe6c 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -5770,11 +5770,60 @@ def _anthropic_reasoning_args(payload) -> dict:
+     return args
+ 
+ 
+-def _anthropic_preserve_thinking(llama_backend, payload) -> bool:
+-    """None means unset: keep the launch preserve mode; coercing to False would strip replayed reasoning."""
+-    if payload.preserve_thinking is not None:
+-        return bool(payload.preserve_thinking)
+-    return bool(getattr(llama_backend, "preserve_thinking_default", False))
++def _anthropic_preserve_thinking(payload) -> bool:
++    """Unset leaves it to the template, as for a chat caller: some keep every thought without a switch."""
++    return payload.preserve_thinking is not False
++
++
++async def _anthropic_messages_that_fit(llama_backend, payload, messages, tools, translate):
++    """``messages`` while they leave the reply its room, else the request without its earlier thoughts.
++
++    All of them at once: every later request of the task is over the line too and starts the same.
++    Like on the chat route, an explicit preserve_thinking stays as asked."""
++    from core.inference.context_window import estimate_messages_tokens_conservative
++
++    window = getattr(llama_backend, "context_length", None)
++    if (
++        not window
++        or payload.preserve_thinking is not None
++        or not _anthropic_history_has_thinking(payload)
++    ):
++        return messages
++    # Agents ask for a max_tokens far above what they write, often the whole window.
++    room = window - min(payload.max_tokens or window, window // 2)
++    # Two characters per token overprices, so a short request is not counted.
++    if (
++        estimate_messages_tokens_conservative([*messages, {"tools": tools}], dense_ascii = True)
++        <= room
++    ):
++        return messages
++    try:
++        args = await _resolved_anthropic_reasoning_args_async(llama_backend, payload, messages)
++        count = await asyncio.to_thread(
++            lambda: llama_backend.count_chat_tokens(
++                messages,
++                None,
++                tools or None,
++                strict = True,
++                chat_template_kwargs = _anthropic_count_template_kwargs(llama_backend, args),
++            )
++        )
++        if count + _anthropic_image_allowance(llama_backend, messages) <= room:
++            return messages
++    except Exception:
++        logger.debug("Counting a request with its earlier thoughts failed", exc_info = True)
++    return await translate(False)
++
++
++def _anthropic_image_allowance(llama_backend, messages) -> int:
++    """/apply-template renders an image as a marker, so charge admission's per-image allowance."""
++    parts = sum(
++        isinstance(part, dict) and part.get("type") == "image_url"
++        for message in messages
++        if isinstance(message.get("content"), list)
++        for part in message["content"]
++    )
++    return parts * _openai_llama_admission_image_tokens(llama_backend)
+ 
+ 
+ def _resolved_kwargs_think(llama_backend, resolved) -> bool:
+@@ -53595,40 +53644,44 @@ async def anthropic_count_tokens(
+             status = 503,
+         )
+ 
+-    # system is folded into the messages list, so pass system=None to the counter.
+-    openai_messages = anthropic_messages_to_openai(
+-        [m.model_dump() for m in payload.messages],
+-        payload.system,
+-        preserve_thinking = _anthropic_preserve_thinking(llama_backend, payload),
+-        tool_result_images = llama_backend.is_vision,
+-        tools = payload.tools,
+-    )
+-    openai_messages = await _with_ollama_system(openai_messages, llama_backend)
+-    # Named and judged BEFORE the sanitizer, in /v1/messages order: it folds role='tool' into user
+-    # on templates without tool-role support.
+-    openai_messages = _named_anthropic_tool_results(openai_messages)
++    async def _translated(preserve_thinking: bool) -> list[dict]:
++        # system is folded into the messages list, so pass system=None to the counter.
++        openai_messages = anthropic_messages_to_openai(
++            [m.model_dump() for m in payload.messages],
++            payload.system,
++            preserve_thinking = preserve_thinking,
++            tool_result_images = llama_backend.is_vision,
++            tools = payload.tools,
++        )
++        openai_messages = await _with_ollama_system(openai_messages, llama_backend)
++        # Named and judged BEFORE the sanitizer, in /v1/messages order: it folds role='tool' into user
++        # on templates without tool-role support.
++        openai_messages = _named_anthropic_tool_results(openai_messages)
+ 
+-    # Refuse promoted images: apply-template counts media markers, not projector tokens. Parse off loop.
+-    if (
+-        llama_backend.is_vision
+-        and _messages_mention_mcp_images(openai_messages)
+-        and await asyncio.to_thread(_messages_have_promotable_mcp_images, openai_messages)
+-    ):
+-        raise HTTPException(
+-            status_code = 400,
+-            detail = "Cannot count tokens for messages containing images.",
++        # Refuse promoted images: apply-template counts media markers, not projector tokens. Parse off loop.
++        if (
++            llama_backend.is_vision
++            and _messages_mention_mcp_images(openai_messages)
++            and await asyncio.to_thread(_messages_have_promotable_mcp_images, openai_messages)
++        ):
++            raise HTTPException(
++                status_code = 400,
++                detail = "Cannot count tokens for messages containing images.",
++            )
++
++        # Priced as the images really sent, not the envelope's base64; awaited since promotion is
++        # heavy Pillow work.
++        openai_messages = await _promote_mcp_history_images_async(
++            openai_messages, vision = llama_backend.is_vision
+         )
+ 
+-    # Priced as the images really sent, not the envelope's base64; awaited since promotion is
+-    # heavy Pillow work.
+-    openai_messages = await _promote_mcp_history_images_async(
+-        openai_messages, vision = llama_backend.is_vision
+-    )
++        # Apply the same sanitization as /messages, so the count matches the prompt the real request builds.
++        openai_messages = _sanitize_anthropic_openai_messages(openai_messages, llama_backend)
++        # /apply-template fetches remote media even though token counting only needs its marker.
++        _placeholder_remote_images_for_count(openai_messages)
++        return openai_messages
+ 
+-    # Apply the same sanitization as /messages, so the count matches the prompt the real request builds.
+-    openai_messages = _sanitize_anthropic_openai_messages(openai_messages, llama_backend)
+-    # /apply-template fetches remote media even though token counting only needs its marker.
+-    _placeholder_remote_images_for_count(openai_messages)
++    openai_messages = await _translated(_anthropic_preserve_thinking(payload))
+     # Only the client-tool passthrough is forwarded verbatim, so reproduce /messages' own
+     # routing rather than "any tools": a Studio server-tool alias, or a template without
+     # passthrough support, falls through to plain generation there and does carry the date.
+@@ -53669,6 +53722,13 @@ async def anthropic_count_tokens(
+         and getattr(llama_backend, "supports_tool_passthrough", llama_backend.supports_tools)
+     )
+     openai_tools = _count_openai_client_tools if _count_client_tools else None
++    openai_messages = await _anthropic_messages_that_fit(
++        llama_backend,
++        payload,
++        openai_messages,
++        _count_selected_server_tools if _count_server_tools else openai_tools,
++        _translated,
++    )
+     if _count_client_tools:
+         from core.inference.chat_template_helpers import (
+             forced_tool_catalog,
+@@ -53738,14 +53798,7 @@ async def anthropic_count_tokens(
+             status_code = 503,
+             detail = "Unable to count tokens with the loaded model tokenizer.",
+         )
+-    # /apply-template renders an image as a marker, so charge admission's per-image allowance.
+-    image_parts = sum(
+-        isinstance(part, dict) and part.get("type") == "image_url"
+-        for message in openai_messages
+-        if isinstance(message.get("content"), list)
+-        for part in message["content"]
+-    )
+-    image_tokens = image_parts * _openai_llama_admission_image_tokens(llama_backend)
++    image_tokens = _anthropic_image_allowance(llama_backend, openai_messages)
+     return JSONResponse(content = {"input_tokens": int(count) + image_tokens})
+ 
+ 
+@@ -54481,38 +54534,41 @@ async def anthropic_messages(
+             )
+ 
+     # ── Translate Anthropic → OpenAI ──────────────────────────
+-    openai_messages = anthropic_messages_to_openai(
+-        [m.model_dump() for m in payload.messages],
+-        payload.system,
+-        preserve_thinking = _anthropic_preserve_thinking(llama_backend, payload),
+-        tool_result_images = llama_backend.is_vision,
+-        tools = payload.tools,
+-    )
+-    openai_messages = await _with_ollama_system(openai_messages, llama_backend)
+-    # Strip synthetic tool history or fake calls reach llama-server; name results before the sanitizer.
+-    openai_messages = _named_anthropic_tool_results(openai_messages)
+     _anthropic_replayed_image_parts: list = []
+-    openai_messages = await _promote_mcp_history_images_async(
+-        openai_messages,
+-        vision = llama_backend.is_vision,
+-        promoted_out = _anthropic_replayed_image_parts,
+-    )
+-
+-    openai_messages = _sanitize_anthropic_openai_messages(openai_messages, llama_backend)
+ 
+-    # Promoted parts count too, or a replay-only request re-decodes PNGs on the shared loop.
+-    if _anthropic_has_image or _anthropic_replayed_image_parts:
+-        _has_image = await asyncio.to_thread(
+-            _normalize_anthropic_openai_images,
+-            openai_messages,
+-            llama_backend.is_vision,
++    async def _translated(preserve_thinking: bool) -> list[dict]:
++        _anthropic_replayed_image_parts.clear()
++        openai_messages = anthropic_messages_to_openai(
++            [m.model_dump() for m in payload.messages],
++            payload.system,
++            preserve_thinking = preserve_thinking,
++            tool_result_images = llama_backend.is_vision,
++            tools = payload.tools,
+         )
+-    else:
+-        _has_image = _normalize_anthropic_openai_images(
++        openai_messages = await _with_ollama_system(openai_messages, llama_backend)
++        # Strip synthetic tool history or fake calls reach llama-server; name results before the sanitizer.
++        openai_messages = _named_anthropic_tool_results(openai_messages)
++        openai_messages = await _promote_mcp_history_images_async(
+             openai_messages,
+-            llama_backend.is_vision,
++            vision = llama_backend.is_vision,
++            promoted_out = _anthropic_replayed_image_parts,
+         )
+ 
++        openai_messages = _sanitize_anthropic_openai_messages(openai_messages, llama_backend)
++
++        # Promoted parts count too, or a replay-only request re-decodes PNGs on the shared loop.
++        if _anthropic_has_image or _anthropic_replayed_image_parts:
++            await asyncio.to_thread(
++                _normalize_anthropic_openai_images,
++                openai_messages,
++                llama_backend.is_vision,
++            )
++        else:
++            _normalize_anthropic_openai_images(openai_messages, llama_backend.is_vision)
++        return openai_messages
++
++    openai_messages = await _translated(_anthropic_preserve_thinking(payload))
++
+     # Omitted (None) fields get model recommendations; UNSLOTH_SAMPLING_* pins win over client values.
+     from utils.inference.inference_config import resolve_effective_sampling
+ 
+@@ -54595,6 +54651,13 @@ async def anthropic_messages(
+         logger.warning("Ignoring Anthropic output format: callable tools cannot run under a schema")
+         response_format = None
+ 
++    openai_messages = await _anthropic_messages_that_fit(
++        llama_backend,
++        payload,
++        openai_messages,
++        selected_server_tools if server_tools else openai_client_tools if client_tools else None,
++        _translated,
++    )
+     # The client-tool passthrough forwards the caller's request verbatim; other branches compose.
+     if not client_tools:
+         openai_messages = _prepend_current_date_to_messages(
+diff --git a/studio/backend/tests/test_anthropic_messages.py b/studio/backend/tests/test_anthropic_messages.py
+index 81f07cd2a5..de0c6c6dcd 100644
+--- a/studio/backend/tests/test_anthropic_messages.py
++++ b/studio/backend/tests/test_anthropic_messages.py
+@@ -6418,7 +6418,7 @@ class TestALiteralTagAfterBlankSpaceIsNotDuplicated:
+ 
+ 
+ class TestPreserveThinkingHonoursTheBackendDefault:
+-    """An omitted preserve_thinking must keep the loaded template's default, not coerce to False."""
++    """An omitted preserve_thinking leaves the thought in, so the template and launch value decide."""
+ 
+     TRACE = "The user prefers metric units."
+ 
+@@ -6440,60 +6440,18 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+         base.update(fields)
+         return AnthropicMessagesRequest(**base)
+ 
+-    @staticmethod
+-    def _backend(default):
+-        from types import SimpleNamespace
+-        return SimpleNamespace(
+-            supports_preserve_thinking = True,
+-            preserve_thinking_default = default,
+-        )
+-
+-    @pytest.mark.parametrize(
+-        "default, override, expected",
+-        [
+-            # Omitted on a preserve-by-default model must keep the block.
+-            (True, None, True),
+-            (False, None, False),
+-            (True, True, True),
+-            (True, False, False),
+-            (False, True, True),
+-            (False, False, False),
+-        ],
+-    )
+-    def test_resolver_is_three_valued(self, default, override, expected):
++    @pytest.mark.parametrize("override, kept", [(None, True), (True, True), (False, False)])
++    def test_only_an_explicit_off_takes_the_thought_out(self, override, kept):
+         from routes.inference import _anthropic_preserve_thinking
+-        resolved = _anthropic_preserve_thinking(
+-            self._backend(default), self._payload(preserve_thinking = override)
+-        )
+-        assert resolved is expected
+-
+-    def test_none_and_explicit_false_are_distinguishable(self):
+-        """bool() made None and False identical; on a default-true backend they must differ."""
+-        from routes.inference import _anthropic_preserve_thinking
+-
+-        backend = self._backend(True)
+-        assert _anthropic_preserve_thinking(backend, self._payload()) is True
+-        assert (
+-            _anthropic_preserve_thinking(backend, self._payload(preserve_thinking = False)) is False
+-        )
+-
+-    def test_a_backend_without_the_attribute_stays_off(self):
+-        """Test doubles and non-reasoning backends lack the property."""
+-        from types import SimpleNamespace
+-
+-        from routes.inference import _anthropic_preserve_thinking
+-
+-        assert _anthropic_preserve_thinking(SimpleNamespace(), self._payload()) is False
++        assert _anthropic_preserve_thinking(self._payload(preserve_thinking = override)) is kept
+ 
+-    @pytest.mark.parametrize("default", [True, False])
+     @pytest.mark.parametrize("override", [None, True, False])
+-    def test_conversion_and_counting_cannot_drift(self, default, override):
++    def test_conversion_and_counting_cannot_drift(self, override):
+         """Both routes share one helper, so the counted prompt is the one generation renders."""
+         from routes.inference import _anthropic_preserve_thinking
+ 
+         payload = self._payload(preserve_thinking = override)
+-        backend = self._backend(default)
+-        resolved = _anthropic_preserve_thinking(backend, payload)
++        resolved = _anthropic_preserve_thinking(payload)
+ 
+         converted = anthropic_messages_to_openai(
+             [m.model_dump() for m in payload.messages],
+@@ -6503,12 +6461,12 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+         counted = anthropic_messages_to_openai(
+             [m.model_dump() for m in payload.messages],
+             payload.system,
+-            preserve_thinking = _anthropic_preserve_thinking(backend, payload),
++            preserve_thinking = _anthropic_preserve_thinking(payload),
+         )
+         assert converted == counted
+ 
+         assistant = next(m for m in converted if m["role"] == "assistant")
+-        expected_kept = override if override is not None else default
++        expected_kept = override is not False
+         assert ("reasoning_content" in assistant) is expected_kept
+         if expected_kept:
+             assert assistant["reasoning_content"] == self.TRACE
+@@ -6516,7 +6474,7 @@ class TestPreserveThinkingHonoursTheBackendDefault:
+ 
+     @pytest.mark.parametrize(
+         "default, override, expect_block",
+-        [(True, None, True), (False, None, False), (True, False, False), (False, True, True)],
++        [(True, None, True), (False, None, True), (True, False, False), (False, True, True)],
+     )
+     def test_the_route_hands_the_block_to_the_generator(
+         self, monkeypatch, default, override, expect_block
+@@ -6880,10 +6838,10 @@ def test_the_anthropic_count_refuses_a_promoted_image_rather_than_undercount():
+     )
+     assert "Cannot count tokens for messages containing images." in count
+     assert (
+-        "llama_backend.is_vision\n"
+-        "        and _messages_mention_mcp_images(openai_messages)\n"
+-        "        and await asyncio.to_thread(_messages_have_promotable_mcp_images, openai_messages)"
+-    ) in count, (
++        "llama_backend.is_vision "
++        "and _messages_mention_mcp_images(openai_messages) "
++        "and await asyncio.to_thread(_messages_have_promotable_mcp_images, openai_messages)"
++    ) in " ".join(count.split()), (
+         "a text-only model has the envelope stripped and sends no pixels, so it "
+         "must still be counted rather than refused"
+     )
+diff --git a/studio/backend/tests/test_kept_thoughts_routes.py b/studio/backend/tests/test_kept_thoughts_routes.py
+new file mode 100644
+index 0000000000..bae870047f
+--- /dev/null
++++ b/studio/backend/tests/test_kept_thoughts_routes.py
+@@ -0,0 +1,241 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A template that keeps every earlier thought gets it on every route."""
++
++import asyncio
++
++import pytest
++from fastapi import FastAPI
++from fastapi.responses import JSONResponse
++from fastapi.testclient import TestClient
++
++from core.inference.chat_template_helpers import render_template_probe
++from core.inference.llama_cpp import detect_reasoning_flags
++from models.inference import AnthropicMessagesRequest
++from routes import inference as inf
++from studio.backend.tests.test_anthropic_messages import _mock_backend
++
++THOUGHT = "the fault is in line 41"
++# As NemoChonk's, Kimi-K3's or MiniMax-M3's: every earlier thought stays, and there is no switch.
++TEMPLATE = (
++    "{% for m in messages %}{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>"
++    "{% endif %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}"
++)
++_USER = [{"role": "user", "content": "q1"}, {"role": "user", "content": "q2"}]
++REQUESTS = {
++    "/v1/chat/completions": {
++        "messages": [
++            _USER[0],
++            {"role": "assistant", "content": "a1", "reasoning_content": THOUGHT},
++            _USER[1],
++        ]
++    },
++    "/v1/messages": {
++        "max_tokens": 16,
++        "messages": [
++            _USER[0],
++            {
++                "role": "assistant",
++                "content": [
++                    {"type": "thinking", "thinking": THOUGHT, "signature": "s"},
++                    {"type": "text", "text": "a1"},
++                ],
++            },
++            _USER[1],
++        ],
++    },
++    "/v1/responses": {
++        "input": [
++            _USER[0],
++            {
++                "type": "reasoning",
++                "id": "rs_1",
++                "summary": [],
++                "content": [{"type": "reasoning_text", "text": THOUGHT}],
++            },
++            {"role": "assistant", "content": "a1"},
++            _USER[1],
++        ]
++    },
++}
++
++
++def _prompt(monkeypatch, route, request):
++    flags = detect_reasoning_flags(TEMPLATE, "org/model")
++    seen = {}
++
++    def generate(messages = None, **kwargs):
++        seen["messages"] = messages
++        yield "done"
++
++    async def switch(*args, **kwargs):
++        return None
++
++    _mock_backend(
++        monkeypatch,
++        generate_chat_completion = generate,
++        preserve_thinking_default = flags["preserve_thinking_default"],
++        **{k: flags[k] for k in ("supports_reasoning", "reasoning_always_on")},
++    )
++    monkeypatch.setattr(inf, "_maybe_auto_switch_model", switch)
++    app = FastAPI()
++    app.include_router(inf.router, prefix = "/v1")
++    app.dependency_overrides[inf.get_current_subject] = lambda: "test"
++    with TestClient(app) as client:
++        response = client.post(route, json = {"model": "m", **request})
++    assert response.status_code == 200, response.text
++
++    return render_template_probe(TEMPLATE, messages = seen["messages"], enable_thinking = True)
++
++
++@pytest.mark.parametrize("route", list(REQUESTS))
++def test_an_earlier_thought_reaches_the_prompt(monkeypatch, route):
++    assert THOUGHT in _prompt(monkeypatch, route, REQUESTS[route])
++
++
++@pytest.mark.parametrize("signature", [{"signature": "from another server"}, {"signature": ""}, {}])
++@pytest.mark.parametrize("cut", [False, True])
++def test_messages_take_any_signature_and_a_reply_cut_in_its_thought(monkeypatch, signature, cut):
++    answer = [
++        {"type": "redacted_thinking", "data": "opaque"},
++        {"type": "thinking", "thinking": THOUGHT, **signature},
++        *([] if cut else [{"type": "text", "text": "a1"}]),
++    ]
++    messages = [_USER[0], {"role": "assistant", "content": answer}, _USER[1]]
++    prompt = _prompt(monkeypatch, "/v1/messages", {"max_tokens": 16, "messages": messages})
++    assert THOUGHT in prompt and "opaque" not in prompt
++
++
++def _run(steps, reminder_at = ()):
++    """An answered question with a thought, then a task with ``steps`` tool calls."""
++    messages = [
++        {"role": "user", "content": "first question"},
++        {
++            "role": "assistant",
++            "content": [
++                {"type": "thinking", "thinking": "earlier " * 60, "signature": ""},
++                {"type": "text", "text": "a1"},
++            ],
++        },
++        {"role": "user", "content": "the task"},
++    ]
++    for n in range(steps):
++        call = {"type": "tool_use", "id": f"c{n}", "name": "run", "input": {"n": n}}
++        result = {"type": "tool_result", "tool_use_id": f"c{n}", "content": f"result {n}"}
++        note = [{"type": "text", "text": "reminder"}] if n in reminder_at else []
++        messages += [
++            {
++                "role": "assistant",
++                "content": [
++                    {"type": "thinking", "thinking": f"step{n} " * 20, "signature": ""},
++                    call,
++                ],
++            },
++            {"role": "user", "content": [result, *note]},
++        ]
++    return messages
++
++
++def _tokens(prompt):
++    return len(prompt) // 3
++
++
++def _count(messages, *args, **kwargs):
++    return _tokens(render_template_probe(TEMPLATE, messages = messages, enable_thinking = True))
++
++
++@pytest.fixture
++def agent(monkeypatch):
++    """Sends a coding agent's request and gives the prompt that would reach llama-server."""
++    sent = []
++
++    async def passthrough(llama_backend, openai_messages, *args, **kwargs):
++        sent.append(render_template_probe(TEMPLATE, messages = openai_messages, enable_thinking = True))
++        return JSONResponse({"content": [], "usage": {}})
++
++    async def switch(*args, **kwargs):
++        return None
++
++    backend = _mock_backend(monkeypatch, count_chat_tokens = _count, supports_reasoning = True)
++    monkeypatch.setattr(inf, "_maybe_auto_switch_model", switch)
++    monkeypatch.setattr(inf, "_anthropic_passthrough_non_streaming", passthrough)
++    app = FastAPI()
++    app.include_router(inf.router, prefix = "/v1")
++    app.dependency_overrides[inf.get_current_subject] = lambda: "test"
++    tools = [{"name": "run", "description": "Run.", "input_schema": {"type": "object"}}]
++    with TestClient(app) as client:
++
++        def send(
++            messages,
++            window,
++            max_tokens = 100,
++            **fields,
++        ):
++            backend.context_length = window
++            body = {"model": "m", "max_tokens": max_tokens, "messages": messages, "tools": tools}
++            response = client.post("/v1/messages", json = {**body, **fields})
++            assert response.status_code == 200, response.text
++            count = client.post("/v1/messages/count_tokens", json = {**body, **fields})
++            assert count.json()["input_tokens"] == _tokens(sent[-1])
++            return sent[-1]
++
++        yield send
++
++
++def test_earlier_thoughts_stay_only_while_the_reply_keeps_its_room(agent):
++    messages = _run(2)
++    kept = agent(messages, 100_000)
++    assert "earlier" in kept
++    assert agent(messages, _tokens(kept) + 100) == kept
++    left = agent(messages, _tokens(kept) + 99)
++    assert "earlier" not in left and "step0" in left and "step1" in left
++    assert left == agent(messages, 100_000, preserve_thinking = False)
++
++
++@pytest.mark.parametrize("max_tokens", [32_000, 1_000_000])
++def test_a_max_tokens_beyond_half_the_window_reserves_half(agent, max_tokens):
++    messages = _run(2)
++    kept = agent(messages, 100_000)
++    assert agent(messages, 2 * _tokens(kept), max_tokens = max_tokens) == kept
++    assert "earlier" not in agent(messages, 2 * _tokens(kept) - 2, max_tokens = max_tokens)
++
++
++def test_requests_past_the_line_start_the_same(agent):
++    window = _tokens(agent(_run(2), 100_000)) + 99
++    prompts = [agent(_run(steps), window) for steps in (2, 3, 4)]
++    assert all("earlier" not in prompt for prompt in prompts)
++    for before, after in zip(prompts, prompts[1:]):
++        assert after.startswith(before.removesuffix("<think>"))
++
++
++def test_a_reminder_takes_nothing_from_the_task_while_it_fits(agent):
++    prompt = agent(_run(3, reminder_at = (1,)), 100_000)
++    assert "earlier" in prompt and all(f"step{n}" in prompt for n in range(3))
++
++
++def test_an_asked_for_preserve_thinking_stays(agent):
++    assert "earlier" in agent(_run(2), 200, preserve_thinking = True)
++
++
++def test_a_short_request_costs_no_count_and_a_failed_count_drops_the_thoughts(monkeypatch):
++    counted = []
++
++    def count(*args, **kwargs):
++        counted.append(1)
++        raise RuntimeError("busy")
++
++    backend = _mock_backend(monkeypatch, count_chat_tokens = count, context_length = 100_000)
++    payload = AnthropicMessagesRequest(max_tokens = 100, messages = _run(2))
++    kept = [{"role": "user", "content": "kept"}]
++
++    async def without(preserve_thinking):
++        assert preserve_thinking is False
++        return "without"
++
++    def fit():
++        return asyncio.run(inf._anthropic_messages_that_fit(backend, payload, kept, None, without))
++
++    assert fit() is kept and not counted
++    backend.context_length = 2
++    assert fit() == "without" and counted
