@@ -1,0 +1,824 @@
+diff --git a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+index ac292f37594..b784d5942f6 100644
+--- a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+@@ -21,11 +21,12 @@ decode is built by a child after the decode goes quiet; a GPU fault in that chil
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import os
+ import sys
+ import threading
+ import time
+-from typing import Any, Optional
++from typing import Any, Iterator, Optional
+ from .diffusion_compiling import is_compiling as _thread_compiling
+ 
+ ENABLE_ENV = "UNSLOTH_DIFFUSION_ROCM_TRITON_CONV3D"
+@@ -931,7 +932,7 @@ def _kick(logger: Any = None) -> bool:
+         with _PB_LOCK:
+             _PB["timer"] = None
+             logger = logger or _PB.get("logger")
+-            if _PB.get("live") or not _PENDING:
++            if _PB.get("held") or _PB.get("live") or not _PENDING:
+                 return False
+             device = next(iter(_PENDING.values()))["device"]
+             free, _total = torch.cuda.mem_get_info(device)
+@@ -977,6 +978,37 @@ def _kick(logger: Any = None) -> bool:
+         return False
+ 
+ 
++@contextlib.contextmanager
++def hold_builds(tight: bool) -> Iterator[None]:
++    """Around a clip whose load only just fits: no child runs beside it. One started during LTX-2.5's first decode on
++    a 64 GB Ryzen AI Max took about 0.6 GB of the last memory: the decode ran out and moved the model to RAM and back.
++    The variants wait, on MIOpen, and are built once the clip is done."""
++    if not tight:
++        yield
++        return
++    with _PB_LOCK:
++        _PB["held"] = True
++        live = bool(_PB.get("live"))
++    try:
++        if live:
++            from . import diffusion_vae_prebuild
++            diffusion_vae_prebuild.cancel_all(
++                "video"
++            )  # what it finished stays; the decode asks for the rest again
++        yield
++    finally:
++        with _PB_LOCK:
++            _PB["held"] = False
++            waiting = bool(_PENDING)
++        if waiting:
++            try:
++                import torch
++                torch.cuda.empty_cache()  # the clip's cache is not free for the child
++            except Exception:  # noqa: BLE001 - a prebuild, never a failed clip
++                pass
++            _arm_timer()
++
++
+ def _oom_report_path(manifest: Optional[str]) -> Optional[str]:
+     return f"{manifest}.oom.{os.getpid()}.json" if manifest else None
+ 
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 291f434d53f..04318127d7b 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -6238,6 +6238,16 @@ def _evictable_before_video_load_mib(target: Any) -> int:
+     return int(chat) + int(image or 0)
+ 
+ 
++def _hold_kernel_builds(state: Any) -> Any:
++    """``hold_builds`` for a load that fits only with its encoder in the file (``clip_room_mib``)."""
++    import sys
++
++    router = sys.modules.get(f"{__package__}.diffusion_rocm_triton_conv3d")
++    if router is None:
++        return contextlib.nullcontext()
++    return router.hold_builds(getattr(state, "clip_room_mib", None) is not None)
++
++
+ def _video_unified_auto_int8(
+     fam: Any,
+     *,
+@@ -6282,7 +6292,7 @@ def _video_unified_auto_int8(
+         if getattr(memory, "memory_kind", None) != "unified_memory":
+             return False
+ 
+-        def _shortfall(scheme: Optional[str]) -> Optional[str]:
++        def _shortfall(scheme: Optional[str], staged: bool = False) -> Optional[str]:
+             plan = _video_seed_plan(
+                 fam,
+                 target = target,
+@@ -6294,10 +6304,22 @@ def _video_unified_auto_int8(
+                 hf_token = hf_token,
+                 ltx25_dev = ltx25_dev,
+                 device_memory_reader = lambda: memory,
++                ltx25_te_staged = staged,
+             )
+             if plan is None:
+                 raise ValueError("no component sizes")
+-            return unified_memory_shortfall_message(plan, family = getattr(fam, "name", None))
++            message = unified_memory_shortfall_message(plan, family = getattr(fam, "name", None))
++            # Priced as the load runs it; bf16 only without staging, so a load that takes int8 today still does.
++            if message and scheme == TQ_INT8 and not staged and fam.name == "ltx-2.5":
++                from .diffusion_te_prequant import te_prequant_budget_scale
++                from .video_ltx25 import stage_encoder_on_linux
++
++                te_scale = te_prequant_budget_scale(
++                    fam, te_quant_mode = text_encoder_quant, target = target, base = base
++                )
++                if stage_encoder_on_linux(plan, te_scale, text_encoder_quant):
++                    return _shortfall(scheme, staged = True)
++            return message
+ 
+         # "Load anyway" asks for bf16.
+         faster = (
+@@ -6979,6 +7001,7 @@ def _video_seed_plan(
+     hf_token: Optional[str] = None,
+     ltx25_dev: bool = False,
+     device_memory_reader: Optional[Callable[[], Any]] = None,
++    ltx25_te_staged: bool = False,
+ ) -> Any:
+     """The artifact-sized plan ``_video_seed_stays_resident`` judges, or None (no component sizes, or a
+     scheme with no steady size: both answered by the caller)."""
+@@ -7015,6 +7038,9 @@ def _video_seed_plan(
+         target = target,
+         base = base_repo,
+     )
++    if ltx25_te_staged:
++        from .video_ltx25 import LTX25_STAGED_TE_LINUX_GB
++        te_scale = LTX25_STAGED_TE_LINUX_GB / components[1]
+     vae_scale = 1.0 if getattr(fam, "vae_force_fp32", False) else dtype_scale
+     mib_per_gb = 1000.0**3 / (1024.0 * 1024.0)
+     # As the load's own plan: a hosted file keeps its stored size in a float32 family.
+@@ -14795,19 +14821,27 @@ class VideoBackend:
+         # The DiT as planned: a resident load that would widen it into under the host reserve stores fp8 instead.
+         comfy_widened_mib = transformer_mib if comfy_scan is not None else None
+         settled_te_scale = te_scale
+-        ltx25_te_staged = ltx25_staged_only = False
++        ltx25_te_staged = ltx25_hosted_only = False
+         ltx25_clip_room_mib: Optional[int] = None
+         if fam.name == "ltx-2.5" and components is not None:
+             from .video_ltx25 import (
+                 LTX25_STAGED_TE_GB,
++                LTX25_STAGED_TE_LINUX_GB,
+                 stage_encoder_on_apple,
++                stage_encoder_on_linux,
+                 staged_clip_room_mib,
+             )
+-            ltx25_te_staged = stage_encoder_on_apple(plan, te_scale, text_encoder_quant_requested)
++
++            staged_on_linux = stage_encoder_on_linux(plan, te_scale, text_encoder_quant_requested)
++            ltx25_te_staged = staged_on_linux or stage_encoder_on_apple(
++                plan, te_scale, text_encoder_quant_requested
++            )
+             if ltx25_te_staged:
+                 # Only the staged price admits this load: no dense fallback, and no clip past the memory left.
+                 ltx25_staged_only = unified_memory_shortfall_message(plan) is not None
+-                settled_te_scale = LTX25_STAGED_TE_GB / components[1]
++                ltx25_hosted_only = ltx25_staged_only or staged_on_linux
++                staged_te_gb = LTX25_STAGED_TE_LINUX_GB if staged_on_linux else LTX25_STAGED_TE_GB
++                settled_te_scale = staged_te_gb / components[1]
+                 plan, bf16_plan, quant_replanned = _plan_for_te_scale(
+                     settled_te_scale, log = False, denoiser_gb = denoiser_seed_gb
+                 )
+@@ -14902,7 +14936,7 @@ class VideoBackend:
+                 te_quant = ltx25_te_quant_scheme(text_encoder_quant),
+                 base_repo = base,
+                 bind_device = _video_sidecar_multigpu(fam),
+-                **({"hosted_only": True} if ltx25_staged_only else {}),
++                **({"hosted_only": True} if ltx25_hosted_only else {}),
+             )
+             # Install if current: overwriting a newer worker orphans it from token cleanup.
+             with self._lock:
+@@ -20345,7 +20379,11 @@ class VideoBackend:
+         # Riders sealed into this clip's denoise; empty renders exactly the single-clip path.
+         riders: list = []
+         row_seeds: list = []
+-        with self._generate_lock, render_room(self._state, logger = logger, clip = True):
++        with (
++            self._generate_lock,
++            render_room(self._state, logger = logger, clip = True),
++            _hold_kernel_builds(self._state),
++        ):
+             # Never render beside a background compile; wait outside the state lock so status polls keep answering.
+             pending_bg = getattr(self._state, "bg_compile", None)
+             if pending_bg is not None and pending_bg.compiling():
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index cfb4226a9a4..0bcdd07ba1a 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -76,9 +76,14 @@ LATENT_UPSAMPLER_SUBFOLDER = "latent_upsampler"
+ TEXT_ENCODER_MIN_TRANSFORMERS = "5.10.1"
+ # Encoder CUDA context (~0.6 GB on Hopper / Blackwell) and allocator slack, beyond weights.
+ LTX25_WORKER_RESIDENT_GB = 1.0
+-# Apple Silicon, tight plan: the encoder streams from its file view, so an encode holds two layers and a 2 GiB margin.
++# Unified memory, tight plan: the encoder streams from its file view, so an encode holds two layers and a 2 GiB margin.
+ LTX25_STAGED_TE_GB = 3.0
++# Linux: an encode is over before the clip takes its memory, so this is spare room for the clip. On a 64 GB Ryzen AI Max
++# the default clip fitted with 30.2 GiB free before the load; with 0.6 GiB less, the decode ran out in half of the clips.
++LTX25_STAGED_TE_LINUX_GB = 1.9
+ LTX25_TE_MPS_STAGED_ENV = "UNSLOTH_LTX25_TE_MPS_STAGED"
++# 0: a load that Linux unified memory cannot hold with a resident encoder is refused, as before.
++LTX25_TE_LINUX_STAGED_ENV = "UNSLOTH_LTX25_TE_LINUX_STAGED"
+ # Auto: hosted int8 if confirmed, else bf16 (no load-time quant); env =0 keeps bf16, =1 int8.
+ LTX25_TE_QUANT_DEFAULT = "int8"
+ LTX25_TE_QUANT_ENV = "UNSLOTH_LTX25_TE_INT8"
+@@ -823,6 +828,28 @@ def stage_encoder_on_apple(
+     return staged
+ 
+ 
++def stage_encoder_on_linux(
++    plan: Any,
++    te_scale: float,
++    requested_quant: Optional[str] = None,
++) -> bool:
++    """``stage_encoder_on_apple`` for Linux chips that share the RAM (Ryzen AI Max, NVIDIA Grace): only where the
++    encoder in GPU memory is what gets the load refused. The amdgpu driver gives the GPU half of the RAM, and the
++    encoder's file pages stay outside that half."""
++    from .diffusion_memory import unified_memory_shortfall
++    from .diffusion_precision import te_quant_is_auto
++    from .video_ltx25_te_worker import STREAM_ENCODE_ENV
++
++    device = str(getattr(getattr(plan, "device_memory", None), "device", None) or "")
++    if not sys.platform.startswith("linux") or device.split(":", 1)[0] != "cuda":
++        return False
++    if (os.environ.get(LTX25_TE_LINUX_STAGED_ENV) or "").strip().lower() in _OFF:
++        return False
++    if te_scale >= 1.0 or (os.environ.get(STREAM_ENCODE_ENV) or "").strip() == "0":
++        return False
++    return te_quant_is_auto(requested_quant) and unified_memory_shortfall(plan)
++
++
+ def staged_clip_room_mib(plan: Any) -> Optional[int]:
+     """Memory left for a clip beside a staged plan's weights, at least the default clip the load was sized for."""
+     estimates = plan.estimates
+@@ -837,6 +864,7 @@ def staged_clip_refusal(
+     room_mib: Optional[int], width: int, height: int, frames: int
+ ) -> Optional[str]:
+     from .diffusion_memory import estimate_video_runtime_mib
++    from .video_ltx25_te_worker import _this_device
+ 
+     if room_mib is None:
+         return None
+@@ -845,7 +873,7 @@ def staged_clip_refusal(
+         return None
+     return (
+         f"LTX-2.5 needs about {need / 1024:.1f} GB of memory beside its weights for {width}x{height} at {frames} "
+-        f"frames, but this Mac has about {int(room_mib) / 1024:.1f} GB. Pick a shorter clip or a smaller size, or "
++        f"frames, but {_this_device()} has about {int(room_mib) / 1024:.1f} GB. Pick a shorter clip or a smaller size, or "
+         "load a lower GGUF quant."
+     )
+ 
+@@ -1429,6 +1457,11 @@ def _lend_for_encode(pipe: Any, client: Any) -> Optional[Callable[..., None]]:
+     try:
+         import torch
+ 
++        if config.get("hosted_only"):
++            # ``stage_encoder_on_linux``: nothing is offloaded, but the last clip's cached memory is not free for the worker.
++            torch.cuda.empty_cache()
++            return None
++
+         from .diffusion_memory import release_resident_groups
+         from .video_ltx25_te_worker import ENCODE_MARGIN_MIB
+         from .video_stream_residency import resident_mib
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index 212a9a0e125..7e5b84bf80b 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -192,7 +192,7 @@ def _load(config: dict) -> tuple[Any, Any]:
+                 raise_if_host_memory_error(exc, "LTX-2.5", "text encoder")
+                 if config.get("hosted_only"):
+                     raise RuntimeError(
+-                        f"The int8 text encoder file could not be loaded ({exc}), and this Mac does not have the "
++                        f"The int8 text encoder file could not be loaded ({exc}), and {_this_device()} does not have the "
+                         "memory to build it from the full-size encoder. Load the model again to fetch the file."
+                     ) from exc
+                 _require_room_for_dense(config, exc)
+@@ -799,9 +799,17 @@ def _hold_embedding_on_host(config: dict, model: Any, device: str) -> None:
+     config["_embed_host_bytes"] = held
+ 
+ 
+-def _staged_on_apple(config: dict) -> bool:
+-    """Only ``video_ltx25.stage_encoder_on_apple`` loads a non-resident encoder on MPS."""
+-    return not config.get("resident") and str(config.get("device")).split(":", 1)[0] == "mps"
++def _this_device() -> str:
++    return "this Mac" if sys.platform == "darwin" else "this device"
++
++
++def _staged_from_file(config: dict) -> bool:
++    """Only ``video_ltx25.stage_encoder_on_apple`` loads a non-resident encoder on MPS, and only ``stage_encoder_on_linux``
++    a ``hosted_only`` one on CUDA."""
++    kind = str(config.get("device")).split(":", 1)[0]
++    return not config.get("resident") and (
++        kind == "mps" or (kind == "cuda" and bool(config.get("hosted_only")))
++    )
+ 
+ 
+ def _staged_parts(config: dict, model: Any) -> Optional[tuple[list, list, list]]:
+@@ -826,7 +834,7 @@ def _encode_plan(
+     A card short of the conservative streamed need streams at the measured need before it falls back to the CPU
+     (8 GB cards: a 500 s CPU encode against about 20 s streamed)."""
+     config.pop("_plan", None)
+-    if _staged_on_apple(config):
++    if _staged_from_file(config):
+         return str(config["device"]), _staged_parts(config, model)
+     device = _encode_device(config, model, server_reserved_mib)
+     configured = str(config["device"])
+@@ -2177,8 +2185,8 @@ def _run_encode_on(
+         from core.inference.diffusion_te_embed_host import set_device
+         set_device(model, device)
+     # Onload copies host tensors up and restores by repointing: no 23 GB device-to-host copy per prompt.
+-    # Apple too: Module.to("cpu") would replace the file view with a private copy.
+-    repoints = _discrete_card(device) or _staged_on_apple(config)
++    # Unified memory too: Module.to("cpu") would replace the file view with a private copy.
++    repoints = _discrete_card(device) or _staged_from_file(config)
+     whole = _Onload(device) if onloaded and repoints and _onloads_whole(model) else None
+     try:
+         if whole is None and onloaded:
+diff --git a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+index 9a7ea5e2379..66cf83ff95d 100644
+--- a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+@@ -949,6 +949,36 @@ def test_video_load_kicks_the_router_prebuild_and_unload_cancels(cold, monkeypat
+     assert not R._PENDING and R._PB.get("timer") is None
+ 
+ 
++def test_no_child_runs_beside_a_clip_that_only_just_fits(cold, monkeypatch):
++    from core.inference import diffusion_vae_prebuild as VP
++
++    armed, emptied, stopped = [], [], []
++    monkeypatch.setattr(R, "_arm_timer", lambda: armed.append(1))
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
++    monkeypatch.setattr(VP, "cancel_all", lambda owner = None: stopped.append(owner) or 1)
++    spec = {"device": 0, "x": [1]}
++    R._PENDING["k"] = dict(spec)
++    with R.hold_builds(True):
++        assert R._kick() is False and not cold.kicks and "k" in R._PENDING
++    # Built after the clip, once its cache is given back.
++    assert (len(armed), len(emptied), stopped) == (1, 1, [])
++    assert R._kick() is True and len(cold.kicks) == 1
++    # The next clip ends the child that is still building.
++    with R.hold_builds(True):
++        assert stopped == ["video"]
++    assert len(armed) == 1
++    R._PB["live"] = False
++    R._PENDING["k2"] = dict(spec)
++    with R.hold_builds(False):
++        assert R._kick() is True
++
++
++def test_a_failed_clip_ends_the_hold(cold):
++    with pytest.raises(RuntimeError), R.hold_builds(True):
++        raise RuntimeError("stopped")
++    assert not R._PB.get("held")
++
++
+ _LTX_CONV_IN = ((1024, 128, 3, 3, 3), (1, 1, 1), (0, 1, 1), (1, 1, 1))
+ _WAN_PREPACK_LITERAL = (1, 128, 123, 136, 240)
+ _HIP_700 = "Triton Error [HIP]:  Code: 700, Messsage: an illegal memory access was encountered"
+diff --git a/studio/backend/tests/test_video_ltx25_te_unified_staged.py b/studio/backend/tests/test_video_ltx25_te_unified_staged.py
+new file mode 100644
+index 00000000000..d0e7021abf2
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx25_te_unified_staged.py
+@@ -0,0 +1,455 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LTX-2.5 on Linux chips that share the RAM: where only the resident text encoder makes a load too big, it streams from
++its file for each new prompt and the load runs."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++import test_video_backend as tvb  # noqa: E402
++from _sparse_file import extend_sparse  # noqa: E402
++from test_video_backend import fake_runtime  # noqa: E402,F401
++
++# distilled/ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf
++_UD_Q4_K_XL_BYTES = 14_000_000_000
++
++
++@pytest.fixture(autouse = True)
++def _clean_staged_env(monkeypatch):
++    from core.inference import video_ltx25
++
++    monkeypatch.setitem(video_ltx25._APPLE_STAGED, "required_mib", None)
++    monkeypatch.delenv(video_ltx25.LTX25_TE_MPS_STAGED_ENV, raising = False)
++    monkeypatch.delenv("UNSLOTH_LTX25_TE_LINUX_STAGED", raising = False)
++    monkeypatch.delenv("UNSLOTH_LTX25_TE_STREAM", raising = False)
++
++
++def _unified_linux_host(
++    monkeypatch,
++    *,
++    backend: str,
++    vendor: str,
++    pool_total_gib: float,
++    pool_free_gib: float,
++    avail_ram_gib: float,
++    platform_name: str = "linux",
++    memory_kind: str = "unified_memory",
++):
++    import core.inference.diffusion_memory as dm_mod
++    import core.inference.video as video_mod
++    from core.inference.diffusion_device import DiffusionDeviceTarget
++    from core.inference.diffusion_memory import DeviceMemory
++
++    is_rocm = backend == "rocm"
++    monkeypatch.setattr(dm_mod.sys, "platform", platform_name)
++    monkeypatch.setattr(video_mod.sys, "platform", platform_name)
++    monkeypatch.setattr(dm_mod, "_torch_is_rocm", lambda _t: is_rocm)
++    monkeypatch.setattr(dm_mod, "_available_system_memory_mib", lambda: int(avail_ram_gib * 1024))
++    target = DiffusionDeviceTarget(
++        device = "cuda",
++        dtype = sys.modules["torch"].bfloat16,
++        backend = backend,
++        vendor = vendor,
++        supports_model_cpu_offload = True,
++        supports_default_torch_compile = False,
++        supports_pinned_transfer = False,
++    )
++    mem = DeviceMemory(
++        backend,
++        "cuda",
++        memory_kind,
++        int(pool_free_gib * 1024),
++        int(pool_total_gib * 1024),
++    )
++    monkeypatch.setattr(video_mod, "resolve_diffusion_device_target", lambda *_a, **_k: target)
++    monkeypatch.setattr(video_mod, "settled_snapshot_device_memory", lambda *_a, **_k: mem)
++    monkeypatch.setattr(video_mod, "snapshot_device_memory", lambda *_a, **_k: mem)
++    return target, mem
++
++
++def _load_gguf(
++    monkeypatch,
++    tmp_path,
++    *,
++    gguf_bytes: int = _UD_Q4_K_XL_BYTES,
++    **load_kwargs,
++):
++    import core.inference.video as video_mod
++
++    started: list[dict] = []
++
++    def _start(**kwargs):
++        started.append(kwargs)
++        client = tvb._FakeLtx25Encoder()
++        client.config = {"te_quant": kwargs["te_quant"], "resident": kwargs["resident"]}
++        return client
++
++    monkeypatch.setattr("core.inference.video_ltx25.start_text_encoder", _start)
++    monkeypatch.setattr(
++        "core.inference.diffusion_te_prequant.te_prequant_budget_scale", lambda *_a, **_k: 0.55
++    )
++    monkeypatch.setattr(
++        "core.inference.video_ltx25.load_ltx25_transformer",
++        lambda *_a, **_k: tvb._FakeTransformer(),
++    )
++    monkeypatch.setattr(
++        video_mod, "_start_int8_check_builds", lambda *_a, **_k: None, raising = False
++    )
++    gguf = tmp_path / "ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf"
++    with open(gguf, "wb") as fh:
++        extend_sparse(fh, gguf_bytes)
++    backend = tvb.VideoBackend()
++    status = backend.load_pipeline(
++        str(tmp_path),
++        gguf_filename = gguf.name,
++        base_repo = "Lightricks/LTX-2.5-Diffusers",
++        family_override = "ltx-2.5",
++        **load_kwargs,
++    )
++    return backend, status, started
++
++
++def test_a_64_gb_linux_ryzen_ai_loads_the_default_ltx25_gguf(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++):
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 31.2,
++        pool_free_gib = 30.2,  # the desktop holds 1 GB
++        avail_ram_gib = 55.0,
++    )
++    backend, status, started = _load_gguf(monkeypatch, tmp_path)
++    assert status["loaded"] is True
++    assert [k["resident"] for k in started] == [False]
++    assert [k.get("hosted_only") for k in started] == [True]
++    assert backend._state.clip_room_mib is not None and backend._state.clip_room_mib >= 7839
++
++
++# On the card the decode of the default clip ran out of memory in both: the desktop holds 2.8 GB; it holds 1 GB and a
++# LoRA of 643 MiB is loaded with the model.
++@pytest.mark.parametrize("free_gib, lora_mib", [(28.4, 0), (30.2, 643)])
++def test_a_load_whose_clip_would_not_fit_is_refused(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++    free_gib,
++    lora_mib,
++):
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 31.2,
++        pool_free_gib = free_gib,
++        avail_ram_gib = 55.0,
++    )
++    with pytest.raises(RuntimeError, match = "unified memory"):
++        _load_gguf(monkeypatch, tmp_path, gguf_bytes = _UD_Q4_K_XL_BYTES + (lora_mib << 20))
++
++
++def test_a_48_gb_linux_cuda_unified_host_loads_the_default_ltx25_gguf(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++):
++    _unified_linux_host(
++        monkeypatch,
++        backend = "cuda",
++        vendor = "nvidia",
++        pool_total_gib = 48.0,
++        pool_free_gib = 44.0,
++        avail_ram_gib = 44.0,
++    )
++    backend, status, started = _load_gguf(monkeypatch, tmp_path)
++    assert status["loaded"] is True
++    assert [k["resident"] for k in started] == [False]
++    assert [k.get("hosted_only") for k in started] == [True]
++    assert backend._state.clip_room_mib is not None and backend._state.clip_room_mib >= 7839
++
++
++@pytest.mark.parametrize("asked", [None, "int8"])
++def test_auto_takes_the_hosted_int8_model_when_only_the_encoder_is_in_the_way(monkeypatch, asked):
++    import core.inference.video as video_mod
++    from core.inference import diffusion_transformer_quant as tq
++    from core.inference import rocm_bf16
++    from core.inference.video_families import detect_video_family
++
++    target, _mem = _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 62.4,
++        pool_free_gib = 46.0,
++        avail_ram_gib = 96.0,
++    )
++    monkeypatch.setattr(tq, "torch_is_rocm", lambda: True)
++    monkeypatch.setattr(tq, "is_stubbed", lambda _name: False)
++    monkeypatch.setattr(tq, "rocm_rdna_w8a8_ready", lambda ordinal = None: True)
++    monkeypatch.setattr(tq, "_rdna_compile_tier_proven", lambda _t: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda _torch, _ordinal: "gfx1151")
++    monkeypatch.setattr(
++        "core.inference.diffusion_te_prequant.te_prequant_budget_scale", lambda *_a, **_k: 0.55
++    )
++    fam = detect_video_family("Lightricks/LTX-2.5-Diffusers")
++    picked = video_mod._video_unified_auto_int8(
++        fam,
++        target = target,
++        kind = "pipeline",
++        base = "Lightricks/LTX-2.5-Diffusers",
++        transformer_quant = None,
++        speed_mode = None,
++        text_encoder_quant = video_mod.video_te_quant_request(fam, asked)[0],
++        hosted_ready = lambda: True,
++    )
++    assert picked is (asked is None)
++
++
++@pytest.mark.parametrize(
++    "backend, vendor, total_gib, free_gib, avail_gib",
++    [
++        ("rocm", "amd", 62.4, 58.0, 110.0),  # 128 GB Linux Ryzen AI Max: fits resident today
++        ("cuda", "nvidia", 119.0, 110.0, 110.0),  # 128 GB Linux DGX Spark: fits resident today
++    ],
++)
++def test_loads_that_fit_resident_today_keep_resident_encoder(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++    backend,
++    vendor,
++    total_gib,
++    free_gib,
++    avail_gib,
++):
++    _unified_linux_host(
++        monkeypatch,
++        backend = backend,
++        vendor = vendor,
++        pool_total_gib = total_gib,
++        pool_free_gib = free_gib,
++        avail_ram_gib = avail_gib,
++    )
++    backend_obj, status, started = _load_gguf(monkeypatch, tmp_path)
++    assert status["loaded"] is True
++    assert [k["resident"] for k in started] == [True]
++    assert not started[0].get("hosted_only")
++    assert backend_obj._state.clip_room_mib is None
++
++
++def test_loads_that_stay_refused(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++):
++    # 32 GB Linux Ryzen AI (15.6 GiB pool): still too small even with staged TE.
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 15.6,
++        pool_free_gib = 14.8,
++        avail_ram_gib = 28.0,
++    )
++    with pytest.raises(RuntimeError, match = "unified memory"):
++        _load_gguf(monkeypatch, tmp_path)
++
++    # 64 GB Windows Ryzen AI: HIP free-memory over-reporting (#7072) stays out.
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 31.2,
++        pool_free_gib = 30.4,
++        avail_ram_gib = 55.0,
++        platform_name = "win32",
++    )
++    with pytest.raises(RuntimeError, match = "unified memory"):
++        _load_gguf(monkeypatch, tmp_path)
++
++    # 64 GB Linux Ryzen AI with kill switch, stream=0, or user-pinned TE precision: restores refusal.
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 31.2,
++        pool_free_gib = 30.4,
++        avail_ram_gib = 55.0,
++    )
++    with monkeypatch.context() as m:
++        m.setenv("UNSLOTH_LTX25_TE_LINUX_STAGED", "0")
++        with pytest.raises(RuntimeError, match = "unified memory"):
++            _load_gguf(m, tmp_path)
++    with monkeypatch.context() as m:
++        m.setenv("UNSLOTH_LTX25_TE_STREAM", "0")
++        with pytest.raises(RuntimeError, match = "unified memory"):
++            _load_gguf(m, tmp_path)
++    with pytest.raises(RuntimeError, match = "unified memory"):
++        _load_gguf(monkeypatch, tmp_path, text_encoder_quant = "int8")
++
++
++@pytest.mark.parametrize(
++    "platform_name, device, memory_kind, staged",
++    [
++        ("linux", "cuda", "unified_memory", True),
++        ("linux", "cuda", "discrete_vram", False),
++        ("linux", "cpu", "unified_memory", False),
++        ("darwin", "mps", "unified_memory", False),
++        ("win32", "cuda", "unified_memory", False),
++    ],
++)
++def test_only_linux_chips_that_share_the_ram(
++    monkeypatch, platform_name, device, memory_kind, staged
++):
++    from core.inference import video_ltx25
++
++    monkeypatch.setattr(video_ltx25.sys, "platform", platform_name)
++    plan = SimpleNamespace(
++        device_memory = SimpleNamespace(
++            device = device, memory_kind = memory_kind, free_mib = 12000, total_mib = 16000
++        ),
++        estimates = {
++            "safe_device_budget_mib": 10000,
++            "model_dense_mib": 34000,
++            "base_overhead_mib": 2048,
++        },
++    )
++    assert video_ltx25.stage_encoder_on_linux(plan, 0.55) is staged
++
++
++def test_load_anyway_streams_the_encoder_and_limits_no_clip(
++    fake_runtime,  # noqa: F811
++    monkeypatch,
++    tmp_path,
++):
++    _unified_linux_host(
++        monkeypatch,
++        backend = "rocm",
++        vendor = "amd",
++        pool_total_gib = 15.6,
++        pool_free_gib = 14.8,
++        avail_ram_gib = 28.0,
++    )
++    backend, status, started = _load_gguf(monkeypatch, tmp_path, allow_oversized_load = True)
++    assert status["loaded"] is True
++    assert [k["resident"] for k in started] == [False]
++    assert backend._state.clip_room_mib is None
++
++
++@pytest.mark.parametrize("platform_name, where", [("linux", "this device"), ("darwin", "this Mac")])
++def test_a_clip_past_the_memory_left_names_the_device(monkeypatch, platform_name, where):
++    from core.inference import video_ltx25
++
++    monkeypatch.setattr(video_ltx25.sys, "platform", platform_name)
++    assert video_ltx25.staged_clip_refusal(7839, 1280, 704, 121) is None
++    assert f"{where} has about 7.7 GB" in video_ltx25.staged_clip_refusal(7839, 1920, 1088, 241)
++
++
++@pytest.mark.parametrize("stream", ["1", "0"])
++def test_staged_unified_cuda_worker_leaves_weights_on_file_view(monkeypatch, stream):
++    from core.inference import video_ltx25_te_worker as worker
++    from test_video_ltx25_te_stream_fit import _model as build_model
++
++    monkeypatch.setattr(worker.sys, "platform", "linux")
++    monkeypatch.setenv("UNSLOTH_LTX25_TE_STREAM", stream)
++    monkeypatch.setattr(worker, "_discrete_card", lambda _dev: False)
++    model = build_model()
++    ids = torch.arange(6).reshape(1, 6)
++    inputs = SimpleNamespace(input_ids = ids, attention_mask = torch.ones_like(ids))
++    want = worker._pack_hidden_states(model, ids, inputs.attention_mask)
++    pointers = {n: p.data_ptr() for n, p in model.named_parameters()}
++
++    live, peak, emptied = [0], [0], []
++
++    class _Counted(worker._Onload):
++        def _copy(self, key, tensor):
++            out = tensor.clone()
++            live[0] += out.numel() * out.element_size()
++            peak[0] = max(peak[0], live[0])
++            self.__dict__.setdefault("bytes", []).append(out.numel() * out.element_size())
++            return out
++
++        def restore(self):
++            live[0] -= sum(self.__dict__.pop("bytes", []))
++            super().restore()
++
++    monkeypatch.setattr(worker, "_Onload", _Counted)
++    monkeypatch.setattr(worker, "_empty_accelerator_cache", emptied.append)
++    monkeypatch.setattr(worker, "_bounce_for_encode", lambda *_a: False)
++    monkeypatch.setattr(worker, "_lookahead_ops", lambda *_a: None)
++    monkeypatch.setattr(
++        worker,
++        "_forward_to_host",
++        lambda m, _c, i, _d: (worker._pack_hidden_states(m, i.input_ids, None), None),
++    )
++    moves = []
++    monkeypatch.setattr(type(model), "to", lambda self, *a, **k: moves.append(a) or self)
++    monkeypatch.setattr("core.inference.diffusion_te_embed_host.set_device", lambda *_a: None)
++
++    config = {"device": "cuda:0", "resident": False, "hosted_only": True}
++    device, parts = worker._encode_plan(config, model)
++    assert device == "cuda:0"
++    assert (parts is not None) == (stream == "1")
++    got, _mask = worker._run_encode(model, config, inputs, device, parts)
++
++    assert torch.equal(got, want)
++    assert moves == [], "Module.to would replace the read-only file mapping with an anonymous copy"
++    assert {n: p.data_ptr() for n, p in model.named_parameters()} == pointers
++    assert live[0] == 0 and emptied == ["cuda:0"]
++    whole = sum(p.numel() * p.element_size() for p in model.parameters())
++    if stream == "1":
++        assert peak[0] < whole / 2
++
++
++@pytest.mark.parametrize("hosted_only", [True, False])
++def test_the_last_clips_cache_is_given_back_before_a_new_prompt_is_encoded(
++    monkeypatch, hosted_only
++):
++    from core.inference import video_ltx25
++
++    emptied = []
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
++    monkeypatch.setattr("core.inference.host_pinning.host_pinning_allowed", lambda _dev: False)
++    client = SimpleNamespace(
++        config = {"resident": False, "device": "cuda:0", "hosted_only": hosted_only}
++    )
++    assert video_ltx25.lend_resident_dit_for_encode(SimpleNamespace(), client) is None
++    assert len(emptied) == int(hosted_only)
++
++
++@pytest.mark.parametrize("room, held", [(8000, True), (None, False)])
++def test_only_a_load_that_just_fits_holds_the_kernel_builds(monkeypatch, room, held):
++    import core.inference.diffusion_rocm_triton_conv3d as router
++    import core.inference.video as video_mod
++
++    seen = []
++    monkeypatch.setattr(router, "hold_builds", seen.append)
++    video_mod._hold_kernel_builds(SimpleNamespace(clip_room_mib = room))
++    assert seen == [held]
++
++
++def test_a_clip_renders_inside_the_hold(monkeypatch):
++    import core.inference.video as video_mod
++
++    class Held(Exception):
++        pass
++
++    def hold(_state):
++        raise Held
++
++    monkeypatch.setattr(video_mod, "_hold_kernel_builds", hold)
++    with pytest.raises(Held):
++        video_mod.VideoBackend().generate(prompt = "a fox")
