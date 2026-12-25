@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""ttft559.py WORK: first token of short prompts, two published llama.cpp packages, Qwen3.5-9B on gfx1151. Which part got slower: the card, the state copy of a checkpoint, or the host?
-Arms: O / N = old / new package as Studio starts them; ck0 = no context checkpoints; NoH / OnH = the ROCm library of the other package; nf = GGML_CUDA_DISABLE_FUSION=1. Every round starts every arm once, order turned by one."""
+"""ttft559b.py WORK: first token and 8K prompts, three published llama.cpp packages, Qwen3.5-9B on gfx1151, every package twice per round (A = b13559-mix-79559e3, L = b13656-mix-4a00bd3, N = b13683-mix-ca6b126).
+Rule, fixed before the run: per size the median of both arms of a package. "Later" = more than 1% above the other package AND more than twice the gap between the two arms of one package; a first token more than 5% later than L or A = report at once."""
 import concurrent.futures as cf, glob, gzip, http.client, json, os, random, re, shutil, signal, socket, statistics as st, subprocess, sys, time, urllib.request
 import xe
 W = os.path.abspath(sys.argv[1]); O = os.path.join(W, "out"); os.makedirs(O, exist_ok=True); xe.load_shas(); ROUNDS = int(os.environ.get("ROUNDS", "6"))
-REL = "https://github.com/unslothai/llama.cpp/releases/download/%s/"; TAG = {"O": "b13559-mix-79559e3", "N": "b13656-mix-d67e382"}
+REL = "https://github.com/unslothai/llama.cpp/releases/download/%s/"; TAG = {"A": "b13559-mix-79559e3", "L": "b13656-mix-4a00bd3", "N": "b13683-mix-ca6b126"}
 def say(*a): l = time.strftime("%H:%M:%S ") + " ".join(map(str, a)); print(l, flush=True); open(O + "/REPORT.txt", "a").write(l + "\n")
 jobs = []
 for k, t in TAG.items():
     s = json.load(urllib.request.urlopen(REL % t + "llama-prebuilt-sha256.json", timeout=120))["artifacts"]; n = "app-%s-linux-x64-rocm-gfx1151.tar.gz" % t; jobs.append((REL % t + n, W + "/dl/" + n, s[n]["sha256"]))
 with cf.ThreadPoolExecutor(4) as ex: [xe.log(f.result()) for f in [ex.submit(xe.fetch, *j) for j in jobs + xe.model_jobs(W, ["q59"], False)[0]]]
 B = {k: xe.unpack(jobs[i][1], W + "/bins/" + k) for i, k in enumerate(TAG)}
-for n, base, lib in (("NoH", "N", "O"), ("OnH", "O", "N")):
-    d = W + "/bins/" + n; shutil.copytree(B[base], d, symlinks=True)
-    for f in glob.glob(d + "/libggml-hip*"): os.unlink(f)
-    for f in glob.glob(B[lib] + "/libggml-hip*"): shutil.copy2(f, d, follow_symlinks=False)
-    B[n] = d
 M = W + "/m/q59/" + os.path.basename(xe.MODELS["q59"][0][2])
 ARGV = "--parallel 4 --flash-attn on --no-context-shift -c 262144 --cache-ram 14624 -ngl -1 --fit off --metrics --kv-unified --jinja --verbosity 4 --spec-default --reasoning off --load-mode none --threads 16".split()
 NF = {"GGML_CUDA_DISABLE_FUSION": "1"}
-ARMS = [("O", "O", 31, {}), ("N", "N", 31, {}), ("O_ck0", "O", 0, {}), ("N_ck0", "N", 0, {}), ("NoH", "NoH", 31, {}), ("OnH", "OnH", 31, {}), ("O_nf", "O", 31, NF), ("N_nf", "N", 31, NF), ("O2", "O", 31, {}), ("N2", "N", 31, {})]
-SH = [(24, 10), (46, 10), (100, 10), (500, 5), (2000, 3), (8190, 1)]
+ARMS = [("A", "A", 31, {}), ("L", "L", 31, {}), ("N", "N", 31, {}), ("A2", "A", 31, {}), ("L2", "L", 31, {}), ("N2", "N", 31, {})]
+SH = [(24, 10), (46, 10), (100, 10), (500, 5), (2000, 3), (8190, 2)]
 def http_(port, path, body=None, t=900):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=t); c.request("POST" if body is not None else "GET", path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"}); b = c.getresponse().read(); c.close(); return b
 def start(d, ck, env, log, pre=()):
@@ -59,18 +54,7 @@ for r in range(ROUNDS):
     say("round", r, "done"); json.dump([[*k, v] for k, v in R.items()], open(O + "/rows.json", "w"))
 for n in [x[0] for x in SH] + ["dec"]:
     say("n = %s, median ms (quartiles)" % n, " | ".join("%s %.2f (%.2f %.2f)" % (a[0], st.median(v), *(lambda q: (q[0], q[2]))(st.quantiles(v, n=4))) for a in ARMS for v in [R.get((a[0], n), [])] if len(v) > 1))
-roc = shutil.which("rocprofv3") or next(iter(sorted(glob.glob("/opt/rocm*/bin/rocprofv3"))), None); say("rocprofv3", roc)
-if roc:
-    for name in ("O", "N"):
-        for k in range(2):
-            D = O + "/tr_" + name; shutil.rmtree(D, ignore_errors=True); env = {} if k == 0 else {"LD_LIBRARY_PATH": "/opt/rocm/lib:/opt/rocm/lib/llvm/lib:" + B[name]}
-            try:
-                p, port = start(B[name], 31, env, O + "/srv_tr_%s.log" % name, [roc, "--kernel-trace", "--memory-copy-trace", "-d", D, "-o", "%pid%_run", "--output-format", "csv", "--"]); rng = random.Random(7); ask(port, ids(rng, 35), 8); mk = []
-                for n in (24, 24, 24, 100, 100, 100, 500, 500): x = ids(rng, n); a = time.monotonic_ns(); t = ask(port, x); mk.append((n, a, time.monotonic_ns(), t["prompt_ms"])); time.sleep(0.2)
-                json.dump(mk, open(O + "/marks_%s.json" % name, "w")); stop(p, signal.SIGINT, 300)
-            except Exception as e: say("trace", name, repr(e)[:300])
-            f = [x for x in glob.glob(D + "/**/*.csv", recursive=True) if os.path.getsize(x) > 1000]; say("trace", name, [(os.path.basename(x), os.path.getsize(x)) for x in f])
-            if any("kernel_trace" in x for x in f):
-                for x in f: gzip.open(x + ".gz", "wb").write(open(x, "rb").read()); os.unlink(x)
-                break
-say("DONE")
+for n in [x[0] for x in SH] + ["dec"]:
+    m = {k: st.median(R.get((k, n), []) + R.get((k + "2", n), [])) for k in "ALN"}; g = {k: abs(st.median(R[k, n]) / st.median(R[k + "2", n]) - 1) for k in "ALN"}; z = max(g.values())
+    say("RESULT n = %s: A %.2f L %.2f N %.2f ms | N against L %+.2f%% | N against A %+.2f%% | same package twice up to %.2f%% | %s" % (n, m["A"], m["L"], m["N"], 100 * (m["N"] / m["L"] - 1), 100 * (m["N"] / m["A"] - 1), 100 * z, ", ".join("later than " + o for o in "LA" if m["N"] / m[o] - 1 > max(0.01, 2 * z)) or "not later"))
+say("DONE", "failed arms:", bad)
