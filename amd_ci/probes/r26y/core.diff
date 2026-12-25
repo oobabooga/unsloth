@@ -1,0 +1,276 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index 3b3dae32ea7..5f15f2ee705 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -236,8 +236,8 @@ _QUERY_FALLBACK: contextvars.ContextVar = contextvars.ContextVar(
+ )
+ _OUT_KIND = {"torch.float16": 0, "torch.bfloat16": 1, "torch.float32": 2}
+ _KINDS: dict = {}  # torch dtype -> _OUT_KIND, filled on first use (torch is imported lazily)
+-# Card verdicts and long / mid race floors persist per card + toolchain + these sources; sink decisions stay per
+-# load. UNSLOTH_DIFFUSION_PROBE_CACHE=0 turns it off.
++# Card verdicts and long / mid race floors persist per card + toolchain + the code of PERSIST_ROOTS within these
++# files; sink decisions stay per load. UNSLOTH_DIFFUSION_PROBE_CACHE=0 turns it off.
+ PERSIST_SOURCES = (
+     "diffusion_int8_attention.py",
+     "diffusion_int8_attention_cuda.py",
+@@ -246,6 +246,12 @@ PERSIST_SOURCES = (
+     "diffusion_qwenimage21_attn.py",
+     "diffusion_race_timing.py",
+ )
++# The check, the race and what they race against. Kernels, configs and the timing rule are reached from here; card and
++# model lists, routing and logging are not, so an update of those keeps the stored answers.
++PERSIST_ROOTS: dict = {
++    "diffusion_int8_attention.py": ("verdict", "_sdpa_incumbent"),
++    "diffusion_int8_attention_dispatch.py": ("_race_wins", "_incumbent_call", "original_dispatch"),
++}
+ _PERSISTED: list = [None]
+ WARM_TOKENS = 128
+ 
+@@ -274,7 +280,13 @@ def _library_versions() -> dict:
+ def persisted() -> Any:
+     if _PERSISTED[0] is None:
+         from .diffusion_probe_cache import Namespace
+-        _PERSISTED[0] = Namespace("int8_attention", PERSIST_SOURCES, extra = _library_versions)
++        _PERSISTED[0] = Namespace(
++            "int8_attention",
++            PERSIST_SOURCES,
++            extra = _library_versions,
++            quant_sources = False,
++            roots = PERSIST_ROOTS,
++        )
+     return _PERSISTED[0]
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index 9c3cbb94422..744b4280d44 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -663,6 +663,16 @@ def install(
+         return 0
+ 
+ 
++def _incumbent_call(original: Any, backend: Any) -> Any:
++    """The incumbent as the processor runs it (a strided cuDNN pin races without diffusers' copies)."""
++
++    def run(q: Any, k: Any, v: Any) -> Any:
++        out = _Q21.maybe_strided(backend, (q, k, v), {"backend": backend})
++        return out if out is not None else original(q, k, v, backend = backend)
++
++    return run
++
++
+ def _race_wins(
+     device: Any, dtype: Any, heads: int, head_dim: int, incumbent: Any, name: str, tokens: int
+ ) -> bool:
+@@ -1140,17 +1150,7 @@ def _install(
+         if head_dim is None:
+             continue
+         incumbent = proc._attention_backend
+-
+-        def run(
+-            q: Any,
+-            k: Any,
+-            v: Any,
+-            backend: Any = incumbent,
+-        ) -> Any:
+-            # the incumbent as the processor runs it (a strided cuDNN pin races without diffusers' copies)
+-            out = _Q21.maybe_strided(backend, (q, k, v), {"backend": backend})
+-            return out if out is not None else original(q, k, v, backend = backend)
+-
++        run = _incumbent_call(original, incumbent)
+         floors: dict = {}
+         impl = None
+         for card in cards:
+diff --git a/studio/backend/core/inference/diffusion_probe_cache.py b/studio/backend/core/inference/diffusion_probe_cache.py
+index 81faff6fd08..5f24b873a7c 100644
+--- a/studio/backend/core/inference/diffusion_probe_cache.py
++++ b/studio/backend/core/inference/diffusion_probe_cache.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import ast
+ import hashlib
+ import json
+ import math
+@@ -12,6 +13,7 @@ import os
+ import re
+ import threading
+ import time
++from functools import lru_cache
+ from pathlib import Path
+ from typing import Any, Optional
+ 
+@@ -103,6 +105,95 @@ def _source_digest() -> str:
+     return _SOURCE_DIGEST
+ 
+ 
++_LOOSE = ""  # the code of a file outside its definitions, such as kernels below ``if triton is not None:``
++
++
++def _without_docstrings(node: ast.AST) -> ast.AST:
++    for x in ast.walk(node):
++        if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++            first = x.body[0]
++            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
++                x.body = x.body[1:] or [ast.Pass()]
++    return node
++
++
++@lru_cache(maxsize = None)
++def _definitions(file: str) -> dict:
++    """name -> (digest, names it uses, names it may use of another file) for the top level of a file in this folder.
++    Comments, docstrings and line numbers are not part of a digest."""
++    found: dict = {}
++
++    def add(
++        name: str,
++        code: str,
++        nodes: tuple = (),
++    ) -> None:
++        digest, own, other = found.get(name) or ("", frozenset(), frozenset())
++        names, attributes = set(), set()
++        for node in nodes:
++            for x in ast.walk(node):
++                if isinstance(x, ast.Name):
++                    names.add(x.id)
++                elif isinstance(x, ast.Attribute):
++                    attributes.add(x.attr)
++                elif isinstance(x, ast.ImportFrom):
++                    attributes.update(alias.name for alias in x.names)
++        digest = hashlib.sha256(f"{digest}{code}".encode()).hexdigest()
++        found[name] = (digest, own | names, other | attributes)
++
++    source = (Path(__file__).resolve().parent / file).read_text(encoding = "utf-8")
++    for node in ast.parse(source).body:
++        if isinstance(node, (ast.Import, ast.ImportFrom)):
++            where = f"{node.level}{node.module}" if isinstance(node, ast.ImportFrom) else ""
++            for a in node.names:
++                name = (a.asname or a.name).split(".")[0]
++                add(name, f"{where} {a.name} {a.asname}", (ast.Name(a.name),))
++                if where:  # from .other import name
++                    digest, own, other = found[name]
++                    found[name] = (digest, own - {a.name}, other | {a.name})
++            continue
++        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
++            continue  # the file's docstring
++        node = _without_docstrings(node)
++        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++            names = {node.name}
++        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
++            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
++            names = {x.id for t in targets for x in ast.walk(t) if isinstance(x, ast.Name)}
++        else:
++            names = {_LOOSE}
++        code = ast.dump(node)
++        for name in names:
++            add(name, code, (node,))
++    return found
++
++
++def reached_code(files: tuple, roots: dict) -> dict:
++    """{(file, name): digest} of what ``roots`` ({file: names}) use inside ``files``. A name is followed wherever it
++    could lead: too much is followed rather than too little. Raises if a file cannot be read or a root is gone."""
++    tables = {file: _definitions(file) for file in files}
++    todo = [(file, name) for file, names in roots.items() for name in names]
++    for file, name in todo:
++        if name not in tables[file]:
++            raise KeyError(f"{file}: {name}")
++    seen: dict = {}
++    while todo:
++        file, name = at = todo.pop()
++        if at in seen or name not in tables[file]:
++            continue
++        seen[at], own, other = tables[file][name]
++        todo.append((file, _LOOSE))
++        todo.extend((file, n) for n in own)
++        todo.extend((f, n) for f in files if f != file for n in other)
++    return seen
++
++
++def code_digest(files: tuple, roots: dict) -> str:
++    """One digest of ``reached_code``: an update that edits other parts of these files, or a comment, keeps it."""
++    found = sorted(reached_code(files, roots).items())
++    return hashlib.sha256(json.dumps(found).encode()).hexdigest()
++
++
+ def _version(module: str) -> Optional[str]:
+     try:
+         from importlib.metadata import version
+@@ -485,8 +576,9 @@ def store(card: str, table: dict[str, Any]) -> bool:
+ 
+ 
+ class Namespace:
+-    """Per-card decisions in ``diffusion_<name>.json``, keyed by the probe fingerprint plus a digest of ``sources``.
+-    Unreadable files read as empty; writes never raise."""
++    """Per-card decisions in ``diffusion_<name>.json``, keyed by the probe fingerprint plus a digest of ``sources``,
++    or, with ``roots``, of the part of them that these names reach (``code_digest``). Unreadable files read as empty;
++    writes never raise."""
+ 
+     def __init__(
+         self,
+@@ -495,8 +587,10 @@ class Namespace:
+         max_cards: int = _MAX_ENTRIES,
+         extra: Optional[Any] = None,
+         quant_sources: bool = True,
++        roots: Optional[dict] = None,
+     ) -> None:
+         self.name = str(name)
++        self.roots = roots
+         # False: the check runs none of _PROBE_SOURCES, so an update that edits only those keeps its result.
+         self.quant_sources = bool(quant_sources)
+         self.sources = tuple(sources)
+@@ -506,6 +600,11 @@ class Namespace:
+         self._tables: dict = {}  # (file, card) -> (slot key, fingerprint, table)
+ 
+     def _source_digest(self) -> str:
++        if self._digest is None and self.roots:
++            try:
++                self._digest = code_digest(self.sources, self.roots)
++            except Exception:  # noqa: BLE001 - whole files then, which only repeats a check more often
++                pass
+         if self._digest is None:
+             h = hashlib.sha256()
+             here = Path(__file__).resolve().parent
+@@ -699,15 +798,16 @@ class CardStore:
+         name: str,
+         sources: tuple,
+         extra: Optional[Any] = None,
++        **options: Any,
+     ) -> None:
+-        self._args = (str(name), tuple(sources), extra)
++        self._args = (str(name), tuple(sources), dict(options, extra = extra))
+         self._ns: list = []  # [Namespace or None]
+ 
+     def _namespace(self) -> Optional[Namespace]:
+         if not self._ns:
+             try:
+-                name, sources, extra = self._args
+-                self._ns.append(Namespace(name, sources, extra = extra))
++                name, sources, options = self._args
++                self._ns.append(Namespace(name, sources, **options))
+             except Exception:  # noqa: BLE001
+                 self._ns.append(None)
+         return self._ns[0]
+diff --git a/studio/backend/core/inference/video_minimax_h3_attn.py b/studio/backend/core/inference/video_minimax_h3_attn.py
+index 3157c52ce59..eebda11f0d5 100644
+--- a/studio/backend/core/inference/video_minimax_h3_attn.py
++++ b/studio/backend/core/inference/video_minimax_h3_attn.py
+@@ -635,6 +635,17 @@ _VIDEO_RACE_STORE = CardStore(
+     "h3_rocm_video_attn",
+     ("video_minimax_h3_attn.py", "diffusion_attention.py", *_i8.PERSIST_SOURCES),
+     extra = _video_race_extra,
++    quant_sources = False,
++    roots = {
++        "video_minimax_h3_attn.py": ("_stored_video_race", "_video_race_ms", "_video_dispatch"),
++        # what Studio puts in front of diffusers' native and flash attention on Radeon
++        "diffusion_attention.py": (
++            "_install_contiguous_native",
++            "install_rocm_contiguous_kv",
++            "_install_rocm_flash_dispatch_guard",
++        ),
++        **_i8.PERSIST_ROOTS,
++    },
+ )
+ 
+ 
