@@ -501,6 +501,7 @@ import {
   createReasoningDurationTracker,
   lastReasoningGroupTextLength,
 } from "../utils/reasoning-duration";
+import { noteContinuedText } from "../voice/voice-loop-bridge";
 import { canSpeakReplyDirectly, readReplyAloud } from "../voice/spoken-reply";
 import { resolveLoadMaxSeqLength } from "../presets/preset-policy";
 import type { CachedGgufRepo, CachedModelRepo } from "./chat-api";
@@ -5141,6 +5142,10 @@ export function createOpenAIStreamAdapter(
     }) {
       // Before the first await: a pick made while this send is admitted is newer than its model.
       const runModelIntentAtStart = persistChatModelSelection.intent();
+      noteContinuedText(
+        unstable_threadId ?? useChatRuntimeStore.getState().activeThreadId,
+        readContinuationRequest(runConfig)?.partial ?? "",
+      );
       const authEpoch = getAuthSessionEpoch();
       // Before any await: another chat may be on screen by then.
       const sideContext = options.side?.context() ?? [];
