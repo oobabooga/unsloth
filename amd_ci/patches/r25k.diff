@@ -1,0 +1,551 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 7808e6b9df1..2081da44523 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -759,7 +759,11 @@ from .diffusion_transformer_quant import (
+     stored_denoiser_precision,
+     transformer_is_quantised,
+ )
+-from .diffusion_native_quant import native_quant_reason, quantise_host_linears_on
++from .diffusion_native_quant import (
++    keep_built_layers_on_card,
++    native_quant_reason,
++    quantise_host_linears_on,
++)
+ from utils.paths.path_utils import (
+     any_not_appledouble_metadata,
+     is_appledouble_metadata,
+@@ -15888,6 +15892,7 @@ class DiffusionBackend:
+                                 for attr, _module in denoisers if cached_scheme is None else ():
+                                     with (
+                                         int8_text_stream_scope(not keeps_resident),
++                                        keep_built_layers_on_card(keeps_resident),
+                                         quantise_host_linears_on(quant_device),
+                                     ):
+                                         scheme = quantize_transformer(
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index ca7ac067a3f..1c00532810b 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -619,7 +619,7 @@ def start_load_prefetch(
+     """Prefetch what a diffusers pipeline load of ``base`` will read. Never raises.
+ 
+     ``resident_with``: the text encoder files read beside it when the whole model stays on the card (None: it does not);
+-    the card's memory for a hosted denoiser and these files is then taken ahead (``card_room_ahead``)."""
++    the card's memory for a hosted or stored INT8 denoiser and these files is then taken ahead (``card_room_ahead``)."""
+     if not prefetch_enabled():
+         return None
+     try:
+@@ -656,7 +656,8 @@ def start_load_prefetch(
+                     seeded = True
+         elif (
+             native_resident_act is not None
+-            and sys.platform.startswith("linux")
++            # Windows reads nothing ahead here, but the open page's list and the card's memory go by these files.
++            and (sys.platform.startswith("linux") or sys.platform == "win32")
+             and _switch_on("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH")
+         ):
+             from .diffusion_native_cache import resident_prefetch_path
+@@ -672,7 +673,7 @@ def start_load_prefetch(
+         )
+         if native:
+             paths.append(native)
+-        if seeded and native is None and resident_with is not None:
++        if seeded and resident_with is not None:
+             card_room_ahead.start(
+                 [*paths, *resident_with], getattr(target, "torch_device", None), logger
+             )
+@@ -925,9 +926,12 @@ def upload_mapped(
+     sources: Iterable[Any],
+     device: Any,
+     logger: Any = None,
++    *,
++    windows_igpu: bool = False,
+ ) -> dict:
+     """``{id(tensor): device copy}`` of those of ``sources`` that lie in a mapped file, read from it through the ring.
+-    Windows only (``mapped_file_read``); empty when that does not apply or fails: the caller copies as before."""
++    Windows only (``mapped_file_read``); empty when that does not apply or fails: the caller copies as before.
++    ``windows_igpu``: also on a Radeon that shares the PC's memory, with enough of it free."""
+     import torch
+ 
+     from .mapped_file_read import mapped_file_read_enabled, mapped_file_reader
+@@ -939,7 +943,8 @@ def upload_mapped(
+         from .host_pinning import host_pinning_allowed
+ 
+         target = torch.device(device)
+-        if not host_pinning_allowed(target):
++        igpu = windows_igpu and _windows_rocm_igpu_ring(target)
++        if not (igpu or host_pinning_allowed(target)):
+             return {}
+         unique = {
+             id(t): t
+@@ -954,7 +959,7 @@ def upload_mapped(
+             return {}
+         mapped = [t for t in unique.values() if reader.holds(t)]
+         total = sum(t.numel() * t.element_size() for t in mapped)
+-        if total < _UPLOAD_MIN_TOTAL_BYTES:
++        if total < _UPLOAD_MIN_TOTAL_BYTES or (igpu and not _host_room_for(total)[0]):
+             return {}
+         with torch.no_grad():
+             copies = _ring_copy(mapped, target, reader)
+diff --git a/studio/backend/core/inference/diffusion_native_quant.py b/studio/backend/core/inference/diffusion_native_quant.py
+index 9c200ba53e9..e6dd41e12cd 100644
+--- a/studio/backend/core/inference/diffusion_native_quant.py
++++ b/studio/backend/core/inference/diffusion_native_quant.py
+@@ -52,6 +52,11 @@ NATIVE_FP8_FORMATS = ("float8_e4m3fn", "float8_e5m2")
+ NATIVE_QUANT_ON_DEVICE_ENV = "UNSLOTH_NATIVE_QUANT_ON_DEVICE"
+ # Unstaged ROCm uploads read a shared view: a copy from the private mapping makes its pages anonymous (+24 GiB).
+ NATIVE_QUANT_SHARED_SOURCE_ENV = "UNSLOTH_NATIVE_QUANT_SHARED_SOURCE"
++# "0": layers built on a Radeon that shares the PC's memory go back to RAM and up again with the rest of the model.
++NATIVE_QUANT_KEEP_ENV = "UNSLOTH_NATIVE_QUANT_KEEP_ON_CARD"
++_KEEP_BUILT: contextvars.ContextVar = contextvars.ContextVar(
++    "native_quant_keep_built", default = False
++)
+ _HOST_QUANT_DEVICE: contextvars.ContextVar = contextvars.ContextVar(
+     "unsloth_native_host_quant_device", default = None
+ )
+@@ -1358,10 +1363,12 @@ def apply_native_weight_quant(
+ 
+     device = _HOST_QUANT_DEVICE.get()
+     mover = _HostLinearMover(device) if device is not None else None
+-    for name in names:
++    for at, name in enumerate(names):
+         parent_name, _, leaf = name.rpartition(".")
+         parent = transformer.get_submodule(parent_name) if parent_name else transformer
+         linear = getattr(parent, leaf)
++        if mover is not None:
++            mover.read_ahead(transformer, names, at)
+         setattr(parent, leaf, mover.build(linear, build) if mover is not None else build(linear))
+     if mover is not None:
+         mover.close(logger)
+@@ -1397,9 +1404,33 @@ def quantise_host_linears_on(device: Any):
+         _HOST_QUANT_DEVICE.reset(token)
+ 
+ 
++@contextlib.contextmanager
++def keep_built_layers_on_card(resident: bool):
++    """Inside, with ``resident`` (the whole model ends up on the card), ``quantise_host_linears_on`` leaves its layers
++    on a Radeon that shares the PC's memory: the way back filled as much new RAM as the model has, and the placement
++    copied it up again."""
++    token = _KEEP_BUILT.set(bool(resident))
++    try:
++        yield
++    finally:
++        _KEEP_BUILT.reset(token)
++
++
++def _keeps_built_layers(device: Any) -> bool:
++    if not _KEEP_BUILT.get():
++        return False
++    if (os.environ.get(NATIVE_QUANT_KEEP_ENV) or "").strip().lower() in ("0", "false", "no", "off"):
++        return False
++    from .host_pinning import rocm_is_integrated
++
++    return rocm_is_integrated(device)
++
++
+ class _HostLinearMover:
+     """A card failure builds that layer and the rest on the host, as without this."""
+ 
++    _AHEAD_BYTES = 2 << 30
++
+     def __init__(self, device: Any) -> None:
+         import torch
+ 
+@@ -1410,6 +1441,33 @@ class _HostLinearMover:
+         self.started = time.perf_counter()
+         self.failed: Optional[str] = None
+         self._sources: Any = None
++        self.keep = _keeps_built_layers(self.device)
++        self._ahead: dict = {}  # id(weight) -> its copy on the card
++        self._ahead_to = 0
++
++    def read_ahead(self, transformer: Any, names: list, at: int) -> None:
++        """Windows, kept layers: the next weights come up together, read from their file on several threads
++        (``.to()`` faults a mapped file in on one)."""
++        if not self.keep or self.failed is not None or at < self._ahead_to:
++            return
++        import torch
++
++        from .diffusion_fast_load import upload_mapped
++
++        group, size = [], 0
++        for name in names[at:]:
++            weight = getattr(transformer.get_submodule(name), "weight", None)
++            nbytes = (
++                weight.numel() * weight.element_size() if isinstance(weight, torch.Tensor) else 0
++            )
++            if group and size + nbytes > self._AHEAD_BYTES:
++                break
++            group.append(weight)
++            size += nbytes
++        self._ahead_to = at + len(group)
++        self._ahead = upload_mapped(
++            [w for w in group if w is not None], self.device, windows_igpu = True
++        )
+ 
+     def _staging(self, slot: str, nbytes: int) -> Any:
+         import torch
+@@ -1481,18 +1539,22 @@ class _HostLinearMover:
+             return make(linear)
+         cuda = self.device.type == "cuda"
+         try:
+-            linear.weight = torch.nn.Parameter(
+-                self._to_device(weight.detach()), requires_grad = False
+-            )
++            up = self._ahead.pop(id(weight), None)
++            if up is None:
++                up = self._to_device(weight.detach())
++            linear.weight = torch.nn.Parameter(up, requires_grad = False)
++            del up
+             built = make(linear)
+-            for key, buf in list(built._buffers.items()):
+-                if buf is not None and buf.device.type != "cpu":
+-                    built._buffers[key] = self._to_host(buf)
++            if not self.keep:
++                for key, buf in list(built._buffers.items()):
++                    if buf is not None and buf.device.type != "cpu":
++                        built._buffers[key] = self._to_host(buf)
+             # The next upload reuses the pinned buffer.
+             if cuda:
+                 torch.cuda.synchronize(self.device)
+         except Exception as exc:  # noqa: BLE001 -- out of memory or a device fault: the host build, as before
+             self.failed = f"{type(exc).__name__}: {exc}".splitlines()[0][:200]
++            self._ahead.clear()
+             linear.weight = weight
+             if cuda:
+                 torch.cuda.empty_cache()
+@@ -1506,6 +1568,7 @@ class _HostLinearMover:
+ 
+     def close(self, logger: Any = None) -> None:
+         self._pinned.clear()
++        self._ahead.clear()
+         shared = self._sources.views if self._sources else 0
+         shared_bytes = self._sources.bytes if self._sources else 0
+         if self._sources:
+@@ -1513,11 +1576,12 @@ class _HostLinearMover:
+         if logger is None or not (self.layers or self.failed):
+             return
+         logger.info(
+-            "diffusion.transformer_quant: built %d host linear(s) on %s one at a time (%.1f GB in %.1f s)%s%s",
++            "diffusion.transformer_quant: built %d host linear(s) on %s one at a time (%.1f GB in %.1f s)%s%s%s",
+             self.layers,
+             self.device,
+             self.up_bytes / 1e9,
+             time.perf_counter() - self.started,
++            ", kept there" if self.keep else "",
+             f"; {shared} uploads ({shared_bytes / 1e9:.1f} GB) read a shared read-only mapping of the checkpoint"
+             if shared
+             else "",
+diff --git a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+index 3863fa00f40..6a50f0932df 100644
+--- a/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/core/inference/diffusion_rdna_int8_tile_race.py
+@@ -76,8 +76,15 @@ _H3_VIDEO_TEXT_PRERACED = (
+     "5376x5120|m4096|torch.bfloat16|bias1|today128x128x128x8x8x2",
+     "5376x5120|m8192|torch.bfloat16|bias1|today128x128x128x8x8x2",
+ )
++# LTX-2.5's feed-forward at 1280x704, 121 frames (3520 and 14080 tokens) held up the first clip for up to 12 s: today
++# kept in both of two first starts, the best other tile 0 to 2.0% faster
++_LTX25_PRERACED = (
++    "16384x4096|m2048|torch.bfloat16|bias0|today64x128x128x8x4x2",
++    "16384x4096|m8192|torch.bfloat16|bias0|today64x128x128x8x4x2",
++    "4096x16384|m8192|torch.bfloat16|bias0|today128x128x128x8x8x2",
++)
+ # arch -> store keys whose race keeps today's tile (gfx1151 FLUX.3 Klein, rows 4096 / 8192; MiniMax-H3 video, rows
+-# 8192 / 16384 and up, its text rows): no first-session race. Today's tile is the default build, so output is unchanged;
++# 8192 / 16384 and up, its text rows; LTX-2.5): no first-session race. Today's tile is the default build, so output is unchanged;
+ # UNSLOTH_NATIVE_INT8_RDNA_TILE_RACE=1 races them.
+ PRERACED_TODAY: dict = {
+     "gfx1151": frozenset(
+@@ -90,6 +97,7 @@ PRERACED_TODAY: dict = {
+             "3072x9216|m8192|torch.bfloat16|bias0|today128x128x128x8x8x2",
+             *_H3_VIDEO_PRERACED,
+             *_H3_VIDEO_TEXT_PRERACED,
++            *_LTX25_PRERACED,
+         }
+     ),
+ }
+diff --git a/studio/backend/core/inference/diffusion_transformer_quant.py b/studio/backend/core/inference/diffusion_transformer_quant.py
+index c0f2f2c5995..58b08bf1d35 100644
+--- a/studio/backend/core/inference/diffusion_transformer_quant.py
++++ b/studio/backend/core/inference/diffusion_transformer_quant.py
+@@ -1865,7 +1865,7 @@ RDNA_EXPLICIT_W8A8_COMPILED_ONLY = frozenset({"krea-2", "z-image"})
+ # W8A8 built from host-resident dense shards (Krea-2 always, Z-Image without its hosted ConvRot file): the fp32
+ # rotation ran 137 s on the host for Krea-2's 258 Linears (gfx1151 Windows); built on the card one Linear at a time it
+ # takes 18-25 s.
+-RDNA_W8A8_QUANT_ON_CARD = frozenset({"krea-2", "z-image"})
++RDNA_W8A8_QUANT_ON_CARD = frozenset({"krea-2", "qwen-image", "z-image"})
+ 
+ 
+ def rdna_w8a8_host_quant_device(target: Any, family: Optional[str], act_int8: Any) -> Any:
+diff --git a/studio/backend/tests/test_diffusion_backend.py b/studio/backend/tests/test_diffusion_backend.py
+index 6dd19a048f1..b0561c98eb6 100644
+--- a/studio/backend/tests/test_diffusion_backend.py
++++ b/studio/backend/tests/test_diffusion_backend.py
+@@ -14647,6 +14647,40 @@ def test_rdna_prefetch_receives_resident_build_policy(
+     assert seen == [True]
+ 
+ 
++def test_a_resident_rdna_build_leaves_its_layers_on_the_card(fake_runtime, tmp_path, monkeypatch):
++    from core.inference import diffusion as dmod
++    from core.inference import diffusion_native_quant as nq
++    from core.inference import diffusion_rocm_compile as rc
++    from core.inference import rocm_bf16
++
++    diffusers = sys.modules["diffusers"]
++    diffusers.Krea2Pipeline = _FakePipeline
++    diffusers.Krea2Transformer2DModel = _FakeTransformer
++    backend = DiffusionBackend()
++    _stub_rdna_w8a8_host(backend, monkeypatch)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda *a: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda *a: "gfx1151")
++    monkeypatch.setattr(rc, "rocm_block_compile_known", lambda *a: True)
++    monkeypatch.setattr(rc, "rocm_block_compile_works", lambda *a: True)
++    monkeypatch.setattr(dmod, "load_krea2_pipeline", lambda *a, **kw: _FakePipe())
++    kept = []
++    recorded = dmod.quantize_transformer
++
++    def _quantize(*args, **kwargs):
++        kept.append(nq._KEEP_BUILT.get())
++        return recorded(*args, **kwargs)
++
++    monkeypatch.setattr(dmod, "quantize_transformer", _quantize)
++    backend.load_pipeline(
++        "unsloth/Krea-2-Turbo",
++        model_kind = "pipeline",
++        _base_local_dir = str(tmp_path),
++        transformer_quant = "int8",
++    )
++    backend.unload()
++    assert kept == [True] and nq._KEEP_BUILT.get() is False
++
++
+ def test_auto_on_rdna_kill_switch_keeps_bf16(fake_runtime, tmp_path, monkeypatch):
+     from core.inference import diffusion_native_quant as nq
+ 
+diff --git a/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+index fdb8c10b25f..e65a46ba15a 100644
+--- a/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
++++ b/studio/backend/tests/test_diffusion_native_cache_resident_rdna.py
+@@ -215,6 +215,8 @@ def test_resident_prefetch_tracks_the_native_entry(base_dir, rdna, monkeypatch):
+     assert files(True) == ordinary
+     monkeypatch.delenv("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH")
+     monkeypatch.setattr(fl.sys, "platform", "win32")
++    assert files(True) == [str(encoder), str(vae), saved]
++    monkeypatch.setattr(fl.sys, "platform", "darwin")
+     assert files(True) == ordinary
+     monkeypatch.setattr(fl.sys, "platform", "linux")
+     monkeypatch.setenv(RESIDENT_ENV, "0")
+@@ -224,6 +226,49 @@ def test_resident_prefetch_tracks_the_native_entry(base_dir, rdna, monkeypatch):
+     assert files(True) == ordinary
+ 
+ 
++def test_the_windows_page_list_and_card_room_hold_the_stored_build(base_dir, rdna, monkeypatch):
++    """Krea-2 on a Ryzen AI Max, second start: the open page read the 24.5 GB of 16-bit shards the load never opens."""
++    import json
++    from core.inference import card_room_ahead, page_read_ahead
++    from core.inference import diffusion_fast_load as fl
++
++    monkeypatch.setattr(fl, "sys", types.SimpleNamespace(platform = "win32"))
++    monkeypatch.delenv(fl.PREFETCH_ENV, raising = False)
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_NATIVE_CACHE_PREFETCH", raising = False)
++    monkeypatch.setattr(C, "_REJECTED", set())
++    root = Path(base_dir)
++    (root / "model_index.json").write_text(
++        json.dumps({"transformer": ["diffusers", "FluxTransformer2DModel"]})
++    )
++    dense = str(root / "transformer" / "diffusion_pytorch_model.safetensors")
++    saved = NC.save(
++        _build(base_dir, True),
++        _fam(),
++        NC.native_spec("int8", FAMILY, act_int8 = True),
++        base_repo = BASE,
++        source_base = base_dir,
++    )
++    rooms = []
++    monkeypatch.setattr(
++        card_room_ahead, "start", lambda paths, device, logger = None: rooms.append((paths, device))
++    )
++    load = page_read_ahead._Load("images", "me")
++    token = page_read_ahead._mine.set(load)
++    try:
++        fl.start_load_prefetch(
++            _fam(),
++            base_dir,
++            prequant_base_repo = BASE,
++            native_resident_act = True,
++            target = types.SimpleNamespace(device = "cuda", torch_device = "cuda:0"),
++            resident_with = ("te.safetensors",),
++        )
++    finally:
++        page_read_ahead._mine.reset(token)
++    assert load.files == [str(Path(saved).resolve())] and dense not in load.files
++    assert rooms == [([saved, "te.safetensors"], "cuda:0")]
++
++
+ def test_weight_only_resident_build_keys_apart(base_dir, rdna, monkeypatch):
+     monkeypatch.setattr(D, "rdna_explicit_w8a8_reason", lambda target, family, **_kw: None)
+     act = _act()
+diff --git a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+index 1a768060107..687b8ec9ec2 100644
+--- a/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
++++ b/studio/backend/tests/test_diffusion_rdna_int8_tile_race.py
+@@ -483,9 +483,17 @@ def test_preraced_keys_are_per_arch_and_per_key(env, monkeypatch):
+     assert _call(env, n = 512) == FAST  # another shape races
+ 
+ 
+-@pytest.mark.parametrize("m", [8192, 9600, 16384, 24000])
+-@pytest.mark.parametrize("n, k", [(7168, 5376), (5376, 7168), (28672, 5376), (5376, 14336)])
+-def test_h3_video_shapes_skip_the_inline_race_on_gfx1151(env, monkeypatch, n, k, m):
++@pytest.mark.parametrize(
++    "n, k, m",
++    [
++        (n, k, m)
++        for n, k in ((7168, 5376), (5376, 7168), (28672, 5376), (5376, 14336))
++        for m in (8192, 9600, 16384, 24000)
++    ]
++    # LTX-2.5, 1280x704, 121 frames: half size and full size
++    + [(16384, 4096, 3520), (16384, 4096, 14080), (4096, 16384, 14080)],
++)
++def test_video_shapes_skip_the_inline_race_on_gfx1151(env, monkeypatch, n, k, m):
+     monkeypatch.setattr(race, "_card_arch", lambda index: "gfx1151")
+     monkeypatch.setattr(race, "_defer_armed", lambda: False)
+     env["ms"] = {"today": 10.0, FAST: 5.0}
+@@ -523,10 +531,11 @@ def test_forced_race_ignores_the_preraced_table(env, monkeypatch):
+ def test_shipped_preraced_keys_name_todays_gfx1151_tile():
+     # each shipped key carries the tile gfx1151 builds today for its shape, so the verdict keeps the default build
+     keys = race.PRERACED_TODAY["gfx1151"]
+-    assert len(keys) == 19
++    assert len(keys) == 22
+     flux3 = ((3072, 3072), (18432, 3072), (3072, 9216))
+     h3_video = ((7168, 5376), (5376, 7168), (28672, 5376), (5376, 14336))
+     h3_text = ((7168, 5376), (5376, 7168), (5376, 14336))
++    ltx25 = ((16384, 4096, "m2048"), (16384, 4096, "m8192"), (4096, 16384, "m8192"))
+     for skey in keys:
+         nk, mb, dt, b, today = skey.split("|")
+         n, k = (int(v) for v in nk.split("x"))
+@@ -534,6 +543,8 @@ def test_shipped_preraced_keys_name_todays_gfx1151_tile():
+             assert mb in ("m4096", "m8192")
+         elif (n, k) == (5376, 5120):  # the context embedder, the only one with a bias
+             assert mb in ("m4096", "m8192") and b == "bias1"
++        elif 4096 in (n, k):
++            assert (n, k, mb) in ltx25
+         elif mb == "m4096":
+             assert (n, k) in h3_text
+         else:
+diff --git a/studio/backend/tests/test_mapped_file_read.py b/studio/backend/tests/test_mapped_file_read.py
+index 63fdcc16993..679e128c421 100644
+--- a/studio/backend/tests/test_mapped_file_read.py
++++ b/studio/backend/tests/test_mapped_file_read.py
+@@ -245,6 +245,21 @@ def test_resident_groups_of_a_mapped_file_go_up_together(mapped, ring, monkeypat
+     assert fl.upload_mapped(tensors, "cpu") == {}
+ 
+ 
++def test_a_radeon_that_shares_the_memory_takes_groups_only_when_asked(mapped, ring, monkeypatch):
++    path, tensors, _ = mapped
++    room = [True]
++    monkeypatch.setattr("core.inference.host_pinning.host_pinning_allowed", lambda *_a: False)
++    monkeypatch.setattr(fl, "_windows_rocm_igpu_ring", lambda device: True)
++    monkeypatch.setattr(fl, "_host_room_for", lambda nbytes: (room[0], ""))
++    monkeypatch.setattr(fl, "_UPLOAD_MIN_TOTAL_BYTES", MIB)
++    assert fl.upload_mapped(tensors, "cpu") == {}
++    got = fl.upload_mapped(tensors, "cpu", windows_igpu = True)
++    assert set(got) == {id(t) for t in tensors}
++    assert bytes(got[id(tensors[1])].tolist()) == path.read_bytes()[2 * MIB + 256 :]
++    room[0] = False
++    assert fl.upload_mapped(tensors, "cpu", windows_igpu = True) == {}
++
++
+ def test_the_groups_take_the_uploaded_copies_and_copy_the_rest_themselves(monkeypatch):
+     hooks = pytest.importorskip("diffusers.hooks")
+     from core.inference import diffusion_cuda_graph, diffusion_memory as dm
+diff --git a/studio/backend/tests/test_video_native_quant_on_device.py b/studio/backend/tests/test_video_native_quant_on_device.py
+index d7e51d567fe..825782a3178 100644
+--- a/studio/backend/tests/test_video_native_quant_on_device.py
++++ b/studio/backend/tests/test_video_native_quant_on_device.py
+@@ -131,6 +131,84 @@ def test_a_device_failure_builds_that_layer_and_the_rest_on_the_host(monkeypatch
+     )
+ 
+ 
++@pytest.fixture
++def shared_memory_radeon(monkeypatch):
++    """``meta`` stands in for the card; the way back to RAM is counted."""
++    from core.inference import host_pinning
++
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device = None: True)
++    monkeypatch.delenv("UNSLOTH_NATIVE_QUANT_KEEP_ON_CARD", raising = False)
++    back = []
++
++    def _to_host(self, tensor):
++        back.append(tuple(tensor.shape))
++        return torch.zeros(tensor.shape, dtype = tensor.dtype)
++
++    monkeypatch.setattr(nq._HostLinearMover, "_to_host", _to_host)
++    return back
++
++
++def test_a_resident_build_stays_on_a_radeon_that_shares_the_memory(shared_memory_radeon, caplog):
++    dit = _dit()
++    log = logging.getLogger("nq-test")
++    with (
++        caplog.at_level(logging.INFO, logger = "nq-test"),
++        nq.keep_built_layers_on_card(True),
++        nq.quantise_host_linears_on("meta"),
++    ):
++        assert _quant(dit, logger = log) == 10
++    assert shared_memory_radeon == []
++    assert {b.q.weight_q.device.type for b in dit.blocks} == {"meta"}
++    assert "kept there" in caplog.text
++    assert nq._KEEP_BUILT.get() is False
++
++
++@pytest.mark.parametrize("why", ["offloaded", "switch", "discrete"])
++def test_other_builds_go_back_to_ram(shared_memory_radeon, monkeypatch, why):
++    from core.inference import host_pinning
++
++    if why == "switch":
++        monkeypatch.setenv("UNSLOTH_NATIVE_QUANT_KEEP_ON_CARD", "0")
++    if why == "discrete":
++        monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device = None: False)
++    dit = _dit()
++    with nq.keep_built_layers_on_card(why != "offloaded"), nq.quantise_host_linears_on("meta"):
++        assert _quant(dit) == 10
++    assert len(shared_memory_radeon) >= 20  # codes and scale of each layer
++    assert {b.q.weight_q.device.type for b in dit.blocks} == {"cpu"}
++
++
++def test_kept_layers_read_their_weights_in_groups(shared_memory_radeon, monkeypatch):
++    from core.inference import diffusion_fast_load as fl
++
++    a, b = _dit(), _dit()
++    _quant(a)
++    groups = []
++
++    def upload(
++        sources,
++        device,
++        logger = None,
++        *,
++        windows_igpu = False,
++    ):
++        assert windows_igpu
++        groups.append(len(sources))
++        # The last of a group stands for a weight that does not lie in a file.
++        return {id(w): w.detach().clone() for w in sources[:-1]}
++
++    alone = []
++    monkeypatch.setattr(fl, "upload_mapped", upload)
++    monkeypatch.setattr(nq._HostLinearMover, "_AHEAD_BYTES", 3 << 20)
++    monkeypatch.setattr(
++        nq._HostLinearMover, "_to_device", lambda self, t: alone.append(1) or t.clone()
++    )
++    with nq.keep_built_layers_on_card(True), nq.quantise_host_linears_on("cpu"):
++        assert _quant(b) == 10
++    assert sum(groups) == 10 and 1 < len(groups) < 10 and len(alone) == len(groups)
++    _assert_same_bytes(_tensors(a), _tensors(b))
++
++
+ def test_video_load_routes_offloaded_native_builds_through_the_card():
+     import core.inference.video as V
+ 
