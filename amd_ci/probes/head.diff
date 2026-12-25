@@ -1,0 +1,171 @@
+diff --git a/studio/backend/core/claw/history.py b/studio/backend/core/claw/history.py
+index 264221ca67..9ecd10c4d2 100644
+--- a/studio/backend/core/claw/history.py
++++ b/studio/backend/core/claw/history.py
+@@ -131,7 +131,13 @@ class _Index:
+             " tokenize = 'porter unicode61 remove_diacritics 2')"
+         )
+ 
+-    def _write(self, number: int, rows: list[Row], add: bool) -> None:
++    def _write(
++        self,
++        number: int,
++        rows: list[Row],
++        add: bool,
++        start: int = 0,
++    ) -> None:
+         # A contentless table forgets a row only when given the very text it indexed.
+         sql = (
+             "INSERT INTO m (rowid, body) VALUES (?, ?)"
+@@ -139,15 +145,24 @@ class _Index:
+             else "INSERT INTO m (m, rowid, body) VALUES ('delete', ?, ?)"
+         )
+         texts = [_indexed(row) for row in rows]
+-        self.db.executemany(sql, [(number * _ROW_SPAN + i, text) for i, text in enumerate(texts)])
++        self.db.executemany(
++            sql, [(number * _ROW_SPAN + i, text) for i, text in enumerate(texts, start)]
++        )
+         self.chars += sum(map(len, texts)) * (1 if add else -1)
+ 
+     def sync(self, found: list[dict]) -> None:
+-        stamps = {c["id"]: c.get("stamp") for c in found}
++        now = {c["id"]: c for c in found}
+         for thread_id, (stamp, number, rows) in list(self.held.items()):
+-            if thread_id not in stamps or stamps[thread_id] != stamp:
+-                self._write(number, rows, add = False)
+-                del self.held[thread_id]
++            new = now.get(thread_id)
++            if new is not None and new.get("stamp") == stamp:
++                continue
++            if new is not None and new["rows"][: len(rows)] == rows:
++                # A conversation that went on: only what is new.
++                self._write(number, new["rows"][len(rows) :], add = True, start = len(rows))
++                self.held[thread_id] = (new.get("stamp"), number, new["rows"])
++                continue
++            self._write(number, rows, add = False)
++            del self.held[thread_id]
+         for conversation in found:
+             if conversation["id"] not in self.held:
+                 self._number += 1
+@@ -427,14 +442,16 @@ def related(
+     tz: str,
+     seen: str = "",
+     outdated: Callable[[str], bool] = lambda text: False,
++    compacted: bool = False,
+ ) -> str:
+-    """What the owner said about this in earlier conversations, found without asking the model."""
++    """What the owner said about this in earlier conversations, found without asking the model. Of a
++    compacted one also what its prompt no longer shows."""
+     asked = _words(text[:RELATED_QUERY_CHARS])
+     if not asked:
+         return ""
+     with _index_lock:
+         index = _shared_index()
+-        found = _with_rows(conversations(current))
++        found = _with_rows(conversations(None if compacted else current))
+         if sum(len(c["rows"]) for c in found) > RELATED_ROWS:
+             return ""
+         index.sync(found)
+@@ -455,7 +472,7 @@ def related(
+     said_later = 0.0
+     for weight, row in found:
+         # A message that only repeats this one, such as the same question, says nothing new.
+-        if len(set(_words(row[3])) - set(asked)) < RELATED_NEW_WORDS:
++        if len(set(_words(row[3])) - set(asked)) < RELATED_NEW_WORDS or row[3] in seen:
+             continue
+         # Out of the memory files alone proves nothing (an edit may have hit the wrong line): the
+         # owner must also have come back to the subject.
+@@ -468,7 +485,8 @@ def related(
+     lines = [line for line in lines if line not in seen]
+     if not lines:
+         return ""
+-    head = "[From earlier conversations, found by the words of this message. The owner said:"
++    where = "earlier messages" if compacted else "earlier conversations"
++    head = f"[From {where}, found by the words of this message. The owner said:"
+     later = "\nWhere two differ, the one said later holds." if len(lines) > 1 else ""
+     return "\n".join([head, *lines]) + later + "]"
+ 
+diff --git a/studio/backend/core/claw/lane.py b/studio/backend/core/claw/lane.py
+index a6c5a8b56e..295856bd02 100644
+--- a/studio/backend/core/claw/lane.py
++++ b/studio/backend/core/claw/lane.py
+@@ -413,8 +413,9 @@ class ChatLane:
+             )
+ 
+         history = await asyncio.to_thread(read_history)
+-        seen = "\n".join(str(m["content"]) for m in history if m["role"] == "user")
+-        earlier = await asyncio.to_thread(self.earlier, context.said, thread_id, seen)
++        cut = await asyncio.to_thread(memory_view.left_out, thread_id)
++        seen = "\n".join(str(m["content"]) for m in history[cut:] if m["role"] == "user")
++        earlier = await asyncio.to_thread(self.earlier, context.said, thread_id, seen, cut > 0)
+         if earlier:
+             await asyncio.to_thread(add_note, thread_id, queued[-1]["id"], "earlier", earlier)
+             history = await asyncio.to_thread(read_history)
+@@ -488,7 +489,7 @@ class ChatLane:
+             private_attrs = claw.mcp_attrs(context),
+         )
+ 
+-    def earlier(self, text: str, thread_id: str, seen: str) -> str:
++    def earlier(self, text: str, thread_id: str, seen: str, compacted: bool) -> str:
+         try:
+             gone = memory_view.gone()
+             return history_search.related(
+@@ -497,6 +498,7 @@ class ChatLane:
+                 self.claw.timezone,
+                 seen,
+                 lambda said: not gone.isdisjoint(memory_view.names(said)),
++                compacted,
+             )
+         except Exception:
+             logger.exception("claw: could not search the earlier conversations")
+diff --git a/studio/backend/core/claw/memory_view.py b/studio/backend/core/claw/memory_view.py
+index 1e6f17ad17..f8415e8aef 100644
+--- a/studio/backend/core/claw/memory_view.py
++++ b/studio/backend/core/claw/memory_view.py
+@@ -21,6 +21,12 @@ GONE_KEY = "memory_gone"
+ KEPT_GONE = 1000
+ 
+ 
++def left_out(thread_id: str) -> int:
++    """How many of the oldest messages the newest reply's prompt no longer held."""
++    at = _compacted_at(thread_id)
++    return at[0] if at and isinstance(at[0], int) else 0
++
++
+ def _compacted_at(thread_id: str) -> Optional[list]:
+     """Where the newest reply's prompt began: another place means that Studio rebuilt the prompt."""
+     from core.scheduled_tasks.scheduler import _shown_branch
+diff --git a/studio/backend/tests/test_claw_service.py b/studio/backend/tests/test_claw_service.py
+index ef1d973a63..6354d1f9c7 100644
+--- a/studio/backend/tests/test_claw_service.py
++++ b/studio/backend/tests/test_claw_service.py
+@@ -794,6 +794,29 @@ async def test_the_owners_earlier_words_come_with_a_question(claw):
+     assert "Biscuit" not in script.calls[-1]["messages"][-1]["content"]
+ 
+ 
++async def test_what_a_compaction_left_out_comes_with_a_question(claw, monkeypatch):
++    from core.claw import memory_view
++
++    service, script, _ = claw
++    await _send_in_window(service, "My cat Biscuit slept on the laptop again.")
++    await _send_in_window(service, "My sister lives in Porto with her two dogs.")
++    await _send_in_window(service, "The neighbour, Mrs. Okafor, took in my parcel.")
++    await _send_in_window(service, "What is my cat called?")
++    assert "earlier" not in script.calls[-1]["messages"][-1]["content"]
++    # The first four messages are out of the prompt now, the neighbour is still in it.
++    monkeypatch.setattr(memory_view, "_compacted_at", lambda thread_id: [4, "x"])
++    await _send_in_window(service, "And what is my cat called again?")
++    asked = script.calls[-1]["messages"][-1]["content"]
++    assert "From earlier messages" in asked and "Biscuit" in asked and "Porto" not in asked
++    await _send_in_window(service, "What is the name of my neighbour, who took the parcel?")
++    assert "Okafor" not in script.calls[-1]["messages"][-1]["content"]
++    workspace._write("USER.md", "- Sister: Porto\n")
++    await _send_in_window(service, "Forget where my sister lives, please.")
++    workspace._write("USER.md", "")
++    await _send_in_window(service, "Where does my sister live?")
++    assert "two dogs" not in script.calls[-1]["messages"][-1]["content"]
++
++
+ async def test_a_night_of_reports_leaves_room_for_the_question(claw):
+     from core.claw import fit, prompt
+ 
