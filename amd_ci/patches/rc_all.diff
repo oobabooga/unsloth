@@ -1,0 +1,127 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 06b7b23baa..e13877289f 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -13797,6 +13797,12 @@ def _edit_file_parent(
+     return file_history.open_dir_below(root, parts[:-1], create_dirs), parts[-1]
+ 
+ 
++# What an edit is refused for when the model needs the text of the file to go on.
++_NEEDS_THE_TEXT = re.compile(
++    r"Error: (?:'.*' already exists|edit \d+(?:'s 'old_string' was not found| has identical))"
++)
++
++
+ def _edit_file_create(
+     target: str,
+     new: str,
+@@ -13849,7 +13855,7 @@ def _edit_file_create(
+     # Refused: a FIFO reports size 0 and opening it with no writer blocks forever.
+     if st is None or not S_ISREG(st.st_mode) or st.st_size:
+         return (
+-            f"Error: '{name}' already exists. An empty 'old_string' only "
++            f"Error: '{name}' already exists, so nothing was written. An empty 'old_string' only "
+             "creates a new file; to change this one, pass the exact text to "
+             "replace."
+         )
+@@ -17124,15 +17130,18 @@ def execute_tool(
+     # Keep the workdir alive if the chat is deleted during an edit.
+     if name == "edit_file":
+         with _session_in_flight(session_id):
+-            return _fit_result_to_room(
+-                _edit_file(
+-                    arguments,
+-                    session_id = session_id,
+-                    disable_sandbox = disable_sandbox,
+-                    edit_version = edit_version,
+-                ),
+-                name,
++            result = _edit_file(
++                arguments,
++                session_id = session_id,
++                disable_sandbox = disable_sandbox,
++                edit_version = edit_version,
+             )
++            if _NEEDS_THE_TEXT.match(result):
++                path = str(arguments.get("path") or "")
++                read_it = _own_file(path, session_id, result_reader, is_url = True)[1]
++                if read_it:
++                    result += ("\n" if "\n" in result else " ") + read_it
++            return _fit_result_to_room(result, name)
+     if name in MEDIA_CHAT_TOOLS:
+         if name == "generate_image":
+             from .generate_image_tool import run_generate_image as run_media_tool
+@@ -25440,7 +25449,7 @@ def _tool_text_search_hint(path: str, readers: "frozenset[str]") -> str:
+ 
+ 
+ def result_reader_for(tools, client_tools = ()):
+-    for reader in ("python", "terminal"):
++    for reader in ("terminal", "python"):
+         if reader in (tools or ()) and reader not in (client_tools or ()):
+             return reader
+     return None
+diff --git a/studio/backend/tests/test_edit_file_misses.py b/studio/backend/tests/test_edit_file_misses.py
+index 19195cdbd5..9a25daac48 100644
+--- a/studio/backend/tests/test_edit_file_misses.py
++++ b/studio/backend/tests/test_edit_file_misses.py
+@@ -75,6 +75,48 @@ def test_a_new_file_is_kept_when_the_same_call_edits_it_too(workdir):
+     assert "already exists" in result and (workdir / "new.py").read_text() == "a = 1\nb = 2\n"
+ 
+ 
++_CAT, _OPEN = '{"command": "cat %s"}', """{"code": "print(open('%s').read())"}"""
++
++
++@pytest.mark.parametrize(
++    ("old", "new", "said"),
++    [
++        ("", "b = 2\n", "already exists, so nothing was written."),
++        ("nothing like it", "b", "was not found in"),
++        ("    out = re.sub('[^a-z0-9]+', '-', text.lower())\n", "b", "Nearest to edit 1"),
++        ("def", "def", "has identical"),
++    ],
++)
++@pytest.mark.parametrize(
++    ("reader", "path", "way"),
++    [("terminal", "words.py", _CAT), ("python", "src/words.py", _OPEN), (None, "words.py", "")],
++)
++def test_a_refused_edit_says_how_to_read_the_file(
++    workdir, monkeypatch, reader, path, way, old, new, said
++):
++    monkeypatch.setattr(tools, "resolve_sandbox_workdir", lambda session_id = None: str(workdir))
++    monkeypatch.setattr(tools, "_posix_tools_available", lambda: True)
++    (workdir / "src").mkdir()
++    (workdir / "src" / "words.py").write_text(WORDS)
++    arguments = {"path": path, "edits": [{"old_string": old, "new_string": new}]}
++    result = execute_tool("edit_file", arguments, session_id = "t", result_reader = reader)
++    assert said in result and (workdir / path).read_text() == WORDS
++    if reader:
++        assert result.endswith(f"To read it, call {reader} with {way % path}.")
++    else:
++        assert "To read it" not in result
++
++
++@pytest.mark.parametrize("path", ["src", "missing.py"])
++def test_what_cannot_be_read_gets_no_way_to_read_it(workdir, monkeypatch, path):
++    monkeypatch.setattr(tools, "resolve_sandbox_workdir", lambda session_id = None: str(workdir))
++    (workdir / "src").mkdir()
++    old = "" if path == "src" else "a"
++    arguments = {"path": path, "edits": [{"old_string": old, "new_string": "b"}]}
++    result = execute_tool("edit_file", arguments, session_id = "t", result_reader = "terminal")
++    assert result.startswith("Error:") and "To read it" not in result
++
++
+ def test_every_edit_without_a_match_is_named_at_once(workdir):
+     result = _edit(
+         ("def slugify(text) -> str:", "x"),
+diff --git a/studio/backend/tests/test_recover_output_references.py b/studio/backend/tests/test_recover_output_references.py
+index 751d9800d9..9d687865fb 100644
+--- a/studio/backend/tests/test_recover_output_references.py
++++ b/studio/backend/tests/test_recover_output_references.py
+@@ -51,6 +51,7 @@ def test_no_storage_for_shared_or_unreadable_results(monkeypatch, sandbox):
+     monkeypatch.setattr(tools, "_request_result_room", lambda *_: 768)
+     monkeypatch.setattr(tools, "_window_context_tokens", lambda: None)
+     client_only = tools.result_reader_for({"python", "web_search"}, {"python"})
++    assert tools.result_reader_for({"python", "terminal"}) == "terminal"
+     for session, reader in [(None, "terminal"), ("project-p1", "python"), ("s1", client_only)]:
+         result = tools._fit_result_to_room(
+             loop._LONG, "web_search", session_id = session, reader = reader
