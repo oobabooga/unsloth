@@ -51,14 +51,18 @@ for size in (32, 64, 128):
                 share=float(((out-base)*delta).sum()/delta.square().sum()) if lora else None,
                 kept=float((s[:-4] == orig[:-4]).float().mean())))
 obs["limits"] = []
-for limit in (-8, 7):
+for limit, change in ((-8,-1), (7,1), (7,.46875), (-8,-.375), (-8,-.4375)):
     base = torch.arange(8192, device=device).remainder(15).float().reshape(8, -1) - 7
     base[:, 0] = limit
+    base[:, 1] = -8
     delta = torch.zeros_like(base)
-    delta[:, 0] = 1 if limit > 0 else -1
+    delta[:, 0] = change
     x = (base + delta).bfloat16()
     fresh = calibrate(x)
     s = r.keep_int4_scales(x, lambda i, j: delta[i:j], fresh) if hasattr(r, "keep_int4_scales") else fresh
-    obs["limits"].append(dict(limit=limit, observed=float(dequant(x, s)[0,0]),
+    rounded = r.round_merged_on_grid(x, lambda i,j: delta[i:j], s.float().repeat_interleave(size,1), r.int_grid(4), "proj")
+    saved = dequant(x if rounded is None else rounded, s)
+    obs["limits"].append(dict(limit=limit, change=change, observed=float(saved[0,0]),
+        error=float((saved[:,0]-x[:,0]).abs().max()),
         matched=bool((s[:,0] == fresh[:,0]).all()), neighbors=bool((s[:,1:] == 1).all())))
 args.out.write_text(json.dumps(obs), encoding="utf-8")
