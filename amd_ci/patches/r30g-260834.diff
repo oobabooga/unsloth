@@ -1,0 +1,819 @@
+diff --git a/studio/backend/core/inference/diffusion_lora.py b/studio/backend/core/inference/diffusion_lora.py
+index b02b9e817e..4085cc9886 100644
+--- a/studio/backend/core/inference/diffusion_lora.py
++++ b/studio/backend/core/inference/diffusion_lora.py
+@@ -171,6 +171,20 @@ _DISTILL: tuple[LoraCatalogEntry, ...] = (
+         "qwen-image-edit",
+         8,
+     ),
++    _distill_lora(
++        "lightx2v/Minimax-h3-Turbo",
++        "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",
++        "MiniMax-H3 Turbo 4-step (text or start picture)",
++        "minimax-h3",
++        4,
++    ),
++    _distill_lora(
++        "lightx2v/Minimax-h3-Turbo",
++        "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors",
++        "MiniMax-H3 Turbo 8-step (text or start picture)",
++        "minimax-h3",
++        8,
++    ),
+ )
+ 
+ 
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 3aa7d4b5cd..e68de35159 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -957,9 +957,26 @@ def _generation_defaults(state: Any) -> tuple[int, float]:
+         family = fam.name,
+     )
+     default_steps = _h3_pdd_default_steps(fam, pipe, default_steps)
++    turbo = _h3_turbo_recipe(fam, pipe)
++    if turbo is not None:
++        default_steps = turbo.steps
+     return video_lora.recommended_params(pipe) or (default_steps, default_guidance)
+ 
+ 
++def _h3_turbo_recipe(fam: Any, pipe: Any) -> Any:
++    if getattr(fam, "name", None) != "minimax-h3":
++        return None
++    from .video_minimax_h3_turbo import h3_turbo_recipe
++    return h3_turbo_recipe(pipe)
++
++
++def _default_flow_shift(fam: Any, pipe: Any) -> Optional[float]:
++    turbo = _h3_turbo_recipe(fam, pipe)
++    if turbo is not None and turbo.flow_shift is not None:
++        return turbo.flow_shift
++    return fam.default_flow_shift
++
++
+ def _resolved_steps_guidance(state: Any, steps: Any, guidance: Any) -> tuple[int, float]:
+     default_steps, default_guidance = _generation_defaults(state)
+     fam = state.family
+@@ -18874,7 +18891,11 @@ class VideoBackend:
+                 **image_kwargs,
+             )
+             shift, audio_shift = self._resolve_flow_shifts(
+-                state.family, _h3_shift_check_engine(state), flow_shift, audio_flow_shift
++                state.family,
++                _h3_shift_check_engine(state),
++                flow_shift,
++                audio_flow_shift,
++                pipe = state.pipe,
+             )
+             if references:
+                 references = _h3_reference_prefix(state, references, run_num_frames)
+@@ -20091,7 +20112,11 @@ class VideoBackend:
+                     if continuation is not None:
+                         conditioning = VIDEO_CONTINUATION_CONDITIONING
+                     shift, audio_shift = self._resolve_flow_shifts(
+-                        fam, _h3_shift_check_engine(state), flow_shift, audio_flow_shift
++                        fam,
++                        _h3_shift_check_engine(state),
++                        flow_shift,
++                        audio_flow_shift,
++                        pipe = state.pipe,
+                     )
+                 else:
+                     first_pil = _resolved_inputs.first_frame
+@@ -21769,9 +21794,10 @@ class VideoBackend:
+         engine: Optional[str],
+         flow_shift: Optional[float],
+         audio_flow_shift: Optional[float],
++        pipe: Any = None,
+     ) -> tuple[Optional[float], Optional[float]]:
+         validate_video_flow_controls(fam, flow_shift, audio_flow_shift, engine = engine)
+-        shift = flow_shift if flow_shift is not None else fam.default_flow_shift
++        shift = flow_shift if flow_shift is not None else _default_flow_shift(fam, pipe)
+         audio_shift = (
+             audio_flow_shift if audio_flow_shift is not None else fam.default_audio_flow_shift
+         )
+@@ -22869,7 +22895,7 @@ class VideoBackend:
+                 "canvas_from_presets": video_family_uses_i2v_pipeline(fam),
+                 "keyframe_keeps_canvas": bool(getattr(fam, "keyframes_keep_canvas", False)),
+                 "default_resolution": _ui_default_resolution(fam),
+-                "flow_shift": fam.default_flow_shift,
++                "flow_shift": _default_flow_shift(fam, getattr(state, "pipe", None)),
+                 "audio_flow_shift": fam.default_audio_flow_shift,
+                 "supports_audio_flow_shift": fam.default_audio_flow_shift is not None
+                 and _h3_shift_check_engine(state) != "sd_cpp",
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 8c0c7768f2..9713b0c600 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -837,6 +837,33 @@ def _studio_sidecar_alpha(path: str) -> Optional[tuple[int, float]]:
+     return (rank, alpha) if rank > 0 and alpha > 0 else None
+ 
+ 
++# Header keys of files whose factors already hold alpha / rank.
++_BAKED_ALPHA_KEYS = ("baked_scale", "alpha_tensors", "alpha_normalized")
++# Layouts whose own loaders read alpha beside each layer only, so a file without one runs at alpha = rank there.
++_H3_FOREIGN_KEYS = ("diffusion_model.", "lora_unet_")
++# LightX2V's first Turbo LoRA states no alpha at all: (rank, alpha) of its recipe. A plain pick of the repo loads it.
++_H3_UNSTATED_ALPHA = {"minimax_h3_fl2v_turbo_4step_v0.1.safetensors": (128, 8.0)}
++
++
++def _h3_header_alpha(path: str) -> Optional[tuple[Optional[int], float]]:
++    """(rank or None, alpha) from the file's own header, the only place LightX2V's Turbo LoRAs state it."""
++    try:
++        from safetensors import safe_open
++
++        with safe_open(str(path), framework = "pt", device = "cpu") as f:
++            header = f.metadata() or {}
++        if any(key in header for key in _BAKED_ALPHA_KEYS):
++            return None
++        if "alpha" not in header:
++            return _H3_UNSTATED_ALPHA.get(Path(str(path)).name)
++        alpha = float(header["alpha"])
++        rank = header.get("rank") or header.get("lora_rank")
++        rank = None if rank is None else int(rank)
++    except Exception:  # noqa: BLE001 - no alpha in the header, or not a number
++        return None
++    return (rank, alpha) if math.isfinite(alpha) and alpha > 0 else None
++
++
+ def _pattern_value(patterns: Any, module: str, default: Any) -> Any:
+     import re
+     for key, value in (patterns or {}).items():
+@@ -863,6 +890,13 @@ def read_deltas(
+         state = load_file(str(path))
+         meta = _file_metadata(str(path))
+         sidecar = None if meta else _studio_sidecar_alpha(str(path))
++        header = None
++        if (
++            family == _H3_FAMILY
++            and not meta
++            and not any(k.startswith(_H3_FOREIGN_KEYS) for k in state)
++        ):
++            header = _h3_header_alpha(str(path))
+         parts: dict = {}
+         for key, tensor in state.items():
+             name = key
+@@ -899,6 +933,8 @@ def read_deltas(
+                 alpha = float(slots["alpha"].float().reshape(-1)[0]) or float(rank)
+             elif sidecar is not None and sidecar[0] == r:
+                 alpha = sidecar[1]
++            elif header is not None and header[0] in (None, r):
++                alpha = header[1]
+             else:
+                 alpha = float(
+                     _pattern_value(meta.get("alpha_pattern"), module, meta.get("lora_alpha", rank))
+diff --git a/studio/backend/core/inference/video_minimax_h3_sampling.py b/studio/backend/core/inference/video_minimax_h3_sampling.py
+index 740be366d5..505c406fe0 100644
+--- a/studio/backend/core/inference/video_minimax_h3_sampling.py
++++ b/studio/backend/core/inference/video_minimax_h3_sampling.py
+@@ -25,12 +25,14 @@ H3_VISION_MIN_FRAMES = 5
+ H3_SIGMA_TABLE_SIZE = 1000
+ 
+ 
+-def h3_sampler(pdd: bool) -> str:
+-    """The sampler for a render: Euler for PDD (turbo) banks, which are distilled for it, else res_multistep."""
++def h3_sampler(pdd: bool, turbo: bool = False) -> str:
++    """Euler for PDD banks and few-step LoRAs, which are distilled for it, else res_multistep."""
+     if pdd:
+         return H3_SAMPLER_EULER
+     raw = (os.environ.get(H3_SAMPLER_ENV) or "").strip().lower()
+-    return H3_SAMPLER_EULER if raw == H3_SAMPLER_EULER else H3_SAMPLER_RES_MULTISTEP
++    if raw in (H3_SAMPLER_EULER, H3_SAMPLER_RES_MULTISTEP):
++        return raw
++    return H3_SAMPLER_EULER if turbo else H3_SAMPLER_RES_MULTISTEP
+ 
+ 
+ def h3_vision_per_block() -> bool:
+@@ -650,7 +652,9 @@ def install_h3_reference_recipe(pipe: Any, *, pdd: bool = False) -> dict:
+         ),
+     }
+     report: dict = dict(_swap_blocks(pipe, swaps))
+-    sampler = h3_sampler(pdd)
++    from .video_minimax_h3_turbo import h3_turbo_recipe
++
++    sampler = h3_sampler(pdd, turbo = h3_turbo_recipe(pipe) is not None)
+     report["sampler"] = sampler if install_h3_schedulers(pipe, sampler) else None
+     report["output_truncated"] = install_h3_output_truncation(pipe)
+     from .video_minimax_h3_adaln import install_h3_reference_temb
+diff --git a/studio/backend/core/inference/video_minimax_h3_turbo.py b/studio/backend/core/inference/video_minimax_h3_turbo.py
+new file mode 100644
+index 0000000000..026b9e05bf
+--- /dev/null
++++ b/studio/backend/core/inference/video_minimax_h3_turbo.py
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Steps and video flow shift that a few-step MiniMax-H3 LoRA was distilled for. Only its file name states them."""
++
++from __future__ import annotations
++
++import os
++import re
++from pathlib import Path
++from typing import Any, NamedTuple, Optional
++
++H3_TURBO_RECIPE_ENV = "UNSLOTH_H3_TURBO_RECIPE"
++
++# "_4step_", "-3Step-", "4-step". "step600" is a training step.
++_STEPS = re.compile(r"(?<![a-z0-9])(1[0-2]|[2-9])-?steps?(?![a-z0-9])", re.IGNORECASE)
++# Made for 4 to 8 steps, best at 6 to 8, and named without them.
++_V4_TURBO = re.compile(r"minimax_h3_(?:turbo|larryvrh)_v4_", re.IGNORECASE)
++_V4_TURBO_STEPS = 8
++# LightX2V's 768p files (the 8-step v1.2 went back to 12) and the FL2VA ones of Pika's Flex Turbo.
++_SHIFT_6 = re.compile(
++    r"(?:fl2v|ref2v)_turbo_(?!8step_(?:alpha\d+_)?v1\.2_)\d+step_.*768p"
++    r"|pika_h3_flex_turbo_\d+step_(?:hd_)?fl2va",
++    re.IGNORECASE,
++)
++
++
++class H3TurboRecipe(NamedTuple):
++    steps: int
++    # None: the family's default.
++    flow_shift: Optional[float]
++
++
++def h3_turbo_recipe_enabled() -> bool:
++    return (os.environ.get(H3_TURBO_RECIPE_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
++def recipe_of_name(name: str) -> Optional[H3TurboRecipe]:
++    stated = _STEPS.search(name)
++    if stated is None and not _V4_TURBO.search(name):
++        return None
++    steps = int(stated.group(1)) if stated else _V4_TURBO_STEPS
++    return H3TurboRecipe(steps, 6.0 if _SHIFT_6.search(name) else None)
++
++
++def h3_turbo_recipe(pipe: Any) -> Optional[H3TurboRecipe]:
++    """The recipe of the first few-step LoRA in effect on this pipeline (strength above 0); None without one."""
++    from . import video_lora
++
++    applied = getattr(pipe, video_lora.LORAS_ATTR, ()) if pipe is not None else ()
++    if not applied or not h3_turbo_recipe_enabled():
++        return None
++    from .video_minimax_h3_pdd import pipe_h3_pdd_heads
++
++    # A PDD denoiser has a schedule of its own.
++    if pipe_h3_pdd_heads(pipe):
++        return None
++    ids = [str(i) for (i, _w) in getattr(pipe, video_lora.BAKED_SPECS_ATTR, ()) or ()]
++    files = [Path(str(path)).name for (_name, path, weight) in applied if weight]
++    return next((r for r in map(recipe_of_name, [*files, *ids]) if r is not None), None)
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 9591b4cf78..4d606345b5 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -3281,7 +3281,7 @@ def _page_queue_display(request: VideoGenerateRequest) -> _PageQueueDisplay:
+         batch_guidance = _queued_guidance(fam, defaults, request.guidance),
+         batch_fps = key_fps,
+         batch_shifts = _queued_batch_shifts(
+-            fam, request.guidance_2, request.flow_shift, request.audio_flow_shift
++            fam, request.guidance_2, request.flow_shift, request.audio_flow_shift, defaults
+         ),
+     )
+ 
+@@ -3294,9 +3294,13 @@ def _queued_frames_fps(fam: Any, frames: Any, fps: Any) -> tuple:
+ 
+ 
+ def _queued_batch_shifts(
+-    fam: Any, guidance_2: Any, flow_shift: Any, audio_flow_shift: Any
++    fam: Any,
++    guidance_2: Any,
++    flow_shift: Any,
++    audio_flow_shift: Any,
++    defaults: Optional[dict] = None,
+ ) -> Optional[tuple]:
+-    """A blank shift must key the same as its family default."""
++    """A blank shift must key the same as the default of the loaded model."""
+     from core.inference import video_batch
+ 
+     if fam is None:
+@@ -3305,9 +3309,12 @@ def _queued_batch_shifts(
+     def _f(value: Any) -> Optional[float]:
+         return None if value is None else float(value)
+ 
++    default_shift = (defaults or {}).get("flow_shift")
++    if default_shift is None:
++        default_shift = getattr(fam, "default_flow_shift", None)
+     return (
+         _f(video_batch.batch_guidance_2(fam, guidance_2)),
+-        _f(flow_shift if flow_shift is not None else getattr(fam, "default_flow_shift", None)),
++        _f(flow_shift if flow_shift is not None else default_shift),
+         _f(
+             audio_flow_shift
+             if audio_flow_shift is not None
+@@ -3540,7 +3547,7 @@ def _queued_job_display(
+         _queued_guidance(fam, defaults, body.guidance),
+         key_fps,
+         target,
+-        _queued_batch_shifts(fam, None, None, None),
++        _queued_batch_shifts(fam, None, None, None, defaults),
+     )
+     return model, size, seconds, clip
+ 
+diff --git a/studio/backend/tests/test_video_h3_turbo_recipe.py b/studio/backend/tests/test_video_h3_turbo_recipe.py
+new file mode 100644
+index 0000000000..46d6df424f
+--- /dev/null
++++ b/studio/backend/tests/test_video_h3_turbo_recipe.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A few-step MiniMax-H3 LoRA brings its steps, video flow shift and Euler; without it the model's own come back."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++pytest.importorskip("torch")
++
++from core.inference import video as vid  # noqa: E402
++from core.inference import video_lora  # noqa: E402
++from core.inference import video_minimax_h3_sampling as VS  # noqa: E402
++from core.inference import video_minimax_h3_turbo as turbo  # noqa: E402
++from core.inference.video_families import detect_video_family  # noqa: E402
++
++H3 = detect_video_family("", override = "minimax-h3")
++FOUR = "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"
++SPEC = f"lightx2v/Minimax-h3-Turbo:{FOUR}"
++
++
++@pytest.fixture(autouse = True)
++def _defaults(monkeypatch):
++    monkeypatch.delenv(turbo.H3_TURBO_RECIPE_ENV, raising = False)
++    monkeypatch.delenv(VS.H3_SAMPLER_ENV, raising = False)
++
++
++def _pipe(*loras):
++    """``(spec id, file name, strength)`` each, as a load or a strength change marks them."""
++    pipe = types.SimpleNamespace()
++    active = [(i, f, w) for i, f, w in loras if w]
++    video_lora.mark_baked(
++        pipe,
++        tuple((f"lora_{n}", f"/cache/{f}", w) for n, (_i, f, w) in enumerate(active)),
++        [(i, w) for i, _f, w in loras],
++    )
++    return pipe
++
++
++def _defaults_of(pipe):
++    state = types.SimpleNamespace(
++        family = H3,
++        pipe = pipe,
++        variant_id = None,
++        gguf_filename = None,
++        display_repo_id = None,
++        repo_id = "MiniMaxAI/MiniMax-H3",
++        base_repo = "MiniMaxAI/MiniMax-H3",
++    )
++    shift = vid.VideoBackend._resolve_flow_shifts(H3, "diffusers", None, None, pipe = pipe)
++    return vid._generation_defaults(state)[0], *shift
++
++
++@pytest.mark.parametrize(
++    "name, steps, shift",
++    [
++        ("minimax_h3_fl2v_turbo_4step_v0.1", 4, None),
++        ("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16", 4, 6.0),
++        ("minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16", 4, 6.0),
++        ("minimax_h3_fl2v_turbo_8step_v1.0_bf16", 8, None),
++        ("minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16", 8, 6.0),
++        ("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16", 8, None),
++        ("minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16", 4, 6.0),
++        ("minimax_h3_ref2v_turbo_4step_v0.1_bf16", 4, None),
++        ("minimax_h3_lightx2v_fl2v_turbo_4step_alpha8_v1.2_768p_bf16", 4, 6.0),
++        ("minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32", 8, None),
++        ("pika_h3_flex_turbo_4step_fl2va_lite_r32", 4, 6.0),
++        ("pika_h3_flex_turbo_8step_hd_ref2va", 8, None),
++        ("minimax_h3_turbo_v4_step600_ema", 8, None),
++        ("minimax_h3_turbo_4step_ema_ckpt850", 4, None),
++        ("TaoMate-H3-FL2VA-3Step-ComfyUI-BF16", 3, None),
++    ],
++)
++def test_the_recipe_a_file_name_states(name, steps, shift):
++    assert turbo.recipe_of_name(name + ".safetensors") == (steps, shift)
++
++
++@pytest.mark.parametrize(
++    "name",
++    [
++        "h3-realism-people-t2v-i2v-r2v",
++        "my_style_step600",
++        "my_style_1000steps",
++        "my_style_20step",
++        "my_style_step_4",
++        "dance_3_steps",
++        "minimax_h3_character_swap_v1.0",
++        "pytorch_lora_weights",
++    ],
++)
++def test_other_loras_state_none(name):
++    assert turbo.recipe_of_name(name + ".safetensors") is None
++
++
++def test_the_lora_sets_steps_shift_and_sampler_and_takes_them_back():
++    assert _defaults_of(_pipe()) == (20, 12.0, 3.0)
++    assert _defaults_of(_pipe((SPEC, FOUR, 1.0))) == (4, 6.0, 3.0)
++    # Switched off in the loaded model, and beside a LoRA without a recipe.
++    assert _defaults_of(_pipe((SPEC, FOUR, 0.0))) == (20, 12.0, 3.0)
++    assert _defaults_of(_pipe(("a/style", "style.safetensors", 1.0), (SPEC, FOUR, 0.8)))[0] == 4
++    assert _defaults_of(_pipe(("a/style", "style.safetensors", 1.0))) == (20, 12.0, 3.0)
++    # A file without steps in its name, from a repo that states them.
++    assert _defaults_of(_pipe(("x/minimax-h3-4step-lora", "lora.safetensors", 1.0)))[0] == 4
++
++
++def test_what_the_request_says_wins():
++    pipe = _pipe((SPEC, FOUR, 1.0))
++    assert vid.VideoBackend._resolve_flow_shifts(H3, "diffusers", 9.0, None, pipe = pipe)[0] == 9.0
++    state = types.SimpleNamespace(
++        family = H3,
++        pipe = pipe,
++        variant_id = None,
++        gguf_filename = None,
++        display_repo_id = None,
++        repo_id = "MiniMaxAI/MiniMax-H3",
++        base_repo = None,
++    )
++    assert vid._resolved_steps_guidance(state, 6, None)[0] == 6
++
++
++def test_the_switch_and_the_sampler_setting(monkeypatch):
++    assert VS.h3_sampler(False, turbo = True) == VS.H3_SAMPLER_EULER
++    assert VS.h3_sampler(False) == VS.H3_SAMPLER_RES_MULTISTEP
++    monkeypatch.setenv(VS.H3_SAMPLER_ENV, "res_multistep")
++    assert VS.h3_sampler(False, turbo = True) == VS.H3_SAMPLER_RES_MULTISTEP
++    assert VS.h3_sampler(True, turbo = True) == VS.H3_SAMPLER_EULER
++    monkeypatch.setenv(turbo.H3_TURBO_RECIPE_ENV, "0")
++    assert _defaults_of(_pipe(("x", "minimax_h3_fl2v_turbo_4step_v1.0_768p.safetensors", 1.0))) == (
++        20,
++        12.0,
++        3.0,
++    )
++
++
++@pytest.mark.parametrize("weight, sampler", [(1.0, "euler"), (0.0, "res_multistep")])
++def test_a_render_with_the_lora_runs_euler(weight, sampler):
++    schedulers = pytest.importorskip("diffusers.schedulers.scheduling_minimax_h3")
++    pipe = _pipe((SPEC, FOUR, weight))
++    pipe._blocks = None
++    pipe.scheduler = schedulers.MiniMaxH3Scheduler()
++    pipe.audio_scheduler = schedulers.MiniMaxH3Scheduler()
++    assert VS.install_h3_reference_recipe(pipe)["sampler"] == sampler
++
++
++def test_a_pdd_denoiser_keeps_its_own_schedule(monkeypatch):
++    from core.inference import video_minimax_h3_pdd as pdd
++    monkeypatch.setattr(pdd, "pipe_h3_pdd_heads", lambda _pipe: 8)
++    assert turbo.h3_turbo_recipe(_pipe((SPEC, FOUR, 1.0))) is None
++
++
++def test_the_catalog_offers_both_and_their_files_carry_the_same_recipe():
++    from core.inference import diffusion_lora
++
++    offered = [e for e in diffusion_lora._CURATED if "minimax-h3" in e.families]
++    assert [e.recommended_steps for e in offered] == [4, 8]
++    for entry in offered:
++        assert turbo.recipe_of_name(entry.weight_name) == (entry.recommended_steps, 6.0)
++        assert not entry.recommended_scheduler  # else its strength could not change in place
++
++
++def test_a_queued_clip_keys_on_the_shift_it_will_run_with():
++    from routes import video as routes
++
++    assert routes._queued_batch_shifts(H3, None, None, None, {"flow_shift": 6.0})[1:] == (6.0, 3.0)
++    assert routes._queued_batch_shifts(H3, None, None, None)[1:] == (12.0, 3.0)
++    assert routes._queued_batch_shifts(H3, None, 9.0, None, {"flow_shift": 6.0})[1] == 9.0
+diff --git a/studio/backend/tests/test_video_lora_h3_header_alpha.py b/studio/backend/tests/test_video_lora_h3_header_alpha.py
+new file mode 100644
+index 0000000000..1a06ce7e1b
+--- /dev/null
++++ b/studio/backend/tests/test_video_lora_h3_header_alpha.py
+@@ -0,0 +1,183 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LightX2V's MiniMax-H3 Turbo LoRAs state their alpha in the file's header only (rank 128, alpha 8)."""
++
++from __future__ import annotations
++
++import json
++import threading
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("peft")
++from safetensors.torch import save_file  # noqa: E402
++
++from core.inference import video as vid  # noqa: E402
++from core.inference import video_lora  # noqa: E402
++
++H3 = "minimax-h3"
++D, RANK = 32, 16
++LAYER = "transformer_blocks.0.attn.to_out.0"
++REQUEST = ("repo", None)
++# As in minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors.
++TURBO = {
++    "alpha": "1",
++    "format": "pt",
++    "key_format": "minimax-h3-diffusers",
++    "floating_dtype": "bfloat16",
++}
++
++
++def _net():
++    torch.manual_seed(0)
++    net = torch.nn.Module()
++    net.transformer_blocks = torch.nn.ModuleList([torch.nn.Module()])
++    attn = net.transformer_blocks[0].attn = torch.nn.Module()
++    attn.to_out = torch.nn.ModuleList([torch.nn.Linear(D, D, bias = False), torch.nn.Dropout(0.0)])
++    return net
++
++
++def _file(
++    path,
++    header,
++    layer = LAYER,
++    suffix = ".lora_{}.default.weight",
++    alpha = None,
++):
++    torch.manual_seed(1)
++    st = {
++        layer + suffix.format("A"): torch.randn(RANK, D),
++        layer + suffix.format("B"): torch.randn(D, RANK),
++    }
++    if alpha is not None:
++        st[layer + ".alpha"] = torch.tensor(float(alpha))
++    save_file(st, str(path), metadata = header)
++    return str(path)
++
++
++def _scale(path, family = H3):
++    ((_a, _b, scale),) = video_lora.read_deltas([(path, 1.0)], family = family)[LAYER]
++    return scale
++
++
++def _moved(
++    net,
++    path,
++    weight = 1.0,
++):
++    x = torch.randn(3, D, generator = torch.Generator().manual_seed(2))
++    before = net.transformer_blocks[0].attn.to_out[0](x)
++    video_lora.attach_side_branch_(net, [(path, weight)], family = H3)
++    return net.transformer_blocks[0].attn.to_out[0](x) - before
++
++
++def test_both_files_of_one_lora_change_the_model_alike(tmp_path):
++    turbo = _file(tmp_path / "turbo.safetensors", TURBO)
++    comfy = _file(
++        tmp_path / "comfy.safetensors",
++        {"format": "pt"},
++        "diffusion_model.blocks.0.attn.out_proj",
++        ".lora_{}.weight",
++        alpha = 1,
++    )
++    assert _scale(turbo) == 1 / RANK
++    assert torch.allclose(_moved(_net(), turbo), _moved(_net(), comfy), atol = 1e-5)
++
++
++@pytest.mark.parametrize(
++    "header, scale",
++    [
++        (None, 1.0),
++        ({"format": "pt"}, 1.0),
++        ({"alpha": str(RANK)}, 1.0),
++        ({"alpha": "1", "rank": str(RANK)}, 1 / RANK),
++        # A resized file: its header still names the rank and alpha of its source.
++        ({"alpha": "256", "rank": "256"}, 1.0),
++        ({"alpha": "256", "lora_rank": "256"}, 1.0),
++        ({"alpha": "1", "baked_scale": "0.0625"}, 1.0),
++        ({"alpha": "1", "alpha_tensors": "removed (scale baked)"}, 1.0),
++        ({"alpha": "1", "alpha_normalized": "true"}, 1.0),
++        ({"alpha": "0"}, 1.0),
++        ({"alpha": "nan"}, 1.0),
++        ({"alpha": "Dynamic"}, 1.0),
++        ({"training_alpha": "1", "ss_network_alpha": "1"}, 1.0),
++    ],
++)
++def test_only_a_plain_header_alpha_counts(tmp_path, header, scale):
++    assert _scale(_file(tmp_path / "x.safetensors", header)) == scale
++
++
++@pytest.mark.parametrize(
++    "layer",
++    [
++        "diffusion_model.blocks.0.attn.out_proj",
++        "lora_unet_blocks_0_attn_out_proj",
++    ],
++)
++def test_layouts_of_other_loaders_keep_alpha_beside_the_layer(tmp_path, layer):
++    # Their loaders ignore the header, so such a file already runs at alpha = rank elsewhere.
++    path = _file(tmp_path / "x.safetensors", TURBO, layer, ".lora_{}.weight")
++    assert _scale(path) == 1.0
++
++
++def test_what_stands_closer_to_the_weights_comes_first(tmp_path):
++    assert _scale(_file(tmp_path / "a.safetensors", TURBO, alpha = 4)) == 4 / RANK
++    peft = {**TURBO, "lora_adapter_metadata": json.dumps({"r": RANK, "lora_alpha": 8})}
++    assert _scale(_file(tmp_path / "b.safetensors", peft)) == 8 / RANK
++    path = _file(tmp_path / "c.safetensors", TURBO)
++    (tmp_path / "c.json").write_text(json.dumps({"lora_rank": RANK, "lora_alpha": 2}))
++    assert _scale(path) == 2 / RANK
++
++
++def test_the_first_turbo_file_states_no_alpha(tmp_path, monkeypatch):
++    name = "minimax_h3_fl2v_turbo_4step_v0.1.safetensors"
++    assert video_lora._H3_UNSTATED_ALPHA == {name: (128, 8.0)}
++    path = _file(tmp_path / name, {"format": "pt"})
++    # Another rank is another file under the same name.
++    assert _scale(path) == 1.0
++    monkeypatch.setitem(video_lora._H3_UNSTATED_ALPHA, name, (RANK, 1.0))
++    assert _scale(path) == 1 / RANK
++    assert _scale(_file(tmp_path / name, {"alpha": "2"})) == 2 / RANK
++    assert _scale(_file(tmp_path / "other.safetensors", {"format": "pt"})) == 1.0
++
++
++def test_other_models_read_no_header_alpha(tmp_path):
++    assert _scale(_file(tmp_path / "x.safetensors", TURBO), family = "ltx-2") == 1.0
++
++
++def test_a_new_strength_in_the_loaded_model_uses_it_too(tmp_path, monkeypatch):
++    path = _file(tmp_path / "turbo.safetensors", TURBO)
++    net = _net()
++    video_lora.attach_side_branch_(net, [(path, 1.0)], family = H3)
++    pipe = types.SimpleNamespace(transformer = net)
++    video_lora.mark_baked(pipe, (("turbo", path, 1.0),), [("id", 1.0)])
++    source = video_lora.side_branch_source(REQUEST, [("id", 1.0)], [path])
++    setattr(pipe, video_lora.SIDE_BRANCH_SOURCE_ATTR, source)
++    monkeypatch.setattr(
++        video_lora,
++        "resolve",
++        lambda specs, **_k: tuple(("turbo", path, w, None) for _i, w in specs),
++    )
++    backend = vid.VideoBackend()
++    backend._state = types.SimpleNamespace(
++        pipe = pipe, h3_task = None, family = types.SimpleNamespace(name = H3)
++    )
++    fam = types.SimpleNamespace(name = H3, label = "MiniMax-H3", modular_workflow = True)
++    asked = {"loras": [("id", 0.5)], "_lora_request": REQUEST}
++    assert backend._change_lora_strength(fam, asked, None, threading.Event())
++    fresh = _net()
++    video_lora.attach_side_branch_(fresh, [(path, 0.5)], family = H3)
++    got, want = (
++        n.transformer_blocks[0].attn.to_out[0].lora_B[video_lora.SIDE_BRANCH_ADAPTER].weight
++        for n in (net, fresh)
++    )
++    assert torch.equal(got, want)
++    assert torch.allclose(want, _b(path) * 0.5 / RANK)
++
++
++def _b(path):
++    from safetensors.torch import load_file
++    return load_file(path)[LAYER + ".lora_B.default.weight"]
+diff --git a/studio/frontend/src/features/generation-presets/index.ts b/studio/frontend/src/features/generation-presets/index.ts
+index ed1ab14597..a091540baa 100644
+--- a/studio/frontend/src/features/generation-presets/index.ts
++++ b/studio/frontend/src/features/generation-presets/index.ts
+@@ -7,6 +7,7 @@ export {
+   DEFAULT_PRESET_NAME,
+   closestDurationIndex,
+   closestResolutionIndex,
++  reloadedValue,
+   shouldApplyModelDefaults,
+ } from "./preset-policy";
+ export type {
+diff --git a/studio/frontend/src/features/generation-presets/preset-policy.ts b/studio/frontend/src/features/generation-presets/preset-policy.ts
+index bbc7289ee8..4c9fcc987d 100644
+--- a/studio/frontend/src/features/generation-presets/preset-policy.ts
++++ b/studio/frontend/src/features/generation-presets/preset-policy.ts
+@@ -69,6 +69,11 @@ export function shouldApplyModelDefaults(
+   return !supersededByUser && (alreadySeeded || !storedRecipe);
+ }
+ 
++/** The same model again, for example with a few-step LoRA: only a value still at the former default follows. */
++export function reloadedValue<Value>(current: Value, formerDefault: Value, nextDefault: Value): Value {
++  return current === formerDefault ? nextDefault : current;
++}
++
+ /** Without restore, a Default-only store is a fresh page. */
+ export function hydratedParams<Params>(
+   currentParams: Params,
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 1ab99b86cd..80b4389c95 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -236,6 +236,7 @@ import {
+   MediaGenerationPresetControl,
+   type VideoGenerationPresetParams,
+   closestDurationIndex,
++  reloadedValue,
+   shouldApplyModelDefaults,
+   useMediaGenerationPresets,
+ } from "@/features/generation-presets";
+@@ -2121,6 +2122,14 @@ function VideoGenerator({
+     ? `${status.repo_id ?? ""}|${defaultSteps ?? ""}|${defaultGuidance ?? ""}|${defaultFlowShift ?? ""}|${defaultAudioFlowShift ?? ""}`
+     : null;
+   const prevLoadedModelRef = useRef<string | null>(null);
++  const formerDefaults = useRef<{
++    model: string;
++    steps: number;
++    guidance: number;
++    flowShift: number | null;
++    audioFlowShift: number | null;
++  } | null>(null);
++  const loadedModelId = [status?.repo_id, status?.gguf_variant, status?.h3_task].join("|");
+   useEffect(() => {
+     const modelChanged = loadedModelKey !== prevLoadedModelRef.current;
+     prevLoadedModelRef.current = loadedModelKey;
+@@ -2131,6 +2140,15 @@ function VideoGenerator({
+         videoPresets.storedRecipe,
+         pickRecipeSuperseded.current?.() ?? false,
+       );
++      const former = formerDefaults.current;
++      const reloaded = pickRecipeSuperseded.current == null && former?.model === loadedModelId;
++      formerDefaults.current = {
++        model: loadedModelId,
++        steps: defaultSteps,
++        guidance: defaultGuidance,
++        flowShift: defaultFlowShift,
++        audioFlowShift: defaultAudioFlowShift,
++      };
+       // Must run after the family effect on the same status.
+       pickRecipeSuperseded.current = null;
+       modelSeeded.current = true;
+@@ -2142,6 +2160,13 @@ function VideoGenerator({
+         if (restored.recipe.audio_flow_shift == null) setAudioFlowShift(defaultAudioFlowShift);
+       } else if (restored?.step === "passed") restoredClip.current = null;
+       if (!applyDefaults) return;
++      if (reloaded && former) {
++        setSteps((cur) => reloadedValue(cur, former.steps, defaultSteps));
++        setGuidance((cur) => reloadedValue(cur, former.guidance, defaultGuidance));
++        setFlowShift((cur) => reloadedValue(cur, former.flowShift, defaultFlowShift));
++        setAudioFlowShift((cur) => reloadedValue(cur, former.audioFlowShift, defaultAudioFlowShift));
++        return;
++      }
+       setSteps(defaultSteps);
+       setGuidance(defaultGuidance);
+       setFlowShift(defaultFlowShift);
+@@ -2153,6 +2178,7 @@ function VideoGenerator({
+     defaultGuidance,
+     defaultSteps,
+     fpsOptions,
++    loadedModelId,
+     loadedModelKey,
+     setPickedFps,
+     status,
+diff --git a/studio/frontend/tests/video-model-defaults.test.ts b/studio/frontend/tests/video-model-defaults.test.ts
+index 9f594c64cd..fc1238666c 100644
+--- a/studio/frontend/tests/video-model-defaults.test.ts
++++ b/studio/frontend/tests/video-model-defaults.test.ts
+@@ -4,6 +4,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
++import { reloadedValue } from "../src/features/generation-presets/preset-policy.ts";
+ import { modelPathIdentity } from "../src/lib/model-path-identity.ts";
+ import { readText } from "./helpers/kit.ts";
+ 
+@@ -167,3 +168,29 @@ test("a folder above a local video model does not pick its recipe", () => {
+   assert.deepEqual(defaultsFor("/data/distilled/LTX-2"), { steps: 40, guidance: 4 });
+   assert.deepEqual(defaultsFor("D:\\ltx videos\\HunyuanVideo-1.5"), { steps: 20, guidance: 6 });
+ });
++
++test("the same model with a few-step LoRA moves only a value still at the former default", () => {
++  // 20 -> 4 with the LoRA, back to 20 without it.
++  assert.equal(reloadedValue(20, 20, 4), 4);
++  assert.equal(reloadedValue(4, 4, 20), 20);
++  // Typed by the user.
++  assert.equal(reloadedValue(6, 20, 4), 6);
++  assert.equal(reloadedValue(6, 4, 20), 6);
++  assert.equal(reloadedValue<number | null>(12, 12, 6), 6);
++  assert.equal(reloadedValue<number | null>(null, null, null), null);
++
++  const seed = sliceFrom("const prevLoadedModelRef", "const canPickAudioFlowShift");
++  // A model chosen in the picker still brings its own defaults.
++  const reloaded = seed.indexOf(
++    "const reloaded = pickRecipeSuperseded.current == null && former?.model === loadedModelId;",
++  );
++  assert.ok(reloaded >= 0 && reloaded < seed.indexOf("pickRecipeSuperseded.current = null;"));
++  for (const [setter, former, next] of [
++    ["setSteps", "steps", "defaultSteps"],
++    ["setGuidance", "guidance", "defaultGuidance"],
++    ["setFlowShift", "flowShift", "defaultFlowShift"],
++    ["setAudioFlowShift", "audioFlowShift", "defaultAudioFlowShift"],
++  ]) {
++    assert.ok(seed.includes(`${setter}((cur) => reloadedValue(cur, former.${former}, ${next}));`), setter);
++  }
++});
