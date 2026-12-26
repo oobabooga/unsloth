@@ -14,13 +14,12 @@ import atexit
 import logging
 import os
 import socket
-import struct
 import subprocess
 import sys
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
@@ -28,8 +27,11 @@ from typing import Iterable
 import httpx
 import numpy as np
 
+from utils import gpu_stop
+from utils.hidden_cuda import hidden_cuda
 from utils.native_path_leases import child_env_without_native_path_secret
 from utils.subprocess_compat import windows_hidden_subprocess_kwargs
+from utils.windows_power import full_speed_without_window
 from utils.process_lifetime import (
     adopt_pid,
     child_popen_kwargs,
@@ -40,6 +42,7 @@ from utils.process_lifetime import (
 
 from . import config
 from utils.paths.path_utils import is_appledouble_metadata
+from utils.rocm_blas_env import strip_torch_blas_env
 from utils.rocm_pal_env import strip_copy_serialize_default
 
 logger = logging.getLogger(__name__)
@@ -53,56 +56,11 @@ _TRANSPORT_ERRORS = (
 )
 
 
-_GGUF_SCALAR_WIDTHS = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-
 # Matches llama.cpp's -ub default; a longer embedding prompt is refused with a 500.
 _UBATCH_SIZE = 512
 _TOKEN_COUNT_CACHE_SIZE = 4096
 _TOKENIZE_BATCH = 256
 _TOKENIZE_BATCH_CHARS = 262144
-
-
-def _skip_gguf_value(f, vtype: int) -> None:
-    if vtype == 8:
-        f.seek(struct.unpack("<Q", f.read(8))[0], 1)
-    elif vtype == 9:
-        elem_type, count = struct.unpack("<IQ", f.read(12))
-        if elem_type in _GGUF_SCALAR_WIDTHS:
-            f.seek(_GGUF_SCALAR_WIDTHS[elem_type] * count, 1)
-        else:
-            for _ in range(count):
-                _skip_gguf_value(f, elem_type)
-    else:
-        f.seek(_GGUF_SCALAR_WIDTHS[vtype], 1)
-
-
-def _gguf_arch_uint(path: str, field: str) -> tuple[str | None, int | None]:
-    try:
-        with open(path, "rb") as f:
-            if f.read(4) != b"GGUF":
-                return None, None
-            f.read(4)
-            _, kv_count = struct.unpack("<QQ", f.read(16))
-            arch = None
-            values: dict[str, int] = {}
-            for _ in range(kv_count):
-                key = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
-                vtype = struct.unpack("<I", f.read(4))[0]
-                if key == "general.architecture" and vtype == 8:
-                    arch = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
-                elif key.endswith(f".{field}") and vtype in (4, 10):
-                    values[key] = int.from_bytes(f.read(_GGUF_SCALAR_WIDTHS[vtype]), "little")
-                else:
-                    _skip_gguf_value(f, vtype)
-                if arch is not None and f"{arch}.{field}" in values:
-                    return arch, values[f"{arch}.{field}"]
-    except (OSError, struct.error, UnicodeDecodeError, KeyError, ValueError):
-        return None, None
-    return arch, None
-
-
-def _gguf_context_length(path: str) -> int | None:
-    return _gguf_arch_uint(path, "context_length")[1] or None
 
 
 _GGUF_POOLING = {1: "mean", 2: "cls", 3: "last"}
@@ -120,23 +78,14 @@ def _embed_host(host: str) -> str:
     return (v4 or ips or [host])[0]
 
 
-@lru_cache(maxsize = 32)
-def _gguf_pooling_at(path: str, mtime_ns: int, size: int) -> str:
-    arch, value = _gguf_arch_uint(path, "pooling_type")
-    if value in _GGUF_POOLING:
-        return _GGUF_POOLING[value]
+def _gguf_pooling(path: str) -> str:
+    from utils.models.gguf_metadata import read_gguf_arch_uint, read_gguf_architecture
+
+    value = read_gguf_arch_uint(path, "pooling_type")
     if value is None:
         # Older Nomic embedders omit pooling metadata: mean-pool that family; unknown archs keep legacy CLS.
-        return _GGUF_POOLING_DEFAULT.get((arch or "").lower(), "cls")
-    return "cls"
-
-
-def _gguf_pooling(path: str) -> str:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return "cls"
-    return _gguf_pooling_at(path, st.st_mtime_ns, st.st_size)
+        return _GGUF_POOLING_DEFAULT.get((read_gguf_architecture(path) or "").lower(), "cls")
+    return _GGUF_POOLING.get(value, "cls")
 
 
 def _resolve_entrypoint(binary: str) -> str:
@@ -187,6 +136,7 @@ class LlamaServerBackend:
         self._served_identity_local = threading.local()
         self._closed = False
         self._process: subprocess.Popen | None = None
+        self._probed: subprocess.Popen | None = None
         self._port: int | None = None
         self._stdout_lines: list[str] = []
         self._stdout_thread: threading.Thread | None = None
@@ -479,15 +429,20 @@ class LlamaServerBackend:
         return None
 
     @staticmethod
+    def cached_model_path(model: str) -> str | None:
+        desired = config.effective_gguf_repo_for_embedding_model(model)
+        path = LlamaServerBackend._resolve_local_gguf(model)
+        path = path or LlamaServerBackend._planned_family_path(model, desired)
+        return path or LlamaServerBackend._resolve_cached_gguf(desired)
+
+    @staticmethod
     def cached_pooling(model: str) -> str | None:
         """Pooling of the cached GGUF, found offline; None until the file is known. Lookup follows
         the loader's local, planned, variant order so identity never reads another family."""
         try:
-            desired = config.effective_gguf_repo_for_embedding_model(model)
-            path = LlamaServerBackend._resolve_local_gguf(model)
-            path = path or LlamaServerBackend._planned_family_path(model, desired)
-            path = path or LlamaServerBackend._resolve_cached_gguf(desired)
+            path = LlamaServerBackend.cached_model_path(model)
             if path is None:
+                desired = config.effective_gguf_repo_for_embedding_model(model)
                 try:
                     from utils.embedding_model_settings import get_stored_download_pending
                     download_pending = get_stored_download_pending(model)
@@ -760,6 +715,7 @@ class LlamaServerBackend:
 
         LlamaCppBackend._sanitize_p2p_env(env)
         strip_copy_serialize_default(env)
+        strip_torch_blas_env(env)
         env["LLAMA_SET_ROWS"] = "1"
         if sys.platform == "darwin":
             # Managed installs put an entrypoint in front; dylibs sit next to the real target (#8566).
@@ -790,7 +746,7 @@ class LlamaServerBackend:
         # Not else: a macOS CPU start still has to blank the devices.
         if not use_gpu:
             # Blank devices so a CUDA build stays on CPU and reserves no VRAM.
-            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["CUDA_VISIBLE_DEVICES"] = hidden_cuda()
             # HIP ignores CUDA_VISIBLE_DEVICES when HIP_VISIBLE_DEVICES is set; leave ROCR mask alone (#7624).
             env["HIP_VISIBLE_DEVICES"] = "-1"
             # A stale LLAMA_ARG_DEVICE/MAIN_GPU naming a hidden device makes llama.cpp exit, not fall back.
@@ -939,6 +895,7 @@ class LlamaServerBackend:
         )
         self._process = proc
         self._on_gpu = use_gpu
+        full_speed_without_window(proc)
         # macOS child_popen_kwargs() is empty: only the crash record reaps a force-quit child.
         adopt_pid(proc.pid)
         # Recheck after recording the pid: the latch may have been set after the gate above.
@@ -1047,12 +1004,14 @@ class LlamaServerBackend:
             self._spawn(model_name)
 
     @_invalidates_gpu_memory("embedding server stop")
-    def _kill_process(self) -> None:
+    def _kill_process(self, force: bool = False) -> None:
         proc = self._process
         if proc is None:
             return
         try:
-            proc.terminate()
+            # Windows refuses to terminate a process that is already on its way out.
+            with suppress(PermissionError):
+                proc.kill() if force else proc.terminate()
             proc.wait(timeout = 5)
         except subprocess.TimeoutExpired:
             logger.warning("llama-server embedder did not exit on SIGTERM; killing")
@@ -1067,6 +1026,7 @@ class LlamaServerBackend:
             # A survivor must stay recorded so the next startup sweep can reap it.
             if proc.poll() is not None:
                 forget_pid(proc.pid)
+            gpu_stop.wake_card_if_it_worked(proc.pid)
             self._process = None
             if self._stdout_thread is not None:
                 self._stdout_thread.join(timeout = 2)
@@ -1075,6 +1035,9 @@ class LlamaServerBackend:
     def _shutdown(self) -> None:
         with self._operation_condition:
             self._closed = True
+            if self._probed is not None:
+                with suppress(OSError):
+                    self._probed.kill()
             while self._active_operations:
                 self._operation_condition.wait()
         try:
@@ -1113,10 +1076,13 @@ class LlamaServerBackend:
             with self._serve_lock:
                 # Held across readiness AND the request, so a swap can only land between whole requests.
                 self._ensure_ready(model_name)
+                pid = getattr(self._process, "pid", None)
+                gpu_stop.begin_work(pid)
                 try:
                     resp = self._client.post(
                         f"{self._base_url}{path}", json = payload, headers = self._auth_headers()
                     )
+                    gpu_stop.end_work(pid)
                     resp.raise_for_status()
                     return resp.json()
                 except (*_TRANSPORT_ERRORS, httpx.TimeoutException) as e:
@@ -1129,12 +1095,50 @@ class LlamaServerBackend:
                     if crashed and self._fall_back_to_cpu():
                         self._restart(model_name)
                         return self._post_active(path, payload, model_name)
+                    if isinstance(e, httpx.TimeoutException):
+                        from .embeddings import EmbedderTimeoutError
+                        raise EmbedderTimeoutError(
+                            f"llama-server embedder POST {path} failed after retry",
+                            stopped = self._stop_if_hung(),
+                        ) from e
                 except httpx.HTTPStatusError as e:
                     body = e.response.text[:500] if e.response is not None else ""
                     raise RuntimeError(
                         f"llama-server embedder POST {path} -> {e.response.status_code}: {body}"
                     ) from e
         raise RuntimeError(f"llama-server embedder POST {path} failed after retry") from last_exc
+
+    def _stop_if_hung(self) -> bool:
+        """Caller holds _serve_lock. Stops only a server that misses a tiny probe; slow ones keep running."""
+        with self._operation_condition:
+            if self._closed:
+                return False
+            self._probed = self._process
+        try:
+            httpx.post(
+                f"{self._base_url}/v1/embeddings",
+                json = {"input": ["x"], "model": "embedding"},
+                headers = self._auth_headers(),
+                timeout = config.EMBED_REQUEST_TIMEOUT_S,
+                trust_env = False,
+            )
+            return False
+        except httpx.HTTPError:
+            pass
+        finally:
+            with self._operation_condition:
+                self._probed = None
+        if self._closed:
+            return False
+        logger.warning(
+            "llama-server embedder stopped responding, also after a restart; stopping it until the "
+            "next embedding. Last output:\n%s",
+            "\n".join(self._stdout_lines[-10:])[:2000],
+        )
+        with self._lifecycle_lock:
+            # Its main loop is stuck, so SIGTERM would only be waited out.
+            self._kill_process(force = True)
+        return True
 
     def _server_exited(self) -> bool:
         """Whether the server died under the request; logs its exit code and output tail."""
@@ -1375,8 +1379,8 @@ class LlamaServerBackend:
                     try:
                         data = self._post_active("/embeddings", payload, model_name)
                         break
-                    except RuntimeError:
-                        if attempt:
+                    except RuntimeError as exc:
+                        if attempt or getattr(exc, "stopped", False):
                             raise
                 if not isinstance(data, list) or len(data) != len(batch):
                     raise RuntimeError("embedder returned a malformed media response")
@@ -1485,7 +1489,9 @@ class LlamaServerBackend:
         with self._operation(), self._serve_lock:
             self._ensure_ready(model_name)
             if self._max_tokens is None and self._model_path:
-                limit = _gguf_context_length(self._model_path)
+                from utils.models.gguf_metadata import read_gguf_arch_uint
+
+                limit = read_gguf_arch_uint(self._model_path, "context_length")
                 running = self._server_context()
                 if limit and running:
                     limit = min(limit, running)
