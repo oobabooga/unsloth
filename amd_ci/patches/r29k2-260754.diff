@@ -1,0 +1,407 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ab09764a07b..6e059195030 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -5055,6 +5055,48 @@ def _guard_refuses(guard_kwargs: dict) -> bool:
+     return verdict.action == ACTIVATION_REFUSE
+ 
+ 
++GUARD_STREAM_ENV = (
++    "UNSLOTH_DIFFUSION_GUARD_STREAM"  # "0": refuse without streaming more of the denoiser
++)
++
++
++def _refusal_short_mib(pipe: Any, guard_kwargs: dict) -> int:
++    """MiB of resident weights to stream so that a refused request fits; 0: it fits, or streaming cannot make it fit."""
++    if (os.environ.get(GUARD_STREAM_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
++        return 0
++    verdict = image_activation_verdict(**{k: v for k, v in guard_kwargs.items() if k != "logger"})
++    need = verdict.tiled_needed_mib if verdict.tiled_needed_mib is not None else verdict.needed_mib
++    if verdict.action != ACTIVATION_REFUSE or need is None or verdict.budget_mib is None:
++        return 0
++    from .diffusion_memory import DEFAULT_BASE_OVERHEAD_MIB
++
++    short = int(need) + DEFAULT_BASE_OVERHEAD_MIB - int(verdict.budget_mib)
++    return short if 0 < short <= resident_group_mib(pipe) else 0
++
++
++def _stream_before_refusal(
++    pipe: Any,
++    restore: Optional[Callable],
++    guard_kwargs: dict,
++    rebuild: Callable[[], dict],
++    device: Any,
++    logger: Any,
++) -> tuple[Optional[Callable[[], None]], dict]:
++    """The release above is priced from measured peaks, the refusal from its own higher price: stream the difference."""
++    # Groups can free less than they weigh (another holder keeps a part): read the card again until the request fits.
++    # Every round streams at least one group, so this ends.
++    while True:
++        short = _refusal_short_mib(pipe, guard_kwargs)
++        more = short and release_resident_groups(
++            pipe, short, logger, reason = "a request the size check would refuse", device = device
++        )
++        if not more:
++            break
++        restore = more if restore is None else chained_restore(restore, more)
++        guard_kwargs = rebuild()
++    return restore, guard_kwargs
++
++
+ def _place_for_one_image(
+     pipe: Any, restore: Optional[Callable], need_mib: int, solo_kwargs: dict, logger: Any
+ ) -> tuple[Optional[Callable[[], None]], bool]:
+@@ -21607,7 +21649,9 @@ class DiffusionBackend:
+                             lambda: {**_guard_kwargs(), **solo},
+                             logger,
+                         )
+-                        if not _guard_refuses(solo_kwargs):
++                        if not _guard_refuses(solo_kwargs) or _refusal_short_mib(
++                            state.pipe, solo_kwargs
++                        ):
+                             logger.info(
+                                 "diffusion.generate: %d images of %dx%d do not fit in one call; rendering them one "
+                                 "after the other",
+@@ -21633,6 +21677,9 @@ class DiffusionBackend:
+                                 guard_kwargs = _guard_kwargs()
+                                 if guard_capture_gen is not None:
+                                     guard_release_mib = solo_release_mib
++                    may_stream = guard_batch == 1 or not (
++                        batch_idle_race.racing() or oom_split_blocked()
++                    )
+                     verdict = None
+                     asked_again = False
+                     if (
+@@ -21680,6 +21727,16 @@ class DiffusionBackend:
+                             lambda ans: isinstance(ans[1], str)
+                             or (ans[1] is None and _guard_refuses(ans[0])),
+                         )
++                        if isinstance(verdict, str) and may_stream:
++                            restore_resident, guard_kwargs = _stream_before_refusal(
++                                state.pipe,
++                                restore_resident,
++                                guard_kwargs,
++                                _guard_kwargs,
++                                guard_target.torch_device,
++                                logger,
++                            )
++                            guard_kwargs, verdict, restore_host_prefix = _admit_q21(guard_kwargs)
+                         if isinstance(verdict, str):
+                             raise ImageActivationShortfallError(verdict)
+                     if verdict is None:
+@@ -21692,6 +21749,15 @@ class DiffusionBackend:
+                                     _guard_kwargs,
+                                     _guard_refuses,
+                                 )
++                            if may_stream:
++                                restore_resident, guard_kwargs = _stream_before_refusal(
++                                    state.pipe,
++                                    restore_resident,
++                                    guard_kwargs,
++                                    _guard_kwargs,
++                                    guard_target.torch_device,
++                                    logger,
++                                )
+                             verdict = raise_on_image_activation_shortfall(**guard_kwargs)
+                         except ImageActivationShortfallError:
+                             if pictures_refusal is None:
+diff --git a/studio/backend/core/inference/diffusion_flux_convrot_fused.py b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+index a8f0b2c4140..833d47d7a55 100644
+--- a/studio/backend/core/inference/diffusion_flux_convrot_fused.py
++++ b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+@@ -203,6 +203,17 @@ def merge_qkv(transformer: Any, logger: Any = None) -> int:
+     return count
+ 
+ 
++def drop_unread_qkv(modules: Any) -> int:
++    """Before these modules stream: their joined Q / K / V rows would stay on the card, and INT8 attention never reads them."""
++    dropped = 0
++    for root in modules:
++        for m in root.modules():
++            if _QKV_ATTR in m.__dict__ and _int8_attention_route(m):
++                del m.__dict__[_QKV_ATTR]
++                dropped += 1
++    return dropped
++
++
+ def is_replica_record(key: str, value: Any) -> bool:
+     """The merged QKV buffer lives outside the module tree, so a deep copy would leave it on the source card."""
+     return key in (_QKV_ATTR, _F3_MERGED, _F3_FP8_SHARED, _step.REC, _step.REC_QKV)
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 24444a4a738..3e6d9440645 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -7274,6 +7274,9 @@ def _resident_tensors(group: Any) -> list:
+ 
+ def _release_group(group: Any) -> None:
+     rebuild_dropped_host_copy(group)
++    from .diffusion_flux_convrot_fused import drop_unread_qkv
++
++    drop_unread_qkv(getattr(group, "modules", None) or ())
+     onload_, offload_ = getattr(group, "_unsloth_streamed_hooks", (None, None))
+     for name, fn in (("onload_", onload_), ("offload_", offload_)):
+         if fn is not None:
+diff --git a/studio/backend/tests/test_diffusion_flux3_fused_qkv.py b/studio/backend/tests/test_diffusion_flux3_fused_qkv.py
+index 1e946cd09a9..6c60925ea3b 100644
+--- a/studio/backend/tests/test_diffusion_flux3_fused_qkv.py
++++ b/studio/backend/tests/test_diffusion_flux3_fused_qkv.py
+@@ -2,6 +2,7 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import types
++import weakref
+ 
+ import pytest
+ 
+@@ -193,3 +194,35 @@ def test_int8_attention_route_keeps_three_gemms(monkeypatch):
+     del attn.processor
+     F._shared_qkv(attn, x)
+     assert seen == [None, merged, merged]
++
++
++@pytest.mark.parametrize("int8_attention", (True, False))
++def test_a_streamed_group_frees_its_joined_rows(int8_attention):
++    """INT8 attention runs three GEMMs, so nothing reads the joined rows; any other route still needs them."""
++    from core.inference import diffusion_memory as dm
++
++    attn = _Attn()
++    attn.processor = types.SimpleNamespace(_unsloth_int8 = int8_attention)
++    parts = (attn.to_q, attn.to_k, attn.to_v)
++    host = [(m.weight.qdata.clone(), m.weight.scale.clone()) for m in parts]
++    want = _gemms_of(attn)
++    merged = G.merge_payloads(parts)
++    rows = weakref.ref(merged[0])
++    attn.__dict__[F._QKV_ATTR] = (*parts, merged)
++    del merged
++
++    def offload_():
++        for m, (q, s) in zip(parts, host):
++            m.weight.qdata, m.weight.scale = q, s
++
++    group = types.SimpleNamespace(modules = [torch.nn.Sequential(attn)], offload_ = offload_)
++    group._unsloth_streamed_hooks = (None, offload_)
++    dm._release_group(group)
++    assert (rows() is None) is int8_attention
++    assert (F._QKV_ATTR in attn.__dict__) is not int8_attention
++    for a, b in zip(want, _gemms_of(attn)):
++        assert torch.equal(a, b)
++
++
++def _gemms_of(attn):
++    return [m.weight.qdata.clone() for m in (attn.to_q, attn.to_k, attn.to_v)]
+diff --git a/studio/backend/tests/test_diffusion_guard_streams_first.py b/studio/backend/tests/test_diffusion_guard_streams_first.py
+new file mode 100644
+index 00000000000..2b244ec1b9f
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_guard_streams_first.py
+@@ -0,0 +1,210 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A request is not refused while the resident denoiser could still stream: FLUX.3 klein on 12 GB refused a 1024 px
++edit although the 2048 px edit ran."""
++
++from __future__ import annotations
++
++import inspect
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++import core.inference.diffusion as diff  # noqa: E402
++import core.inference.diffusion_memory as dm  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++_SIZES = tuple(range(512, 2049, 128))
++_HINT = "flux.3-klein"
++_SWITCH = "UNSLOTH_DIFFUSION_GUARD_STREAM"
++_SEED_MIB = 2816  # the reserve of the real 12 GB load
++
++
++class _Group:
++    def __init__(self, card, mib):
++        self.card, self.mib, self._unsloth_resident = card, mib, True
++        self._unsloth_resident_bytes = mib << 20
++        self.held = 0.0  # share that another holder keeps on the card
++
++    def move(self, resident):
++        if resident != self._unsloth_resident:
++            mib = self.mib - round(self.mib * self.held)
++            self.card.free += -mib if resident else mib
++            self._unsloth_resident = resident
++
++
++@pytest.fixture
++def load(monkeypatch):
++    """A card and a pipeline placed on it as the loader does; the release and the size check are the real ones."""
++
++    def make(total, dit, encoder):
++        card = types.SimpleNamespace(total = total, free = total - 560 - dit - encoder)
++        pipe = types.SimpleNamespace(components = {})
++        for name, mib, count in (("transformer", dit, 44), ("text_encoder", encoder, 236)):
++            module = torch.nn.Linear(1, 1)
++            module.groups = [_Group(card, mib // count) for _ in range(count)]
++            card.free += mib % count
++            module._unsloth_resident_room, module._unsloth_resident_device = mib, "cpu"
++            pipe.components[name] = module
++        pipe._unsloth_measured_reserve = (_SEED_MIB, _HINT, "default")
++        pipe._unsloth_phase_seeds = True
++        return card, pipe
++
++    def keep(
++        module,
++        _room,
++        _device,
++        _logger = None,
++        only = None,
++    ):
++        for group in module.groups:
++            if id(group) in (only or ()):
++                group.move(True)
++
++    monkeypatch.setattr(dm, "_offload_groups", lambda m: getattr(m, "groups", None))
++    monkeypatch.setattr(dm, "_release_group", lambda g: g.move(False))
++    monkeypatch.setattr(dm, "_keep_groups_resident", keep)
++    monkeypatch.delenv(_SWITCH, raising = False)
++    return make
++
++
++def _edit(
++    card,
++    pipe,
++    size,
++    pictures = 1,
++    batch = 1,
++    streams = True,
++):
++    """generate()'s order: the priced release, then what the size check still lacks. (action, MiB streamed, undo)"""
++    fam = detect_family("black-forest-labs/flux-3-image-klein")
++    pixels = diff._guard_condition_pixels(fam, True, pictures - 1, None)
++
++    def kwargs():
++        return dict(
++            device_memory = dm.DeviceMemory("cuda", "cuda", "discrete_vram", card.free, card.total),
++            width = size,
++            height = size,
++            batch_size = batch,
++            family = _HINT,
++            condition_pixels = pixels,
++            vae_tile_side = 1024,
++            vae_sliced = True,
++            calibrated_placement = True,
++            measured_activation = dm.calibrated_image_activation(_HINT, max_speed = False),
++            conditioned_denoise_mib = dm.flux3_conditioned_denoise_mib(
++                width = size,
++                height = size,
++                references = pictures,
++                batch_size = batch,
++                dense = False,
++                capability = (8, 6),
++            ),
++            logger = None,
++        )
++
++    before = card.free
++    extra = dm.measured_request_extra_mib(
++        pipe, width = size, height = size, batch_size = batch, condition_pixels = pixels
++    )
++    undo = dm.release_resident_groups(pipe, max(extra, 1424)) if extra > 0 else None
++    asked = kwargs()
++    if streams:
++        undo, asked = diff._stream_before_refusal(pipe, undo, asked, kwargs, "cpu", None)
++    action = dm.image_activation_verdict(**{k: v for k, v in asked.items() if k != "logger"}).action
++    return action, card.free - before, undo
++
++
++@pytest.mark.parametrize(
++    "total, dit, encoder", [(11909, 6144, 1424), (9900, 6144, 0), (7800, 4100, 0)]
++)
++@pytest.mark.parametrize("pictures", (1, 2))
++def test_every_smaller_edit_is_made_when_a_larger_one_is(load, total, dit, encoder, pictures):
++    made = []
++    for size in _SIZES:
++        action, _, undo = _edit(*load(total, dit, encoder), size, pictures)
++        made.append(action != dm.ACTIVATION_REFUSE)
++        assert undo is None or undo.released_mib > 0
++    assert made[-1] and all(made), list(zip(_SIZES, made))
++
++
++def test_the_reported_edit_was_refused_beside_a_resident_denoiser(load):
++    assert _edit(*load(11909, 6144, 1424), 1024, streams = False)[0] == dm.ACTIVATION_REFUSE
++    assert _edit(*load(11909, 6144, 1424), 2048, streams = False)[0] != dm.ACTIVATION_REFUSE
++
++
++@pytest.mark.parametrize("size", _SIZES)
++def test_an_admitted_request_streams_nothing_more(load, size):
++    action, streamed, _ = _edit(*load(11909, 6144, 1424), size, streams = False)
++    if action != dm.ACTIVATION_REFUSE:
++        assert _edit(*load(11909, 6144, 1424), size)[1] == streamed
++
++
++def test_groups_that_free_less_than_they_weigh_stream_until_the_edit_fits(load, monkeypatch):
++    """The numbers of an RTX 3060 12 GB: 2221 MiB short, 19 blocks freed 1731 of 2223 MiB, 5 more 455 of 585, refused
++    36 MiB short. The rest was joined Q / K / V rows (3 of a block's 13 d^2) that a second holder kept."""
++    card, pipe = load(11909, 6144, 1424)
++    blocks = [_Group(card, 300) for _ in range(8)] + [_Group(card, 117) for _ in range(32)]
++    pipe.components["transformer"].groups = blocks
++    for group in blocks:
++        group.held = 0.2215
++    card.free = 4716 - 1424
++    asked = []
++    release = diff.release_resident_groups
++    monkeypatch.setattr(
++        diff,
++        "release_resident_groups",
++        lambda pipe, need, *a, **k: asked.append(need) or release(pipe, need, *a, **k),
++    )
++    action, _, undo = _edit(card, pipe, 1024)
++    assert action != dm.ACTIVATION_REFUSE, asked
++    assert abs(asked[0] - 2221) < 30 and len(asked) == 3 and asked[2] < 117, asked
++    before = dm.resident_group_mib(pipe)
++    undo()
++    assert dm.resident_group_mib(pipe) - before > 25 * 117
++
++
++def test_nothing_left_to_stream_ends_the_search(load):
++    card, pipe = load(11909, 6144, 1424)
++    before = card.free
++    for group in pipe.components["transformer"].groups:
++        group.held = 1.0
++    action, _, undo = _edit(card, pipe, 1024)
++    undo()
++    assert action == dm.ACTIVATION_REFUSE and card.free == before
++
++
++def test_a_request_that_cannot_fit_is_refused_with_the_weights_in_place(load):
++    card, pipe = load(7800, 800, 0)
++    card.free -= 4500  # another program
++    before = card.free
++    action, _, undo = _edit(card, pipe, 2048, 2)
++    if undo is not None:
++        undo()
++    assert action == dm.ACTIVATION_REFUSE
++    assert abs(card.free - before) <= 1
++
++
++def test_the_streamed_groups_come_back(load):
++    card, pipe = load(11909, 6144, 1424)
++    before = card.free
++    action, streamed, undo = _edit(card, pipe, 1024)
++    assert action != dm.ACTIVATION_REFUSE and streamed > 1424
++    undo()
++    assert card.free == before and dm.resident_group_mib(pipe) > 7000
++
++
++def test_the_switch_keeps_the_refusal(load, monkeypatch):
++    monkeypatch.setenv(_SWITCH, "0")
++    assert _edit(*load(11909, 6144, 1424), 1024)[0] == dm.ACTIVATION_REFUSE
++
++
++def test_generate_streams_before_both_refusals():
++    src = inspect.getsource(diff.DiffusionBackend)
++    ordinary = src.index("verdict = raise_on_image_activation_shortfall(**guard_kwargs)")
++    stored = src.index("raise ImageActivationShortfallError(verdict)")
++    first = src.index("_stream_before_refusal(")
++    assert first < stored < src.index("_stream_before_refusal(", stored) < ordinary
