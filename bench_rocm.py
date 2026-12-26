@@ -58,14 +58,14 @@ if __name__ == "__main__":
     hip = (sorted(glob.glob(B[N] + "/**/libamdhip64.so.*", recursive=True)) or [""])[0]
     print("hip", hip, flush=True)
     TWO = {"LD_PRELOAD": f"{so}:{hip}", "SHIM_EXTRA_DEVICES": "1", "AMD_CI_SPOOFED_DEVICES": "1"}
-    run("trace_release_1gpu", N, {}, GEN, 1, trace=True)
-    run("trace_fix_1gpu", "fix", {}, GEN, 1, trace=True)
+    def t2(name, tag, env):
+        text(name, tag, dict(env, **TWO))
     run("trace_release_2dev", N, TWO, GEN, 1, trace=True)
     run("trace_fix_2dev", "fix", TWO, GEN, 1, trace=True)
-    for a, tag, env in [("release", N, {}), ("fix", "fix", {}), ("kill", "fix", OFF), ("pair", N, PAIR)] + [("pair", N, PAIR), ("kill", "fix", OFF), ("fix", "fix", {}), ("release", N, {})]:
-        run(a + "_1gpu", tag, env, GEN)
-    for a, tag, env in [("release", N, {}), ("fix", "fix", {}), ("fix", "fix", {}), ("release", N, {})]:
+    run("trace_pair_2dev", N, dict(PAIR, **TWO), GEN, 1, trace=True)
+    run("trace_release_pp_2dev", N, TWO, PP, 1, trace=True)
+    for a, tag, env in [("release", N, {}), ("fix", "fix", {}), ("kill", "fix", OFF), ("pair", N, PAIR), ("pair", N, PAIR), ("kill", "fix", OFF), ("fix", "fix", {}), ("release", N, {})]:
         run(a + "_2dev", tag, dict(env, **TWO), GEN)
+    for a in ["none", "pair", "pair", "none"]: run("old_2dev_" + a, O, dict(PAIR if a == "pair" else {}, **TWO), GEN)
     open(W + "/prompt.txt", "w").write("".join(f"Line {i}: the value of item {i} is {i*i % 97}.\n" for i in range(260)) + "Summary of the list above:")
-    text("release", N, {}); text("fix", "fix", {}); text("release", N, {}); text("kill", "fix", OFF)
-    for a in ["none", "pair"]: run("old_1gpu_" + a, O, PAIR if a == "pair" else {}, GEN)
+    t2("release", N, {}); t2("fix", "fix", {}); t2("release", N, {}); t2("kill", "fix", OFF)

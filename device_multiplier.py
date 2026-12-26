@@ -171,6 +171,23 @@ int hipDeviceCanAccessPeer(int *canAccess, int dev, int peer) {
     if (canAccess) *canAccess = 0;
     return 0;
 }
+
+/* both ordinals are one card: a plain device copy on the stream of the caller */
+static int (*real_copy)(void *, const void *, size_t, int, void *) = NULL;
+int hipMemcpyPeerAsync(void *dst, int dd, const void *src, int sd, size_t n, void *stream) {
+    (void) dd; (void) sd;
+    init_once();
+    if (!real_copy) real_copy = xdlsym("hipMemcpyAsync");
+    return real_copy ? real_copy(dst, src, n, 3, stream) : 101;
+}
+static int (*real_copy_sync)(void *, const void *, size_t, int) = NULL;
+int hipMemcpyPeer(void *dst, int dd, const void *src, int sd, size_t n) {
+    (void) dd; (void) sd;
+    init_once();
+    if (!real_copy_sync) real_copy_sync = xdlsym("hipMemcpy");
+    return real_copy_sync ? real_copy_sync(dst, src, n, 3) : 101;
+}
+int hipDeviceEnablePeerAccess(int dev, unsigned flags) { (void) dev; (void) flags; return 0; }
 '''
 
 
