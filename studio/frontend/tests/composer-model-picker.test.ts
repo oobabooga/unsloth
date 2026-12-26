@@ -23,9 +23,11 @@ import {
   isTestFixtureRepo,
   SECTION_LABEL,
   localSection,
+  mergeChanged,
   orderBySection,
   pickerAlignOffset,
   pickerDropOffset,
+  roomierSide,
   pickerMinHeight,
   pickerSide,
   pickerWidth,
@@ -226,7 +228,7 @@ test("a loaded row ejects from its menu and the collapsed view, never its dot", 
     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
   );
   // A Compare pane has nothing to eject.
-  assert.match(picker, /const canEject = !pane \|\| pane\.loaded === true;/);
+  assert.match(picker, /const canEject = !pane \|\| pane\.loaded === true \|\| pane\.ejectsAny === true;/);
   // The dot is only a mark: hovering it never turns it into Eject.
   assert.match(picker, /<LoadedDot \/>/);
   assert.doesNotMatch(picker, /Loaded\. Click to eject/);
@@ -250,7 +252,7 @@ test("a model with no thinking skips the collapsed view and closes once loaded",
   );
   assert.match(
     picker,
-    /const isExpanded =\s+expanded \|\| !chosenName \|\| noThinking \|\| smallScreen;/,
+    /const isExpanded =\s+expanded \|\| !chosenName \|\| noThinking \|\| smallScreen \|\| first !== undefined;/,
   );
   assert.match(picker, /if \(fresh\) \{\s+closeIfNoThinking\.current\(\);/);
   assert.match(
@@ -513,7 +515,7 @@ test("quants are read once per refresh, reread on reopen when stale or failed, a
     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
   );
   const from = picker.indexOf("  const quantReads = useRef");
-  const end = "  }, [open, prefetch, rows, cachedRefresh, loraModels]);";
+  const end = "  }, [open, prefetch, rows, cachedRefresh, loraList]);";
   const to = picker.indexOf(end, from);
   assert.ok(from > 0 && to > from);
   const render = new Function(
@@ -528,7 +530,7 @@ test("quants are read once per refresh, reread on reopen when stale or failed, a
   let failStalled = () => {};
   const refs: { current: unknown }[] = [];
   const seen: unknown[][] = [];
-  const loraModels: unknown[] = [];
+  const loraList = {};
   const rows = [
     { key: "export", kind: "localGguf" },
     { key: "repo", kind: "gguf" },
@@ -542,7 +544,8 @@ test("quants are read once per refresh, reread on reopen when stale or failed, a
       prefetch: false,
       rows,
       cachedRefresh,
-      loraModels,
+      loraList,
+      mergeChanged,
       INVENTORY_FRESHNESS_WINDOW_MS: 30_000,
       QUANT_READ_CHUNK: 64,
       QUANT_READ_WORKERS: 6,
@@ -919,7 +922,7 @@ test("the open picker has one fixed height on every tab, whatever each tab lists
   assert.doesNotMatch(pickerCss, /^\s*--picker-floor:/m);
   assert.match(
     picker,
-    /openSide !== "bottom" &&\s+"\[--picker-floor:var\(--radix-popover-content-available-height\)\]"/,
+    /\(openSide !== "bottom" \|\| clearsTrigger\) &&\s+"\[--picker-floor:var\(--radix-popover-content-available-height\)\]"/,
   );
   const css = readSrc("index.css");
   assert.match(
@@ -963,7 +966,7 @@ test("opening down, a panel short of room rides up over the composer", () => {
   const picker = readSrc(
     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
   );
-  assert.match(picker, /sideOffset=\{dropsDown \? dropOffset : PICKER_GAP\}/);
+  assert.match(picker, /sideOffset=\{dropsDown \? dropOffset : gapAbove\}/);
   assert.doesNotMatch(picker, /--picker-room/);
   assert.match(
     picker,
@@ -1166,15 +1169,19 @@ test("a plain Compare pick runs with the model's saved settings", () => {
   );
 });
 
-test("Compare and the API page always show the picker's dropdown chevron", () => {
+test("Compare and the API page always show the picker's dropdown chevron, the Agent's message box only without a model", () => {
   const picker = readSrc(
     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
   );
   assert.equal(
     picker.match(
-      /\{\(chosenName \|\| modelLoading \|\| pending\) && !pane \? null : \(\s*<HugeiconsIcon\s*icon=\{ChevronDownStandardIcon\}/g,
+      /\{\(pane \? pane\.chevron === false : chosenName \|\| modelLoading \|\| pending\) \? null : \(\s*<HugeiconsIcon\s*icon=\{ChevronDownStandardIcon\}/g,
     )?.length,
     1,
+  );
+  assert.match(
+    readSrc("features/claw/pickers.tsx"),
+    /chevron=\{!\(inMessageBox && \(value \|\| loaded\)\)\}/,
   );
 });
 
@@ -2399,4 +2406,58 @@ test("Discover GGUF rows can run the Update their tag offers", () => {
     picker,
     /tracksUpdates\s*\?\s*applyPickerUpdates\(offer\.quants, offerAnswer\)/,
   );
+});
+
+test("a panel that must not cover its button opens where there is more room", () => {
+  assert.equal(roomierSide({ top: 481, bottom: 512 }, 950), "top");
+  assert.equal(roomierSide({ top: 100, bottom: 131 }, 720), "bottom");
+  assert.equal(roomierSide(null, 720), "bottom");
+});
+
+test("the picker's own pick is built outside the component, so no opening keeps the ones before it", () => {
+  const picker = readSrc(
+    "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
+  );
+  const component = picker.indexOf("export const ComposerModelPicker = memo(");
+  assert.match(picker.slice(0, component), /\nfunction pickerSource\(/);
+  assert.match(
+    picker.slice(component),
+    /const source = useMemo\(\s*\(\) => rawSource && pickerSource\(rawSource, routeMediaPick, closeOnPick\),\s*\[rawSource\],\s*\);/,
+  );
+});
+
+test("a pick reaches the page once, a media pick opens its page instead, and a phone pick closes", () => {
+  const picker = readSrc(
+    "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
+  );
+  const from = picker.indexOf("\nfunction pickerSource(");
+  const to = picker.indexOf("\n}\n", from) + 2;
+  const pickerSource = new Function(
+    `${stripTypeScriptTypes(picker.slice(from, to))}; return pickerSource;`,
+  )();
+  const calls: unknown[][] = [];
+  const page = {
+    loaded: true,
+    onPick: (...args: unknown[]) => calls.push(["pick", ...args]),
+    onOpenChange: (open: boolean) => calls.push(["open", open]),
+  };
+  const route = { current: (_id: string, _meta: unknown) => false };
+  const phone = { current: false };
+  const source = pickerSource(page, route, phone);
+  assert.equal(source.loaded, true);
+  assert.equal(source.onOpenChange, page.onOpenChange);
+
+  const meta = { source: "hub" };
+  const pick = () => {
+    calls.length = 0;
+    source.onPick("a/b", meta);
+    return calls;
+  };
+  assert.deepEqual(pick(), [["pick", "a/b", meta]]);
+  phone.current = true;
+  assert.deepEqual(pick(), [["pick", "a/b", meta], ["open", false]]);
+  route.current = (id, m) => id === "a/b" && m === meta;
+  assert.deepEqual(pick(), [["open", false]]);
+  phone.current = false;
+  assert.deepEqual(pick(), []);
 });

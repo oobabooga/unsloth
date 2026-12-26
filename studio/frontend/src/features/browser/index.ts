@@ -5,6 +5,7 @@ import { isLoopbackUrl } from "./address";
 import { browserPanelAvailable, panelViewsAvailable } from "./panel-availability";
 import { REACT_PREVIEW_KEY_PREFIX, REACT_PREVIEW_TYPE } from "./react-preview-type";
 import { useBrowserPrefsStore } from "./prefs-store";
+import { shownOriginals } from "./downloads";
 import { sandboxHtmlOrigins } from "@/components/assistant-ui/sandbox-html-images";
 import type { SandboxHtmlTarget } from "@/components/assistant-ui/sandbox-html-open";
 import { type FileViewMode, type OpenFileInput, chatTabs, useBrowserStore } from "./store";
@@ -14,6 +15,7 @@ export { ClearBrowsingDataDialog } from "./clear-data-dialog";
 export { BrowserToggleButton } from "./browser-toggle";
 export { SurfaceTabIdContext } from "./surface-tab-context";
 export { canAskWhereToSave, saveLinkAs } from "./downloads";
+export { formatSize } from "./download-format";
 export { DownloadApprovalDialog } from "./download-approval";
 export { type DownloadSiteDecision, useDownloadSitesStore } from "./download-sites-store";
 export {
@@ -58,7 +60,7 @@ export {
   setPanelViewsAvailable,
   useBrowserPanelAvailable,
 } from "./panel-availability";
-export { registerSurface, type SurfaceTarget } from "./surfaces";
+export { registerSurface, type SurfaceTarget, usePanelRunSettings } from "./surfaces";
 
 export function useSurfaceTabId(target: SurfaceTarget | null): string | null {
   const key = target ? surfaceOpenKey(target) : null;
@@ -90,8 +92,13 @@ export function filesOpenInPanel(): boolean {
   return panelViewsAvailable() && useBrowserStore.getState().open;
 }
 
-export function openFileInBrowser({ sandbox, ...input }: OpenFileInput & { sandbox?: SandboxHtmlTarget }): void {
+export function openFileInBrowser({
+  sandbox,
+  original,
+  ...input
+}: OpenFileInput & { sandbox?: SandboxHtmlTarget; original?: () => Promise<File | null> }): void {
   if (sandbox) sandboxHtmlOrigins.set(input.blob, sandbox);
+  if (original) shownOriginals.set(input.blob, original);
   useBrowserStore.getState().openFile(input);
 }
 

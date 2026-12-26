@@ -25,6 +25,7 @@ import { createHaystackCache, haystackHasTerms, searchTerms } from "@/lib/search
 import { cn } from "@/lib/utils";
 import { toast } from "@/lib/toast";
 import {
+  AiMagicIcon,
   Cancel01Icon,
   FlimSlateIcon,
   Download01Icon,
@@ -62,7 +63,7 @@ import {
 import { ChatsLibrary } from "./chats/chats-library";
 import { useFavoriteChatMatches } from "./chats/favorites";
 import { useChatFavoritesStore } from "./chats/favorites-store";
-import { CardSelectionContext } from "./components/card-selection";
+import { CardSelectionProvider } from "./components/card-selection";
 import { FolderGrid, ItemCard, Masonry } from "./components/library-cards";
 import { ConfirmDestructiveDialog } from "@/components/confirm-destructive-dialog";
 import { NameDialog } from "./components/library-dialogs";
@@ -86,6 +87,7 @@ import {
   includedBySettings,
   nextSort,
   sortParam,
+  tabVisibility,
   useLibrarySettingsStore,
   useLibraryViewStore,
   useLibraryVisitStore,
@@ -101,6 +103,7 @@ const TAB_LABELS: Record<LibraryTab, TranslationKey> = {
   models: "library.tabs.models",
   all: "library.tabs.all",
   chats: "library.tabs.chats",
+  agent: "shell.navigation.claw",
 };
 
 type EmptyCopy = [icon: typeof Folder01Icon, title: TranslationKey, description: TranslationKey];
@@ -108,6 +111,7 @@ const EMPTY_COPY: Record<LibraryTab, EmptyCopy> = {
   suggested: [Upload01Icon, "library.empty.suggestedTitle", "library.empty.suggestedDescription"],
   favorites: [StarPointedIcon, "library.empty.favoritesTitle", "library.empty.favoritesDescription"],
   folders: [FolderClosedIcon, "library.empty.foldersTitle", "library.empty.foldersDescription"],
+  agent: [AiMagicIcon, "library.empty.agentTitle", "library.empty.agentDescription"],
   images: [ImageIcon, "library.empty.imagesTitle", "library.empty.imagesDescription"],
   videos: [FlimSlateIcon, "library.empty.videosTitle", "library.empty.videosDescription"],
   audio: [AiSpeechIcon, "library.empty.audioTitle", "library.empty.audioDescription"],
@@ -121,9 +125,11 @@ const EMPTY_LINKS = {
   videos: ["/video", "library.empty.generateVideo"],
   audio: ["/audio", "library.empty.generateAudio"],
   models: ["/studio", "library.empty.trainModel"],
+  agent: ["/agent", "library.preview.viewInAgent"],
 } as const;
 
 const KIND_TABS: Partial<Record<LibraryTab, (item: LibraryItem) => boolean>> = {
+  agent: (item) => Boolean(item.agent),
   images: (item) => fileKind(item) === "image",
   videos: (item) => fileKind(item) === "video",
   audio: (item) => fileKind(item) === "audio",
@@ -247,7 +253,7 @@ function LibraryView({
     useLibraryStore();
   const settings = useLibrarySettingsStore();
   const items = useMemo(
-    () => allItems.filter((item) => includedBySettings(item.id, settings, Boolean(item.threadId || item.projectId))),
+    () => allItems.filter((item) => item.agent || includedBySettings(item.id, settings, Boolean(item.threadId || item.projectId))),
     [allItems, settings],
   );
   const view = useLibraryViewStore((s) => s.view);
@@ -260,8 +266,6 @@ function LibraryView({
     search.filter === "files" ? { ...EMPTY_FILTERS, types: new Set(FILE_TYPES) } : EMPTY_FILTERS,
   );
   const [selection, setSelectionState] = useState<Set<string>>(new Set());
-  // The entry last clicked, which a shift click ranges from. A key rather than an index: the
-  // listing can re-sort between clicks.
   const selectionAnchor = useRef<string | null>(null);
   // Select all and clearing drop the anchor, so a shift click never reaches back past them.
   const setSelection = useCallback((next: Set<string>) => {
@@ -275,7 +279,7 @@ function LibraryView({
   const loaded = status === "ready";
   // "auto" tabs count as shown until the listing lands, so the start tab is not swapped mid-load.
   const tabVisible = (entry: LibraryTab) => {
-    const visibility = settings.tabs[entry] ?? "always";
+    const visibility = tabVisibility(settings, entry);
     if (visibility === "hidden" || (entry === "models" && !settings.showFineTunes)) return false;
     return visibility === "always" || !loaded || items.some(KIND_TABS[entry] ?? (() => true));
   };
@@ -357,7 +361,8 @@ function LibraryView({
   const favoriteChats = useFavoriteChatMatches(query, tab === "favorites" && !folderId);
 
   const kindFilter = folderId ? undefined : KIND_TABS[tab];
-  const filterMode = folderId || tab === "folders" ? "none" : kindFilter ? "source" : "all";
+  const oneType = Boolean(kindFilter) && tab !== "agent";
+  const filterMode = folderId || tab === "folders" ? "none" : oneType ? "source" : "all";
   const filters = filterMode === "none" ? EMPTY_FILTERS : chosenFilters;
   const workflowOptions = useMemo(
     () => (tab === "audio" && !folderId ? audioWorkflowOptions(items) : []),
@@ -377,7 +382,7 @@ function LibraryView({
     else if (kindFilter) pool = pool.filter(kindFilter);
     else if (tab === "folders") pool = [];
     pool = pool.filter(
-      (item) => nameMatches(item, terms) && matchesFilters(item, filters, !kindFilter),
+      (item) => nameMatches(item, terms) && matchesFilters(item, filters, !oneType),
     );
     if (tab === "suggested" && !folderId) {
       const activity = (item: LibraryItem) => activityBeforeVisit(item, openedBefore);
@@ -386,7 +391,7 @@ function LibraryView({
       if (sort.key === "modified") return sort.desc ? pool : pool.reverse();
     }
     return [...pool].sort(compareBySort(sort));
-  }, [items, folderId, tab, terms, searching, filters, kindFilter, settings.suggestedLimit, sort, openedBefore]);
+  }, [items, folderId, tab, terms, searching, filters, kindFilter, oneType, settings.suggestedLimit, sort, openedBefore]);
 
   // Only grid cards can pause a clip: stop it once its card is gone or the list view replaces them.
   useEffect(() => {
@@ -403,8 +408,6 @@ function LibraryView({
       .sort(compareBySort(sort.key === "size" ? { key: "name", desc: false } : sort));
   }, [folders, folderId, tab, terms, filters, sort]);
 
-  // Folders then items, the order both views show them in: grid's masonry deals cards across
-  // columns row by row, so this is also left to right, top to bottom there.
   const orderedKeys = useMemo(
     () => [
       ...visibleFolders.map((folder) => `folder:${folder.id}`),
@@ -412,14 +415,12 @@ function LibraryView({
     ],
     [visibleFolders, visibleItems],
   );
-  // A search, filter or Content setting that hides a selected entry deselects it, so bulk actions
-  // only ever act on what is on screen and clearing the filter never brings a selection back.
+  // Hidden entries are deselected so bulk actions only act on what is on screen.
   const visibleKeys = useMemo(() => new Set(orderedKeys), [orderedKeys]);
   if ([...selection].some((key) => !visibleKeys.has(key))) {
     setSelectionState(new Set([...selection].filter((key) => visibleKeys.has(key))));
   }
-  // A hidden anchor goes too: else clearing the search brings it back, and the next shift click
-  // reaches from an entry the selection already lost.
+  // A hidden anchor is dropped, else a later shift click reaches from a deselected entry.
   useEffect(() => {
     if (selectionAnchor.current && !visibleKeys.has(selectionAnchor.current)) {
       selectionAnchor.current = null;
@@ -715,9 +716,7 @@ function LibraryView({
   // Chats return their own view below, which has its own select all and Escape.
   const showsChats = tab === "chats" && !folderId;
   const selecting = selection.size > 0;
-  // Cmd/Ctrl+A selects everything shown and Escape clears it, outside text fields. Both stand down
-  // while a menu or dialog (the preview among them) is open, since the selection is behind it.
-  // Passive on Escape, as Chats is: a menu closing on it has already prevented the default.
+  // Passive on Escape: a menu closing on it has already prevented the default.
   useEffect(() => {
     if (showsChats || (!selecting && orderedKeys.length === 0)) return;
     const onKey = (event: KeyboardEvent) => {
@@ -811,7 +810,7 @@ function LibraryView({
       <Masonry
         items={visibleItems}
         getKey={(item) => item.id}
-        render={(item) => <ItemCard item={item} />}
+        render={(item, index) => <ItemCard item={item} order={index} />}
       />
     );
     if (folderId || tab === "all") {
@@ -906,16 +905,19 @@ function LibraryView({
               </div>
             ) : (
               <div className="mt-6">
-                <CardSelectionContext.Provider value={cardSelection}>
+                <CardSelectionProvider value={cardSelection}>
                   <Masonry
                     items={[
                       ...entries.cards,
-                      ...visibleItems.map((item) => ({ key: item.id, node: <ItemCard item={item} /> })),
+                      ...visibleItems.map((item, index) => ({
+                        key: item.id,
+                        node: <ItemCard item={item} order={index} />,
+                      })),
                     ]}
                     getKey={(entry) => entry.key}
                     render={(entry) => entry.node}
                   />
-                </CardSelectionContext.Provider>
+                </CardSelectionProvider>
               </div>
             ),
         }}
@@ -990,7 +992,7 @@ function LibraryView({
       );
     }
     return (
-      <CardSelectionContext.Provider value={cardSelection}>{renderCards()}</CardSelectionContext.Provider>
+      <CardSelectionProvider value={cardSelection}>{renderCards()}</CardSelectionProvider>
     );
   }
 

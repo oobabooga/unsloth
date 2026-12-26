@@ -10,9 +10,10 @@ import {
   resolveToolActivityOpen,
   startsNewToolRound,
 } from "./tool-activity-open-state";
+import { useTraceVisibility } from "./trace-expanded";
 
 export function useToolActivityOpen(isRunning: boolean, hasText: boolean) {
-  const visibility = useChatPreferencesStore((state) => state.toolVisibility);
+  const visibility = useTraceVisibility(useChatPreferencesStore((state) => state.toolVisibility));
   const [state, setState] = useState(() => ({
     open: defaultOpenFor(visibility, isRunning),
     override: null as boolean | null,
@@ -23,7 +24,6 @@ export function useToolActivityOpen(isRunning: boolean, hasText: boolean) {
   useEffect(() => {
     const previous = previousVisibility.current;
     previousVisibility.current = visibility;
-    // Regenerate reuses this card; clear the previous round's hand-set state like reasoning does.
     const startedNewRound = startsNewToolRound(isRunning, previousRunning.current);
     previousRunning.current = isRunning;
     setState((current) => {

@@ -82,7 +82,6 @@ export const PLUS_MENU_ORDER: PlusMenuEntry[] = [
   "skillList",
 ];
 
-// A menu still on the first headed default moves to the current one.
 const HEADED_V1_ORDER: PlusMenuEntry[] = [
   "heading:add", "addFiles", "library", "projects",
   "heading:tools", "webSearch", "tools", "createImage", "chatWithFiles", "skills", "browserUse", "mcp",
@@ -137,7 +136,7 @@ export function plusMenuAtDefaults(
 
 export const PLUS_MENU_PINS_STORAGE_KEY = "unsloth_plus_menu_pins";
 
-// The v1 defaults: a menu still exactly on them moves to the current ones, a customized one stays.
+// A menu still exactly on v1 defaults moves to current ones; a customized one stays.
 const V1_ORDER: PlusMenuItemId[] = [
   "deepResearch", "chatWithFiles", "browserUse", "computerUse", "mcp", "skills", "memory",
   "enhancePrompt", "savedPrompts", "compareChat", "exportChat", "projects", "characters",
@@ -153,7 +152,6 @@ const V2_ORDER: PlusMenuItemId[] = [
   "enhancePrompt", "savedPrompts", "compareChat", "projects", "characters", "exportChat",
 ];
 
-/** Saved v1 prefs, moved to the current defaults when the user never changed them. */
 export function migrateV1Defaults<T extends { pins?: Partial<Record<string, boolean>>; order?: unknown }>(saved: T): T {
   const pins = saved.pins ?? {};
   const untouchedPins = Object.entries(V1_PINS).every(([id, on]) => (pins[id] ?? on) === on);
@@ -198,10 +196,24 @@ export function migrateLayoutDefaults<T extends { pins?: Partial<Record<string, 
   return migrateV3Pins(migrateV2Order(migrateV1Defaults(saved)));
 }
 
-/** The default layout's generation, saved and synced with the menu so an old account record is upgraded once. */
+/** Saved and synced with the menu so an old account record is upgraded once. */
 export const PLUS_MENU_LAYOUT = 5;
 
-/** A removed heading stays removed; an order from before headings keeps its arrangement. */
+export function knownMenuEntries<T extends string>(entries: readonly unknown[], defaults: readonly T[]): T[] {
+  const kept = entries.filter((entry): entry is T => isPlusMenuHeading(entry) || defaults.includes(entry as T));
+  return [...new Set(kept)];
+}
+
+export function slotMissingItems<T extends string>(order: T[], defaults: readonly T[]): T[] {
+  defaults.forEach((id, index) => {
+    if (order.includes(id) || isPlusMenuHeading(id)) return;
+    const before = defaults.slice(0, index).reverse().find((prev) => order.includes(prev));
+    order.splice(before ? order.indexOf(before) + 1 : 0, 0, id);
+  });
+  return order;
+}
+
+/** A removed heading stays removed; a pre-heading order keeps its arrangement. */
 export function normalizePlusMenuOrder(saved: unknown): PlusMenuEntry[] {
   const known = new Set<string>(PLUS_MENU_ITEMS);
   let entries: unknown[] = Array.isArray(saved) ? saved : [...PLUS_MENU_ORDER];
@@ -209,25 +221,14 @@ export function normalizePlusMenuOrder(saved: unknown): PlusMenuEntry[] {
   if (legacy) {
     const items = entries.filter((e, i): e is PlusMenuItemId => known.has(e as string) && entries.indexOf(e) === i);
     const untouched = items.every((id, i) => id === LEGACY_ORDER.filter((v) => items.includes(v))[i]);
-    // A rearranged pre-heading order was one flat list, and stays one.
     entries = untouched ? [...PLUS_MENU_ORDER] : [...CORE_ITEMS, ...items];
   }
-  const order: PlusMenuEntry[] = [];
-  for (const entry of entries) {
-    if ((isPlusMenuHeading(entry) || known.has(entry as string)) && !order.includes(entry as PlusMenuEntry)) {
-      order.push(entry as PlusMenuEntry);
-    }
-  }
+  const order = knownMenuEntries(entries, PLUS_MENU_ORDER);
   const headedV1 = HEADED_V1_ORDER.filter((id) => order.includes(id));
   if (order.length === headedV1.length && order.every((id, i) => id === headedV1[i]) && order.includes("heading:chat")) {
     return [...PLUS_MENU_ORDER];
   }
-  PLUS_MENU_ORDER.forEach((id, index) => {
-    if (order.includes(id) || isPlusMenuHeading(id)) return;
-    const before = PLUS_MENU_ORDER.slice(0, index).reverse().find((prev) => order.includes(prev));
-    order.splice(before ? order.indexOf(before) + 1 : 0, 0, id);
-  });
-  return order;
+  return slotMissingItems(order, PLUS_MENU_ORDER);
 }
 
 export function reorderPlusSection<T extends string>(order: readonly T[], next: readonly T[]): T[] {
@@ -247,22 +248,23 @@ export function splitPlusMenuItems(
   };
 }
 
-export interface PlusMenuGroup {
+export interface PlusMenuGroup<T extends string = PlusMenuItemId> {
   heading: PlusMenuHeadingId | null;
-  items: PlusMenuItemId[];
+  items: T[];
 }
 
-/** `projectsLast` (anywhere but a new chat) drops Projects to the bottom. */
-export function plusMenuGroups(
-  order: readonly PlusMenuEntry[],
+export function plusMenuGroups<T extends string = PlusMenuItemId>(
+  order: readonly (T | PlusMenuHeadingId)[],
   { projectsLast = false }: { projectsLast?: boolean } = {},
-): PlusMenuGroup[] {
-  const groups: PlusMenuGroup[] = [{ heading: null, items: [] }];
+): PlusMenuGroup<T>[] {
+  const groups: PlusMenuGroup<T>[] = [{ heading: null, items: [] }];
+  const last: T[] = [];
   for (const entry of order) {
     if (isPlusMenuHeading(entry)) groups.push({ heading: entry, items: [] });
-    else if (!(projectsLast && entry === "projects")) groups[groups.length - 1].items.push(entry);
+    else if (projectsLast && entry === "projects") last.push(entry as T);
+    else groups[groups.length - 1].items.push(entry as T);
   }
-  if (projectsLast && order.includes("projects")) groups[groups.length - 1].items.push("projects");
+  groups[groups.length - 1].items.push(...last);
   return groups;
 }
 
@@ -273,7 +275,7 @@ export function clampPlusMenuWidth(value: unknown): number {
   return Math.min(PLUS_MENU_WIDTH.max, Math.max(PLUS_MENU_WIDTH.min, n));
 }
 
-function normalizeHeadingLabels(saved: unknown): Record<string, string> {
+export function normalizeHeadingLabels(saved: unknown): Record<string, string> {
   const labels: Record<string, string> = {};
   if (saved && typeof saved === "object") {
     for (const [id, label] of Object.entries(saved)) {
@@ -283,6 +285,51 @@ function normalizeHeadingLabels(saved: unknown): Record<string, string> {
     }
   }
   return labels;
+}
+
+export interface MenuPrefs<T extends string> {
+  pins: Record<T, boolean>;
+  togglePin(id: T): void;
+  order: (T | PlusMenuHeadingId)[];
+  setOrder(order: (T | PlusMenuHeadingId)[]): void;
+  headingLabels: Record<string, string>;
+  renameHeading(id: PlusMenuHeadingId, label: string): void;
+  removeHeading(id: PlusMenuHeadingId): void;
+  addHeading(): void;
+  showDescriptions: boolean;
+  setShowDescriptions(on: boolean): void;
+  widthPercent: number;
+  setWidthPercent(percent: number): void;
+}
+
+export function menuPrefsActions<T extends string>(
+  set: (change: (state: MenuPrefs<T>) => Partial<MenuPrefs<T>>) => void,
+  normalize: (order: unknown) => (T | PlusMenuHeadingId)[],
+) {
+  return {
+    togglePin: (id: T) => set((state) => ({ pins: { ...state.pins, [id]: !state.pins[id] } })),
+    setOrder: (order: (T | PlusMenuHeadingId)[]) => set(() => ({ order: normalize(order) })),
+    renameHeading: (id: PlusMenuHeadingId, label: string) =>
+      set((state) => {
+        const next = { ...state.headingLabels };
+        const name = label.trim().slice(0, PLUS_MENU_HEADING_MAX);
+        if (!name || name === PLUS_MENU_HEADINGS[id]) delete next[id];
+        else next[id] = name;
+        return { headingLabels: next };
+      }),
+    removeHeading: (id: PlusMenuHeadingId) =>
+      set((state) => {
+        const { [id]: _, ...headingLabels } = state.headingLabels;
+        return { order: state.order.filter((entry) => entry !== id), headingLabels };
+      }),
+    addHeading: () =>
+      set((state) => {
+        const id: PlusMenuHeadingId = `heading:${Date.now().toString(36)}`;
+        return { order: [id, ...state.order], headingLabels: { ...state.headingLabels, [id]: "New section" } };
+      }),
+    setShowDescriptions: (on: boolean) => set(() => ({ showDescriptions: on })),
+    setWidthPercent: (percent: number) => set(() => ({ widthPercent: clampPlusMenuWidth(percent) })),
+  };
 }
 
 export interface PlusMenuPrefsState {
@@ -299,19 +346,17 @@ export interface PlusMenuPrefsState {
   setShowDescriptions: (on: boolean) => void;
   widthPercent: number;
   setWidthPercent: (percent: number) => void;
-  /** Default order and pins; saved prompt and list pins are kept. */
   resetMenu: () => void;
   layout: number;
-  /** After an account record loads: one saved before this layout moves to it, unless customized. */
+  /** An account record saved before this layout moves to it, unless customized. */
   upgradeSyncedLayout: (remote: unknown) => void;
-  // Prompt ids pinned to the submenu; kept client-side since prompts use stable server ids.
   pinnedPromptIds: string[];
   togglePinnedPrompt: (id: string) => void;
   pinnedListIds: string[];
   togglePinnedList: (id: string) => void;
-  /** Connected app server ids, most recently used first. */
+  /** Most recently used first. */
   recentConnectorIds: string[];
-  /** MCP examples this account has turned on, most recent first. */
+  /** Most recent first. */
   usedMcpExamples: string[];
 }
 
@@ -323,33 +368,11 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
       pins: { ...DEFAULT_PINS },
       setPin: (id, value) =>
         set((state) => ({ pins: { ...state.pins, [id]: value } })),
-      togglePin: (id) =>
-        set((state) => ({ pins: { ...state.pins, [id]: !state.pins[id] } })),
+      ...menuPrefsActions<PlusMenuItemId>(set, normalizePlusMenuOrder),
       order: [...PLUS_MENU_ORDER],
-      setOrder: (order) => set({ order: normalizePlusMenuOrder(order) }),
       headingLabels: {},
-      renameHeading: (id, label) =>
-        set((state) => {
-          const next = { ...state.headingLabels };
-          const name = label.trim().slice(0, PLUS_MENU_HEADING_MAX);
-          if (!name || name === PLUS_MENU_HEADINGS[id]) delete next[id];
-          else next[id] = name;
-          return { headingLabels: next };
-        }),
-      removeHeading: (id) =>
-        set((state) => {
-          const { [id]: _, ...headingLabels } = state.headingLabels;
-          return { order: state.order.filter((entry) => entry !== id), headingLabels };
-        }),
-      addHeading: () =>
-        set((state) => {
-          const id: PlusMenuHeadingId = `heading:${Date.now().toString(36)}`;
-          return { order: [id, ...state.order], headingLabels: { ...state.headingLabels, [id]: "New section" } };
-        }),
       showDescriptions: true,
-      setShowDescriptions: (on) => set({ showDescriptions: on }),
       widthPercent: PLUS_MENU_WIDTH.default,
-      setWidthPercent: (percent) => set({ widthPercent: clampPlusMenuWidth(percent) }),
       resetMenu: () =>
         forcePending("plusMenu", ["pins", "order", "headingLabels", "showDescriptions", "widthPercent"], () =>
           set({
@@ -368,7 +391,7 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
         const { pins, order } = get();
         const next = migrateV4Order(layout >= 4 ? { pins, order } : migrateLayoutDefaults({ pins, order }));
         if (next.pins === pins && next.order === order) return;
-        // Forced: the new stamp may already be here, and the account must get it with the layout.
+        // Forced: the new stamp may already be here, and the account must get the layout.
         forcePending("plusMenu", ["pins", "order", "layout"], () =>
           set({
             pins: { ...DEFAULT_PINS, ...next.pins },
@@ -405,8 +428,7 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
         if (version < 5) saved = { ...migrateV4Order(saved), layout: PLUS_MENU_LAYOUT };
         return saved;
       },
-      // Backfills ids added in a later release so older persisted state resolves every item; a
-      // retired id survives the spread but is inert since PLUS_MENU_ORDER no longer names it.
+      // Backfills ids added later; a retired id survives but is inert.
       merge: (persisted, current) => {
         const saved = persisted as Partial<PlusMenuPrefsState> | undefined;
         return {
@@ -452,7 +474,6 @@ export function noteMcpToolUse(toolName: unknown): void {
   if (id) noteConnectorUse(id);
 }
 
-/** Connected apps and the skill list render as their own section wherever they sit in the order. */
 export const PLUS_MENU_SECTIONS: ReadonlySet<string> = new Set(["connectedApps", "skillList"]);
 
 export function plusRowSegments(rows: readonly string[]): { section: boolean; keys: string[] }[] {
@@ -466,8 +487,8 @@ export function plusRowSegments(rows: readonly string[]): { section: boolean; ke
   return segments;
 }
 
-/** The ids now on move to the front, so the ones switched off keep the order they were last on in. */
-/** Examples turned on since `before`; with no `before` (first load) only ones never recorded, so a reload reorders nothing. */
+/** Newly enabled ids move to the front; switched-off ones keep their last-on order. */
+/** With no `before` (first load) only unrecorded ids count, so a reload reorders nothing. */
 export function newlyEnabledExamples(
   before: readonly string[] | null,
   now: readonly string[],

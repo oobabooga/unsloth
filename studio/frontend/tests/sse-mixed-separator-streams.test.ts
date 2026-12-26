@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { skillLoadCardEvent } from "../src/features/chat/api/skill-load-event.ts";
 import { loadWithStubs } from "./helpers/module-stubs.ts";
 
 // Mixed line endings make a three-byte frame boundary ("\r\n\n" / "\n\r\n"), not two or four.
@@ -69,7 +68,7 @@ function loadChatApi(response: Response): ChatApi {
   return loadWithStubs<ChatApi>(
     new URL("../src/features/chat/api/chat-api.ts", import.meta.url),
     {
-      "./skill-load-event": { skillLoadCardEvent },
+      "./chat-generation-api": { normalizeChatGenerationChunkPayload: (frame: unknown) => frame },
       "./thread-read-cache.ts": loadWithStubs(
         new URL(
           "../src/features/chat/api/thread-read-cache.ts",
@@ -100,6 +99,7 @@ function loadChatApi(response: Response): ChatApi {
       "../utils/load-warning-toast": { showLoadWarning: () => {} },
       "../lib/load-request": {},
       "./gguf-variants-request": {},
+      "./message-delta-cache": {},
       "./padded-response": { assertCompletedPaddedBody: () => {} },
       "../utils/chat-edited-sampling-keys": { copyChatEditedSamplingKeys: () => {} },
       "@/features/hf-auth": { prepareHfTokenForUse: async () => undefined },

@@ -233,6 +233,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type Ref,
+  type RefObject,
   memo,
   useCallback,
   useEffect,
@@ -251,7 +252,10 @@ import {
   storedUpdates,
 } from "./picker-updates";
 import { useAnimatedListHeight } from "./animated-height";
-import { useComposerModelPickerSource } from "./context";
+import {
+  type ComposerModelPickerSource,
+  useComposerModelPickerSource,
+} from "./context";
 import { useCustomFolders } from "./custom-folders";
 import { useHubRepoSizes } from "./hub-repo-size";
 import { EffortSlider } from "./effort-slider";
@@ -272,6 +276,7 @@ import {
   PICKER_EDGE,
   PICKER_GAP,
   pickerDropOffset,
+  roomierSide,
   pickerMinHeight,
   pickerWidth,
   pickerZoomOut,
@@ -293,6 +298,7 @@ import {
   isTestFixtureRepo,
   localSection,
   matchesFormat,
+  mergeChanged,
   orderBySection,
   pickerAlignOffset,
   pickerSide,
@@ -505,7 +511,6 @@ function loraMeta(lora: LoraModelOption): ModelSelectorChangeMeta {
 
 const LOCAL_PATH = /^(?:[a-zA-Z]:[\\/]|[\\/]|~)/;
 
-/** A resident with no on-disk row; a path load picks as local. */
 function residentMeta(row: Row): ModelSelectorChangeMeta {
   return {
     source: LOCAL_PATH.test(row.id) ? "local" : "hub",
@@ -590,14 +595,12 @@ function quantTarget(row: Row): QuantTarget | null {
 }
 
 interface QuantRead {
-  /** The refresh of the row's list that this read belongs to. */
   list: unknown;
   local: boolean;
   at: number;
   failed: boolean;
 }
 
-/** A row's key, quants and interrupted downloads; null where the read failed. */
 type DiskQuantsRead = readonly [
   string,
   GgufVariantDetail[] | null,
@@ -617,7 +620,7 @@ async function rowQuants(
   target: QuantTarget,
   signal?: AbortSignal,
 ): Promise<RowQuants> {
-  // The user's token, as search sends it: a gated or private repo lists nothing anonymously.
+  // Send the user's token: a gated or private repo lists nothing anonymously.
   const token = useHfTokenStore.getState().token || undefined;
   const res = await listGgufVariants(target.id, token, {
     localOnly: !target.remote,
@@ -633,7 +636,7 @@ function parseQuants(
   target: QuantTarget,
   res: Awaited<ReturnType<typeof listGgufVariants>>,
 ): RowQuants {
-  // A partial quant cannot load, but a download offer must keep it so the download resumes.
+  // A download offer must keep partial quants so the download resumes.
   const listed = Array.isArray(res?.variants) ? res.variants : [];
   const variants = listed.filter((v) => target.remote || v.partial !== true);
   return {
@@ -660,7 +663,6 @@ async function scanRowUpdates(
   }: {
     background?: boolean;
     onReadStart?: () => void;
-    /** The row's cached copy, which a Discover row does not carry: the root check judges it. */
     cached?: CachedModelRepo;
   } = {},
 ): Promise<void> {
@@ -702,12 +704,10 @@ async function scanRowUpdates(
   );
 }
 
-/** A downloaded MLX repo: one whole checkpoint, or precision folders listed like quants. */
 function isCachedMlx(row: Row): boolean {
   return row.kind === "cached" && row.format === "mlx";
 }
 
-/** A downloaded MLX repo, as its cached row or as an on-device Discover or search row. */
 function onDeviceMlx(row: Row): boolean {
   return (
     isCachedMlx(row) ||
@@ -848,7 +848,7 @@ function useLogoFit(src: string): LogoFitResult | undefined {
   return fit;
 }
 
-// Fitted marks still differ in weight: spiky ones scale to the solid marks' ink coverage (4x measure).
+// Spiky marks are scaled up to match the solid marks' ink coverage.
 const OPTICAL_SCALE: Readonly<Record<string, number>> = {
   qwen: 1.05,
   anthropic: 1.06,
@@ -1060,12 +1060,10 @@ interface SourceTab {
   value: string;
   label: string;
   icon: ReactNode;
-  /** A coloured logo: faded, not greyed, while not shown. */
   brand?: boolean;
   /** Maker and connection tabs: draggable, past the pinned four. */
   movable?: boolean;
   logo?: string;
-  /** A connection whose logo another tab also wears. */
   cloudBadge?: boolean;
 }
 
@@ -1134,7 +1132,7 @@ function TabButton({
           onDropTarget(null);
         }}
         className={cn(
-          // Sized to the icon: outline glyphs run narrower than logos, so fixed boxes spaced them unevenly.
+          // Sized to the icon: fixed boxes spaced the narrower outline glyphs unevenly.
           "group/tab relative grid h-[calc(32px*var(--ui-space-scale,1))] shrink-0 place-items-center px-[calc(7.5px*var(--ui-space-scale,1))] transition-colors hover:text-foreground",
           shown ? "text-foreground" : "text-muted-foreground",
           dragging === tab.value && "opacity-40",
@@ -1236,7 +1234,6 @@ const FAVORITE_DROP_CUE = {
   top: `${FAVORITE_DROP_CUE_BASE} before:top-0`,
   bottom: `${FAVORITE_DROP_CUE_BASE} before:bottom-0`,
 } as const;
-// The favorites' drop line, stood upright between tabs.
 const TAB_DROP_CUE_BASE =
   "before:pointer-events-none before:absolute before:inset-y-[calc(6px*var(--ui-space-scale,1))] before:z-10 before:w-0 before:border-l-[1.5px] before:border-primary before:content-['']";
 const TAB_DROP_CUE = {
@@ -1553,7 +1550,7 @@ const FORMAT_DOT: Partial<Record<FormatFilter, string>> = {
   npu: "bg-format-npu",
 };
 
-// Modalities in, then out, then what the model does; Multilingual and Conversational are not modalities.
+// Order: input modalities, output modalities, then abilities.
 const CAPABILITY_ORDER: readonly Capability["key"][] = [
   "vision",
   "audio",
@@ -1617,7 +1614,7 @@ function ModelFacts({ facts }: { facts: readonly [string, ReactNode][] }) {
   );
 }
 
-// Scaled to the Vision eye's visual weight (sqrt of ink width x height, 16.7 of 24).
+// Scaled to the Vision eye's visual weight.
 const GLYPH_SCALE: Partial<Record<Capability["key"], string>> = {
   conversational: "scale-[0.86]",
   audio: "scale-[0.95]",
@@ -1668,7 +1665,7 @@ function modelFacts(
   }
   const task = row.gguf?.task ?? row.cached?.task ?? undefined;
   const id = row.lora?.baseModel ? `${row.lora.baseModel} ${row.id}` : row.id;
-  // The backend's own flags (projector, audio and video towers) beat the name, which only guesses.
+  // The backend's own flags beat the name, which only guesses.
   const vision =
     row.npu?.supports_vision ??
     row.gguf?.has_vision ??
@@ -1869,7 +1866,7 @@ function SectionHeader({
 const OPTION_ID = "composer-model-option";
 const NO_QUANTS: GgufVariantDetail[] = [];
 
-/** Re-renders a row only when `deps` change, which must cover everything its markup and handlers read. */
+/** `deps` must cover everything the row's markup and handlers read. */
 const MemoRow = memo(
   function MemoRow({ render }: { render: () => ReactNode; deps: unknown[] }) {
     return render();
@@ -1881,7 +1878,6 @@ const MemoRow = memo(
 const SEARCH_DEBOUNCE_MS = 250;
 type NavKey = "ArrowDown" | "ArrowUp" | "Enter";
 
-/** Holds the draft, so a keystroke re-renders this field and not every row. */
 function SearchField({
   value,
   onCommit,
@@ -1900,7 +1896,7 @@ function SearchField({
   const t = useT();
   const [draft, setDraft] = useState(value);
   const committed = useRef(value);
-  // A reset from outside (a new tab, a pick) replaces the draft; the echo of our own commit does not.
+  // An outside reset replaces the draft; the echo of our own commit must not.
   if (value !== committed.current) {
     committed.current = value;
     if (draft !== value) {
@@ -1966,14 +1962,35 @@ function SearchField({
   );
 }
 
-export function ComposerModelPicker({
+// Module-level: a closure made inside would hold the previous render's source and every closed panel before it.
+function pickerSource(
+  rawSource: ComposerModelPickerSource,
+  routeMediaPick: RefObject<
+    (id: string, meta: ModelSelectorChangeMeta) => boolean
+  >,
+  closeOnPick: RefObject<boolean>,
+): ComposerModelPickerSource {
+  return {
+    ...rawSource,
+    onPick: (id, meta) => {
+      if (!routeMediaPick.current(id, meta)) {
+        rawSource.onPick(id, meta);
+      }
+      if (closeOnPick.current) {
+        rawSource.onOpenChange(false);
+      }
+    },
+  };
+}
+
+export const ComposerModelPicker = memo(function ComposerModelPicker({
   side = "top",
   align = "end",
-}: { side?: "top" | "bottom"; align?: "start" | "end" }) {
+  gapAbove = PICKER_GAP,
+}: { side?: "top" | "bottom"; align?: "start" | "end"; gapAbove?: number }) {
   const t = useT();
   const rawSource = useComposerModelPickerSource();
-  // Chat cannot load an audio model, so its pick opens the page that runs it; a ref, as routing
-  // reads inventory this render has not built.
+  // Chat cannot load audio, so an audio pick opens its page; a ref, as routing needs inventory built later.
   const routeMediaPick = useRef<
     (id: string, meta: ModelSelectorChangeMeta) => boolean
   >(() => false);
@@ -1981,20 +1998,7 @@ export function ComposerModelPicker({
   const closeOnPick = useRef(false);
   closeOnPick.current = smallScreen;
   const source = useMemo(
-    () =>
-      rawSource
-        ? {
-            ...rawSource,
-            onPick: (id: string, meta: ModelSelectorChangeMeta) => {
-              if (!routeMediaPick.current(id, meta)) {
-                rawSource.onPick(id, meta);
-              }
-              if (closeOnPick.current) {
-                rawSource.onOpenChange(false);
-              }
-            },
-          }
-        : null,
+    () => rawSource && pickerSource(rawSource, routeMediaPick, closeOnPick),
     [rawSource],
   );
   const navigate = useNavigate();
@@ -2004,6 +2008,9 @@ export function ComposerModelPicker({
   );
   const browseOnly = source?.browseOnly === true;
   const hiddenIds = source?.hiddenIds;
+  const clearsTrigger = source?.clearsTrigger === true;
+  const onlyHere = source?.downloadsDisabled === true;
+  const first = source?.first;
   const runtimeCheckpoint = useChatRuntimeStore((s) => s.params.checkpoint);
   const runtimeVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
   const runtimeLoading = useChatRuntimeStore((s) => s.modelLoading);
@@ -2070,8 +2077,7 @@ export function ComposerModelPicker({
     setConfigStandalone(false);
   };
   const [expanded, setExpandedState] = useState(readExpanded);
-  // Phones skip the collapsed view: its toggle jumped under the thumb.
-  // From pointerdown: WebKit reports a tap's click as "mouse". A tap must not raise the keyboard.
+  // Set from pointerdown, as WebKit reports a tap's click as "mouse"; a tap must not raise the keyboard.
   const touchPress = useRef(false);
   // undefined: not checked yet since mount.
   const residentKeyRef = useRef<string | null | undefined>(undefined);
@@ -2155,7 +2161,6 @@ export function ComposerModelPicker({
     let frame = 0;
     const update = () => {
       frame = 0;
-      // Stuck once the row has pulled away from the eyebrow above it.
       const row = el.querySelector<HTMLElement>("[data-config-header-row]");
       const above = row?.previousElementSibling;
       const stuck =
@@ -2221,7 +2226,7 @@ export function ComposerModelPicker({
       void refreshInventoryIfOlderThan(INVENTORY_FRESHNESS_WINDOW_MS);
     }
   }, [open, refreshInventoryIfOlderThan]);
-  // An on-device Discover row has no cached row of its own; its checks and updates use that copy.
+  // An on-device Discover row has no cached row; its checks and updates use the cached copy.
   const cachedModelById = useMemo(
     () =>
       new Map(
@@ -2245,7 +2250,7 @@ export function ComposerModelPicker({
       : undefined,
   );
   const npuModels = npuCatalog?.models ?? null;
-  // The picker stays mounted, so a conversion made on the Export page lists only on a fresh read.
+  // The picker stays mounted, so Export page conversions list only on a fresh read.
   const npuReady = npuStatus?.supported === true && npuStatus.ready === true;
   useEffect(() => {
     if (open && npuReady) void refreshNpuModels();
@@ -2323,8 +2328,7 @@ export function ComposerModelPicker({
         map.set(id, listedFits.get(id) ?? null);
         continue;
       }
-      // Judged by its smallest quant: a repo is flagged only when nothing in it could run. The
-      // search's size is the unquantized weights (~2 bytes a parameter), so it is scaled down too.
+      // Flag a repo only if its smallest quant cannot run; search sizes are unquantized (~2 bytes/param).
       const params = r.totalParams ?? paramsFromId(r.id);
       map.set(
         id,
@@ -2341,7 +2345,7 @@ export function ComposerModelPicker({
   const noteListedFit = useCallback(
     (repoId: string, list: GgufVariantDetail[]) => {
       const id = repoId.toLowerCase();
-      // As its quant rows read: one with no warning (it fits, or runs from RAM) clears the repo.
+      // A quant that fits or runs from RAM clears the repo, matching the quant rows.
       const runs = list.some((v) => {
         const fit = classifyVariantFitOnCard(quantBudget.fitOf, v, 0);
         return fit === "fits" || fit === "ram";
@@ -2355,7 +2359,6 @@ export function ComposerModelPicker({
     },
     [quantBudget, hubFit],
   );
-  // Non-GGUF rows have no quant to size: the header picker's checkpoint rule judges them.
   const hubCheckpointFits = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const r of hubResults) {
@@ -2429,7 +2432,7 @@ export function ComposerModelPicker({
   const checkpointEngine = useCheckpointEngineInstalled(open);
   const loadsCpuCheckpoints = usePlatformStore((s) => s.isCpuTrainingHost());
   const recommended = useMemo<ModelOption[]>(() => {
-    // The header picker's runtime gate; vLLM loads compressed-tensors checkpoints the gate refuses.
+    // vLLM loads compressed-tensors checkpoints that this gate refuses.
     const supported = (r: (typeof hubResults)[number]) =>
       classifyUnslothSupport({
         modelId: r.id,
@@ -2464,7 +2467,6 @@ export function ComposerModelPicker({
             servesMlx,
             loadsCpuCheckpoints,
           ) ||
-            // The browse gates still apply.
             (discoverListsCheckpoints(
               isMac,
               formatFilter,
@@ -2498,7 +2500,7 @@ export function ComposerModelPicker({
     ) {
       return fromHub;
     }
-    // Offline or failed search only: during the first page it flashed before the Hub rows.
+    // Fall back only offline or on a failed search, else it flashes before the Hub rows.
     if (online && hubFirstLoad) {
       return [];
     }
@@ -2530,6 +2532,15 @@ export function ComposerModelPicker({
     [hubResults],
   );
   const loraModels = source?.loraModels;
+  const lorasFromChatStore = source?.lorasFromChatStore === true;
+  const loraRefresh = useChatRuntimeStore((s) =>
+    lorasFromChatStore ? s.loraRefresh : 0,
+  );
+  // Changes on each refresh of the fine-tunes, even if no row did.
+  const loraList = useMemo(
+    () => ({ loraModels, loraRefresh }),
+    [loraModels, loraRefresh],
+  );
   const externalModels = source?.externalModels;
 
   // The inventory often reports an audio GGUF as text-generation; the audio catalog's task wins.
@@ -2716,7 +2727,7 @@ export function ComposerModelPicker({
       });
     }
     device.push(...npuPickerRows(npuModels, true));
-    // Local models load by path and two files can share a name, so the checkpoint is the identity.
+    // Local models load by path and names can repeat, so the checkpoint is the identity.
     const servedAs = (m: (typeof loadedModels)[number]) => m.checkpoint ?? m.id;
     const selected = servedId.toLowerCase();
     const loaded = new Map<string, (typeof loadedModels)[number]>();
@@ -2876,7 +2887,6 @@ export function ComposerModelPicker({
     const isGguf = Boolean(meta.isGguf || meta.ggufFilename);
     const gguf = inventory.cachedGguf.find((c) => c.repo_id === id);
     const cached = inventory.cachedModels.find((c) => c.repo_id === id);
-    // Only trained rows carry it in meta; a cached repo's comes from the inventory.
     const audioType = meta.audioType ?? gguf?.audio_type ?? cached?.audio_type;
     if (
       page === "audio" &&
@@ -2923,11 +2933,11 @@ export function ComposerModelPicker({
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new inventory is the trigger, not an input.
   const quantsEpoch = useMemo(
     () => ({ open }),
-    [open, inventory.cachedGguf, loraModels],
+    [open, inventory.cachedGguf, loraList],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: cache invalidation restarts the scan.
   useEffect(() => {
-    // Asks the Hub about every repo: preloaded rows alone must not spend its rate limit.
+    // This asks the Hub about every repo, so preloaded rows alone must not trigger it.
     if (!(online && everOpened)) {
       return;
     }
@@ -2971,9 +2981,9 @@ export function ComposerModelPicker({
     return () => {
       live = false;
     };
-  }, [online, everOpened, rows, scanVersion, cachedModelById]);
+  }, [online, everOpened, rows, loraList, scanVersion, cachedModelById]);
   const cachedRefresh = useDeviceInventoryStore((s) => s.cachedGguf.refreshedAt);
-  // One read per row for each refresh of its list; a later read of the row replaces an earlier one.
+  // A later read of a row replaces an earlier one.
   const quantReads = useRef(new Map<string, QuantRead>());
   useEffect(() => {
     if (!open) {
@@ -2998,7 +3008,7 @@ export function ComposerModelPicker({
       if (!target || !(local || row.kind === "gguf")) {
         return [];
       }
-      const list = local ? loraModels : cachedRefresh;
+      const list = local ? loraList : cachedRefresh;
       const last = quantReads.current.get(row.key);
       // Null while a rescan is pending: its answer, not this moment, is when to read again.
       if (last && (last.list === list || list === null)) {
@@ -3014,28 +3024,20 @@ export function ComposerModelPicker({
       if (found.length === 0) {
         return;
       }
-      setDiskQuants((prev) => {
-        const next = new Map(prev);
-        for (const [key, list] of found) {
-          if (list) {
-            next.set(key, list);
-          } else if (!next.has(key)) {
-            next.set(key, []);
-          }
-        }
-        return next;
-      });
-      setDevicePartials((prev) => {
-        const next = new Map(prev);
-        for (const [key, , partials] of found) {
-          if (partials?.length) {
-            next.set(key, partials);
-          } else if (partials) {
-            next.delete(key);
-          }
-        }
-        return next;
-      });
+      setDiskQuants((prev) =>
+        mergeChanged(
+          prev,
+          found.map(([key, list]) => [key, list ?? prev.get(key) ?? []]),
+        ),
+      );
+      setDevicePartials((prev) =>
+        mergeChanged(
+          prev,
+          found.flatMap(([key, , partials]) =>
+            partials ? [[key, partials.length ? partials : undefined]] : [],
+          ),
+        ),
+      );
     };
     void (async () => {
       const missed: typeof queue = [];
@@ -3074,7 +3076,7 @@ export function ComposerModelPicker({
         () => true,
       );
     })();
-  }, [open, prefetch, rows, cachedRefresh, loraModels]);
+  }, [open, prefetch, rows, cachedRefresh, loraList]);
 
   const isFavorite = useCallback(
     (row: Row) =>
@@ -3109,7 +3111,6 @@ export function ComposerModelPicker({
         brand: true,
         movable: true,
         logo: maker.logoPath,
-        // Solid marks read larger than the outline glyphs at one size, so tabs draw them at 15px.
         icon: (
           <MakerMark
             provider={maker}
@@ -3125,7 +3126,7 @@ export function ComposerModelPicker({
   const [draggingTab, setDraggingTab] = useState<string | null>(null);
   const [tabDrop, setTabDrop] = useState<TabDrop | null>(null);
   const tabs = useMemo<SourceTab[]>(() => {
-    // Scaled (not resized, which would move the tab gaps) to a little under the logos' 15px of ink.
+    // Scaled, because resizing would move the tab gaps.
     const glyph = (icon: typeof StarIcon, scale: string) => (
       <HugeiconsIcon
         icon={icon}
@@ -3139,11 +3140,15 @@ export function ComposerModelPicker({
         label: t("composerModelPicker.tabs.favorites"),
         icon: glyph(StarIcon, "scale-[1.1]"),
       },
-      {
-        value: RECOMMENDED_TAB,
-        label: t("composerModelPicker.tabs.discover"),
-        icon: glyph(Navigation05Icon, "scale-[1.1]"),
-      },
+      ...(onlyHere
+        ? []
+        : [
+            {
+              value: RECOMMENDED_TAB,
+              label: t("composerModelPicker.tabs.discover"),
+              icon: glyph(Navigation05Icon, "scale-[1.1]"),
+            },
+          ]),
       {
         value: DEVICE_TAB,
         label: t("composerModelPicker.tabs.onDevice"),
@@ -3188,7 +3193,6 @@ export function ComposerModelPicker({
         (logos.get(t.logo) ?? 0) > 1
       ) {
         t.cloudBadge = true;
-        // The maker's own mark, so the pair match in size and differ only by the cloud.
         const twin = out.find(
           (m) => m.value.startsWith(MAKER_PREFIX) && m.logo === t.logo,
         );
@@ -3210,7 +3214,7 @@ export function ComposerModelPicker({
       )
       .map(({ t }) => t);
     return [...pinned, ...movable];
-  }, [externalModels, makerTabs, connectionsOn, tabOrder, t]);
+  }, [externalModels, makerTabs, connectionsOn, onlyHere, tabOrder, t]);
   const moveTab = (from: string, to: TabDrop) => {
     const order = tabs.filter((t) => t.movable).map((t) => t.value);
     const at = order.indexOf(from);
@@ -3300,7 +3304,9 @@ export function ComposerModelPicker({
             : null) ??
           (chosen?.tab === RECOMMENDED_TAB ? DEVICE_TAB : chosen?.tab) ??
           DEVICE_TAB)
-        : RECOMMENDED_TAB);
+        : onlyHere
+          ? DEVICE_TAB
+          : RECOMMENDED_TAB);
   useEffect(() => {
     setOnRecommended(viewed === RECOMMENDED_TAB);
   }, [viewed]);
@@ -3315,7 +3321,6 @@ export function ComposerModelPicker({
   );
   const [deviceSort, setDeviceSort] = useState<DeviceSort>("recent");
   const [deviceSortDesc, setDeviceSortDesc] = useState(DEVICE_SORT_DESC.recent);
-  // Stamped here too: the header picker that used to record chat loads is gone from Chat.
   const loadTimes = useModelLoadTimes(
     loadStampId(checkpoint, isExternalModelId(checkpoint) || source?.loaded),
   );
@@ -3331,7 +3336,7 @@ export function ComposerModelPicker({
     ),
     open && viewed === RECOMMENDED_TAB,
   );
-  // A plain checkpoint's size comes from the listing; MLX needs its file listing.
+  // MLX sizes need the file listing, not the Hub listing's estimate.
   const hubListedSizes = useMemo(() => {
     const map = new Map<string, number>();
     for (const r of hubResults) {
@@ -3395,7 +3400,7 @@ export function ComposerModelPicker({
     budgetFraction,
   ]);
   const foundRows = useMemo(() => {
-    // Discover rows are the Hub's answer to this very query ("google" finds unsloth/gemma-*).
+    // Discover rows are the Hub's answer to this query, even without a text match.
     const hubAnswered =
       viewed === RECOMMENDED_TAB &&
       hubQuery !== "" &&
@@ -3434,7 +3439,6 @@ export function ComposerModelPicker({
     }
     const favoritesFirst = (list: Row[]) =>
       [...list].sort((a, b) => Number(isFavorite(b)) - Number(isFavorite(a)));
-    // A maker's tab reads like On Device's default: favorites, then last loaded or downloaded.
     if (viewed.startsWith(MAKER_PREFIX)) {
       return favoritesFirst(sortDeviceRows(found, "recent", lastLoaded));
     }
@@ -3589,7 +3593,6 @@ export function ComposerModelPicker({
       store.endPinnedConnectedDrag(true);
     },
   });
-  // No thinking controls: nothing to collapse to, whatever the quants.
   const ownsReasoning = !pane || pane.reasoningPane !== undefined;
   const noThinking =
     !modelLoading &&
@@ -3598,8 +3601,8 @@ export function ComposerModelPicker({
       : reasoning.supportsReasoning ||
         reasoning.supportsPreserve ||
         reasoning.supportsFast);
-  const isExpanded = expanded || !chosenName || noThinking || smallScreen;
-  // Stored, so the next pick does not load into the collapsed view. Chat's own choice only.
+  const isExpanded = expanded || !chosenName || noThinking || smallScreen || first !== undefined;
+  // Stored so the next pick does not load collapsed; only for Chat's own choice.
   useEffect(() => {
     if (!pane && noThinking && !expanded) {
       setExpanded(true);
@@ -3615,7 +3618,7 @@ export function ComposerModelPicker({
     setQuery("");
   }, []);
 
-  // Before the inventory lands there is no row: trust residency, since an image load can release the model.
+  // Before the inventory lands, trust residency, since an image load can release the model.
   const chosenLoaded = pane
     ? pane.loaded === true && Boolean(checkpoint)
     : Boolean(
@@ -3667,7 +3670,7 @@ export function ComposerModelPicker({
     !pane && Boolean(checkpoint && isExternalModelId(checkpoint));
   const chosenEjectable = chosenLoaded || chosenExternal;
   // A Compare pane ejects nothing, and the API page only once its load has settled.
-  const canEject = !pane || pane.loaded === true;
+  const canEject = !pane || pane.loaded === true || pane.ejectsAny === true;
   const eject = (row: Row) => {
     source?.eject(ejectTargetId(row, chosen?.id, servedId));
   };
@@ -3687,7 +3690,7 @@ export function ComposerModelPicker({
     openModelCard(row);
   };
 
-  // A Discover repo on disk loads its cached copy; without isDownloaded it stages a download.
+  // Without isDownloaded, a Discover repo already on disk stages a download.
   const wholeHubMeta = (row: Row): ModelSelectorChangeMeta => {
     const id = row.id.toLowerCase();
     const device = row.onDevice
@@ -3711,7 +3714,7 @@ export function ComposerModelPicker({
     return pickSeq.current;
   };
 
-  // Close, tab change or unmount abandons a resolving quant; not pickSeq, so an NPU download still loads.
+  // Close, tab change or unmount abandons a resolving quant; not pickSeq, so NPU downloads still load.
   const resolveGen = useRef(0);
   const pickQuantRow = async (
     row: Row,
@@ -3894,7 +3897,7 @@ export function ComposerModelPicker({
     },
     [],
   );
-  // A listing still in flight at close or tab change must not pick (and download) its lone quant.
+  // A listing still in flight at close or tab change must not pick and download its lone quant.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `open` and `viewed` are the triggers.
   useEffect(() => {
     resolveGen.current += 1;
@@ -3972,7 +3975,6 @@ export function ComposerModelPicker({
     });
   };
 
-  // On Device only: Discover's own offer already lists a partial quant.
   const partialsOf = (row: Row) =>
     row.tab === DEVICE_TAB && !row.partial && viewed !== RECOMMENDED_TAB
       ? (devicePartials.get(row.inventoryKey ?? row.key) ?? NO_QUANTS)
@@ -3981,7 +3983,7 @@ export function ComposerModelPicker({
     (deviceQuants.get(row.inventoryKey ?? row.key)?.length ?? 0) +
     partialsOf(row).length;
 
-  // The disk read cannot see newer uploads: an open quant list asks the Hub once, as the header picker did.
+  // The disk read cannot see newer uploads, so an open quant list asks the Hub once.
   const updatesReadAt = useRef(new Map<string, object>());
   const updateEpoch = useMemo(
     () => ({ quantsEpoch, scanVersion }),
@@ -4035,8 +4037,7 @@ export function ComposerModelPicker({
   const downloadUnloadableMlx = (row: Row) => {
     const note = t("composerModelPicker.toasts.mlxMacOnly");
     resetView();
-    // On Device rows carry no onDevice flag, and a local row's id is a path: only a Hub repo not yet on
-    // disk, or a cached partial to resume, starts a download.
+    // Only a Hub repo not yet on disk, or a cached partial to resume, starts a download.
     const downloads =
       (row.kind === "hub" && !row.onDevice) ||
       (row.kind === "cached" && row.partial === true);
@@ -4087,8 +4088,7 @@ export function ComposerModelPicker({
       target !== null &&
       row.kind === "gguf" &&
       useChatRuntimeStore.getState().showAllQuantizations;
-    // Discover always offers its quants, even with one on disk: that one is ticked, not loaded unasked.
-    // A cached MLX repo offers its precisions, as the header picker did; a plain snapshot loads whole.
+    // Discover always offers its quants, so one already on disk is not loaded unasked.
     if (
       target &&
       !row.favoriteQuant &&
@@ -4123,7 +4123,7 @@ export function ComposerModelPicker({
       try {
         await pickQuantRow(
           row,
-          // A pinned quant no longer on disk downloads again, as from the header picker.
+          // A pinned quant no longer on disk downloads again.
           row.favoriteQuant && row.kind === "gguf"
             ? { ...target, remote: true, everyQuant: true }
             : target,
@@ -4226,7 +4226,7 @@ export function ComposerModelPicker({
   const dropsDown = openSide === "bottom";
   // Layout effect: the first painted frame must already have the measured offset.
   useLayoutEffect(() => {
-    if (!(open && dropsDown && panel)) {
+    if (!(open && dropsDown && panel) || clearsTrigger) {
       return;
     }
     const place = () => {
@@ -4245,7 +4245,7 @@ export function ComposerModelPicker({
       observer.disconnect();
       window.removeEventListener("resize", place);
     };
-  }, [open, dropsDown, panel]);
+  }, [open, dropsDown, panel, clearsTrigger]);
   // The open-time rect is stale once the trigger moves or lays out late.
   useEffect(() => {
     const trigger = triggerRef.current;
@@ -4281,10 +4281,14 @@ export function ComposerModelPicker({
     setSeenOpen(open);
     setConfigTarget(null);
     if (open) {
-      // Here, not in onOpenChange: the shortcut, tour and the Hub's Run open it from outside.
+      // Not in onOpenChange: the shortcut, tour and the Hub's Run open it from outside.
       const trigger = triggerRef.current;
       const rect = trigger?.getBoundingClientRect() ?? null;
-      setOpenSide(pickerSide(side, rect, window.innerHeight));
+      setOpenSide(
+        clearsTrigger
+          ? roomierSide(rect, window.innerHeight)
+          : pickerSide(side, rect, window.innerHeight),
+      );
       setDropOffset(PICKER_GAP);
       const scale = trigger
         ? Number.parseFloat(
@@ -4343,7 +4347,7 @@ export function ComposerModelPicker({
     }
   }, [configRequest, adoptedRequestId, onConfigRequestAdopted]);
 
-  // A new search or tab restarts the highlight; declared before the effect that seats `active`.
+  // Must stay declared before the effect that seats `active`.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `query` and `viewed` are the triggers.
   useEffect(() => {
     setHighlight(false);
@@ -4357,7 +4361,7 @@ export function ComposerModelPicker({
     if (highlightRef.current) {
       return;
     }
-    // Discover is a browse list: it opens at its top, not scrolled to the chosen model.
+    // Discover is a browse list: it opens at its top, not at the chosen model.
     const at =
       viewed === RECOMMENDED_TAB
         ? -1
@@ -4477,7 +4481,6 @@ export function ComposerModelPicker({
             row: 0,
             run: () => connectFrom(),
           },
-          // Agents settings are the owner's, so a managed account is not offered them.
           ...(isOwner
             ? [
                 {
@@ -4599,7 +4602,7 @@ export function ComposerModelPicker({
   };
   const ejectsAll = loadedModels.length > 1;
 
-  // A favorite precision folder lists from disk when the Hub refuses the repo, as a GGUF favorite's quant does.
+  // A favorite precision folder lists from disk when the Hub refuses the repo.
   const favoriteListingOnDisk = async (row: Row, target: QuantTarget) => {
     const favorite = row.favoriteQuant?.toLowerCase();
     if (!favorite || !onDeviceMlx(row)) {
@@ -4631,7 +4634,7 @@ export function ComposerModelPicker({
           }
           throw err;
         });
-      // A complete cached snapshot with no precision folder on disk is one checkpoint: skip the Hub listing.
+      // A complete cached snapshot with no precision folder is one checkpoint: skip the Hub listing.
       let listing =
         row.kind === "cached" && !row.partial && !row.favoriteQuant
           ? await listed({ ...target, remote: false, everyQuant: false })
@@ -4639,7 +4642,7 @@ export function ComposerModelPicker({
       if (listing === undefined || listing?.mlx) {
         listing =
           (await listed(
-            // As a pick: a pinned quant is resolved even once it is gone from disk; Discover lists every precision.
+            // A pinned quant is resolved even if gone from disk; Discover lists every precision.
             (row.favoriteQuant && row.kind === "gguf") ||
               (row.kind === "hub" && mlxRepo)
               ? { ...target, remote: true, everyQuant: true }
@@ -4689,7 +4692,7 @@ export function ComposerModelPicker({
       return cachedMeta(row);
     }
     if (row.kind === "loaded") {
-      // A standalone .gguf keys its settings by the bare path, as residentModelConfigTarget does.
+      // A standalone .gguf keys its settings by the bare path.
       return isStandaloneGgufPath(row.id)
         ? { ...residentMeta(row), ggufVariant: undefined, isGguf: true }
         : residentMeta(row);
@@ -4889,12 +4892,18 @@ export function ComposerModelPicker({
     };
   };
 
+  const hasConnectedSettings = (row: Row) =>
+    source?.connectedSettings === undefined || source.connectedSettings?.id === row.id;
   const openConnectedSettings = (
     row: Row,
     view: "settings" | "info" = "settings",
   ) => {
     // The dialog sits outside the panel, which would take its clicks as a dismiss.
     setOpen(false);
+    if (view === "settings" && source?.connectedSettings) {
+      source.connectedSettings.open();
+      return;
+    }
     setConnectedSettings({ row, view });
   };
   // Not navigator.clipboard: undefined in the desktop shell and over plain HTTP.
@@ -4907,7 +4916,6 @@ export function ComposerModelPicker({
     }
   };
 
-  // Folder models carry their store and path only in the inventory listing.
   const localInfo = useMemo(
     () => new Map(inventory.localModels.map((m) => [m.id, m])),
     [inventory.localModels],
@@ -5011,7 +5019,7 @@ export function ComposerModelPicker({
           false,
           together,
         );
-        // As the header picker: another remembered folder may still hold a pinned quant.
+        // Another remembered folder may still hold a pinned quant.
         if (row.gguf && isChatGgufTask(row.gguf.task)) {
           await reconcileGgufPinsAfterDelete(repo.repo_id, token);
         } else {
@@ -5097,7 +5105,6 @@ export function ComposerModelPicker({
     const pressHeaderUpdate = headerUpdates.length === 1
       ? pressUpdateFor(row, headerUpdates[0])
       : undefined;
-    // Known without a quant listing, for Reset run settings and the gear's saved state.
     const savedMeta = savedVariant
       ? ggufMeta(row, savedVariant, true, true, row.gguf?.has_vision)
       : row.kind === "cached" && onDisk.length === 0 && !row.partial
@@ -5110,7 +5117,6 @@ export function ComposerModelPicker({
       : undefined;
     const quantsOpen =
       !row.favoriteQuant && manyQuants && quantsOpenFor(row.key);
-    // Discover GGUFs star by quant; a multi-quant device row stars the repo.
     const canStar = !(
       quiet ||
       (row.kind === "hub" && Boolean(row.hub?.isGguf))
@@ -5118,7 +5124,7 @@ export function ComposerModelPicker({
     const actionClass =
       "opacity-0 transition-opacity group-hover/row:opacity-100 group-data-[active=true]/row:opacity-100 group-data-[current=true]/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100";
     const rowActive = highlight && index === active;
-    const rowCurrent = isChosen || Boolean(row.loaded);
+    const rowCurrent = isChosen || (Boolean(row.loaded) && !pane?.ejectsAny);
     const rowEl = (
       <MemoRow
         key={row.key}
@@ -5129,6 +5135,7 @@ export function ComposerModelPicker({
           favorite,
           rowActive,
           offerOpen,
+          partials,
           onDisk,
           updateCandidates,
           resolving === row.key,
@@ -5163,7 +5170,7 @@ export function ComposerModelPicker({
             data-row-index={index}
             data-active={rowActive ? "true" : undefined}
             data-current={rowCurrent ? "true" : undefined}
-            // Shared with the header picker's rows: the Playwright drivers select by these.
+            // The Playwright drivers select rows by these attributes.
             data-model-picker-option=""
             data-model-picker-active-option={rowActive ? "true" : undefined}
             title={row.npu ? (npuRowTooltip(row.npu) ?? undefined) : undefined}
@@ -5295,7 +5302,6 @@ export function ComposerModelPicker({
             {row.kind === "npu" &&
             !npuProgress &&
             !(row.section === "npu" && listSections.includes("npu")) ? (
-              // Under the NPU header the header says it; Exported and Favorites have no such header.
               <span className="shrink-0 text-ui-12 text-muted-foreground">
                 {t(NPU_TAG_TEXT[NPU_CATALOG_TAG])}
               </span>
@@ -5387,7 +5393,6 @@ export function ComposerModelPicker({
                             },
                           ]
                         : []),
-                      // One update has the menu's own entry; several each get theirs.
                       ...(headerUpdates.length > 1
                         ? headerUpdates.flatMap((variant) => {
                             const press = pressUpdateFor(row, variant);
@@ -5465,18 +5470,22 @@ export function ComposerModelPicker({
                         : undefined
                     }
                     items={[
-                      {
-                        key: "model-settings",
-                        label: t("composerModelPicker.row.modelSettings"),
-                        icon: (
-                          <HugeiconsIcon
-                            icon={Settings01Icon}
-                            strokeWidth={1.75}
-                            className="size-icon"
-                          />
-                        ),
-                        onSelect: () => openConnectedSettings(row),
-                      },
+                      ...(hasConnectedSettings(row)
+                        ? [
+                            {
+                              key: "model-settings",
+                              label: t("composerModelPicker.row.modelSettings"),
+                              icon: (
+                                <HugeiconsIcon
+                                  icon={Settings01Icon}
+                                  strokeWidth={1.75}
+                                  className="size-icon"
+                                />
+                              ),
+                              onSelect: () => openConnectedSettings(row),
+                            },
+                          ]
+                        : []),
                       {
                         key: "model-info",
                         label: t("composerModelPicker.row.modelInfo"),
@@ -5506,13 +5515,15 @@ export function ComposerModelPicker({
                     iconClassName="composer-row-dots"
                     contentClassName="composer-row-menu"
                   />
-                  <ModelLoadSettingsAction
-                    ariaLabel={t("composerModelPicker.row.settingsFor", { name: row.label })}
-                    tooltip={t("composerModelPicker.row.modelSettings")}
-                    onConfigure={() => openConnectedSettings(row)}
-                    className={cn(ACTION_ROUND, actionClass, TOUCH_IN_MENU)}
-                    iconClassName="composer-row-icon"
-                  />
+                  {hasConnectedSettings(row) ? (
+                    <ModelLoadSettingsAction
+                      ariaLabel={t("composerModelPicker.row.settingsFor", { name: row.label })}
+                      tooltip={t("composerModelPicker.row.modelSettings")}
+                      onConfigure={() => openConnectedSettings(row)}
+                      className={cn(ACTION_ROUND, actionClass, TOUCH_IN_MENU)}
+                      iconClassName="composer-row-icon"
+                    />
+                  ) : null}
                 </>
               ) : null}
               {canStar ? (
@@ -5563,7 +5574,7 @@ export function ComposerModelPicker({
       : undefined;
     const memoryBar =
       showMemoryBar && row.kind === "gguf" && memoryQuant ? (
-        // Draws nothing where VRAM is not a ceiling (Apple, shared iGPU memory), so no wrapper.
+        // Draws nothing where VRAM is not a ceiling, so no wrapper.
         <ModelMemoryBarFor
           key={`memory:${row.key}`}
           repoId={row.id}
@@ -5866,7 +5877,6 @@ export function ComposerModelPicker({
     );
   };
 
-  /** An interrupted quant beside loadable ones: picking it resumes the download, its menu deletes it. */
   const renderPartialQuants = (row: Row, list: GgufVariantDetail[]) => (
     <div className="flex shrink-0 flex-col">
       {list.map((variant) =>
@@ -6041,7 +6051,7 @@ export function ComposerModelPicker({
     );
   };
 
-  // Until the device inventory or the Hub answers, an empty list is unknown, not "no models".
+  // Until the inventory or Hub answers, an empty list is unknown, not "no models".
   const listLoading =
     viewed === RECOMMENDED_TAB
       ? online && (hubSearch.isLoading || query.trim() !== hubQuery)
@@ -6281,7 +6291,6 @@ export function ComposerModelPicker({
     </>
   );
   const viewedTab = tabs.find((t) => t.value === viewed);
-  // Only when the tab changes, so a sideways scroll of the user's own is left alone.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `viewed` is the trigger; the DOM holds the selection.
   useEffect(() => {
     tabStrip
@@ -6348,7 +6357,6 @@ export function ComposerModelPicker({
                     }}
                     className={cn(
                       "grid h-[calc(18px*var(--ui-space-scale,1))] shrink-0 cursor-pointer place-items-center rounded-full transition-colors hover:bg-[rgb(0_0_0_/_calc(0.1*var(--contrast-wash-gain,1)))] dark:hover:bg-[rgb(255_255_255_/_calc(0.1*var(--contrast-wash-gain,1)))] [@media(hover:none)]:pointer-events-none",
-                      // No logo: the eject slot is zero-width until hover (-mr cancels the gap).
                       hasRowMark(chosenMark)
                         ? "-m-0.5 w-[calc(18px*var(--ui-space-scale,1))]"
                         : "-my-0.5 -mr-1.5 w-0 overflow-hidden group-hover/chip:-mx-0.5 group-hover/chip:w-[calc(18px*var(--ui-space-scale,1))]",
@@ -6379,7 +6387,7 @@ export function ComposerModelPicker({
                   {chosenVariant}
                 </span>
               ) : null}
-              {(chosenName || modelLoading || pending) && !pane ? null : (
+              {(pane ? pane.chevron === false : chosenName || modelLoading || pending) ? null : (
                 <HugeiconsIcon
                   icon={ChevronDownStandardIcon}
                   strokeWidth={1.75}
@@ -6415,7 +6423,7 @@ export function ComposerModelPicker({
         align={align}
         alignOffset={alignOffset}
         ref={setPanel}
-        sideOffset={dropsDown ? dropOffset : PICKER_GAP}
+        sideOffset={dropsDown ? dropOffset : gapAbove}
         data-composer-model-picker=""
         style={
           {
@@ -6446,7 +6454,7 @@ export function ComposerModelPicker({
         className={cn(
           monoIcons && "picker-mono",
           "unsloth-plus-menu composer-model-picker relative w-(--composer-picker-w) gap-0 overflow-hidden p-2",
-          openSide !== "bottom" &&
+          (openSide !== "bottom" || clearsTrigger) &&
             "[--picker-floor:var(--radix-popover-content-available-height)]",
           configTarget || isExpanded
             ? "h-(--composer-picker-min-h) max-h-[var(--picker-floor,calc(100dvh-16px))]"
@@ -6526,7 +6534,6 @@ export function ComposerModelPicker({
                 aria-label={t("composerModelPicker.tabs.listLabel")}
                 className="composer-tab-strip flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
                 onWheel={(event) => {
-                  // A mouse wheel scrolls the tabs sideways; a trackpad already does.
                   if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
                     event.currentTarget.scrollLeft += event.deltaY;
                   }
@@ -6546,7 +6553,7 @@ export function ComposerModelPicker({
                   />
                 ))}
               </div>
-              {(!pane || pane.loaded) &&
+              {canEject &&
               (chosenEjectable || loadedModels.length > 0) &&
               !pending &&
               !modelLoading ? (
@@ -6661,7 +6668,6 @@ export function ComposerModelPicker({
                       <HugeiconsIcon
                         icon={FilterMailIcon}
                         strokeWidth={1.75}
-                        // Lifts the glyph's ink 0.5px to centre.
                         className="size-4 -translate-y-[0.5px]"
                       />
                       {deviceFormat !== "all" ? (
@@ -6673,7 +6679,6 @@ export function ComposerModelPicker({
                   <DropdownMenuLabel className={MENU_LABEL}>
                     {t("composerModelPicker.sort.label")}
                   </DropdownMenuLabel>
-                  {/* As Library's columns: choosing the active sort again flips it. */}
                   <DropdownMenuRadioGroup value={deviceSort}>
                     {(Object.keys(DEVICE_SORT_LABEL) as DeviceSort[]).map(
                       (key) => {
@@ -6864,6 +6869,23 @@ export function ComposerModelPicker({
                 </Hint>
               ) : null}
             </div>
+            {first && !query ? (
+              <button
+                type="button"
+                aria-pressed={first.selected}
+                onClick={() => {
+                  setOpen(false);
+                  first.onPick();
+                }}
+                className={cn(
+                  "mt-2 flex h-[calc(32px*var(--ui-space-scale,1))] shrink-0 cursor-pointer items-center rounded-full px-3 text-left text-ui-14 transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:h-10",
+                  first.selected && CURRENT_ROW_BG,
+                )}
+                data-picker-first=""
+              >
+                <span className="min-w-0 truncate">{first.label}</span>
+              </button>
+            ) : null}
             <div
               ref={attachList}
               id="composer-model-picker-list"
@@ -6896,7 +6918,6 @@ export function ComposerModelPicker({
               aria-expanded={false}
               aria-label={t("composerModelPicker.showAll", { name: chosenName })}
               onClick={expand}
-              // 1px up, matching the gap above the first control below the line.
               className="flex min-w-0 flex-1 items-center gap-2.5 self-stretch pr-3 pb-[calc(2px*var(--ui-space-scale,1))] pl-3 text-left text-ui-14"
             >
               {pending || modelLoading ? (
@@ -7096,4 +7117,4 @@ export function ComposerModelPicker({
       />
     </Popover>
   );
-}
+});

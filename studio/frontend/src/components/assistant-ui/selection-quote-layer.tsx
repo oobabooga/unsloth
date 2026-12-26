@@ -39,6 +39,7 @@ import { useVoiceSettingsStore } from "@/features/settings/stores/voice-settings
 import { useT } from "@/i18n";
 import { ReadAloudIcon } from "@/lib/action-bar-icons";
 import { cn } from "@/lib/utils";
+import { swapFormulas } from "./thread-fast-copy";
 
 const REPLY_SELECTOR = ".aui-assistant-message-content";
 const EDITABLE_SELECTOR =
@@ -49,6 +50,13 @@ const PAD = 5;
 
 type Picked = { text: string; range: Range };
 
+function sameEnds(a: Range, b: Range): boolean {
+  return (
+    a.compareBoundaryPoints(Range.START_TO_START, b) === 0 &&
+    a.compareBoundaryPoints(Range.END_TO_END, b) === 0
+  );
+}
+
 export function pickReplySelection(
   viewport: Element,
   selection: Selection | null,
@@ -57,7 +65,7 @@ export function pickReplySelection(
     return null;
   }
   const selected = selection.getRangeAt(0);
-  // A whole-paragraph selection ends inside the next block, often a tool row's button.
+  // A paragraph selection ends inside the next block, often a button.
   const texts = selectedTextNodes(selected).filter(
     (text) => !text.parentElement?.closest(EDITABLE_SELECTOR),
   );
@@ -82,15 +90,32 @@ export function pickReplySelection(
     last,
     last === selected.endContainer ? selected.endOffset : last.length,
   );
-  if (
-    range.compareBoundaryPoints(Range.START_TO_START, selected) !== 0 ||
-    range.compareBoundaryPoints(Range.END_TO_END, selected) !== 0
-  ) {
+  if (!sameEnds(range, selected)) {
     selection.removeAllRanges();
     selection.addRange(range);
   }
   const text = normalizeQuoteText(selection.toString());
   return text ? { text, range: range.cloneRange() } : null;
+}
+
+// Only when a button is pressed: swapping formulas moves the selection for a moment.
+function quoteText({ text, range }: Picked): string {
+  const selection = document.getSelection();
+  if (!selection || range.collapsed) {
+    return text;
+  }
+  // A tap on the toolbar can clear it, and a key can have moved it.
+  if (selection.rangeCount !== 1 || !sameEnds(range, selection.getRangeAt(0))) {
+    selection.removeAllRanges();
+    selection.addRange(range.cloneRange());
+  }
+  const putFormulasBack = swapFormulas(selection);
+  if (!putFormulasBack) {
+    return text;
+  }
+  const once = normalizeQuoteText(selection.toString());
+  putFormulasBack();
+  return once || text;
 }
 
 function isVisibleIn(rect: DOMRect, bounds: DOMRect): boolean {
@@ -122,7 +147,7 @@ function selectedTextNodes(range: Range): Text[] {
   return texts;
 }
 
-// Not range.getClientRects(): a triple-click range also reports the next block's element box.
+// Not range.getClientRects(): a triple click also reports the next block's box.
 function textRects(range: Range): DOMRect[] {
   const rects: DOMRect[] = [];
   for (const text of selectedTextNodes(range)) {
@@ -144,7 +169,6 @@ function textRects(range: Range): DOMRect[] {
 }
 
 function markBox(range: Range, viewport: HTMLElement): Box | null {
-  // The passage's last line: the bubble sits at its end and the form opens under it.
   const last = textRects(range).at(-1);
   if (!last) {
     return null;
@@ -177,7 +201,8 @@ function place(el: HTMLElement, anchor: DOMRect, bounds: DOMRect): void {
 export const SelectionQuoteLayer: FC<{
   threadKey: string;
   viewportRef: RefObject<HTMLElement | null>;
-}> = ({ threadKey, viewportRef }) => {
+  allowAddToChat?: boolean;
+}> = ({ threadKey, viewportRef, allowAddToChat = true }) => {
   const t = useT();
   const [picked, setPicked] = useState<Picked | null>(null);
   const [, setFrame] = useState(0);
@@ -197,7 +222,6 @@ export const SelectionQuoteLayer: FC<{
   // biome-ignore lint/correctness/useExhaustiveDependencies: a thread switch drops the offer.
   useEffect(() => setPicked(null), [threadKey]);
 
-  // Keyed by editor session (a new object per opening): a reopen starts from the stored comment.
   const session = useSelectionQuotes((s) => s.editing);
   const [typed, setTyped] = useState<{ session: object; text: string } | null>(
     null,
@@ -221,7 +245,7 @@ export const SelectionQuoteLayer: FC<{
 
   const threadKeyRef = useRef(threadKey);
   threadKeyRef.current = threadKey;
-  // An editor left open by a thread switch or a page change would reopen, focused, on return.
+  // Close the editor on thread or page change, or it would reopen, focused, on return.
   useEffect(
     () => () => {
       const store = useSelectionQuotes.getState();
@@ -250,11 +274,14 @@ export const SelectionQuoteLayer: FC<{
   useEffect(() => {
     let pointerActive = false;
     let timer = 0;
+    let seen: Range | null = null;
     const evaluate = () => {
       const viewport = viewportRef.current;
-      setPicked(
-        viewport ? pickReplySelection(viewport, document.getSelection()) : null,
-      );
+      const selection = document.getSelection();
+      setPicked(viewport ? pickReplySelection(viewport, selection) : null);
+      seen = selection?.rangeCount
+        ? selection.getRangeAt(0).cloneRange()
+        : null;
     };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
@@ -265,8 +292,7 @@ export const SelectionQuoteLayer: FC<{
         return;
       }
       saveRef.current();
-      // Only a press in this thread can make a selection here; a click in Settings or another pane
-      // must not re-offer an older selection left in the chat behind it.
+      // A press outside this thread must not re-offer an older selection.
       pointerActive =
         target instanceof Node &&
         Boolean(viewportRef.current?.contains(target));
@@ -277,7 +303,6 @@ export const SelectionQuoteLayer: FC<{
         return;
       }
       pointerActive = false;
-      // After the browser settles a double or triple click's selection.
       window.clearTimeout(timer);
       timer = window.setTimeout(evaluate, 0);
     };
@@ -293,6 +318,16 @@ export const SelectionQuoteLayer: FC<{
         setPicked(null);
         return;
       }
+      const selection = document.getSelection();
+      // A formula swap puts the selection back: a closed toolbar stays closed.
+      if (
+        seen &&
+        selection?.rangeCount === 1 &&
+        !selection.isCollapsed &&
+        sameEnds(seen, selection.getRangeAt(0))
+      ) {
+        return;
+      }
       window.clearTimeout(timer);
       timer = window.setTimeout(evaluate, 150);
     };
@@ -301,7 +336,6 @@ export const SelectionQuoteLayer: FC<{
         return;
       }
       setPicked(null);
-      // Only this thread's open editor owns Escape; other dialogs and panes keep theirs.
       if (
         useSelectionQuotes.getState().editing?.threadKey ===
         threadKeyRef.current
@@ -313,7 +347,7 @@ export const SelectionQuoteLayer: FC<{
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("pointerup", onPointerUp, true);
     document.addEventListener("selectionchange", onSelectionChange);
-    // Keyboard focus leaving the form keeps the comment too, before a Send it may reach.
+    // Save on focus leaving the form, before a Send it may reach.
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
       if (!(target instanceof Element && target.closest(ANNOTATE_UI))) {
@@ -332,7 +366,6 @@ export const SelectionQuoteLayer: FC<{
     };
   }, [viewportRef]);
 
-  // For the document listeners, which outlive renders.
   const saveRef = useRef(saveComment);
   const closeRef = useRef(closeEditor);
   useLayoutEffect(() => {
@@ -374,7 +407,7 @@ export const SelectionQuoteLayer: FC<{
     };
   }, [tracking, viewportRef]);
 
-  // Every render: setFrame re-renders on scroll and the anchor is a live range.
+  // Every render: setFrame re-renders on scroll; the anchor is a live range.
   useLayoutEffect(() => {
     const el = toolbarRef.current;
     const range = picked?.range;
@@ -383,7 +416,6 @@ export const SelectionQuoteLayer: FC<{
       return;
     }
     const first = textRects(range)[0] ?? range.getBoundingClientRect();
-    // Hidden while something covers the passage (Settings, a dialog, another pane).
     const hit = document.elementFromPoint(
       first.left + 1,
       first.top + first.height / 2,
@@ -399,7 +431,7 @@ export const SelectionQuoteLayer: FC<{
 
   const aui = useAui();
   const ttsEnabled = useVoiceSettingsStore((s) => s.ttsEnabled);
-  // The reply's own Read aloud, so its voice routing applies; the adapter swaps in the selection.
+  // Reply's Read aloud keeps voice routing; the adapter reads the selection.
   const readAloud = useCallback(() => {
     if (!picked) {
       return;
@@ -415,7 +447,7 @@ export const SelectionQuoteLayer: FC<{
     if (!id) {
       return;
     }
-    readSelectionNext(picked.text);
+    readSelectionNext(quoteText(picked));
     try {
       aui.thread().message({ id }).speak();
     } catch {
@@ -429,7 +461,7 @@ export const SelectionQuoteLayer: FC<{
     if (!picked) {
       return;
     }
-    askInSideChat(picked.text);
+    askInSideChat(quoteText(picked));
     document.getSelection()?.removeAllRanges();
     setPicked(null);
   }, [picked]);
@@ -439,7 +471,7 @@ export const SelectionQuoteLayer: FC<{
       return;
     }
     const store = useSelectionQuotes.getState();
-    const id = store.add(threadKey, picked.text, picked.range);
+    const id = store.add(threadKey, quoteText(picked), picked.range);
     store.openEditor({ threadKey, id });
     document.getSelection()?.removeAllRanges();
     setPicked(null);
@@ -456,7 +488,6 @@ export const SelectionQuoteLayer: FC<{
     <>
       {viewport && layer
         ? createPortal(
-            // In the scroller: marks scroll with the reply and stay under the composer.
             <div className="aui-selection-annotations pointer-events-none absolute top-0 left-0 z-20 size-0 overflow-visible">
               {quotes.map((quote, index) => {
                 const range = liveQuoteRange(quote.id);
@@ -497,7 +528,7 @@ export const SelectionQuoteLayer: FC<{
             viewport,
           )
         : null}
-      {picked && !editing
+      {picked && !editing && (allowAddToChat || ttsEnabled)
         ? createPortal(
             <div
               ref={toolbarRef}
@@ -512,6 +543,7 @@ export const SelectionQuoteLayer: FC<{
               onPointerDown={(event) => event.preventDefault()}
               onMouseDown={(event) => event.preventDefault()}
             >
+              {allowAddToChat ? (
               <button
                 type="button"
                 className="flex h-8 cursor-pointer items-center whitespace-nowrap rounded-full px-2.5 transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none dark:hover:bg-neutral-700 dark:focus-visible:bg-neutral-700"
@@ -519,7 +551,8 @@ export const SelectionQuoteLayer: FC<{
               >
                 {t("chatComposer.quotes.addToChat")}
               </button>
-              {!inSideChat && panelViewsAvailable() ? (
+              ) : null}
+              {allowAddToChat && !inSideChat && panelViewsAvailable() ? (
                 <>
                   <span
                     aria-hidden={true}
@@ -537,10 +570,12 @@ export const SelectionQuoteLayer: FC<{
               ) : null}
               {ttsEnabled ? (
                 <>
-                  <span
-                    aria-hidden={true}
-                    className="mx-0.5 h-4 w-px bg-border dark:bg-neutral-600"
-                  />
+                  {allowAddToChat ? (
+                    <span
+                      aria-hidden={true}
+                      className="mx-0.5 h-4 w-px bg-border dark:bg-neutral-600"
+                    />
+                  ) : null}
                   <button
                     type="button"
                     aria-label={t("messageActions.readAloud")}

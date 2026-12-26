@@ -39,6 +39,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useMinuteClock } from "@/hooks/use-minute-clock";
 import {
   type InterpolationValues,
   type TranslationKey,
@@ -56,10 +57,9 @@ import {
   formatClock,
   formatRunDay,
   relativeTimeParts,
-  scheduleExtras,
   summarizeRepeats,
-  summarizeSchedule,
 } from "./schedule";
+import { scheduleText } from "./schedule-text";
 import { SCHEDULED_TASKS_WRITTEN_KEY, useScheduledTasksStore } from "./store";
 import { TaskDialog } from "./task-dialog";
 import { useUnseenScheduledRuns } from "./unseen";
@@ -106,20 +106,6 @@ function compareTasks(a: ScheduledTask, b: ScheduledTask): number {
   return b.updatedAt - a.updatedAt;
 }
 
-function scheduleText(
-  schedule: TaskSchedule,
-  locale: string,
-  t: (key: TranslationKey, values?: InterpolationValues) => string,
-): string {
-  const summary = summarizeSchedule(schedule, locale);
-  const extras = scheduleExtras(schedule, locale);
-  let text = t(`scheduledTasks.schedule.${summary.key}`, summary.values);
-  if (extras.window) text = t("scheduledTasks.schedule.window", { schedule: text, ...extras.window });
-  if (extras.days) text = t("scheduledTasks.schedule.onDays", { schedule: text, days: extras.days });
-  if (extras.until) text = t("scheduledTasks.schedule.until", { schedule: text, date: extras.until });
-  return text;
-}
-
 function repeatsText(
   schedule: TaskSchedule,
   locale: string,
@@ -154,15 +140,6 @@ const NEXT_RUN_COLUMN = "hidden w-32 shrink-0 truncate md:block";
 
 function errorText(error: unknown): string | undefined {
   return error instanceof Error ? error.message : undefined;
-}
-
-function useMinuteClock(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return now;
 }
 
 function TaskRow({

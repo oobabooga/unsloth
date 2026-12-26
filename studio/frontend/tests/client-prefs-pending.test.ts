@@ -24,10 +24,12 @@ const none = {
   browser: false,
   chat: false,
   plusMenu: false,
+  agentMenu: false,
   material: false,
   timeFormat: false,
   spellcheck: false,
   globalSystemPrompt: false,
+  characters: false,
 };
 
 test("an unconfirmed preference edit survives a reload until the server takes it", () => {

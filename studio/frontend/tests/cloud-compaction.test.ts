@@ -159,7 +159,7 @@ test("the thread says whether history was summarized or had to be dropped", () =
   assert.equal(COMPACTION_NOTICE_LABEL.compacted, "Context compacted");
 
   const divider = readSrc("components/assistant-ui/compaction-divider.tsx");
-  assert.match(divider, /label=\{COMPACTION_NOTICE_LABEL\[kind\]\}/);
+  assert.match(divider, /label=\{own\?\.title \?\? COMPACTION_NOTICE_LABEL\[kind\]\}/);
   assert.match(divider, /data-compaction-kind=\{kind\}/);
   // The divider is the record; only history dropped without a summary also raises a toast.
   const adapter = readSrc("features/chat/api/chat-adapter.ts");
@@ -177,13 +177,12 @@ test("the connection form stores Auto-compact at with the connection", () => {
   assert.match(dialog, /id="provider-auto-compact-tokens"/);
   assert.match(dialog, /parseAutoCompactPercent\(autoCompactPercentDraft\)/);
   assert.match(dialog, /autoCompactPercent != null \? \{ autoCompactTokens: null \} : \{\}/);
-  assert.match(dialog, /autoCompactTokens: updated\.auto_compact_tokens \?\? undefined/);
+  assert.match(dialog, /\.\.\.savedConnectionFields\(updated\),/);
   const api = readSrc("features/chat/api/providers-api.ts");
   assert.equal(api.match(/auto_compact_percent: payload\.autoCompactPercent/g)?.length, 2);
   assert.equal(api.match(/auto_compact_tokens: payload\.autoCompactTokens/g)?.length, 2);
   const sync = readSrc("features/chat/sync-external-providers.ts");
-  assert.match(sync, /autoCompactTokens: config\.auto_compact_tokens \?\? undefined/);
-  assert.match(sync, /autoCompactPercent: normalizeAutoCompactPercent\(config\.auto_compact_percent\)/);
+  assert.match(sync, /\.\.\.savedConnectionFields\(config\),/);
 });
 
 test("the composer offers no Compact chip: the header meter shows the context", () => {

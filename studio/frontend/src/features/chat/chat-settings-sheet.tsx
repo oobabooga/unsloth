@@ -3,10 +3,14 @@
 
 import { FilterHorizontalCircleIcon } from "@/lib/hugeicons-derived";
 import { createPortal } from "react-dom";
-import { useInstructionsRequest, useRunSettingsDock } from "./stores/run-settings-dock";
+import {
+  runSettingsPlace,
+  useInstructionsRequest,
+  useRunSettingsDock,
+} from "./stores/run-settings-dock";
 import "@/i18n/en/surfaces";
 // eslint-disable-next-line no-restricted-imports -- The characters barrel reaches back into @/features/chat (an import cycle).
-import { useIsCharacterChat } from "@/features/characters/chat/use-thread-scene";
+import { useThreadScene } from "@/features/characters/chat/use-thread-scene";
 // eslint-disable-next-line no-restricted-imports -- The characters barrel reaches back into @/features/chat (an import cycle).
 import { consumeCastReveal, useCastReveal } from "@/features/characters/chat/cast-reveal";
 import { Button } from "@/components/ui/button";
@@ -60,8 +64,10 @@ import {
   useChatSettingsWidth,
 } from "@/hooks/use-chat-settings-width";
 import { useIsCompact } from "@/hooks/use-mobile";
+import { useChatSurface } from "@/features/claw";
 import { translate, useT } from "@/i18n";
 import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+import { steady } from "@/lib/steady";
 import { toast } from "@/lib/toast";
 import { cornerInsets, watchChatSettingsInset } from "@/lib/toast-offset";
 import { cn } from "@/lib/utils";
@@ -132,11 +138,10 @@ import {
 } from "./provider-capabilities";
 import {
   clearInheritedSystemPrompt,
-  inheritedSystemPrompt,
   isLocalModelPath,
   UNLIMITED_TOOL_CALLS,
-  useChatRuntimeStore,
 } from "./stores/chat-runtime-store";
+import { inheritedSystemPrompt, useRunSettingsStore as useChatRuntimeStore } from "./stores/compare-settings-store";
 import {
   DEFAULT_INFERENCE_PARAMS,
   MAX_SAMPLING_SEED,
@@ -189,7 +194,7 @@ function canUseStorage(): boolean {
   return typeof window !== "undefined";
 }
 
-export function ParamSlider({
+export const ParamSlider = steady(function ParamSlider({
   label,
   value,
   min,
@@ -300,7 +305,7 @@ export function ParamSlider({
       />
     </div>
   );
-}
+}, ["onChange", "onDraft"]);
 
 const COLLAPSIBLE_STATE_KEY = "unsloth_chat_collapsible_state";
 
@@ -479,6 +484,7 @@ interface ChatSettingsPanelProps {
   activeExternalProvider?: ExternalProviderConfig | null;
   onExternalProviderChange?: (provider: ExternalProviderConfig) => void;
   externalProviderType?: string | null;
+  agentModel?: { model: string; label: string } | null;
 }
 
 function specFallbackMessage({
@@ -508,6 +514,10 @@ function specFallbackMessage({
     case "drafter_unloadable":
       // The file is present but unloadable as a draft, so neither placement nor network is the remedy.
       return translate("runSettings.specFallback.drafterUnloadable");
+    case "drafter_not_published":
+      return translate("runSettings.specFallback.drafterNotPublished", { drafter });
+    case "mtp_not_in_model":
+      return translate("runSettings.specFallback.mtpNotInModel");
     case "drafter_not_found":
       if (drafter === "DSpark") {
         return isLocalGguf
@@ -542,13 +552,37 @@ export function ChatSettingsPanel({
   activeExternalProvider = null,
   onExternalProviderChange,
   externalProviderType = null,
+  agentModel = null,
 }: ChatSettingsPanelProps) {
   const asideRef = useRef<HTMLElement>(null);
   const t = useT();
-  const params = useChatRuntimeStore((s) => s.params);
+  const inAgent = useChatSurface() === "claw";
+  const chatParams = useChatRuntimeStore((s) => s.params);
   const setParams = useChatRuntimeStore((s) => s.setParams);
+  const perModel = useChatRuntimeStore((s) => s.rememberParamsPerModel);
+  const setModelParams = useChatRuntimeStore((s) => s.setRememberedParamsForModel);
+  const agentParams = useChatRuntimeStore((s) => (agentModel ? s.paramsByModel[agentModel.model] : undefined));
+  const agentId = agentModel?.model;
+  const params = useMemo<InferenceParams>(
+    () =>
+      agentId === undefined
+        ? chatParams
+        : {
+            ...(perModel
+              ? {
+                  ...DEFAULT_INFERENCE_PARAMS,
+                  ...(isExternalModel ? { topP: 1 } : {}),
+                  maxTokens: Number.POSITIVE_INFINITY,
+                  ...agentParams,
+                }
+              : chatParams),
+            checkpoint: agentId,
+          },
+    [agentId, agentParams, chatParams, isExternalModel, perModel],
+  );
   const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
-  const characterChat = useIsCharacterChat(activeThreadId);
+  const threadScene = useThreadScene(activeThreadId);
+  const characterChat = threadScene !== null;
   const castReveal = useCastReveal((state) => state.pending);
   const {
     width: settingsWidth,
@@ -570,7 +604,10 @@ export function ChatSettingsPanel({
   const showPresencePenalty =
     !isExternalModel || Boolean(providerCapabilities?.presencePenalty);
   const isCompact = useIsCompact();
-  const dockSlot = useRunSettingsDock((state) => state.slot);
+  const slot = useRunSettingsDock((state) => state.slot);
+  const [placed, setPlaced] = useState(slot);
+  const dockSlot = runSettingsPlace(open, placed, slot);
+  if (placed !== dockSlot) setPlaced(dockSlot);
   const [popoverWidth, setPopoverWidth] = useState(storedPopoverWidth);
   const uiSpaceScale = useUiSpaceScale();
   const activeGgufVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
@@ -683,8 +720,7 @@ export function ChatSettingsPanel({
     platformChatOnlyReason,
     platformMlxInference,
   );
-  // The backend's own classification: the native token survives a switch to a remote GGUF, and
-  // org/name.gguf is a repo id, not a file.
+  // Use the backend's classification: the native token survives a remote-GGUF switch; org/name.gguf is no file.
   const isLocalGguf =
     isGguf && (activeModelIsLocal || isLocalModelPath(currentCheckpoint ?? ""));
   const maxContextLength = useChatRuntimeStore(
@@ -950,8 +986,6 @@ export function ChatSettingsPanel({
   const externalSelection = currentCheckpoint
     ? parseExternalModelId(currentCheckpoint)
     : null;
-  // Budget, duration and dedupe are knobs of Unsloth's own tool loop, which external turns run
-  // only when the provider supports Unsloth tools (`=== true`, the same test the request uses).
   const showStudioToolLoopControls =
     !isExternalModel ||
     providerModelSupportsStudioTools(
@@ -1017,6 +1051,10 @@ export function ChatSettingsPanel({
 
   function set<K extends keyof InferenceParams>(key: K) {
     return (v: InferenceParams[K]) => {
+      if (agentId !== undefined && perModel) {
+        setModelParams(agentId, { [key]: v, ...(key === "minP" ? { minPMode: "custom" as const } : {}) });
+        return;
+      }
       const nextParams = {
         ...useChatRuntimeStore.getState().params,
         [key]: v,
@@ -1035,6 +1073,7 @@ export function ChatSettingsPanel({
   const setSeed = set("seed");
 
   useEffect(() => {
+    if (agentId !== undefined) return;
     const clampedMaxTokens = resolveExternalMaxTokensClamp({
       settingsHydrated,
       hasActiveExternalProvider: activeExternalProvider != null,
@@ -1060,6 +1099,7 @@ export function ChatSettingsPanel({
     setActivePresetSource(nextSource);
     setParams(nextParams);
   }, [
+    agentId,
     activeExternalProvider,
     activePreset,
     activePresetBaseline,
@@ -1334,6 +1374,11 @@ export function ChatSettingsPanel({
             "!pl-[calc(26px*var(--ui-space-scale,1))] !pr-[max(0px,calc(26px*var(--ui-space-scale,1)-var(--run-settings-scrollbar,0px)))] pb-4",
         )}
       >
+        {agentModel ? (
+          <p className="truncate pb-4 text-ui-13 font-medium text-nav-fg" title={agentModel.label} data-agent-model="">
+            {agentModel.label}
+          </p>
+        ) : null}
         {characterChat && activeThreadId ? (
           <CollapsibleSection label={t("characters.panel.title")} defaultOpen={true} first={true} reveal={castReveal} onRevealed={consumeCastReveal}>
             <Suspense fallback={null}>
@@ -1387,6 +1432,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         )}
 
+        {inAgent ? null : (
         <CollapsibleSection
           label={t("runSettings.sections.preset")} stateKey="Preset"
           headerAction={
@@ -1523,8 +1569,9 @@ export function ChatSettingsPanel({
             </div>
           </div>
         </CollapsibleSection>
+        )}
 
-        {showPromptCachingControl && activeExternalProvider ? (
+        {!inAgent && showPromptCachingControl && activeExternalProvider ? (
           <CollapsibleSection label={t("runSettings.sections.provider")} stateKey="Provider" defaultOpen={true}>
             <div className="flex min-h-8 items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-1.5">
@@ -1604,7 +1651,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         ) : null}
 
-        {showOpenAICodeExecSection && activeExternalProvider ? (
+        {!inAgent && showOpenAICodeExecSection && activeExternalProvider ? (
           <CollapsibleSection label={t("runSettings.sections.codeExecution")} stateKey="Code Execution" defaultOpen={false}>
             <OpenAICodeExecSection
               provider={activeExternalProvider}
@@ -1615,6 +1662,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         ) : null}
 
+        {inAgent ? null : (
         <CollapsibleSection
           label={t("runSettings.sections.systemPrompt")} stateKey="System Prompt"
           defaultOpen={true}
@@ -1646,10 +1694,13 @@ export function ChatSettingsPanel({
             </Tooltip>
           }
         >
-          {characterChat ? (
-            // Deep Research still reads this prompt, so show a note rather than hiding it.
+          {threadScene ? (
             <p className="text-ui-12 leading-snug text-nav-fg-muted" data-testid="character-chat-system-prompt-note">
-              {t("runSettings.systemPrompt.characterChat")}
+              {t(
+                threadScene.soloAssistant
+                  ? "runSettings.systemPrompt.assistantChat"
+                  : "runSettings.systemPrompt.characterChat",
+              )}
             </p>
           ) : (
           <div
@@ -1670,6 +1721,7 @@ export function ChatSettingsPanel({
           </div>
           )}
         </CollapsibleSection>
+        )}
 
         <CollapsibleSection label={t("runSettings.sections.sampling")} stateKey="Sampling" defaultOpen={true}>
           <div className="flex flex-col gap-5">
@@ -1777,7 +1829,7 @@ export function ChatSettingsPanel({
             externalProviderType !== "claude_agent" ? (
               <ParamSlider
                 label={t("runSettings.sampling.maxTokens")}
-                value={params.maxTokens}
+                value={Math.min(params.maxTokens, maxTokensMax)}
                 min={
                   isExternalModel
                     ? getExternalMinOutputTokens(externalProviderType)
@@ -1835,7 +1887,7 @@ export function ChatSettingsPanel({
                 />
               </div>
             ) : null}
-            {!isExternalModel && currentCheckpoint ? (
+            {!isExternalModel && currentCheckpoint && !agentModel ? (
               <Suspense fallback={null}>
                 <SamplingFooter
                   store={useChatRuntimeStore}
@@ -1849,6 +1901,8 @@ export function ChatSettingsPanel({
           </div>
         </CollapsibleSection>
 
+            {inAgent ? null : (
+              <>
             {showStudioToolLoopControls ? (
           <CollapsibleSection label={t("runSettings.sections.tools")} stateKey="Tools">
             <div className="flex flex-col gap-5">
@@ -1875,6 +1929,8 @@ export function ChatSettingsPanel({
           <CollapsibleSection label={t("runSettings.sections.retrieval")} stateKey="Retrieval">
             <RetrievalSettingsSection />
           </CollapsibleSection>
+            )}
+              </>
             )}
 
         {modelInfo && (
@@ -1924,6 +1980,7 @@ export function ChatSettingsPanel({
       ref={asideRef}
       data-tour="chat-settings"
       data-slot="chat-settings-panel"
+      data-chat-settings-layout={dockSlot ? "popover" : "docked"}
       inert={!open}
       className={cn(
         "relative z-50 shrink-0 font-heading",

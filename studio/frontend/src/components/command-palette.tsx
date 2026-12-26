@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { LazyImportBoundary } from "@/components/lazy-import-boundary";
 import { useAnimatedThemeToggle } from "@/components/ui/animated-theme-toggler";
 import {
   Command,
@@ -176,6 +177,7 @@ const SETTINGS_TAB_LABELS: Record<SettingsTab, TranslationKey> = {
   sandbox: "settings.tabs.sandbox",
   "api-keys": "settings.tabs.apiKeys",
   "remote-lan": "settings.tabs.remoteLan",
+  agent: "shell.navigation.claw",
   agents: "settings.tabs.agents",
   "keyboard-shortcuts": "settings.tabs.keyboardShortcuts",
   browser: "browser.settingsTitle",
@@ -498,13 +500,15 @@ const PaletteResults = memo(function PaletteResults({
           </PaletteItem>
         </CommandGroup>
         {hasOpened && (
-          <Suspense fallback={null}>
-            <CommandPaletteSpotlight
-              isOpen={isOpen}
-              runAndClose={runAndClose}
-              runAfterClose={runAfterClose}
-            />
-          </Suspense>
+          <LazyImportBoundary fallback={null}>
+            <Suspense fallback={null}>
+              <CommandPaletteSpotlight
+                isOpen={isOpen}
+                runAndClose={runAndClose}
+                runAfterClose={runAfterClose}
+              />
+            </Suspense>
+          </LazyImportBoundary>
         )}
         {hasQuery && (
           <>

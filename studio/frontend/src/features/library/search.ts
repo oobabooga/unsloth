@@ -4,13 +4,14 @@
 import { type ChatsSection, validateChatsSection } from "./chats/model";
 import { LIBRARY_URL_SORTS, type LibraryUrlSort } from "./settings-store";
 
-// Kept apart so the route can validate its URL without loading the page chunk.
+// Separate so the route skips loading the page chunk.
 export const LIBRARY_TABS = [
   "suggested",
   "favorites",
   "folders",
   // Chats show only here and in Favorites (when starred), never in All or file tabs.
   "chats",
+  "agent",
   "images",
   "videos",
   "audio",
@@ -26,7 +27,6 @@ export interface LibrarySearch {
   sort?: LibraryUrlSort;
   filter?: "files";
   chatView?: ChatsSection;
-  /** Not `section`: the Hub route already uses that name. */
   chatSection?: string;
 }
 

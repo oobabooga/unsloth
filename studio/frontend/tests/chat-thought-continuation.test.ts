@@ -318,10 +318,8 @@ test("Continue response leads the More menu and yields to the Resume bar", () =>
   // Bar order: Edit, Refresh, Read aloud (or Stop reading), Fork, Delete.
   assert.match(
     thread,
-    /\{inlineEdit && <EditAssistantMessageButton \/>\}\n\s*\{!researchRunId && !researchActive && \(\n\s*reloadUnavailableReason \? reloadButton : \(\n\s*<ActionBarPrimitive\.Reload[\s\S]*?<\/ActionBarPrimitive\.Reload>\n\s*\)\n\s*\)\}\n\s*\{ttsEnabled && \(\n\s*<MessagePrimitive\.If speaking=\{false\}>\n\s*<ActionBarPrimitive\.Speak[\s\S]*?<MessageStopReading \/>\n\s*<\/MessagePrimitive\.If>\n\s*<ForkCountBadge \/>\n\s*<ForkMessageButton \/>\n\s*<DeleteMessageButton \/>/,
+    /\{inlineEdit && <EditAssistantMessageButton \/>\}\n\s*\{!researchRunId && !researchActive && \(\n\s*reloadUnavailableReason \? reloadButton : \(\n\s*<ActionBarPrimitive\.Reload[\s\S]*?<\/ActionBarPrimitive\.Reload>\n\s*\)\n\s*\)\}\n\s*<SpeechButtons \/>\n\s*<ForkCountBadge \/>\n\s*<ForkMessageButton \/>\n\s*<DeleteMessageButton \/>/,
   );
-  // A stopped reply already offers Resume; a reply being edited continues from the saved text;
-  // a blocked reply shows the item disabled with the reason.
   assert.match(
     thread,
     /if \(!completed \|\| reason \|\| editing\) \{\n\s*return null;\n\s*\}\n\s*if \(blocker\) \{\n\s*return \(\n\s*<ActionBarMorePrimitive\.Item\n\s*disabled=\{true\}/,

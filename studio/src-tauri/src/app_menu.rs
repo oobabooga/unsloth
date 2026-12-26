@@ -69,6 +69,7 @@ const SETTINGS_ROWS: &[Row] = &[
     Row::Action("settings-appearance", "Appearance", ""),
     Row::Action("settings-resources", "System", ""),
     Row::Action("settings-chat", "Chat", ""),
+    Row::Action("settings-agent", "Agent", ""),
     Row::Action("settings-personalization", "Personalization", ""),
     Row::Action("settings-import-export", "Import & export", ""),
     Row::Action("settings-data", "Data & Archive", ""),
@@ -78,7 +79,7 @@ const SETTINGS_ROWS: &[Row] = &[
     Row::Action("settings-remote-lan", "Remote & LAN", ""),
     Row::Action("settings-connections", "Model providers", ""),
     Row::Action("settings-accounts", "Accounts", ""),
-    Row::Action("settings-agents", "Agents", ""),
+    Row::Action("settings-agents", "Coding Agents", ""),
     Row::Action("settings-voice", "Voice", ""),
     Row::Action("settings-browser", "Browser", ""),
     Row::Action("settings-computer-use", "Computer use", ""),
@@ -110,8 +111,7 @@ const HELP_ROWS: &[Row] = &[
 #[cfg(target_os = "macos")]
 const ID_PREFIX: &str = "app-menu:";
 
-/// Not an action row: main.rs reloads the window itself, so it works when the renderer is gone.
-/// No accelerator: a key equivalent would also fire from a focused browser panel page.
+/// No accelerator, or it also fires in a focused panel page.
 #[cfg(target_os = "macos")]
 pub const RELOAD_WINDOW_MENU_ID: &str = "reload-window";
 

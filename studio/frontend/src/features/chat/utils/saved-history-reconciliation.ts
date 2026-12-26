@@ -134,7 +134,7 @@ export function reconcileOrdinarySavedMessagesInExport(
       imported === item.message.content &&
       contentProjectionKey(stored.content) !== runtimeKey
     ) {
-      // The stored snapshot is behind the view. Keep the newer reply and its status together.
+      // The stored snapshot is behind the view; keep the newer reply and status.
       return item;
     }
 
@@ -176,6 +176,7 @@ export function appendExternalStoredTurns(
   toThreadMessage: (record: MessageRecord) => ThreadMessage,
   idsAtRead?: ReadonlySet<string>,
   includeRoots = false,
+  followNewest = false,
 ): ExportedMessageRepository | null {
   if (exported.messages.some((item) => item.message.status?.type === "running")) {
     return null;
@@ -183,7 +184,7 @@ export function appendExternalStoredTurns(
   const known = new Set(exported.messages.map((item) => item.message.id));
   // A local delete raced the read, so the snapshot still holds the removed rows.
   if (idsAtRead && [...idsAtRead].some((id) => !known.has(id))) return null;
-  // In-flight runs are added like a reload adds them; generation recovery then streams them.
+  // Generation recovery streams the in-flight runs added here.
   const pending = storedMessages
     .filter((message) => !known.has(message.id))
     .sort((a, b) => a.createdAt - b.createdAt);
@@ -209,9 +210,10 @@ export function appendExternalStoredTurns(
   if (appended.length === 0) return null;
 
   // Same leaf policy as the history loader; a head on another branch stays put.
+  const newest = followNewest ? pending.filter(({ id }) => known.has(id)).at(-1)?.id : undefined;
   const leaf = resolveSavedBranchHead(
     [...storedMessages],
-    exported.headId ?? appended.at(-1)?.message.id,
+    newest ?? exported.headId ?? appended.at(-1)?.message.id,
     { explicitParents: includeRoots },
   );
   const headId = leaf && known.has(leaf) ? leaf : (exported.headId ?? null);
@@ -304,6 +306,7 @@ export function reconcileOrdinarySavedMessagesInView(
     };
     // A read begun mid-run predates its final save; the idle-gated watcher re-reads after.
     runningAtRead?: boolean;
+    followNewest?: boolean;
   },
 ): boolean {
   if (options.runningAtRead || view.threadListItem().getState().remoteId !== threadId) {
@@ -334,6 +337,8 @@ export function reconcileOrdinarySavedMessagesInView(
             storedMessages,
             options.toThreadMessage,
             options.idsAtRead,
+            false,
+            options.followNewest,
           )
         : null;
     const topology = options.editingMessageId === null && options.topology
@@ -357,7 +362,7 @@ export function reconcileOrdinarySavedMessagesInView(
   }
 }
 
-/** Reconciles when this view's thread becomes the active one; other mounted views stay idle. */
+/** Only the active thread reconciles; other mounted views stay idle. */
 export function subscribeThreadSwitchRecovery(
   store: {
     subscribe: (

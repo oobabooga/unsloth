@@ -229,7 +229,11 @@ def _response(task: dict, live_chats: Optional[set[str]] = None) -> dict:
 
 def _existing_project(project_id: Optional[str]) -> Optional[str]:
     from storage import studio_db
-    if project_id is not None and studio_db.get_chat_project(project_id) is None:
+
+    if project_id is None:
+        return None
+    project = studio_db.get_chat_project(project_id)
+    if project is None or project.get("system"):
         raise HTTPException(status_code = 400, detail = "Project not found")
     return project_id
 
@@ -240,7 +244,7 @@ def _existing_chat(thread_id: Optional[str]) -> Optional[str]:
     if thread_id is None:
         return None
     thread = studio_db.get_chat_thread(thread_id)
-    if thread is None or thread.get("pairId"):
+    if thread is None or thread.get("pairId") or studio_db.thread_system_project(thread_id):
         raise HTTPException(status_code = 400, detail = "Chat not found")
     return thread_id
 
@@ -290,6 +294,11 @@ def _computer_unavailable() -> Optional[str]:
         return computer_policy.NO_IDLE_TIME
 
 
+def _browser_language(request: Request) -> Optional[str]:
+    language = request.headers.get("accept-language", "").split(",")[0].split(";")[0].strip()
+    return language[:64] if language.strip("*") else None
+
+
 def _wake_scheduler(request: Request) -> None:
     scheduler = getattr(request.app.state, "scheduled_task_scheduler", None)
     if scheduler is not None:
@@ -327,6 +336,7 @@ def create_scheduled_task(
         "prompt": payload.prompt,
         "schedule": payload.schedule.model_dump(),
         "timezone": payload.timezone,
+        "language": _browser_language(request),
         "enabled": payload.enabled,
         "notify": payload.notify,
         "named": payload.named,
@@ -396,6 +406,8 @@ def update_scheduled_task(
         _existing_project(changes["projectId"])
     if changes.get("threadId") is not None:
         _existing_chat(changes["threadId"])
+    if (language := _browser_language(request)) is not None:
+        changes["language"] = language
     stored = db.get_task(task_id)
     if stored is None:
         raise HTTPException(status_code = 404, detail = _NOT_FOUND)
