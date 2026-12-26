@@ -1,0 +1,259 @@
+diff --git a/studio/backend/core/inference/card_room_ahead.py b/studio/backend/core/inference/card_room_ahead.py
+index ae75b794c2d..08740a54cf8 100644
+--- a/studio/backend/core/inference/card_room_ahead.py
++++ b/studio/backend/core/inference/card_room_ahead.py
+@@ -128,6 +128,9 @@ def settle() -> None:
+     miopen = sys.modules.get(f"{__package__}.diffusion_rocm_miopen_db")
+     if miopen is not None:
+         miopen.join_conv_warmup()
++    page = sys.modules.get(f"{__package__}.page_checks_ahead")
++    if page is not None:
++        page.settle()
+ 
+ 
+ def hand_over() -> int:
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index bb02e972001..ec1416154f3 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -562,7 +562,7 @@ from . import diffusion_lora_files as lora_files
+ from .diffusion_lora import LORA_RELOAD_REMEDY, LoraReloadRequiredError, LoraSelectionError
+ from .diffusion_lora_memory import price_attached_loras
+ from . import diffusion_lora_quant_merge as lora_quant_merge
+-from . import card_room_ahead, page_read_ahead
++from . import card_room_ahead, page_checks_ahead, page_read_ahead
+ from .diffusion_fast_load import _snapshot_dir as _load_snapshot_dir
+ from .diffusion_fast_load import (
+     start_load_prefetch,
+@@ -6657,11 +6657,8 @@ class DiffusionBackend:
+         """Kernel timing must run alone; join_probes=False only where a new prefetch starts and no timing follows."""
+         stop_prefetch(getattr(self, "_load_prefetch", None))
+         self._load_prefetch = None
+-        if not join_probes:
+-            return
+-        from .diffusion_int8_gemm import join_early_probe_prewarm
+-
+-        join_early_probe_prewarm()
++        if join_probes:
++            page_checks_ahead.join_builds_of_loads()
+ 
+     def _stop_te_prefetch(self) -> None:
+         stop_prefetch(getattr(self, "_load_te_prefetch", None))
+@@ -12560,9 +12557,8 @@ class DiffusionBackend:
+                     self._raise_if_load_cancelled(_load_token)
+                     if not (kind == "pipeline" and _pipeline_prequant_planned == "int8"):
+                         # A failed int8 load may leave its warm-up running: join it before any non-int8-pipeline load probes or plans.
+-                        int8_gemm_mod = sys.modules.get(f"{__package__}.diffusion_int8_gemm")
+-                        if int8_gemm_mod is not None:
+-                            int8_gemm_mod.join_early_probe_prewarm()
++                        if f"{__package__}.diffusion_int8_gemm" in sys.modules:
++                            page_checks_ahead.join_builds_of_loads()
+ 
+                     self._unload_locked()
+                 finally:
+@@ -16753,6 +16749,12 @@ class DiffusionBackend:
+             "; ".join(plan.reasons),
+             plan.estimates,
+         )
++        if (
++            state.kind == "pipeline"
++            and state.speed_deferred
++            and not (_reported_transformer_quant(state) or state.text_encoder_quant)
++        ):
++            page_read_ahead.needed_no_checks()
+         page_read_ahead.loaded("images")
+         finish_encoder_pins_at_load(getattr(state, "pipe", None), logger)
+         diffusion_gc_settle.arm_after_load(logger)
+diff --git a/studio/backend/core/inference/page_checks_ahead.py b/studio/backend/core/inference/page_checks_ahead.py
+index 5ebabc3d6c3..66dbe5db04d 100644
+--- a/studio/backend/core/inference/page_checks_ahead.py
++++ b/studio/backend/core/inference/page_checks_ahead.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import importlib
+ import os
+ import sys
+ import threading
+@@ -15,6 +16,7 @@ ENV = "UNSLOTH_DIFFUSION_PAGE_CHECKS"
+ _WATCH_S = 0.25
+ _lock = threading.Lock()
+ _started: set = set()
++_compile_check: Optional[threading.Thread] = None
+ 
+ 
+ def enabled() -> bool:
+@@ -79,6 +81,37 @@ def _shares_the_pc_memory(index: int) -> bool:
+     return rocm_is_integrated(torch.device("cuda", index))
+ 
+ 
++def _builds_no_load_asked_for() -> set:
++    gemm = sys.modules.get(f"{__package__}.diffusion_int8_gemm")
++    return (
++        set()
++        if gemm is None
++        else {i for i in set(gemm._EARLY_AHEAD) if gemm.early_builds_running(i)}
++    )
++
++
++def join_builds_of_loads() -> None:
++    """The page's INT8 check goes on beside a load that did not ask for it; whoever needs its answer waits for that."""
++    from .diffusion_int8_gemm import _EARLY_PREWARM, join_early_probe_prewarm
++
++    page = _builds_no_load_asked_for()
++    if not page:
++        join_early_probe_prewarm()
++    for index in set(_EARLY_PREWARM) - page if page else ():
++        join_early_probe_prewarm(index)
++
++
++def settle() -> None:
++    """Before a render or a timing that decides: no check may run beside it."""
++    thread = _compile_check
++    if thread is threading.current_thread():
++        return
++    if thread is not None and thread.is_alive():
++        thread.join()
++    for index in _builds_no_load_asked_for():
++        sys.modules[f"{__package__}.diffusion_int8_gemm"].join_early_probe_prewarm(index)
++
++
+ def start_checks(
+     logger: Any = None, stop: Callable[[], bool] = lambda: False
+ ) -> Optional[Callable]:
+@@ -98,6 +131,7 @@ def start_checks(
+         import torch
+ 
+         from . import diffusion_int8_gemm
++        from . import diffusion_rocm_compile as rocm_compile
+         from .diffusion_attention import rocm_sdpa_answer_ahead
+         from .diffusion_native_w8a8_rdna import first_start, load_card_libraries
+ 
+@@ -114,7 +148,7 @@ def start_checks(
+         )
+         attention.start()
+         # The other checks leave about 0.75 GB of the card in use, even when no model is loaded.
+-        if not _shares_the_pc_memory(index):
++        if not _shares_the_pc_memory(index) or page_read_ahead.last_needed_no_checks():
+             return None
+         if stop():
+             return None
+@@ -130,21 +164,40 @@ def start_checks(
+                 daemon = True,
+             ).start()
+ 
++        def check() -> None:
++            try:
++                rocm_compile.rocm_block_compile_probe(index)
++                if logger is not None:
++                    logger.info(
++                        "media page: Radeon start checks answered %.1f s after they began",
++                        time.perf_counter() - started,
++                    )
++            except Exception as exc:  # noqa: BLE001 - the load checks for itself
++                if logger is not None:
++                    logger.info("media page: Radeon start checks skipped: %r", exc)
++
+         def finish() -> None:
++            """A load waits for this thread, so the imports are done here and the check itself on another one."""
++            global _compile_check
+             try:
+                 if stop() or _busy():
+                     return
+                 from .diffusion_compiling import install as install_thread_compiling
+-                from .diffusion_rocm_compile import rocm_block_compile_probe
+                 from .diffusion_speed import rocm_compile_probe_passes  # noqa: F401 - the load's own imports
+ 
+                 install_thread_compiling()
+-                rocm_block_compile_probe(index)
+-                if logger is not None:
+-                    logger.info(
+-                        "media page: Radeon start checks answered %.1f s after they began",
+-                        time.perf_counter() - started,
+-                    )
++                if rocm_compile._stored(index, rocm_compile._slot(torch, index)) is not None:
++                    check()
++                    return
++                importlib.import_module("torch._inductor.compile_fx")
++
++                if stop():
++                    return
++                thread = threading.Thread(
++                    target = check, name = "unsloth-page-compile-check", daemon = True
++                )
++                thread.start()
++                _compile_check = thread
+             except Exception as exc:  # noqa: BLE001 - the load checks for itself
+                 if logger is not None:
+                     logger.info("media page: Radeon start checks skipped: %r", exc)
+diff --git a/studio/backend/core/inference/page_read_ahead.py b/studio/backend/core/inference/page_read_ahead.py
+index a7c96e58dac..7a38b969478 100644
+--- a/studio/backend/core/inference/page_read_ahead.py
++++ b/studio/backend/core/inference/page_read_ahead.py
+@@ -44,6 +44,7 @@ class _Load:
+         self.files: list[str] = []
+         self.loaded = False
+         self.speed_off = False
++        self.no_checks = False
+ 
+ 
+ _lock = threading.Lock()
+@@ -91,6 +92,26 @@ def speed_chosen(mode: Optional[str]) -> None:
+         load.speed_off = str(mode or "").strip().lower() == "off"
+ 
+ 
++def needed_no_checks() -> None:
++    """The model runs in 16 bits and is compiled later: it asked for no INT8 and no compile check."""
++    load = _mine.get()
++    if load is not None:
++        load.no_checks = True
++
++
++def last_needed_no_checks(account: Optional[str] = None) -> bool:
++    account = _account_here() if account is None else account
++    said = []
++    for kind in ("images", "video"):
++        with contextlib.suppress(FileNotFoundError):
++            try:
++                record = json.loads(_record_path(kind, account).read_text(encoding = "utf-8"))
++                said.append(record.get("no_checks") is True)
++            except (ValueError, AttributeError):
++                said.append(False)
++    return bool(said) and all(said)
++
++
+ def last_speed_off(account: Optional[str] = None) -> bool:
+     account = _account_here() if account is None else account
+     for kind in ("images", "video"):
+@@ -151,7 +172,15 @@ def _save(load: _Load) -> None:
+         handle, name = tempfile.mkstemp(dir = target.parent, suffix = ".tmp")
+         try:
+             with os.fdopen(handle, "w", encoding = "utf-8") as out:
+-                json.dump({"format": _FORMAT, "files": rows, "speed_off": load.speed_off}, out)
++                json.dump(
++                    {
++                        "format": _FORMAT,
++                        "files": rows,
++                        "speed_off": load.speed_off,
++                        "no_checks": load.no_checks,
++                    },
++                    out,
++                )
+             os.replace(name, target)
+         except BaseException:
+             with contextlib.suppress(OSError):
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index d4a822bba52..e547b12e345 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -356,6 +356,9 @@ def render_room(
+     counts: bool = True,
+     clip: bool = False,
+ ) -> Iterator[None]:
++    page = sys.modules.get(f"{__package__}.page_checks_ahead")
++    if page is not None:
++        page.settle()
+     index = _state_card(state)
+     if index is None:
+         with shared_ram_room(state):
