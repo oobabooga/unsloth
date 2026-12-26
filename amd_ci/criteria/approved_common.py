@@ -1,7 +1,8 @@
 def trials(o): return (o or {}).get("trials") or []
-def stuck(o): return sum(t["rc"] == "stuck" for t in trials(o))
-def clean(o): return bool(trials(o)) and all(t["rc"] == 0 and t["executed"] == o["calls"] == t["approved"] for t in trials(o))
-def line(o): return "; ".join(f"rc={t['rc']} approved={t['approved']} executed={t['executed']} max_wait={t['max_wait_s']}s" for t in trials(o)) or "no trials"
+def wedged(t): return t["rc"] == "stuck" and (t["embedder_silent_s"] or 0) > max(60, 10 * (t["slowest_encode_s"] or 0))
+def stuck(o): return sum(wedged(t) for t in trials(o))
+def clean(o): return bool(trials(o)) and all(t["rc"] == 0 and t["executed"] == o["calls"] == t["approved"] and t["soak"] and t["soak"]["encodes"] > 0 for t in trials(o))
+def line(o): return "; ".join(f"rc={t['rc']} approved={t['approved']} executed={t['executed']} max_wait={t['max_wait_s']}s embedder_silent={t['embedder_silent_s']}s slowest_encode={t['slowest_encode_s']}s soak={t['soak']}" for t in trials(o)) or "no trials"
 def gates(obs):
     out = []
     for n in ("base", "head"):

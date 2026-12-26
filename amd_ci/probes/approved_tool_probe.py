@@ -33,10 +33,15 @@ def ex(*a, **k):
 mp.setattr(T, "execute_tool", ex)
 tool = {**_WEB_SEARCH_TOOL, "function": {**_WEB_SEARCH_TOOL["function"], "name": "terminal", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}
 encodes = [0]
+slowest = [0.0]
 def index():
     while True:
-        E.encode(["the quick brown fox jumps over the lazy dog " * 40] * 16, normalize=True); encodes[0] += 1
-threading.Thread(target=index, daemon=True).start()
+        b = time.monotonic(); E.encode(["the quick brown fox jumps over the lazy dog " * 40] * 4, normalize=True); encodes[0] += 1
+        slowest[0] = max(slowest[0], time.monotonic() - b); time.sleep(0.05)   # leaves the embedder lock free between batches, so a waiting check is never starved
+def beat():
+    while True: say(kind="beat", t=round(time.monotonic(), 1), encodes=encodes[0], forks=forks[0], slowest=round(slowest[0], 2)); time.sleep(1)
+threading.Thread(target=index, daemon=True).start(); threading.Thread(target=beat, daemon=True).start()
+while encodes[0] < 3: time.sleep(0.05)
 for n in range(calls):
     call = {"index": 0, "id": f"c{n}", "function": {"name": "terminal", "arguments": json.dumps({"command": f"echo hi {n}"})}}
     be = _make_backend(mp, [[_sse({"tool_calls": [call]}), _done()], [_sse({"content": "Done."}), _done()]], [])
@@ -48,7 +53,10 @@ for n in range(calls):
             assert S.resolve_tool_decision(e["approval_id"], "allow", session_id="s"); at[0] = time.monotonic(); say(kind="approved", n=n)
         if e.get("type") == "tool_end": result = str(e.get("result"))[:160]
     say(kind="ran", n=n, executed=bool(ran), wait_s=round(ran[0] - at[0], 3) if ran and at[0] else None, result=result, forks=forks[0], encodes=encodes[0])
-say(kind="done"); os._exit(0)
+import subprocess
+e0, end = encodes[0], time.monotonic() + 60; n = 0
+while time.monotonic() < end: subprocess.run(["true"], preexec_fn=lambda: None); n += 1; time.sleep(0.02)
+say(kind="soak", starts=n, encodes=encodes[0] - e0, forks=forks[0]); os._exit(0)
 '''
 
 def trial(backend, calls, limit):
@@ -64,9 +72,12 @@ def trial(backend, calls, limit):
             p.wait()
     rows = [json.loads(l) for l in out.read_text().splitlines() if l.startswith("{") and l.endswith("}")]
     ran = [r for r in rows if r["kind"] == "ran"]
-    st = d / "log.stacks"
+    st = d / "log.stacks"; beats = [r for r in rows if r["kind"] == "beat"]
+    frozen = None
+    if beats:
+        last = beats[-1]; since = next(b["t"] for b in beats if b["encodes"] == last["encodes"]); frozen = round(last["t"] - since, 1)
     return dict(rc=rc, setup=next((r for r in rows if r["kind"] == "setup"), None), approved=sum(r["kind"] == "approved" for r in rows),
-                executed=sum(r["executed"] for r in ran), max_wait_s=max((r["wait_s"] or 0 for r in ran), default=None), last=ran[-1] if ran else None,
+                executed=sum(r["executed"] for r in ran), max_wait_s=max((r["wait_s"] or 0 for r in ran), default=None), last=ran[-1] if ran else None, embedder_silent_s=frozen, slowest_encode_s=beats[-1]["slowest"] if beats else None, beats=len(beats), soak=next((r for r in rows if r["kind"] == "soak"), None),
                 stacks=st.read_text()[-6000:] if rc == "stuck" and st.exists() else "", err=(d / "err").read_text(errors="replace")[-1500:] if rc != 0 else "")
 
 def main():
@@ -83,6 +94,6 @@ def main():
     for i in range(a.trials):
         t = trial(b, a.calls, a.limit); obs["trials"].append(t)
         Path(a.out).write_text(json.dumps(obs, indent=1), encoding="utf-8")
-        print(a.state, i, t["rc"], "approved", t["approved"], "executed", t["executed"], "max wait", t["max_wait_s"], t["setup"], t["last"], flush=True)
+        print(a.state, i, t["rc"], "approved", t["approved"], "executed", t["executed"], "max wait", t["max_wait_s"], "silent", t["embedder_silent_s"], "slowest", t["slowest_encode_s"], "soak", t["soak"], t["last"], flush=True)
         if t["rc"] != 0: print(t["stacks"][-3500:], t["err"], flush=True)
 if __name__ == "__main__": main()
