@@ -11,7 +11,7 @@ def tools():
 
 def bench(t, n):
     """Starts with and without the mark, one after the other in turn."""
-    f = getattr(t, "_end_tool_first", None); r = {}
+    cap = t._cap_tool_memory; r = {}
     for name, cmd in (("terminal", {"command": "cat /proc/self/oom_score_adj"}), ("python", {"code": "print(open('/proc/self/oom_score_adj').read())"})):
         for busy in (False, True):
             stop = threading.Event()
@@ -23,13 +23,13 @@ def bench(t, n):
             s = {"off": [], "on": []}; seen = {"off": {}, "on": {}}
             for i in range((20 if busy else n) * 2):
                 k = ("off", "on")[i % 2]
-                if f: t._end_tool_first = f if k == "on" else (lambda pid: None)
+                t._cap_tool_memory = cap if k == "on" else (lambda proc, pgid, sandboxed: setattr(proc, "_unsloth_oom_kills", t._oom_kills()))
                 a = time.perf_counter(); o = t.execute_tool(name, cmd, session_id="oomtest", timeout=60); s[k].append((time.perf_counter() - a) * 1000)
                 o = o.strip()[:40]; seen[k][o] = seen[k].get(o, 0) + 1
             stop.set()
             if busy: [x.join() for x in spins]
             r[f"{name}{' busy' if busy else ''}"] = {k: {"median_ms": round(sorted(v)[len(v) // 2], 2), "p90_ms": round(sorted(v)[int(len(v) * .9)], 2), "seen": seen[k]} for k, v in s.items()}
-    if f: t._end_tool_first = f
+    t._cap_tool_memory = cap
     # how long a program runs before it has the mark
     code = "import time\na = time.time()\nwhile time.time() - a < 5:\n    if open('/proc/self/oom_score_adj').read().strip() == '1000': break\n    time.sleep(.0005)\nprint(round((time.time() - a) * 1000))"
     for busy in (False, True):
