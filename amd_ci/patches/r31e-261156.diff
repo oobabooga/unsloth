@@ -1,0 +1,157 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 4b0135b70ba..03c603bf7e3 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -11273,6 +11273,10 @@ class DiffusionBackend:
+             else None
+         )
+         if h3_image:
++            from .diffusion_minimax_h3_image import other_adapter_kind_refusal
++            incompatible = incompatible or other_adapter_kind_refusal(
++                load_kwargs.get("loras"), getattr(fam, "name", None), hf_token
++            )
+             pipeline_planned = self._h3_image_plan_with_loras(
+                 fam, pipeline_planned, load_kwargs.get("loras"), hf_token
+             )
+@@ -16915,6 +16919,9 @@ class DiffusionBackend:
+                 hf_token = hf_token,
+                 cancel = cancel_event,
+             )
++            from .diffusion_lora import lora_file_keys
++            for _name, path, _weight in baked:
++                h3i.refuse_other_adapter_kinds(Path(path).name, lora_file_keys(path))
+         h3_te_bf16_auto = bool(te_bf16_auto) and te_quant_is_auto(text_encoder_quant_requested)
+         te_scheme = h3i.h3_image_te_scheme(
+             "none" if h3_te_bf16_auto else text_encoder_quant_requested
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index 144389c1a77..c9f6f085c85 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -5891,6 +5891,40 @@ def _lora_module(key: str) -> str:
+     return next((name[: -len(s)] for s in _LORA_SUFFIXES if name.endswith(s)), name)
+ 
+ 
++def refuse_other_adapter_kinds(name: str, keys: Sequence[str]) -> None:
++    """This model merges plain LoRA factors only: a DoRA would lose its magnitudes without a word, and LoKr / LoHa
++    would fail after the released DiT (66 GB) is fetched, as the hosted one takes neither."""
++    from .diffusion_lora import LoraSelectionError
++    for kind, marks in (
++        ("LoKr", (".lokr_",)),
++        ("LoHa", (".hada_",)),
++        ("DoRA", (".lora_magnitude_vector", ".dora_scale")),
++    ):
++        if any(mark in key for key in keys for mark in marks):
++            raise LoraSelectionError(
++                f"{name} is a {kind} file. Studio cannot apply {kind} to MiniMax-H3-Image. Pick a plain LoRA."
++            )
++
++
++def other_adapter_kind_refusal(
++    loras: Any,
++    family: Optional[str],
++    hf_token: Optional[str] = None,
++) -> Optional[str]:
++    """For the download plan, from the headers alone; None when they cannot be read (the load checks again)."""
++    from .diffusion_lora import LoraSelectionError, lora_file_keys, lora_sources
++
++    try:
++        for source in lora_sources(loras or (), family = family, hf_token = hf_token):
++            name = source[1] if isinstance(source, tuple) else str(source)
++            refuse_other_adapter_kinds(Path(name).name, lora_file_keys(source, hf_token))
++    except LoraSelectionError as exc:
++        return str(exc)
++    except Exception:  # noqa: BLE001 - offline, gated or missing: the load names it
++        return None
++    return None
++
++
+ def read_lora_deltas(loras: Sequence[tuple], into: Optional[dict] = None) -> dict:
+     """Maps module path to (A, B, scale * weight) terms; without config or .alpha, alpha = r as in diffusers."""
+     from safetensors.torch import load_file
+@@ -5902,6 +5936,7 @@ def read_lora_deltas(loras: Sequence[tuple], into: Optional[dict] = None) -> dic
+         if not float(weight):
+             continue
+         state = load_file(str(path))
++        refuse_other_adapter_kinds(Path(str(path)).name, state)
+         meta = _lora_metadata(str(path))
+         parts: dict = {}
+         for key, tensor in state.items():
+diff --git a/studio/backend/tests/test_h3_image_hosted_int8_lora.py b/studio/backend/tests/test_h3_image_hosted_int8_lora.py
+index a0eab7eda0a..e172ad0e340 100644
+--- a/studio/backend/tests/test_h3_image_hosted_int8_lora.py
++++ b/studio/backend/tests/test_h3_image_hosted_int8_lora.py
+@@ -25,6 +25,7 @@ from _torchao_installed import needs_torchao  # noqa: E402
+ from core.inference import diffusion_comfy_quant as cq  # noqa: E402
+ from core.inference import diffusion_minimax_h3_image as h3i  # noqa: E402
+ from core.inference.diffusion import DiffusionBackend  # noqa: E402
++from core.inference.diffusion_lora import LoraSelectionError  # noqa: E402
+ from core.inference.diffusion_convrot import (  # noqa: E402
+     build_convrot_hadamard,
+     quantize_convrot_int8_weight,
+@@ -293,6 +294,66 @@ def test_the_download_plan_reads_the_file_the_load_fetches(tmp_path, monkeypatch
+     assert plan(FAM, None, loras, "tok") is None
+ 
+ 
++def _loha(path):
++    return _file(path, {"diffusion_model.blocks.0.attn.out_proj.hada_w1_a": torch.ones(2, 2)})
++
++
++def _kohya_dora(path):
++    names = {"a": "lora_down.weight", "b": "lora_up.weight"}
++    module = "lora_unet_blocks_0_attn_out_proj"
++    return _file(
++        path,
++        _factors(module, HIDDEN, ATTN, 7, **names),
++        {f"{module}.dora_scale": torch.ones(HIDDEN, 1)},
++    )
++
++
++OTHER_KINDS = [(_dora, "DoRA"), (_kohya_dora, "DoRA"), (_lokr, "LoKr"), (_loha, "LoHa")]
++
++
++@pytest.mark.parametrize("make, kind", OTHER_KINDS)
++def test_an_adapter_of_another_kind_is_refused_before_the_model_is_fetched(
++    tmp_path, monkeypatch, make, kind
++):
++    """A DoRA drew without its magnitudes; a LoKr or LoHa failed after 66 GB."""
++    path = make(tmp_path / "x.safetensors")
++    said = f"x.safetensors is a {kind} file. Studio cannot apply {kind} to MiniMax-H3-Image."
++    with pytest.raises(LoraSelectionError, match = said):
++        h3i.read_lora_deltas([(path, 0.5)])
++    assert h3i.read_lora_deltas([(path, 0.0)]) == {}
++
++    def fetched(*_a, **_k):
++        raise AssertionError("the model was fetched")
++
++    monkeypatch.setattr(h3i, "stage_minimax_h3_image_downloads", fetched)
++    backend = DiffusionBackend()
++    monkeypatch.setattr(backend, "_resolve_lora_set", lambda *_a, **_k: (("x", path, 0.5),))
++    with pytest.raises(LoraSelectionError, match = said):
++        backend._stage_h3_image_outside_lock(
++            fetch_base = h3i.H3_IMAGE_BASE_REPO,
++            fam = FAM,
++            target = types.SimpleNamespace(dtype = torch.bfloat16, device = "cpu"),
++            hf_token = None,
++            local_files_only = False,
++            transformer_quant = None,
++            text_encoder_quant_requested = None,
++            te_bf16_auto = False,
++            load_token = backend._load_token,
++            cancel_event = None,
++            loras = [("me/style", 0.5)],
++        )
++
++
++@pytest.mark.parametrize("make, kind", [*OTHER_KINDS, (_studio, None), (_kohya, None)])
++def test_the_plan_says_so_from_the_header(tmp_path, monkeypatch, make, kind):
++    _hub(monkeypatch, make(tmp_path / "x.safetensors"))
++    got = h3i.other_adapter_kind_refusal([("me/style", 0.8)], FAM.name, "tok")
++    assert got is None if kind is None else f"is a {kind} file" in got
++    _hub(monkeypatch, None)
++    assert h3i.other_adapter_kind_refusal([("me/style", 0.8)], FAM.name, "tok") is None
++    assert h3i.other_adapter_kind_refusal([], FAM.name, "tok") is None
++
++
+ def test_a_lora_on_fp8_keeps_the_released_dit(tmp_path, monkeypatch):
+     _hub(monkeypatch, _studio(tmp_path / "x.safetensors"))
+     plan = DiffusionBackend.__new__(DiffusionBackend)._h3_image_plan_with_loras
