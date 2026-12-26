@@ -1,0 +1,154 @@
+diff --git a/studio/backend/tests/stream_upload_plugin.py b/studio/backend/tests/stream_upload_plugin.py
+new file mode 100644
+index 00000000000..1e2ced894a3
+--- /dev/null
++++ b/studio/backend/tests/stream_upload_plugin.py
+@@ -0,0 +1,36 @@
++"""pytest plugin of the stream upload probe: one arm per process (STREAM_ARM), log to STREAM_LOG."""
++import json, os, time, faulthandler, sys
++faulthandler.dump_traceback_later(float(os.environ.get("STREAM_DUMP_S", "150")), exit=True)
++ARM = os.environ.get("STREAM_ARM", "asis"); LOG = os.environ.get("STREAM_LOG")
++def note(**k):
++    with open(LOG, "a") as f: f.write(json.dumps(k) + "\n")
++def pytest_collection_finish(session):
++    import torch
++    from diffusers.hooks import group_offloading as go
++    note(ev="start", arm=ARM, torch=torch.__version__, n=len(session.items))
++    orig = go.ModuleGroup._onload_from_memory
++    cnt = [0]
++    def onload(self):
++        orig(self); cnt[0] += 1
++        if ARM not in ("sync", "wait", "check") or not getattr(torch, "_stream_arm_on", True): return
++        s = self.stream
++        if s is None: return
++        if ARM == "sync": s.synchronize()
++        elif ARM == "wait": torch.cuda.current_stream().wait_stream(s)
++        elif ARM == "check":
++            bad = []
++            gpu = [(p, h) for p, h in self.cpu_param_dict.items() if p.data.device.type == "cuda"]
++            first = [p.data.clone() for p, _ in gpu]           # read on the compute stream at once
++            time.sleep(0.05)
++            later = [p.data.clone() for p, _ in gpu]
++            s.synchronize(); torch.cuda.synchronize(); after = [p.data.clone() for p, _ in gpu]
++            for (p, h), a, b, c in zip(gpu, first, later, after):
++                n = [int((t.cpu() != h).sum()) for t in (a, b, c)]
++                if any(n): bad.append([list(p.shape), str(p.dtype), n, int((a == 0).sum())])
++            note(ev="onload", i=cnt[0], nb=self.non_blocking, tensors=len(gpu), bad=bad)
++    go.ModuleGroup._onload_from_memory = onload
++def pytest_runtest_logreport(report):
++    if report.when == "call" and "group_offload" in report.nodeid:
++        note(ev="test", id=report.nodeid.split("::")[-1], ok=report.passed, s=round(report.duration, 2),
++             line=(str(report.longrepr).split("\n>")[-1][:120] if report.failed else ""))
++def pytest_sessionfinish(session, exitstatus): note(ev="end", rc=int(exitstatus))
+diff --git a/studio/backend/tests/stream_upload_raw.py b/studio/backend/tests/stream_upload_raw.py
+new file mode 100644
+index 00000000000..e952f193967
+--- /dev/null
++++ b/studio/backend/tests/stream_upload_raw.py
+@@ -0,0 +1,61 @@
++"""Raw copies on a second stream, read at once on the compute stream: wrong reads per 60."""
++import json, os, sys, time
++def test_raw():
++    import torch
++    dev = "cuda"; cur = torch.cuda.current_stream(); s = torch.cuda.Stream(); out = {}
++    def once(kind, n, fresh, pinned):
++        if fresh: torch.cuda.empty_cache()
++        h = torch.rand(n) + 1.0
++        if pinned: h = h.pin_memory()
++        ctx = torch.cuda.stream(cur if kind == "default" else s)
++        with ctx: d = h.to(dev, non_blocking = kind.startswith("nb"))
++        if kind.endswith("sync"): s.synchronize()
++        if kind.endswith("wait"): cur.wait_stream(s)
++        a = d.clone(); r = int((a.cpu() != h).sum()); time.sleep(0.002)
++        b = int((d.clone().cpu() != h).sum()); return r, b
++    for n in (24 * 9, 4096, 65536, 1 << 20, 1 << 23):
++        for fresh in (0, 1):
++            for pinned in (1, 0):
++                for kind in ("default", "block", "block_sync", "block_wait", "nb", "nb_sync", "nb_wait"):
++                    if n == 1 << 23 and not pinned: continue
++                    t = time.perf_counter(); w = [once(kind, n, fresh, pinned) for _ in range(60 if n < 1 << 20 else 25)]
++                    out[f"{n*4}B fresh{fresh} pin{pinned} {kind}"] = [sum(a > 0 for a, _ in w), sum(b > 0 for _, b in w), len(w), round(1e3*(time.perf_counter()-t)/len(w), 2)]
++    with open(os.environ["STREAM_LOG"], "a") as f: f.write(json.dumps({"ev": "raw", "wrong_now_later_of_ms": out}) + "\n")
++def test_net_repeat(tmp_path_factory):
++    """The offload test itself, 40 times in this process: which of its comparisons fails, and the zeros in the result."""
++    import torch, traceback
++    import test_diffusion_lora_files as t
++    seen = {}; fails = 0
++    for i in range(40):
++        try: t.test_lokr_attached_under_group_offload_moves_with_its_group(tmp_path_factory.mktemp("n"), True)
++        except AssertionError as e:
++            fails += 1; line = traceback.extract_tb(e.__traceback__)[-1]; k = f"line {line.lineno}: {(line.line or '')[:60]}"; seen.setdefault(k, []).append(i)
++    with open(os.environ["STREAM_LOG"], "a") as f: f.write(json.dumps({"ev": "net", "fails": fails, "of": 40, "where": seen}) + "\n")
++def test_studio_stream():
++    """Studio's own streamed placement as on a separate card: first, second and third forward against the same net on the card."""
++    import copy, torch
++    from core.inference import diffusion_memory as dm, host_pinning as hp
++    was = hp.device_is_integrated; hp.device_is_integrated = lambda device = None: False
++    rec = {}
++    try:
++        for width in (24, 512, 2048):
++            for fenced in ("1", "0"):
++                os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = fenced; bad = [0, 0, 0]; ok = 0; info = None
++                for i in range(25):
++                    torch.manual_seed(i)
++                    class Net(torch.nn.Module):
++                        def __init__(s): super().__init__(); s.blocks = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(width, width), torch.nn.GELU()) for _ in range(5)])
++                        def forward(s, x):
++                            for b in s.blocks: x = b(x)
++                            return x
++                    net = Net().to(torch.bfloat16); x = torch.randn(4, width, dtype = torch.bfloat16, device = "cuda")
++                    with torch.no_grad():
++                        ref = copy.deepcopy(net).cuda()(x).clone(); torch.cuda.synchronize(); torch.cuda.empty_cache()
++                        class Pipe: pass
++                        p = Pipe(); p.transformer = net; p.components = {"transformer": net}
++                        if not dm._apply_group_offload(p, "cuda", None): info = "not applied"; break
++                        ok += 1; info = str(sorted({type(h).__name__ for m in net.modules() for h in getattr(getattr(m, "_diffusers_hook", None), "hooks", {}).values()}) + [bool(getattr(net, "_unsloth_group_prefetcher", None))])
++                        for k in range(3): bad[k] += int(not torch.equal(net(x), ref))
++                rec[f"width {width} fenced {fenced}"] = [bad, ok, info]
++    finally: hp.device_is_integrated = was
++    with open(os.environ["STREAM_LOG"], "a") as f: f.write(json.dumps({"ev": "studio", "wrong_forward_1_2_3": rec}) + "\n")
+diff --git a/studio/backend/tests/test_stream_upload_probe.py b/studio/backend/tests/test_stream_upload_probe.py
+new file mode 100644
+index 00000000000..8b5e5f19a39
+--- /dev/null
++++ b/studio/backend/tests/test_stream_upload_probe.py
+@@ -0,0 +1,39 @@
++import json, os, subprocess, sys, time
++from pathlib import Path
++import pytest
++HERE = Path(__file__).parent; ROOT = HERE.parent
++FIRST = "tests/test_diffusion_lora_dora_quantized.py"
++CELL = "tests/test_diffusion_lora_files.py::test_lokr_attached_under_group_offload_moves_with_its_group"
++FILES = "tests/test_diffusion_lora_files.py"
++RAW = "tests/stream_upload_raw.py"
++@pytest.mark.timeout(3300)
++def test_probe(tmp_path):
++    t0 = time.time(); rows = []
++    A = [FIRST, FILES, f"{RAW}::test_net_repeat"]
++    plan = [("after", "asis", [FIRST, FILES, RAW]), ("alone", "asis", [RAW])]
++    for _ in range(4): plan += [("after", a, A) for a in ("asis", "check", "wait", "sync")]
++    plan += [("onequeue", "asis", A), ("nosdma", "asis", A), ("serial", "asis", A)] * 2 + [("after", "asis", [FIRST, FILES, RAW])]
++    extra = {"serial": {"AMD_SERIALIZE_COPY": "3", "AMD_SERIALIZE_KERNEL": "3"}, "onequeue": {"GPU_MAX_HW_QUEUES": "1"}, "nosdma": {"HSA_ENABLE_SDMA": "0"}}
++    for i, (where, arm, sel) in enumerate(plan):
++        if time.time() - t0 > 2700: rows.append("time is up"); print("time is up"); break
++        log = tmp_path / f"{i}.jsonl"; log.write_text("")
++        env = {**os.environ, "STREAM_ARM": arm, "STREAM_DUMP_S": "330", "STREAM_LOG": str(log), "PYTHONPATH": str(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""), **extra.get(where, {})}
++        t = time.time(); ended = None
++        with open(tmp_path / f"{i}.out", "w") as f:
++            q = subprocess.Popen([sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-o", "python_files=*.py", "-p", "stream_upload_plugin", *sel], cwd = ROOT, env = env, stdout = f, stderr = subprocess.STDOUT)
++            while q.poll() is None:
++                time.sleep(0.5)
++                if ended is None and '"ev": "end"' in log.read_text(): ended = time.time()
++                if (ended and time.time() - ended > 15) or time.time() - t > 360: q.kill(); q.wait(); break
++        rc = "HUNG AT EXIT" if ended and time.time() - ended > 15 else ("HUNG" if time.time() - t > 360 else q.returncode)
++        ev = [json.loads(l) for l in log.read_text().splitlines()]
++        new = [f"## {where} {arm} rc={rc} {time.time()-t:.0f}s"]
++        for e in ev:
++            if e["ev"] == "raw": new += [f"   {k}: {v}" for k, v in e["wrong_now_later_of_ms"].items() if v[0] or v[1] or "1048576B" in k or "262144B" in k]
++            elif e["ev"] == "onload":
++                if e["bad"]: new.append("   " + json.dumps(e)[:400])
++            else: new.append("   " + json.dumps(e)[:900])
++        new = new[:70] + [f"   onloads checked {sum(e['ev'] == 'onload' for e in ev)}, wrong {sum(e['ev'] == 'onload' and bool(e['bad']) for e in ev)}"]
++        if not any(e["ev"] in ("net", "raw") for e in ev): new.append((tmp_path / f"{i}.out").read_text(errors = "replace")[-1500:])
++        rows += new; print("\n".join(new), flush = True)
++    pytest.fail("TABLE\n" + "\n".join(rows), pytrace = False)
