@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Probe: Qwen-Image-2.1 GGUF text to image, Edit and Reference through Studio's image backend, fp16 + low-RAM route forced."""
+"""Probe: Qwen-Image-2.1 GGUF text to image, Edit and Reference through Studio's image backend, fp16, the low-RAM route and a 6 GB discrete card forced."""
 import argparse, json, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -19,6 +19,11 @@ def fp16(*a, **k):
     t = real(*a, **k)
     return dataclasses.replace(t, dtype=torch.float16) if t.device == "cuda" else t
 D.resolve_diffusion_device_target = DD.resolve_diffusion_device_target = fp16
+import core.inference.diffusion_memory as DM
+def rtx2060(backend, *a, **k):
+    used = torch.cuda.memory_reserved() // 2**20
+    return max(0, 5200 - used), 6144, "discrete_vram", None
+DM._cuda_memory_reading = rtx2060
 try:
     import transformers, diffusers
     out["versions"] = [transformers.__version__, diffusers.__version__]
@@ -27,7 +32,7 @@ try:
     b = io.BytesIO(); im.save(b, "PNG"); ref = base64.b64encode(b.getvalue()).decode()
     be = D.DiffusionBackend()
     t0 = time.time()
-    be.begin_load("unsloth/Qwen-Image-2.1-GGUF", gguf_filename="qwen-image-2.1-Q4_K_M.gguf", text_encoder_quant="none", memory_mode="low_vram")
+    be.begin_load("unsloth/Qwen-Image-2.1-GGUF", gguf_filename="qwen-image-2.1-Q4_K_M.gguf", text_encoder_quant="none")
     while True:
         p = be.load_progress() or {}
         if p.get("phase") == "ready": break
