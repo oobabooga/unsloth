@@ -1,0 +1,1616 @@
+diff --git a/studio/backend/core/inference/diffusion_engine_router.py b/studio/backend/core/inference/diffusion_engine_router.py
+index b7c52633f2..88f5deb4c8 100644
+--- a/studio/backend/core/inference/diffusion_engine_router.py
++++ b/studio/backend/core/inference/diffusion_engine_router.py
+@@ -876,7 +876,7 @@ def select_and_activate_engine(
+     engine: Optional[str] = None,
+     with_loras: bool = False,
+     mlx_blocker: Optional[str] = None,
+-    outgrows_mac: bool = False,
++    outgrows_torch: bool = False,
+ ) -> Any:
+     """Refusals raise, and fallbacks are decided, before the resident model is unloaded."""
+     requested = _requested_engine(engine)
+@@ -929,7 +929,8 @@ def select_and_activate_engine(
+         # A card torch cannot see is only reachable natively, and torch's ordinals name other cards.
+         prefer_native = True
+         gpu_ordinal = None
+-    mps_native = backend == "mps" and (mps_enabled or outgrows_mac)
++    mps_native = backend == "mps" and mps_enabled
++    prefer_native = prefer_native or outgrows_torch
+     policy_eligible = backend == "cpu" or mps_native or prefer_native
+     fam_ok = family_sd_cpp_supported(fam)
+ 
+@@ -1042,9 +1043,9 @@ def select_and_activate_engine(
+     )
+     if choice == ENGINE_SD_CPP:
+         lora_guard(choice)
+-        if outgrows_mac and not mps_enabled and not prefer_native:
++        if outgrows_torch:
+             logger.info(
+-                "%s is too large for PyTorch on this Mac; using the native engine (Engine: Diffusers keeps PyTorch)",
++                "%s is too large for PyTorch here; using the native engine (Engine: Diffusers keeps PyTorch)",
+                 gguf_filename,
+             )
+         return _activate(ENGINE_SD_CPP, None)
+@@ -1066,11 +1067,14 @@ def select_and_activate_engine(
+         # Before lora_guard, so a CPU-only GGUF gets the actionable reason.
+         raise ValueError(cpu_gguf_refusal(reason))
+     lora_guard(choice)
+-    if requested == ENGINE_SD_CPP or native_gguf_only(fam, model_kind):
++    if requested == ENGINE_SD_CPP or outgrows_torch or native_gguf_only(fam, model_kind):
+         # Refuse before anything unloads rather than silently fall back to diffusers.
+         failure = None if binary or server_binary else last_native_start_failure()
+         detail = f" ({failure[1]})" if failure and not incapable_build else ""
+-        raise ValueError(f"The native sd.cpp engine cannot load this model here: {reason}{detail}.")
++        why = " and PyTorch needs more memory than this PC has" if outgrows_torch else ""
++        raise ValueError(
++            f"The native sd.cpp engine cannot load this model here: {reason}{detail}{why}."
++        )
+     if before_fallback is not None:
+         before_fallback()
+     return _activate(ENGINE_DIFFUSERS, reason)
+@@ -1289,7 +1293,7 @@ def predict_engine(
+     engine: Optional[str] = None,
+     with_loras: bool = False,
+     mlx_blocker: Optional[str] = None,
+-    outgrows_mac: bool = False,
++    outgrows_torch: bool = False,
+ ) -> str:
+     """Must match selection: the engines need different files (sd.cpp a single-file VAE and text encoders)."""
+     requested = _requested_engine(engine)
+@@ -1330,7 +1334,8 @@ def predict_engine(
+     if off_torch_sd_cpp_device(backend) is not None:
+         prefer_native = True
+         gpu_ordinal = None
+-    mps_native = backend == "mps" and (mps_enabled or outgrows_mac)
++    mps_native = backend == "mps" and mps_enabled
++    prefer_native = prefer_native or outgrows_torch
+     policy_eligible = backend == "cpu" or mps_native or prefer_native
+     if not (policy_eligible and family_sd_cpp_supported(fam)):
+         lora_guard(ENGINE_DIFFUSERS)
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index 029ef585cf..9cbfbb7185 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -3032,6 +3032,15 @@ _SD_CPP_REQUANTABLE_TE_REPOS = frozenset(
+ 
+ 
+ def sd_cpp_text_encoder_quant() -> Optional[str]:
++    tag = _picked_text_encoder_quant()
++    if tag is None:
++        from .diffusion_memory import small_windows_radeon_pc
++        if small_windows_radeon_pc():
++            return "Q4_K_M"
++    return tag
++
++
++def _picked_text_encoder_quant() -> Optional[str]:
+     raw = (os.environ.get(SD_CPP_TEXT_ENCODER_QUANT_ENV) or "").strip().lower()
+     return _SD_CPP_TEXT_ENCODER_QUANTS.get(raw)
+ 
+@@ -3054,7 +3063,7 @@ _SD_CPP_TEXT_ENCODER_CACHED_ORDER = ("BF16", "Q8_0", "Q4_K_M")
+ 
+ def sd_cpp_text_encoder_cached_alternatives(repo: str, filename: str, kind: str) -> tuple[str, ...]:
+     """Cached Q8_0 / Q4_K_M from older builds also serve cache-only loads, unless the TE quant env var is set."""
+-    if sd_cpp_text_encoder_quant() is not None:
++    if _picked_text_encoder_quant() is not None:
+         return ()
+     if kind != "llm" or str(repo).lower() not in _SD_CPP_REQUANTABLE_TE_REPOS:
+         return ()
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 24444a4a73..055aa58106 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1545,7 +1545,7 @@ def _mac_memory(
+     return metal
+ 
+ 
+-MAC_OTHER_USE_MIB = 4096
++OTHER_USE_MIB = 4096
+ 
+ 
+ def mac_memory_at_best(target: Any) -> Optional[DeviceMemory]:
+@@ -1553,10 +1553,86 @@ def mac_memory_at_best(target: Any) -> Optional[DeviceMemory]:
+     if total is None:
+         return None
+     working_set, _in_use = _metal_working_set_mib()
+-    free = max(0, int(total) - MAC_OTHER_USE_MIB)
++    free = max(0, int(total) - OTHER_USE_MIB)
+     return _mac_memory(target.backend, target.device, free, total, working_set, 0)
+ 
+ 
++def apu_memory_at_best(target: Any) -> Optional[tuple[DeviceMemory, int]]:
++    total, _free = _system_memory_mib()
++    _pool_free, pool, kind, _basis = _cuda_memory_reading(target.backend)
++    if total is None or pool is None or kind != "unified_memory":
++        return None
++    if sys.platform == "win32":
++        # The engine takes Vulkan there, so the whole shared part counts, not just what HIP can use.
++        share = windows_apu_share_mib(whole = True)
++        if share is None:
++            return None
++        pool = min(pool, share[1])
++    ram = max(0, int(total) - OTHER_USE_MIB)
++    free = min(ram + apu_dedicated_mib(), int(pool))
++    return DeviceMemory(target.backend, target.device, "unified_memory", free, int(pool)), ram
++
++
++SHARED_GPU_KEEP_FREE_MIB = 1536
++_SMALL_WINDOWS_PC_MIB = 20480
++
++
++_apu_dedicated_mib: Optional[int] = None
++
++
++def apu_dedicated_mib() -> int:
++    global _apu_dedicated_mib
++    if _apu_dedicated_mib is not None:
++        return _apu_dedicated_mib
++    size = None
++    try:
++        if sys.platform == "win32":
++            from utils.hardware import rocm_windows_apu_card_bytes
++            card = rocm_windows_apu_card_bytes(0.0)
++            size = None if card is None else card[1]
++        elif sys.platform.startswith("linux"):
++            from .video_minimax_h3 import amdgpu_vram_reading
++
++            size = amdgpu_vram_reading()[1]
++            total, _free = _system_memory_mib()
++            # The kernel offers the larger of this and the GTT, by default half of the RAM.
++            if size is not None and (total is None or size >> 20 <= total // 2):
++                size = 0
++    except Exception:  # noqa: BLE001
++        size = None
++    if size is not None:
++        _apu_dedicated_mib = size >> 20
++    return _apu_dedicated_mib or 0
++
++
++def free_apu_dedicated_mib() -> int:
++    own = apu_dedicated_mib()
++    return min(own, int(_cuda_memory_reading("rocm")[0] or 0)) if own else 0
++
++
++def small_windows_radeon_pc() -> bool:
++    if sys.platform != "win32" or "torch" not in sys.modules:
++        return False
++    from core.inference.host_pinning import rocm_is_integrated
++
++    total, _free = _system_memory_mib()
++    if total is None or total > _SMALL_WINDOWS_PC_MIB or not rocm_is_integrated():
++        return False
++    return total + apu_dedicated_mib() <= _SMALL_WINDOWS_PC_MIB
++
++
++def shared_gpu_room_mib(resident_mib: int, encoder_mib: int) -> Optional[int]:
++    free = _cuda_memory_reading("rocm")[0]
++    ram = _available_system_memory_mib()
++    if free is None or ram is None:
++        return None
++    ram += apu_dedicated_mib() - SHARED_GPU_KEEP_FREE_MIB
++    if sys.platform == "win32":
++        free = min(free, (windows_apu_share_mib(whole = True) or (free, 0))[0])
++        ram -= encoder_mib
++    return max(0, min(int(free), int(ram)) - resident_mib)
++
++
+ def _metal_working_set_mib() -> tuple[Optional[int], int]:
+     try:
+         import torch
+@@ -1821,7 +1897,9 @@ def _cuda_memory_reading(
+         return None, None, "discrete_vram", None
+ 
+ 
+-def windows_apu_share_mib(ordinal: Optional[int] = None) -> Optional[tuple[int, int]]:
++def windows_apu_share_mib(
++    ordinal: Optional[int] = None, whole: bool = False
++) -> Optional[tuple[int, int]]:
+     """Usable (free, size) MiB on a Windows shared-RAM Radeon; use past it ends the process (#24653). Else None."""
+     if sys.platform != "win32":
+         return None
+@@ -1830,7 +1908,9 @@ def windows_apu_share_mib(ordinal: Optional[int] = None) -> Optional[tuple[int,
+         from utils.hardware import rocm_windows_apu_card_bytes, rocm_windows_apu_own_memory
+ 
+         device = None if ordinal is None else f"cuda:{ordinal}"
+-        card = rocm_windows_apu_card_bytes(_windows_hip_shared_cap_share(), device)
++        card = rocm_windows_apu_card_bytes(
++            1.0 if whole else _windows_hip_shared_cap_share(), device
++        )
+         own = rocm_windows_apu_own_memory(device)
+         if card is not None and own is not None:
+             card = (min(card[0], own[0]), min(card[1], own[1]))
+@@ -3679,8 +3759,11 @@ def _server_ram_mib() -> int:
+     return max(0, _process_rss_mib() - torch.cuda.memory_reserved() // (1024 * 1024))
+ 
+ 
+-def apu_pool_offload_fits(plan: Any, family: Optional[str] = None) -> bool:
+-    """Weights kept in ordinary RAM do not count against the GPU's pool, so offload frees room there."""
++def apu_pool_offload_fits(
++    plan: Any,
++    family: Optional[str] = None,
++    ram_mib: Optional[int] = None,
++) -> bool:
+     # MiniMax-H3 has its own offload and RAM checks.
+     if _env_off(APU_POOL_OFFLOAD_ENV) or family == "minimax-h3":
+         return False
+@@ -3692,7 +3775,9 @@ def apu_pool_offload_fits(plan: Any, family: Optional[str] = None) -> bool:
+         # Free memory is unset in the check before a download, which asks what the PC can hold.
+         before_download = memory.free_mib is None
+         on_windows = windows_apu_share_mib() is not None
+-        if not before_download:
++        if ram_mib is not None:
++            ram = ram_mib
++        elif not before_download:
+             ram = _available_system_memory_mib()
+         elif on_windows:
+             ram = _windows_ram_for_download_mib()
+@@ -3714,11 +3799,13 @@ def apu_pool_offload_fits(plan: Any, family: Optional[str] = None) -> bool:
+         )
+         # Growth of the server itself; what it already holds is missing from ram, so it is subtracted.
+         overhead = int(plan.estimates.get("base_overhead_mib") or 0)
+-        if not (before_download and on_windows):  # that reading counts it as free
++        if ram_mib is not None:
++            overhead = 0  # OTHER_USE_MIB counts the server
++        elif not (before_download and on_windows):  # that reading counts it as free
+             overhead -= _server_ram_mib()
+         needed = int(weights) + int(working or 0) + max(0, overhead)
+         if (
+-            on_windows
++            on_windows and ram_mib is None
+         ):  # a page file too small for the weights fails the load, however much RAM is free
+             commit = _windows_commit_headroom_mib()
+             if commit is None or needed > commit + (_process_rss_mib() if before_download else 0):
+diff --git a/studio/backend/core/inference/gpu_residency.py b/studio/backend/core/inference/gpu_residency.py
+index ad0069ae5c..3f13a1b898 100644
+--- a/studio/backend/core/inference/gpu_residency.py
++++ b/studio/backend/core/inference/gpu_residency.py
+@@ -770,7 +770,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int,
+         estimate_safetensors_dense_mib,
+         file_size_mib,
+     )
+-    from core.inference.mac_native_route import gguf_outgrows_mac
++    from core.inference.mac_native_route import gguf_outgrows_torch
+     from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS, ENGINE_MLX
+ 
+     repo, name = request.model_path, request.gguf_filename
+@@ -784,7 +784,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int,
+         transformer_quant = getattr(request, "transformer_quant", None),
+         text_encoder_quant = getattr(request, "text_encoder_quant", None),
+     )
+-    outgrows_mac = gguf_outgrows_mac(
++    outgrows_torch = gguf_outgrows_torch(
+         fam,
+         repo,
+         name,
+@@ -803,7 +803,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int,
+         engine = getattr(request, "engine", None),
+         with_loras = has_active_loras(getattr(request, "loras", None)),
+         mlx_blocker = blocker,
+-        **({"outgrows_mac": True} if outgrows_mac else {}),
++        **({"outgrows_torch": True} if outgrows_torch else {}),
+     )
+     if engine == ENGINE_MLX:
+         return _mlx_image_need(request, fam)
+diff --git a/studio/backend/core/inference/mac_native_route.py b/studio/backend/core/inference/mac_native_route.py
+index 202b6521f0..62134b4252 100644
+--- a/studio/backend/core/inference/mac_native_route.py
++++ b/studio/backend/core/inference/mac_native_route.py
+@@ -1,12 +1,11 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""Routes GGUF image picks PyTorch cannot hold on this Mac to the native engine."""
+-
+ from __future__ import annotations
+ 
+ import logging
+ import os
++import sys
+ from pathlib import Path
+ from typing import Any, Optional
+ 
+@@ -18,11 +17,13 @@ from core.inference.diffusion_families import (
+     family_sd_cpp_supported,
+     named_variant_base,
+     resolve_base_repo,
++    sd_cpp_text_encoder_quant,
+ )
+ 
+ logger = logging.getLogger(__name__)
+ 
+ MAC_NATIVE_WHEN_SHORT_ENV = "UNSLOTH_DIFFUSION_MAC_NATIVE_WHEN_SHORT"
++APU_NATIVE_WHEN_SHORT_ENV = "UNSLOTH_DIFFUSION_APU_NATIVE_WHEN_SHORT"
+ 
+ # Mirrors sd.cpp's auto-fit (src/core/backend_fit.cpp).
+ _ENGINE_COMPUTE_MIB = 2048
+@@ -40,6 +41,27 @@ _HOSTED_COMPANIONS_MIB = {
+ }
+ _TABLE_ROUNDING_MIB = 64
+ 
++# (Q4_K_M, the usual quant): a small Windows PC takes the first; a lone figure is the only one.
++_ENGINE_ENCODER_MIB = {
++    "flux.2-klein": (2382, 7678),
++    "flux.2-klein-9b": (4795, 15629),
++    "flux.3-klein": (4082,),
++    "flux.3-klein-base": (4082,),
++    "qwen-image-2.1": (6015,),
++    "z-image": (2382, 7678),
++}
++
++_LISTED_GGUFS = (
++    "unsloth/FLUX.2-klein-4B-GGUF",
++    "unsloth/FLUX.2-klein-9B-GGUF",
++    "unsloth/Z-Image-Turbo-GGUF",
++    "unsloth/flux-3-image-klein-GGUF",
++    "unsloth/flux-3-image-klein-base-GGUF",
++    "unsloth/Qwen-Image-2.1-GGUF",
++    "unsloth/Qwen-Image-2.1-Turbo-GGUF",
++)
++_LISTED_UP_TO_RAM_MIB = 20480
++
+ # Cached so the plan and the load of one pick answer alike.
+ _GGUF_BYTES: dict[tuple[str, str], int] = {}
+ 
+@@ -68,10 +90,19 @@ def _gguf_bytes(repo_id: str, name: str, hf_token: Optional[str], allow_network:
+     return int(size)
+ 
+ 
+-def _outgrows(fam: DiffusionFamily, base: str, gguf_bytes: int, target: Any) -> bool:
++def _outgrows(
++    fam: DiffusionFamily,
++    base: str,
++    gguf_bytes: int,
++    target: Any,
++    best: Any = None,
++) -> bool:
+     from core.inference.diffusion_auto_policy import family_bf16_components_gb
+     from core.inference.diffusion_memory import (
++        apu_memory_at_best,
++        apu_pool_offload_fits,
+         estimate_gguf_resident_mib,
++        estimate_image_runtime_mib,
+         mac_memory_at_best,
+         plan_diffusion_memory,
+         unified_memory_shortfall,
+@@ -80,7 +111,12 @@ def _outgrows(fam: DiffusionFamily, base: str, gguf_bytes: int, target: Any) ->
+     from core.inference.diffusion_te_prequant import te_prequant_sources_for_base
+ 
+     table = family_bf16_components_gb(fam, base)
+-    memory = mac_memory_at_best(target)
++    ram = headroom = None
++    if target.backend == "mps":
++        memory = mac_memory_at_best(target)
++    else:
++        memory, ram = best or apu_memory_at_best(target) or (None, None)
++        headroom = estimate_image_runtime_mib(width = None, height = None, family = fam.name)
+     if table is None or memory is None:
+         return False
+     mode, _auto = resolve_te_quant_request(None, getattr(fam, "te_quant_auto", None))
+@@ -95,19 +131,46 @@ def _outgrows(fam: DiffusionFamily, base: str, gguf_bytes: int, target: Any) ->
+         device_memory = memory,
+         model_dense_mib = estimate_gguf_resident_mib(gguf_bytes // 1024**2) + companions,
+         companion_dense_mib = companions,
+-        runtime_headroom_mib = None,
++        runtime_headroom_mib = headroom,
+     )
+-    return unified_memory_shortfall(plan)
++    if not unified_memory_shortfall(plan):
++        return False
++    return ram is None or not apu_pool_offload_fits(plan, fam.name, ram_mib = ram)
+ 
+ 
+-def _native_holds(gguf_bytes: int) -> bool:
++def _windows_encoder_mib(fam: DiffusionFamily, base: str) -> Optional[int]:
++    name = "flux.2-klein-9b" if fam.name == "flux.2-klein" and "9b" in base.lower() else fam.name
++    sizes = _ENGINE_ENCODER_MIB.get(name)
++    if sizes is None:
++        return None
++    return sizes[0 if "Q4_K_M" == sd_cpp_text_encoder_quant() else -1]
++
++
++def _native_holds(
++    fam: DiffusionFamily,
++    base: str,
++    gguf_bytes: int,
++    target: Any,
++    best: Any = None,
++) -> bool:
+     from core.inference import diffusion_memory as dm
+ 
++    if target.backend != "mps":
++        best = best or dm.apu_memory_at_best(target)
++        if best is None:
++            return False
++        need = gguf_bytes // 1024**2 + _ENGINE_COMPUTE_MIB
++        if sys.platform == "win32":
++            encoder = _windows_encoder_mib(fam, base)
++            room = best[1] + dm.apu_dedicated_mib() - dm.SHARED_GPU_KEEP_FREE_MIB
++            if encoder is None or need + encoder > room:
++                return False
++        return need <= min(int(best[0].free_mib), best[1]) - _ENGINE_GPU_MARGIN_MIB
+     total, _free = dm._system_memory_mib()
+     if total is None:
+         return False
+     working_set, _in_use = dm._metal_working_set_mib()
+-    room = int(total) - dm.MAC_OTHER_USE_MIB
++    room = int(total) - dm.OTHER_USE_MIB
+     if working_set is not None:
+         room = min(room, int(working_set) - _ENGINE_GPU_MARGIN_MIB)
+     return gguf_bytes // 1024**2 + _ENGINE_COMPUTE_MIB <= room
+@@ -120,7 +183,7 @@ def _published_base(fam: DiffusionFamily, base_repo: str) -> bool:
+     return base in {k.lower() for k in known}
+ 
+ 
+-def gguf_outgrows_mac(
++def gguf_outgrows_torch(
+     fam: Optional[DiffusionFamily],
+     repo_id: str,
+     gguf_filename: Optional[str],
+@@ -136,19 +199,18 @@ def gguf_outgrows_mac(
+     """load_blocker names an option only PyTorch honours; allow_oversized is the user's Load anyway."""
+     from core.inference.diffusion_memory import _unified_oversize_env
+ 
+-    off = os.environ.get(MAC_NATIVE_WHEN_SHORT_ENV, "").strip().lower() in (
+-        "0",
+-        "false",
+-        "no",
+-        "off",
+-    )
+-    if off or fam is None or model_kind != "gguf" or not gguf_filename or load_blocker:
++    if fam is None or model_kind != "gguf" or not gguf_filename or load_blocker:
+         return False
+     if allow_oversized or _unified_oversize_env():
+         return False
+     try:
+         target = resolve_diffusion_device_target()
+-        if target.backend != "mps" or not family_sd_cpp_supported(fam):
++        switch = {"mps": MAC_NATIVE_WHEN_SHORT_ENV, "rocm": APU_NATIVE_WHEN_SHORT_ENV}.get(
++            target.backend
++        )
++        if switch is None or not family_sd_cpp_supported(fam):
++            return False
++        if os.environ.get(switch, "").strip().lower() in ("0", "false", "no", "off"):
+             return False
+         if getattr(fam, "single_file_is_pipeline", False):
+             return False
+@@ -162,7 +224,52 @@ def gguf_outgrows_mac(
+                 return False
+         size = _gguf_bytes(repo_id, gguf_filename, hf_token, allow_network)
+         base = resolve_base_repo(fam, base_repo or named_variant_base(fam, repo_id, gguf_filename))
+-        return bool(size) and _native_holds(size) and _outgrows(fam, base, size, target)
++        return (
++            bool(size)
++            and _native_holds(fam, base, size, target)
++            and _outgrows(fam, base, size, target)
++        )
+     except Exception as exc:  # noqa: BLE001 -- unread: PyTorch stays the engine
+-        logger.debug("mac native route: could not size %s: %s", repo_id, exc)
++        logger.debug("native route: could not size %s: %s", repo_id, exc)
+         return False
++
++
++_LARGEST: dict[int, dict[str, float]] = {}
++
++
++def largest_gguf_gib() -> dict[str, float]:
++    from core.inference import diffusion_memory as dm
++    from core.inference.diffusion_families import detect_family
++
++    target = resolve_diffusion_device_target()
++    total, _free = dm._system_memory_mib()
++    if target.backend != "rocm" or total is None or total > _LISTED_UP_TO_RAM_MIB:
++        return {}
++    best = dm.apu_memory_at_best(target)
++    if best is None or total + dm.apu_dedicated_mib() > _LISTED_UP_TO_RAM_MIB:
++        return {}
++    if total in _LARGEST:
++        return _LARGEST[total]
++    native = os.environ.get(APU_NATIVE_WHEN_SHORT_ENV, "").strip().lower() not in (
++        "0",
++        "false",
++        "no",
++        "off",
++    )
++    found = {}
++    for repo in _LISTED_GGUFS:
++        fam = detect_family(repo)
++        if fam is None:
++            continue
++        base = resolve_base_repo(fam, named_variant_base(fam, repo, None))
++        loads = lambda mib: (  # noqa: E731, B023
++            (native and _native_holds(fam, base, mib << 20, target, best))
++            or not _outgrows(fam, base, mib << 20, target, best)
++        )
++        low, high = 0, total
++        while high - low > 16:
++            middle = (low + high) // 2
++            low, high = (middle, high) if loads(middle) else (low, middle)
++        found[repo.lower()] = round(low / 1024, 2)
++    _LARGEST[total] = found
++    return found
+diff --git a/studio/backend/core/inference/media_locality.py b/studio/backend/core/inference/media_locality.py
+index f91ecb3d07..8fdecc09e0 100644
+--- a/studio/backend/core/inference/media_locality.py
++++ b/studio/backend/core/inference/media_locality.py
+@@ -172,21 +172,21 @@ def planners_for(owner: str, pick: MediaModelPick) -> list:
+         native_binary_installed,
+         predict_engine,
+     )
+-    from core.inference.mac_native_route import gguf_outgrows_mac
++    from core.inference.mac_native_route import gguf_outgrows_torch
+     from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS, ENGINE_SD_CPP
+ 
+     fam = detected_image_family(pick)
+     if fam is None:
+         return [backend_for(owner)]
+     kind = resolve_model_kind(pick.gguf_filename, pick.model_kind)
+-    outgrows_mac = gguf_outgrows_mac(
++    outgrows_torch = gguf_outgrows_torch(
+         fam, pick.model_path, pick.gguf_filename, model_kind = kind, allow_network = False
+     )
+     predicted = predict_engine(
+         fam,
+         model_kind = kind,
+         gguf_filename = pick.gguf_filename,
+-        **({"outgrows_mac": True} if outgrows_mac else {}),
++        **({"outgrows_torch": True} if outgrows_torch else {}),
+     )
+     names = [predicted]
+     if predicted == ENGINE_SD_CPP and not native_binary_installed():
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 552df825b1..dd63252b99 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2457,9 +2457,13 @@ def windows_rocm_build_skipped() -> bool:
+     mode = windows_rocm_build_mode()
+     if mode == "force":
+         return False
+-    if mode == "off":
+-        return True
+-    return bool(windows_hip_runtime_missing_dlls())
++    return mode == "off" or _rocm_build_crashes_here() or bool(windows_hip_runtime_missing_dlls())
++
++
++def _rocm_build_crashes_here() -> bool:
++    """With the memory of a 16 GB PC the Windows ROCm build crashed while making pictures (gfx1151); Vulkan did not."""
++    from core.inference.diffusion_memory import small_windows_radeon_pc
++    return small_windows_radeon_pc()
+ 
+ 
+ def preferred_accelerator(accelerator: Optional[str], card: Optional[str] = None) -> str:
+@@ -2470,13 +2474,20 @@ def preferred_accelerator(accelerator: Optional[str], card: Optional[str] = None
+     if klass == "rocm" and windows_rocm_build_skipped():
+         if not _windows_rocm_skip_logged:
+             _windows_rocm_skip_logged = True
+-            logger.info(
+-                "sd_cpp.windows_rocm_skipped: using the Vulkan stable-diffusion.cpp build; the ROCm "
+-                "build needs the AMD HIP SDK 7.x or 10.x runtime (%s), found on neither PATH nor HIP_PATH. "
+-                "Install it from %s to use the ROCm build (UNSLOTH_SD_CPP_WINDOWS_ROCM=1 to use it anyway)",
+-                ", ".join(windows_hip_runtime_missing_dlls() or _WINDOWS_ROCM_HOST_DLLS),
+-                _hip_sdk_url(),
+-            )
++            if _rocm_build_crashes_here():
++                logger.info(
++                    "sd_cpp.windows_rocm_skipped: using the Vulkan stable-diffusion.cpp build; the ROCm "
++                    "build is not stable on a PC with 16 GB of shared memory "
++                    "(UNSLOTH_SD_CPP_WINDOWS_ROCM=1 to use it anyway)"
++                )
++            else:
++                logger.info(
++                    "sd_cpp.windows_rocm_skipped: using the Vulkan stable-diffusion.cpp build; the ROCm "
++                    "build needs the AMD HIP SDK 7.x or 10.x runtime (%s), found on neither PATH nor HIP_PATH. "
++                    "Install it from %s to use the ROCm build (UNSLOTH_SD_CPP_WINDOWS_ROCM=1 to use it anyway)",
++                    ", ".join(windows_hip_runtime_missing_dlls() or _WINDOWS_ROCM_HOST_DLLS),
++                    _hip_sdk_url(),
++                )
+         chosen = klass = "vulkan"
+     seen: set[str] = set()
+     while klass not in seen:
+@@ -3511,26 +3522,99 @@ def _cpu_vae_conv_direct(binary: Optional[str]) -> bool:
+ _RAM_SETTLE_S = 2.0
+ 
+ 
+-def _settled_host_spare_mib(files: Any, cancel_event: threading.Event) -> Optional[int]:
++def _settled_host_spare_mib(
++    files: Any,
++    cancel_event: threading.Event,
++    need_mib: int = 0,
++) -> Optional[int]:
+     """Re-read while short: an evicted model's memory is still being returned."""
+     spare = _offload_host_spare_mib(files)
+     deadline = time.monotonic() + _RAM_SETTLE_S
+-    while spare is not None and spare < 0 and time.monotonic() < deadline:
++    while spare is not None and spare < need_mib and time.monotonic() < deadline:
+         if cancel_event.wait(0.25):
+             break
+         spare = _offload_host_spare_mib(files)
+     return spare
+ 
+ 
++_SHARED_GPU_COMPUTE_MIB = 3072
++# --params-backend ends auto-fit, which would read an encoder larger than free RAM into memory.
++_SHARED_GPU_FLAGS = ("--clip-on-cpu", "--params-backend", "te=cpu")
++
++
++def _shared_gpu_flags(
++    files: Any,
++    binary: Optional[str],
++    device: Optional[str],
++    cancel_event: threading.Event,
++    family: Optional[str] = None,
++) -> tuple[str, ...]:
++    from core.inference.diffusion_memory import free_apu_dedicated_mib, small_windows_radeon_pc
++    from core.inference.host_pinning import rocm_is_integrated
++
++    if device != "cuda" or not rocm_is_integrated():
++        return ()
++    if not sd_cpp_args_mod.sd_cpp_supports_flag(binary, "--params-backend"):
++        return ()
++    # On Vulkan sd.cpp may turn flash attention off at each start, which costs 4 GB more at 1024 px.
++    vulkan = binary_accelerator(binary) == "vulkan"
++    attention = (sd_cpp_args_mod.LEGACY_DIFFUSION_FA,) if vulkan else ()
++    if small_windows_radeon_pc():
++        # The GPU never holds all the weights here, and a mapped file counts beside the copy it holds.
++        logger.info(
++            "sd_cpp.placement: the GPU shares 16 GB of RAM; the text encoder runs on the processor"
++        )
++        return _SHARED_GPU_FLAGS + attention + _shared_gpu_vae_tile(files, binary, family)
++    mapped = _SHARED_GPU_FLAGS + ("--mmap",)
++    if not sd_cpp_args_mod.gpu_offload_maps_weights(binary, mapped):
++        return ()
++    own = free_apu_dedicated_mib()
++    spare = _settled_host_spare_mib(files, cancel_event, _SHARED_GPU_COMPUTE_MIB - own)
++    if spare is not None:
++        spare += own
++    if spare is None or spare >= _SHARED_GPU_COMPUTE_MIB:
++        return ()
++    logger.info(
++        "sd_cpp.placement: the GPU shares the RAM and %s MiB are missing for all weights; the text encoder runs on "
++        "the processor from its file",
++        _SHARED_GPU_COMPUTE_MIB - spare,
++    )
++    return mapped + attention + _shared_gpu_vae_tile(files, binary, family)
++
++
++def _shared_gpu_vae_tile(
++    files: Any, binary: Optional[str], family: Optional[str]
++) -> tuple[str, ...]:
++    try:
++        from core.inference.diffusion_memory import shared_gpu_room_mib
++        from core.inference.sd_cpp_multigpu import TEXT_ENCODER_FIELDS, file_mib
++
++        encoders = sum(file_mib(getattr(files, f, None)) for f in TEXT_ENCODER_FIELDS)
++        vae = file_mib(getattr(files, "vae", None))
++        room = shared_gpu_room_mib(file_mib(files.diffusion_model) + vae, encoders)
++        if room is None or not sd_cpp_args_mod.sd_cpp_vae_tile_size_in_pixels(binary):
++            return ()
++        tile = sd_cpp_args_mod.gpu_vae_tile_size(
++            room, vae, whole_tiles = sd_cpp_args_mod.whole_vae_tiles(family, "vulkan", binary)
++        )
++    except Exception as exc:  # noqa: BLE001 -- sd.cpp retries a refused decode in tiles
++        logger.debug("sd_cpp.vae_tile: shared memory unreadable: %s", exc)
++        return ()
++    return ("--vae-tiling", "--vae-tile-size", str(tile or sd_cpp_args_mod.VAE_SMALL_TILE))
++
++
+ def _with_mmap_when_ram_short(
+     offload: Any,
+     files: Any,
+     binary: Optional[str],
+     device: Optional[str],
+     cancel_event: threading.Event,
++    family: Optional[str] = None,
+ ) -> tuple[str, ...]:
+     """Call once the old model is gone, so the RAM reading sees the memory it gave back."""
+     flags = tuple(offload or ())
++    if not flags:
++        return _shared_gpu_flags(files, binary, device, cancel_event, family)
+     if device == "cpu" or "--offload-to-cpu" not in flags or "--mmap" in flags:
+         return flags
+     if not sd_cpp_args_mod.gpu_offload_maps_weights(binary, flags):
+@@ -3695,6 +3779,8 @@ def _cpu_backend_offload(
+     family: Optional[str] = None,
+ ) -> list[str]:
+     """A GPU VAE tile was sized from the card's free VRAM, so it is dropped and the VAE moves to the CPU."""
++    if tuple(flags or ())[: len(_SHARED_GPU_FLAGS)] == _SHARED_GPU_FLAGS:
++        return []
+     flags = [f for f in without_device_backend_flags(flags) if f != "--mmap"]
+     if "--offload-to-cpu" not in flags or "--vae-on-cpu" in flags or "--vae-tile-size" not in flags:
+         return flags
+@@ -4771,7 +4857,7 @@ class SdCppDiffusionBackend:
+                     # A started server stays published until _state takes it, or installs overwrite the live binary.
+                     started_ok = False
+                     offload = _with_mmap_when_ram_short(
+-                        offload, files, server_binary, device, cancel_event
++                        offload, files, server_binary, device, cancel_event, fam.name
+                     )
+                     try:
+                         server_offload = _offload_with_device_pin_impl(
+@@ -4851,7 +4937,12 @@ class SdCppDiffusionBackend:
+                 if mode == "oneshot":
+                     _refuse_off_torch_build_mismatch(off_torch, getattr(engine, "binary", None))
+                     offload = _with_mmap_when_ram_short(
+-                        offload, files, getattr(engine, "binary", None), device, cancel_event
++                        offload,
++                        files,
++                        getattr(engine, "binary", None),
++                        device,
++                        cancel_event,
++                        fam.name,
+                     )
+                 committed_offload_flags = tuple(
+                     _offload_with_device_pin_impl(
+@@ -6292,7 +6383,12 @@ class SdCppDiffusionBackend:
+             else:
+                 # Free RAM may have changed since the load.
+                 offload = _with_mmap_when_ram_short(
+-                    state.offload_flags, state.files, old_server.binary, state.device, cancel
++                    state.offload_flags,
++                    state.files,
++                    old_server.binary,
++                    state.device,
++                    cancel,
++                    getattr(state.family, "name", None),
+                 )
+                 state = replace(state, offload_flags = offload)
+             started = self._start_replacement(
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 726c7508c0..0d7f0e9db3 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -3141,6 +3141,14 @@ def _probe_slow_media_rows() -> dict[str, bool]:
+         return {}
+ 
+ 
++def _probe_media_gguf_limits() -> dict[str, float]:
++    try:
++        from core.inference.mac_native_route import largest_gguf_gib
++        return largest_gguf_gib()
++    except Exception:  # noqa: BLE001 -- must never fail a status request
++        return {}
++
++
+ def _probe_media_cards() -> dict[str, dict]:
+     try:
+         from core.inference.diffusion_device import (
+@@ -3178,15 +3186,18 @@ _dense_quant_capability: Optional[bool] = None
+ _dense_quant_scheme_ladder: list[str] = []
+ _slow_media_rows: dict[str, bool] = {}
+ _media_cards: dict[str, dict] = {}
++_media_gguf_limits: dict[str, float] = {}
+ 
+ 
+ def _refresh_dense_quant_capability() -> bool:
+     """Imports torch and torchao; never call from a route that has not already loaded them."""
+     global _dense_quant_capability, _dense_quant_scheme_ladder, _slow_media_rows, _media_cards
++    global _media_gguf_limits
+     _dense_quant_capability = _probe_dense_quant_supported()
+     _dense_quant_scheme_ladder = _probe_dense_quant_schemes() if _dense_quant_capability else []
+     _slow_media_rows = _probe_slow_media_rows()
+     _media_cards = _probe_media_cards()
++    _media_gguf_limits = _probe_media_gguf_limits()
+     return _dense_quant_capability
+ 
+ 
+@@ -3577,6 +3588,7 @@ def get_system_info(
+         "dense_quant_schemes": _dense_quant_schemes(),
+         "slow_media_rows": dict(_slow_media_rows),
+         "media_cards": dict(_media_cards),
++        "media_gguf_max_gb": dict(_media_gguf_limits),
+         "quantised_streaming": _quantised_streaming(),
+         "media_capabilities_pending": _media_capabilities_pending(),
+         "diffusers_offload_tiers": _diffusers_offload_tiers(gpu_info),
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index e5a66d8abb..f038cc4e07 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -57440,16 +57440,16 @@ def _has_active_loras(loras: Any) -> bool:
+     return has_active_loras(loras)
+ 
+ 
+-async def _outgrows_mac_kwarg(
++async def _outgrows_torch_kwarg(
+     request: DiffusionLoadRequest,
+     fam: Any,
+     kind: Optional[str],
+     *,
+     allow_network: bool = True,
+ ) -> dict[str, bool]:
+-    from core.inference.mac_native_route import gguf_outgrows_mac
++    from core.inference.mac_native_route import gguf_outgrows_torch
+     outgrows = await asyncio.to_thread(
+-        gguf_outgrows_mac,
++        gguf_outgrows_torch,
+         fam,
+         request.model_path,
+         request.gguf_filename,
+@@ -57461,7 +57461,7 @@ async def _outgrows_mac_kwarg(
+         allow_oversized = bool(request.allow_oversized_load),
+         allow_network = allow_network,
+     )
+-    return {"outgrows_mac": True} if outgrows else {}
++    return {"outgrows_torch": True} if outgrows else {}
+ 
+ 
+ def _refuse_mlx_loras(request: DiffusionLoadRequest, fam: Any) -> None:
+@@ -57591,7 +57591,7 @@ async def diffusion_download_plan(
+                 request.gpu_ids, allow_ranking = not training, request = request, fam = fam
+             )
+         # Plan for the engine /images/load will pick; card-scoped, since failure records are per card.
+-        outgrows_mac = await _outgrows_mac_kwarg(request, fam, kind) if fam is not None else {}
++        outgrows_torch = await _outgrows_torch_kwarg(request, fam, kind) if fam is not None else {}
+         # Off the event loop: finding the native engine can run `sd-server --help`.
+         predicted = (
+             await asyncio.to_thread(
+@@ -57603,7 +57603,7 @@ async def diffusion_download_plan(
+                     engine = request.engine,
+                     with_loras = _has_active_loras(request.loras),
+                     mlx_blocker = _mlx_load_blocker(request),
+-                    **outgrows_mac,
++                    **outgrows_torch,
+                 )
+             )
+             if fam is not None
+@@ -57979,7 +57979,9 @@ async def load_diffusion_model_gated(
+                 allow_network = allow_network,
+             )
+ 
+-        outgrows_mac = await _outgrows_mac_kwarg(request, fam, kind, allow_network = allow_network)
++        outgrows_torch = await _outgrows_torch_kwarg(
++            request, fam, kind, allow_network = allow_network
++        )
+ 
+         # Refuse a gated companion repo before selection unloads the current engine; fails open on offline/transient errors.
+         try:
+@@ -57994,7 +57996,7 @@ async def load_diffusion_model_gated(
+                         engine = request.engine,
+                         with_loras = _has_active_loras(request.loras),
+                         mlx_blocker = _mlx_load_blocker(request),
+-                        **outgrows_mac,
++                        **outgrows_torch,
+                     )
+                 )
+                 if fam is not None
+@@ -58161,7 +58163,7 @@ async def load_diffusion_model_gated(
+                 engine = request.engine,
+                 with_loras = _has_active_loras(request.loras),
+                 mlx_blocker = _mlx_load_blocker(request),
+-                **outgrows_mac,
++                **outgrows_torch,
+             ),
+         )
+         # A failed sd-cli install lands on an engine predict_engine didn't name: re-preflight.
+diff --git a/studio/backend/tests/test_apu_native_route.py b/studio/backend/tests/test_apu_native_route.py
+new file mode 100644
+index 0000000000..a469993af4
+--- /dev/null
++++ b/studio/backend/tests/test_apu_native_route.py
+@@ -0,0 +1,347 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import threading
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_engine_router as r  # noqa: E402
++from core.inference import diffusion_memory as dm  # noqa: E402
++from core.inference import (  # noqa: E402
++    diffusion_small_host,
++    sd_cpp_args,
++    sd_cpp_backend,
++    sd_cpp_multigpu,
++)
++from core.inference.diffusion_device import DiffusionDeviceTarget  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_apu_pool_offload import _pc  # noqa: E402
++
++MIB = 1024**2
++KLEIN = ("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf", 2484)
++KLEIN_BF16 = (KLEIN[0], "flux-2-klein-4b-BF16.gguf", 7392)
++Z = ("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q4_K_M.gguf", 3672)
++Z_Q8 = (Z[0], "z-image-turbo-Q8_0.gguf", 6890)
++KLEIN3 = ("unsloth/flux-3-image-klein-GGUF", "flux-3-image-klein-Q4_K_M.gguf", 3497)
++QWEN = ("unsloth/Qwen-Image-2512-GGUF", "qwen-image-2512-Q4_K_M.gguf", 12683)
++QWEN21 = ("unsloth/Qwen-Image-2.1-GGUF", "qwen-image-2.1-Q4_K_M.gguf", 4005)
++QWEN_Q8 = (QWEN[0], "qwen-image-2512-Q8_0.gguf", 20750)
++PICKS = (QWEN21, KLEIN, KLEIN_BF16, Z, Z_Q8, KLEIN3, QWEN, QWEN_Q8)
++
++
++@pytest.fixture
++def ryzen(monkeypatch):
++    from core.inference import mac_native_route as route
++    from core.inference.llama_cpp import LlamaCppBackend
++
++    for name in (
++        "UNSLOTH_DIFFUSION_ENGINE",
++        "UNSLOTH_DIFFUSION_SD_CPP",
++        "UNSLOTH_DIFFUSION_APU_NATIVE_WHEN_SHORT",
++        "UNSLOTH_DIFFUSION_SD_CPP_DEVICE",
++    ):
++        monkeypatch.delenv(name, raising = False)
++
++    def use(
++        ram_gib,
++        windows = False,
++        integrated = True,
++        pool = None,
++    ):
++        pool = pool or ram_gib * (0.375 if windows else 0.5)
++        _pc(
++            monkeypatch,
++            ram_gib = ram_gib,
++            pool_gib = pool,
++            integrated = integrated,
++            platform = "win32" if windows else "linux",
++        )
++        if windows:
++            monkeypatch.setattr(
++                dm, "windows_apu_share_mib", lambda *_a, whole = False: (int(pool * 1024),) * 2
++            )
++        monkeypatch.setattr(dm, "_system_memory_mib", lambda: (ram_gib * 1024, 0))
++        monkeypatch.setattr(
++            "core.inference.host_pinning.rocm_is_integrated", lambda *_a: integrated
++        )
++        monkeypatch.setattr(route, "_LARGEST", {})
++        monkeypatch.setattr(dm, "_apu_dedicated_mib", 0)
++        monkeypatch.delenv("UNSLOTH_SD_CPP_TEXT_ENCODER_QUANT", raising = False)
++        monkeypatch.setattr(LlamaCppBackend, "_torch_is_rocm", staticmethod(lambda _torch: True))
++        target = DiffusionDeviceTarget(
++            device = "cuda",
++            dtype = torch.bfloat16,
++            backend = "rocm",
++            vendor = "amd",
++            supports_model_cpu_offload = True,
++            supports_default_torch_compile = False,
++            supports_pinned_transfer = False,
++        )
++        for module in (r, route):
++            monkeypatch.setattr(module, "resolve_diffusion_device_target", lambda *_a, **_k: target)
++        monkeypatch.setattr(route, "_GGUF_BYTES", {(p[0], p[1]): p[2] * MIB for p in PICKS})
++
++    monkeypatch.setattr(r, "native_binary_installed", lambda **_: True)
++    return use
++
++
++def _outgrows(pick, **kwargs):
++    from core.inference.mac_native_route import gguf_outgrows_torch
++    kwargs.setdefault("model_kind", "gguf")
++    return gguf_outgrows_torch(detect_family(pick[0]), pick[0], pick[1], **kwargs)
++
++
++@pytest.mark.parametrize("windows", [False, True])
++@pytest.mark.parametrize(
++    "ram_gib, pick, native",
++    [
++        (16, KLEIN, True),
++        (16, KLEIN3, True),
++        (16, Z, None),
++        (16, QWEN21, None),
++        (32, KLEIN, False),
++        (32, KLEIN3, False),
++        (32, Z, False),
++        (64, QWEN, False),
++        (8, KLEIN, False),
++        (16, KLEIN_BF16, False),
++        (16, Z_Q8, False),
++        (16, QWEN, False),
++    ],
++)
++def test_the_rule_per_pc(ryzen, ram_gib, pick, native, windows):
++    ryzen(ram_gib, windows)
++    assert _outgrows(pick) is (native if native is not None else not windows)
++
++
++def test_the_plan_and_the_load_pick_the_native_engine(ryzen):
++    ryzen(16)
++    fam = detect_family(KLEIN[0])
++    pick = dict(model_kind = "gguf", gguf_filename = KLEIN[1])
++    assert r.predict_engine(fam, **pick) == "diffusers"
++    assert r.predict_engine(fam, **pick, outgrows_torch = _outgrows(KLEIN)) == "sd_cpp"
++    assert (
++        r.predict_engine(fam, **pick, outgrows_torch = _outgrows(KLEIN), engine = "diffusers")
++        == "diffusers"
++    )
++
++
++def test_the_page_learns_which_files_load(ryzen):
++    from core.inference.mac_native_route import largest_gguf_gib
++
++    ryzen(16)
++    linux = largest_gguf_gib()
++    ryzen(16, windows = True)
++    windows = largest_gguf_gib()
++    for repo, name, mib in PICKS[:-2]:
++        if repo.lower() not in linux:
++            continue
++        for limits, on_windows in ((linux, False), (windows, True)):
++            ryzen(16, on_windows)
++            assert (mib / 1024 <= limits[repo.lower()]) is _outgrows((repo, name)), name
++    ryzen(32)
++    assert largest_gguf_gib() == {}
++    ryzen(16, integrated = False)
++    assert largest_gguf_gib() == {}
++
++
++def test_a_16_gb_windows_pc_takes_the_small_text_encoder(ryzen, monkeypatch):
++    from core.inference.diffusion_families import sd_cpp_text_encoders_for
++
++    names = lambda: [  # noqa: E731
++        sd_cpp_text_encoders_for(detect_family(p[0]), p[0], p[1])[0][1] for p in (KLEIN, Z)
++    ]
++    ryzen(16, windows = True)
++    assert names() == ["Qwen3-4B-Q4_K_M.gguf"] * 2
++    monkeypatch.setenv("UNSLOTH_SD_CPP_TEXT_ENCODER_QUANT", "q8_0")
++    assert names() == ["Qwen3-4B-Q8_0.gguf"] * 2
++    for pc in (dict(ram_gib = 16), dict(ram_gib = 32, windows = True)):
++        ryzen(**pc)
++        assert names() == ["Qwen3-4B-BF16.gguf"] * 2
++
++
++def test_a_failed_engine_download_is_named_instead_of_pytorchs_refusal(ryzen, monkeypatch):
++    ryzen(16)
++
++    def failed(**_):
++        sd_cpp_backend.note_native_start_failure("install", "the download was refused")
++
++    monkeypatch.setattr(r, "ensure_sd_server_binary", failed)
++    monkeypatch.setattr(r, "ensure_sd_cpp_binary", failed)
++    activated = []
++    monkeypatch.setattr(r, "_activate", lambda *a: activated.append(a))
++    with pytest.raises(ValueError, match = "the download was refused.*more memory than this PC"):
++        r.select_and_activate_engine(
++            detect_family(KLEIN[0]),
++            model_kind = "gguf",
++            gguf_filename = KLEIN[1],
++            outgrows_torch = _outgrows(KLEIN),
++        )
++    assert not activated
++
++
++def test_what_keeps_pytorch(ryzen, monkeypatch):
++    ryzen(16, integrated = False)
++    assert _outgrows(KLEIN) is False
++    ryzen(16)
++    assert _outgrows(KLEIN, load_blocker = "a picked precision") is False
++    assert _outgrows(KLEIN, allow_oversized = True) is False
++    assert _outgrows(KLEIN, base_repo = "someone/my-klein") is False
++    assert _outgrows(KLEIN) is True
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_APU_NATIVE_WHEN_SHORT", "0")
++    assert _outgrows(KLEIN) is False
++
++
++@pytest.fixture
++def engine_host(monkeypatch, tmp_path):
++    monkeypatch.delenv(sd_cpp_args.SD_CPP_MMAP_ENV, raising = False)
++    monkeypatch.setattr("sys.platform", "linux")
++    monkeypatch.setattr(sd_cpp_backend, "_RAM_SETTLE_S", 0.0)
++    monkeypatch.setattr(sd_cpp_args, "sd_cpp_mmap_keeps_cpu_repack", lambda _binary: True)
++    monkeypatch.setattr(sd_cpp_args, "sd_cpp_supports_flag", lambda *_a: True)
++    monkeypatch.setattr(sd_cpp_args, "sd_cpp_vae_tile_size_in_pixels", lambda _binary: True)
++    monkeypatch.setattr(sd_cpp_backend, "binary_accelerator", lambda _binary: "vulkan")
++    monkeypatch.setattr(diffusion_small_host, "host_commit_mib", lambda: None)
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 0)
++    sizes = {"diffusion_model": 2484, "llm": 7678, "vae": 160}
++    monkeypatch.setattr(sd_cpp_multigpu, "file_mib", lambda path: sizes.get(path, 0))
++
++    def flags(
++        free_mib,
++        integrated = True,
++        device = "cuda",
++        offload = (),
++        gpu_mib = 7500,
++    ):
++        monkeypatch.setattr(
++            "core.inference.host_pinning.rocm_is_integrated", lambda *_a: integrated
++        )
++        monkeypatch.setattr(diffusion_small_host, "host_ram_mib", lambda: (16 * 1024, free_mib))
++        monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: free_mib)
++        monkeypatch.setattr(dm, "_cuda_memory_reading", lambda _b: (gpu_mib, 7800, "", None))
++        return sd_cpp_backend._with_mmap_when_ram_short(
++            offload,
++            sd_cpp_args.SdCppModelFiles(**{k: k for k in sizes}),
++            "/x/sd-server",
++            device,
++            threading.Event(),
++            "flux.2-klein",
++        )
++
++    return flags
++
++
++SHARED = ("--clip-on-cpu", "--params-backend", "te=cpu", "--mmap", "--diffusion-fa")
++WINDOWS = ("--clip-on-cpu", "--params-backend", "te=cpu", "--diffusion-fa")
++
++
++def _tile(px):
++    return ("--vae-tiling", "--vae-tile-size", str(px))
++
++
++def test_the_decode_takes_tiles_that_fit_beside_the_image_model(engine_host, monkeypatch):
++    assert engine_host(11000, gpu_mib = 5200) == SHARED + _tile(768)
++    assert engine_host(7000) == SHARED + _tile(768)
++    assert engine_host(4000) == SHARED + _tile(256)
++
++
++@pytest.mark.parametrize("ram_gb", [16, 64])
++def test_windows_counts_a_mapped_file_as_used(engine_host, monkeypatch, ram_gb):
++    monkeypatch.setattr("sys.platform", "win32")
++    monkeypatch.setattr(dm, "_system_memory_mib", lambda: (ram_gb * 1024, None))
++    monkeypatch.setattr(dm, "windows_apu_share_mib", lambda *_a, whole = False: (7500, 7800))
++    if ram_gb == 16:
++        assert engine_host(13000) == WINDOWS + _tile(256)
++        assert engine_host(16466) == WINDOWS + _tile(1024)
++    else:
++        assert engine_host(13000) == SHARED + _tile(256)
++        assert engine_host(16466) == ()
++
++
++def test_a_shared_gpu_short_of_ram_reads_the_text_encoder_from_its_file(engine_host):
++    assert engine_host(11000) == SHARED + _tile(1024)
++    assert engine_host(16466) == ()
++    assert engine_host(16465) == SHARED + _tile(1024)
++    assert engine_host(None) == ()
++
++
++def test_the_rocm_build_always_has_flash_attention(engine_host, monkeypatch):
++    monkeypatch.setattr(sd_cpp_backend, "binary_accelerator", lambda _binary: "rocm")
++    assert engine_host(11000) == SHARED[:-1] + _tile(1024)
++
++
++def test_the_processor_fallback_drops_them():
++    for flags in (SHARED, WINDOWS):
++        assert sd_cpp_backend._cpu_backend_offload(flags + _tile(768), None, None) == []
++
++
++def test_cards_and_picked_memory_modes_are_unchanged(engine_host):
++    assert engine_host(11000, integrated = False) == ()
++    assert engine_host(11000, device = "cpu") == ()
++    assert engine_host(11000, device = "vulkan") == ()
++    assert engine_host(60000, offload = ("--offload-to-cpu",)) == ("--offload-to-cpu",)
++
++
++def test_memory_the_firmware_gives_the_gpu_counts_beside_the_ram(ryzen, monkeypatch):
++    ryzen(12, pool = 9, windows = True)
++    assert _outgrows(KLEIN) is False
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 4096)
++    assert _outgrows(KLEIN) is True
++    assert dm.small_windows_radeon_pc() is True
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 16 * 1024)
++    assert dm.small_windows_radeon_pc() is False
++
++
++@pytest.mark.parametrize(
++    ("ram_gib", "forced", "build"),
++    [(16, None, "vulkan"), (16, "1", "rocm"), (32, None, "rocm")],
++)
++def test_16_gb_windows_pcs_take_the_vulkan_build_with_the_hip_sdk_too(
++    ryzen, monkeypatch, ram_gib, forced, build
++):
++    ryzen(ram_gib, windows = True)
++    if forced:
++        monkeypatch.setenv("UNSLOTH_SD_CPP_WINDOWS_ROCM", forced)
++    else:
++        monkeypatch.delenv("UNSLOTH_SD_CPP_WINDOWS_ROCM", raising = False)
++    monkeypatch.setattr(sd_cpp_backend, "_on_windows", lambda: True)
++    monkeypatch.setattr(sd_cpp_backend, "windows_hip_runtime_missing_dlls", lambda: [])
++    monkeypatch.setattr(sd_cpp_backend, "sd_cpp_vulkan_fallback_enabled", lambda: True)
++    monkeypatch.setattr(sd_cpp_backend, "accelerator_runtime_failed", lambda *_a, **_k: False)
++    assert sd_cpp_backend.preferred_accelerator("rocm") == build
++
++
++@pytest.mark.parametrize("windows", [False, True])
++def test_a_pc_that_gives_the_gpu_most_of_its_memory_keeps_pytorch(ryzen, monkeypatch, windows):
++    ryzen(32, pool = 96, windows = windows)
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 96 * 1024)
++    for pick in (QWEN, QWEN_Q8, KLEIN_BF16):
++        assert _outgrows(pick) is False, pick[1]
++
++
++def test_memory_set_aside_for_the_gpu_holds_a_native_load(engine_host, monkeypatch):
++    assert engine_host(12000, gpu_mib = 90000) != ()
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 96 * 1024)
++    assert engine_host(12000, gpu_mib = 90000) == ()
++    assert engine_host(12000, gpu_mib = 2000) != ()
++
++
++@pytest.mark.parametrize(
++    ("card_gib", "ram_gib", "counted"), [(96, 31, 96), (0.5, 15, 0), (4, 28, 0), (None, 15, 0)]
++)
++def test_linux_counts_the_gpus_own_memory_only_where_pytorch_uses_it(
++    monkeypatch, card_gib, ram_gib, counted
++):
++    from core.inference import video_minimax_h3
++
++    size = None if card_gib is None else int(card_gib * 1024**3)
++    monkeypatch.setattr("sys.platform", "linux")
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", None)
++    monkeypatch.setattr(dm, "_system_memory_mib", lambda: (ram_gib * 1024, 0))
++    monkeypatch.setattr(video_minimax_h3, "amdgpu_vram_reading", lambda: (size, size))
++    assert dm.apu_dedicated_mib() == counted * 1024
+diff --git a/studio/backend/tests/test_mac_native_route.py b/studio/backend/tests/test_mac_native_route.py
+index 0295cabb1e..3598782f93 100644
+--- a/studio/backend/tests/test_mac_native_route.py
++++ b/studio/backend/tests/test_mac_native_route.py
+@@ -93,9 +93,9 @@ def mac(monkeypatch):
+ 
+ 
+ def _outgrows(pick, **kwargs):
+-    from core.inference.mac_native_route import gguf_outgrows_mac
++    from core.inference.mac_native_route import gguf_outgrows_torch
+     kwargs.setdefault("model_kind", "gguf")
+-    return gguf_outgrows_mac(detect_family(pick[0]), pick[0], pick[1], **kwargs)
++    return gguf_outgrows_torch(detect_family(pick[0]), pick[0], pick[1], **kwargs)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -274,13 +274,13 @@ def test_pytorch_keeps_what_only_it_can_do_and_what_the_user_picked(mac, monkeyp
+     for published in (fam.base_repo, "unsloth/flux-3-image-klein-FP8"):
+         assert _outgrows(KLEIN, base_repo = published) is True
+     assert (
+-        r.predict_engine(fam, model_kind = "gguf", engine = "diffusers", outgrows_mac = True)
++        r.predict_engine(fam, model_kind = "gguf", engine = "diffusers", outgrows_torch = True)
+         == "diffusers"
+     )
+     monkeypatch.setattr("core.inference.diffusion_lora.supports_lora", lambda **_: False)
+     assert _outgrows(KLEIN, with_loras = True) is False
+     monkeypatch.setenv("UNSLOTH_DIFFUSION_SD_CPP", "0")
+-    assert r.predict_engine(fam, model_kind = "gguf", outgrows_mac = True) == "diffusers"
++    assert r.predict_engine(fam, model_kind = "gguf", outgrows_torch = True) == "diffusers"
+ 
+ 
+ def test_the_switch_an_unread_size_and_other_devices_keep_pytorch(mac, monkeypatch):
+@@ -288,9 +288,6 @@ def test_the_switch_an_unread_size_and_other_devices_keep_pytorch(mac, monkeypat
+     assert _outgrows(KLEIN) is False
+     mac(16, backend = "cuda")
+     assert _outgrows(KLEIN) is False
+-    assert r.predict_engine(detect_family(KLEIN[0]), model_kind = "gguf", outgrows_mac = True) == (
+-        "diffusers"
+-    )
+     mac(16)
+     assert _outgrows(KLEIN) is True
+     monkeypatch.setenv("UNSLOTH_DIFFUSION_MAC_NATIVE_WHEN_SHORT", "0")
+@@ -319,7 +316,7 @@ def test_every_engine_choice_that_knows_the_file_passes_the_answer():
+                 continue
+             names = {getattr(call.func, "id", None), *(getattr(a, "id", None) for a in call.args)}
+             if names & {"predict_engine", "select_and_activate_engine"}:
+-                assert "outgrows_mac" in ast.unparse(call), f"{rel}:{call.lineno}"
++                assert "outgrows_torch" in ast.unparse(call), f"{rel}:{call.lineno}"
+ 
+ 
+ def test_a_stalled_hub_keeps_pytorch_and_never_holds_the_load(mac, monkeypatch):
+diff --git a/studio/backend/tests/test_media_row_speed.py b/studio/backend/tests/test_media_row_speed.py
+index d3e5b52aeb..95b36f1716 100644
+--- a/studio/backend/tests/test_media_row_speed.py
++++ b/studio/backend/tests/test_media_row_speed.py
+@@ -153,6 +153,7 @@ def test_a_radeon_without_dense_quant_still_gets_its_labels():
+         "_probe_dense_quant_supported": lambda: False,
+         "_probe_slow_media_rows": lambda: {"a": False},
+         "_probe_media_cards": dict,
++        "_probe_media_gguf_limits": dict,
+     }
+     assert _main_function("_refresh_dense_quant_capability", namespace)() is False
+     assert namespace["_slow_media_rows"] == {"a": False}
+diff --git a/studio/frontend/src/features/chat/create-image-mode.ts b/studio/frontend/src/features/chat/create-image-mode.ts
+index 2d77e314b0..9216ed8e6b 100644
+--- a/studio/frontend/src/features/chat/create-image-mode.ts
++++ b/studio/frontend/src/features/chat/create-image-mode.ts
+@@ -6,6 +6,7 @@ import type { McpServerConfig } from "./api/mcp-servers-api";
+ import {
+   type CatalogGroup,
+   type LoadKind,
++  ggufFirst,
+   pinnedGroupsFor,
+ } from "../model-picker/components/model-selector/model-catalog.ts";
+ import type { HostClass } from "../model-picker/components/model-selector/host-artifact-policy.ts";
+@@ -141,8 +142,9 @@ export function imageModelChoices(
+   offerable: ReadonlySet<string>,
+   label: (repoId: string) => { name: string; tags: string[] } | null,
+   host: HostClass = "unknown",
++  smallSharedGpu = false,
+ ): ImageModelChoice[] {
+-  const pinned = pinnedGroupsFor(catalog, host);
++  const pinned = pinnedGroupsFor(catalog, host, smallSharedGpu);
+   const groups = [...pinned, ...catalog.filter((g) => !pinned.includes(g))];
+   const choices: ImageModelChoice[] = [];
+   for (const group of groups) {
+@@ -151,7 +153,8 @@ export function imageModelChoices(
+       !group.description.startsWith("Text-to-image")
+     )
+       continue;
+-    for (const artifact of group.artifacts) {
++    const artifacts = smallSharedGpu ? ggufFirst(group.artifacts, (a) => a.format === "gguf") : group.artifacts;
++    for (const artifact of artifacts) {
+       if (!offerable.has(artifact.repoId)) continue;
+       const row = label(artifact.repoId);
+       choices.push({
+diff --git a/studio/frontend/src/features/chat/create-image-model-picker.tsx b/studio/frontend/src/features/chat/create-image-model-picker.tsx
+index a4168d1916..f3e3ba8b68 100644
+--- a/studio/frontend/src/features/chat/create-image-model-picker.tsx
++++ b/studio/frontend/src/features/chat/create-image-model-picker.tsx
+@@ -20,11 +20,13 @@ import {
+   IMAGE_CATALOG,
+   catalogToModelOptions,
+   curatedRowLabelFor,
++  isSmallSharedGpu,
+ } from "@/features/model-picker/components/model-selector/model-catalog";
+ import { loadPickerGgufVariants } from "@/features/model-picker/components/model-selector/gguf-discovery";
++import { useGpuInfo } from "@/hooks/use-gpu-info";
+ import { useDenseQuantSchemes, useHostClass, useSlowMediaRows } from "@/hooks/use-host-class";
+ import { useMediaLoadCards } from "@/hooks/use-media-load-cards";
+-import { cardForRow } from "@/lib/media-load-cards";
++import { cardForRow, gpuOnCard } from "@/lib/media-load-cards";
+ import {
+   ChevronLeftStandardIcon,
+   ChevronRightStandardIcon,
+@@ -288,6 +290,7 @@ export function CreateImageModelPicker({ onClose }: { onClose: () => void }) {
+   // Labels only, no sizes, so `open` stays false: it asks just where the cards run different formats.
+   const card = cardForRow(useMediaLoadCards("image", { open: false, catalog: IMAGE_CATALOG }).answer);
+   const host = useHostClass(card);
++  const smallSharedGpu = isSmallSharedGpu(gpuOnCard(useGpuInfo(), card));
+   const denseQuantSchemes = useDenseQuantSchemes(card);
+   const slowRows = useSlowMediaRows(card);
+   const navigate = useNavigate();
+@@ -316,9 +319,10 @@ export function CreateImageModelPicker({ onClose }: { onClose: () => void }) {
+         offerable,
+         (id) => curatedRowLabelFor(id, IMAGE_CATALOG, host, denseQuantSchemes, slowRows),
+         host,
++        smallSharedGpu,
+       ),
+     ];
+-  }, [host, denseQuantSchemes, slowRows, deviceModels]);
++  }, [host, smallSharedGpu, denseQuantSchemes, slowRows, deviceModels]);
+   const isLoaded = (c: ImageModelChoice) =>
+     loaded !== null &&
+     (c.localLoaded ?? loaded.repoId.toLowerCase() === c.repoId.toLowerCase());
+diff --git a/studio/frontend/src/features/images/lib/engine-choice.ts b/studio/frontend/src/features/images/lib/engine-choice.ts
+index 559cfce5c8..3756ea70f6 100644
+--- a/studio/frontend/src/features/images/lib/engine-choice.ts
++++ b/studio/frontend/src/features/images/lib/engine-choice.ts
+@@ -10,7 +10,7 @@ export const ENGINE_OPTIONS: Array<[EngineChoice, string]> = [
+ ];
+ 
+ export const ENGINE_HINT =
+-  "Which engine runs this GGUF. Auto keeps the host's choice: diffusers on a GPU, native sd.cpp on CPU and for models too large for diffusers on a Mac. Native usually needs less VRAM, but has no torch.compile or quantised fast paths and is often slower on CUDA. Applies on the next load (Reapply).";
++  "Which engine runs this GGUF. Auto keeps the host's choice: diffusers on a GPU, native sd.cpp on CPU and for models too large for diffusers on a Mac or on a Radeon that shares the RAM. Native usually needs less VRAM, but has no torch.compile or quantised fast paths and is often slower on CUDA. Applies on the next load (Reapply).";
+ 
+ export const ENGINE_HINT_CPU_ONLY =
+   "Which engine runs this GGUF. This device has no GPU PyTorch can use, so GGUF image models run on the native sd.cpp engine only. Applies on the next load (Reapply).";
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+index 8247998632..5a7e3fcb4d 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+@@ -1150,16 +1150,38 @@ function curatedPerfSuffix(
+   );
+ }
+ 
+-const CPU_PINNED_IMAGE_GROUPS: readonly string[] = [
++const SMALL_PC_PINNED_IMAGE_GROUPS: readonly string[] = [
+   "unsloth/FLUX.2-klein-4B",
+   "unsloth/Z-Image-Turbo",
+   "Qwen/Qwen-Image-2.1-Turbo",
+   "black-forest-labs/flux-3-image-klein",
+ ];
+ 
+-export function pinnedGroupsFor(catalog: readonly CatalogGroup[], host: HostClass): CatalogGroup[] {
+-  if (host === "cpu-only") {
+-    const lead = CPU_PINNED_IMAGE_GROUPS.flatMap((id) => catalog.filter((g) => g.canonicalId === id));
++/** A 16 GB PC's shared GPU reports at most 8 GB; 16 GB Macs and 32 GB PCs report more. */
++const SMALL_SHARED_GPU_GB = 9;
++
++export function isSmallSharedGpu(gpu: {
++  loadDeviceSharesHostMemory?: boolean;
++  loadDeviceMemoryGb: number;
++}): boolean {
++  return (
++    gpu.loadDeviceSharesHostMemory === true &&
++    gpu.loadDeviceMemoryGb > 0 &&
++    gpu.loadDeviceMemoryGb <= SMALL_SHARED_GPU_GB
++  );
++}
++
++export function ggufFirst<T>(rows: readonly T[], isGguf: (row: T) => boolean): T[] {
++  return [...rows.filter(isGguf), ...rows.filter((row) => !isGguf(row))];
++}
++
++export function pinnedGroupsFor(
++  catalog: readonly CatalogGroup[],
++  host: HostClass,
++  smallSharedGpu = false,
++): CatalogGroup[] {
++  if (host === "cpu-only" || smallSharedGpu) {
++    const lead = SMALL_PC_PINNED_IMAGE_GROUPS.flatMap((id) => catalog.filter((g) => g.canonicalId === id));
+     if (lead.length) return lead;
+   }
+   return catalog.filter((g) => g.pinToTop);
+@@ -1380,7 +1402,11 @@ export function classifyMediaGgufFit(
+   sizeBytes: number,
+   gpuGb: number,
+   systemRamGb: number,
++  largestGb?: number,
+ ): GgufFitClass {
++  if (largestGb !== undefined && sizeBytes > 0) {
++    return sizeBytes / 1024 ** 3 <= largestGb ? "fits" : "oom";
++  }
+   const gpuBudgetGb = gpuGb * 0.7;
+   const totalBudgetGb = gpuBudgetGb + systemRamGb * 0.7;
+   const gb = sizeBytes / 1024 ** 3;
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+index 438e64c012..8c9bd60bbc 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
++++ b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+@@ -246,6 +246,8 @@ import {
+   curatedSizeBytesFor,
+   curatedTotalParamsFor,
+   groupForRepoId,
++  ggufFirst,
++  isSmallSharedGpu,
+   pinnedGroupsFor,
+   videoRecommendedTierFor,
+ } from "./model-catalog";
+@@ -2956,6 +2958,7 @@ function GgufVariantExpander({
+ 
+   const budgetFraction = useVramBudgetFraction() ?? undefined;
+   const anyBudgetGb = (gpuGb ?? 0) > 0 || (systemRamGb ?? 0) > 0;
++  const largestMediaGb = useGpuInfo().mediaGgufMaxGb?.[repoId.toLowerCase()];
+ 
+   const getGgufFit = useCallback(
+     (sizeBytes: number): GgufFitClass => {
+@@ -2966,6 +2969,7 @@ function GgufVariantExpander({
+           sizeBytes,
+           gpuGb ?? 0,
+           mediaRamBudgetGb(systemRamGb ?? 0, hostPooledMemory),
++          largestMediaGb,
+         );
+       }
+       return classifyGgufFit(sizeBytes, {
+@@ -2985,6 +2989,7 @@ function GgufVariantExpander({
+       unifiedLoadBudgetGb,
+       diffusionLoad,
+       hostPooledMemory,
++      largestMediaGb,
+       gpuCount,
+     ],
+   );
+@@ -4577,6 +4582,7 @@ export function HubModelPicker({
+   const deviceType = usePlatformStore((s) => s.deviceType);
+   const isMac = deviceType === "mac";
+   const hostClass = useHostClass(mediaCard);
++  const smallSharedGpu = isSmallSharedGpu(gpu);
+   const denseQuantSchemes = useDenseQuantSchemes(mediaCard);
+   const slowRows = useSlowMediaRows(mediaCard);
+ 
+@@ -4880,9 +4886,9 @@ export function HubModelPicker({
+           }))
+       );
+     };
+-    const pinned = catalog && pinnedGroupsFor(catalog, hostClass);
++    const pinned = catalog && pinnedGroupsFor(catalog, hostClass, smallSharedGpu);
+     const unslothRows = orderRecommendedRows({
+-      seeds: catalogSeedRows,
++      seeds: smallSharedGpu ? ggufFirst(catalogSeedRows, (r) => r.isGguf === true) : catalogSeedRows,
+       results: recommendedSearch.results,
+       keep,
+       deviceFiltered,
+@@ -4937,6 +4943,7 @@ export function HubModelPicker({
+     runsCheckpointQuant,
+     chatSupportedCheckpointQuant,
+     hostClass,
++    smallSharedGpu,
+     denseQuantSchemes,
+   ]);
+ 
+@@ -5024,6 +5031,7 @@ export function HubModelPicker({
+               budget.systemRamAvailableGb,
+               gpu.loadDeviceSharesHostMemory,
+             ),
++            gpu.mediaGgufMaxGb?.[repoId.toLowerCase()],
+           )
+         : classifyGgufFit(sizeBytes, {
+             gpuGb: budget.memoryTotalGb,
+diff --git a/studio/frontend/src/hooks/use-gpu-info.ts b/studio/frontend/src/hooks/use-gpu-info.ts
+index ab1db165c5..05ca1f6bd5 100644
+--- a/studio/frontend/src/hooks/use-gpu-info.ts
++++ b/studio/frontend/src/hooks/use-gpu-info.ts
+@@ -51,6 +51,7 @@ export interface GpuInfo {
+   denseQuantSupported: boolean;
+   denseQuantSchemes: readonly string[];
+   slowMediaRows?: Readonly<Record<string, boolean>>;
++  mediaGgufMaxGb?: Readonly<Record<string, number>>;
+   mediaCards?: readonly MediaCard[];
+   nvfp4Diffusion: boolean;
+   checkpointQuantFormats: readonly string[];
+@@ -213,6 +214,7 @@ function toGpuInfo(
+     denseQuantSupported: data?.dense_quant_supported === true,
+     denseQuantSchemes: normalizeDenseQuantSchemes(data?.dense_quant_schemes),
+     slowMediaRows: data?.slow_media_rows,
++    mediaGgufMaxGb: data?.media_gguf_max_gb,
+     nvfp4Diffusion: data?.nvfp4_diffusion === true,
+     checkpointQuantFormats: normalizeDenseQuantSchemes(
+       data?.checkpoint_quant_formats,
+diff --git a/studio/frontend/src/hooks/use-system.ts b/studio/frontend/src/hooks/use-system.ts
+index b0f64aaa7b..8367d2f5c5 100644
+--- a/studio/frontend/src/hooks/use-system.ts
++++ b/studio/frontend/src/hooks/use-system.ts
+@@ -66,6 +66,7 @@ export interface SystemInfoResponse {
+   dense_quant_supported?: boolean;
+   dense_quant_schemes?: string[];
+   slow_media_rows?: Record<string, boolean>;
++  media_gguf_max_gb?: Record<string, number>;
+   media_cards?: Record<
+     string,
+     {
+diff --git a/studio/frontend/tests/image-list-without-a-graphics-card.test.ts b/studio/frontend/tests/image-list-without-a-graphics-card.test.ts
+index a8e029759f..919d868d2b 100644
+--- a/studio/frontend/tests/image-list-without-a-graphics-card.test.ts
++++ b/studio/frontend/tests/image-list-without-a-graphics-card.test.ts
+@@ -10,7 +10,10 @@ import {
+   IMAGE_CATALOG,
+   VIDEO_CATALOG,
+   catalogToModelOptions,
++  classifyMediaGgufFit,
++  ggufFirst,
+   groupForRepoId,
++  isSmallSharedGpu,
+   pinnedGroupsFor,
+ } from "../src/features/model-picker/components/model-selector/model-catalog.ts";
+ import type { HostClass } from "../src/features/model-picker/components/model-selector/host-artifact-policy.ts";
+@@ -24,9 +27,10 @@ const CPU_FIRST = [
+ ];
+ const OTHER_HOSTS: HostClass[] = ["unknown", "gguf-only", "accelerated", "dense-quant"];
+ 
+-function listedFor(host: HostClass): string[] {
+-  const seeds = catalogToModelOptions(IMAGE_CATALOG, host).map((o) => ({ id: o.id, isGguf: /-gguf$/i.test(o.id) }));
+-  const pinned = pinnedGroupsFor(IMAGE_CATALOG, host);
++function listedFor(host: HostClass, smallSharedGpu = false): string[] {
++  const options = catalogToModelOptions(IMAGE_CATALOG, host).map((o) => ({ id: o.id, isGguf: /-gguf$/i.test(o.id) }));
++  const seeds = smallSharedGpu ? ggufFirst(options, (r) => r.isGguf) : options;
++  const pinned = pinnedGroupsFor(IMAGE_CATALOG, host, smallSharedGpu);
+   return orderRecommendedRows({
+     seeds,
+     // MiniMax-H3-Image trends first on the Hub, as it does today.
+@@ -49,6 +53,20 @@ test("without a graphics card the image list starts with the models that finish
+   assert.equal(new Set(chat).size, chat.length);
+ });
+ 
++test("a PC whose GPU shares 16 GB of RAM starts with the same models", () => {
++  const gpu = (loadDeviceMemoryGb: number, loadDeviceSharesHostMemory = true) => ({
++    loadDeviceMemoryGb,
++    loadDeviceSharesHostMemory,
++  });
++  assert.deepEqual([7.6, 6.1, 15.6, 12.2, 0].map((gb) => isSmallSharedGpu(gpu(gb))), [true, true, false, false, false]);
++  assert.equal(isSmallSharedGpu(gpu(8, false)), false);
++  assert.deepEqual(listedFor("accelerated", true).slice(0, CPU_FIRST.length), CPU_FIRST);
++  const offerable = new Set(catalogToModelOptions(IMAGE_CATALOG, "accelerated").map((o) => o.id));
++  const chat = imageModelChoices(IMAGE_CATALOG, offerable, () => null, "accelerated", true).map((c) => c.repoId);
++  assert.deepEqual(chat.filter((id) => /gguf/i.test(id)).slice(0, CPU_FIRST.length), CPU_FIRST);
++  assert.equal(chat[0], CPU_FIRST[0]);
++});
++
+ test("every other PC keeps the pinned order, and Video keeps it everywhere", () => {
+   const pinned = IMAGE_CATALOG.filter((g) => g.pinToTop);
+   for (const host of OTHER_HOSTS) assert.deepEqual(pinnedGroupsFor(IMAGE_CATALOG, host), pinned, host);
+@@ -58,6 +76,14 @@ test("every other PC keeps the pinned order, and Video keeps it everywhere", ()
+ 
+ test("both image lists take their order from pinnedGroupsFor", () => {
+   const src = (path: string) => readFileSync(new URL(`../src/features/${path}`, import.meta.url), "utf8");
+-  assert.match(src("model-picker/components/model-selector/pickers.tsx"), /pinnedGroupsFor\(catalog, hostClass\)/);
+-  assert.match(src("chat/create-image-model-picker.tsx"), /host,\s*\),\s*\];/);
++  assert.match(src("model-picker/components/model-selector/pickers.tsx"), /pinnedGroupsFor\(catalog, hostClass, smallSharedGpu\)/);
++  assert.match(src("chat/create-image-model-picker.tsx"), /host,\s*smallSharedGpu,\s*\),\s*\];/);
++});
++
++test("the server's size limit marks the files that do not load there, and clears the ones that do", () => {
++  const gib = 1024 ** 3;
++  assert.equal(classifyMediaGgufFit(4.0 * gib, 6.1, 0), "fits");
++  assert.equal(classifyMediaGgufFit(4.0 * gib, 6.1, 0, 3.7), "oom");
++  assert.equal(classifyMediaGgufFit(2.4 * gib, 6.1, 0, 3.7), "fits");
++  assert.equal(classifyMediaGgufFit(2.4 * gib, 6.1, 0, 0), "oom");
+ });
