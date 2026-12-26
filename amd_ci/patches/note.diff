@@ -1,0 +1,568 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index e5ec33505b..79ebd05a8f 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -734,6 +734,7 @@ from core.inference.mcp_images import (
+ )
+ from core.inference.tool_facts import STEPWISE, repeatable
+ from core.inference.tool_tasks import offers_background_tasks
++from core.inference.own_files import OwnFiles
+ from core.inference.turn_record import (
+     TurnRecord,
+     fit_without_reset as _fit_without_reset,
+@@ -70103,6 +70104,7 @@ class LlamaCppBackend:
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+         _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _own_files = OwnFiles(_turn_record.branch, _request_branch, session_id)
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -71633,6 +71635,18 @@ class LlamaCppBackend:
+                                     _reply_target,
+                                     _where,
+                                 )
++                if context_overflow == "truncate_oldest" and self._effective_context_length:
++                    _noted = _own_files.note(
++                        conversation,
++                        _enabled_tool_names,
++                        window = self._effective_context_length,
++                        count_tokens = lambda noted: _fit_count_tokens(
++                            noted, safe_tools, _reasoning_kw
++                        ),
++                    )
++                    if _noted is not conversation:
++                        conversation = _noted
++                        payload["messages"] = _sendable(conversation, _markup_cache)
+                 _budget = self._window_thinking_budget(
+                     conversation,
+                     safe_tools,
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index a068638190..07f303a16d 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -4030,6 +4030,7 @@ class InferenceOrchestrator:
+         from core.inference.llama_cpp import _compaction_reporter
+         from core.inference.safetensors_agentic import run_safetensors_tool_loop
+         from core.inference.tools import execute_tool
++        from core.inference.own_files import OwnFiles
+         from core.inference.turn_record import TurnRecord
+ 
+         # None lets the backend size an unset limit once it has counted the prompt.
+@@ -4191,6 +4192,7 @@ class InferenceOrchestrator:
+             ]
+ 
+         _turn_record = TurnRecord(_whole_turn)
++        _own_files = OwnFiles(_turn_record.branch, _request_branch, session_id)
+         # Later fits run on the cut history, so the cut stays put even without a saved thread.
+         _loop_cut = False
+         # Loop notices are user turns, so the fit stops protecting the question as the newest user turn.
+@@ -4277,6 +4279,14 @@ class InferenceOrchestrator:
+                     if message.get("role") != "user":
+                         _epoch_recall_ids.add(id(message))
+             result["stand_ins"] = [m for m in result["messages"] if _turn_record.owns(m)]
++            window = int(_model_info.get("context_length") or 0)
++            if window and context_overflow == "truncate_oldest":
++                result["messages"] = _own_files.note(
++                    result["messages"],
++                    [(tool.get("function") or {}).get("name") for tool in active_tools or ()],
++                    window = window,
++                    count_tokens = lambda noted: _count_prompt(noted, active_tools),
++                )
+             return result
+ 
+         def _count_prompt(conversation: list, active_tools: list) -> Optional[int]:
+diff --git a/studio/backend/core/inference/own_files.py b/studio/backend/core/inference/own_files.py
+new file mode 100644
+index 0000000000..7fbab3e776
+--- /dev/null
++++ b/studio/backend/core/inference/own_files.py
+@@ -0,0 +1,152 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""After a compaction the newest result names the files that this request wrote."""
++
++import os
++import time
++from collections.abc import Callable
++from typing import Optional
++
++from core.inference.checkpoint import _followup_index, _text_of
++from core.inference.context_window import Shortened, _reply_floor, _reply_proves_a_write
++
++_MOST_FILES = 5
++_MOST_NAMES = 200
++_HEAD_BYTES = 4096
++_HEAD_CHARS = 200
++# Some file systems keep whole seconds, some keep two.
++_CLOCK_SLACK = 2
++
++
++def _strings(value) -> list[str]:
++    if isinstance(value, str):
++        return [value]
++    parts = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
++    return [text for part in parts for text in _strings(part)]
++
++
++def _calls(messages: list[dict]):
++    from core.inference.turn_record import _arguments
++    for message in messages:
++        for call in message.get("tool_calls") or ():
++            if isinstance(call, dict):
++                yield call, _arguments(call)
++
++
++class OwnFiles:
++    def __init__(self, branch: Callable[[], list[dict]], request: list[dict], session_id):
++        self._branch, self._request, self._session_id = branch, request, session_id
++        self._since = time.time() - _CLOCK_SLACK
++        self._sent: list[dict] = []
++        self._due = False
++
++    def note(
++        self,
++        prompt: list[dict],
++        tools,
++        *,
++        window: int,
++        count_tokens: Callable[[list[dict]], Optional[int]],
++    ) -> list[dict]:
++        """``prompt`` as it goes out: until a compaction, and without such a file, the same list."""
++        # A reply that goes on grows in place.
++        grown = bool(self._sent) and self._sent[-1].get("role") == "assistant"
++        before = self._sent[: len(self._sent) - grown]
++        if len(prompt) < len(before) or any(a is not b and a != b for a, b in zip(before, prompt)):
++            self._due = True
++        noted = self._noted(prompt, tools) if self._due else prompt
++        if noted is not prompt:
++            tokens = count_tokens(noted)
++            if tokens is None or tokens + _reply_floor(window) > window:
++                noted = prompt
++        self._sent = list(noted)
++        return noted
++
++    def _noted(self, prompt: list[dict], tools) -> list[dict]:
++        from core.inference.tools import _NOT_READ, how_to_read, result_reader_for
++
++        reader = result_reader_for(tools)
++        at = next(
++            (
++                i
++                for i in reversed(range(len(prompt)))
++                if prompt[i].get("role") in ("tool", "assistant")
++            ),
++            None,
++        )
++        if not reader or at is None or prompt[at]["role"] != "tool":
++            return prompt
++        result = prompt[at].get("content")
++        if not isinstance(result, str):
++            return prompt
++        if _NOT_READ in result:
++            self._due = False
++            return prompt
++        names = self._gone_from(prompt)
++        if not names:
++            return prompt
++        self._due = False
++        *others, last = names
++        said = f"{', '.join(others)} and {last} are files in your working folder. To read one"
++        if not others:
++            said = f"{last}{_NOT_READ}. To read it"
++        text = f"{result}\n\n{said}, call {reader} with {how_to_read(names[0], reader)}."
++        return [*prompt[:at], Shortened(prompt[at], content = text), *prompt[at + 1 :]]
++
++    def _gone_from(self, prompt: list[dict]) -> list[str]:
++        """The files written, newest first, that the prompt does not show."""
++        from core.inference.tools import _contained_in_root, resolve_sandbox_workdir
++
++        names = self._named()
++        if not names:
++            return []
++        try:
++            folder = resolve_sandbox_workdir(self._session_id)
++        except Exception:  # a missing project folder must not fail the reply
++            return []
++        shown = [_text_of(message) for message in prompt]
++        shown += [text for _, arguments in _calls(prompt) for text in _strings(arguments)]
++        found = []
++        for name, proven in names.items():
++            path = os.path.join(folder, name)
++            try:
++                written = os.stat(path).st_mtime
++                if not (proven or written >= self._since) or not _contained_in_root(path, folder):
++                    continue
++                if not os.path.isfile(path):
++                    continue
++                with open(path, "rb") as file:
++                    head = file.read(_HEAD_BYTES)
++            except (OSError, ValueError):
++                continue
++            start = head.decode("utf-8", "ignore").replace("\r\n", "\n").strip()[:_HEAD_CHARS]
++            if start and b"\0" not in head and not any(start in text for text in shown):
++                found.append((written, name))
++        return [name for _, name in sorted(found, reverse = True)[:_MOST_FILES]]
++
++    def _named(self) -> dict[str, bool]:
++        """File names in this request's calls, and whether an edit's result says it was written."""
++        from core.inference.tools import _FILE_IN_QUERY
++
++        branch = self._branch()
++        question = _followup_index(branch, self._request)
++        if question is None:
++            return {}
++        turn = branch[question + 1 :]
++        replies = {m.get("tool_call_id"): m.get("content") for m in turn if m.get("role") == "tool"}
++        names: dict[str, bool] = {}
++        for call, arguments in reversed([*_calls(turn)]):
++            tool = (call.get("function") or {}).get("name")
++            if tool == "edit_file":
++                texts = [str(arguments.get("path") or arguments.get("file_path") or "")]
++            elif tool in ("python", "terminal"):
++                texts = _strings(arguments)
++            else:
++                continue
++            proven = _reply_proves_a_write(tool, replies.get(call.get("id")))
++            for name in (name for text in texts for name in _FILE_IN_QUERY.findall(text)):
++                names[name] = names.get(name, False) or proven
++                if len(names) >= _MOST_NAMES:
++                    return names
++        return names
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index face076549..dedcf6d491 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -21430,6 +21430,13 @@ _FILE_IN_QUERY = re.compile(
+ )
+ 
+ 
++def how_to_read(name: str, reader: str) -> str:
++    # cmd reads the / of `type src/app.js` as a switch.
++    show = f"cat {name}" if _posix_tools_available() else "type " + name.replace("/", "\\")
++    call = {"command": show} if reader == "terminal" else {"code": f"print(open('{name}').read())"}
++    return json.dumps(call, ensure_ascii = False)
++
++
+ def _own_file(
+     text: str,
+     session_id,
+@@ -21450,14 +21457,7 @@ def _own_file(
+     for name in names[:8]:
+         path = os.path.join(folder, name)
+         if os.path.isfile(path) and _contained_in_root(path, folder):
+-            # cmd reads the / of `type src/app.js` as a switch.
+-            show = f"cat {name}" if _posix_tools_available() else "type " + name.replace("/", "\\")
+-            call = (
+-                {"command": show}
+-                if reader == "terminal"
+-                else {"code": f"print(open('{name}').read())"}
+-            )
+-            return name, f"To read it, call {reader} with {json.dumps(call, ensure_ascii = False)}."
++            return name, f"To read it, call {reader} with {how_to_read(name, reader)}."
+     return "", ""
+ 
+ 
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index bd4aab4e0e..059eec2713 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -1114,7 +1114,7 @@ class _Notes:
+ 
+ class TurnRecord:
+     def __init__(self, branch: Callable[[], list[dict]]):
+-        self._branch = branch
++        self.branch = branch
+         self._made: dict[int, dict] = {}
+         self._current: Optional[dict] = None
+         # Each compaction goes through all the removed results again: what a passage says stays.
+@@ -1125,7 +1125,7 @@ class TurnRecord:
+ 
+     def preview(self) -> "TurnRecord":
+         """For pricing a reset that does not happen: knows the stand-ins, leaves this one alone."""
+-        copy = TurnRecord(self._branch)
++        copy = TurnRecord(self.branch)
+         copy._made, copy.once = dict(self._made), self.once
+         return copy
+ 
+@@ -1139,7 +1139,7 @@ class TurnRecord:
+         return any(message is self._current for message in messages)
+ 
+     def open(self, messages: list[dict], source: Optional[list[dict]]) -> Optional["_Draft"]:
+-        branch = self._branch()
++        branch = self.branch()
+         question = _followup_index(branch, source)
+         if MAX_FRACTION <= 0 or question is None:
+             return None
+diff --git a/studio/backend/tests/test_own_files.py b/studio/backend/tests/test_own_files.py
+new file mode 100644
+index 0000000000..73547f8a46
+--- /dev/null
++++ b/studio/backend/tests/test_own_files.py
+@@ -0,0 +1,265 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""After a compaction the newest result names the files that this request wrote."""
++
++import json
++import os
++import sys
++from pathlib import Path
++
++import pytest
++
++from core.inference import tools
++from core.inference.own_files import OwnFiles
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_cut_thoughts import _ANSWER, _call, _count, ask  # noqa: F401
++from test_mlx_context_compaction import _backend, archive_calls  # noqa: F401
++
++_TASK = {"role": "user", "content": "Write words.py and test it."}
++_TEXT = '"""Text helpers."""\n\n\ndef slugify(text):\n    return "-".join(text.lower().split())\n'
++_NOTE = (
++    "\n\nwords.py is a file in your working folder. To read it, call python with "
++    '{"code": "print(open(\'words.py\').read())"}.'
++)
++
++
++def _step(
++    n,
++    code,
++    result = "done",
++    tool = "python",
++):
++    arguments = {"command": code} if tool == "terminal" else {"code": code}
++    if tool == "edit_file":
++        arguments = {"path": code, "edits": [{"old_string": "", "new_string": _TEXT}]}
++    call = {"name": tool, "arguments": json.dumps(arguments)}
++    return [
++        {
++            "role": "assistant",
++            "content": "",
++            "tool_calls": [{"id": f"c{n}", "type": "function", "function": call}],
++        },
++        {"role": "tool", "tool_call_id": f"c{n}", "content": result},
++    ]
++
++
++_WROTE = _step(0, f"open('words.py', 'w').write('''{_TEXT}''')")
++_LATER = _step(1, "print(1)", "1")
++
++
++@pytest.fixture
++def folder(monkeypatch, tmp_path):
++    monkeypatch.setattr(tools, "resolve_sandbox_workdir", lambda *_: str(tmp_path))
++    monkeypatch.setattr(tools, "_posix_tools_available", lambda: True)
++    return tmp_path
++
++
++class _Loop:
++    def __init__(self, *turn):
++        self.branch = [_TASK, *turn]
++        self.files = OwnFiles(lambda: self.branch, [_TASK], "s")
++
++    def send(
++        self,
++        *prompt,
++        names = ("python",),
++        window = 4096,
++        tokens = 100,
++    ):
++        return self.files.note(list(prompt), names, window = window, count_tokens = lambda _: tokens)
++
++    def after(self, *prompt, **kwargs):
++        """The newest result of ``prompt`` when a compaction left only that."""
++        self.send(*self.branch, **kwargs)
++        return self.send(*prompt, **kwargs)[-1]["content"]
++
++
++def _write(
++    folder,
++    name = "words.py",
++    text = _TEXT,
++):
++    path = folder / name
++    path.parent.mkdir(exist_ok = True)
++    path.write_bytes(text if isinstance(text, bytes) else text.encode())
++    return path
++
++
++def test_the_note_comes_once_with_each_compaction_and_never_before(folder):
++    _write(folder)
++    loop = _Loop(*_WROTE, *_LATER)
++    for size in (3, 5):
++        prompt = loop.branch[:size]
++        assert loop.send(*prompt) == prompt
++    reset = loop.send(_TASK, *_LATER)
++    assert reset[-1]["content"] == "1" + _NOTE
++    assert loop.branch[-1]["content"] == "1"
++    more = [*reset, *_step(2, "print(2)", "2")]
++    assert loop.send(*more) == more
++    assert loop.send(_TASK, *_step(3, "print(3)", "3"))[-1]["content"] == "3" + _NOTE
++
++
++def test_nothing_is_said_while_the_prompt_shows_the_text(folder):
++    _write(folder)
++    for shown in (_WROTE, _step(1, "print(open('words.py').read())", _TEXT)):
++        assert _Loop(*_WROTE, *_LATER).after(_TASK, *shown) == shown[1]["content"]
++
++
++@pytest.mark.parametrize(
++    "tool, code",
++    [
++        ("python", "from pathlib import Path\nPath('words.py').write_text(text)"),
++        ("terminal", "cat > words.py << 'EOF'\n...\nEOF"),
++        ("terminal", "sed -i 's/a/b/' ./words.py"),
++        ("edit_file", "words.py"),
++    ],
++)
++def test_a_file_counts_however_it_was_written(folder, tool, code):
++    _write(folder)
++    assert _Loop(*_step(0, code, tool = tool), *_LATER).after(_TASK, *_LATER) == "1" + _NOTE
++
++
++@pytest.mark.parametrize("case", ["old", "gone", "empty", "binary", "linked", "outside", "folder"])
++def test_what_is_no_text_file_of_this_request_is_not_named(folder, tmp_path_factory, case):
++    name = "../words.py" if case == "outside" else "words.py"
++    path = folder / "words.py"
++    if case == "old":
++        os.utime(_write(folder), (1, 1))
++    elif case == "folder":
++        path.mkdir()
++    elif case == "linked":
++        path.symlink_to(_write(tmp_path_factory.mktemp("other")))
++    elif case != "gone":
++        _write(folder, text = {"empty": b" \n", "binary": b"\x89PNG\0\0"}.get(case, _TEXT))
++    loop = _Loop(*_step(0, f"open('{name}').read()"), *_LATER)
++    assert loop.after(_TASK, *_LATER) == "1"
++
++
++def test_an_edit_that_says_so_counts_after_the_request_was_resumed(folder):
++    os.utime(_write(folder), (1, 1))
++    for result, said in (("Created words.py (5 lines)", "1" + _NOTE), ("Error: no such text", "1")):
++        wrote = _step(0, "words.py", result, "edit_file")
++        assert _Loop(*wrote, *_LATER).after(_TASK, *_LATER) == said
++
++
++def test_a_file_is_not_named_unless_a_call_named_it(folder):
++    _write(folder)
++    assert _Loop(*_step(0, "run()"), *_LATER).after(_TASK, *_LATER) == "1"
++
++
++def test_several_files_are_named_newest_first(folder):
++    for n in range(7):
++        os.utime(_write(folder, f"part{n}.py", f"value_{n} = {n}\n"), (4e9 + n, 4e9 + n))
++    code = "; ".join(f"open('part{n}.py', 'w')" for n in range(7))
++    said = _Loop(*_step(0, code), *_LATER).after(_TASK, *_LATER, names = ("terminal",))
++    assert said == (
++        "1\n\npart6.py, part5.py, part4.py, part3.py and part2.py are files in your working folder. "
++        'To read one, call terminal with {"command": "cat part6.py"}.'
++    )
++
++
++def test_a_result_that_names_the_file_already_is_left_alone(folder):
++    _write(folder)
++    found = (
++        "No results\n\nwords.py is a file in your working folder, and this search did not read it."
++    )
++    assert _Loop(*_WROTE, *_LATER).after(_TASK, *_step(1, "x", found)) == found
++
++
++@pytest.mark.parametrize("kwargs", [{"names": ("web_search",)}, {"tokens": 4000}, {"tokens": None}])
++def test_nothing_is_said_without_a_way_to_read_it_or_the_room(folder, kwargs):
++    _write(folder)
++    assert _Loop(*_WROTE, *_LATER).after(_TASK, *_LATER, **kwargs) == "1"
++
++
++def test_a_reply_that_goes_on_is_no_compaction_and_waits_for_its_result(folder):
++    _write(folder)
++    loop = _Loop(*_WROTE, *_LATER)
++    part = {"role": "assistant", "content": "I will"}
++    loop.send(*loop.branch, part)
++    whole = [*loop.branch, {**part, "content": "I will test it."}]
++    assert loop.send(*whole) == whole
++    more = [*whole, *_step(2, "print(2)", "2")]
++    assert loop.send(*more) == more
++    cut = [_TASK, *_LATER, part]
++    assert loop.send(*cut) == cut
++    after = loop.send(*cut, *_step(2, "print(2)", "2"))
++    assert [m["content"].count("working folder") for m in after] == [0, 0, 0, 0, 0, 1]
++
++
++def _run(monkeypatch, folder, writes):
++    """``execute_tool`` of a run that writes words.py first and then prints long results."""
++
++    def execute(_name, call, **_kwargs):
++        if writes and not (folder / "words.py").exists():
++            _write(folder)
++        return f"{call['command']} says so. " * 150
++
++    monkeypatch.setattr(tools, "execute_tool", execute)
++
++
++def _named(prompts):
++    return [
++        [i for i, m in enumerate(prompt) if "words.py is a file in" in str(m.get("content"))]
++        for prompt in prompts
++    ]
++
++
++def _check(prompts, writes):
++    named = _named(prompts)
++    cuts = [
++        n for n in range(1, len(prompts)) if prompts[n][: len(prompts[n - 1])] != prompts[n - 1]
++    ]
++    assert cuts
++    if not writes:
++        return not any(named)
++    first = cuts[0]
++    assert not any(named[:first]) and named[first] == [len(prompts[first]) - 1]
++    # Between two compactions a prompt grows at its end alone, the note included.
++    return all(len(prompts[n]) - 1 in named[n] for n in cuts)
++
++
++@pytest.mark.parametrize("writes", [True, False])
++@pytest.mark.parametrize("thread", [None, "t"], ids = ["temporary", "saved"])
++def test_a_gguf_run_is_told_after_each_compaction(monkeypatch, ask, folder, thread, writes):  # noqa: F811
++    _run(monkeypatch, folder, writes)
++    calls = [_call("words.py"), *(_call(n) for n in range(1, 7))]
++    payloads, *_ = ask("loop", [*calls, _ANSWER], thread_id = thread, messages = [dict(_TASK)])
++    assert _check([payload["messages"] for payload in payloads], writes)
++
++
++@pytest.mark.parametrize("writes", [True, False])
++@pytest.mark.parametrize("thread", [None, "t"], ids = ["temporary", "saved"])
++def test_a_local_run_is_told_after_each_compaction(
++    monkeypatch,
++    archive_calls,
++    folder,
++    thread,
++    writes,  # noqa: F811
++):
++    _run(monkeypatch, folder, writes)
++    backend, prompts = _backend(), []
++    monkeypatch.setattr(backend, "count_chat_tokens", lambda m, *a, **k: (_count(m), "exact"))
++
++    def reply(*_args, messages, **_kwargs):
++        prompts.append([dict(m) for m in messages])
++        n = len(prompts) - 1
++        call = {"name": "terminal", "arguments": {"command": f"cat {n or 'words.py'}"}}
++        yield "Done." if n == 7 else f"<tool_call>{json.dumps(call)}</tool_call>"
++
++    monkeypatch.setattr(backend, "generate_chat_response", reply)
++    list(
++        backend.generate_chat_completion_with_tools(
++            messages = [dict(_TASK)],
++            tools = [tools.TERMINAL_TOOL],
++            thread_id = thread,
++            session_id = "s",
++            max_tool_iterations = 12,
++            context_overflow = "truncate_oldest",
++            context_policy = "checkpoint",
++            bypass_permissions = True,
++        )
++    )
++    assert _check(prompts, writes)
