@@ -1,0 +1,807 @@
+diff --git a/studio/backend/core/inference/diffusion_lora.py b/studio/backend/core/inference/diffusion_lora.py
+index da49cdc8566..59f4c0cf60c 100644
+--- a/studio/backend/core/inference/diffusion_lora.py
++++ b/studio/backend/core/inference/diffusion_lora.py
+@@ -113,7 +113,7 @@ def _distill_lora(
+     )
+ 
+ 
+-# UniPC at order 1 with the corrector off is the flow Euler step the lightx2v recipes use.
++# UniPC at order 1 with the corrector off is the flow Euler step the few-step recipes use.
+ _WAN_EULER: tuple[tuple[str, Any], ...] = (
+     ("solver_order", 1),
+     ("disable_corrector", tuple(range(64))),
+@@ -143,6 +143,28 @@ _DISTILL: tuple[LoraCatalogEntry, ...] = (
+         entry_id = "lightx2v/Wan2.2-Lightning",
+         scheduler = _WAN_EULER,
+     ),
++    _distill_lora(
++        "Kijai/WanVideo_comfy",
++        "LoRAs/Wan22-Turbo/Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors",
++        "Wan2.2 TI2V 5B Turbo 4-step",
++        "wan2.2-ti2v-5b",
++        4,
++    ),
++    _distill_lora(
++        "Kijai/WanVideo_comfy",
++        "FastWan/Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors",
++        "Wan2.2 TI2V 5B FastWan 4-step",
++        "wan2.2-ti2v-5b",
++        4,
++    ),
++    _distill_lora(
++        "lightx2v/Wan2.1-T2V-14B-StepDistill-CfgDistill-Lightx2v",
++        "loras/Wan21_T2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors",
++        "Wan2.1 T2V 14B 4-step distill (lightx2v)",
++        "wan2.1-t2v-14b",
++        4,
++        scheduler = _WAN_EULER,
++    ),
+     _distill_lora(
+         "lightx2v/Qwen-Image-Lightning",
+         "Qwen-Image-Lightning-8steps-V2.0-bf16.safetensors",
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 58c598d0880..6afc8e69489 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -233,7 +233,7 @@ from .diffusion_torchao_patches import install_torchao_int_mm_patch
+ from .media_decode_phase import decode_phase as _decode_phase
+ from .media_decode_phase import denoise_phase as _denoise_phase
+ from . import diffusion_bg_compile
+-from . import video_lora
++from . import video_lora, video_lora_diffs
+ from . import diffusion_render_thread as render_thread
+ from .rocm_card_room import (
+     ask_again,
+@@ -17106,9 +17106,11 @@ class VideoBackend:
+                     layers = video_lora.rescale_side_branch_(
+                         denoiser, files, family = state.family.name
+                     )
+-                    if video_lora.lora_off_in_place() and video_lora.skip_side_branch_(
++                    switched = video_lora.lora_off_in_place() and video_lora.skip_side_branch_(
+                         denoiser, off = not any(w for _path, w in files)
+-                    ):
++                    )
++                    # A recorded step can hold a cached copy of a bias.
++                    if switched or hasattr(denoiser, video_lora_diffs.ORIGINALS_ATTR):
+                         from .diffusion_cuda_graph import reset_all
+                         reset_all(getattr(state.pipe, "_unsloth_cuda_graphs", ()))
+                 except Exception as exc:  # noqa: BLE001 -- the reload builds the branch anew
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 91b25a37dff..62b4e4cb0da 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -670,6 +670,9 @@ def resolve(
+     """With ``expert_pair`` every spec must be a catalog pair, whose ``path_2`` adapts ``transformer_2``."""
+     from core.inference import diffusion_lora
+ 
++    from . import video_lora_diffs
++    from .video_gguf_lora import WAN_FAMILIES
++
+     resolved = diffusion_lora.resolve_specs(
+         [(i, w) for (i, w) in specs if w != 0],
+         family = family,
+@@ -695,6 +698,11 @@ def resolve(
+         for path in filter(None, (r.path, r.path_2)):
+             _fetch_hub_adapter_config(path, hf_token, local_files_only)
+             unsupported = _unbakeable_feature(path)
++            if unsupported == _FULL_WEIGHT and family in WAN_FAMILIES:
++                refusal = video_lora_diffs.refusal(r.id, _extra_keys(path))
++                if refusal:
++                    raise diffusion_lora.LoraSelectionError(refusal)
++                continue
+             if unsupported:
+                 raise diffusion_lora.LoraSelectionError(
+                     f"'{r.id}' is a {unsupported} adapter; video loads bake plain LoRA deltas into the weights only, so "
+@@ -734,6 +742,10 @@ def recommended_params(pipe: Any) -> Optional[tuple[int, float]]:
+     )
+ 
+ 
++_LORA_SUFFIXES = _A_SUFFIXES + _B_SUFFIXES + (".alpha",)
++_FULL_WEIGHT = "full-weight (modules_to_save or diff)"
++
++
+ def _unbakeable_feature(path: str) -> Optional[str]:
+     """What a plain ``scale * B @ A`` weight bake cannot reproduce; None for a plain adapter."""
+     meta = _file_metadata(path)
+@@ -754,10 +766,12 @@ def _unbakeable_feature(path: str) -> Optional[str]:
+     if meta.get("fan_in_fan_out"):
+         return "fan_in_fan_out"
+     # The bake would skip anything but A / B / alpha.
+-    known = _A_SUFFIXES + _B_SUFFIXES + (".alpha",)
+-    if any(not k.endswith(known) for k in keys):
+-        return "full-weight (modules_to_save or diff)"
+-    return None
++    return _FULL_WEIGHT if any(not k.endswith(_LORA_SUFFIXES) for k in keys) else None
++
++
++def _extra_keys(path: str) -> list[str]:
++    from .diffusion_lora import lora_file_keys
++    return [k for k in lora_file_keys(str(path)) if not k.endswith(_LORA_SUFFIXES)]
+ 
+ 
+ def _hub_cache_location(path: str) -> Optional[tuple[str, str, str, str]]:
+@@ -986,8 +1000,11 @@ def bake_into_module_(
+     """Merges in place (``packed``: kept beside GGUF weights); a missing or non-float layer: ValueError, none merged."""
+     import torch
+ 
++    from . import video_lora_diffs
+     from .lora_rounding import round_merged
++    from .video_gguf_lora import WAN_FAMILIES
+ 
++    files = list(files)
+     # 16-bit factors as stored: an fp32 copy of a multi-GB LoRA would double its host footprint.
+     deltas = read_deltas(files, family = family, as_stored = True)
+     adapted = len(deltas)
+@@ -1007,6 +1024,8 @@ def bake_into_module_(
+             ),
+         ]
+     # Every target is checked before any weight changes.
++    changes = video_lora_diffs.read(files) if family in WAN_FAMILIES else {}
++    video_lora_diffs.check(module, changes, label)
+     if packed:
+         from . import video_gguf_lora
+ 
+@@ -1014,6 +1033,7 @@ def bake_into_module_(
+         video_gguf_lora.check(module, beside, label)
+         del deltas  # attach_ frees each layer's factors as it goes
+     checked = [(mod, part, _checked_params(mod, part, lab)) for mod, lab, part in targets]
++    video_lora_diffs.apply_(module, changes, keep = packed)
+     if packed:
+         video_gguf_lora.attach_(module, beside)
+     fresh = bake_fresh_host_weights_enabled()
+@@ -1328,9 +1348,11 @@ def rescale_side_branch_(
+     """Rewrites every B in place. Not while a render runs; raises before the first write on a mismatch."""
+     import torch
+ 
++    from . import diffusion_gguf_dense_cache, video_lora_diffs
+     from .diffusion_memory import _BG_PIN_ATTR, _KEEP_ATTR, TOP_GROUP_HOST_ATTR, _offload_groups
+     from .diffusion_offload_prefetch import module_prefetcher
+ 
++    files = list(files)
+     deltas = _side_branch_deltas(
+         module, files, label = label, family = family, keep_zero = True, as_stored = True
+     )
+@@ -1348,6 +1370,7 @@ def rescale_side_branch_(
+         ):
+             raise ValueError(f"{m}: the LoRA's weights were moved or cast since the load")
+         writes.append((modules[m], weight, terms))
++    changed = video_lora_diffs.rewrites(module, files)
+     kept = getattr(module, "__dict__", {}).get(_KEEP_ATTR) or {}
+     pinner = kept.get("pinner") and kept["pinner"]()
+     if pinner is not None:
+@@ -1370,6 +1393,12 @@ def rescale_side_branch_(
+     whole = kept.get("host") or {}
+     held.append({p: whole[name] for name, p in (kept.get("owner") or {}).items() if name in whole})
+     swapped = getattr(module, "_unsloth_pinned_swap", None) or {}
++
++    def write(param: Any, value: Any) -> None:
++        copies = [param.data, swapped.get(id(param)), *(cpu.get(param) for cpu in held)]
++        for copy in {t.data_ptr(): t for t in copies if t is not None}.values():
++            copy.copy_(value)
++
+     # Inference mode: a host copy rebuilt during a render is an inference tensor, read-only outside it.
+     with torch.inference_mode():
+         if torch.cuda.is_available():
+@@ -1377,10 +1406,11 @@ def rescale_side_branch_(
+         for layer, weight, terms in writes:
+             if hasattr(type(layer), "idle"):
+                 layer.idle = not any(float(scale) for _a, _b, scale in terms)
+-            b = _stacked_b(terms).to(weight.dtype)
+-            copies = [weight.data, swapped.get(id(weight)), *(cpu.get(weight) for cpu in held)]
+-            for copy in {t.data_ptr(): t for t in copies if t is not None}.values():
+-                copy.copy_(b)
++            write(weight, _stacked_b(terms).to(weight.dtype))
++        for param, value in changed:
++            write(param, value)
++        if changed:
++            diffusion_gguf_dense_cache.invalidate(module)
+         if torch.cuda.is_available():
+             torch.cuda.synchronize()
+     return len(writes)
+diff --git a/studio/backend/core/inference/video_lora_diffs.py b/studio/backend/core/inference/video_lora_diffs.py
+new file mode 100644
+index 00000000000..d190c934e92
+--- /dev/null
++++ b/studio/backend/core/inference/video_lora_diffs.py
+@@ -0,0 +1,189 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Speed LoRAs for Wan also change biases (``.diff_b``) and norms (``.diff``): base + strength * change, no alpha or rank."""
++
++from __future__ import annotations
++
++import re
++from typing import Any, Iterable, Optional
++
++from loggers import get_logger
++
++logger = get_logger(__name__)
++
++# {parameter name: its value without the LoRAs}, on a denoiser whose LoRA strengths can change in place.
++ORIGINALS_ATTR = "_unsloth_lora_original_params"
++
++_NORM = re.compile(
++    r"^(blocks\.\d+\.)(?:(self_attn|attn1|cross_attn|attn2)\.(norm_q|norm_k|norm_k_img|norm_added_k)|(norm[23]))$"
++)
++_KOHYA_NORM = re.compile(r"^lora_unet__?blocks_(\d+)_(?:(self_attn|cross_attn)_)?(norm\w+)$")
++_ATTN = {"self_attn": "attn1", "cross_attn": "attn2"}
++_NOT_IN_BLOCKS = {
++    "img_emb.proj.0": "condition_embedder.image_embedder.norm1",
++    "img_emb.proj.4": "condition_embedder.image_embedder.norm2",
++}
++
++
++def _norm_name(module: str) -> Optional[str]:
++    kohya = _KOHYA_NORM.match(module)
++    if kohya is not None:
++        module = ".".join(filter(None, ("blocks", *kohya.groups())))
++    hit = _NORM.match(module)
++    if hit is None:
++        return _NOT_IN_BLOCKS.get(module)
++    block, attn, norm, plain = hit.groups()
++    if plain:
++        # Only one of Wan's three norms has weights: norm3 in Wan's own files, norm2 in diffusers.
++        return f"{block}norm2"
++    return f"{block}{_ATTN.get(attn, attn)}.{norm.replace('norm_k_img', 'norm_added_k')}"
++
++
++def _has_bias(module: str) -> bool:
++    from .video_lora import _WAN_NATIVE_LEAF, _WAN_NONBLOCK_RENAMES
++
++    leaf = re.sub(r"^blocks\.\d+\.", "", module)
++    if leaf != module:
++        return leaf == "norm2" or leaf in _WAN_NATIVE_LEAF.values()
++    return module in {
++        "patch_embedding",
++        *_NOT_IN_BLOCKS.values(),
++        *_WAN_NONBLOCK_RENAMES.values(),
++    }
++
++
++def parameter_name(key: str) -> Optional[str]:
++    """The parameter that a bias, norm or modulation entry changes; None for any other key."""
++    from .video_lora import _PREFIXES, _diffusers_module_name
++
++    for prefix in _PREFIXES:
++        if key.startswith(prefix):
++            key = key[len(prefix) :]
++            break
++    if key.endswith(".diff_b"):
++        module = key[: -len(".diff_b")]
++        module = _norm_name(module) or _diffusers_module_name(module)
++        return f"{module}.bias" if _has_bias(module) else None
++    if not key.endswith(".diff"):
++        return None
++    module = key[: -len(".diff")]
++    if module == "head.modulation" or re.fullmatch(r"blocks\.\d+\.modulation", module):
++        return module.removeprefix("head.").replace("modulation", "scale_shift_table")
++    norm = _norm_name(module)
++    return norm and f"{norm}.weight"
++
++
++def _shown(names: Iterable[str]) -> str:
++    names = sorted(set(names))
++    return ", ".join(names[:3]) + (" ..." if len(names) > 3 else "")
++
++
++def refusal(lora_id: str, extra: Iterable[str]) -> Optional[str]:
++    """``extra``: the keys of a file that are neither LoRA factors nor alphas."""
++    unknown = [k for k in extra if parameter_name(k) is None]
++    if not unknown:
++        return None
++    if all(k.endswith(".diff") for k in unknown):
++        return (
++            f"'{lora_id}' changes whole weights of the model ({_shown(unknown)}). Studio can load LoRA layers and "
++            "small bias and norm changes only. Pick a plain LoRA version of this file."
++        )
++    return (
++        f"'{lora_id}' holds parts that Studio cannot use ({_shown(unknown)}), so the clip would come out wrong. "
++        "Pick a plain LoRA file."
++    )
++
++
++def read(files: Iterable[tuple[str, float]]) -> dict:
++    """``{parameter name: [(change, strength), ...]}`` of ``[(path, strength), ...]``."""
++    from safetensors import safe_open
++
++    out: dict = {}
++    for path, strength in files:
++        with safe_open(str(path), framework = "pt", device = "cpu") as handle:
++            for key in handle.keys():
++                name = parameter_name(key)
++                if name is not None:
++                    out.setdefault(name, []).append((handle.get_tensor(key), float(strength)))
++    return out
++
++
++def _parameter(module: Any, name: str) -> Any:
++    owner_name, _, leaf = name.rpartition(".")
++    try:
++        owner = module.get_submodule(owner_name)
++    except AttributeError:
++        return None
++    base = getattr(owner, "get_base_layer", None)
++    return getattr(base() if callable(base) else owner, leaf, None)
++
++
++def check(module: Any, changes: dict, label: str) -> None:
++    from .video_lora import _plain_float
++
++    params = {name: _parameter(module, name) for name in changes}
++    absent = [name for name, param in params.items() if param is None]
++    if absent:
++        raise ValueError(
++            f"This LoRA adapts layers the {label} does not have ({_shown(absent)}); it was trained for a different "
++            "model."
++        )
++    for name, param in params.items():
++        if not _plain_float(param.data):
++            raise ValueError(
++                f"The {label}'s {name} is stored as {param.dtype}, so the LoRA cannot change it."
++            )
++        for change, _strength in changes[name]:
++            if change.shape != param.shape:
++                raise ValueError(
++                    f"The LoRA's change of {name} is {tuple(change.shape)}, the {label}'s is {tuple(param.shape)}"
++                )
++
++
++def _changed(name: str, original: Any, terms: Iterable[tuple]) -> Any:
++    """On the CPU for every load and every new strength, so that both give the same bits."""
++    import torch
++
++    from .lora_rounding import round_merged
++
++    terms = [(change, strength) for change, strength in terms if strength]
++    if not terms:
++        return original
++    value = original.to(torch.float32, copy = True)
++    for change, strength in terms:
++        value.add_(change.to(torch.float32), alpha = strength)
++    return round_merged(value, original, original.dtype, name)
++
++
++def apply_(module: Any, changes: dict, *, keep: bool) -> None:
++    """Applies checked ``changes``; ``keep`` holds the originals for ``rewrites``."""
++    originals = {}
++    for name, terms in changes.items():
++        param = _parameter(module, name)
++        original = param.data.detach().to("cpu", copy = True)
++        originals[name] = original
++        # A new tensor: the old one can be a read-only page of the model file.
++        param.data = _changed(name, original, terms).to(param.device, copy = True)
++    if not changes:
++        return
++    if keep:
++        setattr(module, ORIGINALS_ATTR, originals)
++    logger.info("video.lora_bake: %d bias and norm change(s) applied", len(changes))
++
++
++def rewrites(module: Any, files: Iterable[tuple[str, float]]) -> list[tuple]:
++    """``[(parameter, its value at the new strengths)]``; raises when the build is not the one ``apply_`` left."""
++    originals = getattr(module, "__dict__", {}).get(ORIGINALS_ATTR) or {}
++    if not originals:
++        return []
++    changes = read(files)
++    if changes.keys() != originals.keys():
++        raise ValueError("the LoRA's bias and norm changes are not the ones of this selection")
++    out = []
++    for name, original in originals.items():
++        param = _parameter(module, name)
++        if param is None or param.is_meta or param.dtype != original.dtype:
++            raise ValueError(f"{name} was moved or cast since the load")
++        out.append((param, _changed(name, original, changes[name])))
++    return out
+diff --git a/studio/backend/tests/test_video_lora_bias_norm_changes.py b/studio/backend/tests/test_video_lora_bias_norm_changes.py
+new file mode 100644
+index 00000000000..6a90b20ab1a
+--- /dev/null
++++ b/studio/backend/tests/test_video_lora_bias_norm_changes.py
+@@ -0,0 +1,386 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Speed LoRAs for Wan change biases (.diff_b) and norms (.diff) beside their LoRA layers: base + strength * change."""
++
++from __future__ import annotations
++
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("gguf")
++pytest.importorskip("peft")
++from safetensors.torch import save_file  # noqa: E402
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++import test_video_batch_ltx25 as ltx  # noqa: E402
++import test_video_gguf_lora as packed  # noqa: E402
++from core.inference import diffusion_lora, video_lora, video_lora_diffs  # noqa: E402
++from test_video_batch_ltx25 import saved  # noqa: E402, F401
++
++WAN = "wan2.2-ti2v-5b"
++_ATTN = [f"{a}.{p}" for a in ("self_attn", "cross_attn") for p in ("q", "k", "v", "o")]
++LINEAR = [f"blocks.{i}.{m}" for i in range(2) for m in (*_ATTN, "ffn.0", "ffn.2")] + [
++    "head.head",
++    "text_embedding.0",
++    "text_embedding.2",
++    "time_embedding.0",
++    "time_embedding.2",
++    "time_projection.1",
++]
++NORM = [
++    f"blocks.{i}.{m}"
++    for i in range(2)
++    for m in (
++        "self_attn.norm_q",
++        "self_attn.norm_k",
++        "cross_attn.norm_q",
++        "cross_attn.norm_k",
++        "norm3",
++    )
++]
++# Every bias, norm and modulation entry of the published files, for two blocks.
++CHANGED = {f"{m}.bias": f"{m}.diff_b" for m in LINEAR}
++CHANGED |= {f"{m}.weight": f"{m}.diff" for m in NORM}
++CHANGED |= {f"blocks.{i}.norm3.bias": f"blocks.{i}.norm3.diff_b" for i in range(2)}
++CHANGED |= {"patch_embedding.bias": "patch_embedding.diff_b"}
++CHANGED |= {f"blocks.{i}.modulation": f"blocks.{i}.modulation.diff" for i in range(2)}
++CHANGED |= {"head.modulation": "head.modulation.diff"}
++
++
++def _diffusers_names():
++    """Wan's own parameter names -> diffusers', by diffusers' own checkpoint converter."""
++    from diffusers.loaders.single_file_utils import convert_wan_transformer_to_diffusers
++
++    names = list(CHANGED)
++    marked = {n: torch.tensor(float(i)) for i, n in enumerate(names)}
++    return {names[int(v)]: k for k, v in convert_wan_transformer_to_diffusers(marked).items()}
++
++
++def _file(
++    tmp_path,
++    name,
++    seed,
++    dtype = torch.float16,
++    scale = 0.1,
++    lora = True,
++    leave_out = (),
++):
++    g = torch.Generator().manual_seed(seed)
++    dit = packed._tiny_wan_dit()
++    params, real = dict(dit.named_parameters()), _diffusers_names()
++    st = {}
++    for raw, key in CHANGED.items():
++        if raw not in leave_out:
++            shape = params[real[raw]].shape
++            st[f"diffusion_model.{key}"] = (torch.randn(shape, generator = g) * scale).to(dtype)
++    for raw in LINEAR if lora else LINEAR[:1]:
++        out, wide = params[real[f"{raw}.bias"].replace(".bias", ".weight")].shape
++        st[f"diffusion_model.{raw}.lora_down.weight"] = torch.randn(4, wide, generator = g) * scale
++        st[f"diffusion_model.{raw}.lora_up.weight"] = torch.randn(out, 4, generator = g) * scale
++    path = str(tmp_path / f"{name}.safetensors")
++    save_file(st, path)
++    return path
++
++
++def _base(seed = 0, dtype = torch.float32):
++    torch.manual_seed(seed)
++    return packed._tiny_wan_dit().to(dtype)
++
++
++def _values(dit):
++    """The changed parameters, also where a LoRA layer now stands in front."""
++    out = {}
++    for name in _diffusers_names().values():
++        out[name] = video_lora_diffs._parameter(dit, name)
++        assert out[name] is not None, name
++    return out
++
++
++def _expected(
++    dit,
++    files,
++    dtype = torch.float32,
++):
++    from safetensors.torch import load_file
++
++    want, real = (
++        {n: p.detach().float().clone() for n, p in _values(dit).items()},
++        _diffusers_names(),
++    )
++    for path, strength in files:
++        state = load_file(path)
++        for raw, key in CHANGED.items():
++            change = state.get(f"diffusion_model.{key}")
++            if change is not None:
++                want[real[raw]] += strength * change.float()
++    return want
++
++
++def _same(got, want):
++    assert got.keys() == want.keys()
++    for k, w in want.items():
++        assert got[k].dtype == w.dtype and torch.equal(got[k], w), k
++
++
++def test_every_entry_lands_on_the_parameter_diffusers_converter_names():
++    for raw, want in _diffusers_names().items():
++        assert video_lora_diffs.parameter_name(f"diffusion_model.{CHANGED[raw]}") == want
++    assert (
++        video_lora_diffs.parameter_name("lora_unet_blocks_1_norm3.diff_b") == "blocks.1.norm2.bias"
++    )
++    assert (
++        video_lora_diffs.parameter_name("lora_unet_blocks_1_cross_attn_norm_q.diff")
++        == "blocks.1.attn2.norm_q.weight"
++    )
++    assert (
++        video_lora_diffs.parameter_name("lora_unet_blocks_1_self_attn_q.diff_b")
++        == "blocks.1.attn1.to_q.bias"
++    )
++
++
++@pytest.mark.parametrize("strength", [1.0, 0.35, -0.5])
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("beside", [False, True])
++def test_the_change_is_added_at_the_users_strength_without_alpha_or_rank(
++    tmp_path, dtype, strength, beside
++):
++    files = [
++        (_file(tmp_path, "one", 1), strength),
++        (_file(tmp_path, "two", 2, torch.bfloat16), 0.6),
++    ]
++    dit = _base(dtype = dtype)
++    want = _expected(dit, files)
++    if beside:
++        packed._pack(dit, dtype)
++    video_lora.bake_into_module_(dit, files, family = WAN, packed = beside)
++    for name, param in _values(dit).items():
++        assert param.dtype == dtype
++        if dtype == torch.float32:
++            torch.testing.assert_close(param, want[name], rtol = 1e-6, atol = 1e-6)
++        else:
++            step = want[name].abs().clamp_min(1e-3) * 2**-7
++            assert ((param.float() - want[name]).abs() <= step).all(), name
++
++
++def test_the_packed_model_gives_the_merged_models_output(tmp_path):
++    files = [(_file(tmp_path, "speed", 1), 0.8)]
++    dit, merged = _base(), _base()
++    packed._pack(dit)
++    with torch.no_grad():
++        for name, layer in dit.named_modules():
++            if isinstance(layer, packed.gguf_utils.GGUFLinear):
++                merged.get_submodule(name).weight.copy_(packed._dense(layer))
++    g = torch.Generator().manual_seed(3)
++    x, enc = torch.randn(1, 4, 1, 8, 8, generator = g), torch.randn(1, 6, 32, generator = g)
++    run = lambda m: m(x, torch.tensor([500]), enc).sample  # noqa: E731
++    with torch.no_grad():
++        plain = run(merged)
++        video_lora.bake_into_module_(dit, files, family = WAN, packed = True)
++        factors_only = _file(tmp_path, "factors", 1, leave_out = tuple(CHANGED))
++        from safetensors.torch import load_file
++
++        save_file({k: v for k, v in load_file(files[0][0]).items() if "lora" in k}, factors_only)
++        without = _base()
++        without.load_state_dict(merged.state_dict())
++        video_lora.bake_into_module_(without, [(factors_only, 0.8)], family = WAN)
++        video_lora.bake_into_module_(merged, files, family = WAN)
++        got, want, partly = run(dit), run(merged), run(without)
++    assert (want - plain).abs().max() > 0.05
++    assert (want - partly).abs().max() > 0.05
++    torch.testing.assert_close(got, want, rtol = 1e-3, atol = 3e-3)
++
++
++def _held(files, dtype, monkeypatch):
++    dit = packed._pack(_base(dtype = dtype), dtype)
++    pipe = types.SimpleNamespace(transformer = dit)
++    specs, baked = packed._asked(files)
++    fam = packed._family(WAN)
++    packed.video_mod.VideoBackend._bake_video_loras(pipe, baked, specs, fam = fam, packed = True)
++    request = packed.REQUEST
++    assert video_lora.record_packed_source(pipe, request, specs, [e[1] for e in baked])
++    backend = packed.video_mod.VideoBackend()
++    backend._state = types.SimpleNamespace(pipe = pipe, h3_task = None, family = fam)
++    return backend, dit
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
++def test_a_new_strength_is_the_fresh_load_and_0_is_the_model_bit_for_bit(
++    monkeypatch, tmp_path, dtype
++):
++    one, two = _file(tmp_path, "one", 1), _file(tmp_path, "two", 2, leave_out = ("head.head.bias",))
++    plain = {n: p.detach().clone() for n, p in _values(_base(dtype = dtype)).items()}
++    backend, dit = _held([(one, 1.0), (two, 0.7)], dtype, monkeypatch)
++    held = _values(dit)
++    where = {n: p.data_ptr() for n, p in held.items()}
++    first = {n: p.clone() for n, p in held.items()}
++
++    def change(a, b):
++        assert packed._change(monkeypatch, backend, [(one, a), (two, b)])
++        now = _values(dit)
++        assert all(now[n] is held[n] and now[n].data_ptr() == where[n] for n in held)
++        return now
++
++    for a, b in ((0.3, 0.7), (0.3, -1.2), (1.7, 0.01)):
++        _same(change(a, b), _values(_held([(one, a), (two, b)], dtype, monkeypatch)[1]))
++    _same(change(0.0, 0.5), _values(_held([(two, 0.5)], dtype, monkeypatch)[1]))
++    _same(change(0.0, 0.0), plain)
++    _same(change(1.0, 0.7), first)
++    # Taken out of the list instead of set to 0.
++    assert packed._change(monkeypatch, backend, [])
++    _same(_values(dit), plain)
++
++
++def test_a_copy_in_ram_or_of_the_unpacked_layer_does_not_keep_the_old_bias(monkeypatch, tmp_path):
++    from core.inference import diffusion_gguf_dense_cache, diffusion_memory
++
++    path = _file(tmp_path, "one", 1)
++    backend, dit = _held([(path, 1.0)], torch.float32, monkeypatch)
++    held = _values(dit)
++    group = types.SimpleNamespace(cpu_param_dict = {p: p.data.clone() for p in held.values()})
++    monkeypatch.setattr(diffusion_memory, "_offload_groups", lambda module: [group])
++    dropped = []
++    monkeypatch.setattr(diffusion_gguf_dense_cache, "invalidate", dropped.append)
++    assert packed._change(monkeypatch, backend, [(path, 0.4)])
++    want = _values(_held([(path, 0.4)], torch.float32, monkeypatch)[1])
++    for name, param in held.items():
++        assert torch.equal(param, want[name]) and torch.equal(group.cpu_param_dict[param], param)
++    assert dropped == [dit]
++
++
++def test_a_denoiser_cast_since_the_load_is_loaded_again(monkeypatch, tmp_path):
++    path = _file(tmp_path, "one", 1)
++    backend, dit = _held([(path, 1.0)], torch.bfloat16, monkeypatch)
++    dit.blocks[0].norm2.to(torch.float32)
++    before = {n: p.clone() for n, p in _values(dit).items()}
++    factors = {k: v.clone() for k, v in packed._factors(dit).items()}
++    assert not packed._change(monkeypatch, backend, [(path, 0.4)])
++    _same(_values(dit), before)
++    packed._same_bits(packed._factors(dit), factors)
++
++
++@pytest.mark.parametrize("kind", ["gguf", "pipeline"])
++def test_a_clip_without_the_lora_is_the_clip_at_strength_0(monkeypatch, saved, tmp_path, kind):  # noqa: F811
++    import numpy as np
++
++    fam, path = packed._family(WAN), _file(tmp_path, "speed", 1)
++
++    def loaded(strength):
++        backend = packed._tiny_wan_backend(monkeypatch, kind = kind)
++        pipe = backend._state.pipe
++        if kind == "gguf":
++            packed._pack(pipe.transformer.blocks)
++        if strength:
++            specs, baked = packed._asked([(path, strength)])
++            backend._bake_video_loras(pipe, baked, specs, fam = fam, packed = kind == "gguf")
++            if kind == "gguf":
++                assert video_lora.record_packed_source(pipe, packed.REQUEST, specs, [path])
++        return backend
++
++    def clip(backend, name):
++        shape = dict(width = 32, height = 32, num_frames = 5, steps = 3, guidance = 1.0, fps = 24)
++        backend.begin_generate(prompt = "a red fox in snow", seed = 7, video_id = name, **shape)
++        ltx._wait_idle(backend)
++        return np.asarray(saved[name][0][0])
++
++    backend = loaded(1.0)
++    first, plain = clip(backend, "first"), clip(loaded(0.0), "plain")
++    assert not np.array_equal(first, plain)
++    if kind == "pipeline":
++        # Merged: another strength loads the model again.
++        assert not video_lora.strength_in_place(backend._state.pipe)
++        return
++    assert packed._change(monkeypatch, backend, [(path, 0.4)])
++    assert np.array_equal(clip(backend, "changed"), clip(loaded(0.4), "fresh"))
++    assert packed._change(monkeypatch, backend, [(path, 0.0)])
++    assert np.array_equal(clip(backend, "zero"), plain)
++    assert packed._change(monkeypatch, backend, [(path, 1.0)])
++    assert np.array_equal(clip(backend, "back"), first)
++
++
++def _resolve(
++    monkeypatch,
++    path,
++    family = WAN,
++):
++    lora = types.SimpleNamespace(id = "a/b", alias = "b", path = path, path_2 = None, weight = 1.0)
++    lora.fmt = "safetensors"
++    monkeypatch.setattr(diffusion_lora, "resolve_specs", lambda *a, **k: [lora])
++    return video_lora.resolve([("a/b", 1.0)], family = family, hf_token = None)
++
++
++@pytest.mark.parametrize(
++    "extra, says",
++    [
++        ({"diffusion_model.head.head.diff": (4, 4)}, "changes whole weights of the model"),
++        (
++            {"diffusion_model.blocks.0.ffn.0.diff": (4, 4)},
++            r"\(diffusion_model\.blocks\.0\.ffn\.0\.diff\)",
++        ),
++        ({"dwpose_embedding.0.weight": (4,)}, r"cannot use \(dwpose_embedding\.0\.weight\)"),
++        ({"diffusion_model.blocks.0.diff_m": (1, 6, 4)}, "cannot use"),
++        ({"blocks.0.self_attn.q_loras.up.weight": (4, 4)}, "cannot use"),
++    ],
++)
++def test_other_entries_are_named_and_refused(monkeypatch, tmp_path, extra, says):
++    from safetensors.torch import load_file
++
++    good = _file(tmp_path, "good", 1)
++    assert _resolve(monkeypatch, good) == (("b", good, 1.0, None),)
++    bad = str(tmp_path / "bad.safetensors")
++    save_file(load_file(good) | {k: torch.zeros(s) for k, s in extra.items()}, bad)
++    with pytest.raises(diffusion_lora.LoraSelectionError, match = says):
++        _resolve(monkeypatch, bad)
++
++
++def test_other_video_families_refuse_the_file_as_before(monkeypatch, tmp_path):
++    good = _file(tmp_path, "good", 1)
++    for family in ("ltx-2", "ltx-2.5", "minimax-h3", "hunyuanvideo-1.5"):
++        with pytest.raises(diffusion_lora.LoraSelectionError, match = "full-weight"):
++            _resolve(monkeypatch, good, family)
++
++
++@pytest.mark.parametrize("beside", [False, True])
++@pytest.mark.parametrize("bad", ["shape", "layer"])
++def test_a_change_that_does_not_fit_stops_the_load_before_anything_is_written(
++    tmp_path, beside, bad
++):
++    from safetensors.torch import load_file
++
++    path = _file(tmp_path, "one", 1)
++    st = load_file(path)
++    if bad == "shape":
++        st["diffusion_model.blocks.1.norm3.diff"] = torch.zeros(7)
++    else:
++        st["diffusion_model.blocks.1.cross_attn.norm_k_img.diff"] = torch.zeros(32)
++    save_file(st, path)
++    dit = _base()
++    if beside:
++        packed._pack(dit)
++    before = {k: v.clone() for k, v in dit.state_dict().items()}
++    with pytest.raises(ValueError, match = "norm2.weight is" if bad == "shape" else "norm_added_k"):
++        video_lora.bake_into_module_(dit, [(path, 1.0)], family = WAN, packed = beside)
++    after = dit.state_dict()
++    assert before.keys() == after.keys() and all(torch.equal(before[k], after[k]) for k in before)
++
++
++@pytest.mark.filterwarnings("ignore:The given NumPy array is not writable")
++def test_a_read_only_page_of_the_model_file_is_not_written(tmp_path):
++    import numpy as np
++
++    dit = packed._pack(_base())
++    file = tmp_path / "bias.bin"
++    bias = dit.blocks[0].attn1.to_q.bias
++    bias.detach().numpy().tofile(file)
++    pages = np.memmap(file, dtype = np.float32, mode = "r")
++    bias.data = torch.from_numpy(pages)
++    before = pages.copy()
++    video_lora.bake_into_module_(dit, [(_file(tmp_path, "one", 1), 1.0)], family = WAN, packed = True)
++    assert not np.array_equal(_values(dit)["blocks.0.attn1.to_q.bias"].detach().numpy(), before)
++    assert np.array_equal(pages, before)
+diff --git a/studio/backend/tests/test_video_lora_load.py b/studio/backend/tests/test_video_lora_load.py
+index a98e4fb4c49..0c38349aa45 100644
+--- a/studio/backend/tests/test_video_lora_load.py
++++ b/studio/backend/tests/test_video_lora_load.py
+@@ -513,8 +513,12 @@ def test_a_lora_bias_adapter_is_refused_before_anything_is_baked(monkeypatch, tm
+ @pytest.mark.parametrize(
+     "extra, config, label",
+     [
+-        ({"transformer.norm_out.linear.weight": torch.zeros(8, 8)}, None, "full-weight"),
+-        ({"transformer.blocks.0.norm1.diff_b": torch.zeros(8)}, None, "full-weight"),
++        (
++            {"transformer.norm_out.linear.weight": torch.zeros(8, 8)},
++            None,
++            "parts that Studio cannot",
++        ),
++        ({"transformer.blocks.0.norm1.diff_b": torch.zeros(8)}, None, r"cannot use \(transformer"),
+         ({}, {"r": 4, "lora_alpha": 4, "fan_in_fan_out": True}, "fan_in_fan_out"),
+     ],
+ )
