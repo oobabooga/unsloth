@@ -1,0 +1,146 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index f3be800f95..df767c3a65 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -19846,9 +19846,11 @@ _WINDOWS_AMD_OTHERS_MIN_MIB = 3072
+ # A second server commits about 2 GiB outside the GPU.
+ _WINDOWS_AMD_COMMIT_LEFT_MIB = 3072
+ _WINDOWS_AMD_IDLE_MIN_BYTES = 1024**3
+-# Past this share of the shared RAM, all processes together, a starting Vulkan server aborts
+-# (gfx1151 with 104671 MiB in all: 85063 ran, 88000 failed).
+-_WINDOWS_AMD_SHARED_SHARE = 0.81
++# Shared GPU memory of all processes together, past which a starting Vulkan server aborts without a message:
++# two thirds of the RAM (gfx1151, 130198 MiB: 86227 ran, 86800 did not, also with 24 GiB of it in use), or the whole
++# shared part where that is less (32538 MiB with 16269 shared: 15580 ran).
++_WINDOWS_AMD_SHARED_OF_RAM = 0.66
++_WINDOWS_AMD_SHARED_OF_POOL = 0.94
+ 
+ 
+ def _windows_amd_others_bytes(card_bytes: Optional[int] = None) -> Optional[int]:
+@@ -31792,7 +31794,11 @@ class LlamaCppBackend:
+         self, gpu_mem: list[tuple[int, int, int]], binary: Optional[str], is_vulkan_backend: bool
+     ) -> tuple[list[tuple[int, int, int]], int]:
+         """(rows, MiB taken off): free memory less other processes' share, which llama.cpp's fitter cannot see."""
+-        if sys.platform != "win32" or len(gpu_mem) != 1:
++        if (
++            sys.platform != "win32"
++            or len(gpu_mem) != 1
++            or _env_switch_off(_WINDOWS_AMD_COUNTS_OTHERS_ENV)
++        ):
+             return gpu_mem, 0
+         idx, free_mib, total_mib = gpu_mem[0]
+         reserve_mib = 0
+@@ -31813,15 +31819,35 @@ class LlamaCppBackend:
+             if total_mib > 0
+             else None
+         )
+-        if held is None:
+-            return gpu_mem, 0
+-        held_mib = held // (1024 * 1024)
+-        if held_mib < _WINDOWS_AMD_OTHERS_MIN_MIB and not self._other_servers_running():
+-            return gpu_mem, 0
++        held_mib = (held or 0) // (1024 * 1024)
++        beside = held is not None and (
++            held_mib >= _WINDOWS_AMD_OTHERS_MIN_MIB or self._other_servers_running()
++        )
+         own_mib, pool_mib = 0, total_mib
++        own, ram_binds = None, False
+         if reserve_mib:
+-            own_mib = (self._igpu_dedicated_memory_bytes(rocm_fallback = False) or 0) // (1024 * 1024)
+-            pool_mib = own_mib + int(max(0, total_mib - own_mib) * _WINDOWS_AMD_SHARED_SHARE)
++            own = self._igpu_dedicated_memory_bytes(rocm_fallback = False)
++            own_mib = (own or 0) // (1024 * 1024)
++            ram_mib = self._total_system_memory_mib()
++            shared_mib = max(0, total_mib - own_mib) * _WINDOWS_AMD_SHARED_OF_POOL
++            if ram_mib is not None and ram_mib * _WINDOWS_AMD_SHARED_OF_RAM < shared_mib:
++                shared_mib, ram_binds = ram_mib * _WINDOWS_AMD_SHARED_OF_RAM, True
++            pool_mib = own_mib + int(shared_mib)
++        if not beside:
++            # The driver's free figure holds for a model alone, except for the share of the RAM.
++            left_mib = max(0, pool_mib - reserve_mib - held_mib)
++            if not own or not ram_binds or left_mib >= free_mib:
++                return gpu_mem, 0
++            logger.info(
++                "Windows keeps at most %d MiB of this GPU's %d MiB resident; planning with %d MiB "
++                "(%d MiB free reported, %s=0 restores the old reading).",
++                pool_mib,
++                total_mib,
++                left_mib,
++                free_mib,
++                _WINDOWS_AMD_COUNTS_OTHERS_ENV,
++            )
++            return [(idx, left_mib, gpu_mem[0][2])], free_mib - left_mib
+         left_mib = max(0, pool_mib - reserve_mib - held_mib)
+         if own_mib * 2 > total_mib:
+             # Two models share the carve-out; past it they need RAM that Windows fills with the idle one.
+diff --git a/studio/backend/tests/test_second_model_windows_amd.py b/studio/backend/tests/test_second_model_windows_amd.py
+index 77a1f42ab1..517f68ccb3 100644
+--- a/studio/backend/tests/test_second_model_windows_amd.py
++++ b/studio/backend/tests/test_second_model_windows_amd.py
+@@ -80,20 +80,55 @@ def test_strix_halo_counts_two_idle_servers(amd_windows):
+     assert _net([(0, VK_ROW, 0)]) == ([(0, left, 0)], VK_ROW - left)
+ 
+ 
++@pytest.fixture
++def shared_halo(amd_windows, monkeypatch):
++    """Strix Halo with 336 MiB of its own: 86227 MiB of shared memory in all ran, 86800 aborted."""
++
++    def pc(total_mib, ram_mib, own):
++        probe = [{"index": 0, "name": "AMD Radeon(TM) 8060S Graphics", "total_mib": total_mib}]
++        monkeypatch.setattr(B, "_run_vulkan_probe", staticmethod(lambda binary = None: probe))
++        monkeypatch.setattr(B, "_total_system_memory_mib", staticmethod(lambda: ram_mib))
++        amd_windows.update(own = own, commit = (116293, 225549))
++
++    pc(104671, 130198, 336)
++    return pc
++
++
+ def test_a_gpu_that_mostly_shares_the_ram_stays_under_what_windows_keeps_resident(
+-    amd_windows, monkeypatch
++    amd_windows, shared_halo
+ ):
+-    # Strix Halo with 336 MiB of its own: 85063 MiB in all ran, 88000 aborted.
+-    probe = [{"index": 0, "name": "AMD Radeon(TM) 8060S Graphics", "total_mib": 104671}]
+-    monkeypatch.setattr(B, "_run_vulkan_probe", staticmethod(lambda binary = None: probe))
+-    amd_windows.update(
+-        own = 336,
+-        commit = (116293, 225549),
+-        read = {"Dedicated Usage": 170, "Shared Usage": 14763, "Total Committed": 15021},
+-    )
++    amd_windows["read"] = {
++        "Dedicated Usage": 170,
++        "Shared Usage": 14763,
++        "Total Committed": 15021,
++    }
+     rows, taken = _net([(0, 98413, 0)])
+-    assert rows == [(0, 68802, 0)] and taken == 98413 - 68802
+-    assert rows[0][1] + 15021 < 85063
++    assert rows == [(0, 336 + 85930 - 1024 - 15021, 0)] and taken == 98413 - rows[0][1]
++
++
++def test_one_model_stays_under_it_too(amd_windows, shared_halo, monkeypatch):
++    amd_windows["read"] = {"Dedicated Usage": 9, "Shared Usage": 497, "Total Committed": 597}
++    left = 336 + 85930 - 1024 - 597
++    assert _net([(0, 98413, 0)]) == ([(0, left, 0)], 98413 - left)
++    amd_windows["read"] = None  # counters unreadable: the limit itself still holds
++    assert _net([(0, 98413, 0)])[0] == [(0, left + 597, 0)]
++    monkeypatch.setenv(lc._WINDOWS_AMD_COUNTS_OTHERS_ENV, "0")
++    assert _net([(0, 98413, 0)]) == ([(0, 98413, 0)], 0)
++
++
++@pytest.mark.parametrize(
++    "total, ram, own",
++    [
++        (114573, 32538, 98126),  # 96 GB set aside in the BIOS: 113095 MiB ran
++        (32512, 64000, 512),  # a driver that shares half of the RAM
++        (104671, 130198, 0),  # how much is set aside is unknown
++        (104671, None, 336),
++    ],
++)
++def test_one_model_keeps_its_plan_on_other_splits(amd_windows, shared_halo, total, ram, own):
++    shared_halo(total, ram, own)
++    free = int(total * 0.95) - 1024
++    assert _net([(0, free, 0)]) == ([(0, free, 0)], 0)
+ 
+ 
+ @pytest.mark.parametrize("growth, left", [(60000, 50104), (0, 18000 - 3072)])
