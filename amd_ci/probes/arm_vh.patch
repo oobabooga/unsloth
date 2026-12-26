@@ -1,0 +1,374 @@
+diff --git a/studio/backend/core/inference/sandbox_site/_unsloth_last_value.py b/studio/backend/core/inference/sandbox_site/_unsloth_last_value.py
+new file mode 100644
+index 0000000000..4847283dd1
+--- /dev/null
++++ b/studio/backend/core/inference/sandbox_site/_unsloth_last_value.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Runs a script whose last statement is a value and leaves that value behind it, as a comment in its file.
++
++Studio starts it only for such a script and shows the value only if the script printed nothing. It
++imports built-in modules alone: any other would hide a file of that name beside the script."""
++
++import _ast
++import builtins
++import sys
++
++_LIMIT = 1_000_000
++_NAME = "__unsloth_last_value__"
++
++path = sys.argv[1]
++sys.argv = sys.argv[1:]
++if not getattr(sys.flags, "safe_path", False):
++    sys.path[0] = path.rpartition("\\" if sys.platform == "win32" else "/")[0]
++main = type(sys)("__main__")
++main.__dict__.update(__file__ = path, __builtins__ = builtins, __cached__ = None)
++sys.modules["__main__"] = main
++
++try:
++    with open(path, "rb") as stream:
++        tree = compile(stream.read(), path, "exec", 0x400, True)  # ast.PyCF_ONLY_AST
++    last = tree.body[-1]
++    place = {name: getattr(last, name) for name in last._attributes}
++    target = _ast.Name(id = _NAME, ctx = _ast.Store(), **place)
++    tree.body[-1] = _ast.Assign(targets = [target], value = last.value, type_comment = None, **place)
++    exec(compile(tree, path, "exec", 0, True), main.__dict__)
++except SystemExit:
++    raise
++except BaseException as error:
++    # Without this file's own frame, so the traceback reads as if the script ran alone.
++    error.__traceback__ = error.__traceback__.tb_next
++    sys.excepthook(type(error), error, error.__traceback__)
++    sys.exit(1)
++
++value = main.__dict__.pop(_NAME, None)
++if value is not None:
++    try:
++        text = value if isinstance(value, str) else repr(value)
++        more = len(text) - _LIMIT
++        if more > 0:
++            text = f"{text[:_LIMIT]}\n... ({more} more chars)"
++        with open(path, "ab") as stream:
++            stream.write(b"\n# " + ascii(str(text)).encode("ascii") + b"\n")
++    except Exception:  # noqa: BLE001 - a value that cannot be shown is left out
++        pass
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index face076549..dd66a98955 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -14521,7 +14521,25 @@ def _build_terminal_shell_note() -> str:
+     )
+ 
+ 
++# Without it small models write long Python scripts to search a file, or open it with view_image.
++_SEARCH_FILES_CMD_NOTE = (
++    ' To search a file: findstr /n /i /c:"words" FILE shows each line that holds the words. '
++    "To read it: type FILE."
++)
++
++
++def _build_search_files_note() -> str:
++    if sys.platform == "win32" and not _windows_bash():
++        return _SEARCH_FILES_CMD_NOTE
++    # -o with a part of the line: a hit in a very long line would fill the result.
++    return (
++        " To search a file: grep -n -o -i -E '.{0,100}words.{0,100}' FILE shows each hit with the "
++        "text around it. To read a part of it: sed -n '1,200p' FILE."
++    )
++
++
+ _SANDBOX_PATHS_NOTE = _build_sandbox_paths_note()
++_SEARCH_FILES_NOTE = _build_search_files_note()
+ _TERMINAL_SHELL_NOTE = _build_terminal_shell_note()
+ 
+ PYTHON_TOOL = {
+@@ -14548,6 +14566,7 @@ TERMINAL_TOOL = {
+     "function": {
+         "name": "terminal",
+         "description": "Execute a terminal command and return stdout/stderr."
++        + _SEARCH_FILES_NOTE
+         + _SANDBOX_PATHS_NOTE
+         + _TERMINAL_SHELL_NOTE,
+         "parameters": {
+@@ -14606,6 +14625,7 @@ TERMINAL_TOOL_CMD_ISOLATED = {
+     "function": {
+         **TERMINAL_TOOL["function"],
+         "description": "Execute a terminal command and return stdout/stderr."
++        + _SEARCH_FILES_CMD_NOTE
+         + _SANDBOX_PATHS_NOTE
+         + _ISOLATED_CMD_SHELL_NOTE,
+     },
+@@ -27457,6 +27477,40 @@ def _python_source_encoding(code: str) -> "str | None":
+     return declared
+ 
+ 
++_LAST_VALUE_RUNNER = os.path.join(_SANDBOX_SITE_DIR, "_unsloth_last_value.py")
++# Their number of characters would read as the result.
++_CALLS_WITHOUT_A_VALUE = frozenset({"print", "write", "writelines", "write_text", "write_bytes"})
++_LAST_VALUE_MAX_BYTES = 12_000_000
++
++
++def _ends_with_a_value(code: str) -> bool:
++    """Whether the last statement is an expression, whose value a notebook would show."""
++    try:
++        body = ast.parse(code).body
++    except (SyntaxError, ValueError, RecursionError, MemoryError):
++        return False
++    if not body or not isinstance(body[-1], ast.Expr):
++        return False
++    called = body[-1].value.func if isinstance(body[-1].value, ast.Call) else None
++    return getattr(called, "attr", getattr(called, "id", None)) not in _CALLS_WITHOUT_A_VALUE
++
++
++def _last_value(path: str, written: os.stat_result) -> str:
++    """What `_unsloth_last_value` left behind the script, if this is still the file Studio wrote."""
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++    try:
++        with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
++            now = os.fstat(stream.fileno())
++            if (now.st_dev, now.st_ino) != (written.st_dev, written.st_ino):
++                return ""
++            stream.seek(written.st_size)
++            left = stream.read(_LAST_VALUE_MAX_BYTES).decode("ascii")
++        value = ast.literal_eval(left.strip().removeprefix("# ")) if left else ""
++    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
++        return ""
++    return value if isinstance(value, str) else ""
++
++
+ def _python_exec(
+     code: str,
+     cancel_event = None,
+@@ -27543,6 +27597,10 @@ def _python_exec(
+         _scratch_name = os.path.basename(tmp_path)
+         with os.fdopen(fd, "w", encoding = source_encoding) as f:
+             f.write(code)
++            f.flush()
++            written = os.fstat(f.fileno())
++        shows_value = _ends_with_a_value(code)
++        runner = (_LAST_VALUE_RUNNER,) if shows_value else ()
+ 
+         # Managed accounts keep their outer boundary (some confinement objects are placeholders).
+         use_launch_planner = confinement is None or not confinement.confines
+@@ -27582,7 +27640,7 @@ def _python_exec(
+         if use_launch_planner:
+             prepared = _prepare_tool_launch(
+                 os_sandbox.ToolLaunchPlan(
+-                    argv = (sys.executable, "-u", tmp_path),
++                    argv = (sys.executable, "-u", *runner, tmp_path),
+                     workdir = workdir,
+                     env = safe_env,
+                     preexec_fn = base_preexec,
+@@ -27606,7 +27664,8 @@ def _python_exec(
+             popen_kwargs.update(cwd = workdir, env = safe_env)
+             if sys.platform != "win32":
+                 popen_kwargs["preexec_fn"] = base_preexec
+-            argv = _apply_confinement(confinement, popen_kwargs, [sys.executable, "-u", tmp_path])
++            argv = [sys.executable, "-u", *runner, tmp_path]
++            argv = _apply_confinement(confinement, popen_kwargs, argv)
+             proc = subprocess.Popen(argv, **popen_kwargs)
+ 
+         # Capture the group before any watcher can reap the leader (see _capture_process_group); None on Windows.
+@@ -27628,6 +27687,10 @@ def _python_exec(
+         output, timed_out, omitted = _drain_process_output(
+             proc, timeout, output_callback, cancel_event, pgid = pgid, handoff = task
+         )
++        if shows_value and proc.returncode == 0 and not timed_out and not output.strip():
++            output = _last_value(tmp_path, written) or output
++            if output_callback is not None and output.strip():
++                output_callback(output)
+         if task is not None:
+             _record_task_end(task, proc, timed_out, output, not disable_sandbox)
+         if prepared is not None:
+diff --git a/studio/backend/tests/test_python_last_value.py b/studio/backend/tests/test_python_last_value.py
+new file mode 100644
+index 0000000000..182a30fb16
+--- /dev/null
++++ b/studio/backend/tests/test_python_last_value.py
+@@ -0,0 +1,125 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A script that prints nothing and ends with a value shows that value, as a notebook does."""
++
++import re
++import sys
++
++import pytest
++
++from core.inference import tools
++
++NOTHING = "(no output)"
++
++
++@pytest.fixture(params = [False, True], ids = ["sandboxed", "full access"])
++def run(request, tmp_path, monkeypatch):
++    monkeypatch.setattr(tools, "_get_workdir", lambda *_a, **_k: str(tmp_path))
++
++    def call(code, **kwargs):
++        result = tools._python_exec(code, disable_sandbox = request.param, **kwargs)
++        assert not list(tmp_path.glob("studio_exec_*"))
++        return result
++
++    return call
++
++
++@pytest.mark.parametrize(
++    "code, shown",
++    [
++        ("numbers = [69, 6, 22]\ntotal = sum(numbers)\ntotal", "97"),
++        ("x = 3\n(\n    x\n    + 4\n)", "7"),
++        ("'a\\nb'", "a\nb"),
++        ("'\u00fc \u4e2d'", "\u00fc \u4e2d"),
++        ("['a']", "['a']"),
++        ("0", "0"),
++        ("__name__, len(__import__('sys').argv)", "('__main__', 1)"),
++        ("from __future__ import annotations\ndef f(a: B): ...\nf.__annotations__", "{'a': 'B'}"),
++        ("import sys\nclass A: ...\nsys.modules[A.__module__].A is A", "True"),
++    ],
++)
++def test_the_last_value_is_shown(run, code, shown):
++    assert run(code) == shown
++
++
++@pytest.mark.parametrize(
++    "code, shown",
++    [
++        ("x = 5", NOTHING),
++        ("None", NOTHING),
++        ("[].append(1)", NOTHING),
++        ("if __name__ == '__main__':\n    5", NOTHING),
++        ("import io\nio.StringIO().write('abc')", NOTHING),
++        ("class A:\n    def __repr__(self): raise ValueError\nA()", NOTHING),
++        ("print('hi')\n5", "hi\n"),
++        pytest.param(
++            "import subprocess\nsubprocess.run(['echo', '1'])",
++            "1\n",
++            marks = pytest.mark.skipif(sys.platform == "win32", reason = "no echo program"),
++        ),
++        ("import sys\nsys.exit(3)\n5", "Exit code 3:\n"),
++    ],
++)
++def test_every_other_script_answers_as_before(run, code, shown):
++    assert run(code).replace("\r\n", "\n") == shown
++
++
++def test_only_a_script_that_ends_with_a_value_is_started_differently():
++    assert tools._ends_with_a_value("x = 1\nx")
++    for code in ("print(1)", "x = 1", "open('a').write('b')", "def f(): ...", "x = = 1", "#", ""):
++        assert not tools._ends_with_a_value(code)
++
++
++@pytest.mark.parametrize("last", ["(x /\n  0)", "f()", "raise_late()"])
++def test_a_traceback_reads_as_if_the_script_ran_alone(run, last):
++    head = "x = 1\ndef f():\n    return x / 0\ndef raise_late():\n    return f()\n\n"
++
++    def without_name(text):
++        return re.sub(r'File ".*studio_exec_\w+\.py"', "File", text)
++
++    # An assignment of the same expression takes the ordinary way; its own columns differ.
++    ran, plain = (without_name(run(head + code)) for code in (last, f"y = {last}"))
++    drop = re.compile(r"^\s*[~^ ]+$\n?", re.M)
++    first = last.splitlines()[0]
++    assert drop.sub("", ran) == drop.sub("", plain).replace(f"y = {first}", first)
++    assert ran.startswith("Exit code 1:") and "_unsloth_last_value" not in ran
++
++
++def test_no_module_is_loaded_that_a_file_of_the_user_could_shadow(run):
++    # Built-in modules come before any file.
++    s = "__import__('sys')"
++    names = f"sorted(set({s}.modules) - {{'__main__', *{s}.builtin_module_names}})"
++    assert run(names) == run(f"print({names})").rstrip("\r\n")
++
++
++def test_a_long_value_is_cut_like_any_output(run):
++    shown, printed = run("'z' * 60000"), run("print('z' * 60000, end = '')")
++    assert shown == printed and len(shown) < 60000
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason = "symlinks need rights on Windows")
++@pytest.mark.parametrize("make", ["symlink", "link"])
++def test_a_file_put_in_the_scripts_place_is_not_read(run, tmp_path, make):
++    (tmp_path / "other").write_text("x" * 200 + "\n# 'not yours'\n")
++    code = f"import os\nos.remove(__file__)\nos.{make}('other', __file__)\n5"
++    assert "not yours" not in run(code)
++
++
++def test_the_page_hears_the_value_too(run):
++    heard = []
++    assert run("1 + 1", output_callback = heard.append) == "2"
++    assert heard == ["2"]
++
++
++def test_a_started_process_can_still_import_the_script(run):
++    code = (
++        "import multiprocessing as mp\ngot = 0\ndef work(q): q.put(41)\n"
++        "if __name__ == '__main__':\n    c = mp.get_context('spawn')\n    q = c.Queue()\n"
++        "    p = c.Process(target = work, args = (q,))\n    p.start()\n    got = q.get(timeout = 60)\n"
++        "    p.join()\ngot + 1"
++    )
++    result = run(code)
++    if "PermissionError" in result or "semaphore" in result.lower():
++        pytest.skip("this sandbox allows no semaphores")
++    assert result == "42", result
+diff --git a/studio/backend/tests/test_windows_bash_shell.py b/studio/backend/tests/test_windows_bash_shell.py
+index c64694c27d..8cdfe89fd4 100644
+--- a/studio/backend/tests/test_windows_bash_shell.py
++++ b/studio/backend/tests/test_windows_bash_shell.py
+@@ -4,6 +4,8 @@
+ """The terminal tool runs bash on Windows: cmd /c runs only the first line of a multi-line command."""
+ 
+ import os
++import re
++import subprocess
+ import sys
+ from pathlib import Path
+ 
+@@ -178,6 +180,32 @@ def test_shell_note_names_the_shell_that_will_run(monkeypatch):
+     assert "one command per call" in cmd_note
+ 
+ 
++def test_search_note_names_commands_the_shell_has(monkeypatch):
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setattr(tools, "_windows_bash", lambda: None)
++    note = tools._build_search_files_note()
++    assert "findstr" in note and "grep" not in note
++    assert note in tools.TERMINAL_TOOL_CMD_ISOLATED["function"]["description"]
++    monkeypatch.setattr(tools, "_windows_bash", lambda: r"C:\Program Files\Git\bin\bash.exe")
++    assert "grep" in tools._build_search_files_note()
++    monkeypatch.setattr(sys, "platform", "linux")
++    assert "grep" in tools._build_search_files_note()
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason = "needs grep and sed")
++def test_commands_of_the_search_note_run_as_written(tmp_path):
++    line = "a " * 5000 + "the red KEY here " + "b " * 5000
++    (tmp_path / "notes.txt").write_text(f"first\n{line}\nkey two\n")
++    commands = re.findall(r"(?:grep|sed) .*? FILE", tools._build_search_files_note())
++    grep, sed = (c.replace("words", "key").replace("FILE", "notes.txt") for c in commands)
++    # On its own: neither command makes Studio ask in the automatic mode.
++    assert not any(tools.is_high_risk_tool_call("terminal", {"command": c}) for c in (grep, sed))
++    found = subprocess.check_output(grep, shell = True, text = True, cwd = tmp_path).splitlines()
++    assert [hit.split(":")[0] for hit in found] == ["2", "3"]
++    assert "the red KEY here" in found[0] and len(found[0]) < 250
++    assert subprocess.check_output(sed, shell = True, text = True, cwd = tmp_path).startswith("first")
++
++
+ def test_posix_shell_note_is_empty(monkeypatch):
+     monkeypatch.setattr(sys, "platform", "linux")
+     assert tools._build_terminal_shell_note() == ""
+@@ -194,10 +222,11 @@ def test_notes_never_recommend_a_blocked_program(monkeypatch, bash):
+     assert "/c start" not in text
+ 
+ 
+-def test_terminal_tool_description_is_the_two_notes_appended():
++def test_terminal_tool_description_is_the_notes_appended():
+     description = tools.TERMINAL_TOOL["function"]["description"]
+     assert description == (
+         "Execute a terminal command and return stdout/stderr."
++        + tools._SEARCH_FILES_NOTE
+         + tools._SANDBOX_PATHS_NOTE
+         + tools._TERMINAL_SHELL_NOTE
+     )
