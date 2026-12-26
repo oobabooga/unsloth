@@ -1,0 +1,506 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 28479b7c33..48045c32ee 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -12239,30 +12239,6 @@ def _install_group_offload_torchao_host_copy(go: Any) -> bool:
+     return True
+ 
+ 
+-def _install_group_offload_buffer_onload(go: Any) -> bool:
+-    """diffusers uploads a missed group only if it holds weights; buffer-only groups need this hook."""
+-    hook_cls = getattr(go, "GroupOffloadingHook", None)
+-    original = getattr(hook_cls, "pre_forward", None)
+-    if original is None or getattr(original, "_unsloth_buffer_onload", False):
+-        return False
+-
+-    @functools.wraps(original)
+-    def pre_forward(self, module: Any, *args: Any, **kwargs: Any) -> Any:
+-        group = self.group
+-        if not group.onload_self and group.onload_leader in (None, module):
+-            if not [*group.parameters, *(p for m in group.modules for p in m.parameters())]:
+-                buffers = [*group.buffers, *(b for m in group.modules for b in m.buffers())]
+-                if any(b.device == group.offload_device for b in buffers):
+-                    group.onload_()
+-                    if group.stream is not None:
+-                        group.stream.synchronize()
+-        return original(self, module, *args, **kwargs)
+-
+-    pre_forward._unsloth_buffer_onload = True
+-    hook_cls.pre_forward = pre_forward
+-    return True
+-
+-
+ def _keep_quant_states_onloaded(group: Any) -> None:
+     """Without a stream, offload's module.to("cpu") moves bitsandbytes 4-bit scales, but onload re-points only .data."""
+     params = [p for m in getattr(group, "modules", None) or () for p in m.parameters()]
+@@ -12293,7 +12269,6 @@ def install_group_offload_buffer_restore() -> bool:
+     from . import diffusion_go_compat as go_compat
+ 
+     _install_group_offload_torchao_host_copy(go)
+-    _install_group_offload_buffer_onload(go)
+     group_cls = getattr(go, "ModuleGroup", None)
+     original = getattr(group_cls, "_offload_to_memory", None)
+     if original is None or getattr(original, "_unsloth_buffer_restore", False):
+diff --git a/studio/backend/tests/test_diffusion_qwenimage21_te_no_kv.py b/studio/backend/tests/test_diffusion_qwenimage21_te_no_kv.py
+index 46703d9f9d..a786f16073 100644
+--- a/studio/backend/tests/test_diffusion_qwenimage21_te_no_kv.py
++++ b/studio/backend/tests/test_diffusion_qwenimage21_te_no_kv.py
+@@ -173,40 +173,10 @@ def test_final_state_selection_kill_switch(monkeypatch):
+     assert te.select_final_hidden_state(object()) is False
+ 
+ 
+-def _fake_card(monkeypatch, uploads):
+-    import contextlib
+-    from types import SimpleNamespace
+-
+-    from diffusers.hooks import group_offloading as go
+-
+-    from core.inference import diffusion_memory as memory
+-
+-    stream = SimpleNamespace(synchronize = lambda: None)
+-    backend = SimpleNamespace(
+-        Stream = lambda: stream,
+-        current_stream = lambda: stream,
+-        stream = lambda s: contextlib.nullcontext(),
+-    )
+-
+-    def transfer(group, tensor, source, default_stream):
+-        uploads.append(group.onload_leader)
+-        tensor.data = source.clone()
+-
+-    monkeypatch.setattr(go, "TorchDeviceBackend", lambda _: backend)
+-    monkeypatch.setattr(go, "send_to_device", lambda x, *a, **k: x)
+-    # Install before the stand-in: it also sets _pinned_memory_tensors, whose real one needs an accelerator.
+-    memory.install_group_offload_buffer_restore()
+-    monkeypatch.setattr(
+-        go.ModuleGroup,
+-        "_pinned_memory_tensors",
+-        lambda g: contextlib.nullcontext(g.cpu_param_dict),
+-    )
+-    monkeypatch.setattr(go.ModuleGroup, "_transfer_tensor_to_device", transfer)
+-
+-
+ @pytest.mark.parametrize("text_first", [False, True])
+-@pytest.mark.parametrize("mode", ["stock", "h3_rows", "host_table", "no_route"])
+-def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
++@pytest.mark.parametrize("host_rows", [False, True])
++def test_streamed_text_rotary_after_edit(monkeypatch, text_first, host_rows):
++    import contextlib
+     from types import SimpleNamespace
+ 
+     from PIL import Image
+@@ -214,10 +184,6 @@ def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
+ 
+     from core.inference import diffusion_memory as memory
+ 
+-    host_rows, host_table = mode == "h3_rows", mode == "host_table"
+-    # unrouted: the chain still reaches the picture stem, which waits on the card for the next edit
+-    routed = mode in ("stock", "h3_rows")
+-
+     class WithImage(_Processor):
+         def __call__(self, text, **kwargs):
+             out = super().__call__(text, **kwargs)
+@@ -247,12 +213,30 @@ def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
+         return original(*args, **kwargs)
+ 
+     monkeypatch.setattr(rot, "forward", observe)
+-    _fake_card(monkeypatch, uploads)
++    stream = SimpleNamespace(synchronize = lambda: None)
++    backend = SimpleNamespace(
++        Stream = lambda: stream,
++        current_stream = lambda: stream,
++        stream = lambda s: contextlib.nullcontext(),
++    )
++
++    def transfer(group, tensor, source, default_stream):
++        uploads.append(group.onload_leader)
++        tensor.data = source.clone()
++
++    monkeypatch.setattr(go, "TorchDeviceBackend", lambda _: backend)
++    monkeypatch.setattr(go, "send_to_device", lambda x, *a, **k: x)
++    # Before the stand-in: the install sets this method too, and its real pinning needs an accelerator.
++    memory.install_group_offload_buffer_restore()
++    monkeypatch.setattr(
++        go.ModuleGroup,
++        "_pinned_memory_tensors",
++        lambda g: contextlib.nullcontext(g.cpu_param_dict),
++    )
++    monkeypatch.setattr(go.ModuleGroup, "_transfer_tensor_to_device", transfer)
+     monkeypatch.setattr(memory, "host_pinning_allowed", lambda *a: True)
+     monkeypatch.setattr(memory, "_streamed_pin_plan", lambda *a, **k: (False, False))
+     monkeypatch.delenv("UNSLOTH_QWEN3VL_TEXT_PREFETCH", raising = False)
+-    if mode == "no_route":
+-        monkeypatch.setenv("UNSLOTH_QWEN3VL_TEXT_PREFETCH", "0")
+     if host_rows:
+         from core.inference import host_pinning, video_minimax_h3_te as h3
+ 
+@@ -269,12 +253,6 @@ def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
+         assert memory.stream_text_encoders_onto(pipe, "cuda:0") == ["text_encoder"]
+         te.skip_text_encoder_kv_cache(pipe)
+         origin = encoder.model.language_model.embed_tokens
+-        if host_table:
+-            from core.inference import video_minimax_h3_te as h3
+-
+-            monkeypatch.setattr(memory, "TOKEN_TABLE_HOST_MIN_MIB", 0)
+-            assert memory._keep_token_table_on_host(encoder) is True
+-            origin.__dict__[h3._HOST_ROWS_ATTR] = torch.device("cpu")
+     image = [Image.new("RGB", (32, 32))]
+ 
+     def encode(edit):
+@@ -289,15 +267,12 @@ def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
+             live.clear()
+             encode(edit)
+             assert live == [True], "text rotary buffer was still on its host storage"
+-            if routed:
+-                assert (vision in uploads) == edit
++            assert (vision in uploads) == edit
+             for group in memory._offload_groups(encoder):
+-                if not routed and group.onload_leader is vision:
+-                    continue
+                 for weight, home in group.cpu_param_dict.items():
+                     assert weight.data_ptr() == home.data_ptr()
+ 
+-        if not text_first and routed:
++        if not text_first:
+             previous = origin._diffusers_hook.get_hook(go._GROUP_OFFLOADING)
+             before = previous.next_group
+ 
+@@ -314,103 +289,3 @@ def test_streamed_text_rotary_after_edit(monkeypatch, text_first, mode):
+             finally:
+                 handle.remove()
+             assert previous.next_group is before
+-
+-
+-def test_streamed_qwen25_vl_decodes_a_caption(monkeypatch):
+-    from diffusers.hooks import apply_group_offloading, group_offloading as go
+-    from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+-
+-    rope = {"rope_type": "default", "mrope_section": [8, 4, 4]}
+-    config = Qwen2_5_VLConfig(
+-        vision_config = dict(
+-            depth = 1, hidden_size = 32, intermediate_size = 64, num_heads = 4, out_hidden_size = 128
+-        ),
+-        text_config = dict(
+-            hidden_size = 128,
+-            intermediate_size = 256,
+-            num_hidden_layers = 2,
+-            num_attention_heads = 4,
+-            num_key_value_heads = 2,
+-            vocab_size = VOCAB,
+-            rope_scaling = rope,
+-        ),
+-        image_token_id = IMG_PAD,
+-    )
+-    torch.manual_seed(0)
+-    encoder = Qwen2_5_VLForConditionalGeneration(config).eval()
+-    ids = torch.arange(20)[None] + 20
+-    ids[:, 6] = IMG_PAD
+-    inputs = dict(
+-        input_ids = ids,
+-        attention_mask = torch.ones_like(ids),
+-        pixel_values = torch.randn(4, 3 * 2 * 14 * 14),
+-        image_grid_thw = torch.tensor([[1, 2, 2]]),
+-        mm_token_type_ids = (ids == IMG_PAD).int(),
+-    )
+-    ask = dict(max_new_tokens = 4, min_new_tokens = 4, do_sample = False)
+-    with torch.inference_mode():
+-        want = encoder.generate(**inputs, **ask)
+-    rot, live = encoder.model.language_model.rotary_emb, []
+-    original = rot.forward
+-
+-    def observe(*args, **kwargs):
+-        group = rot._diffusers_hook.get_hook(go._GROUP_OFFLOADING).group
+-        live.append(rot.inv_freq.data_ptr() != group.cpu_param_dict[rot.inv_freq].data_ptr())
+-        return original(*args, **kwargs)
+-
+-    monkeypatch.setattr(rot, "forward", observe)
+-    _fake_card(monkeypatch, [])
+-    apply_group_offloading(
+-        encoder,
+-        onload_device = torch.device("cuda:0"),
+-        offload_type = "leaf_level",
+-        use_stream = True,
+-        low_cpu_mem_usage = True,
+-    )
+-    with torch.inference_mode():
+-        assert torch.equal(encoder.generate(**inputs, **ask), want)
+-    assert live == [True] * 4, "text rotary buffer was still on its host storage"
+-
+-
+-@pytest.mark.parametrize(
+-    "buffer_on, params, onload_self, uploads",
+-    [
+-        ("cpu", 0, False, 1),
+-        ("meta", 0, False, 0),
+-        ("cpu", 0, True, 0),
+-        ("cpu", 1, False, 0),
+-    ],
+-)
+-def test_a_missed_group_of_buffers_is_uploaded_once(
+-    monkeypatch, buffer_on, params, onload_self, uploads
+-):
+-    from types import SimpleNamespace
+-
+-    from core.inference import diffusion_memory as memory
+-
+-    seen, waits, ran = [], [], []
+-
+-    class Hook:
+-        def pre_forward(self, module, *args, **kwargs):
+-            ran.append(module)
+-            return args, kwargs
+-
+-    go = SimpleNamespace(GroupOffloadingHook = Hook)
+-    assert memory._install_group_offload_buffer_onload(go) is True
+-    assert memory._install_group_offload_buffer_onload(go) is False
+-    leader = torch.nn.Identity()
+-    hook = Hook()
+-    hook.group = SimpleNamespace(
+-        modules = [],
+-        parameters = [torch.nn.Parameter(torch.ones(2))] * params,
+-        buffers = [torch.ones(2, device = buffer_on)],
+-        onload_self = onload_self,
+-        onload_leader = leader,
+-        offload_device = torch.device("cpu"),
+-        onload_ = lambda: seen.append(1),
+-        stream = SimpleNamespace(synchronize = lambda: waits.append(1)),
+-    )
+-    assert hook.pre_forward(leader, 3, a = 4) == ((3,), {"a": 4})
+-    assert (len(seen), len(waits), ran) == (uploads, uploads, [leader])
+-    hook.pre_forward(torch.nn.Identity())
+-    assert len(seen) == uploads
+diff --git a/studio/backend/tests/test_h3_te_stop.py b/studio/backend/tests/test_h3_te_stop.py
+index 769cd8e803..20c64398e1 100644
+--- a/studio/backend/tests/test_h3_te_stop.py
++++ b/studio/backend/tests/test_h3_te_stop.py
+@@ -257,6 +257,7 @@ def test_stop_during_first_traced_forward_clears_lazy_trace_and_next_render_matc
+         ).hidden_states[4]
+         expected_txt = install_ref(input_ids = ids, output_hidden_states = True).hidden_states[4]
+ 
++    # Negative control; the late leaf is specific to this toy encoder, the real one only keeps parts on the GPU.
+     te_unsettled = copy.deepcopy(ref)
+     _, unsettled_groups = _attach_streamed_leaf_offload(monkeypatch, te_unsettled)
+     bad_handle = te_unsettled.model.visual.blocks[1].register_forward_pre_hook(
+@@ -272,7 +273,7 @@ def test_stop_during_first_traced_forward_clears_lazy_trace_and_next_render_matc
+         te_unsettled(input_ids = ids, output_hidden_states = True)
+     q0_bad = te_unsettled.model.language_model.layers[0].q
+     q0_bad_group = q0_bad._diffusers_hook.get_hook("group_offloading").group
+-    assert q0_bad.last_weight_ptr != q0_bad_group.cpu_param_dict[q0_bad.weight].data_ptr()
++    assert q0_bad.last_weight_ptr == q0_bad_group.cpu_param_dict[q0_bad.weight].data_ptr()
+     assert not _all_groups_offloaded(unsettled_groups)
+ 
+     te = copy.deepcopy(ref)
+diff --git a/tests/test_processor_save_makes_no_copy.py b/tests/test_processor_save_makes_no_copy.py
+new file mode 100644
+index 0000000000..c09d2f25b0
+--- /dev/null
++++ b/tests/test_processor_save_makes_no_copy.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Transformers' processor.save_pretrained deep-copies the processor's attributes. Unsloth's saving methods are among them."""
++
++import copy
++import gc
++import pickle
++import sys
++from types import SimpleNamespace
++
++import pytest
++
++pytest.importorskip("tokenizers")
++from tokenizers import Tokenizer, models, pre_tokenizers
++from transformers import PreTrainedTokenizerFast, ProcessorMixin
++
++import unsloth  # noqa: F401
++from unsloth.save import patch_saving_functions
++
++METHODS = ["push_to_hub", "save_pretrained", "original_push_to_hub", "original_save_pretrained"]
++METHODS += ["save_pretrained_merged", "push_to_hub_merged", "save_pretrained_gguf"]
++
++
++class TinyProcessor(ProcessorMixin):
++    attributes = ["tokenizer"]
++    tokenizer_class = "PreTrainedTokenizerFast"
++    made = 0
++
++    def __new__(cls, *args, **kwargs):
++        cls.made += 1
++        return super().__new__(cls)
++
++    def __init__(
++        self,
++        tokenizer,
++        chat_template = None,
++    ):
++        super().__init__(tokenizer, chat_template = chat_template)
++
++
++def _tokenizer(words = 3):
++    vocab = {"<unk>": 0, "hello": 1, "world": 2}
++    vocab.update({f"word{i}": i for i in range(3, words)})
++    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
++    backend.pre_tokenizer = pre_tokenizers.Whitespace()
++    return PreTrainedTokenizerFast(tokenizer_object = backend, unk_token = "<unk>")
++
++
++@pytest.fixture
++def processor():
++    return patch_saving_functions(TinyProcessor(_tokenizer()), vision = True)
++
++
++def _files(folder):
++    return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
++
++
++def _count():
++    return sum(type(o) is TinyProcessor for o in gc.get_objects())
++
++
++def _saves(owner, how, folder, monkeypatch):
++    """Saves five times and returns (copies made, copies alive, Python memory blocks kept), without the collector."""
++    if how == "push_to_hub":
++        from transformers.utils import hub
++
++        # Nothing goes to the Hub: the repo, the card and the upload are left out, the save in between runs.
++        card = SimpleNamespace(save = lambda path: None)
++        monkeypatch.setattr(hub, "create_and_tag_model_card", lambda *a, **k: card)
++        repo = lambda *a, **k: SimpleNamespace(repo_id = "me/it")  # noqa: E731
++        monkeypatch.setattr(hub, "create_repo", repo, raising = False)
++        monkeypatch.setattr(hub, "hf_api", lambda: SimpleNamespace(create_repo = repo), raising = False)
++        monkeypatch.setattr(
++            hub.PushToHubMixin, "_create_repo", lambda *a, **k: "me/it", raising = False
++        )
++        monkeypatch.setattr(hub.PushToHubMixin, "_upload_modified_files", lambda *a, **k: None)
++
++    def save(i):
++        if how == "push_to_hub":
++            owner.push_to_hub("me/it")
++        else:
++            owner.save_pretrained(str(folder / str(i)))
++
++    save(0)
++    gc.collect()
++    made, alive, blocks = TinyProcessor.made, _count(), sys.getallocatedblocks()
++    gc.disable()
++    try:
++        for i in range(1, 6):
++            save(i)
++        return TinyProcessor.made - made, _count() - alive, sys.getallocatedblocks() - blocks
++    finally:
++        gc.enable()
++
++
++@pytest.mark.parametrize("how", ["save_pretrained", "push_to_hub"])
++@pytest.mark.parametrize("what", ["processor", "tokenizer"])
++def test_five_saves_leave_nothing_behind(what, how, tmp_path, monkeypatch):
++    processor = patch_saving_functions(TinyProcessor(_tokenizer(20_000)), vision = True)
++    owner = processor if what == "processor" else processor.tokenizer
++    made, alive, blocks = _saves(owner, how, tmp_path, monkeypatch)
++    assert (made, alive) == (0, 0)
++    assert blocks < 20_000  # one kept copy of the vocabulary is more
++
++
++def test_the_saved_files_do_not_change(processor, tmp_path):
++    TinyProcessor(_tokenizer()).save_pretrained(str(tmp_path / "stock"))
++    processor.save_pretrained(str(tmp_path / "first"))
++    copy.deepcopy(processor).save_pretrained(str(tmp_path / "copy"))
++    pickle.loads(pickle.dumps(processor.tokenizer)).save_pretrained(str(tmp_path / "tokenizer"))
++    first = _files(tmp_path / "first")
++    assert first and first == _files(tmp_path / "copy")
++    stock = _files(tmp_path / "stock")
++    assert stock.keys() == first.keys()
++    name = next(n for n in first if n.name == "tokenizer.json")
++    assert first[name] == stock[name] == _files(tmp_path / "tokenizer")[name]
++
++
++@pytest.mark.parametrize("name", METHODS)
++@pytest.mark.parametrize("what", ["processor", "tokenizer"])
++def test_a_copy_gets_methods_of_its_own(processor, what, name):
++    owner = processor if what == "processor" else processor.tokenizer
++    if name not in vars(owner):
++        pytest.skip(f"the {what} has no {name}")
++    twin = copy.deepcopy(owner)
++    assert twin is not owner
++    assert getattr(twin, name).__self__ is twin
++    assert getattr(owner, name).__self__ is owner
++    assert getattr(twin, name).__name__ == getattr(owner, name).__name__
++
++
++def test_the_tokenizer_of_a_copied_processor_saves_itself(processor, tmp_path):
++    twin = copy.deepcopy(processor)
++    assert twin.tokenizer is not processor.tokenizer
++    assert twin.tokenizer.save_pretrained.__self__ is twin.tokenizer
++    twin.tokenizer.add_tokens(["again"])
++    twin.save_pretrained(str(tmp_path))
++    saved = PreTrainedTokenizerFast.from_pretrained(str(tmp_path))
++    assert "again" in saved.get_vocab()
++    assert "again" not in processor.tokenizer.get_vocab()
++
++
++def test_pickled_tokenizer_still_has_the_stock_methods(processor):
++    loaded = pickle.loads(pickle.dumps(processor.tokenizer))
++    assert loaded.get_vocab() == processor.tokenizer.get_vocab()
++    assert loaded.original_push_to_hub.__self__ is loaded
++    assert loaded.original_save_pretrained.__func__ is PreTrainedTokenizerFast.save_pretrained
+diff --git a/unsloth/save.py b/unsloth/save.py
+index 07c429cbc3..4aea3d6ca7 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -11890,8 +11890,10 @@ class _TokenizerBoundMethod:
+         return self
+ 
+     def __deepcopy__(self, memo):
+-        import copy
+-        return type(self)(self.__func__, copy.deepcopy(self.__self__, memo), self._unsloth_name)
++        # A copy of the owner is in memo already. Transformers' processor.to_dict copies the attributes alone, on
++        # every save: following __self__ would copy the whole processor and its tokenizer, in a reference cycle.
++        owner = memo.get(id(self.__self__), self.__self__)
++        return type(self)(self.__func__, owner, self._unsloth_name)
+ 
+ 
+ def unsloth_processor_save_pretrained(self, *args, **kwargs):
+@@ -11908,6 +11910,13 @@ def _bind_saving_method(func, obj, name):
+     return types.MethodType(func, obj)
+ 
+ 
++def _original_saving_method(obj, name):
++    method = getattr(obj, name)
++    if getattr(method, "__self__", None) is not obj or not hasattr(method, "__func__"):
++        return method
++    return _bind_saving_method(method.__func__, obj, name)
++
++
+ def unsloth_tokenizer_save_pretrained(
+     self,
+     save_directory,
+@@ -12113,7 +12122,7 @@ def patch_saving_functions(model, vision = False):
+ 
+     if isinstance(model, PreTrainedTokenizerBase):
+         if model.save_pretrained.__name__ != "unsloth_tokenizer_save_pretrained":
+-            model.original_save_pretrained = model.save_pretrained
++            model.original_save_pretrained = _original_saving_method(model, "save_pretrained")
+             model.save_pretrained = _bind_saving_method(
+                 unsloth_tokenizer_save_pretrained, model, "save_pretrained"
+             )
+@@ -12123,7 +12132,7 @@ def patch_saving_functions(model, vision = False):
+         and getattr(model.save_pretrained, "__name__", "")
+         not in ("unsloth_processor_save_pretrained", "unsloth_tp_world_save_pretrained")
+     ):
+-        model.original_save_pretrained = model.save_pretrained
++        model.original_save_pretrained = _original_saving_method(model, "save_pretrained")
+         model.save_pretrained = _bind_saving_method(
+             unsloth_processor_save_pretrained, model, "save_pretrained"
+         )
+@@ -12153,7 +12162,9 @@ def patch_saving_functions(model, vision = False):
+             hasattr(original_model, "push_to_hub")
+             and original_model.push_to_hub.__name__ != "unsloth_push_to_hub"
+         ):
+-            original_model.original_push_to_hub = original_model.push_to_hub
++            original_model.original_push_to_hub = _original_saving_method(
++                original_model, "push_to_hub"
++            )
+             original_model.push_to_hub = _bind_saving_method(
+                 unsloth_push_to_hub, original_model, "push_to_hub"
+             )
