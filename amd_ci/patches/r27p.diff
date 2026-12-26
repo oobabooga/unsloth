@@ -1,0 +1,755 @@
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image_te_read.py b/studio/backend/core/inference/diffusion_minimax_h3_image_te_read.py
+index 7c99fbadacc..ac6141de0ea 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image_te_read.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image_te_read.py
+@@ -29,6 +29,9 @@ class EncoderReadAhead:
+     """``copy(host)`` in the order the layers run: the tensor on the device, or None for the copy out of the mapping.
+     A forward that starts over (another prompt, a negative one) starts the reading over."""
+ 
++    log_name = "diffusion.minimax_h3_image"
++    page_locked = True  # False where the card shares the RAM
++
+     def __init__(self, device: Any, hosts: Sequence[tuple], cached: Any, passing: Any) -> None:
+         """``hosts``: (tensor, leaves the page cache after use). ``cached`` / ``passing``: the ``PinnedFileReader`` of either kind."""
+         import torch
+@@ -71,7 +74,10 @@ class EncoderReadAhead:
+         stride = CHUNK_BYTES + 2 * _PAGE
+         # an inference tensor could not be written by the reader threads
+         with torch.inference_mode(False):
+-            ring = diffusion_memory.registered_pinned_empty(_ring_bytes())
++            if self.page_locked:
++                ring = diffusion_memory.registered_pinned_empty(_ring_bytes())
++            else:
++                ring = torch.zeros(_ring_bytes(), dtype = torch.uint8)
+             if ring is None:
+                 raise RuntimeError("no page-locked memory")
+             at = -int(ring.data_ptr()) % _PAGE  # direct reads need whole pages
+@@ -156,7 +162,7 @@ class EncoderReadAhead:
+             self._next_tensor = tensor + 1
+         except RuntimeError as exc:
+             logger.warning(
+-                "diffusion.minimax_h3_image: encoder layers are copied out of the mapping: %s", exc
++                "%s: encoder layers are copied out of the mapping: %s", self.log_name, exc
+             )
+             self.close()
+             return None
+@@ -178,7 +184,8 @@ class EncoderReadAhead:
+                 event.synchronize()
+         if self._index and self.read_bytes:
+             logger.info(
+-                "diffusion.minimax_h3_image: %.1f GB of encoder layers read from the file ahead of the card (%s)",
++                "%s: %.1f GB of encoder layers read from the file ahead of the card (%s)",
++                self.log_name,
+                 self.read_bytes / 1e9,
+                 self._readers[1].pace,
+             )
+@@ -203,7 +210,6 @@ def encoder_read_ahead(
+ ) -> Optional[EncoderReadAhead]:
+     """For a streamed encoder of which ``layers[head:]`` leave the page cache after use; None keeps the copies out of the mapping."""
+     from . import diffusion_memory
+-    from .pinned_file_read import _Pace, pinned_file_reader
+ 
+     if not wanted(device):
+         return None
+@@ -216,8 +222,17 @@ def encoder_read_ahead(
+         for entry in streamer._host.get(id(layer), ())
+         if entry[4] is not None
+     ]
++    return read_ahead(pipe, hosts, device)
++
++
++def read_ahead(owner: Any, hosts: Sequence[tuple], device: Any) -> Optional[EncoderReadAhead]:
++    """``hosts`` as in ``EncoderReadAhead``; ``owner`` keeps the measured disk speed for the next prompts."""
++    from .pinned_file_read import _Pace, pinned_file_reader
++
++    if not wanted(device):
++        return None
+     # kept for the next prompts, so the disk is measured once per load
+-    pace = pipe.__dict__.setdefault(PACE_ATTR, _Pace((READERS, 1, 0)))
++    pace = owner.__dict__.setdefault(PACE_ATTR, _Pace((READERS, 1, 0)))
+     passing = pinned_file_reader((host for host, _leaves in hosts), pace)
+     cached = pinned_file_reader((host for host, _leaves in hosts), _Pace((READERS,)))
+     if passing is None or cached is None:
+diff --git a/studio/backend/core/inference/pinned_file_read.py b/studio/backend/core/inference/pinned_file_read.py
+index 758c12fe515..bdb04b6b93f 100644
+--- a/studio/backend/core/inference/pinned_file_read.py
++++ b/studio/backend/core/inference/pinned_file_read.py
+@@ -27,7 +27,7 @@ _GAIN = 1.1
+ _MEASURE_AGAIN = 3
+ 
+ 
+-def pin_file_read_enabled() -> bool:
++def pin_file_read_enabled(rocm: bool = False) -> bool:
+     raw = (os.environ.get(PIN_FILE_READ_ENV) or "").strip().lower()
+     if raw in ("0", "off", "false", "no") or not sys.platform.startswith("linux"):
+         return False
+@@ -35,7 +35,7 @@ def pin_file_read_enabled() -> bool:
+ 
+     from .rocm_bf16 import is_rocm_torch
+ 
+-    return not is_rocm_torch(torch)
++    return rocm or not is_rocm_torch(torch)
+ 
+ 
+ class _Pace:
+@@ -130,13 +130,17 @@ class _Pace:
+ class PinnedFileReader:
+     """``fill(dst, src)`` puts the file's bytes of mapped ``src`` into ``dst``, or returns False. The mappings are read once: build it after the weights are in place and drop it before they go."""
+ 
+-    def __init__(self, pace: Optional[_Pace] = None) -> None:
++    def __init__(
++        self,
++        pace: Optional[_Pace] = None,
++        kinds: str = "p",
++    ) -> None:
+         import ctypes
+ 
+         from .diffusion_fast_load import _mincore
+         from .rocm_shared_mapping import _dirty_ranges, _private_file_maps
+ 
+-        self._maps = _private_file_maps()
++        self._maps = _private_file_maps(kinds = kinds)
+         self._pagemap: Optional[int] = None
+         self._dirty: Optional[list] = None
+         self._local = threading.local()
+@@ -312,6 +316,11 @@ class PinnedFileReader:
+     def mapped(self, src: Any) -> bool:
+         return self._source(src) is not None
+ 
++    def cold_bytes(self, src: Any) -> Optional[int]:
++        """About how much of ``src``'s file is not in the page cache; None when ``src`` is no file view."""
++        found = self._source(src)
++        return None if found is None else self._missing(*found[:2])
++
+     def wants(self, src: Any) -> bool:
+         if not self._maps or self.pace.keeps_mapping:
+             return False
+@@ -341,14 +350,17 @@ class PinnedFileReader:
+ 
+ 
+ def pinned_file_reader(
+-    sources: Iterable[Any], pace: Optional[_Pace] = None
++    sources: Iterable[Any],
++    pace: Optional[_Pace] = None,
++    rocm: bool = False,
+ ) -> Optional[PinnedFileReader]:
+-    if not pin_file_read_enabled():
++    """``rocm``: also on ROCm, whose weights are shared mappings; a caller asks for it where it was measured."""
++    if not pin_file_read_enabled(rocm):
+         return None
+     reader = None
+     try:
+         from .diffusion_pinned_arena import _plain_leaves
+-        reader = PinnedFileReader(pace)
++        reader = PinnedFileReader(pace, "ps") if rocm else PinnedFileReader(pace)
+         if any(reader._source(leaf) for src in sources for leaf in _plain_leaves(src)):
+             return reader
+     except Exception:  # noqa: BLE001 - the copies work without it
+diff --git a/studio/backend/core/inference/rocm_shared_mapping.py b/studio/backend/core/inference/rocm_shared_mapping.py
+index 931481ad25d..b1039ebefa7 100644
+--- a/studio/backend/core/inference/rocm_shared_mapping.py
++++ b/studio/backend/core/inference/rocm_shared_mapping.py
+@@ -45,8 +45,9 @@ def shared_mapping_wanted(torch: Any = None) -> bool:
+     return is_rocm_torch(torch)
+ 
+ 
+-def _private_file_maps(maps_path: str = "/proc/self/maps") -> list:
+-    """``(start, end, file_offset, path)`` of every private mapping of a regular file, sorted by start."""
++def _private_file_maps(maps_path: str = "/proc/self/maps", kinds: str = "p") -> list:
++    """``(start, end, file_offset, path)`` of every private mapping of a regular file, sorted by start. ``kinds``
++    "ps": the shared ones (``share_mapped_weights``) too."""
+     out = []
+     try:
+         with open(maps_path, "r", encoding = "utf-8", errors = "replace", newline = "\n") as fh:
+@@ -57,7 +58,7 @@ def _private_file_maps(maps_path: str = "/proc/self/maps") -> list:
+                 perms, path = fields[1], fields[5].rstrip("\n")
+                 if (
+                     len(perms) < 4
+-                    or perms[3] != "p"
++                    or perms[3] not in kinds
+                     or not path.startswith("/")
+                     or fields[4] == "0"
+                 ):
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index fb3d4be2c51..79cce806185 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -990,7 +990,13 @@ def _in_spans(spans: list, address: int) -> bool:
+     return i >= 0 and spans[i][0] <= address < spans[i][1]
+ 
+ 
+-_FILE: dict = {"reader": None, "pace": None}
++# "0": one weight after the other, as before, for the copy in RAM and for what stays in the file.
++READ_AHEAD_ENV = "UNSLOTH_LTX25_TE_READ_AHEAD"
++# Below this the page cache serves the encode.
++_READ_AHEAD_MIN_BYTES = 256 << 20
++# Free RAM the page cache does not get, as for MiniMax-H3-Image's encoder.
++_PAGE_CACHE_MARGIN_BYTES = 2 * 10**9
++_FILE: dict = {"reader": None, "pace": None, "ahead": None, "ahead_bytes": 0}
+ 
+ 
+ def _host_tensors(model: Any) -> Any:
+@@ -1010,6 +1016,10 @@ def _file_reads(model: Any, wanted: bool) -> Any:
+     try:
+         yield
+     finally:
++        ahead, _FILE["ahead"] = _FILE["ahead"], None
++        if ahead is not None:
++            ahead.close()
++            _FILE["ahead_bytes"] = ahead.read_bytes
+         _FILE["reader"] = None
+         if reader is not None:
+             _FILE["pace"] = reader.pace
+@@ -1021,6 +1031,88 @@ def _file_copy(tensor: Any) -> Any:
+     return reader.copy(tensor) if reader is not None else None
+ 
+ 
++def _read_ahead_enabled() -> bool:
++    return (os.environ.get(READ_AHEAD_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++
++
++def _open_read_ahead(model: Any, stream: Any, device: Any) -> None:
++    """MiniMax-H3-Image's reader threads for the weights that stay in the file: one reader leaves an NVMe waiting.
++    Past the page cache where that cannot hold them. Where it can, an NVIDIA card keeps today's way, and a Ryzen AI
++    chip reads through the cache, which then serves the next prompt. ``_file_reads`` closes it."""
++    shares_ram = _shares_ram(device)
++    if not _read_ahead_enabled() or (_FILE["reader"] is None and not shares_ram):
++        return
++    looks = None
++    try:
++        from core.inference import diffusion_minimax_h3_image_te_read as te_read
++        from core.inference.diffusion_memory import _available_system_memory_mib
++        from core.inference.pinned_file_read import _Pace, pinned_file_reader
++
++        # in the order ``_Onload`` asks for them
++        parts = [model] if stream is None else stream[2]
++        hosts = [tensor.data for part in parts for tensor in _onload_host_tensors(part)]
++        reader = _FILE["reader"]
++        if reader is None:
++            pace = model.__dict__.setdefault(te_read.PACE_ATTR, _Pace((te_read.READERS, 1, 0)))
++            reader = looks = pinned_file_reader(hosts, pace, rocm = True)
++            if looks is None:
++                return
++        cold = [(host, reader.cold_bytes(host)) for host in hosts]
++        mapped = sum(host.nbytes for host, missing in cold if missing is not None)
++        available = _available_system_memory_mib()
++        if available is None or sum(n or 0 for _host, n in cold) < _READ_AHEAD_MIN_BYTES:
++            return
++        passes = mapped > (int(available) << 20) - _PAGE_CACHE_MARGIN_BYTES
++        if looks is None:
++            ahead = (
++                te_read.read_ahead(model, [(host, True) for host in hosts], device)
++                if passes
++                else None
++            )
++        else:
++            passes = passes and any(looks.reads_direct(host) for host, n in cold if n is not None)
++            if passes and looks.pace.keeps_mapping:
++                return
++            cached = pinned_file_reader(hosts, _Pace((te_read.READERS,)), rocm = True)
++            if cached is None:
++                return
++            ahead = te_read.EncoderReadAhead(
++                device, [(host, passes) for host in hosts], cached, looks
++            )
++            ahead.page_locked, looks = False, None
++        if ahead is not None:
++            ahead.log_name = "video.ltx25_te"
++        _FILE["ahead"] = ahead
++    except Exception as exc:  # noqa: BLE001 - the mapping still works
++        print(f"video.ltx25_te: no read-ahead ({exc})", file = sys.stderr, flush = True)
++    finally:
++        if looks is not None:
++            looks.close()
++
++
++@contextlib.contextmanager
++def _host_copies(tensors: list) -> Any:
++    """id -> a call for that tensor's copy in RAM. As many threads as the server's page-locking uses: one alone read an
++    RTX 5060 PC's NVMe at 1.5 of its 4.2 GB/s, 7 s of every load's first prompt."""
++    from concurrent.futures import ThreadPoolExecutor
++
++    def copy(data: Any) -> Any:
++        fresh = _file_copy(data)
++        return data.clone() if fresh is None else fresh
++
++    if not _read_ahead_enabled():
++        yield {id(t): (lambda t = t: copy(t.data)) for t in tensors}
++        return
++    from core.inference.diffusion_memory import _FAST_PIN_THREADS
++
++    pool = ThreadPoolExecutor(_FAST_PIN_THREADS, thread_name_prefix = "ltx25-te-host-copy")
++    try:
++        yield {id(t): pool.submit(copy, t.data).result for t in tensors}
++    finally:
++        # a Stop waits for the copies under way, not for the rest
++        pool.shutdown(wait = True, cancel_futures = True)
++
++
+ def _bounced_to_device(tensor: Any, device: Any, bounce: Any) -> Any:
+     import torch
+ 
+@@ -1276,7 +1368,6 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+     pending = [t for t in _owned_tensors(model) if t.data_ptr() not in owned]
+     if not pending:
+         return True
+-    pending_ids = {id(t) for t in pending}
+     budget: Optional[int] = None
+     if not _host_fits(pending, copies = 1, floor_only = True, widened_bytes = widened):
+         room = _host_room_bytes(
+@@ -1287,8 +1378,13 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+         budget = int(room)
+     try:
+         done: dict = {}
+-        spent = 0
+-        with torch.no_grad():
++        spent, chosen = 0, []
++        for tensor in pending:
++            size = int(tensor.numel()) * int(tensor.element_size())
++            if budget is None or spent + size <= budget:
++                spent += size
++                chosen.append(tensor)
++        with torch.no_grad(), _host_copies(chosen) as copies:
+             for module in model.modules():
+                 if is_host_embedding(module):
+                     continue
+@@ -1300,23 +1396,17 @@ def _own_host_copy(model: Any, server_anon_mib: Optional[int] = None) -> bool:
+                             if not isinstance(tensor, torch.nn.Parameter):
+                                 table[key] = done[id(tensor)]
+                             continue
+-                        if id(tensor) not in pending_ids or tensor.data_ptr() in owned:
+-                            continue
+-                        size = int(tensor.numel()) * int(tensor.element_size())
+-                        if budget is not None and spent + size > budget:
++                        if id(tensor) not in copies:
+                             continue
+                         _check_stop()
+-                        spent += size
++                        size = int(tensor.numel()) * int(tensor.element_size())
++                        fresh = copies.pop(id(tensor))()
++                        owned[fresh.data_ptr()] = size
+                         if isinstance(tensor, torch.nn.Parameter):
+                             done[id(tensor)] = tensor
+-                            fresh = _file_copy(tensor.data)
+-                            tensor.data = tensor.data.clone() if fresh is None else fresh
+-                            owned[tensor.data_ptr()] = size
++                            tensor.data = fresh
+                             continue
+-                        fresh = _file_copy(tensor)
+-                        done[id(tensor)] = tensor.clone() if fresh is None else fresh
+-                        owned[done[id(tensor)].data_ptr()] = size
+-                        table[key] = done[id(tensor)]
++                        table[key] = done[id(tensor)] = fresh
+         return budget is None or all(t.data_ptr() in owned for t in _owned_tensors(model))
+     except Exception as exc:  # noqa: BLE001
+         print(f"video.ltx25_te: host copy left mapped ({exc})", file = sys.stderr, flush = True)
+@@ -1456,6 +1546,10 @@ class _Onload:
+         hit = self.ready.get(key)
+         if hit is not None and hit[0] == tensor.data_ptr():
+             return hit[1]
++        if _FILE["ahead"] is not None:
++            moved = _FILE["ahead"].copy(tensor)
++            if moved is not None:
++                return moved
+         reader = _FILE["reader"]
+         # Bounded buffer: a whole second copy of an embedding does not fit a short host.
+         if self._mapped_source(tensor) or (reader is not None and reader.wants(tensor)):
+@@ -1851,7 +1945,7 @@ def _encode_on(
+ ) -> tuple[Any, Any, str]:
+     """``rows``: each prompt is its own batch-1 forward under one onload; embeds and masks come back as lists."""
+     resident = bool(config.get("resident"))
+-    _BOUNCED["bytes"] = 0
++    _BOUNCED["bytes"] = _FILE["ahead_bytes"] = 0
+     device, stream = _encode_plan(config, model, server_reserved_mib)
+     tokenizer.padding_side = "left"
+     if tokenizer.pad_token is None:
+@@ -2195,6 +2289,8 @@ def _run_encode_on(
+     # Unified memory too: Module.to("cpu") would replace the file view with a private copy.
+     repoints = _discrete_card(device) or _staged_from_file(config) or _shares_ram(device)
+     whole = _Onload(device) if onloaded and repoints and _onloads_whole(model) else None
++    if whole is not None or stream is not None:
++        _open_read_ahead(model, stream, device)
+     try:
+         if whole is None and onloaded:
+             # Inside the try: a Module.to failing part way must still move every weight home for the CPU retry.
+@@ -2621,6 +2717,7 @@ def run_text_encoder_worker(*, cmd_queue: Any, resp_queue: Any, config: dict) ->
+                     "owned_host_mib": int(config.get("_owned_host_bytes") or 0) >> 20,
+                     "embed_host_mib": int(config.get("_embed_host_bytes") or 0) >> 20,
+                     "bounced_mib": int(_BOUNCED["bytes"]) >> 20,
++                    "read_ahead_mib": int(_FILE["ahead_bytes"]) >> 20,
+                     **{f"plan_{k}": v for k, v in (config.get("_plan") or {}).items()},
+                     **_memory_stats(config.get("device") or ""),
+                 },
+diff --git a/studio/backend/tests/test_video_ltx25_te_read_ahead.py b/studio/backend/tests/test_video_ltx25_te_read_ahead.py
+new file mode 100644
+index 00000000000..cb68a7046e9
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx25_te_read_ahead.py
+@@ -0,0 +1,367 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""LTX-2.5's encoder process reads its weights with several threads: the copy in RAM of a load's first prompt, and what
++a PC with little RAM leaves in the file for every new prompt. CPU only: the card is "cpu:0"."""
++
++import sys
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("safetensors")
++
++from core.inference import diffusion_memory as dm  # noqa: E402
++from core.inference import diffusion_minimax_h3_image_te_read as te_read  # noqa: E402
++from core.inference import pinned_file_read as pfr  # noqa: E402
++from core.inference import rocm_bf16  # noqa: E402
++from core.inference import video_ltx25_te_worker as worker  # noqa: E402
++
++linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "Linux only")
++WIDTH, LAYERS, GIB = 512, 6, 1024
++SWITCH = "UNSLOTH_LTX25_TE_READ_AHEAD"
++
++
++class _Tokenizer:
++    padding_side, pad_token = "right", "<pad>"
++
++    def __call__(self, prompts, **kwargs):
++        ids = [
++            [(len(p) + i) % 32 for i in range(kwargs["max_length"])]
++            for p in ([prompts] if isinstance(prompts, str) else prompts)
++        ]
++        return SimpleNamespace(
++            input_ids = torch.tensor(ids),
++            attention_mask = torch.ones(len(ids), len(ids[0]), dtype = torch.long),
++        )
++
++
++class _Model(torch.nn.Module):
++    def __init__(self, weights):
++        super().__init__()
++        language = torch.nn.Module()
++        language.embed_tokens = torch.nn.Embedding(32, WIDTH)
++        language.layers = torch.nn.ModuleList(
++            torch.nn.Linear(WIDTH, WIDTH, bias = False) for _ in range(LAYERS)
++        )
++        for i, layer in enumerate(language.layers):
++            layer.weight = torch.nn.Parameter(weights(f"w{i}"), requires_grad = False)
++        language.norm = torch.nn.LayerNorm(WIDTH)
++        self.model = torch.nn.Module()
++        self.model.language_model = language
++        self.dtype = torch.float32
++
++    def forward(
++        self,
++        input_ids,
++        attention_mask,
++        output_hidden_states,
++        use_cache = None,
++    ):
++        language = self.model.language_model
++        states = [language.embed_tokens(input_ids)]
++        for layer in language.layers:
++            states.append(torch.tanh(layer(states[-1])))
++        states[-1] = language.norm(states[-1])
++        return SimpleNamespace(hidden_states = tuple(states))
++
++
++@pytest.fixture
++def pc(monkeypatch, tmp_path):
++    """An encoder mapped from its file; ``reads`` lists how each part of it was read."""
++    from safetensors import safe_open
++    from safetensors.torch import save_file
++
++    torch.manual_seed(0)
++    path = tmp_path / "te.safetensors"
++    save_file({f"w{i}": torch.randn(WIDTH, WIDTH) / 23 for i in range(LAYERS)}, str(path))
++    state = SimpleNamespace(
++        reads = [], available = 64 * GIB, model = _Model(safe_open(str(path), framework = "pt").get_tensor)
++    )
++    torch.manual_seed(0)
++
++    for name in ("fill", "fill_direct"):
++        real = getattr(pfr.PinnedFileReader, name)
++
++        def call(
++            self,
++            room,
++            src,
++            _real = real,
++            _name = name,
++        ):
++            done = _real(self, room, src)
++            if done is not None and done is not False:
++                state.reads.append((_name, threading.current_thread().name.rpartition("-")[0]))
++            return done
++
++        monkeypatch.setattr(pfr.PinnedFileReader, name, call)
++    # just written, so cached: count it as cold
++    monkeypatch.setattr(pfr.PinnedFileReader, "_missing", lambda _s, _at, size: size)
++    monkeypatch.setattr(pfr.PinnedFileReader, "reads_direct", lambda *_a: True)
++    monkeypatch.setattr(te_read, "wanted", lambda _device: True)
++    monkeypatch.setattr(te_read, "CHUNK_BYTES", 256 << 10)
++    monkeypatch.setattr(te_read, "CHUNKS", 5)
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: False)
++    monkeypatch.setattr(
++        dm, "registered_pinned_empty", lambda size, fill = None: torch.empty(size, dtype = torch.uint8)
++    )
++    monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: state.available)
++    monkeypatch.setattr(dm, "_host_ram_capacity_mib", lambda: 64 * GIB)
++    monkeypatch.setattr(dm, "_windows_commit_headroom_mib", lambda: state.available)
++    monkeypatch.setattr(worker, "_SERVER_ANON_MIB", [None])
++    monkeypatch.setattr(worker, "_READ_AHEAD_MIN_BYTES", 1 << 20, raising = False)
++    monkeypatch.setitem(worker._FILE, "pace", None)
++    monkeypatch.setattr(worker, "_discrete_card", lambda _device: True)
++    monkeypatch.setattr(worker, "_empty_accelerator_cache", lambda _device: None)
++    monkeypatch.delenv(SWITCH, raising = False)
++
++    def encode(
++        prompt = "a fox",
++        streamed = True,
++        keep_in_file = True,
++    ):
++        def plan(
++            config,
++            model,
++            _reserved = None,
++        ):
++            config["_plan"] = {"stream_fit": True} if keep_in_file else {}
++            return "cpu:0", worker._stream_parts(model) if streamed else None
++
++        monkeypatch.setattr(worker, "_encode_plan", plan)
++        # the fit tier copies nothing; the whole onload copies what fits, here nothing or everything
++        config = state.config = {"device": "cuda:0", "resident": False}
++        if keep_in_file and not streamed:
++            config["_shared_host"] = True
++        state.reads.clear()
++        rows, _mask, _device = worker._encode_on(_Tokenizer(), state.model, config, [prompt], 6)
++        return rows
++
++    def want(prompt = "a fox"):
++        with torch.inference_mode():
++            return worker._encode(
++                _Tokenizer(), state.model, {"device": "cpu", "resident": True}, [prompt], 6
++            )[0]
++
++    state.encode, state.want = encode, want
++    return state
++
++
++def _threads(state):
++    return {thread for _name, thread in state.reads}
++
++
++@linux_only
++@pytest.mark.parametrize("streamed", [True, False])
++def test_a_new_prompt_reads_the_file_ahead_of_the_card(pc, streamed):
++    want = {prompt: pc.want(prompt) for prompt in ("a fox", "two owls")}
++    pc.available = 1 * GIB
++    before = {
++        i: layer.weight.data_ptr() for i, layer in enumerate(pc.model.model.language_model.layers)
++    }
++    for prompt in ("a fox", "two owls", "a fox"):
++        assert torch.equal(pc.encode(prompt, streamed), want[prompt])
++        # every part once, by the reader threads, past the page cache that cannot hold them
++        assert [name for name, _thread in pc.reads] == ["fill_direct"] * 4 * LAYERS
++        assert _threads(pc) == {"h3-encoder-read"}
++        assert (
++            worker._FILE["ahead"] is None
++            and worker._FILE["ahead_bytes"] == LAYERS * WIDTH * WIDTH * 4
++        )
++        assert not any(t.name.startswith("h3-encoder-read") for t in threading.enumerate())
++    after = {
++        i: layer.weight.data_ptr() for i, layer in enumerate(pc.model.model.language_model.layers)
++    }
++    assert after == before
++
++
++@linux_only
++def test_a_pc_with_room_keeps_the_file_in_the_page_cache(pc):
++    want = pc.want()
++    assert torch.equal(pc.encode(), want)
++    # reads that leave the file in the cache for the next prompt, as before
++    assert {name for name, _thread in pc.reads} == {"fill"}
++    assert "h3-encoder-read" not in _threads(pc)
++    assert not worker._FILE["ahead_bytes"]
++
++
++@linux_only
++def test_a_cached_file_is_not_read(pc, monkeypatch):
++    want = pc.want()
++    monkeypatch.setattr(pfr.PinnedFileReader, "_missing", lambda *_a: 0)
++    assert torch.equal(pc.encode(), want)
++    assert not pc.reads and not worker._FILE["ahead_bytes"]
++
++
++@linux_only
++def test_the_switch_reads_one_weight_after_the_other(pc, monkeypatch):
++    monkeypatch.setenv(SWITCH, "0")
++    want = pc.want()
++    assert torch.equal(pc.encode(), want)
++    assert "h3-encoder-read" not in _threads(pc)
++    assert torch.equal(pc.encode(keep_in_file = False), want)
++    assert _threads(pc) == {""}  # MainThread
++
++
++@linux_only
++def test_a_stop_ends_the_reading(pc, monkeypatch):
++    pc.available = 1 * GIB
++    stop = SimpleNamespace(value = 0)
++    monkeypatch.setitem(worker._STOP, "upto", stop)
++    monkeypatch.setitem(worker._STOP, "id", 1)
++    layer = pc.model.model.language_model.layers[2]
++    handle = layer.register_forward_hook(lambda *_a: setattr(stop, "value", 1))
++    with pytest.raises(worker._Stopped):
++        pc.encode()
++    handle.remove()
++    assert worker._FILE["ahead"] is None and worker._FILE["reader"] is None
++    assert not any(t.name.startswith("h3-encoder-read") for t in threading.enumerate())
++    stop.value = 0
++    assert torch.equal(pc.encode(), pc.want())
++
++
++def test_the_first_prompt_copies_several_weights_at_once(pc, monkeypatch):
++    """Two copies have to be under way together, else the barrier breaks."""
++    together = threading.Barrier(2)
++    real = worker._file_copy
++
++    def copy(tensor):
++        if tensor.numel() == WIDTH * WIDTH:
++            together.wait(timeout = 10)
++        return real(tensor)
++
++    monkeypatch.setattr(worker, "_file_copy", copy)
++    want = pc.want()
++    assert torch.equal(pc.encode(keep_in_file = False), want)
++    assert pc.config["_owned_host"] and pc.config["_owned_host_bytes"] >= LAYERS * WIDTH * WIDTH * 4
++    assert not any(t.name.startswith("ltx25-te-host-copy") for t in threading.enumerate())
++    monkeypatch.setattr(worker, "_file_copy", lambda _t: pytest.fail("copied again"))
++    assert torch.equal(pc.encode(keep_in_file = False), want)
++
++
++def test_a_stop_during_the_copy_leaves_the_rest_in_the_file(pc, monkeypatch):
++    stop = SimpleNamespace(value = 0)
++    monkeypatch.setitem(worker._STOP, "upto", stop)
++    monkeypatch.setitem(worker._STOP, "id", 1)
++    layers = pc.model.model.language_model.layers
++    mapped = [layer.weight.data_ptr() for layer in layers]
++    real, seen = worker._check_stop, []
++
++    def check(*args):
++        seen.append(1)
++        stop.value = int(len(seen) > 3)
++        real(*args)
++
++    monkeypatch.setattr(worker, "_check_stop", check)
++    with pytest.raises(worker._Stopped):
++        pc.encode(keep_in_file = False)
++    monkeypatch.setattr(worker, "_check_stop", real)
++    stop.value = 0
++    assert any(layer.weight.data_ptr() == at for layer, at in zip(layers, mapped))
++    assert not any(t.name.startswith("ltx25-te-host-copy") for t in threading.enumerate())
++    assert torch.equal(pc.encode(keep_in_file = False), pc.want())
++
++
++@linux_only
++def test_a_short_pc_copies_the_same_weights_as_before_and_reads_the_rest_ahead(pc, monkeypatch):
++    want = pc.want()
++    monkeypatch.setattr(worker, "_OWN_PARTIAL_MIN_BYTES", 1 << 20)
++    monkeypatch.setattr(worker, "_PAGE_CACHE_MARGIN_BYTES", 1 << 50, raising = False)
++    pc.available = (dm._PIN_RESERVE_MIN_BYTES >> 20) + 3
++    layers = pc.model.model.language_model.layers
++    file_views = [layer.weight.data for layer in layers]
++    copied = {}
++    for switch in ("0", "1"):
++        monkeypatch.setenv(SWITCH, switch)
++        for layer, view in zip(layers, file_views):
++            layer.weight.data = view
++        pc.model.__dict__.pop(worker._OWNED_ATTR, None)
++        assert torch.equal(pc.encode(keep_in_file = False), want)
++        copied[switch] = [
++            layer.weight.data_ptr() != view.data_ptr() for layer, view in zip(layers, file_views)
++        ]
++    assert copied["1"] == copied["0"]
++    assert 0 < sum(copied["1"]) < LAYERS
++    assert worker._FILE["ahead_bytes"] == copied["1"].count(False) * WIDTH * WIDTH * 4
++
++
++@linux_only
++def test_a_file_without_direct_reads_keeps_the_page_cache(pc, monkeypatch):
++    """A network disk or an encrypted folder."""
++    want = pc.want()
++    pc.available = 1 * GIB
++    monkeypatch.setattr(pfr.PinnedFileReader, "reads_direct", lambda *_a: False)
++    assert torch.equal(pc.encode(), want)
++    assert {name for name, _thread in pc.reads} == {"fill"}
++    assert worker._FILE["ahead"] is None and not worker._FILE["ahead_bytes"]
++
++
++@linux_only
++def test_an_error_in_a_reader_thread_leaves_the_rest_to_the_mapping(pc, monkeypatch):
++    want = pc.want()
++    pc.available = 1 * GIB
++    real, calls = pfr.PinnedFileReader.fill_direct, []
++
++    def fill_direct(self, room, src):
++        calls.append(1)
++        if len(calls) > 9:
++            raise MemoryError("reader thread")
++        return real(self, room, src)
++
++    monkeypatch.setattr(pfr.PinnedFileReader, "fill_direct", fill_direct)
++    assert torch.equal(pc.encode(), want)
++    assert len(calls) > 9 and worker._FILE["ahead"] is None
++    assert not any(t.name.startswith("h3-encoder-read") for t in threading.enumerate())
++    monkeypatch.setattr(pfr.PinnedFileReader, "fill_direct", real)
++    assert torch.equal(pc.encode("two owls"), pc.want("two owls"))
++
++
++def test_an_error_during_the_copy_leaves_the_rest_in_the_file(pc, monkeypatch):
++    real, calls = worker._file_copy, []
++
++    def copy(tensor):
++        if tensor.numel() == WIDTH * WIDTH:
++            calls.append(1)
++            if len(calls) == 3:
++                raise MemoryError("no room")
++        return real(tensor)
++
++    monkeypatch.setattr(worker, "_file_copy", copy)
++    want = pc.want()
++    assert torch.equal(pc.encode(keep_in_file = False), want)
++    assert not pc.config["_owned_host"]
++    assert not any(t.name.startswith("ltx25-te-host-copy") for t in threading.enumerate())
++
++
++@linux_only
++@pytest.mark.parametrize("room", [False, True])
++def test_a_ryzen_ai_chip_reads_its_shared_mappings_ahead(pc, monkeypatch, room):
++    """Linux on a chip that shares the RAM: no page-locked memory, and the page cache stays filled where it has the room."""
++    from core.inference import rocm_shared_mapping as rsm
++
++    want = {prompt: pc.want(prompt) for prompt in ("a fox", "two owls")}
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.setattr(worker, "_discrete_card", lambda _device: False)
++    monkeypatch.setattr(worker, "_shares_ram", lambda device: str(device) != "cpu")
++    monkeypatch.setattr(te_read, "wanted", lambda _device: False)
++    monkeypatch.setattr(dm, "registered_pinned_empty", lambda *_a: pytest.fail("page-locked"))
++    moved, _bytes = rsm.share_mapped_weights([pc.model])
++    assert moved == LAYERS
++    pc.available = 64 * GIB if room else 1 * GIB
++    way = "fill" if room else "fill_direct"
++    for prompt in ("a fox", "two owls"):
++        assert torch.equal(pc.encode(prompt), want[prompt])
++        assert [name for name, _thread in pc.reads] == [way] * 4 * LAYERS
++        assert _threads(pc) == {"h3-encoder-read"}
++        assert worker._FILE["ahead_bytes"] == LAYERS * WIDTH * WIDTH * 4
++    monkeypatch.setenv(SWITCH, "0")
++    assert torch.equal(pc.encode(), want["a fox"])
++    assert not pc.reads and not worker._FILE["ahead_bytes"]
++    monkeypatch.delenv(SWITCH)
++    # a Radeon card with its own memory was not measured
++    monkeypatch.setattr(worker, "_shares_ram", lambda _device: False)
++    assert torch.equal(pc.encode(), want["a fox"])
++    assert not pc.reads
