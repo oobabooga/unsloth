@@ -1,0 +1,419 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 1630d093be2..0293c2df9b6 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -3701,15 +3701,26 @@ def replans_on_apu_pool(fn: Callable[..., Any], as_pool: Any = True) -> Callable
+     return _wrapper
+ 
+ 
+-def replans_on_linux_apu_pool(fn: Callable[..., Any]) -> Callable[..., Any]:
+-    """Linux only: video loads are unmeasured elsewhere, so the refusal stands."""
+-    replanned = replans_on_apu_pool(fn, "video")
++# "0" keeps the refusal of such a video load on Windows only.
++APU_POOL_WINDOWS_VIDEO_ENV = "UNSLOTH_VIDEO_APU_POOL_WINDOWS"
+ 
+-    @functools.wraps(fn)
+-    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+-        return (replanned if sys.platform.startswith("linux") else fn)(*args, **kwargs)
+ 
+-    return _wrapper
++def replans_video_on_apu_pool(unmeasured: Callable[..., bool]) -> Callable[..., Any]:
++    """``unmeasured`` gets the arguments of the load: on Windows such a model keeps its refusal."""
++
++    def _decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
++        replanned = replans_on_apu_pool(fn, "video")
++
++        @functools.wraps(fn)
++        def _wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
++            refuses = sys.platform == "win32" and (
++                _env_off(APU_POOL_WINDOWS_VIDEO_ENV) or unmeasured(*args, **kwargs)
++            )
++            return (fn if refuses else replanned)(self, *args, **kwargs)
++
++        return _wrapper
++
++    return _decorate
+ 
+ 
+ _POOL_STREAMS_DENOISER = "apu_pool_streams_denoiser"
+@@ -3748,6 +3759,15 @@ def _windows_ram_for_download_mib() -> Optional[int]:
+     return int(available) + _process_rss_mib() - _WINDOWS_BEFORE_DOWNLOAD_MARGIN_MIB
+ 
+ 
++def _linux_ram_for_download_mib(plan: Any) -> Optional[int]:
++    """RAM free once the models this load replaces are gone; all of it when the caller did not size them."""
++    total, free = _host_ram_capacity_mib(), _available_system_memory_mib()
++    replaced = plan.estimates.get("replaced_ram_mib")
++    if total is None or free is None or replaced is None:
++        return total
++    return min(total, int(free) + int(replaced))
++
++
+ def _process_rss_mib() -> int:
+     import psutil
+     return psutil.Process().memory_info().rss // (1024 * 1024)
+@@ -3785,11 +3805,13 @@ def apu_pool_offload_fits(
+         elif on_windows:
+             ram = _windows_ram_for_download_mib()
+         else:
+-            ram = _host_ram_capacity_mib()
++            ram = _linux_ram_for_download_mib(plan)
++        # Whole pool against whole RAM: before a download neither side is the current reading.
++        room = _host_ram_capacity_mib() if before_download and ram_mib is None else ram
+         if ram is None or not (
+             _rocm_linux_apu_os_room_outside_pool(
+                 replace(memory, free_mib = memory.total_mib) if memory.free_mib is None else memory,
+-                ram,
++                room,
+             )
+             or on_windows
+         ):
+diff --git a/studio/backend/core/inference/rocm_card_room.py b/studio/backend/core/inference/rocm_card_room.py
+index c2e28386943..d84e262a794 100644
+--- a/studio/backend/core/inference/rocm_card_room.py
++++ b/studio/backend/core/inference/rocm_card_room.py
+@@ -250,10 +250,13 @@ def _state_card(state: Any) -> Optional[int]:
+     return None if device is None else _card(device)
+ 
+ 
++_PARTS = ("transformer", "transformer_2", "connectors", "text_encoder", "text_encoder_2", "vae")
++
++
+ def _offloaded_parts_mib(state: Any) -> tuple[int, int]:
+     pipe = getattr(state, "pipe", None)
+     held = largest = 0
+-    for name in ("transformer", "text_encoder", "text_encoder_2", "vae"):
++    for name in _PARTS:
+         module = getattr(pipe, name, None)
+         if callable(getattr(module, "parameters", None)):
+             sizes = [(p.numel() * p.element_size(), p.device.type) for p in module.parameters()]
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index f00cdb4cc3e..43b2830723e 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -206,7 +206,7 @@ from .diffusion_memory import (
+     apu_pool_replans,
+     apu_pool_takes,
+     mac_memory_at_best,
+-    replans_on_linux_apu_pool,
++    replans_video_on_apu_pool,
+     shared_pool_memory,
+     unified_capacity_memory,
+     scoped_allow_oversized_load,
+@@ -2830,6 +2830,35 @@ def assert_first_frame_pipeline_available(fam: VideoFamily) -> None:
+         )
+ 
+ 
++# Converted to INT8 during the load; the memory that takes on Windows was never measured.
++_CONVERTED_FAMILIES = frozenset({"ltx-2", "wan2.1-t2v-14b", "wan2.2-t2v-a14b"})
++# UD-Q4_K_XL, 1280x704, 121 frames on a 64 GB PC: the first clip left 0.8 GB of RAM free.
++_TOO_LARGE_FOR_64_GB = "ltx-2.5"
++
++
++def _keeps_the_windows_refusal(
++    repo_id: str,
++    *_args: Any,
++    gguf_filename: Optional[str] = None,
++    family_override: Optional[str] = None,
++    display_repo_id: Optional[str] = None,
++    model_kind: Optional[str] = None,
++    **_kwargs: Any,
++) -> bool:
++    try:
++        fam = _detect_load_family(
++            repo_id, gguf_filename, family_override, display_repo_id, model_kind
++        )
++    except Exception:  # noqa: BLE001 -- the load itself names what is wrong
++        return False
++    if fam is None:
++        return False
++    if fam.name == _TOO_LARGE_FOR_64_GB:
++        return True
++    is_gguf = resolve_video_model_kind(gguf_filename, model_kind) == "gguf"
++    return not is_gguf and fam.name in _CONVERTED_FAMILIES
++
++
+ def _detect_load_family(
+     repo_id: str,
+     gguf_filename: Optional[str],
+@@ -4798,6 +4827,12 @@ def _request_available_bytes(device_obj: Any, module: Any) -> int:
+     own = rocm_windows_apu_own_memory(device_obj)
+     if own is not None:
+         free_bytes, total_bytes = min(free_bytes, own[0]), own[1]
++    from .diffusion_memory import windows_apu_share_mib
++
++    share = windows_apu_share_mib(getattr(device_obj, "index", None))
++    if share is not None:
++        # A Radeon that shares the RAM: the Windows driver counts every allocation twice, Windows itself once.
++        free_bytes = max(int(free_bytes), share[0] << 20)
+     reserved_bytes = module.memory_reserved(device_obj) if hasattr(module, "memory_reserved") else 0
+     return int(free_bytes) + int(reserved_bytes) - _user_reserve_bytes(device_obj, total_bytes)
+ 
+@@ -9619,7 +9654,7 @@ class VideoBackend:
+     # Outermost scope, so the resolved record reports the NVFP4 ask it replaced.
+     @with_route_scope
+     @scoped_allow_oversized_load
+-    @replans_on_linux_apu_pool
++    @replans_video_on_apu_pool(_keeps_the_windows_refusal)
+     @with_load_selection
+     @scoped_local_files_only
+     @vram_budget_scope("video", load = True)
+@@ -10409,7 +10444,7 @@ class VideoBackend:
+                 if self._load_token == token:
+                     self._loading = None
+         except ApuPoolReplan as exc:
+-            # Not a failure: replans_on_linux_apu_pool runs this load once more.
++            # Not a failure: replans_video_on_apu_pool runs this load once more.
+             self._rollback_precommit_globals(token)
+             _discard_resident_quant_write(self, token)
+             self._close_pending_ltx25_encoder(token)
+@@ -12665,7 +12700,7 @@ class VideoBackend:
+             logger.debug("video.plan_prequant_failed: %s", exc)
+         return planned
+ 
+-    @replans_on_linux_apu_pool
++    @replans_video_on_apu_pool(_keeps_the_windows_refusal)
+     @vram_budget_scope("video", load = True)
+     def download_plan(
+         self,
+@@ -13264,6 +13299,9 @@ class VideoBackend:
+                 plan = dataclasses.replace(
+                     plan, device_memory = dataclasses.replace(capacity, free_mib = None)
+                 )
++                if getattr(target, "device", None) != "mps":
++                    replaced = outgoing_mib + self._outgoing_host_mib(before_eviction)
++                    plan.estimates["replaced_ram_mib"] = replaced
+         except Exception as exc:  # noqa: BLE001 -- failed sizing must not refuse a load
+             logger.debug("video.memory: size check before the download skipped: %r", exc)
+             return None
+@@ -13901,7 +13939,7 @@ class VideoBackend:
+ 
+     @_invalidates_gpu_memory("video load")
+     @scoped_allow_oversized_load
+-    @replans_on_linux_apu_pool
++    @replans_video_on_apu_pool(_keeps_the_windows_refusal)
+     @rocm_probe_load_scoped
+     @scoped_local_files_only
+     @vram_budget_scope("video", load = True)
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_windows.py b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+index c4d859b0bab..92518d5eccc 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_windows.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+@@ -283,6 +283,22 @@ def test_the_ram_of_weights_not_read_yet_is_not_free(
+     assert bool(given_back) is (free_gib == 3)
+ 
+ 
++@pytest.mark.parametrize("part", ["transformer_2", "connectors"])
++def test_every_part_of_a_video_model_that_is_not_read_yet_is_counted(monkeypatch, part):
++    import torch
++
++    from core.inference import rocm_card_room
++
++    _windows_pc(monkeypatch, ram_free_gib = 14, server_mib = 1024)
++    weight = types.SimpleNamespace(
++        numel = lambda: 2 << 30, element_size = lambda: 2, device = torch.device("cpu")
++    )
++    pipe = types.SimpleNamespace(**{part: types.SimpleNamespace(parameters = lambda: [weight])})
++    state = types.SimpleNamespace(offload_policy = "group", device = "cuda", pipe = pipe)
++    # 14 free - 4 of weights still to be read - 4 for the system
++    assert rocm_card_room._windows_room_mib(state, 0, 14 * GIB) == 6 * GIB
++
++
+ def _reader(
+     monkeypatch,
+     *,
+diff --git a/studio/backend/tests/test_video_apu_pool_offload.py b/studio/backend/tests/test_video_apu_pool_offload.py
+index e411e1b1c4e..abe56391222 100644
+--- a/studio/backend/tests/test_video_apu_pool_offload.py
++++ b/studio/backend/tests/test_video_apu_pool_offload.py
+@@ -12,7 +12,7 @@ import core.inference.video as V
+ from core.inference.diffusion_device import DiffusionDeviceTarget
+ from core.inference.diffusion_memory import DeviceMemory, UnifiedMemoryShortfallError
+ from .test_diffusion_apu_pool_offload import OVERRIDE, SWITCH, _pc
+-from .test_diffusion_apu_pool_windows import _windows_pc
++from .test_diffusion_apu_pool_windows import SHARE, STILL_REFUSED, _windows_pc
+ from .test_video_backend import fake_runtime  # noqa: F401 - fixture
+ 
+ GIB = 1024
+@@ -48,6 +48,7 @@ def _load(
+     tmp_path,
+     *,
+     denoiser_gib = 2.0,
++    backend = None,
+ ):
+     _target(monkeypatch)
+     ckpt = tmp_path / "wan2.2-ti2v-5b-Q8_0.gguf"
+@@ -61,7 +62,7 @@ def _load(
+         return plan.offload_policy, bool(plan.vae_tiling)
+ 
+     monkeypatch.setattr(V, "apply_memory_plan", apply)
+-    backend = V.VideoBackend()
++    backend = backend or V.VideoBackend()
+     status = backend.load_pipeline(
+         str(tmp_path),
+         gguf_filename = ckpt.name,
+@@ -110,13 +111,153 @@ def test_the_refusal_stands(fake_runtime, monkeypatch, tmp_path, pc):
+     assert type(caught.value) is UnifiedMemoryShortfallError
+ 
+ 
+-def test_windows_keeps_the_refusal_where_images_load(fake_runtime, monkeypatch, tmp_path):
+-    """Windows was measured for images only."""
++def test_windows_loads_from_the_other_half_as_images_do(fake_runtime, monkeypatch, tmp_path):
++    _windows_pc(monkeypatch, ram_free_gib = 29, commit_gib = 40)
++    status, plans = _load(monkeypatch, tmp_path)
++    assert status["loaded"] is True and status["offload_policy"] != "none"
++    card = plans[-1].device_memory
++    # the part of the shared memory that Windows really lets the GPU use, not the driver's larger number
++    assert (card.memory_kind, card.free_mib, card.total_mib) == (
++        "discrete_vram",
++        SHARE - 180,
++        SHARE,
++    )
++    assert dm._APU_POOL_CARD.get() is None
++
++
++@pytest.mark.parametrize("why", STILL_REFUSED)
++def test_windows_keeps_the_refusal(fake_runtime, monkeypatch, tmp_path, why):
++    _windows_pc(monkeypatch, **{"ram_free_gib": 29, "commit_gib": 40, **STILL_REFUSED[why]})
++    with pytest.raises(UnifiedMemoryShortfallError, match = "unified memory"):
++        _load(monkeypatch, tmp_path)
++
++
++def test_the_windows_switch_restores_the_refusal(fake_runtime, monkeypatch, tmp_path):
++    monkeypatch.setenv(dm.APU_POOL_WINDOWS_VIDEO_ENV, "0")
+     _windows_pc(monkeypatch, ram_free_gib = 29, commit_gib = 40)
+     with pytest.raises(UnifiedMemoryShortfallError, match = "unified memory"):
+         _load(monkeypatch, tmp_path)
+ 
+ 
++def test_a_video_load_that_windows_lets_through_is_unchanged(fake_runtime, monkeypatch, tmp_path):
++    _windows_pc(monkeypatch, total = 36915, share = (30500, 31576), ram_free_gib = 58)
++    status, plans = _load(monkeypatch, tmp_path)
++    assert status["offload_policy"] == "none" and len(plans) == 1
++    assert plans[0].device_memory.memory_kind == "unified_memory"
++
++
++def test_a_64_gb_windows_pc_hears_before_the_download_what_loads(monkeypatch, sizes):
++    def ask(ram_free_gib):
++        _windows_pc(
++            monkeypatch,
++            total = 36915,
++            share = (30576, 31576),
++            ram_free_gib = ram_free_gib,
++            commit_gib = ram_free_gib + 4,
++        )
++        _target(monkeypatch)
++        plan = V.replans_video_on_apu_pool(lambda: False)(
++            lambda _self: (
++                _early("ltx-2.5", LTX_25, kind = "gguf", file_gb = 16.0),
++                dm.apu_pool_is_card(),
++            )
++        )
++        return plan(None)
++
++    assert ask(58) == (None, True)
++    message, _as_card = ask(40)
++    assert "'ltx-2.5' needs about" in message
++
++
++@pytest.mark.parametrize(
++    "repo, gguf, refused",
++    [
++        ("Lightricks/LTX-2", None, True),
++        ("Wan-AI/Wan2.1-T2V-14B-Diffusers", None, True),
++        ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", None, True),
++        ("unsloth/LTX-2.3-GGUF", "distilled-1.1/ltx-2.3-22b-distilled-1.1-Q4_K_M.gguf", False),
++        ("unsloth/LTX-2.5-GGUF", "distilled/ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf", True),
++        (WAN_5B, None, False),
++    ],
++)
++@pytest.mark.parametrize("platform", ["win32", "linux"])
++def test_an_unmeasured_or_too_large_model_keeps_its_refusal_on_windows(
++    monkeypatch, platform, repo, gguf, refused
++):
++    monkeypatch.setattr(dm.sys, "platform", platform)
++    seen = []
++    load = V.replans_video_on_apu_pool(V._keeps_the_windows_refusal)(
++        lambda _self, repo_id, **_k: seen.append(dm._APU_POOL_CARD.get())
++    )
++    load(None, repo, gguf_filename = gguf)
++    assert seen == [None if refused and platform == "win32" else False]
++
++
++@pytest.mark.parametrize(
++    "free_gib, replaced_gib, loads", [(60, 0, True), (38, 0, False), (38, 20, True)]
++)
++def test_a_linux_pc_with_little_free_ram_hears_it_before_the_download(
++    monkeypatch, sizes, free_gib, replaced_gib, loads
++):
++    """The load judges the free RAM too; the model it replaces is gone by then."""
++    _pc(monkeypatch, ram_gib = 64, pool_gib = 24, ram_free_gib = free_gib)
++    _target(monkeypatch)
++    monkeypatch.setattr(V.VideoBackend, "_outgoing_host_mib", lambda *_a: replaced_gib * GIB)
++    ask = V.replans_video_on_apu_pool(lambda: False)(
++        lambda _self: _early("ltx-2.5", LTX_25, kind = "gguf", file_gb = 16.0)
++    )
++    assert (ask(None) is None) is loads
++
++
++def test_a_clip_on_such_a_windows_pc_stays_inside_the_gpus_share(
++    fake_runtime, monkeypatch, tmp_path
++):
++    """Past the share Windows ends the process instead of reporting an error."""
++    import torch
++
++    from core.inference import host_pinning
++
++    share, total = 4 * GIB, 16 * GIB
++    _windows_pc(monkeypatch, total = total, share = (share, share), ram_free_gib = 29, commit_gib = 40)
++    backend = V.VideoBackend()
++    status, _plans = _load(monkeypatch, tmp_path, backend = backend)
++    assert status["offload_policy"] != "none"
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda *_a: True)
++    device = types.SimpleNamespace(type = "cuda", index = None)
++    monkeypatch.setattr(torch, "device", lambda *_a: device, raising = False)
++    fractions = []
++    for name, value in (
++        ("memory_reserved", lambda *_a: 2 << 30),
++        ("get_per_process_memory_fraction", lambda *_a: 1.0),
++        ("set_per_process_memory_fraction", lambda f, *_a: fractions.append(f)),
++    ):
++        monkeypatch.setattr(torch.cuda, name, value, raising = False)
++    clip = backend.generate(prompt = "a clip", width = 256, height = 256, num_frames = 9, fps = 8)
++    assert clip["num_frames"] == 9
++    assert fractions == [6 / 16, 1.0]  # 2 GB held and 4 free, although 23 GB of RAM could go
++
++
++@pytest.mark.parametrize(
++    "share, free_gib",
++    [((10 * GIB, 31 * GIB), 30), ((2 * GIB, 31 * GIB), 23), (None, 23)],
++    ids = ["windows_counts_once", "other_programs_hold_the_rest", "no_reading"],
++)
++def test_a_clip_counts_the_loaded_model_once(monkeypatch, share, free_gib):
++    """The Windows driver takes 20 GiB of weights twice from a 43 GiB pool: 3 GiB free, 10 by Windows' own counter."""
++    cuda = types.SimpleNamespace(
++        mem_get_info = lambda *_a: (3 * GIB << 20, 43 * GIB << 20),
++        memory_reserved = lambda *_a: 20 * GIB << 20,
++    )
++    monkeypatch.setattr(
++        "utils.hardware.trusted_mem_get_info", lambda *_a, **_k: cuda.mem_get_info()
++    )
++    monkeypatch.setattr("utils.hardware.rocm_windows_apu_own_memory", lambda *_a: None)
++    monkeypatch.setattr(dm, "windows_apu_share_mib", lambda *_a, **_k: share)
++    monkeypatch.setattr(V, "_user_reserve_bytes", lambda *_a: 0)
++    available = V._request_available_bytes(types.SimpleNamespace(type = "cuda", index = 0), cuda)
++    assert available == free_gib * GIB << 20
++
++
+ def test_the_switch_restores_the_refusal(fake_runtime, monkeypatch, tmp_path):
+     _pc(monkeypatch, ram_gib = 32)
+     monkeypatch.setenv(SWITCH, "0")
+@@ -248,7 +389,7 @@ def test_the_model_a_load_replaces_does_not_send_it_beside_the_pool(
+     """The app's own last load is freed before the next; another program's memory is not."""
+     import utils.hardware as hardware
+ 
+-    _pc(monkeypatch, ram_gib = 96, ram_free_gib = 53)
++    _pc(monkeypatch, ram_gib = 96, ram_free_gib = 56)
+     monkeypatch.setattr(
+         hardware, "trusted_mem_get_info", lambda *_a: ((8 * GIB) << 20, (48 * GIB) << 20)
+     )
