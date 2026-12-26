@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 p = argparse.ArgumentParser()
@@ -41,7 +42,10 @@ for loader in (FastLlamaModel, FastBaseModel):
             def decode(pair):
                 return (x @ pair[0].T) @ pair[1].T
             before = decode(old)
+            refs = weakref.ref(A), weakref.ref(B)
+            addresses = A.data_ptr(), B.data_ptr()
             hotswap_adapter(model, folder, adapter_name="default")
+            assert addresses == (A.data_ptr(), B.data_ptr())
             loader.for_inference(model)
             live = U._fast_lora_weights(A, B, dtype)
             ref = decode(tuple(t.to(dtype) for t in saved))
