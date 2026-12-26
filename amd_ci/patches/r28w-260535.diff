@@ -1,0 +1,1003 @@
+diff --git a/studio/backend/core/inference/prequant_safetensors.py b/studio/backend/core/inference/prequant_safetensors.py
+index 05c4f652b76..0b09ceacb3e 100644
+--- a/studio/backend/core/inference/prequant_safetensors.py
++++ b/studio/backend/core/inference/prequant_safetensors.py
+@@ -3,10 +3,13 @@
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import json
+ import os
+ import re
+-from typing import Any, Iterable, Optional
++import sys
++import threading
++from typing import Any, Iterable, Iterator, Optional
+ 
+ SAFETENSORS_SUFFIX = ".safetensors"
+ 
+@@ -417,6 +420,78 @@ _ST_DTYPES = {
+ _MAX_HEADER_BYTES = 100_000_000
+ 
+ 
++# "0" maps the weights of a Windows load as private views again.
++WINDOWS_READONLY_MAP_ENV = "UNSLOTH_WINDOWS_READONLY_MAP"
++_thread = threading.local()
++
++
++@contextlib.contextmanager
++def weights_only_read() -> Iterator[None]:
++    """On Windows, files this thread maps are read-only: a private view counts in full against RAM + page file.
++
++    Only for loads that never write into a mapped weight: such a write ends the process.
++    """
++    off = (os.environ.get(WINDOWS_READONLY_MAP_ENV) or "").strip().lower()
++    previous = maps_read_only()
++    _thread.read_only = sys.platform == "win32" and off not in ("0", "off", "false", "no")
++    try:
++        yield
++    finally:
++        _thread.read_only = previous
++
++
++def maps_read_only() -> bool:
++    return bool(getattr(_thread, "read_only", False))
++
++
++def _map_file(path: str, size: int) -> Any:
++    import torch
++
++    if not maps_read_only():
++        return torch.UntypedStorage.from_file(path, shared = False, nbytes = size)
++    import mmap
++    import warnings
++
++    with open(path, "rb") as handle:
++        view = mmap.mmap(handle.fileno(), size, access = mmap.ACCESS_READ)
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore")  # "the given buffer is not writable": nothing writes here
++        return torch.frombuffer(view, dtype = torch.uint8).untyped_storage()
++
++
++class MappedSafetensors:
++    """The part of safe_open that a loader reads, on the mapping of ``_mapped_tensors``."""
++
++    def __init__(self, path: str) -> None:
++        self._metadata, self._tensors = _mapped_tensors(path)
++
++    def __enter__(self) -> "MappedSafetensors":
++        return self
++
++    def __exit__(self, *_exc: Any) -> None:
++        self._tensors = {}
++
++    def metadata(self) -> dict:
++        return self._metadata
++
++    def keys(self) -> list:
++        return list(self._tensors)
++
++    def get_tensor(self, name: str) -> Any:
++        return self._tensors[name]
++
++    def get_slice(self, name: str) -> "_MappedSlice":
++        return _MappedSlice(self._tensors[name])
++
++
++class _MappedSlice:
++    def __init__(self, tensor: Any) -> None:
++        self._tensor = tensor
++
++    def get_shape(self) -> list:
++        return list(self._tensor.shape)
++
++
+ def _mapped_tensors(path: str) -> tuple:
+     import struct
+ 
+@@ -460,9 +535,7 @@ def _mapped_tensors(path: str) -> tuple:
+         cursor = end
+     if cursor != size - base:
+         raise ValueError(f"{path}: the data section does not match its header")
+-    storage = (
+-        torch.UntypedStorage.from_file(path, shared = False, nbytes = size) if size > base else None
+-    )
++    storage = _map_file(path, size) if size > base else None
+     tensors = {}
+     for start, end, name, dtype, shape, itemsize in entries:
+         offset = base + start
+@@ -491,7 +564,7 @@ def load_prequant_safetensors(
+             "torchao.prototype.safetensors.safetensors_support"
+         )
+     _, unflatten = helpers
+-    if mmap and str(device) == "cpu":
++    if (mmap or maps_read_only()) and str(device) == "cpu":
+         raw, tensors = _mapped_tensors(path)
+     else:
+         from safetensors import safe_open
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index b0a033482d4..8d32d526bb7 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -799,6 +799,8 @@ def _h3_refuse_host_short_load(fam: Any, gpu_ordinal: Optional[int], **request:
+                 shortfall = _h3_preload_host_shortfall(
+                     target, released_gb = released_gb, outgoing_bytes = outgoing_server_host_bytes()
+                 )
++        if shortfall is None:
++            shortfall = _h3_windows_commit_shortfall(target)
+     if shortfall is not None:
+         logger.error("video.h3_host_ram: refusing load: %s", shortfall)
+         raise RuntimeError(shortfall)
+@@ -1720,6 +1722,24 @@ def _h3_preload_host_shortfall(target: Any, **placement: Any) -> Optional[str]:
+         return None
+ 
+ 
++def _h3_windows_commit_shortfall(target: Any) -> Optional[str]:
++    if platform.system() != "Windows" or getattr(target, "vendor", None) != "nvidia":
++        return None
++    try:
++        from .diffusion_memory import snapshot_device_memory
++        from .video_minimax_h3 import h3_windows_commit_shortfall
++
++        memory = snapshot_device_memory(target)
++        if memory.memory_kind != "discrete_vram" or not memory.total_mib:
++            return None
++        return h3_windows_commit_shortfall(int(memory.total_mib) / 1024)
++    except Exception as exc:  # noqa: BLE001 -- in doubt the load goes on
++        logger.info(
++            "video.h3_windows_commit: RAM plus page file not checked before the load: %s", exc
++        )
++        return None
++
++
+ def h3_gguf_host_shortfall(*args: Any, **kwargs: Any) -> Optional[str]:
+     fit = h3_gguf_host_fit(*args, **kwargs)
+     return fit.refusal if fit else None
+@@ -4510,6 +4530,12 @@ def _h3_request_vae_gb(state: Any) -> Optional[float]:
+     return _h3_vae_device_gb(getattr(state, "pipe", None))
+ 
+ 
++def _h3_hosted_denoiser_maps(scheme: str) -> Any:
++    """An int8 denoiser's weights are only read: blocks are copied to be pinned, LoRAs run beside them."""
++    from .prequant_safetensors import weights_only_read
++    return weights_only_read() if scheme == "int8" else contextlib.nullcontext()
++
++
+ def _h3_sink_decode_vae_gb(
+     state: Any,
+     fps: int,
+@@ -17189,32 +17215,33 @@ class VideoBackend:
+                         fam.name,
+                     )
+             else:
+-                transformer = load_prequantized_transformer(
+-                    getattr(diffusers, fam.transformer_class),
+-                    fetch_base,
+-                    source,
+-                    # enable_auto_cpu_offload owns placement; pre-placing a 66 GB denoiser OOMs.
+-                    device = "cpu",
+-                    dtype = dtype,
+-                    hf_token = hf_token,
+-                    scheme = scheme,
+-                    # Must match the runtime quant's Linear filter.
+-                    min_features = DEFAULT_MIN_LINEAR_FEATURES,
+-                    # Auto is re-decided here against live memory, so this fetch may be unplanned; it must honor local_files_only.
+-                    local_files_only = local_files_only,
+-                    # Unset, fetches use huggingface_hub's import-time cache root.
+-                    cache_dir = hub_cache_dir(),
+-                    # Hosted H3 denoisers carry a pruned curve-form adaLN; reshape or the strict load fails.
+-                    prepare_model = h3_prepare_prequant_model(logger),
+-                    # Reference loads stage transformer_ref/, so an offline config read must come from there.
+-                    config_subfolder = denoiser_component,
+-                    logger = logger,
+-                    host_copy_follows = _h3_host_copy_follows(device),
+-                    on_host_memory_error = functools.partial(
+-                        h3_host_memory_error, "denoiser", H3_TRANSFORMER_BF16_GB
+-                    ),
+-                    **({"cancel_event": stop_event} if stop_event is not None else {}),
+-                )
++                with _h3_hosted_denoiser_maps(scheme):
++                    transformer = load_prequantized_transformer(
++                        getattr(diffusers, fam.transformer_class),
++                        fetch_base,
++                        source,
++                        # enable_auto_cpu_offload owns placement; pre-placing a 66 GB denoiser OOMs.
++                        device = "cpu",
++                        dtype = dtype,
++                        hf_token = hf_token,
++                        scheme = scheme,
++                        # Must match the runtime quant's Linear filter.
++                        min_features = DEFAULT_MIN_LINEAR_FEATURES,
++                        # Auto is re-decided here against live memory, so this fetch may be unplanned; it must honor local_files_only.
++                        local_files_only = local_files_only,
++                        # Unset, fetches use huggingface_hub's import-time cache root.
++                        cache_dir = hub_cache_dir(),
++                        # Hosted H3 denoisers carry a pruned curve-form adaLN; reshape or the strict load fails.
++                        prepare_model = h3_prepare_prequant_model(logger),
++                        # Reference loads stage transformer_ref/, so an offline config read must come from there.
++                        config_subfolder = denoiser_component,
++                        logger = logger,
++                        host_copy_follows = _h3_host_copy_follows(device),
++                        on_host_memory_error = functools.partial(
++                            h3_host_memory_error, "denoiser", H3_TRANSFORMER_BF16_GB
++                        ),
++                        **({"cancel_event": stop_event} if stop_event is not None else {}),
++                    )
+                 if transformer is None:
+                     from .diffusion_prequant import (
+                         last_prequant_failure,
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index 5bc387a63ce..d750eeb43e4 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -627,6 +627,81 @@ def h3_diffusers_preload_host_shortfall(
+     )
+ 
+ 
++# Windows commit (RAM + page file) that one load and its default clip took: (card GiB up to, GB). Larger cards are unmeasured.
++H3_WINDOWS_COMMIT_GB = ((14.0, 54.0), (33.0, 54.0))  # PROVISIONAL: 5090 task 1812
++
++
++def h3_windows_commit_ceiling_gb() -> float:
++    """The most Windows can still promise with every page file at its largest; raises when any part is in doubt."""
++    import ntpath
++    import winreg
++
++    import psutil
++    from utils.host_memory import windows_commit_mib
++
++    from . import llama_cpp as lc
++
++    commit, ram_mib = windows_commit_mib(), lc._windows_total_ram_mib()
++    if commit is None or not ram_mib:
++        raise LookupError("RAM or commit unreadable")
++    system_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\")
++
++    def paths_of(name: str) -> list[tuple[str, Optional[int]]]:
++        try:
++            lines = winreg.QueryValueEx(key, name)[0]
++        except FileNotFoundError:
++            lines = []
++        entries = lc._parse_paging_files([lines] if isinstance(lines, str) else lines)
++        return [
++            (system_drive + path[2:] if path.startswith("?:") else path, most)
++            for path, most in entries
++        ]
++
++    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, lc._MEMORY_MANAGEMENT_KEY) as key:
++        asked, active = paths_of("PagingFiles"), paths_of("ExistingPageFiles")
++    in_use = {path.removeprefix("\\??\\").lower() for path, _ in active}
++    if {path.lower() for path, _ in asked} != in_use:
++        raise LookupError(f"page files in use {sorted(in_use)} differ from the setting {asked}")
++    # A model unloaded before may still lie in this process and is freed first.
++    ceiling_mib = commit[0] + (int(psutil.Process().memory_info().private) >> 20)
++    for path, most_mib in asked:
++        sized = lc._windows_pagefile_disk(path, ntpath.splitdrive(path)[0])
++        if sized is None:
++            raise LookupError("a page file or its drive is unreadable")
++        now_mib, _disk_mib, free_mib = sized
++        if most_mib is None:
++            most_mib = max(3 * ram_mib, 4096)  # what Windows allows a file that it sizes itself
++        if now_mib > most_mib:
++            raise LookupError("a page file is larger than its setting")
++        ceiling_mib += min(most_mib - now_mib, free_mib)
++    return (ceiling_mib << 20) / 1e9
++
++
++def h3_windows_commit_shortfall(card_gib: float) -> Optional[str]:
++    """Only a load that can never work is refused (Windows denies it memory halfway); raises when in doubt."""
++    if platform.system() != "Windows" or str(
++        os.environ.get(H3_PRELOAD_HOST_RAM_ENV, "1")
++    ).strip().lower() in ("0", "false", "no", "off"):
++        return None
++    need_gb = next((need for upto, need in H3_WINDOWS_COMMIT_GB if card_gib <= upto), None)
++    if need_gb is None:
++        return None
++    from .gpu_arbiter import residents
++
++    if residents():
++        raise LookupError("what the loaded model gives back is not known exactly")
++    ceiling_gb = h3_windows_commit_ceiling_gb()
++    if ceiling_gb >= need_gb:
++        return None
++    need, free = h3_whole_gb(need_gb, ceiling_gb)
++    return (
++        f"MiniMax-H3 needs about {need} GB of Windows memory (RAM plus page file) on this GPU; Windows can give {free} "
++        "GB here even with its page file at the largest size, so it was not downloaded or loaded. Close other programs, "
++        "free space on the drive of the page file or let Windows manage its size, and load it again."
++        f"{h3_or_gguf_advice()}"
++    )
++
++
+ H3_DIFFUSERS_FIT_TIERS_ENV = "UNSLOTH_H3_DIFFUSERS_WIDE_TIERS"
+ H3_DIFFUSERS_CATALOG_TIER_GPU_GIB = 30.0
+ H3_DIFFUSERS_CATALOG_TIER_RAM_GIB = 80.0
+diff --git a/studio/backend/core/inference/video_minimax_h3_te.py b/studio/backend/core/inference/video_minimax_h3_te.py
+index 488904851d4..4900bd53dfd 100644
+--- a/studio/backend/core/inference/video_minimax_h3_te.py
++++ b/studio/backend/core/inference/video_minimax_h3_te.py
+@@ -448,6 +448,7 @@ def load_h3_quantized_text_encoder(
+ 
+         from utils.hf_xet_fallback import hf_hub_download_with_xet_fallback
+ 
++        from .prequant_safetensors import MappedSafetensors, maps_read_only, weights_only_read
+         from .video_minimax_h3_te_file import (
+             H3TeFileStream,
+             UnmappedSafetensors,
+@@ -506,11 +507,15 @@ def load_h3_quantized_text_encoder(
+             state_dict, quantized, gguf_weights = _h3_gguf_state(encoder, path, dtype)
+         else:
+             int8_linear_cls = _int8_convrot_linear_class()
+-            with (
+-                UnmappedSafetensors(path)
+-                if from_file
+-                else safe_open(path, framework = "pt", device = "cpu")
+-            ) as handle:
++            with weights_only_read():
++                reader = (
++                    UnmappedSafetensors(path)
++                    if from_file
++                    else MappedSafetensors(path)
++                    if maps_read_only()
++                    else safe_open(path, framework = "pt", device = "cpu")
++                )
++            with reader as handle:
+                 names = set(handle.keys())
+                 quantized = {
+                     name[: -len(_SCALE_SUFFIX)] for name in names if name.endswith(_SCALE_SUFFIX)
+diff --git a/studio/backend/tests/test_h3_windows_commit.py b/studio/backend/tests/test_h3_windows_commit.py
+new file mode 100644
+index 00000000000..3e10e589852
+--- /dev/null
++++ b/studio/backend/tests/test_h3_windows_commit.py
+@@ -0,0 +1,143 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""MiniMax-H3 INT8 under Windows: a mapped weight file must not count against RAM + page file a second time."""
++
++import gc
++import os
++import subprocess
++import sys
++import types
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(__file__))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("transformers")
++save_file = pytest.importorskip("safetensors.torch").save_file
++
++import core.inference.prequant_safetensors as ps  # noqa: E402
++import core.inference.video as v  # noqa: E402
++from test_h3_te_file_stream import _image, _text, load, release  # noqa: E402,F401
++
++WINDOWS = sys.platform == "win32"
++MIB = 1 << 20
++
++
++@pytest.fixture
++def windows(monkeypatch):
++    monkeypatch.delenv(ps.WINDOWS_READONLY_MAP_ENV, raising = False)
++    monkeypatch.setattr(ps, "sys", types.SimpleNamespace(platform = "win32"))
++
++
++@pytest.fixture
++def checkpoint(tmp_path):
++    path = str(tmp_path / "denoiser.safetensors")
++    # An odd int8 row in front leaves the next tensor misaligned for its dtype.
++    save_file(
++        {
++            "a": torch.arange(-3, 4, dtype = torch.int8),
++            "b": torch.arange(12, dtype = torch.float32).reshape(3, 4),
++            "c": torch.ones(5, dtype = torch.bfloat16),
++        },
++        path,
++        metadata = {"note": "kept"},
++    )
++    return path
++
++
++def _private_mib():
++    import psutil
++    info = psutil.Process().memory_info()
++    return getattr(info, "private", info.rss) / MIB
++
++
++@pytest.mark.skipif(not WINDOWS, reason = "only Windows counts a private view of a file")
++def test_the_weights_of_a_load_take_no_commit(tmp_path):
++    path = str(tmp_path / "big.safetensors")
++    save_file({"w": torch.ones(256 * MIB, dtype = torch.int8)}, path)
++    gc.collect()
++    before = _private_mib()
++    _, private = ps._mapped_tensors(path)
++    as_private = _private_mib() - before
++    del private
++    gc.collect()
++    before = _private_mib()
++    with v._h3_hosted_denoiser_maps("int8"):
++        _, mapped = ps._mapped_tensors(path)
++    as_mapped = _private_mib() - before
++    assert int(mapped["w"].sum(dtype = torch.int64)) == 256 * MIB
++    assert as_private > 200
++    assert as_mapped < 32
++
++
++def test_the_denoiser_reader_maps_read_only_with_the_same_values(windows, checkpoint):
++    import safetensors.torch as st
++
++    opened = []
++    real = torch.UntypedStorage.from_file
++    with pytest.MonkeyPatch.context() as m:
++        m.setattr(
++            torch.UntypedStorage, "from_file", lambda *a, **k: opened.append(a) or real(*a, **k)
++        )
++        with v._h3_hosted_denoiser_maps("int8"):
++            assert ps.maps_read_only()
++            metadata, tensors = ps._mapped_tensors(checkpoint)
++        assert opened == []
++        assert not ps.maps_read_only()
++        ps._mapped_tensors(checkpoint)
++        assert len(opened) == 1
++    assert metadata == {"note": "kept"}
++    for name, value in st.load_file(checkpoint).items():
++        assert tensors[name].dtype == value.dtype
++        assert torch.equal(tensors[name], value)
++
++
++def test_the_text_encoder_reads_the_same_from_a_read_only_map(load, monkeypatch):
++    usual = load()
++    want = _text(usual, [1, 2, 3]), _image(usual)
++    monkeypatch.setattr(ps, "sys", types.SimpleNamespace(platform = "win32"))
++    made = []
++    real = ps._map_file
++    monkeypatch.setattr(ps, "_map_file", lambda *a: made.append(ps.maps_read_only()) or real(*a))
++    encoder = load()
++    assert made == [True]
++    assert torch.equal(_text(encoder, [1, 2, 3]), want[0])
++    assert torch.equal(_image(encoder), want[1])
++    # Unload and load again: the file still holds what it held.
++    del encoder
++    gc.collect()
++    again = load()
++    assert made == [True, True]
++    assert torch.equal(_text(again, [1, 2, 3]), want[0])
++    assert torch.equal(_image(again), want[1])
++
++
++def test_a_write_into_a_read_only_weight_ends_the_process(checkpoint):
++    """Why only loads that never write may ask for it."""
++    code = (
++        "import sys, types; sys.path.insert(0, sys.argv[1])\n"
++        "import core.inference.prequant_safetensors as ps\n"
++        "ps.sys = types.SimpleNamespace(platform = 'win32')\n"
++        "with ps.weights_only_read(): t = ps._mapped_tensors(sys.argv[2])[1]\n"
++        "print('read', float(t['c'].sum()), flush = True)\n"
++        "t['a'].add_(1)\n"
++        "print('written', flush = True)\n"
++    )
++    backend = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    done = subprocess.run(
++        [sys.executable, "-c", code, backend, checkpoint], capture_output = True, text = True
++    )
++    assert "read 5.0" in done.stdout, done.stderr[-2000:]
++    assert done.returncode != 0 and "written" not in done.stdout
++
++
++@pytest.mark.parametrize("case", ["linux", "switch", "fp8"])
++def test_everything_else_maps_as_before(monkeypatch, windows, case):
++    if case == "linux":
++        monkeypatch.setattr(ps, "sys", types.SimpleNamespace(platform = "linux"))
++    if case == "switch":
++        monkeypatch.setenv(ps.WINDOWS_READONLY_MAP_ENV, "0")
++    with v._h3_hosted_denoiser_maps("fp8" if case == "fp8" else "int8"):
++        assert not ps.maps_read_only()
+diff --git a/studio/backend/tests/test_h3_windows_commit_refusal.py b/studio/backend/tests/test_h3_windows_commit_refusal.py
+new file mode 100644
+index 00000000000..b88efc3cf76
+--- /dev/null
++++ b/studio/backend/tests/test_h3_windows_commit_refusal.py
+@@ -0,0 +1,230 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A Windows PC that can never promise the memory of a MiniMax-H3 load is told before the download, no other PC."""
++
++import os
++import platform
++import sys
++import types
++
++import psutil
++import pytest
++
++sys.path.insert(0, os.path.dirname(__file__))
++
++import core.inference.video as v  # noqa: E402
++from core.inference import diffusion_memory, gpu_arbiter, llama_cpp  # noqa: E402
++from core.inference import video_minimax_h3 as vmh3  # noqa: E402
++from core.inference.diffusion_memory import DeviceMemory  # noqa: E402
++from utils import host_memory  # noqa: E402
++from test_h3_video_preload_host_ram import H3, _target, host  # noqa: E402,F401
++
++GIB = 1024  # in MiB
++SYSTEM = ["?:\\pagefile.sys"]
++
++
++def _active(lines):
++    return ["\\??\\" + line.split(" ")[0].replace("?:", "C:") for line in lines]
++
++
++@pytest.fixture
++def windows(monkeypatch, host):  # noqa: F811
++    """RAM is enough for every other check. Sizes in GiB; ``disks`` = drive: (page file now, free space)."""
++
++    def _set(
++        commit = 20,
++        files = SYSTEM,
++        disks = {"C:": (8, 500)},
++        active = None,
++        ram = 64,
++        card = 32,
++        system = "Windows",
++        kind = "discrete_vram",
++        loaded = (),
++        held = 0,
++    ):
++        host(total_gb = 128.0, available_gb = 120.0)
++        monkeypatch.setattr(platform, "system", lambda: system)
++        monkeypatch.setenv("SystemDrive", "C:")
++        monkeypatch.setattr(vmh3, "H3_WINDOWS_COMMIT_GB", ((14.0, 60.0), (33.0, 50.0)))
++        monkeypatch.setattr(gpu_arbiter, "residents", lambda: dict.fromkeys(loaded))
++        monkeypatch.setattr(
++            host_memory,
++            "windows_commit_mib",
++            lambda: None if commit is None else (int(commit * GIB), 0),
++        )
++        monkeypatch.setattr(llama_cpp, "_windows_total_ram_mib", lambda: ram * GIB)
++
++        def disk(path, drive):
++            if drive not in disks:
++                return None
++            now, free = disks[drive]
++            return int(now * GIB), 2000 * GIB, int(free * GIB)
++
++        monkeypatch.setattr(llama_cpp, "_windows_pagefile_disk", disk)
++        values = {
++            "PagingFiles": files,
++            "ExistingPageFiles": _active(files or []) if active is None else active,
++        }
++
++        class Key:
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *_):
++                return False
++
++        def query(_key, name):
++            if files is None:
++                raise PermissionError(5, "denied")
++            if not values[name]:
++                raise FileNotFoundError(2, name)
++            return values[name], 7
++
++        registry = types.SimpleNamespace(
++            HKEY_LOCAL_MACHINE = object(), OpenKey = lambda *a: Key(), QueryValueEx = query
++        )
++        monkeypatch.setitem(sys.modules, "winreg", registry)
++        info = types.SimpleNamespace(rss = 0, private = int(held * GIB) << 20)
++        monkeypatch.setattr(
++            psutil, "Process", lambda *a, **k: types.SimpleNamespace(memory_info = lambda: info)
++        )
++        monkeypatch.setattr(
++            diffusion_memory,
++            "snapshot_device_memory",
++            lambda *a, **k: DeviceMemory("cuda", "cuda", kind, 4 * GIB, card * GIB),
++        )
++
++    return _set
++
++
++def _load():
++    v._h3_refuse_host_short_load(H3, None, model_kind = "pipeline")
++
++
++NONE = {"files": [], "disks": {}}
++FIXED = {"files": ["C:\\pagefile.sys 8192 16384"], "disks": {"C:": (8, 500)}}
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        # 50 GB are needed = 46.6 GiB; the ceiling of each case is one GiB below it.
++        pytest.param({"commit": 45.5, **NONE}, id = "no page file"),
++        pytest.param({"commit": 37.5, **FIXED}, id = "fixed size"),
++        pytest.param({"commit": 25.5, "disks": {"C:": (8, 20)}}, id = "nearly full disk"),
++        pytest.param({"commit": 5.5, "ram": 16}, id = "managed by Windows, 16 GiB of RAM"),
++        pytest.param(
++            {"commit": 17.5, "files": ["D:\\pagefile.sys 0 0"], "disks": {"D:": (4, 28)}},
++            id = "second drive, nearly full",
++        ),
++    ],
++)
++def test_only_a_pc_that_can_never_give_it_is_refused(windows, case):
++    windows(**case)
++    with pytest.raises(RuntimeError) as err:
++        _load()
++    text = str(err.value)
++    assert (
++        "needs about 50 GB of Windows memory (RAM plus page file) on this GPU; Windows can give 4"
++        in text
++    )
++    assert "not downloaded or loaded" in text and "let Windows manage its size" in text
++    # Two GiB more and the same PC loads.
++    windows(**{**case, "commit": case["commit"] + 2})
++    _load()
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        pytest.param({"commit": None, **NONE}, id = "commit unreadable"),
++        pytest.param({"commit": 1, "ram": 0, **NONE}, id = "RAM unreadable"),
++        pytest.param({"commit": 1, "files": None}, id = "registry denied"),
++        pytest.param({"commit": 1, "disks": {}}, id = "drive unreadable"),
++        pytest.param(
++            {"commit": 1, "files": ["C:\\pagefile.sys 1024 4096"], "disks": {"C:": (8, 500)}},
++            id = "file larger than its setting",
++        ),
++        pytest.param(
++            {"commit": 1, "files": [], "active": ["\\??\\C:\\pagefile.sys"]},
++            id = "setting waits for a restart",
++        ),
++        pytest.param({"commit": 1, "loaded": ("chat",), **NONE}, id = "a model is loaded"),
++    ],
++)
++def test_in_doubt_it_loads_and_says_so_in_the_log(windows, monkeypatch, case):
++    lines = []
++    logger = types.SimpleNamespace(info = lambda text, *a: lines.append(text % a))
++    monkeypatch.setattr(v, "logger", logger)
++    windows(**case)
++    _load()
++    assert len(lines) == 1 and "not checked before the load" in lines[0]
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        pytest.param({}, id = "managed by Windows"),
++        pytest.param(
++            {
++                "files": ["C:\\pagefile.sys 1024 4096", "D:\\pagefile.sys 0 0"],
++                "disks": {"C:": (1, 500), "D:": (8, 500)},
++            },
++            id = "the second drive holds the large one",
++        ),
++        pytest.param(
++            {"files": ["C:\\pagefile.sys 1024 65536"], "disks": {"C:": (1, 500)}},
++            id = "fixed size, not yet grown",
++        ),
++        pytest.param({"held": 50, **NONE}, id = "an unloaded model still lies in the process"),
++    ],
++)
++def test_a_page_file_that_can_still_grow_counts_at_its_largest(windows, case):
++    windows(commit = 1, **case)
++    _load()
++
++
++def test_a_smaller_card_needs_more(windows):
++    windows(commit = 52, **NONE)
++    _load()
++    windows(commit = 52, card = 12, **NONE)
++    with pytest.raises(RuntimeError, match = "about 60 GB of Windows memory"):
++        _load()
++
++
++@pytest.mark.parametrize("case", [{"system": "Linux"}, {"card": 48}, {"kind": "unified_memory"}])
++def test_where_nothing_was_measured_nothing_is_refused(windows, case):
++    windows(**{"commit": 1, **NONE, **case})
++    _load()
++
++
++def test_other_cards_and_the_switch_keep_the_load(windows, monkeypatch):
++    windows(commit = 1, **NONE)
++    amd = types.SimpleNamespace(device = "cuda", vendor = "amd")
++    assert v._h3_windows_commit_shortfall(amd) is None
++    assert v._h3_windows_commit_shortfall(_target()) is not None
++    monkeypatch.setenv(vmh3.H3_PRELOAD_HOST_RAM_ENV, "0")
++    _load()
++
++
++def test_the_values_of_a_real_pc_give_its_ceiling(windows, monkeypatch):
++    """Windows 11, 32538 MiB of RAM, one page file that Windows sizes: 81199 MiB free now, 3x RAM allowed."""
++    windows()
++    monkeypatch.setattr(host_memory, "windows_commit_mib", lambda: (81199, 101646))
++    monkeypatch.setattr(llama_cpp, "_windows_total_ram_mib", lambda: 32538)
++    monkeypatch.setattr(
++        llama_cpp, "_windows_pagefile_disk", lambda path, drive: (69107, 1952209, 1527885)
++    )
++    assert round(vmh3.h3_windows_commit_ceiling_gb(), 2) == 115.04
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason = "reads the page files of a real Windows")
++def test_the_ceiling_of_this_pc_is_not_below_what_is_free_now():
++    try:
++        ceiling = vmh3.h3_windows_commit_ceiling_gb()
++    except LookupError as exc:
++        pytest.skip(f"in doubt here, so nothing is refused: {exc}")
++    free = (host_memory.windows_commit_mib()[0] << 20) / 1e9
++    assert ceiling >= free - 1
+diff --git a/studio/backend/tests/test_h3_windows_readonly_denoiser.py b/studio/backend/tests/test_h3_windows_readonly_denoiser.py
+new file mode 100644
+index 00000000000..6b536840148
+--- /dev/null
++++ b/studio/backend/tests/test_h3_windows_readonly_denoiser.py
+@@ -0,0 +1,264 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The MiniMax-H3 INT8 denoiser that Windows maps read-only is never written to: a write would end the whole process.
++
++The map is read-only on each system here, so a write ends the child process on Linux too.
++"""
++
++import gc
++import json
++import os
++import subprocess
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++BACKEND = Path(__file__).resolve().parents[1]
++for folder in (BACKEND, Path(__file__).resolve().parent):
++    if str(folder) not in sys.path:
++        sys.path.insert(0, str(folder))
++
++
++def _dense():
++    import _minimax_h3_video_tiny as tiny
++    import diffusers
++    import torch
++
++    from core.inference.video_minimax_h3_adaln import h3_prepare_prequant_model
++
++    torch.manual_seed(0)
++    size = {"attention_head_dim": 256, "hidden_size": 512, "ffn_dim": 1024}
++    made = diffusers.MiniMaxH3Transformer3DModel(**{**tiny.TINY_TRANSFORMER, **size})
++    meta = {"adaln_form": "curve", "curve_dim": 8, "curve_grid": 17}
++    h3_prepare_prequant_model()(made, meta)
++    generator = torch.Generator().manual_seed(1)
++    with torch.no_grad():
++        for value in (*made.parameters(), *made.buffers()):
++            if value.is_floating_point():
++                value.normal_(0, 0.05, generator = generator)
++    return made.to(torch.bfloat16).eval(), meta
++
++
++def _hosted(folder, scheme, family, base):
++    from torchao.quantization import quant_api, quantize_
++
++    from core.inference import diffusion_prequant as pq
++    from core.inference import diffusion_transformer_quant as tq
++    from core.inference import prequant_safetensors as ps
++
++    made, meta = _dense()
++    made.save_config(str(folder / "transformer"))
++    excluded = tq.exclude_tokens_for_scheme(scheme, family)
++    keep = tq.make_filter_fn(tq.DEFAULT_MIN_LINEAR_FEATURES, exclude_name_tokens = excluded)
++    # Writing the FP8 file needs no card.
++    quant_api._check_hardware_support = lambda *_a, **_k: None
++    quantize_(made, tq._make_quant_config(scheme), filter_fn = keep)
++    path = folder / f"h3-{scheme}.safetensors"
++    ps.save_prequant_safetensors(
++        str(path),
++        fmt = pq.PREQUANT_FORMAT,
++        state_dict = made.state_dict(),
++        metadata = {
++            **meta,
++            "scheme": scheme,
++            "family": family,
++            "base_model_id": base,
++            "component": "transformer",
++            "min_features": tq.DEFAULT_MIN_LINEAR_FEATURES,
++            "exclude_name_tokens": list(excluded),
++            "fp8_granularity": tq.FP8_GRANULARITY,
++            "torch_dtype": "bfloat16",
++        },
++    )
++    return str(path)
++
++
++def _lora(folder, module, name):
++    import torch
++    from safetensors.torch import save_file
++
++    layer = module.get_submodule(name)
++    generator = torch.Generator().manual_seed(3)
++    path = folder / f"{name}.lora.safetensors"
++    save_file(
++        {
++            f"transformer.{name}.lora_A.weight": torch.randn(
++                2, layer.in_features, generator = generator
++            ),
++            f"transformer.{name}.lora_B.weight": torch.randn(
++                layer.out_features, 2, generator = generator
++            ),
++        },
++        str(path),
++    )
++    return str(path)
++
++
++def _inside(tensor, spans):
++    """The addresses of a quantized tensor are those of its parts."""
++    names = getattr(tensor, "__tensor_flatten__", None)
++    parts = [getattr(tensor, n) for n in names()[0]] if names else [tensor]
++    return any(start <= p.data_ptr() < end for p in parts for start, end in spans)
++
++
++def _child(folder):
++    import logging
++
++    import diffusers
++    import torch
++
++    from core.inference import diffusion_prequant as pq
++    from core.inference import prequant_safetensors as ps
++    from core.inference import video as v
++    from core.inference import video_lora
++    from core.inference.diffusion_transformer_quant import DEFAULT_MIN_LINEAR_FEATURES
++    from core.inference.video_families import detect_video_family
++    from core.inference.video_minimax_h3_adaln import h3_prepare_prequant_model
++
++    logger = logging.getLogger("readonly")
++    logging.basicConfig(level = logging.INFO)
++    base = "MiniMaxAI/MiniMax-H3"
++    fam = detect_video_family(base, override = "minimax-h3")
++    files = {s: _hosted(folder, s, fam.name, base) for s in ("int8", "fp8")}
++
++    spans, read_only = [], []
++    real_map = ps._map_file
++
++    def mapped(path, size):
++        storage = real_map(path, size)
++        read_only.append(ps.maps_read_only())
++        spans.append((storage.data_ptr(), storage.data_ptr() + size))
++        return storage
++
++    ps._map_file = mapped
++    ps.sys = types.SimpleNamespace(platform = "win32")
++    scheme = ["int8"]
++    source = pq.PrequantSource(kind = "repo", location = "org/x", filename = "x-INT8.safetensors")
++    pq.hosted_prequant_refusal = lambda *a, **k: None
++    pq._resolve_checkpoint_path = lambda *a, **k: files[scheme[0]]
++    config = json.loads((folder / "transformer" / "config.json").read_text())
++    pq._load_transformer_config = lambda *a, **k: config
++
++    def load(which):
++        scheme[0] = which
++        with v._h3_hosted_denoiser_maps(which):
++            return pq.load_prequantized_transformer(
++                diffusers.MiniMaxH3Transformer3DModel,
++                base,
++                source,
++                scheme = which,
++                min_features = DEFAULT_MIN_LINEAR_FEATURES,
++                prepare_model = h3_prepare_prequant_model(logger),
++                device = "cpu",
++                dtype = torch.bfloat16,
++                logger = logger,
++            )
++
++    def values(module):
++        """Each weight as numbers, read back from where it lies now."""
++        got = {}
++        for name, value in module.state_dict().items():
++            value = value.dequantize() if hasattr(value, "dequantize") else value
++            got[name] = value.detach().float().clone()
++        return got
++
++    def run(module):
++        got = []
++        for name, layer in module.named_modules():
++            if isinstance(layer, torch.nn.Linear):
++                x = torch.ones(1, 32, layer.in_features, dtype = layer.weight.dtype) * 0.1
++                got.append(layer(x).float())
++        return got
++
++    def same(left, right):
++        return len(left) == len(right) and all(torch.equal(a, b) for a, b in zip(left, right))
++
++    first = load("int8")
++    assert read_only == [True]
++    held = [n for n, p in first.named_parameters() if _inside(p, spans)]
++    quantized = [n for n, p in first.named_parameters() if type(p).__name__ == "Int8Tensor"]
++    assert held and quantized, (held, quantized)
++    print("MAPPED", len(held), "of", len(list(first.parameters())), "quantized", len(quantized))
++    before, out = values(first), run(first)
++
++    # A LoRA runs beside the weights.
++    name = next(n[: -len(".weight")] for n in quantized if ".attn.to_q" in n)
++    assert video_lora.attach_side_branch_(
++        first, [(_lora(folder, first, name), 1.0)], family = fam.name
++    )
++    run(first)
++    del first
++    gc.collect()
++    print("LORA")
++
++    again = load("int8")
++    after = values(again)
++    assert after.keys() == before.keys()
++    assert all(torch.equal(after[n], before[n]) for n in before)
++    assert same(run(again), out)
++    del again
++    gc.collect()
++    print("RELOADED")
++
++    # A stop in the middle of a load, after the file is mapped.
++    from core.inference import diffusion_convrot
++
++    real = diffusion_convrot.apply_activation_rotation
++
++    def stopped(*_a, **_k):
++        raise RuntimeError("Cancelled")
++
++    diffusion_convrot.apply_activation_rotation = stopped
++    with pytest.raises(RuntimeError, match = "Cancelled"):
++        load("int8")
++    diffusion_convrot.apply_activation_rotation = real
++    gc.collect()
++    print("STOPPED")
++
++    count = len(read_only)
++    fp8 = load("fp8")
++    assert (
++        type(next(p for n, p in fp8.named_parameters() if n in quantized)).__name__ != "Int8Tensor"
++    )
++    values(fp8)
++    assert True not in read_only[count:]
++    del fp8
++    gc.collect()
++    last = load("int8")
++    assert all(torch.equal(value, before[n]) for n, value in values(last).items())
++    assert same(run(last), out)
++    print("SWITCHED")
++
++    # The same numbers as from a private view.
++    os.environ[ps.WINDOWS_READONLY_MAP_ENV] = "0"
++    count = len(read_only)
++    private = load("int8")
++    assert True not in read_only[count:]
++    assert all(torch.equal(value, before[n]) for n, value in values(private).items())
++    assert same(run(private), out)
++    print("DONE")
++
++
++def test_the_denoiser_mapped_read_only_is_never_written(tmp_path):
++    pytest.importorskip("diffusers")
++    pytest.importorskip("peft")
++    pytest.importorskip("torchao.quantization.quantize_.workflows")
++    from core.inference import prequant_safetensors as ps
++
++    if not ps.safetensors_prequant_supported():
++        pytest.skip("this torchao cannot write the hosted format")
++    done = subprocess.run(
++        [sys.executable, "-X", "faulthandler", __file__, str(tmp_path)],
++        capture_output = True,
++        text = True,
++    )
++    steps = [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
++    assert done.returncode == 0, f"exit {done.returncode} after {steps}\n{done.stderr[-4000:]}"
++    assert steps == ["MAPPED", "LORA", "RELOADED", "STOPPED", "SWITCHED", "DONE"]
++
++
++if __name__ == "__main__":
++    _child(Path(sys.argv[1]))
