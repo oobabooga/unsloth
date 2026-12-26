@@ -1,0 +1,417 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 668f2a63ab0..b48ad939c40 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -16822,12 +16822,10 @@ class DiffusionBackend:
+             "; ".join(plan.reasons),
+             plan.estimates,
+         )
+-        if (
+-            state.kind == "pipeline"
+-            and state.speed_deferred
+-            and not (_reported_transformer_quant(state) or state.text_encoder_quant)
+-        ):
+-            page_read_ahead.needed_no_checks()
++        if not (_reported_transformer_quant(state) or state.text_encoder_quant):
++            page_read_ahead.needed_no_checks(
++                whatever_was_asked = state.kind == "pipeline" and bool(state.speed_deferred)
++            )
+         page_read_ahead.loaded("images")
+         finish_encoder_pins_at_load(getattr(state, "pipe", None), logger)
+         diffusion_gc_settle.arm_after_load(logger)
+diff --git a/studio/backend/core/inference/diffusion_int8_gemm.py b/studio/backend/core/inference/diffusion_int8_gemm.py
+index 8250271ba61..bd5cd9c7bc6 100644
+--- a/studio/backend/core/inference/diffusion_int8_gemm.py
++++ b/studio/backend/core/inference/diffusion_int8_gemm.py
+@@ -16,6 +16,7 @@ from typing import Any, Optional
+ from .rocm_bf16 import is_rocm_torch
+ from .triton_closure_globals import publishes_closure_globals
+ from . import diffusion_int8_lora_columns as _lora_columns
++from . import page_read_ahead
+ from .diffusion_compiling import is_compiling as _thread_compiling
+ 
+ INT8_GEMM_ENV = "UNSLOTH_DIFFUSION_INT8_GEMM"
+@@ -5397,6 +5398,7 @@ def _start_rdna_parity_prewarm(index: int, attention: Optional[tuple] = None) ->
+ 
+         if rdna_triton_disabled():
+             return False
++        page_read_ahead.check_asked()
+         with _EARLY_LOCK:
+             stop = threading.Event()
+             target, args = _rdna_parity_run, (index, attention, stop)
+diff --git a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+index d44ff508639..d88dfeb3fd9 100644
+--- a/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
++++ b/studio/backend/core/inference/diffusion_native_w8a8_rdna.py
+@@ -14,6 +14,7 @@ from functools import lru_cache
+ from typing import Any, Optional
+ 
+ from .triton_closure_globals import publishes_closure_globals
++from . import page_read_ahead
+ 
+ RDNA_TRITON_ENV = "UNSLOTH_NATIVE_INT8_RDNA_TRITON"
+ _NS = "unsloth_studio"
+@@ -1096,6 +1097,8 @@ def prepare(device: Any = None, stop: Any = None) -> bool:
+             return False
+     except Exception:  # noqa: BLE001
+         return False
++    if stop is None:  # else a build ahead of the question
++        page_read_ahead.check_asked()
+     devices = _STATE["devices"]
+     timing: Optional[tuple] = (
+         None  # (probe seconds, parallel build stats or None) when this call probed
+diff --git a/studio/backend/core/inference/diffusion_rocm_compile.py b/studio/backend/core/inference/diffusion_rocm_compile.py
+index 99f21f72fd7..79bf44c748a 100644
+--- a/studio/backend/core/inference/diffusion_rocm_compile.py
++++ b/studio/backend/core/inference/diffusion_rocm_compile.py
+@@ -14,6 +14,8 @@ import threading
+ import time
+ from typing import Any, Callable, Iterator, Optional
+ 
++from . import page_read_ahead
++
+ 
+ def _module_logger() -> Any:
+     try:
+@@ -161,6 +163,7 @@ def rocm_block_compile_probe(device: Any = None) -> tuple[bool, str]:
+ 
+     if not is_rocm_torch(torch):
+         return True, "not ROCm"
++    page_read_ahead.check_asked()
+     index = _index(device)
+     memo = _load_oom.get()
+     if memo is not None and index in memo:
+diff --git a/studio/backend/core/inference/page_read_ahead.py b/studio/backend/core/inference/page_read_ahead.py
+index 745a2c0ca7e..17700a97c0b 100644
+--- a/studio/backend/core/inference/page_read_ahead.py
++++ b/studio/backend/core/inference/page_read_ahead.py
+@@ -45,6 +45,8 @@ class _Load:
+         self.loaded = False
+         self.speed_off = False
+         self.no_checks = False
++        self.checks_asked = False
++        self.checks_later = False
+ 
+ 
+ _lock = threading.Lock()
+@@ -92,10 +94,26 @@ def speed_chosen(mode: Optional[str]) -> None:
+         load.speed_off = str(mode or "").strip().lower() == "off"
+ 
+ 
+-def needed_no_checks() -> None:
++def needed_no_checks(*, whatever_was_asked: bool = False) -> None:
++    """whatever_was_asked: this load does not wait for an answer it asked for, or drew nothing in this process."""
+     load = _mine.get()
+     if load is not None:
+-        load.no_checks = True
++        load.checks_later = whatever_was_asked
++        load.no_checks = whatever_was_asked or not load.checks_asked
++
++
++def check_asked() -> None:
++    """The INT8 kernel check or the compile check was asked for: by a load, or by a picture after it."""
++    load = _mine.get()
++    if load is None and _latest is not None and _latest.loaded:
++        load = _latest
++    if load is None:
++        return
++    load.checks_asked = True
++    if load.no_checks and not load.checks_later:
++        load.no_checks = False
++        if load.loaded:
++            _save(load)
+ 
+ 
+ def last_needed_no_checks(account: Optional[str] = None) -> bool:
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 658fe41a308..f443435d95a 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -5063,6 +5063,7 @@ class SdCppDiffusionBackend:
+                     self._stop_reserved(orphan)
+                 if superseded:
+                     return
++                page_read_ahead.needed_no_checks(whatever_was_asked = True)
+                 page_read_ahead.loaded("images")
+                 logger.info(
+                     "sd_cpp.loaded: repo=%s gguf=%s device=%s mode=%s speed=%s offload_flags=%s",
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 3aa7d4b5cd4..5a1cf32b285 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -11051,6 +11051,7 @@ class VideoBackend:
+             from .gpu_arbiter import VIDEO, release_if
+             release_if(VIDEO, lambda: token is None or token == self._load_token)
+         page_read_ahead.note(resolved)
++        page_read_ahead.needed_no_checks(whatever_was_asked = True)
+         page_read_ahead.loaded("video")
+ 
+     def _start_int8_check_builds(self, spec: Optional[dict], target: Any, token: int) -> None:
+@@ -16716,6 +16717,8 @@ class VideoBackend:
+                     diffusion_vae_prebuild.maybe_kick_video(pipe, logger)
+                 except Exception:  # noqa: BLE001 - a prebuild, never a failed load
+                     pass
++        if not (transformer_quant_engaged or text_encoder_quant_engaged):
++            page_read_ahead.needed_no_checks()
+         page_read_ahead.loaded("video")
+         logger.info(
+             "video.loaded: %s (%s, %s, offload=%s, speed=%s, quant=%s)",
+@@ -18656,6 +18659,8 @@ class VideoBackend:
+             )
+             commit_load_budget_fraction("video")
+             self._precommit_globals = None
++        if not (transformer_quant_engaged or text_encoder_quant_engaged):
++            page_read_ahead.needed_no_checks()
+         page_read_ahead.loaded("video")
+         logger.info(
+             "video.loaded: %s (%s, modular diffusers, speed=%s%s, transformer_quant=%s, "
+diff --git a/studio/backend/tests/test_page_read_ahead.py b/studio/backend/tests/test_page_read_ahead.py
+index e9dbad34661..0eb7cd32c32 100644
+--- a/studio/backend/tests/test_page_read_ahead.py
++++ b/studio/backend/tests/test_page_read_ahead.py
+@@ -506,3 +506,245 @@ def test_the_page_knows_that_the_last_models_needed_no_checks(studio, monkeypatc
+     assert not pra.last_needed_no_checks()
+     record.write_text("broken", encoding = "utf-8")
+     assert not pra.last_needed_no_checks()
++
++
++@pytest.fixture
++def rocm_answers(monkeypatch):
++    """A Radeon whose two answers are known already, as after the page's checks: a load that asks still needs them."""
++    import torch
++
++    import core.inference.diffusion_native_w8a8_rdna as rdna
++    import core.inference.diffusion_rocm_compile as rc
++    import core.inference.rocm_bf16 as rocm_bf16
++
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.setattr(rocm_bf16, "_device_gfx_arch", lambda *_a: "gfx1151")
++    monkeypatch.delenv(rc.ENV, raising = False)
++    monkeypatch.setattr(rc, "_result", {0: (True, "known")})
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(rdna, "rdna_triton_disabled", lambda: False)
++    monkeypatch.setitem(rdna._STATE, "devices", {torch.device("cuda", 0): None})
++    return types.SimpleNamespace(rdna = rdna, rc = rc, torch = torch)
++
++
++def _asks_compile(r):
++    from core.inference.diffusion_speed import compile_eligible
++
++    target = types.SimpleNamespace(
++        device = "cuda",
++        backend = "rocm",
++        ordinal = 0,
++        dtype = r.torch.bfloat16,
++        supports_default_torch_compile = True,
++    )
++    family = types.SimpleNamespace(supports_torch_compile = True, name = "wan2.2-ti2v-5b")
++    assert compile_eligible(target, is_gguf = False, family = family)
++
++
++def _asks_gguf_int8(r):
++    from core.inference import diffusion_gguf_w8a8
++    assert diffusion_gguf_w8a8._multiply_refusal(0) is None
++
++
++def _asks_native_int8(r):
++    assert r.rdna.prepare(r.torch.device("cuda", 0))
++
++
++def _asks_ahead_of_an_int8_load(r):
++    from core.inference import diffusion_int8_gemm
++    with diffusion_int8_gemm._EARLY_LOCK:
++        diffusion_int8_gemm._EARLY_DONE[0] = ("rdna_parity",)
++    try:
++        diffusion_int8_gemm.start_early_probe_prewarm(0, rotated = False, producer = False)
++    finally:
++        diffusion_int8_gemm._EARLY_DONE.pop(0, None)
++
++
++ASKS = [_asks_compile, _asks_gguf_int8, _asks_native_int8, _asks_ahead_of_an_int8_load]
++
++
++@pytest.mark.parametrize("ask", ASKS)
++@pytest.mark.parametrize("kind", ["images", "video"])
++def test_a_model_that_asks_for_a_check_is_never_recorded_as_needing_none(
++    studio, rocm_answers, ask, kind
++):
++    pra.load_started(kind)
++    pra.note(studio[:1])
++    ask(rocm_answers)
++    pra.needed_no_checks()
++    pra.loaded(kind)
++    assert not pra.last_needed_no_checks()
++
++
++@pytest.mark.parametrize("ask", ASKS)
++def test_a_picture_that_asks_later_corrects_the_record(studio, rocm_answers, ask):
++    pra.load_started("images")
++    pra.note(studio[:1])
++    pra.needed_no_checks()
++    pra.loaded("images")
++    assert pra.last_needed_no_checks()
++    seen = threading.Thread(target = ask, args = (rocm_answers,))
++    seen.start()
++    seen.join()
++    assert not pra.last_needed_no_checks()
++
++
++def test_a_deferred_16_bit_model_that_checks_for_its_third_picture_keeps_its_record(
++    studio, rocm_answers
++):
++    pra.load_started("images")
++    pra.note(studio[:1])
++    _asks_compile(rocm_answers)
++    pra.needed_no_checks(whatever_was_asked = True)
++    pra.loaded("images")
++    seen = threading.Thread(target = _asks_compile, args = (rocm_answers,))
++    seen.start()
++    seen.join()
++    assert pra.last_needed_no_checks()
++
++
++def test_the_pages_own_checks_do_not_count_as_a_question_of_the_load(studio, rocm_answers):
++    asked = threading.Thread(target = _asks_compile, args = (rocm_answers,))
++    asked.start()
++    asked.join()
++    pra.load_started("images")
++    asked = threading.Thread(target = _asks_native_int8, args = (rocm_answers,))
++    asked.start()
++    asked.join()
++    pra.note(studio[:1])
++    pra.needed_no_checks()
++    pra.loaded("images")
++    rocm_answers.rdna.prepare(rocm_answers.torch.device("cuda", 0), threading.Event())
++    assert pra.last_needed_no_checks()
++
++
++def test_every_load_site_says_whether_it_has_int8_parts():
++    import inspect
++
++    from core.inference import diffusion, sd_cpp_backend, video
++    for module, sites, native in ((diffusion, 1, 0), (sd_cpp_backend, 1, 1), (video, 3, 1)):
++        source = inspect.getsource(module)
++        parts = source.split("page_read_ahead.loaded(")[:-1]
++        assert len(parts) == sites
++        assert all("needed_no_checks(" in part[-160:] for part in parts), module.__name__
++        guarded = [part for part in parts if "_quant" in part[-420:].split("needed_no_checks(")[0]]
++        assert len(guarded) == sites - native, module.__name__
++
++
++def test_native_sd_cpp_image_and_video_loads_keep_no_checks_across_restarts(
++    studio, monkeypatch, tmp_path
++):
++    from core.inference import page_checks_ahead as ahead
++    from core.inference import sd_cpp_backend as bk
++    from core.inference import sd_cpp_engine
++    from core.inference import video as video_mod
++    from core.inference.diffusion_families import detect_family
++    from core.inference.video import VideoBackend, _detect_load_family
++
++    # 1. Deferred 16-bit image load (e.g. FLUX.2 klein 4B) records no_checks=True.
++    pra.load_started("images")
++    pra.note(studio[:1])
++    pra.needed_no_checks()
++    pra.loaded("images")
++    assert pra.last_needed_no_checks()
++
++    # 2. Native sd.cpp MiniMax-H3 GGUF video load runs out-of-process and must not poison no_checks.
++    class _StubEngine:
++        def __init__(self, binary = "/x/sd-cli"):
++            self.binary = binary
++
++        def is_available(self):
++            return True
++
++        def version(self, **_):
++            return "fake sd-cli"
++
++    help_text = (
++        "CPU\tAMD Ryzen AI Max+ 395\n"
++        "stable-diffusion.cpp version master-813\n"
++        "  --ref-video           MiniMax-H3 Ref2VA reference video frame directory\n"
++        "  --offload-to-cpu      place the weights in RAM\n"
++    )
++    monkeypatch.setattr(
++        video_mod,
++        "resolve_diffusion_device_target",
++        lambda *a, **k: types.SimpleNamespace(device = "cpu", backend = "cpu", ordinal = None),
++    )
++    monkeypatch.setattr(bk, "_install_allowed", lambda: True)
++    monkeypatch.setattr(bk, "ensure_h3_sd_cpp_binary", lambda **kw: "/x/sd-cli")
++    monkeypatch.setattr(bk, "ensure_sd_cpp_binary", lambda **kw: "/x/sd-cli")
++    monkeypatch.setattr(bk, "_sd_cpp_probe_output", lambda *_a: help_text)
++    monkeypatch.setattr(sd_cpp_engine, "SdCppEngine", _StubEngine)
++
++    def _write_asset(_repo, wanted, *_a, **_k):
++        out = tmp_path / os.path.basename(wanted)
++        out.write_bytes(b"v")
++        return str(out)
++
++    monkeypatch.setattr("utils.hf_xet_fallback.hf_hub_download_with_xet_fallback", _write_asset)
++    vfam = _detect_load_family("leejet/MiniMax-H3-GGUF", None, "minimax-h3")
++    pra.load_started("video")
++    VideoBackend()._run_load_h3_native(
++        fam = vfam,
++        token = None,
++        cancel_event = threading.Event(),
++        repo_id = "leejet/MiniMax-H3-GGUF",
++        gguf_filename = "minimax_h3_fl2va-Q4_K_M.gguf",
++    )
++    assert pra.last_needed_no_checks()
++
++    # 3. Native sd.cpp image load (e.g. MOSS-Image / GGUF on sd.cpp) flips images back to no_checks=True.
++    pra.load_started("images")
++    pra.note(studio[:1])
++    pra.loaded("images")
++    assert not pra.last_needed_no_checks()
++
++    ibackend = bk.SdCppDiffusionBackend(engine = _StubEngine())
++    monkeypatch.setattr(ibackend, "_resolve_backend", lambda: ("oneshot", None, _StubEngine()))
++    monkeypatch.setattr(ibackend, "_asset_specs", lambda *a, **k: [])
++    monkeypatch.setattr(ibackend, "_set_expected_bytes", lambda *a, **k: None)
++    monkeypatch.setattr(
++        ibackend,
++        "_fetch_assets",
++        lambda *a, **k: {"diffusion_model": studio[0], "vae": studio[1]},
++    )
++    monkeypatch.setattr(
++        bk, "resolve_diffusion_device_target", lambda: types.SimpleNamespace(device = "cpu")
++    )
++    monkeypatch.setattr(
++        bk.SdCppDiffusionBackend, "_plan_file_sizes", staticmethod(lambda by_repo, token: {})
++    )
++    ifam = detect_family("unsloth/Z-Image-Turbo-GGUF")
++    ibackend._load_token = 1
++    ibackend._run_load(
++        repo_id = "unsloth/Z-Image-Turbo-GGUF",
++        gguf_filename = "z.gguf",
++        base = ifam.base_repo,
++        fam = ifam,
++        hf_token = None,
++        _load_token = 1,
++    )
++    assert pra.last_needed_no_checks()
++
++    # 4. On the next start on an integrated Radeon (Ryzen AI Max), start_checks skips INT8 GEMM & compile probes.
++    calls = []
++    monkeypatch.setattr(ahead, "_started", set())
++    monkeypatch.setattr(ahead, "_is_radeon", lambda: True)
++    monkeypatch.setattr(ahead, "_shares_the_pc_memory", lambda index: True)
++    monkeypatch.setattr(
++        ahead, "_int8_card", lambda: types.SimpleNamespace(device = "cuda", ordinal = 0, dtype = "bf16")
++    )
++    monkeypatch.setitem(sys.modules, "bitsandbytes", types.ModuleType("bitsandbytes"))
++    from core.inference import diffusion_attention
++
++    monkeypatch.setattr(
++        diffusion_attention,
++        "rocm_sdpa_answer_ahead",
++        lambda device, dtype: calls.append((device, dtype)),
++    )
++    assert ahead.start_checks() is None
++    for t in threading.enumerate():
++        if t.name == "unsloth-page-attention-check":
++            t.join(5)
++    assert calls == [("cuda:0", "bf16")]
