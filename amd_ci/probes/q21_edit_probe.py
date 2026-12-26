@@ -24,6 +24,12 @@ def rtx2060(backend, *a, **k):
     used = torch.cuda.memory_reserved() // 2**20
     return max(0, 5200 - used), 6144, "discrete_vram", None
 DM._cuda_memory_reading = rtx2060
+_decide = D.decide_small_host
+def as_cuda(comps, dtype, **k):
+    r = _decide(comps, dtype, **dict(k, device="cuda", refuse_when_ineligible=False))
+    out["small_host"] = [r.engaged, r.reason, str(r.storage_dtypes)]
+    return r
+D.decide_small_host = as_cuda
 try:
     import transformers, diffusers
     out["versions"] = [transformers.__version__, diffusers.__version__]
