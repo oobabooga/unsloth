@@ -1,0 +1,772 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 7770b14440..a24a446eea 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -12835,6 +12835,31 @@ def remove_session_sandbox(session_id: str, delete_files: bool = False) -> bool:
+             _sessions_free.notify_all()
+ 
+ 
++def remove_tool_outputs(session_id: str) -> bool:
++    """For a temporary chat that is gone: True once nothing Studio saved for it on its own is left."""
++    if _spill_scope(session_id, None) is None:
++        return True
++    with _active_sessions_lock:
++        if _active_sessions.get(_session_key(session_id), 0) > 0:
++            return False
++    workdir = resolve_sandbox_workdir(session_id)
++    if not _owned_by_session(workdir, session_id):
++        return True
++    root = os.path.join(workdir, _SPILL_DIR)
++    with _spill_lock(root):
++        identity, owned = _spill_record(root)
++        if identity is not None and identity == _spill_identity(root):
++            for path in _spill_files(root, root, owned):
++                _unlink_verified_spill(root, path, owned)
++            if _spill_files(root, root, owned):
++                return False
++            with contextlib.suppress(OSError):
++                os.rmdir(root)
++                _forget_spill_record(_spill_record_path(root))
++    remove_session_sandbox(session_id)
++    return True
++
++
+ def session_sandbox_has_files(session_id: str) -> bool:
+     if not session_id:
+         return False
+diff --git a/studio/backend/routes/chat_history.py b/studio/backend/routes/chat_history.py
+index af9992dd40..bb9bde42dc 100644
+--- a/studio/backend/routes/chat_history.py
++++ b/studio/backend/routes/chat_history.py
+@@ -44,7 +44,7 @@ from core.inference.llama_server_args import (
+ from loggers import get_logger
+ from utils.reasoning_budget import validate_reasoning_budget_message
+ from utils.api_errors import safe_validation_errors
+-from utils.account_context import is_owner_context, via_api_key_context
++from utils.account_context import current_account_id, is_owner_context, via_api_key_context
+ from utils.paths.project_folder_identity import project_working_folder_stable_identity
+ from utils.utils import safe_curated_detail, log_and_http_error
+ from storage.studio_db import (
+@@ -1297,6 +1297,28 @@ async def delete_threads(
+     return {"status": "deleted", "sandboxes_removed": removed, "sandboxes_kept": kept}
+ 
+ 
++class TemporaryChatsEnded(BaseModel):
++    ids: list[str] = Field(max_length = 1000)
++
++
++@router.post("/temporary/ended")
++def end_temporary_chats(
++    payload: TemporaryChatsEnded, current_subject: str = Depends(get_current_subject)
++) -> dict[str, list[str]]:
++    """Removes what Studio saved for chats that are gone; the page asks again for the ``kept`` ones."""
++    from core.inference.tools import remove_tool_outputs
++    from state.active_generations import active_thread_ids
++
++    busy = set(active_thread_ids(current_account_id()))
++    kept = []
++    for thread_id in dict.fromkeys(payload.ids):
++        if get_chat_thread(thread_id) is not None:
++            continue
++        if thread_id in busy or not remove_tool_outputs(thread_id):
++            kept.append(thread_id)
++    return {"kept": kept}
++
++
+ def _forget_claude_agent_sessions(thread_ids) -> None:
+     if not is_owner_context():
+         return
+diff --git a/studio/backend/tests/test_temporary_chat_outputs.py b/studio/backend/tests/test_temporary_chat_outputs.py
+new file mode 100644
+index 0000000000..2848e7b630
+--- /dev/null
++++ b/studio/backend/tests/test_temporary_chat_outputs.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Once a temporary chat is gone, the long tool outputs Studio saved for it go too, and nothing else does."""
++
++from __future__ import annotations
++
++import os
++import threading
++from pathlib import Path
++
++import pytest
++
++from core.inference import tools
++from routes import chat_history
++from state import active_generations
++from utils.account_context import AccountContext, run_as
++
++CHAT = "__LOCALID_temp001"
++LONG = "row\n" * 5000
++
++
++@pytest.fixture(autouse = True)
++def _clean(tmp_path, monkeypatch):
++    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "home"))
++    tools._workdirs.clear()
++    active_generations.reset_for_tests()
++    yield
++    tools._workdirs.clear()
++    active_generations.reset_for_tests()
++
++
++def output(chat = CHAT, text = LONG) -> Path:
++    workdir = tools.get_sandbox_workdir(chat)
++    name, complete = tools._spill_full_output(text, workdir, tools._spill_scope(chat, chat))
++    assert name and complete
++    return Path(workdir, name)
++
++
++def ended(*chats) -> list[str]:
++    payload = chat_history.TemporaryChatsEnded(ids = list(chats))
++    return chat_history.end_temporary_chats(payload, current_subject = "unsloth")["kept"]
++
++
++def test_the_outputs_and_the_empty_folder_go_and_a_second_time_does_no_harm():
++    first, second = output(), output(text = LONG + "more")
++    other = output("__LOCALID_other01")
++    record = tools._spill_record_path(str(first.parent))
++    assert first.is_file() and second.is_file() and os.path.isfile(record)
++    assert ended(CHAT) == []
++    assert not first.parent.parent.exists() and not os.path.exists(record)
++    assert ended(CHAT, CHAT, "never-seen") == []
++    assert other.is_file(), "another chat lost its output"
++
++
++def test_files_of_the_user_and_the_model_stay():
++    saved = output()
++    workdir = saved.parent.parent
++    (workdir / "report.csv").write_text("a,b\n")
++    (saved.parent / "notes.txt").write_text("mine")
++    lookalike = saved.parent / "0123456789ab.txt"
++    lookalike.write_text("same kind of name, not from Studio")
++    changed = output(text = LONG + "x")
++    changed.write_text("edited by the model")
++    assert ended(CHAT) == []
++    assert not saved.exists()
++    assert (workdir / "report.csv").read_text() == "a,b\n"
++    assert (saved.parent / "notes.txt").read_text() == "mine"
++    assert lookalike.is_file() and changed.read_text() == "edited by the model"
++
++
++def test_the_next_output_after_a_partial_cleaning_is_saved_and_removed_again():
++    saved = output()
++    (saved.parent.parent / "report.csv").write_text("a,b\n")
++    assert ended(CHAT) == [] and not saved.parent.exists()
++    again = output()
++    assert again.is_file()
++    assert ended(CHAT) == [] and not again.exists()
++
++
++def test_a_saved_chat_keeps_everything():
++    saved = output()
++    row = chat_history.ChatThread(id = CHAT, title = "Kept", modelType = "base", createdAt = 1)
++    chat_history.save_thread(row, current_subject = "unsloth")
++    assert ended(CHAT) == []
++    assert saved.is_file()
++
++
++def test_nothing_goes_when_the_chat_list_cannot_be_read(monkeypatch):
++    saved = output()
++
++    def broken(_thread_id):
++        raise OSError("database is locked")
++
++    monkeypatch.setattr(chat_history, "get_chat_thread", broken)
++    with pytest.raises(OSError):
++        ended(CHAT)
++    assert saved.is_file()
++
++
++def test_a_reply_or_tool_still_running_keeps_the_outputs_until_it_ends():
++    saved = output()
++    with active_generations.ActiveGeneration(threading.Event(), thread_id = CHAT):
++        assert ended(CHAT) == [CHAT]
++    with tools._session_in_flight(CHAT):
++        assert ended(CHAT) == [CHAT]
++    assert saved.is_file()
++    assert ended(CHAT) == [] and not saved.exists()
++
++
++def test_a_file_that_cannot_be_deleted_yet_is_kept_for_another_try(monkeypatch):
++    saved = output()
++    with monkeypatch.context() as locked:
++        if os.name == "nt":
++            handle = open(saved, encoding = "utf-8")
++        else:
++
++            def refuse(*_args, **_kwargs):
++                raise PermissionError(13, "in use")
++
++            locked.setattr(tools.os, "rename", refuse)
++            handle = None
++        try:
++            assert ended(CHAT) == [CHAT]
++            assert saved.read_text(encoding = "utf-8") == LONG
++        finally:
++            if handle is not None:
++                handle.close()
++    assert ended(CHAT) == [] and not saved.exists()
++
++
++def link(path: Path, target: Path) -> None:
++    try:
++        path.symlink_to(target, target_is_directory = target.is_dir())
++    except OSError as exc:
++        pytest.skip(f"no links here: {exc}")
++
++
++@pytest.mark.parametrize("what", ["file", "outputs", "chat folder"])
++def test_a_link_never_leads_out_of_the_folder(tmp_path, what):
++    saved = output()
++    outside = tmp_path / "precious"
++    outside.mkdir()
++    copy = outside / saved.name
++    copy.write_text(LONG, encoding = "utf-8", newline = "")
++    moved = {"file": saved, "outputs": saved.parent, "chat folder": saved.parent.parent}[what]
++    moved.rename(tmp_path / "aside")
++    link(moved, copy if what == "file" else outside)
++    if what == "chat folder":
++        inner = outside / tools._SPILL_DIR
++        inner.mkdir()
++        copy = copy.rename(inner / copy.name)
++    assert ended(CHAT) == []
++    assert copy.read_text(encoding = "utf-8") == LONG
++
++
++@pytest.mark.parametrize(
++    "odd", ["..", "../precious", "/etc", "", "nul", "a/b", "x" * 300, "project-p1"]
++)
++def test_an_odd_chat_name_deletes_nothing(tmp_path, odd):
++    saved = output()
++    outside = tmp_path / "home" / "precious"
++    outside.mkdir()
++    (outside / "a.txt").write_text("mine")
++    assert ended(odd) == []
++    assert saved.is_file() and (outside / "a.txt").is_file()
++
++
++def test_another_account_with_the_same_chat_name_loses_nothing():
++    saved = output()
++    account = AccountContext("a" * 32, "alice")
++    run_as(account, ended, CHAT)
++    assert saved.is_file()
+diff --git a/studio/frontend/src/features/chat/api/chat-adapter.ts b/studio/frontend/src/features/chat/api/chat-adapter.ts
+index c966d898d3..f8c62e38c2 100644
+--- a/studio/frontend/src/features/chat/api/chat-adapter.ts
++++ b/studio/frontend/src/features/chat/api/chat-adapter.ts
+@@ -566,6 +566,7 @@ import {
+   composeChatInstructions,
+   EMPTY_AGENTS_MD,
+ } from "../utils/agents-md";
++import { holdTemporaryChat } from "../utils/temporary-chat-end";
+ import {
+   createOpenAIContainer,
+   listOpenAIContainers,
+@@ -5091,6 +5092,7 @@ export function createOpenAIStreamAdapter(
+       // Side chats are marked temporary too, but their pictures stay in Images.
+       const temporaryChatField =
+         browserTemporary && options.toolScope !== SIDE_CHAT_TOOL_SCOPE ? { temporary_chat: true } : {};
++      if (resolvedThreadId && temporaryChatField.temporary_chat) holdTemporaryChat(resolvedThreadId);
+       if (resolvedThreadId) {
+         rememberComposerProjectForRun(resolvedThreadId, composerProjectIdAtSend);
+         if (options.side) {
+diff --git a/studio/frontend/src/features/chat/runtime-provider.tsx b/studio/frontend/src/features/chat/runtime-provider.tsx
+index d22d23c9d2..326e3d6c47 100644
+--- a/studio/frontend/src/features/chat/runtime-provider.tsx
++++ b/studio/frontend/src/features/chat/runtime-provider.tsx
+@@ -191,6 +191,7 @@ import { temporaryCharacterChatRecord } from "@/features/characters/chat-runtime
+ import { useCharactersStore } from "@/features/characters/store";
+ import { takeTemporaryCharacterChat } from "@/features/characters/temporary-chat";
+ import { readThreadCreationClaim } from "./utils/chat-thread-creation-claim";
++import { endLeftTemporaryChats, endTemporaryChat, keepTemporaryChat } from "./utils/temporary-chat-end";
+ import { takeCarriedDraft } from "./utils/draft-project-pick";
+ import {
+   claimUntitledForkTitle,
+@@ -2169,6 +2170,7 @@ export async function persistTemporaryThread({
+     }));
+     await syncStoredChatMessages(threadId, records, { pruneMissing: false });
+     temporaryThreadCreation.delete(threadId);
++    keepTemporaryChat(threadId);
+     saveTemporaryChatSettings(threadId);
+     if (character) character.saved(scene);
+     return savedAttachmentOriginals(records);
+@@ -3452,6 +3454,10 @@ function ThreadAutoSwitch({
+       }
+       requestTemporaryPromptQueueStop();
+       const switchResult = aui.threads().switchToThread(threadId) as unknown;
++      // A failed switch leaves the chat open. Back still opens the nonce's own; the next new chat ends that one.
++      if (newThreadSwitchStateRef.current.nonceThread?.threadId !== mainThreadId) {
++        void Promise.resolve(switchResult).then(() => endTemporaryChat(mainThreadId), () => undefined);
++      }
+       if (
+         switchResult &&
+         typeof (switchResult as Promise<void>).then === "function"
+@@ -3603,6 +3609,8 @@ function ThreadNewChatSwitch({
+       recorded && recordedRemoteId && !isChatThreadDeleted(recordedRemoteId),
+     );
+     if (!returningToOwnChat) {
++      void endTemporaryChat(switchState.nonceThread?.threadId);
++      void endTemporaryChat(aui.threads().getState().mainThreadId);
+       switchState.nonceThread = null;
+       // Both drafts have no thread id, so setActiveThreadId cannot see this switch.
+       useChatRuntimeStore.getState().resetDraftChatSettings();
+@@ -4793,6 +4801,7 @@ export function ChatRuntimeProvider({
+   }, [modelType, onInitialHistoryReady, pairId, signalReady]);
+ 
+   const aui = useAui({});
++  useEffect(endLeftTemporaryChats, []);
+   useEffect(() => {
+     if (!initialThreadId && !newThreadNonce) {
+       newThreadSwitchStateRef.current.hasSwitched = true;
+diff --git a/studio/frontend/src/features/chat/utils/temporary-chat-end.ts b/studio/frontend/src/features/chat/utils/temporary-chat-end.ts
+new file mode 100644
+index 0000000000..25b754de71
+--- /dev/null
++++ b/studio/frontend/src/features/chat/utils/temporary-chat-end.ts
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { authFetch, hasAuthToken } from "@/features/auth";
++import { TEMPORARY_CHAT_PREFIX, browserAccountKey } from "@/lib/account-transition";
++import { isThreadIncognito } from "./chat-history-storage";
++
++const FIRST_RETRY_MS = 15_000;
++const LAST_RETRY_MS = 30 * 60_000;
++
++const open = new Set<string>();
++
++const keyOf = (id: string) => `${TEMPORARY_CHAT_PREFIX}${browserAccountKey()}:${id}`;
++
++/** The lock goes with the page, also in a crash, so a record without one is a chat that is gone. */
++export function holdTemporaryChat(id: string): void {
++  if (open.has(id)) return;
++  open.add(id);
++  const key = keyOf(id);
++  void navigator.locks
++    ?.request(key, () => {
++      if (open.has(id)) localStorage.setItem(key, "");
++      return new Promise(() => {});
++    })
++    .catch(() => undefined);
++}
++
++/** The chat was saved: what it left on disk is a saved chat's now. */
++export function keepTemporaryChat(id: string): void {
++  open.delete(id);
++  localStorage.removeItem(keyOf(id));
++}
++
++async function removeOutputs(ids: string[]): Promise<void> {
++  if (ids.length === 0 || !hasAuthToken()) return;
++  const keys = ids.map(keyOf);
++  const response = await authFetch("/api/chat/temporary/ended", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ ids }),
++    keepalive: true,
++  });
++  if (!response.ok) return;
++  const { kept } = (await response.json()) as { kept: string[] };
++  ids.forEach((id, i) => {
++    if (kept.includes(id)) return;
++    open.delete(id);
++    localStorage.removeItem(keys[i]);
++  });
++}
++
++export async function endTemporaryChat(id: string | undefined, retryMs = FIRST_RETRY_MS): Promise<void> {
++  if (!id || !open.has(id) || !isThreadIncognito(id)) return;
++  await removeOutputs([id]).catch(() => undefined);
++  // A reply still being written, or a file open on Windows.
++  if (open.has(id) && retryMs <= LAST_RETRY_MS) setTimeout(endTemporaryChat, retryMs, id, retryMs * 2);
++}
++
++/** For chats whose page went away without a sign; one open in another window keeps its lock. */
++export function endLeftTemporaryChats(): void {
++  const prefix = keyOf("");
++  for (const key of Object.keys(localStorage)) {
++    if (!key.startsWith(prefix)) continue;
++    void navigator.locks
++      ?.request(key, { ifAvailable: true }, (lock) =>
++        lock ? removeOutputs([key.slice(prefix.length)]) : undefined,
++      )
++      .catch(() => undefined);
++  }
++}
++
++if (typeof window !== "undefined") {
++  window.addEventListener("pagehide", (event) => {
++    // A persisted page can come back with its chat.
++    if (!event.persisted) void removeOutputs([...open].filter(isThreadIncognito)).catch(() => undefined);
++  });
++}
+diff --git a/studio/frontend/src/lib/account-transition.ts b/studio/frontend/src/lib/account-transition.ts
+index 05bd3fecae..fd4926d227 100644
+--- a/studio/frontend/src/lib/account-transition.ts
++++ b/studio/frontend/src/lib/account-transition.ts
+@@ -72,7 +72,9 @@ export const ACCOUNT_CHROME_KEYS = new Set([
+ export const ACCOUNT_CHROME_PREFIXES = [
+   "unsloth_web_update_dismissed:",
+ ] as const;
++export const TEMPORARY_CHAT_PREFIX = "unsloth_temporary_chat:";
+ export const ACCOUNT_KEYED_PREFIXES = [
++  TEMPORARY_CHAT_PREFIX,
+   "unsloth_scheduled_tasks_seen:",
+   "unsloth_scheduled_tasks_unseen:",
+   "unsloth_model_picker_intro_dismissed:",
+diff --git a/studio/frontend/tests/project-pick-keeps-attachments.test.ts b/studio/frontend/tests/project-pick-keeps-attachments.test.ts
+index 0882e7613a..a1f593cc0b 100644
+--- a/studio/frontend/tests/project-pick-keeps-attachments.test.ts
++++ b/studio/frontend/tests/project-pick-keeps-attachments.test.ts
+@@ -41,7 +41,7 @@ function chat(search: Search, detached = false) {
+   const threads = { isLoading: false, mainThreadId: "local" };
+   const aui = {
+     composer: () => ({ clearAttachments: async () => void (files = 0) }),
+-    threads: () => ({ switchToNewThread: async () => undefined }),
++    threads: () => ({ getState: () => threads, switchToNewThread: async () => undefined }),
+   };
+   const Switch = new Function(
+     "useAui",
+@@ -49,6 +49,7 @@ function chat(search: Search, detached = false) {
+     "useChatRuntimeStore",
+     "useEffect",
+     "requestTemporaryPromptQueueStop",
++    "endTemporaryChat",
+     "isChatThreadDeleted",
+     "takeCarriedDraft",
+     "openTemporaryCharacterChat",
+@@ -59,6 +60,7 @@ function chat(search: Search, detached = false) {
+     store,
+     run,
+     () => {},
++    () => {},
+     () => false,
+     draftPick.takeCarriedDraft,
+     async () => {},
+diff --git a/studio/frontend/tests/temporary-chat-end.test.ts b/studio/frontend/tests/temporary-chat-end.test.ts
+new file mode 100644
+index 0000000000..3d49672ddb
+--- /dev/null
++++ b/studio/frontend/tests/temporary-chat-end.test.ts
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import { TEMPORARY_CHAT_PREFIX, transitionBrowserAccount } from "../src/lib/account-transition.ts";
++import { readSrc } from "./helpers/kit.ts";
++import { loadWithStubs } from "./helpers/module-stubs.ts";
++
++type Page = {
++  holdTemporaryChat: (id: string) => void;
++  keepTemporaryChat: (id: string) => void;
++  endTemporaryChat: (id: string | undefined) => void;
++  endLeftTemporaryChats: () => void;
++  saved: Set<string>;
++  hide: (persisted?: boolean) => void;
++  die: () => void;
++};
++
++/** One browser: its storage and locks outlive the pages opened in it. */
++function browser(t: { mock: typeof test.mock }, { locks = true } = {}) {
++  t.mock.timers.enable({ apis: ["setTimeout"] });
++  const data = new Map<string, string>();
++  const storage = new Proxy(
++    {
++      setItem: (k: string, v: string) => void data.set(k, v),
++      removeItem: (k: string) => void data.delete(k),
++      getItem: (k: string) => data.get(k) ?? null,
++    },
++    { ownKeys: () => [...data.keys()], getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }) },
++  );
++  const held = new Map<string, object>();
++  const state = { account: "owner", kept: [] as string[], ok: true, token: true };
++  const asked: string[][] = [];
++  const define = (name: string, value: unknown) =>
++    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
++  define("localStorage", storage);
++
++  const open = (): Page => {
++    const page = {};
++    let onHide: (event: { persisted: boolean }) => void = () => undefined;
++    const request = async (name: string, options: unknown, run?: (lock: object | null) => unknown) => {
++      const work = (run ?? options) as (lock: object | null) => unknown;
++      if (held.has(name)) return run ? work(null) : undefined;
++      held.set(name, page);
++      try {
++        return await work({ name });
++      } finally {
++        if (held.get(name) === page) held.delete(name);
++      }
++    };
++    define("navigator", locks ? { locks: { request } } : {});
++    define("window", { addEventListener: (_: string, run: typeof onHide) => (onHide = run) });
++    const saved = new Set<string>();
++    const api = loadWithStubs<Page>(new URL("../src/features/chat/utils/temporary-chat-end.ts", import.meta.url), {
++      "@/features/auth": {
++        hasAuthToken: () => state.token,
++        authFetch: async (_url: string, init: { body: string; keepalive: boolean }) => {
++          assert.equal(init.keepalive, true);
++          asked.push(JSON.parse(init.body).ids);
++          return { ok: state.ok, json: async () => ({ kept: state.kept }) };
++        },
++      },
++      "@/lib/account-transition": { TEMPORARY_CHAT_PREFIX, browserAccountKey: () => state.account },
++      "./chat-history-storage": { isThreadIncognito: (id: string) => !saved.has(id) },
++    });
++    return {
++      ...api,
++      saved,
++      hide: (persisted = false) => onHide({ persisted }),
++      die: () => held.forEach((owner, name) => owner === page && held.delete(name)),
++    };
++  };
++  const settle = async () => {
++    for (let i = 0; i < 20; i++) await Promise.resolve();
++  };
++  return { open, state, asked, data, settle, storage };
++}
++
++const only = "unsloth_temporary_chat:owner:a";
++
++test("a chat that is over is ended once, and its record goes", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  assert.deepEqual([...b.data.keys()], [only]);
++  page.endTemporaryChat("a");
++  await b.settle();
++  page.endTemporaryChat("a");
++  page.endTemporaryChat(undefined);
++  page.endTemporaryChat("never-temporary");
++  page.hide();
++  await b.settle();
++  assert.deepEqual(b.asked, [["a"]]);
++  assert.equal(b.data.size, 0);
++});
++
++test("a closed or reloaded page ends its chats, one the browser may bring back does not", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  page.hide(true);
++  await b.settle();
++  assert.deepEqual(b.asked, []);
++  page.hide();
++  await b.settle();
++  assert.deepEqual(b.asked, [["a"]]);
++});
++
++test("a chat still open in another window is left alone, after a crash it is ended at the next start", async (t) => {
++  const b = browser(t);
++  const crashed = b.open();
++  crashed.holdTemporaryChat("a");
++  await b.settle();
++  const next = b.open();
++  next.endLeftTemporaryChats();
++  await b.settle();
++  assert.deepEqual(b.asked, []);
++  crashed.die();
++  next.endLeftTemporaryChats();
++  await b.settle();
++  assert.deepEqual(b.asked, [["a"]]);
++  assert.equal(b.data.size, 0);
++});
++
++test("a browser without locks cannot tell, so the next start ends nothing", async (t) => {
++  const b = browser(t, { locks: false });
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  b.open().endLeftTemporaryChats();
++  await b.settle();
++  assert.deepEqual(b.asked, []);
++  page.hide();
++  await b.settle();
++  assert.deepEqual(b.asked, [["a"]]);
++});
++
++test("a chat being saved, or saved, is never ended", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  page.saved.add("a");
++  page.endTemporaryChat("a");
++  page.hide();
++  page.keepTemporaryChat("a");
++  page.die();
++  b.open().endLeftTemporaryChats();
++  await b.settle();
++  assert.deepEqual(b.asked, []);
++  assert.equal(b.data.size, 0);
++});
++
++test("a kept chat is asked for again later, and stays on record until it is gone", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  b.state.kept = ["a"];
++  page.endTemporaryChat("a");
++  await b.settle();
++  t.mock.timers.tick(15_000);
++  await b.settle();
++  assert.equal(b.asked.length, 2);
++  assert.equal(b.data.size, 1);
++  b.state.kept = [];
++  t.mock.timers.tick(30_000);
++  await b.settle();
++  t.mock.timers.tick(10 ** 7);
++  await b.settle();
++  assert.equal(b.asked.length, 3);
++  assert.equal(b.data.size, 0);
++});
++
++test("a failed request or a signed-out page keeps the record for the next start", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  b.state.ok = false;
++  page.hide();
++  await b.settle();
++  b.state.token = false;
++  page.hide();
++  await b.settle();
++  assert.equal(b.asked.length, 1);
++  assert.equal(b.data.size, 1);
++});
++
++test("another account neither ends nor forgets the first account's chat", async (t) => {
++  const b = browser(t);
++  const page = b.open();
++  page.holdTemporaryChat("a");
++  await b.settle();
++  page.die();
++  b.state.account = "bob";
++  b.open().endLeftTemporaryChats();
++  await b.settle();
++  assert.deepEqual(b.asked, []);
++  const kept = new Map([[only, ""], ["unsloth_other", ""]]);
++  const storage = {
++    get length() { return kept.size; },
++    key: (i: number) => [...kept.keys()][i],
++    getItem: (k: string) => kept.get(k) ?? null,
++    setItem: (k: string, v: string) => void kept.set(k, v),
++    removeItem: (k: string) => void kept.delete(k),
++  };
++  const request = () => {
++    const r: { onsuccess?: () => void } = {};
++    queueMicrotask(() => r.onsuccess?.());
++    return r;
++  };
++  await transitionBrowserAccount("bob", "/chat", () => undefined, {
++    localStorage: storage, sessionStorage: { length: 0 }, indexedDB: { deleteDatabase: request }, location: { replace: () => undefined },
++  } as never, async () => undefined);
++  assert.ok(kept.has(only) && !kept.has("unsloth_other"));
++});
++
++test("saving keeps a chat, a start cleans up, and side chats are not held", () => {
++  const provider = readSrc("features/chat/runtime-provider.tsx");
++  assert.match(provider, /await syncStoredChatMessages\(threadId, records, \{ pruneMissing: false \}\);\s*temporaryThreadCreation\.delete\(threadId\);\s*keepTemporaryChat\(threadId\);/);
++  assert.match(provider, /useEffect\(endLeftTemporaryChats, \[\]\);/);
++  assert.match(
++    readSrc("features/chat/api/chat-adapter.ts"),
++    /if \(resolvedThreadId && temporaryChatField\.temporary_chat\) holdTemporaryChat\(resolvedThreadId\);/,
++  );
++});
+diff --git a/studio/frontend/tests/temporary-chat-settings.test.ts b/studio/frontend/tests/temporary-chat-settings.test.ts
+index 9c081a8e3f..edb288ef79 100644
+--- a/studio/frontend/tests/temporary-chat-settings.test.ts
++++ b/studio/frontend/tests/temporary-chat-settings.test.ts
+@@ -174,6 +174,7 @@ function persistWith(mod: Record<string, unknown>, ensureThreadRecord: (record:
+     unmarkThreadIncognito: () => events.push("saved"),
+     markThreadIncognito: () => events.push("temporary"),
+     temporaryThreadCreation: new Map(),
++    keepTemporaryChat: () => {},
+     temporaryCharacterChatRecord: () => null,
+     threadScopedSettingsSnapshot: mod.threadScopedSettingsSnapshot,
+     temporaryChatSettingsForRow: mod.temporaryChatSettingsForRow,
+@@ -221,12 +222,14 @@ function newChatSwitch(
+   store: unknown,
+   activeNonce: string | null,
+   nonceThread: { nonce: string; threadId: string } | null = null,
++  ended: unknown[] = [],
+ ) {
+   const threads = { isLoading: false, mainThreadId: "local" };
+   const scope = {
+     useAui: () => ({
+       composer: () => ({ clearAttachments: async () => undefined }),
+       threads: () => ({
++        getState: () => threads,
+         switchToNewThread: async () => undefined,
+         switchToThread: async () => undefined,
+         __internal_getAssistantRuntime: () => ({
+@@ -238,6 +241,7 @@ function newChatSwitch(
+     useChatRuntimeStore: store,
+     useEffect: (effect: () => void) => effect(),
+     requestTemporaryPromptQueueStop: () => {},
++    endTemporaryChat: (id: unknown) => ended.push(id),
+     isChatThreadDeleted: () => false,
+     takeCarriedDraft: () => false,
+     openTemporaryCharacterChat: async () => {},
+@@ -345,3 +349,49 @@ test("Back from another chat gives a temporary chat its settings back", async ()
+   chat.state().applyThreadScopedSettings("t11", chat.mod.takeTemporaryChatSettings("t11"), { temporary: true });
+   assert.deepEqual(chat.shown(), OWN);
+ });
++
++test("a chat ends when another new chat replaces it, not while Back can still open it", async () => {
++  const chat = await open("temporary-ends");
++  const store = Object.assign(() => undefined, { getState: chat.state });
++  const own = { nonce: "n1", threadId: "t12" };
++  const ends = (from: string | null, nonceThread: typeof own | null, to: string) => {
++    const ended: unknown[] = [];
++    newChatSwitch(store, from, nonceThread, ended)(to);
++    return ended.filter(Boolean);
++  };
++  assert.deepEqual(ends(null, own, "n1"), [], "Back");
++  // "local" is the chat on screen.
++  assert.deepEqual(ends("n1", own, "n2"), ["t12", "local"]);
++  assert.deepEqual(ends(null, null, "n3"), ["local"]);
++});
++
++test("opening a saved chat ends the temporary one, unless that failed or Back can still open it", async () => {
++  const from = provider.indexOf("function ThreadAutoSwitch({");
++  const source = stripTypeScriptTypes(provider.slice(from, provider.indexOf("\n}\n", from) + 2));
++  const ends = async (nonceThread: object | null, arrives = async () => {}) => {
++    const ended: unknown[] = [];
++    const scope = {
++      useAui: () => ({ threads: () => ({ switchToThread: arrives }) }),
++      useAuiState: (select: (state: object) => unknown) =>
++        select({ threads: { isLoading: false, mainThreadId: "t14" } }),
++      useChatActive: () => false,
++      useEffect: (effect: () => void) => effect(),
++      requestTemporaryPromptQueueStop: () => {},
++      endTemporaryChat: (id: unknown) => ended.push(id),
++      useChatRuntimeStore: { getState: () => ({ setActiveThreadId: () => {} }) },
++      MAX_PENDING_SAVED_THREAD_SWITCHES: 8,
++    };
++    const Switch = new Function(...Object.keys(scope), `${source}\nreturn ThreadAutoSwitch;`)(...Object.values(scope));
++    Switch({
++      threadId: "saved",
++      paused: false,
++      newThreadSwitchStateRef: { current: { attempt: 1, pendingSavedThreadIds: [], nonceThread } },
++    });
++    assert.deepEqual(ended, []);
++    await new Promise((resolve) => setTimeout(resolve));
++    return ended;
++  };
++  assert.deepEqual(await ends(null), ["t14"]);
++  assert.deepEqual(await ends({ nonce: "n1", threadId: "t14" }), []);
++  assert.deepEqual(await ends(null, () => Promise.reject(new Error("offline"))), []);
++});
