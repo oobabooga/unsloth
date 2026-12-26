@@ -1,0 +1,382 @@
+diff --git a/tests/test_short_launch_call_sites.py b/tests/test_short_launch_call_sites.py
+new file mode 100644
+index 0000000000..3e8a75da8b
+--- /dev/null
++++ b/tests/test_short_launch_call_sites.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
++"""RoPE, SwiGLU and large head attention hand launch_eager what Triton's own launch would bind. launch() falls back
++to the slow path without a word when the constexprs are not the tail of the signature, so check that here, no GPU needed."""
++
++import contextlib
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("triton")
++from unsloth.kernels import large_head_attention as LH  # noqa: E402
++from unsloth.kernels import rope_embedding as ROPE  # noqa: E402
++from unsloth.kernels import swiglu as GLU  # noqa: E402
++
++
++@pytest.fixture
++def calls(monkeypatch):
++    seen = []
++
++    def record(kernel, grid, args, n_tensors, constexprs, device, **options):
++        names = list(kernel.arg_names)
++        assert set(names[len(args) :]) == set(constexprs), names[len(args) :]
++        assert all(isinstance(a, torch.Tensor) for a in args[:n_tensors])
++        assert all(type(g) is int for g in grid)
++        assert set(options) <= {"num_warps", "num_stages", "enable_fp_fusion"}
++        seen.append((kernel, dict(zip(names, args))))
++
++    for module in (LH, ROPE, GLU):
++        monkeypatch.setattr(module, "launch_eager", record)
++        if hasattr(module, "torch_gpu_device"):
++            monkeypatch.setattr(module, "torch_gpu_device", lambda d: contextlib.nullcontext())
++    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
++    return seen
++
++
++def test_rope(calls):
++    q, k = torch.randn(2, 8, 5, 64), torch.randn(2, 4, 5, 64)
++    cos, sin = torch.randn(5, 64), torch.randn(5, 64)
++    for key in (k, None):
++        ROPE._rope_launch(q, q, key, key, cos, sin, None, False, False, True, ROPE._eager_kernel)
++    (kernel, bound), (_, alone) = calls
++    assert bound["Q"] is q and bound["K"] is k and bound["cos"] is cos and bound["sin"] is sin
++    assert bound["n_heads_K"] == 4 and alone["n_heads_K"] == 0
++
++
++def test_rope_with_a_wrapper_keeps_triton(calls):
++    q, cos, seen = torch.randn(1, 2, 3, 8), torch.randn(3, 8), []
++
++    class Wrapped:
++        def __getitem__(self, grid):
++            return lambda *a, **k: seen.append((grid, len(a), k))
++
++    ROPE._rope_launch(
++        q, q, None, None, cos, cos, None, False, False, True, lambda kernel: Wrapped()
++    )
++    assert not calls and len(seen) == 1 and seen[0][2]["enable_fp_fusion"] is True
++
++
++def test_swiglu(calls):
++    x = torch.empty(4, 32, device = "meta")
++    GLU.swiglu_fg_kernel(x, x)
++    GLU.swiglu_DWf_DW_dfg_kernel(x, x, x)
++    assert [c[0] for c in calls] == [GLU._fg_kernel, GLU._DWf_DW_dfg_kernel]
++
++
++def test_large_head_attention(calls, monkeypatch):
++    tile = (32, 32, 4, 1)
++    monkeypatch.setattr(LH, "_tiles", lambda device, D: dict(fwd = tile, dkdv = tile, dq = tile))
++    monkeypatch.setattr(LH, "_dkdv_splits", lambda *a: 1)
++    q, k = torch.randn(1, 2, 6, 512), torch.randn(1, 1, 6, 512)
++    lo, hi = torch.zeros(1, 6, dtype = torch.int32), torch.arange(6, dtype = torch.int32)[None]
++    o, lse = LH._fwd_impl(q, k, k, lo, hi, 0.1)
++    LH._bwd_impl(o, q, k, k, o, lse, lo, hi, 0.1)
++    want = [LH._lh_fwd.fn, LH._lh_bwd_pre, LH._lh_bwd_dkdv.fn, LH._lh_bwd_dq.fn]
++    assert [c[0] for c in calls] == want
+diff --git a/tests/test_triton_fp_fusion.py b/tests/test_triton_fp_fusion.py
+index 93aaf1025b..650424fe7f 100644
+--- a/tests/test_triton_fp_fusion.py
++++ b/tests/test_triton_fp_fusion.py
+@@ -55,9 +55,9 @@ def _launch_sites():
+             if (
+                 isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)
+-                and node.func.id == helper
++                and node.func.id in (helper, "launch_eager")
+             ):
+-                yield f"{rel}:{node.lineno}:{helper}", node
++                yield f"{rel}:{node.lineno}:{node.func.id}", node
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+                 # Not launches: `refs[1]()` (a launch always passes arguments) and `table["name"](...)`
+                 # (a grid is a tuple or callable, never a string key).
+diff --git a/tests/test_triton_launch.py b/tests/test_triton_launch.py
+index d06825036a..f7b9407b26 100644
+--- a/tests/test_triton_launch.py
++++ b/tests/test_triton_launch.py
+@@ -135,6 +135,10 @@ def test_relaunch_repeats_the_entry_and_yields_to_hooks(monkeypatch):
+         pytest.skip("no fast launch entry on this build")
+     y = torch.randn(64, device = "cuda")
+     out = torch.empty(64, device = "cuda")
++    if triton_launch._HIP:
++        # ROCm: relaunch() cannot see the storage sizes, so callers go through launch().
++        assert not triton_launch.relaunch(entry, grid, x.device.index, (y, y, out, 64, 2))
++        return
+     assert triton_launch.relaunch(entry, grid, x.device.index, (y, y, out, 64, 2))
+     torch.testing.assert_close(out, y * 2)
+     # A profiler hook must see every launch, so relaunch defers to Triton's path.
+diff --git a/unsloth/kernels/large_head_attention.py b/unsloth/kernels/large_head_attention.py
+index 73c1afd9eb..a01ce6c93f 100644
+--- a/unsloth/kernels/large_head_attention.py
++++ b/unsloth/kernels/large_head_attention.py
+@@ -16,6 +16,14 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++try:
++    from .triton_launch import launch_eager
++except ImportError:  # this file loaded on its own
++
++    def launch_eager(kernel, grid, args, n_tensors, constexprs, device, **options):
++        kernel[grid](*args, **constexprs, **options)
++
++
+ try:
+     from triton.tools.tensor_descriptor import TensorDescriptor
+ except ImportError:  # Triton < 3.4
+@@ -785,10 +793,21 @@ def _launch(kernel, grid, tile, *args, **kwargs):
+     if tile is not None:
+         bm, bn, w, st = tile
+         try:
+-            return kernel.fn[grid(bm, bn)](
+-                *args, BLOCK_M = bm, BLOCK_N = bn, num_warps = w, num_stages = st, **kwargs
++            fusion = kwargs.pop("enable_fp_fusion")
++            launch_eager(
++                kernel.fn,
++                grid(bm, bn),
++                args,
++                0,
++                dict(kwargs, BLOCK_M = bm, BLOCK_N = bn),
++                args[0].device,
++                num_warps = w,
++                num_stages = st,
++                enable_fp_fusion = fusion,
+             )
++            return
+         except triton.runtime.errors.OutOfResources:
++            kwargs["enable_fp_fusion"] = fusion
+             index = args[0].device.index
+             _TILE_CLASS[index if index is not None else torch.cuda.current_device()] = None
+     return kernel[lambda meta: grid(meta["BLOCK_M"], meta["BLOCK_N"])](*args, **kwargs)
+@@ -952,20 +971,25 @@ def _bwd_impl(do, q, k, v, o, lse, lo, hi, scale):
+     qlo = torch.searchsorted(hi, positions, out_int32 = True)
+     qhi = torch.searchsorted(lo, positions, right = True, out_int32 = True) - 1
+     with torch.cuda.device(q.device):
+-        _lh_bwd_pre[(triton.cdiv(S, 16), B * H)](
+-            o,
+-            do,
+-            delta,
+-            o.stride(0),
+-            o.stride(1),
+-            o.stride(2),
+-            do.stride(0),
+-            do.stride(1),
+-            do.stride(2),
+-            H,
+-            S,
+-            HEAD_DIM = D,
+-            BLOCK_M = 16,
++        launch_eager(
++            _lh_bwd_pre,
++            (triton.cdiv(S, 16), B * H),
++            (
++                o,
++                do,
++                delta,
++                o.stride(0),
++                o.stride(1),
++                o.stride(2),
++                do.stride(0),
++                do.stride(1),
++                do.stride(2),
++                H,
++                S,
++            ),
++            3,
++            dict(HEAD_DIM = D, BLOCK_M = 16),
++            q.device,
+             num_warps = 4,
+             enable_fp_fusion = True,
+         )
+diff --git a/unsloth/kernels/rope_embedding.py b/unsloth/kernels/rope_embedding.py
+index 40b1323a68..85413d2f80 100644
+--- a/unsloth/kernels/rope_embedding.py
++++ b/unsloth/kernels/rope_embedding.py
+@@ -28,6 +28,7 @@ from .rms_layernorm import (
+     _tag_compile_cache,
+     _traced_kernel,
+ )
++from .triton_launch import launch_eager
+ 
+ 
+ @triton.jit
+@@ -498,7 +499,8 @@ def _rope_launch(Q, Q_out, K, K_out, cos, sin, rope_ptr, has_indices, backward,
+         and (K_out is K or _fixed_layout(K_out))
+         else _rope_embedding_QK_strided
+     )
+-    wrap(kernel)[(batch * seq_len, n_groups_Q + n_groups_K)](
++    grid = (batch * seq_len, n_groups_Q + n_groups_K)
++    args = (
+         Q,
+         Q_out,
+         K,
+@@ -528,6 +530,8 @@ def _rope_launch(Q, Q_out, K, K_out, cos, sin, rope_ptr, has_indices, backward,
+         n_heads_Q,
+         n_heads_K,
+         n_groups_Q,
++    )
++    constexprs = dict(
+         half_head_dim = half_head_dim,
+         BACKWARD_PASS = bool(backward),
+         HAS_ROPE_INDICES = bool(has_indices),
+@@ -538,9 +542,12 @@ def _rope_launch(Q, Q_out, K, K_out, cos, sin, rope_ptr, has_indices, backward,
+         BLOCK_SIZE = BLOCK_SIZE,
+         EVICT_INDICES = _eviction_hints_ok(Q.device) if has_indices else False,
+         BF16_FMA_FP32 = Q.device.type == "xpu",
+-        num_warps = _rope_num_warps(Q.device),
+-        enable_fp_fusion = True,
+     )
++    options = dict(num_warps = _rope_num_warps(Q.device), enable_fp_fusion = True)
++    if wrap is _eager_kernel:
++        launch_eager(kernel, grid, args, 4, constexprs, Q.device, **options)
++    else:
++        wrap(kernel)[grid](*args, **constexprs, **options)
+ 
+ 
+ def _rope_rows(Q, Q_out, cos, sin, backward, wrap):
+diff --git a/unsloth/kernels/swiglu.py b/unsloth/kernels/swiglu.py
+index 04c19ef7e3..e7ebfe3c59 100644
+--- a/unsloth/kernels/swiglu.py
++++ b/unsloth/kernels/swiglu.py
+@@ -12,6 +12,7 @@
+ import triton
+ import triton.language as tl
+ import torch
++from .triton_launch import launch_eager
+ from .utils import calculate_settings, torch_gpu_device
+ 
+ # signed int32 max is 2**31-1, so num_elements cannot exceed 2**31.
+@@ -57,15 +58,17 @@ def swiglu_fg_kernel(e, g):
+     g = g.contiguous()
+     n_elements = e.numel()
+     h = torch.empty(e.shape, dtype = e.dtype, device = e.device)
+-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+     with torch_gpu_device(e.device):
+-        _fg_kernel[grid](
+-            e,
+-            g,
+-            h,
+-            n_elements,
+-            BLOCK_SIZE = BLOCK_SIZE,
+-            LONG_INDEXING = 0 if n_elements <= INT32_SAFETY_BUFFER else 1,
++        launch_eager(
++            _fg_kernel,
++            (triton.cdiv(n_elements, BLOCK_SIZE),),
++            (e, g, h, n_elements),
++            3,
++            dict(
++                BLOCK_SIZE = BLOCK_SIZE,
++                LONG_INDEXING = 0 if n_elements <= INT32_SAFETY_BUFFER else 1,
++            ),
++            e.device,
+             enable_fp_fusion = True,
+         )
+     return h
+@@ -145,15 +148,17 @@ def swiglu_DWf_DW_dfg_kernel(DW, e, g):
+     e_c = e if e.is_contiguous() else e.contiguous()
+     g_c = g if g.is_contiguous() else g.contiguous()
+     n_elements = e_c.numel()
+-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+     with torch_gpu_device(e_c.device):
+-        _DWf_DW_dfg_kernel[grid](
+-            DW_c,
+-            e_c,
+-            g_c,
+-            n_elements,
+-            BLOCK_SIZE = BLOCK_SIZE,
+-            LONG_INDEXING = 0 if n_elements <= INT32_SAFETY_BUFFER else 1,
++        launch_eager(
++            _DWf_DW_dfg_kernel,
++            (triton.cdiv(n_elements, BLOCK_SIZE),),
++            (DW_c, e_c, g_c, n_elements),
++            3,
++            dict(
++                BLOCK_SIZE = BLOCK_SIZE,
++                LONG_INDEXING = 0 if n_elements <= INT32_SAFETY_BUFFER else 1,
++            ),
++            e_c.device,
+             enable_fp_fusion = True,
+         )
+     if DW_c is not DW:
+diff --git a/unsloth/kernels/triton_launch.py b/unsloth/kernels/triton_launch.py
+index 513b6bc00c..f9e6c5411f 100644
+--- a/unsloth/kernels/triton_launch.py
++++ b/unsloth/kernels/triton_launch.py
+@@ -27,6 +27,7 @@ except ImportError:
+ 
+ __all__ = [
+     "launch",
++    "launch_eager",
+     "relaunch",
+     "tag_compile_cache",
+     "sync_compile_cache_tag_to_workers",
+@@ -52,6 +53,7 @@ _ENABLED = (
+     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
+ )
+ _CACHE = {}
++_KERNELS = {}  # keeps every cached kernel alive: the key holds its id (hashing a JITFunction runs Python code)
+ _knobs = getattr(triton, "knobs", None)
+ 
+ 
+@@ -102,22 +104,26 @@ def relaunch(entry, grid, device_index, args):
+     return True
+ 
+ 
++def _number_key(arg):
++    return (arg == 1, arg & 15, arg < (1 << 31)) if type(arg) is int else type(arg)
++
++
+ def launch(kernel, grid, args, n_tensors, constexprs, device_index, **options):
+     """kernel[grid](*args, **constexprs, **options) on the current stream of device_index, which
+     must be the current device. args are the runtime arguments in signature order, before every
+-    constexpr: n_tensors tensors, then integers or floats. Returns the cache entry relaunch() takes, or None (always on ROCm,
+-    so callers keep no plan, and no tensors with it, that relaunch() would refuse)."""
++    constexpr: n_tensors tensors, then numbers and tensors in any order. Returns the cache entry relaunch() takes, or
++    None (always on ROCm, so callers keep no plan, and no tensors with it, that relaunch() would refuse)."""
+     global _ENABLED
+     if _ENABLED and not _hooks_set():
+         key = (
+-            kernel,
++            id(kernel),
+             device_index,
+             tuple(constexprs.values()),
+             tuple(options.values()),
+             tuple(map(_tensor_key, args[:n_tensors])),
+             tuple(
+                 [
+-                    (arg == 1, arg & 15, arg < (1 << 31)) if type(arg) is int else type(arg)
++                    _tensor_key(arg) if isinstance(arg, torch.Tensor) else _number_key(arg)
+                     for arg in args[n_tensors:]
+                 ]
+             ),
+@@ -149,6 +155,7 @@ def launch(kernel, grid, args, n_tensors, constexprs, device_index, **options):
+             names = kernel.arg_names[len(args) :]
+             if len(names) == len(constexprs):
+                 compiled.run  # loads the module now, so the fast path never does
++                _KERNELS[id(kernel)] = kernel
+                 entry = _CACHE[key] = (compiled, tuple(constexprs[name] for name in names))
+                 return None if _HIP else entry
+         return None
+@@ -156,6 +163,16 @@ def launch(kernel, grid, args, n_tensors, constexprs, device_index, **options):
+     return None
+ 
+ 
++def launch_eager(kernel, grid, args, n_tensors, constexprs, device, **options):
++    """launch() for a plain call on a GPU, kernel[grid] while compiling and everywhere else."""
++    # is_compiling first: Dynamo must not read (and guard on) the mutable _ENABLED.
++    if not torch.compiler.is_compiling() and _ENABLED and device.type == "cuda":
++        if isinstance(kernel, triton.runtime.jit.JITFunction):
++            launch(kernel, grid, args, n_tensors, constexprs, device.index, **options)
++            return
++    kernel[grid](*args, **constexprs, **options)
++
++
+ try:
+     from unsloth_zoo.torch_config import set_torch_config
+ except Exception:  # older unsloth_zoo: current thread only
