@@ -1,0 +1,369 @@
+diff --git a/scripts/unsloth/test-vulkan-conv3d.cpp b/scripts/unsloth/test-vulkan-conv3d.cpp
+new file mode 100644
+index 00000000..1c1bdbb4
+--- /dev/null
++++ b/scripts/unsloth/test-vulkan-conv3d.cpp
+@@ -0,0 +1,218 @@
++// 3D convolutions of the video decoders on a Vulkan device, cut into strips of output rows (SD_VULKAN_CONV3D_STRIPS).
++// Without arguments: every case against double precision with the strips off and on, and the graphs of real decoder
++// layers, which must not need ggml's direct 3D kernel or a matrix larger than a strip may be.
++// --time NAME prints milliseconds and TFLOPS of one real layer with the strips that the environment asks for.
++#include "core/ggml_extend.h"
++#include "core/ggml_extend_backend.h"
++#include "core/ggml_extensions.h"
++#include "core/ggml_runner.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++static void strips(const char* mib) {
++#ifdef _WIN32
++    _putenv_s("SD_VULKAN_CONV3D_STRIPS", mib ? mib : "");
++#else
++    mib ? setenv("SD_VULKAN_CONV3D_STRIPS", mib, 1) : unsetenv("SD_VULKAN_CONV3D_STRIPS");
++#endif
++}
++
++struct Case {
++    const char* name;
++    int64_t w, h, d, ic, oc;  // input size with the frames that the causal padding adds
++    int kernel, stride, pad;
++    const char* mib;
++};
++
++struct Graph {
++    ggml_context* ctx;
++    ggml_tensor *x, *w, *out;
++    ggml_cgraph* graph;
++    ggml_backend_buffer_t inputs = nullptr;
++
++    Graph(ggml_backend_t gpu, const Case& c, bool allocate) {
++        ctx = ggml_init({4096 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4096, false), nullptr, true});
++        x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.w, c.h, c.d, c.ic);
++        w   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.kernel, c.kernel, c.kernel, c.ic * c.oc);
++        if (allocate) inputs = ggml_backend_alloc_ctx_tensors(ctx, gpu);
++        GGMLRunnerContext runner;
++        runner.backend  = gpu;
++        runner.ggml_ctx = ctx;
++        out = ggml_ext_conv_3d(&runner, x, w, nullptr, c.ic, c.stride, c.stride, 1, c.pad, c.pad, 0, 1, 1, 1, false, false);
++        ggml_set_output(out);
++        graph = ggml_new_graph_custom(ctx, 4096, false);
++        ggml_build_forward_expand(graph, out);
++    }
++    ~Graph() {
++        if (inputs) ggml_backend_buffer_free(inputs);
++        ggml_free(ctx);
++    }
++    int count(ggml_op op, size_t* largest = nullptr) const {
++        int n = 0;
++        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++            const auto* node = ggml_graph_node(graph, i);
++            if (node->op != op) continue;
++            ++n;
++            if (largest) *largest = std::max(*largest, ggml_nbytes(node));
++        }
++        return n;
++    }
++};
++
++static bool fill(Graph& g, std::vector<float>& x, std::vector<ggml_fp16_t>& w) {
++    if (!g.inputs) return false;
++    std::mt19937 rng(7);
++    std::normal_distribution<float> normal(0.f, 1.f);
++    std::vector<float> some(1 << 20);
++    for (auto& v : some) v = normal(rng);
++    x.resize(ggml_nelements(g.x));
++    w.resize(ggml_nelements(g.w));
++    const float scale = 1.f / std::sqrt(float(g.w->ne[0] * g.w->ne[1] * g.w->ne[2] * g.x->ne[3]));
++    for (size_t i = 0; i < x.size(); ++i) x[i] = some[(i * 7 + i / 1048573) & (some.size() - 1)];
++    for (size_t i = 0; i < w.size(); ++i) w[i] = ggml_fp32_to_fp16(scale * some[(i * 5 + i / 1048571) & (some.size() - 1)]);
++    ggml_backend_tensor_set(g.x, x.data(), 0, ggml_nbytes(g.x));
++    ggml_backend_tensor_set(g.w, w.data(), 0, ggml_nbytes(g.w));
++    return true;
++}
++
++// Relative error against double precision over a sample of the output values.
++static double error(const Case& c, const Graph& g, const std::vector<float>& x, const std::vector<ggml_fp16_t>& w, const std::vector<float>& got) {
++    double num = 0, den = 0;
++    const int64_t *ne = g.out->ne, k = c.kernel;
++    for (int64_t i = 0; i < (int64_t)got.size(); i += 97) {
++        const int64_t ow = i % ne[0], oh = i / ne[0] % ne[1], od = i / (ne[0] * ne[1]) % ne[2], oc = i / (ne[0] * ne[1] * ne[2]);
++        double sum = 0;
++        for (int64_t ic = 0; ic < c.ic; ++ic)
++            for (int64_t z = 0; z < k; ++z)
++                for (int64_t y = 0; y < k; ++y)
++                    for (int64_t v = 0; v < k; ++v) {
++                        const int64_t iw = ow * c.stride + v - c.pad, ih = oh * c.stride + y - c.pad;
++                        if (iw < 0 || ih < 0 || iw >= c.w || ih >= c.h) continue;
++                        sum += double(x[((ic * c.d + od + z) * c.h + ih) * c.w + iw]) *
++                               ggml_fp16_to_fp32(w[(((oc * c.ic + ic) * k + z) * k + y) * k + v]);
++                    }
++        num += (got[i] - sum) * (got[i] - sum);
++        den += sum * sum;
++    }
++    return std::sqrt(num / den);
++}
++
++static bool compute(ggml_backend_t gpu, ggml_backend_t cpu, Graph& g, std::vector<float>* got, double* ms) {
++    ggml_backend_t backends[] = {gpu, cpu};
++    auto sched                = ggml_backend_sched_new(backends, nullptr, 2, 4096, false, true);
++    bool ok                   = ggml_backend_sched_alloc_graph(sched, g.graph);
++    std::vector<double> times;
++    for (int r = 0; ok && r < (ms ? 4 : 1); ++r) {
++        const auto start = std::chrono::steady_clock::now();
++        ok               = ggml_backend_sched_graph_compute(sched, g.graph) == GGML_STATUS_SUCCESS;
++        ggml_backend_sched_synchronize(sched);
++        times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
++    }
++    if (ok && got) {
++        got->resize(ggml_nelements(g.out));
++        ggml_backend_tensor_get(g.out, got->data(), 0, ggml_nbytes(g.out));
++    }
++    if (ok && ms) *ms = *std::min_element(times.begin(), times.end());
++    ggml_backend_sched_free(sched);
++    return ok;
++}
++
++static const Case small[] = {
++    {"causal", 66, 50, 6, 64, 48, 3, 1, 0, "4"},
++    {"padded", 64, 45, 5, 64, 32, 3, 1, 1, "4"},
++    {"one-row-strips", 40, 9, 7, 96, 32, 3, 1, 1, "1"},
++    {"stride", 41, 41, 4, 64, 64, 3, 2, 0, "1"},
++    {"stride-padded", 40, 40, 4, 64, 64, 3, 2, 1, "1"},
++    {"time-only", 48, 47, 5, 64, 64, 1, 1, 0, "1"},
++};
++
++// Layers of the default clips: LTX-2.5 and Wan 2.2 5B at 1280x704, LTX with 4 latent frames at a time or whole.
++static const Case layers[] = {
++    {"ltx-1024-4096", 40, 22, 18, 1024, 4096, 3, 1, 1, nullptr},
++    {"ltx-512-tile", 160, 88, 18, 512, 512, 3, 1, 1, nullptr},
++    {"ltx-256-tile", 160, 88, 34, 256, 256, 3, 1, 1, nullptr},
++    {"ltx-128-tile", 320, 176, 34, 128, 128, 3, 1, 1, nullptr},
++    {"wan-1024-512", 322, 178, 6, 1024, 512, 3, 1, 0, nullptr},
++    {"wan-256", 642, 354, 6, 256, 256, 3, 1, 0, nullptr},
++    {"ltx-512-clip", 160, 88, 63, 512, 512, 3, 1, 1, nullptr},
++    {"ltx-128-clip", 320, 176, 123, 128, 128, 3, 1, 1, nullptr},
++    // Its whole matrix (408 MB) is too large for software Vulkan, so this one is checked without a graphics card too.
++    {"small-buffer", 160, 88, 10, 64, 64, 3, 1, 1, "64"},
++};
++
++int main(int argc, char** argv) {
++    const char* time = argc > 2 && !std::strcmp(argv[1], "--time") ? argv[2] : nullptr;
++    ggml_backend_load_all();
++    auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    bool ok = true, found = false;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        auto dev = ggml_backend_dev_get(i);
++        if (std::string(ggml_backend_dev_name(dev)).rfind("Vulkan", 0) != 0) continue;
++        auto gpu = ggml_backend_dev_init(dev, nullptr);
++        if (!gpu) continue;
++        found = true;
++        sd_ggml_register_extensions(gpu);
++        const bool amd = sd_ggml_vulkan_has_amd_kernels(gpu);
++        std::printf("device %s amd-kernels=%d\n", ggml_backend_dev_description(dev), int(amd));
++        for (const auto& c : layers) {
++            if (time && std::strcmp(time, c.name)) continue;
++            if (time) {
++                Graph g(gpu, c, true);
++                std::vector<float> x;
++                std::vector<ggml_fp16_t> w;
++                double ms        = 0;
++                const bool run   = fill(g, x, w) && compute(gpu, cpu, g, nullptr, &ms);
++                const double ops = 2.0 * ggml_nelements(g.out) * c.ic * c.kernel * c.kernel * c.kernel;
++                std::printf("TIME %s strips=%d direct=%d ms=%.1f tflops=%.2f %s\n", c.name, g.count(GGML_OP_IM2COL_3D),
++                            g.count(GGML_OP_CONV_3D), ms, ops / ms / 1e9, run ? "PASS" : "FAIL");
++                ok &= run;
++                continue;
++            }
++            // What the graph looks like, for a device whose buffers can hold the activations at all.
++            const char* mib = c.mib || amd ? c.mib : "1024";
++            strips(mib);
++            Graph g(gpu, c, false);
++            if (!ggml_backend_supports_op(gpu, ggml_scale(g.ctx, g.x, 2.f)) || !ggml_backend_supports_op(gpu, ggml_scale(g.ctx, g.out, 2.f))) {
++                std::printf("GRAPH %s SKIP: larger than a buffer of this device\n", c.name);
++                continue;
++            }
++            size_t largest   = 0;
++            const int cut    = g.count(GGML_OP_IM2COL_3D, &largest);
++            const int direct = g.count(GGML_OP_CONV_3D);
++            const bool good  = cut > 1 && direct == 0 && largest <= size_t(mib ? std::atoi(mib) : 1024) << 20;
++            std::printf("GRAPH %s strips=%d direct=%d largest=%.0f MiB %s\n", c.name, cut, direct, largest / 1048576.0, good ? "PASS" : "FAIL");
++            ok &= good;
++        }
++        if (time) continue;
++        for (const auto& c : small) {
++            std::vector<float> x, whole, cut;
++            std::vector<ggml_fp16_t> w;
++            strips("0");
++            Graph a(gpu, c, true);
++            bool good = fill(a, x, w) && compute(gpu, cpu, a, &whole, nullptr);
++            strips(c.mib);
++            Graph b(gpu, c, true);
++            good          = good && fill(b, x, w) && compute(gpu, cpu, b, &cut, nullptr);
++            const int n   = b.count(GGML_OP_IM2COL_3D);
++            const double e0 = good ? error(c, a, x, w, whole) : -1, e1 = good ? error(c, b, x, w, cut) : -1;
++            float apart = 0;
++            for (size_t k = 0; good && k < cut.size(); ++k) apart = std::max(apart, std::fabs(cut[k] - whole[k]));
++            good = good && n > 1 && a.count(GGML_OP_IM2COL_3D) <= 1 && e1 < std::max(2e-3, 1.5 * e0);
++            std::printf("RESULT %s strips=%d error whole=%.2e cut=%.2e largest-difference=%.2e %s\n", c.name, n, e0, e1, apart, good ? "PASS" : "FAIL");
++            ok &= good;
++        }
++        ggml_backend_free(gpu);
++    }
++    ggml_backend_free(cpu);
++    if (!found) std::printf("no Vulkan device\n");
++    return !found ? 3 : ok ? 0 : 1;
++}
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 371a0c14..9e3d5c9d 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <stdexcept>
+@@ -9,6 +10,7 @@
+ #include <vector>
+ 
+ #include "core/ggml_extend_backend.h"
++#include "core/ggml_extensions.h"
+ #include "core/ggml_runner.h"
+ 
+ ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+@@ -498,6 +500,95 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
+     return x;
+ }
+ 
++// Whether the backend runs every node that produces root. The walk stops at x and w.
++static bool graph_supported(ggml_backend_t backend, ggml_tensor* root, ggml_tensor* x, ggml_tensor* w) {
++    std::vector<ggml_tensor*> nodes{root};
++    for (size_t i = 0; i < nodes.size(); ++i) {
++        auto node = nodes[i];
++        if (node == x || node == w) {
++            continue;
++        }
++        if (!ggml_backend_supports_op(backend, node)) {
++            return false;
++        }
++        for (auto source : node->src) {
++            if (source != nullptr) {
++                nodes.push_back(source);
++            }
++        }
++    }
++    return true;
++}
++
++// A 3D convolution as im2col + matrix product over strips of output rows, or nullptr when it is not cut.
++// The whole im2col matrix of a video decoder, 27 times its input, is larger than a Vulkan buffer may be. ggml's direct
++// 3D kernel takes over then, and one dispatch of it holds a whole layer of the clip.
++// SD_VULKAN_CONV3D_STRIPS=N sets the size of a strip's matrix in MiB on every Vulkan device, 0 turns the strips off.
++static ggml_tensor* conv_3d_strips(GGMLRunnerContext* runner_ctx,
++                                   ggml_tensor* x,
++                                   ggml_tensor* w,
++                                   int64_t IC,
++                                   int s0,
++                                   int s1,
++                                   int s2,
++                                   int p0,
++                                   int p1,
++                                   int p2,
++                                   int d0,
++                                   int d1,
++                                   int d2) {
++    auto backend = runner_ctx->backend;
++    if (backend == nullptr || !sd_backend_is(backend, "Vulkan") || w->type != GGML_TYPE_F16 || x->type != GGML_TYPE_F32) {
++        return nullptr;
++    }
++    const char* env   = std::getenv("SD_VULKAN_CONV3D_STRIPS");
++    const int64_t mib = env != nullptr ? std::atoll(env) : (sd_ggml_vulkan_has_amd_kernels(backend) ? 1024 : 0);
++    if (mib <= 0) {
++        return nullptr;
++    }
++    // Multiply-adds of one matrix product, to keep every dispatch far below the timeout.
++    constexpr int64_t max_macs = 1000LL * 1000 * 1000 * 1000;
++
++    auto extent = [](int64_t in, int64_t k, int s, int p, int d) { return (in + 2 * p - d * (k - 1) - 1) / s + 1; };
++    const int64_t OC = w->ne[3] / IC, N = x->ne[3] / IC;
++    if (N != 1) {
++        return nullptr;
++    }
++    const int64_t OW = extent(x->ne[0], w->ne[0], s0, p0, d0);
++    const int64_t OH = extent(x->ne[1], w->ne[1], s1, p1, d1);
++    const int64_t OD = extent(x->ne[2], w->ne[2], s2, p2, d2);
++    // Values of the im2col matrix behind one output row.
++    const int64_t row  = OW * OD * IC * w->ne[0] * w->ne[1] * w->ne[2];
++    const int64_t rows = std::max<int64_t>(1, std::min(mib * 1024 * 1024 / (row * 2), max_macs / (row * OC)));
++    if (rows >= OH) {
++        return nullptr;
++    }
++
++    // Every strip is written to its place in the output. Joining them with ggml_concat would hold the output twice.
++    auto ctx  = runner_ctx->ggml_ctx;
++    auto w2d  = ggml_reshape_2d(ctx, w, IC * w->ne[0] * w->ne[1] * w->ne[2], OC);
++    auto out  = ggml_repeat_4d(ctx, ggml_view_1d(ctx, x, 1, 0), OW, OH, OD, OC);
++    auto last = out;
++    for (int64_t y = 0; y < OH; y += rows) {
++        // Input rows of this strip. Only the first and the last strip reach into the padding.
++        const int64_t top    = y * s1 - p1;
++        const int64_t bottom = (std::min(OH, y + rows) - 1) * s1 - p1 + d1 * (w->ne[1] - 1) + 1;
++        const int64_t above  = std::max<int64_t>(0, -top);
++        const int64_t below  = std::max<int64_t>(0, bottom - x->ne[1]);
++        auto input           = ggml_ext_slice(runner_ctx, x, 1, top + above, bottom - below, above + below > 0);
++        input                = ggml_ext_pad_ext(runner_ctx, input, 0, 0, (int)above, (int)below, 0, 0, 0, 0);
++        auto matrix          = ggml_im2col_3d(ctx, w, input, IC, s0, s1, s2, p0, 0, p2, d0, d1, d2, GGML_TYPE_F16);
++        auto strip           = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, matrix, matrix->ne[0], matrix->ne[1] * matrix->ne[2] * matrix->ne[3]), w2d);
++        strip                = ggml_reshape_4d(ctx, strip, OW, matrix->ne[2], OD, OC);
++        auto place           = ggml_view_4d(ctx, last, OW, matrix->ne[2], OD, OC, out->nb[1], out->nb[2], out->nb[3], y * out->nb[1]);
++        auto written         = ggml_cpy(ctx, strip, place);
++        // The whole output again, but after this copy. The offset goes back to its first row.
++        last = ggml_view_4d(ctx, written, OW, OH, OD, OC, out->nb[1], out->nb[2], out->nb[3], size_t(0) - written->view_offs);
++    }
++    // The first strip is the largest: when the device runs it, it runs all of them.
++    return graph_supported(backend, last, x, w) ? last : nullptr;
++}
++
+ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
+                               ggml_tensor* x,
+                               ggml_tensor* w,
+@@ -546,24 +637,11 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
+         x          = ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));
+         x          = ggml_reshape_4d(ctx, x, im2col->ne[1], im2col->ne[2], OD, OC * N);
+     } else {
+-        auto convolution = ggml_conv_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
+-        if (backend != nullptr) {
++        auto convolution = conv_3d_strips(runner_ctx, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
++        if (convolution == nullptr) {
++            convolution = ggml_conv_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
+             // im2col can support large buffers that its reshape/GEMM consumers cannot.
+-            std::vector<ggml_tensor*> nodes{convolution};
+-            bool supported = true;
+-            for (size_t i = 0; i < nodes.size() && supported; ++i) {
+-                auto node = nodes[i];
+-                if (node == x || node == w) {
+-                    continue;
+-                }
+-                supported = ggml_backend_supports_op(backend, node);
+-                for (auto source : node->src) {
+-                    if (source != nullptr) {
+-                        nodes.push_back(source);
+-                    }
+-                }
+-            }
+-            if (!supported) {
++            if (backend != nullptr && !graph_supported(backend, convolution, x, w)) {
+                 int64_t OC    = w->ne[3] / IC;
+                 int64_t N     = x->ne[3] / IC;
+                 auto fallback = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
