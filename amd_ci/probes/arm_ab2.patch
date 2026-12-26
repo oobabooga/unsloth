@@ -1,0 +1,158 @@
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 0b88282943..da290e0205 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -7328,10 +7328,20 @@ def _browser_opens_workspace_file(name: str, arguments: dict) -> bool:
+     return name == "browser_navigate" and workspace_path_of(arguments.get("url")) is not None
+ 
+ 
++def _view_opens_private_text(arguments: dict) -> bool:
++    """view_image shows text files too: a name that `cat` asks about asks here."""
++    from .view_image import named_as_picture
++
++    path = str(arguments.get("path") or "")
++    return not named_as_picture(path) and _references_sensitive_path(path)
++
++
+ def is_potentially_unsafe_tool_call(name: str, arguments: dict) -> bool:
+     """Auto mode prompts for anything that can mutate state or run code; unknown tools fail closed."""
+     if _web_search_fetches_url(name, arguments) or _browser_opens_workspace_file(name, arguments):
+         return True
++    if name == "view_image":
++        return _view_opens_private_text(arguments)
+     if name in _ALWAYS_SAFE_TOOLS:
+         return False
+     # render_html auto-runs static canvases but asks when HTML/JS reaches the network (fetch, WebSocket).
+@@ -10146,6 +10156,8 @@ def is_high_risk_tool_call(name: str, arguments: dict) -> bool:
+             name, arguments
+         ):
+             return True
++        if name == "view_image":
++            return _view_opens_private_text(arguments)
+         if name in _ALWAYS_SAFE_TOOLS:
+             return False
+         if name == "render_html":
+@@ -14500,6 +14512,7 @@ TERMINAL_TOOL = {
+     "function": {
+         "name": "terminal",
+         "description": "Execute a terminal command and return stdout/stderr."
++        + " To find words in a file: grep -n -i 'words' FILE, or where lines are long grep -o -i -E '.{0,200}words.{0,200}' FILE. To read a part of it: sed -n '1,200p' FILE."
+         + _SANDBOX_PATHS_NOTE
+         + _TERMINAL_SHELL_NOTE,
+         "parameters": {
+@@ -25267,6 +25280,7 @@ def _truncate(
+     reader: str | None = None,
+     task = None,
+     failed_command: bool = False,
++    saved_as: str | None = None,
+ ) -> str:
+     if limit is None:
+         limit = _tool_result_char_budget()
+@@ -25305,6 +25319,8 @@ def _truncate(
+                 head
+                 + f"\n\n... ({size} chars total. {_spill_phrase(spill, complete)}. Read with {reader}.)"
+             )
++    elif saved_as:
++        spill, complete = shlex.quote(saved_as), True
+     else:
+         spill, complete = _spill_full_output(text, workdir, scope)
+     if spill and task is not None and task.handed_off.is_set():
+@@ -25359,11 +25375,12 @@ def _truncate(
+         span = len(chunk.encode("utf-8", "surrogatepass"))
+         resume = f"tail -c +{offset + 1} {spill} | head -c {max(1, span)}"
+         where = f"showing the first {len(head)} chars of {size}"
+-    common = (
+-        f"\n\n... (truncated to {limit} chars for the model; {where}, {size} chars "
+-        f"total. {_capitalise(_spill_phrase(spill, complete))}, and any files the code "
+-        "wrote persist in the working directory"
+-    )
++    common = f"\n\n... (truncated to {limit} chars for the model; {where}, {size} chars total"
++    if not saved_as:
++        common += (
++            f". {_capitalise(_spill_phrase(spill, complete))}, and any files the code "
++            "wrote persist in the working directory"
++        )
+     if not _posix_tools_available():
+         return preview + common + ".)" + hint
+     return preview + common + f" -- continue with:\n  {resume})" + hint
+@@ -25391,6 +25408,18 @@ def _with_folder(result: str, folder: str) -> str:
+     return body + folder + envelope
+ 
+ 
++def show_text_file(path: str, text: str) -> str:
++    """A text file's content, cut to the room like a command's output; the rest is read from the file itself."""
++    if not text.strip():
++        return f"{path} is a text file and is empty."
++    title = f"{path} is a text file:\n"
++    return title + _truncate(
++        _defuse_sentinels(text),
++        reserve_tokens = _text_token_cost(title, _window_context_tokens()),
++        saved_as = path,
++    )
++
++
+ def _append_if_fits(result: str, note: str) -> "tuple[str, bool]":
+     """`note` after the model-visible text, only if the whole still fits the request's room."""
+     body, envelope = _split_ui_envelope(result)
+diff --git a/studio/backend/core/inference/view_image.py b/studio/backend/core/inference/view_image.py
+index 0a5bc1de6e..38c5f5505e 100644
+--- a/studio/backend/core/inference/view_image.py
++++ b/studio/backend/core/inference/view_image.py
+@@ -2,7 +2,9 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import base64
++import codecs
+ import json
++import mimetypes
+ import os
+ import stat
+ 
+@@ -33,6 +35,20 @@ VIEW_IMAGE_TOOL = {
+ }
+ 
+ 
++def named_as_picture(path) -> bool:
++    kind = mimetypes.guess_type(str(path))[0] or ""
++    return kind.startswith("image/") and kind != "image/svg+xml"
++
++
++def _as_text(raw: bytes) -> "str | None":
++    wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
++    try:
++        text = raw.decode("utf-16" if wide else "utf-8-sig")
++    except UnicodeDecodeError:
++        return None
++    return None if "\0" in text else text
++
++
+ def _strip_habit_prefix(path: str, root: str) -> str:
+     # python's shim saves /mnt/data/x.png as ./x.png (edit_file resolves it the same way).
+     from .tools import _MISSING_PATH_PREFIXES
+@@ -114,6 +130,12 @@ def view_image(
+         )
+     if cancel_event is not None and cancel_event.is_set():
+         return "Error: image viewing was cancelled."
++    if not named_as_picture(path):
++        # Small models open a text file with this tool first.
++        text = _as_text(raw)
++        if text is not None:
++            from .tools import show_text_file
++            return show_text_file(os.path.relpath(target, root).replace(os.sep, "/"), text)
+     url = _png_data_url(base64.b64encode(raw).decode("ascii"))
+     if url is None:
+         return "Error: file is not a supported image or exceeds the 40 megapixel limit."
+diff --git a/studio/backend/state/tool_policy.py b/studio/backend/state/tool_policy.py
+index f25de5bdcc..da8c063239 100644
+--- a/studio/backend/state/tool_policy.py
++++ b/studio/backend/state/tool_policy.py
+@@ -112,6 +112,9 @@ def off_mode_still_gates(
+     # The desktop is outside every sandbox, so "off" keeps asking about what is risky there.
+     if _is_computer_tool(name):
+         return True
++    if name == "view_image":
++        # It shows text files, so it asks where `cat` would.
++        name = "terminal"
+     if name not in OS_SANDBOXED_TOOLS:
+         return False
+     if runs_without_os_sandbox(name, sandbox_level):
