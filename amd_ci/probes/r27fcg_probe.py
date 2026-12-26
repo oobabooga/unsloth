@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Weights moved from the GPU to RAM and back while only our own process is short of memory. Fresh processes, ROCm's default against its staging setting. Head state only."""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+p = argparse.ArgumentParser(); p.add_argument("--state"); p.add_argument("--checkout"); p.add_argument("--out"); p.add_argument("--minutes", type = float, default = 20); a, _ = p.parse_known_args(); out = Path(a.out).resolve(); R = {"state": a.state, "runs": []}
+def save(): out.parent.mkdir(parents = True, exist_ok = True); out.write_text(json.dumps(R, indent = 1), encoding = "utf-8")
+mem = lambda: {l.split(":")[0]: int(l.split()[1]) >> 10 for l in open("/proc/meminfo") if l.startswith(("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"))}
+save()
+if a.state != "head": sys.exit(0)
+e = {k: v for k, v in os.environ.items() if "TOKEN" not in k}; e.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"); one = str(Path(__file__).resolve().parent / "r27fcg/one.py"); R["host"] = {**mem(), "kernel": os.uname().release, "swaps": open("/proc/swaps").read()}
+try: import torch; R["versions"] = [torch.__version__, torch.version.hip]
+except Exception as x: R["versions"] = str(x)
+T = time.time(); n = 0
+while (time.time() - T) / 60 < a.minutes and n < 26:
+    m = mem(); arm = ("plain", "setting")[n % 2] if n < 25 else "plain"; n += 1
+    if m["SwapFree"] < 9000 or m["MemAvailable"] < 14000: R["runs"].append({"arm": arm, "skipped": m}); save(); time.sleep(30); continue
+    q = subprocess.run(["systemd-run", "--user", "--scope", "-q", "-p", "MemorySwapMax=9G", "-p", "MemoryAccounting=yes", sys.executable, one], env = dict(e, **({"GPU_PINNED_MIN_XFER_SIZE": "4194304"} if arm == "setting" else {})), capture_output = True, text = True, timeout = 400)
+    l = [x for x in q.stdout.splitlines() if x.startswith("ONE ")]; r = {"arm": arm, "rc": q.returncode, "available_mib": m["MemAvailable"], "low_after_mib": mem()["MemAvailable"], **(json.loads(l[0][4:]) if l else {"err": (q.stdout + q.stderr)[-700:]})}
+    R["runs"].append(r); save(); print(json.dumps(r)[:900], flush = True)
+    if n == 2 and all("err" in x for x in R["runs"]): R["error"] = "the limited process does not run here: " + R["runs"][0]["err"]; break
+R["done"] = any("rounds" in x for x in R["runs"]); save()
