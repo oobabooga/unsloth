@@ -1,0 +1,657 @@
+diff --git a/studio/backend/core/inference/media_load_ids.py b/studio/backend/core/inference/media_load_ids.py
+index fbe78f18e97..62919843ad5 100644
+--- a/studio/backend/core/inference/media_load_ids.py
++++ b/studio/backend/core/inference/media_load_ids.py
+@@ -8,7 +8,7 @@ import time
+ import uuid
+ import weakref
+ from collections import OrderedDict
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any, Callable, Optional
+ 
+ _CANCELLED_TTL_S = 24 * 3600.0
+@@ -32,6 +32,8 @@ class _Record:
+     engine: Any
+     epoch: Any
+     prior: Callable[[], Any]
++    # What was asked for (same_media_load.LoadKey); None: an equal load still loads again.
++    key: Any = None
+ 
+ 
+ def _weak(state: Any) -> Callable[[], Any]:
+@@ -110,13 +112,50 @@ def admitting(modality: str, engine: Any, load_token: Optional[str]) -> Any:
+     return state
+ 
+ 
+-def admitted(modality: str, engine: Any, load_token: Optional[str], prior: Any) -> None:
++def rejoin(
++    modality: str, engine: Any, load_token: Optional[str], same: Callable[[Any, Any], bool]
++) -> bool:
++    """Call under media_load_lock. True: ``same(key, state)`` holds for the resident, which now answers to this token."""
++    global _generation
++    refuse_cancelled(modality, load_token)
++    with _lock:
++        record = _current.get(modality)
++        state = getattr(engine, "_state", None)
++        if record is None or record.key is None or state is None:
++            return False
++        loading = getattr(engine, "loading_repo_ids", None)
++        if (callable(loading) and loading()) or not _describes(record, engine):
++            return False
++        if not same(record.key, state):
++            return False
++        _generation += 1
++        token = load_token or f"studio-{uuid.uuid4().hex}"
++        _current[modality] = replace(record, token = token)
++        _remember(_seen, modality, token)
++        return True
++
++
++def forget_key(modality: str) -> None:
++    """After a failed render the next load is a real one: it may be the repair."""
++    with _lock:
++        record = _current.get(modality)
++        if record is not None:
++            record.key = None
++
++
++def admitted(
++    modality: str,
++    engine: Any,
++    load_token: Optional[str],
++    prior: Any,
++    key: Any = None,
++) -> None:
+     global _generation
+     with _lock:
+         _generation += 1
+         token = load_token or f"studio-{uuid.uuid4().hex}"
+         _current[modality] = _Record(
+-            token, engine, getattr(engine, "_load_token", None), _weak(prior)
++            token, engine, getattr(engine, "_load_token", None), _weak(prior), key
+         )
+         _remember(_seen, modality, token)
+ 
+diff --git a/studio/backend/core/inference/same_media_load.py b/studio/backend/core/inference/same_media_load.py
+new file mode 100644
+index 00000000000..13527553da1
+--- /dev/null
++++ b/studio/backend/core/inference/same_media_load.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Is a load the one that made the resident image or video model? Then the model stays, as it does for chat."""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Optional
++
++KEEP_ENV = "UNSLOTH_DIFFUSION_KEEP_SAME_LOAD"
++# Neither the caller's token nor its download permission changes what is loaded.
++_NOT_COMPARED = {"load_token", "hf_token", "local_files_only", "planned_te_bf16_auto"}
++# This much more free memory can give a streamed model a faster placement, so it loads again.
++_ROOM_MIB = 512
++
++
++@dataclass(frozen = True)
++class LoadKey:
++    request: str
++    env: tuple
++    # {reference: what is on disk}; None: nothing yet, the load downloads it.
++    files: dict[str, Optional[tuple]]
++    ordinal: Optional[int]
++    others_mib: Optional[int]
++
++
++def _others_mib(ordinal: Optional[int]) -> Optional[int]:
++    """VRAM held by everything but this process's tensors."""
++    try:
++        import torch
++
++        if not torch.cuda.is_available():
++            return None
++        card = 0 if ordinal is None else ordinal
++        free, total = torch.cuda.mem_get_info(card)
++        return (total - free - torch.cuda.memory_reserved(card)) // (1024 * 1024)
++    except Exception:  # noqa: BLE001 - unknown memory decides nothing
++        return None
++
++
++def _on_disk(reference: str, filename: Optional[str]) -> Optional[tuple]:
++    path = Path(reference).expanduser()
++    if path.exists():
++        files = [path]
++        if path.is_dir():
++            files = (
++                [path / filename] if filename else sorted(path.glob("*")) + sorted(path.glob("*/*"))
++            )
++        return tuple((str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file())
++    if reference.count("/") != 1:
++        return None
++    from huggingface_hub import try_to_load_from_cache
++
++    for name in (filename, "model_index.json", "modular_model_index.json"):
++        found = try_to_load_from_cache(reference, name) if name else None
++        if isinstance(found, str):
++            return (found,)  # the path names the revision
++    return None
++
++
++def _text_encoder_files(request: Any) -> list:
++    supplied = getattr(request, "supplied_text_encoder_files", None)  # image loads only
++    return (supplied() if supplied else None) or []
++
++
++def _account_may_join(state: Any) -> bool:
++    """The route checked what the request names; the base the load resolved is checked here. In doubt: a real load."""
++    from hub.services.models import account_access
++
++    if not account_access.managed_account():
++        return True
++    refs = (getattr(state, "repo_id", None), getattr(state, "base_repo", None))
++    try:
++        return all(isinstance(r, str) and account_access.model_visible(r) for r in refs if r != "")
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
++    """None: never the same load. LoRAs reload: their files change by training, their weights by request."""
++    if (os.environ.get(KEEP_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
++        return None
++    if request.loras:
++        return None
++    try:
++        refs = {request.model_path: request.gguf_filename}
++        for ref in (
++            request.base_repo,
++            *(getattr(request, name, None) for name in ("vae_file", "transformer_prequant_path")),
++            *_text_encoder_files(request),
++        ):
++            if ref:
++                refs.setdefault(ref, None)
++        return LoadKey(
++            request = request.model_dump_json(exclude = _NOT_COMPARED, exclude_none = True),
++            env = tuple(sorted(i for i in os.environ.items() if i[0].startswith("UNSLOTH_"))),
++            files = {ref: _on_disk(ref, name) for ref, name in refs.items()},
++            ordinal = ordinal,
++            others_mib = _others_mib(ordinal),
++        )
++    except Exception:  # noqa: BLE001 - an unreadable file: the load itself says what is wrong
++        return None
++
++
++def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
++    if (then.request, then.env) != (now.request, now.env) or not _account_may_join(state):
++        return False
++    if any(sig is not None and sig != now.files.get(ref) for ref, sig in then.files.items()):
++        return False
++    if getattr(state, "offload_policy", "none") == "none" or then.others_mib is None:
++        return True
++    others = _others_mib(then.ordinal)
++    return others is None or others + _ROOM_MIB > then.others_mib
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 077bb8e21c5..a33dcc2f568 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -233,6 +233,7 @@ from .diffusion_torchao_patches import install_torchao_int_mm_patch
+ from .media_decode_phase import decode_phase as _decode_phase
+ from .media_decode_phase import denoise_phase as _denoise_phase
+ from . import diffusion_bg_compile
++from . import media_load_ids
+ from . import video_lora
+ from . import diffusion_render_thread as render_thread
+ from .rocm_card_room import (
+@@ -19158,12 +19159,14 @@ class VideoBackend:
+             msg = str(exc)
+             if msg not in (VIDEO_NOT_LOADED_MSG, VIDEO_CANCELLED_MSG):
+                 logger.error("video.generate_failed: %s", exc, exc_info = True)
++                media_load_ids.forget_key("video")
+                 msg = video_failure_detail(exc, _request_shape())
+             _record_outcome(msg)
+             self._finish_generate_job(job_token = job_token, cancel_event = cancel_event, error = msg)
+             return
+         except Exception as exc:  # noqa: BLE001 -- worker thread: never propagate
+             logger.error("video.generate_failed: %s", exc, exc_info = True)
++            media_load_ids.forget_key("video")
+             detail = video_failure_detail(exc, _request_shape())
+             _record_outcome(detail)
+             self._finish_generate_job(
+@@ -19304,6 +19307,7 @@ class VideoBackend:
+             except Exception as exc:  # noqa: BLE001 -- one clip's failure is its own
+                 if str(exc) != VIDEO_CANCELLED_MSG:
+                     logger.error("video.generate_failed: %s", exc, exc_info = True)
++                    media_load_ids.forget_key("video")
+                     with self._lock:
+                         self._settle_rider_locked(
+                             rider, error = video_failure_detail(exc, self._last_request_shape)
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index e5a66d8abb8..ea07f3205a0 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -57769,6 +57769,12 @@ async def load_diffusion_model(
+     )
+ 
+ 
++def _reload_after_a_failed_render() -> None:
++    """The next load of the same model is a real one: it may be how the user repairs it."""
++    from core.inference import media_load_ids
++    media_load_ids.forget_key("diffusion")
++
++
+ def _require_resolved_image_base_access(request, fam, kind: str, engine_name) -> None:
+     """Managed accounts need base access or generate 404s; refuse only if every base the engine may publish is refused."""
+     if (
+@@ -57852,6 +57858,7 @@ async def load_diffusion_model_gated(
+             update = {"hf_token": account_access.account_hf_token(request.hf_token)}
+         )
+     await _refuse_disabled_nvfp4_checkpoint(request)
++    asked = request.model_copy()
+     request, nvfp4_route = await _route_nvfp4_request(
+         request, "image", user_initiated = user_initiated
+     )
+@@ -58236,7 +58243,19 @@ async def load_diffusion_model_gated(
+             if "txt2img" in _family_workflows(family):
+                 remember_image_model(generator_pick, account_id = owner)
+ 
++        from core.inference.same_media_load import load_key, same_load
++
++        same_key = await asyncio.to_thread(load_key, asked, gpu_ordinal) if user_initiated else None
++
+         def _start_engine_load():
++            if same_key is not None and media_load_ids.rejoin(
++                "diffusion",
++                engine,
++                request.load_token,
++                lambda key, state: same_load(key, same_key, state),
++            ):
++                logger.info("diffusion.load: %s is loaded with these settings", request.model_path)
++                return engine.status()
+             # Record request-token fetches only past the busy guard, arbiter and retirement check, before the worker starts.
+             for _ref in _media_repos_to_record:
+                 _note_load_fetched_with_a_request_token(_ref, request.hf_token)
+@@ -58293,7 +58312,7 @@ async def load_diffusion_model_gated(
+                 **_nvfp4_route_kwarg(engine.begin_load, nvfp4_route),
+                 **({"on_load_ready": _remember_loaded_generator} if user_initiated else {}),
+             )
+-            media_load_ids.admitted("diffusion", engine, request.load_token, prior_load)
++            media_load_ids.admitted("diffusion", engine, request.load_token, prior_load, same_key)
+             # An upsampler warm start may have taken the generation slot before the load was visible: cancel it.
+             _cancel_upsampler_warm_start()
+             # Only after the engine accepted, so a refused pick never relabels the resident model.
+@@ -59683,10 +59702,12 @@ async def _generate_diffusion_image_run(
+                     headers = {IMAGE_REFUSAL_HEADER: refusal},
+                 )
+             logger.error("diffusion.generate_failed: %s", exc, exc_info = True)
++            _reload_after_a_failed_render()
+             remedies = await _input_image_memory_remedies(request, backend, status, msg)
+             raise HTTPException(status_code = 500, detail = _generate_failure_detail(msg, remedies))
+         except Exception as exc:
+             logger.error("diffusion.generate_failed: %s", exc, exc_info = True)
++            _reload_after_a_failed_render()
+             remedies = await _input_image_memory_remedies(request, backend, status, str(exc))
+             raise HTTPException(
+                 status_code = 500, detail = _generate_failure_detail(str(exc), remedies)
+@@ -62694,6 +62715,7 @@ async def _generate_openai_images(
+                     detail = openai_error_body(str(exc), status = 400, param = "size"),
+                 )
+             logger.error("openai_images.generate_failed: %s", exc)
++            _reload_after_a_failed_render()
+             raise HTTPException(status_code = 500, detail = _generate_failure_detail(str(exc)))
+ 
+     generation_seconds = time.perf_counter() - generation_started
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 4475d30893f..738493ce779 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -411,6 +411,7 @@ async def load_video_model_gated(
+             update = {"hf_token": account_access.account_hf_token(request.hf_token)}
+         )
+     await _refuse_disabled_nvfp4_checkpoint(request)
++    asked = request.model_copy()
+     request, nvfp4_route = await _route_nvfp4_request(
+         request, "video", user_initiated = user_initiated
+     )
+@@ -558,7 +559,19 @@ async def load_video_model_gated(
+         # CPU loads take no GPU from chat; they only release stale VIDEO ownership, owner-guarded.
+         device = await asyncio.to_thread(lambda: resolve_diffusion_device_target().device)
+ 
++        from core.inference.same_media_load import load_key, same_load
++
++        same_key = await asyncio.to_thread(load_key, asked, gpu_ordinal) if user_initiated else None
++
+         def _start_load():
++            if same_key is not None and media_load_ids.rejoin(
++                "video",
++                backend,
++                request.load_token,
++                lambda key, state: same_load(key, same_key, state),
++            ):
++                logger.info("video.load: %s is loaded with these settings", request.model_path)
++                return backend.status()
+             # Record only after every cheap refusal, before the worker gets the credential.
+             for _ref in _media_repos_to_record:
+                 _note_load_fetched_with_a_request_token(_ref, request.hf_token)
+@@ -590,7 +603,7 @@ async def load_video_model_gated(
+                 **({"loras": request.loras} if request.loras else {}),
+                 **_nvfp4_route_kwarg(backend.begin_load, nvfp4_route),
+             )
+-            media_load_ids.admitted("video", backend, request.load_token, prior)
++            media_load_ids.admitted("video", backend, request.load_token, prior, same_key)
+             return started
+ 
+         from core.inference.chat_swap_kv import (
+diff --git a/studio/backend/tests/multi_account/test_same_image_load_two_accounts.py b/studio/backend/tests/multi_account/test_same_image_load_two_accounts.py
+new file mode 100644
+index 00000000000..1c806f35912
+--- /dev/null
++++ b/studio/backend/tests/multi_account/test_same_image_load_two_accounts.py
+@@ -0,0 +1,80 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A second account that loads the image model the first one just loaded: kept for it, unless it has no access."""
++
++from __future__ import annotations
++
++import pytest
++
++from core.inference import gpu_arbiter, media_load_ids
++from hub.services.models import account_access as access
++from studio.backend.tests.test_diffusion_routes import client  # noqa: F401
++from studio.backend.tests.test_same_media_load import PICK, engine  # noqa: F401
++from utils.account_context import run_as
++
++from .test_media_unload_handoff import client_for
++
++URL = "/api/inference/images/"
++MODEL, BASE = PICK["model_path"], "Tongyi-MAI/Z-Image-Turbo"
++
++
++@pytest.fixture
++def clients(accounts, engine, monkeypatch):  # noqa: F811
++    """No repo is public here: only a recorded grant of its own token lets an account in."""
++    monkeypatch.setattr(access, "repo_is_public", lambda *_a, **_k: False)
++    for repo in (MODEL, BASE):
++        run_as(accounts["alice"], access.record_model_grant, repo)
++    return {name: client_for(account) for name, account in accounts.items()}
++
++
++def _loader():
++    return access._resident_accounts["diffusion"][0]
++
++
++def test_the_second_account_takes_over_without_a_reload(clients, accounts, engine):  # noqa: F811
++    assert clients["alice"].post(URL + "load", json = PICK).json()["loaded"] is True
++    for repo in (MODEL, BASE):
++        run_as(accounts["bob"], access.record_model_grant, repo)
++    assert run_as(accounts["bob"], access.resident_hidden, "diffusion", MODEL)
++    answer = clients["bob"].post(URL + "load", json = {**PICK, "load_token": "bob"})
++    assert answer.status_code == 200 and answer.json()["loaded"] is True
++    assert engine._load_token == 1
++    # As after a load of bob's own: he may use and unload it, and his token names it.
++    assert not run_as(accounts["bob"], access.resident_hidden, "diffusion", MODEL)
++    assert _loader() == accounts["bob"].account_id
++    assert media_load_ids.current_id("diffusion", engine) == "bob"
++    if gpu_arbiter.holds(gpu_arbiter.DIFFUSION):
++        assert gpu_arbiter.owner_account(gpu_arbiter.DIFFUSION) == accounts["bob"].account_id
++
++
++def test_a_gated_model_is_not_joined_without_access(clients, accounts, engine):  # noqa: F811
++    assert clients["alice"].post(URL + "load", json = PICK).status_code == 200
++    answer = clients["bob"].post(URL + "load", json = PICK)
++    assert answer.status_code == 404, answer.text
++    assert engine._load_token == 1 and _loader() == accounts["alice"].account_id
++    assert run_as(accounts["bob"], access.resident_hidden, "diffusion", MODEL)
++    assert clients["bob"].post(URL + "generate", json = {"prompt": "a cat"}).status_code != 200
++
++
++def test_a_gated_base_the_request_does_not_name_is_not_joined(clients, accounts, engine):  # noqa: F811
++    # The route cannot know this base; a real load reads it with bob's own token and settles it.
++    engine.base = "org/gated-base"
++    assert clients["alice"].post(URL + "load", json = PICK).status_code == 200
++    for repo in (MODEL, BASE):
++        run_as(accounts["bob"], access.record_model_grant, repo)
++    clients["bob"].post(URL + "load", json = PICK)
++    assert engine._load_token == 2
++
++
++def test_a_private_folder_is_not_joined(clients, accounts, engine, tmp_path):  # noqa: F811
++    folder = tmp_path / "z-image"
++    folder.mkdir()
++    (folder / "z-image-q4.gguf").write_bytes(b"GGUF")
++    pick = {"model_path": str(folder), "gguf_filename": "z-image-q4.gguf"}
++    first = clients["unsloth"].post(URL + "load", json = pick)
++    assert first.status_code == 200, first.text
++    assert clients["bob"].post(URL + "load", json = pick).status_code == 404
++    assert engine._load_token == 1 and _loader() == accounts["unsloth"].account_id
++    assert clients["unsloth"].post(URL + "load", json = pick).status_code == 200
++    assert engine._load_token == 1
+diff --git a/studio/backend/tests/test_same_media_load.py b/studio/backend/tests/test_same_media_load.py
+new file mode 100644
+index 00000000000..f6c2f177660
+--- /dev/null
++++ b/studio/backend/tests/test_same_media_load.py
+@@ -0,0 +1,217 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Load pressed again for the image or video model that is already on the card, with the same settings."""
++
++from __future__ import annotations
++
++import os
++import types
++
++import pytest
++
++import core.inference.diffusion as diffusion_module
++import core.inference.diffusion_engine_router as engine_router
++from core.inference import media_load_ids, same_media_load
++from studio.backend.tests.test_diffusion_routes import (  # noqa: F401
++    _FakeBackend,
++    _post_generate,
++    _post_load,
++    client,
++)
++
++PICK = {"model_path": "unsloth/Z-Image-Turbo-GGUF", "gguf_filename": "z-image-turbo-Q4_K_S.gguf"}
++
++
++class _Engine(_FakeBackend):
++    """Counts real loads and keeps a state per load, as the engines do."""
++
++    def __init__(self):
++        super().__init__()
++        self._load_token = 0
++        self._state = None
++        self.offload = "none"
++        self.base = "Tongyi-MAI/Z-Image-Turbo"
++
++    def begin_load(self, model_path, **kwargs):
++        self._load_token += 1
++        self.answer = super().begin_load(model_path, **kwargs)
++        self.answer["base_repo"] = self.base
++        self._state = types.SimpleNamespace(
++            offload_policy = self.offload, repo_id = model_path, base_repo = self.base
++        )
++        return self.answer
++
++    def unload(self):
++        self._load_token += 1
++        self._state = None
++        return super().unload()
++
++    def status(self):
++        return self.answer if self.loaded else super().status()
++
++
++@pytest.fixture
++def engine(client, monkeypatch):  # noqa: F811
++    media_load_ids._reset_for_tests()
++    engine = _Engine()
++    monkeypatch.setattr(diffusion_module, "get_diffusion_backend", lambda: engine)
++    monkeypatch.setattr(engine_router, "get_active_diffusion_engine", lambda: engine)
++    monkeypatch.setattr(same_media_load, "_others_mib", lambda _ordinal: 1000)
++    yield engine
++    media_load_ids._reset_for_tests()
++
++
++def _load(client, **more):  # noqa: F811
++    answer = _post_load(client, **PICK, **more)
++    assert answer.status_code == 200, answer.text
++    assert answer.json()["loaded"] is True
++    return answer.json()
++
++
++def test_the_same_load_keeps_the_model(client, engine):  # noqa: F811
++    first = _load(client, load_token = "tab-1", memory_mode = "auto")
++    state = engine._state
++    again = _load(client, load_token = "tab-2", memory_mode = "auto", local_files_only = True)
++    assert engine._load_token == 1 and engine._state is state
++    assert again["repo_id"] == first["repo_id"]
++    # The second tab's token names the model now, as after a real load.
++    assert media_load_ids.current_id("diffusion", engine) == "tab-2"
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        {"memory_mode": "low_vram"},
++        {"speed_mode": "off"},
++        {"transformer_quant": "none"},
++        {"gguf_filename": "z-image-turbo-Q8_0.gguf"},
++        {"loras": [{"id": "style", "weight": 1.0}]},
++    ],
++    ids = lambda c: next(iter(c)),
++)
++def test_another_setting_loads(client, engine, change):  # noqa: F811
++    _load(client)
++    answer = _post_load(client, **{**PICK, **change})
++    assert answer.status_code == 200, answer.text
++    assert engine._load_token == 2
++
++
++def test_after_an_unload_or_a_failed_picture_the_model_loads(client, engine, monkeypatch):  # noqa: F811
++    _load(client)
++    engine.unload()
++    _load(client)
++    assert engine._load_token == 3
++
++    def broken(**_kwargs):
++        raise RuntimeError("Expected all tensors to be on the same device")
++
++    monkeypatch.setattr(engine, "generate", broken)
++    assert _post_generate(client, prompt = "a cat").status_code == 500
++    _load(client)
++    assert engine._load_token == 4
++
++
++def test_a_load_that_is_still_running_is_not_joined(client, engine):  # noqa: F811
++    _load(client)
++    engine.loading = (PICK["model_path"],)
++    _load(client)
++    assert engine._load_token == 2
++
++
++@pytest.mark.parametrize(
++    "offload, others, loads",
++    [("streaming", 100, 2), ("streaming", 900, 1), ("streaming", 3000, 1), ("none", 100, 1)],
++)
++def test_a_streamed_model_loads_again_once_the_card_has_more_room(
++    client,  # noqa: F811
++    engine,
++    monkeypatch,
++    offload,
++    others,
++    loads,
++):
++    engine.offload = offload
++    _load(client)
++    monkeypatch.setattr(same_media_load, "_others_mib", lambda _ordinal: others)
++    _load(client)
++    assert engine._load_token == loads
++
++
++def test_a_changed_switch_or_the_kill_switch_loads(client, engine, monkeypatch):  # noqa: F811
++    _load(client)
++    monkeypatch.setenv("UNSLOTH_DISABLE_CUDA_GRAPH", "1")
++    _load(client)
++    assert engine._load_token == 2
++    monkeypatch.setenv(same_media_load.KEEP_ENV, "0")
++    _load(client)
++    _load(client)
++    assert engine._load_token == 4
++
++
++def test_a_file_that_changed_on_disk_loads(tmp_path):
++    model = tmp_path / "model.safetensors"
++    model.write_bytes(b"one")
++    then = same_media_load._on_disk(str(tmp_path), model.name)
++    assert then == same_media_load._on_disk(str(tmp_path), model.name) != None  # noqa: E711
++    model.write_bytes(b"three")
++    os.utime(model, ns = (1, 1))
++    now = same_media_load._on_disk(str(tmp_path), model.name)
++    key = lambda files: same_media_load.LoadKey("r", (), files, None, None)  # noqa: E731
++    state = types.SimpleNamespace(offload_policy = "none")
++    assert not same_media_load.same_load(key({"m": then}), key({"m": now}), state)
++    assert same_media_load.same_load(key({"m": now}), key({"m": now}), state)
++    # Not on disk before the first load: that load downloaded it.
++    assert same_media_load.same_load(key({"m": None}), key({"m": now}), state)
++
++
++VIDEO = {"model_path": "unsloth/LTX-2.3-GGUF", "gguf_filename": "ltx-2.3-Q4_K_M.gguf"}
++
++
++@pytest.fixture
++def video(monkeypatch, tmp_path, healthy_diffusers):
++    from studio.backend.tests import test_video_routes as routes
++
++    class _Video(routes._FakeBackend):
++        broken = False
++
++        def begin_load(self, model_path, **kwargs):
++            self._load_token += 1
++            self.answer = super().begin_load(model_path, **kwargs)
++            return self.answer
++
++        def status(self):
++            return self.answer
++
++        def generate(self, **kwargs):
++            if self.broken:
++                raise RuntimeError("Expected all tensors to be on the same device")
++            return super().generate(**kwargs)
++
++    monkeypatch.setattr(routes, "_FakeBackend", _Video)
++    media_load_ids._reset_for_tests()
++    video_client = routes.client.__wrapped__(monkeypatch, tmp_path)
++    backend = routes.video_module.get_video_backend()
++    yield types.SimpleNamespace(client = video_client, backend = backend, routes = routes)
++    media_load_ids._reset_for_tests()
++
++
++def test_the_video_model_stays_too(video):
++    def load(**more):
++        answer = video.client.post("/api/inference/video/load", json = {**VIDEO, **more})
++        assert answer.status_code == 200, answer.text
++        assert answer.json()["loaded"] is True
++        return video.backend._load_token
++
++    first = load(load_token = "tab-1")
++    assert load(load_token = "tab-2") == first
++    assert media_load_ids.current_id("video", video.backend) == "tab-2"
++    assert load(memory_mode = "low_vram") == first + 1
++    # A clip that failed: the next load is a real one.
++    video.backend.broken = True
++    assert (
++        video.client.post("/api/inference/video/generate", json = {"prompt": "a cat"}).status_code
++        == 200
++    )
++    assert video.routes._wait_terminal(video.client)["phase"] == "failed"
++    assert load(memory_mode = "low_vram") == first + 2
