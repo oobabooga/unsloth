@@ -1,0 +1,442 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ab09764a07b..ceb05c93501 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -646,6 +646,7 @@ from .diffusion_denoiser_prequant import (
+     PIPELINE_SEED_DECLINED,
+     denoiser_prequant_cached,
+     denoiser_prequant_source,
++    hosted_int8_takes_lora_files,
+     hosted_int8_takes_loras,
+     pipeline_seed_supported,
+     prequant_artifact_label,
+@@ -8973,6 +8974,7 @@ class DiffusionBackend:
+                 fast_accum = kwargs.get("transformer_quant_fast_accum"),
+                 text_encoder_quant = te_quant_planned if te_prequant_files else None,
+                 local_files_only = local_files_only,
++                hf_token = kwargs.get("hf_token"),
+             )
+             if local_files_only and pipeline_planned not in (None, PIPELINE_SEED_DECLINED):
+                 # Offline: without cached released shards, suppressing the seed would leave nothing to assemble.
+@@ -9922,6 +9924,7 @@ class DiffusionBackend:
+                     fast_accum = kwargs.get("transformer_quant_fast_accum"),
+                     text_encoder_quant = te_quant_planned,
+                     local_files_only = bool(kwargs.get("local_files_only")),
++                    hf_token = kwargs.get("hf_token"),
+                 )
+                 if seeded not in (None, PIPELINE_SEED_DECLINED):
+                     supplied.add("transformer")
+@@ -10009,6 +10012,7 @@ class DiffusionBackend:
+         fast_accum: Optional[bool] = None,
+         text_encoder_quant: Optional[str] = None,
+         local_files_only: bool = False,
++        hf_token: Optional[str] = None,
+     ) -> Optional[str]:
+         """None keeps the bf16 weights; PIPELINE_SEED_DECLINED marks an artifact-sized plan that would still offload."""
+         try:
+@@ -10043,7 +10047,7 @@ class DiffusionBackend:
+                     if balanced:
+                         return None
+                     # ROCm seeds no torchao checkpoint; an explicit int8 RDNA pick still reads the hosted int8 file.
+-                    return self._rocm_hosted_int8_seed(
++                    seed = self._rocm_hosted_int8_seed(
+                         fam,
+                         target,
+                         raw = None if auto else raw,
+@@ -10058,6 +10062,13 @@ class DiffusionBackend:
+                         local_files_only = local_files_only,
+                         text_encoder_quant = text_encoder_quant,
+                     )
++                    if (
++                        seed == TQ_INT8
++                        and lora
++                        and not hosted_int8_takes_lora_files(fam, loras, hf_token, logger)
++                    ):
++                        return None
++                    return seed
+                 uncompiled_auto = False
+                 if (
+                     _pipeline_quant_uncompilable_reason(
+@@ -10164,6 +10175,7 @@ class DiffusionBackend:
+                     scheme != TQ_INT8
+                     or native_quant_scheme(target, scheme, family = getattr(fam, "name", None))
+                     is not None
++                    or not hosted_int8_takes_lora_files(fam, loras, hf_token, logger)
+                 ):
+                     return None
+                 # Under auto, an offloading rung yields to the next resident one; an explicit scheme is never swapped.
+@@ -11188,6 +11200,7 @@ class DiffusionBackend:
+                 repo_id = repo_id,
+                 fast_accum = load_kwargs.get("transformer_quant_fast_accum"),
+                 text_encoder_quant = te_quant_planned if te_files else None,
++                hf_token = hf_token,
+             )
+             if allow_device_probe
+             else None
+@@ -18394,6 +18407,7 @@ class DiffusionBackend:
+                 repo_id = kwargs["repo_id"],
+                 fast_accum = kwargs.get("transformer_quant_fast_accum"),
+                 text_encoder_quant = None,
++                hf_token = kwargs.get("hf_token"),
+             )
+             with diffusion_device_scope(gpu_ordinal):
+                 target = self._target_for_ordinal(fam, gpu_ordinal)
+diff --git a/studio/backend/core/inference/diffusion_denoiser_prequant.py b/studio/backend/core/inference/diffusion_denoiser_prequant.py
+index a704d2aa700..299a21fcee9 100644
+--- a/studio/backend/core/inference/diffusion_denoiser_prequant.py
++++ b/studio/backend/core/inference/diffusion_denoiser_prequant.py
+@@ -6,6 +6,8 @@
+ from __future__ import annotations
+ 
+ import os
++import re
++import time
+ from typing import Any, Optional
+ 
+ from .diffusion_families import IDEOGRAM4_FAMILY_NAME, IDEOGRAM46_FAMILY_NAME
+@@ -25,9 +27,10 @@ def pipeline_seed_supported(fam: Any) -> bool:
+ 
+ 
+ HOSTED_INT8_LORA_ENV = "UNSLOTH_DIFFUSION_HOSTED_INT8_LORA"
+-# Allowlist: FLUX.2 Klein LoKr fails on int8 (diffusers fuses q/k/v), H3-Image checks its own, rest unchecked.
++# H3-Image checks its own.
+ _HOSTED_INT8_LORA_FAMILIES = frozenset(
+     {
++        "flux.2-klein",
+         "flux.3-klein",
+         "flux.3-klein-base",
+         "krea-2",
+@@ -38,6 +41,13 @@ _HOSTED_INT8_LORA_FAMILIES = frozenset(
+ )
+ 
+ 
++# diffusers joins Q / K / V for a LoKr made for the joined layer, which int8 weights cannot do. Kohya names fail on both.
++_FUSED_QKV_LOKR_FAMILIES = frozenset({"flux.2-klein"})
++_FUSED_QKV_LOKR = re.compile(r"(?:^|\.)(?:to_|to_added_)?qkv\.lokr_")
++_KINDS_TTL_S = 600.0
++_KINDS_SEEN: dict = {}
++
++
+ def hosted_int8_loras_enabled() -> bool:
+     return (os.environ.get(HOSTED_INT8_LORA_ENV) or "").strip().lower() not in (
+         "0",
+@@ -52,6 +62,50 @@ def hosted_int8_takes_loras(fam: Any) -> bool:
+     return hosted_int8_loras_enabled() and getattr(fam, "name", None) in _HOSTED_INT8_LORA_FAMILIES
+ 
+ 
++def lora_keys_need_dense(fam: Any, keys: Any) -> bool:
++    return getattr(fam, "name", None) in _FUSED_QKV_LOKR_FAMILIES and any(
++        _FUSED_QKV_LOKR.search(key) for key in keys
++    )
++
++
++def hosted_int8_takes_lora_files(
++    fam: Any,
++    loras: Any,
++    hf_token: Optional[str] = None,
++    logger: Any = None,
++) -> bool:
++    """Reads only headers. One file that needs the released weights, or cannot be read, decides for all."""
++    if getattr(fam, "name", None) not in _FUSED_QKV_LOKR_FAMILIES:
++        return True
++    from .diffusion_lora import lora_file_keys, lora_sources
++
++    try:
++        for source in lora_sources(loras, family = fam.name, hf_token = hf_token):
++            seen = _KINDS_SEEN.get(source) if isinstance(source, tuple) else None
++            if seen is None or time.monotonic() - seen[0] > _KINDS_TTL_S:
++                seen = (
++                    time.monotonic(),
++                    lora_keys_need_dense(fam, lora_file_keys(source, hf_token)),
++                )
++                if isinstance(source, tuple):
++                    _KINDS_SEEN[source] = seen
++            if seen[1]:
++                if logger is not None:
++                    logger.info(
++                        "diffusion.denoiser_prequant: a LoKr on joined Q / K / V layers needs the released %s weights",
++                        fam.name,
++                    )
++                return False
++    except Exception as exc:  # noqa: BLE001 -- the load names what is wrong with the file
++        if logger is not None:
++            logger.info(
++                "diffusion.denoiser_prequant: LoRA header not read (%s), so the released weights are used",
++                type(exc).__name__,
++            )
++        return False
++    return True
++
++
+ def denoiser_prequant_source(
+     fam: Any,
+     scheme: Optional[str],
+diff --git a/studio/backend/tests/test_diffusion_rocm_hosted_int8_lora.py b/studio/backend/tests/test_diffusion_rocm_hosted_int8_lora.py
+index 74e9d08e563..664d20cced3 100644
+--- a/studio/backend/tests/test_diffusion_rocm_hosted_int8_lora.py
++++ b/studio/backend/tests/test_diffusion_rocm_hosted_int8_lora.py
+@@ -34,6 +34,7 @@ def _planned(monkeypatch, pair, place, **kwargs):
+     """What the backend plans to fetch and load, through its real memory planner."""
+     total, arch = place
+     card._card(monkeypatch, arch, total)
++    monkeypatch.setattr(D, "hosted_int8_takes_lora_files", lambda *a, **k: True)
+     if arch == "gfx1151":
+         from core.inference import diffusion_layer_split_plan as lsp
+ 
+@@ -71,6 +72,7 @@ FAMILIES = [
+     QWEN,
+     ("krea/Krea-2-Turbo", "krea-2"),
+     ("OpenMOSS-Team/MOSS-Image-SFT", "moss-image"),
++    ("black-forest-labs/FLUX.2-klein-4B", "flux.2-klein"),
+ ]
+ CARDS = [
+     CARD,
+diff --git a/studio/backend/tests/test_flux2_klein_lora_hosted_int8.py b/studio/backend/tests/test_flux2_klein_lora_hosted_int8.py
+new file mode 100644
+index 00000000000..473ce6be095
+--- /dev/null
++++ b/studio/backend/tests/test_flux2_klein_lora_hosted_int8.py
+@@ -0,0 +1,243 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++pytest.importorskip("peft")
++if not hasattr(diffusers, "Flux2KleinPipeline"):
++    pytest.skip("this diffusers has no FLUX.2 klein", allow_module_level = True)
++
++from safetensors.torch import save_file
++
++from core.inference import diffusion as D
++from core.inference import diffusion_denoiser_prequant as DP
++from core.inference import diffusion_lora as L
++from core.inference import diffusion_lora_files as lora_files
++from core.inference.diffusion_families import detect_family
++
++from . import test_diffusion_pipeline_prequant as plans
++
++REPO = "black-forest-labs/FLUX.2-klein-4B"
++FAM = detect_family(REPO)
++DIM = 512
++BLOCK = "double_blocks.0.img_attn.qkv"
++
++ORDINARY = {
++    "peft": ["transformer.transformer_blocks.0.attn.to_q.lora_A.weight"],
++    "fused lora": [
++        f"diffusion_model.{BLOCK}.lora_A.weight",
++        f"diffusion_model.{BLOCK}.lora_B.weight",
++    ],
++    "kohya": ["lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight"],
++    "dora": ["transformer.transformer_blocks.0.attn.to_q.lora_magnitude_vector"],
++    "lokr on split layers": ["single_transformer_blocks.0.attn.to_out.lokr_w1", "proj_out.lokr_w1"],
++    "lokr on the single block": [
++        "single_transformer_blocks.0.attn.to_qkv_mlp_proj.lokr_w1",
++        "diffusion_model.single_blocks.0.linear1.lokr_w1",
++    ],
++    "lokr that fails on both": ["lora_unet_double_blocks_0_txt_attn_qkv.lokr_w1"],
++    "lycoris": ["lycoris_transformer_blocks_0_attn_to_q.lokr_w1"],
++}
++FUSED = {
++    "bfl": [f"diffusion_model.{BLOCK}.lokr_w1", f"diffusion_model.{BLOCK}.lokr_w2_a"],
++    "diffusers": ["transformer.transformer_blocks.0.attn.to_added_qkv.lokr_w2"],
++}
++
++
++@pytest.fixture(autouse = True)
++def _fresh(monkeypatch):
++    monkeypatch.setattr(DP, "_KINDS_SEEN", {})
++    monkeypatch.delenv(DP.HOSTED_INT8_LORA_ENV, raising = False)
++
++
++@pytest.mark.parametrize("kind", ORDINARY)
++def test_a_file_the_int8_weights_can_carry(kind):
++    assert not DP.lora_keys_need_dense(FAM, ORDINARY[kind])
++
++
++@pytest.mark.parametrize("kind", FUSED)
++def test_a_lokr_on_joined_layers_needs_the_released_weights(kind):
++    assert DP.lora_keys_need_dense(FAM, ORDINARY["peft"] + FUSED[kind])
++    assert not DP.lora_keys_need_dense(detect_family("Tongyi-MAI/Z-Image-Turbo"), FUSED[kind])
++
++
++def _file(folder, name, keys):
++    path = folder / f"{name}.safetensors"
++    save_file({k: torch.zeros(1) for k in keys}, str(path))
++    return str(path)
++
++
++def _plan(monkeypatch, sources, **kwargs):
++    monkeypatch.setattr(L, "lora_sources", lambda loras, **_k: [sources[i] for i, w in loras if w])
++    monkeypatch.setattr(D, "native_quant_scheme", lambda *_a, **_k: None)
++    backend = plans._settle_backend(monkeypatch, scheme = "int8")
++    return backend._pipeline_planned_denoiser_scheme(
++        FAM,
++        base = REPO,
++        repo_id = REPO,
++        kind = "pipeline",
++        transformer_quant = None,
++        speed_mode = None,
++        **kwargs,
++    )
++
++
++def test_the_plan_follows_the_hardest_file(monkeypatch, tmp_path):
++    sources = {
++        "lora": _file(tmp_path, "lora", ORDINARY["fused lora"]),
++        "lokr": _file(tmp_path, "lokr", FUSED["bfl"]),
++        "torn": str(tmp_path / "torn.safetensors"),
++    }
++    (tmp_path / "torn.safetensors").write_bytes(b"\x00" * 4)
++    plan = lambda *loras: _plan(monkeypatch, sources, loras = list(loras))  # noqa: E731
++    assert plan() == plan(("lora", 0.8)) == plan(("lora", 1.0), ("lokr", 0.0)) == "int8"
++    assert plan(("lokr", 0.8)) is None
++    assert plan(("lora", 0.8), ("lokr", 0.8)) is None
++    assert plan(("torn", 0.8)) is None
++    monkeypatch.setenv(DP.HOSTED_INT8_LORA_ENV, "0")
++    assert plan(("lora", 0.8)) is None
++
++
++def test_a_hub_file_is_asked_once_and_only_its_header(monkeypatch):
++    asked = []
++
++    def keys(source, token = None):
++        asked.append((source, token))
++        return FUSED["bfl"] if source[0] == "a/lokr" else ORDINARY["peft"]
++
++    monkeypatch.setattr(L, "lora_file_keys", keys)
++    sources = {"lora": ("a/lora", "x.safetensors"), "lokr": ("a/lokr", "x.safetensors")}
++    for _ in range(2):
++        assert _plan(monkeypatch, sources, loras = [("lora", 1.0)], hf_token = "t") == "int8"
++        assert _plan(monkeypatch, sources, loras = [("lokr", 1.0)], hf_token = "t") is None
++    assert asked == [(sources["lora"], "t"), (sources["lokr"], "t")]
++
++
++def test_a_hub_that_does_not_answer_is_asked_again(monkeypatch):
++    def down(*_a, **_k):
++        raise OSError("offline")
++
++    sources = {"lora": ("a/lora", "x.safetensors")}
++    monkeypatch.setattr(L, "lora_file_keys", down)
++    assert _plan(monkeypatch, sources, loras = [("lora", 1.0)]) is None
++    monkeypatch.setattr(L, "lora_file_keys", lambda *_a, **_k: ORDINARY["peft"])
++    assert _plan(monkeypatch, sources, loras = [("lora", 1.0)]) == "int8"
++
++
++def _pipe():
++    torch.manual_seed(0)
++    model = diffusers.Flux2Transformer2DModel(
++        patch_size = 1,
++        in_channels = 16,
++        num_layers = 1,
++        num_single_layers = 1,
++        attention_head_dim = 128,
++        num_attention_heads = 4,
++        joint_attention_dim = 256,
++        timestep_guidance_channels = 256,
++        mlp_ratio = 3.0,
++        axes_dims_rope = (32, 32, 32, 32),
++        guidance_embeds = False,
++    )
++    for param in model.parameters():
++        torch.nn.init.normal_(param, std = 0.02)
++    return diffusers.Flux2KleinPipeline(
++        scheduler = diffusers.FlowMatchEulerDiscreteScheduler(),
++        vae = None,
++        text_encoder = None,
++        tokenizer = None,
++        transformer = model.eval().to(torch.bfloat16),
++    )
++
++
++def _to_int8(pipe):
++    from core.inference.diffusion_comfy_quant import _int8_tensor
++    from core.inference.diffusion_convrot import _install_rotation, quantize_convrot_int8_weight
++
++    count = 0
++    for name, m in list(pipe.transformer.named_modules()):
++        if (
++            not isinstance(m, torch.nn.Linear)
++            or "lora_" in name
++            or "transformer_blocks" not in name
++        ):
++            continue
++        codes, scale = quantize_convrot_int8_weight(m.weight.float(), 256)
++        weight = _int8_tensor(name + ".weight", codes, scale, torch.bfloat16)
++        m.weight = torch.nn.Parameter(weight, requires_grad = False)
++        _install_rotation(m, 256)
++        count += 1
++    return count
++
++
++def _step(pipe):
++    g = torch.Generator().manual_seed(5)
++    ids = lambda n: torch.cat([torch.zeros(1, n, 3), torch.arange(n)[None, :, None]], -1)  # noqa: E731
++    with torch.no_grad():
++        return pipe.transformer(
++            hidden_states = torch.randn(1, 32, 16, generator = g).bfloat16(),
++            encoder_hidden_states = torch.randn(1, 32, 256, generator = g).bfloat16(),
++            timestep = torch.tensor([0.5]),
++            img_ids = ids(32),
++            txt_ids = ids(32),
++            guidance = None,
++            return_dict = False,
++        )[0]
++
++
++def _attach(pipe, path):
++    lora_files.load_adapter(pipe, path, "style", FAM.name)
++    lora_files.set_adapter_weights(pipe, ["style"], [0.8])
++
++
++def _style(folder, kind):
++    g = torch.Generator().manual_seed(1)
++    r = lambda *s: 0.2 * torch.randn(*s, generator = g)  # noqa: E731
++    if kind == "lora":
++        state = {
++            f"diffusion_model.{BLOCK}.lora_A.weight": r(4, DIM),
++            f"diffusion_model.{BLOCK}.lora_B.weight": r(3 * DIM, 4),
++        }
++    elif kind == "split lokr":
++        state = {
++            "transformer_blocks.0.attn.to_q.lokr_w1": r(8, 8),
++            "transformer_blocks.0.attn.to_q.lokr_w2": r(DIM // 8, DIM // 8),
++        }
++    else:
++        state = {
++            f"diffusion_model.{BLOCK}.lokr_w1": r(8, 8),
++            f"diffusion_model.{BLOCK}.lokr_w2": r(3 * DIM // 8, DIM // 8),
++        }
++    path = str(folder / f"{kind.replace(' ', '_')}.safetensors")
++    save_file(state, path)
++    return path
++
++
++@pytest.mark.parametrize("kind", ["lora", "split lokr"])
++def test_an_adapter_on_the_finished_int8_file_equals_one_attached_before(tmp_path, kind):
++    pytest.importorskip("torchao")
++    path = _style(tmp_path, kind)
++    before, hosted = _pipe(), _pipe()
++    _attach(before, path)
++    assert _to_int8(before) == _to_int8(hosted) > 0
++    plain = _step(hosted)
++    _attach(hosted, path)
++    with_lora = _step(hosted)
++    assert torch.equal(with_lora, _step(before))
++    assert not torch.equal(with_lora, plain)
++
++
++def test_why_a_joined_lokr_is_kept_away_from_int8(tmp_path):
++    """Fails on the day int8 weights can be joined: then the rule can go."""
++    pytest.importorskip("torchao")
++    path = _style(tmp_path, "joined lokr")
++    dense = _pipe()
++    _attach(dense, path)
++    hosted = _pipe()
++    _to_int8(hosted)
++    with pytest.raises(Exception, match = "cat"):
++        _attach(hosted, path)
