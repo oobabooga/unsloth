@@ -1,0 +1,128 @@
+diff --git a/studio/backend/core/inference/_flush29u.py b/studio/backend/core/inference/_flush29u.py
+new file mode 100644
+index 00000000000..9932f5d54a1
+--- /dev/null
++++ b/studio/backend/core/inference/_flush29u.py
+@@ -0,0 +1,87 @@
++"""Measurement only. R29U: 0 = as is, each = a device event after every denoiser block, few = after blocks 1, 2, 4, 8 and 16 of a step.
++Every arm, also 0, marks the step borders and writes seconds, GPU ms and the server's CPU seconds per picture."""
++import gc, json, os, sys, threading, time
++
++LABEL, MODE = os.environ.get("R29U_LABEL") or "", os.environ.get("R29U") or "0"
++S = {"pic": -1, "n": 0, "marks": [], "ring": [], "i": 0, "blocks": 0, "sent": 0, "names": {}, "err": [], "cpu": 0.0}
++
++
++def _event(timed = False):
++    import torch
++    e = torch.cuda.Event(enable_timing = timed); e.record(); return e
++
++
++def _tick():
++    S["n"] += 1
++    if MODE == "each" or (MODE == "few" and S["n"] in (1, 2, 4, 8, 16)):
++        try:
++            if len(S["ring"]) < 128:
++                S["ring"].append(_event())
++            else:
++                S["i"] = (S["i"] + 1) % 128; S["ring"][S["i"]].record()
++            S["sent"] += 1
++        except Exception as exc:  # noqa: BLE001 - never break a render
++            S["err"].append(repr(exc)[:200])
++
++
++def _wrap():
++    """The compiled denoiser blocks, once they are compiled: looked for at the start of the first pictures, in every arm."""
++    import torch
++
++    for m in gc.get_objects():
++        try:
++            if not issubclass(type(m), torch.nn.Module) or "transformer" not in type(m).__module__ or "transformers." in type(m).__module__.split("models", 1)[0] or not type(m).__name__.endswith("Block"):
++                continue
++            inner = m.__dict__.get("_compiled_call_impl")
++            if inner is None or getattr(inner, "_r29u", False):
++                continue
++
++            def call(*a, _inner = inner, **k):
++                out = _inner(*a, **k); _tick(); return out
++
++            call._r29u = True; m._compiled_call_impl = call; S["blocks"] += 1; S["names"][type(m).__name__] = S["names"].get(type(m).__name__, 0) + 1
++        except Exception as exc:  # noqa: BLE001
++            S["err"].append(repr(exc)[:200])
++
++
++def _write():
++    import torch
++
++    marks, S["marks"] = S["marks"], []
++    if len(marks) < 2:
++        return
++    torch.cuda.synchronize()
++    out = {"label": LABEL, "mode": MODE, "pic": S["pic"], "blocks": S["blocks"], "names": S["names"], "sent": S["sent"], "per_step": [m[3] for m in marks[1:]], "err": S["err"][-2:], "cpu_s": round(time.process_time() - S["cpu"], 3),
++           "gpu_ms": [round(a[1].elapsed_time(b[1]), 2) for a, b in zip(marks, marks[1:])], "wall_ms": [round((b[0] - a[0]) * 1e3, 1) for a, b in zip(marks, marks[1:])], "cpu_ms": [round((b[2] - a[2]) * 1e3, 1) for a, b in zip(marks, marks[1:])]}
++    d = os.path.join(os.environ.get("AMD_CI_WORK") or os.path.dirname(os.path.abspath(__file__)), "out", "r29u"); os.makedirs(d, exist_ok = True)
++    with open(os.path.join(d, f"{LABEL}_{os.getpid()}.jsonl"), "a", encoding = "utf-8") as f:
++        f.write(json.dumps(out) + "\n")
++
++
++def _border(first):
++    try:
++        if first:
++            _write(); S["pic"] += 1; S["sent"] = 0; S["cpu"] = time.process_time()
++            if S["pic"] in (1, 2):
++                _wrap()
++        S["marks"].append((time.perf_counter(), _event(True), time.process_time(), S["n"])); S["n"] = 0
++    except Exception as exc:  # noqa: BLE001
++        S["err"].append(repr(exc)[:200])
++
++
++def _hook():
++    for _ in range(36000):
++        c = getattr(sys.modules.get("diffusers.schedulers.scheduling_flow_match_euler_discrete"), "FlowMatchEulerDiscreteScheduler", None)
++        if c is not None:
++            old = c.step
++
++            def new(self, *a, **k):
++                _border(getattr(self, "_step_index", None) is None); return old(self, *a, **k)
++
++            new.__wrapped__ = old; c.step = new; print("R29U hooks " + LABEL + " " + MODE, file = sys.stderr, flush = True); return
++        time.sleep(0.1)
++
++
++def start():
++    if LABEL:
++        threading.Thread(target = _hook, name = "r29u", daemon = True).start()
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ab09764a07b..a602c3bc948 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -24571,3 +24571,8 @@ def generation_in_flight() -> bool:
+         or bool(getattr(backend, "_replica_generate_cancels", None))
+         or bool(pool is not None and pool.has_waiting())
+     )
++
++
++from . import _flush29u  # noqa: E402
++
++_flush29u.start()
+diff --git a/studio/backend/core/inference/diffusion_zimage_fused.py b/studio/backend/core/inference/diffusion_zimage_fused.py
+index fc6d7415d70..b085deb65f7 100644
+--- a/studio/backend/core/inference/diffusion_zimage_fused.py
++++ b/studio/backend/core/inference/diffusion_zimage_fused.py
+@@ -23,6 +23,7 @@ _GATING_FINGERPRINTS = frozenset({"a1b4d9c056bd0362"})
+ ZIMAGE_SWIGLU_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_SWIGLU"
+ _SWIGLU_OK: dict = {"on": False}
+ 
++_R29U_NEW = os.environ.get("R29U_OLD") != "1"
+ _LOCK = threading.Lock()
+ _STATE: dict = {}
+ # device index -> (even lanes, odd lanes) fma form of this card's complex multiply, or None
+@@ -88,6 +89,9 @@ def _qkv_intact(attn: Any) -> Any:
+ 
+ def _swapped_rotated(lin: Any) -> bool:
+     from . import diffusion_int8_gemm as gemm
++
++    if _R29U_NEW and gemm.rdna_native_rotated(lin):
++        return True  # Radeon: its INT8 Linears are not swapped
+     rec = gemm._swapped_rec(lin)
+     return rec is not None and bool(rec[2])
+ 
