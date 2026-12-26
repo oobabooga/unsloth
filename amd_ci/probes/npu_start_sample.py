@@ -37,7 +37,7 @@ real = subprocess.Popen
 class Popen(real):
     def __init__(self, cmd, *a, **k):
         if isinstance(cmd, (list, tuple)) and str(cmd[0]).replace(chr(92), "/").endswith(("/flm", "/flm.exe")):
-            cmd = [sys.executable, "-S", {serve!r}, *cmd[1:]]
+            cmd = [getattr(sys, "_base_executable", None) or sys.executable, "-S", {serve!r}, *cmd[1:]]
         super().__init__(cmd, *a, **k)
 subprocess.Popen = Popen
 spec = importlib.util.spec_from_file_location("flm_host", {host!r})
