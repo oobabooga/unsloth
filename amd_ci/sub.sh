@@ -1,0 +1,5 @@
+cd $WORKSPACE; export OV=temp/amd_H; B=$(git -C unsloth rev-parse 266dc5db22)
+L=LFM2.5-24B-A2B-GGUF:LFM2.5-24B-A2B-UD-Q4_K_XL.gguf; Q=Qwen3.5-4B-GGUF:Qwen3.5-4B-UD-Q4_K_XL.gguf; Q3=Qwen3.6-35B-A3B-GGUF:Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf; G=granite-4.1-3b-GGUF:granite-4.1-3b-UD-Q4_K_XL.gguf; M=Ministral-3-3B-Instruct-2512-GGUF:Ministral-3-3B-Instruct-2512-UD-Q4_K_XL.gguf; LL=Llama-3.2-3B-Instruct-GGUF:Llama-3.2-3B-Instruct-UD-Q4_K_XL.gguf
+bash temp/amd_submit.sh H-a temp/amd_H/sed.diff forms_probe 150 "--base-models $L@1@3@declined=90+ran=20 --head-models $Q@0@4@sed=28,$M@0@3@sed=28,$G@0@3@sed=28 --limit-min 100" $B
+bash temp/amd_submit.sh H-b temp/amd_H/sed.diff forms_probe 200 "--base-models $Q@1@2@declined=60+ran=30 --head-models $M@0@3@declined=60+ran=30,$G@0@3@declined=60+ran=30,$LL@0@3@declined=60+ran=30 --limit-min 105" $B
+bash temp/amd_submit.sh H-c temp/amd_H/sed.diff forms_probe 200 "--base-models $Q3@1@2@declined=60+ran=30 --head-models gemma-4-E4B-it-GGUF:gemma-4-E4B-it-UD-Q4_K_XL.gguf@1@2@declined=40+ran=20 --limit-min 105" $B
