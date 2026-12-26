@@ -50,4 +50,15 @@ for size in (32, 64, 128):
                 relative=float((out-base-delta).norm()/base.norm()),
                 share=float(((out-base)*delta).sum()/delta.square().sum()) if lora else None,
                 kept=float((s[:-4] == orig[:-4]).float().mean())))
+obs["limits"] = []
+for limit in (-8, 7):
+    base = torch.arange(8192, device=device).remainder(15).float().reshape(8, -1) - 7
+    base[:, 0] = limit
+    delta = torch.zeros_like(base)
+    delta[:, 0] = 1 if limit > 0 else -1
+    x = (base + delta).bfloat16()
+    fresh = calibrate(x)
+    s = r.keep_int4_scales(x, lambda i, j: delta[i:j], fresh) if hasattr(r, "keep_int4_scales") else fresh
+    obs["limits"].append(dict(limit=limit, observed=float(dequant(x, s)[0,0]),
+        matched=bool((s[:,0] == fresh[:,0]).all()), neighbors=bool((s[:,1:] == 1).all())))
 args.out.write_text(json.dumps(obs), encoding="utf-8")

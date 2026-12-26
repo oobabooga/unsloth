@@ -12,6 +12,8 @@ def base_shows_defect(base):
     return all(x["relative"] > .04 for x in base["rows"] if not x["lora"])
 
 def head_is_fixed(head):
+    if len(head["limits"]) != 2 or not all(x["matched"] and x["neighbors"] and abs(x["observed"]) > abs(x["limit"]) for x in head["limits"]):
+        return False
     return all(x["used"] and x["dense_unchanged"] and x["kept"] > .90 and
                (.80 < x["share"] < 1.20 if x["lora"] else x["relative"] < .002)
                for x in head["rows"])
