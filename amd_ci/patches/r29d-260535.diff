@@ -1,0 +1,126 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ab09764a07b..c1dcc612bb0 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -2128,7 +2128,7 @@ def _with_supplied_components(load: Callable[..., dict]) -> Callable[..., dict]:
+ FLUX3_ROWS_SERIAL_ENV = "UNSLOTH_DIFFUSION_FLUX3_ROWS_SERIAL"
+ # "0": a multi-image Z-Image request on one card goes back to one batched call of all its rows.
+ ZIMAGE_ROWS_SERIAL_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_ROWS_SERIAL"
+-# "0": a multi-image Qwen-Image-2.1 request under tensor parallel goes back to one batched call of all its rows.
++# "0": a multi-image Qwen-Image-2.1 request (tensor parallel, or INT8 on one card) goes back to one batched call.
+ QWEN21_ROWS_SERIAL_ENV = "UNSLOTH_DIFFUSION_QWEN21_ROWS_SERIAL"
+ 
+ 
+@@ -6139,6 +6139,13 @@ def _qwen21_rows_tp(pipe: Any) -> bool:
+         return False
+ 
+ 
++def _qwen21_int8_one_card(state: Any) -> bool:
++    """Four 1024 px pictures in one call are no faster than four calls: RTX 3060 (streamed), RTX 4090 (resident)."""
++    return getattr(state, "transformer_quant", None) == TQ_INT8 and not _zimage_rows_spread(
++        getattr(state, "pipe", None), guided = False
++    )
++
++
+ def _qwen21_rows_pairable(
+     state: Any,
+     guidance: Any = None,
+@@ -21157,6 +21164,8 @@ class DiffusionBackend:
+                     from . import diffusion_tp2_rows
+ 
+                     plain = workflow == "txt2img" and _hires_pass is None
++                    # Several edits in one call are not measured on one card.
++                    rows_alone = rows_alone and (plain or _qwen21_rows_tp(state.pipe))
+                     rows_pairs = (
+                         rows_alone
+                         and plain
+@@ -22735,9 +22744,10 @@ class DiffusionBackend:
+             or _zimage_rows_spread(pipe, _rows_guided(family, guidance))
+         ):
+             return False
++        one_card = qwen21 and not _qwen21_rows_tp(pipe) and _qwen21_int8_one_card(state)
+         if qwen21 and (
+             not _zimage_rows_nvidia(pipe)
+-            or not _qwen21_rows_tp(pipe)
++            or not (one_card or _qwen21_rows_tp(pipe))
+             or _rows_guided(family, guidance)
+         ):
+             return False
+@@ -22747,7 +22757,8 @@ class DiffusionBackend:
+             policy = self.request_batching() or {}
+         except Exception:  # noqa: BLE001 - unreadable: today's batched call
+             return False
+-        return policy.get("mode") == "serial"
++        # With a LoRA no graphs are recorded and the mode is compiled_sizes: measured the same.
++        return policy.get("mode") in (("serial", "compiled_sizes") if one_card else ("serial",))
+ 
+     def _flux3_rows_pairs(self, state: Any, guidance: Any) -> bool:
+         """Whether FLUX.3 or FLUX.2 Klein rows go two at a time, one per card."""
+diff --git a/studio/backend/tests/test_diffusion_rows_serial_two_card.py b/studio/backend/tests/test_diffusion_rows_serial_two_card.py
+index fed775a7957..7d5ee19d070 100644
+--- a/studio/backend/tests/test_diffusion_rows_serial_two_card.py
++++ b/studio/backend/tests/test_diffusion_rows_serial_two_card.py
+@@ -50,8 +50,14 @@ def _tp_pipe():
+     return pipe
+ 
+ 
+-def _rows_alone(policy, pipe, name, guidance):
+-    state = SimpleNamespace(family = _family(name), pipe = pipe)
++def _rows_alone(
++    policy,
++    pipe,
++    name,
++    guidance,
++    quant = None,
++):
++    state = SimpleNamespace(family = _family(name), pipe = pipe, transformer_quant = quant)
+     return D.DiffusionBackend._flux3_rows_alone(_Backend(policy), state, guidance)
+ 
+ 
+@@ -142,6 +148,46 @@ def test_qwen21_one_card_is_unchanged(router_pipe):
+     assert not _rows_alone(SERIAL, router_pipe, "qwen-image-2.1", 1.0)
+ 
+ 
++@pytest.mark.parametrize("mode", ["serial", "compiled_sizes"])
++@pytest.mark.parametrize("guidance", [0.0, 1.0])
++def test_qwen21_int8_on_one_card_renders_rows_alone(mode, guidance):
++    policy = {"mode": mode, "reason": "x"}
++    rows_alone = _rows_alone(policy, _Pipe(), "qwen-image-2.1", guidance, "int8")
++    assert rows_alone
++    chunks = D._generation_chunks(_family("qwen-image-2.1"), JOBS, 4, rows_alone = rows_alone)
++    assert chunks == [[j] for j in JOBS]
++
++
++@pytest.mark.parametrize("quant", [None, "fp8", "nvfp4"])
++def test_qwen21_in_another_precision_keeps_the_batched_call(quant):
++    assert not _rows_alone(SERIAL, _Pipe(), "qwen-image-2.1", 1.0, quant)
++
++
++def test_qwen21_int8_keeps_batches_that_are_faster_guided_or_split(monkeypatch):
++    def alone(
++        mode = "serial",
++        guidance = 1.0,
++        pipe = None,
++    ):
++        policy = {"mode": mode, "reason": "x"}
++        return _rows_alone(policy, pipe or _Pipe(), "qwen-image-2.1", guidance, "int8")
++
++    assert alone()
++    assert not alone(mode = "measured") and not alone(mode = "any")
++    assert not alone(guidance = 4.0) and not alone(guidance = None)
++    split = _Pipe()
++    mg._PLACEMENTS[split] = {"primary": "cuda:0", "secondary": "cuda:1", "moved": ["transformer"]}
++    try:
++        assert not alone(pipe = split)
++    finally:
++        mg._PLACEMENTS.pop(split, None)
++    monkeypatch.setattr(D, "_zimage_rows_nvidia", lambda pipe: False)
++    assert not alone()
++    monkeypatch.setattr(D, "_zimage_rows_nvidia", lambda pipe: True)
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_QWEN21_ROWS_SERIAL", "0")
++    assert not alone()
++
++
+ def test_qwen21_kill_switch_and_device_gate(monkeypatch):
+     pipe = _tp_pipe()
+     monkeypatch.setenv("UNSLOTH_DIFFUSION_QWEN21_ROWS_SERIAL", "0")
