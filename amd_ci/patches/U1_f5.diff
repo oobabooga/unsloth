@@ -1,0 +1,1014 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 944740a33a..506e5cec56 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -12,7 +12,7 @@ import os
+ import re
+ from bisect import bisect_left
+ from collections import Counter
+-from collections.abc import Callable
++from collections.abc import Callable, Sequence
+ from functools import cache
+ from itertools import accumulate
+ from typing import TYPE_CHECKING, Any, Optional
+@@ -533,6 +533,69 @@ def _followup_index(messages: list[dict], source: Optional[list[dict]]) -> Optio
+     return next((index for index in reversed(real) if matches(messages[index])), None)
+ 
+ 
++def cut_inside_turn(messages: list[dict], call_id: Optional[str]) -> Optional[tuple[int, int]]:
++    """(request, first message left) of the turn a cut went through while it ran; ``call_id`` left last."""
++    for at in reversed(range(len(messages) if call_id else 0)):
++        calls = messages[at].get("tool_calls") or ()
++        if any(isinstance(call, dict) and call.get("id") == call_id for call in calls):
++            break
++    else:
++        return None
++    asked = next((i for i in reversed(range(at)) if messages[i].get("role") == "user"), None)
++    at += 1
++    while at < len(messages) and messages[at].get("role") == "tool":
++        at += 1
++    return None if asked is None or at == len(messages) else (asked, at)
++
++
++def same_cut(
++    messages: list[dict],
++    turn_record: Optional["TurnRecord"],
++    *,
++    protected_message_ids: Optional[set[int]] = None,
++    estimate_message: Callable[[dict], int] = estimate_message_tokens,
++) -> Optional[tuple[list[dict], int]]:
++    """The cut a finished run was sent with, so that the next message goes on from that prompt."""
++    call_id = turn_record.cut_before() if turn_record is not None else None
++    inside = cut_inside_turn(messages, call_id)
++    if inside is None or not turn_record.stays(messages[inside[1] :]):
++        return None
++    asked, at = inside
++    # With its request held, the turn leaves call by call instead of whole.
++    held = {*(protected_message_ids or ()), *(id(m) for m in (messages[asked], *messages[at:]))}
++    kept, dropped = truncate_oldest_messages(
++        messages,
++        1.0,
++        protected_message_ids = held,
++        min_dropped = len(messages),
++        estimate_message = estimate_message,
++    )
++    place = next(i for i, message in enumerate(kept) if message is messages[at])
++    return ([*kept[:place], *turn_record.earlier(), *kept[place:]], dropped) if dropped else None
++
++
++def remember_cut(
++    messages: list[dict],
++    kept: list[dict],
++    sent: list[dict],
++    source: Optional[list[dict]],
++    turn_record: "TurnRecord",
++) -> None:
++    """Notes the last call of the running turn that this cut took, and what was sent in its place."""
++    asked, alive = _followup_index(messages, source), {id(message) for message in kept}
++    call_id, left = None, set()
++    for message in messages[len(messages) if asked is None else asked + 1 :]:
++        if not message.get("tool_calls"):
++            continue
++        if id(message) in alive:
++            left.add(id(message))
++        else:
++            call_id, left = message["tool_calls"][-1].get("id"), set()
++    start = _followup_index(sent, source)
++    end = next((i for i, message in enumerate(sent) if id(message) in left), len(sent))
++    turn_record.remember(call_id, sent[start + 1 : end] if start is not None else [])
++
++
+ def _completed_turn(messages: list[dict], end: int) -> Optional[tuple[int, ...]]:
+     answer = end - 1
+     if answer < 1:
+@@ -562,33 +625,99 @@ def _completed_turn(messages: list[dict], end: int) -> Optional[tuple[int, ...]]
+     return request, *range(call, answer + 1)
+ 
+ 
+-def _older_exchanges(messages: list[dict], span: tuple[int, ...]) -> list[int]:
+-    if len(span) <= 2:
+-        return []
+-    starts = []
+-    end = span[1]
+-    while end > span[0] + 1 and len(starts) < MAX_ITEMS:
+-        start = end
+-        while start > span[0] + 1 and messages[start - 1].get("role") == "tool":
+-            start -= 1
+-        if start == end or start == span[0] + 1:
++_FORMS = {
++    # share of the prompt, most tokens, characters kept of a long result, part of it for the list of the rest
++    "r4": (1 / 6, 4096, 1024, 0),
++    "r8": (1 / 6, 8192, 1024, 0),
++    "l4": (1 / 6, 4096, 1024, 0.35),
++    "l8": (1 / 6, 8192, 1024, 0.35),
++    "l16": (1 / 6, 16384, 1024, 0.35),
++    "w8": (1 / 6, 8192, 1 << 30, 0),
++    "n4": (1 / 6, 4096, 1024, 0.35),
++    "n8": (1 / 6, 8192, 1024, 0.35),
++    "n8s": (1 / 6, 8192, 512, 0.5),
++    "n16": (1 / 6, 16384, 1024, 0.35),
++}
++_FORMS["cut"] = (1 / 6, 1 << 30, 0, 0)  # as on main
++_FORM = _FORMS.get(os.environ.get("U1_FORM", ""), _FORMS["cut"])
++
++
++_NAMES = "n" in os.environ.get("U1_FORM", "")
++
++
++def _older_exchanges(
++    messages: list[dict], span: tuple[int, ...], alive: set[int]
++) -> list[tuple[int, int]]:
++    """(request, call) of every whole exchange before ``span``, newest first, across earlier turns too."""
++    cuts, end = [], span[1] if len(span) > (1 if _FORM[2] else 2) else 0
++    for index in range(end - 1, -1, -1):
++        message = messages[index]
++        if id(message) in alive or message.get("role") not in ("user", "assistant", "tool"):
+             break
+-        call = messages[start - 1]
+-        results = messages[start:end]
+-        if call.get("role") != "assistant" or any(
+-            _has_non_text_part(row) or len(_text_of(row)) > _RESTATED_RESULT_CHARS
+-            for row in results
+-        ):
++        if message.get("role") == "user" and _has_non_text_part(message) and index != span[0]:
+             break
+-        calls = call.get("tool_calls") or []
+-        if len(calls) != len(results) or not all(isinstance(item, dict) for item in calls):
++        calls = message.get("tool_calls")
++        if not calls:
++            continue
++        ids = [call.get("id") if isinstance(call, dict) else None for call in calls]
++        rows = messages[index + 1 : index + 1 + len(ids)]
++        if not all(ids) or ids != [
++            row.get("tool_call_id") if row.get("role") == "tool" else None for row in rows
++        ]:
+             break
+-        ids = [item.get("id") for item in calls]
+-        if not all(ids) or ids != [row.get("tool_call_id") for row in results]:
++        request = next((i for i in reversed(range(index)) if messages[i].get("role") == "user"), None)
++        if request is None or id(messages[request]) in alive:
+             break
+-        end = start - 1
+-        starts.append(end)
+-    return starts
++        if not _FORM[2] and (
++            request != span[0]
++            or index == span[1]
++            or len(cuts) >= MAX_ITEMS
++            or any(_has_non_text_part(row) or len(_text_of(row)) > _RESTATED_RESULT_CHARS for row in rows)
++        ):
++            break
++        cuts.append((request, index))
++    return cuts
++
++
++def _listed_exchanges(messages: list[dict], cut: int, alive: set[int], chars: float) -> list[dict]:
++    """The calls before ``cut`` as one line each, newest first until ``chars``, on the last one's own call."""
++    from core.inference.turn_record import _call_line, _exchanges
++
++    start = cut
++    while start and id(messages[start - 1]) not in alive:
++        start -= 1
++    lines: list[str] = []
++    rows = messages[start:cut]
++    hosts = [i for i, row in enumerate(rows) if row.get("tool_calls")]
++    newest = None
++    for at in reversed(hosts):
++        end = next((i for i in hosts if i > at), len(rows))
++        for exchange in reversed(_exchanges(rows[at:end])):
++            newest = newest or exchange
++            note = " ".join(exchange.note.split())
++            line = f"- {_call_line(exchange).brief if _NAMES else _call_line(exchange).text}" + (f" | You wrote: {note[:240]}" if note else "")
++            chars -= len(line) + 1
++            if chars < 0:
++                break
++            lines.append(line)
++        if chars < 0:
++            break
++    if not lines:
++        return []
++    # A plan stands in the arguments of its call, so that call carries the list.
++    plan = next((i for i in reversed(hosts) if any((c.get("function") or {}).get("name") == "update_todos" for c in rows[i]["tool_calls"])), None)
++    if plan is not None and all((c.get("function") or {}).get("name") != "update_todos" for row in messages[cut:] for c in row.get("tool_calls") or ()):
++        newest = next(iter(_exchanges(rows[plan : plan + 1 + len(rows[plan]["tool_calls"])])), newest)
++    count = len(hosts) - len(lines)
++    text = f"{_RESTATED_LIST}\n" + (f"({count} older calls are not listed.)\n" if count > 0 else "")
++    host = {"role": "assistant", "content": "", "tool_calls": [newest.call]}
++    reply = {
++        "role": "tool",
++        "tool_call_id": newest.call["id"],
++        **({"name": newest.name} if newest.name else {}),
++        "content": text + "\n".join(reversed(lines)),
++    }
++    return [compact_completed_tool_arguments([host, reply])[0][0], reply]
+ 
+ 
+ def _recap_forms(messages: list[dict], span: tuple[int, ...]) -> list[tuple[int, ...]]:
+@@ -673,6 +802,7 @@ def _recap_turns(
+ 
+ _RESTATED_RESULT_CHARS = 1024
+ _RESTATED_RESULT = "[Output compacted to save room; the answer that follows was written from it.]"
++_RESTATED_LIST = "[Earlier results were removed to save room. The calls, oldest first:]"
+ 
+ 
+ def _result_excerpt(message: dict) -> str:
+@@ -684,14 +814,32 @@ def _result_excerpt(message: dict) -> str:
+     return _RESTATED_RESULT
+ 
+ 
+-def _restated(messages: list[dict], span: tuple[int, ...]) -> list[tuple[int, dict]]:
++def _both_ends(message: dict, chars: int) -> dict:
++    text = _text_of(message)
++    if _has_non_text_part(message):
++        return {**message, "content": _RESTATED_RESULT}
++    if len(text) <= chars * 5 // 4:
++        return dict(message)
++    left = len(text) - chars
++    return {
++        **message,
++        "content": f"{text[: chars // 2]}\n[{left} characters removed to save room]\n{text[-(chars // 2):]}",
++    }
++
++
++def _restated(
++    messages: list[dict], span: tuple[int, ...], older: bool = False
++) -> list[tuple[int, dict]]:
+     copies = [dict(messages[index]) for index in span]
+     if len(span) > 2:
+         exchange, _ = compact_completed_tool_arguments(copies[1:-1])
+         copies[1:-1] = [
+-            {**message, "content": _result_excerpt(message)}
+-            if message.get("role") == "tool"
+-            and (_has_non_text_part(message) or len(_text_of(message)) > _RESTATED_RESULT_CHARS)
++            dict(message)
++            if message.get("role") != "tool"
++            else _both_ends(message, _FORM[2])
++            if older
++            else {**message, "content": _result_excerpt(message)}
++            if _has_non_text_part(message) or len(_text_of(message)) > _RESTATED_RESULT_CHARS
+             else dict(message)
+             for message in exchange
+         ]
+@@ -703,6 +851,8 @@ def _with_turns(
+     kept: list[dict],
+     spans: list[tuple[int, ...]],
+     gap: str = _OMITTED_TOOL_EXCHANGE,
++    older: bool = False,
++    listed: Sequence[dict] = (),
+ ) -> list[dict]:
+     """Copies: the originals still count as compacted, so the boundary keeps the reset's depth."""
+     order = {id(message): index for index, message in enumerate(messages)}
+@@ -713,9 +863,10 @@ def _with_turns(
+             continue
+         last = order.get(id(message), last)
+         rows.append((last, len(rows), message))
+-    for span in spans:
+-        for position, copy in _restated(messages, span):
+-            rows.append((position, len(rows), copy))
++    for number, span in enumerate(spans):
++        rows += [(span[0], len(rows) + 1 + at, row) for at, row in enumerate(listed if not number else ())]
++        for position, copy in _restated(messages, span, older and not number):
++            rows.append((position, len(rows) if position != span[0] else -1, copy))
+     out: list[dict] = []
+     for _, _, message in sorted(rows, key = lambda row: row[:2]):
+         if out and out[-1].get("role") == "user" and message.get("role") == "user":
+@@ -1033,6 +1184,8 @@ def fit_checkpoint_context(
+         kept: list[dict],
+         spans: list[tuple[int, ...]] = (),
+         with_block: bool = True,
++        older: bool = False,
++        listed: Sequence[dict] = (),
+     ) -> tuple[list[dict], str]:
+         if spans:
+             gap = (
+@@ -1040,7 +1193,7 @@ def fit_checkpoint_context(
+                 if recovering_thought and force_reset
+                 else _OMITTED_TOOL_EXCHANGE
+             )
+-            kept = _with_turns(messages, kept, spans, gap)
++            kept = _with_turns(messages, kept, spans, gap, older, listed)
+         if pinned_instruction:
+             return kept, ""
+         if not with_block:
+@@ -1122,17 +1275,21 @@ def fit_checkpoint_context(
+         retained = 0
+         if chosen and chosen[0] == spans[0] and exchanges != 0:
+             span = chosen[0]
+-            starts = _older_exchanges(messages, span)
++            alive = {id(message) for message in kept}
++            starts = _older_exchanges(messages, span, alive)
++            share = min(_FORM[1], int(prompt_target * _FORM[0]))
+             if exchanges is None:
+                 low, high = 0, len(starts)
+-                limit = min(line, settled[2] + prompt_target // 6)
++                limit = min(line, settled[2] + share)
+             else:
+                 low, high = exchanges - 1, min(exchanges, len(starts))
+                 limit = line
+             while low < high:
+                 mid = (low + high) // 2
+-                grown = (span[0], *range(starts[mid], span[-1] + 1))
+-                candidate, text = _project(kept, [grown, *chosen[1:]], with_block)
++                request, start = starts[mid]
++                grown = (request, *range(start, span[-1] + 1))
++                listed = _listed_exchanges(messages, start, alive, share * _FORM[3] * 3.2) if _FORM[3] else ()
++                candidate, text = _project(kept, [grown, *chosen[1:]], with_block, bool(_FORM[2]), listed)
+                 try:
+                     cost = count_tokens(candidate)
+                 except (RuntimeError, ValueError):
+@@ -1166,7 +1323,17 @@ def fit_checkpoint_context(
+     fitted = list(messages)
+     dropped = 0
+     is_new_epoch = False
+-    if sticky_dropped > 0 and (initial_tokens > prompt_target or sticky_manual) and not force_reset:
++    cut = None
++    if initial_tokens > prompt_target and not force_reset:
++        cut = same_cut(
++            messages,
++            turn_record,
++            protected_message_ids = protected_message_ids,
++            estimate_message = estimate_message,
++        )
++    if cut:
++        fitted, dropped = cut
++    elif sticky_dropped > 0 and (initial_tokens > prompt_target or sticky_manual) and not force_reset:
+         candidate, replayed = truncate_oldest_messages(
+             fitted,
+             1.0,
+@@ -1366,6 +1533,8 @@ def fit_checkpoint_context(
+                 count_tokens = count_tokens,
+                 searchable = _resolved(searchable),
+             )
++    if is_new_epoch and turn_record is not None:
++        remember_cut(messages, fitted, projected, checkpoint_source, turn_record)
+     if retain_tool_receipts and dropped and not (force_reset or sticky_manual):
+         from core.inference.completed_tools import with_tool_receipts
+         projected, current_tokens = with_tool_receipts(
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index 2e2410a795..3815a50f93 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -261,6 +261,10 @@ class Shortened(dict):
+         return dict, (dict(self),)
+ 
+ 
++class SentAgain(dict):
++    """What stood in place of the first calls of a run, in the prompt that goes on from it."""
++
++
+ class WithoutThought(Shortened):
+     def __init__(self, message: dict):
+         super().__init__(message)
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 622fa80fde..e89a95a48a 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -81,6 +81,7 @@ from core.inference.context_window import (
+     compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
++    SentAgain,
+     WithoutThought,
+     counted_without_thoughts,
+     source_of,
+@@ -379,7 +380,8 @@ def _fit_context(messages, **kwargs):
+         kwargs.get("context_length"),
+         kwargs.get("max_tokens"),
+     )
+-    if replay_only and int(kwargs.get("sticky_dropped") or 0) <= 0:
++    replays = int(kwargs.get("sticky_dropped") or 0) > 0 or (turn_record and turn_record.cut_before())
++    if replay_only and not replays:
+         return messages, None
+     if kwargs.get("count_tokens") is not None:
+         try:
+@@ -405,6 +407,7 @@ def _fit_context(messages, **kwargs):
+                 sticky_manual = sticky_manual,
+                 sticky_exchanges = sticky_exchanges,
+                 checkpoint_source = checkpoint_source,
++                turn_record = turn_record,
+                 retain_tool_receipts = retain_tool_receipts,
+                 replay_only = True,
+                 **kwargs,
+@@ -2099,6 +2102,11 @@ def _branch_boundary(conversation: list[dict], branch: Optional[list[dict]]) ->
+         (index for index, message in enumerate(messages) if message.get("role") == "user"),
+         default = max(0, len(messages) - 1),
+     )
++    again = next((at for at, m in enumerate(conversation) if isinstance(m, SentAgain)), 0)
++    if again:
++        # Saved as after the run itself: only what left before it.
++        request = source_of(conversation[again - 1])
++        cutoff = next((at for at, m in enumerate(messages) if m is request), cutoff)
+     is_live = _live_test(conversation, messages)
+     messages = messages[:cutoff]
+     count = 0
+@@ -3104,6 +3112,60 @@ def _sticky_key(thread_id: str) -> tuple[str, str]:
+     return current_account_id(), thread_id
+ 
+ 
++def _record_key(thread_id: Optional[str], messages: list[dict]) -> tuple:
++    if thread_id:
++        return _sticky_key(thread_id)
++    # Not saved: known by how it opens. The call it was cut at has to be in it too.
++    opening = next((_user_text(m) for m in messages if m.get("role") == "user"), "")
++    return *_sticky_key(""), _message_digest({"content": opening})
++
++
++def _earlier_record(backend, thread_id, messages, enable_thinking, preserve_thinking):
++    """For a message without tools: it calls none, but goes on from a run that did."""
++    from core.inference.turn_record import TurnRecord
++    template = _rendered_chat_template(backend)
++    return TurnRecord(
++        list,
++        _record_key(thread_id, messages),
++        lambda thought: _next_message_extends(template, thought, enable_thinking, preserve_thinking),
++    )
++
++
++@functools.lru_cache(maxsize = 32)
++def _next_message_extends(
++    template: Optional[str],
++    thought: bool,
++    enable_thinking: Optional[bool],
++    preserve_thinking: Optional[bool],
++) -> bool:
++    """Whether the prompt of a run is the start of the next message's prompt; if not, the server reads all of it."""
++    from core.inference.chat_template_helpers import render_template_probe
++
++    call = {"name": "probe", "arguments": {"arg": "value"}}
++    said = {"reasoning_content": "t", "thinking": "t"} if thought else {}
++    run = [
++        {"role": "user", "content": "q1"},
++        {
++            "role": "assistant",
++            "content": "",
++            "tool_calls": [{"id": "probe0001", "type": "function", "function": call}],
++            **said,
++        },
++        {"role": "tool", "tool_call_id": "probe0001", "name": "probe", "content": "r"},
++    ]
++    after = [{"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}]
++    asked = {"bos_token": "", "eos_token": "", "add_generation_prompt": False}
++    if enable_thinking is not None:
++        asked["enable_thinking"] = enable_thinking
++    if preserve_thinking is not None:
++        asked["preserve_thinking"] = preserve_thinking
++    try:
++        first = render_template_probe(template, messages = run, **asked)
++        return render_template_probe(template, messages = [*run, *after], **asked).startswith(first)
++    except Exception:  # noqa: BLE001 -- unknown: the run is compacted as it would be without this
++        return False
++
++
+ def _stored_recall_prefixes(thread_id: str) -> list[str]:
+     with _STICKY_RECALL_LOCK:
+         state = _STICKY_RECALL.get(_sticky_key(thread_id)) or {}
+@@ -3485,9 +3547,11 @@ def _live_tool_turn_tail(turn: dict) -> Optional[list]:
+     sent, start = turn["sent"], turn["start"]
+     if not sent or len(sent) <= len(start):
+         return None
+-    if tuple(_message_digest(message) for message in sent[: len(start)]) != start:
+-        return None  # compacted or fitted: the sent prompt no longer extends the request
+     tail = sent[len(start) :]
++    if turn.get("cut"):
++        tail = turn["after_cut"]
++    elif tuple(_message_digest(message) for message in sent[: len(start)]) != start:
++        return None  # compacted or fitted: the sent prompt no longer extends the request
+     last = tail[-1]
+     if not isinstance(last, dict) or (
+         last.get("role") == "assistant" and not last.get("tool_calls")
+@@ -3517,6 +3581,8 @@ def _splice_live_tool_turns(
+     """Restores matching earlier tool turns as last sent; the final answer stays as the client sent it."""
+     if not thread_id:
+         return messages
++    from core.inference.checkpoint import cut_inside_turn
++
+     with _LIVE_TOOL_TURNS_LOCK:
+         turns = list((_LIVE_TOOL_TURNS.get(thread_id) or {}).values())
+     plans = []
+@@ -3547,6 +3613,11 @@ def _splice_live_tool_turns(
+         tail = _live_tool_turn_tail(turn)
+         if tail is None:
+             continue
++        if turn.get("cut"):
++            inside = cut_inside_turn(messages[:user_at], turn["cut"])
++            if inside is None:
++                continue
++            start = inside[1]
+         replayed = messages[start : user_at - 1]
+         ids = _tool_result_ids(tail)
+         if ids is None or ids != _tool_result_ids(replayed):
+@@ -67123,6 +67194,9 @@ class LlamaCppBackend:
+                     sticky_is_checkpoint = _sticky_is_checkpoint,
+                     sticky_manual = _sticky_manual,
+                     **_recap,
++                    turn_record = _earlier_record(
++                        self, thread_id, openai_messages, enable_thinking, preserve_thinking
++                    ),
+                     force_reset = compact_context,
+                     recovering_thought = recovering_thought,
+                     thread_id = thread_id,
+@@ -68128,7 +68202,13 @@ class LlamaCppBackend:
+             return _live_branch
+ 
+         # Read only when a fit resets, which is before the branch gets the messages it drops.
+-        _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
++        _turn_record = TurnRecord(
++            lambda: [*_live_branch, *_new_to_branch(conversation)],
++            _record_key(thread_id, conversation),
++            lambda thought: _next_message_extends(
++                _rendered_chat_template(self), thought, enable_thinking, preserve_thinking
++            ),
++        )
+ 
+         def _keep_recalled(anchored: list[dict]) -> None:
+             nonlocal _conversation_recall_done
+@@ -68670,7 +68750,9 @@ class LlamaCppBackend:
+ 
+         def _sendable(messages, markup_cache):
+             if _live_turn is not None:
+-                _live_turn["sent"] = list(messages)
++                after = _turn_record.after_cut(messages)
++                cut = _turn_record.cut if after else None
++                _live_turn.update(sent = list(messages), cut = cut, after_cut = after)
+             sent = neutralize_control_markup_in_messages(
+                 tool_controller.messages_to_send(messages), markup_cache, self.markup_profile
+             )
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 6ee5d63345..f4d258b2b3 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -9,8 +9,9 @@ import json
+ import math
+ import os
+ import re
++import threading
+ from bisect import bisect_right
+-from collections import Counter, defaultdict
++from collections import Counter, OrderedDict, defaultdict
+ from collections.abc import Callable, Mapping, Sequence
+ from dataclasses import dataclass
+ from functools import lru_cache
+@@ -19,8 +20,9 @@ from itertools import accumulate, chain, groupby, islice, zip_longest
+ from typing import NamedTuple, Optional
+ 
+ from core.inference import instruction_pin
+-from core.inference.checkpoint import _followup_index, _text_of
++from core.inference.checkpoint import _followup_index, _text_of, remember_cut, same_cut
+ from core.inference.context_window import (
++    SentAgain,
+     _reply_floor,
+     _reply_shows_execution,
+     compact_completed_tool_arguments,
+@@ -1095,9 +1097,26 @@ class _Notes:
+         ]
+ 
+ 
++# The record each chat's newest cut was sent with. Sent again, the next message finds its prompt in the cache.
++_SENT: OrderedDict = OrderedDict()
++_SENT_CHATS = 32
++_SENT_LOCK = threading.Lock()
++
++
+ class TurnRecord:
+-    def __init__(self, branch: Callable[[], list[dict]]):
++    def __init__(
++        self,
++        branch: Callable[[], list[dict]],
++        chat: Optional[tuple] = None,
++        extends: Callable[[bool], bool] = lambda _thought: True,
++    ):
++        """``extends``: whether the template leaves a run, with thoughts or without, as it was in the next prompt."""
+         self._branch = branch
++        self._chat = chat
++        self._extends = extends
++        # The last call the newest cut inside this turn took, and what stands in its place.
++        self.cut: Optional[str] = None
++        self._between: list[dict] = []
+         self._made: dict[int, dict] = {}
+         self._current: Optional[dict] = None
+         # Each compaction goes through all the removed results again: what a passage says stays.
+@@ -1115,6 +1134,39 @@ class TurnRecord:
+     def owns(self, message: dict) -> bool:
+         return id(message) in self._made
+ 
++    def remember(self, call_id: Optional[str], between: list[dict]) -> None:
++        self.cut, self._between = call_id, between
++        if self._chat is None:
++            return
++        with _SENT_LOCK:
++            _SENT.pop(self._chat, None)
++            if call_id and between:
++                _SENT[self._chat] = call_id, between
++            while len(_SENT) > _SENT_CHATS:
++                _SENT.popitem(last = False)
++
++    def after_cut(self, prompt: list[dict]) -> list[dict]:
++        """What the running turn was sent with after that place."""
++        between = {id(message) for message in self._between}
++        place = max((i for i, message in enumerate(prompt) if id(message) in between), default = None)
++        after = prompt[place + 1 :] if self.cut and place is not None else []
++        return after if self.stays(after) else []
++
++    def cut_before(self) -> Optional[str]:
++        """The last call the newest cut inside a run of this chat took."""
++        with _SENT_LOCK:
++            return _SENT.get(self._chat, (None,))[0]
++
++    def stays(self, run: list[dict]) -> bool:
++        """A template that drops earlier thoughts would have the server read the whole run again."""
++        return self._extends(any(message.get("reasoning_content") for message in run))
++
++    def earlier(self) -> list[dict]:
++        with _SENT_LOCK:
++            made = [SentAgain(message) for message in _SENT.get(self._chat, (None, []))[1]]
++        self._made.update((id(message), message) for message in made)
++        return made
++
+     def originals(self, messages: list[dict]) -> list[dict]:
+         return [message for message in messages if id(message) not in self._made]
+ 
+@@ -1356,7 +1408,28 @@ def fit_without_reset(
+ 
+     prompt_target = context_window.prompt_budget(context_length, max_tokens)
+     draft = turn_record.open(messages, source)
+-    if draft is None:
++
++    def report(dropped: int, before: int, after: int) -> dict:
++        return {
++            "dropped_messages": dropped,
++            "prompt_tokens_before": before,
++            "prompt_tokens_after": after,
++            "context_length": context_length,
++            "fits": True,
++        }
++
++    # No call yet in this turn: where the last one was cut while it ran, its prompt goes on.
++    cut = (
++        same_cut(
++            messages,
++            turn_record,
++            protected_message_ids = protected_message_ids,
++            estimate_message = estimate_message,
++        )
++        if draft is None and not force
++        else None
++    )
++    if draft is None and cut is None:
+         return None
+     base = turn_record.originals(messages)
+     # Proves a long history too long from its newest part, without rendering all of it.
+@@ -1374,12 +1447,15 @@ def fit_without_reset(
+             prompt_target + 1,
+             context_window._calibrated_total(total, window, window_tokens, estimate_message),
+         )
++    if cut is not None:
++        tokens = count_tokens(cut[0])
++        return None if tokens > prompt_target else (cut[0], report(cut[1], before, tokens))
+     ratio = context_window.clamp_compaction_headroom_ratio(headroom_ratio)
+     if ratio is None:
+         ratio = context_window._COMPACTION_HEADROOM_RATIO
+     hold_target = prompt_target - int(prompt_target * ratio)
+ 
+-    def cut(least: int) -> tuple[list[dict], int, bool]:
++    def shortened(least: int) -> tuple[list[dict], int, bool]:
+         kept, _ = context_window.truncate_oldest_messages(
+             base,
+             1.0,
+@@ -1391,10 +1467,10 @@ def fit_without_reset(
+         return kept, tokens, tokens <= hold_target - draft.reserve(kept, prompt_target)
+ 
+     low, high = max(least_dropped, sticky_dropped or 0), len(base)
+-    kept, tokens, roomy = cut(high)
++    kept, tokens, roomy = shortened(high)
+     while roomy and low < high:
+         middle = (low + high) // 2
+-        trial = cut(middle)
++        trial = shortened(middle)
+         if trial[2]:
+             kept, tokens, high = trial[0], trial[1], middle
+         else:
+@@ -1424,13 +1500,8 @@ def fit_without_reset(
+         count_tokens = count_tokens,
+         searchable = searchable,
+     )
+-    return projected, {
+-        "dropped_messages": len(messages) - len(kept),
+-        "prompt_tokens_before": before,
+-        "prompt_tokens_after": tokens,
+-        "context_length": context_length,
+-        "fits": True,
+-    }
++    remember_cut(messages, kept, projected, source, turn_record)
++    return projected, report(len(messages) - len(kept), before, tokens)
+ 
+ 
+ __all__ = [
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index b0e29bed22..b4b85b49c3 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -51017,6 +51017,7 @@ def _count_chat_context_tokens(
+         _can_reset_epoch,
+         _compaction_fit_kwargs,
+         _conversation_recall_reserve,
++        _earlier_record,
+         _fit_with_instruction_pins,
+         _may_show_earlier_thoughts,
+         _memory_tool_withheld,
+@@ -51063,7 +51064,14 @@ def _count_chat_context_tokens(
+             can_reset = can_reset,
+             compaction_headroom_ratio = ratio,
+         )
+-        if sticky > 0 or recap.get("sticky_thoughts"):
++        earlier = _earlier_record(
++            backend,
++            thread_id,
++            messages,
++            (template_kwargs or {}).get("enable_thinking"),
++            (template_kwargs or {}).get("preserve_thinking"),
++        )
++        if sticky > 0 or recap.get("sticky_thoughts") or earlier.cut_before():
+             fitted, truncation = _fit_with_instruction_pins(
+                 messages,
+                 context_length = context_length,
+@@ -51073,6 +51081,7 @@ def _count_chat_context_tokens(
+                 sticky_is_checkpoint = checkpoint,
+                 sticky_manual = manual,
+                 **recap,
++                turn_record = earlier,
+                 thoughts_first = _may_show_earlier_thoughts(
+                     backend, (template_kwargs or {}).get("preserve_thinking")
+                 ),
+diff --git a/studio/backend/tests/test_cut_inside_a_run.py b/studio/backend/tests/test_cut_inside_a_run.py
+new file mode 100644
+index 0000000000..3c691515c4
+--- /dev/null
++++ b/studio/backend/tests/test_cut_inside_a_run.py
+@@ -0,0 +1,267 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A tool run that was compacted while it worked: the next message goes on from its last prompt."""
++
++import collections
++import json
++
++import pytest
++import test_llama_cpp_tool_loop as loop
++
++from core.inference import llama_cpp, turn_record
++
++CHAT = "run"
++WINDOW = 8192
++CALLS = 40
++TOOLS = [
++    {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
++    for name in ("terminal", "search_conversation")
++]
++# Each shows a thought; the second only those after the last user message.
++KEEPS = "{% for m in messages %}[{{ m.role }}]{{ m.reasoning_content or '' }}{{ m.content }}{% endfor %}"
++STRIPS = (
++    "{% set last = messages | map(attribute='role') | list %}"
++    "{% set ns = namespace(at=0) %}{% for r in last %}{% if r == 'user' %}{% set ns.at = loop.index0 %}"
++    "{% endif %}{% endfor %}{% for m in messages %}[{{ m.role }}]{% if loop.index0 > ns.at %}"
++    "{{ m.reasoning_content or '' }}{% endif %}{{ m.content }}{% endfor %}"
++)
++
++
++def _text(text):
++    return [{"type": "text", "text": text}]
++
++
++def _tokens(messages, *_a, **_kw):
++    return sum(
++        8 + (len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or ""))) // 3
++        for m in messages
++    )
++
++
++def _plain(message):
++    """What a template renders: the client writes null for no text, and spaces into the arguments."""
++    calls = [
++        (call["function"]["name"], json.loads(call["function"]["arguments"]))
++        for call in message.get("tool_calls") or ()
++    ]
++    return message["role"], message.get("content") or "", calls
++
++
++class Chat:
++    def __init__(self, monkeypatch, saved = True, template = KEEPS, thought = ""):
++        monkeypatch.setattr(llama_cpp, "_STICKY_RECALL", collections.OrderedDict())
++        monkeypatch.setattr(llama_cpp, "_LIVE_TOOL_TURNS", collections.OrderedDict())
++        monkeypatch.setattr(turn_record, "_SENT", collections.OrderedDict())
++        monkeypatch.setattr(llama_cpp, "_backend_supports_tools", lambda *_a: True)
++        monkeypatch.setattr(
++            "core.inference.tools.execute_tool",
++            lambda _name, arguments, **_kw: self.output(arguments["command"]),
++        )
++        self.streams, self.payloads = [], []
++        self.backend = loop._make_backend(monkeypatch, self.streams, self.payloads)
++        self.backend._effective_context_length = WINDOW
++        self.backend._chat_template = template
++        self.thought = thought
++        monkeypatch.setattr(self.backend, "count_chat_tokens", _tokens)
++        self.saved, self.history, self.rows = saved, [], 0
++        if saved:
++            from storage import studio_db
++
++            studio_db.upsert_chat_thread(
++                {"id": CHAT, "title": "t", "modelType": "base", "modelId": "m", "createdAt": 1}
++            )
++
++    @staticmethod
++    def output(command):
++        return f"output of {command}\n" + f"{command} line\n" * 40
++
++    def _save(self, role, content, truncation = None):
++        if not self.saved:
++            return
++        from storage import studio_db
++
++        studio_db.upsert_chat_message(
++            {
++                "id": f"{CHAT}-{self.rows}",
++                "threadId": CHAT,
++                "role": role,
++                "content": content,
++                "createdAt": self.rows + 2,
++                "parentId": f"{CHAT}-{self.rows - 1}" if self.rows else None,
++                "metadata": {"custom": {"contextTruncation": truncation}} if truncation else {},
++            }
++        )
++        self.rows += 1
++
++    def say_without_tools(self, text):
++        self.streams[:] = [[loop._sse({"content": "Done."}), loop._finish("stop"), loop._done()]]
++        list(
++            self.backend.generate_chat_completion(
++                messages = [*self.history, {"role": "user", "content": text}],
++                context_overflow = "truncate_oldest",
++                max_tokens = WINDOW,
++                **({"thread_id": CHAT} if self.saved else {}),
++            )
++        )
++        return list(map(_plain, self.payloads[-1]["messages"]))
++
++    def say(self, text, calls = 0, notice_at = None, stop_after = None):
++        """One message; returns the prompts sent for it and the merged report the page saves."""
++        self._save("user", _text(text))
++        self.history.append({"role": "user", "content": text})
++        first = len(self.payloads)
++        commands = [f"step {first}-{index}" for index in range(calls)]
++        self.streams[:] = [
++            [
++                loop._sse({"reasoning_content": self.thought}) if self.thought else "",
++                loop._tool_call_sse("terminal", {"command": command}, f"call-{command}"),
++                loop._finish("tool_calls"),
++                loop._done(),
++            ]
++            for command in commands
++        ]
++        if notice_at is not None:
++            plan = "I will now read the next file with the terminal."
++            self.streams.insert(
++                notice_at, [loop._sse({"content": plan}), loop._finish("stop"), loop._done()]
++            )
++        self.streams.append(
++            [loop._sse({"content": "Done."}), loop._finish("stop"), loop._done()]
++        )
++        report, results = {}, {}
++        for event in self.backend.generate_chat_completion_with_tools(
++            messages = [dict(message) for message in self.history],
++            tools = TOOLS,
++            max_tool_iterations = 999,
++            context_overflow = "truncate_oldest",
++            max_tokens = WINDOW,
++            nudge_tool_calls = True,
++            **({"thread_id": CHAT} if self.saved else {}),
++        ):
++            if event.get("type") == "context_truncated":
++                report.update(event)
++            if event.get("type") == "tool_end":
++                results[event["tool_call_id"]] = event["result"]
++            if stop_after and len(results) >= stop_after:
++                break
++        parts = []
++        for command in commands:
++            call_id = f"call-{command}"
++            if call_id not in results:
++                continue
++            arguments = {"command": command}
++            function = {"name": "terminal", "arguments": json.dumps(arguments)}
++            self.history += [
++                {
++                    "role": "assistant",
++                    "content": None,
++                    **({"reasoning_content": self.thought} if self.thought else {}),
++                    "tool_calls": [{"id": call_id, "type": "function", "function": function}],
++                },
++                {"role": "tool", "tool_call_id": call_id, "name": "terminal", "content": results[call_id]},
++            ]
++            parts.append(
++                {
++                    "type": "tool-call",
++                    "toolCallId": call_id,
++                    "toolName": "terminal",
++                    "args": arguments,
++                    "argsText": function["arguments"],
++                    "result": results[call_id],
++                }
++            )
++        if not stop_after:
++            self.history.append({"role": "assistant", "content": "Done."})
++            parts += _text("Done.")
++        self._save("assistant", parts, report or None)
++        return [list(map(_plain, sent["messages"])) for sent in self.payloads[first:]], report
++
++
++@pytest.fixture
++def chat(rag_conn, stub_embeddings, monkeypatch):
++    return lambda **options: Chat(monkeypatch, **options)
++
++
++def _results(prompt):
++    return [text for role, text, _ in prompt if role == "tool"]
++
++
++@pytest.mark.parametrize(
++    "saved, notice_at", [(True, None), (True, 30), (True, 38), (False, None)]
++)
++def test_the_next_message_goes_on_from_the_prompt_of_the_run(chat, saved, notice_at):
++    chat = chat(saved = saved)
++    sent, report = chat.say("Read all files.", calls = CALLS, notice_at = notice_at)
++    assert report["dropped_messages"] and len(_results(sent[-1])) < CALLS
++
++    for text in ("Make a commit.", "Thanks."):
++        before = [*sent[-1], ("assistant", "Done.", [])]
++        sent, report = chat.say(text)
++        assert sent[0] == [*before, ("user", text, [])]
++        assert not report.get("checkpoint_started")
++
++
++@pytest.mark.parametrize("saved", [True, False])
++def test_a_message_without_tools_goes_on_from_it_too(chat, saved):
++    chat = chat(saved = saved)
++    sent, _ = chat.say("Read all files.", calls = CALLS)
++    prompt = chat.say_without_tools("Thanks.")
++    assert prompt == [*sent[-1], ("assistant", "Done.", []), ("user", "Thanks.", [])]
++
++
++def test_a_stopped_run_keeps_its_results_too(chat):
++    chat = chat()
++    sent, _ = chat.say("Read all files.", calls = CALLS, stop_after = 34)
++    before = sent[-1]
++    sent, report = chat.say("Make a commit.")
++    assert sent[0][: len(before)] == before
++    assert not report["checkpoint_started"]
++
++
++@pytest.mark.parametrize("template, thought, goes_on", [(STRIPS, "", True), (STRIPS, "Hm.", False), (KEEPS, "Hm.", True)])
++def test_only_where_the_server_finds_the_run_in_its_cache(chat, template, thought, goes_on):
++    chat = chat(template = template, thought = thought)
++    chat.say("Read all files.", calls = CALLS)
++    _, report = chat.say("Make a commit.")
++    assert report["checkpoint_started"] is not goes_on
++
++
++def test_after_a_restart_the_chat_compacts_as_before(chat):
++    chat = chat()
++    _, report = chat.say("Read all files.", calls = CALLS)
++    assert report["boundary_messages"] == 0
++    _, report = chat.say("Make a commit.")
++    # Nothing new was removed: no notice on the page, and nothing that only this process understands is saved.
++    assert report["boundary_messages"] == 0 and not report["checkpoint_started"]
++    turn_record._SENT.clear()
++    llama_cpp._LIVE_TOOL_TURNS.clear()
++    _, report = chat.say("Thanks.")
++    assert report["checkpoint_started"]
++
++
++@pytest.mark.parametrize("change", ["smaller window", "edited"])
++def test_a_cut_that_no_longer_fits_the_chat_compacts_as_before(chat, change):
++    chat = chat()
++    chat.say("Read all files.", calls = CALLS)
++    if change == "smaller window":
++        chat.backend._effective_context_length = WINDOW // 4
++    else:
++        for message in chat.history:
++            for call in message.get("tool_calls") or ():
++                call["id"] = "new-" + call["id"]
++            if message["role"] == "tool":
++                message["tool_call_id"] = "new-" + message["tool_call_id"]
++    sent, report = chat.say("Make a commit.")
++    assert report["checkpoint_started"]
++    assert len(_results(sent[0])) < 8
++
++
++def test_another_chat_never_gets_the_record(monkeypatch):
++    monkeypatch.setattr(turn_record, "_SENT", collections.OrderedDict())
++    turn_record.TurnRecord(list, ("me", "a")).remember("call-1", [{"role": "tool", "content": "mine"}])
++    for other in (("me", "b"), ("you", "a"), None):
++        assert turn_record.TurnRecord(list, other).cut_before() is None
++        assert turn_record.TurnRecord(list, other).earlier() == []
++    assert turn_record.TurnRecord(list, ("me", "a")).cut_before() == "call-1"
++    assert turn_record.TurnRecord(list, ("me", "a")).earlier()[0]["content"] == "mine"
