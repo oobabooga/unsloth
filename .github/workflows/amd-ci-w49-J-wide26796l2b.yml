@@ -1,0 +1,149 @@
+name: "AMD CI: validate PR 26796"
+
+# Generated from amd_ci/templates/workflow.yml. Edit the PROBE and CRITERIA env
+# values, and the tests/args, rather than the plumbing.
+#
+# Two jobs, because two jobs of this workflow may land on the SAME machine and
+# then share its one GPU:
+#   suites  masks the GPU, so it cannot perturb a measurement running beside it
+#   gpu     is the only job allowed to allocate, and is serialised against every
+#           other run of the same concurrency group
+#
+# They may equally land on different machines: the Linux pool is 28 GMKtec EVO-X2
+# Strix Halo boxes (Radeon 8060S, gfx1151), runner names
+# ephemeral-devlab-x2-la03-sNN-dNN-<id>: s01 d01-d08, s02 d01-d04, s03 d01-d08,
+# s04 d01-d08 (14-day audit, 2026-12). Runners are ephemeral: $HOME and $RUNNER_TEMP
+# start empty and jobs share no state across machines, including the Docker image
+# cache. The one exception is lib/host_cache.py, run by the preamble: pre-built ROCm torch
+# venvs per machine in a persistent root (uv / pip wheels only with AMD_CI_CACHE_INSTALL=1).
+#
+# This is the LINUX template. For the Windows boxes use
+# `scaffold.py --windows`, which emits templates/workflow_windows.yml.
+#
+# If your change needs no GPU measurement, delete the gpu job. If it needs no
+# test suites, delete suites. Do not delete the gate: it fails rather than
+# skipping, because a skip misreports missing hardware as nothing to see.
+
+on:
+  push:
+    branches: [amd-ci-w49-J-wide26796l2b]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PR: "26796"
+  UPSTREAM: "https://github.com/unslothai/unsloth"
+  # Set to "1" for a PR already merged: compares the merge commit to its parent.
+  MERGED: "0"
+  # Set by scaffold.py --patch: base = PATCH_BASE, head = PATCH_BASE plus this diff (relative to the checkout).
+  PATCH_BASE: ""
+  PATCH_FILE: ""
+  PATCH_SHA256: ""
+
+jobs:
+
+  gpu:
+    name: "PR 26796 GPU check (shared GPU)"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 230
+    # --shared-gpu: no concurrency group, so a co-tenant may share the card.
+    # Correctness only; capability.py reports `exclusive_gpu` as a gap.
+    env:
+      AMD_CI_SHARED_GPU: "1"
+      # AOTriton lists gfx1151 as experimental and refuses it without this, so SDPA falls back to
+      # the math kernel. Studio's inference package sets it; core unsloth and the probes do not.
+      TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "pr26796-gpu"
+
+      - name: Hardware gate
+        run: |
+          set -euo pipefail
+          # No venv yet, so no torch: check what the kernel says (/dev/kfd, KFD gfx_target_version).
+          # The old `--no-torch --require rocm gpu` could never pass here and was swallowed by `|| echo`.
+          python3 amd_ci/lib/gate.py --host-only --expect-arch gfx1151 \
+            --out "$AMD_CI_WORK/out/host_pre.json"
+
+      - name: Resolve states
+        run: |
+          set -euo pipefail
+          ARGS=""
+          [ "$MERGED" = "1" ] && ARGS="--merged"
+          if [ -n "$PATCH_FILE" ]; then ARGS="--patch-base $PATCH_BASE --patch $GITHUB_WORKSPACE/$PATCH_FILE --patch-sha256 $PATCH_SHA256"; fi
+          python3 amd_ci/lib/states.py --repo "$UPSTREAM" --pr "$PR" $ARGS \
+            --root "$AMD_CI_WORK" --out "$AMD_CI_WORK/out/states.json"
+
+      - name: Environment and real gate
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cd "$AMD_CI_WORK/states/head"
+          export UNSLOTH_STUDIO_HOME="$AMD_CI_WORK/studio"
+          echo "UNSLOTH_STUDIO_HOME=$UNSLOTH_STUDIO_HOME" >> "$GITHUB_ENV"
+          # The runners' uv index (/etc/uv/uv.toml) is a PyPI mirror that lags new releases, so a
+          # tree pinning the newest unsloth fails to resolve. pip.conf already adds pypi.org as an
+          # extra index; give uv the same. A global UV_EXCLUDE_NEWER is NOT a substitute: it drops
+          # the ROCm torch index, whose wheels carry no upload time.
+          export UV_EXTRA_INDEX_URL="https://pypi.org/simple"
+          # install.sh writes a PATH line into ~/.bashrc / ~/.profile and can autostart Studio: a
+          # sandbox HOME keeps the runner's own profile untouched. UV_CACHE_DIR / PIP_CACHE_DIR stay
+          # the job's own (the runners' local PyPI mirror is as fast as the per-machine cache was, and
+          # a cold cache cost 30-40 s more; AMD_CI_CACHE_INSTALL=1 points them at the host cache again).
+          # install.sh keeps a caller's UV_CACHE_DIR. lint E113 fails a torch install without it.
+          export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}" PIP_CACHE_DIR="${PIP_CACHE_DIR:-$HOME/.cache/pip}"
+          export HOME="$AMD_CI_WORK/home" UNSLOTH_SKIP_AUTOSTART=1
+          mkdir -p "$HOME"
+          set +e
+          # phase_time.py: the whole output in install.log (each line stamped), and where the time went
+          # (total, uv's own timings, the slowest stretches) in this step's log.
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/phase_time.py" --log "$AMD_CI_WORK/out/install.log" \
+            --label install.sh -- bash install.sh --local
+          rc=$?
+          set -e
+          tail -15 "$AMD_CI_WORK/out/install.log"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          V=""
+          for c in "$UNSLOTH_STUDIO_HOME"/unsloth_studio "$UNSLOTH_STUDIO_HOME"/.venv_t5_*; do
+            [ -x "$c/bin/python" ] && { V="$c"; break; }
+          done
+          [ -n "$V" ] || { echo "FATAL: no Studio venv"; exit 1; }
+          echo "AMD_CI_PY=$V/bin/python" >> "$GITHUB_ENV"
+          # Now with torch present, the gate is meaningful. It EXITS 1 on a miss.
+          # Absolute path: this step cd'd into the head worktree, which has no amd_ci/.
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/gate.py" --require rocm gpu \
+            --expect-arch gfx1151 --min-gpus 1 --out "$AMD_CI_WORK/out/host.json"
+          "$V/bin/python" "$GITHUB_WORKSPACE/amd_ci/lib/constraints.py" --out "$AMD_CI_WORK/constraints.txt" --github-env
+
+      - name: Differential
+        run: |
+          set +e
+          "$AMD_CI_PY" amd_ci/lib/differential.py \
+            --states "$AMD_CI_WORK/out/states.json" \
+            --probe amd_ci/probes/pytest_probe.py \
+            --criteria amd_ci/criteria/pytest_no_regression.py \
+            --out-dir "$AMD_CI_WORK/out/gpu" \
+            --python "$AMD_CI_PY" -- --tests tests/test_account_auto_download_token.py tests/test_account_inference_isolation.py tests/test_account_integration_wiring.py tests/test_account_media_resident_authorization.py tests/test_account_path_hardening.py tests/test_account_provider_lan_optin.py tests/test_account_provider_transport_optin.py tests/test_account_shared_connections.py tests/test_agent_compaction.py tests/test_answer_stops.py tests/test_anthropic_compaction.py tests/test_anthropic_empty_stop_sequences.py tests/test_anthropic_passthrough_count_overlap.py tests/test_anthropic_passthrough_respawn.py tests/test_anthropic_web_search_errors.py tests/test_api_key_full_access.py tests/test_api_monitor.py tests/test_appledouble_guards.py tests/test_artifact_react_compile.py tests/test_ask_user_tool.py tests/test_attachment_note_scan_linear.py tests/test_browser_points.py tests/test_bypass_permissions.py tests/test_chat_generation_runs_connections.py tests/test_chat_generation_supervisor.py tests/test_chat_history_storage.py tests/test_checks_stay_fast_on_repeated_text.py tests/test_child_lifetime_boundary.py tests/test_client_tools_answer_stops.py tests/test_compaction_transcript.py tests/test_connection_model_routes.py tests/test_context_refusal_message.py tests/test_cpu_auto_context_fits_host_ram.py tests/test_custom_provider_json_schema_fallback.py tests/test_custom_provider_reasoning_config.py tests/test_cut_calls.py tests/test_datacenter_gpu_tuning.py tests/test_decision_native.py tests/test_display_strip_fast_path.py tests/test_edit_file_tool.py tests/test_elided_calls_stay.py tests/test_embedding_model_settings.py tests/test_engram_table_delete.py tests/test_export_metadata_base_access.py tests/test_external_confirm_gate_and_saved_keys.py tests/test_external_hosted_tool_selection.py tests/test_external_mcp_delta_provenance.py tests/test_external_provider_max_tokens_field.py tests/test_external_provider_sampling_over_the_wire.py tests/test_external_provider_usage_chunk.py tests/test_external_tool_loop_compaction.py tests/test_external_top_p_omission.py tests/test_extra_args_sampling.py tests/test_final_answer_call_only_retry.py tests/test_gemma_bos_prefix.py tests/test_gemma_tool_parse_edge_cases.py tests/test_gguf_admission_token_count.py tests/test_gguf_client_tools_beside_studio_tools.py tests/test_gguf_no_argument_tool_call.py tests/test_gguf_stream_slot_release.py tests/test_gpu_query_cache.py tests/test_grok_flash_attn_exception.py tests/test_heap_corruption_fallback_20432.py tests/test_hnsw_prebuilt.py tests/test_hosted_result_replay.py tests/test_html_to_md_token_replay.py tests/test_hub_token_rejected_retry.py tests/test_inference_aotriton_optin.py tests/test_inference_cached_repo_exact_load.py tests/test_inference_key_provider_url.py tests/test_inference_offload_fit.py tests/test_inference_orchestrator_crash_message.py tests/test_kimi_k3_provider.py tests/test_large_call_keeps_its_result.py tests/test_learned_memory.py tests/test_lfm_text_tool_calls.py tests/test_library_routes.py tests/test_live_generation_progress.py tests/test_liveness_reports_inference_active.py tests/test_llama_backend_double.py tests/test_llama_cpp_connection_effort.py tests/test_llama_cpp_metal_poisoned_respawn.py tests/test_llama_flag_catalog.py tests/test_llama_media_unchecked_base64.py tests/test_llama_route_timeouts.py tests/test_llama_upstream_single_owner.py tests/test_local_generation_error_is_logged.py tests/test_lookup_arch_from_listing.py tests/test_managed_engine_completions.py tests/test_managed_engine_launch_options.py tests/test_managed_engine_tools.py tests/test_manual_compaction.py tests/test_markerless_exec_tool_guard.py tests/test_mcp_apps.py tests/test_mcp_connectors.py tests/test_mcp_envelope_appended_notes.py tests/test_mcp_tool_read_off_event_loop.py tests/test_mcp_tools_loading.py tests/test_media_page_warm.py tests/test_media_poll_off_loop.py tests/test_memory_estimate.py tests/test_memory_estimate_contract_freeze.py tests/test_minimax_text_tool_calls.py tests/test_mlx_bnb_substitution.py tests/test_mlx_context_compaction.py tests/test_mlx_incremental_decode_apple.py tests/test_mlx_inference_backend.py tests/test_mlx_load_trust_from_snapshot.py tests/test_mlx_speculative.py tests/test_model_memory_settings.py tests/test_model_picker_regression.py tests/test_multi_model_serving.py tests/test_multimodal_document.py tests/test_native_cut_replies.py tests/test_nested_conversation_column.py tests/test_no_progress_tool_results.py tests/test_npu_context.py tests/test_nudge_tool_calls_wiring.py tests/test_offline_embedding_minimal.py tests/test_old_thoughts_first.py tests/test_ollama_api_catalog.py tests/test_openai_catalog.py tests/test_openai_codex_subscription.py tests/test_openai_container_crud.py tests/test_openai_embeddings_studio_fallback.py tests/test_openai_models_servable_cache.py tests/test_openai_responses_reasoning_replay.py tests/test_opencode_providers.py tests/test_orchestrator_idle_subprocess_teardown.py tests/test_orchestrator_vram_shortfall_message.py tests/test_orpheus_voice.py tests/test_oversized_attachment_fit.py tests/test_parallel_tool_call_arguments.py tests/test_passthrough_healing_strict_gate.py tests/test_passthrough_thinking_budget.py tests/test_permission_mode.py tests/test_polled_probe_costs.py tests/test_presence_penalty.py tests/test_preview_connection_model_alias.py tests/test_project_mcp_servers.py tests/test_promoted_thought_replay.py tests/test_provider_address_gaps.py tests/test_provider_max_output_tokens_contract.py tests/test_provider_model_allowlist.py tests/test_provider_model_filter_scope.py tests/test_provider_reasoning_normalization.py tests/test_provider_reasoning_wire.py tests/test_provider_registry_filters.py tests/test_providers_api.py tests/test_providers_db_models.py tests/test_quote_cut.py tests/test_qwencloud_provider.py tests/test_rag_captioning.py tests/test_rag_config_upload_exts.py tests/test_rag_delete_document_scan.py tests/test_rag_embedding_device_setting.py tests/test_rag_embeddings.py tests/test_rag_extract_text_max_chars.py tests/test_rag_folder_sync_download_pending.py tests/test_rag_gitignore_matcher.py tests/test_rag_ingestion_retirement.py tests/test_rag_inline_email.py tests/test_rag_job_events_queue_lifecycle.py tests/test_rag_kb_indexed_count.py tests/test_rag_office_formats.py tests/test_rag_preview.py tests/test_rag_server_folders.py tests/test_rag_thread_document_cleanup.py tests/test_rag_upload_event_loop.py tests/test_rag_upload_formats.py tests/test_rag_vec_cache.py tests/test_rag_wal_keeper.py tests/test_rag_whole_document.py tests/test_rag_xlsx_long_column_ref.py tests/test_remote_unsloth_connections.py tests/test_remote_unsloth_tools_only.py tests/test_replica_pool_waiting_cancel.py tests/test_research_connection_context.py tests/test_research_interrupted_report.py tests/test_research_json_fallback.py tests/test_research_mcp_sources.py tests/test_research_no_evidence.py tests/test_research_question_urls.py tests/test_research_runs_storage.py tests/test_research_synthesis_recovery.py tests/test_research_workflow_key_account.py tests/test_reset_release_search.py tests/test_resident_adapter_base_access.py tests/test_responses_api.py tests/test_responses_history_guard.py tests/test_responses_message_attachments.py tests/test_retrieval_log_privacy.py tests/test_rocm_blas_child_env.py tests/test_route_strip_drift.py tests/test_safetensors_tool_loop.py tests/test_safetensors_toolcall_wiring.py tests/test_sampling_defaults_route.py tests/test_sandbox_level.py tests/test_sd_cpp_args.py tests/test_sd_cpp_off_torch_device.py tests/test_server_engines.py tests/test_skill_archive.py tests/test_skills.py tests/test_status_only_progress_replay.py tests/test_status_trust_remote_code_off_event_loop.py tests/test_stray_think_close.py tests/test_stream_errors.py tests/test_stream_noncall_markers.py tests/test_stream_scan_no_rescan.py tests/test_stream_work_per_token.py tests/test_stt_dictation_visibility.py tests/test_stt_download_followups.py tests/test_stt_download_validation.py tests/test_stt_ggml_sidecar.py tests/test_stt_mtmd_sidecar.py tests/test_stt_raw_timestamps.py tests/test_systemone_connections.py tests/test_task_list_tool.py tests/test_temporary_file_response.py tests/test_tester_round_replays.py tests/test_thinking_parameter.py tests/test_thoughts_without_a_fit.py tests/test_tool_call_arg_compaction.py tests/test_tool_call_parser_strict.py tests/test_tool_loop_controller.py tests/test_tool_policy_gates.py tests/test_tool_result_fits_window.py tests/test_tool_stream_generator_drain.py tests/test_tool_tasks.py tests/test_torn_local_gguf_listing.py tests/test_transcribe_source_route.py tests/test_transformers_latest.py tests/test_turn_record.py tests/test_unsupported_hint_reads_only_our_diagnosis.py tests/test_upstream_tool_call_healing.py tests/test_validate_model_error.py tests/test_vision_client_tools.py tests/test_vllm_connection_reasoning.py tests/test_vram_budget_settings.py tests/test_web_fetch_binary_guard.py tests/test_whisper_compare_adapter.py tests/test_youtube_transcript.py --suite-timeout 5400
+          cat "$AMD_CI_WORK/out/gpu/VERDICT.md" >> "$GITHUB_STEP_SUMMARY"
+          # A finding keeps the job green; a NON-result (VOID / INCONCLUSIVE) does not.
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/announce.py" "$AMD_CI_WORK/out/gpu"
+
+      - name: Stop leftover processes
+        if: always()
+        run: |
+          set +e
+          python3 "$GITHUB_WORKSPACE/amd_ci/lib/cleanup.py" --root "${AMD_CI_WORK:-}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr26796-gpu
+          path: ${{ env.AMD_CI_WORK }}/out
+          retention-days: 7
+          if-no-files-found: warn
