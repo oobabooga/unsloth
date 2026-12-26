@@ -1,0 +1,495 @@
+diff --git a/studio/backend/core/inference/cut_replies.py b/studio/backend/core/inference/cut_replies.py
+index 0e5d2d4b14..e8b4a60eb9 100644
+--- a/studio/backend/core/inference/cut_replies.py
++++ b/studio/backend/core/inference/cut_replies.py
+@@ -45,6 +45,8 @@ _SPELLED = (
+ _CUTS = 2
+ _TOKENS = 32_768
+ _STOPPED = 6
++# So many calls are no example of one in an answer.
++_LIST = 3
+ 
+ 
+ def _last_call(said: str) -> Optional[int]:
+@@ -159,6 +161,8 @@ class CutReplies:
+         self.closed: Optional[str] = None
+         # The last call of the reply is half written and must not run.
+         self.drops_last = False
++        # The calls of a reply that is only calls Studio does not run.
++        self.unrun: list[str] = []
+         self._per_token = 0.0
+         self._refused = False
+         self._schemas: dict = {}
+@@ -184,7 +188,8 @@ class CutReplies:
+ 
+     def cap(self, asked: Optional[int]) -> Optional[int]:
+         if not self.text:
+-            return asked
++            # Without a cap the engine sizes the reply to the window.
++            return asked if not self._window or self._max_tokens is not None else None
+         return None if self.left is None else max(1, self.left)
+ 
+     def _more(self, cuts: int) -> bool:
+@@ -240,10 +245,12 @@ class CutReplies:
+         schemas: dict,
+         ends: Container[str] = (),
+         runs: Optional[int] = None,
++        bare: Optional[Callable[[str], Optional[list[str]]]] = None,
+     ) -> bool:
+         """True if the next request resumes text (with thought: only after notes); tools in ends may run ended at a restart;
+-        runs is how many calls of one reply run; with it, calls_in takes whole = True to leave out a half-written call."""
+-        self.drops_last = False
++        runs is how many calls of one reply run; with it, calls_in takes whole = True to leave out a half-written call;
++        bare, only where Studio runs the calls, gives the whole calls of a text that is only calls without a marker."""
++        self.drops_last, self.unrun = False, []
+         if self._refused:
+             stats["finish_reason"], self._refused, self._per_token = "length", False, 0.0
+             return self._ended(0)
+@@ -301,21 +308,31 @@ class CutReplies:
+                     self.was_cut, self.stopped = True, 0
+                     return self._ended(spent)
+         # A list whose rest cannot run (the whole calls are all a reply may run) or only repeats calls ends here.
+-        if has_room and runs and len(calls) >= runs:
++        written_calls = bare(said) if bare and runs else None
++        if (has_room or bare) and runs and max(len(calls), len(written_calls or ())) >= runs:
+             # Some formats read only the first call unless the last may be open.
+             whole = max(calls[:-1], self._typed(calls_in(said, whole = True)), key = len)
+-            different, half = len({json.dumps(call["function"]) for call in whole}), len(said) // 2
++            half = len(said) // 2
++            listed, earlier = [json.dumps(call["function"]) for call in whole], None
++            if len(written_calls or ()) > len(listed):
++                listed, earlier = written_calls, bare(said[:half])
++            different = len(set(listed))
+             again = (
+-                len(whole) - different >= runs
++                len(listed) - different >= runs
+                 and ends_in_cycle(said, half)
+                 # The calls repeat, not the text of one long call.
+-                and len(whole) - len(calls_in(said[:half])) > 1
++                and len(listed) - len(calls_in(said[:half]) if earlier is None else earlier) > 1
+             )
+             if different >= runs or again:
+                 stats.update(truncated = False, finish_reason = "tool_calls")
+                 self.was_cut, self.stopped = True, 0
+-                self.drops_last = len(whole) < len(calls)
++                self.drops_last = 0 < len(whole) < len(calls)
++                self.unrun = [] if whole else written_calls or []
+                 return self._ended(spent)
++        if not calls and len(written_calls or ()) >= _LIST:
++            stats.update(truncated = False, finish_reason = "tool_calls")
++            self.unrun = written_calls
++            return self._ended(spent)
+         if not has_room:
+             self._per_token = 0.0
+         elif written.strip() or not unfinished:
+diff --git a/studio/backend/core/inference/safetensors_agentic.py b/studio/backend/core/inference/safetensors_agentic.py
+index c5c40b9a5d..7c80a3b21b 100644
+--- a/studio/backend/core/inference/safetensors_agentic.py
++++ b/studio/backend/core/inference/safetensors_agentic.py
+@@ -20,6 +20,7 @@ from core.inference.llama_cpp import (
+ from core.inference.tool_call_parser import (
+     _GEMMA_BARE_TC_PREFIX_RE,
+     _balanced_brace_end,
++    bare_calls_alone,
+     blocked_bare_json_chain_may_continue,
+     blocked_gemma_chain_may_continue,
+     held_bare_gemma_tail_len,
+@@ -77,6 +78,7 @@ from core.inference.tool_loop_controller import (
+     status_for_tool,
+     tool_call_limit_nudge,
+     tool_event_provenance,
++    unrun_calls_card,
+ )
+ from core.inference.chat_template_helpers import (
+     append_assistant_turn,
+@@ -836,6 +838,7 @@ def run_safetensors_tool_loop(
+         else 0
+     )
+     cut_replies = cut_replies or CutReplies(None)
++    told_unrun = False
+     _calls_freely = not client_tool_names and tool_choice in (None, "auto")
+     for iteration in cut_replies.steps(max_tool_iterations + _extra_iters + 1):
+         if cancel_event is not None and cancel_event.is_set():
+@@ -1175,7 +1178,10 @@ def run_safetensors_tool_loop(
+                 if _balanced_brace_end(bare_probe, 0) is None:
+                     if len(stripped) < _MAX_BARE_JSON_BUFFER:
+                         continue
+-                    elif _looks_like_enabled_bare_json(bare_probe, _enabled_tool_names):
++                    elif (
++                        _looks_like_enabled_bare_json(bare_probe, _enabled_tool_names)
++                        or bare_calls_alone(bare_probe, _enabled_tool_names) is not None
++                    ):
+                         # Oversized open enabled-tool call: drain rather than leak the raw prefix.
+                         detect_state = _state_draining
+                         continue
+@@ -1303,6 +1309,9 @@ def run_safetensors_tool_loop(
+             schemas = _tool_schemas_by_name(active_tools),
+             ends = _CALLS_THAT_WRITE if _calls_freely else (),
+             runs = 1 if disable_parallel_tool_use else _MAX_TOOL_CALLS_PER_TURN,
++            bare = (lambda text: bare_calls_alone(text, _enabled_names_gate))
++            if tool_protocol_active and auto_heal_tool_calls and _calls_freely
++            else None,
+         ):
+             logger.info(
+                 "Safetensors: the window cut the reply after %d characters; going on from it",
+@@ -1316,6 +1325,44 @@ def run_safetensors_tool_loop(
+                 conversation = cut_replies.noted(conversation, notes, spent)
+             continue
+         content_accum = cut_replies.closed or content_accum
++        if cut_replies.unrun:
++            name, arguments, result = unrun_calls_card(cut_replies.unrun)
++            logger.info(
++                "Safetensors: a cut reply of %d calls that do not run", len(cut_replies.unrun)
++            )
++            card = {"tool_name": name, "tool_call_id": f"call_{next_call_id}"}
++            next_call_id += 1
++            yield {"type": "status", "text": ""}
++            for event in (
++                {"type": "tool_start", "arguments": arguments},
++                {"type": "tool_end", "result": result},
++            ):
++                yield {**event, **card, "provenance": _tool_event_provenance()}
++            if told_unrun:
++                yield {"type": "content", "text": TRUNCATED_TOOL_TURN_MESSAGE}
++                return
++            told_unrun = True
++            call = {"name": name, "arguments": json.dumps(arguments, ensure_ascii = False)}
++            _append_raw_turn(
++                conversation,
++                {
++                    "role": "assistant",
++                    "content": "",
++                    "tool_calls": [
++                        {"id": card["tool_call_id"], "type": "function", "function": call}
++                    ],
++                },
++                continue_final_message = continue_final_message,
++            )
++            conversation.append(
++                {
++                    "role": "tool",
++                    "name": name,
++                    "tool_call_id": card["tool_call_id"],
++                    "content": result,
++                }
++            )
++            continue
+ 
+         if detect_state == _state_buffering and _only_bare_calls(content_buffer):
+             yield {"type": "content", "text": _no_answer()}
+diff --git a/studio/backend/core/inference/tool_call_parser.py b/studio/backend/core/inference/tool_call_parser.py
+index 5f510d2dcf..4ba436e199 100644
+--- a/studio/backend/core/inference/tool_call_parser.py
++++ b/studio/backend/core/inference/tool_call_parser.py
+@@ -3541,6 +3541,7 @@ def _gemma_body_brace_end(text: str, brace_pos: int) -> int | None:
+ 
+ 
+ _BARE_JSON_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
++_BARE_JSON_CALL_BEGINS_RE = re.compile(r'\{\s*"(?:name|function)"\s*:\s*"([^"]+)"')
+ 
+ 
+ _STREAM_JSON_ARRAY = os.environ.get("UNSLOTH_STUDIO_STREAM_JSON_ARRAY", "1").strip() != "0"
+@@ -3698,6 +3699,33 @@ def strip_leading_bare_json_call(
+         remainder = probe[end + 1 :]
+ 
+ 
++def bare_calls_alone(text: str, enabled_tool_names: Optional[set]) -> Optional[list[str]]:
++    """The calls of a text that is only bare-JSON calls, also those that never run from one, without the one the end cuts.
++    None for any other text."""
++
++    def _offered(name: Optional[str]) -> bool:
++        return _markerless_blocked_execution(name, enabled_tool_names) or _markerless_promotable(
++            name, enabled_tool_names
++        )
++
++    def _call_begins(probe: str) -> bool:
++        return probe.startswith("{") and _offered(_top_level_bare_json_name(probe))
++
++    rest, calls = strip_llama3_leading_sentinels(text.lstrip()), []
++    if not enabled_tool_names or not _call_begins(rest):
++        return None
++    while _call_begins(rest) and (end := _balanced_brace_end(rest, 0)) is not None:
++        calls.append(rest[: end + 1])
++        rest = rest[end + 1 :].lstrip(" \t\n\r;")
++    if rest and not rest.startswith("{"):
++        return None
++    # A call that is spelled too badly to end hides the ones behind it.
++    begins = [
++        call.start() for call in _BARE_JSON_CALL_BEGINS_RE.finditer(rest) if _offered(call.group(1))
++    ]
++    return calls + [rest[at:end].rstrip(" \t\n\r;") for at, end in zip(begins, begins[1:])]
++
++
+ def _bare_json_call_shaped(obj) -> bool:
+     """Must match the shape gate in _parse_llama3_bare_json."""
+     if not isinstance(obj, dict):
+diff --git a/studio/backend/core/inference/tool_loop_controller.py b/studio/backend/core/inference/tool_loop_controller.py
+index 2a12a9f354..64f76ad605 100644
+--- a/studio/backend/core/inference/tool_loop_controller.py
++++ b/studio/backend/core/inference/tool_loop_controller.py
+@@ -1361,6 +1361,34 @@ def tool_call_limit_nudge(
+     }
+ 
+ 
++# Every one stays in the prompts of the chat.
++_UNRUN_CALLS_CHARS = 1_200
++
++
++def unrun_calls_card(calls: Sequence[str]) -> tuple[str, dict, str]:
++    """Name, arguments and result of the one card that stands for calls written as plain text."""
++    lines, room, listed = [], _UNRUN_CALLS_CHARS, 0
++    for call, times in Counter(calls).items():
++        room -= len(call)
++        if lines and room < 0:
++            lines.append(f"and {len(calls) - listed} more")
++            break
++        listed += times
++        lines.append(f"{call} ({times} times)" if times > 1 else call)
++    try:
++        first = json.loads(calls[0])
++    except ValueError:
++        first = {}
++    name = first.get("name") or first.get("function") or "tool"
++    arguments = first.get("parameters") or first.get("arguments")
++    result = (
++        f"None of these {len(calls)} calls ran, because they were written as plain text:\n"
++        + "\n".join(lines)
++        + "\n\nDo not write them again. Answer the user's request yourself now, in the format the user asked for."
++    )
++    return str(name), arguments if isinstance(arguments, dict) else {}, result
++
++
+ def _tool_name_from_schema(tool: Mapping[str, Any]) -> str:
+     function = tool.get("function")
+     if not isinstance(function, Mapping):
+diff --git a/studio/backend/tests/test_native_cut_replies.py b/studio/backend/tests/test_native_cut_replies.py
+index b3929cb8c4..ef9c94c758 100644
+--- a/studio/backend/tests/test_native_cut_replies.py
++++ b/studio/backend/tests/test_native_cut_replies.py
+@@ -2,6 +2,7 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import json
++import re
+ 
+ import pytest
+ 
+@@ -406,7 +407,8 @@ def test_the_parts_of_an_answer_read_as_one_and_share_the_callers_cap(monkeypatc
+     whole = _story(700)
+     writer = _Writer([whole], 2048, cut_as = cut_as)
+     said = writer.run(monkeypatch, max_tokens = cap)[1][-1]
+-    assert len(writer.prompts) > 1 and writer.caps[0] == cap
++    # The engine sizes a reply without a limit to the window.
++    assert len(writer.prompts) > 1 and writer.caps[0] == (None if cap == 2048 else cap)
+     if cap == 2500:
+         assert writer.caps[1] < 2500 and whole.startswith(said) and _tokens(said) == 2500
+     else:
+@@ -991,3 +993,94 @@ def test_a_list_cut_behind_its_last_call_that_runs_loses_none(style):
+         runs = 8,
+     )
+     assert stats["finish_reason"] == "tool_calls" and not cut.drops_last
++
++
++_CODE_CALLS = {
++    "counting": "; ".join(_call("llama", f"echo {n}", "terminal") for n in range(2000)),
++    "the same": "; ".join([_call("llama", "echo", "terminal")] * 2000),
++    "a broken quote": '{"name": "terminal", "parameters": {"content": """}}; '
++    + "; ".join(_call("llama", f"echo {n}", "terminal") for n in range(2000)),
++}
++
++
++def _cards(writer):
++    return [event for event in writer.events if event["type"].startswith("tool_")]
++
++
++@pytest.mark.parametrize("window, limit", [(4096, 4096), (8192, 8192), (8192, 1500)])
++@pytest.mark.parametrize("calls", _CODE_CALLS.values(), ids = _CODE_CALLS)
++def test_a_cut_list_of_code_calls_without_a_marker_is_one_card_and_answered(
++    monkeypatch, calls, window, limit
++):
++    writer = _Writer([calls, "1. item-1"], window)
++    ran, shown = writer.run(
++        monkeypatch, reply = _answers_next(writer), tools = [_TOOL, _TERMINAL], max_tokens = limit
++    )
++    assert ran == [] and shown == ["1. item-1"] and len(writer.prompts) == 2
++    start, end = _cards(writer)
++    assert start["tool_name"] == end["tool_name"]
++    assert start["tool_call_id"] == end["tool_call_id"]
++    # The user sees what the model is told: which calls came, and how many.
++    assert writer.prompts[1][-1]["content"] == end["result"]
++    assert calls[: calls.index("}}") + 2] in end["result"] and len(end["result"]) < 1600
++    assert re.search(r"None of these \d\d+ calls ran.*(times\)|and \d+ more)", end["result"], re.S)
++
++
++def test_a_model_that_writes_such_calls_again_ends(monkeypatch):
++    writer = _Writer([_CODE_CALLS["the same"]] * 2, 4096)
++    ran, shown = writer.run(monkeypatch, reply = _answers_next(writer), tools = [_TOOL, _TERMINAL])
++    assert ran == [] and shown == [TRUNCATED_TOOL_TURN_MESSAGE] and len(writer.prompts) == 2
++    assert len(_cards(writer)) == 4
++
++
++@pytest.mark.parametrize("count", [1, 2])
++def test_one_or_two_such_calls_stay_the_text_they_are(monkeypatch, count):
++    whole = "; ".join(
++        [_call("llama", "echo", "terminal")] * (count - 1)
++        + [_call("llama", _story(700), "terminal")]
++    )
++    writer = _Writer([whole], 4096)
++    ran, shown = writer.run(monkeypatch, tools = [_TOOL, _TERMINAL])
++    assert ran == [] and _cards(writer) == [] and shown[-1] == whole
++
++
++def test_only_the_calls_that_may_run_do_in_a_mixed_list(monkeypatch):
++    calls = "; ".join(
++        _call("llama", f"page {n}", "save_page" if n % 3 == 0 else "terminal") for n in range(2000)
++    )
++    writer = _Writer([calls, "Done."], 4096)
++    ran, shown = writer.run(
++        monkeypatch, reply = _answers_next(writer), tools = [_TOOL, _TERMINAL], max_tokens = 4096
++    )
++    assert [call["content"] for call in ran] == [f"page {3 * n}" for n in range(8)]
++    assert shown[-1] == "Done." and len(writer.prompts) == 2
++
++
++@pytest.mark.parametrize("style", _LISTED)
++def test_a_list_cut_at_the_callers_limit_ends_like_one_cut_at_the_window(monkeypatch, style):
++    writer = _Writer([_list_of_calls(style, 2000), "Eight are read."], 8192)
++    ran, shown = writer.run(monkeypatch, reply = _answers_next(writer), max_tokens = 1500)
++    assert [call["content"].strip() for call in ran] == [f"page {n}" for n in range(8)]
++    assert shown[-1] == "Eight are read." and writer.caps == [1500, 1500]
++
++
++def test_a_callers_own_tools_keep_the_length_of_the_callers_limit():
++    cut = CutReplies(8192, 1500)
++    stats = {"finish_reason": "length", "usage": {"prompt_tokens": 100, "completion_tokens": 1500}}
++    listed = _list_of_calls("json", 90)
++    assert not cut.goes_on(listed, stats, calls_in = _read, schemas = {}, runs = 8)
++    assert stats["finish_reason"] == "length"
++
++
++@pytest.mark.parametrize("name", ["save_page", "terminal"])
++def test_one_call_cut_at_the_callers_limit_ends_the_reply(monkeypatch, name):
++    writer = _Writer([_call("llama", _story(3000), name)], 4096)
++    ran, shown = writer.run(monkeypatch, tools = [_TOOL, _TERMINAL], max_tokens = 300)
++    assert ran == [] and len(writer.prompts) == 1 and len(shown) == 1
++
++
++def test_an_answer_behind_such_a_call_goes_on(monkeypatch):
++    whole = _call("llama", "echo", "terminal") + "\n\n" + _story(700)
++    writer = _Writer([whole], 4096)
++    ran, shown = writer.run(monkeypatch, tools = [_TOOL, _TERMINAL])
++    assert ran == [] and shown[-1] == whole and len(writer.prompts) > 1
+diff --git a/studio/frontend/src/components/assistant-ui/thread.tsx b/studio/frontend/src/components/assistant-ui/thread.tsx
+index 982738e318..7c90eadac7 100644
+--- a/studio/frontend/src/components/assistant-ui/thread.tsx
++++ b/studio/frontend/src/components/assistant-ui/thread.tsx
+@@ -8792,6 +8792,11 @@ const ContinueMessageBarForLastMessage: FC = () => {
+       ?.custom;
+     return (custom?.contextTruncation ?? null) as ContextTruncation | null;
+   });
++  const windowFull = useAuiState(
++    ({ message }) =>
++      (message.metadata as { custom?: Record<string, unknown> } | undefined)?.custom?.windowFull ===
++      true,
++  );
+ 
+   // Store which message another tab claimed: rows mount by index, so a boolean would leak across branches.
+   const [heldElsewhereFor, setHeldElsewhereFor] = useState<string | null>(null);
+@@ -8802,7 +8807,7 @@ const ContinueMessageBarForLastMessage: FC = () => {
+     resumable &&
+     shouldAutoContinueMessage(messageId, reason, parentId, {
+       reasoningCheckpoint,
+-      fits: truncation?.fits,
++      fits: windowFull ? false : truncation?.fits,
+       partialTokens: Math.ceil(resumedChars / 4),
+       promptTarget: truncation?.prompt_target,
+     });
+diff --git a/studio/frontend/src/features/chat/api/chat-adapter.ts b/studio/frontend/src/features/chat/api/chat-adapter.ts
+index 93a0dc8f69..a175fb47b4 100644
+--- a/studio/frontend/src/features/chat/api/chat-adapter.ts
++++ b/studio/frontend/src/features/chat/api/chat-adapter.ts
+@@ -532,6 +532,7 @@ import {
+   type IncompleteReason,
+   isRestart,
+   noteRunStartedThisSession,
++  partialFillsWindow,
+   readIncompleteInfo,
+   resolveIncompleteReason,
+   readContinuationRequest,
+@@ -9872,6 +9873,14 @@ export function createOpenAIStreamAdapter(
+               openaiCodexReasoning: codexReasoningLedger,
+               openaiResponsesReasoning: openAIResponsesReasoningLedger,
+               reasoningCheckpoint,
++              windowFull:
++                (!isExternalRequest &&
++                  partialFillsWindow({
++                    isGguf: runtime.loadedIsGguf,
++                    contextLength: servedContextLength,
++                    usedTokens: meta?.usage?.context_tokens ?? meta?.usage?.total_tokens,
++                  })) ||
++                undefined,
+               contextTruncation,
+               compactionMarkers,
+               providerCompaction,
+diff --git a/studio/frontend/src/features/chat/utils/continuation.ts b/studio/frontend/src/features/chat/utils/continuation.ts
+index 34a7531005..5ae5b9f753 100644
+--- a/studio/frontend/src/features/chat/utils/continuation.ts
++++ b/studio/frontend/src/features/chat/utils/continuation.ts
+@@ -580,6 +580,24 @@ export function readContinuationRequest(
+   };
+ }
+ 
++/** Only llama-server shortens a partial reply to go on from it; elsewhere it has to fit with a sixteenth of the window free. */
++export function partialFillsWindow({
++  isGguf,
++  contextLength,
++  usedTokens,
++}: {
++  isGguf: boolean | null;
++  contextLength: number | null;
++  usedTokens: number | null | undefined;
++}): boolean {
++  return (
++    isGguf === false &&
++    contextLength !== null &&
++    typeof usedTokens === "number" &&
++    usedTokens > contextLength - Math.floor(contextLength / 16)
++  );
++}
++
+ export const AUTO_CONTINUE_LIMIT = 3;
+ 
+ /** Keyed by parent: sibling runs would reset a per-message counter. */
+diff --git a/studio/frontend/tests/chat-continuation.test.ts b/studio/frontend/tests/chat-continuation.test.ts
+index 9264c17c7f..c1e7e0ed5b 100644
+--- a/studio/frontend/tests/chat-continuation.test.ts
++++ b/studio/frontend/tests/chat-continuation.test.ts
+@@ -49,6 +49,7 @@ const {
+   resetAutoContinue,
+   runStartedThisSession,
+   wasAutoContinued,
++  partialFillsWindow,
+   shouldAutoContinue,
+   shouldAutoContinueMessage,
+   resumesExactly,
+@@ -750,6 +751,20 @@ test("a turn whose fit only missed the reply reserve is not resumed either", ()
+   );
+ });
+ 
++test("only a reply that leaves room in the window can go on where nothing shortens it", () => {
++  const full = (usedTokens: number | undefined, isGguf: boolean | null = false, contextLength: number | null = 4096) =>
++    partialFillsWindow({ isGguf, contextLength, usedTokens });
++  assert.equal(full(5822), true);
++  assert.equal(full(4096), true);
++  assert.equal(full(3841), true);
++  assert.equal(full(3840), false);
++  assert.equal(full(2026), false);
++  assert.equal(full(undefined), false);
++  assert.equal(full(5822, true), false);
++  assert.equal(full(5822, null), false);
++  assert.equal(full(5822, false, null), false);
++});
++
+ test("a checkpoint replaces oversized reasoning and keeps the continuation limit", () => {
+   resetAutoContinue();
+   const saved = { reasoningCheckpoint: true, partialTokens: 2048, promptTarget: 1536, fits: false };
