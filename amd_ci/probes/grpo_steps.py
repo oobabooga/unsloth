@@ -35,7 +35,7 @@ try:
         gradient_accumulation_steps=1,learning_rate=5e-6,lr_scheduler_type="constant",
         loss_type="dapo",beta=0.04,num_generations=2,max_completion_length=16,
         logging_steps=1,optim="adamw_torch",seed=3407,save_strategy="no",report_to="none",
-        bf16=True,fp16=False,use_vllm=False)
+        bf16=True,fp16=False,use_vllm=False,mask_truncated_completions=False)
     trainer=GRPOTrainer(model=model,processing_class=tok,args=cfg,reward_funcs=[score],train_dataset=rows)
     fn=trainer._generate_and_score_completions
     seen=[]
