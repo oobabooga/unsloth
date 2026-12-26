@@ -1,0 +1,191 @@
+diff --git a/studio/backend/core/inference/diffusion_flux3.py b/studio/backend/core/inference/diffusion_flux3.py
+index 554d39195eb..14961d379af 100644
+--- a/studio/backend/core/inference/diffusion_flux3.py
++++ b/studio/backend/core/inference/diffusion_flux3.py
+@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
+ from loggers import get_logger
+ 
+ from . import diffusion_cond_blocks as cond_blocks
+-from .stop_pacing import StopRequested
++from .stop_pacing import StopRequested, quiet_modular_stop
+ 
+ logger = get_logger(__name__)
+ 
+@@ -689,6 +689,7 @@ class _Flux3KleinPipelineMixin:
+         import diffusers
+ 
+         if self._modular is None:
++            quiet_modular_stop(_Flux3Interrupted)
+             self._modular = flux3_blocks(self.config.blocks_class_name).init_pipeline()
+             _bridge_text_step(self, self._modular)
+             _bridge_reference_preprocess(self._modular)
+diff --git a/studio/backend/core/inference/stop_pacing.py b/studio/backend/core/inference/stop_pacing.py
+index 6c831d80c33..d045a9368a2 100644
+--- a/studio/backend/core/inference/stop_pacing.py
++++ b/studio/backend/core/inference/stop_pacing.py
+@@ -5,7 +5,9 @@ from __future__ import annotations
+ 
+ import contextlib
+ import contextvars
++import logging
+ import os
++import sys
+ import threading
+ import time
+ from typing import Any, Callable, Iterable, Optional
+@@ -15,6 +17,32 @@ class StopRequested(RuntimeError):
+     """Raised on Stop: broad ``except Exception`` handlers must re-raise it."""
+ 
+ 
++_MODULAR_LOGGER = "diffusers.modular_pipelines.modular_pipeline"
++
++
++class _QuietStopFilter(logging.Filter):
++    """A modular pipeline logs a traceback per nested block for any exception, a Stop included."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.stops: tuple = (StopRequested,)
++
++    def filter(self, record: logging.LogRecord) -> bool:
++        return not (
++            isinstance(sys.exc_info()[1], self.stops) and "Error in block" in record.getMessage()
++        )
++
++
++_quiet_stop_filter = _QuietStopFilter()
++
++
++def quiet_modular_stop(*extra: type) -> None:
++    """``extra``: stop exceptions of a pipeline's own beside ``StopRequested``."""
++    stops = _quiet_stop_filter.stops
++    _quiet_stop_filter.stops = stops + tuple(t for t in extra if t not in stops)
++    logging.getLogger(_MODULAR_LOGGER).addFilter(_quiet_stop_filter)
++
++
+ def record_device_event() -> Any:
+     try:
+         import torch
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 4166b2a86f6..a11151bbd72 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -435,7 +435,13 @@ from .video_minimax_h3_te import (
+ )
+ from .video_minimax_h3_qknorm_log import log_choice as log_h3_qknorm_choice
+ from .stop_pacing import record_device_event as _record_device_event
+-from .stop_pacing import StopRequested, stop_before_calls, stop_between_blocks, stoppable_export
++from .stop_pacing import (
++    StopRequested,
++    quiet_modular_stop,
++    stop_before_calls,
++    stop_between_blocks,
++    stoppable_export,
++)
+ from .video_encode import encode_x264
+ from .video_nvenc import encode_nvenc, nvenc_gpu, nvenc_requested
+ from .windows_free_pages import make_room_for_load
+@@ -17258,6 +17264,7 @@ class VideoBackend:
+         }
+         if hf_token:
+             load_kwargs["token"] = hf_token
++        quiet_modular_stop()
+         pipe = diffusers.ModularPipeline.from_pretrained(
+             _base_local_dir or fetch_base,
+             **(
+diff --git a/studio/backend/tests/test_modular_stop_log.py b/studio/backend/tests/test_modular_stop_log.py
+new file mode 100644
+index 00000000000..ced515d142d
+--- /dev/null
++++ b/studio/backend/tests/test_modular_stop_log.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Stop leaves a modular pipeline as an exception: no traceback for it, one for every other error."""
++
++from __future__ import annotations
++
++import inspect
++import logging
++
++import pytest
++
++pytest.importorskip("torch")
++pytest.importorskip("diffusers.modular_pipelines")
++
++from core.inference import diffusion_flux3, stop_pacing, video  # noqa: E402
++
++LOGGER = "diffusers.modular_pipelines.modular_pipeline"
++
++
++class _Lines(logging.Handler):
++    def __init__(self):
++        super().__init__()
++        self.lines = []
++
++    def emit(self, record):
++        self.lines.append(record.getMessage())
++
++
++def _run(exc):
++    from diffusers.modular_pipelines import ModularPipelineBlocks, SequentialPipelineBlocks
++
++    class _Raises(ModularPipelineBlocks):
++        def __call__(self, components, state):
++            raise exc
++
++    class _Inner(SequentialPipelineBlocks):
++        block_classes = [_Raises]
++        block_names = ["step"]
++
++    class _Outer(SequentialPipelineBlocks):
++        block_classes = [_Inner]
++        block_names = ["denoise"]
++
++    handler = _Lines()
++    logger = logging.getLogger(LOGGER)
++    logger.addHandler(handler)
++    try:
++        with pytest.raises(type(exc)):
++            _Outer().init_pipeline()()
++    finally:
++        logger.removeHandler(handler)
++    return [line for line in handler.lines if "Traceback" in line]
++
++
++@pytest.fixture(autouse = True)
++def _installed():
++    stop_pacing.quiet_modular_stop(diffusion_flux3._Flux3Interrupted)
++    stop_pacing.quiet_modular_stop()
++
++
++@pytest.mark.parametrize(
++    "exc",
++    [
++        stop_pacing.StopRequested("stopped"),
++        video._VideoGenerationCancelled("stopped"),
++        diffusion_flux3._Flux3Interrupted(),
++    ],
++    ids = lambda e: type(e).__name__,
++)
++def test_a_stop_leaves_no_traceback(exc):
++    assert _run(exc) == []
++
++
++def test_a_real_error_still_leaves_one():
++    lines = _run(ValueError("a real fault"))
++    assert lines and "a real fault" in lines[0]
++
++
++def test_an_error_after_a_stop_still_leaves_one():
++    _run(stop_pacing.StopRequested("stopped"))
++    assert _run(RuntimeError("later fault"))
++
++
++def test_both_modular_loaders_install_it():
++    assert "quiet_modular_stop(_Flux3Interrupted)" in inspect.getsource(
++        diffusion_flux3._Flux3KleinPipelineMixin.modular_pipeline
++    )
++    source = inspect.getsource(video)
++    assert source.index("quiet_modular_stop()\n") < source.index("ModularPipeline.from_pretrained(")
