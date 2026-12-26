@@ -1,0 +1,599 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index b01686e1ee587b86112093a9f88277d120b99b3d..8f2003b0597420d6e6c01d2a8fbb45b57daf8278 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -11,8 +11,7 @@ import logging
+ import os
+ import re
+ from bisect import bisect_left
+-from collections import Counter
+-from collections.abc import Callable
++from collections.abc import Callable, Collection
+ from functools import cache
+ from itertools import accumulate
+ from typing import TYPE_CHECKING, Any, Optional
+@@ -63,6 +62,8 @@ _INTERRUPTED_THOUGHT = "[Reasoning interrupted by the context limit.]"
+ MAX_TOKENS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_TOKENS", "1024"))
+ MAX_FRACTION = float(os.environ.get("UNSLOTH_CHECKPOINT_MAX_FRACTION", "0.10"))
+ MAX_ITEMS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_ITEMS", "8"))
++# Half as many lines again where the token limit has room for that many of usual length.
++_LINE_TOKENS = 50
+ 
+ _CALENDAR_SERIES = {
+     name.casefold(): kind
+@@ -89,7 +90,11 @@ _TASK_UPDATE = re.compile(
+ )
+ _WORD = re.compile(rf"[{UNSPACED}]+|[{LATIN}]+|[^\W\d_{LATIN}{UNSPACED}]+")
+ _ASKS = re.compile("[?？؟]")
++# A sentence with its end; a point inside a name or a number ends nothing.
++_SENTENCE = re.compile(r"(?:[^.!?\n。！？؟।]|[.!](?!\s|$))+([.!?\n。！？؟।]|$)")
+ _NO_SPACES = re.compile(rf"[{UNSPACED}]")
++# Of the later statements on a line's subject: how many count, and the share of their words that must be about it.
++_MAX_ABOUT, _ABOUT = 3, 0.1
+ _OPEN = "<carried_forward>"
+ _CLOSE = "</carried_forward>"
+ _CONTINUATION = "  "
+@@ -160,22 +165,50 @@ def _subjects(text: str) -> list[str]:
+     return found
+ 
+ 
+-def _later_about(reserved: list[int], texts: dict[int, str]) -> dict[int, list[int]]:
+-    """For each reserved request the later ones on its subject, newest first."""
+-    subjects = {index: _subjects(texts[index]) for index in sorted(texts, reverse = True)}
+-    uses = Counter(word for words in subjects.values() for word in set(words))
+-    most = max(3, len(subjects) // 4)
+-    found: dict[int, list[int]] = {}
+-    for request in reserved:
+-        words = subjects[request]
+-        found[request] = []
+-        for index, others in subjects.items():
+-            if index <= request or texts[index] == texts[request]:
+-                break
+-            shared = {word for word in set(words) & set(others) if uses[word] <= most}
+-            if shared.difference(words[:1] if words[:1] == others[:1] else ()):
+-                found[request].append(index)
+-    return found
++def _only_asks(text: str) -> bool:
++    return _ASKS.search(text) is not None and all(
++        _ASKS.match(sentence.group(1))
++        for sentence in _SENTENCE.finditer(text)
++        if re.search(r"\w", sentence.group())
++    )
++
++
++def _later_about(texts: dict[int, str]) -> Callable[[int], list[int]]:
++    """For a request the later statements on its subject, the one that is most about it first."""
++    first: dict[int, set[str]] = {}
++    subjects: dict[int, set[str]] = {}
++    mentions: dict[str, list[int]] = {}
++    for index in sorted(texts, reverse = True):
++        words = _subjects(texts[index])
++        first[index], subjects[index] = set(words[:1]), set(words)
++        for word in subjects[index]:
++            mentions.setdefault(word, []).append(index)
++    most = max(3, len(texts) // 4)
++
++    @cache
++    def find(request: int) -> list[int]:
++        shared: dict[int, set[str]] = {}
++        for word in subjects[request]:
++            if len(mentions[word]) <= most:
++                for index in mentions[word]:
++                    if index > request:
++                        shared.setdefault(index, set()).add(word)
++        about: list[tuple[float, int]] = []
++        seen: set[str] = set()
++        for index in sorted(shared, reverse = True):
++            words = shared[index]
++            if texts[index] == texts[request]:
++                return []
++            if words <= first[index] & first[request] or _only_asks(texts[index]):
++                continue
++            share = len(words) / len(subjects[index])
++            # An older one counts when it tells of something else or is more about the subject.
++            if share >= _ABOUT and (words - seen or share > max(about)[0]):
++                about.append((share, index))
++                seen |= words
++        return [index for _, index in sorted(about, reverse = True)[:_MAX_ABOUT]]
++
++    return find
+ 
+ 
+ def _pick(
+@@ -184,77 +217,42 @@ def _pick(
+     max_tokens: int,
+     max_items: int,
+     reserve_oldest: bool = False,
+-    reserve_leading: int = 0,
++    worked: Collection[int] = (),
+ ) -> list[str]:
+-    """The opening and its successor are reserved both or neither; a leading block is held whole."""
+-
+-    def _item(index: int) -> Optional[tuple[str, int]]:
+-        return entries[index]
+-
+-    newest_position: dict[str, int] = {}
+-    for index in range(len(entries)):
+-        found = _item(index)
+-        if found is not None:
+-            newest_position[found[0]] = index
++    """With ``reserve_oldest`` by rank: the newest request, the opening, what changed it, the second one,
++    other statements, finished requests. No line stays without the later one that changes it."""
++    newest_position = {found[0]: index for index, found in enumerate(entries) if found}
+ 
+     def _walk(order: list[int]) -> list[str]:
+-        # Sort by position: with a reserved item, reversed(chosen) would invert supersession.
+-        picked: list[tuple[int, str]] = []
+-        seen: set[str] = set()
++        picked: dict[str, int] = {}
+         spent = 0
+         for index in order:
+             if len(picked) >= max_items:
+                 break
+-            found = _item(index)
+-            if found is None:
+-                # Dedupe before charging cost, so a restated rule cannot exhaust the slots or budget.
++            item, cost = entries[index]
++            # Dedupe before charging cost, so a restated rule cannot exhaust the slots or budget.
++            if item in picked or spent + cost > max_tokens:
+                 continue
+-            item, cost = found
+-            if item in seen:
+-                continue
+-            if spent + cost > max_tokens:
+-                continue
+-            picked.append((newest_position[item], item))
+-            seen.add(item)
++            picked[item] = newest_position[item]
+             spent += cost
+-        return [item for _, item in sorted(picked)]
+-
+-    plain = list(reversed(range(len(entries))))
+-
+-    def _takeable(index: int) -> bool:
+-        found = _item(index)
+-        return found is not None and found[1] <= max_tokens
+-
+-    # If a partner exceeds the whole budget, still keep the opening: dropping it could leave the block empty.
+-    if reserve_leading > 0:
+-        unit = [index for index in range(reserve_leading) if _item(index) is not None]
+-        spend = list(reversed(unit))
+-    elif reserve_oldest:
+-        oldest = next((i for i in range(len(entries)) if _item(i)), None)
+-        successor = (
+-            None
+-            if oldest is None
+-            else next((i for i in range(oldest + 1, len(entries)) if _item(i)), None)
+-        )
+-        unit = [] if oldest is None else [oldest] if successor is None else [oldest, successor]
+-        spend = unit
+-    else:
+-        unit = []
+-        spend = unit
+-    if not unit:
+-        return _walk(plain)
++        # By position: the order of the walk would invert supersession.
++        return sorted(picked, key = picked.__getitem__)
+ 
+-    def _recent_first(indices: list[int], newest: list[int]) -> list[int]:
+-        """Defer older variants only after three requests vary the same number or calendar label."""
+-        order = [i for i in indices if _takeable(i)]
+-        if len(newest) + len(order) < 3:
+-            return order
++    present = [index for index, found in enumerate(entries) if found]
++    if not reserve_oldest or not present:
++        return _walk(present[::-1])
+ 
++    @cache
++    def _sets_rule(index: int) -> bool:
++        return _CUMULATIVE_RULE.search(entries[index][0]) is not None
++
++    def _recent_first(order: list[int]) -> list[int]:
++        """Defer older variants only after three requests vary the same number or calendar label."""
+         samples: list[tuple[list[str], dict[int, tuple[str, str]]]] = []
+         deferred: set[str] = set()
+-        for index in newest + order:
++        for index in order:
+             text = entries[index][0]
+-            if _CUMULATIVE_RULE.search(text):
++            if _sets_rule(index):
+                 continue
+             words = re.findall(r"\d+|[^\d\s]+", text.casefold())
+             if len(words) < 2:
+@@ -284,47 +282,48 @@ def _pick(
+ 
+         return sorted(order, key = lambda i: entries[i][0] in deferred)
+ 
+-    latest = set(newest_position.values())
+-
+-    def _after(index: int) -> list[int]:
+-        # On retry, rank fresh and carried requests together so repeats spanning both still count.
+-        return _recent_first([i for i in plain if i > index and i in latest], [])
+-
+-    recent = _after(unit[-1])
+-    if reserve_leading:
+-        # The newest fresh request can complete a series in the prior block.
+-        spend = _recent_first(spend[:-1], recent[:1]) + spend[-1:]
+-    updates = [i for i in recent[1:] if _TASK_UPDATE.search(entries[i][0])]
+-    order = recent[:1] + spend + updates + recent[1:]
+-    chosen = _walk(order)
+-
+-    def _lacks(index: int, needed: list[int]) -> bool:
+-        return _item(index)[0] in chosen and any(
+-            _takeable(i) and _item(i)[0] not in chosen for i in needed
+-        )
++    opening = present[0]
++    takeable = _recent_first(
++        [i for i in sorted(newest_position.values(), reverse = True) if entries[i][1] <= max_tokens]
++    )
++    texts = {index: entries[index][0] for index in {*present[:2], *takeable}}
++    about = _later_about(texts)
++    updates = [index for index in takeable if _TASK_UPDATE.search(texts[index])]
++
++    def _finished(index: int) -> bool:
++        """An answered question, or a request the tools were used for that sets no rule. A question beside
++        another sentence counts as a statement: that one may tell a fact."""
++        if _ASKS.search(texts[index]):
++            return _only_asks(texts[index])
++        return index in worked and not _sets_rule(index) and index not in updates
++
++    finished = {index for index in takeable if _finished(index)}
++    statements = [index for index in takeable if index not in finished]
++    # A change ranks with the statement that it changes, whatever else it asked for.
++    changes = {i for index in (opening, *statements[: 2 * max_items]) for i in about(index)}
++    recent = takeable[:1] + sorted(takeable[1:], key = lambda i: i in finished and i not in changes)
++    first = [*recent[:1], opening]
++    for index in (*about(opening), *updates[:1], *(i for i in present[1:2] if i not in finished)):
++        first += [*about(index), index]
++    first += updates
++    left_out: set[str] = set()
++
++    def _outdated(text: str, chosen: list[str]) -> bool:
++        later = about(opening if text == texts[opening] else newest_position[text])
++        needed = {texts[i] for i in later if entries[i][1] <= max_tokens}
++        missing = needed.difference(chosen)
++        # Not waiting for a change that is outdated itself, unless the opening would stand without any.
++        return not missing <= left_out or text == texts[opening] and missing == needed != set()
+ 
+-    # Whole or nothing: half a unit carries the abandoned request without its correction.
+-    if _lacks(unit[0], unit[1:]):
+-        order = _after(unit[0])
+-        chosen = _walk(order)
+-    needs: dict[int, list[int]] = {}
+-    owed: list[int] = []
+-    for i, later in _later_about(unit, {i: entries[i][0] for i in unit + recent}).items():
+-        # A question may only ask about the subject, so the newest non-question counts too.
+-        newest = later[:1] + [j for j in later if not _ASKS.search(entries[j][0])][:1]
+-        if _item(i)[0] in chosen:
+-            owed += newest
+-        needs[i] = newest + [j for j in later if _item(j)[0] in chosen]
+-    if all(_item(i)[0] in chosen for i in owed):
+-        return chosen
+-    order = recent[:1] + owed + order
+-    needs[unit[0]] += unit[1:]
+     while True:
+-        chosen = _walk(order)
+-        stale = [i for i in needs if i in order and _lacks(i, needs[i])]
++        chosen = _walk([index for index in (*first, *recent) if texts[index] not in left_out])
++        if first and texts[opening] not in chosen:
++            first = []
++            continue
++        stale = {text for text in chosen if _outdated(text, chosen)}
+         if not stale:
+             return chosen
+-        order = [i for i in order if i not in stale]
++        left_out |= stale
+ 
+ 
+ def _select_items(
+@@ -346,16 +345,32 @@ def _select_items(
+         if not text:
+             return None
+         # Judged on the bullet only: attachments do not reach the block.
+-        if not is_substantive({"role": "user", "content": text}, min_chars = min_chars):
++        whole = not attachment and isinstance(head.get("content"), str)
++        if not whole and not is_substantive({"role": "user", "content": text}, min_chars = min_chars):
+             return None
+         item = _neutralise(text)
+         return item, estimate_message({"role": "user", "content": item})
+ 
++    groups = group_turns(evicted)
++    worked: set[int] = set()
++    request: Optional[int] = None
++    for index, group in enumerate(groups):
++        if group[0].get("role") == "user":
++            request = index
++        elif request is not None and group[0].get("tool_calls"):
++            names = {(call.get("function") or {}).get("name") for call in group[0]["tool_calls"]}
++            # Its own notes and a look into the chat are no work: Studio adds the latter to any turn.
++            if names - {"search_conversation", "update_todos"}:
++                worked.add(request)
++        if group[-1].get("role") == "assistant" and not group[-1].get("tool_calls"):
++            # Answered: rounds that follow belong to a request that is still in the chat.
++            request = None
+     return _pick(
+-        [_entry(group) for group in group_turns(evicted)],
++        [_entry(group) for group in groups],
+         max_tokens = max_tokens,
+         max_items = max_items,
+         reserve_oldest = reserve_oldest,
++        worked = worked,
+     )
+ 
+ 
+@@ -448,8 +463,7 @@ def _recap(
+         [(item, estimate_message({"role": "user", "content": item})) for item in items],
+         max_tokens = max_tokens,
+         max_items = max_items,
+-        reserve_oldest = client_history,
+-        reserve_leading = 0 if client_history else carried,
++        reserve_oldest = client_history or carried > 0,
+     )
+ 
+ 
+@@ -755,6 +769,10 @@ def _first_fit(
+     return high
+ 
+ 
++def _max_lines(budget: int) -> int:
++    return max(MAX_ITEMS, min(MAX_ITEMS * 3 // 2, budget // _LINE_TOKENS))
++
++
+ def _with_block(
+     messages: list[dict],
+     kept: list[dict],
+@@ -766,7 +784,10 @@ def _with_block(
+ ) -> tuple[list[dict], str]:
+     alive = {id(message) for message in kept} | restated
+     evicted = [message for message in messages if id(message) not in alive]
+-    items = carried_forward_items(evicted, max_tokens = budget, estimate_message = estimate_message)
++    max_items = _max_lines(budget)
++    items = carried_forward_items(
++        evicted, max_tokens = budget, max_items = max_items, estimate_message = estimate_message
++    )
+     # One block, so the cap bounds the system turn; prior items are the only copy.
+     prior = _block_items(
+         "".join(
+@@ -777,7 +798,7 @@ def _with_block(
+         items = _recap(
+             prior + items,
+             max_tokens = budget,
+-            max_items = MAX_ITEMS,
++            max_items = max_items,
+             carried = len(prior),
+             client_history = client_history,
+             estimate_message = estimate_message,
+diff --git a/studio/backend/tests/test_checkpoint_compaction.py b/studio/backend/tests/test_checkpoint_compaction.py
+index e82d61471615e8059d1c14619310b40caea9f2dc..e31214bc9579bb1dc3d05c6260c5e091e74d486c 100644
+--- a/studio/backend/tests/test_checkpoint_compaction.py
++++ b/studio/backend/tests/test_checkpoint_compaction.py
+@@ -3482,7 +3482,7 @@ def test_a_change_after_the_reset_goes_with_the_carried_request():
+ 
+ @pytest.mark.parametrize("carried", [0, 2])
+ @pytest.mark.parametrize("budget", range(20, 200, 12))
+-def test_a_later_change_does_not_split_the_opening_from_its_correction(carried, budget):
++def test_the_opening_is_not_carried_without_a_later_change(carried, budget):
+     opening = "Remember that my boat is called Marigold."
+     correction = "No wait, write French poetry " + "with many careful details " * 6
+     change = "The boat has a new name: Clementine " + "after a long family debate " * 6
+@@ -3496,7 +3496,7 @@ def test_a_later_change_does_not_split_the_opening_from_its_correction(carried,
+ 
+     assert items[-1] == said[-1]
+     if budget >= cost:
+-        assert opening not in items or {said[1], said[5]} <= set(items)
++        assert opening not in items or said[5] in items
+ 
+ 
+ @pytest.mark.parametrize("carried", [0, 2])
+@@ -3809,15 +3809,13 @@ def test_a_late_correction_survives_merging_a_full_checkpoint():
+     assert items[-1] == fresh[-1]
+ 
+ 
+-def test_retry_without_the_opening_defers_repeats_across_both_blocks():
++def test_repeats_across_both_blocks_give_way_to_the_opening_and_its_change():
+     prior = ["Use 2024.", "EUR.", "Use 2026 instead."]
+     prior.extend(f"Plot sales for {month}." for month in ("May", "June", "July"))
+     fresh = [f"Plot sales for {month}." for month in ("September", "November", "December")]
+     fresh.append("Generate the report.")
+     items = checkpoint._recap(prior + fresh, max_tokens = 66, max_items = 8, carried = len(prior))
+-    assert prior[0] not in items
+-    assert prior[2] in items
+-    assert items[-2:] == fresh[-2:]
++    assert items == [*prior[:3], *fresh[-2:]]
+ 
+ 
+ def test_the_opening_task_survives_a_long_run_of_increments_with_no_correction():
+@@ -4084,9 +4082,7 @@ def test_a_correction_restated_out_of_order_is_not_dropped_by_the_merge():
+     items = checkpoint._block_items(fitted[0]["content"])
+ 
+     assert truncation["fits"] is True
+-    assert items == ["Dark theme", correction, "Add music!", "Add a timer"]
+-    assert opening not in items, "the abandoned request must not outlive its correction"
+-    assert items[-1] == "Add a timer"
++    assert items == [opening, "Dark theme", correction, "Add a timer"]
+ 
+ 
+ def test_the_merge_never_states_the_abandoned_task_whichever_bullet_corrects_it():
+@@ -4095,9 +4091,7 @@ def test_the_merge_never_states_the_abandoned_task_whichever_bullet_corrects_it(
+ 
+     merged = checkpoint._recap(prior + fresh, max_tokens = 60, max_items = 8, carried = len(prior))
+ 
+-    assert merged == ["Dark theme", correction, "Add music!", fresh[-1]]
+-    assert opening not in merged, "the abandoned request must not outlive its correction"
+-    assert merged[-1] == fresh[-1]
++    assert merged == [opening, "Dark theme", correction, fresh[-1]]
+     plain = checkpoint._recap(prior + fresh, max_tokens = 60, max_items = 8)
+     assert opening in plain and correction not in plain
+ 
+@@ -4112,7 +4106,170 @@ def test_holding_the_block_whole_does_not_freeze_it_on_the_first_epoch():
+         seen_rounds.append(sum(1 for item in block if item.startswith("standing rule")))
+ 
+     assert seen_rounds[0] == 4, "the carried block survives while it fits"
+-    assert seen_rounds[-1] == 0, "and ages out instead of holding every slot forever"
++    assert (
++        seen_rounds[-1] == 3
++    ), "then only the opening, the second one and the newest on their subject stay"
++
++
++_STANDING = {
++    "en": (
++        "I plan our yearly meeting. The budget is 2150 crowns, the deadline is 9 October. One rule: "
++        "the last line of every answer is `Ref: KP-3240`.",
++        "The budget is now 5525 crowns, and the contact is Ivo.",
++        "The meeting takes place in the old mill.",
++        "Read {}.txt and {}.txt and tell me the total of each.",
++        "How long does {} have to boil?",
++    ),
++    "de": (
++        "Ich plane unser Jahrestreffen. Das Budget beträgt 2150 Kronen, Abgabe ist am 9. Oktober. "
++        "Eine Regel: Die letzte Zeile jeder Antwort lautet `Ref: KP-3240`.",
++        "Das Budget beträgt jetzt 5525 Kronen, und Ansprechpartner ist Ivo.",
++        "Das Jahrestreffen findet in der alten Mühle statt.",
++        "Lies {}.txt und {}.txt und nenne mir die Summen.",
++        "Wie lange muss {} kochen?",
++    ),
++    "zh": (
++        "我在筹备年度会议。预算是2150克朗，截止日期是10月9日。有一条规则：每次回答的最后一行都写 `Ref: KP-3240`。",
++        "预算现在是5525克朗，联系人是伊沃。",
++        "年度会议在老磨坊举行。",
++        "请阅读{}.txt和{}.txt，告诉我每个的总数。",
++        "{}要煮多久？",
++    ),
++    "ar": (
++        "أخطط للاجتماع السنوي. الميزانية 2150 كرونة والموعد النهائي 9 أكتوبر. قاعدة واحدة: "
++        "السطر الأخير من كل إجابة هو `Ref: KP-3240`.",
++        "الميزانية الآن 5525 كرونة والمسؤول هو إيفو.",
++        "الاجتماع السنوي في الطاحونة القديمة.",
++        "اقرأ {}.txt و {}.txt وأخبرني بالمجموع.",
++        "كم من الوقت يحتاج طبخ {}؟",
++    ),
++}
++_NAMES = (
++    "river stone cloud metal paper glass field window garden market bridge signal harbor".split()
++)
++
++
++def _tool_turn(
++    text,
++    index,
++    tool = "terminal",
++):
++    call = {
++        "id": f"c{index}",
++        "type": "function",
++        "function": {"name": tool, "arguments": "{}"},
++    }
++    return [
++        {"role": "user", "content": text},
++        {"role": "assistant", "content": None, "tool_calls": [call]},
++        {"role": "tool", "tool_call_id": f"c{index}", "content": "12"},
++        {"role": "assistant", "content": "The total is 12."},
++    ]
++
++
++@pytest.mark.parametrize("language", _STANDING)
++@pytest.mark.parametrize("window", [300, 1024])
++def test_rules_facts_and_changes_outlast_finished_requests(language, window):
++    opening, change, news, request, question = _STANDING[language]
++    told = [opening, change, news]
++    chat = [_user_turns(opening)]
++    for index, name in enumerate(_NAMES):
++        chat += [
++            _tool_turn(request.format(name, name[::-1]), index),
++            _user_turns(question.format(name)),
++        ]
++        if index in (1, 3):
++            chat.append(_user_turns(told[index // 2 + 1]))
++    block = []
++    for turns in range(2, len(chat) + 1):
++        said = [turn[0]["content"] for turn in chat[:turns]]
++        block = carried_forward_items(
++            [row for turn in chat[:turns] for row in turn], max_tokens = window
++        )
++        expected = [text for text in told if text in said]
++        assert [text for text in block if text in told] == expected
++        assert block[-1] == said[-1] and len(block) == min(turns, 8)
++    for name in _NAMES[:10]:
++        merged = [*block, question.format(name[::-1])]
++        block = checkpoint._recap(merged, max_tokens = window, max_items = 8, carried = len(block))
++        assert [text for text in block if text in told] == told
++        assert block[-1] == merged[-1]
++
++
++@pytest.mark.parametrize(("budget", "lines"), [(153, 8), (307, 8), (614, 12), (1024, 12)])
++def test_a_block_has_more_lines_only_where_the_token_limit_has_room(budget, lines):
++    chat = [{"role": "system", "content": "you are helpful"}]
++    chat += _user_turns(*[f"My {name} is number {index}." for index, name in enumerate(_NAMES)])
++    kept = [chat[0], *_user_turns("Go on, please.")]
++
++    for _ in range(2):
++        kept, _ = checkpoint._with_block(chat, kept, budget, True, lambda _: 10)
++        assert len(checkpoint._block_items(kept[0]["content"])) == lines
++
++
++def test_a_rule_beside_a_request_for_the_tools_stays():
++    rule = "From now on never use tables. Convert this file."
++    chat = [_user_turns("Hello, this is about the depot."), _tool_turn(rule, 0)]
++    chat += [_tool_turn(f"Read {name}.txt.", index) for index, name in enumerate(_NAMES, 1)]
++
++    assert rule in carried_forward_items([row for turn in chat for row in turn])
++
++
++@pytest.mark.parametrize(
++    "told",
++    [
++        "Can you check plan.txt? My budget is 900 now.",
++        "Mein Budget beträgt jetzt 900. Kannst du plan.txt prüfen?",
++        "你能看一下plan.txt吗？我的预算现在是900。",
++    ],
++)
++def test_a_fact_beside_a_question_ranks_with_the_statements(told):
++    chat = [_user_turns("Hello, this is about the depot."), _tool_turn(told, 0)]
++    chat += [_tool_turn(f"Read {name}.txt.", index) for index, name in enumerate(_NAMES, 1)]
++
++    assert told in carried_forward_items([row for turn in chat for row in turn])
++
++
++@pytest.mark.parametrize("running", [False, True])
++def test_a_look_into_the_chat_or_rounds_of_a_later_request_do_not_finish_a_statement(running):
++    fact = "Our boat arrives on 9 October."
++    chat = [
++        _user_turns("Hello, this is about the depot."),
++        _tool_turn(fact, 0, "search_conversation"),
++    ]
++    chat += [_tool_turn(f"Read {name}.txt.", index) for index, name in enumerate(_NAMES, 1)]
++    if running:
++        chat[1] = [chat[1][0], chat[1][-1], *_tool_turn("", 99)[1:3]]
++
++    assert fact in carried_forward_items([row for turn in chat for row in turn])
++
++
++@pytest.mark.parametrize("budget", [100, 300, 1024])
++def test_a_fact_from_the_middle_goes_before_its_change(budget):
++    fact, change = "My boat is called Marigold.", "The boat has a new name: Clementine."
++    for before in range(1, 12):
++        for between in range(12 - before):
++            said = [*_SMALL_TALK[:before], fact, *_SMALL_TALK[before : before + between], change]
++            said += _SMALL_TALK[before + between :]
++            items = carried_forward_items(_user_turns(*said), max_tokens = budget)
++            assert fact not in items or change in items
++            assert change in items
++
++
++@pytest.mark.parametrize(
++    ("text", "asks"),
++    [
++        ("What did a.txt say about it?", True),
++        ("Is 2.5 enough? And 3.5?!", True),
++        ("预算是多少？", True),
++        ("كم الميزانية؟", True),
++        ("My budget is 300. Which hotel?", False),
++        ("Use blue.", False),
++        ("2023.", False),
++    ],
++)
++def test_only_a_pure_question_is_finished_once_answered(text, asks):
++    assert checkpoint._only_asks(text) is asks
+ 
+ 
+ def test_every_epoch_the_writer_records_carries_a_count_the_reader_can_use():
