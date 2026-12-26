@@ -1,0 +1,233 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 7c91d965ff..906e76771b 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -2827,6 +2827,38 @@ def _recall_top_k(budget_tokens: int) -> int:
+     return max(0, min(cap, fits))
+ 
+ 
++def _without_earlier_later_recalls(conversation: list[dict]) -> list[dict]:
++    """A look-up made for one later question goes when the next question comes: kept, they fill the
++    window and bring on the next compaction. Only what stands behind that question changes."""
++    from core.rag.conversation_archive import LATER_RECALL_PREFIX
++
++    newest = max((i for i, m in enumerate(conversation) if m.get("role") == "user"), default = -1)
++    kept = []
++    for index, message in enumerate(conversation):
++        if index < newest:
++            if str(message.get("tool_call_id") or "").startswith(LATER_RECALL_PREFIX):
++                continue
++            calls = message.get("tool_calls") or []
++            left = [
++                c
++                for c in calls
++                if not str((c or {}).get("id") or "").startswith(LATER_RECALL_PREFIX)
++            ]
++            if len(left) != len(calls):
++                if not left and not message.get("content"):
++                    continue
++                message = {k: v for k, v in message.items() if k != "tool_calls"}
++                if left:
++                    message["tool_calls"] = left
++        kept.append(message)
++    return kept
++
++
++def conversation_archive_later_match(thread_id, query_messages) -> bool:
++    from core.rag import conversation_archive
++    return conversation_archive.later_match(thread_id, query_messages)
++
++
+ def _archive_and_recall(
+     conversation: list[dict],
+     before: list[dict],
+@@ -2844,6 +2876,7 @@ def _archive_and_recall(
+     keep_sent: bool = False,
+     replacement_budget_tokens: Optional[int] = None,
+     turn_record: Optional[TurnRecord] = None,
++    later: bool = False,
+ ) -> dict:
+     """Never raises: any failure falls back to the plain fitted messages. Recall runs at most once per request or refits stack recall blocks.
+     ``query_messages`` is the client's transcript: a tool loop's live branch ends on its own notices, not the user's question.
+@@ -2921,6 +2954,7 @@ def _archive_and_recall(
+                 count_tokens = count_tokens,
+                 branch_messages = branch_messages,
+                 query_messages = query_messages,
++                later = later,
+             )
+ 
+         def assemble(blocks: dict[str, dict]):
+@@ -3053,6 +3087,7 @@ def _search_recall(
+     count_tokens: Optional[Callable[[list[dict]], int]],
+     branch_messages: Optional[list[dict]],
+     query_messages: Optional[list[dict]],
++    later: bool = False,
+ ) -> Optional[tuple[dict, dict, Optional[int], bool]]:
+     from core.inference.tools import build_conversation_recall
+     from core.rag import conversation_archive
+@@ -3070,11 +3105,14 @@ def _search_recall(
+         attempt_k = _recall_top_k(1 << 30)
+     while True:
+         attempts.append(attempt_k)
+-        if attempt_k <= 1:
++        # One passage alone is mostly the first statement without the later one that corrects it.
++        if attempt_k <= (2 if later else 1):
+             break
+         attempt_k = max(1, attempt_k // 2)
+ 
+     recall_kwargs = {"branch_messages": branch_messages}
++    if later:
++        recall_kwargs["call_prefix"] = conversation_archive.LATER_RECALL_PREFIX
+     if query_messages is not None:
+         recall_kwargs["query_messages"] = query_messages
+     with query_vector_memo(), conversation_archive.recall_session():
+@@ -69782,6 +69820,7 @@ class LlamaCppBackend:
+             dict(message) if message.get("name") == "search_knowledge_base" else message
+             for message in restore_replayed_tool_results(messages)
+         ]
++        conversation = _without_earlier_later_recalls(conversation)
+         _live_turn = _open_live_tool_turn(thread_id, _incoming_digests, conversation, _model_key)
+         # Seeded with tool results an explicit skill load relies on, so fitting keeps them.
+         _rolling_anchor_ids: set[int] = set(instruction_anchor_ids or ())
+@@ -70996,6 +71035,13 @@ class LlamaCppBackend:
+                         _projected = {
+                             id(m): m for m in conversation if id(m) not in _live_branch_ids
+                         }
++                        _later_recall = (
++                            iteration == 0
++                            and not truncation.get("checkpoint_started", True)
++                            and not _conversation_recall_done
++                            and bool(truncation.get("fits"))
++                            and conversation_archive_later_match(thread_id, _request_branch)
++                        )
+                         _recalled = _archive_and_recall(
+                             conversation,
+                             _before_fit,
+@@ -71011,7 +71057,9 @@ class LlamaCppBackend:
+                                 else "inline"
+                             ),
+                             # Checkpoint recalls once on reset; rolling recalls per eviction.
+-                            force_recall = bool(truncation.get("checkpoint_started", True)),
++                            force_recall = bool(truncation.get("checkpoint_started", True))
++                            or _later_recall,
++                            later = _later_recall,
+                             # A rescued refusal may evict messages; archive them without recall.
+                             recall_done = _conversation_recall_done
+                             or not truncation["fits"]
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 1e849dfcf3..febd6567c3 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -17833,6 +17833,7 @@ def build_conversation_recall(
+     top_k: int | None = None,
+     branch_messages: list[dict] | None = None,
+     query_messages: list[dict] | None = None,
++    call_prefix: str = "conv_recall_",
+ ) -> dict | None:
+     """Not gated on rag_scope, since compaction happens with or without document RAG; style=inline avoids forged tool_calls, which break strict templates.
+     ``query_messages`` (the client's transcript) supplies the query when the branch carries a loop's own user-role notices."""
+@@ -17900,7 +17901,7 @@ def build_conversation_recall(
+         }
+     built = build_synthetic_search_exchange(
+         tool_name = "search_conversation",
+-        call_prefix = "conv_recall_",
++        call_prefix = call_prefix,
+         status_label = "Recalling earlier conversation",
+         query = query,
+         text = text,
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index 66a34759fb..70eff2425e 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -2868,6 +2868,91 @@ def _candidates(conn, scope: str, query: str, model, fetch: int, thread_id: str)
+     return hits
+ 
+ 
++LATER_RECALL_PREFIX = "conv_recall_later_"
++LATER_LOG: list = []  # prototype: what the rule saw, for the probe
++
++
++def later_match(thread_id: str, query_messages: list[dict]) -> bool:
++    """Prototype: is what the look-up would find good enough for a later question of a compacted chat?"""
++    import math
++    import os
++    import statistics
++    import time
++
++    rule = os.environ.get("J_RULE", "0")
++    if rule == "0" or not thread_id or not enabled():
++        return False
++    from core.inference import instruction_pin
++    from core.inference.tools import _last_user_text
++
++    query = _last_user_text(query_messages)
++    if not query or instruction_pin.is_thin_query(query):
++        return False
++    started, conn, seen = time.perf_counter(), None, {}
++    try:
++        conn = rag_db.get_connection()
++        scope, model = (
++            store.conversation_archive_scope(thread_id),
++            config.effective_embedding_model(),
++        )
++        rows = {
++            r["id"]: r["text"]
++            for r in conn.execute("SELECT id, text FROM chunks WHERE scope=?", (scope,))
++        }
++        if not rows:
++            return False
++
++        def stem(word):
++            return word[:-1] if len(word) > 3 and word.endswith("s") else word
++
++        held = {i: {stem(w) for w in store._TOKEN.findall(t.lower())} for i, t in rows.items()}
++        asked = dict.fromkeys(store._TOKEN.findall(query.lower()))
++        asked = [stem(w) for w in asked if w not in store._ARCHIVE_STOPWORDS]
++        weight = {
++            w: math.log((len(rows) + 1) / (sum(w in h for h in held.values()) + 0.5)) for w in asked
++        }
++        total = sum(weight.values()) or 1
++        best = [
++            i
++            for i in (h.chunk_id for h in _candidates(conn, scope, query, model, 64, thread_id))
++            if i in held
++        ][:4]
++        cover, words = max(
++            (
++                (
++                    sum(weight[w] for w in asked if w in held[i]) / total,
++                    sum(w in held[i] for w in asked),
++                )
++                for i in best
++            ),
++            default = (0, 0),
++        )
++        seen = dict(cover = round(cover, 3), words = words)
++        if rule == "1":
++            good = cover >= 0.6 and words >= 2
++        else:
++            scores = [
++                h.dense_score
++                for h in retrieval.retrieve_dense(conn, scope, query, 400, model_name = model)
++            ]
++            spread = statistics.pstdev(scores) if len(scores) > 2 else 1
++            z = (scores[0] - statistics.median(scores)) / (spread or 1) if scores else 0
++            seen["z"] = round(z, 2)
++            good = (cover >= 0.999 and z >= 2.5) or z >= 4.5
++        seen["good"] = good
++        return good
++    except Exception as exc:
++        seen["error"] = repr(exc)[:200]
++        logger.warning("conversation_archive.later_match_failed", exc_info = True)
++        return False
++    finally:
++        if conn is not None:
++            conn.close()
++        LATER_LOG.append(
++            dict(seen, q = query[:80], ms = round((time.perf_counter() - started) * 1000, 1))
++        )
++
++
+ def _transcript_records(messages):
+     from core.inference.context_window import group_turns
+     from core.inference.tool_loop_controller import redact_studio_credentials
