@@ -1,0 +1,156 @@
+diff --git a/studio/backend/core/inference/instruction_pin.py b/studio/backend/core/inference/instruction_pin.py
+index 06fc9d1199..68b94987ad 100644
+--- a/studio/backend/core/inference/instruction_pin.py
++++ b/studio/backend/core/inference/instruction_pin.py
+@@ -109,6 +109,19 @@ def _has_non_text_part(message: dict) -> bool:
+     )
+ 
+ 
++# How the user turns begin that Studio itself adds in a tool run. Never the user's words, so a
++# compaction must not carry them on as a request.
++_STUDIO_NOTICE = re.compile(
++    r"One earlier request to call tool '|The call to tool '[^']*' was not executed"
++    r"|\d+ more tool call\(s\) in this batch were not executed"
++    r"|You have access to enabled tools\. If a tool is needed"
++    r"|You have used all available tool calls\. Based on"
++    r"|The previous turn reached the context limit during reasoning\."
++    r"|render_html completed successfully earlier|ask_user already asked the user a question"
++    r"|Continue the task from the saved draft\.$|Continue work\. Check the unfinished calls"
++)
++
++
+ def is_substantive(message: dict, *, min_chars: int = INSTRUCTION_MIN_CHARS) -> bool:
+     """Whether a user message is an instruction rather than a nudge to keep going."""
+     if message.get("role") != "user" or goes_on_from_notes(message):
+@@ -116,7 +129,7 @@ def is_substantive(message: dict, *, min_chars: int = INSTRUCTION_MIN_CHARS) ->
+     if _has_non_text_part(message):
+         return True
+     text = _text_of(message).strip()
+-    if len(text) < min_chars:
++    if len(text) < min_chars or _STUDIO_NOTICE.match(text):
+         return False
+     normalised = _PUNCTUATION.sub(" ", text.lower()).strip()
+     return normalised not in _CONTINUATIONS
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 7aa2402332..12fdf2b756 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -69170,6 +69170,26 @@ class LlamaCppBackend:
+                 )
+             return True
+ 
++        def _user_turn_rewrites_run() -> bool:
++            """Whether the template renders this tool run anew once a user turn follows it (Qwen drops the
++            thoughts, Mistral moves the tools), so that the server would read the run again, or refuses
++            a user turn there."""
++            if not conversation or conversation[-1].get("role") != "tool":
++                return False
++
++            def _render(messages):
++                body = {
++                    "messages": self._countable_messages(messages),
++                    "tools": llama_grammar_tools(safe_tools or []),
++                    "chat_template_kwargs": _reasoning_kw or {},
++                    "add_generation_prompt": False,
++                }
++                return (self._llama_post_json("/apply-template", body) or {}).get("prompt")
++
++            before = _render(conversation)
++            after = _render([*conversation, {"role": "user", "content": "."}])
++            return bool(before) and not (after or "").startswith(before.rstrip())
++
+         # Forced first-pass RAG so doc questions do not lose to web_search; skipped only in ask mode, where retrieval would prompt.
+         from core.inference.chat_template_helpers import (
+             forced_tool_name,
+@@ -71733,12 +71753,6 @@ class LlamaCppBackend:
+                                 f"model responded without calling tools "
+                                 f"({len(_stripped)} chars)"
+                             )
+-                            # Merge into a resumed partial to keep role alternation.
+-                            append_assistant_turn(
+-                                conversation,
+-                                {"role": "assistant", "content": _stripped},
+-                                continue_final_message = continue_final_message,
+-                            )
+                             available_tool_names = [
+                                 (tool.get("function") or {}).get("name")
+                                 for tool in active_tools
+@@ -71747,12 +71761,24 @@ class LlamaCppBackend:
+                             available_tool_names = [name for name in available_tool_names if name]
+                             tool_hint = " or ".join(available_tool_names) or "an available tool"
+                             _forced_tool_call_pending = True
+-                            conversation.append(
+-                                {
+-                                    "role": "user",
+-                                    "content": _reprompt_to_act_message(tool_hint),
+-                                }
+-                            )
++                            if not (
++                                _user_turn_rewrites_run()
++                                and _attach_internal_feedback_to_tool_result(
++                                    _reprompt_to_act_message(tool_hint)
++                                )
++                            ):
++                                # Merge into a resumed partial to keep role alternation.
++                                append_assistant_turn(
++                                    conversation,
++                                    {"role": "assistant", "content": _stripped},
++                                    continue_final_message = continue_final_message,
++                                )
++                                conversation.append(
++                                    {
++                                        "role": "user",
++                                        "content": _reprompt_to_act_message(tool_hint),
++                                    }
++                                )
+                             _fu_r = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+                             _accumulated_completion_tokens += _fu_r.get("completion_tokens", 0)
+                             _it_r = _iter_timings or {}
+@@ -73482,22 +73508,23 @@ class LlamaCppBackend:
+                             },
+                         )
+                     )
+-                # Mixed batch: fold feedback into the real tool result, not a new user turn
+-                # (templates hide this turn's reasoning), only if SAME tool (gemma-4.jinja labels
+-                # result by tool name); retry notice for skipped calls never folded: read as result
+-                # tail, calls not re-issued.
+-                _fold_target_matches = (
+-                    not _over_cap
+-                    and len(deferred_noop_tools) == 1
+-                    and bool(conversation)
+-                    and conversation[-1].get("role") == "tool"
+-                    and conversation[-1].get("name") in deferred_noop_tools
+-                )
+-                if deferred_noop_msgs and assistant_appended and _fold_target_matches:
+-                    if not _attach_internal_feedback_to_tool_result(
++                # A notice goes to the end of the newest result when that is of the SAME tool (gemma-4.jinja
++                # labels a result by its tool), or when a user turn would change the run before it. A step
++                # of which nothing ran is then taken back. The retry notice for skipped calls keeps its
++                # turn: read as the tail of a result, the calls were not made again.
++                if (
++                    deferred_noop_msgs
++                    and not _over_cap
++                    and (
++                        assistant_appended
++                        and deferred_noop_tools == {conversation[-1].get("name")}
++                        or _user_turn_rewrites_run()
++                    )
++                    and _attach_internal_feedback_to_tool_result(
+                         deferred_nudge_text(deferred_noop_msgs)
+-                    ):
+-                        append_deferred_nudges(conversation, deferred_noop_msgs)
++                    )
++                ):
++                    pass
+                 elif deferred_noop_msgs and assistant_appended:
+                     append_deferred_nudges(conversation, deferred_noop_msgs)
+                 else:
+@@ -73534,7 +73561,7 @@ class LlamaCppBackend:
+                     _limit_text = tool_call_limit_nudge(
+                         _final_over_cap, _MAX_TOOL_CALLS_PER_TURN, final = True
+                     )["content"]
+-                    # Same rule as _fold_target_matches.
++                    # Same rule: only into a result of the same tool.
+                     _limit_names = {
+                         (_tc.get("function") or {}).get("name") for _tc in _final_over_cap
+                     }
