@@ -1,0 +1,388 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index bd0fb756f6..9055d2e449 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -61,6 +61,8 @@ _INTERRUPTED_THOUGHT = "[Reasoning interrupted by the context limit.]"
+ MAX_TOKENS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_TOKENS", "1024"))
+ MAX_FRACTION = float(os.environ.get("UNSLOTH_CHECKPOINT_MAX_FRACTION", "0.10"))
+ MAX_ITEMS = int(os.environ.get("UNSLOTH_CHECKPOINT_MAX_ITEMS", "8"))
++# Share of the prompt a reset gives the newest earlier exchanges. More would leave the next reset close.
++_HISTORY_FRACTION = 1 / 3
+ 
+ _CALENDAR_SERIES = {
+     name.casefold(): kind
+@@ -537,7 +539,8 @@ def _completed_turn(messages: list[dict], end: int) -> Optional[tuple[int, ...]]
+     if answer < 1:
+         return None
+     reply = messages[answer]
+-    if (
++    stopped = reply.get("role") == "tool"
++    if not stopped and (
+         reply.get("role") != "assistant"
+         or reply.get("tool_calls")
+         or _has_non_text_part(reply)
+@@ -552,48 +555,69 @@ def _completed_turn(messages: list[dict], end: int) -> Optional[tuple[int, ...]]
+             return None
+     else:
+         return None
+-    results = answer
++    last = results = end if stopped else answer
+     while results - 1 > request and messages[results - 1].get("role") == "tool":
+         results -= 1
+     call = results - 1
+-    if results == answer or call <= request or not messages[call].get("tool_calls"):
+-        return request, answer
+-    return request, *range(call, answer + 1)
++    if results == last or call <= request or not messages[call].get("tool_calls"):
++        return None if stopped else (request, answer)
++    return request, *range(call, end)
+ 
+ 
+-def _older_exchanges(messages: list[dict], span: tuple[int, ...]) -> list[int]:
+-    if len(span) <= 2:
++def _older_exchanges(
++    messages: list[dict],
++    span: tuple[int, ...],
++    result_chars: int,
++    alive: set[int] = frozenset(),
++    estimate_message: Optional[Callable[[dict], int]] = None,
++    room: int = 0,
++) -> list[tuple[int, int]]:
++    if len(span) < 2:
+         return []
+-    starts = []
+-    end = span[1]
+-    while end > span[0] + 1 and len(starts) < MAX_ITEMS:
+-        start = end
+-        while start > span[0] + 1 and messages[start - 1].get("role") == "tool":
++    request, end = span[0], span[1]
++    newest = [row for row in messages[end : span[-1] + 1] if row.get("role") == "tool"]
++    cuts = []
++    if any(_RESTATED_RESULT_CHARS < len(_text_of(row)) <= result_chars for row in newest):
++        cuts.append((request, end))
++    spent = 0
++    while True:
++        if end == request + 1:
++            earlier = _completed_turn(messages, request)
++            if earlier is None or _has_non_text_part(messages[earlier[0]]):
++                break
++            request, start = earlier[0], earlier[1]
++        else:
++            start = end
++            while messages[start - 1].get("role") == "tool":
++                start -= 1
+             start -= 1
+-        if start == end or start == span[0] + 1:
+-            break
+-        call = messages[start - 1]
+-        results = messages[start:end]
+-        if call.get("role") != "assistant" or any(
+-            _has_non_text_part(row) or len(_text_of(row)) > _RESTATED_RESULT_CHARS
+-            for row in results
+-        ):
+-            break
+-        calls = call.get("tool_calls") or []
+-        if len(calls) != len(results) or not all(isinstance(item, dict) for item in calls):
+-            break
+-        ids = [item.get("id") for item in calls]
++            if start <= request or start == end - 1:
++                break
++        calls = messages[start].get("tool_calls") or []
++        results = [row for row in messages[start + 1 : end] if row.get("role") == "tool"]
++        ids = [call.get("id") if isinstance(call, dict) else None for call in calls]
+         if not all(ids) or ids != [row.get("tool_call_id") for row in results]:
+             break
+-        end = start - 1
+-        starts.append(end)
+-    return starts
++        if any(id(message) in alive for message in (messages[request], *messages[start:end])):
++            break
++        if any(not _too_long(row, result_chars) for row in results):
++            cuts.append((request, start))
++        if estimate_message is not None:
++            spent += sum(
++                estimate_message(row)
++                for row in messages[start:end]
++                if row.get("role") != "tool" or not _too_long(row, result_chars)
++            )
++            if spent > 2 * room:
++                break
++        end = start
++    return cuts
+ 
+ 
+ def _recap_forms(messages: list[dict], span: tuple[int, ...]) -> list[tuple[int, ...]]:
+     """Smaller forms: arguments can stay large, and a long reply must not cost its picture the place."""
+     forms = [span]
+-    if len(span) > 2:
++    if len(span) > 2 and messages[span[-1]].get("role") != "tool":
+         forms.append((span[0], span[-1]))
+     if len(span) > 1 and _has_image(messages[span[0]]):
+         forms.append((span[0],))
+@@ -660,7 +684,7 @@ def _recap_turns(
+             continue
+         end = starts[position + 1] if position + 1 < len(starts) else edge
+         span = _completed_turn(messages, end)
+-        if span is None or span[0] != start:
++        if span is None or span[0] != start or messages[span[-1]].get("role") == "tool":
+             span = picture(start)
+         if turns and start in turns[0]:
+             break
+@@ -671,26 +695,37 @@ def _recap_turns(
+ 
+ 
+ _RESTATED_RESULT_CHARS = 1024
+-_RESTATED_RESULT = "[Output compacted to save room; the answer that follows was written from it.]"
++_ELIDED = "[Output compacted to save room"
++_RESTATED_RESULT = f"{_ELIDED}; the answer that follows was written from it.]"
+ 
+ 
+-def _result_excerpt(message: dict) -> str:
++def _too_long(result: dict, result_chars: int) -> bool:
++    return _has_non_text_part(result) or len(_text_of(result)) > result_chars
++
++
++def _result_excerpt(message: dict, note: str) -> str:
+     if _has_non_text_part(message):
+-        return _RESTATED_RESULT
++        return note
+     tail = _text_of(message)[-384:]
+     if re.search(r"(?i)(?:error\b|failed\b|\.unsloth_tool_output/)", tail):
+-        return _RESTATED_RESULT + "\n[End of output]\n" + tail
+-    return _RESTATED_RESULT
++        return note + "\n[End of output]\n" + tail
++    return note
+ 
+ 
+-def _restated(messages: list[dict], span: tuple[int, ...]) -> list[tuple[int, dict]]:
++def _restated(
++    messages: list[dict],
++    span: tuple[int, ...],
++    result_chars: int = _RESTATED_RESULT_CHARS,
++) -> list[tuple[int, dict]]:
+     copies = [dict(messages[index]) for index in span]
+     if len(span) > 2:
+-        exchange, _ = compact_completed_tool_arguments(copies[1:-1])
+-        copies[1:-1] = [
+-            {**message, "content": _result_excerpt(message)}
+-            if message.get("role") == "tool"
+-            and (_has_non_text_part(message) or len(_text_of(message)) > _RESTATED_RESULT_CHARS)
++        stopped = copies[-1].get("role") == "tool"
++        end = len(copies) - (not stopped)
++        note = f"{_ELIDED}.]" if stopped else _RESTATED_RESULT
++        exchange, _ = compact_completed_tool_arguments(copies[1:end])
++        copies[1:end] = [
++            {**message, "content": _result_excerpt(message, note)}
++            if message.get("role") == "tool" and _too_long(message, result_chars)
+             else dict(message)
+             for message in exchange
+         ]
+@@ -702,6 +737,7 @@ def _with_turns(
+     kept: list[dict],
+     spans: list[tuple[int, ...]],
+     gap: str = _OMITTED_TOOL_EXCHANGE,
++    result_chars: int = _RESTATED_RESULT_CHARS,
+ ) -> list[dict]:
+     """Copies: the originals still count as compacted, so the boundary keeps the reset's depth."""
+     order = {id(message): index for index, message in enumerate(messages)}
+@@ -713,7 +749,7 @@ def _with_turns(
+         last = order.get(id(message), last)
+         rows.append((last, len(rows), message))
+     for span in spans:
+-        for position, copy in _restated(messages, span):
++        for position, copy in _restated(messages, span, result_chars):
+             rows.append((position, len(rows), copy))
+     out: list[dict] = []
+     for _, _, message in sorted(rows, key = lambda row: row[:2]):
+@@ -1038,6 +1074,7 @@ def fit_checkpoint_context(
+         kept: list[dict],
+         spans: list[tuple[int, ...]] = (),
+         with_block: bool = True,
++        result_chars: int = _RESTATED_RESULT_CHARS,
+     ) -> tuple[list[dict], str]:
+         if spans:
+             gap = (
+@@ -1045,7 +1082,7 @@ def fit_checkpoint_context(
+                 if recovering_thought and force_reset
+                 else _OMITTED_TOOL_EXCHANGE
+             )
+-            kept = _with_turns(messages, kept, spans, gap)
++            kept = _with_turns(messages, kept, spans, gap, result_chars)
+         if pinned_instruction:
+             return kept, ""
+         if not with_block:
+@@ -1127,17 +1164,23 @@ def fit_checkpoint_context(
+         retained = 0
+         if chosen and chosen[0] == spans[0] and exchanges != 0:
+             span = chosen[0]
+-            starts = _older_exchanges(messages, span)
++            room = int(prompt_target * _HISTORY_FRACTION)
++            # From the window alone, so a replay shows the same text.
++            result_chars = max(_RESTATED_RESULT_CHARS, room)
++            alive = {id(message) for message in kept}
+             if exchanges is None:
+-                low, high = 0, len(starts)
+-                limit = min(line, settled[2] + prompt_target // 6)
++                cuts = _older_exchanges(messages, span, result_chars, alive, estimate_message, room)
++                low, high = 0, len(cuts)
++                limit = min(line, settled[2] + room)
+             else:
+-                low, high = exchanges - 1, min(exchanges, len(starts))
++                cuts = _older_exchanges(messages, span, result_chars, alive)
++                low, high = exchanges - 1, min(exchanges, len(cuts))
+                 limit = line
+             while low < high:
+                 mid = (low + high) // 2
+-                grown = (span[0], *range(starts[mid], span[-1] + 1))
+-                candidate, text = _project(kept, [grown, *chosen[1:]], with_block)
++                request, start = cuts[mid]
++                grown = (request, *range(start, span[-1] + 1))
++                candidate, text = _project(kept, [grown, *chosen[1:]], with_block, result_chars)
+                 try:
+                     cost = count_tokens(candidate)
+                 except (RuntimeError, ValueError):
+diff --git a/studio/backend/core/rag/conversation_archive.py b/studio/backend/core/rag/conversation_archive.py
+index e80899e301..20a5171b97 100644
+--- a/studio/backend/core/rag/conversation_archive.py
++++ b/studio/backend/core/rag/conversation_archive.py
+@@ -915,7 +915,7 @@ def _evicted_groups(
+     branch: Optional[list[dict]],
+     superseded: Optional[list] = None,
+ ):
+-    from core.inference.checkpoint import _RESTATED_RESULT
++    from core.inference.checkpoint import _ELIDED
+     from core.inference.context_window import group_turns
+ 
+     branch = list(branch or ())
+@@ -936,7 +936,7 @@ def _evicted_groups(
+     for group in group_turns(evicted):
+         # A recap's elided exchange: the reset that wrote it already archived the original turn.
+         if any(
+-            message.get("role") == "tool" and message.get("content") == _RESTATED_RESULT
++            message.get("role") == "tool" and str(message.get("content")).startswith(_ELIDED)
+             for message in group
+         ):
+             continue
+diff --git a/studio/backend/tests/test_checkpoint_compaction.py b/studio/backend/tests/test_checkpoint_compaction.py
+index e82d614716..2db948faf5 100644
+--- a/studio/backend/tests/test_checkpoint_compaction.py
++++ b/studio/backend/tests/test_checkpoint_compaction.py
+@@ -490,12 +490,99 @@ def test_keep_recent_evidence_with_its_call_and_the_plan(replay):
+     tools = [m for index in range(30) for m in _exchange(index, f"Job {index}: " + "x" * 390)]
+     branch = [request, *tools, answer, followup]
+     fitted, report = _fit(branch, sticky_dropped = len(branch) - 1 if replay else 0)
+-    assert fitted == [request, *tools[-4:], answer, followup]
++    assert fitted == [request, *tools[-8:], answer, followup]
+     assert report["prompt_tokens_after"] == count(fitted)
+     assert report["checkpoint_started"] is not replay
+     assert report["dropped_messages"] == len(branch) - 1
+ 
+ 
++def _long_turn(calls, size = 900):
++    request = {"role": "user", "content": "Track down the GUI bug."}
++    answer = {"role": "assistant", "content": "The resize handler repaints twice. Commit it next."}
++    work = []
++    for index in range(calls):
++        call, result = _exchange(index, f"key_{index} " + "x" * size)
++        work += [{**call, "content": f"Finding {index}."}, result]
++    return [request, *work, answer]
++
++
++def _kept(rows):
++    return [m["tool_call_id"] for m in rows if m["role"] == "tool"]
++
++
++def test_a_followup_reset_keeps_the_calls_of_a_turn_the_user_stopped():
++    stopped = _long_turn(150, size = 4000)[:-1]
++    branch = [*stopped, {"role": "user", "content": "Stop. Commit what you have."}]
++    fitted, report = _fit(branch, context_length = 65536, max_tokens = None)
++    shown = [m for m in fitted if m["role"] != "system"]
++    assert report["fits"] and len(_kept(shown)) > 10
++    assert shown == [stopped[0], *branch[len(branch) - len(shown) + 1 :]]
++
++
++def test_a_followup_reset_keeps_the_only_result_of_the_turn_before():
++    turn = _long_turn(1, size = 8000)
++    branch = [*_long_turn(100, size = 4000)[:-1], *turn, {"role": "user", "content": "Go on."}]
++    fitted, _ = _fit(branch, context_length = 65536, max_tokens = None)
++    assert turn[2] in fitted
++
++
++@pytest.mark.parametrize("between", ["nothing", "a plain turn", "a short tool turn"])
++def test_a_followup_reset_keeps_the_newest_calls_of_a_long_turn(between):
++    turn = _long_turn(150, size = 4000)
++    if between == "a plain turn":
++        turn += [{"role": "user", "content": "Nice."}, {"role": "assistant", "content": "Thanks."}]
++    if between == "a short tool turn":
++        turn += [
++            {"role": "user", "content": "Run git status."},
++            *_exchange(150, "clean"),
++            {"role": "assistant", "content": "Clean."},
++        ]
++    branch = [*turn, {"role": "user", "content": "Make a commit."}]
++    options = {"context_length": 65536, "max_tokens": None}
++    fitted, report = _fit(branch, **options)
++    target = 65536 - 65536 // 4
++    assert report["checkpoint_started"] and report["fits"]
++    assert target // 4 < report["prompt_tokens_after"] == count(fitted) < target // 2
++    shown = [m for m in fitted if m["role"] != "system"]
++    assert shown[0] == turn[0] and shown[-1] == branch[-1]
++    assert shown[1:] == branch[len(branch) - len(shown) + 1 :]
++    assert len(_kept(shown)) > 10
++
++    reply = {"role": "assistant", "content": "Committed."}
++    later = [*branch, reply, {"role": "user", "content": "Now push."}]
++    replayed, again = _fit(
++        later,
++        **options,
++        sticky_dropped = report["dropped_messages"],
++        sticky_exchanges = report["boundary_exchanges"],
++    )
++    assert not again["checkpoint_started"] and replayed[: len(fitted)] == fitted
++
++
++def test_a_result_too_long_to_show_does_not_end_the_calls_kept_before_it():
++    turn = _long_turn(150)
++    turn[2 * 145 + 2]["content"] = "y" * 200_000
++    turn.append({"role": "user", "content": "Commit."})
++    fitted, _ = _fit(turn, context_length = 65536, max_tokens = None)
++    results = {m["tool_call_id"]: m["content"] for m in fitted if m["role"] == "tool"}
++    assert results["call-145"] == checkpoint._RESTATED_RESULT
++    assert results["call-144"].startswith("key_144 ") and "call-120" in results
++
++
++def test_the_walk_back_stops_at_a_pinned_turn_and_at_a_picture():
++    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,cGljdHVyZQ=="}}
++    for case in ("pinned", "picture"):
++        first = _long_turn(4)
++        if case == "picture":
++            first[0]["content"] = [{"type": "text", "text": "Look."}, picture]
++        call, result = _exchange(9, "ok")
++        rows = [*first, {"role": "user", "content": "Go on."}, call, result]
++        rows += [{"role": "assistant", "content": "Done."}, {"role": "user", "content": "More."}]
++        span = checkpoint._completed_turn(rows, len(rows) - 1)
++        alive = {id(first[0])} if case == "pinned" else set()
++        assert checkpoint._older_exchanges(rows, span, 4096, alive) == []
++
++
+ def test_keep_the_plan_over_one_old_live_exchange():
+     request = {"role": "user", "content": "Check the rollout."}
+     answer = {"role": "assistant", "content": "Restart the canary first. " * 48}
+@@ -685,12 +772,16 @@ def test_a_reset_restates_the_previous_turn_only_when_it_can(case):
+         # Recall takes the room the reset leaves; none is held back from the restated turn.
+         turn = _restated(request, _exchange(1, "log " * 2000), answer)
+         assert [m for m in fitted if m["role"] != "system"] == [*turn, followup]
++    elif case == "unanswered":
++        call, result = _exchange(1, "[Output compacted to save room.]")
++        assert [m for m in fitted if m["role"] != "system"] == [request, call, result, followup]
+     elif case == "template":
+         # The template rejects the restated exchange, not the bare request and answer.
+         assert [m for m in fitted if m["role"] != "system"] == [request, answer, followup]
+     else:
+         assert [m for m in fitted if m["role"] != "system"] == [followup]
+-    assert reset["kept_turns"] == (case in ("newer_plain_turn", "media", "reserve", "template"))
++    kept = ("newer_plain_turn", "media", "reserve", "template", "unanswered")
++    assert reset["kept_turns"] == (case in kept)
+ 
+ 
+ def test_a_reset_inside_a_tool_loop_leaves_room_for_the_next_tool_call():
