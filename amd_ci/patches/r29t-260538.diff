@@ -1,0 +1,529 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index ab09764a07b..2e036150384 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -6656,6 +6656,47 @@ class DiffusionBackend:
+         except Exception:  # noqa: BLE001 - an early start only
+             pass
+ 
++    def _start_stored_gguf_checks(
++        self, fam: Any, kwargs: dict, token: Any, cancel_event: Any
++    ) -> Optional[Callable[[], bool]]:
++        """Pass the result to gguf_int8.end_stored_checks once the load is over."""
++
++        def stopped() -> bool:
++            return self._load_token != token or (cancel_event is not None and cancel_event.is_set())
++
++        try:
++            speed = kwargs.get("speed_mode")
++            if (
++                fam is None
++                or _has_active_lora(kwargs.get("loras"))
++                or str(kwargs.get("transformer_quant") or "auto").strip().lower() != "auto"
++                or (speed is not None and normalize_speed_mode(speed) == SPEED_OFF)
++            ):
++                return None
++            target = self._target_for_ordinal(fam, kwargs.get("gpu_ordinal"))
++            if not gguf_int8.takes(
++                fam,
++                target,
++                kwargs.get("gguf_filename"),
++                kwargs.get("base_repo"),
++                kwargs.get("repo_id"),
++                kwargs.get("_checkpoint_base"),
++            ):
++                return None
++            gguf_int8.import_for_checks()
++            with self._load_cancel_lock:
++                if (
++                    self._state is None
++                    and self._active_generate_cancel is None
++                    and not self._unload_waiters
++                    and not stopped()
++                    and gguf_int8.start_stored_checks(target, stopped, logger)
++                ):
++                    return stopped
++        except Exception:  # noqa: BLE001 - an early start only
++            pass
++        return None
++
+     def _stop_load_prefetch(self, join_probes: bool = True) -> None:
+         """Kernel timing must run alone; join_probes=False only where a new prefetch starts and no timing follows."""
+         stop_prefetch(getattr(self, "_load_prefetch", None))
+@@ -8781,6 +8822,7 @@ class DiffusionBackend:
+             logger.debug("dynamo import gate skipped: %r", exc)
+         defer_token = int8_defer.arm()
+         load_failed = False
++        stored_checks = None
+         # ROCm: a failed earlier load may still be releasing memory; plan against what it frees.
+         failed_load_cleanup.wait_idle(logger)
+         release_token = failed_load_cleanup.request()
+@@ -8811,6 +8853,8 @@ class DiffusionBackend:
+             kwargs["base_repo"] = base
+             if kind == "pipeline":
+                 self._kick_rdna_first_start(fam, kwargs, token, cancel_event)
++            elif kind == "gguf":
++                stored_checks = self._start_stored_gguf_checks(fam, kwargs, token, cancel_event)
+             # The plan already priced the dense encoder. Never repeat its online probes offline.
+             planned_bf16 = kwargs.pop("planned_te_bf16_auto", False) and local_files_only
+             required_te = kwargs.pop("require_cached_text_encoder", None)
+@@ -9456,6 +9500,8 @@ class DiffusionBackend:
+         finally:
+             failed_load_cleanup.reset(release_token)
+             int8_defer.disarm(defer_token)
++            if stored_checks is not None:
++                gguf_int8.end_stored_checks(stored_checks)
+             # Nothing else knows when the prefetch returned, so this is the drain's only owner.
+             with self._load_cancel_lock:
+                 self._draining_repos.pop(token, None)
+diff --git a/studio/backend/core/inference/diffusion_aot_cache.py b/studio/backend/core/inference/diffusion_aot_cache.py
+index 81bf3ae3d46..264871089b3 100644
+--- a/studio/backend/core/inference/diffusion_aot_cache.py
++++ b/studio/backend/core/inference/diffusion_aot_cache.py
+@@ -120,6 +120,20 @@ def pin_triton_libdevice(logger: Any = None) -> Any:
+         return None
+ 
+ 
++def pin_triton_libdevice_ahead(logger: Any = None) -> None:
++    """For a thread that reads kernel verdicts before the load compiles: their keys carry the libdevice."""
++    try:
++        import torch
++        from torch._inductor import config
++
++        if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 13):
++            return  # torch switches nothing there, and its config is not per thread
++        with config.patch(emulate_precision_casts = True):
++            pin_triton_libdevice(logger)
++    except Exception:  # noqa: BLE001 - the verdicts are then read again after the pin
++        pass
++
++
+ # Compile workers save .best_config under torch's default cache_key_tag, not this process's Unsloth tag.
+ _AUTOTUNE_KEY_ENV = "UNSLOTH_DIFFUSION_AUTOTUNE_KEY_PIN"
+ _TORCH_TAG_ENV = "TORCH_COMPILE_CACHE_KEY_TAG"
+diff --git a/studio/backend/core/inference/diffusion_gguf_int8.py b/studio/backend/core/inference/diffusion_gguf_int8.py
+index 6a0ffbd2020..d335fba7efc 100644
+--- a/studio/backend/core/inference/diffusion_gguf_int8.py
++++ b/studio/backend/core/inference/diffusion_gguf_int8.py
+@@ -158,6 +158,123 @@ def _note_checked(index: int) -> None:
+     _store().put(f"cuda:{index}", "checked", True)
+ 
+ 
++def _raced_tile_ready(index: int) -> bool:
++    """False if this card still has something to time: that needs the quiet card ``install`` gives it."""
++    import torch
++
++    from . import diffusion_int8_gemm as g8
++
++    if not g8.unlisted_wanted(torch.cuda.get_device_capability(index)):
++        return True
++    if g8.unlisted_mode() == "force":
++        return True  # no race and no timing
++    tile = g8._FALLBACK_CONFIG
++    if g8.race_enabled():
++        tile = g8._race_cache_load(g8._race_key(index))
++        if tile is None:
++            return False
++        # a stored winner is launched again in every process; a failed launch would race here
++        if index not in g8._UNLISTED_TILE:
++            if tile != g8._FALLBACK_CONFIG and not g8._probe(index, tile):
++                return False
++            g8._UNLISTED_RACE[index] = {"tile": tile}
++            g8._UNLISTED_TILE[index] = tile
++    return g8._stored_latency(index, f"latency|{g8._cfg_key(tile)}") is not None
++
++
++def import_for_checks() -> None:
++    """On the load's thread, outside its locks: the checks' thread must not import these beside it."""
++    import torch  # noqa: F401
++
++    from . import (  # noqa: F401
++        diffusion_aot_cache,
++        diffusion_convrot_quant,
++        diffusion_cuda_graph,
++        diffusion_gguf_rotq_triton,
++        diffusion_gguf_w8a8,
++        diffusion_int8_gemm,
++        diffusion_native_w8a8_cuda,
++        diffusion_probe_cache,
++        diffusion_triton_build,
++    )
++
++
++def start_stored_checks(
++    target: Any,
++    stopped: Callable[[], bool],
++    logger: Any = None,
++) -> bool:
++    """After a restart: loads the kernels and reads their stored verdicts beside the load, for ``install``.
++    Call import_for_checks before, end_stored_checks after. Never raises."""
++    try:
++        from . import diffusion_gguf_w8a8 as w8a8
++        from . import diffusion_native_w8a8_cuda as cuda_rotq
++        from .diffusion_convrot_quant import probe_prewarm_enabled
++
++        if not probe_prewarm_enabled() or not w8a8.enabled() or cuda_rotq.disabled():
++            return False
++        index = w8a8._card_index(target)
++        if index in cuda_rotq._STATE["devices"]:
++            return False  # this process has them already
++        # Registered where every timed check and the end of a load already wait for it.
++        with cuda_rotq._PREBUILD_LOCK:
++            thread = threading.Thread(
++                target = _read_stored_checks,
++                args = (target, index, stopped, cuda_rotq._PREBUILD.get(index), logger),
++                name = "unsloth-gguf-int8-stored",
++                daemon = True,
++            )
++            thread.start()
++            cuda_rotq._PREBUILD[index] = (thread, stopped, threading.current_thread())
++        return True
++    except Exception:  # noqa: BLE001 - an early start only
++        return False
++
++
++def _read_stored_checks(
++    target: Any, index: int, stopped: Callable[[], bool], before: Any, logger: Any
++) -> None:
++    from . import diffusion_aot_cache
++    from . import diffusion_gguf_w8a8 as w8a8
++    from . import diffusion_native_w8a8_cuda as cuda_rotq
++    from .diffusion_triton_build import CheckStopped
++
++    if before is not None:
++        before[0].join()  # a stopped load's thread ends first
++    start = time.perf_counter()
++
++    def read() -> bool:
++        ready = _raced_tile_ready(index)
++        if ready:
++            w8a8._multiply_refusal(index)
++        return ready
++
++    try:
++        if stopped() or not checked(target):
++            return  # the first start of an install checks on idle time
++        diffusion_aot_cache.pin_triton_libdevice_ahead(logger)
++        done, _longest = cuda_rotq.eager_check(index, stopped, read)
++    except (CheckStopped, Exception):  # noqa: BLE001 - ``install`` checks as before
++        return
++    if logger is not None:
++        logger.info(
++            "diffusion.gguf_w8a8: stored INT8 kernel checks read in %.1f s beside the load%s",
++            time.perf_counter() - start,
++            "" if done else "; this card still has kernels to time, which waits for the load",
++        )
++
++
++def end_stored_checks(stopped: Any = None) -> None:
++    """Waits for the thread; with ``stopped``, that load's entry goes too."""
++    native = sys.modules.get(f"{__package__}.diffusion_native_w8a8_cuda")
++    if native is None:
++        return
++    if stopped is None:
++        native.join_prebuild()
++    else:
++        native.end_prebuild(stopped)
++
++
+ def multiply_in_int8(
+     pipe: Any,
+     family: Any,
+@@ -171,6 +288,7 @@ def multiply_in_int8(
+         return False
+     from . import diffusion_gguf_w8a8 as w8a8
+ 
++    end_stored_checks()
+     transformer, name = getattr(pipe, "transformer", None), getattr(family, "name", None)
+     if checked(target):
+         marked = w8a8.install(transformer, family, target, families = (name,), logger = logger)
+diff --git a/studio/backend/tests/test_diffusion_gguf_int8.py b/studio/backend/tests/test_diffusion_gguf_int8.py
+index e3cfe3bbc41..9ec6ddd0a91 100644
+--- a/studio/backend/tests/test_diffusion_gguf_int8.py
++++ b/studio/backend/tests/test_diffusion_gguf_int8.py
+@@ -124,3 +124,75 @@ def test_every_other_card_format_and_family_keeps_the_gguf(monkeypatch):
+     assert not gi8.takes(_BY_NAME["sdxl"], _target(), name, None)
+     monkeypatch.setenv(gi8.GGUF_INT8_ENV, "0")
+     assert not gi8.takes(fam, _target(), name, None)
++
++
++@pytest.fixture
++def rtx_3060(monkeypatch):
++    from core.inference import diffusion_int8_gemm as g8
++
++    card = types.SimpleNamespace(
++        cap = (8, 6), tile = g8._UNLISTED_RACE_TILES[-1], latency = (False, {}), exact = True, launched = []
++    )
++    assert card.tile != g8._FALLBACK_CONFIG
++    for name in (g8.INT8_GEMM_RACE_ENV, g8.INT8_GEMM_UNLISTED_ENV):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: card.cap)
++    monkeypatch.setattr(g8, "int8_gemm_mode", lambda: "auto")
++    monkeypatch.setattr(g8, "_triton38_sm8x", lambda cap: False)
++    monkeypatch.setattr(g8, "_race_key", lambda index: "card")
++    monkeypatch.setattr(g8, "_race_cache_load", lambda key: card.tile)
++    monkeypatch.setattr(g8, "_stored_latency", lambda index, slot: card.latency)
++    monkeypatch.setattr(g8, "_UNLISTED_TILE", {})
++    monkeypatch.setattr(g8, "_UNLISTED_RACE", {})
++
++    def probe(index, tile):
++        card.launched.append(tile)
++        return card.exact
++
++    def timed(*a, **k):
++        raise AssertionError("timed beside a load")
++
++    monkeypatch.setattr(g8, "_probe", probe)
++    monkeypatch.setattr(g8, "_unlisted_race", timed)
++    monkeypatch.setattr(g8, "_unlisted_latency", timed)
++    return card
++
++
++def test_a_stored_race_winner_is_launched_early_and_only_once(rtx_3060):
++    from core.inference import diffusion_int8_gemm as g8
++
++    assert gi8._raced_tile_ready(0) and gi8._raced_tile_ready(0)
++    assert rtx_3060.launched == [rtx_3060.tile]
++    # what the load then asks for
++    assert g8._unlisted_tile(0) == rtx_3060.tile and rtx_3060.launched == [rtx_3060.tile]
++
++
++@pytest.mark.parametrize("missing", ["race", "latency", "exact"])
++def test_a_card_that_still_has_to_time_something_waits_for_the_load(rtx_3060, missing):
++    from core.inference import diffusion_int8_gemm as g8
++
++    setattr(rtx_3060, {"race": "tile"}.get(missing, missing), None)
++    assert not gi8._raced_tile_ready(0)
++    assert (0 in g8._UNLISTED_TILE) is (missing == "latency")
++
++
++def test_a_listed_card_races_nothing(rtx_3060):
++    rtx_3060.cap = (12, 0)
++    assert gi8._raced_tile_ready(0) and rtx_3060.launched == []
++
++
++@pytest.mark.parametrize("version, pins", [("2.12.1", 0), ("2.13.0+cu130", 1), ("2.15.0", 1)])
++def test_the_libdevice_is_pinned_ahead_only_where_the_compile_will_pin_it(
++    monkeypatch, version, pins
++):
++    from torch._inductor import config
++
++    from core.inference import diffusion_aot_cache as aot
++
++    seen, before = [], config.emulate_precision_casts
++    monkeypatch.setattr(torch, "__version__", version)
++    monkeypatch.setattr(
++        aot, "pin_triton_libdevice", lambda logger: seen.append(config.emulate_precision_casts)
++    )
++    aot.pin_triton_libdevice_ahead()
++    assert seen == [True] * pins and config.emulate_precision_casts == before
+diff --git a/studio/backend/tests/test_diffusion_gguf_int8_real_load.py b/studio/backend/tests/test_diffusion_gguf_int8_real_load.py
+index f73e03b9f53..1ed1ed6cd2e 100644
+--- a/studio/backend/tests/test_diffusion_gguf_int8_real_load.py
++++ b/studio/backend/tests/test_diffusion_gguf_int8_real_load.py
+@@ -292,9 +292,8 @@ def test_a_lora_picked_before_the_load_works_without_an_int8_build(tmp_path, mon
+     assert backend.status()["loaded"] is True and np.array_equal(picture(), plain)
+ 
+ 
+-def test_base_z_image_on_a_new_install_downloads_no_16_bit_weights_and_runs_in_int8(
+-    tmp_path, monkeypatch
+-):
++def _hub_load(tmp_path, monkeypatch):
++    """A backend whose _run_load(**load) fetches base Z-Image from a stand-in for the Hub."""
+     hub, cache, repo = tmp_path / "hub", tmp_path / "cache", "unsloth/Z-Image-GGUF"
+     entry = cache / "models--unsloth--Z-Image-GGUF"
+     staged = entry / "snapshots" / ("a" * 40)
+@@ -357,11 +356,25 @@ def test_base_z_image_on_a_new_install_downloads_no_16_bit_weights_and_runs_in_i
+     backend = d.DiffusionBackend()
+     backend._loading = d._LoadingState(repo_id = repo, base_repo = None)
+     backend._load_token = 7
++    return types.SimpleNamespace(
++        backend = backend,
++        load = dict(_load_token = 7, repo_id = repo, gguf_filename = name, model_kind = "gguf"),
++        downloads = downloads,
++        asked = asked,
++        wanted = set(files) - {weights},
++    )
++
++
++def test_base_z_image_on_a_new_install_downloads_no_16_bit_weights_and_runs_in_int8(
++    tmp_path, monkeypatch
++):
++    hub = _hub_load(tmp_path, monkeypatch)
++    backend = hub.backend
+     try:
+-        backend._run_load(_load_token = 7, repo_id = repo, gguf_filename = name, model_kind = "gguf")
++        backend._run_load(**hub.load)
+         assert backend.load_progress()["phase"] != "error", backend.load_progress()
+-        assert sorted(downloads) == sorted(set(files) - {weights})
+-        assert asked == []
++        assert sorted(hub.downloads) == sorted(hub.wanted)
++        assert hub.asked == []
+         assert "turned into INT8" in backend.status()["resolved"]["transformer_quant"]["reason"]
+         before = w8.call_count()
+         backend.generate(prompt = "a cat", width = 256, height = 256, steps = 2, seed = 0)
+@@ -370,6 +383,164 @@ def test_base_z_image_on_a_new_install_downloads_no_16_bit_weights_and_runs_in_i
+         gc.uninstall_all()
+ 
+ 
++def _stand_in_for_the_stored_checks(monkeypatch):
++    """Card 0 in a new process: ``events`` lists what ran and on which kind of thread."""
++    from core.inference import diffusion_native_w8a8_cuda as native
++
++    state = types.SimpleNamespace(events = [], go_on = threading.Event(), tile_ready = True)
++    state.go_on.set()
++
++    def refusal(index):
++        early = threading.current_thread().name == "unsloth-gguf-int8-stored"
++        state.events.append("checks early" if early else "checks in the load")
++        if early:
++            assert state.go_on.wait(30)
++            state.events.append("checks done")
++
++    monkeypatch.setattr(w8, "_multiply_refusal", refusal)
++    monkeypatch.setattr(gi8, "_raced_tile_ready", lambda index: state.tile_ready)
++    monkeypatch.setattr(native, "_PREBUILD", {})
++    monkeypatch.setattr(native, "disabled", lambda: False)
++    monkeypatch.setitem(native._STATE, "devices", {})
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_PROBE_PREWARM", raising = False)
++    return state
++
++
++def test_a_load_after_a_restart_reads_its_stored_checks_beside_the_download(tmp_path, monkeypatch):
++    from core.inference import diffusion_native_w8a8_cuda as native
++
++    hub = _hub_load(tmp_path, monkeypatch)
++    checks = _stand_in_for_the_stored_checks(monkeypatch)
++    checks.go_on.clear()
++    fetch, install = d.DiffusionBackend._prefetch_files, w8.install
++
++    def prefetch(self, *a, **k):
++        deadline = time.monotonic() + 30
++        while "checks early" not in checks.events and time.monotonic() < deadline:
++            time.sleep(0.01)
++        checks.events.append("download")
++        threading.Timer(0.3, checks.go_on.set).start()  # the load is quicker than its checks
++        return fetch(self, *a, **k)
++
++    def note_install(*a, **k):
++        checks.events.append("install")
++        return install(*a, **k)
++
++    monkeypatch.setattr(d.DiffusionBackend, "_prefetch_files", prefetch)
++    monkeypatch.setattr(w8, "install", note_install)
++    backend = hub.backend
++    try:
++        backend._run_load(**hub.load)
++        assert backend.load_progress()["phase"] != "error", backend.load_progress()
++        assert checks.events == [
++            "checks early",
++            "download",
++            "checks done",
++            "install",
++            "checks in the load",  # reads what the thread left in this process
++        ]
++        assert w8.SPEED_OPTIM in backend.status()["speed_optims"] and native._PREBUILD == {}
++        before = w8.call_count()
++        backend.generate(prompt = "a cat", width = 256, height = 256, steps = 2, seed = 0)
++        assert w8.call_count() > before
++    finally:
++        checks.go_on.set()
++        gc.uninstall_all()
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        dict(speed_mode = "off"),
++        dict(transformer_quant = "off"),
++        dict(transformer_quant = "int8"),
++        dict(loras = [("style", 1.0)]),
++        dict(gguf_filename = "z-image-Q8_0.gguf"),
++        "another model is loaded",
++        "a picture renders",
++        "an unload waits",
++        "stopped",
++    ],
++)
++def test_no_early_checks_where_the_load_does_not_need_them_or_the_card_is_busy(
++    tmp_path, monkeypatch, change
++):
++    from core.inference.diffusion_families import detect_family
++
++    _stand_in_for_the_card(monkeypatch, tmp_path)
++    checks = _stand_in_for_the_stored_checks(monkeypatch)
++    backend, cancel = d.DiffusionBackend(), threading.Event()
++    backend._load_token = 7
++    kwargs = dict(
++        repo_id = "unsloth/Z-Image-GGUF",
++        gguf_filename = "z-image-Q4_0.gguf",
++        base_repo = "Tongyi-MAI/Z-Image",
++    )
++    fam = detect_family(kwargs["repo_id"])
++    start = lambda: backend._start_stored_gguf_checks(fam, kwargs, 7, cancel)  # noqa: E731
++    stopped = start()
++    gi8.end_stored_checks(stopped)
++    assert checks.events == ["checks early", "checks done"]
++    checks.events.clear()
++    if isinstance(change, dict):
++        kwargs.update(change)
++    elif change == "another model is loaded":
++        backend._state = object()
++    elif change == "a picture renders":
++        backend._active_generate_cancel = threading.Event()
++    elif change == "an unload waits":
++        backend._unload_waiters = 1
++    else:
++        cancel.set()
++    assert start() is None and checks.events == []
++
++
++@pytest.mark.parametrize("way", ["stopped", "unloaded", "first start", "a race is due", "a fault"])
++def test_checks_that_cannot_run_early_are_left_to_the_load(tmp_path, monkeypatch, way):
++    from core.inference import diffusion_native_w8a8_cuda as native
++    from core.inference.diffusion_triton_build import stop_point
++
++    _stand_in_for_the_card(monkeypatch, tmp_path)
++    checks = _stand_in_for_the_stored_checks(monkeypatch)
++    token, begun = [7], threading.Event()
++    stopped = lambda: token[0] != 7  # noqa: E731
++    if way == "first start":
++        monkeypatch.setattr(gi8, "_CHECKED", set())
++        monkeypatch.setattr(gi8, "_store", lambda: types.SimpleNamespace(get = lambda *a: None))
++    elif way == "a race is due":
++        checks.tile_ready = False
++    elif way in ("a fault", "unloaded"):
++
++        def refusal(index):
++            begun.set()
++            if way == "a fault":
++                raise RuntimeError("no kernel")
++            native._STATE["devices"][index] = None  # half way
++            assert checks.go_on.wait(30)
++            stop_point()
++            raise AssertionError("went on after an unload")
++
++        checks.go_on.clear()
++        monkeypatch.setattr(w8, "_multiply_refusal", refusal)
++    else:
++        token[0] = 8
++    assert gi8.start_stored_checks(None, stopped)
++    if way == "unloaded":
++        assert begun.wait(30)
++        token[0] = 8
++        # the next load's thread waits for this one, then does the work
++        done = []
++        monkeypatch.setattr(w8, "_multiply_refusal", done.append)
++        native._STATE["devices"].clear()
++        assert gi8.start_stored_checks(None, lambda: False)
++        assert not done
++        checks.go_on.set()
++        gi8.end_stored_checks()
++        assert done == [0]
++    gi8.end_stored_checks(stopped)
++    assert checks.events == [] and native._STATE["devices"] == {}
++
++
+ @pytest.mark.parametrize(
+     "repo, base, stem, stored",
+     [
