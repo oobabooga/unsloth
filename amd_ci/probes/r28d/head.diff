@@ -1,0 +1,525 @@
+diff --git a/studio/backend/core/inference/diffusion_engine_router.py b/studio/backend/core/inference/diffusion_engine_router.py
+index b7c52633f2b..102e0ffe8be 100644
+--- a/studio/backend/core/inference/diffusion_engine_router.py
++++ b/studio/backend/core/inference/diffusion_engine_router.py
+@@ -408,7 +408,7 @@ def _windows_arm64_vulkan_gpu() -> bool:
+ 
+ 
+ def image_install_accelerator(backend: str) -> str:
+-    """Image only: torch places video loads, so video uses _install_accelerator_for."""
++    """Pictures; MiniMax-H3 GGUF video follows only the Vulkan answer (h3_video_install_accelerator)."""
+     off_torch = off_torch_sd_cpp_device(backend)
+     if off_torch is not None:
+         return off_torch.accelerator
+@@ -422,6 +422,13 @@ def image_install_accelerator(backend: str) -> str:
+     return _install_accelerator_for(backend)
+ 
+ 
++def h3_video_install_accelerator(backend: str) -> str:
++    """torch's own device, except beside CPU-only torch: there the card pictures render on through Vulkan."""
++    if backend == "cpu" and image_install_accelerator(backend) == "vulkan":
++        return "vulkan"
++    return _install_accelerator_for(backend)
++
++
+ def image_build_accelerator(
+     backend: str,
+     card: Optional[str] = None,
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index d25396d671c..f93f9592b38 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -697,6 +697,10 @@ def _resident_video_cpu_release_gb() -> float:
+     """CPU host GB the resident video model hands back when a load replaces it (0 when none is resident on the CPU)."""
+     try:
+         state = getattr(_backend, "_state", None) if _backend is not None else None
++        if getattr(state, "device", None) == "vulkan":
++            # A MiniMax-H3 GGUF on the card beside CPU-only torch: its server holds the weights in RAM.
++            from .gpu_residency import outgoing_server_host_bytes
++            return outgoing_server_host_bytes() / 1e9
+         if state is None or getattr(state, "device", None) != "cpu":
+             return 0.0
+         from .video_cpu_host import (
+@@ -1799,6 +1803,84 @@ def _h3_preload_host_shortfall(target: Any, **placement: Any) -> Optional[str]:
+         return None
+ 
+ 
++# Shared-memory GPUs with a measured MiniMax-H3 clip (Radeon 8060S: 61 s a step, its processor 226 s). The others stay
++# on the processor: the graphics unit of a desktop Ryzen has 2 cores and may well be the slower one.
++_H3_VULKAN_SHARED_MEASURED = re.compile(r"gfx1151|80[456]0s|8065s", re.IGNORECASE)
++# The engine's own listing named another shared-memory GPU: asked once per start.
++_h3_vulkan_card_declined = False
++# File name -> bytes a load could not find free. Without it every later load would swap the engine build twice.
++_h3_vulkan_ram_short: dict[str, int] = {}
++
++
++def _h3_vulkan_render_device(binary: Optional[str]) -> Optional[str]:
++    """The graphics card listed behind an integrated Vulkan0: unpinned sd.cpp renders there. None: Vulkan0."""
++    from .sd_cpp_backend import sd_cpp_vulkan_device_is_uma
++
++    index = 0
++    while (uma := sd_cpp_vulkan_device_is_uma(binary, f"Vulkan{index}", probe = False)) is not None:
++        if not uma:
++            return f"Vulkan{index}" if index else None
++        index += 1
++    return None
++
++
++def _h3_vulkan_card_unproven(binary: Optional[str]) -> bool:
++    from .sd_cpp_backend import sd_cpp_listed_device, sd_cpp_vulkan_device_is_uma
++
++    device = _h3_vulkan_render_device(binary)
++    if sd_cpp_vulkan_device_is_uma(binary, device, probe = False) is not True:
++        return False
++    return not _H3_VULKAN_SHARED_MEASURED.search(
++        sd_cpp_listed_device(binary, device, probe = False)[1] or ""
++    )
++
++
++def h3_gguf_takes_vulkan_card(
++    repo_id: str,
++    gguf_filename: Optional[str],
++    *,
++    new_load: bool = False,
++) -> bool:
++    """Whether a MiniMax-H3 GGUF renders on the Vulkan card beside CPU-only torch, as pictures do. The offloading build
++    holds every weight in RAM or swap while the processor reads them from disk, so a PC too small for that keeps the
++    processor. Judged on the whole RAM, so the route's card claim covers every load that takes the card. ``new_load``
++    (the route): a load that found too little free RAM is tried again once that much is free."""
++    from .diffusion_engine_router import h3_video_install_accelerator
++    from .sd_cpp_backend import preferred_accelerator
++
++    if _h3_vulkan_card_declined or resolve_diffusion_device_target().backend != "cpu":
++        return False
++    if preferred_accelerator(h3_video_install_accelerator("cpu"), None) != "vulkan":
++        return False
++    try:
++        import psutil
++        from utils import host_memory
++
++        from . import video_minimax_h3 as h3
++        from .gpu_residency import _cached_pick
++
++        short = _h3_vulkan_ram_short.get(gguf_filename or "")
++        if short:
++            ram, swap = h3.h3_native_host_budgets() if new_load else (0, 0)
++            if ram is not None and ram + swap < short:
++                return False
++            _h3_vulkan_ram_short.pop(gguf_filename or "", None)
++        paths = [
++            _cached_pick(repo, name)
++            for repo, name in VideoBackend._h3_native_requests(
++                repo_id, gguf_filename or "", h3.h3_text_encoder_filename(gguf_filename or "")
++            )
++        ]
++        ram_mib = host_memory.host_ram_capacity_mib()
++        if ram_mib is None or not all(paths):
++            return True  # the load weighs the files once they are here
++        need = sum(os.path.getsize(path) for path in paths) + h3.H3_NATIVE_HOST_OVERHEAD_BYTES
++        return need <= (ram_mib << 20) + int(psutil.swap_memory().total)
++    except Exception as exc:  # noqa: BLE001 -- an unreadable PC is judged by the load
++        logger.debug("video.h3_vulkan_card: host RAM not read: %s", exc)
++        return True
++
++
+ def h3_gguf_host_shortfall(*args: Any, **kwargs: Any) -> Optional[str]:
+     fit = h3_gguf_host_fit(*args, **kwargs)
+     return fit.refusal if fit else None
+@@ -10808,6 +10890,8 @@ class VideoBackend:
+         speed_mode: Optional[str] = None,
+         # Named, not swallowed by **_, or an offline load would fetch the bundle and sd-cli.
+         local_files_only: bool = False,
++        # False on the second pass of a load that the Vulkan card beside CPU-only torch cannot take.
++        allow_vulkan_card: bool = True,
+         **_: Any,
+     ) -> None:
+         """Downloads and commits the four-file sd.cpp H3 runtime; with local_files_only, cache only, no fetch."""
+@@ -10882,7 +10966,31 @@ class VideoBackend:
+         allow_install = _install_allowed() and not local_files_only
+         # Read back per card, as it is recorded, so one card's failure does not divert another.
+         selected_card = selected_card_identity(gpu_ordinal)
++
++        def on_processor(why: str) -> None:
++            logger.warning("video.h3_vulkan_card: rendering on the processor: %s", why)
++            self._run_load_h3_native(
++                repo_id = repo_id,
++                token = token,
++                cancel_event = cancel_event,
++                fam = fam,
++                display_repo_id = display_repo_id,
++                gguf_filename = gguf_filename,
++                hf_token = hf_token,
++                memory_mode = memory_mode,
++                family_override = family_override,
++                gpu_ordinal = gpu_ordinal,
++                transformer_cache = transformer_cache,
++                speed_mode = speed_mode,
++                local_files_only = local_files_only,
++                allow_vulkan_card = False,
++            )
++
++        # CPU-only torch beside a card Vulkan drives: sd.cpp places this model, so it renders where pictures do.
++        vulkan_card = allow_vulkan_card and h3_gguf_takes_vulkan_card(repo_id, filename)
+         torch_accelerator = _install_accelerator_for(target.backend)
++        if vulkan_card:
++            torch_accelerator = "vulkan"
+         requested_accelerator = h3_install_accelerator(torch_accelerator, selected_card)
+         # Rung back to the replaced ROCm build, skipped when the Windows ROCm skip policy or a recorded
+         # ROCm failure on this card says so.
+@@ -10911,14 +11019,14 @@ class VideoBackend:
+             accelerator,
+             selected_card,
+         )
+-        native_device = target.device
++        native_device = "vulkan" if vulkan_card else target.device
+         # sd.cpp runs a paravirtual Mac GPU on the CPU backend: CPU policy, and no VIDEO claim held.
+         if sd_cpp_args_mod.forces_cpu_backend(native_device):
+             native_device = "cpu"
+         # Accelerator basis (None if never asked); re-checked under the claim against a swap.
+         listed_accelerator: Optional[bool] = None
+         decided_accelerator: Any = _UNREAD_ACCELERATOR
+-        if target.backend not in ("cpu", "mps"):
++        if vulkan_card or target.backend not in ("cpu", "mps"):
+             # Probe under the claim: it spawns sd-cli, and an install could overwrite the running binary.
+             from .sd_cpp_backend import _tree_reader as _claim_tree
+ 
+@@ -10928,6 +11036,10 @@ class VideoBackend:
+                 decided_accelerator = _installed_accelerator_of(binary)
+                 # An ensure can keep another class's build; its answer is not evidence about this one.
+                 accelerator_probe_ran = bool(binary) and decided_accelerator == accelerator
++            if vulkan_card and accelerator_verdict and _h3_vulkan_card_unproven(binary):
++                global _h3_vulkan_card_declined
++                _h3_vulkan_card_declined = True
++                return on_processor("this graphics unit shares the RAM and has no measured clip")
+             listed_accelerator = accelerator_verdict_keeps_gpu(accelerator_verdict)
+             if not accelerator_verdict:
+                 fallback = (
+@@ -10986,7 +11098,7 @@ class VideoBackend:
+                             fallback_verdict
+                         )
+                         accelerator = fallback
+-        if target.backend not in ("cpu", "mps") and not listed_accelerator:
++        if (vulkan_card or target.backend not in ("cpu", "mps")) and not listed_accelerator:
+             # No upstream Linux CUDA archive: fall back to CPU. Test what the binary offers, not truthiness,
+             # since later loads find the CPU binary already installed.
+             binary = usable_or_recorded_failure(
+@@ -11137,6 +11249,8 @@ class VideoBackend:
+                 native_device_name = sd_cpp_device_named(
+                     binary, selected_name, position = selected_position
+                 )
++            if native_device == "vulkan" and native_device_name is None:
++                native_device_name = _h3_vulkan_render_device(binary)
+             # Same number the fork's dispatch reads, off the re-check's listing (no extra subprocess).
+             from .sd_cpp_backend import sd_cpp_cuda_compute_capability
+ 
+@@ -11178,7 +11292,8 @@ class VideoBackend:
+         requested_mode = normalize_memory_mode(memory_mode) or "auto"
+         policy = {
+             "auto": "none" if native_device == "cpu" else "group",
+-            "fast": "none",
++            # Nothing measured the Vulkan card beside CPU-only torch, so its weights stay in RAM.
++            "fast": "group" if native_device == "vulkan" else "none",
+             "balanced": "group",
+             "low_vram": "model",
+         }[requested_mode]
+@@ -11269,6 +11384,7 @@ class VideoBackend:
+         native_fit_inputs: Any = None
+         if native_device != "cpu":
+             from .video_minimax_h3 import (
++                H3_NATIVE_HOST_OVERHEAD_BYTES,
+                 H3_NATIVE_RENDER_RUNNING_HINT,
+                 H3NativeFitInputs,
+                 h3_native_compute_bytes,
+@@ -11336,6 +11452,12 @@ class VideoBackend:
+             outgoing_in_process = (
+                 outgoing is not None and getattr(outgoing, "engine", None) != "sd_cpp"
+             )
++            if fit.refusal and native_device == "vulkan" and not outgoing_in_process:
++                # The processor reads the weights from disk, so this load worked before and still does.
++                _h3_vulkan_ram_short[filename] = (
++                    sum(_size(p) for p in resolved[:4]) + H3_NATIVE_HOST_OVERHEAD_BYTES
++                )
++                return on_processor(fit.refusal)
+             if fit.refusal and outgoing_in_process:
+                 logger.warning(
+                     "video.h3_native_memory_fit: deferred to the first render, after the outgoing in-process "
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 4475d30893f..2674c655a2a 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -452,6 +452,7 @@ async def load_video_model_gated(
+         assert_video_precision_available,
+         get_video_backend,
+         h3_gguf_host_shortfall,
++        h3_gguf_takes_vulkan_card,
+         refuse_without_guardrail_access,
+         resolve_video_model_kind,
+     )
+@@ -647,6 +648,15 @@ async def load_video_model_gated(
+             and device == "mps"
+             and await asyncio.to_thread(forces_cpu_backend, device)
+         )
++        # CPU-only torch beside a card Vulkan drives: sd.cpp renders the GGUF there, so the load claims the card.
++        if device == "cpu" and is_h3_native(fam, kind):
++            if await asyncio.to_thread(
++                h3_gguf_takes_vulkan_card,
++                request.model_path,
++                request.gguf_filename,
++                new_load = True,
++            ):
++                device = "vulkan"
+         if forced_cpu:
+             status_dict = await asyncio.to_thread(begin)
+         elif device != "cpu":
+diff --git a/studio/backend/tests/test_h3_video_vulkan_cpu_torch.py b/studio/backend/tests/test_h3_video_vulkan_cpu_torch.py
+new file mode 100644
+index 00000000000..1d65f916c8e
+--- /dev/null
++++ b/studio/backend/tests/test_h3_video_vulkan_cpu_torch.py
+@@ -0,0 +1,207 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""CPU-only torch beside a Radeon: a MiniMax-H3 GGUF video renders on the card pictures already use (Vulkan)."""
++
++from __future__ import annotations
++
++import threading
++import types
++from pathlib import Path
++
++import pytest
++
++from core.inference import diffusion_engine_router as router
++from core.inference import sd_cpp_backend, sd_cpp_engine, video_minimax_h3
++from core.inference import video as video_mod
++
++REPO = "unsloth/MiniMax-H3-GGUF"
++FILE = "minimax_h3_fl2va_pruned-Q4_K.gguf"
++_HELP = (
++    "stable-diffusion.cpp version 1\n  --max-vram\n  --stream-layers\n  --offload-to-cpu\n"
++    "  --ref-video   MiniMax-H3 Ref2VA reference video frame directory\n"
++)
++_CPU = "CPU\tAMD Ryzen 5 3600 6-Core Processor\n"
++
++
++def _listing(name: str, uma: int) -> str:
++    return f"ggml_vulkan: 0 = {name} (radv) | uma: {uma} | fp16: 1 | bf16: 0 |\nVulkan0\t{name}\n{_CPU}"
++
++
++RX5700 = _listing("AMD Radeon RX 5700 XT (RADV NAVI10)", 0)
++HALO = _listing("AMD Radeon Graphics (RADV GFX1151)", 1)
++DESKTOP_RYZEN = _listing("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", 1)
++# The processor's own graphics listed first: sd.cpp still renders on the card.
++BOTH = (
++    "ggml_vulkan: 0 = AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO) (radv) | uma: 1 | fp16: 1 | bf16: 0 |\n"
++    "ggml_vulkan: 1 = AMD Radeon RX 5700 XT (RADV NAVI10) (radv) | uma: 0 | fp16: 1 | bf16: 0 |\n"
++    "Vulkan0\tAMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)\n"
++    f"Vulkan1\tAMD Radeon RX 5700 XT (RADV NAVI10)\n{_CPU}"
++)
++
++
++class _Engine:
++    def __init__(self, binary) -> None:
++        self.binary = binary
++
++    def version(self):
++        return "stub-version"
++
++
++@pytest.fixture
++def pc(monkeypatch, tmp_path):
++    """The real loader on a made-up PC; ``installed`` lists the engine builds it asked for, in order."""
++    monkeypatch.setattr(video_mod, "_h3_vulkan_card_declined", False, raising = False)
++    monkeypatch.setattr(video_mod, "_h3_vulkan_ram_short", {}, raising = False)
++    monkeypatch.setattr(video_minimax_h3, "h3_native_host_budgets", lambda: (64 << 30, 0))
++    monkeypatch.setattr(video_minimax_h3, "amdgpu_gtt_reading", lambda *_a: (30 << 30, True))
++    target = types.SimpleNamespace(backend = "cpu", device = "cpu", dtype = None)
++    monkeypatch.setattr(video_mod, "resolve_diffusion_device_target", lambda *_a, **_k: target)
++    monkeypatch.setattr(sd_cpp_engine, "SdCppEngine", _Engine)
++    monkeypatch.setattr(sd_cpp_backend, "_install_allowed", lambda: True)
++    monkeypatch.setattr(sd_cpp_backend, "is_managed_binary", lambda _b: True)
++    monkeypatch.setattr(sd_cpp_backend, "preferred_accelerator", lambda wanted, _card = None: wanted)
++
++    installed: list[str] = []
++
++    def _ensure(*, accelerator = "cpu", **_k):
++        installed.append(accelerator)
++        binary = tmp_path / f"sd-{'vulkan' if accelerator == 'vulkan' else 'cpu'}" / "sd-cli"
++        binary.parent.mkdir(exist_ok = True)
++        binary.write_bytes(b"x")
++        return str(binary)
++
++    monkeypatch.setattr(sd_cpp_backend, "ensure_sd_cpp_binary", _ensure)
++    monkeypatch.setattr(
++        sd_cpp_backend,
++        "_installed_accelerator_of",
++        lambda binary: "vulkan" if "sd-vulkan" in str(binary) else "cpu",
++    )
++
++    class _Api:
++        def __init__(self, **_k):
++            pass
++
++        def model_info(self, *_a, **_k):
++            return types.SimpleNamespace(siblings = [])
++
++    monkeypatch.setattr("huggingface_hub.HfApi", _Api)
++
++    def _download(_repo, wanted, *_a, **_k):
++        path = tmp_path / Path(wanted).name
++        path.write_bytes(b"x")
++        return str(path)
++
++    monkeypatch.setattr("utils.hf_xet_fallback.hf_hub_download_with_xet_fallback", _download)
++
++    def load(
++        listing: str,
++        *,
++        pictures: str = "vulkan",
++        **kwargs,
++    ):
++        monkeypatch.setattr(router, "image_install_accelerator", lambda _backend: pictures)
++        monkeypatch.setattr(
++            sd_cpp_backend,
++            "_sd_cpp_probe_output",
++            lambda binary, *args: (
++                (listing if "sd-vulkan" in str(binary) else _CPU)
++                if args == ("--list-devices",)
++                else _HELP
++            ),
++        )
++        backend = video_mod.VideoBackend()
++        backend._run_load_h3_native(
++            fam = video_mod._detect_load_family(REPO, None, "minimax-h3"),
++            token = None,
++            cancel_event = threading.Event(),
++            repo_id = REPO,
++            gguf_filename = FILE,
++            **kwargs,
++        )
++        return backend
++
++    return types.SimpleNamespace(load = load, installed = installed, monkeypatch = monkeypatch)
++
++
++@pytest.mark.parametrize("listing", [RX5700, HALO], ids = ["rx5700xt", "radeon8060s"])
++@pytest.mark.parametrize("mode", ["auto", "fast", "low_vram"])
++def test_the_clip_renders_on_the_card_and_its_weights_stay_in_ram(pc, listing, mode):
++    backend = pc.load(listing, memory_mode = mode)
++    status = backend.status()
++    assert status["device"] == "vulkan"
++    flags = backend._state.pipe.offload_flags
++    assert "--offload-to-cpu" in flags and "--max-vram" in flags and "--stream-layers" in flags
++    assert pc.installed == ["vulkan"]
++
++
++def test_a_card_beside_the_processors_own_graphics_takes_the_clip(pc):
++    backend = pc.load(BOTH)
++    pipe = backend._state.pipe
++    assert backend.status()["device"] == "vulkan"
++    assert "diffusion=Vulkan1,te=Vulkan1,vae=Vulkan1" in pipe.offload_flags
++    assert pipe.fit_inputs.uma is False
++    assert pc.installed == ["vulkan"]
++
++
++def test_without_a_vulkan_card_the_load_stays_as_it_was(pc):
++    backend = pc.load(RX5700, pictures = "auto")
++    assert backend.status()["device"] == "cpu"
++    assert "--offload-to-cpu" not in backend._state.pipe.offload_flags
++    assert pc.installed == ["auto"]
++
++
++def test_a_pc_without_the_ram_keeps_the_processor(pc):
++    pc.monkeypatch.setattr(video_minimax_h3, "h3_native_host_budgets", lambda: (2 << 30, 0))
++    backend = pc.load(RX5700)
++    assert backend.status()["device"] == "cpu"
++    assert "--offload-to-cpu" not in backend._state.pipe.offload_flags
++    assert pc.installed == ["vulkan", "auto"]
++    # The next load does not swap the engine build again, until the route finds the RAM free.
++    assert pc.load(RX5700).status()["device"] == "cpu"
++    assert pc.installed == ["vulkan", "auto", "auto"]
++    assert video_mod.h3_gguf_takes_vulkan_card(REPO, FILE, new_load = True) is False
++    pc.monkeypatch.setattr(video_minimax_h3, "h3_native_host_budgets", lambda: (64 << 30, 0))
++    assert video_mod.h3_gguf_takes_vulkan_card(REPO, FILE) is False
++    assert video_mod.h3_gguf_takes_vulkan_card(REPO, FILE, new_load = True) is True
++    assert pc.load(RX5700).status()["device"] == "vulkan"
++
++
++def test_the_next_model_may_count_the_ram_the_clips_server_holds(pc):
++    from core.inference import gpu_residency
++
++    backend = pc.load(RX5700)
++    pc.monkeypatch.setattr(video_mod, "_backend", backend)
++    pc.monkeypatch.setattr(gpu_residency, "outgoing_server_host_bytes", lambda: 33_000_000_000)
++    assert video_mod._resident_video_cpu_release_gb() == 33.0
++
++
++def test_an_unmeasured_shared_memory_gpu_keeps_the_processor_and_is_asked_once(pc):
++    assert pc.load(DESKTOP_RYZEN).status()["device"] == "cpu"
++    assert pc.installed == ["vulkan", "auto"]
++    assert pc.load(DESKTOP_RYZEN).status()["device"] == "cpu"
++    assert pc.installed == ["vulkan", "auto", "auto"]
++
++
++def test_a_vulkan_build_that_finds_no_card_falls_back_to_the_processor(pc):
++    backend = pc.load(_CPU)
++    assert backend.status()["device"] == "cpu"
++    assert pc.installed == ["vulkan", "cpu"]
++
++
++@pytest.mark.parametrize("ram_gb,takes", [(32, False), (48, True)])
++def test_the_route_asks_the_whole_ram_before_it_claims_the_card(pc, tmp_path, ram_gb, takes):
++    import psutil
++
++    from core.inference import gpu_residency
++    from utils import host_memory
++
++    sizes = iter([10.64, 16.97, 4.85, 0.56])
++    held = tmp_path / "file"
++    held.write_bytes(b"x")
++    pc.monkeypatch.setattr(router, "image_install_accelerator", lambda _backend: "vulkan")
++    pc.monkeypatch.setattr(gpu_residency, "_cached_pick", lambda *_a: str(held))
++    pc.monkeypatch.setattr(video_mod.os.path, "getsize", lambda _p: int(next(sizes) * 2**30))
++    pc.monkeypatch.setattr(host_memory, "host_ram_capacity_mib", lambda: ram_gb << 10)
++    pc.monkeypatch.setattr(psutil, "swap_memory", lambda: types.SimpleNamespace(total = 2 << 30))
++    assert video_mod.h3_gguf_takes_vulkan_card(REPO, FILE) is takes
+diff --git a/studio/backend/tests/test_video_routes.py b/studio/backend/tests/test_video_routes.py
+index b22fcae4062..7358bc9b220 100644
+--- a/studio/backend/tests/test_video_routes.py
++++ b/studio/backend/tests/test_video_routes.py
+@@ -2183,6 +2183,34 @@ def test_load_forwards_loras_for_the_loaded_family(client, monkeypatch, tmp_path
+     assert [(s.id, s.weight) for s in backend.last_load_kwargs["loras"]] == [("my_ltx", 1.0)]
+ 
+ 
++@pytest.mark.parametrize("on_card", [True, False])
++def test_an_h3_gguf_beside_cpu_torch_claims_the_card_it_renders_on(client, monkeypatch, on_card):
++    _real_family_validation(monkeypatch, "minimax-h3")
++    monkeypatch.setattr(
++        video_module, "h3_gguf_takes_vulkan_card", lambda *_a, **_k: on_card, raising = False
++    )
++    acquired: list = []
++
++    def _fake_acquire(
++        role,
++        register = None,
++        admit = None,
++    ):
++        acquired.append(role)
++        return register()
++
++    monkeypatch.setattr(gpu_arbiter, "acquire_for", _fake_acquire)
++    resp = client.post(
++        "/api/inference/video/load",
++        json = {
++            "model_path": "unsloth/MiniMax-H3-GGUF",
++            "gguf_filename": "minimax_h3_fl2va_pruned-Q4_K.gguf",
++        },
++    )
++    assert resp.status_code == 200, resp.text
++    assert acquired == ([gpu_arbiter.VIDEO] if on_card else [])
++
++
+ def test_load_without_loras_passes_no_loras(client, monkeypatch):
+     backend = _real_family_validation(monkeypatch, "ltx-2")
+     resp = client.post("/api/inference/video/load", json = {"model_path": "Lightricks/LTX-2"})
