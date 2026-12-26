@@ -1,0 +1,390 @@
+diff --git a/scripts/unsloth/test-channels-last.cpp b/scripts/unsloth/test-channels-last.cpp
+new file mode 100644
+index 00000000..4265bdf2
+--- /dev/null
++++ b/scripts/unsloth/test-channels-last.cpp
+@@ -0,0 +1,90 @@
++// The channel norm of the video decoders moves the channels to the front and back (ggml_ext_channels_last).
++// Every device: the same bytes as the 4D permute. Vulkan must take the copy that ggml does in tiles, every other backend
++// the 4D permute itself.
++// Exit code 0: every device passed. "--time" adds milliseconds of both ways on Vulkan.
++#include "core/ggml_extend.h"
++#include "core/ggml_extend_backend.h"
++#include "core/ggml_runner.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++struct Shape {
++    int64_t c, w, h, t;
++};
++
++static std::vector<float> run(ggml_backend_t backend, const Shape& s, bool permute, const std::vector<float>& x, bool* tiled, double* ms) {
++    auto ctx = ggml_init({64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
++    auto in  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s.c, s.w, s.h, s.t);
++    auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    ggml_backend_tensor_set(in, x.data(), 0, ggml_nbytes(in));
++    GGMLRunnerContext runner;
++    runner.backend  = backend;
++    runner.ggml_ctx = ctx;
++    auto out        = permute ? ggml_cont(ctx, ggml_ext_torch_permute(&runner, in, 1, 2, 3, 0)) : ggml_ext_channels_last(&runner, in);
++    auto graph      = ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph, out);
++    *tiled = false;
++    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++        auto node = ggml_graph_node(graph, i);
++        *tiled |= node->op == GGML_OP_CONT && node->src[0]->nb[1] == sizeof(float);
++    }
++    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    std::vector<float> values;
++    if (ggml_gallocr_alloc_graph(alloc, graph)) {
++        bool ok = true;
++        *ms     = 1e30;
++        for (int i = 0; ok && i < 3; ++i) {
++            const auto start = std::chrono::steady_clock::now();
++            ok               = ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
++            *ms              = std::min(*ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
++        }
++        if (ok) {
++            values.resize(ggml_nelements(out));
++            ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
++        }
++    }
++    ggml_gallocr_free(alloc);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return values;
++}
++
++int main(int argc, char** argv) {
++    const bool timing = argc > 1 && !std::strcmp(argv[1], "--time");
++    ggml_backend_load_all();
++    bool ok = true;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        auto dev          = ggml_backend_dev_get(i);
++        auto backend      = ggml_backend_dev_init(dev, nullptr);
++        const bool vulkan = backend && sd_backend_is(backend, "Vulkan");
++        if (!backend || (!vulkan && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL)) {
++            continue;
++        }
++        std::printf("device %s: %s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++        std::vector<Shape> shapes = {{48, 34, 18, 5}, {33, 31, 7, 3}, {1, 16, 9, 2}, {64, 1, 1, 1}, {128, 65, 33, 1}};
++        if (timing && vulkan) {
++            shapes.push_back({512, 120, 64, 25});
++        }
++        for (const auto& s : shapes) {
++            std::vector<float> x(s.c * s.w * s.h * s.t);
++            for (size_t k = 0; k < x.size(); ++k) {
++                x[k] = float(k);
++            }
++            bool tiled = false, ignored = false;
++            double ms_permute = 0, ms = 0;
++            const auto want = run(backend, s, true, x, &ignored, &ms_permute);
++            const auto got  = run(backend, s, false, x, &tiled, &ms);
++            const bool good = !want.empty() && got == want && tiled == vulkan;
++            std::printf("RESULT %lldx%lldx%lldx%lld tiled=%d permute=%.2f ms channels_last=%.2f ms %s\n", (long long)s.c, (long long)s.w, (long long)s.h, (long long)s.t, int(tiled), ms_permute, ms, good ? "PASS" : "FAIL");
++            ok &= good;
++        }
++        ggml_backend_free(backend);
++    }
++    return ok ? 0 : 1;
++}
+diff --git a/scripts/unsloth/test-conv3d-parts.cpp b/scripts/unsloth/test-conv3d-parts.cpp
+new file mode 100644
+index 00000000..cd7ccdf7
+--- /dev/null
++++ b/scripts/unsloth/test-conv3d-parts.cpp
+@@ -0,0 +1,151 @@
++// 3D convolutions cut into parts of a few frames on Vulkan (SD_VULKAN_CONV3D_GFLOP) against the uncut ones.
++// Exit code 0: Vulkan cuts and gives the same values, every other backend never cuts. "--time" adds layers of a real
++// decoder on Vulkan: the longest step, uncut and cut.
++#include "core/ggml_extend.h"
++#include "core/ggml_extend_backend.h"
++#include "core/ggml_runner.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++struct Case {
++    const char* name;
++    int64_t w, h, d, ic, oc;
++    int kw, kd, s, sd, pad;
++};
++
++static const Case cases[] = {
++    {"causal", 34, 26, 7, 48, 40, 3, 3, 1, 1, 0},
++    {"padded", 32, 25, 6, 48, 32, 3, 3, 1, 1, 1},
++    {"one-output-frame", 32, 24, 3, 64, 64, 3, 3, 1, 1, 1},
++    {"stride", 33, 33, 9, 32, 48, 3, 3, 2, 2, 0},
++    {"time-only", 24, 20, 6, 64, 128, 1, 3, 1, 1, 0},
++    {"shortcut", 24, 20, 4, 128, 64, 1, 1, 1, 1, 0},
++};
++// LTX-2.5 at 1280x704, a quarter of the frames.
++static const Case layers[] = {
++    {"ltx-512", 160, 88, 17, 512, 512, 3, 3, 1, 1, 1},
++    {"ltx-128", 320, 176, 32, 128, 128, 3, 3, 1, 1, 1},
++};
++
++static void most_work(const char* value) {
++#ifdef _WIN32
++    _putenv_s("SD_VULKAN_CONV3D_GFLOP", value ? value : "");
++#else
++    value ? setenv("SD_VULKAN_CONV3D_GFLOP", value, 1) : unsetenv("SD_VULKAN_CONV3D_GFLOP");
++#endif
++}
++
++static std::vector<float> run(ggml_backend_t backend, const Case& c, bool direct, int repeats, int* parts, double* ms) {
++    auto ctx = ggml_init({4096 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4096, false), nullptr, true});
++    auto x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.w, c.h, c.d, c.ic);
++    auto w   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.kw, c.kw, c.kd, c.ic * c.oc);
++    auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    std::vector<float> values;
++    if (buf == nullptr) {
++        ggml_free(ctx);
++        return values;
++    }
++    std::mt19937 rng(7);
++    std::normal_distribution<float> normal(0.f, 1.f);
++    std::vector<float> some(1 << 20), data(ggml_nelements(x));
++    for (auto& v : some) v = normal(rng);
++    for (size_t i = 0; i < data.size(); ++i) data[i] = some[(i * 7 + i / 1048573) & (some.size() - 1)];
++    ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
++    std::vector<ggml_fp16_t> half(ggml_nelements(w));
++    for (size_t i = 0; i < half.size(); ++i) half[i] = ggml_fp32_to_fp16(some[(i * 5 + i / 1048571) & (some.size() - 1)]);
++    ggml_backend_tensor_set(w, half.data(), 0, ggml_nbytes(w));
++
++    GGMLRunnerContext runner;
++    runner.backend  = backend;
++    runner.ggml_ctx = ctx;
++    auto out        = ggml_ext_conv_3d(&runner, x, w, nullptr, c.ic, c.s, c.s, c.sd, c.pad, c.pad, 0, 1, 1, 1, false, direct);
++    auto graph      = ggml_new_graph_custom(ctx, 4096, false);
++    ggml_build_forward_expand(graph, out);
++    *parts = 0;
++    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++        const auto op = ggml_graph_node(graph, i)->op;
++        *parts += op == GGML_OP_CONV_3D || op == GGML_OP_IM2COL_3D;
++    }
++    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    if (ggml_gallocr_alloc_graph(alloc, graph)) {
++        bool ok = true;
++        *ms     = 1e30;
++        for (int i = 0; ok && i < repeats; ++i) {
++            const auto start = std::chrono::steady_clock::now();
++            ok               = ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
++            *ms              = std::min(*ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
++        }
++        if (ok) {
++            values.resize(ggml_nelements(out));
++            ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
++        }
++    }
++    ggml_gallocr_free(alloc);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return values;
++}
++
++static double difference(const std::vector<float>& a, const std::vector<float>& b) {
++    double num = 0, den = 0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        num += (double(a[i]) - b[i]) * (double(a[i]) - b[i]);
++        den += double(a[i]) * a[i];
++    }
++    return std::sqrt(num / den);
++}
++
++int main(int argc, char** argv) {
++    const bool timing = argc > 1 && !std::strcmp(argv[1], "--time");
++    ggml_backend_load_all();
++    bool ok = true;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        auto dev          = ggml_backend_dev_get(i);
++        auto backend      = ggml_backend_dev_init(dev, nullptr);
++        const bool vulkan = backend && sd_backend_is(backend, "Vulkan");
++        if (!backend || (!vulkan && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
++            continue;
++        }
++        std::printf("device %s: %s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++        for (const auto& c : cases) {
++            for (bool direct : {false, true}) {
++                int whole_parts = 0, parts = 0;
++                double whole_ms = 0, ms = 0;
++                most_work("0");
++                const auto whole = run(backend, c, direct, 3, &whole_parts, &whole_ms);
++                most_work("0.000001");  // one output frame per part
++                const auto cut    = run(backend, c, direct, 3, &parts, &ms);
++                const auto frames = (c.d - c.kd) / c.sd + 1;
++                const double e    = whole.empty() || whole.size() != cut.size() ? 1 : difference(whole, cut);
++                const bool good   = whole_parts == 1 && parts == (vulkan ? frames : 1) && e < 1e-6;
++                std::printf("RESULT %s %s parts=%d difference=%.2e ms whole=%.2f cut=%.2f %s\n", c.name, direct ? "direct" : "im2col", parts, e, whole_ms, ms, good ? "PASS" : "FAIL");
++                ok &= good;
++            }
++        }
++        for (const auto& c : layers) {
++            for (bool direct : {false, true}) {
++                if (!timing || !vulkan) break;
++                int parts = 0;
++                double whole_ms = 0, ms = 0;
++                most_work("0");
++                const auto whole = run(backend, c, direct, 3, &parts, &whole_ms);
++                most_work(nullptr);
++                const auto cut = run(backend, c, direct, 3, &parts, &ms);
++                const double e = whole.empty() || whole.size() != cut.size() ? 1 : difference(whole, cut);
++                std::printf("RESULT %s %s parts=%d difference=%.2e ms whole=%.1f cut=%.1f longest step=%.1f\n", c.name, direct ? "direct" : "im2col", parts, e, whole_ms, ms, ms / std::max(1, parts));
++            }
++        }
++        most_work(nullptr);
++        ggml_backend_free(backend);
++    }
++    return ok ? 0 : 1;
++}
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index bc2410f5..d1441b06 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -45,6 +45,15 @@ ggml_tensor* ggml_ext_torch_permute(GGMLRunnerContext* runner_ctx,
+     return ggml_permute(ctx, x, ggml_axes[0], ggml_axes[1], ggml_axes[2], ggml_axes[3]);
+ }
+ 
++ggml_tensor* ggml_ext_channels_last(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
++    if (runner_ctx->backend == nullptr || !sd_backend_is(runner_ctx->backend, "Vulkan") || !ggml_is_contiguous(x)) {
++        return ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 1, 2, 3, 0));
++    }
++    auto ctx  = runner_ctx->ggml_ctx;
++    auto flat = ggml_reshape_2d(ctx, x, x->ne[0], x->ne[1] * x->ne[2] * x->ne[3]);
++    return ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, flat)), x->ne[1], x->ne[2], x->ne[3], x->ne[0]);
++}
++
+ ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
+                             ggml_tensor* x,
+                             int dim,
+@@ -570,6 +579,54 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
+     return last;
+ }
+ 
++// A 3D convolution cut into parts of a few output frames, or nullptr when it is short enough. whole: the uncut one, its
++// parts are computed the same way. A driver resets the card when one step holds it for too long, and the clip is lost.
++// SD_VULKAN_CONV3D_GFLOP sets the most work of one part, 0 never cuts.
++static ggml_tensor* conv_3d_in_parts(GGMLRunnerContext* runner_ctx,
++                                     ggml_tensor* whole,
++                                     ggml_tensor* x,
++                                     ggml_tensor* w,
++                                     int64_t IC,
++                                     int s0,
++                                     int s1,
++                                     int s2,
++                                     int p0,
++                                     int p1,
++                                     int p2,
++                                     int d0,
++                                     int d1,
++                                     int d2) {
++    if (runner_ctx->backend == nullptr || !sd_backend_is(runner_ctx->backend, "Vulkan") || p2 != 0 || x->ne[3] != IC) {
++        return nullptr;
++    }
++    auto ctx            = runner_ctx->ggml_ctx;
++    const char* env     = std::getenv("SD_VULKAN_CONV3D_GFLOP");
++    const double gflop  = env != nullptr ? std::atof(env) : 1000;
++    const int64_t OD    = whole->ne[2];
++    const int64_t flops = 2 * whole->ne[0] * whole->ne[1] * ggml_nelements(w);  // of one output frame
++    const int64_t n     = std::max<int64_t>(1, int64_t(gflop * 1e9 / double(flops)));
++    if (gflop <= 0 || OD <= n) {
++        return nullptr;
++    }
++    const bool direct = whole->op == GGML_OP_CONV_3D;
++    const int64_t OC  = w->ne[3] / IC;
++    const int64_t KD  = d2 * (w->ne[2] - 1) + 1;
++    // Every part is written to its place in the output. Joining them with ggml_concat would hold the output twice.
++    auto out  = ggml_repeat_4d(ctx, ggml_view_1d(ctx, x, 1, 0), whole->ne[0], whole->ne[1], OD, OC);
++    auto last = out;
++    for (int64_t f = 0; f < OD; f += n) {
++        const int64_t frames = std::min(n, OD - f);
++        auto input           = ggml_ext_slice(runner_ctx, x, 2, f * s2, (f + frames - 1) * s2 + KD);
++        auto part            = direct ? ggml_conv_3d_direct(ctx, w, input, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, 1, (int)OC)
++                                      : ggml_conv_3d(ctx, w, input, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
++        auto place           = ggml_view_4d(ctx, last, part->ne[0], part->ne[1], frames, OC, out->nb[1], out->nb[2], out->nb[3], f * out->nb[2]);
++        auto written         = ggml_cpy(ctx, part, place);
++        // The whole output again, but after this copy. The offset goes back to its start.
++        last = ggml_view_4d(ctx, written, out->ne[0], out->ne[1], OD, OC, out->nb[1], out->nb[2], out->nb[3], size_t(0) - written->view_offs);
++    }
++    return last;
++}
++
+ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
+                               ggml_tensor* x,
+                               ggml_tensor* w,
+@@ -604,7 +661,9 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
+     } else if (direct && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
+         int64_t OC = w->ne[3] / IC;
+         int64_t N  = x->ne[3] / IC;
+-        x          = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
++        auto whole = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
++        auto parts = conv_3d_in_parts(runner_ctx, whole, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
++        x          = parts != nullptr ? parts : whole;
+     } else if (force_prec_f32) {
+         ggml_tensor* im2col = ggml_im2col_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, w->type);
+ 
+@@ -646,7 +705,8 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
+                 }
+             }
+         }
+-        x = convolution;
++        auto parts = conv_3d_in_parts(runner_ctx, convolution, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
++        x          = parts != nullptr ? parts : convolution;
+     }
+ 
+     if (scale != 1.f) {
+diff --git a/src/core/ggml_extend.h b/src/core/ggml_extend.h
+index 833b2fa8..9fc0da51 100644
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -29,6 +29,10 @@ ggml_tensor* ggml_ext_torch_permute(GGMLRunnerContext* runner_ctx,
+                                     int axis2,
+                                     int axis3);
+ 
++// [C, W, H, T] -> [W, H, T, C]. On Vulkan as a 2D transpose, which is copied in tiles. The 4D permute has its innermost
++// axis in dimension 3, takes ggml's value by value copy, and that is 20 times slower on a Radeon.
++ggml_tensor* ggml_ext_channels_last(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
++
+ ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
+                             ggml_tensor* x,
+                             int dim,
+diff --git a/src/model/vae/ltx_vae.hpp b/src/model/vae/ltx_vae.hpp
+index 343ea120..72e76d3b 100644
+--- a/src/model/vae/ltx_vae.hpp
++++ b/src/model/vae/ltx_vae.hpp
+@@ -202,7 +202,7 @@ namespace LTXVAE {
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+             auto h = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));
+             h      = ggml_rms_norm(ctx->ggml_ctx, h, eps);
+-            h      = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, h, 1, 2, 3, 0));
++            h      = ggml_ext_channels_last(ctx, h);
+             return h;
+         }
+     };
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index 6a051b26..3673b6be 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -154,7 +154,7 @@ namespace WAN {
+             auto h         = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));  // [ID, IH, IW, N*IC]
+             h              = ggml_rms_norm(ctx->ggml_ctx, h, 1e-12f);
+             h              = ggml_mul(ctx->ggml_ctx, h, w);
+-            h              = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, h, 1, 2, 3, 0));
++            h              = ggml_ext_channels_last(ctx, h);
+ 
+             return h;
+         }
