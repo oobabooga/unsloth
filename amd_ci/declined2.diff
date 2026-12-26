@@ -1,0 +1,135 @@
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 5b37d8fade..1e42b1dbe3 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -70558,6 +70558,22 @@ class LlamaCppBackend:
+                 _batch_marker = object()
+                 batch_conversation_start = len(conversation)
+ 
++                def _receipts_due() -> bool:
++                    if (
++                        not self._effective_context_length
++                        or estimate_messages_tokens_dense(self._countable_messages(conversation))
++                        <= 0.7 * _receipts_past
++                    ):
++                        return False
++                    try:
++                        return (
++                            _fit_count_tokens(conversation, safe_tools, _reasoning_kw)
++                            > _receipts_past
++                        )
++                    except Exception:
++                        logger.debug("declined call: prompt count failed", exc_info = True)
++                        return True
++
+                 # Reuse the text card's id for the first same-name call, or a duplicate card opens.
+                 _text_provisional_id = _text_args_id if not has_structured_tc else ""
+                 _started_reads: dict = {}
+@@ -70789,7 +70805,7 @@ class LlamaCppBackend:
+                             _forced_choice_resolved = True
+                             resolved_provisional_tool_call_ids.add(decision.tool_call_id)
+                             denial = decision.tool_denied_event(_decision_reason)
+-                            tool_controller.record_refusal(_decision_reason)
++                            tool_controller.record_refusal(_decision_reason, decision.key)
+                             yield denial
+                             denied_message = {
+                                 "role": "tool",
+@@ -70800,8 +70816,8 @@ class LlamaCppBackend:
+                                 denied_message["tool_call_id"] = decision.tool_call_id
+                                 _tool_card_by_message[id(denied_message)] = decision.tool_call_id
+                             conversation.append(denied_message)
+-                            # Refused args are rendered; compact them or the context overflows.
+-                            if decision.tool_call_id:
++                            # Without room only: a model may send the marker back as its next call.
++                            if decision.tool_call_id and _receipts_due():
+                                 conversation[:] = compact_refused_tool_arguments(
+                                     conversation, decision.tool_call_id
+                                 )
+diff --git a/studio/backend/core/inference/safetensors_agentic.py b/studio/backend/core/inference/safetensors_agentic.py
+index 00d9d5dbbb..96a2c81f36 100644
+--- a/studio/backend/core/inference/safetensors_agentic.py
++++ b/studio/backend/core/inference/safetensors_agentic.py
+@@ -1914,7 +1914,7 @@ def run_safetensors_tool_loop(
+                     if provisional_match:
+                         provisional_resolved = True
+                     denial = decision.tool_denied_event(_decision_reason)
+-                    tool_controller.record_refusal(_decision_reason)
++                    tool_controller.record_refusal(_decision_reason, decision.key)
+                     yield denial
+                     tool_denied = True
+                     denied_message = {
+diff --git a/studio/backend/core/inference/studio_tool_loop.py b/studio/backend/core/inference/studio_tool_loop.py
+index d52f9fa1a9..ba5932502a 100644
+--- a/studio/backend/core/inference/studio_tool_loop.py
++++ b/studio/backend/core/inference/studio_tool_loop.py
+@@ -2225,7 +2225,7 @@ async def _stream_with_studio_tools(
+ 
+             if denied:
+                 denial = decision.tool_denied_event(denied_reason)
+-                controller.record_refusal(denied_reason)
++                controller.record_refusal(denied_reason, decision.key)
+                 yield _sse(denial)
+                 denied_message: dict[str, Any] = {
+                     "role": "tool",
+diff --git a/studio/backend/core/inference/tool_loop_controller.py b/studio/backend/core/inference/tool_loop_controller.py
+index bfcc06dc73..b1bbb5e895 100644
+--- a/studio/backend/core/inference/tool_loop_controller.py
++++ b/studio/backend/core/inference/tool_loop_controller.py
+@@ -10,7 +10,7 @@ import copy
+ import json
+ import re
+ import time
+-from collections import deque
++from collections import Counter, deque
+ from dataclasses import dataclass, field, replace
+ from typing import Any, Collection, Literal, Mapping, Sequence
+ from urllib.parse import urlparse
+@@ -1492,6 +1492,7 @@ class ToolLoopController:
+         self._wrong_name_replies = 0
+         self._wrong_name_batch: int | None = -1
+         self._refused_batch = self._ended_by_refusal = False
++        self._declined: Counter[str] = Counter()
+         self._batch_names_a_tool = False
+         self._force_final_answer = False
+         # Hashed: a result can hold images.
+@@ -1990,9 +1991,16 @@ class ToolLoopController:
+             return f"{body}\n\n{_same_content_note(decision.tool_name, self._same_content)}{suffix}"
+         return text
+ 
+-    def record_refusal(self, reason: str | None) -> None:
++    def record_refusal(
++        self,
++        reason: str | None,
++        key: str = "",
++    ) -> None:
+         from state.tool_approvals import DECISION_UNATTENDED
+ 
++        self._declined[key] += bool(key)
++        if self._declined[key] >= _SAME_FAILURES:
++            self._force_final_answer = True
+         if reason != DECISION_UNATTENDED or self._refused_batch or self._force_final_answer:
+             return
+         self._refused_batch = True
+diff --git a/studio/backend/core/inference/turn_record.py b/studio/backend/core/inference/turn_record.py
+index 6ee5d63345..7ab3e4c4b3 100644
+--- a/studio/backend/core/inference/turn_record.py
++++ b/studio/backend/core/inference/turn_record.py
+@@ -21,6 +21,7 @@ from typing import NamedTuple, Optional
+ from core.inference import instruction_pin
+ from core.inference.checkpoint import _followup_index, _text_of
+ from core.inference.context_window import (
++    _ARG_COMPACTION_TOTAL_FLOOR_CHARS,
+     _reply_floor,
+     _reply_shows_execution,
+     compact_completed_tool_arguments,
+@@ -1043,8 +1044,8 @@ def _standins(exchange: _Exchange) -> tuple[dict, dict]:
+     pair = [host, {**reply, "content": exchange.body}]
+     if _reply_shows_execution(exchange.body):
+         host = compact_completed_tool_arguments(pair)[0][0]
+-    else:
+-        # The turn holds a declined call whole; the loop shows it like this.
++    elif len(call["function"]["arguments"]) >= _ARG_COMPACTION_TOTAL_FLOOR_CHARS:
++        # The turn may hold a declined call whole; without room the loop shows it like this.
+         host = compact_refused_tool_arguments(pair, call["id"])[0]
+     return dict(host), reply
+ 
