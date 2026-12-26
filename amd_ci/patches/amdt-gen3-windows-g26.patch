@@ -1,0 +1,174 @@
+diff --git a/tests/test_generic_decode_graphs.py b/tests/test_generic_decode_graphs.py
+index 4ec9ed06dd..49282cf6f3 100644
+--- a/tests/test_generic_decode_graphs.py
++++ b/tests/test_generic_decode_graphs.py
+@@ -883,9 +883,6 @@ def test_wanted_gating(monkeypatch):
+         assert not GG.wanted(model)
+     monkeypatch.setenv("UNSLOTH_DECODE_CUDA_GRAPHS", "1")
+     assert GG.wanted(model)
+-    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
+-    assert not GG.wanted(model)  # =1 does not force it on ROCm
+-    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+     model.forward = lambda **kw: None  # an instance forward (accelerate hook) is left alone
+     assert not GG.wanted(model)
+     del model.forward
+@@ -893,6 +890,57 @@ def test_wanted_gating(monkeypatch):
+     assert not GG.wanted(model)
+ 
+ 
++def _radeon(monkeypatch, ok = True, platform = "linux"):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.version, "hip", "7.13", raising = False)
++    monkeypatch.setattr(G, "ENABLED", None)
++    monkeypatch.setattr(G, "_DEFAULT_OK", True)
++    monkeypatch.setattr(G, "_rocm_default_ok", lambda: ok)
++    monkeypatch.setattr(GG.sys, "platform", platform)
++    for name in ("UNSLOTH_DECODE_CUDA_GRAPHS", "UNSLOTH_DECODE_GENERIC_GRAPHS"):
++        monkeypatch.delenv(name, raising = False)
++
++
++class _OnCard(torch.nn.Module):
++    device = torch.device("cuda", 0)
++
++    def __init__(self, *layer_types, experts = False):
++        super().__init__()
++        self.config = types.SimpleNamespace(layer_types = list(layer_types) or None)
++        if experts:
++            self.experts = type("ToyExperts", (torch.nn.Module,), {})()
++
++
++def test_radeon_cards_without_a_measurement_stay_eager(monkeypatch):
++    _radeon(monkeypatch, ok = False)
++    with G.rl_generation():
++        assert not GG.wanted(_OnCard())
++        monkeypatch.setenv("UNSLOTH_DECODE_CUDA_GRAPHS", "1")
++        assert GG.wanted(_OnCard())
++        monkeypatch.setenv("UNSLOTH_DECODE_CUDA_GRAPHS", "0")
++        assert not GG.wanted(_OnCard())
++
++
++@pytest.mark.parametrize("platform", ["linux", "win32"])
++def test_radeon_default_by_model(monkeypatch, platform):
++    _radeon(monkeypatch, platform = platform)
++    with G.rl_generation():
++        assert GG.wanted(_OnCard())
++        assert GG.wanted(_OnCard("full_attention", "sliding_attention"))
++        for model in (_OnCard("full_attention", "linear_attention"), _OnCard(experts = True)):
++            assert GG.wanted(model) == (platform == "linux")
++            monkeypatch.setenv("UNSLOTH_DECODE_CUDA_GRAPHS", "1")
++            assert GG.wanted(model)
++            monkeypatch.delenv("UNSLOTH_DECODE_CUDA_GRAPHS")
++
++
++def test_two_radeon_cards_stay_eager(monkeypatch):
++    monkeypatch.setattr(torch.version, "hip", None, raising = False)
++    assert GG._Cuda.multidevice_supported()
++    monkeypatch.setattr(torch.version, "hip", "7.13", raising = False)
++    assert not GG._Cuda.multidevice_supported()
++
++
+ def test_inert_when_compiling(host):
+     def forward(**kwargs):
+         return kwargs["input_ids"] * 2
+diff --git a/tests/test_generic_decode_graphs_multidevice.py b/tests/test_generic_decode_graphs_multidevice.py
+index 450cae5332..dde84b4e36 100644
+--- a/tests/test_generic_decode_graphs_multidevice.py
++++ b/tests/test_generic_decode_graphs_multidevice.py
+@@ -138,7 +138,7 @@ def test_failed_split_capture_resets_the_rng_only_on_cards_it_began_on(
+     "setup, reason",
+     [
+         ("kill", "multi-device (UNSLOTH_DECODE_MULTIDEVICE_GRAPHS=0)"),
+-        ("old_torch", "multi-device capture needs a newer torch"),
++        ("old_torch", "multi-device capture is not supported here"),
+         ("offload", "multi-device with offload or non-align hooks"),
+         ("other_hook", "multi-device with offload or non-align hooks"),
+     ],
+diff --git a/unsloth/models/_generic_decode_graphs.py b/unsloth/models/_generic_decode_graphs.py
+index f6eb201719..9b29e4b278 100644
+--- a/unsloth/models/_generic_decode_graphs.py
++++ b/unsloth/models/_generic_decode_graphs.py
+@@ -4,10 +4,10 @@
+ """CUDA-graph decode for any FastModel model generating over a transformers StaticCache.
+ 
+ Each one-token decode step of `unsloth_base_fast_generate` replays a CUDAGraph of the model's own step,
+-with tensor arguments copied into static buffers. Only where `_decode_graphs.enabled()`, on NVIDIA CUDA,
+-over static attention layers that index the cache on the device. Per graph key: the first step runs
+-eagerly, then is captured; the first replay must match the eager step bitwise; a host sync, host-state
+-change or mismatch refuses the key. The step runs in the eager step's exact state (argument inference-ness
++with tensor arguments copied into static buffers. Only where `_decode_graphs.enabled()`, on NVIDIA CUDA or
++one measured Radeon card, over static attention layers that index the cache on the device. Per graph key: the
++first step runs eagerly, then is captured; the first replay must match the eager step bitwise; a host sync,
++host-state change or mismatch refuses the key. The step runs in the eager step's exact state (argument inference-ness
+ and strides, ambient autocast + cache flag, compiled regions as eager runs them): Dynamo guards on all of
+ these and another compiled variant rounds differently. Plain generate() runs inside generate_scope(), so
+ graphs are on by default there (plan() decides per call: short calls, low free memory and unsupported
+@@ -90,8 +90,7 @@ class _Cuda:
+ 
+     @staticmethod
+     def available():
+-        # NVIDIA CUDA only: HIP replay is not verified against the eager step.
+-        return torch.version.hip is None and torch.cuda.is_available()
++        return torch.cuda.is_available()
+ 
+     @staticmethod
+     def current_device():
+@@ -131,7 +130,7 @@ class _Cuda:
+ 
+     @staticmethod
+     def multidevice_supported():
+-        return True
++        return torch.version.hip is None  # two Radeon cards: not measured
+ 
+     @staticmethod
+     def mempool():
+@@ -566,7 +565,7 @@ def wanted(model):
+         return False
+     if os.environ.get("UNSLOTH_DECODE_GENERIC_GRAPHS", "1") == "0" or not G.enabled():
+         return False
+-    if not _BACKEND.available():  # NVIDIA CUDA only (the backend refuses HIP)
++    if not _BACKEND.available():
+         return False
+     if not _FULL_LAYERS:
+         return False
+@@ -576,12 +575,31 @@ def wanted(model):
+     if (
+         G.ENABLED is None
+         and os.environ.get("UNSLOTH_DECODE_CUDA_GRAPHS", "") != "1"
+-        and G._fma_gguf_experts(model)
++        and (
++            G._fma_gguf_experts(model) or (torch.version.hip is not None and _slower_on_rocm(model))
++        )
+     ):
+         return False
+     return _plain_forward(model)
+ 
+ 
++def _slower_on_rocm(model):
++    """Whether the default stays eager on this Radeon card: replays are not measured there, or are slower. On Windows
++    (Ryzen AI Max) a token of Gemma 4 E2B takes 44% less time, one of Qwen3.5 2B GGUF 18% more, and a replayed sort,
++    which the routing of experts needs, 10 times as long as an eager one."""
++    if not G._rocm_default_ok():
++        return True
++    if sys.platform != "win32":
++        return False
++    config = getattr(model, "config", None)
++    if hasattr(config, "get_text_config"):
++        config = config.get_text_config(decoder = True)
++    kinds = set(getattr(config, "layer_types", None) or ())
++    return not kinds <= {"full_attention", "sliding_attention"} or any(
++        "Experts" in type(m).__name__ or "Moe" in type(m).__name__ for m in model.modules()
++    )
++
++
+ class _Shape:
+     """Stands in for decoder_input_ids where only the shape is read."""
+ 
+@@ -2141,7 +2159,7 @@ def _multidevice_reason(model, devices):
+     if not _multidevice_enabled():
+         return "multi-device (UNSLOTH_DECODE_MULTIDEVICE_GRAPHS=0)"
+     if not _BACKEND.multidevice_supported():
+-        return "multi-device capture needs a newer torch"
++        return "multi-device capture is not supported here"
+     if not _hooks_align_only(model):
+         return "multi-device with offload or non-align hooks"
+     return None
