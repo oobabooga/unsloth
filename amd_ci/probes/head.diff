@@ -1,0 +1,2568 @@
+diff --git a/studio/backend/core/claw/memory_view.py b/studio/backend/core/claw/memory_view.py
+index 1e6f17ad17..8e97731863 100644
+--- a/studio/backend/core/claw/memory_view.py
++++ b/studio/backend/core/claw/memory_view.py
+@@ -32,7 +32,8 @@ def _compacted_at(thread_id: str) -> Optional[list]:
+         metadata = message.get("metadata") or {}
+         if message.get("role") == "assistant" and "delivery" not in (metadata.get("claw") or {}):
+             cut = metadata.get("contextTruncation")
+-            if not isinstance(cut, dict):
++            # None gone means that only earlier thoughts were left out: the prompt still begins as before.
++            if not isinstance(cut, dict) or cut.get("boundary_messages") == 0:
+                 return None
+             return [cut.get("boundary_messages"), cut.get("boundary_anchor")]
+     return None
+diff --git a/studio/backend/core/inference/chat_template_helpers.py b/studio/backend/core/inference/chat_template_helpers.py
+index 2ab05ca929..749ff09013 100644
+--- a/studio/backend/core/inference/chat_template_helpers.py
++++ b/studio/backend/core/inference/chat_template_helpers.py
+@@ -1418,9 +1418,9 @@ def renderer_reasoning_flags(target) -> Optional[dict]:
+     dropped = render(_RENDERER_PROBE_HISTORY, enable_thinking = True, preserve_thinking = False)
+     if kept is not None and dropped is not None and kept != dropped:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = (
+-            render(_RENDERER_PROBE_HISTORY, enable_thinking = True) == kept
+-        )
++        flags["preserve_thinking_default"] = True
++        if render(_RENDERER_PROBE_HISTORY, enable_thinking = True) != kept:
++            flags["adds_earlier_thoughts"] = True
+     return flags
+ 
+ 
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index 8fd6671fd0..b6f8c61508 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -43,6 +43,9 @@ from core.inference.context_window import (
+     _COMPACTION_HEADROOM_RATIO,
+     _IMAGE_PART_TYPES,
+     _OMITTED_TOOL_EXCHANGE,
++    WithoutThought,
++    counted_without_thoughts,
++    source_of,
+     _calibrated_total,
+     _counted_overflow,
+     _reply_floor,
+@@ -877,6 +880,137 @@ def fit_keeping_requests(fit: Callable, messages: list[dict], **kwargs):
+     return fitted
+ 
+ 
++def _thought_can_go(message: dict) -> bool:
++    return bool(
++        message.get("role") == "assistant"
++        and message.get("reasoning_content")
++        and (message.get("tool_calls") or _text_of(message).strip())
++    )
++
++
++def fit_old_thoughts_first(
++    fit: Callable,
++    messages: list[dict],
++    *,
++    sticky_thoughts: int = 0,
++    cut_ones_too: bool = False,
++    **kwargs,
++):
++    """Fit as if earlier thoughts were absent; the oldest thoughts that still do not fit are left out."""
++    count_tokens = kwargs["count_tokens"]
++    window = kwargs["context_length"]
++    target = prompt_budget(window, kwargs.get("max_tokens"))
++    protected = kwargs.get("protected_message_ids")
++    estimate = kwargs.get("estimate_message", estimate_message_tokens)
++    stays = (protected or set()) | (kwargs.get("recalled_message_ids") or set())
++    asked = _followup_index(messages, kwargs.get("checkpoint_source"))
++    bare, thoughts, turns = list(messages), {}, []
++    seen, answered, pending = 0, False, False
++    for index, message in enumerate(messages[: 0 if asked is None else asked + 1]):
++        if message.get("role") == "user" and pending:
++            turns.append(seen)
++            pending = False
++        seen += message.get("role") not in ("system", "developer")
++        answered = answered or message.get("role") == "assistant"
++        can_go = _thought_can_go(message) or (
++            cut_ones_too and message.get("role") == "assistant" and message.get("reasoning_content")
++        )
++        if can_go and id(message) not in stays:
++            bare[index] = WithoutThought(message)
++            thoughts[id(bare[index])] = seen, message
++            pending = True
++    if not answered:
++        return fit(messages, **kwargs)
++    before = None
++    if not (
++        sticky_thoughts
++        or kwargs.get("sticky_dropped")
++        or kwargs.get("force_reset")
++        or _counted_overflow(messages, target, count_tokens, estimate, protected)
++    ):
++        before = count_tokens(messages)
++        if before <= target:
++            return messages, None
++
++    def count_bare(rows: list[dict]) -> int:
++        token = counted_without_thoughts.set(True)
++        try:
++            return count_tokens(rows)
++        finally:
++            counted_without_thoughts.reset(token)
++
++    fitted, truncation = fit(
++        bare,
++        **{
++            **kwargs,
++            "count_tokens": count_bare,
++            "estimate_message": lambda message: estimate(
++                source_of(message) if isinstance(message, WithoutThought) else message
++            ),
++        },
++    ) or (bare, None)
++    if truncation and not truncation["fits"]:
++        return (messages if fitted is bare else fitted), truncation
++
++    def leaving_out(upto: int) -> list[dict]:
++        return [
++            thoughts[id(message)][1] if thoughts.get(id(message), (0,))[0] > upto else message
++            for message in fitted
++        ]
++
++    best = None
++    if kwargs.get("can_reset") and not (truncation and truncation.get("checkpoint_started", True)):
++        kept = leaving_out(sticky_thoughts)
++        if any(message is not given for message, given in zip(kept, fitted)):
++            size = count_tokens(kept)
++            before = size if before is None else before
++            if size <= target:
++                best = kept, size
++            else:
++                ratio = clamp_compaction_headroom_ratio(kwargs.get("headroom_ratio"))
++                ratio = _COMPACTION_HEADROOM_RATIO if ratio is None else ratio
++                cuts = [turn for turn in turns if turn > sticky_thoughts]
++                low, high = 0, len(cuts)
++                while low < high:
++                    middle = (low + high) // 2
++                    kept = leaving_out(cuts[middle])
++                    size = count_tokens(kept)
++                    if size <= target - int(target * ratio):
++                        best, high = (kept, size), middle
++                    else:
++                        low = middle + 1
++    if best is None:
++        # The counts above leave out kept thoughts and the empty tags that can fill a small reply room.
++        held = any(
++            message.get("reasoning_content") and not isinstance(bare[index], WithoutThought)
++            for index, message in enumerate(messages[:asked])
++        )
++        if truncation and not held and window - target >= window // 4:
++            return fitted, truncation
++        best = fitted, count_tokens(fitted)
++        if best[1] > target + (window - target) // 4:
++            if held and not cut_ones_too:
++                return fit_old_thoughts_first(
++                    fit, messages, sticky_thoughts = sticky_thoughts, cut_ones_too = True, **kwargs
++                )
++            shown, truncation = fit(bare, **kwargs) or (bare, None)
++            best = shown, count_tokens(shown)
++    shown, tokens = best
++    if truncation:
++        return shown, {**truncation, "prompt_tokens_after": tokens}
++    if all(message is given for message, given in zip(shown, messages)):
++        return messages, None
++    return shown, {
++        "dropped_messages": 0,
++        "prompt_tokens_before": tokens if before is None else before,
++        "prompt_tokens_after": tokens,
++        "context_length": window,
++        "fits": True,
++        "checkpoint": True,
++        "checkpoint_started": False,
++    }
++
++
+ def fit_checkpoint_context(
+     messages: list[dict],
+     *,
+diff --git a/studio/backend/core/inference/context_window.py b/studio/backend/core/inference/context_window.py
+index 37aaf20412..ea000fda3f 100644
+--- a/studio/backend/core/inference/context_window.py
++++ b/studio/backend/core/inference/context_window.py
+@@ -10,6 +10,7 @@ import os
+ import bisect
+ import re
+ from collections.abc import Callable
++from contextvars import ContextVar
+ from typing import Any, Optional
+ 
+ _OMITTED_TOOL_EXCHANGE = "[Earlier tool exchange omitted from the rolling context window.]"
+@@ -266,6 +267,16 @@ class Shortened(dict):
+         return dict, (dict(self),)
+ 
+ 
++class WithoutThought(Shortened):
++    def __init__(self, message: dict):
++        super().__init__(message)
++        self.pop("reasoning_content", None)
++
++
++# Set while a prompt is counted as if the template did not keep the thoughts of earlier turns.
++counted_without_thoughts: ContextVar[bool] = ContextVar("counted_without_thoughts", default = False)
++
++
+ def source_of(message: dict) -> dict:
+     return message.source if isinstance(message, Shortened) else message
+ 
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index 427fef7625..eb94ae41cb 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -7838,7 +7838,7 @@ def _place_text_encoder(
+     if stager is not None and plan.placement in (PLACE_RESIDENT, PLACE_SEQUENTIAL):
+         stager.move(encoder)
+     if plan.placement == PLACE_RESIDENT:
+-        with mapped_upload([encoder], device, logger = logger):
++        with mapped_upload([encoder], device, logger = logger, shared_radeon = not per_prompt):
+             encoder.to(device)
+     elif plan.placement in (PLACE_STREAM, PLACE_DIT_RESIDENT):
+         layers = encoder.model.language_model.layers
+@@ -8480,13 +8480,11 @@ def load_minimax_h3_image_pipeline(
+     if text_encoder is None and rdna_reason is None:
+         from .diffusion_minimax_h3_image_cards import plan_with_encoder_card
+         plan = plan_with_encoder_card(plan, te_gb_for(te_scheme), plan_args, device)
+-    make_room_for_load(
+-        (plan.dit_gb + plan.te_gb + plan.vae_gb) * 1e9 / 2**20,
+-        device,
+-        (repo_id, te_repo),
+-        logger,
+-        check = check,
+-    )
++
++    def _make_room(gb: float) -> None:
++        make_room_for_load(gb * 1e9 / 2**20, device, (repo_id, te_repo), logger, check = check)
++
++    _make_room(plan.dit_gb + plan.te_gb + plan.vae_gb)
+     logger.info(
+         "diffusion.minimax_h3_image: dit=%s (%s) te=%s placement=%s reasons=%s",
+         scheme or "bf16",
+@@ -8807,8 +8805,12 @@ def load_minimax_h3_image_pipeline(
+             dit_pin_bytes = dit_restream_pin_bytes(transformer, plan, early_streamer),
+         )
+     _share_h3_image_mapped_weights([vae, transformer], logger, label = "diffusion.h3_image")
++    if plan.placement == PLACE_RESIDENT:
++        # Ryzen AI Max, Windows: reading the files used up the free pages. A decoder and a picture's own memory out of
++        # the file cache cost 10 to 52% per picture (2048 px, gfx1151).
++        _make_room(plan.vae_gb + activation_gb(plan_width, plan_height))
+     if plan.placement != PLACE_SEQUENTIAL:
+-        with mapped_upload([vae], device, logger = logger):
++        with mapped_upload([vae], device, logger = logger, shared_radeon = True):
+             vae.to(device)
+     if plan.placement in (PLACE_RESIDENT, PLACE_DIT_RESIDENT):
+         transformer.to(device)
+diff --git a/studio/backend/core/inference/external_provider.py b/studio/backend/core/inference/external_provider.py
+index c835a1e7a3..eb4c89f040 100644
+--- a/studio/backend/core/inference/external_provider.py
++++ b/studio/backend/core/inference/external_provider.py
+@@ -1025,7 +1025,9 @@ def _served_reasoning(served_template: str, model: str) -> Optional[dict[str, An
+         "default_effort": "none"
+         if off and default == off
+         else default or flags["reasoning_effort_default"],
+-        "preserve_thinking_default": flags["preserve_thinking_default"],
++        # A connection's fit does not take thoughts before messages.
++        "preserve_thinking_default": flags["preserve_thinking_default"]
++        and not flags.get("adds_earlier_thoughts"),
+     }
+ 
+ 
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 23e5f2c3af..bc55fd6300 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -87,6 +87,8 @@ from core.inference.context_window import (
+     compact_newest_tool_arguments,
+     compact_refused_tool_arguments,
+     _last_index_with_call,
++    WithoutThought,
++    counted_without_thoughts,
+     source_of,
+     estimate_message_tokens_with_priced_images,
+     _reply_floor,
+@@ -357,6 +359,13 @@ def _request_uses_checkpoint(requested_policy: Optional[str] = None) -> bool:
+ 
+ def _fit_context(messages, **kwargs):
+     """Requests that may not reset silently keep rolling; UNSLOTH_CONTEXT_POLICY=rolling is the escape."""
++    thoughts_first = kwargs.pop("thoughts_first", False)
++    sticky_thoughts = int(kwargs.pop("sticky_thoughts", None) or 0)
++    if thoughts_first and not kwargs.get("recovering_thought"):
++        from core.inference.checkpoint import fit_old_thoughts_first
++        return fit_old_thoughts_first(
++            _fit_context, messages, sticky_thoughts = sticky_thoughts, **kwargs
++        )
+     can_reset = bool(kwargs.pop("can_reset", False))
+     archive_health = kwargs.pop("archive_health", None)
+     sticky_is_checkpoint = bool(kwargs.pop("sticky_is_checkpoint", True))
+@@ -2278,6 +2287,21 @@ def _boundary_metadata(
+         "boundary_messages": _branch_boundary(fitted, before),
+         "boundary_anchor": _branch_boundary_anchor(fitted, before),
+         "boundary_headroom_ratio": _effective_headroom_ratio(compaction_headroom_ratio),
++        **_thoughts_boundary(fitted, before),
++    }
++
++
++def _thoughts_boundary(fitted: list[dict], branch: Optional[list[dict]]) -> dict:
++    gone = {id(source_of(message)) for message in fitted if isinstance(message, WithoutThought)}
++    messages = _branch_non_system(branch)
++    count = max((at for at, message in enumerate(messages, 1) if id(message) in gone), default = 0)
++    while 0 < count < len(messages) and messages[count].get("role") != "user":
++        count += 1
++    if not 0 < count < len(messages):
++        return {"boundary_thoughts": 0}
++    return {
++        "boundary_thoughts": count,
++        "boundary_thoughts_anchor": _anchor_text(messages[count]),
+     }
+ 
+ 
+@@ -2677,6 +2701,7 @@ def _sticky_compaction_details(
+         origins = []
+         manual = []
+         exchanges = []
++        thoughts = []
+         branch_wire = _archive_as_wire(branch_messages)
+         for state in states:
+             truncation = state.truncation
+@@ -2736,16 +2761,25 @@ def _sticky_compaction_details(
+                         return 0, False, False
+                 except (TypeError, ValueError):
+                     return 0, False, False
++
+             # A count only holds for the transcript it was counted on, so re-derive it from the
+             # anchor's position on this branch, only ever downward; deleting an evicted turn
+             # shortens the front, so replay evicts live messages, and a moved-back anchor (repeated
+             # text, edited turn) must not deepen the cut.
+-            anchor = truncation.get("boundary_anchor")
+-            if isinstance(anchor, str) and anchor:
+-                for index, branch_message in enumerate(_branch_non_system(branch_wire)):
+-                    if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
+-                        recorded = min(recorded, index)
+-                        break
++            def rebased(count: int, anchor) -> int:
++                if isinstance(anchor, str) and anchor:
++                    for index, branch_message in enumerate(_branch_non_system(branch_wire)):
++                        if _anchor_text(branch_message) == anchor[:_ANCHOR_TEXT_CHARS]:
++                            return min(count, index)
++                return count
++
++            recorded = rebased(recorded, truncation.get("boundary_anchor"))
++            count = truncation.get("boundary_thoughts")
++            thoughts.append(
++                rebased(count, truncation.get("boundary_thoughts_anchor"))
++                if type(count) is int and count > 0
++                else 0
++            )
+             boundaries.append(recorded)
+             origins.append(recorded_checkpoint)
+             manual.append(recorded_checkpoint and truncation.get("manual") is True)
+@@ -2755,6 +2789,8 @@ def _sticky_compaction_details(
+             return 0, False, False
+         if recap is not None and all(origins):
+             recap["sticky_exchanges"] = min(exchanges)
++            if min(thoughts):
++                recap["sticky_thoughts"] = min(thoughts)
+         return min(boundaries), all(origins), all(manual)
+     except Exception:
+         return 0, False, False
+@@ -2875,6 +2911,8 @@ def _archive_and_recall(
+             for message in evicted_messages(before, fitted)
+             if not goes_on_from_notes(message)
+         ]
++        if not gone and not force_recall:
++            return result
+         if background:
+             # llama.cpp only: its streams gate the idle-gap worker (`inference_running`).
+             conversation_archive.note_branch(thread_id, before, cancel_check)
+@@ -3613,9 +3651,9 @@ def _template_replays_past_thought(
+     template: str,
+     preserve_thinking: Optional[bool],
+     tool_turn: bool = False,
+-) -> bool:
+-    """Whether a past turn's reasoning reaches the render (None: the argument is left out); Gemma 4
+-    keeps only tool-call turns'."""
++) -> Optional[bool]:
++    """Whether a past turn's reasoning reaches the render, or None if it cannot be rendered.
++    A None ``preserve_thinking`` leaves the argument out. Gemma 4 keeps only tool-call turns'."""
+     from core.inference.chat_template_helpers import render_template_probe
+ 
+     marker = "unsloth-promoted-thought-probe"
+@@ -3642,19 +3680,34 @@ def _template_replays_past_thought(
+             **({} if preserve_thinking is None else {"preserve_thinking": preserve_thinking}),
+         )
+     except Exception:
+-        return False
++        return None
+     return marker in rendered
+ 
+ 
+-def _template_preserve_thinking_default(template: str) -> bool:
+-    """Whether ``template`` keeps earlier thoughts unless preserve_thinking is off."""
+-    return any(
+-        _template_replays_past_thought(template, None, tool_turn)
+-        and not _template_replays_past_thought(template, False, tool_turn)
++def _may_show_earlier_thoughts(backend, preserve_thinking: Optional[bool]) -> bool:
++    template = _rendered_chat_template(backend)
++    if not getattr(backend, "_supports_preserve_thinking", False):
++        preserve_thinking = None
++    elif preserve_thinking is None:
++        preserve_thinking = getattr(backend, "_preserve_thinking_default", False)
++    return not template or any(
++        _template_replays_past_thought(template, preserve_thinking, tool_turn) is not False
+         for tool_turn in (False, True)
+     )
+ 
+ 
++def _template_preserve_thinking_default(template: str, own: bool = False) -> bool:
++    """Whether ``template`` keeps earlier thoughts by default; without ``own``, also once the switch is on."""
++
++    def keeps(asked: Optional[bool], tool_turn: bool) -> bool:
++        return bool(
++            _template_replays_past_thought(template, asked, tool_turn)
++            and not _template_replays_past_thought(template, False, tool_turn)
++        )
++
++    return keeps(None, False) or keeps(None, True) or (not own and keeps(True, False))
++
++
+ # Below this a real answer can equal its thought by chance ("4", "Yes."), and the copy costs little.
+ _PROMOTED_THOUGHT_MIN_CHARS = 64
+ 
+@@ -4870,12 +4923,13 @@ def detect_reasoning_flags(
+             flags["reasoning_always_on"] = True
+             _log(f"{prefix}model always reasons (<think> tags in template)")
+ 
+-    # An independent kwarg that keeps prior thoughts; its default is the template's own.
++    # On wherever it works: a model that cannot see its earlier thoughts works them out again.
+     if "preserve_thinking" in tpl:
+         flags["supports_preserve_thinking"] = True
+-        flags["preserve_thinking_default"] = isinstance(
+-            tpl, str
+-        ) and _template_preserve_thinking_default(tpl)
++        on = isinstance(tpl, str) and _template_preserve_thinking_default(tpl)
++        flags["preserve_thinking_default"] = on
++        if on and not _template_preserve_thinking_default(tpl, own = True):
++            flags["adds_earlier_thoughts"] = True
+         _log(f"{prefix}model supports preserve_thinking")
+ 
+     from core.inference.template_capabilities import template_supports_tools
+@@ -20311,6 +20365,8 @@ class LlamaCppBackend:
+         self._reasoning_effort_levels: list = []
+         self._supports_preserve_thinking: bool = False
+         self._preserve_thinking_default: bool = False
++        # On by Studio alone: neither the user, the template nor llama.cpp would keep them.
++        self._adds_earlier_thoughts: bool = False
+         self._reasoning_effort_default: Optional[str] = None
+         self._supports_tools: bool = False
+         self._cache_type_kv: Optional[str] = None
+@@ -21461,6 +21517,8 @@ class LlamaCppBackend:
+         )
+         if not (getattr(self, "_supports_preserve_thinking", False) and replays):
+             return messages
++        if preserve_thinking is None and getattr(self, "_adds_earlier_thoughts", False):
++            return messages
+         template = getattr(self, "_chat_template_override", None) or getattr(
+             self, "_chat_template", None
+         )
+@@ -21509,6 +21567,29 @@ class LlamaCppBackend:
+             return preserve_thinking
+         return True if self._empty_think_replays_with_preserve() else preserve_thinking
+ 
++    def _with_thoughts_that_fit(self, payload: dict) -> dict:
++        kwargs = payload.get("chat_template_kwargs") or {}
++        if not getattr(self, "_adds_earlier_thoughts", False) or "preserve_thinking" in kwargs:
++            return payload
++        from core.inference.checkpoint import _has_image
++
++        window, messages = self._effective_context_length, payload["messages"]
++        if not window or not any(message.get("reasoning_content") for message in messages):
++            return payload
++        kept, tools = {**kwargs, "preserve_thinking": True}, payload.get("tools")
++        # No token of a text is shorter than a character of this, so a short request is not counted.
++        fits = (
++            not any(map(_has_image, messages)) and len(json.dumps([messages, tools])) <= window // 2
++        )
++        try:
++            fits = fits or self._count_prompt(messages, tools, kept) <= window // 2
++        except Exception:
++            logger.debug("Counting a prompt with its earlier thoughts failed", exc_info = True)
++        if fits:
++            messages = self._without_promoted_thought_echo(messages, True)
++            return {**payload, "messages": messages, "chat_template_kwargs": kept}
++        return {**payload, "chat_template_kwargs": {**kwargs, "preserve_thinking": False}}
++
+     def _empty_think_probe_key(self) -> tuple:
+         return (
+             getattr(self, "base_url", None),
+@@ -37693,6 +37774,7 @@ class LlamaCppBackend:
+         self._reasoning_default = True
+         self._supports_preserve_thinking = False
+         self._preserve_thinking_default = False
++        self._adds_earlier_thoughts = False
+         self._reasoning_effort_default = None
+         self._supports_tools = False
+         self._n_layers = None
+@@ -57448,22 +57530,38 @@ class LlamaCppBackend:
+                         "enable_thinking",
+                         not reasoning_effort_is_off(reasoning_kw.get("reasoning_effort")),
+                     )
+-                # An explicit --[no-]reasoning-preserve beats the template's default: llama.cpp
+-                # applies this kwarg after that flag, so it would otherwise undo it (#15115).
++                self._adds_earlier_thoughts = False
++                # An explicit --[no-]reasoning-preserve beats the template: llama.cpp applies this kwarg after
++                # that flag, so it would otherwise undo it (#15115).
+                 if self._supports_preserve_thinking:
+                     # Studio's own --chat-template-file beats the env, the extras beat both.
+                     _user_template = _user_chat_template(
+                         extra_args, {} if _effective_template else env
+                     )
++                    if _user_template is None:
++                        _user_template = chat_template_override
+                     if _user_template is not None:
+                         self._preserve_thinking_default = _template_preserve_thinking_default(
+-                            _user_template
++                            _user_template, own = True
+                         )
+                     _preserve = _reasoning_preserve_from_args_or_env(extra_args, env)
+                     if _preserve is not None:
+                         self._preserve_thinking_default = _preserve
+-                    # An always-on model is never told "off": left alone, llama.cpp keeps its thoughts.
+-                    if reasoning_kw is not None or self._preserve_thinking_default:
++                    self._adds_earlier_thoughts = (
++                        self._preserve_thinking_default
++                        and reasoning_kw is not None
++                        and _user_template is None
++                        and _preserve is None
++                        and not _template_preserve_thinking_default(
++                            _rendered_chat_template(self) or "", own = True
++                        )
++                    )
++                    # An always-on model is told "off" only by the user: left alone, llama.cpp keeps its thoughts.
++                    if (
++                        reasoning_kw is not None
++                        or self._preserve_thinking_default
++                        or _user_template is not None
++                    ):
+                         reasoning_kw = {
+                             **(reasoning_kw or {}),
+                             "preserve_thinking": self._preserve_thinking_default,
+@@ -64763,6 +64861,7 @@ class LlamaCppBackend:
+             self._reasoning_default = True
+             self._supports_preserve_thinking = False
+             self._preserve_thinking_default = False
++            self._adds_earlier_thoughts = False
+             self._reasoning_effort_default = None
+             self._supports_tools = False
+             self._cache_type_kv = None
+@@ -67493,6 +67592,7 @@ class LlamaCppBackend:
+         from core.inference.chat_template_helpers import turns_the_template_takes
+ 
+         if "messages" in payload:
++            payload = self._with_thoughts_that_fit(payload)
+             template = getattr(self, "_chat_template_override", None) or getattr(
+                 self, "_chat_template", None
+             )
+@@ -68832,6 +68932,12 @@ class LlamaCppBackend:
+         """Streams a chat completion via /v1/chat/completions (llama-server applies template and vision); yields cumulative text like InferenceBackend."""
+         if not self.is_loaded:
+             raise RuntimeError("llama-server is not loaded")
++        if (
++            preserve_thinking is None
++            and context_overflow == "truncate_oldest"
++            and getattr(self, "_adds_earlier_thoughts", False)
++        ):
++            preserve_thinking = True
+         if replay_preserve_thinking:
+             preserve_thinking = self._replay_preserve_thinking(
+                 preserve_thinking, messages, enable_thinking, reasoning_effort
+@@ -68933,6 +69039,7 @@ class LlamaCppBackend:
+                 )
+                 openai_messages, truncation = _fit_with_instruction_pins(
+                     openai_messages,
++                    thoughts_first = _may_show_earlier_thoughts(self, preserve_thinking),
+                     continue_final_message = continue_final_message,
+                     on_compacting = _compaction_reporter(perf_callback),
+                     context_length = self._effective_context_length,
+@@ -69798,6 +69905,12 @@ class LlamaCppBackend:
+         if _incoming_digests is not None:
+             messages = _splice_live_tool_turns(thread_id, messages, _incoming_digests, _model_key)
+         _caller_promote_reasoning_only = promote_reasoning_only
++        if (
++            preserve_thinking is None
++            and context_overflow == "truncate_oldest"
++            and getattr(self, "_adds_earlier_thoughts", False)
++        ):
++            preserve_thinking = True
+         if replay_preserve_thinking:
+             preserve_thinking = self._replay_preserve_thinking(
+                 preserve_thinking, messages, enable_thinking, reasoning_effort
+@@ -70116,6 +70229,7 @@ class LlamaCppBackend:
+             # By id: the final pass fits copies.
+             copy = next((m for m in messages if call_id and m.get("tool_call_id") == call_id), None)
+             trims_reply = copy is not None and fit.pop("trims_reply", False)
++            fit["thoughts_first"] = _may_show_earlier_thoughts(self, preserve_thinking)
+             fitted, truncation = _fit_with_instruction_pins(messages, **fit)
+             kept = any(m.get("tool_call_id") == call_id for m in fitted)
+             if copy is None or (kept and (not truncation or truncation.get("fits"))):
+@@ -75440,6 +75554,9 @@ class LlamaCppBackend:
+         cancel_event = None,
+     ) -> int:
+         """The prompt size every fit, recall and size probe uses; raises when it cannot be counted."""
++        reasoning_kw = self._with_thoughts_that_fit(
++            {"messages": messages, "tools": tools, "chat_template_kwargs": reasoning_kw}
++        )["chat_template_kwargs"]
+         return self.count_chat_tokens(
+             self._countable_messages(messages),
+             None,
+@@ -75465,6 +75582,8 @@ class LlamaCppBackend:
+     ) -> int:
+         """Strict callers raise: the text-only fallback is an approximation, not a count; others get 0.
+         ``on_prompt`` receives the rendered prompt the count priced."""
++        if counted_without_thoughts.get() and getattr(self, "_supports_preserve_thinking", False):
++            chat_template_kwargs = {**(chat_template_kwargs or {}), "preserve_thinking": False}
+         if not self.is_loaded:
+             if strict:
+                 raise RuntimeError("llama-server is not loaded")
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index c07de57e54..a068638190 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -3237,6 +3237,10 @@ class InferenceOrchestrator:
+     ) -> tuple[int, Optional[str]]:
+         """Reads through an addressed mailbox: in compare mode a dispatcher owns the response queue
+         instead."""
++        from core.inference.context_window import counted_without_thoughts
++
++        if preserve_thinking and counted_without_thoughts.get():
++            preserve_thinking = False
+         managed = getattr(self, "_managed_engine", None)
+         if managed is not None:
+             if tools:
+@@ -3539,6 +3543,7 @@ class InferenceOrchestrator:
+                 recalled_message_ids = recalled_message_ids,
+                 turn_record = turn_record,
+                 estimate_message = estimate_message_tokens,
++                thoughts_first = not estimated,
+                 **_compaction_fit_kwargs(
+                     context_policy, compaction_headroom_ratio, compaction_percent
+                 ),
+diff --git a/studio/backend/core/inference/prefix_boundary.py b/studio/backend/core/inference/prefix_boundary.py
+index 9209501f67..ef3399e2d7 100644
+--- a/studio/backend/core/inference/prefix_boundary.py
++++ b/studio/backend/core/inference/prefix_boundary.py
+@@ -12,6 +12,8 @@ import time
+ from collections import OrderedDict
+ from typing import Optional
+ 
++from core.inference.context_window import WithoutThought
++
+ _MAX_ENTRIES = 256
+ _IDLE_EXPIRY_S = 6 * 3600
+ # Turns that identify a conversation: they never change as it grows.
+@@ -22,6 +24,13 @@ _entries: "OrderedDict[str, tuple[int, int, str, float]]" = OrderedDict()
+ 
+ 
+ def _digest(*parts) -> str:
++    # A thought left out later must not make it another conversation.
++    parts = [
++        [message.source if isinstance(message, WithoutThought) else message for message in part]
++        if isinstance(part, list)
++        else part
++        for part in parts
++    ]
+     payload = json.dumps(parts, sort_keys = True, default = str, ensure_ascii = False)
+     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+ 
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 2c49bc8100..4f8ce90b48 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -1731,8 +1731,8 @@ def _h3_refuse_unreleased_load(
+     from .diffusion_memory import cuda_reusable_cache_bytes
+     from .video_minimax_h3 import (
+         H3_RELEASED_CARD_OTHER_GB,
+-        h3_diffusers_min_host_ram_gb,
+         h3_predicted_released_gb,
++        h3_released_host_ram_gb,
+     )
+ 
+     free_gb = (free + cuda_reusable_cache_bytes(target.device)) / 1e9
+@@ -1746,7 +1746,7 @@ def _h3_refuse_unreleased_load(
+     if _h3_preload_host_shortfall(target, released_gb = released_gb) is None:
+         return
+     message = (
+-        f"MiniMax-H3 needs about {h3_diffusers_min_host_ram_gb() - released_gb:.0f} GB of free system RAM with the "
++        f"MiniMax-H3 needs about {h3_released_host_ram_gb(released_gb):.0f} GB of free system RAM with the "
+         f"{free_gb:.0f} GB free on this GPU, more than this machine has. Close other programs that use the GPU or "
+         "system RAM and load it again."
+     )
+@@ -5428,6 +5428,18 @@ def _h3_residency_budget_bytes(
+         return 0
+ 
+ 
++def _h3_initial_fit_canvas(fam: Any) -> tuple[int, int]:
++    """The clip size the load keeps blocks on the card for; every request fits them again. The largest preset, except
++    where the load was admitted for the RAM copies the default clip gives back: more blocks on the card, fewer in RAM."""
++    try:
++        from .video_minimax_h3 import h3_small_host
++        if _h3_released_floor_applies() and h3_small_host():
++            return fam.ui_default_resolution
++    except Exception:  # noqa: BLE001 -- unreadable RAM keeps the largest preset
++        pass
++    return max(fam.resolution_presets, key = lambda wh: wh[0] * wh[1])
++
++
+ def _h3_resident_pin_deferral(
+     fam: Any,
+     denoiser: Any,
+@@ -5465,7 +5477,7 @@ def _h3_resident_pin_deferral(
+             )
+ 
+         total = payload(denoiser)
+-        big_w, big_h = max(fam.resolution_presets, key = lambda wh: wh[0] * wh[1])
++        big_w, big_h = _h3_initial_fit_canvas(fam)
+         budget = _h3_residency_budget_bytes(
+             types.SimpleNamespace(resident_bytes = lambda: 0),
+             device,
+@@ -18407,7 +18419,7 @@ class VideoBackend:
+                             sum(pinned_sizes) / 1e9,
+                             transformer_quant_engaged,
+                         )
+-                        # Residency sized for the largest preset at the default length; re-fitted per request.
++                        # Residency sized for _h3_initial_fit_canvas at the default length; re-fitted per request.
+                         from .video_minimax_h3_residency import (
+                             H3Residency,
+                             h3_dit_resident_enabled,
+@@ -18433,9 +18445,7 @@ class VideoBackend:
+                                 from .video_minimax_h3_residency import defer_resident_block_pins
+                                 try:
+                                     residency = H3Residency(denoiser, device, logger = logger)
+-                                    big_w, big_h = max(
+-                                        fam.resolution_presets, key = lambda wh: wh[0] * wh[1]
+-                                    )
++                                    big_w, big_h = _h3_initial_fit_canvas(fam)
+                                     pin_deferred_budget = _h3_residency_budget_bytes(
+                                         residency,
+                                         device,
+@@ -18534,9 +18544,7 @@ class VideoBackend:
+                                     residency.te_share = h3_te_device_share(
+                                         _te_for_yield, device, te_streamed, logger = logger
+                                     )
+-                                    big_w, big_h = max(
+-                                        fam.resolution_presets, key = lambda wh: wh[0] * wh[1]
+-                                    )
++                                    big_w, big_h = _h3_initial_fit_canvas(fam)
+                                     residency.fit(
+                                         h3_initial_fit_budget(
+                                             pin_deferred_budget if pin_deferred else None,
+@@ -20991,7 +20999,10 @@ class VideoBackend:
+                         )
+ 
+                         def check_host_ram(released_bytes: int) -> None:
+-                            from .video_minimax_h3 import h3_host_ram_shortfall
++                            from .video_minimax_h3 import (
++                                h3_clip_beyond_default_gb,
++                                h3_host_ram_shortfall,
++                            )
+ 
+                             # A conditioner read from its file has no host copy, and the floor above priced the one pool.
+                             if state.te_from_file:
+@@ -21018,6 +21029,9 @@ class VideoBackend:
+                                 released_gb = released_bytes / 1e9
+                                 if _h3_released_floor_applies()
+                                 else 0.0,
++                                clip_gb = h3_clip_beyond_default_gb(
++                                    width, height, frames * batch_rows
++                                ),
+                             )
+                             if shortfall is not None:
+                                 raise RuntimeError(shortfall)
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index cfff00590e..9eba87a61b 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -248,6 +248,15 @@ H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB = 40.0
+ H3_DIFFUSERS_HOST_RAM_STREAMED_RSS_GB = 70.0
+ # The 40 GB assumes every denoiser block keeps its host copy; a block that stays on the card gives its copy back.
+ H3_HOST_RELEASED_FLOOR_ENV = "UNSLOTH_H3_HOST_RELEASED_FLOOR"
++# The same floor since the load pins only the blocks that stream, at the lowest free RAM of two loads, with the copies
++# the card kept added back: 29.3 GB (RTX 3070, all 50 blocks streaming), 32.5 GB (RTX 3090 in a 32 GB PC, 18 streaming).
++H3_DIFFUSERS_HOST_RAM_RELEASED_SET_GB = 34.0
++# Below this the whole floor stays: the default clip gives back about 5 GB on a 16 GB card and 1 GB on a 12 GB card.
++H3_RELEASED_SET_MIN_GB = 4.0
++# No lower than the least free RAM a default clip was measured with (24 GB card): larger cards keep their limit.
++H3_RELEASED_SET_LEAST_GB = 26.0
++# "0": the 40 GB above, so 16 GB cards need a PC with more than 32 GB of RAM.
++H3_HOST_RELEASED_SET_ENV = "UNSLOTH_H3_HOST_RELEASED_SET"
+ # Smallest host such a load was measured on (a 29.8 GiB limit).
+ H3_RELEASED_LOAD_HOST_GB = 32.0
+ # Of the card's total, before a load: driver, CUDA context, a desktop.
+@@ -267,6 +276,48 @@ def h3_host_released_floor_enabled() -> bool:
+     )
+ 
+ 
++def h3_released_set_gb() -> float:
++    """What a streamed int8 load needs before the copies its card gives back are taken off."""
++    from utils.paths.path_utils import _is_wsl
++
++    value = os.environ.get(H3_HOST_RELEASED_SET_ENV, "").strip().lower()
++    # WSL2 is unmeasured: there card memory counts against the PC's RAM too. A larger PC's load pins every block first.
++    if (
++        value in ("0", "off", "false", "no")
++        or _is_wsl()
++        or h3_host_total_bytes() / 1e9 >= H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB
++    ):
++        return H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB
++    return H3_DIFFUSERS_HOST_RAM_RELEASED_SET_GB
++
++
++def h3_released_host_ram_gb(released_gb: float, clip_gb: float = 0.0) -> float:
++    """RAM of a streamed int8 load whose card gives ``released_gb`` of host copies back. ``clip_gb``: the clip's frames
++    beyond the default clip's, in RAM twice at most (the frames and the encoder's queue)."""
++    whole = H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB - released_gb
++    if released_gb < H3_RELEASED_SET_MIN_GB:
++        return whole
++    lowered = h3_released_set_gb() + 2 * clip_gb - released_gb
++    return min(whole, max(lowered, H3_RELEASED_SET_LEAST_GB))
++
++
++def h3_small_host() -> bool:
++    """Less RAM than the whole floor: the load gate counted on the copies the default clip's blocks give back."""
++    return (
++        h3_host_released_floor_enabled()
++        and h3_released_set_gb() < H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB
++    )
++
++
++def h3_clip_beyond_default_gb(width: int, height: int, frames: int) -> float:
++    """8-bit RGB frames of a clip less those of the default clip, never negative."""
++    from .video_families import detect_video_family
++
++    fam = detect_video_family("MiniMaxAI/MiniMax-H3")
++    usual_w, usual_h = fam.ui_default_resolution
++    return max(0, width * height * frames - usual_w * usual_h * fam.default_num_frames) * 3 / 1e9
++
++
+ def h3_predicted_released_gb(card_gb: float) -> float:
+     """Host copies (GB) the default clip gives back on a card of card_gb, with the int8 denoiser hosted."""
+     from .video_families import detect_video_family
+@@ -291,11 +342,13 @@ def estimate_h3_diffusers_host_ram_gb(
+     whole_set_resident: bool = False,
+     shared_render_gb: float = 0.0,
+     released_gb: float = 0.0,
++    clip_gb: float = 0.0,
+ ) -> float:
+     """Host-RAM floor for offload tier from resident sizes; streamed denoiser counts twice, pinned still counts; a slab-arena pin passes False.
+     ``whole_set_resident``: no offload is installed, so ``h3_whole_set_host_ram_gb`` applies at any VRAM size, plus
+     ``shared_render_gb``, the render's own GPU memory where the GPU takes it from this RAM.
+-    ``released_gb``: denoiser host copies given back because their blocks stay on the card."""
++    ``released_gb``: denoiser host copies given back because their blocks stay on the card. ``clip_gb``: see
++    ``h3_released_host_ram_gb``."""
+     if whole_set_resident:
+         resident_floor = h3_whole_set_host_ram_gb()
+         if resident_floor is not None:
+@@ -317,7 +370,7 @@ def estimate_h3_diffusers_host_ram_gb(
+         and _within_measured_streamed_set(text_encoder, transformer)
+     ):
+         # Both stream from reclaimable page cache, so the component sum overstates the floor.
+-        return H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB - released_gb
++        return h3_released_host_ram_gb(released_gb, clip_gb)
+     if transformer_streamed:
+         transformer *= 2
+     total = text_encoder + transformer + H3_VAE_RESIDENT_GB + H3_DIFFUSERS_HOST_RAM_HEADROOM_GB
+@@ -345,6 +398,7 @@ def h3_host_ram_shortfall(
+     whole_set_resident: bool = False,
+     shared_render_gb: float = 0.0,
+     released_gb: float = 0.0,
++    clip_gb: float = 0.0,
+ ) -> Optional[str]:
+     """The refusal message when the host-RAM floor exceeds ``h3_host_capacity_bytes`` (free + already held), else
+     None."""
+@@ -357,6 +411,7 @@ def h3_host_ram_shortfall(
+         whole_set_resident = whole_set_resident,
+         shared_render_gb = shared_render_gb,
+         released_gb = released_gb,
++        clip_gb = clip_gb,
+     )
+     host_capacity_gb = h3_host_capacity_bytes() / 1_000_000_000
+     if host_capacity_gb + 0.5 < required_host_gb:
+@@ -507,8 +562,9 @@ def h3_diffusers_preload_host_shortfall(
+         return None
+     if max(total_gb, capacity_gb) + 0.5 >= floor_gb:
+         return None
+-    if released_gb > 0 and total_gb + 0.5 >= max(H3_RELEASED_LOAD_HOST_GB, floor_gb - released_gb):
+-        if capacity_gb + 0.5 >= floor_gb - released_gb:
++    need_gb = h3_released_host_ram_gb(released_gb)
++    if released_gb > 0 and total_gb + 0.5 >= max(H3_RELEASED_LOAD_HOST_GB, need_gb):
++        if capacity_gb + 0.5 >= need_gb:
+             return None
+         state, advice = "is free", "Close other programs or unload other models and load it again."
+         if outgoing_bytes:
+@@ -517,12 +573,12 @@ def h3_diffusers_preload_host_shortfall(
+             # No tolerance until the other models are gone: the check after the unload must not refuse what passed here.
+             slack_gb = 0.0 if {*residents()} - {VIDEO} else 0.5
+             capacity_gb = min(total_gb, h3_host_capacity_bytes(outgoing_bytes) / 1_000_000_000)
+-            if capacity_gb + slack_gb >= floor_gb - released_gb:
++            if capacity_gb + slack_gb >= need_gb:
+                 return None
+             state = "would be free once Studio unloads the model it has loaded"
+             advice = "Close other programs and load it again."
+         return (
+-            f"MiniMax-H3 needs about {floor_gb - released_gb:.0f} GB of free system RAM on this GPU; "
++            f"MiniMax-H3 needs about {need_gb:.0f} GB of free system RAM on this GPU; "
+             f"{capacity_gb:.1f} GB of {total_gb:.1f} GB {state}, so it was not downloaded or loaded. {advice}"
+         )
+     why = (
+@@ -649,6 +705,11 @@ def h3_diffusers_fit_tiers(nvidia: bool = False, laptop: bool = False) -> list[d
+         and h3_host_total_bytes() / 1e9 + 0.5 >= H3_RELEASED_LOAD_HOST_GB
+     ):
+         tiers.append({"gpu_gb": 22.0, "system_ram_gb": 26.0, "requires_quantised_streaming": True})
++        if not laptop and h3_released_set_gb() < H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB:
++            # 16 GB cards report 15.5 to 16.0 GiB; from 15.4 on enough blocks stay on the card for 27 GiB of free RAM.
++            tiers.append(
++                {"gpu_gb": 15.4, "system_ram_gb": 27.0, "requires_quantised_streaming": True}
++            )
+     return tiers
+ 
+ 
+diff --git a/studio/backend/core/inference/video_minimax_h3_residency.py b/studio/backend/core/inference/video_minimax_h3_residency.py
+index 7f034fbef1..32717d6b6e 100644
+--- a/studio/backend/core/inference/video_minimax_h3_residency.py
++++ b/studio/backend/core/inference/video_minimax_h3_residency.py
+@@ -515,7 +515,7 @@ def h3_defer_resident_pin_enabled() -> bool:
+ # Partial fits too (24 GB cards): only the blocks that stay streamed are pinned. Pinning all 20.4 GB first and releasing
+ # the resident 12.5 GB after made the load the host-RAM peak of the whole run. "0" = pin every block up front.
+ H3_DEFER_PARTIAL_PIN_ENV = "UNSLOTH_H3_DEFER_PARTIAL_PIN"
+-# Smaller resident prefixes (12 / 16 GB cards) keep the up-front pin: little to skip.
++# Smaller resident prefixes (12 / 16 GB cards) keep the up-front pin: little to skip, unless the PC is short of RAM.
+ H3_DEFER_PARTIAL_MIN_BYTES = 8_000_000_000
+ # Pin-deferred blocks upload through diffusion_fast_load's bounded pinned ring (8 readers, exact bytes) instead of one
+ # pageable copy per tensor. "0" = per-tensor copies.
+@@ -535,11 +535,23 @@ def _on_rocm() -> bool:
+     return is_rocm_torch(torch)
+ 
+ 
++def _defer_partial_min_bytes() -> int:
++    """On a small PC the up-front pin stops at its budget before the last blocks, which then stream unpinned."""
++    from .video_minimax_h3 import H3_RELEASED_SET_MIN_GB, h3_small_host
++
++    try:
++        small = h3_small_host()
++    except Exception:  # noqa: BLE001 -- unreadable RAM keeps the up-front pin
++        small = False
++    least = H3_DEFER_PARTIAL_MIN_BYTES
++    return min(least, int(H3_RELEASED_SET_MIN_GB * 1e9)) if small else least
++
++
+ def h3_deferred_prefix(
+     top_bytes: int, block_bytes: list, budget_bytes: int
+ ) -> Optional[tuple[int, int]]:
+     """(blocks, bytes with the top-level group) a pin deferral covers within ``budget_bytes``: every block, or a
+-    resident prefix of at least ``H3_DEFER_PARTIAL_MIN_BYTES``; None keeps the up-front pin."""
++    resident prefix of at least ``_defer_partial_min_bytes``; None keeps the up-front pin."""
+     left = int(budget_bytes) - int(top_bytes)
+     if left < 0 or not block_bytes:
+         return None
+@@ -549,7 +561,7 @@ def h3_deferred_prefix(
+         n += 1
+     held = sum(block_bytes[:n])
+     if n < len(block_bytes) and (
+-        not _env_on(H3_DEFER_PARTIAL_PIN_ENV) or held < H3_DEFER_PARTIAL_MIN_BYTES or _on_rocm()
++        not _env_on(H3_DEFER_PARTIAL_PIN_ENV) or held < _defer_partial_min_bytes() or _on_rocm()
+     ):
+         return None
+     return n, int(top_bytes) + held
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 29640a5a70..f78e2629f1 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -2771,6 +2771,13 @@ def _replay_preserve_thinking(llama_backend, payload, messages):
+     )
+ 
+ 
++def _with_thoughts_that_fit(llama_backend, payload, body: dict) -> dict:
++    rule = getattr(llama_backend, "_with_thoughts_that_fit", None)
++    if rule is None or payload.preserve_thinking is not None:
++        return body
++    return rule(body)
++
++
+ def _without_promoted_thought_echo(llama_backend, payload, messages):
+     """Before admission counts it, so the duplicate is neither reserved for nor forwarded."""
+     strip = getattr(llama_backend, "_without_promoted_thought_echo", None)
+@@ -2814,6 +2821,16 @@ def _count_gguf_admission_prompt(
+                 _continue_final_message(payload, thought = True)
+                 and trailing_assistant_resume_kind(messages) is not None
+             )
++            if _rolling_context_policy(payload) is None:
++                template_kwargs = _with_thoughts_that_fit(
++                    llama_backend,
++                    payload,
++                    {
++                        "messages": text_messages,
++                        "tools": tools,
++                        "chat_template_kwargs": template_kwargs,
++                    },
++                )["chat_template_kwargs"]
+         else:
+             template_kwargs = prepared_body.get("chat_template_kwargs")
+             continue_final = bool(prepared_body.get("continue_final_message"))
+@@ -4958,6 +4975,8 @@ def _sf_rendered_features(
+     ):
+         return _detect_safetensors_features(backend, shipped, **kwargs), shipped
+     features = _detect_safetensors_features(backend, override, **kwargs)
++    if features.pop("adds_earlier_thoughts", False):
++        features["preserve_thinking_default"] = False
+     if features.get("supports_tools") or model_info.get("is_vision"):
+         return features, override
+     fallback = _detect_safetensors_features(backend, shipped, **kwargs)
+@@ -4974,6 +4993,45 @@ def _fill_preserve_thinking(payload, flags) -> None:
+         payload.preserve_thinking = True
+ 
+ 
++async def _fill_preserve_thinking_that_fits(
++    backend, payload, info, flags, messages, system_prompt, *, counts: bool
++) -> None:
++    if payload.preserve_thinking is None and flags.get("adds_earlier_thoughts"):
++        if info.get("chat_template_override_requested") and not info.get(
++            "chat_template_override_reason"
++        ):
++            return
++        window = info.get("context_length")
++        if (
++            _rolling_context_policy(payload) is None
++            and window
++            and any(message.get("reasoning_content") for message in messages)
++        ):
++            # An engine refuses a prompt over its window, and not every one can count.
++            if not counts or is_managed_engine(info.get("engine")):
++                return
++            # No token is shorter than a character of this, so a short request is not counted.
++            size = len(json.dumps([messages, system_prompt, payload.tools], default = str))
++            if size > window // 2:
++                try:
++                    size, _ = await asyncio.to_thread(
++                        backend.count_chat_tokens,
++                        messages,
++                        system_prompt,
++                        tools = payload.tools,
++                        enable_thinking = payload.enable_thinking,
++                        reasoning_effort = payload.reasoning_effort,
++                        preserve_thinking = True,
++                    )
++                except Exception:
++                    logger.debug(
++                        "Counting a prompt with its earlier thoughts failed", exc_info = True
++                    )
++            if size > window // 2:
++                return
++    _fill_preserve_thinking(payload, flags)
++
++
+ def _detect_safetensors_features(
+     backend,
+     chat_template: Optional[str],
+@@ -5838,6 +5896,14 @@ async def _anthropic_studio_prompt(llama_backend, payload, request, messages, se
+     return await asyncio.to_thread(restore_replayed_tool_results, messages), server_tools
+ 
+ 
++# Tokens, characters and digest of the last requests counted with earlier thoughts; never their text.
++_anthropic_counts: collections.deque[tuple[int, int, str]] = collections.deque(maxlen = 8)
++
++
++def _digest_of(text: str) -> str:
++    return _hashlib.sha256(text.encode()).hexdigest()
++
++
+ async def _anthropic_messages_that_fit(
+     llama_backend, payload, request, messages, client_tools, server_tools, translate
+ ):
+@@ -5860,8 +5926,14 @@ async def _anthropic_messages_that_fit(
+             llama_backend, payload, request, messages, server_tools
+         )
+     images = _anthropic_image_allowance(llama_backend, messages)
+-    # No token is shorter than a character of this, so a short request is not counted.
+-    if len(json.dumps([prompt, tools])) + images <= room:
++    # Short requests, or ones adding little to a counted one, are not counted: no token is under a character.
++    model = [getattr(llama_backend, "model_identifier", None), _anthropic_reasoning_args(payload)]
++    text = json.dumps([*model, tools, prompt])[:-2]
++    spare = room - images - 2 - len(text)
++    if spare >= 0 or any(
++        length <= len(text) and counted - length <= spare and _digest_of(text[:length]) == digest
++        for counted, length, digest in list(_anthropic_counts)
++    ):
+         return messages
+     try:
+         args = await _resolved_anthropic_reasoning_args_async(llama_backend, payload, prompt)
+@@ -5874,6 +5946,7 @@ async def _anthropic_messages_that_fit(
+                 chat_template_kwargs = _anthropic_count_template_kwargs(llama_backend, args),
+             )
+         )
++        _anthropic_counts.append((count, len(text), _digest_of(text)))
+         if count + images <= room:
+             return messages
+     except Exception:
+@@ -42739,7 +42812,15 @@ async def produce_openai_chat_completions(
+             )
+         from routes.managed_engine_chat import managed_tool_chat
+ 
+-        _fill_preserve_thinking(payload, _sf_model_info.get("reasoning_flags"))
++        await _fill_preserve_thinking_that_fits(
++            backend,
++            payload,
++            _sf_model_info,
++            _sf_model_info.get("reasoning_flags") or {},
++            chat_messages,
++            system_prompt,
++            counts = False,
++        )
+ 
+         response = await managed_tool_chat(
+             payload,
+@@ -42930,7 +43011,15 @@ async def produce_openai_chat_completions(
+             prefer_tool_use = False,
+         )
+ 
+-    _fill_preserve_thinking(payload, _sf_features)
++    await _fill_preserve_thinking_that_fits(
++        backend,
++        payload,
++        _sf_model_info,
++        _sf_features,
++        chat_messages,
++        system_prompt,
++        counts = not (_sf_has_any_image or _video_clips or _sf_audios or _sf_server_tool_intent),
++    )
+     # The safetensors thinking mode is only known from the template classified above.
+     if _sf_features.get("supports_reasoning"):
+         _fill_recommended_sampling_openai(
+@@ -52039,8 +52128,16 @@ async def _mlx_count_chat_tokens(
+     _refuse_resident_count(entry)
+     managed = is_managed_engine(entry.get("engine"))
+     # A managed engine declines to count with the field, so set it only where it changes the prompt.
+-    if not managed or any(m.reasoning_content for m in payload.messages):
+-        _fill_preserve_thinking(payload, _sf_rendered_features(backend, entry)[0])
++    if managed and any(m.reasoning_content for m in payload.messages):
++        await _fill_preserve_thinking_that_fits(
++            backend,
++            payload,
++            entry,
++            _sf_rendered_features(backend, entry)[0],
++            [{"reasoning_content": m.reasoning_content} for m in payload.messages],
++            "",
++            counts = False,
++        )
+     if entry.get("engine") == "sglang":
+         raise HTTPException(
+             status_code = 503,
+@@ -52324,10 +52421,20 @@ async def _mlx_count_chat_tokens(
+     # The same normalization the completion applies before it renders.
+     _normalize_chat_reasoning_controls(payload)
+     if not managed:
++        _features, _template = _sf_rendered_features(backend, entry, tools = _tools_to_use)
+         payload.enable_thinking, payload.reasoning_effort = _fit_reasoning_effort_to_features(
+-            payload.enable_thinking,
+-            payload.reasoning_effort,
+-            *_sf_rendered_features(backend, entry, tools = _tools_to_use),
++            payload.enable_thinking, payload.reasoning_effort, _features, _template
++        )
++        await _fill_preserve_thinking_that_fits(
++            backend,
++            payload,
++            entry,
++            _features,
++            messages,
++            system_prompt,
++            counts = not (
++                _renders_media or _tools_on or _explicit_studio_tool_loop_requested(payload)
++            ),
+         )
+     # Re-check right before taking the orchestrator lock: a chat may have started since entry.
+     if model_slots.routed_generation_count() > 0:
+@@ -52537,6 +52644,7 @@ def _count_chat_context_tokens(
+         _compaction_fit_kwargs,
+         _conversation_recall_reserve,
+         _fit_with_instruction_pins,
++        _may_show_earlier_thoughts,
+         _memory_tool_withheld,
+         _sticky_compaction_details,
+     )
+@@ -52581,7 +52689,7 @@ def _count_chat_context_tokens(
+             can_reset = can_reset,
+             compaction_headroom_ratio = ratio,
+         )
+-        if sticky > 0:
++        if sticky > 0 or recap.get("sticky_thoughts"):
+             fitted, truncation = _fit_with_instruction_pins(
+                 messages,
+                 context_length = context_length,
+@@ -52591,6 +52699,9 @@ def _count_chat_context_tokens(
+                 sticky_is_checkpoint = checkpoint,
+                 sticky_manual = manual,
+                 **recap,
++                thoughts_first = _may_show_earlier_thoughts(
++                    backend, (template_kwargs or {}).get("preserve_thinking")
++                ),
+                 thread_id = thread_id,
+                 reserve_tokens = _conversation_recall_reserve(thread_id),
+                 can_reset = can_reset,
+@@ -52950,6 +53061,14 @@ async def chat_count_tokens(
+         await asyncio.to_thread(_replay_preserve_thinking, llama_backend, payload, openai_messages),
+     )
+     _template_kwargs = _with_extra_chat_template_kwargs(payload, _template_kwargs)
++    if _takes_passthrough or _rolling_context_policy(payload) is None:
++        _priced = {
++            "messages": openai_messages,
++            "tools": openai_tools,
++            "chat_template_kwargs": _template_kwargs,
++        }
++        _priced = await asyncio.to_thread(_with_thoughts_that_fit, llama_backend, payload, _priced)
++        _template_kwargs = _priced["chat_template_kwargs"]
+ 
+     # Another tab's load can swap the tokenizer unseen by the caller's guard, so report the id.
+     _tokenizer_model = _llama_status_checkpoint_id(llama_backend)
+@@ -57540,7 +57659,7 @@ def _build_openai_passthrough_body(
+         # llama-server rejects both flags set true.
+         body["continue_final_message"] = True
+         body["add_generation_prompt"] = False
+-    return body
++    return _with_thoughts_that_fit(llama_backend, payload, body)
+ 
+ 
+ def _thought_budget_applies(body: dict, llama_backend) -> bool:
+@@ -57639,6 +57758,7 @@ async def _build_openai_passthrough_body_async(
+     if (
+         _request_has_image(payload)
+         or _preserve_probe_pending(llama_backend)
++        or getattr(llama_backend, "_adds_earlier_thoughts", False)
+         or _has_late_system_turn(payload.messages)
+         or is_ollama_manifest_ref(getattr(llama_backend, "model_identifier", None) or "")
+     ):
+diff --git a/studio/backend/tests/test_claw_service.py b/studio/backend/tests/test_claw_service.py
+index 680e57f49c..baaf91c2e7 100644
+--- a/studio/backend/tests/test_claw_service.py
++++ b/studio/backend/tests/test_claw_service.py
+@@ -4,6 +4,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import re
+ import time
+ import uuid
+@@ -907,16 +908,23 @@ async def test_a_memory_change_leaves_the_sent_prompt_as_it_was(claw):
+     assert "Kanaalweg 82" in system and "Tulpstraat" not in system
+ 
+ 
+-async def test_a_compaction_brings_the_memory_up_to_date(claw, monkeypatch):
+-    from core.claw import memory_view
+-
++@pytest.mark.parametrize("dropped", [4, 0])
++async def test_a_compaction_brings_the_memory_up_to_date(claw, dropped):
+     service, script, _ = claw
+     await _send_in_window(service, "Hello")
+     workspace._write("USER.md", "- Home address: Kanaalweg 82\n")
+-    monkeypatch.setattr(memory_view, "_compacted_at", lambda thread_id: [4, "x"])
++    cut = {"boundary_messages": dropped, "boundary_anchor": "x", "boundary_thoughts": 2}
++    with studio_db.connection() as conn:
++        conn.execute(
++            "UPDATE chat_messages SET metadata_json ="
++            " json_set(metadata_json, '$.contextTruncation', json(?)) WHERE role = 'assistant'",
++            (json.dumps(cut),),
++        )
+     await _send_in_window(service, "And now?")
+     messages = script.calls[-1]["messages"]
+-    assert "Kanaalweg 82" in messages[0]["content"] and "Now in" not in messages[-1]["content"]
++    # Only thoughts left the prompt: its start stays, and the change comes with the message.
++    shown = [part for part in (0, -1) if "Kanaalweg 82" in messages[part]["content"]]
++    assert shown == ([0] if dropped else [-1])
+ 
+ 
+ async def test_the_owners_earlier_words_come_with_a_question(claw):
+diff --git a/studio/backend/tests/test_diffusion_minimax_h3_image.py b/studio/backend/tests/test_diffusion_minimax_h3_image.py
+index 1178a24d44..8b87e3e538 100644
+--- a/studio/backend/tests/test_diffusion_minimax_h3_image.py
++++ b/studio/backend/tests/test_diffusion_minimax_h3_image.py
+@@ -97,6 +97,74 @@ def pipe(h3i, release):
+     return h3i.load_minimax_h3_image_pipeline(str(root), device = "cpu", text_encoder = te)
+ 
+ 
++def test_a_resident_load_frees_pages_again_once_its_files_are_read(h3i, release, monkeypatch):
++    """Ryzen AI Max, Windows: the encoder and the decoder take their card memory before their files are read, and the
++    picture's own memory gets pages of its own (42 instead of 46 to 64 s per 2048 px picture)."""
++    import contextlib
++
++    events = []
++
++    def upload(
++        modules,
++        device,
++        logger = None,
++        shared_radeon = False,
++    ):
++        events.append((type(modules[0]).__name__, shared_radeon))
++        return contextlib.nullcontext(0)
++
++    monkeypatch.setattr(h3i, "mapped_upload", upload)
++    monkeypatch.setattr(
++        h3i, "make_room_for_load", lambda mib, *_a, check, **_k: events.append(round(mib))
++    )
++    root, _ref, te = release
++    pipe = h3i.load_minimax_h3_image_pipeline(str(root), device = "cpu", text_encoder = te)
++    plan = pipe._unsloth_h3_plan
++    mib = lambda gb: round(gb * 1e9 / 2**20)  # noqa: E731
++    assert plan.placement == h3i.PLACE_RESIDENT
++    assert events[1:] == [
++        (type(te).__name__, True),
++        mib(plan.vae_gb + h3i.activation_gb(2048, 2048)),
++        (type(pipe.vae).__name__, True),
++    ]
++    assert events[0] > events[2]  # all weights first
++    # an encoder that is read again for each prompt keeps the copy it had
++    events.clear()
++    h3i._place_text_encoder(pipe, te, plan, "cpu", per_prompt = True)
++    assert events == [(type(te).__name__, False)]
++
++
++def test_a_stop_while_pages_are_freed_again_lets_go_of_the_model(h3i, release, monkeypatch):
++    import gc
++    import weakref
++
++    from core.inference.diffusion_failed_load_cleanup import clear_exception_frames
++
++    calls, built = [], []
++    vae_of = h3i.load_h3_image_vae
++
++    def vae(*args, **kwargs):
++        module = vae_of(*args, **kwargs)
++        built.append(weakref.ref(module))
++        return module
++
++    def room(*_args, check, **_kwargs):
++        calls.append(1)
++        if len(calls) == 2:
++            raise RuntimeError("Diffusion load was cancelled.")
++
++    monkeypatch.setattr(h3i, "load_h3_image_vae", vae)
++    monkeypatch.setattr(h3i, "make_room_for_load", room)
++    root, _ref, te = release
++    with pytest.raises(RuntimeError, match = "cancelled") as stopped:
++        h3i.load_minimax_h3_image_pipeline(str(root), device = "cpu", text_encoder = te)
++    assert len(calls) == 2
++    clear_exception_frames(stopped.value)
++    del stopped
++    gc.collect()
++    assert [ref() for ref in built] == [None]
++
++
+ def test_vendored_files_match_the_manifest():
+     manifest = json.loads(
+         (_BACKEND / "vendor" / "diffusers_minimax_h3_image_manifest.json").read_text(
+diff --git a/studio/backend/tests/test_h3_released_host_floor.py b/studio/backend/tests/test_h3_released_host_floor.py
+index 65a0216cbd..6cb3861f10 100644
+--- a/studio/backend/tests/test_h3_released_host_floor.py
++++ b/studio/backend/tests/test_h3_released_host_floor.py
+@@ -23,6 +23,7 @@ from core.inference import video_minimax_h3_residency as residency_mod  # noqa:
+ from core.inference.diffusion_memory import DeviceMemory  # noqa: E402
+ from test_h3_video_carve_out_host_ram import _Admitted, _cuda_torch  # noqa: E402
+ from test_h3_video_preload_host_ram import GB, H3, _target, host  # noqa: E402,F401
++from utils.paths import path_utils  # noqa: E402
+ from test_video_backend import (  # noqa: E402,F401
+     _FakeComponentsManager,
+     _FakeModularPipeline,
+@@ -39,6 +40,7 @@ def _linux_nvidia(monkeypatch):
+     monkeypatch.delenv(ENV, raising = False)
+     monkeypatch.setattr(platform, "system", lambda: "Linux")
+     monkeypatch.setattr(diffusion_memory, "_torch_is_rocm", lambda torch: False)
++    monkeypatch.setattr(path_utils, "_is_wsl", lambda: False)
+ 
+ 
+ @pytest.fixture
+@@ -65,6 +67,13 @@ def test_a_32_gb_pc_with_a_24_or_32_gb_card_may_load(host, card, total_mib):
+     _gate()
+ 
+ 
++@pytest.mark.parametrize("total_mib", [15849, 16303, 16376])  # RTX 5060 Ti, 5080, 4060 Ti / 4080
++def test_a_32_gb_pc_with_a_16_gb_card_may_load(host, card, total_mib):
++    host(total_gb = 33.4, available_gb = 29.0)
++    card(total_mib)
++    _gate()
++
++
+ def test_a_lora_loads_where_the_model_does(host, card):
+     host(total_gb = 33.4, available_gb = 29.0)
+     card(24576)
+@@ -136,17 +145,24 @@ def test_the_plan_the_page_downloads_first_says_so_too(
+     assert ("about 40 GB of system RAM" in plan.get("incompatible_reason", "")) is refused
+ 
+ 
+-def test_ram_that_other_programs_hold_does_not_count(host, card):
++@pytest.mark.parametrize("total_mib, needs", [(24576, 26), (16376, 29)])
++def test_ram_that_other_programs_hold_does_not_count(host, card, total_mib, needs):
+     host(total_gb = 33.4, available_gb = 22.0)
+-    card(24576)
+-    with pytest.raises(RuntimeError, match = r"about 26 GB of free system RAM.*22\.5 GB of 33\.4"):
++    card(total_mib)
++    with pytest.raises(
++        RuntimeError, match = rf"about {needs} GB of free system RAM.*22\.5 GB of 33\.4"
++    ):
+         _gate()
+ 
+ 
+ @pytest.mark.parametrize(
+     "total_gb, total_mib, kwargs, system",
+     [
+-        (33.4, 16376, {}, "Linux"),  # 16 GB card: too few blocks stay on it
++        (33.4, 12288, {}, "Linux"),  # 12 GB card: too few blocks stay on it
++        (33.4, 16376, {}, "40 GB set"),
++        (33.4, 16376, {}, "WSL2"),
++        (33.4, 16376, {}, "Windows"),
++        (33.4, 16376, {}, "AMD"),
+         (25.2, 24576, {}, "Linux"),  # 24 GB of RAM: no such load was measured
+         (33.4, 98304, {}, "Linux"),  # placed whole, not block by block
+         (33.4, 24576, {"transformer_quant": "none"}, "Linux"),
+@@ -164,6 +180,10 @@ def test_every_other_small_host_is_refused_as_before(
+     card(total_mib)
+     if system == "switch":
+         monkeypatch.setenv(ENV, "0")
++    if system == "40 GB set":
++        monkeypatch.setenv(vmh3.H3_HOST_RELEASED_SET_ENV, "0")
++    if system == "WSL2":
++        monkeypatch.setattr(path_utils, "_is_wsl", lambda: True)
+     if system == "merged LoRA":
+         monkeypatch.setenv(v.video_lora.SIDE_BRANCH_ENV, "0")
+     monkeypatch.setattr(diffusion_memory, "_torch_is_rocm", lambda torch: system == "AMD")
+@@ -177,7 +197,8 @@ def test_every_other_small_host_is_refused_as_before(
+     [
+         (24.8, True, {}, None),  # the RTX 3090's log
+         # another program holds part of the card
+-        (14.0, True, {}, "36 GB of free system RAM with the 14 GB free"),
++        (14.0, True, {}, "30 GB of free system RAM with the 14 GB free"),
++        (11.0, True, {}, "39 GB of free system RAM with the 11 GB free"),
+         (24.8, False, {}, "40 GB of free system RAM"),  # a hosted component fell back to bf16
+         (None, True, {}, None),
+         (14.0, True, {"total_gb": 67.4}, None),
+@@ -202,7 +223,7 @@ def test_the_loras_own_memory_counts(host, monkeypatch):
+     free = int(24.8 * GB)
+     v._h3_refuse_unreleased_load(_target(), True, free, int(0.7 * GB))
+     with pytest.raises(RuntimeError, match = "about 29 GB of free system RAM"):
+-        v._h3_refuse_unreleased_load(_target(), True, free, 4 * GB)
++        v._h3_refuse_unreleased_load(_target(), True, free, int(9.7 * GB))
+ 
+ 
+ def test_side_branch_bytes(tmp_path):
+@@ -305,6 +326,95 @@ def test_the_default_clip_renders(host, fake_runtime, monkeypatch, lora_gb, bloc
+     assert residency.moves == [(32, blocks)]
+ 
+ 
++@pytest.mark.parametrize(
++    "size, blocks", [((864, 480, 124), 15), ((960, 544, 124), 14), ((1344, 768, 124), None)]
++)
++def test_a_16_gb_card_renders_on_a_32_gb_pc(host, fake_runtime, monkeypatch, size, blocks):
++    host(total_gb = 33.3, available_gb = 8.0, held_gb = 21.6)
++    residency = _Residency(on_card = 7)
++    if blocks is None:  # too few blocks stay on the card for this size
++        with pytest.raises(RuntimeError, match = "needs about 37 GB available system RAM"):
++            _render(monkeypatch, residency, *size, usable_gb = 15.6)
++        return
++    with pytest.raises(_Admitted):
++        _render(monkeypatch, residency, *size, usable_gb = 15.6)
++    assert residency.moves == [(7, blocks)]
++    monkeypatch.setenv(vmh3.H3_HOST_RELEASED_SET_ENV, "0")
++    with pytest.raises(RuntimeError, match = "GB available system RAM"):
++        _render(monkeypatch, _Residency(on_card = 7), *size, usable_gb = 15.6)
++
++
++@pytest.mark.parametrize(
++    "total_gb, env, system, size",
++    [
++        (33.3, {}, "Linux", (864, 480)),
++        (67.4, {}, "Linux", (1024, 1024)),
++        (33.3, {"UNSLOTH_H3_HOST_RELEASED_SET": "0"}, "Linux", (1024, 1024)),
++        (33.3, {ENV: "0"}, "Linux", (1024, 1024)),
++        (33.3, {}, "Windows", (1024, 1024)),
++    ],
++)
++def test_a_small_host_loads_with_the_blocks_of_the_default_clip_on_the_card(
++    host, monkeypatch, total_gb, env, system, size
++):
++    """The load gate counts on the default clip's released copies, so the load itself has to release them."""
++    host(total_gb = total_gb, available_gb = 28.0)
++    monkeypatch.setattr(platform, "system", lambda: system)
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    asked = []
++
++    def budget(residency, device, *, width, height, **_kwargs):
++        asked.append((width, height))
++        return 0
++
++    monkeypatch.setattr(v, "_h3_residency_budget_bytes", budget)
++    v._h3_resident_pin_deferral(
++        H3,
++        types.SimpleNamespace(parameters = list, buffers = list),
++        "cuda",
++        te_streamed = True,
++        te_scheme = "int8",
++    )
++    assert asked == [size]
++
++
++@pytest.mark.parametrize("total_gb, deferred", [(33.3, (15, TOP + 15 * BLOCK)), (67.4, None)])
++def test_a_small_host_does_not_pin_the_blocks_a_16_gb_card_keeps(
++    host, monkeypatch, total_gb, deferred
++):
++    host(total_gb = total_gb, available_gb = 28.0)
++    monkeypatch.setattr(residency_mod, "_on_rocm", lambda: False)
++    budget = int(6.8 * GB)  # what the default clip leaves of a 16 GB card
++    assert residency_mod.h3_deferred_prefix(TOP, [BLOCK] * 50, budget) == deferred
++
++
++def test_never_above_the_limit_of_before_and_falls_with_what_the_card_keeps(host):
++    released = [n / 10 for n in range(0, 205)]
++    before = [40.0 - r for r in released]
++    for clip_gb in (0.0, 0.3, 0.9, 5.0):
++        _small_host(host)
++        now = [vmh3.h3_released_host_ram_gb(r, clip_gb) for r in released]
++        assert all(a <= b for a, b in zip(now, before))
++        assert now == sorted(now, reverse = True)
++        host(total_gb = 67.4, available_gb = 29.0)  # its load pins every block first
++        assert [vmh3.h3_released_host_ram_gb(r, clip_gb) for r in released] == before
++
++
++def test_long_clips_count_their_frames(host):
++    _small_host(host)
++    assert vmh3.h3_clip_beyond_default_gb(864, 480, 124) == 0.0
++    longest = vmh3.h3_clip_beyond_default_gb(1344, 768, 345)
++    assert longest == pytest.approx(0.914, abs = 0.01)
++    assert vmh3.h3_released_host_ram_gb(4.0, longest) == pytest.approx(31.8, abs = 0.1)
++    assert vmh3.h3_released_host_ram_gb(4.0, 50.0) == 36.0
++    assert vmh3.h3_released_host_ram_gb(0.0) == 40.0
++    assert vmh3.h3_released_host_ram_gb(3.9) == pytest.approx(36.1)
++    # 24 and 32 GB cards keep today's price for the default clip
++    assert vmh3.h3_released_host_ram_gb(14.0) == 26.0
++    assert vmh3.h3_released_host_ram_gb(19.3) == pytest.approx(20.7)
++
++
+ @pytest.mark.parametrize("roomy", [False, True])
+ def test_a_clip_that_needs_blocks_back_in_ram_is_refused_before_they_move(
+     host, fake_runtime, monkeypatch, roomy
+@@ -317,7 +427,7 @@ def test_a_clip_that_needs_blocks_back_in_ram_is_refused_before_they_move(
+         assert residency.moves == [(39, 11)]
+         return
+     _small_host(host)
+-    with pytest.raises(RuntimeError, match = "needs about 36 GB available system RAM"):
++    with pytest.raises(RuntimeError, match = "needs about 32 GB available system RAM"):
+         _render(monkeypatch, residency, 1344, 768, 345)
+     assert residency.moves == []
+ 
+@@ -356,13 +466,23 @@ def test_the_picker_offers_it_on_nvidia_only(host, monkeypatch):
+         monkeypatch.delenv(name, raising = False)
+     monkeypatch.setenv("UNSLOTH_H3_DIFFUSERS_12GB_TIER", "0")
+     usual = vmh3.h3_diffusers_fit_tiers()
+-    (row,) = vmh3.h3_diffusers_fit_tiers(nvidia = True)[len(usual) :]
++    rows = vmh3.h3_diffusers_fit_tiers(nvidia = True)[len(usual) :]
+     gib = 1024**3 / GB
+-    floor = vmh3.H3_DIFFUSERS_HOST_RAM_STREAMED_SET_GB
+-    assert (
+-        floor - vmh3.h3_predicted_released_gb(row["gpu_gb"] * gib)
+-        <= row["system_ram_gb"] * gib + 0.5
+-    )
++    # what the smallest card of each row reads as in torch: RTX 4090, RTX 5060 Ti 16 GB
++    for row, card_gib in zip(rows, (24564 / 1024, 15849 / 1024), strict = True):
++        assert row["gpu_gb"] < card_gib
++        released = vmh3.h3_predicted_released_gb(card_gib * gib)
++        assert vmh3.h3_released_host_ram_gb(released) <= row["system_ram_gb"] * gib + 0.5
++    with monkeypatch.context() as m:
++        m.setenv(vmh3.H3_HOST_RELEASED_SET_ENV, "0")
++        assert vmh3.h3_diffusers_fit_tiers(nvidia = True)[len(usual) :] == rows[:1]
++    assert vmh3.h3_diffusers_fit_tiers(nvidia = True, laptop = True)[len(usual) :] == rows[:1]
++    host(total_gb = 67.4, available_gb = 29.0)
++    assert vmh3.h3_diffusers_fit_tiers(nvidia = True)[len(usual) :] == rows[:1]
++    host(total_gb = 33.4, available_gb = 29.0)
++    with monkeypatch.context() as m:
++        m.setattr(path_utils, "_is_wsl", lambda: True)
++        assert vmh3.h3_diffusers_fit_tiers(nvidia = True)[len(usual) :] == rows[:1]
+     host(total_gb = 30.1, available_gb = 29.0)  # the load refuses this PC
+     assert vmh3.h3_diffusers_fit_tiers(nvidia = True) == usual
+     host(total_gb = 32.0, available_gb = 28.0)
+@@ -407,7 +527,7 @@ def test_unload_after_a_refused_clip_frees_the_model(host, fake_runtime, monkeyp
+     backend, weights, cleared = _loaded(
+         monkeypatch, _Residency(on_card = 39), vmh3.h3_host_ram_shortfall
+     )
+-    with pytest.raises(RuntimeError, match = "needs about 36 GB") as refused:
++    with pytest.raises(RuntimeError, match = "needs about 32 GB") as refused:
+         backend.generate(prompt = "a fox", steps = 2, width = 1344, height = 768, num_frames = 345)
+     del refused
+     backend.unload()
+diff --git a/studio/backend/tests/test_kept_thoughts_routes.py b/studio/backend/tests/test_kept_thoughts_routes.py
+index 226c1d4cc2..73d2c56860 100644
+--- a/studio/backend/tests/test_kept_thoughts_routes.py
++++ b/studio/backend/tests/test_kept_thoughts_routes.py
+@@ -1,8 +1,6 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""A template that keeps every earlier thought gets it on every route."""
+-
+ import asyncio
+ 
+ import pytest
+@@ -17,11 +15,17 @@ from routes import inference as inf
+ from studio.backend.tests.test_anthropic_messages import _mock_backend
+ 
+ THOUGHT = "the fault is in line 41"
+-# As NemoChonk's, Kimi-K3's or MiniMax-M3's: every earlier thought stays, and there is no switch.
+-TEMPLATE = (
+-    "{% for m in messages %}{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>"
+-    "{% endif %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}"
++_TURNS = (
++    "{% for m in messages %}{% if m.reasoning_content and KEEP %}<think>{{ m.reasoning_content }}"
++    "</think>{% endif %}{{ m.content }}{% endfor %}"
+ )
++_SWITCH = _TURNS.replace("KEEP", "preserve_thinking | default(false)")
++TEMPLATES = {
++    "switch": _SWITCH + "{% if enable_thinking %}<think>{% endif %}",
++    "always thinks": _SWITCH + "<think>",
++    "always keeps": _TURNS.replace("KEEP", "true") + "{% if enable_thinking %}<think>{% endif %}",
++}
++ALWAYS_KEEPS = TEMPLATES["always keeps"]
+ _USER = [{"role": "user", "content": "q1"}, {"role": "user", "content": "q2"}]
+ REQUESTS = {
+     "/v1/chat/completions": {
+@@ -61,12 +65,17 @@ REQUESTS = {
+ }
+ 
+ 
+-def _prompt(monkeypatch, route, request):
+-    flags = detect_reasoning_flags(TEMPLATE, "org/model")
++def _prompt(
++    monkeypatch,
++    route,
++    request,
++    template = ALWAYS_KEEPS,
++):
++    flags = detect_reasoning_flags(template, "org/model")
+     seen = {}
+ 
+     def generate(messages = None, **kwargs):
+-        seen["messages"] = messages
++        seen.update(messages = messages, preserve = kwargs.get("preserve_thinking"))
+         yield "done"
+ 
+     async def switch(*args, **kwargs):
+@@ -86,12 +95,25 @@ def _prompt(monkeypatch, route, request):
+         response = client.post(route, json = {"model": "m", **request})
+     assert response.status_code == 200, response.text
+ 
+-    return render_template_probe(TEMPLATE, messages = seen["messages"], enable_thinking = True)
++    preserve = seen["preserve"]
++    return render_template_probe(
++        template,
++        messages = seen["messages"],
++        enable_thinking = True,
++        preserve_thinking = flags["preserve_thinking_default"] if preserve is None else preserve,
++    )
+ 
+ 
++@pytest.mark.parametrize("kind", list(TEMPLATES))
+ @pytest.mark.parametrize("route", list(REQUESTS))
+-def test_an_earlier_thought_reaches_the_prompt(monkeypatch, route):
+-    assert THOUGHT in _prompt(monkeypatch, route, REQUESTS[route])
++@pytest.mark.parametrize("sent", [None, False])
++def test_an_earlier_thought_reaches_the_prompt(monkeypatch, route, kind, sent):
++    field = {} if sent is None else {"preserve_thinking": sent}
++    if route == "/v1/responses":
++        field = {"chat_template_kwargs": field}
++    prompt = _prompt(monkeypatch, route, {**REQUESTS[route], **field}, TEMPLATES[kind])
++    kept = sent is None or (kind == "always keeps" and route != "/v1/messages")
++    assert (THOUGHT in prompt) is kept
+ 
+ 
+ @pytest.mark.parametrize("signature", [{"signature": "from another server"}, {"signature": ""}, {}])
+@@ -142,7 +164,7 @@ def _tokens(prompt):
+ 
+ 
+ def _count(messages, *args, **kwargs):
+-    return _tokens(render_template_probe(TEMPLATE, messages = messages, enable_thinking = True))
++    return _tokens(render_template_probe(ALWAYS_KEEPS, messages = messages, enable_thinking = True))
+ 
+ 
+ @pytest.fixture
+@@ -151,7 +173,9 @@ def agent(monkeypatch):
+     sent = []
+ 
+     async def passthrough(llama_backend, openai_messages, *args, **kwargs):
+-        sent.append(render_template_probe(TEMPLATE, messages = openai_messages, enable_thinking = True))
++        sent.append(
++            render_template_probe(ALWAYS_KEEPS, messages = openai_messages, enable_thinking = True)
++        )
+         return JSONResponse({"content": [], "usage": {}})
+ 
+     async def switch(*args, **kwargs):
+@@ -243,6 +267,33 @@ def test_a_short_request_costs_no_count_and_a_failed_count_drops_the_thoughts(mo
+     assert fit() == "without" and counted
+ 
+ 
++def test_a_request_that_adds_little_to_a_counted_one_is_not_counted_again(monkeypatch):
++    counted = []
++    messages = [{"role": "user", "content": "digits 0123456789 " * 60}]
++    backend = _mock_backend(
++        monkeypatch,
++        count_chat_tokens = lambda rows, *a, **k: counted.append(rows) or len(str(rows)) // 3,
++        context_length = 1000,
++    )
++    payload = AnthropicMessagesRequest(max_tokens = 100, messages = _run(2))
++
++    async def without(preserve_thinking):
++        return "without"
++
++    def fit(rows, model = "a"):
++        backend.model_identifier = model
++        done = inf._anthropic_messages_that_fit(backend, payload, None, rows, None, None, without)
++        return asyncio.run(done) is rows, len(counted)
++
++    grown = [*messages, {"role": "user", "content": "more"}]
++    assert fit(messages) == (True, 1) and fit(grown) == (True, 1)
++    assert fit(grown, "b") == (True, 2)
++    assert fit([*messages, {"role": "user", "content": "x" * 900}]) == (True, 3)
++    assert fit([*messages, {"role": "user", "content": "x" * 1900}]) == (False, 4)
++    assert fit([{"role": "user", "content": "other"}, *messages]) == (True, 5)
++    assert "0123456789" not in str(inf._anthropic_counts)
++
++
+ @pytest.mark.parametrize("pictures, kept", [(1, True), (8, False)])
+ def test_a_picture_costs_its_tokens_not_its_text(monkeypatch, pictures, kept):
+     backend = _mock_backend(
+diff --git a/studio/backend/tests/test_launch_reasoning_flag.py b/studio/backend/tests/test_launch_reasoning_flag.py
+index 2dcbf7972d..d504860e56 100644
+--- a/studio/backend/tests/test_launch_reasoning_flag.py
++++ b/studio/backend/tests/test_launch_reasoning_flag.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import subprocess
+ import sys
+ import threading
+@@ -246,6 +247,9 @@ def _launched(
+     platform, is_wsl = OSES[os_label]
+     monkeypatch.setattr(llama_cpp.sys, "platform", platform, raising = False)
+     monkeypatch.setattr(llama_cpp, "_is_wsl", lambda: is_wsl, raising = False)
++    if not hasattr(os, "uname"):
++        machine = types.SimpleNamespace(machine = "x86_64")
++        monkeypatch.setattr(os, "uname", lambda: machine, raising = False)
+     monkeypatch.setitem(
+         sys.modules,
+         "torch",
+@@ -515,18 +519,22 @@ class TestThePreserveThinkingLaunchDefault:
+ 
+     def _preserve(self, tmp_path, monkeypatch, **kwargs):
+         kwargs.setdefault("model_identifier", QWEN38)
+-        backend, cmd = _launched(
+-            tmp_path, monkeypatch, os_label = "linux", vendor = "nvidia", modern = True, **kwargs
+-        )
++        kwargs.setdefault("os_label", "linux")
++        backend, cmd = _launched(tmp_path, monkeypatch, vendor = "nvidia", modern = True, **kwargs)
+         kwargs_json = json.loads(_reasoning_slice(cmd)[3])
+         assert kwargs_json["preserve_thinking"] is backend.preserve_thinking_default
+         return backend.preserve_thinking_default
+ 
++    @pytest.mark.parametrize("os_label", list(OSES))
+     @pytest.mark.parametrize("model_identifier", [QWEN38, "test"])
+     def test_a_models_own_template_decides_whatever_its_name(
+-        self, tmp_path, monkeypatch, model_identifier
++        self, tmp_path, monkeypatch, model_identifier, os_label
+     ):
+-        for template, kept in ((KEEPS_TEMPLATE, True), (DROPS_TEMPLATE, False)):
++        for template, kept in (
++            (KEEPS_TEMPLATE, True),
++            (DROPS_TEMPLATE, True),
++            (THINKING_TEMPLATE, False),
++        ):
+             assert (
+                 self._preserve(
+                     tmp_path,
+@@ -534,10 +542,21 @@ class TestThePreserveThinkingLaunchDefault:
+                     template = None,
+                     gguf_template = template,
+                     model_identifier = model_identifier,
++                    os_label = os_label,
+                 )
+                 is kept
+             )
+ 
++    @pytest.mark.parametrize("name", ["gemma-4.jinja", "gemma-4-edge.jinja"])
++    def test_one_that_keeps_only_the_thoughts_of_calls_stays_off(self, tmp_path, monkeypatch, name):
++        from core.inference.chat_templates import load_bundled_chat_template
++        assert not self._preserve(
++            tmp_path,
++            monkeypatch,
++            template = load_bundled_chat_template(name),
++            model_identifier = "unsloth/gemma-4-E2B-it-GGUF",
++        )
++
+     def test_a_template_that_always_thinks_is_launched_with_it_too(self, tmp_path, monkeypatch):
+         backend, cmd = _launched(
+             tmp_path,
+@@ -565,11 +584,24 @@ class TestThePreserveThinkingLaunchDefault:
+             vendor = "nvidia",
+             modern = True,
+             template = None,
+-            gguf_template = "<think></think>" + DROPS_TEMPLATE.replace("enable_thinking", "false"),
++            gguf_template = "<think></think>" + THINKING_TEMPLATE.replace("enable_thinking", "false"),
+         )
+         assert backend.reasoning_always_on and not backend.preserve_thinking_default
+         assert _reasoning_slice(cmd) == []
+ 
++    def test_a_users_own_template_decides_for_a_model_that_always_thinks(
++        self, tmp_path, monkeypatch
++    ):
++        _, cmd = _launched(
++            tmp_path,
++            monkeypatch,
++            os_label = "linux",
++            vendor = "nvidia",
++            modern = True,
++            template = "<think></think>" + DROPS_TEMPLATE.replace("enable_thinking", "false"),
++        )
++        assert json.loads(_reasoning_slice(cmd)[1]) == {"preserve_thinking": False}
++
+     def test_an_override_defaulting_off_turns_the_qwen38_default_off(self, tmp_path, monkeypatch):
+         assert not self._preserve(tmp_path, monkeypatch, template = DROPS_TEMPLATE)
+ 
+@@ -594,6 +626,29 @@ class TestThePreserveThinkingLaunchDefault:
+             extra_args = [flag],
+         )
+ 
++    @pytest.mark.parametrize(
++        "template, extra_args, added",
++        [
++            (DROPS_TEMPLATE, [], True),
++            (KEEPS_TEMPLATE, [], False),
++            (DROPS_TEMPLATE, ["--reasoning-preserve"], False),
++            ("<think></think>" + DROPS_TEMPLATE.replace("enable_thinking", "false"), [], False),
++        ],
++    )
++    def test_whose_default_it_is_is_known(self, tmp_path, monkeypatch, template, extra_args, added):
++        backend, _ = _launched(
++            tmp_path,
++            monkeypatch,
++            os_label = "linux",
++            vendor = "nvidia",
++            modern = True,
++            template = None,
++            gguf_template = template,
++            extra_args = extra_args,
++        )
++        assert backend.preserve_thinking_default
++        assert backend._adds_earlier_thoughts is added
++
+     def test_reasoning_preserve_turns_it_on_for_an_override(self, tmp_path, monkeypatch):
+         assert self._preserve(
+             tmp_path,
+diff --git a/studio/backend/tests/test_llama_cpp_connection_effort.py b/studio/backend/tests/test_llama_cpp_connection_effort.py
+index 648d80bd23..cde9e58acf 100644
+--- a/studio/backend/tests/test_llama_cpp_connection_effort.py
++++ b/studio/backend/tests/test_llama_cpp_connection_effort.py
+@@ -195,6 +195,13 @@ def test_a_renamed_model_reports_the_thinking_controls_of_its_template(
+     assert entry["reasoning"]["preserve_thinking_default"] is (template is QWEN4_TEMPLATE)
+ 
+ 
++def test_a_connection_keeps_thoughts_only_where_the_template_does_so_itself():
++    switch = QWEN4_TEMPLATE.replace("preserve_thinking | default(true)", "preserve_thinking")
++    for template, kept in ((QWEN4_TEMPLATE, True), (switch, False)):
++        [entry], _ = _capabilities([{"id": "m"}], {"m": template})
++        assert entry["reasoning"]["preserve_thinking_default"] is kept
++
++
+ @pytest.mark.parametrize(
+     "template,sent",
+     [(MISTRAL4_TEMPLATE, "none"), (NO_THINK_TEMPLATE, "no_think"), (EFFORT_ONLY_TEMPLATE, None)],
+diff --git a/studio/backend/tests/test_old_thoughts_first.py b/studio/backend/tests/test_old_thoughts_first.py
+new file mode 100644
+index 0000000000..189d801eac
+--- /dev/null
++++ b/studio/backend/tests/test_old_thoughts_first.py
+@@ -0,0 +1,349 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from core.inference import llama_cpp, prefix_boundary
++from core.inference.context_window import counted_without_thoughts, evicted_messages
++
++SYSTEM = {"role": "system", "content": "Be brief."}
++
++
++def _turn(
++    n,
++    thought = 400,
++    answer = 40,
++):
++    return [
++        {"role": "user", "content": f"question {n} " + "q" * 40},
++        {
++            "role": "assistant",
++            "content": f"answer {n} " + "a" * answer,
++            "reasoning_content": f"thought {n} " + "t" * thought,
++        },
++    ]
++
++
++def _chat(turns, **sizes):
++    rows = [SYSTEM]
++    for n in range(turns):
++        rows += _turn(n, **sizes)
++    return [*rows, {"role": "user", "content": f"question {turns}"}]
++
++
++def _render(messages):
++    return "".join(
++        f"<{m['role']}>{m.get('reasoning_content') or ''}|{m.get('content') or ''}"
++        + (json.dumps(m["tool_calls"]) if m.get("tool_calls") else "")
++        for m in messages
++    )
++
++
++def _render_without(messages):
++    return _render([{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages])
++
++
++def _fit(
++    messages,
++    window,
++    render = _render,
++    **kwargs,
++):
++    kwargs.setdefault("thoughts_first", True)
++    return llama_cpp._fit_context(
++        messages,
++        archive_health = {"degraded": False},
++        context_length = window,
++        max_tokens = None,
++        count_tokens = lambda rows: len(render(rows)),
++        **{"can_reset": True, **kwargs},
++    )
++
++
++def _thoughts(messages):
++    return [m["reasoning_content"].split()[1] for m in messages if m.get("reasoning_content")]
++
++
++def _window(messages, over = 0.95):
++    return int(len(_render(messages)) * over / 0.75)
++
++
++def test_the_oldest_thoughts_go_first_and_no_message_goes():
++    chat = _chat(6)
++    before = json.dumps(chat)
++    fitted, truncation = _fit(chat, _window(chat))
++    kept = _thoughts(fitted)
++    assert kept and kept == [str(n) for n in range(6)][-len(kept) :]
++    assert [m["content"] for m in fitted] == [m["content"] for m in chat]
++    assert truncation["fits"] and truncation["dropped_messages"] == 0
++    assert truncation["checkpoint_started"] is False
++    assert len(_render(fitted)) <= truncation["context_length"] * 0.75 * 0.75 + 1
++    assert evicted_messages(chat, fitted) == []
++    assert json.dumps(chat) == before
++
++
++def test_a_reset_chooses_as_if_the_thoughts_of_earlier_turns_were_gone():
++    chat = _chat(6, thought = 200, answer = 400)
++    window = _window(chat, 0.55)
++    fitted, truncation = _fit(chat, window)
++    bare = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in chat]
++    assert truncation["dropped_messages"] > 0 and truncation["kept_turns"] == 1
++    assert _thoughts(fitted) == []
++    assert _render(fitted) == _render(_fit(bare, window)[0])
++    assert _render(_fit(chat, window, **_saved(fitted, chat, truncation))[0]) == _render(fitted)
++
++
++def _render_switch(messages, keeps = True):
++    keeps = keeps and not counted_without_thoughts.get()
++    asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
++    return "".join(
++        f"<{m['role']}>"
++        + (
++            f"(({m.get('reasoning_content') or ''}))"
++            if m["role"] == "assistant" and (keeps or i > asked)
++            else ""
++        )
++        + (m.get("content") or "")
++        + (json.dumps(m["tool_calls"]) if m.get("tool_calls") else "")
++        for i, m in enumerate(messages)
++    )
++
++
++@pytest.mark.parametrize("can_reset", [True, False])
++@pytest.mark.parametrize("window", range(1500, 9000, 500))
++def test_keeping_thoughts_never_costs_a_message(window, can_reset):
++    def run(keeps):
++        prefix_boundary.clear()
++        chat, state, sent = [SYSTEM], {}, []
++        for n in range(24):
++            question, answer = _turn(n, thought = 150 + 90 * (n % 4), answer = 60 * (n % 5))
++            chat = [*chat, question]
++            rows, first, saved = chat, state, {}
++            for step in range(1 + 2 * (n % 3)):
++                if step:
++                    call = {
++                        "id": f"{n}-{step}",
++                        "type": "function",
++                        "function": {"name": "terminal", "arguments": "{}"},
++                    }
++                    run = [
++                        {**answer, "content": "", "tool_calls": [call]},
++                        {"role": "tool", "tool_call_id": call["id"], "content": f"r{step} " * 40},
++                    ]
++                    rows, chat = [*rows, *run], [*chat, *run]
++                rows, truncation = _fit(
++                    rows,
++                    window,
++                    lambda shown: _render_switch(shown, keeps),
++                    thoughts_first = keeps,
++                    can_reset = can_reset,
++                    **first,
++                )
++                first = {}
++                sent.append([(m["role"], m.get("content")) for m in rows])
++                saved.update(truncation or {})
++                if truncation:
++                    asked = next(i for i, m in enumerate(chat) if m is question)
++                    saved.update(llama_cpp._boundary_metadata(rows, chat[: asked + 1]))
++            state = _sticky(saved) if saved and can_reset else {}
++            chat = [*chat, answer]
++        return sent
++
++    assert run(True) == run(False)
++
++
++def test_a_template_that_keeps_only_the_thoughts_of_calls():
++    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
++
++    def render(messages):
++        return _render(
++            [m if m.get("tool_calls") else {**m, "reasoning_content": ""} for m in messages]
++        )
++
++    chat = _chat(6)
++    chat[2:2] = [
++        {**chat[2], "content": "", "tool_calls": [call]},
++        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
++    ]
++    window = int(len(render(chat)) * 0.95 / 0.75)
++    fitted, truncation = _fit(chat, window, render)
++    assert truncation["dropped_messages"] == 0
++    assert len(render(fitted)) < len(render(chat))
++
++
++@pytest.mark.parametrize("over", [0.5, 0.95, 1.2])
++def test_a_template_without_earlier_thoughts_and_a_chat_that_fits_change_nothing(over):
++    chat = _chat(6)
++    window = int(len(_render_without(chat)) * over / 0.75)
++    new = _fit(chat, window, _render_without)
++    old = _fit(chat, window, _render_without, thoughts_first = False)
++    assert new[1] == old[1] and _render_without(new[0]) == _render_without(old[0])
++    if over > 1:
++        assert new == (chat, None) and new[0] is chat
++
++
++def _saved(fitted, chat, truncation):
++    return _sticky({**truncation, **llama_cpp._boundary_metadata(fitted, chat)})
++
++
++def _sticky(saved):
++    return dict(
++        sticky_dropped = saved["boundary_messages"],
++        sticky_exchanges = saved.get("boundary_exchanges"),
++        sticky_thoughts = saved["boundary_thoughts"],
++    )
++
++
++def test_between_two_compactions_the_prompt_only_grows_at_its_end():
++    chat = _chat(5)
++    window = _window(chat)
++    state, last, starts = {}, None, 0
++    for n in range(5, 40):
++        fitted, truncation = _fit(chat, window, **state)
++        prompt = _render(fitted)
++        assert len(prompt) <= window * 0.75
++        if last is not None and not prompt.startswith(last):
++            starts += 1
++            assert len(prompt) <= window * 0.75 * 0.75 + 1 or not _thoughts(fitted)
++        if truncation:
++            state = _saved(fitted, chat, truncation)
++        else:
++            state = {}
++        last = prompt
++        chat = [*chat, *_turn(n)[1:], {"role": "user", "content": f"question {n + 1} " + "q" * 40}]
++    assert 0 < starts < 18
++
++
++def test_a_running_tool_turn_and_a_cut_thought_keep_theirs():
++    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
++    run = [
++        {
++            "role": "assistant",
++            "content": "",
++            "reasoning_content": "thought run " + "r" * 300,
++            "tool_calls": [call],
++        },
++        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
++        {"role": "user", "content": "a notice of Studio's own"},
++    ]
++    chat = _chat(5)
++    cut = {"role": "assistant", "content": "", "reasoning_content": "thought cut " + "c" * 100}
++    chat[2:2] = [cut, {"role": "user", "content": "go on"}]
++    source = list(chat)
++    chat += run
++    fitted, truncation = _fit(chat, _window(chat), checkpoint_source = source)
++    kept = _thoughts(fitted)
++    assert truncation["dropped_messages"] == 0
++    assert "cut" in kept and "run" in kept and "0" not in kept
++
++
++@pytest.mark.parametrize("can_reset", [True, False])
++@pytest.mark.parametrize("cut", [100, 1000, 8000])
++@pytest.mark.parametrize("window", range(1500, 6000, 500))
++def test_a_cut_thought_of_an_earlier_turn_never_costs_a_message(window, cut, can_reset):
++    chat = _chat(6, thought = 200, answer = 200)
++    stopped = {"role": "assistant", "content": "", "reasoning_content": "c" * cut}
++    chat[7:7] = [{"role": "user", "content": "long question"}, stopped]
++    with_them, without = (
++        _fit(
++            chat,
++            window,
++            lambda shown: _render_switch(shown, keeps),
++            thoughts_first = keeps,
++            can_reset = can_reset,
++        )[0]
++        for keeps in (True, False)
++    )
++    assert [m["content"] for m in with_them] == [m["content"] for m in without]
++    assert len(_render_switch(with_them)) <= window
++
++
++@pytest.mark.parametrize("can_reset", [True, False])
++def test_empty_tags_do_not_pass_the_window_when_the_reply_needs_little(can_reset):
++    chat = _chat(60, thought = 5, answer = 1)
++    for window in range(1000, 5000, 250):
++        fitted, truncation = llama_cpp._fit_context(
++            chat,
++            thoughts_first = True,
++            can_reset = can_reset,
++            archive_health = {"degraded": False},
++            context_length = window,
++            max_tokens = 1,
++            headroom_ratio = 0.0,
++            count_tokens = lambda rows: len(_render_switch(rows)),
++        )
++        size = len(_render_switch(fitted))
++        assert truncation["fits"] and size == truncation["prompt_tokens_after"] < window
++
++
++def test_the_saved_cut_is_read_back(monkeypatch):
++    from storage import studio_db
++
++    chat = _chat(6)
++    fitted, truncation = _fit(chat, _window(chat))
++    saved = {**truncation, **llama_cpp._boundary_metadata(fitted, chat)}
++    assert saved["boundary_messages"] == 0
++    assert saved["boundary_thoughts"] == 2 * (6 - len(_thoughts(fitted)))
++    rows = [
++        {"id": str(i), "role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
++        for i, m in enumerate(chat[1:])
++    ]
++    rows[-2]["metadata"] = {"contextTruncation": saved}
++    monkeypatch.setattr(studio_db, "chat_thread_has_context_truncation", lambda _: True)
++    monkeypatch.setattr(studio_db, "list_chat_messages", lambda _: rows)
++
++    def read(branch):
++        recap = {}
++        state = llama_cpp._sticky_compaction_details("t", branch, recap = recap)
++        return state[0], recap["sticky_thoughts"]
++
++    assert read(chat) == (0, saved["boundary_thoughts"])
++    # A deleted early turn moves the cut with it, never past it.
++    assert read([chat[0], *chat[3:]]) == (0, saved["boundary_thoughts"] - 2)
++
++
++@pytest.mark.parametrize("supports", [True, False])
++def test_the_count_can_leave_the_switch_off(monkeypatch, supports):
++    sent = []
++    backend = llama_cpp.LlamaCppBackend.__new__(llama_cpp.LlamaCppBackend)
++    backend._supports_preserve_thinking = supports
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "is_loaded", True)
++    monkeypatch.setattr(llama_cpp.LlamaCppBackend, "markup_profile", None)
++    monkeypatch.setattr(
++        llama_cpp, "_count_memo_key", lambda *args, **kwargs: sent.append(args) or 1 / 0
++    )
++    for off in (False, True):
++        token = counted_without_thoughts.set(off)
++        with pytest.raises(Exception):
++            backend.count_chat_tokens(
++                [SYSTEM], strict = True, chat_template_kwargs = {"preserve_thinking": True}
++            )
++        counted_without_thoughts.reset(token)
++    switched = ["'preserve_thinking': False" in str(args) for args in sent]
++    assert switched == [False, supports]
++
++
++def test_a_model_that_shows_no_earlier_thought_is_not_counted_for_them():
++    turns = "{% for m in messages %}{{ m.content }}{% if KEEP and m.reasoning_content %}{{ m.reasoning_content }}{% endif %}{% endfor %}"
++    drops, keeps = turns.replace("KEEP", "false"), turns.replace("KEEP", "true")
++    switch = turns.replace("KEEP", "preserve_thinking")
++
++    def shows(
++        template,
++        sent,
++        supports = False,
++        default = False,
++    ):
++        backend = SimpleNamespace(
++            _chat_template = template,
++            _supports_preserve_thinking = supports,
++            _preserve_thinking_default = default,
++        )
++        return llama_cpp._may_show_earlier_thoughts(backend, sent)
++
++    assert not shows(drops, None) and shows(keeps, None) and shows("{{ broken", None)
++    assert shows(switch, True, True) and not shows(switch, False, True, True)
++    assert shows(switch, None, True, True) and not shows(switch, None, True)
+diff --git a/studio/backend/tests/test_qwen4_sampling_defaults.py b/studio/backend/tests/test_qwen4_sampling_defaults.py
+index deb2c74366..68a46338a1 100644
+--- a/studio/backend/tests/test_qwen4_sampling_defaults.py
++++ b/studio/backend/tests/test_qwen4_sampling_defaults.py
+@@ -116,7 +116,7 @@ def test_preserve_thinking_default_follows_the_template_not_the_name():
+         for template, on in (
+             (PRESERVE_TEMPLATE, True),
+             ("{{ bos_token + 'x' + eos_token }}" + PRESERVE_TEMPLATE, True),
+-            (drops, False),
++            (drops, True),
+             (fixed, False),
+         ):
+             flags = detect_reasoning_flags(template, model_id)
+@@ -289,3 +289,16 @@ def test_nested_template_aliases_do_not_change_request_reasoning():
+     assert (request.enable_thinking, request.reasoning_effort) == (False, "none")
+     with pytest.raises(ValidationError, match = "reasoning_effort"):
+         ChatCompletionRequest(**body, reasoning_effort = "off")
++
++
++def test_a_template_that_keeps_only_the_thoughts_of_tool_turns_takes_its_own_default():
++    from core.inference.chat_templates import load_bundled_chat_template
++    from core.inference.llama_cpp import _template_replays_past_thought, detect_reasoning_flags
++
++    template = load_bundled_chat_template("gemma-4.jinja")
++    assert not _template_replays_past_thought(template, True)
++    assert _template_replays_past_thought(template, True, tool_turn = True)
++    flags = detect_reasoning_flags(template, "unsloth/gemma-4-31B-it-GGUF")
++    assert flags["supports_preserve_thinking"] and not flags["preserve_thinking_default"]
++    keeps = "{% for m in messages %}{% if m.tool_calls and (preserve_thinking is undefined or preserve_thinking) %}{{ m.reasoning_content }}{% endif %}{{ m.content }}{% endfor %}"
++    assert detect_reasoning_flags(keeps, "m")["preserve_thinking_default"] is True
+diff --git a/studio/backend/tests/test_safetensors_capability_advertise.py b/studio/backend/tests/test_safetensors_capability_advertise.py
+index 3b8c66080e..889348344b 100644
+--- a/studio/backend/tests/test_safetensors_capability_advertise.py
++++ b/studio/backend/tests/test_safetensors_capability_advertise.py
+@@ -79,7 +79,7 @@ def test_detect_reasoning_flags_qwen3_supports_tools_and_reasoning():
+     assert flags["supports_reasoning"] is True
+     assert flags["reasoning_style"] == "enable_thinking"
+     assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
++    assert flags["preserve_thinking_default"] is True
+     assert flags["reasoning_always_on"] is False
+ 
+ 
+@@ -91,22 +91,6 @@ def test_detect_reasoning_flags_qwen38_defaults_preserve_thinking_on():
+     assert flags["preserve_thinking_default"] is True
+ 
+ 
+-@pytest.mark.parametrize(
+-    "model_id",
+-    [
+-        "unsloth/Qwen3.6-27B-GGUF",
+-        "unsloth/Qwen3.80-27B-GGUF",
+-        "custom/myQwen3.8-27B",
+-    ],
+-)
+-def test_preserve_thinking_default_does_not_leak_to_other_model_families(model_id):
+-    from core.inference.llama_cpp import detect_reasoning_flags
+-
+-    flags = detect_reasoning_flags(QWEN3_TEMPLATE, model_id)
+-    assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
+-
+-
+ def test_qwen38_without_the_kwarg_does_not_invent_preserve_support():
+     from core.inference.llama_cpp import detect_reasoning_flags
+ 
+@@ -1130,7 +1114,7 @@ def test_renderer_reasoning_flags_needs_preserve_thinking_to_change_the_render()
+     assert flags["preserve_thinking_default"] is False
+ 
+ 
+-def test_renderer_reasoning_flags_reads_a_preserve_default_of_off():
++def test_renderer_reasoning_flags_turns_on_what_the_renderer_leaves_off():
+     from core.inference.chat_template_helpers import renderer_reasoning_flags
+ 
+     class _DropsByDefault(_ValidatingRenderer):
+@@ -1146,7 +1130,8 @@ def test_renderer_reasoning_flags_reads_a_preserve_default_of_off():
+ 
+     flags = renderer_reasoning_flags(_DropsByDefault())
+     assert flags["supports_preserve_thinking"] is True
+-    assert flags["preserve_thinking_default"] is False
++    assert flags["preserve_thinking_default"] is True
++    assert flags["adds_earlier_thoughts"] is True
+ 
+ 
+ def test_renderer_reasoning_flags_none_without_a_thinking_switch():
+@@ -1318,7 +1303,7 @@ def test_a_safetensors_override_keeps_the_default_its_text_renders():
+     from routes.inference import _sf_rendered_features
+ 
+     backend = SimpleNamespace(active_model_name = "org/m", models = {})
+-    info = {"chat_template_info": {"template": KEEPS_TEMPLATE}, "is_vision": False}
++    info = {"chat_template_info": {"template": QWEN3_TEMPLATE}, "is_vision": False}
+     assert _sf_rendered_features(backend, info)[0]["preserve_thinking_default"] is True
+     info["chat_template_override_requested"] = QWEN3_TEMPLATE
+     assert _sf_rendered_features(backend, info)[0]["preserve_thinking_default"] is False
+diff --git a/studio/backend/tests/test_thoughts_without_a_fit.py b/studio/backend/tests/test_thoughts_without_a_fit.py
+new file mode 100644
+index 0000000000..18d3d0456f
+--- /dev/null
++++ b/studio/backend/tests/test_thoughts_without_a_fit.py
+@@ -0,0 +1,227 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import asyncio
++import json
++
++import pytest
++
++from core.inference.llama_cpp import LlamaCppBackend
++from models.inference import ChatCompletionRequest, ChatCountTokensRequest
++from routes import inference as inf
++from studio.backend.tests import test_sf_client_tools_passthrough as route_test
++from studio.backend.tests.test_extra_chat_template_kwargs import (
++    _LOOKUP_TOOL,
++    _backend,
++    _done,
++    _sse,
++    _tool_call,
++)
++
++HALF = 2048
++
++
++def _size(
++    self,
++    messages,
++    system = None,
++    tools = None,
++    **kwargs,
++):
++    asked = max(i for i, m in enumerate(messages) if m["role"] == "user")
++    keep = (kwargs.get("chat_template_kwargs") or {}).get("preserve_thinking", True)
++    return sum(
++        len(m.get("content") or "")
++        + len(m.get("reasoning_content") or "") * bool(keep or i > asked)
++        for i, m in enumerate(messages)
++    )
++
++
++def _chat(over):
++    return [
++        {"role": "user", "content": "q"},
++        {
++            "role": "assistant",
++            "content": "a" * 1000,
++            "reasoning_content": "t" * (HALF - 1050 + over),
++        },
++        {"role": "user", "content": "q" * 49},
++    ]
++
++
++@pytest.fixture
++def model(monkeypatch):
++    sent = []
++    streams = [[_tool_call(), _done()], [_sse({"content": "hi"}), _done()]]
++    backend = _backend(monkeypatch, streams, sent)
++    backend._supports_preserve_thinking = backend._preserve_thinking_default = True
++    backend._adds_earlier_thoughts = True
++    monkeypatch.setattr(LlamaCppBackend, "count_chat_tokens", _size)
++    monkeypatch.setattr("core.inference.tools.execute_tool", lambda *a, **k: "r" * 600)
++    backend.streams, backend.sent = streams, sent
++    return backend
++
++
++def _kept(payload):
++    return payload["chat_template_kwargs"].get("preserve_thinking")
++
++
++@pytest.mark.parametrize("over", [0, 1])
++def test_a_plain_request(model, over):
++    del model.streams[0]
++    list(model.generate_chat_completion(messages = _chat(over), enable_thinking = True))
++    assert _kept(model.sent[0]) is (over == 0)
++    assert len(model.sent[0]["messages"]) == 3
++
++
++@pytest.mark.parametrize(
++    "over, kept", [(-700, [True, True]), (0, [True, False]), (1, [False, False])]
++)
++def test_every_step_of_a_tool_run(model, over, kept):
++    list(
++        model.generate_chat_completion_with_tools(
++            messages = _chat(over), tools = [_LOOKUP_TOOL], enable_thinking = True
++        )
++    )
++    assert [_kept(p) for p in model.sent] == kept
++
++
++@pytest.mark.parametrize("asked", [None, True])
++@pytest.mark.parametrize("over", [0, 1])
++def test_a_request_with_the_callers_own_tools(model, over, asked):
++    request = ChatCompletionRequest(
++        model = "m",
++        messages = _chat(over),
++        tools = [_LOOKUP_TOOL],
++        enable_thinking = True,
++        preserve_thinking = asked,
++    )
++    body = inf._build_openai_passthrough_body(request, backend_ctx = 4096, llama_backend = model)
++    assert _kept(body) is bool(asked or over == 0)
++
++
++@pytest.mark.parametrize("asked", [None, True, False])
++@pytest.mark.parametrize("added", [True, False])
++def test_what_is_asked_for_or_not_added_by_studio_stays(model, asked, added):
++    model._adds_earlier_thoughts = added
++    del model.streams[0]
++    list(
++        model.generate_chat_completion(
++            messages = _chat(1), enable_thinking = True, preserve_thinking = asked
++        )
++    )
++    assert _kept(model.sent[0]) is (False if added and asked is None else asked)
++
++
++def test_a_fitted_request_keeps_them_past_the_half(model):
++    del model.streams[0]
++    list(
++        model.generate_chat_completion(
++            messages = _chat(200), enable_thinking = True, context_overflow = "truncate_oldest"
++        )
++    )
++    assert _kept(model.sent[0]) is True
++
++
++def test_a_failed_count_leaves_them_out(monkeypatch, model):
++    def fail(*args, **kwargs):
++        raise RuntimeError("no count")
++
++    monkeypatch.setattr(LlamaCppBackend, "count_chat_tokens", fail)
++    assert _kept(model._with_thoughts_that_fit({"messages": _chat(0)})) is False
++
++
++@pytest.mark.parametrize("url, kept", [("[image]", False), (None, True)])
++def test_a_picture_is_priced_not_taken_for_its_text(monkeypatch, model, url, kept):
++    monkeypatch.setattr(LlamaCppBackend, "_count_prompt", lambda *args: HALF + 1)
++    chat = _chat(-900)
++    if url:
++        chat[2]["content"] = [{"type": "image_url", "image_url": {"url": url}}]
++    assert _kept(model._with_thoughts_that_fit({"messages": chat})) is kept
++
++
++SWITCH = (
++    "{% for m in messages %}{% if m.reasoning_content and preserve_thinking | default(false) %}"
++    "<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}"
++    "{% if enable_thinking %}<think>{% endif %}"
++)
++KEEPS = SWITCH.replace("default(false)", "default(true)")
++
++
++def _other_engine(
++    monkeypatch,
++    engine,
++    template = SWITCH,
++    **info,
++):
++    from core.inference.llama_cpp import detect_reasoning_flags
++
++    detect = inf._detect_safetensors_features
++    backend = route_test._ScriptedBackend(route_test._fixed("plain"))
++    entry = backend.models["sf-model"]
++    entry.update(chat_template_info = {"template": template}, context_length = 4096, **info)
++    if engine == "mlx":
++        entry["is_mlx"] = True
++    else:
++        entry.update(engine = engine, reasoning_flags = detect_reasoning_flags(template, "m"))
++    backend.counted = []
++
++    def count(
++        messages,
++        system_prompt = "",
++        **kwargs,
++    ):
++        backend.counted.append(messages)
++        return _size(None, messages, chat_template_kwargs = kwargs), "m"
++
++    backend.count_chat_tokens = count
++    backend.compact_chat_context = lambda messages, system_prompt = "", **kwargs: {
++        "messages": messages,
++        "system_prompt": system_prompt,
++    }
++    route_test._install(monkeypatch, backend)
++    monkeypatch.setattr(inf, "_detect_safetensors_features", detect)
++    return backend
++
++
++def _sent(
++    backend,
++    over = 0,
++    **fields,
++):
++    fields = {"messages": _chat(over), "enable_thinking": True, "enable_tools": False, **fields}
++    asyncio.run(
++        inf.openai_chat_completions(route_test._request(**fields), route_test._Request(), "u")
++    )
++    return backend.calls[-1].get("preserve_thinking")
++
++
++@pytest.mark.parametrize("engine", ["vllm", "sglang"])
++def test_an_engine_of_studio_keeps_them_only_with_a_fit(monkeypatch, engine):
++    backend = _other_engine(monkeypatch, engine)
++    assert not _sent(backend) and not backend.counted
++    assert _sent(backend, context_overflow = "truncate_oldest") is True
++    assert _sent(backend, preserve_thinking = True) is True
++    assert _sent(_other_engine(monkeypatch, engine, KEEPS)) is True
++
++
++def test_mlx_and_transformers_keep_them_while_half_is_free(monkeypatch):
++    backend = _other_engine(monkeypatch, "mlx")
++    assert _sent(backend, -900) is True and not backend.counted
++    assert _sent(backend, 0) is True and not _sent(backend, 1)
++    assert len(backend.counted) == 2
++    assert _sent(backend, 1, context_overflow = "truncate_oldest") is True
++    assert _sent(backend, 1, preserve_thinking = True) is True
++    assert len(backend.counted) == 2
++    own = _other_engine(monkeypatch, "mlx", KEEPS, chat_template_override_requested = SWITCH)
++    assert not _sent(own, -900)
++
++
++@pytest.mark.parametrize("over", [0, 1])
++def test_the_token_count_of_mlx_is_of_what_is_sent(monkeypatch, over):
++    backend = _other_engine(monkeypatch, "mlx")
++    request = ChatCountTokensRequest(
++        model = "m", messages = _chat(over), enable_thinking = True, enable_tools = False
++    )
++    counted = asyncio.run(inf._mlx_count_chat_tokens(request))
++    assert json.loads(counted.body)["input_tokens"] == (HALF if over == 0 else 1050)
