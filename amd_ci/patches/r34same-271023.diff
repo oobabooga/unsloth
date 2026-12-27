@@ -1,0 +1,334 @@
+diff --git a/studio/backend/core/inference/diffusion_compiling.py b/studio/backend/core/inference/diffusion_compiling.py
+index 1eb5cd4b767..78d5e413c3a 100644
+--- a/studio/backend/core/inference/diffusion_compiling.py
++++ b/studio/backend/core/inference/diffusion_compiling.py
+@@ -14,6 +14,7 @@ _TLS = threading.local()
+ _OPEN = [0]
+ _LOCK = threading.Lock()
+ _STATE: dict = {"torch": None, "installed": False, "per_thread": False}
++_WRAPPERS: dict = {}
+ 
+ 
+ def _session_wrapper(orig: Any) -> Any:
+@@ -74,7 +75,17 @@ def is_compiling() -> bool:
+     return _STATE["per_thread"] or getattr(_TLS, "depth", 0) > 0 or _OPEN[0] == 0
+ 
+ 
++def one_wrapper(make: Any, stock: Any, *args: Any) -> Any:
++    """``make(stock, *args)``, built once: Dynamo guards on the function object, so a new one per load
++    recompiles every block and, after enough loads, passes recompile_limit and drops to eager."""
++    key = (make, stock, *args)
++    wrapper = _WRAPPERS.get(key)
++    if wrapper is None:
++        wrapper = _WRAPPERS.setdefault(key, make(stock, *args))
++    return wrapper
++
++
+ if "torch" in sys.modules:
+     install()  # Must precede compiles
+ 
+-__all__ = ["install", "is_compiling", "thread_compiling"]
++__all__ = ["install", "is_compiling", "one_wrapper", "thread_compiling"]
+diff --git a/studio/backend/core/inference/diffusion_flux_convrot_fused.py b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+index 6d936525e77..75ec0c1c746 100644
+--- a/studio/backend/core/inference/diffusion_flux_convrot_fused.py
++++ b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+@@ -17,7 +17,7 @@ from . import diffusion_flux3_step_kernels as _step
+ from . import diffusion_int8_gemm as _gemm
+ from . import diffusion_merged_quant_linear as _mql
+ from .diffusion_flux3_qk_rope import is_qk_processor, qk_norm_rope
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ FLUX_CONVROT_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED"
+ FLUX3_SPAN_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX3_SPAN_FUSED"
+@@ -773,7 +773,7 @@ def _patch_f1_single(cls: Any) -> bool:
+     if not addcmul and not _has(current, "f1_single"):
+         return False
+     _STOCK[(cls, "forward")] = current
+-    cls.forward = _make_f1_single_forward(current, addcmul)
++    cls.forward = one_wrapper(_make_f1_single_forward, current, addcmul)
+     return True
+ 
+ 
+@@ -834,7 +834,7 @@ def _make_f1_projections(stock: Any) -> Any:
+     return _get_projections
+ 
+ 
+-def _patch(owner: Any, attr: str, key: str, make: Any) -> bool:
++def _patch(owner: Any, attr: str, key: str, make: Any, *args: Any) -> bool:
+     current = getattr(owner, attr, None)
+     if current is None:
+         return False
+@@ -843,7 +843,7 @@ def _patch(owner: Any, attr: str, key: str, make: Any) -> bool:
+     if not _has(current, key):
+         return False
+     _STOCK[(owner, attr)] = current
+-    setattr(owner, attr, make(current))
++    setattr(owner, attr, one_wrapper(make, current, *args))
+     return True
+ 
+ 
+@@ -864,7 +864,7 @@ def _patch_span_single(cls: Any, mod: Any) -> bool:
+         if not _has(stock, "f3_single"):
+             return False
+         _SPAN_STOCK[cls] = stock
+-        registry[cls] = _make_f3_single_forward(stock, mod)
++        registry[cls] = one_wrapper(_make_f3_single_forward, stock, mod)
+     _SPAN_MOD[0] = mod
+     cond.JOINT_ATTN_FF = _span_attn_ff
+     return True
+@@ -917,16 +917,14 @@ def _install_patches(logger: Any = None) -> dict:
+             )
+             ff = getattr(mod, ff_cls, None)
+             if ff is not None and swiglu in _CLS:
+-                done[f"{prefix}_ff"] = _patch(
+-                    ff, "forward", "ff", lambda s, c = swiglu: _make_ff_forward(s, c)
+-                )
++                done[f"{prefix}_ff"] = _patch(ff, "forward", "ff", _make_ff_forward, swiglu)
+                 if done[f"{prefix}_ff"]:
+                     _CLS[ff_cls] = ff
+         if f2 is not None and "Flux2SwiGLU" in _CLS:
+             proc = getattr(f2, "Flux2ParallelSelfAttnProcessor", None)
+             if proc is not None:
+                 done["f2_parallel"] = _patch(
+-                    proc, "__call__", "f2_parallel", lambda s: _make_f2_parallel_call(s, f2)
++                    proc, "__call__", "f2_parallel", _make_f2_parallel_call, f2
+                 )
+         if f3 is not None and "Flux3FeedForward" in _CLS:
+             proc, attn_cls = (
+@@ -949,7 +947,7 @@ def _install_patches(logger: Any = None) -> dict:
+                 ):
+                     cls = getattr(f3, cls_name, None)
+                     if cls is not None:
+-                        done[key] = _patch(cls, "forward", key, lambda s, m = make: m(s, f3))
++                        done[key] = _patch(cls, "forward", key, make, f3)
+                         if key == "f3_single" and not done[key] and span_single_enabled():
+                             done[key] = _patch_span_single(cls, f3)
+     if logger is not None:
+diff --git a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+index 3cf5d2637ab..e07418d8f1f 100644
+--- a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
++++ b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+@@ -491,7 +491,9 @@ def _patch_swiglu(logger: Any = None) -> bool:
+             logger.info("diffusion.krea2: stock Krea2SwiGLU kept (forward body differs)")
+         return False
+     _STATE["swiglu_stock"] = current
+-    cls.forward = _make_swiglu_forward(current)
++    from .diffusion_compiling import one_wrapper
++
++    cls.forward = one_wrapper(_make_swiglu_forward, current)
+     return True
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_fused.py b/studio/backend/core/inference/diffusion_qwenimage21_fused.py
+index 0a9da926a67..df97c13076b 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_fused.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_fused.py
+@@ -11,7 +11,7 @@ import threading
+ import types
+ from typing import Any, Optional
+ from .rocm_bf16 import is_rocm_torch
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ Q21_CONVROT_FUSED_ENV = "UNSLOTH_DIFFUSION_Q21_CONVROT_FUSED"
+ _PREPARE = "_qwenimage21_prepare_qkv"
+@@ -216,7 +216,7 @@ def _patch_prepare(logger: Any = None, owner: str = "fused") -> bool:
+             return False
+         _STATE["stock"] = (mod, current)
+         _STATE["owners"] = {owner}
+-        _STATE["installed"] = _make_prepare(current, mod)
++        _STATE["installed"] = one_wrapper(_make_prepare, current, mod)
+         setattr(mod, _PREPARE, _STATE["installed"])
+     return True
+ 
+diff --git a/studio/backend/core/inference/diffusion_zimage_fused.py b/studio/backend/core/inference/diffusion_zimage_fused.py
+index e572a945b6f..6f81171416d 100644
+--- a/studio/backend/core/inference/diffusion_zimage_fused.py
++++ b/studio/backend/core/inference/diffusion_zimage_fused.py
+@@ -9,7 +9,7 @@ import functools
+ import os
+ import threading
+ from typing import Any, Optional
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ ZIMAGE_FUSED_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_FUSED"
+ _MODULE = "diffusers.models.transformers.transformer_z_image"
+@@ -237,7 +237,7 @@ def _patch_ff(logger: Any = None) -> bool:
+                 )
+             return False
+         _STATE["ff_stock"] = current
+-        cls.forward = _make_ff_forward(current)
++        cls.forward = one_wrapper(_make_ff_forward, current)
+     return True
+ 
+ 
+@@ -436,7 +436,7 @@ def _patch_class(logger: Any = None) -> bool:
+                 )
+             return False
+         _STATE["stock"] = current
+-        cls.__call__ = _make_call(current)
++        cls.__call__ = one_wrapper(_make_call, current)
+     return True
+ 
+ 
+diff --git a/studio/backend/core/inference/video_wan_fused.py b/studio/backend/core/inference/video_wan_fused.py
+index 911c69b09ab..0d33627eb8a 100644
+--- a/studio/backend/core/inference/video_wan_fused.py
++++ b/studio/backend/core/inference/video_wan_fused.py
+@@ -11,7 +11,7 @@ import threading
+ from typing import Any, Callable, Optional
+ from .rocm_bf16 import is_rocm_torch
+ from .triton_closure_globals import publishes_closure_globals
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ WAN_FUSED_ENV = "UNSLOTH_DIFFUSION_WAN_FUSED_ADALN"
+ # 0 turns off the fused rotary only; the block fusion stays.
+@@ -1012,7 +1012,7 @@ def install(
+         _VERIFY_OOM.clear()
+         _VERIFY_OOM_NUMEL.clear()
+         _COUNTS["fused"] = _COUNTS["stock"] = _LEAN_COUNTS["lean"] = 0
+-        cls.forward = _make_forward(stock)
++        cls.forward = one_wrapper(_make_forward, stock)
+     if logger is not None:
+         try:
+             logger.info(
+diff --git a/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py b/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py
+new file mode 100644
+index 00000000000..30cbef57a02
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Dynamo guards on patched function objects: a new one per load recompiles, then hits recompile_limit."""
++
++from __future__ import annotations
++
++import gc
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++
++
++def _zimage():
++    from core.inference import diffusion_zimage_fused as zf
++    from diffusers.models.transformers import transformer_z_image as mod
++
++    def install():
++        assert zf._patch_class() and zf._patch_ff()
++
++    return (
++        install,
++        zf.uninstall,
++        [(mod.ZSingleStreamAttnProcessor, "__call__"), (mod.FeedForward, "forward")],
++    )
++
++
++def _flux():
++    from core.inference import diffusion_flux_convrot_fused as fused
++
++    fused._install_patches()
++    fused._install_f1_patches()
++    spots = [key for key in fused._STOCK if not isinstance(key[0], str)]
++    fused.uninstall()
++    assert len(spots) >= 5
++
++    def install():
++        fused._install_patches()
++        fused._install_f1_patches()
++
++    return install, fused.uninstall, spots
++
++
++def _krea2():
++    from core.inference import diffusion_krea2_prefix_kv as kv
++    from diffusers.models.transformers import transformer_krea2 as mod
++
++    def install():
++        assert kv._patch_swiglu()
++
++    return install, kv.uninstall_swiglu_shared, [(mod.Krea2SwiGLU, "forward")]
++
++
++def _qwenimage21():
++    from core.inference import diffusion_qwenimage21_fused as qf
++    from diffusers.models.transformers import transformer_qwenimage21 as mod
++
++    def install():
++        assert qf._patch_prepare()
++
++    return install, qf.uninstall, [(mod, qf._PREPARE)]
++
++
++def _wan(monkeypatch):
++    from core.inference import video_wan_fused as wf
++    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
++
++    monkeypatch.setattr(wf, "wanted", lambda *args: True)
++
++    def install():
++        assert wf.install(torch.float16, "cuda")
++
++    return install, wf.uninstall, [(WanTransformerBlock, "forward")]
++
++
++@pytest.mark.parametrize("family", ["zimage", "flux", "krea2", "qwenimage21", "wan"])
++def test_a_reload_puts_the_same_functions_back(family, monkeypatch):
++    install, uninstall, spots = (
++        _wan(monkeypatch)
++        if family == "wan"
++        else {"zimage": _zimage, "flux": _flux, "krea2": _krea2, "qwenimage21": _qwenimage21}[
++            family
++        ]()
++    )
++    uninstall()
++    stock = [getattr(owner, attr) for owner, attr in spots]
++    try:
++        install()
++        first = [getattr(owner, attr) for owner, attr in spots]
++        assert not any(a is b for a, b in zip(first, stock))
++        uninstall()
++        assert all(getattr(owner, attr) is s for (owner, attr), s in zip(spots, stock))
++        install()
++        again = [getattr(owner, attr) for owner, attr in spots]
++        assert [a is b for a, b in zip(first, again)] == [True] * len(spots)
++    finally:
++        uninstall()
++
++
++def test_zimage_reloads_add_no_compiled_versions():
++    from core.inference import diffusion_zimage_fused as zf
++    from diffusers.models.transformers.transformer_z_image import ZImageTransformerBlock
++
++    entries = pytest.importorskip("torch._dynamo.eval_frame")._debug_get_cache_entry_list
++    code = ZImageTransformerBlock.forward.__code__
++    zf.uninstall()
++    torch._dynamo.reset()
++    counts = []
++    try:
++        for _load in range(3):
++            assert zf._patch_class() and zf._patch_ff()
++            block = ZImageTransformerBlock(0, 64, 2, 2, 1e-5, True, modulation = False).eval()
++            block.compile(backend = "eager", dynamic = True)
++            with torch.no_grad():
++                block(
++                    torch.randn(1, 8, 64),
++                    torch.ones(1, 8, dtype = torch.bool),
++                    torch.polar(torch.ones(1, 8, 16), torch.zeros(1, 8, 16)),
++                )
++            counts.append(len(entries(code)))
++            zf.uninstall()
++            del block
++            gc.collect()
++    finally:
++        zf.uninstall()
++        torch._dynamo.reset()
++    assert counts[0] >= 1
++    assert counts == [counts[0]] * 3
