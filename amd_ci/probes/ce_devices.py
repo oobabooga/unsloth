@@ -44,6 +44,41 @@ try:
                 loss=float(loss.detach()),norm=float(x.grad.float().norm()),
                 loss_error=float((loss.detach().double()-expected.detach()).abs()),
                 grad_error=float((x.grad.double()-z.grad).norm()/z.grad.norm())))
+    import os
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"]="1"
+    o["train"]=[]
+    for n in (40000,65537):
+        for mode in ("eager","compiled","fullgraph"):
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+            torch.manual_seed(3407)
+            w=torch.randn(8,n,device="cuda")*0.01
+            x=torch.randn(8,8,device="cuda")
+            a=torch.randn(8,4,device="cuda",requires_grad=True)
+            b=torch.zeros(4,n,device="cuda",requires_grad=True)
+            y=torch.randint(0,n,(1,8),device="cuda")
+            y[0,2]=-100
+            record=dict(n=n,mode=mode,losses=[],norms=[])
+            o["train"].append(record)
+            try:
+                f=ce.fast_cross_entropy_loss
+                if mode!="eager":
+                    f=torch.compile(f,fullgraph=mode=="fullgraph")
+                for _ in range(5):
+                    out=(x@(w+a@b)).view(1,8,n).bfloat16()
+                    loss=f(out,y)
+                    loss.backward()
+                    record["losses"].append(float(loss.detach()))
+                    record["norms"].append(float(b.grad.norm()))
+                    with torch.no_grad():
+                        a.sub_(a.grad,alpha=0.01)
+                        b.sub_(b.grad,alpha=0.01)
+                        a.grad=b.grad=None
+                record["delta"]=float(b.detach().norm())
+            except Exception:
+                record["error"]=traceback.format_exc()[-1500:]
+            record["breaks"]=sum(torch._dynamo.utils.counters["graph_break"].values())
+            record["graphs"]=torch._dynamo.utils.counters["stats"]["unique_graphs"]
     current=0
     @contextlib.contextmanager
     def device(index):
