@@ -1,0 +1,197 @@
+diff --git a/studio/backend/core/inference/card_room_ahead.py b/studio/backend/core/inference/card_room_ahead.py
+index 27f5480ec6e..536b54ba991 100644
+--- a/studio/backend/core/inference/card_room_ahead.py
++++ b/studio/backend/core/inference/card_room_ahead.py
+@@ -62,6 +62,9 @@ _room: Optional[_Room] = None
+ def weight_bytes(paths: Iterable[Any]) -> int:
+     total = 0
+     for path in paths:
++        if str(path).lower().endswith(".gguf"):
++            total += os.path.getsize(path)  # packed weights go up as they are
++            continue
+         if not str(path).endswith(".safetensors"):
+             continue
+         with open(path, "rb") as handle:
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 4f5b98b1e2e..ac7df96a9ba 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -673,6 +673,61 @@ def start_load_prefetch(
+         return None
+ 
+ 
++def take_video_card_room(
++    fam: Any,
++    base: Optional[str],
++    *,
++    denoiser_files: Iterable[Any] = (),
++    prequant_scheme: Optional[str] = None,
++    prequant_base_repo: Optional[str] = None,
++    text_encoder_quant: Any = None,
++    text_encoder_elsewhere: bool = False,
++    cache_dir: Optional[str] = None,
++    logger: Any = None,
++    target: Any = None,
++) -> bool:
++    """For a video model that stays on the card whole: its memory is taken while the pipeline is built."""
++    device = getattr(target, "torch_device", None)
++    try:
++        if not (card_room_ahead.enabled() and _windows_rocm_igpu_ring(device)):
++            return False
++        files = [str(path) for path in denoiser_files if path]
++        if prequant_scheme:
++            from .diffusion_prequant import cached_checkpoint_path
++            from .diffusion_rocm_hosted_int8 import rocm_convrot_source, rocm_native_read_scope
++            from .video_denoiser_prequant import denoiser_prequant_sources
++
++            with rocm_native_read_scope(target, prequant_scheme):
++                sources = denoiser_prequant_sources(
++                    fam, prequant_scheme, prequant_base_repo or base
++                )
++                for source in (sources or {}).values():
++                    path = cached_checkpoint_path(
++                        rocm_convrot_source(source) or source, cache_dir = cache_dir
++                    )
++                    files += [path] if path else []
++            if not files:
++                return False
++        encoders = (
++            []
++            if text_encoder_elsewhere
++            else te_precast_files(
++                fam, prequant_base_repo or base, text_encoder_quant, target, cache_dir = cache_dir
++            )
++        )
++        snapshot = _snapshot_dir(base, None, cache_dir)
++        parts = pipeline_component_files(
++            snapshot,
++            skip_denoiser = bool(files),
++            skip_components = ("text_encoder",) if encoders or text_encoder_elsewhere else (),
++        )
++        return card_room_ahead.start([*files, *encoders, *parts], device, logger)
++    except Exception as exc:  # noqa: BLE001 - only a head start
++        if logger is not None:
++            logger.debug("diffusion.card_room: skipped (%r)", exc)
++        return False
++
++
+ def _gguf_parameter_class() -> Optional[type]:
+     if not _switch_on(FAST_UPLOAD_GGUF_ENV):
+         return None
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 519d6227ea5..fa7445ab724 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -83,6 +83,7 @@ from .diffusion_init_buffers import install_single_file_fp32_buffers
+ from .diffusion_pickle_guard import install_diffusers_pickle_guard
+ from .diffusion_component_sizes import video_family_has_no_text_encoder
+ from . import (
++    card_room_ahead,
+     diffusion_gc_settle,
+     diffusion_memory,
+     hub_reachability,
+@@ -10724,6 +10725,7 @@ class VideoBackend:
+                     self._loading.error = modelscope_missing(exc) or redact_native_paths(str(exc))
+                     self._loading.error_code = unified_memory_refusal_code(exc)
+         finally:
++            card_room_ahead.drop()
+             self._end_int8_check_builds(token)
+ 
+     @vram_budget_scope("video", load = True)
+@@ -15212,6 +15214,21 @@ class VideoBackend:
+             pipe_kwargs["torch_dtype"] = {"vae": torch.float32, "default": dtype}
+         if hf_token:
+             pipe_kwargs["token"] = hf_token
++        _hosted_scheme = denoiser_seed_scheme or _video_native_hosted_planned
++        if plan.offload_policy == OFFLOAD_NONE and (kind == "gguf" or _hosted_scheme):
++            from .diffusion_fast_load import take_video_card_room
++            take_video_card_room(
++                fam,
++                _base_local_dir or fetch_base,
++                denoiser_files = (checkpoint_path, partner_path) if kind == "gguf" else (),
++                prequant_scheme = _hosted_scheme if kind != "gguf" else None,
++                prequant_base_repo = base,
++                text_encoder_quant = text_encoder_quant,
++                text_encoder_elsewhere = ltx25_client is not None,
++                cache_dir = hub_cache_dir(),
++                logger = logger,
++                target = target,
++            )
+         # The pre-cast fp8 encoder skips the dense download; the re-cast is idempotent.
+         from .diffusion_te_prequant import te_prequant_pipe_kwargs
+ 
+@@ -16740,6 +16757,8 @@ class VideoBackend:
+             if ltx25_connectors_staged:
+                 from .video_ltx25 import connectors_off_the_card
+                 off_card = connectors_off_the_card(pipe, target.torch_device)
++            if plan.offload_policy != OFFLOAD_NONE:
++                card_room_ahead.drop()
+             with off_card:
+                 offload_policy, vae_tiling = apply_memory_plan(
+                     pipe,
+diff --git a/studio/backend/tests/test_card_room_ahead.py b/studio/backend/tests/test_card_room_ahead.py
+index 8eecaa343b5..653bed898b3 100644
+--- a/studio/backend/tests/test_card_room_ahead.py
++++ b/studio/backend/tests/test_card_room_ahead.py
+@@ -241,3 +241,61 @@ def test_a_stock_copy_gives_back_what_it_did_not_use(radeon, monkeypatch):
+     with fl.fast_upload([torch.nn.Linear(1024, 1024, bias = False)], "cuda") as staged:
+         assert staged == 0 and not radeon.emptied
+     assert radeon.emptied == [1]
++
++
++def test_a_video_model_takes_room_for_the_files_that_go_on_the_card(tmp_path, radeon, monkeypatch):
++    import core.inference.diffusion_prequant as pq
++    import core.inference.video_denoiser_prequant as vp
++
++    index = {n: ["lib", "C"] for n in ("transformer", "text_encoder", "vae")}
++    for name in index:
++        (tmp_path / name).mkdir()
++        _file(tmp_path / name / "model.safetensors", {"w": ("BF16", 5 * BLOCK)})
++    (tmp_path / "model_index.json").write_text(json.dumps(index))
++    te = _file(tmp_path / "te-FP8.safetensors", {"w": ("F8_E4M3", 2 * BLOCK)})
++    hosted = _file(tmp_path / "D-INT8-ConvRot.safetensors", {"w": ("I8", 3 * BLOCK)})
++    experts = [tmp_path / "High.gguf", tmp_path / "Low.gguf"]
++    for path in experts:
++        path.write_bytes(bytes(4 * BLOCK))
++    monkeypatch.setattr(fl, "te_precast_files", lambda *a, **k: [te])
++    monkeypatch.setattr(
++        vp, "denoiser_prequant_sources", lambda *a, **k: {"transformer": types.SimpleNamespace()}
++    )
++    monkeypatch.setattr(pq, "cached_checkpoint_path", lambda source, cache_dir = None: hosted)
++    target = types.SimpleNamespace(device = "cuda", torch_device = "cuda:0")
++
++    def blocks(**kwargs):
++        try:
++            assert fl.take_video_card_room(object(), str(tmp_path), target = target, **kwargs)
++            return cr._room.wanted
++        finally:
++            cr.hand_over()
++
++    # The VAE is always on the card; the 16-bit denoiser and encoder of the folder are replaced.
++    assert blocks(denoiser_files = (*experts, None)) == 4 + 4 + 2 + 5
++    assert blocks(prequant_scheme = "int8") == 3 + 2 + 5
++    # LTX-2.5 runs its text encoder in another process.
++    assert blocks(prequant_scheme = "int8", text_encoder_elsewhere = True) == 3 + 5
++    monkeypatch.setattr(pq, "cached_checkpoint_path", lambda source, cache_dir = None: None)
++    assert not fl.take_video_card_room(
++        object(), str(tmp_path), prequant_scheme = "int8", target = target
++    )
++    monkeypatch.setattr(fl, "_windows_rocm_igpu_ring", lambda device: False)
++    assert not fl.take_video_card_room(
++        object(), str(tmp_path), denoiser_files = experts, target = target
++    )
++
++
++def test_a_video_load_that_fails_or_stops_gives_the_room_back(tmp_path, radeon, monkeypatch):
++    from core.inference import video
++
++    path = _file(tmp_path / "a.safetensors", {"w": ("I8", 3 * BLOCK)})
++
++    def detect(*_a, **_k):
++        cr.start([path], "cuda:0")
++        raise RuntimeError("the load failed")
++
++    monkeypatch.setattr(video, "_detect_load_family", detect)
++    backend = video.VideoBackend()
++    backend._run_load(_load_token = None, repo_id = "o/r")
++    assert radeon.taken and cr.held_bytes() == 0 and cr._room is None
