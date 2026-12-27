@@ -1,0 +1,820 @@
+diff --git a/tests/test_moe_packed_fp4_lora_rounded_once.py b/tests/test_moe_packed_fp4_lora_rounded_once.py
+index f6af9dfa9..ce211e332 100644
+--- a/tests/test_moe_packed_fp4_lora_rounded_once.py
++++ b/tests/test_moe_packed_fp4_lora_rounded_once.py
+@@ -445,6 +445,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
+         from unsloth_zoo.gguf_kernels.ops import _rocm_adds_after
+         if _rocm_adds_after(torch.device("cuda", 0), 8, rows / n_exp, trans_b):
+             pytest.skip("faster added afterwards on this Radeon card")
++    if fmt == "mxfp4":
++        from unsloth_zoo.mxfp4_gemm import _rocm_adds_after as mxfp4_adds_after
++        if mxfp4_adds_after(torch.device("cuda", 0), rows / n_exp, trans_b):
++            pytest.skip("faster added afterwards on this Radeon card")
+     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
+     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
+     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
+@@ -487,6 +491,7 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
+ 
+     gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
+     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
++    monkeypatch.setattr(ops, "_grouped_tile", lambda *a: None)  # a card without measured tiles
+     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
+     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
+     assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
+diff --git a/tests/test_mxfp4_gemm_arch_gate.py b/tests/test_mxfp4_gemm_arch_gate.py
+index 6a349f91f..c9b82f402 100644
+--- a/tests/test_mxfp4_gemm_arch_gate.py
++++ b/tests/test_mxfp4_gemm_arch_gate.py
+@@ -57,9 +57,11 @@ def test_sm75_opt_in_and_off_switch(gpu, monkeypatch):
+         assert not mg.mxfp4_grouped_gemv_available(device, torch.float16)
+ 
+ 
+-def test_rocm_is_not_gated_by_cuda_capability(gpu):
+-    # ROCm capability is a gfx arch number; the CUDA mma.sync floor does not apply.
+-    assert mg.mxfp4_gemm_available(gpu((7, 5), hip = "6.4"), torch.bfloat16)
++@pytest.mark.parametrize("measured", [True, False])
++def test_rocm_is_not_gated_by_cuda_capability(gpu, monkeypatch, measured):
++    # ROCm capability is a gfx arch number; the CUDA mma.sync floor does not apply, only whether the card was measured.
++    monkeypatch.setattr(mg, "rocm_tiles_on", lambda index: measured)
++    assert mg.mxfp4_gemm_available(gpu((7, 5), hip = "6.4"), torch.bfloat16) is measured
+ 
+ 
+ def _expert_param(E = 32, R = 64, G = 4):
+diff --git a/tests/test_mxfp4_grouped_probe_context.py b/tests/test_mxfp4_grouped_probe_context.py
+index e203fa84d..7379912f1 100644
+--- a/tests/test_mxfp4_grouped_probe_context.py
++++ b/tests/test_mxfp4_grouped_probe_context.py
+@@ -16,6 +16,7 @@ def env(monkeypatch):
+     monkeypatch.setattr(mg, "_HAS_TRITON", True)
+     monkeypatch.setattr(mg, "_triton_too_old", lambda: False)
+     monkeypatch.setattr(mg, "is_rocm_torch", lambda *a, **k: True)     # skips the capability read
++    monkeypatch.setattr(mg, "rocm_tiles_on", lambda index: True)
+     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+     monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+diff --git a/tests/test_rocm_expert_tiles.py b/tests/test_rocm_expert_tiles.py
+new file mode 100644
+index 000000000..fa090651e
+--- /dev/null
++++ b/tests/test_rocm_expert_tiles.py
+@@ -0,0 +1,251 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++
++"""Radeon R9700 and RX 9070 cards take a measured tile per packed expert format; every other card keeps its rule."""
++
++import contextlib
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from unsloth_zoo import mxfp4_gemm as MX
++from unsloth_zoo import rocm_expert_tiles as RT
++from unsloth_zoo.gguf_kernels import ops
++from unsloth_zoo.gguf_kernels.formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T
++from unsloth_zoo.gguf_kernels.testing import random_packed
++
++GPU = torch.device("cuda", 0)
++FORWARD, BACKWARD = True, False
++BLOCK = {name: GGML_BLOCK[t][0] for t, name in GGML_TYPE_NAMES.items() if t in GGML_BLOCK}
++ROWS = (4, 16, 24, 48, 96, 500)
++
++
++@pytest.fixture
++def card(monkeypatch):
++    def use(arch, rocm = True):
++        for module in (RT, ops, MX):
++            monkeypatch.setattr(module, "is_rocm_torch", lambda *a: rocm)
++        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(gcnArchName = arch))
++        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (12, 0))
++        monkeypatch.setattr(RT, "_CARD", {})
++        monkeypatch.setattr(ops, "_GROUPED_TILE_FAILED", set())
++        monkeypatch.setattr(ops, "_TILES_ON", False)
++    return use
++
++
++@pytest.mark.parametrize("arch", ["gfx1201", "gfx1201:xnack-"])
++def test_measured_cards_have_tiles(card, arch):
++    card(arch)
++    for trans_b in (FORWARD, BACKWARD):
++        for rows in ROWS:
++            assert ops._grouped_tile(GPU, T.MXFP4, rows, trans_b) is not None
++            assert ops._grouped_tile(GPU, T.Q4_K, rows, trans_b) is not None
++            assert trans_b == FORWARD or MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
++    assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
++
++
++@pytest.mark.parametrize("arch,rocm", [("gfx1200", True), ("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
++def test_other_cards_keep_the_general_rule(card, arch, rocm):
++    card(arch, rocm)
++    for trans_b in (FORWARD, BACKWARD):
++        for rows in ROWS:
++            assert all(ops._grouped_tile(GPU, t, rows, trans_b) is None for t in GGML_BLOCK)
++            assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, trans_b) == (None, False) for fmt in ("mxfp4", "nvfp4", "mxfp8"))
++
++
++@pytest.mark.parametrize("name,gguf_only", [("UNSLOTH_ROCM_EXPERT_TILES", False), ("UNSLOTH_GGUF_GROUPED_TILES", True)])
++def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only):
++    monkeypatch.setenv(name, "0")
++    card("gfx1201")
++    assert ops._grouped_tile(GPU, T.MXFP4, 48, FORWARD) is None
++    assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
++
++
++@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
++def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
++    card(arch, rocm)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(MX, "_HAS_TRITON", True)
++    monkeypatch.setattr(MX, "_triton_too_old", lambda: False)
++    monkeypatch.setattr(MX, "triton", SimpleNamespace(__version__ = "3.8.0"), raising = False)
++    probed = []
++    monkeypatch.setattr(MX, "_probe_packed", lambda *a: probed.append(a[1]) or True)
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
++    monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
++    for fmt in ("nvfp4", "mxfp8"):
++        assert MX.packed_grouped_mm_available(GPU, fmt) is on
++    assert probed == (["nvfp4", "mxfp8"] if on else [])
++
++
++def test_table_is_well_formed():
++    for (fmt, _), entries in RT._TILES.items():
++        seen = {}
++        for over, most, (rows, packed_rows, values, warps, unpacker, columns_first), *types in entries:
++            assert 0 <= over < most
++            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2, 4) and columns_first in (0, 1)
++            assert (fmt == "gguf") == bool(types)
++            assert fmt == "gguf" or packed_rows % 32 == 0 and values % 32 == 0
++            for t in types[0] if types else (fmt,):
++                assert fmt != "gguf" or values % BLOCK[t] == 0
++                assert all(most <= a or over >= b for a, b in seen.setdefault(t, [])), (fmt, t, "two tiles for the same rows")
++                seen[t].append((over, most))
++
++
++class _Kernel:
++    def __init__(self, fits):
++        self.fits, self.calls = fits, []
++
++    def __getitem__(self, grid):
++        def launch(*args, **config):
++            self.calls.append({**config, "grid": grid})
++            if config["BLOCK_M"] > self.fits:
++                raise type("OutOfResources", (RuntimeError,), {})("out of resource: shared memory")
++        return launch
++
++
++def _gguf_launch(monkeypatch, ggml_type, rows, trans_b, fits = 999):
++    kernel = _Kernel(fits)
++    monkeypatch.setattr(ops, "_tk", SimpleNamespace(mm_kernel = kernel))
++    monkeypatch.setattr(ops, "_table", lambda device: None)
++    monkeypatch.setattr(ops, "_MM_BLOCK_M_CAP", {})
++    E, N, K = 4, 64, 256
++    packed = random_packed(ggml_type, E * N, K, seed = 0, special = False)
++    x = torch.zeros(E * rows, K if trans_b else N, dtype = torch.float16)
++    out = torch.empty(E * rows, N if trans_b else K, dtype = torch.float16)
++    ops._mm_launch(x, packed, ggml_type, out, None, torch.full((E,), rows, dtype = torch.int32),
++                   E * rows, out.shape[1], x.shape[1], E, N, trans_b, True)
++    return kernel.calls
++
++
++@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
++@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q5_K, T.MXFP4, T.IQ2_XXS])
++def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, trans_b):
++    card("gfx1201")
++    monkeypatch.setattr(ops, "_MXFP4_WORDS", False)  # off on Radeon
++    rows, packed_rows, values, warps, unpacker, columns_first = ops._grouped_tile(GPU, ggml_type, 48, trans_b)
++    call, = _gguf_launch(monkeypatch, ggml_type, 48, trans_b)
++    sides = ("BLOCK_N", "BLOCK_K") if trans_b else ("BLOCK_K", "BLOCK_N")
++    assert (call["BLOCK_M"], call[sides[0]], call[sides[1]], call["num_warps"]) == (rows, packed_rows, values, warps)
++    pairs = ggml_type in (T.Q4_K, T.Q5_K)
++    assert call["PAIR_Q4_K"] is (pairs and bool(unpacker))
++    assert call["IQ_GROUPS"] == (0 if pairs else unpacker)
++    grid = (-(-4 * 48 // rows) + 4, -(-(64 if trans_b else 256) // call["BLOCK_N"]))
++    assert call["grid"] == (grid[::-1] if columns_first else grid)
++    assert call.get("N_FIRST", False) is bool(columns_first)
++
++
++@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
++def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b):
++    card("gfx1201")
++    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == 4
++    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 4
++    monkeypatch.setattr(ops, "_words_aligned", lambda packed: False)
++    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
++    monkeypatch.undo()
++    card("gfx1201")
++    monkeypatch.setenv("UNSLOTH_GGUF_MXFP4_WORDS", "0")
++    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
++
++
++def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):
++    card("gfx1201")
++    rows = ops._grouped_tile(GPU, T.MXFP4, 24, FORWARD)[0]
++    calls = _gguf_launch(monkeypatch, T.MXFP4, 24, FORWARD, fits = rows - 1)
++    assert len(calls) > 1 and calls[-1]["BLOCK_M"] < rows and calls[-1]["IQ_GROUPS"] == 0
++
++
++@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
++def test_mxfp4_config_puts_the_packed_side_right(card, trans_b):
++    card("gfx1201")
++    rows, packed_rows, values, warps, split, columns_first = RT.rocm_expert_tile(0, "mxfp4", 48, trans_b)
++    config = MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, trans_b)
++    assert config == ((rows, *((packed_rows, values) if trans_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first))
++
++
++def test_columns_first_turns_the_grid_unless_it_is_too_long():
++    assert MX._ordered((100, 7), True) == ((7, 100), {"N_FIRST": True})
++    assert MX._ordered((100, 7), False) == ((100, 7), {})
++    assert MX._ordered((1 << 16, 7), True) == ((1 << 16, 7), {})
++
++
++@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
++def test_mxfp4_kernels_only_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
++    card(arch, rocm)
++    monkeypatch.setattr(MX, "_AVAILABLE_DTYPE", {})
++    monkeypatch.setattr(MX, "_TRACE_AVAILABLE", {})
++    monkeypatch.setattr(MX, "_probe_context_ok", lambda device: True)
++    monkeypatch.setattr(MX, "mxfp4_grouped_mm_available", lambda device = None: True)
++    monkeypatch.setattr(MX, "_probe_dense", lambda device, dtype: True)
++    assert MX.mxfp4_gemm_available(GPU) is on
++    assert MX.mxfp4_grouped_gemv_available(GPU) is on
++
++
++def test_single_mxfp4_tile_fits_the_shared_memory_of_a_radeon(card):
++    card("gfx1201")
++    assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 128)
++    card("", rocm = False)
++    assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 256)
++
++
++@pytest.mark.parametrize("arch,rows,trans_b,after", [
++    ("gfx1201", 128, BACKWARD, True), ("gfx1201", 192, BACKWARD, True), ("gfx1201", 64, BACKWARD, False), ("gfx1201", 256, BACKWARD, False),
++    ("gfx1201", 128, FORWARD, False), ("gfx1151", 128, BACKWARD, False), ("", 128, BACKWARD, False),
++])
++def test_mxfp4_adds_the_lora_after_the_product_where_the_kernel_was_slower(card, monkeypatch, arch, rows, trans_b, after):
++    card(arch, rocm = bool(arch))
++    monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
++    given = []
++
++    def launch(x, blocks, scales, counts, out, transpose_b, config, launcher, addend = None):
++        given.append(addend)
++        return out.fill_(1.0) if addend is None else out.copy_(addend).add_(1.0)
++
++    monkeypatch.setattr(MX, "_launch", launch)
++    monkeypatch.setattr(MX, "_rocm_adds_after", lambda device, *a, real = MX._rocm_adds_after: real(GPU, *a))
++    blocks, scales = torch.zeros(1, 64, 2, 16, dtype = torch.uint8), torch.zeros(1, 64, 2, dtype = torch.uint8)
++    x, addend = torch.zeros(rows, 64), torch.full((rows, 64), 2.0)
++    y = MX.mxfp4_grouped_mm(x, blocks, scales, torch.tensor([rows]), trans_b, addend = addend)
++    assert torch.equal(y, torch.full((rows, 64), 3.0)) and (given == [None]) is after
++
++
++@pytest.mark.parametrize("arch,rocm", [("gfx1201", True), ("gfx1151", True), ("", False)])
++def test_long_batches_are_unpacked_first(card, monkeypatch, arch, rocm):
++    from unsloth_zoo import mxfp4_stacked_experts as SX
++    from unsloth_zoo.temporary_patches import moe_utils as MU
++
++    card(arch, rocm)
++    for module in (SX, MU):
++        monkeypatch.setattr(module, "is_rocm_torch", lambda *a: rocm)
++    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "")
++    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (12, 0)})
++    assert MU._mxfp4_auto_max_rows(GPU) == (RT.KERNEL_MAX_ROWS if arch == "gfx1201" else 192 if rocm else 768)
++    if rocm:
++        assert MX.packed_grouped_mm_max_rows(GPU, "nvfp4") == MX.packed_grouped_mm_max_rows(GPU, "mxfp8") == RT.KERNEL_MAX_ROWS
++    monkeypatch.setattr(SX, "is_mxfp4_expert_param", lambda param: True)
++    monkeypatch.setattr(SX, "_tracing_or_capturing", lambda device = None: False)
++    monkeypatch.setattr(SX, "mxfp4_gemm_available", lambda device, dtype: True)
++    fused = lambda rows: SX._fused(SimpleNamespace(is_cuda = True, device = GPU, dtype = torch.bfloat16, shape = (4 * rows, 8)), torch.zeros(4, 1))
++    assert fused(511) and fused(512) is not rocm
++    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "1")
++    assert fused(4096)
++
++
++@pytest.mark.parametrize("arch,capability,swapped_by", [("gfx1201", (12, 0), "N_FIRST"), ("", (8, 6), "ROW_MAP"), ("", (8, 9), "ROW_MAP"), ("", (12, 0), "ROW_MAP")])
++def test_columns_first_and_the_row_map_never_swap_the_grid_twice(card, monkeypatch, arch, capability, swapped_by):
++    card(arch, rocm = bool(arch))
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: capability)
++    monkeypatch.setattr(ops, "_ROW_MAP", True)  # also on Radeon, where it is off, so that only the launch keeps them apart
++    monkeypatch.setattr(ops, "_ROW_MAP_MIN", 0)
++    monkeypatch.setattr(ops, "_table", lambda device: None)
++    mm, rows = _Kernel(999), _Kernel(999)
++    monkeypatch.setattr(ops, "_tk", SimpleNamespace(mm_kernel = mm, grouped_rows_kernel = rows))
++    E, N, K, per = 32, 64, 256, 48
++    packed = random_packed(T.Q4_K, E * N, K, seed = 0, special = False)
++    x, out = torch.zeros(E * per, N, dtype = torch.float16), torch.empty(E * per, K, dtype = torch.float16)
++    ops._mm_launch(x, packed, T.Q4_K, out, None, torch.full((E,), per, dtype = torch.int32), E * per, K, N, E, N, BACKWARD, True)
++    call, = mm.calls
++    assert {name for name in ("N_FIRST", "ROW_MAP") if call.get(name)} == {swapped_by}
++    assert call["grid"] == (-(-K // call["BLOCK_N"]), -(-E * per // call["BLOCK_M"]) + E)
++    assert len(rows.calls) == (swapped_by == "ROW_MAP")
+diff --git a/unsloth_zoo/gguf_kernels/ops.py b/unsloth_zoo/gguf_kernels/ops.py
+index 96c94acd7..08a929123 100644
+--- a/unsloth_zoo/gguf_kernels/ops.py
++++ b/unsloth_zoo/gguf_kernels/ops.py
+@@ -11,8 +11,9 @@ from typing import List, Optional
+ import torch
+ 
+ from unsloth_zoo.rocm_build import is_rocm_torch
++from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
+ 
+-from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
++from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
+ from .reference import dequantize_reference
+ from unsloth_zoo.triton_fast_launch import launch as _fast_launch
+ 
+@@ -581,7 +582,11 @@ _GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fi
+ def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
+     """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
+     index = device.index or 0
+-    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
++    if (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
++        return None
++    if is_rocm_torch():
++        return rocm_expert_tile(index, "gguf", rows_per_expert, trans_b, GGML_TYPE_NAMES[ggml_type]) if _env_on("UNSLOTH_GGUF_GROUPED_TILES") else None
++    if not _TILES_ON:
+         return None
+     for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
+         if over < rows_per_expert <= most and ggml_type in types:
+@@ -686,9 +691,13 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
+     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
+ 
+ 
++def _words_aligned(packed):
++    return not (packed.numel() % 4 or packed.data_ptr() % 4)
++
++
+ def _reads_words(packed, BLOCK_M):
+     """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
+-    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
++    if BLOCK_M < 64 or not _words_aligned(packed):
+         return False
+     return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
+ 
+@@ -711,19 +720,25 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
+         packed_rows, values, warps, stages = 32, 256, 8, 2
+     warps = num_warps or warps
+     if tile is not None:
+-        _, packed_rows, values, warps, unpacker = tile
++        _, packed_rows, values, warps, unpacker, *columns_first = tile
+         stages = 3 if qk <= 64 else 2
+-        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
++        if ggml_type in _PAIR_ARCHS:
++            pair_q4_k = pair_q4_k or bool(unpacker)
++        elif unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4 or is_rocm_torch()):
+             iq_groups = unpacker
+-            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
++            if ggml_type == T.MXFP4 and unpacker > 2 and not (_words_aligned(packed) and _env_on("UNSLOTH_GGUF_MXFP4_WORDS")):
++                iq_groups -= 2
++            elif ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
+     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
+     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
+-    grid = (tiles_m, -(-N // BLOCK_N))
++    grid, order = (tiles_m, -(-N // BLOCK_N)), {}
++    if tile is not None and any(columns_first) and tiles_m < 1 << 16:  # RDNA4 counts work groups of the second dimension in 16 bits
++        grid, order = grid[::-1], {"N_FIRST": True}
+     host_sched = grouped and _OLD_TRITON
+     sched = None
+     mapped = (
+-        grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
++        not order and grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
+         and BLOCK_M <= 64 and 32 <= E <= 512 and 7 * E < M <= 64 * E and K <= 2048 and N <= 2048 and N * K >= _ROW_MAP_MIN
+         and tuple(torch.cuda.get_device_capability(x2.device.index or 0)) in ((8, 6), (8, 9), (12, 0))
+     )
+@@ -742,7 +757,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
+         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
+         E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched, ROW_MAP = mapped,
+         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
+-        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
++        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups, **order,
+         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
+     )
+     return out
+@@ -1100,6 +1115,8 @@ _ROCM_ADDEND_ROWS = {
+ def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
+     if device.type != "cuda" or not is_rocm_torch():
+         return False
++    if _grouped_tile(device, ggml_type, rows_per_expert, trans_b) is not None:
++        return False  # with a measured tile the LoRA costs nothing in the kernel
+     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+ 
+ 
+diff --git a/unsloth_zoo/gguf_kernels/triton_kernels.py b/unsloth_zoo/gguf_kernels/triton_kernels.py
+index 6ef4aee00..15cadc03b 100644
+--- a/unsloth_zoo/gguf_kernels/triton_kernels.py
++++ b/unsloth_zoo/gguf_kernels/triton_kernels.py
+@@ -738,11 +738,12 @@ def mm_kernel(
+     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
+     IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
++    N_FIRST: tl.constexpr = False,  # grid is (columns, rows): all columns of one row tile follow each other, so x and W[e] stay in the L2 cache
+     ROW_MAP: tl.constexpr = False,  # SCHED holds (expert, first row, end row) per row tile, and the grid is (columns, rows)
+ ):
+     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
+-    pid_m = tl.program_id(1) if ROW_MAP else tl.program_id(0)
+-    pid_n = tl.program_id(0) if ROW_MAP else tl.program_id(1)
++    pid_m = tl.program_id(1 if N_FIRST or ROW_MAP else 0)
++    pid_n = tl.program_id(0 if N_FIRST or ROW_MAP else 1)
+     if ROW_MAP:
+         e = tl.load(SCHED + 3 * pid_m)
+         if e >= E:
+diff --git a/unsloth_zoo/mxfp4_gemm.py b/unsloth_zoo/mxfp4_gemm.py
+index 4b433fb8c..a1ed1f59d 100644
+--- a/unsloth_zoo/mxfp4_gemm.py
++++ b/unsloth_zoo/mxfp4_gemm.py
+@@ -8,6 +8,7 @@ import os
+ import torch
+ from unsloth_zoo.fake_tensors import dispatch_modes_active
+ from unsloth_zoo.rocm_build import is_rocm_torch
++from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_expert_tile, rocm_tiles_on
+ from .triton_specialize import jit_any_alignment as _jit_any_alignment
+ 
+ __all__ = [
+@@ -196,9 +197,10 @@ if _HAS_TRITON:
+         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
+         SPLIT: tl.constexpr, GROUPED: tl.constexpr, HAS_BIAS: tl.constexpr, ASM: tl.constexpr,  # even/odd nibble split / routed rows / bias / decode mode 0-2
+         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
++        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
+     ):
+-        pid_m = tl.program_id(0)
+-        pid_n = tl.program_id(1)
++        pid_m = tl.program_id(1 if N_FIRST else 0)
++        pid_n = tl.program_id(0 if N_FIRST else 1)
+         if GROUPED:
+             e_offs = tl.arange(0, E_POW2)
+             counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
+@@ -452,9 +454,10 @@ if _HAS_TRITON:
+         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
+         HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
+         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
++        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
+     ):
+-        pid_m = tl.program_id(0)
+-        pid_n = tl.program_id(1)
++        pid_m = tl.program_id(1 if N_FIRST else 0)
++        pid_n = tl.program_id(0 if N_FIRST else 1)
+         e_offs = tl.arange(0, E_POW2)
+         counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
+         tiles = (counts + BLOCK_M - 1) // BLOCK_M
+@@ -558,7 +561,10 @@ def _pick_dense_config(M, N, K, transpose_b, big_tiles = True):
+         return (16, 32, 256, 4, 3, False) if N <= 4096 else (16, 64, 256, 4, 3, False)
+     if M <= 32:
+         return (32, 32, 128, 4, 4, False) if N <= 4096 else (32, 64, 256, 4, 3, False)
+-    return (64, 32, 256, 4, 3, False) if N <= 4096 else (64, 64, 128, 4, 4, False)
++    if N <= 4096:
++        # Radeon cards have 64 KB of shared memory per work group, the wide tile needs 80.
++        return (64, 32, 128 if is_rocm_torch(torch) else 256, 4, 3, False)
++    return (64, 64, 128, 4, 4, False)
+ 
+ 
+ _BIG_TILES = {}
+@@ -660,6 +666,26 @@ def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
+     return out
+ 
+ 
++def _rocm_config(device, fmt, M, E, transpose_b):
++    """The measured tile of a Radeon RX 9000 as ((BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, split), columns first), else (None, False)."""
++    tile = rocm_expert_tile(device.index or 0, fmt, M / max(E, 1), transpose_b)
++    if tile is None:
++        return None, False
++    rows, packed_rows, values, warps, split, columns_first = tile
++    return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first)
++
++
++def _rocm_adds_after(device, rows_per_expert, transpose_b):
++    """x @ W with the 128-row tile: up to 14% slower with the LoRA in the kernel, so it is added to the product (R9700)."""
++    return not transpose_b and 64 < rows_per_expert <= 192 and is_rocm_torch(torch) and rocm_tiles_on(device.index or 0)
++
++
++def _ordered(grid, columns_first):
++    """(grid, kernel options): with columns first, all columns of one row tile follow each other.
++    RDNA4 counts work groups of the second dimension in 16 bits."""
++    return (grid[::-1], {"N_FIRST": True}) if columns_first and grid[0] < 1 << 16 else (grid, {})
++
++
+ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):
+     E, R, G, _ = blocks.shape
+     M, K = x.shape
+@@ -667,6 +693,9 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias
+     grouped = counts is not None
+     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
+         return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
++    columns_first = False
++    if config is None and grouped:
++        config, columns_first = _rocm_config(x.device, "mxfp4", M, E, transpose_b)
+     if config is None:
+         asm, big = _asm_ok(x.device), _big_tiles(x.device)
+         config = (
+@@ -679,7 +708,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias
+     if split and transpose_b:
+         x = _split_permute(x, BK)
+     # Plain ints: triton.cdiv / next_power_of_2 cost microseconds per call on the decode path.
+-    grid = (-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN))
++    grid, order = _ordered((-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN)), columns_first)
+     launcher(_mxfp4_grouped_mm_kernel)[grid](
+         x, blocks, scales, out, x if counts is None else counts, x if bias is None else bias,
+         x if addend is None else addend,
+@@ -687,7 +716,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias
+         x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
+         TRANS_B = transpose_b, E_POW2 = 1 << (E - 1).bit_length(),
+         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, SPLIT = split,
+-        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None,
++        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None, **order,
+         num_warps = warps, num_stages = stages,
+         enable_fp_fusion = True,
+     )
+@@ -727,6 +756,8 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None,
+         out = torch.empty(shape, dtype = x.dtype, device = x.device)
+     if x.shape[0] == 0:
+         return out
++    if addend is not None and config is None and _rocm_adds_after(x.device, x.shape[0] / max(blocks.shape[0], 1), transpose_b):
++        return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b, out).add_(addend)
+     if addend is not None:
+         addend = _addend_for(addend, shape)
+     with torch.cuda.device(x.device):
+@@ -1080,6 +1111,8 @@ def _available(device, dtype, tiles):
+     if name in (None, "cuda") and torch.cuda.is_available():
+         device = torch.device("cuda", torch.cuda.current_device())
+         name = str(device)
++    if name is not None and is_rocm_torch(torch) and not rocm_tiles_on(torch.device(name).index or 0):
++        return False  # other Radeon cards are not measured
+     key = (name, dtype)
+     if tiles and mode != "1":
+         # Below sm_80 (T4) the tile kernel loses to dequantize + cuBLAS; the grouped GEMV does not.
+@@ -1171,7 +1204,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
+         out = torch.empty((M, N), dtype = x.dtype, device = x.device)
+     if M == 0:
+         return out
+-    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch):
++    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch) and _rocm_config(x.device, fmt, M, E, transpose_b)[0] is None:
+         return packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b, multiply, out, config).add_(addend)
+     if addend is not None:
+         addend = _addend_for(addend, (M, N))
+@@ -1180,8 +1213,11 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
+         parts = g.shape[1]
+     else:
+         g, parts = x, 1
+-    BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
+-    grid = (-(-M // BM) + min(E, M), -(-N // BN))
++    columns_first = False
++    if config is None:
++        config, columns_first = _rocm_config(x.device, fmt, M, E, transpose_b)
++    BM, BN, BK, warps, stages = (config or _pick_packed_config(M, E, transpose_b))[:5]
++    grid, order = _ordered((-(-M // BM) + min(E, M), -(-N // BN)), columns_first)
+     half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
+     with torch.cuda.device(x.device):
+         _packed_grouped_mm_kernel[grid](
+@@ -1191,7 +1227,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
+             x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
+             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
+             BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
+-            HAS_ADD = addend is not None,
++            HAS_ADD = addend is not None, **order,
+             num_warps = warps, num_stages = stages,
+             enable_fp_fusion = True,
+         )
+@@ -1239,6 +1275,8 @@ def packed_grouped_mm_max_rows(device = None, fmt = None):
+         index = torch.device(device).index
+     if index is None:
+         index = torch.cuda.current_device()
++    if is_rocm_torch(torch):
++        return KERNEL_MAX_ROWS
+     key = (index, fmt == "nvfp4")
+     rows = _PACKED_MAX_ROWS.get(key)
+     if rows is None:
+@@ -1263,12 +1301,14 @@ def _packed_arch_supported(capability, triton_version):
+ def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
+     if fmt not in _PACKED_FORMATS or dtype not in (torch.bfloat16, torch.float16):
+         return False
+-    if not _HAS_TRITON or _triton_too_old() or is_rocm_torch(torch) or not torch.cuda.is_available():
++    if not _HAS_TRITON or _triton_too_old() or not torch.cuda.is_available():
+         return False
+     device = torch.device(device)
+     if device.type != "cuda":
+         return False
+     index = device.index if device.index is not None else torch.cuda.current_device()
++    if is_rocm_torch(torch) and not rocm_tiles_on(index):
++        return False
+     key = (index, fmt, dtype)
+     ok = _PACKED_AVAILABLE.get(key)
+     if ok is not None:
+diff --git a/unsloth_zoo/mxfp4_stacked_experts.py b/unsloth_zoo/mxfp4_stacked_experts.py
+index d7d6b3a8e..51c3f9b3d 100644
+--- a/unsloth_zoo/mxfp4_stacked_experts.py
++++ b/unsloth_zoo/mxfp4_stacked_experts.py
+@@ -11,6 +11,8 @@ import torch.nn.functional as F
+ 
+ from .mxfp4_dequant import Mxfp4ExpertParam, is_mxfp4_expert_param, mxfp4_dequantize
+ from .mxfp4_gemm import _gemv_rows, mxfp4_gemm_available, mxfp4_grouped_gemv_available, mxfp4_grouped_matmul
++from .rocm_build import is_rocm_torch
++from .rocm_expert_tiles import KERNEL_MAX_ROWS
+ 
+ try:
+     # Bit-identical to the eager combine; returns None off CUDA or without Triton.
+@@ -435,6 +437,11 @@ def _fused(inputs, param, transpose = True):
+     # `mxfp4_transposed` only names the logical shape: packed rows are the output features either way.
+     if not (inputs.is_cuda and is_mxfp4_expert_param(param)):
+         return False
++    if (
++        is_rocm_torch(torch) and inputs.shape[0] >= KERNEL_MAX_ROWS * param.shape[0]
++        and os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto") != "1" and not _tracing_or_capturing(inputs.device)
++    ):
++        return False
+     if mxfp4_gemm_available(inputs.device, inputs.dtype):
+         return True
+     # On sm_75 only decode rows take the GEMV, except in compile or capture, where host offsets are unreadable.
+diff --git a/unsloth_zoo/rocm_expert_tiles.py b/unsloth_zoo/rocm_expert_tiles.py
+new file mode 100644
+index 000000000..e76dc7396
+--- /dev/null
++++ b/unsloth_zoo/rocm_expert_tiles.py
+@@ -0,0 +1,173 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon R9700 and RX 9070 cards."""
++
++__all__ = ["KERNEL_MAX_ROWS", "rocm_expert_tile", "rocm_tiles_on"]
++
++import os
++
++import torch
++
++from unsloth_zoo.rocm_build import is_rocm_torch
++
++_ARCHS = ("gfx1201",)  # Radeon AI PRO R9700 and the RX 9070 series; other cards are not measured
++_ANY = 1 << 30
++# MXFP4, NVFP4 and MXFP8 safetensors: from this many rows per expert the stack is unpacked first. At 384 rows the kernels took 0.3 to
++# 0.85 of that time, at 768 up to 1.2.
++KERNEL_MAX_ROWS = 512
++# {(format, x @ W^T): ((rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker, columns first), GGUF types), ...)}
++# Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out.
++# Columns first: all columns of one row tile follow each other, so its rows and the expert's weights stay in the L2 cache.
++# The unpacker is PAIR_Q4_K for Q4_K and Q5_K, IQ_GROUPS for the other GGUF types (MXFP4: 4 reads words), SPLIT for MXFP4 safetensors. What is absent keeps the general rule.
++_TILES = {
++    ("gguf", True): (
++        (0, 16, (32, 16, 256, 4, 0, 0), ("Q6_K",)),
++        (0, 16, (32, 32, 256, 4, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (0, 16, (32, 32, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (0, 16, (32, 64, 64, 4, 0, 0), ("IQ4_NL", "Q2_0", "Q4_0", "Q5_0", "Q5_1")),
++        (0, 16, (32, 64, 64, 4, 4, 0), ("MXFP4",)),
++        (0, 16, (32, 128, 64, 4, 0, 1), ("Q8_0",)),
++        (0, 16, (32, 128, 256, 8, 1, 0), ("Q4_K", "Q5_K")),
++        (16, 32, (32, 32, 256, 4, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (16, 32, (32, 32, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (16, 32, (32, 64, 64, 4, 0, 1), ("IQ4_NL", "Q2_0", "Q8_0")),
++        (16, 32, (32, 64, 64, 4, 4, 0), ("MXFP4",)),
++        (16, 32, (32, 128, 256, 8, 1, 1), ("Q4_K", "Q5_K")),
++        (16, 32, (64, 64, 64, 4, 0, 1), ("Q4_0", "Q5_0", "Q5_1")),
++        (32, 64, (32, 32, 256, 4, 0, 1), ("IQ4_XS",)),
++        (32, 64, (32, 32, 256, 4, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (32, 64, (32, 32, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (32, 64, (32, 128, 256, 8, 1, 0), ("Q4_K", "Q5_K")),
++        (32, 64, (64, 32, 256, 8, 0, 1), ("Q6_K",)),
++        (32, 64, (64, 64, 64, 4, 0, 1), ("IQ4_NL", "Q5_0")),
++        (32, 64, (64, 64, 64, 8, 2, 1), ("MXFP4",)),
++        (32, 64, (64, 128, 64, 4, 0, 1), ("Q8_0",)),
++        (32, 64, (64, 128, 64, 8, 0, 1), ("Q2_0", "Q4_0", "Q5_1")),
++        (64, 192, (64, 32, 256, 8, 0, 1), ("IQ4_XS", "Q6_K")),
++        (64, 192, (64, 32, 256, 8, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (64, 192, (64, 32, 256, 8, 1, 1), ("Q4_K", "Q5_K")),
++        (64, 192, (64, 32, 256, 8, 2, 1), ("IQ3_XXS",)),
++        (64, 192, (64, 64, 64, 4, 0, 1), ("IQ4_NL", "Q5_0")),
++        (64, 192, (64, 128, 64, 4, 0, 1), ("Q8_0",)),
++        (64, 192, (64, 128, 64, 8, 0, 1), ("Q5_1",)),
++        (64, 192, (128, 64, 64, 8, 2, 1), ("MXFP4",)),
++        (64, 192, (128, 128, 64, 8, 0, 1), ("Q2_0", "Q4_0")),
++        (192, _ANY, (64, 32, 256, 8, 0, 1), ("IQ4_XS", "Q6_K")),
++        (192, _ANY, (64, 32, 256, 8, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (192, _ANY, (64, 32, 256, 8, 1, 1), ("Q4_K", "Q5_K")),
++        (192, _ANY, (64, 32, 256, 8, 2, 1), ("IQ3_XXS",)),
++        (192, _ANY, (64, 128, 64, 4, 0, 1), ("Q8_0",)),
++        (192, _ANY, (128, 64, 64, 8, 0, 1), ("IQ4_NL", "Q5_0", "Q5_1")),
++        (192, _ANY, (128, 64, 64, 8, 2, 1), ("MXFP4",)),
++        (192, _ANY, (128, 128, 64, 8, 0, 1), ("Q2_0", "Q4_0")),
++    ),
++    ("gguf", False): (
++        (0, 16, (32, 16, 256, 4, 1, 1), ("Q4_K", "Q5_K")),
++        (0, 16, (32, 16, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (0, 16, (32, 32, 128, 4, 0, 1), ("IQ4_NL", "Q4_0", "Q5_0", "Q5_1", "Q8_0")),
++        (0, 16, (32, 32, 128, 4, 4, 1), ("MXFP4",)),
++        (0, 16, (32, 32, 256, 4, 1, 0), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (16, 32, (32, 16, 256, 4, 1, 0), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (16, 32, (32, 32, 128, 4, 4, 1), ("MXFP4",)),
++        (16, 32, (64, 16, 256, 4, 1, 1), ("Q4_K", "Q5_K")),
++        (16, 32, (64, 16, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (16, 32, (64, 32, 128, 4, 0, 1), ("IQ4_NL", "Q5_0", "Q5_1", "Q8_0")),
++        (32, 64, (64, 16, 256, 4, 1, 0), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (32, 64, (64, 16, 256, 4, 1, 1), ("Q4_K", "Q5_K")),
++        (32, 64, (64, 16, 256, 4, 2, 1), ("IQ3_XXS",)),
++        (32, 64, (64, 32, 128, 4, 0, 1), ("IQ4_NL", "Q2_0", "Q5_0", "Q5_1", "Q8_0")),
++        (32, 64, (64, 32, 256, 8, 0, 1), ("Q4_0",)),
++        (32, 64, (64, 32, 256, 8, 4, 1), ("MXFP4",)),
++        (64, 192, (64, 16, 256, 4, 1, 1), ("Q5_K",)),
++        (64, 192, (64, 32, 128, 4, 0, 1), ("IQ4_NL", "Q2_0", "Q8_0")),
++        (64, 192, (64, 32, 256, 8, 4, 1), ("MXFP4",)),
++        (64, 192, (128, 16, 256, 8, 0, 1), ("IQ4_XS", "Q6_K")),
++        (64, 192, (128, 16, 256, 8, 1, 1), ("Q4_K",)),
++        (64, 192, (128, 32, 128, 8, 0, 1), ("Q4_0", "Q5_0", "Q5_1")),
++        (64, 192, (128, 32, 256, 8, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (64, 192, (128, 32, 256, 8, 2, 1), ("IQ3_XXS",)),
++        (192, _ANY, (64, 16, 256, 4, 1, 1), ("Q5_K",)),
++        (192, _ANY, (64, 32, 128, 4, 0, 1), ("Q8_0",)),
++        (192, _ANY, (128, 16, 256, 8, 0, 1), ("IQ4_XS", "Q6_K")),
++        (192, _ANY, (128, 16, 256, 8, 1, 1), ("Q4_K",)),
++        (192, _ANY, (128, 32, 256, 8, 1, 1), ("IQ1_S", "IQ2_XS", "IQ2_XXS")),
++        (192, _ANY, (128, 32, 256, 8, 2, 1), ("IQ3_XXS",)),
++        (192, _ANY, (256, 32, 64, 8, 0, 1), ("IQ4_NL", "Q2_0", "Q4_0", "Q5_0", "Q5_1")),
++        (192, _ANY, (256, 32, 128, 8, 2, 1), ("MXFP4",)),
++    ),
++    ("mxfp4", True): (
++        (16, 32, (64, 128, 64, 8, 0, 1)),
++        (32, 64, (64, 128, 64, 8, 0, 1)),
++        (192, _ANY, (128, 128, 64, 8, 0, 1)),
++    ),
++    ("mxfp4", False): (
++        (0, 16, (32, 32, 128, 4, 1, 1)),
++        (16, 32, (32, 32, 128, 4, 1, 1)),
++        (32, 64, (64, 32, 128, 4, 0, 1)),
++        (64, 192, (128, 32, 256, 8, 1, 1)),
++        (192, _ANY, (256, 32, 128, 8, 1, 1)),
++    ),
++    ("nvfp4", True): (
++        (32, 64, (64, 128, 64, 8, 0, 1)),
++        (64, 192, (128, 128, 64, 8, 0, 1)),
++        (192, _ANY, (128, 128, 64, 8, 0, 1)),
++    ),
++    ("nvfp4", False): (
++        (0, 16, (32, 32, 256, 4, 0, 1)),
++        (16, 32, (64, 32, 128, 4, 0, 1)),
++        (32, 64, (64, 32, 128, 4, 0, 1)),
++        (64, 192, (128, 32, 128, 4, 0, 1)),
++        (192, _ANY, (256, 32, 128, 8, 0, 1)),
++    ),
++    ("mxfp8", True): (
++        (0, 16, (32, 64, 64, 4, 0, 0)),
++        (16, 32, (64, 64, 64, 4, 0, 1)),
++        (32, 64, (64, 64, 64, 4, 0, 1)),
++        (64, 192, (128, 64, 64, 8, 0, 1)),
++    ),
++    ("mxfp8", False): (
++        (0, 16, (32, 32, 128, 4, 0, 1)),
++        (16, 32, (64, 32, 128, 4, 0, 1)),
++        (32, 64, (64, 32, 128, 4, 0, 1)),
++        (64, 192, (128, 32, 128, 8, 0, 1)),
++        (192, _ANY, (256, 32, 64, 8, 0, 1)),
++    ),
++}
++_CARD = {}
++
++
++@torch.compiler.assume_constant_result
++def rocm_tiles_on(index):
++    """UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
++    on = _CARD.get(index)
++    if on is None:
++        on = False
++        if is_rocm_torch() and os.environ.get("UNSLOTH_ROCM_EXPERT_TILES", "1").strip().lower() not in ("0", "false", "no", "off"):
++            arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
++            on = arch.split(":")[0].strip().lower() in _ARCHS
++        _CARD[index] = on
++    return on
++
++
++def rocm_expert_tile(index, fmt, rows_per_expert, trans_b, ggml_name = None):
++    """(BLOCK_M, packed rows, values, warps, unpacker, columns first) or None: the general rule."""
++    if not rocm_tiles_on(index):
++        return None
++    for over, most, tile, *types in _TILES[fmt, bool(trans_b)]:
++        if over < rows_per_expert <= most and (not types or ggml_name in types[0]):
++            return tile
++    return None
+diff --git a/unsloth_zoo/temporary_patches/moe_utils.py b/unsloth_zoo/temporary_patches/moe_utils.py
+index 9d17a1c58..33b74d7db 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils.py
++++ b/unsloth_zoo/temporary_patches/moe_utils.py
+@@ -2306,7 +2306,8 @@ def _mxfp4_default_max_rows(capability, name = ""):
+ def _mxfp4_auto_max_rows(device):
+     """Constant under torch.compile, as the capability dict fills mid-trace."""
+     if is_rocm_torch(torch):
+-        return 192
++        from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_tiles_on
++        return KERNEL_MAX_ROWS if rocm_tiles_on(device.index) else 192
+     capability = _triton_grouped_mm_capability(device.index)
+     name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
+     return _mxfp4_default_max_rows(capability, name)
