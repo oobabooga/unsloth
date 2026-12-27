@@ -1,0 +1,231 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index ae557d1b118..0212d9409a9 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -21210,2 +21210,5 @@ class VideoBackend:
+                     i2v_swap.enter_context(frame_rows(getattr(state.pipe, "transformer", None)))
++                if i2v_active and fam.name == "ltx-2":
++                    from .video_ltx2_held_frames import held_frame_levels
++                    i2v_swap.enter_context(held_frame_levels(pipe))
+                 if fam.name in COSMOS3_FAMILIES:
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index 1e93665634b..5319f655949 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -3146,4 +3146,6 @@ def _render(
+     def _call(params: dict[str, Any]) -> Any:
++        from .video_ltx2_held_frames import held_frame_levels
+         with (
+             ltx2_audio_timing(runner, params, call_params),
++            held_frame_levels(runner) if image is not None else contextlib.nullcontext(),
+             denoise_phase(runner, before_loop = before_loop),
+diff --git a/studio/backend/core/inference/video_ltx2_held_frames.py b/studio/backend/core/inference/video_ltx2_held_frames.py
+new file mode 100644
+index 00000000000..bfdedb72350
+--- /dev/null
++++ b/studio/backend/core/inference/video_ltx2_held_frames.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A clip from a picture: the held frames keep their own noise level, as in Lightricks' ltx-core."""
++
++from __future__ import annotations
++
++import contextlib
++import os
++from typing import Any, Iterator
++
++HELD_FRAMES_ENV = "UNSLOTH_LTX2_HELD_FRAME_LEVEL"
++_X0 = "convert_velocity_to_x0"
++
++
++def held_frames_enabled() -> bool:
++    return (os.environ.get(HELD_FRAMES_ENV) or "").strip().lower() not in (
++        "0",
++        "off",
++        "false",
++        "no",
++    )
++
++
++@contextlib.contextmanager
++def held_frame_levels(pipe: Any) -> Iterator[None]:
++    """``pipe`` draws the clip. Diffusers uses the clip's noise level for the held frames in two places."""
++    transformer = getattr(pipe, "transformer", None)
++    if (
++        not held_frames_enabled()
++        or type(transformer).__name__ != "LTX2VideoTransformer3DModel"
++        or not callable(getattr(pipe, "prepare_latents", None))
++        or not callable(getattr(pipe, _X0, None))
++    ):
++        yield
++        return
++    now: dict[str, Any] = {}
++    prepare, to_x0 = pipe.prepare_latents, getattr(pipe, _X0)
++    own = {k: pipe.__dict__[k] for k in ("prepare_latents", _X0) if k in pipe.__dict__}
++
++    def prepare_latents(*args: Any, **kwargs: Any) -> Any:
++        out = prepare(*args, **kwargs)
++        held = out[1].unsqueeze(-1) if out[1].ndim == 2 else out[1]
++        # Fully held tokens become the picture afterwards; their estimate only enters diffusers' guidance rescale.
++        now["share"] = (1 - held).where(held < 1, 1.0)
++        return out
++
++    # ltx-core X0Model: a token's clean estimate comes from the token's own level.
++    def convert_velocity_to_x0(
++        sample: Any,
++        velocity: Any,
++        step_idx: int,
++        scheduler: Any = None,
++    ) -> Any:
++        share = now.get("share")
++        video = scheduler is None or scheduler is pipe.scheduler
++        if share is not None and video and sample.shape[:2] == share.shape[:2]:
++            velocity = velocity * share
++        return to_x0(sample, velocity, step_idx, scheduler)
++
++    def remember(_module: Any, args: tuple) -> None:
++        now["levels"] = args[0]
++
++    # ltx-core transformer_args.py: only the gate between picture and sound follows the other stream.
++    def own_levels(_module: Any, args: tuple) -> Any:
++        levels = now.pop("levels", None)
++        if levels is None or levels.numel() <= args[0].numel():
++            return None
++        return (levels, *args[1:])
++
++    handles: list = []
++    try:
++        # A second card's copy has no hooks: both halves of a guided step must read the same levels.
++        if not hasattr(transformer.__dict__.get("forward"), "_unsloth_cfg_router_layer"):
++            handles.append(transformer.time_embed.register_forward_pre_hook(remember))
++            handles.append(
++                transformer.av_cross_attn_video_scale_shift.register_forward_pre_hook(own_levels)
++            )
++        pipe.prepare_latents = prepare_latents
++        setattr(pipe, _X0, convert_velocity_to_x0)
++        yield
++    finally:
++        for handle in handles:
++            handle.remove()
++        for name in ("prepare_latents", _X0):
++            if name in own:
++                pipe.__dict__[name] = own[name]
++            else:
++                pipe.__dict__.pop(name, None)
+diff --git a/studio/backend/tests/test_video_ltx_held_frames.py b/studio/backend/tests/test_video_ltx_held_frames.py
+new file mode 100644
+index 00000000000..d766f171ebc
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx_held_frames.py
+@@ -0,0 +1,109 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A clip from a picture reads the held frames at their own noise level (Lightricks LTX-2 repository, c3a7efb)."""
++
++from __future__ import annotations
++
++import dataclasses
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import test_video_batch_ltx25 as base  # noqa: E402
++import test_video_batch_ltx25_i2v as i2v  # noqa: E402
++
++saved = base.saved
++backend = i2v.backend
++_SWITCH = "UNSLOTH_LTX2_HELD_FRAME_LEVEL"
++
++
++def _attention_levels(pipe):
++    """Per transformer call: levels of the picture's own modulation, and those its sound attention reads."""
++    seen = []
++    dit = pipe.transformer
++    dit.time_embed.linear.register_forward_pre_hook(lambda _m, a: seen.append([a[0].shape[0], 0]))
++    dit.av_cross_attn_video_scale_shift.linear.register_forward_pre_hook(
++        lambda _m, a: seen[-1].__setitem__(1, a[0].shape[0])
++    )
++    return seen
++
++
++def _clip(backend, video_id, first_frame):
++    i2v._solo(backend, "a cat on a sofa", 11, video_id, first_frame)
++    assert not backend._gen.get("error"), backend._gen
++
++
++@pytest.mark.parametrize("family", ["ltx-2.5", "ltx-2"])
++def test_a_start_picture_keeps_its_own_level_in_the_sound_attention(
++    backend, saved, monkeypatch, family
++):
++    import numpy as np
++
++    if family == "ltx-2":
++        from core.inference.video_families import detect_video_family
++        ltx2 = detect_video_family("Lightricks/LTX-2")
++        backend._state = dataclasses.replace(backend._state, family = ltx2, repo_id = "tiny/ltx2")
++    pipe = backend._state.pipe
++    seen = _attention_levels(pipe)
++    _clip(backend, "text", None)
++    assert seen and all(a == b == 1 for a, b in seen)
++    seen.clear()
++    _clip(backend, "picture", i2v.RED)
++    assert seen and all(a > 1 and a == b for a, b in seen)
++    for name in ("time_embed", "av_cross_attn_video_scale_shift"):
++        assert not getattr(pipe.transformer, name)._forward_pre_hooks
++    seen.clear()
++    monkeypatch.setenv(_SWITCH, "0")
++    _clip(backend, "old", i2v.RED)
++    assert seen and all(a > 1 and b == 1 for a, b in seen)
++    new, old = (base._clip(saved, v) for v in ("picture", "old"))
++    assert not np.array_equal(new[0], old[0]) or not np.array_equal(new[1], old[1])
++
++
++def test_a_partly_held_frame_is_estimated_from_its_own_level():
++    from core.inference.video_ltx2_held_frames import held_frame_levels
++
++    class LTX2VideoTransformer3DModel(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.time_embed = torch.nn.Identity()
++            self.av_cross_attn_video_scale_shift = torch.nn.Identity()
++
++    held = torch.zeros(1, 6, 1)
++    held[:, :2] = 0.7  # the first pass of LTX-2.5
++
++    class Pipe:
++        scheduler = SimpleNamespace(sigmas = torch.tensor([0.8, 0.0]))
++        transformer = LTX2VideoTransformer3DModel()
++
++        def prepare_latents(self):
++            return None, held
++
++        def convert_velocity_to_x0(
++            self,
++            sample,
++            velocity,
++            step_idx,
++            scheduler = None,
++        ):
++            return sample - velocity * (scheduler or self.scheduler).sigmas[step_idx]
++
++    clean, noise, pipe = torch.randn(1, 6, 4), torch.randn(1, 6, 4), Pipe()
++    level = 0.8 * (1 - held)  # what each token really holds
++    sample = (1 - level) * clean + level * noise
++    with held_frame_levels(pipe):
++        pipe.prepare_latents()
++        found = pipe.convert_velocity_to_x0(sample, noise - clean, 0, pipe.scheduler)
++        sound = pipe.convert_velocity_to_x0(sample, noise - clean, 0, SimpleNamespace(sigmas = [0.5]))
++    assert torch.allclose(found, clean, atol = 1e-5)
++    assert torch.allclose(sound, sample - 0.5 * (noise - clean), atol = 1e-6)
++    assert "prepare_latents" not in vars(pipe) and "convert_velocity_to_x0" not in vars(pipe)
