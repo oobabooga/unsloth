@@ -1,0 +1,166 @@
+diff --git a/studio/backend/core/inference/cut_replies.py b/studio/backend/core/inference/cut_replies.py
+index 0e5d2d4b14..13fd4fc20b 100644
+--- a/studio/backend/core/inference/cut_replies.py
++++ b/studio/backend/core/inference/cut_replies.py
+@@ -184,7 +184,8 @@ class CutReplies:
+ 
+     def cap(self, asked: Optional[int]) -> Optional[int]:
+         if not self.text:
+-            return asked
++            # Without a cap the engine sizes the reply to the window.
++            return asked if not self._window or self._max_tokens is not None else None
+         return None if self.left is None else max(1, self.left)
+ 
+     def _more(self, cuts: int) -> bool:
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 773f148a78..760c555ca4 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -41704,7 +41704,15 @@ async def produce_openai_chat_completions(
+     _sf_single_block = _response_format_constrains_decoding(payload)
+     _sf_text_tally = [0, 0]
+     # ends: turn ends since the text; first: no turn ended before it.
+-    _sf_reply = {"reasoning": "", "visible": "", "ends": 0, "turns": 0, "first": True, "card": None}
++    _sf_reply = {
++        "reasoning": "",
++        "visible": "",
++        "ends": 0,
++        "turns": 0,
++        "first": True,
++        "card": None,
++        "tools": False,
++    }
+ 
+     def _sf_turn_ended() -> None:
+         _sf_reply["ends"] += 1
+@@ -41742,6 +41750,20 @@ async def produce_openai_chat_completions(
+         saved = cut_thought.mark(payload.thread_id, thought, continuing = continuing)
+         return saved if saved or continuing else None
+ 
++    def _sf_fills_window(stats, finish_reason) -> bool:
++        """The engine would refuse the request to go on, and no older turn could make room for it."""
++        usage = (stats or {}).get("usage") or {}
++        spent = (stats or {}).get("turn_completion_tokens") or usage.get("completion_tokens") or 0
++        window = _positive_int_or_none(_sf_model_info.get("context_length"))
++        return bool(
++            finish_reason == "length"
++            and window
++            and _sf_model_info.get("truncates_past_window")
++            and not _sf_reply["tools"]
++            and (_sf_continue or sum(m.role == "user" for m in payload.messages) == 1)
++            and (usage.get("prompt_tokens") or 0) + spent >= window
++        )
++
+     def _new_sf_reasoning_extractor(think_provenance = None):
+         prefilled, parse = _sf_reasoning_prefilled, _sf_parse_think
+         if _sf_continued_turn[0]:
+@@ -42183,6 +42205,7 @@ async def produce_openai_chat_completions(
+                         if event["type"] == "tool_end":
+                             _sf_tool_progress.round_ended()
+                         if event["type"] == "tool_start":
++                            _sf_reply["tools"] = True
+                             # Gated with the card: the stamp is set once.
+                             if _ui_events:
+                                 api_monitor.mark_first_token(monitor_id, decoded = False)
+@@ -42255,6 +42278,8 @@ async def produce_openai_chat_completions(
+                     checkpoint = _sf_mark_cut_thought(
+                         _sf_reply["reasoning"], _sf_reply["visible"], _stats, cancel_event.is_set()
+                     )
++                    if checkpoint is None and _sf_fills_window(_stats, _sf_finish):
++                        checkpoint = False
+                 yield _chat_final_chunk(
+                     completion_id,
+                     created,
+@@ -43043,7 +43068,11 @@ async def produce_openai_chat_completions(
+                     created,
+                     model_name,
+                     _finish,
+-                    _stopping_word_fields(_sf_reports_stop and not _cancelled, _stats, _finish),
++                    {"reasoning_checkpoint": False}
++                    if _sf_ui_events and _sf_fills_window(_stats, _finish)
++                    else _stopping_word_fields(
++                        _sf_reports_stop and not _cancelled, _stats, _finish
++                    ),
+                 )
+                 api_monitor.set_perf(monitor_id, stop_reason = _finish)
+                 if _stats:
+diff --git a/studio/backend/tests/test_native_cut_replies.py b/studio/backend/tests/test_native_cut_replies.py
+index b3929cb8c4..f3f3ae43aa 100644
+--- a/studio/backend/tests/test_native_cut_replies.py
++++ b/studio/backend/tests/test_native_cut_replies.py
+@@ -406,7 +406,8 @@ def test_the_parts_of_an_answer_read_as_one_and_share_the_callers_cap(monkeypatc
+     whole = _story(700)
+     writer = _Writer([whole], 2048, cut_as = cut_as)
+     said = writer.run(monkeypatch, max_tokens = cap)[1][-1]
+-    assert len(writer.prompts) > 1 and writer.caps[0] == cap
++    # The engine sizes a reply without a limit to the window.
++    assert len(writer.prompts) > 1 and writer.caps[0] == (None if cap == 2048 else cap)
+     if cap == 2500:
+         assert writer.caps[1] < 2500 and whole.startswith(said) and _tokens(said) == 2500
+     else:
+diff --git a/studio/backend/tests/test_transformers_context_fit.py b/studio/backend/tests/test_transformers_context_fit.py
+index 4651b97963..7ca01a250f 100644
+--- a/studio/backend/tests/test_transformers_context_fit.py
++++ b/studio/backend/tests/test_transformers_context_fit.py
+@@ -13,7 +13,16 @@ from core.inference.orchestrator import fits_prompts
+ 
+ from .test_chat_prompt_bos import _tokenizer
+ from .test_mlx_context_compaction import _DEPOT, _count, _read_logs, archive_calls  # noqa: F401
+-from .test_sf_client_tools_passthrough import _call, _fixed, _overflowing, _TrimmingBackend
++from .test_sf_client_tools_passthrough import (
++    _call,
++    _collect_sse,
++    _fixed,
++    _FittedToolLoopBackend,
++    _overflowing,
++    _request,
++    _sse_objects,
++    _TrimmingBackend,
++)
+ 
+ _COUNTS = {"counts_prompts": True}
+ _CUTS = {**_COUNTS, "truncates_past_window": True}
+@@ -133,6 +142,43 @@ def test_a_chat_is_cut_only_where_the_model_would_refuse_it(monkeypatch, entry,
+     )
+ 
+ 
++@pytest.mark.parametrize("tools_on", [True, False])
++@pytest.mark.parametrize(
++    "entry, spent, roles, refused",
++    [
++        (_CUTS, 1_048, ["user"], True),
++        (_CUTS, 1_048, ["user", "assistant", "user", "assistant"], True),
++        (_CUTS, 1_047, ["user"], False),
++        # Dropping the older turns makes room for the rest.
++        (_CUTS, 1_048, ["user", "assistant", "user"], False),
++        (_COUNTS, 1_048, ["user"], False),
++        ({"is_mlx": True}, 1_048, ["user"], False),
++    ],
++    ids = ["full", "gone on and full", "has room", "older turns", "reads on past it", "mlx"],
++)
++def test_the_page_is_not_offered_a_request_the_model_would_refuse(
++    monkeypatch, entry, spent, roles, refused, tools_on
++):
++    stats = {
++        "finish_reason": "length",
++        "usage": {"prompt_tokens": 1_000, "completion_tokens": spent},
++    }
++    backend = _FittedToolLoopBackend(_fixed("done"), stats = stats)
++    backend.models["sf-model"].update(entry)
++    payload = _request(
++        messages = [{"role": role, "content": "text"} for role in roles],
++        stream = True,
++        enable_tools = tools_on,
++        context_overflow = "truncate_oldest",
++        continue_final_message = roles[-1] == "assistant",
++    )
++    sent = _sse_objects(_collect_sse(_call(payload, monkeypatch, backend)))
++
++    [last] = [c for c in sent if c.get("choices") and c["choices"][0].get("finish_reason")]
++    assert last["choices"][0]["finish_reason"] == "length"
++    assert last.get("reasoning_checkpoint") is (False if refused else None)
++
++
+ @pytest.mark.parametrize("thread_id", ["thread-1", None], ids = ["saved", "temporary"])
+ @pytest.mark.parametrize("entry", [_CUTS, _COUNTS], ids = ["cuts", "reads on"])
+ def test_a_long_run_keeps_its_first_results_and_room_for_new_ones(
