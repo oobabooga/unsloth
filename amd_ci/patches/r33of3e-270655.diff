@@ -1,0 +1,521 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 15be72b328a..f7b7c3effb2 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -234,6 +234,7 @@ from .diffusion_flux3 import (
+     open_reference_scope as open_flux3_reference_scope,
+ )
+ from .diffusion_flux3 import REFERENCE_AREA as FLUX3_REFERENCE_AREA
++from .diffusion_flux3 import reference_matches as flux3_reference_matches
+ from .diffusion_small_host import (
+     INT8_DENOISER_NAMES,
+     MAPPED_DENOISER_PREFIX,
+@@ -4146,14 +4147,23 @@ def _measured_target(target: Any) -> bool:
+         return False
+ 
+ 
++def _flux3_photo_area(source_and_output: Optional[tuple]) -> int:
++    """The area FLUX.3 reads the first picture at: the output's when both have one shape, never priced below 1 MP."""
++    if source_and_output is None or not flux3_reference_matches(*source_and_output):
++        return FLUX3_REFERENCE_AREA
++    return max(FLUX3_REFERENCE_AREA, int(source_and_output[1]) * int(source_and_output[2]))
++
++
+ def _guard_condition_pixels(
+     fam: Any,
+     has_source: bool,
+     extra_images: int,
+     ref_resolution: Optional[int],
+     extra_sizes: Optional[Sequence[tuple]] = None,
++    source_and_output: Optional[tuple] = None,
+ ) -> int:
+-    """extra_sizes: the extra references' (width, height); MiniMax-H3-Image prices them by their DiT rows."""
++    """extra_sizes: the extra references' (width, height); MiniMax-H3-Image prices them by their DiT rows.
++    source_and_output: the first picture's size and the output's; FLUX.3 reads one of the same shape at the output's."""
+     weight = getattr(fam, "condition_pixel_weight", 1.0)
+     extra = max(0, int(extra_images or 0))
+     if (
+@@ -4168,7 +4178,8 @@ def _guard_condition_pixels(
+     if ref_resolution is not None:
+         return int((1 + extra) * ref_resolution * ref_resolution * weight)
+     if is_flux3_family(fam) and has_source:
+-        return int((1 + extra) * FLUX3_REFERENCE_AREA * weight)
++        first = _flux3_photo_area(source_and_output)
++        return int((first + extra * FLUX3_REFERENCE_AREA) * weight)
+     area = int(getattr(fam, "reference_area", 0) or 0)
+     if area and has_source:
+         return int((1 + extra) * area * weight)
+@@ -4234,6 +4245,17 @@ def _references_unpriced(fam: Any) -> bool:
+     )
+ 
+ 
++def _denoiser_stream_window_mib(pipe: Any) -> int:
++    """MiB of transformer blocks a step holds beside its activations; 0 while no block streams."""
++    try:
++        from .diffusion_memory import _stream_window_mib, _streamed_group_count
++        if not _streamed_group_count(_offload_groups(pipe.transformer)):
++            return 0
++        return max(0, _stream_window_mib(pipe))
++    except Exception:  # noqa: BLE001 - unknown: the token price alone, as before
++        return 0
++
++
+ def _flux3_guard_denoise_mib(
+     fam: Any,
+     state: Any,
+@@ -4244,6 +4266,7 @@ def _flux3_guard_denoise_mib(
+     height: Any,
+     batch: int,
+     prompt_bytes: int = 0,
++    source_size: Optional[tuple] = None,
+ ) -> Optional[int]:
+     if not is_flux3_family(fam) or not has_source or getattr(state, "kind", None) == "gguf":
+         return None
+@@ -4265,7 +4288,7 @@ def _flux3_guard_denoise_mib(
+         rocm = is_rocm_torch(torch)
+     except Exception:  # noqa: BLE001 - unknown device keeps the flat estimate
+         return None
+-    return flux3_conditioned_denoise_mib(
++    denoise = flux3_conditioned_denoise_mib(
+         width = width,
+         height = height,
+         references = 1 + max(0, int(extra_images or 0)),
+@@ -4274,7 +4297,10 @@ def _flux3_guard_denoise_mib(
+         capability = capability,
+         rocm = rocm,
+         text_tokens = flux3_prompt_tokens(prompt_bytes),
++        photo_pixels = _flux3_photo_area(source_size and (source_size, width, height)),
+     )
++    # The rate was measured with the transformer resident: streamed blocks come on top.
++    return denoise and denoise + _denoiser_stream_window_mib(getattr(state, "pipe", None))
+ 
+ 
+ def _calibrated_activation(
+@@ -21863,7 +21889,12 @@ class DiffusionBackend:
+                             )
+                     ref_sizes = [tuple(im.size) for im in ref_extra]
+                     guard_condition_pixels = _guard_condition_pixels(
+-                        fam, init_pil is not None, len(ref_extra), ref_resolution, ref_sizes
++                        fam,
++                        init_pil is not None,
++                        len(ref_extra),
++                        ref_resolution,
++                        ref_sizes,
++                        (init_pil.size, width, height) if init_pil is not None else None,
+                     )
+                     # unweighted reference pixels: a measured placement prices them from their token count
+                     if ref_resolution is not None and not layer_count:
+@@ -21983,6 +22014,7 @@ class DiffusionBackend:
+                             prompt_bytes = max(
+                                 (len(str(p).encode("utf-8")) for p, _ in jobs), default = 0
+                             ),
++                            source_size = init_pil.size if init_pil is not None else None,
+                         )
+ 
+                     guard_flux3_denoise = _flux3_denoise_mib(guard_batch)
+@@ -22017,6 +22049,7 @@ class DiffusionBackend:
+                             fewer,
+                             detail or ref_resolution,
+                             ref_sizes[:fewer],
++                            (init_pil.size, w, h) if init_pil is not None else None,
+                         )
+                         if guard_condition_pixels == len(ref_extra) * EDIT_EXTRA_IMAGE_AREA:
+                             pixels = fewer * EDIT_EXTRA_IMAGE_AREA
+@@ -22069,7 +22102,9 @@ class DiffusionBackend:
+                             measured_activation = guard_measured,
+                             controlnet_mib = guard_controlnet_mib,
+                             persistent_mib = guard_kv_mib,
+-                            conditioned_denoise_mib = guard_flux3_denoise,
++                            # priced again on each call: a release above may have made the transformer stream
++                            conditioned_denoise_mib = guard_flux3_denoise
++                            and _flux3_denoise_mib(guard_batch),
+                             advice = RequestAdvice(
+                                 pictures = 0 if init_pil is None else 1 + len(ref_extra),
+                                 lower_details = sorted(
+diff --git a/studio/backend/core/inference/diffusion_flux3.py b/studio/backend/core/inference/diffusion_flux3.py
+index 9b53143e6a0..829409f95b8 100644
+--- a/studio/backend/core/inference/diffusion_flux3.py
++++ b/studio/backend/core/inference/diffusion_flux3.py
+@@ -609,24 +609,30 @@ def reference_match_disabled() -> bool:
+     )
+ 
+ 
+-def match_reference(image: Any, width: Optional[int], height: Optional[int]) -> Any:
+-    """Fits a reference within one token of the output onto its grid, as BFL and diffusers size the output from it."""
++def reference_matches(source: tuple, width: Optional[int], height: Optional[int]) -> bool:
++    """The photo has the output's shape to within one token, so it is read at the output's size."""
+     import math
+ 
++    source_w, source_h = source
++    if not width or not height or not source_w or not source_h or reference_match_disabled():
++        return False
++    scale = math.sqrt(int(width) * int(height) / float(source_w * source_h))
++    return (
++        width % REFERENCE_GRID == 0
++        and height % REFERENCE_GRID == 0
++        and abs(source_w * scale - width) <= REFERENCE_GRID
++        and abs(source_h * scale - height) <= REFERENCE_GRID
++    )
++
++
++def match_reference(image: Any, width: Optional[int], height: Optional[int]) -> Any:
++    """Fits a reference of the output's shape onto its grid, as BFL and diffusers size the output from it."""
+     from PIL import Image
+ 
+-    source_w, source_h = image.size
+-    if not width or not height or not source_w or not source_h or reference_match_disabled():
++    if not reference_matches(image.size, width, height):
+         return prepare_reference(image)
++    source_w, source_h = image.size
+     width, height = int(width), int(height)
+-    scale = math.sqrt(REFERENCE_AREA / float(source_w * source_h))
+-    if (
+-        width % REFERENCE_GRID
+-        or height % REFERENCE_GRID
+-        or abs(source_w * scale - width) > REFERENCE_GRID
+-        or abs(source_h * scale - height) > REFERENCE_GRID
+-    ):
+-        return prepare_reference(image)
+     if (source_w, source_h) == (width, height):
+         image = image.copy()
+     else:
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 9218f1ec903..e5aec3354e6 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -2369,8 +2369,10 @@ def flux3_conditioned_denoise_mib(
+     capability: Optional[tuple],
+     rocm: bool = False,
+     text_tokens: Optional[int] = None,
++    photo_pixels: Optional[int] = None,
+ ) -> Optional[int]:
+-    """None keeps the flat estimate: the rate was measured on L4 / A100-40 only."""
++    """None keeps the flat estimate: the rate was measured on L4 / A100-40 only.
++    photo_pixels: the area the first picture is read at; the others are read at 1 MP."""
+     try:
+         refs = int(references or 0)
+         if refs <= 0 or rocm or _env_off(FLUX3_TOKEN_PRICED_ENV):
+@@ -2384,7 +2386,8 @@ def flux3_conditioned_denoise_mib(
+         h = max(64, int(height or DEFAULT_IMAGE_HEIGHT))
+         tokens = (
+             (w // _FLUX3_PATCH_PIXELS) * (h // _FLUX3_PATCH_PIXELS)
+-            + refs * _FLUX3_REFERENCE_TOKENS
++            + (refs - 1) * _FLUX3_REFERENCE_TOKENS
++            + max(_FLUX3_REFERENCE_TOKENS, int(photo_pixels or 0) // _FLUX3_PATCH_PIXELS**2)
+             + max(_FLUX3_TEXT_TOKENS, int(text_tokens or 0))
+         )
+         batch = max(1, int(batch_size or 1))
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 5739c2f3e10..7bcec1fa00e 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2861,6 +2861,7 @@ def _native_condition_images(
+         decode_condition_images,
+         match_source_size,
+     )
++    from core.inference.diffusion_flux3 import is_flux3_family, match_reference, reference_matches
+ 
+     images = decode_condition_images(fam, init_image, reference_images, localized_edit)
+     if source_sized and _layer_count(fam):
+@@ -2892,6 +2893,10 @@ def _native_condition_images(
+     elif width is None or height is None:
+         width, height = match_source_size(fam, images[0].size, 1024)
+     check_output_size(fam, int(width), int(height))
++    if is_flux3_family(fam) and (len(images) == 1 or width * height <= 1024 * 1024):
++        # sd.cpp shrinks a larger photo without smoothing it, which costs detail.
++        if reference_matches(images[0].size, width, height):
++            images[0] = match_reference(images[0], width, height)
+     target = float(width) / float(height)
+     mask_index = 1 if getattr(localized_edit, "mode", None) == "mask" else None
+     blobs: list[bytes] = []
+@@ -4198,7 +4203,17 @@ def _vae_tile(
+     )
+ 
+ 
+-def _request_ref_image_args(state: Any, has_refs: bool) -> Optional[str]:
++def _request_ref_image_args(
++    state: Any,
++    has_refs: int,
++    width: int = 0,
++    height: int = 0,
++) -> Optional[str]:
++    area = int(width) * int(height)
++    name = getattr(getattr(state, "family", None), "name", None)
++    if has_refs == 1 and area > 1024 * 1024 and name in ("flux.3-klein", "flux.3-klein-base"):
++        # sd.cpp reads a photo at 1 MP at most, off the grid of a larger output.
++        return f"vae_input_max_pixels={area}"
+     return sd_cpp_args_mod.ref_image_args_for_family(
+         getattr(getattr(state, "family", None), "name", None), has_refs
+     )
+@@ -6521,7 +6536,9 @@ class SdCppDiffusionBackend:
+                     qwen_image_layers = layers,
+                     hires = hires_payload,
+                     extra_sample_args = _request_extra_sample_args(state),
+-                    ref_image_args = _request_ref_image_args(state, bool(ref_pngs)),
++                    ref_image_args = _request_ref_image_args(
++                        state, len(ref_pngs or []), width, height
++                    ),
+                     vae_tile = _vae_tile(state, state.server, out_w, out_h, bool(ref_pngs)),
+                     preview = SERVER_PREVIEW_MODE if show_preview else None,
+                     **redraw_fields,
+@@ -6968,7 +6985,7 @@ class SdCppDiffusionBackend:
+         extra_sample_args = _request_extra_sample_args(state)
+         if extra_sample_args:
+             extra_args += ["--extra-sample-args", extra_sample_args]
+-        ref_image_args = _request_ref_image_args(state, bool(ref_pngs))
++        ref_image_args = _request_ref_image_args(state, len(ref_pngs or []), width, height)
+         if ref_image_args:
+             extra_args += ["--ref-image-args", ref_image_args]
+ 
+diff --git a/studio/backend/tests/test_diffusion_flux3_reference_match.py b/studio/backend/tests/test_diffusion_flux3_reference_match.py
+index db00b29bee7..57ce47e8dc7 100644
+--- a/studio/backend/tests/test_diffusion_flux3_reference_match.py
++++ b/studio/backend/tests/test_diffusion_flux3_reference_match.py
+@@ -4,15 +4,21 @@
+ from __future__ import annotations
+ 
+ import dataclasses
++import io
++import itertools
++import math
+ from types import SimpleNamespace
+ 
+ import numpy as np
+ import pytest
++from PIL import Image
+ 
+ torch = pytest.importorskip("torch")
+ Image = pytest.importorskip("PIL.Image")
+ 
++from core.inference import diffusion  # noqa: E402
+ from core.inference import diffusion_flux3 as f3  # noqa: E402
++from core.inference import sd_cpp_backend as bk  # noqa: E402
+ from core.inference.diffusion_conditioning import match_source_size  # noqa: E402
+ from core.inference.diffusion_families import detect_family  # noqa: E402
+ 
+@@ -128,8 +134,89 @@ def test_several_photos_reach_the_vae_with_the_first_on_the_output_grid(source):
+     )
+ 
+ 
+-@pytest.mark.parametrize("size", [(592, 448), (1776, 1328), (1024, 1024), (880, 1184)])
+-def test_another_scale_or_shape_keeps_the_one_megapixel_reference(size):
++@pytest.mark.parametrize("resolution", [512, 768, 1536, 2048])
++@pytest.mark.parametrize("source", OFF_GRID + ON_GRID)
++def test_at_every_resolution_the_photo_is_read_at_the_size_of_the_output(source, resolution):
++    size = match_source_size(KLEIN, source, resolution)
++    images = [Image.new("RGB", source), Image.new("RGB", (1600, 1200))]
++    assert _edit(_Face(), images[0], size) == [size]
++    assert _edit(_Face(), images, size) == [size, (1168, 880)]
++
++
++@pytest.mark.parametrize(
++    "size, area",
++    [
++        ((1184, 880), 1 << 20),
++        ((2016, 1520), 2016 * 1520),
++        ((592, 448), 1 << 20),
++        ((1024, 1024), 1 << 20),
++    ],
++)
++def test_the_memory_check_prices_a_photo_read_above_one_megapixel(size, area):
++    weight = KLEIN.condition_pixel_weight
++    price = lambda extra: diffusion._guard_condition_pixels(  # noqa: E731
++        KLEIN, True, extra, None, None, ((4032, 3024), *size)
++    )
++    assert price(0) == int(area * weight) and price(2) == int((area + (2 << 20)) * weight)
++
++
++def test_the_native_engine_reads_a_single_photo_as_large_as_the_output():
++    state = SimpleNamespace(family = KLEIN)
++    assert bk._request_ref_image_args(state, 1, 2016, 1520) == "vae_input_max_pixels=3064320"
++    for pictures, *size in ((1, 1024, 1024), (0, 2016, 1520), (2, 2016, 1520)):
++        assert bk._request_ref_image_args(state, pictures, *size) is None
++
++
++def _native(
++    pictures,
++    size,
++    monkeypatch,
++    disabled = False,
++):
++    monkeypatch.setenv(f3.REFERENCE_MATCH_ENV, "0" if disabled else "1")
++    urls = [_png(p.size) for p in pictures]
++    _w, _h, blobs = bk._native_condition_images(
++        KLEIN, urls[0], urls[1:], None, *size, full_fidelity = False, pad_to_output = False
++    )
++    return [Image.open(io.BytesIO(b)).size for b in blobs]
++
++
++def test_the_native_engine_gets_the_photo_at_the_size_of_the_output(monkeypatch):
++    photo, other = Image.new("RGB", (4032, 3024)), Image.new("RGB", (800, 600))
++    for size in ((592, 448), (1184, 880), (2016, 1520)):
++        assert _native([photo], size, monkeypatch) == [size]
++        assert _native([photo], size, monkeypatch, disabled = True) == [(4032, 3024)]
++    assert _native([photo], (1024, 1024), monkeypatch) == [(4032, 3024)]
++    assert _native([photo, other], (1184, 880), monkeypatch) == [(1184, 880), (800, 600)]
++    # above 1 MP the engine reads each of several photos at 1 MP itself
++    assert _native([photo, other], (2016, 1520), monkeypatch) == [(4032, 3024), (800, 600)]
++
++
++def _engine_size(photo, output, args):
++    """The size sd.cpp reads a reference at (pipeline/image.cpp)."""
++    limit = int(args.split("=")[1]) if args else 1024 * 1024
++    width = math.sqrt(min(limit, output[0] * output[1]) * photo[0] // photo[1])
++    height = width * photo[1] / photo[0]
++    return tuple(math.floor(side / 16 + 0.5) * 16 for side in (width, height))
++
++
++@pytest.mark.parametrize("resolution", [512, 768, 1024, 1536, 2048])
++def test_in_the_native_engine_the_photo_covers_the_output_at_every_shape(resolution):
++    state, apart = SimpleNamespace(family = KLEIN), 0
++    for a, b in itertools.product(range(1, 25), repeat = 2):
++        if max(a, b) > 3 * min(a, b):
++            continue
++        photo = (a * 3000 // max(a, b), b * 3000 // max(a, b))
++        size = match_source_size(KLEIN, photo, resolution)
++        assert f3.reference_matches(photo, *size)
++        args = bk._request_ref_image_args(state, 1, *size)
++        assert _engine_size(size, size, args) == size
++        apart += _engine_size(photo, size, None) != size
++    assert apart, "without the fit some shapes are 16 px or more apart"
++
++
++@pytest.mark.parametrize("size", [(1024, 1024), (880, 1184)])
++def test_another_shape_keeps_the_one_megapixel_reference(size):
+     assert _edit(_Face(), Image.new("RGB", (4032, 3024)), size) == [(1168, 880)]
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_flux3_token_estimate.py b/studio/backend/tests/test_diffusion_flux3_token_estimate.py
+index b5b0bda6004..2e3dd1cb61f 100644
+--- a/studio/backend/tests/test_diffusion_flux3_token_estimate.py
++++ b/studio/backend/tests/test_diffusion_flux3_token_estimate.py
+@@ -197,6 +197,8 @@ def ada(monkeypatch):
+     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 9))
+     monkeypatch.setattr(torch.version, "hip", None, raising = False)
++    # an NVIDIA card also where the installed wheel is a ROCm one
++    monkeypatch.setattr(torch, "__version__", torch.__version__.split("+")[0])
+ 
+ 
+ def test_call_site_prices_flux3_only(ada):
+@@ -212,6 +214,95 @@ def test_call_site_prices_flux3_only(ada):
+             assert diff._flux3_guard_denoise_mib(_FAM[name], _state("int8"), *args) is None
+ 
+ 
++@pytest.mark.parametrize("name,quant", [("flux.3-klein", "int8"), ("flux.3-klein-base", None)])
++def test_a_photo_read_at_the_output_size_is_priced_by_its_own_tokens(ada, name, quant):
++    def price(
++        size,
++        width,
++        height,
++        extra = 0,
++    ):
++        return diff._flux3_guard_denoise_mib(
++            _FAM[name],
++            _state(quant),
++            _Target(),
++            True,
++            extra,
++            width,
++            height,
++            1,
++            source_size = size,
++        )
++
++    rate = (76 if quant else 116) * 1.25 / 1024
++    for width, height in ((1776, 1328), (2016, 1520)):
++        tokens = width * height // 256
++        assert price((4032, 3024), width, height) == pytest.approx((2 * tokens + 512) * rate, abs = 1)
++        assert price((4032, 3024), width, height, 2) == pytest.approx(
++            (2 * tokens + 2 * 4096 + 512) * rate, abs = 1
++        )
++        # another shape is still read at 1 MP
++        assert price((3024, 4032), width, height) == price(None, width, height)
++        assert price(None, width, height) == pytest.approx((tokens + 4096 + 512) * rate, abs = 1)
++    assert price((4032, 3024), 592, 448) == price(None, 592, 448)
++
++
++@pytest.mark.parametrize("free,action", [(9_000, "tile"), (4_500, "refuse")])
++def test_a_2k_edit_on_a_small_card_tiles_or_is_refused(ada, free, action):
++    denoise = diff._flux3_guard_denoise_mib(
++        _FAM["flux.3-klein-base"],
++        _state(None),
++        _Target(),
++        True,
++        0,
++        2016,
++        1520,
++        1,
++        source_size = (4032, 3024),
++    )
++    verdict = _verdict(
++        free = free,
++        family = "flux.3-klein-base",
++        refs = 2016 * 1520 / MP,
++        denoise = denoise,
++        width = 2016,
++        height = 1520,
++        total = 12_282,
++    )
++    assert verdict.action == action
++
++
++# RTX 3060 12 GB, klein INT8 compiled, one photo: (its size where it is read at the output's size, output, whether the
++# whole transformer streamed, peak of a step in MiB above what was held). The peak falls into the first blocks, which
++# stream last: with only later blocks streamed the tokens alone cover it.
++MEASURED_3060 = [
++    (None, (2016, 1520), False, 1473),
++    ((4032, 3024), (2016, 1520), True, 2547),
++    (None, (1328, 1776), False, 1161),
++    ((3024, 4032), (1328, 1776), False, 1475),
++]
++
++
++def _streaming_pipe(monkeypatch, streams):
++    group = types.SimpleNamespace(stream = object(), _unsloth_resident = not streams)
++    monkeypatch.setattr(diff, "_offload_groups", lambda module: [group])
++    monkeypatch.setattr(dm, "_stream_window_mib", lambda pipe: 702)
++    return types.SimpleNamespace(transformer = object())
++
++
++@pytest.mark.parametrize("size,output,streams,peak", MEASURED_3060)
++def test_priced_step_covers_the_peaks_of_a_streamed_transformer(
++    ada, monkeypatch, size, output, streams, peak
++):
++    state = _state("int8")
++    args = (_FAM["flux.3-klein"], state, _Target(), True, 0, *output, 1)
++    alone = diff._flux3_guard_denoise_mib(*args, source_size = size)
++    state.pipe = _streaming_pipe(monkeypatch, streams)
++    priced = diff._flux3_guard_denoise_mib(*args, source_size = size)
++    assert priced == alone + (702 if streams else 0)
++    assert priced >= peak
++
++
+ def test_call_site_unmeasured_tiers_keep_the_flat_estimate(ada):
+     fam = _FAM["flux.3-klein"]
+     args = (_Target(), True, 3, 2048, 2048, 1)
+diff --git a/studio/backend/tests/test_diffusion_reference_token_estimate.py b/studio/backend/tests/test_diffusion_reference_token_estimate.py
+index 7fa5ea5bb91..10673fa1549 100644
+--- a/studio/backend/tests/test_diffusion_reference_token_estimate.py
++++ b/studio/backend/tests/test_diffusion_reference_token_estimate.py
+@@ -138,7 +138,8 @@ def test_generate_marks_area_priced_references_priced():
+     at = src.index("guard_unpriced_refs = bool(")
+     assert 'and not getattr(fam, "reference_area", 0)' in src[at : at + 500]
+     call = src.index("guard_condition_pixels = _guard_condition_pixels(")
+-    assert "fam, init_pil is not None, len(ref_extra), ref_resolution" in src[call : call + 200]
++    args = " ".join(src[call : call + 400].split())
++    assert "fam, init_pil is not None, len(ref_extra), ref_resolution" in args
+ 
+ 
+ def test_flux2_weight_covers_its_measured_denoise_slope():
+diff --git a/studio/backend/tests/test_h3_image_multiref_guard.py b/studio/backend/tests/test_h3_image_multiref_guard.py
+index f0a1b6250aa..03681be1152 100644
+--- a/studio/backend/tests/test_h3_image_multiref_guard.py
++++ b/studio/backend/tests/test_h3_image_multiref_guard.py
+@@ -153,5 +153,5 @@ def test_generate_passes_reference_sizes():
+         encoding = "utf-8"
+     )
+     call = src.index("guard_condition_pixels = _guard_condition_pixels(")
+-    assert "ref_resolution, ref_sizes" in src[call : call + 200]
++    assert "ref_resolution, ref_sizes" in " ".join(src[call : call + 400].split())
+     assert "ref_sizes = [tuple(im.size) for im in ref_extra]" in src[call - 120 : call]
