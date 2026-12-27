@@ -1,0 +1,118 @@
+diff --git a/tests/test_fla_vendored_backports.py b/tests/test_fla_vendored_backports.py
+index ac5efb6ba..a5fbf63cf 100644
+--- a/tests/test_fla_vendored_backports.py
++++ b/tests/test_fla_vendored_backports.py
+@@ -72,6 +72,30 @@ def test_tensor_cache_sees_in_place_edits_and_skips_inference_tensors():
+     assert res["calls"] == 4, res
+ 
+ 
++def test_chunk_o_fp16_score_range():
++    errors = _child(
++        """
++        from fla.ops.common import chunk_o as C
++
++        for kernel in (C.chunk_fwd_kernel_o, C.chunk_bwd_kernel_dqkwg):
++            kernel.fn.configs = kernel.fn.configs[-1:]
++        h = torch.full((1, 1, 1, 64, 64), 1 / 64, dtype=torch.float16)
++        errors = {}
++        for x, scale in ((32, 0.125), (24, 2.0)):
++            big = torch.full((1, 3, 1, 64), x, dtype=torch.float16)
++            small = torch.full_like(big, 0.125)
++            o = C.chunk_fwd_o(big, big, small, h, scale=scale)
++            dq, dk, _, _ = C.chunk_bwd_dqkwg(small, small, big, big, h, h, scale=scale)
++            local = torch.arange(1, 4) * (64 * x * x * scale * 0.125)
++            for name, got, ref in (("o", o, local + x * scale), ("dq", dq, local + x * scale),
++                                   ("dk", dk, local.flip(0) + x)):
++                errors[f"{name}/{scale}"] = (got[0, :, 0] - ref.half()[:, None]).abs().max().item()
++        print("RESULT", json.dumps(errors))
++        """
++    )
++    assert all(error == 0 for error in errors.values()), errors
++
++
+ def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
+     res = _child(
+         """
+diff --git a/unsloth_zoo/_vendored/fla/MANIFEST b/unsloth_zoo/_vendored/fla/MANIFEST
+index 7db377b85..50fd08635 100644
+--- a/unsloth_zoo/_vendored/fla/MANIFEST
++++ b/unsloth_zoo/_vendored/fla/MANIFEST
+@@ -26,6 +26,8 @@ exported_api =
+     fla.ops.simple_gla.fused_recurrent.fused_recurrent_simple_gla
+ 
+ modifications =
++    - Adapted fla PR #2056 in ops/common/chunk_o.py: scale shrinking FP16
++      scores before the cast, but keep amplifying scales after the dot.
+     - Narrowed package __init__ exports for fla, fla.ops, fla.modules and
+       fla.ops.gated_delta_rule so importing the package does not eagerly pull
+       fla.layers / fla.models / "import every op" (see the "Modified by Unsloth"
+diff --git a/unsloth_zoo/_vendored/fla/ops/common/chunk_o.py b/unsloth_zoo/_vendored/fla/ops/common/chunk_o.py
+index 3b1c1fa94..6053eed26 100644
+--- a/unsloth_zoo/_vendored/fla/ops/common/chunk_o.py
++++ b/unsloth_zoo/_vendored/fla/ops/common/chunk_o.py
+@@ -136,6 +136,7 @@ def chunk_fwd_kernel_o(
+     BV: tl.constexpr,  # block along V
+     USE_G: tl.constexpr,  # scalar gate
+     USE_G_GAMMA: tl.constexpr,  # constant per-head decay
++    PRESCALE: tl.constexpr,  # shrink scores before the fp16 cast
+     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
+     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+ ):
+@@ -209,9 +210,10 @@ def chunk_fwd_kernel_o(
+     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
+ 
+     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+-    # to fix mma -> mma layout conversion
+-    # already solved by triton v3.2 or higher
+-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
++    if PRESCALE:
++        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
++    else:
++        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
+ 
+ 
+@@ -270,6 +272,7 @@ def chunk_bwd_kernel_dqkwg(
+     USE_G: tl.constexpr,  # scalar gate
+     USE_G_GAMMA: tl.constexpr,  # constant per-head decay
+     USE_DW: tl.constexpr,  # compute dw
++    PRESCALE: tl.constexpr,  # shrink scores before the fp16 cast
+     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
+     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+ ):
+@@ -409,10 +412,15 @@ def chunk_bwd_kernel_dqkwg(
+ 
+     else:
+         b_ds = tl.where(m_A, b_ds, 0)
+-        b_ds = b_ds.to(b_k.dtype)
+-        b_dq += tl.dot(b_ds, b_k)
+-        b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
+-        b_dq *= scale
++        if PRESCALE:
++            b_ds = (b_ds * scale).to(b_k.dtype)
++            b_dq = b_dq * scale + tl.dot(b_ds, b_k)
++            b_dk += tl.dot(tl.trans(b_ds), b_q)
++        else:
++            b_ds = b_ds.to(b_k.dtype)
++            b_dq += tl.dot(b_ds, b_k)
++            b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
++            b_dq *= scale
+         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
+         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
+ 
+@@ -649,6 +657,7 @@ def chunk_fwd_o(
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         scale=scale,
++        PRESCALE=v.dtype == torch.float16 and abs(scale) < 1,
+         T=T,
+         H=H,
+         HV=HV,
+@@ -887,6 +896,7 @@ def chunk_bwd_dqkwg(
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         scale=scale,
++        PRESCALE=k.dtype == torch.float16 and abs(scale) < 1,
+         B=B,
+         T=T,
+         H=H,
