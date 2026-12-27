@@ -1,0 +1,191 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 066f840f238..3cfec928641 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -106,6 +106,7 @@ from .diffusion_families import (
+     supported_family_names,
+     family_for_checkpoint,
+     family_pipeline_class,
++    family_selectable,
+     companion_base,
+     transformer_config_overrides_for,
+     transformer_variant_differs_from_base,
+@@ -8510,7 +8511,8 @@ class DiffusionBackend:
+         if pick_pipeline_class and pick_pipeline_class != fam.pipeline_class:
+             # A GGUF routed to the native sd.cpp engine needs no pipeline class, so an older diffusers is fine.
+             try:
+-                assert_pipeline_class_available(pick_pipeline_class, fam.name)
++                if not family_selectable(replace(fam, pipeline_class = pick_pipeline_class)):
++                    assert_pipeline_class_available(pick_pipeline_class, fam.name)
+             except ValueError:
+                 if not _gguf_pick_runs_native(fam, kind, gguf_filename):
+                     raise
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index 83509cf6943..2f8311f2bad 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -2651,6 +2651,7 @@ _PIPELINE_PROBE_FILES: dict[str, str] = {
+     "Flux3ModularPipeline": "modular_pipelines/flux3/modular_pipeline.py",
+     "Flux3DistilledModularPipeline": "modular_pipelines/flux3/modular_pipeline.py",
+     "AnimaModularPipeline": "modular_pipelines/anima/modular_pipeline.py",
++    "MiniMaxH3Transformer3DModel": "models/transformers/transformer_minimax_h3.py",
+ }
+ 
+ 
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 3800e5e5e07..9706e9677af 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -660,6 +660,20 @@ CPU_GGUF_ONLY_VIDEO_REPOS = frozenset(
+ _LTX23_NAME = re.compile(r"ltx[-_.]?2[-_.]?3(?!\d)", re.IGNORECASE)
+ 
+ 
++def _assert_diffusers_has(fam: VideoFamily) -> None:
++    from .diffusion_families import assert_pipeline_class_available
++
++    # Closes the dynamo window before its own import diffusers.
++    assert_pipeline_class_available(fam.pipeline_class, fam.name)
++    if fam.modular_workflow:
++        import diffusers
++        if not hasattr(diffusers, fam.transformer_class):
++            raise ValueError(
++                "MiniMax-H3 needs the Diffusers revision bundled with this Unsloth "
++                "version. Reinstall Unsloth dependencies and retry."
++            )
++
++
+ def refuse_cpu_dense_video_pick(
+     fam: Any,
+     kind: Optional[str],
+@@ -9496,16 +9510,11 @@ class VideoBackend:
+                     f"load asked for {h3_task}. Pick the matching checkpoint."
+                 )
+         else:
+-            # assert_pipeline_class_available closes the dynamo window before its own import diffusers.
+-            from .diffusion_families import assert_pipeline_class_available
+-            assert_pipeline_class_available(fam.pipeline_class, fam.name)
+-            if fam.modular_workflow:
+-                import diffusers
+-                if not hasattr(diffusers, fam.transformer_class):
+-                    raise ValueError(
+-                        "MiniMax-H3 needs the Diffusers revision bundled with this Unsloth "
+-                        "version. Reinstall Unsloth dependencies and retry."
+-                    )
++            from .diffusion_families import family_selectable
++
++            # Importing diffusers takes seconds, so only a refusal does it here; load_pipeline checks the class.
++            if not family_selectable(fam):
++                _assert_diffusers_has(fam)
+         # A lone .safetensors file is trusted per file, from any repo.
+         if kind != "gguf" and not single_file_load_allowed(
+             _is_trusted_video_repo(repo_id), kind, gguf_filename
+@@ -14273,9 +14282,13 @@ class VideoBackend:
+             text_encoder_quant = text_encoder_quant,
+             h3_task = h3_task,
+         )
++        from .video_minimax_h3 import is_h3_native
++
++        kind = resolve_video_model_kind(gguf_filename, model_kind)
++        if not is_h3_native(fam, kind):
++            _assert_diffusers_has(fam)
+         install_single_file_fp32_buffers(logger)
+         install_diffusers_pickle_guard(logger)
+-        kind = resolve_video_model_kind(gguf_filename, model_kind)
+         refuse_without_guardrail_access(fam, kind, repo_id, hf_token, local_files_only)
+         diffusion_memory.wsl2_pins_for(video = True)
+         lora_specs = video_lora.active_specs(loras)
+@@ -14303,8 +14316,6 @@ class VideoBackend:
+             transformer_quant = video_lora.side_branch_transformer_quant(
+                 fam, transformer_quant, baked_loras
+             )
+-        from .video_minimax_h3 import is_h3_native
+-
+         if is_h3_native(fam, kind):
+             self._run_load_h3_native(
+                 fam = fam,
+diff --git a/studio/backend/tests/test_video_load_imports_once.py b/studio/backend/tests/test_video_load_imports_once.py
+new file mode 100644
+index 00000000000..f98d8c8c0a4
+--- /dev/null
++++ b/studio/backend/tests/test_video_load_imports_once.py
+@@ -0,0 +1,80 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Regression: the checks before a video download or load imported diffusers while the page waited, and never beside the download."""
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++
++_CHILD = """
++import json, sys, types
++import core.inference.video as v
++from core.inference.diffusion import DiffusionBackend
++from utils import torch_warmup
++
++v.VideoBackend._run_load = lambda self, **kwargs: None
++v.refuse_cpu_dense_video_pick = v.assert_video_precision_available = lambda *a, **k: None
++picks = {
++    "Lightricks/LTX-2.5-Diffusers": None,
++    "unsloth/LTX-2.5-GGUF": "ltx-2.5-22b-distilled-Q4_K_M.gguf",
++    "MiniMaxAI/MiniMax-H3": None,
++    "Wan-AI/Wan2.2-TI2V-5B-Diffusers": None,
++    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": None,
++    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": None,
++}
++before = set(sys.modules)  # Studio puts a stand-in for torchao there on Windows with an AMD card
++for repo, name in picks.items():
++    v.VideoBackend().begin_load(repo, gguf_filename = name, local_files_only = True)
++# This picture model names its own pipeline class.
++DiffusionBackend().validate_load_request("black-forest-labs/FLUX.2-klein-9B-KV", model_kind = "pipeline")
++slow = [m for m in ("diffusers", "transformers", "torchao") if m in sys.modules and m not in before]
++out = {"imported": slow, "claimed": torch_warmup._media_import_claimed, "refused": []}
++old = types.SimpleNamespace(__version__ = "0.30.0", ModularPipeline = object)
++for name in [m for m in sys.modules if m.split(".")[0] == "diffusers"]:
++    del sys.modules[name]
++sys.modules["diffusers"] = old
++for repo in ("Lightricks/LTX-2.5-Diffusers", "MiniMaxAI/MiniMax-H3"):
++    try:
++        v.VideoBackend().validate_load_request(repo)
++    except ValueError as exc:
++        out["refused"].append(str(exc))
++print("OUT" + json.dumps(out))
++"""
++
++
++def test_the_checks_before_a_video_load_leave_the_diffusers_import_to_the_load(tmp_path):
++    env = {
++        **os.environ,
++        "HF_HUB_OFFLINE": "1",
++        "CUDA_VISIBLE_DEVICES": "",
++        "UNSLOTH_STUDIO_HOME": str(tmp_path / "home"),
++    }
++    done = subprocess.run(
++        [sys.executable, "-c", _CHILD],
++        capture_output = True,
++        text = True,
++        timeout = 240,
++        env = env,
++        cwd = Path(__file__).resolve().parents[1],
++    )
++    line = [x for x in done.stdout.splitlines() if x.startswith("OUT")]
++    assert line, done.stderr[-2000:]
++    out = json.loads(line[0][3:])
++    # A claimed import window would stop the import beside the download.
++    assert out["imported"] == [] and not out["claimed"]
++    too_old, wrong_build = out["refused"]
++    assert too_old.startswith(
++        "'ltx-2.5' needs diffusers >= 0.37.0 (LTX2Pipeline); this environment has"
++    )
++    assert wrong_build == (
++        "MiniMax-H3 needs the Diffusers revision bundled with this Unsloth version. "
++        "Reinstall Unsloth dependencies and retry."
++    )
