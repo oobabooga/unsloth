@@ -1,0 +1,245 @@
+diff --git a/tests/test_gguf_peft_lora_rounded_once.py b/tests/test_gguf_peft_lora_rounded_once.py
+index c64c10da0f..1bd0003b23 100644
+--- a/tests/test_gguf_peft_lora_rounded_once.py
++++ b/tests/test_gguf_peft_lora_rounded_once.py
+@@ -120,12 +120,65 @@ def test_eval_declines_on_radeon_and_with_an_older_zoo(training, monkeypatch):
+     monkeypatch.setattr(gp, "_ON_ROCM", False)
+     assert layer._unsloth_lora_add(x) is not None
+     monkeypatch.setattr(gp, "_ON_ROCM", True)
+-    assert (layer._unsloth_lora_add(x) is not None) == training
++    for timed in (False, True):
++        monkeypatch.setattr(gp, "_eval_joins_lora", lambda device, timed = timed: timed)
++        assert (layer._unsloth_lora_add(x) is not None) == (training or timed)
+     monkeypatch.setattr(gp, "_ON_ROCM", False)
+     ops.fused_bias_per_value = False
+     assert (layer._unsloth_lora_add(x) is not None) == training
+ 
+ 
++@pytest.mark.parametrize(
++    "arch, rocm, switch, joins",
++    [
++        ("gfx1201", True, None, True),
++        ("gfx1201:xnack-", True, "1", True),
++        ("gfx1201", True, "0", False),
++        ("gfx1100", True, None, False),
++        ("", False, None, False),
++    ],
++)
++def test_which_cards_join_in_evaluation(arch, rocm, switch, joins, monkeypatch):
++    monkeypatch.setattr(gp, "_ON_ROCM", rocm)
++    monkeypatch.setattr(
++        torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(gcnArchName = arch)
++    )
++    monkeypatch.delenv("UNSLOTH_GGUF_EVAL_LORA_FIRST", raising = False)
++    if switch is not None:
++        monkeypatch.setenv("UNSLOTH_GGUF_EVAL_LORA_FIRST", switch)
++    assert gp._eval_joins_lora.__wrapped__(torch.device("cuda", 0)) is joins
++    assert gp._eval_joins_lora.__wrapped__(torch.device("cpu")) is False
++
++
++@pytest.mark.parametrize("permute", [False, True])
++@pytest.mark.parametrize("timed", [False, True])
++def test_fused_kernels_outside_training(timed, permute, monkeypatch):
++    """FastLanguageModel's prompts: lora_first of the packed state."""
++    layer = _gguf("Q4_K", permute).eval()
++    monkeypatch.setattr(gp, "_eval_joins_lora", lambda device: timed)
++    joined, dense = [], gp._cached_weight
++    monkeypatch.setattr(gp, "_cached_weight", lambda *args: joined.append(1) or dense(*args))
++    _, x, _, exact, dy = _tensors(layer)
++    g = torch.Generator().manual_seed(2)
++    XA, Bt = (torch.randn(*s, generator = g) for s in ((M, 8), (8, N)))
++    delta = XA @ Bt
++    XA = (XA * exact.abs().mean() * 4e-4 / delta.std()).to(BF16)
++    delta = XA.float() @ Bt.float()
++    state, W = layer.mxfp4_quant_state(), layer.weight_packed
++    with torch.no_grad():
++        y = state.lora_first(x, W, XA, Bt.to(BF16), 1.0)
++        out = torch.empty_like(y)
++        assert state.lora_first(x, W, XA, Bt.to(BF16), 1.0, out = out) is out and torch.equal(out, y)
++    assert len(joined) == (2 if timed else 0)
++    kept = _kept(y, exact, delta)
++    assert (0.8 < kept < 1.2) if timed else kept < 0.6
++    # The gradient of the input, and evaluation with gradients on, keep their path.
++    with torch.no_grad():
++        state.lora_first(dy, W.t(), XA, torch.randn(8, K).to(BF16), 1.0)
++    state.lora_first(x, W, XA, Bt.to(BF16), 1.0)
++    assert len(joined) == (2 if timed else 0)
++
++
+ def test_peft_forward_uses_it(tmp_path, monkeypatch):
+     peft = pytest.importorskip("peft")
+     from unsloth_zoo import compiler
+diff --git a/tests/test_gguf_prompt_kernels.py b/tests/test_gguf_prompt_kernels.py
+new file mode 100644
+index 0000000000..78127a0a1a
+--- /dev/null
++++ b/tests/test_gguf_prompt_kernels.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Eager inference on packed GGUF weights takes the unpacking kernels, also where torch.compile cannot trace them."""
++
++import types
++
++import pytest
++import torch
++
++from unsloth.models import gguf_packed as gp
++
++K, N = 64, 32
++
++
++@pytest.fixture
++def ops(monkeypatch):
++    """gguf_ops() = the PyTorch reference (torch before 2.14), gguf_eager_ops() = the kernels. Counts who unpacked."""
++    calls = []
++
++    def make(name):
++        def dequantize(
++            packed,
++            ggml_type,
++            shape,
++            dtype = torch.float32,
++        ):
++            calls.append(name)
++            return packed.to(dtype)
++
++        return types.SimpleNamespace(
++            name = name,
++            dequantize = dequantize,
++            linear = lambda x, p, t, s, bias = None: torch.nn.functional.linear(
++                x, dequantize(p, t, s, x.dtype), bias
++            ),
++            linear_backward_input = lambda g, p, t, s: g @ dequantize(p, t, s, g.dtype),
++        )
++
++    reference, kernels = make("reference"), make("kernels")
++    monkeypatch.setattr(gp, "gguf_ops", lambda: reference)
++    monkeypatch.setattr(gp, "gguf_eager_ops", lambda: kernels)
++    monkeypatch.setattr(gp, "_gguf_route", lambda packed: True)
++    return calls
++
++
++@pytest.mark.parametrize("order", [None, torch.arange(K - 1, -1, -1)], ids = ["as is", "permuted"])
++@pytest.mark.parametrize("transposed", [False, True], ids = ["forward", "backward"])
++def test_matmul_in_inference_mode(ops, order, transposed):
++    weight = torch.randn(N, K)
++    dense = weight if order is None else weight[:, order]
++    x = torch.randn(5, N if transposed else K)
++    with torch.inference_mode():
++        y = gp._cached_matmul(x, weight, 12, (N, K), order, None, transposed)
++    torch.testing.assert_close(y, x @ (dense if transposed else dense.t()))
++    assert ops == ["kernels"]
++
++
++def test_dense_weight_in_inference_mode(ops):
++    weight = torch.randn(N, K)
++    with torch.inference_mode():
++        assert torch.equal(gp._cached_weight(weight, 12, (N, K), torch.float32, None, 5), weight)
++    assert ops == ["kernels"]
+diff --git a/unsloth/models/gguf_packed.py b/unsloth/models/gguf_packed.py
+index f32b1a239a..c6882fe6be 100644
+--- a/unsloth/models/gguf_packed.py
++++ b/unsloth/models/gguf_packed.py
+@@ -251,6 +251,25 @@ IN_RECORDED_STEP = [False]
+ _ON_ROCM = getattr(torch.version, "hip", None) is not None
+ 
+ 
++# Radeon chips that were timed: outside training the LoRA joins the base product before it is rounded.
++_EVAL_LORA_ARCHS = ("gfx1201",)
++
++
++@functools.cache
++def _eval_joins_lora(device):
++    if not _ON_ROCM or device.type != "cuda":
++        return False
++    if os.environ.get("UNSLOTH_GGUF_EVAL_LORA_FIRST", "1").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    arch = str(getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or "")
++    return arch.split(":")[0].strip().lower() in _EVAL_LORA_ARCHS
++
++
+ def _token_in_one_launch(module, x, bias):
+     """One token per row without LoRA on a Radeon, read from the packed blocks. None: the caller's own path."""
+     if not _ON_ROCM:
+@@ -299,9 +318,11 @@ def _cached_matmul(
+     if not keeps and not _gguf_route(packed):
+         return _packed_matmul(x, packed, ggml_type, shape, inverse, bias, transposed)
+     compiling = torch.compiler.is_compiling()
+-    # Eager inference (generate) skips the cached op.
++    # Eager inference (generate) skips the cached op, but takes the same kernels as that op.
+     if not compiling and torch.is_inference_mode_enabled():
+-        return _packed_matmul(x, packed, ggml_type, shape, inverse, bias, transposed)
++        return _packed_matmul(
++            x, packed, ggml_type, shape, inverse, bias, transposed, gguf_eager_ops()
++        )
+     if bias is not None and bias.dtype != x.dtype:
+         bias = bias.to(x.dtype)
+     x2 = x.reshape(-1, x.shape[-1])
+@@ -315,8 +336,10 @@ def _cached_matmul(
+ 
+ def _cached_weight(packed, ggml_type, shape, dtype, inverse, rows):
+     compiling = torch.compiler.is_compiling()
+-    if not _gguf_route(packed) or (not compiling and torch.is_inference_mode_enabled()):
++    if not _gguf_route(packed):
+         return _effective_weight(packed, ggml_type, shape, dtype, inverse)
++    if not compiling and torch.is_inference_mode_enabled():
++        return _effective_weight(packed, ggml_type, shape, dtype, inverse, gguf_eager_ops())
+     args = (packed, int(ggml_type), [int(n) for n in shape], dtype, inverse, rows)
+     if compiling:
+         return torch.ops.unsloth.gguf_cached_dense(*args)
+@@ -842,9 +865,12 @@ class UnslothGGUFLinear(nn.Linear):
+         if (
+             not self.training
+             and x.is_cuda
+-            and (_ON_ROCM or not getattr(gguf_ops(), "fused_bias_per_value", True))
++            and (
++                (_ON_ROCM and not _eval_joins_lora(x.device))
++                or not getattr(gguf_ops(), "fused_bias_per_value", True)
++            )
+         ):
+-            return None  # Radeon: not timed. An older zoo unpacks the whole weight for a per-row delta.
++            return None  # A Radeon that was not timed. An older zoo unpacks the whole weight for a per-row delta.
+         if self.weight_packed.device != x.device:
+             return None  # blocks in host RAM next to int8 codes
+         inverse = self._inverse_permutation()
+@@ -1155,12 +1181,30 @@ class GgufPackedState:
+         alpha,
+         out = None,
+     ):
+-        """alpha * XA @ Bt + X @ D(W).t(). Outside training the packed kernels take no `delta`."""
+-        if not self.module.training:
++        """alpha * XA @ Bt + X @ D(W).t(). Outside training only timed Radeon chips give the kernels a `delta`."""
++        joins = (
++            not self.module.training
++            and _eval_joins_lora(X.device)
++            and not (torch.is_grad_enabled() or _compiling())
++            and W is not None
++            and not _is_transposed(W)
++        )
++        if not self.module.training and not joins:
+             return GgufPackedState.matmul(self, X, W, out = out).addmm_(XA, Bt, alpha = alpha)
+         delta = X.new_empty((X.shape[0], Bt.shape[1]))
+         _int8_kernels_utils().addmm_(delta, XA, Bt, alpha = alpha, beta = 0)
+-        if W is not None and _is_transposed(W):
++        if joins:
++            # Into delta in place: with a bias, F.linear copies it first.
++            weight = _cached_weight(
++                self.packed,
++                self.ggml_type,
++                self.shape,
++                X.dtype,
++                self.module._inverse_permutation(),
++                _rows(X),
++            )
++            result = delta.addmm_(X, weight.t())
++        elif W is not None and _is_transposed(W):
+             result = self.dgrad_accum(X, W.t(), delta)
+         else:
+             result = GgufPackedState.matmul(self, X, W, delta = delta)
