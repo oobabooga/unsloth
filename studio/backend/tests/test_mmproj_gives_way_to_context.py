@@ -56,3 +56,40 @@ def test_projector_placement_over_free_vram(tmp_path):
     assert not muse["cpu"] and muse["ctx"] >= 65536 and "BF16" not in muse["mmproj"], muse
     unified = _plan(got[GB10])
     assert not unified["cpu"] and unified["ctx"] < 65536, unified
+
+
+KV_TYPES = ("auto", "f16", "q8_0", "q4_0")
+TWO_CARDS = H.PROFILES["rtx4070tis+rtx3060"]
+VULKAN_32 = "vulkan-linux|muse_glimmer_q4kxl|v32|g4|r64|"
+DRAFT_Q8 = ["--cache-type-k-draft", "q8_0", "--cache-type-v-draft", "q8_0"]
+
+
+@pytest.mark.parametrize(
+    "cell, profile, frees",
+    [
+        # Either side of the 65,536 threshold, without (21,000s) and with (23,000s) the drafter.
+        (MUSE, CARD, (21200, 21280, 21560, 22040, 22080, 23760, 23800, 24120, 24500)),
+        (MUSE.replace("cuda", "rocm"), CARD, (21280, 21560, 22080, 23800, 24120)),
+        # From 23,700 the 1M limit of the model leaves q4_0 less than twice the context.
+        (MUSE, {**CARD, "spec": "off"}, (21100, 23600, 23700, 23800, 24500)),
+        # One slot would not double the context here, the four that launch do.
+        # At 15,885 the f16 compute buffer of each card decides.
+        (MUSE.replace("v24", "v16"), TWO_CARDS, (13600, 14300, 15300, 15370, 15885, 15887)),
+        # On Vulkan the drafter's cache follows the main type. One set by hand must not move the file.
+        (VULKAN_32, {}, (26683, 26740, 26801)),
+        (VULKAN_32, {"extra_args": DRAFT_Q8}, (26683, 26740, 26801)),
+    ],
+    ids = ["cuda", "rocm", "no_drafter", "two_cards", "vulkan", "vulkan_draft_q8"],
+)
+def test_lighter_cache_never_gets_less_context(tmp_path, cell, profile, frees):
+    profiles = {
+        f"{kv}{f}": {**profile, "free_mib": f, **({} if kv == "auto" else {"kv": kv})}
+        for f in frees
+        for kv in KV_TYPES
+    }
+    (got,) = H.plan_variants(tmp_path, [([cell + p for p in profiles], {})], profiles = profiles)
+    for f in frees:
+        plans = [_plan(got[f"{cell}{kv}{f}"]) for kv in KV_TYPES]
+        auto, f16, q8, q4 = (p["ctx"] for p in plans)
+        assert max(auto, f16) <= q8 <= q4, (f, auto, f16, q8, q4)
+        assert not any(p["cpu"] for p in plans), (f, plans)
