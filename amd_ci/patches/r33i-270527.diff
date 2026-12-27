@@ -1,0 +1,404 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 15be72b328a..2513b0028ac 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -140,6 +140,7 @@ from .diffusion_cfg_batch import (
+     cfg_batch_status,
+     end_cfg_batch_render,
+     install_cfg_batch,
++    keep_after_rehook as keep_cfg_batch_after_rehook,
+     uninstall_cfg_batch,
+ )
+ from .diffusion_zimage_cfg_split import (
+@@ -20239,8 +20240,11 @@ class DiffusionBackend:
+         self, state: Any, loras: Optional[list[tuple[str, float]]], cancel: threading.Event
+     ) -> None:
+         from .diffusion_tp2 import lora_view as _tp2_lora_view
+-        with _tp2_lora_view(getattr(state.pipe, "transformer", None), logger):
+-            self._apply_loras(state, loras, cancel)
++        try:
++            with _tp2_lora_view(getattr(state.pipe, "transformer", None), logger):
++                self._apply_loras(state, loras, cancel)
++        finally:
++            keep_cfg_batch_after_rehook(state.pipe)
+ 
+     def _apply_loras(
+         self, state: Any, loras: Optional[list[tuple[str, float]]], cancel: threading.Event
+diff --git a/studio/backend/core/inference/diffusion_cfg_batch.py b/studio/backend/core/inference/diffusion_cfg_batch.py
+index e5c3011b0a5..ebca812ffae 100644
+--- a/studio/backend/core/inference/diffusion_cfg_batch.py
++++ b/studio/backend/core/inference/diffusion_cfg_batch.py
+@@ -226,6 +226,16 @@ def _foreign_layer(module: Any) -> Optional[str]:
+     return None
+ 
+ 
++def _offload_hook_without(router: Any, module: Any, slot: Any) -> bool:
++    """Whether slot is an offload hook's forward that does not call the router (else it would call itself)."""
++    if not _mg()._is_offload_object(slot):
++        return False
++    refs = getattr(module.__dict__.get("_diffusers_hook"), "_fn_refs", None) or ()
++    return bool(refs) and not any(
++        router in (r.forward, getattr(r, "original_forward", None)) for r in refs
++    )
++
++
+ def per_call_scaled(module: Any) -> Optional[str]:
+     """A layer scaling activations by each call's amax: a doubled batch would share one scale across both branches."""
+     for name, sub in module.named_modules():
+@@ -577,6 +587,7 @@ class CfgBatchRouter:
+         self.request_plain: Optional[str] = None
+         self.render_checked = False
+         self.offloaded = False
++        self.rehooked = False
+         self.pending_disable: Optional[str] = None
+         # _pair_key -> the render its paired calls may compile in
+         self.pair_warm: dict = {}
+@@ -682,22 +693,29 @@ class CfgBatchRouter:
+             pass
+ 
+     def _retake_slot(self) -> bool:
+-        """Streamed group offload restores the class forward over the router after a call; retake only that exact slot."""
++        """Streamed group offload puts the class forward or its own hook over the router; retake only from those."""
+         module = self.module_ref()
+         if module is None:
+             return False
+         slot = module.__dict__.get("forward")
+-        if slot is self or getattr(slot, "__self__", None) is not module:
++        if slot is None or slot is self:
+             return False
+-        if getattr(slot, "__func__", None) is not getattr(type(module), "forward", None):
++        hooked = _offload_hook_without(self, module, slot)
++        if not hooked and (
++            getattr(slot, "__self__", None) is not module
++            or getattr(slot, "__func__", None) is not getattr(type(module), "forward", None)
++        ):
+             return False
+-        self.orig_forward = slot
++        self.orig_forward = self.prev_override = slot
++        self.had_override = True
++        # the first forward under new hooks takes one of them off again, over the router
++        self.rehooked = hooked
+         self._mirror_signature()
+         module.__dict__["forward"] = self
+         self.stats["retaken"] = self.stats.get("retaken", 0) + 1
+         if self.logger is not None:
+             self.logger.info(
+-                "diffusion.cfg_batch: back in the forward slot (a removed offload hook restored the class forward)"
++                "diffusion.cfg_batch: back in the forward slot (the offload hooks had taken it)"
+             )
+         return True
+ 
+@@ -891,7 +909,8 @@ class CfgBatchRouter:
+     def _plain(self, args: tuple, kwargs: dict) -> Any:
+         self.stats["plain_calls"] += 1
+         out = self._forward(args, kwargs)
+-        if self.offloaded and self.stats["plain_calls"] <= 2 and self._displaced():
++        early = self.rehooked or self.stats["plain_calls"] <= 2
++        if self.offloaded and early and self._displaced():
+             self._retake_slot()
+         return out
+ 
+@@ -1625,6 +1644,15 @@ def release_plain_for_render(pipe: Any) -> None:
+         r.request_plain = None
+ 
+ 
++def keep_after_rehook(pipe: Any) -> None:
++    """diffusers rebuilds a streamed model's offload hooks on a LoRA change, which drops the router."""
++    router = router_for(pipe)
++    if router is None:
++        return
++    for r in list(router.routers.values()) if isinstance(router, CfgExpertRouters) else [router]:
++        r._retake_slot()
++
++
+ def end_cfg_batch_render(pipe: Any) -> None:
+     router = router_for(pipe)
+     if router is not None:
+diff --git a/studio/backend/core/inference/diffusion_lora_placement.py b/studio/backend/core/inference/diffusion_lora_placement.py
+index ce9a31012ea..6f2ed0d81be 100644
+--- a/studio/backend/core/inference/diffusion_lora_placement.py
++++ b/studio/backend/core/inference/diffusion_lora_placement.py
+@@ -3,7 +3,8 @@
+ 
+ """Holds back diffusers' rebuild of the offload groups on a LoRA change: it would put every resident block in RAM.
+ 
+-The groups keep the base weights only (``_narrow``), the adapters stay on the card.
++The groups keep the base weights only (``_narrow``), the adapters stay on the card. Without room there they stream
++in the groups of their blocks (``_stream_along``).
+ """
+ 
+ from __future__ import annotations
+@@ -84,6 +85,77 @@ def _widen(group: Any) -> None:
+         group.parameters, group.buffers = group.__dict__.pop("_unsloth_whole_tensors")
+ 
+ 
++def _host_copies(group: Any) -> list:
++    from .diffusion_memory import TOP_GROUP_HOST_ATTR
++    maps = (getattr(group, "cpu_param_dict", None), getattr(group, TOP_GROUP_HOST_ATTR, None))
++    return [m for m in maps if isinstance(m, dict) and m]
++
++
++def _streams_along(groups: list) -> bool:
++    """A block still on the card, or with no copies to add to, needs the rebuild."""
++    from .diffusion_offload_prefetch import _group_tensors
++    return all(
++        not getattr(g, "_unsloth_resident", False)
++        and (_host_copies(g) or getattr(g, "stream", None) is None or not _group_tensors(g))
++        for g in groups
++    )
++
++
++def _stream_along(module: Any, groups: list, base: dict, new: list) -> None:
++    """The adapters move with the block they belong to, so the block's own copies and prefetch stay."""
++    from .diffusion_offload_prefetch import _BG_PIN_ATTR, _group_tensors, _pin_or_pageable
++
++    outside = {id(t): t for t in new}
++    for group in groups:
++        _widen(group)
++        pinner = getattr(group, _BG_PIN_ATTR, None)
++        if pinner is not None:
++            pinner.wait(group)
++        copies = _host_copies(group)
++        for t in _group_tensors(group):
++            if id(t) in base:
++                continue
++            outside.pop(id(t), None)
++            t.data = t.data.to(group.offload_device)
++            for copy in copies:
++                pinned = next(iter(copy.values())).is_pinned()
++                copy[t] = _pin_or_pageable(t.data) if pinned else t.data
++    # an embedder's group holds the layer the adapter now wraps, not the adapter: a few MiB, they stay on the card
++    for t in outside.values():
++        t.data = t.data.to(groups[0].onload_device)
++    _resize_prefetch(module)
++
++
++def _forget_adapters(module: Any, groups: list, base: dict) -> None:
++    for group in groups:
++        for copy in _host_copies(group):
++            for t in [t for t in copy if id(t) not in base]:
++                del copy[t]
++    _resize_prefetch(module)
++
++
++def _resize_prefetch(module: Any) -> None:
++    from .diffusion_offload_prefetch import (
++        _group_nbytes,
++        bump_placement_epoch,
++        module_prefetcher,
++    )
++
++    pf = module_prefetcher(module)
++    if pf is None:
++        return
++    nbytes = {gid: _group_nbytes(g) for gid, g in pf.by_id.items()}
++    if nbytes == pf.nbytes:
++        return
++    grown = max(nbytes.values()) - max(pf.nbytes.values())
++    pf.nbytes = nbytes
++    pf.window += (pf.depth + 1) * grown
++    if hasattr(pf, "_unsloth_base_window"):
++        pf._unsloth_base_window += (pf._unsloth_base_depth + 1) * grown
++    pf.disable_slots()  # carved for the tensors a block had before
++    bump_placement_epoch()
++
++
+ def _dora_under_a_block_hook(module: Any, groups: list) -> bool:
+     """DoRA reads the base weight outside the base layer's forward, where a hook on that layer has it off the card."""
+     leaders = {id(g.offload_leader) for g in groups}
+@@ -150,6 +222,9 @@ def _settle(pipe: Any, state: dict, streamed: dict, stock: Any, request: dict) -
+         new = [t for t in _tensors(module) if id(t) not in state["base"]]
+         if new:
+             added[key] = new
++    for key in state.pop("along", ()):
++        if key in streamed:
++            _forget_adapters(*streamed[key], state["base"])
+     restore = state.pop("restore", None)
+     # groups diffusers built around an adapter hold its copies until they are built again
+     again = state.pop("stock", ())
+@@ -170,7 +245,13 @@ def _settle(pipe: Any, state: dict, streamed: dict, stock: Any, request: dict) -
+             for group in streamed[key][1]:
+                 _narrow(group, state["base"])
+         if moves and not _make_room(pipe, state, moves, request):
+-            by_stock = list(streamed)
++            along = moves.keys() & streamed.keys()
++            if all(_streams_along(streamed[key][1]) for key in along):
++                for key in along:
++                    _stream_along(*streamed[key], state["base"], moves[key])
++                state["along"] = along
++            else:
++                by_stock = list(streamed)
+         else:
+             for key in moves.keys() & streamed.keys():
+                 for t in moves[key]:
+diff --git a/studio/backend/tests/test_diffusion_lora_keeps_placement.py b/studio/backend/tests/test_diffusion_lora_keeps_placement.py
+index 7c888be3e5f..b0cd3630aa9 100644
+--- a/studio/backend/tests/test_diffusion_lora_keeps_placement.py
++++ b/studio/backend/tests/test_diffusion_lora_keeps_placement.py
+@@ -22,10 +22,12 @@ transformers = pytest.importorskip("transformers")
+ from safetensors.torch import save_file
+ 
+ from core.inference import diffusion as diff
++from core.inference import diffusion_cfg_batch as cfg_batch
+ from core.inference import diffusion_lora as dl
+ from core.inference import diffusion_lora_files as dlf
+ from core.inference import diffusion_lora_memory, diffusion_lora_placement
+ from core.inference import diffusion_memory as dm
++from core.inference import diffusion_offload_prefetch as prefetch
+ 
+ LOG = logging.getLogger("test")
+ PRICE = getattr(diffusion_lora_memory, "price_kept_lora", None)
+@@ -41,6 +43,7 @@ LAYERS = {
+         "transformer_blocks.0.attn.to_q",
+         "single_transformer_blocks.3.attn.to_out",
+     ),
++    "krea-2": ("img_in", "transformer_blocks.0.attn.to_q", "transformer_blocks.4.ff.up"),
+ }
+ 
+ 
+@@ -95,6 +98,38 @@ def _pipe(family):
+         return diffusers.Flux2KleinPipeline(
+             **common, text_encoder = _encoder(), tokenizer = None, transformer = dit
+         )
++    if family == "krea-2":
++        dit = diffusers.Krea2Transformer2DModel(
++            in_channels = 16,
++            num_layers = 8,
++            attention_head_dim = 64,
++            num_attention_heads = 4,
++            num_key_value_heads = 2,
++            intermediate_size = 512,
++            timestep_embed_dim = 64,
++            text_hidden_dim = 64,
++            num_text_layers = 2,
++            text_num_attention_heads = 2,
++            text_num_key_value_heads = 2,
++            text_intermediate_size = 128,
++            num_layerwise_text_blocks = 1,
++            num_refiner_text_blocks = 1,
++            axes_dims_rope = (16, 24, 24),
++        ).eval()
++        common["vae"] = diffusers.AutoencoderKLQwenImage(
++            base_dim = 8,
++            z_dim = 4,
++            dim_mult = [1, 1],
++            num_res_blocks = 1,
++            temperal_downsample = [False],
++        )
++        return diffusers.Krea2Pipeline(
++            **common,
++            text_encoder = _encoder(),
++            tokenizer = None,
++            transformer = dit,
++            text_encoder_select_layers = [0, 1],
++        )
+     dit = diffusers.ZImageTransformer2DModel(
+         in_channels = 16,
+         dim = 240,
+@@ -111,6 +146,17 @@ def _pipe(family):
+     )
+ 
+ 
++def _krea_step(latents, text, t):
++    ids = torch.zeros(text.shape[1] + latents.shape[1], 3)
++    ids[text.shape[1] :, 1] = torch.arange(latents.shape[1])
++    return dict(
++        hidden_states = latents,
++        encoder_hidden_states = text,
++        timestep = torch.tensor([t]),
++        position_ids = ids,
++    )
++
++
+ def _run(dit, family):
+     g = torch.Generator().manual_seed(7)
+     r = lambda *s: torch.randn(*s, generator = g)  # noqa: E731
+@@ -131,6 +177,8 @@ def _run(dit, family):
+             img_ids = torch.zeros(1, 16, 4),
+             txt_ids = torch.zeros(1, 6, 4),
+         )
++    elif family == "krea-2":
++        inputs = _krea_step(r(1, 16, 16), r(1, 6, 2, 64), 0.5)
+     else:
+         inputs = dict(x = [r(16, 1, 8, 8)], t = torch.tensor([0.5]), cap_feats = [r(5, 256)])
+     with torch.no_grad():
+@@ -416,12 +464,75 @@ def test_a_lokr_reserves_room_for_a_forward_nobody_priced(rig, monkeypatch):
+     assert torch.equal(_run(rig.dit, rig.family), bare)
+ 
+ 
+-def test_too_few_resident_blocks_stream_the_lora_as_before(rig, monkeypatch):
++def test_a_lora_without_room_streams_in_the_blocks_it_belongs_to(rig, monkeypatch):
+     _forward_takes(monkeypatch, 100_000)
+-    bare = _run(rig.dit, rig.family)
+-    assert torch.equal(rig.apply([("a", 1.0)]), rig.expected([("a", 1.0)]))
+-    assert not _resident(rig.dit)
++    from diffusers.hooks import group_offloading as go
++
++    monkeypatch.setattr(go, "_apply_group_offloading", lambda *_a: pytest.fail("hooks rebuilt"))
++    ahead = prefetch.GroupPrefetcher(rig.dit, dm._offload_groups(rig.dit), "cpu", 2)
++    monkeypatch.setitem(vars(rig.dit), prefetch.PREFETCHER_ATTR, ahead)
++    window, sizes = ahead.window, dict(ahead.nbytes)
++    bare, blocks, ram = _run(rig.dit, rig.family), _resident(rig.dit), _in_ram(rig.pipe)
++    groups = _groups(rig.dit), _groups(rig.encoder)
++    for loras in ([("a", 1.0)], [("a", 0.3)], [("a", 0.5), ("b", 1.0)], [("b", 1.0)]):
++        assert torch.equal(rig.apply(loras), rig.expected(loras)), loras
++        assert not _resident(rig.dit) and _in_ram(rig.pipe)[1] > ram[1]
++        embedder = LAYERS[rig.family][0] + ".lora_"
++        added = {n: p.nbytes for n, p in rig.dit.named_parameters() if ".lora_" in n}
++        added = sum(size for n, size in added.items() if not n.startswith(embedder))
++        assert sum(ahead.nbytes.values()) == sum(sizes.values()) + added
++        assert window < ahead.window <= window + 3 * added
+     assert torch.equal(rig.apply([]), bare)
++    assert (_groups(rig.dit), _groups(rig.encoder)) == groups
++    assert _resident(rig.dit) == blocks and _in_ram(rig.pipe) == ram
++    assert (ahead.window, ahead.nbytes) == (window, sizes)
++
++
++def _guided(pipe, seed = 3):
++    """Four guided steps, each branch its own call as the pipelines make them."""
++    g = torch.Generator().manual_seed(seed)
++    latents, text = torch.randn(1, 16, 16, generator = g), torch.randn(2, 6, 2, 64, generator = g)
++    with torch.no_grad():
++        for i in range(4):
++            x = latents.clone()
++            yes, no = (
++                pipe.transformer(**_krea_step(x, text[b : b + 1], 1 - i / 4), return_dict = False)[0]
++                for b in (0, 1)
++            )
++            latents = latents - 0.2 * (no + 3 * (yes - no))
++    cfg_batch.end_cfg_batch_render(pipe)
++    return latents
++
++
++@pytest.mark.parametrize("rig", ["krea-2"], indirect = True)
++@pytest.mark.parametrize("why", ["room", "no room", "switched off", "a file that fails"])
++def test_guidance_draws_the_same_picture_after_a_lora_as_before(rig, monkeypatch, why):
++    if why == "no room":
++        _forward_takes(monkeypatch, 100_000)
++    if why in ("switched off", "a file that fails"):
++        monkeypatch.setenv("UNSLOTH_DIFFUSION_LORA_KEEP_PLACEMENT", "0")
++    assert cfg_batch.install_cfg_batch(rig.pipe, offload_policy = "group") is None
++    router = cfg_batch.router_for(rig.pipe)
++    steps = lambda: router.stats["batched_steps"] + router.stats["paired_steps"]  # noqa: E731
++    fresh = _guided(rig.pipe)
++    per_picture = steps()
++    assert per_picture
++    if why == "a file that fails":
++        with monkeypatch.context() as m, pytest.raises(ValueError):
++            m.setattr(
++                dlf, "set_adapter_weights", lambda *_a: (_ for _ in ()).throw(ValueError("no"))
++            )
++            rig.apply([("a", 1.0)])
++    else:
++        rig.apply([("a", 1.0)])
++        router.end_render()
++        assert not torch.equal(_guided(rig.pipe), fresh)
++        assert steps() == 2 * per_picture
++        rig.apply([])
++    router.end_render()
++    before = steps()
++    assert torch.equal(_guided(rig.pipe), fresh)
++    assert steps() - before == per_picture
+ 
+ 
+ def _adapters_in_groups(rig, base):
