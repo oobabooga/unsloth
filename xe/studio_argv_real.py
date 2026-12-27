@@ -7,6 +7,17 @@ usage: studio_argv_mac.py --studio <studio/backend> --fakebin <real llama-server
 """
 import argparse, collections, dataclasses, inspect, json, os, shlex, sys
 
+def _marker(b, tag="b13683-mix-c46bd51"):
+    """12-27: the published archive's UNSLOTH_PREBUILT_INFO.json lacks what Studio's installer writes into it; without binary_repo / binary_release_tag Studio leaves out its 8-bit K/V step on CUDA cards. Written as the installer does."""
+    p = os.path.join(os.path.dirname(b), "UNSLOTH_PREBUILT_INFO.json")
+    try: d = json.load(open(p, encoding="utf-8"))
+    except Exception: d = {}
+    if d.get("binary_repo") or tag not in str(d.get("upstream_tag") or tag): return
+    libs = " ".join(os.listdir(os.path.dirname(b))); be = next((v for k, v in (("ggml-cuda", "cuda"), ("ggml-hip", "rocm"), ("ggml-vulkan", "vulkan"), ("ggml-metal", "metal")) if k in libs), "metal" if sys.platform == "darwin" else "cpu")
+    d.update(requested_tag="latest", tag=tag.split("-")[0], release_tag=tag, published_repo="unslothai/llama.cpp", asset="app-%s-%s" % (tag, "-".join(str(d.get(k)) for k in ("platform", "bundle_profile") if d.get(k)) or be), force_cpu=False, llama_backend=None, backend=be, backend_request="auto", source="published", binary_repo="unslothai/llama.cpp", binary_release_tag=tag)
+    json.dump(d, open(p, "w", encoding="utf-8"), indent=1)
+
+
 ap = argparse.ArgumentParser()
 for k in ("--studio", "--fakebin", "--model", "--label", "--out-json"):
     ap.add_argument(k, required=True)
@@ -17,7 +28,7 @@ ap.add_argument("--parallel", type=int, default=None, help="None or 0 = Studio s
 ap.add_argument("--spec", default="auto")
 ap.add_argument("--n-max", type=int, default=None)
 ap.add_argument("--env", action="append", default=[])
-a = ap.parse_args()
+a = ap.parse_args(); os.environ.get("NO_MARKER") or _marker(a.fakebin)
 home = os.path.join(os.path.dirname(os.path.abspath(a.out_json)), "studio_home", a.label)
 os.makedirs(home, exist_ok=True)
 flog = f"{home}/probes.log"

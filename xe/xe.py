@@ -512,7 +512,7 @@ def main():
         src = a.studio_src or os.path.join(W, "unsloth")
         if not a.studio_src:
             subprocess.run(["git", "clone", "-q", "https://github.com/unslothai/unsloth", src], check=True, timeout=1800)
-            subprocess.run(["git", "-C", src, "checkout", "-q", "146a744fcb4b82c26008ae0796211779992c8f43"], check=True, timeout=600)
+            subprocess.run(["git", "-C", src, "checkout", "-q", os.environ.get("XE_STUDIO", "146a744fcb4b82c26008ae0796211779992c8f43")], check=True, timeout=600)
         cl = subprocess.run(["git", "-C", src, "log", "-1", "--format=%H %cI %s"], capture_output=True, text=True).stdout.strip()
         log("studio", cl); status["studio_commit"] = cl; status["torch_gpu"] = cap_gpu
         pb = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "backend_probe.py"), os.path.join(src, "studio")], capture_output=True,
@@ -645,6 +645,9 @@ def main():
                 x["files"] = []
     e = dict(os.environ); e.pop("QB_NDEC", None)
     pick = {}
+    P2 = os.environ.get("XE_PART2")   # 12-27, second job: only the 60K cell with the repaired text, and llama-server without arguments; mainline's own launch = the probe's winner of the first job (XE_PART2=its name)
+    if P2:
+        for g in groups: probes[g["name"]] = [x for x in probes.get(g["name"], []) if x["name"] == P2]
     pp = os.path.join(O, "plan_probe.json"); json.dump({"prompts": os.path.join(HERE, "prompts.json"), "rounds": 1, "groups": [{"name": g["name"], "arms": probes.get(g["name"], []), "rounds": 1} for g in groups],
                                                         "scens": ["pp8k", "d0", "chat"], "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}, open(pp, "w", encoding="utf-8"), indent=1)
     log("mainline probe rc", subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", pp, os.path.join(O, "probe")], env=e))
@@ -663,7 +666,7 @@ def main():
         if own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == own][0], name="M_own"))
         else: notes["%s/M_own" % g["name"]] = ["NOT RUN: no mainline launch of its own answered the probe"]
     json.dump(pick, open(os.path.join(O, "pick.json"), "w", encoding="utf-8"), indent=1); log("mainline pick", json.dumps(pick)[:1500])
-    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp8k", "d0"] if a.rounds < 3 else ["pp8k", "pp32k", "pp60k", "d0", "d16k", "chat", "many"],
+    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp60k"] if P2 else ["pp8k", "d0"] if a.rounds < 3 else ["pp8k", "pp32k", "pp60k", "d0", "d16k", "chat", "many"],
             "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}
     pp = os.path.join(O, "plan.json"); json.dump(plan, open(pp, "w", encoding="utf-8"), indent=1)
     status["drops"] = notes; status["ref"] = "U"; status["release_u"] = REL; status["release_m"] = UP; status["strata"] = STRATA_VER
@@ -672,6 +675,13 @@ def main():
     e = dict(os.environ); e.pop("QB_NDEC", None)
     rc = subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", pp, os.path.join(O, "bench")], env=e)
     log("h8bench rc", rc)
+    if P2:
+        for g in groups:
+            b = next((x for x in g["arms"] if x["name"] == "M_own"), None)
+            if not b: continue
+            b = dict(b, name="M_none", cmd=[b["cmd"][0], "-m", b["files"][0] if b.get("files") else b["cmd"][b["cmd"].index("-m") + 1], "--host", "127.0.0.1", "--port", str(PORT)]); q = os.path.join(O, "plan_noarg.json")
+            json.dump(dict(plan, rounds=1, scens=["d0"], groups=[{"name": g["name"], "arms": [b], "rounds": 1}]), open(q, "w", encoding="utf-8"), indent=1)
+            log("noarg rc", subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", q, os.path.join(O, "noarg")], env=e))
     for g in groups:
         d = os.path.join(O, "bench", g["name"])
         if os.path.exists(os.path.join(d, "rows.jsonl")):
