@@ -1,0 +1,515 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_w8a8.py b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+index 8bc7578b85a..ca45e3b8e54 100644
+--- a/studio/backend/core/inference/diffusion_gguf_w8a8.py
++++ b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+@@ -15,6 +15,11 @@ from typing import Any, Optional
+ GGUF_W8A8_ENV = "UNSLOTH_DIFFUSION_GGUF_W8A8"
+ SPEED_OPTIM = "gguf_int8_matmul"
+ FAMILIES = frozenset({"ltx-2.5", "ltx-2"})
++WAN_FAMILIES = frozenset({"wan2.2-ti2v-5b", "wan2.2-t2v-a14b"})
++WAN_ARCHS = frozenset({"gfx1151"})
++# Mean bits per weight: Q4_K_M 5.3, Q5_K_S 5.5. Wider files were picked for their precision.
++_WAN_MAX_BITS = 5.4
++VIDEO_FAMILIES = FAMILIES | WAN_FAMILIES
+ _SAME_DENOISER = {"ltx-2": "ltx-2.5"}  # LTX-2.3 has the same layers and widths.
+ # gfx1200: RX 9060 XT, gfx1201: RX 9070 / R9700, gfx1151: Ryzen AI Max
+ ROCM_ARCHS = frozenset({"gfx1200", "gfx1201", "gfx1151"})
+@@ -97,7 +102,11 @@ def _refusal(
+             or torch.cuda.get_device_properties(index).total_memory < _GFX1200_MIN_BYTES
+         ):
+             return "on gfx1200 only for LTX-2.5 on the 16 GB card"
++        if name in WAN_FAMILIES and arch not in WAN_ARCHS:
++            return "Wan takes it on Ryzen AI Max only"
+         return None
++    if name in WAN_FAMILIES:
++        return "Wan takes it on Ryzen AI Max only"
+     return auto_bf16_when_resident_cap_reason(
+         _SAME_DENOISER.get(name, name), tuple(torch.cuda.get_device_capability(index))
+     )
+@@ -144,7 +153,7 @@ def install(
+     target: Any,
+     *,
+     requested: Optional[str] = None,
+-    families: Any = FAMILIES,
++    families: Any = VIDEO_FAMILIES,
+     types: Any = None,
+     min_rows: int = MIN_ROWS,
+     logger: Any = None,
+@@ -157,6 +166,8 @@ def install(
+     start = checked = time.perf_counter()
+     try:
+         why = _refusal(family, target, requested)
++        if not why and name in WAN_FAMILIES and _mean_bits(transformer) > _WAN_MAX_BITS:
++            why = "the file has over 4 bits"
+         marked = 0 if why else mark(transformer, name, types = types, min_rows = min_rows)
+         if marked:
+             from . import diffusion_gguf_rotq_triton as gguf_rotq
+@@ -197,6 +208,25 @@ def install(
+     return marked
+ 
+ 
++def install_all(
++    denoisers: list,
++    family: Any,
++    target: Any,
++    *,
++    logger: Any = None,
++    **kwargs: Any,
++) -> int:
++    counts = [install(dit, family, target, logger = logger, **kwargs) for dit in denoisers]
++    if all(counts):
++        return sum(counts)
++    for dit, count in zip(denoisers, counts):
++        if count:
++            unmark(dit)
++            if logger is not None:
++                logger.info("diffusion.gguf_w8a8: bf16 multiply kept in both denoisers")
++    return 0
++
++
+ def _multiply_name(target: Any) -> str:
+     tile = _TILES.get(_card_index(target), _NO_TILE)[0]
+     if tile:
+@@ -249,6 +279,8 @@ def mark(
+     for fqn, module in transformer.named_modules():
+         if not (wanted(module, fqn) if listed is None else fqn in listed):
+             continue
++        if family in WAN_FAMILIES and not fqn.startswith("blocks."):
++            continue
+         on = (
+             isinstance(module, GGUFLinear)
+             and _packed(module, types)
+@@ -263,10 +295,24 @@ def mark(
+     for module in transformer.modules():
+         _mark_shared(module)
+         _fold_gelu(module)
+-    setattr(transformer, _WHOLE, bool(count) and not left)
++    # Only LTX gains INT8 attention from being whole.
++    setattr(transformer, _WHOLE, bool(count) and not left and family not in WAN_FAMILIES)
+     return count
+ 
+ 
++def _mean_bits(transformer: Any) -> float:
++    """Measured from the weights: file names can be wrong or name no quant type."""
++    from diffusers.quantizers.gguf.utils import GGUFLinear
++
++    linears = [
++        m
++        for n, m in transformer.named_modules()
++        if n.startswith("blocks.") and isinstance(m, GGUFLinear)
++    ]
++    stored = sum(m.weight.numel() * m.weight.element_size() for m in linears)
++    return 8 * stored / max(1, sum(m.in_features * m.out_features for m in linears))
++
++
+ def _packed(module: Any, types: Any) -> bool:
+     """Block-quantised weights only: a BF16 / F16 GGUF was picked for its precision."""
+     name = getattr(getattr(module.weight, "quant_type", None), "name", "")
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index c1cfe15ef22..2098cc30a8a 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -2739,9 +2739,9 @@ def install_auto(
+     )
+     if type(transformer).__name__ not in listed:
+         return 0
+-    if type(
+-        transformer
+-    ).__name__ in dispatch.AUTO_SINGLE_EXPERT_ONLY and dispatch.two_expert_pipeline(pipe):
++    if dispatch.two_expert_skip_reason(
++        transformer, pipe, rocm, _device_index(torch.device(device))
++    ):
+         return 0
+     dtype = getattr(target, "dtype", None)
+     if str(dtype) not in ("torch.float16", "torch.bfloat16"):
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index 2bc691f79a1..703e6204a71 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -57,14 +57,26 @@ AUTO_DITS = frozenset(
+ AUTO_QUANTIZED_ONLY = frozenset({"MOSSImageTransformer"})
+ # On an fp16-only card INT8 was less accurate and barely faster for these.
+ FP16_CARD_NATIVE_DITS = frozenset({"Krea2Transformer2DModel"})
+-# Wan 2.2 A14B (two experts) drifts to another clip under INT8 attention.
++# Wan 2.2 A14B (two experts) drifts to another clip under the CUDA kernel, which rounds P and V to 8 bits.
+ AUTO_SINGLE_EXPERT_ONLY = frozenset({"WanTransformer3DModel"})
++# The ROCm kernel keeps P and V in 16 bits: here A14B clips stay as close to the 16-bit model's as before.
++TWO_EXPERT_ROCM_CARDS = frozenset({("gfx1151", "linux")})
+ 
+ 
+ def two_expert_pipeline(pipe: Any) -> bool:
+     return getattr(pipe, "transformer_2", None) is not None
+ 
+ 
++def two_expert_skip_reason(dit: Any, pipe: Any, rocm: bool, index: int) -> Optional[str]:
++    if type(dit).__name__ not in AUTO_SINGLE_EXPERT_ONLY or not two_expert_pipeline(pipe):
++        return None
++    if not rocm or (_I8._gfx_arch(index), sys.platform) not in TWO_EXPERT_ROCM_CARDS:
++        return "a second expert denoises too"
++    if not quantized_weights(dit):
++        return "with a second expert it was measured on quantized weights only"
++    return None
++
++
+ SPEED_UNSET_DITS = frozenset(
+     {
+         "Flux3Transformer2DModel",
+@@ -825,7 +837,9 @@ def settles_without_flash(
+         dits, geometries = _dits(pipe), set()
+         for dit in dits:
+             half = fp16_attention_wanted(dit, device)
+-            if _auto_skip_reason(dit, pipe, rocm_auto_dits(index), True, half, speed_unset_only):
++            if _auto_skip_reason(
++                dit, pipe, rocm_auto_dits(index), True, half, speed_unset_only, index
++            ):
+                 return False
+             for m in routable_modules(dit):
+                 head_dim = I8._head_dim(m)
+@@ -951,8 +965,9 @@ def _auto_skip_reason(
+         and not (rocm and _native_int8(dit))
+     ):
+         return "it was measured on INT8 weights only and these are not"
+-    if name in AUTO_SINGLE_EXPERT_ONLY and two_expert_pipeline(pipe):
+-        return "a second expert denoises too"
++    experts = two_expert_skip_reason(dit, pipe, rocm, index)
++    if experts:
++        return experts
+     if name == LTX2_DIT:
+         if not ltx2_rocm_enabled():
+             return f"{LTX2_ROCM_ENV}=0"
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 9f343523d16..519d6227ea5 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -16654,8 +16654,12 @@ class VideoBackend:
+             and not _ltx_dev_gguf(fam, gguf_filename, repo_id, display_repo_id, variant_id)
+         ):
+             from . import diffusion_gguf_w8a8
+-            if diffusion_gguf_w8a8.install(
+-                getattr(pipe, "transformer", None),
++
++            denoisers = [getattr(pipe, "transformer", None)]
++            if getattr(pipe, "transformer_2", None) is not None:
++                denoisers.append(pipe.transformer_2)
++            if diffusion_gguf_w8a8.install_all(
++                denoisers,
+                 fam,
+                 target,
+                 requested = transformer_quant_requested,
+diff --git a/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+index bde02ada208..114b93d89d7 100644
+--- a/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
++++ b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+@@ -134,6 +134,119 @@ def test_the_rx_9060_xt_takes_it_only_where_clips_were_rendered(
+     assert w8.install(_dit(), family, radeon.target) == 2
+ 
+ 
++def _wan_dit():
++    from diffusers import WanTransformer3DModel
++    return WanTransformer3DModel(
++        patch_size = (1, 2, 2),
++        num_attention_heads = 2,
++        attention_head_dim = 256,
++        in_channels = 4,
++        out_channels = 4,
++        text_dim = 32,
++        freq_dim = 16,
++        ffn_dim = 1024,
++        num_layers = 2,
++        cross_attn_norm = True,
++        qk_norm = "rms_norm_across_heads",
++        rope_max_seq_len = 32,
++    ).eval()
++
++
++def _pack_wan(
++    dit,
++    kind = "Q4_0",
++    wide = (),
++):
++    import gguf
++    from diffusers.quantizers.gguf import utils as gguf_utils
++    from .test_video_gguf_lora import _pack
++
++    dense = {
++        n: m.weight.detach().float().numpy()
++        for n, m in dit.named_modules()
++        if n and type(m) is torch.nn.Linear
++    }
++    _pack(dit, torch.bfloat16)
++    for name, weight in dense.items():
++        if weight.shape[1] % 256:
++            continue
++        quant = gguf.GGMLQuantizationType["Q8_0" if name.endswith(tuple(wide) or ("-",)) else kind]
++        dit.get_submodule(name).weight = gguf_utils.GGUFParameter(
++            torch.from_numpy(gguf.quants.quantize(weight, quant).copy()),
++            requires_grad = False,
++            quant_type = quant,
++        )
++    return dit
++
++
++@pytest.mark.parametrize("name", ["wan2.2-ti2v-5b", "wan2.2-t2v-a14b"])
++@pytest.mark.parametrize(
++    "backend, arch, taken",
++    [
++        ("rocm", "gfx1151", True),
++        ("rocm", "gfx1201", False),
++        ("rocm", "gfx1200", False),
++        ("cuda", "gfx1151", False),
++    ],
++)
++def test_a_wan_gguf_takes_it_on_ryzen_ai_max_only(w8, radeon, name, backend, arch, taken):  # noqa: F811
++    radeon.arch, radeon.target.backend = arch, backend
++    family = types.SimpleNamespace(name = name)
++    assert w8.early_build_spec(family, radeon.target) is None
++    pytest.importorskip("peft")
++    dit = _pack_wan(_wan_dit())
++    assert w8.install(dit, family, radeon.target) == (20 if taken else 0)
++    assert len(w8._marked(dit)) == (20 if taken else 0)
++
++
++@pytest.mark.parametrize(
++    "kind, wide, taken",
++    [
++        ("Q4_0", (), 20),
++        ("Q4_0", ("to_v",), 20),
++        ("Q5_0", (), 0),
++        ("Q8_0", (), 0),
++    ],
++)
++def test_the_weights_of_a_wan_file_decide_not_its_name(w8, radeon, kind, wide, taken):  # noqa: F811
++    pytest.importorskip("peft")
++    radeon.arch = "gfx1151"
++    dit = _pack_wan(_wan_dit(), kind, wide)
++    family = types.SimpleNamespace(name = "wan2.2-ti2v-5b")
++    assert w8.install(dit, family, radeon.target) == taken == len(w8._marked(dit))
++
++
++@pytest.mark.parametrize("fault", ["wide", "raises"])
++@pytest.mark.parametrize("bad", [0, 1])
++def test_two_denoisers_multiply_in_int8_together_or_not_at_all(
++    w8,  # noqa: F811
++    radeon,
++    monkeypatch,
++    fault,
++    bad,
++):
++    pytest.importorskip("peft")
++    radeon.arch = "gfx1151"
++    family = types.SimpleNamespace(name = "wan2.2-t2v-a14b")
++    pair = [_pack_wan(_wan_dit()) for _ in range(2)]
++    assert w8.install_all(pair, family, radeon.target) == 40
++    pair = [
++        _pack_wan(_wan_dit(), "Q8_0" if fault == "wide" and i == bad else "Q4_0") for i in range(2)
++    ]
++    if fault == "raises":
++        real = w8.mark
++
++        def mark(dit, *args, **kwargs):
++            count = real(dit, *args, **kwargs)
++            if dit is pair[bad]:
++                raise RuntimeError("half way")
++            return count
++
++        monkeypatch.setattr(w8, "mark", mark)
++    assert w8.install_all(pair, family, radeon.target) == 0
++    assert not any(w8._marked(dit) for dit in pair)
++
++
+ @pytest.mark.parametrize("arch", ["gfx1101", "gfx1100"])
+ def test_the_switch_tries_the_other_chips(w8, radeon, monkeypatch, arch):  # noqa: F811
+     radeon.arch = arch
+@@ -237,3 +350,95 @@ def test_a_small_ltx25_clip_rendered_by_the_backend_multiplies_in_int8(
+     (before, _), (after, _) = _clip(saved, "stored"), _clip(saved, "int8")
+     apart = np.abs(before.astype(np.int16) - after.astype(np.int16))
+     assert before.shape == after.shape and apart.max() > 0 and apart.mean() < 3
++
++
++_WAN_CLIP = dict(width = 32, height = 32, num_frames = 5, steps = 3, guidance = 1.0, fps = 24)
++
++
++def _wan_clip(backend, saved, name):  # noqa: F811
++    import numpy as np
++
++    backend.begin_generate(prompt = "a red fox in snow", seed = 7, video_id = name, **_WAN_CLIP)
++    ltx._wait_idle(backend)
++    return np.asarray(saved[name][0][0], dtype = np.int16)
++
++
++def _wan_backend(monkeypatch):
++    from . import test_video_gguf_lora as wan
++
++    monkeypatch.setattr(wan, "_tiny_wan_dit", _wan_dit)
++    backend = wan._tiny_wan_backend(monkeypatch)
++    dit = backend._state.pipe.transformer.to(torch.bfloat16)
++    half = lambda v: v.to(torch.bfloat16) if torch.is_tensor(v) and v.is_floating_point() else v  # noqa: E731
++    dit.register_forward_pre_hook(
++        lambda _m, args, kwargs: (args, {k: half(v) for k, v in kwargs.items()}),
++        with_kwargs = True,
++    )
++    _pack_wan(dit.blocks)
++    return backend, dit
++
++
++def test_a_small_wan_clip_rendered_by_the_backend_multiplies_in_int8(
++    w8,  # noqa: F811
++    radeon,
++    monkeypatch,
++    saved,  # noqa: F811
++):
++    import numpy as np
++
++    pytest.importorskip("peft")
++    radeon.arch = "gfx1151"
++    backend, dit = _wan_backend(monkeypatch)
++    before = _wan_clip(backend, saved, "stored")
++    assert w8.call_count() == 0
++    assert w8.install(dit, backend._state.family, radeon.target, min_rows = 1) == 20
++    after = _wan_clip(backend, saved, "int8")
++    assert w8.call_count() == 20 * 3
++    apart = np.abs(before - after)
++    assert before.shape == after.shape and apart.max() > 0 and apart.mean() < 3
++    w8.unmark(dit)
++    assert np.array_equal(_wan_clip(backend, saved, "again"), before)
++
++
++def test_a_wan_lora_changes_strength_beside_the_int8_multiply(
++    w8,  # noqa: F811
++    radeon,
++    monkeypatch,
++    saved,  # noqa: F811
++    tmp_path,
++):
++    import numpy as np
++
++    pytest.importorskip("peft")
++    from core.inference import diffusion_int8_attention_dispatch as dispatch
++    from core.inference import video_lora
++    from . import test_video_gguf_lora as wan
++
++    radeon.arch = "gfx1151"
++    monkeypatch.setattr(dispatch, "_ltx2_gguf_card", lambda index: True)
++    path = wan._wan_file(tmp_path, _wan_dit(), "style", 9)
++
++    def loaded(strength):
++        backend, dit = _wan_backend(monkeypatch)
++        if strength:
++            specs, baked = wan._asked([(path, strength)])
++            fam = backend._state.family
++            backend._bake_video_loras(backend._state.pipe, baked, specs, fam = fam, packed = True)
++            assert w8._mean_bits(dit) == 4.5
++        assert w8.install(dit, backend._state.family, radeon.target, min_rows = 1) == 20
++        if strength:
++            assert video_lora.record_packed_source(
++                backend._state.pipe, wan.REQUEST, specs, [path], target = radeon.target
++            )
++        return backend
++
++    backend = loaded(1.0)
++    first = _wan_clip(backend, saved, "first")
++    for strength in (0.4, 0.0):
++        assert wan._change(monkeypatch, backend, [(path, strength)])
++        calls = w8.call_count()
++        got = _wan_clip(backend, saved, f"changed{strength}")
++        assert w8.call_count() == calls + 20 * 3
++        assert np.array_equal(got, _wan_clip(loaded(strength), saved, f"fresh{strength}"))
++        assert not np.array_equal(got, first)
++    assert wan._change(monkeypatch, backend, [])
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+index 3b9b29d3ea3..388184c1fa6 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+@@ -334,6 +334,41 @@ def test_auto_leaves_a_two_expert_wan_alone_and_keeps_a_one_expert_wan(card, mon
+     assert D.two_expert_pipeline(pipe) and not D.two_expert_pipeline(one)
+ 
+ 
++@pytest.mark.parametrize(
++    "arch, platform, quantized, routed",
++    [
++        ("gfx1151", "linux", True, 8),
++        ("gfx1151", "linux", False, 0),
++        ("gfx1151", "win32", True, 0),
++        ("gfx1201", "linux", True, 0),
++    ],
++)
++def test_a_two_expert_wan_takes_it_on_ryzen_ai_max_with_quantized_weights(
++    card, monkeypatch, arch, platform, quantized, routed
++):
++    pipe = _Pipe(_wan_dit())
++    pipe.transformer_2 = _wan_dit()
++    for dit in (pipe.transformer, pipe.transformer_2):
++        dit.set_attention_backend("native")
++        if quantized:
++            linear = dit.blocks[0].ffn.net[2]
++            linear.weight = torch.nn.Parameter(
++                torch.zeros_like(linear.weight, dtype = torch.int8), requires_grad = False
++            )
++    _fake_cuda(monkeypatch, found = {"ok": True, "min_tokens": 0}, impl = "triton")
++    _rocm_arch(monkeypatch, arch)
++    # every platform lists Wan here, so only the rule for the second expert decides
++    monkeypatch.setattr(
++        D, "ROCM_AUTO_DITS", {(arch, platform): frozenset({"WanTransformer3DModel"})}
++    )
++    monkeypatch.setattr(D.sys, "platform", platform)
++    assert D.install(pipe, _TARGET) == routed
++    assert D.routed_count(pipe) == routed
++    pipe.transformer_2 = None
++    D.remove(pipe)
++    assert D.install(pipe, _TARGET) == 4
++
++
+ def test_the_unset_speed_rule_leaves_wan_as_on_base(card, monkeypatch):
+     assert (
+         D.SPEED_UNSET_DITS
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index 3129ef1e6dd..033b82e91c5 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -15729,3 +15729,46 @@ def test_an_ltx23_gguf_load_offers_its_denoiser_the_int8_multiply(
+     assert seen == early == (["ltx-2"] if offered else [])
+     assert ("gguf_int8_matmul" in status["speed_optims"]) is offered
+     assert diffusion_gguf_w8a8.FAMILIES >= {"ltx-2", "ltx-2.5"}
++
++
++@pytest.mark.parametrize(
++    "family, name, base, denoisers",
++    [
++        ("wan2.2-ti2v-5b", "Wan2.2-TI2V-5B-Q4_K_M.gguf", "Wan-AI/Wan2.2-TI2V-5B-Diffusers", 1),
++        (
++            "wan2.2-t2v-a14b",
++            "LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf",
++            "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
++            2,
++        ),
++    ],
++)
++def test_a_wan_gguf_load_offers_every_denoiser_the_int8_multiply(
++    fake_runtime, tmp_path, monkeypatch, family, name, base, denoisers
++):
++    from core.inference import diffusion_autoopt as autoopt
++    from core.inference import diffusion_gguf_w8a8
++
++    seen: list = []
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
++    monkeypatch.setattr(
++        diffusion_gguf_w8a8, "install", lambda dit, fam, *_a, **_kw: seen.append((dit, fam)) or 300
++    )
++    monkeypatch.setattr(autoopt, "run_speed_layer", lambda *_a, **_kw: {"compiled_dequant": True})
++    files = [name, name.replace("LowNoise", "HighNoise")] if "LowNoise" in name else [name]
++    for file in files:
++        (tmp_path / file).parent.mkdir(exist_ok = True)
++        (tmp_path / file).write_bytes(b"weights")
++    backend = VideoBackend()
++    status = backend.load_pipeline(
++        str(tmp_path),
++        gguf_filename = name,
++        base_repo = base,
++        family_override = family,
++        _load_token = backend._load_token,
++    )
++    pipe = backend._state.pipe
++    both = [pipe.transformer, getattr(pipe, "transformer_2", None)]
++    assert status["loaded"] is True
++    assert [id(dit) for dit, _fam in seen] == [id(dit) for dit in both[:denoisers]]
++    assert "gguf_int8_matmul" in status["speed_optims"]
