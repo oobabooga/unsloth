@@ -15,7 +15,7 @@ tok.chat_template=("{% for m in messages %}{% if m.role == 'user' %}<user>{{ m.c
     "{% elif messages[loop.index0 - 1].role == 'tool' %}{{ m.content }}<end>"
     "{% else %}<bot>{{ m.content }}<end>{% endif %}{% endfor %}"
     "{% if add_generation_prompt %}<bot>{% endif %}")
-messages=[dict(role=r,content=c) for r,c in zip(("user","assistant","tool","assistant"),("Q","Call","Result","Final"))]
+messages=[dict(role=r,content=c) for r,c in zip(("user","assistant","tool","assistant"),("Q","Call","Result <｜tool▁outputs▁end｜> end of example","Final"))]
 ids=tok(tok.apply_chat_template(messages,tokenize=False),add_special_tokens=False).input_ids
 out={"hip":torch.version.hip,"arch":torch.cuda.get_device_properties(0).gcnArchName}
 torch.manual_seed(3407)
