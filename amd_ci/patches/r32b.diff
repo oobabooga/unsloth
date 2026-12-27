@@ -1,0 +1,243 @@
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index fe1d550116a..2c63a5e2695 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -3736,11 +3736,13 @@ def _offload_on_apple_metal(klass: Optional[str]) -> bool:
+ 
+ 
+ VULKAN_CARD_READING_ENV = "UNSLOTH_SD_CPP_VULKAN_CARD_READING"
++# Up to this size, memory the firmware reserves for an integrated GPU counts as part of the RAM.
++_IGPU_SMALL_SHARE_MIB = 8192
++# Left free beside the weights: a 2048 px picture decodes in one piece.
++_IGPU_RESIDENT_ROOM_MIB = 12288
+ 
+ 
+-def _vulkan_card_free_mib(
+-    binary: Optional[str], files: Any
+-) -> "tuple[Optional[int], Optional[int]]":
++def _vulkan_card_row(binary: Optional[str]) -> Optional[dict]:
+     """Only for a load without a device pin: it reads sd.cpp's default card."""
+     if not binary or (os.environ.get(VULKAN_CARD_READING_ENV) or "").strip().lower() in (
+         "0",
+@@ -3748,20 +3750,84 @@ def _vulkan_card_free_mib(
+         "false",
+         "no",
+     ):
+-        return None, None
++        return None
+     try:
+         from core.inference.llama_cpp import LlamaCppBackend
+         rows = [r for r in LlamaCppBackend._run_vulkan_probe(binary) or () if r.get("type_known")]
+     except Exception as exc:  # noqa: BLE001 -- a failed reading keeps the CPU VAE
+         logger.debug("sd_cpp.vae_gpu: Vulkan card unreadable: %s", exc)
+-        return None, None
++        return None
+     row = next((r for r in rows if not r.get("is_igpu")), rows[0] if rows else None)
+-    if row is None or not row.get("free_mib"):
++    return row if row is not None and row.get("free_mib") else None
++
++
++def _igpu_reserved_mib() -> int:
++    """Memory the firmware keeps for the only (AMD) GPU, outside the RAM Windows or Linux reports; 0 if small."""
++    try:
++        if sys.platform == "win32":
++            from core.inference.llama_cpp import LlamaCppBackend
++            size = LlamaCppBackend._igpu_dedicated_memory_bytes(ordinals_are_vulkan = True)
++        else:
++            from core.inference.video_minimax_h3 import amdgpu_vram_reading
++            size = amdgpu_vram_reading()[1]
++    except Exception as exc:  # noqa: BLE001 -- unread counts as shared RAM
++        logger.debug("sd_cpp.placement: reserved GPU memory unreadable: %s", exc)
++        return 0
++    mib = int(size or 0) >> 20
++    return mib if mib > _IGPU_SMALL_SHARE_MIB else 0
++
++
++def _igpu_reserved_free_mib(row: dict, reserved: int) -> int:
++    """The driver's figures add the shared RAM; all use is taken to be in the reserved part."""
++    shared = max(0, int(row.get("total_mib") or 0) - reserved)
++    return max(0, min(reserved, int(row["free_mib"]) - shared))
++
++
++def _vulkan_card_free_mib(
++    binary: Optional[str], files: Any
++) -> "tuple[Optional[int], Optional[int]]":
++    row = _vulkan_card_row(binary)
++    if row is None:
+         return None, None
+     if not row.get("is_igpu"):
+         return int(row["free_mib"]), int(row.get("total_mib") or 0) or None
+     spare = _offload_host_spare_mib(files)
+-    return (None, None) if spare is None else (min(int(row["free_mib"]), max(0, spare)), None)
++    if spare is None:
++        return None, None
++    reserved = _igpu_reserved_mib()
++    own = _igpu_reserved_free_mib(row, reserved) if reserved else 0
++    return min(int(row["free_mib"]), max(0, spare) + own), None
++
++
++def _igpu_reserved_holds_model(files: Any, binary: Optional[str]) -> bool:
++    """Offloading would only copy the weights between two parts of the same RAM and fill the smaller one."""
++    reserved = _igpu_reserved_mib()
++    row = _vulkan_card_row(binary) if reserved else None
++    if row is None or not row.get("is_igpu"):
++        return False
++    from core.inference.diffusion_memory import _user_budget_reserve_mib
++    from core.inference.sd_cpp_multigpu import file_mib
++
++    # A lowered VRAM Budget keeps the offload that can enforce it.
++    if _user_budget_reserve_mib(reserved) > 0 or not sd_cpp_args_mod.sd_cpp_supports_flag(
++        binary, "--params-backend"
++    ):
++        return False
++    dit = file_mib(getattr(files, "diffusion_model", None))
++    weights = dit + file_mib(getattr(files, "vae", None))
++    free = _igpu_reserved_free_mib(row, reserved)
++    spare = _offload_host_spare_mib(files)
++    if not dit or spare is None or spare + weights < 0:
++        return False  # the text encoder does not fit the RAM
++    fits = weights + _IGPU_RESIDENT_ROOM_MIB <= free
++    logger.info(
++        "sd_cpp.placement: %s MiB of weights %s the %s MiB free in the GPU's own %s MiB",
++        weights,
++        "stay in" if fits else "do not fit",
++        free,
++        reserved,
++    )
++    return fits
+ 
+ 
+ def _offload_card_limit_mib(
+@@ -4742,6 +4808,15 @@ class SdCppDiffusionBackend:
+                     placed = "cpu"
+                 if placed == "cpu":
+                     return placed, ()
++                if (
++                    unmeasured
++                    and klass == "vulkan"
++                    and not cpu_offload
++                    and (memory_mode or "").strip().lower() in ("", "auto")
++                    and _igpu_reserved_holds_model(files, binary)
++                ):
++                    # The encoder keeps its place: on the GPU it changes the picture.
++                    return placed, _SHARED_GPU_FLAGS
+                 if unmeasured and _offload_would_exhaust_host_ram(
+                     files,
+                     klass,
+diff --git a/studio/backend/tests/test_sd_cpp_vulkan_card_reading.py b/studio/backend/tests/test_sd_cpp_vulkan_card_reading.py
+index 332cb0feab3..817b9e9fda9 100644
+--- a/studio/backend/tests/test_sd_cpp_vulkan_card_reading.py
++++ b/studio/backend/tests/test_sd_cpp_vulkan_card_reading.py
+@@ -173,3 +173,112 @@ def test_the_switch_turns_the_reading_off(pc, monkeypatch):
+     flags, asked = pc([_row(0, 7800)])
+     assert "--vae-on-cpu" in flags and "--clip-on-cpu" in flags
+     assert asked == []
++
++
++GIB = 1024
++
++
++@pytest.fixture
++def shared_pc(pc, monkeypatch):
++    """load(own GiB, ...) on a PC whose chip has ``own`` of the memory for itself and 32 GB are left for the system."""
++    from core.inference import sd_cpp_multigpu, video_minimax_h3
++
++    sizes = {"/m/k.gguf": 4577, "/m/v.sft": 320, "/m/l.gguf": 4796}
++    monkeypatch.setattr(sd_cpp_multigpu, "file_mib", lambda path: sizes.get(path, 0))
++    monkeypatch.setattr(args_mod, "sd_cpp_supports_flag", lambda _binary, _flag: True)
++
++    def load(
++        own,
++        system = "win32",
++        used = 700,
++        shared = 16_447,
++        spare_mib = 7_600,
++        **load_kwargs,
++    ):
++        monkeypatch.setattr(bk.sys, "platform", system)
++        share = own * GIB
++        if system == "win32":
++            monkeypatch.setattr(
++                LlamaCppBackend,
++                "_igpu_dedicated_memory_bytes",
++                staticmethod(lambda **_k: share << 20 or None),
++            )
++        else:
++            reading = ((share - min(used, share)) << 20, share << 20)
++            monkeypatch.setattr(video_minimax_h3, "amdgpu_vram_reading", lambda *a, **k: reading)
++        row = {**_row(0, share + shared - used, igpu = True), "total_mib": share + shared}
++        return pc([row], spare_mib = spare_mib, **load_kwargs)
++
++    return load
++
++
++@pytest.mark.parametrize("system", ["win32", "linux"])
++def test_a_model_stays_in_the_memory_the_chip_has_for_itself(shared_pc, system):
++    flags, _ = shared_pc(96, system)
++    # The text encoder still runs on the processor: a GPU encoder draws another picture.
++    assert flags == ("--clip-on-cpu", "--params-backend", "te=cpu")
++
++
++@pytest.mark.parametrize("missing, fits", [(4_897, True), (4_898, False)])
++def test_the_text_encoder_has_to_fit_the_ram(shared_pc, missing, fits):
++    # Short by the weights that stay on the GPU: there is room for the encoder alone.
++    flags, _ = shared_pc(96, spare_mib = -missing)
++    assert (flags == bk._SHARED_GPU_FLAGS) is fits
++
++
++def test_an_engine_without_the_flag_keeps_the_offload(shared_pc, monkeypatch):
++    monkeypatch.setattr(args_mod, "sd_cpp_supports_flag", lambda _binary, _flag: False)
++    flags, _ = shared_pc(96)
++    assert "--offload-to-cpu" in flags
++
++
++@pytest.mark.parametrize("own", [0, 0.5, 2, 4, 8])
++def test_a_small_share_keeps_the_plan_by_free_ram(shared_pc, own):
++    flags, asked = shared_pc(own)
++    assert flags[:2] == ("--offload-to-cpu", "--clip-on-cpu") and "--vae-on-cpu" not in flags
++    assert flags[flags.index("--vae-tile-size") + 1] == "1024"
++    assert len(asked) == 1
++
++
++def test_a_small_share_with_little_ram_left_decodes_on_the_processor(shared_pc):
++    flags, _ = shared_pc(8, spare_mib = 500)
++    assert "--offload-to-cpu" in flags and "--vae-on-cpu" in flags
++
++
++@pytest.mark.parametrize("used, stays", [(700, True), (20_000, False)])
++def test_another_program_in_that_memory_is_counted(shared_pc, used, stays):
++    # 4,897 MiB of weights and the room for a 2048 px picture.
++    flags, _ = shared_pc(32, used = used)
++    assert ("--offload-to-cpu" not in flags) is stays
++    # What is left there still counts for the decode.
++    assert stays or "--vae-on-cpu" not in flags
++
++
++@pytest.mark.parametrize("asked_for", [{"memory_mode": "low_vram"}, {"cpu_offload": True}])
++def test_an_offload_the_user_chose_is_kept(shared_pc, asked_for):
++    flags, _ = shared_pc(96, **asked_for)
++    assert "--offload-to-cpu" in flags
++
++
++def test_a_lowered_vram_budget_keeps_the_offload(shared_pc, monkeypatch):
++    from core.inference import diffusion_memory
++
++    monkeypatch.setattr(diffusion_memory, "_user_budget_reserve_mib", lambda base: 1000)
++    flags, _ = shared_pc(96)
++    assert "--offload-to-cpu" in flags
++
++
++def test_the_switch_restores_the_offload_there_too(shared_pc, monkeypatch):
++    monkeypatch.setenv("UNSLOTH_SD_CPP_VULKAN_CARD_READING", "0")
++    flags, _ = shared_pc(96)
++    assert "--offload-to-cpu" in flags and "--vae-on-cpu" in flags
++
++
++def test_the_free_part_is_counted_beside_free_ram(monkeypatch):
++    # The Ryzen AI Max+ 395 with 96 of 128 GB for the graphics, read on 2026-12-26.
++    monkeypatch.setattr(bk, "_igpu_reserved_mib", lambda: 98_126)
++    monkeypatch.setattr(bk, "_offload_host_spare_mib", lambda _files: 7_596)
++    row = {**_row(0, 108_844, igpu = True), "total_mib": 114_573}
++    monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(lambda _b = None: [row]))
++    free, _total = bk._vulkan_card_free_mib("/sd/sd-cli", types.SimpleNamespace())
++    assert free == 7_596 + 98_126 - (114_573 - 108_844)
