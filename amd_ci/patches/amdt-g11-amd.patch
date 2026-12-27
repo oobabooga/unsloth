@@ -1,0 +1,195 @@
+diff --git a/tests/test_moe_packed_fp4_lora_rounded_once.py b/tests/test_moe_packed_fp4_lora_rounded_once.py
+index ce211e332..987e1d87a 100644
+--- a/tests/test_moe_packed_fp4_lora_rounded_once.py
++++ b/tests/test_moe_packed_fp4_lora_rounded_once.py
+@@ -472,10 +472,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
+ 
+ 
+ @pytest.mark.parametrize("arch,rocm,joins", [
+-    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, False), ("gfx1151", True, False),
++    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, True), ("gfx1151", True, False),
+     ("gfx1030", True, False), ("", True, False), ("", False, True),
+ ])
+-def test_r9700_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
++def test_rx_9000_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
+     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
+     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: types.SimpleNamespace(gcnArchName = arch))
+     rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
+diff --git a/tests/test_rocm_expert_tiles.py b/tests/test_rocm_expert_tiles.py
+index 2bc18088b..d23675a06 100644
+--- a/tests/test_rocm_expert_tiles.py
++++ b/tests/test_rocm_expert_tiles.py
+@@ -35,7 +35,7 @@ def card(monkeypatch):
+     return use
+ 
+ 
+-@pytest.mark.parametrize("arch", ["gfx1201", "gfx1201:xnack-"])
++@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201", "gfx1201:xnack-"])
+ def test_measured_cards_have_tiles(card, arch):
+     card(arch)
+     for trans_b in (FORWARD, BACKWARD):
+@@ -46,7 +46,7 @@ def test_measured_cards_have_tiles(card, arch):
+     assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
+ 
+ 
+-@pytest.mark.parametrize("arch,rocm", [("gfx1200", True), ("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
++@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+ def test_other_cards_keep_the_general_rule(card, arch, rocm):
+     card(arch, rocm)
+     for trans_b in (FORWARD, BACKWARD):
+@@ -272,3 +272,32 @@ def test_columns_first_and_the_row_map_never_swap_the_grid_twice(card, monkeypat
+     assert {name for name in ("N_FIRST", "ROW_MAP") if call.get(name)} == {swapped_by}
+     assert call["grid"] == (-(-K // call["BLOCK_N"]), -(-E * per // call["BLOCK_M"]) + E)
+     assert len(rows.calls) == (swapped_by == "ROW_MAP")
++
++
++@pytest.mark.skipif(not (torch.cuda.is_available() and torch.version.hip), reason = "needs a Radeon")
++@pytest.mark.parametrize("rows", [1, 48, 700])
++@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.MXFP4, T.Q8_0])
++def test_product_and_gradient_take_the_same_side(monkeypatch, ggml_type, rows):
++    """Forward and backward on the card, with the tiles on and off: which launches had a measured tile."""
++    E, N, K = 8, 256, 512
++    launches, real = [], ops._mm_launch_tile
++
++    def spy(*args, tile = None, **kwargs):
++        launches.append((args[11], tile is not None))
++        return real(*args, tile = tile, **kwargs)
++
++    monkeypatch.setattr(ops, "_mm_launch_tile", spy)
++    monkeypatch.setattr(ops, "_grouped_row_cap", lambda *a: 1 << 30)
++    packed = random_packed(ggml_type, E * N, K, seed = 0, special = False).reshape(E, N, -1).cuda()
++    counts = torch.full((E,), rows, dtype = torch.int32, device = "cuda")
++    seen = {}
++    for on in (True, False):
++        monkeypatch.setattr(RT, "_CARD", {0: on})
++        x = torch.randn(E * rows, K, generator = torch.Generator().manual_seed(0)).to("cuda", torch.bfloat16).requires_grad_()
++        launches.clear()
++        y = ops.gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
++        y.backward(torch.ones_like(y))
++        assert launches == [(FORWARD, on), (BACKWARD, on)]
++        seen[on] = y.detach().float(), x.grad.float()
++    for a, b in zip(seen[True], seen[False]):
++        assert (a - b).norm() < 0.01 * b.norm()
+diff --git a/unsloth_zoo/rocm_expert_tiles.py b/unsloth_zoo/rocm_expert_tiles.py
+index e76dc7396..26ba149c2 100644
+--- a/unsloth_zoo/rocm_expert_tiles.py
++++ b/unsloth_zoo/rocm_expert_tiles.py
+@@ -14,7 +14,7 @@
+ # You should have received a copy of the GNU Affero General Public License
+ # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ 
+-"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon R9700 and RX 9070 cards."""
++"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon RX 9000 and R9700 cards."""
+ 
+ __all__ = ["KERNEL_MAX_ROWS", "rocm_expert_tile", "rocm_tiles_on"]
+ 
+@@ -24,13 +24,14 @@ import torch
+ 
+ from unsloth_zoo.rocm_build import is_rocm_torch
+ 
+-_ARCHS = ("gfx1201",)  # Radeon AI PRO R9700 and the RX 9070 series; other cards are not measured
++_ARCHS = ("gfx1200", "gfx1201")  # RX 9060 XT; Radeon AI PRO R9700 and the RX 9070 series. Other cards are not measured
++_GGUF_ARCHS = ("gfx1151",)  # Radeon 8060S / 8050S (Ryzen AI Max): the GGUF tiles only
+ _ANY = 1 << 30
+ # MXFP4, NVFP4 and MXFP8 safetensors: from this many rows per expert the stack is unpacked first. At 384 rows the kernels took 0.3 to
+ # 0.85 of that time, at 768 up to 1.2.
+ KERNEL_MAX_ROWS = 512
+ # {(format, x @ W^T): ((rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker, columns first), GGUF types), ...)}
+-# Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out.
++# Measured on an R9700 and checked on an RX 9060 XT: no size got slower there; tiles whose kernel spills registers into scratch memory are left out.
+ # Columns first: all columns of one row tile follow each other, so its rows and the expert's weights stay in the L2 cache.
+ # The unpacker is PAIR_Q4_K for Q4_K and Q5_K, IQ_GROUPS for the other GGUF types (MXFP4: 4 reads words), SPLIT for MXFP4 safetensors. What is absent keeps the general rule.
+ _TILES = {
+@@ -153,21 +154,32 @@ _CARD = {}
+ @torch.compiler.assume_constant_result
+ def rocm_tiles_on(index):
+     """UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
++    return _card(index) is True
++
++
++@torch.compiler.assume_constant_result
++def _card(index):
++    """True, "gguf" (its GGUF tiles only) or False."""
+     on = _CARD.get(index)
+     if on is None:
+         on = False
+         if is_rocm_torch() and os.environ.get("UNSLOTH_ROCM_EXPERT_TILES", "1").strip().lower() not in ("0", "false", "no", "off"):
+             arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+-            on = arch.split(":")[0].strip().lower() in _ARCHS
++            arch = arch.split(":")[0].strip().lower()
++            on = arch in _ARCHS or arch in _GGUF_ARCHS and "gguf"
+         _CARD[index] = on
+     return on
+ 
+ 
+ def rocm_expert_tile(index, fmt, rows_per_expert, trans_b, ggml_name = None):
+     """(BLOCK_M, packed rows, values, warps, unpacker, columns first) or None: the general rule."""
+-    if not rocm_tiles_on(index):
++    card = _card(index)
++    if not card or card == "gguf" != fmt:
+         return None
+     for over, most, tile, *types in _TILES[fmt, bool(trans_b)]:
+         if over < rows_per_expert <= most and (not types or ggml_name in types[0]):
++            if card == "gguf" and ggml_name == "MXFP4":
++                # This chip multiplies bf16 numbers below 2^-126 as zero, and the bf16 unpackers (2, 4) start from such numbers.
++                tile = (*tile[:4], tile[4] - 1, tile[5])
+             return tile
+     return None
+diff --git a/unsloth_zoo/temporary_patches/moe_utils.py b/unsloth_zoo/temporary_patches/moe_utils.py
+index 3814690db..a856e6bfc 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils.py
++++ b/unsloth_zoo/temporary_patches/moe_utils.py
+@@ -2340,18 +2340,21 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
+ 
+ 
+ @_assume_constant_result
+-def _rocm_joins_lora(index):
+-    """Measured on a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
++def _rocm_joins_lora(index, gguf = False):
++    """Measured on an RX 9060 XT (gfx1200) and a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201); GGUF also on a Radeon
++    8060S (gfx1151)."""
+     arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+-    return arch.split(":")[0].strip().lower() == "gfx1201"
++    return arch.split(":")[0].strip().lower() in (("gfx1151", "gfx1200", "gfx1201") if gguf else ("gfx1200", "gfx1201"))
+ 
+ 
+-def _lora_joins_packed_base(inputs) -> bool:
++def _lora_joins_packed_base(inputs, param = None) -> bool:
+     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
+     UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
+     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+         return False
+-    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
++    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(
++        inputs.device.index or 0, getattr(param, "packed_format", None) == "gguf",
++    ):
+         return False
+     utils = sys.modules.get("unsloth.kernels.utils")
+     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
+@@ -2391,7 +2394,7 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute,
+ def _gguf_width(layout, inputs):
+     """Output width of GGUF experts whose kernel adds the LoRA output before it rounds, else None."""
+     param, transpose_b = layout
+-    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs):
++    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs, param):
+         return None
+     return int(param.packed_dims()[1 if transpose_b else 2])
+ 
+@@ -6723,7 +6726,7 @@ def forward_native_grouped_mm(
+             if width is not None:
+                 lora_delta = _stashed_gate_up_lora.add_rows(None, permuted_input, routed_experts, width)
+                 routed_experts = None
+-            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
++            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input, _gate_up_layout[0]):
+                 lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
+                 gate_up_lora = None
+             mm1_out = _mxfp4_base_grouped_mm(
+@@ -6894,7 +6897,7 @@ def forward_native_grouped_mm(
+                 routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
+                 lora_delta = _stashed_down_lora.add_rows(None, inter, routed_experts, width)
+                 down_by_rows = False
+-            elif down_lora is not None and _lora_joins_packed_base(inter):
++            elif down_lora is not None and _lora_joins_packed_base(inter, _down_layout[0]):
+                 lora_delta = _separated_lora_delta(inter, down_lora, offsets)
+                 down_lora = None
+             mm2_out = _mxfp4_base_grouped_mm(
