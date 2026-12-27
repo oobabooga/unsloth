@@ -1,0 +1,164 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 0d3724ba566..01caf3bb1dc 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -184,2 +184,4 @@ from .diffusion_conditioning import (
+     match_source_size,
++    qwen_edit_photo_pixels,
++    qwen_edit_reads_photo_at_output,
+ )
+@@ -21974,2 +21976,11 @@ class DiffusionBackend:
+                     )
++
++                    def _photo_pixels(w: int, h: int) -> int:
++                        return qwen_edit_photo_pixels(fam, init_pil and init_pil.size, w, h)
++
++                    guard_photo_pixels = _photo_pixels(guard_width, guard_height)
++                    guard_condition_pixels += int(
++                        guard_photo_pixels * getattr(fam, "condition_pixel_weight", 1.0)
++                    )
++                    guard_flat_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA + guard_photo_pixels
+                     # unweighted reference pixels: a measured placement prices them from their token count
+@@ -22000,3 +22011,3 @@ class DiffusionBackend:
+                         # the measured price of a picture holds only where attention memory grows linearly
+-                        guard_condition_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA
++                        guard_condition_pixels = guard_flat_pixels
+ 
+@@ -22127,4 +22138,6 @@ class DiffusionBackend:
+                         )
+-                        if guard_condition_pixels == len(ref_extra) * EDIT_EXTRA_IMAGE_AREA:
+-                            pixels = fewer * EDIT_EXTRA_IMAGE_AREA
++                        photo_pixels = _photo_pixels(w, h)
++                        pixels += int(photo_pixels * getattr(fam, "condition_pixel_weight", 1.0))
++                        if guard_condition_pixels == guard_flat_pixels:
++                            pixels = fewer * EDIT_EXTRA_IMAGE_AREA + photo_pixels
+                         if layer_count:
+@@ -22212,3 +22225,3 @@ class DiffusionBackend:
+                             # The measured price does not fit beside the denoiser: the guard below decides by the flat one.
+-                            guard_condition_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA
++                            guard_condition_pixels = guard_flat_pixels
+                             if (
+@@ -22725,2 +22738,3 @@ class DiffusionBackend:
+                         edit_row_seeds(pipe, chunk_kwargs),
++                        qwen_edit_reads_photo_at_output(pipe, chunk_kwargs),
+                     ):
+diff --git a/studio/backend/core/inference/diffusion_conditioning.py b/studio/backend/core/inference/diffusion_conditioning.py
+index 2c45e1a3505..ed6111df42e 100644
+--- a/studio/backend/core/inference/diffusion_conditioning.py
++++ b/studio/backend/core/inference/diffusion_conditioning.py
+@@ -7,4 +7,7 @@ import math
+ import os
++import sys
++import threading
++from contextlib import contextmanager
+ from dataclasses import dataclass
+-from typing import Any, Optional, Sequence
++from typing import Any, Iterator, Optional, Sequence
+ 
+@@ -274,2 +277,61 @@ EDIT_EXTRA_IMAGE_AREA = 1024 * 1024
+ 
++QWEN_EDIT_REFERENCE_MATCH_ENV = "UNSLOTH_DIFFUSION_QWEN_EDIT_REFERENCE_MATCH"
++
++
++def qwen_edit_reference_matches(
++    source: tuple[int, int], width: Optional[int], height: Optional[int]
++) -> bool:
++    """Whether the first photo has the output's shape, so the two can share one grid."""
++    value = (os.environ.get(QWEN_EDIT_REFERENCE_MATCH_ENV) or "").strip().lower()
++    if value in ("0", "off", "false", "no") or not width or not height or not min(source):
++        return False
++    scale = math.sqrt(int(width) * int(height) / float(source[0] * source[1]))
++    return max(abs(source[0] * scale - width), abs(source[1] * scale - height)) <= 32
++
++
++def qwen_edit_photo_pixels(fam: Any, source: Any, width: int, height: int) -> int:
++    """Pixels at which the first photo is read beyond the size it is read at for a default output."""
++    if getattr(fam, "pipeline_class", None) != "QwenImageEditPlusPipeline" or not source:
++        return 0
++    if not qwen_edit_reference_matches(source, width, height):
++        return 0
++    default_w, default_h = match_source_size(fam, source, 1024)
++    return max(0, int(width) * int(height) - default_w * default_h)
++
++
++@contextmanager
++def qwen_edit_reads_photo_at_output(pipe: Any, call: dict[str, Any]) -> Iterator[None]:
++    """QwenImageEditPlus reads every photo at 1 MP; at another output size the scene comes back zoomed."""
++    module = sys.modules.get(type(pipe).__module__)
++    stock = getattr(module, "calculate_dimensions", None)
++    image, width, height = call.get("image"), call.get("width"), call.get("height")
++    first = image[0] if isinstance(image, (list, tuple)) and image else image
++    size = getattr(first, "size", None)
++    if (
++        type(pipe).__name__ != "QwenImageEditPlusPipeline"
++        or stock is None
++        or not isinstance(size, tuple)
++        or not qwen_edit_reference_matches(size, width, height)
++    ):
++        yield
++        return
++    condition_area = getattr(module, "CONDITION_IMAGE_SIZE", None)
++    thread, conditions = threading.get_ident(), [0]
++
++    def sized(area, ratio):
++        if threading.get_ident() == thread:
++            if area == condition_area:
++                conditions[0] += 1
++            elif conditions[0] == 1:
++                conditions[0] = 2  # the first photo's VAE size; later photos stay at 1 MP
++                return int(width), int(height)
++        return stock(area, ratio)
++
++    module.calculate_dimensions = sized
++    try:
++        yield
++    finally:
++        module.calculate_dimensions = stock
++
++
+ def edit_takes_extra_images(fam: Any) -> bool:
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 4ea6d4ba6d4..7cb6ce1bde4 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -15,2 +15,3 @@ import re
+ import shutil
++import struct
+ import sys
+@@ -4207,6 +4208,22 @@ def _vae_tile(
+ 
+-def _request_ref_image_args(state: Any, has_refs: bool) -> Optional[str]:
+-    return sd_cpp_args_mod.ref_image_args_for_family(
+-        getattr(getattr(state, "family", None), "name", None), has_refs
+-    )
++def _request_ref_image_args(
++    state: Any,
++    ref_pngs: Optional[list[bytes]],
++    width: int = 0,
++    height: int = 0,
++) -> Optional[str]:
++    from core.inference.diffusion_conditioning import qwen_edit_reference_matches
++
++    name, pngs = getattr(getattr(state, "family", None), "name", None), ref_pngs or []
++    args = sd_cpp_args_mod.ref_image_args_for_family(name, bool(pngs))
++    area = int(width) * int(height)
++    if (
++        name == "qwen-image-edit"
++        and len(pngs) == 1
++        and area > 1024 * 1024
++        and qwen_edit_reference_matches(struct.unpack(">II", pngs[0][16:24]), width, height)
++    ):
++        # sd.cpp otherwise reads a photo at 1 MP at most, off the grid of a larger output.
++        args = ",".join(filter(None, (args, f"vae_input_max_pixels={area}")))
++    return args
+ 
+@@ -6531,3 +6548,3 @@ class SdCppDiffusionBackend:
+                     extra_sample_args = _request_extra_sample_args(state),
+-                    ref_image_args = _request_ref_image_args(state, bool(ref_pngs)),
++                    ref_image_args = _request_ref_image_args(state, ref_pngs, width, height),
+                     vae_tile = _vae_tile(state, state.server, out_w, out_h, bool(ref_pngs)),
+@@ -6978,3 +6995,3 @@ class SdCppDiffusionBackend:
+             extra_args += ["--extra-sample-args", extra_sample_args]
+-        ref_image_args = _request_ref_image_args(state, bool(ref_pngs))
++        ref_image_args = _request_ref_image_args(state, ref_pngs, width, height)
+         if ref_image_args:
