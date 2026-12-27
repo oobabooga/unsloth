@@ -10,11 +10,13 @@ a=p.parse_args()
 root=Path(os.environ['AMD_CI_WORK'])/'drm'
 root.mkdir(exist_ok=True)
 src=(a.checkout/'studio/src-tauri/src/linux_webkit.rs').read_text()
-env=dict(os.environ,CARGO_HOME=str(root/'cargo'),RUSTUP_HOME=str(root/'rustup'),CARGO_BUILD_JOBS='2')
+env=dict(os.environ,CARGO_HOME=str(root/'cargo'),CARGO_BUILD_JOBS='2')
 env['PATH']=str(root/'cargo/bin')+':'+env['PATH']
-if not shutil.which('cargo',path=env['PATH']):
+if not shutil.which('cargo',path=env['PATH']) or subprocess.run(['cargo','--version'],env=env).returncode:
+    env['RUSTUP_HOME']=str(root/'rustup')
     subprocess.run(['curl','-fsSL','https://sh.rustup.rs','-o',str(root/'rust.sh')],check=True)
     subprocess.run(['sh',str(root/'rust.sh'),'-y','--profile','minimal','--no-modify-path'],env=env,check=True)
+if (root/'rustup').is_dir(): env['RUSTUP_HOME']=str(root/'rustup')
 code=src[:src.index('const GST_DISABLE_GL_SINK')].replace('use crate::gpu_rendering::GpuRendering;','')
 code+=src[src.index('fn hardware_gl_available'):src.index('/// TextureMapper')]
 if 'enum SingleGpu' in src:
