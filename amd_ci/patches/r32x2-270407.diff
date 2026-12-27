@@ -1,0 +1,1220 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index e5fe95075e6..3e1d7457a97 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -569,9 +569,10 @@ from .diffusion_te_vision import (
+ from . import diffusion_lora_changes as lora_changes
+ from . import diffusion_lora_files as lora_files
+ from .diffusion_lora import LORA_RELOAD_REMEDY, LoraReloadRequiredError, LoraSelectionError
+-from .diffusion_lora_memory import price_attached_loras
++from .diffusion_lora_memory import price_attached_loras, resign_priced_loras
+ from . import diffusion_lora_quant_merge as lora_quant_merge
+ from . import card_room_ahead, page_read_ahead
++from . import diffusion_lora_slot as lora_slot
+ from .diffusion_fast_load import _snapshot_dir as _load_snapshot_dir
+ from .diffusion_fast_load import (
+     mapped_upload,
+@@ -1358,7 +1359,7 @@ def _active_lora_pairs(pipe: Any) -> list:
+         except Exception:  # noqa: BLE001 - an unrecognised marker records no adapter
+             continue
+         if weight:
+-            pairs.append((name, weight))
++            pairs.append((lora_slot.shown(pipe, name), weight))
+     return pairs
+ 
+ 
+@@ -1429,7 +1430,7 @@ def _baked_lora_names(pipe: Any) -> list:
+         except Exception:  # noqa: BLE001 - an unrecognised marker records no adapter
+             continue
+         if name:
+-            names.append(str(name))
++            names.append(lora_slot.shown(pipe, str(name)))
+     return names
+ 
+ 
+@@ -1574,8 +1575,6 @@ def _pin_baked_lora_scales(pipe: Any, target_device: Any) -> int:
+             if not isinstance(scaling, dict) or lora_b is None:
+                 continue
+             for adapter, value in scaling.items():
+-                if isinstance(value, torch.Tensor):
+-                    continue
+                 if adapter not in lora_b:
+                     # A PEFT Embedding has no lora_B; pinning the rest would leave it at its bake-time weight.
+                     return 0
+@@ -1583,7 +1582,7 @@ def _pin_baked_lora_scales(pipe: Any, target_device: Any) -> int:
+                 if device.type != want:
+                     return 0
+                 r = module.r[adapter]
+-                alpha = module.lora_alpha[adapter]
++                alpha = float(module.lora_alpha[adapter])  # a tensor when the file has .alpha keys
+                 rslora = bool(getattr(module, "use_rslora", {}).get(adapter, False))
+                 base = alpha / (math.sqrt(r) if rslora else r)
+                 found.append((module, adapter, base, float(value), device))
+@@ -20433,6 +20432,93 @@ class DiffusionBackend:
+             cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
+             invalidate_cfg_replica(pipe, "the folded LoRA set was restored", logger)
+ 
++    def _swap_loras(
++        self,
++        state: Any,
++        pipe: Any,
++        specs: list[tuple[str, float]],
++        desired: tuple,
++        updated: tuple,
++        wanted: dict,
++        cancel: threading.Event,
++    ) -> bool:
++        """LoRAs that run beside quantized weights: each new one takes the tensors of one that leaves. False: reload."""
++        if (
++            not any(wanted.values())
++            or not lora_slot.enabled()
++            or lora_quant_merge.merged(pipe)
++            or not _pinned_lora_scales_ready(pipe)
++            or lora_files.kron_names(pipe)
++            or getattr(pipe, _PINNED_LORA_SIDE_ATTR, None)
++        ):
++            return False
++        names = {path: name for (name, path, _w) in desired}
++        files = [path for path, left in wanted.items() if left]
++        slots = [name for (name, _p, weight) in updated if not weight]
++        if len(files) > len(slots) or any(len(left) > 1 for left in wanted.values()):
++            return False
++        _refuse_weight_change_on_streamed_graph(state, {n: w for (n, _p, w) in desired})
++
++        def check() -> None:
++            if cancel.is_set():
++                raise RuntimeError(DIFFUSION_CANCELLED_MSG)
++
++        started = time.perf_counter()
++        try:
++            planned = lora_slot.plan(pipe, files, slots, getattr(state.family, "name", None), check)
++        except Exception as exc:  # noqa: BLE001 - nothing was written, a reload takes the new set
++            if cancel.is_set() or isinstance(exc, LoraSelectionError):
++                raise
++            logger.info("diffusion.lora_slot: the new LoRA needs a reload: %s", exc)
++            return False
++        check()
++        taken = {slot: path for (slot, _rows), path in zip(planned, files)}
++        off = tuple((n, "" if n in taken else p, 0.0) for (n, p, _w) in updated)
++        now = tuple(
++            (n, taken[n], wanted[taken[n]][0]) if n in taken else (n, p, w) for (n, p, w) in updated
++        )
++        try:
++            # all off until every tensor is written: an error in the middle must not leave half a LoRA on
++            pipe._unsloth_loras = off
++            _set_pinned_lora_scales(pipe, {})
++            bases = lora_slot.write(pipe, planned)
++            pinned = getattr(pipe, _PINNED_LORA_SCALES_ATTR)
++            setattr(
++                pipe,
++                _PINNED_LORA_SCALES_ATTR,
++                tuple((m, a, bases.get((id(m), a), base)) for (m, a, base) in pinned),
++            )
++            weights = {n: w for (n, _p, w) in now}
++            if not _set_pinned_lora_scales(pipe, weights):
++                raise RuntimeError("the LoRA strengths are no longer on the card")
++        except Exception as exc:  # noqa: BLE001 - the LoRAs are off, only a reload brings them back
++            logger.warning("diffusion.lora_slot: stopped in the middle: %s", exc)
++            if _set_pinned_lora_scales(pipe, {}):
++                return False
++            raise
++        else:
++            pipe._unsloth_loras = now
++            setattr(
++                pipe,
++                lora_slot._SHOWN_ATTR,
++                {
++                    **getattr(pipe, lora_slot._SHOWN_ATTR, {}),
++                    **{slot: names[path] for slot, path in taken.items()},
++                },
++            )
++            _record_baked_lora_specs(pipe, specs)
++            resign_priced_loras(pipe)
++            logger.info(
++                "diffusion.lora_slot: %d LoRA(s) replaced in %.2f s, without a reload",
++                len(taken),
++                time.perf_counter() - started,
++            )
++            return True
++        finally:
++            if _bypass_zero_baked_loras(pipe, {n: w for (n, _p, w) in pipe._unsloth_loras}):
++                cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
++            invalidate_cfg_replica(pipe, "the LoRA adapters changed", logger)
++
+     def _adjust_baked_loras(
+         self,
+         state: Any,
+@@ -20485,6 +20571,8 @@ class DiffusionBackend:
+             (name, path, wanted[path].pop(0) if wanted.get(path) else 0.0)
+             for (name, path, _w) in current
+         )
++        if self._swap_loras(state, pipe, specs, desired, updated, wanted, cancel):
++            return
+         if any(wanted.values()):
+             if self._replace_merged_loras(state, pipe, specs, desired, cancel):
+                 return
+diff --git a/studio/backend/core/inference/diffusion_int8_lora_columns.py b/studio/backend/core/inference/diffusion_int8_lora_columns.py
+index 693f9659409..b9f8128beb2 100644
+--- a/studio/backend/core/inference/diffusion_int8_lora_columns.py
++++ b/studio/backend/core/inference/diffusion_int8_lora_columns.py
+@@ -24,6 +24,8 @@ MAX_COPIES = 4
+ CAPS = ((8, 9),)
+ _CODES_RMS = 40.0
+ CALLS = [0]
++# a column's ``index``: its strength in the low bits, the copies its rank is split into above them
++_COUNT = 16
+ _OFF_CARDS: set = set()
+ # widened K -> the layer's own K, whose raced tile the GEMM keeps
+ WIDE_K: dict = {}
+@@ -87,7 +89,6 @@ def _kernel() -> Optional[types.SimpleNamespace]:
+         P,
+         K,
+         KW,
+-        COPIES,
+         SA,
+         BLOCK_M: tl.constexpr,
+         BLOCK_P: tl.constexpr,
+@@ -113,25 +114,23 @@ def _kernel() -> Optional[types.SimpleNamespace]:
+             a_ptrs += BLOCK_K
+             q_ptrs += BLOCK_K
+             o_ptrs += BLOCK_K
+-        scale = tl.load(beta_ptr + cols) * tl.load(s_ptr + tl.load(index_ptr + cols))
++        index = tl.load(index_ptr + cols)
++        scale = tl.load(beta_ptr + cols) * tl.load(s_ptr + (index & 0xFFFF))
+         p = libdevice.rint(acc.to(tl.float32) * scale[None, :])
+-        if COPIES > 1:
+-            p = libdevice.floor((p + tl.load(part_ptr + cols)[None, :]) / COPIES)
++        split = (index >> 16).to(tl.float32)
++        p = libdevice.floor((p + tl.load(part_ptr + cols)[None, :]) / split[None, :])
+         p = tl.minimum(tl.maximum(p, -127.0), 127.0).to(tl.int8)
+         tl.store(o_ptr + rows[:, None] * KW + K + cols[None, :], p, mask = live[:, None])
+ 
+     return types.SimpleNamespace(triton = triton, lora_codes = lora_codes)
+ 
+ 
+-def reference(
+-    codes: Any, aq: Any, beta: Any, part: Any, index: Any, scales: Any, copies: int
+-) -> Any:
++def reference(codes: Any, aq: Any, beta: Any, part: Any, index: Any, scales: Any) -> Any:
+     import torch
+ 
+     acc = (codes.double() @ aq.double().t()).float()
+-    p = (acc * (beta * scales[index])[None]).round()
+-    if copies > 1:
+-        p = ((p + part[None]) / copies).floor()
++    p = (acc * (beta * scales[index & 0xFFFF])[None]).round()
++    p = ((p + part[None]) / (index >> _COUNT)[None]).floor()
+     return torch.cat([codes, p.clamp(-127, 127).to(torch.int8)], 1)
+ 
+ 
+@@ -145,7 +144,6 @@ def _launch(
+     part: Any,
+     index: Any,
+     scales: Any,
+-    copies: int,
+     tile: tuple = _TILE,
+     out: Any = None,
+ ) -> Any:
+@@ -172,7 +170,6 @@ def _launch(
+             pp,
+             kk,
+             kk + pp,
+-            copies,
+             codes.stride(0),
+             BLOCK_M = bm,
+             BLOCK_P = bp,
+@@ -205,7 +202,7 @@ def _run(
+     card = codes.device.index if codes.is_cuda else None
+     if card is not None and card not in _OFF_CARDS and codes.shape[0]:
+         try:
+-            return _launch(codes, aq, beta, part, index, scales, copies, out = out)
++            return _launch(codes, aq, beta, part, index, scales, out = out)
+         except Exception as exc:  # noqa: BLE001
+             from .diffusion_convrot_quant import _is_oom
+ 
+@@ -217,7 +214,7 @@ def _run(
+                 card,
+                 exc,
+             )
+-    return reference(codes, aq, beta, part, index, scales, copies)
++    return reference(codes, aq, beta, part, index, scales)
+ 
+ 
+ @lru_cache(maxsize = 1)
+@@ -416,15 +413,15 @@ def make_group(
+     parts = [(*p[:3], *quantize(*p[3], copies, keep = held is not None)) for p in parts]
+     aq = torch.zeros((width, k), dtype = torch.int8, device = dev)
+     beta, part = (torch.zeros(width, device = dev) for _ in range(2))
+-    index = torch.zeros(width, dtype = torch.int32, device = dev)
++    index = torch.full((width,), 1 << _COUNT, dtype = torch.int32, device = dev)
+     scales = torch.stack([p[1].scaling[p[2]] for p in parts]).clone()
+     spans, at, fits = [], 0, []
+     for i, p in enumerate(parts):
+         r = p[3].shape[0]
+-        fits.append([p[0], p[1], p[2], at, _room(p[1], p[2], float(scales[i]))])
++        fits.append([p[0], p[1], p[2], at, _room(p[1], p[2], float(scales[i])), r])
+         for c in range(copies):
+             aq[at : at + r], beta[at : at + r] = p[3], p[4]
+-            part[at : at + r], index[at : at + r] = float(c), i
++            part[at : at + r], index[at : at + r] = float(c), i | copies << _COUNT
+             spans.append((p[0], at, p[5]))
+             at += r
+     # Q / K / V side by side where ``_runs`` allows, so one GEMM reads them as one weight, also where the load-time merge left them apart.
+@@ -456,7 +453,8 @@ def make_group(
+         merged_scales = merged and merged[1],
+         args = (aq, beta, part, index),
+         scales = scales,
+-        copies = copies,
++        copies = copies,  # traced: 0 turns the columns off, else as at the load
++        split = copies,
+         k = k,
+         width = width,
+         fits = fits,
+@@ -466,36 +464,105 @@ def make_group(
+     return group
+ 
+ 
+-def refit(transformer: Any) -> int:
+-    """Call after an in-place strength write; keeps shapes and tensors."""
+-    import torch
+-
++def _factors(
++    layer: Any,
++    name: str,
++    rank: int,
++    a: Any = None,
++    b: Any = None,
++) -> tuple:
++    """(A in the codes' basis, B, the weight's scales) of the ``rank`` rows a LoRA file has; the rest is filled up."""
+     from . import diffusion_int8_gemm as gemm
+ 
++    rec = gemm._swapped_rec(gemm.lora_base(layer))
++    ws = gemm._payload("v2", rec[3])[1]
++    a = layer.lora_A[name].weight if a is None else a
++    b = layer.lora_B[name].weight if b is None else b
++    a, b = a[:rank].detach().to(ws.device), b[:, :rank].detach().to(ws.device)
++    return _rotated(a, rec[1]), b, ws
++
++
++def _split_of(group: Any, new: dict) -> Optional[int]:
++    """The copies a load with these LoRAs would choose (``new``: (id(layer), adapter) -> (A, B, scale at strength 1, rank)), or None: too wide."""
++    ranks, copies = 0, 1
++    for _li, layer, name, _at, room, rank in group.fits:
++        a = b = None
++        if (id(layer), name) in new:
++            a, b, room, rank = new[id(layer), name]
++        if not rank:
++            continue
++        got = quantize(*_factors(layer, name, rank, a, b), abs(room))
++        if got is None:
++            return None
++        ranks, copies = ranks + rank, max(copies, got[3])
++    width = -(-ranks * copies // STEP) * STEP
++    return None if width > group.width else min(MAX_COPIES, width // max(ranks, 1))
++
++
++def can_take(transformer: Any, new: dict) -> bool:
++    """Whether the columns of ``transformer`` hold other factors, split as a load with them would (``new``: see ``_split_of``)."""
++    return all(
++        _split_of(g, new) is not None
++        for g in _groups(transformer)
++        if any((id(f[1]), f[2]) in new for f in g.fits)
++    )
++
++
++def _groups(transformer: Any) -> list:
++    return list({id(g): g for m in transformer.modules() if (g := m.__dict__.get(REC))}.values())
++
++
++def _write(group: Any, split: int) -> None:
++    """Every column of ``group`` from its factors, at the places and in the ``split`` copies that a load gives them."""
++    aq, beta, part, index = group.args
++    for t in (aq, beta, part, *(w[:, group.k :] for w in group.wide)):
++        t.zero_()
++    index.fill_(1 << _COUNT)
++    at = 0
++    for i, fit in enumerate(group.fits):
++        li, layer, name, _at, room, rank = fit
++        fit[3] = at
++        if not rank:
++            continue
++        codes, new, q, _c = quantize(*_factors(layer, name, rank), room, split, keep = True)
++        for c in range(split):
++            aq[at : at + rank], beta[at : at + rank] = codes, new
++            part[at : at + rank], index[at : at + rank] = float(c), i | split << _COUNT
++            group.wide[li][:, group.k + at : group.k + at + rank] = q
++            at += rank
++    group.split = split
++
++
++def refit(transformer: Any, swapped: Optional[dict] = None) -> int:
++    """Call after an in-place strength write; keeps shapes and tensors. ``swapped``: (id(layer), adapter) with new factors -> their rank."""
++    import torch
++
+     if transformer is None or not hasattr(transformer, "modules"):
+         return 0
+-    groups = list({id(g): g for m in transformer.modules() if (g := m.__dict__.get(REC))}.values())
+-    if not groups:
+-        return 0
++    swapped, done = swapped or {}, 0
+     with torch.inference_mode(False), torch.no_grad():
+-        done = 0
+-        for g in groups:
+-            _aq, beta, _part, _index = g.args
++        for g in _groups(transformer):
++            mine, stale = [], []
+             for fit, scale in zip(g.fits, g.scales.tolist()):
+-                li, layer, name, at, made = fit
+-                room = _room(layer, name, scale)
+-                if room == made:
++                room = _room(fit[1], fit[2], scale)
++                if (id(fit[1]), fit[2]) in swapped:
++                    fit[4], fit[5] = room, swapped[id(fit[1]), fit[2]]
++                    mine.append(fit)
++                elif room != fit[4]:
++                    fit[4] = room
++                    stale.append(fit)
++            done += len(mine) + len(stale)
++            if mine:
++                ranks = sum(f[5] for f in g.fits)
++                _write(g, _split_of(g, {}) or min(MAX_COPIES, g.width // max(ranks, 1)))
++                continue
++            for li, layer, name, at, room, rank in stale:
++                if not rank:
+                     continue
+-                rec = gemm._swapped_rec(gemm.lora_base(layer))
+-                a = _rotated(layer.lora_A[name].weight.detach(), rec[1])
+-                b, ws = layer.lora_B[name].weight.detach(), gemm._payload("v2", rec[3])[1]
+-                _a, new, q, _c = quantize(a, b, ws, room, g.copies, keep = True)
+-                for c in range(g.copies):
+-                    i = at + c * a.shape[0]
+-                    beta[i : i + a.shape[0]] = new
+-                    g.wide[li][:, g.k + i : g.k + i + a.shape[0]] = q
+-                fit[4] = room
+-                done += 1
++                _a, new, q, _c = quantize(*_factors(layer, name, rank), room, g.split, keep = True)
++                for i in range(at, at + g.split * rank, rank):
++                    g.args[1][i : i + rank] = new
++                    g.wide[li][:, g.k + i : g.k + i + rank] = q
+     return done
+ 
+ 
+@@ -701,6 +768,10 @@ def install(
+                 break
+             if g is None:  # one layer that cannot: all that share its input stay as they were
+                 continue
++            if held is not None:
++                for fit, its in zip(g.fits, source.fits):
++                    fit[5] = its[5]
++                _write(g, source.split)
+             if g.k + g.width not in real:
+                 _hold_width(g)
+             count += sum("scaling" in m.__dict__ for m in g.layers)
+diff --git a/studio/backend/core/inference/diffusion_lora_memory.py b/studio/backend/core/inference/diffusion_lora_memory.py
+index 12321eae4e5..7d4455bb594 100644
+--- a/studio/backend/core/inference/diffusion_lora_memory.py
++++ b/studio/backend/core/inference/diffusion_lora_memory.py
+@@ -8,7 +8,7 @@ from __future__ import annotations
+ import inspect
+ import math
+ import os
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any, Optional
+ 
+ LORA_MEASURED_ENV = "UNSLOTH_DIFFUSION_LORA_MEASURED"
+@@ -274,3 +274,10 @@ def request_extra_mib(
+         extra_pixels,
+     )
+     return max(0, int(need) - int(pricing.mib))
++
++
++def resign_priced_loras(pipe: Any) -> None:
++    """Other LoRAs in the same tensors need the same room."""
++    pricing = getattr(pipe, PRICED_ATTR, None)
++    if isinstance(pricing, LoraPricing):
++        setattr(pipe, PRICED_ATTR, replace(pricing, signature = lora_signature(pipe)))
+diff --git a/studio/backend/core/inference/diffusion_lora_slot.py b/studio/backend/core/inference/diffusion_lora_slot.py
+new file mode 100644
+index 00000000000..b0f8384789f
+--- /dev/null
++++ b/studio/backend/core/inference/diffusion_lora_slot.py
+@@ -0,0 +1,194 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Another LoRA on a loaded quantized image model that runs its LoRAs beside the weights: its factors are written into the
++tensors of one that leaves. Shapes, names and addresses stay, so compiled code and recorded graphs stay valid."""
++
++from __future__ import annotations
++
++import contextlib
++import copy
++import math
++import os
++from typing import Any, Optional
++
++SLOT_ENV = "UNSLOTH_DIFFUSION_LORA_SLOT"
++# {adapter name in the model: name of the LoRA it holds}
++_SHOWN_ATTR = "_unsloth_lora_slot_names"
++# norms and biases that a LoRA changed besides its layers: they do not leave with its factors
++_CHANGES_ATTR = "_unsloth_lora_changes"
++
++
++class NoFit(ValueError):
++    """The new LoRA needs a reload; nothing was written."""
++
++
++def enabled() -> bool:
++    return (os.environ.get(SLOT_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
++
++
++def shown(pipe: Any, name: str) -> str:
++    return (getattr(pipe, "__dict__", {}).get(_SHOWN_ATTR) or {}).get(name, name)
++
++
++def _layers(root: Any) -> dict:
++    """``{name as at the load: LoRA layer}``"""
++    return {
++        n.replace("_orig_mod.", "").removesuffix(".inner"): m
++        for n, m in root.named_modules()
++        # own attributes only: PadToMinM hands out those of its inner layer
++        if "lora_A" in m._modules and isinstance(m.__dict__.get("scaling"), dict)
++    }
++
++
++def _plain(layer: Any, name: str) -> bool:
++    return (
++        name in layer.lora_B
++        and not (getattr(layer, "use_dora", None) or {}).get(name)
++        and not (getattr(layer, "lora_bias", None) or {}).get(name)
++        and layer.lora_B[name].bias is None
++    )
++
++
++def _empty_copy(root: Any) -> Any:
++    """The denoiser as its class builds it. Its weights are one zero seen in every place: PEFT loads no factor onto meta ones."""
++    import torch
++
++    root = getattr(root, "_orig_mod", root)
++    with torch.device("meta"):
++        out = type(root).from_config(root.config)
++    for m in out.modules():
++        for name, value in list(m._parameters.items()):
++            if value is not None:
++                zero = torch.zeros((), dtype = value.dtype).expand(value.shape)
++                m._parameters[name] = torch.nn.Parameter(zero, requires_grad = False)
++    return out
++
++
++def _read(pipe: Any, path: str, family: Optional[str]) -> dict:
++    """``{denoiser attribute: {layer: (A, B, scale at strength 1)}}``, made by the loader that a load uses, on empty copies of
++    the denoisers: the running model is not touched."""
++    import torch
++
++    from . import diffusion_lora_files as lora_files
++    from .diffusion_lora import _TEXT_ENCODER_KEY_RE
++    from .diffusion_transformer_quant import denoiser_modules
++
++    if any(_TEXT_ENCODER_KEY_RE.match(k) for k in lora_files._source_keys(path)):
++        raise NoFit("it also changes the text encoder")
++    bare = copy.copy(pipe)
++    for name, value in list(vars(pipe).items()):
++        if isinstance(value, torch.nn.Module):
++            object.__setattr__(bare, name, None)
++    roots = {}
++    for attr, root in denoiser_modules(pipe):
++        roots[attr] = _empty_copy(root)
++        object.__setattr__(bare, attr, roots[attr])
++    before = set(vars(bare))
++    lora_files.load_adapter(bare, path, "new", family)
++    lora_files.set_adapter_weights(bare, ["new"], [1.0])
++    if set(vars(bare)) - before:
++        raise NoFit("it holds more than LoRA factors")
++    out = {}
++    for attr, root in roots.items():
++        out[attr] = {}
++        for name, layer in _layers(root).items():
++            if "new" not in layer.lora_A or not _plain(layer, "new"):
++                raise NoFit(f"{name} is no plain LoRA layer")
++            a, b = layer.lora_A["new"].weight.detach(), layer.lora_B["new"].weight.detach()
++            out[attr][name] = (a, b, float(layer.scaling["new"]))
++    if not any(out.values()):
++        raise NoFit("no layer of this model")
++    return out
++
++
++def _padded(value: Any, like: Any, dim: int) -> Any:
++    """``value`` in the shape and dtype of ``like``, with zeros past its rank."""
++    import torch
++
++    out = torch.zeros(like.shape, dtype = like.dtype)
++    out.narrow(dim, 0, value.shape[dim]).copy_(value)
++    return out
++
++
++def _fitted(live: dict, new: dict, slot: str) -> list:
++    """``[(layer, A, B, scale at strength 1, rank)]`` for every layer of ``slot``; one that the new LoRA leaves alone gets zeros."""
++    mine = {name: layer for name, layer in live.items() if slot in layer.lora_A}
++    if set(new) - set(mine):
++        raise NoFit("it changes layers that the loaded one does not")
++    out = []
++    for name, layer in mine.items():
++        if not _plain(layer, slot):
++            raise NoFit(f"{name} is no plain LoRA layer")
++        old_a, old_b = layer.lora_A[slot].weight, layer.lora_B[slot].weight
++        if old_a.is_meta or old_b.is_meta:
++            raise NoFit(f"{name} is not in memory")
++        a, b, base = new.get(name) or (old_a[:0], old_b[:, :0], 1.0)
++        if a.shape[0] > old_a.shape[0]:
++            raise NoFit(f"its rank is {a.shape[0]}, the loaded one has {old_a.shape[0]}")
++        if a.shape[1:] != old_a.shape[1:] or (b.shape[0], *b.shape[2:]) != (
++            old_b.shape[0],
++            *old_b.shape[2:],
++        ):
++            raise NoFit(f"{name} has another shape")
++        out.append((layer, _padded(a, old_a, 0), _padded(b, old_b, 1), base, a.shape[0]))
++    return out
++
++
++def plan(pipe: Any, files: list, slots: list, family: Optional[str], check: Any) -> list:
++    """Reads ``files`` and finds each a slot. ``[(slot, {denoiser attribute: fitted layers})]``, or ``NoFit``."""
++    from . import diffusion_int8_lora_columns as columns
++    from .diffusion_transformer_quant import denoiser_modules
++
++    if vars(pipe).get(_CHANGES_ATTR):
++        raise NoFit("a loaded one also changes norms or biases")
++    live = {attr: _layers(root) for attr, root in denoiser_modules(pipe)}
++    free, out = list(slots), []
++    for path in files:
++        check()
++        new, why = _read(pipe, path, family), NoFit("no LoRA of the loaded set leaves")
++        for slot in free:
++            try:
++                fitted = {attr: _fitted(live[attr], new[attr], slot) for attr in live}
++            except NoFit as exc:
++                why = exc
++                continue
++            out.append((slot, fitted))
++            free.remove(slot)
++            break
++        else:
++            raise why
++    for attr, root in denoiser_modules(pipe):
++        new = {(id(row[0]), slot): row[1:] for slot, fitted in out for row in fitted[attr]}
++        if not columns.can_take(root, new):
++            raise NoFit("the loaded one has too few INT8 columns")
++    return out
++
++
++def write(pipe: Any, planned: list) -> dict:
++    """Writes every copy of the factors, on the card and in RAM. Returns ``{(id(layer), slot): scale at strength 1}``."""
++    import torch
++
++    from . import diffusion_int8_lora_columns as columns
++    from .diffusion_transformer_quant import denoiser_modules
++    from .video_lora_diffs import every_copy
++
++    bases: dict = {}
++    sync = torch.cuda.synchronize if torch.cuda.is_available() else contextlib.nullcontext
++    # inference mode: a host copy rebuilt during a render is an inference tensor, read-only outside it
++    with torch.inference_mode():
++        sync()
++        for attr, root in denoiser_modules(pipe):
++            put, swapped = every_copy(root), {}
++            for slot, fitted in planned:
++                for layer, a, b, base, rows in fitted[attr]:
++                    put(layer.lora_A[slot].weight, a)
++                    put(layer.lora_B[slot].weight, b)
++                    rslora = (getattr(layer, "use_rslora", None) or {}).get(slot)
++                    rank = layer.r[slot]
++                    layer.lora_alpha[slot] = base * (math.sqrt(rank) if rslora else rank)
++                    bases[id(layer), slot] = base
++                    swapped[id(layer), slot] = rows
++            columns.refit(root, swapped)
++        sync()
++    return bases
+diff --git a/studio/backend/tests/test_diffusion_int8_lora_columns.py b/studio/backend/tests/test_diffusion_int8_lora_columns.py
+index 87b0b63fe0d..1e0c6146faa 100644
+--- a/studio/backend/tests/test_diffusion_int8_lora_columns.py
++++ b/studio/backend/tests/test_diffusion_int8_lora_columns.py
+@@ -65,22 +65,25 @@ def _attn(
+     rank = 16,
+     n = 256,
+     size = 0.002,
++    own = None,
+ ):
++    """``own``: name -> (rank, targets) of a LoRA that differs from the others."""
+     from peft import LoraConfig, inject_adapter_in_model
+ 
+     torch.manual_seed(0)
+     m = torch.nn.Module()
+     for name in ("to_q", "to_k", "to_v", "to_out"):
+         setattr(m, name, torch.nn.Linear(K, n, bias = False))
+-    for name in names:
+-        inject_adapter_in_model(
+-            LoraConfig(r = rank, lora_alpha = rank, target_modules = list(targets)), m, name
+-        )
++    own = {name: (rank, targets) for name in names} | (own or {})
++    for name, (r, where) in own.items():
++        inject_adapter_in_model(LoraConfig(r = r, lora_alpha = r, target_modules = list(where)), m, name)
++    targets = {t for _r, where in own.values() for t in where}
+     layers = {t: getattr(m, t) for t in ("to_q", "to_k", "to_v", "to_out")}
+     for t, layer in layers.items():
+         if t in targets:
+-            layer.set_adapter(list(names))
+-            for name in names:
++            mine = [n for n in own if t in own[n][1]]
++            layer.set_adapter(mine)
++            for name in mine:
+                 layer.lora_A[name].to(BF)
+                 layer.lora_B[name].to(BF)
+                 torch.nn.init.normal_(layer.lora_B[name].weight, std = size)
+@@ -277,6 +280,117 @@ def test_a_strength_raised_in_place_is_not_cut_off(monkeypatch, cos, raised):
+     assert held == [t.data_ptr() for t in (*group.args, group.scales, *group.wide)]
+ 
+ 
++def _trade(
++    m,
++    other,
++    rank,
++    targets = QKV,
++    name = "style",
++):
++    """What ``diffusion_lora_slot`` hands over: the factors of ``other``, filled up to the rank that ``m`` has."""
++    new = {}
++    for t in QKV:
++        layer, its = getattr(m, t), getattr(other, t)
++        if name not in layer.lora_A:
++            continue
++        a = torch.zeros_like(layer.lora_A[name].weight)
++        b = torch.zeros_like(layer.lora_B[name].weight)
++        mine = rank if t in targets else 0
++        if mine:
++            a[:mine], b[:, :mine] = its.lora_A[name].weight, its.lora_B[name].weight
++        new[id(layer), name] = (a, b, 1.0, mine)
++    return new
++
++
++def _put_factors(m, new):
++    for (key, name), (a, b, _base, _rank) in new.items():
++        layer = next(getattr(m, t) for t in QKV if id(getattr(m, t)) == key)
++        layer.lora_A[name].weight.copy_(a)
++        layer.lora_B[name].weight.copy_(b)
++
++
++def _put(m, new):
++    _put_factors(m, new)
++    return cols.refit(m, {key: row[3] for key, row in new.items()})
++
++
++@pytest.mark.parametrize(
++    "names, had, size, targets, rank, split",
++    [
++        (("style",), 16, 0.002, QKV, 16, (1, 1)),
++        (("style",), 16, 0.002, QKV, 6, (1, 3)),
++        (("style",), 16, 0.002, ("to_q",), 16, (1, 4)),
++        (("style",), 8, 0.02, QKV, 8, (2, 2)),
++        (("style",), 8, 0.02, ("to_k",), 3, (2, 4)),
++        (("style", "other"), 16, 0.002, QKV, 6, (1, 1)),
++        (("style", "other"), 16, 0.002, ("to_k",), 6, (1, 1)),
++    ],
++)
++def test_another_lora_in_the_same_tensors_gets_the_columns_of_a_fresh_load(
++    names, had, size, targets, rank, split
++):
++    """Bit for bit, also where the leaving LoRA had more columns, more layers or a higher rank."""
++    m, x = _attn(names = names, size = size, rank = had), _x()
++    linears = tuple(getattr(m, t) for t in QKV)
++    with torch.no_grad():
++        cols.install(m)
++        group = cols.group_of(linears)
++        held = [t.data_ptr() for t in (*group.args, group.scales, *group.wide)]
++        first = [y.clone() for y in gemm.shared_rotq_linears(x, linears)]
++        fresh = _attn(names = names, rank = had, own = {"style": (rank, targets)})
++        torch.manual_seed(7)
++        for t in targets:
++            torch.nn.init.normal_(getattr(fresh, t).lora_B["style"].weight, std = 0.002)
++        for t in QKV:  # the one that stays
++            for name in names[1:]:
++                for side in ("lora_A", "lora_B"):
++                    its = getattr(getattr(m, t), side)[name].weight
++                    getattr(getattr(fresh, t), side)[name].weight.copy_(its)
++        new = _trade(m, fresh, rank, targets)
++        assert cols.can_take(m, new)
++        assert _put(m, new) == 3
++        got = gemm.shared_rotq_linears(x, linears)
++        cols.install(fresh)
++        want = tuple(getattr(fresh, t) for t in QKV)
++        its = cols.group_of(want)
++        assert its is not None and its.width <= group.width and group.split == its.copies
++        assert all(map(torch.equal, got, gemm.shared_rotq_linears(x, want)))
++        assert not torch.equal(torch.cat(got), torch.cat(first))
++        assert (group.copies, group.split) == split
++        if len(names) == 1:  # a copy on another card gets the same columns
++            copy = _attn(names = names, rank = had)
++            _put_factors(
++                copy,
++                {
++                    (id(getattr(copy, t)), n): row
++                    for t in QKV
++                    for (k, n), row in new.items()
++                    if k == id(getattr(m, t))
++                },
++            )
++            assert cols.rebuild_replica(m, copy) == 3
++            assert all(
++                map(
++                    torch.equal,
++                    cols.group_of(tuple(getattr(copy, t) for t in QKV)).args,
++                    group.args,
++                )
++            )
++        # the strength as before: nothing to make again
++        assert cols.refit(m) == 0
++    assert held == [t.data_ptr() for t in (*group.args, group.scales, *group.wide)]
++
++
++def test_a_lora_that_needs_more_columns_than_the_loaded_one_has_does_not_fit():
++    m, strong = _attn(), _attn(size = 0.03)
++    with torch.no_grad():
++        cols.install(m)
++        assert not cols.can_take(m, _trade(m, strong, 16))
++        for t in QKV:
++            getattr(strong, t).lora_B["style"].weight.mul_(1e4)
++        assert not cols.can_take(m, _trade(m, strong, 16))
++
++
+ def test_columns_that_cannot_be_made_again_give_way_to_the_separate_pass(monkeypatch):
+     m = _attn()
+     x, set_strength = _close_rows(m, 0.45), _pinned(m, monkeypatch)
+diff --git a/studio/backend/tests/test_diffusion_lora_slot.py b/studio/backend/tests/test_diffusion_lora_slot.py
+new file mode 100644
+index 00000000000..90eaa320b9f
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_lora_slot.py
+@@ -0,0 +1,424 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Another LoRA on a loaded INT8 image model whose LoRAs run beside the weights: written into the tensors of the old one."""
++
++from __future__ import annotations
++
++import sys
++import threading
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("torchao")
++pytest.importorskip("peft")
++pytest.importorskip("diffusers")
++
++from safetensors.torch import save_file  # noqa: E402
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++import core.inference.diffusion as diff  # noqa: E402
++import core.inference.diffusion_lora as dl  # noqa: E402
++import core.inference.prequant_legacy_int8 as i8  # noqa: E402
++from core.inference import diffusion_lora_files as lf  # noqa: E402
++from core.inference import diffusion_lora_slot as slot  # noqa: E402
++from core.inference.diffusion_convrot import _install_rotation, quantize_convrot_int8_weight  # noqa: E402
++
++GROUP = 16
++DOUBLE, SINGLE = "transformer_blocks.0.attn.", "single_transformer_blocks.0."
++LAYERS = [
++    DOUBLE + "to_q",
++    DOUBLE + "to_k",
++    DOUBLE + "to_v",
++    SINGLE + "attn.to_q",
++    SINGLE + "proj_out",
++]
++# name: (layers, rank, extra keys)
++FILES = {
++    "one": (LAYERS, 4, ()),
++    "two": (LAYERS, 4, ()),
++    "three": (LAYERS, 4, ()),
++    "small": (LAYERS[1:4], 2, ()),
++    "high": (LAYERS, 5, ()),
++    "wide": ([*LAYERS, SINGLE + "attn.to_v"], 4, ()),
++    "text": (LAYERS, 4, ("text_encoder.text_model.encoder.layers.0.self_attn.q_proj",)),
++}
++
++
++def _flux():
++    from diffusers import FluxPipeline, FluxTransformer2DModel
++
++    torch.manual_seed(0)
++    net = FluxTransformer2DModel(
++        in_channels = 4,
++        num_layers = 1,
++        num_single_layers = 1,
++        attention_head_dim = 16,
++        num_attention_heads = 2,
++        joint_attention_dim = 32,
++        pooled_projection_dim = 32,
++        axes_dims_rope = (4, 4, 8),
++    ).requires_grad_(False)
++    for name, m in net.named_modules():
++        if isinstance(m, torch.nn.Linear) and "attn" in name:
++            codes, scale = quantize_convrot_int8_weight(m.weight.detach().float(), GROUP)
++            weight = i8._to_int8_tensor(codes, scale, torch.bfloat16, i8._int8_tensor_api())
++            m.weight = torch.nn.Parameter(weight, requires_grad = False)
++            _install_rotation(m, GROUP)
++    return FluxPipeline(None, None, None, None, None, None, net)
++
++
++@pytest.fixture(autouse = True)
++def files(tmp_path, monkeypatch):
++    from core.inference.diffusion_torchao_patches import install_peft_torchao_dispatch_guard
++
++    install_peft_torchao_dispatch_guard()
++    net = _flux().transformer
++    for seed, (name, (layers, rank, extra)) in enumerate(FILES.items()):
++        torch.manual_seed(100 + seed)
++        tensors = {}
++        for layer in layers:
++            m = net.get_submodule(layer)
++            tensors[f"transformer.{layer}.lora_A.weight"] = torch.randn(rank, m.in_features) * 0.1
++            tensors[f"transformer.{layer}.lora_B.weight"] = torch.randn(m.out_features, rank) * 0.1
++            tensors[f"transformer.{layer}.alpha"] = torch.tensor(float(seed + 1))
++        for layer in extra:
++            tensors[f"{layer}.lora_A.weight"] = torch.randn(rank, 32)
++            tensors[f"{layer}.lora_B.weight"] = torch.randn(32, rank)
++        save_file(tensors, str(tmp_path / f"{name}.safetensors"))
++    monkeypatch.setattr(
++        dl,
++        "resolve_specs",
++        lambda specs, **_: [
++            dl.ResolvedLora(i, i, str(tmp_path / f"{i}.safetensors"), "safetensors", w)
++            for i, w in specs
++        ],
++    )
++    return tmp_path
++
++
++def _load(loras, stream = False):
++    """What ``load_pipeline`` does with the LoRAs of an INT8 build that keeps them beside the weights."""
++    pipe = _flux()
++    baked = diff.DiffusionBackend._resolve_lora_set(loras, family = "flux.1", hf_token = None)
++    for name, path, _w in baked:
++        lf.load_adapter(pipe, path, name, "flux.1")
++    lf.set_adapter_weights(pipe, [b[0] for b in baked], [b[2] for b in baked])
++    pipe._unsloth_loras = baked
++    pipe._unsloth_loras_baked = True
++    diff._record_baked_lora_specs(pipe, loras)
++    if stream:
++        pipe.transformer.enable_group_offload(
++            onload_device = torch.device("cpu"),
++            offload_device = torch.device("cpu"),
++            offload_type = "block_level",
++            num_blocks_per_group = 1,
++        )
++    assert diff._pin_baked_lora_scales(pipe, "cpu") == sum(len(FILES[n][0]) for n, _w in loras)
++    return types.SimpleNamespace(
++        pipe = pipe,
++        transformer_quant = "int8",
++        family = types.SimpleNamespace(name = "flux.1"),
++        hf_token = None,
++        cuda_graphs = (),
++        offload_policy = "group" if stream else diff.OFFLOAD_NONE,
++    )
++
++
++def _apply(
++    state,
++    loras,
++    cancel = None,
++):
++    backend = diff.DiffusionBackend.__new__(diff.DiffusionBackend)
++    backend._apply_loras(state, loras, cancel or threading.Event())
++
++
++def _picture(state):
++    g = torch.Generator().manual_seed(3)
++    with torch.no_grad():
++        return state.pipe.transformer(
++            hidden_states = torch.randn(1, 4, 4, generator = g),
++            encoder_hidden_states = torch.randn(1, 3, 32, generator = g),
++            pooled_projections = torch.randn(1, 32, generator = g),
++            timestep = torch.tensor([0.5]),
++            img_ids = torch.zeros(4, 3),
++            txt_ids = torch.zeros(3, 3),
++            return_dict = False,
++        )[0]
++
++
++def _where(state):
++    return {
++        n: p.data_ptr()
++        for n, p in state.pipe.transformer.named_parameters()
++        if "lora_" in n and not state.offload_policy == "group"
++    }
++
++
++CHANGES = (
++    [("two", 0.8)],
++    [("small", 1.0)],
++    [("two", 0.3)],
++    [],
++    [("one", 1.0)],
++)
++
++
++def test_other_loras_take_the_tensors_of_the_old_one_without_a_compile():
++    from torch._dynamo.testing import CompileCounter
++
++    torch._dynamo.reset()
++    counter = CompileCounter()
++    state = _load([("one", 1.0)])
++    for blocks in ("transformer_blocks", "single_transformer_blocks"):
++        getattr(state.pipe.transformer, blocks)[0].compile(backend = counter)
++    first, where = _picture(state), _where(state)
++    assert counter.frame_count == 2
++    try:
++        for loras in CHANGES:
++            _apply(state, loras)
++            if loras:
++                assert torch.equal(_picture(state), _picture(_load(loras))), loras
++                assert diff._baked_lora_names(state.pipe) == [loras[0][0]]
++                assert diff._active_lora_pairs(state.pipe) == loras
++                assert diff._baked_lora_specs(state.pipe) == [
++                    {"id": loras[0][0], "weight": loras[0][1]}
++                ]
++                assert counter.frame_count == 2, loras
++            assert _where(state) == where
++        assert torch.equal(_picture(state), first)
++    finally:
++        torch._dynamo.reset()
++
++
++def test_one_of_two_is_traded():
++    state = _load([("one", 0.7), ("two", 1.0)])
++    _apply(state, [("one", 0.5), ("three", 0.75)])
++    assert torch.equal(_picture(state), _picture(_load([("one", 0.5), ("three", 0.75)])))
++    assert diff._baked_lora_names(state.pipe) == ["one", "three"]
++
++
++@pytest.mark.parametrize("beside", [[], [("two", 0.5)]])
++def test_a_smaller_lora_equals_its_file_filled_up_with_zeros(files, monkeypatch, beside):
++    """The slot adds zeros and nothing else: every factor and strength is that of a load of such a file."""
++    from safetensors.torch import load_file
++
++    full, small = (load_file(str(files / f"{n}.safetensors")) for n in ("one", "small"))
++    out = {k: v if k.endswith("alpha") else torch.zeros_like(v) for k, v in full.items()}
++    for k, v in small.items():
++        if k.endswith("alpha"):
++            out[k] = v * 4 / 2
++        else:
++            out[k][: v.shape[0], : v.shape[1]] = v
++    save_file(out, str(files / "filled.safetensors"))
++    state = _load([("one", 1.0), *beside])
++    _apply(state, [("small", 0.75), *beside])
++    monkeypatch.setitem(FILES, "filled", FILES["one"])
++    fresh = _load([("filled", 0.75), *beside])
++    got, want = (slot._layers(s.pipe.transformer) for s in (state, fresh))
++    assert got.keys() == want.keys()
++    for name, layer in want.items():
++        for mine, its in zip(got[name].lora_A, layer.lora_A):
++            for side in ("lora_A", "lora_B"):
++                a, b = getattr(got[name], side)[mine].weight, getattr(layer, side)[its].weight
++                assert torch.equal(a, b), name
++            if b.any():  # the strength of a layer of zeros has no effect
++                assert float(got[name].scaling[mine]) == float(layer.scaling[its]), name
++    assert torch.equal(_picture(state), _picture(fresh))
++
++
++def test_a_model_that_streams_its_blocks_reads_the_new_one_from_ram():
++    state = _load([("one", 1.0)], stream = True)
++    first = _picture(state)
++    for loras in ([("two", 0.8)], [("small", 1.0)], [("one", 1.0)]):
++        _apply(state, loras)
++        assert torch.equal(_picture(state), _picture(_load(loras))), loras
++    assert torch.equal(_picture(state), first)
++
++
++def _refused(state, loras):
++    before = _picture(state), state.pipe._unsloth_loras, _where(state)
++    with pytest.raises(dl.LoraReloadRequiredError):
++        _apply(state, loras)
++    assert torch.equal(_picture(state), before[0])
++    assert (state.pipe._unsloth_loras, _where(state)) == before[1:]
++
++
++@pytest.mark.parametrize("name", ["high", "wide", "text"])
++def test_a_lora_that_does_not_fit_asks_for_the_reload(name):
++    _refused(_load([("one", 1.0)]), [(name, 1.0)])
++
++
++def test_a_second_lora_or_the_switch_asks_for_the_reload(monkeypatch):
++    state = _load([("one", 1.0)])
++    _refused(state, [("one", 1.0), ("two", 1.0)])
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_LORA_SLOT", "0")
++    _refused(state, [("two", 1.0)])
++
++
++def test_an_error_in_the_middle_leaves_no_half_lora(monkeypatch):
++    from core.inference import video_lora_diffs
++
++    state = _load([("one", 1.0)])
++    real, calls = video_lora_diffs.every_copy, []
++
++    def every_copy(root):
++        write = real(root)
++
++        def put(param, value):
++            calls.append(1)
++            if len(calls) == 4:
++                raise RuntimeError("CUDA out of memory")
++            write(param, value)
++
++        return put
++
++    monkeypatch.setattr(video_lora_diffs, "every_copy", every_copy)
++    with pytest.raises(dl.LoraReloadRequiredError):
++        _apply(state, [("two", 1.0)])
++    plain = types.SimpleNamespace(pipe = _flux())
++    assert torch.equal(_picture(state), _picture(plain))
++    assert [w for (_n, _p, w) in state.pipe._unsloth_loras] == [0.0]
++    for loras in ([("one", 1.0)], [("two", 1.0)]):  # both are read again
++        _apply(state, loras)
++        assert torch.equal(_picture(state), _picture(_load(loras)))
++
++
++def test_a_cancel_keeps_the_old_lora():
++    state = _load([("one", 1.0)])
++    before = _picture(state)
++    cancel = threading.Event()
++    cancel.set()
++    with pytest.raises(RuntimeError, match = diff.DIFFUSION_CANCELLED_MSG):
++        _apply(state, [("two", 1.0)], cancel)
++    assert torch.equal(_picture(state), before)
++
++
++def test_the_measured_room_of_the_old_lora_stays_valid():
++    from core.inference import diffusion_lora_memory as room
++
++    state = _load([("one", 1.0)])
++    assert room.price_attached_loras(state.pipe, cfg = False) is not None
++    _apply(state, [("two", 1.0)])
++    assert room.priced(state.pipe) is not None
++
++
++def _family(name):
++    import test_diffusion_lora_loader_correctness as tiny
++
++    if name == "qwen-image-2.1":
++        return tiny.qwen21(), ("transformer_blocks.0.attn.to_q", "img_in")
++    if name == "krea-2":
++        net = tiny._model(
++            "Krea2Transformer2DModel",
++            in_channels = 4,
++            num_layers = 1,
++            attention_head_dim = 8,
++            num_attention_heads = 8,
++            num_key_value_heads = 2,
++            intermediate_size = 32,
++            timestep_embed_dim = 16,
++            text_hidden_dim = 24,
++            num_text_layers = 2,
++            text_num_attention_heads = 3,
++            text_num_key_value_heads = 3,
++            text_intermediate_size = 16,
++            num_layerwise_text_blocks = 1,
++            num_refiner_text_blocks = 1,
++            axes_dims_rope = (4, 2, 2),
++        )
++        return tiny._pipe("Krea2LoraLoaderMixin", net), ("blocks.0.attn.wq", "blocks.0.mlp.down")
++    net = tiny._model(
++        "Flux2Transformer2DModel",
++        in_channels = 4,
++        num_layers = 1,
++        num_single_layers = 1,
++        attention_head_dim = 16,
++        num_attention_heads = 2,
++        joint_attention_dim = 16,
++        timestep_guidance_channels = 16,
++        axes_dims_rope = (4, 4, 4, 4),
++    )
++    return tiny._pipe("Flux2LoraLoaderMixin", net), (
++        "double_blocks.0.img_attn.qkv",
++        "single_blocks.0.linear2",
++    )
++
++
++@pytest.mark.parametrize("family", ["qwen-image-2.1", "krea-2", "flux.2-klein"])
++def test_every_loader_reads_the_new_file_as_a_load_does(tmp_path, family):
++    """Each family turns the names of its files into layers in its own way."""
++    kohya = family == "qwen-image-2.1"
++    klein = family == "flux.2-klein"  # its files have no alpha
++    down, up = ("lora_A", "lora_B") if klein else ("lora_down", "lora_up")
++
++    def file(name, rank):
++        pipe, layers = _family(family)
++        path = tmp_path / f"{name}.safetensors"
++        tensors = {}
++        for i, layer in enumerate(layers):
++            name_here = {
++                "blocks.0.attn.wq": "transformer_blocks.0.attn.to_q",
++                "blocks.0.mlp.down": "transformer_blocks.0.ff.down",
++                "double_blocks.0.img_attn.qkv": "transformer_blocks.0.attn.to_q",
++                "single_blocks.0.linear2": "single_transformer_blocks.0.attn.to_out",
++            }.get(layer, layer)
++            m = pipe.transformer.get_submodule(name_here)
++            out = m.out_features * (3 if layer.endswith(".qkv") else 1)
++            torch.manual_seed(len(name) * 10 + i)
++            stem = "lora_unet_" + layer.replace(".", "_") if kohya else f"diffusion_model.{layer}"
++            tensors[f"{stem}.{down}.weight"] = torch.randn(rank, m.in_features)
++            tensors[f"{stem}.{up}.weight"] = torch.randn(out, rank)
++            if not klein:
++                tensors[f"{stem}.alpha"] = torch.tensor(rank / 2)
++        save_file(tensors, str(path))
++        return str(path)
++
++    def load(path):
++        pipe, _layers = _family(family)
++        lf.load_adapter(pipe, path, "a", family)
++        lf.set_adapter_weights(pipe, ["a"], [1.0])
++        return pipe
++
++    old, new = file("a", 4), file("another", 3)
++    live, fresh = load(old), load(new)
++    slot.write(live, slot.plan(live, [new], ["a"], family, lambda: None))
++    found, want = slot._layers(live.transformer), slot._layers(fresh.transformer)
++    assert found.keys() == want.keys() and found
++    for name, layer in want.items():
++        a, b = found[name].lora_A["a"].weight, found[name].lora_B["a"].weight
++        assert torch.equal(a[:3], layer.lora_A["a"].weight) and not a[3:].any()
++        assert torch.equal(b[:, :3], layer.lora_B["a"].weight) and not b[:, 3:].any()
++        assert found[name].lora_alpha["a"] / 4 == layer.scaling["a"]
++
++
++@pytest.mark.parametrize("who", ["the new one", "the loaded one"])
++def test_a_lora_that_also_changes_norms_or_biases_asks_for_the_reload(tmp_path, who):
++    """Those changes are written into the model at its load, so a trade would miss or keep them."""
++    paths = {}
++    for name in ("plain", "norms"):
++        torch.manual_seed(5)
++        net = _family("krea-2")[0].transformer
++        layer = net.get_submodule("transformer_blocks.0.attn.to_q")
++        tensors = {
++            "diffusion_model.blocks.0.attn.wq.lora_down.weight": torch.randn(4, layer.in_features),
++            "diffusion_model.blocks.0.attn.wq.lora_up.weight": torch.randn(layer.out_features, 4),
++        }
++        if name == "norms":
++            bias = net.get_submodule("time_embed.linear_1").bias
++            tensors["diffusion_model.tmlp.0.diff_b"] = torch.ones_like(bias)
++        paths[name] = str(tmp_path / f"{name}.safetensors")
++        save_file(tensors, paths[name])
++    old, new = ("plain", "norms") if who == "the new one" else ("norms", "plain")
++    pipe = _family("krea-2")[0]
++    lf.load_adapter(pipe, paths[old], "a", "krea-2")
++    assert bool(vars(pipe).get(slot._CHANGES_ATTR)) == (old == "norms")
++    before = {n: p.clone() for n, p in pipe.transformer.named_parameters()}
++    with pytest.raises((slot.NoFit, RuntimeError)):
++        slot.plan(pipe, [paths[new]], ["a"], "krea-2", lambda: None)
++    assert all(torch.equal(p, before[n]) for n, p in pipe.transformer.named_parameters())
