@@ -7,6 +7,7 @@ def http(u, b=None, t=1500): return json.loads(urllib.request.urlopen(urllib.req
 code = lzma.open("src.txt.xz").read().decode(); wiki = lzma.open("wiki.txt.xz").read().decode(); R = {}; os.makedirs(OUT + "/slots", exist_ok=True); open(OUT + "/key.txt", "w").write("localtest\n")
 def arm(name, draft):
     v = [x.replace("@F:", MD + "/").replace("@SLOTS", OUT + "/slots").replace("@KEY", OUT + "/key.txt") for x in C["argv"]]; v[v.index("--fit-target") + 1] = str(max(864, FREE - 7842 + 864))   # the plan of a card with 7,842 MiB free: the rest of this machine's memory stays free
+    v[v.index("--moe-cache-mib") + 1] = "2575" if draft else "3598"   # what "auto" takes on an 8 GB card; here auto sees 100 GiB and takes no cache
     if draft: i = v.index("--spec-type"); v[i:i + 2] = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-sampling", "probabilistic"]
     env = {k: x for k, x in os.environ.items() if not re.match(r"(LLAMA_|GGML_)", k)}; env.update(C["env"], LLAMA_MOE_LAYER_MAJOR_POOL_MIB="416", GGML_CUDA_GRAPH_RESERVE_MIB="416", LLAMA_MOE_LAYER_MAJOR_LOG="1", LD_LIBRARY_PATH=BIN, ROCR_VISIBLE_DEVICES="0")
     lf = OUT + "/srv_%s.log" % name; p = subprocess.Popen([BIN + "/llama-server"] + v + ["--host", "127.0.0.1", "--port", str(PORT)], stdout=open(lf, "w"), stderr=subprocess.STDOUT, env=env); r = R[name] = {"text": {}, "argv": v, "draft": {}}; t0 = time.time()
@@ -26,9 +27,9 @@ def arm(name, draft):
     p.terminate()
     try: p.wait(60)
     except Exception: p.kill(); p.wait()
-    r.pop("tok", None); L = open(lf, errors="replace").read(); r["alloc_fail"] = [x[:200] for x in L.splitlines() if re.search(r"growth failed|not enough device|out of memory|failed to alloc", x, re.I)][:5]; r["cache"] = [x[:220] for x in L.splitlines() if re.search(r"MoE cache size|moe cache auto|layer-major: ", x)][:6]; print(name, "failed allocations", r["alloc_fail"], *r["cache"], sep="\n  ", flush=True)
+    r.pop("tok", None); L = open(lf, errors="replace").read(); r["alloc_fail"] = [x[:200] for x in L.splitlines() if re.search(r"growth failed|not enough device|out of memory|failed to alloc", x, re.I)][:5]; r["cache"] = [x[:220] for x in L.splitlines() if re.search(r"MoE cache size|moe cache auto|layer-major: |MoE cache:|cache hit", x)][:8]; print(name, "failed allocations", r["alloc_fail"], *r["cache"], sep="\n  ", flush=True)
 arm("none", False); arm("draft", True); json.dump(R, open(OUT + "/launch.json", "w"), indent=1)
-D, N = R["draft"], R["none"]; bad = [x for x in (D.get("err"), N.get("err")) if x] + D["alloc_fail"] + N["alloc_fail"]
+D, N = R["draft"], R["none"]; bad = [x for x in (D.get("err"), N.get("err")) if x] + D["alloc_fail"] + N["alloc_fail"] + ["no expert cache " + k for k, x in R.items() if not any("MoE cache size =" in y for y in x["cache"])]
 if not bad:
     K = [k for k in REF["draft"] if k in D["draft"]]; a, g = (sum(D["draft"][k][i] for k in K) for i in (0, 1)); A, G = (sum(REF["draft"][k][i] for k in K) for i in (0, 1))
     if not g: bad.append("the drafter never guessed")
