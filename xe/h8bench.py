@@ -319,6 +319,7 @@ def run(plan_path, out, only=None, rounds=None, groups=None):
     pl = json.load(open(plan_path, encoding="utf-8"))
     P = json.load(open(pl["prompts"], encoding="utf-8"))
     for i, Ri in enumerate(P["rounds"]):   # pp32k exactly as qbench.run builds it
+        Ri.setdefault("pp60k", qbench.long_prompt(P, i))
         if "pp32k" not in Ri and "d16k" in Ri:
             Ri["pp32k"] = P["rounds"][(i + 1) % len(P["rounds"])]["d16k"] + "\n\n" + Ri["d16k"]
     n = rounds or pl["rounds"]

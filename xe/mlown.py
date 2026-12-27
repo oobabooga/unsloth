@@ -17,10 +17,11 @@ def candidates(m, main, o, mdir):
     elif m.startswith("q"): alt = emb
     if not dr: dr, alt = alt, []
     elif m in SIDE or val("--spec-type") == "draft-mtp": alt = []
-    com = ["-m", main, "--host", "127.0.0.1", "--port", "18431", "--parallel", "1", "--flash-attn", "on", "--no-context-shift", "-c", str(min(65536, int(val("-c", "65536")))), "--jinja", "--metrics"]
+    com = ["-m", main, "--host", "127.0.0.1", "--port", "18431", "--parallel", val("--parallel", "1"), "--flash-attn", "on", "--no-context-shift", "-c", val("-c", "65536"), "--jinja", "--metrics"]
     for f in ("--threads", "--reasoning", "--chat-template-kwargs", "--verbosity"):
         if f in o: com += [f, val(f)]
     if "--no-mmproj-auto" in o: com += ["--no-mmproj-auto"]
+    if "--kv-unified" in o: com += ["--kv-unified"]   # 12-27: same context and same number of chats as ours
     own = {}
     if m in MOE:
         if dr: own["M_c1"] = com + ["--moe-cache-fit"] + dr
