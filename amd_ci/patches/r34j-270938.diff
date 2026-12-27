@@ -1,0 +1,166 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index 9c18c5e4ee6..a01b85ec36e 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -9404,6 +9404,9 @@ def apply_memory_plan(
+         setattr(pipe, _LATE_PARTIAL_PIN_ATTR, False)
+     except Exception:
+         pass
++    from .diffusion_vae_strips import set_planned_tight
++
++    set_planned_tight(getattr(pipe, "vae", None), _denoiser_partly_streamed(plan))
+     # Before any hook keeps a host copy: ROCm turns copies from private file mappings into anonymous memory.
+     from .rocm_shared_mapping import share_pipeline_mapped_weights
+ 
+diff --git a/studio/backend/core/inference/diffusion_vae_strips.py b/studio/backend/core/inference/diffusion_vae_strips.py
+index 40b4e466032..2eedb14a30b 100644
+--- a/studio/backend/core/inference/diffusion_vae_strips.py
++++ b/studio/backend/core/inference/diffusion_vae_strips.py
+@@ -131,6 +131,35 @@ def fused_would_not_fit(vae: Any, z: Any) -> bool:
+         return False
+ 
+ 
++PLANNED_TIGHT_ATTR = "_unsloth_vae_plan_tight"
++
++
++def set_planned_tight(vae: Any, tight: bool) -> None:
++    """Whether the load's plan streams part of the denoiser, so the decode gets the little room that is left."""
++    if vae is not None and hasattr(vae, "__dict__"):
++        vae.__dict__[PLANNED_TIGHT_ATTR] = bool(tight)
++
++
++def _strips_reason(vae: Any, z: Any) -> Optional[str]:
++    """Why z decodes in strips, or None. Strips round differently, so free memory alone would change the picture
++    of a seed between two starts: a tight plan decides first."""
++    if always_on(z.device):
++        return "no slower on this card"
++    if vae.__dict__.get(PLANNED_TIGHT_ATTR):
++        return "the plan streams part of the denoiser"
++    if fused_would_not_fit(vae, z):
++        return "the one-pass decode does not fit the free memory"
++    return None
++
++
++def _log_choice(vae: Any, reason: Optional[str], logger: Any) -> None:
++    if logger is None or vae.__dict__.get("_unsloth_vae_strips_choice", "") == reason:
++        return
++    vae.__dict__["_unsloth_vae_strips_choice"] = reason
++    how = f"in row strips ({reason})" if reason else "in one pass"
++    logger.info("diffusion.vae_strips: %s decodes %s", type(vae).__name__, how)
++
++
+ @lru_cache(maxsize = 1)
+ def _residual_kernel() -> Any:
+     if fused._kernels() is None:
+@@ -1098,13 +1127,14 @@ def install(vae: Any, logger: Any = None) -> bool:
+             or not _call_ok(decoder, sample)
+             or not worth_strips(decoder, sample)
+             # KL decodes that do not fit reach whole-map strips through the tile planner.
+-            or not (
+-                kl_always_on(sample.device)
+-                if kl
+-                else (always_on(sample.device) or fused_would_not_fit(vae, sample))
+-            )
++            or (kl and not kl_always_on(sample.device))
+         ):
+             return prev(sample, latent_embeds, *args, **kwargs)
++        if not kl:
++            reason = _strips_reason(vae, sample)
++            _log_choice(vae, reason, logger)
++            if reason is None:
++                return prev(sample, latent_embeds)
+         try:
+             if sample.shape[0] == 1:
+                 out = _decode_one(decoder, sample)
+diff --git a/studio/backend/tests/test_diffusion_vae_strips.py b/studio/backend/tests/test_diffusion_vae_strips.py
+index bab4d0016d3..c74337f2edb 100644
+--- a/studio/backend/tests/test_diffusion_vae_strips.py
++++ b/studio/backend/tests/test_diffusion_vae_strips.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import types
++
+ import pytest
+ 
+ torch = pytest.importorskip("torch")
+@@ -228,6 +230,78 @@ def test_auto_policy_by_card_and_free_vram(monkeypatch):
+     assert not S.fused_would_not_fit(vae, z)
+ 
+ 
++@pytest.fixture
++def planned_decode(monkeypatch, torch_kernels):
++    """A FLUX.2 decoder on a card off the strip list: decode(free MiB) gives "strips" or "one pass"."""
++    from core.inference import diffusion_vae_tiling as vt
++
++    monkeypatch.delenv(S.STRIPS_ENV, raising = False)
++    vae = _vae(CONFIGS[0])
++    type_name = type(vae).__name__
++    assert type_name in S.STRIP_VAES
++    monkeypatch.setattr(F, "runtime_ok", lambda: True)
++    monkeypatch.setattr(S, "_residual_kernel", lambda: object())
++    monkeypatch.setattr(S, "always_on", lambda device: False)
++    monkeypatch.setattr(S, "_call_ok", lambda d, z: True)
++    monkeypatch.setattr(S, "worth_strips", lambda d, z: True)
++    free, strips, lines = [0.0], [], []
++    monkeypatch.setattr(vt, "_free_mib", lambda v, z: (free[0], 1.0))
++    monkeypatch.setattr(S, "_decode_one", lambda d, z: strips.append(1) or z)
++    logger = types.SimpleNamespace(
++        info = lambda m, *a: lines.append(m % a), warning = lambda m, *a: lines.append(m % a)
++    )
++    assert S.install(vae, logger)
++    z = torch.randn(1, vae.config.latent_channels, 16, 16)
++
++    def decode(free_mib):
++        free[0], before = free_mib, len(strips)
++        with torch.no_grad():
++            vae.decoder(z)
++        return "strips" if len(strips) > before else "one pass"
++
++    return types.SimpleNamespace(vae = vae, decode = decode, lines = lines)
++
++
++# 0.09 MiB per latent, 75% of the free memory: 16 x 16 latents need 31 MiB
++def test_a_tight_plan_always_decodes_in_strips(planned_decode):
++    planned_decode.vae.__dict__["_unsloth_vae_plan_tight"] = True
++    assert [planned_decode.decode(f) for f in (10.0, 5000.0, 10.0)] == ["strips"] * 3
++    said = [m for m in planned_decode.lines if " decodes " in m]
++    assert said == [
++        "diffusion.vae_strips: AutoencoderKLFlux2 decodes in row strips "
++        "(the plan streams part of the denoiser)"
++    ]
++
++
++def test_a_roomy_plan_still_takes_strips_when_the_card_is_full(planned_decode):
++    S.set_planned_tight(planned_decode.vae, False)
++    assert [planned_decode.decode(f) for f in (5000.0, 10.0)] == ["one pass", "strips"]
++    said = [m.split(" decodes ")[1] for m in planned_decode.lines if " decodes " in m]
++    assert said == [
++        "in one pass",
++        "in row strips (the one-pass decode does not fit the free memory)",
++    ]
++
++
++@pytest.mark.parametrize("resident, tight", [(4958, True), (6144, False)])
++def test_the_applied_plan_says_whether_the_decode_is_tight(monkeypatch, resident, tight):
++    from core.inference import diffusion_memory as dm
++
++    monkeypatch.setattr(dm, "_apply_streaming_offload", lambda *a, **k: None)
++    pipe = types.SimpleNamespace(vae = _vae(CONFIGS[0]), transformer = torch.nn.Linear(2, 2))
++    plan = dm.MemoryPlan(
++        requested_mode = "auto",
++        offload_policy = dm.OFFLOAD_STREAMING,
++        vae_tiling = False,
++        vae_slicing = False,
++        device_memory = dm.DeviceMemory("cuda", "cuda", "vram", 7687, 11908),
++        estimates = {"loaded_transformer_mib": 6144},
++        resident_transformer_mib = resident,
++    )
++    dm.apply_memory_plan(pipe, plan, device = "cuda")
++    assert pipe.vae.__dict__["_unsloth_vae_plan_tight"] is tight
++
++
+ def test_kernel_names_resolve_from_module_globals():
+     """Triton 3.3 resolves kernel names in module globals only, not closures."""
+     pytest.importorskip("triton")
