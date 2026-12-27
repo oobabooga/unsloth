@@ -1,0 +1,261 @@
+diff --git a/studio/backend/core/inference/diffusion_fp8_triton_gemm.py b/studio/backend/core/inference/diffusion_fp8_triton_gemm.py
+index 688eaad8ed2..d13f9304a9f 100644
+--- a/studio/backend/core/inference/diffusion_fp8_triton_gemm.py
++++ b/studio/backend/core/inference/diffusion_fp8_triton_gemm.py
+@@ -47,6 +47,7 @@ _STATE: dict = {
+     "acc16_calls": 0,
+     "acc16_unshifted": 0,
+     "shifted": {},
++    "lost": {},
+     "accuracy": {},
+     # (card, check) verdicts adopted from the on-disk cache instead of measured in this process
+     "persisted": set(),
+@@ -398,12 +399,52 @@ def acc16_ready(a: Any, w: Any) -> bool:
+     return ok
+ 
+ 
+-def _shift_(w: Any, s: Any) -> None:
++def _up(codes: Any, factor: Any) -> Any:
++    """The bytes of FP8 ``codes`` times a power of two per row."""
++    import torch
++    return (codes.to(torch.float32) * factor).to(codes.dtype).view(torch.uint8).flatten()
++
++
++def _shift_(
++    w: Any,
++    s: Any,
++    keep: bool = False,
++) -> None:
++    """``keep``: the few codes that lose bits (about 1 in 100) go to RAM, so ``unshift_`` can bring the file's back."""
++    import torch
++
++    lost = []
+     for part, scale in zip(w.split(2048), s.split(2048)):
+         codes, up = acc16_weight(part, scale)
++        if keep:
++            old = part.view(torch.uint8).flatten()
++            at = (_up(codes, up / scale) != old).nonzero().flatten()
++            lost.append((at.to("cpu", torch.int32), old[at].cpu(), scale.to("cpu", copy = True)))
+         part.copy_(codes)
+         scale.copy_(up)
+     _note(w, True)
++    if keep:
++        _STATE["lost"][int(w.data_ptr())] = (_STATE["shifted"][int(w.data_ptr())][0], lost)
++
++
++def unshift_(weight: Any) -> bool:
++    """Writes the codes and scales from before the shift. ``weight_written`` shifts them again."""
++    import torch
++
++    w, s = getattr(weight, "qdata", None), getattr(weight, "scale", None)
++    if w is None or s is None or not _known(w):
++        return False
++    ref, lost = _STATE["lost"].get(int(w.data_ptr()), (None, ()))
++    if ref is None or ref.cdata != w.untyped_storage()._cdata:
++        return False
++    with torch.no_grad():
++        for part, scale, (at, codes, old) in zip(w.split(2048), s.split(2048), lost):
++            old = old.to(scale.device)
++            raw = _up(part, scale / old)
++            raw[at.to(raw.device, torch.int64)] = codes.to(raw.device)
++            part.copy_(raw.view(part.dtype).view(part.shape))
++            scale.copy_(old)
++    return True
+ 
+ 
+ def weight_written(weight: Any) -> None:
+@@ -422,13 +463,16 @@ def shift_weights(
+     modules: Any,
+     indices: Any,
+     skip: Any = (),
++    keep: Any = (),
+ ) -> int:
++    """``keep``: ids of the weights that ``unshift_`` may be asked for."""
+     import torch
+ 
+     n = 0
+-    for ptr, (ref, _ok) in list(_STATE["shifted"].items()):
+-        if ref.expired():
+-            _STATE["shifted"].pop(ptr, None)
++    for known in (_STATE["shifted"], _STATE["lost"]):
++        for ptr, (ref, _kept) in list(known.items()):
++            if ref.expired():
++                known.pop(ptr, None)
+     with torch.no_grad():
+         for m in modules:
+             for p in list(getattr(m, "_parameters", {}).values()):
+@@ -448,7 +492,7 @@ def shift_weights(
+                     or _known(w)
+                 ):
+                     continue
+-                _shift_(w, s)
++                _shift_(w, s, keep = id(p) in keep)
+                 n += 1
+     return n
+ 
+diff --git a/studio/backend/core/inference/diffusion_fp8_unit_scale.py b/studio/backend/core/inference/diffusion_fp8_unit_scale.py
+index c661e8b9b74..1293d484800 100644
+--- a/studio/backend/core/inference/diffusion_fp8_unit_scale.py
++++ b/studio/backend/core/inference/diffusion_fp8_unit_scale.py
+@@ -497,9 +497,15 @@ def shift_weights_for_short_sums(pipe: Any, logger: Any = None) -> int:
+             for c in dict(getattr(pipe, "components", None) or {}).values()
+             if hasattr(c, "modules")
+         ]
++        from .diffusion_lora_quant_merge import unmerged_weights
+         from .diffusion_memory import host_copied_ids
+ 
+-        n = tg.shift_weights((m for c in parts for m in c.modules()), cards, host_copied_ids(parts))
++        n = tg.shift_weights(
++            (m for c in parts for m in c.modules()),
++            cards,
++            host_copied_ids(parts),
++            unmerged_weights(pipe),
++        )
+     except Exception as exc:
+         if logger is not None:
+             logger.warning("fp8: weights not prepared for short sums: %s", exc)
+diff --git a/studio/backend/core/inference/diffusion_lora_quant_merge.py b/studio/backend/core/inference/diffusion_lora_quant_merge.py
+index 0fa6f558a42..646aab92382 100644
+--- a/studio/backend/core/inference/diffusion_lora_quant_merge.py
++++ b/studio/backend/core/inference/diffusion_lora_quant_merge.py
+@@ -591,6 +591,14 @@ def _original(entry: _Layer, device: Any) -> bool:
+     return not _known(live)
+ 
+ 
++def unmerged_weights(pipe: Any) -> set:
++    """ids of the weights that the next adapters may need as the file has them, and of which no original is kept."""
++    state = getattr(pipe, _MERGED_ATTR, None) or {"linears": {}, "layers": ()}
++    return {id(m.weight) for m in state["linears"].values()} - {
++        id(e.module.weight) for e in state["layers"]
++    }
++
++
+ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
+     """Trades the merged adapters for the ones ``attach()`` loads onto ``pipe`` (``weights``: name -> weight), written
+     into the same tensors, bit-equal to a load with that set. False, with nothing touched, when the model is no longer
+@@ -600,12 +608,13 @@ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
+         return False
+     from . import diffusion_lora_changes as lora_changes
+     from . import diffusion_lora_files as lora_files
++    from .diffusion_fp8_triton_gemm import unshift_, weight_written
+     from .diffusion_memory import _offload_groups
+ 
+     # a large request gave them hooks, which a new adapter would take off and put back
+     if any(map(_offload_groups, denoisers)):
+         return False
+-    old, device, layers = state["layers"], _live_device(state), []
++    old, device, layers, back = state["layers"], _live_device(state), [], []
+     # the old set's norm and bias changes leave with it, and come back when the new set fails
+     lora_changes.set_weights(pipe, {})
+     changes = pipe.__dict__.pop(lora_changes._STATE_ATTR, None)
+@@ -617,7 +626,10 @@ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
+         layers = plan(pipe, denoisers) or []
+         backups = {id(e.module): e.backup for e in old}
+         added = [e for e in layers if id(e.module) not in backups]
+-        if not layers or not all(_original(e, device) for e in added):
++        for entry in added:
++            if not _original(entry, device) and unshift_(entry.module.weight):
++                back.append(entry)
++        if not layers or not all(_original(e, device) or e in back for e in added):
+             raise LoraMergeError(
+                 "these adapters need layers whose original weights are not at hand"
+             )
+@@ -649,6 +661,9 @@ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
+                 parent = denoisers[i].get_submodule(parent)
+                 if getattr(parent, leaf) is not module:
+                     setattr(parent, leaf, module)
++            for entry in back:
++                if not entry.backup:
++                    weight_written(entry.module.weight)
+             _restore([e for e in layers if e.backup])
+             if changes:
+                 pipe.__dict__[lora_changes._STATE_ATTR] = changes
+diff --git a/studio/backend/tests/test_diffusion_fp8_triton_gemm.py b/studio/backend/tests/test_diffusion_fp8_triton_gemm.py
+index fbb58fd0dff..e4d1e605e22 100644
+--- a/studio/backend/tests/test_diffusion_fp8_triton_gemm.py
++++ b/studio/backend/tests/test_diffusion_fp8_triton_gemm.py
+@@ -1524,7 +1524,9 @@ def test_a_weight_with_a_host_copy_is_left_alone(monkeypatch):
+     monkeypatch.setattr(memory, "_offload_groups", lambda module: [streamed, dropped])
+     monkeypatch.setitem(us._STATE, "triton_acc16", frozenset({0}))
+     seen = []
+-    monkeypatch.setattr(tg, "shift_weights", lambda modules, cards, skip: seen.append(skip) or 0)
++    monkeypatch.setattr(
++        tg, "shift_weights", lambda modules, cards, skip, keep: seen.append(skip) or 0
++    )
+     us.shift_weights_for_short_sums(types.SimpleNamespace(components = {"transformer": model}))
+     assert seen == [{id(model[0].weight)}]
+ 
+diff --git a/studio/backend/tests/test_diffusion_lora_replace_in_place.py b/studio/backend/tests/test_diffusion_lora_replace_in_place.py
+index 34bcb5492f5..347df4847b6 100644
+--- a/studio/backend/tests/test_diffusion_lora_replace_in_place.py
++++ b/studio/backend/tests/test_diffusion_lora_replace_in_place.py
+@@ -450,9 +450,10 @@ def _shift(state):
+     """What placement does to every fp8 weight on a card whose kernel sums in fp16."""
+     from core.inference import diffusion_fp8_triton_gemm as tg
+ 
++    keep = qm.unmerged_weights(state.pipe)
+     for layer in state.pipe.transformer.proj.values():
+         if qm._weight_kind(layer.weight) == "fp8":
+-            tg._shift_(layer.weight.qdata, layer.weight.scale)
++            tg._shift_(layer.weight.qdata, layer.weight.scale, id(layer.weight) in keep)
+     return state
+ 
+ 
+@@ -497,6 +498,57 @@ def test_a_shifted_layer_a_change_leaves_keeps_its_original():
+         tg._STATE["shifted"].clear()
+ 
+ 
++def _start_shifted():
++    """A load with a LoRA of few layers; the others get wide rows with small codes, which the shift does cost bits."""
++    from core.inference import diffusion_fp8_triton_gemm as tg
++
++    state = _load("fp8_rows", [("x", 1.0)])
++    keep = qm.unmerged_weights(state.pipe)
++    assert keep
++    files = _snapshot(state)
++    _shift(state)
++    assert not _same(files, _codes(state))
++    assert sum(len(at) for _ref, lost in tg._STATE["lost"].values() for at, _c, _s in lost)
++    return state
++
++
++def test_a_lora_with_more_layers_than_the_loaded_one_brings_the_shifted_codes_back():
++    from core.inference import diffusion_fp8_triton_gemm as tg
++    try:
++        state = _start_shifted()
++        for loras in ([("wide", 1.0)], [("x", 1.0)], [("z", 0.5)], [("wide", 0.4)]):
++            _apply(state, loras)
++            assert _same(_codes(state), _codes(_shift(_load("fp8_rows", loras)))), loras
++    finally:
++        tg._STATE["shifted"].clear()
++        tg._STATE["lost"].clear()
++
++
++@pytest.mark.parametrize("step", ["_host_room", "_apply"])
++def test_an_error_after_the_codes_came_back_shifts_them_again(monkeypatch, step):
++    from core.inference import diffusion_fp8_triton_gemm as tg
++    try:
++        state, real, calls = _start_shifted(), getattr(qm, step), []
++
++        def once(*args):
++            calls.append(1)
++            if len(calls) > 1:
++                return real(*args)
++            if step == "_host_room":
++                return False
++            real(*args)
++            raise RuntimeError("card")
++
++        monkeypatch.setattr(qm, step, once)
++        _refused(state, [("wide", 1.0)])
++        assert calls
++        _apply(state, [("wide", 1.0)])
++        assert _same(_codes(state), _codes(_shift(_load("fp8_rows", [("wide", 1.0)]))))
++    finally:
++        tg._STATE["shifted"].clear()
++        tg._STATE["lost"].clear()
++
++
+ def test_a_layer_replaced_since_the_load_asks_for_the_reload():
+     """A key of the file would miss a renamed layer without an error."""
+     state = _load("fp8", [("x", 1.0)])
