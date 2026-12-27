@@ -1,0 +1,118 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_attention.py b/studio/backend/core/inference/diffusion_int8_attention.py
+index c1cfe15ef22..2098cc30a8a 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention.py
++++ b/studio/backend/core/inference/diffusion_int8_attention.py
+@@ -2739,9 +2739,9 @@ def install_auto(
+     )
+     if type(transformer).__name__ not in listed:
+         return 0
+-    if type(
+-        transformer
+-    ).__name__ in dispatch.AUTO_SINGLE_EXPERT_ONLY and dispatch.two_expert_pipeline(pipe):
++    if dispatch.two_expert_skip_reason(
++        transformer, pipe, rocm, _device_index(torch.device(device))
++    ):
+         return 0
+     dtype = getattr(target, "dtype", None)
+     if str(dtype) not in ("torch.float16", "torch.bfloat16"):
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index 2bc691f79a1..703e6204a71 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -57,14 +57,26 @@ AUTO_DITS = frozenset(
+ AUTO_QUANTIZED_ONLY = frozenset({"MOSSImageTransformer"})
+ # On an fp16-only card INT8 was less accurate and barely faster for these.
+ FP16_CARD_NATIVE_DITS = frozenset({"Krea2Transformer2DModel"})
+-# Wan 2.2 A14B (two experts) drifts to another clip under INT8 attention.
++# Wan 2.2 A14B (two experts) drifts to another clip under the CUDA kernel, which rounds P and V to 8 bits.
+ AUTO_SINGLE_EXPERT_ONLY = frozenset({"WanTransformer3DModel"})
++# The ROCm kernel keeps P and V in 16 bits: here A14B clips stay as close to the 16-bit model's as before.
++TWO_EXPERT_ROCM_CARDS = frozenset({("gfx1151", "linux")})
+ 
+ 
+ def two_expert_pipeline(pipe: Any) -> bool:
+     return getattr(pipe, "transformer_2", None) is not None
+ 
+ 
++def two_expert_skip_reason(dit: Any, pipe: Any, rocm: bool, index: int) -> Optional[str]:
++    if type(dit).__name__ not in AUTO_SINGLE_EXPERT_ONLY or not two_expert_pipeline(pipe):
++        return None
++    if not rocm or (_I8._gfx_arch(index), sys.platform) not in TWO_EXPERT_ROCM_CARDS:
++        return "a second expert denoises too"
++    if not quantized_weights(dit):
++        return "with a second expert it was measured on quantized weights only"
++    return None
++
++
+ SPEED_UNSET_DITS = frozenset(
+     {
+         "Flux3Transformer2DModel",
+@@ -825,7 +837,9 @@ def settles_without_flash(
+         dits, geometries = _dits(pipe), set()
+         for dit in dits:
+             half = fp16_attention_wanted(dit, device)
+-            if _auto_skip_reason(dit, pipe, rocm_auto_dits(index), True, half, speed_unset_only):
++            if _auto_skip_reason(
++                dit, pipe, rocm_auto_dits(index), True, half, speed_unset_only, index
++            ):
+                 return False
+             for m in routable_modules(dit):
+                 head_dim = I8._head_dim(m)
+@@ -951,8 +965,9 @@ def _auto_skip_reason(
+         and not (rocm and _native_int8(dit))
+     ):
+         return "it was measured on INT8 weights only and these are not"
+-    if name in AUTO_SINGLE_EXPERT_ONLY and two_expert_pipeline(pipe):
+-        return "a second expert denoises too"
++    experts = two_expert_skip_reason(dit, pipe, rocm, index)
++    if experts:
++        return experts
+     if name == LTX2_DIT:
+         if not ltx2_rocm_enabled():
+             return f"{LTX2_ROCM_ENV}=0"
+diff --git a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+index 3b9b29d3ea3..388184c1fa6 100644
+--- a/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
++++ b/studio/backend/tests/test_diffusion_int8_attention_dispatch.py
+@@ -334,6 +334,41 @@ def test_auto_leaves_a_two_expert_wan_alone_and_keeps_a_one_expert_wan(card, mon
+     assert D.two_expert_pipeline(pipe) and not D.two_expert_pipeline(one)
+ 
+ 
++@pytest.mark.parametrize(
++    "arch, platform, quantized, routed",
++    [
++        ("gfx1151", "linux", True, 8),
++        ("gfx1151", "linux", False, 0),
++        ("gfx1151", "win32", True, 0),
++        ("gfx1201", "linux", True, 0),
++    ],
++)
++def test_a_two_expert_wan_takes_it_on_ryzen_ai_max_with_quantized_weights(
++    card, monkeypatch, arch, platform, quantized, routed
++):
++    pipe = _Pipe(_wan_dit())
++    pipe.transformer_2 = _wan_dit()
++    for dit in (pipe.transformer, pipe.transformer_2):
++        dit.set_attention_backend("native")
++        if quantized:
++            linear = dit.blocks[0].ffn.net[2]
++            linear.weight = torch.nn.Parameter(
++                torch.zeros_like(linear.weight, dtype = torch.int8), requires_grad = False
++            )
++    _fake_cuda(monkeypatch, found = {"ok": True, "min_tokens": 0}, impl = "triton")
++    _rocm_arch(monkeypatch, arch)
++    # every platform lists Wan here, so only the rule for the second expert decides
++    monkeypatch.setattr(
++        D, "ROCM_AUTO_DITS", {(arch, platform): frozenset({"WanTransformer3DModel"})}
++    )
++    monkeypatch.setattr(D.sys, "platform", platform)
++    assert D.install(pipe, _TARGET) == routed
++    assert D.routed_count(pipe) == routed
++    pipe.transformer_2 = None
++    D.remove(pipe)
++    assert D.install(pipe, _TARGET) == 4
++
++
+ def test_the_unset_speed_rule_leaves_wan_as_on_base(card, monkeypatch):
+     assert (
+         D.SPEED_UNSET_DITS
