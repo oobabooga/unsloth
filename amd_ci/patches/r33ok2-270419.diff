@@ -1,0 +1,1084 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 2349e525f40..9b9ab60867f 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -179,6 +179,7 @@ from .diffusion_conditioning import (
+     decode_condition_images,
+     edit_takes_extra_images,
+     effective_reference_resolution,
++    fit_photo_to_output,
+     reference_request_pixels,
+     match_source_size,
+ )
+@@ -1814,7 +1815,9 @@ UPSCALE_MAX_SIDE = 2048
+ 
+ def _is_source_sized(workflow: str, family: Any = None) -> bool:
+     if workflow == "edit":
+-        return family is None or bool(getattr(family, "edit", False))
++        return family is None or (
++            bool(getattr(family, "edit", False)) and not getattr(family, "edit_output_size", False)
++        )
+     return workflow in ("img2img", "inpaint", "upscale")
+ 
+ 
+@@ -1934,19 +1937,20 @@ def _compile_shape_dims(
+     iw, ih = init_pil.size
+     if getattr(family, "layer_count", 0):
+         return _layered_canvas(family, (iw, ih))
+-    if getattr(family, "pipeline_class", None) == "FluxKontextPipeline":
+-        return _kontext_render_size((iw, ih))
+     return int(iw), int(ih)
+ 
+ 
+-def _kontext_render_size(size: tuple[int, int]) -> tuple[int, int]:
+-    """FluxKontextPipeline renders at max_area at the source's aspect whatever size it is given."""
+-    iw, ih = size
+-    ratio = float(iw) / float(max(1, ih))
+-    area = 1024 * 1024
+-    width = round((area * ratio) ** 0.5) // 16 * 16
+-    height = round((area / ratio) ** 0.5) // 16 * 16
+-    return int(width), int(height)
++# "0": FluxKontextPipeline reads the photo at one of its trained sizes, up to 2 columns off the output.
++KONTEXT_REFERENCE_MATCH_ENV = "UNSLOTH_DIFFUSION_KONTEXT_REFERENCE_MATCH"
++
++
++def _kontext_size_kwargs(photo: Any, width: int, height: int) -> dict[str, Any]:
++    """The pipeline scales any size to max_area, and reads the photo at another size unless told not to."""
++    kwargs: dict[str, Any] = {"max_area": width * height}
++    value = (os.environ.get(KONTEXT_REFERENCE_MATCH_ENV) or "").strip().lower()
++    if value not in ("0", "off", "false", "no"):
++        kwargs.update(image = fit_photo_to_output(photo, width, height), _auto_resize = False)
++    return kwargs
+ 
+ 
+ def _layered_canvas(family: Any, size: tuple[int, int]) -> tuple[int, int]:
+@@ -21351,7 +21355,7 @@ class DiffusionBackend:
+                 ideogram46_source_size = False
+                 if not source_sized:
+                     if width is None or height is None:
+-                        if not conditioned:
++                        if not conditioned and workflow != "edit":
+                             raise ValueError("width and height are required for this workflow.")
+                         if fam.name == IDEOGRAM46_FAMILY_NAME:
+                             width, height = ideogram46_reference_snap_size(*init_pil.size)
+@@ -21554,6 +21558,8 @@ class DiffusionBackend:
+                 if not source_sized:
+                     kwargs["width"] = width
+                     kwargs["height"] = height
++                    if init_pil is not None and fam.pipeline_class == "FluxKontextPipeline":
++                        kwargs.update(_kontext_size_kwargs(init_pil, width, height))
+                 elif init_pil is not None:
+                     iw, ih = init_pil.size
+                     if "width" in call_params:
+@@ -21777,6 +21783,11 @@ class DiffusionBackend:
+                     guard_condition_pixels = _guard_condition_pixels(
+                         fam, init_pil is not None, len(ref_extra), ref_resolution, ref_sizes
+                     )
++                    if init_pil is not None and fam.pipeline_class == "FluxKontextPipeline":
++                        # The photo grows with the output; the estimate holds a 1 MP one.
++                        guard_condition_pixels += int(
++                            max(0, width * height - 1024 * 1024) * fam.condition_pixel_weight
++                        )
+                     # unweighted reference pixels: a measured placement prices them from their token count
+                     if ref_resolution is not None and not layer_count:
+                         guard_reference_pixels = reference_request_pixels(
+diff --git a/studio/backend/core/inference/diffusion_conditioning.py b/studio/backend/core/inference/diffusion_conditioning.py
+index fd89576a39d..00df86f1f2c 100644
+--- a/studio/backend/core/inference/diffusion_conditioning.py
++++ b/studio/backend/core/inference/diffusion_conditioning.py
+@@ -111,6 +111,23 @@ def match_source_size(fam: Any, source_size: tuple[int, int], resolution: int) -
+     return w, h
+ 
+ 
++def fit_photo_to_output(
++    image: Any,
++    width: int,
++    height: int,
++    multiple: int = 16,
++) -> Any:
++    """The edited photo on the output's own grid: its size when they differ by the rounding only, else its area."""
++    from PIL import Image, ImageOps
++
++    sw, sh = image.size
++    scale = math.sqrt(width * height / float(sw * sh))
++    size = (int(width), int(height))
++    if max(abs(sw * scale - width), abs(sh * scale - height)) > multiple:
++        size = tuple(max(multiple, round(side * scale / multiple) * multiple) for side in (sw, sh))
++    return image if image.size == size else ImageOps.fit(image, size, Image.LANCZOS)
++
++
+ def omitted_txt2img_size(family_name: Optional[str]) -> Optional[tuple[int, int]]:
+     if family_name == "minimax-h3-image":
+         from .diffusion_minimax_h3_image import H3_IMAGE_DEFAULT_SIZE
+@@ -280,7 +297,10 @@ def edit_takes_extra_images(fam: Any) -> bool:
+ 
+ def conditioning_capabilities(fam: Any, workflows: Sequence[str]) -> dict[str, Any]:
+     localized = bool(getattr(fam, "unified_edit", False)) and "edit" in workflows
+-    unified = localized or (bool(getattr(fam, "reference_edit", False)) and "edit" in workflows)
++    unified = localized or (
++        bool(getattr(fam, "reference_edit", False) or getattr(fam, "edit_output_size", False))
++        and "edit" in workflows
++    )
+     return {
+         "max_condition_images": min(
+             MAX_REQUEST_IMAGES, int(getattr(fam, "max_condition_images", 4) or 4)
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index f2787311581..2927fc2e7d3 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -137,6 +137,7 @@ class DiffusionFamily:
+     # Never infer from reference: a reference family is not necessarily trained to edit.
+     unified_edit: bool = False
+     reference_edit: bool = False
++    edit_output_size: bool = False
+     layer_count: int = 0
+     layer_resolution: int = 640
+     # Includes the init image; overflow is refused, never sliced.
+@@ -786,7 +787,10 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+         te_quant_auto = "fp8",
+         aliases = ("flux.1-kontext-dev", "flux1-kontext", "flux-kontext", "kontext"),
+         edit = True,
++        edit_output_size = True,
+         max_condition_images = 1,
++        # Not measured: Qwen-Image-Edit's, a model of the same width.
++        condition_pixel_weight = 0.19,
+         sd_cpp_vae = ("black-forest-labs/FLUX.1-schnell", "ae.safetensors"),
+         sd_cpp_metal_vae_conv_direct = True,
+         sd_cpp_text_encoders = _FLUX1_SD_CPP_TEXT_ENCODERS,
+@@ -832,6 +836,9 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
+             "qwenimageedit",
+         ),
+         edit = True,
++        # QwenImageEditPlusPipeline renders at calculate_dimensions(1024 * 1024) on a 32 px grid.
++        edit_output_size = True,
++        dimension_multiple = 32,
+         max_condition_images = 3,
+         # The original Qwen-Image-Edit was trained on the source alone.
+         max_condition_images_variants = (
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index db986435ae5..62247a5a367 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2856,7 +2856,6 @@ def _native_condition_images(
+     from PIL import Image
+ 
+     from core.inference.diffusion_conditioning import (
+-        MIN_OUTPUT_SIDE,
+         check_output_size,
+         decode_condition_images,
+         match_source_size,
+@@ -2869,29 +2868,16 @@ def _native_condition_images(
+         width, height = _layered_canvas_size(fam, snapped)
+         if images[0].size != (width, height):
+             images[0] = images[0].resize((width, height), Image.LANCZOS)
+-    elif source_sized:
+-        multiple = int(getattr(fam, "dimension_multiple", 16) or 16)
+-        sw, sh = images[0].size
+-        max_side = int(getattr(fam, "max_output_side", 2048) or 2048)
+-        max_pixels = int(getattr(fam, "max_output_pixels", 2048 * 2048) or 2048 * 2048)
+-        up = max(1.0, MIN_OUTPUT_SIDE / float(min(sw, sh)))
+-        fit = min(up, max_side / float(max(sw, sh)), math.sqrt(max_pixels / float(sw * sh)))
+-        # Same rounding as diffusion._snap_to_multiple.
+-        floor = -(-MIN_OUTPUT_SIDE // multiple) * multiple if up > 1.0 else multiple
+-        width = max(floor if sw <= sh else multiple, int(round(sw * fit / multiple)) * multiple)
+-        height = max(floor if sh <= sw else multiple, int(round(sh * fit / multiple)) * multiple)
+-        width = min(width, max_side // multiple * multiple)
+-        height = min(height, max_side // multiple * multiple)
+-        while width * height > max_pixels:
+-            if width >= height:
+-                width -= multiple
+-            else:
+-                height -= multiple
+-        if (width, height) != (sw, sh):
+-            images[0] = images[0].resize((width, height), Image.LANCZOS)
+     elif width is None or height is None:
+         width, height = match_source_size(fam, images[0].size, 1024)
+     check_output_size(fam, int(width), int(height))
++    if getattr(fam, "edit_output_size", False) and images[0].size != (width, height):
++        # Off by the grid's rounding only: scale it, the padding below would add a white border.
++        sw, sh = images[0].size
++        scale = math.sqrt(width * height / float(sw * sh))
++        off = max(abs(sw * scale - width), abs(sh * scale - height))
++        if off <= fam.dimension_multiple:
++            images[0] = images[0].resize((int(width), int(height)), Image.LANCZOS)
+     target = float(width) / float(height)
+     mask_index = 1 if getattr(localized_edit, "mode", None) == "mask" else None
+     blobs: list[bytes] = []
+@@ -4095,7 +4081,16 @@ def _vae_tile(
+     )
+ 
+ 
+-def _request_ref_image_args(state: Any, has_refs: bool) -> Optional[str]:
++def _request_ref_image_args(
++    state: Any,
++    has_refs: bool,
++    width: int = 0,
++    height: int = 0,
++) -> Optional[str]:
++    area = int(width) * int(height)
++    if has_refs and area > 1024 * 1024 and state.family.name == "flux.1-kontext":
++        # sd.cpp reads the photo at 1 MP at most, which puts it small into the corner of a larger output.
++        return f"vae_input_max_pixels={area}"
+     return sd_cpp_args_mod.ref_image_args_for_family(
+         getattr(getattr(state, "family", None), "name", None), has_refs
+     )
+@@ -5934,7 +5929,8 @@ class SdCppDiffusionBackend:
+                         height,
+                         full_fidelity = self._native_reference_fidelity(state),
+                         pad_to_output = state.mode == "server" and state.server is not None,
+-                        source_sized = edit_only,
++                        source_sized = edit_only
++                        and not getattr(state.family, "edit_output_size", False),
+                     )
+                 elif width is None or height is None:
+                     raise ValueError("width and height are required for this workflow.")
+@@ -6339,7 +6335,7 @@ class SdCppDiffusionBackend:
+                     qwen_image_layers = layers,
+                     hires = hires_payload,
+                     extra_sample_args = _request_extra_sample_args(state),
+-                    ref_image_args = _request_ref_image_args(state, bool(ref_pngs)),
++                    ref_image_args = _request_ref_image_args(state, bool(ref_pngs), width, height),
+                     vae_tile = _vae_tile(state, state.server, out_w, out_h, bool(ref_pngs)),
+                 )
+                 if "vae_tiling_params" in payload and self._cpu_backend_forced:
+@@ -6781,7 +6777,7 @@ class SdCppDiffusionBackend:
+         extra_sample_args = _request_extra_sample_args(state)
+         if extra_sample_args:
+             extra_args += ["--extra-sample-args", extra_sample_args]
+-        ref_image_args = _request_ref_image_args(state, bool(ref_pngs))
++        ref_image_args = _request_ref_image_args(state, bool(ref_pngs), width, height)
+         if ref_image_args:
+             extra_args += ["--ref-image-args", ref_image_args]
+ 
+@@ -7198,7 +7194,6 @@ class SdCppDiffusionBackend:
+         full_fidelity = self._native_reference_fidelity(state)
+         conditioning["alpha"] = full_fidelity
+         notes: list[str] = []
+-        # Notes cover the unified family's RGBA path; edit-only families are RGB, source-sized.
+         if "edit" in workflows and getattr(state.family, "unified_edit", False):
+             if not full_fidelity:
+                 notes.append(
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index e47fa22e9fc..f31f2319d47 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -59592,14 +59592,8 @@ async def _generate_diffusion_image_run(
+         else None
+     )
+     # An edit naming no size matches Image 1, not the schema's 1024 square default.
+-    size_omitted = request.workflow == "edit" and not (
+-        {"width", "height"} & request.model_fields_set
+-    )
+-    txt2img_size_omitted = (
+-        request.workflow is None
+-        and request.init_image is None
+-        and not ({"width", "height"} & request.model_fields_set)
+-    )
++    size_unset = not ({"width", "height"} & request.model_fields_set)
++    size_omitted = request.workflow == "edit" and size_unset
+     localized_edit = (
+         LocalizedEdit(mode = request.localized_edit.mode, image = request.localized_edit.image)
+         if request.localized_edit is not None
+@@ -59805,7 +59799,7 @@ async def _generate_diffusion_image_run(
+                     if loaded
+                     else load_identity(None, None, None)
+                 )
+-        if txt2img_size_omitted:
++        if request.workflow is None and size_unset:
+             if status is None:
+                 status = probe.pop("status", None) if attempt == 0 else None
+             if status is None:
+@@ -59815,13 +59809,14 @@ async def _generate_diffusion_image_run(
+                     logger.debug(
+                         "images.generate: status read for the omitted size failed: %s", exc
+                     )
+-            size = (
+-                default_txt2img_size(status)
+-                if status is not None and status.get("loaded")
+-                else None
++            loaded = status is not None and status.get("loaded")
++            size = default_txt2img_size(status) if loaded and request.init_image is None else None
++            size_omitted = bool(
++                loaded and request.init_image is not None and status.get("workflows") == ["edit"]
+             )
+             if size is not None:
+                 request = request.model_copy(update = {"width": size[0], "height": size[1]})
++            if size is not None or size_omitted:
+                 if expected_load is None:
+                     expected_load = load_identity(
+                         status.get("repo_id"), status.get("base_repo"), status.get("family")
+diff --git a/studio/backend/tests/test_diffusion_kontext_reference_match.py b/studio/backend/tests/test_diffusion_kontext_reference_match.py
+new file mode 100644
+index 00000000000..3be5ce76df7
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_kontext_reference_match.py
+@@ -0,0 +1,181 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A FLUX.1 Kontext edit has the size that was asked for, about 1 MP if none was, and reads the photo on that grid."""
++
++from __future__ import annotations
++
++import base64
++import dataclasses
++import inspect
++import io
++import types
++
++import numpy as np
++import pytest
++
++torch = pytest.importorskip("torch")
++Image = pytest.importorskip("PIL.Image")
++diffusers = pytest.importorskip("diffusers")
++
++from core.inference import diffusion as d  # noqa: E402
++from core.inference import sd_cpp_backend as bk  # noqa: E402
++from core.inference.diffusion_conditioning import match_source_size  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_backend import _FakeImage, _FakePipe, fake_runtime  # noqa: E402, F401
++from .test_diffusion_unified_edit import _flux2, _png  # noqa: E402
++
++KONTEXT = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
++# Taken before fake_runtime replaces the module.
++REAL = getattr(diffusers, "FluxKontextPipeline", None)
++PHOTOS = [
++    (4032, 3024),
++    (3024, 4032),
++    (1920, 1080),
++    (1080, 1350),
++    (2560, 1080),
++    (800, 600),
++    (1024, 1024),
++    (3000, 2000),
++]
++
++
++class _Stop(Exception):
++    pass
++
++
++def _edit(
++    fake_runtime,
++    tmp_path,
++    photo,
++    width = None,
++    height = None,
++    **kwargs,
++):  # noqa: F811
++    """The keyword arguments Studio's request path hands to the pipeline."""
++    sent: dict = {}
++
++    class _Pipe(_FakePipe):
++        def __call__(self, **kwargs):
++            sent.update(kwargs)
++            return types.SimpleNamespace(images = [_FakeImage()])
++
++    _Pipe.__call__.__signature__ = inspect.signature(REAL.__call__)
++    backend = _flux2(fake_runtime, tmp_path)
++    pipe = _Pipe()
++    for name in ("vae", "transformer"):
++        setattr(pipe, name, getattr(backend._state.pipe, name, None))
++    backend._state = dataclasses.replace(backend._state, family = KONTEXT, pipe = pipe)
++    backend.generate(
++        prompt = "x", steps = 1, seed = 1, init_image = photo, width = width, height = height, **kwargs
++    )
++    return sent
++
++
++def _grids(sent) -> tuple:
++    """(output size, size of the photo) that the installed pipeline makes of them."""
++    from diffusers.image_processor import VaeImageProcessor
++
++    seen: list = []
++
++    class _Probe(REAL):
++        _execution_device = torch.device("cpu")
++
++        def check_inputs(self, *args, **kwargs):
++            pass
++
++        def encode_prompt(self, *args, **kwargs):
++            return (torch.zeros(1, 1, 1),) * 3
++
++        def prepare_latents(self, image, batch, channels, height, width, *args, **kwargs):
++            seen.extend([(width, height), (image.shape[-1], image.shape[-2])])
++            raise _Stop
++
++    probe = object.__new__(_Probe)
++    probe.__dict__.update(
++        vae_scale_factor = 8,
++        latent_channels = 16,
++        default_sample_size = 128,
++        image_processor = VaeImageProcessor(vae_scale_factor = 16),
++        transformer = types.SimpleNamespace(config = types.SimpleNamespace(in_channels = 64)),
++    )
++    keys = ("image", "width", "height", "max_area", "_auto_resize")
++    with pytest.raises(_Stop):
++        REAL.__call__(probe, prompt = "x", **{k: sent[k] for k in keys if k in sent})
++    return tuple(seen)
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++@pytest.mark.parametrize("photo", PHOTOS, ids = str)
++def test_the_photo_is_read_at_the_size_of_the_output(fake_runtime, tmp_path, photo):  # noqa: F811
++    sent = _edit(fake_runtime, tmp_path, _png(photo, mode = "RGB"))
++    output, read = _grids(sent)
++    assert output == read == match_source_size(KONTEXT, photo, 1024)
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++@pytest.mark.parametrize("workflow", [None, "edit"])
++@pytest.mark.parametrize(
++    "size, read",
++    [
++        ((2048, 1536), (2048, 1536)),
++        ((592, 448), (592, 448)),
++        ((800, 1328), (800, 1328)),
++        ((1024, 1024), (1184, 880)),  # another shape: the photo keeps its own, at the same area
++    ],
++)
++def test_a_named_size_is_the_size_of_the_output(fake_runtime, tmp_path, size, read, workflow):  # noqa: F811
++    photo = (800, 1328) if size == (800, 1328) else (4032, 3024)
++    sent = _edit(fake_runtime, tmp_path, _png(photo, mode = "RGB"), *size, workflow = workflow)
++    assert (sent["width"], sent["height"]) == size
++    assert _grids(sent) == (size, read)
++
++
++@pytest.mark.parametrize("size, match", [((1000, 750), "multiples of 16"), ((4032, 3024), "2048")])
++def test_a_size_it_cannot_make_is_refused(fake_runtime, tmp_path, size, match):  # noqa: F811
++    with pytest.raises(ValueError, match = match):
++        _edit(fake_runtime, tmp_path, _png((4032, 3024), mode = "RGB"), *size)
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++def test_the_photo_is_cut_evenly_and_not_stretched(fake_runtime, tmp_path):  # noqa: F811
++    x = np.tile(np.linspace(0, 255, 1920, dtype = np.float32), (1080, 1)).astype(np.uint8)
++    buf = io.BytesIO()
++    Image.fromarray(x).convert("RGB").save(buf, format = "PNG")
++    image = _edit(fake_runtime, tmp_path, base64.b64encode(buf.getvalue()).decode())["image"]
++    row = np.asarray(image)[384, :, 0].astype(float)
++    # 1920x1080 covers 1360x768 at 1365x768: 2 to 3 px go on each side.
++    assert image.size == (1360, 768) and abs(row[0] + row[-1] - 255) <= 1
++    assert np.abs(row - (np.arange(1360) + 2.7) * 255 / 1365).max() <= 1.5
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++def test_kill_switch_leaves_the_photo_to_the_pipeline(fake_runtime, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setenv(d.KONTEXT_REFERENCE_MATCH_ENV, "0")
++    sent = _edit(fake_runtime, tmp_path, _png((1920, 1080), mode = "RGB"))
++    assert "_auto_resize" not in sent and sent["image"].size == (1920, 1080)
++    assert _grids(sent) == ((1360, 768), (1392, 752))
++
++
++@pytest.mark.parametrize("photo", PHOTOS, ids = str)
++def test_the_native_engine_makes_the_same_sizes(photo):
++    size = match_source_size(KONTEXT, photo, 1024)
++    for asked in (None, size):
++        w, h, blobs = bk._native_condition_images(
++            KONTEXT,
++            _png(photo, mode = "RGB"),
++            None,
++            None,
++            *(asked or (None, None)),
++            full_fidelity = False,
++            pad_to_output = True,
++        )
++        assert (w, h) == size == Image.open(io.BytesIO(blobs[0])).size
++
++
++def test_the_native_engine_reads_the_photo_as_large_as_a_larger_output():
++    state = types.SimpleNamespace(family = KONTEXT)
++    assert bk._request_ref_image_args(state, True, 2048, 1536) == "vae_input_max_pixels=3145728"
++    assert bk._request_ref_image_args(state, True, 1024, 1024) is None
++    assert bk._request_ref_image_args(state, False, 2048, 1536) is None
+diff --git a/studio/backend/tests/test_diffusion_kontext_size.py b/studio/backend/tests/test_diffusion_kontext_size.py
+index b97f63acc9f..1573916fa33 100644
+--- a/studio/backend/tests/test_diffusion_kontext_size.py
++++ b/studio/backend/tests/test_diffusion_kontext_size.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""FLUX.1 Kontext renders at ~1 MP whatever the source size; sizing must follow the render, not the upload."""
++"""The edit-only models compile and preview at the size they render, not at the upload's."""
+ 
+ import pytest
+ from PIL import Image
+@@ -10,58 +10,10 @@ from core.inference.diffusion import _compile_shape_dims
+ from core.inference.diffusion_families import detect_family
+ 
+ 
+-class _Stop(Exception):
+-    pass
+-
+-
+-def _diffusers_kontext_size(width, height):
+-    diffusers = pytest.importorskip("diffusers")
+-    pipe_cls = getattr(diffusers, "FluxKontextPipeline", None)
+-    if pipe_cls is None:
+-        pytest.skip("diffusers has no FluxKontextPipeline")
+-
+-    class _Fake:
+-        default_sample_size = 128
+-        vae_scale_factor = 8
+-
+-        def check_inputs(self, prompt, prompt_2, height, width, *args, **kwargs):
+-            raise _Stop(width, height)
+-
+-    with pytest.raises(_Stop) as stop:
+-        pipe_cls.__call__(_Fake(), prompt = "p", height = height, width = width)
+-    return stop.value.args
+-
+-
+-_CASES = [
+-    ((96, 64), (1248, 832)),
+-    ((256, 256), (1024, 1024)),
+-    ((1000, 500), (1440, 720)),
+-    ((640, 1136), (768, 1360)),
+-    ((2048, 1536), (1168, 880)),
+-]
+-
+-
+-@pytest.mark.parametrize("size,want", _CASES)
+-def test_kontext_edit_dims_are_the_pipeline_render_size(size, want):
+-    kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
+-    assert _compile_shape_dims("edit", Image.new("RGB", size), 512, 512, kontext) == want
+-
+-
+-@pytest.mark.parametrize("size,want", _CASES)
+-def test_kontext_cases_match_installed_diffusers(size, want):
+-    assert _diffusers_kontext_size(*size) == want
+-
+-
+-def test_kontext_dims_unchanged_at_one_megapixel():
+-    kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
+-    src = Image.new("RGB", (1024, 1024))
+-    assert _compile_shape_dims("edit", src, 512, 512, kontext) == (1024, 1024)
+-
+-
+-def test_other_edit_families_keep_the_source_size():
+-    qwen_edit = detect_family("Qwen/Qwen-Image-Edit")
+-    src = Image.new("RGB", (96, 64))
+-    assert _compile_shape_dims("edit", src, 1024, 1024, qwen_edit) == (96, 64)
++@pytest.mark.parametrize("repo", ["Qwen/Qwen-Image-Edit", "black-forest-labs/FLUX.1-Kontext-dev"])
++def test_an_edit_model_compiles_for_the_requested_size(repo):
++    src = Image.new("RGB", (4032, 3024))
++    assert _compile_shape_dims("edit", src, 1184, 896, detect_family(repo)) == (1184, 896)
+ 
+ 
+ def test_kontext_live_preview_tiles_the_rendered_latents():
+@@ -72,5 +24,5 @@ def test_kontext_live_preview_tiles_the_rendered_latents():
+     assert spec is not None
+     kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
+     latents = torch.zeros(1, (832 // spec.down) * (1248 // spec.down), spec.channels)
+-    w, h = _compile_shape_dims("edit", Image.new("RGB", (768, 512)), 512, 512, kontext)
++    w, h = _compile_shape_dims("edit", Image.new("RGB", (768, 512)), 1248, 832, kontext)
+     assert latent_grid(latents, spec, h, w) is not None
+diff --git a/studio/backend/tests/test_diffusion_minimax_h3_image_default_size.py b/studio/backend/tests/test_diffusion_minimax_h3_image_default_size.py
+index c5f80d200b1..3e5a53ee613 100644
+--- a/studio/backend/tests/test_diffusion_minimax_h3_image_default_size.py
++++ b/studio/backend/tests/test_diffusion_minimax_h3_image_default_size.py
+@@ -61,7 +61,14 @@ class _Engine:
+         self.calls = []
+ 
+     def status(self):
+-        return {"loaded": True, "repo_id": "org/m", "base_repo": None, "family": self.family}
++        edit_only = {"workflows": ["edit"]} if self.family == "qwen-image-edit" else {}
++        return {
++            "loaded": True,
++            "repo_id": "org/m",
++            "base_repo": None,
++            "family": self.family,
++            **edit_only,
++        }
+ 
+     def generate_progress(self):
+         return {"active": False}
+@@ -84,6 +91,15 @@ class _Engine:
+         ("sdxl", {}, (1024, 1024)),
+         ("minimax-h3-image", {"workflow": "edit", "init_image": "x"}, (None, None)),
+         ("minimax-h3-image", {"init_image": "x"}, (1024, 1024)),
++        ("qwen-image-edit", {"init_image": "x"}, (None, None)),
++        ("qwen-image-edit", {"workflow": "edit", "init_image": "x"}, (None, None)),
++        ("qwen-image-edit", {"init_image": "x", "width": 1920, "height": 1088}, (1920, 1088)),
++        ("flux.3-klein", {"workflow": "edit", "init_image": "x"}, (None, None)),
++        (
++            "flux.3-klein",
++            {"workflow": "edit", "init_image": "x", "width": 1024, "height": 1024},
++            (1024, 1024),
++        ),
+     ],
+ )
+ def test_the_generate_route_resolves_an_omitted_size_per_family(
+diff --git a/studio/backend/tests/test_diffusion_qwen_edit_multi_image.py b/studio/backend/tests/test_diffusion_qwen_edit_multi_image.py
+index 1348b520aee..743427d4f72 100644
+--- a/studio/backend/tests/test_diffusion_qwen_edit_multi_image.py
++++ b/studio/backend/tests/test_diffusion_qwen_edit_multi_image.py
+@@ -77,13 +77,15 @@ def test_the_original_edit_checkpoint_keeps_one_image(fake_runtime, tmp_path):
+ def test_status_advertises_the_multi_image_edit(qwen_edit):
+     c = qwen_edit.status()["conditioning"]
+     assert c["max_condition_images"] == 3 and c["multi_image_edit"] is True
+-    assert c["unified_edit"] is False and c["localized_edit_modes"] == []
++    assert c["unified_edit"] is True and c["localized_edit_modes"] == []
+ 
+ 
+ def test_extra_images_reach_the_pipeline_in_request_order(qwen_edit):
+     pipe = qwen_edit._state.pipe
+     qwen_edit.generate(
+         prompt = "the person in image 1 holds the cup from image 2 in the room of image 3",
++        width = None,
++        height = None,
+         steps = 4,
+         guidance = 4.0,
+         seed = 1,
+@@ -93,11 +95,7 @@ def test_extra_images_reach_the_pipeline_in_request_order(qwen_edit):
+     images = pipe.last_kwargs["image"]
+     assert isinstance(images, list) and len(images) == 3
+     assert [img.getpixel((0, 0)) for img in images] == COLORS
+-    # The output takes the source's size, not the last image's.
+-    assert (pipe.last_kwargs.get("width"), pipe.last_kwargs.get("height")) in (
+-        (64, 48),
+-        (None, None),
+-    )
++    assert (pipe.last_kwargs["width"], pipe.last_kwargs["height"]) == (1184, 896)
+ 
+ 
+ def test_a_single_image_edit_still_passes_the_bare_image(qwen_edit):
+diff --git a/studio/backend/tests/test_diffusion_qwen_edit_picture_price.py b/studio/backend/tests/test_diffusion_qwen_edit_picture_price.py
+index b177bc206d3..f4fe5d48f8e 100644
+--- a/studio/backend/tests/test_diffusion_qwen_edit_picture_price.py
++++ b/studio/backend/tests/test_diffusion_qwen_edit_picture_price.py
+@@ -3,6 +3,8 @@
+ 
+ from __future__ import annotations
+ 
++import dataclasses
++
+ import pytest
+ 
+ import core.inference.diffusion_memory as dm
+@@ -63,6 +65,23 @@ def _edit(backend, pictures, **kwargs):
+     )
+ 
+ 
++def _large_edit(backend):
++    family = dataclasses.replace(
++        backend._state.family, max_output_side = 3072, max_output_pixels = 3072 * 3072
++    )
++    object.__setattr__(backend._state, "family", family)
++    big = _png((3072, 3072))
++    backend.generate(
++        prompt = "x",
++        width = 3072,
++        height = 3072,
++        steps = 4,
++        seed = 1,
++        init_image = big,
++        reference_images = [big, big],
++    )
++
++
+ @pytest.mark.parametrize("card", CARDS)
+ @pytest.mark.parametrize("pictures", [1, 2, 3])
+ def test_an_edit_with_up_to_three_pictures_runs(on_card, card, pictures):
+@@ -74,9 +93,8 @@ def test_an_edit_with_up_to_three_pictures_runs(on_card, card, pictures):
+ 
+ def test_a_card_too_full_for_three_large_pictures_still_refuses(on_card):
+     backend = on_card(CARDS["8 GB"])
+-    big = _png((3072, 3072))
+     with pytest.raises(dm.ImageActivationShortfallError, match = "with its input images"):
+-        backend.generate(prompt = "x", steps = 4, seed = 1, init_image = big, reference_images = [big, big])
++        _large_edit(backend)
+ 
+ 
+ def test_the_price_covers_the_measured_cost_of_a_picture():
+@@ -194,9 +212,8 @@ def test_an_int8_denoiser_counts_with_what_it_holds(whole_on_card, total, runs):
+ 
+ def test_low_vram_is_not_offered_where_it_would_not_help(whole_on_card):
+     backend = whole_on_card(CARDS["12 GB"])
+-    big = _png((3072, 3072))
+     with pytest.raises(dm.ImageActivationShortfallError, match = "with its input images"):
+-        backend.generate(prompt = "x", steps = 4, seed = 1, init_image = big, reference_images = [big, big])
++        _large_edit(backend)
+     object.__setattr__(backend._state, "memory_mode", "low_vram")
+     with pytest.raises(dm.ImageActivationShortfallError, match = "with its input images"):
+         _edit(backend, 3)
+diff --git a/studio/backend/tests/test_diffusion_qwen_edit_render_size.py b/studio/backend/tests/test_diffusion_qwen_edit_render_size.py
+new file mode 100644
+index 00000000000..cd14fedc257
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_qwen_edit_render_size.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import io
++import math
++
++import pytest
++from PIL import Image
++
++from core.inference import sd_cpp_backend as native
++from core.inference.diffusion_conditioning import conditioning_capabilities, match_source_size
++from core.inference.diffusion_families import detect_family
++
++from .test_diffusion_backend import fake_runtime  # noqa: F401
++from .test_diffusion_qwen_edit_multi_image import _png, qwen_edit  # noqa: F401
++from .test_diffusion_qwen_edit_picture_price import CARDS, on_card  # noqa: F401
++from .test_diffusion_unified_edit import _Fake21Pipe
++
++QWEN = detect_family("unsloth/Qwen-Image-Edit-2511-GGUF")
++PHOTOS = [
++    (4032, 3024),
++    (3024, 4032),
++    (4096, 2304),
++    (3024, 3024),
++    (1920, 1080),
++    (1080, 1350),
++    (400, 300),
++]
++
++
++def _makers(width, height):
++    ratio = width / height
++    w = math.sqrt(1024 * 1024 * ratio)
++    return round(w / 32) * 32, round(w / ratio / 32) * 32
++
++
++def _render(backend, size, **kwargs):
++    pipe = _Fake21Pipe()
++    pipe.vae = getattr(backend._state.pipe, "vae", None)
++    object.__setattr__(backend._state, "pipe", pipe)
++    kwargs = {"width": None, "height": None, **kwargs}
++    backend.generate(
++        prompt = "make it night", steps = 4, guidance = 4.0, seed = 1, init_image = _png(size), **kwargs
++    )
++    return pipe.last_kwargs
++
++
++def _native(
++    photo,
++    width = None,
++    height = None,
++):
++    got_w, got_h, blobs = native._native_condition_images(
++        QWEN,
++        _png(photo),
++        None,
++        None,
++        width,
++        height,
++        full_fidelity = False,
++        pad_to_output = True,
++    )
++    return (got_w, got_h), Image.open(io.BytesIO(blobs[0])).size
++
++
++@pytest.mark.parametrize("card", CARDS)
++def test_a_phone_photo_is_edited_on_every_card(on_card, card):  # noqa: F811
++    call = _render(on_card(CARDS[card]), (4032, 3024))
++    assert (call["width"], call["height"]) == (1184, 896)
++
++
++@pytest.mark.parametrize("photo", PHOTOS)
++def test_with_no_size_the_output_has_the_makers_size(qwen_edit, photo):  # noqa: F811
++    call = _render(qwen_edit, photo)
++    assert (call["width"], call["height"]) == _makers(*photo)
++
++
++def test_a_named_size_wins(qwen_edit):  # noqa: F811
++    call = _render(qwen_edit, (1920, 1080), width = 1920, height = 1088)
++    assert (call["width"], call["height"]) == (1920, 1088)
++    with pytest.raises(ValueError, match = "multiples of 32"):
++        _render(qwen_edit, (1920, 1080), width = 1920, height = 1080)
++
++
++@pytest.mark.parametrize("photo", [*PHOTOS, (2560, 1080), (1080, 2560)])
++def test_the_native_engine_renders_the_same_size_without_a_border(photo):
++    size = match_source_size(QWEN, photo, 1024)
++    assert _native(photo) == _native(photo, *size) == (size, size)
++    assert _native((1920, 1080), 1024, 1024) == ((1024, 1024), (1920, 1920))
++
++
++def test_the_page_offers_the_output_size_only_where_the_engine_takes_one():
++    for repo, chosen in (
++        ("unsloth/Qwen-Image-Edit-2511-GGUF", True),
++        ("black-forest-labs/FLUX.1-Kontext-dev", True),
++        ("unsloth/Qwen-Image-Layered-GGUF", False),
++    ):
++        caps = conditioning_capabilities(detect_family(repo), ["edit"])
++        assert caps["unified_edit"] is chosen and caps["localized_edit_modes"] == []
+diff --git a/studio/backend/tests/test_diffusion_qwen_layered.py b/studio/backend/tests/test_diffusion_qwen_layered.py
+index 174b0f21144..823f5bc322f 100644
+--- a/studio/backend/tests/test_diffusion_qwen_layered.py
++++ b/studio/backend/tests/test_diffusion_qwen_layered.py
+@@ -13,7 +13,6 @@ from PIL import Image
+ from core.inference.diffusion import (
+     DiffusionBackend,
+     _compile_shape_dims,
+-    _kontext_render_size,
+     _family_workflows,
+     _is_trusted_diffusion_repo,
+ )
+@@ -228,8 +227,6 @@ def test_registered_shape_is_the_decomposition_canvas(size, expected):
+     src = Image.new("RGBA", size)
+     # 640 x 640 area at the input aspect on the 32 px grid, as the pipeline sizes it
+     assert _compile_shape_dims("edit", src, 1024, 1024, fam) == expected
+-    kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
+-    assert _compile_shape_dims("edit", src, 1024, 1024, kontext) == _kontext_render_size(size)
+ 
+ 
+ def _saved(root, class_name):
+diff --git a/studio/backend/tests/test_diffusion_unified_edit.py b/studio/backend/tests/test_diffusion_unified_edit.py
+index 327630663a8..286f2c5e62d 100644
+--- a/studio/backend/tests/test_diffusion_unified_edit.py
++++ b/studio/backend/tests/test_diffusion_unified_edit.py
+@@ -246,7 +246,7 @@ def test_unified_edit_registers_the_requested_shape_not_the_source(backend21):
+     src = Image.new("RGBA", (96, 64))
+     assert _compile_shape_dims("edit", src, 1024, 768, fam) == (1024, 768)
+     kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
+-    assert _compile_shape_dims("edit", src, 1024, 768, kontext) == (1248, 832)
++    assert _compile_shape_dims("edit", src, 1024, 768, kontext) == (1024, 768)
+ 
+ 
+ @pytest.mark.parametrize("extras,ok", [(0, True), (3, True), (9, True), (10, False)])
+diff --git a/studio/backend/tests/test_sd_cpp_edit_families.py b/studio/backend/tests/test_sd_cpp_edit_families.py
+index 93ccc5fb8c4..66c5826c74d 100644
+--- a/studio/backend/tests/test_sd_cpp_edit_families.py
++++ b/studio/backend/tests/test_sd_cpp_edit_families.py
+@@ -153,7 +153,7 @@ def test_edit_only_families_advertise_edit_and_never_txt2img():
+         b._state = _state(fam, files)
+         status = b.status()
+         assert status["workflows"] == ["edit"], fam.name
+-        assert status["conditioning"]["unified_edit"] is False
++        assert status["conditioning"]["unified_edit"] is True
+         assert status["conditioning"]["localized_edit_modes"] == []
+         assert status["conditioning"]["notes"] == []
+ 
+@@ -170,7 +170,7 @@ def test_qwen_edit_without_its_projector_is_not_edit_ready():
+ 
+ 
+ @pytest.mark.parametrize("workflow", [None, "edit"])
+-def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_its_own_size(monkeypatch, workflow):
++def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_the_output_size(monkeypatch, workflow):
+     engine = _FakeEngine()
+     b = SdCppDiffusionBackend(engine = engine)
+     b._state = _state(KONTEXT, KONTEXT_FILES)
+@@ -190,8 +190,8 @@ def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_its_own_size(monkeyp
+         steps = 20,
+         guidance = 2.5,
+         seed = 7,
+-        width = 1024,
+-        height = 1024,
++        width = None,
++        height = None,
+         init_image = _png(),
+         workflow = workflow,
+     )
+@@ -199,9 +199,9 @@ def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_its_own_size(monkeyp
+     assert [argv[i + 1] for i, a in enumerate(argv) if a == "--ref-image"] == [
+         engine.calls[0][1].ref_images[0]
+     ]
+-    # Source-sized as on diffusers: 770x500 snaps to 768x496, ignoring the requested 1024.
+-    assert argv[argv.index("--width") + 1] == "768" and argv[argv.index("--height") + 1] == "496"
+-    assert seen["ref"].size == (768, 496)
++    # About 1 MP at the source's shape.
++    assert argv[argv.index("--width") + 1] == "1264" and argv[argv.index("--height") + 1] == "832"
++    assert seen["ref"].size == (1264, 832)
+     assert (
+         argv[argv.index("--cfg-scale") + 1] == "1" and argv[argv.index("--guidance") + 1] == "2.5"
+     )
+@@ -230,7 +230,7 @@ def test_oneshot_qwen_edit_sends_projector_cfg_and_flow_shift(monkeypatch):
+     assert argv[argv.index("--cfg-scale") + 1] == "4" and "--guidance" not in argv
+     assert argv[argv.index("--sampling-method") + 1] == "euler"
+     assert argv[argv.index("--flow-shift") + 1] == "3.0"
+-    assert (params.width, params.height) == (768, 768)
++    assert (params.width, params.height) == (1024, 1024)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -251,9 +251,19 @@ def test_server_body_carries_the_source_as_the_one_ref_image(
+ ):
+     b = SdCppDiffusionBackend(engine = _FakeEngine())
+     b._state, server = _server_state(fam, files)
+-    b.generate(prompt = "p", steps = 20, guidance = guidance, seed = 3, init_image = _png(), workflow = "edit")
++    b.generate(
++        prompt = "p",
++        width = None,
++        height = None,
++        steps = 20,
++        guidance = guidance,
++        seed = 3,
++        init_image = _png(),
++        workflow = "edit",
++    )
+     body = server.payloads[-1]
+-    assert (body["width"], body["height"]) == (768, 496)
++    size = (1264, 832) if fam is KONTEXT else (1280, 832)
++    assert (body["width"], body["height"]) == size
+     assert body["sample_params"]["guidance"] == expect_guidance
+     for key, value in expect_sampling.items():
+         assert body["sample_params"][key] == value
+@@ -262,7 +272,7 @@ def test_server_body_carries_the_source_as_the_one_ref_image(
+     head, b64 = body["ref_images"][0].split(",", 1)
+     assert head == "data:image/png;base64"
+     ref = Image.open(io.BytesIO(base64.b64decode(b64)))
+-    assert ref.size == (768, 496) and ref.mode == "RGB"
++    assert ref.size == size and ref.mode == "RGB"
+     assert "init_image" not in body and "mask_image" not in body and "strength" not in body
+ 
+ 
+@@ -304,56 +314,21 @@ def test_unified_edit_readiness_is_unchanged(tmp_path):
+     assert b.status()["workflows"] == ["txt2img", "reference", "edit"]
+ 
+ 
+-def test_source_size_snaps_like_the_diffusers_engine_and_fits_an_oversized_source():
+-    from core.inference.diffusion import _snap_to_multiple
+-
+-    for size in ((770, 500), (776, 520), (1000, 1000), (513, 1999)):
++@pytest.mark.parametrize("size", [(64, 64), (200, 100), (4000, 3000), (4000, 400), (513, 1999)])
++def test_a_source_of_any_size_is_edited_not_refused(size):
++    # A caller that names no size cannot repair one.
++    for fam in (QWEN_EDIT, KONTEXT):
+         w, h, _blobs = bk._native_condition_images(
+-            KONTEXT,
++            fam,
+             _png(size),
+             None,
+             None,
+-            1024,
+-            1024,
++            None,
++            None,
+             full_fidelity = False,
+-            pad_to_output = True,
+-            source_sized = True,
++            pad_to_output = False,
+         )
+-        assert (w, h) == _snap_to_multiple(Image.new("RGB", size)).size, size
+-    # 4000x3000 exceeds the 2048 side and pixel bounds: scaled to fit, never refused.
+-    w, h, blobs = bk._native_condition_images(
+-        QWEN_EDIT,
+-        _png((4000, 3000)),
+-        None,
+-        None,
+-        None,
+-        None,
+-        full_fidelity = False,
+-        pad_to_output = False,
+-        source_sized = True,
+-    )
+-    assert (w, h) == (2048, 1536)
+-    assert Image.open(io.BytesIO(blobs[0])).size == (2048, 1536)
+-
+-
+-@pytest.mark.parametrize(
+-    "size,expected", [((64, 64), (256, 256)), ((200, 100), (512, 256)), ((100, 300), (256, 768))]
+-)
+-def test_a_source_below_the_minimum_side_is_scaled_up_not_refused(size, expected):
+-    # An edit-only call has no width/height, so a small source is scaled up.
+-    w, h, blobs = bk._native_condition_images(
+-        QWEN_EDIT,
+-        _png(size),
+-        None,
+-        None,
+-        None,
+-        None,
+-        full_fidelity = False,
+-        pad_to_output = False,
+-        source_sized = True,
+-    )
+-    assert (w, h) == expected
+-    assert Image.open(io.BytesIO(blobs[0])).size == expected
++        assert min(w, h) >= 256 and max(w, h) <= 2048 and w * h <= 1.05 * 1024 * 1024
+ 
+ 
+ def test_an_uncached_projector_fails_an_offline_edit_only_load(monkeypatch, tmp_path):
+@@ -396,6 +371,8 @@ def test_qwen_edit_sends_every_image_as_a_ref_image_in_order():
+     colors = [(200, 10, 10), (10, 200, 10), (10, 10, 200)]
+     b.generate(
+         prompt = "p",
++        width = None,
++        height = None,
+         steps = 20,
+         guidance = 4.0,
+         seed = 3,
+@@ -404,7 +381,7 @@ def test_qwen_edit_sends_every_image_as_a_ref_image_in_order():
+         workflow = "edit",
+     )
+     body = server.payloads[-1]
+-    assert (body["width"], body["height"]) == (768, 496)
++    assert (body["width"], body["height"]) == (1280, 832)
+     assert len(body["ref_images"]) == 3
+     seen = []
+     for ref in body["ref_images"]:
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index e17b93ac5b2..953d4c4800a 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -3361,11 +3361,17 @@ export function ImagesPage({
+     setLocalizedMode(reopened === "edit" ? (image.localized_edit ?? null) : null);
+     setLocalizedLayer(null);
+     setLocalizedColors([]);
+-    if (reopened === "edit") setEditSizing("custom");
++    // An edit over the model's limit cannot be repeated at its own size, so it matches Image 1.
++    const overLimit =
++      reopened === "edit" &&
++      (Math.max(base.width, base.height) > sizeLimits.maxSide ||
++        base.width * base.height > sizeLimits.maxPixels);
++    if (reopened === "edit") setEditSizing(overLimit ? "source" : "custom");
+     setControlnetId("");
+     setControlImage(null);
+-    const rescaled =
+-      restored.width !== base.width || restored.height !== base.height
++    const rescaled = overLimit
++      ? { description: `${base.width} × ${base.height} is over this model's limit, so the output matches Image 1.` }
++      : restored.width !== base.width || restored.height !== base.height
+         ? { description: `Size scaled to ${restored.width} × ${restored.height} to fit the ${MIN_DIM}-${sizeLimits.maxSide} range.` }
+         : undefined;
+     const conditioned =
+@@ -7424,7 +7430,9 @@ export function ImagesPage({
+                     hint={
+                       imageWord === "Picture"
+                         ? "The image to edit. Describe the change in the instruction below; add up to 15 more pictures and refer to them as <Picture 1>, <Picture 2> and so on, saying what to keep and what to change."
+-                        : "The image to edit. Describe the change in the instruction below; add more images to combine them, and refer to them as Image 2, Image 3 and so on."
++                        : maxExtras === 0
++                          ? "The image to edit. Describe the change in the instruction below."
++                          : "The image to edit. Describe the change in the instruction below; add more images to combine them, and refer to them as Image 2, Image 3 and so on."
+                     }
+                   >
+                     <ImageDropzone value={initImage} onChange={handleInitChange} cropSubject={`${imageWord} 1`} />
+diff --git a/studio/frontend/tests/image-unified-edit.test.ts b/studio/frontend/tests/image-unified-edit.test.ts
+index 075eebf21a4..9cce2dc7a86 100644
+--- a/studio/frontend/tests/image-unified-edit.test.ts
++++ b/studio/frontend/tests/image-unified-edit.test.ts
+@@ -132,6 +132,24 @@ test("the unified edit sends the size it shows", () => {
+   );
+ });
+ 
++test("Qwen-Image-Edit matches a photo at its makers' size, or takes a custom one", () => {
++  const limits = sizeLimitsFrom({
++    max_condition_images: 3,
++    alpha: false,
++    dimension_multiple: 32,
++    max_output_side: 2048,
++    max_output_pixels: 2048 * 2048,
++    reference_resolutions: [],
++    unified_edit: true,
++    localized_edit_modes: [],
++  });
++  const size = (sizing: "source" | "custom", w: number, h: number) =>
++    resolveEditSize(sizing, { width: w, height: h }, 1024, { width: 1920, height: 1088 }, limits, "qwen-image-edit");
++  assert.deepEqual(size("source", 4032, 3024), { width: 1184, height: 896 });
++  assert.deepEqual(size("source", 1920, 1080), { width: 1376, height: 768 });
++  assert.deepEqual(size("custom", 1920, 1080), { width: 1920, height: 1088 });
++});
++
+ test("slots count the mask, and additional images are numbered after it", () => {
+   assert.equal(maxAdditionalImages(QWEN21, null), 9);
+   assert.equal(maxAdditionalImages(QWEN21, "mask"), 8);
