@@ -7,7 +7,13 @@ def good(o):
         and all(x["warps"]==[8 if x["n"]==4096 else 32] and x["norm"]>0
             and x["loss_error"]<1e-4 and x["grad_error"]<0.01 for x in o["real"]))
 def gates(obs):
-    return [(name+" real CE forward/backward",bool(good(o)),str(o.get("error") or o.get("arch"))) for name,o in obs.items() if not name.startswith("_")]
+    out=[(name+" real CE forward/backward",bool(good(o)),str(o.get("error") or o.get("arch"))) for name,o in obs.items() if not name.startswith("_")]
+    b,h=obs["base"].get("train",[]),obs["head"].get("train",[])
+    out.append(("training executed",len(b)==len(h)==6,"2 vocabs x 3 modes"))
+    for x,y in zip(b,h):
+        if "error" not in x:
+            out.append((str((x["n"],x["mode"])),y.get("delta",0)>0 and y["breaks"]<=x["breaks"] and y["graphs"]<=x["graphs"] and y["losses"]==x["losses"] and y["norms"]==x["norms"],str(y)))
+    return out
 def table(obs):
     return "\n".join(f"{name}: real runs {len(o.get('real',[]))}; simulated [device, chunk, implicit, CDNA, restored] {o.get('mixed')}" for name,o in obs.items() if not name.startswith("_"))
 def base_shows_defect(o):
