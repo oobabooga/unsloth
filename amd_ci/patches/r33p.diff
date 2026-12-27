@@ -1,0 +1,2576 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_w8a8.py b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+index 8bc7578b85a..76ea7eceffc 100644
+--- a/studio/backend/core/inference/diffusion_gguf_w8a8.py
++++ b/studio/backend/core/inference/diffusion_gguf_w8a8.py
+@@ -15,6 +15,10 @@ from typing import Any, Optional
+ GGUF_W8A8_ENV = "UNSLOTH_DIFFUSION_GGUF_W8A8"
+ SPEED_OPTIM = "gguf_int8_matmul"
+ FAMILIES = frozenset({"ltx-2.5", "ltx-2"})
++# Ryzen AI Max only, with 4-bit files as for pictures: wider files were picked for their precision.
++WAN_FAMILIES = frozenset({"wan2.2-ti2v-5b", "wan2.2-t2v-a14b"})
++WAN_ARCHS = frozenset({"gfx1151"})
++VIDEO_FAMILIES = FAMILIES | WAN_FAMILIES
+ _SAME_DENOISER = {"ltx-2": "ltx-2.5"}  # LTX-2.3 has the same layers and widths.
+ # gfx1200: RX 9060 XT, gfx1201: RX 9070 / R9700, gfx1151: Ryzen AI Max
+ ROCM_ARCHS = frozenset({"gfx1200", "gfx1201", "gfx1151"})
+@@ -37,6 +41,13 @@ def enabled() -> bool:
+     return raw not in ("0", "off", "false", "no")
+ 
+ 
++def takes_file(family: Any, gguf_filename: Optional[str]) -> bool:
++    if getattr(family, "name", None) not in WAN_FAMILIES:
++        return True
++    from .diffusion_gguf_int8 import narrow_enough
++    return narrow_enough(gguf_filename)
++
++
+ def _card_index(target: Any) -> int:
+     import torch
+     device = torch.device(getattr(target, "torch_device", None) or "cuda")
+@@ -47,7 +58,7 @@ def early_build_spec(
+     family: Any,
+     target: Any,
+     requested: Optional[str] = None,
+-    families: Any = FAMILIES,
++    families: Any = VIDEO_FAMILIES,
+ ) -> Optional[dict]:
+     try:
+         if getattr(family, "name", None) not in families:
+@@ -97,7 +108,11 @@ def _refusal(
+             or torch.cuda.get_device_properties(index).total_memory < _GFX1200_MIN_BYTES
+         ):
+             return "on gfx1200 only for LTX-2.5 on the 16 GB card"
++        if name in WAN_FAMILIES and arch not in WAN_ARCHS:
++            return "Wan takes it on Ryzen AI Max only"
+         return None
++    if name in WAN_FAMILIES:
++        return "Wan takes it on Ryzen AI Max only"
+     return auto_bf16_when_resident_cap_reason(
+         _SAME_DENOISER.get(name, name), tuple(torch.cuda.get_device_capability(index))
+     )
+@@ -144,7 +159,7 @@ def install(
+     target: Any,
+     *,
+     requested: Optional[str] = None,
+-    families: Any = FAMILIES,
++    families: Any = VIDEO_FAMILIES,
+     types: Any = None,
+     min_rows: int = MIN_ROWS,
+     logger: Any = None,
+@@ -249,6 +264,8 @@ def mark(
+     for fqn, module in transformer.named_modules():
+         if not (wanted(module, fqn) if listed is None else fqn in listed):
+             continue
++        if family in WAN_FAMILIES and not fqn.startswith("blocks."):
++            continue  # the text projection would save no time
+         on = (
+             isinstance(module, GGUFLinear)
+             and _packed(module, types)
+diff --git a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+index cdd5eb3d4ec..92604b9f251 100644
+--- a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+@@ -101,8 +101,8 @@ def _env_mode() -> Optional[bool]:
+ 
+ 
+ def winograd_enabled() -> bool:
+-    """Opt-in only: the Winograd routes exceed MIOpen's bf16 error by ~1.5x, the direct routes stay below it."""
+-    return (os.environ.get(WINOGRAD_ENV) or "").strip().lower() in _TRUE
++    """On by default: with the +-1/sqrt(2), +-sqrt(2) points the bf16 error is MIOpen's, no longer 1.5x of it."""
++    return (os.environ.get(WINOGRAD_ENV) or "").strip().lower() not in _FALSE
+ 
+ 
+ def arch_enabled(arch: str) -> bool:
+@@ -195,18 +195,21 @@ def plan(
+         biggest = max(biggest, pack)
+     else:
+         blocked = N * c_pad * D * H * W
+-        if names in ("CBLOCKED_NCDHW", "WINOGRAD_HW_CBLOCKED"):
++        if names == "CBLOCKED_NCDHW":
+             extra += blocked * elt
+             biggest = max(biggest, blocked)
+         if names == "CBLOCKED_NCDHW":
+             extra += K * 27 * c_pad * elt
+             biggest = max(biggest, K * 27 * c_pad)
+         else:
+-            tiles = ((P + 3) // 4) * ((Q + 3) // 4)
+-            v = 36 * N * D * tiles * c_pad
+-            m = 36 * N * OD * tiles * K
+-            extra += v * 2 + m * 4 + 3 * 36 * K * c_pad * 2 + 3 * 36 * K * C * 4
+-            biggest = max(biggest, v, m, 3 * 36 * K * c_pad)
++            from .rocm_triton_conv3d._utils import winograd_strip_rows
++
++            tile_h, tile_w = (P + 3) // 4, (Q + 3) // 4
++            tiles = winograd_strip_rows(c_pad, D, OD, K, tile_h, tile_w) * tile_w
++            v = 36 * D * tiles * c_pad
++            m = 36 * OD * tiles * K
++            extra += (v + m) * 2 + T * 36 * K * c_pad * 2 + T * 36 * K * C * 4
++            biggest = max(biggest, v, m, T * 36 * K * c_pad)
+     return route, extra, biggest
+ 
+ 
+@@ -301,7 +304,7 @@ def _selfcheck(torch: Any, mod: Any, device: Any, dtype: Any) -> bool:
+             ((1, 64, 3, 6, 6), (64, 64, 3, 3, 3), (0, 1, 1), (1, 1, 1)),
+             ((1, 64, 3, 9, 9), (64, 64, 3, 3, 3), (0, 1, 1), (1, 2, 2)),
+             ((1, 32, 5, 6, 6), (32, 32, 3, 1, 1), (1, 0, 0), (2, 1, 1)),
+-            ((1, 160, 3, 28, 28), (96, 160, 3, 3, 3), (1, 1, 1), (1, 1, 1)),
++            ((1, 160, 4, 64, 64), (96, 160, 3, 3, 3), (0, 1, 1), (1, 1, 1)),
+         )
+         try:
+             with torch.no_grad():
+@@ -355,15 +358,91 @@ def _reraise(torch: Any, exc: BaseException) -> bool:
+     return type(exc).__module__.startswith("torch._dynamo")
+ 
+ 
++def _attempt(
++    mod: Any, input: Any, weight: Any, bias: Any, key: tuple, gated: bool, logger: Any
++) -> tuple:
++    """(output or None, the COUNTS entry when None, route name)."""
++    import torch
++
++    x_shape, w_shape, stride, padding, dilation = key[:5]
++    try:
++        route, extra, biggest = plan(
++            mod,
++            x_shape,
++            w_shape,
++            input.element_size(),
++            stride,
++            padding,
++            dilation,
++            contiguous = input.is_contiguous(),
++        )
++    except Exception:  # noqa: BLE001 - shape the dispatcher rejects (non-positive output, ...)
++        return None, "fallback_shape", ""
++    route = route.name
++    if key in _FAILED:
++        return None, "fallback_error", route
++    if biggest > _INT32_MAX:
++        return None, "fallback_shape", route
++    if extra >= MEM_CHECK_MIN_BYTES:
++        free, total = _free_bytes(torch, input.device)
++        if extra + max(MEM_MARGIN_BYTES, int(total * MEM_MARGIN_FRACTION)) > free:
++            return None, "fallback_memory", route
++    if gated and not _variant_ready(mod, input, weight, bias, key, logger):
++        return None, "fallback_cold", route
++    try:
++        if weight.dim() == 4:
++            return mod.conv2d_planes(input, weight, bias, padding), "", route
++        return mod.conv3d(input, weight, bias, stride, padding, dilation), "", route
++    except Exception as exc:  # noqa: BLE001 - not again for this shape
++        if _reraise(torch, exc):
++            raise
++        if _hip_oom(exc):
++            _consume_hip_error()
++            return None, "fallback_memory", route
++        _FAILED.add(key)
++        if logger is not None:
++            logger.warning(
++                "diffusion.rocm_triton_conv3d: Triton conv3d (%s) failed for x=%s w=%s, not used again: %s",
++                route,
++                x_shape,
++                w_shape,
++                repr(exc)[:300],
++            )
++        return None, "fallback_error", route
++
++
++def _picture_conv(torch: Any, m: Any) -> bool:
++    """The 3x3 convolutions behind Wan's enlarging steps: only Winograd beats MIOpen there."""
++    return (
++        isinstance(m, torch.nn.Conv2d)
++        and (m.kernel_size, m.stride, m.dilation) == ((3, 3), (1, 1), (1, 1))
++        and isinstance(m.padding, tuple)
++        and m.in_channels >= 160
++        and m.out_channels >= 96
++    )
++
++
++def _args_3d(module: Any) -> tuple:
++    """(weight shape, stride, padding, dilation), a Conv2d counting as one frame deep."""
++    shape = tuple(module.weight.shape)
++    args = tuple(module.stride), tuple(module.padding), tuple(module.dilation)
++    if len(shape) == 5:
++        return shape, *args
++    stride, padding, dilation = args
++    return (*shape[:2], 1, *shape[2:]), (1, *stride), (0, *padding), (1, *dilation)
++
++
+ def _make_conv_forward(module: Any, original: Any, logger: Any):
+     import torch
+ 
++    flat = isinstance(module, torch.nn.Conv2d)
++
+     def _conv_forward(input, weight, bias):
+         if (
+             _thread_compiling()
+             or not _on_gpu(input)
+             or _capturing(torch)
+-            or input.dim() != 5
++            or input.dim() != (4 if flat else 5)
+             or input.dtype not in (torch.bfloat16, torch.float16)
+             or weight.dtype != input.dtype
+             or (bias is not None and bias.dtype != input.dtype)
+@@ -377,6 +456,14 @@ def _make_conv_forward(module: Any, original: Any, logger: Any):
+         mod = _kernels()
+         if mod is None:
+             return original(input, weight, bias)
++        x = input
++        if flat:
++            x = input.unsqueeze(2)
++            try:
++                if _route_name(mod, x.shape, *_args_3d(module)).name != "WINOGRAD_HW":
++                    return original(input, weight, bias)
++            except Exception:  # noqa: BLE001 - a shape the dispatcher rejects
++                return original(input, weight, bias)
+         gated = _gated()
+         if gated and not _selfcheck_ready(mod, input):
+             COUNTS["fallback_cold"] += 1
+@@ -392,71 +479,26 @@ def _make_conv_forward(module: Any, original: Any, logger: Any):
+             return original(input, weight, bias)
+         if not checked:
+             return original(input, weight, bias)
+-        stride, padding, dilation = (
+-            tuple(module.stride),
+-            tuple(module.padding),
+-            tuple(module.dilation),
+-        )
++        w_shape, stride, padding, dilation = _args_3d(module)
+         key = (
+-            tuple(input.shape),
+-            tuple(weight.shape),
++            tuple(x.shape),
++            w_shape,
+             stride,
+             padding,
+             dilation,
+             input.dtype,
+             input.device.index,
+         )
+-        if key in _FAILED:
+-            COUNTS["fallback_error"] += 1
+-            return original(input, weight, bias)
+-        try:
+-            _route, extra, biggest = plan(
+-                mod,
+-                tuple(input.shape),
+-                tuple(weight.shape),
+-                input.element_size(),
+-                stride,
+-                padding,
+-                dilation,
+-                contiguous = input.is_contiguous(),
+-            )
+-        except Exception:  # noqa: BLE001 - shape the dispatcher rejects (non-positive output, ...)
+-            COUNTS["fallback_shape"] += 1
+-            return original(input, weight, bias)
+-        if biggest > _INT32_MAX:
+-            COUNTS["fallback_shape"] += 1
+-            return original(input, weight, bias)
+-        if extra >= MEM_CHECK_MIN_BYTES:
+-            free, total = _free_bytes(torch, input.device)
+-            if extra + max(MEM_MARGIN_BYTES, int(total * MEM_MARGIN_FRACTION)) > free:
+-                COUNTS["fallback_memory"] += 1
+-                return original(input, weight, bias)
+-        if gated and not _variant_ready(mod, input, weight, bias, key, logger):
+-            COUNTS["fallback_cold"] += 1
+-            return original(input, weight, bias)
+-        try:
+-            y = mod.conv3d(input, weight, bias, stride, padding, dilation)
+-        except Exception as exc:  # noqa: BLE001 - MIOpen for this shape from now on
+-            if _reraise(torch, exc):
+-                raise
+-            y = None
+-            if _hip_oom(exc):
+-                _consume_hip_error()
+-                COUNTS["fallback_memory"] += 1
+-            else:
+-                _FAILED.add(key)
+-                COUNTS["fallback_error"] += 1
+-                if logger is not None:
+-                    logger.warning(
+-                        "diffusion.rocm_triton_conv3d: Triton conv3d failed for x=%s w=%s, MIOpen from now on: %s",
+-                        key[0],
+-                        key[1],
+-                        repr(exc)[:300],
+-                    )
+-        if y is None:
+-            return original(input, weight, bias)
+-        COUNTS["routed"] += 1
+-        return y
++        y, why, route = _attempt(mod, x, weight, bias, key, gated, logger)
++        if flat:
++            y = None if y is None else y.squeeze(2)
++        elif y is None and route.startswith(
++            "WINOGRAD"
++        ):  # cold, short of memory or failed: the direct kernel
++            with mod.direct_only():
++                y, why, _ = _attempt(mod, input, weight, bias, (*key, "direct"), gated, logger)
++        COUNTS["routed" if y is not None else why] += 1
++        return original(input, weight, bias) if y is None else y
+ 
+     _conv_forward._unsloth_triton_conv3d = True
+     return _conv_forward
+@@ -679,8 +721,10 @@ def _variant_key(
+     from .rocm_triton_conv3d.conv3d_1x1x1 import _get_config as config_1x1x1
+     from .rocm_triton_conv3d.conv3d_3x3x3 import _get_config_cblocked as config_cblocked
+     from .rocm_triton_conv3d.conv3d_general import _get_config as config_general
++    from .rocm_triton_conv3d import conv3d_winograd_hw_f4x3 as wino
+     from .rocm_triton_conv3d.ncx_to_cblocked import _get_config_3d as config_prepack
+ 
++    wino_configs = (wino._get_config_input, wino._get_config_gemm, wino._get_config_output)
+     x_shape, w_shape = tuple(int(v) for v in x_shape), tuple(int(v) for v in w_shape)
+     stride, padding, dilation = tuple(stride), tuple(padding), tuple(dilation)
+     N, C, D, H, W = x_shape
+@@ -703,6 +747,8 @@ def _variant_key(
+         bool(aligned),
+         _arch(None) if arch is None else arch,
+     ]
++    if route.startswith("WINOGRAD"):  # one configuration and runtime sizes for every resolution
++        return json.dumps(head + [sorted(config().items()) for config in wino_configs])
+     if route not in _DIRECT_ROUTES:
+         return json.dumps(head + [list(x_shape)])
+     OD, P, Q = mod._out_dhw(D, H, W, T, R, S, stride, padding, dilation)
+@@ -767,6 +813,13 @@ def _tiny_inputs(x_shape, w_shape, stride, padding, dilation):
+         for b in range(4):
+             for c in range(4):
+                 yield (1, C, base[0] + a, base[1] + b, base[2] + c)
++    if tuple(ks) in (
++        (3, 3, 3),
++        (1, 3, 3),
++    ):  # large enough for Winograd (WINOGRAD_MIN_TILES), both classes of D * H * W
++        for a in range(2):
++            for b in range(4):
++                yield (1, C, base[0] + a, base[1] + 91 + b, base[2] + 91)
+ 
+ 
+ def _spec(x_shape, w_shape, stride, padding, dilation, dtype, has_bias, aligned, device) -> dict:
+@@ -838,7 +891,7 @@ def _variant_ready(mod: Any, input: Any, weight: Any, bias: Any, key: tuple, log
+     _refresh()
+     if vk in _READY:
+         return True
+-    if vk in _REFUSED:
++    if vk in _REFUSED or key[-1] == "direct":  # a stand-in is not worth a build
+         return False
+     spec = _spec(
+         key[0],
+@@ -1113,14 +1166,14 @@ def prebuild(vae: Any, logger: Any = None) -> int:
+                     "selfcheck|" + sk,
+                     {"selfcheck": str(w.dtype).replace("torch.", ""), "device": device},
+                 )
+-            args = (tuple(m.stride), tuple(m.padding), tuple(m.dilation))
++            w_shape, *args = _args_3d(m)
+             has_bias = m.bias is not None
+-            shapes = list(_tiny_inputs((1, w.shape[1]), tuple(w.shape), *args))
+-            shapes += _literal_inputs(mod, tuple(w.shape), *args)
++            shapes = list(_tiny_inputs((1, w.shape[1]), w_shape, *args))
++            shapes += _literal_inputs(mod, w_shape, *args)
+             for x in shapes:
+                 try:
+-                    vk = _variant_key(mod, x, tuple(w.shape), *args, w.dtype, has_bias, True, arch)
+-                    _r, _e, biggest = plan(mod, x, tuple(w.shape), w.element_size(), *args)
++                    vk = _variant_key(mod, x, w_shape, *args, w.dtype, has_bias, True, arch)
++                    _r, _e, biggest = plan(mod, x, w_shape, w.element_size(), *args)
+                 except Exception:  # noqa: BLE001
+                     continue
+                 # Past int32 the router keeps it on MIOpen, so nothing to build (a launch would fault).
+@@ -1128,7 +1181,9 @@ def prebuild(vae: Any, logger: Any = None) -> int:
+                     continue
+                 if vk in _READY or vk in _REFUSED or vk in queued:
+                     continue
+-                queued[vk] = _spec(x, tuple(w.shape), *args, w.dtype, has_bias, True, device)
++                if w.dim() == 4 and _r.name != "WINOGRAD_HW":
++                    continue
++                queued[vk] = _spec(x, w_shape, *args, w.dtype, has_bias, True, device)
+         with _PB_LOCK:
+             for vk, spec in queued.items():
+                 if vk not in _PENDING and _ATTEMPTS.get(vk, 0) < MAX_ATTEMPTS:
+@@ -1354,7 +1409,11 @@ def install(vae: Any, logger: Any = None) -> int:
+     mod.ALLOW_WINOGRAD = winograd_enabled()
+     n = 0
+     for m in vae.modules():
+-        if not isinstance(m, torch.nn.Conv3d) or m.groups != 1 or m.padding_mode != "zeros":
++        if (
++            not (isinstance(m, torch.nn.Conv3d) or _picture_conv(torch, m))
++            or m.groups != 1
++            or m.padding_mode != "zeros"
++        ):
+             continue
+         current = m._conv_forward
+         if getattr(current, "_unsloth_triton_conv3d", False):
+@@ -1364,7 +1423,7 @@ def install(vae: Any, logger: Any = None) -> int:
+     if n and logger is not None:
+         tuned = arch.split(":")[0] in TUNED_ARCHES
+         logger.info(
+-            "diffusion.rocm_triton_conv3d: %d %s Conv3d routed to the Triton conv3d on %s%s%s",
++            "diffusion.rocm_triton_conv3d: %d %s convolutions routed to the Triton conv3d on %s%s%s",
+             n,
+             type(vae).__name__,
+             arch,
+diff --git a/studio/backend/core/inference/diffusion_vae_fused.py b/studio/backend/core/inference/diffusion_vae_fused.py
+index c51a48919a4..991f423cc52 100644
+--- a/studio/backend/core/inference/diffusion_vae_fused.py
++++ b/studio/backend/core/inference/diffusion_vae_fused.py
+@@ -550,7 +550,7 @@ def runtime_ok() -> bool:
+ # ROCm runs only the layout-preserving RMS norm: MIOpen convs are slower on channels-last output.
+ ROCM_ENV = "UNSLOTH_VAE_FUSED_ROCM"
+ _ROCM_ARCHS = frozenset({"gfx1151"})
+-_ROCM_VAES = frozenset({"AutoencoderKLQwenImage21", "AutoencoderKLQwenImage"})
++_ROCM_VAES = frozenset({"AutoencoderKLQwenImage21", "AutoencoderKLQwenImage", "AutoencoderKLWan"})
+ _ROCM_BLOCK_S = 128
+ _ROCM_BLOCK_C = 16
+ 
+@@ -692,6 +692,10 @@ def rms_norm_act_nchw(
+     act: bool = True,
+ ) -> Any:
+     """Output keeps x's own contiguous layout; unsupported inputs run the stock module."""
++    if (
++        x.dim() == 5 and not x.is_contiguous()
++    ):  # Wan's enlarging steps hand their frames over permuted
++        x = x.contiguous()
+     if not _rms_nchw_fusable(x, norm):
+         _count("rocm_rms_stock")
+         y = type(norm).forward(norm, x)  # the class forward: this module's own is the patched one
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/_config.py b/studio/backend/core/inference/rocm_triton_conv3d/_config.py
+index ae74cfbe3bf..32966ad8f0a 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/_config.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/_config.py
+@@ -3,7 +3,7 @@
+ #
+ # Vendored from ROCm/aiter (https://github.com/ROCm/aiter), commit 9e5e03626fa119f2429fa1c1578d5a715a6c2401,
+ # aiter/ops/triton/utils/conv_config_utils.py and aiter/ops/triton/configs/gfx1151/triton/conv/conv3d_*/DEFAULT.json (PR #6973); gfx1151 conv3d configs from ROCm/aiter PR #6973 (065f9f99c9d8a412bd63935c2a89b196d3f110d7).
+-# Changes: the gfx1151 conv3d JSON tables inlined (NDHWC table unused, dropped); the same four-tier walk as get_conv_config().
++# Changes: the gfx1151 conv3d JSON tables inlined (NDHWC table and the Winograd per-size entries unused, dropped); the same four-tier walk as get_conv_config().
+ # The vendored portions remain under the MIT License below:
+ #
+ # SPDX-License-Identifier: MIT
+@@ -357,125 +357,14 @@ TABLES = {
+                 "BLOCK_N": 64,
+                 "GROUP_SIZE_M": 8,
+                 "num_stages": 1,
+-                "num_warps": 2,
+-            },
+-            "shapes": {
+-                "N=1,C=320,D=3,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 32,
+-                    "BLOCK_M": 128,
+-                    "BLOCK_N": 128,
+-                    "GROUP_SIZE_M": 4,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=384,D=4,H=90,W=100,K=384,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 64,
+-                    "BLOCK_M": 128,
+-                    "BLOCK_N": 64,
+-                    "GROUP_SIZE_M": 4,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=640,D=3,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 64,
+-                    "BLOCK_M": 128,
+-                    "BLOCK_N": 64,
+-                    "GROUP_SIZE_M": 4,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
++                "num_warps": 4,
+             },
+         },
+         "CONV3D-WINO-HW-F4X3-INPUT": {
+-            "any": {"BLOCK_C": 256, "num_stages": 1, "num_warps": 4},
+-            "shapes_ncdhw": {
+-                "N=1,C=160,D=3,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=160,D=6,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=160,D=6,H=354,W=642,K=160,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 64,
+-                    "num_stages": 1,
+-                    "num_warps": 2,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=192,D=6,H=178,W=198,K=192,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 64,
+-                    "num_stages": 1,
+-                    "num_warps": 2,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=256,D=6,H=354,W=642,K=256,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=320,D=3,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=320,D=3,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 64,
+-                    "num_stages": 1,
+-                    "num_warps": 2,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=320,D=4,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=320,D=6,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-                "N=1,C=384,D=4,H=90,W=100,K=384,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 64,
+-                    "num_stages": 1,
+-                    "num_warps": 2,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=512,D=6,H=354,W=642,K=256,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 64,
+-                    "num_stages": 1,
+-                    "num_warps": 8,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=640,D=3,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_C": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 4,
+-                },
+-            },
++            "any": {"BLOCK_T": 16, "BLOCK_C": 32, "num_stages": 1, "num_warps": 8},
+         },
+         "CONV3D-WINO-HW-F4X3-OUTPUT": {
+-            "any": {"BLOCK_K": 256, "num_stages": 1, "num_warps": 8},
+-            "shapes": {
+-                "N=1,C=160,D=6,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 8,
+-                },
+-                "N=1,C=320,D=3,H=90,W=162,K=640,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 8,
+-                    "waves_per_eu": 2,
+-                },
+-                "N=1,C=320,D=6,H=178,W=322,K=320,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=0,pw=0,dd=1,dh=1,dw=1": {
+-                    "BLOCK_K": 128,
+-                    "num_stages": 1,
+-                    "num_warps": 8,
+-                },
+-            },
++            "any": {"BLOCK_T": 16, "BLOCK_K": 32, "num_stages": 1, "num_warps": 8},
+         },
+     }
+ }
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/_launch.py b/studio/backend/core/inference/rocm_triton_conv3d/_launch.py
+index b2da9589a56..e7fdd36e1f2 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/_launch.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/_launch.py
+@@ -3,7 +3,7 @@
+ #
+ # Vendored from ROCm/aiter (https://github.com/ROCm/aiter), commit 9e5e03626fa119f2429fa1c1578d5a715a6c2401,
+ # aiter/ops/triton/conv/_launch.py; gfx1151 conv3d configs from ROCm/aiter PR #6973 (065f9f99c9d8a412bd63935c2a89b196d3f110d7).
+-# Changes: Conv3D NCDHW launches only (Conv2D and NDHWC launches dropped).
++# Changes: Conv3D NCDHW launches only (Conv2D and NDHWC launches dropped); Winograd runs in strips of tile rows.
+ # The vendored portions remain under the MIT License below:
+ #
+ # SPDX-License-Identifier: MIT
+@@ -78,6 +78,7 @@ from ._utils import (
+     _padding_geometry,
+     _validate_padding_mode,
+     _winograd_transform_storage_dtype,
++    winograd_strip_rows,
+ )
+ from ._config import (
+     format_prepack_shape_key_3d,
+@@ -97,9 +98,9 @@ def _make_mn_grid(M_total, K_out):
+     return grid
+ 
+ 
+-def _make_wino_input_grid(T, C_pad):
++def _make_wino_input_grid(rows, tile_W, C_pad, D):
+     def grid(meta):
+-        return (T, triton.cdiv(C_pad, meta["BLOCK_C"]))
++        return (rows * triton.cdiv(tile_W, meta["BLOCK_T"]), triton.cdiv(C_pad, meta["BLOCK_C"]), D)
+ 
+     return grid
+ 
+@@ -116,9 +117,13 @@ def _make_wino_gemm_grid(T, K_out):
+     return grid
+ 
+ 
+-def _make_wino_output_grid(T, K_out):
++def _make_wino_output_grid(rows, tile_W, K_out, OD):
+     def grid(meta):
+-        return (T, triton.cdiv(K_out, meta["BLOCK_K"]))
++        return (
++            rows * triton.cdiv(tile_W, meta["BLOCK_T"]),
++            triton.cdiv(K_out, meta["BLOCK_K"]),
++            OD,
++        )
+ 
+     return grid
+ 
+@@ -431,112 +436,92 @@ def _launch_3x3x3_cblocked(
+ 
+ 
+ def _launch_winograd_hw_f4x3(
+-    x,
+-    U,
+-    bias_fp32,
+-    y,
+-    N,
+-    C,
+-    D,
+-    H,
+-    W_in,
+-    K_out,
+-    OD,
+-    P,
+-    Q,
+-    C_pad,
+-    padding,
+-    activation,
+-    block_k = 64,
+-    x_blocked = None,
++    x, U, bias_fp32, y, N, C, D, H, W_in, K_out, OD, P, Q, C_pad, padding, activation
+ ):
+-    """Launch 2.5-D Winograd F(4x4,3x3) over H/W and direct depth."""
++    """Launch 2.5-D Winograd F(4x4,3x3) over H/W and direct depth, one strip of tile rows after the other."""
++    if N > 1:
++        for n in range(N):
++            item = slice(n, n + 1)
++            _launch_winograd_hw_f4x3(
++                x[item],
++                U,
++                bias_fp32,
++                y[item],
++                1,
++                C,
++                D,
++                H,
++                W_in,
++                K_out,
++                OD,
++                P,
++                Q,
++                C_pad,
++                padding,
++                activation,
++            )
++        return
+     pd, ph, pw = padding
++    if pd:
++        raise ValueError("Winograd takes frames that are already padded in time")
+     tile_H = (P + 3) // 4
+     tile_W = (Q + 3) // 4
+-    T_hw = tile_H * tile_W
+-    T_v = N * D * T_hw
+-    T_out = N * OD * T_hw
+-
+-    cblocked = x_blocked is not None
+-    x_in = x_blocked if cblocked else x
+-    transform_dtype = _winograd_transform_storage_dtype(x_in.dtype)
+-    V = torch.empty((36, T_v, C_pad), device = x_in.device, dtype = transform_dtype)
+-    M = torch.empty((36, T_out, K_out), device = x_in.device, dtype = torch.float32)
+-
+-    shape_key = format_shape_key_3d(
+-        N = N,
+-        C = C,
+-        D = D,
+-        H = H,
+-        W = W_in,
+-        K = K_out,
+-        T = 3,
+-        R = 3,
+-        S = 3,
+-        sd = 1,
+-        sh = 1,
+-        sw = 1,
+-        pd = pd,
+-        ph = ph,
+-        pw = pw,
+-        dd = 1,
+-        dh = 1,
+-        dw = 1,
+-    )
+-    input_variant = "cblocked" if cblocked else "ncdhw"
+-    input_config = _get_config_wino_hw_input(shape_key = shape_key, M = T_v, variants = (input_variant,))
+-    gemm_config = _get_config_wino_hw_gemm(shape_key = shape_key, M = T_out)
+-    output_config = _get_config_wino_hw_output(shape_key = shape_key, M = T_out)
+-
+-    _winograd_hw_f4x3_input_transform_kernel[_make_wino_input_grid(T_v, C_pad)](
+-        x_in,
+-        V,
+-        N,
+-        C,
+-        C_pad,
+-        D,
+-        H,
+-        W_in,
+-        tile_H,
+-        tile_W,
+-        T_v,
+-        ph,
+-        pw,
+-        Cb = block_k,
+-        CBLOCKED = cblocked,
+-        **input_config,
+-    )
+-
+-    _winograd_hw_f4x3_batched_gemm_kernel[_make_wino_gemm_grid(T_out, K_out)](
+-        V,
+-        U,
+-        M,
+-        N,
+-        D,
+-        OD,
+-        T_hw,
+-        T_v,
+-        T_out,
+-        K_out,
+-        C_pad,
+-        pd,
+-        **gemm_config,
+-    )
+-
+-    _winograd_hw_f4x3_output_transform_kernel[_make_wino_output_grid(T_out, K_out)](
+-        M,
+-        bias_fp32,
+-        y,
+-        N,
+-        K_out,
+-        OD,
+-        P,
+-        Q,
+-        tile_H,
+-        tile_W,
+-        T_out,
+-        HAS_BIAS = bias_fp32 is not None,
+-        ACTIVATION = _kernel_activation(activation),
+-        **output_config,
+-    )
++    rows = winograd_strip_rows(C_pad, D, OD, K_out, tile_H, tile_W)
++    T_hw = rows * tile_W
++    T_v = D * T_hw
++    T_out = OD * T_hw
++
++    transform_dtype = _winograd_transform_storage_dtype(x.dtype)
++    input_config = _get_config_wino_hw_input()
++    gemm_config = _get_config_wino_hw_gemm()
++    spare = gemm_config["BLOCK_M"] * C_pad  # the last program of the GEMM reads past the end
++    V = torch.empty(36 * T_v * C_pad + spare, device = x.device, dtype = transform_dtype)
++    M = torch.empty((36, T_out, K_out), device = x.device, dtype = transform_dtype)
++    output_config = _get_config_wino_hw_output()
++
++    for row0 in range(0, tile_H, rows):
++        row0 = min(row0, tile_H - rows)  # the last strip may repeat rows of the one before
++        _winograd_hw_f4x3_input_transform_kernel[_make_wino_input_grid(rows, tile_W, C_pad, D)](
++            x,
++            V,
++            C,
++            C_pad,
++            D,
++            H,
++            W_in,
++            T_hw,
++            tile_W,
++            T_v,
++            row0,
++            ph,
++            pw,
++            **input_config,
++        )
++        _winograd_hw_f4x3_batched_gemm_kernel[_make_wino_gemm_grid(T_out, K_out)](
++            V,
++            U,
++            M,
++            T_hw,
++            T_v,
++            T_out,
++            K_out,
++            C_pad,
++            TAPS = U.shape[0],
++            **gemm_config,
++        )
++        _winograd_hw_f4x3_output_transform_kernel[_make_wino_output_grid(rows, tile_W, K_out, OD)](
++            M,
++            bias_fp32,
++            y,
++            K_out,
++            OD,
++            P,
++            Q,
++            T_hw,
++            tile_W,
++            T_out,
++            row0,
++            HAS_BIAS = bias_fp32 is not None,
++            ACTIVATION = _kernel_activation(activation),
++            **output_config,
++        )
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/_prepack.py b/studio/backend/core/inference/rocm_triton_conv3d/_prepack.py
+index a2a9fbe91ff..b58910980a2 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/_prepack.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/_prepack.py
+@@ -106,11 +106,11 @@ def clear_conv3d_weight_pack_caches() -> None:
+ 
+ 
+ _WINOGRAD_F4X3_FILTER_MATRIX = (
+-    (1.0 / 4, 0.0, 0.0),
+-    (-1.0 / 6, -1.0 / 6, -1.0 / 6),
+-    (-1.0 / 6, 1.0 / 6, -1.0 / 6),
+-    (1.0 / 24, 1.0 / 12, 1.0 / 6),
+-    (1.0 / 24, -1.0 / 12, 1.0 / 6),
++    (1.0, 0.0, 0.0),
++    (1.0, 0.5**0.5, 0.5),
++    (1.0, -(0.5**0.5), 0.5),
++    (0.5, 0.5**0.5, 1.0),
++    (0.5, -(0.5**0.5), 1.0),
+     (0.0, 0.0, 1.0),
+ )
+ 
+@@ -194,14 +194,17 @@ def prepack_ncdhw_to_cblocked(x: torch.Tensor, block_c: int = BLOCK_K):
+ 
+ 
+ def prepack_winograd_hw_filter_f4x3(w_oidhw: torch.Tensor, block_c: int = BLOCK_K):
+-    """Returns ``[3,36,K_out,C_pad]``; BF16 weights use FP16 storage to reduce Winograd-domain rounding."""
+-    K_out, C, T, R, S = w_oidhw.shape
+-    if (T, R, S) != (3, 3, 3):
+-        raise ValueError(f"Winograd prepack requires 3x3x3, got {(T, R, S)}")
++    """Returns ``[T,36,K_pad,C_pad]``, a Conv2d weight counting as T = 1; BF16 weights use FP16 storage to reduce Winograd-domain rounding."""
++    K_out, C, *kernel = w_oidhw.shape
++    if kernel not in ([3, 3, 3], [1, 3, 3], [3, 3]):
++        raise ValueError(f"Winograd prepack requires 3x3x3, 1x3x3 or 3x3, got {kernel}")
+     C_pad = _round_up_to_block(C, block_c)
+     transformed = _transform_winograd_filter_f4x3(w_oidhw)
+-    transformed = transformed.reshape(K_out, C, 3, 36).permute(2, 3, 0, 1).contiguous()
++    transformed = transformed.reshape(K_out, C, -1, 36).permute(2, 3, 0, 1).contiguous()
+     transformed = _pad_last_dim(transformed, C_pad)
++    spare = _round_up_to_block(K_out, block_c) - K_out
++    if spare:
++        transformed = torch.nn.functional.pad(transformed, (0, 0, 0, spare))
+     return transformed.to(_winograd_transform_storage_dtype(w_oidhw.dtype)), C_pad
+ 
+ 
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/_utils.py b/studio/backend/core/inference/rocm_triton_conv3d/_utils.py
+index 74233c9464f..ab7864882ba 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/_utils.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/_utils.py
+@@ -211,7 +211,7 @@ def _is_winograd_hw_3d_eligible(
+     dilation,
+     C = None,
+ ):
+-    if not _is_3x3x3_conv(T, R, S):
++    if T not in (1, 3) or (R, S) != (3, 3):
+         return False
+     if stride != (1, 1, 1) or dilation != (1, 1, 1):
+         return False
+@@ -222,7 +222,7 @@ def _require_winograd_hw_3d_eligible(name, T, R, S, stride, dilation, C):
+     """Raise if a shape cannot use Conv3D's H/W-only Winograd F(4,3)."""
+     if not _is_winograd_hw_3d_eligible(T, R, S, stride, dilation, C):
+         raise ValueError(
+-            f"{name} requires a 3x3x3 kernel with stride=1, dilation=1, "
++            f"{name} requires a 3x3x3 or 1x3x3 kernel with stride=1, dilation=1, "
+             f"and C >= 4, got {T}x{R}x{S} stride={stride} "
+             f"dilation={dilation} C={C}"
+         )
+@@ -233,6 +233,17 @@ def _winograd_transform_storage_dtype(dtype: torch.dtype) -> torch.dtype:
+     return torch.float16 if dtype == torch.bfloat16 else dtype
+ 
+ 
++# V and M of one strip of tile rows: on a Radeon 8060S sd.cpp's Winograd took 1.4x as long with 512 MiB as with 64.
++WINOGRAD_STRIP_BYTES = 64 << 20
++
++
++def winograd_strip_rows(C_pad, D, OD, K_out, tile_H, tile_W) -> int:
++    """Tile rows per strip: fp16 V and M within WINOGRAD_STRIP_BYTES, strips of about equal height."""
++    row = 36 * tile_W * (D * C_pad + OD * K_out) * 2
++    strips = -(-tile_H // max(1, WINOGRAD_STRIP_BYTES // row))
++    return -(-tile_H // strips)
++
++
+ def launch_extents(
+     route,
+     N,
+@@ -259,13 +270,12 @@ def launch_extents(
+         ext["weight pack"] = K_out * 27 * c_pad
+         if route == "CBLOCKED_NCDHW":
+             ext["NCDHWc input pack"] = N * c_pad * D * H * W
+-    elif route in ("WINOGRAD_HW", "WINOGRAD_HW_CBLOCKED"):
+-        tiles = ((P + 3) // 4) * ((Q + 3) // 4)
+-        ext["Winograd V"] = 36 * N * D * tiles * c_pad
+-        ext["Winograd M"] = 36 * N * OD * tiles * K_out
+-        ext["Winograd filter"] = 3 * 36 * K_out * c_pad
+-        if route == "WINOGRAD_HW_CBLOCKED":
+-            ext["NCDHWc input pack"] = N * c_pad * D * H * W
++    elif route == "WINOGRAD_HW":
++        tile_h, tile_w = (P + 3) // 4, (Q + 3) // 4
++        tiles = winograd_strip_rows(c_pad, D, OD, K_out, tile_h, tile_w) * tile_w
++        ext["Winograd V"] = 36 * D * tiles * c_pad
++        ext["Winograd M"] = 36 * OD * tiles * K_out
++        ext["Winograd filter"] = T * 36 * K_out * c_pad
+     else:
+         raise ValueError(f"unknown conv3d route {route!r}")
+     return ext
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/conv3d.py b/studio/backend/core/inference/rocm_triton_conv3d/conv3d.py
+index 142e13a9784..4541bfaee4a 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/conv3d.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/conv3d.py
+@@ -4,7 +4,7 @@
+ # Vendored from ROCm/aiter (https://github.com/ROCm/aiter), commit 9e5e03626fa119f2429fa1c1578d5a715a6c2401,
+ # aiter/ops/triton/conv/conv3d.py; gfx1151 conv3d configs from ROCm/aiter PR #6973 (065f9f99c9d8a412bd63935c2a89b196d3f110d7).
+ # Changes: NCDHW, zeros padding, no activation (NDHWC / logger dropped); conv3d() is the upstream entry with layout fixed to ncdhw;
+-# H/W Winograd only when ALLOW_WINOGRAD (off: bf16 error 1.45-1.48x MIOpen's); every entry runs check_launch first.
++# H/W Winograd only when ALLOW_WINOGRAD and from WINOGRAD_MIN_TILES up, its input never packed; every entry runs check_launch first.
+ # The vendored portions remain under the MIT License below:
+ #
+ # SPDX-License-Identifier: MIT
+@@ -29,6 +29,8 @@
+ # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
++import contextlib
++import threading
+ from enum import Enum
+ 
+ import torch
+@@ -65,14 +67,28 @@ from ._utils import (
+ )
+ 
+ 
+-# Winograd is opt-in for its higher bf16 error; when False an eligible 3x3x3 runs the cblocked kernel.
++# When False an eligible 3x3x3 runs the cblocked kernel.
+ ALLOW_WINOGRAD = False
++# Below this the direct kernel stays: ten 1024 x 1024 layers of the Wan 2.2 5B decoder do 3% of its multiplications,
++# and their transformed filters would hold 2.1 GiB (four times the plain weight pack).
++WINOGRAD_MIN_TILES = 512
++_DIRECT = threading.local()
++
++
++@contextlib.contextmanager
++def direct_only():
++    """This thread's calls keep to the direct kernels."""
++    before = getattr(_DIRECT, "on", False)
++    _DIRECT.on = True
++    try:
++        yield
++    finally:
++        _DIRECT.on = before
+ 
+ 
+ class Route3D(Enum):
+     ONE_X_ONE_X_ONE = "_conv3d_1x1x1_kernel"
+     WINOGRAD_HW = "_winograd_hw_f4x3_* (3 kernels)"
+-    WINOGRAD_HW_CBLOCKED = "_winograd_hw_f4x3_cblocked_* (3 kernels)"
+     CBLOCKED_NCDHW = "_conv3d_3x3x3_cblocked_kernel"
+     NDHWC_3X3X3 = "_conv3d_3x3x3_ndhwc_kernel"
+     GENERAL = "_conv3d_general_kernel"
+@@ -89,12 +105,16 @@ def _select_3x3x3_ncdhw_method(
+     padding,
+     dilation,
+     block_c = BLOCK_K,
++    T = 3,
+ ):
+     """Wave32 thresholds were fitted on gfx1201, including packing; wave64 keeps a conservative fallback."""
+-    if not _is_winograd_hw_3d_eligible(3, 3, 3, stride, dilation, C):
++    if not _is_winograd_hw_3d_eligible(T, 3, 3, stride, dilation, C):
+         return "general" if C < block_c else "cblocked"
+ 
+-    OD, P, Q = _out_dhw(D, H, W, 3, 3, 3, stride, padding, dilation)
++    if padding[0]:  # the video decoders pad in time themselves
++        return "general" if C < block_c else "cblocked"
++
++    OD, P, Q = _out_dhw(D, H, W, T, 3, 3, stride, padding, dilation)
+     tile_h = (P + 3) // 4
+     tile_w = (Q + 3) // 4
+     tiles = N * OD * tile_h * tile_w
+@@ -111,11 +131,11 @@ def _select_3x3x3_ncdhw_method(
+         return "general"
+ 
+     # Transform/padded-GEMM-bound; the 8x cap also avoids a large Winograd output temporary.
+-    if C < 160 or K_out < 96 or K_out >= 8 * C or tiles < 98:
++    if C < 160 or K_out < 96 or K_out >= 8 * C or tiles < WINOGRAD_MIN_TILES:
+         return "cblocked"
+ 
+     # OD=1: Winograd transforms 3 input planes per output plane; require a measured high-reuse shape.
+-    if OD == 1:
++    if OD == 1 and T == 3:
+         expands_channels = K_out >= 2 * C
+         balanced_channels = C >= 320 and K_out >= 320 and tiles >= 220
+         compresses_channels = C >= 4 * K_out and K_out >= 96
+@@ -126,10 +146,6 @@ def _select_3x3x3_ncdhw_method(
+     small_input = input_elements <= 64 * 1024 * 1024
+     if C >= 1024 and K_out <= 128 and not small_input:
+         return "cblocked"
+-    if (C >= 1024 and small_input) or (
+-        C >= 512 and small_input and (tiles <= 220 or padding != (0, 0, 0))
+-    ):
+-        return "winograd_hw_cblocked"
+     return "winograd_hw"
+ 
+ 
+@@ -154,15 +170,22 @@ def _resolve_route(
+         if layout == "ndhwc":
+             return Route3D.NDHWC_3X3X3
+         method = _select_3x3x3_ncdhw_method(N, C, D, H, W, K_out, stride, padding, dilation)
+-        if method.startswith("winograd") and not ALLOW_WINOGRAD:
++        if method.startswith("winograd") and (not ALLOW_WINOGRAD or getattr(_DIRECT, "on", False)):
+             method = "cblocked"
+         if method == "general":
+             return Route3D.GENERAL
+-        if method == "winograd_hw_cblocked":
+-            return Route3D.WINOGRAD_HW_CBLOCKED
+         if method == "winograd_hw":
+             return Route3D.WINOGRAD_HW
+         return Route3D.CBLOCKED_NCDHW
++    if (
++        (T, R, S) == (1, 3, 3)
++        and layout == "ncdhw"
++        and ALLOW_WINOGRAD
++        and not getattr(_DIRECT, "on", False)
++        and _select_3x3x3_ncdhw_method(N, C, D, H, W, K_out, stride, padding, dilation, T = 1)
++        == "winograd_hw"
++    ):
++        return Route3D.WINOGRAD_HW
+     return Route3D.GENERAL
+ 
+ 
+@@ -344,12 +367,15 @@ def conv3d_winograd_hw_f4x3(
+     block_k = BLOCK_K,
+     padding_mode = "zeros",
+ ):
+-    """2.5D Winograd: F(4x4,3x3) on H,W plus direct depth; needs 3x3x3, stride 1, dilation 1, C>=4."""
++    """2.5D Winograd: F(4x4,3x3) on H,W plus direct depth; needs 3x3x3 or 1x3x3, stride 1, dilation 1, C>=4.
++    A Conv2d weight is passed as it is, so its transformed copy is found again."""
+     stride, padding, dilation = _normalize_conv3d_params(stride, padding, dilation)
+     _validate_conv_devices(x, w_oidhw, bias, op = "conv3d")
+     x, padding = _prepare_conv_padding(x, padding, padding_mode, layout = "ncdhw")
+     x = _ensure_layout(x, "ncdhw")
+-    N, C, D, H, W_in, K_out, T, R, S, OD, P, Q = _conv3d_dims(x, w_oidhw, stride, padding, dilation)
++    N, C, D, H, W_in, K_out, T, R, S, OD, P, Q = _conv3d_dims(
++        x, w_oidhw.unsqueeze(2) if w_oidhw.ndim == 4 else w_oidhw, stride, padding, dilation
++    )
+     _require_winograd_hw_3d_eligible("conv3d_winograd_hw_f4x3", T, R, S, stride, dilation, C)
+     check_launch("WINOGRAD_HW", N, C, D, H, W_in, K_out, T, R, S, OD, P, Q, block_k)
+ 
+@@ -373,68 +399,6 @@ def conv3d_winograd_hw_f4x3(
+         C_pad,
+         padding,
+         activation,
+-        block_k = block_k,
+-    )
+-    return y
+-
+-
+-def conv3d_winograd_hw_f4x3_cblocked(
+-    x,
+-    w_oidhw,
+-    bias = None,
+-    stride = (1, 1, 1),
+-    padding = (0, 0, 0),
+-    dilation = (1, 1, 1),
+-    activation = "none",
+-    block_k = BLOCK_K,
+-    x_blocked = None,
+-    padding_mode = "zeros",
+-):
+-    """2.5D Winograd with a channel-blocked (NCDHWc) input read; ``x_blocked`` is optional pre-packed input."""
+-    stride, padding, dilation = _normalize_conv3d_params(stride, padding, dilation)
+-    _validate_conv_devices(x, w_oidhw, bias, op = "conv3d")
+-    x, padding = _prepare_conv_padding(
+-        x, padding, padding_mode, layout = "ncdhw", x_blocked = x_blocked
+-    )
+-    x = _ensure_layout(x, "ncdhw")
+-    N, C, D, H, W_in, K_out, T, R, S, OD, P, Q = _conv3d_dims(x, w_oidhw, stride, padding, dilation)
+-    _require_winograd_hw_3d_eligible(
+-        "conv3d_winograd_hw_f4x3_cblocked", T, R, S, stride, dilation, C
+-    )
+-    check_launch("WINOGRAD_HW_CBLOCKED", N, C, D, H, W_in, K_out, T, R, S, OD, P, Q, block_k)
+-
+-    y = _alloc_output_3d(N, K_out, OD, P, Q, x, "ncdhw")
+-    bias_fp32 = _prep_bias(bias)
+-    U, C_pad = get_or_make_winograd_hw_filter_f4x3(w_oidhw, block_k)
+-    if x_blocked is None:
+-        x_blocked, C_pad_x = prepack_ncdhw_to_cblocked(x, block_k)
+-    else:
+-        if x_blocked.ndim != 6:
+-            raise ValueError(
+-                "conv3d_winograd_hw_f4x3_cblocked requires a 6-D NCDHWc "
+-                f"x_blocked tensor, got {x_blocked.ndim}-D"
+-            )
+-        C_pad_x = x_blocked.shape[-1] * x_blocked.shape[1]
+-    assert C_pad_x == C_pad, f"Channel padding mismatch: input {C_pad_x} vs weight {C_pad}"
+-    _launch_winograd_hw_f4x3(
+-        x,
+-        U,
+-        bias_fp32,
+-        y,
+-        N,
+-        C,
+-        D,
+-        H,
+-        W_in,
+-        K_out,
+-        OD,
+-        P,
+-        Q,
+-        C_pad,
+-        padding,
+-        activation,
+-        block_k = block_k,
+-        x_blocked = x_blocked,
+     )
+     return y
+ 
+@@ -488,10 +452,6 @@ def _route_and_run(
+         return conv3d_winograd_hw_f4x3(
+             x, w_oidhw, bias, stride, padding, dilation, activation, block_k
+         )
+-    if route == Route3D.WINOGRAD_HW_CBLOCKED:
+-        return conv3d_winograd_hw_f4x3_cblocked(
+-            x, w_oidhw, bias, stride, padding, dilation, activation, block_k
+-        )
+     if route == Route3D.CBLOCKED_NCDHW:
+         return conv3d_ncdhw_cblocked(
+             x, w_oidhw, bias, stride, padding, dilation, activation, block_k
+@@ -539,6 +499,12 @@ def conv3d_ncdhw(
+         )
+ 
+ 
++def conv2d_planes(x, w_oihw, bias, padding):
++    """A Conv2d by Winograd; ``x`` is NCDHW with one frame per batch entry."""
++    with torch.cuda.device(x.device):
++        return conv3d_winograd_hw_f4x3(x, w_oihw, bias, padding = padding)
++
++
+ def conv3d(
+     x,
+     w_oidhw,
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/conv3d_winograd_hw_f4x3.py b/studio/backend/core/inference/rocm_triton_conv3d/conv3d_winograd_hw_f4x3.py
+index c88dff85cc9..35095459c68 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/conv3d_winograd_hw_f4x3.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/conv3d_winograd_hw_f4x3.py
+@@ -3,7 +3,8 @@
+ #
+ # Vendored from ROCm/aiter (https://github.com/ROCm/aiter), commit 9e5e03626fa119f2429fa1c1578d5a715a6c2401,
+ # aiter/ops/triton/_triton_kernels/conv/conv3d_winograd_hw_f4x3.py; gfx1151 conv3d configs from ROCm/aiter PR #6973 (065f9f99c9d8a412bd63935c2a89b196d3f110d7).
+-# Changes: import paths only.
++# Changes: import paths; the spatial sizes are runtime arguments and row0 starts a strip of tile rows; one
++# batch item and no depth padding per launch, so a row of M reads its three rows of V at a fixed distance, without masks.
+ # The vendored portions remain under the MIT License below:
+ #
+ # SPDX-License-Identifier: MIT
+@@ -46,96 +47,74 @@ def _config_name(name_3d, fallback):
+     return name_3d if has_conv_config(name_3d) else fallback
+ 
+ 
+-def _get_config_input(
+-    shape_key = None,
+-    M = None,
+-    variants = (),
+-):
+-    name = _config_name("CONV3D-WINO-HW-F4X3-INPUT", "CONV-WINO-F4X3-INPUT")
+-    return get_conv_config(name, shape_key = shape_key, M = M, variants = variants)
++def _get_config_input():
++    return get_conv_config(_config_name("CONV3D-WINO-HW-F4X3-INPUT", "CONV-WINO-F4X3-INPUT"))
+ 
+ 
+-def _get_config_gemm(shape_key = None, M = None):
+-    name = _config_name("CONV3D-WINO-HW-F4X3-GEMM", "CONV-WINO-F4X3-GEMM")
+-    return get_conv_config(name, shape_key = shape_key, M = M)
++def _get_config_gemm():
++    return get_conv_config(_config_name("CONV3D-WINO-HW-F4X3-GEMM", "CONV-WINO-F4X3-GEMM"))
+ 
+ 
+-def _get_config_output(shape_key = None, M = None):
+-    name = _config_name("CONV3D-WINO-HW-F4X3-OUTPUT", "CONV-WINO-F4X3-OUTPUT")
+-    return get_conv_config(name, shape_key = shape_key, M = M)
++def _get_config_output():
++    return get_conv_config(_config_name("CONV3D-WINO-HW-F4X3-OUTPUT", "CONV-WINO-F4X3-OUTPUT"))
+ 
+ 
+ _winograd_hw_f4x3_input_transform_kernel_repr = make_kernel_repr(
+-    "_winograd_hw_f4x3_input_transform_kernel", ["BLOCK_C", "CBLOCKED"]
++    "_winograd_hw_f4x3_input_transform_kernel", ["BLOCK_T", "BLOCK_C"]
+ )
+ _winograd_hw_f4x3_batched_gemm_kernel_repr = make_kernel_repr(
+     "_winograd_hw_f4x3_batched_gemm_kernel",
+-    ["BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_SIZE_M"],
++    ["TAPS", "BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_SIZE_M"],
+ )
+ _winograd_hw_f4x3_output_transform_kernel_repr = make_kernel_repr(
+     "_winograd_hw_f4x3_output_transform_kernel",
+-    ["BLOCK_K", "HAS_BIAS", "ACTIVATION"],
++    ["BLOCK_T", "BLOCK_K", "HAS_BIAS", "ACTIVATION"],
+ )
+ 
+ 
+-@triton.jit(repr = _winograd_hw_f4x3_input_transform_kernel_repr)
++@triton.jit(
++    repr = _winograd_hw_f4x3_input_transform_kernel_repr,
++    do_not_specialize = ["D", "H", "W_in", "T_hw", "tile_W", "T_v", "row0"],
++)
+ def _winograd_hw_f4x3_input_transform_kernel(
+     X,
+     V,
+-    N,
+     C: tl.constexpr,
+     C_pad: tl.constexpr,
+-    D: tl.constexpr,
+-    H: tl.constexpr,
+-    W_in: tl.constexpr,
+-    tile_H: tl.constexpr,
+-    tile_W: tl.constexpr,
+-    T_v: tl.constexpr,
++    D,
++    H,
++    W_in,
++    T_hw,
++    tile_W,
++    T_v,
++    row0,
+     pad_h,
+     pad_w,
++    BLOCK_T: tl.constexpr,
+     BLOCK_C: tl.constexpr,
+-    Cb: tl.constexpr,
+-    CBLOCKED: tl.constexpr,
+ ):
+-    """Apply BᵀdB to every (n, d) input plane."""
+-    if CBLOCKED:
+-        # X: NCDHWc [N, C_blocks, D, H, W_in, Cb]
+-        stride_x_w: tl.constexpr = Cb
+-        stride_x_h: tl.constexpr = W_in * Cb
+-        stride_x_d: tl.constexpr = H * W_in * Cb
+-        stride_x_cblock: tl.constexpr = D * H * W_in * Cb
+-        stride_x_n: tl.constexpr = (C_pad // Cb) * D * H * W_in * Cb
+-    else:
+-        # X: NCDHW [N, C, D, H, W_in]
+-        stride_x_w: tl.constexpr = 1
+-        stride_x_h: tl.constexpr = W_in
+-        stride_x_d: tl.constexpr = H * W_in
+-        stride_x_c: tl.constexpr = D * H * W_in
+-        stride_x_n: tl.constexpr = C * D * H * W_in
+-
+-    tile_idx = tl.program_id(0)
+-    c_block = tl.program_id(1)
++    """Apply BᵀdB to every input plane, BLOCK_T neighbouring tiles at a time."""
++    # X: [C, D, H, W_in]
++    stride_x_w: tl.constexpr = 1
++    stride_x_h = W_in
++    stride_x_d = H * W_in
++    stride_x_c = D * H * W_in
+ 
+-    dtw = D * tile_H * tile_W
+-    n = tile_idx // dtw
+-    rem = tile_idx % dtw
+-    d = rem // (tile_H * tile_W)
+-    rem2 = rem % (tile_H * tile_W)
+-    th = rem2 // tile_W
+-    tw = rem2 % tile_W
++    pid = tl.program_id(0)
++    c_block = tl.program_id(1)
++    d = tl.program_id(2)
++    blocks = tl.cdiv(tile_W, BLOCK_T)
++    th = pid // blocks
++    tw = (pid % blocks * BLOCK_T + tl.arange(0, BLOCK_T))[:, None]
++    tile_idx = d * T_hw + th * tile_W + tw
+ 
+-    h_start = th * 4 - pad_h
++    h_start = (row0 + th) * 4 - pad_h
+     w_start = tw * 4 - pad_w
+ 
+-    offs_c = c_block * BLOCK_C + tl.arange(0, BLOCK_C)
++    offs_c = (c_block * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
+     c_mask = offs_c < C
+ 
+-    if CBLOCKED:
+-        cblock_idx = offs_c // Cb
+-        c_local = offs_c % Cb
+-        base = X + n * stride_x_n + d * stride_x_d + cblock_idx * stride_x_cblock + c_local
+-    else:
+-        base = X + n * stride_x_n + d * stride_x_d + offs_c * stride_x_c
++    base = X + d * stride_x_d + offs_c * stride_x_c
+ 
+     _winograd_f4x3_input_transform(
+         X,
+@@ -144,7 +123,7 @@ def _winograd_hw_f4x3_input_transform_kernel(
+         tile_idx,
+         offs_c,
+         c_mask,
+-        n < N,
++        tw < tile_W,
+         h_start,
+         w_start,
+         H,
+@@ -153,41 +132,43 @@ def _winograd_hw_f4x3_input_transform_kernel(
+         T_v,
+         stride_x_h,
+         stride_x_w,
++        BLOCK_T,
+         BLOCK_C,
+     )
+ 
+ 
+-@triton.jit(repr = _winograd_hw_f4x3_batched_gemm_kernel_repr)
++@triton.jit(
++    repr = _winograd_hw_f4x3_batched_gemm_kernel_repr,
++    do_not_specialize = ["T_hw", "T_v", "T_out"],
++)
+ def _winograd_hw_f4x3_batched_gemm_kernel(
+     V,
+     U,
+     M_out,
+-    N,
+-    D: tl.constexpr,
+-    OD: tl.constexpr,
+-    T_hw: tl.constexpr,
+-    T_v: tl.constexpr,
+-    T_out: tl.constexpr,
++    T_hw,
++    T_v,
++    T_out,
+     K_out: tl.constexpr,
+     C_pad: tl.constexpr,
+-    pad_d,
++    TAPS: tl.constexpr,
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     BLOCK_K: tl.constexpr,
+     GROUP_SIZE_M: tl.constexpr,
+ ):
+-    """Reduce the three depth taps with a batched GEMM for each transform."""
+-    # V: [36, T_v, C_pad]; U: [3, 36, K_out, C_pad]; M: [36, T_out, K_out]
++    """Reduce the depth taps (three, or one for a picture) with a batched GEMM for each transform."""
++    # V: [36, T_v, C_pad]; U: [TAPS, 36, K_pad, C_pad]; M: [36, T_out, K_out]
++    K_pad: tl.constexpr = (K_out + BLOCK_N - 1) // BLOCK_N * BLOCK_N
+     stride_v_c: tl.constexpr = 1
+     stride_v_tile: tl.constexpr = C_pad
+-    stride_v_alpha: tl.constexpr = T_v * C_pad
++    stride_v_alpha = T_v * C_pad
+     stride_u_c: tl.constexpr = 1
+     stride_u_k: tl.constexpr = C_pad
+-    stride_u_alpha: tl.constexpr = K_out * C_pad
+-    stride_u_tap: tl.constexpr = 36 * K_out * C_pad
++    stride_u_alpha: tl.constexpr = K_pad * C_pad
++    stride_u_tap: tl.constexpr = 36 * K_pad * C_pad
+     stride_m_k: tl.constexpr = 1
+     stride_m_tile: tl.constexpr = K_out
+-    stride_m_alpha: tl.constexpr = T_out * K_out
++    stride_m_alpha = T_out * K_out
+ 
+     pid = tl.program_id(0)
+     alpha = tl.program_id(1)
+@@ -205,29 +186,23 @@ def _winograd_hw_f4x3_batched_gemm_kernel(
+     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     offs_k = tl.arange(0, BLOCK_K)
+-
+-    tile = offs_m % T_hw
+-    od = (offs_m // T_hw) % OD
+-    n = offs_m // (OD * T_hw)
++    # Loads need no mask: V ends in BLOCK_M spare rows, U is padded to whole blocks, and the store drops what is past the end.
+ 
+     v_alpha = V + alpha * stride_v_alpha
+     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
+ 
+-    for t in tl.static_range(3):
+-        id_ = od - pad_d + t
+-        row_valid = (id_ >= 0) & (id_ < D) & (offs_m < T_out)
+-        v_row = n * (D * T_hw) + id_ * T_hw + tile
++    for t in tl.static_range(TAPS):
++        v_base = v_alpha + t * T_hw * stride_v_tile
+         u_base = U + t * stride_u_tap + alpha * stride_u_alpha
+ 
+         for k0 in range(0, C_pad, BLOCK_K):
+             k_offs = k0 + offs_k
+-            k_in = k_offs[None, :] < C_pad
+ 
+-            v_ptrs = v_alpha + v_row[:, None] * stride_v_tile + k_offs[None, :] * stride_v_c
+-            v_tile = tl.load(v_ptrs, mask = row_valid[:, None] & k_in, other = 0.0)
++            v_ptrs = v_base + offs_m[:, None] * stride_v_tile + k_offs[None, :] * stride_v_c
++            v_tile = tl.load(v_ptrs)
+ 
+             u_ptrs = u_base + offs_n[:, None] * stride_u_k + k_offs[None, :] * stride_u_c
+-            u_tile = tl.load(u_ptrs, mask = (offs_n[:, None] < K_out) & k_in, other = 0.0)
++            u_tile = tl.load(u_ptrs)
+ 
+             acc = tl.dot(v_tile, tl.trans(u_tile), acc = acc)
+ 
+@@ -241,51 +216,51 @@ def _winograd_hw_f4x3_batched_gemm_kernel(
+     tl.store(m_ptrs, acc, mask = m_mask)
+ 
+ 
+-@triton.jit(repr = _winograd_hw_f4x3_output_transform_kernel_repr)
++@triton.jit(
++    repr = _winograd_hw_f4x3_output_transform_kernel_repr,
++    do_not_specialize = ["OD", "P", "Q", "T_hw", "tile_W", "T_out", "row0"],
++)
+ def _winograd_hw_f4x3_output_transform_kernel(
+     M_in,
+     BIAS,
+     Y,
+-    N,
+     K_out: tl.constexpr,
+-    OD: tl.constexpr,
+-    P: tl.constexpr,
+-    Q: tl.constexpr,
+-    tile_H: tl.constexpr,
+-    tile_W: tl.constexpr,
+-    T_out: tl.constexpr,
++    OD,
++    P,
++    Q,
++    T_hw,
++    tile_W,
++    T_out,
++    row0,
++    BLOCK_T: tl.constexpr,
+     BLOCK_K: tl.constexpr,
+     HAS_BIAS: tl.constexpr,
+     ACTIVATION: tl.constexpr,
+ ):
+-    """Apply AᵀMA with bias and activation to every output tile."""
++    """Apply AᵀMA with bias and activation to every output tile, BLOCK_T neighbours at a time."""
+     stride_m_tile: tl.constexpr = K_out
+-    stride_m_alpha: tl.constexpr = T_out * K_out
++    stride_m_alpha = T_out * K_out
+     # Y: NCDHW [N, K_out, OD, P, Q]
+     stride_y_q: tl.constexpr = 1
+-    stride_y_p: tl.constexpr = Q
+-    stride_y_o: tl.constexpr = P * Q
+-    stride_y_k: tl.constexpr = OD * P * Q
+-    stride_y_n: tl.constexpr = K_out * OD * P * Q
++    stride_y_p = Q
++    stride_y_o = P * Q
++    stride_y_k = OD * P * Q
+ 
+-    tile_idx = tl.program_id(0)
++    pid = tl.program_id(0)
+     k_block = tl.program_id(1)
++    od = tl.program_id(2)
++    blocks = tl.cdiv(tile_W, BLOCK_T)
++    th = pid // blocks
++    tw = (pid % blocks * BLOCK_T + tl.arange(0, BLOCK_T))[:, None]
++    tile_idx = od * T_hw + th * tile_W + tw
+ 
+-    otw = OD * tile_H * tile_W
+-    n = tile_idx // otw
+-    rem = tile_idx % otw
+-    od = rem // (tile_H * tile_W)
+-    rem2 = rem % (tile_H * tile_W)
+-    th = rem2 // tile_W
+-    tw = rem2 % tile_W
+-
+-    p_start = th * 4
++    p_start = (row0 + th) * 4
+     q_start = tw * 4
+ 
+-    offs_k = k_block * BLOCK_K + tl.arange(0, BLOCK_K)
++    offs_k = (k_block * BLOCK_K + tl.arange(0, BLOCK_K))[None, :]
+     k_mask = offs_k < K_out
+     m_base = M_in + tile_idx * stride_m_tile + offs_k
+-    y_base = Y + n * stride_y_n + od * stride_y_o + offs_k * stride_y_k
++    y_base = Y + od * stride_y_o + offs_k * stride_y_k
+ 
+     _winograd_f4x3_output_transform(
+         BIAS,
+@@ -293,7 +268,7 @@ def _winograd_hw_f4x3_output_transform_kernel(
+         y_base,
+         offs_k,
+         k_mask,
+-        n < N,
++        tw < tile_W,
+         p_start,
+         q_start,
+         P,
+diff --git a/studio/backend/core/inference/rocm_triton_conv3d/winograd_f4x3_common.py b/studio/backend/core/inference/rocm_triton_conv3d/winograd_f4x3_common.py
+index 74ed185ea2d..407e3dcb1d5 100644
+--- a/studio/backend/core/inference/rocm_triton_conv3d/winograd_f4x3_common.py
++++ b/studio/backend/core/inference/rocm_triton_conv3d/winograd_f4x3_common.py
+@@ -3,7 +3,7 @@
+ #
+ # Vendored from ROCm/aiter (https://github.com/ROCm/aiter), commit 9e5e03626fa119f2429fa1c1578d5a715a6c2401,
+ # aiter/ops/triton/_triton_kernels/conv/winograd_f4x3_common.py; gfx1151 conv3d configs from ROCm/aiter PR #6973 (065f9f99c9d8a412bd63935c2a89b196d3f110d7).
+-# Changes: import paths only.
++# Changes: import paths; interpolation points 0, +-1/sqrt(2), +-sqrt(2); spatial sizes are runtime arguments.
+ # The vendored portions remain under the MIT License below:
+ #
+ # SPDX-License-Identifier: MIT
+@@ -39,6 +39,39 @@ from ._activation import (
+ )
+ 
+ 
++# Points 0, +-1/sqrt(2), +-sqrt(2), infinity: in fp16 half the error of 0, +-1, +-2. The rows of B sum to at most one in
++# absolute value, the rows of A take that back. _prepack holds the filter side.
++@triton.jit
++def _b6(d0, d1, d2, d3, d4, d5):
++    d0, d1, d2 = d0.to(tl.float32), d1.to(tl.float32), d2.to(tl.float32)
++    d3, d4, d5 = d3.to(tl.float32), d4.to(tl.float32), d5.to(tl.float32)
++    even1 = 0.390524292 * d2 - 0.195262146 * d4
++    odd1 = 0.276142375 * d1 - 0.138071187 * d3
++    even2 = 0.276142375 * d4 - 0.138071187 * d2
++    odd2 = 0.390524292 * d3 - 0.195262146 * d1
++    return (
++        0.222222222 * (d0 + d4) - 0.555555556 * d2,
++        even1 + odd1,
++        even1 - odd1,
++        even2 + odd2,
++        even2 - odd2,
++        0.222222222 * (d1 + d5) - 0.555555556 * d3,
++    )
++
++
++@triton.jit
++def _a6(m0, m1, m2, m3, m4, m5):
++    m0, m1, m2 = m0.to(tl.float32), m1.to(tl.float32), m2.to(tl.float32)
++    m3, m4, m5 = m3.to(tl.float32), m4.to(tl.float32), m5.to(tl.float32)
++    even1, odd1, even2, odd2 = m1 + m2, m1 - m2, m3 + m4, m3 - m4
++    return (
++        4.5 * m0 + 3.414213562 * even1 + 1.207106781 * even2,
++        2.414213562 * odd1 + 1.707106781 * odd2,
++        1.707106781 * even1 + 2.414213562 * even2,
++        1.207106781 * odd1 + 3.414213562 * odd2 + 4.5 * m5,
++    )
++
++
+ @triton.jit
+ def _winograd_f4x3_input_transform(
+     X,
+@@ -50,55 +83,56 @@ def _winograd_f4x3_input_transform(
+     n_valid,
+     h_start,
+     w_start,
+-    H: tl.constexpr,
+-    W_in: tl.constexpr,
++    H,
++    W_in,
+     C_pad: tl.constexpr,
+-    T: tl.constexpr,
+-    stride_x_h: tl.constexpr,
++    T,
++    stride_x_h,
+     stride_x_w: tl.constexpr,
++    BLOCK_T: tl.constexpr,
+     BLOCK_C: tl.constexpr,
+ ):
+-    """Load one 6x6 input tile, apply B-transforms, and store V."""
++    """Load the 6x6 input tiles, apply B-transforms, and store V."""
+     INPUT_DTYPE: tl.constexpr = X.type.element_ty
+     stride_v_tile: tl.constexpr = C_pad
+-    stride_v_alpha: tl.constexpr = T * C_pad
++    stride_v_alpha = T * C_pad
+ 
+-    d00 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d01 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d02 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d03 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d04 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d05 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d10 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d11 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d12 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d13 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d14 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d15 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d20 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d21 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d22 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d23 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d24 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d25 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d30 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d31 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d32 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d33 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d34 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d35 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d40 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d41 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d42 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d43 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d44 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d45 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d50 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d51 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d52 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d53 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d54 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
+-    d55 = tl.zeros((BLOCK_C,), dtype = INPUT_DTYPE)
++    d00 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d01 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d02 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d03 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d04 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d05 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d10 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d11 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d12 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d13 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d14 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d15 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d20 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d21 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d22 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d23 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d24 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d25 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d30 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d31 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d32 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d33 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d34 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d35 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d40 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d41 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d42 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d43 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d44 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d45 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d50 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d51 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d52 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d53 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d54 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
++    d55 = tl.zeros((BLOCK_T, BLOCK_C), dtype = INPUT_DTYPE)
+ 
+     for r in tl.static_range(6):
+         h = h_start + r
+@@ -187,130 +221,22 @@ def _winograd_f4x3_input_transform(
+                 else:
+                     d55 = val
+ 
+-    # Use fp32 transform arithmetic to avoid fp16 overflow from the 4x/5x terms.
+-    d00f = d00.to(tl.float32)
+-    d01f = d01.to(tl.float32)
+-    d02f = d02.to(tl.float32)
+-    d03f = d03.to(tl.float32)
+-    d04f = d04.to(tl.float32)
+-    d05f = d05.to(tl.float32)
+-    d10f = d10.to(tl.float32)
+-    d11f = d11.to(tl.float32)
+-    d12f = d12.to(tl.float32)
+-    d13f = d13.to(tl.float32)
+-    d14f = d14.to(tl.float32)
+-    d15f = d15.to(tl.float32)
+-    d20f = d20.to(tl.float32)
+-    d21f = d21.to(tl.float32)
+-    d22f = d22.to(tl.float32)
+-    d23f = d23.to(tl.float32)
+-    d24f = d24.to(tl.float32)
+-    d25f = d25.to(tl.float32)
+-    d30f = d30.to(tl.float32)
+-    d31f = d31.to(tl.float32)
+-    d32f = d32.to(tl.float32)
+-    d33f = d33.to(tl.float32)
+-    d34f = d34.to(tl.float32)
+-    d35f = d35.to(tl.float32)
+-    d40f = d40.to(tl.float32)
+-    d41f = d41.to(tl.float32)
+-    d42f = d42.to(tl.float32)
+-    d43f = d43.to(tl.float32)
+-    d44f = d44.to(tl.float32)
+-    d45f = d45.to(tl.float32)
+-    d50f = d50.to(tl.float32)
+-    d51f = d51.to(tl.float32)
+-    d52f = d52.to(tl.float32)
+-    d53f = d53.to(tl.float32)
+-    d54f = d54.to(tl.float32)
+-    d55f = d55.to(tl.float32)
+-
+-    t00 = 4 * d00f - 5 * d20f + d40f
+-    t01 = 4 * d01f - 5 * d21f + d41f
+-    t02 = 4 * d02f - 5 * d22f + d42f
+-    t03 = 4 * d03f - 5 * d23f + d43f
+-    t04 = 4 * d04f - 5 * d24f + d44f
+-    t05 = 4 * d05f - 5 * d25f + d45f
+-
+-    t10 = -4 * d10f - 4 * d20f + d30f + d40f
+-    t11 = -4 * d11f - 4 * d21f + d31f + d41f
+-    t12 = -4 * d12f - 4 * d22f + d32f + d42f
+-    t13 = -4 * d13f - 4 * d23f + d33f + d43f
+-    t14 = -4 * d14f - 4 * d24f + d34f + d44f
+-    t15 = -4 * d15f - 4 * d25f + d35f + d45f
+-
+-    t20 = 4 * d10f - 4 * d20f - d30f + d40f
+-    t21 = 4 * d11f - 4 * d21f - d31f + d41f
+-    t22 = 4 * d12f - 4 * d22f - d32f + d42f
+-    t23 = 4 * d13f - 4 * d23f - d33f + d43f
+-    t24 = 4 * d14f - 4 * d24f - d34f + d44f
+-    t25 = 4 * d15f - 4 * d25f - d35f + d45f
+-
+-    t30 = -2 * d10f - d20f + 2 * d30f + d40f
+-    t31 = -2 * d11f - d21f + 2 * d31f + d41f
+-    t32 = -2 * d12f - d22f + 2 * d32f + d42f
+-    t33 = -2 * d13f - d23f + 2 * d33f + d43f
+-    t34 = -2 * d14f - d24f + 2 * d34f + d44f
+-    t35 = -2 * d15f - d25f + 2 * d35f + d45f
+-
+-    t40 = 2 * d10f - d20f - 2 * d30f + d40f
+-    t41 = 2 * d11f - d21f - 2 * d31f + d41f
+-    t42 = 2 * d12f - d22f - 2 * d32f + d42f
+-    t43 = 2 * d13f - d23f - 2 * d33f + d43f
+-    t44 = 2 * d14f - d24f - 2 * d34f + d44f
+-    t45 = 2 * d15f - d25f - 2 * d35f + d45f
+-
+-    t50 = 4 * d10f - 5 * d30f + d50f
+-    t51 = 4 * d11f - 5 * d31f + d51f
+-    t52 = 4 * d12f - 5 * d32f + d52f
+-    t53 = 4 * d13f - 5 * d33f + d53f
+-    t54 = 4 * d14f - 5 * d34f + d54f
+-    t55 = 4 * d15f - 5 * d35f + d55f
+-
+-    v00 = 4 * t00 - 5 * t02 + t04
+-    v01 = -4 * t01 - 4 * t02 + t03 + t04
+-    v02 = 4 * t01 - 4 * t02 - t03 + t04
+-    v03 = -2 * t01 - t02 + 2 * t03 + t04
+-    v04 = 2 * t01 - t02 - 2 * t03 + t04
+-    v05 = 4 * t01 - 5 * t03 + t05
+-
+-    v10 = 4 * t10 - 5 * t12 + t14
+-    v11 = -4 * t11 - 4 * t12 + t13 + t14
+-    v12 = 4 * t11 - 4 * t12 - t13 + t14
+-    v13 = -2 * t11 - t12 + 2 * t13 + t14
+-    v14 = 2 * t11 - t12 - 2 * t13 + t14
+-    v15 = 4 * t11 - 5 * t13 + t15
+-
+-    v20 = 4 * t20 - 5 * t22 + t24
+-    v21 = -4 * t21 - 4 * t22 + t23 + t24
+-    v22 = 4 * t21 - 4 * t22 - t23 + t24
+-    v23 = -2 * t21 - t22 + 2 * t23 + t24
+-    v24 = 2 * t21 - t22 - 2 * t23 + t24
+-    v25 = 4 * t21 - 5 * t23 + t25
+-
+-    v30 = 4 * t30 - 5 * t32 + t34
+-    v31 = -4 * t31 - 4 * t32 + t33 + t34
+-    v32 = 4 * t31 - 4 * t32 - t33 + t34
+-    v33 = -2 * t31 - t32 + 2 * t33 + t34
+-    v34 = 2 * t31 - t32 - 2 * t33 + t34
+-    v35 = 4 * t31 - 5 * t33 + t35
+-
+-    v40 = 4 * t40 - 5 * t42 + t44
+-    v41 = -4 * t41 - 4 * t42 + t43 + t44
+-    v42 = 4 * t41 - 4 * t42 - t43 + t44
+-    v43 = -2 * t41 - t42 + 2 * t43 + t44
+-    v44 = 2 * t41 - t42 - 2 * t43 + t44
+-    v45 = 4 * t41 - 5 * t43 + t45
+-
+-    v50 = 4 * t50 - 5 * t52 + t54
+-    v51 = -4 * t51 - 4 * t52 + t53 + t54
+-    v52 = 4 * t51 - 4 * t52 - t53 + t54
+-    v53 = -2 * t51 - t52 + 2 * t53 + t54
+-    v54 = 2 * t51 - t52 - 2 * t53 + t54
+-    v55 = 4 * t51 - 5 * t53 + t55
++    # fp32 arithmetic; every value stays within the largest input.
++    t00, t10, t20, t30, t40, t50 = _b6(d00, d10, d20, d30, d40, d50)
++    t01, t11, t21, t31, t41, t51 = _b6(d01, d11, d21, d31, d41, d51)
++    t02, t12, t22, t32, t42, t52 = _b6(d02, d12, d22, d32, d42, d52)
++    t03, t13, t23, t33, t43, t53 = _b6(d03, d13, d23, d33, d43, d53)
++    t04, t14, t24, t34, t44, t54 = _b6(d04, d14, d24, d34, d44, d54)
++    t05, t15, t25, t35, t45, t55 = _b6(d05, d15, d25, d35, d45, d55)
++    v00, v01, v02, v03, v04, v05 = _b6(t00, t01, t02, t03, t04, t05)
++    v10, v11, v12, v13, v14, v15 = _b6(t10, t11, t12, t13, t14, t15)
++    v20, v21, v22, v23, v24, v25 = _b6(t20, t21, t22, t23, t24, t25)
++    v30, v31, v32, v33, v34, v35 = _b6(t30, t31, t32, t33, t34, t35)
++    v40, v41, v42, v43, v44, v45 = _b6(t40, t41, t42, t43, t44, t45)
++    v50, v51, v52, v53, v54, v55 = _b6(t50, t51, t52, t53, t54, t55)
+ 
+     v_base = V + tile_idx * stride_v_tile + offs_c
+-    c_store_mask = offs_c < C_pad
++    c_store_mask = n_valid & (offs_c < C_pad)
+ 
+     tl.store(v_base + 0 * stride_v_alpha, v00, mask = c_store_mask)
+     tl.store(v_base + 1 * stride_v_alpha, v01, mask = c_store_mask)
+@@ -360,93 +286,63 @@ def _winograd_f4x3_output_transform(
+     n_valid,
+     p_start,
+     q_start,
+-    P: tl.constexpr,
+-    Q: tl.constexpr,
+-    stride_m_alpha: tl.constexpr,
+-    stride_y_p: tl.constexpr,
++    P,
++    Q,
++    stride_m_alpha,
++    stride_y_p,
+     stride_y_q: tl.constexpr,
+     HAS_BIAS: tl.constexpr,
+     ACTIVATION: tl.constexpr,
+ ):
+-    """Load M, apply A-transforms with epilogue, and store one 4x4 tile."""
+-    m00 = tl.load(m_base + 0 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m01 = tl.load(m_base + 1 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m02 = tl.load(m_base + 2 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m03 = tl.load(m_base + 3 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m04 = tl.load(m_base + 4 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m05 = tl.load(m_base + 5 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m10 = tl.load(m_base + 6 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m11 = tl.load(m_base + 7 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m12 = tl.load(m_base + 8 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m13 = tl.load(m_base + 9 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m14 = tl.load(m_base + 10 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m15 = tl.load(m_base + 11 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m20 = tl.load(m_base + 12 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m21 = tl.load(m_base + 13 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m22 = tl.load(m_base + 14 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m23 = tl.load(m_base + 15 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m24 = tl.load(m_base + 16 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m25 = tl.load(m_base + 17 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m30 = tl.load(m_base + 18 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m31 = tl.load(m_base + 19 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m32 = tl.load(m_base + 20 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m33 = tl.load(m_base + 21 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m34 = tl.load(m_base + 22 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m35 = tl.load(m_base + 23 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m40 = tl.load(m_base + 24 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m41 = tl.load(m_base + 25 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m42 = tl.load(m_base + 26 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m43 = tl.load(m_base + 27 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m44 = tl.load(m_base + 28 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m45 = tl.load(m_base + 29 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m50 = tl.load(m_base + 30 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m51 = tl.load(m_base + 31 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m52 = tl.load(m_base + 32 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m53 = tl.load(m_base + 33 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m54 = tl.load(m_base + 34 * stride_m_alpha, mask = k_mask, other = 0.0)
+-    m55 = tl.load(m_base + 35 * stride_m_alpha, mask = k_mask, other = 0.0)
++    """Load M, apply A-transforms with epilogue, and store the 4x4 tiles."""
++    m_mask = n_valid & k_mask
++    m00 = tl.load(m_base + 0 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m01 = tl.load(m_base + 1 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m02 = tl.load(m_base + 2 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m03 = tl.load(m_base + 3 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m04 = tl.load(m_base + 4 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m05 = tl.load(m_base + 5 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m10 = tl.load(m_base + 6 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m11 = tl.load(m_base + 7 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m12 = tl.load(m_base + 8 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m13 = tl.load(m_base + 9 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m14 = tl.load(m_base + 10 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m15 = tl.load(m_base + 11 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m20 = tl.load(m_base + 12 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m21 = tl.load(m_base + 13 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m22 = tl.load(m_base + 14 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m23 = tl.load(m_base + 15 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m24 = tl.load(m_base + 16 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m25 = tl.load(m_base + 17 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m30 = tl.load(m_base + 18 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m31 = tl.load(m_base + 19 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m32 = tl.load(m_base + 20 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m33 = tl.load(m_base + 21 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m34 = tl.load(m_base + 22 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m35 = tl.load(m_base + 23 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m40 = tl.load(m_base + 24 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m41 = tl.load(m_base + 25 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m42 = tl.load(m_base + 26 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m43 = tl.load(m_base + 27 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m44 = tl.load(m_base + 28 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m45 = tl.load(m_base + 29 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m50 = tl.load(m_base + 30 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m51 = tl.load(m_base + 31 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m52 = tl.load(m_base + 32 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m53 = tl.load(m_base + 33 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m54 = tl.load(m_base + 34 * stride_m_alpha, mask = m_mask, other = 0.0)
++    m55 = tl.load(m_base + 35 * stride_m_alpha, mask = m_mask, other = 0.0)
+ 
+-    s00 = m00 + m10 + m20 + m30 + m40
+-    s10 = m10 - m20 + 2 * m30 - 2 * m40
+-    s20 = m10 + m20 + 4 * m30 + 4 * m40
+-    s30 = m10 - m20 + 8 * m30 - 8 * m40 + m50
+-    s01 = m01 + m11 + m21 + m31 + m41
+-    s11 = m11 - m21 + 2 * m31 - 2 * m41
+-    s21 = m11 + m21 + 4 * m31 + 4 * m41
+-    s31 = m11 - m21 + 8 * m31 - 8 * m41 + m51
+-    s02 = m02 + m12 + m22 + m32 + m42
+-    s12 = m12 - m22 + 2 * m32 - 2 * m42
+-    s22 = m12 + m22 + 4 * m32 + 4 * m42
+-    s32 = m12 - m22 + 8 * m32 - 8 * m42 + m52
+-    s03 = m03 + m13 + m23 + m33 + m43
+-    s13 = m13 - m23 + 2 * m33 - 2 * m43
+-    s23 = m13 + m23 + 4 * m33 + 4 * m43
+-    s33 = m13 - m23 + 8 * m33 - 8 * m43 + m53
+-    s04 = m04 + m14 + m24 + m34 + m44
+-    s14 = m14 - m24 + 2 * m34 - 2 * m44
+-    s24 = m14 + m24 + 4 * m34 + 4 * m44
+-    s34 = m14 - m24 + 8 * m34 - 8 * m44 + m54
+-    s05 = m05 + m15 + m25 + m35 + m45
+-    s15 = m15 - m25 + 2 * m35 - 2 * m45
+-    s25 = m15 + m25 + 4 * m35 + 4 * m45
+-    s35 = m15 - m25 + 8 * m35 - 8 * m45 + m55
+-
+-    y00 = s00 + s01 + s02 + s03 + s04
+-    y01 = s01 - s02 + 2 * s03 - 2 * s04
+-    y02 = s01 + s02 + 4 * s03 + 4 * s04
+-    y03 = s01 - s02 + 8 * s03 - 8 * s04 + s05
+-    y10 = s10 + s11 + s12 + s13 + s14
+-    y11 = s11 - s12 + 2 * s13 - 2 * s14
+-    y12 = s11 + s12 + 4 * s13 + 4 * s14
+-    y13 = s11 - s12 + 8 * s13 - 8 * s14 + s15
+-    y20 = s20 + s21 + s22 + s23 + s24
+-    y21 = s21 - s22 + 2 * s23 - 2 * s24
+-    y22 = s21 + s22 + 4 * s23 + 4 * s24
+-    y23 = s21 - s22 + 8 * s23 - 8 * s24 + s25
+-    y30 = s30 + s31 + s32 + s33 + s34
+-    y31 = s31 - s32 + 2 * s33 - 2 * s34
+-    y32 = s31 + s32 + 4 * s33 + 4 * s34
+-    y33 = s31 - s32 + 8 * s33 - 8 * s34 + s35
++    s00, s10, s20, s30 = _a6(m00, m10, m20, m30, m40, m50)
++    s01, s11, s21, s31 = _a6(m01, m11, m21, m31, m41, m51)
++    s02, s12, s22, s32 = _a6(m02, m12, m22, m32, m42, m52)
++    s03, s13, s23, s33 = _a6(m03, m13, m23, m33, m43, m53)
++    s04, s14, s24, s34 = _a6(m04, m14, m24, m34, m44, m54)
++    s05, s15, s25, s35 = _a6(m05, m15, m25, m35, m45, m55)
++    y00, y01, y02, y03 = _a6(s00, s01, s02, s03, s04, s05)
++    y10, y11, y12, y13 = _a6(s10, s11, s12, s13, s14, s15)
++    y20, y21, y22, y23 = _a6(s20, s21, s22, s23, s24, s25)
++    y30, y31, y32, y33 = _a6(s30, s31, s32, s33, s34, s35)
+ 
+     if HAS_BIAS:
+         bias = tl.load(BIAS + offs_k, mask = k_mask, other = 0.0).to(tl.float32)
+@@ -484,51 +380,49 @@ def _winograd_f4x3_output_transform(
+     y32 = _apply_activation_from_str(y32, ACTIVATION)
+     y33 = _apply_activation_from_str(y33, ACTIVATION)
+ 
+-    if n_valid:
+-        for r in tl.static_range(4):
+-            p = p_start + r
+-            if p < P:
+-                for s in tl.static_range(4):
+-                    q = q_start + s
+-                    if q < Q:
+-                        if r == 0:
+-                            if s == 0:
+-                                val = y00
+-                            elif s == 1:
+-                                val = y01
+-                            elif s == 2:
+-                                val = y02
+-                            else:
+-                                val = y03
+-                        elif r == 1:
+-                            if s == 0:
+-                                val = y10
+-                            elif s == 1:
+-                                val = y11
+-                            elif s == 2:
+-                                val = y12
+-                            else:
+-                                val = y13
+-                        elif r == 2:
+-                            if s == 0:
+-                                val = y20
+-                            elif s == 1:
+-                                val = y21
+-                            elif s == 2:
+-                                val = y22
+-                            else:
+-                                val = y23
+-                        else:
+-                            if s == 0:
+-                                val = y30
+-                            elif s == 1:
+-                                val = y31
+-                            elif s == 2:
+-                                val = y32
+-                            else:
+-                                val = y33
+-                        tl.store(
+-                            y_base + p * stride_y_p + q * stride_y_q,
+-                            val,
+-                            mask = k_mask,
+-                        )
++    for r in tl.static_range(4):
++        p = p_start + r
++        if p < P:
++            for s in tl.static_range(4):
++                q = q_start + s
++                if r == 0:
++                    if s == 0:
++                        val = y00
++                    elif s == 1:
++                        val = y01
++                    elif s == 2:
++                        val = y02
++                    else:
++                        val = y03
++                elif r == 1:
++                    if s == 0:
++                        val = y10
++                    elif s == 1:
++                        val = y11
++                    elif s == 2:
++                        val = y12
++                    else:
++                        val = y13
++                elif r == 2:
++                    if s == 0:
++                        val = y20
++                    elif s == 1:
++                        val = y21
++                    elif s == 2:
++                        val = y22
++                    else:
++                        val = y23
++                else:
++                    if s == 0:
++                        val = y30
++                    elif s == 1:
++                        val = y31
++                    elif s == 2:
++                        val = y32
++                    else:
++                        val = y33
++                tl.store(
++                    y_base + p * stride_y_p + q * stride_y_q,
++                    val,
++                    mask = k_mask & (q < Q),
++                )
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 9eb9028c63c..9cbdbd8c271 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -15004,11 +15004,12 @@ class VideoBackend:
+             and not _ltx_dev_gguf(fam, gguf_filename, repo_id, display_repo_id, variant_id)
+         ):
+             from . import diffusion_gguf_w8a8
+-            self._start_int8_check_builds(
+-                diffusion_gguf_w8a8.early_build_spec(fam, target, transformer_quant_requested),
+-                target,
+-                _load_token,
+-            )
++            if diffusion_gguf_w8a8.takes_file(fam, gguf_filename):
++                self._start_int8_check_builds(
++                    diffusion_gguf_w8a8.early_build_spec(fam, target, transformer_quant_requested),
++                    target,
++                    _load_token,
++                )
+ 
+         ltx25_client = None
+         ltx25_dev = False
+@@ -16543,13 +16544,24 @@ class VideoBackend:
+             and not _ltx_dev_gguf(fam, gguf_filename, repo_id, display_repo_id, variant_id)
+         ):
+             from . import diffusion_gguf_w8a8
+-            if diffusion_gguf_w8a8.install(
+-                getattr(pipe, "transformer", None),
+-                fam,
+-                target,
+-                requested = transformer_quant_requested,
+-                logger = logger,
+-            ):
++
++            int8_linears = 0
++            if diffusion_gguf_w8a8.takes_file(fam, gguf_filename):
++                denoisers = [getattr(pipe, "transformer", None)]
++                # Wan 2.2 A14B has a second one for the low-noise steps.
++                if getattr(pipe, "transformer_2", None) is not None:
++                    denoisers.append(pipe.transformer_2)
++                int8_linears = sum(
++                    diffusion_gguf_w8a8.install(
++                        denoiser,
++                        fam,
++                        target,
++                        requested = transformer_quant_requested,
++                        logger = logger,
++                    )
++                    for denoiser in denoisers
++                )
++            if int8_linears:
+                 speed_optims += (diffusion_gguf_w8a8.SPEED_OPTIM,)
+                 from .diffusion_attention import _auto_request
+                 from .diffusion_int8_attention import BACKEND as INT8_ATTENTION
+diff --git a/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+index bde02ada208..7c061e0c3cb 100644
+--- a/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
++++ b/studio/backend/tests/test_diffusion_gguf_w8a8_radeon.py
+@@ -134,6 +134,56 @@ def test_the_rx_9060_xt_takes_it_only_where_clips_were_rendered(
+     assert w8.install(_dit(), family, radeon.target) == 2
+ 
+ 
++def _wan_dit():
++    from diffusers import WanTransformer3DModel
++    return WanTransformer3DModel(
++        patch_size = (1, 2, 2),
++        num_attention_heads = 2,
++        attention_head_dim = 256,
++        in_channels = 4,
++        out_channels = 4,
++        text_dim = 32,
++        freq_dim = 16,
++        ffn_dim = 1024,
++        num_layers = 2,
++        cross_attn_norm = True,
++        qk_norm = "rms_norm_across_heads",
++        rope_max_seq_len = 32,
++    ).eval()
++
++
++@pytest.mark.parametrize("name", ["wan2.2-ti2v-5b", "wan2.2-t2v-a14b"])
++@pytest.mark.parametrize(
++    "backend, arch, taken",
++    [
++        ("rocm", "gfx1151", True),
++        ("rocm", "gfx1201", False),
++        ("rocm", "gfx1200", False),
++        ("cuda", "gfx1151", False),
++    ],
++)
++def test_a_wan_gguf_takes_it_on_ryzen_ai_max_only(w8, radeon, name, backend, arch, taken):  # noqa: F811
++    radeon.arch, radeon.target.backend = arch, backend
++    family = types.SimpleNamespace(name = name)
++    assert (w8.early_build_spec(family, radeon.target) is not None) is taken
++    pytest.importorskip("peft")
++    from .test_video_gguf_lora import _pack
++
++    dit = _pack(_wan_dit(), torch.bfloat16)
++    # Q, K, V and out of both attentions, two feed-forward layers, in each of two blocks
++    assert w8.install(dit, family, radeon.target) == (20 if taken else 0)
++    assert len(w8._marked(dit)) == (20 if taken else 0)
++
++
++def test_only_four_bit_wan_files_take_it(w8):  # noqa: F811
++    wan = types.SimpleNamespace(name = "wan2.2-t2v-a14b")
++    for token, taken in (("Q4_K_M", True), ("Q2_K", True), ("Q5_K_M", False), ("Q8_0", False)):
++        file = f"HighNoise/Wan2.2-T2V-A14B-HighNoise-{token}.gguf"
++        assert w8.takes_file(wan, file) is taken
++        assert w8.takes_file(LTX, file)
++    assert not w8.takes_file(wan, None)
++
++
+ @pytest.mark.parametrize("arch", ["gfx1101", "gfx1100"])
+ def test_the_switch_tries_the_other_chips(w8, radeon, monkeypatch, arch):  # noqa: F811
+     radeon.arch = arch
+@@ -237,3 +287,39 @@ def test_a_small_ltx25_clip_rendered_by_the_backend_multiplies_in_int8(
+     (before, _), (after, _) = _clip(saved, "stored"), _clip(saved, "int8")
+     apart = np.abs(before.astype(np.int16) - after.astype(np.int16))
+     assert before.shape == after.shape and apart.max() > 0 and apart.mean() < 3
++
++
++def test_a_small_wan_clip_rendered_by_the_backend_multiplies_in_int8(
++    w8,  # noqa: F811
++    radeon,
++    monkeypatch,
++    saved,  # noqa: F811
++):
++    import numpy as np
++
++    pytest.importorskip("peft")
++    from . import test_video_gguf_lora as wan
++
++    radeon.arch = "gfx1151"
++
++    monkeypatch.setattr(wan, "_tiny_wan_dit", _wan_dit)
++    backend = wan._tiny_wan_backend(monkeypatch)
++    pipe = backend._state.pipe
++    dit = pipe.transformer.to(torch.bfloat16)
++    half = lambda v: v.to(torch.bfloat16) if torch.is_tensor(v) and v.is_floating_point() else v  # noqa: E731
++    dit.register_forward_pre_hook(
++        lambda _m, args, kwargs: (args, {k: half(v) for k, v in kwargs.items()}),
++        with_kwargs = True,
++    )
++    wan._pack(dit.blocks, torch.bfloat16)
++    shape = dict(width = 32, height = 32, num_frames = 5, steps = 3, guidance = 1.0, fps = 24)
++    backend.begin_generate(prompt = "a red fox in snow", seed = 7, video_id = "stored", **shape)
++    ltx._wait_idle(backend)
++    assert w8.call_count() == 0
++    assert w8.install(dit, backend._state.family, radeon.target, min_rows = 1) == 20
++    backend.begin_generate(prompt = "a red fox in snow", seed = 7, video_id = "int8", **shape)
++    ltx._wait_idle(backend)
++    assert w8.call_count() == 20 * 3
++    before, after = (np.asarray(saved[k][0][0], dtype = np.int16) for k in ("stored", "int8"))
++    apart = np.abs(before - after)
++    assert before.shape == after.shape and apart.max() > 0 and apart.mean() < 3
+diff --git a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+index 7ac399b1c5d..01cc76c90f9 100644
+--- a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+@@ -32,8 +32,10 @@ class _Kernels:
+         self.fail = fail
+         try:
+             from core.inference.rocm_triton_conv3d import conv3d as real
++
+             real._is_amd_wave32 = lambda: True
+             self._resolve_route, self._out_dhw = real._resolve_route, real._out_dhw
++            self.direct_only = getattr(real, "direct_only", None)
+         except Exception:  # noqa: BLE001 - no Triton on this host: a fixed route
+             self._resolve_route = lambda *a, **k: types.SimpleNamespace(name = "GENERAL")
+             self._out_dhw = lambda D, H, W, T, Rr, S, st, p, d: tuple(
+@@ -261,7 +263,7 @@ def test_old_triton_keeps_miopen(monkeypatch):
+ _WAN_720P = ((1, 384, 4, 176, 320), (384, 384, 3, 3, 3), 2, (1, 1, 1), (0, 1, 1), (1, 1, 1))
+ 
+ 
+-def test_default_routes_3x3x3_to_direct_kernels_not_winograd(monkeypatch):
++def test_without_winograd_a_3x3x3_runs_the_direct_kernel(monkeypatch):
+     pytest.importorskip("triton")
+     from core.inference.rocm_triton_conv3d import conv3d as real
+ 
+@@ -277,19 +279,13 @@ def test_default_routes_3x3x3_to_direct_kernels_not_winograd(monkeypatch):
+     assert R.plan(k, *_WAN_720P)[0].name.startswith("WINOGRAD_HW")
+ 
+ 
+-def test_winograd_only_on_explicit_opt_in(gpu, monkeypatch):
++def test_winograd_is_on_unless_switched_off(gpu, monkeypatch):
+     monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
+-    assert not R.winograd_enabled()
++    assert R.install(_vae()) == 2 and gpu.ALLOW_WINOGRAD is True
++    monkeypatch.setenv(R.WINOGRAD_ENV, "0")
+     assert R.install(_vae()) == 2 and gpu.ALLOW_WINOGRAD is False
+-    for v in ("0", "", "maybe"):
+-        monkeypatch.setenv(R.WINOGRAD_ENV, v)
+-        assert not R.winograd_enabled()
+-    monkeypatch.setenv(R.ENABLE_ENV, "1")  # routing on everywhere still leaves Winograd off
+     monkeypatch.delenv(R.WINOGRAD_ENV)
+-    assert R.install(_vae()) == 2 and gpu.ALLOW_WINOGRAD is False
+-    monkeypatch.setenv(R.WINOGRAD_ENV, "1")
+-    assert R.install(_vae()) == 2 and gpu.ALLOW_WINOGRAD is True
+-    monkeypatch.setenv(R.ENABLE_ENV, "0")  # the kill switch wins over the Winograd opt-in
++    monkeypatch.setenv(R.ENABLE_ENV, "0")  # the kill switch of the whole router
+     R._DEVICE_OK.clear()
+     assert R.install(_vae()) == 0
+ 
+@@ -324,11 +320,20 @@ def test_selfcheck_bound_and_coverage(monkeypatch):
+     _forget()
+ 
+ 
+-def test_direct_kernels_keep_spatial_sizes_out_of_the_compile_key():
++def test_kernels_keep_spatial_sizes_out_of_the_compile_key():
+     pytest.importorskip("triton")
+     from core.inference.rocm_triton_conv3d import conv3d_1x1x1, conv3d_3x3x3, conv3d_general
++    from core.inference.rocm_triton_conv3d import conv3d_winograd_hw_f4x3 as wino
+ 
+     sizes = {"N", "D", "H", "W_in", "OD", "P", "Q", "M_total"}
++    for kern, names in (
++        (wino._winograd_hw_f4x3_input_transform_kernel, "D H W_in T_hw tile_W T_v row0"),
++        (wino._winograd_hw_f4x3_batched_gemm_kernel, "T_hw T_v T_out"),
++        (wino._winograd_hw_f4x3_output_transform_kernel, "OD P Q T_hw tile_W T_out row0"),
++    ):
++        params = {p.name: p for p in kern.params}
++        for name in names.split():
++            assert not params[name].is_constexpr and params[name].do_not_specialize, name
+     for kern in (
+         conv3d_1x1x1._conv3d_1x1x1_kernel,
+         conv3d_general._conv3d_general_kernel,
+@@ -414,25 +419,100 @@ def test_recycled_conv3d_pack_address(monkeypatch, same_parameter):
+     assert pack.get_or_make_weight_pack_3x3x3(b)[0] is not got
+ 
+ 
+-def test_memory_estimate_counts_winograd_buffers(monkeypatch):
++def test_memory_estimate_counts_one_strip_of_winograd_buffers(monkeypatch):
+     pytest.importorskip("triton")
++    from core.inference.rocm_triton_conv3d import _utils as real_utils
+     from core.inference.rocm_triton_conv3d import conv3d as real
+ 
+     monkeypatch.setattr(real, "ALLOW_WINOGRAD", True)
+     k = _Kernels()
+-    # Wan 2.2 decoder, 720p, 384 channels, 4 frames with cache: H/W Winograd (opt-in)
+-    route, extra, biggest = R.plan(k, *_WAN_720P)
+-    assert route.name.startswith("WINOGRAD_HW")
+-    tiles = 44 * 80
+-    assert extra >= 36 * 4 * tiles * 384 * 2 + 36 * 2 * tiles * 384 * 4  # V + M
+-    assert biggest >= 36 * 4 * tiles * 384
++    # Wan 2.2 decoder, 720p, 384 channels, 4 frames with cache
++    route, extra, _biggest = R.plan(k, *_WAN_720P)
++    assert route.name == "WINOGRAD_HW"
++    whole = 36 * (4 + 2) * 44 * 80 * 384 * 2  # V + M of the frame in one piece: 0.5 GiB
++    rows = real_utils.winograd_strip_rows(384, 4, 2, 384, 44, 80)
++    assert 1 <= rows < 44 and whole * rows // 44 <= real_utils.WINOGRAD_STRIP_BYTES
++    out, filters = 384 * 2 * 176 * 320 * 2, 3 * 36 * 384 * 384 * (2 + 4)
++    assert extra == whole * rows // 44 + out + filters
++
++
++def test_winograd_that_is_not_ready_runs_the_direct_kernel(gpu, monkeypatch):
++    """Cold, short of memory or failed: this call takes the direct kernel, not the slower MIOpen."""
++    pytest.importorskip("triton")
++    from core.inference.rocm_triton_conv3d import conv3d as real
++
++    monkeypatch.setattr(real, "ALLOW_WINOGRAD", True)
++    monkeypatch.setattr(real, "WINOGRAD_MIN_TILES", 1)
++    conv = torch.nn.Conv3d(160, 96, 3, padding = (0, 1, 1), dtype = torch.bfloat16).requires_grad_(
++        False
++    )
++    x = _x((1, 160, 4, 8, 8))
++    ran = []
++
++    def run(x, w, b, stride, padding, dilation):
++        name = R._route_name(real, tuple(x.shape), tuple(w.shape), stride, padding, dilation).name
++        ran.append(name)
++        if name.startswith("WINOGRAD") and fail:
++            raise RuntimeError("compile failed")
++        return F.conv3d(x, w, b, stride, padding, dilation)
++
++    gpu.conv3d = run
++    forward = R._make_conv_forward(conv, conv._conv_forward, None)
++    fail = False
++    want = forward(x, conv.weight, conv.bias)
++    assert ran == ["WINOGRAD_HW"]
++    fail = True
++    assert torch.equal(forward(x, conv.weight, conv.bias), want)
++    assert torch.equal(
++        forward(x, conv.weight, conv.bias), want
++    )  # the failed route is not tried again
++    assert ran[1:] == ["WINOGRAD_HW", "CBLOCKED_NCDHW", "CBLOCKED_NCDHW"]
++    assert R.COUNTS["routed"] == 3 and not R.COUNTS["fallback_error"]
++    assert (
++        real._resolve_route(3, 3, 3, _O3, _O3, 1, 160, 4, 8, 8, 96, "ncdhw", padding = (0, 1, 1)).name
++        == "WINOGRAD_HW"
++    )
++
++
++def test_a_picture_convolution_takes_winograd_or_stays_as_it_is(gpu, monkeypatch):
++    pytest.importorskip("triton")
++    from core.inference.rocm_triton_conv3d import conv3d as real
++
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    monkeypatch.setattr(real, "WINOGRAD_MIN_TILES", 4)
++    vae = torch.nn.Module()
++    vae.up = torch.nn.Conv2d(160, 96, 3, padding = 1, dtype = torch.bfloat16)
++    vae.down = torch.nn.Conv2d(160, 160, 3, stride = 2, dtype = torch.bfloat16)
++    vae.narrow = torch.nn.Conv2d(32, 32, 3, dtype = torch.bfloat16)
++    vae.point = torch.nn.Conv2d(160, 160, 1, dtype = torch.bfloat16)
++    assert R.install(vae) == 1 and "_conv_forward" in vae.up.__dict__
++    shapes = []
++
++    def planes(x, w, b, padding):
++        shapes.append((tuple(x.shape), w is vae.up.weight, padding))
++        return F.conv3d(x, w.unsqueeze(2), b, padding = padding)
++
++    monkeypatch.setattr(gpu, "conv2d_planes", planes, raising = False)
++    frames, small = _x((3, 160, 8, 12)), _x((3, 160, 4, 4))
++    monkeypatch.setattr(real, "ALLOW_WINOGRAD", True)
++    with torch.no_grad():
++        want = F.conv2d(frames, vae.up.weight, vae.up.bias, padding = 1)
++        assert torch.allclose(vae.up(frames).float(), want.float(), atol = 1e-2)
++        assert shapes == [((3, 160, 1, 8, 12), True, (0, 1, 1))] and R.COUNTS["routed"] == 1
++        vae.up(small)  # too few tiles
++        monkeypatch.setattr(real, "ALLOW_WINOGRAD", False)
++        assert torch.equal(vae.up(frames), want)
++    assert len(shapes) == 1 and sum(R.COUNTS.values()) == 1
++    assert R.uninstall(vae) == 1 and "_conv_forward" not in vae.up.__dict__
+ 
+ 
+ def test_int32_index_overflow_stays_on_miopen(gpu, monkeypatch):
+     monkeypatch.setenv(R.ENABLE_ENV, "1")
+     vae = _vae()
+     R.install(vae)
+-    monkeypatch.setattr(R, "plan", lambda *a, **k: (None, 0, 2**31))
++    monkeypatch.setattr(
++        R, "plan", lambda *a, **k: (types.SimpleNamespace(name = "GENERAL"), 0, 2**31)
++    )
+     with torch.no_grad():
+         vae.conv(_x())
+     assert gpu.calls == 0 and R.COUNTS["fallback_shape"] == 1
+@@ -495,7 +575,7 @@ _splat.fix_scalar_splat_dtype()
+ assert _splat.splat_keeps_the_result_dtype()
+ sys.path.insert(0, sys.argv[1])
+ assert "aiter" not in sys.modules
+-from core.inference.rocm_triton_conv3d import _config, conv3d as C
++from core.inference.rocm_triton_conv3d import _config, _utils, conv3d as C
+ _config.get_arch = lambda: "gfx1151"
+ C._validate_conv_devices = lambda *a, **k: None
+ C._is_amd_wave32 = lambda: True
+@@ -510,19 +590,29 @@ for (wino, N, c, D, H, W, K, k, s, p) in [
+     (False, 1, 32, 5, 6, 6, 32, (3, 1, 1), (2, 1, 1), (1, 0, 0)),
+     (False, 1, 160, 3, 28, 28, 96, (3, 3, 3), 1, (1, 1, 1)),
+     (False, 1, 160, 2, 20, 12, 96, (3, 3, 3), 1, (1, 1, 1)),
+-    (True, 1, 160, 3, 28, 28, 96, (3, 3, 3), 1, (1, 1, 1)),
++    (True, 1, 160, 4, 28, 28, 96, (3, 3, 3), 1, (0, 1, 1)),
++    (True, 2, 160, 4, 18, 21, 96, (3, 3, 3), 1, (0, 1, 1)),
++    (True, 1, 160, 4, 10, 70, 96, (3, 3, 3), 1, (0, 1, 1)),
++    (True, 2, 160, 1, 28, 28, 96, (1, 3, 3), 1, (0, 1, 1)),
+     (False, 1, 16, 3, 8, 8, 16, (1, 3, 3), (1, 2, 2), 0),
+ ]:
+-    C.ALLOW_WINOGRAD = wino
++    C.ALLOW_WINOGRAD, C.WINOGRAD_MIN_TILES = wino, 30
++    # Two tile rows per strip (the last strip has one), so every strip offset is used.
++    _utils.WINOGRAD_STRIP_BYTES = 36 * -(-W // 4) * (D * -(-c // 64) * 64 + D * K) * 2 * 2
+     x = torch.randn(N, c, D, H, W, dtype = torch.float16)
+     w = (torch.randn(K, c, *k) * 0.05).half()
+     b = torch.randn(K).half()
+     st, pd, dl = C._normalize_conv3d_params(s, p, 1)
+     seen.add((wino, C._resolve_route(*k, st, dl, N, c, D, H, W, K, "ncdhw", padding = pd).name))
+     y = C.conv3d(x, w, b, s, p, 1)
++    if wino and k[0] == 1:  # what a Conv2d hands over
++        assert torch.equal(C.conv2d_planes(x, w.squeeze(2), b, pd), y)
+     ref = F.conv3d(x.float(), w.float(), b.float(), stride = s, padding = p)
+     rel = float((y.float() - ref).norm() / ref.norm())
+     assert y.dtype == x.dtype and y.shape == ref.shape and rel < 1e-2, (k, rel)
++    if wino:  # points 0, +-1, +-2 give 3.0e-3 here
++        print("winograd", (D, H, W), "%.2e" % rel)
++        assert rel < 2.2e-3, rel
+ assert seen == {
+     (False, "ONE_X_ONE_X_ONE"), (False, "GENERAL"), (False, "CBLOCKED_NCDHW"), (True, "WINOGRAD_HW")
+ }, seen
+@@ -663,6 +753,45 @@ def test_tiny_inputs_compile_what_a_real_480p_and_720p_decode_loads(cold, monkey
+     assert _keys(WAN_720) - _keys(WAN_480)  # 720p hits tuned literal configs
+ 
+ 
++def test_the_load_builds_the_winograd_variants_of_both_resolutions(cold, monkeypatch):
++    from core.inference.rocm_triton_conv3d import conv3d as real
++
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    monkeypatch.setitem(R._STATE, "mod", real)
++    monkeypatch.setattr(real, "_is_amd_wave32", lambda: True)
++    monkeypatch.setattr(real, "ALLOW_WINOGRAD", False)
++    vae = _wan_decoder()
++    assert R.install(vae) == len(vae.decoder) and real.ALLOW_WINOGRAD
++    R.prebuild(vae)
++    job = cold.kicks[-1]
++    built = {s["key"] for s in job["specs"]}
++    needed = {k for k in _keys(WAN_480) | _keys(WAN_720) if "WINOGRAD" in k}
++    assert job["winograd"] and len(needed) >= 5
++    assert needed <= built
++    with real.direct_only():
++        direct = _keys([(w, x) for w, x in WAN_480])
++    assert {
++        k for k in direct if "CBLOCKED" in k
++    } <= built  # the first clips have the direct kernels to fall back on
++
++
++def test_the_load_builds_the_picture_convolutions_too(cold, monkeypatch):
++    from core.inference.rocm_triton_conv3d import conv3d as real
++
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    monkeypatch.setitem(R._STATE, "mod", real)
++    monkeypatch.setattr(real, "_is_amd_wave32", lambda: True)
++    vae = torch.nn.Module()
++    vae.decoder = torch.nn.Conv2d(1024, 1024, 3, padding = 1, device = "meta", dtype = torch.bfloat16)
++    assert R.install(vae) == 1 and R.prebuild(vae) == 1
++    (spec,) = cold.kicks[-1]["specs"]
++    assert spec["w"] == [1024, 1024, 1, 3, 3] and spec["padding"] == [0, 1, 1]
++    real_call = R._variant_key(
++        real, (4, 1024, 1, 176, 320), spec["w"], _O3, (0, 1, 1), _O3, torch.bfloat16, True, True
++    )
++    assert spec["key"] == real_call and "WINOGRAD" in real_call
++
++
+ def _triton_int_class(v: int):
+     jit = pytest.importorskip("triton.runtime.jit")
+     if not hasattr(jit, "native_specialize_impl"):
+diff --git a/studio/backend/tests/test_diffusion_vae_fused_rocm.py b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
+index 7dd796be816..a31e10b82c8 100644
+--- a/studio/backend/tests/test_diffusion_vae_fused_rocm.py
++++ b/studio/backend/tests/test_diffusion_vae_fused_rocm.py
+@@ -206,13 +206,42 @@ def test_install_rocm_skips_other_classes_and_archs(rocm, monkeypatch):
+         up_block_types = ("UpDecoderBlock2D",) * 2, latent_channels = 4, norm_num_groups = 32, layers_per_block = 1,
+     )  # fmt: skip
+     assert F.install(kl) == 0 and not any("forward" in m.__dict__ for m in kl.modules())
+-    wan = diffusers.AutoencoderKLWan(base_dim = 16, z_dim = 4, dim_mult = [1, 2], num_res_blocks = 1)
+-    assert F.install(wan) == 0  # video decode (temporal caches) not measured on ROCm
+     rocm["arch"] = "gfx1201"
+     vae = _qwen21()
+     assert F.install(vae) == 0 and not any("forward" in m.__dict__ for m in vae.modules())
+ 
+ 
++def test_frames_that_an_upsampler_hands_over_permuted_take_the_kernel(rocm, monkeypatch):
++    wan = pytest.importorskip("diffusers.models.autoencoders.autoencoder_kl_wan")
++    norm = wan.WanRMS_norm(8, images = False)
++    x = torch.randn(1, 2, 8, 6, 10).permute(0, 2, 1, 3, 4)
++    seen = []
++    monkeypatch.setattr(F, "_rms_nchw_fusable", lambda y, _n: seen.append(y.is_contiguous()))
++    want = torch.nn.functional.silu(type(norm).forward(norm, x))
++    got = F.rms_norm_act_nchw(x, norm, act = True)
++    assert torch.allclose(got, want, atol = 1e-6) and seen == [True]
++
++
++def test_a_wan_clip_decodes_the_same_through_the_norm_pass(rocm, monkeypatch):
++    """Several latent frames, so the decoder's caches of earlier frames are used too."""
++    calls = _fake_kernel(monkeypatch)
++    diffusers = pytest.importorskip("diffusers")
++    torch.manual_seed(0)
++    vae = diffusers.AutoencoderKLWan(
++        base_dim = 16, z_dim = 4, dim_mult = [1, 2], num_res_blocks = 1, temperal_downsample = [True]
++    ).eval()
++    z = torch.randn(1, 4, 3, 6, 10)
++    with torch.inference_mode():
++        ref = vae.decode(z, return_dict = False)[0]
++        assert F.install(vae) > 0
++        out = vae.decode(z, return_dict = False)[0]
++    assert ref.shape[2] > 1 and torch.allclose(out, ref, atol = 1e-5)
++    assert calls
++    F.uninstall(vae)
++    with torch.inference_mode():
++        assert torch.equal(vae.decode(z, return_dict = False)[0], ref)
++
++
+ def test_rocm_nonfusable_input_runs_stock_and_is_counted(rocm):
+     vae = _qwen21()
+     norm = next(m for m in vae.decoder.modules() if F._is_rms(m))
+@@ -220,7 +249,8 @@ def test_rocm_nonfusable_input_runs_stock_and_is_counted(rocm):
+     before = F.ENGAGED.get("rocm_rms_stock", 0)
+     out = F.rms_norm_act_nchw(x, norm, act = True)
+     assert F.ENGAGED.get("rocm_rms_stock", 0) == before + 1
+-    assert torch.equal(out, torch.nn.functional.silu(type(norm).forward(norm, x)))
++    want = torch.nn.functional.silu(type(norm).forward(norm, x))
++    assert torch.allclose(out, want, atol = 1e-6)  # the frames are put in order first
+ 
+ 
+ def test_rocm_fused_planned_keeps_vae_compile_off(monkeypatch):
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index 3129ef1e6dd..5a38c152fbf 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -15729,3 +15729,52 @@ def test_an_ltx23_gguf_load_offers_its_denoiser_the_int8_multiply(
+     assert seen == early == (["ltx-2"] if offered else [])
+     assert ("gguf_int8_matmul" in status["speed_optims"]) is offered
+     assert diffusion_gguf_w8a8.FAMILIES >= {"ltx-2", "ltx-2.5"}
++
++
++@pytest.mark.parametrize(
++    "family, name, base, denoisers",
++    [
++        ("wan2.2-ti2v-5b", "Wan2.2-TI2V-5B-Q4_K_M.gguf", "Wan-AI/Wan2.2-TI2V-5B-Diffusers", 1),
++        ("wan2.2-ti2v-5b", "Wan2.2-TI2V-5B-Q8_0.gguf", "Wan-AI/Wan2.2-TI2V-5B-Diffusers", 0),
++        (
++            "wan2.2-t2v-a14b",
++            "LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf",
++            "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
++            2,
++        ),
++    ],
++)
++def test_a_wan_gguf_load_offers_every_denoiser_the_int8_multiply(
++    fake_runtime, tmp_path, monkeypatch, family, name, base, denoisers
++):
++    from core.inference import diffusion_autoopt as autoopt
++    from core.inference import diffusion_gguf_w8a8
++
++    seen: list = []
++    early: list = []
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
++    monkeypatch.setattr(
++        diffusion_gguf_w8a8, "install", lambda dit, fam, *_a, **_kw: seen.append((dit, fam)) or 300
++    )
++    monkeypatch.setattr(
++        diffusion_gguf_w8a8, "early_build_spec", lambda fam, *_a: early.append(fam.name)
++    )
++    monkeypatch.setattr(autoopt, "run_speed_layer", lambda *_a, **_kw: {"compiled_dequant": True})
++    files = [name, name.replace("LowNoise", "HighNoise")] if "LowNoise" in name else [name]
++    for file in files:
++        (tmp_path / file).parent.mkdir(exist_ok = True)
++        (tmp_path / file).write_bytes(b"weights")
++    backend = VideoBackend()
++    status = backend.load_pipeline(
++        str(tmp_path),
++        gguf_filename = name,
++        base_repo = base,
++        family_override = family,
++        _load_token = backend._load_token,
++    )
++    pipe = backend._state.pipe
++    both = [pipe.transformer, getattr(pipe, "transformer_2", None)]
++    assert status["loaded"] is True
++    assert [id(dit) for dit, _fam in seen] == [id(dit) for dit in both[:denoisers]]
++    assert early == ([family] if denoisers else [])
++    assert ("gguf_int8_matmul" in status["speed_optims"]) is bool(denoisers)
