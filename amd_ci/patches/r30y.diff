@@ -1,0 +1,171 @@
+diff --git a/studio/backend/tests/conftest.py b/studio/backend/tests/conftest.py
+index 1fb0ee9c8ac..55ad07fbe41 100644
+--- a/studio/backend/tests/conftest.py
++++ b/studio/backend/tests/conftest.py
+@@ -1843,3 +1843,27 @@ def _fresh_remote_image_cache(monkeypatch):
+     if route is not None and hasattr(route, "_REMOTE_IMAGE_CACHE"):
+         monkeypatch.setattr(route, "_REMOTE_IMAGE_CACHE", collections.OrderedDict())
+         monkeypatch.setattr(route, "_remote_image_cache_chars", 0)
++
++
++def pytest_runtest_makereport(item, call):
++    if call.when != "call" or call.excinfo is None or "group_offload" not in item.nodeid:
++        return
++    import torch
++
++    loc = next(t.frame.f_locals for t in reversed(call.excinfo.traceback) if "bare" in t.frame.f_locals)
++    net, x, bare = loc["net"], loc["x"], loc["bare"]
++    zeros = lambda t: [int((t == 0).sum()), t.numel()]
++    out = {"x": x.float().cpu().tolist()[1][-6:], "bare_zeros": zeros(bare)}
++    weights = [m.proj["q"].weight.detach().cpu().clone() for m in net.blocks]
++    y = x.cpu().float()
++    for w in reversed(weights):
++        y = y @ w.float().T
++    out["reference_minus_bare"] = float((y - bare.cpu().float()).abs().max())
++    out["host_zeros"] = [zeros(w) for w in weights]
++    for name in ("out", "expected"):
++        if name in loc:
++            out[name + "_zeros"] = zeros(loc[name])
++    for i in range(6):
++        z = net(x)
++        out[f"again{i}"] = [bool(torch.equal(z, bare)), zeros(z)[0], float((z - bare).abs().max())]
++    item.add_report_section("call", "why", repr(out))
+diff --git a/studio/backend/tests/test_stream_first_use.py b/studio/backend/tests/test_stream_first_use.py
+new file mode 100644
+index 00000000000..a1671dcc39b
+--- /dev/null
++++ b/studio/backend/tests/test_stream_first_use.py
+@@ -0,0 +1,133 @@
++"""The first uploads of a new stream, one variant per process (STREAM_CELL); results to STREAM_OUT, nothing is asserted."""
++import json, os, time
++import pytest
++CELL = os.environ.get("STREAM_CELL")
++pytestmark = pytest.mark.skipif(not CELL, reason = "probe")
++N = 24
++def _write(**k): open(os.environ["STREAM_OUT"], "w").write(json.dumps(k))
++def _judge(torch, ys, ref, t):
++    rows = [[round(1e3 * a, 1), int((y == 0).sum()), int((y != ref).sum())] for a, y in zip(t, ys)]
++    bad = [i for i, r in enumerate(rows) if r[2]]
++    return dict(cell = CELL, wrong = len(bad), of = len(rows), last_wrong = bad[-1] if bad else None, right_after_ms = rows[bad[-1] + 1][0] if bad and bad[-1] + 1 < len(rows) else None, size = ys[0].numel(), rows = rows[:16])
++def test_first_use():
++    import copy, torch
++    from diffusers.hooks import apply_group_offloading, group_offloading as go
++    torch.manual_seed(0); cur = torch.cuda.current_stream()
++    if CELL.startswith("s_"):
++        # five weights take turns in one block of card memory: an old value that is still seen is a wrong result
++        mode = CELL[2:]; s = torch.cuda.Stream(); res = {}; tiny = torch.ones(1).pin_memory(); one = torch.ones(1, device = "cuda"); delay = 0.004 if "_d" in mode else 0
++        for w in (24, 512, 2048):
++            hosts = [(torch.rand(w, w) + i).to(torch.bfloat16).pin_memory() for i in range(5)]; x = torch.randn(2, w, device = "cuda", dtype = torch.bfloat16); rs = []; torch.cuda.synchronize(); n = 150 if w < 2048 else 60; t0 = time.perf_counter()
++            for i in range(n):
++                h = hosts[i % 5]; ev = None
++                with torch.cuda.stream(cur if mode.startswith("default") else s):
++                    if mode.startswith("side"): d = one.new_empty((w, w), dtype = torch.bfloat16); tmp = h.to("cuda", non_blocking = True); d = tmp + 0
++                    else: d = h.to("cuda", non_blocking = not mode.startswith("block"))
++                    if "event" in mode: ev = torch.cuda.Event(); ev.record(s)
++                if delay: time.sleep(delay)
++                if "hostsync" in mode: s.synchronize()
++                if ev is not None: cur.wait_event(ev)
++                if "wait" in mode: cur.wait_stream(s)
++                if "rec" in mode: cur.record_event()
++                if "cursync" in mode: cur.synchronize()
++                if "tinyup" in mode: tiny.to("cuda", non_blocking = True)
++                if "tinykernel" in mode: one.add_(0)
++                if "tinyclone" in mode: one.clone()
++                if "markwait" in mode: e2 = torch.cuda.Event(); e2.record(cur); s.wait_event(e2); e3 = torch.cuda.Event(); e3.record(s); cur.wait_event(e3)
++                if "sidecopy" in mode:
++                    with torch.cuda.stream(s): one.clone()
++                    cur.wait_stream(s)
++                rs.append(x @ d); cur.synchronize(); del d
++            took = (time.perf_counter() - t0) / n * 1e3; refs = [x @ h.cuda() for h in hosts]; torch.cuda.synchronize(); refs = [x @ h.cuda() for h in hosts]
++            res[str(w)] = [sum(int(not torch.equal(r, refs[i % 5])) for i, r in enumerate(rs)), n, round(took, 2)]
++        return _write(cell = CELL, sizes = res, wrong = sum(v[0] for v in res.values()), of = sum(v[1] for v in res.values()))
++    if CELL.startswith("k_"):
++        mode = CELL[2:]; s = torch.cuda.Stream(); res = {}
++        for w in (8, 24, 48, 96, 192, 512, 1024, 2048):
++            h = (torch.rand(w, w) + 1).to(torch.bfloat16); h = h if mode == "pageable" else h.pin_memory(); eye = torch.eye(w, device = "cuda", dtype = torch.bfloat16); torch.cuda.synchronize(); reads = {"add": [], "matmul": [], "clone": []}
++            for i in range(18):
++                with torch.cuda.stream(cur if mode == "default" else s): d = h.to("cuda", non_blocking = mode in ("nb_sync", "nb_wait"))
++                if mode == "nb_sync": s.synchronize()
++                if mode in ("wait", "nb_wait"): cur.wait_stream(s)
++                kind = ("add", "matmul", "clone")[i % 3]; reads[kind].append(d + 0 if kind == "add" else d @ eye if kind == "matmul" else d.clone())
++                if mode == "free": cur.synchronize(); del d
++            ref = h.cuda(); torch.cuda.synchronize(); res[f"{w}x{w} {w * w * 2} B"] = {k: f"{sum(int(not torch.equal(r, ref)) for r in v)}/{len(v)}" for k, v in reads.items()}
++        return _write(cell = CELL, sizes = res, wrong = sum(int(x.split("/")[0]) for r in res.values() for x in r.values()), of = 18 * 8)
++    if CELL.startswith("net_"):
++        _, w, *flags = CELL.split("_"); w = int(w); norm = "mix" in flags
++        class Net(torch.nn.Module):
++            def __init__(s): super().__init__(); s.blocks = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(w, w), torch.nn.LayerNorm(w), torch.nn.Linear(w, w, bias = False)) if norm else torch.nn.Linear(w, w, bias = False) for _ in range(6 if "slow" in flags else 3)])
++            def forward(s, x):
++                for b in s.blocks:
++                    if "slow" in flags:
++                        for _ in range(12): big @ big
++                    x = b(x)
++                return x
++        big = torch.rand(2048, 2048, device = "cuda", dtype = torch.bfloat16)
++        net = Net().to(torch.bfloat16); keep = copy.deepcopy(net); x = torch.randn(2, w, device = "cuda", dtype = torch.bfloat16); extra = {}; was = None
++        if "studio1" in flags or "studio0" in flags:
++            from core.inference import diffusion_memory as dm, host_pinning as hp
++            os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = "1" if "studio1" in flags else "0"; was = hp.device_is_integrated; hp.device_is_integrated = lambda device = None: False
++            class Pipe: pass
++            p = Pipe(); p.transformer = net; p.components = {"transformer": net}; extra["placed"] = dm._apply_group_offload(p, "cuda", None); extra["prefetcher"] = bool(getattr(net, "_unsloth_group_prefetcher", None))
++        else: apply_group_offloading(net, onload_device = torch.device("cuda"), offload_device = torch.device("cpu"), offload_type = "block_level", num_blocks_per_group = 1, use_stream = True, record_stream = "rec" in flags)
++        ys, t = [], []; t0 = time.perf_counter()
++        try:
++            with torch.set_grad_enabled("nograd" not in flags):
++                for _ in range(N): ys.append(net(x)); t.append(time.perf_counter() - t0)
++        finally:
++            if was is not None: hp.device_is_integrated = was
++        out = _judge(torch, ys, keep.cuda()(x), t); out.update(extra); return _write(**out)
++    if CELL.startswith("raw"):
++        s = torch.cuda.Stream(); h = (torch.rand(4, 24, 24) + 1).to(torch.bfloat16).pin_memory(); ds, rs, t = [], [], []; t0 = time.perf_counter()
++        for _ in range(N):
++            with torch.cuda.stream(s): d = h.to("cuda", non_blocking = CELL != "raw")
++            if CELL == "raw_wait": cur.wait_stream(s)
++            if CELL == "raw_sync": s.synchronize()
++            ds.append(d); rs.append(d.clone()); t.append(time.perf_counter() - t0)
++        ref = h.cuda(); out = _judge(torch, rs, ref, t); out["uploads_wrong_at_the_end"] = sum(int(not torch.equal(d, ref)) for d in ds); return _write(**out)
++    if CELL.startswith("studio"):
++        from core.inference import diffusion_memory as dm, host_pinning as hp
++        os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = "1" if CELL.endswith("1") else "0"
++        class Net(torch.nn.Module):
++            def __init__(s, w = 512): super().__init__(); s.blocks = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(w, w), torch.nn.GELU()) for _ in range(5)])
++            def forward(s, x):
++                for b in s.blocks: x = b(x)
++                return x
++        net = Net().to(torch.bfloat16); keep = copy.deepcopy(net); x = torch.randn(4, 512, dtype = torch.bfloat16, device = "cuda")
++        was = hp.device_is_integrated; hp.device_is_integrated = lambda device = None: False
++        try:
++            class Pipe: pass
++            p = Pipe(); p.transformer = net; p.components = {"transformer": net}; placed = dm._apply_group_offload(p, "cuda", None)
++            ys, t = [], []; t0 = time.perf_counter()
++            with torch.no_grad():
++                for _ in range(N): ys.append(net(x)); t.append(time.perf_counter() - t0)
++                ref = keep.cuda()(x)
++        finally: hp.device_is_integrated = was
++        out = _judge(torch, ys, ref, t); out["placed"] = placed; out["prefetcher"] = bool(getattr(net, "_unsloth_group_prefetcher", None)); return _write(**out)
++    import test_diffusion_lora_files as lt
++    class Net(torch.nn.Module):
++        def __init__(s): super().__init__(); s.blocks = torch.nn.ModuleList([lt._Block(), lt._Block(24)])
++        def forward(s, x): return s.blocks[0](s.blocks[1](x))
++    net = Net().to(torch.bfloat16); keep = copy.deepcopy(net); orig = go.ModuleGroup._onload_from_memory
++    apply_group_offloading(net, onload_device = torch.device("cuda"), offload_device = torch.device("cpu"), offload_type = "block_level", num_blocks_per_group = 1, use_stream = CELL != "nostream")
++    s = next((hk.group.stream for m in net.modules() for hk in getattr(getattr(m, "_diffusers_hook", None), "hooks", {}).values() if getattr(hk, "group", None)), None); tries = None
++    def onload(self):
++        orig(self)
++        if CELL == "wait": cur.wait_stream(self.stream)
++        elif CELL == "sync": self.stream.synchronize()
++        elif CELL == "event": e = torch.cuda.Event(); e.record(self.stream); e.synchronize()
++    if CELL in ("wait", "sync", "event"): go.ModuleGroup._onload_from_memory = onload
++    x = torch.randn(2, 24, device = "cuda", dtype = torch.bfloat16)
++    if CELL == "sleep": torch.cuda.synchronize(); time.sleep(3)
++    if CELL == "warm":
++        one = torch.ones(1).pin_memory(); tries = 0
++        while tries < 500:
++            tries += 1
++            with torch.cuda.stream(s): d = one.to("cuda")
++            if float(d.clone().item()) == 1.0: break
++    try:
++        ys, t = [], []; t0 = time.perf_counter()
++        for _ in range(N): ys.append(net(x)); t.append(time.perf_counter() - t0)
++    finally: go.ModuleGroup._onload_from_memory = orig
++    out = _judge(torch, ys, keep.cuda()(x), t); out["tries"] = tries; out["queue"] = [getattr(s, "stream_id", None), cur.stream_id]; _write(**out)
