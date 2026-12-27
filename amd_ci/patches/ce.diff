@@ -1,0 +1,217 @@
+diff --git a/tests/studio/install/test_rocm_support.py b/tests/studio/install/test_rocm_support.py
+index f286526eee..0301c08331 100644
+--- a/tests/studio/install/test_rocm_support.py
++++ b/tests/studio/install/test_rocm_support.py
+@@ -4032,7 +4032,7 @@ class TestIsRdnaExpansion:
+     def test_is_cdna_not_changed(self):
+         utils_path = PACKAGE_ROOT / "unsloth" / "kernels" / "utils.py"
+         source = utils_path.read_text(encoding = "utf-8")
+-        func_start = source.find("def is_cdna()")
++        func_start = source.index("def is_cdna(")
+         func_body = source[func_start : source.find("\ndef ", func_start + 1)]
+         assert "gfx940" in func_body
+         assert "gfx941" in func_body
+diff --git a/tests/test_cross_entropy_wave64_warps.py b/tests/test_cross_entropy_wave64_warps.py
+index 04d79f26fc..c3c0220d97 100644
+--- a/tests/test_cross_entropy_wave64_warps.py
++++ b/tests/test_cross_entropy_wave64_warps.py
+@@ -3,58 +3,93 @@
+ 
+ """Launches must fit 1024 threads per block."""
+ 
++import contextlib
+ import types
+ 
+ import pytest
+ import torch
+ 
+-if not torch.cuda.is_available():
+-    pytest.skip("unsloth.kernels needs a CUDA or ROCm device", allow_module_level = True)
++from real_accelerator import has_real_cuda
+ 
+ from unsloth.kernels import cross_entropy_loss as ce_mod
+ from unsloth.kernels import utils as utils_mod
+ from unsloth.kernels.utils import MAX_FUSED_SIZE
+ 
+ 
+-def _fake_target(
+-    monkeypatch,
+-    hip,
+-    warp_size = None,
+-):
+-    target = types.SimpleNamespace(arch = "gfx906", warp_size = warp_size)
+-    driver = types.SimpleNamespace(active = types.SimpleNamespace(get_current_target = lambda: target))
++def _fake_targets(monkeypatch, hip, warp_sizes):
++    current = 0
++    probes = []
++
++    @contextlib.contextmanager
++    def device(index):
++        nonlocal current
++        previous, current = current, index
++        try:
++            yield
++        finally:
++            current = previous
++
++    def get_current_target():
++        probes.append(current)
++        size = warp_sizes[current]
++        if size is None:
++            raise RuntimeError("target unavailable")
++        return types.SimpleNamespace(arch = "gfx942" if size == 64 else "gfx1151", warp_size = size)
++
++    driver = types.SimpleNamespace(
++        active = types.SimpleNamespace(get_current_target = get_current_target)
++    )
+     monkeypatch.setattr(utils_mod, "is_hip", lambda: hip)
+     monkeypatch.setattr(
+         utils_mod, "triton", types.SimpleNamespace(runtime = types.SimpleNamespace(driver = driver))
+     )
++    monkeypatch.setattr(torch.cuda, "device", device)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
++    return probes
++
++
++@pytest.fixture
++def clear_warp_cache():
++    utils_mod.max_num_warps.cache_clear()
++    ce_mod._chunked_forward_config_at.cache_clear()
++    yield
++    utils_mod.max_num_warps.cache_clear()
++    ce_mod._chunked_forward_config_at.cache_clear()
+ 
+ 
+ @pytest.mark.parametrize(
+     "hip, warp_size, expected",
+     [(False, None, 32), (True, 64, 16), (True, 32, 32), (True, None, 16)],
+ )
+-def test_max_num_warps_is_1024_threads_over_the_warp_size(hip, warp_size, expected, monkeypatch):
+-    _fake_target(monkeypatch, hip, warp_size)
+-    utils_mod.max_num_warps.cache_clear()
+-    try:
+-        assert utils_mod.max_num_warps() == expected
+-    finally:
+-        utils_mod.max_num_warps.cache_clear()
++def test_max_num_warps_is_1024_threads_over_the_warp_size(
++    hip, warp_size, expected, monkeypatch, clear_warp_cache
++):
++    probes = _fake_targets(monkeypatch, hip, [warp_size])
++    assert utils_mod.max_num_warps() == expected
++    assert utils_mod.is_cdna() == (hip and warp_size == 64)
++    assert probes == ([0] if hip else [])
+ 
+ 
+-@pytest.mark.parametrize("warps", [16, 32])
++@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+ @pytest.mark.parametrize("vocab", [65537, 128256, 262144])
+-def test_chunked_forward_on_hip_uses_the_warp_limit(warps, vocab, monkeypatch):
++def test_mixed_wave_sizes(order, vocab, monkeypatch, clear_warp_cache):
++    probes = _fake_targets(monkeypatch, True, [32, 64])
+     monkeypatch.setattr(torch.version, "hip", "6.3")
+-    monkeypatch.setattr(ce_mod, "max_num_warps", lambda: warps)
+-    ce_mod._chunked_forward_config_at.cache_clear()
+-    try:
+-        assert ce_mod._chunked_forward_config_at("cuda", 0, vocab) == (MAX_FUSED_SIZE, warps)
+-    finally:
+-        ce_mod._chunked_forward_config_at.cache_clear()
++    configs = [ce_mod._chunked_forward_config(torch.device("cuda", i), vocab) for i in order]
++    assert configs == [(MAX_FUSED_SIZE, (32, 16)[i]) for i in order]
++    for i in order:
++        device = torch.device("cuda", i)
++        expected = (32, 16)[i]
++        assert utils_mod.is_cdna(device) == (i == 1)
++        assert utils_mod.max_num_warps(str(device)) == expected
++        with torch.cuda.device(i):
++            assert utils_mod.max_num_warps() == expected
++            assert utils_mod.max_num_warps(torch.device("cuda")) == expected
++        assert torch.cuda.current_device() == 0
++    assert probes == list(order)
+ 
+ 
+-# 40000: single block kernel (BLOCK_SIZE 65536, 32 warps before the cap); the others: chunked.
++@pytest.mark.skipif(not has_real_cuda(), reason = "requires CUDA or ROCm")
+ @pytest.mark.parametrize("vocab", [40000, 128256, 262144])
+ @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+ def test_loss_and_grads_match_torch(vocab, dtype):
+diff --git a/unsloth/kernels/cross_entropy_loss.py b/unsloth/kernels/cross_entropy_loss.py
+index ce9622d5f7..09eaab1185 100644
+--- a/unsloth/kernels/cross_entropy_loss.py
++++ b/unsloth/kernels/cross_entropy_loss.py
+@@ -142,7 +142,7 @@ def _chunked_forward_config_at(device_type, index, vocab_size):
+         config = _CHUNKED_FORWARD_CONFIGS.get(capability)
+         if config is not None and (config[2] is None or vocab_size <= config[2]):
+             return config[0], config[1]
+-    return MAX_FUSED_SIZE, max_num_warps()
++    return MAX_FUSED_SIZE, max_num_warps(index)
+ 
+ 
+ def _chunked_forward_config(device, vocab_size):
+@@ -357,9 +357,9 @@ class Fast_CrossEntropyLoss(torch.autograd.Function):
+         num_warps: int
+         if n_chunks == 1:
+             BLOCK_SIZE, num_warps = calculate_settings(vocab_size)
+-            if is_cdna():
++            if is_cdna(device):
+                 num_warps = num_warps // 2
+-            num_warps = min(num_warps, max_num_warps())
++            num_warps = min(num_warps, max_num_warps(device))
+             logsumexp = torch.empty(n_rows, dtype = torch.float32, device = device)
+ 
+             with torch_gpu_device(device):
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 1392a4b06c..26d2cc05eb 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -81,9 +81,26 @@ else:
+         return x.to(dtype)
+ 
+ 
+-@functools.lru_cache(1)
+-def is_cdna():
+-    return is_hip() and triton.runtime.driver.active.get_current_target().arch in (
++@functools.cache
++def _hip_target_at(index):
++    try:
++        with torch.cuda.device(index):
++            return triton.runtime.driver.active.get_current_target()
++    except Exception:
++        return None
++
++
++def _hip_target(device):
++    if isinstance(device, str):
++        device = torch.device(device)
++    index = getattr(device, "index", device)
++    if index is None:
++        index = torch.cuda.current_device()
++    return _hip_target_at(index)
++
++
++def is_cdna(device = None):
++    return is_hip() and getattr(_hip_target(device), "arch", None) in (
+         "gfx940",
+         "gfx941",
+         "gfx942",
+@@ -117,15 +134,14 @@ def is_rdna():
+     )
+ 
+ 
+-@functools.lru_cache(1)
+-def max_num_warps():
+-    # 1024 threads per block: 16 warps on every wave64 AMD arch, including gfx906 / gfx90a.
++def max_num_warps(device = None):
+     if not is_hip():
+         return 32
+-    try:
+-        return 1024 // int(triton.runtime.driver.active.get_current_target().warp_size)
+-    except Exception:
+-        return 16
++    # 1024 threads per block. An unknown target may be wave64.
++    return 32 if getattr(_hip_target(device), "warp_size", None) == 32 else 16
++
++
++is_cdna.cache_clear = max_num_warps.cache_clear = _hip_target_at.cache_clear
+ 
+ 
+ def calculate_settings(
