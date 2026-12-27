@@ -20,6 +20,7 @@ from unsloth_cli.commands import eval as mod
 
 assert Path(mod.__file__).resolve().is_relative_to(args.checkout.resolve())
 import typer
+import re
 from typer.testing import CliRunner
 
 gpu = True
@@ -135,7 +136,7 @@ obs = dict(
     peak=torch.cuda.max_memory_allocated(),
     single=[value(a), value(b)],
     exit=r.exit_code,
-    missing="No such option" in r.output and "--compare-base" in r.output,
+    missing="No such option" in r.output and "--compare-base" in re.sub(r"\x1b\[[0-9;]*m", "", r.output),
 )
 if r.exit_code == 0:
     (row,) = json.loads((p / "comparison.json").read_text(encoding="utf-8"))
