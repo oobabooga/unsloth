@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Z-Image (base) on Vulkan: which part of the engine makes the picture white. Released engines with switches, and one built here that writes the largest value of every tensor."""
+import argparse, hashlib, json, os, re, subprocess, sys, threading, time
+from pathlib import Path
+H = Path(__file__).resolve().parent / "r34d"; sys.path.insert(0, str(H))
+p = argparse.ArgumentParser(); p.add_argument("--state", required = True); p.add_argument("--checkout"); p.add_argument("--out", required = True); p.add_argument("--plan", default = "one"); p.add_argument("--lim", type = float, default = 60); p.add_argument("--rev", default = "")
+a, _ = p.parse_known_args(); out = Path(a.out).resolve(); T0 = time.time(); r = {"state": a.state, "runs": []}; O = out.parent / "r34d"; O.mkdir(parents = True, exist_ok = True)
+tmp = Path(os.environ.get("R34D_TMP") or os.environ.get("RUNNER_TEMP") or "/tmp") / "r34d"; tmp.mkdir(parents = True, exist_ok = True); ENG = tmp / "eng"; ENG.mkdir(exist_ok = True)
+env = {k: v for k, v in os.environ.items() if "TOKEN" not in k and "API_KEY" not in k}
+env.update(HF_HOME = str(tmp / "hf"), HF_HUB_CACHE = str(tmp / "hf/hub"), HF_XET_CACHE = str(tmp / "hf/xet"), HF_ASSETS_CACHE = str(tmp / "hf/assets"), HF_HUB_DISABLE_IMPLICIT_TOKEN = "1", HF_HUB_DISABLE_PROGRESS_BARS = "1")
+save = lambda: out.write_text(json.dumps(r, indent = 1), encoding = "utf-8")
+SDK = "1.4.328.1"; SHA = "241e75b56c91c0d210ed07a7c638ec05a3e5b0e4c66ba9f0ba0f102d823ad6bf"
+REL = "https://github.com/unslothai/stable-diffusion.cpp/releases/download/{0}/sd-{0}-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip"
+def sh(c, **e):
+    q = subprocess.run(["bash", "-c", "set -euo pipefail; " + c], cwd = ENG, env = {**env, **e}, stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, errors = "replace", timeout = 2400)
+    if q.returncode: r["build_log"] = q.stdout[-6000:]; save(); raise RuntimeError(f"rc {q.returncode}: {c[:120]} {q.stdout[-1500:]}")
+built = {}
+def test(n, how, e):
+    try: sh(how.format(n), **e)
+    except Exception as x: r["tests"][n] = repr(x)[:1800]; return
+    for tag, sw in (("", {}), ("_nocoop", {V + "COOPMAT": "1"})):
+        q = subprocess.run([str(ENG / f"test{n}")], env = {**env, **sw}, capture_output = True, text = True, timeout = 900); r["tests"][n + tag] = [q.returncode, [l for l in q.stdout.splitlines() if "RESULT" in l or "device" in l][-40:], q.stderr[-300:]]
+    save()
+def build():
+    t = time.time()
+    try:
+        S = ENG / "sdk/x86_64"
+        sh(f"curl -fsSL --retry 5 --retry-all-errors -o s.tar.xz https://sdk.lunarg.com/sdk/download/{SDK}/linux/vulkansdk-linux-x86_64-{SDK}.tar.xz & git clone -q https://github.com/unslothai/stable-diffusion.cpp f; cd f; git checkout -q {a.rev}; git submodule update -q --init --depth 1 ggml; for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply ../$p; done; git apply {H}/measure.patch; cd ..; wait; echo '{SHA}  s.tar.xz' | sha256sum --check --strict; mkdir sdk; tar -xJf s.tar.xz -C sdk --strip-components=1; python3 -m venv b; b/bin/pip install -q ninja cmake")
+        e = dict(PATH = f"{ENG}/b/bin:{S}/bin:" + env["PATH"], VULKAN_SDK = str(S)); r["tests"] = {}
+        TEST = "cd f; g++ -std=c++17 -O2 -DGGML_MAX_NAME=160 -I. -Iinclude -Isrc -Iggml/include -Iggml/src -Ithirdparty scripts/unsloth/test-zimage-large-values.cpp -o ../test{0} -Wl,--start-group $(find build -name '*.a') -Wl,--end-group $(ls ../sdk/x86_64/lib/libvulkan.so* /usr/lib/x86_64-linux-gnu/libvulkan.so* 2>/dev/null | head -1) -fopenmp -lpthread -ldl"
+        sh(f"cd f; git apply {H}/test.patch; cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DSD_VULKAN=ON; cmake --build build --target sd-cli; mkdir -p ../own0 ../own1; cp build/bin/sd-cli ../own0/", **e); test("0", TEST, e)
+        sh(f"cd f; git apply {H}/fix.patch; git apply {H}/tune.patch; cmake --build build --target sd-cli; cp build/bin/sd-cli ../own1/", **e); built["ok"] = True; test("1", TEST, e)
+    except Exception as e: built["error"] = repr(e)[:1500]
+    r["build"] = [round(time.time() - t), built]; save(); print("build", str(r["build"])[:300], flush = True)
+def release(tag):
+    d = ENG / tag
+    if not d.exists(): sh(f"curl -fsSL --retry 5 --retry-all-errors -o {tag}.zip {REL.format(tag)}; python3 -m zipfile -e {tag}.zip {tag}")
+    x = next(d.rglob("sd-cli")); x.chmod(0o755); return x
+Z = "unsloth/Z-Image-GGUF"; T = "unsloth/Z-Image-Turbo-GGUF"
+FILES = {"q4": (Z, "z-image-Q4_K_M.gguf"), "te": ("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-BF16.gguf"), "vae": None, "turbo": (T, "z-image-turbo-Q4_K_M.gguf"), "q8": (Z, "z-image-Q8_0.gguf"), "bf16": (Z, "z-image-BF16.gguf"), "f16": (Z, "z-image-F16.gguf"), "q40": (Z, "z-image-Q4_0.gguf"), "q5m": (Z, "z-image-Q5_K_M.gguf"), "q50": (Z, "z-image-Q5_0.gguf"), "q3m": (Z, "z-image-Q3_K_M.gguf")}
+FILES["vae"] = ("unsloth/FLUX.1-schnell", "ae.safetensors")
+def fetch(k):
+    repo, f = FILES[k]; hit = lambda: next(iter(sorted((tmp / "hf/hub" / ("models--" + repo.replace("/", "--"))).glob(f"snapshots/*/{f}"))), None)
+    for i in range(3):
+        if hit(): return hit()
+        t = time.time(); q = subprocess.run([sys.executable, str(H / "hubpin.py"), "fetch", repo, "--allow", f, "--limit-min", "25"], env = dict(env, HUBPIN_MIRROR = os.environ.get("HF_ENDPOINT", "")), capture_output = True, text = True); print("fetch", k, q.returncode, round(time.time() - t), (q.stdout + q.stderr)[-200:] if q.returncode else "", flush = True)
+    if hit(): return hit()
+    raise RuntimeError(f"no file {k}")
+FOX = "A red fox sitting in fresh snow in front of a wooden cabin at dusk, warm light in the window, photo"
+NEW, OLD, OLDER = "master-982-0518b34-ua1f8282", "master-982-0518b34-u1cffa3d", "master-982-0518b34-u0c69df2"
+V = "GGML_VK_DISABLE_"
+# name: (engine, model, extra switches, environment, size, steps)
+ONE = [("rel_q4", NEW, "q4", "", {}), ("rel_turbo", NEW, "turbo", "", {}), ("rel_q4_nof16", NEW, "q4", "", {V + "F16": "1"}), ("rel_q4_nocoop", NEW, "q4", "", {V + "COOPMAT": "1"}), ("rel_q4_nofusion", NEW, "q4", "", {V + "FUSION": "1"}), ("rel_q4_nofa", NEW, "q4", "-fa", {}),
+       ("rel_q4_tecpu", NEW, "q4", "--backend diffusion=Vulkan0,te=CPU,vae=Vulkan0", {}), ("rel_q4_vaecpu", NEW, "q4", "--backend diffusion=Vulkan0,te=Vulkan0,vae=CPU", {}), ("rel_q4_ditcpu", NEW, "q4", "--backend diffusion=CPU,te=Vulkan0,vae=Vulkan0", {}), ("old_q4", OLD, "q4", "", {}), ("older_q4", OLDER, "q4", "", {}),
+       ("rel_q8", NEW, "q8", "", {}), ("own_q4", "own", "q4", "", {}), ("m_vk", "own", "q4", "", {"SD_MEASURE": "1"}, 256, 1), ("m_cpu", "own", "q4", "--backend diffusion=CPU,te=CPU,vae=CPU", {"SD_MEASURE": "1"}, 256, 1), ("m_turbo", "own", "turbo", "", {"SD_MEASURE": "1"}, 256, 1),
+       *[(f"own_zp{b}", "own", "q4", "", {"SD_ZP": str(b)}) for b in (1, 2, 4, 8, 15)], ("m_vk15", "own", "q4", "", {"SD_MEASURE": "1", "SD_ZP": "15"}, 256, 1), ("rel_bf16", NEW, "bf16", "", {}), ("own_bf16_zp15", "own", "bf16", "", {"SD_ZP": "15"})]
+LONG = "--cfg-scale 4"; CPUD = "--backend diffusion=CPU,te=Vulkan0,vae=Vulkan0"; CPU3 = "--backend diffusion=CPU,te=Vulkan0,vae=Vulkan0"
+TWO = [("fix_q4", "own1", "q4", "", {}), ("fix_q4_20", "own1", "q4", LONG, {}, 512, 20), ("cpu_q4_20", NEW, "q4", LONG + " " + CPUD, {}, 512, 20), ("fix_q4_20_nocoop", "own1", "q4", LONG, {V + "COOPMAT": "1"}, 512, 20), ("m_fix_20", "own1", "q4", LONG, {"SD_MEASURE": "1"}, 512, 20), ("m_fix_mug", "own1", "q4", "MUG " + LONG, {"SD_MEASURE": "1"}, 512, 20),
+       ("cpu0", "own0", "q4", CPU3, {}, 256, 2), ("cpu1", "own1", "q4", CPU3, {}, 256, 2), ("own_q40", "own0", "q40", "", {}), ("fix_q40", "own1", "q40", "", {}), ("fix_q40_20", "own1", "q40", LONG, {}, 512, 20), ("own_q5m", "own0", "q5m", "", {}), ("fix_q5m", "own1", "q5m", "", {}), ("own_f16", "own0", "f16", "", {}), ("fix_f16", "own1", "f16", "", {}), ("fix_f16_nocoop", "own1", "f16", "", {V + "COOPMAT": "1"}),
+       ("own_bf16", "own0", "bf16", "", {}), ("fix_bf16", "own1", "bf16", "", {}), ("turbo0_nocoop", "own0", "turbo", "", {V + "COOPMAT": "1"}, 512, 8), ("turbo1_nocoop", "own1", "turbo", "", {V + "COOPMAT": "1"}, 512, 8),
+       *[(f"t{i}_{m}_{'main' if e == 'own0' else 'fix'}", e, m, "", {}, 1024, 8) for i in range(4) for m in ("turbo", "q4", "q8") for e in (("own0", "own1") if i % 2 else ("own1", "own0"))]]
+NC = {V + "COOPMAT": "1"}; ALLCPU = "--backend diffusion=CPU,te=Vulkan0,vae=Vulkan0"
+THREE = [("fix_q4_20", "own1", "q4", LONG, {}, 512, 20), ("fix_q40", "own1", "q40", "", {}), ("cpu_q40", "own0", "q40", ALLCPU, {}), *[(f"q40_w{w}_q{q}", "own1", "q40", "", {"SD_ZW": str(w), "SD_ZQ": str(q)}) for w, q in ((128, 16), (1024, 64), (4096, 16), (4096, 256), (16384, 256))], ("m_q40", "own1", "q40", "", {"SD_MEASURE": "1"}, 512, 2), ("m_q40_big", "own1", "q40", "", {"SD_MEASURE": "1", "SD_ZW": "16384", "SD_ZQ": "256"}, 512, 2),
+       ("fix_q4_20_nocoop", "own1", "q4", LONG, NC, 512, 20), ("own_q50", "own0", "q50", "", {}), ("fix_q50", "own1", "q50", "", {}), ("own_q3m", "own0", "q3m", "", {}), ("fix_q3m", "own1", "q3m", "", {}), ("cpu_q3m", "own0", "q3m", ALLCPU, {}),
+       ("cpu_turbo", "own0", "turbo", ALLCPU, {}, 512, 8), ("main_turbo", "own0", "turbo", "", {}, 512, 8), ("fix_turbo", "own1", "turbo", "", {}, 512, 8), ("cpu_turbo_mug", "own0", "turbo", "MUG " + ALLCPU, {}, 512, 8), ("main_turbo_mug", "own0", "turbo", "MUG", {}, 512, 8), ("fix_turbo_mug", "own1", "turbo", "MUG", {}, 512, 8), *[(f"turbo_w{w}", "own1", "turbo", "", {"SD_ZW": str(w)}, 512, 8) for w in (128, 256, 512)], ("turbo1_nocoop", "own1", "turbo", "", NC, 512, 8),
+       ("cpu0", "own0", "q4", ALLCPU, {}, 256, 2), ("cpu1", "own1", "q4", ALLCPU, {}, 256, 2), ("fix_f16", "own1", "f16", "", {}), ("own_bf16", "own0", "bf16", "", {}), ("fix_bf16", "own1", "bf16", "", {}),
+       *[(f"t{i}_{m}_{'main' if e == 'own0' else 'fix'}", e, m, "", {}, 1024, 8) for i in range(3) for m in ("turbo", "q8") for e in (("own0", "own1") if i % 2 else ("own1", "own0"))], ("fix_q4_1024", "own1", "q4", LONG, {}, 1024, 20)]
+PLAN = {"one": ONE, "two": TWO, "three": THREE}[a.plan]
+MUG = "A blue ceramic mug on a wooden table next to a small sign that says OPEN, morning light, photo"
+def shot(name, eng, model, extra, e, px = 512, steps = 4):
+    from PIL import Image
+    ask = MUG if extra.startswith("MUG") else FOX; extra = extra.removeprefix("MUG")
+    x = {"name": name}; r["runs"].append(x); t = time.time()
+    try:
+        if eng.startswith("own"):
+            B.join()
+            if not built.get("ok"): raise RuntimeError("not built")
+        cli = ENG / eng / "sd-cli" if eng.startswith("own") else release(eng); e = dict(e)
+        if "SD_MEASURE" in e: e["SD_MEASURE"] = str(O / f"{name}.tsv")
+        fa = [] if extra == "-fa" else ["--diffusion-fa"]; extra = "" if extra == "-fa" else extra
+        if "--backend" not in extra: extra += " --backend diffusion=Vulkan0,te=Vulkan0,vae=Vulkan0"
+        cmd = [str(cli), "--diffusion-model", str(fetch(model)), "--vae", str(fetch("vae")), "--llm", str(fetch("te")), "-p", ask, "-W", str(px), "-H", str(px), "--seed", "9", "--steps", str(steps), *(["--cfg-scale", "1"] if "--cfg-scale" not in extra else []), *fa, *extra.split(), "-o", str(O / f"{name}.png"), "-v"]
+        t = time.time(); q = subprocess.run(cmd, env = {**env, **e, "LD_LIBRARY_PATH": str(cli.parent) + ":" + env.get("LD_LIBRARY_PATH", "")}, stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, errors = "replace", timeout = 1500); (O / f"{name}.log").write_text(q.stdout[-60000:]); x["rc"] = q.returncode; x["sample_s"] = [float(v) for v in re.findall(r"sampling completed, taking ([0-9.]+)s", q.stdout)]; x["step"] = re.findall(r"([0-9.]+(?:s/it|it/s))", q.stdout)[-1:]
+        if (O / f"{name}.png").exists():
+            import numpy as np
+            g = np.asarray(Image.open(O / f"{name}.png").convert("RGB")).astype(float); x.update(mean = round(g.mean(), 1), std = round(g.std(), 1), white = bool(g.min() > 250), sha = hashlib.sha256(g.tobytes()).hexdigest()[:10])
+        else: x["error"] = q.stdout[-600:]
+    except Exception as ex: x["error"] = repr(ex)[:900]
+    x["s"] = round(time.time() - t, 1); print(json.dumps(x)[:600], flush = True); save()
+try:
+    if a.state == "head":
+        r["vk"] = next((l.strip() for l in subprocess.run(["bash", "-c", "vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverInfo'"], capture_output = True, text = True).stdout.splitlines()), "")
+        B = threading.Thread(target = build, daemon = True); B.start()
+        for s in PLAN:
+            if (time.time() - T0) / 60 > a.lim: r["cut"] = s[0]; break
+            shot(*s)
+except Exception as e: r["error"] = repr(e)[:900]
+r["min"] = round((time.time() - T0) / 60, 1); save(); print("done", r["min"], "min", r.get("error"))
