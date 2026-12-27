@@ -1,0 +1,526 @@
+diff --git a/tests/test_hf_packed_attention_rocm_leave_block.py b/tests/test_hf_packed_attention_rocm_leave_block.py
+index 9155144d0c..072f3b0cbc 100644
+--- a/tests/test_hf_packed_attention_rocm_leave_block.py
++++ b/tests/test_hf_packed_attention_rocm_leave_block.py
+@@ -4,6 +4,7 @@
+ """ROCm varlen that disagrees with its fake kernel must leave the compiled block, not go dense."""
+ 
+ import os
++import sys
+ import types
+ 
+ import pytest
+@@ -122,3 +123,98 @@ def test_rocm_fp32_rows_keep_the_in_graph_route(monkeypatch, routes):
+     varlen, compiled, _, _ = _prepare([3, 5], dtype = torch.float32)
+     assert isinstance(varlen, tuple)
+     assert compiled == 1
++
++
++def _keep(lengths, window):
++    total = sum(lengths)
++    rows = torch.arange(total)
++    return _block_causal(lengths)[0, 0] & (rows[None, :] > rows[:, None] - (window or total))
++
++
++@pytest.fixture
++def tiled(monkeypatch, routes):
++    """The kernel module with a CPU stand-in that reads the same key ranges; the card's check has passed."""
++    kernels = types.ModuleType(hpa._LH_MODULE)
++    calls = []
++
++    def attention(q, k, v, lo, hi, scale):
++        cols = torch.arange(q.shape[2])
++        keep = (cols[None] >= lo[0][:, None]) & (cols[None] <= hi[0][:, None])
++        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask = keep, scale = scale)
++        return out.transpose(1, 2)
++
++    kernels.large_head_attention = attention
++    monkeypatch.setitem(sys.modules, hpa._LH_MODULE, kernels)
++    monkeypatch.setattr(torch.version, "hip", "7.14")
++    monkeypatch.setattr(hpa, "_varlen_in_graph", lambda *args: False)
++    monkeypatch.setattr(hpa, "_TILED_ROWS_MIN", 4)
++
++    def ready(device_index, dtype, head_dim):
++        calls.append(head_dim)
++        return head_dim == 16
++
++    monkeypatch.setattr(hpa, "_tiled_rows_eager", ready)
++    monkeypatch.setattr(hpa, "_tiled_rows_probe", ready)
++    return calls
++
++
++@pytest.mark.parametrize("window", [None, 3])
++def test_radeon_rows_stay_in_the_block_on_the_tiled_kernel(monkeypatch, routes, tiled, window):
++    lengths = [3, 5, 1]
++    monkeypatch.setattr(hpa, "_static_window", lambda *args: window)
++    monkeypatch.setattr(hpa, "_mask_is_block_causal", lambda *args: True)
++    monkeypatch.setattr(hpa, "_torch_varlen", lambda device: None)  # not needed for these rows
++    varlen, compiled, mask, psl = _prepare(lengths)
++    assert isinstance(varlen, tuple) and compiled == 1
++    module = types.SimpleNamespace(is_causal = True, num_key_value_groups = 1, training = True)
++    q = torch.randn(1, 4, sum(lengths), 16)
++    want = torch.nn.functional.scaled_dot_product_attention(
++        q, q, q, attn_mask = _keep(lengths, window)
++    ).transpose(1, 2)
++    torch._dynamo.reset()
++    fn = torch.compile(
++        lambda q: hpa._sdpa_packed_varlen(
++            module, q, q, q, mask, packed_seq_lengths = psl, **{hpa.BLOCK_VARLEN_KWARG: varlen}
++        )[0],
++        backend = "eager",
++        fullgraph = True,
++    )
++    assert torch.allclose(fn(q), want, atol = 1e-6)
++    torch._dynamo.reset()
++    # Outside a block the same rows take the same kernel.
++    out = hpa._sdpa_packed_varlen(module, q, q, q, mask, packed_seq_lengths = psl)[0]
++    assert torch.allclose(out, want, atol = 1e-6)
++    assert routes == {"dense": 0, "eager_wrapper": 0, "torch_varlen": 0}
++
++
++@pytest.mark.parametrize("change", ["short row", "head size", "dropout", "sdpa asked for"])
++def test_other_radeon_rows_keep_their_route(monkeypatch, routes, tiled, change):
++    layer = _layer(head_dim = 32 if change == "head size" else 16)
++    if change == "short row":
++        monkeypatch.setattr(hpa, "_TILED_ROWS_MIN", 32)
++    if change == "dropout":
++        layer.self_attn.attention_dropout, layer.self_attn.training = 0.1, True
++    if change == "sdpa asked for":
++        monkeypatch.setattr(hpa, "_sdpa_policy_requested", lambda *args: True)
++    mask, psl = _block_causal([3, 5]), torch.tensor([3, 5], dtype = torch.int32)
++    varlen = hpa.block_varlen_kwargs(
++        layer,
++        torch.randn(1, 8, 8, dtype = torch.bfloat16),
++        {"packed_seq_lengths": psl, "attention_mask": mask},
++    )
++    assert varlen == (None if change in ("dropout", "sdpa asked for") else hpa._LEAVE_BLOCK)
++
++
++def test_torchs_own_math_path_does_not_stop_the_tiled_kernels(monkeypatch):
++    """torch takes math for head size 512 on Radeon; a caller who turns its fast kernels off still gets SDPA."""
++    from torch.nn.attention import SDPBackend, sdpa_kernel
++
++    monkeypatch.setattr(
++        hpa, "_SDPA_MATH", [int(SDPBackend.MATH), lambda *a: (True, int(SDPBackend.MATH))]
++    )
++    shape = (torch.device("cpu"), torch.bfloat16, 512, 16, 4)
++    with sdpa_kernel([SDPBackend.MATH, SDPBackend.FLASH_ATTENTION]):
++        assert hpa._sdpa_policy_requested(*shape)
++        assert not hpa._sdpa_policy_requested(*shape, True)
++    with sdpa_kernel(SDPBackend.MATH):
++        assert hpa._sdpa_policy_requested(*shape, True)
+diff --git a/tests/test_rocm_tiled_attention.py b/tests/test_rocm_tiled_attention.py
+index 8deadbaf2f..2f8519b0d0 100644
+--- a/tests/test_rocm_tiled_attention.py
++++ b/tests/test_rocm_tiled_attention.py
+@@ -195,6 +195,53 @@ def test_arch_gate(monkeypatch, setting, arch, want):
+     assert ra._arch_ok(0) is want
+ 
+ 
++@pytest.mark.parametrize(
++    "arch, head_dim, setting, want",
++    [
++        ("gfx1201", 128, None, True),
++        ("gfx1201", 512, None, True),
++        ("gfx1151", 128, None, True),
++        ("gfx1151", 256, None, True),
++        ("gfx1200", 512, None, False),
++        ("gfx1100", 128, None, False),
++        ("gfx1100", 128, "all", True),
++        ("gfx1201", 128, "0", False),
++        ("gfx1201", 96, None, False),
++    ],
++)
++def test_packed_rows_only_where_they_were_timed(monkeypatch, arch, head_dim, setting, want):
++    monkeypatch.setattr(ra, "_ARCH_OK", {})
++    monkeypatch.setattr(ra, "_KERNELS", ["kernels"])
++    monkeypatch.setattr(ra, "_self_check", lambda *args: True)
++    props = type("P", (), {"gcnArchName": arch})()
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: props)
++    monkeypatch.delenv(ra._ENV, raising = False)
++    if setting is not None:
++        monkeypatch.setenv(ra._ENV, setting)
++    monkeypatch.setattr(torch.version, "hip", None)
++    assert not ra.packed_rows_ready(0, torch.bfloat16, head_dim)
++    monkeypatch.setattr(torch.version, "hip", "7.14")
++    assert ra.packed_rows_ready(0, torch.bfloat16, head_dim) is want
++    assert not ra.packed_rows_ready(0, torch.float32, head_dim)
++
++
++@pytest.mark.parametrize(
++    "arch, own", [("gfx1151", True), ("gfx1201", True), ("gfx1200", False), ("gfx1100", False)]
++)
++def test_every_radeon_chip_finds_its_tiles(monkeypatch, arch, own):
++    lh = pytest.importorskip("unsloth.kernels.large_head_attention")
++    monkeypatch.setattr(lh, "_TILE_CLASS", {})
++    monkeypatch.setattr(lh, "_is_rocm_torch", lambda torch: True)
++    monkeypatch.delenv("UNSLOTH_LH_TILES", raising = False)
++    props = types.SimpleNamespace(gcnArchName = arch + ":xnack-", major = int(arch[3:-2]))
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: props)
++    for head_dim in (64, 128, 256, 512):
++        tiles = lh._tiles(torch.device("cuda", 0), head_dim)
++        table = lh._TILES[head_dim]
++        assert tiles is (table.get(arch, table["rdna"]) if own else table["rdna"])
++        assert tiles["dense"] and set(tiles) == {"dense", "fwd", "dq", "dkdv"}
++
++
+ class _CardTensor:
+     is_cuda, device, dtype = True, torch.device("cuda", 0), torch.bfloat16
+     shape = torch.Size((1, 4, 40, 64))
+@@ -339,6 +386,41 @@ def test_the_compiled_kernel_matches_fp32_at_every_length(backend):
+     _check_one_graph(backend, "cuda", torch.bfloat16, 0.01)
+ 
+ 
++@gpu
++@pytest.mark.parametrize(
++    "head_dim, heads", [(64, (16, 4)), (128, (32, 8)), (256, (16, 8)), (512, (16, 4))]
++)
++@pytest.mark.parametrize("window", [None, 50])
++@pytest.mark.parametrize("compiled", [False, True])
++def test_packed_rows_of_transformers_attention_match_fp32(
++    monkeypatch, head_dim, heads, window, compiled
++):
++    from unsloth.utils import hf_packed_attention as hpa
++
++    if not ra.packed_rows_ready(0, torch.bfloat16, head_dim):
++        pytest.skip("this head size was not timed on this card")
++    lengths = (173, 5, 122, 33)
++    q, k, v = _qkv(333, 1, torch.bfloat16, "cuda", head_dim, heads)
++    _, cu, longest = _seq_info(lengths, "cuda")
++    module = types.SimpleNamespace(is_causal = True, num_key_value_groups = heads[0] // heads[1])
++    kwargs = {"packed_seq_lengths": torch.tensor(lengths, device = "cuda"), "sliding_window": window}
++    mask = _keep(lengths, window)[None, None].cuda()
++    if compiled:
++        kwargs[hpa.BLOCK_VARLEN_KWARG] = (
++            cu,
++            torch.empty(longest, dtype = torch.uint8, device = "cuda"),
++        )
++    run = lambda q, k, v: hpa._sdpa_packed_varlen(module, q, k, v, mask, **kwargs)[0]
++    monkeypatch.setattr(hpa, "_ORIG_SDPA", [None])  # a call that went back to SDPA fails here
++    out = (torch.compile(run, fullgraph = True) if compiled else run)(q, k, v)
++    grad = torch.randn_like(out)
++    got = (out, *torch.autograd.grad(out, (q, k, v), grad))
++    x = [t.detach().float().requires_grad_() for t in (q, k, v)]
++    ref = _reference(*x, mask)
++    for a, b in zip(got, (ref, *torch.autograd.grad(ref, x, grad.float()))):
++        assert (a.float() - b).norm() <= 0.01 * b.norm()
++
++
+ def _attend_views(q, k, v, lo, hi):
+     from unsloth.kernels.large_head_attention import large_head_attention
+     return large_head_attention(*((x * 1.5).transpose(1, 2) for x in (q, k, v)), lo, hi)
+diff --git a/unsloth/kernels/large_head_attention.py b/unsloth/kernels/large_head_attention.py
+index 1305a32283..534a80c33d 100644
+--- a/unsloth/kernels/large_head_attention.py
++++ b/unsloth/kernels/large_head_attention.py
+@@ -732,15 +732,27 @@ _TILES = {
+             "fwd": (32, 16, 4, 3), "dq": (32, 16, 4, 2), "dk": (16, 32, 4, 2), "dv": (16, 64, 8, 2),
+             "tma": {"fwd": (32, 32, 4, 2), "dq": (32, 64, 8, 1), "dk": (32, 64, 8, 2), "dv": (16, 64, 8, 3)},
+         },
++        "rdna": {"dense": True, "fwd": (64, 64, 8, 1), "dq": (64, 64, 8, 1), "dkdv": (32, 16, 4, 1)},
++        "gfx1151": {"dense": True, "fwd": (64, 32, 8, 1), "dq": (32, 16, 4, 1), "dkdv": (32, 16, 4, 1)},
+     },
+     256: {
+         "sm80": {"fwd": (64, 32, 4, 2), "dq": (64, 64, 4, 2), "dkdv": (64, 64, 8, 1)},
+         "sm12x": {"fwd": (32, 32, 4, 3), "dq": (32, 32, 4, 3), "dkdv": (16, 64, 8, 3)},
++        "rdna": {"dense": True, "fwd": (128, 32, 8, 1), "dq": (64, 16, 4, 1), "dkdv": (32, 16, 4, 1)},
+     },
+     # dense: the backward reads contiguous copies, not the model's [B, S, H, D] views.
+-    128: {"rdna": {"dense": True, "fwd": (64, 64, 4, 1), "dq": (32, 32, 4, 1), "dkdv": (64, 32, 4, 1)}},
+-    64: {"rdna": {"dense": True, "fwd": (64, 32, 4, 2), "dq": (64, 32, 4, 1), "dkdv": (64, 32, 4, 1)}},
++    128: {
++        "rdna": {"dense": True, "fwd": (64, 64, 4, 1), "dq": (32, 32, 4, 1), "dkdv": (64, 32, 4, 1)},
++        "gfx1151": {"dense": True, "fwd": (128, 32, 8, 1), "dq": (64, 16, 4, 1), "dkdv": (32, 16, 4, 1)},
++        "gfx1201": {"dense": True, "fwd": (64, 64, 4, 1), "dq": (64, 16, 4, 1), "dkdv": (64, 32, 8, 1)},
++    },
++    64: {
++        "rdna": {"dense": True, "fwd": (64, 32, 4, 2), "dq": (64, 32, 4, 1), "dkdv": (64, 32, 4, 1)},
++        "gfx1151": {"dense": True, "fwd": (64, 32, 4, 2), "dq": (64, 32, 4, 1), "dkdv": (32, 16, 4, 1)},
++        "gfx1201": {"dense": True, "fwd": (64, 64, 4, 1), "dq": (64, 32, 4, 1), "dkdv": (64, 32, 4, 1)},
++    },
+ }  # fmt: skip
++_RDNA_TILES = ("gfx1151", "gfx1201")  # Radeon chips with tiles of their own; the others take "rdna"
+ _TILE_CLASS = {}
+ 
+ 
+@@ -755,13 +767,17 @@ def _tiles(device, head_dim = 512):
+         name = None
+         if _is_rocm_torch(torch):
+             # HIP reports the gfx major here: 12 is an RX 9000 card, not sm12x.
+-            name = "rdna" if props.major in (10, 11, 12) else None
++            name = None
++            if props.major in (10, 11, 12):
++                name = str(getattr(props, "gcnArchName", "") or "").split(":", 1)[0].strip().lower()
++                name = name if name in _RDNA_TILES else "rdna"
+         elif props.major == 8:
+             name = "sm80" if smem >= 160 * 1024 else ("sm8x_101k" if smem >= 99 * 1024 else None)
+         elif props.major == 12 and smem >= 99 * 1024:
+             name = "sm12x"
+         _TILE_CLASS[index] = name
+-    return _TILES[head_dim].get(_TILE_CLASS[index])
++    tiles, name = _TILES[head_dim], _TILE_CLASS[index]
++    return tiles.get(name) or (tiles.get("rdna") if name in _RDNA_TILES else None)
+ 
+ 
+ def _dense_backward(q):
+diff --git a/unsloth/kernels/rocm_attention.py b/unsloth/kernels/rocm_attention.py
+index 61c5cc0f0c..b66fad4fbf 100644
+--- a/unsloth/kernels/rocm_attention.py
++++ b/unsloth/kernels/rocm_attention.py
+@@ -9,7 +9,7 @@ import weakref
+ import torch
+ import torch.nn.functional as F
+ 
+-__all__ = ["rocm_tiled_attention", "ROCM_TILED_STATS"]
++__all__ = ["rocm_tiled_attention", "packed_rows_ready", "ROCM_TILED_STATS"]
+ 
+ # refused: calls of a head size the kernels take, on a card that uses them, that torch had to run
+ ROCM_TILED_STATS = {"calls": 0, "fallback": 0, "refused": 0}
+@@ -17,6 +17,12 @@ _ENV = "UNSLOTH_ROCM_TILED_ATTENTION"
+ _ARCHS = ("gfx1151", "gfx1200", "gfx1201")
+ _RDNA = ("gfx103", "gfx110", "gfx115", "gfx120")
+ _HEAD_DIMS = (64, 128)
++# Packed rows of Transformers' own attention (hf_packed_attention.py): head sizes timed per card.
++_PACKED_HEAD_DIMS = {
++    "gfx1151": (64, 128, 256, 512),
++    "gfx1200": (64, 128),
++    "gfx1201": (64, 128, 256, 512),
++}
+ _MIN_LENGTH = 32
+ _ARCH_OK = {}
+ _CHECKED = {}
+@@ -24,17 +30,21 @@ _INTERVALS = [None]
+ _KERNELS = []
+ 
+ 
++def _arch(index):
++    try:
++        arch = str(torch.cuda.get_device_properties(index).gcnArchName)
++    except Exception:
++        return ""
++    return arch.split(":", 1)[0].strip().lower()
++
++
+ def _arch_ok(index):
+     setting = os.environ.get(_ENV, "1").strip().lower()
+     if setting in ("0", "false", "no", "off"):
+         return False
+     key = (index, setting)
+     if key not in _ARCH_OK:
+-        try:
+-            arch = str(torch.cuda.get_device_properties(index).gcnArchName)
+-            arch = arch.split(":", 1)[0].strip().lower()
+-        except Exception:
+-            arch = ""
++        arch = _arch(index)
+         _ARCH_OK[key] = arch in _ARCHS or (setting == "all" and arch.startswith(_RDNA))
+     return _ARCH_OK[key]
+ 
+@@ -166,6 +176,19 @@ def _self_check(device, dtype, head_dim):
+     return passed
+ 
+ 
++def packed_rows_ready(device_index, dtype, head_dim):
++    """Whether packed rows of this head size run on Unsloth's kernels: a timed Radeon whose check passed."""
++    if (
++        torch.version.hip is None
++        or dtype not in (torch.float16, torch.bfloat16)
++        or not _arch_ok(device_index)
++        or head_dim not in _PACKED_HEAD_DIMS.get(_arch(device_index), _HEAD_DIMS)
++        or _kernels() is None
++    ):
++        return False
++    return _self_check(torch.device("cuda", device_index), dtype, head_dim)
++
++
+ def rocm_tiled_attention(
+     Q,
+     K,
+diff --git a/unsloth/utils/hf_packed_attention.py b/unsloth/utils/hf_packed_attention.py
+index bfa3ef8a51..f66d79671f 100644
+--- a/unsloth/utils/hf_packed_attention.py
++++ b/unsloth/utils/hf_packed_attention.py
+@@ -431,11 +431,20 @@ def _large_head_takes(query, key, value, dropout, window, kwargs) -> bool:
+     )
+ 
+ 
+-def _large_head_varlen(query, key, value, cu_seqlens, scale):
++def _large_head_varlen(
++    query,
++    key,
++    value,
++    cu_seqlens,
++    scale,
++    window = None,
++):
+     """Q (1, H, T, D), K / V (1, H_kv, T, D) -> (1, T, H, D): row r attends its document's start to r."""
+     rows = torch.arange(query.shape[2], device = query.device, dtype = torch.int32)
+     starts = cu_seqlens.to(device = query.device, dtype = torch.int32)
+     lo = starts[(torch.searchsorted(starts, rows, right = True) - 1).clamp_min(0)]
++    if window is not None:
++        lo = torch.maximum(lo, rows - (window - 1))
+     return (
+         sys.modules[_LH_MODULE]
+         .large_head_attention(query, key, value, lo[None], rows[None], scale)
+@@ -443,6 +452,34 @@ def _large_head_varlen(query, key, value, cu_seqlens, scale):
+     )
+ 
+ 
++_TILED_ROWS_MIN = 32
++
++
++def _tiled_rows_eager(device_index, dtype, head_dim):
++    from ..kernels.rocm_attention import packed_rows_ready
++    return packed_rows_ready(device_index, dtype, head_dim)
++
++
++def _tiled_rows(query) -> bool:
++    """Radeon: Unsloth's kernels read only each row's own document, torch scores the whole packed row."""
++    return torch.version.hip is not None and _tiled_rows_probe(
++        query.device.index, query.dtype, int(query.shape[-1])
++    )
++
++
++def _tiled_layer(attention, hidden_states, kwargs, dtype, head_dim, n_heads) -> bool:
++    """The same question for a layer about to run compiled, before its Q / K / V exist."""
++    total = hidden_states.shape[1]
++    return (
++        torch.version.hip is not None
++        and attention.config._attn_implementation == "sdpa"
++        and total >= _TILED_ROWS_MIN
++        and total * n_heads * head_dim < 2**31
++        and not _eager_varlen_rejects(attention, kwargs, head_dim)
++        and _tiled_rows_eager(hidden_states.device.index, dtype, head_dim)
++    )
++
++
+ def _expand_heads(x, groups):
+     """Expands K / V heads as transformers' sdpa path does: query head j reads kv head j // groups."""
+     if groups == 1:
+@@ -538,17 +575,30 @@ def _efficient_varlen(
+ _SDPA_MATH = []
+ 
+ 
+-def _sdpa_requested(query, key) -> bool:
++def _sdpa_requested(
++    query,
++    key,
++    tiled = False,
++) -> bool:
+     """True when deterministic mode or the SDPA backend settings ask for SDPA itself, so no varlen kernel may run."""
+     return _sdpa_policy_requested(
+-        query.device, query.dtype, query.shape[-1], query.shape[1], key.shape[1]
++        query.device, query.dtype, query.shape[-1], query.shape[1], key.shape[1], tiled
+     )
+ 
+ 
+-def _sdpa_policy_requested(device, dtype, head_dim, n_heads, n_kv_heads) -> bool:
++def _sdpa_policy_requested(
++    device,
++    dtype,
++    head_dim,
++    n_heads,
++    n_kv_heads,
++    tiled = False,
++) -> bool:
+     """Reads process state, so never call it while tracing."""
+     if torch.are_deterministic_algorithms_enabled():
+         return True
++    if tiled:  # torch takes its math path for shapes its own kernels lack, ours have them
++        return not torch.backends.cuda.flash_sdp_enabled()
+     if not _SDPA_MATH:
+         from torch.nn.attention import SDPBackend
+         from .attention_dispatch import _sdpa_backend_state
+@@ -733,6 +783,9 @@ def _sdpa_packed_varlen(
+     # Before any counter while tracing: Dynamo would guard on it and recompile every forward.
+     if block_varlen is not None and torch.compiler.is_compiling() and not _disabled():
+         window = _static_window(module, query, key, value, dropout, is_causal, kwargs)
++        if window is not _NO_WINDOW and _tiled_rows(query):
++            scale = query.shape[-1] ** -0.5 if scaling is None else scaling
++            return _large_head_varlen(query, key, value, block_varlen[0], scale, window), None
+         if (
+             window is not _NO_WINDOW
+             and query.shape[-1] <= 256
+@@ -801,7 +854,15 @@ def _sdpa_packed_varlen(
+     efficient = large_head = False
+     window = _static_window(module, query, key, value, dropout, is_causal, kwargs)
+     if window is not _NO_WINDOW:
+-        if head_dim > 256:
++        if (
++            torch.version.hip is not None
++            and q_len >= _TILED_ROWS_MIN
++            and q_len * n_heads * head_dim < 2**31
++            and not _sdpa_requested(query, key, True)
++            and _tiled_rows(query)
++        ):
++            large_head = efficient = True
++        elif head_dim > 256:
+             large_head = _large_head_takes(query, key, value, dropout, window, kwargs)
+             efficient = large_head or _efficient_varlen_takes(query, window, key.shape[1])
+         elif _efficient_before_flash_takes(module, query, key, window, kwargs):
+@@ -858,7 +919,7 @@ def _sdpa_packed_varlen(
+     _, cu_seqlens, max_seqlen = seq_info
+     if large_head:
+         HF_PACKED_ATTENTION_STATS["large_head"] += 1
+-        return _large_head_varlen(query, key, value, cu_seqlens, scale), None
++        return _large_head_varlen(query, key, value, cu_seqlens, scale, window), None
+     if efficient:
+         try:
+             out = _efficient_varlen(query, key, value, cu_seqlens, max_seqlen, scale, window)
+@@ -1028,6 +1089,7 @@ def _constant_probe(fn):
+ 
+ # Baked in at trace time. Not an lru_cache: Dynamo traces those via __wrapped__ (fake tensors).
+ _leaves_block = _constant_probe(_leaves_block_eager)
++_tiled_rows_probe = _constant_probe(_tiled_rows_eager)
+ 
+ _VARLEN_IN_GRAPH = {}
+ 
+@@ -1219,11 +1281,7 @@ def _block_varlen_prepare(
+     ):
+         return None
+     window = _sliding_window(attention, kwargs)
+-    if (
+-        window is _NO_WINDOW
+-        or _torch_varlen(hidden_states.device) is None
+-        or not _hip_window_ok(hidden_states.device, window)
+-    ):
++    if window is _NO_WINDOW:
+         return None
+     from .attention_dispatch import _VARLEN_INT32_GUARD_DISABLED, _varlen_backward_overflows_int32
+     from .packing import get_packed_info_from_kwargs
+@@ -1238,14 +1296,24 @@ def _block_varlen_prepare(
+     if dtype == torch.float32:
+         dtype = _autocast_dtype(hidden_states.device.type) or dtype
+         dtype = dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float32
+-    policy_args = (hidden_states.device, dtype, head_dim, n_heads, n_kv_heads)
++    tiled = _tiled_layer(attention, hidden_states, kwargs, dtype, head_dim, n_heads)
++    if not tiled and (
++        _torch_varlen(hidden_states.device) is None
++        or not _hip_window_ok(hidden_states.device, window)
++    ):
++        return None
++    policy_args = (hidden_states.device, dtype, head_dim, n_heads, n_kv_heads, tiled)
+     wants_sdpa = _sdpa_policy_requested(*policy_args)
+     if policy is not None:
+         policy.append((policy_args, wants_sdpa))
+     if wants_sdpa:
+         return None
+-    if not _VARLEN_INT32_GUARD_DISABLED and _varlen_backward_overflows_int32(
+-        kwargs["packed_seq_lengths"].numel(), total, n_heads, head_dim
++    if (
++        not tiled
++        and not _VARLEN_INT32_GUARD_DISABLED
++        and _varlen_backward_overflows_int32(
++            kwargs["packed_seq_lengths"].numel(), total, n_heads, head_dim
++        )
+     ):
+         from .packing import _host_segment_lengths
+ 
+@@ -1275,6 +1343,7 @@ def _block_varlen_prepare(
+         return None
+     if (
+         torch.version.hip is not None
++        and not tiled
+         and dtype in (torch.float16, torch.bfloat16)
+         and head_dim <= 256
+         and not _varlen_in_graph(
