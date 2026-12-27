@@ -1,0 +1,495 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d486c46fccf..89df955f435 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -183,6 +183,10 @@ from .diffusion_conditioning import (
+     fit_photo_to_output,
+     reference_request_pixels,
+     match_source_size,
++    qwen_edit_first_photo_size,
++    qwen_edit_photo,
++    qwen_edit_photo_pixels,
++    qwen_edit_reads_at_output,
+ )
+ from .diffusion_ideogram4 import (
+     IDEOGRAM4_COMPONENT_FOLDERS,
+@@ -21785,11 +21789,18 @@ class DiffusionBackend:
+                         kwargs["image"] = diffusion_hires.upscale_latents(
+                             pipe, _hires_pass.latent_from, init_pil.size
+                         )
++                qwen_photo_size = None
+                 if not source_sized:
+                     kwargs["width"] = width
+                     kwargs["height"] = height
+                     if init_pil is not None and fam.pipeline_class == "FluxKontextPipeline":
+                         kwargs.update(_kontext_size_kwargs(init_pil, width, height))
++                    if init_pil is not None and qwen_edit_reads_at_output(
++                        fam, init_pil.size, width, height
++                    ):
++                        qwen_photo_size = (int(width), int(height))
++                        photo = qwen_edit_photo(init_pil, *qwen_photo_size)
++                        kwargs["image"] = [photo, *ref_extra] if ref_extra else photo
+                 elif init_pil is not None:
+                     iw, ih = init_pil.size
+                     if "width" in call_params:
+@@ -22023,6 +22034,15 @@ class DiffusionBackend:
+                     guard_condition_pixels += _kontext_photo_pixels(
+                         fam, init_pil is not None, guard_width, guard_height
+                     )
++
++                    def _photo_pixels(w: int, h: int) -> int:
++                        return qwen_edit_photo_pixels(fam, init_pil and init_pil.size, w, h)
++
++                    guard_photo_pixels = _photo_pixels(guard_width, guard_height)
++                    guard_condition_pixels += int(
++                        guard_photo_pixels * getattr(fam, "condition_pixel_weight", 1.0)
++                    )
++                    guard_flat_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA + guard_photo_pixels
+                     # unweighted reference pixels: a measured placement prices them from their token count
+                     if ref_resolution is not None and not layer_count:
+                         guard_reference_pixels = reference_request_pixels(
+@@ -22049,7 +22069,7 @@ class DiffusionBackend:
+                     )
+                     if guard_quadratic and edit_takes_extra_images(fam):
+                         # the measured price of a picture holds only where attention memory grows linearly
+-                        guard_condition_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA
++                        guard_condition_pixels = guard_flat_pixels
+ 
+                     def _request_extra(guard_cfg: Optional[bool]) -> tuple:
+                         guard_cfg, extra_mib = split_aware_request_extra(
+@@ -22178,8 +22198,10 @@ class DiffusionBackend:
+                             ref_sizes[:fewer],
+                             (init_pil.size, w, h) if init_pil is not None else None,
+                         )
+-                        if guard_condition_pixels == len(ref_extra) * EDIT_EXTRA_IMAGE_AREA:
+-                            pixels = fewer * EDIT_EXTRA_IMAGE_AREA
++                        photo_pixels = _photo_pixels(w, h)
++                        pixels += int(photo_pixels * getattr(fam, "condition_pixel_weight", 1.0))
++                        if guard_condition_pixels == guard_flat_pixels:
++                            pixels = fewer * EDIT_EXTRA_IMAGE_AREA + photo_pixels
+                         pixels += _kontext_photo_pixels(fam, init_pil is not None, w, h)
+                         if layer_count:
+                             pixels += (layer_count + 1) * w * h
+@@ -22266,7 +22288,7 @@ class DiffusionBackend:
+                         free_mib = probe["device_memory"].free_mib
+                         if free_mib is not None and whole_mib + need_mib > int(free_mib):
+                             # The measured price does not fit beside the denoiser: the guard below decides by the flat one.
+-                            guard_condition_pixels = len(ref_extra) * EDIT_EXTRA_IMAGE_AREA
++                            guard_condition_pixels = guard_flat_pixels
+                             if (
+                                 fits.action != ACTIVATION_REFUSE
+                                 and state.memory_mode != MEMORY_MODE_LOW_VRAM
+@@ -22779,6 +22801,7 @@ class DiffusionBackend:
+                         # HiDream-I1 Fast/Dev: the LCM scheduler draws per-step noise the pipeline never seeds.
+                         seeded_scheduler_step(pipe, chunk_kwargs.get("generator")),
+                         edit_row_seeds(pipe, chunk_kwargs),
++                        qwen_edit_first_photo_size(pipe, qwen_photo_size),
+                     ):
+                         # img2img / inpaint / controlnet pipes share the denoiser: predict from this call's scheduler
+                         bind_adaln_pipe(pipe)
+diff --git a/studio/backend/core/inference/diffusion_conditioning.py b/studio/backend/core/inference/diffusion_conditioning.py
+index c1342bbd30a..299c1d25436 100644
+--- a/studio/backend/core/inference/diffusion_conditioning.py
++++ b/studio/backend/core/inference/diffusion_conditioning.py
+@@ -5,8 +5,11 @@ from __future__ import annotations
+ 
+ import math
+ import os
++import sys
++import threading
++from contextlib import contextmanager
+ from dataclasses import dataclass
+-from typing import Any, Optional, Sequence
++from typing import Any, Iterator, Optional, Sequence
+ 
+ LOCALIZED_EDIT_MODES = ("annotate", "paint", "mask")
+ 
+@@ -111,6 +114,21 @@ def match_source_size(fam: Any, source_size: tuple[int, int], resolution: int) -
+     return w, h
+ 
+ 
++def fitted_photo_size(
++    source: tuple[int, int],
++    width: int,
++    height: int,
++    multiple: int = 16,
++) -> tuple[int, int]:
++    """The output's size for a photo of its shape, else the photo's own shape at the output's area."""
++    sw, sh = source
++    scale = math.sqrt(width * height / float(sw * sh))
++    if max(abs(sw * scale - width), abs(sh * scale - height)) > multiple:
++        w, h = (max(multiple, round(side * scale / multiple) * multiple) for side in (sw, sh))
++        return w, h
++    return int(width), int(height)
++
++
+ def fit_photo_to_output(
+     image: Any,
+     width: int,
+@@ -118,12 +136,7 @@ def fit_photo_to_output(
+     multiple: int = 16,
+ ) -> Any:
+     from PIL import Image, ImageOps
+-
+-    sw, sh = image.size
+-    scale = math.sqrt(width * height / float(sw * sh))
+-    size = (int(width), int(height))
+-    if max(abs(sw * scale - width), abs(sh * scale - height)) > multiple:
+-        size = tuple(max(multiple, round(side * scale / multiple) * multiple) for side in (sw, sh))
++    size = fitted_photo_size(image.size, width, height, multiple)
+     return image if image.size == size else ImageOps.fit(image, size, Image.LANCZOS)
+ 
+ 
+@@ -288,6 +301,65 @@ def decode_condition_images(
+ EDIT_EXTRA_IMAGE_AREA = 1024 * 1024
+ 
+ 
++QWEN_EDIT_REFERENCE_MATCH_ENV = "UNSLOTH_DIFFUSION_QWEN_EDIT_REFERENCE_MATCH"
++_QWEN_EDIT_GRID = 32
++
++
++def qwen_edit_reads_at_output(fam: Any, source: Any, width: Any, height: Any) -> bool:
++    """Only a photo of the output's shape, and not at the default size, where the pipeline already reads it so."""
++    value = (os.environ.get(QWEN_EDIT_REFERENCE_MATCH_ENV) or "").strip().lower()
++    if value in ("0", "off", "false", "no") or not source or not width or not height:
++        return False
++    if getattr(fam, "pipeline_class", None) != "QwenImageEditPlusPipeline":
++        return False
++    size = (int(width), int(height))
++    if fitted_photo_size(source, *size, _QWEN_EDIT_GRID) != size:
++        return False
++    return size != match_source_size(fam, source, 1024)
++
++
++def qwen_edit_photo(photo: Any, width: int, height: int) -> Any:
++    """A photo of exactly the output's shape is left to the pipeline: the text encoder keeps its detail."""
++    if photo.width * height == photo.height * width:
++        return photo
++    return fit_photo_to_output(photo, width, height, _QWEN_EDIT_GRID)
++
++
++def qwen_edit_photo_pixels(fam: Any, source: Any, width: int, height: int) -> int:
++    """Pixels at which the first photo is read beyond the size it is read at for a default output."""
++    if not qwen_edit_reads_at_output(fam, source, width, height):
++        return 0
++    default_w, default_h = match_source_size(fam, source, 1024)
++    return max(0, int(width) * int(height) - default_w * default_h)
++
++
++@contextmanager
++def qwen_edit_first_photo_size(pipe: Any, size: Optional[tuple[int, int]]) -> Iterator[None]:
++    """QwenImageEditPlus reads every photo at 1 MP; at another output size the scene comes back zoomed."""
++    module = sys.modules.get(type(pipe).__module__)
++    stock = getattr(module, "calculate_dimensions", None)
++    if size is None or stock is None:
++        yield
++        return
++    condition_area = getattr(module, "CONDITION_IMAGE_SIZE", None)
++    thread, conditions = threading.get_ident(), [0]
++
++    def sized(area, ratio):
++        if threading.get_ident() == thread:
++            if area == condition_area:
++                conditions[0] += 1
++            elif conditions[0] == 1:
++                conditions[0] = 2  # the first photo's VAE size; later photos stay at 1 MP
++                return size
++        return stock(area, ratio)
++
++    module.calculate_dimensions = sized
++    try:
++        yield
++    finally:
++        module.calculate_dimensions = stock
++
++
+ def edit_takes_extra_images(fam: Any) -> bool:
+     return (
+         bool(getattr(fam, "edit", False)) and int(getattr(fam, "max_condition_images", 4) or 4) > 1
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 0196b5a991c..51fa63a9071 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -4282,6 +4282,7 @@ def _request_ref_image_args(
+     width: int = 0,
+     height: int = 0,
+ ) -> Optional[str]:
++    from core.inference.diffusion_conditioning import qwen_edit_reads_at_output
+     from core.inference.diffusion_flux3 import is_flux3_family, reference_matches
+ 
+     pngs, size = ref_pngs or [], (int(width), int(height))
+@@ -4297,9 +4298,18 @@ def _request_ref_image_args(
+         and reference_matches(size, *size)
+     ):
+         return f"vae_input_max_pixels={area}"
+-    return sd_cpp_args_mod.ref_image_args_for_family(
++    args = sd_cpp_args_mod.ref_image_args_for_family(
+         getattr(getattr(state, "family", None), "name", None), bool(pngs)
+     )
++    if (
++        len(pngs) == 1
++        # A default output is up to 4% above 1 MP (grid rounding) and stays as it is.
++        and area > 1.05 * 1024 * 1024
++        and struct.unpack(">II", pngs[0][16:24]) == size
++        and qwen_edit_reads_at_output(state.family, size, *size)
++    ):
++        args = ",".join(filter(None, (args, f"vae_input_max_pixels={area}")))
++    return args
+ 
+ 
+ def _request_scheduler(state: Any) -> Optional[str]:
+diff --git a/studio/backend/tests/test_diffusion_qwen_edit_reference_match.py b/studio/backend/tests/test_diffusion_qwen_edit_reference_match.py
+new file mode 100644
+index 00000000000..6a1d56e54e8
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_qwen_edit_reference_match.py
+@@ -0,0 +1,201 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Qwen-Image-Edit reads the first photo at the size of the output, so the scene keeps its place."""
++
++from __future__ import annotations
++
++import struct
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++diffusers = pytest.importorskip("diffusers")
++
++from core.inference import diffusion as d  # noqa: E402
++from core.inference import diffusion_conditioning as cond  # noqa: E402
++from core.inference import sd_cpp_backend as native  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_backend import fake_runtime  # noqa: E402, F401
++from .test_diffusion_qwen_edit_multi_image import _png, qwen_edit  # noqa: E402, F401
++from .test_diffusion_qwen_edit_picture_price import on_card  # noqa: E402, F401
++
++REAL = getattr(diffusers, "QwenImageEditPlusPipeline", None)
++pytestmark = pytest.mark.skipif(REAL is None, reason = "diffusers has no QwenImageEditPlusPipeline")
++QWEN = detect_family("unsloth/Qwen-Image-Edit-2511-GGUF")
++PHONE, SMALL, LARGE, DEFAULT = (4032, 3024), (896, 672), (1760, 1312), (1184, 896)
++MP = 1024 * 1024
++
++
++class _Stop(Exception):
++    pass
++
++
++def _probe(seen):
++    from diffusers.image_processor import VaeImageProcessor
++
++    class _Pipe(REAL):
++        _execution_device = torch.device("cpu")
++
++        def check_inputs(self, *args, **kwargs):
++            pass
++
++        def encode_prompt(
++            self,
++            image = None,
++            **kwargs,
++        ):
++            seen["condition"] = [im.size for im in image]
++            return torch.zeros(1, 1, 1), None
++
++        def prepare_latents(self, images, batch, channels, height, width, *args, **kwargs):
++            seen["output"] = (width, height)
++            seen["read"] = [(im.shape[-1], im.shape[-2]) for im in images]
++            raise _Stop
++
++    _Pipe.__name__, _Pipe.__module__ = REAL.__name__, REAL.__module__
++    pipe = object.__new__(_Pipe)
++    pipe.__dict__.update(
++        vae_scale_factor = 8,
++        latent_channels = 16,
++        image_processor = VaeImageProcessor(vae_scale_factor = 16),
++        transformer = types.SimpleNamespace(config = types.SimpleNamespace(in_channels = 64)),
++    )
++    return pipe
++
++
++@pytest.fixture(autouse = True)
++def _scope(monkeypatch):
++    """Records the size Studio gives the first photo with each call."""
++    stock = cond.qwen_edit_first_photo_size
++
++    def scope(pipe, size):
++        pipe.photo_size = size
++        return stock(pipe, size)
++
++    monkeypatch.setattr(d, "qwen_edit_first_photo_size", scope)
++
++
++def _grids(backend) -> dict:
++    """What the real pipeline does with the arguments Studio sent."""
++    import sys
++
++    seen: dict = {}
++    module = sys.modules[REAL.__module__]
++    stock = module.calculate_dimensions
++    sent = backend._state.pipe
++    pipe, call = _probe(seen), {k: sent.last_kwargs[k] for k in ("image", "width", "height")}
++    with pytest.raises(_Stop), cond.qwen_edit_first_photo_size(pipe, sent.photo_size):
++        REAL.__call__(pipe, prompt = "x", **call)
++    assert module.calculate_dimensions is stock
++    images = call["image"] if isinstance(call["image"], list) else [call["image"]]
++    return {**seen, "sent": [im.size for im in images]}
++
++
++def _edit(
++    backend,
++    photo = PHONE,
++    size = (None, None),
++    extra = 0,
++    **kwargs,
++):
++    backend.generate(
++        prompt = "make the car red",
++        width = size[0],
++        height = size[1],
++        steps = 4,
++        guidance = 4.0,
++        seed = 1,
++        init_image = _png(photo),
++        reference_images = [_png(photo)] * extra or None,
++        **kwargs,
++    )
++    return backend
++
++
++@pytest.mark.parametrize("size", [SMALL, LARGE, (512, 384)])
++def test_the_photo_is_read_at_the_size_of_the_output(qwen_edit, size):  # noqa: F811
++    seen = _grids(_edit(qwen_edit, size = size))
++    assert seen["output"] == size and seen["read"] == [size]
++    assert seen["condition"] == [(448, 320)]  # the text encoder's copy keeps its size
++    # Cut to the output's shape where the grid rounds it, otherwise the photo as it is.
++    assert seen["sent"] == [PHONE if size[0] * 3 == size[1] * 4 else size]
++
++
++def test_the_default_size_is_read_as_before(qwen_edit, monkeypatch):  # noqa: F811
++    now = _grids(_edit(qwen_edit))
++    monkeypatch.setenv(cond.QWEN_EDIT_REFERENCE_MATCH_ENV, "0")
++    assert now == _grids(_edit(qwen_edit)) == _grids(_edit(qwen_edit, size = DEFAULT))
++    assert now["output"] == DEFAULT and now["read"] == [DEFAULT] and now["sent"] == [PHONE]
++
++
++def test_later_photos_stay_at_one_megapixel(qwen_edit):  # noqa: F811
++    seen = _grids(_edit(qwen_edit, size = LARGE, extra = 2))
++    assert seen["read"] == [LARGE, DEFAULT, DEFAULT] and seen["sent"] == [LARGE, PHONE, PHONE]
++
++
++@pytest.mark.parametrize("size", [(1536, 1536), (672, 896), (2048, 1152)])
++def test_a_photo_of_another_shape_keeps_the_makers_reading(qwen_edit, size):  # noqa: F811
++    seen = _grids(_edit(qwen_edit, size = size))
++    assert seen["read"] == [DEFAULT] and seen["sent"] == [PHONE]
++    assert cond.qwen_edit_photo_pixels(QWEN, PHONE, *size) == 0
++
++
++@pytest.mark.parametrize("size", [SMALL, LARGE])
++def test_the_switch_brings_the_old_reading_back(qwen_edit, monkeypatch, size):  # noqa: F811
++    monkeypatch.setenv(cond.QWEN_EDIT_REFERENCE_MATCH_ENV, "0")
++    seen = _grids(_edit(qwen_edit, size = size))
++    assert seen["read"] == [DEFAULT] and seen["sent"] == [PHONE]
++    assert cond.qwen_edit_photo_pixels(QWEN, PHONE, *size) == 0
++
++
++def test_other_families_are_untouched():
++    kontext = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
++    assert not cond.qwen_edit_reads_at_output(kontext, PHONE, *LARGE)
++    assert cond.qwen_edit_photo_pixels(kontext, PHONE, *LARGE) == 0
++
++
++def test_a_default_output_of_any_shape_is_left_alone():
++    for i in range(-300, 301):
++        photo = (round(3000 * 2 ** (i / 100)), 3000)
++        size = cond.match_source_size(QWEN, photo, 1024)
++        assert not cond.qwen_edit_reads_at_output(QWEN, photo, *size)
++        # The native engine only sees the photo Studio already scaled to the output.
++        png = struct.pack(">16xII", *size)
++        args = native._request_ref_image_args(types.SimpleNamespace(family = QWEN), [png], *size)
++        assert "vae_input_max_pixels" not in args, photo
++
++
++def test_the_memory_check_prices_only_what_is_read_beyond_the_default():
++    extra = LARGE[0] * LARGE[1] - DEFAULT[0] * DEFAULT[1]
++    assert cond.qwen_edit_photo_pixels(QWEN, PHONE, *LARGE) == extra
++    for size in (DEFAULT, SMALL):
++        assert cond.qwen_edit_photo_pixels(QWEN, PHONE, *size) == 0
++    assert cond.qwen_edit_photo_pixels(QWEN, None, *LARGE) == 0
++
++
++@pytest.mark.parametrize("extra", [0, 1])
++@pytest.mark.parametrize("quadratic", [False, True])
++def test_the_price_reaches_the_guard_and_its_advice(on_card, monkeypatch, extra, quadratic):  # noqa: F811
++    prices: list = []
++    advice: list = []
++    stock, stock_advice = d.measured_request_extra_mib, d.RequestAdvice
++    monkeypatch.setattr(d, "_quadratic_attention", lambda *args: quadratic)
++    monkeypatch.setattr(
++        d,
++        "measured_request_extra_mib",
++        lambda *a, **k: prices.append(k["condition_pixels"]) or stock(*a, **k),
++    )
++    monkeypatch.setattr(
++        d, "RequestAdvice", lambda **k: advice.append(k["prices"]) or stock_advice(**k)
++    )
++    _edit(on_card(48_000), size = LARGE, extra = extra, allow_oversized = True)
++    photo = LARGE[0] * LARGE[1] - DEFAULT[0] * DEFAULT[1]
++    weight = 1.0 if quadratic else QWEN.condition_pixel_weight
++    want = int(extra * MP * weight) + int(photo * weight)
++    assert prices and set(prices) == {want}
++    if advice:
++        assert advice[0](*LARGE, 1 + extra, None)["condition_pixels"] == want
++        assert advice[0](*DEFAULT, 1, None)["condition_pixels"] == 0
+diff --git a/studio/backend/tests/test_sd_cpp_qwen_edit_ref_area.py b/studio/backend/tests/test_sd_cpp_qwen_edit_ref_area.py
+index 372851ecb24..9c424ddfdf6 100644
+--- a/studio/backend/tests/test_sd_cpp_qwen_edit_ref_area.py
++++ b/studio/backend/tests/test_sd_cpp_qwen_edit_ref_area.py
+@@ -135,3 +135,43 @@ def test_the_area_is_384_squared_and_lands_on_diffusers_grid():
+         beta = math.sqrt(area / (h * w))
+         got = (max(28, round(h * beta / 28) * 28), max(28, round(w * beta / 28) * 28))
+         assert got == expect
++
++
++@pytest.mark.parametrize(
++    "size, extra, want",
++    [
++        ((1760, 1312), 0, f"{QWEN_EDIT_REF_IMAGE_ARGS},vae_input_max_pixels={1760 * 1312}"),
++        ((1024, 768), 0, QWEN_EDIT_REF_IMAGE_ARGS),
++        # The engine has one limit for all photos: several stay at 1 MP, as before.
++        ((1760, 1312), 1, QWEN_EDIT_REF_IMAGE_ARGS),
++        # The default size, a little above 1 MP, and another shape than the photo's.
++        ((1184, 896), 0, QWEN_EDIT_REF_IMAGE_ARGS),
++        ((1536, 1536), 0, QWEN_EDIT_REF_IMAGE_ARGS),
++    ],
++)
++def test_an_output_above_one_megapixel_reads_the_photo_at_its_size(monkeypatch, size, extra, want):
++    monkeypatch.setattr(SdCppDiffusionBackend, "_native_edit_ready", lambda self, st: True)
++    server = _FakeServer("sd-server")
++    b = SdCppDiffusionBackend(engine = _FakeEngine())
++    b._state = _state("unsloth/Qwen-Image-Edit-2511-GGUF", mode = "server", server = server)
++    photo = _png((2048, 1536))
++    b.generate(
++        prompt = "p",
++        steps = 2,
++        workflow = "edit",
++        width = size[0],
++        height = size[1],
++        init_image = photo,
++        reference_images = [photo] * extra or None,
++    )
++    assert server.payloads[-1]["ref_image_args"] == want
++
++
++def test_the_reading_switch_covers_the_native_engine(monkeypatch):
++    from core.inference.diffusion_conditioning import QWEN_EDIT_REFERENCE_MATCH_ENV
++
++    state = _state("unsloth/Qwen-Image-Edit-2511-GGUF")
++    pngs = [base64.b64decode(_png((1760, 1312)))]
++    assert "vae_input_max_pixels" in bk._request_ref_image_args(state, pngs, 1760, 1312)
++    monkeypatch.setenv(QWEN_EDIT_REFERENCE_MATCH_ENV, "0")
++    assert bk._request_ref_image_args(state, pngs, 1760, 1312) == QWEN_EDIT_REF_IMAGE_ARGS
