@@ -1,0 +1,760 @@
+diff --git a/studio/backend/core/inference/chat_media_swap.py b/studio/backend/core/inference/chat_media_swap.py
+index c2abfd91290..8a831fb5368 100644
+--- a/studio/backend/core/inference/chat_media_swap.py
++++ b/studio/backend/core/inference/chat_media_swap.py
+@@ -4,6 +4,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import concurrent.futures
+ import contextlib
+ from contextvars import ContextVar
+ import os
+@@ -12,6 +13,7 @@ import time
+ from dataclasses import dataclass, field, replace
+ from typing import Any, Awaitable, Callable, Optional
+ 
++from core.inference.stream_errors import LlamaStreamError
+ from loggers import get_logger
+ from pydantic import SecretStr
+ 
+@@ -36,6 +38,8 @@ ERR_BUSY = "Error: another chat is generating on this model. Try again when it f
+ ERR_MEDIA_BUSY = "Error: an image or video job is running. Try again when it finishes."
+ 
+ SWAP_BUDGET_S = 900.0
++# The image model waits this long for the reply's next picture: a permission question may stand in between.
++NEXT_PICTURE_WAIT_S = 20.0
+ 
+ # Per account: one account's last load must neither steer nor reveal another account's swap.
+ _last_image_model: dict[str, str] = {}
+@@ -239,6 +243,65 @@ def remember_transformers_load(request, response, user_initiated: bool) -> None:
+     )
+ 
+ 
++@dataclass
++class Picture:
++    """One generate_image or edit_picture call of a chat reply."""
++
++    render: Any
++    stop: Callable[[], None]
++    loras: Optional[list[dict]]
++    cancelled: Callable[[], bool]
++    # Set once it is drawn; the chat model may still be away.
++    result: concurrent.futures.Future = field(default_factory = concurrent.futures.Future)
++
++
++class PictureBatch:
++    """The pictures of one reply share one swap: nobody asks the chat model anything between them."""
++
++    def __init__(self) -> None:
++        self._trip: Optional[RoundTrip] = None
++        self._future: Optional[concurrent.futures.Future] = None
++
++    def chat_is_away(self) -> bool:
++        return self._future is not None and not self._future.done()
++
++    def started(self, trip: RoundTrip, future: concurrent.futures.Future) -> None:
++        self._trip, self._future = trip, future
++
++    def take(self, name: str, picture: Picture) -> bool:
++        """True if the swap under way draws this picture too; otherwise the chat model is back."""
++        if self._trip is None:
++            return False
++        if self._trip.image_model == name and self._trip.accept(picture):
++            return True
++        self.close(None)
++        return False
++
++    def wait(self, picture: Picture, cancel_event, render_limit_s: float, budget_s: float) -> str:
++        return _wait_in_tool(
++            self._trip, self._future, picture, cancel_event, render_limit_s, budget_s
++        )
++
++    def close(self, timeout: Optional[float]) -> bool:
++        """Lets the chat model come back. True once it is."""
++        if self._trip is not None:
++            self._trip.no_more.set()
++            concurrent.futures.wait([self._future], timeout)
++        return not self.chat_is_away()
++
++    def check_chat(self) -> None:
++        """The picture was handed over before the chat model failed to load, so only this can say it."""
++        if self._trip is not None and self._trip.chat_lost:
++            raise LlamaStreamError(
++                "The chat model could not be loaded back after the picture. Load it again, then "
++                "send the message once more."
++            )
++
++
++# Set in the tool's own thread by ToolLoopController.before_tool.
++picture_batch: ContextVar[Optional[PictureBatch]] = ContextVar("chat_picture_batch", default = None)
++
++
+ @dataclass
+ class RoundTrip:
+     """``chat`` / ``media`` are async adapters (Studio's or test fakes)."""
+@@ -258,6 +321,12 @@ class RoundTrip:
+     # True while an image or video load or render is running: the swap never evicts around one.
+     media_busy: Optional[Callable[[], bool]] = None
+     beside_first: bool = False
++    # The one being drawn, if a chat reply asked for it.
++    picture: Optional[Picture] = None
++    waiting: bool = False
++    chat_lost: bool = False
++    no_more: threading.Event = field(default_factory = threading.Event)
++    _next_lock: threading.Lock = field(default_factory = threading.Lock, repr = False)
+ 
+     def stop(self) -> None:
+         self.cancel.set()
+@@ -287,6 +356,38 @@ class RoundTrip:
+         if self.cancel.is_set():
+             raise SwapStopped()
+ 
++    def accept(self, picture: Picture) -> bool:
++        with self._next_lock:
++            # The load may have baked its adapters in.
++            if not self.waiting or picture.loras != self.picture.loras:
++                return False
++            self.waiting = False
++            self.media.set_render(picture.render)
++            self.on_cancel = picture.stop
++            self.picture = picture
++            return True
++
++    async def _next_picture(self, result: str) -> bool:
++        """Hands this picture over and keeps the image model in for the next one. False: chat comes back."""
++        drawn = self.picture
++        if drawn is None or result.startswith("Error"):
++            return False
++        self.render_started = None
++        deadline = time.monotonic() + NEXT_PICTURE_WAIT_S
++        self.waiting = True
++        drawn.result.set_result(result)
++        try:
++            while True:
++                with self._next_lock:
++                    if self.picture is not drawn:
++                        return True
++                    if self.no_more.is_set() or drawn.cancelled() or time.monotonic() >= deadline:
++                        self.waiting = False
++                        return False
++                await asyncio.sleep(0.02)
++        finally:
++            self.waiting = False
++
+     async def _step(self, name: str, coro: Awaitable, **info):
+         started = time.monotonic()
+         result = await coro
+@@ -366,9 +467,15 @@ class RoundTrip:
+                     beside = not unloaded
+                     if unloaded:
+                         self._note("chat_unloaded", model = snap.model, by = "arbiter")
+-            self._check()
+-            self.render_started = time.monotonic()
+-            result = await self._step("image_generated", self.media.generate(self.cancel.is_set))
++            while True:
++                self._check()
++                self.render_started = time.monotonic()
++                result = await self._step(
++                    "image_generated", self.media.generate(self.cancel.is_set)
++                )
++                # Beside the chat model the image model stays anyway.
++                if not unloaded or not await self._next_picture(result):
++                    break
+         except SwapStopped:
+             result = ERR_STOPPED
+         except BaseException as exc:  # noqa: BLE001 - every failure still restores chat
+@@ -413,6 +520,7 @@ class RoundTrip:
+                 logger.warning(
+                     "chat image swap: chat reload attempt %d failed: %s", attempt + 1, exc
+                 )
++        self.chat_lost = True
+         raise ChatNotRestored(f"the chat model could not be loaded back: {last}")
+ 
+ 
+@@ -706,6 +814,9 @@ class StudioImage:
+                 raise RuntimeError("the image model took too long to load")
+             await asyncio.sleep(0.25)
+ 
++    def set_render(self, render: Callable[[Callable[[], bool]], Awaitable[str]]) -> None:
++        self._render = render
++
+     async def generate(self, should_abort) -> str:
+         return await self._render(should_abort)
+ 
+@@ -814,14 +925,22 @@ def run_in_tool(
+     loras: Optional[list[dict]] = None,
+ ) -> str:
+     """``render_limit_s`` counts from the render's start; the loads get ``swap_budget_s`` on top."""
+-    import concurrent.futures
+-
+     from state import active_generations
+     from utils.account_context import arun_as
+ 
+     name = default_image_model()
+     if name is None:
+         return ERR_NO_DEFAULT
++    picture = None
++    if (batch := picture_batch.get()) is not None:
++        picture = Picture(
++            render,
++            stop_render,
++            loras,
++            cancelled = lambda: cancel_event is not None and cancel_event.is_set(),
++        )
++        if batch.take(name, picture):
++            return batch.wait(picture, cancel_event, render_limit_s, swap_budget_s)
+     if active_generations.count() > 1:
+         return ERR_BUSY
+     subject = getattr(account, "username", None) or "unsloth"
+@@ -852,6 +971,7 @@ def run_in_tool(
+         still_alone = lambda: active_generations.count() <= 1,
+         media_busy = _media_busy,
+         beside_first = policy in ("fit", "always") or not on_gpu,
++        picture = picture,
+     )
+ 
+     async def _go():
+@@ -863,6 +983,21 @@ def run_in_tool(
+             return f"Error: {exc}"
+ 
+     future = asyncio.run_coroutine_threadsafe(arun_as(account, _go()), loop)
++    if batch is not None:
++        batch.started(trip, future)
++    return _wait_in_tool(trip, future, picture, cancel_event, render_limit_s, swap_budget_s)
++
++
++def _wait_in_tool(
++    trip: RoundTrip,
++    future: concurrent.futures.Future,
++    picture: Optional[Picture],
++    cancel_event,
++    render_limit_s: float,
++    swap_budget_s: float,
++) -> str:
++    """Until the picture is drawn or, without one, until the chat model is back."""
++    waits = [future] if picture is None else [future, picture.result]
+     started = time.monotonic()
+     timed_out = False
+ 
+@@ -872,7 +1007,7 @@ def run_in_tool(
+             return True
+         return now - started >= render_limit_s + swap_budget_s
+ 
+-    while not future.done():
++    while not any(done.done() for done in waits):
+         if not trip.cancel.is_set():
+             if cancel_event is not None and cancel_event.is_set():
+                 trip.stop()
+@@ -880,7 +1015,9 @@ def run_in_tool(
+                 timed_out = True
+                 # Never cancel the future: the restore must run to the end.
+                 trip.stop()
+-        concurrent.futures.wait([future], timeout = 0.25)
++        concurrent.futures.wait(waits, timeout = 0.25, return_when = concurrent.futures.FIRST_COMPLETED)
++    if picture is not None and picture.result.done():
++        return picture.result.result()
+     result = future.result()
+     if timed_out and result == ERR_STOPPED:
+         result = "Error: image generation took too long and was stopped."
+diff --git a/studio/backend/core/inference/generate_image_tool.py b/studio/backend/core/inference/generate_image_tool.py
+index 8ff8530aa00..4831bab72d4 100644
+--- a/studio/backend/core/inference/generate_image_tool.py
++++ b/studio/backend/core/inference/generate_image_tool.py
+@@ -808,17 +808,19 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float])
+     loop = server_loop()
+     if loop is None:
+         return ERR_NO_LOOP
+-    from core.inference.chat_media_swap import request_image_model
++    from core.inference import chat_media_swap
+     from core.inference.hosted_images import parse_generator
+ 
++    request_image_model = chat_media_swap.request_image_model
+     if connected := parse_generator(request_image_model.get()):
+         return _run_connected(
+             connected, arguments, prompt, workdir, cancel_event, timeout, account, loop
+         )
+-    status = media_chat_status("text-to-image")
++    batch = chat_media_swap.picture_batch.get()
++    # The image model of a swap under way looks loaded, but the swap holds its gate.
++    away = batch is not None and batch.chat_is_away()
++    status = None if away else media_chat_status("text-to-image")
+     if status is None:
+-        from core.inference import chat_media_swap
+-
+         if not chat_media_swap.swap_enabled():
+             return ERR_NOT_LOADED
+         if arguments.get("edit_image") and edit_workflow(_workflows_after_swap()) is None:
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 61bb507db6e..c20ff6d063b 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -74712,6 +74712,7 @@ class LlamaCppBackend:
+                         _read = _started_read,
+                         _analyses = python_analyses,
+                     ):
++                        tool_controller.before_tool(_decision)
+                         kwargs = dict(
+                             cancel_event = cancel_event,
+                             timeout = _effective_timeout,
+@@ -75152,6 +75153,9 @@ class LlamaCppBackend:
+                     _tool_message = completion.tool_message()
+                     _rebuilt_turn = False
+                     _result_ceiling = _rescue_ceiling[0]
++                    if _result_ceiling is not None or _room_beside_call[0] is not None:
++                        # Counted below, by a chat model that a picture may have sent away.
++                        tool_controller.end_batch(None)
+                     # The rescue priced this result against room only compaction frees: free what it took.
+                     if _result_ceiling is not None:
+ 
+@@ -75234,6 +75238,8 @@ class LlamaCppBackend:
+                     if _forced_tool_call_pending:
+                         _forced_tool_call_pending = False
+ 
++                while not tool_controller.end_batch():
++                    yield {"type": "heartbeat"}
+                 # Loop-ending turn offers no tools, so this notice must not ask for a retry; it rides the result.
+                 _over_cap_final = bool(_over_cap) and (
+                     tool_controller.force_final_answer
+diff --git a/studio/backend/core/inference/safetensors_agentic.py b/studio/backend/core/inference/safetensors_agentic.py
+index 23fceb775a8..15db22cd846 100644
+--- a/studio/backend/core/inference/safetensors_agentic.py
++++ b/studio/backend/core/inference/safetensors_agentic.py
+@@ -2075,6 +2075,7 @@ def run_safetensors_tool_loop(
+                 _analyses = python_analyses,
+                 _read = _started_read,
+             ):
++                tool_controller.before_tool(_decision)
+                 kwargs = dict(
+                     cancel_event = cancel_event,
+                     timeout = eff_timeout,
+@@ -2278,6 +2279,8 @@ def run_safetensors_tool_loop(
+                 batch_mcp_images.append(_completion_images)
+                 batch_image_calls.append((len(conversation) - 1, decision))
+ 
++        while not tool_controller.end_batch():
++            yield {"type": "heartbeat"}
+         # The turn that ends the loop offers no tools again, so do not ask for a retry there.
+         over_cap_final = bool(over_cap) and (
+             tool_controller.force_final_answer
+diff --git a/studio/backend/core/inference/studio_tool_loop.py b/studio/backend/core/inference/studio_tool_loop.py
+index d92b67206c7..bc5873c0778 100644
+--- a/studio/backend/core/inference/studio_tool_loop.py
++++ b/studio/backend/core/inference/studio_tool_loop.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import contextlib
+ import contextvars
+ import json
+ import os
+@@ -33,6 +34,7 @@ from core.inference.context_window import (
+ )
+ from core.inference.passthrough_healing import StreamToolCallHealer, heal_gate, nudge_enabled
+ from core.inference.sse_control_frames import is_sse_error, sanitize_provider_sse_line
++from core.inference.stream_errors import LlamaStreamError
+ from core.inference.tool_call_parser import (
+     MAX_ACT_REPROMPTS,
+     answered_before_tools,
+@@ -2322,6 +2324,7 @@ async def _stream_with_studio_tools(
+                 sent_tools = active_tools,
+                 analyses = python_analyses,
+             ) -> str:
++                controller.before_tool(call)
+                 kwargs: dict[str, Any] = {
+                     "cancel_event": cancel_event,
+                     "timeout": None if tool_call_timeout >= 9999 else tool_call_timeout,
+@@ -2529,6 +2532,10 @@ async def _stream_with_studio_tools(
+         for started in started_fetches.values():
+             await _settle_started_stream(started, cancel_event)
+         started_fetches.clear()
++        # This reply comes from a provider, so it goes on without the local chat model.
++        with contextlib.suppress(LlamaStreamError):
++            while not await asyncio.to_thread(controller.end_batch):
++                yield _SSE_KEEPALIVE
+ 
+         yield _status_sse("")
+ 
+diff --git a/studio/backend/core/inference/tool_loop_controller.py b/studio/backend/core/inference/tool_loop_controller.py
+index d6f62186c00..fb3e8d22b6b 100644
+--- a/studio/backend/core/inference/tool_loop_controller.py
++++ b/studio/backend/core/inference/tool_loop_controller.py
+@@ -1611,6 +1611,7 @@ class ToolLoopController:
+         self._refused_batch = self._ended_by_refusal = False
+         self._declined: Counter[str] = Counter()
+         self._batch_names_a_tool = False
++        self._pictures: Any = None
+         self._force_final_answer = False
+         # Hashed: a result can hold images.
+         self._outcomes: set[tuple[str, int]] = set()
+@@ -1647,6 +1648,34 @@ class ToolLoopController:
+             in self._allowed_tool_names
+             for call in tool_calls or ()
+         )
++        pictures = sum(
++            self.resolved_tool_name((call.get("function") or {}).get("name")) in PICTURE_CHAT_TOOLS
++            for call in tool_calls or ()
++        )
++        self._pictures = None
++        if pictures:
++            from .chat_media_swap import PictureBatch
++            self._pictures = PictureBatch()
++
++    def before_tool(self, decision: ToolCallDecision) -> None:
++        """In the tool's own thread: only a further picture runs while the chat model is away."""
++        if self._pictures is None:
++            return
++        if decision.tool_name in PICTURE_CHAT_TOOLS:
++            from .chat_media_swap import picture_batch
++            picture_batch.set(self._pictures)
++        else:
++            self._pictures.close(None)
++
++    def end_batch(self, timeout: float | None = 1.0) -> bool:
++        """False while the chat model is still on its way back after the reply's pictures."""
++        if self._pictures is None:
++            return True
++        if not self._pictures.close(timeout):
++            return False
++        pictures, self._pictures = self._pictures, None
++        pictures.check_chat()
++        return True
+ 
+     def is_answer_sign(self, name: Any) -> bool:
+         return (
+diff --git a/studio/backend/tests/test_chat_picture_batch.py b/studio/backend/tests/test_chat_picture_batch.py
+new file mode 100644
+index 00000000000..582b1660e9d
+--- /dev/null
++++ b/studio/backend/tests/test_chat_picture_batch.py
+@@ -0,0 +1,329 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""One reply that asks for several pictures: the image model is loaded once, and chat always comes back."""
++
++import contextvars
++import json
++import threading
++import time
++
++import pytest
++from test_chat_media_swap import (  # noqa: F401
++    KV,
++    FakeChat,
++    FakeImage,
++    Log,
++    _patch_adapters,
++    server_loop,
++)
++from test_llama_cpp_tool_loop import _done, _finish, _make_backend, _run_tool_loop, _sse
++
++from core.inference import chat_media_swap as swap
++from core.inference import generate_image_tool, media_chat_tools
++from core.inference.stream_errors import LlamaStreamError
++from core.inference.tool_loop_controller import ToolLoopController
++from utils.account_context import OWNER
++
++TOOLS = [
++    {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
++    for name in ("generate_image", "edit_picture", "web_search")
++]
++
++
++class RenderingImage(FakeImage):
++    def __init__(self, log, chat, render):
++        super().__init__(log, chat = chat)
++        self.set_render(render)
++
++    def set_render(self, render):
++        self.render = render
++
++    async def generate(self, should_abort):
++        await super().generate(should_abort)
++        return await self.render(should_abort)
++
++
++class Studio:
++    """The real swap below the tools, with a made-up chat and image model."""
++
++    def __init__(self, monkeypatch, loop):
++        self.loop, self.log, self.box = loop, Log(), {}
++        _patch_adapters(monkeypatch, self.log, self.box)
++        monkeypatch.setattr(
++            swap,
++            "StudioImage",
++            lambda subject, render, **kw: RenderingImage(self.log, self.box["chat"], render),
++        )
++        self.cancel, self.drawn = threading.Event(), []
++
++    def execute(self, name, arguments, **_kwargs):
++        if name == "web_search":
++            return "found"
++        prompt = arguments["prompt"]
++
++        async def render(should_abort):
++            self.drawn.append(prompt)
++            return f"Error: {prompt}" if prompt == "bad" else f"Generated {prompt}"
++
++        return swap.run_in_tool(
++            loop = self.loop,
++            account = OWNER,
++            render = render,
++            cancel_event = self.cancel,
++            render_limit_s = 30,
++            stop_render = lambda: None,
++            loras = arguments.get("loras"),
++        )
++
++    def steps(self):
++        return [
++            entry[0]
++            for entry in self.log
++            if entry[0] in ("chat.unload", "image.load", "image.generate", "chat.reload")
++        ]
++
++    def back(self, within = 5.0):
++        deadline = time.monotonic() + within
++        while not self.box["chat"].resident and time.monotonic() < deadline:
++            time.sleep(0.01)
++        return self.box["chat"].resident
++
++
++@pytest.fixture
++def studio(monkeypatch, server_loop):  # noqa: F811
++    return Studio(monkeypatch, server_loop)
++
++
++def _calls(*prompts):
++    calls = []
++    for i, prompt in enumerate(prompts):
++        name, arguments = "generate_image", {"prompt": prompt}
++        if prompt == "search":
++            name, arguments = "web_search", {"query": "x"}
++        function = {"name": name, "arguments": json.dumps(arguments)}
++        calls.append({"index": i, "id": f"call_{i}", "type": "function", "function": function})
++    return calls
++
++
++class Reply:
++    def __init__(self, studio, calls):
++        self.studio, self.controller = studio, ToolLoopController(tools = TOOLS)
++        self.controller.begin_batch(calls)
++        self.calls = [self.controller.prepare_call(call) for call in calls]
++
++    def run(self, index):
++        def tool():
++            self.controller.before_tool(self.calls[index])
++            return self.calls[index].run(self.studio.execute)
++
++        return contextvars.copy_context().run(tool)
++
++    def end(self):
++        while not self.controller.end_batch():
++            pass
++        return self.studio.box["chat"].resident
++
++
++ONCE = ["chat.unload", "image.load", *["image.generate"] * 3, "chat.reload"]
++
++
++def test_three_pictures_of_one_gguf_reply_load_the_image_model_once(monkeypatch, studio):
++    streams = [
++        [_sse({"tool_calls": [call]}) for call in _calls("a", "b", "c")]
++        + [_finish("tool_calls"), _done()],
++        [_sse({"content": "Here they are."}), _finish("stop"), _done()],
++    ]
++    backend = _make_backend(monkeypatch, streams, [])
++    monkeypatch.setattr("core.inference.tools.execute_tool", studio.execute)
++    events = _run_tool_loop(backend, [{"role": "user", "content": "draw"}], TOOLS)
++    results = [event["result"] for event in events if event["type"] == "tool_end"]
++    assert results == ["Generated a", "Generated b", "Generated c"]
++    assert studio.steps() == ONCE
++    assert studio.box["chat"].loaded_with[2] == KV
++
++
++def test_three_pictures_of_one_transformers_reply_load_the_image_model_once(studio):
++    from core.inference.safetensors_agentic import run_safetensors_tool_loop
++
++    call = '<tool_call>{"name": "generate_image", "arguments": {"prompt": "%s"}}</tool_call>'
++    texts = iter(["".join(call % prompt for prompt in "abc"), "Here they are."])
++    away = []
++
++    def turn(_messages, **_kwargs):
++        chat = studio.box.get("chat")
++        away.append(chat is not None and not chat.resident)
++        yield next(texts)
++
++    events = list(
++        run_safetensors_tool_loop(
++            single_turn = turn,
++            messages = [{"role": "user", "content": "draw"}],
++            tools = TOOLS,
++            execute_tool = studio.execute,
++        )
++    )
++    results = [event["result"] for event in events if event["type"] == "tool_end"]
++    assert results == ["Generated a", "Generated b", "Generated c"]
++    assert studio.steps() == ONCE
++    assert away == [False, False]
++
++
++def test_three_pictures_of_one_provider_reply_load_the_image_model_once(monkeypatch, studio):
++    import test_studio_tool_loop as loop_tests
++
++    monkeypatch.setattr(loop_tests.loop_mod, "execute_tool", studio.execute)
++    monkeypatch.setattr(loop_tests.loop_mod, "build_rag_autoinject", lambda *a, **k: None)
++    away = []
++
++    class Transport(loop_tests.FakeTransport):
++        def stream(self, **kwargs):
++            chat = studio.box.get("chat")
++            away.append(chat is not None and not chat.resident)
++            return super().stream(**kwargs)
++
++    sse, done = loop_tests._sse, loop_tests._DONE
++    # Fewer calls allowed than asked for: the last picture is refused while the image model waits.
++    transport = Transport(
++        [
++            [sse({"tool_calls": _calls("a", "b", "c", "d")}), sse(finish = "tool_calls"), done],
++            [sse({"content": "Here they are."}), sse(finish = "stop"), done],
++        ]
++    )
++    loop_tests._run(transport, tools = TOOLS, max_calls = 3)
++    assert studio.drawn == ["a", "b", "c"]
++    assert studio.steps() == ONCE
++    assert away == [False, False]
++
++
++def test_chat_is_back_before_it_is_asked_again(studio):
++    # The second picture is refused, so it never comes.
++    reply = Reply(studio, _calls("a", "b"))
++    assert reply.run(0) == "Generated a"
++    assert not studio.box["chat"].resident
++    assert reply.end()
++    assert studio.steps() == ["chat.unload", "image.load", "image.generate", "chat.reload"]
++    assert reply.controller.end_batch()
++
++
++def test_chat_is_back_before_another_tool_runs(studio):
++    reply = Reply(studio, _calls("a", "search", "b"))
++    seen = []
++    execute = studio.execute
++
++    def watched(name, arguments, **kwargs):
++        if name == "web_search":
++            seen.append(studio.box["chat"].resident)
++        return execute(name, arguments, **kwargs)
++
++    studio.execute = watched
++    assert [reply.run(i) for i in range(3)] == ["Generated a", "found", "Generated b"]
++    assert seen == [True]
++    assert reply.end()
++    assert studio.steps().count("image.load") == 2
++
++
++def test_stop_between_two_pictures_brings_chat_back(studio):
++    reply = Reply(studio, _calls("a", "b"))
++    assert reply.run(0) == "Generated a"
++    studio.cancel.set()
++    assert studio.back()
++    assert studio.drawn == ["a"]
++
++
++def test_an_unanswered_question_brings_chat_back(monkeypatch, studio):
++    monkeypatch.setattr(swap, "NEXT_PICTURE_WAIT_S", 0.1)
++    reply = Reply(studio, _calls("a", "b"))
++    assert reply.run(0) == "Generated a"
++    assert studio.back()
++    # Answered after all: a swap of its own.
++    assert reply.run(1) == "Generated b"
++    assert reply.end()
++    assert studio.steps().count("image.load") == 2
++
++
++def test_a_failed_picture_brings_chat_back(studio):
++    reply = Reply(studio, _calls("bad", "b"))
++    assert reply.run(0) == "Error: bad"
++    assert studio.box["chat"].resident
++    assert reply.run(1) == "Generated b"
++    assert reply.end()
++
++
++def test_a_chat_model_that_does_not_come_back_is_named(monkeypatch, studio):
++    async def broken(self, snap, kv):
++        raise RuntimeError("llama-server did not start")
++
++    monkeypatch.setattr(FakeChat, "reload", broken)
++    streams = [[_sse({"tool_calls": _calls("a", "b")}), _finish("tool_calls"), _done()]]
++    backend = _make_backend(monkeypatch, streams, [])
++    monkeypatch.setattr("core.inference.tools.execute_tool", studio.execute)
++    events = []
++    with pytest.raises(LlamaStreamError, match = "could not be loaded back"):
++        for event in backend.generate_chat_completion_with_tools(
++            messages = [{"role": "user", "content": "draw"}], tools = TOOLS, max_tool_iterations = 1
++        ):
++            events.append(event)
++    results = [event["result"] for event in events if event["type"] == "tool_end"]
++    assert results == ["Generated a", "Generated b"]
++
++
++def test_other_adapters_get_their_own_load(studio):
++    calls = _calls("a", "b")
++    calls[1]["function"]["arguments"] = json.dumps({"prompt": "b", "loras": [{"id": "x"}]})
++    reply = Reply(studio, calls)
++    assert [reply.run(0), reply.run(1)] == ["Generated a", "Generated b"]
++    assert reply.end()
++    assert studio.steps().count("image.load") == 2
++
++
++def test_an_edit_of_the_new_picture_uses_the_same_load(studio):
++    calls = _calls("a", "b")
++    calls[1]["function"]["name"] = "edit_picture"
++    reply = Reply(studio, calls)
++    assert [reply.run(0), reply.run(1)] == ["Generated a", "Generated b"]
++    assert reply.end()
++    assert studio.steps().count("image.load") == 1
++
++
++def test_one_picture_is_shown_before_the_chat_model_is_back(monkeypatch, studio):
++    streams = [
++        [_sse({"tool_calls": _calls("a")}), _finish("tool_calls"), _done()],
++        [_sse({"content": "Here it is."}), _finish("stop"), _done()],
++    ]
++    backend = _make_backend(monkeypatch, streams, [])
++    monkeypatch.setattr("core.inference.tools.execute_tool", studio.execute)
++    chat_was_back = {}
++    for event in backend.generate_chat_completion_with_tools(
++        messages = [{"role": "user", "content": "draw"}], tools = TOOLS, max_tool_iterations = 1
++    ):
++        chat_was_back.setdefault(event["type"], bool(studio.box) and studio.box["chat"].resident)
++    assert (chat_was_back["tool_end"], chat_was_back["content"]) == (False, True)
++    assert studio.steps() == ["chat.unload", "image.load", "image.generate", "chat.reload"]
++
++
++def test_an_image_model_that_fits_beside_the_chat_is_not_held(monkeypatch, studio):
++    monkeypatch.setattr("core.inference.gpu_residency.current_policy", lambda: "fit")
++    monkeypatch.setattr(
++        swap, "StudioImage", lambda subject, render: RenderingImage(studio.log, None, render)
++    )
++    reply = Reply(studio, _calls("a", "b"))
++    assert reply.run(0) == "Generated a"
++    assert "chat.unload" not in studio.steps()
++    assert reply.controller.end_batch(0)
++
++
++def test_the_held_image_model_is_reached_through_the_swap(monkeypatch, tmp_path):
++    """It looks loaded, but the normal way would wait for the gate that the swap itself holds."""
++    batch = swap.PictureBatch()
++    monkeypatch.setattr(batch, "chat_is_away", lambda: True)
++    monkeypatch.setenv(swap.SWAP_ENV, "1")
++    monkeypatch.setattr(media_chat_tools, "server_loop", lambda: object())
++    monkeypatch.setattr(media_chat_tools, "media_chat_status", lambda task: {"loaded": True})
++    monkeypatch.setattr(swap, "run_in_tool", lambda **_kwargs: "through the swap")
++    token = swap.picture_batch.set(batch)
++    try:
++        result = generate_image_tool.run_generate_image({"prompt": "a"}, workdir = str(tmp_path))
++    finally:
++        swap.picture_batch.reset(token)
++    assert result == "through the swap"
