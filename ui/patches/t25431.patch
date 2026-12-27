@@ -1,0 +1,736 @@
+diff --git a/studio/backend/core/inference/checkpoint.py b/studio/backend/core/inference/checkpoint.py
+index e53d70b0ff..5c716ee246 100644
+--- a/studio/backend/core/inference/checkpoint.py
++++ b/studio/backend/core/inference/checkpoint.py
+@@ -29,6 +29,7 @@ searchable history that is gone), and needs `search_conversation` to be offerabl
+ from __future__ import annotations
+ 
+ import calendar
++import logging
+ import os
+ import re
+ from collections import Counter
+@@ -58,6 +59,8 @@ from utils.current_date_prompt_settings import strip_current_date_update_note
+ if TYPE_CHECKING:
+     from core.inference.turn_record import TurnRecord
+ 
++logger = logging.getLogger(__name__)
++
+ # "rolling" is the old window, kept as A/B arm and escape hatch.
+ CONTEXT_POLICY = os.environ.get("UNSLOTH_CONTEXT_POLICY", "checkpoint").strip().lower()
+ _INTERRUPTED_THOUGHT = "[Reasoning interrupted by the context limit.]"
+@@ -120,6 +123,7 @@ _NOT_SEARCHABLE = (
+     "Everything else that was dropped is still stored, but you cannot retrieve it on this "
+     "turn, so answer from what you have rather than saying you will look it up."
+ )
++_NOT_KEPT = "Nothing else that was said there is kept, so answer from what you have."
+ # only the delimiters themselves, so a user who writes about the feature is not mangled
+ _DELIMITERS = re.compile(r"</?carried_forward>", re.IGNORECASE)
+ # How the composer starts each attachment it appends after the typed words.
+@@ -412,7 +416,7 @@ def _resolved(value):
+ def render_checkpoint(
+     items: list[str],
+     *,
+-    searchable: bool = True,
++    searchable: Optional[bool] = True,
+     client_history: bool = False,
+ ) -> str:
+     if not items:
+@@ -421,7 +425,7 @@ def render_checkpoint(
+     lines = "\n".join(
+         f"- {_SAID}{item}{_SAID_END}".replace("\n", "\n" + _CONTINUATION) for item in items
+     )
+-    tail = _SEARCHABLE if searchable else _NOT_SEARCHABLE
++    tail = _SEARCHABLE if searchable else _NOT_KEPT if searchable is None else _NOT_SEARCHABLE
+     if client_history:
+         tail = "The client is responsible for retaining the original transcript."
+     return f"{_OPEN}\n{_HEADER}{tail}\n\n{lines}\n{_CLOSE}"
+@@ -767,6 +771,78 @@ def _with_turns(
+     return out
+ 
+ 
++def _with_block(
++    messages: list[dict],
++    kept: list[dict],
++    budget: int,
++    *,
++    restated: frozenset[int] | set[int] = frozenset(),
++    searchable = None,
++    client_history: bool = False,
++    estimate_message: Callable[[dict], int] = estimate_message_tokens,
++) -> tuple[list[dict], str]:
++    alive = {id(message) for message in kept} | restated
++    evicted = [message for message in messages if id(message) not in alive]
++    items = carried_forward_items(evicted, max_tokens = budget, estimate_message = estimate_message)
++    # Merge into ONE block so the cap bounds the system turn; keep merged, not dropped: the only copy.
++    prior = _block_items(
++        "".join(
++            _text_of(message) for message in kept if message.get("role") in ("system", "developer")
++        )
++    )
++    if prior:
++        # Client resubmissions can span many epochs. Rank their updates alongside fresh ones.
++        items = _recap(
++            prior + items,
++            max_tokens = budget,
++            max_items = MAX_ITEMS,
++            carried = len(prior),
++            client_history = client_history,
++            estimate_message = estimate_message,
++        )
++    if not items:
++        # The old block must still go: `_append_to_system` returns early on an empty block.
++        return _without_block(kept), ""
++    text = render_checkpoint(items, searchable = _resolved(searchable), client_history = client_history)
++    return _append_to_system(kept, text), text
++
++
++def fit_keeping_requests(
++    fit: Callable[..., tuple[list[dict], Optional[dict[str, Any]]]], messages: list[dict], **kwargs
++) -> tuple[list[dict], Optional[dict[str, Any]]]:
++    """``fit`` only drops turns; what the user said in them stays in the system turn."""
++    count_tokens = kwargs["count_tokens"]
++    estimate_message = kwargs.get("estimate_message") or estimate_message_tokens
++    prompt_target = prompt_budget(kwargs["context_length"], kwargs.get("max_tokens"))
++    budget = min(MAX_TOKENS, max(0, int(prompt_target * MAX_FRACTION)))
++    fitted, truncation = fit(messages, **kwargs)
++    if not truncation or not truncation["fits"] or not truncation["dropped_messages"]:
++        return fitted, truncation
++
++    def kept_with(kept: list[dict]) -> list[dict]:
++        projected, block = _with_block(messages, kept, budget, estimate_message = estimate_message)
++        return projected if block else kept
++
++    try:
++        projected = kept_with(fitted)
++        tokens = count_tokens(projected)
++        if tokens <= prompt_target:
++            return projected, {**truncation, "prompt_tokens_after": tokens}
++        shorter, truncated = fit(
++            messages,
++            **{
++                **kwargs,
++                "count_tokens": lambda kept: count_tokens(kept_with(kept)),
++                "sticky_dropped": truncation["dropped_messages"],
++            },
++        )
++        if truncated and truncated["fits"]:
++            return kept_with(shorter), truncated
++    except Exception:  # noqa: BLE001 -- e.g. a template without a system role
++        logger.warning("Keeping the dropped requests failed", exc_info = True)
++    return fitted, truncation
++
++
+ def fit_checkpoint_context(
+     messages: list[dict],
+     *,
+@@ -849,39 +925,15 @@ def fit_checkpoint_context(
+             return kept, ""
+         if not with_block:
+             return _without_block(kept), ""
+-        alive = {id(message) for message in kept}
+-        restated = {id(messages[index]) for span in spans for index in span}
+-        evicted = [
+-            message
+-            for message in messages
+-            if id(message) not in alive and id(message) not in restated
+-        ]
+-        items = carried_forward_items(evicted, max_tokens = budget, estimate_message = estimate_message)
+-        # Merge into ONE block so the cap bounds the system turn; keep merged, not dropped: the only copy.
+-        prior = _block_items(
+-            "".join(
+-                _text_of(message)
+-                for message in kept
+-                if message.get("role") in ("system", "developer")
+-            )
+-        )
+-        if prior:
+-            # Client resubmissions can span many epochs. Rank their updates alongside fresh ones.
+-            items = _recap(
+-                prior + items,
+-                max_tokens = budget,
+-                max_items = MAX_ITEMS,
+-                carried = len(prior),
+-                client_history = client_history,
+-                estimate_message = estimate_message,
+-            )
+-        if not items:
+-            # The old block must still go: `_append_to_system` returns early on an empty block.
+-            return _without_block(kept), ""
+-        text = render_checkpoint(
+-            items, searchable = _resolved(searchable), client_history = client_history
++        return _with_block(
++            messages,
++            kept,
++            budget,
++            restated = {id(messages[index]) for span in spans for index in span},
++            searchable = searchable,
++            client_history = client_history,
++            estimate_message = estimate_message,
+         )
+-        return _append_to_system(kept, text), text
+ 
+     def _settle(
+         kept: list[dict],
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index d085a7ba81..30ce6bc11c 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -344,6 +344,7 @@ def _fit_context(messages, **kwargs):
+     sticky_is_checkpoint = bool(kwargs.pop("sticky_is_checkpoint", True))
+     # Naming a tool the request lacks makes the model print the call as text.
+     recall_offered = bool(kwargs.pop("recall_offered", True))
++    thread_id = kwargs.pop("thread_id", None)
+     requested_policy = kwargs.pop("context_policy", None)
+     if requested_policy not in ("checkpoint", "rolling"):
+         requested_policy = None
+@@ -392,7 +393,8 @@ def _fit_context(messages, **kwargs):
+                 replay_only = True,
+                 **kwargs,
+             )
+-        return fit_rolling_context(messages, replay_only = True, **kwargs)
++        fit = _rolling_fit(requested_policy, thread_id)
++        return fit(messages, replay_only = True, **kwargs)
+     try:
+         from core.inference import checkpoint
+ 
+@@ -450,45 +452,84 @@ def _fit_context(messages, **kwargs):
+         fitted = _fit_without_reset(
+             messages,
+             turn_record,
++            requested_policy,
++            thread_id,
+             source = checkpoint_source,
+             searchable = can_reset and recall_offered and not _archive_write_failed(),
+             **kwargs,
+         )
+         if fitted is not None:
+             return fitted
+-    return _fit_rolling_remembered(messages, kwargs)
++    return _fit_rolling_remembered(messages, kwargs, _rolling_fit(requested_policy, thread_id))
++
++
++def _rolling_fit(
++    requested_policy,
++    thread_id,
++    fit = None,
++):
++    """``fit`` only drops turns; without an archive, what the user said in them stays."""
++    fit = fit or fit_rolling_context
++    if not _request_uses_checkpoint(requested_policy):
++        return fit
++    from core.inference import checkpoint
++
++    try:
++        from core.rag import conversation_archive
++        if conversation_archive.can_archive(thread_id):
++            return fit
++    except Exception:  # noqa: BLE001
++        pass
++    return functools.partial(checkpoint.fit_keeping_requests, fit)
+ 
+ 
+ def _fit_without_reset(
+-    messages, turn_record, *, context_length, max_tokens, count_tokens, **kwargs
++    messages,
++    turn_record,
++    requested_policy = None,
++    thread_id = None,
++    **kwargs,
+ ):
+     from core.inference.turn_record import fit_without_reset
+-    known = ("protected_message_ids", "sticky_dropped", "headroom_ratio", "on_evict", "force")
+-    return fit_without_reset(
+-        messages,
+-        turn_record,
+-        context_length = context_length,
+-        max_tokens = max_tokens,
+-        count_tokens = count_tokens,
+-        estimate_message = kwargs["estimate_message"],
+-        source = kwargs.get("source"),
+-        searchable = bool(kwargs.get("searchable")),
+-        **{name: kwargs[name] for name in known if kwargs.get(name) is not None},
++
++    known = (
++        "protected_message_ids",
++        "sticky_dropped",
++        "headroom_ratio",
++        "on_evict",
++        "force",
++        "source",
+     )
+ 
++    def fit(messages, *, context_length, max_tokens, count_tokens, estimate_message, **kwargs):
++        fitted = fit_without_reset(
++            messages,
++            turn_record,
++            context_length = context_length,
++            max_tokens = max_tokens,
++            count_tokens = count_tokens,
++            estimate_message = estimate_message,
++            searchable = bool(kwargs.get("searchable")),
++            **{name: kwargs[name] for name in known if kwargs.get(name) is not None},
++        )
++        return fitted or (messages, {"fits": False})
++
++    fitted, truncation = _rolling_fit(requested_policy, thread_id, fit)(messages, **kwargs)
++    return (fitted, truncation) if truncation is None or truncation["fits"] else None
++
+ 
+-def _fit_rolling_remembered(messages, kwargs):
++def _fit_rolling_remembered(messages, kwargs, fit):
+     """`fit_rolling_context`, remembering the cut in memory when the caller has no thread to save it on.
+ 
+     A one-off request cuts as before; a returning one replays its cut and takes the usual headroom bite.
+     """
+     if kwargs.get("keeps_boundary") or int(kwargs.get("sticky_dropped") or 0) > 0:
+-        return fit_rolling_context(messages, **kwargs)
++        return fit(messages, **kwargs)
+     from core.inference import prefix_boundary
+ 
+     scope = ("rolling", kwargs.get("context_length"))
+     remembered = prefix_boundary.recall(messages, scope)
+-    fitted, truncation = fit_rolling_context(
++    fitted, truncation = fit(
+         messages,
+         **{**kwargs, "keeps_boundary": remembered > 0, "sticky_dropped": remembered},
+     )
+@@ -67555,6 +67596,7 @@ class LlamaCppBackend:
+                     **_recap,
+                     force_reset = compact_context,
+                     recovering_thought = recovering_thought,
++                    thread_id = thread_id,
+                     keeps_boundary = _keeps_compaction_boundary(thread_id),
+                     can_reset = _can_reset,
+                     archive_health = _archive_health,
+@@ -68779,6 +68821,8 @@ class LlamaCppBackend:
+                 _fitted, _truncation = _fit_with_instruction_pins(
+                     list(candidate),
+                     continue_final_message = continue_flag,
++                    thread_id = thread_id,
++                    context_policy = context_policy,
+                     keeps_boundary = continue_flag and _keeps_compaction_boundary(thread_id),
+                     context_length = self._effective_context_length,
+                     # Room the continuation needs, not the caller's cap (a small cap overstates room).
+@@ -69069,6 +69113,7 @@ class LlamaCppBackend:
+                         turn_record = _turn_record,
+                         checkpoint_source = _request_branch,
+                         retain_tool_receipts = True,
++                        thread_id = thread_id,
+                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                         can_reset = _iteration_can_reset,
+                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
+@@ -69422,6 +69467,7 @@ class LlamaCppBackend:
+                         turn_record = _turn_record,
+                         checkpoint_source = _request_branch,
+                         retain_tool_receipts = True,
++                        thread_id = thread_id,
+                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                         can_reset = _can_reset_epoch(
+                             thread_id,
+@@ -71316,6 +71362,8 @@ class LlamaCppBackend:
+                         return _fit_without_reset(
+                             pending,
+                             _turn_record.preview(),
++                            context_policy,
++                            thread_id,
+                             source = _request_branch,
+                             context_length = self._effective_context_length,
+                             max_tokens = _iteration_max_tokens,
+@@ -72523,6 +72571,7 @@ class LlamaCppBackend:
+                     turn_record = _turn_record,
+                     checkpoint_source = _request_branch,
+                     retain_tool_receipts = True,
++                    thread_id = thread_id,
+                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                     can_reset = _final_can_reset,
+                     reserve_tokens = _conversation_recall_reserve(thread_id),
+@@ -72708,6 +72757,7 @@ class LlamaCppBackend:
+                     turn_record = _turn_record,
+                     checkpoint_source = _request_branch,
+                     retain_tool_receipts = True,
++                    thread_id = thread_id,
+                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
+                     can_reset = _can_reset_epoch(
+                         thread_id,
+diff --git a/studio/backend/core/inference/orchestrator.py b/studio/backend/core/inference/orchestrator.py
+index 5df7e79849..f1b5e00373 100644
+--- a/studio/backend/core/inference/orchestrator.py
++++ b/studio/backend/core/inference/orchestrator.py
+@@ -3457,6 +3457,7 @@ class InferenceOrchestrator:
+                 max_tokens = fit_max_tokens,
+                 count_tokens = _count,
+                 anchor_ids = anchor_ids,
++                thread_id = thread_id,
+                 keeps_boundary = keeps_boundary or _keeps_compaction_boundary(thread_id),
+                 can_reset = can_reset,
+                 recall_offered = recall_offered,
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index b66825c100..bc4ebbcec4 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -34534,6 +34534,7 @@ def _fit_external_context(
+             context_length = context_length,
+             max_tokens = max_tokens,
+             count_tokens = _count,
++            thread_id = thread_id,
+             keeps_boundary = _keeps_compaction_boundary(thread_id),
+             recall_offered = recall_offered,
+             reserve_tokens = _conversation_recall_reserve(thread_id),
+@@ -52031,6 +52032,7 @@ def _count_chat_context_tokens(
+                 sticky_is_checkpoint = checkpoint,
+                 sticky_manual = manual,
+                 **recap,
++                thread_id = thread_id,
+                 reserve_tokens = _conversation_recall_reserve(thread_id),
+                 can_reset = can_reset,
+                 keeps_boundary = True,
+diff --git a/studio/backend/tests/test_checkpoint_compaction.py b/studio/backend/tests/test_checkpoint_compaction.py
+index 47bcb68fae..60542ab67e 100644
+--- a/studio/backend/tests/test_checkpoint_compaction.py
++++ b/studio/backend/tests/test_checkpoint_compaction.py
+@@ -3681,6 +3681,134 @@ def test_a_carried_fact_that_fits_only_after_reselection_still_needs_its_change(
+                 assert fact not in block or change in block
+ 
+ 
++def _temporary_chat(*said, pad = 40):
++    turns = [{"role": "system", "content": "You are helpful."}]
++    for text in said:
++        turns += [
++            {"role": "user", "content": text},
++            {"role": "assistant", "content": "Sure. " + "word " * pad},
++        ]
++    return turns
++
++
++def _fit_temporary(messages, **overrides):
++    from core.inference import llama_cpp
++    kwargs = {"context_length": 1200, "max_tokens": 200, "count_tokens": count, **overrides}
++    return llama_cpp._fit_context(messages, **kwargs)
++
++
++_BOAT = ("Remember that my boat is called Marigold.", "The boat has a new name: Clementine.")
++_LONG_CHAT = [_BOAT[0], *_SMALL_TALK[:3], _BOAT[1], *_SMALL_TALK, *_SMALL_TALK]
++
++
++def test_a_chat_without_an_archive_keeps_what_the_user_said_in_dropped_turns():
++    messages = _temporary_chat(*_LONG_CHAT) + [
++        {"role": "user", "content": "What is my boat called?"}
++    ]
++
++    fitted, truncation = _fit_temporary(messages)
++
++    assert truncation["fits"] and truncation["dropped_messages"] > 0
++    assert truncation["prompt_tokens_after"] == count(fitted) <= 1000
++    system = fitted[0]["content"]
++    assert system.startswith("You are helpful.") and all(text in system for text in _BOAT)
++    assert checkpoint._NOT_KEPT in system
++    assert "stored" not in system and "search_conversation" not in system
++    assert fitted[1:] == messages[-len(fitted) + 1 :]
++
++
++def test_a_second_cut_without_an_archive_keeps_the_first_ones_requests():
++    messages = _temporary_chat(*_LONG_CHAT) + [{"role": "user", "content": "And now?"}]
++    first, _ = _fit_temporary(messages)
++    longer = [*first, {"role": "assistant", "content": "x"}, *_temporary_chat(*_SMALL_TALK)[1:]]
++
++    second, truncation = _fit_temporary([*longer, {"role": "user", "content": "And then?"}])
++
++    assert truncation["fits"]
++    assert second[0]["content"].count("<carried_forward>") == 1
++    assert all(text in second[0]["content"] for text in _BOAT)
++
++
++def test_the_kept_requests_do_not_change_until_the_next_cut():
++    messages = _temporary_chat(*_LONG_CHAT) + [{"role": "user", "content": "And now?"}]
++    first, truncation = _fit_temporary(messages)
++
++    more = [
++        *messages,
++        {"role": "assistant", "content": "Yes."},
++        {"role": "user", "content": "Why?"},
++    ]
++    second, again = _fit_temporary(more)
++
++    assert again["dropped_messages"] == truncation["dropped_messages"]
++    assert second[: len(first)] == first
++
++
++def test_the_rolling_window_a_user_chose_stays_as_it_was():
++    messages = _temporary_chat(*_LONG_CHAT) + [
++        {"role": "user", "content": "What is my boat called?"}
++    ]
++
++    fitted, truncation = _fit_temporary(messages, context_policy = "rolling")
++
++    assert truncation["dropped_messages"] > 0
++    assert fitted[0] is messages[0]
++
++
++@pytest.mark.parametrize("newest, kept", [(760, True), (995, False)])
++def test_kept_requests_never_push_a_prompt_over_its_budget(newest, kept):
++    messages = _temporary_chat(*_LONG_CHAT)
++    room = newest - count(messages[:1])
++    messages.append({"role": "user", "content": "x" * room * 4})
++
++    fitted, truncation = _fit_temporary(messages)
++
++    assert truncation["fits"]
++    assert truncation["prompt_tokens_after"] == count(fitted) <= 1000
++    assert ("<carried_forward>" in fitted[0]["content"]) is kept
++
++
++def test_a_saved_chat_with_an_archive_is_never_told_that_nothing_is_kept(monkeypatch):
++    from core.rag import conversation_archive
++
++    monkeypatch.setattr(conversation_archive, "can_archive", lambda thread_id: thread_id == "saved")
++    messages = _temporary_chat(*_LONG_CHAT) + [{"role": "user", "content": "And now?"}]
++
++    saved, truncation = _fit_temporary(messages, thread_id = "saved")
++    temporary, _ = _fit_temporary(messages, thread_id = "temporary")
++
++    assert truncation["dropped_messages"] > 0 and saved[0] is messages[0]
++    assert checkpoint._NOT_KEPT in temporary[0]["content"]
++
++
++def test_a_template_without_a_system_role_still_gets_the_plain_cut():
++    messages = _temporary_chat(*_LONG_CHAT)[1:] + [{"role": "user", "content": "And now?"}]
++
++    def strict_count(fitted):
++        if fitted and fitted[0]["role"] == "system":
++            raise RuntimeError("System role not supported")
++        return count(fitted)
++
++    fitted, truncation = _fit_temporary(messages, count_tokens = strict_count)
++
++    assert truncation["fits"] and truncation["dropped_messages"] > 0
++    assert fitted == messages[-len(fitted) :]
++
++
++def test_a_replayed_cut_is_counted_with_the_kept_requests():
++    messages = _temporary_chat(*_LONG_CHAT) + [{"role": "user", "content": "And now?"}]
++    fitted, truncation = _fit_temporary(messages)
++
++    _, replayed = _fit_temporary(
++        messages,
++        sticky_dropped = truncation["dropped_messages"],
++        sticky_is_checkpoint = False,
++        replay_only = True,
++    )
++
++    assert replayed["prompt_tokens_after"] == count(fitted)
++
++
+ def test_an_unrelated_mention_of_instead_gets_no_special_priority():
+     example = "Explain the word 'instead' in the introduction."
+     fresh = ["Audit all incoming orders.", "Find missing receipts.", "Export totals."]
+diff --git a/studio/backend/tests/test_llama_cpp_tool_loop.py b/studio/backend/tests/test_llama_cpp_tool_loop.py
+index 162493f66e..7db407eca9 100644
+--- a/studio/backend/tests/test_llama_cpp_tool_loop.py
++++ b/studio/backend/tests/test_llama_cpp_tool_loop.py
+@@ -3736,7 +3736,7 @@ def test_tool_loop_refits_each_preflight_path_after_context_shrinking_respawn(mo
+             payloads,
+         )
+         # Each window overflows by about one turn-group so both preflight paths must refit.
+-        backend._effective_context_length = 2000
++        backend._effective_context_length = 20000
+         monkeypatch.setattr(
+             backend,
+             "count_chat_tokens",
+@@ -3746,17 +3746,17 @@ def test_tool_loop_refits_each_preflight_path_after_context_shrinking_respawn(mo
+         )
+ 
+         def fake_respawn():
+-            backend._effective_context_length = 1000
++            backend._effective_context_length = 10000
+             return True
+ 
+         monkeypatch.setattr(backend, "_respawn_if_dead", fake_respawn)
+         events = list(
+             backend.generate_chat_completion_with_tools(
+                 messages = [
+-                    {"role": "user", "content": "u" * 400},
+-                    {"role": "assistant", "content": "a" * 400},
+-                    {"role": "user", "content": "u" * 400},
+-                    {"role": "assistant", "content": "a" * 400},
++                    {"role": "user", "content": "u" * 4000},
++                    {"role": "assistant", "content": "a" * 4000},
++                    {"role": "user", "content": "u" * 4000},
++                    {"role": "assistant", "content": "a" * 4000},
+                     {"role": "user", "content": "final"},
+                 ],
+                 tools = [{"type": "function", "function": {"name": "python"}}],
+@@ -3767,10 +3767,10 @@ def test_tool_loop_refits_each_preflight_path_after_context_shrinking_respawn(mo
+ 
+         notices = [event for event in events if event.get("type") == "context_truncated"]
+         assert [notice["dropped_messages"] for notice in notices] == [2, 2]
+-        assert [notice["context_length"] for notice in notices] == [2000, 1000]
+-        assert [payload["max_tokens"] for payload in payloads] == [2000, 1000]
+-        assert len(payloads[0]["messages"]) == 3
+-        assert len(payloads[1]["messages"]) == 1
++        assert [notice["context_length"] for notice in notices] == [20000, 10000]
++        assert [payload["max_tokens"] for payload in payloads] == [20000, 10000]
++        turns = [[m for m in sent["messages"] if m["role"] != "system"] for sent in payloads]
++        assert [len(sent) for sent in turns] == [3, 1]
+ 
+ 
+ @pytest.fixture
+@@ -4530,7 +4530,7 @@ def test_a_respawn_refit_archives_what_it_evicts(monkeypatch):
+         [httpx.ConnectError("server is down"), [_sse({"content": "OK"}), _done()]],
+         payloads,
+     )
+-    backend._effective_context_length = 2000
++    backend._effective_context_length = 20000
+     monkeypatch.setattr(
+         backend,
+         "count_chat_tokens",
+@@ -4540,17 +4540,17 @@ def test_a_respawn_refit_archives_what_it_evicts(monkeypatch):
+     )
+ 
+     def fake_respawn():
+-        backend._effective_context_length = 1000
++        backend._effective_context_length = 10000
+         return True
+ 
+     monkeypatch.setattr(backend, "_respawn_if_dead", fake_respawn)
+     list(
+         backend.generate_chat_completion_with_tools(
+             messages = [
+-                {"role": "user", "content": "u" * 400},
+-                {"role": "assistant", "content": "a" * 400},
+-                {"role": "user", "content": "u" * 400},
+-                {"role": "assistant", "content": "a" * 400},
++                {"role": "user", "content": "u" * 4000},
++                {"role": "assistant", "content": "a" * 4000},
++                {"role": "user", "content": "u" * 4000},
++                {"role": "assistant", "content": "a" * 4000},
+                 {"role": "user", "content": "final"},
+             ],
+             tools = [{"type": "function", "function": {"name": "python"}}],
+@@ -4620,7 +4620,7 @@ def test_rolling_respawn_retry_refits_when_the_effective_context_changes(monkeyp
+         payloads,
+     )
+     # Each window overflows by about one turn-group so both preflight paths must refit.
+-    backend._effective_context_length = 2000
++    backend._effective_context_length = 20000
+     monkeypatch.setattr(
+         backend,
+         "count_chat_tokens",
+@@ -4630,17 +4630,17 @@ def test_rolling_respawn_retry_refits_when_the_effective_context_changes(monkeyp
+     )
+ 
+     def fake_respawn():
+-        backend._effective_context_length = 1000
++        backend._effective_context_length = 10000
+         return True
+ 
+     monkeypatch.setattr(backend, "_respawn_if_dead", fake_respawn)
+     events = list(
+         backend.generate_chat_completion(
+             messages = [
+-                {"role": "user", "content": "u" * 400},
+-                {"role": "assistant", "content": "a" * 400},
+-                {"role": "user", "content": "u" * 400},
+-                {"role": "assistant", "content": "a" * 400},
++                {"role": "user", "content": "u" * 4000},
++                {"role": "assistant", "content": "a" * 4000},
++                {"role": "user", "content": "u" * 4000},
++                {"role": "assistant", "content": "a" * 4000},
+                 {"role": "user", "content": "final"},
+             ],
+             context_overflow = "truncate_oldest",
+@@ -4653,10 +4653,10 @@ def test_rolling_respawn_retry_refits_when_the_effective_context_changes(monkeyp
+         if isinstance(event, dict) and event.get("type") == "context_truncated"
+     ]
+     assert [notice["dropped_messages"] for notice in notices] == [2, 2]
+-    assert [notice["context_length"] for notice in notices] == [2000, 1000]
+-    assert [payload["max_tokens"] for payload in payloads] == [2000, 1000]
+-    assert len(payloads[0]["messages"]) == 3
+-    assert len(payloads[1]["messages"]) == 1
++    assert [notice["context_length"] for notice in notices] == [20000, 10000]
++    assert [payload["max_tokens"] for payload in payloads] == [20000, 10000]
++    turns = [[m for m in sent["messages"] if m["role"] != "system"] for sent in payloads]
++    assert [len(sent) for sent in turns] == [3, 1]
+ 
+ 
+ def test_connect_error_after_tool_result_recovers_both_generation_paths(monkeypatch):
+diff --git a/studio/backend/tests/test_mlx_context_compaction.py b/studio/backend/tests/test_mlx_context_compaction.py
+index 5d4886bf10..61d5173e44 100644
+--- a/studio/backend/tests/test_mlx_context_compaction.py
++++ b/studio/backend/tests/test_mlx_context_compaction.py
+@@ -12,6 +12,7 @@ from core.inference import llama_cpp
+ from core.inference.context_window import retrieval_budget
+ from core.inference.mcp_images import count_image_parts
+ from core.inference.orchestrator import InferenceOrchestrator
++from core.rag import conversation_archive
+ 
+ INSTRUCTION = "Standing instruction for the rest of this task: always answer in a markdown table."
+ SEARCH = {"type": "function", "function": {"name": "search_conversation"}}
+@@ -66,6 +67,7 @@ def archive_calls(monkeypatch):
+     monkeypatch.setattr(llama_cpp, "_archive_and_recall", _archive)
+     monkeypatch.setattr(llama_cpp, "_can_reset_epoch", _can_reset)
+     monkeypatch.setattr(llama_cpp, "_archive_is_degraded", lambda: False)
++    monkeypatch.setattr(conversation_archive, "can_archive", bool)
+     return calls
+ 
+ 
+diff --git a/studio/backend/tests/test_npu_chat_route.py b/studio/backend/tests/test_npu_chat_route.py
+index 367faf9aae..878dc0cf9c 100644
+--- a/studio/backend/tests/test_npu_chat_route.py
++++ b/studio/backend/tests/test_npu_chat_route.py
+@@ -1765,7 +1765,7 @@ def test_an_npu_chat_over_the_window_is_compacted_before_fastflowlm(flm, stream)
+     assert status == 200
+     sent = recorded[-1]["body"]["messages"]
+     assert len(sent) < len(_long_chat())
+-    assert sent[0]["content"].endswith("Answer briefly.")
++    assert "Answer briefly.\n\n<carried_forward>" in sent[0]["content"]
+     assert sent[-1]["content"] == "latest question"
+     if stream:
+         [truncation] = _truncations(body)
+diff --git a/studio/backend/tests/test_turn_record.py b/studio/backend/tests/test_turn_record.py
+index 420be75627..5d03064d12 100644
+--- a/studio/backend/tests/test_turn_record.py
++++ b/studio/backend/tests/test_turn_record.py
+@@ -900,3 +900,42 @@ def test_without_a_reset_a_prompt_that_fits_is_left_alone():
+     assert without_reset(messages, TurnRecord(lambda: messages)) == (messages, None)
+     chat = [{"role": "user", "content": "x" * 20_000}, {"role": "user", "content": "y"}]
+     assert without_reset(chat, TurnRecord(lambda: chat)) is None
++
++
++@pytest.mark.parametrize("policy, kept", [(None, True), ("rolling", False)])
++def test_a_temporary_chat_keeps_the_users_words_and_the_dropped_results(policy, kept):
++    from core.inference import llama_cpp
++
++    asked = [
++        {"role": "user", "content": "Remember that my boat is called Marigold."},
++        {"role": "assistant", "content": "Noted. " + FILLER * 40},
++        {"role": "user", "content": "Thanks."},
++        {"role": "assistant", "content": FILLER * 40},
++    ]
++    request = [
++        {"role": "system", "content": "Be helpful."},
++        *asked,
++        {"role": "user", "content": "What is the harbour fee for my boat?"},
++    ]
++    branch, messages, cuts = list(request), list(request), 0
++    record = TurnRecord(lambda: branch)
++    for exchange in reads(9, {0: "Harbour fee: 412 euros"}):
++        branch += exchange
++        messages, report = llama_cpp._fit_context(
++            [*messages, *exchange],
++            context_length = 4096,
++            max_tokens = None,
++            count_tokens = count,
++            estimate_message = lambda message: count([message]),
++            checkpoint_source = request,
++            turn_record = record,
++            context_policy = policy,
++            protected_message_ids = {id(request[-1])},
++        )
++        assert count(messages) <= 4096
++        cuts += bool(report)
++        blocks = messages[0]["content"].count("<carried_forward>")
++        if report:
++            assert blocks == kept and ("Marigold" in messages[0]["content"]) == kept
++    assert cuts >= 2
++    assert "Harbour fee: 412 euros" in left(record, messages)
