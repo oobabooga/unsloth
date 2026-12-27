@@ -1,0 +1,444 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d486c46fccf..87d6ccbffcf 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -1487,6 +1487,12 @@ def _record_load_lora_specs(pipe: Any, loras: Any) -> None:
+         pass
+ 
+ 
++def _default_lora_specs(pipe: Any) -> list:
++    """What a request without ``loras`` gets: the load's own set, also after another request put its LoRAs in place."""
++    load = getattr(pipe, _LOAD_LORA_SPECS_ATTR, ()) or ()
++    return [{"id": i, "weight": w} for (i, w) in load] or _baked_lora_specs(pipe)
++
++
+ def _race_adapters_active(pipe: Any) -> bool:
+     if pipe is None:
+         return False
+@@ -20542,6 +20548,11 @@ class DiffusionBackend:
+         except Exception as exc:  # noqa: BLE001 - nothing was written, a reload takes the new set
+             if cancel.is_set() or isinstance(exc, LoraSelectionError):
+                 raise
++            every = {path: [weight] for (_n, path, weight) in desired}
++            if any(w for (_n, _p, w) in updated) and len(every) == len(desired):
++                # one that stays may sit in the only slot wide enough for the new one: deal all of them out again
++                empty = tuple((n, "", 0.0) for (n, _p, _w) in updated)
++                return self._swap_loras(state, pipe, specs, desired, empty, every, cancel)
+             logger.info("diffusion.lora_slot: the new LoRA needs a reload: %s", exc)
+             return False
+         check()
+@@ -21324,7 +21335,7 @@ class DiffusionBackend:
+                         raise DiffusionModelReplacedError(expected_load, loaded_id)
+                     if expected_load_loras is not None and tuple(
+                         expected_load_loras
+-                    ) != load_lora_signature(_load_lora_specs(state.pipe)):
++                    ) != load_lora_signature(_default_lora_specs(state.pipe)):
+                         raise DiffusionModelReplacedError(expected_load or loaded_id, loaded_id)
+                     require_pinned_checkpoint(loaded_id, getattr(state, "gguf_filename", None))
+                     # Publish active step-0 state before slow setup, so a reload's mount probe does not read idle.
+@@ -24724,7 +24735,7 @@ class DiffusionBackend:
+             "baked_lora_specs": _baked_lora_specs(state.pipe),
+             "lora_slots": lora_slot.count(state.pipe),
+             "lora_fuse": lora_fuse_status(state.pipe),
+-            "load_lora_specs": _load_lora_specs(state.pipe),
++            "load_lora_specs": _default_lora_specs(state.pipe),
+             "multi_gpu": self._multi_gpu_status(state.pipe),
+             "precision_options": precision_options(
+                 state.family.name,
+diff --git a/studio/backend/core/inference/diffusion_card_replicas.py b/studio/backend/core/inference/diffusion_card_replicas.py
+index 3900ab56cc1..c14b4021b0f 100644
+--- a/studio/backend/core/inference/diffusion_card_replicas.py
++++ b/studio/backend/core/inference/diffusion_card_replicas.py
+@@ -978,6 +978,11 @@ class ImageReplicaPool(ReplicaPool):
+             _load_lora_specs(getattr(getattr(self, "state", None), "pipe", None))
+         )
+ 
++    def _default_lora_signature(self) -> tuple[tuple[str, float], ...]:
++        from core.inference.diffusion import _default_lora_specs
++        from core.inference.diffusion_families import load_lora_signature
++        return load_lora_signature(_default_lora_specs(getattr(self.state, "pipe", None)))
++
+     def _served_lora_signature(self) -> tuple[tuple[str, float], ...]:
+         # Speed=Auto compiles a dense load adapter-free, so only adapter-free requests may use a replica.
+         state = getattr(self, "state", None)
+@@ -1018,10 +1023,7 @@ class ImageReplicaPool(ReplicaPool):
+         if expected is not None and expected != loaded_id:
+             raise DiffusionModelReplacedError(expected, loaded_id)
+         expected_loras = kwargs.get("expected_load_loras")
+-        if (
+-            expected_loras is not None
+-            and tuple(expected_loras) != self._pinned_load_lora_signature()
+-        ):
++        if expected_loras is not None and tuple(expected_loras) != self._default_lora_signature():
+             raise DiffusionModelReplacedError(expected or loaded_id, loaded_id)
+         require_pinned_checkpoint(loaded_id, getattr(state, "gguf_filename", None))
+ 
+diff --git a/studio/backend/core/inference/generate_image_tool.py b/studio/backend/core/inference/generate_image_tool.py
+index 4831bab72d4..77c919c1f20 100644
+--- a/studio/backend/core/inference/generate_image_tool.py
++++ b/studio/backend/core/inference/generate_image_tool.py
+@@ -238,6 +238,7 @@ def chat_loras(status: Optional[dict]) -> list[_ChatLora]:
+     if not family or family in _MERGES_LORAS_AT_LOAD:
+         return []
+     from core.inference import diffusion_lora
++    from hub.services.models import account_access
+ 
+     try:
+         entries = diffusion_lora.list_loras(family = family)
+@@ -249,11 +250,16 @@ def chat_loras(status: Optional[dict]) -> list[_ChatLora]:
+     tp = status.get("tp_lora") is True
+     if baked or (quant in _BAKING_SCHEMES and not tp):
+         known = {entry.id: entry for entry in entries}
++        offered = dict(_load_specs(status, "load_lora_specs")) if baked else {}
++        for i, w in baked:
++            # One that a request put in place of the load's may be another account's private file.
++            if i in known or not account_access.managed_account():
++                offered.setdefault(i, w)
+         return [
+             _ChatLora(i, known[i].display_name, w or 1.0, _trigger_of(known[i]))
+             if i in known
+             else _ChatLora(i, i, w or 1.0)
+-            for i, w in baked
++            for i, w in offered.items()
+         ]
+     offers = _installed_offers(entries, engine = status.get("engine"), tp = tp)
+     for lora_id, weight in _load_specs(status, "load_lora_specs"):
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 9ac5e3dd46f..102b1c94d04 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -63281,9 +63281,9 @@ def _openai_image_loras(body: ImageGenerationRequest, status: dict) -> list[tupl
+ def _load_lora_defaults(status: dict) -> list[tuple[str, float]]:
+     """The engine reads a missing selection as "none", which on a bake zeroes the adapters."""
+     pairs = []
+-    specs = status.get("baked_lora_specs") or (
+-        status.get("load_lora_specs") if status.get("supports_lora", True) else None
+-    )
++    # The baked set names what is in the model now, which may be another request's.
++    baked, load = status.get("baked_lora_specs"), status.get("load_lora_specs")
++    specs = (load or baked) if baked or status.get("supports_lora", True) else None
+     for spec in specs or ():
+         try:
+             lora_id, weight = str(spec["id"]), float(spec["weight"])
+diff --git a/studio/backend/tests/test_diffusion_card_replicas.py b/studio/backend/tests/test_diffusion_card_replicas.py
+index 79085f4c456..9bb105a60f2 100644
+--- a/studio/backend/tests/test_diffusion_card_replicas.py
++++ b/studio/backend/tests/test_diffusion_card_replicas.py
+@@ -1551,6 +1551,7 @@ class _MergedLoraRig:
+ 
+         def held(loras):
+             state = host._load("fp8", loras)
++            d._record_load_lora_specs(state.pipe, loras)
+             for k, v in dict(repo_id = "org/x", base_repo = "org/x", gguf_filename = None).items():
+                 setattr(state, k, v)
+             return state
+@@ -1559,7 +1560,7 @@ class _MergedLoraRig:
+             # as DiffusionBackend.generate: the pin first, then the request's LoRAs
+             pin = kw.get("expected_load_loras")
+             if pin is not None and tuple(pin) != load_lora_signature(
+-                d._load_lora_specs(state.pipe)
++                d._default_lora_specs(state.pipe)
+             ):
+                 loaded = load_identity(state.repo_id, state.base_repo, state.family.name)
+                 raise DiffusionModelReplacedError(loaded, loaded)
+@@ -1595,12 +1596,13 @@ class _MergedLoraRig:
+         )
+ 
+     def default(self, prompt):
+-        """What the routes send for a request that names no LoRA: the loaded set, pinned."""
++        """A request for the set in the model now, pinned to the load."""
+         from core.inference import diffusion as d
+         from core.inference.diffusion_families import load_lora_signature
+ 
+         held = load_lora_signature(d._load_lora_specs(self.state.pipe))
+-        return dict(prompt = prompt, loras = list(held), expected_load_loras = held)
++        pin = load_lora_signature(d._default_lora_specs(self.state.pipe))
++        return dict(prompt = prompt, loras = list(held), expected_load_loras = pin)
+ 
+     def beside_a_slow_render(self, **kw):
+         """The card that renders ``kw`` while the first card is busy."""
+diff --git a/studio/backend/tests/test_diffusion_lora_of_one_request.py b/studio/backend/tests/test_diffusion_lora_of_one_request.py
+new file mode 100644
+index 00000000000..5612a6fb834
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_lora_of_one_request.py
+@@ -0,0 +1,203 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A LoRA that one request puts in place of the load's is not what the next request without ``loras`` gets."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++np = pytest.importorskip("numpy")
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_account_inference_isolation import ALICE, OWNER, client_for  # noqa: E402
++from test_diffusion_gguf_int8_real_load import DIM, _transformer, _write_base  # noqa: E402
++from test_diffusion_routes import client  # noqa: E402,F401
++from test_openai_images_generations_route import _make_client  # noqa: E402
++
++import core.inference.diffusion as d  # noqa: E402
++import core.inference.image_gallery as gallery  # noqa: E402
++import core.inference.prequant_legacy_int8 as i8  # noqa: E402
++from core.inference import diffusion_lora as dl  # noqa: E402
++from core.inference import diffusion_lora_files as lf  # noqa: E402
++from core.inference.diffusion_convrot import quantize_convrot_int8_weight  # noqa: E402
++from core.inference.diffusion_torchao_patches import (  # noqa: E402
++    install_peft_torchao_dispatch_guard,
++)
++
++LAYERS = [f"layers.0.attention.to_{x}" for x in "qkv"]
++ONE, TWO = [("one", 1.0)], [("two", 1.0)]
++
++
++@pytest.fixture
++def engine(tmp_path, monkeypatch):
++    """A tiny Z-Image from the real loader, its attention then INT8 with the LoRA "one" beside it."""
++    from safetensors.torch import save_file
++
++    install_peft_torchao_dispatch_guard()
++    base, model = tmp_path / "base", _transformer()
++    _write_base(base, model)
++    model.save_pretrained(str(base / "transformer"))
++    for seed, name in enumerate(("one", "two")):
++        g = torch.Generator().manual_seed(seed)
++        save_file(
++            {
++                f"transformer.{layer}.lora_{ab}.weight": torch.randn(
++                    *((4, DIM) if ab == "A" else (DIM, 4)), generator = g
++                )
++                * 0.2
++                for layer in LAYERS
++                for ab in "AB"
++            },
++            str(tmp_path / f"{name}.safetensors"),
++        )
++    monkeypatch.setattr(
++        dl,
++        "resolve_specs",
++        lambda specs, **_: [
++            dl.ResolvedLora(i, i, str(tmp_path / f"{i}.safetensors"), "safetensors", w)
++            for i, w in specs
++        ],
++    )
++    backend = d.DiffusionBackend()
++    backend.load_pipeline(str(base), family_override = "z-image", transformer_quant = "off")
++    state = backend._state
++    pipe = state.pipe
++    for layer in LAYERS:
++        m = pipe.transformer.get_submodule(layer)
++        codes, scale = quantize_convrot_int8_weight(m.weight.detach().float(), 16)
++        weight = i8._to_int8_tensor(codes, scale, m.weight.dtype, i8._int8_tensor_api())
++        m.weight = torch.nn.Parameter(weight, requires_grad = False)
++    baked = d.DiffusionBackend._resolve_lora_set(ONE, family = "z-image", hf_token = None)
++    lf.load_adapter(pipe, baked[0][1], baked[0][0], "z-image")
++    lf.set_adapter_weights(pipe, [baked[0][0]], [1.0])
++    pipe._unsloth_loras, pipe._unsloth_loras_baked = baked, True
++    d._record_baked_lora_specs(pipe, ONE)
++    d._record_load_lora_specs(pipe, ONE)
++    assert d._pin_baked_lora_scales(pipe, "cpu") == len(LAYERS)
++    object.__setattr__(state, "transformer_quant", "int8")
++    monkeypatch.setattr(d, "get_diffusion_backend", lambda: backend)
++    return backend
++
++
++def _draw(backend, loras, **kw):
++    size = dict(width = 256, height = 256, steps = 2, seed = 0)
++    return np.asarray(backend.generate(prompt = "a cat", loras = loras, **size, **kw)["images"][0])
++
++
++def _used(engine):
++    return d._active_lora_pairs(engine._state.pipe)
++
++
++BODY = {"prompt": "a cat", "seed": 0, "steps": 2}
++
++
++def test_a_page_request_without_loras_keeps_the_loads(client, engine):  # noqa: F811
++    size = {"width": 256, "height": 256}
++
++    def page(**body):
++        r = client.post("/api/inference/images/generate", json = {**BODY, **size, **body})
++        assert r.status_code == 200, r.text
++        return _used(engine), r.json()["images"][0]["loras"]
++
++    assert page() == (ONE, ["one:1"])
++    # a strength for one picture never moved the default; another LoRA must not either
++    assert page(loras = [{"id": "one", "weight": 0.5}]) == ([("one", 0.5)], ["one:0.5"])
++    assert page() == (ONE, ["one:1"])
++    assert page(loras = [{"id": "two", "weight": 1.0}]) == (TWO, ["two:1"])
++    assert page() == (ONE, ["one:1"])
++
++
++def test_an_api_request_without_loras_keeps_the_loads(engine, monkeypatch):
++    api, store, save = _make_client(engine)
++    monkeypatch.setattr(gallery, "save", save)
++    monkeypatch.setattr(gallery, "image_b64", lambda i: "QUJD" if i in store else None)
++
++    def ask(**body):
++        body = {**BODY, "size": "256x256", "response_format": "b64_json", **body}
++        r = api.post("/v1/images/generations", json = body)
++        assert r.status_code == 200, r.text
++        return _used(engine)
++
++    assert ask(loras = [{"id": "two", "weight": 1.0}]) == TWO
++    assert ask() == ONE
++    assert ask(loras = []) == []
++    assert ask() == ONE
++
++
++def test_the_picture_is_the_one_from_before_and_a_waiting_request_is_not_refused(engine):
++    from core.inference.diffusion_families import load_lora_signature
++
++    first = _draw(engine, ONE)
++    pin = load_lora_signature(engine.status()["load_lora_specs"])
++    other = _draw(engine, TWO)
++    assert not np.array_equal(first, other)
++    status = engine.status()
++    assert status["load_lora_specs"] == [{"id": "one", "weight": 1.0}]
++    # the page asks the baked set which LoRA is in the model now
++    assert status["baked_lora_specs"] == [{"id": "two", "weight": 1.0}]
++    assert np.array_equal(_draw(engine, ONE, expected_load_loras = pin), first)
++
++
++def test_the_loads_lora_switched_off_or_out_of_the_model_is_still_the_default(engine):
++    load = [{"id": "one", "weight": 1.0}]
++    for change in ([], [("one", 0.0)], TWO, [("two", 0.3)], []):
++        _draw(engine, change)
++        assert engine.status()["load_lora_specs"] == load
++    assert _used(engine) == []
++    _draw(engine, ONE)
++    assert _used(engine) == ONE
++
++
++def test_the_chat_can_name_the_loads_lora_and_the_one_in_its_place(engine, monkeypatch):
++    from core.inference import generate_image_tool as tool
++
++    monkeypatch.setattr(dl, "list_loras", lambda **_: [])
++    assert [o.id for o in tool.chat_loras(engine.status())] == ["one"]
++    _draw(engine, TWO)
++    assert [o.id for o in tool.chat_loras(engine.status())] == ["one", "two"]
++
++
++def test_another_account_never_gets_the_lora_it_may_not_use(engine, monkeypatch):
++    """The owner's private "two" goes in for one picture; Alice may use the model and "one" only."""
++    from fastapi import HTTPException
++    from hub.services.models import account_access
++
++    def allowed(reference, *_a, **_k):
++        if "two" in Path(str(reference)).name:
++            raise HTTPException(status_code = 404, detail = "Model not found")
++
++    monkeypatch.setattr(dl, "list_loras", lambda **_: [])
++    monkeypatch.setattr(account_access, "require_model_access", allowed)
++    monkeypatch.setattr(account_access, "resident_shared_with", lambda *_a: True)
++    monkeypatch.setattr(gallery, "save", _make_client(engine)[2])
++    monkeypatch.setattr(gallery, "image_b64", lambda i: "QUJD")
++    page = "/api/inference/images/generate"
++    size = {"width": 256, "height": 256}
++    two = {"loras": [{"id": "two", "weight": 1.0}]}
++
++    def owner_draws_with_two():
++        with client_for(OWNER) as c:
++            r = c.post(page, json = {**BODY, **size, **two})
++        assert r.status_code == 200 and _used(engine) == TWO, r.text
++
++    owner_draws_with_two()
++    with client_for(ALICE) as c:
++        offers = c.get("/api/inference/images/loaded-loras").json()["loras"]
++        assert [o["id"] for o in offers] == ["one"]
++        for path, body in (
++            (page, size),
++            (
++                "/api/inference/images/generations",
++                {"size": "256x256", "response_format": "b64_json"},
++            ),
++        ):
++            owner_draws_with_two()
++            assert c.post(path, json = {**BODY, **body, **two}).status_code == 404
++            assert _used(engine) == TWO  # refused before anything changed
++            r = c.post(path, json = {**BODY, **body})
++            assert r.status_code == 200, r.text
++            assert _used(engine) == ONE
+diff --git a/studio/backend/tests/test_diffusion_lora_slot.py b/studio/backend/tests/test_diffusion_lora_slot.py
+index c7852d7d3a4..908cbd07064 100644
+--- a/studio/backend/tests/test_diffusion_lora_slot.py
++++ b/studio/backend/tests/test_diffusion_lora_slot.py
+@@ -43,6 +43,7 @@ FILES = {
+     "high": (LAYERS, 5, ()),
+     "wide": ([*LAYERS, SINGLE + "attn.to_v"], 4, ()),
+     "text": (LAYERS, 4, ("text_encoder.text_model.encoder.layers.0.self_attn.q_proj",)),
++    "mini": (LAYERS[1:4], 2, ()),
+ }
+ 
+ 
+@@ -200,6 +201,16 @@ def test_one_of_two_is_traded():
+     assert diff._baked_lora_names(state.pipe) == ["one", "three"]
+ 
+ 
++def test_the_loads_pair_comes_back_after_its_small_one_sat_in_the_large_place():
++    pair = [("one", 1.0), ("small", 0.5)]
++    state = _load(pair)
++    first, where = _picture(state), _where(state)
++    for loras in ([("two", 1.0), ("mini", 1.0)], [("small", 1.0)], pair):
++        _apply(state, loras)
++        assert sorted(diff._active_lora_pairs(state.pipe)) == sorted(loras)
++    assert torch.equal(_picture(state), first) and _where(state) == where
++
++
+ @pytest.mark.parametrize("beside", [[], [("two", 0.5)]])
+ def test_a_smaller_lora_equals_its_file_filled_up_with_zeros(files, monkeypatch, beside):
+     from safetensors.torch import load_file
+diff --git a/studio/frontend/src/features/images/lib/sd-controls.ts b/studio/frontend/src/features/images/lib/sd-controls.ts
+index 909eadec1dc..3053e8429fb 100644
+--- a/studio/frontend/src/features/images/lib/sd-controls.ts
++++ b/studio/frontend/src/features/images/lib/sd-controls.ts
+@@ -116,6 +116,7 @@ type VaryBuild = {
+   attention_backend?: string | null;
+   transformer_cache?: string | null;
+   baked_loras?: string[] | null;
++  lora_slots?: number | null;
+ };
+ const VARY_BUILD_KEYS = [
+   "engine",
+@@ -134,7 +135,10 @@ export function varyBuildMismatch(image: VaryBuild & { schema_version?: number |
+   if (!image.schema_version || !image.engine)
+     return "This image does not record which engine and build made it, so Vary cannot check it matches the current load.";
+   const differs: string[] = VARY_BUILD_KEYS.filter((k) => (image[k] ?? null) !== (loaded[k] ?? null));
+-  if (bakedKey(image) !== bakedKey(loaded)) differs.push("baked_loras");
++  // A load with LoRA slots puts the image's LoRAs back in place of the ones another request left there.
++  const baked = image.baked_loras?.length ?? 0;
++  const returns = baked > 0 && baked <= (loaded.lora_slots ?? 0);
++  if (!returns && bakedKey(image) !== bakedKey(loaded)) differs.push("baked_loras");
+   return differs.length
+     ? `This image came from a different build (${differs.map((k) => k.replace(/_/g, " ")).join(", ")}) than the current load, so the same seed would not give a nearby image. Load that build to vary it.`
+     : null;
+diff --git a/studio/frontend/tests/images-sd-controls.test.ts b/studio/frontend/tests/images-sd-controls.test.ts
+index 0d5756732ff..380dc70f7ea 100644
+--- a/studio/frontend/tests/images-sd-controls.test.ts
++++ b/studio/frontend/tests/images-sd-controls.test.ts
+@@ -347,6 +347,18 @@ test("Vary is disabled with a reason when the load cannot apply the selected rec
+   assert.match(src, /\{varyBlocked \?\? \(/);
+ });
+ 
++test("Vary stays on for an image whose LoRA another request has replaced in the model", async () => {
++  const { varyBuildMismatch } = await import("../src/features/images/lib/sd-controls.ts");
++  const BUILD = { schema_version: 1, engine: "diffusers", model_kind: "gguf", transformer_quant: "int8" };
++  const image = { ...BUILD, baked_loras: ["ink"] };
++  const loaded = { ...BUILD, baked_loras: ["clay"], lora_slots: 1 };
++  assert.equal(varyBuildMismatch(image, loaded), null);
++  assert.match(varyBuildMismatch(image, { ...loaded, lora_slots: 0 }) ?? "", /baked loras/);
++  assert.match(varyBuildMismatch({ ...image, baked_loras: ["ink", "mist"] }, loaded) ?? "", /baked loras/);
++  assert.match(varyBuildMismatch({ ...image, baked_loras: [] }, loaded) ?? "", /baked loras/);
++  assert.match(varyBuildMismatch(image, { ...loaded, transformer_quant: "fp8" }) ?? "", /transformer quant/);
++});
++
+ test("Vary is disabled unless the selected image came off the exact loaded build", async () => {
+   const { varyBlockedReason } = await import("../src/features/images/lib/sd-controls.ts");
+   const loaded = {
