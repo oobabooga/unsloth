@@ -1,0 +1,227 @@
+diff --git a/tests/test_gguf_dequant_fast_launch.py b/tests/test_gguf_dequant_fast_launch.py
+index 61cc137e7..e99681132 100644
+--- a/tests/test_gguf_dequant_fast_launch.py
++++ b/tests/test_gguf_dequant_fast_launch.py
+@@ -1,6 +1,10 @@
+ # SPDX-License-Identifier: AGPL-3.0-or-later
+ # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+ 
++import os
++import subprocess
++import sys
++
+ import pytest
+ import torch
+ 
+@@ -38,7 +42,7 @@ def test_decode_launch_route(monkeypatch, fast):
+         kernel, grid, rt, constexprs, device, outs = args
+         assert rt[0] is packed and rt[1] is out and outs == (out,)
+         assert kwargs == dict(num_warps = 4, enable_fp_fusion = False)
+-        assert list(constexprs) == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]
++        assert list(constexprs) == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT", "PAIR_Q4_K"]
+ 
+ 
+ def test_constexprs_follow_the_runtime_arguments():
+@@ -46,4 +50,91 @@ def test_constexprs_follow_the_runtime_arguments():
+     import inspect
+     kernel = ops._tk.dequantize_kernel
+     names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)
+-    assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]
++    assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT", "PAIR_Q4_K"]
++
++
++def _card(monkeypatch, arch, name):
++    monkeypatch.setattr(ops, "_DENSE_Q4_K", True)
++    monkeypatch.setattr(ops, "_DENSE_Q4_K_CARDS", {})
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: arch)
++    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device = None: name)
++
++
++@pytest.mark.parametrize("enabled", [False, True])
++@pytest.mark.parametrize("fmt,dtype", [(T.Q4_K, torch.float16), (T.Q4_K, torch.bfloat16), (T.Q4_K, torch.float32), (T.Q5_K, torch.float16)])
++def test_dense_q4_k_pairs(monkeypatch, enabled, fmt, dtype):
++    calls = _capture(monkeypatch, True)
++    _card(monkeypatch, (8, 6), "NVIDIA GeForce RTX 3090")
++    monkeypatch.setattr(ops, "_DENSE_Q4_K", enabled)
++    monkeypatch.setattr(ops, "_cuda_table", lambda index: None)
++    for large, shape in enumerate(((2**17 - 1, 256), (2**17, 256))):
++        calls.clear()
++        packed = torch.zeros(ggml_packed_bytes(fmt, shape), dtype = torch.uint8)
++        ops._dequant_triton(packed, int(fmt), shape, dtype)
++        ops._dequant_traced(packed, int(fmt), shape, dtype)
++        expected = bool(large) and enabled and fmt == T.Q4_K and dtype != torch.float32
++        assert calls[0][1][3]["PAIR_Q4_K"] == calls[1][2]["PAIR_Q4_K"] == expected
++
++
++@pytest.mark.parametrize("arch,name,taken", [
++    ((7, 5), "Tesla T4", True),
++    ((8, 6), "NVIDIA GeForce RTX 3090", True),
++    ((8, 9), "NVIDIA GeForce RTX 4060 Ti", True),
++    ((12, 0), "NVIDIA GeForce RTX 5060 Ti", True),
++    ((12, 0), "NVIDIA RTX PRO 6000 Blackwell Server Edition", False),
++    ((8, 0), "NVIDIA A100-SXM4-40GB", False),
++    ((9, 0), "NVIDIA H100 80GB HBM3", False),
++    ((10, 0), "NVIDIA B200", False),
++])
++def test_only_timed_cards_take_the_new_branch(monkeypatch, arch, name, taken):
++    _card(monkeypatch, arch, name)
++    assert ops._dense_q4_k(T.Q4_K, torch.float16, 2**25, 0) is taken
++
++
++def test_every_layer_of_a_chain_takes_the_new_branch(monkeypatch):
++    calls = _capture(monkeypatch, True)
++    _card(monkeypatch, (12, 0), "NVIDIA GeForce RTX 5060 Ti")
++    monkeypatch.setattr(ops, "_triton_ok", lambda t: True)
++    monkeypatch.setattr(ops, "_fused_ok", lambda x, ggml_type: False)
++    x = y = torch.zeros(2, 256, dtype = torch.float16, requires_grad = True)
++    for shape in ((2**17, 256), (256, 2**17)) * 2:
++        y = ops.gguf_linear(y, torch.zeros(ggml_packed_bytes(T.Q4_K, shape), dtype = torch.uint8), T.Q4_K, shape)
++    y.sum().backward()
++    assert x.grad is not None
++    assert [(kind, args[3]["PAIR_Q4_K"]) for kind, args, _ in calls] == [("fast", True)] * 8
++
++
++def test_both_branches_write_the_same_bits(tmp_path):
++    pytest.importorskip("triton", minversion = "3.8")
++    script = tmp_path / "bits.py"
++    script.write_text(_BITS)
++    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
++    done = subprocess.run([sys.executable, str(script)], env = env, capture_output = True, text = True, timeout = 300)
++    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
++
++
++_BITS = """
++import contextlib
++import torch
++from unsloth_zoo.gguf_kernels import GGMLType as T, dequantize_reference, ops
++from unsloth_zoo.gguf_kernels.testing import random_packed
++
++torch.cuda.device = lambda *a: contextlib.nullcontext()
++torch.cuda.get_device_capability = lambda *a: (8, 6)
++ops._GGUF_FAST_LAUNCH = False
++kernel, taken = ops._tk.dequantize_kernel, []
++
++class Record:
++    def __getitem__(self, grid):
++        return lambda *a, **k: (taken.append(k["PAIR_Q4_K"]), kernel[grid](*a, **k))
++
++ops._tk.dequantize_kernel = Record()
++for rows in (1, 15, 16, 17, 33):
++    for K in (256, 1280):
++        packed = random_packed(T.Q4_K, rows + 3, K, seed = rows)[3:]
++        want = dequantize_reference(packed, T.Q4_K, (rows, K), torch.float16)
++        for ops._DENSE_Q4_K_MIN in (rows * K + 1, rows * K):
++            got = ops._dequant_triton(packed, int(T.Q4_K), (rows, K), torch.float16)
++            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (rows, K, taken[-1])
++assert taken == [False, True] * 10, taken
++"""
+diff --git a/tests/test_gguf_kernels_launch_contract.py b/tests/test_gguf_kernels_launch_contract.py
+index b8f503900..95e5ba0e4 100644
+--- a/tests/test_gguf_kernels_launch_contract.py
++++ b/tests/test_gguf_kernels_launch_contract.py
+@@ -195,6 +195,7 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
+ def test_only_a_bias_per_column_or_per_value_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
+     import contextlib
+ 
++    torch.manual_seed(0)
+     packed, shape = _weight()
+     x = torch.randn(5, 256, dtype = torch.float16)
+     bias = torch.randn(bias_shape, dtype = torch.float32)
+diff --git a/unsloth_zoo/gguf_kernels/ops.py b/unsloth_zoo/gguf_kernels/ops.py
+index ad8bb2b8b..0f99b21e8 100644
+--- a/unsloth_zoo/gguf_kernels/ops.py
++++ b/unsloth_zoo/gguf_kernels/ops.py
+@@ -232,6 +232,28 @@ def _warn_fallback(what, err):
+         warnings.warn(f"Unsloth: GGUF Triton {what} failed ({type(err).__name__}: {err}); using the torch path.")
+ 
+ 
++# Timed on T4, RTX 3090, 4060 Ti and 5060 Ti only; smaller weights got slower on the 4060 Ti.
++_DENSE_Q4_K_MIN = 2**25
++_DENSE_Q4_K_ARCHS = frozenset(((7, 5), (8, 6), (8, 9), (12, 0)))
++_DENSE_Q4_K_CARDS = {}
++
++
++@torch.compiler.assume_constant_result
++def _dense_q4_k_card(index):
++    ok = _DENSE_Q4_K_CARDS.get(index)
++    if ok is None:
++        arch = tuple(torch.cuda.get_device_capability(index))
++        ok = arch in _DENSE_Q4_K_ARCHS and (arch != (12, 0) or "GeForce" in torch.cuda.get_device_name(index))
++        _DENSE_Q4_K_CARDS[index] = ok
++    return ok
++
++
++def _dense_q4_k(ggml_type, dtype, values, index):
++    if not _DENSE_Q4_K or ggml_type != T.Q4_K or dtype not in (torch.float16, torch.bfloat16) or values < _DENSE_Q4_K_MIN:
++        return False
++    return _dense_q4_k_card(index)
++
++
+ def _dequant_triton(packed, ggml_type, shape, dtype):
+     qk, bs = GGML_BLOCK[ggml_type]
+     K = shape[-1]
+@@ -245,7 +267,8 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
+     BLOCK_R = 16
+     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
+     args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
+-    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True)
++    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
++                      PAIR_Q4_K = _dense_q4_k(ggml_type, out.dtype, rows * K, packed.device.index or 0))
+     if _GGUF_FAST_LAUNCH:
+         # Skips JITFunction's per-call binding.
+         index = packed.device.index if packed.device.index is not None else torch.cuda.current_device()
+@@ -345,7 +368,7 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
+     _tk.dequantize_kernel[grid](
+         packed, out, _cuda_table(packed.device.index or 0), rows, K, row_bytes,
+         TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
+-        num_warps = 4, enable_fp_fusion = False,
++        PAIR_Q4_K = _dense_q4_k(ggml_type, dtype, rows * K, packed.device.index or 0), num_warps = 4, enable_fp_fusion = False,
+     )
+     return out
+ 
+@@ -630,6 +653,7 @@ def _env_triton_38(name):
+         return False
+ 
+ 
++_DENSE_Q4_K = _env_triton_38("UNSLOTH_GGUF_TRITON")
+ _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
+ _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+ _ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
+diff --git a/unsloth_zoo/gguf_kernels/triton_kernels.py b/unsloth_zoo/gguf_kernels/triton_kernels.py
+index 15cadc03b..d00f7f08d 100644
+--- a/unsloth_zoo/gguf_kernels/triton_kernels.py
++++ b/unsloth_zoo/gguf_kernels/triton_kernels.py
+@@ -560,7 +560,33 @@ def dequantize_kernel(
+     BLOCK_R: tl.constexpr,  # packed rows per program
+     NB: tl.constexpr,  # ggml blocks per tile along the value axis
+     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
++    PAIR_Q4_K: tl.constexpr = False,  # decode both nibbles of each Q4_K byte
+ ):
++    if PAIR_Q4_K and TYPE == _Q4_K:
++        # Consecutive 144-byte blocks. Each half has two groups of 32 bytes, low nibbles before high.
++        pid = tl.program_id(1).to(tl.int64) * tl.num_programs(0) + tl.program_id(0)
++        block = pid * BLOCK_R + tl.arange(0, BLOCK_R)
++        m = (block < tl.cast(ROWS, tl.int64) * (K // QK))[:, None, None]
++        lane = tl.arange(0, 32)[None, None, :]
++        group = tl.arange(0, 2)[None, :, None]
++        b = P + block[:, None, None] * BS
++        d = _f16(b, m)
++        dm = _f16(b + 2, m)
++        q0 = _u8(b + 16 + group * 32 + lane, m)
++        q1 = _u8(b + 80 + group * 32 + lane, m)
++        out = OUT + block[:, None, None] * QK + group * 64 + lane
++        for j in tl.static_range(2):
++            s = 2 * group + j
++            a = _u8(b + 4 + s, m)
++            mm = _u8(b + 8 + s, m)
++            md = _u8(b + 12 + s, m)
++            sc = (md & 15) | ((a >> 2) & 48)
++            mn = (md >> 4) | ((mm >> 2) & 48)
++            y0 = (d * (a & 63)) * ((q0 >> (4 * j)) & 15) - dm * (mm & 63)
++            y1 = (d * sc) * ((q1 >> (4 * j)) & 15) - dm * mn
++            tl.store(out + j * 32, y0.to(OUT.dtype.element_ty), mask = m)
++            tl.store(out + 128 + j * 32, y1.to(OUT.dtype.element_ty), mask = m)
++        return
+     rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+     blk0 = tl.program_id(1) * NB
+     nblk = K // QK
