@@ -1,0 +1,432 @@
+diff --git a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+index e070826923a..620f0b82510 100644
+--- a/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/core/inference/diffusion_rocm_triton_conv3d.py
+@@ -220,6 +220,40 @@ def _free_bytes(torch: Any, device: Any) -> int:
+     return int(free), int(total)
+ 
+ 
++def _windows_apu_free_bytes(
++    torch: Any,
++    device: Any,
++    free: int,
++    total: int,
++    *,
++    in_process: bool = True,
++) -> int:
++    """Shared-memory AMD GPUs on Windows may read 0 free with GBs left (#25405)."""
++    try:
++        from utils.hardware import rocm_windows_apu_free_bytes
++
++        dev = torch.device("cuda", device) if isinstance(device, int) else device
++        counted = rocm_windows_apu_free_bytes(dev)
++        if counted is None:
++            return free
++        from .diffusion_memory import user_budget_reserve_bytes
++
++        room = int(counted) - int(user_budget_reserve_bytes(dev, total))
++        if in_process:
++            read = getattr(torch.cuda, "get_per_process_memory_fraction", None)
++            if callable(read):
++                index = _index(torch, dev)
++                fraction = float(read(index))
++                if 0.0 <= fraction < 1.0:
++                    room = min(
++                        room,
++                        max(0, int(fraction * total) - int(torch.cuda.memory_reserved(index))),
++                    )
++    except Exception:  # noqa: BLE001 - the driver's figure stands
++        return free
++    return room if room > free else free
++
++
+ def _hip_oom(exc: BaseException) -> bool:
+     """Transient HIP allocation refusal: no verdict, the shape stays retryable."""
+     if not isinstance(exc, RuntimeError):
+@@ -385,7 +419,10 @@ def _attempt(
+         return None, "fallback_shape", route
+     if extra >= MEM_CHECK_MIN_BYTES:
+         free, total = _free_bytes(torch, input.device)
+-        if extra + max(MEM_MARGIN_BYTES, int(total * MEM_MARGIN_FRACTION)) > free:
++        need = extra + max(MEM_MARGIN_BYTES, int(total * MEM_MARGIN_FRACTION))
++        if free < need:
++            free = _windows_apu_free_bytes(torch, input.device, free, total)
++        if free < need:
+             return None, "fallback_memory", route
+     if gated and not _variant_ready(mod, input, weight, bias, key, logger):
+         return None, "fallback_cold", route
+@@ -965,7 +1002,9 @@ def _kick(logger: Any = None) -> bool:
+             if _PB.get("held") or _PB.get("live") or not _PENDING:
+                 return False
+             device = next(iter(_PENDING.values()))["device"]
+-            free, _total = torch.cuda.mem_get_info(device)
++            free, total = _free_bytes(torch, device)
++            if free < PREBUILD_MIN_FREE:
++                free = _windows_apu_free_bytes(torch, device, free, total, in_process = False)
+             if free < PREBUILD_MIN_FREE:
+                 return False  # stays pending: the next cold call re-arms
+             batch = {k: s for k, s in _PENDING.items() if s["device"] == device}
+diff --git a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+index 534ad118082..183e58cfbd8 100644
+--- a/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
++++ b/studio/backend/tests/test_diffusion_rocm_triton_conv3d.py
+@@ -1628,3 +1628,346 @@ def test_a_legacy_manifest_drops_hip_refusal_verdicts_once(cold):
+         "good|sc": True,
+     }
+     assert data["refused"] == {"fault": fault} and data["keys"] == ["ok"]
++
++
++_WIN_MIB = 1 << 20
++_WIN_LUID = 0x15369
++_WIN_TOTAL = 78631 * _WIN_MIB
++_WIN_USED = 50810 * _WIN_MIB
++
++
++class _WinApuPdh:
++    def __init__(self, dedicated: int, shared: int) -> None:
++        self.values: dict = {"Dedicated Usage": dedicated, "Shared Usage": shared}
++        self.paths: list = []
++
++    def PdhOpenQueryW(self, _source, _user, ref) -> int:
++        ref._obj.value = 1
++        return 0
++
++    def PdhAddEnglishCounterW(self, _query, path, _user, ref) -> int:
++        self.paths.append(path)
++        ref._obj.value = len(self.paths)
++        return 0
++
++    def PdhCollectQueryData(self, _query) -> int:
++        return 0
++
++    def PdhCloseQuery(self, _query) -> int:
++        return 0
++
++    def samples(self, _pdh, counter) -> list:
++        value = self.values[self.paths[counter.value - 1].rsplit("\\", 1)[1]]
++        return [] if value is None else [("luid_0x00000000_0x00015369_phys_0", float(value))]
++
++
++@pytest.fixture
++def win_apu(cold, monkeypatch):
++    import core.inference.diffusion_memory as dm
++    from utils import host_memory
++    from utils.hardware import hardware as hw
++
++    box = types.SimpleNamespace(
++        pdh = _WinApuPdh(500 * _WIN_MIB, _WIN_USED - 500 * _WIN_MIB),
++        driver_free = 0,
++        ram_mib = 47496,
++        commit_mib = 58251,
++        reserve_bytes = 0,
++        fraction = 1.0,
++        reserved_bytes = 0,
++        kernels = cold,
++    )
++    monkeypatch.setattr(hw.platform, "system", lambda: "Windows")
++    monkeypatch.setattr(hw, "IS_ROCM", True)
++    monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda props: True)
++    monkeypatch.setattr(
++        hw, "_rocm_windows_hip_adapter_ids", lambda ordinals, names: [(_WIN_LUID, 1)]
++    )
++    monkeypatch.setattr(hw, "_rocm_windows_pdh", lambda: box.pdh)
++    monkeypatch.setattr(
++        hw, "_rocm_windows_pdh_samples", lambda pdh, counter: box.pdh.samples(pdh, counter)
++    )
++    monkeypatch.setattr(host_memory, "system_available_mib", lambda: box.ram_mib)
++    monkeypatch.setattr(host_memory, "windows_commit_mib", lambda: (box.commit_mib, 148631))
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: (box.driver_free, _WIN_TOTAL))
++    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *_a, **_k: True)
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a: box.reserved_bytes)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_per_process_memory_fraction",
++        lambda *_a: box.fraction,
++        raising = False,
++    )
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda *_a, **_k: types.SimpleNamespace(
++            name = "Radeon 8060S",
++            gcnArchName = "gfx1151:xnack-",
++            total_memory = _WIN_TOTAL,
++            integrated = True,
++        ),
++    )
++    monkeypatch.setattr(dm, "user_budget_reserve_bytes", lambda device, total: box.reserve_bytes)
++    return box
++
++
++def test_windows_shared_apu_video_backend_prebuilds_and_routes_when_hip_reads_zero_free(
++    win_apu, monkeypatch, tmp_path
++):
++    """Through VideoBackend.load_pipeline + generate, Windows gfx1151 counter room unblocks prebuild and Winograd."""
++    import core.inference.diffusion_memory as dm
++    import core.inference.diffusion_sdpa_pin as sdpa_pin
++    import core.inference.video as V
++    from core.inference import video_vae_untiled as U
++    from core.inference.diffusion_device import DiffusionDeviceTarget
++
++    _real_gen = torch.Generator
++    monkeypatch.setattr(torch, "Generator", lambda device = "cpu": _real_gen("cpu"))
++    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda *_a, **_k: None)
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_NO_MIRROR", "1")
++    monkeypatch.setenv(U.PLAN_STORE_ENV, str(tmp_path / "plans.json"))
++    monkeypatch.setattr(U, "_decode_device", lambda vae, z: torch.device("cuda", 0))
++    monkeypatch.setattr(R, "_child_device", lambda _t, _i: torch.device("cpu"))
++    monkeypatch.setattr(sdpa_pin, "install", lambda: None)
++    monkeypatch.setattr(V, "clear_gpu_cache", lambda: None)
++    monkeypatch.setattr(
++        V.VideoBackend, "_encode_mp4", staticmethod(lambda frames, fps, audio, pipe: b"MP4")
++    )
++
++    target = DiffusionDeviceTarget(
++        device = "cuda",
++        dtype = torch.bfloat16,
++        backend = "rocm",
++        vendor = "amd",
++        ordinal = 0,
++        supports_model_cpu_offload = False,
++        supports_default_torch_compile = False,
++        supports_pinned_transfer = False,
++    )
++    monkeypatch.setattr(V, "resolve_diffusion_device_target", lambda **_k: target)
++    roomy = dm.DeviceMemory("rocm", "cuda", "unified_memory", 76_000, 78_631)
++    monkeypatch.setattr(V, "snapshot_device_memory", lambda *_a, **_k: roomy)
++    monkeypatch.setattr(V, "settled_snapshot_device_memory", lambda *_a, **_k: roomy)
++    monkeypatch.setattr(dm, "snapshot_device_memory", lambda *_a, **_k: roomy)
++    monkeypatch.setattr(dm, "settled_snapshot_device_memory", lambda *_a, **_k: roomy)
++    monkeypatch.setattr(V, "apply_memory_plan", lambda pipe, plan, **_k: ("none", True))
++
++    # Latent passed to vae.decode fits untiled in 12 GiB; the decoder conv runs a >64 MiB activation.
++    z_latent = _x((1, 48, 3, 22, 40))
++    z_in = _x((1, 64, 4, 288, 304))
++
++    class AutoencoderKLWan(torch.nn.Module):
++        def __init__(self) -> None:
++            super().__init__()
++            self.use_tiling = True
++            self.encoder = torch.nn.Conv3d(1, 1, 1).requires_grad_(False)
++            self.decoder = torch.nn.Conv3d(
++                64, 64, 3, padding = (0, 1, 1), dtype = torch.bfloat16
++            ).requires_grad_(False)
++            self.tiling_seen: list = []
++
++        @property
++        def dtype(self):
++            return next(self.parameters()).dtype
++
++        def enable_tiling(self) -> None:
++            self.use_tiling = True
++
++        def decode(
++            self,
++            z,
++            return_dict = False,
++        ):
++            self.tiling_seen.append(self.use_tiling)
++            out = self.decoder(z_in.to(z.dtype))
++            return types.SimpleNamespace(sample = out) if return_dict else (out,)
++
++    class _WanDiT:
++        def set_attention_backend(self, *_a, **_k) -> None:
++            pass
++
++        def cache_context(self, *_a, **_k):
++            return _null_ctx()
++
++    class _WanPipe:
++        def __init__(self) -> None:
++            self.vae = AutoencoderKLWan()
++            self.transformer = _WanDiT()
++            self.components = {"transformer": self.transformer, "vae": self.vae}
++            self.decoded = None
++
++        def to(self, *_a, **_k):
++            return self
++
++        def enable_vae_tiling(self) -> None:
++            self.vae.enable_tiling()
++
++        def __call__(
++            self,
++            *,
++            prompt = None,
++            negative_prompt = None,
++            num_inference_steps = None,
++            guidance_scale = None,
++            width = None,
++            height = None,
++            num_frames = None,
++            generator = None,
++            callback_on_step_end = None,
++            **kwargs,
++        ):
++            if callback_on_step_end is not None:
++                for step in range(int(num_inference_steps or 1)):
++                    callback_on_step_end(self, step, 0, {})
++            with torch.no_grad():
++                self.decoded = self.vae.decode(z_latent, return_dict = False)[0]
++            frames = [[object() for _ in range(int(num_frames or 1))]]
++            return types.SimpleNamespace(frames = frames, audio = None)
++
++    import contextlib as _cl
++
++    _null_ctx = _cl.nullcontext
++    fake_diffusers = types.ModuleType("diffusers")
++    fake_diffusers.WanPipeline = types.SimpleNamespace(from_pretrained = lambda *_a, **_k: _WanPipe())
++    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
++
++    backend = V.VideoBackend()
++    try:
++        status = backend.load_pipeline(
++            "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
++            model_kind = "pipeline",
++            transformer_quant = "none",
++            text_encoder_quant = "none",
++        )
++        assert status["loaded"] is True
++        # Load-time prebuild must kick despite HIP reporting 0 free on Windows shared memory.
++        assert len(win_apu.kernels.kicks) == 1
++        R._prebuild_child(win_apu.kernels.kicks[-1])
++        R._child_exit(0)
++        win_apu.kernels.calls = 0
++        R.reset_counts()
++
++        pipe = backend._state.pipe
++        with torch.no_grad():
++            ref = F.conv3d(z_in, pipe.vae.decoder.weight, pipe.vae.decoder.bias, padding = (0, 1, 1))
++        result = backend.generate(
++            prompt = "a sloth",
++            width = 64,
++            height = 64,
++            num_frames = 5,
++            steps = 1,
++            live_preview = False,
++        )
++        assert result["num_frames"] == 5
++        assert pipe.vae.tiling_seen == [False]
++        assert win_apu.kernels.calls == 1
++        assert R.COUNTS["routed"] == 1 and R.COUNTS["fallback_memory"] == 0
++        assert torch.equal(pipe.decoded, ref.float())
++    finally:
++        R.cancel_pending()
++        backend.unload()
++
++
++def test_windows_shared_apu_warm_manifest_still_routes_when_hip_reads_zero_free(
++    win_apu, monkeypatch
++):
++    """Even with a warm manifest, _attempt must use Windows counter room instead of falling back to MIOpen."""
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    monkeypatch.setattr(R, "_child_device", lambda _t, _i: torch.device("cpu"))
++    vae = torch.nn.Module()
++    vae.conv = torch.nn.Conv3d(64, 64, 3, padding = (0, 1, 1), dtype = torch.bfloat16).requires_grad_(
++        False
++    )
++    assert R.install(vae) == 1
++    win_apu.driver_free = 40_000 * _WIN_MIB
++    assert R.prebuild(vae) > 0 and len(win_apu.kernels.kicks) == 1
++    R._prebuild_child(win_apu.kernels.kicks[-1])
++    R._child_exit(0)
++
++    # Once the full video model fills >50% of the shared pool, HIP 7.14 reads 0 free.
++    win_apu.driver_free = 0
++    win_apu.kernels.calls = 0
++    R.reset_counts()
++    x = _x((1, 64, 4, 288, 304))
++    with torch.no_grad():
++        y = vae.conv(x)
++        ref = F.conv3d(x, vae.conv.weight, vae.conv.bias, padding = (0, 1, 1))
++    assert torch.equal(y, ref)
++    assert win_apu.kernels.calls == 1
++    assert R.COUNTS["routed"] == 1 and R.COUNTS["fallback_memory"] == 0
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        "linux",
++        "discrete",
++        "no_shared",
++        "no_luid",
++        "low_ram",
++        "low_commit",
++        "reserve",
++        "fraction",
++    ],
++)
++def test_windows_shared_apu_conv3d_declines_without_verified_room(win_apu, monkeypatch, case):
++    from utils.hardware import hardware as hw
++
++    if case == "linux":
++        monkeypatch.setattr(hw.platform, "system", lambda: "Linux")
++    elif case == "discrete":
++        monkeypatch.setattr(hw, "_rocm_props_are_positively_unified", lambda props: False)
++    elif case == "no_shared":
++        win_apu.pdh.values["Shared Usage"] = None
++    elif case == "no_luid":
++        monkeypatch.setattr(hw, "_rocm_windows_hip_adapter_ids", lambda ordinals, names: None)
++    elif case == "low_ram":
++        win_apu.ram_mib = 7000
++    elif case == "low_commit":
++        win_apu.commit_mib = 7000
++    elif case == "reserve":
++        win_apu.reserve_bytes = 11_000 * _WIN_MIB
++    elif case == "fraction":
++        win_apu.fraction = 0.25
++        win_apu.reserved_bytes = int(0.25 * _WIN_TOTAL)
++
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    vae = torch.nn.Module()
++    vae.conv = torch.nn.Conv3d(64, 64, 3, padding = (0, 1, 1), dtype = torch.bfloat16).requires_grad_(
++        False
++    )
++    assert R.install(vae) == 1
++    assert R.prebuild(vae) > 0
++    if case == "fraction":
++        assert len(win_apu.kernels.kicks) == 1
++    else:
++        assert win_apu.kernels.kicks == []
++
++    # Even with a warm manifest, _attempt must fall back to MIOpen when counter room is short.
++    monkeypatch.setenv(R.PREBUILD_ENV, "0")
++    win_apu.kernels.calls = 0
++    R.reset_counts()
++    x = _x((1, 64, 4, 288, 304))
++    with torch.no_grad():
++        y = vae.conv(x)
++        ref = F.conv3d(x, vae.conv.weight, vae.conv.bias, padding = (0, 1, 1))
++    assert torch.equal(y, ref)
++    assert win_apu.kernels.calls == 0 and R.COUNTS["fallback_memory"] == 1
++
++
++def test_windows_shared_apu_skips_pdh_when_driver_free_already_suffices(win_apu, monkeypatch):
++    win_apu.driver_free = 40_000 * _WIN_MIB
++    monkeypatch.setattr(R, "DEFAULT_ON_VAES", ("Module",))
++    monkeypatch.setenv(R.PREBUILD_ENV, "0")
++    vae = torch.nn.Module()
++    vae.conv = torch.nn.Conv3d(64, 64, 3, padding = (0, 1, 1), dtype = torch.bfloat16).requires_grad_(
++        False
++    )
++    assert R.install(vae) == 1
++    win_apu.pdh.paths.clear()
++    with torch.no_grad():
++        vae.conv(_x((1, 64, 4, 288, 304)))
++    assert win_apu.kernels.calls == 1 and R.COUNTS["routed"] == 1
++    assert win_apu.pdh.paths == []
+diff --git a/studio/backend/tests/test_shared_memory_page_cache.py b/studio/backend/tests/test_shared_memory_page_cache.py
+index 990c807fe2d..f951a468e09 100644
+--- a/studio/backend/tests/test_shared_memory_page_cache.py
++++ b/studio/backend/tests/test_shared_memory_page_cache.py
+@@ -121,7 +121,7 @@ RAW_READINGS = {
+     "diffusion_memory.py": 2,
+     "diffusion_minimax_h3_image.py": 1,
+     "diffusion_rdna_int8_tile_race.py": 1,
+-    "diffusion_rocm_triton_conv3d.py": 2,
++    "diffusion_rocm_triton_conv3d.py": 1,
+     "diffusion_small_host.py": 1,
+     "diffusion_vae_tiling.py": 1,
+     "rocm_card_room.py": 1,
