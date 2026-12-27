@@ -183,7 +183,7 @@ def ask(cell, R):
 
 def long_prompt(P, i):
     """about 59,000 tokens: the 16K texts of four rounds in an order no other cell of this round starts with, cut so that it fits 65,536 tokens of context"""
-    n = len(P["rounds"]); t = "\n\n".join(P["rounds"][(i + k) % n]["d16k"] for k in (2, 3, 0, 1)); return t[:int(len(t) * 0.92)]
+    n = len(P["rounds"]); t = "\n\n".join(P["rounds"][(i + k) % n]["d16k"] for k in (2, 3, 0, 1)); return "Long reading test, copy number %d of this evening. The stories below are printed four times, one after another.\n\n" % (i + 41) + t[:int(len(t) * 0.92)]   # 12-27 06:20: all rounds hold the SAME 16K text, so without a line of its own at the start half of this prompt came from the cache of the 32K cell
 
 def scenario(port, name, R, extra):
     rows = []
