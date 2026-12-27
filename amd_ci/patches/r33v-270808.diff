@@ -1,0 +1,202 @@
+diff --git a/studio/backend/core/inference/mac_native_route.py b/studio/backend/core/inference/mac_native_route.py
+index 33ca4ad41f7..31ef77602d0 100644
+--- a/studio/backend/core/inference/mac_native_route.py
++++ b/studio/backend/core/inference/mac_native_route.py
+@@ -71,7 +71,7 @@ _LISTED_GGUFS = (
+ )
+ _LISTED_UP_TO_RAM_MIB = 20480
+ 
+-# Cached so the plan and the load of one pick answer alike.
++# Reuse Hub metadata between plan and load while the file is not on disk.
+ _GGUF_BYTES: dict[tuple[str, str], int] = {}
+ 
+ 
+@@ -87,13 +87,17 @@ def _hub_bytes(repo_id: str, name: str, hf_token: Optional[str]) -> int:
+ def _gguf_bytes(repo_id: str, name: str, hf_token: Optional[str], allow_network: bool) -> int:
+     from core.inference.gpu_residency import _cached_pick
+ 
++    # A local file or Hub snapshot can be replaced between loads. Cache only remote lookups.
++    path = _cached_pick(repo_id, name)
++    size = Path(path).stat().st_size if path is not None else 0
++    if size:
++        return int(size)
+     key = (str(repo_id), str(name))
+     if key in _GGUF_BYTES:
+         return _GGUF_BYTES[key]
+-    path = _cached_pick(repo_id, name)
+-    size = Path(path).stat().st_size if path is not None else 0
+-    if not size and allow_network and not Path(repo_id).expanduser().exists():
+-        size = _hub_bytes(repo_id, name, hf_token)
++    if not allow_network or Path(repo_id).expanduser().exists():
++        return 0
++    size = _hub_bytes(repo_id, name, hf_token)
+     if size:
+         _GGUF_BYTES[key] = int(size)
+     return int(size)
+diff --git a/studio/backend/core/inference/media_auto_switch.py b/studio/backend/core/inference/media_auto_switch.py
+index f647dc4ee47..598f7e38954 100644
+--- a/studio/backend/core/inference/media_auto_switch.py
++++ b/studio/backend/core/inference/media_auto_switch.py
+@@ -99,6 +99,25 @@ def _resolve_pick(owner: str, name: str, task: str) -> Optional[MediaModelPick]:
+         # A single file or GGUF there is another build, not the files this name loads.
+         if found is not None and not normalized_pick(found).gguf_filename:
+             return MediaModelPick(base, base, None, "pipeline")
++    return _single_file_row(base) if owner == VIDEO else None
++
++
++def _single_file_row(name: str) -> Optional[MediaModelPick]:
++    """The Video page loads these two by one file, which the maker's repo or its mirror holds."""
++    from core.inference.diffusion_families import mirror_repo
++    from core.inference.gpu_residency import _cached_pick
++    from core.inference.video_ltx2 import LTX23_PREQUANT_BASE, LTX23_PREQUANT_SOURCE_FILES
++    from core.inference.video_ltx25 import LTX25_SINGLE_DIT, LTX25_SINGLE_FILE_REPO
++
++    (ltx23,) = LTX23_PREQUANT_SOURCE_FILES
++    for repo, filename in (
++        (LTX23_PREQUANT_BASE, ltx23),
++        (LTX25_SINGLE_FILE_REPO, LTX25_SINGLE_DIT),
++    ):
++        if same_identity(name, repo) and any(
++            _cached_pick(source, filename) for source in (repo, mirror_repo(repo)) if source
++        ):
++            return MediaModelPick(repo, repo, filename, "single_file")
+     return None
+ 
+ 
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index 1e93665634b..a0c794a4fdc 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -100,6 +100,7 @@ LTX25_TE_HOSTED_BASE = "Lightricks/LTX-2.5-Diffusers"
+ LTX25_LATENT_UPSAMPLER_GB = 1.0
+ 
+ LTX25_SINGLE_FILE_REPO = "Lightricks/LTX-2.5"
++LTX25_SINGLE_DIT = "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors"
+ LTX25_SINGLE_TEXT_ENCODER = "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
+ LTX25_SINGLE_VIDEO_VAE = "vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+ LTX25_SINGLE_AUDIO_VAE = "vae/ltx-2.5-audio-vae-bf16.safetensors"
+diff --git a/studio/backend/tests/test_mac_native_route.py b/studio/backend/tests/test_mac_native_route.py
+index fb3c19f4c1c..72f1d0b926c 100644
+--- a/studio/backend/tests/test_mac_native_route.py
++++ b/studio/backend/tests/test_mac_native_route.py
+@@ -251,6 +251,49 @@ def test_the_plan_and_the_load_take_the_engine_that_fits(
+     assert seen == [engine, engine]
+ 
+ 
++@pytest.mark.parametrize(
++    "sizes, expected",
++    [
++        ((QWEN21_Q3[2], QWEN21[2]), ["diffusers", "sd_cpp"]),
++        ((QWEN21[2], QWEN21_Q3[2]), ["sd_cpp", "diffusers"]),
++    ],
++)
++def test_changed_local_gguf_is_sized_again(
++    real_choice,
++    client,
++    mac,
++    tmp_path,
++    monkeypatch,
++    sizes,
++    expected,  # noqa: F811
++):
++    import struct
++
++    from core.inference import gpu_residency
++    from ._sparse_file import extend_sparse
++
++    cached_pick = gpu_residency._cached_pick
++    seen = []
++    real_choice(seen)
++    mac(24)
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_MLX", raising = False)
++    monkeypatch.setattr(gpu_residency, "_cached_pick", cached_pick)
++    root = tmp_path / "Qwen-Image-2.1-GGUF"
++    root.mkdir()
++    name = "qwen-image-2.1.gguf"
++    body = _body((str(root), name))
++    for size in sizes:
++        replacement = root / "new.gguf"
++        with replacement.open("wb") as handle:
++            handle.write(struct.pack("<4sIQQ", b"GGUF", 3, 0, 0))
++            extend_sparse(handle, size * MIB)
++        replacement.replace(root / name)
++        for endpoint in ("download-plan", "load"):
++            reply = client.post("/api/inference/images/" + endpoint, json = body)
++            assert reply.status_code == 200, reply.text
++    assert seen == [engine for engine in expected for _ in range(2)]
++
++
+ def test_load_anyway_still_takes_pytorch(real_choice, client, mac, monkeypatch):  # noqa: F811
+     seen: list = []
+     real_choice(seen)
+diff --git a/studio/backend/tests/test_media_auto_switch.py b/studio/backend/tests/test_media_auto_switch.py
+index 8c707ecfbf6..a772a3cbe65 100644
+--- a/studio/backend/tests/test_media_auto_switch.py
++++ b/studio/backend/tests/test_media_auto_switch.py
+@@ -2802,6 +2802,53 @@ def test_a_model_downloaded_from_its_mirror_answers_to_the_name_the_page_loads(
+     assert mas._resolve_pick(owner, upstream, task) is None
+ 
+ 
++@pytest.mark.parametrize(
++    ("name", "mirror", "filename"),
++    [
++        ("Lightricks/LTX-2.3", "unsloth/LTX-2.3-FP8", "ltx-2.3-22b-distilled.safetensors"),
++        (
++            "Lightricks/LTX-2.5",
++            "unsloth/LTX-2.5-GGUF",
++            "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
++        ),
++    ],
++)
++@pytest.mark.parametrize("from_mirror", [True, False])
++def test_a_video_model_the_page_loads_as_one_file_answers_to_its_makers_name(
++    catalog, tmp_path, monkeypatch, name, mirror, filename, from_mirror
++):
++    from core.inference import diffusion
++
++    monkeypatch.setattr(diffusion, "hub_cache_dir", lambda: str(tmp_path))
++    source = mirror if from_mirror else name
++    sha = "a" * 40
++    root = tmp_path / f"models--{source.replace('/', '--')}"
++    (root / "refs").mkdir(parents = True)
++    (root / "refs" / "main").write_text(sha)
++    other = root / "snapshots" / sha / "other-file.safetensors"
++    other.parent.mkdir(parents = True)
++    other.write_bytes(b"\0")
++    assert mas._resolve_pick(arb.VIDEO, name, mas.VIDEO_TASK) is None
++    file = root / "snapshots" / sha / filename
++    file.parent.mkdir(parents = True, exist_ok = True)
++    file.write_bytes(b"\0")
++
++    pick = mas._resolve_pick(arb.VIDEO, name.lower(), mas.VIDEO_TASK)
++
++    # What the Video page sends for this row.
++    assert pick == mas.MediaModelPick(name, name, filename, "single_file")
++    assert mas._resolve_pick(arb.DIFFUSION, name, mas.IMAGE_TASK) is None
++    page = {
++        "loaded": True,
++        "repo_id": name,
++        "model_kind": "single_file",
++        "gguf_filename": filename,
++    }
++    assert mas.resident_answers_media_request(page, name, owner = arb.VIDEO)
++    other_file = {**page, "gguf_filename": "other-file.safetensors"}
++    assert not index.resident_is_pick(other_file, name, pick)
++
++
+ def test_scan_folder_retains_the_native_media_alias(tmp_path, monkeypatch):
+     from hub.services.models import local_inventory
+ 
+diff --git a/studio/backend/tests/test_video_cpu_host_ram.py b/studio/backend/tests/test_video_cpu_host_ram.py
+index 2e2f7ae9775..62c21999a23 100644
+--- a/studio/backend/tests/test_video_cpu_host_ram.py
++++ b/studio/backend/tests/test_video_cpu_host_ram.py
+@@ -79,6 +79,8 @@ def _target(
+ 
+ @pytest.fixture
+ def host(monkeypatch):
++    # The simulated free RAM must not borrow clean file pages from the test runner's cgroup.
++    monkeypatch.setattr("utils.host_memory.credited_cgroup_headroom_mib", lambda: None)
+     for name in (
+         "UNSLOTH_DIFFUSION_SMALL_HOST",
+         "UNSLOTH_DIFFUSION_HOST_RAM_CHECK",
