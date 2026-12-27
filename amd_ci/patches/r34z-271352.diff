@@ -1,0 +1,247 @@
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 152aed27b36..4f5b98b1e2e 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -798,7 +798,7 @@ def _with_mapped_weights(sources: list[Any], groups: list[list[Any]]) -> list[An
+     return [t for t in sources if id(t) in wanted]
+ 
+ 
+-def _windows_commit_holds(modules: Sequence[Any]) -> bool:
++def _windows_commit_holds(modules: Sequence[Any], device: Any = None) -> bool:
+     """Past its commit limit Windows grows the page file; 8 GiB must stay spare."""
+     from .windows_free_pages import _RESERVE_MIB, _memory_status_mib
+ 
+@@ -809,7 +809,10 @@ def _windows_commit_holds(modules: Sequence[Any]) -> bool:
+         for t in (*module.parameters(), *module.buffers())
+         if t.device.type == "cpu"
+     }
+-    return _memory_status_mib()[1] - (sum(tensors.values()) >> 20) >= _RESERVE_MIB
++    total = sum(tensors.values())
++    if _memory_status_mib()[1] - (total >> 20) >= _RESERVE_MIB:
++        return True
++    return _own_memory_holds(total, device) is not None
+ 
+ 
+ def mapped_upload(
+@@ -824,7 +827,9 @@ def mapped_upload(
+         wanted = torch.device(device).type == "cuda" and (
+             _mapped_only_ring(device)
+             or (
+-                shared_radeon and _windows_rocm_igpu_ring(device) and _windows_commit_holds(modules)
++                shared_radeon
++                and _windows_rocm_igpu_ring(device)
++                and _windows_commit_holds(modules, device)
+             )
+         )
+     except Exception:  # noqa: BLE001
+@@ -894,18 +899,26 @@ def _commit_room_mib() -> Optional[int]:
+     return commit[0] + (max(0, pagefile.growth_mib) if pagefile is not None else 0)
+ 
+ 
+-def _host_room_for(nbytes: int, device: Any = None) -> tuple[bool, str]:
+-    """Windows counts the ring's device copies on an integrated GPU against RAM plus page file."""
++def _own_memory_holds(nbytes: int, device: Any = None) -> Optional[int]:
++    """Free bytes of the memory that the firmware set aside for the GPU, when nbytes fit there."""
+     from utils.hardware import rocm_windows_apu_own_free_bytes
+ 
+-    from .safetensors_pread import pressure_decision
+     from .windows_free_pages import _RESERVE_MIB
+ 
+     own = rocm_windows_apu_own_free_bytes(device)
+-    if own is not None and nbytes <= own:
+-        commit = _commit_room_mib()
+-        if commit is not None and commit - (nbytes >> 20) >= _RESERVE_MIB:
+-            return True, f"{own / 1024**3:.1f} GiB of the GPU's own memory are free"
++    if own is None or nbytes > own:
++        return None
++    commit = _commit_room_mib()
++    return own if commit is not None and commit - (nbytes >> 20) >= _RESERVE_MIB else None
++
++
++def _host_room_for(nbytes: int, device: Any = None) -> tuple[bool, str]:
++    """Windows counts the ring's device copies on an integrated GPU against RAM plus page file."""
++    from .safetensors_pread import pressure_decision
++
++    own = _own_memory_holds(nbytes, device)
++    if own is not None:
++        return True, f"{own / 1024**3:.1f} GiB of the GPU's own memory are free"
+     pressure, reason = pressure_decision(nbytes)
+     return not pressure, reason
+ 
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index a0c794a4fdc..34bd6e61365 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -2410,6 +2410,9 @@ def start_text_encoder(
+ 
+     # The worker is another process: the plan's commit travels in its config.
+     client.config.update({"revision": revision} if revision else pinned_revision_kwargs(repo))
++    from utils.hardware import hardware
++
++    client.config["rocm"] = bool(hardware.IS_ROCM)
+     from .diffusion_memory import user_budget_reserve_share
+ 
+     share = user_budget_reserve_share()
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index 9a7c1df278c..bb44ead3351 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -216,8 +216,17 @@ def _load(config: dict) -> tuple[Any, Any]:
+         raise RuntimeError(f"unsupported text encoder precision '{config.get('te_quant')}'")
+     if config.get("resident"):
+         from core.inference.diffusion_fast_load import mapped_upload
+-        with mapped_upload([model], config["device"], logger = _StderrLog()):
++
++        if config.get("rocm"):
++            # The GPU is detected in the server only, and the upload's memory checks go by it.
++            from utils.hardware import hardware
++            hardware.IS_ROCM = True
++        # A plain .to() reads mapped weights on one thread on a Radeon that shares the PC's memory.
++        with mapped_upload(
++            [model], config["device"], logger = _StderrLog(), shared_radeon = True
++        ) as staged:
+             model.to(config["device"])
++        config["_staged_tensors"] = staged
+     else:
+         # ROCm: each onload from the checkpoint's private mapping would leave an anonymous copy of the encoder.
+         from core.inference.rocm_shared_mapping import share_mapped_weights
+@@ -2530,6 +2539,7 @@ def run_text_encoder_worker(*, cmd_queue: Any, resp_queue: Any, config: dict) ->
+                 # "hosted" (the unsloth file), "quantized_at_load" (built from the dense encoder) or None (bf16).
+                 "te_source": config.get("_te_source"),
+                 "weights_mib": _weights_mib_or_none(model),
++                "staged_tensors": config.get("_staged_tensors", 0),
+                 # video_ltx25.lend_resident_dit_for_encode lends resident denoiser blocks up to this.
+                 "stream_need_mib": _stream_need_mib_or_none(config, model),
+                 "stream_fit_need_mib": _stream_fit_need_mib_or_none(config, model),
+diff --git a/studio/backend/tests/test_mapped_file_read.py b/studio/backend/tests/test_mapped_file_read.py
+index 6826af820fa..92bb51b972c 100644
+--- a/studio/backend/tests/test_mapped_file_read.py
++++ b/studio/backend/tests/test_mapped_file_read.py
+@@ -8,6 +8,7 @@ import ctypes
+ import os
+ import sys
+ import weakref
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -577,6 +578,97 @@ def test_the_resident_ltx25_encoder_goes_up_through_the_ring_on_an_rtx_spark(
+     assert seen == [("cuda", int(integrated))]
+ 
+ 
++@pytest.fixture
++def shared_radeon(spark, monkeypatch):
++    """A Windows Radeon that shares the PC's memory; the number is the commit that is free."""
++    from core.inference import windows_free_pages
++
++    free = {"commit_mib": 200_000}
++    monkeypatch.setattr("core.inference.host_pinning.cuda_is_integrated", lambda *_a: False)
++    monkeypatch.setattr("core.inference.host_pinning.rocm_is_integrated", lambda *_a: True)
++    monkeypatch.setattr(fl, "_host_room_for", lambda nbytes, *_device: (True, ""))
++    monkeypatch.setattr(
++        windows_free_pages, "_memory_status_mib", lambda: (100_000, free["commit_mib"])
++    )
++    return free
++
++
++@pytest.mark.parametrize(
++    "commit_mib, set_aside, through_the_ring",
++    [(200_000, False, True), (4_000, False, False), (4_000, True, True)],
++)
++def test_the_ltx25_encoder_process_takes_the_ring_on_a_radeon_that_shares_the_ram(
++    tmp_path, spark, shared_radeon, monkeypatch, commit_mib, set_aside, through_the_ring
++):
++    """The process from its start to its first answer, with a small hosted INT8 encoder."""
++    import queue
++
++    from core.inference import video_ltx25_te_worker as worker
++    from utils.hardware import hardware
++
++    from . import test_video_ltx25_te_hosted as hosted
++
++    pack, file = tmp_path / "pack", tmp_path / "hosted.safetensors"
++    hosted._write_tiny_encoder(pack)
++    hosted._fake_transformers(monkeypatch, pack)
++    encoder = sys.modules["transformers"].Gemma4UnifiedForConditionalGeneration
++    encoder.config = SimpleNamespace(model_type = "tiny", hidden_size = 256)
++    hosted._build(pack, file)
++    shared_radeon["commit_mib"] = commit_mib
++    # The process learns from the server that this is a Radeon; without that it does not ask for this memory.
++    monkeypatch.setattr(hardware, "IS_ROCM", False)
++    monkeypatch.setattr(
++        "utils.hardware.rocm_windows_apu_own_free_bytes",
++        lambda _device: 96 << 30 if set_aside and hardware.IS_ROCM else None,
++    )
++    monkeypatch.setattr(fl, "_commit_room_mib", lambda: 80_000)
++    # Every weight of the small encoder is large enough: nothing is left for a card that is not there.
++    monkeypatch.setattr(fl, "_UPLOAD_MIN_TENSOR_BYTES", 0)
++    monkeypatch.setattr(sys, "path", list(sys.path))
++    monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
++    # On a Windows Radeon the process wraps attention for good.
++    functional = torch.nn.functional
++    monkeypatch.setattr(
++        functional, "scaled_dot_product_attention", functional.scaled_dot_product_attention
++    )
++    one_by_one: list = []
++    plain_to = torch.nn.Module.to
++
++    def to(self, *args, **kwargs):
++        if args == ("cuda",) and not spark:
++            one_by_one.append(type(self).__name__)
++            return self
++        return plain_to(self, *args, **kwargs)
++
++    monkeypatch.setattr(torch.nn.Module, "to", to)
++    asked, answers = queue.Queue(), queue.Queue()
++    asked.put({"type": "shutdown"})
++    worker.run_text_encoder_worker(
++        cmd_queue = asked,
++        resp_queue = answers,
++        config = {
++            "venv_dir": str(tmp_path),
++            "repo": str(pack),
++            "device": "cuda",
++            "dtype": "bfloat16",
++            "te_quant": "int8",
++            "te_prequant": {
++                "repo": "unsloth/LTX-2.5-FP8",
++                "filename": "x",
++                "mirror_path": str(file),
++                "base": hosted.BASE,
++            },
++            "resident": True,
++            "rocm": True,
++        },
++    )
++    ready = answers.get_nowait()
++    assert ready["type"] == "ready", ready
++    assert ready["te_source"] == "hosted"
++    assert (len(spark), bool(one_by_one)) == ((1, False) if through_the_ring else (0, True))
++    assert ready.get("staged_tensors", 0) == (len(spark[0]) if through_the_ring else 0)
++
++
+ @pytest.mark.parametrize("commit_mib, staged_tensors", [(200_000, 2), (4_000, 0)])
+ def test_the_h3_video_placement_takes_the_ring_on_a_radeon_that_shares_the_ram(
+     mapped, spark, monkeypatch, commit_mib, staged_tensors
+diff --git a/studio/backend/tests/test_video_ltx25_multigpu.py b/studio/backend/tests/test_video_ltx25_multigpu.py
+index 3cc78831b05..3b7e8a126f4 100644
+--- a/studio/backend/tests/test_video_ltx25_multigpu.py
++++ b/studio/backend/tests/test_video_ltx25_multigpu.py
+@@ -56,6 +56,9 @@ def test_worker_binds_nothing_without_the_lever(monkeypatch):
+ 
+ @pytest.mark.parametrize("bind", [False, True])
+ def test_start_text_encoder_hands_the_card_to_the_worker(monkeypatch, bind):
++    from utils.hardware import hardware
++
++    monkeypatch.setattr(hardware, "IS_ROCM", bind)
+     monkeypatch.setattr(L, "ensure_text_encoder_sidecar", lambda: "/nonexistent/.venv_t5_510")
+     monkeypatch.setattr(L.Ltx25TextEncoderClient, "start", lambda self: None)
+     monkeypatch.setattr(L, "_cuda_device_uuid", lambda device: f"uuid-of-{device}")
+@@ -71,6 +74,7 @@ def test_start_text_encoder_hands_the_card_to_the_worker(monkeypatch, bind):
+         bind_device = bind,
+     )
+     assert client.config["device"] == "cuda:1" and client.config["budget_mib"] == 12000
++    assert client.config["rocm"] is bind
+     if bind:
+         assert client.config["bind_device"] is True
+         assert client.config["device_uuid"] == "uuid-of-cuda:1"
