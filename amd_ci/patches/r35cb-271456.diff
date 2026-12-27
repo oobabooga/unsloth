@@ -1,0 +1,525 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 066f840f238..2fa3bfded56 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -165,6 +165,7 @@ from .diffusion_multigpu import (
+     mirror_cfg_replica_adapter_scales,
+     note_default_request,
+     set_cfg_parallel_fallback,
++    shares_steps_with_second_card,
+     placement_status as multigpu_placement_status,
+     refine_plan_for_multigpu,
+     uninstall_cfg_parallel,
+@@ -2509,6 +2510,8 @@ class _LoadState:
+     generation_count: int = 0
+     compile_cache_ctx: Any = None
+     bg_compile: Any = None
++    # Auto speed on a U-Net: only the first picture size is compiled (diffusion_bg_compile.FirstSizeOnly).
++    first_size: Any = None
+     # Holds the DiTs until the first inline compile has kept its float seeds.
+     inline_float_seeds: Any = None
+     cuda_graphs: tuple = ()
+@@ -21062,6 +21065,19 @@ class DiffusionBackend:
+                     waits = getattr(target, "backend", None) == "rocm",
+                 ),
+             )
++        if speed_applied.get("compiled"):
++            object.__setattr__(
++                state,
++                "first_size",
++                bg_compile.first_size_only(
++                    getattr(state.pipe, "unet", None),
++                    state.bg_compile,
++                    getattr(target, "backend", None),
++                    logger,
++                ),
++            )
++            if state.first_size is not None and isinstance(entry, dict):
++                entry["reason"] += "; other picture sizes run uncompiled"
+         logger.info(
+             "diffusion.speed: deferred profile engaged on generation 3 (optims=%s, attention=%s%s)",
+             ",".join(state.speed_optims) or "none",
+@@ -21352,6 +21368,7 @@ class DiffusionBackend:
+             kick_bg = False
+             bg_eager = False
+             bg_token = None
++            size_render = None
+             float_seeds = None
+             aux_pass = bg_compile.auxiliary()
+             restore_eager_gate: Optional[Callable[[], None]] = None
+@@ -21413,6 +21430,12 @@ class DiffusionBackend:
+                 bg_eager = bg is not None and bg.pending()
+                 if bg_eager:
+                     bg_token = bg_compile._FORCE_EAGER.set(True)
++                elif (
++                    getattr(state, "first_size", None) is not None
++                    and not aux_pass
++                    and not shares_steps_with_second_card(state.pipe)
++                ):
++                    size_render = state.first_size.render(learns = batch_idle_race.may_compile())
+                 float_seeds = None if bg_eager or aux_pass else self._inline_float_seeds(state)
+                 if aux_pass:
+                     # The force-eager signal never reaches a whole-module compiled U-Net on its own.
+@@ -23357,6 +23380,8 @@ class DiffusionBackend:
+                     bg.note_eager_generation()
+                     if _hires_pass is None or not _hires_pass.defer_bg_kick:
+                         kick_bg = True
++                elif size_render is not None and size_render.eager:
++                    pass  # nothing was compiled for this size: the compile cache must not list it
+                 else:
+                     try:
+                         # A static compile makes one artifact per batch size.
+@@ -23399,7 +23424,11 @@ class DiffusionBackend:
+                     _note_deferred_eager_peak(state)
+                 result = _result_so_far()
+                 if not aux_pass and _hires_pass is None:
+-                    _note_eager_render(state, bg_eager, time.perf_counter() - render_t0)
++                    _note_eager_render(
++                        state,
++                        bg_eager or (size_render is not None and size_render.eager),
++                        time.perf_counter() - render_t0,
++                    )
+                 logger.info(
+                     "diffusion.generated: %s",
+                     format_generation_for_log(
+@@ -23419,6 +23448,8 @@ class DiffusionBackend:
+                     applied_embeddings.restore()
+                 if bg_token is not None:
+                     bg_compile._FORCE_EAGER.reset(bg_token)
++                if size_render is not None:
++                    size_render.close()
+                 if restore_eager_gate is not None:
+                     restore_eager_gate()
+                 if static_skip_pipe is not None:
+diff --git a/studio/backend/core/inference/diffusion_bg_compile.py b/studio/backend/core/inference/diffusion_bg_compile.py
+index b06b5ef584b..d8b8a9e3dff 100644
+--- a/studio/backend/core/inference/diffusion_bg_compile.py
++++ b/studio/backend/core/inference/diffusion_bg_compile.py
+@@ -1096,6 +1096,95 @@ def force_eager(on: bool = True):
+         _FORCE_EAGER.reset(token)
+ 
+ 
++NEW_SIZES_ENV = "UNSLOTH_DIFFUSION_UNET_COMPILE_NEW_SIZES"
++
++
++def size_key(args: tuple, kwargs: dict) -> tuple:
++    """What a U-Net's blocks compile for: the latent, its batch and the text. ControlNet residuals join between blocks."""
++    named = dict(zip(("sample", "timestep", "encoder_hidden_states"), args))
++    named.update(kwargs)
++    return tuple(
++        tuple(getattr(named.get(name), "shape", ())) for name in ("sample", "encoder_hidden_states")
++    )
++
++
++class FirstSizeOnly:
++    """A U-Net compiles 12 to 60 s per picture size and gains little per picture: Auto speed compiles the first only."""
++
++    def __init__(
++        self,
++        module: Any,
++        bg: Any = None,
++        logger: Any = None,
++    ) -> None:
++        self.module = module
++        self.bg = bg
++        self.logger = logger
++        self._sizes: Optional[set] = None
++        self._told = False
++
++    def compiles(
++        self,
++        key: tuple,
++        learns: bool = False,
++    ) -> bool:
++        if self._sizes is None:
++            done = self.bg is not None and self.bg.state == "done"
++            self._sizes = set(self.bg.sizes) if done else set()
++        if learns or not self._sizes:
++            # An idle render, for which nobody waits, or no background compile succeeded: compile inside this render.
++            self._sizes.add(key)
++        return key in self._sizes
++
++    def render(self, learns: bool = False) -> "_SizeRender":
++        return _SizeRender(self, learns)
++
++
++class _SizeRender:
++    """Decides per denoiser call for one render, on its thread; ``close`` puts everything back."""
++
++    def __init__(self, rule: FirstSizeOnly, learns: bool) -> None:
++        self.rule = rule
++        self.learns = learns
++        self.eager = False
++        self._token = _FORCE_EAGER.set(_FORCE_EAGER.get())
++        self._handle = rule.module.register_forward_pre_hook(self._before, with_kwargs = True)
++
++    def _before(self, _module: Any, args: tuple, kwargs: dict) -> None:
++        rule = self.rule
++        eager = not rule.compiles(size_key(args, kwargs), self.learns)
++        _FORCE_EAGER.set(eager)
++        if not eager:
++            return
++        self.eager = True
++        if not rule._told and rule.logger is not None:
++            rule._told = True
++            rule.logger.info(
++                "diffusion.speed: this picture size is not the one compiled for this load, so it runs uncompiled "
++                "instead of waiting for a compile (%s=1 compiles every size)",
++                NEW_SIZES_ENV,
++            )
++
++    def close(self) -> None:
++        self._handle.remove()
++        _FORCE_EAGER.reset(self._token)
++
++
++def first_size_only(
++    module: Any,
++    bg: Any,
++    backend: Any,
++    logger: Any = None,
++) -> Any:
++    """NVIDIA and per-block U-Nets only: a DiT's blocks serve every size, and Radeon is not measured."""
++    raw = (os.environ.get(NEW_SIZES_ENV) or "").strip().lower()
++    if raw in ("1", "true", "yes", "on") or backend != "cuda":
++        return None
++    if not getattr(module, "_unsloth_bg_yield", False):
++        return None
++    return FirstSizeOnly(module, bg, logger)
++
++
+ def recording(module: Any) -> bool:
+     """Callers that reshape compiled calls must reshape a recording one too, or its graph is never run."""
+     if not eager_forced() or _NO_RECORD.get():
+@@ -1285,6 +1374,7 @@ class BackgroundCompile:
+         self.error: Optional[str] = None
+         self.compile_s: Optional[float] = None
+         self.eager_generations = 0
++        self.sizes: frozenset = frozenset()
+         self._cv = threading.Condition(threading.Lock())
+         self._pause_depth = 0
+         self._parked = False
+@@ -1758,6 +1848,7 @@ class BackgroundCompile:
+                 return False
+             # Before the thread starts: the compiled trace must not contain the hook.
+             self._remove_hook()
++            self.sizes = frozenset(size_key(*_rebuild_sample(s[0], s[1])) for s in self.samples)
+             self.state = "compiling"
+             if self.idle:
+                 self._release_at = time.perf_counter() + self._idle_grace_s
+diff --git a/studio/backend/core/inference/diffusion_multigpu.py b/studio/backend/core/inference/diffusion_multigpu.py
+index d03e5c7f143..7f839740ff9 100644
+--- a/studio/backend/core/inference/diffusion_multigpu.py
++++ b/studio/backend/core/inference/diffusion_multigpu.py
+@@ -7002,6 +7002,15 @@ def invalidate_cfg_replica(
+     return True
+ 
+ 
++def shares_steps_with_second_card(pipe: Any) -> bool:
++    """A forced-eager call stays on the source card, so such a load must not be forced for speed."""
++    try:
++        router = _CFG_ROUTERS.get(pipe) if pipe is not None else None
++    except TypeError:
++        return False
++    return router is not None and router.disabled_reason is None
++
++
+ _ADAPTER_SCALE_ATTRS = ("scaling", "_active_adapter", "_disable_adapters")
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_first_size_only.py b/studio/backend/tests/test_diffusion_first_size_only.py
+new file mode 100644
+index 00000000000..5042ea382f2
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_first_size_only.py
+@@ -0,0 +1,290 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Auto speed compiles a U-Net for the first picture size of a load; another size must not wait for a compile."""
++
++from __future__ import annotations
++
++import logging
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion as dmod  # noqa: E402
++from core.inference import diffusion_bg_compile as bg  # noqa: E402
++from core.inference import diffusion_compile_cache as compile_cache  # noqa: E402
++from core.inference import diffusion_multigpu as multigpu  # noqa: E402
++from core.inference import diffusion_autoopt as autoopt  # noqa: E402
++from core.inference import diffusion_speed as ds  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_backend import _loaded_backend, fake_runtime  # noqa: E402, F401
++from .test_diffusion_rocm_third_image import _engine, _wait  # noqa: E402
++from .test_diffusion_unet_block_compile import _restore_dynamo_limits, _tiny_unet  # noqa: E402, F401
++
++LOG = logging.getLogger("test_first_size_only")
++A, B, C = (8, 8), (12, 8), (8, 12)
++
++
++@pytest.fixture
++def unet(monkeypatch, _restore_dynamo_limits):  # noqa: F811
++    """Per-block compiled as Studio does it; tracing only, no code generation."""
++    monkeypatch.delenv(bg.NEW_SIZES_ENV, raising = False)
++    torch._dynamo.reset()
++    monkeypatch.setattr(
++        torch._TorchCompileInductorWrapper, "__call__", lambda self, graph, inputs: graph
++    )
++    net = _tiny_unet()
++    assert ds._compile_repeated_blocks(SimpleNamespace(unet = net), LOG) is True
++    yield net
++    torch._dynamo.reset()
++
++
++def _versions() -> int:
++    return sum(len(v) for _code, v in (compile_cache._dynamo_entries() or {}).values())
++
++
++def _call(
++    net,
++    size,
++    batch = 2,
++    tokens = 5,
++):
++    torch.manual_seed(0)
++    with torch.no_grad():
++        return net(
++            torch.randn(batch, 4, *size),
++            torch.tensor(3),
++            encoder_hidden_states = torch.randn(batch, tokens, 8),
++        ).sample
++
++
++def _draw(
++    rule,
++    net,
++    size,
++    learns = False,
++    **kwargs,
++):
++    render = rule.render(learns)
++    try:
++        return _call(net, size, **kwargs), render.eager
++    finally:
++        render.close()
++
++
++def _compiled_beside_a_picture(net, *sizes):
++    """The real background compile of what an uncompiled picture called."""
++    job = bg.arm(net, logger = LOG)
++    job.idle = False
++    with bg.force_eager():
++        for size in sizes:
++            _call(net, size)
++    assert job.kick() is True
++    job.wait()
++    assert job.state == "done", job.error
++    return job
++
++
++def test_only_the_size_compiled_beside_the_picture_stays_compiled(unet):
++    plain = {size: _uncompiled(unet, size) for size in (A, B, C)}
++    rule = bg.first_size_only(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    held = _versions()
++    assert held > 0
++    for size, eager in ((A, False), (B, True), (A, False), (B, True), (C, True), (B, True)):
++        picture, was_eager = _draw(rule, unet, size)
++        assert was_eager is eager, size
++        if eager:
++            assert torch.equal(picture, plain[size])  # whether it came second or sixth
++    assert _versions() == held
++    assert not bg.eager_forced() and not unet._forward_pre_hooks
++    _call(unet, B)
++    assert _versions() > held  # without the rule the same call compiles
++
++
++def _uncompiled(net, size):
++    with bg.force_eager():
++        return _call(net, size)
++
++
++def test_both_passes_of_a_hires_picture_are_the_first_size(unet):
++    rule = bg.first_size_only(unet, _compiled_beside_a_picture(unet, A, (16, 16)), "cuda", LOG)
++    assert [_draw(rule, unet, s)[1] for s in (A, (16, 16), B)] == [False, False, True]
++
++
++def test_another_batch_or_a_longer_prompt_does_not_compile_either(unet):
++    rule = bg.first_size_only(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    held = _versions()
++    assert _draw(rule, unet, A, batch = 4)[1] is True
++    assert _draw(rule, unet, A, tokens = 10)[1] is True
++    assert _versions() == held
++
++
++def test_controlnet_residuals_keep_the_compiled_size():
++    sample, text = torch.zeros(2, 4, 8, 8), torch.zeros(2, 5, 8)
++    plain = bg.size_key((sample, 1), {"encoder_hidden_states": text})
++    assert plain == bg.size_key(
++        (sample, 7, text), {"mid_block_additional_residual": torch.zeros(2, 16, 4, 4)}
++    )
++    assert plain != bg.size_key((sample[:1], 1, text[:1]), {})
++
++
++@pytest.mark.parametrize("job", [None, SimpleNamespace(state = "failed", sizes = frozenset())])
++def test_without_a_background_compile_the_first_size_compiles_in_its_picture(unet, job):
++    rule = bg.first_size_only(unet, job, "cuda", LOG)
++    assert [_draw(rule, unet, s)[1] for s in (B, A, B)] == [False, True, False]
++
++
++def test_an_idle_render_may_compile_a_size_and_users_then_get_it(unet):
++    rule = bg.first_size_only(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    assert _draw(rule, unet, B, learns = True)[1] is False
++    assert _draw(rule, unet, B)[1] is False
++
++
++def test_which_loads_follow_the_rule(unet, monkeypatch):
++    assert bg.first_size_only(unet, None, "cuda") is not None
++    assert bg.first_size_only(unet, None, "rocm") is None
++    assert bg.first_size_only(torch.nn.Linear(2, 2), None, "cuda") is None  # a DiT, or no U-Net
++    assert bg.first_size_only(None, None, "cuda") is None
++    monkeypatch.setenv(bg.NEW_SIZES_ENV, "1")
++    assert bg.first_size_only(unet, None, "cuda") is None
++
++
++class _Denoiser(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.eager = []
++
++    def forward(self, sample, encoder_hidden_states):
++        self.eager.append(bg.eager_forced())
++
++
++@pytest.mark.parametrize("second_card", [None, "in use", "lost"])
++def test_whole_pictures_follow_the_rule_and_the_cache_lists_no_uncompiled_size(
++    fake_runtime,  # noqa: F811
++    tmp_path,
++    monkeypatch,
++    second_card,
++):
++    backend = _loaded_backend(
++        tmp_path, gguf_filename = "model.safetensors", family_override = "qwen-image"
++    )
++    net = _Denoiser()
++    listed: list = []
++    monkeypatch.setattr(
++        dmod.compile_cache, "register_shape", lambda ctx, shape, **k: listed.append(shape)
++    )
++    pipe = type(backend._state.pipe)
++    call = pipe.__call__
++
++    def denoise(self, *args, **kwargs):
++        net(
++            torch.zeros(1, 4, kwargs["height"] // 8, kwargs["width"] // 8),
++            encoder_hidden_states = torch.zeros(1, 5, 8),
++        )
++        return call(self, *args, **kwargs)
++
++    monkeypatch.setattr(pipe, "__call__", denoise)
++    job = SimpleNamespace(
++        state = "done", sizes = frozenset({((1, 4, 64, 64), (1, 5, 8))}), pending = lambda: False
++    )
++    object.__setattr__(backend._state, "first_size", bg.FirstSizeOnly(net, job, LOG))
++    if second_card:
++        router = SimpleNamespace(
++            disabled_reason = None if second_card == "in use" else "no room",
++            end_render = lambda: None,
++        )
++        monkeypatch.setattr(multigpu, "_CFG_ROUTERS", {backend._state.pipe: router})
++    for width in (512, 256, 512, 256):
++        backend.generate(prompt = "x", width = width, height = 512)
++        assert not bg.eager_forced() and not net._forward_pre_hooks
++    if second_card == "in use":
++        # An uncompiled call would leave the second card idle in every picture of that size.
++        assert net.eager == [False] * 4 and {shape[0] for shape in listed} == {512, 256}
++        return
++    assert net.eager == [False, True, False, True]
++    assert {shape[0] for shape in listed} == {512}
++
++
++def test_a_failed_picture_leaves_no_hook_behind(
++    fake_runtime,  # noqa: F811
++    tmp_path,
++    monkeypatch,
++):
++    backend = _loaded_backend(
++        tmp_path, gguf_filename = "model.safetensors", family_override = "qwen-image"
++    )
++    net = _Denoiser()
++    object.__setattr__(backend._state, "first_size", bg.FirstSizeOnly(net, None, LOG))
++
++    def broken(self, *args, **kwargs):
++        raise RuntimeError("no picture")
++
++    monkeypatch.setattr(type(backend._state.pipe), "__call__", broken)
++    with pytest.raises(RuntimeError):
++        backend.generate(prompt = "x")
++    assert not bg.eager_forced() and not net._forward_pre_hooks
++
++
++class _SdxlPipe:
++    def __init__(self, net):
++        self.unet = net
++        self.vae = torch.nn.Module()
++        self.outputs: list = []
++
++    def __call__(
++        self,
++        *,
++        prompt = None,
++        height = None,
++        width = None,
++        num_inference_steps = 2,
++        **_,
++    ):
++        self.outputs.append(_call(self.unet, (height // 64, width // 64)))
++        return SimpleNamespace(images = [object()])
++
++
++def test_a_session_compiles_the_third_pictures_size_beside_it_and_no_other(unet, monkeypatch):
++    engine, _log = _engine(monkeypatch, "cuda")
++    monkeypatch.setenv(bg.IDLE_ENV, "0.05")
++    pipe = _SdxlPipe(unet)
++    monkeypatch.setattr(
++        autoopt,
++        "run_speed_layer",
++        lambda *a, **k: {"compiled": True},
++    )
++    engine._state = dmod._LoadState(
++        pipe,
++        detect_family("stabilityai/stable-diffusion-xl-base-1.0"),
++        "r",
++        "b",
++        "cpu",
++        "bfloat16",
++        False,
++        kind = "pipeline",
++        speed_deferred = True,
++        resolved = {"speed_mode": {"value": "off", "source": "auto"}},
++    )
++
++    def draw(width, height):
++        engine.generate(prompt = "x", width = width, height = height, steps = 1, seed = 1)
++        return pipe.outputs[-1]
++
++    plain = _uncompiled(unet, A), _uncompiled(unet, C)
++    draw(512, 512)
++    draw(512, 512)
++    assert engine._state.first_size is None
++    draw(512, 512)
++    job = engine._state.bg_compile
++    assert _wait(lambda: job.state == "done"), job.error
++    held = _versions()
++    assert held > 0 and engine._state.first_size.bg is job
++    assert "other picture sizes run uncompiled" in engine._state.resolved["speed_mode"]["reason"]
++    for _ in range(2):
++        assert torch.allclose(draw(512, 512), plain[0], atol = 1e-4)
++        assert torch.equal(draw(768, 512), plain[1])
++    assert _versions() == held
++    assert engine._state.first_size.compiles(next(iter(job.sizes)))
