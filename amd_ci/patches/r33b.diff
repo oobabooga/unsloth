@@ -1,0 +1,167 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index ae557d1b118..0a7aebbabfc 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -16912,2 +16912,5 @@ class VideoBackend:
+             apply_scheduler_overrides(pipe, getattr(fam, "scheduler_overrides", ()), logger)
++            if fam.name in ("ltx-2", "ltx-2.5"):
++                from .video_ltx2 import pin_ltx_shift
++                pin_ltx_shift(pipe, logger)
+             if ltx25_client is not None:
+diff --git a/studio/backend/core/inference/video_ltx2.py b/studio/backend/core/inference/video_ltx2.py
+index 5bbc40bcf57..5a906793a71 100644
+--- a/studio/backend/core/inference/video_ltx2.py
++++ b/studio/backend/core/inference/video_ltx2.py
+@@ -1637,2 +1637,22 @@ def ltx2_memory_levers(pipe: Any, offload_policy: Any) -> str:
+ 
++# "1": the shift grows with the clip, as in diffusers.
++TOKEN_SHIFT_ENV = "UNSLOTH_LTX_TOKEN_SHIFT"
++
++
++def pin_ltx_shift(pipe: Any, logger: Any = None) -> bool:
++    """Lightricks' one-stage and two-stage pipelines keep ``max_shift`` at every size. Diffusers lets it grow
++    past its 4,096 token anchor: 5.6 instead of 2.05 at 1280x704x121."""
++    config = getattr(getattr(pipe, "scheduler", None), "config", None)
++    if (
++        (os.environ.get(TOKEN_SHIFT_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
++        or config is None
++        or not config.get("use_dynamic_shifting")
++        or config.get("max_shift") is None
++    ):
++        return False
++    from .diffusion_flow_shift import apply_scheduler_overrides
++
++    return apply_scheduler_overrides(pipe, (("base_shift", config["max_shift"]),), logger)
++
++
+ def ltx23_verbatim_sigmas(pipe: Any) -> Any:
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index 07dc7cc867e..4650f00f5f3 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -1254,2 +1254,19 @@ def test_generate_seeds_metal_from_a_cpu_generator(fake_runtime, tmp_path, devic
+ 
++def test_a_full_ltx_load_keeps_the_makers_shift(fake_runtime, tmp_path, monkeypatch):
++    class Scheduler:
++        def __init__(self, **config):
++            self.config = config
++
++        @classmethod
++        def from_config(cls, config, **changes):
++            return cls(**{**config, **changes})
++
++    pipe = _FakePipe()
++    pipe.scheduler = Scheduler(use_dynamic_shifting = True, base_shift = 0.95, max_shift = 2.05)
++    monkeypatch.setattr(_FakePipeline, "from_pretrained", classmethod(lambda cls, base, **kw: pipe))
++    backend = VideoBackend()
++    _load_gguf(backend, tmp_path)
++    assert backend._state.pipe.scheduler.config["base_shift"] == 2.05
++
++
+ def test_ltx23_load_forwards_the_precast_encoder(fake_runtime, tmp_path, monkeypatch):
+diff --git a/studio/backend/tests/test_video_ltx_full_model_levels.py b/studio/backend/tests/test_video_ltx_full_model_levels.py
+new file mode 100644
+index 00000000000..8686c5e0ec4
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx_full_model_levels.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The full LTX models run the noise levels of Lightricks' own pipelines (LTX-2 repository, c3a7efb)."""
++
++from __future__ import annotations
++
++import contextlib
++import math
++import sys
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import test_video_batch_ltx25 as base  # noqa: E402
++
++
++def _makers_levels(steps):
++    """ltx_core LTX2Scheduler.execute(steps) as ti2vid_one_stage.py calls it: 4,096 tokens at every size."""
++    shift = math.exp(2.05)
++    levels = [shift / (shift + (1 / (1 - i / steps) - 1)) for i in range(steps)]
++    scale = (1 - levels[-1]) / 0.9
++    return [1 - (1 - x) / scale for x in levels]
++
++
++class _Silent(torch.nn.Module):
++    dtype = torch.float32
++    device = torch.device("cpu")
++
++    def __init__(self, dit):
++        super().__init__()
++        self.config, self.rope, self.audio_rope, self.levels = (
++            dit.config,
++            dit.rope,
++            dit.audio_rope,
++            [],
++        )
++
++    def cache_context(self, _name):
++        return contextlib.nullcontext()
++
++    def forward(self, hidden_states, audio_hidden_states, **kwargs):
++        self.levels.append(float(kwargs["sigma"][0]) / 1000)
++        return torch.zeros_like(hidden_states), torch.zeros_like(audio_hidden_states)
++
++
++def _full_model(dev_of):
++    from core.inference import video_ltx25
++
++    pipe = base._tiny_ltx25([])
++    config = dict(video_ltx25.LTX25_SCHEDULER_CONFIG)
++    if dev_of == "ltx-2":  # Lightricks/LTX-2 scheduler/scheduler_config.json
++        config.update(use_dynamic_shifting = True, shift_terminal = 0.1)
++    pipe.scheduler = type(pipe.scheduler).__mro__[1].from_config(config)
++    if dev_of == "ltx-2.5":
++        video_ltx25.prepare_scheduler(pipe, dev = True)
++    return pipe
++
++
++@pytest.mark.parametrize("family", ["ltx-2", "ltx-2.5"])
++@pytest.mark.parametrize("size", [(32, 32, 9), (1280, 704, 121)])
++def test_the_full_model_runs_the_makers_levels_at_every_size(family, size):
++    from core.inference.video_ltx2 import pin_ltx_shift
++
++    pipe = _full_model(family)
++    pin_ltx_shift(pipe)
++    pipe.transformer = _Silent(pipe.transformer)
++    pipe.vae_spatial_compression_ratio, pipe.vae_temporal_compression_ratio = 32, 8
++    width, height, frames = size
++    off = dict(stg_scale = 0.0, modality_scale = 1.0, guidance_rescale = 0.0, audio_guidance_scale = 1.0)
++    off.update(audio_stg_scale = 0.0, audio_modality_scale = 1.0, audio_guidance_rescale = 0.0)
++    pipe(
++        prompt = "a cat",
++        width = width,
++        height = height,
++        num_frames = frames,
++        num_inference_steps = 30,
++        guidance_scale = 1.0,
++        output_type = "latent",
++        **off,
++    )
++    assert pipe.transformer.levels == pytest.approx(_makers_levels(30), abs = 1e-4)
++
++
++def test_the_shift_of_a_distilled_model_and_of_the_switch_stay(monkeypatch):
++    from core.inference import video_ltx2
++
++    distilled = base._tiny_ltx25([])
++    before = distilled.scheduler
++    assert video_ltx2.pin_ltx_shift(distilled) is False and distilled.scheduler is before
++    full = _full_model("ltx-2")
++    monkeypatch.setenv(video_ltx2.TOKEN_SHIFT_ENV, "1")
++    assert video_ltx2.pin_ltx_shift(full) is False
++    assert full.scheduler.config["base_shift"] == 0.95
