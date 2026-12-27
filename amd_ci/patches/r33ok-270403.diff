@@ -1,0 +1,289 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 2349e525f40..e88fcb25c03 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -1939,6 +1939,17 @@ def _compile_shape_dims(
+     return int(iw), int(ih)
+ 
+ 
++# "0": FLUX.1 Kontext reads the photo at one of its trained sizes, not at the output's size.
++KONTEXT_REFERENCE_MATCH_ENV = "UNSLOTH_DIFFUSION_KONTEXT_REFERENCE_MATCH"
++
++
++def _kontext_fits_reference(family: Any) -> bool:
++    if getattr(family, "pipeline_class", None) != "FluxKontextPipeline":
++        return False
++    value = (os.environ.get(KONTEXT_REFERENCE_MATCH_ENV) or "").strip().lower()
++    return value not in ("0", "off", "false", "no")
++
++
+ def _kontext_render_size(size: tuple[int, int]) -> tuple[int, int]:
+     """FluxKontextPipeline renders at max_area at the source's aspect whatever size it is given."""
+     iw, ih = size
+@@ -21007,7 +21018,7 @@ class DiffusionBackend:
+         import torch
+         from contextlib import nullcontext
+ 
+-        from PIL import Image
++        from PIL import Image, ImageOps
+ 
+         # Set under _lock by unload() or a superseding load to abort this denoise.
+         cancel = _hires_pass.cancel if _hires_pass is not None else threading.Event()
+@@ -21420,13 +21431,15 @@ class DiffusionBackend:
+                         "A prompts list is supported for plain text-to-image only; the "
+                         f"{workflow} workflow takes one prompt per call (seed lists still work)."
+                     )
++                fits_reference = init_pil is not None and _kontext_fits_reference(fam)
+                 if init_pil is not None and source_sized and workflow != "upscale":
+                     if workflow == "img2img":
+                         # Fit to the requested size so Resolution caps output; img2img only, as shrinking inpaint breaks its mask.
+                         init_pil = _fit_within(init_pil, min(2048, width), min(2048, height))
+                     elif workflow == "inpaint":
+                         init_pil = _clamp_max_side(init_pil, 2048)
+-                    init_pil = _snap_to_multiple(init_pil, 16)
++                    if not fits_reference:
++                        init_pil = _snap_to_multiple(init_pil, 16)
+                     if mask_pil is not None and mask_pil.size != init_pil.size:
+                         from PIL import Image as _PILImage
+                         mask_pil = mask_pil.resize(init_pil.size, _PILImage.NEAREST)
+@@ -21560,6 +21573,12 @@ class DiffusionBackend:
+                         kwargs["width"] = iw
+                     if "height" in call_params:
+                         kwargs["height"] = ih
++                    if fits_reference and "_auto_resize" in call_params:
++                        # Left alone, the pipeline reads the photo at a trained size, up to 2 columns off its output.
++                        kwargs["image"] = ImageOps.fit(
++                            init_pil, _kontext_render_size((iw, ih)), Image.LANCZOS
++                        )
++                        kwargs["_auto_resize"] = False
+                 if state.family.name == IDEOGRAM46_FAMILY_NAME:
+                     kwargs.pop("image", None)
+                     if init_pil is not None:
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index db986435ae5..2e327789dd5 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2853,7 +2853,7 @@ def _native_condition_images(
+     import io
+     import math
+ 
+-    from PIL import Image
++    from PIL import Image, ImageOps
+ 
+     from core.inference.diffusion_conditioning import (
+         MIN_OUTPUT_SIDE,
+@@ -2869,6 +2869,10 @@ def _native_condition_images(
+         width, height = _layered_canvas_size(fam, snapped)
+         if images[0].size != (width, height):
+             images[0] = images[0].resize((width, height), Image.LANCZOS)
++    elif source_sized and getattr(fam, "pipeline_class", None) == "FluxKontextPipeline":
++        # Trained at about 1 MP; sd.cpp reads the photo there too, so a larger output would not line up with it.
++        width, height = match_source_size(fam, images[0].size, 1024)
++        images[0] = ImageOps.fit(images[0], (width, height), Image.LANCZOS)
+     elif source_sized:
+         multiple = int(getattr(fam, "dimension_multiple", 16) or 16)
+         sw, sh = images[0].size
+diff --git a/studio/backend/tests/test_diffusion_kontext_reference_match.py b/studio/backend/tests/test_diffusion_kontext_reference_match.py
+new file mode 100644
+index 00000000000..d33d3d64f0d
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_kontext_reference_match.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A FLUX.1 Kontext edit reads the photo on the output's own grid, so the untouched part stays in place."""
++
++from __future__ import annotations
++
++import base64
++import dataclasses
++import inspect
++import io
++import types
++
++import numpy as np
++import pytest
++
++torch = pytest.importorskip("torch")
++Image = pytest.importorskip("PIL.Image")
++diffusers = pytest.importorskip("diffusers")
++
++from core.inference import diffusion as d  # noqa: E402
++from core.inference import sd_cpp_backend as bk  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_backend import _FakeImage, _FakePipe, fake_runtime  # noqa: E402, F401
++from .test_diffusion_unified_edit import _flux2, _png  # noqa: E402
++
++KONTEXT = detect_family("black-forest-labs/FLUX.1-Kontext-dev")
++# Taken before fake_runtime replaces the module.
++REAL = getattr(diffusers, "FluxKontextPipeline", None)
++PHOTOS = [
++    (4032, 3024),
++    (3024, 4032),
++    (1920, 1080),
++    (1080, 1350),
++    (2560, 1080),
++    (800, 600),
++    (1024, 1024),
++    (3000, 2000),
++]
++
++
++class _Stop(Exception):
++    pass
++
++
++def _edit(fake_runtime, tmp_path, photo):  # noqa: F811
++    """The keyword arguments Studio's request path hands to the pipeline."""
++    sent: dict = {}
++
++    class _Pipe(_FakePipe):
++        def __call__(self, **kwargs):
++            sent.update(kwargs)
++            return types.SimpleNamespace(images = [_FakeImage()])
++
++    _Pipe.__call__.__signature__ = inspect.signature(REAL.__call__)
++    backend = _flux2(fake_runtime, tmp_path)
++    pipe = _Pipe()
++    for name in ("vae", "transformer"):
++        setattr(pipe, name, getattr(backend._state.pipe, name, None))
++    backend._state = dataclasses.replace(backend._state, family = KONTEXT, pipe = pipe)
++    backend.generate(prompt = "x", steps = 1, seed = 1, init_image = photo)
++    return sent
++
++
++def _grids(sent) -> tuple:
++    """(output size, size of the photo) that the installed pipeline makes of them."""
++    from diffusers.image_processor import VaeImageProcessor
++
++    seen: list = []
++
++    class _Probe(REAL):
++        _execution_device = torch.device("cpu")
++
++        def check_inputs(self, *args, **kwargs):
++            pass
++
++        def encode_prompt(self, *args, **kwargs):
++            return (torch.zeros(1, 1, 1),) * 3
++
++        def prepare_latents(self, image, batch, channels, height, width, *args, **kwargs):
++            seen.extend([(width, height), (image.shape[-1], image.shape[-2])])
++            raise _Stop
++
++    probe = object.__new__(_Probe)
++    probe.__dict__.update(
++        vae_scale_factor = 8,
++        latent_channels = 16,
++        default_sample_size = 128,
++        image_processor = VaeImageProcessor(vae_scale_factor = 16),
++        transformer = types.SimpleNamespace(config = types.SimpleNamespace(in_channels = 64)),
++    )
++    keys = ("image", "width", "height", "max_area", "_auto_resize")
++    with pytest.raises(_Stop):
++        REAL.__call__(probe, prompt = "x", **{k: sent[k] for k in keys if k in sent})
++    return tuple(seen)
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++@pytest.mark.parametrize("photo", PHOTOS, ids = str)
++def test_the_photo_is_read_at_the_size_of_the_output(fake_runtime, tmp_path, photo):  # noqa: F811
++    sent = _edit(fake_runtime, tmp_path, _png(photo, mode = "RGB"))
++    output, read = _grids(sent)
++    assert output == read == d._kontext_render_size(photo)
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++def test_the_photo_is_cut_evenly_and_not_stretched(fake_runtime, tmp_path):  # noqa: F811
++    x = np.tile(np.linspace(0, 255, 1920, dtype = np.float32), (1080, 1)).astype(np.uint8)
++    buf = io.BytesIO()
++    Image.fromarray(x).convert("RGB").save(buf, format = "PNG")
++    image = _edit(fake_runtime, tmp_path, base64.b64encode(buf.getvalue()).decode())["image"]
++    row = np.asarray(image)[384, :, 0].astype(float)
++    # 1920x1080 covers 1360x768 at 1365x768: 2 to 3 px go on each side.
++    assert image.size == (1360, 768) and abs(row[0] + row[-1] - 255) <= 1
++    assert np.abs(row - (np.arange(1360) + 2.7) * 255 / 1365).max() <= 1.5
++
++
++@pytest.mark.skipif(REAL is None, reason = "diffusers has no FluxKontextPipeline")
++def test_kill_switch_leaves_the_photo_to_the_pipeline(fake_runtime, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setenv(d.KONTEXT_REFERENCE_MATCH_ENV, "0")
++    sent = _edit(fake_runtime, tmp_path, _png((1920, 1080), mode = "RGB"))
++    assert "_auto_resize" not in sent and sent["image"].size == (1920, 1088)
++    assert _grids(sent) == ((1360, 768), (1392, 752))
++
++
++@pytest.mark.parametrize("photo", [*PHOTOS, (4000, 400), (300, 200)], ids = str)
++def test_the_native_engine_renders_about_one_megapixel(photo):
++    """sd.cpp reads the photo at no more than 1 MP, so a 3 MP output put it on another grid."""
++    w, h, blobs = bk._native_condition_images(
++        KONTEXT,
++        _png(photo, mode = "RGB"),
++        None,
++        None,
++        1024,
++        1024,
++        full_fidelity = True,
++        pad_to_output = False,
++        source_sized = True,
++    )
++    assert Image.open(io.BytesIO(blobs[0])).size == (w, h)
++    assert max(w, h) <= 2048 and w % 16 == h % 16 == 0 and w * h <= 1.03 * 1024 * 1024
++    if photo != (4000, 400):
++        assert w * h >= 0.97 * 1024 * 1024 and abs(w / h / (photo[0] / photo[1]) - 1) < 0.02
+diff --git a/studio/backend/tests/test_sd_cpp_edit_families.py b/studio/backend/tests/test_sd_cpp_edit_families.py
+index 93ccc5fb8c4..336de8fb31e 100644
+--- a/studio/backend/tests/test_sd_cpp_edit_families.py
++++ b/studio/backend/tests/test_sd_cpp_edit_families.py
+@@ -170,7 +170,7 @@ def test_qwen_edit_without_its_projector_is_not_edit_ready():
+ 
+ 
+ @pytest.mark.parametrize("workflow", [None, "edit"])
+-def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_its_own_size(monkeypatch, workflow):
++def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_the_output_size(monkeypatch, workflow):
+     engine = _FakeEngine()
+     b = SdCppDiffusionBackend(engine = engine)
+     b._state = _state(KONTEXT, KONTEXT_FILES)
+@@ -199,9 +199,9 @@ def test_oneshot_kontext_sends_the_source_as_a_ref_image_at_its_own_size(monkeyp
+     assert [argv[i + 1] for i, a in enumerate(argv) if a == "--ref-image"] == [
+         engine.calls[0][1].ref_images[0]
+     ]
+-    # Source-sized as on diffusers: 770x500 snaps to 768x496, ignoring the requested 1024.
+-    assert argv[argv.index("--width") + 1] == "768" and argv[argv.index("--height") + 1] == "496"
+-    assert seen["ref"].size == (768, 496)
++    # About 1 MP at the source's shape as on diffusers, ignoring the requested 1024.
++    assert argv[argv.index("--width") + 1] == "1264" and argv[argv.index("--height") + 1] == "832"
++    assert seen["ref"].size == (1264, 832)
+     assert (
+         argv[argv.index("--cfg-scale") + 1] == "1" and argv[argv.index("--guidance") + 1] == "2.5"
+     )
+@@ -253,7 +253,8 @@ def test_server_body_carries_the_source_as_the_one_ref_image(
+     b._state, server = _server_state(fam, files)
+     b.generate(prompt = "p", steps = 20, guidance = guidance, seed = 3, init_image = _png(), workflow = "edit")
+     body = server.payloads[-1]
+-    assert (body["width"], body["height"]) == (768, 496)
++    size = (1264, 832) if fam is KONTEXT else (768, 496)
++    assert (body["width"], body["height"]) == size
+     assert body["sample_params"]["guidance"] == expect_guidance
+     for key, value in expect_sampling.items():
+         assert body["sample_params"][key] == value
+@@ -262,7 +263,7 @@ def test_server_body_carries_the_source_as_the_one_ref_image(
+     head, b64 = body["ref_images"][0].split(",", 1)
+     assert head == "data:image/png;base64"
+     ref = Image.open(io.BytesIO(base64.b64decode(b64)))
+-    assert ref.size == (768, 496) and ref.mode == "RGB"
++    assert ref.size == size and ref.mode == "RGB"
+     assert "init_image" not in body and "mask_image" not in body and "strength" not in body
+ 
+ 
+@@ -309,7 +310,7 @@ def test_source_size_snaps_like_the_diffusers_engine_and_fits_an_oversized_sourc
+ 
+     for size in ((770, 500), (776, 520), (1000, 1000), (513, 1999)):
+         w, h, _blobs = bk._native_condition_images(
+-            KONTEXT,
++            QWEN_EDIT,
+             _png(size),
+             None,
+             None,
