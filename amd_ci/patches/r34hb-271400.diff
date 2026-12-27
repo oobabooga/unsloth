@@ -1,0 +1,902 @@
+diff --git a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+index 703e6204a71..f70788ae5c0 100644
+--- a/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
++++ b/studio/backend/core/inference/diffusion_int8_attention_dispatch.py
+@@ -971,7 +971,9 @@ def _auto_skip_reason(
+     if name == LTX2_DIT:
+         if not ltx2_rocm_enabled():
+             return f"{LTX2_ROCM_ENV}=0"
+-        if getattr(pipe, "_unsloth_ltx25_upsampler", None) is None:
++        if getattr(pipe, "_unsloth_ltx25_upsampler", None) is None or getattr(
++            pipe, "_unsloth_ltx25_dev", False
++        ):
+             return "only the full-size stage of the two-stage recipe takes it, and this load has one stage"
+         if not _ltx2_int8(dit, index):
+             return "no measurement switched it on for these weights on this card"
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 519d6227ea5..4096b210ca7 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -3027,6 +3027,22 @@ def _ltx25_dev_load(
+     return ltx25_is_dev(gguf_filename, repo_id)
+ 
+ 
++def _ltx25_refines(fam: Any, kind: Optional[str], loras: Any) -> bool:
++    """A dev GGUF with only the distilled LoRA draws in two passes, so the load also needs the latent upscaler."""
++    if getattr(fam, "name", None) != "ltx-2.5" or kind != "gguf" or not loras:
++        return False
++    from .video_ltx25 import dev_refine_lora
++
++    return dev_refine_lora(loras)
++
++
++def _suggested_video_lora(state: Any) -> Optional[str]:
++    if getattr(getattr(state, "family", None), "name", None) != "ltx-2.5":
++        return None
++    from .video_ltx25 import suggested_lora
++    return suggested_lora(state)
++
++
+ def _stop_ltx25_encoder(client: Any) -> None:
+     if client is None:
+         return
+@@ -9971,7 +9987,7 @@ class VideoBackend:
+                 kwargs.get("gguf_filename"),
+                 kwargs["repo_id"],
+                 kwargs.get("display_repo_id"),
+-            )
++            ) and not _ltx25_refines(fam, kind, video_lora.active_specs(kwargs.get("loras")))
+             from .video_minimax_h3 import is_h3_native
+ 
+             if is_h3_native(fam, kind):
+@@ -13024,8 +13040,10 @@ class VideoBackend:
+             return plan
+         base = repo_id if kind == "pipeline" else resolve_video_base_repo(fam, base_repo, repo_id)
+         h3_task = _h3_single_file_task(fam, kind, gguf_filename, h3_task)
+-        # A dev LTX-2.5 load is single stage and never opens the latent upsampler.
+-        ltx25_dev = _ltx25_dev_load(fam, kind, gguf_filename, repo_id, display_repo_id)
++        # A dev LTX-2.5 load is single stage and never opens the latent upsampler, unless its distilled LoRA refines.
++        ltx25_dev = _ltx25_dev_load(
++            fam, kind, gguf_filename, repo_id, display_repo_id
++        ) and not _ltx25_refines(fam, kind, video_lora.active_specs(loras))
+         if allow_device_probe and self._ltx25_te_bf16_auto(
+             fam,
+             kind,
+@@ -14490,7 +14508,8 @@ class VideoBackend:
+             repo_id if kind == "pipeline" else base,
+             allow_hub = not local_files_only,
+             token = hf_token,
+-            dev = _ltx25_dev_load(fam, kind, gguf_filename, repo_id, display_repo_id),
++            dev = _ltx25_dev_load(fam, kind, gguf_filename, repo_id, display_repo_id)
++            and not _ltx25_refines(fam, kind, baked_loras),
+         )
+         mib_per_gb = 1000.0**3 / (1024.0 * 1024.0)
+         # The bf16 size entry overstates a hosted fp8 text encoder, so scale its budget.
+@@ -15122,7 +15141,7 @@ class VideoBackend:
+             )
+ 
+         ltx25_client = None
+-        ltx25_dev = False
++        ltx25_dev = ltx25_refine = False
+         ltx25_encoder_on_card = False
+ 
+         def _start_ltx25_encoder() -> None:
+@@ -15178,6 +15197,7 @@ class VideoBackend:
+ 
+         if fam.name == "ltx-2.5":
+             ltx25_dev = _ltx25_dev_load(fam, kind, gguf_filename, repo_id, display_repo_id)
++            ltx25_refine = ltx25_dev and _ltx25_refines(fam, kind, baked_loras)
+             _start_ltx25_encoder()
+ 
+         from .ltx2_import_compat import ensure_ltx2_pipelines_importable, is_ltx2_pipeline_class
+@@ -15488,7 +15508,7 @@ class VideoBackend:
+                 fetch_repo = _base_fetch_repo,
+                 revision = _base_fetch_revision,
+                 local_files_only = local_files_only,
+-                ltx25_dev = ltx25_dev,
++                ltx25_dev = ltx25_dev and not ltx25_refine,
+             )
+         if ltx25_client is not None:
+             from .video_ltx25 import LTX25_NONE_COMPONENTS
+@@ -15867,6 +15887,7 @@ class VideoBackend:
+                 hf_token = hf_token,
+                 cache_dir = hub_cache_dir(),
+                 local_files_only = local_files_only,
++                refine = ltx25_refine,
+             )
+ 
+         if _load_token is not None and _load_token != self._load_token:
+@@ -20706,10 +20727,14 @@ class VideoBackend:
+                         decide as ltx25_fused_decide,
+                         extra_rows_mib as ltx25_fused_extra_mib,
+                     )
++                    from .video_ltx25 import dev_two_pass
++
++                    # Only the half-size pass is guided when the distilled LoRA refines.
++                    guided_scale = 2 if dev_two_pass(state.pipe) else 1
+                     ltx25_fused = ltx25_fused_decide(
+                         state,
+-                        width = width,
+-                        height = height,
++                        width = width // guided_scale,
++                        height = height // guided_scale,
+                         frames = frames,
+                         steps = steps,
+                         # CFG off has its own verdict key: older verdicts there timed the sound's negative row too.
+@@ -21570,10 +21595,10 @@ class VideoBackend:
+                 ltx25_render_call = None
+                 if fam.name == "ltx-2.5":
+                     from .video_ltx2 import ensure_recompile_limit as ltx25_recompile_limit
+-                    from .video_ltx25 import render as ltx25_render, stage_steps
++                    from .video_ltx25 import dev_two_pass, render as ltx25_render, stage_steps
+ 
+                     ltx25_dev = bool(getattr(pipe, "_unsloth_ltx25_dev", False))
+-                    steps = sum(stage_steps(steps, dev = ltx25_dev))
++                    steps = sum(stage_steps(steps, dev = ltx25_dev, refine = dev_two_pass(pipe)))
+                     ltx25_recompile_limit()
+ 
+                     ltx25_image = (
+@@ -23515,6 +23540,7 @@ class VideoBackend:
+             "lora_fuse": video_lora.lora_fuse_status(getattr(state, "pipe", None)),
+             "lora_strength_in_place": video_lora.strength_in_place(getattr(state, "pipe", None)),
+             "switchable_loras": video_lora.switchable_loras(getattr(state, "pipe", None)),
++            "suggested_lora": _suggested_video_lora(state),
+             # Structural refusal only (kind, two experts); the transformer_quant refusal depends on the next load.
+             "lora_refusal": video_lora.load_refusal(fam, state.kind, None),
+             **_nvfp4_backend_fields(_video_transformer_quant_backend(state), owner = self),
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index a0c794a4fdc..96cc666a481 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ import contextlib
+ import os
+ import queue as _queue
++import re
+ import sys
+ import threading
+ import time
+@@ -35,6 +36,11 @@ LTX25_STAGE1_SIGMAS: tuple[float, ...] = (
+     0.421875,
+ )
+ LTX25_STAGE2_SIGMAS: tuple[float, ...] = (0.85, 0.725, 0.421875)
++# Lightricks' ti2vid_two_stages.py: the full DiT draws at half size, then its distilled LoRA refines unguided.
++LTX25_DEV_STAGE2_SIGMAS: tuple[float, ...] = (0.909375, 0.725, 0.421875)
++DEV_TWO_STAGE_ENV = "UNSLOTH_LTX25_DEV_TWO_STAGE"
++LTX25_DISTILLED_LORA = "Lightricks/LTX-2.5:loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors"
++_DISTILLED_LORA = re.compile(r"(?<![a-z0-9])distill(?:ed)?[-_ ]?lora")
+ LTX25_IMAGE_CRF = 18
+ LTX25_STAGE1_IMAGE_STRENGTH = 0.7
+ LTX25_STAGE2_IMAGE_STRENGTH = 1.0
+@@ -204,6 +210,54 @@ def two_stage_enabled() -> bool:
+     return (os.environ.get(TWO_STAGE_ENV) or "").strip().lower() not in _OFF
+ 
+ 
++def dev_refine_lora(loras: Any) -> bool:
++    """Whether these LoRAs, ``(id, weight)`` or resolved ``(name, path, weight)``, are the distilled one alone."""
++    if not two_stage_enabled() or (os.environ.get(DEV_TWO_STAGE_ENV) or "").strip().lower() in _OFF:
++        return False
++    loras = [tuple(entry) for entry in loras or ()]
++    if len(loras) != 1:
++        return False
++    if len(loras[0]) == 2:
++        return bool(_DISTILLED_LORA.search(str(loras[0][0]).lower()))
++    path = str(loras[0][1])
++    if not _DISTILLED_LORA.search(Path(path).name.lower()):
++        return False
++    from .diffusion_lora import lora_file_keys
++
++    # A style LoRA made for the distilled model can carry its name, but leaves the output layer alone.
++    return any(re.search(r"(?:^|\.)proj_out\.lora_", key) for key in lora_file_keys(path))
++
++
++def dev_two_pass(pipe: Any) -> bool:
++    """A dev load whose distilled LoRA is on and can be switched between the passes."""
++    from .video_lora import LORAS_ATTR, SIDE_BRANCH_SOURCE_ATTR
++    return bool(
++        getattr(pipe, "_unsloth_ltx25_dev", False)
++        and getattr(pipe, "_unsloth_ltx25_upsampler", None) is not None
++        and getattr(pipe, SIDE_BRANCH_SOURCE_ATTR, None) is not None
++        and len(getattr(pipe, LORAS_ATTR, ()) or ()) == 1
++    )
++
++
++def suggested_lora(state: Any) -> Optional[str]:
++    """The LoRA that lets this loaded dev GGUF draw in two passes, None when it holds a LoRA or cannot."""
++    from .diffusion_layer_split_plan import is_layer_split
++    from .video_lora import held_loras, load_refusal
++
++    pipe, fam = getattr(state, "pipe", None), getattr(state, "family", None)
++    if (
++        getattr(state, "kind", None) != "gguf"
++        or not getattr(pipe, "_unsloth_ltx25_dev", False)
++        or not dev_refine_lora([(LTX25_DISTILLED_LORA, 1.0)])
++        or load_refusal(fam, "gguf", None) is not None
++        or held_loras(pipe)
++        or getattr(getattr(pipe, "transformer", None), "_unsloth_cfg_router", None) is not None
++        or is_layer_split(pipe)
++    ):
++        return None
++    return LTX25_DISTILLED_LORA
++
++
+ def ancestral_enabled() -> bool:
+     return (os.environ.get(SAMPLER_ENV) or "").strip().lower() != "euler"
+ 
+@@ -2444,22 +2498,29 @@ def attach_to_pipeline(
+     hf_token: Optional[str],
+     cache_dir: Optional[str],
+     local_files_only: bool,
++    refine: bool = False,
+ ) -> None:
+     """The latent upsampler is held beside the pipe so the memory plan skips it."""
+     install_remote_encode_prompt(pipe, client)
+     pipe._unsloth_ltx25_dev = bool(dev)
+     pipe._unsloth_ltx25_sampler = prepare_scheduler(pipe, dev = dev)
+-    pipe._unsloth_ltx25_upsampler = (
+-        load_latent_upsampler(
++    pipe._unsloth_ltx25_upsampler = None
++    if dev and not refine or not two_stage_enabled():
++        return
++    try:
++        pipe._unsloth_ltx25_upsampler = load_latent_upsampler(
+             base_repo,
+             torch_dtype = torch_dtype,
+             hf_token = hf_token,
+             cache_dir = cache_dir,
+             local_files_only = local_files_only,
+         )
+-        if not dev and two_stage_enabled()
+-        else None
+-    )
++    except Exception as exc:  # noqa: BLE001 -- a dev load also renders in one pass
++        if not dev:
++            raise
++        logger.warning(
++            "video.ltx25: no latent upscaler, so the full model draws in one pass: %s", exc
++        )
+ 
+ 
+ def make_ancestral_scheduler(base_scheduler: Any) -> Any:
+@@ -2601,12 +2662,58 @@ def _guidance_off(call_params: Any) -> dict[str, float]:
+     return {k: v for k, v in keys.items() if k in call_params}
+ 
+ 
+-def stage_steps(steps: int, *, dev: bool) -> tuple[int, int]:
++def stage_steps(
++    steps: int,
++    *,
++    dev: bool,
++    refine: bool = False,
++) -> tuple[int, int]:
++    if refine:
++        return int(steps), len(LTX25_DEV_STAGE2_SIGMAS)
+     if dev or not two_stage_enabled():
+         return int(steps), 0
+     return int(steps), len(LTX25_STAGE2_SIGMAS)
+ 
+ 
++@contextlib.contextmanager
++def _lora_off(pipe: Any):
++    from .diffusion_cuda_graph import reset_all
++    from .video_lora import skip_side_branch_
++
++    def switch(off: bool) -> None:
++        if skip_side_branch_(pipe.transformer, off = off):
++            reset_all(getattr(pipe, "_unsloth_cuda_graphs", ()))
++
++    try:
++        switch(True)
++        yield
++    finally:
++        switch(False)
++
++
++@contextlib.contextmanager
++def _guided_encode(runner: Any, guided: bool):
++    """Serves an unguided pass from the guided pass's encode, so the text encoder does not run again."""
++    if not guided:
++        yield
++        return
++    encode = runner.encode_prompt
++
++    def encode_prompt(
++        *args: Any,
++        do_classifier_free_guidance: bool = True,
++        **kwargs: Any,
++    ) -> Any:
++        out = encode(*args, do_classifier_free_guidance = True, **kwargs)
++        return out if do_classifier_free_guidance else (*out[:2], None, None)
++
++    runner.encode_prompt = encode_prompt
++    try:
++        yield
++    finally:
++        runner.encode_prompt = encode
++
++
+ def render(
+     pipe: Any,
+     kwargs: dict[str, Any],
+@@ -3151,31 +3258,32 @@ def _render(
+         ):
+             return runner(**params)
+ 
+-    if dev:
++    def _dev_pass(dev_width: int, dev_height: int, **output: Any) -> Any:
+         from .video_ltx2 import ltx2_dev_guidance_kwargs
+ 
+         call = ltx2_dev_guidance_kwargs(call_params, base.get("guidance_scale"))
+-        call.update(base, width = width, height = height, num_inference_steps = steps)
+-        call.update(_conditions(1.0))
++        call.update(base, width = dev_width, height = dev_height, num_inference_steps = steps)
++        call.update(_conditions(1.0), **output)
+         cb = _callback(0)
+         if cb is not None:
+             call["callback_on_step_end"] = cb
+-        _keep(width, height, frames)
++        _keep(dev_width, dev_height, frames)
+         from .video_ltx25_fused_guidance import dev_guidance
+         from .video_ltx25_stg_prefix import stg_prefix_reuse
+ 
+-        with (
+-            dev_guidance(
+-                runner,
+-                call,
+-                logger,
+-                decision = fused_decision if isinstance(fused_decision, dict) else None,
+-                separate = (functools.partial(stg_prefix_reuse, speed_mode = speed_mode),),
+-            ),
+-            reuse_connector_outputs(runner, pipe, again = False),
++        with dev_guidance(
++            runner,
++            call,
++            logger,
++            decision = fused_decision if isinstance(fused_decision, dict) else None,
++            separate = (functools.partial(stg_prefix_reuse, speed_mode = speed_mode),),
+         ):
+             return _call(call)
+ 
++    if dev and not dev_two_pass(pipe):
++        with reuse_connector_outputs(runner, pipe, again = False):
++            return _dev_pass(width, height)
++
+     distilled_sigmas = steps == len(LTX25_STAGE1_SIGMAS)
+     guidance_off = _guidance_off(call_params)
+     if not two_stage_enabled():
+@@ -3201,26 +3309,32 @@ def _render(
+ 
+     with encode_once(runner), reuse_connector_outputs(runner, pipe):
+         half_w, half_h = width // 2, height // 2
+-        stage1 = dict(
+-            base,
+-            width = half_w,
+-            height = half_h,
+-            output_type = "latent",
+-            return_dict = False,
+-            **guidance_off,
+-        )
+-        if distilled_sigmas:
+-            stage1["sigmas"] = list(LTX25_STAGE1_SIGMAS)
+-        else:
+-            stage1["num_inference_steps"] = steps
+-        stage1.update(_conditions(LTX25_STAGE1_IMAGE_STRENGTH))
+-        cb = _callback(0)
+-        if cb is not None:
+-            stage1["callback_on_step_end"] = cb
+-        _keep(half_w, half_h, frames)
+         companions = (getattr(pipe, "connectors", None), upsampler)
+-        with ltx23_verbatim_sigmas(pipe), hold_denoiser_between_calls(pipe, runner, companions):
+-            video_latents, audio_latents = _call(stage1)
++        if dev:
++            with _lora_off(pipe), hold_denoiser_between_calls(pipe, runner, companions):
++                video_latents, audio_latents = _dev_pass(
++                    half_w, half_h, output_type = "latent", return_dict = False
++                )
++        else:
++            stage1 = dict(
++                base,
++                width = half_w,
++                height = half_h,
++                output_type = "latent",
++                return_dict = False,
++                **guidance_off,
++            )
++            if distilled_sigmas:
++                stage1["sigmas"] = list(LTX25_STAGE1_SIGMAS)
++            else:
++                stage1["num_inference_steps"] = steps
++            stage1.update(_conditions(LTX25_STAGE1_IMAGE_STRENGTH))
++            cb = _callback(0)
++            if cb is not None:
++                stage1["callback_on_step_end"] = cb
++            _keep(half_w, half_h, frames)
++            with ltx23_verbatim_sigmas(pipe), hold_denoiser_between_calls(pipe, runner, companions):
++                video_latents, audio_latents = _call(stage1)
+         _check_stop()
+ 
+         with torch.inference_mode() if torch.is_inference_mode_enabled() else torch.no_grad():
+@@ -3262,20 +3376,24 @@ def _render(
+                     upsampler.to(home)
+         _check_stop()
+ 
++        stage2_sigmas = LTX25_DEV_STAGE2_SIGMAS if dev else LTX25_STAGE2_SIGMAS
+         stage2 = dict(
+             base,
+             width = half_w * 2,
+             height = half_h * 2,
+             latents = upsampled,
+             audio_latents = audio_latents,
+-            sigmas = list(LTX25_STAGE2_SIGMAS),
+-            noise_scale = LTX25_STAGE2_SIGMAS[0],
++            sigmas = list(stage2_sigmas),
++            noise_scale = stage2_sigmas[0],
+             **guidance_off,
+         )
++        guided = dev and float(base.get("guidance_scale") or 0) > 1
++        if dev:
++            stage2["guidance_scale"] = 1.0
+         stage2.update(_conditions(LTX25_STAGE2_IMAGE_STRENGTH))
+         cb = _callback(steps)
+         if cb is not None:
+             stage2["callback_on_step_end"] = cb
+         _keep(half_w * 2, half_h * 2, frames)
+-        with ltx23_verbatim_sigmas(pipe):
++        with ltx23_verbatim_sigmas(pipe), _guided_encode(runner, guided):
+             return _call(stage2)
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 18563d73947..6dde4d85ef5 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -9275,6 +9275,10 @@ class VideoStatusResponse(BaseModel):
+         description = "Ids of the LoRAs in this build that a load can leave out or bring back, in this order, without a "
+         "reload; empty when it cannot",
+     )
++    suggested_lora: Optional[str] = Field(
++        None,
++        description = "Id of a LoRA that makes this loaded model much faster, null without one or while it holds a LoRA",
++    )
+     lora_refusal: Optional[str] = Field(
+         None,
+         description = "Why a reload of this model with VideoLoadRequest.loras would be refused (GGUF or "
+diff --git a/studio/backend/tests/test_video_ltx25_dev_two_pass.py b/studio/backend/tests/test_video_ltx25_dev_two_pass.py
+new file mode 100644
+index 00000000000..1e7b878af69
+--- /dev/null
++++ b/studio/backend/tests/test_video_ltx25_dev_two_pass.py
+@@ -0,0 +1,363 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The full LTX-2.5 model with Lightricks' distilled LoRA: a guided pass at half size, then three unguided steps."""
++
++from __future__ import annotations
++
++import functools
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++pytest.importorskip("gguf")
++pytest.importorskip("peft")
++from safetensors.torch import save_file  # noqa: E402
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import core.inference.video as video_mod  # noqa: E402
++import test_video_batch_ltx25 as ltx  # noqa: E402
++from core.inference import video_lora, video_ltx25  # noqa: E402
++from core.inference.video_ltx2 import ltx2_dev_guidance_kwargs  # noqa: E402
++from test_video_backend import (  # noqa: E402, F401 - fixtures by name
++    _FakePipe,
++    _FakeTransformer,
++    _pin_video_fetch_to_the_named_repo,
++    fake_runtime,
++)
++from test_video_batch_ltx25 import saved  # noqa: E402, F401
++from test_video_gguf_lora import _family, _pack  # noqa: E402
++
++DISTILLED = "ltx-2.5-22b-distilled-lora-450-bf16.safetensors"
++SHAPE = dict(width = 128, height = 128, num_frames = 9, fps = 24)
++ASK = dict(prompt = "a boat on a lake", negative_prompt = "blurry", steps = 4, guidance = 3.0, seed = 7)
++REFINE = [0.909375, 0.725, 0.421875]
++
++
++@pytest.fixture(autouse = True)
++def _wide(monkeypatch):
++    monkeypatch.delenv("UNSLOTH_LTX25_DEV_TWO_STAGE", raising = False)
++    monkeypatch.setenv(video_ltx25.TWO_STAGE_ENV, "1")
++    real = ltx._ltx2_modules()
++
++    def modules():
++        got = types.SimpleNamespace(**vars(real))
++        got.transformer = lambda **k: real.transformer(
++            **{**k, "attention_head_dim": 32, "cross_attention_dim": 64}
++        )
++        return got
++
++    monkeypatch.setattr(ltx, "_ltx2_modules", modules)
++
++
++def _write(
++    path,
++    dit,
++    output_layer = True,
++):
++    g = torch.Generator().manual_seed(3)
++    state = {}
++    for name, lin in dit.named_modules():
++        if isinstance(lin, torch.nn.Linear) and (
++            name.startswith("transformer_blocks.") or (name == "proj_out" and output_layer)
++        ):
++            key = f"diffusion_model.{name}"
++            state[f"{key}.lora_A.weight"] = torch.randn(4, lin.in_features, generator = g) * 0.2
++            state[f"{key}.lora_B.weight"] = torch.randn(lin.out_features, 4, generator = g) * 0.2
++    save_file(state, str(path))
++    return str(path)
++
++
++def _dev(
++    monkeypatch,
++    files = (),
++    calls = None,
++):
++    """A dev GGUF load as ``load_pipeline`` leaves it, with these LoRA files at strength 1."""
++    backend = ltx._backend(monkeypatch, [] if calls is None else calls)
++    pipe = backend._state.pipe
++    pipe._unsloth_ltx25_dev = True
++    video_ltx25.prepare_scheduler(pipe, dev = True)
++    _pack(pipe.transformer.transformer_blocks)
++    if files:
++        specs = [(Path(f).name, 1.0) for f in files]
++        baked = tuple((Path(f).stem, f, 1.0, None) for f in files)
++        if not getattr(video_mod, "_ltx25_refines", lambda *a: True)(
++            _family("ltx-2.5"), "gguf", baked
++        ):
++            pipe._unsloth_ltx25_upsampler = None
++        video_mod.VideoBackend._bake_video_loras(
++            pipe, baked, specs, fam = _family("ltx-2.5"), packed = True
++        )
++        video_lora.record_packed_source(pipe, ("asked",), specs, list(files))
++    else:
++        pipe._unsloth_ltx25_upsampler = None
++    return backend
++
++
++def _watch(pipe):
++    seen = []
++
++    def note(_module, _args, kwargs):
++        layer = pipe.transformer.transformer_blocks[0].attn1.to_q
++        on = hasattr(layer, "lora_B") and not layer.disable_adapters
++        seen.append((*map(int, kwargs["hidden_states"].shape[:2]), on))
++
++    pipe.transformer.register_forward_pre_hook(note, with_kwargs = True)
++    return seen
++
++
++def _render(backend, saved, video_id, **changed):
++    backend.begin_generate(video_id = video_id, **SHAPE, **{**ASK, **changed})
++    ltx._wait_idle(backend)
++    return ltx._clip(saved, video_id)
++
++
++def _by_hand(monkeypatch, path):
++    """diffusers' "Stage 2 with the distilled LoRA" for LTX-2.5: one pipeline without the LoRA, one with it."""
++    from core.inference.video_ltx2 import ltx23_verbatim_sigmas
++
++    first = _dev(monkeypatch)._state.pipe
++    second = _dev(monkeypatch, [path])._state.pipe
++    g = torch.Generator().manual_seed(ASK["seed"])
++    text = dict(prompt = ASK["prompt"], negative_prompt = ASK["negative_prompt"], generator = g)
++    clip = dict(num_frames = SHAPE["num_frames"], frame_rate = float(SHAPE["fps"]), return_dict = False)
++    import inspect
++
++    guided = ltx2_dev_guidance_kwargs(
++        inspect.signature(type(first).__call__).parameters, ASK["guidance"]
++    )
++    video, audio = first(
++        **text,
++        **clip,
++        **{**guided, "guidance_scale": ASK["guidance"]},
++        width = SHAPE["width"] // 2,
++        height = SHAPE["height"] // 2,
++        num_inference_steps = ASK["steps"],
++        output_type = "latent",
++    )
++    with torch.no_grad(), ltx23_verbatim_sigmas(second):
++        return second(
++            **text,
++            **clip,
++            width = SHAPE["width"],
++            height = SHAPE["height"],
++            latents = second._unsloth_ltx25_upsampler(video),
++            audio_latents = audio,
++            sigmas = REFINE,
++            noise_scale = REFINE[0],
++            guidance_scale = 1.0,
++            stg_scale = 0.0,
++            modality_scale = 1.0,
++            guidance_rescale = 0.0,
++            audio_guidance_scale = 1.0,
++            audio_stg_scale = 0.0,
++            audio_modality_scale = 1.0,
++            audio_guidance_rescale = 0.0,
++            output_type = "np",
++        )
++
++
++def test_a_clip_is_the_makers_two_passes(monkeypatch, saved, tmp_path):  # noqa: F811
++    import numpy as np
++
++    calls = []
++    path = _write(tmp_path / DISTILLED, ltx._tiny_ltx25([]).transformer)
++    backend = _dev(monkeypatch, [path], calls)
++    seen = _watch(backend._state.pipe)
++    from core.inference import video_ltx25_fused_guidance as fused
++
++    guided, decide = [], fused.decide
++    monkeypatch.setattr(
++        fused,
++        "decide",
++        lambda state, **k: guided.append((k["width"], k["height"])) or decide(state, **k),
++    )
++    frames, audio = _render(backend, saved, "studio")
++    # A speed verdict for the guided pass belongs to the size it is drawn at.
++    assert guided == [(SHAPE["width"] // 2, SHAPE["height"] // 2)]
++    half = [(tokens, on) for _rows, tokens, on in seen[:-3]]
++    full = [(rows, tokens, on) for rows, tokens, on in seen[-3:]]
++    assert half and set(half) == {(full[0][1] // 4, False)}
++    assert full == [(1, full[0][1], True)] * 3
++    assert len(calls) == 1, "the text encoder ran again for the second pass"
++    assert backend.status()["loaded"] and backend._gen.get("error") is None
++    want, sound = _by_hand(monkeypatch, path)
++    want = np.asarray(want)[0]
++    want = (
++        (want * 255).round().astype(np.int16) if want.dtype.kind == "f" else want.astype(np.int16)
++    )
++    assert np.abs(np.asarray(frames).astype(np.int16) - want).max() <= 1
++    assert np.allclose(np.asarray(audio).squeeze(), np.asarray(sound).squeeze(), atol = 1e-4)
++    # The LoRA is on again for the next clip's second pass.
++    seen.clear()
++    _render(backend, saved, "again")
++    assert [on for *_x, on in seen] == [False] * (len(seen) - 3) + [True] * 3
++
++
++def test_a_start_picture_is_held_in_both_passes(monkeypatch, saved, tmp_path):  # noqa: F811
++    from test_video_batch_ltx25_i2v import RED
++
++    monkeypatch.setattr(video_ltx25, "LTX25_FIRST_FRAME_LONG_EDGE", 128)
++    path = _write(tmp_path / DISTILLED, ltx._tiny_ltx25([]).transformer)
++    backend = _dev(monkeypatch, [path])
++    seen, held = _watch(backend._state.pipe), []
++    condition = video_ltx25.condition_pipe(backend._state.pipe)
++    call = type(condition).__call__
++
++    @functools.wraps(call)
++    def noted(self, *args, **kwargs):
++        held.append((kwargs["width"], kwargs["conditions"][0].strength))
++        return call(self, *args, **kwargs)
++
++    monkeypatch.setattr(type(condition), "__call__", noted)
++    _render(backend, saved, "picture", first_frame = RED)
++    assert held == [(64, 1.0), (128, 1.0)]
++    assert [on for *_x, on in seen] == [False] * (len(seen) - 3) + [True] * 3
++
++
++@pytest.mark.parametrize("case", ["plain", "off", "style", "named", "two", "switch"])
++def test_other_dev_loads_keep_one_pass(monkeypatch, saved, tmp_path, case):  # noqa: F811
++    dit = ltx._tiny_ltx25([]).transformer
++    distilled = _write(tmp_path / DISTILLED, dit)
++    style = _write(tmp_path / "ltx-2.5-paper-cut.safetensors", dit, output_layer = False)
++    # A style LoRA trained on the distilled model leaves the output layer alone.
++    named = _write(
++        tmp_path / "paper-cut-ltx-2.5-distilled-lora.safetensors", dit, output_layer = False
++    )
++    if case == "switch":
++        monkeypatch.setenv("UNSLOTH_LTX25_DEV_TWO_STAGE", "0")
++    files = dict(plain = [], style = [style], named = [named], two = [distilled, style])
++    backend = _dev(monkeypatch, files.get(case, [distilled]))
++    pipe = backend._state.pipe
++    if case == "off":
++        assert video_lora.skip_side_branch_(pipe.transformer, off = True)
++        video_lora.mark_baked(pipe, (), [(DISTILLED, 0.0)])
++    seen = _watch(pipe)
++    _render(backend, saved, case)
++    assert len({tokens for _rows, tokens, _on in seen}) == 1
++    assert {on for *_x, on in seen} == {case not in ("plain", "off")}
++
++
++@pytest.mark.parametrize("name", [DISTILLED, "ltx-2.5-paper-cut.safetensors", None])
++def test_the_load_brings_the_upscaler_with_the_distilled_lora(
++    fake_runtime, monkeypatch, tmp_path, name
++):  # noqa: F811
++    from core.inference import video_ltx25_qk_rope, video_ltx25_stg_gates
++
++    monkeypatch.setattr(video_ltx25_qk_rope, "install_ltx2_fused_qk_rope", lambda *a, **k: 0)
++    monkeypatch.setattr(video_ltx25_stg_gates, "install_ltx2_stg_gates", lambda *a, **k: 0)
++    monkeypatch.setattr(video_mod, "apply_memory_plan", lambda *a, **k: ("none", False))
++    dit = _FakeTransformer()
++    monkeypatch.setattr(_FakePipe, "transformer", dit, raising = False)
++    monkeypatch.setattr(video_ltx25, "load_ltx25_transformer", lambda *a, **k: dit)
++    refines, planned = [], []
++    monkeypatch.setattr(
++        video_ltx25,
++        "attach_to_pipeline",
++        lambda *_a, **k: refines.append((k["dev"], bool(k.get("refine")))),
++    )
++    fetch = video_mod.VideoBackend._predownload_base
++    monkeypatch.setattr(
++        video_mod.VideoBackend,
++        "_predownload_base",
++        lambda self, *a, **k: planned.append(k.get("ltx25_dev")) or fetch(self, *a, **k),
++    )
++    path = str(tmp_path / (name or "none.safetensors"))
++    Path(path).write_bytes(b"factors")
++    layer = "proj_out" if name == DISTILLED else "transformer_blocks.0.attn1.to_q"
++    # The runtime's stand-in torch reads no safetensors header.
++    monkeypatch.setattr(
++        "core.inference.diffusion_lora.lora_file_keys",
++        lambda source, *a: [f"diffusion_model.{layer}.lora_A.weight"],
++    )
++    monkeypatch.setattr(
++        video_lora, "resolve", lambda specs, **k: ((Path(path).stem, path, 1.0, None),)
++    )
++    monkeypatch.setattr(
++        video_lora,
++        "bake_into_module_",
++        lambda module, *a, **k: monkeypatch.setattr(
++            module, video_lora.SIDE_BRANCH_ATTR, 1, raising = False
++        )
++        or 1,
++    )
++    (tmp_path / "ltx-2.5-22b-dev-Q4_K_M.gguf").write_bytes(b"weights")
++    status = video_mod.VideoBackend().load_pipeline(
++        str(tmp_path),
++        gguf_filename = "ltx-2.5-22b-dev-Q4_K_M.gguf",
++        base_repo = "Lightricks/LTX-2.5-Diffusers",
++        family_override = "ltx-2.5",
++        loras = [(name, 1.0)] if name else None,
++    )
++    assert status["loaded"] and status["defaults"]["steps"] == 30
++    assert refines == [(True, name == DISTILLED)]
++    assert set(planned) <= {name != DISTILLED}
++
++
++def test_a_missing_upscaler_leaves_the_one_pass(monkeypatch):
++    pipe = ltx._tiny_ltx25([])
++    monkeypatch.setattr(video_ltx25, "install_remote_encode_prompt", lambda *a: None)
++    loaded = dict(
++        base_repo = "base", torch_dtype = None, hf_token = None, cache_dir = None, local_files_only = True
++    )
++
++    def attach(result, **kwargs):
++        def load(*_a, **_k):
++            if isinstance(result, Exception):
++                raise result
++            return result
++
++        monkeypatch.setattr(video_ltx25, "load_latent_upsampler", load)
++        video_ltx25.attach_to_pipeline(pipe, None, **loaded, **kwargs)
++        return pipe._unsloth_ltx25_upsampler
++
++    assert attach("upscaler", dev = True, refine = True) == "upscaler"
++    assert attach("upscaler", dev = True) is None
++    assert attach("upscaler", dev = False) == "upscaler"
++    assert attach(OSError("no such folder"), dev = True, refine = True) is None
++    with pytest.raises(OSError):
++        attach(OSError("no such folder"), dev = False)
++
++
++def test_the_download_plan_reads_the_name(monkeypatch):
++    fam = _family("ltx-2.5")
++    asked = [(f"Lightricks/LTX-2.5:loras/{DISTILLED}", 1.0)]
++    assert video_mod._ltx25_refines(fam, "gguf", asked)
++    assert not video_mod._ltx25_refines(fam, "pipeline", asked)
++    assert not video_mod._ltx25_refines(_family("ltx-2"), "gguf", asked)
++    assert not video_mod._ltx25_refines(fam, "gguf", [])
++    assert video_ltx25.stage_steps(30, dev = True) == (30, 0)
++    assert video_ltx25.stage_steps(30, dev = True, refine = True) == (30, 3)
++
++
++def test_the_page_names_the_lora_only_where_it_helps(monkeypatch, tmp_path):
++    state = lambda backend: types.SimpleNamespace(  # noqa: E731
++        kind = "gguf", family = _family("ltx-2.5"), pipe = backend._state.pipe
++    )
++    plain = state(_dev(monkeypatch))
++    name = video_ltx25.LTX25_DISTILLED_LORA
++    assert video_ltx25.suggested_lora(plain) == name
++    # What the page adds is what the load refines with.
++    assert video_mod._ltx25_refines(plain.family, "gguf", [(name, 1.0)])
++    held = _write(tmp_path / "ltx-2.5-paper-cut.safetensors", ltx._tiny_ltx25([]).transformer)
++    assert video_ltx25.suggested_lora(state(_dev(monkeypatch, [held]))) is None
++    plain.kind = "pipeline"
++    assert video_ltx25.suggested_lora(plain) is None
++    plain.kind, plain.pipe._unsloth_ltx25_dev = "gguf", False
++    assert video_ltx25.suggested_lora(plain) is None
++    plain.pipe._unsloth_ltx25_dev = True
++    monkeypatch.setenv("UNSLOTH_LTX25_DEV_TWO_STAGE", "0")
++    assert video_ltx25.suggested_lora(plain) is None
++
++
++def test_every_size_of_the_family_halves_to_a_size_the_model_takes():
++    for size in _family("ltx-2.5").resolution_presets:
++        assert all(side // 2 % 32 == 0 for side in size), size
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 024eaf4b811..52ad7007f4e 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -107,6 +107,7 @@ export interface VideoStatus {
+   lora_fuse?: string | null;
+   lora_strength_in_place?: boolean;
+   switchable_loras?: string[];
++  suggested_lora?: string | null;
+   multi_gpu?: MultiGpuStatus | null;
+ }
+ 
+diff --git a/studio/frontend/src/features/video/video-lora-field.tsx b/studio/frontend/src/features/video/video-lora-field.tsx
+index 0f687c80eb7..b180b3dcbae 100644
+--- a/studio/frontend/src/features/video/video-lora-field.tsx
++++ b/studio/frontend/src/features/video/video-lora-field.tsx
+@@ -23,6 +23,7 @@ export function VideoLoraField({
+   baked,
+   reloadNeeded,
+   strengthOnly = false,
++  suggested,
+   reloadDisabled,
+   onReload,
+ }: {
+@@ -32,6 +33,7 @@ export function VideoLoraField({
+   baked: readonly string[];
+   reloadNeeded: boolean;
+   strengthOnly?: boolean;
++  suggested?: string | null;
+   reloadDisabled: boolean;
+   onReload: () => void;
+ }) {
+@@ -106,6 +108,27 @@ export function VideoLoraField({
+             />
+           </div>
+         ))}
++        {suggested && selection.length === 0 && (
++          <div
++            className="flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground"
++            data-testid="video-suggested-lora"
++          >
++            <span>
++              With Lightricks' distilled LoRA, this full model draws a clip about 4 times as fast (16
++              instead of 65 minutes at 1280x704 on a Ryzen AI Max). It is an 8.9 GB download, and you
++              accept its terms on Hugging Face first.
++            </span>
++            <Button
++              type="button"
++              size="sm"
++              variant="secondary"
++              className="shrink-0 text-xs"
++              onClick={() => onSelectionChange([{ id: suggested, weight: 1 }])}
++            >
++              Add it
++            </Button>
++          </div>
++        )}
+         {selection.length < MAX_VIDEO_LORAS && (
+           <div className="flex gap-2">
+             <LoraAddMenu
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 7772cf10e65..24bb9dd9a3d 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -5509,6 +5509,7 @@ function VideoGenerator({
+               baked={bakedVideoLoraLabels(status)}
+               reloadNeeded={loraReloadNeeded}
+               strengthOnly={videoLoraStrengthOnly(loraSelection, status)}
++              suggested={status?.suggested_lora}
+               reloadDisabled={busy !== null || !canReapply}
+               onReload={handleReapply}
+             />
