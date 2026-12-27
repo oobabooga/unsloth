@@ -7,14 +7,14 @@ p=argparse.ArgumentParser()
 p.add_argument("--state")
 p.add_argument("--checkout",type=Path)
 p.add_argument("--out",type=Path)
-a=p.parse_args()
-sys.path.insert(0,str(a.checkout))
-o={"state":a.state,"real":[],"mixed":[]}
+args=p.parse_args()
+sys.path.insert(0,str(args.checkout))
+o={"state":args.state,"real":[],"mixed":[]}
 try:
     import unsloth
     import torch, triton
     from unsloth.kernels import utils as u, cross_entropy_loss as ce
-    assert Path(ce.__file__).resolve().is_relative_to(a.checkout.resolve())
+    assert Path(ce.__file__).resolve().is_relative_to(args.checkout.resolve())
     o.update(hip=torch.version.hip,torch=torch.__version__,triton=triton.__version__,
              arch=torch.cuda.get_device_properties(0).gcnArchName,cap=u.max_num_warps())
     class Spy:
@@ -105,5 +105,5 @@ try:
 except Exception:
     o["error"]=traceback.format_exc()
     print(o["error"])
-a.out.write_text(json.dumps(o,indent=2),encoding="utf-8")
+args.out.write_text(json.dumps(o,indent=2),encoding="utf-8")
 print(o)
