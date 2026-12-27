@@ -15,6 +15,7 @@ from studio_mcp.caller import current_caller
 from studio_mcp.inputs import (
     AudioInput,
     ImageInput,
+    OptionalImageInput,
     audio_ref,
     data_url,
     resolve_image,
@@ -64,10 +65,10 @@ async def generate_video(
         ),
     ] = None,
     size: Optional[str] = None,
-    first_frame: Optional[ImageInput] = None,
+    first_frame: OptionalImageInput = None,
     model: Optional[str] = None,
     last_frame: Annotated[
-        Optional[ImageInput],
+        OptionalImageInput,
         Field(description = "Image the clip ends on (studio_status video.supports_last_frame)."),
     ] = None,
     reference_images: Annotated[
