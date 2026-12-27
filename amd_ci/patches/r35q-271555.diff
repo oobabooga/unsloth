@@ -1,0 +1,944 @@
+diff --git a/studio/backend/auth/authentication.py b/studio/backend/auth/authentication.py
+index 67649eb0c69..c052208ea97 100644
+--- a/studio/backend/auth/authentication.py
++++ b/studio/backend/auth/authentication.py
+@@ -8,10 +8,10 @@ from typing import Any, Optional, Tuple
+ from fastapi import Depends, HTTPException, Request, status
+ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+ from fastapi.security.utils import get_authorization_scheme_param
+-import jwt
+ from starlette.concurrency import run_in_threadpool
+ 
+ from utils.account_context import OWNER, AccountContext, as_api_caller, bind_account
++from utils.encryption_support import import_jwt
+ 
+ from .storage import (
+     get_account,
+@@ -30,6 +30,8 @@ from .storage import (
+     validate_api_key_with_credential,
+ )
+ 
++jwt = import_jwt()
++
+ ALGORITHM = "HS256"
+ ACCESS_TOKEN_EXPIRE_MINUTES = 60
+ REFRESH_TOKEN_EXPIRE_DAYS = 7
+diff --git a/studio/backend/core/inference/key_exchange.py b/studio/backend/core/inference/key_exchange.py
+index 9a3a5604991..e60c06512b4 100644
+--- a/studio/backend/core/inference/key_exchange.py
++++ b/studio/backend/core/inference/key_exchange.py
+@@ -3,14 +3,18 @@
+ 
+ """RSA-OAEP wraps a per-request AES-256-GCM key; the keypair lives only in memory, new per start."""
+ 
++from __future__ import annotations
++
+ import base64
+ import hashlib
+ import logging
+ import threading
++from typing import TYPE_CHECKING
++
++from utils.encryption_support import EncryptionUnavailable, require_encryption
+ 
+-from cryptography.hazmat.primitives.asymmetric import rsa, padding
+-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+-from cryptography.hazmat.primitives import serialization, hashes
++if TYPE_CHECKING:
++    from cryptography.hazmat.primitives.asymmetric import rsa
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -21,6 +25,9 @@ _ENVELOPE_AAD = b"unsloth-studio-provider-key-v1"
+ _private_key: rsa.RSAPrivateKey | None = None
+ _public_key_pem: str | None = None
+ _public_key_fingerprint: str | None = None
++# Startup went on without a key pair, so the first request that needs one tries again.
++_waits_for_encryption = False
++_late_key_lock = threading.Lock()
+ 
+ 
+ def _compute_fingerprint(pem: str) -> str:
+@@ -28,6 +35,8 @@ def _compute_fingerprint(pem: str) -> str:
+ 
+ 
+ def _generate_private_key() -> rsa.RSAPrivateKey:
++    require_encryption()
++    from cryptography.hazmat.primitives.asymmetric import rsa
+     return rsa.generate_private_key(
+         public_exponent = 65537,
+         key_size = 2048,
+@@ -48,7 +57,11 @@ def start_key_pair():
+     thread.start()
+ 
+     def install() -> None:
++        global _waits_for_encryption
+         thread.join()
++        if isinstance(result.get("error"), EncryptionUnavailable):
++            _waits_for_encryption = True
++            return
+         if "error" in result:
+             raise result["error"]
+         init_key_pair(result["key"])
+@@ -57,7 +70,10 @@ def start_key_pair():
+ 
+ 
+ def init_key_pair(private_key: rsa.RSAPrivateKey | None = None) -> None:
+-    global _private_key, _public_key_pem, _public_key_fingerprint
++    global _private_key, _public_key_pem, _public_key_fingerprint, _waits_for_encryption
++    require_encryption()
++    from cryptography.hazmat.primitives import serialization
++
+     if private_key is None:
+         private_key = _generate_private_key()
+     if _private_key is not None:
+@@ -77,23 +93,34 @@ def init_key_pair(private_key: rsa.RSAPrivateKey | None = None) -> None:
+         .decode("utf-8")
+     )
+     _public_key_fingerprint = _compute_fingerprint(_public_key_pem)
++    _waits_for_encryption = False
+     logger.info(
+         "RSA key pair generated for API key encryption (fingerprint=%s)",
+         _public_key_fingerprint,
+     )
+ 
+ 
++def _start_late() -> None:
++    if _waits_for_encryption:
++        with _late_key_lock:
++            if _waits_for_encryption:
++                init_key_pair()
++
++
+ def get_public_key_fingerprint() -> str | None:
+     return _public_key_fingerprint
+ 
+ 
+ def get_public_key_pem() -> str:
++    _start_late()
+     if _public_key_pem is None:
+         raise RuntimeError("Key pair not initialized. Call init_key_pair() first.")
+     return _public_key_pem
+ 
+ 
+ def _unwrap_oaep(ciphertext: bytes, *, what: str) -> bytes:
++    from cryptography.hazmat.primitives import hashes
++    from cryptography.hazmat.primitives.asymmetric import padding
+     try:
+         return _private_key.decrypt(
+             ciphertext,
+@@ -134,6 +161,7 @@ def _b64decode_part(value: str, *, what: str, validate: bool) -> bytes:
+ 
+ def decrypt_api_key(encrypted_b64: str) -> str:
+     """Accepts the v1. envelope or a bare legacy RSA-OAEP ciphertext; base64 never contains a dot."""
++    _start_late()
+     if _private_key is None:
+         raise RuntimeError("Key pair not initialized. Call init_key_pair() first.")
+ 
+@@ -154,6 +182,8 @@ def decrypt_api_key(encrypted_b64: str) -> str:
+         nonce = _b64decode_part(parts[2], what = "nonce", validate = True)
+         ciphertext = _b64decode_part(parts[3], what = "ciphertext", validate = True)
+         aes_key = _unwrap_oaep(wrapped_key, what = "wrapped_key")
++        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++
+         try:
+             plaintext = AESGCM(aes_key).decrypt(nonce, ciphertext, _ENVELOPE_AAD)
+         except Exception as exc:
+diff --git a/studio/backend/core/inference/mcp_client.py b/studio/backend/core/inference/mcp_client.py
+index 4666e0be3c5..2e652f1f523 100644
+--- a/studio/backend/core/inference/mcp_client.py
++++ b/studio/backend/core/inference/mcp_client.py
+@@ -858,6 +858,7 @@ def connection_error_detail(
+     fallback: str = "Could not connect. Try again.",
+ ) -> str:
+     from fastapi import HTTPException
++    from utils.code_integrity import refused_library_message
+     from utils.utils import safe_curated_detail
+ 
+     chain = _error_chain(error)
+@@ -866,6 +867,8 @@ def connection_error_detail(
+             return str(item)
+         if isinstance(item, HTTPException) and isinstance(item.detail, str):
+             return item.detail
++    if (refused := refused_library_message(error, "Using MCP servers")) is not None:
++        return refused
+     if is_stdio(url):
+         return _local_error_detail(chain, url) or safe_curated_detail(error, fallback)
+     parts = urlsplit(url)
+diff --git a/studio/backend/core/rag/embed_connection.py b/studio/backend/core/rag/embed_connection.py
+index 8cb92929499..101318a8c1e 100644
+--- a/studio/backend/core/rag/embed_connection.py
++++ b/studio/backend/core/rag/embed_connection.py
+@@ -70,7 +70,7 @@ def _client_for(model_name: str):
+     destination = ("base_url", "provider_type", "api_type", "extra_headers")
+     for _ in range(3):
+         provider, model = resolve_connection_model(model_name)
+-        api_key = credential_secrets.get_provider_api_key(provider["id"]) or ""
++        api_key = credential_secrets.resolve_provider_api_key(provider["id"], None)
+         # Re-read: an edit between the two reads must not send the new key to the old URL.
+         again, _ = resolve_connection_model(model_name)
+         if all(provider.get(k) == again.get(k) for k in destination):
+diff --git a/studio/backend/core/research_runs.py b/studio/backend/core/research_runs.py
+index a2d18956c46..fb8ccd41985 100644
+--- a/studio/backend/core/research_runs.py
++++ b/studio/backend/core/research_runs.py
+@@ -796,7 +796,7 @@ def _saved_connection_client(run: dict) -> ExternalProviderClient | None:
+     client = ExternalProviderClient(
+         provider_type = provider["provider_type"],
+         base_url = validate_provider_base_url(provider["base_url"]),
+-        api_key = credential_secrets.get_provider_api_key(provider_id) or "",
++        api_key = credential_secrets.resolve_provider_api_key(provider_id, None),
+         api_type = provider.get("api_type", "chat_completions"),
+         **({"extra_headers": headers} if headers else {}),
+     )
+diff --git a/studio/backend/routes/provider_credentials.py b/studio/backend/routes/provider_credentials.py
+index 2b182db15de..a43f81b9b47 100644
+--- a/studio/backend/routes/provider_credentials.py
++++ b/studio/backend/routes/provider_credentials.py
+@@ -18,6 +18,7 @@ from fastapi import HTTPException
+ from storage import credential_secrets
+ from hub.services.models import account_access
+ from utils.account_context import OWNER, current_account_id, run_as
++from utils.encryption_support import EncryptionUnavailable
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -84,6 +85,8 @@ def resolve_provider_api_key_or_400(
+             if saved_key is not None:
+                 return saved_key
+         return credential_secrets.resolve_provider_api_key(saved_provider_id, encrypted_api_key)
++    except EncryptionUnavailable:
++        raise
+     except Exception as exc:
+         logger.warning(
+             "external_provider.api_key_decrypt_failed",
+diff --git a/studio/backend/run.py b/studio/backend/run.py
+index 6055ecab286..1dd0b713b20 100644
+--- a/studio/backend/run.py
++++ b/studio/backend/run.py
+@@ -2526,6 +2526,13 @@ _PARALLEL_MAX = 64
+ _PARALLEL_DEFAULT_PLAIN = 4
+ 
+ 
++def _say_what_windows_blocked(error: BaseException) -> None:
++    from utils.code_integrity import refused_library_message
++    message = refused_library_message(error, "Unsloth Studio", rest_works = False)
++    if message is not None:
++        print(f"\n{message}\n", file = sys.stderr, flush = True)
++
++
+ def _drops_its_marker_on_failure(start):
+     """Removes the startup marker on failure: an embedded host keeps running and no exit hook fires; a decorator since run_server signature is a contract."""
+     import functools
+@@ -2534,11 +2541,12 @@ def _drops_its_marker_on_failure(start):
+     def started(*args, **kwargs):
+         try:
+             return start(*args, **kwargs)
+-        except BaseException:
++        except BaseException as error:
+             # Only with no live server thread: a sibling could clear a live backend's cache.
+             thread = _server_thread
+             if thread is None or not thread.is_alive():
+                 _remove_startup_marker()
++            _say_what_windows_blocked(error)
+             raise
+ 
+     return started
+diff --git a/studio/backend/storage/credential_secrets.py b/studio/backend/storage/credential_secrets.py
+index 54c17fd431c..250498ae5d7 100644
+--- a/studio/backend/storage/credential_secrets.py
++++ b/studio/backend/storage/credential_secrets.py
+@@ -14,9 +14,12 @@ from pathlib import Path
+ from datetime import datetime, timezone
+ from typing import Optional
+ 
+-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+-
+ from auth.storage import get_or_create_credential_encryption_key
++from utils.encryption_support import (
++    EncryptionUnavailable,
++    encryption_available,
++    require_encryption,
++)
+ from utils.paths import ensure_dir, studio_db_path
+ 
+ logger = logging.getLogger(__name__)
+@@ -95,6 +98,12 @@ def ensure_schema() -> None:
+     conn.close()
+ 
+ 
++def _cipher():
++    require_encryption()
++    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++    return AESGCM(get_or_create_credential_encryption_key())
++
++
+ def _encrypted_secret(
+     credential_kind: str, scope_id: str, plaintext: str
+ ) -> tuple[bytes, bytes, str]:
+@@ -102,9 +111,9 @@ def _encrypted_secret(
+         raise ValueError("Credential kind and scope are required")
+     if not plaintext:
+         raise ValueError("Credential value cannot be empty")
+-    key = get_or_create_credential_encryption_key()
++    cipher = _cipher()
+     nonce = os.urandom(_NONCE_BYTES)
+-    ciphertext = AESGCM(key).encrypt(
++    ciphertext = cipher.encrypt(
+         nonce,
+         plaintext.encode("utf-8"),
+         _associated_data(credential_kind, scope_id),
+@@ -127,10 +136,12 @@ def seal(credential_kind: str, scope_id: str, plaintext: str) -> str:
+ def unseal(credential_kind: str, scope_id: str, value: str) -> Optional[str]:
+     try:
+         raw = base64.b64decode(value[len(_SEALED) :], validate = True)
+-        plaintext = AESGCM(get_or_create_credential_encryption_key()).decrypt(
++        plaintext = _cipher().decrypt(
+             raw[:_NONCE_BYTES], raw[_NONCE_BYTES:], _associated_data(credential_kind, scope_id)
+         )
+         return plaintext.decode("utf-8")
++    except EncryptionUnavailable:
++        return None
+     except Exception:
+         logger.warning(
+             "Saved credential is unreadable; re-entry is required (kind=%s)", credential_kind
+@@ -208,12 +219,14 @@ def get_secret_with_presence(credential_kind: str, scope_id: str) -> "tuple[Opti
+     if row["format_version"] != _FORMAT_VERSION:
+         return (None, True)
+     try:
+-        plaintext = AESGCM(get_or_create_credential_encryption_key()).decrypt(
++        plaintext = _cipher().decrypt(
+             bytes(row["nonce"]),
+             bytes(row["ciphertext"]),
+             _associated_data(credential_kind, scope_id),
+         )
+         return (plaintext.decode("utf-8"), True)
++    except EncryptionUnavailable:
++        return (None, True)
+     except Exception:
+         logger.warning(
+             "Saved credential is unreadable; re-entry is required (kind=%s)",
+@@ -227,7 +240,9 @@ def get_secret(credential_kind: str, scope_id: str) -> Optional[str]:
+ 
+ 
+ def has_secret(credential_kind: str, scope_id: str) -> bool:
+-    return get_secret(credential_kind, scope_id) is not None
++    """True also for a key that only waits for its library: whoever moves its connection must know of it."""
++    value, stored = get_secret_with_presence(credential_kind, scope_id)
++    return value is not None or (stored and not encryption_available())
+ 
+ 
+ def secret_row_exists(credential_kind: str, scope_id: str) -> bool:
+@@ -360,5 +375,8 @@ def resolve_provider_api_key(provider_id: Optional[str], encrypted_api_key: Opti
+         from core.inference.key_exchange import decrypt_api_key
+         return decrypt_api_key(encrypted_api_key)
+     if provider_id:
+-        return get_provider_api_key(provider_id) or ""
++        key = get_provider_api_key(provider_id)
++        if key is None and provider_api_key_saved(provider_id):
++            require_encryption()
++        return key or ""
+     return ""
+diff --git a/studio/backend/storage/mcp_servers_db.py b/studio/backend/storage/mcp_servers_db.py
+index 7d3466d1455..120f61764a3 100644
+--- a/studio/backend/storage/mcp_servers_db.py
++++ b/studio/backend/storage/mcp_servers_db.py
+@@ -12,6 +12,7 @@ from datetime import datetime, timezone
+ from typing import Optional
+ 
+ from storage.studio_db import connect_studio_db
++from utils.encryption_support import EncryptionUnavailable, encryption_available, require_encryption
+ from utils.paths import studio_db_path, ensure_dir
+ 
+ _SECRET_COLUMNS = ("headers_json", "oauth_client_secret", "url")
+@@ -107,7 +108,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
+         "DELETE FROM mcp_servers WHERE pending_setup IS NOT NULL AND oauth_session IS NULL"
+         " AND created_at = updated_at AND datetime(created_at) < datetime('now', '-1 hour')"
+     )
+-    _seal_saved_rows(conn)
++    try:
++        _seal_saved_rows(conn)
++    except EncryptionUnavailable:
++        pass  # rows of an older version stay as they are until a start that can encrypt them
+     # DML, unlike the DDL above: a read-only first connection would roll it back on close.
+     conn.commit()
+     conn.execute(
+@@ -215,6 +219,19 @@ def create_server(
+         conn.close()
+ 
+ 
++def _keep_unreadable_secrets(conn: sqlite3.Connection, id: str, changes: dict) -> None:
++    """An edit made without seeing the saved token could overwrite it, or send it to a new address later."""
++    from storage.credential_secrets import is_sealed
++
++    if not changes.keys() & set(_SECRET_COLUMNS) or encryption_available():
++        return
++    row = conn.execute(
++        "SELECT headers_json, oauth_client_secret, url FROM mcp_servers WHERE id = ?", (id,)
++    ).fetchone()
++    if row is not None and any(is_sealed(row[column]) for column in _SECRET_COLUMNS):
++        require_encryption()
++
++
+ def update_server(id: str, changes: dict) -> bool:
+     """Apply column updates and bump ``updated_at``. Returns True on a hit."""
+     if not changes:
+@@ -234,6 +251,7 @@ def update_server(id: str, changes: dict) -> bool:
+ 
+     conn = get_connection()
+     try:
++        _keep_unreadable_secrets(conn, id, changes)
+         cursor = conn.execute(
+             f"UPDATE mcp_servers SET {', '.join(sets)} WHERE id = ?",
+             params,
+diff --git a/studio/backend/tests/test_windows_refused_cryptography.py b/studio/backend/tests/test_windows_refused_cryptography.py
+new file mode 100644
+index 00000000000..dc7a2e80a91
+--- /dev/null
++++ b/studio/backend/tests/test_windows_refused_cryptography.py
+@@ -0,0 +1,290 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Smart App Control refuses the library of cffi or cryptography: Studio starts, and no check gets weaker."""
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++BACKEND = Path(__file__).resolve().parents[1]
++
++REFUSE = """
++import sys
++from importlib.machinery import ExtensionFileLoader as Loader
++
++refused = {name!r}
++tries = []
++real_create_module = Loader.create_module
++
++
++def create_module(self, spec):
++    if refused and (spec.name + ".").startswith(refused + "."):
++        tries.append(spec.name)
++        raise ImportError(
++            "DLL load failed while importing " + spec.name.rpartition(".")[2]
++            + ": An Application Control policy has blocked this file.",
++            name = spec.name,
++            path = spec.origin,
++        )
++    return real_create_module(self, spec)
++
++
++Loader.create_module = create_module
++"""
++
++SAVE = """
++import json
++from auth import storage as auth
++from auth.authentication import create_access_token
++from storage import credential_secrets, mcp_servers_db
++from utils import network_settings
++
++auth.create_initial_user(auth.DEFAULT_ADMIN_USERNAME, "a password 1", "s" * 48)
++credential_secrets.save_hf_token("hf_saved")
++credential_secrets.save_provider_api_key("p1", "sk-saved")
++mcp_servers_db.create_server("m1", "One", "https://a.example/mcp", '{"Authorization": "Bearer saved"}')
++network_settings.update_network_settings(
++    {"proxy_mode": "custom", "proxy_url": "http://me:secret@proxy.example:8080"}
++)
++print(json.dumps({"token": create_access_token(auth.DEFAULT_ADMIN_USERNAME)}))
++"""
++
++REFUSED = """
++import asyncio, base64, contextlib, hashlib, hmac, json, sqlite3
++from fastapi import HTTPException
++from fastapi.security import HTTPAuthorizationCredentials
++from auth import authentication, storage as auth
++from core.inference import key_exchange
++from routes.provider_credentials import resolve_provider_api_key_or_400
++from storage import credential_secrets, mcp_servers_db
++from utils import encryption_support, network_settings
++from utils.encryption_support import EncryptionUnavailable
++from utils.paths import studio_db_path
++
++assert tries and not authentication.jwt.algorithms.has_crypto
++
++SECRET, NAME = "s" * 48, auth.DEFAULT_ADMIN_USERNAME
++
++
++def subject(token):
++    credentials = HTTPAuthorizationCredentials(scheme = "Bearer", credentials = token)
++    return asyncio.run(authentication.get_current_subject_allow_password_change(credentials))
++
++
++def forged(algorithm, secret = SECRET, digest = hashlib.sha256):
++    part = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode()
++    text = part(json.dumps({"alg": algorithm, "typ": "JWT"}).encode())
++    text += "." + part(json.dumps({"sub": NAME, "exp": 4102444800}).encode())
++    signature = hmac.new(secret.encode(), text.encode(), digest).digest() if digest else b""
++    return text + "." + part(signature)
++
++
++# Nobody is signed out, and only a correct HS256 signature counts.
++assert subject(TOKEN) == NAME
++assert subject(authentication.create_access_token(NAME)) == NAME
++assert subject(forged("HS256")) == NAME
++for token in (
++    forged("HS256", "t" * 48),
++    forged("none", digest = None),
++    forged("HS256", digest = None),
++    forged("HS512", digest = hashlib.sha512),
++    forged("RS256"),
++    forged("ES256"),
++):
++    try:
++        subject(token)
++    except HTTPException as error:
++        assert error.status_code == 401
++    else:
++        raise AssertionError(token)
++
++
++def saved():
++    with contextlib.closing(sqlite3.connect(studio_db_path())) as conn:
++        return [
++            conn.execute("SELECT * FROM credential_secrets").fetchall(),
++            conn.execute("SELECT headers_json, url FROM mcp_servers").fetchall(),
++            json.loads(conn.execute(
++                "SELECT value_json FROM app_settings WHERE key = ?", (network_settings.SETTINGS_KEY,)
++            ).fetchone()[0])["proxy_password"],
++        ]
++
++
++before = saved()
++key_exchange.start_key_pair()()  # as at the start of the server
++encrypted = "v1.QQ==.QQ==.QQ=="
++for action in (
++    key_exchange.get_public_key_pem,
++    lambda: key_exchange.decrypt_api_key(encrypted),
++    lambda: resolve_provider_api_key_or_400(None, encrypted),
++    lambda: resolve_provider_api_key_or_400("p1", None),
++    lambda: credential_secrets.save_hf_token("hf_new"),
++    lambda: credential_secrets.save_hf_token_if_absent("hf_new"),
++    lambda: credential_secrets.save_provider_api_key("p2", "sk-new"),
++    lambda: mcp_servers_db.create_server("m2", "Two", "https://b.example/mcp", '{"X": "new"}'),
++    lambda: mcp_servers_db.update_server("m1", {"url": "https://b.example/mcp"}),
++    lambda: mcp_servers_db.update_server("m1", {"headers_json": None}),
++    lambda: network_settings.update_network_settings({"proxy_url": "http://me:new@proxy.example:8080"}),
++):
++    try:
++        action()
++    except EncryptionUnavailable as error:
++        assert "Windows blocked a library" in str(error) and "stay saved" in str(error)
++    else:
++        raise AssertionError(action)
++assert saved() == before
++
++# A saved key that cannot be read now still counts as saved: its connection must not move to another server.
++assert credential_secrets.provider_api_key_saved("p1")
++assert not credential_secrets.provider_api_key_saved("p2")
++assert credential_secrets.get_hf_token_with_presence() == (None, True)
++assert credential_secrets.resolve_provider_api_key("p2", None) == ""
++assert mcp_servers_db.update_server("m1", {"is_enabled": False})
++network_settings.update_network_settings({"proxy_mode": "none"})
++assert saved() == before
++
++# Windows is not asked again for every request.
++count = len(tries)
++credential_secrets.get_hf_token(), credential_secrets.get_provider_api_key("p1")
++assert len(tries) == count
++
++# Once Windows accepts the file, everything is there, without a restart.
++refused = ""
++encryption_support._refused = encryption_support._refused[0], 0.0
++assert "BEGIN PUBLIC KEY" in key_exchange.get_public_key_pem()
++assert credential_secrets.get_hf_token() == "hf_saved"
++assert credential_secrets.resolve_provider_api_key("p1", None) == "sk-saved"
++assert mcp_servers_db.get_server("m1")["headers_json"] == '{"Authorization": "Bearer saved"}'
++assert network_settings._load().proxy_password == "secret"
++assert mcp_servers_db.update_server("m1", {"headers_json": None})
++print(json.dumps({"ok": True}))
++"""
++
++
++def _run(code: str, home: Path) -> dict:
++    done = subprocess.run(
++        [sys.executable, "-c", code],
++        cwd = BACKEND,
++        env = {
++            **os.environ,
++            "UNSLOTH_STUDIO_HOME": str(home),
++            "PYTHONPATH": os.pathsep.join([str(BACKEND), str(BACKEND.parents[1])]),
++        },
++        capture_output = True,
++        text = True,
++        timeout = 240,
++    )
++    assert done.returncode == 0, done.stderr[-4000:]
++    return json.loads(done.stdout.strip().splitlines()[-1])
++
++
++@pytest.mark.parametrize("library", ["_cffi_backend", "cryptography"])
++def test_sign_in_works_and_saved_keys_wait_untouched(library, tmp_path):
++    token = _run(SAVE, tmp_path)["token"]
++    code = f"TOKEN = {token!r}\n" + REFUSE.format(name = library) + REFUSED
++    assert _run(code, tmp_path) == {"ok": True}
++
++
++def test_a_pyjwt_that_is_missing_is_not_hidden(monkeypatch):
++    from utils.encryption_support import import_jwt
++
++    monkeypatch.setitem(sys.modules, "jwt", None)
++    with pytest.raises(ModuleNotFoundError):
++        import_jwt()
++    assert sys.modules.get("cryptography", True) is not None
++
++
++def _refusal(name = "_cffi_backend"):
++    return ImportError(
++        f"DLL load failed while importing {name}: An Application Control policy has blocked this file.",
++        name = name,
++    )
++
++
++def test_the_page_gets_the_reason():
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++    from utils.api_errors import install_api_error_handlers
++    from utils.encryption_support import EncryptionUnavailable
++
++    app = FastAPI()
++    install_api_error_handlers(app)
++
++    @app.get("/api/key")
++    @app.get("/v1/key")
++    def key():
++        raise EncryptionUnavailable("Windows blocked a library")
++
++    client = TestClient(app)
++    answer = client.get("/api/key")
++    assert (answer.status_code, answer.json()) == (503, {"detail": "Windows blocked a library"})
++    answer = client.get("/v1/key")
++    assert answer.status_code == 503
++    assert answer.json()["error"]["message"] == "Windows blocked a library"
++
++
++def test_a_refused_mcp_app_does_not_stop_the_start_and_works_later():
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++    from utils.lazy_asgi_app import LazyLifespanApp
++
++    errors = [_refusal(), _refusal()]
++
++    def build():
++        if errors:
++            raise errors.pop()
++        inner = FastAPI()
++        inner.get("/")(lambda: "works")
++        return inner
++
++    lazy = LazyLifespanApp(build, wanted_at_startup = lambda: True)
++    app = FastAPI(lifespan = lazy.lifespan)
++    app.mount("/mcp", lazy)
++    with TestClient(app) as client:
++        answer = client.get("/mcp/")
++        assert answer.status_code == 503 and "_cffi_backend" in answer.json()["detail"]
++        assert client.get("/mcp/").json() == "works"
++
++
++def test_any_other_error_of_the_mcp_app_still_stops_the_start():
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++    from utils.lazy_asgi_app import LazyLifespanApp
++
++    def build():
++        raise ImportError("cannot import name 'x'")
++
++    lazy = LazyLifespanApp(build, wanted_at_startup = lambda: True)
++    with pytest.raises(ImportError):
++        with TestClient(FastAPI(lifespan = lazy.lifespan)):
++            pass
++
++
++def test_an_mcp_server_test_names_the_library():
++    from core.inference.mcp_client import connection_error_detail
++    for address in ("https://a.example/mcp", "stdio:python server.py"):
++        assert "Windows blocked a library (_cffi_backend)" in connection_error_detail(
++            _refusal(), address
++        )
++
++
++def test_a_server_that_cannot_start_says_what_to_do(capsys):
++    import run
++
++    @run._drops_its_marker_on_failure
++    def start(error):
++        raise error
++
++    with pytest.raises(ImportError):
++        start(_refusal("pydantic_core._pydantic_core"))
++    said = capsys.readouterr().err
++    assert "Unsloth Studio is not available: Windows blocked a library (pydantic_core." in said
++    assert "try again in a few minutes" in said and "still works" not in said
++    with pytest.raises(ValueError):
++        start(ValueError("x"))
++    assert capsys.readouterr().err == ""
+diff --git a/studio/backend/utils/api_errors.py b/studio/backend/utils/api_errors.py
+index 824942fe0fb..e0cff02ac64 100644
+--- a/studio/backend/utils/api_errors.py
++++ b/studio/backend/utils/api_errors.py
+@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ 
+ from loggers.job_errors import log_job_error
+ from storage.db_repair import DAMAGED_DETAIL, is_corruption_error, request_check_everywhere
++from utils.encryption_support import EncryptionUnavailable
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -316,6 +317,16 @@ def install_api_error_handlers(app) -> None:
+         )
+         return JSONResponse(status_code = 500, content = content)
+ 
++    @app.exception_handler(EncryptionUnavailable)
++    def _handle_encryption_unavailable(request, exc):
++        path = request.url.path
++        content = (
++            error_body_for_path(path, str(exc), status = 503)
++            if wants_api_error_envelope(path)
++            else {"detail": str(exc)}
++        )
++        return JSONResponse(status_code = 503, content = content)
++
+     @app.exception_handler(StarletteHTTPException)
+     async def _handle_http_exception(request, exc):
+         path = request.url.path
+diff --git a/studio/backend/utils/code_integrity.py b/studio/backend/utils/code_integrity.py
+index 1f4cdc6cad0..72a2137c4c3 100644
+--- a/studio/backend/utils/code_integrity.py
++++ b/studio/backend/utils/code_integrity.py
+@@ -157,7 +157,12 @@ def code_integrity_user_message(binary: str, reason: str) -> str:
+     )
+ 
+ 
+-def refused_library_message(error: BaseException, feature: str) -> str | None:
++def refused_library_message(
++    error: BaseException,
++    feature: str,
++    *,
++    rest_works: bool = True,
++) -> str | None:
+     seen: set[int] = set()
+     current: BaseException | None = error
+     while current is not None and id(current) not in seen:
+@@ -176,7 +181,8 @@ def refused_library_message(error: BaseException, feature: str) -> str | None:
+             return (
+                 f"{feature} is not available: Windows blocked {library} that it needs. This comes from Smart App "
+                 "Control or another Application Control policy, not from a broken install. Windows can allow a file "
+-                "after it has checked it, so try again in a few minutes. The rest of Unsloth still works."
++                "after it has checked it, so try again in a few minutes."
++                + (" The rest of Unsloth still works." if rest_works else "")
+             )
+         current = current.__cause__ or current.__context__
+     return None
+diff --git a/studio/backend/utils/encryption_support.py b/studio/backend/utils/encryption_support.py
+new file mode 100644
+index 00000000000..f87499d8c59
+--- /dev/null
++++ b/studio/backend/utils/encryption_support.py
+@@ -0,0 +1,83 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Windows can refuse the library of cryptography or cffi: Studio then starts, and only encryption waits for it."""
++
++from __future__ import annotations
++
++import logging
++import sys
++import threading
++import time
++
++from utils.code_integrity import refused_library_message
++
++logger = logging.getLogger(__name__)
++
++# Windows can show a notice for every try, and saved keys are read often.
++_SECONDS_OF_THE_SAME_ANSWER = 300.0
++_lock = threading.Lock()
++_refused: tuple[str, float] | None = None
++
++
++class EncryptionUnavailable(RuntimeError):
++    """Nothing is stored without encryption: callers let this reach the user (HTTP 503)."""
++
++
++def _remember(error: ImportError) -> str:
++    global _refused
++    message = refused_library_message(error, "Encryption for saved keys and passwords") or (
++        "Encryption for saved keys and passwords is not available: the cryptography package does not load "
++        f"({error})."
++    )
++    message += " Keys that are already saved stay saved."
++    _refused = message, time.monotonic() + _SECONDS_OF_THE_SAME_ANSWER
++    logger.warning(message)
++    return message
++
++
++def require_encryption() -> None:
++    """Call before importing from cryptography. Raises EncryptionUnavailable when it does not load."""
++    global _refused
++    if _refused is None and "cryptography.hazmat.primitives.ciphers.aead" in sys.modules:
++        return
++    with _lock:
++        if _refused is not None and time.monotonic() < _refused[1]:
++            raise EncryptionUnavailable(_refused[0])
++        try:
++            import cryptography.hazmat.primitives.ciphers.aead  # noqa: F401
++        except ImportError as error:
++            raise EncryptionUnavailable(_remember(error)) from error
++        _refused = None
++
++
++def encryption_available() -> bool:
++    try:
++        require_encryption()
++    except EncryptionUnavailable:
++        return False
++    return True
++
++
++def import_jwt():
++    """Sign-in uses HS256, which PyJWT does with hashlib. It goes on without a cryptography that is missing,
++    but not without one that is refused, so a refused one counts as missing while PyJWT loads."""
++    try:
++        import jwt
++        return jwt
++    except ModuleNotFoundError:
++        raise
++    except ImportError as error:
++        _remember(error)
++    loaded = {
++        name: sys.modules.pop(name)
++        for name in list(sys.modules)
++        if name.partition(".")[0] == "cryptography"
++    }
++    sys.modules["cryptography"] = None
++    try:
++        import jwt
++    finally:
++        del sys.modules["cryptography"]
++        sys.modules.update(loaded)
++    return jwt
+diff --git a/studio/backend/utils/lazy_asgi_app.py b/studio/backend/utils/lazy_asgi_app.py
+index d2d90c3925a..0cecc8831b4 100644
+--- a/studio/backend/utils/lazy_asgi_app.py
++++ b/studio/backend/utils/lazy_asgi_app.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ import threading
+ from contextlib import AsyncExitStack, asynccontextmanager
+ from typing import Any, AsyncIterator, Callable, Optional
+@@ -12,6 +13,14 @@ from typing import Any, AsyncIterator, Callable, Optional
+ import anyio
+ import anyio.to_thread
+ 
++from utils.code_integrity import refused_library_message
++
++logger = logging.getLogger(__name__)
++
++
++def _refused(error: Exception) -> Optional[str]:
++    return refused_library_message(error, "Using Unsloth from other apps (MCP)")
++
+ 
+ def combine_lifespans(*lifespans: Callable[[Any], Any]) -> Callable[[Any], Any]:
+     """Enters lifespans in order, exits in reverse; later yielded dict keys win."""
+@@ -106,7 +115,14 @@ class LazyLifespanApp:
+         # If already built or wanted at startup, build and start now, so startup still fails if it cannot.
+         start_now = self._built is not None or await anyio.to_thread.run_sync(self._startup_wants)
+         if start_now and self._built is None:
+-            await anyio.to_thread.run_sync(self.build)
++            try:
++                await anyio.to_thread.run_sync(self.build)
++            except Exception as exc:
++                # Windows blocks a library of this app only: Studio starts, and each request tries again.
++                if (refused := _refused(exc)) is None:
++                    raise
++                logger.warning(refused)
++                start_now = False
+         async with anyio.create_task_group() as tg:
+             tg.start_soon(self._host, cycle)
+             self._cycle = cycle
+@@ -121,6 +137,14 @@ class LazyLifespanApp:
+                 cycle.wanted.set()
+ 
+     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
++        if self._built is None and scope["type"] == "http":
++            try:
++                await anyio.to_thread.run_sync(self.build)
++            except Exception as exc:
++                if (refused := _refused(exc)) is not None:
++                    from starlette.responses import JSONResponse
++                    await JSONResponse({"detail": refused}, status_code = 503)(scope, receive, send)
++                    return
+         cycle = self._cycle
+         if scope["type"] == "lifespan" or cycle is None or cycle.stopping.is_set():
+             # No parent lifespan: the request passes on unstarted, as an eager build would.
+diff --git a/studio/backend/utils/network_settings.py b/studio/backend/utils/network_settings.py
+index b22bf1b15ec..bda2432a647 100644
+--- a/studio/backend/utils/network_settings.py
++++ b/studio/backend/utils/network_settings.py
+@@ -204,15 +204,30 @@ def get_network_settings() -> NetworkSettings:
+         return NetworkSettings()
+ 
+ 
++def _unreadable_password(proxy_url: str) -> str:
++    """The saved password of the same proxy while its library does not load: nobody saw it, so nobody removed it."""
++    from storage.credential_secrets import is_sealed
++    from utils.encryption_support import encryption_available
++
++    stored = _read_stored()
++    value = stored.get("proxy_password")
++    if is_sealed(value) and stored.get("proxy_url") == proxy_url and not encryption_available():
++        return value
++    return ""
++
++
+ def _save(settings: NetworkSettings) -> None:
+     from storage.studio_db import upsert_app_settings
+     from storage.credential_secrets import seal
+ 
+     password = settings.proxy_password
++    sealed = (
++        seal(*_PROXY_SECRET, password) if password else _unreadable_password(settings.proxy_url)
++    )
+     stored = {
+         "proxy_mode": settings.proxy_mode,
+         "proxy_url": settings.proxy_url,
+-        "proxy_password": seal(*_PROXY_SECRET, password) if password else "",
++        "proxy_password": sealed,
+         "proxy_bypass": list(settings.proxy_bypass),
+     }
+     run_as(OWNER, upsert_app_settings, {SETTINGS_KEY: stored}, read_back = False)
+diff --git a/unsloth/_windows_refused_libraries.py b/unsloth/_windows_refused_libraries.py
+index d3fbd01cb8e..4f66737ba86 100644
+--- a/unsloth/_windows_refused_libraries.py
++++ b/unsloth/_windows_refused_libraries.py
+@@ -18,7 +18,9 @@ import time
+ WAITS = (1.0, 3.0, 8.0, 15.0)
+ SECONDS_PER_PROCESS = 30.0
+ SECONDS_OF_THE_SAME_ANSWER = 60.0
+-WAIT_FOR = frozenset("numpy pandas pyarrow regex safetensors tokenizers torch triton".split())
++WAIT_FOR = frozenset(
++    "numpy pandas pyarrow pydantic_core regex safetensors tokenizers torch triton".split()
++)
+ # Triton builds these here; a refused cached one is rebuilt by Triton at once, so only a fresh build waits.
+ COMPILED_HERE = frozenset(("cuda_utils", "hip_utils"))
+ 
