@@ -1,0 +1,508 @@
+diff --git a/studio/backend/core/inference/audio_inputs.py b/studio/backend/core/inference/audio_inputs.py
+index f0b86ff81e6..9363b7af797 100644
+--- a/studio/backend/core/inference/audio_inputs.py
++++ b/studio/backend/core/inference/audio_inputs.py
+@@ -22,6 +22,7 @@ from loggers import get_logger
+ from utils.account_context import OWNER, AccountContext, is_owner_context, run_as
+ from utils.audio_resampler import AudioResampler, freed_encoders
+ from utils.code_integrity import refused_library_message
++from utils.media_tracks import UnreadableTrack, sound_track as default_audio_stream
+ from utils.paths.storage_roots import account_path
+ from utils.upload_limits import audio_input_max_bytes
+ 
+@@ -178,12 +179,6 @@ def _av_open(av, source):
+         return av.open(source, mode = "r", format = None, container_options = options)
+ 
+ 
+-def default_audio_stream(container):
+-    # PyAV < 13 has no streams.best, so it reads the first track.
+-    best = getattr(container.streams, "best", None)
+-    return best("audio") if best is not None else container.streams.audio[0]
+-
+-
+ def _decoded_frames(av, container):
+     for packet in container.demux(default_audio_stream(container)):
+         try:
+@@ -269,6 +264,8 @@ def transcode(
+                         write(resampler.resample(None))
+             except AudioInputError:
+                 raise
++            except UnreadableTrack as exc:
++                raise AudioInputError(400, str(exc)) from exc
+             except Exception as exc:  # noqa: BLE001 - a corrupt stream mid-file keeps what decoded
+                 if not frames:
+                     raise AudioInputError(400, "This file is not audio Unsloth can read.") from exc
+diff --git a/studio/backend/core/inference/audio_peaks.py b/studio/backend/core/inference/audio_peaks.py
+index 86caa25c3a7..d0883972e1d 100644
+--- a/studio/backend/core/inference/audio_peaks.py
++++ b/studio/backend/core/inference/audio_peaks.py
+@@ -14,6 +14,7 @@ import numpy as np
+ from anyio import CapacityLimiter, to_thread
+ 
+ from core.inference.audio_inputs import AudioInputError, _av_open, _decoded_frames, load_av
++from utils.media_tracks import UnreadableTrack
+ 
+ # As WAVEFORM_BARS and computePeaks in the frontend's waveform-peaks.ts.
+ BARS = 240
+@@ -144,6 +145,8 @@ def _decoded_peaks(handle: BinaryIO) -> np.ndarray:
+                         total += frame.samples
+     except AudioInputError:
+         raise
++    except UnreadableTrack as exc:
++        raise AudioInputError(400, str(exc)) from exc
+     except Exception as exc:  # noqa: BLE001 - a corrupt end keeps what decoded, like transcode()
+         if not total:
+             raise AudioInputError(400, "This file is not audio Unsloth can read.") from exc
+diff --git a/studio/backend/core/inference/stt_sidecar.py b/studio/backend/core/inference/stt_sidecar.py
+index 1edfe40524b..20ecf7b969e 100644
+--- a/studio/backend/core/inference/stt_sidecar.py
++++ b/studio/backend/core/inference/stt_sidecar.py
+@@ -25,6 +25,7 @@ from typing import Iterable, Optional
+ from loggers import get_logger
+ from utils.audio_resampler import AudioResampler
+ from utils.code_integrity import refused_library_message
++from utils.media_tracks import UnreadableTrack
+ 
+ logger = get_logger(__name__)
+ 
+@@ -1346,6 +1347,8 @@ def _decode_audio_bounded(audio: bytes, cancel_event = None):
+                 drain()
+     except (SttAudioDecodeError, SttAudioTooLongError, SttTranscriptionCancelledError):
+         raise
++    except UnreadableTrack as exc:
++        raise SttAudioDecodeError(str(exc)) from exc
+     except (FFmpegError, ValueError, RuntimeError) as exc:
+         raise SttAudioDecodeError("Could not decode the audio.") from exc
+     finally:
+diff --git a/studio/backend/core/inference/video_frames.py b/studio/backend/core/inference/video_frames.py
+index 9e3ce272d1a..b9777f51e82 100644
+--- a/studio/backend/core/inference/video_frames.py
++++ b/studio/backend/core/inference/video_frames.py
+@@ -137,13 +137,15 @@ def frame_threads_first(fn: Callable[..., Any]) -> Callable[..., Any]:
+ 
+ 
+ def default_video_track(container: Any, switch: str) -> int:
++    from utils.media_tracks import picture_track
++
+     videos = container.streams.video
+     if len(videos) > 1 and os.environ.get(switch, "1") != "0":
+         for index, stream in enumerate(videos):
+             flags = getattr(stream, "disposition", 0) or 0
+             if getattr(flags, "value", flags) & 1:  # AV_DISPOSITION_DEFAULT
+-                return index
+-    return 0
++                return picture_track(container, index)
++    return picture_track(container)
+ 
+ 
+ def pixel_aspect(stream: Any) -> float:
+diff --git a/studio/backend/core/rag/media.py b/studio/backend/core/rag/media.py
+index a4c7cfbab76..abe5c4e1157 100644
+--- a/studio/backend/core/rag/media.py
++++ b/studio/backend/core/rag/media.py
+@@ -127,13 +127,14 @@ def _video_items(path: str, label: str) -> list[MediaItem]:
+ 
+     from core.inference.video_color import sdr_image, tagged_rgb_kwargs
+     from core.inference.video_frames import square_pixels
++    from utils.media_tracks import picture_track
+     from core.training.diffusion_h3_clips import apply_display_rotation, display_rotation_degrees
+ 
+     items: list[MediaItem] = []
+     with _open_video(av, path) as container:
+         if not container.streams.video:
+             raise ValueError("The file has no video track.")
+-        stream = container.streams.video[0]
++        stream = container.streams.video[picture_track(container)]
+         if (stream.width or 0) * (stream.height or 0) > _MAX_PIXELS:
+             raise ValueError("Video frames exceed the 40 megapixel limit.")
+         if stream.duration is not None and stream.time_base is not None:
+diff --git a/studio/backend/core/training/diffusion_h3_clips.py b/studio/backend/core/training/diffusion_h3_clips.py
+index 280ab7a1162..cf9c23f2c1d 100644
+--- a/studio/backend/core/training/diffusion_h3_clips.py
++++ b/studio/backend/core/training/diffusion_h3_clips.py
+@@ -191,8 +191,15 @@ def discover_clip_caption_pairs(
+ 
+ def open_clip(av: Any, path: str | os.PathLike[str]) -> Any:
+     from utils.media_playlist import refuse_playlist
++    from utils.media_tracks import UNREADABLE_PICTURE, UnreadableTrack, readable
++
+     refuse_playlist(path)
+-    return av.open(str(path), container_options = {"protocol_whitelist": "file"})
++    container = av.open(str(path), container_options = {"protocol_whitelist": "file"})
++    # Training reads the first picture track.
++    if container.streams.video and not readable(container.streams.video[0]):
++        container.close()
++        raise UnreadableTrack(f"{Path(path).name}: {UNREADABLE_PICTURE}")
++    return container
+ 
+ 
+ @frame_threads_first
+diff --git a/studio/backend/tests/test_diffusion_h3_trainer.py b/studio/backend/tests/test_diffusion_h3_trainer.py
+index ab1728d0ead..45cb805d0e7 100644
+--- a/studio/backend/tests/test_diffusion_h3_trainer.py
++++ b/studio/backend/tests/test_diffusion_h3_trainer.py
+@@ -840,7 +840,7 @@ def test_a_mostly_silent_soundtrack_is_refused_rather_than_padded(tmp_path):
+             return [] if frame is None else [frame]
+ 
+     class _Container:
+-        streams = types.SimpleNamespace(audio = [0])
++        streams = types.SimpleNamespace(audio = [0], video = [])
+ 
+         def __init__(self, n):
+             self._n = n
+@@ -889,7 +889,7 @@ def test_a_soundtrack_that_is_silent_throughout_is_refused(tmp_path):
+ 
+     def container_of(fill):
+         class _Container:
+-            streams = types.SimpleNamespace(audio = [0])
++            streams = types.SimpleNamespace(audio = [0], video = [])
+ 
+             def __enter__(self):
+                 return self
+@@ -1357,7 +1357,7 @@ def test_the_audio_decode_stops_at_the_training_window(tmp_path):
+             return [] if frame is None else [frame]
+ 
+     class _Container:
+-        streams = types.SimpleNamespace(audio = [0])
++        streams = types.SimpleNamespace(audio = [0], video = [])
+ 
+         def __enter__(self):
+             return self
+diff --git a/studio/backend/tests/test_media_track_without_codec.py b/studio/backend/tests/test_media_track_without_codec.py
+new file mode 100644
+index 00000000000..447bc66091f
+--- /dev/null
++++ b/studio/backend/tests/test_media_track_without_codec.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Tracks FFmpeg has no decoder for. Each reader runs in its own process: PyAV before 19 ends it."""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from utils.media_tracks import picture_track, sound_track
++
++av = pytest.importorskip("av")
++np = pytest.importorskip("numpy")
++
++READERS = {
++    "h3_video": "from core.inference import video_minimax_h3 as m; r = m.decode_h3_reference_video(blob); "
++    "print('READ', len(r[0]), r[1] is not None)",
++    "h3_sound": "from core.inference import video_minimax_h3 as m; print('READ', len(m.decode_h3_reference_audio(blob)[0]))",
++    "continue": "from core.inference import video_cosmos3 as m; "
++    "print('READ', len(m.decode_continuation_clip(blob, keep = 'last', fps = 24, count = 5)))",
++    "restyle": "from core.inference import video_restyle as m; print('READ', len(m.frames_from_video(blob)))",
++    "documents": "from core.rag import media as m; print('READ', len(m._video_items(path, 'x')))",
++    "upload": "from core.inference import audio_inputs as m; from pathlib import Path; "
++    "print('READ', m.transcode(Path(path), Path(path + '.wav')))",
++    "dictation": "from core.inference import stt_sidecar as m; print('READ', len(m._decode_audio_bounded(blob)))",
++    "dataset": "from utils.datasets import audio_decode as m; print('READ', len(m._decode_with_av(path)[0]))",
++    "waveform": "import io; from core.inference import audio_peaks as m; print('READ', len(m._decoded_peaks(io.BytesIO(blob))))",
++    "training_clip": "from core.training import diffusion_h3_clips as m; "
++    "print('READ', len(m.decode_clip(path, num_frames = 22, width = 64, height = 64)[0]))",
++    "training": "from core.training import diffusion_h3_trainer as m; print('READ', m._hdr_key(path), "
++    "m._dataset_canvas(path, 768))",
++}
++PICTURE = ("h3_video", "continue", "restyle", "documents", "training", "training_clip")
++SOUND = ("h3_video", "h3_sound", "upload", "dictation", "dataset", "waveform", "training_clip")
++
++
++def _movie(path: Path, sounds) -> Path:
++    with av.open(str(path), "w", format = "mov") as out:
++        video = out.add_stream("libx264", rate = 24)
++        video.width = video.height = 64
++        video.pix_fmt = "yuv420p"
++        tracks = []
++        for layout, rate in sounds:
++            track = out.add_stream("aac", rate = 48000)
++            track.layout, track.bit_rate = layout, rate
++            tracks.append(track)
++        for i in range(72):
++            picture = np.full((64, 64, 3), i * 3, np.uint8)
++            out.mux(video.encode(av.VideoFrame.from_ndarray(picture, format = "rgb24")))
++        rng = np.random.default_rng(0)
++        for i in range(141):
++            for track, (layout, _) in zip(tracks, sounds):
++                noise = (
++                    rng.standard_normal((4 if layout == "4.0" else 2, 1024)).astype(np.float32)
++                    * 0.1
++                )
++                sound = av.AudioFrame.from_ndarray(noise, format = "fltp", layout = layout)
++                sound.rate, sound.pts = 48000, i * 1024
++                out.mux(track.encode(sound))
++        for track in (video, *tracks):
++            out.mux(track.encode())
++    return path
++
++
++def _retag(path: Path, *pairs, sound: bool) -> str:
++    """Rewrites the codec tag of the last sound track, or of the picture."""
++    data = path.read_bytes()
++    start = data.rindex(b"stsd") if sound else data.index(b"stsd", data.index(b"moov"))
++    tail = data[start:]
++    for old, new in pairs:
++        tail = tail.replace(old, new) if sound else tail.replace(old, new, 1)
++    path.write_bytes(data[:start] + tail)
++    return str(path)
++
++
++def _read(reader: str, path: str) -> tuple[int, str]:
++    code = f"path = {path!r}; blob = open(path, 'rb').read(); {READERS[reader]}"
++    backend = Path(__file__).resolve().parents[1]
++    env = {
++        **os.environ,
++        "PYTHONPATH": os.pathsep.join([str(backend), os.environ.get("PYTHONPATH", "")]),
++    }
++    done = subprocess.run(
++        [sys.executable, "-c", code], capture_output = True, text = True, cwd = backend, env = env
++    )
++    return done.returncode, done.stdout + done.stderr
++
++
++@pytest.fixture(scope = "module")
++def iphone(tmp_path_factory):
++    # iPhone 17 Pro: AAC beside a four-channel APAC track, both marked default, which FFmpeg prefers.
++    path = _movie(
++        tmp_path_factory.mktemp("phone") / "iphone.mov", [("stereo", 128000), ("4.0", 400000)]
++    )
++    _retag(path, (b"mp4a", b"apac"), (b"esds", b"free"), sound = True)
++    data = bytearray(path.read_bytes())
++    last = data.rindex(b"tkhd")
++    data[last + 7] |= 1
++    path.write_bytes(data)
++    with av.open(str(path)) as movie:
++        assert [s.codec_context is None for s in movie.streams.audio] == [False, True]
++    return str(path)
++
++
++@pytest.fixture(scope = "module")
++def apv(tmp_path_factory):
++    path = _movie(tmp_path_factory.mktemp("phone") / "apv.mov", [("stereo", 128000)])
++    return _retag(path, (b"avc1", b"zpv1"), sound = False)
++
++
++@pytest.mark.parametrize("reader", SOUND)
++def test_the_readable_sound_track_is_used(iphone, reader):
++    code, text = _read(reader, iphone)
++    assert code == 0 and "READ " in text, (code, text[-400:])
++
++
++@pytest.mark.parametrize("reader", PICTURE)
++def test_a_picture_without_a_decoder_is_refused_and_the_server_lives(apv, reader):
++    code, text = _read(reader, apv)
++    assert code == 1, (code, text[-400:])  # a Python error, never a signal
++    assert "H.264" in text, text[-400:]
++
++
++def test_sound_without_any_decoder_is_refused(tmp_path):
++    path = _movie(tmp_path / "ac4.mov", [("stereo", 128000)])
++    _retag(path, (b"mp4a", b"ac-4"), (b"esds", b"free"), sound = True)
++    for reader in SOUND:
++        code, text = _read(reader, str(path))
++        assert code == 1 and "cannot read the sound" in text.splitlines()[-1], (
++            reader,
++            code,
++            text[-400:],
++        )
++
++
++def test_a_track_asked_for_by_number_is_refused(iphone):
++    from utils.datasets.audio_decode import _decode_with_av
++
++    with av.open(iphone) as movie:
++        good, spatial = (s.index for s in movie.streams.audio)
++    assert len(_decode_with_av(iphone, good)[0])
++    with pytest.raises(ValueError, match = "cannot read the sound"):
++        _decode_with_av(iphone, spatial)
++
++
++def _track(codec, disposition = 0):
++    return SimpleNamespace(codec_context = codec, disposition = disposition)
++
++
++def test_a_cover_picture_does_not_stand_in_for_the_video():
++    def tracks(*videos):
++        return SimpleNamespace(streams = SimpleNamespace(video = list(videos)))
++
++    with pytest.raises(ValueError, match = "H.264"):
++        picture_track(tracks(_track(None, 1), _track("mjpeg", 0x400)))
++    assert picture_track(tracks(_track(None, 1), _track("mjpeg", 0x400), _track("hevc"))) == 2
++    assert picture_track(tracks(_track("mjpeg", 0x400), _track("hevc"))) == 0  # as before
++
++
++def test_sound_without_channels_is_refused():
++    audio = SimpleNamespace(best = lambda kind: None, audio = [_track("alac")])
++    with pytest.raises(ValueError, match = "cannot read the sound"):
++        sound_track(SimpleNamespace(streams = audio))
+diff --git a/studio/backend/utils/datasets/audio_decode.py b/studio/backend/utils/datasets/audio_decode.py
+index ee0f410d5c9..5e11b453c2b 100644
+--- a/studio/backend/utils/datasets/audio_decode.py
++++ b/studio/backend/utils/datasets/audio_decode.py
+@@ -13,6 +13,7 @@ from typing import Any, Optional
+ from loggers import get_logger
+ from utils.audio_resampler import AudioResampler
+ from utils.code_integrity import smart_app_control_is_on
++from utils.media_tracks import UNREADABLE_SOUND, readable, sound_track
+ 
+ logger = get_logger(__name__)
+ 
+@@ -75,9 +76,7 @@ def _decode_with_av(source: Any, stream_index: Optional[int] = None) -> "tuple[A
+         # stream_index is absolute in the container, as in torchcodec.
+         try:
+             if stream_index is None:
+-                # PyAV < 13 lacks best().
+-                best = getattr(container.streams, "best", None)
+-                stream = best("audio") if best is not None else container.streams.audio[0]
++                stream = sound_track(container)
+             else:
+                 stream = container.streams[stream_index]
+         except IndexError:
+@@ -86,6 +85,8 @@ def _decode_with_av(source: Any, stream_index: Optional[int] = None) -> "tuple[A
+             ) from None
+         if stream.type != "audio":
+             raise ValueError(f"stream {stream_index} is not an audio stream")
++        if not readable(stream):
++            raise ValueError(UNREADABLE_SOUND)
+         for frame in container.decode(stream):
+             if resampler is None:
+                 rate = int(frame.sample_rate or 0)
+diff --git a/studio/backend/utils/media_tracks.py b/studio/backend/utils/media_tracks.py
+new file mode 100644
+index 00000000000..454c4eeac47
+--- /dev/null
++++ b/studio/backend/utils/media_tracks.py
+@@ -0,0 +1,44 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Phones write tracks FFmpeg has no decoder for (iPhone spatial sound, APV pictures). PyAV gives them no codec
++context, and before version 19 decoding one ends the whole process."""
++
++from __future__ import annotations
++
++from typing import Any
++
++UNREADABLE_SOUND = "Unsloth cannot read the sound of this file. Save it with AAC, MP3 or WAV sound and add it again."
++UNREADABLE_PICTURE = "Unsloth cannot read the picture format of this video. Save it as H.264 or HEVC and add it again."
++
++
++class UnreadableTrack(ValueError):
++    """The message is written for the person who added the file."""
++
++
++def readable(stream: Any) -> bool:
++    return getattr(stream, "codec_context", stream) is not None
++
++
++def sound_track(container: Any) -> Any:
++    """FFmpeg's pick, else the first track with a decoder."""
++    # PyAV < 13 has no streams.best, so it reads the first track.
++    best = getattr(container.streams, "best", None)
++    stream = best("audio") if best is not None else container.streams.audio[0]
++    # No pick: no track says how many channels it has.
++    for track in (stream, *container.streams.audio) if stream is not None else ():
++        if readable(track):
++            return track
++    raise UnreadableTrack(UNREADABLE_SOUND)
++
++
++def picture_track(container: Any, wanted: int = 0) -> int:
++    videos = container.streams.video
++    if not videos or readable(videos[wanted]):
++        return wanted
++    for index, stream in enumerate(videos):
++        flags = getattr(stream, "disposition", 0) or 0
++        cover = getattr(flags, "value", flags) & 0x400  # AV_DISPOSITION_ATTACHED_PIC
++        if readable(stream) and not cover:
++            return index
++    raise UnreadableTrack(UNREADABLE_PICTURE)
+diff --git a/tests/test_dataset_audio_playlists.py b/tests/test_dataset_audio_playlists.py
+index fa5ed69ddf2..9f0bff3a5f5 100644
+--- a/tests/test_dataset_audio_playlists.py
++++ b/tests/test_dataset_audio_playlists.py
+@@ -99,6 +99,9 @@ _RENAME = {
+     "_audio_resample_filter": "_resample_filter",
+     "_audio_head": "_head",
+     "_audio_refuse_playlist": "refuse_playlist",
++    "_audio_sound_track": "sound_track",
++    "_audio_readable": "readable",
++    "_UNREADABLE_SOUND": "UNREADABLE_SOUND",
+     "_AUDIO_HEAD_BYTES": "_HEAD_BYTES",
+     "_AUDIO_PLAYLIST_MARKS": "_PLAYLIST_MARKS",
+     "ValueError": "PlaylistRefused",
+@@ -132,6 +135,8 @@ def _normalized(path: Path, name: str, rename: dict) -> str:
+         ("_audio_resample", "_resample", "datasets/audio_decode.py"),
+         ("_audio_resample_filter", "_resample_filter", "datasets/audio_decode.py"),
+         ("_audio_av_open", "_av_open", "datasets/audio_decode.py"),
++        ("_audio_sound_track", "sound_track", "media_tracks.py"),
++        ("_audio_readable", "readable", "media_tracks.py"),
+         ("_audio_head", "_head", "media_playlist.py"),
+         ("_audio_refuse_playlist", "refuse_playlist", "media_playlist.py"),
+     ],
+@@ -143,4 +148,6 @@ def test_the_library_and_studio_decoders_do_not_drift(library, studio, file):
+     rename = dict(_RENAME)
+     if not library.endswith("refuse_playlist"):
+         del rename["ValueError"]
++    if library == "_audio_sound_track":
++        rename["ValueError"] = "UnreadableTrack"
+     assert _normalized(_LIBRARY, library, rename) == _normalized(_STUDIO / file, studio, {})
+diff --git a/unsloth/import_fixes.py b/unsloth/import_fixes.py
+index b3a69fcd776..a527e6747d2 100644
+--- a/unsloth/import_fixes.py
++++ b/unsloth/import_fixes.py
+@@ -10940,6 +10940,26 @@ class _AudioResampler:
+                         records.clear()
+ 
+ 
++_UNREADABLE_SOUND = "Unsloth cannot read the sound of this file. Save it with AAC, MP3 or WAV sound and add it again."
++
++
++# Keep these two identical to studio/backend/utils/media_tracks.py.
++def _audio_readable(stream):
++    return getattr(stream, "codec_context", stream) is not None
++
++
++def _audio_sound_track(container):
++    """FFmpeg's pick, else the first track with a decoder. PyAV before 19 ends the process on a track without one."""
++    # PyAV < 13 has no streams.best, so it reads the first track.
++    best = getattr(container.streams, "best", None)
++    stream = best("audio") if best is not None else container.streams.audio[0]
++    # No pick: no track says how many channels it has.
++    for track in (stream, *container.streams.audio) if stream is not None else ():
++        if _audio_readable(track):
++            return track
++    raise ValueError(_UNREADABLE_SOUND)
++
++
+ def _audio_decode_with_av(source, stream_index = None):
+     """Mono float32 at the native rate. Keep identical to studio/backend/utils/datasets/audio_decode.py."""
+     import av
+@@ -10954,9 +10974,7 @@ def _audio_decode_with_av(source, stream_index = None):
+         # stream_index is the container's absolute stream index, as torchcodec reads it; None is the best audio stream.
+         try:
+             if stream_index is None:
+-                # torchcodec also uses av_find_best_stream; PyAV < 13 has no wrapper, so take the first audio track there.
+-                best = getattr(container.streams, "best", None)
+-                stream = best("audio") if best is not None else container.streams.audio[0]
++                stream = _audio_sound_track(container)
+             else:
+                 stream = container.streams[stream_index]
+         except IndexError:
+@@ -10965,6 +10983,8 @@ def _audio_decode_with_av(source, stream_index = None):
+             ) from None
+         if stream.type != "audio":
+             raise ValueError(f"stream {stream_index} is not an audio stream")
++        if not _audio_readable(stream):
++            raise ValueError(_UNREADABLE_SOUND)
+         for frame in container.decode(stream):
+             if resampler is None:
+                 rate = int(frame.sample_rate or 0)
