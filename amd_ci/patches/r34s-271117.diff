@@ -1,0 +1,672 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index f791ce1b38e..a53b0216f7e 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -420,6 +420,7 @@ from .diffusion_speed import (
+     unset_speed_on_fp16_card,
+     unset_speed_on_rocm,
+     fused_qkv_added_bytes,
++    free_versions_near_limit,
+     fresh_compile_count,
+     restore_unfused_projections,
+     int8_gemm_live,
+@@ -21292,6 +21293,7 @@ class DiffusionBackend:
+                     paused_bg.resume()
+                 raise
+             render_t0 = time.perf_counter()
++            free_versions_near_limit(state.pipe, logger)
+             # Inside the slot, so no render uses the tokenizers while they are copied.
+             prime_coalesce_tokenizers_for(state)
+             static_skip_pipe = None
+diff --git a/studio/backend/core/inference/diffusion_compiling.py b/studio/backend/core/inference/diffusion_compiling.py
+index 1eb5cd4b767..78d5e413c3a 100644
+--- a/studio/backend/core/inference/diffusion_compiling.py
++++ b/studio/backend/core/inference/diffusion_compiling.py
+@@ -14,6 +14,7 @@ _TLS = threading.local()
+ _OPEN = [0]
+ _LOCK = threading.Lock()
+ _STATE: dict = {"torch": None, "installed": False, "per_thread": False}
++_WRAPPERS: dict = {}
+ 
+ 
+ def _session_wrapper(orig: Any) -> Any:
+@@ -74,7 +75,17 @@ def is_compiling() -> bool:
+     return _STATE["per_thread"] or getattr(_TLS, "depth", 0) > 0 or _OPEN[0] == 0
+ 
+ 
++def one_wrapper(make: Any, stock: Any, *args: Any) -> Any:
++    """``make(stock, *args)``, built once: Dynamo guards on the function object, so a new one per load
++    recompiles every block and, after enough loads, passes recompile_limit and drops to eager."""
++    key = (make, stock, *args)
++    wrapper = _WRAPPERS.get(key)
++    if wrapper is None:
++        wrapper = _WRAPPERS.setdefault(key, make(stock, *args))
++    return wrapper
++
++
+ if "torch" in sys.modules:
+     install()  # Must precede compiles
+ 
+-__all__ = ["install", "is_compiling", "thread_compiling"]
++__all__ = ["install", "is_compiling", "one_wrapper", "thread_compiling"]
+diff --git a/studio/backend/core/inference/diffusion_flux_convrot_fused.py b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+index 6d936525e77..75ec0c1c746 100644
+--- a/studio/backend/core/inference/diffusion_flux_convrot_fused.py
++++ b/studio/backend/core/inference/diffusion_flux_convrot_fused.py
+@@ -17,7 +17,7 @@ from . import diffusion_flux3_step_kernels as _step
+ from . import diffusion_int8_gemm as _gemm
+ from . import diffusion_merged_quant_linear as _mql
+ from .diffusion_flux3_qk_rope import is_qk_processor, qk_norm_rope
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ FLUX_CONVROT_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX_CONVROT_FUSED"
+ FLUX3_SPAN_FUSED_ENV = "UNSLOTH_DIFFUSION_FLUX3_SPAN_FUSED"
+@@ -773,7 +773,7 @@ def _patch_f1_single(cls: Any) -> bool:
+     if not addcmul and not _has(current, "f1_single"):
+         return False
+     _STOCK[(cls, "forward")] = current
+-    cls.forward = _make_f1_single_forward(current, addcmul)
++    cls.forward = one_wrapper(_make_f1_single_forward, current, addcmul)
+     return True
+ 
+ 
+@@ -834,7 +834,7 @@ def _make_f1_projections(stock: Any) -> Any:
+     return _get_projections
+ 
+ 
+-def _patch(owner: Any, attr: str, key: str, make: Any) -> bool:
++def _patch(owner: Any, attr: str, key: str, make: Any, *args: Any) -> bool:
+     current = getattr(owner, attr, None)
+     if current is None:
+         return False
+@@ -843,7 +843,7 @@ def _patch(owner: Any, attr: str, key: str, make: Any) -> bool:
+     if not _has(current, key):
+         return False
+     _STOCK[(owner, attr)] = current
+-    setattr(owner, attr, make(current))
++    setattr(owner, attr, one_wrapper(make, current, *args))
+     return True
+ 
+ 
+@@ -864,7 +864,7 @@ def _patch_span_single(cls: Any, mod: Any) -> bool:
+         if not _has(stock, "f3_single"):
+             return False
+         _SPAN_STOCK[cls] = stock
+-        registry[cls] = _make_f3_single_forward(stock, mod)
++        registry[cls] = one_wrapper(_make_f3_single_forward, stock, mod)
+     _SPAN_MOD[0] = mod
+     cond.JOINT_ATTN_FF = _span_attn_ff
+     return True
+@@ -917,16 +917,14 @@ def _install_patches(logger: Any = None) -> dict:
+             )
+             ff = getattr(mod, ff_cls, None)
+             if ff is not None and swiglu in _CLS:
+-                done[f"{prefix}_ff"] = _patch(
+-                    ff, "forward", "ff", lambda s, c = swiglu: _make_ff_forward(s, c)
+-                )
++                done[f"{prefix}_ff"] = _patch(ff, "forward", "ff", _make_ff_forward, swiglu)
+                 if done[f"{prefix}_ff"]:
+                     _CLS[ff_cls] = ff
+         if f2 is not None and "Flux2SwiGLU" in _CLS:
+             proc = getattr(f2, "Flux2ParallelSelfAttnProcessor", None)
+             if proc is not None:
+                 done["f2_parallel"] = _patch(
+-                    proc, "__call__", "f2_parallel", lambda s: _make_f2_parallel_call(s, f2)
++                    proc, "__call__", "f2_parallel", _make_f2_parallel_call, f2
+                 )
+         if f3 is not None and "Flux3FeedForward" in _CLS:
+             proc, attn_cls = (
+@@ -949,7 +947,7 @@ def _install_patches(logger: Any = None) -> dict:
+                 ):
+                     cls = getattr(f3, cls_name, None)
+                     if cls is not None:
+-                        done[key] = _patch(cls, "forward", key, lambda s, m = make: m(s, f3))
++                        done[key] = _patch(cls, "forward", key, make, f3)
+                         if key == "f3_single" and not done[key] and span_single_enabled():
+                             done[key] = _patch_span_single(cls, f3)
+     if logger is not None:
+diff --git a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+index 3cf5d2637ab..e07418d8f1f 100644
+--- a/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
++++ b/studio/backend/core/inference/diffusion_krea2_prefix_kv.py
+@@ -491,7 +491,9 @@ def _patch_swiglu(logger: Any = None) -> bool:
+             logger.info("diffusion.krea2: stock Krea2SwiGLU kept (forward body differs)")
+         return False
+     _STATE["swiglu_stock"] = current
+-    cls.forward = _make_swiglu_forward(current)
++    from .diffusion_compiling import one_wrapper
++
++    cls.forward = one_wrapper(_make_swiglu_forward, current)
+     return True
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_qwenimage21_fused.py b/studio/backend/core/inference/diffusion_qwenimage21_fused.py
+index 0a9da926a67..df97c13076b 100644
+--- a/studio/backend/core/inference/diffusion_qwenimage21_fused.py
++++ b/studio/backend/core/inference/diffusion_qwenimage21_fused.py
+@@ -11,7 +11,7 @@ import threading
+ import types
+ from typing import Any, Optional
+ from .rocm_bf16 import is_rocm_torch
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ Q21_CONVROT_FUSED_ENV = "UNSLOTH_DIFFUSION_Q21_CONVROT_FUSED"
+ _PREPARE = "_qwenimage21_prepare_qkv"
+@@ -216,7 +216,7 @@ def _patch_prepare(logger: Any = None, owner: str = "fused") -> bool:
+             return False
+         _STATE["stock"] = (mod, current)
+         _STATE["owners"] = {owner}
+-        _STATE["installed"] = _make_prepare(current, mod)
++        _STATE["installed"] = one_wrapper(_make_prepare, current, mod)
+         setattr(mod, _PREPARE, _STATE["installed"])
+     return True
+ 
+diff --git a/studio/backend/core/inference/diffusion_speed.py b/studio/backend/core/inference/diffusion_speed.py
+index e9e804dcf36..4f8582729d5 100644
+--- a/studio/backend/core/inference/diffusion_speed.py
++++ b/studio/backend/core/inference/diffusion_speed.py
+@@ -1906,6 +1906,16 @@ def is_compile_failure(exc: BaseException) -> bool:
+     return bool(kinds) and isinstance(exc, tuple(kinds))
+ 
+ 
++def recompile_limit_hit(exc: BaseException) -> bool:
++    """Dynamo's error past recompile_limit under fullgraph=True, raised before anything ran."""
++    try:
++        import torch
++        kind = getattr(torch._dynamo.exc, "FailOnRecompileLimitHit", None)
++    except Exception:  # noqa: BLE001
++        return False
++    return isinstance(kind, type) and isinstance(exc, kind)
++
++
+ def _drop_tracebacks(exc: BaseException) -> None:
+     from .diffusion_vae_oom import drop_tracebacks  # noqa: PLC0415
+     drop_tracebacks(exc)
+@@ -1918,6 +1928,8 @@ class _CompileGuard:
+         self.logger = logger
+         self.error: Optional[str] = None
+         self.restores: list = []
++        # a wrapper around the blocks handles the recompile limit itself
++        self.passes_limit = False
+ 
+     def fail(self, exc: BaseException, owner: Any) -> None:
+         if self.error is None:
+@@ -1947,7 +1959,9 @@ class _CompileGuard:
+                 try:
+                     return compiled(*args, **kwargs)
+                 except Exception as exc:  # noqa: BLE001 - reraised unless a compile-time failure
+-                    if not is_compile_failure(exc):
++                    if not is_compile_failure(exc) and (
++                        guard.passes_limit or not recompile_limit_hit(exc)
++                    ):
+                         raise
+                     guard.fail(exc, owner)
+                     # The handled exception pins inductor's frames through the retry.
+@@ -1989,6 +2003,77 @@ def guard_compiled_blocks(transformer: Any, logger: Any = None) -> int:
+     return count
+ 
+ 
++def _version_limit() -> int:
++    """The lower of Dynamo's two limits on the compiled versions one function may hold."""
++    names = (
++        "recompile_limit",
++        "accumulated_recompile_limit",
++        "cache_size_limit",
++        "accumulated_cache_size_limit",
++    )
++    limits = [compile_config.get_knob(_DYNAMO_MODULE, name) for name in names]
++    return min((int(n) for n in limits if n), default = 0)
++
++
++def free_versions_near_limit(pipe: Any, logger: Any = None) -> int:
++    """Each new picture size compiles more versions of a static block; past the limit it would run eager.
++
++    Call between renders. The sizes still in use compile again from the caches.
++    """
++    try:
++        from torch._dynamo.eval_frame import reset_code
++
++        from . import diffusion_compile_cache as compile_cache
++        from .diffusion_cuda_graph import reset_all
++
++        forwards = set()
++        for dit in _guarded_dits(pipe):
++            guard = getattr(dit, "_unsloth_compile_guard", None)
++            if guard is None or guard.error is not None or guard.passes_limit:
++                continue
++            for module in dit.modules():
++                if getattr(module, "_compiled_call_impl", None) is not None:
++                    for forward in (module.forward, type(module).forward):
++                        code = getattr(getattr(forward, "__func__", forward), "__code__", None)
++                        if code is not None:
++                            forwards.add(code)
++        limit = _version_limit()
++        if not forwards or not limit:
++            return 0
++        entries = compile_cache._dynamo_entries() or {}
++        held = [
++            (code, len(versions))
++            for code, versions in entries.values()
++            if compile_cache._serves(code, forwards)
++        ]
++        # One render adds up to 14 per UNet pass, so a quarter stays free.
++        if not any(count >= limit * 3 // 4 for _code, count in held):
++            return 0
++        lock = compile_cache._compile_lock()
++        acquire = getattr(lock, "acquire", None)
++        if acquire is not None and not acquire(blocking = False):
++            return 0  # a background compile runs; the next render asks again
++        try:
++            # Recorded graphs replay the kernels of these versions.
++            reset_all(getattr(pipe, "_unsloth_cuda_graphs", ()))
++            for code, _count in held:
++                reset_code(code)
++        finally:
++            if acquire is not None:
++                lock.release()
++    except Exception as exc:  # noqa: BLE001 - optimisation only; past the limit the guard runs eager
++        _warn(logger, "compiled versions near the limit", exc)
++        return 0
++    freed = sum(count for _code, count in held)
++    if logger is not None:
++        logger.info(
++            "diffusion.speed: freed %d compiled block versions (limit %d per block type), so new picture sizes stay compiled",
++            freed,
++            limit,
++        )
++    return freed
++
++
+ def _guarded_dits(pipe: Any) -> list:
+     """MiniMax-H3's transformer_ref compiles via a view, so _denoiser_dits misses it."""
+     dits = _denoiser_dits(pipe)
+diff --git a/studio/backend/core/inference/diffusion_zimage_fused.py b/studio/backend/core/inference/diffusion_zimage_fused.py
+index e572a945b6f..6f81171416d 100644
+--- a/studio/backend/core/inference/diffusion_zimage_fused.py
++++ b/studio/backend/core/inference/diffusion_zimage_fused.py
+@@ -9,7 +9,7 @@ import functools
+ import os
+ import threading
+ from typing import Any, Optional
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ ZIMAGE_FUSED_ENV = "UNSLOTH_DIFFUSION_ZIMAGE_FUSED"
+ _MODULE = "diffusers.models.transformers.transformer_z_image"
+@@ -237,7 +237,7 @@ def _patch_ff(logger: Any = None) -> bool:
+                 )
+             return False
+         _STATE["ff_stock"] = current
+-        cls.forward = _make_ff_forward(current)
++        cls.forward = one_wrapper(_make_ff_forward, current)
+     return True
+ 
+ 
+@@ -436,7 +436,7 @@ def _patch_class(logger: Any = None) -> bool:
+                 )
+             return False
+         _STATE["stock"] = current
+-        cls.__call__ = _make_call(current)
++        cls.__call__ = one_wrapper(_make_call, current)
+     return True
+ 
+ 
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 519d6227ea5..988e509d3e3 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -247,6 +247,7 @@ from .rocm_card_room import (
+ )
+ from .diffusion_fp16_guard import fp16_promotes_to_fp32
+ from .diffusion_speed import (
++    free_versions_near_limit,
+     SPEED_DEFAULT,
+     SPEED_EAGER,
+     SPEED_MAX,
+@@ -20531,6 +20532,7 @@ class VideoBackend:
+                 self._active_generate_cancel = cancel
+                 begin_attention_run(state)
+             apply_cpu_render_threads(state.device)
++            free_versions_near_limit(state.pipe, logger)
+             # A still-building VAE prebuild child holds VRAM the admission below reads as taken.
+             import sys
+ 
+diff --git a/studio/backend/core/inference/video_ltx2.py b/studio/backend/core/inference/video_ltx2.py
+index 5bbc40bcf57..f02f010e2fc 100644
+--- a/studio/backend/core/inference/video_ltx2.py
++++ b/studio/backend/core/inference/video_ltx2.py
+@@ -1119,15 +1119,6 @@ def ensure_recompile_limit(limit: int = LTX2_RECOMPILE_LIMIT) -> None:
+             pass
+ 
+ 
+-def _recompile_limit_hit(exc: BaseException) -> bool:
+-    try:
+-        import torch
+-        kind = getattr(torch._dynamo.exc, "FailOnRecompileLimitHit", None)
+-    except Exception:  # noqa: BLE001
+-        return False
+-    return isinstance(kind, type) and isinstance(exc, kind)
+-
+-
+ LTX2_KEEP_GRAPHS_ENV = "UNSLOTH_LTX2_KEEP_GRAPHS_PAST_LIMIT"
+ 
+ 
+@@ -1152,6 +1143,8 @@ def _run_only(inner: Any, torch: Any) -> Any:
+ 
+ 
+ def _stg_adapted(inner: Any, guard: Any, transformer: Any, torch: Any) -> Any:
++    from .diffusion_speed import recompile_limit_hit
++
+     run_only: list = [None]
+ 
+     def adapted(*args: Any, **kwargs: Any) -> Any:
+@@ -1164,7 +1157,7 @@ def _stg_adapted(inner: Any, guard: Any, transformer: Any, torch: Any) -> Any:
+         try:
+             return inner(*args, **kwargs)
+         except Exception as exc:  # noqa: BLE001 -- reraised unless the recompile limit was hit
+-            if guard is None or guard.error is not None or not _recompile_limit_hit(exc):
++            if guard is None or guard.error is not None or not recompile_limit_hit(exc):
+                 raise
+             exc.__traceback__ = None
+             keep = _run_only(inner, torch) if _keep_graphs_past_limit() else None
+@@ -1186,6 +1179,8 @@ def _stg_adapted(inner: Any, guard: Any, transformer: Any, torch: Any) -> Any:
+     adapted._unsloth_stg_adapter = True
+     if guard is not None:
+         adapted._unsloth_compile_guard = guard
++        if hasattr(guard, "passes_limit"):
++            guard.passes_limit = True
+     # A compile moved below an offload hook rebuilds the callable, so re-apply the adapter around it.
+     adapted._unsloth_rewrap = lambda new_inner: _stg_adapted(new_inner, guard, transformer, torch)
+     return adapted
+diff --git a/studio/backend/core/inference/video_wan_fused.py b/studio/backend/core/inference/video_wan_fused.py
+index 911c69b09ab..0d33627eb8a 100644
+--- a/studio/backend/core/inference/video_wan_fused.py
++++ b/studio/backend/core/inference/video_wan_fused.py
+@@ -11,7 +11,7 @@ import threading
+ from typing import Any, Callable, Optional
+ from .rocm_bf16 import is_rocm_torch
+ from .triton_closure_globals import publishes_closure_globals
+-from .diffusion_compiling import is_compiling as _thread_compiling
++from .diffusion_compiling import is_compiling as _thread_compiling, one_wrapper
+ 
+ WAN_FUSED_ENV = "UNSLOTH_DIFFUSION_WAN_FUSED_ADALN"
+ # 0 turns off the fused rotary only; the block fusion stays.
+@@ -1012,7 +1012,7 @@ def install(
+         _VERIFY_OOM.clear()
+         _VERIFY_OOM_NUMEL.clear()
+         _COUNTS["fused"] = _COUNTS["stock"] = _LEAN_COUNTS["lean"] = 0
+-        cls.forward = _make_forward(stock)
++        cls.forward = one_wrapper(_make_forward, stock)
+     if logger is not None:
+         try:
+             logger.info(
+diff --git a/studio/backend/tests/test_diffusion_many_picture_sizes.py b/studio/backend/tests/test_diffusion_many_picture_sizes.py
+new file mode 100644
+index 00000000000..9933b16ab2c
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_many_picture_sizes.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A UNet block compiles once per picture size; many sizes in one session must not reach Dynamo's limit."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion_speed as ds  # noqa: E402
++
++
++class _Block(torch.nn.Module):
++    def forward(self, x):
++        return x + x.shape[-1]
++
++
++class _Net(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.block = _Block()
++
++    def forward(self, x):
++        return self.block(x)
++
++
++class _Graphs:
++    def __init__(self):
++        self.resets = 0
++
++    def reset(self):
++        self.resets += 1
++
++
++@pytest.fixture
++def small_limits():
++    config = torch._dynamo.config
++    names = ("recompile_limit", "accumulated_recompile_limit")
++    if not all(hasattr(config, name) for name in names):
++        pytest.skip("this torch names the limits differently")
++    before = {name: getattr(config, name) for name in names}
++    torch._dynamo.reset()
++    for name in names:
++        setattr(config, name, 8)
++    yield
++    for name, value in before.items():
++        setattr(config, name, value)
++    torch._dynamo.reset()
++
++
++@pytest.mark.parametrize("fullgraph", [True, False])
++def test_many_sizes_in_one_session_stay_compiled(small_limits, monkeypatch, fullgraph):
++    monkeypatch.setattr(ds.compile_config, "_KNOBS", {})
++    compiled = []
++
++    def backend(graph, _inputs):
++        compiled.append(1)
++        return graph.forward
++
++    net = _Net()
++    net.block.compile(backend = backend, fullgraph = fullgraph, dynamic = False)
++    assert ds.guard_compiled_blocks(net) == 1
++    graphs = _Graphs()
++    pipe = types.SimpleNamespace(transformer = net, _unsloth_cuda_graphs = (graphs,))
++    for size in range(1, 41):
++        ds.free_versions_near_limit(pipe)
++        assert torch.equal(net(torch.zeros(size)), torch.full((size,), float(size)))
++    assert net._unsloth_compile_guard.error is None
++    assert len(compiled) == 40  # a size past the limit would have run eager
++    assert graphs.resets > 0
++
++
++def test_below_the_limit_nothing_is_freed(small_limits, monkeypatch):
++    monkeypatch.setattr(ds.compile_config, "_KNOBS", {})
++    net = _Net()
++    net.block.compile(backend = "eager", fullgraph = True, dynamic = False)
++    ds.guard_compiled_blocks(net)
++    pipe = types.SimpleNamespace(transformer = net)
++    for size in range(1, 5):
++        net(torch.zeros(size))
++    assert ds.free_versions_near_limit(pipe) == 0
+diff --git a/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py b/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py
+new file mode 100644
+index 00000000000..eb65098a2df
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_patch_wrapper_reuse.py
+@@ -0,0 +1,135 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Dynamo guards on patched function objects: a new one per load recompiles, then hits recompile_limit."""
++
++from __future__ import annotations
++
++import gc
++import weakref
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++
++
++def _zimage():
++    from core.inference import diffusion_zimage_fused as zf
++    from diffusers.models.transformers import transformer_z_image as mod
++
++    def install():
++        assert zf._patch_class() and zf._patch_ff()
++
++    return (
++        install,
++        zf.uninstall,
++        [(mod.ZSingleStreamAttnProcessor, "__call__"), (mod.FeedForward, "forward")],
++    )
++
++
++def _flux():
++    from core.inference import diffusion_flux_convrot_fused as fused
++
++    fused._install_patches()
++    fused._install_f1_patches()
++    spots = [key for key in fused._STOCK if not isinstance(key[0], str)]
++    fused.uninstall()
++    assert len(spots) >= 5
++
++    def install():
++        fused._install_patches()
++        fused._install_f1_patches()
++
++    return install, fused.uninstall, spots
++
++
++def _krea2():
++    from core.inference import diffusion_krea2_prefix_kv as kv
++    from diffusers.models.transformers import transformer_krea2 as mod
++
++    def install():
++        assert kv._patch_swiglu()
++
++    return install, kv.uninstall_swiglu_shared, [(mod.Krea2SwiGLU, "forward")]
++
++
++def _qwenimage21():
++    from core.inference import diffusion_qwenimage21_fused as qf
++    from diffusers.models.transformers import transformer_qwenimage21 as mod
++
++    def install():
++        assert qf._patch_prepare()
++
++    return install, qf.uninstall, [(mod, qf._PREPARE)]
++
++
++def _wan(monkeypatch):
++    from core.inference import video_wan_fused as wf
++    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
++
++    monkeypatch.setattr(wf, "wanted", lambda *args: True)
++
++    def install():
++        assert wf.install(torch.float16, "cuda")
++
++    return install, wf.uninstall, [(WanTransformerBlock, "forward")]
++
++
++@pytest.mark.parametrize("family", ["zimage", "flux", "krea2", "qwenimage21", "wan"])
++def test_a_reload_puts_the_same_functions_back(family, monkeypatch):
++    install, uninstall, spots = (
++        _wan(monkeypatch)
++        if family == "wan"
++        else {"zimage": _zimage, "flux": _flux, "krea2": _krea2, "qwenimage21": _qwenimage21}[
++            family
++        ]()
++    )
++    uninstall()
++    stock = [getattr(owner, attr) for owner, attr in spots]
++    try:
++        install()
++        first = [getattr(owner, attr) for owner, attr in spots]
++        assert not any(a is b for a, b in zip(first, stock))
++        uninstall()
++        assert all(getattr(owner, attr) is s for (owner, attr), s in zip(spots, stock))
++        install()
++        again = [getattr(owner, attr) for owner, attr in spots]
++        assert [a is b for a, b in zip(first, again)] == [True] * len(spots)
++    finally:
++        uninstall()
++
++
++def test_zimage_reloads_reuse_the_code_but_not_the_model():
++    from core.inference import diffusion_zimage_fused as zf
++    from diffusers.models.transformers.transformer_z_image import ZImageTransformerBlock
++
++    entries = pytest.importorskip("torch._dynamo.eval_frame")._debug_get_cache_entry_list
++    code = ZImageTransformerBlock.forward.__code__
++    zf.uninstall()
++    torch._dynamo.reset()
++    counts = []
++    try:
++        for _load in range(3):
++            assert zf._patch_class() and zf._patch_ff()
++            block = ZImageTransformerBlock(0, 64, 2, 2, 1e-5, True, modulation = False).eval()
++            block.compile(backend = "eager", dynamic = True)
++            args = (
++                torch.randn(1, 8, 64),
++                torch.ones(1, 8, dtype = torch.bool),
++                torch.polar(torch.ones(1, 8, 16), torch.zeros(1, 8, 16)),
++            )
++            with torch.no_grad():
++                # each load has weights of its own
++                assert torch.equal(block(*args), block.forward(*args))
++            counts.append(len(entries(code)))
++            zf.uninstall()
++            held = [weakref.ref(block), *map(weakref.ref, block.parameters())]
++            del block
++            gc.collect()
++            assert not any(ref() is not None for ref in held)
++    finally:
++        zf.uninstall()
++        torch._dynamo.reset()
++    assert counts[0] >= 1
++    assert counts == [counts[0]] * 3
+diff --git a/studio/backend/tests/test_diffusion_regional_compile.py b/studio/backend/tests/test_diffusion_regional_compile.py
+index c425a8231a6..edf50450b22 100644
+--- a/studio/backend/tests/test_diffusion_regional_compile.py
++++ b/studio/backend/tests/test_diffusion_regional_compile.py
+@@ -320,3 +320,31 @@ def test_a_trace_that_takes_another_path_falls_back_to_eager():
+         assert "SpeculationLogDivergence" in net._unsloth_compile_guard.error
+     # an assertion of the model itself still reaches the user
+     assert not ds.is_compile_failure(AssertionError("shape"))
++
++
++def test_past_the_recompile_limit_a_block_runs_eager_instead_of_failing():
++    if not hasattr(torch._dynamo.exc, "FailOnRecompileLimitHit"):
++        pytest.skip("this torch only warns at the limit")
++
++    class Block(torch.nn.Module):
++        def forward(self, x):
++            return x + x.shape[0]
++
++    name = (
++        "recompile_limit"
++        if hasattr(torch._dynamo.config, "recompile_limit")
++        else "cache_size_limit"
++    )
++    before = getattr(torch._dynamo.config, name)
++    torch._dynamo.reset()
++    setattr(torch._dynamo.config, name, 2)
++    try:
++        net = torch.nn.Sequential(Block())
++        net[0].compile(backend = "eager", fullgraph = True, dynamic = False)
++        assert ds.guard_compiled_blocks(net) == 1
++        for size in (2, 3, 4, 5):
++            assert torch.equal(net(torch.zeros(size)), torch.full((size,), float(size)))
++        assert "FailOnRecompileLimitHit" in net._unsloth_compile_guard.error
++    finally:
++        setattr(torch._dynamo.config, name, before)
++        torch._dynamo.reset()
