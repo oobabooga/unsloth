@@ -1,0 +1,989 @@
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index c35c5aa8ff4..eb321e9fe42 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -12348,6 +12348,52 @@ def _install_group_offload_buffer_onload(go: Any) -> bool:
+     return True
+ 
+ 
++UPLOAD_WAIT_ENV = "UNSLOTH_DIFFUSION_ROCM_UPLOAD_WAIT"
++
++
++def _install_group_offload_upload_wait(go: Any) -> bool:
++    """Windows ROCm: after diffusers' wait on the host a kernel can still read what the memory held before the copy."""
++    import torch
++
++    group_cls = getattr(go, "ModuleGroup", None)
++    hook_cls = getattr(go, "GroupOffloadingHook", None)
++    onload = getattr(group_cls, "onload_", None)
++    forward = getattr(hook_cls, "pre_forward", None)
++    if sys.platform != "win32" or not is_rocm_torch(torch) or _env_off(UPLOAD_WAIT_ENV):
++        return False
++    if onload is None or forward is None or getattr(group_cls, "_unsloth_upload_wait", False):
++        return False
++
++    @functools.wraps(onload)
++    def onload_(self: Any, *args: Any, **kwargs: Any) -> Any:
++        if self.stream is None:
++            return onload(self, *args, **kwargs)
++        non_blocking, self.non_blocking = self.non_blocking, True
++        try:
++            out = onload(self, *args, **kwargs)
++        finally:
++            self.non_blocking = non_blocking
++        self._unsloth_uploaded = torch.cuda.Event()
++        self._unsloth_uploaded.record(self.stream)
++        return out
++
++    @functools.wraps(forward)
++    def pre_forward(self: Any, module: Any, *args: Any, **kwargs: Any) -> Any:
++        out = forward(self, module, *args, **kwargs)
++        group = self.group
++        uploaded = getattr(group, "_unsloth_uploaded", None)
++        if uploaded is not None and group.onload_leader is module:
++            # This group's copy only: the next group's, already on its way, still overlaps this forward.
++            torch.cuda.current_stream(group.onload_device).wait_event(uploaded)
++            group._unsloth_uploaded = None
++        return out
++
++    group_cls.onload_ = onload_
++    hook_cls.pre_forward = pre_forward
++    group_cls._unsloth_upload_wait = True
++    return True
++
++
+ def _keep_quant_states_onloaded(group: Any) -> None:
+     """Without a stream, offload's module.to("cpu") moves bitsandbytes 4-bit scales, but onload re-points only .data."""
+     params = [p for m in getattr(group, "modules", None) or () for p in m.parameters()]
+@@ -12379,6 +12425,7 @@ def install_group_offload_buffer_restore() -> bool:
+ 
+     _install_group_offload_torchao_host_copy(go)
+     _install_group_offload_buffer_onload(go)
++    _install_group_offload_upload_wait(go)
+     group_cls = getattr(go, "ModuleGroup", None)
+     original = getattr(group_cls, "_offload_to_memory", None)
+     if original is None or getattr(original, "_unsloth_buffer_restore", False):
+diff --git a/studio/backend/tests/conftest.py b/studio/backend/tests/conftest.py
+index 0d0ad35e5b4..b3b2d9b4134 100644
+--- a/studio/backend/tests/conftest.py
++++ b/studio/backend/tests/conftest.py
+@@ -1843,3 +1843,27 @@ def _fresh_remote_image_cache(monkeypatch):
+     if route is not None and hasattr(route, "_REMOTE_IMAGE_CACHE"):
+         monkeypatch.setattr(route, "_REMOTE_IMAGE_CACHE", collections.OrderedDict())
+         monkeypatch.setattr(route, "_remote_image_cache_chars", 0)
++
++
++def pytest_runtest_makereport(item, call):
++    if call.when != "call" or call.excinfo is None or "group_offload" not in item.nodeid:
++        return
++    import torch
++
++    loc = next(t.frame.f_locals for t in reversed(call.excinfo.traceback) if "bare" in t.frame.f_locals)
++    net, x, bare = loc["net"], loc["x"], loc["bare"]
++    zeros = lambda t: [int((t == 0).sum()), t.numel()]
++    out = {"x": x.float().cpu().tolist()[1][-6:], "bare_zeros": zeros(bare)}
++    weights = [m.proj["q"].weight.detach().cpu().clone() for m in net.blocks]
++    y = x.cpu().float()
++    for w in reversed(weights):
++        y = y @ w.float().T
++    out["reference_minus_bare"] = float((y - bare.cpu().float()).abs().max())
++    out["host_zeros"] = [zeros(w) for w in weights]
++    for name in ("out", "expected"):
++        if name in loc:
++            out[name + "_zeros"] = zeros(loc[name])
++    for i in range(6):
++        z = net(x)
++        out[f"again{i}"] = [bool(torch.equal(z, bare)), zeros(z)[0], float((z - bare).abs().max())]
++    item.add_report_section("call", "why", repr(out))
+diff --git a/studio/backend/tests/test_diffusion_lora_files.py b/studio/backend/tests/test_diffusion_lora_files.py
+index 91dc37da854..310ac704615 100644
+--- a/studio/backend/tests/test_diffusion_lora_files.py
++++ b/studio/backend/tests/test_diffusion_lora_files.py
+@@ -395,7 +395,9 @@ def test_lokr_attached_under_group_offload_moves_with_its_group(tmp_path, use_st
+         pytest.skip("needs CUDA")
+     from diffusers.hooks import apply_group_offloading
+     from safetensors.torch import save_file
++    from core.inference.diffusion_memory import install_group_offload_buffer_restore
+ 
++    install_group_offload_buffer_restore()  # as every streamed placement does
+     torch.manual_seed(0)
+ 
+     class _Net(torch.nn.Module):
+diff --git a/studio/backend/tests/test_diffusion_stream_upload_wait.py b/studio/backend/tests/test_diffusion_stream_upload_wait.py
+new file mode 100644
+index 00000000000..f0378f94466
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_stream_upload_wait.py
+@@ -0,0 +1,172 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Windows ROCm: a streamed weight is waited for by the stream that computes, not only by the host."""
++
++from __future__ import annotations
++
++import copy
++import sys
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("diffusers")
++
++from core.inference import diffusion_memory as dm
++from core.inference.rocm_bf16 import is_rocm_torch
++
++ON_WINDOWS_ROCM = sys.platform == "win32" and is_rocm_torch(torch) and torch.cuda.is_available()
++
++
++def _fake_go(log):
++    """diffusers' two classes, with the calls that matter here written to ``log``."""
++
++    class ModuleGroup:
++        onload_device = "cuda"
++        onload_leader = None
++
++        def __init__(
++            self,
++            name,
++            stream,
++            non_blocking = False,
++        ):
++            self.name, self.stream, self.non_blocking = name, stream, non_blocking
++            self.onload_self = True
++
++        def onload_(self):
++            log.append(("copy", self.name, self.non_blocking))
++
++    class GroupOffloadingHook:
++        def __init__(
++            self,
++            group,
++            next_group = None,
++        ):
++            self.group, self.next_group = group, next_group
++
++        def pre_forward(self, module, *args, **kwargs):
++            if self.group.onload_leader is None:
++                self.group.onload_leader = module
++            if self.group.onload_leader == module:
++                if self.group.onload_self:
++                    self.group.onload_()
++                if self.next_group is not None:
++                    self.next_group.onload_()
++            return args, kwargs
++
++    return types.SimpleNamespace(ModuleGroup = ModuleGroup, GroupOffloadingHook = GroupOffloadingHook)
++
++
++@pytest.fixture
++def windows_rocm(monkeypatch):
++    log = []
++
++    class Event:
++        def record(self, stream):
++            self.after = [e for e in log if e[0] == "copy"][-1][1]
++            log.append(("record", self.after, stream))
++
++    compute = types.SimpleNamespace(wait_event = lambda e: log.append(("compute waits", e.after)))
++    monkeypatch.setattr(dm.sys, "platform", "win32")
++    monkeypatch.setattr(dm, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.setattr(torch.cuda, "Event", Event)
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device = None: compute)
++    monkeypatch.delenv(dm.UPLOAD_WAIT_ENV, raising = False)
++    return log
++
++
++def test_the_computing_stream_waits_for_the_copy_before_the_forward(windows_rocm):
++    go = _fake_go(windows_rocm)
++    assert dm._install_group_offload_upload_wait(go) is True
++    group = go.ModuleGroup("a", "side")
++    assert go.GroupOffloadingHook(group).pre_forward("block", 1, k = 2) == ((1,), {"k": 2})
++    assert windows_rocm == [("copy", "a", True), ("record", "a", "side"), ("compute waits", "a")]
++    assert group.non_blocking is False  # diffusers sets it itself after the first forward
++
++
++def test_a_block_does_not_wait_for_the_next_blocks_copy(windows_rocm):
++    go = _fake_go(windows_rocm)
++    dm._install_group_offload_upload_wait(go)
++    first, second = go.ModuleGroup("a", "side"), go.ModuleGroup("b", "side")
++    second.onload_self = False
++    go.GroupOffloadingHook(first, second).pre_forward("block a")
++    assert [e[1] for e in windows_rocm if e[0] == "compute waits"] == ["a"]
++    go.GroupOffloadingHook(second).pre_forward("block b")
++    go.GroupOffloadingHook(second).pre_forward("block b")
++    assert [e[1] for e in windows_rocm if e[0] == "compute waits"] == ["a", "b"]
++
++
++def test_a_failed_copy_leaves_nothing_to_wait_for(windows_rocm):
++    go = _fake_go(windows_rocm)
++
++    def onload_(self):
++        raise RuntimeError("out of memory")
++
++    go.ModuleGroup.onload_ = onload_
++    dm._install_group_offload_upload_wait(go)
++    group = go.ModuleGroup("a", "side")
++    with pytest.raises(RuntimeError, match = "out of memory"):
++        go.GroupOffloadingHook(group).pre_forward("block")
++    assert group.non_blocking is False and not hasattr(group, "_unsloth_uploaded")
++
++
++def test_a_group_without_a_stream_is_copied_as_before(windows_rocm):
++    go = _fake_go(windows_rocm)
++    dm._install_group_offload_upload_wait(go)
++    go.GroupOffloadingHook(go.ModuleGroup("a", None)).pre_forward("block")
++    assert windows_rocm == [("copy", "a", False)]
++
++
++def test_it_installs_once(windows_rocm):
++    go = _fake_go(windows_rocm)
++    assert dm._install_group_offload_upload_wait(go) is True
++    assert dm._install_group_offload_upload_wait(go) is False
++
++
++@pytest.mark.parametrize(
++    "platform, rocm, env",
++    [("linux", True, None), ("win32", False, None), ("darwin", False, None), ("win32", True, "0")],
++)
++def test_other_systems_keep_diffusers_own_hooks(windows_rocm, monkeypatch, platform, rocm, env):
++    monkeypatch.setattr(dm.sys, "platform", platform)
++    monkeypatch.setattr(dm, "is_rocm_torch", lambda _torch: rocm)
++    if env is not None:
++        monkeypatch.setenv(dm.UPLOAD_WAIT_ENV, env)
++    go = _fake_go(windows_rocm)
++    before = go.ModuleGroup.onload_, go.GroupOffloadingHook.pre_forward
++    assert dm._install_group_offload_upload_wait(go) is False
++    assert (go.ModuleGroup.onload_, go.GroupOffloadingHook.pre_forward) == before
++
++
++@pytest.mark.skipif(not ON_WINDOWS_ROCM, reason = "needs a Radeon under Windows")
++@pytest.mark.parametrize("grad", [True, False])
++@pytest.mark.parametrize("width", [24, 512])
++def test_streamed_blocks_compute_with_their_own_weights(width, grad):
++    """On the card. A pytest started by another pytest never shows the fault: run this file directly."""
++    from diffusers.hooks import apply_group_offloading
++
++    dm.install_group_offload_buffer_restore()
++    torch.manual_seed(0)
++    layers = [torch.nn.Linear(width, width, bias = False) for _ in range(3)]
++    net = torch.nn.Sequential(torch.nn.Sequential(*layers)).to(torch.bfloat16)
++    kept = copy.deepcopy(net)
++    x = torch.randn(2, width, device = "cuda", dtype = torch.bfloat16)
++    apply_group_offloading(
++        net,
++        onload_device = torch.device("cuda"),
++        offload_device = torch.device("cpu"),
++        offload_type = "block_level",
++        num_blocks_per_group = 1,
++        use_stream = True,
++    )
++    assert sum(g.stream is not None for g in dm._offload_groups(net)) == 3
++    with torch.set_grad_enabled(grad):
++        outs = [net(x) for _ in range(24)]
++    torch.cuda.synchronize()
++    expected = kept.to("cuda")(x)
++    wrong = [i for i, out in enumerate(outs) if not torch.equal(out, expected)]
++    torch.cuda.synchronize()  # a process that ends with work still queued can hang there on this driver
++    assert wrong == []
+diff --git a/studio/backend/tests/test_stream_first_use.py b/studio/backend/tests/test_stream_first_use.py
+new file mode 100644
+index 00000000000..c43a49a6747
+--- /dev/null
++++ b/studio/backend/tests/test_stream_first_use.py
+@@ -0,0 +1,694 @@
++"""The first uploads of a new stream, one variant per process (STREAM_CELL); results to STREAM_OUT, nothing is asserted."""
++
++import json, os, time
++import pytest
++
++CELL = os.environ.get("STREAM_CELL")
++pytestmark = pytest.mark.skipif(not CELL, reason = "probe")
++N = 24
++
++
++def _write(**k):
++    open(os.environ["STREAM_OUT"], "w").write(json.dumps(k))
++
++
++def _judge(torch, ys, ref, t):
++    rows = [[round(1e3 * a, 1), int((y == 0).sum()), int((y != ref).sum())] for a, y in zip(t, ys)]
++    bad = [i for i, r in enumerate(rows) if r[2]]
++    return dict(
++        cell = CELL,
++        wrong = len(bad),
++        of = len(rows),
++        last_wrong = bad[-1] if bad else None,
++        right_after_ms = rows[bad[-1] + 1][0] if bad and bad[-1] + 1 < len(rows) else None,
++        size = ys[0].numel(),
++        rows = rows[:16],
++    )
++
++
++def test_first_use():
++    import copy, torch
++    from diffusers.hooks import apply_group_offloading, group_offloading as go
++
++    torch.manual_seed(0)
++    cur = torch.cuda.current_stream()
++    if CELL.startswith("both_"):
++        # the guard off, on, off, on in one process, on the same blocks: wrong forwards and time per forward
++        from core.inference import diffusion_memory as dm, host_pinning as hp
++
++        _, w, blocks, *flags = CELL.split("_")
++        w, blocks = int(w), int(blocks)
++        gc, hc = go.ModuleGroup, go.GroupOffloadingHook
++        saved = None
++        rounds = []
++        os.environ[dm.UPLOAD_WAIT_ENV] = "0"
++        dm.install_group_offload_buffer_restore()
++        dm.install_group_offload_hooks_eager()
++        hp.device_is_integrated = lambda device = None: False
++        os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = "0"
++
++        class Net(torch.nn.Module):
++            def __init__(s):
++                super().__init__()
++                s.blocks = torch.nn.ModuleList(
++                    [
++                        torch.nn.Sequential(
++                            torch.nn.Linear(w, w),
++                            torch.nn.LayerNorm(w),
++                            torch.nn.Linear(w, w, bias = False),
++                        )
++                        if "mix" in flags
++                        else torch.nn.Linear(w, w, bias = False)
++                        for _ in range(blocks)
++                    ]
++                )
++
++            def forward(s, x):
++                for b in s.blocks:
++                    x = b(x)
++                return x
++
++        class Pipe:
++            pass
++
++        net0 = Net().to(torch.bfloat16)
++        x = torch.randn(512 if "big" in flags else 2, w, device = "cuda", dtype = torch.bfloat16)
++        off = (gc.onload_, hc.pre_forward)
++        n = 12 if "big" in flags else N
++        with torch.set_grad_enabled("grad" in flags):
++            for on in [False, True] * int(os.environ.get("STREAM_PAIRS", "3")):
++                gc.onload_, hc.pre_forward = off
++                gc._unsloth_upload_wait = False
++                os.environ[dm.UPLOAD_WAIT_ENV] = "1" if on else "0"
++                assert dm._install_group_offload_upload_wait(go) is on
++                net = copy.deepcopy(net0)
++                if "studio" in flags:
++                    p = Pipe()
++                    p.transformer = net
++                    p.components = {"transformer": net}
++                    assert dm._apply_group_offload(p, "cuda", None)
++                    assert not getattr(net, "_unsloth_group_prefetcher", None)
++                else:
++                    apply_group_offloading(
++                        net,
++                        onload_device = torch.device("cuda"),
++                        offload_device = torch.device("cpu"),
++                        offload_type = "leaf_level" if "leaf" in flags else "block_level",
++                        num_blocks_per_group = None if "leaf" in flags else 1,
++                        use_stream = True,
++                        record_stream = "rec" in flags,
++                        low_cpu_mem_usage = "page" in flags,
++                    )
++                ys = [net(x), net(x)]
++                torch.cuda.synchronize()
++                t0 = time.perf_counter()
++                ys += [net(x) for _ in range(n)]
++                torch.cuda.synchronize()
++                ms = (time.perf_counter() - t0) / n * 1e3
++                ref = copy.deepcopy(net0).to("cuda")(x)
++                torch.cuda.synchronize()
++                rounds.append(
++                    [
++                        "on" if on else "off",
++                        sum(int(not torch.equal(y, ref)) for y in ys),
++                        len(ys),
++                        round(ms, 2),
++                    ]
++                )
++                del net, ys, ref
++        torch.cuda.synchronize()
++        out = _write(
++            cell = CELL,
++            rounds = rounds,
++            wrong = sum(r[1] for r in rounds if r[0] == "on"),
++            of = sum(r[2] for r in rounds if r[0] == "on"),
++            wrong_off = sum(r[1] for r in rounds if r[0] == "off"),
++        )
++        gc.onload_, hc.pre_forward = off
++        return out
++    if CELL.startswith("m_"):
++        # every upload has its own values: says which read was wrong and what it saw instead (zeros, another upload, a mix)
++        fl = CELL.split("_")[1:]
++        s = torch.cuda.Stream()
++        out = []
++        n = 36
++        counts = {}
++        for w in (24, 192, 1024, 2048):
++            hosts = [(torch.rand(w, w) + 3 * i + 1).to(torch.bfloat16) for i in range(6)]
++            hosts = hosts if "page" in fl else [h.pin_memory() for h in hosts]
++            eye = torch.eye(w, device = "cuda", dtype = torch.bfloat16)
++            torch.cuda.synchronize()
++            held, reads = [], []
++            again = []
++            for i in range(n):
++                h = hosts[i % 6]
++                kind = ("add", "matmul", "clone")[i % 3]
++                with torch.cuda.stream(cur if "main" in fl else s):
++                    d = h.to("cuda", non_blocking = "nb" in fl)
++                if "rec" in fl:
++                    d.record_stream(cur)
++                if "sync" in fl:
++                    s.synchronize()
++                if "wait" in fl:
++                    cur.wait_stream(s)
++                if "event" in fl:
++                    e = torch.cuda.Event()
++                    e.record(s)
++                    cur.wait_event(e)
++                reads.append(
++                    (
++                        i,
++                        kind,
++                        d + 0 if kind == "add" else d @ eye if kind == "matmul" else d.clone(),
++                    )
++                )
++                if "hold" in fl:
++                    held.append(d)
++                    again.append((i, "later", d + 0)) if i % 5 == 4 else None
++                if "free" in fl:
++                    cur.synchronize()
++                    del d
++            refs = [h.cuda() for h in hosts]
++            torch.cuda.synchronize()
++            assert all(torch.equal(a.cpu(), b.cpu()) for a, b in zip(refs, hosts))
++            bad = 0
++            for i, kind, v in reads + again:
++                if not torch.equal(v, refs[i % 6]):
++                    bad += 1
++                    part = round(float((v != refs[i % 6]).float().mean()), 3)
++                    saw = (
++                        "zeros"
++                        if not v.any()
++                        else next(
++                            (f"upload {j}" for j in range(6) if torch.equal(v, refs[j])),
++                            "zeros in part"
++                            if bool(((v == 0) | (v == refs[i % 6])).all())
++                            else "mix",
++                        )
++                    )
++                    out.append([w, i, kind, saw, part])
++            held_wrong = sum(int(not torch.equal(d, refs[i % 6])) for i, d in enumerate(held))
++            counts[str(w)] = [bad, len(reads) + len(again), held_wrong]
++        return _write(
++            cell = CELL,
++            sizes = counts,
++            wrong = sum(v[0] for v in counts.values()),
++            of = sum(v[1] for v in counts.values()),
++            seen = out[:40],
++        )
++    if CELL.startswith("load_"):
++        # weights through the real fast load, compared on the computing stream right after it and once more later
++        import logging, tempfile
++        from safetensors.torch import load_file, save_file
++        from core.inference import diffusion_fast_load as fl
++
++        _, kind, how, *flags = CELL.split("_")
++        here = os.environ.get("STREAM_TMP") or tempfile.mkdtemp()
++        extra = {}
++        lines = []
++
++        class Lines(logging.Handler):
++            def emit(s, r):
++                lines.append(r.getMessage())
++
++        lg = logging.getLogger("stream_first_use")
++        lg.setLevel(logging.INFO)
++        lg.addHandler(Lines())
++        if kind == "vae":
++            base = load_file(os.environ["STREAM_FILE"])
++        else:
++            shapes = [
++                (24, 24),
++                (512,),
++                (2048, 256),
++                (1024, 512),
++                (3072,),
++                (1024, 1024),
++                (2048, 1024),
++                (64, 64),
++                (2048, 2048),
++                (4096, 1024),
++                (512, 512),
++                (4096, 4096),
++                (4096, 2048),
++                (4096, 8192),
++                (128, 8),
++                (8192, 8192),
++                (1024, 640),
++                (16, 16),
++            ]
++            # "big": nothing below 1 MiB, so no weight takes the ordinary copy on the computing stream
++            shapes = [z for z in shapes if kind != "big" or 2 * int(torch.Size(z).numel()) >= 2**20]
++            base = {f"t{i}": torch.randn(*z).to(torch.bfloat16) + 2 for i, z in enumerate(shapes)}
++        paths = []
++        for n, f in enumerate((1.0, -1.0, 0.5)):
++            paths.append(os.path.join(here, f"set{n}.safetensors"))
++            save_file({k: (v * f).contiguous().clone() for k, v in base.items()}, paths[-1])
++        # references go up on the computing stream and are read back against the file
++        refs = [{k: v.clone().to("cuda") for k, v in load_file(q).items()} for q in paths]
++        torch.cuda.synchronize()
++        for q, ref in zip(paths, refs):
++            for k, v in load_file(q).items():
++                assert torch.equal(ref[k].cpu(), v), k
++
++        class Holder(torch.nn.Module):
++            def __init__(s, d):
++                super().__init__()
++                s.names = list(d)
++                s.p = torch.nn.ParameterList(
++                    [torch.nn.Parameter(v, requires_grad = False) for v in d.values()]
++                )
++
++        def differ(m, ref, order):
++            return {i: (m.p[i] != ref[m.names[i]]).sum() for i in order}
++
++        loads = int(os.environ.get("STREAM_LOADS", "60"))
++        first = later = 0
++        bad = []
++        staged = []
++        took = 0.0
++        real = torch.cuda.Stream.wait_stream
++        checked = 0
++        with torch.no_grad():
++            for n in range(loads):
++                d = load_file(paths[n % 3])
++                d = {k: v.clone() for k, v in d.items()} if "ram" in flags else d
++                m = Holder(d)
++                del d
++                t0 = time.perf_counter()
++                if "nowait" in flags:
++                    torch.cuda.Stream.wait_stream = lambda s, o: None
++                try:
++                    ctx = (
++                        fl.mapped_upload([m], "cuda", logger = lg, shared_radeon = True)
++                        if how == "mapped"
++                        else fl.fast_upload([m], "cuda", logger = lg)
++                        if how == "fast"
++                        else None
++                    )
++                    if how == "raw":
++                        # control with the known fault: blocking uploads on a second stream, no wait on the computing stream
++                        k = 0
++                        side = torch.cuda.Stream()
++                        with torch.cuda.stream(side):
++                            for q in m.p:
++                                q.data = q.data.to("cuda")
++                        side.synchronize()
++                    else:
++                        with ctx as k:
++                            m.to("cuda")
++                finally:
++                    torch.cuda.Stream.wait_stream = real
++                took += time.perf_counter() - t0
++                staged.append(k)
++                order = list(range(len(m.names)))
++                order = order[::-1] if n % 2 else order
++                a = differ(m, refs[n % 3], order)
++                a = {i: int(v) for i, v in a.items()}
++                torch.cuda.synchronize()
++                time.sleep(0.02)
++                b = {i: int(v) for i, v in differ(m, refs[n % 3], order).items()}
++                checked += len(order)
++                first += sum(v > 0 for v in a.values())
++                later += sum(v > 0 for v in b.values())
++                bad += [
++                    [n, m.names[i], int(m.p[i].nbytes), a[i], b[i], int(m.p[i].numel())]
++                    for i in order
++                    if a[i] or b[i]
++                ]
++                # the freed blocks are used again by the next load, with the old values last seen by the card
++                for q in m.p:
++                    q.add(0)
++                torch.cuda.synchronize()
++                q = None
++                del m
++                if "fresh" in flags:
++                    torch.cuda.empty_cache()  # every load gets new memory from the driver, as a model's first one
++        return _write(
++            cell = CELL,
++            loads = loads,
++            tensors = checked,
++            staged = [min(staged), max(staged)],
++            wrong = first,
++            wrong_later = later,
++            of = checked,
++            bad_loads = len({x[0] for x in bad}),
++            bad = bad[:12],
++            bad_load_ids = sorted({x[0] for x in bad})[:30],
++            ms_per_load = round(took / loads * 1e3, 1),
++            log = sorted(set(lines))[:4],
++        )
++    if CELL.startswith("s_"):
++        # five weights take turns in one block of card memory: an old value that is still seen is a wrong result
++        mode = CELL[2:]
++        s = torch.cuda.Stream()
++        res = {}
++        tiny = torch.ones(1).pin_memory()
++        one = torch.ones(1, device = "cuda")
++        delay = 0.004 if "_d" in mode else 0
++        for w in (24, 512, 2048):
++            hosts = [(torch.rand(w, w) + i).to(torch.bfloat16).pin_memory() for i in range(5)]
++            x = torch.randn(2, w, device = "cuda", dtype = torch.bfloat16)
++            rs = []
++            torch.cuda.synchronize()
++            n = 150 if w < 2048 else 60
++            t0 = time.perf_counter()
++            for i in range(n):
++                h = hosts[i % 5]
++                ev = None
++                with torch.cuda.stream(cur if mode.startswith("default") else s):
++                    if mode.startswith("side"):
++                        d = one.new_empty((w, w), dtype = torch.bfloat16)
++                        tmp = h.to("cuda", non_blocking = True)
++                        d = tmp + 0
++                    else:
++                        d = h.to("cuda", non_blocking = not mode.startswith("block"))
++                    if "event" in mode:
++                        ev = torch.cuda.Event()
++                        ev.record(s)
++                if delay:
++                    time.sleep(delay)
++                if "hostsync" in mode:
++                    s.synchronize()
++                if ev is not None:
++                    cur.wait_event(ev)
++                if "wait" in mode:
++                    cur.wait_stream(s)
++                if "rec" in mode:
++                    cur.record_event()
++                if "cursync" in mode:
++                    cur.synchronize()
++                if "tinyup" in mode:
++                    tiny.to("cuda", non_blocking = True)
++                if "tinykernel" in mode:
++                    one.add_(0)
++                if "tinyclone" in mode:
++                    one.clone()
++                if "markwait" in mode:
++                    e2 = torch.cuda.Event()
++                    e2.record(cur)
++                    s.wait_event(e2)
++                    e3 = torch.cuda.Event()
++                    e3.record(s)
++                    cur.wait_event(e3)
++                if "sidecopy" in mode:
++                    with torch.cuda.stream(s):
++                        one.clone()
++                    cur.wait_stream(s)
++                rs.append(x @ d)
++                cur.synchronize()
++                del d
++            took = (time.perf_counter() - t0) / n * 1e3
++            refs = [x @ h.cuda() for h in hosts]
++            torch.cuda.synchronize()
++            refs = [x @ h.cuda() for h in hosts]
++            res[str(w)] = [
++                sum(int(not torch.equal(r, refs[i % 5])) for i, r in enumerate(rs)),
++                n,
++                round(took, 2),
++            ]
++        return _write(
++            cell = CELL,
++            sizes = res,
++            wrong = sum(v[0] for v in res.values()),
++            of = sum(v[1] for v in res.values()),
++        )
++    if CELL.startswith("k_"):
++        mode = CELL[2:]
++        s = torch.cuda.Stream()
++        res = {}
++        for w in (8, 24, 48, 96, 192, 512, 1024, 2048):
++            h = (torch.rand(w, w) + 1).to(torch.bfloat16)
++            h = h if mode == "pageable" else h.pin_memory()
++            eye = torch.eye(w, device = "cuda", dtype = torch.bfloat16)
++            torch.cuda.synchronize()
++            reads = {"add": [], "matmul": [], "clone": []}
++            for i in range(18):
++                with torch.cuda.stream(cur if mode == "default" else s):
++                    d = h.to("cuda", non_blocking = mode in ("nb_sync", "nb_wait"))
++                if mode == "nb_sync":
++                    s.synchronize()
++                if mode in ("wait", "nb_wait"):
++                    cur.wait_stream(s)
++                kind = ("add", "matmul", "clone")[i % 3]
++                reads[kind].append(
++                    d + 0 if kind == "add" else d @ eye if kind == "matmul" else d.clone()
++                )
++                if mode == "free":
++                    cur.synchronize()
++                    del d
++            ref = h.cuda()
++            torch.cuda.synchronize()
++            res[f"{w}x{w} {w * w * 2} B"] = {
++                k: f"{sum(int(not torch.equal(r, ref)) for r in v)}/{len(v)}"
++                for k, v in reads.items()
++            }
++        return _write(
++            cell = CELL,
++            sizes = res,
++            wrong = sum(int(x.split("/")[0]) for r in res.values() for x in r.values()),
++            of = 18 * 8,
++        )
++    if CELL.startswith("net_"):
++        _, w, *flags = CELL.split("_")
++        w = int(w)
++        norm = "mix" in flags
++
++        class Net(torch.nn.Module):
++            def __init__(s):
++                super().__init__()
++                s.top = torch.nn.Linear(w, w, bias = False) if "top" in flags else None
++                s.blocks = torch.nn.ModuleList(
++                    [
++                        torch.nn.Sequential(
++                            torch.nn.Linear(w, w),
++                            torch.nn.LayerNorm(w),
++                            torch.nn.Linear(w, w, bias = False),
++                        )
++                        if norm
++                        else torch.nn.Linear(w, w, bias = False)
++                        for _ in range(6 if "slow" in flags else 3)
++                    ]
++                )
++
++            def forward(s, x):
++                x = x if s.top is None else s.top(x)
++                for b in s.blocks:
++                    if "slow" in flags:
++                        for _ in range(12):
++                            big @ big
++                    x = b(x)
++                return x
++
++        big = torch.rand(2048, 2048, device = "cuda", dtype = torch.bfloat16)
++        net = Net().to(torch.bfloat16)
++        keep = copy.deepcopy(net)
++        x = torch.randn(2, w, device = "cuda", dtype = torch.bfloat16)
++        extra = {}
++        was = None
++        if "studio1" in flags or "studio0" in flags:
++            from core.inference import diffusion_memory as dm, host_pinning as hp
++
++            os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = "1" if "studio1" in flags else "0"
++            was = hp.device_is_integrated
++            hp.device_is_integrated = lambda device = None: False
++
++            class Pipe:
++                pass
++
++            p = Pipe()
++            p.transformer = net
++            p.components = {"transformer": net}
++            extra["placed"] = dm._apply_group_offload(p, "cuda", None)
++            extra["prefetcher"] = bool(getattr(net, "_unsloth_group_prefetcher", None))
++        else:
++            apply_group_offloading(
++                net,
++                onload_device = torch.device("cuda"),
++                offload_device = torch.device("cpu"),
++                offload_type = "block_level",
++                num_blocks_per_group = 1,
++                use_stream = True,
++                record_stream = "rec" in flags,
++            )
++        orig = go.ModuleGroup._onload_from_memory
++        uploads = [0]
++        if {"gw", "gwb", "gd", "gs", "gn"} & set(flags):
++            main = type("Main", (torch.cuda.Stream,), {"synchronize": lambda s: None})(
++                stream_id = cur.stream_id, device_index = cur.device_index, device_type = cur.device_type
++            )
++
++            def onload(self):
++                uploads[0] += 1
++                if self.stream is None or "gn" in flags:
++                    return orig(self)
++                side, was_nb = self.stream, self.non_blocking
++                if "gwb" not in flags:
++                    self.non_blocking = True
++                if "gd" in flags:
++                    self.stream = main
++                try:
++                    orig(self)
++                finally:
++                    self.stream, self.non_blocking = side, was_nb
++                if "gs" in flags:
++                    side.synchronize()
++                elif "gd" not in flags:
++                    cur.wait_stream(side)
++
++            go.ModuleGroup._onload_from_memory = onload
++        extra["waits_by_diffusers"] = any(
++            "lazy_prefetch_group_offloading"
++            in getattr(getattr(m, "_diffusers_hook", None), "hooks", {})
++            for m in net.modules()
++        )
++        ys, t = [], []
++        t0 = time.perf_counter()
++        try:
++            with torch.set_grad_enabled("nograd" not in flags):
++                for _ in range(N):
++                    ys.append(net(x))
++                    t.append(time.perf_counter() - t0)
++        finally:
++            go.ModuleGroup._onload_from_memory = orig
++            if was is not None:
++                hp.device_is_integrated = was
++        torch.cuda.synchronize()
++        extra["ms_per_forward"] = round((time.perf_counter() - t0) / N * 1e3, 2)
++        extra["guarded"] = uploads[0]
++        out = _judge(torch, ys, keep.cuda()(x), t)
++        out.update(extra)
++        return _write(**out)
++    if CELL.startswith("raw"):
++        s = torch.cuda.Stream()
++        h = (torch.rand(4, 24, 24) + 1).to(torch.bfloat16).pin_memory()
++        ds, rs, t = [], [], []
++        t0 = time.perf_counter()
++        for _ in range(N):
++            with torch.cuda.stream(s):
++                d = h.to("cuda", non_blocking = CELL != "raw")
++            if CELL == "raw_wait":
++                cur.wait_stream(s)
++            if CELL == "raw_sync":
++                s.synchronize()
++            ds.append(d)
++            rs.append(d.clone())
++            t.append(time.perf_counter() - t0)
++        ref = h.cuda()
++        out = _judge(torch, rs, ref, t)
++        out["uploads_wrong_at_the_end"] = sum(int(not torch.equal(d, ref)) for d in ds)
++        return _write(**out)
++    if CELL.startswith("studio"):
++        from core.inference import diffusion_memory as dm, host_pinning as hp
++
++        os.environ["UNSLOTH_DIFFUSION_ASYNC_PREFETCH"] = "1" if CELL.endswith("1") else "0"
++
++        class Net(torch.nn.Module):
++            def __init__(s, w = 512):
++                super().__init__()
++                s.blocks = torch.nn.ModuleList(
++                    [torch.nn.Sequential(torch.nn.Linear(w, w), torch.nn.GELU()) for _ in range(5)]
++                )
++
++            def forward(s, x):
++                for b in s.blocks:
++                    x = b(x)
++                return x
++
++        net = Net().to(torch.bfloat16)
++        keep = copy.deepcopy(net)
++        x = torch.randn(4, 512, dtype = torch.bfloat16, device = "cuda")
++        was = hp.device_is_integrated
++        hp.device_is_integrated = lambda device = None: False
++        try:
++
++            class Pipe:
++                pass
++
++            p = Pipe()
++            p.transformer = net
++            p.components = {"transformer": net}
++            placed = dm._apply_group_offload(p, "cuda", None)
++            ys, t = [], []
++            t0 = time.perf_counter()
++            with torch.no_grad():
++                for _ in range(N):
++                    ys.append(net(x))
++                    t.append(time.perf_counter() - t0)
++                ref = keep.cuda()(x)
++        finally:
++            hp.device_is_integrated = was
++        out = _judge(torch, ys, ref, t)
++        out["placed"] = placed
++        out["prefetcher"] = bool(getattr(net, "_unsloth_group_prefetcher", None))
++        return _write(**out)
++    import test_diffusion_lora_files as lt
++
++    class Net(torch.nn.Module):
++        def __init__(s):
++            super().__init__()
++            s.blocks = torch.nn.ModuleList([lt._Block(), lt._Block(24)])
++
++        def forward(s, x):
++            return s.blocks[0](s.blocks[1](x))
++
++    net = Net().to(torch.bfloat16)
++    keep = copy.deepcopy(net)
++    orig = go.ModuleGroup._onload_from_memory
++    apply_group_offloading(
++        net,
++        onload_device = torch.device("cuda"),
++        offload_device = torch.device("cpu"),
++        offload_type = "block_level",
++        num_blocks_per_group = 1,
++        use_stream = CELL != "nostream",
++    )
++    s = next(
++        (
++            hk.group.stream
++            for m in net.modules()
++            for hk in getattr(getattr(m, "_diffusers_hook", None), "hooks", {}).values()
++            if getattr(hk, "group", None)
++        ),
++        None,
++    )
++    tries = None
++
++    def onload(self):
++        orig(self)
++        if CELL == "wait":
++            cur.wait_stream(self.stream)
++        elif CELL == "sync":
++            self.stream.synchronize()
++        elif CELL == "event":
++            e = torch.cuda.Event()
++            e.record(self.stream)
++            e.synchronize()
++
++    if CELL in ("wait", "sync", "event"):
++        go.ModuleGroup._onload_from_memory = onload
++    x = torch.randn(2, 24, device = "cuda", dtype = torch.bfloat16)
++    if CELL == "sleep":
++        torch.cuda.synchronize()
++        time.sleep(3)
++    if CELL == "warm":
++        one = torch.ones(1).pin_memory()
++        tries = 0
++        while tries < 500:
++            tries += 1
++            with torch.cuda.stream(s):
++                d = one.to("cuda")
++            if float(d.clone().item()) == 1.0:
++                break
++    try:
++        ys, t = [], []
++        t0 = time.perf_counter()
++        for _ in range(N):
++            ys.append(net(x))
++            t.append(time.perf_counter() - t0)
++    finally:
++        go.ModuleGroup._onload_from_memory = orig
++    out = _judge(torch, ys, keep.cuda()(x), t)
++    out["tries"] = tries
++    out["queue"] = [getattr(s, "stream_id", None), cur.stream_id]
++    _write(**out)
