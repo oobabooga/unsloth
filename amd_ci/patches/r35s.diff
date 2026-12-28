@@ -1,0 +1,620 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 51e0ae909b0..c7ff6e5167c 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -5271,6 +5271,42 @@ def _h3_lora_fits(state: Any, component: str, more: int) -> bool:
+     return free + cuda_reusable_cache_bytes(state.device) >= more + beside
+ 
+ 
++def _gguf_lora_fits(state: Any, more: int) -> bool:
++    """As ``_h3_lora_fits``. A streamed model also has to stay in locked RAM, or out of it, as a load would place it."""
++    if state.offload_policy in (OFFLOAD_STREAMING, OFFLOAD_GROUP):
++        from . import diffusion_memory as memory
++
++        dit, more = state.pipe.transformer, more >> 20
++        locked = [
++            any(t.is_pinned() for t in group.cpu_param_dict.values())
++            for group in memory._offload_groups(dit)
++            if getattr(group, "cpu_param_dict", None)
++        ]
++        if not locked:
++            return True
++        if 2 * sum(locked) > len(locked):
++            return more <= 0 or more <= (memory._pin_budget_mib() or 0)
++        # Twice: the smaller LoRA itself, and the RAM that the larger one gives back.
++        need = memory._module_pin_mib(dit) + 2 * more
++        return more >= 0 or not memory._streamed_pin_plan(need, 0, device = state.device)[0]
++    if (
++        more <= 0 or state.device == "mps"
++    ):  # on a Mac the check of free RAM has counted the same memory
++        return True
++    free = _h3_free_device_bytes(state.device)
++    if free is None:
++        return False
++    from .diffusion_memory import _module_weight_mib, cuda_reusable_cache_bytes
++
++    width, height = state.family.resolution_presets[0]
++    beside = estimate_video_runtime_mib(
++        width = width, height = height, num_frames = state.family.default_num_frames
++    )
++    if state.offload_policy != OFFLOAD_NONE:
++        beside += _module_weight_mib(state.pipe.transformer)  # comes back for the next clip
++    return free + cuda_reusable_cache_bytes(state.device) >= more + (beside << 20)
++
++
+ # "0" keeps the resident released bf16 H3 denoiser eager: bit-identical to the CPU-offload rotation.
+ H3_DENSE_COMPILE_ENV = "UNSLOTH_H3_DENSE_COMPILE"
+ 
+@@ -17545,6 +17581,18 @@ class VideoBackend:
+             paths = [e[1] for e in baked]
+             if video_lora.h3_curve_replaced_target([*paths, *(m[1] for m in held)]) is not None:
+                 return False
++            packed = video_lora_swap.packed(state)
++            from .diffusion_lora import recommended_scheduler
++
++            # A load puts a distill LoRA's sampler on the scheduler.
++            if packed and recommended_scheduler(i for i, _w in specs):
++                raise video_lora_swap.NoFit("one of them sets the sampler")
++            # The full LTX-2.5 model got its upscaler, and so its two passes, at the load.
++            two_passes = getattr(state.pipe, "_unsloth_ltx25_upsampler", None) is not None
++            if getattr(state.pipe, "_unsloth_ltx25_dev", False) and two_passes != _ltx25_refines(
++                state.family, state.kind, baked
++            ):
++                raise video_lora_swap.NoFit("the clip takes another number of passes with it")
+             source = video_lora.side_branch_source(request, specs, paths)
+         except Exception as exc:  # noqa: BLE001
+             logger.info("video.lora_swap: loading the model instead: %s", exc)
+@@ -17564,7 +17612,11 @@ class VideoBackend:
+                         family = state.family.name,
+                         component = component,
+                         residency = state.h3_residency,
+-                        fits = lambda more: _h3_lora_fits(state, component, more),
++                        fits = lambda more: (
++                            _gguf_lora_fits(state, more)
++                            if packed
++                            else _h3_lora_fits(state, component, more)
++                        ),
+                     )
+             except Exception as exc:  # noqa: BLE001
+                 self._raise_if_video_load_superseded(token)
+diff --git a/studio/backend/core/inference/video_gguf_lora.py b/studio/backend/core/inference/video_gguf_lora.py
+index d9b606abeaa..1127fbbcffb 100644
+--- a/studio/backend/core/inference/video_gguf_lora.py
++++ b/studio/backend/core/inference/video_gguf_lora.py
+@@ -79,13 +79,28 @@ def check(module: Any, deltas: dict, label: str) -> None:
+                 raise ValueError(f"LoRA for {name} is {got}, the {label} layer is {want}")
+ 
+ 
++def factors(terms: list[tuple], dtype: Any) -> tuple[Any, Any]:
++    """One LoRA at strength 1 stays in its file: these are views of the file's pages, never to be written to."""
++    import torch
++
++    from .rocm_shared_mapping import shared_mapping_wanted
++
++    a, b, scale = terms[0]
++    # On ROCm the LoRA file's pages are read-only views, and a new strength writes the factors.
++    if len(terms) == 1 and float(scale) == 1.0 and not shared_mapping_wanted():
++        return a.to(dtype), b.to(dtype)
++    return (
++        torch.cat([t[0].to(dtype) for t in terms], dim = 0),
++        torch.cat([(t[1].float() * float(t[2])).to(dtype) for t in terms], dim = 1),
++    )
++
++
+ def attach_(module: Any, deltas: dict) -> None:
+     """Run ``check`` first; this empties ``deltas``."""
+     import torch
+     from peft import LoraConfig, inject_adapter_in_model
+ 
+     from . import video_lora
+-    from .rocm_shared_mapping import shared_mapping_wanted
+ 
+     if not deltas:
+         return
+@@ -97,18 +112,11 @@ def attach_(module: Any, deltas: dict) -> None:
+     config._register_custom_module({torch.nn.Linear: layer_class()})
+     inject_adapter_in_model(config, module, adapter_name = adapter, low_cpu_mem_usage = True)
+     layers = dict(module.named_modules())
+-    # On ROCm the LoRA file's pages are read-only views, and a new strength writes the factors.
+-    as_read = not shared_mapping_wanted()
+     for name in list(deltas):
+         layer, terms = layers[name], deltas.pop(name)
+         base = layer.get_base_layer()
+         dtype = getattr(base, "compute_dtype", None) or base.weight.dtype
+-        a, b, scale = terms[0]
+-        if as_read and len(terms) == 1 and float(scale) == 1.0:
+-            a, b = a.to(dtype), b.to(dtype)
+-        else:
+-            a = torch.cat([t[0].to(dtype) for t in terms], dim = 0)
+-            b = torch.cat([(t[1].float() * float(t[2])).to(dtype) for t in terms], dim = 1)
++        a, b = factors(terms, dtype)
+         for held, value in ((layer.lora_A[adapter], a), (layer.lora_B[adapter], b)):
+             value = value.to(base.weight.device).contiguous()
+             held.weight = torch.nn.Parameter(value, requires_grad = False)
+diff --git a/studio/backend/core/inference/video_lora_diffs.py b/studio/backend/core/inference/video_lora_diffs.py
+index ca726bc3c20..d3ee2f91a79 100644
+--- a/studio/backend/core/inference/video_lora_diffs.py
++++ b/studio/backend/core/inference/video_lora_diffs.py
+@@ -239,7 +239,8 @@ def every_copy(module: Any) -> Any:
+ 
+ 
+ def every_place(module: Any) -> Any:
+-    """``put(parameter, value)``: a value of another shape gets new tensors; the parameter stays for offloading."""
++    """``put(parameter, value)``: the parameter stays for offloading. RAM that is not pinned takes ``value`` itself: a write
++    would copy the old LoRA file's pages into RAM and keep that file open."""
+     import torch
+ 
+     from .video_minimax_h3_residency import _pin_host_tensor
+@@ -248,15 +249,17 @@ def every_place(module: Any) -> Any:
+ 
+     def put(param: Any, value: Any) -> None:
+         value, held = value.to(param.dtype), places(param)
+-        if value.shape == param.shape:
++        pinned = any(where[key].is_pinned() for where, key in held)
++        in_ram = not pinned and (held or param.device.type == "cpu")
++        if value.shape == param.shape and not in_ram:
+             # A host copy rebuilt during a render is an inference tensor, read-only outside inference mode.
+             with torch.inference_mode():
+                 _write([where[key] for where, key in held], param, value)
+             return
+         # Normal tensors: compiled blocks compile again for an inference tensor.
+         with torch.inference_mode(False), torch.no_grad():
+-            host = value.to("cpu", copy = True).contiguous()
+-            if any(where[key].is_pinned() for where, key in held):
++            host = (value.clone() if value.is_inference() else value).contiguous()
++            if pinned:
+                 with contextlib.suppress(RuntimeError):  # WSL2 may refuse: then each use pins it
+                     host = _pin_host_tensor(host)
+             for where, key in held:
+diff --git a/studio/backend/core/inference/video_lora_swap.py b/studio/backend/core/inference/video_lora_swap.py
+index 10e983a0427..118f16d31b8 100644
+--- a/studio/backend/core/inference/video_lora_swap.py
++++ b/studio/backend/core/inference/video_lora_swap.py
+@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterable, Optional
+ 
+ from loggers import get_logger
+ 
+-from . import video_lora, video_lora_diffs
++from . import video_gguf_lora, video_lora, video_lora_diffs
+ from .diffusion_load_stop import raise_if_load_stopped
+ 
+ logger = get_logger(__name__)
+@@ -20,11 +20,16 @@ class NoFit(ValueError):
+     """The model has to load again for this selection; nothing was written."""
+ 
+ 
++def packed(state: Any) -> bool:
++    """LTX and Wan GGUFs keep their LoRAs beside the packed layers, as MiniMax-H3 keeps them beside its own."""
++    return video_gguf_lora.supported(getattr(state, "family", None), getattr(state, "kind", None))
++
++
+ def offered(state: Any) -> bool:
+     pipe = getattr(state, "pipe", None)
+     return (
+         (os.environ.get(SWAP_ENV) or "").strip().lower() not in ("0", "off", "false", "no")
+-        and getattr(getattr(state, "family", None), "name", None) == "minimax-h3"
++        and (getattr(getattr(state, "family", None), "name", None) == "minimax-h3" or packed(state))
+         and video_lora.strength_in_place(pipe)
+     )
+ 
+@@ -49,6 +54,9 @@ def _plan(module: Any, deltas: dict, label: str) -> tuple[dict, int, int]:
+         b = layer.lora_B[video_lora.SIDE_BRANCH_ADAPTER]
+         if a.weight.is_meta or b.weight.is_meta or layer.merged:
+             raise NoFit(f"{name} is not in memory")
++        built = getattr(layer, video_lora.SIDE_BRANCH_DTYPE_ATTR, b.weight.dtype)
++        if not a.weight.dtype == b.weight.dtype == built:
++            raise NoFit(f"{name} was cast since the load")
+         rank, old = sum(int(t[0].shape[0]) for t in deltas.get(name, ())) or 1, a.weight.shape[0]
+         row = sum(p.numel() // old * p.element_size() for p in (*a.parameters(), b.weight))
+         more += (rank - old) * row
+@@ -71,6 +79,17 @@ def _refresh_sizes(module: Any, residency: Any) -> None:
+         prefetcher.window = h3.h3_stream_prefetch_window(top_bytes, block_bytes)
+ 
+ 
++def _refresh_packed_sizes(module: Any) -> None:
++    from .diffusion_lora_placement import _resize_prefetch
++    from .diffusion_memory import _group_nbytes, _offload_groups
++
++    for group in _offload_groups(module):
++        if getattr(group, "_unsloth_resident_bytes", 0):
++            tied = getattr(group, "_unsloth_tied_groups", None) or ()
++            group._unsloth_resident_bytes = sum(map(_group_nbytes, (group, *tied)))
++    _resize_prefetch(module)
++
++
+ def _width(layer: Any) -> int:
+     a = layer.lora_A[video_lora.SIDE_BRANCH_ADAPTER]
+     return int(a.weight.shape[1]) + (a.bias is not None)
+@@ -106,6 +125,7 @@ def prepare(
+     """Checks all, returns the function that writes; LoRA layers stay off until that one has returned."""
+     import torch
+ 
++    from .diffusion_memory import trim_host_heap_after_load
+     from .diffusion_offload_prefetch import module_prefetcher
+     from .diffusion_small_host import host_ram_mib
+     from .video_minimax_h3_residency import (
+@@ -114,34 +134,53 @@ def prepare(
+         _host_empty_cache,
+     )
+ 
++    adapter = video_lora.SIDE_BRANCH_ADAPTER
++    files, beside = list(files), family in video_gguf_lora.FAMILIES
++    if family in video_gguf_lora.WAN_FAMILIES and (
++        hasattr(module, video_lora_diffs.ORIGINALS_ATTR) or video_lora_diffs.read(files)
++    ):
++        raise NoFit("one of them also changes biases or norms")
+     deltas = video_lora._side_branch_deltas(
+         module, files, label = label, family = family, as_stored = True
+     )
+-    held, more, new = _plan(module, deltas, label)
++    held, more, grown = _plan(module, deltas, label)
+     if getattr(module_prefetcher(module), "slot_of", None):
+         raise NoFit("a recorded step holds the streamed blocks at fixed sizes")
+-    if more > 0 and fits is not None and not fits(more):
+-        raise NoFit(f"it needs {more >> 20} MiB more on the card than the loaded one")
+-    if new:
+-        _compact_headroom_bytes(new, getattr(residency, "host_yield", None), logger)
++    if (more > 0 or beside) and fits is not None and not fits(more):
++        raise NoFit(
++            f"with {more >> 20} MiB more than the loaded one it does not fit, or a load places the model better"
++        )
++    if grown:
++        _compact_headroom_bytes(grown, getattr(residency, "host_yield", None), logger)
+         free = host_ram_mib()[1]
+-        if free is not None and free - (new >> 20) < H3_REBUILD_KEEP_MIB:
+-            raise NoFit(f"it needs {new >> 20} MiB of RAM, {free} MiB are free")
++        if free is not None and free - (grown >> 20) < H3_REBUILD_KEEP_MIB:
++            raise NoFit(f"it needs {grown >> 20} MiB of RAM, {free} MiB are free")
+     raise_if_load_stopped()
+ 
+     def write() -> int:
+         put = video_lora_diffs.every_place(module)
+         if torch.cuda.is_available():
+             torch.cuda.synchronize()
+-        for name, a, b in video_lora._layer_factors(module, deltas, family, component):
++        if beside:
++            new = (
++                (m, *video_gguf_lora.factors(terms, held[m].lora_B[adapter].weight.dtype))
++                for m, terms in deltas.items()
++            )
++        else:
++            new = video_lora._layer_factors(module, deltas, family, component)
++        for name, a, b in new:
+             _put(put, held.pop(name), a, b, idle = False)
+         for layer in held.values():
+             a, b = torch.zeros(1, _width(layer)), torch.zeros(layer.out_features, 1)
+             _put(put, layer, a, b, idle = True)
+         if torch.cuda.is_available():
+             torch.cuda.synchronize()
+-        _refresh_sizes(module, residency)
++        if beside:
++            _refresh_packed_sizes(module)
++        else:
++            _refresh_sizes(module, residency)
+         _host_empty_cache()
++        trim_host_heap_after_load(logger)
+         setattr(module, video_lora.SIDE_BRANCH_ATTR, len(deltas))
+         video_lora.skip_side_branch_(module, off = False)
+         return len(deltas)
+diff --git a/studio/backend/tests/test_video_gguf_lora.py b/studio/backend/tests/test_video_gguf_lora.py
+index 33d1086910a..7edf9fc40b5 100644
+--- a/studio/backend/tests/test_video_gguf_lora.py
++++ b/studio/backend/tests/test_video_gguf_lora.py
+@@ -982,9 +982,10 @@ def test_a_clip_after_a_new_strength_is_the_fresh_loads_clip(monkeypatch, saved,
+ 
+     monkeypatch.setattr(ltx, "_ltx2_modules", modules)
+ 
+-    path = _ltx_lora(tmp_path, ltx._backend(monkeypatch, [])._state.pipe.transformer, 0.2)
++    dit = ltx._backend(monkeypatch, [])._state.pipe.transformer
++    path = _ltx_lora(tmp_path, dit, 0.2)
+ 
+-    def loaded(strength):
++    def loaded(strength, path = path):
+         backend = ltx._backend(monkeypatch, [])
+         pipe = backend._state.pipe
+         _pack(pipe.transformer.transformer_blocks)
+@@ -1020,6 +1021,17 @@ def test_a_clip_after_a_new_strength_is_the_fresh_loads_clip(monkeypatch, saved,
+         m.lora_A, m.lora_B = a, b
+     assert _change(monkeypatch, backend, [(path, 1.0)])
+     assert same(clip(backend, "back"), first)
++    vars(backend._state).update(kind = "gguf", offload_policy = "streaming")
++    monkeypatch.setattr(video_lora, "refuse_unusable_loras", lambda *a, **k: None)
++    layers = [
++        n for n, m in dit.named_modules() if isinstance(m, torch.nn.Linear) and ".attn1." in n
++    ]
++    other = _factor_file(tmp_path, dit, "other", 6, torch.float16, None, layers)
++    assert _change(monkeypatch, backend, [(other, 0.1)])
++    got = clip(backend, "another LoRA")
++    assert same(got, clip(loaded(0.1, other), "loaded with it")) and not same(got, first)
++    assert _change(monkeypatch, backend, [(path, 1.0)])
++    assert same(clip(backend, "back again"), first)
+ 
+ 
+ def test_strengths_that_also_sit_elsewhere_still_load_the_model(monkeypatch, tmp_path):
+diff --git a/studio/backend/tests/test_video_gguf_lora_swap.py b/studio/backend/tests/test_video_gguf_lora_swap.py
+new file mode 100644
+index 00000000000..0274fdcdbea
+--- /dev/null
++++ b/studio/backend/tests/test_video_gguf_lora_swap.py
+@@ -0,0 +1,281 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Another LoRA on a loaded LTX or Wan GGUF, without loading it again."""
++
++from __future__ import annotations
++
++import os
++import sys
++import types
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(__file__))
++
++torch = pytest.importorskip("torch")
++pytest.importorskip("peft")
++pytest.importorskip("diffusers")
++pytest.importorskip("gguf")
++from safetensors.torch import save_file  # noqa: E402
++
++import test_video_gguf_lora as g  # noqa: E402
++from core.inference import diffusion_memory, video_lora  # noqa: E402
++from core.inference import video as vid  # noqa: E402
++from test_video_gguf_lora import _defaults  # noqa: E402, F401 - a fixture
++
++LAYERS = g._LAYERS
++
++
++@pytest.fixture(autouse = True)
++def ram(monkeypatch):
++    from core.inference import diffusion_small_host
++
++    held = [16_000]
++    monkeypatch.setattr(diffusion_small_host, "host_ram_mib", lambda *_a: (32_000, held[0]))
++    monkeypatch.setattr(video_lora, "refuse_unusable_loras", lambda *a, **k: None)
++    monkeypatch.setenv(diffusion_memory.GROUP_OFFLOAD_PIN_ENV, "0")
++    return held
++
++
++@pytest.fixture
++def lora(tmp_path):
++    def make(
++        name,
++        rank,
++        names = LAYERS,
++        dtype = torch.float16,
++    ):
++        return g._factor_file(tmp_path, g._models("2.5")[0], name, rank, dtype, None, names)
++
++    return make
++
++
++def _net(files):
++    dit, connectors = g._models("2.5")
++    return g._loaded(g._pack(dit, torch.bfloat16), connectors, files)
++
++
++def _backend(pipe, family = "ltx-2.5"):
++    backend = g._resident(pipe)
++    vars(backend._state).update(
++        kind = "gguf",
++        family = g._family(family),
++        offload_policy = "streaming",
++        device = "cpu",
++        h3_residency = None,
++    )
++    return backend
++
++
++def _same(dit, files):
++    """The layers the new LoRAs leave alone are switched off; every other one is as after a load."""
++    want = g._factors(_net(files).transformer)
++    g._same_bits({k: v for k, v in g._factors(dit).items() if k in want}, want)
++    for name, layer in dit.named_modules():
++        if hasattr(layer, "lora_B"):
++            assert layer.disable_adapters == (f"{name}.B" not in want)
++            a, b = (getattr(layer, s)[video_lora.SIDE_BRANCH_ADAPTER] for s in ("lora_A", "lora_B"))
++            assert a.out_features == b.in_features == a.weight.shape[0] == b.weight.shape[1]
++
++
++@pytest.mark.parametrize("rank", [2, 3, 9])
++def test_another_lora_is_what_a_load_with_it_gives(monkeypatch, lora, rank):
++    one, two = lora("one", 3), lora("two", rank)
++    part, small = lora("part", 4, LAYERS[1:3]), lora("small", 5, LAYERS[1:3])
++    pipe = _net([(one, 1.0)])
++    backend, held = _backend(pipe), g._factors(pipe.transformer)
++    for files in (
++        [(two, 0.7)],
++        [(two, 0.7), (part, 1.2)],
++        [(one, 1.0), (part, -0.5)],
++        [(small, 1.0)],
++        [(one, 1.0)],
++        [(one, 0.4)],
++    ):
++        assert g._change(monkeypatch, backend, files)
++        _same(pipe.transformer, files)
++        assert [s["id"] for s in video_lora.baked_lora_specs(pipe)] == [
++            os.path.basename(p)[:-12] for p, _w in files
++        ]
++        # The parameters stay the same objects: offloading and prefetch are keyed on them.
++        now = g._factors(pipe.transformer)
++        assert all(now[k] is held[k] for k in held)
++
++
++def test_a_lora_at_strength_1_stays_in_its_file(monkeypatch, lora):
++    """As after a load; nothing is written into a file, and the old one is let go."""
++    one, two, three = (lora(n, r, dtype = torch.bfloat16) for n, r in zip("abc", (3, 3, 9)))
++    files = {}
++    for path in (one, two, three):
++        with open(path, "rb") as fh:
++            files[path] = fh.read()
++    read, views = g.video_gguf_lora.factors, {}
++
++    def factors(terms, dtype):
++        out = read(terms, dtype)
++        if len(terms) == 1 and terms[0][2] == 1:
++            assert [t.data_ptr() for t in out] == [t.data_ptr() for t in terms[0][:2]]
++            views.update((t.data_ptr(), t) for t in out)
++        return out
++
++    pipe = _net([(one, 1.0)])
++    backend = _backend(pipe)
++    dit = pipe.transformer
++    # What streaming holds in RAM of a model too large to pin.
++    host = {p: p.data for p in g._factors(dit).values()}
++    group = types.SimpleNamespace(modules = [dit], parameters = [], buffers = [], cpu_param_dict = host)
++    monkeypatch.setattr(diffusion_memory, "_offload_groups", lambda module: [group])
++    monkeypatch.setattr(g.video_gguf_lora, "factors", factors)
++    monkeypatch.setattr(
++        "core.inference.rocm_shared_mapping.shared_mapping_wanted", lambda *a: False
++    )
++    for path, strength in ((two, 1.0), (three, 1.0), (one, 0.5), (two, 1.0), (two, 0.3)):
++        views.clear()
++        assert g._change(monkeypatch, backend, [(path, strength)])
++        for p in g._factors(dit).values():
++            assert host[p].data_ptr() == p.data_ptr()
++            assert (p.data_ptr() in views) == (strength == 1.0)
++        _same(dit, [(path, strength)])
++    for path, data in files.items():
++        with open(path, "rb") as fh:
++            assert fh.read() == data
++        if path != two:
++            os.remove(path)  # Windows refuses while a tensor still sits in it
++    _same(dit, [(two, 0.3)])
++
++
++def test_a_wan_gguf_too_but_not_with_bias_changes(monkeypatch, tmp_path):
++    dit, fam = g._tiny_wan_dit(), g._family("wan2.2-ti2v-5b")
++    one, two = (g._wan_file(tmp_path, dit, n, i) for i, n in enumerate(("one", "two")))
++    bias, key = str(tmp_path / "bias.safetensors"), "diffusion_model.blocks.0.self_attn.q"
++    lin = dit.get_submodule("blocks.0.attn1.to_q")
++    state = {
++        f"{key}.lora_down.weight": torch.randn(2, lin.in_features),
++        f"{key}.lora_up.weight": torch.randn(lin.out_features, 2),
++        f"{key}.diff_b": torch.randn(lin.out_features),
++    }
++    save_file(state, bias)
++
++    def loaded(path):
++        pipe = types.SimpleNamespace(transformer = g._pack(g._tiny_wan_dit()))
++        specs, baked = g._asked([(path, 1.0)])
++        vid.VideoBackend._bake_video_loras(pipe, baked, specs, fam = fam, packed = True)
++        assert video_lora.record_packed_source(pipe, g.REQUEST, specs, [path])
++        return pipe, _backend(pipe, fam.name)
++
++    pipe, backend = loaded(one)
++    want = g._factors(loaded(two)[0].transformer)
++    assert g._change(monkeypatch, backend, [(two, 1.0)])
++    g._same_bits(g._factors(pipe.transformer), want)
++    assert not g._change(monkeypatch, backend, [(bias, 1.0)])
++    g._same_bits(g._factors(pipe.transformer), want)
++    assert not g._change(monkeypatch, loaded(bias)[1], [(two, 1.0)])
++
++
++def test_what_still_loads_the_model(monkeypatch, lora, ram):
++    from core.inference import diffusion_lora
++
++    part, other = lora("part", 3, LAYERS[:2]), lora("other", 2, LAYERS[:1])
++    big, more = lora("big", 64, LAYERS[:1]), lora("more", 2)
++    pipe = _net([(part, 1.0)])
++    backend = _backend(pipe)
++    before = {k: v.clone() for k, v in g._factors(pipe.transformer).items()}
++
++    def refused(path, **request):
++        assert not g._change(monkeypatch, backend, [(path, 1.0)], **request)
++        g._same_bits(g._factors(pipe.transformer), before)
++        assert video_lora.strength_in_place(pipe)
++
++    refused(more)
++    refused(other, request = ("another.gguf",))
++    with monkeypatch.context() as m:
++        m.setenv("UNSLOTH_VIDEO_LORA_SWAP", "0")
++        refused(other)
++    with monkeypatch.context() as m:
++        m.setattr(diffusion_lora, "recommended_scheduler", lambda ids: (("shift", 3.0),))
++        refused(other)
++    ram[0] = 1_000
++    refused(big)
++    ram[0], backend._state.offload_policy = 16_000, "none"
++    monkeypatch.setattr(vid, "_h3_free_device_bytes", lambda device: 2 << 30)
++    refused(big)
++    layer = pipe.transformer.get_submodule(LAYERS[1])
++    layer.to(torch.float32)
++    before.update({k: v.clone() for k, v in g._factors(pipe.transformer).items()})
++    refused(other)
++    layer.to(torch.bfloat16)
++    monkeypatch.setattr(vid, "_h3_free_device_bytes", lambda device: 64 << 30)
++    assert g._change(monkeypatch, backend, [(big, 1.0)])
++    _same(pipe.transformer, [(big, 1.0)])
++
++
++def test_the_full_ltx_model_keeps_the_passes_of_a_load(monkeypatch, lora):
++    """Two passes with the distilled LoRA alone, one with every other selection."""
++    fast, fast2 = (lora(f"ltx-2.5-distilled-lora-{r}", r) for r in (3, 5))
++    style, style2 = lora("style", 3), lora("style2", 4)
++    for held, upscaler, asked, stays in (
++        ([(fast, 1.0)], "upscaler", [(fast2, 1.0)], True),
++        ([(fast, 1.0)], "upscaler", [(style, 1.0)], False),
++        ([(fast, 1.0)], "upscaler", [(fast, 1.0), (style, 1.0)], False),
++        ([(style, 1.0)], None, [(style2, 1.0)], True),
++        ([(style, 1.0)], None, [(fast, 1.0), (style, 1.0)], True),
++        ([(style, 1.0)], None, [(fast, 1.0)], False),
++    ):
++        pipe = _net(held)
++        vars(pipe).update(_unsloth_ltx25_dev = True, _unsloth_ltx25_upsampler = upscaler)
++        assert g._change(monkeypatch, _backend(pipe), asked) == stays
++        _same(pipe.transformer, asked if stays else held)
++
++
++def test_the_streamed_blocks_learn_the_new_size(monkeypatch, lora):
++    from core.inference import diffusion_offload_prefetch as prefetch
++
++    pipe = _net([(lora("one", 3), 1.0)])
++    dit = pipe.transformer
++    streamed, resident = (
++        types.SimpleNamespace(modules = [m], parameters = [], buffers = [], cpu_param_dict = {})
++        for m in (dit.transformer_blocks[0], dit.proj_out)
++    )
++    resident._unsloth_resident_bytes = size = diffusion_memory._group_nbytes(resident)
++    before = prefetch._group_nbytes(streamed)
++    pf = types.SimpleNamespace(
++        by_id = {1: streamed},
++        nbytes = {1: before},
++        window = 10_000_000,
++        depth = 2,
++        slot_of = {},
++        disable_slots = lambda: None,
++        drop_carried = lambda: 0,
++    )
++    monkeypatch.setattr(diffusion_memory, "_offload_groups", lambda module: [streamed, resident])
++    monkeypatch.setattr(prefetch, "module_prefetcher", lambda module: pf)
++    assert g._change(monkeypatch, _backend(pipe), [(lora("two", 9), 1.0)])
++    after = prefetch._group_nbytes(streamed)
++    assert pf.nbytes == {1: after} and pf.window == 10_000_000 + 3 * (after - before)
++    assert resident._unsloth_resident_bytes == diffusion_memory._group_nbytes(resident) > size
++
++
++@pytest.mark.parametrize(
++    "locked, room, more, stays",
++    [
++        (True, 500, 400, True),
++        (True, 300, 400, False),
++        (True, 0, -400, True),
++        (False, 0, 400, True),
++        (False, 900, -100, False),
++        (False, 700, -100, True),
++    ],
++)
++def test_the_model_stays_where_a_load_would_put_it(monkeypatch, locked, room, more, stays):
++    """In locked RAM a larger LoRA needs room there too; out of it, a smaller LoRA can let the model in."""
++    monkeypatch.delenv(diffusion_memory.GROUP_OFFLOAD_PIN_ENV)
++    copies = {"weight": types.SimpleNamespace(is_pinned = lambda: locked)}
++    groups = [types.SimpleNamespace(cpu_param_dict = copies)]
++    monkeypatch.setattr(diffusion_memory, "_offload_groups", lambda module: groups)
++    monkeypatch.setattr(diffusion_memory, "_pin_budget_mib", lambda: room)
++    monkeypatch.setattr(diffusion_memory, "_module_pin_mib", lambda module: 1_000)
++    monkeypatch.setattr(diffusion_memory, "host_pinning_allowed", lambda *a: True)
++    pipe = types.SimpleNamespace(transformer = None)
++    state = types.SimpleNamespace(offload_policy = "streaming", device = "cuda", pipe = pipe)
++    assert vid._gguf_lora_fits(state, more << 20) == stays
