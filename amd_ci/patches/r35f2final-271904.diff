@@ -1,0 +1,721 @@
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 152aed27b36..3258ad781ce 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -1061,6 +1061,26 @@ def _same_device(a: Any, b: Any) -> bool:
+     return index_a == index_b
+ 
+ 
++def _file_views(modules: Sequence[Any], device: Any) -> Any:
++    """Only where the GPU's own memory takes the weights: there RAM and page file are the smaller part."""
++    try:
++        if _windows_rocm_igpu_ring(device):
++            from utils.hardware import rocm_windows_apu_own_free_bytes
++
++            from .mapped_file_read import mapped_file_read_enabled, read_only_file_views
++
++            own = rocm_windows_apu_own_free_bytes(device)
++            if own is not None and mapped_file_read_enabled():
++                total = sum(
++                    t.numel() * t.element_size() for t in _upload_candidates(modules, device)
++                )
++                if total <= own:
++                    return read_only_file_views(modules)
++    except Exception:  # noqa: BLE001 - the private views upload as before
++        pass
++    return contextlib.nullcontext(0)
++
++
+ @contextlib.contextmanager
+ def fast_upload(
+     modules: Sequence[Any],
+@@ -1068,6 +1088,12 @@ def fast_upload(
+     *,
+     logger: Any = None,
+ ) -> Iterator[int]:
++    with _file_views(modules, device), _upload(modules, device, logger) as staged:
++        yield staged
++
++
++@contextlib.contextmanager
++def _upload(modules: Sequence[Any], device: Any, logger: Any) -> Iterator[int]:
+     staged: dict[int, tuple[Any, Any]] = {}
+     mode = copies = None
+     failed = False
+diff --git a/studio/backend/core/inference/mapped_file_read.py b/studio/backend/core/inference/mapped_file_read.py
+index 9da67f15e9b..876f66d16d5 100644
+--- a/studio/backend/core/inference/mapped_file_read.py
++++ b/studio/backend/core/inference/mapped_file_read.py
+@@ -5,11 +5,12 @@
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import os
+ import sys
+ import threading
+ from bisect import bisect_right
+-from typing import Any, Iterable, NamedTuple, Optional
++from typing import Any, Iterable, Iterator, NamedTuple, Optional
+ 
+ MAPPED_FILE_READ_ENV = "UNSLOTH_DIFFUSION_MAPPED_FILE_READ"
+ _PAGE = 4096
+@@ -167,6 +168,137 @@ class MappedFileReader:
+             handle.close()
+ 
+ 
++def _host_slots(modules: Iterable[Any]) -> Iterable[tuple[dict, str, Any]]:
++    """(table, name, tensor) of every plain weight and buffer that is still in RAM."""
++    import torch
++    for module in modules:
++        if not isinstance(module, torch.nn.Module):
++            continue
++        for sub in module.modules():
++            for table in (sub._parameters, sub._buffers):
++                for name, tensor in list(table.items()):
++                    if (
++                        type(tensor) in (torch.Tensor, torch.nn.Parameter)
++                        and tensor.device.type == "cpu"
++                    ):
++                        yield table, name, tensor
++
++
++def _file_bytes(path: str, writable: bool = False) -> Any:
++    """The whole file as a uint8 tensor. Windows promises memory only for a writable (private) view."""
++    import mmap
++    import warnings
++
++    import torch
++
++    with open(path, "rb") as handle:
++        view = mmap.mmap(
++            handle.fileno(), 0, access = mmap.ACCESS_COPY if writable else mmap.ACCESS_READ
++        )
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore")  # "not writable": put back below before anything may write
++        return torch.frombuffer(view, dtype = torch.uint8)
++
++
++def _like(whole: Any, offset: int, tensor: Any) -> Any:
++    size = tensor.numel() * tensor.element_size()
++    return whole[offset : offset + size].view(tensor.dtype).view(tensor.shape)
++
++
++@contextlib.contextmanager
++def read_only_file_views(modules: Iterable[Any]) -> Iterator[int]:
++    """While the weights are copied to the card: a private file view keeps its whole size promised, beside the copy."""
++    modules = list(modules)
++    places = _to_read_only(modules)
++    try:
++        yield len(places)
++    finally:
++        _to_writable(modules, places)
++
++
++def _put(table: dict, name: str, tensor: Any, view: Any) -> None:
++    import torch
++    if isinstance(tensor, torch.nn.Parameter):
++        tensor.data = view
++    else:  # a buffer cut from the file holds the private view through its base
++        table[name] = view
++
++
++def _to_read_only(modules: list) -> dict[int, tuple[str, int]]:
++    """{address of the new view: (path, offset)}. No name of this frame may outlive it: each would hold a mapping."""
++    import torch
++
++    maps: list[Mapping] = []
++    files: dict[str, Any] = {}
++    made: dict[tuple, Any] = {}
++    places: dict[int, tuple[str, int]] = {}
++    with torch.no_grad():
++        for table, name, tensor in _host_slots(modules):
++            try:
++                key = (int(tensor.data_ptr()), tensor.dtype, tuple(tensor.shape))
++                if key[0] in places:
++                    continue  # a shared weight, seen before
++                if key not in made:
++                    found = _read_only_view(tensor, maps, files)
++                    if found is None:
++                        continue
++                    made[key] = found[0]
++                    places[int(found[0].data_ptr())] = found[1:]
++                _put(table, name, tensor, made[key])
++            except Exception:  # noqa: BLE001 - this weight keeps its private view
++                continue
++    return places
++
++
++def _to_writable(modules: list, places: dict[int, tuple[str, int]]) -> None:
++    """Weights that were not copied may be written to again."""
++    import torch
++
++    files: dict[str, Any] = {}
++    made: dict[int, Any] = {}
++    with torch.no_grad():
++        for table, name, tensor in _host_slots(modules):
++            address = int(tensor.data_ptr())
++            if address not in places:
++                continue
++            path, offset = places[address]
++            if path not in files:
++                files[path] = _file_bytes(path, writable = True)
++            if address not in made:
++                made[address] = _like(files[path], offset, tensor)
++            _put(table, name, tensor, made[address])
++
++
++def _read_only_view(tensor: Any, maps: list, files: dict) -> Optional[tuple[Any, str, int]]:
++    import torch
++
++    size = tensor.numel() * tensor.element_size()
++    if not size or not tensor.is_contiguous():
++        return None
++    address = int(tensor.data_ptr())
++    found = next((m for m in maps if m.base <= address < m.base + m.size), None)
++    if found is None:
++        found = _windows_mapping(address)
++        if found is None:
++            return None
++        maps.append(found)
++    offset = address - found.base
++    if any(start < address + size and address < end for start, end in found.written):
++        return None
++    if found.path not in files:
++        files[found.path] = _file_bytes(found.path)
++    whole = files[found.path]
++    if -(-whole.numel() // _PAGE) * _PAGE != found.size or offset % tensor.element_size():
++        return None
++    view = _like(whole, offset, tensor)
++    old = tensor.detach().reshape(-1).view(torch.uint8)
++    new = view.reshape(-1).view(torch.uint8)
++    edge = min(_SAMPLE_BYTES, size)
++    if not (torch.equal(old[:edge], new[:edge]) and torch.equal(old[-edge:], new[-edge:])):
++        return None  # the path leads to another file by now
++    return view, found.path, offset
++
++
+ class _LinuxFileMappings:
+     """Which tensors lie in a mapped file, by address: their memory may differ from the file (private changes)."""
+ 
+diff --git a/studio/backend/core/inference/safetensors_pread.py b/studio/backend/core/inference/safetensors_pread.py
+index 6ecf643917e..fddaffa81e2 100644
+--- a/studio/backend/core/inference/safetensors_pread.py
++++ b/studio/backend/core/inference/safetensors_pread.py
+@@ -154,6 +154,19 @@ def pressure_decision(
+     return False, f"{numbers} >= headroom {headroom / GiB:.1f} GiB"
+ 
+ 
++def _own_memory_decision(load_bytes: int) -> Optional[tuple[bool, str]]:
++    """RAM set aside for the GPU takes the weights, so file pages need no room beside them; reading into RAM would."""
++    from utils.hardware import rocm_windows_apu_own_free_bytes
++
++    own = rocm_windows_apu_own_free_bytes()
++    if own is None or load_bytes > own:
++        return None
++    return (
++        False,
++        f"load {load_bytes / GiB:.1f} GiB <= {own / GiB:.1f} GiB free of the GPU's own memory",
++    )
++
++
+ class _PressureGate:
+     def __init__(self) -> None:
+         self.pread: Optional[bool] = None
+@@ -167,7 +180,7 @@ class _PressureGate:
+             use, reason = True, f"{PREAD_ENV}=pread"
+         else:
+             load_bytes = checkpoint_bytes(shard)
+-            use, reason = pressure_decision(load_bytes)
++            use, reason = _own_memory_decision(load_bytes) or pressure_decision(load_bytes)
+         self.pread = use
+         reader = "pread" if use else "mmap"
+         if not use and sys.platform == "win32":
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 12a8cda7580..b44323347eb 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -15261,6 +15261,7 @@ class VideoBackend:
+             nonlocal ltx25_client, ltx25_encoder_on_card
+             from .video_ltx25 import (
+                 encoder_resident_for_plan,
++                encoder_weights_mib,
+                 ltx25_te_quant_scheme,
+                 server_weights_mib,
+                 start_text_encoder,
+@@ -15298,9 +15299,8 @@ class VideoBackend:
+                 te_quant = ltx25_te_quant_scheme(text_encoder_quant),
+                 base_repo = base,
+                 bind_device = _video_sidecar_multigpu(fam),
+-                server_weights_mib = server_weights_mib(
+-                    plan, ltx25_te_quant_scheme(text_encoder_quant)
+-                ),
++                server_weights_mib = server_weights_mib(plan),
++                encoder_weights_mib = encoder_weights_mib(plan),
+                 **({"hosted_only": True} if ltx25_hosted_only else {}),
+             )
+             # Overwriting a newer worker orphans it from token cleanup.
+@@ -15468,6 +15468,13 @@ class VideoBackend:
+                     "video.denoiser_prequant: no pre-quantized denoiser was seeded; re-planning "
+                     "memory at the dense bf16 DiT size"
+                 )
++                if ltx25_client is not None and not ltx25_encoder_moves:
++                    from .video_ltx25 import encoder_counts_on_the_server
++
++                    # It was told the INT8 weights, and the full-size ones come now.
++                    if encoder_counts_on_the_server(ltx25_client, str(device)):
++                        _stop_ltx25_encoder(ltx25_client)
++                        ltx25_encoder_moves = True
+                 denoiser_seed_scheme = None
+                 denoiser_seed_gb = None
+                 plan, bf16_plan, quant_replanned = _plan_for_te_scale(settled_te_scale, log = False)
+diff --git a/studio/backend/core/inference/video_ltx25.py b/studio/backend/core/inference/video_ltx25.py
+index 6d437eb9d17..48159227f6c 100644
+--- a/studio/backend/core/inference/video_ltx25.py
++++ b/studio/backend/core/inference/video_ltx25.py
+@@ -1819,6 +1819,8 @@ class Ltx25TextEncoderClient:
+         if getattr(self, "_ready_error", None) is not None:
+             # The worker sends its load error once.
+             raise self._ready_error
++        if self.config.get("wait_for_server") and self._cmd is not None:
++            self._cmd.put({"type": "load"})
+         try:
+             msg = self._get(cancel, "loading the Gemma 4 encoder")
+         except TextEncoderWorkerError as exc:
+@@ -2362,28 +2364,61 @@ def stop_early_pins(client: Any) -> None:
+ _SERVER_LOAD_EXTRA_MIB = 10 * 1024
+ 
+ 
+-def server_weights_mib(plan: Any, te_quant: Optional[str]) -> Optional[int]:
++def server_weights_mib(plan: Any) -> Optional[int]:
+     """The plan's weights without the text encoder, which its own process loads."""
++    encoder_mib = encoder_weights_mib(plan)
+     try:
+-        encoder_gb = LTX25_TE_INT8_GB if te_quant else LTX25_TE_BF16_GB
+-        rest = int(plan.estimates["model_dense_mib"]) - int(encoder_gb * 1e9 / (1 << 20))
++        rest = int(plan.estimates["model_dense_mib"]) - encoder_mib
+         return rest if rest > 0 else None
+     except (AttributeError, KeyError, TypeError, ValueError):
+         return None
+ 
+ 
+-def _windows_memory_beside_worker(weights_mib: Optional[int]) -> dict:
+-    """What Windows can promise now, and what the server takes of it from now on: each weight as file and as copy."""
++def encoder_weights_mib(plan: Any) -> Optional[int]:
++    """As the plan counts it: at full size when no ready-made INT8 file exists and INT8 is made from the full model."""
++    try:
++        return int(plan.estimates["text_encoder_dense_mib"])
++    except (AttributeError, KeyError, TypeError, ValueError):
++        return None
++
++
++def encoder_counts_on_the_server(client: Any, device: str) -> bool:
++    """The encoder process on this PC decides by the server's weights, so a load of other weights starts it again."""
++    if "server_takes_mib" not in (getattr(client, "config", None) or {}):
++        return False
++    from .diffusion_fast_load import _windows_rocm_igpu_ring
++
++    return _windows_rocm_igpu_ring(device)
++
++
++def _windows_memory_beside_worker(
++    weights_mib: Optional[int], encoder_mib: Optional[int], device: str
++) -> dict:
++    """What Windows can promise now, and what the server takes of it from now on: each weight as file and as copy.
++    Where the GPU's own memory takes both models, each process gives its file view back before it copies."""
+     if sys.platform != "win32" or not weights_mib:
+         return {}
+     try:
+-        from .windows_free_pages import _memory_status_mib
++        from utils.hardware import rocm_windows_apu_own_free_bytes
++
++        from .windows_free_pages import _RESERVE_MIB, _memory_status_mib
++
+         free_mib = _memory_status_mib()[1]
++        own = rocm_windows_apu_own_free_bytes(device)
+     except Exception:  # noqa: BLE001 - no reading: the encoder process keeps the plain copy
+         return {}
++    if own is None or not encoder_mib or int(weights_mib) + encoder_mib > own >> 20:
++        return {
++            "windows_free_mib": free_mib,
++            "server_takes_mib": 2 * int(weights_mib) + _SERVER_LOAD_EXTRA_MIB,
++        }
++    server_mib = int(weights_mib) + _SERVER_LOAD_EXTRA_MIB
++    left = free_mib - server_mib - encoder_mib - _WORKER_START_MIB
+     return {
+         "windows_free_mib": free_mib,
+-        "server_takes_mib": 2 * int(weights_mib) + _SERVER_LOAD_EXTRA_MIB,
++        "server_takes_mib": server_mib,
++        "read_only_views": True,
++        "wait_for_server": left < _RESERVE_MIB,
+     }
+ 
+ 
+@@ -2403,6 +2438,7 @@ def start_text_encoder(
+     bind_device: bool = False,
+     hosted_only: bool = False,
+     server_weights_mib: Optional[int] = None,
++    encoder_weights_mib: Optional[int] = None,
+ ) -> Ltx25TextEncoderClient:
+     venv_dir = ensure_text_encoder_sidecar()
+     te_prequant = None
+@@ -2446,7 +2482,11 @@ def start_text_encoder(
+     if share > 0:
+         client.config["vram_reserve_share"] = share
+     if resident:
+-        client.config.update(_windows_memory_beside_worker(server_weights_mib))
++        client.config.update(
++            _windows_memory_beside_worker(server_weights_mib, encoder_weights_mib, device)
++        )
++        if client.config.get("wait_for_server"):
++            logger.info("video.ltx25_te: the encoder loads after the video model (little RAM)")
+     if bind_device:
+         # by UUID: a spawned child may enumerate cards in another order
+         client.config.update(bind_device = True, device_uuid = _cuda_device_uuid(device))
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index 8b2a39da9a4..850b011f0d4 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -161,6 +161,8 @@ def _load(config: dict) -> tuple[Any, Any]:
+     }
+     if config.get("single_file"):
+         import shutil
++
++        _wait_for_server(config)
+         folder = _single_file_folder(config)
+         try:
+             tokenizer = transformers.AutoTokenizer.from_pretrained(folder)
+@@ -178,6 +180,7 @@ def _load(config: dict) -> tuple[Any, Any]:
+             tokenizer = transformers.AutoTokenizer.from_pretrained(
+                 repo, subfolder = "tokenizer", **common
+             )
++        _wait_for_server(config)
+         model = None
+         if config.get("te_quant") == TE_QUANT_INT8_CONVROT and config.get("te_prequant"):
+             try:
+@@ -215,15 +218,22 @@ def _load(config: dict) -> tuple[Any, Any]:
+     elif config.get("te_quant"):
+         raise RuntimeError(f"unsupported text encoder precision '{config.get('te_quant')}'")
+     if config.get("resident"):
++        import contextlib
++
+         from core.inference.diffusion_fast_load import mapped_upload
++        from core.inference.mapped_file_read import read_only_file_views
+ 
++        views = config.get("read_only_views")
+         # A plain .to() reads mapped weights on one thread on a Radeon that shares the PC's memory.
+-        with mapped_upload(
+-            [model],
+-            config["device"],
+-            logger = _StderrLog(),
+-            shared_radeon = _room_beside_the_server(config, model),
+-        ) as staged:
++        with (
++            read_only_file_views([model]) if views else contextlib.nullcontext(),
++            mapped_upload(
++                [model],
++                config["device"],
++                logger = _StderrLog(),
++                shared_radeon = _room_beside_the_server(config, model),
++            ) as staged,
++        ):
+             model.to(config["device"])
+         config["_staged_tensors"] = staged
+     else:
+@@ -233,6 +243,18 @@ def _load(config: dict) -> tuple[Any, Any]:
+     return tokenizer, model
+ 
+ 
++def _wait_for_server(config: dict) -> None:
++    """Returns once the server has its own weights on the card, if this load has to wait for that."""
++    commands = config.pop("_wait_on", None)
++    if commands is None:
++        return
++    if (commands.get() or {}).get("type") != "load":
++        raise RuntimeError("stopped before its weights were read")
++    from core.inference.windows_free_pages import _memory_status_mib
++
++    config.update(windows_free_mib = _memory_status_mib()[1], server_takes_mib = 0)
++
++
+ def _room_beside_the_server(config: dict, model: Any) -> bool:
+     """The server still takes memory while this process copies, so a reading of now is too high: subtract its share."""
+     try:
+@@ -243,8 +265,9 @@ def _room_beside_the_server(config: dict, model: Any) -> bool:
+     from core.inference.video_ltx25 import _WORKER_START_MIB
+     from core.inference.windows_free_pages import _RESERVE_MIB
+ 
+-    # Windows promises the mapped file and its copy on the GPU.
+-    return free - 2 * (weights >> 20) - _WORKER_START_MIB >= _RESERVE_MIB
++    # Windows promises the mapped file and its copy on the GPU, one after the other with read-only views.
++    times = 1 if config.get("read_only_views") else 2
++    return free - times * (weights >> 20) - _WORKER_START_MIB >= _RESERVE_MIB
+ 
+ 
+ class _StderrLog:
+@@ -2536,6 +2559,8 @@ def run_text_encoder_worker(*, cmd_queue: Any, resp_queue: Any, config: dict) ->
+         from core._rocm_wide_head_sdpa import install_rocm_wide_head_sdpa_guard
+ 
+         install_rocm_wide_head_sdpa_guard()
++        if config.get("wait_for_server"):
++            config["_wait_on"] = cmd_queue
+         tokenizer, model = _load(config)
+         import transformers
+ 
+diff --git a/studio/backend/tests/test_card_oom_offload_retry.py b/studio/backend/tests/test_card_oom_offload_retry.py
+index a060443fef1..530c8b9dd8c 100644
+--- a/studio/backend/tests/test_card_oom_offload_retry.py
++++ b/studio/backend/tests/test_card_oom_offload_retry.py
+@@ -325,6 +325,35 @@ def test_the_ltx25_encoder_leaves_the_card_with_the_denoiser(video_runtime, monk
+     assert events[:2] == (["start", "stop"] if full else ["start"])
+ 
+ 
++@pytest.mark.parametrize("told", [True, False])
++def test_the_ltx25_encoder_learns_that_the_full_size_denoiser_comes(
++    video_runtime, monkeypatch, told
++):
++    _video(monkeypatch, [None], tier = 128)
++    monkeypatch.setattr(
++        "core.inference.video_denoiser_prequant.denoiser_prequant_pipe_kwargs", lambda *_a, **_k: {}
++    )
++    monkeypatch.setattr(
++        "core.inference.diffusion_fast_load._windows_rocm_igpu_ring", lambda _device: True
++    )
++    shares, stops = [], []
++
++    class Worker(_FakeLtx25Encoder):
++        def __init__(self, **kw):
++            shares.append(kw["server_weights_mib"])
++            self.config = {**kw, **({"server_takes_mib": shares[-1]} if told else {})}
++
++        def close(self):
++            stops.append(len(shares))
++
++    monkeypatch.setattr("core.inference.video_ltx25.start_text_encoder", lambda **kw: Worker(**kw))
++    VideoBackend().load_pipeline("Lightricks/LTX-2.5-Diffusers", transformer_quant = "int8")
++    if told:
++        assert stops[0] == 1 and len(shares) == 2 and shares[1] > shares[0] + 10_000
++    else:
++        assert len(shares) == 1
++
++
+ def test_a_video_status_does_not_claim_the_retry_when_the_file_cannot_be_read(
+     video_runtime, monkeypatch
+ ):
+diff --git a/studio/backend/tests/test_mapped_file_read.py b/studio/backend/tests/test_mapped_file_read.py
+index 5032b8ff7a1..63c2b1971f5 100644
+--- a/studio/backend/tests/test_mapped_file_read.py
++++ b/studio/backend/tests/test_mapped_file_read.py
+@@ -672,6 +672,108 @@ def test_the_ltx25_encoder_process_takes_the_ring_on_a_radeon_that_shares_the_ra
+     assert ready.get("staged_tensors", 0) == (len(spark[0]) if through_the_ring else 0)
+ 
+ 
++class _Holder(torch.nn.Module):
++    def __init__(self, tensors):
++        super().__init__()
++        self.a = torch.nn.Parameter(tensors[0], requires_grad = False)
++        self.register_buffer("b", tensors[1])
++
++
++def _promised_mib():
++    from core.inference.windows_free_pages import _memory_status_mib
++    return -_memory_status_mib()[1]
++
++
++def test_read_only_views_hold_the_same_bytes_and_free_the_private_view(tmp_path, mapped):
++    path, tensors, _written = mapped
++    want = [t.clone() for t in tensors]
++    private = weakref.ref(tensors[1].untyped_storage())
++    first = tensors[0].data_ptr()
++    holder = _Holder(tensors)
++    del tensors[:]
++    with mf.read_only_file_views([holder, None]) as swapped:
++        assert swapped == 2 and _same([holder.a, holder.b], want)
++        assert holder.a.data_ptr() != first and private() is None
++        copied = holder.b.data = holder.b.clone()  # as the card copy would replace it
++    assert holder.b.data_ptr() == copied.data_ptr()
++    holder.a.zero_()  # not copied: writable again, and the file stays as it was
++    assert _same(
++        [torch.frombuffer(bytearray(path.read_bytes()[256 : 2 * MIB + 256]), dtype = torch.bfloat16)],
++        want[:1],
++    )
++
++
++def test_a_weight_changed_since_it_was_read_keeps_its_private_view(mapped):
++    _path, tensors, written = mapped
++    tensors[0][:8] = 1.0
++    if not WINDOWS:
++        written.append((tensors[0].data_ptr(), tensors[0].data_ptr() + mf._PAGE))
++    want = [t.clone() for t in tensors]
++    holder = _Holder(tensors)
++    with mf.read_only_file_views([holder]) as swapped:
++        assert swapped == 1 and _same([holder.a, holder.b], want)
++
++
++@pytest.mark.skipif(not WINDOWS, reason = "reads what Windows has promised")
++def test_windows_promises_nothing_for_a_read_only_view(tmp_path):
++    size = 2048 * MIB
++    path = tmp_path / "big.bin"
++    with open(path, "wb") as handle:
++        extend_sparse(handle, size)
++    before = _promised_mib()
++    tensors = _open(path, size)
++    holder = _Holder(tensors)
++    del tensors
++    private = _promised_mib() - before
++    with mf.read_only_file_views([holder]):
++        shared = _promised_mib() - before
++    assert private > 1500 and shared < 500, (private, shared)
++
++
++@pytest.mark.parametrize("own_mib, swaps", [(100_000, True), (1, False), (None, False)])
++def test_the_upload_swaps_the_views_where_the_gpu_has_its_own_memory(
++    mapped, spark, shared_radeon, monkeypatch, own_mib, swaps
++):
++    own = None if own_mib is None else own_mib * MIB
++    monkeypatch.setattr("utils.hardware.rocm_windows_apu_own_free_bytes", lambda *_a: own)
++    holder = _Holder(mapped[1])
++    first = holder.a.data_ptr()
++    seen = []
++    real = fl._upload_candidates
++
++    def candidates(modules, device):
++        seen.append(holder.a.data_ptr())
++        return real(modules, device)
++
++    monkeypatch.setattr(fl, "_upload_candidates", candidates)
++    with fl.fast_upload([holder], "cuda") as staged:
++        assert staged
++    assert (seen[-1] != first) == swaps
++
++
++def test_the_encoder_process_waits_until_the_server_has_its_weights(monkeypatch):
++    import queue
++    import threading
++
++    from core.inference import video_ltx25_te_worker as worker
++    from core.inference import windows_free_pages
++
++    monkeypatch.setattr(windows_free_pages, "_memory_status_mib", lambda: (1, 30_000))
++    commands, done = queue.Queue(), []
++    config = {"_wait_on": commands, "windows_free_mib": 9, "server_takes_mib": 9}
++    thread = threading.Thread(target = lambda: done.append(worker._wait_for_server(config)))
++    thread.start()
++    thread.join(0.2)
++    assert thread.is_alive() and not done
++    commands.put({"type": "load"})
++    thread.join(10)
++    assert done == [None] and config == {"windows_free_mib": 30_000, "server_takes_mib": 0}
++    worker._wait_for_server(config)  # nothing to wait for
++    commands.put({"type": "shutdown"})
++    with pytest.raises(RuntimeError, match = "stopped before"):
++        worker._wait_for_server({"_wait_on": commands})
++
++
+ @pytest.mark.parametrize("commit_mib, staged_tensors", [(200_000, 2), (4_000, 0)])
+ def test_the_h3_video_placement_takes_the_ring_on_a_radeon_that_shares_the_ram(
+     mapped, spark, monkeypatch, commit_mib, staged_tensors
+diff --git a/studio/backend/tests/test_safetensors_pread_rocm_igpu.py b/studio/backend/tests/test_safetensors_pread_rocm_igpu.py
+index a519d1002e3..161ee1f1b88 100644
+--- a/studio/backend/tests/test_safetensors_pread_rocm_igpu.py
++++ b/studio/backend/tests/test_safetensors_pread_rocm_igpu.py
+@@ -504,3 +504,17 @@ def test_every_custom_assembler_call_is_scoped():
+                 bare.append(None)
+     assert [n for n in bare if n is not None] == [], "unscoped custom assembler calls"
+     assert len(bare) == 14
++
++
++@pytest.mark.parametrize("own_gib, pread", [(90, False), (50, True), (None, True)])
++def test_weights_that_the_gpus_own_memory_takes_stay_in_their_file(
++    monkeypatch, tmp_path, own_gib, pread
++):
++    # 32 GB of RAM beside 96 GB for the GPU: reading 60 GiB into RAM first goes through the page file
++    _gpu(monkeypatch, "rocm", True, (20 * GiB, 32 * GiB), platform = "win32")
++    monkeypatch.setattr(sp, "checkpoint_bytes", lambda shard: 60 * GiB)
++    monkeypatch.setattr(
++        "utils.hardware.rocm_windows_apu_own_free_bytes",
++        lambda *_a: None if own_gib is None else own_gib * GiB,
++    )
++    assert sp._PressureGate().decide(tmp_path / "a.safetensors") is pread
+diff --git a/studio/backend/tests/test_video_ltx25_multigpu.py b/studio/backend/tests/test_video_ltx25_multigpu.py
+index 349c13dba14..faee7c53102 100644
+--- a/studio/backend/tests/test_video_ltx25_multigpu.py
++++ b/studio/backend/tests/test_video_ltx25_multigpu.py
+@@ -4,6 +4,7 @@
+ from __future__ import annotations
+ 
+ import pickle
++import queue
+ import types
+ 
+ import pytest
+@@ -147,9 +148,64 @@ def test_the_worker_learns_what_the_server_takes_beside_it(
+ _HANDED = ("windows_free_mib", "server_takes_mib")
+ 
+ 
++@pytest.mark.parametrize(
++    "free_mib, own, encoder_mib, waits",
++    [
++        (77_000, 90 << 30, 12_493, True),  # 32 GB of RAM beside 96 GB for the GPU
++        # each weight counts once: a file view goes before its copy comes
++        (90_000, 90 << 30, 12_493, False),
++        (90_000, 90 << 30, 22_792, True),  # no ready-made INT8 file: the full encoder is read
++        # both models do not fit there: as on a GPU that shares the RAM
++        (77_000, 60 << 30, 12_493, None),
++        (77_000, None, 12_493, None),
++    ],
++)
++def test_the_encoder_waits_for_the_server_where_windows_cannot_promise_both(
++    monkeypatch, free_mib, own, encoder_mib, waits
++):
++    from core.inference import windows_free_pages
++
++    monkeypatch.setattr(windows_free_pages, "_memory_status_mib", lambda: (20_000, free_mib))
++    monkeypatch.setattr("utils.hardware.rocm_windows_apu_own_free_bytes", lambda *_a: own)
++    monkeypatch.setattr(L, "ensure_text_encoder_sidecar", lambda: "/nonexistent/.venv_t5_510")
++    monkeypatch.setattr(L.Ltx25TextEncoderClient, "start", lambda self: None)
++    monkeypatch.setattr(L.sys, "platform", "win32")
++    client = L.start_text_encoder(
++        repo = "Lightricks/LTX-2.5-Diffusers",
++        hf_token = None,
++        cache_dir = None,
++        local_files_only = True,
++        device = "cuda:0",
++        dtype = "bfloat16",
++        resident = True,
++        te_quant = "int8",
++        server_weights_mib = 50_000,
++        encoder_weights_mib = encoder_mib,
++    )
++    assert client.config.get("wait_for_server") == waits
++    assert client.config.get("read_only_views") == (None if waits is None else True)
++    assert client.config["server_takes_mib"] == 10_240 + 50_000 * (2 if waits is None else 1)
++    client._cmd, client._resp = queue.Queue(), queue.Queue()
++    client._proc = types.SimpleNamespace(is_alive = lambda: True, exitcode = None)
++    client._resp.put({"type": "ready"})
++    client.wait_ready()
++    assert ([client._cmd.get_nowait()] if waits else []) == ([{"type": "load"}] if waits else [])
++    assert client._cmd.empty()
++
++
+ def test_the_servers_share_is_the_plan_without_the_encoder():
+-    plan = types.SimpleNamespace(estimates = {"model_dense_mib": 46_000})
+-    assert L.server_weights_mib(plan, "int8") == 46_000 - int(13.1e9 / 2**20)
+-    assert L.server_weights_mib(plan, None) == 46_000 - int(23.9e9 / 2**20)
+-    for estimates in ({}, {"model_dense_mib": None}, {"model_dense_mib": 9_000}, None):
+-        assert L.server_weights_mib(types.SimpleNamespace(estimates = estimates), "int8") is None
++    # The plan counts the encoder at full size where INT8 has to be made from it.
++    for encoder in (12_493, 22_792):
++        plan = types.SimpleNamespace(
++            estimates = {"model_dense_mib": 40_000 + encoder, "text_encoder_dense_mib": encoder}
++        )
++        assert L.server_weights_mib(plan) == 40_000
++        assert L.encoder_weights_mib(plan) == encoder
++    for estimates in (
++        {},
++        {"model_dense_mib": None, "text_encoder_dense_mib": 12_493},
++        {"model_dense_mib": 46_000, "text_encoder_dense_mib": None},
++        {"model_dense_mib": 9_000, "text_encoder_dense_mib": 12_493},
++        None,
++    ):
++        assert L.server_weights_mib(types.SimpleNamespace(estimates = estimates)) is None
