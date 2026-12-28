@@ -1,0 +1,770 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index c0842921db9..71634524e7f 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -166,6 +166,7 @@ from .diffusion_multigpu import (
+     mirror_cfg_replica_adapter_scales,
+     note_default_request,
+     set_cfg_parallel_fallback,
++    shares_steps_with_second_card,
+     placement_status as multigpu_placement_status,
+     refine_plan_for_multigpu,
+     uninstall_cfg_parallel,
+@@ -2510,6 +2511,8 @@ class _LoadState:
+     generation_count: int = 0
+     compile_cache_ctx: Any = None
+     bg_compile: Any = None
++    # Auto speed on a U-Net: which picture sizes run compiled (diffusion_bg_compile.PictureSizes).
++    picture_sizes: Any = None
+     # Holds the DiTs until the first inline compile has kept its float seeds.
+     inline_float_seeds: Any = None
+     cuda_graphs: tuple = ()
+@@ -21064,6 +21067,21 @@ class DiffusionBackend:
+                     waits = getattr(target, "backend", None) == "rocm",
+                 ),
+             )
++        if speed_applied.get("compiled"):
++            object.__setattr__(
++                state,
++                "picture_sizes",
++                bg_compile.picture_sizes(
++                    getattr(state.pipe, "unet", None),
++                    state.bg_compile,
++                    getattr(target, "backend", None),
++                    logger,
++                    seed_dir = getattr(state.compile_cache_ctx, "dir", None),
++                    resident = state.offload_policy == OFFLOAD_NONE,
++                ),
++            )
++            if state.picture_sizes is not None and isinstance(entry, dict):
++                entry["reason"] += "; a new picture size runs uncompiled until it is in use"
+         logger.info(
+             "diffusion.speed: deferred profile engaged on generation 3 (optims=%s, attention=%s%s)",
+             ",".join(state.speed_optims) or "none",
+@@ -21354,6 +21372,7 @@ class DiffusionBackend:
+             kick_bg = False
+             bg_eager = False
+             bg_token = None
++            size_render = None
+             float_seeds = None
+             aux_pass = bg_compile.auxiliary()
+             restore_eager_gate: Optional[Callable[[], None]] = None
+@@ -21412,9 +21431,15 @@ class DiffusionBackend:
+                         )
+ 
+                 bg = state.bg_compile
+-                bg_eager = bg is not None and bg.pending()
++                bg_eager = bg is not None and bg.pending() and not getattr(bg, "later", False)
+                 if bg_eager:
+                     bg_token = bg_compile._FORCE_EAGER.set(True)
++                elif (
++                    getattr(state, "picture_sizes", None) is not None
++                    and not aux_pass
++                    and not shares_steps_with_second_card(state.pipe)
++                ):
++                    size_render = state.picture_sizes.render(learns = batch_idle_race.may_compile())
+                 float_seeds = None if bg_eager or aux_pass else self._inline_float_seeds(state)
+                 if aux_pass:
+                     # The force-eager signal never reaches a whole-module compiled U-Net on its own.
+@@ -23359,6 +23384,8 @@ class DiffusionBackend:
+                     bg.note_eager_generation()
+                     if _hires_pass is None or not _hires_pass.defer_bg_kick:
+                         kick_bg = True
++                elif size_render is not None and size_render.eager:
++                    pass  # nothing was compiled for this size yet: the compile cache must not list it
+                 else:
+                     try:
+                         # A static compile makes one artifact per batch size.
+@@ -23383,6 +23410,12 @@ class DiffusionBackend:
+                         compile_cache.save_async(state.compile_cache_ctx, logger = logger)
+                     except Exception:  # noqa: BLE001 - cache persistence is best-effort
+                         pass
++                if size_render is not None:
++                    later = size_render.finished()
++                    if later is not None and (_hires_pass is None or not _hires_pass.defer_bg_kick):
++                        bg = later
++                        object.__setattr__(state, "bg_compile", later)
++                        kick_bg = True
+                 report_attention_run(state)
+                 # Check and deregister under the lock cancel_generate takes, so a late Stop is never contradicted.
+                 with self._generation_cancel_lock:
+@@ -23401,7 +23434,11 @@ class DiffusionBackend:
+                     _note_deferred_eager_peak(state)
+                 result = _result_so_far()
+                 if not aux_pass and _hires_pass is None:
+-                    _note_eager_render(state, bg_eager, time.perf_counter() - render_t0)
++                    _note_eager_render(
++                        state,
++                        bg_eager or (size_render is not None and size_render.eager),
++                        time.perf_counter() - render_t0,
++                    )
+                 logger.info(
+                     "diffusion.generated: %s",
+                     format_generation_for_log(
+@@ -23421,6 +23458,8 @@ class DiffusionBackend:
+                     applied_embeddings.restore()
+                 if bg_token is not None:
+                     bg_compile._FORCE_EAGER.reset(bg_token)
++                if size_render is not None:
++                    size_render.close()
+                 if restore_eager_gate is not None:
+                     restore_eager_gate()
+                 if static_skip_pipe is not None:
+diff --git a/studio/backend/core/inference/diffusion_bg_compile.py b/studio/backend/core/inference/diffusion_bg_compile.py
+index b06b5ef584b..83a29b5a3ef 100644
+--- a/studio/backend/core/inference/diffusion_bg_compile.py
++++ b/studio/backend/core/inference/diffusion_bg_compile.py
+@@ -413,7 +413,9 @@ def _holds_lock(frame: Any) -> bool:
+ 
+ 
+ # Park only inside the compile: outside it runs eager Studio / diffusers code whose locks no list can name.
+-_FREEZE_INSIDE = ("torch._dynamo.", "torch._inductor.", "torch._functorch.")
++# Not dynamo's eval_frame: Python that its cache lookup calls runs under the lock of the compiled code it checks.
++_FREEZE_INSIDE = ("torch._dynamo.convert_frame", "torch._inductor.", "torch._functorch.")
++_GUARDS_MODULE = "torch._dynamo.guards"
+ 
+ 
+ FREEZE_ENV = "UNSLOTH_DIFFUSION_BG_COMPILE_FREEZE"
+@@ -494,6 +496,11 @@ def _frame_refusal(frame: Any) -> Optional[str]:
+     for deny in _FREEZE_DENY_MODULES:
+         if name == deny or name.startswith(deny + "."):
+             return name
++    if name == _GUARDS_MODULE:
++        code = frame.f_code
++        # A guard check locks the compiled code: frozen in it, every picture of an already compiled size would hang.
++        if code.co_name in ("check", "check_verbose") or "<locals>" in code.co_qualname:
++            return f"{name}:{code.co_name}"
+     if name.startswith(_STUDIO_ROOTS) and _holds_lock(frame):
+         return f"{name}:{frame.f_code.co_name}"
+     return None
+@@ -1096,6 +1103,163 @@ def force_eager(on: bool = True):
+         _FORCE_EAGER.reset(token)
+ 
+ 
++NEW_SIZES_ENV = "UNSLOTH_DIFFUSION_UNET_COMPILE_NEW_SIZES"
++
++
++def size_key(args: tuple, kwargs: dict) -> tuple:
++    """What a U-Net's blocks compile for: the latent, its batch and the text. ControlNet residuals join between blocks."""
++    named = dict(zip(("sample", "timestep", "encoder_hidden_states"), args))
++    named.update(kwargs)
++    return tuple(
++        tuple(getattr(named.get(name), "shape", ())) for name in ("sample", "encoder_hidden_states")
++    )
++
++
++# A size drawn less often than this never earns its compile back.
++_SIZE_PICTURES = 3
++# SDXL adds 13 versions of one block per size; past 256 of them the whole model drops to eager.
++_MAX_SIZES = 16
++
++
++class PictureSizes:
++    """A U-Net compiles 12 to 40 s per picture size. A new size runs uncompiled at once; the picture that makes it
++    a size in use is recorded, and the size compiles after it while no render runs. No render waits for that."""
++
++    def __init__(
++        self,
++        module: Any,
++        first: Any = None,
++        logger: Any = None,
++        seed_dir: Any = None,
++        resident: bool = True,
++    ) -> None:
++        self.module = module
++        self.logger = logger
++        self.seed_dir = seed_dir
++        # A compile under offload keeps the denoiser on the card, so the next render would have to wait for it.
++        self.resident = resident
++        self._job = first
++        self._compiled: set = set()
++        self._given_up: set = set()
++        self._pictures: dict = {}
++        self._told = False
++
++    def _collect(self) -> None:
++        job = self._job
++        if job is None or job.pending():
++            return
++        self._job = None
++        if job.state == "done":
++            self._compiled |= job.sizes
++        else:
++            self._given_up |= job.sizes
++
++    def compiles(
++        self,
++        key: tuple,
++        learns: bool = False,
++    ) -> bool:
++        self._collect()
++        if learns or not self._compiled:
++            # An idle render, for which nobody waits, or no background compile succeeded: compile inside this render.
++            self._compiled.add(key)
++        return key in self._compiled
++
++    def due(self, key: tuple) -> bool:
++        if not self.resident or key in self._given_up:
++            return False
++        if self._job is not None and self._job.state != "recording":
++            return False  # one compile at a time: this size's next picture asks again
++        waiting = len(self._job.samples) if self._job is not None else 0
++        if len(self._compiled) + waiting >= _MAX_SIZES:
++            return False
++        return self._pictures.get(key, 0) + 1 >= _SIZE_PICTURES
++
++    def record(self, key: tuple, args: tuple, kwargs: dict) -> None:
++        if self._job is None:
++            self._job = BackgroundCompile(self.module, logger = self.logger, seed_dir = self.seed_dir)
++            self._job.later = True
++        self._job._record(self.module, args, kwargs)
++        if self._job.state == "failed":
++            self._job = None
++            self._given_up.add(key)
++
++    def drawn(self, keys: Any) -> Any:
++        """Counts a finished picture; returns the compile to start, if one is due."""
++        for key in keys:
++            self._pictures[key] = self._pictures.get(key, 0) + 1
++        job = self._job
++        return job if job is not None and job.state == "recording" and job.samples else None
++
++    def render(self, learns: bool = False) -> "_SizeRender":
++        return _SizeRender(self, learns)
++
++
++class _SizeRender:
++    """Decides per denoiser call for one render, on its thread; ``close`` puts everything back."""
++
++    def __init__(self, sizes: PictureSizes, learns: bool) -> None:
++        self.sizes = sizes
++        self.learns = learns
++        self._eager: dict = {}
++        self._token = _FORCE_EAGER.set(_FORCE_EAGER.get())
++        self._handle = sizes.module.register_forward_pre_hook(self._before, with_kwargs = True)
++
++    @property
++    def eager(self) -> bool:
++        return any(self._eager.values())
++
++    def _before(self, _module: Any, args: tuple, kwargs: dict) -> None:
++        sizes, key = self.sizes, size_key(args, kwargs)
++        # Once per render: a compile that ends beside it must not switch its later steps.
++        eager = self._eager.get(key)
++        first_call = eager is None
++        if first_call:
++            eager = self._eager[key] = not sizes.compiles(key, self.learns)
++        _FORCE_EAGER.set(eager)
++        if not eager or not first_call:
++            return
++        if sizes.due(key):
++            sizes.record(key, args, kwargs)
++        if not sizes._told and sizes.logger is not None:
++            sizes._told = True
++            sizes.logger.info(
++                "diffusion.speed: this picture size is not compiled yet, so it runs uncompiled instead of waiting; "
++                "from its picture %d on it compiles while no picture is made (%s=1 compiles inside the picture)",
++                _SIZE_PICTURES,
++                NEW_SIZES_ENV,
++            )
++
++    def finished(self) -> Any:
++        return self.sizes.drawn([key for key, eager in self._eager.items() if eager])
++
++    def close(self) -> None:
++        self._handle.remove()
++        _FORCE_EAGER.reset(self._token)
++
++
++def picture_sizes(
++    module: Any,
++    first: Any,
++    backend: Any,
++    logger: Any = None,
++    *,
++    seed_dir: Any = None,
++    resident: bool = True,
++) -> Any:
++    """NVIDIA and per-block U-Nets only: a DiT's blocks serve every size, and Radeon is not measured."""
++    raw = (os.environ.get(NEW_SIZES_ENV) or "").strip().lower()
++    if raw in ("1", "true", "yes", "on") or backend != "cuda":
++        return None
++    if not getattr(module, "_unsloth_bg_yield", False):
++        return None
++    from torch.fx import _symbolic_trace
++
++    # Before this flag was per thread, a compiled call beside a trace raised an error.
++    resident = resident and hasattr(_symbolic_trace, "_is_fx_tracing_tls")
++    return PictureSizes(module, first, logger, seed_dir, resident)
++
++
+ def recording(module: Any) -> bool:
+     """Callers that reshape compiled calls must reshape a recording one too, or its graph is never run."""
+     if not eager_forced() or _NO_RECORD.get():
+@@ -1285,6 +1449,7 @@ class BackgroundCompile:
+         self.error: Optional[str] = None
+         self.compile_s: Optional[float] = None
+         self.eager_generations = 0
++        self.sizes: set = set()
+         self._cv = threading.Condition(threading.Lock())
+         self._pause_depth = 0
+         self._parked = False
+@@ -1301,6 +1466,8 @@ class BackgroundCompile:
+         self.idle = idle_only_enabled()
+         # A render that meets this compile waits for its end instead of pausing it.
+         self.waits = False
++        # A further picture size of a load that already runs compiled: renders neither wait for it nor turn eager.
++        self.later = False
+         self._idle_grace_s = idle_grace_seconds()
+         self._release_at = 0.0
+         self.held_s = 0.0
+@@ -1454,7 +1621,7 @@ class BackgroundCompile:
+             self._cv.notify_all()
+ 
+     def starved(self, warm: bool = False) -> bool:
+-        if not self.idle or self.held_s < starved_limit_seconds(self.yields(), warm):
++        if self.later or not self.idle or self.held_s < starved_limit_seconds(self.yields(), warm):
+             return False
+         # Under a held pause or stance the compile cannot run: waiting for it could hang.
+         return (
+@@ -1684,6 +1851,7 @@ class BackgroundCompile:
+             else:
+                 clones = [t.detach().clone() for t in live]
+             self._keys.add(key)
++            self.sizes.add(size_key(args, kwargs))
+             self.samples.append(
+                 (
+                     spec,
+diff --git a/studio/backend/core/inference/diffusion_multigpu.py b/studio/backend/core/inference/diffusion_multigpu.py
+index 3e4749f71ee..83a70223d78 100644
+--- a/studio/backend/core/inference/diffusion_multigpu.py
++++ b/studio/backend/core/inference/diffusion_multigpu.py
+@@ -7007,6 +7007,15 @@ def invalidate_cfg_replica(
+     return True
+ 
+ 
++def shares_steps_with_second_card(pipe: Any) -> bool:
++    """A forced-eager call stays on the source card, so such a load must not be forced for speed."""
++    try:
++        router = _CFG_ROUTERS.get(pipe) if pipe is not None else None
++    except TypeError:
++        return False
++    return router is not None and router.disabled_reason is None
++
++
+ _ADAPTER_SCALE_ATTRS = ("scaling", "_active_adapter", "_disable_adapters")
+ 
+ 
+diff --git a/studio/backend/tests/test_diffusion_picture_sizes.py b/studio/backend/tests/test_diffusion_picture_sizes.py
+new file mode 100644
+index 00000000000..53b67cc591b
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_picture_sizes.py
+@@ -0,0 +1,407 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Auto speed on a U-Net: a new picture size runs uncompiled at once and compiles later, while no picture is made."""
++
++from __future__ import annotations
++
++import logging
++from types import SimpleNamespace
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from core.inference import diffusion as dmod  # noqa: E402
++from core.inference import diffusion_bg_compile as bg  # noqa: E402
++from core.inference import diffusion_compile_cache as compile_cache  # noqa: E402
++from core.inference import diffusion_multigpu as multigpu  # noqa: E402
++from core.inference import diffusion_autoopt as autoopt  # noqa: E402
++from core.inference import diffusion_speed as ds  # noqa: E402
++from core.inference.diffusion_families import detect_family  # noqa: E402
++
++from .test_diffusion_backend import _loaded_backend, fake_runtime  # noqa: E402, F401
++from .test_diffusion_rocm_third_image import _engine, _wait  # noqa: E402
++from .test_diffusion_unet_block_compile import _restore_dynamo_limits, _tiny_unet  # noqa: E402, F401
++
++LOG = logging.getLogger("test_picture_sizes")
++A, B, C = (8, 8), (12, 8), (8, 12)
++
++
++@pytest.fixture
++def unet(monkeypatch, _restore_dynamo_limits):  # noqa: F811
++    """Per-block compiled as Studio does it; tracing only, no code generation."""
++    monkeypatch.delenv(bg.NEW_SIZES_ENV, raising = False)
++    torch._dynamo.reset()
++    monkeypatch.setattr(
++        torch._TorchCompileInductorWrapper, "__call__", lambda self, graph, inputs: graph
++    )
++    net = _tiny_unet()
++    assert ds._compile_repeated_blocks(SimpleNamespace(unet = net), LOG) is True
++    yield net
++    torch._dynamo.reset()
++
++
++def _versions() -> int:
++    return sum(len(v) for _code, v in (compile_cache._dynamo_entries() or {}).values())
++
++
++def _call(
++    net,
++    size,
++    batch = 2,
++    tokens = 5,
++):
++    torch.manual_seed(0)
++    with torch.no_grad():
++        return net(
++            torch.randn(batch, 4, *size),
++            torch.tensor(3),
++            encoder_hidden_states = torch.randn(batch, tokens, 8),
++        ).sample
++
++
++def _draw(
++    rule,
++    net,
++    size,
++    learns = False,
++    **kwargs,
++):
++    """One finished picture, as the engine draws it: (output, ran uncompiled, the compile to start after it)."""
++    render = rule.render(learns)
++    try:
++        picture = _call(net, size, **kwargs)
++        return picture, render.eager, render.finished()
++    finally:
++        render.close()
++
++
++def _finish(job):
++    """Starts the compile that a picture left behind, as the engine does once no render runs."""
++    job.idle = False
++    assert job.kick() is True
++    job.wait()
++    return job
++
++
++def _compiled_beside_a_picture(net, *sizes):
++    """The real background compile of what an uncompiled picture called."""
++    job = bg.arm(net, logger = LOG)
++    job.idle = False
++    with bg.force_eager():
++        for size in sizes:
++            _call(net, size)
++    assert job.kick() is True
++    job.wait()
++    assert job.state == "done", job.error
++    return job
++
++
++def test_a_new_size_compiles_after_its_third_picture_and_never_inside_one(unet):
++    plain = {size: _uncompiled(unet, size) for size in (A, B)}
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    held = _versions()
++    assert held > 0
++    for number in (1, 2, 3):
++        assert _draw(rule, unet, A)[1:] == (False, None)
++        picture, eager, job = _draw(rule, unet, B)
++        assert eager is True and torch.equal(picture, plain[B])
++        assert (job is not None) is (number == 3)
++    assert _versions() == held
++    assert job.later and not job._handle  # nothing hooks the model while it waits
++    assert _finish(job).state == "done", job.error
++    both = _versions()
++    assert both > held
++    for size in (B, A, B):
++        picture, eager, job = _draw(rule, unet, size)
++        assert eager is False and job is None
++        assert torch.allclose(picture, plain[size], atol = 1e-4)
++    assert _versions() == both
++    assert not bg.eager_forced() and not unet._forward_pre_hooks
++
++
++def test_a_size_drawn_twice_is_never_compiled(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    held = _versions()
++    assert [_draw(rule, unet, s)[1:] for s in (B, C, B, C)] == [(True, None)] * 4
++    assert _versions() == held
++    _call(unet, B)
++    assert _versions() > held  # without the rule the same call compiles
++
++
++def test_while_one_size_compiles_no_picture_waits_and_the_first_size_stays_compiled(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    for _ in range(3):
++        job = _draw(rule, unet, B)[2]
++    job._idle_grace_s = 3600.0  # held for the whole test: a render that needed it would hang
++    assert job.kick() is True and job.compiling()
++    job.held_s = 1e9
++    assert not job.starved()
++    held = _versions()
++    waited, paused = job.pause(freeze = True)
++    assert paused and waited < 5
++    assert [_draw(rule, unet, s)[1:] for s in (A, B, C, C, C, C)] == [(False, None)] + [
++        (True, None)
++    ] * 5
++    assert _versions() == held
++    job.resume()
++    job._release_at = 0.0
++    with job._cv:
++        job._cv.notify_all()
++    job.wait()
++    assert job.state == "done", job.error
++    # C came three times beside the compile: its next picture asks again.
++    assert [_draw(rule, unet, s)[1] for s in (A, B)] == [False, False]
++    assert _finish(_draw(rule, unet, C)[2]).state == "done"
++    assert _draw(rule, unet, C)[1] is False
++
++
++def test_a_compile_never_stops_inside_a_guard_check():
++    """Dynamo holds a lock of the compiled code there: a picture of a compiled size would wait for it forever."""
++
++    def frame_in(module, source):
++        space = {"__name__": module, "sys": __import__("sys")}
++        exec(source, space)
++        return space["run"]()
++
++    nested = "def run():\n    def fn(x):\n        return sys._getframe()\n    return fn(1)"
++    checks = "def check(x):\n    return sys._getframe()\nrun = lambda: check(1)"
++    plain = "def run():\n    return sys._getframe()"
++    assert bg._frame_refusal(frame_in("torch._dynamo.guards", nested))
++    assert bg._frame_refusal(frame_in("torch._dynamo.guards", checks))
++    assert bg._frame_refusal(frame_in("torch._dynamo.guards", plain)) is None
++    assert not "torch._dynamo.eval_frame".startswith(bg._FREEZE_INSIDE)
++
++
++def test_a_size_whose_compile_failed_stays_uncompiled_and_the_others_compiled(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    for _ in range(3):
++        job = _draw(rule, unet, B)[2]
++    job.samples = [(("v", None), [], False, False, None)]
++    job.sizes = frozenset({bg.size_key((torch.zeros(2, 4, *B), 1, torch.zeros(2, 5, 8)), {})})
++    job._finish("failed", "no memory")
++    assert [_draw(rule, unet, B)[1:] for _ in range(4)] == [(True, None)] * 4
++    assert _draw(rule, unet, A)[1] is False
++
++
++def test_the_number_of_compiled_sizes_stays_below_the_version_limit(unet, monkeypatch):
++    assert bg._MAX_SIZES * 13 < ds._UNET_RECOMPILE_LIMIT
++    monkeypatch.setattr(bg, "_MAX_SIZES", 2)
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    for _ in range(3):
++        job = _draw(rule, unet, B)[2]
++    _finish(job)
++    assert [_draw(rule, unet, C)[1:] for _ in range(4)] == [(True, None)] * 4
++
++
++def test_an_offloaded_model_compiles_no_further_size(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG, resident = False)
++    assert [_draw(rule, unet, B)[1:] for _ in range(4)] == [(True, None)] * 4
++    assert _draw(rule, unet, A)[1] is False
++
++
++def _uncompiled(net, size):
++    with bg.force_eager():
++        return _call(net, size)
++
++
++def test_both_passes_of_a_new_hires_picture_go_into_one_compile(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    for _ in range(3):
++        base, refine = _draw(rule, unet, B)[2], _draw(rule, unet, C)[2]
++    # The engine starts nothing between the two passes (defer_bg_kick).
++    assert base is refine and len(refine.samples) == 2
++    _finish(refine)
++    assert [_draw(rule, unet, s)[1] for s in (A, B, C)] == [False] * 3
++
++
++def test_both_passes_of_a_hires_picture_are_the_first_size(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A, (16, 16)), "cuda", LOG)
++    assert [_draw(rule, unet, s)[1] for s in (A, (16, 16), B)] == [False, False, True]
++
++
++def test_another_batch_or_a_longer_prompt_does_not_compile_either(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    held = _versions()
++    assert _draw(rule, unet, A, batch = 4)[1] is True
++    assert _draw(rule, unet, A, tokens = 10)[1] is True
++    assert _versions() == held
++
++
++def test_controlnet_residuals_keep_the_compiled_size():
++    sample, text = torch.zeros(2, 4, 8, 8), torch.zeros(2, 5, 8)
++    plain = bg.size_key((sample, 1), {"encoder_hidden_states": text})
++    assert plain == bg.size_key(
++        (sample, 7, text), {"mid_block_additional_residual": torch.zeros(2, 16, 4, 4)}
++    )
++    assert plain != bg.size_key((sample[:1], 1, text[:1]), {})
++
++
++@pytest.mark.parametrize(
++    "job", [None, SimpleNamespace(state = "failed", sizes = frozenset(), pending = lambda: False)]
++)
++def test_without_a_background_compile_the_first_size_compiles_in_its_picture(unet, job):
++    rule = bg.picture_sizes(unet, job, "cuda", LOG)
++    assert [_draw(rule, unet, s)[1] for s in (B, A, B)] == [False, True, False]
++
++
++def test_an_idle_render_may_compile_a_size_and_users_then_get_it(unet):
++    rule = bg.picture_sizes(unet, _compiled_beside_a_picture(unet, A), "cuda", LOG)
++    assert _draw(rule, unet, B, learns = True)[1] is False
++    assert _draw(rule, unet, B)[1] is False
++
++
++def test_which_loads_follow_the_rule(unet, monkeypatch):
++    assert bg.picture_sizes(unet, None, "cuda") is not None
++    assert bg.picture_sizes(unet, None, "rocm") is None
++    assert bg.picture_sizes(torch.nn.Linear(2, 2), None, "cuda") is None  # a DiT, or no U-Net
++    assert bg.picture_sizes(None, None, "cuda") is None
++    monkeypatch.setenv(bg.NEW_SIZES_ENV, "1")
++    assert bg.picture_sizes(unet, None, "cuda") is None
++
++
++class _Denoiser(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.eager = []
++
++    def forward(self, sample, encoder_hidden_states):
++        self.eager.append(bg.eager_forced())
++
++
++@pytest.mark.parametrize("second_card", [None, "in use", "lost"])
++def test_whole_pictures_follow_the_rule_and_the_cache_lists_no_uncompiled_size(
++    fake_runtime,  # noqa: F811
++    tmp_path,
++    monkeypatch,
++    second_card,
++):
++    backend = _loaded_backend(
++        tmp_path, gguf_filename = "model.safetensors", family_override = "qwen-image"
++    )
++    net = _Denoiser()
++    listed: list = []
++    monkeypatch.setattr(
++        dmod.compile_cache, "register_shape", lambda ctx, shape, **k: listed.append(shape)
++    )
++    pipe = type(backend._state.pipe)
++    call = pipe.__call__
++
++    def denoise(self, *args, **kwargs):
++        net(
++            torch.zeros(1, 4, kwargs["height"] // 8, kwargs["width"] // 8),
++            encoder_hidden_states = torch.zeros(1, 5, 8),
++        )
++        return call(self, *args, **kwargs)
++
++    monkeypatch.setattr(pipe, "__call__", denoise)
++    job = SimpleNamespace(
++        state = "done", sizes = frozenset({((1, 4, 64, 64), (1, 5, 8))}), pending = lambda: False
++    )
++    object.__setattr__(backend._state, "picture_sizes", bg.PictureSizes(net, job, LOG))
++    if second_card:
++        router = SimpleNamespace(
++            disabled_reason = None if second_card == "in use" else "no room",
++            end_render = lambda: None,
++        )
++        monkeypatch.setattr(multigpu, "_CFG_ROUTERS", {backend._state.pipe: router})
++    for width in (512, 256, 512, 256):
++        backend.generate(prompt = "x", width = width, height = 512)
++        assert not bg.eager_forced() and not net._forward_pre_hooks
++    if second_card == "in use":
++        # An uncompiled call would leave the second card idle in every picture of that size.
++        assert net.eager == [False] * 4 and {shape[0] for shape in listed} == {512, 256}
++        return
++    assert net.eager == [False, True, False, True]
++    assert {shape[0] for shape in listed} == {512}
++
++
++def test_a_failed_picture_leaves_no_hook_behind(
++    fake_runtime,  # noqa: F811
++    tmp_path,
++    monkeypatch,
++):
++    backend = _loaded_backend(
++        tmp_path, gguf_filename = "model.safetensors", family_override = "qwen-image"
++    )
++    net = _Denoiser()
++    object.__setattr__(backend._state, "picture_sizes", bg.PictureSizes(net, None, LOG))
++
++    def broken(self, *args, **kwargs):
++        raise RuntimeError("no picture")
++
++    monkeypatch.setattr(type(backend._state.pipe), "__call__", broken)
++    with pytest.raises(RuntimeError):
++        backend.generate(prompt = "x")
++    assert not bg.eager_forced() and not net._forward_pre_hooks
++
++
++class _SdxlPipe:
++    def __init__(self, net):
++        self.unet = net
++        self.vae = torch.nn.Module()
++        self.outputs: list = []
++
++    def __call__(
++        self,
++        *,
++        prompt = None,
++        height = None,
++        width = None,
++        num_inference_steps = 2,
++        **_,
++    ):
++        self.outputs.append(_call(self.unet, (height // 64, width // 64)))
++        return SimpleNamespace(images = [object()])
++
++
++def test_a_session_compiles_every_size_in_use_and_no_picture_waits(unet, monkeypatch):
++    engine, _log = _engine(monkeypatch, "cuda")
++    monkeypatch.setenv(bg.IDLE_ENV, "0.05")
++    pipe = _SdxlPipe(unet)
++    monkeypatch.setattr(
++        autoopt,
++        "run_speed_layer",
++        lambda *a, **k: {"compiled": True},
++    )
++    engine._state = dmod._LoadState(
++        pipe,
++        detect_family("stabilityai/stable-diffusion-xl-base-1.0"),
++        "r",
++        "b",
++        "cpu",
++        "bfloat16",
++        False,
++        kind = "pipeline",
++        speed_deferred = True,
++        resolved = {"speed_mode": {"value": "off", "source": "auto"}},
++    )
++
++    def draw(width, height):
++        engine.generate(prompt = "x", width = width, height = height, steps = 1, seed = 1)
++        return pipe.outputs[-1]
++
++    plain = _uncompiled(unet, A), _uncompiled(unet, C)
++    draw(512, 512)
++    draw(512, 512)
++    assert engine._state.picture_sizes is None
++    draw(512, 512)
++    job = engine._state.bg_compile
++    assert _wait(lambda: job.state == "done"), job.error
++    held = _versions()
++    assert held > 0 and engine._state.picture_sizes._job is job
++    assert "a new picture size runs uncompiled" in engine._state.resolved["speed_mode"]["reason"]
++    for _ in range(3):
++        assert torch.allclose(draw(512, 512), plain[0], atol = 1e-4)
++        assert engine._state.bg_compile is job and _versions() == held
++        assert torch.equal(draw(768, 512), plain[1])
++    later = engine._state.bg_compile
++    assert later is not job and later.later
++    draw(512, 512)  # beside or before the compile: still the compiled size
++    assert _wait(lambda: later.state == "done"), later.error
++    both = _versions()
++    assert both > held
++    assert torch.allclose(draw(768, 512), plain[1], atol = 1e-4)
++    assert _versions() == both
++    engine.unload()
